@@ -318,6 +318,20 @@ struct Socket {
     silent_reported: bool,
     /// Which main-feed connection this channel commands, once the dial said.
     global_index: Option<u8>,
+    /// The socket's pool-wide number (2026-12-24, for the per-contract socket
+    /// record), `None` until the dial names it.
+    wire_slot: Option<u8>,
+}
+
+/// Where one expected instrument is now ([`SubscribeReconcile::assignments_if_moved`]).
+#[derive(Debug, Clone, Copy)]
+pub struct SocketAssignment {
+    /// The instrument.
+    pub instrument: SubscribeInstrument,
+    /// Its socket's pool-wide number, `None` when it is not known.
+    pub wire_slot: Option<u8>,
+    /// When it was recorded on that socket.
+    pub recorded_at: Instant,
 }
 
 #[derive(Debug)]
@@ -564,6 +578,7 @@ impl SubscribeReconcile {
                     candidates: Vec::with_capacity(RECONCILE_MAX_PER_SOCKET_PER_ROUND),
                     silent_reported: false,
                     global_index: None,
+                    wire_slot: None,
                 });
                 inner.epoch = inner.epoch.wrapping_add(1);
                 inner.sockets.len() - 1
@@ -620,6 +635,50 @@ impl SubscribeReconcile {
             counter!(RECONCILE_INSTRUMENTS_METRIC, "outcome" => "refused_untracked")
                 .increment(refused);
         }
+    }
+
+    /// Names the socket behind `tx` by its pool-wide number. Called once per
+    /// main-feed dial, after its instruments are recorded; an unrecorded `tx`
+    /// is ignored. O(sockets).
+    pub fn note_wire_slot(&self, tx: &mpsc::Sender<LiveSubscriptionCommand>, wire_slot: u8) {
+        let mut inner = self.lock();
+        if let Some(socket) = inner.sockets.iter_mut().find(|s| s.tx.same_channel(tx)) {
+            socket.wire_slot = Some(wire_slot);
+            inner.epoch = inner.epoch.wrapping_add(1);
+        }
+    }
+
+    /// Every expected instrument and its socket, with the epoch they were read
+    /// at, or `None` when nothing changed since `seen_epoch`. An instrument
+    /// whose socket's task has ended is left out.
+    ///
+    /// O(expected) under the book's lock, so a frame drain that wants the lock
+    /// in that moment waits for it; O(1) when nothing changed. Cold: things
+    /// change at a dial, a top-up or a resend round, a few times a day.
+    #[must_use]
+    pub fn assignments_if_moved(
+        &self,
+        seen_epoch: Option<u64>,
+    ) -> Option<(u64, Vec<SocketAssignment>)> {
+        let held = {
+            let inner = self.lock();
+            if seen_epoch == Some(inner.epoch) {
+                return None;
+            }
+            inner.expected.len()
+        };
+        // Sized between the two locks, so neither is held for the allocation.
+        let mut out = Vec::with_capacity(held);
+        let inner = self.lock();
+        out.extend(inner.expected.values().filter_map(|entry| {
+            let socket = inner.sockets.get(usize::from(entry.socket))?;
+            (!socket.tx.is_closed()).then_some(SocketAssignment {
+                instrument: entry.instrument,
+                wire_slot: socket.wire_slot,
+                recorded_at: entry.recorded_at,
+            })
+        }));
+        Some((inner.epoch, out))
     }
 
     /// Stops tracking instruments the lane deliberately removed from a socket.
@@ -2619,6 +2678,36 @@ mod tests {
         };
         book.record_subscribed(&tx, &[eq, idx]);
         assert_eq!(book.expected_len(), 2);
+    }
+
+    #[test]
+    fn test_note_wire_slot_and_assignments_if_moved_name_each_socket_once_per_change() {
+        let (book, _rx) = SubscribeReconcile::new(false);
+        let (a, a_rx) = socket();
+        let (b, _b_rx) = socket();
+        let now = Instant::now();
+        book.note_wire_slot(&a, 9); // not recorded yet: ignored
+        book.record_subscribed_at(&a, &sis(&[1, 2]), now);
+        book.record_subscribed_at(&b, &sis(&[3]), now);
+        book.note_wire_slot(&a, 4);
+        let (epoch, all) = book.assignments_if_moved(None).expect("a first read");
+        let mut seen: Vec<_> = all
+            .iter()
+            .map(|x| (x.instrument.security_id, x.wire_slot, x.recorded_at == now))
+            .collect();
+        seen.sort_unstable();
+        assert_eq!(
+            seen,
+            [(1, Some(4), true), (2, Some(4), true), (3, None, true)]
+        );
+        assert!(book.assignments_if_moved(Some(epoch)).is_none());
+        book.forget(&sis(&[1]));
+        let (_, all) = book.assignments_if_moved(Some(epoch)).expect("it moved");
+        assert_eq!(all.len(), 2);
+        // A socket whose task ended holds nothing.
+        drop(a_rx);
+        let (_, all) = book.assignments_if_moved(None).expect("a read");
+        assert_eq!(all.len(), 1);
     }
 
     #[test]

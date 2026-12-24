@@ -43,7 +43,9 @@ use criterion::{Criterion, criterion_group};
 use tickvault_app::dhan_feed_stack::live_fill_tap::{
     ChainWake, LiveFillTap, TapTick, TapVolume, live_fill_tap_ring,
 };
-use tickvault_app::live_fill::chain::{ChainParams, ChainSetup, ContractSpec, LiveFillChain};
+use tickvault_app::live_fill::chain::{
+    ChainParams, ChainSetup, ContractSpec, LiveFillChain, UpdateLimits,
+};
 use tickvault_common::tick_types::ParsedTick;
 use tickvault_trading::brutex_host::InstrumentKey;
 use tickvault_trading::brutex_host::engine::ReferenceDouble;
@@ -183,6 +185,11 @@ fn chain() -> LiveFillChain<ReferenceDouble> {
         band_bps: 1_000,
         participation_bps: 2_500,
         max_fill_seconds: 60,
+        // As production runs it, so the timed tick includes its array store.
+        option_updates: Some(UpdateLimits {
+            max_quiet_secs: 5,
+            steady_secs: 10,
+        }),
     };
     LiveFillChain::new(ReferenceDouble::new(), setup, params, (DAY + 33_000) * NS).expect("chain")
 }

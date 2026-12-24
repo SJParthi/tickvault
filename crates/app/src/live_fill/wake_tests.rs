@@ -97,6 +97,7 @@ fn chain_for_test() -> LiveFillChain<EveryBar> {
         band_bps: 1_000,
         participation_bps: 2_500,
         max_fill_seconds: 60,
+        option_updates: None,
     };
     LiveFillChain::new(EveryBar::default(), setup, params, (OPEN - 600) * NS).expect("chain")
 }

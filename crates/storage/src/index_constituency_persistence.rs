@@ -30,7 +30,12 @@
 //! Since 2026-08-11 that is detectable: every row carries `status`,
 //! `last_seen_date` and `expired_date` (the `instrument_lifecycle` I-P1-08
 //! pattern), and [`mark_missing_index_constituents_expired`] runs after each
-//! successful bulk write to flip rows that today's lists did not mention. A
+//! successful bulk write to flip rows that today's lists did not mention. Since
+//! 2026-12-24 it judges only the lists that ARRIVED that day
+//! ([`IndexExpiryScope`]): one list that did not download used to mark its
+//! whole index as left, and a stock that was listed but not matched to an
+//! instrument was marked as left too. Which day a company joined or left is in
+//! `index_membership_changes`. A
 //! constituent that returns to the index auto-reactivates on the next write —
 //! ILP UPSERT replaces the whole row, so `status` goes back to `active` and
 //! `expired_date` returns to NULL.
@@ -506,37 +511,6 @@ pub async fn append_index_constituency_rows(
     Ok(())
 }
 
-/// Rows the rebalance-expiry pass must leave alone because the build that ran
-/// has no evidence about them (2026-12-24 audit): a list that did not arrive
-/// says nothing about its members, and a member that was listed but did not
-/// join the instrument master is still a member.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ExpiryExemptions<'a> {
-    /// Indices whose list failed today, named as `index_name` stores them.
-    pub index_names: &'a [String],
-    /// ISINs listed today that did not resolve to an instrument.
-    pub isins: &'a [String],
-}
-
-/// ` AND <column> NOT IN ('a', 'b')`, or nothing for an empty list. Values
-/// get the writer's own symbol cleaning, so they match what is stored, and
-/// then the SQL quoting every other literal here gets. Pure.
-fn not_in_clause(column: &str, values: &[String]) -> String {
-    if values.is_empty() {
-        return String::new();
-    }
-    let list: Vec<String> = values
-        .iter()
-        .map(|v| {
-            format!(
-                "'{}'",
-                sanitize_audit_string(sanitize_ilp_symbol(v).as_ref())
-            )
-        })
-        .collect();
-    format!(" AND {column} NOT IN ({})", list.join(", "))
-}
-
 /// Build the rebalance-expiry `UPDATE` for one `(feed, dry_run)` build.
 ///
 /// Pure + unit-tested; [`mark_missing_index_constituents_expired`] is the thin
@@ -567,26 +541,93 @@ fn not_in_clause(column: &str, values: &[String]) -> String {
 /// Up to 4 of the ~49 lists may fail and the build still passes. Without the
 /// exemption every member of a missing list was marked as having left its
 /// index that day, and so was a listed member whose ISIN did not join.
+///
+/// ## Why it is scoped by the lists that ARRIVED (2026-12-24)
+///
+/// A list that did not download, or came back too short to believe, writes no
+/// rows, which is the same absence as every stock leaving. So only the lists in
+/// `scope.lists` are judged, and a stock that WAS on a list but could not be
+/// matched to an instrument (`scope.listed_unmatched`) keeps its row. `None`
+/// means nothing may be judged and no statement must be sent.
+///
+/// Honest limit: an index this app no longer asks for is never in `lists`, so
+/// its rows stay `active` with an old `last_seen_date`.
+///
+/// O(lists + unmatched). The join refuses a day with more than 2% unmatched
+/// (about 90 of 4,600 rows), so the statement stays under about 20 KB; one the
+/// database refuses for its length marks nobody and is reported.
 #[must_use]
 pub fn build_index_constituency_expiry_sql(
     feed: &str,
     dry_run: bool,
     today_ist_nanos: i64,
-    exempt: ExpiryExemptions<'_>,
-) -> String {
+    scope: &IndexExpiryScope,
+) -> Option<String> {
+    if scope.lists.is_empty() {
+        return None;
+    }
     let today_micros = today_ist_nanos / 1_000;
-    let feed_symbol = sanitize_audit_string(sanitize_ilp_symbol(feed).as_ref());
-    let keep_lists = not_in_clause("index_name", exempt.index_names);
-    let keep_members = not_in_clause("isin", exempt.isins);
-    format!(
+    // The stored value went through `sanitize_ilp_symbol`, so the literal it is
+    // compared with must too, or it would never match.
+    let literal = |value: &str| {
+        format!(
+            "'{}'",
+            sanitize_audit_string(sanitize_ilp_symbol(value).as_ref())
+        )
+    };
+    let lists = scope
+        .lists
+        .iter()
+        .map(|l| literal(l))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut sql = format!(
         "UPDATE {QUESTDB_TABLE_INDEX_CONSTITUENCY} \
          SET status = '{INDEX_CONSTITUENCY_STATUS_EXPIRED}', expired_date = {today_micros} \
          WHERE status = '{INDEX_CONSTITUENCY_STATUS_ACTIVE}' \
-         AND feed = '{feed}' AND dry_run = {dry_run} \
-         AND (last_seen_date IS NULL OR last_seen_date < {today_micros})\
-         {keep_lists}{keep_members};",
-        feed = feed_symbol
-    )
+         AND feed = {feed} AND dry_run = {dry_run} \
+         AND (last_seen_date IS NULL OR last_seen_date < {today_micros}) \
+         AND index_name IN ({lists})",
+        feed = literal(feed)
+    );
+    for kept in &scope.listed_unmatched {
+        let column = match kept.by {
+            ListedBy::Isin => "isin",
+            ListedBy::Symbol => "symbol_name",
+        };
+        sql.push_str(&format!(
+            " AND NOT (index_name = {} AND {column} = {})",
+            literal(&kept.index_name),
+            literal(&kept.value)
+        ));
+    }
+    sql.push(';');
+    Some(sql)
+}
+
+/// Which rows [`mark_missing_index_constituents_expired`] may judge today.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IndexExpiryScope {
+    /// Index names whose list arrived today and is believed.
+    pub lists: Vec<String>,
+    /// Stocks that were on an arrived list but matched no instrument.
+    pub listed_unmatched: Vec<ListedUnmatched>,
+}
+
+/// A stock on a list with no instrument today: its old row is not a departure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedUnmatched {
+    pub index_name: String,
+    /// Which stored column names the stock.
+    pub by: ListedBy,
+    pub value: String,
+}
+
+/// The stored column a [`ListedUnmatched`] value is compared with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListedBy {
+    Isin,
+    Symbol,
 }
 
 /// Flip constituents that today's lists did NOT mention to `expired`.
@@ -596,8 +637,8 @@ pub fn build_index_constituency_expiry_sql(
 /// failure as "these stocks left their index" and expire live constituents —
 /// the caller therefore gates on the write's `Ok`, and the gating is what makes
 /// this safe rather than anything inside this function. A build that passed
-/// with a few lists missing names them in `exempt`, with the ISINs it could
-/// not resolve ([`ExpiryExemptions`]).
+/// with a few lists missing leaves them out of `scope`, and names the
+/// listed members it could not match ([`IndexExpiryScope`]).
 ///
 /// Never deletes (SEBI point-in-time, §25) and never touches another feed's or
 /// the other `dry_run` half's rows. Idempotent: a second run matches nothing,
@@ -615,8 +656,16 @@ pub async fn mark_missing_index_constituents_expired(
     feed: &str,
     dry_run: bool,
     today_ist_nanos: i64,
-    exempt: ExpiryExemptions<'_>,
+    scope: &IndexExpiryScope,
 ) {
+    let Some(sql) = build_index_constituency_expiry_sql(feed, dry_run, today_ist_nanos, scope)
+    else {
+        warn!(
+            table = QUESTDB_TABLE_INDEX_CONSTITUENCY,
+            feed, "no index list can be judged today, so no constituent is marked as left"
+        );
+        return;
+    };
     let base_url = format!(
         "http://{}:{}/exec",
         questdb_config.host, questdb_config.http_port
@@ -639,7 +688,6 @@ pub async fn mark_missing_index_constituents_expired(
             return;
         }
     };
-    let sql = build_index_constituency_expiry_sql(feed, dry_run, today_ist_nanos, exempt);
     match client
         .get(&base_url)
         .query(&[("query", sql.as_str())])
@@ -651,8 +699,8 @@ pub async fn mark_missing_index_constituents_expired(
                 table = QUESTDB_TABLE_INDEX_CONSTITUENCY,
                 feed,
                 dry_run,
-                exempt_lists = exempt.index_names.len(),
-                exempt_members = exempt.isins.len(),
+                judged_lists = scope.lists.len(),
+                exempt_members = scope.listed_unmatched.len(),
                 "index_constituency rebalance-expiry pass applied"
             );
         }
@@ -685,6 +733,64 @@ pub async fn mark_missing_index_constituents_expired(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scope() -> IndexExpiryScope {
+        IndexExpiryScope {
+            lists: vec!["Nifty Bank".to_owned(), "Nifty 50".to_owned()],
+            listed_unmatched: Vec::new(),
+        }
+    }
+
+    fn expiry_sql(feed: &str, dry_run: bool, today: i64) -> String {
+        build_index_constituency_expiry_sql(feed, dry_run, today, &scope())
+            .expect("two lists arrived")
+    }
+
+    /// The defect this scope closes: Nifty Bank did not download, and every
+    /// bank was marked as having left it.
+    #[test]
+    fn test_regression_a_missing_list_expires_nobody() {
+        let mut s = scope();
+        s.lists.retain(|l| l != "Nifty Bank");
+        let sql = build_index_constituency_expiry_sql("dhan", false, 1_000, &s)
+            .expect("one list arrived");
+        assert!(sql.contains("AND index_name IN ('Nifty 50')"), "{sql}");
+        assert!(!sql.contains("Nifty Bank"), "{sql}");
+        s.lists.clear();
+        assert_eq!(
+            build_index_constituency_expiry_sql("dhan", false, 1_000, &s),
+            None,
+            "no list arrived: no statement at all"
+        );
+    }
+
+    #[test]
+    fn test_regression_a_listed_but_unmatched_stock_is_not_expired() {
+        let mut s = scope();
+        s.listed_unmatched = vec![
+            ListedUnmatched {
+                index_name: "Nifty 50".to_owned(),
+                by: ListedBy::Isin,
+                value: "INE002A01018".to_owned(),
+            },
+            ListedUnmatched {
+                index_name: "Nifty 50".to_owned(),
+                by: ListedBy::Symbol,
+                value: "M&M'; DROP".to_owned(),
+            },
+        ];
+        let sql =
+            build_index_constituency_expiry_sql("dhan", false, 1_000, &s).expect("lists arrived");
+        assert!(
+            sql.contains(" AND NOT (index_name = 'Nifty 50' AND isin = 'INE002A01018')"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(" AND NOT (index_name = 'Nifty 50' AND symbol_name = 'M&M'' DROP')"),
+            "{sql}"
+        );
+        assert_eq!(sql.matches(';').count(), 1, "{sql}");
+    }
 
     #[test]
     fn test_table_name_constant_is_stable() {
@@ -834,7 +940,7 @@ mod tests {
             INDEX_CONSTITUENCY_FEED_DHAN,
             false,
             1_780_000_000_000_000_000,
-            ExpiryExemptions::default(),
+            &scope(),
         )
         .await;
     }
@@ -850,51 +956,9 @@ mod tests {
             INDEX_CONSTITUENCY_FEED_DHAN,
             true,
             1_780_000_000_000_000_000,
-            ExpiryExemptions::default(),
+            &scope(),
         )
         .await;
-    }
-
-    /// The expiry statement of a build with every list and member present.
-    fn expiry_sql(dry_run: bool, today_ist_nanos: i64) -> String {
-        build_index_constituency_expiry_sql(
-            INDEX_CONSTITUENCY_FEED_DHAN,
-            dry_run,
-            today_ist_nanos,
-            ExpiryExemptions::default(),
-        )
-    }
-
-    /// Regression (2026-12-24 audit): one failed list of 49 passes the build,
-    /// and the pass then marked every member of that index as having left it.
-    /// The missing list, and a listed member that did not resolve, are now
-    /// kept; with nothing missing the statement is unchanged.
-    #[test]
-    fn test_build_index_constituency_expiry_sql_keeps_a_failed_lists_members() {
-        let lists = ["Nifty Bank".to_owned(), "Nifty Oil & Gas".to_owned()];
-        let isins = ["INE002A01018".to_owned()];
-        let sql = build_index_constituency_expiry_sql(
-            INDEX_CONSTITUENCY_FEED_DHAN,
-            false,
-            0,
-            ExpiryExemptions {
-                index_names: &lists,
-                isins: &isins,
-            },
-        );
-        let lists_clause = format!(
-            " AND index_name NOT IN ('{}', '{}')",
-            sanitize_ilp_symbol(&lists[0]),
-            sanitize_ilp_symbol(&lists[1])
-        );
-        assert!(sql.contains(&lists_clause), "{sql}");
-        assert!(sql.ends_with(" AND isin NOT IN ('INE002A01018');"), "{sql}");
-        assert!(sql.contains("last_seen_date < 0) AND index_name"), "{sql}");
-        assert!(!expiry_sql(false, 0).contains("NOT IN"));
-        assert!(expiry_sql(false, 0).ends_with("last_seen_date < 0);"));
-        // A quote can never close the literal early.
-        let quoted = ["x' OR '1'='1".to_owned()];
-        assert!(!not_in_clause("isin", &quoted).contains("x' OR"));
     }
 
     /// The NULL arm is the whole reason a legacy table converges. `NULL < x` is
@@ -904,7 +968,7 @@ mod tests {
     /// is why it gets its own test rather than riding along in a broader one.
     #[test]
     fn test_build_index_constituency_expiry_sql_matches_null_last_seen_date() {
-        let sql = expiry_sql(false, 0);
+        let sql = expiry_sql(INDEX_CONSTITUENCY_FEED_DHAN, false, 0);
         assert!(
             sql.contains("last_seen_date IS NULL"),
             "legacy rows carry a NULL last_seen_date and NULL < x is NULL, so \
@@ -923,7 +987,7 @@ mod tests {
     /// breaking §27 isolation.
     #[test]
     fn test_expiry_sql_is_scoped_by_feed_and_dry_run() {
-        let sql = expiry_sql(false, 0);
+        let sql = expiry_sql(INDEX_CONSTITUENCY_FEED_DHAN, false, 0);
         assert!(
             sql.contains("feed = 'dhan'"),
             "must not expire another feed's rows: {sql}"
@@ -933,7 +997,7 @@ mod tests {
             "must not let a dry-run build expire production rows: {sql}"
         );
 
-        let dry = expiry_sql(true, 0);
+        let dry = expiry_sql(INDEX_CONSTITUENCY_FEED_DHAN, true, 0);
         assert!(
             dry.contains("dry_run = true"),
             "and symmetrically, a real build must not expire dry-run rows: {dry}"
@@ -945,7 +1009,7 @@ mod tests {
     /// which is the one fact the SEBI point-in-time record needs from this row.
     #[test]
     fn test_expiry_sql_is_idempotent_by_targeting_active_rows_only() {
-        let sql = expiry_sql(false, 0);
+        let sql = expiry_sql(INDEX_CONSTITUENCY_FEED_DHAN, false, 0);
         assert!(
             sql.contains("WHERE status = 'active'"),
             "a second pass must match nothing, preserving the first expiry date: {sql}"
@@ -962,7 +1026,7 @@ mod tests {
     #[test]
     fn test_expiry_sql_converts_nanos_to_micros() {
         let nanos = 1_780_000_000_000_000_000_i64;
-        let sql = expiry_sql(false, nanos);
+        let sql = expiry_sql(INDEX_CONSTITUENCY_FEED_DHAN, false, nanos);
         let micros = nanos / 1_000;
         assert!(
             sql.contains(&micros.to_string()),
@@ -1293,12 +1357,7 @@ mod tests {
     #[test]
     fn test_wave30_build_index_constituency_expiry_sql_blocks_sql_injection() {
         let hostile = "dhan' OR 1=1; DROP TABLE index_constituency; --";
-        let sql = build_index_constituency_expiry_sql(
-            hostile,
-            true,
-            1_770_000_000_000_000_000,
-            ExpiryExemptions::default(),
-        );
+        let sql = expiry_sql(hostile, true, 1_770_000_000_000_000_000);
         // Extract the text inside `AND feed = '<here>' AND dry_run = true`.
         let after_feed = sql
             .split("AND feed = '")
@@ -1331,12 +1390,7 @@ mod tests {
             "only one trailing statement terminator allowed: {sql}"
         );
         // Normal feed names pass through untouched.
-        let clean = build_index_constituency_expiry_sql(
-            "dhan",
-            false,
-            1_770_000_000_000_000_000,
-            ExpiryExemptions::default(),
-        );
+        let clean = expiry_sql("dhan", false, 1_770_000_000_000_000_000);
         assert!(
             clean.contains("AND feed = 'dhan' AND dry_run = false"),
             "{clean}"

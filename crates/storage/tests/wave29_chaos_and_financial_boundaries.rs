@@ -909,6 +909,7 @@ fn test_m3_trading_date_ist_nanos_saturates_on_i64_min_without_underflow_abort()
         unresolved: 0,
         subscribe_refused: -1,
         sample_offender: String::new(),
+        clock: Default::default(),
     };
     assert_eq!(expiry.trading_date_ist_nanos(), i64::MIN);
 
@@ -960,6 +961,7 @@ fn test_m3_trading_date_ist_nanos_saturates_on_i64_min_without_underflow_abort()
         mark_price: 105.0,
         realized_pnl: 0.0,
         unrealized_pnl: 375.0,
+        charges: None,
     };
     assert!(
         leg_writer.append(&leg_rec).is_err(),

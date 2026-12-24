@@ -9,7 +9,8 @@
 //!
 //! ```text
 //! box start = session start - MUHURAT_BOX_START_LEAD_MINUTES (60 min)
-//! box stop  = session end   + MUHURAT_BOX_STOP_TAIL_MINUTES  (60 min)
+//! box stop  = session end   + MUHURAT_BOX_STOP_TAIL_MINUTES  (60 min),
+//!             never before 16:30 IST (MUHURAT_BOX_STOP_NOT_BEFORE_IST_MINUTES)
 //! ```
 //!
 //! **Where the sessions come from.** Terraform's `muhurat_sessions` variable
@@ -53,6 +54,15 @@ pub const MUHURAT_BOX_START_LEAD_MINUTES: i64 = 60;
 /// the writers' flush and the evening drain run inside it, and from 16:25 IST
 /// the app's drain hold can keep the box up longer (`drain_hold`).
 pub const MUHURAT_BOX_STOP_TAIL_MINUTES: i64 = 60;
+
+/// The box never stops before this IST minute of the session's day: 16:30,
+/// the weekday stop (2026-12-24). The app writes the last candles of any
+/// session inside 09:00 to 15:45 only from 15:49:05, and leaves the open ones
+/// unwritten when it is stopped before 15:45, so a session that ends at 12:30
+/// (a drill Saturday) or 14:45 (Muhurat 2025) lost them. Costs at most a few
+/// box hours on a listed date. Pinned to the app's own copy by
+/// `shutdown_class`.
+pub const MUHURAT_BOX_STOP_NOT_BEFORE_IST_MINUTES: i64 = 990;
 
 /// One Muhurat date with its NSE session times (IST).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,9 +166,11 @@ pub fn box_window_utc(session: &MuhuratSession) -> (DateTime<Utc>, DateTime<Utc>
             // Unreachable: a fixed offset has no gaps or folds.
             .unwrap_or_else(|| Utc.from_utc_datetime(&session.date.and_time(t)))
     };
+    let not_before =
+        at(NaiveTime::MIN) + Duration::minutes(MUHURAT_BOX_STOP_NOT_BEFORE_IST_MINUTES);
     (
         at(session.start_ist) - Duration::minutes(MUHURAT_BOX_START_LEAD_MINUTES),
-        at(session.end_ist) + Duration::minutes(MUHURAT_BOX_STOP_TAIL_MINUTES),
+        (at(session.end_ist) + Duration::minutes(MUHURAT_BOX_STOP_TAIL_MINUTES)).max(not_before),
     )
 }
 
@@ -340,6 +352,26 @@ mod tests {
         // 13:05 IST = 07:35 UTC; 16:30 IST = 11:00 UTC.
         assert_eq!(start, utc(2026, 11, 8, 7, 35));
         assert_eq!(stop, utc(2026, 11, 8, 11, 0));
+    }
+
+    /// 2026-12-24: a session over before 15:30 keeps the box until 16:30 IST,
+    /// so its last candles are written.
+    #[test]
+    fn test_box_window_utc_never_stops_before_the_last_candles_are_written() {
+        for raw in [
+            "2026-05-16@09:15-12:30",
+            "2026-05-16@13:45-14:45",
+            "2026-05-16@14:05-15:30",
+        ] {
+            let schedule = parse_muhurat_sessions(raw);
+            let (_, stop) = box_window_utc(&schedule.sessions[0]);
+            assert_eq!(stop, utc(2026, 5, 16, 11, 0), "{raw}"); // 16:30 IST
+        }
+        // A full weekend market day runs one hour past 15:45, as any session.
+        let full = parse_muhurat_sessions("2026-05-16@09:00-15:45");
+        let (start, stop) = box_window_utc(&full.sessions[0]);
+        assert_eq!(start, utc(2026, 5, 16, 2, 30)); // 08:00 IST
+        assert_eq!(stop, utc(2026, 5, 16, 11, 15)); // 16:45 IST
     }
 
     #[test]

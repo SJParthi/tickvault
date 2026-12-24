@@ -38,6 +38,21 @@ pub(super) fn register_topup_metrics() {
     for reason in ["price_drift", "no_slot"] {
         metrics::counter!(TOPUP_REFUSED_COUNTER, "reason" => reason).increment(0);
     }
+    crate::contract_coverage::pre_register_contract_coverage_metrics();
+}
+
+/// Hands the finished attach to the day's by-name record
+/// ([`crate::contract_coverage`]). O(selection + sent), once, cold.
+pub(super) fn save_contract_names(
+    selection: &[SubscribeInstrument],
+    sent: &HashSet<(u64, u8)>,
+    pending: &[PendingTopUp],
+) {
+    let unanswered: HashSet<(u64, u8)> = pending
+        .iter()
+        .flat_map(|p| p.offered.iter().map(contract_identity))
+        .collect();
+    crate::contract_coverage::note_finished(selection, sent, &unanswered);
 }
 
 /// Publishes [`CONTRACTS_NOT_SUBSCRIBED_GAUGE`] and returns the count: every

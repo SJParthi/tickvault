@@ -30,7 +30,9 @@ use tickvault_trading::risk::types::{PositionInfo, RiskBreach};
 use tickvault_trading::safety_state::{PositionSnapshotEntry, SafetyLoadOutcome};
 use tracing::{info, warn};
 
-use super::{BookState, LegPnlKind, RuntimeCtx, SelfTestState, emit_leg_pnl, live_fill_arm};
+use super::{
+    BookState, LegPnlKind, RuntimeCtx, SelfTestState, emit_leg_pnl, live_fill_arm, square_off_arm,
+};
 
 /// Seconds without a price, in the session, after which a held position's
 /// last price no longer counts as its price.
@@ -60,7 +62,7 @@ pub(super) fn register_metrics() {
 }
 
 /// Whether prices are expected now: continuous trading on a trading day, or
-/// the published Muhurat session. O(1).
+/// the published Muhurat session (on a drill day not its break). O(1).
 pub(super) fn prices_expected(
     calendar: &TradingCalendar,
     now_utc_secs: i64,
@@ -70,7 +72,7 @@ pub(super) fn prices_expected(
     let Some(date) = chrono::DateTime::from_timestamp(ist_secs, 0).map(|dt| dt.date_naive()) else {
         return false;
     };
-    match calendar.muhurat_session_secs(date) {
+    match calendar.special_window_in_force(date, secs_of_day) {
         Some((start, end)) => (start..end).contains(&secs_of_day),
         None => {
             calendar.is_trading_day(date)
@@ -248,8 +250,12 @@ fn record_book_before_reset(risk: &RiskEngine, book: &mut BookState, ctx: &Runti
                 m,
             );
         }
-        let seq = i32::try_from(i).unwrap_or(i32::MAX);
-        record_cleared_position(ctx, (security_id, segment), pos, mark, now_ns, seq);
+        // `SquareOffArm::before_daily_reset` just wrote the row of a position
+        // its plan owns: one position, one `square_off` row.
+        if !square_off_arm::owns(ctx.square_off.as_ref(), (security_id, segment)) {
+            let seq = i32::try_from(i).unwrap_or(i32::MAX);
+            record_cleared_position(ctx, (security_id, segment), pos, mark, now_ns, seq);
+        }
     }
     live_fill_arm::refuse_waiting_exits(book, ctx, "daily_reset");
 }
@@ -513,6 +519,55 @@ mod tests {
         // The Sunday before.
         let sunday = midnight - 86_400;
         assert!(!prices_expected(&ctx.calendar, sunday + 36_000, 36_000));
+    }
+
+    /// The 90 minute break of a drill Saturday is quiet by plan: a position
+    /// held through it must not read as one whose price went missing.
+    #[test]
+    fn test_prices_expected_not_in_the_break_of_a_drill_day() {
+        use tickvault_common::config::{MuhuratTradingEntry, TradingConfig};
+        use tickvault_common::special_days::{
+            SpecialDayEntry, SpecialDayKind, SpecialSessionsConfig,
+        };
+        let trading = TradingConfig {
+            market_open_time: "09:00:00".to_owned(),
+            market_close_time: "15:30:00".to_owned(),
+            order_cutoff_time: "15:29:00".to_owned(),
+            data_collection_start: "09:00:00".to_owned(),
+            data_collection_end: "15:30:00".to_owned(),
+            timezone: "Asia/Kolkata".to_owned(),
+            max_orders_per_second: 10,
+            nse_holidays: vec![],
+            muhurat_trading_dates: vec![MuhuratTradingEntry {
+                date: "2026-05-16".to_owned(),
+                name: "Drill".to_owned(),
+                session_start_ist: "09:15".to_owned(),
+                session_end_ist: "12:30".to_owned(),
+            }],
+            nse_mock_trading_dates: vec![],
+        };
+        let special = SpecialSessionsConfig {
+            days: vec![SpecialDayEntry {
+                date: "2026-05-16".to_owned(),
+                kind: SpecialDayKind::Drill,
+                circular: "NSE/TEST".to_owned(),
+                break_start_ist: "10:00".to_owned(),
+                break_end_ist: "11:30".to_owned(),
+            }],
+            ..SpecialSessionsConfig::default()
+        };
+        let calendar = TradingCalendar::from_config(&trading)
+            .and_then(|c| c.with_special_days(&special))
+            .expect("calendar");
+        let midnight = chrono::NaiveDate::from_ymd_opt(2026, 5, 16)
+            .and_then(|d| d.and_hms_opt(0, 0, 0))
+            .map(|d| d.and_utc().timestamp() - i64::from(super::super::IST_UTC_OFFSET_SECONDS))
+            .expect("valid date");
+        let at = |sod: u32| prices_expected(&calendar, midnight + i64::from(sod), sod);
+        assert!(at(35_999));
+        assert!(!at(36_600), "ten minutes into the break");
+        assert!(at(41_400));
+        assert!(!at(45_000));
     }
 
     /// The reset writes one `square_off` row per open position, with its last

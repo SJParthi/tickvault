@@ -193,6 +193,8 @@ NSE + BSE held a **regular trading session on Sunday, Feb 1, 2026** for the Unio
 
 **Implication:** Your boot orchestrator must also support `extra_trading_days: []` in config — Saturdays/Sundays that become trading days. A "weekday + not-in-holiday-list" check is INSUFFICIENT.
 
+**How to enter one (added 2026-12-24).** Two rows in `config/base.toml`, typed from the NSE circular: a `[[trading.muhurat_trading_dates]]` row with the date and times (it starts the box, freezes deploys and arms the alarms; terraform's `muhurat_sessions` must carry the same line and be applied), and a `[[special_sessions.days]]` row with `kind = "full_day"` (or `"drill"`, with its break) and the circular number. A trading day the exchange cut short needs only a `kind = "cut_short"` row. The comments above `[special_sessions]` in `config/base.toml` show each shape.
+
 ### 4c. Expiry shifts when holiday lands on expiry day
 
 Two confirmed expiry shifts for 2026:

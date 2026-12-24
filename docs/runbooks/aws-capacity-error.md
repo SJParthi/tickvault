@@ -10,6 +10,13 @@
 - SSM Automation execution shows `Failed` state.
 - CloudTrail `StartInstances` event has `Error: InsufficientInstanceCapacity`.
 
+> **⚠ Corrected 2026-12-24:** the box is **r8g.large** (Graviton, 16 GiB) and
+> the zone is a Terraform variable (`availability_zone`). The t4g.medium and
+> c7i.large text below is history: c7i is an Intel type and cannot run this
+> build, and an 8 GB box is too small. With no capacity in the zone, wait and
+> retry (Option 1), then follow `aws-disaster-recovery.md` §5b steps 2 to 7 in
+> another zone; the disk does not move with the box.
+
 ## Why this happens
 
 AWS ap-south-1 has a finite hardware pool per AZ per instance type. On busy mornings, t4g.medium in `ap-south-1a` may be temporarily exhausted. AWS does not guarantee single-AZ capacity.

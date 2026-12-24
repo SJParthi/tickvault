@@ -4,10 +4,13 @@
 //! Two pointers beside the snapshots of `deploy_backup`:
 //! - `PREVIOUS`: what was installed just before the current deploy.
 //! - `LAST_GOOD`: the newest snapshot whose build was PROVEN. It moves only
-//!   at the start of a later deploy, when the app has been active for
-//!   [`PROVEN_SECS`] on exactly the installed files. So a build that reaches
-//!   ready and dies ten minutes later never becomes the last good one, and a
-//!   failed deploy can never replace it.
+//!   at the start of a later deploy, when the app is active on exactly the
+//!   installed files and has been for [`PROVEN_SECS`], or its build ran the
+//!   newest market session from the open to past the close
+//!   ([`session_proof`]; a deploy often starts a stopped server, so the app
+//!   itself is young then). So a build that reaches ready and dies ten
+//!   minutes later never becomes the last good one, and a failed deploy can
+//!   never replace it.
 //!
 //! The database is checked too: an earlier build that is up over a dead
 //! database is not called running ([`with_database`]).
@@ -54,6 +57,9 @@ const DATABASE_START_SECS: u64 = 180;
 /// About a minute for the database to answer after it is started.
 const DATABASE_POLLS: u32 = 12;
 type Result<T> = std::result::Result<T, String>;
+
+#[path = "session_proof.rs"]
+mod session_proof;
 
 fn failure(reason: &str) -> String {
     format!("DEPLOY_RESTORE: {reason}")
@@ -246,24 +252,35 @@ fn proven(root: &Path, snapshot: &Snapshot, host: &impl Host) -> Result<()> {
         .uptime_secs()
         .and_then(|now| now.checked_sub(unit.active_since_secs))
         .ok_or_else(|| failure("the app's running time is unknown"))?;
-    if up < PROVEN_SECS {
-        return Err(failure("the app has been active under 15 minutes"));
-    }
     let running = host.exe(unit.main_pid);
     if running.is_none() || running != identity(&root.join(APP)) {
         return Err(failure("the running binary is not the installed one"));
     }
-    let started = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|now| i64::try_from(now.as_secs().saturating_sub(up)).ok())
-        .ok_or_else(|| failure("the clock is unavailable"))?;
+    let started = if up >= PROVEN_SECS {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|now| i64::try_from(now.as_secs().saturating_sub(up)).ok())
+            .ok_or_else(|| failure("the clock is unavailable"))?
+    } else {
+        session_proof::newest_full_session(root)
+            .filter(|(build, _)| session_proof::is_build(&root.join(APP), build))
+            .map(|(_, started)| started)
+            .ok_or_else(|| {
+                failure(
+                    "the app has been active under 15 minutes and no whole session of this \
+                     build is in its log",
+                )
+            })?
+    };
     if snapshot
         .rows
         .iter()
         .any(|row| !row.name.starts_with(BINARIES) && row.modified.0 > started)
     {
-        return Err(failure("config or unit changed since the app started"));
+        return Err(failure(
+            "config or unit changed since the proven run started",
+        ));
     }
     Ok(())
 }
@@ -822,6 +839,61 @@ mod tests {
         host.script(steady("active", "running"));
         assert_eq!(restore(&host.root, &host), Ok(Outcome::Running));
         assert_eq!(host.installed(), all("A"), "neither B nor C");
+    }
+
+    /// Regression (2026-12-24): every deploy started a stopped server, so the
+    /// app was never 15 minutes old when judged, and a build that had run a
+    /// whole session never became the last good one.
+    #[test]
+    fn test_regression_a_whole_session_proves_a_build_on_a_just_started_server() {
+        use session_proof::tests::{A, write_log};
+        let session = [
+            ("2026-12-28T08:32:00", A),
+            ("2026-12-28T12:00:00", ""),
+            ("2026-12-28T15:46:00", ""),
+            ("2026-12-28T18:54:00", A),
+        ];
+        for (why, lines, installed, edited, proven) in [
+            ("a whole session", &session[..], A, false, true),
+            ("only the evening start", &session[3..], A, false, false),
+            (
+                "the session was another build's",
+                &session[..],
+                "B",
+                false,
+                false,
+            ),
+            (
+                "config edited after the session",
+                &session[..],
+                A,
+                true,
+                false,
+            ),
+        ] {
+            let host = TestBox::new();
+            host.install(installed);
+            write_log(&host.root, lines);
+            if edited {
+                host.write(CONFIG_FILE, "edited now");
+                File::options()
+                    .write(true)
+                    .open(host.root.join(CONFIG_FILE))
+                    .unwrap()
+                    .set_modified(UNIX_EPOCH + Duration::from_secs(1_798_460_000))
+                    .unwrap();
+            }
+            host.run_installed(70);
+            host.preserve();
+            assert_eq!(host.pointer(LAST_GOOD).is_some(), proven, "{why}");
+        }
+        // Not while the app is down, whatever it did in the session.
+        let host = TestBox::new();
+        host.install(A);
+        write_log(&host.root, &session);
+        host.script(vec![state("activating", "auto-restart", 0)]);
+        host.preserve();
+        assert_eq!(host.pointer(LAST_GOOD), None);
     }
 
     #[test]

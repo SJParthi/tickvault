@@ -5,6 +5,14 @@ use super::*;
 use tickvault_trading::brutex_host::Refusal;
 use tickvault_trading::brutex_host::engine::{BarInput, IntentKind, ReferenceDouble};
 
+/// The market-wide halt inside the chain (`chain_halt.rs`).
+#[path = "chain_halt_tests.rs"]
+mod halt_tests;
+
+/// `[price_bands]` through the whole chain.
+#[path = "chain_price_tests.rs"]
+mod price_bands;
+
 /// IST midnight of a trading day (a multiple of 86,400).
 const DAY: i64 = 1_779_321_600;
 const NS: i64 = 1_000_000_000;
@@ -53,6 +61,7 @@ fn params() -> ChainParams {
         band_bps: 1_000,
         participation_bps: 2_500,
         max_fill_seconds: 60,
+        option_updates: None,
     }
 }
 
@@ -96,6 +105,8 @@ struct Recorder {
     entry_then_exit: bool,
     /// Extra copies of each bar's order, in the same call.
     extra_copies: usize,
+    /// The newest tick handed over.
+    last_tick: Option<TickInput>,
     cols: Vec<String>,
 }
 
@@ -110,6 +121,7 @@ impl StrategyEngine for Recorder {
         Ok(())
     }
     fn on_tick(&mut self, tick: &TickInput, out: &mut IntentSink) {
+        self.last_tick = Some(*tick);
         if self.tick_intent {
             out.push(intent(tick.key, Side::Buy));
         }
@@ -164,6 +176,28 @@ fn intent(key: InstrumentKey, side: Side) -> OrderIntent {
 
 fn chain(engine: Recorder, with_spec: bool) -> LiveFillChain<Recorder> {
     LiveFillChain::new(engine, setup(with_spec), params(), (OPEN - 600) * NS).expect("chain")
+}
+
+/// The engine sees the packet's best bid and ask; an empty side and the open
+/// interest the tap does not carry are unknown, never 0.
+#[test]
+fn test_on_tap_hands_the_engine_the_best_quote() {
+    let mut c = chain(Recorder::default(), true);
+    let mut t = tap(OPEN + 1, (OPEN + 1) * NS + 300_000_000, 100.0, 10, 0);
+    c.on_tap(&t);
+    let seen = c.engine().last_tick.expect("a tick");
+    let (bid, ask) = (seen.best_bid.expect("bid"), seen.best_ask.expect("ask"));
+    assert_eq!((bid.price, bid.qty), (99.95, 100));
+    assert_eq!((ask.price, ask.qty), (100.05, 100));
+    assert_eq!(seen.open_interest, None);
+    t.exchange_secs += 1;
+    t.receipt_ist_ns += NS;
+    t.cum_volume += 10;
+    t.best_ask = 0.0;
+    t.best_bid_qty = 0;
+    c.on_tap(&t);
+    let seen = c.engine().last_tick.expect("a tick");
+    assert_eq!((seen.best_bid, seen.best_ask), (None, None));
 }
 
 /// One pass with a monotonic clock that agrees with the wall (no step).
@@ -759,10 +793,12 @@ fn test_regression_on_position_report_of_a_restored_position_marks_and_sells_it(
 
     let mut c = chain(seller(), true);
     c.on_position_report(&PositionReport {
+        signal_id: None,
         security_id: 2885,
         segment: 1,
         expected_shares: 0,
         runtime_net_shares: 10,
+        runtime_before_shares: None,
     });
     let mut f = Feed::new();
     f.drive(&mut c, (OPEN, OPEN + 125, 66), rising, 1_000);
@@ -1837,10 +1873,12 @@ fn test_regression_overlapping_exits_on_position_report_and_forget_unsent_resync
     };
     let mut c = chain(engine, true);
     c.on_position_report(&PositionReport {
+        signal_id: None,
         security_id: 2885,
         segment: 1,
         expected_shares: 0,
         runtime_net_shares: 10,
+        runtime_before_shares: None,
     });
     assert_eq!(c.counters().position_resyncs, 1);
     let mut f = Feed::new();
@@ -1897,10 +1935,12 @@ fn test_regression_a_short_first_exit_is_completed_by_the_overlapping_one() {
     let mut c = chain(engine, true);
     let mut runtime: i64 = 10;
     c.on_position_report(&PositionReport {
+        signal_id: None,
         security_id: 2885,
         segment: 1,
         expected_shares: 0,
         runtime_net_shares: runtime,
+        runtime_before_shares: None,
     });
     let mut f = Feed::new();
     // The 09:15 candle's exit fills 1 share a second for 5 seconds of its
@@ -2034,10 +2074,12 @@ fn test_regression_a_day_volume_unknown_mark_still_lets_an_exit_out() {
     };
     let mut c = chain(engine, true);
     c.on_position_report(&PositionReport {
+        signal_id: None,
         security_id: 2885,
         segment: 1,
         expected_shares: 0,
         runtime_net_shares: 10,
+        runtime_before_shares: None,
     });
     c.mark_volume_unknown(0);
     let mut f = Feed::new();
@@ -2633,10 +2675,12 @@ fn test_gate_a_exit_identical_to_switch_off() {
                 .engage(c.day(), crate::trade_safety::CAUSE_B);
         }
         c.on_position_report(&PositionReport {
+            signal_id: None,
             security_id: 2885,
             segment: 1,
             expected_shares: 0,
             runtime_net_shares: 10,
+            runtime_before_shares: None,
         });
         let mut f = Feed::new();
         f.drive(&mut c, (OPEN, OPEN + 130, 66), rising, 1_000);
@@ -2674,6 +2718,107 @@ fn test_gate_a_ignores_yesterdays_block() {
         );
         assert_eq!(c.counters().entries_blocked_feed_time, 0);
     }
+}
+
+/// The data gate, turned on with nothing known about the instrument: every
+/// entry is refused with its own reason and nothing is sent, while an exit is
+/// what it is with the gate off.
+#[test]
+fn test_quality_gate_refuses_entries_and_never_changes_an_exit() {
+    let run = |exits: bool, on: bool| {
+        let engine = Recorder {
+            emit_all: true,
+            exits,
+            side: exits.then_some(Side::Sell),
+            ..Recorder::default()
+        };
+        let mut c = chain(engine, true);
+        c.quality.configure(on, true);
+        if exits {
+            c.on_position_report(&PositionReport {
+                signal_id: None,
+                security_id: 2885,
+                segment: 1,
+                expected_shares: 0,
+                runtime_net_shares: 10,
+                runtime_before_shares: None,
+            });
+        }
+        let mut f = Feed::new();
+        f.drive(&mut c, (OPEN, OPEN + 130, 66), rising, 1_000);
+        (format!("{:?}", executions(&f.out)), events(&f.out))
+    };
+    let (sent, ev) = run(false, true);
+    assert_eq!(sent, "[]");
+    let refused = crate::contract_quality::gate::EntryBlock::NotLive.as_str();
+    assert!(
+        ev.iter()
+            .any(|e| { e.0 == LiveOrderEventKind::Reject && e.2.as_deref() == Some(refused) })
+    );
+    let (exit_off, _) = run(true, false);
+    let (exit_on, _) = run(true, true);
+    assert_ne!(exit_off, "[]");
+    assert_eq!(exit_on, exit_off);
+}
+
+/// Special market days: an entry on a mock session is refused at decide, and
+/// an exit is never changed by the rule.
+#[test]
+fn test_special_day_gate_refuses_entries_and_never_an_exit() {
+    use tickvault_common::special_days::{
+        DayKind, EntryGate, OrderDay, REASON_MOCK_SESSION, SpecialSessionsConfig,
+    };
+    let rules = SpecialSessionsConfig {
+        order_rules_enabled: true,
+        ..SpecialSessionsConfig::default()
+    };
+    let mock = OrderDay {
+        kind: DayKind::Mock,
+        windows: None,
+    };
+    let shut = EntryGate::for_day(&rules, "any", Some(mock));
+    let run = |gate: EntryGate, exits: bool| {
+        let engine = if exits {
+            Recorder {
+                emit_all: true,
+                exits: true,
+                side: Some(Side::Sell),
+                ..Recorder::default()
+            }
+        } else {
+            emitting()
+        };
+        let mut c = chain(engine, true);
+        c.special_day = gate;
+        if exits {
+            c.on_position_report(&PositionReport {
+                signal_id: None,
+                security_id: 2885,
+                segment: 1,
+                expected_shares: 0,
+                runtime_net_shares: 10,
+                runtime_before_shares: None,
+            });
+        }
+        let mut f = Feed::new();
+        f.drive(&mut c, (OPEN, OPEN + 130, 66), rising, 1_000);
+        let refused = events(&f.out)
+            .iter()
+            .filter(|e| e.2.as_deref() == Some(REASON_MOCK_SESSION))
+            .count();
+        (executions(&f.out), refused)
+    };
+    // Entries: sent with the rule off, all refused on a mock day.
+    let (sent, refused) = run(EntryGate::OFF, false);
+    assert!(!sent.is_empty() && refused == 0);
+    let (sent, refused) = run(shut, false);
+    assert!(sent.is_empty() && refused > 0);
+    // Exits: identical either way.
+    let (off, _) = run(EntryGate::OFF, true);
+    let (on, refused) = run(shut, true);
+    assert!(!on.is_empty() && on.iter().all(|x| x.exit));
+    assert_eq!(format!("{on:?}"), format!("{off:?}"));
+    assert_eq!(refused, 0);
 }
 
 /// Gate B: an entry already held when the alarm fires is refused at its
@@ -2723,10 +2868,12 @@ fn test_gate_b_refuses_held_entry_before_any_mutation_and_held_exit_finishes() {
     // The chain counted the exit against an entry the runtime never booked.
     assert!(c.net_shares[0] < 0, "{}", c.net_shares[0]);
     c.on_position_report(&PositionReport {
+        signal_id: None,
         security_id: 2885,
         segment: 1,
         expected_shares: c.net_shares[0],
         runtime_net_shares: 0,
+        runtime_before_shares: None,
     });
     assert_eq!(c.net_shares[0], 0, "resynced to what the runtime holds");
 }
@@ -2898,4 +3045,418 @@ fn test_concurrent_late_ticks_b1_then_b2_never_masks_b1() {
 #[test]
 fn test_concurrent_late_ticks_b2_then_b1_never_masks_b1() {
     assert_concurrent_late_buckets_both_refused(false);
+}
+
+/// F&O ban list at decide: a new position in a listed stock is refused with a
+/// Decision and a Reject row; index options, unlisted stocks and every exit
+/// (selling a long, buying back a sold option) go on as before.
+#[test]
+fn test_fno_ban_refuses_only_new_positions_in_a_listed_stock() {
+    use crate::fno_ban::tests::{DAY_START, gate_with, rows};
+    let fno = |id: u64| InstrumentKey {
+        security_id: id,
+        exchange_segment: 2,
+    };
+    // 1 = NIFTY option, 2 = SAIL option, 4 = M&M option.
+    let keys = [fno(1), fno(2), fno(4)];
+    let mut s = setup(false);
+    s.universe = keys.to_vec();
+    for k in keys {
+        s.contracts.insert(
+            k,
+            ContractSpec {
+                tick_paise: 5,
+                lot_size: 1,
+                symbol: format!("C{}", k.security_id),
+            },
+        );
+    }
+    let open = DAY_START + 33_300;
+    let mut c =
+        LiveFillChain::new(Recorder::default(), s, params(), (open - 600) * NS).expect("chain");
+    c.first_seen_secs.iter_mut().for_each(|v| *v = i64::MIN);
+    let run = |c: &mut LiveFillChain<Recorder>, k: InstrumentKey, kind: IntentKind, side: Side| {
+        let bar = ClosedBar {
+            key: k,
+            frame_index: 1,
+            frame_secs: 60,
+            bucket_open_secs: open,
+            bucket_end_secs: open + 60,
+            open: 100.0,
+            high: 100.0,
+            low: 100.0,
+            close: 100.0,
+            volume: 1_000,
+            tick_count: 1,
+            last_tick_exchange_secs: open + 59,
+            last_tick_receipt_ns: (open + 59) * NS,
+            close_by: CloseBy::Clock,
+            trigger_ns: (open + 61) * NS,
+            close_delay_ns: NS,
+        };
+        let mut i = intent(k, side);
+        i.kind = kind;
+        c.decide(&i, &bar);
+        let mut out = Vec::new();
+        c.drain_outputs(|o| out.push(o));
+        events(&out)
+            .into_iter()
+            .map(|e| (e.0, e.2))
+            .collect::<Vec<_>>()
+    };
+    let refused = |why: &str| {
+        vec![
+            (LiveOrderEventKind::Decision, None),
+            (LiveOrderEventKind::Reject, Some(why.to_owned())),
+        ]
+    };
+    let held = vec![
+        (LiveOrderEventKind::Decision, None),
+        (LiveOrderEventKind::Built, None),
+    ];
+    // Switch off: today's behaviour, whatever the list says.
+    assert_eq!(run(&mut c, keys[1], IntentKind::Entry, Side::Buy), held);
+    c.ban = gate_with(&rows(), Some(&["SAIL"]));
+    for side in [Side::Buy, Side::Sell] {
+        assert_eq!(run(&mut c, keys[0], IntentKind::Entry, side), held);
+        assert_eq!(
+            run(&mut c, keys[1], IntentKind::Entry, side),
+            refused("fno_ban")
+        );
+        assert_eq!(run(&mut c, keys[2], IntentKind::Entry, side), held);
+    }
+    // Exits of the banned stock, both directions (far beyond what the held
+    // entry above could make of the position).
+    c.net_shares[1] = 1_000;
+    assert_eq!(run(&mut c, keys[1], IntentKind::Exit, Side::Sell), held);
+    c.net_shares[1] = -1_000;
+    assert_eq!(run(&mut c, keys[1], IntentKind::Exit, Side::Buy), held);
+    // No valid list: no stock is clear, an index still is.
+    c.ban = gate_with(&rows(), None);
+    assert_eq!(
+        run(&mut c, keys[2], IntentKind::Entry, Side::Buy),
+        refused("fno_ban_unknown")
+    );
+    assert_eq!(run(&mut c, keys[0], IntentKind::Entry, Side::Buy), held);
+}
+
+#[path = "contract_close_gate_tests.rs"]
+mod contract_close_gate_tests;
+
+/// No new trade in an option whose price is not updating.
+#[path = "option_updates_tests.rs"]
+mod option_updates_tests;
+
+/// The exit watch (`[live_fill.exit_watch]`) driven through this chain.
+#[path = "chain_exits_tests.rs"]
+mod exit_watch;
+
+/// Overnight changes at decide: a new position in a changed or unchecked name
+/// is refused with a Decision and a Reject row; an unchanged name and every
+/// exit go on as before.
+#[test]
+fn test_overnight_gate_refuses_only_new_positions_in_a_changed_name() {
+    use crate::overnight_changes::tests::{DAY_START, gate_with};
+    let fno = |id: u64| InstrumentKey {
+        security_id: id,
+        exchange_segment: 2,
+    };
+    // 2 = SAIL option (changed), 3 = NTPC option, 7 = in no file of today.
+    let keys = [fno(2), fno(3), fno(7)];
+    let mut s = setup(false);
+    s.universe = keys.to_vec();
+    for k in keys {
+        s.contracts.insert(
+            k,
+            ContractSpec {
+                tick_paise: 5,
+                lot_size: 1,
+                symbol: format!("C{}", k.security_id),
+            },
+        );
+    }
+    let open = DAY_START + 33_300;
+    let mut c =
+        LiveFillChain::new(Recorder::default(), s, params(), (open - 600) * NS).expect("chain");
+    c.first_seen_secs.iter_mut().for_each(|v| *v = i64::MIN);
+    let run = |c: &mut LiveFillChain<Recorder>, k: InstrumentKey, kind: IntentKind, side: Side| {
+        let bar = ClosedBar {
+            key: k,
+            frame_index: 1,
+            frame_secs: 60,
+            bucket_open_secs: open,
+            bucket_end_secs: open + 60,
+            open: 100.0,
+            high: 100.0,
+            low: 100.0,
+            close: 100.0,
+            volume: 1_000,
+            tick_count: 1,
+            last_tick_exchange_secs: open + 59,
+            last_tick_receipt_ns: (open + 59) * NS,
+            close_by: CloseBy::Clock,
+            trigger_ns: (open + 61) * NS,
+            close_delay_ns: NS,
+        };
+        let mut i = intent(k, side);
+        i.kind = kind;
+        c.decide(&i, &bar);
+        let mut reasons = Vec::new();
+        c.drain_outputs(|o| {
+            if let ChainOutput::Event(e) = o {
+                reasons.push(e.reason);
+            }
+        });
+        reasons
+    };
+    let held: Vec<Option<String>> = vec![None, None];
+    let refused = |why: &str| vec![None, Some(why.to_owned())];
+    // Switch off: today's behaviour, whatever the morning found.
+    assert_eq!(run(&mut c, keys[0], IntentKind::Entry, Side::Buy), held);
+    c.overnight = gate_with(&["SAIL"], &[], true);
+    for side in [Side::Buy, Side::Sell] {
+        assert_eq!(
+            run(&mut c, keys[0], IntentKind::Entry, side),
+            refused("overnight_change")
+        );
+        assert_eq!(
+            run(&mut c, keys[2], IntentKind::Entry, side),
+            refused("overnight_unchecked")
+        );
+        assert_eq!(run(&mut c, keys[1], IntentKind::Entry, side), held);
+    }
+    // Exits of the changed name, both directions (far beyond what the held
+    // entry above could make of the position).
+    c.net_shares[0] = 1_000;
+    assert_eq!(run(&mut c, keys[0], IntentKind::Exit, Side::Sell), held);
+    c.net_shares[0] = -1_000;
+    assert_eq!(run(&mut c, keys[0], IntentKind::Exit, Side::Buy), held);
+}
+
+/// Trades handed over after a restart (`restart_safe`).
+#[path = "chain_restart_tests.rs"]
+mod restart_tests;
+
+// ---------------------------------------------------------------------------
+// The owner's trading buttons: stop all, pause one strategy, close everything.
+// ---------------------------------------------------------------------------
+
+use tickvault_common::owner_control::{Action, RuntimeHalt, RuntimeReport};
+
+/// Switches the chain's own buttons on, with a state file of its own.
+fn owner_on(c: &LiveFillChain<Recorder>, tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("tv-owner-chain-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    c.owner_control()
+        .load(&dir.join("s.json"), (OPEN - 600) * NS);
+    dir
+}
+
+fn owner_rejects(out: &[ChainOutput], reason: &str) -> Vec<LiveOrderEvent> {
+    out.iter()
+        .filter_map(|o| match o {
+            ChainOutput::Event(e) if e.reason.as_deref() == Some(reason) => Some((**e).clone()),
+            _ => None,
+        })
+        .filter(|e| e.event == LiveOrderEventKind::Reject)
+        .collect()
+}
+
+/// A stop, or a pause of this strategy, refuses every new entry with its own
+/// reason; pausing another strategy changes nothing.
+#[test]
+fn test_owner_stop_and_pause_refuse_entries_and_another_strategys_pause_does_not() {
+    for (tag, action, reason) in [
+        (
+            "stop",
+            Action::Stop,
+            Some(crate::owner_trading::REASON_OWNER_STOP),
+        ),
+        (
+            "pause",
+            Action::Pause {
+                recipe: "toy".into(),
+            },
+            Some(crate::owner_trading::REASON_OWNER_PAUSED),
+        ),
+        (
+            "other",
+            Action::Pause {
+                recipe: "someone-else".into(),
+            },
+            None,
+        ),
+    ] {
+        let mut c = chain(emitting(), true);
+        let dir = owner_on(&c, tag);
+        assert!(
+            c.owner_control()
+                .apply(&action, "r1", (OPEN - 60) * NS)
+                .is_ok()
+        );
+        let mut f = Feed::new();
+        f.drive(&mut c, (OPEN, OPEN + 130, 66), rising, 1_000);
+        assert!(
+            c.engine().bars.len() > 1,
+            "a paused strategy keeps its candles"
+        );
+        match reason {
+            Some(r) => {
+                assert!(executions(&f.out).is_empty(), "{tag}");
+                assert!(!owner_rejects(&f.out, r).is_empty(), "{tag}");
+            }
+            None => assert!(!executions(&f.out).is_empty(), "{tag}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A stop never touches an exit.
+#[test]
+fn test_owner_stop_lets_the_strategys_exit_through() {
+    let engine = Recorder {
+        emit_all: true,
+        exits: true,
+        side: Some(Side::Sell),
+        ..Recorder::default()
+    };
+    let mut c = chain(engine, true);
+    let dir = owner_on(&c, "exit");
+    assert!(
+        c.owner_control()
+            .apply(&Action::Stop, "r1", (OPEN - 60) * NS)
+            .is_ok()
+    );
+    c.on_position_report(&PositionReport {
+        signal_id: None,
+        security_id: 2885,
+        segment: 1,
+        expected_shares: 0,
+        runtime_net_shares: 10,
+        runtime_before_shares: None,
+    });
+    let mut f = Feed::new();
+    f.drive(&mut c, (OPEN, OPEN + 130, 66), rising, 1_000);
+    let x = executions(&f.out);
+    assert!(!x.is_empty() && x.iter().all(|e| e.exit), "{x:?}");
+    assert_eq!(c.net_shares[0], 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An entry held when the owner stops, and still held when he resumes, was
+/// decided before the resume: it is refused, not filled.
+#[test]
+fn test_owner_resume_never_fires_an_entry_decided_before_it() {
+    let engine = Recorder {
+        entry_then_exit: true,
+        ..Recorder::default()
+    };
+    let mut c = chain(engine, true);
+    let dir = owner_on(&c, "held");
+    let mut f = Feed::new();
+    f.drive(&mut c, (OPEN, OPEN + 60, 0), |_| 100.0, 1_000);
+    f.drive(&mut c, (OPEN + 60, OPEN + 110, 0), |_| 100.0, 0);
+    assert_eq!(c.held_orders(), 1, "the entry waits for volume");
+    let owner = c.owner_control();
+    let now = (OPEN + 110) * NS;
+    let seq = owner.apply(&Action::Stop, "r1", now).map(|a| a.seq);
+    owner.note_runtime(RuntimeReport {
+        at_ist_ns: now,
+        seq: owner.seq(),
+        halt: RuntimeHalt::Owner,
+        loss_limit_broken: false,
+        open_positions: 0,
+    });
+    assert!(
+        owner
+            .apply(
+                &Action::Resume {
+                    seq: seq.unwrap_or_default()
+                },
+                "r2",
+                now
+            )
+            .is_ok()
+    );
+    f.drive(&mut c, (OPEN + 110, OPEN + 200, 5), |_| 100.0, 1_000);
+    let refused = owner_rejects(&f.out, crate::owner_trading::REASON_OWNER_STOP);
+    assert_eq!(refused.len(), 1, "{:?}", events(&f.out));
+    assert_eq!(refused[0].seq, 2);
+    assert!(executions(&f.out).iter().all(|x| x.exit));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Close everything: one exit for all that is held, long or short, through
+/// the ordinary worst-case fill; nothing for a flat book or a missing price.
+#[test]
+fn test_owner_close_everything_exits_what_is_held_and_nothing_else() {
+    for net in [10_i64, -7, 0] {
+        let mut c = chain(Recorder::default(), true);
+        let dir = owner_on(&c, &format!("close{net}"));
+        c.on_position_report(&PositionReport {
+            signal_id: None,
+            security_id: 2885,
+            segment: 1,
+            expected_shares: 0,
+            runtime_net_shares: net,
+            runtime_before_shares: None,
+        });
+        let mut f = Feed::new();
+        f.drive(&mut c, (OPEN, OPEN + 100, 0), rising, 1_000);
+        assert!(executions(&f.out).is_empty(), "nothing before the press");
+        assert!(
+            c.owner_control()
+                .apply(&Action::CloseAll, "r1", (OPEN + 100) * NS)
+                .is_ok()
+        );
+        // No price for a minute: nothing can be closed.
+        f.drive(&mut c, (OPEN + 100, OPEN + 101, 0), rising, 0);
+        f.drive(&mut c, (OPEN + 101, OPEN + 140, 70), rising, 1_000);
+        let x = executions(&f.out);
+        if net == 0 {
+            assert!(x.is_empty(), "{x:?}");
+        } else {
+            assert!(!x.is_empty(), "{:?}", events(&f.out));
+            assert!(x.iter().all(|e| e.exit), "{x:?}");
+            assert_eq!(x[0].side, if net > 0 { Side::Sell } else { Side::Buy });
+            assert_eq!(x[0].qty, net.abs());
+            assert_eq!(c.net_shares[0], 0, "flat, never reversed");
+            assert!(events(&f.out).iter().any(|e| {
+                e.0 == LiveOrderEventKind::Decision
+                    && e.2.as_deref() == Some(crate::owner_trading::REASON_OWNER_CLOSE)
+            }));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Buyers for only part of it: each exit takes what the seconds traded and
+/// the next one asks for the rest, never more than is held.
+#[test]
+fn test_owner_close_everything_repeats_until_flat_when_volume_is_thin() {
+    let mut c = chain(Recorder::default(), true);
+    let dir = owner_on(&c, "thin");
+    c.on_position_report(&PositionReport {
+        signal_id: None,
+        security_id: 2885,
+        segment: 1,
+        expected_shares: 0,
+        runtime_net_shares: 100,
+        runtime_before_shares: None,
+    });
+    assert!(
+        c.owner_control()
+            .apply(&Action::CloseAll, "r1", (OPEN - 60) * NS)
+            .is_ok()
+    );
+    let mut f = Feed::new();
+    // 4 shares a second, so one share a second is ours: over a minute per
+    // exit, well short of 100.
+    f.drive(&mut c, (OPEN, OPEN + 400, 70), |_| 100.0, 4);
+    let x = executions(&f.out);
+    assert!(x.len() > 1, "more than one exit: {x:?}");
+    let sold: i64 = x.iter().map(|e| e.filled_qty).sum();
+    assert_eq!(sold, 100, "{x:?}");
+    assert_eq!(c.net_shares[0], 0);
+    let _ = std::fs::remove_dir_all(&dir);
 }

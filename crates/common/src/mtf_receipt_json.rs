@@ -374,4 +374,29 @@ mod tests {
         }
         assert_eq!(ExpectShape(Shape::Scalar).to_string(), "an MTF proof");
     }
+
+    #[test]
+    fn test_a_proof_of_the_wrong_shape_reads_as_unknown_or_is_refused() {
+        assert_eq!(MtfHistory::default().0, Value::Array(Vec::new()));
+        for text in ["null", "true", "-3", "3", "1.5", r#""x""#, "[1,2]"] {
+            let v: MtfLeverage = serde_json::from_str(text).expect("read");
+            assert_eq!(v.0, Value::Null, "{text}");
+        }
+        for text in ["true", r#""x""#, "[1,2]", r#"{"a":1}"#] {
+            let v: MtfScalar = serde_json::from_str(text).expect("read");
+            assert_eq!(v.0, Value::Null, "{text}");
+        }
+        for text in ["-3", "3", "1.5"] {
+            let v: MtfScalar = serde_json::from_str(text).expect("read");
+            assert!(v.0.is_number(), "{text}");
+        }
+        let v: MtfHistory = serde_json::from_str(r#"{"a":1}"#).expect("read");
+        assert_eq!(v.0, Value::Null);
+        let mut not_a_map = serde_json::Deserializer::from_str("[1]");
+        let err = deserialize_mtf_leverage_map(&mut not_a_map).expect_err("refused");
+        assert!(err.to_string().contains("NSE equity leverage map"), "{err}");
+        let bytes = serde::de::value::BytesDeserializer::<serde::de::value::Error>::new(b"x");
+        let err = MtfScalar::deserialize(bytes).err().expect("refused");
+        assert!(err.to_string().contains("an MTF proof"), "{err}");
+    }
 }

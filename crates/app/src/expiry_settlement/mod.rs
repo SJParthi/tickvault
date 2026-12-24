@@ -1,0 +1,698 @@
+//! Paper options still held on their last day (feature item 38, 2026-12-24).
+//!
+//! The daily reset wipes the paper book, so an option nobody managed to sell
+//! used to vanish with its profit or loss. Now:
+//!
+//! 1. just before the reset, and at a start that finds yesterday's unwiped
+//!    book, every option and future still open is saved (`store`);
+//! 2. a small background task looks the contract up (`contract`) and, for an
+//!    index option that expired that day, reads what it traded at (`traded`)
+//!    and saves that too: those candles leave the database a day later;
+//! 3. once the exchange's final settlement price is in `[expiry_settlement]`
+//!    it books the worse of the two readings (`worth`) and writes a `settle`
+//!    row to `live_order_events`.
+//!
+//! It only records. No order is placed, changed, stopped or cancelled, and the
+//! risk book, the day's profit and the loss limit are not touched: by the time
+//! a final price exists that day's book is gone. A stock option (settled in
+//! shares) and a future are refused by name, never valued at zero.
+//!
+//! # Where this differs from brutex
+//!
+//! brutex settles against "the official index close". A SEBI circular of
+//! October 2026 (link in `config/base.toml`; seen as a quote, not opened)
+//! takes the expiry value from the last 30 minutes' average prices of the
+//! index's shares, so the input here is the exchange's FINAL SETTLEMENT PRICE.
+//! The rest is in `worth` and `traded`.
+//!
+//! # Cost
+//!
+//! Nothing per tick or per order. At the reset: O(positions of the day) and
+//! one small file write, only when something is open. The task wakes every
+//! `PASS_INTERVAL_SECS` outside 09:00-15:50 IST, lists one small folder and
+//! does O(waiting positions) work.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use chrono::NaiveDate;
+use tickvault_common::config::ApplicationConfig;
+use tickvault_common::constants::{
+    TICK_PERSIST_END_SECS_OF_DAY_IST, TICK_PERSIST_START_SECS_OF_DAY_IST,
+};
+use tickvault_common::error_code::ErrorCode;
+use tickvault_common::expiry_settlement_config::ExpirySettlementConfig;
+use tickvault_common::types::ExchangeSegment;
+use tickvault_storage::live_order_events_persistence::{
+    LIVE_ORDER_EVENTS_FEED_DHAN, LiveOrderEvent, LiveOrderEventKind, LiveOrderMode, LiveOrderSide,
+};
+use tickvault_storage::off_worker::off_worker;
+use tickvault_trading::risk::engine::RiskEngine;
+use tickvault_trading::risk::types::PositionInfo;
+use tickvault_trading::safety_state::SafetyLoadOutcome;
+use tokio::sync::mpsc;
+use tracing::{error, info, warn};
+
+use self::contract::{NextStep, find_contract, next_step};
+use self::store::{Leftover, LeftoverDay, LeftoverState};
+use self::worth::{HeldOption, LastDayPrices, worth_at_expiry};
+use crate::dhan_contract_universe::ContractRow;
+
+mod contract;
+mod store;
+mod traded;
+mod worth;
+
+/// Between two passes of the settling task, seconds.
+const PASS_INTERVAL_SECS: u64 = 300;
+/// The last session candles are sealed and stored by this much after the
+/// session's end, seconds; no pass runs before it.
+const AFTER_CLOSE_WAIT_SECS: u32 = 300;
+/// The folder beside the trading safety file.
+const STATE_FOLDER: &str = "expiry-settlement";
+/// The recipe column of a settle row: the book does not keep which strategy
+/// opened a position.
+const ROW_RECIPE: &str = "expiry_settlement";
+/// Positions named one by one in the log; the file and the rows name them all.
+const LOGGED_POSITIONS: usize = 20;
+const DAY_SECS: i64 = 86_400;
+const NANOS_PER_SEC: i64 = 1_000_000_000;
+/// The option's prices are read again on every pass up to this many days after
+/// the last day (late rows can still widen the range); later only when none
+/// were ever read. `candles_1s` stays in the database for about one day.
+const REREAD_DAYS: i64 = 1;
+/// The final row is stamped this much after the awaiting row.
+const FINAL_ROW_LATER_NANOS: i64 = 1_000;
+
+fn state_dir(safety_file: &Path) -> PathBuf {
+    safety_file
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(STATE_FOLDER)
+}
+
+/// An IST day ordinal (days since 1970-01-01) as a date.
+fn date_of(day_ordinal: i64) -> Option<NaiveDate> {
+    chrono::DateTime::from_timestamp(day_ordinal.checked_mul(DAY_SECS)?, 0).map(|d| d.date_naive())
+}
+
+/// The entry value of the shares still held, paise; 0 when the average price
+/// cannot give one.
+fn entry_value_paise(avg_entry_price: f64, shares: i64) -> i64 {
+    /// Rs 1,000 crore: far above any paper position, and exact in an `f64`.
+    const TOP_PAISE: f64 = 1.0e12;
+    let paise = (avg_entry_price * 100.0 * shares.unsigned_abs() as f64).round();
+    if paise.is_finite() && (1.0..=TOP_PAISE).contains(&paise) {
+        paise as i64
+    } else {
+        0
+    }
+}
+
+/// A position as it is saved; `None` when nothing is held or it is not an
+/// option or future (the self-test's index position, a share).
+fn leftover_of(
+    security_id: u64,
+    segment: ExchangeSegment,
+    info: &PositionInfo,
+) -> Option<Leftover> {
+    if info.net_lots == 0 || !matches!(segment, ExchangeSegment::NseFno | ExchangeSegment::BseFno) {
+        return None;
+    }
+    let lot_size = i64::from(info.lot_size.max(1));
+    let net_shares = i64::from(info.net_lots).saturating_mul(lot_size);
+    Some(Leftover {
+        security_id,
+        segment,
+        net_shares,
+        lot_size,
+        entry_value_paise: entry_value_paise(info.avg_entry_price, net_shares),
+        contract: None,
+        traded: None,
+        state: LeftoverState::Saved,
+        waiting_row_sent: false,
+        final_row_sent: false,
+    })
+}
+
+/// Saves what is about to be forgotten. A failure is logged with every
+/// position, so the log is then the only copy.
+fn save_leftovers(dir: &Path, day: NaiveDate, open: Vec<Leftover>, found: &'static str) {
+    if open.is_empty() {
+        return;
+    }
+    for p in open.iter().take(LOGGED_POSITIONS) {
+        warn!(
+            code = ErrorCode::RiskGapPositionPnl.code_str(),
+            source = "paper_position_open_at_day_end",
+            security_id = p.security_id,
+            segment = p.segment.as_str(),
+            shares = p.net_shares,
+            entry_value_paise = p.entry_value_paise,
+            %day,
+            found,
+            "an option or future was still held when the paper day ended (paper only)"
+        );
+    }
+    let count = open.len();
+    let now = crate::live_fill::wall_ist_ns();
+    let saved = off_worker(|| store::add_to_day(dir, day, now, open));
+    match saved {
+        Ok((added, moved_aside)) => {
+            info!(%day, open = count, added, found, "leftover paper positions kept for settlement");
+            if let Some(why) = moved_aside {
+                error!(
+                    code = ErrorCode::RiskGapPositionPnl.code_str(),
+                    source = "expiry_settlement_file_unreadable",
+                    %day,
+                    why,
+                    "the day's leftover file could not be read; it was moved aside and a new \
+                     one started"
+                );
+            }
+        }
+        Err(err) => error!(
+            code = ErrorCode::RiskGapPositionPnl.code_str(),
+            source = "expiry_settlement_not_saved",
+            %day,
+            open = count,
+            %err,
+            "leftover paper positions could NOT be saved; the lines above are the only record"
+        ),
+    }
+}
+
+/// Before the daily reset wipes the paper book: saves every option and future
+/// still open. `previous_epoch` is the day of the reset before this one, so
+/// the book is the day after's. Nothing without the switch, without a state
+/// folder, or with nothing open.
+pub(crate) fn note_reset(
+    config: &ApplicationConfig,
+    safety_file: Option<&Path>,
+    risk: &RiskEngine,
+    previous_epoch: i64,
+) {
+    let Some(safety_file) = safety_file.filter(|_| config.expiry_settlement.enabled) else {
+        return;
+    };
+    let open: Vec<Leftover> = risk
+        .position_keys()
+        .filter_map(|(id, segment)| {
+            leftover_of(id, segment, risk.position_in_segment(id, segment)?)
+        })
+        .collect();
+    if let Some(day) = date_of(previous_epoch.saturating_add(1)) {
+        save_leftovers(&state_dir(safety_file), day, open, "daily_reset");
+    }
+}
+
+/// At a start: the safety file is from before the last daily reset, so its
+/// positions are not restored. Saves the options and futures among them.
+pub(crate) fn note_not_carried(
+    config: &ApplicationConfig,
+    safety_file: &Path,
+    outcome: &SafetyLoadOutcome,
+    current_epoch: i64,
+) {
+    let SafetyLoadOutcome::Loaded(held) = outcome else {
+        return;
+    };
+    if !config.expiry_settlement.enabled || held.reset_epoch >= current_epoch {
+        return;
+    }
+    let open: Vec<Leftover> = held
+        .risk
+        .positions
+        .iter()
+        .filter_map(|p| leftover_of(p.security_id, p.exchange_segment, &p.info))
+        .collect();
+    // The day after its last reset; the earlier of the two when the file was
+    // saved past midnight, before a reset that waited for a Muhurat evening.
+    let day = held.ist_day_ordinal.min(held.reset_epoch.saturating_add(1));
+    if let Some(day) = date_of(day) {
+        save_leftovers(&state_dir(safety_file), day, open, "start_after_the_reset");
+    }
+}
+
+/// Starts the settling task. Nothing without the switch or a state folder.
+pub(crate) fn spawn(
+    config: &Arc<ApplicationConfig>,
+    safety_file: Option<&Path>,
+    events: Option<&mpsc::Sender<LiveOrderEvent>>,
+) {
+    let Some(safety_file) = safety_file.filter(|_| config.expiry_settlement.enabled) else {
+        return;
+    };
+    let dir = state_dir(safety_file);
+    let config = Arc::clone(config);
+    // Weak: the row writer stops when its last real sender goes.
+    let events = events.map(mpsc::Sender::downgrade);
+    let _handle = tokio::spawn(async move {
+        let db = &config.questdb;
+        let facts = StoredFacts {
+            exec_url: format!("http://{}:{}/exec", db.host, db.http_port),
+        };
+        let mut memo = Memo::default();
+        loop {
+            let now = crate::live_fill::wall_ist_ns();
+            if pass_allowed(now) {
+                let sender = events.as_ref().and_then(mpsc::WeakSender::upgrade);
+                let cfg = &config.expiry_settlement;
+                run_pass(&dir, cfg, &facts, sender.as_ref(), now, &mut memo).await;
+            }
+            tokio::time::sleep(Duration::from_secs(PASS_INTERVAL_SECS)).await;
+        }
+    });
+}
+
+/// The days whose leftover file changed in the last `days` days. A settle row
+/// is stamped on the day the position was held, so a final price typed in weeks
+/// later adds a row to an old day; the evening copy of the order tables
+/// (`order_records_boot`) looks at these days again. A folder that cannot be
+/// read is none, with a warning. Blocking, O(files).
+pub(crate) fn days_changed_within(safety_file: &Path, days: u64) -> Vec<NaiveDate> {
+    let within = Duration::from_secs(days.saturating_mul(DAY_SECS.unsigned_abs()));
+    store::recently_changed_days(&state_dir(safety_file), SystemTime::now(), within).unwrap_or_else(
+        |err| {
+            warn!(
+                code = ErrorCode::RiskGapPositionPnl.code_str(),
+                source = "expiry_settlement_folder_unreadable",
+                %err,
+                "the leftover positions folder cannot be read; a late settlement may miss \
+                 tonight's copy of the order tables"
+            );
+            Vec::new()
+        },
+    )
+}
+
+/// Outside the capture window and the minutes its last candles need. O(1).
+fn pass_allowed(now_ist_nanos: i64) -> bool {
+    let secs = now_ist_nanos.div_euclid(NANOS_PER_SEC).rem_euclid(DAY_SECS);
+    let busy = i64::from(TICK_PERSIST_START_SECS_OF_DAY_IST)
+        ..i64::from(TICK_PERSIST_END_SECS_OF_DAY_IST + AFTER_CLOSE_WAIT_SECS);
+    !busy.contains(&secs)
+}
+
+/// What a pass reads from outside this module.
+trait Facts {
+    /// The contract file of `day`.
+    fn contracts(&self, day: NaiveDate) -> Option<Arc<Vec<ContractRow>>>;
+    /// The lowest and highest price of the contract on `day`, paise.
+    fn traded(
+        &self,
+        day: NaiveDate,
+        security_id: u64,
+        segment: ExchangeSegment,
+    ) -> impl Future<Output = Result<(i64, i64), String>> + Send;
+}
+
+/// The real sources: the day's contract file and QuestDB.
+struct StoredFacts {
+    exec_url: String,
+}
+
+impl Facts for StoredFacts {
+    fn contracts(&self, day: NaiveDate) -> Option<Arc<Vec<ContractRow>>> {
+        match crate::dhan_contract_universe::read_contract_artifact(&day.to_string()) {
+            Ok(rows) => Some(rows),
+            Err(err) => {
+                info!(%day, %err, "no contract file for a day with leftover positions yet");
+                None
+            }
+        }
+    }
+
+    async fn traded(
+        &self,
+        day: NaiveDate,
+        security_id: u64,
+        segment: ExchangeSegment,
+    ) -> Result<(i64, i64), String> {
+        traded::read_traded_range(&self.exec_url, day, security_id, segment).await
+    }
+}
+
+/// What this process has already finished or said.
+#[derive(Debug, Default)]
+struct Memo {
+    finished: HashSet<NaiveDate>,
+    told: HashSet<NaiveDate>,
+}
+
+/// Moves every unfinished position of `held` as far as it can go. With
+/// `reread` the option's prices are read again although a range is saved.
+async fn settle_day<F: Facts + Sync>(
+    held: &mut LeftoverDay,
+    cfg: &ExpirySettlementConfig,
+    facts: &F,
+    reread: bool,
+) {
+    let day = held.day;
+    let rows = if held
+        .positions
+        .iter()
+        .any(|p| p.waits() && p.contract.is_none())
+    {
+        facts.contracts(day)
+    } else {
+        None
+    };
+    for p in held.positions.iter_mut().filter(|p| p.waits()) {
+        if p.contract.is_none() {
+            let Some(rows) = rows.as_deref() else {
+                p.state = LeftoverState::Awaiting {
+                    why: "contract_file_missing".to_owned(),
+                };
+                continue;
+            };
+            match find_contract(rows, p.security_id, p.segment, day) {
+                Ok(found) => p.contract = Some(found),
+                Err(why) => {
+                    p.state = LeftoverState::Refused {
+                        why: why.to_owned(),
+                    };
+                    continue;
+                }
+            }
+        }
+        let Some(contract) = p.contract.as_ref() else {
+            continue;
+        };
+        let strike_paise = contract.strike_paise;
+        let rates = cfg.exit_fee_rates(p.segment.as_str(), contract.expiry_ymd);
+        let step = match next_step(contract, day, cfg) {
+            NextStep::Record(LeftoverState::Awaiting { why }) => Err(why),
+            NextStep::Record(state) => {
+                p.state = state;
+                continue;
+            }
+            NextStep::WorkOut { call, final_price } => Ok((call, final_price)),
+        };
+        if p.entry_value_paise <= 0 {
+            p.state = LeftoverState::Refused {
+                why: "entry_price_unusable".to_owned(),
+            };
+            continue;
+        }
+        // Read before the final price is known: the 1-second candles leave
+        // the database about a day later, the price may be typed in after.
+        let not_read = if reread || p.traded.is_none() {
+            match facts.traded(day, p.security_id, p.segment).await {
+                Ok((low, high)) => {
+                    p.traded = Some(
+                        p.traded
+                            .map_or((low, high), |(l, h)| (l.min(low), h.max(high))),
+                    );
+                    None
+                }
+                Err(why) if why == traded::NO_STORED_PRICE && p.traded.is_some() => None,
+                Err(why) => Some(why),
+            }
+        } else {
+            None
+        };
+        let worked_out = match (step, p.traded, not_read) {
+            (Err(why), _, _) | (Ok(_), _, Some(why)) => Err(why),
+            (Ok(_), None, None) => Err(traded::NO_STORED_PRICE.to_owned()),
+            (Ok((call, final_price)), Some((lowest_traded, highest_traded)), None) => {
+                let option = HeldOption {
+                    call,
+                    strike_paise,
+                    net_shares: p.net_shares,
+                    entry_value_paise: p.entry_value_paise,
+                };
+                let prices = LastDayPrices {
+                    final_price,
+                    lowest_traded,
+                    highest_traded,
+                };
+                worth_at_expiry(&option, &prices, rates).map_err(str::to_owned)
+            }
+        };
+        p.state = match worked_out {
+            Ok(worth) => LeftoverState::Settled { worth },
+            Err(why) => LeftoverState::Awaiting { why },
+        };
+    }
+}
+
+/// The `live_order_events` row of one position: `seq` 0 while it waits, 1 for
+/// the end of it. The same file always gives the same key, so a row sent twice
+/// replaces itself.
+fn settle_row(held: &LeftoverDay, index: i64, p: &Leftover) -> LiveOrderEvent {
+    let shares = p.net_shares.saturating_abs();
+    let last = !p.waits();
+    let mut row = LiveOrderEvent {
+        ts_ist_nanos: held.saved_ist_nanos.saturating_add(if last {
+            FINAL_ROW_LATER_NANOS
+        } else {
+            0
+        }),
+        event: LiveOrderEventKind::Settle,
+        signal_id: held.saved_ist_nanos.max(0).saturating_add(index),
+        seq: i32::from(last),
+        feed: LIVE_ORDER_EVENTS_FEED_DHAN,
+        mode: LiveOrderMode::Paper,
+        recipe: ROW_RECIPE.to_owned(),
+        recipe_version: 0,
+        security_id: i64::try_from(p.security_id).unwrap_or(i64::MAX),
+        segment: p.segment,
+        symbol: p
+            .contract
+            .as_ref()
+            .map(contract::LeftoverContract::label)
+            .unwrap_or_default(),
+        // The side that closes it.
+        side: if p.net_shares < 0 {
+            LiveOrderSide::Buy
+        } else {
+            LiveOrderSide::Sell
+        },
+        qty: shares,
+        slot_paise: 0,
+        candle_start_ist_nanos: None,
+        candle_end_ist_nanos: None,
+        last_tick_exchange_ist_nanos: None,
+        last_tick_receipt_ist_nanos: None,
+        close_by: None,
+        decision_ist_nanos: None,
+        best_bid_paise: None,
+        best_bid_qty: None,
+        best_ask_paise: None,
+        best_ask_qty: None,
+        ltp_paise: None,
+        second_volume: None,
+        limit_paise: None,
+        limit_bound: None,
+        queue_wait_us: None,
+        feed_lag_us: None,
+        api_rtt_us: None,
+        order_id: None,
+        exchange_order_ist_nanos: None,
+        exchange_trade_ist_nanos: None,
+        fill_qty: None,
+        fill_price_paise: None,
+        avg_price_paise: None,
+        remainder_qty: Some(shares),
+        model_price_paise: None,
+        worse_than_model: None,
+        reason: None,
+        charges_paise: None,
+        tick_paise: None,
+        lot_size: Some(p.lot_size),
+        participation_bps: None,
+        max_fill_seconds: None,
+    };
+    if shares > 0 && p.entry_value_paise > 0 {
+        row.avg_price_paise = Some(p.entry_value_paise / shares);
+    }
+    row.reason = Some(match &p.state {
+        LeftoverState::Saved => "saved".to_owned(),
+        LeftoverState::RunsOn => "runs_on".to_owned(),
+        LeftoverState::Awaiting { why } => format!("awaiting:{why}"),
+        LeftoverState::Refused { why } => format!("refused:{why}"),
+        LeftoverState::Settled { worth: w } => {
+            row.remainder_qty = Some(0);
+            row.fill_qty = Some(shares);
+            row.fill_price_paise = Some(w.unit_paise);
+            row.charges_paise = w.fees_paise;
+            let net = w
+                .net_paise
+                .map_or_else(|| format!("unknown:{}", w.fees_note), |n| n.to_string());
+            format!(
+                "settled:{};final={};intrinsic={};worst={};gross={};net={net}",
+                w.basis.as_str(),
+                w.final_price_paise,
+                w.intrinsic_paise,
+                w.worst_traded_paise,
+                w.gross_paise,
+            )
+        }
+    });
+    row
+}
+
+/// Hands over the rows that are due. A full or absent writer leaves them for
+/// the next pass.
+fn send_rows(held: &mut LeftoverDay, events: Option<&mpsc::Sender<LiveOrderEvent>>) {
+    let Some(events) = events else {
+        return;
+    };
+    for (i, index) in (0..held.positions.len()).zip(0i64..) {
+        let Some(p) = held.positions.get(i) else {
+            return;
+        };
+        let last = match p.state {
+            LeftoverState::Awaiting { .. } if !p.waiting_row_sent => false,
+            LeftoverState::Settled { .. } | LeftoverState::Refused { .. } if !p.final_row_sent => {
+                true
+            }
+            _ => continue,
+        };
+        if events.try_send(settle_row(held, index, p)).is_err() {
+            return;
+        }
+        if let Some(p) = held.positions.get_mut(i) {
+            if last {
+                p.final_row_sent = true;
+            } else {
+                p.waiting_row_sent = true;
+            }
+        }
+    }
+}
+
+/// One pass over every day that still has something to settle.
+async fn run_pass<F: Facts + Sync>(
+    dir: &Path,
+    cfg: &ExpirySettlementConfig,
+    facts: &F,
+    events: Option<&mpsc::Sender<LiveOrderEvent>>,
+    now_ist_nanos: i64,
+    memo: &mut Memo,
+) {
+    let days = match off_worker(|| store::saved_days(dir)) {
+        Ok(days) => days,
+        Err(err) => {
+            error!(
+                code = ErrorCode::RiskGapPositionPnl.code_str(),
+                source = "expiry_settlement_folder_unreadable",
+                %err,
+                "the leftover positions folder cannot be listed; tried again next pass"
+            );
+            return;
+        }
+    };
+    let today = date_of(now_ist_nanos.div_euclid(NANOS_PER_SEC * DAY_SECS));
+    for day in days {
+        if memo.finished.contains(&day) {
+            continue;
+        }
+        let mut held = match off_worker(|| store::load_day(dir, day)) {
+            Ok(held) => held,
+            Err(why) => {
+                if memo.told.insert(day) {
+                    error!(
+                        code = ErrorCode::RiskGapPositionPnl.code_str(),
+                        source = "expiry_settlement_file_unreadable",
+                        %day,
+                        why,
+                        "a day's leftover file cannot be read; its positions are not settled"
+                    );
+                }
+                continue;
+            }
+        };
+        let before = held.clone();
+        let reread = today.is_some_and(|t| t.signed_duration_since(day).num_days() <= REREAD_DAYS);
+        settle_day(&mut held, cfg, facts, reread).await;
+        report_changes(&before, &held);
+        send_rows(&mut held, events);
+        if held != before
+            && let Err(err) = off_worker(|| store::save_progress(dir, &mut held))
+        {
+            error!(
+                code = ErrorCode::RiskGapPositionPnl.code_str(),
+                source = "expiry_settlement_not_saved",
+                %day,
+                %err,
+                "a day's progress could not be saved; it is worked out again next pass"
+            );
+            continue;
+        }
+        if held.positions.iter().all(Leftover::finished) {
+            memo.finished.insert(day);
+        } else if today.is_some_and(|t| t > day) && memo.told.insert(day) {
+            warn_still_waiting(&held);
+        }
+    }
+}
+
+/// One line per position that was settled or refused in this pass.
+fn report_changes(before: &LeftoverDay, after: &LeftoverDay) {
+    for (old, new) in before.positions.iter().zip(&after.positions) {
+        if old.state == new.state {
+            continue;
+        }
+        let symbol = new
+            .contract
+            .as_ref()
+            .map(contract::LeftoverContract::label)
+            .unwrap_or_default();
+        match &new.state {
+            LeftoverState::Settled { worth } => info!(
+                day = %after.day,
+                symbol,
+                shares = new.net_shares,
+                basis = worth.basis.as_str(),
+                unit_paise = worth.unit_paise,
+                gross_paise = worth.gross_paise,
+                net_paise = ?worth.net_paise,
+                fees_note = worth.fees_note,
+                "a paper option held to its last day is settled (paper only)"
+            ),
+            LeftoverState::Refused { why } => warn!(
+                code = ErrorCode::RiskGapPositionPnl.code_str(),
+                source = "expiry_settlement_refused",
+                day = %after.day,
+                security_id = new.security_id,
+                symbol,
+                shares = new.net_shares,
+                why,
+                "a paper position held to its last day has no result here; it is unknown, \
+                 not zero (paper only)"
+            ),
+            LeftoverState::Saved | LeftoverState::Awaiting { .. } | LeftoverState::RunsOn => {}
+        }
+    }
+}
+
+/// Once per process and day: what is still missing from an earlier day.
+fn warn_still_waiting(held: &LeftoverDay) {
+    for p in &held.positions {
+        let LeftoverState::Awaiting { why } = &p.state else {
+            continue;
+        };
+        warn!(
+            code = ErrorCode::RiskGapPositionPnl.code_str(),
+            source = "expiry_settlement_still_waiting",
+            day = %held.day,
+            security_id = p.security_id,
+            symbol = p
+                .contract
+                .as_ref()
+                .map(contract::LeftoverContract::label)
+                .unwrap_or_default(),
+            shares = p.net_shares,
+            why,
+            "a paper option held to its last day is still not settled; a missing final price \
+             is typed into [expiry_settlement] in config/base.toml (paper only)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests;

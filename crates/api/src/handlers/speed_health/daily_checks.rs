@@ -1,8 +1,10 @@
 //! "Daily checks": one line for each check that runs after the close, with
 //! the last day it answered for and what it said. One bounded row per table.
 //!
-//! The long-candle check saves a row only for what it finds wrong, so its
-//! clean days are read from the "day passed" marker file it writes instead.
+//! The long-candle check saves one row for the run itself and one for each
+//! thing it finds wrong. The run's row is read when the day has one; a day
+//! without it (before 2026-12-24, or a row that could not be saved) is read
+//! from its findings and the "day passed" marker file.
 //! A check with no saved answer is grey, never green.
 
 use std::path::Path;
@@ -28,6 +30,11 @@ const DAILY_MARKER_DIR: &str = "data/state/daily";
 const LONG_CANDLE_MARKER_PREFIX: &str = "tf-consistency-";
 const MARKER_SUFFIX: &str = ".marker";
 
+/// The `tf` of the 1-second sample's findings, which share the long-candle
+/// check's table. A few a day are expected there, and none is about a long
+/// candle. The app crate owns the name; the same test pins it.
+const SECONDS_SAMPLE_TF: &str = "1s_to_1m";
+
 /// Most marker files looked at: about 400 are kept.
 const MARKER_SCAN_MAX: usize = 4_096;
 
@@ -37,8 +44,6 @@ pub(crate) struct DailyChecks {
     pub long_candles: QueryOutcome,
     /// The newest day the long-candle check passed.
     pub long_candles_passed: Option<NaiveDate>,
-    /// The row the newest long-candle run wrote about itself.
-    pub long_candles_run: QueryOutcome,
     pub option_month: QueryOutcome,
     pub report_card: QueryOutcome,
 }
@@ -61,28 +66,15 @@ fn since(ist_now: i64) -> String {
     ist_literal(ist_now - CONSERVATION_LOOKBACK_DAYS * SECS_PER_DAY)
 }
 
-/// The app's 1-second sample writes its findings under this `tf`. It is
-/// another check, with a few differences a day by design.
-const SECONDS_SAMPLE_TF: &str = "1s_to_1m";
-
-/// The newest day with a long-candle finding. The row every run writes about
-/// itself is not a finding, so a clean day has none.
+/// The newest day's row about the run itself, or one of its findings when the
+/// day has no such row. Rows are never counted: the run's own is one of them.
+/// The 1-second sample's findings are left out.
 fn long_candles_sql(ist_now: i64) -> String {
     format!(
-        "SELECT trading_date_ist, count() findings FROM {TF_CONSISTENCY_AUDIT_TABLE} \
-         WHERE ts >= '{}' AND feed = 'dhan' AND category != '{RUN_SUMMARY_CATEGORY}' \
-         AND tf != '{SECONDS_SAMPLE_TF}' GROUP BY trading_date_ist \
-         ORDER BY trading_date_ist DESC LIMIT 1",
-        since(ist_now)
-    )
-}
-
-/// What the newest long-candle run said about itself.
-fn long_candles_run_sql(ist_now: i64) -> String {
-    format!(
-        "SELECT trading_date_ist, run_status, buckets_compared, findings \
+        "SELECT trading_date_ist, run_status, findings, buckets_compared, \
+         CASE WHEN category = '{RUN_SUMMARY_CATEGORY}' THEN 1 ELSE 0 END is_run \
          FROM {TF_CONSISTENCY_AUDIT_TABLE} WHERE ts >= '{}' AND feed = 'dhan' \
-         AND category = '{RUN_SUMMARY_CATEGORY}' ORDER BY ts DESC LIMIT 1",
+         AND tf <> '{SECONDS_SAMPLE_TF}' ORDER BY trading_date_ist DESC, is_run DESC LIMIT 1",
         since(ist_now)
     )
 }
@@ -123,23 +115,21 @@ fn newest_marker_day(dir: &Path, prefix: &str) -> Option<NaiveDate> {
         .max()
 }
 
-/// Reads all of them at once; the marker folder is listed off the async workers.
+/// Reads all four at once; the marker folder is listed off the async workers.
 pub(super) async fn read_daily_checks(
     client: &reqwest::Client,
     base_url: &str,
     ist_now: i64,
 ) -> DailyChecks {
-    let (cross, long, long_run, month, card) = (
+    let (cross, long, month, card) = (
         cross_verify_sql(ist_now, CONSERVATION_LOOKBACK_DAYS),
         long_candles_sql(ist_now),
-        long_candles_run_sql(ist_now),
         option_month_sql(ist_now),
         report_card_sql(ist_now),
     );
-    let (cross_verify, long_candles, long_candles_run, option_month, report_card, passed) = tokio::join!(
+    let (cross_verify, long_candles, option_month, report_card, passed) = tokio::join!(
         query_rows(client, base_url, &cross),
         query_rows(client, base_url, &long),
-        query_rows(client, base_url, &long_run),
         query_rows(client, base_url, &month),
         query_rows(client, base_url, &card),
         tokio::task::spawn_blocking(|| {
@@ -150,7 +140,6 @@ pub(super) async fn read_daily_checks(
         cross_verify,
         long_candles,
         long_candles_passed: passed.ok().flatten(),
-        long_candles_run,
         option_month,
         report_card,
     }
@@ -277,65 +266,48 @@ fn judge_report_card(columns: &[String], row: &[Value]) -> Answer {
     }
 }
 
-/// What the newest long-candle run said, for a day with no finding row and no
-/// pass marker: a run that could not answer leaves neither, and nor does one
-/// whose finding rows the database refused. Without this an older good day
-/// would still read green. `None` for an unknown answer, and when the run row
-/// cannot be read (the table gains the column with the first run).
-fn newest_run(run: &QueryOutcome) -> Option<(NaiveDate, Answer)> {
-    let QueryOutcome::Rows { columns, rows } = run else {
-        return None;
-    };
-    let row = rows.first()?;
-    let (words, light) = match cell_text(columns, row, "run_status") {
-        "pass" => ("all match", Light::Green),
-        "mismatch" => ("differences found", Light::Red),
-        "blind" => ("nothing could be compared", Light::Amber),
-        "degraded" => ("the check did not finish", Light::Amber),
-        "no_data" => ("no candles to compare", Light::Grey),
-        _ => return None,
-    };
-    let detail = format!(
-        "{} candles compared · {} differences",
-        cell_count(columns, row, "buckets_compared"),
-        cell_count(columns, row, "findings"),
-    );
-    Some((cell_day(columns, row)?, answer(words, light, detail)))
-}
-
-/// The long-candle check: the newest of "a day with findings" (rows), "a day
-/// that passed" (marker) and "a day with neither" (the run's own row). A day
-/// with findings and a marker passed on a later run.
+/// The long-candle check: the newest of the saved row and "a day that passed"
+/// (marker). For the same day the run's own row decides; a day with only
+/// findings and a marker passed on a later run.
 fn long_candles_tile(checks: &DailyChecks, ist_now: i64) -> Tile {
     const LABEL: &str = "Long candles match the 1-minute ones";
     let QueryOutcome::Rows { columns, rows } = &checks.long_candles else {
         return row_tile(LABEL, &checks.long_candles, ist_now, judge_long_candles);
     };
     let found = rows.first().and_then(|row| cell_day(columns, row));
-    if let Some((day, answer)) = newest_run(&checks.long_candles_run)
-        && found
-            .max(checks.long_candles_passed)
-            .is_none_or(|known| day > known)
-    {
-        return dated_tile(LABEL, Some(day), answer, ist_now);
-    }
+    let run_row = rows
+        .first()
+        .is_some_and(|row| !cell_text(columns, row, "run_status").is_empty());
     match checks.long_candles_passed {
-        Some(passed) if found.is_none_or(|day| passed >= day) => dated_tile(
-            LABEL,
-            Some(passed),
-            answer("all match", Light::Green, String::new()),
-            ist_now,
-        ),
+        Some(passed) if found.is_none_or(|day| passed > day || (passed == day && !run_row)) => {
+            dated_tile(
+                LABEL,
+                Some(passed),
+                answer("all match", Light::Green, String::new()),
+                ist_now,
+            )
+        }
         _ => row_tile(LABEL, &checks.long_candles, ist_now, judge_long_candles),
     }
 }
 
 fn judge_long_candles(columns: &[String], row: &[Value]) -> Answer {
-    answer(
-        &format!("{} differences found", cell_count(columns, row, "findings")),
-        Light::Red,
-        String::new(),
-    )
+    let count = |name| cell_count(columns, row, name);
+    let detail = format!("{} candles compared", count("buckets_compared"));
+    match cell_text(columns, row, "run_status") {
+        "pass" => answer("all match", Light::Green, detail),
+        "mismatch" => answer(
+            &format!("{} differences found", count("findings")),
+            Light::Red,
+            detail,
+        ),
+        "degraded" => answer("the check did not finish", Light::Amber, detail),
+        "blind" => answer("nothing could be compared", Light::Amber, detail),
+        "no_data" => answer("no candles to compare", Light::Grey, detail),
+        // A finding without the run's own row.
+        "" => answer("differences found", Light::Red, String::new()),
+        other => answer(&short_text(other), Light::Grey, detail),
+    }
 }
 
 /// One line per check.
@@ -376,7 +348,6 @@ impl DailyChecks {
             cross_verify: QueryOutcome::Unreachable,
             long_candles: QueryOutcome::Unreachable,
             long_candles_passed: None,
-            long_candles_run: QueryOutcome::Unreachable,
             option_month: QueryOutcome::Unreachable,
             report_card: QueryOutcome::Unreachable,
         }
@@ -413,14 +384,6 @@ mod tests {
         NaiveDate::parse_from_str(text, "%Y-%m-%d").expect("date")
     }
 
-    fn run_row(d: &str, status: &str) -> QueryOutcome {
-        one_row(&[
-            ("trading_date_ist", day(d)),
-            ("run_status", json!(status)),
-            ("buckets_compared", json!(0)),
-        ])
-    }
-
     fn good_day() -> DailyChecks {
         DailyChecks {
             cross_verify: one_row(&[
@@ -432,7 +395,6 @@ mod tests {
             ]),
             long_candles: no_rows(),
             long_candles_passed: Some(date("2026-10-30")),
-            long_candles_run: run_row("2026-10-30", "pass"),
             option_month: one_row(&[
                 ("trading_date_ist", day("2026-10-30")),
                 ("verdict", json!("clean")),
@@ -471,7 +433,6 @@ mod tests {
             cross_verify: no_rows(),
             long_candles: no_rows(),
             long_candles_passed: None,
-            long_candles_run: no_rows(),
             option_month: no_rows(),
             report_card: no_rows(),
         };
@@ -574,7 +535,8 @@ mod tests {
 
     #[test]
     fn test_long_candles_use_the_newer_of_findings_and_pass() {
-        let found = |d: &str| one_row(&[("trading_date_ist", day(d)), ("findings", json!(1_500))]);
+        // A finding row of a day with no row about the run itself.
+        let found = |d: &str| one_row(&[("trading_date_ist", day(d)), ("run_status", Value::Null)]);
         let mut checks = good_day();
         checks.long_candles = found("2026-10-29");
         assert_eq!(long_candles_tile(&checks, NOW).status, Light::Green);
@@ -587,39 +549,45 @@ mod tests {
         checks.long_candles_passed = Some(date("2026-10-29"));
         let tile = long_candles_tile(&checks, NOW);
         assert_eq!(tile.status, Light::Red);
-        assert_eq!(tile.value, "2026-10-30: 1,500 differences found");
+        assert_eq!(tile.value, "2026-10-30: differences found");
     }
 
-    /// A run that could compare nothing leaves no finding and no marker, so
-    /// the day before it stayed on the page in green.
+    /// The check also saves one row per run. Counted as a finding, it made a
+    /// day that could not be checked read "1 differences found".
     #[test]
-    fn test_regression_a_run_that_could_not_answer_is_not_hidden_by_an_older_pass() {
+    fn test_regression_the_run_row_is_an_answer_and_never_counted_as_a_finding() {
+        let run = |status: &str, findings: u64| {
+            one_row(&[
+                ("trading_date_ist", day("2026-10-30")),
+                ("run_status", json!(status)),
+                ("findings", json!(findings)),
+                ("buckets_compared", json!(90_000)),
+            ])
+        };
         let mut checks = good_day();
         checks.long_candles_passed = Some(date("2026-10-29"));
-        for (status, light, words) in [
-            ("blind", Light::Amber, "nothing could be compared"),
-            ("degraded", Light::Amber, "the check did not finish"),
-            ("no_data", Light::Grey, "no candles to compare"),
-            // The database refused the finding rows, then took the run's row.
-            ("mismatch", Light::Red, "differences found"),
-            // The marker file could not be written.
-            ("pass", Light::Green, "all match"),
+        for (status, findings, value, light) in [
+            ("pass", 0, "all match", Light::Green),
+            ("mismatch", 1_500, "1,500 differences found", Light::Red),
+            ("degraded", 0, "the check did not finish", Light::Amber),
+            ("blind", 0, "nothing could be compared", Light::Amber),
+            ("no_data", 0, "no candles to compare", Light::Grey),
         ] {
-            checks.long_candles_run = run_row("2026-10-30", status);
+            checks.long_candles = run(status, findings);
             let tile = long_candles_tile(&checks, NOW);
-            assert_eq!(tile.value, format!("2026-10-30: {words}"));
+            assert_eq!(tile.value, format!("2026-10-30: {value}"));
             assert_eq!(tile.status, light, "{status}");
         }
-        // A finding or a pass of the same day says more than its run row.
-        checks.long_candles_run = run_row("2026-10-30", "blind");
+        // The same day's pass file never covers a run that found something.
         checks.long_candles_passed = Some(date("2026-10-30"));
-        assert_eq!(long_candles_tile(&checks, NOW).status, Light::Green);
-        checks.long_candles_passed = None;
-        checks.long_candles = one_row(&[
-            ("trading_date_ist", day("2026-10-30")),
-            ("findings", json!(3)),
-        ]);
+        checks.long_candles = run("mismatch", 2);
         assert_eq!(long_candles_tile(&checks, NOW).status, Light::Red);
+        let sql = long_candles_sql(NOW);
+        assert!(!sql.contains("count("), "{sql}");
+        assert!(sql.contains("category = 'run_summary'") && sql.contains("is_run DESC"));
+        // The 1-second sample saves its expected few differences in the same
+        // table; on a day with no run row one of them read as a red long candle.
+        assert!(sql.contains("AND tf <> '1s_to_1m'"), "{sql}");
     }
 
     #[test]
@@ -647,7 +615,6 @@ mod tests {
         for sql in [
             cross_verify_sql(NOW, CONSERVATION_LOOKBACK_DAYS),
             long_candles_sql(NOW),
-            long_candles_run_sql(NOW),
             option_month_sql(NOW),
             report_card_sql(NOW),
         ] {
@@ -659,22 +626,6 @@ mod tests {
             cross_verify_sql(NOW, 1)
                 .contains("ORDER BY trading_date_ist DESC, differs DESC, attempt_at DESC")
         );
-    }
-
-    /// Every run writes a row about itself, and the 1-second sample shares the
-    /// table: counted as findings, a day whose check could not finish read
-    /// "1 differences found".
-    #[test]
-    fn test_regression_long_candles_sql_counts_only_long_candle_findings() {
-        let sql = long_candles_sql(NOW);
-        assert!(sql.contains("AND category != 'run_summary'"), "{sql}");
-        assert!(sql.contains("AND tf != '1s_to_1m'"), "{sql}");
-        let path = format!(
-            "{}/../app/src/tf_consistency_seconds.rs",
-            env!("CARGO_MANIFEST_DIR")
-        );
-        let app = std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{path}: {err}"));
-        assert!(app.contains(&format!("SECONDS_TF_LABEL: &str = \"{SECONDS_SAMPLE_TF}\"")));
     }
 
     #[test]
@@ -699,6 +650,10 @@ mod tests {
         let markers = read("daily_task_marker.rs");
         assert!(markers.contains(&format!("DAILY_MARKER_DIR: &str = \"{DAILY_MARKER_DIR}\"")));
         assert!(markers.contains(&format!("MARKER_SUFFIX: &str = \"{MARKER_SUFFIX}\"")));
+        assert!(
+            read("tf_consistency_seconds.rs")
+                .contains(&format!("SECONDS_TF_LABEL: &str = \"{SECONDS_SAMPLE_TF}\""))
+        );
         let task = LONG_CANDLE_MARKER_PREFIX.trim_end_matches('-');
         assert!(
             read("tf_consistency_boot.rs")

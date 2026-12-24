@@ -571,14 +571,21 @@ fn spawn_order_runtime_with_shutdown(
         } = params;
         // LF-6b: like the mark receiver, the paper-command receiver survives
         // inner respawns behind a tokio Mutex.
-        let (live_fill_rx, live_fill_events, live_fill_positions) = match live_fill {
+        let (live_fill_rx, live_fill_events, live_fill_positions, square_off) = match live_fill {
             Some(link) => (
                 Some(Arc::new(tokio::sync::Mutex::new(link.cmds))),
                 Some(link.events),
                 Some(link.positions),
+                link.square_off.map(Arc::new),
             ),
-            None => (None, None, None),
+            None => (None, None, None, None),
         };
+        // Settles paper options still held on their expiry day (records only).
+        crate::expiry_settlement::spawn(
+            &config,
+            safety_state_path.as_deref(),
+            live_fill_events.as_ref(),
+        );
         // The mark receiver survives inner respawns behind a tokio Mutex —
         // the inner run holds the guard for its lifetime; an (unwind-build)
         // death releases it for the respawn.
@@ -610,7 +617,10 @@ fn spawn_order_runtime_with_shutdown(
                 leg_pnl_tx: leg_pnl_tx.clone(),
                 live_fill_events: live_fill_events.clone(),
                 live_fill_positions: live_fill_positions.clone(),
+                square_off: square_off.clone(),
                 safety: crate::trade_safety::default_switch(),
+                ban: crate::fno_ban::default_gate(),
+                owner: crate::owner_trading::default_control(),
                 safety_state_path: safety_state_path.clone(),
             };
             let mark_rx_shared = Arc::clone(&mark_rx);
@@ -661,10 +671,12 @@ fn spawn_order_runtime_with_shutdown(
                 .saturating_mul(1_u64 << consecutive_abnormal_exits.saturating_sub(1).min(8))
                 .min(ORDER_RUNTIME_RESPAWN_BACKOFF_CAP_SECS);
             // E2 honesty: PAPER fills / self-test orders never traverse the
-            // broadcast — a respawn (or process restart) SILENTLY zeroes the
-            // paper book + day P&L. In the socket-free shape NOTHING replays
-            // (no WAL capture); once the gated live re-arm lands, replayed
-            // REAL-account fill frames surface as loud orphan warns.
+            // broadcast, so nothing replays them. The respawned run restores
+            // the paper book, day P&L, halt and open orders from the safety
+            // file (same day only); what was booked after the file's last
+            // write is lost, and a missing file starts an empty book. Once
+            // the gated live re-arm lands, replayed REAL-account fill frames
+            // for untracked orders surface as loud orphan warns.
             error!(
                 code = ErrorCode::OmsGapDryRunSafety.code_str(),
                 // The ONE OMS-GAP-06 site that pages: the CloudWatch filter
@@ -675,10 +687,10 @@ fn spawn_order_runtime_with_shutdown(
                 reason,
                 backoff_secs,
                 consecutive_abnormal_exits,
-                "OMS-GAP-06: order runtime task died — respawning with a FRESH paper book. \
-                 PAPER positions + day P&L are in-RAM only and are silently ZEROED by this \
-                 respawn; replayed REAL-account fill frames on the fresh book surface as \
-                 loud orphan warns"
+                "OMS-GAP-06: order runtime task died — respawning. PAPER positions and day \
+                 P&L are restored from the last saved safety file of today; a fill booked \
+                 after that save is lost, and with no file the book starts empty. Replayed \
+                 REAL-account fill frames for untracked orders surface as loud orphan warns"
             );
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
@@ -716,9 +728,16 @@ struct RuntimeCtx {
             crate::live_fill::chain::PositionReport,
         >,
     >,
+    /// The strategy's square-off, for what the chain could not close.
+    square_off: Option<Arc<crate::live_fill::session_bells::SquareOffPlan>>,
     /// The trade-safety switch (UTC-SAFETY, §28.7): gates C and D read it
     /// for entries only. `trade_safety::SWITCH` in production.
     safety: &'static crate::trade_safety::SafetySwitch,
+    /// NSE's F&O ban list gate, read for entries only (`fno_ban::GATE` in
+    /// production, off by default).
+    ban: &'static crate::fno_ban::BanGate,
+    /// The owner's stop, pause and close buttons.
+    owner: &'static tickvault_common::owner_control::OwnerControl,
     /// Optional on-disk crash-safe daily persistence path.
     safety_state_path: Option<std::path::PathBuf>,
 }
@@ -726,6 +745,15 @@ struct RuntimeCtx {
 // LF-6b: the live paper fill chain's arm (paper commands → dry-run OMS).
 #[path = "order_runtime_live_fill.rs"]
 mod live_fill_arm;
+
+// Closes what the chain's square-off could not, and reports what the daily
+// reset wipes.
+#[path = "order_runtime_square_off.rs"]
+mod square_off_arm;
+
+// The owner's trading buttons: stop, resume and close everything.
+#[path = "order_runtime_owner.rs"]
+mod owner_arm;
 
 // H4b: follows every open order; cancels and re-sends one open 30 s.
 #[path = "order_runtime_tracker.rs"]
@@ -740,6 +768,10 @@ mod book_watch;
 mod halt_audit;
 
 pub(crate) use live_fill_arm::{LIVE_FILL_EXIT_RETRIES_COUNTER, POSITION_REPORTS_DROPPED};
+
+// Restart with a paper trade open, and rows for positions a reset forgets.
+#[path = "order_runtime_restart.rs"]
+mod restart;
 
 // ---------------------------------------------------------------------------
 // Time helpers (pure)
@@ -1131,6 +1163,10 @@ const SKIP_TEXT_FEED_TIME: &str = "new paper entries are paused today because Dh
      are flagged wrong (this is not a failure of the machinery)";
 /// The `tv_paper_selftest_total{outcome}` label of a gate-D skip.
 const SKIP_OUTCOME_FEED_TIME: &str = "skipped_feed_time_alarm";
+/// The same for a day the owner stopped new trades.
+const SKIP_TEXT_OWNER_STOP: &str = "the owner stopped new paper trades (this is not a failure \
+     of the machinery)";
+const SKIP_OUTCOME_OWNER_STOP: &str = "skipped_owner_stop";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SelfTestPhase {
@@ -1600,6 +1636,8 @@ pub struct LegPnlEvent {
     pub mark_price: f64,
     pub realized_pnl: f64,
     pub unrealized_pnl: f64,
+    /// Fees and profit after fees; `None` when charges are off or unknown.
+    pub charges: Option<tickvault_storage::order_leg_pnl_persistence::LegChargeColumns>,
 }
 
 /// Emit one leg-P&L observation from a fill/mark seam.
@@ -1644,6 +1682,12 @@ fn emit_leg_pnl(
         mark_price,
         realized_pnl: pos.realized_pnl,
         unrealized_pnl: pos.unrealized_at(mark_price),
+        charges: crate::order_charges::leg_columns(
+            risk,
+            (security_id, leg_segment),
+            pos.realized_pnl + pos.unrealized_at(mark_price),
+            event_kind == LegPnlKind::Fill,
+        ),
     };
     match tx.try_send(event) {
         Ok(()) => {
@@ -1712,6 +1756,7 @@ fn apply_fill(
         fill.avg_price,
         fill.lot_size,
     );
+    crate::order_charges::book_fill(risk, fill, fill_segment);
     // 2026-08-25 — the `can_admit_sid` gate that sat here from 2026-08-22 is
     // REMOVED, because it manufactured the exact divergence the reconcile
     // exists to detect.
@@ -1981,10 +2026,19 @@ async fn run_order_runtime(
     // boot" comments in the engines are finally true).
     oms.set_alert_sink(Box::new(NotifierAlertSink(Arc::clone(&ctx.notifier))));
     risk.set_alert_sink(Box::new(NotifierAlertSink(Arc::clone(&ctx.notifier))));
+    // Before the checkpoint restore below, which brings today's fees back.
+    crate::order_charges::arm(&mut risk, &config.charges);
+
+    let mut freeze_loader = crate::freeze_limits::FreezeLoader::start(
+        &config.freeze_limits,
+        &mut oms,
+        chrono::Utc::now().timestamp(),
+    );
 
     let mut book = BookState::new();
     let mut self_test = SelfTestState::new();
     let mut order_tracker = tracker::OrderTracker::new();
+    let mut owner_sync = owner_arm::OwnerSync::default();
 
     // Crash-safe daily persistence restore (disk read offloaded off Tokio worker).
     let now_boot = chrono::Utc::now().timestamp();
@@ -2003,7 +2057,11 @@ async fn run_order_runtime(
                 reason: format!("spawn_blocking safety state load join error: {err}"),
             },
         };
+        // One `square_off` row per position the missed reset ended, and the
+        // restart's own `position` row: two kinds, never two of one kind.
         let reset_while_off = book_watch::positions_reset_while_off(&outcome, default_boot_epoch);
+        crate::expiry_settlement::note_not_carried(config, path, &outcome, default_boot_epoch);
+        restart::note_not_carried(&ctx, &outcome, default_boot_epoch);
         let (allow_writes, initial_epoch) = apply_safety_boot_outcome(
             outcome,
             &mut risk,
@@ -2057,10 +2115,19 @@ async fn run_order_runtime(
         last_persisted_rev.0 = u64::MAX;
     }
     republish_marks_wanted(&ctx.marks_wanted, &oms, &risk, &self_test);
+    restart::begin(
+        &ctx,
+        &risk,
+        now_boot,
+        crate::restart_holding::current_handback(),
+    );
 
     // UTC-SAFETY: the edge log and gauge of the trade-safety switch, on this
     // 1 s tick (never the frame drain).
     let mut safety_edge = crate::trade_safety::EdgePublisher::new();
+    // Says so when a paper position nears its own contract's close (log only).
+    let mut close_watch =
+        crate::contract_clock_watch::PositionCloseWatch::new(crate::contract_clock_book::global());
     let mut mark_rx = mark_rx_shared.lock().await;
     // LF-6b: held for this run's lifetime, released on a respawn.
     let mut live_fill_rx = match live_fill_shared.as_ref() {
@@ -2068,6 +2135,7 @@ async fn run_order_runtime(
         None => None,
     };
     let mut live_fill_open = live_fill_rx.is_some();
+    let mut square_off = square_off_arm::SquareOffArm::new(ctx.square_off.clone());
 
     let reconcile_interval = config.order_runtime.reconcile_interval_secs.max(60);
     let mut next_reconcile =
@@ -2316,6 +2384,7 @@ async fn run_order_runtime(
                 match cmd {
                     Some(cmd) => {
                         enforce_safety_writer_halt(safety_writer.as_ref(), &mut risk, &mut oms);
+                        square_off.note_cmd(&cmd, chrono::Utc::now().timestamp());
                         // LF-9 finding 4: a Mark changes no order and no
                         // position, so it skips the O(orders) republish scan
                         // (one per marked second per traded instrument).
@@ -2366,6 +2435,7 @@ async fn run_order_runtime(
                 let today = ist_day_number(now_utc);
 
                 enforce_safety_writer_halt(safety_writer.as_ref(), &mut risk, &mut oms);
+                freeze_loader.tick(&mut oms, &ctx.calendar, now_utc).await;
 
                 // Reconcile scheduler (market-hours gated + boot-once).
                 // E5: trading-day gated too — no weekend/holiday heartbeats.
@@ -2401,6 +2471,12 @@ async fn run_order_runtime(
                     last_persisted_rev.0 = u64::MAX;
                 }
 
+                // The owner's buttons: one load while switched off.
+                owner_arm::drive_owner(
+                    &mut owner_sync, &mut oms, &mut risk, &mut book, &ctx, now_utc,
+                )
+                .await;
+
                 // H4b: find new orders, check open ones, cancel and re-send
                 // one open 30 s as MARKET (at most twice).
                 // Both from one clock read (review: the 15:30 check uses the
@@ -2416,6 +2492,7 @@ async fn run_order_runtime(
                 // LF-6b: paper exits a rate or budget gate refused, sent
                 // again (O(1) when none wait).
                 live_fill_arm::retry_live_fill_exits(&mut oms, &mut risk, &mut book, &ctx).await;
+                square_off.tick(&mut oms, &mut risk, &mut book, &ctx, now_utc).await;
 
                 // Placement-duration buckets to `/metrics` (cold, O(14) loads, a
                 // no-op when nothing was placed this second).
@@ -2445,7 +2522,13 @@ async fn run_order_runtime(
                     // to reset; today's 16:00 boundary still fires).
                     last_reset_epoch = epoch;
                 } else if epoch > last_reset_epoch {
+                    crate::expiry_settlement::note_reset(
+                        config, ctx.safety_state_path.as_deref(), &risk, last_reset_epoch,
+                    );
                     last_reset_epoch = epoch;
+                    // All three write down what the reset is about to wipe.
+                    restart::note_open_at_reset(&ctx, &risk);
+                    square_off.before_daily_reset(&risk, &ctx);
                     book_watch::reset_day(
                         &mut risk, &mut oms, &mut book, &mut self_test, &ctx,
                     );
@@ -2464,6 +2547,13 @@ async fn run_order_runtime(
                 ).await;
                 republish_marks_wanted(&ctx.marks_wanted, &oms, &risk, &self_test);
                 safety_edge.tick(ctx.safety, today);
+                close_watch.tick(
+                    now_utc.saturating_add(i64::from(IST_UTC_OFFSET_SECONDS)),
+                    risk.open_position_count(),
+                    risk.position_keys().filter(|&(id, segment)| {
+                        risk.net_lots_for_in_segment(id, segment) != 0
+                    }),
+                );
                 maybe_publish_safety_state(
                     safety_writer.as_ref(),
                     &mut last_persisted_rev,
@@ -2603,6 +2693,8 @@ async fn process_mark(
         let today = crate::trade_safety::ist_day_now();
         if ctx.safety.blocked_on(today).is_some() {
             self_test.skip_with(today, SKIP_OUTCOME_FEED_TIME, SKIP_TEXT_FEED_TIME);
+        } else if ctx.owner.is_stopped() {
+            self_test.skip_with(today, SKIP_OUTCOME_OWNER_STOP, SKIP_TEXT_OWNER_STOP);
         } else if let Some(entry_id) =
             start_self_test_entry(oms, self_test, mark.security_id, mark.segment_code).await
         {
@@ -2964,6 +3056,9 @@ fn perform_daily_reset(
         open_pnl = risk.total_unrealized_pnl(),
         day_pnl = risk.total_realized_pnl() + risk.total_unrealized_pnl(),
         open_positions = risk.open_position_count(),
+        charges_paise = risk.charge_ledger().map(|l| l.booked_paise()),
+        charges_unknown_fills = risk.charge_ledger().map(|l| l.refused()),
+        net_pnl_if_closed = risk.net_pnl_if_closed(),
         "order runtime daily reset — zeroing paper book + risk state"
     );
     risk.reset_daily();
@@ -3048,6 +3143,14 @@ async fn drive_self_test_timers(
             | SelfTestPhase::AwaitingCloseFill { order_id, sid } => Some((order_id.clone(), *sid)),
             _ => None,
         };
+        // The owner stopped new trades while the entry was open (his stop
+        // cancels it): the test was called off, it did not fail.
+        let called_off = matches!(
+            &self_test.phase,
+            SelfTestPhase::AwaitingEntryFill { sid, .. }
+                if ctx.owner.is_stopped()
+                    && risk.net_lots_for_in_segment(*sid, ExchangeSegment::IdxI) == 0
+        );
         if let Some((order_id, sid)) = outstanding {
             if let Err(err) = oms.cancel_order(&order_id).await {
                 // Already terminal (e.g. filled just before the timeout) —
@@ -3056,6 +3159,10 @@ async fn drive_self_test_timers(
             }
             book.sync_pending_paper_order(oms, &order_id, None);
             report_dangling_self_test_position(risk, sid, "timeout");
+        }
+        if called_off {
+            self_test.skip_with(today, SKIP_OUTCOME_OWNER_STOP, SKIP_TEXT_OWNER_STOP);
+            return;
         }
         self_test.fail(today, "timeout");
         return;
@@ -3075,6 +3182,10 @@ async fn drive_self_test_timers(
     crate::trade_safety::ensure_seeded(ctx.safety, today);
     if ctx.safety.blocked_on(today).is_some() {
         self_test.skip_with(today, SKIP_OUTCOME_FEED_TIME, SKIP_TEXT_FEED_TIME);
+        return;
+    }
+    if ctx.owner.is_stopped() {
+        self_test.skip_with(today, SKIP_OUTCOME_OWNER_STOP, SKIP_TEXT_OWNER_STOP);
         return;
     }
     if !marks_available {
@@ -3317,7 +3428,10 @@ mod tests {
             leg_pnl_tx: None,
             live_fill_events: None,
             live_fill_positions: None,
+            square_off: None,
             safety: crate::trade_safety::default_switch(),
+            ban: crate::fno_ban::default_gate(),
+            owner: crate::owner_trading::default_control(),
             safety_state_path: None,
         }
     }
@@ -3498,6 +3612,7 @@ mod tests {
             avg_price: 100.0,
             lot_size: 25,
             order_id: "PAPER-1".to_string(),
+            opens_order: true,
         };
         assert!(apply_fill(&mut risk, &mut book, &fill, None));
         assert_eq!(risk.net_lots_for(13), 2, "fill must reach the risk engine");
@@ -3522,6 +3637,7 @@ mod tests {
                     avg_price: 100.0,
                     lot_size: 25,
                     order_id: order_id.to_owned(),
+                    opens_order: true,
                 };
                 assert!(apply_fill(&mut risk, &mut book, &fill, None));
             }
@@ -3559,6 +3675,7 @@ mod tests {
             avg_price: 100.0,
             lot_size: 1,
             order_id: "PAPER-1".to_string(),
+            opens_order: true,
         };
         let fill_b = FillEvent {
             security_id: 27,
@@ -3567,6 +3684,7 @@ mod tests {
             avg_price: 200.0,
             lot_size: 1,
             order_id: "PAPER-2".to_string(),
+            opens_order: true,
         };
         assert!(apply_fill(&mut risk, &mut book, &fill_a, None));
         assert!(
@@ -4002,6 +4120,7 @@ mod tests {
                 avg_price: 100.0 + (state % 100) as f64,
                 lot_size: 25,
                 order_id: "PAPER-x".to_string(),
+                opens_order: true,
             };
             assert!(apply_fill(&mut risk, &mut book, &fill, None));
         }
@@ -4951,6 +5070,7 @@ mod tests {
             avg_price: 100.0,
             lot_size: 1,
             order_id: "PAPER-1".to_string(),
+            opens_order: true,
         };
         assert!(
             !apply_fill(&mut risk, &mut book, &fill, None),
@@ -5051,6 +5171,59 @@ mod tests {
             !book.has_pending_paper(13, ExchangeSegment::IdxI),
             "the pending index must drop the cancelled order"
         );
+    }
+
+    /// The owner's stop cancels the open self-test entry; at the timeout the
+    /// day reads "skipped", never "FAILED", and the order is still ended.
+    #[tokio::test]
+    async fn test_regression_selftest_stopped_by_the_owner_is_a_skip_at_the_timeout() {
+        let ctx = make_ctx();
+        let dir = std::env::temp_dir().join(format!("tv-selftest-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let now = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
+        ctx.owner.load(&dir.join("s.json"), now);
+        assert!(
+            ctx.owner
+                .apply(&tickvault_common::owner_control::Action::Stop, "r1", now)
+                .is_ok()
+        );
+        let mut oms = make_oms();
+        let risk = make_risk();
+        let mut book = BookState::new();
+        let mut self_test = SelfTestState::new();
+        let order_id = place_paper(&mut oms, 13, TransactionType::Buy).await;
+        self_test.phase = SelfTestPhase::AwaitingEntryFill {
+            order_id: order_id.clone(),
+            sid: 13,
+        };
+        self_test.started_at = std::time::Instant::now()
+            .checked_sub(Duration::from_secs(SELF_TEST_TIMEOUT_SECS + 5))
+            .expect("monotonic clock has > timeout of history"); // APPROVED: test
+        let today = ist_day_number(chrono::Utc::now().timestamp());
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        drive_self_test_timers(
+            &mut self_test,
+            &ctx,
+            &mut oms,
+            &risk,
+            &mut book,
+            12 * 3600,
+            today,
+            SelfTestGates {
+                enabled: true,
+                marks_available: true,
+            },
+        )
+        .await;
+        assert_eq!(self_test.phase, SelfTestPhase::Idle);
+        assert_eq!(self_test.last_run_day, today);
+        assert!(open_orders(&oms).is_empty());
+        let seen = handle.render();
+        assert!(seen.contains("outcome=\"skipped_owner_stop\""), "{seen}");
+        assert!(!seen.contains("outcome=\"failed\""), "{seen}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 2026-09-23: a self-test that timed out while still WAITING FOR A MARK
@@ -5186,6 +5359,7 @@ mod tests {
             avg_price: 100.0,
             lot_size: 25,
             order_id: "PAPER-LP1".to_string(),
+            opens_order: true,
         };
         assert!(apply_fill(&mut risk, &mut book, &fill_open, Some(&tx)));
         let e1 = rx.try_recv().expect("open fill must emit a leg P&L event");
@@ -5205,6 +5379,7 @@ mod tests {
             avg_price: 110.0,
             lot_size: 25,
             order_id: "PAPER-LP2".to_string(),
+            opens_order: true,
         };
         assert!(apply_fill(&mut risk, &mut book, &fill_close, Some(&tx)));
         let e2 = rx
@@ -5234,6 +5409,7 @@ mod tests {
             avg_price: 10.0,
             lot_size: 75,
             order_id: "PAPER-N".to_string(),
+            opens_order: true,
         };
         let f_bse = FillEvent {
             security_id: 640,
@@ -5242,6 +5418,7 @@ mod tests {
             avg_price: 12.0,
             lot_size: 75,
             order_id: "PAPER-B".to_string(),
+            opens_order: true,
         };
         assert!(apply_fill(&mut risk_nse, &mut book_nse, &f_nse, Some(&tx)));
         assert!(apply_fill(&mut risk_bse, &mut book_bse, &f_bse, Some(&tx)));
@@ -5264,6 +5441,7 @@ mod tests {
             avg_price: 55.0,
             lot_size: 15,
             order_id: "PAPER-OFF".to_string(),
+            opens_order: true,
         };
         assert!(apply_fill(&mut risk, &mut book, &fill, None));
         // The fill was booked on segment 2, so it must be READ on segment 2.
@@ -5437,6 +5615,7 @@ mod tests {
             avg_price: 100.0,
             lot_size: 25,
             order_id: "PAPER-full".to_string(),
+            opens_order: true,
         };
         assert!(
             apply_fill(&mut risk, &mut book, &fill, None),
@@ -5590,6 +5769,73 @@ mod tests {
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].quantity, 3, "5 ordered, 2 filled, 3 sent again");
         assert_eq!(open[0].order_type, OrderType::Market);
+    }
+
+    /// A remainder a freeze limit cuts goes back as several orders, and EVERY
+    /// one of them is on the pending paper book, so each can fill at the next
+    /// mark (only the last one was, until the review of 2026-12-24).
+    #[tokio::test]
+    async fn test_tracker_puts_every_piece_of_a_cut_resend_on_the_pending_book() {
+        use tickvault_trading::oms::freeze::{ContractRef, FreezeBook, FreezeRow, FreezeTable};
+        let ctx = make_ctx();
+        let mut oms = make_oms();
+        let mut risk = make_risk();
+        let mut book = BookState::new();
+        let mut self_test = SelfTestState::new();
+        let mut t = tracker::OrderTracker::new();
+        let segment = ExchangeSegment::NseFno;
+        let id = oms
+            .place_order(PlaceOrderRequest {
+                security_id: 13,
+                exchange_segment: segment,
+                transaction_type: TransactionType::Sell,
+                order_type: OrderType::Market,
+                product_type: ProductType::Intraday,
+                validity: OrderValidity::Day,
+                quantity: 5,
+                price: 0.0,
+                trigger_price: 0.0,
+                lot_size: 1,
+                expiry_date: None,
+            })
+            .await
+            .expect("paper placement"); // APPROVED: test
+        // The limit arrives after the first send.
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 1, 6).expect("test date");
+        let table = FreezeTable::from_rows([FreezeRow {
+            segment,
+            symbol: "X".to_owned(),
+            effective_from: day,
+            units: 2,
+        }]);
+        let contract = ContractRef {
+            security_id: 13,
+            segment,
+            symbol: "X",
+            lot_size: 1,
+        };
+        oms.set_freeze_book(Arc::new(FreezeBook::build(&table, day, [contract]).0));
+        let placed = oms.order(&id).expect("placed").created_at_us;
+        drive_tracker_at(
+            &mut t,
+            &mut oms,
+            &mut risk,
+            &mut book,
+            &mut self_test,
+            &ctx,
+            placed + 30_000_000,
+            TRK_SECS_OF_DAY,
+        )
+        .await;
+        let mut open: Vec<i64> = open_orders(&oms).iter().map(|o| o.quantity).collect();
+        open.sort_unstable();
+        assert_eq!(open, vec![1, 2, 2]);
+        assert_eq!(t.tracked(), 3, "each piece is watched");
+        assert_eq!(
+            book.pending_paper.get(&(13, segment)).map(Vec::len),
+            Some(3),
+            "each piece waits for a mark"
+        );
     }
 
     /// At most two re-sends; the third 30 s mark leaves the order open.
@@ -5887,6 +6133,52 @@ mod tests {
         assert_eq!(self_test.phase, SelfTestPhase::Idle);
         assert_eq!(self_test.last_run_day, today, "latched as a skip");
         assert!(open_orders(&oms).is_empty());
+    }
+
+    /// The same skip after the owner's stop names the owner's stop, never the
+    /// feed-time alarm.
+    #[tokio::test]
+    async fn test_regression_tracker_self_test_skip_names_the_owners_stop() {
+        let ctx = make_ctx();
+        let dir = std::env::temp_dir().join(format!("tv-tracker-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let now = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
+        ctx.owner.load(&dir.join("s.json"), now);
+        assert!(
+            ctx.owner
+                .apply(&tickvault_common::owner_control::Action::Stop, "r1", now)
+                .is_ok()
+        );
+        let mut oms = make_oms();
+        let mut risk = make_risk();
+        let mut book = BookState::new();
+        let mut self_test = SelfTestState::new();
+        let mut t = tracker::OrderTracker::new();
+        let id = place_paper_qty(&mut oms, TransactionType::Buy, 1).await;
+        self_test.phase = SelfTestPhase::AwaitingEntryFill {
+            order_id: id.clone(),
+            sid: 13,
+        };
+        let placed = oms.order(&id).expect("placed").created_at_us;
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        drive_tracker_at(
+            &mut t,
+            &mut oms,
+            &mut risk,
+            &mut book,
+            &mut self_test,
+            &ctx,
+            placed + 30_000_000,
+            TRK_SECS_OF_DAY,
+        )
+        .await;
+        assert_eq!(self_test.phase, SelfTestPhase::Idle);
+        let seen = handle.render();
+        assert!(seen.contains("outcome=\"skipped_owner_stop\""), "{seen}");
+        assert!(!seen.contains("skipped_feed_time_alarm"), "{seen}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

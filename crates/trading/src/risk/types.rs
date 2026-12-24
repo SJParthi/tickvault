@@ -33,6 +33,10 @@ pub enum RiskBreach {
     /// The runtime's own position books disagree. Refuses NEW risk only,
     /// like [`Self::HeldPriceStale`], until they agree again.
     BooksDisagree,
+    /// A charge today could not be worked out while the loss stop reads
+    /// profit after charges (`[charges] net_loss_stop`): new entries are
+    /// refused, exits pass. A refusal only, never a halt.
+    ChargesUnknown,
 }
 
 // ---------------------------------------------------------------------------

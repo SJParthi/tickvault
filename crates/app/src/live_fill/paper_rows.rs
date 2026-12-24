@@ -101,6 +101,17 @@ pub fn reject_row(x: &PaperExecution, ts: i64, reason: String, seq: &mut i32) ->
     row
 }
 
+/// `HH:MM:SS` of a second of the day, for a row's reason. O(1).
+#[must_use]
+pub fn sod_text(sod: i64) -> String {
+    format!(
+        "{:02}:{:02}:{:02}",
+        sod.div_euclid(3_600),
+        sod.div_euclid(60).rem_euclid(60),
+        sod.rem_euclid(60)
+    )
+}
+
 /// What happened to a placed paper order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaperOutcome {
@@ -180,6 +191,7 @@ pub fn clamp_exit(held_lots: i32, x: &PaperExecution) -> Option<PaperExecution> 
 pub fn position_report(x: &PaperExecution, net_lots: i32) -> PositionReport {
     let filled = x.filled_qty.max(0);
     PositionReport {
+        signal_id: Some(x.base.signal_id),
         security_id: x.security_id,
         segment: x.segment.binary_code(),
         expected_shares: match x.side {
@@ -187,6 +199,7 @@ pub fn position_report(x: &PaperExecution, net_lots: i32) -> PositionReport {
             Side::Sell => filled.saturating_neg(),
         },
         runtime_net_shares: i64::from(net_lots).saturating_mul(i64::from(x.lot_size.max(1))),
+        runtime_before_shares: None,
     }
 }
 
@@ -195,6 +208,13 @@ mod tests {
     use super::*;
     use crate::live_fill::test_support;
     use tickvault_common::types::ExchangeSegment;
+
+    #[test]
+    fn test_sod_text() {
+        assert_eq!(sod_text(0), "00:00:00");
+        assert_eq!(sod_text(54_600), "15:10:00");
+        assert_eq!(sod_text(86_399), "23:59:59");
+    }
 
     fn execution(qty: i64, filled: i64, exit: bool) -> PaperExecution {
         let mut base = test_support::event();

@@ -166,7 +166,7 @@ fn load_gate_trading_calendar() -> Option<TradingCalendar> {
     )
     .extract()
     .ok()?;
-    TradingCalendar::from_config(&config.trading).ok()
+    TradingCalendar::from_app_config(&config).ok()
 }
 
 /// What the holiday gate (`tickvault holiday-gate`) needs to know about one
@@ -1130,8 +1130,7 @@ async fn async_main() -> Result<()> {
 
     // Build trading calendar (validated inside config.validate() already).
     let trading_calendar = std::sync::Arc::new(
-        TradingCalendar::from_config(&config.trading)
-            .context("failed to build trading calendar")?,
+        TradingCalendar::from_app_config(&config).context("failed to build trading calendar")?,
     );
 
     // (PR-C2, 2026-07-13: the Wave-2 `websocket::connection::set_market_calendar`
@@ -3354,11 +3353,11 @@ async fn async_main() -> Result<()> {
     // the paper book would run on permanently stale marks while reporting
     // healthy. That is the false-OK class this repository forbids.
     //
-    // Dropping it closes the channel, which is the honest state: the Groww
-    // cadence executor WAS the live mark source, and it is gone. Wiring a
-    // new mark producer from the tick drain is real work on the order path
-    // and is deliberately OUT of this removal's scope.
+    // Dropping it closes the channel, the honest state: the Groww executor
+    // was the mark source and is gone; a new one is separate work.
     drop(order_runtime_mark_forwarder);
+    let legs = tickvault_app::leg_identity::shared_leg_identity_index();
+    tickvault_app::contract_facts_boot::spawn(legs, &trading_calendar, &config);
 
     // -----------------------------------------------------------------------
     // DayOhlcTracker boot wiring (post 2026-05-26 simplification; MOVED to
@@ -3989,6 +3988,7 @@ async fn async_main() -> Result<()> {
     });
     tickvault_app::live_fill_report::start(&config, &trading_calendar, process_start_ist_nanos);
     tickvault_app::brutex_tools::start_known_answer_check(&config.brutex_tools);
+    tickvault_app::coverage_report_boot::spawn_coverage_report(&config, &trading_calendar);
     // =======================================================================
     // Boot completion signals (deploy-hang fix 2026-07-13; unconditional +
     // non-blocking since PR-C2).
@@ -5638,7 +5638,7 @@ async fn run_process_runloop(
             is_weekday,
             trading_calendar.is_trading_day(today_ist),
             planned_deploy,
-            trading_calendar.muhurat_session_secs(today_ist),
+            trading_calendar.dated_box_session_secs(today_ist),
         )
     };
     info!(

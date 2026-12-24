@@ -436,8 +436,7 @@ impl AuditSpill {
         }
     }
 
-    /// A spill target in an explicit directory (tests).
-    #[cfg(test)]
+    /// A spill target in an explicit directory, with its own usage cache.
     #[must_use]
     pub(crate) fn in_dir(table: AuditSpillTable, dir: PathBuf) -> Self {
         Self {

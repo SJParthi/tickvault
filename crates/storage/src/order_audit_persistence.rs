@@ -107,6 +107,18 @@ pub enum OrderAuditEvent {
     /// so the SEBI order trail had no record of when or why trading stopped.
     /// A system event like `CircuitOpen`: `order_id` is `"n/a"`.
     RiskHalt,
+    /// The owner pressed stop (`owner_action_audit`).
+    OwnerStop,
+    /// The owner pressed close everything.
+    OwnerCloseAll,
+    /// A close everything ended: flat, or cleared by the daily reset.
+    OwnerCloseEnded,
+    /// The owner pressed resume.
+    OwnerResume,
+    /// The owner paused one strategy.
+    OwnerPause,
+    /// The owner resumed one strategy.
+    OwnerUnpause,
 }
 
 impl OrderAuditEvent {
@@ -123,6 +135,12 @@ impl OrderAuditEvent {
             Self::CircuitClosed => "circuit_closed",
             Self::RateLimited => "rate_limited",
             Self::RiskHalt => "risk_halt",
+            Self::OwnerStop => "owner_stop",
+            Self::OwnerCloseAll => "owner_close_all",
+            Self::OwnerCloseEnded => "owner_close_ended",
+            Self::OwnerResume => "owner_resume",
+            Self::OwnerPause => "owner_pause",
+            Self::OwnerUnpause => "owner_unpause",
         }
     }
 }
@@ -376,6 +394,16 @@ impl OrderAuditWriter {
                     spill: Some(AuditSpill::for_table(SPILL_TABLE)),
                 }
             }
+        }
+    }
+
+    /// A writer that sends nothing: every flush goes to the disk tier, whose
+    /// drain keys the table before it replays. For a row whose table is not
+    /// confirmed yet (`owner_action_audit`).
+    pub(crate) fn disk_only() -> Self {
+        Self {
+            spill: Some(AuditSpill::for_table(SPILL_TABLE)),
+            ..Self::for_test()
         }
     }
 
@@ -745,6 +773,7 @@ mod tests {
             (OrderAuditEvent::CircuitClosed, "circuit_closed"),
             (OrderAuditEvent::RateLimited, "rate_limited"),
             (OrderAuditEvent::RiskHalt, "risk_halt"),
+            (OrderAuditEvent::OwnerCloseEnded, "owner_close_ended"),
         ];
         for (variant, wire) in all {
             assert_eq!(variant.as_str(), wire);

@@ -56,6 +56,7 @@ async fn telegram_session_routes_only_fixed_market_reads() {
         "qdb_console_url",
         "logs",
         "feed-toggle",
+        "trading-control",
         "feeds-view",
         "wipe-questdb",
         "aws_status",

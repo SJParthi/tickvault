@@ -148,6 +148,7 @@ fn record_from_event(
         mark_price: event.mark_price,
         realized_pnl: event.realized_pnl,
         unrealized_pnl: event.unrealized_pnl,
+        charges: event.charges,
     }
 }
 
@@ -324,6 +325,7 @@ mod tests {
             mark_price: 110.25,
             realized_pnl: 0.0,
             unrealized_pnl: 1_462.5,
+            charges: None,
         }
     }
 

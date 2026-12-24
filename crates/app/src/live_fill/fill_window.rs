@@ -139,6 +139,10 @@ struct Slot<M> {
     /// Insert order: earlier held orders of an instrument take their share of
     /// a second first.
     seq: u64,
+    /// This order's own fill window, seconds: `max_fill_seconds`, or the
+    /// shorter window an exit under the exit watch asked for
+    /// ([`PendingBook::insert_for`]).
+    window: u32,
     /// Shares the settled seconds can fill, counting only seconds inside the
     /// LIMIT and only this order's share of each (LF-9 findings 1 and 3).
     alloc_sum: u64,
@@ -185,6 +189,7 @@ impl<M> PendingBook<M> {
                 gave: Vec::with_capacity(per_order),
                 settled: 0,
                 seq: 0,
+                window: max_fill_seconds.max(1),
                 alloc_sum: 0,
                 trigger_sec: None,
                 late_price: false,
@@ -237,12 +242,40 @@ impl<M> PendingBook<M> {
             .fold(0u64, |acc, o| acc.saturating_add(o.qty))
     }
 
+    /// Whether instrument `ki` has a held EXIT (reduce-only) order. O(1) with
+    /// nothing held for it, else O(64).
+    #[must_use]
+    pub fn has_held_exit(&self, ki: u32) -> bool {
+        self.has_held(ki)
+            && self
+                .slots
+                .iter()
+                .filter_map(|s| s.order.as_ref())
+                .any(|o| o.key_index == ki && o.reduce_only)
+    }
+
     /// Holds an order. Gives it back when all [`MAX_PENDING_ORDERS`] slots are
     /// taken. O(64).
     ///
     /// # Errors
     /// The order, when full or when its key index is out of range.
     pub fn insert(&mut self, order: HeldOrder<M>) -> Result<(), HeldOrder<M>> {
+        self.insert_for(order, self.max_fill_seconds)
+    }
+
+    /// [`Self::insert`] with this order's own fill window, seconds, clamped to
+    /// `1..=max_fill_seconds` (the buffers are sized for the latter). An exit
+    /// the exit watch sends again uses a shorter window, so it is priced
+    /// afresh sooner. O(64), no allocation.
+    ///
+    /// # Errors
+    /// As [`Self::insert`].
+    pub fn insert_for(
+        &mut self,
+        order: HeldOrder<M>,
+        window_secs: u32,
+    ) -> Result<(), HeldOrder<M>> {
+        let window = window_secs.clamp(1, self.max_fill_seconds);
         let ki = order.key_index as usize;
         if ki >= self.per_key.len() {
             return Err(order);
@@ -254,6 +287,7 @@ impl<M> PendingBook<M> {
         slot.gave.clear();
         slot.settled = 0;
         slot.seq = self.next_seq;
+        slot.window = window;
         self.next_seq = self.next_seq.wrapping_add(1);
         slot.alloc_sum = 0;
         slot.trigger_sec = None;
@@ -277,8 +311,8 @@ impl<M> PendingBook<M> {
             return;
         }
         self.settle_key(ki, Some(bar));
-        let window = i64::from(self.max_fill_seconds);
         for slot in &mut self.slots {
+            let window = i64::from(slot.window);
             let Some(o) = slot.order.as_ref() else {
                 continue;
             };
@@ -331,9 +365,9 @@ impl<M> PendingBook<M> {
         // Volume left per second, shared by the orders settling it.
         let mut left: [(i64, u64); MAX_PENDING_ORDERS] = [(i64::MIN, 0); MAX_PENDING_ORDERS];
         let mut left_n = 0usize;
-        let window = i64::from(self.max_fill_seconds);
         for &i in &idx[..n] {
             let slot = &mut self.slots[usize::from(i)];
+            let window = i64::from(slot.window);
             let Some(o) = slot.order.as_ref() else {
                 continue;
             };
@@ -430,8 +464,8 @@ impl<M> PendingBook<M> {
         if !self.has_held(ki) {
             return;
         }
-        let window = i64::from(self.max_fill_seconds);
         for slot in &mut self.slots {
+            let window = i64::from(slot.window);
             let Some(o) = slot.order.as_ref() else {
                 continue;
             };
@@ -474,8 +508,8 @@ impl<M> PendingBook<M> {
         if self.held == 0 {
             return;
         }
-        let window = i64::from(self.max_fill_seconds);
         for slot in &mut self.slots {
+            let window = i64::from(slot.window);
             let Some(o) = slot.order.as_ref() else {
                 continue;
             };
@@ -524,8 +558,8 @@ impl<M> PendingBook<M> {
                 }
             }
         }
-        let window = i64::from(self.max_fill_seconds);
         for (i, slot) in self.slots.iter().enumerate() {
+            let window = i64::from(slot.window);
             let Some(o) = slot.order.as_ref() else {
                 continue;
             };
@@ -588,7 +622,7 @@ impl<M> PendingBook<M> {
                 qty: order.qty,
                 tick_paise: order.tick_paise,
                 participation_bps: order.participation_bps,
-                max_fill_seconds: self.max_fill_seconds,
+                max_fill_seconds: slot.window,
                 limit_paise: order.limit_paise,
                 decision_bar: order.decision_bar,
                 book: order.book,
@@ -1266,6 +1300,46 @@ mod tests {
         }
         assert_eq!(p.held(), 0);
         assert!(p.finish(0).is_none());
+    }
+
+    /// An exit under the exit watch has its own shorter window; the other
+    /// orders keep the owner's 60 s, and `insert` is unchanged.
+    #[test]
+    fn test_insert_for_gives_one_order_its_own_window_and_has_held_exit_sees_it() {
+        let mut b: PendingBook<u32> = PendingBook::new(60, 2);
+        b.insert(order(0, 1_000)).expect("room");
+        assert!(!b.has_held_exit(0) && !b.has_held_exit(1));
+        let mut exit = order(1, 1_000);
+        exit.reduce_only = true;
+        b.insert_for(exit, 10).expect("room");
+        assert!(b.has_held_exit(1) && !b.has_held_exit(0));
+        for s in 1..=80 {
+            b.on_second(0, sec(DEC + s, 40));
+            b.on_second(1, sec(DEC + s, 40));
+        }
+        let mut ready = Vec::with_capacity(MAX_PENDING_ORDERS);
+        // First fill second DEC + 1, 10 seconds, then the candidate second.
+        b.collect_ready((DEC + 13) * NS - 1, &clock(), &mut ready);
+        assert!(ready.is_empty());
+        b.collect_ready((DEC + 13) * NS, &clock(), &mut ready);
+        assert_eq!(ready.len(), 1);
+        let Some(Finished::Filled {
+            order: o, summary, ..
+        }) = b.finish(ready[0])
+        else {
+            panic!("filled short");
+        };
+        assert_eq!((o.key_index, summary.filled_qty), (1, 100));
+        assert!(b.has_held(0) && !b.has_held(1));
+        b.collect_ready((DEC + 63) * NS, &clock(), &mut ready);
+        assert_eq!(ready.len(), 1);
+        let Some(Finished::Filled { summary, .. }) = b.finish(ready[0]) else {
+            panic!("filled short");
+        };
+        assert_eq!(summary.filled_qty, 600, "the full 60 seconds");
+        // Longer than the book's own window is cut to it; 0 is one second.
+        b.insert_for(order(0, 1), 900).expect("room");
+        b.insert_for(order(0, 1), 0).expect("room");
     }
 
     #[test]

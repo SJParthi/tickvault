@@ -15,6 +15,9 @@ use tickvault_common::types::ExchangeSegment;
 use tracing::{error, info, instrument, warn};
 
 use super::types::{PositionInfo, RiskBreach, RiskCheck};
+use crate::charges::ledger::ChargeLedger;
+
+mod net_pnl;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -175,6 +178,9 @@ pub struct RiskEngine {
     /// restores so callers detect persistence-worthy mutations in O(1) without
     /// touching `check_order` or `update_market_price`.
     state_revision: u64,
+    /// Charges of today's paper fills (feature item 31). `None` = charges
+    /// off, and every path is then unchanged. See `engine/net_pnl.rs`.
+    charges: Option<ChargeLedger>,
 }
 
 /// The breach held underneath a halt caused by a failed safety-file write.
@@ -291,6 +297,7 @@ impl RiskEngine {
             total_rejections: 0,
             alert_sink: None,
             state_revision: 0,
+            charges: None,
         }
     }
 
@@ -428,6 +435,18 @@ impl RiskEngine {
                 breach,
                 // O(1) EXEMPT: error path, only while an entry block is set
                 reason: format!("new risk refused for now: {breach:?}"),
+            };
+        }
+        // Only with `[charges] net_loss_stop` on; never an order toward flat.
+        if self.entry_blocked_by_unknown_charge(current_pos.net_lots, new_net) {
+            self.total_rejections = self.total_rejections.saturating_add(1);
+            return RiskCheck::Rejected {
+                breach: RiskBreach::ChargesUnknown,
+                // O(1) EXEMPT: error path, only reached after a refused charge
+                reason: String::from(
+                    "a charge today could not be worked out, so the loss after charges is \
+                     unknown: no new entry, exits still allowed",
+                ),
             };
         }
         if new_net.unsigned_abs() > u64::from(self.max_position_lots) {
@@ -911,7 +930,7 @@ impl RiskEngine {
     /// used by both `check_order` and `evaluate_daily_loss_halt` so the two
     /// paths can never drift.
     fn daily_loss_state(&self) -> (f64, f64) {
-        let total_pnl = self.total_realized_pnl + self.total_unrealized_pnl();
+        let total_pnl = self.loss_basis(self.total_realized_pnl + self.total_unrealized_pnl());
         // 2026-08-10: publish the number the halt actually decides on.
         //
         // `tv_daily_pnl` was allowlisted in cloudwatch-agent.json and alarmed in
@@ -946,6 +965,35 @@ impl RiskEngine {
         self.trigger_halt(RiskBreach::ManualHalt);
     }
 
+    /// Ends a halt that only the owner's stop caused ([`Self::manual_halt`]).
+    /// A loss, capacity, corrupt-file or failed-write halt stays, and a
+    /// failed-write halt drops an owner stop held under it. Returns whether
+    /// an owner stop was ended.
+    pub fn release_manual_halt(&mut self) -> bool {
+        let released = match self.write_failure_halt.as_mut() {
+            Some(held) => {
+                let ours = held.prior == Some(RiskBreach::ManualHalt);
+                if ours {
+                    held.prior = None;
+                }
+                ours
+            }
+            None => {
+                let ours = self.halt_reason == Some(RiskBreach::ManualHalt);
+                if ours {
+                    self.halted = false;
+                    self.halt_reason = None;
+                }
+                ours
+            }
+        };
+        if released {
+            info!("risk halt: the owner's stop was released");
+            self.state_revision = self.state_revision.wrapping_add(1);
+        }
+        released
+    }
+
     /// Resets the halt state (operator-initiated, for next trading day).
     ///
     /// Does NOT reset P&L or positions — call `reset_daily()` for that.
@@ -978,6 +1026,8 @@ impl RiskEngine {
         self.entry_block = None;
         // Yesterday's numbers must not stay on the gauges of a flat book.
         metrics::gauge!("tv_realized_pnl").set(0.0);
+        // The fees first: the line after publishes the profit after them.
+        self.reset_charges();
         let _published = self.daily_loss_state();
         if self.halt_reason != Some(RiskBreach::CorruptSafetyState) {
             self.halted = false;
@@ -1089,12 +1139,6 @@ impl RiskEngine {
         self.non_flat.iter().copied()
     }
 
-    /// The last market price accepted for `(security_id, segment)`, or `None`
-    /// when it was never priced today. O(1).
-    pub fn last_mark_in_segment(&self, security_id: u64, segment: ExchangeSegment) -> Option<f64> {
-        self.market_prices.get(&(security_id, segment)).copied()
-    }
-
     /// Refuses (`Some`) or allows (`None`) orders that add risk, on top of
     /// every other check. Never halts, and an order that shrinks a position
     /// always passes it. Not saved; cleared by [`Self::reset_daily`]. O(1).
@@ -1159,6 +1203,12 @@ impl RiskEngine {
         self.positions.get(&(security_id, segment))
     }
 
+    /// The last price marked for the COMPOSITE `(security_id, segment)` row
+    /// today, or `None`. O(1).
+    pub fn last_mark_in_segment(&self, security_id: u64, segment: ExchangeSegment) -> Option<f64> {
+        self.market_prices.get(&(security_id, segment)).copied()
+    }
+
     /// Returns the number of instruments with open positions.
     ///
     /// # Complexity
@@ -1214,6 +1264,9 @@ impl RiskEngine {
                 code = ErrorCode::RiskGapPreTrade.code_str(),
                 breach = ?breach,
                 realized_pnl = self.total_realized_pnl,
+                unrealized_pnl = self.unrealized_total,
+                charges = self.charges.as_ref().map_or(0.0, ChargeLedger::deduction_rupees),
+                loss_after_charges = self.charges.as_ref().is_some_and(ChargeLedger::net_loss_stop),
                 "RISK-GAP-01 CRITICAL: RISK BREACH — trading HALTED. ALL orders \
                  blocked. Investigate immediately."
             );
@@ -1233,6 +1286,7 @@ impl RiskEngine {
                     RiskBreach::CorruptSafetyState => "CorruptSafetyState",
                     RiskBreach::HeldPriceStale => "HeldPriceStale",
                     RiskBreach::BooksDisagree => "BooksDisagree",
+                    RiskBreach::ChargesUnknown => "ChargesUnknown",
                 };
                 sink.fire_risk_halt(reason);
             }
@@ -1278,6 +1332,7 @@ impl RiskEngine {
             halted,
             halt_reason,
             positions,
+            charges: self.snapshot_charges(),
         }
     }
 
@@ -1343,6 +1398,7 @@ impl RiskEngine {
             *by_sid = by_sid.saturating_add(i64::from(entry.info.net_lots));
         }
         self.total_realized_pnl = snap.total_realized_pnl;
+        self.restore_charges(&snap.charges);
         self.write_failure_halt = None;
         self.halted = snap.halted || snap.halt_reason.is_some();
         self.halt_reason = if self.halted {
@@ -2620,6 +2676,36 @@ mod tests {
     // Halt idempotency — multiple manual_halt calls
     // -----------------------------------------------------------------------
 
+    /// The owner's resume ends only the owner's stop: a loss halt, a corrupt
+    /// file and a failed write stay, also when a stop was pressed over them.
+    #[test]
+    fn test_release_manual_halt_never_ends_another_cause() {
+        let mut e = RiskEngine::new(2.0, 100, 1_000_000.0);
+        assert!(!e.release_manual_halt(), "nothing to release");
+        e.manual_halt();
+        assert!(e.release_manual_halt());
+        assert!(!e.is_halted());
+
+        e.trigger_halt(RiskBreach::MaxDailyLossExceeded);
+        e.manual_halt();
+        assert!(!e.release_manual_halt());
+        assert_eq!(e.halt_reason(), Some(RiskBreach::MaxDailyLossExceeded));
+
+        let mut e = RiskEngine::new(2.0, 100, 1_000_000.0);
+        e.manual_halt();
+        e.halt_safety_state_write_failed();
+        assert!(e.release_manual_halt(), "the stop held under it is dropped");
+        assert!(e.is_halted(), "the failed-write halt stays");
+        e.clear_safety_state_write_failed();
+        assert!(!e.is_halted(), "and no owner stop comes back");
+
+        let mut e = RiskEngine::new(2.0, 100, 1_000_000.0);
+        e.force_halt_corrupt_state();
+        e.manual_halt();
+        assert!(!e.release_manual_halt());
+        assert!(e.is_halted());
+    }
+
     #[test]
     fn test_multiple_manual_halt_calls_idempotent() {
         let mut engine = make_engine();
@@ -2648,6 +2734,22 @@ mod tests {
                 .unwrap(),
             subnormal
         );
+    }
+
+    #[test]
+    fn test_last_mark_in_segment_is_per_segment_and_none_before_a_mark() {
+        let mut engine = RiskEngine::new(2.0, 100, 1_000_000.0);
+        let nse = ExchangeSegment::NseFno;
+        assert_eq!(engine.last_mark_in_segment(7, nse), None);
+        engine.record_fill_in_segment(7, nse, 1, 100.0, 75);
+        engine.update_market_price_in_segment(7, nse, 101.5);
+        assert_eq!(engine.last_mark_in_segment(7, nse), Some(101.5));
+        assert_eq!(
+            engine.last_mark_in_segment(7, ExchangeSegment::BseFno),
+            None
+        );
+        engine.update_market_price_in_segment(7, nse, f64::NAN);
+        assert_eq!(engine.last_mark_in_segment(7, nse), Some(101.5));
     }
 
     #[test]

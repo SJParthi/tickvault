@@ -161,8 +161,9 @@ pub struct FnoStocksResponse {
     pub stocks_priced: usize,
     /// How far back the query reads, in seconds.
     pub window_secs: i64,
-    /// How the value column is computed.
-    pub value_basis: &'static str,
+    /// How the value column is computed, and which shares show no change
+    /// because they changed overnight. At most 256 bytes (the wire's limit).
+    pub value_basis: std::borrow::Cow<'static, str>,
     /// Priced stocks, change % descending (no change last).
     pub stocks: Vec<FnoStockRow>,
 }
@@ -183,7 +184,7 @@ impl FnoStocksResponse {
             fno_stocks_total,
             stocks_priced: 0,
             window_secs: FNO_STOCKS_WINDOW_SECS,
-            value_basis: VALUE_BASIS,
+            value_basis: VALUE_BASIS.into(),
             stocks: Vec::new(),
         }
     }
@@ -695,7 +696,7 @@ pub(super) async fn compute_for_list(
             .timeout
             .max(Duration::from_secs(FNO_STOCKS_CLOSED_QUERY_TIMEOUT_SECS))
     };
-    let rows = match query_fno_rows(
+    let mut rows = match query_fno_rows(
         inputs.client,
         inputs.base_url,
         &sql,
@@ -713,6 +714,11 @@ pub(super) async fn compute_for_list(
             return FnoStocksResponse::empty("query_failed", open, total, observed_at_epoch_secs);
         }
     };
+    // A split shows no fall against a close nobody rescaled.
+    let day = at.format("%Y-%m-%d").to_string();
+    let rescaled = super::overnight_view::not_comparable(inputs.artifact_dir, &day).await;
+    super::overnight_view::drop_previous_closes(&mut rows, &rescaled);
+    let value_basis = super::overnight_view::note(VALUE_BASIS, &rescaled, &list);
     // A malformed price or out-of-window timestamp cannot make older accepted
     // prices look live. Use the same accepted rows for both age and rendering.
     let rows: Vec<_> = rows
@@ -756,9 +762,18 @@ pub(super) async fn compute_for_list(
         fno_stocks_total: total,
         stocks_priced: stocks.len(),
         window_secs,
-        value_basis: VALUE_BASIS,
+        value_basis,
         stocks,
     }
+}
+
+/// The page's answer: the price movers as before, plus today's ban list.
+#[derive(Serialize)]
+struct FnoStocksPage {
+    #[serde(flatten)]
+    prices: FnoStocksResponse,
+    /// `null` only when its read did not finish.
+    fno_ban: Option<super::fno_ban::FnoBanView>,
 }
 
 /// `GET /api/fno-stocks` — the F&O stocks price movers. Bearer-gated and on
@@ -774,16 +789,23 @@ pub async fn get_fno_stocks(State(state): State<SharedAppState>) -> Response {
     }
     let cfg = state.questdb_config();
     let base_url = format!("http://{}:{}", cfg.host, cfg.http_port);
-    let snapshot = compute_fno_stocks(FnoStocksInputs {
+    let now_ist = now_ist_naive();
+    let prices = compute_fno_stocks(FnoStocksInputs {
         client: state.questdb_http_client(),
         base_url: &base_url,
         artifact_dir: Path::new(FNO_UNDERLYING_ARTIFACT_DIR),
         market_open: tickvault_common::market_hours::is_trading_session_now(),
-        now_ist: now_ist_naive(),
+        now_ist,
         read_at_ist: None,
         timeout: Duration::from_secs(FNO_STOCKS_QUERY_TIMEOUT_SECS),
     })
     .await;
+    let fno_ban = tokio::task::spawn_blocking(move || {
+        super::fno_ban::load_ban_view(Path::new(FNO_UNDERLYING_ARTIFACT_DIR), now_ist.date())
+    })
+    .await
+    .ok();
+    let snapshot = FnoStocksPage { prices, fno_ban };
     match serde_json::to_string(&snapshot) {
         Ok(body) => {
             state.fno_stocks_cache().put(body.clone());
@@ -1321,6 +1343,20 @@ pub(super) mod tests {
             cached["observed_at_epoch_secs"], 1_800_000_000_i64,
             "a cache hit must not refresh the original observation clock"
         );
+    }
+
+    /// The ban list rides beside the price fields, which stay where they were.
+    #[tokio::test]
+    async fn test_get_fno_stocks_adds_the_ban_list_beside_the_prices() {
+        let resp = get_fno_stocks(State(mock_state(1))).await;
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .expect("body");
+        let v: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert!(v["status"].is_string() && v["stocks"].is_array(), "{v}");
+        assert!(v["fno_ban"]["state"].is_string(), "{v}");
+        assert!(v["fno_ban"]["banned"].is_array(), "{v}");
+        assert!(v.get("prices").is_none(), "flattened");
     }
 
     #[tokio::test]

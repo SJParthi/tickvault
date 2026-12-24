@@ -165,3 +165,20 @@ fn trading_pipeline_doc_says_dormant_while_spawn_has_no_caller() {
          that wires (or unwires) the pipeline."
     );
 }
+
+/// Regression (join review 2026-12-24): with the database down for the three
+/// tries (about a minute) the `order_audit` row of a trading stop was given up
+/// on, while a press of the owner's button in the same minute was kept on
+/// disk. What the shared writer does is tested in the storage crate
+/// (`test_record_order_audit_row_keeps_a_row_on_disk_while_the_table_is_not_ready`).
+#[test]
+fn test_regression_a_stop_row_uses_the_writer_that_keeps_it_on_disk() {
+    let code = strip_line_comments(&production_region(&read_repo_file(
+        "src/order_runtime_halt_audit.rs",
+    )));
+    assert!(code.contains("record_order_audit_row(&questdb, row).await"));
+    assert!(
+        !code.contains("ensure_order_audit_table"),
+        "a second table check here can only drop the row"
+    );
+}

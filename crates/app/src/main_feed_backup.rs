@@ -326,8 +326,7 @@ pub fn publish_backup_set(set: &[SubscribeInstrument], published_at_nanos: i64) 
     GENERATION.fetch_max(generation, Ordering::Release);
 }
 
-/// The contracts of the current publication (tests).
-#[cfg(test)]
+/// The contracts of the current publication, sorted. Cold: O(set log set).
 pub(crate) fn published_keys() -> Vec<(u64, u8)> {
     let mut keys: Vec<(u64, u8)> = published()
         .load_full()

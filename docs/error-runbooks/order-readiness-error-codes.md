@@ -276,6 +276,26 @@ follow-up requiring construction-site access to `reqwest::Error`).
   sequential mock (the closure form avoids the paused-clock-vs-real-TCP flake
   class). Accepted deviation.
 
+## §4a. Paper trades open across a restart (log only, no page)
+
+The same code marks these lines of the paper order path. `source` names each:
+
+| `source` | What it says | What to do |
+|---|---|---|
+| `restart_with_open_trades` | The app started and its paper book still holds trades | Nothing; the next lines say whether it agrees with today's rows |
+| `restart_book_differs` | The paper book and today's `live_order_events` fills differ (or the rows cannot be read). New paper entries stay blocked, exits go out | Compare the `position` rows of today with the `fill` rows of that instrument |
+| `restart_trade_not_listed` | A held contract is neither in today's list nor in the safety file read at the start: no price, no close | Close it by hand in the paper record; it is written down at the daily reset |
+| `restart_trade_without_levels` | A held trade has no stop or target in its rows | Only the strategy closes it |
+| `restart_exit_rule_passed` | A stop or target was passed before the start could act | It is being closed at the price now |
+| `restart_trade_without_contract` | Neither today's list nor the entry's row gives a held contract's tick and lot size, so it cannot be closed | As above |
+| `restart_look_back_no_new_tick` | No price newer than the start was stored in two minutes; only the stored ones were judged | Check that the feed is live for that contract |
+| `restart_look_back_failed` | The prices since the entry could not be read | Stop and target are watched from now on |
+| `restart_order_lost` | An order the last run never finished is closed as `lost_in_restart` | A lost exit is sent again; a lost entry is not |
+| `restart_trade_of_other_version` | The open trade came from another recipe or version | No new entry today |
+| `paper_position_forgotten` | The daily reset, or a start on a later day, drops an open paper position | One `position` row holds its size, entry and last price |
+
+`[live_fill] restart_safe` (default false) turns on all but the last one.
+
 ## §5. Trigger / auto-load
 
 This rule activates when editing:

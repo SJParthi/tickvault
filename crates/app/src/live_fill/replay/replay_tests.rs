@@ -2816,3 +2816,92 @@ fn test_is_local_sidecar_matches_only_hash_sidecars() {
     assert!(!super::source::is_local_sidecar("ws-frames-7.wal.gz"));
     assert!(!super::source::is_local_sidecar("ws-frames-7.wal"));
 }
+
+/// A day with the option 52175 in the universe: bought on the 09:16 candle and
+/// sold on the 09:18 one. It sends a packet in each second `prints` names
+/// (seconds after 09:15:00), while the share `B` keeps the stream busy.
+/// Returns every row's kind and reason.
+fn option_day(
+    pass_ns: i64,
+    prints: impl Fn(i64) -> bool,
+) -> Vec<(LiveOrderEventKind, Option<String>)> {
+    const OPTION: u32 = 52_175;
+    let line = |open: &str, side: &str, kind: &str| {
+        format!(
+            "[[intent]]\nsecurity_id = {OPTION}\nsegment = \"NSE_FNO\"\nframe_secs = 60\n\
+             bar_open_ist = \"{open}\"\nside = \"{side}\"\nlots = 1\nkind = \"{kind}\"\n"
+        )
+    };
+    let schedule = line("09:16:00", "BUY", "entry") + &line("09:18:00", "SELL", "exit");
+    let (frames, engine) = parse_schedule(&schedule).expect("schedule");
+    let (universe, contracts) = parse_universe(&format!(
+        "security_id,segment,tick_paise,lot_size,symbol\n{B},NSE_EQ,5,1,BBB\n{OPTION},NSE_FNO,5,25,OPT\n"
+    ))
+    .expect("universe");
+    let setup = ChainSetup {
+        recipe: replay_recipe(&frames, &universe),
+        snapshot: None,
+        engine_frames_secs: frames,
+        universe,
+        contracts,
+        trading_day: DAY / 86_400,
+    };
+    let boot = BootInstant::scheduled(DAY * NS);
+    let mut d =
+        ReplayDriver::new(engine, setup, params(), DAY * NS, pass_ns, None, boot).expect("driver");
+    let open = sod(9, 15, 0);
+    d.feed_frame(&frame(quote(B, 50.0, open - 5, 1), (open - 5) * NS));
+    let mut vol = 1_000u32;
+    for half in 0..840i64 {
+        let secs = open + half / 2;
+        vol += 1_000;
+        let mut bytes = quote(B, 50.0, secs, vol);
+        if half % 2 == 0 && prints(half / 2) {
+            let mut o = quote(OPTION, 100.0, secs, vol);
+            o[3] = 2; // NSE_FNO
+            bytes.extend(o);
+        }
+        d.feed_frame(&frame(bytes, open * NS + half * (NS / 2) + 3_000_000));
+    }
+    d.finish()
+        .expect("finish")
+        .events
+        .into_iter()
+        .map(|e| (e.event, e.reason))
+        .collect()
+}
+
+/// Owner, 2026-12-24: no new trade in an option whose price is not updating.
+/// A replay refuses the same buys as the live chain, whatever its pass step,
+/// and never refuses the sale for it.
+#[test]
+fn test_replay_refuses_a_buy_of_a_slow_option_and_still_sells() {
+    let not_updating = |r: &Option<String>| {
+        r.as_deref()
+            .is_some_and(|r| r.starts_with("option_price_not_updating"))
+    };
+    let slow = |s: i64| s % 45 < 3;
+    // Fresh two seconds before the 09:17:01 decision, silent before that.
+    let refreshed = |s: i64| slow(s) || s == 118 || s == 119;
+    // Streams until it is bought, slow when it is sold.
+    let bought_then_slow = |s: i64| s < 180 || slow(s);
+    for pass_ns in [1_000_000, 5_000_000] {
+        for rows in [option_day(pass_ns, slow), option_day(pass_ns, refreshed)] {
+            let refused: Vec<_> = rows.iter().filter(|r| not_updating(&r.1)).collect();
+            assert_eq!(refused.len(), 1, "the buy, not the sale: {rows:?}");
+            assert_eq!(refused[0].0, LiveOrderEventKind::Reject);
+            assert!(rows.iter().all(|r| r.0 != LiveOrderEventKind::Sent));
+        }
+        let rows = option_day(pass_ns, bought_then_slow);
+        assert!(!rows.iter().any(|r| not_updating(&r.1)), "{rows:?}");
+        let sent = rows
+            .iter()
+            .filter(|r| r.0 == LiveOrderEventKind::Sent)
+            .count();
+        assert_eq!(sent, 2, "bought, then sold while slow: {rows:?}");
+    }
+    assert_eq!(
+        option_day(1_000_000, refreshed),
+        option_day(5_000_000, refreshed)
+    );
+}

@@ -6,9 +6,9 @@
 //! Order of work (the LF-5 review's requirement, pinned by a source scan
 //! below): the table's ensure (CREATE + columns + DEDUP key) is awaited and
 //! retried until it answers keyed, then the audit disk tier's drain is
-//! started for this table, and only then is the ILP writer built. Rows wait
-//! in the bounded channel meanwhile; a full channel drops at the sender
-//! (counted there).
+//! started for this table, and only then is the ILP writer built. A row that
+//! comes meanwhile goes straight to the disk tier (2026-12-24: it waited in
+//! memory, so stopping the app with the database still down lost it).
 //!
 //! The writer appends each row (O(columns)) and flushes once a second or at
 //! 256 pending rows; a failed flush goes to the audit disk tier inside the
@@ -54,16 +54,27 @@ async fn run_live_order_events_writer(
     questdb: QuestDbConfig,
     mut rx: mpsc::Receiver<LiveOrderEvent>,
 ) {
-    let mut attempt: u32 = 0;
-    while !ensure_live_order_events_table(&questdb).await {
-        let wait = ensure_retry_secs(attempt);
-        attempt = attempt.saturating_add(1);
-        warn!(
-            attempt,
-            retry_in_secs = wait,
-            "live_order_events: table not keyed yet; rows wait in the channel"
-        );
-        tokio::time::sleep(Duration::from_secs(wait)).await;
+    let keyed = async {
+        let mut attempt: u32 = 0;
+        while !ensure_live_order_events_table(&questdb).await {
+            let wait = ensure_retry_secs(attempt);
+            attempt = attempt.saturating_add(1);
+            warn!(
+                attempt,
+                retry_in_secs = wait,
+                "live_order_events: table not keyed yet; new rows are saved on disk"
+            );
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+        }
+    };
+    let mut on_disk =
+        LiveOrderEventsWriter::disk_only(AuditSpillTable::LiveOrderEvents.default_dir());
+    tokio::select! {
+        () = save_until_closed(&mut rx, &mut on_disk) => {
+            info!("live_order_events: channel closed before the table was keyed; rows are on disk");
+            return;
+        }
+        () = keyed => {}
     }
     let _drain_spawned = spawn_audit_spill_drain_once(AuditSpillTable::LiveOrderEvents, &questdb);
     let mut writer = LiveOrderEventsWriter::new(&questdb);
@@ -78,23 +89,47 @@ async fn run_live_order_events_writer(
                     info!("live_order_events: channel closed; writer stopped");
                     return;
                 };
-                if let Err(err) = writer.append(&row) {
-                    note_event_rows_lost(1);
-                    error!(
-                        code = ErrorCode::Audit06OrderWriteFailed.code_str(),
-                        stage = "append",
-                        signal_id = row.signal_id,
-                        event = row.event.as_str(),
-                        ?err,
-                        "AUDIT-06: live_order_events row not appended (paper chain only)"
-                    );
-                }
+                append(&mut writer, row);
                 if writer.pending() >= LIVE_ORDER_EVENTS_FLUSH_ROWS {
                     flush(&mut writer);
                 }
             }
             _ = tick.tick() => flush(&mut writer),
         }
+    }
+}
+
+/// Saves each row that comes to `on_disk`, a [`LiveOrderEventsWriter::disk_only`]
+/// writer, until every sender is gone. Safe to drop at its one wait: no row is
+/// held across it.
+async fn save_until_closed(
+    rx: &mut mpsc::Receiver<LiveOrderEvent>,
+    on_disk: &mut LiveOrderEventsWriter,
+) {
+    while let Some(row) = rx.recv().await {
+        append(on_disk, row);
+        while on_disk.pending() < LIVE_ORDER_EVENTS_FLUSH_ROWS
+            && let Ok(row) = rx.try_recv()
+        {
+            append(on_disk, row);
+        }
+        flush(on_disk);
+    }
+}
+
+/// Appends one row with its contract's facts; a refused row is counted.
+fn append(writer: &mut LiveOrderEventsWriter, row: LiveOrderEvent) {
+    let contract = crate::contract_facts::event_contract(&row);
+    if let Err(err) = writer.append_with_contract(&row, contract.as_ref()) {
+        note_event_rows_lost(1);
+        error!(
+            code = ErrorCode::Audit06OrderWriteFailed.code_str(),
+            stage = "append",
+            signal_id = row.signal_id,
+            event = row.event.as_str(),
+            ?err,
+            "AUDIT-06: live_order_events row not appended (paper chain only)"
+        );
     }
 }
 
@@ -157,6 +192,41 @@ mod tests {
             ensure < drain && drain < new,
             "ensure, then drain, then the writer"
         );
+    }
+
+    /// The database is down from the start and the app stops: what waited is
+    /// on disk, and the task ends by itself.
+    #[tokio::test]
+    async fn test_regression_rows_before_the_table_is_keyed_are_saved_on_disk() {
+        use tickvault_common::types::ExchangeSegment;
+        use tickvault_storage::live_order_events_persistence::LiveOrderEventKind;
+        let dir = std::env::temp_dir().join(format!(
+            "tv-live-order-events-boot-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let (tx, mut rx) = mpsc::channel(8);
+        for signal in 1..=3 {
+            let row = crate::restart_holding::bare_row(
+                signal,
+                LiveOrderEventKind::Position,
+                (13, ExchangeSegment::NseFno),
+                75,
+            );
+            tx.try_send(row).expect("room");
+        }
+        drop(tx);
+        let mut on_disk = LiveOrderEventsWriter::disk_only(dir.clone());
+        save_until_closed(&mut rx, &mut on_disk).await;
+        assert_eq!(on_disk.pending(), 0);
+        let saved: usize = std::fs::read_dir(&dir)
+            .expect("saved")
+            .flatten()
+            .filter_map(|f| std::fs::read_to_string(f.path()).ok())
+            .map(|text| text.lines().count())
+            .sum();
+        assert_eq!(saved, 3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

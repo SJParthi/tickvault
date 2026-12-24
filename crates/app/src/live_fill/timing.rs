@@ -118,6 +118,14 @@ impl BookClock {
                 opening_ends_sod.push(e);
             }
         }
+        Self::with_opening_ends(opening_ends_sod, wait_ms, open_wait_ms)
+    }
+
+    /// [`Self::new`] for candles cut from the session open, where EVERY size
+    /// has a candle opening at 09:15:00: the caller gives the distinct ends of
+    /// those candles, seconds of day. Cold.
+    #[must_use]
+    pub fn with_opening_ends(opening_ends_sod: Vec<i64>, wait_ms: u64, open_wait_ms: u64) -> Self {
         let wait_ns = i64::try_from(wait_ms)
             .unwrap_or(i64::MAX / 2)
             .saturating_mul(1_000_000);
@@ -328,6 +336,21 @@ mod tests {
     /// IST midnight of a day (a multiple of 86,400).
     const DAY: i64 = 1_779_321_600;
     const NS: i64 = 1_000_000_000;
+
+    /// On the session grid the 10 minute candle opens at 09:15 too, so its
+    /// end gets the opening wait; every later end the ordinary one.
+    #[test]
+    fn test_with_opening_ends_gives_each_opening_candle_the_opening_wait() {
+        let open = 33_300;
+        let c = BookClock::with_opening_ends(vec![open + 60, open + 600], 1_000, 2_500);
+        let at = |start: i64, end: i64| {
+            c.release_ns(DAY + open + start, DAY + open + end) - (DAY + open + end) * NS
+        };
+        assert_eq!(at(0, 60), 2_500_000_000);
+        assert_eq!(at(0, 600), 2_500_000_000);
+        assert_eq!(at(60, 120), 1_000_000_000);
+        assert_eq!(at(600, 1_200), 1_000_000_000);
+    }
 
     fn bar(id: u64, fi: u8, open: i64, end: i64) -> ClosedBar {
         ClosedBar {

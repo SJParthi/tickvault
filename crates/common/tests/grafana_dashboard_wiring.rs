@@ -449,6 +449,23 @@ fn grafana_operator_dashboard_json_is_valid_and_uses_only_shipped_metrics() {
         practice_panels_checked, 4,
         "the practice-trades row shows orders, fills, refusals and the daily report"
     );
+    // Grafana drops one of two panels with the same id, and draws two panels
+    // on the same squares over each other.
+    let mut ids = HashSet::new();
+    let mut boxes: Vec<(i64, [i64; 4])> = Vec::new();
+    for panel in panels {
+        let id = panel["id"].as_i64().expect("panel id");
+        assert!(ids.insert(id), "two panels share id {id}");
+        let [x, y, w, h] =
+            ["x", "y", "w", "h"].map(|k| panel["gridPos"][k].as_i64().expect("panel position"));
+        for (other, [ox, oy, ow, oh]) in &boxes {
+            assert!(
+                x >= ox + ow || *ox >= x + w || y >= oy + oh || *oy >= y + h,
+                "panel {id} covers panel {other}"
+            );
+        }
+        boxes.push((id, [x, y, w, h]));
+    }
     assert_eq!(
         price_row_tables,
         HashSet::from([(Some(16), "ticks"), (Some(16), "tick_quotes")]),

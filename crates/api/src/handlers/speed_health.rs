@@ -49,7 +49,7 @@
 //!
 //! # Cost
 //!
-//! Cold path only. One refresh is at most eleven QuestDB queries (each bounded
+//! Cold path only. One refresh is at most ten QuestDB queries (each bounded
 //! by [`SPEED_HEALTH_QUERY_TIMEOUT_SECS`] and by a time window on the
 //! designated timestamp) and one read of the metrics page (bounded by
 //! [`METRICS_SCRAPE_TIMEOUT_SECS`] and [`METRICS_SCRAPE_MAX_BYTES`]), run
@@ -4218,10 +4218,10 @@ garbage line without a number x
         );
         assert!(text.contains("Connection gaps closed today"), "{text}");
         assert!(text.contains("2026-10-29: differences found"), "{text}");
-        // 9 queries + table_columns + the metrics page; the missing minute
+        // 8 queries + table_columns + the metrics page; the missing minute
         // table is never queried for rows.
         let after_first = served.load(Ordering::SeqCst);
-        assert_eq!(after_first, 11);
+        assert_eq!(after_first, 10);
 
         let second = speed_health(State(state)).await;
         assert_eq!(
@@ -4278,6 +4278,25 @@ garbage line without a number x
                 assert_eq!(tile.status, Light::Grey, "{}", tile.label);
             }
         }
+    }
+
+    /// With the feed reporting its connections, the page counts the sockets that
+    /// deliver; and a request that waited for a running pass takes its answer.
+    #[tokio::test]
+    async fn test_speed_health_counts_sockets_and_shares_one_pass() {
+        let state = test_state_with_port(1);
+        state.health_status().set_websocket_connections(5);
+        let resp = compute_speed_health(&state).await;
+        assert_eq!(resp.sections.len(), 14);
+
+        let flight = state.speed_health_refresh().lock().await;
+        let waiting = tokio::spawn(speed_health(State(state.clone())));
+        // Lets the request reach the lock held here.
+        tokio::task::yield_now().await;
+        state.speed_health_cache().put("{}".to_string());
+        drop(flight);
+        let answer = waiting.await.expect("answered");
+        assert_eq!(answer.headers()["x-tv-cache"], "hit");
     }
 
     struct HttpFixtureReply {

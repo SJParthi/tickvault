@@ -7,6 +7,7 @@ use chrono::{Datelike, NaiveDate, Timelike};
 use std::collections::HashSet;
 use tickvault_common::market_hours::{
     SessionDayInfo, covered_calendar_session_day, installed_muhurat_session_secs,
+    installed_order_day,
 };
 
 type Bounds = (i64, i64);
@@ -33,6 +34,26 @@ impl CaptureMinutes {
             covered_calendar_session_day(date),
             installed_muhurat_session_secs(date),
         )
+        .map(|minutes| {
+            let windows = installed_order_day(date).and_then(|day| day.windows);
+            minutes.without_break(windows.and_then(|w| w.pause()))
+        })
+    }
+
+    /// A drill day trades in two parts: no tick is due in the break between
+    /// them, so its minutes are neither scheduled nor missing.
+    fn without_break(mut self, pause: Option<(u32, u32)>) -> Self {
+        if let Some((from, to)) = pause
+            && !self.includes_regular
+            && self.second.is_none()
+        {
+            let (from, to) = (i64::from(from), i64::from(to));
+            if self.first.0 < from && from < to && to < self.first.1 {
+                self.second = Some((to, self.first.1));
+                self.first.1 = from;
+            }
+        }
+        self
     }
 
     fn for_schedule(
@@ -267,6 +288,31 @@ mod tests {
             CaptureMinutes::for_schedule(day, Some(both), Some((15 * 3600, 16 * 3600))).unwrap();
         assert_eq!(overlap.duration(), 405);
         assert!(overlap.second.is_none());
+    }
+
+    /// A drill Saturday, 09:15 to 12:30 with a break from 10:00 to 11:30.
+    #[test]
+    fn test_without_break_leaves_out_the_break_of_a_drill_day() {
+        let special = SessionDayInfo {
+            trading: false,
+            muhurat_end_secs: Some(45_000),
+        };
+        let drill = |pause| {
+            CaptureMinutes::for_schedule(date(2026, 5, 16), Some(special), Some((33_300, 45_000)))
+                .unwrap()
+                .without_break(pause)
+        };
+        assert_eq!(drill(None).duration(), 195);
+        let split = drill(Some((36_000, 41_400)));
+        assert_eq!(split.duration(), 105);
+        assert!(split.market_data_up(35_999) && split.market_data_up(41_400));
+        assert!(!split.market_data_up(36_000), "the break is no downtime");
+        assert!(split.sql("dhan").contains(") or ("));
+        // An ordinary day never has one.
+        let ordinary = CaptureMinutes::for_schedule(date(2026, 11, 26), ORDINARY, None)
+            .unwrap()
+            .without_break(Some((36_000, 41_400)));
+        assert_eq!(ordinary.duration(), 385);
     }
 
     #[test]

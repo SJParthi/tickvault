@@ -59,6 +59,10 @@ pub mod feed_address_proof;
 // reconciler + the 15:45 IST daily Dhan-vs-Groww aggregation + the Telegram
 // scorecard summary (SCOREBOARD-01 family).
 pub mod feed_scoreboard_boot;
+pub mod fno_ban;
+/// The exchange freeze quantity on the paper order path (`[freeze_limits]`,
+/// off by default): daily limits, entry refusal, cutting a bigger exit.
+pub(crate) mod freeze_limits;
 // Daily timeframe-consistency verifier (operator 2026-07-13): at 15:40 IST,
 // recompute every higher-TF candle (3m..15m) from the stored 1m rows and
 // compare against the persisted TF tables — Dhan verifies TODAY, Groww
@@ -109,6 +113,12 @@ pub mod boot_log_capture;
 pub mod boot_wal_confirm;
 /// The running build in the first log line and the installed-version note.
 pub mod build_note;
+/// Today's closing time of every option contract, one answer for all readers.
+pub mod contract_clock_book;
+/// The evening check of those closing times against our own ticks.
+pub mod contract_clock_check;
+/// Warns when a paper position is still open near its contract's close.
+pub mod contract_clock_watch;
 /// After-close repair of `contract` names a boot wrote blank (2026-10-09).
 pub mod contract_name_repair_boot;
 /// Log lines a sink's file refused, counted with its dropped lines.
@@ -118,6 +128,9 @@ pub mod brutex_export_boot;
 /// brutex's own Greeks and strike ladder, pinned to one commit (owner
 /// 2026-12-24). Off by default; no tick path and no order uses it.
 pub mod brutex_tools;
+/// Each instrument's daily data mark, its blind stretches, and the paper-entry
+/// gate over them (2026-12-24).
+pub mod contract_quality;
 /// The previous close per instrument, fed from the response-code-6 packets
 /// the drain used to decode and discard. Without it the gainer-eligibility
 /// filter has nothing to divide by.
@@ -167,11 +180,20 @@ pub mod dhan_depth_universe;
 /// reserves the connection budget, and hands the shape to
 /// `tickvault_core::websocket::pool_supervisor`.
 pub mod dhan_feed_stack;
+/// Each day's order records off the box, and the monthly restore drill
+/// (2026-12-24).
+pub mod order_records_boot;
 /// Shared Dhan `/v2/charts/intraday` 1m request/response primitives —
 /// relocated from `cross_verify_1m_boot.rs` in Phase C1 of the 2026-07-13
 /// Dhan live-WS retirement (the spot-1m legs must outlive the cross-verify
 /// module the Phase C deletion PRs remove). Pure move, zero behavior change.
 pub use tickvault_common::dhan_intraday_parse;
+/// Daily coverage by name (2026-12-24): which contracts were chosen and sent,
+/// the morning's index-list and name checks, and the after-close report.
+pub mod contract_coverage;
+pub mod coverage_names;
+pub mod coverage_report;
+pub mod coverage_report_boot;
 /// Daily post-market 1-minute cross-verification: our `candles_1m`
 /// (feed=dhan) against Dhan's own `charts/intraday` tape, integer paise
 /// (no-rest-except-live-feed §12.15, 2026-09-24).
@@ -212,6 +234,9 @@ pub mod movers;
 /// Option-contract ranking types and pure helpers the depth planners read
 /// (relocated from the deleted `volume_leaderboard`, 2026-10-22, plan item 62).
 pub mod option_rank;
+// What changed since the last session (splits, relabelled strikes, new lots,
+// new or reused ids): the morning compare and its paper-entry gate.
+pub mod overnight_changes;
 pub mod prev_close_store;
 /// REST-era multi-TF candle derivation (operator directive 2026-07-16):
 /// folds persist-confirmed `spot_1m_rest` 1m bars into all 21 `candles_*`
@@ -227,6 +252,9 @@ pub mod shutdown_class;
 /// What a stop lost while closing, saved and added to the counters at the next
 /// start, so the once-a-minute metrics reader sees it.
 pub mod shutdown_loss_carryover;
+/// What today is on the market calendar, and the after-close look at a
+/// weekend, Muhurat or drill day.
+pub mod special_day_report;
 pub mod spot_price_store;
 /// The day's subscribed main-feed spot set with each instrument's first
 /// subscribe second, read by the 1-minute cross-check when it fires (plan item
@@ -266,6 +294,10 @@ pub mod drain_thread;
 pub mod ensure_questdb;
 /// Planned evening restarts that replay the WAL backlog (Quote 31, plan ITEM 60).
 pub mod evening_drain;
+/// Paper options still held on their expiry day: saved before the daily reset
+/// wipes the book, then settled once the exchange's final price is typed into
+/// `[expiry_settlement]`. Records only; no order.
+pub mod expiry_settlement;
 /// `tickvault holiday-gate`: the boot-time NSE-holiday self-stop gate the
 /// holiday-gate systemd unit runs before the app (audit D6c; replaced
 /// `deploy/aws/holiday-gate.sh`).
@@ -295,6 +327,12 @@ pub mod infra;
 /// quiet where `/proc` is absent.
 pub mod kernel_rx_queue_sampler;
 pub mod leg_identity;
+
+/// Strike, call/put, expiry, lot and days left of every contract, once a day
+/// from the contract file: for the strategy, every paper order and its records.
+pub mod contract_facts;
+/// Its daily task and the strategy's contract sheet.
+pub mod contract_facts_boot;
 /// The live PAPER fill chain (plan item LF-6b): tap → strategy candles →
 /// approved brutex engine → held order with its worst-case fill → paper OMS.
 /// Off by default; idles until an approved strategy crate exists.
@@ -306,6 +344,14 @@ pub mod live_fill_report;
 /// The `live_order_events` writer task (ensure, disk-tier drain, ILP writer).
 pub mod live_order_events_boot;
 pub mod log_coalescer;
+/// After the close: does each lot size fit the volumes that really traded?
+pub mod lot_trade_check;
+/// Market-wide halt, live: what the drain hands over and the once-a-second
+/// watcher (`[market_halt]`). Paper entries and feed checks only.
+pub mod market_halt;
+/// The exchange's price rules on paper orders: daily bands, distance from
+/// recent trades, a stock near its own band (`[price_bands]`, checks OFF).
+pub mod price_bands;
 /// Quote 68 step 5 at boot: the per-table "kept in the raw recording only"
 /// switch, and the copy-decisions upload.
 pub mod raw_only_boot;
@@ -314,6 +360,8 @@ pub mod raw_only_boot;
 pub mod raw_rebuild;
 /// `tickvault strategy-dry-run`: load, verify and replay published brutex strategy folders (no order, no live change).
 pub mod strategy_dry_run;
+/// The day's strike lists: for paper orders that name a contract by rule, and a read-only morning check.
+pub mod strike_rules_boot;
 /// Expected-vs-first-seen main-feed subscription reconcile with an in-place
 /// resend through `LiveSubscriptionCommand::Resubscribe` (plan item 3b). Off by
 /// default (`[dhan_universe] subscribe_reconcile_auto_resubscribe`).
@@ -376,6 +424,9 @@ pub mod observability;
 /// HTTP client builder) — extracted from `trading_pipeline` 2026-07-14 so
 /// the two OMS construction sites can never drift.
 pub mod oms_wiring;
+/// Charges on every paper fill (`[charges]`, 2026-12-24): arms the price list
+/// and books each fill's fees beside the risk book.
+pub mod order_charges;
 /// Order-leg option P&L capture boot (ORDER-PNL-01, default-OFF).
 pub mod order_leg_pnl_boot;
 /// Cluster-C order-side observability (2026-07-14): OmsAlertSink /
@@ -398,13 +449,21 @@ pub mod order_runtime;
 /// supervised drain of the two capture channels into the storage writers.
 /// ADDITIVE forensic lane beside the lossy `order_audit` lane.
 pub mod order_update_events_boot;
+/// Restarting while a paper trade is open: the book is handed to the paper
+/// chain and checked against today's order rows (`[live_fill] restart_safe`).
+pub mod restart_holding;
 pub mod subsystem_memory;
 /// Plan item 4 (2026-10-30): boot wiring for the background-task heartbeats
 /// and the memory action ladder (`tv-task-watch`).
 pub mod task_watch_boot;
+/// The strategies' trade diary: one row per paper trade and strategy day, and
+/// what a strategy saw on each candle. Writes only; never touches an order.
+pub mod trade_diary;
 /// Plan item UTC-SAFETY (daily-universe §28.7, 2026-11-21): while today's
 /// feed-time alarm is on, the paper path opens no new entries; exits pass.
 pub mod trade_safety;
+// The owner's trading buttons (stop all, pause one strategy, close all).
+pub mod owner_trading;
 pub mod trading_pipeline;
 // Dead live-WS sweep stage 1 (2026-07-17, operator directive via
 // coordinator): `wal_reinject` module DELETED — its own PR-C2 comments

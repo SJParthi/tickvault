@@ -32,6 +32,8 @@
 
 pub mod brutex_host;
 pub mod candles;
+pub mod charges;
+pub mod corporate_actions;
 // PR #3 (2026-05-19): `greeks` module DELETED. Under the 4-IDX_I-only
 // LOCKED_UNIVERSE there are no live option contracts on the WebSocket
 // to compute Greeks from. Option Chain REST overlay (PR #8) ships

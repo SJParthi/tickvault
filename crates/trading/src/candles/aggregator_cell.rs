@@ -42,7 +42,9 @@
 //! [`AggregatorCell::consume_tick`] is O(1): one ordinal index into a fixed
 //! array, a handful of scalar comparisons, no loop over data, no allocation.
 
-use tickvault_common::constants::{IST_UTC_OFFSET_NANOS, MAX_PLAUSIBLE_LTP};
+use tickvault_common::constants::{
+    CAS_WINDOW_CLOSE_SECS_OF_DAY_IST, IST_UTC_OFFSET_NANOS, MAX_PLAUSIBLE_LTP,
+};
 use tickvault_common::price_precision::f32_to_f64_clean;
 use tickvault_common::tick_types::ParsedTick;
 
@@ -257,7 +259,10 @@ impl TickPrices {
     ///
     /// `last_traded_price` MUST be `f32_to_f64_clean(tick.last_traded_price)`.
     /// Equal to [`Self::from_tick`] for every tick and every memo state:
-    /// pinned by `proptest_from_tick_memo_equals_from_tick`.
+    /// pinned by `proptest_from_tick_memo_equals_from_tick`. One exception
+    /// (2026-12-24): a packet whose `day_close` is TODAY's official close
+    /// ([`close_field_is_todays`]) keeps yesterday's close, the last value
+    /// widened, so a bar still open does not seal with a 0.0 % change.
     ///
     /// # Complexity
     /// O(1) — four memo probes, at most four conversions, no allocation.
@@ -275,10 +280,12 @@ impl TickPrices {
             } else {
                 0.0
             },
-            day_close: if usable_exchange_price(tick.day_close) {
-                memo.widen(WidenMemo::DAY_CLOSE, tick.day_close)
-            } else {
+            day_close: if !usable_exchange_price(tick.day_close) {
                 0.0
+            } else if close_field_is_todays(tick) && memo.held(WidenMemo::DAY_CLOSE) > 0.0 {
+                memo.held(WidenMemo::DAY_CLOSE)
+            } else {
+                memo.widen(WidenMemo::DAY_CLOSE, tick.day_close)
             },
             day_high: if usable_exchange_price(tick.day_high) {
                 Some(memo.widen(WidenMemo::DAY_HIGH, tick.day_high))
@@ -332,6 +339,12 @@ impl WidenMemo {
             bits: [0; 4],
             values: [0.0; 4],
         }
+    }
+
+    /// The slot's last widened value, `0.0` when it has none.
+    #[inline]
+    fn held(&self, slot: usize) -> f64 {
+        self.values.get(slot).copied().unwrap_or(0.0)
     }
 
     /// `f32_to_f64_clean(raw)`, from the memo when `raw` repeats the slot's
@@ -2190,6 +2203,29 @@ fn receipt_ist_nanos(received_at_nanos: i64) -> i64 {
     } else {
         0
     }
+}
+
+/// `true` when the packet's `day_close` is TODAY's official close and no
+/// longer yesterday's: received at or after 15:40 IST, when the closing auction
+/// is over, with the last price equal to it.
+///
+/// After the close Dhan writes the official close into BOTH fields. MEASURED
+/// on 2026-12-22, 23 and 24: the first such packet came at 15:41:07 IST or
+/// later, and every packet with a changed `close` field had the last price
+/// equal to it (14,373 stock and 164,608 index packets, no exception). A real
+/// trade at yesterday's price also matches, harmlessly: both prices are then
+/// the same. Reads only the packet and its receipt stamp, so live and replay
+/// recognise the same packets; a frame with no stamp never matches. The
+/// yesterday's close kept instead is what THIS process saw before: a process
+/// whose first packet of an instrument already matches has none to keep.
+///
+/// # Complexity
+/// O(1): one integer compare on almost every tick, no allocation.
+#[inline]
+pub(crate) fn close_field_is_todays(tick: &ParsedTick) -> bool {
+    tick.last_traded_price.to_bits() == tick.day_close.to_bits()
+        && (receipt_ist_nanos(tick.received_at_nanos) / 1_000_000_000) % 86_400
+            >= i64::from(CAS_WINDOW_CLOSE_SECS_OF_DAY_IST)
 }
 
 /// Builds the state of a bucket being opened by `tick`.

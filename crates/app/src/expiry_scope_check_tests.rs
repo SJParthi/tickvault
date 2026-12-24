@@ -1622,13 +1622,13 @@ fn test_expiry_scope_run_worst_secs_ends_before_the_stop_window() {
     use tickvault_storage::expiry_scope_audit_persistence::{
         EXPIRY_SCOPE_AUDIT_ENSURE_WORST_SECS, EXPIRY_SCOPE_AUDIT_FLUSH_WORST_SECS,
     };
-    // 17 DDL statements x 10 s, one 5 s request + 1 s.
-    assert_eq!(EXPIRY_SCOPE_AUDIT_ENSURE_WORST_SECS, 170);
+    // 20 DDL statements x 10 s, one 5 s request + 1 s.
+    assert_eq!(EXPIRY_SCOPE_AUDIT_ENSURE_WORST_SECS, 200);
     assert_eq!(EXPIRY_SCOPE_AUDIT_FLUSH_WORST_SECS, 6);
-    // 170 + 300 + 30 + 3x60 + 2x120 + 3x(170+6) + 2x60.
-    assert_eq!(expiry_scope_run_worst_secs(), 1_568);
+    // 200 + 300 + 30 + 3x60 + 2x120 + 60 (closing times) + 3x(200+6) + 2x60.
+    assert_eq!(expiry_scope_run_worst_secs(), 1_748);
     let end = u64::from(EXPIRY_SCOPE_CHECK_SECS_OF_DAY_IST) + expiry_scope_run_worst_secs();
-    assert_eq!(end, 16 * 3600 + 21 * 60 + 8, "16:21:08 IST");
+    assert_eq!(end, 16 * 3600 + 24 * 60 + 8, "16:24:08 IST");
     assert!(end < u64::from(crate::shutdown_class::SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST));
     // The DDL ensure and the flush are inside the bound (the old bound left
     // both out): removing either would lower it.

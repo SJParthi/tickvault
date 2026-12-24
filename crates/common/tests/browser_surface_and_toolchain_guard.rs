@@ -987,10 +987,11 @@ const JS_VOLUME_BUDGET: &[(&str, usize)] = &[
     // owner-approved in rust-only-forever-lock-2026-07-19.md §0.15.
     // 301 → 275 the same day: the speed-and-health panel compacted the script.
     // 275 → 273 on 2026-12-24: one row helper reused; every read has a time limit.
-    ("crates/api/src/handlers/dashboard_page.rs", 273),
+    ("crates/api/src/handlers/dashboard_page.rs", 272),
     ("crates/api/src/handlers/feeds_page.rs", 226),
     // Stocks and Telegram read-only entry, measured in rust-only-forever-lock §0.24.
-    ("crates/aws-lambdas/src/operator_control_console.html", 659),
+    // 659 → 655 on 2026-12-24: the trading buttons added five, folded branches gave back nine.
+    ("crates/aws-lambdas/src/operator_control_console.html", 655),
 ];
 
 /// Inline event-handler attributes (`onclick=`, `onerror=`, …) per file.
@@ -1477,7 +1478,8 @@ const JS_BYTE_BUDGET: &[(&str, usize)] = &[
     // 12,194 → 11,014 the same day: the speed-and-health panel compacted the script.
     // 11,014 → 10,953 on review: both token-gated reads share one guard.
     // 10,953 → 10,906 on 2026-12-24: one row helper reused; every read has a time limit.
-    ("crates/api/src/handlers/dashboard_page.rs", 10_906),
+    // 10,906 → 10,881 the same day: the F&O ban list paid for by shorter null checks.
+    ("crates/api/src/handlers/dashboard_page.rs", 10_881),
     ("crates/api/src/handlers/feeds_page.rs", 9_720),
     // Requested Stocks reference view, 2026-11-02; measured scope in §0.17.
     // 34,530 → 34,714 on 2026-11-03: the movers date and time selection,
@@ -1492,9 +1494,10 @@ const JS_BYTE_BUDGET: &[(&str, usize)] = &[
     // Telegram read-only entry and session expiry (§0.24, 2026-11-26).
     // 53,057 → 53,053 on 2026-12-24: the overview cards re-read once a minute,
     // paid for by moving script comments to the notes block.
+    // 53,053 → 52,946 the same day: the trading buttons, paid for by shorter script.
     (
         "crates/aws-lambdas/src/operator_control_console.html",
-        53_053,
+        52_946,
     ),
 ];
 

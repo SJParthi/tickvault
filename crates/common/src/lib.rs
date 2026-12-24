@@ -24,18 +24,25 @@
 pub mod always_on;
 pub mod broker_order_events;
 pub mod build_info;
+pub mod charges_config;
 // Dead-code batch 2 (2026-07-18): `candle_fold` DELETED — zero consumers
 // (the app's `rest_candle_fold` is a name-twin with its own types, not a
 // consumer of this module).
 pub mod config;
 pub mod constants;
+pub mod contract_clock;
+pub mod contract_facts_config;
+pub mod contract_quality_config;
 pub mod dhan_intraday_parse;
 pub mod disconnect_cause;
 pub mod error;
 pub mod error_code;
+pub mod expiry_settlement_config;
 pub mod feed;
 pub mod feed_blame;
 pub mod feed_health;
+pub mod fno_ban_list;
+pub mod freeze_limits_config;
 // Dead-code batch 2 (2026-07-18): `feed_parity` DELETED — the CANCELLED
 // §33.2 Groww live-vs-backtest 1m comparer (zero refs; NOT the index_futures
 // FUTIDX-02 seam, which stands). `formulas` DELETED — only ref was this decl.
@@ -46,6 +53,8 @@ pub mod live_bar_freshness;
 // PR-C3 (2026-07-14): `locked_universe` DELETED with the Dhan subscription
 // surface (operator retirement directive 2026-07-13, scope-lock amendment
 // §B item 2 — no Dhan WS subscription remains to lock a universe for).
+/// Market-wide halt: rules, state machine and the shared switch.
+pub mod market_halt;
 pub mod market_hours;
 pub mod moneyness;
 pub mod muhurat;
@@ -55,12 +64,19 @@ pub mod muhurat;
 // no-rest-except-live-feed-2026-06-27.md §3; zero refs outside the pair).
 pub mod operator_movers_wire;
 pub mod order_types;
+pub mod overnight_changes;
+pub mod owner_control;
+pub mod price_bands_config;
 pub mod price_precision;
 pub mod sanitize;
 pub mod segment;
 pub mod session_window;
 pub mod source_scan;
+pub mod special_days;
+pub mod strategy_books_config;
+pub mod strike_rules_config;
 pub mod tick_types;
+pub mod trade_diary_config;
 pub mod trading_calendar;
 pub mod types;
 pub mod url_join;

@@ -272,7 +272,8 @@ variable "muhurat_sessions" {
   # crates/aws-lambdas/tests/muhurat_window_wiring_guard.rs). For each date a
   # dated EventBridge rule (start-watchdog-lambda.tf) runs the start watchdog's
   # muhurat_check every 15 minutes that day: the box starts 60 minutes before
-  # session_start_ist and stops 60 minutes after session_end_ist
+  # session_start_ist and stops 60 minutes after session_end_ist, never before
+  # 16:30 IST (2026-12-24: an earlier stop lost the session's last candles)
   # (crates/aws-lambdas/src/muhurat_window.rs).
   #
   # 2026-11-08 times (set 2026-10-26, Assumed, not read from the NSE circular,

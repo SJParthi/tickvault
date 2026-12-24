@@ -712,6 +712,101 @@ fn test_intent_sink_with_capacity_push_intents_overflowed_clear() {
     assert!(!zero.push(i));
 }
 
+/// Orders turned away before the sink are added to the ones it turned away
+/// itself: they take no room, survive `clear`, and never wrap round to 0.
+#[test]
+fn test_intent_sink_note_overflowed_adds_and_saturates() {
+    use super::engine::IntentSink;
+    let mut s = IntentSink::with_capacity(1);
+    s.note_overflowed(0);
+    assert_eq!(s.overflowed(), 0);
+    s.note_overflowed(4);
+    assert_eq!((s.overflowed(), s.intents().len()), (4, 0));
+    assert!(s.push(sample_intent(1)), "no room was taken");
+    assert!(!s.push(sample_intent(2)));
+    assert_eq!(s.overflowed(), 5);
+    s.clear();
+    assert_eq!(s.overflowed(), 5, "clear keeps the count");
+    s.note_overflowed(u64::MAX);
+    assert_eq!(s.overflowed(), u64::MAX);
+    s.note_overflowed(1);
+    assert_eq!(s.overflowed(), u64::MAX);
+}
+
+/// The last free place is taken, the next order is refused and counted, and a
+/// sink with no place refuses the first: the rule list never runs ahead of
+/// the order list.
+#[test]
+fn test_push_by_rule_at_the_limit_and_with_zero_room() {
+    use super::engine::IntentSink;
+    use super::strike_rule::ContractRule;
+    let rule = ContractRule::parse("CE ATM").expect("rule");
+    let mut s = IntentSink::with_capacity(1);
+    assert!(s.push_by_rule(sample_intent(1), rule));
+    assert!(!s.push_by_rule(sample_intent(2), rule));
+    assert_eq!((s.intents().len(), s.overflowed()), (1, 1));
+    assert_eq!((s.rule_of(0), s.rule_of(1)), (Some(rule), None));
+    s.clear();
+    assert!(s.push(sample_intent(3)), "room again");
+    assert_eq!(s.rule_of(0), None, "the old rule does not stick");
+    let mut none = IntentSink::with_capacity(0);
+    assert!(!none.push_by_rule(sample_intent(1), rule));
+    assert_eq!((none.rule_of(0), none.overflowed()), (None, 1));
+}
+
+fn sample_intent(intent_id: u64) -> super::engine::OrderIntent {
+    use super::engine::{IntentKind, OrderIntent, Side};
+    OrderIntent {
+        key: InstrumentKey {
+            security_id: 1,
+            exchange_segment: 2,
+        },
+        timeframe: 0,
+        kind: IntentKind::Entry,
+        side: Side::Buy,
+        qty_lots: 1,
+        entry_price: 0.0,
+        stop_loss: 1.0,
+        target: 2.0,
+        intent_id,
+        at_ist_secs: 0,
+    }
+}
+
+/// Each pushed intent keeps the slot of the strategy it came from; a refused
+/// push records none, and `clear` starts again at slot 0.
+#[test]
+fn test_intent_sink_set_owner_and_owner_follow_each_push() {
+    use super::engine::{IntentKind, IntentSink, OrderIntent, Side};
+    let i = OrderIntent {
+        key: InstrumentKey {
+            security_id: 1,
+            exchange_segment: 2,
+        },
+        timeframe: 0,
+        kind: IntentKind::Exit,
+        side: Side::Sell,
+        qty_lots: 1,
+        entry_price: 0.0,
+        stop_loss: 0.0,
+        target: 0.0,
+        intent_id: 7,
+        at_ist_secs: 0,
+    };
+    let mut s = IntentSink::with_capacity(3);
+    assert!(s.push(i));
+    s.set_owner(2);
+    assert!(s.push(i));
+    assert!(s.push(i));
+    s.set_owner(3);
+    assert!(!s.push(i), "full");
+    assert_eq!([s.owner(0), s.owner(1), s.owner(2)], [0, 2, 2]);
+    assert_eq!(s.owner(3), 0, "past the end reads slot 0");
+    s.clear();
+    assert!(s.push(i));
+    assert_eq!(s.owner(0), 0);
+}
+
 #[test]
 fn test_same_bits_and_is_full_sha() {
     use super::recipe::is_full_sha;
@@ -899,6 +994,7 @@ mod replay_direct {
             entry_price: 0.0,
             stop_loss: close - 1.0,
             target: close + 2.0,
+            contract_rule: None,
         }
     }
 
@@ -1151,6 +1247,9 @@ mod replay_direct {
                 receipt_ns: 0,
                 ltp: 1.0,
                 cumulative_volume: 0,
+                best_bid: None,
+                best_ask: None,
+                open_interest: None,
             },
             &mut IntentSink::with_capacity(1),
         );
@@ -1167,6 +1266,9 @@ mod replay_direct {
                 receipt_ns: 0,
                 ltp: 1.0,
                 cumulative_volume: 0,
+                best_bid: None,
+                best_ask: None,
+                open_interest: None,
             },
             &mut sink,
         );
@@ -1739,5 +1841,50 @@ fn test_sanity_rejects_nonfinite_or_negative_limit_and_nonfinite_previous_params
         .is_err(),
         "overflowing relative change (+Inf) must be rejected"
     );
+}
+
+/// The smallest price and quantity the exchange can send are a real side; the
+/// step below either is no side at all.
+#[test]
+fn test_quote_side_from_feed_at_the_edge_of_zero() {
+    use super::engine::QuoteSide;
+    let least = QuoteSide::from_feed(0.05, 1).expect("one tick, one share");
+    assert_eq!((least.price, least.qty), (0.05, 1));
+    let most = QuoteSide::from_feed(0.05, u32::MAX).expect("a full book");
+    assert_eq!(most.qty, u32::MAX);
+    for (price, qty) in [(0.05, 0), (0.0, 1), (-0.0, 1), (-0.05, 1)] {
+        assert_eq!(QuoteSide::from_feed(price, qty), None, "{price} {qty}");
+    }
+}
+
+/// An empty or unusable side of the book is unknown, never a price of 0.
+#[test]
+fn test_quote_side_from_feed_reads_an_empty_side_as_unknown() {
+    use super::engine::QuoteSide;
+    assert_eq!(
+        QuoteSide::from_feed(101.05, 650),
+        Some(QuoteSide {
+            price: 101.05,
+            qty: 650
+        })
+    );
+    for (price, qty) in [
+        (0.0, 650),
+        (101.05, 0),
+        (-1.0, 5),
+        (f32::NAN, 5),
+        (f32::INFINITY, 5),
+    ] {
+        assert_eq!(QuoteSide::from_feed(price, qty), None, "{price} {qty}");
+    }
+}
+
+/// An engine written before the contract sheet existed still loads: the
+/// default takes any sheet.
+#[test]
+fn test_load_contracts_default_accepts_a_sheet() {
+    use super::engine::StrategyEngine as _;
+    let mut engine = super::engine::ReferenceDouble::new();
+    assert_eq!(engine.load_contracts(&[]), Ok(()));
 }
 // O(1) EXEMPT: end

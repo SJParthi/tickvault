@@ -13,6 +13,7 @@
 | Telegram alert: "Order update WebSocket down > 60s" | [§3. Order update WS down](#3-order-update-ws-down) |
 | systemctl status tickvault: inactive (crashed) | [§4. App crash, no auto-restart](#4-app-crash-no-auto-restart) |
 | EC2 instance is unreachable (SSH + SSM both fail) | [§5. Instance unreachable](#5-instance-unreachable) |
+| The box or its disk is gone for good | [§5b. Build a new one](#5b-the-box-or-its-disk-is-lost-build-a-new-one) |
 | Dhan 807/DH-901 authentication errors | [§6. Token expired](#6-token-expired) |
 | Dhan 805 "too many requests" | [§7. Rate-limited by Dhan](#7-rate-limited-by-dhan) |
 | Disk full on /opt/tickvault/data/spill | [§8. Spill disk full](#8-spill-disk-full) |
@@ -176,6 +177,57 @@ aws ec2 start-instances --region ap-south-1 --instance-ids $INSTANCE_ID
 bound while stopped for EIPs, though you pay Rs 0.005/hr when the
 instance is stopped). After `start-instances` the same IP returns —
 Dhan's static-IP whitelist stays valid.
+
+If the box comes up and then cannot mount its disk, run the
+`emergency-fs-recover.yml` workflow. If that fails too, or the disk is gone,
+go to §5b.
+
+## §5b. The box or its disk is lost: build a new one
+
+**Status, 2026-12-24: written, never practised end to end.** The minutes below
+are blank until the first practice fills them in; do not quote a recovery time
+before that. Trading is paper only today, so step 1 matters once real orders
+exist.
+
+What survives a dead disk, all in the cold bucket `tv-prod-cold`:
+
+| What | Where | How fresh |
+|---|---|---|
+| Order rows (orders, fills, profit and loss) | `order-records/<day>/`, read the highest `seal-<n>.json` | the last evening the box was up after 16:02 IST |
+| The paper book (`trading-safety.state.json`) | `state-backup/trading-safety/<day>/`, the last name is the newest, but a new box writes its own EMPTY book there within a minute of starting: use the name in its `order_state_missing_here` line (or the last copy from before the new box started) | about a minute after each change |
+| Ticks, quotes, candles | `questdb-partitions/`, read `_daily/<day>/DONE` first | the last evening whose `DONE` exists |
+| Raw market frames | `raw-frames/<day>/` | **today's can be missing**: they normally upload after 15:45 IST |
+| The program | `deploys/` | the last deploy |
+
+| # | Step | How to know it worked | Minutes |
+|---|---|---|---|
+| 1 | Close every open position in the **Dhan app** on the phone. Do not wait for the new box | The Dhan app shows no open position | |
+| 2 | Look at the old disk before replacing anything. `delete_on_termination = false` and termination protection keep the volume; note its id. It may still be readable from another box | You have the volume id written down | |
+| 3 | New box from Terraform (`terraform-apply.yml`): same type (r8g.large). If AWS says there is no capacity, change `availability_zone` to another letter and apply again. **A new zone never brings the old disk with it** | The instance is running | |
+| 4 | Same fixed address. Terraform refuses to destroy it (`prevent_destroy`); attach it to the new box. If it is really lost, Dhan accepts a new address only after a 7-day wait, so real orders stop for that long | `GET /v2/ip/getIP` shows the old address | |
+| 5 | Deploy with the normal workflow (`deploy-aws.yml`). The app makes its own empty tables | The app is up, `/health` answers | |
+| 6 | **Compare with Dhan before trusting the book.** The new box starts with an EMPTY book and logs `order_state_missing_here` with the name of the newest copy. Put that copy back at `data/state/trading-safety.state.json` (app stopped) only when it is from after the last 16:00 IST and matches what Dhan shows. An older copy can bring closed positions back: leave it | The book and Dhan's positions list agree | |
+| 7 | Order rows: set `[partition_retention] restore_order_days = ["<day>"]` for each lost day, deploy, and leave the box up past 16:02 IST. The rows go back into their tables and the next try checks them against the seal. Empty the list again afterwards | The log says the rows were put back, and no `order_records_database_lost_rows` follows | |
+| 8 | Market data: needed only for research. **Nothing in this repository loads a full market day back into the database.** Read the files from S3 | | |
+| 9 | Allow trading only when 1, 4, 5 and 6 are done | | |
+
+**Which copy counts when two disagree:** the file the newest `seal-<n>.json`
+(order rows) or the manifest behind `_daily/<day>/DONE` (market data) names, by
+its SHA-256. If the manifest names a partition twice, the latest `copied_at_ist`
+wins. A file nobody names (a `.sha-...` side copy) is kept as history.
+
+**What this guide does not solve:**
+
+- The whole Mumbai region is down: the box and every copy are in the same
+  region. There is no second copy elsewhere.
+- An account administrator can delete the copies: the bucket keeps old versions
+  but has no lock.
+- Rows and raw frames of the session that was running when the disk died.
+
+**Practice.** Once, on a weekend, with a temporary box that sends no orders and
+never logs in to Dhan; delete it the same day. It costs money, so the owner says
+yes first. Fill in the Minutes column. The monthly restore drill
+(`order_records_boot`) covers reading the files back, not building a box.
 
 ---
 

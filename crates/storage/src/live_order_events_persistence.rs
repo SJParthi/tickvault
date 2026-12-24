@@ -4,6 +4,9 @@
 //!
 //! Each would-be order goes through the events decision, built, sent, ack,
 //! exchange_order, fill, reject, modify, cancel, exit, stop and square_off.
+//! A position still held on its contract's expiry day gets settle rows (the
+//! app crate's `expiry_settlement`).
+//! A `position` row is not an order: it says what the paper book holds.
 //! Every event is one row, so the daily calibration report (LF-7) can read
 //! the decision time against its candle boundary, every latency step, and
 //! every would-be fill against the Brutex worst-case model price.
@@ -41,7 +44,9 @@
 //!     fill_qty LONG, fill_price_paise LONG, avg_price_paise LONG, remainder_qty LONG,
 //!     model_price_paise LONG, worse_than_model SYMBOL,
 //!     reason STRING, charges_paise LONG,
-//!     tick_paise LONG, lot_size LONG, participation_bps INT, max_fill_seconds INT
+//!     tick_paise LONG, lot_size LONG, participation_bps INT, max_fill_seconds INT,
+//!     expiry SYMBOL, expiry_kind SYMBOL, sessions_to_expiry INT,
+//!     strike_paise LONG, option_type SYMBOL
 //! ) timestamp(ts) PARTITION BY DAY
 //! DEDUP UPSERT KEYS(ts, signal_id, event, seq, feed);
 //! ```
@@ -88,7 +93,7 @@ use tracing::{error, warn};
 use tickvault_common::config::QuestDbConfig;
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::sanitize::{sanitize_ilp_string, sanitize_ilp_symbol};
-use tickvault_common::types::ExchangeSegment;
+use tickvault_common::types::{ExchangeSegment, OptionType};
 
 use crate::audit_spill::{AuditSpill, AuditSpillTable, spill_failed_batch};
 
@@ -181,6 +186,11 @@ pub const LIVE_ORDER_EVENTS_COLUMNS: &[(&str, &str)] = &[
     ("lot_size", "LONG"),
     ("participation_bps", "INT"),
     ("max_fill_seconds", "INT"),
+    ("expiry", "SYMBOL"),
+    ("expiry_kind", "SYMBOL"),
+    ("sessions_to_expiry", "INT"),
+    ("strike_paise", "LONG"),
+    ("option_type", "SYMBOL"),
 ];
 
 const QUESTDB_DDL_TIMEOUT_SECS: u64 = 10;
@@ -213,11 +223,19 @@ pub enum LiveOrderEventKind {
     Stop,
     /// The position was squared off (end of day or forced).
     SquareOff,
+    /// Not an order: a position still held on its contract's last day, first
+    /// as "awaiting" (the final price is not known) and then with what it
+    /// paid. `side` is the side that closes it, `qty` the shares.
+    Settle,
+    /// Not an order: what the paper book holds for one instrument, written
+    /// after a restart or when a position leaves the book with no closing
+    /// trade. `side` is the direction held, `qty` the shares.
+    Position,
 }
 
 impl LiveOrderEventKind {
     /// Every variant, in lifecycle order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 14] = [
         Self::Decision,
         Self::Built,
         Self::Sent,
@@ -230,6 +248,8 @@ impl LiveOrderEventKind {
         Self::Exit,
         Self::Stop,
         Self::SquareOff,
+        Self::Settle,
+        Self::Position,
     ];
 
     /// Stable SYMBOL wire string (in the DEDUP key — never reworded).
@@ -248,6 +268,8 @@ impl LiveOrderEventKind {
             Self::Exit => "exit",
             Self::Stop => "stop",
             Self::SquareOff => "square_off",
+            Self::Settle => "settle",
+            Self::Position => "position",
         }
     }
 }
@@ -442,6 +464,37 @@ pub struct LiveOrderEvent {
     pub max_fill_seconds: Option<i32>,
 }
 
+/// The contract behind an event, saved with it so a later question ("weekly or
+/// monthly, how many days left?") reads the count that was true that day. The
+/// writer's caller looks it up in the day's contract file; a spot instrument,
+/// or a contract the file does not list, has none and the columns stay NULL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveOrderContract {
+    /// The contract's last day.
+    pub expiry: chrono::NaiveDate,
+    /// The last expiry of its calendar month for that underlying; `None` =
+    /// not known (an expired contract: the day's file no longer shows its
+    /// month whole).
+    pub monthly: Option<bool>,
+    /// Trading sessions left (0 on the expiry day); `None` = not known.
+    pub sessions_to_expiry: Option<u16>,
+    /// Strike in paise; `None` for a future.
+    pub strike_paise: Option<i64>,
+    /// Call or put; `None` for a future.
+    pub option_type: Option<OptionType>,
+}
+
+impl LiveOrderContract {
+    /// The `expiry_kind` SYMBOL value; `None` leaves it NULL.
+    const fn kind_str(&self) -> Option<&'static str> {
+        match self.monthly {
+            Some(true) => Some("monthly"),
+            Some(false) => Some("weekly"),
+            None => None,
+        }
+    }
+}
+
 /// Why a row was refused before it reached the ILP buffer. Names the column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LiveOrderEventRefusal {
@@ -598,7 +651,12 @@ pub fn live_order_events_create_ddl() -> String {
             tick_paise            LONG, \
             lot_size              LONG, \
             participation_bps     INT, \
-            max_fill_seconds      INT\
+            max_fill_seconds      INT, \
+            expiry                SYMBOL, \
+            expiry_kind           SYMBOL, \
+            sessions_to_expiry    INT, \
+            strike_paise          LONG, \
+            option_type           SYMBOL\
         ) timestamp(ts) PARTITION BY DAY \
         DEDUP UPSERT KEYS({DEDUP_KEY_LIVE_ORDER_EVENTS});"
     )
@@ -783,6 +841,17 @@ impl LiveOrderEventsWriter {
         }
     }
 
+    /// A writer that sends nothing: every flush goes to the disk tier in
+    /// `dir`, whose drain keys the table before it replays. For rows that come
+    /// before the table is confirmed.
+    #[must_use]
+    pub fn disk_only(dir: std::path::PathBuf) -> Self {
+        Self {
+            spill: Some(AuditSpill::in_dir(SPILL_TABLE, dir)),
+            ..Self::for_test()
+        }
+    }
+
     /// Test constructor — disconnected writer, empty buffer, no disk tier.
     #[must_use]
     // TEST-EXEMPT: test-only helper used by the append/flush unit tests below.
@@ -822,6 +891,20 @@ impl LiveOrderEventsWriter {
     /// The refusal, or the ILP buffer error.
     // FINANCIAL-TEST-EXEMPT: no arithmetic; integer paise passed through; negative and boundary values tested below
     pub fn append(&mut self, e: &LiveOrderEvent) -> Result<()> {
+        self.append_with_contract(e, None)
+    }
+
+    /// [`Self::append`] with the contract's facts in the row's five contract
+    /// columns (NULL when `contract` is `None`). Same checks, same bounds.
+    ///
+    /// # Errors
+    /// The refusal, or the ILP buffer error.
+    // FINANCIAL-TEST-EXEMPT: no arithmetic; integer paise passed through; the contract columns are tested below
+    pub fn append_with_contract(
+        &mut self,
+        e: &LiveOrderEvent,
+        contract: Option<&LiveOrderContract>,
+    ) -> Result<()> {
         if let Err(refusal) = validate_live_order_event(e) {
             metrics::counter!("tv_live_order_events_rows_refused_total", "column" => refusal.column)
                 .increment(1);
@@ -838,7 +921,7 @@ impl LiveOrderEventsWriter {
             return Err(anyhow::Error::new(refusal));
         }
         self.buffer.set_marker().context("set_marker")?;
-        let appended = self.write_row(e);
+        let appended = self.write_row(e, contract);
         if let Err(err) = appended {
             // Drop the half-written row; the buffer keeps only whole rows.
             // A failed rewind can only mean no marker was set, which the
@@ -878,7 +961,11 @@ impl LiveOrderEventsWriter {
     }
 
     /// Writes the row's symbols then columns then the designated timestamp.
-    fn write_row(&mut self, e: &LiveOrderEvent) -> Result<()> {
+    fn write_row(
+        &mut self,
+        e: &LiveOrderEvent,
+        contract: Option<&LiveOrderContract>,
+    ) -> Result<()> {
         let b = &mut self.buffer;
         b.table(LIVE_ORDER_EVENTS_TABLE).context("table")?;
         // Symbols BEFORE columns (ILP tags-before-fields rule).
@@ -902,6 +989,16 @@ impl LiveOrderEventsWriter {
         if let Some(worse) = worse_than_model_wire(e.worse_than_model) {
             b.symbol("worse_than_model", worse)
                 .context("worse_than_model")?;
+        }
+        if let Some(c) = contract {
+            b.symbol("expiry", c.expiry.to_string()).context("expiry")?;
+            if let Some(kind) = c.kind_str() {
+                b.symbol("expiry_kind", kind).context("expiry_kind")?;
+            }
+            if let Some(option) = c.option_type {
+                b.symbol("option_type", option.as_str())
+                    .context("option_type")?;
+            }
         }
         b.column_i64("signal_id", e.signal_id)
             .context("signal_id")?;
@@ -953,6 +1050,17 @@ impl LiveOrderEventsWriter {
         for (name, value) in longs {
             if let Some(v) = value {
                 b.column_i64(name, v).context(name)?;
+            }
+        }
+        if let Some(c) = contract {
+            if let Some(sessions) = c.sessions_to_expiry {
+                b.column_i64("sessions_to_expiry", i64::from(sessions))
+                    .context("sessions_to_expiry")?;
+            }
+            // A strike is always above 0; anything else is left NULL.
+            if let Some(strike) = c.strike_paise.filter(|s| *s > 0) {
+                b.column_i64("strike_paise", strike)
+                    .context("strike_paise")?;
             }
         }
         if let Some(order_id) = e.order_id.as_deref() {
@@ -1117,7 +1225,7 @@ fn csv_opt<T: ToString>(v: Option<T>) -> String {
 /// One row as `(column, cell)` pairs: `ts` first, then
 /// [`LIVE_ORDER_EVENTS_COLUMNS`] in order. A `None` is an empty cell. O(1)
 /// apart from the text it formats.
-fn csv_cells(e: &LiveOrderEvent) -> [(&'static str, String); 46] {
+fn csv_cells(e: &LiveOrderEvent) -> [(&'static str, String); 51] {
     let ts = |v: Option<i64>| v.map(csv_ts).unwrap_or_default();
     [
         ("ts", csv_ts(e.ts_ist_nanos)),
@@ -1181,6 +1289,13 @@ fn csv_cells(e: &LiveOrderEvent) -> [(&'static str, String); 46] {
         ("lot_size", csv_opt(e.lot_size)),
         ("participation_bps", csv_opt(e.participation_bps)),
         ("max_fill_seconds", csv_opt(e.max_fill_seconds)),
+        // The contract columns are filled by the live writer from the day's
+        // contract file; the offline replay has none, so they stay empty.
+        ("expiry", String::new()),
+        ("expiry_kind", String::new()),
+        ("sessions_to_expiry", String::new()),
+        ("strike_paise", String::new()),
+        ("option_type", String::new()),
     ]
 }
 
@@ -1309,6 +1424,17 @@ mod tests {
         }
     }
 
+    /// The contract of a full row: every contract column set.
+    fn full_contract() -> LiveOrderContract {
+        LiveOrderContract {
+            expiry: chrono::NaiveDate::from_ymd_opt(2026, 11, 24).expect("date"),
+            monthly: Some(true),
+            sessions_to_expiry: Some(12),
+            strike_paise: Some(140_000),
+            option_type: Some(OptionType::Put),
+        }
+    }
+
     /// A decision row: every optional column `None`.
     fn bare_event() -> LiveOrderEvent {
         LiveOrderEvent {
@@ -1406,6 +1532,8 @@ mod tests {
             "exit",
             "stop",
             "square_off",
+            "settle",
+            "position",
         ];
         let got: Vec<&str> = LiveOrderEventKind::ALL.iter().map(|k| k.as_str()).collect();
         assert_eq!(got, expected);
@@ -1482,7 +1610,8 @@ mod tests {
 
         // ILP row with every optional column set.
         let mut w = LiveOrderEventsWriter::for_test();
-        w.append(&full_event()).expect("append");
+        w.append_with_contract(&full_event(), Some(&full_contract()))
+            .expect("append");
         let written = line_column_names(&w.buffer_utf8());
         assert_eq!(written, manifest, "ILP row vs manifest");
 
@@ -1583,6 +1712,50 @@ mod tests {
         .map(|s| (*s).to_string())
         .collect();
         assert_eq!(written, required);
+    }
+
+    /// The contract columns carry the day's facts; what is not known stays
+    /// NULL, never 0.
+    #[test]
+    fn test_append_with_contract_writes_the_known_facts_and_leaves_the_rest_null() {
+        let mut w = LiveOrderEventsWriter::for_test();
+        w.append_with_contract(&full_event(), Some(&full_contract()))
+            .expect("append");
+        let line = w.buffer_utf8();
+        for part in [
+            ",expiry=2026-11-24",
+            ",expiry_kind=monthly",
+            ",option_type=PE",
+            "sessions_to_expiry=12i",
+            "strike_paise=140000i",
+        ] {
+            assert!(line.contains(part), "missing {part:?} in {line}");
+        }
+        let future = LiveOrderContract {
+            monthly: Some(false),
+            sessions_to_expiry: None,
+            strike_paise: Some(0),
+            option_type: None,
+            ..full_contract()
+        };
+        let mut w = LiveOrderEventsWriter::for_test();
+        w.append_with_contract(&bare_event(), Some(&future))
+            .expect("append");
+        let names = line_column_names(&w.buffer_utf8());
+        assert!(names.contains("expiry") && names.contains("expiry_kind"));
+        for absent in ["sessions_to_expiry", "strike_paise", "option_type"] {
+            assert!(!names.contains(absent), "{absent} must be NULL");
+        }
+        assert!(w.buffer_utf8().contains(",expiry_kind=weekly"));
+        let expired = LiveOrderContract {
+            monthly: None,
+            ..future
+        };
+        let mut w = LiveOrderEventsWriter::for_test();
+        w.append_with_contract(&bare_event(), Some(&expired))
+            .expect("append");
+        let names = line_column_names(&w.buffer_utf8());
+        assert!(names.contains("expiry") && !names.contains("expiry_kind"));
     }
 
     /// Money is integer paise, so NaN cannot be represented; every negative
@@ -1733,6 +1906,10 @@ mod tests {
             "lot_size",
             "participation_bps",
             "max_fill_seconds",
+            // Never negative by type (`u16`), and a strike at or below 0 is
+            // left out of the row (`write_row`).
+            "sessions_to_expiry",
+            "strike_paise",
         ]
         .into_iter()
         .collect();
@@ -1815,7 +1992,8 @@ mod tests {
         e.order_id = Some("ID\"; DROP TABLE live_order_events; --".to_string());
         e.reason = Some("line1\nline2\r\"quoted\" \\ back".to_string());
         let mut w = LiveOrderEventsWriter::for_test();
-        w.append(&e).expect("append");
+        w.append_with_contract(&e, Some(&full_contract()))
+            .expect("append");
         let text = w.buffer_utf8();
         assert_eq!(
             text.matches('\n').count(),
@@ -1925,6 +2103,17 @@ mod tests {
             crate::audit_spill::rows_in_spill_file_name(&files[0]),
             Some(2)
         );
+    }
+
+    #[test]
+    fn test_disk_only_saves_every_flush_to_its_folder() {
+        let dir = crate::audit_spill::test_support::TestDir::new();
+        let mut w = LiveOrderEventsWriter::disk_only(dir.path().to_path_buf());
+        w.append(&full_event()).expect("append");
+        w.flush().expect("saved on disk");
+        assert_eq!(w.pending(), 0);
+        let files = crate::tick_spill_replay::list_spill_files(dir.path());
+        assert_eq!(files.len(), 1);
     }
 
     #[test]

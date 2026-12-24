@@ -431,6 +431,7 @@ pub(super) fn extract_verify_fill_event(
         avg_price: delta_price,
         lot_size,
         order_id: order.order_id.clone(),
+        opens_order: old_booked_lots == 0,
     })
 }
 

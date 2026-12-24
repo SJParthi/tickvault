@@ -264,6 +264,15 @@ pub fn should_notify_summary(status_label: &str, forced_run: bool) -> bool {
     forced_run || status_label != "no_data"
 }
 
+/// Whether a run's answer stays in the log and never becomes the daily card:
+/// a scheduled run of a day that is not a trading day (a daytime Muhurat or
+/// drill session, 2026-12-24). The card is a trading-day message, and a new
+/// day for it needs a dated owner line first. Pure, O(1).
+#[must_use]
+fn summary_is_log_only(forced_run: bool, is_trading_day: bool) -> bool {
+    !forced_run && !is_trading_day
+}
+
 // ---------------------------------------------------------------------------
 // Scheduling (pure)
 // ---------------------------------------------------------------------------
@@ -2162,6 +2171,11 @@ pub fn spawn_tf_consistency_tasks(
     trading_calendar: &std::sync::Arc<TradingCalendar>,
     notifier: &std::sync::Arc<NotificationService>,
 ) {
+    // The market calendar line, and the after-close look at a special day.
+    crate::special_day_report::spawn_special_day_report(
+        config.questdb.clone(),
+        std::sync::Arc::clone(trading_calendar),
+    );
     if !config.tf_consistency.enabled {
         info!("tf_consistency: disabled by [tf_consistency] config — nothing spawned");
         return;
@@ -2197,7 +2211,9 @@ pub fn spawn_tf_consistency_tasks(
             let date_override: Option<NaiveDate> = if force_now {
                 match std::env::var("TICKVAULT_TF_VERIFY_DATE") {
                     Ok(raw) => match parse_tf_verify_date(&raw) {
-                        Some(d) if d <= today_ist && calendar.is_trading_day(d) => Some(d),
+                        Some(d) if d <= today_ist && calendar.after_close_checks_apply(d) => {
+                            Some(d)
+                        }
                         Some(d) => {
                             return Err(format!(
                                 "TICKVAULT_TF_VERIFY_DATE {d} must be a past-or-today \
@@ -2224,7 +2240,9 @@ pub fn spawn_tf_consistency_tasks(
                 }
                 None
             };
-            let is_trading_day = calendar.is_trading_day(today_ist);
+            // A daytime Muhurat or drill session is checked too (2026-12-24);
+            // an evening one is not over at 15:45, so it is left out.
+            let is_trading_day = calendar.after_close_checks_apply(today_ist);
             match decide_tf_verify_start(now_secs_of_day, is_trading_day, force_now) {
                 TfVerifyStart::SkipNonTradingDay => {
                     info!("tf_consistency: skipping (non-trading day)");
@@ -2307,6 +2325,19 @@ pub fn spawn_tf_consistency_tasks(
             tokio::spawn(async move {
                 crate::tf_consistency_seconds::run_seconds_sample(&qcfg, target).await;
             });
+            if summary_is_log_only(force_now, calendar.is_trading_day(target)) {
+                warn!(
+                    dhan_date = %summary.dhan_date_ist,
+                    status = %summary.status_label,
+                    instruments = summary.instruments,
+                    buckets_compared = summary.buckets_compared,
+                    mismatches = summary.mismatches,
+                    missing_tf_rows = summary.missing_tf_rows,
+                    "tf_consistency: special session day checked; no Telegram card is sent \
+                     (its findings are in the audit table)"
+                );
+                return Ok(None);
+            }
             // F4: the forced flag rides along so the notify predicate can
             // keep a forced run's answer LOUD (no_data included).
             Ok(Some((summary, force_now)))
@@ -2441,7 +2472,9 @@ pub fn spawn_tf_consistency_tasks(
                     }
                 }
             }
-            Ok(Ok(None)) => {} // non-trading-day skip / refused force — no page.
+            // Non-trading-day skip, refused force, or a special day whose
+            // answer is log-only: no page.
+            Ok(Ok(None)) => {}
             Ok(Err(reason)) => {
                 error!(
                     code = ErrorCode::TfVerify02RunDegraded.code_str(),
@@ -2630,6 +2663,14 @@ mod tests {
             nse_mock_trading_dates: vec![],
         })
         .expect("test calendar")
+    }
+
+    #[test]
+    fn test_summary_is_log_only_on_a_special_day_unless_forced() {
+        assert!(summary_is_log_only(false, false));
+        assert!(!summary_is_log_only(false, true));
+        assert!(!summary_is_log_only(true, false));
+        assert!(!summary_is_log_only(true, true));
     }
 
     #[test]

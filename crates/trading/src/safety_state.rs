@@ -185,6 +185,9 @@ pub struct RiskSafetySnapshot {
     pub halted: bool,
     pub halt_reason: Option<RiskBreach>,
     pub positions: Vec<PositionSnapshotEntry>,
+    /// Today's charge books; empty in a file written before they existed.
+    #[serde(default)]
+    pub charges: crate::charges::ledger::ChargeSnapshot,
 }
 
 /// Serializable checkpoint of an active OMS halt latch.
@@ -907,6 +910,7 @@ mod tests {
                     },
                     mark_price: Some(161.5),
                 }],
+                charges: Default::default(),
             },
             oms: OmsSafetySnapshot {
                 order_budget: OrderBudgetSnapshot {

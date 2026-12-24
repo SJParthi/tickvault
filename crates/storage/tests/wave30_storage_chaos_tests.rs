@@ -497,6 +497,7 @@ async fn test_wave30_all_13_stateful_ilp_writers_rewind_cleanly_without_poisonin
             unresolved: 0,
             subscribe_refused: 0,
             sample_offender: String::new(),
+            clock: Default::default(),
         };
         let mut bad = good.clone();
         bad.checked_at_ist_nanos = i64::MIN;

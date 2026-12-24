@@ -185,9 +185,9 @@ pub const MAX_PLAUSIBLE_PRICE_RUPEES: f64 = 10_000_000.0;
 ///   consistent-only: telegram-style-rules.md:246 48,100→48,200 — not
 ///   adjacency-proving).
 /// - SENSEX Rs.100 — operator directive 2026-07-14 (SOLE authority; zero
-///   repo evidence — Verified-absence). The call sites' runtime
-///   observed-step cross-check (`tv_moneyness_step_drift_total`) is the
-///   live drift tripwire for all three.
+///   repo evidence — Verified-absence). The morning strike check
+///   (`strike_rules_boot`, one log line) compares all three with the gaps
+///   Dhan's contract file really lists.
 pub const STRIKE_STEP_PAISE: [(&str, i64); 3] =
     [("NIFTY", 5_000), ("BANKNIFTY", 10_000), ("SENSEX", 10_000)];
 
@@ -600,7 +600,7 @@ pub fn moneyness_step_label(class: Moneyness, step: StepIndexOutcome) -> Moneyne
 /// Observed finest grid step over a SORTED slice of distinct strike paise:
 /// the minimum positive adjacent difference. `None` when fewer than 2
 /// distinct values. Advisory ONLY — the call sites compare it against the
-/// directive const step (`tv_moneyness_step_drift_total`) and NEVER let it
+/// directive const step (`strike_rules_boot`, a log line) and NEVER let it
 /// change a classification. Duplicates (zero diffs) are skipped, never
 /// returned. Known spurious-fire mode (documented, accepted): a single
 /// off-grid stray strike shrinks the observed step — itself a correct

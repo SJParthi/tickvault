@@ -27,6 +27,7 @@
 //! lib.rs do.
 
 mod telegram_session;
+mod trading_buttons;
 
 use std::sync::LazyLock;
 
@@ -1476,7 +1477,17 @@ pub fn validate_feed_toggle(feed: &Value, enabled: &Value) -> String {
 /// body literal mirrors legacy `json.dumps({"enabled": enabled})` byte-exact
 /// (`{"enabled": true}` — WITH the space; oracle golden).
 pub fn feed_toggle_commands(feed: &str, enabled: bool) -> Vec<String> {
-    let body = format!("{{\"enabled\": {enabled}}}");
+    app_post_commands(
+        &format!("feeds/{feed}"),
+        &format!("{{\"enabled\": {enabled}}}"),
+    )
+}
+
+/// The SSM curl for one keyed `POST /api/{path}` on the box, its answer read
+/// by [`parse_feed_toggle`]. `path` and `body` go into a shell line, so a
+/// caller passes only text it has charset-checked: no quote, no space in
+/// `path`, no `'` in `body`.
+fn app_post_commands(path: &str, body: &str) -> Vec<String> {
     vec![
         "set +e".to_string(),
         // Wave-25: POST /api/feeds/{feed} requires API bearer auth (`require_bearer_auth`).
@@ -1490,7 +1501,7 @@ pub fn feed_toggle_commands(feed: &str, enabled: bool) -> Vec<String> {
         format!(
             "echo \"FEED_TOGGLE_STATUS=$(curl -sS --max-time 8 -K \"$HDR\" -o \"$BODY\" \
 -w %{{http_code}} -X POST -H 'content-type: application/json' -d '{body}' \
-http://127.0.0.1:3001/api/feeds/{feed} 2>/dev/null)\""
+http://127.0.0.1:3001/api/{path} 2>/dev/null)\""
         ),
         "rm -f \"$HDR\"".to_string(),
         "echo \"FEED_TOGGLE_BODY_BEGIN\"".to_string(),
@@ -2556,6 +2567,29 @@ pub async fn route<S: OpsShell>(event: &Value, shell: &S) -> Value {
                     &r,
                 ),
             )
+        }
+        "trading-control" => {
+            // The owner's stop, pause, close and resume buttons (practice
+            // trading only). Never on the market-hours `force` list: a stop
+            // has to work while the market is open. The app decides and
+            // refuses; no answer is UNKNOWN, never ok.
+            let (path, body) = match trading_buttons::request(&payload) {
+                Ok(r) => r,
+                // 200, so the page shows the reason on the card: its reader
+                // drops the body of an error status and says "no answer".
+                Err(why) => {
+                    let said = json!({"message": format!("Not sent: {why}")});
+                    return resp(
+                        200,
+                        &json!({"ok": false, "action": action, "error": why, "app_response": said}),
+                    );
+                }
+            };
+            let cmds = app_post_commands(&path, &body);
+            let out = shell.ssm_shell_sync(&cmds, FEEDS_TIMEOUT_SECS).await;
+            let r = parse_feed_toggle(&out);
+            let ok = trading_buttons::accepted(&r);
+            resp(200, &merged(json!({"ok": ok, "action": action}), &r))
         }
         // ---- aws ----
         "aws_status" => {
@@ -4788,13 +4822,15 @@ mod tests {
         // use; a refused danger-zone click keeps the server's reason, and the zone
         // says the actions are switched off. Script 661 -> 659 lines, no more bytes.
         // 2026-12-24: a past day with no prices says its ticks were archived (text only, no script).
+        // 2026-12-24: the owner's practice-trading buttons (stop, close, pause, resume) and
+        // the time on each of their answers; paid for by shorter script, so no more bytes.
         let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, CONSOLE_HTML.as_bytes());
         let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(
             hex,
-            "5dd2bf46dc86778f86102cb14e7dfb0b31465f7e2cf4254c629d373fcf6845c6"
+            "bf7d5b7efcf3858a005d705e9b8b955481a942d0747bde57f99ac1e33abca7d6"
         );
-        assert_eq!(CONSOLE_HTML.len(), 108_302);
+        assert_eq!(CONSOLE_HTML.len(), 109_068);
     }
 
     #[test]
@@ -7433,6 +7469,41 @@ data-pull phase, so the system is never blinded mid-trade";
         assert_eq!(body["app_response"]["error"], DHAN_GUARD);
     }
 
+    /// A press the Lambda turns away says why and reaches no box; a stop goes
+    /// out in market hours and is ok only on the app's own yes.
+    #[tokio::test]
+    async fn test_trading_control_says_why_it_was_not_sent_and_passes_the_apps_answer() {
+        let shell = MockShell::default();
+        let bad = json!({"action": "trading-control", "op": "pause", "request_id": "a",
+                         "recipe": "my toy"});
+        let resp = post(&shell, bad).await;
+        assert_eq!(status_of(&resp), 200);
+        let body = body_of(&resp);
+        assert_eq!(body["ok"], false);
+        let said = body["app_response"]["message"].as_str().unwrap();
+        assert!(
+            said.starts_with("Not sent: recipe must be 1 to 64"),
+            "{said}"
+        );
+        assert!(shell.captured_sync.lock().unwrap().is_empty());
+
+        for (status, ok) in [("200", true), ("503", false)] {
+            let shell = MockShell {
+                sync_output: format!(
+                    "FEED_TOGGLE_STATUS={status}\nFEED_TOGGLE_BODY_BEGIN\n{}\nFEED_TOGGLE_BODY_END\n",
+                    json!({"ok": ok, "message": "said by the app"})
+                ),
+                ..MockShell::default()
+            };
+            let stop = json!({"action": "trading-control", "op": "stop", "request_id": "a"});
+            let body = body_of(&post(&shell, stop).await);
+            assert_eq!(body["ok"], ok);
+            assert_eq!(body["app_response"]["message"], "said by the app");
+            let sent = shell.captured_sync.lock().unwrap().concat().join("\n");
+            assert!(sent.contains("/api/trading/stop "), "{sent}");
+        }
+    }
+
     // ---------------------------------------------------- class DedupKeyShield
     // The dedup shield reads `ticks`'s REAL 5-column upsert key
     // (ts, security_id, segment, capture_seq, feed per DEDUP_KEY_TICKS in
@@ -7491,13 +7562,18 @@ data-pull phase, so the system is never blinded mid-trade";
 
     #[test]
     fn test_disable_asks_for_confirmation() {
-        // Review fix M3 (2026-07-16): the confirm dialog speaks REST-lane
-        // truth — there is no live feed and no ticks; turning a broker off
-        // stops its official-candle pulls.
-        assert!(CONSOLE_HTML.contains("confirm("));
-        assert!(CONSOLE_HTML.contains(
-            "official-candle pulls (spot + option chain) stop until you turn it back on"
-        ));
+        // Turning a broker off asks first, and "no" stops before the call.
+        // The text no longer names the official-candle pulls: they went on
+        // 2026-09-16 (2026-12-24).
+        let toggle = CONSOLE_HTML
+            .split("async function feedToggle(feed,enabled){")
+            .nth(1)
+            .expect("the toggle function");
+        let ask = toggle
+            .find(r#"if(!enabled&&!confirm('Turn OFF "'+feed+'"?'))return"#)
+            .expect("turning a broker off asks first");
+        let send = toggle.find("call('feed-toggle'").expect("the call");
+        assert!(ask < send);
         assert!(!CONSOLE_HTML.contains("live feed? Ticks"));
     }
 
@@ -7518,7 +7594,7 @@ data-pull phase, so the system is never blinded mid-trade";
     #[test]
     fn test_errors_render_verbatim_through_esc() {
         assert!(CONSOLE_HTML.contains("esc(j.feeds_error"));
-        assert!(CONSOLE_HTML.contains("j.app_response.error"));
+        assert!(CONSOLE_HTML.contains("j.app_response?.error||j.error"));
     }
 
     #[test]

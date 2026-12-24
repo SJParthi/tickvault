@@ -14,7 +14,8 @@
 //!   held to that test's 256-block ceiling (the drain's own row-buffer growth,
 //!   not per tick), and every tick must reach the tap (non-vacuity).
 //! * (C) the chain thread's per-tick and per-pass work (`on_tap`, `on_pass`:
-//!   candle book, release queue, strategy `on_bar`, 1 s seconds, the
+//!   candle book, release queue, strategy `on_bar`, 1 s seconds, each
+//!   packet's arrival time (`option_updates`, 2026-12-24), the
 //!   repeat-quote path, and since LF-9 the older-trade path, late ticks, a
 //!   dropped tick, a moved out-of-band loss total, a feed gap, a clock step,
 //!   a release-queue overflow and backlogged / lagging passes), 0 blocks over
@@ -54,7 +55,7 @@ use tickvault_app::dhan_feed_stack::live_fill_tap::{
 use tickvault_app::dhan_feed_stack::{LiveIngest, counters, drain_main_feed_frame};
 use tickvault_app::live_fill::chain::REASON_LATE_FILL_PRICE;
 use tickvault_app::live_fill::chain::{
-    ChainOutput, ChainParams, ChainSetup, ContractSpec, LiveFillChain, PaperCmd,
+    ChainOutput, ChainParams, ChainSetup, ContractSpec, LiveFillChain, PaperCmd, UpdateLimits,
 };
 use tickvault_app::live_fill::taint::TaintReason;
 use tickvault_app::live_fill::{CounterPublisher, SendDrops, paper_rows, send_output};
@@ -179,6 +180,10 @@ fn chain_with_lot(lot: u32) -> LiveFillChain<ReferenceDouble> {
         band_bps: 1_000,
         participation_bps: 2_500,
         max_fill_seconds: 60,
+        option_updates: Some(UpdateLimits {
+            max_quiet_secs: 5,
+            steady_secs: 10,
+        }),
     };
     LiveFillChain::new(ReferenceDouble::new(), setup, params, (DAY + 33_000) * NS).expect("chain")
 }

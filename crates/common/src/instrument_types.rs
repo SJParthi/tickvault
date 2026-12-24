@@ -807,8 +807,9 @@ pub struct IndexConstituent {
     pub symbol: String,
     /// ISIN code (e.g., "INE002A01018").
     pub isin: String,
-    /// Weight in the index (percentage, 0.0 if not available).
-    pub weight: f64,
+    /// Weight in the index (percentage). `None` when unknown, which is always
+    /// today: the public index lists carry no weights. Never a 0.0 stand-in.
+    pub weight: Option<f64>,
     /// Industry/sector classification from the CSV.
     pub sector: String,
     /// Date when this constituency data was last downloaded.
@@ -1952,7 +1953,7 @@ mod tests {
             index_name: "Nifty 50".to_string(),
             symbol: "RELIANCE".to_string(),
             isin: "INE002A01018".to_string(),
-            weight: 10.5,
+            weight: Some(10.5),
             sector: "Oil & Gas".to_string(),
             last_updated: chrono::NaiveDate::from_ymd_opt(2026, 3, 20).unwrap(),
         };
@@ -1996,7 +1997,7 @@ mod tests {
             index_name: "Nifty 50".to_string(),
             symbol: "RELIANCE".to_string(),
             isin: "INE002A01018".to_string(),
-            weight: 10.5,
+            weight: Some(10.5),
             sector: "Oil & Gas".to_string(),
             last_updated: chrono::NaiveDate::from_ymd_opt(2026, 3, 20).unwrap(),
         };
@@ -2004,7 +2005,7 @@ mod tests {
             index_name: "Nifty 50".to_string(),
             symbol: "TCS".to_string(),
             isin: "INE467B01029".to_string(),
-            weight: 5.0,
+            weight: Some(5.0),
             sector: "IT".to_string(),
             last_updated: chrono::NaiveDate::from_ymd_opt(2026, 3, 20).unwrap(),
         };
@@ -2227,7 +2228,7 @@ mod tests {
             index_name: "Nifty 50".to_string(),
             symbol: "RELIANCE".to_string(),
             isin: "INE002A01018".to_string(),
-            weight: 10.5,
+            weight: Some(10.5),
             sector: "Oil & Gas".to_string(),
             last_updated: chrono::NaiveDate::from_ymd_opt(2026, 3, 20).unwrap(),
         };
@@ -2235,7 +2236,7 @@ mod tests {
         let deserialized: IndexConstituent = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized.symbol, "RELIANCE");
         assert_eq!(deserialized.index_name, "Nifty 50");
-        assert!((deserialized.weight - 10.5).abs() < f64::EPSILON);
+        assert_eq!(deserialized.weight, Some(10.5));
         assert_eq!(deserialized.isin, "INE002A01018");
         assert_eq!(deserialized.sector, "Oil & Gas");
         assert_eq!(
@@ -2250,7 +2251,7 @@ mod tests {
             index_name: "Nifty 50".to_string(),
             symbol: "TCS".to_string(),
             isin: "INE467B01029".to_string(),
-            weight: 5.0,
+            weight: Some(5.0),
             sector: "IT".to_string(),
             last_updated: chrono::NaiveDate::from_ymd_opt(2026, 3, 20).unwrap(),
         };
@@ -2266,7 +2267,7 @@ mod tests {
             index_name: "Nifty 50".to_string(),
             symbol: "RELIANCE".to_string(),
             isin: "INE002A01018".to_string(),
-            weight: 10.5,
+            weight: Some(10.5),
             sector: "Oil & Gas".to_string(),
             last_updated: chrono::NaiveDate::from_ymd_opt(2026, 3, 20).unwrap(),
         };
@@ -3032,7 +3033,7 @@ mod tests {
             index_name: "Nifty 50".to_string(),
             symbol: "RELIANCE".to_string(),
             isin: "INE002A01018".to_string(),
-            weight: 10.5,
+            weight: Some(10.5),
             sector: "Oil & Gas".to_string(),
             last_updated: today,
         };
@@ -3040,7 +3041,7 @@ mod tests {
             index_name: "Nifty 50".to_string(),
             symbol: "HDFCBANK".to_string(),
             isin: "INE040A01034".to_string(),
-            weight: 8.2,
+            weight: Some(8.2),
             sector: "Banking".to_string(),
             last_updated: today,
         };
@@ -3048,7 +3049,7 @@ mod tests {
             index_name: "Nifty Bank".to_string(),
             symbol: "HDFCBANK".to_string(),
             isin: "INE040A01034".to_string(),
-            weight: 25.0,
+            weight: Some(25.0),
             sector: "Banking".to_string(),
             last_updated: today,
         };
@@ -3074,13 +3075,13 @@ mod tests {
         assert_eq!(n50.len(), 2);
         assert_eq!(n50[0].symbol, "RELIANCE");
         assert_eq!(n50[0].isin, "INE002A01018");
-        assert!(n50[0].weight > 10.0);
+        assert!(n50[0].weight > Some(10.0));
         assert_eq!(n50[1].symbol, "HDFCBANK");
 
         let bank = map.get_constituents("Nifty Bank").unwrap();
         assert_eq!(bank.len(), 1);
         assert_eq!(bank[0].symbol, "HDFCBANK");
-        assert!(bank[0].weight > 20.0);
+        assert!(bank[0].weight > Some(20.0));
     }
 
     #[test]
@@ -3180,29 +3181,32 @@ mod tests {
             index_name: "Nifty 50".to_string(),
             symbol: "RELIANCE".to_string(),
             isin: "INE002A01018".to_string(),
-            weight: 10.5,
+            weight: Some(10.5),
             sector: "Oil & Gas".to_string(),
             last_updated: date,
         };
         assert_eq!(constituent.index_name, "Nifty 50");
         assert_eq!(constituent.symbol, "RELIANCE");
         assert_eq!(constituent.isin, "INE002A01018");
-        assert!((constituent.weight - 10.5).abs() < f64::EPSILON);
+        assert_eq!(constituent.weight, Some(10.5));
         assert_eq!(constituent.sector, "Oil & Gas");
         assert_eq!(constituent.last_updated, date);
     }
 
     #[test]
-    fn test_index_constituent_zero_weight() {
+    fn test_index_constituent_unknown_weight_is_not_zero() {
         let constituent = IndexConstituent {
             index_name: "Test".to_string(),
             symbol: "TEST".to_string(),
             isin: "INE000000000".to_string(),
-            weight: 0.0,
+            weight: None,
             sector: "Unknown".to_string(),
             last_updated: chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
         };
-        assert!((constituent.weight - 0.0).abs() < f64::EPSILON);
+        let json = serde_json::to_string(&constituent).unwrap();
+        assert!(json.contains("\"weight\":null"), "{json}");
+        let back: IndexConstituent = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.weight, None);
     }
 
     // =====================================================================
@@ -3581,7 +3585,7 @@ mod tests {
                 symbol: "RELIANCE".to_string(),
                 isin: "INE002A01018".to_string(),
                 index_name: "NIFTY 50".to_string(),
-                weight: 10.0,
+                weight: Some(10.0),
                 sector: "Energy".to_string(),
                 last_updated: NaiveDate::from_ymd_opt(2026, 4, 1).unwrap(),
             }],

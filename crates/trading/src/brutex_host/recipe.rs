@@ -12,6 +12,7 @@ pub const UNIVERSE_FILE: &str = "universe.json";
 pub const CHECK_CANDLES: &str = "check_candles.csv";
 pub const CHECK_VALUES: &str = "check_values.csv";
 pub const CHECK_SIGNALS: &str = "check_signals.csv";
+pub const CHECK_STRIKES: &str = "check_strikes.csv";
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct Recipe {
@@ -31,6 +32,15 @@ pub struct Recipe {
     pub backtest: serde_json::Value,
     #[serde(default)]
     pub sanity_limits: SanityLimits,
+    /// The session the strategy was tested on (candle start, last own order,
+    /// square-off). Absent: the strategy gets no candle-end or clock bell, and
+    /// `[live_fill] session_bells = true` refuses it.
+    #[serde(default)]
+    pub session: Option<super::session_grid::SessionRules>,
+    /// The history the strategy needs before it may open a trade. `None`:
+    /// the recipe does not say, which reads as unknown, never as "none".
+    #[serde(default)]
+    pub history_needed: Option<super::history_need::HistoryNeeded>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
@@ -143,11 +153,17 @@ pub fn parse_recipe(
             }
         }
     }
+    if let Some(h) = &r.history_needed {
+        h.check(&r.timeframes).map_err(Refusal::BadRecipe)?;
+    }
     let f = r.sanity_limits.max_param_change_fraction;
     if !f.is_finite() || f < 0.0 {
         return Err(Refusal::BadRecipe(
             "sanity_limits.max_param_change_fraction must be finite and >= 0".to_owned(),
         ));
+    }
+    if let Some(rules) = r.session.as_ref() {
+        rules.plan()?;
     }
     Ok(r)
 }

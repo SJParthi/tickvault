@@ -200,6 +200,32 @@ impl TaintRanges {
     /// `None`. See the module docs for the cost.
     #[must_use]
     pub fn taint_of(&self, open_secs: i64, end_secs: i64) -> Option<TaintReason> {
+        self.taint_except(open_secs, end_secs, None)
+    }
+
+    /// [`Self::taint_of`], leaving out the ranges of reason `skip`: an order
+    /// that stands on no candle is not touched by a mid-session start, but a
+    /// drop, gap or step over the same seconds still counts. Same cost.
+    #[must_use]
+    pub fn taint_except(
+        &self,
+        open_secs: i64,
+        end_secs: i64,
+        skip: Option<TaintReason>,
+    ) -> Option<TaintReason> {
+        self.taint_of_except(open_secs, end_secs, skip)
+    }
+
+    /// [`Self::taint_of`], passing over ranges of reason `skip` (an exit of a
+    /// trade held across a restart passes over the start's own range). The
+    /// overflow floor is never passed over: it may hold other reasons too.
+    #[must_use]
+    pub fn taint_of_except(
+        &self,
+        open_secs: i64,
+        end_secs: i64,
+        skip: Option<TaintReason>,
+    ) -> Option<TaintReason> {
         let last = end_secs.saturating_sub(1).max(open_secs);
         if let Some((f, r)) = self.floor
             && open_secs <= f
@@ -208,7 +234,7 @@ impl TaintRanges {
         }
         self.ring
             .iter()
-            .find(|r| r.lo <= last && r.hi >= open_secs)
+            .find(|r| r.lo <= last && r.hi >= open_secs && Some(r.reason) != skip)
             .map(|r| r.reason)
     }
 }
@@ -480,6 +506,29 @@ mod tests {
     const T10: i64 = DAY + 36_000;
     const SKEW: i64 = FUTURE_TICK_SKEW_SECS;
 
+    /// Passing over the start's own range never passes over another one, nor
+    /// over the overflow floor.
+    #[test]
+    fn test_taint_of_except_skips_one_reason_only() {
+        let mut t = TaintRanges::new();
+        t.add(1_000, 1_100, TaintReason::ChainStart);
+        t.add(1_050, 1_060, TaintReason::FeedGap);
+        let skip = Some(TaintReason::ChainStart);
+        assert_eq!(t.taint_of(1_010, 1_020), skip);
+        assert_eq!(t.taint_of_except(1_010, 1_020, skip), None);
+        assert_eq!(
+            t.taint_of_except(1_040, 1_055, skip),
+            Some(TaintReason::FeedGap)
+        );
+        assert_eq!(t.taint_of_except(1_010, 1_020, None), skip);
+        for i in 0..TAINT_RANGES_CAPACITY as i64 {
+            t.add(2_000 + i * 10, 2_001 + i * 10, TaintReason::FeedGap);
+        }
+        assert!(t.taint_of_except(1_010, 1_020, skip).is_some());
+        // The feed gap folded in under the start's own label still counts.
+        assert!(t.taint_of_except(1_050, 1_055, skip).is_some());
+    }
+
     #[test]
     fn test_taint_ranges_add_merge_and_taint_of() {
         let mut t = TaintRanges::new();
@@ -505,6 +554,23 @@ mod tests {
         t.clear();
         assert_eq!(t.taint_of(100, 200), None);
         assert_eq!(t.take_fresh(), None, "clear forgets the fresh hull");
+    }
+
+    #[test]
+    fn test_taint_except_leaves_out_one_reason_and_still_finds_the_others() {
+        let mut t = TaintRanges::new();
+        t.add(100, 500, TaintReason::ChainStart);
+        assert_eq!(t.taint_of(200, 210), Some(TaintReason::ChainStart));
+        let skip = Some(TaintReason::ChainStart);
+        assert_eq!(t.taint_except(200, 210, skip), None);
+        t.add(205, 206, TaintReason::FeedGap);
+        assert_eq!(t.taint_of(200, 210), Some(TaintReason::ChainStart));
+        assert_eq!(
+            t.taint_except(200, 210, skip),
+            Some(TaintReason::FeedGap),
+            "not hidden behind the older range"
+        );
+        assert_eq!(t.taint_except(207, 210, skip), None);
     }
 
     #[test]

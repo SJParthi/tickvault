@@ -122,6 +122,9 @@ pub struct FillEvent {
     pub lot_size: u32,
     /// The tracked order id (`PAPER-n` in dry-run, Dhan order id live).
     pub order_id: String,
+    /// The first lots booked for this order. A later part of the same order
+    /// is `false`: the broker's fee is charged once an order.
+    pub opens_order: bool,
 }
 
 /// Maps the order-update wire `(Exchange, Segment)` character pair to a
@@ -4260,6 +4263,7 @@ mod tests {
             avg_price: 100.0,
             lot_size: 1,
             order_id: "PAPER-1".to_string(),
+            opens_order: true,
         };
         assert_eq!(fill.segment_code, SEGMENT_CODE_UNKNOWN);
         assert_eq!(fill.fill_lots, 1);

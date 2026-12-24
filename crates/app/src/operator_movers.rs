@@ -223,7 +223,7 @@ mod tests {
             fno_stocks_total: rows.max(236),
             stocks_priced: rows,
             window_secs: 900,
-            value_basis: "day volume x average traded price / 1 crore",
+            value_basis: "day volume x average traded price / 1 crore".into(),
             stocks,
         })
         .unwrap()

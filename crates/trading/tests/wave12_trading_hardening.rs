@@ -187,6 +187,7 @@ fn test_has_write_failure_latches_on_unwritable_path() {
             halted: false,
             halt_reason: None,
             positions: Vec::new(),
+            charges: Default::default(),
         },
         oms: OmsSafetySnapshot {
             order_budget: OrderBudgetSnapshot {

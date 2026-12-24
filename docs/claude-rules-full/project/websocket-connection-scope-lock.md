@@ -9775,3 +9775,76 @@ This supersedes the 2026-11-20 rows on: the armed record, deciding in replay, th
 - setting `attach_eip` or `enable_eip` out of the runbook's order, or releasing before the checks are recorded.
 
 "Any such PR MUST be rejected in review even if the operator approves verbally — the operator must update this section FIRST with a dated quote."
+
+### 2026-12-24 (THIRD) — EACH STOCK'S LAST CANDLE ENDS AT THE OFFICIAL CLOSING PRICE
+
+**Owner (2026-12-24, verbatim).** Asked "Which price should end each stock's last candle: the last real trade, or the official closing price?", the owner chose "Official closing price".
+
+**What Dhan sends (Verified 2026-12-24 on the S3 copies of 22, 23 and 24 December 2026; 744, 743 and 744 `NSE_EQ` stocks).** From 15:41:07 IST each stock is sent again with the last price AND the `close` field set to the official close. It matched the next day's previous close for 714 of 714 and 706 of 706 stocks. Two forms:
+- under the last trade's own second and day volume: 715, 706 and 727 stocks (23 December leaves out 5 more whose official close equals yesterday's). The fold already put it in the bar of that trade, so 715, 706 and 725 stocks already ended there in every candle size;
+- on a trade of the 15:50 to 16:00 post-close session: the only form for 13, 10 and 5 stocks whose last real trade was at another price. The candle window refused it, so those stocks stayed at the last real trade. (22 and 12 more stocks on 23 and 24 December got only this form too, but their last trade was already at the official price.)
+
+The same packet overwrote yesterday's close, the baseline of the percent column, so the bars still open at 15:41 read 0.0: about 370 stocks at 30 and 60 minutes, about 125 closing-auction stocks and 117 indices in every size.
+
+**The rule.**
+
+| Aspect | Rule |
+|---|---|
+| Which packet | a cash-stock packet received at or after 15:40 IST whose last price equals its own `close` field. Packet and receipt stamp only, so live and replay recognise the same packets |
+| Which candle | the one holding the stock's last real trade of the day that this process received, in EVERY size (1 second included), open or already sealed (a sealed bar is amended and written again). It is 15:29 for most, 15:38 or 15:39 for closing-auction stocks |
+| Close | the official price |
+| High, low | widened only when the official price lies outside the traded range (227 and 237 one-minute bars on 23 and 24 December), so `low <= close <= high` holds |
+| Open, volume size, net volume, trade time | unchanged; post-close volume goes to no candle. The stored volume's sign follows the close, as on every candle |
+| Tick count | plus one when the price differs, so the amended copy outranks the sealed one in the spill replay |
+| `close_latency` | follows the packet's arrival, as for every late packet, so it reads about minus 11 to minus 28 minutes on these bars |
+| `percentage_change` | against YESTERDAY's close. Such a packet (of a stock, an index or an option) never replaces the yesterday's close already held |
+| Official price equals the last trade | nothing changes |
+| No trade in the candle window that day | no candle |
+| Options, index prices, `ticks`, `tick_quotes`, `feed_aux_packets`, the frame log | unchanged |
+
+**The daily check against Dhan's 1-minute history** has no code change. That history ends at the last real trade, so the last candle of about 500 stocks differs on purpose (0.26 to 0.30% on average), as it already did: under 1% of the 188,030 to 203,796 cells it reports each day. Nothing is excused: every cell is still stored with both prices, and the verdict, the marker and the pages keep their rules. A backtest on that history sees the last real trade there.
+
+**Honest limits.**
+- A process started after a stock's last trade and before its official close cannot vouch for the finished bar, so it writes nothing and the stored candle keeps the last real trade (2 of 744 on 24 December, after the 15:53 restart). A restart between 15:30 and 15:41 would leave almost all of them there, and one between 15:41 and 15:50 still more than half: on 23 and 24 December 268 of 513 and 285 of 521 stocks with a different official price first got it at or after 15:50.
+- A socket outage that covers a stock's last trade AND lasts until its 15:50 post-close trade: that packet ends the last candle this process holds, which is earlier than the true last trade. The packet cannot show the gap, and silence proves nothing: the 10 and 5 stocks this form is for on 23 and 24 December also sent nothing from about 15:30 to 15:50. Not seen on the measured days.
+- For prices, a replay writes the live bar or withholds it; it does not repair a bar the live process never amended.
+- Percent only: a replay whose first packet of an INDEX was received after 15:41 holds no yesterday's close, so the index bars it rebuilds from there read 0.0 and can overwrite the live percent (prices are the same). Those bars are not withheld, because after a crash they may exist nowhere else.
+- A process that first sees an instrument after 15:41 holds no yesterday's close, so its percent still reads about 0.0.
+- A Muhurat evening and BSE stocks follow the same rule by analogy; neither was measured.
+- If Dhan stops sending the last price equal to `close`, the candle goes back to the last real trade with no page.
+
+**REJECT:**
+- dropping either form from the candles, or ending a stock's last candle at any other price, without a fresh dated quote;
+- recognising the official close from anything but the packet and its receipt stamp, or before 15:40 IST;
+- opening a candle or adding volume for it; changing an option or index price under this quote;
+- taking the `close` field of such a packet as yesterday's close when one is held;
+- rewriting a stored candle from a bar the process saw only in part;
+- excusing, hiding or re-labelling the daily check's differences because of it; a new page or alarm.
+
+"Any such PR MUST be rejected in review even if the operator approves verbally — the operator must update this section FIRST with a dated quote."
+
+### 2026-12-24 (FOURTH) — A STOCK WITH OPTIONS THAT IS MISSING FROM THE INDEX WEBSITE'S LIST IS STILL WATCHED
+
+**Owner (2026-12-24, verbatim).** Asked "Stocks missing from the index website: if an options stock drops off that list, as Bosch did yesterday, should we keep watching it using Dhan's own list?", the owner answered **"Yes to both"** (the other question is §28.9 of the daily-universe file). This adds to the 2026-08-22 choice "NSE indices + Nifty Total Market" (`spot_universe_ntm_only`).
+
+**What happened.** Our share list is the Nifty Total Market list from niftyindices, matched to Dhan's instrument master by ISIN. On 23 December 2026 BOSCHLTD's ISIN had changed in Dhan's master and not yet at niftyindices, so its share was not subscribed, no price came for it, and none of its options were taken that day.
+
+**The rule** (`crates/app/src/dhan_universe.rs`, `option_stocks_not_in`, called where the day's `dhan-ntm-spot-<date>.json` is written):
+
+| Aspect | Rule |
+|---|---|
+| Which stocks are added | every NSE stock that has at least one NSE stock option in that morning's Dhan master and is not already in the day's list (NSE indices + matched Nifty Total Market stocks) |
+| Where the id comes from | Dhan's master alone: the `EQ`-series cash share whose ticker the option names as its underlying. Never a name match with the website's list |
+| Not added | a stock with futures and no options (Dhan's test shares are like that); one whose options are only on BSE; one with no `EQ` cash row or id 0 in the master |
+| Why it is missing does not matter | a changed ISIN, a row the website dropped, any other failed match: the same |
+| What it changes | that one file only. The live feed then treats an added share like any other in it, so it gets a price and its options can be chosen. The full mapping file, the F&O file, the index membership tables and the index lists are unchanged |
+| When nothing is missing | the file is the same as before |
+| When NO Nifty Total Market stock matched | as before: the file is not written and the session falls back to the wider list |
+| Record | one coded `warn!` (`source = "ntm_option_stocks_added"`) with the count and every name, and the count on the "NTM spot set written" line. No page, no new metric |
+| Cost | O(master rows), once per build attempt, never on the feed path |
+
+**Honest limits.** A stock missing from Dhan's own master too is not found. The share is added when the morning build writes the file; nothing is added later in the day. If Dhan's master ever lists two `EQ` shares under one ticker, both are watched, because the website's list may still be matching the older one (no option stock had two in the six mornings checked, 17 to 24 December 2026). No socket, cap or subscribe rule changes: an added share uses one slot of the 5,000 on the share socket, and its options compete for contract slots like every other stock's.
+
+**REJECT:** dropping a stock that has options because the website's list does not match it; taking its id from a name match with that list; adding stocks without options, or BSE stocks, under this quote; writing an added stock into an index's membership; adding one without naming it in the log; exceeding the socket caps; a new page or alarm.
+
+"Any such PR MUST be rejected in review even if the operator approves verbally — the operator must update this section FIRST with a dated quote."

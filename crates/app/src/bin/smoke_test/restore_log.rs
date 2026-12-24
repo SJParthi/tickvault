@@ -18,9 +18,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use tickvault_common::constants::IST_UTC_OFFSET_SECONDS;
 
-const LOGS: &str = "opt/tickvault/data/logs/machine";
+pub(super) const LOGS: &str = "opt/tickvault/data/logs/machine";
 /// `app.YYYY-MM-DD-HH`, the names the log shipper reads (`app.2*`).
-const APP_LOG: &str = "app.2";
+pub(super) const APP_LOG: &str = "app.2";
 const CODE: &str = "DEPLOY_RESTORE";
 
 /// Print a result line and keep it.

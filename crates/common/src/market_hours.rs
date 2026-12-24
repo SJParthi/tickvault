@@ -92,12 +92,14 @@ fn is_trading_session_with_calendar(
     };
     let date = ist.date_naive();
     let sec_of_day = ist_secs_of_day_at(utc_secs);
-    let in_weekday_session =
-        force_in_market_hours || (in_market_hours_at(sec_of_day) && !is_ist_weekend_at(utc_secs));
     let calendar_trading_day = calendar.map(|c| c.is_trading_day(date));
+    // A weekend is shut unless the calendar lists it as a full market day.
+    let in_weekday_session = force_in_market_hours
+        || (in_market_hours_at(sec_of_day)
+            && (!is_ist_weekend_at(utc_secs) || calendar_trading_day == Some(true)));
     combine_trading_session(in_weekday_session, calendar_trading_day)
         || calendar
-            .and_then(|c| c.muhurat_session_secs(date))
+            .and_then(|c| c.special_window_in_force(date, sec_of_day))
             .is_some_and(|(start, end)| (start..end).contains(&sec_of_day))
 }
 
@@ -242,6 +244,25 @@ fn calendar_session_day(
 #[must_use]
 pub fn installed_muhurat_session_secs(date: chrono::NaiveDate) -> Option<(u32, u32)> {
     calendar_muhurat_session_secs(SESSION_CALENDAR.get().map(Arc::as_ref), date)
+}
+
+/// The part of IST `date`'s special session that `secs_of_day` belongs to, by
+/// the installed calendar: the whole Muhurat session, or on a drill day with a
+/// break the part before it, then the part after it. O(1): two hash probes.
+#[must_use]
+pub fn installed_special_window_in_force(
+    date: chrono::NaiveDate,
+    secs_of_day: u32,
+) -> Option<(u32, u32)> {
+    installed_session_calendar().and_then(|c| c.special_window_in_force(date, secs_of_day))
+}
+
+/// What kind of day IST `date` is and, on a Muhurat or drill day, its trading
+/// windows, by the installed calendar. `None` with no calendar, or when its
+/// kind is not known ([`TradingCalendar::order_day`]). O(1).
+#[must_use]
+pub fn installed_order_day(date: chrono::NaiveDate) -> Option<crate::special_days::OrderDay> {
+    installed_session_calendar().and_then(|c| c.order_day(date))
 }
 
 /// [`installed_muhurat_session_secs`] over an explicit calendar. Pure, O(1).
@@ -1176,6 +1197,68 @@ mod tests {
             .and_utc()
             .timestamp()
             - i64::from(IST_UTC_OFFSET_SECONDS)
+    }
+
+    /// 2026-12-24: a weekend listed as a full market day is an open session,
+    /// and the break of a drill day in two parts is not.
+    #[test]
+    fn trading_session_follows_the_special_days() {
+        use crate::special_days::{SpecialDayEntry, SpecialDayKind, SpecialSessionsConfig};
+        let row = |date: &str, start: &str, end: &str| crate::config::MuhuratTradingEntry {
+            date: date.to_owned(),
+            name: "x".to_owned(),
+            session_start_ist: start.to_owned(),
+            session_end_ist: end.to_owned(),
+        };
+        let cfg = crate::config::TradingConfig {
+            market_open_time: "09:00:00".to_owned(),
+            market_close_time: "15:30:00".to_owned(),
+            order_cutoff_time: "15:29:00".to_owned(),
+            data_collection_start: "09:00:00".to_owned(),
+            data_collection_end: "16:00:00".to_owned(),
+            timezone: "Asia/Kolkata".to_owned(),
+            max_orders_per_second: 10,
+            nse_holidays: vec![],
+            muhurat_trading_dates: vec![
+                row("2026-02-01", "09:00", "15:45"),
+                row("2026-05-16", "09:15", "12:30"),
+            ],
+            nse_mock_trading_dates: vec![],
+        };
+        let entry = |date: &str, kind, from: &str, to: &str| SpecialDayEntry {
+            date: date.to_owned(),
+            kind,
+            circular: "x".to_owned(),
+            break_start_ist: from.to_owned(),
+            break_end_ist: to.to_owned(),
+        };
+        let special = SpecialSessionsConfig {
+            days: vec![
+                entry("2026-02-01", SpecialDayKind::FullDay, "", ""),
+                entry("2026-05-16", SpecialDayKind::Drill, "10:00", "11:30"),
+            ],
+            ..SpecialSessionsConfig::default()
+        };
+        let cal = TradingCalendar::from_config(&cfg)
+            .and_then(|c| c.with_special_days(&special))
+            .unwrap();
+        let open = |utc| is_trading_session_with_calendar(Some(&cal), utc, false);
+        // Sunday 1 Feb 2026, a full market day: 09:00 to 15:45.
+        assert!(open(ist_instant(2026, 2, 1, 9, 0, 0)));
+        assert!(open(ist_instant(2026, 2, 1, 15, 44, 59)));
+        assert!(!open(ist_instant(2026, 2, 1, 15, 45, 0)));
+        // The Saturday before it stays shut.
+        assert!(!open(ist_instant(2026, 1, 31, 12, 0, 0)));
+        // Saturday 16 May 2026 in two parts.
+        for (h, m, want) in [
+            (9, 14, false),
+            (9, 59, true),
+            (10, 30, false),
+            (11, 30, true),
+            (12, 30, false),
+        ] {
+            assert_eq!(open(ist_instant(2026, 5, 16, h, m, 0)), want, "{h}:{m}");
+        }
     }
 
     /// Reference IST weekday from chrono, for the equivalence checks.
