@@ -4,8 +4,15 @@
 //! Subscribed to the dedicated `tv-${env}-budget-kill` SNS topic. AWS
 //! Budgets publishes here when monthly spend crosses 100% of the
 //! operator-locked limit (aws-budget.md). On invocation:
-//!   1. Stops the tv-app EC2 instance (caps further EC2-hour spend)
-//!   2. Publishes a Critical message to the operator's `tv_alerts` topic so
+//!   1. Works out which UTC billing month the notice is about (2026-12-24).
+//!      A notice about a month that has already ended stops nothing: it is
+//!      reported to the operator and the hourly guard keeps watching the new
+//!      month. AWS does not name the month in the notice, so its publish time
+//!      decides (`killswitch_billing_month`); with no readable publish time
+//!      the current time does, so a mid-month notice always stops.
+//!      The native AWS budget action in budget.tf is separate and unchanged.
+//!   2. Stops the tv-app EC2 instance (caps further EC2-hour spend)
+//!   3. Publishes a Critical message to the operator's `tv_alerts` topic so
 //!      the existing Telegram webhook pages the operator immediately
 //!
 //! Environment variables (set by Terraform — unchanged from the legacy runtime):
@@ -20,9 +27,12 @@
 //! guards, the SNS 99-char subject truncation, the re-raise-on-error
 //! semantics so the Lambda Errors metric + SNS retry policy still fire).
 
+use chrono::{DateTime, Duration, Utc};
 use lambda_runtime::Error;
 use serde_json::{Value, json};
-use tracing::{error, info};
+use tracing::{error, info, warn};
+
+use crate::budget_stop_latch::{billing_month_utc, killswitch_billing_month};
 
 /// SNS hard subject limit is 100 chars; the legacy runtime truncated at 99.
 pub const SNS_SUBJECT_MAX: usize = 99;
@@ -134,6 +144,61 @@ pub fn format_alert_payload(
     }
 }
 
+/// Oldest publish time believed. SNS stops retrying a delivery to a Lambda
+/// after about 23 days (AWS docs), so an older stamp is a fault.
+const MAX_NOTICE_AGE_DAYS: i64 = 31;
+
+/// When the notice was published: `Records[0].Sns.Timestamp`. A missing,
+/// unreadable, future or impossibly old time reads as `now_utc`, so a bad
+/// timestamp can never make a current notice look like an old one.
+pub fn notice_published_at(event: &Value, now_utc: DateTime<Utc>) -> DateTime<Utc> {
+    event
+        .get("Records")
+        .and_then(Value::as_array)
+        .and_then(|r| r.first())
+        .and_then(|r| r.get("Sns"))
+        .and_then(|s| s.get("Timestamp"))
+        .and_then(Value::as_str)
+        .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+        .map(|t| t.with_timezone(&Utc))
+        .filter(|t| *t <= now_utc && now_utc - *t <= Duration::days(MAX_NOTICE_AGE_DAYS))
+        .unwrap_or(now_utc)
+}
+
+/// `Some(month)` when a notice published at `published_at` is about a UTC
+/// billing month that has already ended at `now_utc`: nothing may be stopped
+/// for it. `None` when it is about the current month.
+pub fn notice_for_an_ended_month(
+    published_at: DateTime<Utc>,
+    now_utc: DateTime<Utc>,
+) -> Option<String> {
+    let month = killswitch_billing_month(published_at);
+    // Fixed-width `YYYY-MM` compares correctly as a string.
+    (month < billing_month_utc(now_utc)).then_some(month)
+}
+
+/// The operator message for a notice about an ended month: nothing was
+/// stopped, and what still protects the new month.
+pub fn ended_month_payload(
+    instance_id: &str,
+    notice_month: &str,
+    current_month: &str,
+    budget_context: &str,
+) -> AlertPayload {
+    AlertPayload {
+        subject: "BUDGET NOTICE FOR LAST MONTH - server not stopped".to_string(),
+        message: format!(
+            "BUDGET NOTICE FOR AN ENDED MONTH\n\
+             The notice is about {notice_month}; it is now {current_month} (UTC billing months).\n\
+             Instance {instance_id} was NOT stopped by this notice.\n\
+             The hourly budget check still watches {current_month} and, from the 3rd on,\n\
+             stops the server if this month's spend reaches the stop line.\n\
+             \n\
+             Notice:\n{budget_context}"
+        ),
+    }
+}
+
 /// Char-boundary-safe SNS subject truncation (legacy `[:99]`).
 pub fn truncate_subject(subject: &str) -> String {
     subject.chars().take(SNS_SUBJECT_MAX).collect()
@@ -222,6 +287,28 @@ pub fn success_result(instance_id: &str, state_changes: &[StateTransition]) -> V
     })
 }
 
+/// Publish one operator alert. A failure is logged and returned, so the
+/// Lambda self-error alarm in terraform pages through the same tv_alerts pipe.
+async fn publish_alert(
+    sns: &aws_sdk_sns::Client,
+    topic_arn: &str,
+    payload: &AlertPayload,
+) -> Result<(), Error> {
+    let publish = sns
+        .publish()
+        .topic_arn(topic_arn)
+        .subject(truncate_subject(&payload.subject))
+        .message(&payload.message)
+        .send()
+        .await
+        .map_err(|e| {
+            error!(code = "LAMBDA-NOTIFY-01", error = %e, "sns:Publish to operator alerts topic failed");
+            e
+        })?;
+    info!(message_id = ?publish.message_id(), "operator alert published");
+    Ok(())
+}
+
 /// Entry point — invoked by SNS publish from AWS Budgets.
 ///
 /// UNPROVEN until deploy: the live `ec2:StopInstances` + `sns:Publish`
@@ -234,22 +321,75 @@ pub async fn handle(event: Value) -> Result<Value, Error> {
     if let Err(not_ok) = guard_instance_id(&instance_id) {
         return Ok(not_ok);
     }
-
+    let latch_param = std::env::var("BUDGET_STOP_PARAM")
+        .unwrap_or_else(|_| crate::budget_stop_latch::DEFAULT_BUDGET_STOP_PARAM.to_string());
     let config = crate::clients::sdk_config().await;
-    let ec2 = crate::clients::ec2(&config);
-    let sns = crate::clients::sns(&config);
+    run_killswitch(
+        &config,
+        &instance_id,
+        &topic_arn,
+        &latch_param,
+        &event,
+        Utc::now(),
+    )
+    .await
+}
 
-    let budget_context = extract_budget_message(&event);
+/// The kill-switch at an explicit instant: month check, then stop, latch and
+/// page.
+async fn run_killswitch(
+    config: &aws_config::SdkConfig,
+    instance_id: &str,
+    topic_arn: &str,
+    latch_param: &str,
+    event: &Value,
+    now_utc: DateTime<Utc>,
+) -> Result<Value, Error> {
+    let ec2 = crate::clients::ec2(config);
+    let sns = crate::clients::sns(config);
+
+    let budget_context = extract_budget_message(event);
     info!(
         context = %budget_context.chars().take(200).collect::<String>(),
         "budget kill triggered"
     );
 
+    // 2026-12-24: the month first, the stop second. Before, a notice AWS sent
+    // on the 1st or 2nd about the month that had just ended stopped the box in
+    // a month it had not overspent.
+    let published_at = notice_published_at(event, now_utc);
+    if let Some(notice_month) = notice_for_an_ended_month(published_at, now_utc) {
+        let current_month = billing_month_utc(now_utc);
+        warn!(
+            notice_month = %notice_month,
+            current_month = %current_month,
+            "budget notice is about an ended billing month; instance not stopped"
+        );
+        if topic_arn.is_empty() {
+            // Nothing stopped and nobody told: fail, so the self-error alarm fires.
+            error!(
+                code = "LAMBDA-CONFIG-01",
+                "ALERTS_TOPIC_ARN env var is empty — an ended-month budget notice cannot be reported"
+            );
+            return Err(Error::from("missing ALERTS_TOPIC_ARN"));
+        }
+        let payload =
+            ended_month_payload(instance_id, &notice_month, &current_month, &budget_context);
+        publish_alert(&sns, topic_arn, &payload).await?;
+        return Ok(json!({
+            "ok": true,
+            "stopped": false,
+            "instance_id": instance_id,
+            "reason": "notice is about an ended billing month",
+            "notice_month": notice_month,
+        }));
+    }
+
     // ec2:StopInstances is idempotent — stopping an already-stopped
     // instance returns the current state, not an error.
     let stop_result = ec2
         .stop_instances()
-        .instance_ids(&instance_id)
+        .instance_ids(instance_id)
         .send()
         .await
         .map_err(|e| {
@@ -276,16 +416,13 @@ pub async fn handle(event: Value) -> Result<Value, Error> {
     // Audit PR30: latch the stop for its UTC billing month. Written AFTER
     // the stop, bounded by a timeout so a slow SSM call can never hold the
     // page back, and a failure is reported in the page, never fatal. The
-    // month is dated `KILLSWITCH_NOTIFICATION_LAG_HOURS` back, so a late
-    // notification for the month that just ended never latches the new one.
-    let latch_param = std::env::var("BUDGET_STOP_PARAM")
-        .unwrap_or_else(|_| crate::budget_stop_latch::DEFAULT_BUDGET_STOP_PARAM.to_string());
-    let month = crate::budget_stop_latch::killswitch_billing_month(chrono::Utc::now());
+    // month is the notice's own, which the check above proved is this one.
+    let month = killswitch_billing_month(published_at);
     let latch = tokio::time::timeout(
         std::time::Duration::from_secs(LATCH_WRITE_TIMEOUT_SECS),
-        crate::clients::ssm(&config)
+        crate::clients::ssm(config)
             .put_parameter()
-            .name(&latch_param)
+            .name(latch_param)
             .value(&month)
             .r#type(aws_sdk_ssm::types::ParameterType::String)
             .overwrite(true)
@@ -312,28 +449,16 @@ pub async fn handle(event: Value) -> Result<Value, Error> {
             instance_id = %instance_id,
             "ALERTS_TOPIC_ARN env var is empty — EC2 already stopped & latched, cannot send operator alert"
         );
-        return Ok(missing_topic_after_stop(&instance_id, &state_changes));
+        return Ok(missing_topic_after_stop(instance_id, &state_changes));
     }
 
-    let mut payload = format_alert_payload(&instance_id, &state_changes, &budget_context);
+    let mut payload = format_alert_payload(instance_id, &state_changes, &budget_context);
     payload.message.push_str(&note);
-    let publish = sns
-        .publish()
-        .topic_arn(&topic_arn)
-        .subject(truncate_subject(&payload.subject))
-        .message(&payload.message)
-        .send()
-        .await
-        .map_err(|e| {
-            // EC2 is already stopped (good!) but the operator may not know —
-            // the Lambda self-error alarm in TF catches this and pages via
-            // the same tv_alerts pipe.
-            error!(code = "LAMBDA-NOTIFY-01", error = %e, "sns:Publish to operator alerts topic failed");
-            e
-        })?;
-    info!(message_id = ?publish.message_id(), "operator alert published");
+    // EC2 is already stopped if this fails, but the operator may not know:
+    // the error reaches the Lambda self-error alarm.
+    publish_alert(&sns, topic_arn, &payload).await?;
 
-    Ok(success_result(&instance_id, &state_changes))
+    Ok(success_result(instance_id, &state_changes))
 }
 
 #[cfg(test)]
@@ -584,5 +709,142 @@ mod tests {
             "stale t4g.medium rates must not appear:\n{}",
             out.message
         );
+    }
+
+    // ---- 2026-12-24: the billing month is checked before the stop ----
+
+    fn utc(y: i32, mo: u32, d: u32, h: u32) -> DateTime<Utc> {
+        use chrono::TimeZone;
+        Utc.with_ymd_and_hms(y, mo, d, h, 0, 0).single().unwrap()
+    }
+
+    fn notice(timestamp: &str) -> Value {
+        json!({"Records": [{"Sns": {
+            "Subject": "AWS Budgets: tv has exceeded your alert threshold",
+            "Message": "ACTUAL Amount: $62.12",
+            "Timestamp": timestamp,
+        }}]})
+    }
+
+    /// Runs the kill-switch against a loopback AWS account and returns its
+    /// result with the operations and the published messages it sent.
+    async fn run_at(
+        topic_arn: &str,
+        event: &Value,
+        now_utc: DateTime<Utc>,
+        fail: Vec<&'static str>,
+    ) -> (Result<Value, Error>, Vec<String>, Vec<String>) {
+        use crate::test_support::{Fleet, loopback_sdk_config, operations, recorded, start_fleet};
+        let (endpoint, requests) = start_fleet(Fleet {
+            fail,
+            ..Fleet::default()
+        })
+        .await;
+        let config = loopback_sdk_config(&endpoint).await;
+        let out = run_killswitch(
+            &config,
+            "i-0loopback",
+            topic_arn,
+            "/tickvault-guard/prod/budget-stop-month",
+            event,
+            now_utc,
+        )
+        .await;
+        let messages = recorded(&requests)
+            .iter()
+            .filter_map(|r| r.form_value("Message"))
+            .collect();
+        (out, operations(&requests), messages)
+    }
+
+    const TOPIC: &str = "arn:aws:sns:ap-south-1:111:tv_alerts";
+
+    #[tokio::test]
+    async fn test_regression_a_late_notice_for_last_month_never_stops_the_box() {
+        // Published at 04:00 UTC on 1 January about December.
+        let event = notice("2027-01-01T04:00:00.000Z");
+        let (out, ops, messages) = run_at(TOPIC, &event, utc(2027, 1, 1, 4), Vec::new()).await;
+        let out = out.expect("handled");
+        assert_eq!(out["stopped"], json!(false));
+        assert_eq!(out["notice_month"], json!("2026-12"));
+        assert_eq!(ops, vec!["Publish"], "no stop and no latch write");
+        assert!(messages[0].contains("was NOT stopped"), "{messages:?}");
+        assert!(messages[0].contains("$62.12"), "{messages:?}");
+
+        // Published on 31 December, delivered on 5 January.
+        let event = notice("2026-12-31T23:50:00.000Z");
+        let (out, ops, _) = run_at(TOPIC, &event, utc(2027, 1, 5, 9), Vec::new()).await;
+        assert_eq!(out.expect("handled")["stopped"], json!(false));
+        assert_eq!(ops, vec!["Publish"]);
+    }
+
+    #[tokio::test]
+    async fn test_a_notice_for_the_current_month_still_stops_latches_and_pages() {
+        let now = utc(2026, 12, 27, 9);
+        // A readable time, and the fail-safe arm: no records, a bad time, a
+        // time in the future or decades old.
+        for event in [
+            notice("2026-12-27T08:59:00.000Z"),
+            json!({}),
+            notice("not a time"),
+            notice("2099-01-01T00:00:00.000Z"),
+            notice("1970-01-01T00:00:00.000Z"),
+        ] {
+            let (out, ops, messages) = run_at(TOPIC, &event, now, Vec::new()).await;
+            assert_eq!(out.expect("handled")["ok"], json!(true));
+            assert_eq!(
+                ops,
+                vec!["StopInstances", "AmazonSSM.PutParameter", "Publish"],
+                "{event}"
+            );
+            assert!(
+                messages[0].contains("latch set for 2026-12"),
+                "{messages:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_an_ended_month_notice_that_cannot_be_reported_is_an_error() {
+        let event = notice("2027-01-01T04:00:00.000Z");
+        let now = utc(2027, 1, 1, 4);
+        let (out, ops, _) = run_at("", &event, now, Vec::new()).await;
+        assert!(out.is_err());
+        assert!(ops.is_empty(), "{ops:?}");
+        let (out, ops, _) = run_at(TOPIC, &event, now, vec!["Publish"]).await;
+        assert!(out.is_err());
+        assert_eq!(ops, vec!["Publish"]);
+    }
+
+    #[test]
+    fn test_notice_published_at_and_notice_for_an_ended_month() {
+        let now = utc(2026, 12, 3, 0);
+        assert_eq!(
+            notice_published_at(&notice("2026-12-02T23:00:00.000Z"), now),
+            utc(2026, 12, 2, 23)
+        );
+        assert_eq!(notice_published_at(&json!({}), now), now);
+        assert_eq!(notice_published_at(&notice("garbage"), now), now);
+        assert_eq!(
+            notice_published_at(&notice("2026-12-03T01:00:00.000Z"), now),
+            now
+        );
+        // The first 48 hours belong to the month that just ended.
+        let last_hour = utc(2026, 12, 2, 23);
+        assert_eq!(
+            notice_for_an_ended_month(last_hour, last_hour).as_deref(),
+            Some("2026-11")
+        );
+        assert_eq!(notice_for_an_ended_month(now, now), None);
+        assert_eq!(notice_for_an_ended_month(now, utc(2026, 12, 31, 23)), None);
+    }
+
+    #[test]
+    fn test_ended_month_payload_names_both_months_and_fits_the_subject_limit() {
+        let p = ended_month_payload("i-1", "2026-12", "2027-01", "ctx");
+        assert!(p.subject.len() <= SNS_SUBJECT_MAX);
+        assert!(p.message.contains("about 2026-12; it is now 2027-01"));
+        assert!(p.message.contains("Instance i-1 was NOT stopped"));
+        assert!(p.message.ends_with("ctx"));
     }
 }

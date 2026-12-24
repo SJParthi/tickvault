@@ -46,6 +46,22 @@ macro_rules! ensure_questdb_cmd {
 /// The self-heal line on its own (see `ensure_questdb_cmd!`).
 pub const ENSURE_QUESTDB_COMMAND: &str = ensure_questdb_cmd!();
 
+/// The console's "Restart QuestDB": restart the container, then the self-heal.
+///
+/// 2026-12-24: this action ran the self-heal alone, which returns success at
+/// once when the container is already running, so a running but stuck database
+/// was never restarted and the command still read as done. `docker restart`
+/// keeps the container's own stop grace (30 s) and environment; if it fails,
+/// the container is removed (its data is a named volume) and the self-heal
+/// recreates it. A container that can be neither restarted nor removed ends
+/// the command with a failure instead of the self-heal's "already running".
+/// Success means the container was restarted, not that the database has
+/// finished starting.
+pub const RESTART_QUESTDB_COMMAND: &str = concat!(
+    "d='timeout 120 docker'; $d restart tv-questdb || $d rm -f tv-questdb || ! $d inspect tv-questdb >/dev/null || exit 1; ",
+    ensure_questdb_cmd!()
+);
+
 /// legacy: `lambda_handler wipe-questdb cmds` (handler.py:1126-1197) — captured from the RUNNING oracle.
 pub const WIPE_QUESTDB_COMMANDS: [&str; 11] = [
     r#"set +e"#,

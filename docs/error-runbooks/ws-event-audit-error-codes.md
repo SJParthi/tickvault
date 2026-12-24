@@ -178,6 +178,15 @@ windows were closed, plus one missing lifecycle row:
    client-side counter, not a table row count. The forensic ground truth is
    the `ws_event_audit` table itself
    (`mcp__tickvault-logs__questdb_sql "select count(*) from ws_event_audit"`).
+5. **One outage, one `disconnected` row (2026-12-24, Dhan market-data
+   sockets).** Only the first close after a subscribed connection writes
+   `disconnected`. Every later close until the socket is subscribed again (a
+   failed redial, a redial that closed before its subscribe was sent, a park
+   while down) writes `outage_continued` with the same `reason` and
+   `dhan_code`. Count drops with `event_kind = 'disconnected'`; see the
+   attempts with `event_kind in ('dial_failed', 'outage_continued')`. Rows
+   written before this change carry one `disconnected` row per failed redial,
+   so older days read high.
 
 ---
 

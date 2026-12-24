@@ -49,6 +49,8 @@ use tickvault_trading::candles::multi_tf_aggregator::{
 };
 use tracing::{error, info, warn};
 
+mod refusal_streak;
+
 /// Nanoseconds in one second. Local because `session_window`'s copy is private
 /// and this is the only arithmetic in this module that needs it.
 const NANOS_PER_SECOND: i64 = 1_000_000_000;
@@ -146,6 +148,9 @@ pub struct SpillReplayOutcome {
     /// writers out for longer than the bounded wait (PR AA, owner Quote 51).
     /// The round ended there; the file is offered again next round.
     pub files_held_archive_quiesce: usize,
+    /// Files kept in place because QuestDB is refusing their table
+    /// (2026-12-24, `refusal_streak`): neither set aside nor failed.
+    pub files_kept_refused: usize,
 }
 
 impl SpillReplayOutcome {
@@ -180,6 +185,9 @@ impl SpillReplayOutcome {
         self.files_held_archive_quiesce = self
             .files_held_archive_quiesce
             .saturating_add(other.files_held_archive_quiesce);
+        self.files_kept_refused = self
+            .files_kept_refused
+            .saturating_add(other.files_kept_refused);
     }
 }
 
@@ -347,8 +355,7 @@ impl QuarantineStreak {
         self.count >= REPLAY_QUARANTINE_STREAK_STOP
     }
 
-    /// A file that was not quarantined for a status (replayed, skipped as
-    /// corrupt for another reason) breaks the streak.
+    /// Ends the streak: QuestDB took rows again.
     pub fn reset(&mut self) {
         *self = Self::default();
     }
@@ -2447,8 +2454,9 @@ pub(crate) async fn replay_spill_dir_quiesced(
     let label = dir_label(dir);
     let files = list_spill_files(dir);
     let last_index = files.len().saturating_sub(1);
-    // Audit K1: consecutive whole-file quarantines with the same status.
-    let mut streak = QuarantineStreak::default();
+    // Audit K1: the streak of whole-file quarantines with the same status is
+    // process-wide (`refusal_streak`); this only paces its probes.
+    let mut refusal_pauses = refusal_streak::RoundPauses::default();
     let mut cas_streak_stopped = false;
     let mut cas_probed_past_head = false;
     for (file_index, path) in files.into_iter().enumerate() {
@@ -2523,7 +2531,14 @@ pub(crate) async fn replay_spill_dir_quiesced(
             let drained = pq.resume_from.saturating_add(pq.accepted_this_round);
             match pq.reason {
                 DeferredQuarantineReason::Refused { status } => {
-                    if is_held_cas_file && cas_held_quarantine_streak_stopped_for(status) {
+                    // 2026-12-24: the same for every other file group
+                    // (`refusal_streak`).
+                    let still_refused = if is_held_cas_file {
+                        cas_held_quarantine_streak_stopped_for(status)
+                    } else {
+                        refusal_streak::stopped_for(&path, status)
+                    };
+                    if still_refused {
                         // Wave-32 Hostile Review #2: earlier chunks are DA-13b confirmed
                         // (resume_offset already sits at `drained`, the start of the refused
                         // chunk). Clear pending_quarantine and fall through to re-POST the
@@ -2587,12 +2602,14 @@ pub(crate) async fn replay_spill_dir_quiesced(
                                         "tick spill file PERMANENTLY refused by QuestDB and moved to \
                                          quarantine after DA-13b confirmation of earlier chunks"
                                     );
-                                    if streak.record(status) {
+                                    let (tripped, files_in_a_row) =
+                                        refusal_streak::record(&path, status);
+                                    if tripped {
                                         error!(
                                             code = ErrorCode::TickSpill01FileQuarantined.code_str(),
                                             dir = %dir.display(),
                                             status,
-                                            files_in_a_row = streak.count(),
+                                            files_in_a_row,
                                             "spill replay STOPPED: consecutive files were all refused by QuestDB with the same status"
                                         );
                                         outcome.files_failed =
@@ -2661,7 +2678,6 @@ pub(crate) async fn replay_spill_dir_quiesced(
                                     "tick spill file contains an over-long line and was moved to \
                                      quarantine after DA-13b confirmation of earlier chunks"
                                 );
-                                streak.reset();
                             }
                             continue;
                         }
@@ -2725,6 +2741,10 @@ pub(crate) async fn replay_spill_dir_quiesced(
             outcome.files_skipped_empty = outcome.files_skipped_empty.saturating_add(1);
             continue;
         }
+        if refusal_pauses.is_paused(&path) {
+            outcome.files_kept_refused = outcome.files_kept_refused.saturating_add(1);
+            continue;
+        }
         // PR AA (owner Quote 51): a spill file holds rows of OLD hours, so
         // it is posted only while no archiver is copying and dropping one of
         // them. Held from this file's first POST to its last acknowledgement
@@ -2772,6 +2792,8 @@ pub(crate) async fn replay_spill_dir_quiesced(
         let mut quarantined = false;
         // The HTTP status a whole-file quarantine carried (audit K1).
         let mut quarantined_status: Option<u16> = None;
+        // Refused like the files that stopped its group (`refusal_streak`).
+        let mut kept_refused = false;
         let mut deferred_quarantine: Option<DeferredQuarantineReason> = None;
         let mut over_long_line = false;
         // The gated table that held this file (2026-11-07, `ilp_table_gate`).
@@ -3216,16 +3238,20 @@ pub(crate) async fn replay_spill_dir_quiesced(
                     Ok(resp) => {
                         let status = resp.status().as_u16();
                         if is_permanent_refusal(status) {
+                            let group_refused =
+                                !is_held_cas_file && refusal_streak::stopped_for(&path, status);
                             // PR17: a torn or malformed LINE must not cost the
                             // whole file. Find the refused lines, keep them in
                             // quarantine, and carry on with the rest; only a
                             // refusal no single line explains falls through
                             // to quarantining the file.
+                            // While the table is refused, rows an earlier
+                            // round landed prove nothing about these lines.
                             match isolate_refused_lines(
                                 client,
                                 url,
                                 &sent,
-                                resume_from > 0 || acked,
+                                (resume_from > 0 && !group_refused) || acked,
                             )
                             .await
                             {
@@ -3376,6 +3402,24 @@ pub(crate) async fn replay_spill_dir_quiesced(
                                     status,
                                     "CAS-CAPTURE-01: held cas_snapshots canary still refused; leaving remaining CAS spill files intact while sibling spills continue"
                                 );
+                                break 'file;
+                            }
+                            if group_refused {
+                                kept_refused = true;
+                                if refusal_pauses.note_kept(&path) {
+                                    metrics::counter!("tv_tick_spill_replay_failed_total")
+                                        .increment(1);
+                                    error!(
+                                        code = ErrorCode::TickSpill01FileQuarantined.code_str(),
+                                        source = "spill_table_still_refused",
+                                        path = %path.display(),
+                                        status,
+                                        "QuestDB still refuses this table with the status that stopped \
+                                         an earlier round. Its spill files stay in place, none is set \
+                                         aside, and they are tried again next round; fix the table or \
+                                         the endpoint."
+                                    );
+                                }
                                 break 'file;
                             }
                             // Wave-32 F07: defer whole-file quarantine whenever earlier
@@ -3596,7 +3640,6 @@ pub(crate) async fn replay_spill_dir_quiesced(
                              from confirmed_through, which is safe to repeat because the ticks \
                              dedup key carries capture_seq."
                         );
-                        streak.reset();
                     }
                     continue;
                 }
@@ -3657,12 +3700,13 @@ pub(crate) async fn replay_spill_dir_quiesced(
                     }
                     continue;
                 }
-                if streak.record(status) {
+                let (tripped, files_in_a_row) = refusal_streak::record(&path, status);
+                if tripped {
                     error!(
                         code = ErrorCode::TickSpill01FileQuarantined.code_str(),
                         dir = %dir.display(),
                         status,
-                        files_in_a_row = streak.count(),
+                        files_in_a_row,
                         "spill replay STOPPED: consecutive files were all refused by QuestDB with the \
                          same status, which means QuestDB is refusing every file (for example a \
                          schema change), not that each file is bad. The remaining files are kept \
@@ -3687,8 +3731,10 @@ pub(crate) async fn replay_spill_dir_quiesced(
                 if acked {
                     reset_cas_held_quarantine_streak();
                 }
-            } else {
-                streak.reset();
+            } else if acked && accepted > refused_bytes {
+                // Only rows QuestDB took end the streak: a file that failed,
+                // was held or had nothing to send says nothing about the table.
+                refusal_streak::reset(&path);
             }
         }
 
@@ -3716,6 +3762,15 @@ pub(crate) async fn replay_spill_dir_quiesced(
         // then no recovery and is not reported as one (2026-10-13 (DA-13b
         // review)).
         let landed = accepted.saturating_sub(refused_bytes);
+        if kept_refused {
+            if accepted > 0 {
+                record_resume_offset(&path, drained_to);
+                outcome.bytes_replayed = outcome.bytes_replayed.saturating_add(landed);
+                metrics::counter!("tv_tick_spill_replayed_bytes_total").increment(landed);
+            }
+            outcome.files_kept_refused = outcome.files_kept_refused.saturating_add(1);
+            continue;
+        }
         if let Some(table) = held_table {
             // HELD, not failed (2026-11-07, `ilp_table_gate`): keep what this
             // round finished, exactly as the failure arm below does, and move
@@ -4233,11 +4288,13 @@ async fn run_replay_loop(dir: PathBuf, url: String, require_upload: bool, policy
         if outcome.files_replayed > 0
             || outcome.files_failed > 0
             || outcome.files_held_archive_quiesce > 0
+            || outcome.files_kept_refused > 0
         {
             info!(
                 files_replayed = outcome.files_replayed,
                 files_failed = outcome.files_failed,
                 files_held_archive_quiesce = outcome.files_held_archive_quiesce,
+                files_kept_refused = outcome.files_kept_refused,
                 bytes_replayed = outcome.bytes_replayed,
                 "tick spill drain round complete"
             );

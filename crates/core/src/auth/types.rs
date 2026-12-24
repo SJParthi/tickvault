@@ -471,7 +471,8 @@ pub struct UserProfileResponse {
     pub mtf: String,
     /// Data plan status (must be `"Active"` for market data access).
     pub data_plan: String,
-    /// Data plan validity date.
+    /// Data plan end, IST wall clock (documented shape
+    /// `"2024-12-05 09:37:52.0"`); read by `auth::data_plan_validity`.
     #[serde(default)]
     pub data_validity: String,
 }

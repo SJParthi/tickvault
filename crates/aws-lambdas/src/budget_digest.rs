@@ -97,14 +97,21 @@ pub fn emoji_for_pct(pct: f64) -> &'static str {
 
 /// Calendar math for the digest — legacy parity including the December
 /// special case (`... if today_utc.month < 12 else 31`).
+///
+/// `forecast_usd` is `None` when the figure's daily rate is unknown
+/// (`days_elapsed` is `None` or not positive).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MonthMath {
     pub days_in_month: u32,
     pub days_remaining: u32,
-    pub forecast_usd: f64,
+    pub forecast_usd: Option<f64>,
 }
 
-pub fn month_math(today_utc: NaiveDate, mtd_usd: f64) -> MonthMath {
+/// `days_elapsed` is how many days of the billing month `mtd_usd` covers.
+/// Until 2026-12-24 this divided by today's date, so a figure AWS had last
+/// refreshed two days ago gave a daily rate, and a month-end forecast, that
+/// read too low.
+pub fn month_math(today_utc: NaiveDate, mtd_usd: f64, days_elapsed: Option<f64>) -> MonthMath {
     let days_in_month = if today_utc.month() < 12 {
         NaiveDate::from_ymd_opt(today_utc.year(), today_utc.month() + 1, 1)
             .map(|first_of_next| (first_of_next - Duration::days(1)).day())
@@ -113,17 +120,71 @@ pub fn month_math(today_utc: NaiveDate, mtd_usd: f64) -> MonthMath {
         31
     };
     let days_remaining = days_in_month.saturating_sub(today_utc.day());
-    // legacy: `(mtd_usd / today_utc.day) * days_in_month if today_utc.day
-    // else mtd_usd` — day is never 0, the guard is kept for parity.
-    let forecast_usd = if today_utc.day() > 0 {
-        (mtd_usd / f64::from(today_utc.day())) * f64::from(days_in_month)
-    } else {
-        mtd_usd
-    };
+    let forecast_usd = days_elapsed
+        .filter(|days| *days > 0.0)
+        .map(|days| (mtd_usd / days) * f64::from(days_in_month));
     MonthMath {
         days_in_month,
         days_remaining,
         forecast_usd,
+    }
+}
+
+/// How many days of the billing month the figure covers, for the forecast.
+///
+/// - Known `LastUpdatedTime`: the days from the first of the month to it.
+/// - Unknown (missing, not finite or future-dated): today's day of the month,
+///   the only count left.
+/// - Refreshed on UTC day 1 or 2, or unknown on those two days: `None`,
+///   because the figure may still be last month's total and a rate from it
+///   would mean nothing.
+pub fn forecast_days_elapsed(
+    last_updated_unix_secs: Option<f64>,
+    now_utc: DateTime<Utc>,
+) -> Option<f64> {
+    if crate::budget_spend::data_age_secs(last_updated_unix_secs, now_utc).is_none() {
+        return (!crate::budget_spend::in_unstamped_month_start(now_utc))
+            .then(|| f64::from(now_utc.day()));
+    }
+    crate::budget_spend::days_elapsed_at_update(last_updated_unix_secs, now_utc)
+}
+
+/// The estimated UTC date this month's spend reaches `ceiling_usd` at the
+/// figure's daily rate, or `None` when that is not before the month ends,
+/// there is no rate, or the reported figure is already at the line (the
+/// percentage line says so). It can lie in the past when the figure is old.
+pub fn stop_line_crossing_date(
+    today_utc: NaiveDate,
+    mtd_usd: f64,
+    days_elapsed: Option<f64>,
+    ceiling_usd: f64,
+) -> Option<NaiveDate> {
+    let days_elapsed = days_elapsed.filter(|days| *days > 0.0)?;
+    if mtd_usd <= 0.0 || mtd_usd >= ceiling_usd {
+        return None;
+    }
+    let days_to_line = ceiling_usd * days_elapsed / mtd_usd;
+    let days_in_month = month_math(today_utc, mtd_usd, None).days_in_month;
+    if days_to_line >= f64::from(days_in_month) {
+        return None;
+    }
+    // APPROVED: 0 <= days_to_line < 31, checked just above.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let day = days_to_line as u32 + 1;
+    NaiveDate::from_ymd_opt(today_utc.year(), today_utc.month(), day)
+}
+
+/// The digest line for [`stop_line_crossing_date`].
+fn stop_line_note(today_utc: NaiveDate, crossing: NaiveDate, ceiling_usd: f64) -> String {
+    let day = crossing.format("%-d %b");
+    if crossing < today_utc {
+        format!(
+            "_Stop line_:   ${ceiling_usd:.0} est. already crossed (about {day}); the server stops once AWS reports it"
+        )
+    } else {
+        format!(
+            "_Stop line_:   ${ceiling_usd:.0} est. crossed on {day}, before month end; the server stops once AWS reports it"
+        )
     }
 }
 
@@ -132,7 +193,14 @@ pub fn month_math(today_utc: NaiveDate, mtd_usd: f64) -> MonthMath {
 /// Since 2026-10-22 (plan item 63) the body has one spend line (this month,
 /// from AWS Budgets); the "Yesterday" and per-service lines went with Cost
 /// Explorer. On UTC day 1 a caveat line says the figure may be last month's.
-pub fn render_digest(today_utc: NaiveDate, mtd_usd: f64) -> (String, f64) {
+///
+/// `days_elapsed` is [`forecast_days_elapsed`]. Since 2026-12-24 a line names
+/// the estimated date the stop line is crossed, when that is before month end.
+pub fn render_digest(
+    today_utc: NaiveDate,
+    mtd_usd: f64,
+    days_elapsed: Option<f64>,
+) -> (String, f64) {
     // The ceiling THIS month — the same function the hourly guard uses, so
     // the digest and the kill line can never name different numbers.
     // `today_utc` is the UTC billing day (AWS billing's own calendar).
@@ -147,7 +215,11 @@ pub fn render_digest(today_utc: NaiveDate, mtd_usd: f64) -> (String, f64) {
         0.0
     };
     let emoji = emoji_for_pct(pct);
-    let m = month_math(today_utc, mtd_usd);
+    let m = month_math(today_utc, mtd_usd, days_elapsed);
+    let forecast = match m.forecast_usd {
+        Some(usd) => format!("₹{:.0}   (${usd:.2})", estimated_inr(usd)),
+        None => "pending (this figure may still be last month's)".to_string(),
+    };
 
     let mut lines = vec![
         format!("{emoji} *AWS Cost — tickvault*"),
@@ -158,14 +230,15 @@ pub fn render_digest(today_utc: NaiveDate, mtd_usd: f64) -> (String, f64) {
         ),
         // Derived from the EFFECTIVE ceiling for this UTC month.
         format!("_Of ${ceiling:.0} stop-budget_: {pct:.0}%"),
-        format!(
-            "_Forecast EOM_: ₹{:.0}   (${:.2})",
-            estimated_inr(m.forecast_usd),
-            m.forecast_usd
-        ),
-        format!("_Days left_:   {}", m.days_remaining),
-        format!("Rupee estimates use ₹{INR_PER_USD}/USD. AWS budget totals include tax."),
+        format!("_Forecast EOM_: {forecast}"),
     ];
+    if let Some(crossing) = stop_line_crossing_date(today_utc, mtd_usd, days_elapsed, ceiling) {
+        lines.push(stop_line_note(today_utc, crossing, ceiling));
+    }
+    lines.push(format!("_Days left_:   {}", m.days_remaining));
+    lines.push(format!(
+        "Rupee estimates use ₹{INR_PER_USD}/USD. AWS budget totals include tax."
+    ));
     // 2026-10-26 (audit PR L4): days 1 and 2, the same window the guard distrusts.
     if (crate::budget_spend::UNSTAMPED_FIRST_DAY_OF_MONTH
         ..=crate::budget_spend::UNSTAMPED_LAST_DAY_OF_MONTH)
@@ -200,7 +273,7 @@ pub fn render_digest_for_reading(
             today_utc.year(),
             today_utc.month(),
         );
-        let m = month_math(today_utc, 0.0);
+        let m = month_math(today_utc, 0.0, None);
         let lines = [
             "⏳ *AWS Cost — tickvault*".to_string(),
             "_This month_:  pending (AWS Budgets still showing prior UTC month)".to_string(),
@@ -212,7 +285,11 @@ pub fn render_digest_for_reading(
         ];
         return (lines.join("\n"), 0.0);
     }
-    render_digest(today_utc, reading.actual_usd)
+    render_digest(
+        today_utc,
+        reading.actual_usd,
+        forecast_days_elapsed(reading.last_updated_unix_secs, now_utc),
+    )
 }
 
 /// The success return — legacy parity: `{'ok': True, 'mtd_usd': .., 'pct': ..}`,
@@ -291,13 +368,13 @@ mod tests {
         // Operator Quote 45 (2026-10-28): the configured ceiling is $185, so
         // even a September-2026 date (the old one-month allowance) reads $185.
         let sept = NaiveDate::from_ymd_opt(2026, 9, 23).unwrap();
-        let (msg, pct) = render_digest(sept, 92.5);
+        let (msg, pct) = render_digest(sept, 92.5, Some(23.0));
         assert!(msg.contains("_Of $185 stop-budget_: 50%"), "{msg}");
         assert!((pct - 50.0).abs() < 1e-9);
 
         // October: $185 of spend is 100% of the October $185 line — red.
         let oct = NaiveDate::from_ymd_opt(2026, 10, 5).unwrap();
-        let (msg, pct) = render_digest(oct, 185.0);
+        let (msg, pct) = render_digest(oct, 185.0, Some(5.0));
         assert!(msg.contains("_Of $185 stop-budget_: 100%"), "{msg}");
         assert!(msg.starts_with("🔴"), "{msg}");
         assert!((pct - 100.0).abs() < 1e-9);
@@ -324,26 +401,30 @@ mod tests {
     #[test]
     fn test_month_math_mid_month() {
         let d = NaiveDate::from_ymd_opt(2026, 7, 18).unwrap();
-        let m = month_math(d, 20.0);
+        let m = month_math(d, 20.0, Some(18.0));
         assert_eq!(m.days_in_month, 31);
         assert_eq!(m.days_remaining, 13);
         // (20 / 18) * 31
-        assert!((m.forecast_usd - (20.0 / 18.0) * 31.0).abs() < 1e-9);
+        let forecast = m.forecast_usd.unwrap();
+        assert!((forecast - (20.0 / 18.0) * 31.0).abs() < 1e-9);
+        // No day count, or a zero one: no forecast, never a division by zero.
+        assert_eq!(month_math(d, 20.0, None).forecast_usd, None);
+        assert_eq!(month_math(d, 20.0, Some(0.0)).forecast_usd, None);
     }
 
     #[test]
     fn test_month_math_february_and_leap() {
         let feb = NaiveDate::from_ymd_opt(2026, 2, 10).unwrap();
-        assert_eq!(month_math(feb, 1.0).days_in_month, 28);
+        assert_eq!(month_math(feb, 1.0, Some(10.0)).days_in_month, 28);
         let leap = NaiveDate::from_ymd_opt(2028, 2, 10).unwrap();
-        assert_eq!(month_math(leap, 1.0).days_in_month, 29);
+        assert_eq!(month_math(leap, 1.0, Some(10.0)).days_in_month, 29);
     }
 
     #[test]
     fn test_month_math_december_legacy_special_case() {
         // legacy: `... if today_utc.month < 12 else 31`.
         let dec = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
-        let m = month_math(dec, 5.0);
+        let m = month_math(dec, 5.0, Some(5.0));
         assert_eq!(m.days_in_month, 31);
         assert_eq!(m.days_remaining, 26);
     }
@@ -351,7 +432,7 @@ mod tests {
     #[test]
     fn test_render_digest_full_message_shape() {
         let today = NaiveDate::from_ymd_opt(2026, 7, 18).unwrap();
-        let (msg, pct) = render_digest(today, 10.0);
+        let (msg, pct) = render_digest(today, 10.0, Some(18.0));
         let ceiling = july_ceiling();
         assert!((pct - (10.0 / ceiling) * 100.0).abs() < 1e-9);
         assert!(msg.starts_with("🟢 *AWS Cost — tickvault*"));
@@ -372,7 +453,7 @@ mod tests {
     #[test]
     fn test_digest_converts_tax_inclusive_actual_and_forecast_once() {
         let today = NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
-        let (msg, pct) = render_digest(today, 41.537);
+        let (msg, pct) = render_digest(today, 41.537, Some(25.0));
         assert!(msg.contains("_This month_:  ₹3829   ($41.54)"), "{msg}");
         assert!(msg.contains("_Forecast EOM_: ₹4748   ($51.51)"), "{msg}");
         assert!(msg.contains("₹92.19/USD"), "{msg}");
@@ -384,7 +465,7 @@ mod tests {
         // 2026-10-22 (plan item 63): DescribeBudget gives one total; the
         // lines that needed Cost Explorer are gone, never rendered as ₹0.
         let today = NaiveDate::from_ymd_opt(2026, 7, 18).unwrap();
-        let (msg, _) = render_digest(today, 10.0);
+        let (msg, _) = render_digest(today, 10.0, Some(18.0));
         assert!(!msg.contains("Yesterday"), "{msg}");
         assert!(!msg.contains("Where it goes"), "{msg}");
     }
@@ -392,20 +473,20 @@ mod tests {
     #[test]
     fn test_render_digest_first_utc_day_carries_the_caveat() {
         let day1 = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
-        let (msg, _) = render_digest(day1, 160.0);
+        let (msg, _) = render_digest(day1, 160.0, Some(1.0));
         assert!(msg.contains(FIRST_DAY_CAVEAT), "{msg}");
         let day2 = NaiveDate::from_ymd_opt(2026, 11, 2).unwrap();
-        let (msg, _) = render_digest(day2, 3.0);
+        let (msg, _) = render_digest(day2, 3.0, Some(2.0));
         assert!(msg.contains(FIRST_DAY_CAVEAT), "{msg}");
         let day3 = NaiveDate::from_ymd_opt(2026, 11, 3).unwrap();
-        let (msg, _) = render_digest(day3, 3.0);
+        let (msg, _) = render_digest(day3, 3.0, Some(3.0));
         assert!(!msg.contains(FIRST_DAY_CAVEAT), "{msg}");
     }
 
     #[test]
     fn test_render_digest_empty_month() {
         let today = NaiveDate::from_ymd_opt(2026, 7, 2).unwrap();
-        let (msg, pct) = render_digest(today, 0.0);
+        let (msg, pct) = render_digest(today, 0.0, Some(2.0));
         assert_eq!(pct, 0.0);
         assert!(msg.contains(&format!("_Of ${:.0} stop-budget_: 0%", july_ceiling())));
     }
@@ -415,7 +496,7 @@ mod tests {
         let today = NaiveDate::from_ymd_opt(2026, 7, 18).unwrap();
         // Derived from the const so a future ceiling change can never
         // silently turn this into an under-budget case.
-        let (msg, pct) = render_digest(today, july_ceiling() * 1.2);
+        let (msg, pct) = render_digest(today, july_ceiling() * 1.2, Some(18.0));
         assert!(pct > 100.0);
         assert!(msg.starts_with("🔴"));
     }
@@ -485,5 +566,101 @@ mod tests {
         );
         assert!((pct_cur - 10.0).abs() < 1e-9);
         assert!(!msg_cur.contains(PRIOR_MONTH_LAG_NOTE), "{msg_cur}");
+    }
+
+    /// An exact epoch stamp as the API sends it.
+    fn stamp(y: i32, mo: u32, d: u32, h: u32) -> f64 {
+        use chrono::TimeZone;
+        // APPROVED: exact test epoch timestamp in f64.
+        #[allow(clippy::cast_precision_loss)]
+        let secs = Utc
+            .with_ymd_and_hms(y, mo, d, h, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp() as f64;
+        secs
+    }
+
+    fn at(y: i32, mo: u32, d: u32, h: u32) -> DateTime<Utc> {
+        use chrono::TimeZone;
+        Utc.with_ymd_and_hms(y, mo, d, h, 0, 0).single().unwrap()
+    }
+
+    #[test]
+    fn test_regression_forecast_divides_by_the_age_of_the_figure_not_todays_date() {
+        // $50.60 as of 23 Dec 00:00 UTC (22 days of spend), read on 25 Dec.
+        // The old code divided by 25 and forecast $62.74, under the $66 line.
+        let reading = crate::budget_spend::SpendReading {
+            actual_usd: 50.6,
+            last_updated_unix_secs: Some(stamp(2026, 12, 23, 0)),
+        };
+        let (msg, _) = render_digest_for_reading(at(2026, 12, 25, 12), reading);
+        assert!(msg.contains("($71.30)"), "{msg}");
+        assert!(!msg.contains("($62.74)"), "{msg}");
+        // $2.30 a day reaches $66 after 28.7 days: 29 December.
+        assert!(
+            msg.contains("_Stop line_:   $66 est. crossed on 29 Dec, before month end"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn test_forecast_days_elapsed_known_unknown_and_month_start() {
+        let now = at(2026, 12, 25, 12);
+        assert_eq!(
+            forecast_days_elapsed(Some(stamp(2026, 12, 23, 12)), now),
+            Some(22.5)
+        );
+        // Unknown or future-dated: today's date is the only count left.
+        assert_eq!(forecast_days_elapsed(None, now), Some(25.0));
+        assert_eq!(forecast_days_elapsed(Some(f64::NAN), now), Some(25.0));
+        assert_eq!(
+            forecast_days_elapsed(Some(stamp(2026, 12, 26, 0)), now),
+            Some(25.0)
+        );
+        // No refresh time on the 1st or 2nd: it may be last month's total.
+        assert_eq!(forecast_days_elapsed(None, at(2026, 12, 2, 23)), None);
+        assert_eq!(forecast_days_elapsed(None, at(2026, 12, 3, 0)), Some(3.0));
+        // Refreshed in the first 48 hours: no rate, so the forecast is pending.
+        let early = Some(stamp(2026, 12, 2, 6));
+        assert_eq!(forecast_days_elapsed(early, now), None);
+        let (msg, _) = render_digest_for_reading(
+            at(2026, 12, 3, 12),
+            crate::budget_spend::SpendReading {
+                actual_usd: 60.0,
+                last_updated_unix_secs: early,
+            },
+        );
+        assert!(msg.contains("_Forecast EOM_: pending"), "{msg}");
+        assert!(!msg.contains("_Stop line_"), "{msg}");
+    }
+
+    #[test]
+    fn test_stop_line_crossing_date_only_before_month_end() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
+        let on = |day| NaiveDate::from_ymd_opt(2026, 12, day);
+        // $1 a day: $30.50 is crossed during the 31st, $31 only as January starts.
+        let date = |line| stop_line_crossing_date(today, 20.0, Some(20.0), line);
+        assert_eq!(date(30.5), on(31));
+        assert_eq!(date(31.0), None);
+        // An old figure can put the crossing in the past.
+        assert_eq!(date(21.0), on(22));
+        // Already reported at or over the line: the percentage line says it.
+        assert_eq!(date(20.0), None);
+        assert_eq!(date(19.0), None);
+        assert_eq!(stop_line_crossing_date(today, 0.0, Some(20.0), 66.0), None);
+        assert_eq!(stop_line_crossing_date(today, 20.0, None, 66.0), None);
+        assert_eq!(stop_line_crossing_date(today, 20.0, Some(0.0), 66.0), None);
+    }
+
+    #[test]
+    fn test_digest_stop_line_wording_past_future_and_absent() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
+        // $3 a day from a figure 20 days in: $66 after 22 days, 23 December.
+        let (msg, _) = render_digest(today, 60.0, Some(20.0));
+        assert!(msg.contains("est. already crossed (about 23 Dec)"), "{msg}");
+        // $2 a day ends December at $62, under the line: no such line.
+        let (msg, _) = render_digest(today, 50.0, Some(25.0));
+        assert!(!msg.contains("_Stop line_"), "{msg}");
     }
 }

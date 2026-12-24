@@ -3,7 +3,9 @@
 # Builds the release binary on GitHub Actions, ships it to the EC2
 # instance via SSM Session Manager (no SSH key in the workflow),
 # runs the smoke test, then swaps the systemd unit and monitors the
-# first 60 seconds for crashes. Rolls back on failure.
+# first 60 seconds for crashes. Rolls back on failure: the box itself puts the
+# last build proven healthy back, with its config and systemd units
+# (crates/app/src/bin/smoke_test/deploy_restore.rs).
 #
 # Triggers (PR #772 added the push-to-main trigger):
 #   - Push to main with Rust/binary-relevant paths (auto-fire after merge)
@@ -14,8 +16,12 @@
 # Safety nets that prevent the auto-trigger from causing harm:
 #   1. preflight job — skips entire workflow if AWS_ROLE_ARN / AWS_ACCESS_KEY_ID
 #      bootstrap secrets are absent (charter §C "100% no false-OK PR checks").
-#   2. guard_market_hours job — blocks deploy during 09:00-15:45 IST Mon-Fri
-#      unless workflow_dispatch with confirm_market_hours=yes. Since
+#   2. guard_market_hours job — blocks deploy during 08:40-15:52 IST Mon-Fri
+#      unless workflow_dispatch with confirm_market_hours=yes. (2026-12-24: the
+#      band opened at 09:00; a swap takes minutes, so one that started at 08:59
+#      restarted the app after 09:00. A run that reaches the guard between
+#      15:30 and 15:52 IST now WAITS for 15:52 instead of being refused, so
+#      the build is already done when the band ends.) Since
 #      2026-07-17 an in-window MAIN-BRANCH push run defers GREEN
 #      (deploy_allowed=false, no-op; the 15:46 IST after-close cron delivers
 #      it) instead of dying red; an in-window dispatch without the override
@@ -23,7 +29,9 @@
 #      delivers main HEAD only, so a green tag deferral would silently
 #      never deploy).
 #   3. concurrency.group serializes deploys; never two at once.
-#   4. Existing rollback path triggers on failed smoke test.
+#   4. From the pre-deploy snapshot until the app is ready, any on-box failure
+#      runs the restore tool (EXIT trap). A crash in the check after that runs
+#      it once more. A build that dies later is not rolled back by itself.
 #
 # Secrets required (GitHub repo > Settings > Secrets and variables > Actions):
 #   AWS_ROLE_ARN                — OIDC role assumed by the workflow (optional if
@@ -232,7 +240,22 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # 2026-12-24: the three binaries of one commit are built once. A push run
+      # that defers or finds the server stopped still leaves them here, so the
+      # next run for the same commit (after-close, watchdog, manual) skips the
+      # ~10 min build and only installs. The key is the exact commit, the same
+      # value the build embeds, so a hit can never be another commit's code.
+      # The entry is written by the action's own post step, only when this job
+      # succeeded; GitHub never shows main an entry a pull request wrote.
+      - name: Reuse this commit's binaries if an earlier run built them
+        id: built
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: dist
+          key: deploy-binaries-arm64-musl-${{ github.sha }}
+
       - name: Install Rust toolchain (host = aarch64-unknown-linux-musl, static binary)
+        if: steps.built.outputs.cache-hit != 'true'
         # MUSL static target eliminates GLIBC version dependency entirely.
         # Background: AL2023 ships GLIBC 2.34; ubuntu-24.04-arm runners have 2.39.
         # A glibc-dynamic binary built on the runner refuses to load on the box
@@ -244,6 +267,7 @@ jobs:
           targets: aarch64-unknown-linux-musl
 
       - name: Install ARM64 musl build deps (cmake for aws-lc-rs + musl-tools)
+        if: steps.built.outputs.cache-hit != 'true'
         # 2026-07-15: SUSTAINED ports.ubuntu.com outage killed deploy runs
         # 29430374817 / 29431100541 / 29432110918 (IPv6 net-unreachable +
         # IPv4 connect timeouts on 91.189.91.102/.103/.104). Hardening:
@@ -301,6 +325,7 @@ jobs:
           exit 1
 
       - name: Cache cargo registry + target
+        if: steps.built.outputs.cache-hit != 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
@@ -310,6 +335,7 @@ jobs:
           key: ${{ runner.os }}-arm64-musl-cargo-release-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Build tickvault release binary (ARM64 musl static)
+        if: steps.built.outputs.cache-hit != 'true'
         env:
           # musl needs the right C compiler/linker for aws-lc-rs's cmake build
           CC_aarch64_unknown_linux_musl: musl-gcc
@@ -324,6 +350,7 @@ jobs:
         run: cargo build --release --target aarch64-unknown-linux-musl --bin tickvault --bin tv-movers -p tickvault-app
 
       - name: Build smoke_test binary (ARM64 musl static)
+        if: steps.built.outputs.cache-hit != 'true'
         # Separate binary at crates/app/src/bin/smoke_test.rs — exits 0/1
         # without burning Dhan rate limit. Run by deploy as a pre-swap gate.
         env:
@@ -335,6 +362,7 @@ jobs:
         run: cargo build --release --target aarch64-unknown-linux-musl --bin smoke_test -p tickvault-app
 
       - name: Verify binaries exist + tickvault under 30MB + statically linked
+        if: steps.built.outputs.cache-hit != 'true'
         run: |
           BIN_DIR=target/aarch64-unknown-linux-musl/release
           file "$BIN_DIR/tickvault"
@@ -362,12 +390,10 @@ jobs:
           # crates/common/tests/aws_infra_wiring.rs::
           # test_deploy_aws_binary_size_cap_is_30mb.
           # Note: musl static linking adds ~2-3MB vs glibc-dynamic; cap unchanged.
-          if [ "$SIZE_BYTES" -gt 31457280 ]; then
-            echo "FAIL: binary exceeds 30MB cap"
-            exit 1
-          fi
+          if [ "$SIZE_BYTES" -gt 31457280 ]; then echo "FAIL: binary exceeds 30MB cap"; exit 1; fi
 
       - name: Stage app, smoke test and read-only operator helper
+        if: steps.built.outputs.cache-hit != 'true'
         run: |
           mkdir -p dist
           BIN_DIR=target/aarch64-unknown-linux-musl/release
@@ -422,7 +448,7 @@ jobs:
   guard_market_hours:
     name: Market-hours guard
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 40 # up to 22 min of waiting for 15:52 IST
     needs: [preflight, build]
     if: needs.preflight.outputs.bootstrap_ready == 'true'
     outputs:
@@ -448,20 +474,23 @@ jobs:
           # No-deploy band 09:00-15:45 IST = 03:30-10:15 UTC (operator lock
           # 2026-06-03: "only between 9 am till 3.45 pm it should not happen").
           # Monday-Friday only (NSE trading days, ignoring holidays for now).
+          # 2026-12-24: 15:30-15:52 IST (1000-1022 UTC) waits for the band to end.
+          while [ "${CONFIRM_MARKET_HOURS:-no}" != yes ] && [[ "$(date -u +%u%H%M)" =~ ^[1-5]10([01][0-9]|2[01])$ ]]; do sleep 20; done
           read -r UTC_HOUR UTC_MINUTE UTC_DOW <<< "$(date -u '+%H %M %u')"; MUHURAT=no; grep -A1 -xF '[[trading.muhurat_trading_dates]]' config/base.toml | grep -qxF "date = \"$(TZ=Asia/Kolkata date +%F)\"" && MUHURAT=yes  # 1=Mon, 7=Sun; MUHURAT = a calendar Muhurat date (IST), a whole no-deploy day
           UTC_TIME_NUM=$((10#$UTC_HOUR * 100 + 10#$UTC_MINUTE))
 
           echo "UTC time: $UTC_HOUR:$UTC_MINUTE (day $UTC_DOW), numeric $UTC_TIME_NUM"
 
-          # No-deploy window in UTC: 0330 (09:00 IST) to 1022 (15:52 IST, Wave-19A SEBI CAS 2.0)
-          if [ "$MUHURAT" = "yes" ] || { [ "$UTC_DOW" -le 5 ] && [ "$UTC_TIME_NUM" -ge 330 ] && [ "$UTC_TIME_NUM" -lt 1022 ]; }; then
+          # No-deploy window in UTC: 0310 (08:40 IST; was 0330 = 09:00 IST until
+          # 2026-12-24) to 1022 (15:52 IST, Wave-19A SEBI CAS 2.0)
+          if [ "$MUHURAT" = "yes" ] || { [ "$UTC_DOW" -le 5 ] && [ "$UTC_TIME_NUM" -ge 310 ] && [ "$UTC_TIME_NUM" -lt 1022 ]; }; then
             if [ "${CONFIRM_MARKET_HOURS:-no}" = "yes" ]; then
               echo "WARNING: deploying during market hours with explicit override"
             elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
               # An explicit human/dispatcher action asked for an in-window
               # deploy WITHOUT the override — keep the loud red signal so the
               # asker learns immediately that nothing was deployed.
-              echo "BLOCK: deploying during 09:00-15:52 IST on a weekday, or on a calendar Muhurat date (MUHURAT=$MUHURAT), is forbidden without override."
+              echo "BLOCK: deploying during 08:40-15:52 IST on a weekday, or on a calendar Muhurat date (MUHURAT=$MUHURAT), is forbidden without override."
               echo "Re-run with confirm_market_hours=yes if this is an emergency fix."
               exit 1
             elif [ "${{ github.event_name }}" = "push" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; then
@@ -489,7 +518,7 @@ jobs:
               # TAG pushes still block red below (the after-close cron
               # delivers main HEAD only).
               echo "deploy_allowed=false" >> "$GITHUB_OUTPUT"
-              echo "::notice::Deploy of ${{ github.sha }} deferred: inside the 09:00-15:52 IST weekday market window, or on a calendar Muhurat date (MUHURAT=$MUHURAT); the next weekday after-close redeploy cron (deploy-aws-after-close.yml: 15:53 IST, or the next weekday morning after a Muhurat date) will deliver it. Immediate delivery remains available via workflow_dispatch with confirm_market_hours=yes."
+              echo "::notice::Deploy of ${{ github.sha }} deferred: inside the 08:40-15:52 IST weekday no-install window, or on a calendar Muhurat date (MUHURAT=$MUHURAT); the next weekday after-close redeploy cron (deploy-aws-after-close.yml: 15:53 IST, or the next weekday morning after a Muhurat date) will deliver it. Immediate delivery remains available via workflow_dispatch with confirm_market_hours=yes."
               exit 0
             else
               # HOSTILE-REVIEW FIX 2026-07-17: the green defer above is
@@ -498,19 +527,21 @@ jobs:
               # in-window TAG push (v*.*.*, possibly on a non-HEAD commit)
               # would be a SILENT never-deploy. Tags and any other in-window
               # non-override shape keep the original loud red block.
-              echo "BLOCK: deploying during 09:00-15:52 IST on a weekday, or on a calendar Muhurat date (MUHURAT=$MUHURAT), is forbidden without override."
+              echo "BLOCK: deploying during 08:40-15:52 IST on a weekday, or on a calendar Muhurat date (MUHURAT=$MUHURAT), is forbidden without override."
               echo "This event (${{ github.event_name }} on $GITHUB_REF) cannot be green-deferred: the after-close cron redeploys main HEAD only."
               exit 1
             fi
           else
-            echo "OK: outside the 09:00-15:52 IST no-deploy band, deploy can proceed"
+            echo "OK: outside the 08:40-15:52 IST no-deploy band, deploy can proceed"
           fi
           echo "deploy_allowed=true" >> "$GITHUB_OUTPUT"
 
   deploy:
     name: Deploy to EC2
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # 60: instance start (up to 8 min) + the on-box script with its restore
+    # (up to 44 min, see "Wait for SSM command completion").
+    timeout-minutes: 60
     needs: [preflight, build, guard_market_hours]
     # deploy_allowed gate (2026-07-17): on an in-window MAIN-BRANCH push run
     # the guard now exits GREEN with deploy_allowed=false (deferred no-op)
@@ -742,6 +773,10 @@ jobs:
             if [ "$DOW" -le 5 ] && [ "$HHMM" -ge 830 ] && [ "$HHMM" -lt 1630 ]; then UP_WINDOW=yes; fi
             if [ "$UP_WINDOW" = yes ]; then return 0; fi
             echo "DEPLOY_SKIP_REASON=intentional_stopped" >> "$GITHUB_ENV"
+            # 2026-12-24: an automatic retry exists only to install a commit. It was
+            # green here, so a day on which nothing was installed looked delivered.
+            # Red now; DEPLOY_SKIP_REASON above still keeps Telegram silent.
+            if [ "$DEPLOY_ORIGIN" = automatic_retry ]; then echo "::error::NOT INSTALLED: the server is stopped at $HHMM IST, so this commit waits for the next trading day's run."; exit 1; fi
             echo "::notice::Keeping the EC2 instance stopped at $HHMM IST ($DEPLOY_ORIGIN)."
             exit 0
           }
@@ -903,6 +938,9 @@ jobs:
         # intentional defer, not a failure) while keeping the run non-success
         # so the cron re-fires. The manual override path stays open via
         # workflow_dispatch confirm_market_hours=yes (same as the start guard).
+        # 2026-12-24: the band starts at 08:40 IST here (was 09:00). The swap
+        # takes about 2 min and has slow paths of several minutes, so a check
+        # that passed at 08:59 restarted the app inside the 09:00 band.
         env:
           CONFIRM_MARKET_HOURS: ${{ github.event.inputs.confirm_market_hours }}
         run: |
@@ -913,12 +951,12 @@ jobs:
           fi
           DOW=$(TZ='Asia/Kolkata' date +%u); MUHURAT=no; grep -A1 -xF '[[trading.muhurat_trading_dates]]' config/base.toml | grep -qxF "date = \"$(TZ=Asia/Kolkata date +%F)\"" && MUHURAT=yes
           HHMM=$(TZ='Asia/Kolkata' date +%H%M); HHMM=$((10#$HHMM))
-          if [ "$MUHURAT" = "yes" ] || { [ "$DOW" -le 5 ] && [ "$HHMM" -ge 900 ] && [ "$HHMM" -lt 1552 ]; }; then
+          if [ "$MUHURAT" = "yes" ] || { [ "$DOW" -le 5 ] && [ "$HHMM" -ge 840 ] && [ "$HHMM" -lt 1552 ]; }; then
             echo "DEPLOY_SKIP_REASON=market_hours_swap_abort" >> "$GITHUB_ENV"
-            echo "::warning::Market is OPEN ($HHMM IST, MUHURAT=$MUHURAT) at swap time — the build crossed into the 09:00-15:52 IST weekday no-deploy band or a calendar Muhurat date. ABORTING the binary swap to avoid a mid-session restart. The next weekday after-close cron (15:53 IST) will redeploy this commit. (Override: re-run with confirm_market_hours=yes.)"
+            echo "::warning::Too late to install ($HHMM IST, MUHURAT=$MUHURAT) — the build crossed into the 08:40-15:52 IST weekday no-deploy band or a calendar Muhurat date. ABORTING the binary swap to avoid a mid-session restart. The next weekday after-close cron (15:53 IST) will redeploy this commit. (Override: re-run with confirm_market_hours=yes.)"
             exit 1
           fi
-          echo "outside market hours ($HHMM IST, dow=$DOW) — safe to swap"
+          echo "outside the no-deploy band ($HHMM IST, dow=$DOW) — safe to swap"
 
       # ---------------------------------------------------------------------------
       # BOX-SIDE COMMENTARY (relocated 2026-08-18, verbatim).
@@ -976,7 +1014,16 @@ jobs:
       # only) — the legacy sidecar ship + venv-reset steps were removed with
       # scripts/groww-sidecar/. Clean any leftover on-box sidecar artifacts so
       # nothing stale can be launched (idempotent no-ops once clean).
-      # Back up the current binary so we can roll back
+      # RESTORE ON FAILURE (2026-12-24): the snapshot element also arms an EXIT
+      # trap that runs a copy of the restore tool kept outside bin/. Until then
+      # a build that never became ready skipped the only rollback (it sat in a
+      # later workflow step), was left installed and enabled, and the next
+      # deploy copied it over bin/tickvault.backup, the only good copy. The
+      # trap is cleared once the app is ready. Which build counts as good is
+      # decided by the tool at the START of a deploy (app active 15 minutes on
+      # exactly the installed files), never by this script. The tool exits 87
+      # (a good build is running) or 88 (still starting); `exec` makes that the
+      # exit code of the whole SSM command.
       # Download the new binaries from S3
       # Run smoke test using the NEW standalone binary (must exit 0 in < 30s)
       # Atomic swap of both binaries after smoke passes
@@ -1155,7 +1202,7 @@ jobs:
               "timeout 300 aws s3 cp \"$TVS3/smoke_test\" smoke_test",
               "timeout 300 aws s3 cp \"$TVS3/tv-movers\" tv-movers",
               "chmod 755 tickvault smoke_test tv-movers",
-              "(cd ../..; timeout -k 5 120 bin/.next/smoke_test --preserve-deploy)",
+              "(cd ../..; timeout -k 5 120 bin/.next/smoke_test --preserve-deploy); trap \"exec /var/lib/tickvault-deploy-backups/restore --restore-deploy\" EXIT",
               "chown root:root /opt/tickvault{,/bin,/bin/.next} && chmod 755 /opt/tickvault{,/bin,/bin/.next} && chown -R ec2-user:ec2-user /opt/tickvault/{config,data,logs,repo}",
               "if [ ! -d /opt/tickvault/repo/.git ]; then sudo -u ec2-user git clone --depth 1 https://github.com/SJParthi/tickvault.git /opt/tickvault/repo; fi",
               "cd /opt/tickvault",
@@ -1170,7 +1217,6 @@ jobs:
               "rm -rf scripts/groww-sidecar && echo GROWW-SIDECAR-RETIRED: on-box sidecar source removed",
               "rm -rf /opt/tickvault/data/groww/venv && echo GROWW-VENV-RETIRED: stale sidecar venv removed",
               "timeout 40 bin/.next/smoke_test --duration 30",
-              "if [ -f bin/tickvault ]; then cp bin/tickvault bin/tickvault.backup; fi",
               "(cd bin/.next; chown root:root tickvault smoke_test tv-movers; mv tickvault smoke_test tv-movers ..)",
               "install -m 0755 -o root -g root bin/tickvault bin/tickvault-host",
               "cp -f repo/deploy/systemd/tickvault-holiday-gate.service /etc/systemd/system/tickvault-holiday-gate.service",
@@ -1196,9 +1242,9 @@ jobs:
               "cat /opt/tickvault/net-tuning.status 2>/dev/null || echo \"host-tuning: no net-tuning.status yet\"",
               "if systemctl is-active --quiet tickvault; then date +%s > /opt/tickvault/data/planned-restart.marker && chown ec2-user:ec2-user /opt/tickvault/data/planned-restart.marker && echo PLANNED-RESTART-MARKER-WRITTEN || echo WARN: planned-restart marker not written - this restart will page as an unexpected stop; else echo planned-restart-marker: app not running, no stop to announce; fi; systemctl reset-failed tickvault || true",
               "systemctl restart tickvault --no-block || (echo == restart failed == && systemctl status tickvault.service --no-pager -l || true; echo == journal -xeu == && journalctl -xeu tickvault.service -n 100 --no-pager || true; exit 1)",
-              "READY_OK=no; for i in $(seq 1 150); do if systemctl is-active --quiet tickvault; then READY_OK=yes; break; fi; sleep 5; done",
-              "if [ \"$READY_OK\" != yes ]; then echo ===== tickvault not active within 750s - app likely never sent READY=1 - start job continues in background ===== && systemctl status tickvault.service --no-pager -l || true; echo ===== app stdout/stderr ONLY last 200 ===== && journalctl -u tickvault.service -n 200 --no-pager --output=cat || true; echo ===== journalctl -xeu last 100 ===== && journalctl -xeu tickvault.service -n 100 --no-pager || true; exit 1; fi",
-              "echo TICKVAULT-UP",
+              "READY_OK=no; for i in $(seq 1 150); do if systemctl is-active --quiet tickvault; then READY_OK=yes; break; fi; systemctl is-failed -q tickvault && sleep 5 && systemctl is-failed -q tickvault && break; sleep 5; done",
+              "if [ \"$READY_OK\" != yes ]; then echo ===== tickvault not active: failed or no READY=1 within 750s ===== && systemctl status tickvault.service --no-pager -l || true; echo ===== app stdout/stderr ONLY last 200 ===== && journalctl -u tickvault.service -n 200 --no-pager --output=cat || true; echo ===== journalctl -xeu last 100 ===== && journalctl -xeu tickvault.service -n 100 --no-pager || true; exit 1; fi",
+              "trap - EXIT; echo TICKVAULT-UP",
               "command -v amazon-cloudwatch-agent-ctl >/dev/null 2>&1 || sudo timeout 180 dnf install -y amazon-cloudwatch-agent || sudo timeout 180 yum install -y amazon-cloudwatch-agent || (curl -fsSL --max-time 120 https://amazoncloudwatch-agent-ap-south-1.s3.ap-south-1.amazonaws.com/amazon_linux/arm64/latest/amazon-cloudwatch-agent.rpm -o /tmp/cwa.rpm && sudo rpm -i /tmp/cwa.rpm) || true",
               "sudo mkdir -p /opt/aws/amazon-cloudwatch-agent/etc",
               "if [ -f repo/deploy/aws/cloudwatch-agent.json ]; then sudo cp -f repo/deploy/aws/cloudwatch-agent.json /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json; fi",
@@ -1233,13 +1279,17 @@ jobs:
         # Status=InProgress (with EMPTY stdout/stderr, because SSM only fills
         # those at a terminal state) and hard-failed a deploy that was actually
         # still progressing (deploy run 26732460896, 2026-06-01). We poll
-        # manually with a ~25-minute budget for a genuine TERMINAL state instead.
+        # manually with a ~44-minute budget for a genuine TERMINAL state instead.
         continue-on-error: true
         run: |
           set -uo pipefail
           REGION="${{ vars.AWS_REGION || 'ap-south-1' }}"
           CMD_ID="${{ steps.ssm.outputs.command_id }}"
           IID="${IID:?instance id was not resolved — the Resolve-the-LIVE-instance-id-by-tag step must run first}"
+          # 420 polls ≈ 44 min REAL since 2026-12-24 (was 240): a failed deploy
+          # now also restores the last good build on the box (up to 10 min after
+          # the 750s readiness wait), and giving up in the middle would let the
+          # auto-stop below stop that restored app while it boots.
           # 240 polls × 5s = 1200s nominal. Bumped 120 → 240 (2026-07-13):
           # the observed cadence is ~6.3s/poll (5s sleep + ~1.3s API
           # round-trip — runs 29269805430 / 29273283894 burned 120 polls in
@@ -1258,11 +1308,11 @@ jobs:
           # the per-stage bounds, not this budget, are the primary defense.
           # SSM send-command default execution timeout is 3600s, so the
           # command itself is never killed under us.
-          for i in $(seq 1 240); do
+          for i in $(seq 1 420); do
             STATUS=$(aws ssm get-command-invocation \
               --region "$REGION" --command-id "$CMD_ID" --instance-id "$IID" \
               --query 'Status' --output text 2>/dev/null || echo "Pending")
-            echo "poll $i/240: status=$STATUS"
+            echo "poll $i/420: status=$STATUS"
             case "$STATUS" in
               Success|Failed|Cancelled|TimedOut)
                 echo "reached terminal state: $STATUS"
@@ -1271,7 +1321,7 @@ jobs:
             esac
             sleep 5
           done
-          echo "::warning::SSM command still non-terminal after ~25 min — the Fetch step below will report the real status."
+          echo "::warning::SSM command still non-terminal after ~44 min — the Fetch step below will report the real status."
 
       - name: Fetch SSM command output + fail loudly on box-side error
         # if: always() — print the box-side STDOUT/STDERR no matter what, so a
@@ -1283,12 +1333,13 @@ jobs:
         # ParamValidation noise — see the "Ensure instance running" step).
         if: always() && env.DEPLOY_SKIP_REASON == ''
         run: |
-          STATUS=$(aws ssm get-command-invocation \
-            --region ${{ vars.AWS_REGION || 'ap-south-1' }} \
-            --command-id ${{ steps.ssm.outputs.command_id }} \
-            --instance-id "$IID" \
-            --query 'Status' --output text)
-          echo "===== SSM command status: ${STATUS} ====="
+          # The exit code carries the restore result: SSM keeps only the first
+          # 24,000 characters of output, and the journal dumps come first.
+          read -r STATUS CODE <<< "$(aws ssm get-command-invocation \
+            --region ${{ vars.AWS_REGION || 'ap-south-1' }} --command-id ${{ steps.ssm.outputs.command_id }} \
+            --instance-id "$IID" --query '[Status,ResponseCode]' --output text)"
+          case "$CODE" in 87) echo "ROLLBACK_RESULT=running" >> "$GITHUB_ENV" ;; 88) echo "ROLLBACK_RESULT=still starting" >> "$GITHUB_ENV" ;; esac
+          echo "===== SSM command status: ${STATUS} (exit ${CODE}; 87 = the earlier build is running, 88 = it is still starting) ====="
           echo "----- STDOUT (on-box) -----"
           aws ssm get-command-invocation \
             --region ${{ vars.AWS_REGION || 'ap-south-1' }} \
@@ -1302,7 +1353,7 @@ jobs:
             --instance-id "$IID" \
             --query 'StandardErrorContent' --output text || true
           if [ "${STATUS}" != "Success" ]; then
-            echo "::error::SSM command on the box failed with status=${STATUS} — see STDOUT/STDERR above for the on-box reason."
+            echo "::error::SSM command on the box failed with status=${STATUS} exit=${CODE} — see STDOUT/STDERR above for the on-box reason."
             exit 1
           fi
 
@@ -1468,37 +1519,19 @@ jobs:
               echo "EOF_DIAG"
             } >> "$GITHUB_ENV"
             echo "ROLLBACK: tickvault is not active after deploy — rolling back"
-            # `reset-failed` BEFORE the restart, and it is the whole reason a
-            # rollback can leave the box dead. The unit sets StartLimitBurst=5
-            # / RestartSec=3 (was 8/600s until 2026-09-03), so a binary that
-            # exits immediately trips the start limit within ~15s and systemd
-            # then REFUSES every further start with "Start request repeated too
-            # quickly" until the 3600s StartLimitIntervalSec window expires --
-            # an hour, not ten minutes, which makes the `reset-failed` below
-            # MORE load-bearing than it was, not less. A bare `systemctl restart`
-            # in that state is a no-op: the good binary is back on disk and
-            # nothing runs it.
-            #
-            # Verified live on 2026-08-28, by hand, during the outage this was
-            # written for: `systemctl start` alone did nothing, and only
-            # `reset-failed` followed by `start` brought the app up.
-            #
-            # `cp` not `mv` for the backup: `mv` CONSUMES it, so a second
-            # rollback in the same session finds no backup and silently does
-            # nothing (the `if [ -f ... ]` simply falls through). Keeping the
-            # file means the recovery path is repeatable.
-            #
-            # The result is now READ instead of fired and forgotten, so a
-            # rollback that failed to restore service says so in the log
-            # rather than reporting the same "exit 1" as one that worked.
+            # The tool the deploy left on the box puts back the last build proven
+            # healthy with its config and units, clears the start limit (without
+            # `reset-failed` a crash-looped unit refuses every start for an hour,
+            # verified live 2026-08-28), starts it and reports by exit code. It
+            # is repeatable: the snapshot is never consumed.
             RB_CMD=$(aws ssm send-command \
               --region "$REGION" \
               --instance-ids "$IID" \
               --document-name "AWS-RunShellScript" \
-              --parameters 'commands=["set -euo pipefail","[ -d /opt/tickvault ]||{ echo SKIP_ROLLBACK_NO_DIR;exit 0; }","cd /opt/tickvault","[ -f bin/tickvault.backup ]||{ echo ROLLBACK_NO_BACKUP_BINARY;exit 1; }","cp -f bin/tickvault.backup bin/tickvault","systemctl reset-failed tickvault||true;systemctl start tickvault --no-block","for i in $(seq 30);do systemctl is-active -q tickvault&&{ echo ROLLBACK_ACTIVE;exit 0; };sleep 2;done","echo ROLLBACK_NOT_ACTIVE;systemctl status tickvault --no-pager|head -20;exit 1"]' \
+              --parameters 'commands=["exec /var/lib/tickvault-deploy-backups/restore --restore-deploy"]' \
               --query 'Command.CommandId' --output text 2>/dev/null || echo "")
             if [ -n "$RB_CMD" ]; then
-              for _ in $(seq 1 24); do
+              for _ in $(seq 1 160); do  # about 16 min: stop up to 165 s, start up to 10 min
                 sleep 5
                 RB_STATE=$(aws ssm get-command-invocation --region "$REGION" \
                   --command-id "$RB_CMD" --instance-id "$IID" \
@@ -1507,12 +1540,12 @@ jobs:
               done
               RB_OUT=$(aws ssm get-command-invocation --region "$REGION" \
                 --command-id "$RB_CMD" --instance-id "$IID" \
-                --query 'StandardOutputContent' --output text 2>/dev/null || echo "")
-              if printf '%s' "$RB_OUT" | grep -q ROLLBACK_ACTIVE; then
-                echo "ROLLBACK_SUCCEEDED=yes" >> "$GITHUB_ENV"; echo "::warning::ROLLBACK SUCCEEDED — previous binary is running (auto-stop skipped)."
-              else
-                echo "::error::ROLLBACK DID NOT RESTORE SERVICE (state=${RB_STATE:-unknown}). The box has NO APP. Output: ${RB_OUT}"
-              fi
+                --query '[ResponseCode,StandardErrorContent]' --output text 2>/dev/null || echo "")
+              case "${RB_OUT%%[[:space:]]*}" in
+                87) echo "ROLLBACK_RESULT=running" >> "$GITHUB_ENV"; echo "::warning::ROLLBACK SUCCEEDED — an earlier build is running (auto-stop skipped). ${RB_OUT}" ;;
+                88) echo "ROLLBACK_RESULT=still starting" >> "$GITHUB_ENV"; echo "::warning::ROLLBACK: an earlier build is installed and still starting (auto-stop skipped). ${RB_OUT}" ;;
+                *) echo "::error::ROLLBACK DID NOT RESTORE SERVICE (state=${RB_STATE:-unknown}). The box may have NO APP. Output: ${RB_OUT}" ;;
+              esac
             else
               echo "::error::ROLLBACK could not be dispatched — the box may have NO APP."
             fi
@@ -1645,7 +1678,14 @@ jobs:
         # deliberately — auto-stopping again would fight that session and
         # mask its intent. The verify step failed with a DISTINCT
         # "EXTERNAL-STOP-DETECTED (not a crash)" message instead.
-        if: failure() && env.DEPLOY_SKIP_REASON == '' && env.EXTERNAL_STOP_DETECTED != 'yes' && env.ROLLBACK_SUCCEEDED != 'yes'
+        # Not when an earlier build is back (ROLLBACK_RESULT, 2026-12-24), and
+        # on the box never an ACTIVE app: a deploy that fails before it swaps
+        # anything leaves the previous build running, and stopping that would
+        # also cut the evening write-back the drain hold keeps the box up for.
+        # Nor one that is still starting and has not crashed (NRestarts=0): the
+        # stop is for a restart loop, and an app stopped here stays down until
+        # the next boot, so an early failure could cost the whole session.
+        if: failure() && env.DEPLOY_SKIP_REASON == '' && env.EXTERNAL_STOP_DETECTED != 'yes' && env.ROLLBACK_RESULT == ''
         # When the deploy fails AFTER the binary is in place, systemd's
         # Restart=always keeps relaunching it every few seconds. If each
         # boot reaches the auth step (it does after PR #921/#922), each
@@ -1683,8 +1723,10 @@ jobs:
           # the swap re-gate above; the next deploy or the post-close crons fix
           # a bad binary. Net run-line count unchanged (shell budget): the two
           # check lines are paid by joining four send-command flags below.
+          # 2026-12-24: from 08:00 IST (was 09:00). A morning deploy that failed at
+          # 08:35 stopped the app and nothing started it again before the open.
           DOW=$(TZ='Asia/Kolkata' date +%u); HHMM=$(TZ='Asia/Kolkata' date +%H%M); HHMM=$((10#$HHMM)); MUHURAT=no; grep -A1 -xF '[[trading.muhurat_trading_dates]]' config/base.toml | grep -qxF "date = \"$(TZ=Asia/Kolkata date +%F)\"" && MUHURAT=yes
-          if [ "$MUHURAT" = "yes" ] || { [ "$DOW" -le 5 ] && [ "$HHMM" -ge 900 ] && [ "$HHMM" -le 1552 ]; }; then echo "::warning::Deploy failed inside the 09:00-15:52 IST capture window or on a Muhurat date ($HHMM IST); NOT stopping the app."; exit 0; fi
+          if [ "$MUHURAT" = "yes" ] || { [ "$DOW" -le 5 ] && [ "$HHMM" -ge 800 ] && [ "$HHMM" -le 1552 ]; }; then echo "::warning::Deploy failed between 08:00 and 15:52 IST or on a Muhurat date ($HHMM IST); NOT stopping the app."; exit 0; fi
           # QUOTING FIX (2026-07-02, run #415 rc=127): the on-box echo message
           # previously contained an unquoted `;` — SSM runs each commands[]
           # element as a shell line, so the `;` TERMINATED the echo and the
@@ -1695,7 +1737,7 @@ jobs:
           aws ssm send-command \
             --region ${{ vars.AWS_REGION || 'ap-south-1' }} --instance-ids "$IID" \
             --document-name "AWS-RunShellScript" --comment "tickvault auto-stop on deploy failure sha=${{ github.sha }}" \
-            --parameters 'commands=["systemctl stop tickvault || true","echo AUTO-STOPPED-UNIT-STAYS-ENABLED: stopped to break the Restart=always spam loop for this boot","echo unit kept ENABLED so it auto-starts at the next boot and aws-autopilot self-heals it"]' \
+            --parameters 'commands=["systemctl is-active -q tickvault || [ $(systemctl show -P NRestarts tickvault) = 0 ] || systemctl stop tickvault || true","echo AUTO-STOPPED-UNIT-STAYS-ENABLED: stopped to break the Restart=always spam loop for this boot","echo unit kept ENABLED so it auto-starts at the next boot and aws-autopilot self-heals it"]' \
             --query Command.CommandId --output text || echo "(could not dispatch auto-stop — AWS creds likely not configured at this stage)"
 
       - name: Notify Telegram on failure
@@ -1714,8 +1756,10 @@ jobs:
             # stopped the service during verify. The binary is healthy, no
             # rollback and no auto-stop happened; the operator just re-runs.
             MSG="⚠️ Deploy could not be verified at ${IST_TIME} (version ${SHORT_SHA}) — another session STOPPED the app during the check (this is NOT a crash; the new code is healthy). What you need to do RIGHT NOW: re-run the deploy once the other session finishes. Run: ${{ github.run_id }}"
+          elif [ -n "${ROLLBACK_RESULT:-}" ]; then
+            MSG="⚠️ Deploy FAILED at ${IST_TIME} (version ${SHORT_SHA}). The new code is NOT live. An earlier version is ${ROLLBACK_RESULT}. What you need to do: fix the new code before the next deploy. Run: ${{ github.run_id }}"
           else
-            MSG="🆘 Deploy FAILED at ${IST_TIME} (version ${SHORT_SHA}). The app was auto-stopped to avoid repeated alerts; it stays set to auto-start at the next boot/deploy. Check the run: ${{ github.run_id }}"
+            MSG="🆘 Deploy FAILED at ${IST_TIME} (version ${SHORT_SHA}) and the app may be DOWN: no earlier version was confirmed running. What you need to do RIGHT NOW: open the run and check the app before the next market open. Run: ${{ github.run_id }}"
           fi
           # If the app started then crashed inside the 60s verify window, the
           # Monitor step captured WHY into CRASH_DIAG — forward it so the

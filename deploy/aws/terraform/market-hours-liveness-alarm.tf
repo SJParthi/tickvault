@@ -128,7 +128,8 @@
 #   test_holiday_stop_marker_chain_is_wired (cloudwatch_agent_glob_guard.rs).
 #
 # Cost: 1 alarm (score metric already scraped, so 0 NEW custom metrics) + 1 tiny
-# Lambda at 2 invokes/weekday (~44/mo) — well within the Lambda free tier (₹0).
+# Lambda at 2 invokes/weekday plus one re-arm check every 10 min in session
+# (~840/mo) — well within the Lambda free tier (₹0).
 # Alarm count 23 → 24 (app-alarms.tf output note); overage above the 10 free-tier
 # alarms is unchanged in kind (~$0.10/mo for this one) — inside the budget cap.
 # =============================================================================
@@ -316,6 +317,13 @@ resource "aws_iam_role_policy" "tv_market_hours_liveness_gate" {
         # only ever names the single ALARM_NAME it is given.
         Effect   = "Allow"
         Action   = ["cloudwatch:EnableAlarmActions", "cloudwatch:DisableAlarmActions", "cloudwatch:SetAlarmState"]
+        Resource = "*"
+      },
+      {
+        # 2026-12-24: the re-arm check reads which of its own alarms are still
+        # disarmed, so it never resets one that is armed. Read-only.
+        Effect   = "Allow"
+        Action   = ["cloudwatch:DescribeAlarms"]
         Resource = "*"
       },
       {
@@ -613,7 +621,8 @@ resource "aws_cloudwatch_log_group" "tv_market_hours_liveness_gate" {
 
 # ---------------------------------------------------------------------------
 # Watch the watchman (round-13, 2026-07-06): the gate Lambda's 09:20 IST open
-# invocation is the ONLY path that arms the gated alarms (the ALARM_NAMES
+# invocation was, until the 2026-12-24 re-arm rule below, the ONLY path that
+# arms the gated alarms (the ALARM_NAMES
 # env list above — the surviving 2026-07-06 silent-feed set; count 12 → 8 in
 # PR-C2 2026-07-14: realtime-guarantee-critical/-degraded + ws-pool-all-dead
 # + ws-failed-connections retired with the Dhan lane; → 7 same day via the
@@ -649,7 +658,7 @@ resource "aws_cloudwatch_metric_alarm" "market_hours_gate_lambda_errors" {
   # tick-aggregator deletion + dhan-exchange-lag-p99-high retired with the
   # dead Dhan-lag publisher chain) lives HERE in
   # the comment; the description keeps only the operator-actionable core.
-  alarm_description   = "The market-hours gate Lambda FAILED. Its 09:20 IST open invocation is the ONLY path that arms the gated alarms, and the Lambda's ALARM_NAMES env is the authoritative list - the ONLY place to read the current set. Do not trust any count or list written here or in a runbook: this description carried a hand-copied count until 2026-09-08 and it was wrong by 4x. A failed OPEN leaves every gated alarm disarmed for the session (the 2026-07-06 leg-3 zero-page class); a failed CLOSE leaves them armed overnight (false-page risk). NO green OK page follows this alarm - ok_actions are suppressed, because the Lambda runs twice a day so an auto-OK is an aged-out datapoint, never a fix. Read the gate Lambda log group, then manually re-arm or verify EVERY alarm named in ALARM_NAMES REGARDLESS."
+  alarm_description   = "The market-hours gate Lambda FAILED. Its 09:20 IST open arms the gated alarms, a check every 10 min until 15:20 IST retries any still off, and the Lambda's ALARM_NAMES env is the authoritative list - the ONLY place to read the current set. Do not trust any count or list written here or in a runbook: this description carried a hand-copied count until 2026-09-08 and it was wrong by 4x. A failed OPEN can leave gated alarms disarmed (the 2026-07-06 leg-3 zero-page class); a failed CLOSE leaves them armed overnight (false-page risk). NO green OK page follows this alarm - ok_actions are suppressed, because an auto-OK is an aged-out datapoint, never a fix. Read the gate Lambda log group, then manually re-arm or verify EVERY alarm named in ALARM_NAMES REGARDLESS."
   comparison_operator = "GreaterThanOrEqualToThreshold"
   evaluation_periods  = 1
   metric_name         = "Errors"
@@ -662,8 +671,8 @@ resource "aws_cloudwatch_metric_alarm" "market_hours_gate_lambda_errors" {
     FunctionName = aws_lambda_function.tv_market_hours_liveness_gate.function_name
   }
   alarm_actions = [aws_sns_topic.tv_alerts.arn]
-  # NO ok_actions (round-14): this Lambda runs 2x/day (09:20 open / 15:35
-  # close), so the post-ALARM auto-OK is always AGED-OUT, never a fix — a
+  # NO ok_actions (round-14): this Lambda ran 2x/day (09:20 open / 15:35
+  # close; plus the re-arm checks since 2026-12-24), so the post-ALARM auto-OK is always AGED-OUT, never a fix — a
   # recurring Rule-11 false-recovery green per failure episode. Worse, for
   # THIS watchman the green also invited skipping the manual re-arm of the
   # gated alarms named in ALARM_NAMES (the leg-3 reconnect-storm pager + PR-C3's tick-gap alarm
@@ -735,6 +744,37 @@ resource "aws_cloudwatch_event_target" "tv_market_hours_liveness_close" {
   target_id = "tv-market-hours-liveness-close"
   arn       = aws_lambda_function.tv_market_hours_liveness_gate.arn
   input     = jsonencode({ mode = "close" })
+}
+
+# Late-start re-arm — 2026-12-24. The 09:20 open samples the box ONCE and
+# leaves every gated alarm disarmed when it is down, so a box that came up at
+# 09:25 ran the whole session with its app-death pages off. Every 10 minutes
+# from 09:30 to 15:20 IST (04:00 to 09:50 UTC) the SAME gate Lambda runs the same
+# open checks (budget stop, NSE calendar, holiday marker, instance state) and
+# then arms only the alarms whose actions are still off, once the box has been
+# up 20 minutes (market_hours_gate/rearm.rs). A normal day is one read and no
+# write. A weekday holiday or Muhurat date is refused by the calendar check. No
+# new alarm, no new page.
+resource "aws_cloudwatch_event_rule" "tv_market_hours_liveness_rearm" {
+  name                = "tv-${var.environment}-market-hours-liveness-rearm"
+  description         = "Arm market-hours liveness alarms still off after a late box start, every 10 min 09:30-15:20 IST (Mon-Fri)"
+  schedule_expression = "cron(0/10 4-9 ? * MON-FRI *)"
+  state               = "ENABLED"
+}
+
+resource "aws_cloudwatch_event_target" "tv_market_hours_liveness_rearm" {
+  rule      = aws_cloudwatch_event_rule.tv_market_hours_liveness_rearm.name
+  target_id = "tv-market-hours-liveness-rearm"
+  arn       = aws_lambda_function.tv_market_hours_liveness_gate.arn
+  input     = jsonencode({ mode = "open", rearm = true })
+}
+
+resource "aws_lambda_permission" "tv_market_hours_liveness_rearm" {
+  statement_id  = "AllowExecutionFromEventBridgeRearm"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.tv_market_hours_liveness_gate.function_name
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.tv_market_hours_liveness_rearm.arn
 }
 
 # NSE Muhurat session arming — 2026-10-30 (owner: "go ahead and fix the

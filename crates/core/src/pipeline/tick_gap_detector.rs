@@ -1050,6 +1050,25 @@ impl TickGapDetector {
         self.refused_count = 0;
     }
 
+    /// Ends a write-ahead-log replay: forgets every tick the replay fed in, so
+    /// a seeded instrument reads [`SilenceVerdict::NeverTicked`] until its
+    /// first LIVE tick, judged from `now_millis`.
+    ///
+    /// [`Self::observe_tracked`] marks a tracked instrument as ticked, also for
+    /// a frame an earlier process received. Without this, a subscribe the
+    /// vendor silently ignored read as "ticked earlier, quiet now" all day.
+    ///
+    /// Unlike [`Self::reset_session_keep_seeded`] (a new trading day), the
+    /// refusal count is KEPT: the instruments refused a slot at the boot seed
+    /// are still untracked. Slots and keys are kept by both.
+    ///
+    /// O(tracked instruments), once per lane start, no allocation.
+    pub fn forget_replayed_ticks(&mut self, now_millis: u64) {
+        let refused = self.refused_count;
+        self.reset_session_keep_seeded(now_millis);
+        self.refused_count = refused;
+    }
+
     /// When `key` last traded (its cumulative volume rose), in the
     /// observation's `recv_monotonic_millis` clock. `None` for an untracked
     /// instrument or one not seen trading this session. One hash probe, never
@@ -2727,6 +2746,51 @@ mod tests {
                 .any(|r| r.key == BANKNIFTY && r.verdict == SilenceVerdict::NeverTicked),
             "unticked Day D+1 instrument must still trigger NeverTicked: {reports:?}"
         );
+    }
+
+    /// The replay-to-live hand-over: replayed ticks no longer count as
+    /// delivery, while slots, seeds and the refusal count survive.
+    #[test]
+    fn test_forget_replayed_ticks_keeps_slots_and_the_refusal_count() {
+        let mut d = TickGapDetector::with_capacity(2, DetectorConfig::default());
+        assert!(d.seed(NIFTY, 1_000));
+        assert!(d.seed(BANKNIFTY, 1_000));
+        assert!(!d.seed((99, ExchangeSegment::IdxI), 1_000), "table full");
+        for i in 1..=25u32 {
+            let t = 1_000 + u64::from(i) * 1_000;
+            let _ = d.observe_tracked(obs(NIFTY, 1_779_355_000 + i, i * 100, 0, t));
+        }
+        let slots = |d: &TickGapDetector, now: u64| {
+            let mut out = Vec::new();
+            d.scan_silence_slots(now, |slot, r| out.push((slot, r.key, r.verdict)));
+            out
+        };
+        assert_eq!(
+            slots(&d, 900_000),
+            vec![
+                (0, NIFTY, SilenceVerdict::Exceeded),
+                (1, BANKNIFTY, SilenceVerdict::NeverTicked),
+            ],
+            "control: the replay marked NIFTY as ticked"
+        );
+        assert!(d.last_trade_millis(NIFTY).is_some(), "control");
+
+        d.forget_replayed_ticks(100_000);
+
+        assert_eq!(
+            slots(&d, 900_000),
+            vec![
+                (0, NIFTY, SilenceVerdict::NeverTicked),
+                (1, BANKNIFTY, SilenceVerdict::NeverTicked),
+            ]
+        );
+        assert_eq!(d.last_trade_millis(NIFTY), None, "no replayed trade");
+        assert_eq!(d.refused_count(), 1, "the boot refusal is not forgotten");
+        assert_eq!(d.tracked_instruments(), 2);
+        // The first live tick is a first sight, never a jump from the replay.
+        let live = d.observe(obs(NIFTY, 1_779_400_000, 5_000_000, 0, 101_000));
+        assert_eq!(live.volume, VolumeVerdict::FirstSight);
+        assert_eq!(live.ltt, LttVerdict::FirstSight);
     }
 
     #[test]

@@ -240,6 +240,9 @@ pub struct OrderManagementSystem {
     /// Cluster F: DH-901(post-retry)/902/903/DATA-810 halt latch. `reset_daily`
     /// does NOT clear it — only `clear_order_halt` or a restart.
     halt: Option<HaltInfo>,
+    /// Set while a failed safety-file write holds `halt`; see
+    /// `halt_safety_state_write_failed`.
+    write_failure_halt: Option<WriteFailureHalt>,
     /// Cluster F (C3/F-D fix): engine-side edge-latch for the `readiness == None`
     /// (unwired-seam) refusal case, where the state-side `refusal_latched` does
     /// not exist. Keeps ORDER-READY-01 "loud once per episode".
@@ -280,6 +283,12 @@ struct HaltInfo {
     detail: String,
     /// When the halt engaged (IST epoch micros).
     at_epoch_us: i64,
+}
+
+/// The halt held underneath one caused by a failed safety-file write.
+#[derive(Debug, Clone)]
+struct WriteFailureHalt {
+    prior: Option<HaltInfo>,
 }
 
 impl OrderManagementSystem {
@@ -445,6 +454,7 @@ impl OrderManagementSystem {
             alert_sink: None,
             readiness: None,
             halt: None,
+            write_failure_halt: None,
             never_probed_latched: false,
             stop_all_alert_latched: false,
             super_orders: HashMap::with_capacity(16),
@@ -554,6 +564,7 @@ impl OrderManagementSystem {
     /// Deliberate operator/boot-owner action to clear the order-path halt. Logs
     /// the original cause on clear. `reset_daily` does NOT call this.
     pub fn clear_order_halt(&mut self) {
+        self.write_failure_halt = None;
         if let Some(info) = self.halt.take() {
             error!(
                 code = ErrorCode::OrderReady01GateRefused.code_str(),
@@ -587,6 +598,9 @@ impl OrderManagementSystem {
     /// Engage the halt latch idempotently. Returns `true` on the rising edge
     /// (newly halted) so the caller alerts exactly once.
     fn engage_halt(&mut self, cause: &'static str, detail: String) -> bool {
+        if self.hold_under_write_failure(cause, &detail) {
+            return true;
+        }
         if self.halt.is_some() {
             debug!(cause, "OMS order path already halted (idempotent)");
             return false;

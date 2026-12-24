@@ -1,7 +1,8 @@
 //! Private pre-overwrite deployment snapshot. Cold path, O(total file bytes),
 //! bounded to 128 entries and 256 MiB. No provider or application activation.
 //! Copies remain root-only; the private manifest retains original ownership,
-//! modes and timestamps. This is preservation, not automatic/atomic rollback.
+//! modes and timestamps. This file only preserves; `deploy_restore` puts a
+//! snapshot back when a deploy fails.
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -35,6 +36,8 @@ const DIRECTORIES: &[(&str, &str)] = &[
         "conf",
     ),
 ];
+/// Every snapshot, the two pointers and the restore tool live here (root, 0700).
+pub(super) const BACKUPS: &str = "var/lib/tickvault-deploy-backups";
 type Result<T> = std::result::Result<T, String>;
 
 fn failure(reason: &str) -> String {
@@ -68,7 +71,7 @@ impl From<&fs::Metadata> for Stamp {
     }
 }
 
-fn checked_metadata(path: &Path) -> Result<Option<fs::Metadata>> {
+pub(super) fn checked_metadata(path: &Path) -> Result<Option<fs::Metadata>> {
     let mut prefix = PathBuf::new();
     for component in path.components() {
         if matches!(component, Component::ParentDir) {
@@ -111,7 +114,7 @@ fn write_private(path: &Path, body: &[u8]) -> Result<()> {
 }
 
 /// All external tools are local and bounded; stderr is deliberately withheld.
-fn output(command: Command) -> Result<Vec<u8>> {
+pub(super) fn output(command: Command) -> Result<Vec<u8>> {
     output_capped(command, MAX_COMMAND_BYTES)
 }
 
@@ -143,6 +146,15 @@ fn output_capped(mut command: Command, limit: u64) -> Result<Vec<u8>> {
         return Err(failure("local tool failed"));
     }
     Ok(bytes)
+}
+
+/// `sha256sum` over files named relative to `directory`, bounded to 30 s.
+pub(super) fn sha256_command(directory: &Path) -> Command {
+    let mut hashes = Command::new("timeout");
+    hashes
+        .args(["--kill-after=5", "30", "sha256sum", "--"])
+        .current_dir(directory);
+    hashes
 }
 
 fn git_command(repo: &Path, user: Option<&str>, args: &[&str]) -> Command {
@@ -340,7 +352,7 @@ fn preserve(root: &Path, owner: u32, git_user: Option<&str>, nonce: &str) -> Res
     let repo = root.join("opt/tickvault/repo");
     let old_head = clean_head(&repo, git_user)?;
     let before = inventory(root)?;
-    let parent = root.join("var/lib/tickvault-deploy-backups");
+    let parent = root.join(BACKUPS);
     private_directory(&parent, owner)?;
     let destination = parent.join(nonce);
     fs::DirBuilder::new()
@@ -348,10 +360,7 @@ fn preserve(root: &Path, owner: u32, git_user: Option<&str>, nonce: &str) -> Res
         .create(&destination)
         .map_err(|_| failure("snapshot destination already exists or cannot be created"))?;
     let mut records = Vec::new();
-    let mut hashes = Command::new("timeout");
-    hashes
-        .args(["--kill-after=5", "30", "sha256sum", "--"])
-        .current_dir(&destination);
+    let mut hashes = sha256_command(&destination);
     for (name, stamp) in &before {
         if let Some(stamp) = stamp {
             let relative = format!("files/{name}");

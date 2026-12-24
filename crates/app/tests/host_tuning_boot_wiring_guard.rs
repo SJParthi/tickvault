@@ -469,10 +469,14 @@ fn test_the_questdb_memory_cap_is_derived_and_self_consistent() {
 /// A binary from before the port does not know `host-tuning`: it ignores the
 /// arguments and boots the whole trading app — here as root, inside a oneshot
 /// that `tickvault.service` is ordered behind, so the real app waits forever.
-/// The deploy rollback restores `bin/tickvault` from `bin/tickvault.backup`,
-/// which on the first deploy of the port IS such a binary. So the units must
-/// call a copy the rollback never touches, installed only after the smoke
-/// test passed, and the oneshot must carry a start timeout as a backstop.
+/// A deploy that dies between two installs can leave such a binary there. So
+/// the units must call their own copy, installed only after the smoke test
+/// passed, and the oneshot must carry a start timeout as a backstop.
+///
+/// The deploy restore (`smoke_test/deploy_restore.rs`, 2026-12-24) puts back
+/// that copy and the units TOGETHER, from one snapshot of what was installed,
+/// so a unit can never meet a copy older than itself. No shell may restore a
+/// lone binary again.
 #[test]
 fn boot_units_never_run_the_rollback_restored_binary() {
     let unit = read(UNIT);
@@ -534,14 +538,12 @@ fn boot_units_never_run_the_rollback_restored_binary() {
         "tickvault-host-tuning must restart AFTER bin/tickvault-host install and \
          BEFORE docker compose up -d so TV_QDB_CPUSET is written on fresh 2-vCPU boxes"
     );
-    let rollback = deploy
-        .find("cp -f bin/tickvault.backup bin/tickvault")
-        .expect("the deploy rollback no longer restores bin/tickvault");
-    let rollback_line = deploy[rollback..].lines().next().unwrap_or_default();
     assert!(
-        !rollback_line.contains("tickvault-host"),
-        "the rollback touches bin/tickvault-host, which would let it restore a \
-         pre-port binary into the boot units"
+        !deploy
+            .lines()
+            .any(|l| !l.trim_start().starts_with('#') && l.contains("tickvault.backup")),
+        "the deploy handles a lone backup binary again; the restore tool puts \
+         back the binaries, the units and the config of one snapshot together"
     );
 }
 

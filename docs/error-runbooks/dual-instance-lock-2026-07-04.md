@@ -293,3 +293,18 @@ Always loaded. Reinforced on any session editing:
 - Any file containing `RESILIENCE-03`, `Resilience03MintRefusedLockNotHeld`,
   `mint_refused_by_instance_lock`, `force_takeover_instance_lock`,
   `--force-instance-takeover`, or `instance_lock_held`
+
+## 2026-12-24 — a short AWS outage must not stop a healthy capture
+
+Owner, 2026-12-24 (~15:03 IST), asked with a table of three decisions ending "Do you say yes to all three?", answered: "Yes to all three". The row read: "Keep recording prices when a small Amazon service (SSM) has a short outage", because "Today that outage can switch off a healthy price feed".
+
+| Situation | What happens |
+|---|---|
+| Parameter Store cannot be reached, throttles or times out while THIS process already holds the lock | capture continues; the lock keeps retrying; one coded line per episode |
+| Parameter Store answers and names ANOTHER live holder | unchanged: this process stops, at once |
+| Unreachable at first start, with no proof this process ever held the lock | unchanged: no dial until the lock is taken |
+| Back after an outage | the holder is read and compared before anything is written |
+
+Limit, stated plainly: while Parameter Store is unreachable, two servers cannot see each other. Only one server exists, and the second one could not take the lock either, because taking it needs the same service.
+
+REJECT: continuing after a read that names another holder; dialling at a first start without the lock; a silent outage; removing the lock.

@@ -5,6 +5,9 @@
 /// Task-scoped synthetic SSM failure fixtures; no provider configuration or sockets.
 pub(crate) mod ssm;
 
+/// Counter totals and gauge values recorded by the code under test.
+pub(crate) mod metric_totals;
+
 /// Explicit opt-in helper retained for a separately authorized live integration lane.
 /// Default unit tests use [`ssm`] fixtures regardless of this flag and never
 /// construct the ambient provider chain. Checking this helper after an API call

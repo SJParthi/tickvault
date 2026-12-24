@@ -162,12 +162,23 @@ pub enum WsEventKind {
     /// many connections) and joined its pool's overflow episode. ADDED
     /// 2026-10-04 (audit M8).
     ///
-    /// The generic `disconnected` row with reason `pool_overflow` is still
-    /// written for the same park; this kind is the distinct, queryable marker
+    /// The generic row with reason `pool_overflow` is still written for the
+    /// same park (`disconnected`, or `outage_continued` when the socket was
+    /// already down); this kind is the distinct, queryable marker
     /// of the 805 episode itself (`where event_kind = 'overflow_parked'`), and
     /// it carries how many instruments the socket held when it went dark. Not
     /// an up kind.
     OverflowParked,
+    /// The socket is STILL down inside an outage its first `disconnected` row
+    /// already opened: another redial failed, a redial opened and closed
+    /// before its subscribe was sent, or the socket parked while down.
+    /// ADDED 2026-12-24.
+    ///
+    /// Before this, every one of those wrote another `disconnected` row, and
+    /// the daily scorecard counts one drop per `disconnected` row, so one long
+    /// outage read as many drops. `reason` and `dhan_code` say what this step
+    /// was. Not an up kind, and never an episode of its own.
+    OutageContinued,
 }
 
 impl WsEventKind {
@@ -188,6 +199,7 @@ impl WsEventKind {
             Self::SubscriptionResubscribed => "subscription_resubscribed",
             Self::GhostUnsubscribeResent => "ghost_unsubscribe_resent",
             Self::OverflowParked => "overflow_parked",
+            Self::OutageContinued => "outage_continued",
         }
     }
 
@@ -207,7 +219,7 @@ impl WsEventKind {
 
     /// All variants — lets tests assert exhaustiveness + wire-label uniqueness.
     #[must_use]
-    pub const fn all() -> [WsEventKind; 13] {
+    pub const fn all() -> [WsEventKind; 14] {
         [
             Self::Connected,
             Self::Disconnected,
@@ -222,6 +234,7 @@ impl WsEventKind {
             Self::SubscriptionResubscribed,
             Self::GhostUnsubscribeResent,
             Self::OverflowParked,
+            Self::OutageContinued,
         ]
     }
 }
@@ -368,6 +381,7 @@ mod tests {
                 "subscription_resubscribed",
                 "ghost_unsubscribe_resent",
                 "overflow_parked",
+                "outage_continued",
             ]
         );
         let unique: HashSet<&str> = labels.iter().copied().collect();
@@ -389,7 +403,8 @@ mod tests {
         // round-trip test, so a kind missing from it would never have had its
         // ILP append exercised.
         // 9 -> 13 on 2026-10-04 (audit M8): the four subscription-change kinds.
-        assert_eq!(WsEventKind::all().len(), 13);
+        // 13 -> 14 on 2026-12-24: `OutageContinued`.
+        assert_eq!(WsEventKind::all().len(), 14);
     }
 
     #[test]
@@ -496,13 +511,13 @@ mod tests {
                 .collect();
             assert_eq!(back, vec![kind]);
         }
-        // The nine lifecycle kinds are NOT subscription changes, so a gap
+        // The ten lifecycle kinds are NOT subscription changes, so a gap
         // tracker keyed on them is unaffected.
         let lifecycle = WsEventKind::all()
             .into_iter()
             .filter(|k| !k.is_subscription_change())
             .count();
-        assert_eq!(lifecycle, 9);
+        assert_eq!(lifecycle, 10);
     }
 
     #[test]

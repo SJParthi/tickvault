@@ -84,3 +84,18 @@ this note is now its rule-file home) changes FAILURE MODE, not substance:
 ## 2026-10-30 Update — a calendar Muhurat date is a no-deploy day
 
 Owner: "go ahead and fix the muhurat risk dude" (record: `daily-universe-scope-expansion-2026-05-27.md` Quote 49). The deploy band above is Monday to Friday; the 2026-11-08 Muhurat session is a Sunday. Every workflow market-hours guard now also refuses the whole IST date listed under `[[trading.muhurat_trading_dates]]` in `config/base.toml` (same overrides), and the failed-deploy auto-stop leaves the box running that day. Ratchet: `crates/common/tests/muhurat_workflow_freeze_guard.rs`.
+
+## 2026-12-24 Update — the after-close deploy waits for 15:52 IST; no install from 08:40 IST
+
+Merged code could wait days: an automatic deploy was only possible if GitHub started a scheduled run between 15:52 and about 16:17 IST, and GitHub was starting them 5 to 9 hours late. The substance of the lock is unchanged (nothing installs in session without `confirm_market_hours=yes`; the 15:46 IST cron named above is 15:53 IST since 2026-12-08). What changed:
+
+- **`deploy-aws-after-close.yml` waits.** A scheduled run that starts from 10:30 IST on a trading day sleeps until 15:35 IST, reads main again and dispatches. Its slots cover every start delay up to 10 hours.
+- **The last 22 minutes of the band wait instead of refusing.** The market-hours guard of `deploy-aws.yml` and `terraform-apply.yml` holds a run that reaches it between 15:30 and 15:52 IST until 15:52, so the build is already done when the band ends. The override never waits; a Muhurat date is still refused whole.
+- **The app deploy follows Terraform.** When main carries an unapplied Terraform or Lambda commit, the after-close job starts `terraform-apply.yml` (at most once), polls up to 36 minutes, then dispatches the app. It used to stop after starting Terraform.
+- **One commit is built once.** The build job keeps the three binaries under the exact commit, so a later run for that commit only installs.
+- **An automatic deploy that finds the server stopped is red** ("NOT INSTALLED"), still with no Telegram message. A merge pushed off hours stays green.
+- **Installs stop at 08:40 IST, not 09:00** (both the guard and the swap-time re-gate): a swap that starts at 08:59 restarts the app after 09:00. Residual shape (ii) above therefore reads 08:40 IST.
+- **A failed deploy never stops the app from 08:00 to 15:52 IST** (was from 09:00): one that failed at 08:35 stopped the app and nothing started it before the open.
+- **Honest limit:** if GitHub drops every slot of a day, that day is missed. Only an AWS-side trigger closes that, and the deploy watchdog cannot start a deploy until its GitHub credential exists (owner decision).
+
+Ratchet: `crates/common/tests/aws_deploy_safety_guard.rs` runs the real workflow steps on a fake clock.

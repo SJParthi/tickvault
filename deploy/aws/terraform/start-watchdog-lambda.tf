@@ -18,8 +18,11 @@
 #     ec2:StartInstances (self-heal) + Severity::Critical Telegram. If running
 #     but LaunchTime is after 03:05 UTC, a "started late" warning. Silent only
 #     when the box came up on time.
+#     The same rule fires again every 5 minutes until 03:45 UTC = 09:15 IST
+#     (2026-12-24): a box still down (AWS had no capacity, a throttled start)
+#     is started again. A retry never pages; the 08:45 check already did.
 #
-# Cost: 2 invokes/weekday (~44/mo) — free tier (1M req/mo). Effectively ₹0.
+# Cost: 8 invokes/weekday (~176/mo) — free tier (1M req/mo). Effectively ₹0.
 
 # ---------------------------------------------------------------------------
 # IAM — assume + least-privilege (describe EC2 + publish to tv_alerts + logs)
@@ -174,7 +177,7 @@ resource "aws_cloudwatch_log_group" "start_watchdog" {
 }
 
 # ---------------------------------------------------------------------------
-# EventBridge schedules — ping (08:30 IST) + check (08:45 IST), weekdays
+# EventBridge schedules — ping (08:30 IST) + check (08:45 IST, retries to 09:15 IST), weekdays
 # ---------------------------------------------------------------------------
 
 resource "aws_cloudwatch_event_rule" "start_watchdog_ping" {
@@ -189,9 +192,12 @@ resource "aws_cloudwatch_event_rule" "start_watchdog_ping" {
 }
 
 resource "aws_cloudwatch_event_rule" "start_watchdog_check" {
+  # KEEP IN LOCKSTEP with start_watchdog.rs START_CHECK_UTC_MINUTE,
+  # START_RETRY_INTERVAL_MINUTES and START_RETRY_LAST_UTC_MINUTE: only the
+  # first slot pages (stop_window_lockstep_guard.rs pins the list).
   name                = "tv-${var.environment}-start-watchdog-check"
-  description         = "08:45 IST (Mon-Fri) verify the box actually started; page if not"
-  schedule_expression = "cron(15 3 ? * MON-FRI *)"
+  description         = "08:45 IST (Mon-Fri) verify the box actually started, page if not; retry the start every 5 min until 09:15 IST"
+  schedule_expression = "cron(15,20,25,30,35,40,45 3 ? * MON-FRI *)"
   # RESUME 2026-07-06 per operator GO (moved up from Thu Jul 9): explicit state
   # so terraform re-enables this rule. The Jul 4 pause set state = "DISABLED";
   # the #1404 revert REMOVED the attribute, and with `state` absent the AWS

@@ -8,6 +8,30 @@
 # window is 09:00-15:45 IST (the live trading + post-close-settle band); every
 # other time — including the 08:30 IST auto-start — auto-deploys the latest main.
 #
+# ── 2026-12-24: THIS JOB NOW WAITS FOR ITS WINDOW ────────────────────────
+# Until this date a scheduled run could only dispatch if GitHub happened to
+# START it between 15:52 IST and about 16:17 IST (build plus swap is ~12.5 min
+# and the server stops at 16:30). GitHub started these crons 5 to 9 hours late
+# in December, so merged code waited days; a run that started earlier the same
+# day was thrown away. Now:
+#   1. A scheduled run that starts at or after 10:30 IST on a trading day
+#      sleeps until 15:35 IST, reads main AGAIN, and dispatches deploy-aws.
+#   2. deploy-aws builds, and its market-hours guard waits out the last
+#      minutes of the band (15:30 to 15:52 IST), so the install starts at
+#      15:52 IST, never before it.
+#   3. If main carries an unapplied Terraform/Lambda commit, this job
+#      dispatches terraform-apply (its guard waits for 15:52 the same way),
+#      polls until it has succeeded, then dispatches the app deploy itself.
+#      Before, it stopped there and nothing dispatched the app afterwards.
+#   4. An automatic deploy that finds the server stopped is now RED ("NOT
+#      INSTALLED"), not green. It still sends no Telegram message.
+# Any start delay from 0 to 9 hours leaves at least two of the slots below
+# in time, and up to 10 hours at least one (pinned by crates/common/tests/aws_deploy_safety_guard.rs).
+# HONEST LIMIT: a day on which GitHub drops EVERY slot is still missed; only
+# an AWS-side trigger closes that, and it needs an owner decision (the
+# watchdog's GitHub credential). Runner minutes: the repository is public, so
+# the waiting job costs nothing. The older text below is kept as history.
+#
 # Five crons, all Mon–Fri:
 #   • 03:00 UTC = 08:30 IST + 03:15 UTC = 08:45 IST → HISTORICAL morning slots.
 #     SUPERSEDED by the PR-C3 prep-window suppression (2026-07-14): fired on
@@ -55,7 +79,7 @@
 # restart on quiet days).
 #
 # Triggers:
-#   - schedule: 03:00 + 03:15 + 10:16 + 10:46 + 11:31 UTC Mon–Fri
+#   - schedule: the cron list below, Mon–Fri
 #   - workflow_dispatch: manual operator override (just-in-case button)
 #
 # Honest envelope:
@@ -98,13 +122,15 @@ name: deploy-aws-after-close
 on:
   schedule:
     # 03:00 UTC = 08:30 IST (instance-start). 03:15 UTC = 08:45 IST (pre-market).
-    # 01:23 / 04:23 / 07:23 / 09:23 UTC = anti-lag pre-slots (Dec 2026: GitHub
-    # cron delayed 5–9h; on zero-lag days the [15:52, 17:30) gate suppresses
-    # them in ~8s with zero API/AWS calls).
+    # 00:23 / 01:23 / 04:23 / 07:23 / 09:23 UTC = anti-lag pre-slots (Dec 2026: GitHub
+    # cron delayed 5–9h). 2026-12-24: a slot that starts from 10:30 IST on
+    # waits for 15:35 IST; one that starts earlier ends in ~8s with zero API/AWS
+    # calls. Do not thin these out: together they cover every delay to 10h.
     # 10:23 UTC = 15:53 IST (post-market, just after the 15:52 no-deploy band; Wave-19A).
     # 10:46 UTC = 16:16 IST + 11:31 UTC = 17:01 IST (scheduler-drop retries,
     # 2026-07-02 — see header; idempotent sha check makes extras free).
     # Mon–Fri only.
+    - cron: '23 0 * * 1-5'
     - cron: '23 1 * * 1-5'
     - cron: '0 3 * * 1-5'
     - cron: '15 3 * * 1-5'
@@ -121,8 +147,10 @@ on:
         type: boolean
         default: false
 
+# Per event, so a scheduled run that is waiting for 15:35 IST never holds up a
+# manual run or the deploy-watchdog's dispatch. deploy-aws serializes itself.
 concurrency:
-  group: deploy-aws-after-close
+  group: deploy-aws-after-close-${{ github.event_name }}
   cancel-in-progress: false
 
 permissions:
@@ -133,9 +161,11 @@ jobs:
   retry-if-needed:
     name: Re-fire deploy-aws if main has an undeployed commit
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # 305 min of waiting (10:30 to 15:35 IST) + 36 min of Terraform polling,
+    # inside GitHub's 360-minute job limit.
+    timeout-minutes: 355
     steps:
-      - name: Checkout (for git rev-parse)
+      - name: Checkout (for the NSE calendar)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 1
@@ -155,23 +185,23 @@ jobs:
       # a human merge's green skip run counts as covered there). HONEST: the
       # 03:00 UTC (08:30 IST) + 03:15 UTC (08:45 IST) morning crons fall
       # INSIDE the band — fired on time they are ALWAYS suppressed and
-      # dispatch nothing; they act only when GitHub's scheduler DELAYS them
-      # past 03:45 UTC (09:15 IST), i.e. they are effectively inert unless
-      # scheduler-delayed. Overnight deploy coverage is postmerge-catchup's
-      # deploy-aws backfill; manual workflow_dispatch is NOT suppressed
+      # dispatch nothing. 2026-12-24: GitHub runs them hours late, and a run
+      # that starts at or after 10:30 IST waits here for 15:35 IST, so they
+      # are part of the cover now. Nothing dispatches before 10:30 IST, and
+      # nothing installs before 15:52 IST. Manual workflow_dispatch is NOT suppressed
       # (operator override stays a real override).
-      - name: Trading-day post-close window gate ([15:52, 17:30) IST)
+      - name: Trading-day post-close window gate (wait for 15:35 IST; runs from [10:30, 17:30) IST)
         id: prepwindow
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "manual dispatch — window gate bypassed (operator override)"; echo "suppressed=false" >> "$GITHUB_OUTPUT"; exit 0
-          fi
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then echo "manual dispatch — window gate bypassed (operator override)"; echo "suppressed=false" >> "$GITHUB_OUTPUT"; exit 0; fi
           read -r ist_day ist_dow ist_hhmm < <(TZ=Asia/Kolkata date '+%F %u %H%M'); ist_num=$((10#${ist_hhmm}))
-          if [ "$ist_dow" -le 5 ] && [ "$ist_num" -ge 1552 ] && [ "$ist_num" -lt 1730 ] && ! grep -qxF "date = \"${ist_day}\"" <(grep -A1 -xF -e '[[trading.nse_holidays]]' -e '[[trading.muhurat_trading_dates]]' config/base.toml 2>/dev/null); then
-            echo "IST ${ist_day} ${ist_hhmm} (dow=${ist_dow}) inside trading-day [15:52, 17:30) window — proceeding"; echo "suppressed=false" >> "$GITHUB_OUTPUT"
+          if [ "$ist_dow" -le 5 ] && [ "$ist_num" -ge 1030 ] && [ "$ist_num" -lt 1730 ] && ! grep -qxF "date = \"${ist_day}\"" <(grep -A1 -xF -e '[[trading.nse_holidays]]' -e '[[trading.muhurat_trading_dates]]' config/base.toml 2>/dev/null); then
+            echo "IST ${ist_day} ${ist_hhmm} (dow=${ist_dow}): trading day, waiting for 15:35 IST if it is earlier"
+            while [ "$((10#$(TZ=Asia/Kolkata date +%H%M)))" -lt 1535 ]; do sleep 60; done
+            echo "suppressed=false" >> "$GITHUB_OUTPUT"
           else
-            echo "::notice::IST ${ist_day} ${ist_hhmm} (dow=${ist_dow}) outside Mon-Fri non-holiday/non-Muhurat [15:52, 17:30) IST window — deploy dispatch suppressed"; echo "suppressed=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::IST ${ist_day} ${ist_hhmm} (dow=${ist_dow}) outside Mon-Fri non-holiday/non-Muhurat [10:30, 17:30) IST window — deploy dispatch suppressed"; echo "suppressed=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Compare main HEAD vs last successful deploy
@@ -181,55 +211,57 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          MAIN_SHA=$(git rev-parse HEAD)
-          echo "main HEAD = $MAIN_SHA"
+          # The wait above can last hours: read main now, not at checkout.
+          git fetch -q --depth 1 origin main; MAIN_SHA=$(git rev-parse FETCH_HEAD); echo "main HEAD = $MAIN_SHA"
 
           # ── FALSE-OK FIX (2026-07-03) — a green NO-OP SKIP run is NOT a deploy ──
           # Walk recent successful runs and accept as "last deployed" only a run
           # whose B9 provenance step ("Record deployed binary git SHA") succeeded.
           LAST_DEPLOYED=""
-          RUNS=$(gh api "repos/${{ github.repository }}/actions/workflows/deploy-aws.yml/runs?branch=main&status=success&per_page=10" --jq '.workflow_runs[] | "\(.id) \(.head_sha)"')
+          RUNS=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/deploy-aws.yml/runs?branch=main&status=success&per_page=10" --jq '.workflow_runs[] | "\(.id) \(.head_sha)"')
           while read -r RUN_ID RUN_SHA; do
             [ -z "${RUN_ID:-}" ] && continue
-            REAL=$(gh api "repos/${{ github.repository }}/actions/runs/${RUN_ID}/jobs?per_page=30" --jq '[.jobs[].steps[]? | select((.name | contains("Record deployed binary git SHA")) and .conclusion == "success")] | length' 2>/dev/null || echo 0)
+            REAL=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/${RUN_ID}/jobs?per_page=30" --jq '[.jobs[].steps[]? | select((.name | contains("Record deployed binary git SHA")) and .conclusion == "success")] | length' 2>/dev/null || echo 0)
             if [ "${REAL:-0}" -gt 0 ]; then LAST_DEPLOYED="$RUN_SHA"; echo "last REAL deploy: run $RUN_ID sha $RUN_SHA (B9 provenance step executed)"; break; fi
             echo "run $RUN_ID sha $RUN_SHA concluded success but deployed nothing (green no-op skip) — ignoring"
           done <<< "$RUNS"
           echo "last successful deploy sha = ${LAST_DEPLOYED:-<none>}"
-
-          if [ -n "$LAST_DEPLOYED" ] && [ "$MAIN_SHA" = "$LAST_DEPLOYED" ]; then
-            echo "main is already deployed — nothing to do."; echo "dispatch=false" >> "$GITHUB_OUTPUT"; echo "tf_deferred=false" >> "$GITHUB_OUTPUT"; exit 0
-          fi
-
-          DEPLOY_IN_FLIGHT=$(gh api "repos/${{ github.repository }}/actions/workflows/deploy-aws.yml/runs?branch=main&head_sha=${MAIN_SHA}&per_page=5" --template '{{range .workflow_runs}}{{if ne .status "completed"}}1{{end}}{{end}}' 2>/dev/null || echo "")
-          if [ -n "$DEPLOY_IN_FLIGHT" ]; then echo "::notice::deploy-aws.yml already in-flight for ${MAIN_SHA} — skipping duplicate dispatch"; echo "dispatch=false" >> "$GITHUB_OUTPUT"; echo "tf_deferred=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          if [ -n "$LAST_DEPLOYED" ] && [ "$MAIN_SHA" = "$LAST_DEPLOYED" ]; then echo "main is already deployed — nothing to do."; echo "dispatch=false" >> "$GITHUB_OUTPUT"; exit 0; fi
 
           # ── TERRAFORM-BEFORE-APP SHA GATE (Wave-30) ──
           # Never push an app deploy (e.g. Quote-66's trimmed cloudwatch-agent.json)
           # ahead of unapplied deploy/aws/terraform/ or crates/aws-lambdas/ changes.
-          TF_SHA=""; TF_DATE=""
-          for p in 'deploy/aws/terraform' 'crates/aws-lambdas' 'crates/common/src/operator_movers_universe.rs' 'crates/common/src/operator_movers_wire.rs' 'crates/common/src/operator_stock_movers_wire.rs' 'crates/common/src/mtf_receipt_json.rs'; do
-            line=$(gh api "repos/${{ github.repository }}/commits?sha=main&path=${p}&per_page=1" --template '{{range .}}{{.sha}} {{.commit.committer.date}}{{end}}' 2>/dev/null || echo "")
-            sha="${line%% *}"; d="${line#* }"; if [[ "$sha" =~ ^[0-9a-f]{40}$ ]] && [[ "$d" > "$TF_DATE" ]]; then TF_SHA="$sha"; TF_DATE="$d"; fi
-          done
-          TF_APPLIED_SHA=""
-          if [ -n "$TF_SHA" ]; then
-            TF_RUNS=$(gh api "repos/${{ github.repository }}/actions/workflows/terraform-apply.yml/runs?branch=main&status=success&per_page=10" --template '{{range .workflow_runs}}{{printf "%.0f" .id}} {{.head_sha}}{{"\n"}}{{end}}' 2>/dev/null || echo "")
-            while read -r TID TSHA; do
-              [ -z "${TID:-}" ] && continue
-              OK=$(gh api "repos/${{ github.repository }}/actions/runs/${TID}/jobs?per_page=30" --template '{{range .jobs}}{{if and (or (eq .name "Terraform apply") (eq .name "Post-close retry — no drift")) (eq .conclusion "success")}}1{{end}}{{end}}' 2>/dev/null || echo "")
-              if [ -n "$OK" ]; then TF_APPLIED_SHA="$TSHA"; break; fi
-            done <<< "$TF_RUNS"
-            TF_OK=false
-            if [ -n "$TF_APPLIED_SHA" ] && { [ "$TF_SHA" = "$TF_APPLIED_SHA" ] || [[ "$(gh api "repos/${{ github.repository }}/compare/${TF_APPLIED_SHA}...${TF_SHA}" --template '{{.status}}' 2>/dev/null || echo "")" =~ ^(identical|behind)$ ]]; }; then TF_OK=true; fi
-            echo "terraform gate: latest_tf_sha=${TF_SHA} applied_sha=${TF_APPLIED_SHA:-<none>} ok=${TF_OK}"
-            if [ "$TF_OK" != "true" ]; then
-              IN_FLIGHT=$(gh api "repos/${{ github.repository }}/actions/workflows/terraform-apply.yml/runs?branch=main&per_page=5" --template '{{range .workflow_runs}}{{if ne .status "completed"}}1{{end}}{{end}}' 2>/dev/null || echo "")
-              if [ -z "$IN_FLIGHT" ]; then gh workflow run terraform-apply.yml --ref main; echo "::notice::Deferred deploy-aws.yml: Terraform commit ${TF_SHA} not yet applied (last applied ${TF_APPLIED_SHA:-<none>}) — dispatched terraform-apply.yml first"; else echo "::notice::Deferred deploy-aws.yml: Terraform commit ${TF_SHA} not yet applied (last applied ${TF_APPLIED_SHA:-<none>}) — terraform-apply.yml already in-flight"; fi
-              echo "dispatch=false" >> "$GITHUB_OUTPUT"; echo "tf_deferred=true" >> "$GITHUB_OUTPUT"; exit 0
-            fi
+          # 2026-12-24: a function, so the same check is polled after terraform-apply
+          # is dispatched. Returns 0 when the newest Terraform commit is applied.
+          tf_current() {
+            local tf_sha="" tf_date="" applied="" p line sha d tid tsha
+            for p in 'deploy/aws/terraform' 'crates/aws-lambdas' 'crates/common/src/operator_movers_universe.rs' 'crates/common/src/operator_movers_wire.rs' 'crates/common/src/operator_stock_movers_wire.rs' 'crates/common/src/mtf_receipt_json.rs'; do
+              line=$(gh api "repos/$GITHUB_REPOSITORY/commits?sha=main&path=${p}&per_page=1" --template '{{range .}}{{.sha}} {{.commit.committer.date}}{{end}}' 2>/dev/null || echo "")
+              sha="${line%% *}"; d="${line#* }"; if [[ "$sha" =~ ^[0-9a-f]{40}$ ]] && [[ "$d" > "$tf_date" ]]; then tf_sha="$sha"; tf_date="$d"; fi
+            done
+            if [ -z "$tf_sha" ]; then return 1; fi  # these paths always have commits: an empty answer is an API failure
+            while read -r tid tsha; do
+              if [ -n "${tid:-}" ] && [ -n "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/${tid}/jobs?per_page=30" --template '{{range .jobs}}{{if and (or (eq .name "Terraform apply") (eq .name "Post-close retry — no drift")) (eq .conclusion "success")}}1{{end}}{{end}}' 2>/dev/null || echo "")" ]; then applied="$tsha"; break; fi
+            done <<< "$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/terraform-apply.yml/runs?branch=main&status=success&per_page=10" --template '{{range .workflow_runs}}{{printf "%.0f" .id}} {{.head_sha}}{{"\n"}}{{end}}' 2>/dev/null || echo "")"
+            echo "terraform gate: latest_tf_sha=${tf_sha} applied_sha=${applied:-<none>}"
+            [ -n "$applied" ] && { [ "$tf_sha" = "$applied" ] || [[ "$(gh api "repos/$GITHUB_REPOSITORY/compare/${applied}...${tf_sha}" --template '{{.status}}' 2>/dev/null || echo "")" =~ ^(identical|behind)$ ]]; }
+          }
+          if ! tf_current; then
+            echo "::notice::a Terraform commit on main is not applied yet — waiting up to 36 minutes for terraform-apply.yml, then deploying the app"; TF_READY=no; TF_SENT=no
+            # Dispatched at most once, and only while no run is in flight (one
+            # already running may be for an older commit). A failed apply is not
+            # retried here: it sends its own Telegram message.
+            for _ in $(seq 1 18); do
+              if [ "$TF_SENT" = no ] && [ -z "$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/terraform-apply.yml/runs?branch=main&per_page=5" --template '{{range .workflow_runs}}{{if ne .status "completed"}}1{{end}}{{end}}' 2>/dev/null || echo "")" ]; then gh workflow run terraform-apply.yml --ref main; TF_SENT=yes; fi
+              sleep 120; if tf_current; then TF_READY=yes; break; fi
+            done
+            if [ "$TF_READY" != yes ]; then echo "::error::NOT INSTALLED: terraform-apply.yml did not succeed within 36 minutes, so the app deploy of ${MAIN_SHA} was not dispatched."; exit 1; fi
           fi
-          echo "main has undeployed commit and Terraform is current — dispatching deploy-aws.yml."; echo "dispatch=true" >> "$GITHUB_OUTPUT"; echo "tf_deferred=false" >> "$GITHUB_OUTPUT"
+
+          # Checked last: another lane may have dispatched during the wait above.
+          DEPLOY_IN_FLIGHT=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/deploy-aws.yml/runs?branch=main&head_sha=${MAIN_SHA}&per_page=5" --template '{{range .workflow_runs}}{{if ne .status "completed"}}1{{end}}{{end}}' 2>/dev/null || echo "")
+          if [ -n "$DEPLOY_IN_FLIGHT" ]; then echo "::notice::deploy-aws.yml already in-flight for ${MAIN_SHA} — skipping duplicate dispatch"; echo "dispatch=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          echo "main has undeployed commit and Terraform is current — dispatching deploy-aws.yml."; echo "dispatch=true" >> "$GITHUB_OUTPUT"
 
       - name: Dispatch deploy-aws.yml on main
         if: steps.check.outputs.dispatch == 'true'
@@ -241,5 +273,6 @@ jobs:
           echo "::notice::deploy-aws dispatched on main — watch Actions tab"
 
       - name: Summary
+        if: always()
         run: |
-          printf '## Auto-deploy after market close\n\n- suppressed: `%s`\n- tf_deferred: `%s`\n- dispatched: `%s`\n' "${{ steps.prepwindow.outputs.suppressed }}" "${{ steps.check.outputs.tf_deferred }}" "${{ steps.check.outputs.dispatch }}" >> "$GITHUB_STEP_SUMMARY"
+          printf '## Auto-deploy after market close\n\n- suppressed: `%s`\n- compare step: `%s`\n- dispatched: `%s`\n' "${{ steps.prepwindow.outputs.suppressed }}" "${{ steps.check.outcome }}" "${{ steps.check.outputs.dispatch }}" >> "$GITHUB_STEP_SUMMARY"

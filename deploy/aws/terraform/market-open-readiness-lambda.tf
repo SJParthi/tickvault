@@ -11,7 +11,7 @@
 # §19 (specified 08:40, never implemented) at the operator-directed 08:45 IST.
 #
 # DELIBERATE cron collision with start_watchdog_check (same
-# cron(15 3 ? * MON-FRI *), start-watchdog-lambda.tf): when EC2 is down at
+# first slot, 03:15 UTC MON-FRI, start-watchdog-lambda.tf): when EC2 is down at
 # 08:45 BOTH page — the watchdog says "I started it myself" (it has
 # StartInstances), readiness says "app will not be ready — watch for the
 # started message". Two different actionable statements at T-30 min; on the

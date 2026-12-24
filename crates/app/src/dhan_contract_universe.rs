@@ -51,6 +51,8 @@
 //! every contract this selects — is unchanged: one `papaya` hash probe on the
 //! I-P1-11 composite key.
 
+mod symbol_map_fallback;
+
 use std::collections::{HashMap, HashSet};
 
 use tickvault_common::constants::STOCK_OPTION_ATM_STRIKES_EACH_SIDE;
@@ -2370,28 +2372,10 @@ pub async fn load_contract_universe(
             return ContractSelection::default();
         }
     };
-    // Computed for the error arm's log line only; the read itself is cached.
-    let mapping_path = crate::dhan_universe::mapping_artifact_path(date_ist);
-    // SHARED, not re-parsed — see `read_symbol_map`.
-    let symbols = match read_symbol_map(date_ist) {
-        Ok(s) => s,
-        Err(err) => {
-            tracing::error!(
-                code = tickvault_common::error_code::ErrorCode::WsGapConnectionState.code_str(),
-                err,
-                path = %mapping_path.display(),
-                "contract universe: the symbol map is unreadable, so at-the-money cannot be \
-                 located for any stock. Futures and index chains are unaffected."
-            );
-            // Same reasoning as the artifact arm: the selection continues from
-            // here with an empty map and would classify only as `no_ladders`,
-            // which reads as "no stock priced yet" — a normal pre-open state —
-            // rather than "the map itself is broken".
-            metrics::counter!(CONTRACT_UNIVERSE_FAILED_COUNTER, "reason" => "symbol_map_unreadable")
-                .increment(1);
-            std::sync::Arc::default()
-        }
-    };
+    // SHARED, not re-parsed — see `read_symbol_map`. When today's mapping does
+    // not read (a bad niftyindices morning) this falls back to today's F&O
+    // underlying list, then to the newest earlier day, and says which.
+    let (symbols, symbol_map_source) = symbol_map_fallback::resolve_symbol_map(date_ist);
 
     // Both sources, RAM last, because neither alone is sufficient.
     //
@@ -2415,6 +2399,7 @@ pub async fn load_contract_universe(
     let from_questdb = prices.len();
     prices.extend(ram);
     let mut spot = spot_paise_by_symbol(&symbols, &prices);
+    symbol_map_fallback::refuse_unproven_prices(&symbol_map_source, &mut spot, &contracts);
     hold_dialed_spots(&mut spot, dialed_spots);
 
     let rows: Vec<MasterRow> = contracts.iter().map(ContractRow::to_master_row).collect();
@@ -2537,7 +2522,8 @@ pub async fn load_contract_universe(
         // About 120,000 `Arc<str>` entries, the size the boot already
         // publishes; once per attach attempt, never on the tick path, built
         // off the runtime worker (`off_worker`).
-        let mut candle_labels = spot_labels_from(&symbols);
+        let mut candle_labels = symbol_map_fallback::carried_spot_labels(&symbol_map_source);
+        candle_labels.extend(spot_labels_from(&symbols));
         candle_labels.extend(tickvault_storage::off_worker::off_worker(|| {
             option_labels_from(&contracts, today_ymd)
         }));

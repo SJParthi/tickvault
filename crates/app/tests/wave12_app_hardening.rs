@@ -155,7 +155,10 @@ async fn test_enforce_safety_writer_halt_on_disk_failure_preserves_open_orders()
         lot_size: 25,
         expiry_date: None,
     };
-    let placed_id = oms.place_order(req).await.expect("paper order placed");
+    let placed_id = oms
+        .place_order(req.clone())
+        .await
+        .expect("paper order placed");
     assert!(oms.order(&placed_id).is_some());
 
     // None writer -> no halt.
@@ -212,8 +215,42 @@ async fn test_enforce_safety_writer_halt_on_disk_failure_preserves_open_orders()
         "SAFETY_STATE_WRITE_FAILED halt must preserve live open orders in RAM"
     );
 
+    // 2026-12-24: repeating the check every second must not look like new
+    // state, or the runtime writes the file every second for good.
+    let revision = (risk.state_revision(), oms.safety_state_revision_tuple());
+    for _ in 0..5 {
+        assert!(enforce_safety_writer_halt(
+            Some(&writer),
+            &mut risk,
+            &mut oms
+        ));
+    }
+    assert_eq!(
+        (risk.state_revision(), oms.safety_state_revision_tuple()),
+        revision
+    );
+    assert!(
+        oms.place_order(req.clone()).await.is_err(),
+        "nothing is placed while the file is not safe"
+    );
+
+    // The disk recovers: the writer's own retry (first one after 5 s) lands,
+    // and the next check lets paper trading go on.
+    std::fs::remove_file(&blocker).expect("remove blocker");
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while enforce_safety_writer_halt(Some(&writer), &mut risk, &mut oms) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a successful write must end the halt"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!risk.is_halted());
+    assert!(!oms.is_order_halted());
+    oms.place_order(req).await.expect("placed after recovery");
+
     drop(writer);
-    let _ = std::fs::remove_file(&blocker);
+    let _ = std::fs::remove_dir_all(&blocker);
 }
 
 #[test]

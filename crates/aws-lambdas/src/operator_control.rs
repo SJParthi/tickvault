@@ -13,8 +13,8 @@
 //! against the SSM SecureString control secret).
 //!
 //! SECURITY MODEL (deliberately strict — this can stop a live trading box):
-//! * Destructive box actions (stop/reboot/restart-app/stop-app) are blocked
-//!   during market hours (09:15-15:40 IST Mon-Fri) unless `{"force": true}`.
+//! * Disruptive box actions (stop/reboot/restart-app/stop-app/restart-questdb)
+//!   are blocked 09:00-15:52 IST Mon-Fri unless `{"force": true}`.
 //! * DATA-DESTRUCTIVE actions (wipe-questdb/docker-reset/docker-nuke-bare)
 //!   are HARD-LOCKED 09:00-15:45 IST every day — refused with 409 even with
 //!   `{"force": true}` (operator incident 2026-07-02 15:05 IST; window widened
@@ -40,11 +40,14 @@ use serde_json::{Value, json};
 // legacy: handler.py:112 — destructive box actions blocked during market
 // hours unless force=true. (wipe-groww removed 2026-07-16 — the groww-only
 // wipe control retired with the live feeds.)
-pub const DESTRUCTIVE: [&str; 7] = [
+// 2026-12-24: `restart-questdb` joined when it began to restart a running
+// database, matching the `aws-control.yml` guard's list.
+pub const DESTRUCTIVE: [&str; 8] = [
     "stop",
     "reboot",
     "restart-app",
     "stop-app",
+    "restart-questdb",
     "wipe-questdb",
     "docker-reset",
     "docker-nuke-bare",
@@ -231,7 +234,7 @@ pub fn is_market_hours(now_utc: DateTime<Utc>) -> bool {
     (MKT_OPEN_SECS..MKT_CLOSE_SECS).contains(&sod)
 }
 
-/// True inside the data-destructive lock, 09:00 ≤ t < 15:45 IST, on EVERY
+/// True inside the data-destructive lock, 09:00 ≤ t < 15:52 IST, on EVERY
 /// day of the week.
 ///
 /// Every day and not Mon–Fri, unlike [`is_market_hours`]: the rule's window
@@ -243,6 +246,17 @@ pub fn is_data_destructive_locked(now_utc: DateTime<Utc>) -> bool {
     let ist = now_utc + TimeDelta::seconds(IST_OFFSET_SECS);
     let sod = ist.hour() * 3600 + ist.minute() * 60 + ist.second();
     (DATA_DESTRUCTIVE_LOCK_OPEN_SECS..DATA_DESTRUCTIVE_LOCK_CLOSE_SECS).contains(&sod)
+}
+
+/// True while a [`DESTRUCTIVE`] action needs force: 09:00 ≤ t < 15:52 IST,
+/// Mon-Fri, the capture window `aws-control.yml` guards.
+///
+/// 2026-12-24: the gate used [`is_market_hours`] (09:15-15:45), so a stop or
+/// restart was let through while pre-open data was arriving and before the
+/// day's last candles were sealed (15:49:05).
+pub fn is_capture_window(now_utc: DateTime<Utc>) -> bool {
+    let ist = now_utc + TimeDelta::seconds(IST_OFFSET_SECS);
+    ist.weekday().num_days_from_monday() < 5 && is_data_destructive_locked(now_utc)
 }
 
 /// legacy: `_http_method` (handler.py:202-206). Fail closed: a malformed
@@ -1689,6 +1703,8 @@ pub trait OpsShell {
     async fn control_secret(&self) -> String;
     /// legacy `_is_market_hours(datetime.datetime.utcnow())`.
     fn market_hours_now(&self) -> bool;
+    /// [`is_capture_window`] at the current instant.
+    fn capture_window_now(&self) -> bool;
     /// [`is_data_destructive_locked`] at the current instant.
     fn data_destructive_locked_now(&self) -> bool;
     /// [`CONSOLE_DATA_WIPES_AUTHORIZED`] in production.
@@ -2093,11 +2109,11 @@ pub async fn route<S: OpsShell>(event: &Value, shell: &S) -> Value {
             }),
         );
     }
-    if DESTRUCTIVE.contains(&action.as_str()) && shell.market_hours_now() && !force {
+    if DESTRUCTIVE.contains(&action.as_str()) && shell.capture_window_now() && !force {
         return resp(
             409,
             &json!({
-                "error": "blocked during market hours (09:15-15:45 IST). Re-send with {\"force\": true} to override.",
+                "error": "blocked during market hours (09:00-15:52 IST Mon-Fri). Re-send with {\"force\": true} to override.",
                 "action": action,
             }),
         );
@@ -2158,12 +2174,12 @@ pub async fn route<S: OpsShell>(event: &Value, shell: &S) -> Value {
             }
         }
         "restart-questdb" => {
-            // The on-box self-heal (create-or-restart), robust to
-            // docker-compose v1/v2 absence + the CORRECT service name +
-            // SSM creds for the recreate case (incident 2026-06-08). Now the
+            // Restarts the container, then runs the on-box self-heal, which
+            // recreates a missing one: robust to docker-compose v1/v2
+            // absence, with SSM creds (incident 2026-06-08); the
             // `ensure-questdb` subcommand of the installed binary (audit D6d).
             let cmds =
-                [crate::operator_control_action_commands::ENSURE_QUESTDB_COMMAND.to_string()];
+                [crate::operator_control_action_commands::RESTART_QUESTDB_COMMAND.to_string()];
             match shell.ssm_shell(&cmds).await {
                 Ok(cid) => resp(
                     200,
@@ -2349,7 +2365,14 @@ pub async fn route<S: OpsShell>(event: &Value, shell: &S) -> Value {
             } else {
                 String::new()
             };
-            let snap = parse_view(&stdout);
+            let mut snap = parse_view(&stdout);
+            // A running box always prints its APP line, so no app state means
+            // the read failed or timed out. Say so: the page rendered the
+            // empty state as "down" and "Offline".
+            if state == "running" && snap["app"] == "" {
+                tracing::warn!("operator-portal: box status read failed or timed out");
+                snap["app"] = json!("unknown");
+            }
             let mh = shell.market_hours_now();
             let dl = shell.data_destructive_locked_now();
             resp(
@@ -2874,6 +2897,10 @@ impl OpsShell for AwsShell {
 
     fn market_hours_now(&self) -> bool {
         is_market_hours(Utc::now())
+    }
+
+    fn capture_window_now(&self) -> bool {
+        is_capture_window(Utc::now())
     }
 
     fn data_destructive_locked_now(&self) -> bool {
@@ -3621,6 +3648,10 @@ mod tests {
         }
         fn market_hours_now(&self) -> bool {
             self.market_hours
+        }
+        fn capture_window_now(&self) -> bool {
+            // Same window as the data lock on a weekday, which these are.
+            self.destructive_locked.unwrap_or(self.market_hours)
         }
         fn data_destructive_locked_now(&self) -> bool {
             self.destructive_locked.unwrap_or(self.market_hours)
@@ -4696,13 +4727,14 @@ mod tests {
         // 2026-11-26: private Telegram Mini App launch and in-memory viewer session.
         // 2026-11-27: distinguish the requested historical cutoff from the current market.
         // 2026-12-08: SEBI CAS 2.0 session close 15:45 IST and destructive lock 15:52 IST.
+        // 2026-12-24: an unread box shows "unknown", not down; stop captions 9:00 AM–3:52 PM.
         let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, CONSOLE_HTML.as_bytes());
         let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(
             hex,
-            "9f309d758baa117894f652f486abd4020d3cb1ca20c4eff53a59da3351fd50c6"
+            "abeeb663b2fc38767a980509f70d913c05f2b866e4314dcdc3cd916c2c0b5191"
         );
-        assert_eq!(CONSOLE_HTML.len(), 107_071);
+        assert_eq!(CONSOLE_HTML.len(), 107_078);
     }
 
     #[test]
@@ -6856,6 +6888,16 @@ mod tests {
         assert!(guard_at < call_at, "the check must run before the call");
         assert_eq!(joined.matches("tickvault-host ensure-questdb").count(), 1);
         assert!(joined.contains("ENSURE-QUESTDB-SKIPPED"));
+        // The self-heal does nothing for a running container, so a stuck
+        // database needs the restart first; one that can be neither restarted
+        // nor removed must end in a failure.
+        let restart_at = joined.find("$d restart tv-questdb").expect("restarts it");
+        assert!(restart_at < guard_at, "restart before the self-heal");
+        assert!(
+            joined.contains(
+                "|| $d rm -f tv-questdb || ! $d inspect tv-questdb >/dev/null || exit 1;"
+            )
+        );
         // The reset's two self-heal lines use the same guarded command.
         use crate::operator_control_action_commands::{
             DOCKER_RESET_COMMANDS, ENSURE_QUESTDB_COMMAND,
@@ -6975,6 +7017,11 @@ mod tests {
         assert!(cmd.contains("GROUP%20BY%20feed"));
         assert!(cmd.contains("FROM%20ticks"));
         let joined = VIEW_COMMANDS.join("\n");
+        // Production writes `market_depth_book`; `market_depth` reads 0.
+        assert!(
+            joined.contains("DEPTH_TODAY=$(q \"SELECT%20count()%20FROM%20market_depth_book%20")
+        );
+        assert!(!joined.contains("FROM%20market_depth%20"));
         for gone in ["SPOT_BY_FEED=", "CHAIN_BY_FEED=", "CONTRACT_BY_FEED="] {
             assert!(!joined.contains(gone), "retired label `{gone}` is back");
         }
@@ -7620,8 +7667,8 @@ data-pull phase, so the system is never blinded mid-trade";
     }
 
     /// 09:05 and 15:47: market_hours is false, the lock is on. Every
-    /// data-destructive action is refused even with force, and a lifecycle
-    /// action (which follows market hours) is not.
+    /// data-destructive action is refused even with force; a lifecycle action
+    /// is refused too, but force still lets it through.
     #[tokio::test]
     async fn test_data_destructive_lock_holds_outside_market_hours_edges() {
         let shell = MockShell {
@@ -7648,12 +7695,77 @@ data-pull phase, so the system is never blinded mid-trade";
             destructive_locked: Some(true),
             ..MockShell::default()
         };
-        let resp = post(&lifecycle, json!({"action": "reboot"})).await;
-        assert_ne!(
-            status_of(&resp),
-            409,
-            "reboot follows market hours, not the wipe lock"
+        for action in [
+            "stop",
+            "reboot",
+            "restart-app",
+            "stop-app",
+            "restart-questdb",
+        ] {
+            let resp = post(&lifecycle, json!({"action": action})).await;
+            assert_eq!(status_of(&resp), 409, "{action}");
+            let err = body_of(&resp)["error"].as_str().unwrap().to_string();
+            assert!(err.contains("09:00-15:52 IST Mon-Fri"), "{action}: {err}");
+            let resp = post(&lifecycle, json!({"action": action, "force": true})).await;
+            assert_eq!(status_of(&resp), 200, "{action} with force");
+        }
+    }
+
+    /// The soft gate's window: 09:00 ≤ t < 15:52 IST, Mon-Fri, as in
+    /// `aws-control.yml`.
+    #[test]
+    fn test_is_capture_window_boundaries() {
+        // 2026-06-01 is a Monday, 2026-06-05 a Friday, 2026-06-06 a Saturday.
+        let cases = [
+            ((1, 3, 29, 59), false), // Mon 08:59:59 IST
+            ((1, 3, 30, 0), true),   // Mon 09:00:00 IST
+            ((1, 3, 44, 59), true),  // Mon 09:14:59 IST
+            ((5, 10, 15, 0), true),  // Fri 15:45:00 IST
+            ((5, 10, 21, 59), true), // Fri 15:51:59 IST
+            ((5, 10, 22, 0), false), // Fri 15:52:00 IST
+            ((6, 5, 30, 0), false),  // Sat 11:00 IST
+        ];
+        for ((d, h, m, sec), blocked) in cases {
+            let utc = Utc.with_ymd_and_hms(2026, 6, d, h, m, sec).unwrap();
+            assert_eq!(is_capture_window(utc), blocked, "{utc}");
+        }
+    }
+
+    /// A box read that failed or timed out is "unknown", never "down"; a box
+    /// that answered keeps its own state, and a stopped box is not "unknown".
+    #[tokio::test]
+    async fn test_view_reports_an_unread_box_as_unknown() {
+        for (state, output, app) in [
+            ("running", "", "unknown"),
+            ("running", "APP=\n", "unknown"),
+            ("running", "APP=active\n", "active"),
+            ("running", "APP=inactive\n", "inactive"),
+            ("stopped", "", ""),
+        ] {
+            let shell = MockShell {
+                instance_state: Ok(state.to_string()),
+                sync_output: output.to_string(),
+                ..MockShell::default()
+            };
+            let resp = post(&shell, json!({"action": "view"})).await;
+            assert_eq!(status_of(&resp), 200);
+            assert_eq!(body_of(&resp)["app"], app, "{state} {output:?}");
+        }
+        // The page paints "unknown" amber and calls the box neither Offline nor
+        // Connected: the live label reads "unknown" with its dot off.
+        assert!(CONSOLE_HTML.contains("cls={active:'ok',unknown:'warn'}[j.app]||'bad'"));
+        assert!(CONSOLE_HTML.contains("setLive(cls==='ok',cls==='warn'&&j.app)"));
+        assert!(CONSOLE_HTML.contains("textContent=t||(on?'Connected':'Offline')"));
+    }
+
+    /// The stop and restart captions name the window the server enforces.
+    #[test]
+    fn test_stop_captions_name_the_enforced_window() {
+        assert_eq!(
+            CONSOLE_HTML.matches("blocked 9:00 AM–3:52 PM IST").count(),
+            2
         );
+        assert!(!CONSOLE_HTML.contains("9:15 AM–3:45 PM"));
     }
 
     #[tokio::test]

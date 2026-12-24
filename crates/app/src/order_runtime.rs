@@ -1823,21 +1823,34 @@ fn apply_safety_boot_outcome(
 /// Wave-12: fail-closed runtime ENOSPC / disk-write halt check.
 ///
 /// O(1) — single `AtomicBool::load(Acquire)` on [`SafetyStateWriter::has_write_failure`].
-/// If the background `tv-safety-state` thread has suffered an on-disk checkpoint
-/// write failure, halts BOTH [`RiskEngine`] (`CorruptSafetyState`) AND
-/// [`OrderManagementSystem`] (`SAFETY_STATE_WRITE_FAILED`, which preserves live
-/// open orders in RAM for exit/reconciliation while blocking every new placement).
+/// While the newest checkpoint could not be written, halts BOTH [`RiskEngine`]
+/// (`CorruptSafetyState`) AND [`OrderManagementSystem`]
+/// (`SAFETY_STATE_WRITE_FAILED`, which preserves live open orders in RAM for
+/// exit/reconciliation while blocking every new placement). The writer keeps
+/// retrying; once a write succeeds the next call ends both halts (2026-12-24),
+/// and any halt they covered is back in force. A corrupt file found at boot is
+/// not one of these: it has no writer, so its halt stays.
 pub fn enforce_safety_writer_halt(
     writer: Option<&tickvault_trading::safety_state::SafetyStateWriter>,
     risk: &mut RiskEngine,
     oms: &mut OrderManagementSystem,
 ) -> bool {
-    if !writer.is_some_and(tickvault_trading::safety_state::SafetyStateWriter::has_write_failure) {
-        return false;
+    let Some(writer) = writer else { return false };
+    if writer.has_write_failure() {
+        risk.halt_safety_state_write_failed();
+        oms.halt_safety_state_write_failed();
+        return true;
     }
-    risk.force_halt_corrupt_state();
-    oms.halt_safety_state_write_failed();
-    true
+    let risk_ended = risk.clear_safety_state_write_failed();
+    let oms_ended = oms.clear_safety_state_write_failed();
+    if risk_ended || oms_ended {
+        info!(
+            risk_halted = risk.is_halted(),
+            oms_halted = oms.is_order_halted(),
+            "trading safety file is written again — the failed-write halt has ended"
+        );
+    }
+    false
 }
 
 /// O(1) revision check; publishes a fresh snapshot to the dedicated

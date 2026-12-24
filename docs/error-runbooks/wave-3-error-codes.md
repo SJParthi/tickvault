@@ -48,6 +48,20 @@ lost page on `reason="send_failed"` (it used to log without counting).
 Running alert-send tasks are on the `tv_telegram_send_tasks_inflight`
 gauge; there is no cap, because a cap would drop or delay a Critical page.
 
+**Since 2026-12-24:** a High or Critical page whose three quick tries fail
+for a reason that can pass (network, 5xx, 429) is no longer dropped there.
+It waits in memory (at most 64 pages) and is re-sent after 5 s, then with a
+doubling wait up to 2 minutes, for up to 15 minutes
+(`crates/core/src/notification/urgent_redelivery.rs`). The page that arrives
+late says "Sent late: first tried at ...". Progress is on
+`tv_telegram_redelivery_total{outcome="queued"|"delivered"|"superseded"|"gave_up"|"queue_full"}`
+(local `/metrics` only). `source = "urgent_redelivery_queued"` (a `warn!`)
+means a page is waiting; `source = "urgent_redelivery_gave_up"` means it is
+lost, and only then is it counted on `reason="send_failed"`. So in a Telegram
+outage the drop counter moves up to about 17 minutes later for these pages.
+A bad token or chat id (4xx) is still counted at once. A crash loses the
+waiting pages; a clean stop tries them once more and counts the rest.
+
 **Severity:** Medium. Drops are visible quality degradation but do not
 breach the zero-tick-loss or order-management envelopes. The
 `tv-telegram-drops` Prometheus alert fires when

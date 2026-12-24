@@ -11,7 +11,7 @@ use tracing::{error, info};
 
 use tickvault_common::error_code::ErrorCode;
 
-use super::{HaltInfo, OrderManagementSystem, now_epoch_us};
+use super::{HaltInfo, OrderManagementSystem, WriteFailureHalt, now_epoch_us, validation};
 use crate::safety_state::{OmsHaltSnapshot, OmsSafetySnapshot};
 
 /// Maps a serialized OMS halt cause string back to a static label so
@@ -72,7 +72,13 @@ impl OrderManagementSystem {
             .collect();
         order_no_aliases.sort();
         let multi_slice_correlations = self.correlations.multi_slice_correlations();
-        let halt = self.halt.as_ref().map(|h| OmsHaltSnapshot {
+        // A failed-write halt is never saved: a file that holds this snapshot
+        // was written, so it must not halt the next boot for good.
+        let halt = match self.write_failure_halt.as_ref() {
+            Some(held) => held.prior.as_ref(),
+            None => self.halt.as_ref(),
+        };
+        let halt = halt.map(|h| OmsHaltSnapshot {
             cause: h.cause.to_owned(),
             detail: h.detail.clone(),
             at_epoch_us: h.at_epoch_us,
@@ -236,6 +242,7 @@ impl OrderManagementSystem {
         self.orders.clear();
         self.order_no_aliases.clear();
         self.correlations.clear();
+        self.write_failure_halt = None;
         self.halt = Some(HaltInfo {
             cause: "CORRUPT_STATE",
             detail: "on-disk trading safety checkpoint failed integrity/schema check — \
@@ -260,7 +267,9 @@ impl OrderManagementSystem {
     /// Unlike [`Self::force_halt_corrupt_state`] (boot-only), this **preserves**
     /// all live open orders, `order_no_aliases`, and `correlations` in RAM so
     /// in-flight fills and cancellations continue to be tracked while blocking
-    /// all new dry-run and live placements/modifications. Idempotent.
+    /// all new dry-run and live placements/modifications. Idempotent. It ends
+    /// when the file is safe again ([`Self::clear_safety_state_write_failed`])
+    /// and keeps the halt it covers.
     pub fn halt_safety_state_write_failed(&mut self) -> bool {
         if self
             .halt
@@ -269,6 +278,9 @@ impl OrderManagementSystem {
         {
             return false;
         }
+        self.write_failure_halt = Some(WriteFailureHalt {
+            prior: self.halt.take(),
+        });
         self.halt = Some(HaltInfo {
             cause: "SAFETY_STATE_WRITE_FAILED",
             detail: "runtime safety-state checkpoint write failed (ENOSPC/EIO) — \
@@ -283,6 +295,40 @@ impl OrderManagementSystem {
             code = ErrorCode::RiskGapPreTrade.code_str(),
             "OMS fail-closed halt engaged (SAFETY_STATE_WRITE_FAILED) — live open orders preserved"
         );
+        true
+    }
+
+    /// Ends a halt set by [`Self::halt_safety_state_write_failed`] once the
+    /// safety file is safe again; the halt it covered (if any) is back in
+    /// force. A `SAFETY_STATE_WRITE_FAILED` halt restored from an older file
+    /// is not one of these and stays. Returns `true` when there was one to end.
+    pub fn clear_safety_state_write_failed(&mut self) -> bool {
+        let Some(held) = self.write_failure_halt.take() else {
+            return false;
+        };
+        self.halt = held.prior;
+        metrics::gauge!("tv_oms_halted").set(if self.halt.is_some() { 1.0 } else { 0.0 });
+        self.state_revision = self.state_revision.wrapping_add(1);
+        true
+    }
+
+    /// A halt that arrives while a failed safety-file write already holds the
+    /// path is kept underneath it, so recovery does not lose it. Returns
+    /// `true` when it was kept (the first one).
+    pub(super) fn hold_under_write_failure(&mut self, cause: &'static str, detail: &str) -> bool {
+        let Some(held) = self.write_failure_halt.as_mut() else {
+            return false;
+        };
+        if held.prior.is_some() {
+            return false;
+        }
+        held.prior = Some(HaltInfo {
+            cause,
+            detail: detail.to_owned(),
+            at_epoch_us: now_epoch_us(),
+        });
+        self.state_revision = self.state_revision.wrapping_add(1);
+        validation::record_halt_engaged_metric(cause);
         true
     }
 }
@@ -700,5 +746,40 @@ mod tests {
         let tracked = oms.order("SYNC-1").expect("tracked");
         assert_eq!(tracked.traded_qty, 75);
         assert!(tracked.needs_reconciliation);
+    }
+
+    #[test]
+    fn test_clear_safety_state_write_failed_restores_the_halt_it_covered() {
+        // No halt underneath: orders pass again, and the file never held it.
+        let mut oms = test_oms();
+        assert!(!oms.clear_safety_state_write_failed(), "nothing to end");
+        assert!(oms.halt_safety_state_write_failed());
+        assert!(!oms.halt_safety_state_write_failed());
+        assert!(oms.is_order_halted());
+        assert!(oms.snapshot_safety_state().halt.is_none());
+        assert!(oms.clear_safety_state_write_failed());
+        assert!(!oms.is_order_halted());
+
+        // A broker halt from before, and one that came during it.
+        let mut before = test_oms();
+        assert!(before.engage_halt("DH-902", "before".to_owned()));
+        assert!(before.halt_safety_state_write_failed());
+        let mut during = test_oms();
+        assert!(during.halt_safety_state_write_failed());
+        assert!(during.engage_halt("DH-902", "during".to_owned()));
+        assert!(!during.engage_halt("DH-903", "second".to_owned()));
+        for oms in [&mut before, &mut during] {
+            let saved = oms.snapshot_safety_state().halt.expect("the broker halt");
+            assert_eq!(saved.cause, "DH-902");
+            assert!(oms.clear_safety_state_write_failed());
+            assert_eq!(oms.halt.as_ref().map(|h| h.cause), Some("DH-902"));
+        }
+
+        // A corrupt file is never recovered this way.
+        let mut corrupt = test_oms();
+        corrupt.force_halt_corrupt_state(1_700_000_000);
+        assert!(!corrupt.halt_safety_state_write_failed());
+        assert!(!corrupt.clear_safety_state_write_failed());
+        assert!(corrupt.is_order_halted());
     }
 }

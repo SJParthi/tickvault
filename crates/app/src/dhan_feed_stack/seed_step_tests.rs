@@ -775,3 +775,121 @@ fn test_step_idle_work_alternates_catch_up_and_silence() {
         );
     }
 }
+
+/// Both replay shapes: yesterday's frames read back in the morning
+/// (`86_400`), and this session's own frames after a mid-session restart
+/// (`0`). The boot instruments are seeded BEFORE the replay, so the replay
+/// marked them as ticked, and a subscribe the vendor silently ignored read
+/// `Exceeded` ("quiet") all day: never counted as never-ticked, never a dead
+/// class, never a resend candidate. The hand-over must forget that delivery
+/// and keep the seeds, the slots and the refusal count.
+#[test]
+fn test_regression_a_replay_never_hides_an_ignored_subscribe_from_the_silence_checks() {
+    const IDS: [u64; 3] = [13, 25, 51];
+    for age_secs in [86_400i64, 0] {
+        let mut ingest = ingest_with_detector(IDS.len());
+        let now_millis =
+            || u64::try_from(chrono::Utc::now().timestamp_millis()).expect("after 1970");
+        for id in IDS {
+            assert!(ingest.seed(id, ExchangeSegment::IdxI, now_millis()));
+        }
+        assert!(
+            !ingest.seed(99, ExchangeSegment::IdxI, now_millis()),
+            "the table is full: one refusal"
+        );
+        let slots = |ingest: &LiveIngest| {
+            let mut out = Vec::new();
+            ingest
+                .detector
+                .scan_silence_slots(now_millis(), |slot, r| out.push((slot, r.key)));
+            out
+        };
+        let slots_before = slots(&ingest);
+
+        // Twelve replayed packets per index: past the 8-sample baseline.
+        let received_secs = chrono::Utc::now().timestamp() - age_secs;
+        let ltt = u32::try_from(received_secs).expect("fits u32 until 2106");
+        let mut frames = Vec::new();
+        for _ in 0..12 {
+            for id in IDS {
+                let sid = u32::try_from(id).expect("fits u32");
+                frames.push((
+                    (frames.len() as u64 + 1) << 21,
+                    received_secs * 1_000_000_000,
+                    WalEndpoint::MainFeed,
+                    bytes::Bytes::copy_from_slice(&ticker_packet(sid, 100.0, ltt)),
+                ));
+            }
+        }
+        let _ = refold_wal_frames(&mut ingest, &frames, &[], None);
+        let late = |ingest: &LiveIngest, id: u64| {
+            report(
+                ingest,
+                (id, ExchangeSegment::IdxI),
+                now_millis() + DEFAULT_SILENCE_FLOOR_MILLIS + 60_000,
+            )
+            .expect("tracked")
+            .verdict
+        };
+        assert_eq!(
+            late(&ingest, 13),
+            SilenceVerdict::Exceeded,
+            "age {age_secs}: control, the replay reached the detector"
+        );
+
+        ingest.finish_wal_replay(false);
+
+        assert_eq!(slots(&ingest), slots_before, "age {age_secs}: same slots");
+        assert_eq!(ingest.detector_refused(), 1, "age {age_secs}: count kept");
+        assert_eq!(
+            ingest.scan_silence(now_millis()),
+            (0, 0),
+            "age {age_secs}: judged from the hand-over, no page at once"
+        );
+
+        // No live packet ever arrives: all three are never-ticked.
+        let scan_at = now_millis() + DEFAULT_SILENCE_FLOOR_MILLIS + 60_000;
+        assert_eq!(ingest.scan_silence(scan_at), (3, 3), "age {age_secs}");
+        let mut classes = ClassLiveness::default();
+        ingest.detector.scan_silence(scan_at, |r| {
+            classes.observe(
+                r.key.1,
+                r.sparse,
+                r.verdict == SilenceVerdict::NeverTicked,
+                r.silent_millis > r.expected_millis,
+            );
+        });
+        assert!(
+            classes.is_dead(segment_class_index(ExchangeSegment::IdxI)),
+            "age {age_secs}: the whole index class is reported dead"
+        );
+        let (book, _rounds) = crate::subscribe_reconcile::SubscribeReconcile::new(false);
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        book.record_subscribed(
+            &tx,
+            &IDS.map(|security_id| SubscribeInstrument {
+                security_id,
+                segment: ExchangeSegment::IdxI,
+            }),
+        );
+        let mut sweep = book.sweep_at(
+            Instant::now()
+                + std::time::Duration::from_secs(
+                    crate::subscribe_reconcile::RECONCILE_DELTA_SECS + 1,
+                ),
+        );
+        ingest
+            .detector
+            .scan_silence_slots(scan_at, |slot, r| sweep.note_at_slot(slot, &r));
+        assert_eq!(
+            sweep.finish_at(36_000, 0).missing,
+            3,
+            "age {age_secs}: the reconcile sees all three missing"
+        );
+
+        // One LIVE packet is delivery; the other two still never ticked.
+        tick(&mut ingest, 13, ltt, now_millis(), 1 << 40);
+        assert_ne!(late(&ingest, 13), SilenceVerdict::NeverTicked);
+        assert_eq!(late(&ingest, 25), SilenceVerdict::NeverTicked);
+    }
+}

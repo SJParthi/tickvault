@@ -5782,8 +5782,8 @@ impl UploadGate<'_> {
         }
     }
 
-    /// The inexpensive scan checks candidate length. Only a selected delete
-    /// reads and verifies the exact raw bytes against the recorded S3 digest.
+    /// The inexpensive scan checks candidate length. A selected delete proves
+    /// it is the uploaded file by identity, else by hashing its raw bytes.
     fn remove(&self, path: &Path) -> std::io::Result<bool> {
         match self {
             // O(1) EXEMPT: periodic retention worker unlinks one selected WAL file, off the feed path.

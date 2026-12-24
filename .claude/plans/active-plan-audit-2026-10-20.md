@@ -3641,3 +3641,71 @@ Revert the pull request; no schema or table change. The storage rules only move 
 
 #### Observability
 Existing lines carry it: `late_topped_up`, `WS-GAP-02` with a truthful cause, `contract universe resolved`, the 15:50 `expiry_scope_audit` row, `tv_calendar_coverage_days_remaining`. No new alarm.
+
+### Wave 35 (2026-12-24): fixes for the confirmed audit findings
+
+Status of this wave: approved by the owner 2026-12-24 ("go ahead", "do everythign now dude okay?").
+
+- [ ] W35-1 Stock options survive a bad index-website morning
+  - Files: crates/app/src/dhan_contract_universe.rs, crates/app/src/dhan_contract_universe/symbol_map_fallback.rs, crates/app/src/dhan_universe.rs
+  - Tests: test_write_fno_underlying_set_keeps_stock_options_without_a_mapping, choose_uses_todays_mapping_whenever_it_reads, choose_prefers_todays_fno_list_to_an_earlier_mapping, choose_takes_the_newest_earlier_day_that_names_a_stock, choose_reports_unavailable_past_the_kept_days, test_refuse_unproven_prices_only_judges_an_earlier_days_map, drop_prices_outside_strikes_keeps_a_price_on_the_edge_strike, carried_spot_labels_keeps_spot_names_and_no_derivative
+- [ ] W35-2 Late contract refusals are counted
+  - Files: crates/app/src/dhan_feed_stack.rs, crates/app/src/dhan_feed_stack/tests/late_contract_slots_tests.rs, crates/app/src/dhan_feed_stack/topup_slots.rs, crates/core/src/websocket/pool_supervisor.rs, crates/core/src/websocket/pool_supervisor/cov_part1_tests.rs, crates/core/src/websocket/pool_supervisor/park_notice.rs
+  - Tests: test_regression_late_topup_refusals_are_counted_by_reason, the_unsubscribed_gauge_counts_unsent_and_unanswered_contracts, the_late_top_up_offers_the_spot_socket_and_freezes_dialed_prices, test_regression_an_805_park_line_says_the_app_redials_by_itself
+- [ ] W35-3 Start retried every 5 minutes until 09:15; capacity refusals recognised
+  - Files: crates/aws-lambdas/src/start_watchdog.rs, crates/aws-lambdas/src/waste_check.rs, crates/aws-lambdas/tests/stop_window_lockstep_guard.rs, crates/common/tests/aws_infra_wiring.rs, deploy/aws/terraform/market-open-readiness-lambda.tf, deploy/aws/terraform/start-watchdog-lambda.tf, docs/error-runbooks/lambda-ops-error-codes.md
+  - Tests: test_regression_sdk_capacity_refusal_is_classified, test_sdk_permission_refusal_is_not_capacity_and_names_its_code, test_is_start_retry_covers_0850_to_0915_ist_only, test_regression_every_check_until_0915_ist_starts_a_box_still_down, test_regression_refused_retry_does_not_page_again, test_regression_retry_leaves_a_box_the_first_check_started_alone, test_retry_respects_the_budget_stop_and_holiday_marker_silently, start_check_retry_slots_match_the_cron
+- [ ] W35-4 Liveness alarms re-arm on a late start
+  - Files: crates/aws-lambdas/src/market_hours_gate.rs, crates/aws-lambdas/src/market_hours_gate/rearm.rs, crates/aws-lambdas/tests/liveness_rearm_wiring_guard.rs, deploy/aws/terraform/market-hours-liveness-alarm.tf, docs/error-runbooks/lambda-ops-error-codes.md
+  - Tests: test_regression_a_box_up_after_0920_is_armed_later_in_the_session, test_armed_alarms_are_never_touched, test_a_failed_alarm_read_arms_nothing, test_not_ready_reason_window_edges, test_not_ready_reason_needs_a_running_box_with_a_known_start, test_is_rearm_only_on_a_literal_true, test_regression_the_gate_re_arms_during_the_session, test_the_gate_may_read_which_alarms_are_disarmed
+- [ ] W35-5 Open-position page says the true times
+  - Files: .claude/triage/error-rules.yaml, crates/app/src/orphan_position_watchdog_boot.rs, crates/app/tests/orphan_position_watchdog_wiring_guard.rs, crates/core/src/notification/events.rs, crates/core/src/notification/mod.rs, crates/core/src/notification/position_check.rs, crates/core/tests/event_formatting_coverage.rs, docs/error-runbooks/phase-0-item-20-error-codes.md
+  - Tests: test_regression_position_pages_carry_the_time_they_are_sent_at, test_special_session_keeps_the_same_lead_and_names_its_own_close, test_exit_advice_says_what_still_trades_and_until_when, test_wave28_orphan_watchdog_muhurat_no_double_fire_and_weekday_preceding_muhurat
+- [ ] W35-6 One outage is one drop in the audit
+  - Files: crates/app/src/dhan_rest_stack.rs, crates/app/src/feed_scoreboard_boot.rs, crates/app/src/ws_audit_consumer.rs, crates/common/src/ws_event_types.rs, crates/core/src/websocket/pool_supervisor.rs, crates/core/src/websocket/pool_supervisor/outage_rows.rs, crates/storage/src/ws_connection_daily_persistence.rs, docs/error-runbooks/ws-event-audit-error-codes.md
+  - Tests: test_regression_failed_redials_write_one_disconnected_row_per_outage, next_close_kind_opens_once_and_recovered_re_arms, test_regression_one_outage_with_many_failed_redials_is_one_episode, test_outage_continued_keeps_the_gap_start_and_reads_as_a_shutdown_close, the_supervisor_reports_connect_and_loss_to_the_sink
+- [ ] W35-7 Cleanup does not re-hash verified segments; seal catch-up at the documented rate
+  - Files: crates/app/src/dhan_universe.rs, crates/storage/src/raw_frame_upload.rs, crates/storage/src/seal_writer_loop.rs, crates/storage/src/seal_writer_runner.rs, crates/storage/src/seal_writer_task.rs, crates/storage/src/wal_segment_move.rs, crates/storage/src/ws_frame_spill.rs, docs/error-runbooks/ws-frame-spill-error-codes.md
+  - Tests: test_regression_an_unchanged_segment_is_deleted_without_hashing_it_again, test_a_segment_without_a_matching_identity_is_still_hashed_before_delete, test_a_marker_without_a_file_identity_still_reads, test_regression_replay_keeps_its_rate_while_live_seals_are_held, test_remove_verified_wal_reuploads_a_same_size_replacement_before_deletion
+- [ ] W35-8 Docker commands bounded at boot; fatal boot errors reach the journal and error files
+  - Files: crates/app/src/boot_fatal.rs, crates/app/src/feed_scoreboard_boot.rs, crates/app/src/infra.rs, crates/app/src/lib.rs, crates/app/src/main.rs, crates/app/src/observability.rs, crates/app/tests/boot_fatal_before_logging.rs, docs/error-runbooks/audit-m3-error-codes.md
+  - Tests: test_regression_compose_up_within_gives_up_on_a_stuck_docker, test_regression_every_host_command_in_infra_has_a_time_limit, test_write_stderr_line_names_the_code_and_the_reason, test_regression_record_returned_boot_error_writes_a_config_failure_to_the_error_files, test_regression_every_exit_before_logging_records_its_reason
+- [ ] W35-9 Portal: unknown is not down, buttons gated to 15:52, QuestDB restart really restarts
+  - Files: crates/aws-lambdas/src/operator_control.rs, crates/aws-lambdas/src/operator_control_action_commands.rs, crates/aws-lambdas/src/operator_control_commands.rs, crates/aws-lambdas/src/operator_control_console.html
+  - Tests: test_view_reports_an_unread_box_as_unknown, test_is_capture_window_boundaries, test_data_destructive_lock_holds_outside_market_hours_edges, test_restart_questdb_calls_the_binary_only_behind_the_version_check, test_view_commands_query_live_tables_grouped_by_feed, console_html_content_pin
+- [ ] W35-10 Cost forecast uses the age of the figure; month checked before the kill
+  - Files: crates/aws-lambdas/src/budget_digest.rs, crates/aws-lambdas/src/budget_killswitch.rs, crates/aws-lambdas/src/budget_spend.rs, crates/aws-lambdas/tests/budget_stop_latch_wiring_guard.rs
+  - Tests: test_regression_forecast_divides_by_the_age_of_the_figure_not_todays_date, test_forecast_days_elapsed_known_unknown_and_month_start, test_stop_line_crossing_date_only_before_month_end, test_digest_stop_line_wording_past_future_and_absent, test_days_elapsed_at_update_counts_from_the_month_start_to_the_stamp, test_regression_a_late_notice_for_last_month_never_stops_the_box, test_a_notice_for_the_current_month_still_stops_latches_and_pages, test_an_ended_month_notice_that_cannot_be_reported_is_an_error
+- [ ] W35-11 Paper trading recovers from a failed safety-file write; refusal streak kept across rounds
+  - Files: crates/app/src/order_runtime.rs, crates/app/tests/wave12_app_hardening.rs, crates/storage/src/tick_spill_replay.rs, crates/storage/src/tick_spill_replay/refusal_streak.rs, crates/trading/src/oms/engine.rs, crates/trading/src/oms/engine/safety_snapshot.rs, crates/trading/src/risk/engine.rs, crates/trading/src/safety_state.rs, docs/error-runbooks/tick-spill-replay-error-codes.md
+  - Tests: test_regression_has_write_failure_clears_on_recovery_and_publish_waits_for_backoff, test_halt_safety_state_write_failed_repeats_change_nothing_and_clear_ends_it, test_clear_safety_state_write_failed_restores_the_halt_it_covered, test_enforce_safety_writer_halt_on_disk_failure_preserves_open_orders, test_regression_a_table_wide_refusal_never_sets_aside_more_than_three_files, test_group_name_splits_by_table_and_keeps_an_odd_name_whole
+- [ ] W35-12 High and Critical pages retried for minutes; data-plan end read and logged
+  - Files: crates/core/src/auth/data_plan_validity.rs, crates/core/src/auth/mod.rs, crates/core/src/auth/token_manager.rs, crates/core/src/auth/types.rs, crates/core/src/notification/mod.rs, crates/core/src/notification/service.rs, crates/core/src/notification/urgent_redelivery.rs, crates/core/src/notification/urgent_redelivery_tests.rs, crates/core/src/test_support.rs, crates/core/src/test_support/metric_totals.rs, docs/error-runbooks/wave-3-error-codes.md
+  - Tests: test_regression_high_page_is_resent_after_the_short_ladder_and_only_once, test_regression_high_episode_first_page_is_resent_without_a_next_event, test_next_episode_message_replaces_the_waiting_page, test_low_page_keeps_the_short_ladder_only, test_long_page_keeps_every_part_after_the_first_failure_in_order, test_retimed_queue_resends_a_page_until_accepted_then_never_again, test_accepted_part_of_a_long_page_is_never_sent_again, test_spent_budget_gives_up_and_counts_each_page_once
+- [ ] W35-13 The morning replay no longer hides a silent subscribe from the silence checks
+  - Files: crates/app/src/dhan_feed_stack.rs, crates/app/src/dhan_feed_stack/seed_step_tests.rs, crates/core/src/pipeline/tick_gap_detector.rs
+  - Tests: test_regression_a_replay_never_hides_an_ignored_subscribe_from_the_silence_checks, test_forget_replayed_ticks_keeps_slots_and_the_refusal_count
+- [ ] W35-14 A build that never becomes ready is replaced by the last proven one, with its config and units
+  - Files: .github/workflows/deploy-aws.yml, crates/app/src/bin/smoke_test.rs, crates/app/src/bin/smoke_test/deploy_backup.rs, crates/app/src/bin/smoke_test/deploy_restore.rs, crates/app/tests/host_tuning_boot_wiring_guard.rs, crates/common/tests/aws_deploy_safety_guard.rs, crates/common/tests/shell_budget_guard.rs, deploy/systemd/tickvault-holiday-gate.service, deploy/systemd/tickvault-host-tuning.service, deploy/systemd/tickvault.service, docs/runbooks/aws-deploy.md, docs/runbooks/aws-disaster-recovery.md
+  - Tests: test_regression_failed_build_is_replaced_by_the_proven_binary_config_and_units, test_regression_build_dead_after_ten_minutes_never_becomes_the_last_good, test_arm_does_not_prove_files_the_running_app_never_loaded, test_first_use_or_damaged_last_good_falls_back_to_the_previous_build, test_regression_deploy_failing_before_the_restart_leaves_the_running_app_alone, test_regression_second_run_never_puts_the_crash_looping_build_back, test_restored_config_keeps_its_time_so_the_build_can_still_be_proven, test_restore_that_cannot_stage_changes_nothing
+- [ ] W35-15 The after-close install waits for its slot, follows the infrastructure apply, and shows red when nothing was installed
+  - Files: .claude/rules/project/market-hours.md, .github/workflows/deploy-aws-after-close.yml, .github/workflows/deploy-aws.yml, .github/workflows/terraform-apply.yml, crates/common/tests/aws_deploy_safety_guard.rs, crates/common/tests/aws_infra_wiring.rs, crates/common/tests/github_workflow_guard.rs, crates/common/tests/shell_budget_guard.rs
+  - Tests: test_regression_after_close_run_that_starts_early_waits_for_its_window, after_close_slots_cover_every_scheduler_delay_up_to_ten_hours, test_regression_app_deploy_follows_terraform_instead_of_stopping_there, test_regression_deploy_and_terraform_wait_out_the_end_of_the_band, test_regression_no_install_starts_in_the_minutes_before_the_market, deploy_reuses_the_binaries_of_the_same_commit
+
+#### Design
+Each item is the smallest change that closes one fault a second agent confirmed in the code (Wave 34 audit, 2026-12-24). No table, endpoint, instance or order-path change. The start retry and the alarm re-arm add timer slots to Lambdas that already exist.
+
+#### Edge Cases
+Reused ids on an earlier day's symbol map (a price outside today's strikes is refused); a lost or repeated page send; a Muhurat or holiday morning; a disk that fails, recovers and fails again; a segment replaced by one of the same size.
+
+#### Failure Modes
+Every fallback logs a coded line. A check that cannot decide keeps the old, safer behaviour: hash before delete, stop on an unreadable mid-month budget notice, leave alarms as they are when their state cannot be read.
+
+#### Test Plan
+Regression tests named above; full CI on the pull request.
+
+#### Rollback
+Revert the pull request; nothing stored changes shape.
+
+#### Observability
+Local counters `tv_dhan_late_topup_refused_total{reason}` and `tv_dhan_contracts_not_subscribed`, a gauge of data-plan days left, and coded log lines. No new page, alarm, filter or EMF name.

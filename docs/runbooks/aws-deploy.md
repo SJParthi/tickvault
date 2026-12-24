@@ -233,7 +233,9 @@ Once this runbook is complete, all future deploys use the
 1. `git push` or tag a release
 2. Actions runs build + smoke test + deploy + monitor
 3. Telegram fires on success or failure
-4. If any step fails, automatic rollback
+4. If the new build fails, the box puts the last build proven healthy back,
+   with its config and systemd units, and starts it (manual form and limits:
+   `aws-disaster-recovery.md` §11)
 
 No more manual steps until the next Dhan credential rotation (once per
 year) or an AWS-side emergency.

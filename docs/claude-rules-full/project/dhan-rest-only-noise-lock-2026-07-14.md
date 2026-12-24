@@ -5620,3 +5620,17 @@ Limitation: the per-segment latch is in RAM, so a restart can page a second time
 **Note (2026-11-21, review fix, no rule change):** "the Muhurat window" in this section is the PUBLISHED session of a calendar Muhurat date, from 15 minutes before its start to 10 minutes after its end (the same widening the feed-time page uses for causes A and B); only a Muhurat date with no published times falls back to 18:00–19:30 IST. The first code judged a fixed 18:00–19:30, which missed an afternoon or late session. A hold the scan cannot hand off (writer thread missing, queue full) logs one `DHAN-LTT-02` line per cause per day, is not counted as held, and is tried again at every 30 s scan; a writer thread that never started logs `DHAN-LTT-02` (`feed_time_writer_missing`) at the drain's start.
 
 **REJECT (§2.24-a):** more than once per segment per IST day per process; firing outside the 09:00–15:40 IST window (or the Muhurat window) or from replay; a page on a `Utc` verdict; a reversion page in `act` mode that does not hand its day to the hold writer; a second `DHAN-FEED-TIME-01` line from the hold hand-off (its failures log `DHAN-LTT-02` only); writing the hold on the drain's per-frame or per-tick path; a new alarm, filter, `ok_actions` or EMF name for it; bringing back the daily notice without a fresh dated quote.
+
+### §2.25 — ONE message a day when the Dhan data plan has 14 days or less left (2026-12-24)
+
+Owner, 2026-12-24 (~15:03 IST), asked with a table of three decisions ending "Do you say yes to all three?", answered: "Yes to all three". The row read: "One phone message a day when 14 days or less are left on the Dhan plan", because "Today it would only go into a log".
+
+| Aspect | Locked value |
+|---|---|
+| When | the plan end Dhan returns in the profile (`dataValidity`) is 14 days or less away, or has passed |
+| How often | at most one a day (IST), kept across restarts by the daily marker folder |
+| Severity | High from 3 days left or fewer, else Medium; names Dhan, the end date and the days left, and says to renew |
+| How | the app's own notification path. No CloudWatch alarm, metric filter or EMF name |
+| Unreadable date | log line only (no page): an unknown date is not a deadline |
+
+REJECT: more than one a day; paging from an unreadable date; a message with no broker name or no date; an alarm or filter for it.

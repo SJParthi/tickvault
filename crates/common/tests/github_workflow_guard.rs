@@ -1733,8 +1733,16 @@ fn deploy_aws_after_close_absorbs_cron_lag_without_weakening_safety_guards() {
     let wf = read(".github/workflows/deploy-aws-after-close.yml");
     assert_contains(
         &wf,
-        r#"[ "$ist_dow" -le 5 ] && [ "$ist_num" -ge 1552 ] && [ "$ist_num" -lt 1730 ]"#,
-        "trading-day [15:52, 17:30) IST window keeps market-hours guard and activates 17:01 slot",
+        r#"[ "$ist_dow" -le 5 ] && [ "$ist_num" -ge 1030 ] && [ "$ist_num" -lt 1730 ]"#,
+        "trading-day [10:30, 17:30) IST window activates the 17:01 slot; an early run waits",
+    );
+    // 2026-12-24: the window opens at 10:30 (was 15:52) only because a run
+    // that starts early sleeps until 15:35 before it reads main or dispatches;
+    // deploy-aws.yml's own guard keeps the install out of 08:40-15:52 IST.
+    assert_contains(
+        &wf,
+        r#"while [ "$((10#$(TZ=Asia/Kolkata date +%H%M)))" -lt 1535 ]; do sleep 60; done"#,
+        "an early run waits for 15:35 IST",
     );
     assert_contains(
         &wf,

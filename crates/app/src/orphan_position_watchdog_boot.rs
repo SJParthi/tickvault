@@ -1,7 +1,9 @@
-//! Phase 0 Item 20 — orphan-position 15:25 IST watchdog **boot runner**.
+//! Phase 0 Item 20 — pre-close orphan-position watchdog **boot runner**.
 //!
 //! The strategy is intraday option-buying — NO overnight derivative
-//! positions are allowed. At **15:25:00 IST** every trading day this
+//! positions are allowed. Every trading day at the regular check time
+//! (`ORPHAN_POSITION_WATCHDOG_TIME_SECS_IST`, 15:40 IST), or 5 minutes
+//! before a Muhurat session ends, this
 //! supervised task:
 //!
 //!  1. Reads the live JWT (degrades — never panics — if absent).
@@ -13,7 +15,9 @@
 //!  5. Fetch-failure / missing-token → CRITICAL degraded Telegram — it is
 //!     **NEVER** reported as "clean" (false-OK avoidance, audit Rule 11).
 //!
-//! The 5-minute headroom before the 15:30 close lets the operator act.
+//! The 5-minute headroom before the close lets the operator act. Every clock
+//! time in the page comes from `position_check_times`, which also sets the
+//! schedule.
 //!
 //! **Why this lives in `app` (not `trading`):** like the retired 15:31
 //! cross-verify runner was (`cross_verify_1m_boot.rs`, deleted PR-C3
@@ -29,8 +33,8 @@
 //!
 //! ## Safety contract (3-agent adversarial review, 2026-06-13)
 //! - **No busy-loop:** a 60s floor-sleep after every run advances past the
-//!   15:25:00 boundary before the next boundary is recomputed (the clock
-//!   helper returns 0 at exactly 15:25:00).
+//!   check-time boundary before the next boundary is recomputed (the clock
+//!   helper returns 0 at exactly that second).
 //! - **No silent death:** the loop body never panics/`unwrap`s and is wrapped
 //!   in a respawn supervisor (mirrors the WS-GAP-05 / DISK-WATCHER-01 pattern)
 //!   — a daily safety gate must not disappear on a single transient fault.
@@ -55,14 +59,14 @@ use tickvault_common::error_code::ErrorCode;
 use tickvault_common::sanitize::capture_rest_error_body;
 use tickvault_common::trading_calendar::TradingCalendar;
 use tickvault_core::auth::token_manager::{TokenHandle, global_token_manager};
-use tickvault_core::notification::{NotificationEvent, NotificationService};
+use tickvault_core::notification::{NotificationEvent, NotificationService, PositionCheckTimes};
 use tickvault_trading::oms::OrderApiClient;
 use tickvault_trading::orphan_position_watchdog::{
     OrphanPositionVerdict, evaluate_orphan_positions, sleep_duration_until_orphan_watchdog,
 };
 
 /// Floor sleep after each run (and each non-trading-day skip) before the
-/// next 15:25 boundary is recomputed. MUST exceed the 1-second window where
+/// next check boundary is recomputed. MUST exceed the 1-second window where
 /// `seconds_until_orphan_watchdog_ist(...) == 0`, so we use a full minute —
 /// this closes the boundary busy-loop (3-agent CRITICAL finding).
 const ORPHAN_WATCHDOG_POST_RUN_FLOOR_SECS: u64 = 60;
@@ -85,7 +89,7 @@ pub fn ist_date_from_utc(now_utc_secs: i64) -> NaiveDate {
     (utc + ChronoDuration::seconds(i64::from(IST_UTC_OFFSET_SECONDS))).date_naive()
 }
 
-/// How the 15:25 IST check obtains its Dhan session (JWT + client id).
+/// How the daily check obtains its Dhan session (JWT + client id).
 ///
 /// Re-home 2026-07-14: the watchdog previously ran ONLY from the Dhan-gated
 /// `spawn_post_market_tasks` family in `main.rs` — dead on `dhan_enabled =
@@ -104,12 +108,12 @@ pub enum WatchdogAuth {
         /// Dhan client id (plain header value — not secret-classed).
         client_id: String,
     },
-    /// Resolve the Dhan session at each 15:25 fire: PREFER the live
+    /// Resolve the Dhan session at each fire: PREFER the live
     /// lane-owned `TokenManager` on `FeedRuntimeState` (fresh across a
     /// runtime lane stop→re-start — the D2c `gauge_token_headroom_secs`
     /// pattern in main.rs), FALL BACK to `global_token_manager()` (the
     /// OnceLock is registered by BOTH the Dhan lane and the Dhan REST
-    /// stack's Phase 2, so a dhan-off boot has it well before 15:25 — but
+    /// stack's Phase 2, so a dhan-off boot has it well before the check — but
     /// it is set-once and would pin a dead boot manager across a runtime
     /// stop→re-start, hence the live-first order). Neither present at fire
     /// time = LOUD degraded Critical page — never a clean signal.
@@ -131,7 +135,7 @@ fn prefer_live_session<T>(live: Option<T>, global_fallback: Option<T>) -> Option
     live.or(global_fallback)
 }
 
-/// Resolve the (JWT handle, client id) pair for one 15:25 fire. `Static` is
+/// Resolve the (JWT handle, client id) pair for one fire. `Static` is
 /// byte-identical to the pre-2026-07-14 signature; `GlobalAtFireTime`
 /// prefers the live lane-owned manager and falls back to the global
 /// OnceLock (both reads deliberately live HERE, not in main.rs — main.rs
@@ -156,29 +160,34 @@ fn resolve_watchdog_session(auth: &WatchdogAuth) -> Option<(TokenHandle, String)
 /// session anywhere (no live lane manager AND no global manager). Pure so
 /// the operator-facing wording is unit-pinned (the 10 Telegram
 /// commandments — plain English, one decision, action verb).
-fn degraded_no_session_message() -> String {
-    "🆘 3:25 PM open-position check could NOT run — no broker session exists. \
-     Check your Dhan app manually before the 3:30 PM close."
-        .to_string()
+fn degraded_no_session_message(times: PositionCheckTimes) -> String {
+    let (at, advice) = (times.check_clock(), times.exit_advice());
+    format!(
+        "🆘 {at} IST open-position check could NOT run — no broker session exists. \
+         Check your Dhan app by hand now. {advice}"
+    )
 }
 
 /// Degraded-arm Telegram wording: a manager exists but holds no active
 /// token at fire time (mint failed / token invalidated). Pure — see
 /// [`degraded_no_session_message`].
-fn degraded_no_token_message() -> String {
-    "🆘 3:25 PM open-position check SKIPPED — no active session token. \
-     Check your Dhan positions manually before the 3:30 PM close."
-        .to_string()
+fn degraded_no_token_message(times: PositionCheckTimes) -> String {
+    let (at, advice) = (times.check_clock(), times.exit_advice());
+    format!(
+        "🆘 {at} IST open-position check SKIPPED — no active session token. \
+         Check your Dhan positions by hand now. {advice}"
+    )
 }
 
 /// Degraded-arm Telegram wording: the positions REST fetch failed after one
 /// retry. `safe_reason` MUST already be redacted via
 /// `capture_rest_error_body` (the caller's contract). Pure — see
 /// [`degraded_no_session_message`].
-fn degraded_fetch_failed_message(safe_reason: &str) -> String {
+fn degraded_fetch_failed_message(safe_reason: &str, times: PositionCheckTimes) -> String {
+    let (at, advice) = (times.check_clock(), times.exit_advice());
     format!(
-        "🆘 3:25 PM open-position check FAILED ({safe_reason}). Could not read \
-         your positions — check Dhan manually before the 3:30 PM close."
+        "🆘 {at} IST open-position check FAILED ({safe_reason}). Could not read \
+         your positions — check Dhan by hand now. {advice}"
     )
 }
 
@@ -187,7 +196,7 @@ fn degraded_fetch_failed_message(safe_reason: &str) -> String {
 /// `spawn_post_market_tasks`. The two call sites are mutually exclusive by
 /// control flow today (the fast arm early-returns before the process-global
 /// block) — this guard is belt-and-braces against future refactors making
-/// both reachable (a double 15:25 page would violate the one-decision-per-
+/// both reachable (a double page would violate the one-decision-per-
 /// Telegram commandment).
 static ORPHAN_WATCHDOG_CLAIMED: AtomicBool = AtomicBool::new(false);
 
@@ -207,7 +216,7 @@ fn reset_orphan_watchdog_claim() {
 
 /// Spawn the supervised orphan-position watchdog. The supervisor catches a
 /// panicked/exited inner loop and respawns it after a backoff, so the daily
-/// 15:25 IST compliance gate can never silently disappear.
+/// compliance gate can never silently disappear.
 ///
 /// `dry_run` only shapes the Telegram wording — this runner is alert-only by
 /// construction (no order/cancel call exists on any path; auto-exit is a
@@ -247,7 +256,7 @@ pub fn spawn_supervised_orphan_position_watchdog(
                         code = ErrorCode::FeedSupervisor01Respawned.code_str(),
                         source = "orphan_watchdog_exited",
                         "orphan watchdog loop exited unexpectedly — respawning \
-                         the daily 15:25 IST open-position safety gate"
+                         the daily open-position safety gate"
                     );
                 }
                 Err(join_err) if join_err.is_panic() => {
@@ -255,7 +264,7 @@ pub fn spawn_supervised_orphan_position_watchdog(
                         code = ErrorCode::FeedSupervisor01Respawned.code_str(),
                         source = "orphan_watchdog_panicked",
                         "orphan watchdog loop PANICKED — respawning the daily \
-                         15:25 IST open-position safety gate"
+                         open-position safety gate"
                     );
                 }
                 // Cancelled (graceful shutdown) — stop supervising.
@@ -267,6 +276,17 @@ pub fn spawn_supervised_orphan_position_watchdog(
     })
 }
 
+/// The check and close times of one IST day: a Muhurat day follows its own
+/// session end, every other day the regular schedule. The one source for both
+/// the sleep below and the clock times in the page.
+fn position_check_times(calendar: &TradingCalendar, day: NaiveDate) -> PositionCheckTimes {
+    calendar
+        .muhurat_session_secs(day)
+        .map_or_else(PositionCheckTimes::regular, |(_start, end)| {
+            PositionCheckTimes::special_session(end)
+        })
+}
+
 /// Computes sleep duration until the next orphan-position compliance check:
 /// `muhurat_end - 5m` on configured Diwali Muhurat trading days, and the
 /// regular pre-close target (`ORPHAN_POSITION_WATCHDOG_TIME_SECS_IST`) on
@@ -275,7 +295,6 @@ fn sleep_duration_until_orphan_watchdog_for_calendar(
     calendar: &TradingCalendar,
     now_utc_secs: i64,
 ) -> Duration {
-    const MUHURAT_PRE_CLOSE_LEAD_SECS: u32 = 300;
     let ist_secs = now_utc_secs.saturating_add(i64::from(IST_UTC_OFFSET_SECONDS));
     let secs_of_day = u32::try_from(ist_secs.rem_euclid(i64::from(SECONDS_PER_DAY))).unwrap_or(0);
     let today_ist = ist_date_from_utc(now_utc_secs);
@@ -284,17 +303,16 @@ fn sleep_duration_until_orphan_watchdog_for_calendar(
     // 1. If TODAY is a Muhurat day, today has ONLY the Muhurat target
     //    (never fall through to today's regular 15:40 target after firing at
     //    15:35 on an early Muhurat like 2026-11-08 14:05-15:40, Wave-28 W27-1).
-    if let Some((_start, end)) = calendar.muhurat_session_secs(today_ist) {
-        let target = end.saturating_sub(MUHURAT_PRE_CLOSE_LEAD_SECS);
+    if calendar.muhurat_session_secs(today_ist).is_some() {
+        let target = position_check_times(calendar, today_ist).check_secs();
         if secs_of_day <= target {
             return Duration::from_secs(u64::from(target - secs_of_day));
         }
         // Past today's Muhurat target: advance to tomorrow's target.
         let tomorrow_target = today_ist
             .succ_opt()
-            .and_then(|d| calendar.muhurat_session_secs(d))
-            .map_or(ORPHAN_POSITION_WATCHDOG_TIME_SECS_IST, |(_s, next_end)| {
-                next_end.saturating_sub(MUHURAT_PRE_CLOSE_LEAD_SECS)
+            .map_or(ORPHAN_POSITION_WATCHDOG_TIME_SECS_IST, |d| {
+                position_check_times(calendar, d).check_secs()
             });
         return Duration::from_secs(u64::from(until_midnight.saturating_add(tomorrow_target)));
     }
@@ -310,9 +328,9 @@ fn sleep_duration_until_orphan_watchdog_for_calendar(
     // 3. Past today's regular target (or today is a weekend/holiday): check if
     //    tomorrow is a Muhurat day before falling back to regular cadence.
     if let Some(tomorrow) = today_ist.succ_opt()
-        && let Some((_start, next_end)) = calendar.muhurat_session_secs(tomorrow)
+        && calendar.muhurat_session_secs(tomorrow).is_some()
     {
-        let target = next_end.saturating_sub(MUHURAT_PRE_CLOSE_LEAD_SECS);
+        let target = position_check_times(calendar, tomorrow).check_secs();
         return Duration::from_secs(u64::from(until_midnight.saturating_add(target)));
     }
     sleep_duration_until_orphan_watchdog(now_utc_secs)
@@ -352,6 +370,7 @@ async fn orphan_watchdog_loop(
         let today_ist = ist_date_from_utc(chrono::Utc::now().timestamp());
         if calendar.is_trading_day(today_ist) || calendar.muhurat_session_secs(today_ist).is_some()
         {
+            let times = position_check_times(&calendar, today_ist);
             // Resolve the Dhan session at fire time. `Static` behaves
             // exactly as the pre-2026-07-14 signature; `GlobalAtFireTime`
             // prefers the live lane-owned manager and falls back to the
@@ -361,7 +380,7 @@ async fn orphan_watchdog_loop(
                 Some((token_handle, client_id)) => {
                     let api =
                         OrderApiClient::new(http.clone(), rest_api_base_url.clone(), client_id);
-                    run_orphan_check_once(&api, &token_handle, &notifier, dry_run).await;
+                    run_orphan_check_once(&api, &token_handle, &notifier, dry_run, times).await;
                 }
                 None => {
                     // Degraded arm (fire-time, no broker session at all —
@@ -372,14 +391,16 @@ async fn orphan_watchdog_loop(
                     error!(
                         code = ErrorCode::OrphanPosition01Detected.code_str(),
                         source = "no_broker_session",
-                        "orphan watchdog: no broker session at 15:25 IST — the \
+                        check_ist = %times.check_clock(),
+                        close_ist = %times.close_clock(),
+                        "orphan watchdog: no broker session at check time — the \
                          orphan-position check could NOT run (no live-lane or \
                          global token manager registered); operator must check \
-                         Dhan manually before the 15:30 close (degraded — NOT \
+                         Dhan manually before the close (degraded — NOT \
                          reported as flat)"
                     );
                     notifier.notify(NotificationEvent::Custom {
-                        message: degraded_no_session_message(),
+                        message: degraded_no_session_message(times),
                     });
                     metrics::counter!("tv_orphan_position_watchdog_fetch_failures_total")
                         .increment(1);
@@ -388,23 +409,24 @@ async fn orphan_watchdog_loop(
         } else {
             info!(
                 date = %today_ist,
-                "orphan watchdog: non-trading day — skipping 15:25 IST check"
+                "orphan watchdog: non-trading day — skipping the open-position check"
             );
         }
 
-        // Floor-sleep past the 15:25:00 minute before recomputing the next
-        // boundary — closes the busy-loop (clock helper returns 0 at 15:25:00).
+        // Floor-sleep past the check minute before recomputing the next
+        // boundary — closes the busy-loop (clock helper returns 0 at the check second).
         tokio::time::sleep(Duration::from_secs(ORPHAN_WATCHDOG_POST_RUN_FLOOR_SECS)).await;
     }
 }
 
-/// One 15:25 IST compliance check. Alert-only (dry-run/sandbox). Never
+/// One daily compliance check. Alert-only (dry-run/sandbox). Never
 /// reports "clean" on a token/fetch failure (false-OK avoidance).
 async fn run_orphan_check_once(
     api: &OrderApiClient,
     token_handle: &TokenHandle,
     notifier: &Arc<NotificationService>,
     dry_run: bool,
+    times: PositionCheckTimes,
 ) {
     metrics::counter!("tv_orphan_position_watchdog_runs_total").increment(1);
 
@@ -417,12 +439,14 @@ async fn run_orphan_check_once(
                 error!(
                     code = ErrorCode::OrphanPosition01Detected.code_str(),
                     source = "no_session_token",
-                    "orphan watchdog: no active session token at 15:25 IST — cannot \
+                    check_ist = %times.check_clock(),
+                    close_ist = %times.close_clock(),
+                    "orphan watchdog: no active session token at check time — cannot \
                      verify open positions; operator must check Dhan manually before \
-                     the 15:30 close (degraded — NOT reported as flat)"
+                     the close (degraded — NOT reported as flat)"
                 );
                 notifier.notify(NotificationEvent::Custom {
-                    message: degraded_no_token_message(),
+                    message: degraded_no_token_message(times),
                 });
                 metrics::counter!("tv_orphan_position_watchdog_fetch_failures_total").increment(1);
                 return;
@@ -437,12 +461,14 @@ async fn run_orphan_check_once(
                 code = ErrorCode::OrphanPosition01Detected.code_str(),
                 source = "positions_fetch_failed",
                 reason = %safe_reason,
-                "orphan watchdog: get_positions FAILED after one retry at 15:25 IST — \
-                 operator must verify open positions manually before the 15:30 close \
+                check_ist = %times.check_clock(),
+                close_ist = %times.close_clock(),
+                "orphan watchdog: get_positions FAILED after one retry — \
+                 operator must verify open positions manually before the close \
                  (degraded — NOT reported as flat)"
             );
             notifier.notify(NotificationEvent::Custom {
-                message: degraded_fetch_failed_message(&safe_reason),
+                message: degraded_fetch_failed_message(&safe_reason, times),
             });
             metrics::counter!("tv_orphan_position_watchdog_fetch_failures_total").increment(1);
             return;
@@ -451,8 +477,11 @@ async fn run_orphan_check_once(
 
     match evaluate_orphan_positions(&positions) {
         OrphanPositionVerdict::NoOrphans => {
-            info!("orphan watchdog: account flat at 15:25 IST — no open positions");
-            notifier.notify(NotificationEvent::OrphanPositionsClean);
+            info!(
+                check_ist = %times.check_clock(),
+                "orphan watchdog: account flat — no open positions"
+            );
+            notifier.notify(NotificationEvent::OrphanPositionsClean { times });
         }
         OrphanPositionVerdict::OrphansDetected {
             count,
@@ -468,14 +497,17 @@ async fn run_orphan_check_once(
                 code = ErrorCode::OrphanPosition01Detected.code_str(),
                 count,
                 total_abs_net_qty,
-                "orphan watchdog: OPEN positions detected at 15:25 IST — operator must \
-                 exit before the 15:30 close"
+                check_ist = %times.check_clock(),
+                close_ist = %times.close_clock(),
+                "orphan watchdog: OPEN positions detected — operator must exit \
+                 before the close"
             );
             notifier.notify(NotificationEvent::OrphanPositionDetected {
                 count,
                 total_abs_net_qty,
                 sample_symbols,
                 dry_run,
+                times,
             });
         }
     }
@@ -543,7 +575,7 @@ mod tests {
     #[test]
     fn test_floor_sleep_exceeds_boundary_zero_window() {
         // The post-run floor MUST be > 1s so we advance past the 1-second
-        // window where the clock helper returns 0 at exactly 15:25:00.
+        // window where the clock helper returns 0 at exactly the check second.
         assert!(ORPHAN_WATCHDOG_POST_RUN_FLOOR_SECS > 1);
     }
 
@@ -651,43 +683,43 @@ mod tests {
     #[test]
     fn test_degraded_no_session_message_wording() {
         // Operator-facing wording pin (10 Telegram commandments): severity
-        // emoji, plain English, the manual action, the 3:30 PM deadline.
-        let msg = degraded_no_session_message();
+        // emoji, plain English, the manual action, the close.
+        let msg = degraded_no_session_message(PositionCheckTimes::regular());
         assert!(msg.starts_with("🆘"), "severity emoji must lead: {msg}");
         assert!(
             msg.contains("could NOT run — no broker session exists"),
             "must say the check could not run: {msg}"
         );
         assert!(
-            msg.contains("Check your Dhan app manually before the 3:30 PM close"),
+            msg.contains("Check your Dhan app by hand now. Act before 3:45 PM IST"),
             "must carry the manual action + deadline: {msg}"
         );
     }
 
     #[test]
     fn test_degraded_no_token_message_wording() {
-        let msg = degraded_no_token_message();
+        let msg = degraded_no_token_message(PositionCheckTimes::regular());
         assert!(msg.starts_with("🆘"), "severity emoji must lead: {msg}");
         assert!(
             msg.contains("SKIPPED — no active session token"),
             "must say why the check was skipped: {msg}"
         );
         assert!(
-            msg.contains("before the 3:30 PM close"),
+            msg.contains("Act before 3:45 PM IST"),
             "must carry the deadline: {msg}"
         );
     }
 
     #[test]
     fn test_degraded_fetch_failed_message_embeds_redacted_reason() {
-        let msg = degraded_fetch_failed_message("timeout after 30s");
+        let msg = degraded_fetch_failed_message("timeout after 30s", PositionCheckTimes::regular());
         assert!(msg.starts_with("🆘"), "severity emoji must lead: {msg}");
         assert!(
             msg.contains("FAILED (timeout after 30s)"),
             "must embed the redacted reason: {msg}"
         );
         assert!(
-            msg.contains("check Dhan manually before the 3:30 PM close"),
+            msg.contains("check Dhan by hand now. Act before 3:45 PM IST"),
             "must carry the manual action + deadline: {msg}"
         );
     }
@@ -738,7 +770,7 @@ mod tests {
             max_orders_per_second: 10,
             nse_holidays: Vec::new(),
             muhurat_trading_dates: vec![
-                // Early Muhurat ending 15:40 -> target 15:35 IST (before regular 15:25/15:40)
+                // Early Muhurat ending 15:40 -> target 15:35 IST (before regular 15:40)
                 tickvault_common::config::MuhuratTradingEntry {
                     date: "2026-11-08".to_owned(),
                     name: "Diwali Muhurat 2026".to_owned(),
@@ -774,7 +806,7 @@ mod tests {
         assert_eq!(sleep_after, Duration::from_secs(expected_to_tomorrow));
 
         // 2) At 10:00 IST on Monday 2026-11-09 (regular trading day right before
-        //    weekday Muhurat 2026-11-10): must target TODAY's regular 15:25 check!
+        //    weekday Muhurat 2026-11-10): must target TODAY's regular 15:40 check!
         let monday_10am_utc = chrono::NaiveDate::from_ymd_opt(2026, 11, 9)
             .unwrap()
             .and_hms_opt(10, 0, 0)
@@ -785,5 +817,45 @@ mod tests {
         let sleep_monday = sleep_duration_until_orphan_watchdog_for_calendar(&cal, monday_10am_utc);
         let expected_today = u64::from(ORPHAN_POSITION_WATCHDOG_TIME_SECS_IST - (10 * 3600));
         assert_eq!(sleep_monday, Duration::from_secs(expected_today));
+
+        // 3) Regression (page sent at 3:40 PM saying "3:25 PM ... before the
+        //    3:30 PM close"): on each kind of day, from 10:00 IST, the second
+        //    the loop wakes at is the clock time every page prints, and the
+        //    deadline it prints is that day's close, 5 minutes later.
+        for (day, at, close) in [
+            (8, "3:35 PM", "3:40 PM"),
+            (9, "3:40 PM", "3:45 PM"),
+            (10, "7:10 PM", "7:15 PM"),
+        ] {
+            let date = chrono::NaiveDate::from_ymd_opt(2026, 11, day).unwrap();
+            let ten_am = date.and_hms_opt(10, 0, 0).unwrap();
+            let now_utc = ten_am.and_utc().timestamp() - i64::from(IST_UTC_OFFSET_SECONDS);
+            let wake = ten_am + sleep_duration_until_orphan_watchdog_for_calendar(&cal, now_utc);
+            assert_eq!(wake.format("%-I:%M %p").to_string(), at, "day {day}");
+
+            let times = position_check_times(&cal, date);
+            for msg in [
+                degraded_no_session_message(times),
+                degraded_no_token_message(times),
+                degraded_fetch_failed_message("timeout", times),
+                NotificationEvent::OrphanPositionDetected {
+                    count: 1,
+                    total_abs_net_qty: 50,
+                    sample_symbols: Vec::new(),
+                    dry_run: true,
+                    times,
+                }
+                .to_message(),
+            ] {
+                assert!(msg.contains(&format!("{at} IST")), "day {day}: {msg}");
+                assert!(
+                    msg.contains(&format!("before {close} IST")),
+                    "day {day}: {msg}"
+                );
+                assert!(!msg.contains("3:25"), "day {day}: {msg}");
+            }
+            let flat = NotificationEvent::OrphanPositionsClean { times }.to_message();
+            assert!(flat.contains(&format!("{at} IST")), "day {day}: {flat}");
+        }
     }
 }

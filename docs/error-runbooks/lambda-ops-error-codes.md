@@ -72,7 +72,8 @@ This is a statement about the **box**, not about our automation.
    what state is it actually in?
 2. Not running in the window → check the EventBridge start rule fired, and
    check for an `InsufficientInstanceCapacity` refusal (the 2026-08-06 class:
-   AZ capacity, which no retry can satisfy).
+   AZ capacity; the start-watchdog retries every 5 minutes from 08:45 to
+   09:15 IST, and only a zone move helps while the zone stays short).
 3. Still running past the stop → `tv_hard_stop_guard` runs hourly and should
    force it; check whether **LAMBDA-START-02** or **LAMBDA-AWS-02** also fired.
 4. A day with no start at all costs a whole trading session and shows as 0h
@@ -89,8 +90,10 @@ Distinct from LAMBDA-START-01 because the remedy differs: there the **box** is
 wrong; here the thing that **fixes** the box is broken.
 
 **Triage**
-1. Read the `reason` field. `InsufficientInstanceCapacity` is the AZ-capacity
-   class — retrying in the same zone cannot succeed. The instance is
+1. Read the `error` field. `InsufficientInstanceCapacity` is the AZ-capacity
+   class — a retry in the same zone fails until AWS frees capacity there. The
+   start-watchdog retries every 5 minutes from 08:45 to 09:15 IST; only its
+   08:45 check pages, each refused retry logs this code. The instance is
    multi-AZ-capable; the zone is selected by a terraform variable.
 2. Any other API error → check IAM on the Lambda's role.
 3. If the box is down and this is firing, the trading session is at risk and
@@ -100,7 +103,7 @@ wrong; here the thing that **fixes** the box is broken.
 
 `ErrorCode::LambdaAws01ReadCallFailed`. Severity **Medium**.
 
-**Fires when:** `DescribeInstances`, `GetMetricData`, or `GetParameter`
+**Fires when:** `DescribeInstances`, `DescribeAlarms`, `GetMetricData`, or `GetParameter`
 errored. The check that depended on it is **degraded**; nothing was changed.
 
 **Triage:** transient AWS errors self-heal on the next invocation. A

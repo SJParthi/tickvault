@@ -1851,11 +1851,18 @@ fn drain_recovered_seals_once<S: SealSink>(
 //   gate, so a flapping database is never fed a backlog.
 // * **Live first.** A step runs only when the live drain left the ring empty.
 //   The step itself runs on the writer's own cycle, so a live seal that
-//   arrives during a replay flush waits in the channel for at most that one
-//   flush: the replay delays the next live cycle by one bounded step, and never
-//   takes a live seal's place.
+//   arrives during a replay flush waits in the channel for that flush, and
+//   never loses its place to a replayed one. A cycle that catches up (next
+//   point) starts no further step past 100 ms, so it holds the next live
+//   cycle for at most that plus one step.
 // * **Rate cap.** At most [`SEAL_REPLAY_SEALS_PER_CYCLE`] seals per writer
-//   cycle (100 ms): ~5,000 seals a second, 541,519 in about two minutes. The
+//   cycle (100 ms): ~5,000 seals a second, 541,519 in about two minutes.
+//   Since 2026-10-21 the live flush is paced to once a second and the ring
+//   holds seals in between, so with live traffic only one cycle a second
+//   found the ring empty and the replay ran at 512 a second, a tenth of this
+//   figure. The runner now counts the steps those held cycles skipped and
+//   takes them on the cycle that empties the ring
+//   (`SEAL_REPLAY_MAX_STEPS_PER_CYCLE`); the average is unchanged. The
 //   figure is deliberately half the writer's measured capacity because the
 //   database's WAL apply lag was still growing on 2026-09-08 (Assumed to hold
 //   today; not re-measured).
@@ -1946,7 +1953,8 @@ fn drain_recovered_seals_once<S: SealSink>(
 /// How long the live writer must flush cleanly before a replay step may run.
 pub const SEAL_REPLAY_HEALTHY_SECS: i64 = 60;
 
-/// Most spilled seals re-ingested per writer cycle (every 100 ms).
+/// Most spilled seals re-ingested per replay step: one step per writer cycle
+/// (every 100 ms), averaged over the cycles that hold live seals.
 pub const SEAL_REPLAY_SEALS_PER_CYCLE: usize = 512;
 
 /// Strikes against one record, at a step of one record and the same position,
@@ -2126,6 +2134,26 @@ impl ReplayOutcome {
             && self.files_parked == 0
             && self.files_rewound == 0
     }
+
+    /// `true` if the step committed seals and nothing went wrong, so another
+    /// step may follow it in the same writer cycle.
+    pub(crate) const fn may_continue(&self) -> bool {
+        self.seals_reingested > 0
+            && !self.flush_failed
+            && self.files_parked == 0
+            && self.files_rewound == 0
+    }
+
+    /// Add a later step of the same writer cycle to this one.
+    pub(crate) fn absorb(&mut self, later: Self) {
+        self.files_staged += later.files_staged;
+        self.seals_reingested += later.seals_reingested;
+        self.records_skipped += later.records_skipped;
+        self.files_archived += later.files_archived;
+        self.flush_failed |= later.flush_failed;
+        self.files_parked += later.files_parked;
+        self.files_rewound += later.files_rewound;
+    }
 }
 
 /// The file being replayed and how far into it the database has confirmed.
@@ -2218,7 +2246,8 @@ struct AwaitingArchive {
 }
 
 /// Mid-session replay of the seal spill. Owned by the seal writer runner and
-/// stepped once per writer cycle, after the live drain.
+/// stepped after the live drain: once per writer cycle, plus the steps that
+/// cycles holding live seals skipped.
 ///
 /// Cold path: runs on the writer loop inside `block_in_place`, never on the
 /// frame drain. Each step opens the staged file, reads at most

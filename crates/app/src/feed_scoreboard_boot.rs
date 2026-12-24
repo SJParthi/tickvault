@@ -1109,8 +1109,50 @@ pub fn parse_ws_events(body: &str) -> Option<Vec<WsAuditEventLite>> {
             market_hours: cols[8].as_bool().unwrap_or(false),
         });
     }
+    fold_outage_continuations(&mut out);
     Some(out)
 }
+
+/// Folds each `outage_continued` row into the `disconnected` row that opened
+/// its outage, so one outage is one episode (2026-12-24). Rows are in ts
+/// order; O(rows), one hash probe per row, cold.
+///
+/// Two facts would otherwise be lost, both toward a day that reads better
+/// than it was:
+/// - An outage that began before the open and was still failing in market
+///   hours is a market-hours drop, so the opening row takes the flag.
+/// - A continuation with no opening row in this day (the row was dropped, or
+///   the outage began the day before) becomes the opening row itself.
+fn fold_outage_continuations(rows: &mut [WsAuditEventLite]) {
+    let mut open: HashMap<(String, String, i64), usize> = HashMap::new();
+    for idx in 0..rows.len() {
+        let row = &rows[idx];
+        let key = (row.feed.clone(), row.ws_type.clone(), row.connection_index);
+        match row.event_kind.as_str() {
+            crate::ws_connection_rollup::EVENT_KIND_DISCONNECTED => {
+                open.insert(key, idx);
+            }
+            EVENT_KIND_OUTAGE_CONTINUED => {
+                if let Some(&first) = open.get(&key) {
+                    let in_market = row.market_hours;
+                    rows[first].market_hours |= in_market;
+                } else {
+                    open.insert(key, idx);
+                    rows[idx].event_kind =
+                        crate::ws_connection_rollup::EVENT_KIND_DISCONNECTED.to_string();
+                }
+            }
+            kind if is_up_kind(kind) => {
+                open.remove(&key);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Wire label of a close or failed redial inside an outage that is already
+/// recorded; pinned to `WsEventKind::OutageContinued` by a test.
+const EVENT_KIND_OUTAGE_CONTINUED: &str = "outage_continued";
 
 /// Parse a distinct-minutes response into an opaque minute-key set. Pure.
 #[must_use]
@@ -1638,10 +1680,11 @@ pub fn collect_correlation_evidence(
         }
         match ev.code.as_str() {
             "RESILIENCE-01"
-                if ev
-                    .stage
-                    .as_deref()
-                    .is_some_and(|stage| RESILIENCE_01_NON_PEER_STAGES.contains(&stage)) => {}
+                if ev.stage.as_deref().is_some_and(|stage| {
+                    // A process refused the WAL folder exits before it dials Dhan.
+                    stage == crate::boot_fatal::WAL_DIR_OWNED
+                        || RESILIENCE_01_NON_PEER_STAGES.contains(&stage)
+                }) => {}
             "RESILIENCE-01" | "RESILIENCE-03" => out.resilience_same_day = true,
             "WS-GAP-09" => match ev.reason.as_deref() {
                 Some("bare_dhan_reset") => out.ws_gap9_bare_ts_nanos.push(ev.ts_ist_nanos),
@@ -4346,6 +4389,60 @@ mod tests {
         assert_eq!(parse_ws_events("not json"), None);
     }
 
+    /// 2026-12-24: a socket down through several failed redials is ONE
+    /// episode, in market hours when any part of it was; the next real drop
+    /// is a second one.
+    #[test]
+    fn test_regression_one_outage_with_many_failed_redials_is_one_episode() {
+        use tickvault_common::ws_event_types::WsEventKind;
+        assert_eq!(
+            WsEventKind::OutageContinued.as_str(),
+            EVENT_KIND_OUTAGE_CONTINUED
+        );
+        let body = r#"{"columns":[],"dataset":[
+            [1784000000000000, "dhan", "main_feed", 0, "disconnected", "main_feed", 805, 0, false, 0],
+            [1784000001000000, "dhan", "main_feed", 0, "dial_failed", "main_feed", -1, 0, false, 0],
+            [1784000001000001, "dhan", "main_feed", 0, "outage_continued", "main_feed", -1, 0, false, 0],
+            [1784000002000000, "dhan", "main_feed", 1, "outage_continued", "main_feed", -1, 0, true, 0],
+            [1784000003000000, "dhan", "main_feed", 1, "outage_continued", "main_feed", -1, 0, true, 0],
+            [1784000004000000, "dhan", "main_feed", 0, "outage_continued", "main_feed", -1, 0, true, 0],
+            [1784000060000000, "dhan", "main_feed", 0, "reconnected", "main_feed", -1, 60, true, 2],
+            [1784000090000000, "dhan", "main_feed", 0, "disconnected", "main_feed", -1, 0, true, 0]
+        ]}"#;
+        let rows = parse_ws_events(body).expect("parse");
+        assert_eq!(rows.len(), 8, "every row is kept");
+        let corr = CorrelationEvidence {
+            scan_complete: true,
+            ..CorrelationEvidence::default()
+        };
+        let episodes: Vec<FeedEpisodeAuditRow> = rows
+            .iter()
+            .filter_map(|r| classify_ws_event_to_episode(r, &corr, 0))
+            .collect();
+        let got: Vec<(i64, i64, i64, bool)> = episodes
+            .iter()
+            .map(|e| {
+                (
+                    e.connection_index,
+                    e.ts_ist_nanos / 1_000,
+                    e.dhan_code,
+                    e.market_hours,
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                // Began before the open, still down inside it: a market drop.
+                (0, 1_784_000_000_000_000, 805, true),
+                // Its opening row is missing: still one episode, not none.
+                (1, 1_784_000_002_000_000, -1, true),
+                // The drop after the reconnect is a second outage.
+                (0, 1_784_000_090_000_000, -1, true),
+            ]
+        );
+    }
+
     #[test]
     fn test_parse_minute_set_from_exec_body() {
         let body =
@@ -4401,6 +4498,11 @@ mod tests {
             let corr = collect_correlation_evidence(&[ev], DAY, true);
             assert!(!corr.resilience_same_day, "{stage} is not peer evidence");
         }
+        // Nor is a second process the WAL folder claim refused at boot.
+        let line = r#"{"timestamp":"2026-07-10T05:05:00Z","code":"RESILIENCE-01","stage":"wal_dir_owned","message":"x"}"#;
+        let ev = parse_errors_jsonl_line(line).expect("parses");
+        let corr = collect_correlation_evidence(&[ev], 20_644, true);
+        assert!(!corr.resilience_same_day, "wal_dir_owned never dialled");
         // A peer stage, no stage, and RESILIENCE-03 with a listed stage all
         // still count.
         for (code, stage) in [

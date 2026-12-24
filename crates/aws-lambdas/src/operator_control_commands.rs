@@ -55,7 +55,11 @@ pub const VIEW_COMMANDS: [&str; 10] = [
     r#"echo "APP=$(systemctl is-active tickvault 2>/dev/null||echo inactive)""#,
     r#"Q='http://127.0.0.1:9000/exp?query=';C='curl -fsS --max-time 1';D='WHERE%20ts%3E%3Ddate_trunc(%27day%27%2Cdateadd(%27m%27%2C330%2Cnow()))';q(){ $C "$Q$1" 2>/dev/null|tail -1;}"#,
     r#"echo "TICKS_TODAY=$(q "SELECT%20count()%20FROM%20ticks%20$D")""#,
-    r#"echo "DEPTH_TODAY=$(q "SELECT%20count()%20FROM%20market_depth%20$D")""#,
+    // 2026-12-24: re-pointed from `market_depth`, which production stopped
+    // writing on 2026-10-10 (`[depth_storage] array_rows = true`), so the
+    // count read 0 on a healthy day. One `market_depth_book` row is one book
+    // side of one packet.
+    r#"echo "DEPTH_TODAY=$(q "SELECT%20count()%20FROM%20market_depth_book%20$D")""#,
     r#"echo "TICKS_BY_FEED=$($C "${Q}SELECT%20feed%2Ccount()%20FROM%20ticks%20$D%20GROUP%20BY%20feed" 2>/dev/null|tail -n +2|tr '\n' ';')""#,
     r#"echo "DEDUP_KEYS=$(q "SELECT%20count()%20FROM%20table_columns(%27ticks%27)%20WHERE%20upsertKey%3Dtrue")""#,
     r"echo ERRORS_BEGIN",

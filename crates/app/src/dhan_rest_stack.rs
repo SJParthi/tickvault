@@ -1124,7 +1124,9 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
                         // A dial FAILED — emphatically not connected.
                         | WsEventKind::DialFailed
                         // An 805 park: the socket is down.
-                        | WsEventKind::OverflowParked => false,
+                        | WsEventKind::OverflowParked
+                        // Still down inside an outage already recorded.
+                        | WsEventKind::OutageContinued => false,
                     };
                     // Health first: it is the operator-facing verdict and
                     // must not depend on the forensic write succeeding.

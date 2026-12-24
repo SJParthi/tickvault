@@ -295,21 +295,23 @@ version back immediately.
 aws ssm start-session --region ap-south-1 --target $INSTANCE_ID
 sudo -i
 
-# 2. Swap the backup binary back
-cd /opt/dlt
-if [ -f bin/tickvault.backup ]; then
-  mv bin/tickvault.backup bin/tickvault
-  systemctl restart tickvault
-else
-  # No backup — download the previous release from S3
-  aws s3 cp s3://tv-prod-cold/deploys/<previous-sha>/tickvault bin/tickvault
-  chmod +x bin/tickvault
-  systemctl restart tickvault
-fi
+# 2. Put the last build proven healthy back (binaries, config, systemd units)
+#    and start it. Exit 87 = running, 88 = still starting, 1 = failed.
+/var/lib/tickvault-deploy-backups/restore --restore-deploy; echo "exit $?"
 ```
 
-The GitHub Actions deploy workflow creates `.backup` automatically before
-each swap — see `.github/workflows/deploy-aws.yml` step 3.
+A failed deploy already runs this by itself. By hand it is for a build that
+passed the deploy and broke later: nothing watches for that after the deploy
+ends. "Proven healthy" means the app was active for 15 minutes on exactly the
+installed files when a later deploy started; without such a build the one
+installed just before the last deploy is used, and the output says so.
+
+If it exits 1, push a `v*.*.*` tag on the last good commit: the deploy
+workflow accepts a tag on any commit already on `main`. The after-close run
+ships the head of `main` again, so follow it with a revert commit.
+
+The restore does not touch the source clone in `/opt/tickvault/repo`, the
+compose `.env`, unit drop-ins or any stored data.
 
 ---
 

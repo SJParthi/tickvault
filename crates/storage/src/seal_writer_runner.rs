@@ -1127,7 +1127,21 @@ pub struct SealWriterRunner {
     /// the largest batch drained, at most `max_drain_per_cycle` seals (it grows
     /// by `reserve_exact`, never by doubling).
     drain_scratch: Vec<BufferedSeal>,
+    /// Replay steps skipped by cycles that held live seals in the ring
+    /// ([`seal_flush_due`]), at most [`SEAL_REPLAY_MAX_STEPS_PER_CYCLE`] - 1.
+    /// Taken by the next cycle that leaves the ring empty.
+    replay_steps_owed: usize,
 }
+
+/// Most replay steps one writer cycle takes: its own, plus the nine that a
+/// second of held cycles (one live flush a second, ten cycles) skipped.
+const SEAL_REPLAY_MAX_STEPS_PER_CYCLE: usize = 10;
+
+/// A cycle starts no further owed replay step once its replay has run this
+/// long (one writer cycle), so live seals wait at most this plus one step.
+const SEAL_REPLAY_CATCH_UP_BUDGET_MS: u64 = 100;
+const SEAL_REPLAY_CATCH_UP_BUDGET: std::time::Duration =
+    std::time::Duration::from_millis(SEAL_REPLAY_CATCH_UP_BUDGET_MS);
 
 /// Seals waiting in the ring at which the live cycle flushes at once,
 /// whatever the time since its last flush. A quarter of
@@ -1198,6 +1212,7 @@ impl SealWriterRunner {
             escalation_pending: spill.escalation_pending(),
             last_live_flush: None,
             drain_scratch: Vec::new(),
+            replay_steps_owed: 0,
             spill,
         })
     }
@@ -1254,6 +1269,7 @@ impl SealWriterRunner {
             escalation_pending: spill.escalation_pending(),
             last_live_flush: None,
             drain_scratch: Vec::new(),
+            replay_steps_owed: 0,
             spill,
         }
     }
@@ -1455,7 +1471,10 @@ impl SealWriterRunner {
         outcome
     }
 
-    /// One live cycle, then at most one mid-session replay step (audit PR15).
+    /// One live cycle, then the mid-session replay (audit PR15): one step,
+    /// plus the steps skipped by the cycles that held live seals since the
+    /// ring was last empty (at most `SEAL_REPLAY_MAX_STEPS_PER_CYCLE` in
+    /// all, and none started past `SEAL_REPLAY_CATCH_UP_BUDGET`).
     ///
     /// The writer loop's tick calls this; the shutdown drain calls
     /// [`Self::run_one_cycle`] alone, so a stopping process never starts
@@ -1479,6 +1498,7 @@ impl SealWriterRunner {
             now_unix_secs,
         );
         let ring_is_empty = self.pipeline.ring_len() == 0;
+        let started = std::time::Instant::now();
         let mut replay = self.replay.step(
             &mut self.writer,
             &self.spill,
@@ -1486,6 +1506,35 @@ impl SealWriterRunner {
             ring_is_empty,
             now_unix_secs,
         );
+        if ring_is_empty {
+            // The held seals are committed, so replaying behind them keeps
+            // the live-first order the empty-ring rule exists for. Stops at
+            // the first step that failed or committed nothing, at the time
+            // budget, or when a live burst is waiting.
+            let mut owed = std::mem::take(&mut self.replay_steps_owed);
+            let mut go_on = replay.may_continue();
+            while go_on
+                && owed > 0
+                && started.elapsed() < SEAL_REPLAY_CATCH_UP_BUDGET
+                && self.queued_seals() < SEAL_FLUSH_MIN_SEALS
+            {
+                let step = self.replay.step(
+                    &mut self.writer,
+                    &self.spill,
+                    &self.spill_dir,
+                    true,
+                    now_unix_secs,
+                );
+                owed -= 1;
+                go_on = step.may_continue();
+                replay.absorb(step);
+            }
+        } else if cycle.drain.ring_seals_popped == 0 {
+            // Held by the pacing, not by a backlog the drain is still working
+            // through.
+            self.replay_steps_owed =
+                (self.replay_steps_owed + 1).min(SEAL_REPLAY_MAX_STEPS_PER_CYCLE - 1);
+        }
         replay.files_rewound += files_rewound;
         (cycle, replay)
     }
@@ -3253,6 +3302,90 @@ mod tests {
         );
         let got: std::collections::BTreeSet<i64> = seen.keys().copied().collect();
         assert_eq!(got, expected, "every seal acknowledged, none invented");
+        cleanup(&spill, &dlq);
+    }
+
+    /// Regression (2026-12-24): with live seals arriving in every cycle the
+    /// paced ring is empty once a second, and the replay took one step of 512
+    /// then, a tenth of the documented ~5,000 a second.
+    #[test]
+    fn test_regression_replay_keeps_its_rate_while_live_seals_are_held() {
+        const STEP: usize = crate::seal_writer_task::SEAL_REPLAY_SEALS_PER_CYCLE;
+        const SECONDS: usize = 5;
+        const SPILLED: u32 = 6_000;
+        let fake = spawn_fake_ilp_server();
+        let config = tickvault_common::config::QuestDbConfig {
+            host: "127.0.0.1".to_string(),
+            http_port: fake.port,
+            pg_port: 1,
+            ilp_port: 1,
+        };
+        let writer = ShadowCandleWriter::new(&config)
+            .expect("writer builds")
+            .with_keyed_for_test(&PR40C_TABLES_KEYED);
+        let (spill, dlq) = temp_pair("replay-rate-held");
+        let mut runner = SealWriterRunner::with_writer_for_test(
+            writer,
+            spill.clone(),
+            dlq.clone(),
+            8_192,
+            8_192,
+            8_192,
+        );
+        let tx = runner.sender();
+        let mut now = jan1_noon_utc();
+        let mut next_offset = 0u32;
+        let mut send = |count: u32| {
+            for _ in 0..count {
+                let bucket = session_bucket(next_offset);
+                next_offset += 1;
+                tx.try_send(mk_seal(13, 0, TfIndex::M1, bucket, 101.5))
+                    .expect("channel has room");
+            }
+        };
+
+        // One refused flush puts the backlog in the spill.
+        fake.outage
+            .store(true, std::sync::atomic::Ordering::Release);
+        send(SPILLED);
+        let (cycle, _) = runner.run_one_cycle_with_replay(now);
+        assert_eq!(cycle.drain.rescued_to_spill, SPILLED as usize);
+        fake.outage
+            .store(false, std::sync::atomic::Ordering::Release);
+
+        // One flush a second until the health gate opens.
+        let mut reingested = 0usize;
+        for _ in 0..120 {
+            now += 1;
+            send(1);
+            reingested = runner.run_one_cycle_with_replay(now).1.seals_reingested;
+            if reingested > 0 {
+                break;
+            }
+        }
+        assert_eq!(reingested, STEP, "nothing was held yet: one step");
+
+        // Ten cycles a second, a live seal in each. The first cycle of a
+        // second flushes and replays; the other nine hold their seal.
+        let mut in_window = 0usize;
+        for _ in 0..=SECONDS {
+            now += 1;
+            for tick in 0..10 {
+                send(1);
+                let (cycle, replay) = runner.run_one_cycle_with_replay(now);
+                assert!(replay.seals_reingested <= SEAL_REPLAY_MAX_STEPS_PER_CYCLE * STEP);
+                if tick > 0 {
+                    assert_eq!(cycle.drain.ring_seals_popped, 0, "held");
+                    assert_eq!(replay.seals_reingested, 0, "live first");
+                }
+                in_window += replay.seals_reingested;
+            }
+        }
+        assert!(
+            in_window > (SECONDS + 1) * STEP,
+            "{in_window} seals in {} s: the held cycles' steps were lost",
+            SECONDS + 1
+        );
         cleanup(&spill, &dlq);
     }
 

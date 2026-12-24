@@ -24,9 +24,11 @@ pub mod coalescer;
 pub mod episode;
 pub mod events;
 pub mod feed_badge;
+pub mod position_check;
 pub mod service;
 pub mod source_badge;
 pub mod summary_writer;
+pub(crate) mod urgent_redelivery;
 
 pub use coalescer::{
     BucketKey, CoalesceDecision, CoalescerConfig, DEFAULT_FLUSH_INTERVAL_SECS, DEFAULT_WINDOW_SECS,
@@ -37,4 +39,5 @@ pub use episode::{
     EpisodeRole, EpisodeState,
 };
 pub use events::{NotificationEvent, Severity};
+pub use position_check::PositionCheckTimes;
 pub use service::NotificationService;

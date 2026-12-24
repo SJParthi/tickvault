@@ -29,6 +29,7 @@ use tickvault_common::error::ApplicationError;
 use tickvault_common::sanitize::{capture_rest_error_body, redact_url_params};
 use tickvault_common::url_join::join_api_url;
 
+use super::data_plan_validity;
 use super::dhan_token_publisher;
 use super::secret_manager;
 use super::token_cache;
@@ -1093,11 +1094,16 @@ impl TokenManager {
             });
         }
 
-        serde_json::from_str(&body_text).map_err(|err| ApplicationError::AuthenticationFailed {
-            // AG5-R2-1: shared wrapper constant — classified as
-            // RestSurfaceDegraded (never a mint) by the watchdog.
-            reason: format!("{PROFILE_PARSE_ERROR_WRAPPER}: {err}"),
-        })
+        let profile: super::types::UserProfileResponse =
+            serde_json::from_str(&body_text).map_err(|err| {
+                ApplicationError::AuthenticationFailed {
+                    // AG5-R2-1: shared wrapper constant — classified as
+                    // RestSurfaceDegraded (never a mint) by the watchdog.
+                    reason: format!("{PROFILE_PARSE_ERROR_WRAPPER}: {err}"),
+                }
+            })?;
+        data_plan_validity::note_data_plan_validity(&profile.data_validity);
+        Ok(profile)
     }
 
     /// Pre-market validation at 08:45 IST.
@@ -4190,6 +4196,44 @@ mod tests {
         );
 
         server_handle.abort();
+    }
+
+    /// Regression: `dataValidity` was parsed off the wire and never read, so
+    /// nothing said a data plan was about to end.
+    #[test]
+    fn test_regression_profile_answer_publishes_the_data_plan_days_left() {
+        let ist = tickvault_common::trading_calendar::ist_offset();
+        let ends_on =
+            chrono::Utc::now().with_timezone(&ist).date_naive() + chrono::Duration::days(200);
+        let body = format!(
+            r#"{{"dhanClientId":"1","tokenValidity":"17/03/2026 23:59","activeSegment":"D","dataPlan":"Active","dataValidity":"{ends_on} 09:37:52.0"}}"#
+        );
+        let totals = crate::test_support::metric_totals::MetricTotals::default();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let profile = metrics::with_local_recorder(&totals, || {
+            runtime.block_on(async {
+                let (url, server_handle) = start_mock_server(200, &body).await;
+                let token = DhanAuthResponseData {
+                    access_token: "jwt".to_string(),
+                    token_type: "Bearer".to_string(),
+                    expires_in: 86400,
+                };
+                let manager =
+                    make_mock_manager(&url, &url, Some(TokenState::from_response(&token)));
+                let profile = manager.get_user_profile().await;
+                server_handle.abort();
+                profile
+            })
+        });
+        assert!(profile.is_ok(), "{profile:?}");
+        let days_left = totals
+            .gauge("tv_dhan_data_plan_days_left")
+            .expect("the gauge is set from the profile answer");
+        // 199 when IST midnight passed between the two clock reads.
+        assert!((199.0..=200.0).contains(&days_left), "{days_left}");
     }
 
     // -----------------------------------------------------------------------

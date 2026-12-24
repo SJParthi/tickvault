@@ -1250,7 +1250,7 @@ fn final_drain_residue(runner: &SealWriterRunner) -> usize {
     runner.ring_len().saturating_add(runner.queued_seals())
 }
 
-/// [`run_cycle`] plus one mid-session replay step, for the loop's tick. The
+/// [`run_cycle`] plus the mid-session replay, for the loop's tick. The
 /// shutdown drain keeps calling [`run_cycle`] alone.
 ///
 /// Also samples [`SealWriterRunner::unwritten_seals`] after the cycle and
