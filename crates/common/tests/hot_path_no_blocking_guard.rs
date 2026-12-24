@@ -97,6 +97,10 @@ const TARGETS: &[Target] = &[
         function: None,
     },
     Target {
+        file: "crates/trading/src/candles/aggregator_cell.rs",
+        function: None,
+    },
+    Target {
         file: "crates/trading/src/candles/seal_ring.rs",
         function: None,
     },

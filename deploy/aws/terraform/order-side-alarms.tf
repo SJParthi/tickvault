@@ -83,6 +83,12 @@
 # =============================================================================
 # ⚠ DORMANT-ALARM LEDGER — 2026-08-09 (observability-blind-spot audit)
 # =============================================================================
+# ⚠ SUPERSEDED, HISTORY ONLY (note 2026-12-24). Neither row below is true
+# today: tv_daily_pnl has been published since 2026-08-10
+# (RiskEngine::daily_loss_state), so daily-loss-breach is LIVE and a green
+# state means a measured figure; order-fill-lag-high was deleted 2026-10-22.
+# cloudwatch_dormant_alarms_guard.rs dropped its rows for both.
+#
 # TWO of the three alarms in this file watch metrics with ZERO production
 # emit sites anywhere in crates/*/src (only #[cfg(test)] fixtures mention
 # them). Verified 2026-08-09 by source scan:

@@ -119,3 +119,59 @@ fn guard_self_test_detects_a_weekday_check_without_the_muhurat_arm() {
     let good = "if [ \"$MUHURAT\" = \"yes\" ] || { [ \"$DOW\" -le 5 ]; }; then";
     assert!(good.contains("[ \"$MUHURAT\" = \"yes\" ] ||"));
 }
+
+/// The manual resize fallback checked Monday to Friday only, so on a weekend or
+/// evening Muhurat session it stopped the box mid-capture (2026-12-24). Runs
+/// the script's own guard block against a fixture calendar.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_regression_resize_script_refuses_a_muhurat_date_and_an_unreadable_calendar() {
+    let script = read("scripts/aws-upgrade-instance.sh");
+    let (_, tail) = script
+        .split_once("log \"Market-hours guard\"\n")
+        .expect("market-hours block");
+    let (block, _) = tail
+        .split_once("\n# ------")
+        .expect("block ends at the next section");
+    let calendar = "[[trading.nse_holidays]]\ndate = \"2027-01-26\"\n\
+                    [[trading.muhurat_trading_dates]]\ndate = \"2027-10-31\"\n";
+    let root = std::env::temp_dir().join(format!("tv-resize-guard-{}", std::process::id()));
+    for (case, (calendar, day, now, in_market)) in [
+        (Some(calendar), "2027-10-29", "5 1200", "1"),
+        (Some(calendar), "2027-10-29", "5 0859", "0"),
+        (Some(calendar), "2027-10-29", "5 0900", "1"),
+        (Some(calendar), "2027-10-29", "5 1552", "1"),
+        (Some(calendar), "2027-10-29", "5 1553", "0"),
+        (Some(calendar), "2027-10-30", "6 1200", "0"),
+        (Some(calendar), "2027-10-31", "7 1815", "1"),
+        (None, "2027-10-30", "6 1200", "1"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = root.join(case.to_string());
+        std::fs::create_dir_all(dir.join("scripts")).expect("fixture");
+        std::fs::create_dir_all(dir.join("config")).expect("fixture");
+        if let Some(calendar) = calendar {
+            std::fs::write(dir.join("config/base.toml"), calendar).expect("fixture");
+        }
+        let body = format!(
+            "set -euo pipefail\nwarn() {{ :; }}\n\
+             date() {{ case \"$1\" in +%F) echo {day};; '+%u %H%M') echo {now};; *) exit 98;; esac; }}\n\
+             {block}\necho \"$IN_MARKET\"\n"
+        );
+        let file = dir.join("scripts/guard.sh");
+        std::fs::write(&file, body).expect("fixture");
+        let out = std::process::Command::new("bash")
+            .args(["--noprofile", "--norc"])
+            .arg(&file)
+            .output()
+            .expect("bash");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            in_market,
+            "{day} {now}: {out:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

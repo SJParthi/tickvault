@@ -325,7 +325,7 @@ fn depth_row(index: u64, capture_seq: i64, ts_nanos: i64) -> DepthRow {
             DEPTH_SIDE_ASK
         },
         level,
-        price: 100.0 + level as f64 * 0.05,
+        price: 100.0 + level as f64 * 0.05, // APPROVED: made-up test price
         quantity: 10 * level,
         orders: level,
         capture_seq,

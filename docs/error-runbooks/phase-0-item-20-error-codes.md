@@ -28,6 +28,21 @@ paths:
 > that day still trade (until 15:45); shares and index contracts expiring that
 > day already stopped normal trading at 15:30. The page takes its clock times
 > from `crates/core/src/notification/position_check.rs`.
+>
+> **Also corrected 2026-12-24 — there is NO auto-exit.** The "Phase 1+" rows
+> and step 4 below ("the watchdog already attempted exit") describe a plan that
+> was never built: the watchdog reads positions and sends a page, and makes no
+> order or cancel call in any mode. With `dry_run = false` the page used to say
+> "Auto-exit attempted"; it now says the app has NOT closed the positions and
+> asks for a manual exit, as in dry-run.
+
+> **⚠ CORRECTED 2026-12-24 (second) — triage step 1 below is wrong about the
+> page.** The Telegram page gives the number of open positions and names at
+> most five, each with its quantity and side. The full list (contract, id,
+> segment, product, net quantity, profit or loss; up to 100) is in the
+> `positions` field of the `ORPHAN-POSITION-01` line in the app log and error
+> files. When a check could not run, the page says so and why; a web page sent
+> back by the broker's gateway no longer makes Telegram refuse that message.
 
 ## ORPHAN-POSITION-01 — open position observed at 15:25 IST
 

@@ -48,7 +48,7 @@ pub(super) const CAUSE_A_FAR_SECS: i64 = 300;
 /// Cause B: scans in a row with frames and no candle (20 × 30 s = 10 min).
 pub(super) const CAUSE_B_SCANS: u32 = 20;
 /// A Muhurat day's trade-time window: the published session, 15 min before
-/// and 10 min after (as 09:15-15:30 widens to 09:00-15:40).
+/// and 10 min after (as 09:15-15:30 widens to the 09:00-15:45 capture window).
 /// One source with the reversion guard's window (review fix 2026-11-21).
 const MUHURAT_WINDOW_LEAD_SECS: u32 = tickvault_storage::ltt_correction::MUHURAT_GUARD_LEAD_SECS;
 const MUHURAT_WINDOW_TAIL_SECS: u32 = tickvault_storage::ltt_correction::MUHURAT_GUARD_TAIL_SECS;
@@ -265,34 +265,56 @@ fn restore_latch_in(
 
 fn run_persist(rx: &Receiver<(NaiveDate, Cause)>) {
     while let Ok((date, cause)) = rx.recv() {
-        if let Some(task) = cause.task()
-            && let Err(err) = crate::daily_task_marker::try_write_daily_marker(task, date)
-        {
-            error!(
-                code = ErrorCode::DhanLtt02RecordUnsettled.code_str(),
-                source = "feed_time_latch_write_failed",
-                cause = cause.label(),
-                %err,
-                "Could not save today's feed-time page latch; a restart today may page again."
-            );
-        }
-        let reason = format!("feed-time page {}", cause.label());
-        if let Err(err) = tickvault_storage::held_days::write_day_marker(
-            std::path::Path::new(tickvault_storage::held_days::HELD_DAYS_DIR),
-            tickvault_storage::held_days::MarkerKind::Hold,
+        persist_one(
             date,
-            tickvault_storage::held_days::today_ist(),
-            &reason,
-        ) {
-            error!(
-                code = ErrorCode::DhanLtt02RecordUnsettled.code_str(),
-                source = "feed_time_hold_write_failed",
-                %date,
-                %err,
-                "Could not hold today out of the archive after the feed-time page. Write \
-                 data/state/held-days/<date>.hold by hand before the evening archive runs."
-            );
-        }
+            cause,
+            |reason| {
+                tickvault_storage::held_days::write_day_marker(
+                    std::path::Path::new(tickvault_storage::held_days::HELD_DAYS_DIR),
+                    tickvault_storage::held_days::MarkerKind::Hold,
+                    date,
+                    tickvault_storage::held_days::today_ist(),
+                    reason,
+                )
+            },
+            |task| crate::daily_task_marker::try_write_daily_marker(task, date),
+        );
+    }
+}
+
+/// Writes one firing's hold, THEN its page latch (2026-12-24 audit). With the
+/// latch first, a crash between the two left a day whose page said it was held
+/// with no hold, and the restored latch stopped the page from ever firing again
+/// to write it. Now that crash costs one repeat page. The latch is written even
+/// when the hold failed: that failure has its own line, and the latch also keeps
+/// new paper entries blocked after a restart (UTC-SAFETY).
+fn persist_one<T>(
+    date: NaiveDate,
+    cause: Cause,
+    write_hold: impl FnOnce(&str) -> std::io::Result<()>,
+    write_latch: impl FnOnce(&'static str) -> std::io::Result<T>,
+) {
+    let reason = format!("feed-time page {}", cause.label());
+    if let Err(err) = write_hold(&reason) {
+        error!(
+            code = ErrorCode::DhanLtt02RecordUnsettled.code_str(),
+            source = "feed_time_hold_write_failed",
+            %date,
+            %err,
+            "Could not hold today out of the archive after the feed-time page. Write \
+             data/state/held-days/<date>.hold by hand before the evening archive runs."
+        );
+    }
+    if let Some(task) = cause.task()
+        && let Err(err) = write_latch(task)
+    {
+        error!(
+            code = ErrorCode::DhanLtt02RecordUnsettled.code_str(),
+            source = "feed_time_latch_write_failed",
+            cause = cause.label(),
+            %err,
+            "Could not save today's feed-time page latch; a restart today may page again."
+        );
     }
 }
 
@@ -365,7 +387,7 @@ impl FeedTimePage {
         ingest.feed_time.window = if let Some((start, end)) = muhurat {
             // The PUBLISHED Muhurat session (review fix 2026-11-21: a fixed
             // 18:00-19:30 window misjudged an afternoon session), widened like
-            // 09:15-15:30 is to 09:00-15:40.
+            // 09:15-15:30 is to 09:00-15:45.
             (
                 start.saturating_sub(MUHURAT_WINDOW_LEAD_SECS),
                 end.saturating_add(MUHURAT_WINDOW_TAIL_SECS),
@@ -617,6 +639,45 @@ mod tests {
         assert_eq!(
             ep.scan(DAY + 1, true, [false; 2], t3)[0],
             Some(Cause::PricesOutsideSession)
+        );
+    }
+
+    /// Regression, 2026-12-24 audit: the latch was saved before the hold, so a
+    /// crash between them left the day unheld for good. The hold goes first,
+    /// the latch is written even when the hold failed, and a reversion hold
+    /// writes no latch.
+    #[test]
+    fn test_regression_persist_one_writes_the_hold_before_the_latch() {
+        let date = ist_day_date(DAY).expect("date");
+        let run = |cause: Cause, hold_ok: bool| {
+            let order = std::cell::RefCell::new(Vec::new());
+            persist_one(
+                date,
+                cause,
+                |reason| {
+                    order.borrow_mut().push(reason.to_string());
+                    if hold_ok {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::other("no space"))
+                    }
+                },
+                |task| {
+                    order.borrow_mut().push(task.to_string());
+                    Ok(())
+                },
+            );
+            order.into_inner()
+        };
+        let both = vec![
+            "feed-time page no_candles".to_string(),
+            TASK_CAUSE_B.to_string(),
+        ];
+        assert_eq!(run(Cause::NoCandles, true), both);
+        assert_eq!(run(Cause::NoCandles, false), both);
+        assert_eq!(
+            run(Cause::FormatReverted, true),
+            vec!["feed-time page dhan_time_format_reverted".to_string()]
         );
     }
 

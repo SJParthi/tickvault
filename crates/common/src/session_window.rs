@@ -9,8 +9,8 @@
 //!
 //! Two constants already named that window —
 //! [`TICK_PERSIST_START_SECS_OF_DAY_IST`] (09:00) and
-//! [`TICK_PERSIST_END_SECS_OF_DAY_IST`] (15:40, **exclusive**, so the last
-//! accepted instant is 15:39:59.999999999) — and **nothing on any write path
+//! [`TICK_PERSIST_END_SECS_OF_DAY_IST`] (15:45, **exclusive**, so the last
+//! accepted instant is 15:44:59.999999999) — and **nothing on any write path
 //! read either of them.** `dhan_feed_stack.rs` says so in its own words:
 //!
 //! > "there is no persistence window GATE on this lane at all —
@@ -52,7 +52,7 @@ const NANOS_PER_SECOND: i64 = 1_000_000_000;
 /// an unknown-receipt refusal means a WAL format we can no longer time-stamp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowVerdict {
-    /// Both stamps are inside [09:00, 15:40) IST. Write it.
+    /// Both stamps are inside [09:00, 15:45) IST. Write it.
     InWindow,
     /// The designated timestamp falls outside the window.
     TsOutOfWindow,
@@ -130,12 +130,41 @@ impl WindowVerdict {
     }
 }
 
-/// True when an IST epoch-nanosecond stamp falls inside [09:00, 15:40) IST.
+/// The regular window as text for a log line, for example
+/// `09:00:00 to 15:45:00 IST (end excluded)`. Written from the two window
+/// constants, so the text always names the window the gate applies (a literal
+/// in the refusal warning still said 15:39:59 after the close moved to 15:45).
+/// Pure, no allocation.
+#[derive(Debug, Clone, Copy)]
+pub struct PersistWindowText;
+
+impl std::fmt::Display for PersistWindowText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (start, end) = (
+            TICK_PERSIST_START_SECS_OF_DAY_IST,
+            TICK_PERSIST_END_SECS_OF_DAY_IST,
+        );
+        write!(
+            f,
+            "{:02}:{:02}:{:02} to {:02}:{:02}:{:02} IST (end excluded)",
+            start / 3_600,
+            start / 60 % 60,
+            start % 60,
+            end / 3_600,
+            end / 60 % 60,
+            end % 60
+        )
+    }
+}
+
+/// True when an IST epoch-nanosecond stamp falls inside
+/// `[TICK_PERSIST_START_SECS_OF_DAY_IST, TICK_PERSIST_END_SECS_OF_DAY_IST)`
+/// (09:00 to 15:45 IST since 2026-12-07).
 ///
-/// The end is EXCLUSIVE, which is what makes this "till 3.39 pm": the last
-/// accepted instant is 15:39:59.999999999. Do not "fix" 56_400 to 56_340
-/// thinking it reads 15:39 — that would discard the entire 15:39 minute,
-/// including the closing-auction prints.
+/// The end is EXCLUSIVE: the last accepted instant is one nanosecond before
+/// it. Do not pull the end constant back a minute to make it read like the
+/// last accepted minute: that would discard that whole minute, including the
+/// closing-auction prints.
 #[inline]
 #[must_use]
 pub fn nanos_in_session_window(ist_nanos: i64) -> bool {
@@ -217,6 +246,46 @@ pub fn nanos_in_any_open_window(ist_nanos: i64, muhurat_active: bool) -> bool {
 #[must_use]
 pub fn row_is_in_an_open_window(ist_nanos: i64) -> bool {
     open_on_row_day_prod::<0>(ist_nanos)
+}
+
+/// Whether the candle opening at `bucket_start_ist_nanos` and `bucket_secs`
+/// long holds the first second of that date's Muhurat session (2026-12-24).
+///
+/// The candle grid is anchored at 09:15, so an evening session opens INSIDE a
+/// longer candle: 18:00 falls in the 10-minute candle of 17:55, the 30-minute
+/// one of 17:45 and the 60-minute one of 17:15. Their starts are in no open
+/// window, so [`row_is_in_an_open_window`] alone refuses them although every
+/// trade in them is a session trade.
+///
+/// The session start is the one published for the ROW's own date, or 18:00 on
+/// a Muhurat date with no published times. O(1), no allocation; the candle
+/// writer asks only for a row the window refused.
+#[must_use]
+pub fn bucket_holds_muhurat_open(bucket_start_ist_nanos: i64, bucket_secs: u32) -> bool {
+    let published = row_date_ist(bucket_start_ist_nanos)
+        .and_then(crate::market_hours::installed_muhurat_session_secs)
+        .map(|(start, _)| start);
+    let session_start = match published {
+        Some(start) => start,
+        None if row_day_had_muhurat(bucket_start_ist_nanos) => {
+            MUHURAT_PERSIST_START_SECS_OF_DAY_IST
+        }
+        None => return false,
+    };
+    bucket_holds_second_of_day(bucket_start_ist_nanos, bucket_secs, session_start)
+}
+
+/// Whether `[bucket start, bucket start + bucket_secs)` holds the instant
+/// `second_of_day` of its own IST day. Pure, O(1).
+fn bucket_holds_second_of_day(
+    bucket_start_ist_nanos: i64,
+    bucket_secs: u32,
+    second_of_day: u32,
+) -> bool {
+    secs_of_day(bucket_start_ist_nanos).is_some_and(|start| {
+        let second = i64::from(second_of_day);
+        start <= second && second < start + i64::from(bucket_secs)
+    })
 }
 
 /// Days from 0001-01-01 (day 1 of the common era) to 1970-01-01.
@@ -480,6 +549,17 @@ pub fn verdict_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression (2026-12-24): the refusal warning named a 15:39:59 end for
+    /// weeks after the window moved to 15:45. The text comes from the window.
+    #[test]
+    fn test_persist_window_text_names_the_window_the_gate_applies() {
+        let text = PersistWindowText.to_string();
+        assert_eq!(text, "09:00:00 to 15:45:00 IST (end excluded)");
+        let end = i64::from(TICK_PERSIST_END_SECS_OF_DAY_IST) * NANOS_PER_SECOND;
+        assert!(nanos_in_session_window(end - 1));
+        assert!(!nanos_in_session_window(end));
+    }
 
     /// Pure callback-injected window evaluator used by unit tests to isolate
     /// per-date Muhurat semantics without touching process-wide `OnceLock` state.
@@ -1258,6 +1338,36 @@ mod tests {
             never_w,
             never_f
         ));
+    }
+
+    #[test]
+    fn test_bucket_holds_second_of_day_at_both_edges() {
+        let at = |h: i64, m: i64| (h * 3_600 + m * 60) * NANOS_PER_SECOND;
+        let six_pm = MUHURAT_PERSIST_START_SECS_OF_DAY_IST;
+        for (start, secs) in [
+            (at(17, 55), 600),
+            (at(17, 45), 1_800),
+            (at(17, 15), 3_600),
+            (at(18, 0), 60),
+        ] {
+            assert!(bucket_holds_second_of_day(start, secs, six_pm), "{start}");
+        }
+        assert!(
+            !bucket_holds_second_of_day(at(17, 50), 600, six_pm),
+            "a bucket ending at 18:00 does not hold 18:00"
+        );
+        assert!(!bucket_holds_second_of_day(at(18, 1), 60, six_pm));
+        assert!(!bucket_holds_second_of_day(-1, 3_600, six_pm));
+    }
+
+    /// No calendar and no Muhurat flag: never. The calendar cases live in
+    /// `crates/storage/tests/muhurat_candle_writer_window.rs`, whose process
+    /// installs one.
+    #[test]
+    fn test_bucket_holds_muhurat_open_is_false_on_an_ordinary_day() {
+        let start = (17 * 3_600 + 55 * 60) * NANOS_PER_SECOND;
+        assert!(!bucket_holds_muhurat_open(start, 600));
+        assert!(!bucket_holds_muhurat_open(-1, 600));
     }
 
     /// The row date is the IST date of the stamp's whole days.

@@ -64,6 +64,8 @@
 #     the "twenty_three" wiring test counts METRIC NAMES across
 #     app-alarms.tf + silent-feed-alarms.tf — a different axis, no
 #     conflict). See aws-budget.md COST NOTE 2026-07-14.
+#     (Note 2026-12-24: tv_daily_pnl is no longer DORMANT, it has been
+#     published since 2026-08-10; order-fill-lag-high was deleted 2026-10-22.)
 
 locals {
   # All alarms publish to the same SNS topic. Single source of truth so
@@ -509,7 +511,7 @@ resource "aws_cloudwatch_metric_alarm" "spill_dir_free_low" {
 # ---------------------------------------------------------------------------
 resource "aws_cloudwatch_metric_alarm" "questdb_wal_suspended" {
   alarm_name          = "tv-${var.environment}-questdb-wal-suspended"
-  alarm_description   = "One or more QuestDB tables are WAL-SUSPENDED. A suspended table keeps ACKing ILP writes and silently does not apply them, so every tick counter reads healthy while rows are lost - this is the ONLY alarm that can see it. Triage: SELECT name, suspended, writerTxn, sequencerTxn, errorTag, errorMessage FROM wal_tables() WHERE suspended = true. The usual cause is a full volume (see tv-<env>-spill-dir-free-low, which should have paged an hour earlier); free space FIRST, because RESUME WAL on a full disk re-suspends immediately. Then ALTER TABLE <name> RESUME WAL. Rows written while suspended are NOT replayed by resuming - check the sequencerTxn/writerTxn gap for how many transactions were behind."
+  alarm_description   = "One or more QuestDB tables are WAL-SUSPENDED. A suspended table keeps ACKing ILP writes and silently does not apply them, so every tick counter reads healthy while rows are lost - this is the ONLY alarm that can see it. Triage: SELECT name, suspended, writerTxn, sequencerTxn, errorTag, errorMessage FROM wal_tables() WHERE suspended = true. The usual cause is a full volume (see tv-<env>-spill-dir-free-low, which should have paged an hour earlier); free space FIRST, because RESUME WAL on a full disk re-suspends immediately. With at least 25% of the disk free the app resumes the table itself, up to 3 times; if it stays suspended, run ALTER TABLE <name> RESUME WAL. Rows written while suspended are NOT replayed by resuming - check the sequencerTxn/writerTxn gap for how many transactions were behind."
   comparison_operator = "GreaterThanOrEqualToThreshold"
   evaluation_periods  = 1
   metric_name         = "tv_questdb_wal_suspended_tables"

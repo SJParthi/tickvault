@@ -68,7 +68,7 @@ fn catchup_dispatches_deploy_only_on_a_trading_day_inside_the_window() {
     let decide = find(&wf, DEPLOY_DAY_LINE, "deploy-day decision");
     let loop_start = find(
         &wf,
-        "for wf in ci.yml bench.yml deploy-aws.yml terraform-apply.yml; do",
+        "for wf in ci.yml bench.yml deploy-aws.yml terraform-apply.yml mutation.yml; do",
         "dispatch loop",
     );
     let skip = find(&wf, DEPLOY_SKIP, "deploy-aws trading-day / window skip");
@@ -99,7 +99,7 @@ fn only_the_deploy_lane_is_held() {
         wf.matches("\"${deploy_day}\" = \"no\"").count(),
         1,
         "{CATCHUP}: only the deploy-aws lane may be held on a non-deploy day; \
-         ci.yml, bench.yml and terraform-apply.yml start no box"
+         ci.yml, bench.yml, terraform-apply.yml and mutation.yml start no box"
     );
     assert_eq!(
         wf.matches("\"${in_window}\" = \"no\"").count(),

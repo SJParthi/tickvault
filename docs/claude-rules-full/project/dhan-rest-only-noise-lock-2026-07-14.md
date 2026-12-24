@@ -1030,6 +1030,10 @@ day: August MTD actual **$48.87**, AWS forecast **$61.51**, ceiling **$130** wit
   needs. Detection is already correct and already pages (`classify_start_failure` names
   the remedy). Automating the remediation needs its own dated quote that says so in as
   many words.
+  *(⚠ CORRECTED 2026-12-24: "already correct" was false. The AWS error text reached
+  `classify_start_failure` as only "service error", so a real capacity refusal read as
+  any other failure and the page said to press Start. Since 2026-12-24 the text carries
+  the AWS code, and the start is tried again every 5 minutes until 9:15 AM IST.)*
 - **An `Errors` alarm catches a Lambda that THROWS.** A Lambda that returns success
   having done nothing useful is invisible to it, because a dropped schedule produces
   no error at all. **CORRECTED 2026-08-25 (same day, by an adversarial re-read):** an
@@ -3720,7 +3724,7 @@ from an existing family, never a new page.
 | `tv_prev_close_store_tick_disagreement_total` | counter, per tick on the stock-option underlying segment | A later Full/Quote packet whose `day_close` CONTRADICTS the held previous close is counted and never applied (first write wins). The field is constant through a session by the vendor's own definition, so a non-zero reading is a corrupt packet — a fact for the identity audit, not an action. |
 | `tv_spot_price_store_future_day_total` | counter | A trade time stamped for a FUTURE trading day is refused at the RAM spot store, symmetric with the stale-day refusal. One clock-fault packet used to pin the slot for the session (later-time-wins); now it cannot. |
 | `WS-GAP-03` + `source = "symbol_map_collision"` | `warn!`, once per artifact parse | A symbol in the mapping artifact resolving to two different `(security_id, segment)` pairs — the I-P1-11 class through the ISIN join. Last row wins deterministically; the count (`tv_dhan_contract_symbol_collisions_total`) says look at the join. Invisible to the three-condition `fell_back_to_indices` filter by construction. |
-| `tv_dhan_feed_drain_frames_total{outcome="length_mismatch"}` | counter, per main-feed packet | The vendor's own `message_length` stamp disagreed with the fixed size the walk decodes on. Counted, never acted on — the depth path has had the same counter since 2026-08-15. UNVERIFIED-LIVE whether Dhan's stamp equals the packet size for every code; a constant non-zero rate means the stamp semantics differ, not that packets are wrong. |
+| `tv_dhan_feed_drain_frames_total{outcome="length_mismatch"}` | counter, per main-feed packet | The vendor's own `message_length` stamp disagreed with the fixed size the walk decodes on. Counted, never acted on — the depth path has had the same counter since 2026-08-15. UNVERIFIED-LIVE whether Dhan's stamp equals the packet size for every code; a constant non-zero rate means the stamp semantics differ, not that packets are wrong. **⚠ MEASURED 2026-12-24:** about 20,000 packets disagreed in one session (19,757 at 09:08 IST, 102 at 09:12, 150 at 09:15 to 09:16), all non-tick, none unparseable or truncated, so a stamp is not always the size. The app now logs each code and stamp once per process at `warn!`; still no page. |
 | `tv_depth_seed_rows_total{outcome="refused_identity_changed"}` | counter, once per boot | A seeded contract id that names a DIFFERENT (expiry, strike, leg) today than at the close it was captured — Dhan documents derivative ids as unstable. Refused per row; the boot dial fills the slot. Joins the `depth_seed_refused` `warn!` fields. |
 | `tv_spill_dir_free_inodes` / `tv_spill_dir_total_inodes` | gauges, every disk-health poll | The spill and WAL tiers write many small files; a volume can exhaust inodes with hundreds of GB free while the byte gauge and its alarm read healthy. The number now exists; alarming it needs a lever. |
 | `GAP-SEC-01` `error!` (empty bearer token, paper mode) | coded log, once at boot | LIVE mode now REFUSES to boot on an empty API bearer token (the feed toggle sits on a publicly funnelled port); paper mode keeps the documented dev passthrough and says so once. Not a page: it is a boot-time configuration fact, and the operator is the one who seeded the value. |
@@ -5042,6 +5046,13 @@ TOKEN ONCE BEFORE IT PARKS". What it changes for pages and alarms:
 - **(iii)** A self-healing main-feed 808 inside 09:15–15:30 can still push
   `tv_dhan_ws_main_reconnect_recovery_max_ms` past the threshold of the
   existing `dhan-main-reconnect-slow` alarm, exactly as an 807 can today.
+- **(i) note, 2026-12-24:** the socket-parked alarm's description and its
+  Telegram sentence said a parked socket returns only on a process restart.
+  That is false for a 805 on a market-data socket: since 2026-10-02 (scope
+  lock, "DEPTH SOCKETS RECOVER ON THEIR OWN AFTER 805" and the main-feed probe)
+  the app tests it again by itself. Both texts now say so. Wording only: same
+  alarm, metric, threshold, dimension and no `ok_actions`; the body still names
+  Dhan.
 - **(iv)** No new alarm, page, EMF name or metric filter. `reason="auth_rejected"`
   rides the existing reconnect counter, and the new
   `tv_token_renew_failure_reused_total` is a plain Prometheus counter that is
@@ -5122,6 +5133,20 @@ review, one row per alarm, is `docs/audits/2026-10-alarm-review.md` (plan item
 | `tv-<env>-errcode-ws-gap-02-swap-emptied-socket` | (5), §2.3m | a depth swap that unsubscribed the old contract and failed to subscribe the new one (`WS-GAP-02`, `source = "swap_emptied_socket"`) | the swap runs only on depth sockets, which are switched off, so the filter cannot match | nothing is needed while depth is off; the main feed's `Resubscribe` has no production sender |
 | `tv-<env>-order-fill-lag-high` | §2a order side | `tv_order_fill_lag_seconds`, which has NO emit site anywhere and ships with `actions_enabled = false` | it could page nobody and measured nothing (recorded dead since 2026-08-25; the deletion recipe was written at the alarm) | `orders-rejected`, `order-path-dropped`, `order-audit-chain-loss`; a fill-lag alarm returns with its emitter at Phase-1 |
 | `tv-<env>-dhan-depth-token-minter-errors` | §10.9 depth account (not a §2 family) | errors of the depth-account token minter | GATED, not deleted: `count = var.dhan_depth_account_enabled ? 1 : 0`, the same switch as its schedule and its not-invoked alarm; the depth account is off, so the function never runs | the alarm comes back with the flag |
+
+**⚠ CORRECTED 2026-12-24 — two reasons in the table above are not true as
+written; no row, alarm or page changes.**
+
+- `depth-rescue-abandoned`: "no depth row is written while depth is off" is
+  false. The dedicated depth sockets write nothing, but the 5-level books inside
+  the main feed's Full packets are still written, tens of millions of rows a day
+  (16,536,128 in one hour, `market_depth_book` 2026-12-23T11). Real loss there
+  still pages: since 2026-11-07 the rows with no raw-log copy are counted on
+  `tv_ticks_lost_total{source="depth_rescue_abandoned"}`, which the existing
+  `ticks-lost-spill` alarm reads, and the rest replay from the raw log.
+- `errcode-ws-gap-02-swap-emptied-socket`: "`Resubscribe` has no production
+  sender" is out of date. The reconcile executor (`subscribe_reconcile.rs`) can
+  send it, off by default (`subscribe_reconcile_auto_resubscribe = false`).
 
 Metrics that leave the EMF selector with them (their only reader was a
 removed alarm): `tv_depth_rebalance_age_secs`, `tv_depth_rescue_abandoned_total`,
@@ -5618,6 +5643,8 @@ Dhan confirmed the Live Market Feed trade time is UTC epoch permanently from 20 
 Limitation: the per-segment latch is in RAM, so a restart can page a second time that day. The hold is written up to 30 s after the page (one scan); a process that dies inside those 30 s writes no hold, and the next start pages and holds again only if the reversion is still visible.
 
 **Note (2026-11-21, review fix, no rule change):** "the Muhurat window" in this section is the PUBLISHED session of a calendar Muhurat date, from 15 minutes before its start to 10 minutes after its end (the same widening the feed-time page uses for causes A and B); only a Muhurat date with no published times falls back to 18:00–19:30 IST. The first code judged a fixed 18:00–19:30, which missed an afternoon or late session. A hold the scan cannot hand off (writer thread missing, queue full) logs one `DHAN-LTT-02` line per cause per day, is not counted as held, and is tried again at every 30 s scan; a writer thread that never started logs `DHAN-LTT-02` (`feed_time_writer_missing`) at the drain's start.
+
+**Note 2026-12-24 (times only, no rule change):** the capture window this section calls "09:00–15:40 IST" ends at **15:45 IST** since the session close moved on 2026-12-07 (`websocket-connection-scope-lock.md` §2026-12-08). The guard reads the window constants, so a reversion page can come until 15:45.
 
 **REJECT (§2.24-a):** more than once per segment per IST day per process; firing outside the 09:00–15:40 IST window (or the Muhurat window) or from replay; a page on a `Utc` verdict; a reversion page in `act` mode that does not hand its day to the hold writer; a second `DHAN-FEED-TIME-01` line from the hold hand-off (its failures log `DHAN-LTT-02` only); writing the hold on the drain's per-frame or per-tick path; a new alarm, filter, `ok_actions` or EMF name for it; bringing back the daily notice without a fresh dated quote.
 

@@ -140,7 +140,7 @@ const SHELL_OPS_FILES: &[(&str, usize)] = &[
     ("scripts/count-current-expiry-universe.sh", 128),
     ("scripts/coverage-gate.sh", 372),
     ("scripts/diagnose-write-amplification.sh", 99),
-    ("scripts/doctor.sh", 298),
+    ("scripts/doctor.sh", 292),
     ("scripts/ensure-aws-cli.sh", 71),
     ("scripts/ensure-ready.sh", 312),
     ("scripts/flaky-detect.sh", 93),
@@ -187,7 +187,7 @@ const SHELL_OPS_FILES: &[(&str, usize)] = &[
 /// rust-only lock first, as for `SHELL_OPS_FILES`.
 const WORKFLOW_RUN_HOOK_LINES: &[(&str, usize)] = &[
     (".claude/hooks/banned-pattern-scanner.sh", 926),
-    (".claude/hooks/boot-symmetry-guard.sh", 116),
+    (".claude/hooks/boot-symmetry-guard.sh", 64),
     (".claude/hooks/data-integrity-guard.sh", 263),
     (".claude/hooks/dedup-latency-scanner.sh", 230),
     (".claude/hooks/dep-freshness-scanner.sh", 7),
@@ -2316,7 +2316,7 @@ fn embedded_shell_and_awk_jq_self_test() {
 const WORKFLOW_RUN_LINE_BUDGET: &[(&str, usize)] = &[
     (".github/workflows/auto-merge.yml", 25),
     (".github/workflows/aws-autopilot.yml", 7),
-    (".github/workflows/aws-control.yml", 264),
+    (".github/workflows/aws-control.yml", 260),
     // 2026-10-30 (PR #2143): 19 → 15. The p99 tail-miss step after the
     // baseline save (+1) is paid by printing the gate summary in one line (−5).
     // 2026-11-07 (same-runner A/B): 15 → 14. The A/B call, the saved-binary
@@ -2327,7 +2327,8 @@ const WORKFLOW_RUN_LINE_BUDGET: &[(&str, usize)] = &[
     (".github/workflows/chaos-nightly.yml", 64),
     (".github/workflows/ci.yml", 293),
     (".github/workflows/claude-integration.yml", 17),
-    (".github/workflows/claude-mobile-command.yml", 2),
+    // 2026-12-24: claude-mobile-command.yml (2) left the table; its two
+    // `git config` lines became GIT_AUTHOR_* / GIT_COMMITTER_* variables.
     (".github/workflows/claude-triage-loop.yml", 6),
     (".github/workflows/dep-freshness-nightly.yml", 82),
     // 2026-12-24: 58 → 49. The wait for 15:35 IST and the Terraform poll are

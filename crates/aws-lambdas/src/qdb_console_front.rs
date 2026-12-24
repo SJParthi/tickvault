@@ -36,15 +36,16 @@
 //! the ported parity tests pin the shared behavior against the
 //! operator-control oracle verdicts.
 //!
-//! Never logs secrets, tokens, or cookie values. Structured JSON log per
-//! request (tracing → CloudWatch, replacing the legacy `print`).
+//! Never logs secrets, tokens, or cookie values (a session appears only as a
+//! short one-way digest). Structured JSON log per request (tracing →
+//! CloudWatch, replacing the legacy `print`).
 
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde_json::{Map, Value, json};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::operator_control::{
     AUTH_FAILURE_LIMIT, AUTH_FAILURE_MAX_SOURCES, AUTH_FAILURE_WINDOW_SECS, AuthFailureGuard,
@@ -86,6 +87,17 @@ pub const STATIC_ALLOWED_PARAMS: [&str; 6] = ["f", "j", "v", "version", "nm", "s
 /// Legacy `_OFFLINE_MSG` — byte-exact (en dash + em dash included).
 pub const OFFLINE_MSG: &str = "tickvault box is offline (auto-stopped outside 08:30–16:30 IST) — \
                                try during market hours";
+
+/// Shown when the relay itself failed (throttled, crashed, timed out or
+/// misconfigured), which says nothing about the box. Until 2026-12-24 this
+/// read as [`OFFLINE_MSG`], even at 11:00 with the box running.
+pub const RELAY_FAILED_MSG: &str = "the console's own relay failed — this says nothing about the \
+                                    tickvault box — try again in a minute";
+
+/// Shown when the device key could not be read, so no key was compared. Until
+/// 2026-12-24 a correct key then read as "wrong key".
+pub const KEY_STORE_MSG: &str =
+    "cannot read the key store right now, so your key was not checked — try again in a minute";
 
 // -------------------------------------------------------- legacy semantics
 
@@ -503,7 +515,10 @@ fn has_valid_signature(secret: &str, prefix: &str, value: &str) -> bool {
 /// True only when an unauthenticated request actually presented a credential
 /// attempt (a non-empty `Authorization` header or a forged/malformed `qdb_sess`
 /// cookie). Plain unauthenticated `GET /` / favicon visits and legitimately
-/// expired browser cookies return `false` so operators never self-lockout.
+/// expired browser cookies return `false` so operators never self-lockout. A
+/// cookie signed with a key that was since rotated cannot be told from a
+/// forgery, so it does count; the 401 then deletes it
+/// ([`login_page_deleting_stale_cookie`]) so the tab stops sending it.
 fn presented_invalid_credential(event: &Value, secret: &str) -> bool {
     let headers = headers_of(event);
     let auth = headers
@@ -605,6 +620,23 @@ fn login_page(status: i64, err: &str) -> Value {
         },
         "body": body,
     })
+}
+
+/// The bare login page for a refused request, which also tells the browser to
+/// delete a session cookie whose signature does not verify.
+///
+/// 2026-12-24: after a key rotation a tab left open kept sending its old
+/// cookie; each request counted as a wrong key, and ten in five minutes shut
+/// the operator out even with the new key. Deleted on the first refusal, the
+/// tab's later requests carry no credential and are not counted. Requests
+/// already in flight at that moment still count.
+fn login_page_deleting_stale_cookie(event: &Value, secret: &str) -> Value {
+    let mut resp = login_page(401, "");
+    let sess = cookie_get(event, "qdb_sess");
+    if !sess.is_empty() && !has_valid_signature(secret, "qdbsess", &sess) {
+        resp["cookies"] = json!(["qdb_sess=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0"]);
+    }
+    resp
 }
 
 /// Legacy `_session_redirect` — 302 / with the fresh `qdb_sess` cookie.
@@ -713,14 +745,15 @@ pub trait FrontDeps {
 }
 
 /// Legacy `_relay` — forward to the back, translate its typed errors,
-/// pass the base64 body through.
+/// pass the base64 body through. Returns the response and the back's (or the
+/// invoke's) error code, `""` when there was none, for the request log.
 async fn relay<D: FrontDeps>(
     deps: &mut D,
     method: &str,
     path: &str,
     raw_query: &str,
     headers: &Map<String, Value>,
-) -> Value {
+) -> (Value, String) {
     let mut fwd_headers = Map::new();
     for (k, v) in headers {
         if matches!(
@@ -739,24 +772,32 @@ async fn relay<D: FrontDeps>(
         }))
         .await;
     let err = back.get("err").cloned().unwrap_or(Value::Null);
-    if err == json!("too_large") {
-        return json_resp(
-            502,
-            &json!({"error": "response too large (>4.1MB) — narrow the query"}),
-        );
+    let err_code = if truthy(&err) {
+        legacy_str(&err)
+    } else {
+        String::new()
+    };
+    if err_code == "too_large" {
+        return (too_large_resp(), err_code);
     }
-    if err == json!("upstream_timeout") {
+    if err_code == "upstream_timeout" {
         // B4 r2 diagnostic honesty: the box was reachable but the request
         // timed out (slow QuestDB or an unframed response) — a 504 gateway
         // timeout, NOT the 503 "box offline" path (which is reserved for a
         // genuine connection refusal / stopped box).
-        return json_resp(
+        let resp = json_resp(
             504,
             &json!({"error": "tickvault box is slow to respond — try again in a moment"}),
         );
+        return (resp, err_code);
     }
-    if truthy(&err) {
-        return json_resp(503, &json!({"error": OFFLINE_MSG}));
+    if !err_code.is_empty() {
+        let msg = if err_code == "box_unreachable" {
+            OFFLINE_MSG
+        } else {
+            RELAY_FAILED_MSG
+        };
+        return (json_resp(503, &json!({"error": msg})), err_code);
     }
     let mut resp_headers = Map::new();
     resp_headers.insert("cache-control".to_string(), json!("no-store"));
@@ -790,10 +831,7 @@ async fn relay<D: FrontDeps>(
         _ => String::new(),
     };
     if body_b64.len() > MAX_BODY_BYTES * 4 / 3 + 8 {
-        return json_resp(
-            502,
-            &json!({"error": "response too large (>4.1MB) — narrow the query"}),
-        );
+        return (too_large_resp(), "too_large".to_string());
     }
     // Legacy `int(back.get("status", 200))` — numbers truncate toward zero,
     // numeric strings parse; a non-numeric value would have RAISED in
@@ -808,30 +846,108 @@ async fn relay<D: FrontDeps>(
         Some(Value::String(s)) => legacy_int(s).map(|n| n as i64).unwrap_or(200),
         Some(_) => 200,
     };
-    json!({
+    let resp = json!({
         "statusCode": status,
         "headers": resp_headers,
         "body": body_b64,
         "isBase64Encoded": true,
-    })
+    });
+    (resp, err_code)
+}
+
+/// The 502 for an answer over the size cap.
+fn too_large_resp() -> Value {
+    json_resp(
+        502,
+        &json!({"error": "response too large (>4.1MB) — narrow the query"}),
+    )
 }
 
 // ---------------------------------------------------------------------- log
 
+/// Hex characters kept of a digest in the log: enough to match lines, never
+/// enough to be used as a credential.
+const LOG_DIGEST_HEX_CHARS: usize = 16;
+
+/// The start of the SHA-256 of `text`, `""` for an empty text.
+fn log_digest(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, text.as_bytes());
+    let mut hex = hex_lower(digest.as_ref());
+    hex.truncate(LOG_DIGEST_HEX_CHARS);
+    hex
+}
+
+/// Decoded size of a response body, in bytes (within 2 for base64 padding).
+fn response_bytes(resp: &Value) -> usize {
+    let len = resp.get("body").and_then(Value::as_str).map_or(0, str::len);
+    if resp.get("isBase64Encoded").is_some_and(truthy) {
+        len / 4 * 3
+    } else {
+        len
+    }
+}
+
 /// Legacy `_log` — one structured JSON line per request. NEVER logs
-/// secrets, tokens, or cookies. (`print` → `tracing::info!`; the bin's JSON
-/// subscriber renders the same CloudWatch-ingestable shape.)
-fn log_req(path: &str, method: &str, outcome: &str, status: i64, sql_head: &str) {
-    let head: String = sql_head.chars().take(200).collect();
-    info!(
-        evt = "qdb_console",
-        path,
-        method,
-        outcome,
-        sql_head = %head,
-        status,
-        "qdb_console request"
-    );
+/// secrets, tokens, or cookies: `session` is a truncated one-way digest of
+/// the cookie. (`print` → `tracing::info!`; the bin's JSON subscriber renders
+/// the same CloudWatch-ingestable shape.)
+///
+/// 2026-12-24: the line also says who asked (`source_ip`, `session`), how long
+/// it took (`elapsed_ms`), how much came back, the relay's error code, and the
+/// whole query's length and digest beside its first 200 characters.
+struct RequestLog {
+    path: String,
+    method: String,
+    source: String,
+    session: String,
+    started: Instant,
+}
+
+impl RequestLog {
+    fn new(event: &Value, path: &str, method: &str, source: &str) -> Self {
+        Self {
+            path: path.to_string(),
+            method: method.to_string(),
+            source: source.to_string(),
+            session: log_digest(&cookie_get(event, "qdb_sess")),
+            started: Instant::now(),
+        }
+    }
+
+    /// A request answered here, without the relay.
+    fn write(&self, outcome: &str, status: i64, sql: &str) {
+        self.write_relayed(outcome, status, sql, 0, "");
+    }
+
+    fn write_relayed(
+        &self,
+        outcome: &str,
+        status: i64,
+        sql: &str,
+        relayed_bytes: usize,
+        back_err: &str,
+    ) {
+        let head: String = sql.chars().take(200).collect();
+        info!(
+            evt = "qdb_console",
+            path = %self.path,
+            method = %self.method,
+            outcome,
+            sql_head = %head,
+            sql_chars = sql.chars().count(),
+            sql_digest = %log_digest(sql),
+            status,
+            back_err,
+            source_ip = %self.source,
+            session = %self.session,
+            elapsed_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            relayed_bytes,
+            "qdb_console request"
+        );
+    }
 }
 
 // ------------------------------------------------------------------- handler
@@ -890,11 +1006,13 @@ pub async fn handle_core<D: FrontDeps>(event: &Value, now_epoch: i128, deps: &mu
         Some(Value::Object(o)) => o.clone(),
         _ => Map::new(),
     };
+    let source = source_ip(event);
+    let req = RequestLog::new(event, &path, &method, &source);
 
     // ---- path-confusion / traversal reject FIRST (before /open, /login,
     // auth, and any classification) — deny-by-default, leaks nothing.
     if bad_path(&path) {
-        log_req(&path, &method, "denied_path", 403, "");
+        req.write("denied_path", 403, "");
         return json_resp(
             403,
             &json!({"error": "path not allowed on the read-only console"}),
@@ -904,10 +1022,9 @@ pub async fn handle_core<D: FrontDeps>(event: &Value, now_epoch: i128, deps: &mu
     // ---- brute-force rate limit parity with operator_control::AuthFailureGuard
     // Checked BEFORE reading the SSM secret so locked-out sources never incur
     // SSM calls.
-    let source = source_ip(event);
     let now_secs = i64::try_from(now_epoch).unwrap_or(i64::MAX);
     if let AuthGate::Refused { retry_after_secs } = deps.auth_failures().check(&source, now_secs) {
-        log_req(&path, &method, "denied_rate_limit", 429, "");
+        req.write("denied_rate_limit", 429, "");
         return json!({
             "statusCode": 429,
             "headers": {
@@ -923,34 +1040,35 @@ pub async fn handle_core<D: FrontDeps>(event: &Value, now_epoch: i128, deps: &mu
     }
 
     let secret = deps.control_secret().await;
+    if secret.is_empty() {
+        // Fail closed: with no key to compare against nobody gets in, and
+        // nothing is counted as a wrong key.
+        req.write("key_store_unreadable", 401, "");
+        return login_page(401, KEY_STORE_MSG);
+    }
 
-    let record_auth_failure = |guard: &AuthFailureGuard, src: &str, now: i64| {
-        if secret.is_empty() {
-            return;
+    let record_auth_failure = |guard: &AuthFailureGuard, src: &str, now: i64| match guard
+        .record_failure(src, now)
+    {
+        AuthFailureRecord::LockedOut => {
+            tracing::error!(
+                code = "LAMBDA-PORTAL-01",
+                source = %src,
+                failures = AUTH_FAILURE_LIMIT,
+                window_secs = AUTH_FAILURE_WINDOW_SECS,
+                "qdb-console-front: source refused after repeated wrong keys (per-container count)"
+            );
         }
-        match guard.record_failure(src, now) {
-            AuthFailureRecord::LockedOut => {
-                tracing::error!(
-                    code = "LAMBDA-PORTAL-01",
-                    source = %src,
-                    failures = AUTH_FAILURE_LIMIT,
-                    window_secs = AUTH_FAILURE_WINDOW_SECS,
-                    "qdb-console-front: source refused after repeated wrong keys (per-container count)"
-                );
-            }
-            AuthFailureRecord::Untracked { untracked_total }
-                if untracked_total.is_power_of_two() =>
-            {
-                tracing::error!(
-                    code = "LAMBDA-PORTAL-01",
-                    source = %src,
-                    untracked_total,
-                    max_sources = AUTH_FAILURE_MAX_SOURCES,
-                    "qdb-console-front: failed-key table full, wrong key not counted"
-                );
-            }
-            AuthFailureRecord::Counted(_) | AuthFailureRecord::Untracked { .. } => {}
+        AuthFailureRecord::Untracked { untracked_total } if untracked_total.is_power_of_two() => {
+            tracing::error!(
+                code = "LAMBDA-PORTAL-01",
+                source = %src,
+                untracked_total,
+                max_sources = AUTH_FAILURE_MAX_SOURCES,
+                "qdb-console-front: failed-key table full, wrong key not counted"
+            );
         }
+        AuthFailureRecord::Counted(_) | AuthFailureRecord::Untracked { .. } => {}
     };
 
     // ---- unauthenticated endpoints: /open (link token) + /login (paste key)
@@ -959,13 +1077,13 @@ pub async fn handle_core<D: FrontDeps>(event: &Value, now_epoch: i128, deps: &mu
             Some(v) if truthy(v) => legacy_str(v),
             _ => String::new(),
         };
-        if !secret.is_empty() && verify_signed(&secret, "qdblink", &tok, now_epoch) {
+        if verify_signed(&secret, "qdblink", &tok, now_epoch) {
             deps.auth_failures().record_success(&source);
-            log_req(&path, &method, "ok", 302, "");
+            req.write("ok", 302, "");
             return session_redirect(&secret, now_epoch);
         }
         record_auth_failure(deps.auth_failures(), &source, now_secs);
-        log_req(&path, &method, "denied_auth", 401, "");
+        req.write("denied_auth", 401, "");
         return login_page(401, "link expired — paste your device key instead");
     }
 
@@ -974,7 +1092,7 @@ pub async fn handle_core<D: FrontDeps>(event: &Value, now_epoch: i128, deps: &mu
             && !raw_body.is_null()
             && !raw_body.is_string()
         {
-            log_req(&path, &method, "denied_invalid_body", 400, "");
+            req.write("denied_invalid_body", 400, "");
             return login_page(400, "invalid request body");
         }
         let raw_len = event
@@ -982,12 +1100,12 @@ pub async fn handle_core<D: FrontDeps>(event: &Value, now_epoch: i128, deps: &mu
             .and_then(Value::as_str)
             .map_or(0, str::len);
         if raw_len > MAX_LOGIN_RAW_BODY_BYTES {
-            log_req(&path, &method, "denied_body_too_large", 413, "");
+            req.write("denied_body_too_large", 413, "");
             return login_page(413, "request body too large");
         }
         let body = body_text(event);
         if body.len() > 4_096 {
-            log_req(&path, &method, "denied_body_too_large", 413, "");
+            req.write("denied_body_too_large", 413, "");
             return login_page(413, "request body too large");
         }
         let ctype = headers_of(event)
@@ -997,13 +1115,13 @@ pub async fn handle_core<D: FrontDeps>(event: &Value, now_epoch: i128, deps: &mu
             .unwrap_or_default()
             .to_lowercase();
         let key = login_key(&body, &ctype);
-        if !secret.is_empty() && !key.is_empty() && ct_eq(&key, &secret) {
+        if !key.is_empty() && ct_eq(&key, &secret) {
             deps.auth_failures().record_success(&source);
-            log_req(&path, &method, "ok", 302, "");
+            req.write("ok", 302, "");
             return session_redirect(&secret, now_epoch);
         }
         record_auth_failure(deps.auth_failures(), &source, now_secs);
-        log_req(&path, &method, "denied_auth", 401, "");
+        req.write("denied_auth", 401, "");
         return login_page(401, "wrong key");
     }
 
@@ -1012,21 +1130,21 @@ pub async fn handle_core<D: FrontDeps>(event: &Value, now_epoch: i128, deps: &mu
         if presented_invalid_credential(event, &secret) {
             record_auth_failure(deps.auth_failures(), &source, now_secs);
         }
-        log_req(&path, &method, "denied_auth", 401, "");
-        return login_page(401, "");
+        req.write("denied_auth", 401, "");
+        return login_page_deleting_stale_cookie(event, &secret);
     }
     deps.auth_failures().record_success(&source);
 
     let kind = classify_path(&method, &path);
     if kind == PathKind::Deny {
-        log_req(&path, &method, "denied_path", 403, "");
+        req.write("denied_path", 403, "");
         return json_resp(
             403,
             &json!({"error": "path not allowed on the read-only console"}),
         );
     }
     if kind == PathKind::Method {
-        log_req(&path, &method, "denied_path", 405, "");
+        req.write("denied_path", 405, "");
         return json_resp(405, &json!({"error": "read-only console: GET/HEAD only"}));
     }
 
@@ -1042,14 +1160,20 @@ pub async fn handle_core<D: FrontDeps>(event: &Value, now_epoch: i128, deps: &mu
                 // Legacy `str(params.get("query", ""))[:200]` — a present
                 // null renders "None" (legacy_str), a missing key "".
                 let head = params.get("query").map(legacy_str).unwrap_or_default();
-                log_req(&path, &method, "denied_sql", status, &head);
+                req.write("denied_sql", status, &head);
                 return rejection;
             }
         };
-        let resp = relay(deps, &method, &path, &raw_query, &headers).await;
+        let (resp, back_err) = relay(deps, &method, &path, &raw_query, &headers).await;
         let status = resp.get("statusCode").and_then(Value::as_i64).unwrap_or(0);
         let outcome = if status >= 502 { "back_error" } else { "ok" };
-        log_req(&path, &method, outcome, status, &capped_query);
+        req.write_relayed(
+            outcome,
+            status,
+            &capped_query,
+            response_bytes(&resp),
+            &back_err,
+        );
         return resp;
     }
 
@@ -1057,10 +1181,10 @@ pub async fn handle_core<D: FrontDeps>(event: &Value, now_epoch: i128, deps: &mu
     // whitelisted param set, NEVER the raw rawQueryString (so
     // `?query=drop...` smuggled onto a static path cannot reach QuestDB).
     let raw_query = build_static_query(&params);
-    let resp = relay(deps, &method, &path, &raw_query, &headers).await;
+    let (resp, back_err) = relay(deps, &method, &path, &raw_query, &headers).await;
     let status = resp.get("statusCode").and_then(Value::as_i64).unwrap_or(0);
     let outcome = if status >= 502 { "back_error" } else { "ok" };
-    log_req(&path, &method, outcome, status, "");
+    req.write_relayed(outcome, status, "", response_bytes(&resp), &back_err);
     resp
 }
 
@@ -1116,7 +1240,15 @@ impl LiveDeps {
                 .and_then(|p| p.value())
                 .map(|v| v.trim().to_string())
                 .unwrap_or_default(),
-            Err(_) => String::new(),
+            Err(err) => {
+                let error = crate::waste_check::sdk_err(err);
+                warn!(
+                    param = %self.control_secret_param,
+                    %error,
+                    "qdb-console-front: could not read the device key; refusing every request"
+                );
+                String::new()
+            }
         }
     }
 }
@@ -1160,9 +1292,21 @@ impl FrontDeps for LiveDeps {
             .await
         {
             Ok(o) => o,
-            Err(_) => return json!({"err": "back_invoke_failed"}),
+            Err(err) => {
+                let error = crate::waste_check::sdk_err(err);
+                warn!(
+                    %error,
+                    "qdb-console-front: could not invoke the relay"
+                );
+                return json!({"err": "back_invoke_failed"});
+            }
         };
-        if out.function_error().is_some() {
+        if let Some(function_error) = out.function_error() {
+            // A crash or a timeout; the relay's own log group has the detail.
+            warn!(
+                function_error,
+                "qdb-console-front: the relay ended with an error"
+            );
             return json!({"err": "back_function_error"});
         }
         let body = out
@@ -2244,6 +2388,135 @@ mod tests {
         // Stronger than the legacy substring asserts: the full oracle
         // message (w3-oracle.json `offline_msg`, en/em dashes included).
         assert_eq!(msg, OFFLINE_MSG);
+    }
+
+    #[tokio::test]
+    async fn test_regression_relay_failure_is_not_reported_as_box_offline() {
+        for code in [
+            "back_not_configured",
+            "back_invoke_failed",
+            "back_function_error",
+            "denied",
+        ] {
+            let mut deps = FakeDeps::with_back(move |_p| json!({"err": code}));
+            let ev = event_full("GET", "/", None, Some(&bearer()), None, None, false);
+            let r = run(&ev, &mut deps).await;
+            assert_eq!(status_of(&r), 503, "{code}");
+            let body: Value = serde_json::from_str(&body_str(&r)).unwrap_or_default();
+            assert_eq!(body["error"], json!(RELAY_FAILED_MSG), "{code}");
+        }
+        assert!(!RELAY_FAILED_MSG.contains("offline"));
+    }
+
+    #[tokio::test]
+    async fn test_regression_unreadable_key_store_is_not_reported_as_a_wrong_key() {
+        let mut deps = FakeDeps::new();
+        deps.secret.clear();
+        let body = legacy_urlencode(&[("key".to_string(), SECRET.to_string())]);
+        for ev in [
+            event_full("POST", "/login", None, None, None, Some(&body), false),
+            event("GET", "/open", Some(&[("tok", "1.a")])),
+            event("GET", "/", None),
+        ] {
+            let r = run(&ev, &mut deps).await;
+            assert_eq!(status_of(&r), 401); // still nobody gets in
+            assert!(body_str(&r).contains(KEY_STORE_MSG));
+            assert!(!body_str(&r).contains("wrong key"));
+        }
+        assert!(deps.back_calls.is_empty());
+        assert_eq!(deps.auth_failures.tracked_sources(), 0);
+    }
+
+    /// After a key rotation an open tab still sends the cookie the old key
+    /// signed. The first refusal deletes it, so the tab cannot reach the limit
+    /// that would also refuse the new key.
+    #[tokio::test]
+    async fn test_regression_stale_cookie_after_a_key_rotation_is_deleted_on_the_first_401() {
+        let mut deps = FakeDeps::new();
+        let old = mint_signed("the-key-before-rotation", "qdbsess", now_epoch() + 3600);
+        let cookie = format!("qdb_sess={old}");
+        let with_cookies = |c: &[&str]| event_full("GET", "/chk", None, None, Some(c), None, false);
+
+        let r = run(&with_cookies(&[cookie.as_str()]), &mut deps).await;
+        assert_eq!(status_of(&r), 401);
+        let cleared = r["cookies"][0].as_str().unwrap_or("").to_string();
+        assert!(cleared.starts_with("qdb_sess=;"), "{cleared}");
+        assert!(cleared.contains("Max-Age=0"), "{cleared}");
+        assert!(cleared.contains("Path=/;"), "{cleared}");
+
+        // The browser drops it: the tab's later requests carry no credential.
+        for _ in 0..(AUTH_FAILURE_LIMIT * 2) {
+            let r = run(&with_cookies(&[]), &mut deps).await;
+            assert_eq!(status_of(&r), 401);
+            assert!(r.get("cookies").is_none());
+        }
+        let body = legacy_urlencode(&[("key".to_string(), SECRET.to_string())]);
+        let login = event_full("POST", "/login", None, None, None, Some(&body), false);
+        assert_eq!(status_of(&run(&login, &mut deps).await), 302);
+
+        // An expired cookie of the current key is left to the browser.
+        let expired = mint_signed(SECRET, "qdbsess", now_epoch() - 5);
+        let cookie = format!("qdb_sess={expired}");
+        let r = run(&with_cookies(&[cookie.as_str()]), &mut deps).await;
+        assert!(r.get("cookies").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_regression_request_log_says_who_asked_how_long_and_what_came_back() {
+        let captured = crate::test_support::Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let sess = mint_signed(SECRET, "qdbsess", now_epoch() + 3600);
+        let cookie = format!("qdb_sess={sess}");
+        let query = format!("SELECT {} FROM ticks LIMIT 5", "a,".repeat(150) + "b");
+        let mut ev = event_full(
+            "GET",
+            "/exec",
+            Some(&[("query", query.as_str())]),
+            None,
+            Some(&[cookie.as_str()]),
+            None,
+            false,
+        );
+        ev["requestContext"]["http"]["sourceIp"] = json!("203.0.113.7");
+        let mut deps = FakeDeps::new();
+        assert_eq!(status_of(&run(&ev, &mut deps).await), 200);
+
+        let log = captured.text();
+        for want in [
+            "source_ip=203.0.113.7".to_string(),
+            format!("session={}", log_digest(&sess)),
+            "elapsed_ms=".to_string(),
+            "relayed_bytes=3".to_string(), // "ok", base64 padded
+            "sql_digest=".to_string(),
+        ] {
+            assert!(log.contains(&want), "{want} missing: {log}");
+        }
+        let chars = log
+            .split("sql_chars=")
+            .nth(1)
+            .and_then(|t| t.split_whitespace().next())
+            .and_then(|t| t.parse::<usize>().ok())
+            .unwrap_or(0);
+        assert!(chars >= query.chars().count(), "{log}");
+        assert!(!log.contains(&sess), "the cookie itself must not be logged");
+        assert!(!log.contains(SECRET));
+
+        // A relay failure names its code; a wrong key names its address.
+        let mut deps = FakeDeps::with_back(|_p| json!({"err": "back_invoke_failed"}));
+        assert_eq!(status_of(&run(&ev, &mut deps).await), 503);
+        let mut wrong = event_full("POST", "/login", None, None, None, Some("key=no"), false);
+        wrong["requestContext"]["http"]["sourceIp"] = json!("203.0.113.8");
+        assert_eq!(status_of(&run(&wrong, &mut deps).await), 401);
+        let log = captured.text();
+        assert!(log.contains("back_err=\"back_invoke_failed\""), "{log}");
+        assert!(log.contains("source_ip=203.0.113.8"), "{log}");
     }
 
     #[tokio::test]

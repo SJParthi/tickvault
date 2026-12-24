@@ -285,11 +285,40 @@ pub fn render_digest_for_reading(
         ];
         return (lines.join("\n"), 0.0);
     }
-    render_digest(
+    let (mut message, pct) = render_digest(
         today_utc,
         reading.actual_usd,
         forecast_days_elapsed(reading.last_updated_unix_secs, now_utc),
-    )
+    );
+    if let Some(line) = figure_age_line(reading.last_updated_unix_secs, now_utc) {
+        message.push('\n');
+        message.push_str(&line);
+    }
+    (message, pct)
+}
+
+/// IST minus UTC, in minutes.
+const IST_OFFSET_MINUTES: i64 = 330;
+const SECS_PER_HOUR: f64 = 3_600.0;
+/// Below this age the line counts hours, above it days.
+const FIGURE_AGE_IN_HOURS_UP_TO: f64 = 48.0;
+
+/// The digest line saying when AWS last refreshed the figure, or `None` when
+/// that time is unknown or in the future. AWS can be two days behind
+/// (measured 2026-11-16), and the message did not say so.
+fn figure_age_line(last_updated_unix_secs: Option<f64>, now_utc: DateTime<Utc>) -> Option<String> {
+    let age_hours =
+        crate::budget_spend::data_age_secs(last_updated_unix_secs, now_utc)? / SECS_PER_HOUR;
+    // APPROVED: whole seconds of a finite, past epoch stamp (checked just above).
+    #[allow(clippy::cast_possible_truncation)]
+    let updated = DateTime::from_timestamp(last_updated_unix_secs? as i64, 0)?;
+    let when = (updated + Duration::minutes(IST_OFFSET_MINUTES)).format("%-d %b, %-I:%M %p IST");
+    let age = if age_hours < FIGURE_AGE_IN_HOURS_UP_TO {
+        format!("{age_hours:.0} hours old")
+    } else {
+        format!("{:.1} days old", age_hours / 24.0)
+    };
+    Some(format!("_Figure as of_: {when} ({age})"))
 }
 
 /// The success return — legacy parity: `{'ok': True, 'mtd_usd': .., 'pct': ..}`,
@@ -602,6 +631,32 @@ mod tests {
             msg.contains("_Stop line_:   $66 est. crossed on 29 Dec, before month end"),
             "{msg}"
         );
+    }
+
+    #[test]
+    fn test_regression_digest_says_how_old_the_figure_is() {
+        // Refreshed 3 Jan 06:00 UTC, read on 5 Jan 13:00 UTC.
+        let reading = crate::budget_spend::SpendReading {
+            actual_usd: 4.0,
+            last_updated_unix_secs: Some(stamp(2027, 1, 3, 6)),
+        };
+        let (msg, _) = render_digest_for_reading(at(2027, 1, 5, 13), reading);
+        assert!(
+            msg.ends_with("\n_Figure as of_: 3 Jan, 11:30 AM IST (2.3 days old)"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn test_figure_age_line_hours_unknown_and_future() {
+        let now = at(2027, 1, 5, 12);
+        assert_eq!(
+            figure_age_line(Some(stamp(2027, 1, 5, 2)), now).as_deref(),
+            Some("_Figure as of_: 5 Jan, 7:30 AM IST (10 hours old)")
+        );
+        for unknown in [None, Some(f64::NAN), Some(stamp(2027, 1, 6, 0))] {
+            assert_eq!(figure_age_line(unknown, now), None);
+        }
     }
 
     #[test]

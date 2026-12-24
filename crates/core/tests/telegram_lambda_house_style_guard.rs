@@ -275,6 +275,15 @@ fn guard_never_drop_delivery_boundary_and_fail_open_render() {
         prod.contains("send_texts_with_outcomes(&deliveries, records.len()"),
         "handle must deliver through the send_texts_with_outcomes choke point"
     );
+    // 2026-12-24: `handle` reaches that choke point through the wrapper that
+    // re-reads refused credentials, so pin both hops.
+    let flat = prod.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat.contains("send_with_credential_reread( &deliveries, records.len(),")
+            && flat.contains("send_texts_with_outcomes(texts, records_len, |text| post("),
+        "handle must send every delivery through send_with_credential_reread, which must \
+         POST through send_texts_with_outcomes"
+    );
 }
 
 // Bonus pin 1: the crate's own test lane carries the judge-contract test

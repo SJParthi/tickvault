@@ -1523,7 +1523,7 @@ impl SsmApi for SdkSsm {
             .name(name)
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(sdk_err)?;
         // legacy: `resp.get("Parameter", {}).get("Value") or ""`.
         Ok(resp
             .parameter()
@@ -1559,7 +1559,7 @@ impl SnsApi for SdkSns {
                 .map_err(|e| e.to_string())?;
             request = request.message_attributes(crate::telegram_webhook::PORTAL_MARKER, marker);
         }
-        let output = request.send().await.map_err(|e| e.to_string())?;
+        let output = request.send().await.map_err(sdk_err)?;
         if subject == crate::telegram_webhook::START_NOTICE_SUBJECT {
             if let Some(id) = crate::logging::sns_message_id(output.message_id()) {
                 info!(
@@ -4101,7 +4101,11 @@ mod sdk_loopback_tests {
             ssm.get_parameter(DEFAULT_KEEP_ALIVE_PARAM).await.as_deref(),
             Ok("2026-10-30T18:00:00+05:30")
         );
-        assert!(ssm.get_parameter("/tickvault/prod/absent").await.is_err());
+        let miss = ssm
+            .get_parameter("/tickvault/prod/absent")
+            .await
+            .expect_err("an absent parameter is an error");
+        assert!(miss.contains("ParameterNotFound"), "{miss}");
     }
 
     #[tokio::test]
@@ -4209,7 +4213,11 @@ mod sdk_loopback_tests {
             ..Fleet::default()
         })
         .await;
-        assert!(sns.publish("arn:x", "s", "m", false).await.is_err());
+        let refused = sns
+            .publish("arn:x", "s", "m", false)
+            .await
+            .expect_err("a refused publish is an error");
+        assert!(refused.contains("AuthorizationError"), "{refused}");
     }
 
     #[test]

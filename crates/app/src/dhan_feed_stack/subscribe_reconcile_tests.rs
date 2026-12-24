@@ -24,7 +24,7 @@ mod tests {
             vec![instrument(1), instrument(2)],
         )
         .expect("valid main-feed set");
-        let receiver = main_feed_commands(DhanEndpointType::MainFeed, &guard, None, Some(&book))
+        let receiver = main_feed_commands(DhanEndpointType::MainFeed, 1, &guard, None, Some(&book))
             .expect("the observer owns a sender even without a top-up collector");
         assert_eq!(book.expected_len(), 2);
         assert_eq!(receiver.capacity(), 1, "command queue stays bounded");
@@ -38,17 +38,23 @@ mod tests {
         let mut topups = Vec::new();
         let _receiver = main_feed_commands(
             DhanEndpointType::MainFeed,
+            1,
             &guard,
             Some(&mut topups),
             Some(&book),
         );
         assert_eq!(topups.len(), 1);
         assert_eq!(topups[0].1, guard.spare_capacity());
+        assert!(
+            book.is_socket_down(&topups[0].0, 1 << 1),
+            "the dial tells the book which connection the channel commands"
+        );
         let depth = SubscribeGuard::try_new(DhanEndpointType::Depth200, vec![instrument(2)])
             .expect("valid depth set");
         assert!(
             main_feed_commands(
                 DhanEndpointType::Depth200,
+                2,
                 &depth,
                 Some(&mut topups),
                 Some(&book)

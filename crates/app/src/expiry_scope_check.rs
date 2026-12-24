@@ -138,9 +138,9 @@ use crate::dhan_live_crossverify_boot::{Completeness, Durability, LiveReadiness}
 const NANOS_PER_SEC: i64 = 1_000_000_000;
 const NANOS_PER_DAY: i64 = 86_400 * NANOS_PER_SEC;
 
-/// IST seconds-of-day of the daily check: 15:50:00, ten minutes after the
+/// IST seconds-of-day of the daily check: 15:55:00, ten minutes after the
 /// persist window closes, so the session's last 1-minute candles are sealed
-/// and written (the cross-verification's own first read is 15:44:05).
+/// and written (the cross-verification's own first read is 15:49:05).
 pub const EXPIRY_SCOPE_CHECK_SECS_OF_DAY_IST: u32 = TICK_PERSIST_END_SECS_OF_DAY_IST + 600;
 
 // After the close, before the 16:25 scheduled-stop window.

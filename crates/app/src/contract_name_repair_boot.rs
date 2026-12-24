@@ -13,8 +13,14 @@
 //! cannot race a live write, and the INSERT … SELECT it runs (one per table
 //! per day) does not compete with the frame drain for QuestDB.
 //!
-//! Tables: every candle table the fold emits, `ticks` and `feed_aux_packets`.
-//! `market_depth` is left out on purpose (about 1.5 billion rows a day).
+//! Tables: every candle table the fold emits, `ticks`, `tick_quotes` (since
+//! 2026-12-24) and `feed_aux_packets`. `market_depth` is left out on purpose
+//! (about 1.5 billion rows a day).
+//!
+//! A day's names come from two files. When one of today's does not read, the
+//! other still names its rows, and any row left blank keeps today's run from
+//! ending clean (2026-12-24 audit: a lost contract file read as a clean day,
+//! so the Brutex manifest did not name the blank option names).
 //!
 //! Honest limits:
 //! - A day whose files are gone (kept 7 days) cannot be repaired.
@@ -39,7 +45,7 @@ use tracing::{info, warn};
 use tickvault_common::config::QuestDbConfig;
 use tickvault_storage::contract_name_repair::{
     CONTRACT_NAME_REPAIR_REQUEST_TIMEOUT_SECS, NameRow, RepairDayTally, begin_repair_run,
-    repair_contract_names_for_day,
+    blank_rows_left, repair_contract_names_for_day,
 };
 
 /// Earliest IST second-of-day the repair runs: five minutes after the last
@@ -310,12 +316,13 @@ pub fn repair_days(today: &str) -> Vec<String> {
     out
 }
 
-/// The tables the repair visits: every emitted candle table, `ticks`, and
-/// `feed_aux_packets`.
+/// The tables the repair visits: every emitted candle table, `ticks`,
+/// `tick_quotes` and `feed_aux_packets`.
 #[must_use]
 pub fn repair_tables() -> Vec<&'static str> {
     let mut tables = tickvault_storage::shadow_persistence::emitted_candle_table_names();
     tables.push(tickvault_storage::tick_persistence::TICKS_TABLE);
+    tables.push(tickvault_storage::tick_quotes_persistence::TICK_QUOTES_TABLE);
     tables.push(tickvault_storage::feed_aux_persistence::FEED_AUX_PACKETS_TABLE);
     tables
 }
@@ -324,6 +331,14 @@ pub fn repair_tables() -> Vec<&'static str> {
 #[must_use]
 pub fn exec_url(config: &QuestDbConfig) -> String {
     format!("http://{}:{}/exec", config.host, config.http_port)
+}
+
+/// Whether a name file of `day` that does not read fails the run: only for
+/// the run's own day, and only when rows are left without a name (or QuestDB
+/// did not say). An older day's lost file can never come back, so it must not
+/// keep every later day from ending clean. Pure, O(1).
+fn missing_names_fail_the_run(is_today: bool, blank_rows_left: Option<u64>) -> bool {
+    is_today && blank_rows_left != Some(0)
 }
 
 /// Repair every day of [`repair_days`] whose files still read. Returns the
@@ -335,10 +350,14 @@ async fn run_once(client: &reqwest::Client, url: &str, today: &str) -> RepairDay
     let tables = repair_tables();
     let mut total = RepairDayTally::default();
     for day in repair_days(today) {
-        let Some(labels) = crate::dhan_contract_universe::contract_names_for_day(&day) else {
+        let found = crate::dhan_contract_universe::contract_names_for_day(&day);
+        let is_today = day == today;
+        if found.labels.is_empty() && !is_today {
+            // No file of that day: a weekend, or older than the files kept.
             continue;
-        };
-        let names: Vec<NameRow<'_>> = labels
+        }
+        let names: Vec<NameRow<'_>> = found
+            .labels
             .iter()
             .map(|((security_id, segment), contract)| NameRow {
                 security_id: *security_id,
@@ -346,7 +365,27 @@ async fn run_once(client: &reqwest::Client, url: &str, today: &str) -> RepairDay
                 contract,
             })
             .collect();
-        let tally = repair_contract_names_for_day(client, url, &day, &names, &tables).await;
+        let mut tally = repair_contract_names_for_day(client, url, &day, &names, &tables).await;
+        if found.incomplete() {
+            let left = if is_today {
+                blank_rows_left(client, url, &day, &tables).await
+            } else {
+                None
+            };
+            let failed = missing_names_fail_the_run(is_today, left);
+            if failed {
+                tally.failures = tally.failures.saturating_add(1);
+            }
+            warn!(
+                day = %day,
+                symbol_map_error = found.symbol_map_error.as_deref().unwrap_or("none"),
+                contract_file_error = found.contract_file_error.as_deref().unwrap_or("none"),
+                blank_rows_left = ?left,
+                counted_as_failure = failed,
+                "contract name repair: a file with this day's names does not read, so rows \
+                 it would have named stay blank"
+            );
+        }
         info!(
             day = %day,
             names = names.len(),
@@ -867,12 +906,31 @@ mod tests {
     }
 
     #[test]
-    fn test_repair_tables_include_candles_ticks_and_aux_but_not_depth() {
+    fn test_repair_tables_include_candles_ticks_quotes_and_aux_but_not_depth() {
         let tables = repair_tables();
         assert!(tables.contains(&"candles_1m"));
         assert!(tables.contains(&"ticks"));
+        assert!(tables.contains(&"tick_quotes"), "2026-12-24 audit");
         assert!(tables.contains(&"feed_aux_packets"));
         assert!(!tables.iter().any(|t| t.contains("depth")));
+    }
+
+    /// Regression (2026-12-24 audit): with today's name files gone, the run
+    /// read as clean although rows had no name. It is now a failure while any
+    /// blank row is left or QuestDB does not say, and for today only.
+    #[tokio::test]
+    async fn test_regression_a_day_without_its_name_files_does_not_end_clean() {
+        assert!(missing_names_fail_the_run(true, Some(5)));
+        assert!(missing_names_fail_the_run(true, None));
+        assert!(!missing_names_fail_the_run(true, Some(0)));
+        assert!(!missing_names_fail_the_run(false, Some(5)));
+        assert!(!missing_names_fail_the_run(false, None));
+
+        // No name file exists for this day or the days before it, and nothing
+        // listens on the discard port, so the blank rows cannot be counted.
+        let client = tickvault_storage::http_client::build_probe_client(5).expect("client");
+        let total = run_once(&client, "http://127.0.0.1:9/exec", "2999-01-10").await;
+        assert_eq!(total.failures, 1, "{total:?}");
     }
 
     /// Recheck of PR AA finding 1: the archiver holds the quiesce lock across

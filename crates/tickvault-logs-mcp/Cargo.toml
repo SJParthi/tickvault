@@ -32,4 +32,6 @@ reqwest = { workspace = true, features = ["blocking"] }
 # transitive pin — see the dated Section 11c note in the workspace manifest.
 regex = { workspace = true }
 # Wave-12: O_NOFOLLOW | O_NONBLOCK safe file opens without unsafe blocks.
-rustix = { workspace = true }
+# `process`: kill the whole process group of a timed-out subprocess (same
+# pinned crate, one more feature).
+rustix = { workspace = true, features = ["process"] }

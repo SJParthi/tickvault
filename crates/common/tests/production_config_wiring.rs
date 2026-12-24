@@ -65,6 +65,60 @@ fn test_production_locks_dry_run_no_real_orders() {
     );
 }
 
+/// Every key `config/local.toml` may set, with its section.
+const LOCAL_TOML_ALLOWED: &[&str] = &[
+    "questdb.host",
+    "instrument.csv_cache_directory",
+    "observability.otlp_endpoint",
+];
+
+/// `section.key` for every value in a parsed TOML table.
+fn dotted_keys(prefix: &str, table: &toml::Table, out: &mut Vec<String>) {
+    for (key, value) in table {
+        let path = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        match value {
+            toml::Value::Table(inner) => dotted_keys(&path, inner, out),
+            _ => out.push(path),
+        }
+    }
+}
+
+/// `config/local.toml` is tracked (although `.gitignore` lists it), every
+/// deploy copies it, and the app merges it LAST, over `production.toml`. The
+/// lockdown tests in this file read `production.toml` alone, so a personal
+/// `dhan_enabled = false` committed there would switch live capture off with
+/// all of them green. Only host addresses and paths are allowed in it.
+#[test]
+fn test_local_config_cannot_override_a_production_lock() {
+    let path = workspace_root().join("config").join("local.toml");
+    let raw = std::fs::read_to_string(&path).expect("config/local.toml must be readable"); // APPROVED: test
+    let table: toml::Table = raw.parse().expect("config/local.toml must parse"); // APPROVED: test
+    let mut keys = Vec::new();
+    dotted_keys("", &table, &mut keys);
+    assert!(!keys.is_empty(), "no key found: the scan is broken");
+    keys.retain(|k| !LOCAL_TOML_ALLOWED.contains(&k.as_str()));
+    assert!(
+        keys.is_empty(),
+        "config/local.toml sets {keys:?}, which would override production.toml on the live \
+         box. Move it to config/production.toml, or do not commit a personal edit."
+    );
+}
+
+#[test]
+fn test_dotted_keys_names_nested_sections() {
+    let table: toml::Table = "[feeds]\ndhan_enabled = false\n[feeds.truedata]\nbidask = true\n"
+        .parse()
+        .expect("fixture"); // APPROVED: test
+    let mut keys = Vec::new();
+    dotted_keys("", &table, &mut keys);
+    keys.sort();
+    assert_eq!(keys, ["feeds.dhan_enabled", "feeds.truedata.bidask"]);
+}
+
 #[test]
 fn test_production_rest_only_no_live_feeds() {
     // Operator directive 2026-07-15 (relayed via the coordinator session):

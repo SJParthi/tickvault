@@ -230,7 +230,11 @@ pub struct S3Cold {
 const S3_CONNECT_TIMEOUT_SECS: u64 = 5;
 const S3_CONNECT_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(S3_CONNECT_TIMEOUT_SECS);
-/// Cold-bucket S3 client per-read socket stall timeout.
+/// Longest wait from the start of a request to its response headers. The SDK
+/// counts the time spent SENDING the body in it, so it is no stall bound for
+/// an upload: a PutObject replaces it with [`put_read_timeout_secs`]
+/// (2026-12-24 audit, id 87: until then an upload that took over 30 s was
+/// cancelled, and every retry of it too).
 const S3_READ_TIMEOUT_SECS: u64 = 30;
 const S3_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(S3_READ_TIMEOUT_SECS);
 /// Cold-bucket S3 client per-attempt timeout (large Parquet partition uploads).
@@ -240,6 +244,40 @@ const S3_OP_ATTEMPT_TIMEOUT: std::time::Duration =
 /// Cold-bucket S3 client total operation timeout across retries.
 const S3_OP_TIMEOUT_SECS: u64 = 900;
 const S3_OP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(S3_OP_TIMEOUT_SECS);
+
+/// Shortest [`put_read_timeout_secs`].
+const PUT_READ_TIMEOUT_MIN_SECS: u64 = 60;
+/// Slowest upload rate a PutObject is given time for, bytes a second.
+const PUT_SLOWEST_BYTES_PER_SEC: u64 = 1_024 * 1_024;
+
+/// The longest a PutObject of `body_len` bytes may take to its response, in
+/// seconds: 60 s plus the body at 1 MiB/s, rounded UP to 60, 120, 240, 480 or
+/// 600 (the attempt timeout, which bounds a larger body as before). Few steps
+/// on purpose: the SDK keeps one connector, with its own connection pool, per
+/// distinct timeout. A connection that stops moving is still ended early by
+/// the SDK's stalled-stream protection. Pure, O(1).
+fn put_read_timeout_secs(body_len: u64) -> u64 {
+    let need = PUT_READ_TIMEOUT_MIN_SECS
+        .saturating_add(body_len.div_ceil(PUT_SLOWEST_BYTES_PER_SEC))
+        .min(S3_OP_ATTEMPT_TIMEOUT_SECS);
+    let mut secs = PUT_READ_TIMEOUT_MIN_SECS;
+    while secs < need {
+        secs *= 2;
+    }
+    secs.min(S3_OP_ATTEMPT_TIMEOUT_SECS)
+}
+
+/// The per-request settings of a PutObject of `body_len` bytes: only the read
+/// timeout differs from the client's (the SDK merges the rest).
+fn put_config_override(body_len: u64) -> aws_sdk_s3::config::Builder {
+    aws_sdk_s3::config::Builder::new().timeout_config(
+        aws_config::timeout::TimeoutConfig::builder()
+            .read_timeout(std::time::Duration::from_secs(put_read_timeout_secs(
+                body_len,
+            )))
+            .build(),
+    )
+}
 
 impl S3Cold {
     /// Wraps an existing client (the partition archiver's stub tests inject
@@ -298,6 +336,10 @@ impl S3Cold {
         let body = aws_sdk_s3::primitives::ByteStream::from_path(path)
             .await
             .context("open temp file for S3 upload")?;
+        let body_len = tokio::fs::metadata(path)
+            .await
+            .context("size of the temp file for S3 upload")?
+            .len();
         self.s3
             .put_object()
             .bucket(&self.bucket)
@@ -309,6 +351,7 @@ impl S3Cold {
             // S3 still checks `x-amz-checksum-sha256` (see module header).
             .customize()
             .disable_payload_signing()
+            .config_override(put_config_override(body_len))
             .send()
             .await
             .context("S3 conditional PutObject (If-None-Match + checksum_sha256) failed")?;
@@ -324,6 +367,7 @@ impl S3Cold {
         sha256_b64: &str,
         metadata: &[(&'static str, String)],
     ) -> Result<()> {
+        let body_len = body.len() as u64;
         let mut req = self
             .s3
             .put_object()
@@ -340,6 +384,7 @@ impl S3Cold {
         // main-runtime timers). S3 still checks `x-amz-checksum-sha256`.
         req.customize()
             .disable_payload_signing()
+            .config_override(put_config_override(body_len))
             .send()
             .await
             .map_err(|e| anyhow::anyhow!("{}", aws_sdk_s3::error::DisplayErrorContext(&e)))
@@ -765,6 +810,23 @@ async fn write_chunks_to_path_verified<S: ByteChunkSource>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_put_read_timeout_secs_grows_with_the_body_in_few_steps() {
+        const MIB: u64 = 1_024 * 1_024;
+        for (len, secs) in [
+            (0, 60),
+            (1, 120),
+            (60 * MIB, 120),
+            (64 * MIB, 240),
+            (180 * MIB, 240),
+            (3_100 * MIB, 600),
+            (u64::MAX, 600),
+        ] {
+            assert_eq!(put_read_timeout_secs(len), secs, "{len} bytes");
+        }
+        const { assert!(PUT_READ_TIMEOUT_MIN_SECS > S3_READ_TIMEOUT_SECS) };
+    }
 
     #[test]
     fn test_hex_encode_known_vectors() {

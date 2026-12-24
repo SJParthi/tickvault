@@ -35,12 +35,13 @@ pub struct VerifiedFolder {
 }
 
 impl VerifiedFolder {
-    /// The bytes of a verified file, or `MissingFile` if the manifest did not list it.
+    /// The bytes of a verified file, or `UnlistedFile` if the manifest did not
+    /// list it (a listed file that is absent never gets this far).
     pub fn file(&self, name: &str) -> Result<&[u8], Refusal> {
         self.files
             .get(name)
             .map(Vec::as_slice)
-            .ok_or_else(|| Refusal::MissingFile {
+            .ok_or_else(|| Refusal::UnlistedFile {
                 name: name.to_owned(),
             })
     }
@@ -58,9 +59,9 @@ impl VerifiedFolder {
     }
 }
 
-/// Verifies the manifest of one folder (files directly in it; subfolders such
-/// as `params/` are separate snapshots and are skipped).
-pub fn verify_folder(dir: &Path) -> Result<VerifiedFolder, Refusal> {
+/// The files a folder's manifest vouches for, by name; a malformed manifest
+/// is refused.
+fn read_manifest(dir: &Path) -> Result<BTreeMap<String, ManifestEntry>, Refusal> {
     let manifest_bytes = read(dir, MANIFEST_NAME)?;
     let manifest: ManifestFile =
         serde_json::from_slice(&manifest_bytes).map_err(|e| Refusal::BadManifest(e.to_string()))?;
@@ -96,6 +97,54 @@ pub fn verify_folder(dir: &Path) -> Result<VerifiedFolder, Refusal> {
     if listed.is_empty() {
         return Err(Refusal::BadManifest("lists no files".to_owned()));
     }
+    Ok(listed)
+}
+
+/// Reads one listed file and checks its size and sha256.
+fn read_listed(dir: &Path, entry: &ManifestEntry) -> Result<Vec<u8>, Refusal> {
+    let name = entry.name.clone();
+    if !dir.join(&name).is_file() {
+        return Err(Refusal::MissingFile { name });
+    }
+    let bytes = read(dir, &name)?;
+    let got_len = bytes.len() as u64;
+    if got_len != entry.bytes {
+        return Err(Refusal::SizeMismatch {
+            name,
+            expected: entry.bytes,
+            got: got_len,
+        });
+    }
+    let got = hex_lower(&Sha256::digest(&bytes));
+    if !got.eq_ignore_ascii_case(&entry.sha256) {
+        return Err(Refusal::HashMismatch {
+            name,
+            expected: entry.sha256.to_ascii_lowercase(),
+            got,
+        });
+    }
+    Ok(bytes)
+}
+
+/// Verifies only the named files of a folder against its manifest. For the
+/// history of older parameter snapshots, which is read and never run: a folder
+/// that is put to use goes through [`verify_folder`].
+pub fn verify_files(dir: &Path, names: &[&str]) -> Result<VerifiedFolder, Refusal> {
+    let listed = read_manifest(dir)?;
+    let mut files = BTreeMap::new();
+    for name in names {
+        let entry = listed.get(*name).ok_or_else(|| Refusal::MissingFile {
+            name: (*name).to_owned(),
+        })?;
+        files.insert((*name).to_owned(), read_listed(dir, entry)?);
+    }
+    Ok(VerifiedFolder { files })
+}
+
+/// Verifies the manifest of one folder (files directly in it; subfolders such
+/// as `params/` are separate snapshots and are skipped).
+pub fn verify_folder(dir: &Path) -> Result<VerifiedFolder, Refusal> {
+    let listed = read_manifest(dir)?;
     // Unlisted extra files refuse the folder (a file brutex did not vouch for).
     let entries = std::fs::read_dir(dir).map_err(|e| Refusal::Unreadable {
         name: dir.display().to_string(),
@@ -117,27 +166,7 @@ pub fn verify_folder(dir: &Path) -> Result<VerifiedFolder, Refusal> {
     }
     let mut files = BTreeMap::new();
     for (name, entry) in listed {
-        let path = dir.join(&name);
-        if !path.is_file() {
-            return Err(Refusal::MissingFile { name });
-        }
-        let bytes = read(dir, &name)?;
-        let got_len = bytes.len() as u64;
-        if got_len != entry.bytes {
-            return Err(Refusal::SizeMismatch {
-                name,
-                expected: entry.bytes,
-                got: got_len,
-            });
-        }
-        let got = hex_lower(&Sha256::digest(&bytes));
-        if !got.eq_ignore_ascii_case(&entry.sha256) {
-            return Err(Refusal::HashMismatch {
-                name,
-                expected: entry.sha256.to_ascii_lowercase(),
-                got,
-            });
-        }
+        let bytes = read_listed(dir, &entry)?;
         files.insert(name, bytes);
     }
     Ok(VerifiedFolder { files })

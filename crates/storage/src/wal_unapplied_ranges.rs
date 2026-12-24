@@ -124,7 +124,9 @@
 //!   the sidecar is not trusted, and when the ranges did not fit the bucket
 //!   table the bit loads unbounded and the next boot migrates (replays)
 //!   every waiting segment. Replay more, never less; the window is two
-//!   fsyncs wide.
+//!   fsyncs wide. (⚠ CORRECTED 2026-12-24: from an EMPTY set the file names
+//!   no generation and sets no bit, so until then the new range was ignored;
+//!   the sidecar is now always read and its ranges added.)
 //! * **The trim's span cut assumes the reorder bound** (a record at most the
 //!   slack below one written before it); see [`waiting_spans`].
 //!
@@ -1610,6 +1612,8 @@ static BOOT_FOLD_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// fold ran in this process or the report was already written. O(1), cold,
 /// once per process.
 pub fn log_boot_fold_summary() -> bool {
+    // 2026-12-24: what the WAL binds raised before the subscriber existed.
+    let _written = crate::boot_log_defer::write_deferred_lines();
     // Noise lock §2.20: the backlog-trend verdict, judged before the subscriber.
     let _trend_logged = crate::wal_backlog_trend::log_boot_backlog_trend();
     let Some(report) = BOOT_FOLD_REPORT.get() else {
@@ -1849,11 +1853,22 @@ fn publish_pinned_scan(wm: &AppliedWatermark, scan: &SpanScan) -> Option<(u64, u
     }
 }
 
-/// The waiting segments the held unapplied ranges pin: what a boot's catch-up
+/// The waiting segments that hold unapplied frames: what a boot's catch-up
 /// would still replay (operator Quote 31's evening drain, 2026-10-21). `None`
-/// when the waiting set cannot be read. The same span scan and count as the
-/// pinned gauges, without publishing them. O(waiting segments) header reads
-/// plus O(segments × 32), cold: once a minute after the close.
+/// when the waiting set cannot be read. The same span scan as the pinned
+/// gauges, without publishing them.
+///
+/// **⚠ CHANGED 2026-12-24:** this counted the held RANGES only. A frame shed
+/// or refused in this session is a bucket mark, which becomes a range only in
+/// the next boot's fold, so a day whose only unapplied frames were its own
+/// read `Some(0)`: no evening restart, and the daily export could seal the day
+/// as complete without them. Bucket marks and an in-RAM overflow count now
+/// ([`AppliedSnapshot::span_has_unapplied_mark`]). The pinned gauges still
+/// count ranges only. O(waiting segments) header reads plus O(segments ×
+/// [`UNAPPLIED_BUCKETS`]) at most, cold: once a minute after the close.
+///
+/// [`AppliedSnapshot::span_has_unapplied_mark`]: crate::wal_applied_watermark::AppliedSnapshot::span_has_unapplied_mark
+/// [`UNAPPLIED_BUCKETS`]: crate::wal_applied_watermark::UNAPPLIED_BUCKETS
 #[must_use]
 pub fn backlog_segments(wal_dir: &Path) -> Option<u64> {
     backlog_segments_with(crate::wal_applied_watermark::applied_watermark(), wal_dir)
@@ -1861,10 +1876,17 @@ pub fn backlog_segments(wal_dir: &Path) -> Option<u64> {
 
 /// [`backlog_segments`] against `wm`. Cold.
 fn backlog_segments_with(wm: &AppliedWatermark, wal_dir: &Path) -> Option<u64> {
-    let ranges = wm.snapshot().ranges;
+    let snapshot = wm.snapshot();
     match scan_spans(wal_dir) {
         SpanScan::Full(spans) | SpanScan::ReadableOnly(spans) => {
-            Some(pinned_by_ranges(&spans.segments, &ranges).0)
+            // O(1) EXEMPT: bounded by the waiting segments, cold
+            let unapplied = spans
+                .segments
+                .iter()
+                .filter(|(lo, hi, _)| snapshot.span_has_unapplied_mark(*lo, *hi))
+                .count();
+            // APPROVED: cast -- a segment count always fits u64.
+            Some(unapplied as u64)
         }
         SpanScan::Refused(NOTHING_WAITING) => Some(0),
         SpanScan::Refused(_) => None,
@@ -4186,6 +4208,43 @@ mod tests {
         )
         .expect("a file where a folder belongs");
         assert_eq!(backlog_segments_with(&wm, &unlistable), None, "unknown");
+    }
+
+    /// Regression 2026-12-24: a frame shed in THIS session is only a bucket
+    /// mark until the next boot folds it. It must count as backlog the same
+    /// evening, or no restart replays it and the export seals the day without
+    /// it. Live frames with no mark still do not count, and an overflow of the
+    /// bucket table counts too.
+    #[test]
+    fn test_regression_span_has_unapplied_mark_counts_frames_shed_today() {
+        let dir = scratch("backlog-shed-today");
+        let wm = AppliedWatermark::new();
+        wm.bind(&dir);
+        let _a = segment(&dir, 0, 3);
+        let _b = segment(&dir, 10_000, 3);
+        assert_eq!(
+            backlog_segments_with(&wm, &dir),
+            Some(0),
+            "unacked live frames alone are not backlog"
+        );
+        wm.note_unapplied(seq(1));
+        assert!(wm.snapshot().ranges.is_empty(), "a bucket mark, no range");
+        assert_eq!(
+            backlog_segments_with(&wm, &dir),
+            Some(1),
+            "only the segment that holds the shed frame"
+        );
+        let snapshot = wm.snapshot();
+        assert!(snapshot.span_has_unapplied_mark(seq(0), seq(2)));
+        assert!(!snapshot.span_has_unapplied_mark(seq(10_000), seq(10_002)));
+
+        // A second frame whose slot is taken by another day's bucket
+        // overflows the table: everything up to its height counts.
+        let collide = seq(1)
+            + ((UNAPPLIED_BUCKETS as u64) << crate::wal_applied_watermark::UNAPPLIED_BUCKET_SHIFT);
+        wm.note_unapplied(collide);
+        assert!(wm.snapshot().overflowed);
+        assert_eq!(backlog_segments_with(&wm, &dir), Some(2), "overflow");
     }
 
     /// Noise lock §2.20 (2026-11-11): the boot count of segments a replay

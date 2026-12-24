@@ -229,6 +229,16 @@ pub fn in_muhurat_up_window(now_utc: DateTime<Utc>, schedule: &MuhuratSchedule) 
     )
 }
 
+/// True on the whole IST date of any listed Muhurat session, its times filled
+/// in or not, over the raw env value. For a guard that must hold all of that
+/// day, as `aws-control.yml`'s does.
+#[must_use]
+pub fn is_muhurat_date_raw(now_utc: DateTime<Utc>, raw: &str) -> bool {
+    let today = now_utc.with_timezone(&ist()).date_naive();
+    let schedule = parse_muhurat_sessions(raw);
+    schedule.sessions.iter().any(|s| s.date == today) || schedule.unset_dates.contains(&today)
+}
+
 /// `in_muhurat_up_window` over the raw env value (parse included).
 #[must_use]
 pub fn in_muhurat_up_window_raw(now_utc: DateTime<Utc>, raw: &str) -> bool {
@@ -273,6 +283,17 @@ mod tests {
             assert_eq!(s.unset_dates, vec![date(2026, 11, 8)], "{raw}");
             assert!(s.malformed.is_empty(), "{raw}");
         }
+    }
+
+    #[test]
+    fn test_is_muhurat_date_raw_covers_the_whole_ist_date() {
+        let raw = "2026-11-08@14:05-15:40;2027-10-29@-";
+        assert!(!is_muhurat_date_raw(utc(2026, 11, 7, 18, 29), raw)); // Sat 23:59 IST
+        assert!(is_muhurat_date_raw(utc(2026, 11, 7, 18, 30), raw)); // Sun 00:00 IST
+        assert!(is_muhurat_date_raw(utc(2026, 11, 8, 18, 29), raw)); // Sun 23:59 IST
+        assert!(!is_muhurat_date_raw(utc(2026, 11, 8, 18, 30), raw));
+        assert!(is_muhurat_date_raw(utc(2027, 10, 29, 6, 0), raw)); // times not set yet
+        assert!(!is_muhurat_date_raw(utc(2026, 11, 8, 6, 0), ""));
     }
 
     #[test]

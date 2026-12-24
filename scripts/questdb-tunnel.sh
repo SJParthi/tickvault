@@ -3,10 +3,10 @@
 # questdb-tunnel.sh — one-command secure access to the PROD QuestDB console
 # =============================================================================
 # Opens an AWS SSM port-forwarding session from this machine to port 9000 on
-# the tickvault prod box (QuestDB web console — localhost-only on the box by
-# design, since the console is unauthenticated), waits until the local port is
-# live, auto-opens the browser, and keeps the tunnel in the foreground until
-# Ctrl-C.
+# the tickvault prod box (QuestDB web console: no password of its own; the box
+# firewall admits 9000 only from the console Lambda, which also serves a public,
+# device-key-gated, read-only address), waits until the local port is live,
+# auto-opens the browser, and keeps the tunnel in the foreground until Ctrl-C.
 #
 # Usage:
 #   scripts/questdb-tunnel.sh [--port N] [--no-open] [--wait-for-box MINUTES]

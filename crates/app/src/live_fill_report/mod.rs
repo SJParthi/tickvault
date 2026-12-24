@@ -35,15 +35,16 @@
 //!
 //! # Schedule and cost
 //!
-//! Attempts at 15:47, 15:54 and 16:01 IST on trading days only, never inside
-//! 09:00–15:40 IST, each bounded at [`REPORT_ATTEMPT_TIMEOUT_SECS`] (420 s)
-//! with every step inside budgeted against it (readiness, day query,
+//! Attempts at 15:52, 15:59 and 16:06 IST ([`REPORT_ATTEMPT_SECS`] is the
+//! truth) on trading days only, never inside 09:00–15:45 IST, each bounded at
+//! [`REPORT_ATTEMPT_TIMEOUT_SECS`] (420 s) with every step inside
+//! budgeted against it (readiness, day query,
 //! re-pricing, file write, the summary row before the copy, the copy, the
-//! row after it; const-asserted); the last ends by 16:08, before the 16:25
-//! stop window. A process that starts after 16:01 with today unreported runs
+//! row after it; const-asserted); the last ends by 16:13, before the 16:25
+//! stop window. A process that starts after 16:06 with today unreported runs
 //! one final attempt at once when a whole one fits outside the session and
 //! the stop window. Leftover days run only AFTER today's attempts, and only
-//! while a whole bounded run stays outside 09:00–15:40 and clear of the stop
+//! while a whole bounded run stays outside 09:00–15:45 and clear of the stop
 //! window.
 //! Cold, on its own task, never on the frame drain, never per tick: one day
 //! query (a reply of at most 50,000 rows; QuestDB sorts the whole day's
@@ -258,7 +259,7 @@ pub const fn attempt_plan(now_sod: u32, done: Option<usize>) -> Option<(usize, u
     None
 }
 
-/// Whether an IST second of day is inside 09:00–15:40, when the report never
+/// Whether an IST second of day is inside 09:00–15:45, when the report never
 /// runs. Pure.
 #[must_use]
 pub const fn in_session(sod: u32) -> bool {
@@ -279,7 +280,7 @@ pub const fn attempt_fits_outside_session(sod: u32) -> bool {
 }
 
 /// Whether a leftover (catch-up) day may start at `sod`: only when the whole
-/// bounded run stays outside 09:00–15:40 and clear of the stop window
+/// bounded run stays outside 09:00–15:45 and clear of the stop window
 /// (LF-7 review findings 3, 6, 9, 12). The loop runs leftovers only after
 /// today's attempts, so they never take today's slots. Pure, O(1).
 #[must_use]
@@ -290,7 +291,7 @@ pub const fn leftovers_allowed(sod: u32) -> bool {
 /// What today's loop does next at `now_sod`, `done` being the last attempt
 /// run: `(index, seconds to wait, final try)`. The three planned attempts
 /// first; a process that reaches the loop after the last one with none run
-/// (a start after 16:01) runs ONE final attempt at once when it fits outside
+/// (a start after 16:06) runs ONE final attempt at once when it fits outside
 /// the session and the stop window (LF-7 review finding 3). `None` when
 /// today is over. Pure, O(3).
 #[must_use]
@@ -474,6 +475,49 @@ pub fn dir_has_no_files(dir: &Path) -> bool {
     }
 }
 
+/// Files the event disk tier set aside in `<spill_dir>/quarantine` whose rows
+/// were spilled on the IST day starting at `day_start_ist_ns`: rows the
+/// database refused, or a file a crash left unfinished. They are not in the
+/// table. A spill file's name starts with the UTC nanos it was written at; a
+/// name without them is not counted. A folder that exists and cannot be read
+/// counts 1 (not known clean). O(entries).
+#[must_use]
+pub fn quarantined_files_on(spill_dir: &Path, day_start_ist_ns: i64) -> u64 {
+    let dir = spill_dir.join(tickvault_storage::tick_spill_replay::QUARANTINE_DIR);
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => return u64::from(e.kind() != std::io::ErrorKind::NotFound),
+    };
+    let day = day_start_ist_ns.div_euclid(NANOS_PER_DAY);
+    let on_day = |name: &str| {
+        name.split('-')
+            .next()
+            .and_then(|n| n.parse::<i64>().ok())
+            .is_some_and(|utc| {
+                utc.saturating_add(IST_UTC_OFFSET_NANOS)
+                    .div_euclid(NANOS_PER_DAY)
+                    == day
+            })
+    };
+    let n = entries
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_str().is_some_and(on_day))
+        .count();
+    u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+/// The day's event rows known to be lost: rows this process dropped that day
+/// plus files set aside that day ([`quarantined_files_on`]; each counts at
+/// least one row). O(files).
+fn event_rows_lost(day_s: &str) -> u64 {
+    let Some(start) = build::rows_day_start(day_s) else {
+        return 0;
+    };
+    let spill = tickvault_storage::audit_spill::AuditSpillTable::LiveOrderEvents.default_dir();
+    crate::live_fill::event_loss::event_rows_lost_on(start.div_euclid(NANOS_PER_DAY))
+        .saturating_add(quarantined_files_on(&spill, start))
+}
+
 /// `YYYYMMDD` of a `YYYY-MM-DD` day, or 0. Pure.
 #[must_use]
 pub fn ymd_number(day: &str) -> u32 {
@@ -501,10 +545,10 @@ pub fn daily_row(r: &DailyReport, at_ist_ns: i64, s3_uploaded: bool) -> LiveFill
         worse_than_worst: i(c.worse_than_worst + c.stored_worse),
         better_than_worst: i(c.better_than_worst),
         recheck_skipped: i(c.recheck_skipped + c.recheck_unavailable + c.recheck_incomplete),
-        p99_decision_to_sent_us: series("built_to_sent_us")
-            .zip(series("decision_to_built_us"))
-            .and_then(|(a, b)| Some(a.p99? + b.p99?))
-            .unwrap_or(-1),
+        // The hand-off delay, without the simulated fill window (2026-12-24;
+        // see `build::LATENCY_SERIES`). The Built row carries the Decision's
+        // stamp, so nothing passes between those two.
+        p99_decision_to_sent_us: series("queue_wait_us").and_then(|l| l.p99).unwrap_or(-1),
         p99_feed_lag_us: series("feed_lag_us").and_then(|l| l.p99).unwrap_or(-1),
         max_api_rtt_us: series("api_rtt_us").and_then(|l| l.max).unwrap_or(-1),
         s3_uploaded,
@@ -563,9 +607,7 @@ pub fn daily_row_from_report_json(
         recheck_skipped: n("recheck_skipped")?
             .saturating_add(n("recheck_unavailable")?)
             .saturating_add(n("recheck_incomplete")?),
-        p99_decision_to_sent_us: stat("built_to_sent_us", "p99")
-            .zip(stat("decision_to_built_us", "p99"))
-            .map_or(-1, |(a, b)| a + b),
+        p99_decision_to_sent_us: stat("queue_wait_us", "p99").unwrap_or(-1),
         p99_feed_lag_us: stat("feed_lag_us", "p99").unwrap_or(-1),
         max_api_rtt_us: stat("api_rtt_us", "max").unwrap_or(-1),
         s3_uploaded,
@@ -957,6 +999,7 @@ impl ReportRun<'_> {
                 settled,
                 truncated,
                 catch_up,
+                event_rows_lost: off_worker(|| event_rows_lost(&day_s)),
             };
             // The sort and grouping run off the runtime worker (finding 14).
             let built = off_worker(|| build_report(&day_s, &rows, &rechecks, ctx));
@@ -1401,7 +1444,7 @@ async fn bounded_run(
 /// Spawns the daily report on its own task (never the frame drain). Off with
 /// `[live_fill] enabled = false` (the caller spawns it only when enabled).
 /// Today's attempts run first; leftover days run after them, only while a
-/// whole bounded run stays outside 09:00–15:40 and clear of the stop window.
+/// whole bounded run stays outside 09:00–15:45 and clear of the stop window.
 // TEST-EXEMPT: tokio::spawn wrapper over the unit-tested parts (attempt_plan, today_step, leftovers_allowed, attempt_fits_outside_session, readiness_budget, recheck_budget, copy_budget, gated_row_write, in_session, pending_days, lookback_days, wake_after_stop_window, unreported_day_folders, folder_copied, wal_settled, dir_has_no_files, daily_row, daily_row_from_report_json, build_report, render_files, upload_day_with_retries); spawn site pinned by test_main_start_spawn_live_fill_report_only_under_live_fill_enabled.
 pub fn spawn_live_fill_report(
     questdb: QuestDbConfig,
@@ -1601,6 +1644,44 @@ mod tests {
     }
 
     #[test]
+    fn test_quarantined_files_on_counts_the_days_files_only() {
+        let base = std::env::temp_dir().join(format!(
+            "tv-lf-quarantine-{}-{}",
+            std::process::id(),
+            now_ist_ns()
+        ));
+        // 2026-11-12 00:00 IST.
+        let day = 1_794_441_600_000_000_000i64;
+        assert_eq!(quarantined_files_on(&base, day), 0, "no folder");
+        let q = base.join(tickvault_storage::tick_spill_replay::QUARANTINE_DIR);
+        std::fs::create_dir_all(&q).expect("mkdir");
+        let name = |ist: i64, tail: &str| {
+            format!("{:020}-7-0000000001-3.{tail}", ist - IST_UTC_OFFSET_NANOS)
+        };
+        for f in [
+            name(day, "ilp"),
+            name(day + NANOS_PER_DAY - 1, "ilp.rejected-lines"),
+            name(day - 1, "ilp"),
+            name(day + NANOS_PER_DAY, "ilp"),
+            "notes.txt".to_owned(),
+        ] {
+            std::fs::write(q.join(f), b"x").expect("write");
+        }
+        assert_eq!(quarantined_files_on(&base, day), 2);
+        assert_eq!(quarantined_files_on(&base, day + NANOS_PER_DAY), 1);
+        // Something at the folder's path that cannot be listed.
+        let odd = base.join("odd");
+        std::fs::create_dir_all(&odd).expect("mkdir");
+        std::fs::write(
+            odd.join(tickvault_storage::tick_spill_replay::QUARANTINE_DIR),
+            b"x",
+        )
+        .expect("write");
+        assert_eq!(quarantined_files_on(&odd, day), 1);
+        assert_eq!(event_rows_lost("not-a-day"), 0);
+    }
+
+    #[test]
     fn test_ymd_number_and_register_metrics() {
         assert_eq!(ymd_number("2026-11-12"), 20_261_112);
         assert_eq!(ymd_number("bad"), 0);
@@ -1615,6 +1696,7 @@ mod tests {
             settled: true,
             truncated: false,
             catch_up: false,
+            event_rows_lost: 0,
         };
         let r = build_report("2026-11-12", &[], &[], ctx);
         let row = daily_row(&r, 7, true);
@@ -1698,7 +1780,7 @@ mod tests {
     }
 
     /// Review findings 3, 6, 9, 12 (LF-7): today's planned attempts come
-    /// first; a start after 16:01 with today unreported gets ONE final attempt
+    /// first; a start after 16:06 with today unreported gets ONE final attempt
     /// at once when it fits; never inside the session or into the stop window.
     #[test]
     fn test_today_step_attempts_first_then_one_late_final_attempt() {
@@ -1805,7 +1887,7 @@ mod tests {
     }
 
     /// Review findings 6, 9, 12: a leftover starts only when its whole
-    /// bounded run stays outside 09:00–15:40 and clear of the stop window.
+    /// bounded run stays outside 09:00–15:45 and clear of the stop window.
     #[test]
     fn test_leftovers_allowed_attempt_fits_outside_session_refuses_0856_session_and_1622() {
         let t = |h: u32, m: u32| h * 3_600 + m * 60;
@@ -1955,6 +2037,7 @@ mod tests {
             settled: false,
             truncated: false,
             catch_up: false,
+            event_rows_lost: 0,
         };
         let r = build_report("2026-11-12", &[], &[], ctx);
         let json = render::render_json(&r);

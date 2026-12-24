@@ -104,6 +104,23 @@ the probe fails softly — no page, no panic, and `tv_oom_monitor_probe_failed_t
 rises so the lack of a signal is itself visible. It never blocks boot or the
 hot path.
 
+**⚠ CORRECTED 2026-12-24 (audit, id 285) — until this date PROC-01 could not
+fire for tickvault or for QuestDB, whatever the Trigger paragraph above says.**
+The monitor watched the `tickvault.service` cgroup (since 2026-09-01; the root
+path named above has no such file on the box) and took its first reading as the
+baseline. A kill of tickvault took the monitor with it and the restarted
+process began in a fresh cgroup; QuestDB runs in its own container cgroup. The
+monitor now watches the slice above the unit
+(`/sys/fs/cgroup/system.slice/memory.events`: it outlives a restart and counts
+kills in every unit and container under it) and keeps its last reading in
+`data/state/oom-kill-baseline.state` with the host boot id, so the restarted
+process reports the kill that took the previous one, within seconds of its
+start. The page is the same page. **Triage:** `journalctl -k | grep -i oom`
+names the process that was killed. **Limits:** a kill in the last minute
+before the host itself stopped is not reported; a kill of any other service in
+the slice is reported too; QuestDB is seen only where Docker places its
+container under `system.slice` (Assumed on the box, not checked there).
+
 **Source:** `crates/storage/src/oom_monitor.rs`
 (`parse_oom_kill_count` / `classify_oom_delta` pure primitives +
 `spawn_supervised_oom_monitor`), `crates/common/src/error_code.rs::Proc01OomKillDetected`.

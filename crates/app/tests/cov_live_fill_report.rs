@@ -586,6 +586,7 @@ fn sample_latency() -> Vec<LatencyStats> {
     vec![
         latency_stats("decision_to_built_us", vec![10, 20, 30]),
         latency_stats("built_to_sent_us", vec![100, 200, -5]),
+        latency_stats("queue_wait_us", vec![40, 90, -5]),
         latency_stats("feed_lag_us", vec![7, 8, 9, 1_000]),
         latency_stats("api_rtt_us", vec![50, 5_000, 60]),
     ]
@@ -614,8 +615,8 @@ fn test_daily_row_maps_every_field() {
     assert_eq!(row.worse_than_worst, 5, "worse + stored worse");
     assert_eq!(row.better_than_worst, 4);
     assert_eq!(row.recheck_skipped, 6, "skipped + unavailable + incomplete");
-    // p99 decision->sent = p99(built_to_sent) + p99(decision_to_built).
-    assert_eq!(row.p99_decision_to_sent_us, 200 + 30);
+    // The hand-off wait, never built->sent (which holds the fill window).
+    assert_eq!(row.p99_decision_to_sent_us, 90);
     assert_eq!(row.p99_feed_lag_us, 1_000);
     assert_eq!(row.max_api_rtt_us, 5_000);
     assert!(row.s3_uploaded);
@@ -630,20 +631,20 @@ fn test_daily_row_missing_series_and_bad_day_and_huge_counts() {
     assert_eq!(row.p99_feed_lag_us, -1);
     assert_eq!(row.max_api_rtt_us, -1);
     assert!(!row.s3_uploaded);
-    // Only one half of decision->sent: still -1.
+    // Built->sent alone holds the simulated fill window: not a delay, so -1.
     let r = report(
         "2026-11-12",
         Counts::default(),
         vec![latency_stats("built_to_sent_us", vec![5])],
     );
     assert_eq!(daily_row(&r, 9, false).p99_decision_to_sent_us, -1);
-    // Both halves present but one has no non-negative sample: -1.
+    // The hand-off series present with no non-negative sample: -1.
     let r = report(
         "2026-11-12",
         Counts::default(),
         vec![
             latency_stats("built_to_sent_us", vec![5]),
-            latency_stats("decision_to_built_us", vec![-1, -2]),
+            latency_stats("queue_wait_us", vec![-1, -2]),
         ],
     );
     assert_eq!(daily_row(&r, 9, false).p99_decision_to_sent_us, -1);
@@ -745,7 +746,8 @@ fn test_daily_row_from_report_json_refuses_non_reports() {
         {"series": "feed_lag_us", "p99": null, "max": 4},
         {"series": "api_rtt_us", "max": 99},
         {"series": "built_to_sent_us", "p99": 3},
-        {"series": "decision_to_built_us", "p99": 4}
+        {"series": "decision_to_built_us", "p99": 4},
+        {"series": "queue_wait_us", "p99": 7}
     ]);
     let row = daily_row_from_report_json(&v.to_string(), 0, false);
     assert_eq!(

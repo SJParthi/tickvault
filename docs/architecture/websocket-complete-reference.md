@@ -401,6 +401,15 @@ PascalCase top-level keys.
 
 ## 9. Telegram Notification Events
 
+> **⚠ CORRECTED 2026-12-24 — nothing sends any event in this table today.** The
+> code that sent the main-feed ones was deleted on 2026-07-13, the depth sockets
+> are switched off, and the only order-update connection is started without a
+> notifier (`dhan_rest_stack.rs`). A single main-feed socket that drops and
+> reconnects sends NO Telegram; it is recorded in the `ws_event_audit` table and
+> on `tv_dhan_ws_reconnect_total`. What does page: a socket that parks
+> (`tv-<env>-dhan-socket-parked`) and a feed with no live socket
+> (`tv-<env>-ws-no-alive-connections`). The table is kept as history.
+
 | Event | When Fired | Severity |
 |-------|------------|----------|
 | `WebSocketConnected { connection_index }` | After all 5 main feed connections spawned | Low |
@@ -433,14 +442,14 @@ PascalCase top-level keys.
 | 11 | Backfill worker injecting synthetic ticks into `ticks` table | BackfillWorker disabled — historical data stays in `historical_candles` only | 2026-04-16 |
 | 12 | Post-market stale ticks written to QuestDB | Wall-clock guard `is_wall_clock_within_persist_window()` added to tick processor | 2026-04-16 |
 | 13 | (C1) No graceful unsubscribe on shutdown | Already sends RequestCode 12 (Disconnect); explicit unsub of 25K instruments would delay shutdown for no benefit — Dhan cleans up on disconnect | 2026-04-16 |
-| 14 | (H1) WebSocketDisconnected not wired for main feed | Already wired in `connection.rs:341-392` — all 3 disconnect paths fire notification | 2026-04-16 |
+| 14 | (H1) WebSocketDisconnected not wired for main feed | Already wired in `connection.rs:341-392` — all 3 disconnect paths fire notification. **⚠ CORRECTED 2026-12-24:** deleted 2026-07-13; nothing sends it now (section 9) | 2026-04-16 |
 | 15 | (C3) Order update token not wrapped in Zeroizing | Already wrapped in `zeroize::Zeroizing` at `order_update_connection.rs:168` | 2026-04-16 |
 | 16 | (C2) Order update auth not validated after login | Auth IS validated in read loop via `classify_auth_response()` at line 309; Close frame detected immediately; 660s watchdog backstop | 2026-04-16 |
 | 17 | (H2) No pool-level circuit breaker | Already implemented: `poll_watchdog()` fires ERROR after 60s all-down, HALT after 300s. Spawned in `main.rs` every 5s | 2026-04-16 |
 | 18 | (H5) No Telegram on depth parse failures | Added consecutive error counter — escalates to ERROR (triggers Telegram) after 5 consecutive failures | 2026-04-16 |
 | 19 | (H3) No per-security stale tick detection | Already implemented: `TickGapTracker` tracks per-security_id via `HashMap<u32, SecurityFeedState>`, ERROR alerts per security | 2026-04-16 |
 | 20 | (M1) Telegram fires on spawn not first frame | Fires `WebSocketConnected` after `spawn_all()` — correct behavior (signals operational state) | 2026-04-16 |
-| 21 | (M2) WebSocketReconnected never sent | Already wired: fires when `reconnection_count > 0` at `connection.rs:273-284` | 2026-04-16 |
+| 21 | (M2) WebSocketReconnected never sent | Already wired: fires when `reconnection_count > 0` at `connection.rs:273-284`. **⚠ CORRECTED 2026-12-24:** deleted 2026-07-13; nothing sends it now (section 9) | 2026-04-16 |
 | 22 | (M3) No pool-level heartbeat | Already implemented: `tv_ws_last_frame_epoch_secs` gauge per-connection via `build_heartbeat_gauge()` | 2026-04-16 |
 | 23 | (M4) No token refresh ack log | Already logs `"token renewed successfully"` at INFO after renewal at `token_manager.rs:775-779` | 2026-04-16 |
 | 24 | (M5) Token leak in WebSocket URL errors | Already safe: only base URL used in error messages, authenticated URL never exposed | 2026-04-16 |
@@ -502,7 +511,7 @@ PascalCase top-level keys.
 | `tv_pool_recoveries_total` | Counter: pool-recovered transitions | ✅ **landed 2026-04-17** |
 | `tv_depth_20lvl_sequence_gaps_total` | Counter: detected sequence gaps in 20-level packets | ✅ **landed 2026-04-17** — `tick_processor.rs` per-`(security_id, side)` tracker, increments when `message_sequence != prev + 1` |
 | `tv_order_update_non_order_messages_dropped_total` | Counter: JSON messages that weren't order updates | ✅ tracked via existing `tv_order_update_non_order_messages_total` |
-| `tv_unknown_response_codes_total` | Counter: Dhan sent a response code we don't recognize | ✅ **landed 2026-04-17** — dispatcher `_` arm increments before returning `ParseError::UnknownResponseCode` |
+| `tv_unknown_response_codes_total` | Counter: Dhan sent a response code we don't recognize | ✅ **landed 2026-04-17** — dispatcher `_` arm increments before returning `ParseError::UnknownResponseCode`. **⚠ CORRECTED 2026-12-24:** the live drain stopped at its packet-length table and never reached that arm, so this and the `unknown` label below stayed at 0 on the live feed; it now reports through `note_unknown_main_feed_packet` (counted every time, one coded `warn!` per code per process). When the code also ends the frame's walk, `wire_drift` logs `source="unknown_code_frame_cut"` with the bytes that were not decoded |
 | `tv_packets_by_response_code` | Counter (labelled): breakdown of all received packet types | ✅ **landed 2026-04-17** — labelled counter, every dispatch increments the matching label (`ticker`, `quote`, `full`, `oi`, `prev_close`, `market_status`, `disconnect`, `market_depth_v1`, `index_ticker`, or `unknown`) |
 
 ### 10.4 Missing Tests

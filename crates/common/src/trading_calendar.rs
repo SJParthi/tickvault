@@ -205,23 +205,21 @@ impl TradingCalendar {
 
     /// Counts regular trading days in the half-open interval `(from, to]`.
     ///
-    /// Used by Fix #6 (2026-04-24) — stock F&O expiry rollover. The
-    /// planner rolls a stock's nearest expiry to the next one when
-    /// `count_trading_days(today, nearest_expiry) <= 1`, i.e. when only
-    /// today (T-0) and/or tomorrow (T-1) trading days remain. Stocks
-    /// are illiquid/non-tradeable on those days; subscribing to them
-    /// wastes depth slots.
+    /// No production caller: the subscription planner that used it for the
+    /// stock expiry rollover was deleted on 2026-07-14. The live rollover is in
+    /// `dhan_contract_universe` and does not call this, so a change here does
+    /// not move any subscription.
     ///
     /// The interval is **half-open**: `from` itself is NOT counted, but
-    /// `to` IS if it is a trading day. So for a Thursday expiry:
+    /// `to` IS if it is a trading day. So for a Thursday `to`:
     /// - Monday (from)   -> Tue + Wed + Thu = 3 trading days
     /// - Tuesday (from)  -> Wed + Thu       = 2 trading days
-    /// - Wednesday (from)-> Thu             = 1 trading day   (rolls per strict rule)
-    /// - Thursday (from) -> (empty)         = 0 trading days  (rolls)
-    /// - Friday (from)   -> (negative int)  = 0 (to is in the past)
+    /// - Wednesday (from)-> Thu             = 1 trading day
+    /// - Thursday (from) -> (empty)         = 0 trading days
+    /// - Friday (from)   -> 0 (`to` is in the past)
     ///
-    /// Bounded to 30 iterations — longer than any realistic expiry gap
-    /// (typical rolls are 7–14 calendar days). Returns 0 if `to <= from`.
+    /// Looks at no more than 30 calendar days, so a longer interval is
+    /// under-counted. Returns 0 if `to <= from`.
     ///
     /// # Panics
     ///
@@ -254,11 +252,13 @@ impl TradingCalendar {
 
     /// Returns the next regular trading day on or after the given date.
     ///
-    /// Useful for scheduling: "when is the next day we should start up?"
+    /// No production caller; scheduling uses
+    /// [`Self::secs_until_next_market_open`].
     ///
     /// Bounded to 14 iterations (covers worst case: long weekend + consecutive
-    /// holidays). Returns the starting date if no trading day found within the
-    /// window — this should never happen with a valid NSE calendar.
+    /// holidays). If all 14 days are closed it returns the day after them,
+    /// UNCHECKED; the caller must confirm it with [`Self::is_trading_day`]. A
+    /// date overflow returns `from`.
     pub fn next_trading_day(&self, from: NaiveDate) -> NaiveDate {
         const MAX_LOOKAHEAD_DAYS: u32 = 14;
         let mut candidate = from;

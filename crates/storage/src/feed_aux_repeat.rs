@@ -112,8 +112,15 @@
 //! the same frames: the catch-up drain refolds one WAL segment per pass and
 //! every pass starts the filter over, and every replay gap writes each key's
 //! next row, so each contract's first row is written again per segment and
-//! per gap (up to tracked keys × segments rows for a replayed session, against
-//! about 10,000 for a live day). Never fewer rows.
+//! per gap (up to tracked keys × segments rows for a replayed session, more
+//! than a live day writes). Never fewer rows.
+//!
+//! **Live volume (corrected 2026-12-24):** the 10,000 rows a live day quoted
+//! before this was built is too low. On 2026-12-24 `no_trade_today` rows were
+//! 35,007 from 09:15 to 09:33 and 457 to 908 a minute at 13:10; the full day is
+//! not measured. One visible cause: a republish of the contract-name table
+//! moves the gap epoch even when the names are the same (89 times that
+//! morning), so each contract's next row is written again.
 //!
 //! **Honest limit, WAL loss (2026-11-15 audit):** "WAL-backed" means the
 //! frame's record was QUEUED for the WAL writer, not written. The production

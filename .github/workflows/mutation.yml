@@ -20,7 +20,18 @@
 # would never report it).
 #
 # Mutation coverage remains enforced on the SCHEDULED lane (weekly full sweep
-# + per-merge scoped run on main): any MISSED mutant fails the run loudly.
+# + per-merge scoped run on main): any MISSED mutant fails the run.
+#
+# CORRECTED 2026-12-24: a merge could lose its scoped run in two ways. A
+# merge by the bot (GITHUB_TOKEN) fires no push run at all, and one shared
+# concurrency group keeps only the newest WAITING run, so of three quick
+# merges the middle one was dropped. Now each push run has its own group, the
+# weekly sweep has another, and postmerge-catchup.yml dispatches this file with
+# `changed_lines_only=true` for a bot merge that touched the three crates.
+# Honest limit: the catch-up looks at main's newest commit only, so a bot merge
+# replaced within its interval still waits for the weekly sweep. A red run here
+# files no issue itself; dep-freshness-nightly.yml's `report_red_lanes` job
+# opens one.
 # If a per-PR mutation gate is ever wanted, it must be redesigned around
 # `cargo mutants --in-diff` with a realistic timeout — not re-added as-is.
 # =============================================================================
@@ -31,6 +42,12 @@ on:
   schedule:
     - cron: '0 3 * * 1'  # Weekly Monday 3 AM UTC — full sweep of the 3 critical crates
   workflow_dispatch: # Manual trigger for on-demand mutation testing
+    inputs:
+      changed_lines_only:
+        description: "Mutate only the newest commit's changed lines (one shard), as a push run does"
+        type: boolean
+        required: false
+        default: false
   push:
     branches: [main]
     paths:
@@ -43,11 +60,13 @@ permissions:
 
 # Do NOT cancel-in-progress: with the PR trigger gone, the remaining triggers
 # are push-to-main (path-filtered), weekly schedule, and dispatch. Rapid
-# back-to-back merges must QUEUE their mutation runs, not cancel them —
-# cancel-in-progress here was part of the "post-merge gates silently skipped
-# via cancellation" hole (merge-gate hardening 2026-07-04).
+# back-to-back merges must each get their run — cancel-in-progress here was
+# part of the "post-merge gates silently skipped via cancellation" hole
+# (merge-gate hardening 2026-07-04). The group is the commit for a
+# changed-lines run and `sweep` for a full one (2026-12-24): GitHub keeps only
+# one waiting run per group and cancels the rest, so a shared group lost runs.
 concurrency:
-  group: mutation-${{ github.ref }}
+  group: mutation-${{ (github.event_name == 'push' || inputs.changed_lines_only) && github.sha || 'sweep' }}
   cancel-in-progress: false
 
 env:
@@ -73,13 +92,14 @@ jobs:
   mutants:
     name: "Mutation Testing (critical crates, shard ${{ matrix.shard }})"
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ github.event_name == 'push' && 60 || 350 }}
+    timeout-minutes: ${{ (github.event_name == 'push' || inputs.changed_lines_only) && 60 || 350 }}
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ github.event_name == 'push' && fromJSON('[0]') || fromJSON('[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]') }}
+        shard: ${{ (github.event_name == 'push' || inputs.changed_lines_only) && fromJSON('[0]') || fromJSON('[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]') }}
     env:
-      MUTATION_SHARDS: ${{ github.event_name == 'push' && 1 || 32 }}
+      MUTATION_SHARDS: ${{ (github.event_name == 'push' || inputs.changed_lines_only) && 1 || 32 }}
+      CHANGED_LINES_ONLY: ${{ github.event_name == 'push' || inputs.changed_lines_only }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -109,10 +129,11 @@ jobs:
           set -euo pipefail
           # Get list of changed .rs files in critical crates, event-aware.
           # (The pull_request arm was removed with the PR trigger, 2026-07-04.)
-          if [ "${{ github.event_name }}" = "push" ]; then
+          if [ "$CHANGED_LINES_ONLY" = "true" ]; then
             before="${{ github.event.before }}"
             if [ -z "$before" ] || [ "$before" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "$before" 2>/dev/null; then
-              # Force-push / new branch: fall back to the last commit.
+              # Force-push / new branch / catch-up dispatch (no `before`):
+              # fall back to the last commit (a squash merge is one commit).
               before="HEAD~1"
             fi
             CHANGED=$(git diff --name-only "$before" HEAD)
@@ -121,7 +142,7 @@ jobs:
             git diff "$before" HEAD -- crates/core crates/trading crates/common > mutants.diff
             echo "in_diff=--in-diff mutants.diff" >> "$GITHUB_OUTPUT"
           else
-            # schedule / workflow_dispatch: no diff range — full weekly
+            # schedule / plain workflow_dispatch: no diff range — full weekly
             # sweep over ALL critical crates.
             CHANGED=$(printf 'crates/core/\ncrates/trading/\ncrates/common/\n')
           fi

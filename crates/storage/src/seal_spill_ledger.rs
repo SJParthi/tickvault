@@ -666,6 +666,17 @@ impl BootWritten {
             .is_some_and(|held| fullness_of(seal) < held.written)
     }
 
+    /// `true` when this bar is recorded with a copy LESS full than `seal`.
+    /// `false` for a bar that is not recorded.
+    ///
+    /// # Complexity
+    /// O(1), one hash probe.
+    pub(crate) fn holds_less_than(&self, seal: &SerializedSeal) -> bool {
+        self.bars
+            .get(&BarKey::of(seal))
+            .is_some_and(|held| held.written < fullness_of(seal))
+    }
+
     /// Record a copy appended to the database writer. Returns `false` when
     /// the record is full and this bar is untracked.
     ///
@@ -718,6 +729,10 @@ impl BootWritten {
     /// (Wave-33 Attacker 2 H6): keep the flushed bars in `written` for
     /// intra-drain ordering, but do NOT promote them into `committed` so
     /// unconfirmed bars are never persisted into `boot-committed.summary`.
+    /// Production always runs with a watcher, so there the boot drain itself
+    /// adds nothing to the summary; since 2026-12-24 the replay does, for a
+    /// dead-lettered bar, once the watcher confirmed the file
+    /// (`seal_writer_task::keep_copies_fuller_than_dead_letters`).
     pub(crate) fn stage_pending_unconfirmed(&mut self) {
         self.pending.clear();
     }
@@ -886,6 +901,16 @@ mod tests {
         written: 0,
         idle: true,
     };
+
+    #[test]
+    fn test_holds_less_than_only_for_a_recorded_less_full_copy() {
+        let mut written = BootWritten::new(8);
+        assert!(written.record(&copy_of(13, 2, TfIndex::M1, 600, 4, 40)));
+        assert!(written.holds_less_than(&copy_of(13, 2, TfIndex::M1, 600, 5, 40)));
+        assert!(!written.holds_less_than(&copy_of(13, 2, TfIndex::M1, 600, 4, 40)));
+        assert!(!written.holds_less_than(&copy_of(13, 2, TfIndex::M1, 600, 3, 40)));
+        assert!(!written.holds_less_than(&copy_of(13, 2, TfIndex::M1, 660, 9, 40)));
+    }
 
     #[test]
     fn test_on_live_commit_fuller_than_record_on_disk_copy_is_mirrored() {

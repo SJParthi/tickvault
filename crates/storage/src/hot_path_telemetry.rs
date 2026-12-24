@@ -1479,6 +1479,9 @@ pub fn spawn_publisher(
                 if let Some(line) = alarm.observe(now, in_session, &readings) {
                     report_stall(&line);
                 }
+                if let Some(missed) = alarm.take_missed(now, in_session) {
+                    report_missed_stalls(&missed);
+                }
                 // APPROVED-BLOCKING: this is the publisher's own dedicated OS thread; sleeping here blocks nothing else, and it is why the publisher survives a wedged tokio runtime.
                 std::thread::sleep(PUBLISH_INTERVAL);
             }
@@ -1536,6 +1539,17 @@ pub struct StallLine {
     pub signals: usize,
     /// Episodes that started and ended while the line was rate-limited.
     pub missed_episodes: u64,
+    /// The longest of those, seconds; `0.0` with none.
+    pub missed_longest_secs: f64,
+}
+
+/// Stalls no `HOT-PATH-STALL-01` line reported ([`StallAlarm::take_missed`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MissedStalls {
+    /// How many episodes.
+    pub episodes: u64,
+    /// The longest, seconds.
+    pub longest_secs: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1553,7 +1567,10 @@ enum SignalState {
 pub struct StallAlarm {
     state: [SignalState; SIGNAL_COUNT],
     last_line: Option<Instant>,
+    /// The longest reading of each `Pending` signal's episode so far.
+    pending_peak: [f64; SIGNAL_COUNT],
     missed: u64,
+    missed_longest_secs: f64,
 }
 
 impl Default for StallAlarm {
@@ -1569,7 +1586,9 @@ impl StallAlarm {
         Self {
             state: [SignalState::Clear; SIGNAL_COUNT],
             last_line: None,
+            pending_peak: [0.0; SIGNAL_COUNT],
             missed: 0,
+            missed_longest_secs: 0.0,
         }
     }
 
@@ -1584,7 +1603,15 @@ impl StallAlarm {
         readings: &StallReadings,
     ) -> Option<StallLine> {
         if !in_session {
-            self.state = [SignalState::Clear; SIGNAL_COUNT];
+            // A stall still waiting on the rate limit is never reported by a
+            // line now; `take_missed` names it.
+            for (state, peak) in self.state.iter_mut().zip(self.pending_peak) {
+                if *state == SignalState::Pending {
+                    self.missed = self.missed.saturating_add(1);
+                    self.missed_longest_secs = self.missed_longest_secs.max(peak);
+                }
+                *state = SignalState::Clear;
+            }
             return None;
         }
         let mut worst: Option<(usize, f64)> = None;
@@ -1593,9 +1620,13 @@ impl StallAlarm {
             let secs = signal_secs(readings, i);
             let stalled = secs.is_some_and(|s| s >= STALL_PAGE_SECS_F64);
             match (*state, stalled) {
-                (SignalState::Clear, true) => *state = SignalState::Pending,
+                (SignalState::Clear, true) => {
+                    *state = SignalState::Pending;
+                    self.pending_peak[i] = 0.0;
+                }
                 (SignalState::Pending, false) => {
                     self.missed = self.missed.saturating_add(1);
+                    self.missed_longest_secs = self.missed_longest_secs.max(self.pending_peak[i]);
                     *state = SignalState::Clear;
                 }
                 (SignalState::Reported, false) => *state = SignalState::Clear,
@@ -1604,6 +1635,7 @@ impl StallAlarm {
             if *state == SignalState::Pending {
                 pending += 1;
                 let s = secs.unwrap_or(0.0);
+                self.pending_peak[i] = self.pending_peak[i].max(s);
                 if worst.is_none_or(|(_, w)| s > w) {
                     worst = Some((i, s));
                 }
@@ -1623,6 +1655,7 @@ impl StallAlarm {
         }
         self.last_line = Some(now);
         let missed_episodes = std::mem::take(&mut self.missed);
+        let missed_longest_secs = std::mem::take(&mut self.missed_longest_secs);
         let (signal, kind) = signal_label(index);
         Some(StallLine {
             signal,
@@ -1630,6 +1663,26 @@ impl StallAlarm {
             stalled_secs,
             signals: pending,
             missed_episodes,
+            missed_longest_secs,
+        })
+    }
+
+    /// The stalls that started and ended while the line was rate-limited, once
+    /// the limit has passed or the session is over; `None` with none. Call
+    /// after [`Self::observe`], whose own line carries them when it writes
+    /// one. Before 2026-12-24 (audit, id 205) they waited for the next stall,
+    /// so a long one could go unnamed all day. O(1).
+    pub fn take_missed(&mut self, now: Instant, in_session: bool) -> Option<MissedStalls> {
+        let due = !in_session
+            || self
+                .last_line
+                .is_none_or(|at| now.saturating_duration_since(at) >= STALL_LINE_MIN_INTERVAL);
+        if self.missed == 0 || !due {
+            return None;
+        }
+        Some(MissedStalls {
+            episodes: std::mem::take(&mut self.missed),
+            longest_secs: std::mem::take(&mut self.missed_longest_secs),
         })
     }
 }
@@ -1752,8 +1805,23 @@ fn report_stall(line: &StallLine) {
         threshold_secs = STALL_PAGE_SECS,
         signals = line.signals,
         missed_episodes = line.missed_episodes,
+        missed_longest_secs = line.missed_longest_secs,
         "Dhan live feed: a hot step stalled for at least {STALL_PAGE_SECS} s — the socket \
          reads may have waited and Dhan may have skipped ticks meanwhile"
+    );
+}
+
+/// Writes one log-only line for stalls the one-line-a-minute limit held back.
+/// `warn!`, so it never pages (see [`report_p99_over_budget`]).
+fn report_missed_stalls(missed: &MissedStalls) {
+    tracing::warn!(
+        code = tickvault_common::error_code::ErrorCode::HotPathStall01.code_str(),
+        source = "stall_line_rate_limited",
+        episodes = missed.episodes,
+        longest_secs = missed.longest_secs,
+        threshold_secs = STALL_PAGE_SECS,
+        "Dhan live feed: hot steps stalled and recovered within a minute of the last stall \
+         line; these stalls had no line of their own"
     );
 }
 
@@ -2630,6 +2698,50 @@ mod tests {
         assert_eq!(line.kind, "stage");
         assert!((line.stalled_secs - 3.0).abs() < 0.001);
         assert_eq!(line.missed_episodes, 1);
+        assert!((line.missed_longest_secs - 4.0).abs() < 0.001);
+        assert_eq!(
+            alarm.take_missed(t0 + Duration::from_secs(61), true),
+            None,
+            "the line carried it"
+        );
+    }
+
+    /// Regression (2026-12-24 audit, id 205): a stall that starts and ends
+    /// inside the minute after a line is named once that minute is over, or
+    /// at the end of the session, without another stall.
+    #[test]
+    fn test_take_missed_names_a_rate_limited_stall_and_its_length() {
+        let mut alarm = StallAlarm::new();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        assert!(alarm.observe(at(0), true, &drain_age(2.5)).is_some());
+        assert_eq!(alarm.observe(at(5), true, &quiet()), None);
+        // 25 s long, over 45 s after the line.
+        for s in 20..=43 {
+            let age = (s - 18) as f64;
+            assert_eq!(alarm.observe(at(s), true, &drain_age(age)), None);
+            assert_eq!(alarm.take_missed(at(s), true), None);
+        }
+        assert_eq!(alarm.observe(at(45), true, &quiet()), None);
+        assert_eq!(alarm.take_missed(at(45), true), None, "still rate-limited");
+        assert_eq!(alarm.observe(at(60), true, &quiet()), None);
+        let missed = alarm.take_missed(at(60), true).expect("due");
+        assert_eq!(missed.episodes, 1);
+        assert!((missed.longest_secs - 25.0).abs() < 0.001);
+        assert_eq!(alarm.take_missed(at(61), true), None, "once");
+
+        // Still held back when the session ends: named at once, and not
+        // carried into the next session.
+        assert!(alarm.observe(at(100), true, &drain_age(3.0)).is_some());
+        assert_eq!(alarm.observe(at(101), true, &quiet()), None);
+        assert_eq!(alarm.observe(at(102), true, &drain_age(6.0)), None);
+        assert_eq!(alarm.observe(at(103), false, &drain_age(7.0)), None);
+        let missed = alarm.take_missed(at(103), false).expect("session over");
+        assert_eq!(missed.episodes, 1);
+        assert!((missed.longest_secs - 6.0).abs() < 0.001);
+        // Outside the session nothing new counts.
+        assert_eq!(alarm.observe(at(104), false, &drain_age(8.0)), None);
+        assert_eq!(alarm.take_missed(at(104), false), None);
     }
 
     #[test]

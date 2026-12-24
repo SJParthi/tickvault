@@ -332,6 +332,45 @@ pub fn classify_episode(e: &EpisodeEvidence<'_>) -> (BlameClass, &'static str) {
     (BlameClass::Indeterminate, BLAME_REASON_UNCLASSIFIED)
 }
 
+/// [`classify_episode`], then the row's `reason` when that said
+/// [`BLAME_REASON_UNCLASSIFIED`]. TOTAL, like it.
+///
+/// A market-data pool row names its ENDPOINT in `source` (`main_feed`,
+/// `depth_20`, `depth_200`) and its cause in `reason`, so without a Dhan code
+/// every one of them read as unclassified (2026-12-24). Each arm lands on a
+/// rule the ladder above already has:
+///
+/// | `reason` | verdict |
+/// |---|---|
+/// | `disconnected` | rule 7: broker only with ±120 s corroboration |
+/// | `dial_failed`, `subscribe_failed` | rule 8: `network_path` |
+/// | `token_stale`, `auth_rejected` | rule 2: the 807 and 808 rows |
+/// | `idle_silence` | indeterminate `idle_silence`: we closed a quiet socket |
+/// | `shutdown`, `probe_close`, `overflow_probe` | ours `planned_close` |
+/// | anything else | the unclassified floor |
+#[must_use]
+pub fn classify_episode_with_reason(
+    e: &EpisodeEvidence<'_>,
+    reason: &str,
+) -> (BlameClass, &'static str) {
+    let verdict = classify_episode(e);
+    if verdict.1 != BLAME_REASON_UNCLASSIFIED {
+        return verdict;
+    }
+    match reason {
+        "disconnected" => classify_episode(&EpisodeEvidence {
+            source: "Dhan or network",
+            ..*e
+        }),
+        "dial_failed" | "subscribe_failed" => (BlameClass::Indeterminate, "network_path"),
+        "token_stale" => (BlameClass::Broker, "auth_token_expired"),
+        "auth_rejected" => (BlameClass::Broker, "auth_entitlement"),
+        "idle_silence" => (BlameClass::Indeterminate, "idle_silence"),
+        "shutdown" | "probe_close" | "overflow_probe" => (BlameClass::Ours, "planned_close"),
+        _ => verdict,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,6 +388,62 @@ mod tests {
             assert!(!l.is_empty(), "blame label must never be empty");
         }
         assert_eq!(BlameClass::all().len(), 3);
+    }
+
+    /// A pool row names its endpoint in `source`, so the cause has to come
+    /// from `reason`; anything the source or code already settles still wins.
+    #[test]
+    fn test_classify_episode_with_reason_reads_the_pool_cause() {
+        let row =
+            |source, code| EpisodeEvidence::bare(EPISODE_KIND_DISCONNECT, "dhan", source, code);
+        let bare = row("main_feed", -1);
+        assert_eq!(classify_episode(&bare).1, BLAME_REASON_UNCLASSIFIED);
+        for (reason, expected) in [
+            (
+                "disconnected",
+                (BlameClass::Indeterminate, "transport_ambiguous"),
+            ),
+            ("dial_failed", (BlameClass::Indeterminate, "network_path")),
+            (
+                "subscribe_failed",
+                (BlameClass::Indeterminate, "network_path"),
+            ),
+            ("token_stale", (BlameClass::Broker, "auth_token_expired")),
+            ("auth_rejected", (BlameClass::Broker, "auth_entitlement")),
+            ("idle_silence", (BlameClass::Indeterminate, "idle_silence")),
+            ("shutdown", (BlameClass::Ours, "planned_close")),
+            ("probe_close", (BlameClass::Ours, "planned_close")),
+            ("overflow_probe", (BlameClass::Ours, "planned_close")),
+            ("", (BlameClass::Indeterminate, BLAME_REASON_UNCLASSIFIED)),
+            (
+                "a_future_reason",
+                (BlameClass::Indeterminate, BLAME_REASON_UNCLASSIFIED),
+            ),
+        ] {
+            assert_eq!(
+                classify_episode_with_reason(&bare, reason),
+                expected,
+                "{reason}"
+            );
+        }
+        // A corroborated reset reaches the broker rule.
+        let mut reset = bare;
+        reset.ws_gap9_bare_reset_overlap = true;
+        assert_eq!(
+            classify_episode_with_reason(&reset, "disconnected"),
+            (BlameClass::Broker, "bare_rst")
+        );
+        // The Dhan code and our own resource pressure keep their priority.
+        assert_eq!(
+            classify_episode_with_reason(&row("main_feed", 805), "shutdown"),
+            (BlameClass::Broker, "rate_limit_805")
+        );
+        let mut starved = bare;
+        starved.resource_pressure_overlap = true;
+        assert_eq!(
+            classify_episode_with_reason(&starved, "disconnected"),
+            (BlameClass::Ours, "resource_pressure")
+        );
     }
 
     #[test]

@@ -207,23 +207,41 @@ fn write_record(dir: &Path, name: &str, body: &[u8]) -> std::io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }
 
-/// Writes each file atomically: temp file, `sync_all`, rename, then one sync
-/// of the folder. Never deletes a file. O(bytes).
+/// Writes a day's files as one build. Never deletes a file. O(bytes).
+///
+/// Every body is first written to a temp file and synced, so a full disk
+/// fails before any earlier file is touched. Then the first file (the report
+/// JSON, [`report_file_names`] order) of an earlier build is renamed aside to
+/// `<name>.old`, the others are renamed into place, and the first comes last.
+/// While the swap is under way the folder has no report JSON, so a stop in
+/// the middle leaves a folder that reads incomplete (rebuilt, never copied)
+/// and not five files from two builds (2026-12-24: each file replaced the old
+/// one as it was written).
 ///
 /// # Errors
 /// The first failed step.
 pub fn write_report_files(dir: &Path, files: &[(String, String)]) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
+    let tmp_of = |name: &str| dir.join(format!("{name}.tmp"));
     for (name, body) in files {
-        let tmp = dir.join(format!("{name}.tmp"));
-        {
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(body.as_bytes())?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&tmp, dir.join(name))?;
+        let mut f = std::fs::File::create(tmp_of(name))?;
+        f.write_all(body.as_bytes())?;
+        f.sync_all()?;
     }
-    std::fs::File::open(dir)?.sync_all()
+    let Some(((first, _), rest)) = files.split_first() else {
+        return Ok(());
+    };
+    let sync_dir = || std::fs::File::open(dir)?.sync_all();
+    if !rest.is_empty() && dir.join(first).is_file() {
+        std::fs::rename(dir.join(first), dir.join(format!("{first}.old")))?;
+        sync_dir()?;
+    }
+    for (name, _) in rest {
+        std::fs::rename(tmp_of(name), dir.join(name))?;
+    }
+    sync_dir()?;
+    std::fs::rename(tmp_of(first), dir.join(first))?;
+    sync_dir()
 }
 
 /// What one copy pass did, per file in upload order.
@@ -253,7 +271,9 @@ fn outcome_text(o: &SegmentOutcome) -> String {
         SegmentOutcome::Uploaded { .. } => "uploaded".to_owned(),
         SegmentOutcome::UploadedSidecar { .. } => "uploaded_sidecar".to_owned(),
         SegmentOutcome::Reused { .. } => "reused".to_owned(),
-        SegmentOutcome::Failed { reason } => format!("failed:{reason}"),
+        SegmentOutcome::Failed { reason } | SegmentOutcome::Unreadable { reason } => {
+            format!("failed:{reason}")
+        }
         SegmentOutcome::TimedOut { reason } => format!("timed_out:{reason}"),
     }
 }
@@ -268,7 +288,9 @@ async fn copy_one<S: ColdObjectStore>(store: &S, markers: &Path, path: &Path, ke
         SegmentOutcome::Uploaded { key }
         | SegmentOutcome::UploadedSidecar { key }
         | SegmentOutcome::Reused { key } => key.clone(),
-        SegmentOutcome::Failed { .. } | SegmentOutcome::TimedOut { .. } => {
+        SegmentOutcome::Failed { .. }
+        | SegmentOutcome::Unreadable { .. }
+        | SegmentOutcome::TimedOut { .. } => {
             return outcome_text(&outcome);
         }
     };
@@ -502,6 +524,51 @@ mod tests {
         let body = std::fs::read_to_string(dir.join(format!("report-{DAY}.json"))).unwrap();
         assert_eq!(body, format!("body of report-{DAY}.json\n"));
         assert!(!dir.join(format!("report-{DAY}.json.tmp")).exists());
+    }
+
+    /// Regression (2026-12-24): a rebuild that failed part-way left the new
+    /// report JSON beside the old CSVs in a folder that read complete, and
+    /// the next catch-up copied the mix. A failed write must leave the old
+    /// build whole; a stop between two renames must leave the folder
+    /// incomplete.
+    #[test]
+    fn test_regression_write_report_files_never_leaves_two_builds_in_a_complete_folder() {
+        let second: Vec<(String, String)> = five_files(DAY)
+            .into_iter()
+            .map(|(n, b)| (n, format!("second {b}")))
+            .collect();
+        let read = |dir: &Path| -> Vec<String> {
+            report_file_names(DAY)
+                .iter()
+                .map(|n| std::fs::read_to_string(dir.join(n)).unwrap_or_default())
+                .collect()
+        };
+        // The third file's temp path cannot be written (as on a full disk).
+        let dir = day_dir(&scratch("two-builds-write"), DAY);
+        write_report_files(&dir, &five_files(DAY)).expect("first build");
+        let blocked = dir.join(format!("{}.tmp", second[2].0));
+        std::fs::create_dir_all(&blocked).expect("block the temp file");
+        assert!(write_report_files(&dir, &second).is_err());
+        assert!(folder_complete(&dir, DAY));
+        assert!(
+            read(&dir).iter().all(|b| b.starts_with("body of")),
+            "the first build is untouched"
+        );
+        // A rename in the middle fails: a folder sits at the third file's path.
+        let dir = day_dir(&scratch("two-builds-rename"), DAY);
+        write_report_files(&dir, &five_files(DAY)).expect("first build");
+        std::fs::rename(dir.join(&second[2].0), dir.join("moved-away")).expect("clear the path");
+        std::fs::create_dir_all(dir.join(&second[2].0).join("x")).expect("block the rename");
+        assert!(write_report_files(&dir, &second).is_err());
+        assert!(
+            !dir.join(&second[0].0).exists(),
+            "no report JSON until every other file is in place"
+        );
+        assert!(!folder_complete(&dir, DAY));
+        std::fs::remove_dir_all(dir.join(&second[2].0)).expect("unblock");
+        write_report_files(&dir, &second).expect("the next attempt");
+        assert!(folder_complete(&dir, DAY));
+        assert!(read(&dir).iter().all(|b| b.starts_with("second ")));
     }
 
     #[tokio::test]

@@ -4,9 +4,10 @@
 //! ONLY: this module never puts, copies or deletes in the bucket (a source scan
 //! below fails the build if it ever does).
 //!
-//! What it downloads: the newest `v<N>` folder's own files, its two newest
-//! parameter snapshots dated on or before the trading day (the second is the
-//! "previous snapshot" for the sanity gate), and the newest universe snapshot.
+//! What it downloads: the newest `v<N>` folder's own files, its newest
+//! parameter snapshot dated on or before the trading day, the manifest,
+//! parameters and gate result of every older one (the loader works out from
+//! them what the sanity gate compares with), and the newest universe snapshot.
 //! The verification itself (manifest, gates, replay) happens on the local copy in
 //! `tickvault_trading::brutex_host::loader`. Cold path: once before the open.
 
@@ -14,6 +15,8 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use tickvault_trading::brutex_host::manifest::MANIFEST_NAME;
+use tickvault_trading::brutex_host::recipe::{GATES_FILE, PARAMS_FILE};
 use tickvault_trading::brutex_host::select::{pick_version, usable_snapshot_dates};
 
 use crate::s3_cold::S3Cold;
@@ -112,7 +115,7 @@ pub fn plan_download(
         })
         .collect();
     let (params_ok, _) = usable_snapshot_dates(param_dates, trading_day);
-    let keep_params: Vec<String> = params_ok.into_iter().take(2).collect();
+    let is_history_file = |name: &str| [MANIFEST_NAME, PARAMS_FILE, GATES_FILE].contains(&name);
     let uni_dates: Vec<&str> = rel
         .iter()
         .filter_map(|(_, r, _)| {
@@ -131,7 +134,10 @@ pub fn plan_download(
             || (s.len() == 4
                 && s[0] == vname
                 && s[1] == "params"
-                && keep_params.iter().any(|d| d == s[2]))
+                && params_ok
+                    .iter()
+                    .position(|d| d == s[2])
+                    .is_some_and(|age| age == 0 || is_history_file(s[3])))
             || (s.len() == 3 && s[0] == "universe" && keep_uni.as_deref() == Some(s[1]));
         if !wanted {
             continue;
@@ -345,13 +351,17 @@ mod tests {
     }
 
     #[test]
-    fn test_plan_download_picks_newest_version_two_newest_params_and_newest_universe() {
+    fn test_plan_download_picks_newest_version_params_history_and_newest_universe() {
         let listing = vec![
             k("v1/recipe.json", 10),
             k("v3/recipe.json", 10),
             k("v3/manifest.json", 5),
             k("v3/params/2026-10-27/params.json", 3),
+            k("v3/params/2026-10-27/check_candles.csv", 700),
+            k("v3/params/2026-10-28/gates.json", 2),
             k("v3/params/2026-10-28/params.json", 3),
+            k("v3/params/2026-10-28/check_candles.csv", 700),
+            k("v3/params/2026-10-29/check_candles.csv", 7),
             k("v3/params/2026-10-29/params.json", 3),
             k("v3/params/2026-10-31/params.json", 3),
             k("universe/2026-10-28/universe.json", 4),
@@ -366,12 +376,15 @@ mod tests {
             vec![
                 "strategy-recipes/demo/universe/2026-10-29/universe.json",
                 "strategy-recipes/demo/v3/manifest.json",
+                "strategy-recipes/demo/v3/params/2026-10-27/params.json",
+                "strategy-recipes/demo/v3/params/2026-10-28/gates.json",
                 "strategy-recipes/demo/v3/params/2026-10-28/params.json",
+                "strategy-recipes/demo/v3/params/2026-10-29/check_candles.csv",
                 "strategy-recipes/demo/v3/params/2026-10-29/params.json",
                 "strategy-recipes/demo/v3/recipe.json",
             ]
         );
-        assert_eq!(p.total_bytes, 4 + 5 + 3 + 3 + 10);
+        assert_eq!(p.total_bytes, 4 + 5 + 3 + 2 + 3 + 7 + 3 + 10);
     }
 
     #[test]

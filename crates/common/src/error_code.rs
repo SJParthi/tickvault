@@ -589,7 +589,7 @@ pub enum ErrorCode {
     AggregatorLate01,
     /// AGGREGATOR-LAG-01: the candle aggregator's tick-broadcast receiver
     /// returned `Lagged(n)` — it fell so far behind the ~52s
-    /// `TICK_BROADCAST_CAPACITY` buffer that the broadcast dropped `n`
+    /// tick broadcast buffer (since removed) that the broadcast dropped `n`
     /// ticks from ITS view. The dropped ticks are NOT lost from the
     /// `ticks` table (a separate, lossless+ordered consumer) — only the
     /// derived candles for that window may under-count. Was a silent

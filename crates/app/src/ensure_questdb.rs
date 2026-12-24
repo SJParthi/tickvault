@@ -433,9 +433,9 @@ fn docker_run_args(http_bind: &str, overrides: &[(&'static str, String)]) -> Vec
         "-p",
         console_port.as_str(),
         "-p",
-        "8812:8812",
+        "127.0.0.1:8812:8812", // APPROVED: loopback only, as docker-compose.yml publishes it
         "-p",
-        "9009:9009",
+        "127.0.0.1:9009:9009", // APPROVED: loopback only, as docker-compose.yml publishes it
         "-p",
         "127.0.0.1:9003:9003", // APPROVED: health port published on host loopback only, as the old script did
         "-v",
@@ -928,10 +928,10 @@ mod tests {
         assert!(joined.starts_with(
             "run -d --name tv-questdb --hostname tv-questdb --restart unless-stopped"
         ));
-        assert!(
-            joined
-                .contains("-p 0.0.0.0:9000:9000 -p 8812:8812 -p 9009:9009 -p 127.0.0.1:9003:9003")
-        );
+        assert!(joined.contains(
+            "-p 0.0.0.0:9000:9000 -p 127.0.0.1:8812:8812 -p 127.0.0.1:9009:9009 \
+             -p 127.0.0.1:9003:9003"
+        ));
         assert!(joined.contains(
             "-v tv-questdb-data:/var/lib/questdb --shm-size 512m --cpus=2.0 \
              --memory=6g --memory-reservation=2g --oom-score-adj=-500"
@@ -1063,6 +1063,26 @@ mod tests {
                 "{key} is in QUESTDB_ENV but no longer in docker-compose.yml"
             );
         }
+        // The published ports too: the fallback opened the SQL and ingest
+        // ports on every interface where compose binds them to loopback.
+        let published: Vec<&str> = compose
+            .split("\n  tv-questdb:\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\n    volumes:").next())
+            .and_then(|service| service.split("\n    ports:\n").nth(1))
+            .expect("tv-questdb ports block")
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("- \"")?.split('"').next())
+            .collect();
+        assert_eq!(published.len(), 4, "{published:?}");
+        for port in published {
+            let port = port.replace("${TV_QDB_HTTP_BIND:-127.0.0.1}", "127.0.0.1");
+            assert!(
+                args.windows(2).any(|w| w[0] == "-p" && w[1] == port),
+                "docker run must publish {port} as compose does: {args:?}"
+            );
+        }
+        assert_eq!(args.iter().filter(|a| *a == "-p").count(), 4);
     }
 
     #[test]

@@ -32,15 +32,16 @@
 //! | Disk state UNKNOWN (`df` failed) | Absence of evidence is not evidence of recovery. An unknown disk is treated exactly like a full one. |
 //! | Past [`MAX_RESUME_ATTEMPTS_PER_EPISODE`] | The table keeps re-suspending for a reason this module cannot see. Looping would hide it; stopping surfaces it. |
 //!
-//! # Why the threshold is well above the pressure-loop exit
+//! # How the threshold sits against the disk-pressure loop
 //!
-//! The disk-pressure loop leaves an episode at 60% used. Resuming there would
-//! replay a WAL into a volume with 40% headroom that is actively being
-//! refilled by the very ingest that filled it the first time.
-//! [`RESUME_MIN_FREE_FRACTION`] demands materially more room than the pressure
-//! loop is content with, so the two mechanisms cannot fight: pressure
-//! reclaims, and only once the volume is genuinely comfortable does apply
-//! restart.
+//! ⚠ CORRECTED 2026-12-24: this said the resume needs MORE room than the
+//! pressure loop's exit. It needs less. The pressure loop ends an episode at
+//! 60% used (40% free); [`RESUME_MIN_FREE_FRACTION`] asks for 25% free. So a
+//! resume may run while an episode is still open and still reclaiming, anywhere
+//! from 60% to 75% used. That is deliberate: a suspended table holds WAL that
+//! only an apply can release, so waiting for the pressure exit could wait for
+//! space the suspended table itself is holding. What bounds the overlap is a
+//! quarter of the volume free and [`MAX_RESUME_ATTEMPTS_PER_EPISODE`].
 //!
 //! # Complexity
 //!
@@ -48,16 +49,15 @@
 //! attempt ledger is keyed by table name and is bounded by the number of
 //! tables the schema has — a fixed set, not a per-instrument one.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Free-space fraction the volume must have before a resume is attempted.
 ///
-/// 0.25 — a quarter of the volume free. Deliberately far above the
-/// disk-pressure loop's 60%-used exit (0.40 free): resuming the moment
-/// pressure relents would replay a WAL into a volume that is still being
-/// refilled by the ingest that filled it, and the two mechanisms would take
-/// turns. A quarter free on a 200 GB volume is 50 GB, which is more than any
-/// single table's WAL backlog can plausibly be.
+/// 0.25 — a quarter of the volume free. That is LESS than the disk-pressure
+/// loop's exit (60% used, 0.40 free), so a resume can run during an open
+/// pressure episode; the module header says why that is accepted. A quarter
+/// free is about 37 GB on the 150 GB volume; whether any one table's WAL
+/// backlog can exceed that is not measured.
 pub const RESUME_MIN_FREE_FRACTION: f64 = 0.25;
 
 /// Resume attempts per table per suspension episode.
@@ -130,6 +130,8 @@ pub enum ResumeDecision {
 #[derive(Debug, Default)]
 pub struct ResumeLedger {
     attempts: HashMap<String, u32>,
+    /// Tables whose give-up was already reported in this episode.
+    give_up_reported: HashSet<String>,
 }
 
 impl ResumeLedger {
@@ -178,6 +180,24 @@ impl ResumeLedger {
     /// lifetime budget instead of a per-episode one.
     pub fn clear(&mut self, table: &str) {
         self.attempts.remove(table);
+        self.give_up_reported.remove(table);
+    }
+
+    /// Gives back the attempt [`Self::decide`] just spent on `table`, because
+    /// its statement never reached the database (the connection was refused).
+    ///
+    /// Not for a time-out: the database may still run a statement whose
+    /// caller stopped waiting, so that one stays spent and the cap holds.
+    pub fn refund_unsent(&mut self, table: &str) {
+        if let Some(spent) = self.attempts.get_mut(table) {
+            *spent = spent.saturating_sub(1);
+        }
+    }
+
+    /// `true` the first time it is asked about `table` in an episode, so the
+    /// give-up is reported once and not at every poll.
+    pub fn first_give_up(&mut self, table: &str) -> bool {
+        self.give_up_reported.insert(table.to_owned())
     }
 
     /// Tables with recorded attempts. Bounded by the schema's table count.
@@ -231,9 +251,8 @@ mod tests {
             DiskEvidence::from_measurement(49_000_000_000, total),
             DiskEvidence::Tight
         );
-        // The pressure loop is content at 40% free. Resuming there would
-        // replay into a volume the same ingest is still refilling, and the
-        // two mechanisms would take turns.
+        // The pressure loop ends its episode at 40% free, so a resume is
+        // allowed there and already from 25% free, while it is still open.
         assert_eq!(
             DiskEvidence::from_measurement(80_000_000_000, total),
             DiskEvidence::Healthy,
@@ -318,6 +337,40 @@ mod tests {
             ledger.decide("ticks", DiskEvidence::Healthy),
             ResumeDecision::GiveUp
         );
+    }
+
+    #[test]
+    fn test_refund_unsent_gives_back_only_the_last_attempt() {
+        let mut ledger = ResumeLedger::new();
+        for _ in 0..10 {
+            assert_eq!(
+                ledger.decide("ticks", DiskEvidence::Healthy),
+                ResumeDecision::Resume { attempt: 1 },
+                "a statement that never left does not use the budget up"
+            );
+            ledger.refund_unsent("ticks");
+        }
+        ledger.refund_unsent("ticks");
+        ledger.refund_unsent("never_seen");
+        assert_eq!(ledger.attempts_for("ticks"), 0);
+        for _ in 0..MAX_RESUME_ATTEMPTS_PER_EPISODE {
+            ledger.decide("ticks", DiskEvidence::Healthy);
+        }
+        assert_eq!(
+            ledger.decide("ticks", DiskEvidence::Healthy),
+            ResumeDecision::GiveUp,
+            "attempts that were sent still end at the cap"
+        );
+    }
+
+    #[test]
+    fn test_first_give_up_is_true_once_per_episode() {
+        let mut ledger = ResumeLedger::new();
+        assert!(ledger.first_give_up("ticks"));
+        assert!(!ledger.first_give_up("ticks"));
+        assert!(ledger.first_give_up("candles_1m"));
+        ledger.clear("ticks");
+        assert!(ledger.first_give_up("ticks"), "a new episode reports again");
     }
 
     #[test]
@@ -423,12 +476,18 @@ mod tests {
     }
 
     #[test]
-    fn the_resume_threshold_is_stricter_than_the_pressure_loop_exit() {
-        // If these ever cross, the two mechanisms fight: pressure stops
-        // reclaiming at 60% used while resume replays into the remainder.
-        const PRESSURE_EXIT_FREE_FRACTION: f64 = 0.40;
+    fn the_resume_threshold_is_met_before_the_pressure_loop_exits() {
+        // The pressure exit is read from the shipped config, so a change
+        // there that made the resume unreachable fails here.
+        let used_pct = include_str!("../../../config/base.toml")
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("pressure_low_water_pct = "))
+            .and_then(|value| value.split_whitespace().next())
+            .and_then(|value| value.parse::<f64>().ok())
+            .expect("config/base.toml sets pressure_low_water_pct");
+        let pressure_exit_free_fraction = 1.0 - used_pct / 100.0;
         assert!(
-            RESUME_MIN_FREE_FRACTION < PRESSURE_EXIT_FREE_FRACTION,
+            RESUME_MIN_FREE_FRACTION < pressure_exit_free_fraction,
             "resume must not demand MORE than pressure can deliver, or a \
              suspended table can never recover automatically"
         );

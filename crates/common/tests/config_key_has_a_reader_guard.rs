@@ -81,6 +81,83 @@ const KNOWN_INERT: &[(&str, &str)] = &[
     ),
 ];
 
+/// Keys that DO match a struct field, which nothing outside `config.rs` reads.
+///
+/// The check above cannot see these: a key's own field declaration in
+/// `config.rs` satisfies its word match. Changing one of them changes nothing
+/// (at most boot refuses a malformed value), so none may be relied on in an
+/// incident. This list may only SHRINK: wire a key or delete it with its field.
+const UNREAD_FIELDS: &[&str] = &[
+    // [dhan]: Master URLs are constants; the socket count is a constant.
+    "instrument_csv_fallback_url",
+    "instrument_csv_url",
+    "max_websocket_connections",
+    // [dhan_data_api]: Its limiter was deleted; pacing is a fixed constant.
+    "target_rps",
+    // [features]: Rollback flags of an old wave; `FeaturesConfig` says it is plumbing only.
+    "audit_tables_enabled",
+    "fast_boot_60s_deadline",
+    "hotpath_async_writers",
+    "market_open_self_test",
+    "phase2_emit_guard",
+    "previous_close_persist",
+    "realtime_guarantee_score",
+    "ws_depth_ou_sleep_until_open",
+    "ws_main_sleep_until_open",
+    // [feeds.truedata]: The TrueData feed is off and not built yet.
+    "bidask",
+    "max_symbols",
+    "use_tcp_fallback",
+    // [greeks]: The greeks pipeline was deleted.
+    "dividend_yield",
+    "fetch_interval_secs",
+    "iv_solver_max_iterations",
+    "iv_solver_tolerance",
+    "risk_free_rate",
+    // [historical]: The candle fetcher it configured was deleted.
+    "lookback_days",
+    "max_retries",
+    "request_delay_ms",
+    "request_timeout_secs",
+    // [index_constituency]: The downloader it configured was replaced by `master_download`.
+    "download_timeout_secs",
+    "inter_batch_delay_ms",
+    "max_concurrent_downloads",
+    // [instrument]: The CSV downloader it configured was replaced by `master_download`.
+    "build_window_end",
+    "build_window_start",
+    "csv_cache_directory",
+    "csv_cache_filename",
+    "csv_download_timeout_secs",
+    "daily_download_time",
+    // [network]: The connect timeout is a constant.
+    "websocket_connect_timeout_ms",
+    // [questdb]: The app talks to QuestDB over HTTP only.
+    "ilp_port",
+    "pg_port",
+    // [scoreboard]: Nothing reads the fold switch.
+    "presence_fold_enabled",
+    // [trading]: Format-checked at boot only. `order_cutoff_time` stops no order.
+    "data_collection_end",
+    "data_collection_start",
+    "market_open_time",
+    "order_cutoff_time",
+    "timezone",
+    // [websocket]: Settings of the deleted connection pool; the live feed uses constants.
+    "connection_stagger_ms",
+    "max_consecutive_pong_failures",
+    "ping_interval_secs",
+    "pong_timeout_secs",
+    "reconnect_initial_delay_ms",
+    "reconnect_max_attempts",
+    "reconnect_max_delay_ms",
+    "subscription_batch_size",
+];
+
+/// Keys read through a method of their config struct: `(key, method)`.
+const READ_THROUGH_METHOD: &[(&str, &str)] =
+    &[("digest_window_secs", "digest_window_secs_clamped")];
+
 const CONFIG_FILES: &[&str] = &[
     "config/base.toml",
     "config/production.toml",
@@ -115,10 +192,10 @@ fn declared_keys() -> BTreeSet<String> {
     keys
 }
 
-/// Concatenated production source (never tests — a key mentioned only by a
-/// test is not read by the running program).
-fn production_source() -> String {
-    let mut out = String::new();
+/// Every production source file (never tests — a key mentioned only by a test
+/// is not read by the running program).
+fn production_files() -> Vec<(PathBuf, String)> {
+    let mut out = Vec::new();
     let mut stack = vec![repo_root().join("crates")];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -136,11 +213,52 @@ fn production_source() -> String {
             if p.extension().and_then(|s| s.to_str()) == Some("rs")
                 && let Ok(body) = std::fs::read_to_string(&p)
             {
-                out.push_str(&body);
+                out.push((p, body));
             }
         }
     }
     out
+}
+
+/// Concatenated production source.
+fn production_source() -> String {
+    production_files()
+        .into_iter()
+        .map(|(_, body)| body)
+        .collect()
+}
+
+/// Production source where a config field can be READ: every file but
+/// `config.rs` (which declares and range-checks the fields), without comment
+/// lines and without the trailing `mod tests` block.
+fn field_reader_source() -> String {
+    let config = Path::new("common").join("src").join("config.rs");
+    let mut out = String::new();
+    for (path, body) in production_files() {
+        if path.ends_with(&config) {
+            continue;
+        }
+        let code = body
+            .split_once("#[cfg(test)]\nmod tests {")
+            .map_or(body.as_str(), |(code, _)| code);
+        for line in code.lines() {
+            if !line.trim_start().starts_with("//") {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+/// Whether `src` accesses a field or method called `key` (`.key`). By name
+/// only: a same-named field of another struct also counts, so this can miss an
+/// unread key and never invents one.
+fn has_field_read(src: &str, key: &str) -> bool {
+    src.match_indices(key).any(|(i, _)| {
+        let after = src[i + key.len()..].chars().next();
+        src[..i].ends_with('.') && after.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+    })
 }
 
 fn has_reader(src: &str, key: &str) -> bool {
@@ -181,6 +299,53 @@ fn no_new_config_key_is_silently_ignored() {
          inert pending a re-wire, add it to KNOWN_INERT with the reason.",
         new_inert.join("\n  ")
     );
+}
+
+/// A key whose only appearance is its struct field is as dead as one with no
+/// field at all, and reads even more like a live control.
+#[test]
+fn no_new_config_field_is_loaded_and_never_read() {
+    let src = field_reader_source();
+    assert!(src.len() > 100_000, "the source scan is broken");
+    let listed: BTreeSet<&str> = UNREAD_FIELDS
+        .iter()
+        .copied()
+        .chain(KNOWN_INERT.iter().map(|(k, _)| *k))
+        .collect();
+    let declared = declared_keys();
+    let is_read = |key: &str| {
+        has_field_read(&src, key)
+            || READ_THROUGH_METHOD
+                .iter()
+                .any(|(k, method)| *k == key && has_field_read(&src, method))
+    };
+
+    let new_unread: Vec<&String> = declared
+        .iter()
+        .filter(|k| !listed.contains(k.as_str()) && !is_read(k))
+        .collect();
+    assert!(
+        new_unread.is_empty(),
+        "these config keys load into a struct field that no production code \
+         reads, so changing them does nothing: {new_unread:?}. Read the field \
+         where the behaviour lives, or delete the key and its field."
+    );
+
+    let finished: Vec<&&str> = UNREAD_FIELDS
+        .iter()
+        .filter(|k| !declared.contains(**k) || is_read(k))
+        .collect();
+    assert!(
+        finished.is_empty(),
+        "these keys are now read or gone; remove them from UNREAD_FIELDS: {finished:?}"
+    );
+}
+
+#[test]
+fn has_field_read_needs_a_field_access() {
+    assert!(has_field_read("let x = cfg.target_rps;", "target_rps"));
+    assert!(!has_field_read("target_rps: 3,", "target_rps"));
+    assert!(!has_field_read("cfg.target_rps_floor", "target_rps"));
 }
 
 #[test]

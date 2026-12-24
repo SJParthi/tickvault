@@ -9,7 +9,7 @@
 //! crash before shutdown left them to the next boot's WAL replay.
 //!
 //! From the session end plus the lateness margin plus one sweep interval
-//! (15:44:05 IST on a regular day), [`close_seal_cutoff`] gives a second
+//! (15:49:05 IST on a regular day), [`close_seal_cutoff`] gives a second
 //! cutoff: the end plus [`LONGEST_BUCKET_SECS`], capped at the next session's
 //! start that day and at midnight. The catch-up takes the larger of the two,
 //! so the same sliced sweep (O(1) to start, 256 slots a step on the drain's
@@ -19,7 +19,7 @@
 //! margin has passed.
 //!
 //! The sessions of one IST day are kept in a [`ClosePlan`], rebuilt once a
-//! day (one calendar check, one Muhurat probe). The regular `[09:00, 15:40)`
+//! day (one calendar check, one Muhurat probe). The regular `[09:00, 15:45)`
 //! session is in every day's plan, trading day or not, because the fold
 //! admits trades there by time of day alone (a weekend daytime Muhurat or a
 //! mock trading Saturday folds them too). A Muhurat evening session is the
@@ -139,7 +139,7 @@ impl ClosePlan {
         day_end: 0,
     };
 
-    /// The plan for IST day `ist_day`: the regular `[09:00, 15:40)` session
+    /// The plan for IST day `ist_day`: the regular `[09:00, 15:45)` session
     /// when `regular`, plus `muhurat` (`[start, end)` IST seconds of day) when
     /// given, sorted by start. A day that does not fit in `u32` seconds gets
     /// no sessions. Pure, O(1).
@@ -196,12 +196,12 @@ impl ClosePlan {
     }
 
     /// The plan for IST day `ist_day` from the installed trading calendar:
-    /// the regular `[09:00, 15:40)` session on EVERY day, plus the date's
+    /// the regular `[09:00, 15:45)` session on EVERY day, plus the date's
     /// Muhurat evening window. With no calendar installed, the regular
     /// session only, and `true` in the second slot (the caller logs it).
     ///
     /// The regular session is in every day's plan, trading day or not,
-    /// because the fold admits trades in `[09:00, 15:40)` by time of day
+    /// because the fold admits trades in `[09:00, 15:45)` by time of day
     /// alone, whatever the calendar says: a daytime Muhurat on a weekend (the
     /// shipped 2026 shape, Sunday 2026-11-08, 14:05 to 15:40) or an NSE mock
     /// trading Saturday folds trades there, and their last bars need the same

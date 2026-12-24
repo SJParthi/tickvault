@@ -59,10 +59,13 @@ use tickvault_common::error_code::ErrorCode;
 use tickvault_common::sanitize::capture_rest_error_body;
 use tickvault_common::trading_calendar::TradingCalendar;
 use tickvault_core::auth::token_manager::{TokenHandle, global_token_manager};
+use tickvault_core::notification::events::html_escape;
 use tickvault_core::notification::{NotificationEvent, NotificationService, PositionCheckTimes};
+use tickvault_storage::http_client::{HttpClientBuildError, client_from_build_result};
 use tickvault_trading::oms::OrderApiClient;
 use tickvault_trading::orphan_position_watchdog::{
-    OrphanPositionVerdict, evaluate_orphan_positions, sleep_duration_until_orphan_watchdog,
+    OrphanPositionInfo, OrphanPositionVerdict, evaluate_orphan_positions,
+    sleep_duration_until_orphan_watchdog,
 };
 
 /// Floor sleep after each run (and each non-trading-day skip) before the
@@ -78,8 +81,14 @@ const ORPHAN_WATCHDOG_RESPAWN_BACKOFF_SECS: u64 = 30;
 const ORPHAN_WATCHDOG_HTTP_CONNECT_TIMEOUT_SECS: u64 = 10;
 /// HTTP overall timeout for the positions REST call.
 const ORPHAN_WATCHDOG_HTTP_TIMEOUT_SECS: u64 = 30;
-/// Max sample symbols carried in the Telegram payload (full list is in logs).
+/// Max positions named in the Telegram payload. The coded detection line in
+/// the log carries up to [`ORPHAN_WATCHDOG_MAX_LOGGED_POSITIONS`].
 const ORPHAN_WATCHDOG_MAX_SAMPLE_SYMBOLS: usize = 5;
+/// Max positions listed on the coded detection line (about 100 bytes each);
+/// the line also carries how many were left out.
+const ORPHAN_WATCHDOG_MAX_LOGGED_POSITIONS: usize = 100;
+/// What the page says when no HTTP client could be built for the check.
+const NO_HTTP_CLIENT_REASON: &str = "this computer could not open a connection";
 
 /// IST calendar date for a given UTC epoch-seconds instant. Pure helper so
 /// the trading-day gate is unit-testable without a wall clock.
@@ -181,14 +190,87 @@ fn degraded_no_token_message(times: PositionCheckTimes) -> String {
 
 /// Degraded-arm Telegram wording: the positions REST fetch failed after one
 /// retry. `safe_reason` MUST already be redacted via
-/// `capture_rest_error_body` (the caller's contract). Pure — see
-/// [`degraded_no_session_message`].
+/// `capture_rest_error_body` (the caller's contract). It is HTML-escaped
+/// here: the page goes out as `NotificationEvent::Custom`, which is sent
+/// unescaped with `parse_mode` HTML, and a gateway error page
+/// (`<html>...`) made Telegram answer 400, so the page was lost
+/// (2026-12-24). Pure — see [`degraded_no_session_message`].
 fn degraded_fetch_failed_message(safe_reason: &str, times: PositionCheckTimes) -> String {
     let (at, advice) = (times.check_clock(), times.exit_advice());
+    let safe_reason = html_escape(safe_reason);
     format!(
         "🆘 {at} IST open-position check FAILED ({safe_reason}). Could not read \
          your positions — check Dhan by hand now. {advice}"
     )
+}
+
+/// One open position for the page: contract, quantity and side, e.g.
+/// "NIFTY-Jun2026-28500-CE (75 bought)". Pure.
+fn position_for_page(p: &OrphanPositionInfo) -> String {
+    let side = if p.net_qty < 0 { "sold" } else { "bought" };
+    format!("{} ({} {side})", p.trading_symbol, p.net_qty.unsigned_abs())
+}
+
+/// One open position for the log: contract, id, segment, product, signed net
+/// quantity and profit or loss. Pure.
+fn position_for_log(p: &OrphanPositionInfo) -> String {
+    format!(
+        "{} id={} {} {} net={} realized={:.2} unrealized={:.2}",
+        p.trading_symbol,
+        p.security_id,
+        p.exchange_segment,
+        p.product_type,
+        p.net_qty,
+        p.realized_profit,
+        p.unrealized_profit
+    )
+}
+
+/// The positions listed on the coded detection line, at most
+/// [`ORPHAN_WATCHDOG_MAX_LOGGED_POSITIONS`]. One line for all of them: the
+/// error file keeps one line a second per call site, so a line per position
+/// would lose the rest. Pure, O(positions listed).
+fn positions_for_log(orphans: &[OrphanPositionInfo]) -> Vec<String> {
+    orphans
+        .iter()
+        .take(ORPHAN_WATCHDOG_MAX_LOGGED_POSITIONS)
+        .map(position_for_log)
+        .collect()
+}
+
+/// Builds the positions HTTP client: bounded timeouts, and NO redirects. The
+/// session token travels in a custom `access-token` header, which reqwest
+/// does not strip on a cross-host redirect, so a followed redirect would
+/// hand it to another host (the `oms_wiring` pin; 2026-12-24).
+///
+/// # Errors
+/// The builder failed (TLS, resolver or file handles). Never the panicking
+/// `Client::default()` fallback; reported here once per try (HTTP-CLIENT-01).
+fn build_positions_http_client() -> Result<reqwest::Client, HttpClientBuildError> {
+    let built = client_from_build_result(
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(
+                ORPHAN_WATCHDOG_HTTP_CONNECT_TIMEOUT_SECS,
+            ))
+            .timeout(Duration::from_secs(ORPHAN_WATCHDOG_HTTP_TIMEOUT_SECS))
+            .build(),
+    );
+    if let Err(err) = &built {
+        error!(
+            code = ErrorCode::HttpClient01BuildFailed.code_str(),
+            site = "orphan_position_watchdog",
+            error = %err,
+            "HTTP-CLIENT-01: the open-position check's HTTP client could not be built; \
+             it is tried again at check time"
+        );
+        metrics::counter!(
+            "tv_http_client_build_failed_total",
+            "site" => "orphan_position_watchdog"
+        )
+        .increment(1);
+    }
+    built
 }
 
 /// Process-global once-guard: the watchdog family may be spawned from BOTH
@@ -348,13 +430,8 @@ async fn orphan_watchdog_loop(
     // Build the HTTP client once, outside the loop (the per-fire
     // `OrderApiClient` shares it via reqwest's internal Arc — no per-fire
     // TLS/resolver init, the HTTP-CLIENT-01 lesson).
-    let http = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(
-            ORPHAN_WATCHDOG_HTTP_CONNECT_TIMEOUT_SECS,
-        ))
-        .timeout(Duration::from_secs(ORPHAN_WATCHDOG_HTTP_TIMEOUT_SECS))
-        .build()
-        .unwrap_or_default();
+    // A failed build is reported by the builder and tried again at each fire.
+    let mut http = build_positions_http_client().ok();
 
     loop {
         let sleep_dur = sleep_duration_until_orphan_watchdog_for_calendar(
@@ -378,9 +455,15 @@ async fn orphan_watchdog_loop(
             // deliberately live in THIS module, not main.rs).
             match resolve_watchdog_session(&auth) {
                 Some((token_handle, client_id)) => {
-                    let api =
-                        OrderApiClient::new(http.clone(), rest_api_base_url.clone(), client_id);
-                    run_orphan_check_once(&api, &token_handle, &notifier, dry_run, times).await;
+                    if http.is_none() {
+                        http = build_positions_http_client().ok();
+                    }
+                    if let Some(client) = http.clone() {
+                        let api = OrderApiClient::new(client, rest_api_base_url.clone(), client_id);
+                        run_orphan_check_once(&api, &token_handle, &notifier, dry_run, times).await;
+                    } else {
+                        page_positions_unreadable(&notifier, NO_HTTP_CLIENT_REASON, times);
+                    }
                 }
                 None => {
                     // Degraded arm (fire-time, no broker session at all —
@@ -417,6 +500,29 @@ async fn orphan_watchdog_loop(
         // boundary — closes the busy-loop (clock helper returns 0 at the check second).
         tokio::time::sleep(Duration::from_secs(ORPHAN_WATCHDOG_POST_RUN_FLOOR_SECS)).await;
     }
+}
+
+/// The degraded arm of a check that could not read the positions: one coded
+/// line, one page, one count. NEVER a clean signal (audit Rule 11).
+/// `safe_reason` must already be redacted.
+fn page_positions_unreadable(
+    notifier: &Arc<NotificationService>,
+    safe_reason: &str,
+    times: PositionCheckTimes,
+) {
+    error!(
+        code = ErrorCode::OrphanPosition01Detected.code_str(),
+        source = "positions_fetch_failed",
+        reason = %safe_reason,
+        check_ist = %times.check_clock(),
+        close_ist = %times.close_clock(),
+        "orphan watchdog: get_positions FAILED — operator must verify open \
+         positions manually before the close (degraded — NOT reported as flat)"
+    );
+    notifier.notify(NotificationEvent::Custom {
+        message: degraded_fetch_failed_message(safe_reason, times),
+    });
+    metrics::counter!("tv_orphan_position_watchdog_fetch_failures_total").increment(1);
 }
 
 /// One daily compliance check. Alert-only (dry-run/sandbox). Never
@@ -457,20 +563,7 @@ async fn run_orphan_check_once(
     let positions = match fetch_positions_with_retry(api, &token).await {
         Ok(positions) => positions,
         Err(safe_reason) => {
-            error!(
-                code = ErrorCode::OrphanPosition01Detected.code_str(),
-                source = "positions_fetch_failed",
-                reason = %safe_reason,
-                check_ist = %times.check_clock(),
-                close_ist = %times.close_clock(),
-                "orphan watchdog: get_positions FAILED after one retry — \
-                 operator must verify open positions manually before the close \
-                 (degraded — NOT reported as flat)"
-            );
-            notifier.notify(NotificationEvent::Custom {
-                message: degraded_fetch_failed_message(&safe_reason, times),
-            });
-            metrics::counter!("tv_orphan_position_watchdog_fetch_failures_total").increment(1);
+            page_positions_unreadable(notifier, &safe_reason, times);
             return;
         }
     };
@@ -491,12 +584,15 @@ async fn run_orphan_check_once(
             let sample_symbols: Vec<String> = orphans
                 .iter()
                 .take(ORPHAN_WATCHDOG_MAX_SAMPLE_SYMBOLS)
-                .map(|orphan| orphan.trading_symbol.clone())
+                .map(position_for_page)
                 .collect();
+            let logged = positions_for_log(&orphans);
             error!(
                 code = ErrorCode::OrphanPosition01Detected.code_str(),
                 count,
                 total_abs_net_qty,
+                positions = ?logged,
+                positions_not_listed = orphans.len().saturating_sub(logged.len()),
                 check_ist = %times.check_clock(),
                 close_ist = %times.close_clock(),
                 "orphan watchdog: OPEN positions detected — operator must exit \
@@ -721,6 +817,105 @@ mod tests {
         assert!(
             msg.contains("check Dhan by hand now. Act before 3:45 PM IST"),
             "must carry the manual action + deadline: {msg}"
+        );
+    }
+
+    /// Regression (2026-12-24): a gateway's HTML error page went into the
+    /// page unescaped; Telegram refused the message and it was never seen.
+    #[test]
+    fn test_regression_degraded_fetch_failed_message_escapes_an_html_error_body() {
+        let msg = degraded_fetch_failed_message(
+            "dhan API error: 502 <html><title>502 Bad Gateway</title> a&b",
+            PositionCheckTimes::regular(),
+        );
+        assert!(!msg.contains('<') && !msg.contains('>'), "{msg}");
+        assert!(msg.contains("502 &lt;html&gt;&lt;title&gt;"), "{msg}");
+        assert!(msg.contains("a&amp;b"), "{msg}");
+    }
+
+    fn open_position(i: i64, net_qty: i64) -> OrphanPositionInfo {
+        OrphanPositionInfo {
+            security_id: 49_000 + i,
+            exchange_segment: "NSE_FNO".to_string(),
+            trading_symbol: format!("NIFTY-Jun2026-{}-CE", 28_000 + i),
+            product_type: "INTRADAY".to_string(),
+            net_qty,
+            buy_qty: net_qty.max(0),
+            sell_qty: net_qty.min(0).saturating_abs(),
+            realized_profit: -1.5,
+            unrealized_profit: 12.25,
+        }
+    }
+
+    /// Regression (2026-12-24): with eight positions open the page named five
+    /// with no quantity and the other three were written nowhere.
+    #[test]
+    fn test_regression_every_open_position_is_named_in_the_log() {
+        let open: Vec<OrphanPositionInfo> = (0..8).map(|i| open_position(i, 75)).collect();
+        let logged = positions_for_log(&open);
+        assert_eq!(logged.len(), 8);
+        for (p, line) in open.iter().zip(&logged) {
+            assert!(line.contains(&p.trading_symbol), "{line}");
+        }
+        assert_eq!(
+            logged[7],
+            "NIFTY-Jun2026-28007-CE id=49007 NSE_FNO INTRADAY net=75 \
+             realized=-1.50 unrealized=12.25"
+        );
+        assert_eq!(
+            position_for_page(&open[0]),
+            "NIFTY-Jun2026-28000-CE (75 bought)"
+        );
+        assert_eq!(
+            position_for_page(&open_position(1, -150)),
+            "NIFTY-Jun2026-28001-CE (150 sold)"
+        );
+        let many: Vec<OrphanPositionInfo> = (0..130).map(|i| open_position(i, 1)).collect();
+        assert_eq!(
+            positions_for_log(&many).len(),
+            ORPHAN_WATCHDOG_MAX_LOGGED_POSITIONS
+        );
+    }
+
+    /// Regression (2026-12-24): the positions client followed redirects, and
+    /// reqwest keeps custom headers on a cross-host hop, so the `access-token`
+    /// header would have gone to the redirect target. The client must hand the
+    /// 302 back and never contact the target.
+    #[tokio::test]
+    async fn test_regression_build_positions_http_client_never_follows_a_redirect() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind target");
+        let target_port = target.local_addr().expect("target addr").port();
+        let broker = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind broker");
+        let broker_port = broker.local_addr().expect("broker addr").port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = broker.accept().await.expect("accept");
+            let mut buf = [0u8; 2_048];
+            let _read = sock.read(&mut buf).await.expect("read");
+            let reply = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/x\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            sock.write_all(reply.as_bytes()).await.expect("write");
+        });
+        let client = build_positions_http_client().expect("client builds");
+        let status = client
+            .get(format!("http://127.0.0.1:{broker_port}/positions"))
+            .header("access-token", "secret")
+            .send()
+            .await
+            .expect("the 302 itself is the answer")
+            .status();
+        assert_eq!(status.as_u16(), 302);
+        server.await.expect("server");
+        let contacted = tokio::time::timeout(Duration::from_millis(200), target.accept()).await;
+        assert!(
+            contacted.is_err(),
+            "the redirect target must not be contacted"
         );
     }
 

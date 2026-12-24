@@ -38,28 +38,25 @@ use std::time::Duration;
 use tickvault_common::config::{DhanUniverseConfig, QuestDbConfig};
 use tickvault_common::constants::{
     DHAN_DETAILED_CSV_URL, INDEX_CONSTITUENCY_SLUGS, IST_UTC_OFFSET_SECONDS,
-    IST_UTC_OFFSET_SECONDS_I64,
+    IST_UTC_OFFSET_SECONDS_I64, MAX_CSV_BODY_BYTES,
 };
 use tickvault_core::instrument::master_csv::{
     Constituent, JoinOutcome, NSE_MEMBERSHIP_TOLERANCE, build_isin_index, join_constituents,
     parse_detailed_master, split_csv_line,
 };
 use tickvault_core::instrument::master_download::{
-    build_hardened_csv_client, fetch_csv_hardened, fetch_csv_with_provenance, nse_index_csv_url,
-    nse_user_agent,
+    build_hardened_csv_client, csv_body_near_cap, fetch_csv_hardened, fetch_csv_with_provenance,
+    nse_index_csv_url, nse_user_agent,
 };
 use tracing::{error, info, warn};
 
 /// Seconds in a day. Named so the modulo below reads as intent.
 const SECS_PER_DAY: i64 = 86_400;
 
-/// How long to wait for the `index_constituency` TRUNCATE migration gate.
-///
-/// That one-shot migration wipes the WHOLE table — QuestDB has no row-level
-/// delete, so it cannot be scoped to one feed. Every writer must therefore
-/// wait for it, or its just-written rows are erased by a migration that ran
-/// moments later. Bounded so a gate that never opens degrades to a loud skip
-/// rather than wedging the rider forever.
+/// How long to wait for the `index_constituency` gate, opened once the boot
+/// prefix has ensured the table (2026-12-24: it once ordered the writers behind
+/// a one-shot TRUNCATE, now removed). Bounded so a gate that never opens
+/// degrades to a loud skip rather than wedging the rider forever.
 const MIGRATION_GATE_WAIT_SECS: u64 = 120;
 
 /// Provenance stamped on every persisted constituent row.
@@ -179,11 +176,19 @@ const INDEX_LISTS_FAILED_GAUGE: &str = "tv_dhan_universe_index_lists_failed";
 /// complete. That is precisely the false-OK class the charter forbids, and it
 /// needs its own gate over the list COUNT.
 ///
+/// 2026-12-24: below the ceiling the rows of a missing list stay `active` as
+/// they were (`expiry_exemptions`); only their `last_seen_date` shows that the
+/// list did not arrive.
+///
 /// Set to 10% — about 4 of 49 — because individual niftyindices lists do
 /// genuinely flake, and rejecting the day over one of them would make the
 /// pipeline as reliable as its least reliable list (the same reasoning that
 /// makes a single failure non-fatal in the loop below).
 const MAX_FAILED_INDEX_LIST_FRACTION: f64 = 0.10;
+
+/// Builds that ran on an instrument master Dhan did not publish on the day's
+/// date. Local `/metrics` only: no alarm, no filter, no EMF name.
+const MASTER_NOT_TODAY_COUNTER: &str = "tv_dhan_universe_master_not_published_today_total";
 
 /// Backoff floor between failed attempts, doubling to the configured cap.
 const RETRY_BASE_SECS: u64 = 10;
@@ -456,6 +461,74 @@ impl DailyMtfTerms {
             mtf_source_modified_at_epoch_secs: modified.timestamp(),
         })
     }
+}
+
+/// Why the downloaded master is not known to be `trading_date`'s own file, or
+/// `None` when its `Last-Modified` header says it was published that IST day.
+///
+/// The master's URL always serves the newest file, so a late vendor publish
+/// hands the build yesterday's list under today's name (2026-12-24 audit).
+/// Pure, O(1).
+fn master_not_published_on(trading_date: &str, last_modified: Option<&str>) -> Option<String> {
+    let Some(raw) = last_modified else {
+        return Some("no Last-Modified header".to_owned());
+    };
+    let Ok(modified) = chrono::DateTime::parse_from_rfc2822(raw) else {
+        return Some("unreadable Last-Modified header".to_owned());
+    };
+    let published = chrono::FixedOffset::east_opt(IST_UTC_OFFSET_SECONDS)
+        .map(|ist| modified.with_timezone(&ist))?;
+    if published.format("%Y-%m-%d").to_string() == trading_date {
+        return None;
+    }
+    Some(format!(
+        "published {} IST",
+        published.format("%Y-%m-%d %H:%M:%S")
+    ))
+}
+
+/// The rows today's expiry pass must not judge, from what the build saw: the
+/// lists that failed, any index with a listed member that carried no ISIN to
+/// name it by, and the ISINs that were listed but did not resolve. Sorted and
+/// distinct. O(unresolved log unresolved), once per build, cold.
+fn expiry_exemptions(
+    failed_lists: &[String],
+    unresolved: &[tickvault_core::instrument::master_csv::Unresolved],
+) -> (Vec<String>, Vec<String>) {
+    let mut lists: std::collections::BTreeSet<&str> =
+        failed_lists.iter().map(String::as_str).collect();
+    let mut isins: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for u in unresolved {
+        if u.isin.is_empty() {
+            lists.insert(&u.index_name);
+        } else {
+            isins.insert(&u.isin);
+        }
+    }
+    (
+        lists.into_iter().map(str::to_owned).collect(),
+        isins.into_iter().map(str::to_owned).collect(),
+    )
+}
+
+/// Whether the Nifty Total Market list itself joined well enough for its spot
+/// file to be written on a day the whole join is refused: at least one member
+/// resolved, and no more than [`NSE_MEMBERSHIP_TOLERANCE`] of it missing. A
+/// short list written as today's would be taken over an earlier day's complete
+/// one. O(outcome), cold.
+fn ntm_list_joined(outcome: &JoinOutcome) -> bool {
+    let resolved = outcome
+        .resolved
+        .iter()
+        .filter(|r| r.index_name == NTM_INDEX_NAME)
+        .count();
+    let unresolved = outcome
+        .unresolved
+        .iter()
+        .filter(|u| u.index_name == NTM_INDEX_NAME)
+        .count();
+    resolved > 0
+        && failed_list_fraction(unresolved, resolved + unresolved) <= NSE_MEMBERSHIP_TOLERANCE
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -1057,7 +1130,30 @@ async fn build_once(date: &str, questdb: &QuestDbConfig) -> anyhow::Result<JoinO
         .await
         .map_err(|e| anyhow::anyhow!("dhan master download: {e}"))?;
     let observed = chrono::Utc::now();
+    let body_bytes = master_csv.body.len();
+    if csv_body_near_cap(body_bytes) {
+        warn!(
+            source = "dhan_master",
+            body_bytes,
+            cap_bytes = MAX_CSV_BODY_BYTES,
+            "the instrument master is close to the download size limit; a file over the \
+             limit is refused whole, every day, until the limit is raised"
+        );
+    }
     let detailed = parse_detailed_master(&master_csv.body).map_err(|e| anyhow::anyhow!("{e}"))?;
+    if let Some(reason) = master_not_published_on(date, master_csv.last_modified.as_deref()) {
+        metrics::counter!(MASTER_NOT_TODAY_COUNTER).increment(1);
+        warn!(
+            code = tickvault_common::error_code::ErrorCode::WsGapConnectionState.code_str(),
+            source = "rider_master_not_published_today",
+            date,
+            %reason,
+            "the instrument master is not known to be today's file: contracts first listed \
+             today may be missing, and a contract number Dhan re-issued overnight may carry \
+             its old meaning. The day's files are still written from it, and it is not \
+             downloaded again today."
+        );
+    }
     let mtf = DailyMtfTerms::for_date(
         date,
         observed,
@@ -1065,11 +1161,28 @@ async fn build_once(date: &str, questdb: &QuestDbConfig) -> anyhow::Result<JoinO
         detailed.mtf_leverage_by_security_id,
     );
     drop(master_csv);
+    if detailed.bad_rows > 0 {
+        // Too few to refuse the file, but each is an instrument that will not
+        // be subscribed today, and nothing said so before 2026-12-24.
+        warn!(
+            code = tickvault_common::error_code::ErrorCode::WsGapConnectionState.code_str(),
+            source = "dhan_master_bad_rows",
+            bad_rows = detailed.bad_rows,
+            total_rows = detailed.total_rows,
+            first_bad_rows = ?detailed.bad_row_samples,
+            "instrument master rows were skipped as unreadable - those instruments are not \
+             subscribed today"
+        );
+    }
+    let (total_rows, bad_rows) = (detailed.total_rows, detailed.bad_rows);
     let master = detailed.rows;
     let index = build_isin_index(&master);
     info!(
         source = "dhan_master",
+        body_bytes,
         rows = master.len(),
+        total_rows,
+        bad_rows,
         isins = index.len(),
         ambiguous = index.ambiguous.len(),
         mtf_equities_with_reported_terms = mtf
@@ -1122,14 +1235,14 @@ async fn build_once(date: &str, questdb: &QuestDbConfig) -> anyhow::Result<JoinO
     // on the first failure would make the whole pipeline as reliable as its
     // least reliable index.
     let mut constituents: Vec<Constituent> = Vec::new();
-    let mut failed_lists = 0usize;
+    let mut failed_names: Vec<String> = Vec::new();
     for (display_name, slug) in INDEX_CONSTITUENCY_SLUGS {
         let url = nse_index_csv_url(slug);
         match fetch_csv_hardened(&client, &url, Some(nse_user_agent())).await {
             Ok(body) => {
                 let rows = parse_constituent_csv(display_name, &body);
                 if rows.is_empty() {
-                    failed_lists += 1;
+                    failed_names.push(display_name.to_string());
                     warn!(index = display_name, "index list parsed to zero rows");
                 } else if rows.len() > MAX_CONSTITUENTS_PER_LIST {
                     // Fail the LIST, never truncate it — see
@@ -1137,7 +1250,7 @@ async fn build_once(date: &str, questdb: &QuestDbConfig) -> anyhow::Result<JoinO
                     // would join cleanly and report a healthy day while
                     // carrying a fraction of the intended membership; the
                     // failed-fraction gate below exists to judge exactly that.
-                    failed_lists += 1;
+                    failed_names.push(display_name.to_string());
                     warn!(
                         index = display_name,
                         rows = rows.len(),
@@ -1152,7 +1265,7 @@ async fn build_once(date: &str, questdb: &QuestDbConfig) -> anyhow::Result<JoinO
                     // The accumulation bound. Reachable only if many lists are
                     // individually legal yet collectively enormous, which the
                     // per-list cap alone cannot catch.
-                    failed_lists += 1;
+                    failed_names.push(display_name.to_string());
                     warn!(
                         index = display_name,
                         accumulated = constituents.len(),
@@ -1167,11 +1280,12 @@ async fn build_once(date: &str, questdb: &QuestDbConfig) -> anyhow::Result<JoinO
                 }
             }
             Err(e) => {
-                failed_lists += 1;
+                failed_names.push(display_name.to_string());
                 warn!(index = display_name, error = %e, "index list download failed");
             }
         }
     }
+    let failed_lists = failed_names.len();
     // Published even on a build that goes on to succeed, so a partial download
     // is visible in the gauge as well as in the gate below.
     metrics::gauge!(INDEX_LISTS_FAILED_GAUGE).set(failed_lists as f64);
@@ -1224,6 +1338,13 @@ async fn build_once(date: &str, questdb: &QuestDbConfig) -> anyhow::Result<JoinO
     // "every list failed to download" lands here as a rejection rather than
     // as a flawless zero-mismatch day.
     if fraction > NSE_MEMBERSHIP_TOLERANCE {
+        // 2026-12-24: as in the list reject above, the spot sets the lane
+        // boots on are still written, but only when the list the narrowed set
+        // is made of joined on its own; otherwise the lane keeps using the
+        // newest earlier day's complete list.
+        if ntm_list_joined(&outcome) {
+            tokio::task::block_in_place(|| write_narrowed_spot_artifacts(date, &master, &outcome));
+        }
         for u in outcome.unresolved.iter().take(50) {
             error!(
                 code = tickvault_common::error_code::ErrorCode::WsGapConnectionState.code_str(),
@@ -1300,7 +1421,7 @@ async fn build_once(date: &str, questdb: &QuestDbConfig) -> anyhow::Result<JoinO
     // a write to either table needs a fresh dated quote first; the guard
     // `no_production_code_writes_the_frozen_lifecycle_tables` fails the build
     // otherwise.
-    persist_constituents(questdb, date, &outcome).await;
+    persist_constituents(questdb, date, &outcome, &failed_names).await;
 
     // Retention does NOT run here any more (2026-10-28, Quote 44 review): it
     // runs in the snapshot task the rider starts after this build returns,
@@ -1370,7 +1491,16 @@ pub(crate) fn sweep_artifacts_after_verified_copies(
 /// lands tomorrow's row and today's stays missing. What narrows the hole is
 /// the writer's 10 s retry on a transport failure or a 5xx answer
 /// (`sebi_master_ilp_http_conf`); a failure past that is a missing day.
-async fn persist_constituents(questdb: &QuestDbConfig, date: &str, outcome: &JoinOutcome) {
+///
+/// `failed_lists` names the indices whose list did not arrive today; their
+/// members, and listed members that did not resolve, are never expired
+/// (`expiry_exemptions`).
+async fn persist_constituents(
+    questdb: &QuestDbConfig,
+    date: &str,
+    outcome: &JoinOutcome,
+    failed_lists: &[String],
+) {
     if outcome.resolved.is_empty() {
         // Unreachable while the tolerance gate stands (an empty join reports
         // fraction 1.0 and is rejected upstream), but asserted here anyway:
@@ -1383,9 +1513,8 @@ async fn persist_constituents(questdb: &QuestDbConfig, date: &str, outcome: &Joi
     tickvault_storage::index_constituency_persistence::ensure_index_constituency_table(questdb)
         .await;
 
-    // The TRUNCATE migration is not feed-scoped: it wipes every row of every
-    // feed. Writing before it opens means writing rows it then erases —
-    // silently, since the write itself succeeds.
+    // The gate opens once the boot-prefix task has ensured the table
+    // (2026-12-24: the TRUNCATE it used to order us behind is removed).
     let gate =
         tickvault_storage::index_constituency_persistence::index_constituency_migration_gate();
     if !gate
@@ -1396,8 +1525,8 @@ async fn persist_constituents(questdb: &QuestDbConfig, date: &str, outcome: &Joi
             code = tickvault_common::error_code::ErrorCode::WsGapConnectionState.code_str(),
             source = "rider_constituency_gate_closed",
             timeout_secs = MIGRATION_GATE_WAIT_SECS,
-            "index_constituency migration gate did not open — SKIPPING the persist rather than \
-             writing rows a later TRUNCATE would erase"
+            "index_constituency migration gate did not open: the boot prefix has not ensured the \
+             table yet, so today's constituents are SKIPPED"
         );
         return;
     }
@@ -1446,11 +1575,20 @@ async fn persist_constituents(questdb: &QuestDbConfig, date: &str, outcome: &Joi
             // error would read our own outage as "every stock left its index"
             // and expire the live universe in one pass. The gating is the
             // safety property; nothing inside the expiry call can recover it.
+            //
+            // CORRECTED 2026-12-24: the write's `Ok` alone was not enough. A
+            // list that failed to download, or a listed member that did not
+            // join, is absent from today's rows too, so both are exempt.
+            let (index_names, isins) = expiry_exemptions(failed_lists, &outcome.unresolved);
             tickvault_storage::index_constituency_persistence::mark_missing_index_constituents_expired(
                 questdb,
                 tickvault_storage::index_constituency_persistence::INDEX_CONSTITUENCY_FEED_DHAN,
                 false,
                 trading_date_ist_nanos,
+                tickvault_storage::index_constituency_persistence::ExpiryExemptions {
+                    index_names: &index_names,
+                    isins: &isins,
+                },
             )
             .await;
         }
@@ -1616,9 +1754,10 @@ fn write_broad_mapping(
 /// terms and neither able to fail the caller.
 ///
 /// Called after the full mapping, and ALSO by the index-list reject in
-/// `build_once` (audit D3c-1): neither artifact depends on the lists that
-/// failed. The F&O set is the master alone; the NTM set is the master plus the
-/// Nifty Total Market list, and a failed NTM list resolves zero NTM rows, which
+/// `build_once` (audit D3c-1) and by its join reject when the Nifty Total
+/// Market list joined on its own (`ntm_list_joined`): neither artifact depends
+/// on the lists that failed. The F&O set is the master alone; the NTM set is
+/// the master plus the Nifty Total Market list, and a failed NTM list resolves zero NTM rows, which
 /// the zero-constituent refusal below already turns into "not written". So a
 /// day that loses five unrelated lists no longer loses the lists the live lane
 /// actually boots on.
@@ -1894,6 +2033,7 @@ pub fn spawn_dhan_universe_rider(
         metrics::counter!(RESPAWN_COUNTER, "reason" => "panic").increment(0);
         metrics::counter!(BUILD_COUNTER, "outcome" => "ok").increment(0);
         metrics::counter!(BUILD_COUNTER, "outcome" => "failed").increment(0);
+        metrics::counter!(MASTER_NOT_TODAY_COUNTER).increment(0);
         crate::instrument_snapshot_upload::register_snapshot_metrics();
         loop {
             let inner = tokio::spawn(run_dhan_universe_rider(
@@ -3346,6 +3486,19 @@ mod tests {
             gate_body[..bail].contains(concat!("source = \"rider_index_lists_", "rejected\"")),
             "the reject must carry its own coded source"
         );
+        // 2026-12-24: the join reject writes them too, before it fails.
+        let join_gate = production
+            .find("if fraction > NSE_MEMBERSHIP_TOLERANCE {")
+            .expect("the join gate exists");
+        let join_body = &production[join_gate..];
+        let join_bail = join_body
+            .find("anyhow::bail!(")
+            .expect("the join gate still fails the build");
+        assert!(
+            join_body[..join_bail]
+                .contains("write_narrowed_spot_artifacts(date, &master, &outcome)"),
+            "the spot sets must be written before the join reject"
+        );
         let mapping = production
             .find(concat!("fn write_mapping_", "atomic("))
             .expect("mapping writer exists");
@@ -3357,6 +3510,85 @@ mod tests {
                 .contains("write_narrowed_spot_artifacts(date, master, outcome);"),
             "the normal path must write the narrowed sets through the same function"
         );
+    }
+
+    /// 2026-12-24 audit: the join reject bailed with no spot files at all. It
+    /// now writes them first, but only when the Nifty Total Market list itself
+    /// joined: a half-joined list written as today's would be preferred to an
+    /// earlier day's complete one.
+    #[test]
+    fn test_ntm_list_joined_decides_whether_a_refused_join_still_writes_spots() {
+        let miss = |index: &str| tickvault_core::instrument::master_csv::Unresolved {
+            index_name: index.to_owned(),
+            symbol: "GONE".to_owned(),
+            isin: "INE000000001".to_owned(),
+            reason: tickvault_core::instrument::master_csv::UnresolvedReason::IsinNotInMaster,
+        };
+        let outcome = |ntm_ok: usize, ntm_miss: usize, other_miss: usize| JoinOutcome {
+            resolved: (0..ntm_ok)
+                .map(
+                    |i| tickvault_core::instrument::master_csv::ResolvedConstituent {
+                        index_name: NTM_INDEX_NAME.to_owned(),
+                        symbol: format!("S{i}"),
+                        isin: format!("INE{i:09}"),
+                        security_id: i as u64 + 1,
+                        exchange_segment: tickvault_common::types::ExchangeSegment::NseEquity,
+                    },
+                )
+                .collect(),
+            unresolved: (0..ntm_miss)
+                .map(|_| miss(NTM_INDEX_NAME))
+                .chain((0..other_miss).map(|_| miss("Nifty Bank")))
+                .collect(),
+        };
+        assert!(ntm_list_joined(&outcome(98, 2, 500)), "2% is inside");
+        assert!(!ntm_list_joined(&outcome(97, 3, 0)), "3% is not");
+        assert!(!ntm_list_joined(&outcome(0, 0, 10)), "nothing resolved");
+    }
+
+    /// 2026-12-24 audit: nothing said when the master was not today's.
+    #[test]
+    fn test_master_not_published_on_names_an_old_or_unknown_file() {
+        let day = "2026-12-24";
+        // The live header of 2026-12-24: 02:50:07 UTC is 08:20:07 IST.
+        assert_eq!(
+            master_not_published_on(day, Some("Thu, 24 Dec 2026 02:50:07 GMT")),
+            None
+        );
+        // 18:30 UTC is already the next IST day.
+        assert_eq!(
+            master_not_published_on(day, Some("Wed, 23 Dec 2026 18:30:00 GMT")),
+            None
+        );
+        let old = master_not_published_on(day, Some("Wed, 23 Dec 2026 02:50:07 GMT"));
+        assert_eq!(old.as_deref(), Some("published 2026-12-23 08:20:07 IST"));
+        assert!(master_not_published_on(day, None).is_some());
+        assert!(master_not_published_on(day, Some("yesterday")).is_some());
+    }
+
+    /// 2026-12-24 audit: a failed list, and a listed member that did not
+    /// join, must both reach the expiry pass as rows not to judge.
+    #[test]
+    fn test_expiry_exemptions_cover_failed_lists_and_unresolved_members() {
+        use tickvault_core::instrument::master_csv::{Unresolved, UnresolvedReason};
+        let miss = |index: &str, isin: &str| Unresolved {
+            index_name: index.to_owned(),
+            symbol: "X".to_owned(),
+            isin: isin.to_owned(),
+            reason: UnresolvedReason::IsinNotInMaster,
+        };
+        let failed = ["Nifty Bank".to_owned()];
+        let unresolved = [
+            miss("Nifty 50", "INE2"),
+            miss("Nifty 500", "INE2"),
+            miss("Nifty 100", "INE1"),
+            // No ISIN to name the member by: the whole index is left alone.
+            miss("Nifty IT", ""),
+        ];
+        let (lists, isins) = expiry_exemptions(&failed, &unresolved);
+        assert_eq!(lists, ["Nifty Bank", "Nifty IT"]);
+        assert_eq!(isins, ["INE1", "INE2"]);
+        assert_eq!(expiry_exemptions(&[], &[]), (Vec::new(), Vec::new()));
     }
 
     /// Three writers, three readers, one directory. A collision would have one

@@ -9,8 +9,8 @@
 > and `list_active_alerts` MCP tools were RETIRED in #O5 (2026-05-30) —
 > they pointed at the now-removed Prometheus (:9090) and Alertmanager
 > (:9093) containers. Use `questdb_sql` / CloudWatch metrics for live
-> counter values and CloudWatch alarms / `run_doctor` for firing
-> alerts. The retired Grafana/Alertmanager funnel rows, the
+> counter values, and the CloudWatch console or CLI for firing alerts
+> (`run_doctor` does not read alarms). The retired Grafana/Alertmanager funnel rows, the
 > `grafana_url`/`alertmanager_url`/`prometheus_url` inputs, and the
 > `grafana_query` tool below have been removed accordingly.
 
@@ -115,7 +115,7 @@ Every surface of the tickvault stack is reachable through one MCP server
 | `triage_log_tail` | `data/logs/auto-fix.log` |
 | `find_runbook_for_code` | runbook lookup across `docs/runbooks`, `docs/error-runbooks`, `.claude/rules`, `docs/claude-rules-full` |
 | `questdb_sql` | READ-ONLY SQL (one SELECT/SHOW/EXPLAIN/WITH, the operator console gate); 1000-row and 8 MiB caps |
-| `run_doctor` | `make doctor` parsed output |
+| `run_doctor` | `scripts/doctor.sh --runtime` parsed output (no compile or guard checks, no CloudWatch alarms) |
 | `grep_codebase` | ripgrep over workspace |
 | `git_recent_log` | last N commits |
 | `tickvault_api` | any tickvault REST API endpoint |

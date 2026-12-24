@@ -595,8 +595,9 @@ const WAL_WRITER_RESPAWN_BACKOFF: Duration = Duration::from_millis(200); // APPR
 
 /// Backoff after a transient disk write/flush/segment-open error before the
 /// writer retries, so a full or contended disk does not spin. The thread stays
-/// alive and keeps draining the channel — it never tears down the durable
-/// WAL floor for a transient I/O hiccup.
+/// alive — it never tears down the durable WAL floor for a transient I/O
+/// hiccup. It keeps draining the channel, except while a flush waits for a
+/// full disk (`full_disk`): then the frames wait in the channel.
 const WAL_WRITER_IO_RETRY_BACKOFF: Duration = Duration::from_millis(50); // APPROVED: this IS the named constant the rule asks for
 
 /// How long the writer blocks on an EMPTY channel before re-checking the
@@ -1664,6 +1665,8 @@ impl WsFrameSpill {
         // second's acks, because that is exactly the tail the next boot would
         // otherwise replay.
         crate::wal_applied_watermark::applied_watermark().persist_now();
+        // The shed-depth marks beside it, for the same reason (2026-12-24).
+        crate::wal_deferred_depth::deferred_depth().persist_if_dirty();
 
         let deadline = Instant::now() + budget;
 
@@ -1881,6 +1884,9 @@ struct WalSyncer {
     closed_synced: AtomicU64,
     /// Rotations that found no room here and synced inline.
     closed_inline_fallbacks: AtomicU64,
+    /// The WAL folder, set when a segment was created in it and its name is
+    /// not yet synced; served on this thread's next pass (2026-12-24).
+    dir_due: arc_swap::ArcSwapOption<PathBuf>,
     #[cfg(test)]
     hold: TestSyncHold,
 }
@@ -1902,6 +1908,7 @@ impl WalSyncer {
             stop: AtomicBool::new(false),
             closed_synced: AtomicU64::new(0),
             closed_inline_fallbacks: AtomicU64::new(0),
+            dir_due: arc_swap::ArcSwapOption::empty(),
             #[cfg(test)]
             hold: TestSyncHold::default(),
         }
@@ -2006,6 +2013,9 @@ impl WalSyncer {
     /// a periodic sync is due. Each closed segment is its LAST sync, so they
     /// go first.
     fn serve(&self) {
+        if let Some(dir) = self.dir_due.swap(None) {
+            full_disk::sync_wal_dir(&dir);
+        }
         while let Ok(segment) = self.closed_rx.try_recv() {
             #[cfg(test)]
             self.hold.wait();
@@ -2748,7 +2758,13 @@ fn writer_loop(
         // The whole batch has left the channel: one release, before the flush.
         pending.release();
 
-        match current.as_mut().map(Write::flush) {
+        // On a full disk this waits with the batch kept (`full_disk`).
+        let flushed = current.as_mut().map(|w| {
+            full_disk::flush_waiting_for_space(w, stop, WAL_WRITER_IO_RETRY_BACKOFF, || {
+                depth_gauge.set(rx.len() as f64);
+            })
+        });
+        match flushed {
             Some(Ok(())) => tally.flushed(),
             Some(Err(err)) => {
                 report_io_error("flush", &err);
@@ -2818,7 +2834,7 @@ fn writer_loop(
         bytes_gauge.set(queued_bytes.load(Ordering::Relaxed) as f64);
         if queued > high_water {
             high_water = queued;
-            high_water_gauge.set(high_water as f64);
+            high_water_gauge.set(high_water as f64); // APPROVED: a queue depth, not a price
         }
         syncer.publish_lag(&fsync_backlog_gauge, &fsync_pending_gauge);
 
@@ -2902,7 +2918,11 @@ fn open_segment_resilient(wal_dir: &Path) -> Option<BufWriter<File>> {
 fn open_segment_tracked(wal_dir: &Path, syncer: &WalSyncer) -> Option<BufWriter<File>> {
     let opened = open_segment_resilient(wal_dir);
     match opened.as_ref() {
-        Some(w) => syncer.track(w.get_ref()),
+        Some(w) => {
+            syncer.track(w.get_ref());
+            let dir = Arc::new(wal_dir.to_path_buf()); // APPROVED: one per segment open, never per record
+            syncer.dir_due.store(Some(dir));
+        }
         None => syncer.current.store(None),
     }
     opened
@@ -2946,7 +2966,9 @@ fn persist_record_resilient(
         // BACKOFF (2026-08-24, audit): the two SIBLING I/O failure arms — the
         // flush arm and the `write_record` arm below — both sleep
         // `WAL_WRITER_IO_RETRY_BACKOFF` before returning. This one did not, and
-        // it is the arm that fires on a FULL DISK: `open_segment_resilient`
+        // it is the arm that fires on a FULL DISK (⚠ CORRECTED 2026-12-24:
+        // only when no new file can be created; an open segment on a full disk
+        // fails in the flush, which waits, `full_disk`): `open_segment_resilient`
         // emits one coded `error!` per record while no segment can be opened,
         // so at the ~5,000 frame/s envelope the writer spun through ~5,000
         // `open()` syscalls and ~5,000 ERROR lines PER SECOND, written to the
@@ -4204,9 +4226,6 @@ fn open_new_segment(wal_dir: &Path) -> anyhow::Result<BufWriter<File>> {
         clear_open_segment_under(wal_dir);
         anyhow::anyhow!("open WAL segment {:?}: {e}", open_path)
     })?;
-    if let Ok(d) = File::open(wal_dir) {
-        let _dir_synced = d.sync_all();
-    }
     Ok(BufWriter::with_capacity(WAL_WRITER_BUFFER, f))
 }
 
@@ -4450,6 +4469,7 @@ pub const WAL_REPLAY_TRUNCATED_SEGMENTS_COUNTER: &str = "tv_wal_replay_truncated
 /// than no number at all.
 pub const WAL_REPLAY_ABANDONED_BYTES_COUNTER: &str = "tv_wal_replay_abandoned_bytes_total";
 
+mod full_disk;
 mod replay_retry;
 mod shutdown_outcome;
 #[cfg(test)]
@@ -4674,7 +4694,7 @@ pub struct WalReplayBatch {
     /// Plan ITEM 47: `true` when the pass ended on a gap — frames dropped or
     /// lost after the last returned one.
     pub trailing_gap: bool,
-    /// M2: per segment READ, its file name and the `frames` index one past its last frame.
+    /// M2: per segment READ or given up on, its name and the `frames` index past its last frame.
     pub segment_ends: Vec<(Option<std::ffi::OsString>, usize)>,
     /// B1 (2026-11-13): segments whose read failed with an I/O error below the
     /// retry cap. They are put back unread for the next pass, so a caller must
@@ -4906,10 +4926,9 @@ pub fn replay_all_with_report_guarded<P: AsRef<Path>, R: Fn() -> Option<u64>>(
                 real_gap = true;
                 let attempts = note_segment_read_failure(path);
                 if attempts < WAL_REPLAY_IO_RETRY_CAP {
-                    // K2 (2026-10-26): before this, the segment was counted
-                    // consumed, STAGED and archived by `confirm_replayed`
-                    // without one frame read, so a transient EIO lost it for
-                    // good. It is now kept for the next pass.
+                    // K2 (2026-10-26): kept for the next pass. Before, it was
+                    // STAGED and archived without one frame read, so a
+                    // transient EIO lost it for good.
                     if let Some(slot) = read_failed.get_mut(seg_idx) {
                         *slot = true;
                     }
@@ -4925,6 +4944,7 @@ pub fn replay_all_with_report_guarded<P: AsRef<Path>, R: Fn() -> Option<u64>>(
                     );
                 } else {
                     corrupted += 1;
+                    segment_ends.push((path.file_name().map(ToOwned::to_owned), frames.len()));
                     // WS-SPILL-04, not WS-SPILL-02 (audit M3, 2026-10-06): the
                     // corrupted-segment counter below already pages through the
                     // existing durable-floor-breach alarm, and WS-SPILL-02 pages
@@ -5490,6 +5510,7 @@ pub fn replay_all_with_report_fenced<P: AsRef<Path>>(
     metrics::counter!(WAL_REPLAY_SINK_SUSPECT_REFUSALS_COUNTER).increment(0);
     metrics::counter!(crate::wal_applied_watermark::APPLIED_INVALID_COUNTER).increment(0);
     metrics::counter!(crate::wal_applied_watermark::APPLIED_PERSIST_FAILED_COUNTER).increment(0);
+    metrics::counter!(crate::wal_deferred_depth::DEFERRED_INVALID_COUNTER).increment(0);
     let wal_dir = wal_dir.as_ref();
     let disk = crate::disk_health_watcher::probe_disk_free_bytes(wal_dir);
     replay_all_with_report_at(
@@ -5836,7 +5857,7 @@ pub const WAL_PRUNE_REFUSED_NOT_UPLOADED_COUNTER: &str = "tv_wal_prune_refused_n
 /// Where the prune gets each segment's applied state.
 #[derive(Clone, Copy)]
 enum PruneAppliedView<'a> {
-    /// `archive/`: only confirmed-replay segments land there.
+    /// `archive/`: judged when archived ([`prune_archived_segments_at`]).
     AllApplied,
     /// The active directory: judged against the watermark; `None` means no
     /// usable watermark, so every segment is `Unknown`.
@@ -5848,25 +5869,22 @@ enum PruneAppliedView<'a> {
 /// Exceeding it only costs a realloc on a cold periodic path.
 const ARCHIVE_PRUNE_SURVIVOR_HINT: usize = 256;
 
-/// Prunes confirmed-replay WAL segments from `<wal_dir>/archive/` whose
+/// Prunes archived WAL segments from `<wal_dir>/archive/` whose
 /// mtime is older than `retention_secs` — pure-testable core over an
 /// injected `now` (2026-07-13 disk-retention hardening).
 ///
 /// Why this is safe (the honest rationale):
-/// - Segments land in `archive/` ONLY via [`confirm_replayed`] — i.e. their
-///   frames were already re-injected into the live pipeline and durably
-///   persisted (replay-confirmed). `archive/` is never re-replayed.
-/// - No reader depends on aged archive segments: the last one — the
-///   same-day 15:40 IST tick-conservation audit's `count_frames_for_ist_day`
-///   scan — retired 2026-07-18 with the audit (dead-WS sweep follow-up);
-///   it only ever counted CURRENT-day frames anyway
-///   (`WS_WAL_ARCHIVE_RETENTION_SECS`, comfortably exceeded that window AND
-///   — F3, review round 1 — preserves the confirm-on-channel residual's only
-///   copy across a weekend for triage before it ages out). The value is
-///   deliberately NOT restated here: it read "7 days, matching
-///   `SPILL_FILE_MAX_AGE_SECS`" until 2026-08-19, when it became 3 days and
-///   stopped matching that constant — a number copied into prose is a claim
-///   with no way to stay true. Read the constant.
+/// - A segment lands in `archive/` on one of three decisions
+///   (`wal_segment_move::ArchiveDecision`): the applied watermark covered it,
+///   so the boot archived it WITHOUT re-reading it (the common case);
+///   [`confirm_replayed`] archived one the replay found nothing to write in,
+///   a segment given up on as unreadable included; or its replayed rows were
+///   acknowledged and settled. So `archive/` does not prove a segment was
+///   re-read. What makes the delete safe is the verified S3 copy the
+///   production prune requires ([`UploadGate`], `require_upload_before_prune`);
+///   this ungated form is for tests. `archive/` is never re-replayed.
+/// - The window (`WS_WAL_ARCHIVE_RETENTION_SECS`; read the constant, it is not
+///   restated here) keeps a segment across a weekend for triage (F3).
 /// - Bounded by BYTES as well as age since 2026-08-19
 ///   (`WS_WAL_ARCHIVE_MAX_BYTES`, oldest-first after the age pass): an age
 ///   bound alone scales with traffic, so it bounds the archive only for the
@@ -6657,7 +6675,7 @@ pub fn prune_archived_segments<P: AsRef<Path>>(
             kept = outcome.kept,
             retention_secs,
             max_bytes,
-            "WAL archive prune pass complete (confirmed-replay segments past retention, \
+            "WAL archive prune pass complete (archived segments past retention, \
              and any the byte ceiling or the disk floor took)"
         );
     }
@@ -13426,6 +13444,7 @@ mod tests {
 
     mod frame_base_tests;
     mod k2_tests;
+    mod l10_tests;
     mod rd3_tests;
     mod z11a_tests;
 
@@ -13576,86 +13595,6 @@ mod tests {
         let started = Instant::now();
         let o = drain_registered_for_abort(Duration::from_millis(300));
         assert!(started.elapsed() < Duration::from_secs(2), "{o:?}");
-    }
-
-    // --- L10 (2026-10-04): the boot high-water probe checks the record CRC ---
-
-    fn l10_segment(tag: &str, records: &[Vec<u8>]) -> PathBuf {
-        let dir = tmp_dir(tag);
-        let seg = dir.join("ws-frames-00000000000000000001.wal");
-        let bytes: Vec<u8> = records.iter().flatten().copied().collect();
-        std::fs::write(&seg, &bytes).expect("write segment");
-        dir
-    }
-
-    /// The probe must walk every record of a segment, not stop after the
-    /// first: frames of different sizes, so a wrong seek lands mid-record.
-    #[test]
-    fn test_regression_high_water_probe_reads_every_record_of_a_segment() {
-        let records = vec![
-            encode_v4_record_raw(WsType::LiveFeed, 100, 1, 0, &[1; 7]),
-            encode_v4_record_raw(WsType::LiveFeed, 200, 2, 0, &[2; 50]),
-            encode_v4_record_raw(WsType::LiveFeed, 300, 3, 0, &[]),
-            encode_v4_record_raw(WsType::LiveFeed, 400, 4, 0, &[3; 3]),
-        ];
-        let dir = l10_segment("l10-every", &records);
-        assert_eq!(
-            highest_frame_seq_on_disk(&dir),
-            400,
-            "the high-water mark is the LAST record's sequence"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// L10: a flipped high byte in one record's sequence field read as a huge
-    /// sequence and seeded the counter there. It now fails its CRC and is
-    /// ignored; the intact records still set the high-water mark.
-    #[test]
-    fn test_regression_a_corrupt_sequence_never_seeds_the_counter() {
-        let mut records = vec![
-            encode_v4_record_raw(WsType::LiveFeed, 100, 1, 0, &[1; 7]),
-            encode_v4_record_raw(WsType::LiveFeed, 200, 2, 0, &[2; 9]),
-            encode_v4_record_raw(WsType::LiveFeed, 300, 3, 0, &[3; 5]),
-        ];
-        // Highest byte of the middle record's frame_seq (bytes 5..13).
-        records[1][12] = 0x7F;
-        let dir = l10_segment("l10-corrupt-mid", &records);
-        assert_eq!(
-            highest_frame_seq_on_disk(&dir),
-            300,
-            "a sequence whose record fails its CRC must not become the seed"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-
-        let mut records = vec![
-            encode_v4_record_raw(WsType::LiveFeed, 100, 1, 0, &[1; 7]),
-            encode_v4_record_raw(WsType::LiveFeed, 200, 2, 0, &[2; 9]),
-        ];
-        records[1][12] = 0x7F;
-        let dir = l10_segment("l10-corrupt-last", &records);
-        assert_eq!(
-            highest_frame_seq_on_disk(&dir),
-            100,
-            "when the newest record is the corrupt one, the intact one before it wins"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// `first_frame_seq_in_segment` keeps its contract after the refactor:
-    /// the first record's sequence when intact, 0 when its CRC fails.
-    #[test]
-    fn test_first_frame_seq_refuses_a_corrupt_first_record() {
-        let mut records = vec![encode_v4_record_raw(WsType::LiveFeed, 77, 1, 0, &[1; 4])];
-        let dir = l10_segment("l10-first-ok", &records);
-        let seg = dir.join("ws-frames-00000000000000000001.wal");
-        assert_eq!(first_frame_seq_in_segment(&seg), 77);
-        let _ = std::fs::remove_dir_all(&dir);
-
-        records[0][6] ^= 0x01;
-        let dir = l10_segment("l10-first-bad", &records);
-        let seg = dir.join("ws-frames-00000000000000000001.wal");
-        assert_eq!(first_frame_seq_in_segment(&seg), 0);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

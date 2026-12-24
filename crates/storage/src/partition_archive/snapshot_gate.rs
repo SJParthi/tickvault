@@ -791,19 +791,48 @@ impl SnapshotGate {
     }
 }
 
+/// Failed `wal_tables()` reads one snapshot wait may repeat, in all
+/// (2026-12-24 audit): one busy moment of QuestDB used to end a wait of up to
+/// 300 s at once and skip the table for the run. Each retry waits one
+/// [`SNAPSHOT_POLL`] and one request, so a wait holding the quiesce lock grows
+/// by about a minute at most.
+const SNAPSHOT_PROBE_RETRIES: u32 = 2;
+
+/// Repeats of the pre-drop recount while the quiesce lock is held, when it
+/// got no answer (2026-12-24 audit).
+const PRE_DROP_RECOUNT_RETRIES: u32 = 2;
+
+/// `wal_tables()`, repeated after a failed read while `retries` lasts.
+async fn read_wal_rows_retried<I: ArchiveIo>(
+    io: &mut I,
+    retries: &mut u32,
+) -> Option<Vec<WalTableRow>> {
+    loop {
+        match io.read_wal_rows().await {
+            Ok(rows) => return Some(rows),
+            Err(_) if *retries > 0 => {
+                *retries -= 1;
+                io.pause_for(SNAPSHOT_POLL).await;
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 /// Reads `table`'s `sequencerTxn` NOW and waits until `writerTxn` reaches
 /// it, at most `polls` pauses of [`SNAPSHOT_POLL`]. Returns the last verdict
 /// (`Reached` on success). The target is read once, at the call, so a
-/// caller holding the quiesce lock gets a target taken under the lock.
+/// caller holding the quiesce lock gets a target taken under the lock (after
+/// a failed first read, a later one: never earlier than the call).
 // TEST-EXEMPT: covered by test_snapshot_timeout_keeps_and_blocks_the_table_with_bounded_polls
 pub(crate) async fn wait_for_snapshot<I: ArchiveIo>(
     io: &mut I,
     table: &str,
     polls: u32,
 ) -> WalSnapshotVerdict {
-    let rows = match io.read_wal_rows().await {
-        Ok(rows) => rows,
-        Err(_) => return WalSnapshotVerdict::ProbeFailed,
+    let mut probe_retries = SNAPSHOT_PROBE_RETRIES;
+    let Some(rows) = read_wal_rows_retried(io, &mut probe_retries).await else {
+        return WalSnapshotVerdict::ProbeFailed;
     };
     // Wave-28 DB-C2 / Wave-30: if `partition_archive_audit` turned
     // WAL-suspended, refuse fail-closed (both pre-export and pre-drop) so
@@ -834,15 +863,15 @@ pub(crate) async fn wait_for_snapshot<I: ArchiveIo>(
         }
         io.pause_for(SNAPSHOT_POLL).await;
         used = used.saturating_add(1);
-        verdict = match io.read_wal_rows().await {
-            Ok(rows)
+        verdict = match read_wal_rows_retried(io, &mut probe_retries).await {
+            Some(rows)
                 if super::wal_apply_verdict(&rows, super::PARTITION_ARCHIVE_AUDIT_TABLE)
                     == super::WalApplyVerdict::Suspended =>
             {
                 WalSnapshotVerdict::AuditSuspended
             }
-            Ok(rows) => wal_snapshot_verdict(&rows, table, target),
-            Err(_) => WalSnapshotVerdict::ProbeFailed,
+            Some(rows) => wal_snapshot_verdict(&rows, table, target),
+            None => WalSnapshotVerdict::ProbeFailed,
         };
     }
 }
@@ -941,8 +970,8 @@ const fn snapshot_polls_or_one(gate: SnapshotGate) -> u32 {
 }
 
 /// The last-moment recount and the DROP for UNQUIESCED callers (`process_one`,
-/// `quarantine_copy`): runs a pre-commit recount (deleting own upload on
-/// mismatch before audit/amend), commits verified audit & Brutex amend records,
+/// `quarantine_copy`): runs a pre-commit recount (deleting own upload when it
+/// disagrees, before audit/amend), commits verified audit & Brutex amend records,
 /// then runs a second post-commit recount immediately before DROP (withholding
 /// DROP WITHOUT deleting the already-referenced S3 upload on mismatch).
 // TEST-EXEMPT: covered by test_pre_drop_recount_mismatch_keeps_and_deletes_own_upload
@@ -975,7 +1004,19 @@ async fn recheck_and_drop_inner<I: ArchiveIo>(
     // harmless: it is still listed, so the session reading counts it from
     // the listing.
     io.note_drop_intent(table, partition).await;
-    let recheck = io.recount_range(table, start, end).await;
+    let mut recheck = io.recount_range(table, start, end).await;
+    if !recheck_after_commit {
+        // Quiesced callers only: no writer can post into this hour while the
+        // lock is held, so asking again loses nothing. An unquiesced caller
+        // (`process_one`) asks once, because a row acknowledged but not yet
+        // applied after its WAL check would be invisible to a later recount.
+        let mut retries = PRE_DROP_RECOUNT_RETRIES;
+        while recheck.is_none() && retries > 0 {
+            retries -= 1;
+            io.pause_for(SNAPSHOT_POLL).await;
+            recheck = io.recount_range(table, start, end).await;
+        }
+    }
     match recheck {
         Some(ref now)
             if Some(now) == copied.verified_tally.as_ref() && now.rows == copied.proof.rows => {}
@@ -985,36 +1026,32 @@ async fn recheck_and_drop_inner<I: ArchiveIo>(
                 .as_ref()
                 .and_then(|t| t.max_ts.clone())
                 .unwrap_or_default();
+            metrics::counter!("tv_partition_drop_withheld_total").increment(1);
             let detail = match other {
-                Some(now) => format!(
-                    "partition CHANGED between verify and drop: verified {} rows (max ts \
-                     '{verified_max}'), now {} rows (max ts '{}') — a writer touched this \
-                     partition (15:31 sweep / WAL replay / DLQ drain / deferred depth). The S3 \
-                     copy is stale, so the partition is KEPT, the stale object is removed, and \
-                     it is re-exported next run",
-                    copied.proof.rows,
-                    now.rows,
-                    now.max_ts.unwrap_or_default()
-                ),
+                Some(now) => {
+                    // Only a recount that DISAGREES makes the copy stale.
+                    let object = stale_object_outcome(io, table, partition, &copied).await;
+                    // The object before the timestamps: the stored detail is
+                    // cut at 300 characters, and the key must survive.
+                    format!(
+                        "partition CHANGED between verify and drop, KEPT and re-exported next \
+                         run: verified {} rows, now {}; {object}; max ts '{verified_max}' -> \
+                         '{}'",
+                        copied.proof.rows,
+                        now.rows,
+                        now.max_ts.unwrap_or_default()
+                    )
+                }
+                // No answer says nothing about the copy, so the object stays
+                // for the next run to reuse (2026-12-24 audit: it was deleted
+                // here, although the partition may not have changed at all).
                 None => format!(
                     "pre-drop recount UNAVAILABLE (verified {} rows) — cannot prove the \
-                     partition is unchanged, so the drop is withheld and retried next run",
-                    copied.proof.rows
+                     partition is unchanged, so the drop is withheld and retried next run; \
+                     the S3 object is kept: {}",
+                    copied.proof.rows, copied.s3_key
                 ),
             };
-            metrics::counter!("tv_partition_drop_withheld_total").increment(1);
-            if copied.uploaded_this_run
-                && let Err(err) = io.delete_own_upload(&copied.s3_key).await
-            {
-                warn!(
-                    table,
-                    partition,
-                    s3_key = %copied.s3_key,
-                    error = %format!("{err:#}"),
-                    "could not remove the stale archive object after a pre-drop mismatch — \
-                     the next run will raise S3Conflict on this key until it is removed"
-                );
-            }
             io.note_failure(
                 table,
                 partition,
@@ -1088,6 +1125,38 @@ async fn recheck_and_drop_inner<I: ArchiveIo>(
     }
     io.drop_verified(copied, summary).await;
     PartitionStep::Done
+}
+
+/// Removes the now stale object THIS run uploaded and says what really
+/// happened to it, for the permanent audit row (2026-12-24 audit: the row
+/// said "removed" before the delete was tried, and on prod the box role has no
+/// delete permission, so the object stays). An object an earlier run wrote is
+/// never touched.
+async fn stale_object_outcome<I: ArchiveIo>(
+    io: &mut I,
+    table: &str,
+    partition: &str,
+    copied: &CopiedPartition,
+) -> String {
+    let key = copied.s3_key.as_str();
+    if !copied.uploaded_this_run {
+        return format!("stale S3 object left in place (an earlier run wrote it): {key}");
+    }
+    match io.delete_own_upload(key).await {
+        Ok(()) => format!("stale S3 object removed: {key}"),
+        Err(err) => {
+            warn!(
+                table,
+                partition,
+                s3_key = %key,
+                error = %format!("{err:#}"),
+                "could not remove the stale archive object after a pre-drop mismatch — it \
+                 stays under this key, and the next run stores the full copy beside it under \
+                 a content-addressed key"
+            );
+            format!("stale S3 object LEFT in place (delete refused): {key}")
+        }
+    }
 }
 
 /// Counts and logs a snapshot wait that did not reach its target. The
@@ -2862,6 +2931,14 @@ mod tests {
         post_commit_recount: Option<Option<RangeTally>>,
         uploaded_this_run: bool,
         probe_fails: bool,
+        /// The next N WAL reads fail.
+        probe_failures_left: u32,
+        /// The next N recounts get no answer.
+        recount_failures_left: u32,
+        /// S3 refuses a delete (the box role has no permission on prod).
+        delete_refused: bool,
+        /// The detail of the last recorded failure.
+        last_detail: String,
         audit_suspended: bool,
         suspend_audit_after_copy: bool,
         commit_verified_fails: bool,
@@ -2886,6 +2963,10 @@ mod tests {
                 post_commit_recount: None,
                 uploaded_this_run: true,
                 probe_fails: false,
+                probe_failures_left: 0,
+                recount_failures_left: 0,
+                delete_refused: false,
+                last_detail: String::new(),
                 audit_suspended: false,
                 suspend_audit_after_copy: false,
                 commit_verified_fails: false,
@@ -2914,6 +2995,10 @@ mod tests {
         async fn read_wal_rows(&mut self) -> Result<Vec<WalTableRow>> {
             if self.probe_fails {
                 anyhow::bail!("probe down");
+            }
+            if self.probe_failures_left > 0 {
+                self.probe_failures_left -= 1;
+                anyhow::bail!("QuestDB busy");
             }
             self.events.push(Event::WalRead {
                 writer: self.writer,
@@ -2993,6 +3078,10 @@ mod tests {
 
         async fn recount_range(&mut self, _t: &str, _s: &str, _e: &str) -> Option<RangeTally> {
             self.events.push(Event::Recount);
+            if self.recount_failures_left > 0 {
+                self.recount_failures_left -= 1;
+                return None;
+            }
             if self.committed_verified
                 && let Some(ref override_tally) = self.post_commit_recount
             {
@@ -3003,6 +3092,9 @@ mod tests {
 
         async fn delete_own_upload(&mut self, key: &str) -> Result<()> {
             self.events.push(Event::Delete(key.to_string()));
+            if self.delete_refused {
+                anyhow::bail!("AccessDenied");
+            }
             Ok(())
         }
 
@@ -3011,10 +3103,11 @@ mod tests {
             _table: &str,
             _partition: &str,
             outcome: ArchiveOutcome,
-            _detail: &str,
+            detail: &str,
             summary: &mut ArchiveRunSummary,
         ) {
             summary.failed += 1;
+            self.last_detail = detail.to_string();
             self.events.push(Event::Failure(outcome));
         }
 
@@ -3274,12 +3367,88 @@ mod tests {
         assert_eq!(summary.dropped, 0);
         assert_eq!(io.count(|e| matches!(e, Event::Delete(_))), 0);
 
-        // An unavailable recount keeps the partition too.
+        assert!(
+            io.last_detail.contains("an earlier run wrote it"),
+            "{}",
+            io.last_detail
+        );
+
+        // An unavailable recount keeps the partition too, and (2026-12-24
+        // audit) the object this run uploaded: nothing shows it is stale.
         let mut io = FakeIo::new();
         io.recount_rows = None;
         let (_, summary) = run(&mut io, 3).await;
         assert_eq!(summary.dropped, 0);
         assert_eq!(summary.failed, 1);
+        assert_eq!(io.count(|e| matches!(e, Event::Delete(_))), 0);
+        assert_eq!(io.count(|e| matches!(e, Event::Drop { .. })), 0);
+        assert!(
+            io.last_detail.contains("cold/key"),
+            "the kept object is named: {}",
+            io.last_detail
+        );
+    }
+
+    /// Regression (2026-12-24 audit, id 77): the permanent failure row says
+    /// what really happened to the stale object, after the delete was tried.
+    #[tokio::test]
+    async fn test_stale_object_outcome_reports_a_refused_delete() {
+        for (refused, want) in [
+            (false, "stale S3 object removed: cold/key"),
+            (
+                true,
+                "stale S3 object LEFT in place (delete refused): cold/key",
+            ),
+        ] {
+            let mut io = FakeIo::new();
+            io.recount_rows = Some(4);
+            io.delete_refused = refused;
+            let (_, summary) = run(&mut io, 3).await;
+            assert_eq!(summary.dropped, 0);
+            assert!(io.last_detail.contains(want), "{}", io.last_detail);
+        }
+    }
+
+    /// Regression (2026-12-24 audit, id 80): one recount or one WAL read that
+    /// gets no answer no longer throws the finished copy's work away; more
+    /// than the bounded retries still keeps the partition.
+    #[tokio::test]
+    async fn test_read_wal_rows_retried_and_the_recount_survive_one_busy_moment() {
+        let mut io = FakeIo::new();
+        io.recount_failures_left = PRE_DROP_RECOUNT_RETRIES;
+        let (_, summary) = run(&mut io, 3).await;
+        assert_eq!(summary.dropped, 1, "{:?}", io.events);
+        let mut io = FakeIo::new();
+        io.recount_failures_left = PRE_DROP_RECOUNT_RETRIES + 1;
+        let (_, summary) = run(&mut io, 3).await;
+        assert_eq!(summary.dropped, 0);
+
+        let mut io = FakeIo::new();
+        io.probe_failures_left = SNAPSHOT_PROBE_RETRIES;
+        let (_, summary) = run(&mut io, 3).await;
+        assert_eq!(summary.dropped, 1, "{:?}", io.events);
+        let mut io = FakeIo::new();
+        io.probe_failures_left = SNAPSHOT_PROBE_RETRIES + 1;
+        let (step, _) = run(&mut io, 3).await;
+        assert_eq!(step, PartitionStep::WalNotAppliedBeforeExport);
+        assert_eq!(io.count(|e| matches!(e, Event::Copy { .. })), 0);
+    }
+
+    /// An unquiesced caller asks the pre-commit recount once: a retry would
+    /// widen the time since its WAL-applied check.
+    #[tokio::test]
+    async fn test_recheck_and_drop_unquiesced_never_retries_the_recount() {
+        let mut io = FakeIo::new();
+        io.recount_failures_left = 1;
+        let mut summary = ArchiveRunSummary::default();
+        let copied = io
+            .copy_and_verify("ticks", "2026-11-07", "", "", &mut summary)
+            .await
+            .expect("copied");
+        recheck_and_drop(&mut io, "ticks", "2026-11-07", "", "", copied, &mut summary).await;
+        assert_eq!(summary.dropped, 0);
+        assert_eq!(io.count(|e| *e == Event::Recount), 1);
+        assert_eq!(io.count(|e| matches!(e, Event::Delete(_))), 0);
     }
 
     #[tokio::test]

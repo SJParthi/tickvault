@@ -158,7 +158,13 @@ unreported.** This code is the one that says the alerting path itself broke.
 1. Telegram credential read failing → the SSM parameter is unreadable; check
    the Lambda role's `ssm:GetParameter` and `kms:Decrypt`.
 2. Telegram POST returning an error status → read the status and body in the
-   log line; a 429 is rate limiting, a 401 is a bad token.
+   log line; a 429 is rate limiting, a 401 is a bad token. The relay already
+   re-sent a 429, a 5xx or an unreachable Telegram for up to 60 seconds in
+   that run, and AWS runs it at most three times (about 6 minutes in all). After a rotation,
+   writing the new token (or chat id) to its SSM parameter is enough: a refused
+   send reads both again and is sent once more, and a warm relay re-reads them
+   every 5 minutes anyway (2026-12-24; before, it kept the old ones until AWS
+   recycled the container).
 3. SNS publish failing → check the topic ARN exists and the role can publish.
 4. **Whatever the original alert was, it did not arrive.** Look for the
    preceding error in the same invocation.

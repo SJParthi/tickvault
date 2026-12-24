@@ -2,9 +2,9 @@
 
 ## Reading the daily Dhan capture-minute score
 
-Each minute counts once if QuestDB holds at least one tick from that feed during the configured NSE capture window. On a regular day the window runs from 09:15 IST to 15:40 IST, with the close excluded. It covered 375 minutes before the 3 August 2026 auction change and covers 385 minutes after that change. The numerator and denominator use the same dated window. A day with 375 observed minutes out of 385 scores 97.40%. A full result still leaves individual instrument delivery and exchange-side tick loss unmeasured.
+Each minute counts once if QuestDB holds at least one tick from that feed during the configured NSE capture window. On a regular day the window runs from 09:15 IST to 15:45 IST, with the close excluded. It covered 375 minutes before the 3 August 2026 auction change, 385 minutes after it, and 390 minutes since the close moved to 15:45 on 7 December 2026. The numerator and denominator use the same dated window. A day with 375 observed minutes out of 385 scores 97.40%. A full result still leaves individual instrument delivery and exchange-side tick loss unmeasured.
 
-The scorecard uses published Muhurat hours, including for Sunday sessions. On a mixed day it waits until the final session ends plus the configured regular post-close delay. If the annual holiday list or announced session hours are missing, the automatic job has no confirmed trigger. A forced aggregation records unknown minute counts as `-1` and marks the result partial. Under the existing storage contract, a partial row with unknown streaming minutes carries `uptime_pct=0.0`. Exclude such rows from percentage reports.
+The scorecard uses published Muhurat hours, including for Sunday sessions. On a mixed day it waits until the final session ends plus the configured regular post-close delay. If the annual holiday list or announced session hours are missing, the automatic job has no confirmed trigger. Since 24 December 2026 it then logs one coded `SCOREBOARD-01` warning, `stage="calendar_uncovered"` (log only). A forced aggregation records unknown minute counts as `-1` and marks the result partial. Under the existing storage contract, a partial row with unknown streaming minutes carries `uptime_pct=0.0`. Exclude such rows from percentage reports.
 
 Historical rows retain their originally recorded values, including any legacy result over 100%. Preserve the original row and use the dated tick records when recalculating it. A SQL backfill of feed minutes cannot reconstruct unobserved instrument coverage.
 
@@ -55,7 +55,23 @@ Historical rows retain their originally recorded values, including any legacy re
 ## 1. Table / column quick reference
 
 `feed_scoreboard_daily` — DEDUP `(ts, trading_date_ist, feed)`; `ts` is the
-DETERMINISTIC trading-date 15:45:00 IST stamp, so re-runs UPSERT in place.
+DETERMINISTIC trading-date 15:50:00 IST stamp (15:45:00 for days up to
+2026-12-08), so re-runs UPSERT in place. Read every "15:45 run"
+or "15:45 trigger" below as 15:50.
+
+> **Corrected 2026-12-24.** (1) `ticks_captured` and `instruments_seen` now
+> cover both `ticks` and `tick_quotes`. Rows scored from 2026-10-27 until this
+> change counted `ticks` alone, about half of what was stored, so they are not
+> comparable with later days. (2) The per-instrument columns
+> (`mapped_instruments`, `unmapped_instruments`, `covered_instrument_minutes`)
+> are NOT measured: their in-memory registry was deleted on 2026-07-18 and
+> they read `-1` on every later day. The table row below describes the old
+> behaviour. (3) No column says how many contracts were WANTED. One tick from
+> any contract fills a streaming minute, so a day can read 100% while
+> thousands of contracts were never subscribed: look for the coded
+> `WS-GAP-02` "late-priced contracts had no room" line instead. (4) A day is
+> no longer stamped `complete` while the tick tables are still being applied:
+> it is retried until 16:20 IST, then written `partial`.
 
 | Column group | Columns | Notes |
 |---|---|---|
@@ -454,6 +470,7 @@ Review guide per `blame_reason`:
 | reason | What it means | How to review |
 |---|---|---|
 | `transport_ambiguous` | Mid-stream reset with no same-day WS-GAP-09 corroboration | Cross-check the exact minute in `data/logs` / CloudWatch: other Dhan calls failing at the same time ⇒ network (ours-ish); only the feed dropped ⇒ Dhan-side |
+| `idle_silence` | Our watchdog closed a socket that had gone quiet (2026-12-24) | Check whether the other sockets of the same kind were delivering at that minute: yes ⇒ Dhan-side |
 | `network_path` | Handshake / TLS / DNS / refused / timeout | Box egress + DNS health at that minute |
 | `unknown_cause` / `unclassified` | Novel error text / novel source label | Read the `evidence` column; if a pattern repeats, extend the classifier (a dated PR) |
 | `off_hours_idle` | Pre/post-market idle cleanup | Expected noise — excluded from headline counts; no action |
@@ -488,7 +505,7 @@ FROM feed_scoreboard_daily WHERE outcome != 'complete' ORDER BY trading_date_ist
   restart used to launch a past-day backfill can no longer stamp the past
   day Partial with today's restart.
 - **Re-run today:** restart with `TICKVAULT_SCOREBOARD_NOW=1`. Idempotent —
-  the daily row carries the deterministic 15:45 IST ts and the episode rows
+  the daily row carries the deterministic 15:50 IST ts and the episode rows
   reuse their audit-row ts, so everything UPSERTs in place. UNSET the
   variable afterwards: left set in a service unit, every 08:31 boot turns
   into an early partial run that consumes the day's single scheduled run.

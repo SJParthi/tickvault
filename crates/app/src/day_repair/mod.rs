@@ -46,8 +46,13 @@
 //! runner refuses while a deploy is queued or running.
 //!
 //! O(partitions + files) for the bookkeeping, O(rows) for the copies and
-//! O(frames + rows) for the rebuild; offline, once. Deleted with the
-//! workflow and the SSM literal by the first PR after a passed verify.
+//! O(frames + rows) for the rebuild; offline, once.
+//!
+//! **ENDED 2026-11-22** (rust-only lock §0.21): dry, apply and verify all
+//! passed on commit 2c975d5; the 20 Nov partitions were dropped and rebuilt and
+//! `.done` was written. The runner, the workflow and the SSM literal are
+//! deleted. This subcommand stays only as the record of what ran: it refuses
+//! every run after 2026-11-30 IST and works on no other day.
 
 pub mod coverage_run;
 pub mod rebuild;

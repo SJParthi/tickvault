@@ -809,79 +809,220 @@ fn free_path(dir: &Path, name: &std::ffi::OsStr) -> Option<PathBuf> {
         .find(|candidate| !candidate.exists())
 }
 
-/// Decodes every fixed-size record in a staged spill file.
-/// Returns `(records, undecodable_count)`.
-fn read_staged_spill(path: &Path) -> Option<(Vec<SerializedSeal>, usize)> {
+/// What a walk over a staged spill file found besides its good seals.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SpillWalk {
+    /// Records of another format version, or whose checksum does not match.
+    undecodable: usize,
+    /// The checksum refusals among them.
+    checksum_refused: usize,
+}
+
+/// Hands every decodable record of a staged spill file to `on_seal`, one at a
+/// time, so nothing of the file is held. `None` when it cannot be opened or a
+/// read fails: the caller then refuses to archive it.
+///
+/// Until 2026-08-21 an unopenable file read as "read fine, found nothing", so
+/// the caller archived it as fully recovered and its seals were lost.
+///
+/// O(records), cold.
+fn walk_staged_spill(path: &Path, mut on_seal: impl FnMut(SerializedSeal)) -> Option<SpillWalk> {
     let Ok(file) = std::fs::File::open(path) else {
-        // `None`, NOT an empty vec. Until 2026-08-21 both arms returned
-        // `(Vec::new(), 0)`, which is indistinguishable from "read fine, found
-        // nothing" — so the caller archived the file as fully recovered and
-        // the seals inside it were lost permanently, with a success line in
-        // the boot log. The caller now refuses to archive on `None`.
         warn!(?path, "cannot open staged spill file");
         return None;
     };
     let mut reader = BufReader::new(file);
-    let mut out = Vec::new();
-    let mut undecodable = 0usize;
-    let mut checksum_refused = 0usize;
-    let mut buf = [0u8; SEAL_SPILL_RECORD_SIZE];
-    // The loop ends at `UnexpectedEof`: a clean end of file, or a truncated
-    // trailing record (a torn write at the moment of the crash). Nothing
-    // further in the file is readable then.
-    //
-    // ⚠ CORRECTED 2026-10-13 (audit DA-13a). This loop was
-    // `while read_exact(..).is_ok()`, so ANY read error (EIO on a bad block,
-    // ESTALE) ended it like a clean end of file. The caller then re-ingested
-    // the prefix and archived the file as fully recovered, and every record
-    // after the error was in no table and on no counter. Any other error now
-    // returns `None`: the caller keeps the file staged and logs it coded, the
-    // same way `read_step` (the mid-session reader of the same files) does.
+    let mut walk = SpillWalk::default();
+    // O(1) EXEMPT: begin — one pass over a staged file, cold
     loop {
-        match reader.read_exact(&mut buf) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(err) => {
-                warn!(
-                    ?path,
-                    ?err,
-                    "seal recovery: read error in a staged spill file"
-                );
-                return None;
-            }
-        }
-        // Format-version gate — the SAME `!=` test as `SealSpillWriter::read_all`.
-        //
-        // ⚠ CORRECTED 2026-09-22. This gate refused only `buf[7] == 0`, the
-        // version-0 era. `SealSpillWriter::read_all` refuses everything that is
-        // not the live version, and a comment further down this file claimed
-        // that was what protected the boot drain — but `read_all` has no
-        // production caller. The boot drain reads staged files HERE, so a
-        // version-3 record (the 24-frame ordinal space, before 2026-09-19)
-        // passed straight through: ordinal 5 was `S1` there and is `M30` now,
-        // so a one-second bar re-ingested as a thirty-minute bar, silently.
-        //
-        // `!=` rather than `<`: a record from a NEWER build is equally
-        // unreadable, and the case that produces one is a deploy rollback. A
-        // refused record is counted as undecodable and the file's bytes are
-        // kept in `archive/` — nothing is destroyed, only kept out of a
-        // timeframe it never belonged to.
-        //
-        // 2026-10-01 (audit PR41c): the gate is the readable RANGE
-        // (`seal_spill_version_is_readable`), and a version-5 record must also
-        // match its checksum. `decode_spill_record` applies both, the same way
-        // for every spill reader.
-        match decode_spill_record(&buf) {
-            SpillRecordRead::Seal(seal) => out.push(seal),
-            SpillRecordRead::OtherVersion => undecodable += 1,
-            SpillRecordRead::ChecksumMismatch => {
-                undecodable += 1;
-                checksum_refused += 1;
+        match next_spill_record(&mut reader, path)? {
+            None => return Some(walk),
+            Some(SpillRecordRead::Seal(seal)) => on_seal(seal),
+            Some(SpillRecordRead::OtherVersion) => walk.undecodable += 1,
+            Some(SpillRecordRead::ChecksumMismatch) => {
+                walk.undecodable += 1;
+                walk.checksum_refused += 1;
             }
         }
     }
-    note_checksum_refused(path, checksum_refused);
-    Some((out, undecodable))
+    // O(1) EXEMPT: end
+}
+
+/// The next record of a staged spill file: `Some(None)` at its end, `None` on
+/// a read error.
+///
+/// The end is `UnexpectedEof`: a clean end of file, or a truncated trailing
+/// record (a torn write at the moment of the crash, reported once when the
+/// file is archived: [`note_torn_tail`]). Nothing further is readable then.
+///
+/// ⚠ CORRECTED 2026-10-13 (audit DA-13a). ANY read error (EIO on a bad block,
+/// ESTALE) used to end the walk like a clean end of file. The caller then
+/// re-ingested the prefix and archived the file as fully recovered, and every
+/// record after the error was in no table and on no counter. Any other error
+/// is now reported: the caller keeps the file staged and logs it coded, the
+/// same way `read_step` (the mid-session reader of the same files) does.
+///
+/// `decode_spill_record` applies the format gate, the same way for every spill
+/// reader: the readable version RANGE (`seal_spill_version_is_readable`, audit
+/// PR41c; before 2026-09-22 only version 0 was refused here, so a record from
+/// the 24-frame ordinal space re-ingested as a bar of another timeframe), and
+/// the checksum of a version-5 record. A refused record is counted and its
+/// bytes are kept; nothing is destroyed.
+fn next_spill_record(
+    reader: &mut BufReader<std::fs::File>,
+    path: &Path,
+) -> Option<Option<SpillRecordRead>> {
+    let mut buf = [0u8; SEAL_SPILL_RECORD_SIZE];
+    match reader.read_exact(&mut buf) {
+        Ok(()) => Some(Some(decode_spill_record(&buf))),
+        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => Some(None),
+        Err(err) => {
+            warn!(
+                ?path,
+                ?err,
+                "seal recovery: read error in a staged spill file"
+            );
+            None
+        }
+    }
+}
+
+/// Decodes every fixed-size record in a staged spill file.
+/// Returns `(records, undecodable_count)`.
+#[cfg(test)]
+fn read_staged_spill(path: &Path) -> Option<(Vec<SerializedSeal>, usize)> {
+    let mut out = Vec::new();
+    let walk = walk_staged_spill(path, |seal| out.push(seal))?;
+    Some((out, walk.undecodable))
+}
+
+/// A staged file open for the boot drain, its records handed out in batches.
+struct StagedFile {
+    /// Seals the file holds.
+    total: usize,
+    /// Records that could not be decoded.
+    undecodable: usize,
+    source: StagedSource,
+}
+
+/// Where a [`StagedFile`]'s batches come from.
+enum StagedSource {
+    /// A spill file is streamed (2026-12-24): a whole session's outage is over
+    /// a gigabyte, and it used to be read into one `Vec` first.
+    Spill {
+        reader: BufReader<std::fs::File>,
+        path: PathBuf,
+        batch: Vec<SerializedSeal>,
+        read_failed: bool,
+    },
+    /// The last-resort dead-letter file is read whole.
+    Dlq {
+        records: Vec<SerializedSeal>,
+        next: usize,
+    },
+}
+
+impl StagedFile {
+    /// Opens and checks the whole file, so a file that cannot be read to its
+    /// end hands out nothing. A spill file is therefore read twice (the second
+    /// time normally from the page cache). `None` as [`walk_staged_spill`],
+    /// and for a file whose name says neither kind.
+    fn open(path: &Path) -> Option<Self> {
+        match staged_kind(path)? {
+            StagedKind::Spill => {
+                let mut total = 0usize;
+                let walk = walk_staged_spill(path, |_| total += 1)?;
+                note_checksum_refused(path, walk.checksum_refused);
+                Some(Self {
+                    total,
+                    undecodable: walk.undecodable,
+                    source: StagedSource::Spill {
+                        reader: BufReader::new(std::fs::File::open(path).ok()?),
+                        path: path.to_path_buf(),
+                        batch: Vec::new(),
+                        read_failed: false,
+                    },
+                })
+            }
+            StagedKind::Dlq => {
+                let (records, undecodable) = read_staged_dlq(path)?;
+                Some(Self {
+                    total: records.len(),
+                    undecodable,
+                    source: StagedSource::Dlq { records, next: 0 },
+                })
+            }
+        }
+    }
+
+    /// The next at most `max` seals; `None` at the end of the file, or on a
+    /// read error ([`Self::read_failed`]).
+    fn next_batch(&mut self, max: usize) -> Option<&[SerializedSeal]> {
+        match &mut self.source {
+            StagedSource::Spill {
+                reader,
+                path,
+                batch,
+                read_failed,
+            } => {
+                batch.clear();
+                // O(1) EXEMPT: at most one flush batch, boot drain, cold
+                while batch.len() < max {
+                    match next_spill_record(reader, path) {
+                        Some(Some(SpillRecordRead::Seal(seal))) => batch.push(seal),
+                        // Counted by `open`.
+                        Some(Some(_)) => {}
+                        Some(None) => break,
+                        None => {
+                            *read_failed = true;
+                            return None;
+                        }
+                    }
+                }
+                (!batch.is_empty()).then_some(batch.as_slice())
+            }
+            StagedSource::Dlq { records, next } => {
+                let from = *next;
+                *next = from.saturating_add(max).min(records.len());
+                records.get(from..*next).filter(|batch| !batch.is_empty())
+            }
+        }
+    }
+
+    /// The file read whole once but failed on the second pass: what it did not
+    /// hand out is still only on disk.
+    fn read_failed(&self) -> bool {
+        matches!(
+            self.source,
+            StagedSource::Spill {
+                read_failed: true,
+                ..
+            }
+        )
+    }
+}
+
+/// Counts and reports, once per file, a spill file that left `replaying/` with
+/// a partial record at its end (2026-12-24).
+///
+/// The same count and line exist where a day file is opened for appending, but
+/// after a crash the boot drain moves the day file away before anything opens
+/// it, so the tear a crash leaves was read as a clean end and never reported.
+fn note_torn_tail(path: &Path) {
+    let record = u64::try_from(SEAL_SPILL_RECORD_SIZE).unwrap_or(u64::MAX);
+    let partial = std::fs::metadata(path).map_or(0, |meta| meta.len() % record);
+    if partial == 0 || staged_kind(path) != Some(StagedKind::Spill) {
+        return;
+    }
+    metrics::counter!("tv_seal_spill_torn_tail_cut_total").increment(1);
+    error!(
+        code = ErrorCode::AggregatorSeal01IlpFailed.code_str(),
+        source = "seal_spill_torn_tail",
+        ?path,
+        partial_bytes = partial,
+        "seal recovery: a spill file ended in a partial record (the process or the machine \
+         died mid-write), so one candle being written then is not in this file"
+    );
 }
 
 /// One coded line per file when records were refused for a checksum that does
@@ -1008,7 +1149,8 @@ fn archive_staged(path: &Path, refused: bool) -> std::io::Result<()> {
             format!("no free archive name for {path:?}"),
         ));
     };
-    std::fs::rename(path, target)?;
+    std::fs::rename(path, &target)?;
+    note_torn_tail(&target);
     crate::seal_spill::sync_directory(&archive)?;
     crate::seal_spill::sync_directory(replaying_dir)?;
     Ok(())
@@ -1181,6 +1323,89 @@ fn persist_boot_summary(spill_dir: &Path, written: &BootWritten, outcome: &mut B
             );
         }
     }
+}
+
+/// Before a CONFIRMED spill file is archived, adds to the summary every bar it
+/// holds a fuller copy of than a dead-letter file does (2026-12-24).
+///
+/// The dead-letter file is read at boot only, and a boot reads neither
+/// `archive/` nor the database. So once the fuller copy was archived, the next
+/// boot wrote the older dead-letter copy over the stored row, uncounted. Two
+/// ways in, both closed here: a bar amended after its original was
+/// dead-lettered (the amended copy is mirrored to the spill, replayed and
+/// archived within the session), and a boot drain that stopped on the
+/// dead-letter file after its spill file (since the watcher is expected in
+/// production that drain records nothing as committed, by design, and nothing
+/// recorded it later).
+///
+/// Only on confirmation, never on a bare ack: a false entry would refuse a
+/// good copy. O(dead-letter lines + records of the file), cold; two directory
+/// listings when there is no dead-letter file, the normal case.
+///
+/// Honest limits: an older copy in another SPILL file is not covered here; the
+/// mid-session replay reads those itself and its ledger drops them. A file
+/// with a `refused` seal adds nothing: it does not say WHICH seal the database
+/// refused, and an entry for that one would refuse the only copy that lands.
+fn keep_copies_fuller_than_dead_letters(
+    confirmed: &Path,
+    refused: bool,
+    dead_letter_dir: Option<&Path>,
+) {
+    let Some(dead_letter_dir) = dead_letter_dir.filter(|_| !refused) else {
+        return;
+    };
+    let spill_root = confirmed.parent().and_then(Path::parent);
+    let (Some(spill_dir), Some(StagedKind::Spill)) = (spill_root, staged_kind(confirmed)) else {
+        return;
+    };
+    let mut dead_lettered = BootWritten::new(SEAL_BOOT_WRITTEN_CAPACITY);
+    let mut any = false;
+    // O(1) EXEMPT: begin — cold, once per archived spill file
+    for dir in [
+        dead_letter_dir.to_path_buf(),
+        dead_letter_dir.join(SEAL_REPLAYING_SUBDIR),
+    ] {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if !is_seal_file(&path) || staged_kind(&path) != Some(StagedKind::Dlq) {
+                continue;
+            }
+            for record in read_staged_dlq(&path).map_or_else(Vec::new, |(records, _)| records) {
+                any |= dead_lettered.record(&record);
+            }
+        }
+    }
+    // O(1) EXEMPT: end
+    if !any {
+        return;
+    }
+    let mut fuller = Vec::new();
+    if walk_staged_spill(confirmed, |seal| {
+        if dead_lettered.holds_less_than(&seal) {
+            fuller.push(seal);
+        }
+    })
+    .is_none()
+    {
+        error!(
+            code = ErrorCode::AggregatorSeal01IlpFailed.code_str(),
+            path = ?confirmed,
+            "seal replay: a confirmed file could not be read again — the next boot may write \
+             an older dead-letter copy over a bar this file holds"
+        );
+    }
+    if fuller.is_empty() {
+        return;
+    }
+    let mut outcome = BootDrainOutcome::default();
+    let mut written = BootWritten::new(SEAL_BOOT_WRITTEN_CAPACITY);
+    seed_from_boot_summary(spill_dir, &mut written, &mut outcome);
+    // O(1) EXEMPT: bars both files hold, cold
+    for seal in &fuller {
+        let _tracked = written.record(seal);
+    }
+    written.commit_pending();
+    persist_boot_summary(spill_dir, &written, &mut outcome);
 }
 
 /// Removes the summary once no staged file is left to compare against.
@@ -1366,6 +1591,7 @@ fn drain_recovered_seals_once<S: SealSink>(
     mono_secs: u64,
 ) -> BootDrainOutcome {
     let drain_started = std::time::Instant::now();
+    replay.dead_letter_dir = Some(dlq_dir.to_path_buf());
     let mut outcome = BootDrainOutcome::default();
     let batch = max_batch.max(1);
 
@@ -1454,11 +1680,7 @@ fn drain_recovered_seals_once<S: SealSink>(
         // every boot. That is the correct trade: loud forever beats silent
         // once, and an operator can inspect and remove a named file, whereas
         // nobody can recover a seal that was archived as if it had landed.
-        let Some((records, undecodable)) = (match staged_kind(path) {
-            Some(StagedKind::Spill) => read_staged_spill(path),
-            Some(StagedKind::Dlq) => read_staged_dlq(path),
-            None => None,
-        }) else {
+        let Some(mut staged_file) = StagedFile::open(path) else {
             error!(
                 code = ErrorCode::AggregatorSeal01IlpFailed.code_str(),
                 ?path,
@@ -1471,8 +1693,10 @@ fn drain_recovered_seals_once<S: SealSink>(
             outcome.files_left_pending += 1;
             continue;
         };
+        let undecodable = staged_file.undecodable;
+        let total = staged_file.total;
         outcome.records_undecodable += undecodable;
-        outcome.seals_recovered += records.len();
+        outcome.seals_recovered += total;
         // This file's undecodable records, for the page and the `refused/` move
         // when it leaves `replaying/` (row 296: once, not per boot).
         let mut file_undecodable = undecodable;
@@ -1495,7 +1719,7 @@ fn drain_recovered_seals_once<S: SealSink>(
         // was logged and skipped, the file was archived as if every seal had
         // landed, and the boot printed "every recovered seal re-ingested".
         let mut append_failed = 0usize;
-        for chunk in records.chunks(batch) {
+        while let Some(chunk) = staged_file.next_batch(batch) {
             let mut appended = 0usize;
             for record in chunk {
                 // Audit PR41a, Z6: a fuller copy of this bar was already
@@ -1521,7 +1745,7 @@ fn drain_recovered_seals_once<S: SealSink>(
                 // could not re-ingest into a table this boot had just dropped. Two
                 // things retired it together: `SEAL_SPILL_FORMAT_VERSION` moved to 4
                 // when the nine-frame collapse RENUMBERED the ordinals, and the
-                // version gates in `read_staged_spill` / `read_staged_dlq` refuse
+                // version gates in `next_spill_record` / `read_staged_dlq` refuse
                 // every record not written under it — so no record from the
                 // 24-frame ordinal space reaches this loop. And every ordinal the
                 // nine-frame table can decode IS one of the operator's nine, so the
@@ -1598,7 +1822,7 @@ fn drain_recovered_seals_once<S: SealSink>(
                         code = ErrorCode::AggregatorSeal01IlpFailed.code_str(),
                         ?flush_err,
                         ?path,
-                        pending = records.len().saturating_sub(committed),
+                        pending = total.saturating_sub(committed),
                         "seal recovery: flush failed — file stays staged for the next boot"
                     );
                     // Poison-buffer recovery, same reasoning as `drain_once`.
@@ -1609,6 +1833,28 @@ fn drain_recovered_seals_once<S: SealSink>(
                     break;
                 }
             }
+        }
+
+        if file_ok && !suspect_mid_file && staged_file.read_failed() {
+            // The file read whole a moment ago and now does not: it stays
+            // staged, and the next reader sends it again from its start.
+            error!(
+                code = ErrorCode::AggregatorSeal01IlpFailed.code_str(),
+                ?path,
+                committed,
+                pending = total.saturating_sub(committed),
+                "seal recovery: a staged file stopped reading part-way — it is NOT archived \
+                 and stays staged"
+            );
+            if last_read.is_some_and(ReplayProbe::is_running) {
+                outcome.seals_awaiting_confirm += committed;
+            } else {
+                outcome.seals_reingested += committed;
+            }
+            outcome.seals_append_failed += append_failed;
+            outcome.files_left_pending += 1;
+            outcome.seals_left_pending += total.saturating_sub(committed);
+            continue;
         }
 
         // DA-13a: every flush of this file was acked, but an ack from a
@@ -1648,7 +1894,7 @@ fn drain_recovered_seals_once<S: SealSink>(
             written.rollback_unconfirmed();
             outcome.files_left_pending += 1;
             outcome.files_held_sink_suspect += 1;
-            outcome.seals_left_pending += records.len();
+            outcome.seals_left_pending += total;
             outcome.seals_append_failed += append_failed;
             held_suspect = true;
             continue;
@@ -1750,7 +1996,7 @@ fn drain_recovered_seals_once<S: SealSink>(
                 outcome.seals_reingested += committed;
             }
             outcome.files_left_pending += 1;
-            outcome.seals_left_pending += records.len().saturating_sub(committed);
+            outcome.seals_left_pending += total.saturating_sub(committed);
             halted = true;
         }
     }
@@ -1902,7 +2148,10 @@ fn drain_recovered_seals_once<S: SealSink>(
 //   What is NOT covered: a crash between a live flush and its mirror append
 //   (one drain cycle), and a mirror append that fails (counted as
 //   `mirror_failed`, coded `error!`). In both, the next replay can still write
-//   the older copy over the stored row. The boot drain does not read the
+//   the older copy over the stored row. A dead-lettered original is covered
+//   since 2026-12-24: before a confirmed spill file is archived, its fuller
+//   copies of dead-lettered bars go to the boot summary, which the next boot
+//   reads first (`keep_copies_fuller_than_dead_letters`). The boot drain does not read the
 //   stored row to compare, because a database read per recovered seal is the
 //   cost the spill exists to avoid.
 // * **Clock steps.** A wall clock that steps backwards restarts the gate
@@ -2284,6 +2533,9 @@ pub struct MidSessionReplay {
     parked: Vec<ParkedFile>,
     /// Files read to their end, waiting for a clean probe behind them.
     awaiting_archive: Vec<AwaitingArchive>,
+    /// The dead-letter folder, known once the boot drain ran. See
+    /// [`keep_copies_fuller_than_dead_letters`].
+    dead_letter_dir: Option<PathBuf>,
     /// Reused decode buffer, at most one step's worth of seals.
     batch: Vec<BufferedSeal>,
     /// The file offset of each seal in `batch`, same order, so a seal the
@@ -2602,6 +2854,11 @@ impl MidSessionReplay {
                 continue;
             }
             let entry = self.awaiting_archive.swap_remove(i);
+            keep_copies_fuller_than_dead_letters(
+                &entry.path,
+                entry.refused,
+                self.dead_letter_dir.as_deref(),
+            );
             match archive_staged(&entry.path, entry.refused) {
                 Ok(()) => {
                     outcome.files_archived += 1;
@@ -2845,6 +3102,7 @@ impl MidSessionReplay {
             self.last_scan = None;
             return;
         }
+        keep_copies_fuller_than_dead_letters(&path, refused, self.dead_letter_dir.as_deref());
         match archive_staged(&path, refused) {
             Ok(()) => {
                 outcome.files_archived += 1;
@@ -2976,7 +3234,7 @@ impl MidSessionReplay {
     /// `None` when the file cannot be opened, positioned or read.
     ///
     /// A torn trailing record (fewer than 128 bytes) ends the file, exactly as
-    /// in [`read_staged_spill`]: nothing is appended to a staged file, so a
+    /// in [`next_spill_record`]: nothing is appended to a staged file, so a
     /// short tail can only be a write that never completed. Any OTHER read
     /// error is not an end of file and returns `None`, so the file is left
     /// staged for the boot drain rather than archived half-read.
@@ -7349,6 +7607,248 @@ mod tests {
             !spill.join(SEAL_BOOT_SUMMARY_FILE).exists(),
             "unconfirmed bars must not persist into boot-committed.summary"
         );
+        cleanup(&spill, &dlq);
+    }
+
+    // -----------------------------------------------------------------------
+    // 2026-12-24 audit: bounded boot reads, torn tails, dead-letter copies
+    // -----------------------------------------------------------------------
+
+    /// The boot drain holds one batch of a spill file at a time.
+    #[test]
+    fn test_regression_staged_spill_file_is_streamed_in_batches() {
+        let (spill, dlq) = temp_pair("stream-batches");
+        let writer = crate::seal_spill::SealSpillWriter::with_spill_dir_for_test(spill.clone());
+        spill_range(&writer, 0, 10, jan1_noon_utc());
+        let path = live_spill_files(&spill).pop().expect("one day file");
+        let mut file = StagedFile::open(&path).expect("readable");
+        assert_eq!((file.total, file.undecodable), (10, 0));
+        let mut seen = Vec::new();
+        while let Some(batch) = file.next_batch(4) {
+            assert!(batch.len() <= 4, "never more than one batch in memory");
+            seen.extend(batch.iter().map(|s| s.bucket_start_ist_secs));
+        }
+        assert_eq!(seen, (0..10).collect::<Vec<u32>>(), "every seal, in order");
+        assert!(!file.read_failed());
+        cleanup(&spill, &dlq);
+    }
+
+    /// Adds up every increment of the torn-tail counter.
+    struct TornTailRecorder(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+    struct TornTailCounter(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+    impl metrics::CounterFn for TornTailCounter {
+        fn increment(&self, value: u64) {
+            self.0
+                .fetch_add(value, std::sync::atomic::Ordering::Relaxed);
+        }
+        fn absolute(&self, _: u64) {}
+    }
+
+    impl metrics::Recorder for TornTailRecorder {
+        fn describe_counter(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_gauge(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_histogram(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn register_counter(
+            &self,
+            key: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Counter {
+            if key.name() == "tv_seal_spill_torn_tail_cut_total" {
+                metrics::Counter::from_arc(std::sync::Arc::new(TornTailCounter(
+                    std::sync::Arc::clone(&self.0),
+                )))
+            } else {
+                metrics::Counter::noop()
+            }
+        }
+        fn register_gauge(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+            metrics::Gauge::noop()
+        }
+        fn register_histogram(
+            &self,
+            _: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Histogram {
+            metrics::Histogram::noop()
+        }
+    }
+
+    /// A crash mid-append leaves a partial record; the next boot moves the
+    /// file away before anything opens it for appending, so the count must
+    /// come from the drain.
+    #[test]
+    fn test_regression_torn_tail_left_by_a_crash_is_counted_by_the_boot_drain() {
+        let (spill, dlq) = temp_pair("torn-at-boot");
+        let writer = crate::seal_spill::SealSpillWriter::with_spill_dir_for_test(spill.clone());
+        spill_range(&writer, 0, 3, jan1_noon_utc());
+        drop(writer);
+        let path = live_spill_files(&spill).pop().expect("one day file");
+        let mut bytes = std::fs::read(&path).expect("read");
+        bytes.extend_from_slice(&[7u8; SEAL_SPILL_RECORD_SIZE / 2]);
+        std::fs::write(&path, &bytes).expect("tear");
+
+        let total = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let recorder = TornTailRecorder(std::sync::Arc::clone(&total));
+        let mut sink = CopySink::default();
+        let first = metrics::with_local_recorder(&recorder, || {
+            drain_recovered_seals(&mut sink, &spill, &dlq, 64)
+        });
+        assert_eq!((first.files_archived, first.seals_reingested), (1, 3));
+        assert_eq!(total.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let _second = metrics::with_local_recorder(&recorder, || {
+            drain_recovered_seals(&mut sink, &spill, &dlq, 64)
+        });
+        assert_eq!(
+            total.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "once per file"
+        );
+        cleanup(&spill, &dlq);
+    }
+
+    /// The original of a bar is dead-lettered, the bar is amended and stored,
+    /// and its mirror is replayed and archived within the session. The next
+    /// boot reads only the dead-letter file and must not write the original
+    /// over the stored row.
+    #[test]
+    fn test_regression_dead_lettered_original_never_replaces_an_amend_archived_mid_session() {
+        let (spill, dlq) = temp_pair("dead-letter-amend");
+        let t0 = jan1_noon_utc();
+        let writer = crate::seal_spill::SealSpillWriter::with_spill_dir_for_test(spill.clone());
+        let mut replay = MidSessionReplay::default();
+        let mut sink = CopySink::default();
+        // The process's boot drain: nothing on disk, the folders are known.
+        assert!(
+            drain_recovered_seals_for_replay(&mut sink, &spill, &dlq, 64, &mut replay).is_clean()
+        );
+
+        let original = copy_with_ticks(600, 4);
+        writer.note_dead_lettered(&SerializedSeal::from(&original));
+        z6_dead_letter(&dlq, &original, t0);
+        assert_eq!(
+            writer.note_live_commits(&[copy_with_ticks(600, 5)], t0),
+            1,
+            "the amend is mirrored to the spill"
+        );
+        replay.observe(&healthy_drain(), t0);
+        let out = replay.step(
+            &mut sink,
+            &writer,
+            &spill,
+            true,
+            t0 + SEAL_REPLAY_HEALTHY_SECS,
+        );
+        assert_eq!(out.files_archived, 1, "the mirror is archived mid-session");
+        drop(writer);
+
+        let mut next_boot = CopySink::default();
+        let outcome = drain_recovered_seals(&mut next_boot, &spill, &dlq, 64);
+        assert_eq!(outcome.seals_superseded, 1, "the refusal is counted");
+        assert!(
+            next_boot.committed.is_empty(),
+            "the 4-tick original never replaces the 5-tick row: {:?}",
+            next_boot.committed
+        );
+        cleanup(&spill, &dlq);
+    }
+
+    /// A file with a refused seal cannot say which seal the database holds, so
+    /// it vouches for none: the next boot still writes the dead-letter copy.
+    #[test]
+    fn test_keep_copies_fuller_than_dead_letters_skips_a_file_with_a_refused_seal() {
+        let (spill, dlq) = temp_pair("dead-letter-refused");
+        let t0 = jan1_noon_utc();
+        let writer = crate::seal_spill::SealSpillWriter::with_spill_dir_for_test(spill.clone());
+        z6_spill(&writer, &copy_with_ticks(600, 5), t0);
+        drop(writer);
+        z6_dead_letter(&dlq, &copy_with_ticks(600, 4), t0);
+        let staged = stage_pending_files(&spill).pop().expect("one staged file");
+        let summary = spill.join(SEAL_BOOT_SUMMARY_FILE);
+        keep_copies_fuller_than_dead_letters(&staged, true, Some(&dlq));
+        assert!(!summary.exists(), "a refused file adds nothing");
+        keep_copies_fuller_than_dead_letters(&staged, false, None);
+        assert!(!summary.exists(), "no dead-letter folder known yet");
+        keep_copies_fuller_than_dead_letters(&staged, false, Some(&dlq));
+        assert!(summary.exists(), "a clean file records its fuller copy");
+        cleanup(&spill, &dlq);
+    }
+
+    /// S1 as production runs it, with a watcher expected: boot 1 flushes the
+    /// spill file, dies on the dead-letter file, and the watcher confirms the
+    /// spill file later. Boot 2 must still refuse the older copy.
+    #[test]
+    fn test_regression_s1_summary_is_written_when_the_watcher_confirms_the_file() {
+        let (spill, dlq) = temp_pair("s1-watcher");
+        let t0 = jan1_noon_utc();
+        let m0 = u64::try_from(t0).unwrap_or(0);
+        let writer = crate::seal_spill::SealSpillWriter::with_spill_dir_for_test(spill.clone());
+        z6_spill(&writer, &copy_with_ticks(600, 5), t0);
+        z6_spill(&writer, &copy_with_ticks(660, 9), t0);
+        drop(writer);
+        z6_dead_letter(&dlq, &copy_with_ticks(600, 4), t0);
+        z6_dead_letter(&dlq, &copy_with_ticks(720, 1), t0);
+
+        let mut boot1 = S1DyingSink {
+            pending: Vec::new(),
+            committed: Vec::new(),
+            ok_flushes: 1,
+        };
+        let mut replay = MidSessionReplay::default();
+        let first = drain_recovered_seals_once(
+            &mut boot1,
+            &spill,
+            &dlq,
+            64,
+            &expected_probe,
+            &mut replay,
+            t0,
+            m0,
+        );
+        assert_eq!(
+            (first.files_awaiting_confirm, first.files_left_pending),
+            (1, 1)
+        );
+        assert!(
+            !spill.join(SEAL_BOOT_SUMMARY_FILE).exists(),
+            "a bare ack is never recorded as committed"
+        );
+        assert_eq!(
+            archive_now(&mut replay, clean(1), t0 + 60).files_archived,
+            0
+        );
+        assert_eq!(
+            archive_now(&mut replay, clean(2), t0 + 600).files_archived,
+            1
+        );
+
+        let mut boot2 = CopySink::default();
+        let second = drain_recovered_seals(&mut boot2, &spill, &dlq, 64);
+        assert_eq!(
+            second.summary_seeded, 1,
+            "only the bar the dead-letter file holds too"
+        );
+        assert_eq!(second.seals_superseded, 1);
+        assert_eq!(boot2.committed, vec![(720, 1)]);
         cleanup(&spill, &dlq);
     }
 }

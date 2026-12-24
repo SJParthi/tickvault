@@ -2797,11 +2797,20 @@ async fn run_reconcile_cycle(
 
 /// 15:30 IST sweep: cancel every pending paper order (mirrors the
 /// trading_pipeline market-close sweep).
+///
+/// The OMS cancel runs the order budget, the per-second limit and the
+/// circuit breaker before its dry-run arm, and this sweep runs once a day,
+/// so before 2026-12-24 it closed about ten orders and left the rest open
+/// until the 16:00 reset. The first refusal means those shared gates are
+/// closed, so that order and every one after it is closed locally through
+/// the OMS state machine (`close_paper_remainder`: dry-run only, no HTTP,
+/// no gate). Anything still open afterwards is one coded error.
+/// O(open orders), once a day.
 async fn market_close_sweep(oms: &mut OrderManagementSystem, book: &mut BookState) {
-    let pending: Vec<String> = oms
+    let pending: Vec<(String, u8)> = oms
         .active_orders()
         .iter()
-        .map(|o| o.order_id.clone())
+        .map(|o| (o.order_id.clone(), o.exchange_segment.binary_code()))
         .collect();
     if pending.is_empty() {
         return;
@@ -2810,12 +2819,43 @@ async fn market_close_sweep(oms: &mut OrderManagementSystem, book: &mut BookStat
         pending = pending.len(),
         "market close — cancelling pending paper orders"
     );
-    for order_id in &pending {
-        if let Err(err) = oms.cancel_order(order_id).await {
-            warn!(?err, order_id = %order_id, "market close — paper cancel failed");
+    // Paper only: a live order is always sent its own cancel.
+    let paper = oms.is_dry_run();
+    let mut gates_closed = false;
+    let mut closed_locally: usize = 0;
+    let mut left_open: usize = 0;
+    for (order_id, segment_code) in &pending {
+        if !gates_closed {
+            match oms.cancel_order(order_id).await {
+                Ok(()) => continue,
+                Err(err) => {
+                    gates_closed = paper;
+                    warn!(?err, order_id = %order_id, paper, "market close — cancel refused");
+                }
+            }
+        }
+        match live_fill_arm::close_paper_remainder(oms, order_id, *segment_code) {
+            Ok(()) => closed_locally = closed_locally.saturating_add(1),
+            Err(why) => {
+                left_open = left_open.saturating_add(1);
+                warn!(order_id = %order_id, why = %why, "market close — order not closed");
+            }
         }
     }
-    // HP-2: cancels emptied the pending set.
+    info!(
+        pending = pending.len(),
+        closed_locally, left_open, "market close — paper order sweep done"
+    );
+    if left_open > 0 {
+        error!(
+            code = ErrorCode::OmsGapStateMachine.code_str(),
+            source = "market_close_sweep_left_open",
+            left_open,
+            "OMS-GAP-01: orders are still open after the market-close sweep; they stay in \
+             the book until the daily reset"
+        );
+    }
+    // HP-2: every order the sweep closed leaves the pending set.
     book.rebuild_pending_paper(oms);
 }
 
@@ -3129,6 +3169,10 @@ mod tests {
     }
 
     fn make_oms() -> OrderManagementSystem {
+        make_oms_with_rate(10)
+    }
+
+    fn make_oms_with_rate(per_second: u32) -> OrderManagementSystem {
         let api_client = OrderApiClient::new(
             reqwest::Client::new(),
             "https://api.dhan.co/v2".to_owned(),
@@ -3136,7 +3180,7 @@ mod tests {
         );
         OrderManagementSystem::new(
             api_client,
-            OrderRateLimiter::new(10),
+            OrderRateLimiter::new(per_second),
             Box::new(TestTokenProvider),
             "100".to_owned(),
         )
@@ -6332,6 +6376,32 @@ mod tests {
         market_close_sweep(&mut oms, &mut book).await;
         assert!(book.pending_paper.is_empty());
         assert_pending_paper_parity(&book, &oms);
+    }
+
+    /// Regression (2026-12-24): the once-a-day close sweep passed every
+    /// cancel through the 10-a-second order limit, so with 25 paper orders
+    /// open about 15 were refused, never tried again, and stayed fillable
+    /// until the 16:00 reset.
+    #[tokio::test]
+    async fn test_regression_market_close_sweep_closes_more_orders_than_the_rate_limit() {
+        // 25 places and one cancel spend the second's 26 orders; every later
+        // cancel of the sweep is refused.
+        let mut oms = make_oms_with_rate(26);
+        let mut book = BookState::new();
+        for sid in 0..25u64 {
+            let id = place_paper(&mut oms, 1_000 + sid, TransactionType::Buy).await;
+            book.sync_pending_paper_order(&oms, &id, None);
+        }
+        assert_eq!(oms.active_order_count(), 25);
+        market_close_sweep(&mut oms, &mut book).await;
+        assert_eq!(oms.active_order_count(), 0, "every paper order is closed");
+        assert!(book.pending_paper.is_empty());
+        assert!(
+            oms.all_orders()
+                .values()
+                .all(|o| o.traded_qty == 0 && o.is_terminal()),
+            "closed, never filled"
+        );
     }
 
     #[tokio::test]

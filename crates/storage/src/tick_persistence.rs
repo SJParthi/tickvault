@@ -1993,14 +1993,26 @@ pub(crate) fn spill_failed_ilp_to(
         // appender) can leave a fragment with no newline at the end of the
         // file, and this append would join onto it, so the replay sees ONE
         // malformed line and refuses a good row with the torn one. End the
-        // fragment first. Two appenders racing here can both add one, which
-        // leaves an empty line: harmless to ILP, never a joined row.
-        if file_ends_mid_line(&file)? {
-            writer.write_all(b"\n")?;
-            separator_bytes = 1;
+        // fragment first.
+        //
+        // 2026-12-24: ended with `TORN_SPILL_LINE_END`, not a bare newline. A
+        // fragment cut after a whole field (`... ltp=24`) is valid ILP with no
+        // timestamp, so once newline-ended the replay posted it and QuestDB
+        // stamped a made-up row. The check and the write are one step under
+        // `SPILL_APPEND_LOCK`: another appender's half-done write must not
+        // read as a torn fragment, or a marker line is set aside and paged as
+        // a lost row.
+        {
+            let _one_append = SPILL_APPEND_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if file_ends_mid_line(&file)? {
+                writer.write_all(TORN_SPILL_LINE_END)?;
+                separator_bytes = TORN_SPILL_LINE_END.len() as u64;
+            }
+            writer.write_all(payload)?;
+            writer.flush()?;
         }
-        writer.write_all(payload)?;
-        writer.flush()?;
         if let Some(sync) = sync {
             sync(&file)?;
             if !existed {
@@ -2029,6 +2041,24 @@ pub(crate) fn spill_failed_ilp_to(
     Ok(path)
     // O(1) EXEMPT: end
 }
+
+/// One text-spill append at a time (2026-12-24): the drain's inline fallback
+/// and the rescue thread can write the same hourly file. Never held across a
+/// sync, so the drain waits for no more than the other thread's write, which
+/// the kernel already makes it wait for (appends to one file take turns).
+static SPILL_APPEND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Ends a torn fragment left in an ILP spill file so that QuestDB must refuse
+/// it (2026-12-24): wherever the fragment was cut, what follows its last space
+/// is no longer a number, so it is not a timestamp and the line is malformed.
+/// Two words, because a fragment cut right after a `\` (an escaped space in a
+/// name) takes the first space into the name: the second word is then a field
+/// with no `=`, malformed too.
+/// The replay then sets that one line aside, counted and paged like any other
+/// refused line (`tick_spill_replay::REPLAY_LINES_REJECTED_COUNTER`). A row
+/// that lost only its newline looks the same as a cut timestamp, so it is set
+/// aside too.
+pub(crate) const TORN_SPILL_LINE_END: &[u8] = b" torn torn_spill_line\n";
 
 /// `true` when `file` is non-empty and its last byte is not `\n`: a torn
 /// fragment a failed append left behind (audit K1). One `fstat` and one
@@ -2675,7 +2705,7 @@ pub(crate) struct OutOfWindowCounters {
     /// `static SEEN` inside `note`, i.e. ONE counter shared by every call site
     /// in the process: two on the tick writer and three on the depth writer.
     /// Depth carries a MEASURED 24x the tick row volume, and outside
-    /// 09:00-15:39:59 IST every row is a refusal -- so an ordinary pre-open
+    /// 09:00-15:45 IST every row is a refusal -- so an ordinary pre-open
     /// depth burst drives the shared counter past 2^18 within minutes, and the
     /// next power of two is 2^19. A genuinely rare tick refusal arriving after
     /// it -- `ts_out_of_plausible_band`, the CORRUPT-FRAME signal -- then has
@@ -2733,7 +2763,7 @@ impl OutOfWindowCounters {
     ///
     /// Deliberately a log and not an EMF metric. The guard offers three routes;
     /// this takes the log because (a) these counters measure the gate WORKING
-    /// -- outside 09:00-15:39:59 IST every row increments one of them, so an
+    /// -- outside 09:00-15:45 IST every row increments one of them, so an
     /// EMF series would chart normal behaviour, not a defect -- and (b) an EMF
     /// name costs ~0.30 USD/mo against a September forecast of 130.39 with the
     /// automatic STOP_EC2_INSTANCES line at 135.00, i.e. 4.61 of margin, and
@@ -2791,10 +2821,11 @@ impl OutOfWindowCounters {
                 refused_total = total,
                 "a row was REFUSED or flagged by the session-window gate. A \
                  refusal is deliberate, NOT data loss: the operator's rule is \
-                 that every persisted row sits inside 09:00:00-15:39:59.999 \
-                 IST. Throttled to powers of two PER REASON PER WRITER; \
-                 refused_total is this writer's running count for THIS reason, \
-                 not a process-wide total."
+                 that every persisted row sits inside {}. Throttled to \
+                 powers of two PER REASON PER WRITER; refused_total is this \
+                 writer's running count for THIS reason, not a process-wide \
+                 total.",
+                tickvault_common::session_window::PersistWindowText
             );
         }
     }
@@ -2805,7 +2836,7 @@ impl OutOfWindowCounters {
 /// A REFUSAL, not a loss — named so it can never be mistaken for one on a
 /// dashboard. `tv_ticks_dropped_total` means "rows left the fold without
 /// reaching QuestDB and are gone"; this means "rows we deliberately declined to
-/// write because they fall outside 09:00-15:39:59 IST".
+/// write because they fall outside the session window (09:00 to 15:45 IST)".
 pub const TICK_OUT_OF_WINDOW_COUNTER: &str = "tv_ticks_out_of_window_refused_total";
 
 /// Refusal reason for a `ts` outside the plausible epoch band.
@@ -3239,7 +3270,7 @@ impl TickWriter {
                     self.out_of_window.note(verdict.reason());
                 }
                 if verdict.is_refusal() {
-                    // Out of the 09:00-15:40 window: not a `ticks` row (operator,
+                    // Out of the 09:00-15:45 window: not a `ticks` row (operator,
                     // 2026-09-05), but never dropped (operator, 2026-09-29) —
                     // it goes to `feed_aux_packets`, stamped at receipt.
                     self.persist_refused_tick(tick, capture_seq);
@@ -4127,7 +4158,10 @@ impl TickWriter {
                         feed.as_str(),
                         staged,
                         "spill_on_drain_failed",
-                        true,
+                        // Not synced (2026-12-24): an fsync here holds up the
+                        // task that empties the sockets. The replay syncs the
+                        // file when it rotates it.
+                        false,
                     );
                     if dlq_rescued < cas_rows {
                         error!(
@@ -4928,6 +4962,13 @@ impl TickRescueSink {
 /// absorbs ~2 s of stall, which is the class of blip the drain used to eat
 /// synchronously; anything longer SHOULD show up as backpressure, because it
 /// is one.
+///
+/// **⚠ CORRECTED 2026-12-24:** the ~2 s holds only while the timer sets the
+/// pace. The drain also flushes every 1,000 rows (its `FLUSH_ROW_THRESHOLD`),
+/// so on a busy minute the real allowance is a ROW count: about 5,000 rows
+/// (one batch in flight, this many queued) plus the spans of
+/// [`MAX_RETAINED_FLUSH_SPANS`], about 8,000 in all. At 2,300 ticks a second
+/// that is about 3.5 s; at five times that rate, about 0.7 s.
 pub const FLUSH_QUEUE_DEPTH: usize = 4;
 
 /// How much un-handed-off ILP text the PRODUCER may hold before it rescues.
@@ -5028,6 +5069,11 @@ const _: () = assert!(
 /// plus this, and a cap of one would spill on the first hiccup. Two keeps the
 /// widest possible commit to roughly three flush spans rather than the ~128
 /// that the byte ceiling alone would have permitted at a typical row size.
+///
+/// **⚠ CORRECTED 2026-12-24:** this counts refused FLUSHES, not 500 ms. When
+/// the drain's 1,000-row trigger sets the pace a span is 1,000 rows, whatever
+/// time that took. Left as it is on purpose: holding longer widens the
+/// commit, the measured amplifier above, so changing it needs a measurement.
 pub const MAX_RETAINED_FLUSH_SPANS: u32 = 2;
 
 /// One handed-off ILP payload, in flight between the drain and the writer.
@@ -8869,7 +8915,7 @@ mod tests {
         assert_eq!(p1, p2);
         let written = std::fs::read(&p1).expect("readable");
         let mut expected = first.to_vec();
-        expected.extend_from_slice(b"ticks torn\n");
+        expected.extend_from_slice(b"ticks torn torn torn_spill_line\n");
         expected.extend_from_slice(second);
         assert_eq!(written, expected, "the second row stays on its own line");
         // A file that already ends in a newline gets no extra byte.
@@ -9917,3 +9963,7 @@ mod tick_stage_reuse_tests;
 #[cfg(test)]
 #[path = "tick_questdb_down_chaos_tests.rs"]
 mod tick_questdb_down_chaos_tests;
+
+#[cfg(test)]
+#[path = "tick_torn_spill_line_tests.rs"]
+mod tick_torn_spill_line_tests;

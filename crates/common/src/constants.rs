@@ -1047,13 +1047,6 @@ pub const FULL_CHAIN_INDEX_COUNT: usize = 3;
 /// option type → ~103 contracts/stock × 216 stocks ≈ 22,042 contracts.
 pub const STOCK_OPTION_ATM_STRIKES_EACH_SIDE: usize = 25;
 
-/// Capacity ratchet target — Telegram WARN if planner exceeds this on any boot.
-///
-/// Hard cap is `MAX_TOTAL_SUBSCRIPTIONS` (25,000). The 24,500 target leaves 500
-/// slots for capacity drift between F&O CSV updates (new strikes, new F&O stocks).
-/// If breached, operator decides whether to drop a stock or tighten ATM cap.
-pub const MAX_TOTAL_SUBSCRIPTIONS_TARGET: usize = 24_500;
-
 // ---------------------------------------------------------------------------
 // Phase 0 LEAN MVP — locked universe pins (2026-05-13 operator decision)
 // ---------------------------------------------------------------------------
@@ -1251,10 +1244,13 @@ pub const MIN_DAILY_UNIVERSE_SIZE: usize = 100;
 /// `plan_pool` is still never reached with an oversize set.
 pub const MAX_DAILY_UNIVERSE_SIZE: usize = 25_000;
 
-/// CSV download body size cap (per rule file §18 hardening contract).
-/// Sub-PR #3 will enforce via `reqwest` bounded read. Expected real-world
-/// CSV is 5-15 MB; 50 MB cap absorbs growth without admitting gigabyte
-/// streams as a DoS surface.
+/// CSV download body size cap (per rule file §18 hardening contract), enforced
+/// while the body is read. It bounds a runaway stream.
+///
+/// The original "expected 5-15 MB" is out of date: this repository's own notes
+/// put the detailed master near 40 MB in 2026. Every download now logs its size
+/// (`body_bytes`) and warns from 80% of this cap, because a file over the cap is
+/// refused whole on every attempt. Raising the cap is an owner decision (§18).
 pub const MAX_CSV_BODY_BYTES: usize = 50 * 1024 * 1024;
 
 /// Dhan Detailed instrument-master CSV URL (public static file).
@@ -1596,6 +1592,11 @@ pub const MUHURAT_PERSIST_START_SECS_OF_DAY_IST: u32 = 64_800;
 /// 19:15) so a slightly-late tick is still captured.
 pub const MUHURAT_PERSIST_END_SECS_OF_DAY_IST: u32 = 70_200;
 
+/// IST second of day at which the daily timeframe check runs (15:45:00, the
+/// session close). Shared by the check's scheduler and by its Telegram cards,
+/// so a card can never name a time the check did not run at.
+pub const TF_VERIFY_TRIGGER_SECS_OF_DAY_IST: u32 = TICK_PERSIST_END_SECS_OF_DAY_IST;
+
 /// Operator-locked 2026-05-25: post-market historical fetch + cross-verify
 /// window START. Begins at 15:45:00 IST (= `TICK_PERSIST_END_SECS_OF_DAY_IST`).
 /// Operations gated by this constant: 90-day historical fetch, current-day
@@ -1883,7 +1884,10 @@ pub const SPOT_1M_REST_INDICES: [(SecurityId, &str); 4] = [
 // sec — tunable DOWN to 2 — spread overflow into the next second(s), route
 // the option-chain API through the SAME limiter, with incremental/
 // decremental self-tuning: "if it accepts max 3 or 2, stick to that and
-// split it up"). Consumed by `crates/app/src/dhan_data_api_limiter.rs`.
+// split it up"). NOT IN EFFECT (2026-12-24): the limiter that consumed these was
+// deleted with the per-minute pulls, so they only range-check the config key.
+// The one remaining Data-API caller, the daily cross-check, paces itself with
+// `XVERIFY_REST_MIN_GAP_MS`.
 // Dhan-ONLY — the Groww legs have their own vendor budgets.
 // ---------------------------------------------------------------------------
 
@@ -2356,17 +2360,6 @@ const _: () = assert!(
 /// NSE / BSE per industry convention.
 pub const SELF_TRADE_COOLDOWN_SECS: u64 = 60;
 
-/// Broadcast channel capacity for cold-path tick consumers (trading pipeline,
-/// tick persistence, candle aggregation). Must be large enough to absorb bursts
-/// during high-volatility events without lagging cold-path consumers.
-///
-/// CRITICAL: Overflow here = permanent tick loss (tokio broadcast evicts oldest).
-/// Sized for 25K instruments:
-/// - 262,144 ticks × ~112 bytes = ~28MB RAM
-/// - At 10K ticks/sec = 26 seconds headroom before eviction
-/// - At 25K ticks/sec = 10 seconds headroom
-pub const TICK_BROADCAST_CAPACITY: usize = 262_144;
-
 /// Broadcast channel capacity for order update consumers (OMS, risk engine).
 /// 4,096 order updates × ~512 bytes each = ~2 MiB. Order events are limited
 /// to 10 a second, so the receiver must stall for about 7 minutes before it
@@ -2497,14 +2490,16 @@ pub const PERIODIC_HEALTH_CHECK_INTERVAL_SECS: u64 = 300;
 /// Spill files older than this are auto-deleted during the periodic health check.
 pub const SPILL_FILE_MAX_AGE_SECS: u64 = 7 * 24 * 3600;
 
-/// Retention for confirmed-replay WAL segments in `<wal_dir>/archive/`
+/// Retention for archived WAL segments in `<wal_dir>/archive/`
 /// (7 days in seconds, matching [`SPILL_FILE_MAX_AGE_SECS`]) — 2026-07-13
 /// disk-retention hardening; widened 2 → 7 days in review round 1 (F3).
 ///
-/// Archived segments are POST-confirmed-replay copies: their frames were
-/// re-injected into the live pipeline AND durably persisted before
-/// `confirm_replayed` moved them out of `replaying/`. No reader depends on
-/// aged archive segments (the last — the same-day 15:40 IST
+/// CORRECTED 2026-12-24: a segment here was not necessarily re-read. Most are
+/// archived at boot because the applied watermark covers them, and a segment
+/// given up on as unreadable lands here too; the verified S3 copy the prune
+/// requires (`require_upload_before_prune`) is what makes a delete safe.
+///
+/// No reader depends on aged archive segments (the last — the same-day 15:40 IST
 /// tick-conservation audit's current-day-only scan — retired 2026-07-18
 /// with the audit, the dead-WS sweep follow-up) — so even 2 days
 /// was audit-safe. 7 days is chosen instead (F3) because the archive is
@@ -2691,17 +2686,6 @@ pub const DHAN_REST_STACK_TOKEN_SWEEP_INTERVAL_SECS: u64 = 900;
 // Removed per P1.3 — WS readers use non-blocking try_send() + WAL spill,
 // no backpressure timeout needed. Activity watchdog handles dead sockets.
 
-/// SPSC frame channel capacity (WebSocket reader → tick processor).
-/// All 5 WS connections multiplex frames into this single channel.
-///
-/// Sized for 25K instruments:
-/// - 131,072 slots × ~1.5KB avg frame = ~187MB RAM
-/// - At 10K ticks/sec = 13 seconds backpressure-free headroom
-/// - At 25K ticks/sec = 5.2 seconds headroom
-/// - On overflow: backpressure (blocks WS read, WS survives 40s ping timeout)
-/// - ZERO frame loss guarantee — backpressure, never drop.
-pub const FRAME_CHANNEL_CAPACITY: usize = 131_072;
-
 // 2026-07-17 (evidence-audit Fix PR C — WS-REINJECT-01 retirement): the
 // WAL_REINJECT_CHUNK_SIZE / WAL_REINJECT_SEND_TIMEOUT_SECS /
 // WAL_REINJECT_PROGRESS_LOG_CHUNKS constants were DELETED with their sole
@@ -2777,12 +2761,9 @@ pub const IV_MAX_BOUND: f64 = 5.0;
 // Token Cache — Fast Restart
 // ---------------------------------------------------------------------------
 
-/// File path for the cached JWT token (inside Docker container).
+/// File path for the cached JWT token.
 ///
-/// `/tmp` is ephemeral on container restart but survives process crashes
-/// within the same container — exactly the right lifetime for crash recovery.
-/// Security: file permissions 0600, container isolation, 24h TTL token.
-/// Token cache file path. Uses `data/cache/` (persistent filesystem) instead of `/tmp`
+/// Security: file permissions 0600, 24h TTL token. Uses `data/cache/` (persistent filesystem) instead of `/tmp`
 /// which may be tmpfs on Linux (wiped on reboot). The `data/` directory is the app's
 /// persistent data root, also used by rkyv instrument cache and log files.
 pub const TOKEN_CACHE_FILE_PATH: &str = "data/cache/tv-token-cache";
@@ -3971,12 +3952,8 @@ mod tests {
         assert_eq!(STOCK_OPTION_ATM_STRIKES_EACH_SIDE, 25);
     }
 
-    /// 2026-04-25 ratchet: capacity warn threshold is below the hard cap and
-    /// above the verified live total of 24,324.
     #[test]
-    fn test_max_total_subscriptions_target_below_hard_limit() {
-        assert!(MAX_TOTAL_SUBSCRIPTIONS_TARGET < MAX_TOTAL_SUBSCRIPTIONS);
-        assert!(MAX_TOTAL_SUBSCRIPTIONS_TARGET >= 24_324);
+    fn test_max_total_subscriptions_is_the_five_socket_capacity() {
         assert_eq!(MAX_TOTAL_SUBSCRIPTIONS, 25_000);
     }
 

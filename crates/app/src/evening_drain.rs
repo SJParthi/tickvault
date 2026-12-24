@@ -3,9 +3,10 @@
 //!
 //! A WAL segment the replay still has to read (one the held unapplied ranges
 //! pin: frames from an earlier process that never reached the database, or
-//! this session's frames acked while QuestDB was untrusted) is replayed only
-//! by a boot's catch-up drain, which runs before the sockets dial. So after
-//! the close, once the day's own work is done (and the day's 1-minute
+//! this session's frames acked while QuestDB was untrusted; since 2026-12-24
+//! also this session's own shed or refused frames, which are bucket marks
+//! until the next boot folds them into ranges) is replayed only by a boot's
+//! catch-up drain, which runs before the sockets dial. So after the close, once the day's own work is done (and the day's 1-minute
 //! cross-verification has run, or 16:25 IST has passed; 17:25 until 2026-10-22), the drain-hold
 //! supervisor asks this process for a planned restart. systemd's
 //! `Restart=always` starts it again three seconds later and its catch-up

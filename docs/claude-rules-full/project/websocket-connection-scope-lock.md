@@ -6847,6 +6847,13 @@ time rather than assumed as a group:
 | `underlying_gain_pct` | test-only since PR #1926 |
 | `underlying_segment` | **unreachable, and referenced by nothing** |
 
+**⚠ CORRECTED 2026-12-24 (audit):** the `underlying_gainer_verdict` row is no
+longer true. Since `top_volume` was removed (2026-10-22, plan item 62) the
+gainer filter has no production caller, so nothing reads the previous-close
+store it probed. The store is still filled per spot tick, and still counts a
+packet whose previous close disagrees
+(`tv_prev_close_store_tick_disagreement_total`).
+
 So only the last one is deleted. Widening this into a purge of the whole
 `gain_pct` family would orphan the cross-references in `prev_close_store.rs`,
 `depth20_name_board.rs` and `dhan_feed_stack.rs` that cite
@@ -8540,6 +8547,10 @@ No deliberate redial remains for a subscription change (ratchet
 
 #### ⚠ Honest envelope
 
+- **⚠ CORRECTED 2026-12-24:** the next sentence was true when written. There is
+  now one production sender, the reconcile executor
+  (`subscribe_reconcile.rs`), off by default
+  (`[dhan_universe] subscribe_reconcile_auto_resubscribe = false`).
 - **`Resubscribe` has no production sender today.** No running policy removes
   main-feed or depth-20 instruments mid-session ("nothing is ever dropped
   without the owner's say"); every live change is an add (`Extend`) or a
@@ -9535,6 +9546,16 @@ REJECT:
   this quote (each is a separate dated quote in
   `daily-universe-scope-expansion-2026-05-27.md`).
 
+**Note 2026-12-24 (a fact about the code, no rule change):** "comes back
+unchanged when the switch is set true" stopped being true for depth-200 the
+next day. The volume ranking that chose its five contracts was removed with
+`top_volume` (2026-10-22, the evening section below), and nothing publishes a
+ranking since. With the switch on, the depth-200 sockets would hold the
+contracts of the boot dial all session and never swap, and the steering loop
+would log `no_ranking_by_0920` once. Depth-20 (a static day set) is not
+affected. Turning depth on therefore also needs a new depth-200 ranking,
+authorized by its own fresh dated quote and built first.
+
 ### 2026-10-21 (EVENING) — CANDLES_3S, CANDLES_5S AND TOP_VOLUME ARE REMOVED (supersedes the 2026-09-18 FOURTH, 2026-09-19 and 2026-09-22 sections where they name 3 s, 5 s or `top_volume`)
 
 Owner, 2026-10-21 evening: "dude meanhwiel remvoe candles 3s and 5s and alogn
@@ -9684,7 +9705,7 @@ This supersedes the 2026-11-20 rows on: the armed record, deciding in replay, th
 - **Session capture & lockstep schedule (Wave-19A):**
   - `TICK_PERSIST_END_SECS_OF_DAY_IST`, `MARKET_CLOSE_IST_NANOS`, `POST_MARKET_FETCH_WINDOW_START_SECS_OF_DAY_IST`, `config/base.toml` `market_close_time`, `tf_index`, `spot_bar_store`, `dhan_live_crossverify` (`SESSION_MINUTES = 390`), `tf_consistency_boot`, `feed_scoreboard_boot`, `operator_control` `MKT_CLOSE_SECS`, and the EventBridge market-hours liveness close cron move in lockstep from `15:40` to **`15:45 IST`** (`56_700`).
   - `CAS_WINDOW_OPEN_SECS_OF_DAY_IST` moves `15:15` → **`15:30 IST`** (`55_800`, restoring fast-path confirmed silence detection through `15:30`), `CAS_WINDOW_CLOSE_SECS_OF_DAY_IST` moves `15:35` → **`15:40 IST`** (`56_400`), and `ORPHAN_POSITION_WATCHDOG_TIME_SECS_OF_DAY_IST` moves `15:35` → **`15:40 IST`** (`56_400`, keeping the 300 s headroom before `15:45`).
-  - Because `CLOSE_SEAL_DELAY_SECS` (`245 s`) seals final `15:45` buckets at `15:49:05 IST`, deploy-freeze and destructive-action lock windows widen to **`09:00–15:52 IST`**, `deploy-aws-after-close` shifts `15:46` → **`15:53 IST`**, `terraform-apply` shifts `15:50` → **`15:56 IST`**, `deploy_watchdog_postmarket` shifts `15:51` → **`15:58 IST`**, `postmerge-catchup` shifts `15:45–16:05` → **`15:52–16:12 IST`**, and on-box post-close jobs (scoreboard, daily export, deferred depth pass, TF consistency target) shift `15:45` → **`15:50 IST`**. EC2 nightly stop stays **`16:30 IST`**.
+  - Because `CLOSE_SEAL_DELAY_SECS` (`245 s`) seals final `15:45` buckets at `15:49:05 IST`, deploy-freeze and destructive-action lock windows widen to **`09:00–15:52 IST`**, `deploy-aws-after-close` shifts `15:46` → **`15:53 IST`**, `terraform-apply` shifts `15:50` → **`15:56 IST`** (⚠ CORRECTED 2026-12-24: the real cron is **15:52 IST**, `22 10 * * 1-5`, since 2026-12-15, so it runs ahead of the 15:53 app deploy), `deploy_watchdog_postmarket` shifts `15:51` → **`15:58 IST`**, `postmerge-catchup` shifts `15:45–16:05` → **`15:52–16:12 IST`**, and on-box post-close jobs (scoreboard, daily export, deferred depth pass, TF consistency target) shift `15:45` → **`15:50 IST`**. EC2 nightly stop stays **`16:30 IST`**.
   - Continuous order-entry cutoff (`15:29:00`), `dry_run = true`, and `RISK-GAP-03` `15:30` cap remain unchanged; `order_runtime` `close_sweep_due` is pinned to `15:30:00` continuous close, `live_fill` gates post-`15:30` `NSE_EQ` 1 s bars while preserving `NSE_FNO` 15:29 held fills, and `PrevCloseStore` tick-side latches freeze at `15:30:00`.
 - **DhanHQ v2.6 CAS Live Feed on existing MainFeed Socket 0 (Wave-19B):**
   - **Zero extra WebSocket connections:** connection budget remains strictly `≤ 5` MainFeed sockets on primary account (`≤ 16` primary / `≤ 26` total ceiling unchanged; depth-20/depth-200 stay OFF).

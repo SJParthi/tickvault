@@ -1364,7 +1364,9 @@ impl AggregatorCell {
         // accepted one, `multi_tf_aggregator`, search `is_stale_packet`). A
         // stale packet may widen high/low, and take the open when it traded
         // earlier, but never moves the close, the close time, OI or the
-        // pending buy/sell totals (audit L3, 2026-10-26).
+        // pending buy/sell totals (audit L3, 2026-10-26). A bucket it OPENS
+        // obeys the same rule (2026-12-24, `open_bucket`,
+        // `settle_stale_only_close`).
         stale_packet: bool,
     ) -> ConsumeOutcome {
         let ord = tf.as_ordinal();
@@ -1524,6 +1526,14 @@ impl AggregatorCell {
             // what left a gap whenever this frame had refused a tick: the
             // baseline had advanced past the refusal and the sealed bar had
             // not.
+            //
+            // Read before the chain flag is consumed: a counter restart is
+            // flagged stale too, but its packet is the newest one. Not for the
+            // bar holding 09:15: its baseline is YESTERDAY's close, never a
+            // close this bar may carry (`settle_stale_only_close`).
+            let opened_by_stale = stale_packet
+                && !self.chain_broken[ord]
+                && !is_days_first_session_bucket(tf, bucket_start);
             let chained_start =
                 self.next_bucket_start_cumulative(ord, bucket_start_cumulative, cumulative_volume);
             self.slots[ord] = open_bucket(
@@ -1540,6 +1550,7 @@ impl AggregatorCell {
                         bucket_start,
                         prices.day_close,
                     ),
+                    opened_by_stale,
                 },
                 cumulative_volume,
                 signed_tick_volume,
@@ -1560,7 +1571,7 @@ impl AggregatorCell {
             // was about to erase — `volume 200, net_signed -800` in
             // `hostile_a_carried_sign_across_a_restart_inverts_the_published_net`.
             // The detection is now hoisted above the loop
-            // (`multi_tf_aggregator`, search `let restarted =`), so by the time
+            // (`multi_tf_aggregator`, search `let mut restarted =`), so by the time
             // this line runs the carry from an erased counter is already gone.
             let carry = self.take_carry(ord);
             carry.settle_into(&mut self.slots[ord]);
@@ -1716,8 +1727,15 @@ impl AggregatorCell {
             //
             // The day gate still applies — a bucket crossing can itself be a
             // day boundary when `force_seal_all` did not run overnight.
+            //
+            // A bar that saw only stale packets takes its close first, so the
+            // new bar's baseline is the close that gets published.
+            settle_stale_only_close(&mut self.slots[ord]);
             let prev_close_for_new_bucket =
                 bucket_sign_baseline(&self.slots[ord], tf, bucket_start, prices.day_close);
+            // As at the empty-slot open: read before the flag is consumed.
+            let opened_by_stale =
+                stale_packet && !self.chain_broken[ord] && bucket_start != first_session_start;
             // SETTLE FIRST, then chain — order is the whole correctness of
             // this site, and `mem::replace` makes it easy to get wrong: it
             // evaluates its second argument (the new bucket) BEFORE swapping,
@@ -1763,6 +1781,7 @@ impl AggregatorCell {
                         // empty-slot open also decides once a bar has sealed.
                         first_bucket_of_day: false,
                         prev_close: prev_close_for_new_bucket,
+                        opened_by_stale,
                     },
                     cumulative_volume,
                     signed_tick_volume,
@@ -1937,6 +1956,7 @@ impl AggregatorCell {
             return Some(amended);
         }
         carry.settle_into(&mut self.slots[ord]);
+        settle_stale_only_close(&mut self.slots[ord]);
         let mut sealed = std::mem::replace(&mut self.slots[ord], LiveCandleState::empty());
         // SEAL SITE 2 of 6 (see `stamp_seal_percentages`).
         sealed.stamp_seal_percentages();
@@ -1986,6 +2006,7 @@ impl AggregatorCell {
         // which lost 200 of 500 units.
         let carry = self.take_carry(ord);
         carry.settle_into(&mut self.slots[ord]);
+        settle_stale_only_close(&mut self.slots[ord]);
         let mut sealed = std::mem::replace(&mut self.slots[ord], LiveCandleState::empty());
         // SEAL SITE 3 of 6 (see `stamp_seal_percentages`). Stamped before
         // `last_sealed` so a subsequent late refold amends a stamped bar.
@@ -2050,6 +2071,10 @@ fn widen_range_to_include(state: &mut LiveCandleState, price: f64) {
 /// The function is still exact because it aligns 09:15 with
 /// [`TfIndex::bucket_start`] rather than comparing against 09:15 itself. The
 /// roll path in `consume_tick` applies the same rule (plan ITEM 47, round 9).
+///
+/// **Honest limit (2026-12-24):** the open is the fixed 09:15. On a Muhurat day
+/// no bucket matches, so no bar takes the official open, yesterday's close as
+/// its sign baseline, or the volume of a first trade that included an auction.
 ///
 /// # Complexity
 /// O(1) — one remainder, one bucket alignment, one compare.
@@ -2202,6 +2227,7 @@ fn open_bucket(
         use_day_open,
         first_bucket_of_day,
         prev_close: bucket_open_prev_close,
+        opened_by_stale,
     } = ctx;
     // `bucket_start_cumulative` arrives ALREADY CHAINED to the right endpoint
     // of this frame's previous bar (`next_bucket_start_cumulative`, or the
@@ -2306,10 +2332,46 @@ fn open_bucket(
     if first_bucket_of_day {
         adopt_exchange_day_extremes(&mut state, &prices);
     }
+    if opened_by_stale {
+        // The rule every other path already applies to a stale packet (audit
+        // L3, extended here 2026-12-24): its price is a real print, so it
+        // stays in the range and keeps the open its trade second earns, but
+        // it owns neither the close nor any OI or book reading. With no close
+        // time the first accepted packet of this bucket takes the close.
+        // Until then the 1m bar a stale packet opened published the price the
+        // open 15m bar had refused (page of 2026-12-21, security 20551).
+        state.close_ts_ist_secs = 0;
+        state.oi = 0;
+        state.total_buy_qty = 0;
+        state.total_sell_qty = 0;
+    }
     state
 }
 
-/// The three per-bucket decisions the caller has already made, bundled so
+/// Gives a bar that saw ONLY stale packets the close the instrument really
+/// had: the close of this timeframe's previous bar today, widened into the
+/// range. Called where a bar is about to be sealed.
+///
+/// A folded bar with no close time is exactly that bar (`open_bucket`); an
+/// accepted packet sets the time, and then this does nothing. With no previous
+/// bar today there is nothing to carry and the stale price stays.
+///
+/// **Honest limit:** the carried close joins this bar's range, so a longer
+/// timeframe that starts with such a bar and then trades can show a range
+/// that excludes it.
+///
+/// # Complexity
+/// O(1) — three compares, once per seal. No allocation.
+#[inline]
+fn settle_stale_only_close(state: &mut LiveCandleState) {
+    let carried = state.bucket_open_prev_close;
+    if state.close_ts_ist_secs == 0 && state.tick_count > 0 && carried > 0.0 {
+        state.close = carried;
+        widen_range_to_include(state, carried);
+    }
+}
+
+/// The per-bucket decisions the caller has already made, bundled so
 /// they cannot be passed in the wrong order.
 ///
 /// `use_day_open` and `first_bucket_of_day` are adjacent booleans with
@@ -2329,6 +2391,10 @@ struct BucketOpenContext {
     /// Close of the previous sealed bar of this timeframe; `0.0` means "no
     /// baseline" and makes [`LiveCandleState::net_volume`] report `None`.
     prev_close: f64,
+    /// The packet opening this bucket is STALE (its day cumulative is below
+    /// one already accepted), is not a counter restart, and the bucket is not
+    /// the one holding 09:15: see `open_bucket`.
+    opened_by_stale: bool,
 }
 
 /// The baseline a NEW bar's sign (and its bar-on-bar percentage) is measured

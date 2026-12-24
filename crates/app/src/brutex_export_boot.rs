@@ -2,7 +2,7 @@
 //!
 //! Polls once a minute on its own tokio task, spawned from the daily archive
 //! loop's arm (same QuestDB and retention config, same `archive_enabled`
-//! gate). It never exports between 08:30 and 15:45 IST on a trading day, nor
+//! gate). It never exports between 08:30 and 15:50 IST on a trading day, nor
 //! on a Muhurat date before its session end plus 6 minutes, and it re-checks
 //! that window before every day, table and partition, so a run that starts
 //! before 08:30 stops there (nothing sealed, nothing failed) instead of
@@ -30,14 +30,14 @@
 //! SOFT gates (an export table's or the archive audit's WAL not applied, a
 //! spill file pending, and for a catch-up day a name repair still to reach
 //! it) are waited for until [`EXPORT_SOFT_WAIT_SECS`] after
-//! the window opens (18:00 on a normal day); then it runs and the manifest
+//! the window opens (18:05 on a normal day); then it runs and the manifest
 //! names what was pending. NOTE reasons ([`NOTE_REASON_PREFIXES`]: frames
 //! still waiting that no replay will reach tonight, skipped depth the pass
 //! cannot write, a name repair that ended with failures) never delay, but go
 //! into the manifest, so `complete` is false whenever rows of the day may
 //! still be missing. A failed attempt waits [`RETRY_BACKOFF_SECS`] (doubling)
 //! before the next; a stop for disk waits [`DISK_STOP_RETRY_SECS`]. From
-//! [`EXPORT_GIVE_UP_AFTER_SECS`] after the window opened (20:45 on a normal
+//! [`EXPORT_GIVE_UP_AFTER_SECS`] after the window opened (20:50 on a normal
 //! day) the session day is handled like a catch-up day (no drain hold), with
 //! its hard gates still read. A past day runs once nothing delays it, and
 //! anyway (its pending reasons in the manifest) once it is
@@ -101,10 +101,10 @@ pub use tickvault_storage::partition_archive::daily_export::{
 };
 use tickvault_trading::candles::TfIndex;
 
-/// How long after the window opens the SOFT gates are waited for (18:00).
+/// How long after the window opens the SOFT gates are waited for (18:05).
 pub const EXPORT_SOFT_WAIT_SECS: u32 = 2 * 3600 + 15 * 60;
 /// How long after the window opens the session day stops being treated as
-/// the session day (20:45): it becomes a catch-up day, without a hold.
+/// the session day (20:50): it becomes a catch-up day, without a hold.
 pub const EXPORT_GIVE_UP_AFTER_SECS: u32 = 5 * 3600;
 /// Attempts per day per process.
 pub const MAX_ATTEMPTS_PER_DAY: u32 = 3;
@@ -166,6 +166,9 @@ pub const LEFT_WINDOW_LOOKBACK_DAYS: i64 = 7;
 
 /// Wait after an attempt stopped for disk before the next (not counted).
 pub const DISK_STOP_RETRY_SECS: i64 = 15 * 60;
+/// Wait after a run stopped because a table's WAL could not be shown applied
+/// (2026-12-24 audit).
+pub const WAL_STOP_RETRY_SECS: i64 = 5 * 60;
 
 /// The first day the export exists (owner Quote 60): no earlier day is ever
 /// reported as having left the window.
@@ -213,7 +216,7 @@ pub fn session_day_of(date: NaiveDate, secs: u32) -> (NaiveDate, u32) {
 
 /// The latest natural candle bucket end of a day with `info`: over every
 /// timeframe, the end of the bucket holding the session's last second (the
-/// 15:40 ingest end on a trading day, the Muhurat session end on a Muhurat
+/// 15:45 ingest end on a trading day, the Muhurat session end on a Muhurat
 /// date). 16:15:00 on a normal day (the hourly 15:15 bar). `None` on a day
 /// with no session. Pure, O(timeframes).
 #[must_use]
@@ -507,6 +510,9 @@ pub enum RunEnd {
     StoppedWindow,
     /// Stopped for disk: not an attempt; wait [`DISK_STOP_RETRY_SECS`].
     StoppedDisk,
+    /// Stopped for a table's WAL while the soft wait still runs: not an
+    /// attempt; wait [`WAL_STOP_RETRY_SECS`].
+    StoppedWal,
     /// Failed: an attempt; wait the backoff.
     Failed,
 }
@@ -520,6 +526,10 @@ pub fn apply_run_end(state: &mut DayState, end: RunEnd, now_unix: i64) {
         RunEnd::StoppedDisk => {
             state.attempts = state.attempts.saturating_sub(1);
             state.retry_at_unix = now_unix.saturating_add(DISK_STOP_RETRY_SECS);
+        }
+        RunEnd::StoppedWal => {
+            state.attempts = state.attempts.saturating_sub(1);
+            state.retry_at_unix = now_unix.saturating_add(WAL_STOP_RETRY_SECS);
         }
         RunEnd::Failed => {
             state.retry_at_unix = now_unix.saturating_add(retry_backoff_secs(state.attempts));
@@ -553,8 +563,26 @@ pub fn session_day_step(
     }
 }
 
+/// Whether a run starting now would still wait for a table's WAL instead of
+/// naming it in the manifest (owner Quote 60: the session day waits
+/// [`EXPORT_SOFT_WAIT_SECS`] after its window opened, then runs and names it).
+/// The session day past its horizon and a past day run on readiness alone
+/// unless `forced`, so they wait too. The session day's wait runs out and a
+/// past day is forced after [`PAST_DAY_FORCE_AFTER_DAYS`], so a table that
+/// never catches up cannot hold a day back for good (2026-12-24 audit: one
+/// failed or slow WAL check inside a run sealed the day INCOMPLETE for good,
+/// hours before the wait ended). Pure, O(1).
+#[must_use]
+pub fn wal_wait_open(is_session_day: bool, secs: u32, open: u32, forced: bool) -> bool {
+    if is_session_day {
+        secs < open.saturating_add(EXPORT_SOFT_WAIT_SECS)
+    } else {
+        !forced
+    }
+}
+
 /// Whether the session day is still handled AS the session day at `secs`:
-/// until [`EXPORT_GIVE_UP_AFTER_SECS`] after its window opened (20:45 on a
+/// until [`EXPORT_GIVE_UP_AFTER_SECS`] after its window opened (20:50 on a
 /// normal day). Past that it is handled like a catch-up day: no drain hold
 /// and no give-up for time (a process that boots after midnight never gives
 /// up a day it never tried). Pure, O(1).
@@ -598,7 +626,7 @@ pub fn past_day_step(
 /// export, except a day at its `last_chance` ([`last_window_chance`]),
 /// which would otherwise leave the window with no DONE (2026-11-15 audit,
 /// exportflow-1: every forced past day ran inside the poll in which the
-/// session day waited, and the session day could pass its 20:45 horizon
+/// session day waited, and the session day could pass its 20:50 horizon
 /// behind them). Pure, O(1).
 #[must_use]
 pub fn yield_to_session_day(
@@ -1161,6 +1189,7 @@ async fn run_export_loop(
                         floor_for_total: &floor,
                         open_from: arrival_open_from(day, now_date, now_secs),
                         last_chance: forced,
+                        wal_wait_open: wal_wait_open(is_session_day, ssecs, open, forced),
                     };
                     let outcome = ex.export_day(day, reasons, opts).await;
                     drop(running);
@@ -1201,12 +1230,25 @@ async fn run_export_loop(
                             // Too little disk: not an attempt; wait.
                             apply_run_end(state, RunEnd::StoppedDisk, now_unix);
                         }
+                        Ok(ExportOutcome::Stopped(StopReason::WalBehind)) => {
+                            // A table's WAL is not shown applied and the soft
+                            // wait still runs: not an attempt; wait.
+                            apply_run_end(state, RunEnd::StoppedWal, now_unix);
+                        }
                         Ok(ExportOutcome::Stopped(StopReason::Held)) => {
                             // Held between the check above and the run (Quote 63):
                             // not an attempt; the next poll skips the day.
                             apply_run_end(state, RunEnd::StoppedWindow, now_unix);
                         }
                         Err(err) => {
+                            // Every failed run, whichever step failed, counted
+                            // once here (2026-12-24 audit: a failed listing,
+                            // audit query, manifest or DONE write was not).
+                            metrics::counter!(
+                                "tv_brutex_export_runs_total",
+                                "outcome" => "failed"
+                            )
+                            .increment(1);
                             apply_run_end(state, RunEnd::Failed, now_unix);
                             warn!(
                                 code = ErrorCode::StorageGap04S3ArchiveFailed.code_str(),
@@ -1275,7 +1317,7 @@ mod tests {
     /// Regression (2026-11-14 review, HIGH x2 + MEDIUM): the session day
     /// never runs past a hard gate (it would seal a day whose candles or
     /// names still change and make the archive write a second copy); soft
-    /// gates are waited for until 18:00; give-up is 20:45.
+    /// gates are waited for until 18:05; give-up is 20:50.
     #[test]
     fn test_session_day_step_hard_gates_never_run_anyway() {
         let open = EXPORT_OPEN_SECS_IST;
@@ -2030,11 +2072,39 @@ mod tests {
             (1, 100 + DISK_STOP_RETRY_SECS)
         );
         let mut st = ran;
+        apply_run_end(&mut st, RunEnd::StoppedWal, 100);
+        assert_eq!(
+            (st.attempts, st.retry_at_unix),
+            (1, 100 + WAL_STOP_RETRY_SECS)
+        );
+        let mut st = ran;
         apply_run_end(&mut st, RunEnd::Failed, 100);
         assert_eq!(
             (st.attempts, st.retry_at_unix),
             (2, 100 + retry_backoff_secs(2))
         );
+    }
+
+    /// Regression (2026-12-24 audit, id 82): a run waits for a table's WAL
+    /// exactly while the scheduler itself would still wait, never longer.
+    #[test]
+    fn test_wal_wait_open_ends_with_the_soft_wait_or_the_force() {
+        let open = EXPORT_OPEN_SECS_IST;
+        let end = open + EXPORT_SOFT_WAIT_SECS;
+        assert!(wal_wait_open(true, open, open, false));
+        assert!(wal_wait_open(true, end - 1, open, false));
+        assert!(!wal_wait_open(true, end, open, false));
+        // The scheduler runs an unready session day from the same second on.
+        let behind = reasons(&["wal_not_applied:ticks"]);
+        let st = DayState::default();
+        assert_eq!(
+            session_day_step(end - 1, open, st, 0, &behind),
+            DayStep::Wait
+        );
+        assert_eq!(session_day_step(end, open, st, 0, &behind), DayStep::Run);
+        // A past day (or the session day past its horizon) until forced.
+        assert!(wal_wait_open(false, end, open, false));
+        assert!(!wal_wait_open(false, end, open, true));
     }
 
     /// Regression (2026-11-14 review, MEDIUM): the archive leg opens after
@@ -2084,6 +2154,9 @@ mod tests {
             "export_floor_bytes(total, high_water)",
             "open_from: arrival_open_from(day, now_date, now_secs)",
             "last_chance: forced",
+            "wal_wait_open: wal_wait_open(is_session_day, ssecs, open, forced)",
+            "StopReason::WalBehind",
+            "\"outcome\" => \"failed\"",
             "RunEnd::StoppedDisk",
             "RunEnd::Failed",
             "report_days_left_window(",

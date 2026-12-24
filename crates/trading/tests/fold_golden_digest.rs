@@ -468,6 +468,15 @@ fn class_digest(class: Class) -> u64 {
 ///   ReplayHandover=0x9158e8331c52980a, DayClose=0xbf71563381d74970,
 ///   NearWrap=0x9e92e6b4238059c8, Disorder=0x06831715f4b8140b,
 ///   Hostile=0x7f142006e2ee52b1, Withhold=0x7b8ae345922c6f78.
+/// - 2026-12-24 (audit 39/229): a bar OPENED by a stale packet no longer takes
+///   its close, OI or book totals from it (`aggregator_cell::open_bucket`,
+///   `settle_stale_only_close`). An offline model of this generator met that
+///   shape 37 times in `DayClose`, 9 in `Disorder` and once in `Hostile`, and
+///   never in the other five, whose digests must NOT move. `Hostile` also sends
+///   a trade time of 1 with no price, which now proves "not traded yet" (audit
+///   249). Digests before it:
+///   DayClose=0x0a81d788aa64d53d, Disorder=0xa8c0fcfb4e2a893a,
+///   Hostile=0xb86b63017aea97ec.
 const EXPECTED: [(Class, u64); 8] = [
     (Class::Live, 0xb3e4_a516_6f89_69b1),
     (Class::MidSessionBoot, 0x0c7b_f79e_61b5_df1c),

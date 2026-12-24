@@ -106,8 +106,8 @@ WorkingDirectory=/opt/tickvault
 # docker call inside is time-bounded, because TimeoutStartSec=infinity below
 # means systemd never kills a hung ExecStartPre.
 # Leading `-` = a transient hiccup (or a missing copy on a new instance before
-# its first deploy) does NOT hard-fail the unit; the app's own 60s
-# `wait_for_questdb_ready` is the real gate.
+# its first deploy) does NOT hard-fail the unit. (Corrected 2026-12-24: the app
+# has no QuestDB gate at boot; it captures to the frame log until QuestDB answers.)
 # NOTE: still does NOT fix QuestDB CRASHING on start (disk-full / volume
 # corruption) — see docs/runbooks/aws-docker-daemon-dead.md (`docker logs
 # tv-questdb` + `df -h`).

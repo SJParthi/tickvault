@@ -290,7 +290,7 @@ body.stocks-open{padding:0;background:#000;color:#ccc;font-family:Arial,Helvetic
           <input type="hidden" id="movers-universe" value="fno"><input type="hidden" id="movers-index" value=""><input type="hidden" id="movers-direction" value="gainers">
           <template id="stock-row-template"><tr><td><input type="checkbox"></td><td><div class="stock-name"></div><div class="stock-detail"></div></td><td data-field="ltp"></td><td data-field="change"></td><td data-field="change_pct"></td><td data-field="value_cr" title="Actual traded value is not captured."></td><td data-field="volume" title="Stored day volume; zero or absent values do not prove reported volume."></td></tr></template>
           <template id="watch-row-template"><div class="watch-row"><button type="button" class="watch-open"><span><span class="watch-name"></span><small class="watch-market">NSE</small></span><span class="watch-quote"><span class="watch-price" title="Only current verified page prices are shown; individual stored ticks may be older."></span><small class="watch-change"></small></span></button><button type="button" class="watch-remove">×</button></div></template>
-          <div id="movers-messages" data-invalid_search="Search is too long or contains unsupported characters. Use a shorter stock symbol." hidden data-instance_stopped="The AWS instance is stopped. No prices can be read." data-instance_unavailable="AWS instance status could not be checked." data-bridge_unavailable="The private connection or installed movers helper is unavailable." data-credentials_unavailable="The app credential could not be loaded on the server." data-app_unauthorized="The app rejected its server-side credential." data-app_unavailable="The app could not serve movers." data-timeout="The movers request timed out." data-invalid_response="The server returned incomplete or invalid movers data." data-response_too_large="The response exceeded the safe transport size." data-busy="Another movers refresh is running. Try again shortly." data-historical="Historical lookup of stored prices." data-no_opening_range="No quotes with a usable session open, high and low." data-closed="Market closed — showing the last stored prices of the latest session (empty before 9:15 AM and on holidays)." data-no_fno_list="Today's F&amp;O stock list is unavailable." data-mtf_incomplete="No published MTF multiplier among the assessed stocks. Some terms are unknown." data-mtf_empty="No stocks in this selection have a published MTF multiplier." data-no_mtf_list="Dhan MTF leverage is unavailable for this date and selection." data-no_index_list="Today's selected index membership is unavailable." data-no_data="No captured prices are available in this universe." data-unreachable="The price database is unreachable." data-query_failed="The price query failed." data-expired="Refresh required — snapshot freshness can no longer be confirmed." data-empty="No verified snapshot. Refresh to try again." data-locked="Unlock this tab to view movers." data-loading="Reading a verified snapshot…" data-stale="The latest recorded trade in this selection is over 60 seconds old. See Feeds for connection health." data-fresh="Newest stored tick: at most 60s old. Individual stocks may be older." data-unknown="Freshness unconfirmed — refresh before using these prices."></div>
+          <div id="movers-messages" data-invalid_search="Search is too long or contains unsupported characters. Use a shorter stock symbol." hidden data-instance_stopped="The AWS instance is stopped. No prices can be read." data-instance_unavailable="AWS instance status could not be checked." data-bridge_unavailable="The private connection or installed movers helper is unavailable." data-credentials_unavailable="The app credential could not be loaded on the server." data-app_unauthorized="The app rejected its server-side credential." data-app_unavailable="The app could not serve movers." data-timeout="The movers request timed out." data-invalid_response="The server returned incomplete or invalid movers data." data-response_too_large="The response exceeded the safe transport size." data-busy="Another movers refresh is running. Try again shortly." data-historical="Historical lookup of stored prices. A past day's ticks leave this server about a day later (they stay in the S3 archive), so an older day shows no prices here." data-no_opening_range="No quotes with a usable session open, high and low." data-closed="Market closed — showing the last stored prices of the latest session (empty before 9:15 AM and on holidays)." data-no_fno_list="Today's F&amp;O stock list is unavailable." data-mtf_incomplete="No published MTF multiplier among the assessed stocks. Some terms are unknown." data-mtf_empty="No stocks in this selection have a published MTF multiplier." data-no_mtf_list="Dhan MTF leverage is unavailable for this date and selection." data-no_index_list="Today's selected index membership is unavailable." data-no_data="No captured prices are available in this universe." data-unreachable="The price database is unreachable." data-query_failed="The price query failed." data-expired="Refresh required — snapshot freshness can no longer be confirmed." data-empty="No verified snapshot. Refresh to try again." data-locked="Unlock this tab to view movers." data-loading="Reading a verified snapshot…" data-stale="The latest recorded trade in this selection is over 60 seconds old. See Feeds for connection health." data-fresh="Newest stored tick: at most 60s old. Individual stocks may be older." data-unknown="Freshness unconfirmed — refresh before using these prices."></div>
           <div class="stocks-table-scroll">
             <table id="movers-table" class="stocks-table" aria-label="Stocks price movers"><thead><tr>
               <th><input id="stocks-select-all" type="checkbox" aria-label="Add or remove this page in watchlist"></th>
@@ -302,7 +302,7 @@ body.stocks-open{padding:0;background:#000;color:#ccc;font-family:Arial,Helvetic
               <th><button class="sort-button" type="button" data-sort="volume"><span class="sort-indicator"></span>Volume</button></th>
             </tr></thead><tbody id="movers-rows"></tbody></table>
           </div>
-          <div class="mover-searchbar"><div class="stock-query"><input id="movers-search" type="search" maxlength="32" placeholder="Search stocks in this universe" aria-label="Search stocks in this universe"><button id="movers-apply" type="button">Search</button></div><div class="stock-query"><input id="movers-date" type="date" min="2026-11-02" aria-label="Date to view (empty: today)" title="Pick a stored trading day to view its movers"><input id="movers-time" type="time" step="60" min="09:15" max="15:45" aria-label="Time to view, IST" title="Requested IST minute (empty: 15:30). Future selections use the snapshot time."></div><button id="movers-refresh" class="movers-refresh" type="button">Refresh</button></div>
+          <div class="mover-searchbar"><div class="stock-query"><input id="movers-search" type="search" maxlength="32" placeholder="Search stocks in this universe" aria-label="Search stocks in this universe"><button id="movers-apply" type="button">Search</button></div><div class="stock-query"><input id="movers-date" type="date" min="2026-11-02" aria-label="Date to view (empty: today)" title="Pick a recent trading day to view its movers. Older days are archived and show no prices."><input id="movers-time" type="time" step="60" min="09:15" max="15:45" aria-label="Time to view, IST" title="Requested IST minute (empty: 15:30). Future selections use the snapshot time."></div><button id="movers-refresh" class="movers-refresh" type="button">Refresh</button></div>
           <p id="movers-status" class="mover-status" role="status" aria-live="polite">Open Stocks to load a snapshot.</p>
           <p id="movers-meta" class="mover-meta"></p>
           <div class="mover-page"><p id="movers-selection"></p><button id="movers-prev" type="button" disabled>Previous 20</button><button id="movers-next" type="button" disabled>Next 20</button></div>
@@ -357,7 +357,7 @@ body.stocks-open{padding:0;background:#000;color:#ccc;font-family:Arial,Helvetic
         <div class="row" style="margin-bottom:12px"><button class="b-blu" onclick="loadLatency()">⚡ Measure now</button></div>
         <div class="lbl" style="margin-top:4px">live websocket — exchange stamp → arrived here, per socket</div>
         <div id="latws" style="overflow:auto"></div>
-        <div class="muted" style="margin-top:6px">The app lists 16 primary-account slots (5 main-feed, 5 depth-20, 5 depth-200, 1 order-update), read live
+        <div class="muted" style="margin-top:6px">The app lists 16 primary-account slots (5 main-feed, 5 depth-20, 5 depth-200, 1 order-update); a pool in which no slot holds an instrument or has delivered data is not in use and is left out of the "in use" count. Read live
           from the app's own counters — NOT from the database. <b>instruments on wire</b> is what that socket is subscribed to right now;
           <b>frames delivered</b> is how many data-carrying messages it has produced this session; <b>last data</b> is how long ago the
           latest one arrived ("never" means it has not delivered once). A socket holding instruments with zero frames is highlighted —
@@ -416,6 +416,7 @@ body.stocks-open{padding:0;background:#000;color:#ccc;font-family:Arial,Helvetic
         <details class="fold" id="danger">
           <summary><span class="lbl" style="display:inline">⚠️ danger zone — destructive data actions (tap to open)</span> <span class="muted" style="font-size:11px">(contains: Wipe ALL · Docker reset · Bare nuke)</span></summary>
           <div class="warn" id="dangerlock" hidden style="margin-top:10px">🔒 Locked 9:00 AM–3:52 PM IST, every day — data-destructive actions are refused in that window, even with force. A wipe in or around the session destroys data that can never be re-fetched.</div>
+          <div class="warn" id="dangeroff" style="margin-top:10px">🔒 Switched off — the server refuses all three actions below at any hour, even with force. Nothing may delete market data without a verified copy and a fresh approval that names the data.</div>
           <div class="muted" style="margin-top:10px">Pick ONE severity, then Execute. Every action still asks you to type its own confirm word — nothing fires from a mis-click.</div>
           <label class="danger-opt"><input type="radio" name="danger" value="wipe">
             <span><b>🗑️ Wipe ALL data → fresh start</b> — <span class="muted">deletes every legacy tick &amp; candle table AND today's official minute candles + the fetch log (spot / option-chain / per-contract tables) for BOTH brokers, plus every capture/replay file so NOTHING resurrects after restart — SEBI audit tables kept. Run when the box is RUNNING; next session = fresh data. Asks you to type WIPE.</span></span></label>
@@ -488,7 +489,11 @@ RUNNING box with unreachable data keeps the real warnings below.
     // source (the per-minute legs are gone; see operator_control.rs). It is
     // not replaced: there is no per-minute fetch left to count or to time,
     // and an always-empty "pulls today" line would read as a failure.
+        // feedToggle surfaces the APP's own message verbatim, incl. the 409 Dhan
         // live-trading guard ("refusing to disable the Dhan feed …").
+// openQdbConsole opens the window in the click itself (popup-safe), before the
+// await; call() already toasts the {error}/non-ok case, and returns null, so a
+// caller that gets null must not toast a second, wrong reason over it.
 // SQL columns and rows are parsed and bounded in Rust.
 // QuestDB renders our IST-stored timestamps as "...T15:28:00.000000Z" — the
 // value is already IST (project storage convention); strip the noisy
@@ -503,9 +508,13 @@ RUNNING box with unreachable data keeps the real warnings below.
   // never from user-typed input (no injection surface).
 // AWS strip on Overview (spend $ · alarms firing · disk used %) — sourced from
 // the same aws_status action the old AWS tab used. The <details> expands to
-// the full alarm list + storage shields. Loaded once on first Overview load
-// (NOT on the 8s auto-refresh — aws_status does an SSM probe + an AWS Budgets
-// call) and on demand via the 🔄 Refresh AWS button.
+// the full alarm list + storage shields. Loaded on the first Overview load and
+// on demand via the 🔄 Refresh AWS button; the 8s auto-refresh re-runs it (and
+// the feeds card) once the last read started a minute or more ago, never every
+// 8s: aws_status does an SSM probe + an AWS Budgets call. Those re-reads send
+// quick:true, so the box does not walk every database file once a minute while it
+// captures; the "Database size" tile then keeps the last full reading. Each card
+// prints its own read time: "updated" is the box snapshot's time (2026-12-24).
 // Latency card. The REST per-(broker, pull type) table was REMOVED 2026-09-17
 // with its rest_fetch_audit source (see parse_latency in operator_control.rs).
   // Live sockets: every socket the app tracks, what each holds on the wire, what it delivered, and how late.
@@ -631,15 +640,15 @@ async function loadOverview(){ $('refbtn').innerHTML='<span class="spin">🔄</s
   $('shields').innerHTML=shield('Dedup key columns',dkTxt,keysOk,dkCls);
   }
   if(!viewerExpires){
-    if(!$('feeds').dataset.loaded) loadFeeds();
-    if(!$('alarms').dataset.loaded) loadAws();
+    if(due('feeds')) loadFeeds(1);
+    if(due('alarms')) loadAws($('alarms').dataset.loaded);
   }
-  $('updated').textContent='updated '+new Date().toLocaleTimeString(); }
+  $('updated').textContent='updated '+clock(); }
 
-let instState='';
+let instState='', dbGb; const clock=()=>new Date().toLocaleTimeString(), due=id=>!(performance.now()-$(id).dataset.loaded<6e4);
 function instAct(){ act(instState==='running'?'stop':'start','force_inst'); }
 
-async function loadFeeds(){ $('feeds').dataset.loaded='1'; $('feeds').innerHTML='<span class="muted">loading…</span>'; $('feedsmsg').textContent='';
+async function loadFeeds(quiet){ $('feeds').dataset.loaded=performance.now(); if(!quiet) $('feeds').innerHTML='<span class="muted">loading…</span>'; $('feedsmsg').textContent='';
   const j=await call('feeds-view'); if(!j){ $('feeds').innerHTML='<span class="warn">feeds-view request failed</span>'; return; }
   let list=[];
   if(j.health && Array.isArray(j.health.feeds) && j.health.feeds.length){
@@ -659,15 +668,13 @@ async function loadFeeds(){ $('feeds').dataset.loaded='1'; $('feeds').innerHTML=
     return '<div class="pr"><div class="t"><b>'+esc(f.name)+'</b> — <span class="'+(f.enabled?'ok':'bad')+'">'+(f.enabled?'ENABLED':'disabled')+'</span>'
       +' · lane '+(f.lane?'<span class="ok">running</span>':'<span class="warn">not running</span>')+' '+badge+detail+'</div>'
       +'<button class="'+(f.enabled?'b-stop':'b-go')+' mini" onclick="feedToggle(\''+safeName+'\','+(!f.enabled)+')">'+(f.enabled?'⏹ turn OFF':'▶ turn ON')+'</button></div>'; }).join('');
-  const errs=[j.feeds_error,j.health_error].filter(Boolean).join(' · ');
-  if(errs) $('feedsmsg').textContent=errs; }
+  $('feedsmsg').textContent=[j.feeds_error,j.health_error,'read at '+clock()].filter(Boolean).join(' · '); }
 async function feedToggle(feed,enabled){
   if(!enabled && !confirm('Turn OFF "'+feed+'"? Its official-candle pulls (spot + option chain) stop until you turn it back on.')){ toast('cancelled'); return; }
   toast((enabled?'enabling ':'disabling ')+feed+'…');
   const j=await call('feed-toggle',{feed:feed,enabled:enabled}); if(!j) return;
   if(j.ok){ toast('✅ '+feed+' '+(enabled?'enabled':'disabled')); }
-  else{ // Surface the APP's own message verbatim — incl. the 409 Dhan
-    const m=(j.app_response&&j.app_response.error)||j.error||('feed toggle failed (app status '+j.app_status+')');
+  else{ const m=(j.app_response&&j.app_response.error)||j.error||('feed toggle failed (app status '+j.app_status+')');
     $('feedsmsg').textContent='⚠ '+m; toast('⚠ '+String(m).slice(0,120)); }
   setTimeout(loadFeeds,1200); }
 
@@ -695,43 +702,43 @@ async function runDbSql(){ const q=$('dbsql').value.trim(); if(!q){ toast('Type 
   const j=sqlResult(await call('sql',{query:q}));if(!j){$('dbout').textContent='Query unavailable.';return;}
   dbCsv=j.csv;const n=renderGrid($('dbout'),j);
   $('dbcount').textContent=n+' row'+(n===1?'':'s')+(n>=1000?' — server cap 1000 reached':''); }
-async function openQdbConsole(){ const w=window.open('','_blank'); // open SYNC in the click (popup-safe) BEFORE the await
+async function openQdbConsole(){ const w=window.open('','_blank');
   const j=await call('qdb_console_url');
   if(j&&j.url){ if(w) w.location=j.url; else window.open(j.url,'_blank'); }
-  else { if(w) w.close(); } } // call() already toasts the {error}/non-ok case
+  else { if(w) w.close(); } }
 function dbDownloadCsv(){ if(!dbCsv){ toast('Run a query first'); return; }
   const a=document.createElement('a'); a.href=URL.createObjectURL(new Blob([dbCsv],{type:'text/csv'}));
   a.download='tickvault-query-'+new Date().toISOString().slice(0,19).replace(/[:T]/g,'-')+'.csv';
   document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(a.href); }
 
-async function loadAws(){ $('alarms').dataset.loaded='1'; $('awsstrip').innerHTML='<span class="muted">loading…</span>'; $('alarms').innerHTML='<span class="muted">loading…</span>';
-  const j=await call('aws_status'); if(!j){ $('awsstrip').innerHTML='<span class="warn">AWS read failed — retry</span>'; $('alarms').innerHTML=''; $('storage').textContent='Storage readings unavailable.'; return; }
-  const cwFail=(j.alarms_firing===null||j.alarms_firing===undefined), al=j.alarms_firing||[];
+async function loadAws(quick){ $('alarms').dataset.loaded=performance.now(); if(!quick) $('awsstrip').innerHTML=$('alarms').innerHTML='<span class="muted">loading…</span>';
+  const j=await call('aws_status',{quick:!!quick}); if(!j){ $('awsstrip').innerHTML='<span class="warn">AWS read failed — retry</span>'; $('alarms').innerHTML=''; $('storage').textContent='Storage readings unavailable.'; return; }
+  const cwFail=j.alarms_firing==null, al=j.alarms_firing||[];
   const alTxt=cwFail?'?':String(al.length), alCls=cwFail?'warn':(al.length?'bad':'ok');
   $('awsstrip').innerHTML='<span>💵 $'+esc(j.cost_mtd_usd||'—')+' spent this month</span>'+
     '<span class="'+alCls+'">🔔 '+alTxt+' alarm'+(alTxt==='1'?'':'s')+' firing</span>'+
-    '<span>💾 disk '+esc(j.disk_pct||'—')+' used</span>';
+    '<span>💾 disk '+esc(j.disk_pct||'—')+' used</span><span class="muted">read at '+clock()+'</span>';
   if(cwFail){ $('alarms').innerHTML='<span class="warn">CloudWatch read failed — retry.</span>'; }
   else{ $('alarms').innerHTML=al.length? al.map(a=>'<div class="pr"><span class="badge failure">ALARM</span> <span class="t">'+esc(a)+'</span></div>').join('') : '<span class="ok">all clear 🎉</span>'; }
-  const size=v=>/^\d+$/.test(v)?Number(v):NaN;
-  const free=size(j.disk_free_gb), used=size(j.disk_used_gb), db=size(j.db_size_gb);
-  const pct=/^(?:100|\d{1,2})%$/.test(j.disk_pct)?parseInt(j.disk_pct,10):NaN;
+  const size=v=>/^\d+$/.test(v)?+v:NaN;
+  const free=size(j.disk_free_gb), used=size(j.disk_used_gb), db=dbGb=quick?dbGb:size(j.db_size_gb);
+  const pct=/^(?:100|\d{1,2})%$/.test(j.disk_pct)?parseInt(j.disk_pct):NaN;
   $('storage').innerHTML=
-    (Number.isFinite(free)?shield('Disk free',free+' GiB',free>20):shieldIdle('Disk free'))+
-    (Number.isFinite(pct)?shield('Disk used',(Number.isFinite(used)?used+' GiB · ':'')+pct+'%',pct<=90):shieldIdle('Disk used'))+
-    (Number.isFinite(db)?shield('Database size',db+' GiB',true):shieldIdle('Database size')); }
+    (free>=0?shield('Disk free',free+' GiB',free>20):shieldIdle('Disk free'))+
+    (pct>=0?shield('Disk used',(used>=0?used+' GiB · ':'')+pct+'%',pct<=90):shieldIdle('Disk used'))+
+    (db>=0?shield('Database size',db+' GiB',true):shieldIdle('Database size')); }
 
 function fmtNs(n){ if(n==null||n==='') return '—'; n=Number(n); if(n<1000) return n.toFixed(0)+' ns';
   if(n<1e6) return (n/1e3).toFixed(2)+' µs'; if(n<1e9) return (n/1e6).toFixed(2)+' ms'; return (n/1e9).toFixed(2)+' s'; }
 function measuredMs(s){ return typeof s==='number'||(typeof s==='string'&&/^-?\d+(?:\.\d+)?$/.test(s))?Number(s):NaN; }
 function fmtLagMs(v){ if(v==null||v==='') return '-'; if(typeof v==='string'&&/inf/i.test(v)) return 'over 60 s (slower than the last bucket)'; v=Number(v); if(!isFinite(v)) return '-';
   if(v>=1000) return (v/1000).toFixed(2)+' s'; return v.toFixed(2)+' ms'; } function fmtAge(s){ s=Number(s); return s<60?s.toFixed(0)+' s ago':s<3600?(s/60).toFixed(1)+' min ago':(s/3600).toFixed(1)+' h ago'; }
-async function loadLatency(){ $('latnet').dataset.loaded='1'; $('latnet').innerHTML='<span class="muted">measuring…</span>';
+async function loadLatency(){ $('latnet').innerHTML='<span class="muted">measuring…</span>';
   $('latws').innerHTML='<span class="muted">measuring…</span>';
   const j=await call('latency'); if(!j){ $('latnet').textContent='Latency readings unavailable.'; $('latws').textContent='Socket readings unavailable.'; return; }
-  const ws=Array.isArray(j.ws_latency)?j.ws_latency:[]; const live=ws.filter(r=>Number(r.frames||0)>0).length;
+  const ws=Array.isArray(j.ws_latency)?j.ws_latency:[]; const got=r=>Number(r.frames)>0, pools=ws.filter(r=>got(r)||r.instruments>0).map(r=>r.endpoint), live=ws.filter(got).length, used=ws.filter(r=>pools.includes(r.endpoint)).length||ws.length;
   if(ws.length){
-    let w='<div class="muted">'+live+' of '+ws.length+' sockets delivered data this session</div><table><tr><th>socket</th><th>pool</th><th>instruments on wire</th><th>frames delivered</th><th>last data</th><th>receive buffer (bytes)</th><th>ticks timed</th><th>p50 exchange→here</th><th>p99 exchange→here</th></tr>';
+    let w='<div class="muted">'+live+' of '+used+' sockets in use delivered data this session</div><table><tr><th>socket</th><th>pool</th><th>instruments on wire</th><th>frames delivered</th><th>last data</th><th>receive buffer (bytes)</th><th>ticks timed</th><th>p50 exchange→here</th><th>p99 exchange→here</th></tr>';
     ws.forEach(r=>{ const f=r.frames, dead=(Number(r.instruments)>0&&f===0); w+='<tr'+(dead?' class="warn"':'')+'><td><b>#'+esc(String(r.connection))+'</b></td><td>'+esc(String(r.endpoint||'?'))+'</td>'
       +'<td>'+(r.instruments==null?'—':Number(r.instruments).toLocaleString())+'</td><td>'+(Number.isFinite(f)?f.toLocaleString():'—')+'</td><td>'+(r.tick_age_secs==null?(r.never_received?'never':'—'):fmtAge(r.tick_age_secs))+'</td><td>'+(Number.isSafeInteger(r.receive_buffer_bytes)&&r.receive_buffer_bytes>0?r.receive_buffer_bytes.toLocaleString():'—')+'</td><td>'+Number(r.samples||0).toLocaleString()+'</td>'
       +'<td>'+esc(fmtLagMs(r.p50_ms))+'</td><td>'+esc(fmtLagMs(r.p99_ms))+'</td></tr>'; });
@@ -759,13 +766,13 @@ async function wipeData(){
   toast('wiping → fresh start…');
   const j=await call('wipe-questdb',{force:true,confirm:'WIPE'});
   if(j&&j.ok){ toast('✅ wipe started — fresh data from next session'); setTimeout(loadOverview,4000); }
-  else { toast((j&&j.error)||'wipe failed — is the box running?'); } }
+  else if(j) toast(j.error||'wipe failed — is the box running?'); }
 async function dockerReset(){
   if(prompt('☢ FULL DOCKER NUKE. Stops the app, DELETES Docker containers + volumes + images (full QuestDB wipe — ALL data INCLUDING the SEBI-retention audit tables) + prune, then rebuilds QuestDB fresh + restarts the app. The box must be RUNNING. Type NUKE-DOCKER to confirm:')!=='NUKE-DOCKER'){ toast('cancelled'); return; }
   if(!confirm('Last check: every table is destroyed, including audit history. Continue?')){ toast('cancelled'); return; }
   toast('☢ full docker nuke dispatched → wiping in background (~2-3 min)…');
   const j=await call('docker-reset',{force:$('force').checked,confirm:'NUKE-DOCKER'});
-  if(!(j&&j.ok)){ toast((j&&j.error)||'docker-reset failed — is the box running?'); return; }
+  if(!(j&&j.ok)){ if(j) toast(j.error||'docker-reset failed — is the box running?'); return; }
   if(!j.command_id){ toast('⚠️ nuke dispatched but no command id — re-check the ticks count in ~3 min'); setTimeout(loadOverview,8000); return; }
   pollNuke(j.command_id,0); }
 async function bareNuke(){
@@ -773,7 +780,7 @@ async function bareNuke(){
   if(!confirm('Final check: the box is left BARE and DEAD (no QuestDB, no app). You will need to redeploy to bring it back. Continue?')){ toast('cancelled'); return; }
   toast('☢️ bare nuke dispatched → erasing everything…');
   const j=await call('docker-nuke-bare',{force:true,confirm:'ERASE'});
-  if(!(j&&j.ok)){ toast((j&&j.error)||'bare-nuke failed — is the box running?'); return; }
+  if(!(j&&j.ok)){ if(j) toast(j.error||'bare-nuke failed — is the box running?'); return; }
   if(!j.command_id){ toast('⚠️ dispatched but no command id — re-check the box in ~1 min'); return; }
   pollNuke(j.command_id,0); }
 async function pollNuke(cid,n){

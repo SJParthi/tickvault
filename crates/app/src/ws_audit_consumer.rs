@@ -407,7 +407,10 @@ async fn run_feed_gap_audit_consumer(
         FeedGapAuditWriter, ensure_feed_gap_audit_table,
     };
 
-    ensure_feed_gap_audit_table(&questdb_cfg).await;
+    // 2026-12-24: like `ws_event_audit`, a refused ensure starts the re-run.
+    if !ensure_feed_gap_audit_table(&questdb_cfg).await {
+        crate::candle_ddl_boot::spawn_audit_ensure_until_keyed_once(&questdb_cfg);
+    }
     let mut writer = FeedGapAuditWriter::new(&questdb_cfg);
     let mut backoff = FlushBackoff::new();
     let mut tally: LabelTally<&'static str> = LabelTally::new();
@@ -453,7 +456,8 @@ async fn run_feed_gap_audit_consumer(
                     pending,
                     retry_in_secs,
                     ?err,
-                    "feed_gap_audit: flush failed; rows kept for the next try"
+                    "feed_gap_audit: flush failed; {}",
+                    flush_failed_note(closed)
                 );
                 metrics::counter!("tv_feed_gap_audit_write_errors_total", "stage" => "flush")
                     .increment(1);
@@ -784,7 +788,8 @@ async fn run_ws_event_audit_consumer(
                     pending,
                     retry_in_secs,
                     ?err,
-                    "ws_event_audit: flush failed; rows kept for the next try"
+                    "ws_event_audit: flush failed; {}",
+                    flush_failed_note(closed)
                 );
                 if writer.pending() == 0 {
                     // The bounded buffer discarded them (counted by ilp_overflow).
@@ -804,6 +809,16 @@ async fn run_ws_event_audit_consumer(
 // Batched flush with backoff (2026-11-23, the open half of the 2026-10-30
 // O(1) sweep note on these two writers)
 // ---------------------------------------------------------------------------
+
+/// What a failed flush means for the rows it held. After the last producer is
+/// gone the consumer exits, and its buffer (the only copy) goes with it.
+const fn flush_failed_note(closed: bool) -> &'static str {
+    if closed {
+        "the app is stopping, so the `pending` rows are LOST (no other copy)"
+    } else {
+        "rows kept for the next try"
+    }
+}
 
 /// Most rows appended before one flush. Rows already queued behind the one
 /// just received go into the same request, so a reconnect storm costs one
@@ -1305,6 +1320,71 @@ mod lifecycle_row_tests {
             assert_eq!(row.event_kind, WsEventKind::Disconnected);
             assert_eq!(row.feed, tickvault_common::feed::Feed::Dhan);
         }
+    }
+
+    /// The last flush used to say the rows were kept while the task exited
+    /// and dropped them (2026-12-24).
+    #[test]
+    fn test_flush_failed_note_says_lost_only_when_the_app_is_stopping() {
+        assert_eq!(
+            super::flush_failed_note(false),
+            "rows kept for the next try"
+        );
+        assert!(super::flush_failed_note(true).contains("LOST"));
+    }
+
+    /// Every cause the socket pool writes on a close row must reach a named
+    /// blame verdict on the daily scorecard, not the unclassified floor.
+    #[test]
+    fn test_regression_pool_close_rows_are_blamed_from_their_reason() {
+        use crate::feed_scoreboard_boot::{
+            WsAuditEventLite, classify_ws_event_to_episode, collect_correlation_evidence,
+        };
+        use tickvault_common::feed_blame::{BLAME_REASON_UNCLASSIFIED, BlameClass};
+        use tickvault_core::websocket::pool_supervisor::{ParkReason, ReconnectReason};
+
+        let evidence = collect_correlation_evidence(&[], 20_000, true);
+        let verdict = |reason: &'static str| {
+            let row = lifecycle_row(
+                WsLifecycleEvent {
+                    endpoint: DhanEndpointType::MainFeed,
+                    connection_index: 0,
+                    kind: WsEventKind::Disconnected,
+                    reason,
+                    dhan_code: None,
+                    instruments_held: 0,
+                },
+                1_700_000_000_000_000_000,
+                super::GapStep::default(),
+            );
+            let read_back = WsAuditEventLite {
+                ts_ist_nanos: row.event_ts_ist_nanos,
+                feed: row.feed.as_str().to_string(),
+                ws_type: row.ws_type.as_str().to_string(),
+                connection_index: row.connection_index,
+                event_kind: row.event_kind.as_str().to_string(),
+                source: row.source,
+                dhan_code: row.dhan_code,
+                down_secs: row.down_secs,
+                market_hours: true,
+                reason: row.reason,
+            };
+            let episode =
+                classify_ws_event_to_episode(&read_back, &evidence, 0).expect("a close row");
+            (episode.blame, episode.blame_reason)
+        };
+        for reason in ReconnectReason::ALL {
+            assert_ne!(
+                verdict(reason.as_str()).1,
+                BLAME_REASON_UNCLASSIFIED,
+                "{}",
+                reason.as_str()
+            );
+        }
+        assert_eq!(
+            verdict(ParkReason::Shutdown.as_str()),
+            (BlameClass::Ours, "planned_close")
+        );
     }
 
     #[test]

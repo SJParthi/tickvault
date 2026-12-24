@@ -29,6 +29,58 @@ fn test_api_hardening_constants_are_bounded_for_production() {
     assert_eq!(MAX_REQUEST_BODY_BYTES, 64 * 1024);
 }
 
+/// The in-flight limit is per route, as `MAX_INFLIGHT_REQUESTS` documents: a
+/// full route sheds with 503 while another route still answers. Built with the
+/// same layer order as `build_router`, at a limit of 1.
+#[tokio::test]
+async fn test_inflight_limit_counts_each_route_separately() {
+    let entered = Arc::new(Semaphore::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let (entered_in, release_in) = (Arc::clone(&entered), Arc::clone(&release));
+    let app: Router = Router::new()
+        .route(
+            "/slow",
+            get(move || {
+                let (entered, release) = (Arc::clone(&entered_in), Arc::clone(&release_in));
+                async move {
+                    entered.add_permits(1);
+                    let _permit = release.acquire().await.expect("release stays open");
+                    "slow"
+                }
+            }),
+        )
+        .route("/other", get(|| async { "other" }))
+        .layer(
+            tower::ServiceBuilder::new()
+                .layer(axum::error_handling::HandleErrorLayer::new(
+                    handle_api_middleware_error,
+                ))
+                .layer(tower::load_shed::LoadShedLayer::new())
+                .layer(tower::limit::ConcurrencyLimitLayer::new(1)),
+        )
+        // As `build_router` does. Without it axum builds the layers again for
+        // every request, and no request would ever be counted.
+        .with_state(());
+    let request = |path: &str| {
+        Request::builder()
+            .uri(path)
+            .body(Body::empty())
+            .expect("request")
+    };
+
+    let first = tokio::spawn(app.clone().oneshot(request("/slow")));
+    let _ = entered.acquire().await.expect("the slow route is running");
+
+    let same_route = app.clone().oneshot(request("/slow")).await.expect("reply");
+    assert_eq!(same_route.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let other_route = app.clone().oneshot(request("/other")).await.expect("reply");
+    assert_eq!(other_route.status(), StatusCode::OK);
+
+    release.add_permits(1);
+    let first = first.await.expect("join").expect("reply");
+    assert_eq!(first.status(), StatusCode::OK);
+}
+
 #[tokio::test]
 async fn test_handle_api_middleware_error_maps_timeout_overloaded_and_internal() {
     // Trigger a genuine tower::timeout::error::Elapsed.

@@ -22,9 +22,16 @@
 #        /tickvault/prod/telegram/bot-token   (SecureString)
 #        /tickvault/prod/telegram/chat-id     (SecureString)
 #
-# When credentials are missing the Lambda raises an exception, SNS
-# retries per its default policy, and a CloudWatch metric records the
-# failure. There is no silent drop.
+# When credentials are missing the Lambda raises an exception and the
+# Errors metric records it (alarm below, delivered by email).
+#
+# CORRECTED 2026-12-24: this said SNS retries and "there is no silent drop".
+# SNS hands the message over once; AWS then runs the function at most three
+# times (at about 0, 1 and 3 minutes) and discards it. Each run now keeps
+# re-sending for 60 seconds (telegram_webhook/resend.rs), so a Telegram fault
+# of up to about 6 minutes is ridden out. After that the page is gone from
+# Telegram, with no dead-letter queue; the topic's email (and SMS, if set)
+# subscriptions still carry it.
 
 # ---------------------------------------------------------------------------
 # IAM role — minimum permissions (SSM GetParameter + KMS Decrypt + logs)
@@ -117,7 +124,7 @@ resource "aws_lambda_function" "telegram_webhook" {
   handler          = "bootstrap"
   runtime          = "provided.al2023"
   architectures    = ["arm64"]
-  timeout          = 15
+  timeout          = 90 # above the 60 s re-send window plus the posts around it
   memory_size      = 128
   filename         = "${path.module}/.lambda-zips/telegram-webhook.zip"
   source_code_hash = chomp(file("${path.module}/.lambda-zips/source.digest"))

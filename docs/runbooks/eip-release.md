@@ -134,7 +134,7 @@ or the EIP concept):
 | Downsize workflow abort guard | `.github/workflows/downsize-instance.yml:146` (`EXPECTED_EIP: 13.234.145.177`) | retire the EIP identity check (dated note) — the workflow is one-shot-complete anyway |
 | SSM static-ip param | `scripts/aws-seed-ssm-parameters.sh:206` (`/tickvault/<env>/network/static-ip`) | mark n/a for the no-EIP period (dated note); the param's only code reader (`ip_verifier`) is dormant |
 | Autopilot EIP self-heal | `scripts/aws-autopilot.sh:168-183` | passes naturally (a public IP IS present); the re-associate arm goes dead — dated note |
-| aws-control rotate-ip job | `.github/workflows/aws-control.yml:332-373` | obsolete during the no-EIP period — dated note |
+| aws-control rotate-ip job | `.github/workflows/aws-control.yml:332-373` | obsolete during the no-EIP period — dated note (2026-12-24: it now refuses while the box holds an EIP, and never releases one) |
 | Upgrade script EIP checks | `scripts/aws-upgrade-instance.sh:275-280,415-420` | already tolerant (warns when no EIP associated) — verify wording |
 | `variables.tf enable_eip` description | `deploy/aws/terraform/variables.tf:60-64` | rewrite: the 2026-05-31 "mandatory" rationale is superseded for the fresh-launch instance |
 

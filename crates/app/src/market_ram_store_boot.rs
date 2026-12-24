@@ -43,7 +43,7 @@
 use std::time::Duration;
 
 use metrics::{counter, gauge};
-use tickvault_common::config::MarketRamStoreConfig;
+use tickvault_common::config::{MarketRamStoreConfig, RestCandleFoldConfig};
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::feed::Feed;
 use tickvault_core::pipeline::chain_day_store::{chain_day_store, install_chain_day_store};
@@ -258,6 +258,14 @@ pub const RAM_STORE_SAMPLE_SLOT_COUNT: u32 = 8;
 // Install
 // ---------------------------------------------------------------------------
 
+/// The days the REST candle fold will catch up at boot: 0 while it is off, so
+/// [`install_market_ram_stores`] does not warn about a catch-up that never
+/// runs (until 2026-12-24 every boot did). O(1).
+#[must_use]
+pub const fn fold_catchup_days(fold: &RestCandleFoldConfig) -> u32 {
+    if fold.enabled { fold.catchup_days } else { 0 }
+}
+
 /// Installs BOTH process-global stores (first-wins). Called from the boot
 /// path BEFORE the fold task spawns (`ram_store_wiring_guard` pins the
 /// order) so the catch-up's seals land in the spot rings.
@@ -459,6 +467,17 @@ pub fn spawn_ram_store_stats_task() -> tokio::task::JoinHandle<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_regression_fold_catchup_days_is_zero_while_the_fold_is_off() {
+        let mut fold = tickvault_common::config::RestCandleFoldConfig {
+            enabled: false,
+            catchup_days: 35,
+        };
+        assert_eq!(super::fold_catchup_days(&fold), 0);
+        fold.enabled = true;
+        assert_eq!(super::fold_catchup_days(&fold), 35);
+    }
+
     /// Neither memory-ceiling reader may hardcode the ROOT cgroup path.
     ///
     /// This process runs in a systemd slice, not the root cgroup, so

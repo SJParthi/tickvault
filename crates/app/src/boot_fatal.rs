@@ -17,7 +17,8 @@ use std::path::Path;
 use tickvault_common::error_code::ErrorCode;
 
 use crate::observability::{
-    ERRORS_JSONL_DIR, append_whole_line_best_effort, errors_jsonl_hour_path,
+    ERRORS_JSONL_DIR, LOG_GUARD_FLUSH_BUDGET, append_whole_line_best_effort,
+    errors_jsonl_hour_path, flush_log_worker_guards,
 };
 
 /// `target` of every line this module writes.
@@ -55,10 +56,7 @@ pub fn record_fatal_boot_error(code: ErrorCode, source: &str, message: &str, det
 /// PROC-03 is the "this process died, here is why" code. `source` tells such a
 /// line from a panic.
 pub fn record_returned_boot_error<T>(outcome: &anyhow::Result<T>) {
-    // The global level is OFF until a subscriber is installed.
-    let logging_is_off =
-        tracing::level_filters::LevelFilter::current() == tracing::level_filters::LevelFilter::OFF;
-    if let (true, Err(err)) = (logging_is_off, outcome) {
+    if let (false, Err(err)) = (crate::boot_log_capture::logging_is_on(), outcome) {
         append_to_error_files(
             Path::new(crate::boot_helpers::ERROR_LOG_FILE_PATH),
             Path::new(ERRORS_JSONL_DIR),
@@ -68,6 +66,26 @@ pub fn record_returned_boot_error<T>(outcome: &anyhow::Result<T>) {
             &format!("{err:#}"),
         );
     }
+}
+
+/// Lets the log threads write what they still hold when `async_main` returned
+/// an error, so the coded line naming the reason reaches the files. `main`
+/// ends the process right after. Does nothing for a normal stop, which
+/// flushes them itself. Bounded by [`LOG_GUARD_FLUSH_BUDGET`].
+pub async fn flush_logs_after_failed_boot<T>(outcome: &anyhow::Result<T>) {
+    if outcome.is_err() {
+        let _finished_in_time = flush_log_worker_guards(LOG_GUARD_FLUSH_BUDGET).await;
+    }
+}
+
+/// Gives a page sent just before a boot refuses to go on the time to leave.
+/// `notify` only starts a background send, and the process ends milliseconds
+/// after the refusal, which cut the send off (audit 2026-12-24). Bounded by
+/// the notifier's own shutdown limit.
+pub async fn send_alerts_before_refusing_boot(
+    notifier: &tickvault_core::notification::NotificationService,
+) {
+    notifier.shutdown_flush().await;
 }
 
 /// One plain line for the journal.
@@ -133,6 +151,19 @@ fn append_to_error_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_flush_logs_after_failed_boot_and_send_alerts_before_refusing_boot_return() {
+        // Nothing is waiting in a test process; both must end by themselves.
+        let limit = std::time::Duration::from_secs(30);
+        tokio::time::timeout(limit, async {
+            flush_logs_after_failed_boot(&anyhow::Ok(())).await;
+            let notifier = tickvault_core::notification::NotificationService::disabled();
+            send_alerts_before_refusing_boot(&notifier).await;
+        })
+        .await
+        .expect("both are bounded"); // APPROVED: test
+    }
 
     #[test]
     fn test_write_stderr_line_names_the_code_and_the_reason() {

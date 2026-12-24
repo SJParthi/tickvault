@@ -851,6 +851,9 @@ fn ref_hollow(update: &OrderUpdate) -> bool {
 /// string `Type` (or a string `type` when `Type` is absent or not a string),
 /// trimmed, bounded to 64 characters, returned when the update is hollow or
 /// the tag names something other than `order_alert` (ASCII case-insensitive).
+/// The third documented shape (a blank value hiding a real one in the other
+/// casing) needs both casings of one field, which this property never sends;
+/// `test_regression_blank_hides_identity_gets_a_verdict` pins it.
 fn ref_unreadable(update: &OrderUpdate, frame: &Value) -> Option<String> {
     if !ref_blank(&update.order_no) {
         return None;

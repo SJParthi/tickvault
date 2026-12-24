@@ -147,6 +147,9 @@ pub struct NotificationService {
     /// High/Critical pages whose short retry ladder ran out, re-sent in the
     /// background for minutes (bounded queue, see `urgent_redelivery`).
     urgent: Arc<UrgentRedelivery>,
+    /// SMS copies are switched on in config but there is no number to send to
+    /// (the lookup failed at boot), so every High/Critical copy is skipped.
+    sms_unavailable: bool,
 }
 
 /// Hard cap on concurrent fire-and-forget SNS SMS publish tasks (Wave-12).
@@ -211,6 +214,7 @@ impl NotificationService {
             episode_dispatch_lock,
             sns_permits: Arc::new(tokio::sync::Semaphore::new(SNS_SMS_MAX_INFLIGHT)),
             urgent: Arc::new(UrgentRedelivery::new(transport)),
+            sms_unavailable: false,
         }
     }
 
@@ -331,11 +335,16 @@ impl NotificationService {
             (None, None)
         };
 
+        // Seeded so the series reads 0, not absent, before the first skip.
+        metrics::counter!("tv_sns_sms_failed_total", "reason" => SNS_SMS_FAILED_UNAVAILABLE)
+            .increment(0);
+        let sms_active = sns_client.is_some();
+
         // SECURITY: Do not log chat_id — it's a component of the
         // credential pair needed for Telegram message injection.
         info!(
             sns_enabled = config.sns_enabled,
-            "notification service initialized — Telegram active"
+            sms_active, "notification service initialized — Telegram active"
         );
 
         let mut service = Self::build(NotificationMode::Active {
@@ -350,6 +359,7 @@ impl NotificationService {
         // kill switch + best-effort snapshot rehydrate/persist. Fail-open:
         // NOTHING here can gate boot or any notify().
         service.episode_mode = config.episode_mode;
+        service.sms_unavailable = config.sns_enabled && !sms_active;
         if config.episode_mode {
             let store_path = std::path::PathBuf::from(EPISODE_STORE_PATH);
             rehydrate_episodes(&service.episodes, &store_path).await;
@@ -582,9 +592,13 @@ impl NotificationService {
                     }
                 }
 
-                // Critical/High only: SNS SMS (bounded by `sns_permits` so a
-                // stalled SNS endpoint cannot accumulate unbounded tasks).
-                if severity >= Severity::High
+                if event.copies_to_sms() {
+                    self.count_skipped_sms(severity);
+                }
+                // Critical/High only (`copies_to_sms`): SNS SMS (bounded by
+                // `sns_permits` so a stalled SNS endpoint cannot accumulate
+                // unbounded tasks).
+                if event.copies_to_sms()
                     && let (Some(sns), Some(phone)) = (sns_client, sns_phone_number)
                 {
                     match Arc::clone(&self.sns_permits).try_acquire_owned() {
@@ -609,6 +623,16 @@ impl NotificationService {
                     }
                 }
             }
+        }
+    }
+
+    /// Counts one High/Critical SMS copy that could not be tried because the
+    /// phone number was not readable at boot. Not logged per page: the boot
+    /// `warn!` names the cause, and it does not change until a restart. O(1).
+    fn count_skipped_sms(&self, severity: Severity) {
+        if self.sms_unavailable && severity >= Severity::High {
+            metrics::counter!("tv_sns_sms_failed_total", "reason" => SNS_SMS_FAILED_UNAVAILABLE)
+                .increment(1);
         }
     }
 
@@ -818,12 +842,27 @@ impl NotificationService {
         });
     }
 
-    /// Graceful-shutdown flush (robustness graft, bounded 10s): drains
-    /// every pending coalescer bucket, delivers the summaries, then writes
+    /// Graceful-shutdown flush (robustness graft, bounded 10s): waits for
+    /// sends already running (since 2026-12-24: a page sent just before the
+    /// process ended was cut off), drains every pending coalescer bucket,
+    /// delivers the summaries, then writes
     /// a final synchronous episode snapshot. Wired into the main.rs
     /// shutdown teardown.
     pub async fn shutdown_flush(&self) {
         let flush = async {
+            // Sends started by `notify` first: one that fails still reaches
+            // the re-send queue below, and is counted there if it is lost.
+            if self.is_active() {
+                let limit = Duration::from_secs(SHUTDOWN_RUNNING_SENDS_WAIT_SECS);
+                let still_running = GLOBAL_INFLIGHT_TRACKER.wait_until_idle(limit).await;
+                if still_running > 0 {
+                    warn!(
+                        target: "notification",
+                        still_running,
+                        "shutdown flush: alert sends still running after the wait; they may be cut off"
+                    );
+                }
+            }
             // High/Critical pages still waiting for a re-send go first: one
             // last try, then each one left is counted and logged as lost.
             self.urgent.flush_at_shutdown().await;
@@ -1005,6 +1044,7 @@ impl NotificationService {
                 // a slow SNS publish (up to 10s) never head-of-line blocks
                 // unrelated episode alerts or `run_episode_tick`.
                 drop(_serialized);
+                self.count_skipped_sms(severity);
                 // SNS-SMS leg rides the FIRST page exactly once per episode
                 // open (severity routing contract unchanged; Wave-28 CHAOS-E1:
                 // also gated by `sns_permits` so stalled SNS cannot pile up).
@@ -1634,6 +1674,19 @@ pub(crate) const BOOT_SHA_STORE_PATH: &str = "data/notify/last-boot-sha";
 
 /// Bound on the graceful-shutdown flush (drain + deliver + store write).
 pub(crate) const SHUTDOWN_FLUSH_TIMEOUT_SECS: u64 = 10;
+
+/// Longest the shutdown flush waits for sends that are already running,
+/// inside [`SHUTDOWN_FLUSH_TIMEOUT_SECS`]. A healthy send takes under one.
+const SHUTDOWN_RUNNING_SENDS_WAIT_SECS: u64 = 3;
+
+/// How often that wait looks at the running-send count.
+const SHUTDOWN_RUNNING_SENDS_POLL_MS: u64 = 20;
+
+const _: () = assert!(
+    SHUTDOWN_RUNNING_SENDS_WAIT_SECS + super::urgent_redelivery::URGENT_SHUTDOWN_FLUSH_SECS
+        < SHUTDOWN_FLUSH_TIMEOUT_SECS,
+    "both waits must leave time for the summaries and the snapshot"
+);
 
 /// Episode snapshot writer channel depth (best-effort debounce buffer).
 const EPISODE_STORE_CHANNEL_CAPACITY: usize = 8;
@@ -2875,9 +2928,21 @@ impl InflightTracker {
         }
     }
 
-    #[cfg(test)]
     fn count(&self) -> u64 {
         self.inflight.load(Ordering::Relaxed)
+    }
+
+    /// Waits until no send task runs, at most `limit`. Returns how many
+    /// still run. Shutdown and boot refusal only.
+    async fn wait_until_idle(&self, limit: Duration) -> u64 {
+        let started = tokio::time::Instant::now();
+        loop {
+            let running = self.count();
+            if running == 0 || started.elapsed() >= limit {
+                return running;
+            }
+            tokio::time::sleep(Duration::from_millis(SHUTDOWN_RUNNING_SENDS_POLL_MS)).await;
+        }
     }
 
     fn start(&'static self) -> InflightAlertTask {
@@ -3085,6 +3150,9 @@ async fn send_sns_sms(client: &aws_sdk_sns::Client, phone_number: &str, message:
 pub(crate) const SNS_SMS_FAILED_ATTRIBUTE_BUILD: &str = "attribute_build";
 /// `reason` label: SNS refused or failed the publish call.
 pub(crate) const SNS_SMS_FAILED_PUBLISH: &str = "publish_failed";
+/// `reason` label: SMS is switched on but the phone number could not be read
+/// at boot, so the copy was skipped.
+const SNS_SMS_FAILED_UNAVAILABLE: &str = "unavailable";
 
 /// Counts and logs one lost SMS copy of a High/Critical page. The phone
 /// number is never logged.
@@ -4950,6 +5018,38 @@ mod tests {
         // No panic = success. Both Telegram and SNS paths exercised.
     }
 
+    /// Noise lock §2.25: at most one phone message a day, so the data-plan
+    /// message has no SMS copy even on its High days. With no SMS permit free,
+    /// every SMS `notify` tries is counted as failed, so the count is the
+    /// number of SMS copies it wanted to send.
+    #[tokio::test]
+    async fn test_copies_to_sms_skips_only_the_data_plan_message() {
+        let service = make_active_service_with_sns();
+        let _held = Arc::clone(&service.sns_permits)
+            .try_acquire_many_owned(u32::try_from(SNS_SMS_MAX_INFLIGHT).unwrap())
+            .unwrap();
+        let recorder = CapturingRecorder::default();
+        let sms_tried = || recorder.count("tv_sns_sms_failed_total");
+        metrics::with_local_recorder(&recorder, || {
+            for days_left in [14, 3, 0, -5] {
+                let event = NotificationEvent::DataPlanEnding {
+                    ends_on: chrono::NaiveDate::from_ymd_opt(2026, 12, 31).unwrap(),
+                    days_left,
+                };
+                assert!(!event.copies_to_sms(), "{days_left}");
+                service.notify(event);
+            }
+            assert_eq!(sms_tried(), 0, "Telegram only");
+            let other = NotificationEvent::AuthenticationFailed {
+                reason: "control".to_string(),
+            };
+            assert!(other.copies_to_sms());
+            service.notify(other);
+            assert_eq!(sms_tried(), 1, "every other High page keeps its SMS");
+        });
+        assert!(!NotificationEvent::TokenRenewed.copies_to_sms());
+    }
+
     async fn spawn_counting_http_responder(
         status_line: &'static str,
         content_type: &'static str,
@@ -6033,6 +6133,57 @@ mod tests {
         );
     }
 
+    /// Regression (live, 24 Dec 2026): SMS was on in config, the phone number
+    /// could not be read at boot, and every skipped copy of a High/Critical
+    /// page left the failure counter at 0.
+    #[test]
+    fn test_regression_count_skipped_sms_counts_only_urgent_copies_when_unavailable() {
+        let skipped = |sms_unavailable, severity| {
+            let mut service = NotificationService::build(NotificationMode::NoOp);
+            service.sms_unavailable = sms_unavailable;
+            let recorder = CapturingRecorder::default();
+            metrics::with_local_recorder(&recorder, || service.count_skipped_sms(severity));
+            recorder.count_labelled("tv_sns_sms_failed_total", "reason", "unavailable")
+        };
+        assert_eq!(skipped(true, Severity::Critical), 1);
+        assert_eq!(skipped(true, Severity::High), 1);
+        assert_eq!(skipped(true, Severity::Medium), 0);
+        assert_eq!(skipped(false, Severity::Critical), 0, "SMS is off or works");
+    }
+
+    /// Both places that send an SMS copy also count a skipped one, and the
+    /// start-up line says whether SMS works, not only whether it is switched on.
+    #[tokio::test]
+    async fn test_a_skipped_sms_copy_is_counted_on_the_page_and_the_episode_path() {
+        let (base_url, _log) = start_recording_telegram_server(200).await;
+        let Ok(mut service) = Arc::try_unwrap(make_scripted_service(base_url)) else {
+            panic!("sole owner");
+        };
+        service.sms_unavailable = true;
+        let service = Arc::new(service);
+        let page = NotificationEvent::AuthenticationFailed {
+            reason: "sms skipped".to_string(),
+        };
+        assert!(page.episode_key().is_none(), "takes the plain page path");
+        let recorder = CapturingRecorder::default();
+        metrics::with_local_recorder(&recorder, || service.notify(page));
+        assert_eq!(
+            recorder.count_labelled("tv_sns_sms_failed_total", "reason", "unavailable"),
+            1
+        );
+
+        let src = include_str!("service.rs");
+        let episode = src
+            .split("async fn dispatch_episode_event(")
+            .nth(1)
+            .and_then(|rest| rest.split("EpisodeAction::EditThrottled =>").next())
+            .expect("the first-page arm");
+        assert_eq!(
+            episode.matches("self.count_skipped_sms(severity);").count(),
+            1
+        );
+    }
+
     #[test]
     fn test_sns_sms_failure_source_is_coded_and_never_logs_the_phone() {
         let src = include_str!("service.rs");
@@ -6770,6 +6921,41 @@ mod tests {
             TELEGRAM_SEND_MAX_ATTEMPTS as usize,
             "the second part waits behind the first"
         );
+    }
+
+    // Regression: a page sent just before the process ended was cut off,
+    // because the flush never waited for sends already running.
+    #[tokio::test]
+    async fn test_regression_shutdown_flush_waits_for_a_page_already_being_sent() {
+        let (base_url, hits) = start_scripted_sequence_server(failures_then_ok(2)).await;
+        let service = make_scripted_service(base_url);
+        service.notify(NotificationEvent::Custom {
+            message: "the clock is wrong, refusing to start".to_string(),
+        });
+        service.shutdown_flush().await;
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            3,
+            "two failed tries and the one that landed, all before the flush returned"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_wait_until_idle_ends_with_the_last_send_or_at_the_limit() {
+        static TRACKER: InflightTracker = InflightTracker::new();
+        let limit = Duration::from_secs(SHUTDOWN_RUNNING_SENDS_WAIT_SECS);
+        assert_eq!(TRACKER.wait_until_idle(limit).await, 0);
+        let sending = TRACKER.start();
+        let started = tokio::time::Instant::now();
+        assert_eq!(TRACKER.wait_until_idle(limit).await, 1, "a stuck send");
+        assert!(started.elapsed() >= limit);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            drop(sending);
+        });
+        let started = tokio::time::Instant::now();
+        assert_eq!(TRACKER.wait_until_idle(limit).await, 0);
+        assert!(started.elapsed() < limit);
     }
 
     #[tokio::test]

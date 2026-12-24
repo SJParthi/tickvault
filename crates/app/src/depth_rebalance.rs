@@ -1878,8 +1878,9 @@ pub async fn run_depth_rebalance(
                 deadline = RANKING_PUBLISH_DEADLINE_SECS_OF_DAY_IST,
                 "depth steering: NO volume ranking has been published five minutes into the \
                  session — both depth pools are still on the boot dial and will stay there. \
-                 Check the contract attach (no contract map means nothing to rank), the frame \
-                 drain's 5-second arm, and whether any stock-option tick reached the fold."
+                 Expected while no code publishes a ranking: the publisher was removed with \
+                 top_volume on 2026-10-22, so depth-200 steering cannot run until a new ranking \
+                 is authorized and built. Nothing on this box can fix it."
             );
         }
         // ---- "gainer board empty by 10:00" (2026-09-08, audit row 29) ----

@@ -121,7 +121,7 @@ fn value(rng: &mut Rng) -> f64 {
         6 => 131_073.5,
         7 => f64::MAX,
         8 => f64::MIN_POSITIVE,
-        _ => 100.0 + rng.below(50_000) as f64 * 0.05,
+        _ => 100.0 + rng.below(50_000) as f64 * 0.05, // APPROVED: random test input
     }
 }
 

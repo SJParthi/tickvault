@@ -79,6 +79,7 @@ DHAN-LANE-03 class of fail-closed gate.
    not wired (`no_probe` fail-closure is expected until the handoff lands).
 6. Halted (`OrderPathHalted`) ⇒ see the §2 row for the halting DH/DATA code;
    `clear_order_halt` or restart AFTER the account/token is fixed.
+   *(2026-12-24 correction: a restart does NOT clear it, see §2d.)*
 
 ## §2. Order-path DH / DATA policy table
 
@@ -133,6 +134,14 @@ DH-901 CloudWatch tripwire keeps its precision.
 is circuit-breaker exempt, and re-checks the 805 stop-all latch. On exhaustion:
 one `error!` + `tv_oms_dh904_exhausted_total` + a 🔷 DHAN "gave up" alert.
 
+**Honest limits, recorded 2026-12-24 (audit; live orders only, none are sent
+today).** The ladder also covers Place, and nothing but the 805 latch is checked
+between rungs: a MARKET order can be accepted up to about 150 s after its signal,
+at that moment's price, with no check of the halt, the market hours or the
+signal. `place_order` holds the OMS for the whole wait, so cancels, exits and
+fills on the same loop wait too. The ladder is an owner directive, so shortening
+it for Place needs an owner decision; settle it before live orders.
+
 ### §2c DATA-805 stop-all + DATA-807/808/809 refresh
 805 engages a monotonic 60s process-local latch (`BrokerCooldownLatch`) checked
 before every order call (place/modify/cancel); refusals are counted; passive
@@ -152,12 +161,42 @@ is EXEMPT from the halt latch and the readiness gate (checks ONLY the 805 latch)
 cancel is exposure-REDUCING; blocking it on a stale profile is the dangerous
 direction.
 
+**2026-12-24 correction — a restart does not clear a halt.** The halt is saved
+in the trading safety file and restored at every boot, and `clear_order_halt`
+and the risk engine's `reset_halt` have no production caller. What ends each
+halt today (paper only):
+
+| Halt | Ends when |
+|---|---|
+| Safety file could not be written (`SAFETY_STATE_WRITE_FAILED`, risk reason `CorruptSafetyState`) | by itself, at the next good write (since 2026-12-24); paper exits refused meanwhile are kept and sent again |
+| Safety file damaged at boot (`CORRUPT_STATE`) | never by itself: stop the app, copy the file elsewhere for inspection, then move it away and start the app |
+| DH-901 / DH-902 / DH-903 / DATA-810 | never by itself: fix the account or token first, then the same file step |
+| Daily loss, position cap, manual | the daily reset: 16:00 IST, or 30 minutes after the session end on a Muhurat date |
+
+The file is `data/state/trading-safety.state.json`. With no file the app starts
+clean: the day's paper positions, P&L and order count in it are forgotten, so
+do it only when no position is open. A real operator clear action needs its own
+owner decision before live orders.
+
+> **⚠ CORRECTED 2026-12-24:** "ONLY the 805 latch" is wrong. A cancel also
+> passes the daily, hourly and per-minute order budget, the per-second limiter
+> and the circuit breaker (`rate_and_circuit_or_give_back`). See §2e for what
+> that means after three refused orders.
+
 ### §2e Circuit-breaker non-double-trip
 Halt classes (901/902/903/810), rate classes (904/429/805) and refresh classes
 (806/807/808/809) do NOT trip the OMS circuit breaker — the breaker's time-based
 HalfOpen probe would fire a real order into a dead/throttled account; the halt
 latch owns account-class recovery. Input/transient/anomaly classes keep tripping.
 The pinned 429 CB-exemption test stays green.
+
+> **⚠ OPEN, recorded 2026-12-24 (audit 122), to settle before any live order:**
+> input refusals (DH-905, DH-906, DH-907, a plain 4xx) count as breaker
+> failures although they prove the broker answered. Three in a row open the
+> breaker for 30 s, and for that time a CANCEL and a closing order are refused
+> too (`CircuitBreakerOpen`), before anything is sent. Not reachable while
+> `dry_run` is hardcoded. Letting an exit through an open breaker, or narrowing
+> what trips it, changes a safety gate and needs the owner's decision.
 
 ## §3. Delivery boundary (HONEST — no false-OK)
 
@@ -189,6 +228,17 @@ ambiguous-outcome classes (908/909/800/5xx/transport). Transport is treated as a
 whole-class ambiguous error (the NeverSent/SentOrUnknown split is a flagged
 follow-up requiring construction-site access to `reqwest::Error`).
 
+> **⚠ CORRECTED 2026-12-24 (audit 120), to settle before any live order:**
+> reconciliation does NOT recover such an order today. A placement whose reply
+> was lost, cut off or unreadable stores nothing, is counted and alerted as
+> REJECTED, and its later fill arrives under an id the OMS does not know.
+> Reconciliation then sees it on the broker's side, counts it as
+> `missing_from_oms`, warns, and does not adopt it. The position stays open in
+> the risk engine, so a second exit would sell again. Check the broker's order
+> book by hand. The correlation-id lookup named in §4a below is not built
+> (`get_order_by_correlation_id` has no production caller). Not reachable while
+> `dry_run` is hardcoded.
+
 ### §4a. Flagged follow-ups (deliberately out of scope; documented in the PR body)
 
 - **SECURITY MEDIUM — `pre_market_check` Derivative-segment fail-OPEN.**
@@ -206,7 +256,8 @@ follow-up requiring construction-site access to `reqwest::Error`).
   Dhan rejects auth-layer errors PRE-order-processing (request rejected before an
   order is created). An in-code comment at the retry site records this; the
   correlation-probe adopt-or-flag (§4 above) is the real net for genuinely
-  ambiguous outcomes.
+  ambiguous outcomes. **⚠ 2026-12-24: that probe is not built; there is no net
+  today (see the correction in §4).**
 - **F-C / F-D — daily-rate-slot accounting under retry.** `rate_limiter.check()`
   runs ONCE per logical call (before the gates), but the DH-904 ladder can issue
   up to 5 HTTP attempts (1 + 4 rungs), plus 1 on an auth rotate-retry, and cancel

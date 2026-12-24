@@ -19,6 +19,11 @@
 #
 # No human intervention required for the PATCH path. The operator's
 # only job is triage the MINOR / MAJOR issues periodically.
+#
+# It also carries `report_red_lanes` (2026-12-24): one issue listing the
+# scheduled test lanes that did not finish green. It is not about
+# dependencies; it lives here because this file runs every night, already
+# files issues, and a new workflow file may carry no shell (shell budget).
 
 name: dep-freshness-nightly
 
@@ -205,3 +210,36 @@ jobs:
           gh label create deps-drift-major --force >/dev/null 2>&1 || true
           num=$(gh issue list --state open --label deps-drift-major --limit 1 --json number --template '{{range .}}{{.number}}{{end}}')
           if [ -n "$num" ]; then gh issue edit "$num" --title "$TITLE" --body-file /tmp/drift-body.md; else gh issue create --title "$TITLE" --body-file /tmp/drift-body.md --label deps --label deps-drift-major; fi
+
+  # 2026-12-24: mutation.yml and bench.yml file no issue, and the other lanes
+  # file theirs under `if: failure()`, which a job killed at its time limit
+  # never reaches (GitHub ends it as cancelled). So a hung nightly test, a
+  # surviving mutant or a confirmed slowdown showed only in the Actions tab.
+  # This reads the finished runs of the last 25 hours and opens (or comments
+  # on) one issue. Honest limits: bench is read on its nightly run only, since
+  # rapid merges replace each other's waiting push run by design; a hung lane
+  # is named only once GitHub has ended it; if this workflow itself does not
+  # run, nothing reports that.
+  report_red_lanes:
+    name: Open an issue for scheduled lanes that did not finish green
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      issues: write
+    steps:
+      - name: Collect red runs and open or update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          SINCE=$(date -u -d '25 hours ago' +%Y-%m-%dT%H:%M:%SZ); : > /tmp/red.md
+          for lane in mutation bench full-test-nightly chaos-nightly fuzz safety; do
+            events='event=schedule&'; if [ "$lane" = mutation ]; then events=; fi
+            gh api "repos/${GH_REPO}/actions/workflows/${lane}.yml/runs?${events}branch=main&status=completed&per_page=30" --template '{{range .workflow_runs}}{{if and (ge .updated_at "'"$SINCE"'") (ne .conclusion "success")}}- {{.name}} ended {{.conclusion}}: {{.html_url}}{{"\n"}}{{end}}{{end}}' >> /tmp/red.md || echo "- ${lane}: its runs could not be read" >> /tmp/red.md
+          done
+          if [ ! -s /tmp/red.md ]; then echo "every scheduled lane that finished since $SINCE is green"; exit 0; fi
+          cat /tmp/red.md; gh label create scheduled-lane-red --color B60205 --force
+          num=$(gh issue list --state open --label scheduled-lane-red --limit 1 --json number --template '{{range .}}{{.number}}{{end}}')
+          if [ -n "$num" ]; then gh issue comment "$num" --body-file /tmp/red.md; else gh issue create --title "Scheduled test lanes did not finish green" --body-file /tmp/red.md --label scheduled-lane-red; fi

@@ -338,40 +338,16 @@ pub async fn ensure_index_constituency_table(questdb_config: &QuestDbConfig) {
     }
 }
 
-/// One-shot marker file path for the ts-pin migration. After the legacy
-/// day-floored `index_constituency` rows are cleared ONCE on a deployment, this
-/// file records the fact so subsequent boots skip the TRUNCATE entirely. To
-/// force a re-run (e.g. after restoring an older QuestDB backup), delete it.
-/// Mirrors the `shadow_persistence` marker-gate convention (`data/state/…`).
-pub const INDEX_CONSTITUENCY_TS_PIN_MARKER_PATH: &str =
-    "data/state/index_constituency_ts_pin_v1.done";
-
-/// PURE marker-gate predicate: should the one-shot ts-pin migration run?
+/// Opens once the boot-prefix task has ensured `index_constituency`: the daily
+/// writers wait for it (bounded) before they append.
 ///
-/// `true` when the marker file is ABSENT (migration not yet done on this
-/// deployment); `false` when PRESENT (already done → skip). Split out so the
-/// one-shot semantics are unit-testable without live QuestDB.
-#[must_use]
-pub fn index_constituency_migration_should_run(marker_path: &std::path::Path) -> bool {
-    match std::fs::read_to_string(marker_path) {
-        Ok(content) => content.trim().is_empty(),
-        Err(_) => true,
-    }
-}
-
-/// Ordering gate for the one-shot ts-pin TRUNCATE migration (FIX 13a,
-/// 2026-07-04).
-///
-/// `TRUNCATE TABLE index_constituency` wipes ALL rows — QuestDB has no
-/// row-level `DELETE ... WHERE feed='dhan'`, so the migration cannot be
-/// feed-scoped. The Groww shared-master writer persists `feed='groww'` rows
-/// into the SAME table from an unordered fire-and-forget boot spawn, so
-/// without ordering the migration could wipe another feed's just-written
-/// rows. Writers of OTHER feeds await this gate (bounded) before their
-/// `index_constituency` append; the migration marks it complete on EVERY
-/// exit path (ran / skipped-via-marker / failed — the failure case is safe
-/// because the marker is not written and the NEXT boot both re-truncates
-/// and re-persists, DEDUP-idempotent).
+/// Until 2026-12-24 it ordered them behind a one-shot
+/// `TRUNCATE TABLE index_constituency` that cleared rows written before the
+/// designated `ts` was pinned (2026-07). That migration is REMOVED: it ran on
+/// this deployment long ago, and it ran again whenever its local marker file
+/// was missing or unreadable, which would have erased every `expired` row of a
+/// table that is never deleted from (SEBI) and that today's lists cannot
+/// rebuild. Rows of a restored old backup now stay; nothing here deletes.
 ///
 /// Instance-testable struct + one process-wide static accessor
 /// ([`index_constituency_migration_gate`]) so unit tests never share global
@@ -379,17 +355,6 @@ pub fn index_constituency_migration_should_run(marker_path: &std::path::Path) ->
 pub struct MigrationGate {
     done: std::sync::atomic::AtomicBool,
     notify: tokio::sync::Notify,
-    /// F15 hardening (2026-07-05): in-process EXACTLY-ONCE latch for the
-    /// TRUNCATE body. The marker FILE alone is not enough — its post-truncate
-    /// write is best-effort, and the migration wrapper is re-invoked on every
-    /// Dhan lane restart in the SAME process (runtime enable / cold-start
-    /// retry). Without this latch a marker-write failure (or the documented
-    /// operator delete-marker re-run procedure) lets a later in-process
-    /// TRUNCATE wipe rows behind a permanently-green gate. `OnceCell` also
-    /// SERIALIZES concurrent invocations (boot-prefix task racing the
-    /// Dhan-lane call): the second caller waits for the single run instead of
-    /// firing a second TRUNCATE.
-    run_once: tokio::sync::OnceCell<()>,
 }
 
 impl MigrationGate {
@@ -399,12 +364,10 @@ impl MigrationGate {
         Self {
             done: std::sync::atomic::AtomicBool::new(false),
             notify: tokio::sync::Notify::new(),
-            run_once: tokio::sync::OnceCell::new(),
         }
     }
 
-    /// Mark the migration COMPLETE (ran, skipped, or failed for this boot)
-    /// and wake every waiter. Idempotent.
+    /// Mark the boot-prefix step COMPLETE and wake every waiter. Idempotent.
     pub fn mark_complete(&self) {
         self.done.store(true, std::sync::atomic::Ordering::Release);
         self.notify.notify_waiters();
@@ -417,14 +380,10 @@ impl MigrationGate {
     }
 
     /// Await the gate with a bounded timeout. `true` = gate opened; `false` =
-    /// timed out (the caller proceeds degrade-safe). Since the F14 hardening
-    /// (2026-07-05) the migration runs process-globally in the boot prefix
-    /// regardless of feed flags, so a timeout no longer means "no truncate can
-    /// run this process" — it means the boot-prefix migration (including its
-    /// quiet QuestDB readiness probe) has not completed yet; the caller's
-    /// append is best-effort and re-persists next boot if the truncate lands
-    /// after it. Registration-before-recheck ordering makes the
-    /// `notify_waiters` wake race-free.
+    /// timed out (the caller decides). A timeout means the boot-prefix task,
+    /// including its quiet QuestDB readiness probe, has not finished yet.
+    /// Registration-before-recheck ordering makes the `notify_waiters` wake
+    /// race-free.
     pub async fn wait(&self, timeout: Duration) -> bool {
         if self.is_complete() {
             return true;
@@ -454,228 +413,6 @@ impl Default for MigrationGate {
 pub fn index_constituency_migration_gate() -> &'static MigrationGate {
     static GATE: std::sync::OnceLock<MigrationGate> = std::sync::OnceLock::new();
     GATE.get_or_init(MigrationGate::new)
-}
-
-/// One-time, marker-gated `TRUNCATE TABLE index_constituency` to clear the
-/// legacy day-floored rows accumulated before the `ts`-pin fix.
-///
-/// Before this fix the designated `ts` was the day-floored IST trading-date
-/// midnight, so each trading day wrote a fresh ~742-row set that DEDUP never
-/// collapsed (the day value was in the key). With `ts` now pinned to epoch 0
-/// the NEW writes UPSERT in place, but the legacy rows (at the old per-day `ts`
-/// values) never get overwritten — they must be cleared ONCE. After the
-/// truncate, the same boot's normal `index_constituency` write rewrites the
-/// current ~742-row set at `ts=0`.
-///
-/// **Degrade-safe** (operator-charter Rule 6 — this is a cold-path master
-/// migration, NOT the ticks/order path):
-/// * marker PRESENT → skip (one-shot).
-/// * TRUNCATE fails / QuestDB down → `error!` (Telegram-routable), the marker
-///   is NOT written so a later healthy boot retries, and boot is NEVER blocked.
-/// * TRUNCATE succeeds → `info!` + write the marker so subsequent boots skip.
-///
-/// MUST be awaited BEFORE the table's normal boot write so the order is
-/// truncate → write. `index_constituency` is fully re-derivable from the
-/// niftyindices/Dhan CSV on every boot, so clearing it loses no record that
-/// was not already reproducible (SEBI-safe, same current-state model as
-/// `instrument_lifecycle`).
-/// FIX 13a (2026-07-04): outer wrapper — the inner body carries the real
-/// logic; the wrapper marks the [`index_constituency_migration_gate`]
-/// complete on EVERY exit path (a future early return in the body can never
-/// forget to open the gate for the waiting Groww writer).
-/// F15 hardening (2026-07-05): the wrapper is now EXACTLY-ONCE per process
-/// via the gate's `run_once` latch — see
-/// [`migrate_index_constituency_truncate_once_with_gate`].
-// WIRING-EXEMPT: boot wiring lives in crates/app/src/index_constituency_boot.rs (boot-prefix task + before the normal write).
-// TEST-EXEMPT: thin delegation to the gate-parameterized fn below, which is unit-tested (skip / run-once / concurrent-single-run).
-pub async fn migrate_index_constituency_truncate_once(questdb_config: &QuestDbConfig) {
-    let _ = migrate_index_constituency_truncate_once_with_gate(
-        questdb_config,
-        index_constituency_migration_gate(),
-    )
-    .await;
-}
-
-/// Outcome of one wrapper invocation — observable so the exactly-once
-/// semantics are unit-testable with a LOCAL gate (never shared global state).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TsPinMigrationOutcome {
-    /// This invocation executed the inner migration body (marker check +
-    /// TRUNCATE attempt). At most ONE invocation per gate ever returns this.
-    Ran,
-    /// The inner body was skipped: the gate was already complete, or another
-    /// invocation ran (or is running — this caller waited for it) the body.
-    Skipped,
-}
-
-/// Gate-parameterized migration wrapper (F15 hardening, 2026-07-05).
-///
-/// Semantics:
-/// * The inner TRUNCATE body executes AT MOST ONCE per gate (per process for
-///   the global gate) — `run_once.get_or_init` both latches and SERIALIZES:
-///   a concurrent second caller WAITS for the single run to finish instead of
-///   racing a second TRUNCATE (which could land after another feed's append).
-/// * The gate is marked complete after the once-cell resolves, on every path.
-/// * A marker-write failure (or operator marker delete) can therefore no
-///   longer re-TRUNCATE in the SAME process behind a green gate; the re-run
-///   happens at the NEXT process boot (fresh gate + once-cell), where the
-///   boot-prefix ordering again puts the truncate before the feed appends.
-pub async fn migrate_index_constituency_truncate_once_with_gate(
-    questdb_config: &QuestDbConfig,
-    gate: &MigrationGate,
-) -> TsPinMigrationOutcome {
-    if gate.is_complete() {
-        tracing::debug!(
-            "index_constituency ts-pin migration already complete in-process — skipping"
-        );
-        return TsPinMigrationOutcome::Skipped;
-    }
-    let mut ran = false;
-    gate.run_once
-        .get_or_init(|| async {
-            migrate_index_constituency_truncate_once_inner(questdb_config).await;
-            ran = true;
-        })
-        .await;
-    gate.mark_complete();
-    if ran {
-        TsPinMigrationOutcome::Ran
-    } else {
-        TsPinMigrationOutcome::Skipped
-    }
-}
-
-// TEST-EXEMPT: network I/O orchestration (live QuestDB TRUNCATE) — see the public wrapper above.
-async fn migrate_index_constituency_truncate_once_inner(questdb_config: &QuestDbConfig) {
-    let marker_path = std::path::Path::new(INDEX_CONSTITUENCY_TS_PIN_MARKER_PATH);
-    let should_run =
-        crate::off_worker::off_worker(|| index_constituency_migration_should_run(marker_path));
-    if !should_run {
-        tracing::debug!(
-            marker = INDEX_CONSTITUENCY_TS_PIN_MARKER_PATH,
-            "index_constituency ts-pin migration already done on this deployment — skipping"
-        );
-        return;
-    }
-
-    let base_url = format!(
-        "http://{}:{}/exec",
-        questdb_config.host, questdb_config.http_port
-    );
-    let client = match Client::builder()
-        .timeout(Duration::from_secs(QUESTDB_EXEC_TIMEOUT_SECS))
-        .build()
-    {
-        Ok(c) => c,
-        Err(err) => {
-            error!(
-                code = tickvault_common::error_code::ErrorCode::StorageGap03AuditWriteFailed
-                    .code_str(),
-                ?err,
-                table = QUESTDB_TABLE_INDEX_CONSTITUENCY,
-                "index_constituency ts-pin migration: HTTP client build failed — \
-                 marker NOT written, will retry next boot"
-            );
-            return;
-        }
-    };
-
-    let truncate_ddl = format!("TRUNCATE TABLE {QUESTDB_TABLE_INDEX_CONSTITUENCY};");
-    match client
-        .get(&base_url)
-        .query(&[("query", truncate_ddl.as_str())])
-        .send()
-        .await
-    {
-        Ok(resp) if resp.status().is_success() => {
-            info!(
-                table = QUESTDB_TABLE_INDEX_CONSTITUENCY,
-                "one-time ts-pin migration: truncated legacy day-floored rows"
-            );
-        }
-        Ok(resp) => {
-            error!(
-                code = tickvault_common::error_code::ErrorCode::StorageGap03AuditWriteFailed.code_str(),
-                table = QUESTDB_TABLE_INDEX_CONSTITUENCY,
-                status = %resp.status(),
-                "index_constituency ts-pin migration: TRUNCATE non-2xx — \
-                 marker NOT written, will retry next boot"
-            );
-            return;
-        }
-        Err(err) => {
-            error!(
-                code = tickvault_common::error_code::ErrorCode::StorageGap03AuditWriteFailed
-                    .code_str(),
-                ?err,
-                table = QUESTDB_TABLE_INDEX_CONSTITUENCY,
-                "index_constituency ts-pin migration: TRUNCATE request failed — \
-                 marker NOT written, will retry next boot"
-            );
-            return;
-        }
-    }
-
-    // Best-effort durable marker write (off-worker: write_fresh -> rename ->
-    // sync_directory) so subsequent boots skip the TRUNCATE and a host crash
-    // never leaves a 0-byte marker. If it can't be written, the migration just
-    // repeats next boot (harmless — the table is immediately rewritten from CSV).
-    enum MarkerWriteErr {
-        CreateDir(std::io::Error),
-        Write(std::io::Error),
-    }
-    let write_res = crate::off_worker::off_worker(|| -> Result<(), MarkerWriteErr> {
-        if let Some(parent) = marker_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(MarkerWriteErr::CreateDir)?;
-        }
-        let mut tmp_name = marker_path
-            .file_name()
-            .map(std::ffi::OsStr::to_os_string)
-            .unwrap_or_else(|| std::ffi::OsString::from("marker"));
-        tmp_name.push(".tmp");
-        let tmp = marker_path.with_file_name(tmp_name);
-        crate::wal_applied_watermark::write_fresh(
-            &tmp,
-            "index_constituency ts-pin migration — legacy day-floored rows cleared on this deployment.\n".as_bytes(),
-        )
-        .and_then(|()| std::fs::rename(&tmp, marker_path))
-        .and_then(|()| {
-            if let Some(parent) = marker_path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                crate::seal_spill::sync_directory(parent)?;
-            }
-            Ok(())
-        })
-        .map_err(MarkerWriteErr::Write)
-    });
-    match write_res {
-        Ok(()) => {
-            info!(
-                path = INDEX_CONSTITUENCY_TS_PIN_MARKER_PATH,
-                "index_constituency ts-pin migration complete — marker written"
-            );
-        }
-        Err(MarkerWriteErr::CreateDir(err)) => {
-            let parent = marker_path
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new("."));
-            warn!(
-                ?err,
-                path = %parent.display(),
-                "index_constituency ts-pin migration: failed to create data/state/ dir for marker"
-            );
-        }
-        Err(MarkerWriteErr::Write(err)) => {
-            warn!(
-                ?err,
-                path = INDEX_CONSTITUENCY_TS_PIN_MARKER_PATH,
-                "index_constituency ts-pin migration: failed to write marker (will repeat next boot)"
-            );
-        }
-    }
 }
 
 /// Write one `index_constituency` row into an ILP [`Buffer`]. PURE builder
@@ -769,6 +506,37 @@ pub async fn append_index_constituency_rows(
     Ok(())
 }
 
+/// Rows the rebalance-expiry pass must leave alone because the build that ran
+/// has no evidence about them (2026-12-24 audit): a list that did not arrive
+/// says nothing about its members, and a member that was listed but did not
+/// join the instrument master is still a member.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExpiryExemptions<'a> {
+    /// Indices whose list failed today, named as `index_name` stores them.
+    pub index_names: &'a [String],
+    /// ISINs listed today that did not resolve to an instrument.
+    pub isins: &'a [String],
+}
+
+/// ` AND <column> NOT IN ('a', 'b')`, or nothing for an empty list. Values
+/// get the writer's own symbol cleaning, so they match what is stored, and
+/// then the SQL quoting every other literal here gets. Pure.
+fn not_in_clause(column: &str, values: &[String]) -> String {
+    if values.is_empty() {
+        return String::new();
+    }
+    let list: Vec<String> = values
+        .iter()
+        .map(|v| {
+            format!(
+                "'{}'",
+                sanitize_audit_string(sanitize_ilp_symbol(v).as_ref())
+            )
+        })
+        .collect();
+    format!(" AND {column} NOT IN ({})", list.join(", "))
+}
+
 /// Build the rebalance-expiry `UPDATE` for one `(feed, dry_run)` build.
 ///
 /// Pure + unit-tested; [`mark_missing_index_constituents_expired`] is the thin
@@ -793,20 +561,30 @@ pub async fn append_index_constituency_rows(
 /// vanished), and would let a `--dry-run-universe` boot expire real production
 /// rows — breaking the §27 dry-run isolation. Both are fail-closed here: a
 /// build can only ever expire rows it is itself responsible for.
+///
+/// ## Why it takes `exempt` (2026-12-24)
+///
+/// Up to 4 of the ~49 lists may fail and the build still passes. Without the
+/// exemption every member of a missing list was marked as having left its
+/// index that day, and so was a listed member whose ISIN did not join.
 #[must_use]
 pub fn build_index_constituency_expiry_sql(
     feed: &str,
     dry_run: bool,
     today_ist_nanos: i64,
+    exempt: ExpiryExemptions<'_>,
 ) -> String {
     let today_micros = today_ist_nanos / 1_000;
     let feed_symbol = sanitize_audit_string(sanitize_ilp_symbol(feed).as_ref());
+    let keep_lists = not_in_clause("index_name", exempt.index_names);
+    let keep_members = not_in_clause("isin", exempt.isins);
     format!(
         "UPDATE {QUESTDB_TABLE_INDEX_CONSTITUENCY} \
          SET status = '{INDEX_CONSTITUENCY_STATUS_EXPIRED}', expired_date = {today_micros} \
          WHERE status = '{INDEX_CONSTITUENCY_STATUS_ACTIVE}' \
          AND feed = '{feed}' AND dry_run = {dry_run} \
-         AND (last_seen_date IS NULL OR last_seen_date < {today_micros});",
+         AND (last_seen_date IS NULL OR last_seen_date < {today_micros})\
+         {keep_lists}{keep_members};",
         feed = feed_symbol
     )
 }
@@ -817,7 +595,9 @@ pub fn build_index_constituency_expiry_sql(
 /// same build. Calling it after a partial or failed write would read that
 /// failure as "these stocks left their index" and expire live constituents —
 /// the caller therefore gates on the write's `Ok`, and the gating is what makes
-/// this safe rather than anything inside this function.
+/// this safe rather than anything inside this function. A build that passed
+/// with a few lists missing names them in `exempt`, with the ISINs it could
+/// not resolve ([`ExpiryExemptions`]).
 ///
 /// Never deletes (SEBI point-in-time, §25) and never touches another feed's or
 /// the other `dry_run` half's rows. Idempotent: a second run matches nothing,
@@ -835,6 +615,7 @@ pub async fn mark_missing_index_constituents_expired(
     feed: &str,
     dry_run: bool,
     today_ist_nanos: i64,
+    exempt: ExpiryExemptions<'_>,
 ) {
     let base_url = format!(
         "http://{}:{}/exec",
@@ -858,7 +639,7 @@ pub async fn mark_missing_index_constituents_expired(
             return;
         }
     };
-    let sql = build_index_constituency_expiry_sql(feed, dry_run, today_ist_nanos);
+    let sql = build_index_constituency_expiry_sql(feed, dry_run, today_ist_nanos, exempt);
     match client
         .get(&base_url)
         .query(&[("query", sql.as_str())])
@@ -868,7 +649,11 @@ pub async fn mark_missing_index_constituents_expired(
         Ok(resp) if resp.status().is_success() => {
             info!(
                 table = QUESTDB_TABLE_INDEX_CONSTITUENCY,
-                feed, dry_run, "index_constituency rebalance-expiry pass applied"
+                feed,
+                dry_run,
+                exempt_lists = exempt.index_names.len(),
+                exempt_members = exempt.isins.len(),
+                "index_constituency rebalance-expiry pass applied"
             );
         }
         Ok(resp) => {
@@ -1049,6 +834,7 @@ mod tests {
             INDEX_CONSTITUENCY_FEED_DHAN,
             false,
             1_780_000_000_000_000_000,
+            ExpiryExemptions::default(),
         )
         .await;
     }
@@ -1064,8 +850,51 @@ mod tests {
             INDEX_CONSTITUENCY_FEED_DHAN,
             true,
             1_780_000_000_000_000_000,
+            ExpiryExemptions::default(),
         )
         .await;
+    }
+
+    /// The expiry statement of a build with every list and member present.
+    fn expiry_sql(dry_run: bool, today_ist_nanos: i64) -> String {
+        build_index_constituency_expiry_sql(
+            INDEX_CONSTITUENCY_FEED_DHAN,
+            dry_run,
+            today_ist_nanos,
+            ExpiryExemptions::default(),
+        )
+    }
+
+    /// Regression (2026-12-24 audit): one failed list of 49 passes the build,
+    /// and the pass then marked every member of that index as having left it.
+    /// The missing list, and a listed member that did not resolve, are now
+    /// kept; with nothing missing the statement is unchanged.
+    #[test]
+    fn test_build_index_constituency_expiry_sql_keeps_a_failed_lists_members() {
+        let lists = ["Nifty Bank".to_owned(), "Nifty Oil & Gas".to_owned()];
+        let isins = ["INE002A01018".to_owned()];
+        let sql = build_index_constituency_expiry_sql(
+            INDEX_CONSTITUENCY_FEED_DHAN,
+            false,
+            0,
+            ExpiryExemptions {
+                index_names: &lists,
+                isins: &isins,
+            },
+        );
+        let lists_clause = format!(
+            " AND index_name NOT IN ('{}', '{}')",
+            sanitize_ilp_symbol(&lists[0]),
+            sanitize_ilp_symbol(&lists[1])
+        );
+        assert!(sql.contains(&lists_clause), "{sql}");
+        assert!(sql.ends_with(" AND isin NOT IN ('INE002A01018');"), "{sql}");
+        assert!(sql.contains("last_seen_date < 0) AND index_name"), "{sql}");
+        assert!(!expiry_sql(false, 0).contains("NOT IN"));
+        assert!(expiry_sql(false, 0).ends_with("last_seen_date < 0);"));
+        // A quote can never close the literal early.
+        let quoted = ["x' OR '1'='1".to_owned()];
+        assert!(!not_in_clause("isin", &quoted).contains("x' OR"));
     }
 
     /// The NULL arm is the whole reason a legacy table converges. `NULL < x` is
@@ -1075,7 +904,7 @@ mod tests {
     /// is why it gets its own test rather than riding along in a broader one.
     #[test]
     fn test_build_index_constituency_expiry_sql_matches_null_last_seen_date() {
-        let sql = build_index_constituency_expiry_sql(INDEX_CONSTITUENCY_FEED_DHAN, false, 0);
+        let sql = expiry_sql(false, 0);
         assert!(
             sql.contains("last_seen_date IS NULL"),
             "legacy rows carry a NULL last_seen_date and NULL < x is NULL, so \
@@ -1094,7 +923,7 @@ mod tests {
     /// breaking §27 isolation.
     #[test]
     fn test_expiry_sql_is_scoped_by_feed_and_dry_run() {
-        let sql = build_index_constituency_expiry_sql(INDEX_CONSTITUENCY_FEED_DHAN, false, 0);
+        let sql = expiry_sql(false, 0);
         assert!(
             sql.contains("feed = 'dhan'"),
             "must not expire another feed's rows: {sql}"
@@ -1104,7 +933,7 @@ mod tests {
             "must not let a dry-run build expire production rows: {sql}"
         );
 
-        let dry = build_index_constituency_expiry_sql(INDEX_CONSTITUENCY_FEED_DHAN, true, 0);
+        let dry = expiry_sql(true, 0);
         assert!(
             dry.contains("dry_run = true"),
             "and symmetrically, a real build must not expire dry-run rows: {dry}"
@@ -1116,7 +945,7 @@ mod tests {
     /// which is the one fact the SEBI point-in-time record needs from this row.
     #[test]
     fn test_expiry_sql_is_idempotent_by_targeting_active_rows_only() {
-        let sql = build_index_constituency_expiry_sql(INDEX_CONSTITUENCY_FEED_DHAN, false, 0);
+        let sql = expiry_sql(false, 0);
         assert!(
             sql.contains("WHERE status = 'active'"),
             "a second pass must match nothing, preserving the first expiry date: {sql}"
@@ -1133,7 +962,7 @@ mod tests {
     #[test]
     fn test_expiry_sql_converts_nanos_to_micros() {
         let nanos = 1_780_000_000_000_000_000_i64;
-        let sql = build_index_constituency_expiry_sql(INDEX_CONSTITUENCY_FEED_DHAN, false, nanos);
+        let sql = expiry_sql(false, nanos);
         let micros = nanos / 1_000;
         assert!(
             sql.contains(&micros.to_string()),
@@ -1320,57 +1149,22 @@ mod tests {
         );
     }
 
+    /// Regression (2026-12-24): a missing or unreadable marker file made boot
+    /// TRUNCATE this never-delete table. No statement here may remove a row.
     #[test]
-    fn test_index_constituency_migration_should_run_only_when_marker_absent() {
-        // Pure marker-gate predicate: absent → run; present → skip.
-        let dir = std::env::temp_dir().join(format!(
-            "tv_idxconst_mig_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&dir).expect("mk tmp dir");
-        let marker = dir.join("index_constituency_ts_pin_v1.done");
-
-        // Absent → should run.
-        assert!(
-            index_constituency_migration_should_run(&marker),
-            "migration must run when marker is absent"
-        );
-
-        // Crash-truncated 0-byte or whitespace-only marker → must still run.
-        std::fs::write(&marker, b"").expect("write empty marker");
-        assert!(
-            index_constituency_migration_should_run(&marker),
-            "migration must re-run when marker is 0 bytes"
-        );
-        std::fs::write(&marker, b"   \n").expect("write whitespace marker");
-        assert!(
-            index_constituency_migration_should_run(&marker),
-            "migration must re-run when marker is whitespace-only"
-        );
-
-        // Present with non-empty content → should skip.
-        std::fs::write(&marker, b"done").expect("write marker");
-        assert!(
-            !index_constituency_migration_should_run(&marker),
-            "migration must skip when marker is present"
-        );
-
-        // Cleanup (best-effort).
-        let _ = std::fs::remove_file(&marker);
-        let _ = std::fs::remove_dir(&dir);
-    }
-
-    #[test]
-    fn test_marker_path_is_under_data_state() {
-        // Mirrors the shadow_persistence marker convention.
-        assert_eq!(
-            INDEX_CONSTITUENCY_TS_PIN_MARKER_PATH,
-            "data/state/index_constituency_ts_pin_v1.done"
-        );
+    fn test_regression_index_constituency_is_never_truncated() {
+        let src = include_str!("index_constituency_persistence.rs");
+        let production = src.split("\nmod tests {").next().unwrap_or_default();
+        let code: String = production
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .to_ascii_uppercase();
+        assert!(code.contains("UPDATE {"), "the scan must see the SQL");
+        for removal in ["TRUNCATE", "DROP TABLE", "DROP PARTITION", "DELETE FROM"] {
+            assert!(!code.contains(removal), "{removal} in production code");
+        }
     }
 
     #[test]
@@ -1437,11 +1231,6 @@ mod tests {
         assert_eq!(a, b, "accessor must return the same process-wide instance");
     }
 
-    // ── F15 hardening (2026-07-05): exactly-once wrapper semantics ──
-    // All tests use a LOCAL gate + an unreachable QuestDB config, so the inner
-    // body's TRUNCATE attempt fails fast (connect refused on 127.0.0.1:1) and
-    // never touches a live database or writes the marker file.
-
     fn unreachable_questdb() -> QuestDbConfig {
         QuestDbConfig {
             host: "127.0.0.1".to_owned(),
@@ -1449,69 +1238,6 @@ mod tests {
             pg_port: 1,
             ilp_port: 1,
         }
-    }
-
-    #[tokio::test]
-    async fn test_with_gate_skips_when_gate_already_complete() {
-        let gate = MigrationGate::new();
-        gate.mark_complete();
-        let outcome =
-            migrate_index_constituency_truncate_once_with_gate(&unreachable_questdb(), &gate).await;
-        assert_eq!(
-            outcome,
-            TsPinMigrationOutcome::Skipped,
-            "a pre-complete gate must short-circuit without running the inner body"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_with_gate_runs_once_then_skips() {
-        let gate = MigrationGate::new();
-        let cfg = unreachable_questdb();
-        let first = migrate_index_constituency_truncate_once_with_gate(&cfg, &gate).await;
-        assert_eq!(
-            first,
-            TsPinMigrationOutcome::Ran,
-            "first call runs the body"
-        );
-        assert!(gate.is_complete(), "gate marked after the single run");
-        // F15 pin: even though the inner run FAILED (unreachable host — marker
-        // never written), a second in-process invocation must NOT re-run the
-        // TRUNCATE body behind the now-green gate.
-        let second = migrate_index_constituency_truncate_once_with_gate(&cfg, &gate).await;
-        assert_eq!(
-            second,
-            TsPinMigrationOutcome::Skipped,
-            "F15 regression: in-process re-invocation re-ran the TRUNCATE body"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_with_gate_concurrent_callers_single_run() {
-        let gate = std::sync::Arc::new(MigrationGate::new());
-        let cfg = std::sync::Arc::new(unreachable_questdb());
-        let spawn = |gate: std::sync::Arc<MigrationGate>, cfg: std::sync::Arc<QuestDbConfig>| {
-            tokio::spawn(async move {
-                migrate_index_constituency_truncate_once_with_gate(&cfg, &gate).await
-            })
-        };
-        let a = spawn(std::sync::Arc::clone(&gate), std::sync::Arc::clone(&cfg));
-        let b = spawn(std::sync::Arc::clone(&gate), std::sync::Arc::clone(&cfg));
-        let (ra, rb) = (a.await, b.await);
-        let outcomes = [
-            ra.unwrap_or(TsPinMigrationOutcome::Skipped),
-            rb.unwrap_or(TsPinMigrationOutcome::Skipped),
-        ];
-        let ran = outcomes
-            .iter()
-            .filter(|o| **o == TsPinMigrationOutcome::Ran)
-            .count();
-        assert_eq!(
-            ran, 1,
-            "exactly ONE concurrent caller may execute the TRUNCATE body \
-             (OnceCell serializes; the other waits then skips), got {outcomes:?}"
-        );
-        assert!(gate.is_complete(), "gate marked after the serialized run");
     }
 
     // ── pub-fn ratchet heal (2026-07-05): name-matched tests for the three
@@ -1556,34 +1282,18 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_migrate_index_constituency_truncate_once_with_gate_opens_gate_for_waiters() {
-        // The FIX 13a contract: the wrapper opens the gate on EVERY exit path
-        // — including an inner-body FAILURE (unreachable QuestDB here) — so a
-        // waiting other-feed writer's wait() returns true immediately after,
-        // instead of burning its full bounded timeout.
-        let gate = MigrationGate::new();
-        let outcome =
-            migrate_index_constituency_truncate_once_with_gate(&unreachable_questdb(), &gate).await;
-        assert_eq!(
-            outcome,
-            TsPinMigrationOutcome::Ran,
-            "fresh gate runs the body"
-        );
-        assert!(
-            gate.wait(std::time::Duration::from_millis(1)).await,
-            "gate must be open for waiters immediately after the wrapper returns, \
-             even when the inner TRUNCATE failed"
-        );
-    }
-
     /// Wave-30: `build_index_constituency_expiry_sql` must sanitize `'`, `;`,
     /// and `--` so a hostile `feed` cannot break out of the single-quoted SQL
     /// literal or comment out the `dry_run` predicate.
     #[test]
     fn test_wave30_build_index_constituency_expiry_sql_blocks_sql_injection() {
         let hostile = "dhan' OR 1=1; DROP TABLE index_constituency; --";
-        let sql = build_index_constituency_expiry_sql(hostile, true, 1_770_000_000_000_000_000);
+        let sql = build_index_constituency_expiry_sql(
+            hostile,
+            true,
+            1_770_000_000_000_000_000,
+            ExpiryExemptions::default(),
+        );
         // Extract the text inside `AND feed = '<here>' AND dry_run = true`.
         let after_feed = sql
             .split("AND feed = '")
@@ -1616,7 +1326,12 @@ mod tests {
             "only one trailing statement terminator allowed: {sql}"
         );
         // Normal feed names pass through untouched.
-        let clean = build_index_constituency_expiry_sql("dhan", false, 1_770_000_000_000_000_000);
+        let clean = build_index_constituency_expiry_sql(
+            "dhan",
+            false,
+            1_770_000_000_000_000_000,
+            ExpiryExemptions::default(),
+        );
         assert!(
             clean.contains("AND feed = 'dhan' AND dry_run = false"),
             "{clean}"

@@ -2126,7 +2126,14 @@ pub(crate) async fn replay_cas_dlq_dir(
 
         total_replayed = total_replayed.saturating_add(file_replayed);
 
-        if !flush_below_floor_cas_dlq_buf(&cas_dlq_dir, &path, &mut below_floor_buf) {
+        // 2026-12-24 audit: a file the stopped refusal streak keeps staged
+        // stays where it is with its offset unmoved, so these lines are still
+        // in it and are read again next round. Appended here, the same lines
+        // grew `<name>.below-floor-lines`, and with it the directory cap,
+        // every round.
+        if whole_file_refused.is_some_and(cas_dlq_quarantine_streak_stopped_for) {
+            below_floor_buf.clear();
+        } else if !flush_below_floor_cas_dlq_buf(&cas_dlq_dir, &path, &mut below_floor_buf) {
             break;
         }
 
@@ -3637,6 +3644,75 @@ mod tests {
         for p in &seeded {
             forget_cas_dlq_resume_offset(p);
         }
+        cas_dlq_reset_quarantine_streak();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// Regression (2026-12-24 audit, id 12): a file kept staged by the stopped
+    /// refusal streak does not append its below-floor lines again each round.
+    #[tokio::test]
+    async fn test_streak_stopped_file_never_regrows_its_below_floor_lines() {
+        let _streak_guard = CAS_DLQ_STREAK_TEST_LOCK.lock().await;
+        cas_dlq_reset_quarantine_streak();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tv-cas-dlq-below-floor-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let spill_ticks = tmp_dir.join("spill").join("ticks");
+        let cas_dir = dlq_root_from_spill_dir(&spill_ticks).join(CAS_DLQ_SUBDIR);
+        let replaying_dir = cas_dir.join(CAS_DLQ_REPLAYING_SUBDIR);
+        fs::create_dir_all(&spill_ticks).expect("spill ticks");
+        fs::create_dir_all(&replaying_dir).expect("replaying dir");
+
+        // One row below the floor and one above it.
+        let floor_unix_nanos = 1_790_000_000_000_000_000_i64;
+        let mut stock = CasStockRow::from_wire(
+            1333,
+            1,
+            1_795_447_800_000_000_000,
+            101,
+            817.80,
+            100,
+            200,
+            -100,
+            817.60,
+            true,
+            [MarketDepthLevel::default(); 5],
+        )
+        .expect("stock");
+        let mut lines = Vec::new();
+        for ts_ist_nanos in [1_700_000_000_000_000_000_i64, stock.ts_ist_nanos] {
+            stock.ts_ist_nanos = ts_ist_nanos;
+            let record = stock_record("dhan", &stock, "below_floor_test");
+            lines.extend_from_slice(&serde_json::to_vec(&record).expect("json"));
+            lines.push(b'\n');
+        }
+        let path = replaying_dir.join("cas_v1-20261219-0000.ndjson");
+        fs::write(&path, &lines).expect("seed");
+
+        while !cas_dlq_quarantine_streak_stopped_for(400) {
+            let _ = cas_dlq_record_quarantine_streak(400);
+        }
+        let url = spawn_mock_write_server("HTTP/1.1 400 Bad Request").await;
+        let client = crate::http_client::build_probe_client(10).expect("client");
+        let view = SpillSinkView {
+            market_data_floor_unix_nanos: Some(floor_unix_nanos),
+            ..test_view(EnsuredTables::ALL, false)
+        };
+        for _ in 0..3 {
+            let _ = replay_cas_dlq_dir(&spill_ticks, &url, &client, &view).await;
+            assert!(path.exists(), "kept staged while the refusal streak lasts");
+            assert_eq!(fs::read(&path).expect("read"), lines, "nothing removed");
+        }
+        let (below_floor_files, _) =
+            scan_dir_stats(&cas_dir.join(CAS_DLQ_QUARANTINE_SUBDIR), 0, |name| {
+                name.ends_with(".below-floor-lines")
+            });
+        assert_eq!(below_floor_files, 0, "the kept file still holds the line");
+
+        forget_cas_dlq_resume_offset(&path);
         cas_dlq_reset_quarantine_streak();
         let _ = fs::remove_dir_all(&tmp_dir);
     }

@@ -65,9 +65,11 @@
 //!   (`/opt/tickvault` under systemd), as every other `data/state/*` file
 //!   is: a repair tool run from another directory (an SSM shell) must pass
 //!   the app's folders, or its `.done` is never seen and the day stays held;
-//! - no production code writes a `.done` yet (the repair tool, PR-4); until
-//!   then a hand hold is an EMPTY `data/state/held-days/<date>.hold` (it
-//!   reads as damaged, which holds), released only by removing the file;
+//! - the only code that ever wrote a `.done` is the 2026-11-20 repair, which
+//!   ran on 2026-11-22 and now refuses to run. So NO tool can release a day
+//!   held later, by hand or by the feed-time page: it stays held until a new
+//!   repair is built or its `.hold` file is removed. A hand hold is an EMPTY
+//!   `data/state/held-days/<date>.hold` (it reads as damaged, which holds);
 //! - a `.done` releases the export at once, whatever the binary: the repair
 //!   tool must not write it before the manifest change (PR-5) is deployed;
 //! - `market_depth*` of a held day is not held, so it is archived (unordered,

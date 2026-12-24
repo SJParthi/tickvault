@@ -977,10 +977,11 @@ const JS_VOLUME_BUDGET: &[(&str, usize)] = &[
     // 235 → 301 on 2026-10-30: the F&O stocks movers section (PR #2141),
     // owner-approved in rust-only-forever-lock-2026-07-19.md §0.15.
     // 301 → 275 the same day: the speed-and-health panel compacted the script.
-    ("crates/api/src/handlers/dashboard_page.rs", 275),
+    // 275 → 273 on 2026-12-24: one row helper reused; every read has a time limit.
+    ("crates/api/src/handlers/dashboard_page.rs", 273),
     ("crates/api/src/handlers/feeds_page.rs", 226),
     // Stocks and Telegram read-only entry, measured in rust-only-forever-lock §0.24.
-    ("crates/aws-lambdas/src/operator_control_console.html", 661),
+    ("crates/aws-lambdas/src/operator_control_console.html", 659),
 ];
 
 /// Inline event-handler attributes (`onclick=`, `onerror=`, …) per file.
@@ -1466,7 +1467,8 @@ const JS_BYTE_BUDGET: &[(&str, usize)] = &[
     // owner-approved in rust-only-forever-lock-2026-07-19.md §0.15.
     // 12,194 → 11,014 the same day: the speed-and-health panel compacted the script.
     // 11,014 → 10,953 on review: both token-gated reads share one guard.
-    ("crates/api/src/handlers/dashboard_page.rs", 10_953),
+    // 10,953 → 10,906 on 2026-12-24: one row helper reused; every read has a time limit.
+    ("crates/api/src/handlers/dashboard_page.rs", 10_906),
     ("crates/api/src/handlers/feeds_page.rs", 9_720),
     // Requested Stocks reference view, 2026-11-02; measured scope in §0.17.
     // 34,530 → 34,714 on 2026-11-03: the movers date and time selection,
@@ -1479,9 +1481,11 @@ const JS_BYTE_BUDGET: &[(&str, usize)] = &[
     // 34,696 → 35,000 on 2026-11-17: the key is remembered in this browser for
     // 30 days (owner card "Remember 30 days"), rust-only-forever-lock §0.20.
     // Telegram read-only entry and session expiry (§0.24, 2026-11-26).
+    // 53,057 → 53,053 on 2026-12-24: the overview cards re-read once a minute,
+    // paid for by moving script comments to the notes block.
     (
         "crates/aws-lambdas/src/operator_control_console.html",
-        53_057,
+        53_053,
     ),
 ];
 

@@ -283,6 +283,7 @@ variable "muhurat_sessions" {
   }))
   default = [
     { date = "2026-11-08", session_start_ist = "14:05", session_end_ist = "15:40" },
+    { date = "2027-10-29", session_start_ist = "", session_end_ist = "" },
   ]
 
   validation {

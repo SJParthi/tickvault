@@ -21,12 +21,14 @@
 //! ```
 
 pub mod coalescer;
+mod data_plan;
 pub mod episode;
 pub mod events;
 pub mod feed_badge;
 pub mod position_check;
 pub mod service;
 pub mod source_badge;
+mod strict_init_retry;
 pub mod summary_writer;
 pub(crate) mod urgent_redelivery;
 

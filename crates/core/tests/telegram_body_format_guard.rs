@@ -142,7 +142,7 @@ fn guard_daily_cards_carry_the_compact_date() {
     );
     let body = tf_pass().to_message();
     assert!(
-        body.contains("Timeframe check 3:40 PM \u{b7} 15 Jul"),
+        body.contains("Timeframe check 3:45 PM \u{b7} 15 Jul"),
         "TF pass one-liner must carry the compact date: {body}"
     );
 }

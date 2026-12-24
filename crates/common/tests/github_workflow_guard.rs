@@ -590,6 +590,111 @@ fn r20_no_workflow_publishes_the_operator_key() {
     );
 }
 
+/// 2026-12-24: `allow_write` off was only a sentence in the prompt; the token
+/// kept push and workflow-dispatch rights. It now picks a job whose token has
+/// neither.
+#[test]
+fn test_regression_mobile_command_without_write_gets_a_read_only_token() {
+    let wf = read(".github/workflows/claude-mobile-command.yml");
+    assert_contains(&wf, "\npermissions: {}\n", "no token by default");
+    let (_, jobs) = wf.split_once("\njobs:\n").expect("jobs present");
+    let (read_only, write) = jobs
+        .split_once("\n  execute:\n")
+        .expect("read-only job, then the write job");
+    assert_contains(
+        read_only,
+        "  execute_read_only:\n",
+        "the first job is read-only",
+    );
+    assert_contains(
+        read_only,
+        "\n    if: ${{ !inputs.allow_write }}\n",
+        "runs when writes are off",
+    );
+    assert_contains(
+        write,
+        "\n    if: ${{ inputs.allow_write }}\n",
+        "runs only when writes are on",
+    );
+    let granted: Vec<&str> = read_only
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.contains(": write"))
+        .collect();
+    assert_eq!(
+        granted,
+        ["issues: write   # answers and clarification issues"]
+    );
+    assert!(!read_only.contains("id-token"));
+    for job in [read_only, write] {
+        assert_contains(job, "prompt: ${{ env.MOBILE_PROMPT }}", "one shared prompt");
+    }
+}
+
+/// 2026-12-24: a shared concurrency group kept only the newest waiting run, and
+/// a bot merge fires no push run, so both lost the merge's mutation run.
+#[test]
+fn test_regression_every_merge_gets_its_own_mutation_run() {
+    let wf = read(MUTATION_WORKFLOW);
+    let changed = "(github.event_name == 'push' || inputs.changed_lines_only)";
+    assert_contains(
+        &wf,
+        &format!("group: mutation-${{{{ {changed} && github.sha || 'sweep' }}}}"),
+        "one group per commit, and one for the full sweep",
+    );
+    assert_contains(
+        &wf,
+        "if [ \"$CHANGED_LINES_ONLY\" = \"true\" ]; then",
+        "a catch-up dispatch takes the changed-lines path, not the full sweep",
+    );
+    assert_contains(
+        &wf,
+        "CHANGED_LINES_ONLY: ${{ github.event_name == 'push' || inputs.changed_lines_only }}",
+        "the script reads the same condition as the shard count",
+    );
+    let catchup = read(".github/workflows/postmerge-catchup.yml");
+    for needle in [
+        "terraform-apply.yml mutation.yml; do",
+        "if [ \"${wf}\" = \"mutation.yml\" ] && [ \"${mut_touched}\" -eq 0 ]; then",
+        "if [ \"$wf\" = mutation.yml ]; then dispatch_inputs=(-f changed_lines_only=true); fi",
+        "grep -cE '^crates/(core|trading|common)/.*\\.rs$'",
+    ] {
+        assert_contains(&catchup, needle, "catch-up dispatches the mutation lane");
+    }
+}
+
+/// 2026-12-24: a job killed at its time limit ends as cancelled, so an
+/// `if: failure()` issue step never runs, and mutation and bench file none.
+#[test]
+fn test_regression_scheduled_lanes_that_end_red_open_an_issue() {
+    let wf = read(".github/workflows/dep-freshness-nightly.yml");
+    let (_, job) = wf
+        .split_once("\n  report_red_lanes:\n")
+        .expect("report job present");
+    for lane in [
+        "mutation",
+        "bench",
+        "full-test-nightly",
+        "chaos-nightly",
+        "fuzz",
+        "safety",
+    ] {
+        assert_contains(job, &format!(" {lane}"), "every scheduled lane is read");
+        let file = read(&format!(".github/workflows/{lane}.yml"));
+        assert_contains(&file, "\n  schedule:\n", "the lane is scheduled");
+    }
+    assert_contains(
+        job,
+        "(ne .conclusion \"success\")",
+        "any end but success counts, a timeout included",
+    );
+    assert_contains(job, "issues: write", "the job may open an issue");
+    assert!(
+        !job.contains("    needs:"),
+        "a failed dependency scan must not hide a red lane"
+    );
+}
+
 /// Audit PR36b (2026-09-27): a manual deploy could be started from any
 /// branch and reach the prod environment, shipping a commit that never
 /// passed All Green. The deploy workflow's preflight refuses a manual run
@@ -692,7 +797,7 @@ fn mutation_weekly_sweep_is_sharded_with_a_timeout_it_can_finish_in() {
     );
     assert_contains(
         &wf,
-        "MUTATION_SHARDS: ${{ github.event_name == 'push' && 1 || 32 }}",
+        "MUTATION_SHARDS: ${{ (github.event_name == 'push' || inputs.changed_lines_only) && 1 || 32 }}",
         "mutation shard count matches the matrix",
     );
     assert_contains(
@@ -712,7 +817,7 @@ fn mutation_weekly_sweep_is_sharded_with_a_timeout_it_can_finish_in() {
     );
     assert_contains(
         &wf,
-        "timeout-minutes: ${{ github.event_name == 'push' && 60 || 350 }}",
+        "timeout-minutes: ${{ (github.event_name == 'push' || inputs.changed_lines_only) && 60 || 350 }}",
         "scheduled shards get the long timeout",
     );
     assert_contains(

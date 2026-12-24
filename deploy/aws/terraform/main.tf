@@ -353,13 +353,19 @@ resource "aws_iam_role_policy" "tv_instance" {
       {
         # Explicit Deny: only CI deploy-aws.yml may upload release artifacts
         # under deploys/*; the EC2 host must only read them, never overwrite.
+        # Same for strategy-recipes/* (2026-12-24): brutex publishes there and
+        # tickvault only lists and reads (brutex-strategy-host-2026-10-29.md
+        # section 2); the whole-bucket grant above would allow a write.
         Effect = "Deny"
         Action = [
           "s3:PutObject",
           "s3:DeleteObject",
           "s3:DeleteObjectVersion",
         ]
-        Resource = "arn:aws:s3:::tv-${var.environment}-cold/deploys/*"
+        Resource = [
+          "arn:aws:s3:::tv-${var.environment}-cold/deploys/*",
+          "arn:aws:s3:::tv-${var.environment}-cold/strategy-recipes/*",
+        ]
       },
       {
         # Plan item LF-7 (2026-11-12, owner Quote 57): the daily live paper fill

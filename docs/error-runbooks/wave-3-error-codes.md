@@ -40,6 +40,14 @@ Sources of drops, in order of likelihood:
    NOT on `tv_telegram_dropped_total`, so it never trips the Telegram drop
    alarm. Prometheus only, no page. Triage: SNS spend limit, the SMS
    sandbox, and the phone number in SSM.
+   **Since 2026-12-24:** `reason="unavailable"` counts each copy skipped
+   because SMS is switched on (`sns_enabled = true`) but the phone number
+   could not be read at boot. It is counted, not logged per page: the boot
+   `warn!` "SNS phone-number SSM fetch failed" names the AWS code
+   (`ParameterNotFound` = no number is stored; `AccessDeniedException` = the
+   box may not read it), and the start-up line's `sms_active` says whether
+   SMS works. Fix: store `/tickvault/<env>/sns/phone-number` and restart, or
+   set `sns_enabled = false`.
 
 **Since 2026-10-11 (PR47):** a 429 from Telegram is retried after the
 `retry_after` Telegram names (capped at 30 s), not after 100 ms, and the

@@ -349,10 +349,18 @@ where
             total_checked = report.total_checked,
             "OMS-GAP-02: RECONCILIATION COMPLETE — issues found (see above for details)"
         );
+    } else if report.missing_from_oms > 0 {
+        // Never "no mismatches" (2026-12-24): one of these can be our own order
+        // whose reply was lost. Not an `error!`: an order placed by hand in the
+        // same account lands here at every pass.
+        warn!(
+            total_checked = report.total_checked,
+            missing_from_oms = report.missing_from_oms,
+            "reconciliation complete — Dhan lists orders this process does not know"
+        );
     } else {
         info!(
             total_checked = report.total_checked,
-            missing_from_oms = report.missing_from_oms,
             "reconciliation complete — no mismatches"
         );
     }

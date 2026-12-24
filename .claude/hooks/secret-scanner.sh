@@ -118,10 +118,11 @@ scan_secret 'auth[_-]token.*=.*["'\''][A-Za-z0-9]' 'Hardcoded auth token' 'auth[
 scan_secret '(AKIA|ASIA)[0-9A-Z]{16}' 'AWS Access Key ID'
 scan_secret 'aws_secret_access_key.*=.*["'\''][A-Za-z0-9/+=]' 'AWS Secret Access Key' 'aws_secret_access_key["'\'']?[[:space:]]*[:=][[:space:]]*["'\'']?[A-Za-z0-9/+=]'
 
-# Dhan-specific
+# Dhan-specific, and a bare three-part JWT whatever its key name. The PIN and the
+# TOTP seed need a quoted literal value, so a lookup or a variable never matches.
 scan_secret 'client[_-]id.*=.*["'\''][0-9]{10,}' 'Hardcoded Dhan client ID' 'client[_-]id["'\'']?[[:space:]]*[:=][[:space:]]*["'\'']?[0-9]{10,}'
-scan_secret 'dhan.*token.*=.*["'\'']eyJ' 'Hardcoded Dhan JWT token' 'dhan.*token["'\'']?[[:space:]]*[:=][[:space:]]*["'\'']?eyJ'
-
+scan_secret 'dhan.*token.*=.*["'\'']eyJ|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}' 'Hardcoded Dhan JWT token' 'dhan.*token["'\'']?[[:space:]]*[:=][[:space:]]*["'\'']?eyJ|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}'
+scan_secret '((client[_-]secret|(^|[^a-z0-9])pin)["'\'']?[[:space:]]*[:=][[:space:]]*["'\''][0-9]{4,8}|totp[_-]?(secret|seed)["'\'']?[[:space:]]*[:=][[:space:]]*["'\''][A-Z2-7]{16,})["'\'']' 'Hardcoded broker PIN or TOTP seed'
 # Generic secrets (exclude ${...} / $(...) env-var interpolations)
 scan_secret 'password.*=.*["'\''][^"'\''$]' 'Hardcoded password' 'password["'\'']?[[:space:]]*[:=][[:space:]]*["'\'']?[^"'\''[:space:]${<[?]'
 scan_secret 'passwd.*=.*["'\''][^"'\''$]' 'Hardcoded password' 'passwd["'\'']?[[:space:]]*[:=][[:space:]]*["'\'']?[^"'\''[:space:]${<[?]'
@@ -130,11 +131,10 @@ scan_secret 'BEGIN.*PRIVATE KEY' 'Embedded private key'
 # Require a space or quote after "bearer" so identifiers like `bearer_token_path` do not false-positive.
 scan_secret 'bearer[ "'\''][A-Za-z0-9_/+.=-]{20,}' 'Hardcoded bearer token'
 
-# Provider token prefixes (Telegram, GitHub PAT, sk- API keys)
-scan_secret 'bot[0-9]{8,}:' 'Hardcoded Telegram bot token'
-scan_secret 'ghp_[A-Za-z0-9]{20,}' 'GitHub personal access token'
-scan_secret '(^|[^A-Za-z0-9_-])sk-[A-Za-z0-9]{20,}' 'Hardcoded sk- API key'
-
+# Provider token shapes (Telegram, GitHub, sk- API keys)
+scan_secret 'bot[0-9]{8,}:|(^|[^0-9])[0-9]{8,10}:AA[A-Za-z0-9_-]{30,}' 'Hardcoded Telegram bot token'
+scan_secret '(gh[opsru]_|github_pat_)[A-Za-z0-9_]{20,}' 'GitHub personal access token'
+scan_secret '(^|[^A-Za-z0-9_-])sk-([A-Za-z0-9]{20,}|ant-[A-Za-z0-9_-]{20,})' 'Hardcoded sk- API key'
 # Connection strings with credentials
 scan_secret 'postgresql://[^:]*:[^@]*@' 'Database connection string with password'
 scan_secret 'redis://:[^@]*@' 'Redis connection string with password'

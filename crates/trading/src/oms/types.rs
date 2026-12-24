@@ -558,7 +558,7 @@ pub struct DhanModifyOrderRequest {
 pub struct DhanOrderResponse {
     #[serde(default)]
     pub order_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub correlation_id: String,
     #[serde(default)]
     pub order_status: String,
@@ -590,35 +590,35 @@ pub struct DhanOrderResponse {
     pub filled_qty: i64,
     #[serde(default)]
     pub average_traded_price: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub exchange_order_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub exchange_time: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub create_time: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub update_time: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub rejection_reason: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub tag: String,
     /// Dhan OMS error code (e.g., "DH-906" for rejection diagnostics).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub oms_error_code: String,
     /// Dhan OMS error description (human-readable rejection reason).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub oms_error_description: String,
     /// Trading symbol (e.g., "NIFTY-Mar2026-24500-CE").
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub trading_symbol: String,
     /// Derivative expiry date.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub drv_expiry_date: String,
     /// Derivative option type ("CALL", "PUT").
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub drv_option_type: String,
     /// Derivative strike price.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub drv_strike_price: f64,
 }
 
@@ -658,7 +658,7 @@ pub struct DhanPositionResponse {
     #[serde(default)]
     pub unrealized_profit: f64,
     /// Trading symbol (e.g., "NIFTY-Mar2026-24500-CE").
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub trading_symbol: String,
     /// Cost price.
     #[serde(default)]
@@ -667,16 +667,16 @@ pub struct DhanPositionResponse {
     #[serde(default)]
     pub multiplier: i64,
     /// Derivative expiry date.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub drv_expiry_date: String,
     /// Derivative option type ("CALL", "PUT").
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub drv_option_type: String,
     /// Derivative strike price.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub drv_strike_price: f64,
     /// RBI reference rate (for currency derivatives).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub rbi_reference_rate: f64,
     /// Carry-forward buy quantity from previous sessions.
     #[serde(default)]
@@ -724,13 +724,13 @@ pub struct DhanHoldingResponse {
     #[serde(default)]
     pub exchange: String,
     /// Trading symbol.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub trading_symbol: String,
     /// Dhan security identifier (string).
     #[serde(default)]
     pub security_id: String,
     /// ISIN (12-character universal identifier).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub isin: String,
     /// Total quantity held.
     #[serde(default)]
@@ -1325,8 +1325,14 @@ impl DhanNumeric {
 /// `#[serde(default)]` alone tolerates only a MISSING key; the /alerts GET
 /// echo family emits EXPLICIT `null` for unset fields (verbatim doc example:
 /// `"triggeredTime": null`), which would otherwise brick the WHOLE GET /
-/// GET-all parse over one non-conforming leg. Response-only mirrors use this
+/// GET-all parse over one non-conforming leg. The /alerts mirrors use this
 /// on every defaulted non-`Option` field.
+///
+/// The order, position, holding and trade mirrors use it only on fields that
+/// describe an entry (2026-12-24): the vendor's own positions sample carries
+/// `"drvOptionType": null` on a cash stock. A quantity, price, status, side or
+/// id that arrives as `null` still fails the parse, so an open position can
+/// never be read as flat.
 fn null_to_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -1970,10 +1976,10 @@ pub struct DhanTradeEntry {
     #[serde(default)]
     pub order_type: String,
     /// Trading symbol.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub trading_symbol: String,
     /// Custom symbol.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub custom_symbol: String,
     /// Dhan security ID (string in response).
     #[serde(default)]
@@ -1985,10 +1991,10 @@ pub struct DhanTradeEntry {
     #[serde(default)]
     pub traded_price: f64,
     /// ISIN (International Securities Identification Number).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub isin: String,
     /// Instrument type.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub instrument: String,
     /// SEBI tax.
     #[serde(default)]
@@ -2009,16 +2015,16 @@ pub struct DhanTradeEntry {
     #[serde(default)]
     pub stamp_duty: f64,
     /// Derivative expiry date ("NA" for non-derivatives, date string for F&O).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub drv_expiry_date: String,
     /// Derivative option type (CE/PE or empty).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub drv_option_type: String,
     /// Derivative strike price.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub drv_strike_price: f64,
     /// Exchange time (IST string: "YYYY-MM-DD HH:MM:SS").
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub exchange_time: String,
 }
 
@@ -2227,8 +2233,10 @@ pub enum OmsError {
     OrderReadinessRefused { reason: &'static str },
 
     /// Cluster F: the OMS order path is HALTED (DH-901 post-retry / DH-902 /
-    /// DH-903 / DATA-810). Cleared only by an operator (`clear_order_halt`) or
-    /// a process restart — never by `reset_daily`. Field is `cause` (not
+    /// DH-903 / DATA-810). Cleared only by `clear_order_halt`, never by
+    /// `reset_daily` or a restart (the safety file restores it); a
+    /// `SAFETY_STATE_WRITE_FAILED` halt ends by itself when the file is
+    /// written again. Field is `cause` (not
     /// `source`) because `&'static str` is not an `std::error::Error`.
     #[error("OMS order path HALTED by {cause} — operator action required")]
     OrderPathHalted { cause: &'static str },
@@ -2490,6 +2498,91 @@ mod tests {
         let holding: DhanHoldingResponse = serde_json::from_str(json).unwrap();
         assert_eq!(holding.mtf_tq_qty, 50);
         assert_eq!(holding.mtf_qty, 25);
+    }
+
+    /// The vendor's own `GET /v2/positions` sample
+    /// (`docs/dhan-ref/12-portfolio-positions.md`), a cash stock beside which an
+    /// F&O position would have been hidden too.
+    const POSITIONS_DOC_SAMPLE: &str = r#"[{
+        "dhanClientId": "1000000009", "tradingSymbol": "TCS",
+        "securityId": "11536", "positionType": "LONG",
+        "exchangeSegment": "NSE_EQ", "productType": "CNC",
+        "buyAvg": 3345.8, "buyQty": 40, "costPrice": 3215.0,
+        "sellAvg": 0.0, "sellQty": 0, "netQty": 40,
+        "realizedProfit": 0.0, "unrealizedProfit": 6122.0,
+        "rbiReferenceRate": 0.0, "multiplier": 1,
+        "carryForwardBuyQty": 0, "carryForwardSellQty": 0,
+        "carryForwardBuyValue": 0.0, "carryForwardSellValue": 0.0,
+        "dayBuyQty": 40, "daySellQty": 0,
+        "dayBuyValue": 133832.0, "daySellValue": 0.0,
+        "drvExpiryDate": "0001-01-01", "drvOptionType": null,
+        "drvStrikePrice": 0.0, "crossCurrency": false
+    }]"#;
+
+    // Regression: 2026-12-24 — one null label failed the whole positions reply,
+    // so the daily open-position check could name no position at all.
+    #[test]
+    fn test_regression_positions_reply_with_a_null_option_type_parses() {
+        let rows: Vec<DhanPositionResponse> =
+            serde_json::from_str(POSITIONS_DOC_SAMPLE).expect("the vendor's own sample");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].security_id.as_str(), rows[0].net_qty),
+            ("11536", 40)
+        );
+        assert_eq!(rows[0].drv_option_type, "");
+    }
+
+    /// A null that could hide a position still fails the parse, loudly.
+    #[test]
+    fn test_null_quantity_or_id_in_a_position_is_refused() {
+        for (field, value) in [
+            ("netQty", "40"),
+            ("buyQty", "40"),
+            ("sellQty", "0"),
+            ("securityId", "\"11536\""),
+            ("exchangeSegment", "\"NSE_EQ\""),
+        ] {
+            let good = format!("\"{field}\": {value}");
+            assert!(POSITIONS_DOC_SAMPLE.contains(&good), "{field}");
+            let nulled = POSITIONS_DOC_SAMPLE.replace(&good, &format!("\"{field}\": null"));
+            assert!(
+                serde_json::from_str::<Vec<DhanPositionResponse>>(&nulled).is_err(),
+                "{field}: null must never read as zero or blank"
+            );
+        }
+    }
+
+    #[test]
+    fn test_order_holding_and_trade_labels_accept_null_but_quantities_do_not() {
+        let order: DhanOrderResponse = serde_json::from_str(
+            r#"{"orderId":"1","orderStatus":"PENDING","quantity":75,
+                "correlationId":null,"exchangeOrderId":null,"exchangeTime":null,
+                "omsErrorCode":null,"omsErrorDescription":null,"drvOptionType":null}"#,
+        )
+        .expect("null labels");
+        assert_eq!((order.order_id.as_str(), order.quantity), ("1", 75));
+        assert_eq!(order.oms_error_code, "");
+        for bad in [
+            r#"{"orderId":"1","filledQty":null}"#,
+            r#"{"orderId":"1","orderStatus":null}"#,
+            r#"{"orderId":null}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<DhanOrderResponse>(bad).is_err(),
+                "{bad}"
+            );
+        }
+        let trade: DhanTradeEntry =
+            serde_json::from_str(r#"{"orderId":"1","tradingSymbol":null,"tradedQuantity":75}"#)
+                .expect("the trade-history sample's null symbol");
+        assert_eq!(trade.traded_quantity, 75);
+        assert!(serde_json::from_str::<DhanTradeEntry>(r#"{"tradedQuantity":null}"#).is_err());
+        let holding: DhanHoldingResponse =
+            serde_json::from_str(r#"{"tradingSymbol":"TCS","isin":null,"totalQty":10}"#)
+                .expect("null isin");
+        assert_eq!(holding.total_qty, 10);
+        assert!(serde_json::from_str::<DhanHoldingResponse>(r#"{"totalQty":null}"#).is_err());
     }
 
     // --- DhanPositionResponse completeness (B2) ---

@@ -409,6 +409,40 @@ mod cases {
         handle.abort();
     }
 
+    /// A TRADED update that names no filled quantity (the vendor renamed or
+    /// left out `TradedQty`) closed the order with no fill and no error. It is
+    /// flagged now, and a later update with the quantity still books the fill.
+    #[test]
+    fn test_regression_traded_without_quantity_is_flagged_and_still_recovers() {
+        let mut oms = make_oms_with_order("1", OrderStatus::Pending);
+        let blind = make_order_update("1", "TRADED");
+        assert!(oms.handle_order_update(&blind).unwrap().is_none());
+        let order = oms.order("1").unwrap();
+        assert_eq!(order.status, OrderStatus::Traded);
+        assert!(order.needs_reconciliation);
+
+        let mut full = make_order_update("1", "TRADED");
+        full.traded_qty = 50;
+        full.avg_traded_price = 100.0;
+        full.exchange = "NSE".to_owned();
+        full.segment = "D".to_owned();
+        assert!(
+            oms.handle_order_update(&full).unwrap().is_some(),
+            "the quantity arriving late still books the fill"
+        );
+        assert_eq!(oms.order("1").unwrap().traded_qty, 50);
+
+        // A normal fill is not flagged.
+        let mut normal = make_oms_with_order("2", OrderStatus::Pending);
+        let mut update = make_order_update("2", "TRADED");
+        update.traded_qty = 50;
+        update.avg_traded_price = 100.0;
+        update.exchange = "NSE".to_owned();
+        update.segment = "D".to_owned();
+        assert!(normal.handle_order_update(&update).unwrap().is_some());
+        assert!(!normal.order("2").unwrap().needs_reconciliation);
+    }
+
     /// Wave-30 HIGH fix: synchronous REST placement returning `"TRADED"` carries
     /// `traded_qty == 0` and must stay non-terminal (`Pending`, `needs_reconciliation=true`)
     /// so: (a) OrderBook / OrderTracker see it, (b) checkpoint + restart preserves

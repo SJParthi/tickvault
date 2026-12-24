@@ -716,7 +716,7 @@ pub(crate) async fn run_snapshot_pass<S: ColdObjectStore>(
                 metrics::counter!(SNAPSHOT_UPLOAD_COUNTER, "outcome" => OUTCOME_REUSED)
                     .increment(1);
             }
-            SegmentOutcome::Failed { reason } => {
+            SegmentOutcome::Failed { reason } | SegmentOutcome::Unreadable { reason } => {
                 consecutive_timeouts = 0;
                 record_failure(&mut summary, &candidate.file_name, &reason);
             }

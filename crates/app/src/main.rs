@@ -247,11 +247,10 @@ const BOOT_COMPLETED_FEED_LIVENESS_WAIT_SECS: u64 = 300;
 const BOOT_COMPLETED_FEED_LIVENESS_POLL_MS: u64 = 1000;
 
 /// Attempts at the boot-time SSM read of the API bearer token before the boot
-/// fails loudly (infra sweep row 12, 2026-09-08). Three is the REST stack's
-/// own shape: enough to ride out a throttle or a cold-start DNS blip, few
-/// enough that a genuinely dead SSM still fails the boot inside the
-/// start-watchdog's window.
-const API_BEARER_FETCH_MAX_ATTEMPTS: u32 = 3;
+/// fails loudly (infra sweep row 12, 2026-09-08). Eight waits about two
+/// minutes in all (three until 2026-12-24): a failed boot costs one of the
+/// unit's five starts an hour, so a short SSM outage must not spend them all.
+const API_BEARER_FETCH_MAX_ATTEMPTS: u32 = 8;
 /// Seconds before the second bearer-token fetch; doubles per attempt.
 /// Local to the shared-infra path on purpose: `build_shared_infra` may
 /// not name the Dhan REST stack (`per_feed_boot_isolation_guard`).
@@ -701,6 +700,9 @@ fn main() -> Result<()> {
 
     let outcome = runtime.block_on(async_main());
     tickvault_app::boot_fatal::record_returned_boot_error(&outcome);
+    runtime.block_on(tickvault_app::boot_fatal::flush_logs_after_failed_boot(
+        &outcome,
+    ));
     // RUNTIME-NOT-DROPPED-AT-EXIT (2026-10-10). The runtime is leaked, not
     // dropped, and the process exits as soon as `main` returns.
     //
@@ -806,7 +808,7 @@ async fn async_main() -> Result<()> {
     // Step 0, the holiday-gate and ensure-questdb one-shots, and main()'s
     // reader-runtime setup before async_main starts.
     // It needs nothing initialized: with no subscriber yet the tracing line
-    // is a no-op, the drain reports no spill registered, and the file writers
+    // goes nowhere, the drain reports no spill registered, and the file writers
     // create `data/logs/machine` themselves. No alarm pages on these lines. A
     // single panic that systemd restarts within about five minutes is not
     // paged at all; only a restart loop (past StartLimitBurst the unit stays
@@ -883,6 +885,7 @@ async fn async_main() -> Result<()> {
         );
         default_panic_hook(panic_info);
     }));
+    let early_log = tickvault_app::boot_log_capture::start_early_log();
 
     // -----------------------------------------------------------------------
     // Step 1: Load and validate configuration
@@ -1097,16 +1100,13 @@ async fn async_main() -> Result<()> {
     // Groww 2026-07-15), so the boot init armed a registry nothing could
     // ever feed. Scoreboard coverage degrades honestly to the SQL
     // minute-set approximation (coverage_source = sql_backfill).
-    // ── index_constituency ts-pin migration — PROCESS-GLOBAL boot prefix ──
-    // F13/F14 hardening (2026-07-05): the one-shot, marker-gated TRUNCATE
-    // migration runs here — BEFORE the [groww_universe] daily rider and regardless
-    // of `feeds.dhan_enabled` (it needs only the QuestDB config) — so the
-    // `index_constituency_migration_gate` the Groww shared-master writer
-    // awaits is marked within its bounded 120s wait on EVERY boot mode. The
-    // wrapper's exactly-once latch (F15) means a later defense-in-depth call
-    // can never fire a LATE first truncate that wipes just-written
-    // `feed='groww'` rows. Ratchet:
-    // `index_constituency_boot::tests::ratchet_ts_pin_migration_spawns_before_groww_universe_rider`.
+    // ── index_constituency — PROCESS-GLOBAL boot prefix ──
+    // F13/F14 hardening (2026-07-05): runs BEFORE the daily universe rider and
+    // regardless of `feeds.dhan_enabled` (it needs only the QuestDB config), so
+    // the `index_constituency_migration_gate` the rider awaits opens within its
+    // bounded wait on EVERY boot mode. 2026-12-24: it only ensures the table;
+    // the one-shot TRUNCATE it once ran is removed. Ratchet:
+    // `index_constituency_boot::tests::ratchet_ts_pin_migration_spawns_before_the_universe_rider`.
     tokio::spawn(
         tickvault_app::index_constituency_boot::run_index_constituency_ts_pin_migration_at_boot(
             config.questdb.clone(),
@@ -1127,22 +1127,6 @@ async fn async_main() -> Result<()> {
     // spawned here are DELETED with the Dhan live-WS lane. The /api/feeds
     // Dhan enable arm permanently 409-refuses (the lane no longer exists);
     // Dhan runs REST-only via `dhan_rest_stack` spawned further down.
-
-    // S12 wiring: system clock drift check (cold path, boot only).
-    // SEBI + tick timestamp integrity requires the system clock to be
-    // within a few seconds of UTC. Drift > threshold logs WARN (fires
-    // Telegram via Loki hook). Best-effort — network errors return None
-    // and are non-fatal; the check exists to catch gross drifts (NTP
-    // failed, container clock skew, etc.) before market data starts
-    // flowing.
-    if let Some(drift_secs) = check_clock_drift().await {
-        info!(
-            drift_secs,
-            "S12: system clock drift check completed (0 = synced)"
-        );
-    } else {
-        warn!("S12: clock drift check failed (network or parse error) — proceeding");
-    }
 
     // Build trading calendar (validated inside config.validate() already).
     let trading_calendar = std::sync::Arc::new(
@@ -1207,7 +1191,7 @@ async fn async_main() -> Result<()> {
     // post-C2 it was a no-input shell emitting a permanently-zero gauge.
     // FEED-level stall detection for Groww is FEED-STALL-01
     // (feed-stall-watchdog-error-codes.md); per-SID silence visibility is
-    // the scoreboard presence/coverage columns (15:45 IST). The RISK-GAP-03
+    // the scoreboard presence/coverage columns (15:50 IST). The RISK-GAP-03
     // `trading::risk::tick_gap_tracker` below is a DIFFERENT component and
     // is KEPT.
 
@@ -1264,7 +1248,7 @@ async fn async_main() -> Result<()> {
     // -----------------------------------------------------------------------
     // PR RD finding 3: take the evening drain's restart mark before replaying.
     let _planned_evening_boot = tickvault_app::evening_drain::claim_planned_boot();
-    let ws_wal_path = tickvault_app::boot_helpers::ws_wal_dir(); // shared with the 15:40 audit (H1)
+    let ws_wal_path = tickvault_app::boot_helpers::ws_wal_dir(); // shared with the K4 audit (H1)
     let ws_wal_dir = ws_wal_path.display().to_string(); // O(1) EXEMPT: boot-time
     // CLAIM THE WAL DIRECTORY BEFORE ANYTHING TOUCHES IT (2026-08-28).
     //
@@ -1510,7 +1494,7 @@ async fn async_main() -> Result<()> {
     // APPEND site left in this process (the dhan_rest_stack order-update WS
     // deliberately runs wal_spill=None while dormant — C1 dormancy honesty),
     // but the WAL WRITER + fail-closed init are KEPT: the WAL dir remains the
-    // replay/archive floor consumed above and by the 15:40 conservation audit.
+    // replay/archive floor consumed above and by the daily conservation audit.
     let ws_frame_spill = match tickvault_storage::ws_frame_spill::WsFrameSpill::new_with_guard(
         &ws_wal_path,
         ws_wal_guard,
@@ -1801,6 +1785,10 @@ async fn async_main() -> Result<()> {
     }
     metrics::counter!("tv_order_update_ws_audit_dropped_total").increment(0);
     metrics::counter!("tv_dhan_feed_xverify_persist_errors_total").increment(0);
+    // 2026-12-24: their writers register these too, but only inside the
+    // once-a-day call that can already discard rows, so no scrape saw the zero.
+    metrics::counter!("tv_dhan_live_xverify_audit_rows_discarded_total").increment(0);
+    metrics::counter!("tv_tf_verify_audit_rows_discarded_total").increment(0);
     for stage in ["append", "flush", "ensure_client_build", "ensure_ddl"] {
         metrics::counter!("tv_pnl_audit_persist_errors_total", "stage" => stage).increment(0);
         metrics::counter!("tv_order_leg_pnl_persist_errors_total", "stage" => stage).increment(0);
@@ -1833,7 +1821,7 @@ async fn async_main() -> Result<()> {
     // it yet (that needs a dated loss-group row). The two lifecycle write
     // counters left with the writer (owner Quote 44, 2026-10-28).
     metrics::counter!("tv_index_constituency_persist_failed_total").increment(0);
-    for reason in ["too_large", "unparseable_order"] {
+    for reason in ["binary", "too_large", "unparseable_order"] {
         metrics::counter!("tv_order_update_frames_dropped_total", "reason" => reason).increment(0);
     }
     metrics::counter!("tv_order_update_hollow_decode_total").increment(0);
@@ -1950,6 +1938,7 @@ async fn async_main() -> Result<()> {
         "shadow_drop_retired_candles",
         "shadow_ensure_tables",
         "wal_suspension_probe",
+        "orphan_position_watchdog",
     ] {
         metrics::counter!("tv_http_client_build_failed_total", "site" => site).increment(0);
     }
@@ -2273,6 +2262,7 @@ async fn async_main() -> Result<()> {
         layers
     };
 
+    let early_lines = early_log.stop_early_log();
     tracing_subscriber::registry()
         .with(env_filter)
         .with(fmt_boxed)
@@ -2282,12 +2272,27 @@ async fn async_main() -> Result<()> {
         .with(category_layers)
         .with(otel_layer)
         .init();
+    early_lines.write_early_lines(); // what boot said before logging was on
     observability::log_deferred_errors_jsonl_init_err(errors_jsonl_init_err);
     let _ = log_deferred_log_appender_init_failures(&deferred_log_init_errs);
     // PR W review round 6: the WAL boot fold ran before this subscriber
     // existed; write what it recorded (and any failed fold persist) now.
     let _boot_fold_logged = tickvault_storage::wal_unapplied_ranges::log_boot_fold_summary();
     tickvault_storage::ltt_correction::log_boot_summary(); // scope lock 2026-11-20
+
+    // S12: the box clock against an outside server, beside the BOOT-03 chrony
+    // gate. Log only. Runs here since 2026-12-24: before the subscriber existed
+    // its lines were discarded, and it held the boot for up to 5 s.
+    tokio::spawn(async {
+        if let Some(drift_secs) = check_clock_drift().await {
+            info!(
+                drift_secs,
+                "S12: outside clock check completed (0 = synced)"
+            );
+        } else {
+            warn!("S12: outside clock check failed (network or parse error)");
+        }
+    });
 
     // Start telemetry after metrics and tracing, before the watched live tasks.
     // 2026-10-30: the per-minute latency proof tables, writer before publisher.
@@ -2483,15 +2488,15 @@ async fn async_main() -> Result<()> {
         }
     });
 
-    // 2026-07-13 disk-retention hardening: prune confirmed-replay WAL
+    // 2026-07-13 disk-retention hardening: prune archived WAL
     // segments from `<wal_dir>/archive/` older than
     // WS_WAL_ARCHIVE_RETENTION_SECS (F3: preserves the confirm-on-channel
-    // residual's only copy across a long weekend for triage). Archived
-    // segments are post-confirmed-replay copies (frames re-injected +
-    // durably persisted); the same-day 15:40 IST tick-conservation audit
-    // reads only the CURRENT day's frames, so the retention window can never
-    // change it. (The window was 7 days until 2026-08-19; the number is no
-    // longer restated in prose — read the constant.) Before this task, `archive/` grew ~0.15–0.6 GB/day
+    // residual's only copy across a long weekend for triage). An archived
+    // segment was covered by the applied watermark (not re-read), settled
+    // after its replay, or given up on; the verified S3 copy the prune
+    // requires is what makes the delete safe. (The window was 7 days until
+    // 2026-08-19; the number is no longer restated in prose — read the
+    // constant.) Before this task, `archive/` grew ~0.15–0.6 GB/day
     // unbounded on the prod 30 GB volume. Process-global boot prefix (both
     // boot arms) — deliberately NOT the Dhan-lane periodic health loop,
     // which never runs on a Groww-only boot. Prunes once at task start
@@ -2616,7 +2621,7 @@ async fn async_main() -> Result<()> {
     // bucket under `raw-frames/<IST date>/` with a conditional create and a
     // SHA-256 checksum, verified with HeadObject, and only then marked — and
     // the prune above deletes nothing unmarked. Its own task and its own
-    // wake: every 2 minutes outside 09:00–15:40 IST (the session's disk and
+    // wake: every 2 minutes outside 09:00–15:45 IST (the session's disk and
     // network belong to capture), and at once on disk pressure, when it runs
     // a small batch even inside the session. After a batch that marked a
     // segment it asks the prune to run, so the space actually comes back.
@@ -2651,14 +2656,13 @@ async fn async_main() -> Result<()> {
         loop {
             if by_pressure || raw_upload::upload_window_open(now_utc_secs()) {
                 let wal_dir = tickvault_app::boot_helpers::ws_wal_dir();
-                let max_segments = if raw_upload::upload_window_open(now_utc_secs()) {
+                let began_in_window = raw_upload::upload_window_open(now_utc_secs());
+                let max_segments = if began_in_window {
                     usize::MAX
                 } else {
                     raw_upload::RAW_UPLOAD_PRESSURE_BATCH
                 };
-                let pressure = by_pressure;
-                let should_continue =
-                    move || pressure || raw_upload::upload_window_open(now_utc_secs());
+                let should_continue = raw_upload::upload_pass_gate(by_pressure, began_in_window);
                 let summary =
                     raw_upload::run_pass(&store, &wal_dir, max_segments, &should_continue).await;
                 // Then the two prunes that delete other market data: the
@@ -2900,6 +2904,7 @@ async fn async_main() -> Result<()> {
             // the restart, instead of leaving an unexplained kill.
             error!(
                 code = tickvault_common::error_code::ErrorCode::Boot02DeadlineExceeded.code_str(),
+                source = infra::BOOT_02_SOURCE_BEACON_NOT_STARTED,
                 error = ?err,
                 "the systemd watchdog beacon thread FAILED TO SPAWN. No \
                  WATCHDOG=1 will be sent, so systemd will kill this process \
@@ -3182,7 +3187,9 @@ async fn async_main() -> Result<()> {
     // `memory.events` at all — so the monitor had been failing its probe
     // softly every 60 s since it shipped, and PROC-01 could never fire on the
     // one host it exists for. The root constant remains the fallback for the
-    // in-container case, where the root really is our cgroup.
+    // in-container case, where the root really is our cgroup. 2026-12-24: it
+    // watches the slice above the unit and keeps its reading on disk, so the
+    // next process reports a kill of this one.
     let _oom_monitor_supervisor = tickvault_storage::oom_monitor::spawn_supervised_oom_monitor(
         tickvault_storage::oom_monitor::resolve_memory_events_path(),
     );
@@ -3260,7 +3267,7 @@ async fn async_main() -> Result<()> {
 
     // Dual-feed scoreboard (operator 2026-07-10) — PROCESS-GLOBAL like the
     // conservation audit above: the boot-time process-death reconciler + the
-    // 15:45 IST daily Dhan-vs-Groww aggregation + Telegram scorecard. Gated
+    // 15:50 IST daily Dhan-vs-Groww aggregation + Telegram scorecard. Gated
     // on `[scoreboard] enabled` (the B12 rollback switch). See
     // `spawn_feed_scoreboard_tasks`.
     // (Scoreboard PR-D fix round 1: the presence-registry init moved to the
@@ -3303,7 +3310,7 @@ async fn async_main() -> Result<()> {
     // a closed side gracefully.
     let _ = position_update_events_tx;
 
-    // Daily 15:40 IST timeframe-consistency verifier — PROCESS-GLOBAL like
+    // Daily 15:45 IST timeframe-consistency verifier — PROCESS-GLOBAL like
     // the conservation audit + scoreboard above (operator 2026-07-13):
     // recompute every higher-TF candle (3m..15m) from the stored 1m rows and
     // compare against the persisted TF tables — Dhan verifies TODAY, Groww
@@ -3404,10 +3411,7 @@ async fn async_main() -> Result<()> {
                 reset_tracker,
             );
     }
-    info!(
-        "DayOhlcTracker boot wired at process scope (tick consumer + midnight reset; \
-         day_open = first live tick LTP)"
-    );
+    info!("DayOhlcTracker: midnight reset running; no tick source feeds it, so it stays empty");
 
     // =======================================================================
     // STAGE-C.2b (PR-C2, 2026-07-13; order-update leg re-shaped in PR-C3,
@@ -3967,7 +3971,7 @@ async fn async_main() -> Result<()> {
             &main_feed_instruments,
         )
     });
-    // K4 (2026-10-26): 15:45 IST ticks conservation check + boot downtime row; Dhan lane only.
+    // K4 (2026-10-26): 15:50 IST ticks conservation check + boot downtime row; Dhan lane only.
     let _tick_conservation = config.feeds.dhan_enabled.then(|| {
         tickvault_app::tick_conservation::spawn_tick_conservation(
             config.questdb.clone(),
@@ -3985,6 +3989,7 @@ async fn async_main() -> Result<()> {
         )
     });
     tickvault_app::live_fill_report::start(&config, &trading_calendar, process_start_ist_nanos);
+    tickvault_app::brutex_tools::start_known_answer_check(&config.brutex_tools);
     // =======================================================================
     // Boot completion signals (deploy-hang fix 2026-07-13; unconditional +
     // non-blocking since PR-C2).
@@ -4684,7 +4689,7 @@ struct SharedInfraHandles {
     // "PUBLISHER-LESS since PR-C2 (2026-07-14) … the C3 universe-chain
     // deletion decides whether the idle consumers go too" — C3 never
     // decided, and for seven weeks the field carried a 262,144-slot
-    // `ParsedTick` ring (~40 MB, `TICK_BROADCAST_CAPACITY`) with two
+    // `ParsedTick` ring (~40 MB) with two
     // subscribers that could never wake: every `tick_tx.send` in the
     // workspace is inside `#[cfg(test)]`, and the revived Dhan live lane
     // folds internally. A future real tick publisher re-creates the channel
@@ -4722,7 +4727,7 @@ async fn build_shared_infra(
     // --- Notifier (strict) + Docker infra (parallel — independent) ---
     // C1: strict notifier init — the app must refuse to boot in no-op mode.
     let (notifier_result, _) = tokio::join!(
-        NotificationService::initialize_strict(&config.notification),
+        NotificationService::initialize_strict_with_retry(&config.notification),
         async {
             if config.infrastructure.auto_start_docker {
                 infra::ensure_infra_running(&config.questdb).await;
@@ -4839,6 +4844,7 @@ async fn build_shared_infra(
                 threshold_secs,
                 source: source.to_string(),
             });
+            tickvault_app::boot_fatal::send_alerts_before_refusing_boot(&notifier).await;
             return Err(anyhow::anyhow!(
                 "BOOT-03 clock skew {skew_secs:+.3}s exceeds threshold {threshold_secs:.2}s"
             ));
@@ -4977,18 +4983,16 @@ async fn build_shared_infra(
     spawn_scoreboard_midnight_reset_task();
 
     // --- Tick broadcast channel (PROCESS-shared) — DELETED 2026-09-02 ---
-    // Audit finding 13: the `broadcast::channel::<ParsedTick>(
-    // TICK_BROADCAST_CAPACITY)` that stood here had NO production publisher
+    // Audit finding 13: the 262,144-slot `broadcast::channel::<ParsedTick>`
+    // that stood here had NO production publisher
     // since PR-C2 (2026-07-14) — its own comment said so ("PUBLISHER-LESS …
     // the consumers below idle by construction") and kept it anyway. A
     // 262,144-slot ring of ~112-byte ticks is ~40 MB of resident memory on
     // a box whose entire sizing argument is memory, allocated for two
     // subscribers that could never wake. Removed together with both
-    // `.subscribe()`s (this task's and the day-OHLC consumer's). The
-    // constant `TICK_BROADCAST_CAPACITY` in `constants.rs` is now UNUSED
-    // and stays in place only because a `common` edit escalates to
-    // workspace-wide tests; a future real tick publisher re-creates the
-    // channel and its consumers together.
+    // `.subscribe()`s (this task's and the day-OHLC consumer's). Its
+    // capacity constant was deleted on 2026-12-24; a future real tick
+    // publisher re-creates the channel and its consumers together.
     // PR-C3 (2026-07-14): the order-update broadcast channel was removed
     // (publisher + subscriber both retired — see the SharedInfraHandles note).
 
@@ -5029,17 +5033,11 @@ async fn build_shared_infra(
             "slow-boot observability consumer started"
         );
     }
-    // Dead-code cleanup — BATCH-5 (2026-07-19): the tick-storage broadcast
-    // consumer was REMOVED (in the PrevDayCache/TickStorage cleanup). The tick
-    // broadcast has zero producers in the REST-era runtime (live-WS feeds
-    // retired), so the consumer never received a tick.
-    // (Stage-3 dead-WS sweep 2026-07-17: the 21-TF tick aggregator is
-    // DELETED — the seal-writer is fed exclusively by the REST-era candle
-    // fold, FOLD-01.)
+    // The seal-writer's producer is the live lane's tick aggregator; the REST
+    // candle fold (FOLD-01) is off by config and the two exclude each other.
     info!(
-        "SHARED-INFRA BOOT: seal-writer running — candles seal from the REST-era \
-         bar fold (FOLD-01); the tick aggregator was retired in the stage-3 \
-         dead-WS sweep"
+        rest_candle_fold = config.rest_candle_fold.enabled,
+        "SHARED-INFRA BOOT: seal-writer running; the live feed's tick aggregator seals the candles"
     );
 
     // --- RAM residency stores (operator directive 2026-07-16, PR-2) ---
@@ -5052,7 +5050,7 @@ async fn build_shared_infra(
     if config.market_ram_store.enabled {
         tickvault_app::market_ram_store_boot::install_market_ram_stores(
             &config.market_ram_store,
-            config.rest_candle_fold.catchup_days,
+            tickvault_app::market_ram_store_boot::fold_catchup_days(&config.rest_candle_fold),
         );
         // The chain-day rehydrate spawn was REMOVED 2026-09-16: it read
         // today's rows back out of the per-minute option-chain table, whose
@@ -5067,9 +5065,9 @@ async fn build_shared_infra(
         info!(
             spot_days = config.market_ram_store.spot_days,
             chain_row_cap = config.market_ram_store.chain_row_cap,
-            "market_ram_store: RAM residency ARMED — spots month-deep (filled by \
-             the fold catch-up + live seals), options current-day store installed; \
-             no boot rehydrate; depth gauges show the observed fill level"
+            spot_store_has_a_writer = config.rest_candle_fold.enabled,
+            "market_ram_store: stores installed EMPTY, no boot rehydrate; only the REST candle \
+             fold fills the spot store, nothing fills the option store; see the depth gauges"
         );
     } else {
         info!(
@@ -5186,7 +5184,7 @@ async fn build_shared_infra(
                 break;
             }
             Err(err) => {
-                let wait = API_BEARER_FETCH_BACKOFF_SECS << (attempt - 1).min(5);
+                let wait = API_BEARER_FETCH_BACKOFF_SECS << (attempt - 1).min(4);
                 warn!(
                     attempt,
                     max = API_BEARER_FETCH_MAX_ATTEMPTS,
@@ -5216,7 +5214,7 @@ async fn build_shared_infra(
     // here did. The feed toggle is bearer-gated unconditionally precisely
     // because port 3001 is publicly funnelled; an empty token on a live box
     // is an open switch on the internet, so live mode refuses to boot on it.
-    // Paper mode keeps the documented dev passthrough, said out loud.
+    // Paper mode refuses an empty token too (corrected 2026-12-24).
     //
     // Audit SEC-9 (2026-10-11): boot applies the SAME shape gate as rotation
     // (32 to 512 visible ASCII characters, not one repeated character).
@@ -5730,6 +5728,7 @@ async fn run_process_runloop(
     // A lane that failed or overran its budget may still be running, so the
     // dual-instance lock is kept at 5b-4. True when no lane ran.
     let mut lane_stopped_cleanly = true;
+    let escalation_lost_before = tickvault_storage::seal_writer_runner::escalation_seals_lost();
     if let Some(handle) = dhan_feed_stack_monitor {
         let abort_handle = handle.abort_handle();
         match tokio::time::timeout(DHAN_LANE_SHUTDOWN_FLUSH_BUDGET, handle).await {
@@ -5776,8 +5775,8 @@ async fn run_process_runloop(
     if let Some(cancel) = SEAL_WRITER_CANCEL.get() {
         let _ = cancel.send(true);
     }
-    // Seals the writer's final drain left in memory (audit CONC-2), counted
-    // as lost in the crash marker at 5b-2c.
+    // Seals the writer's final drain left in memory (audit CONC-2) or dropped,
+    // counted as lost in the crash marker at 5b-2c.
     let mut seal_final_residue = 0_usize;
     // Audit PR L, L2: main gave up on the writer, so the marker stays not clean.
     let mut seal_writer_timed_out = false;
@@ -5785,20 +5784,20 @@ async fn run_process_runloop(
     if let Some(handle) = seal_handle {
         match tokio::time::timeout(SEAL_WRITER_SHUTDOWN_BUDGET, handle).await {
             Ok(Ok(outcome)) => {
-                seal_final_residue = outcome.final_residue;
-                if outcome.final_residue > 0 || outcome.mpsc_submit_dropped > 0 {
+                let dropped = outcome.seals_dropped();
+                let dropped_below_floor = outcome.seals_dropped_below_floor();
+                seal_final_residue = outcome.final_residue.saturating_add(dropped);
+                if seal_final_residue > 0 {
                     seal_tail_complete = false;
                 }
-                if outcome.mpsc_submit_dropped > 0 {
+                if dropped > 0 {
                     error!(
                         code = tickvault_common::error_code::ErrorCode::AggregatorDrop01.code_str(),
-                        dropped = outcome.mpsc_submit_dropped,
+                        dropped,
                         // Deep audit DA-14 review: why. A floor refusal wrote
                         // nothing; the rest failed both disk writes.
-                        dropped_below_floor = outcome.mpsc_submit_dropped_below_floor,
-                        dropped_tiers_failed = outcome
-                            .mpsc_submit_dropped
-                            .saturating_sub(outcome.mpsc_submit_dropped_below_floor),
+                        dropped_below_floor,
+                        dropped_tiers_failed = dropped.saturating_sub(dropped_below_floor),
                         submitted = outcome.submitted_from_mpsc,
                         "seal writer: seals were DROPPED on the final drain: \
                          dropped_below_floor were refused because free disk space is below the \
@@ -5811,7 +5810,7 @@ async fn run_process_runloop(
                     buffered = outcome.mpsc_submit_buffered,
                     spilled = outcome.mpsc_submit_spilled,
                     dlq = outcome.mpsc_submit_dlq,
-                    dropped = outcome.mpsc_submit_dropped,
+                    dropped,
                     "seal writer: final drain complete on shutdown"
                 );
             }
@@ -5910,6 +5909,11 @@ async fn run_process_runloop(
             );
         }
     }
+    // Seals both disk tiers refused on that thread since the shutdown began.
+    let escalation_lost = tickvault_storage::seal_writer_runner::escalation_seals_lost()
+        .saturating_sub(escalation_lost_before);
+    seal_tail_complete &= escalation_lost == 0;
+    seals_escalation_abandoned = seals_escalation_abandoned.saturating_add(escalation_lost);
 
     // 5b-2c. Crash marker (audit PR31b-1, 2026-10-01).
     //
@@ -6160,8 +6164,8 @@ async fn wait_for_shutdown_signal() -> &'static str {
                 info!("evening drain restart requested — initiating graceful shutdown");
                 "self_restart"
             }
-            // Split-brain protection: if another host took the SSM instance
-            // lock, halt immediately rather than running duplicate feeds/orders.
+            // Split-brain protection: SSM answered that another host holds the
+            // instance lock, so halt at once. An SSM outage never gets here.
             () = tickvault_core::instance_lock::ownership_lost() => {
                 infra::log_instance_lock_lost();
                 "instance_lock_lost"
@@ -6702,7 +6706,7 @@ fn spawn_feed_scoreboard_tasks(
     // Config sanity (round-2 hostile review 2026-07-10): a typo'd trigger
     // ≥ 86400 slept past the 16:30 auto-stop every day — the task died at
     // shutdown as silent teardown, so a config typo disabled the whole
-    // deliverable with zero signal. Out-of-range falls back to 15:45 IST.
+    // deliverable with zero signal. Out-of-range falls back to 15:50 IST.
     let (sb_trigger, trigger_invalid) =
         sanitize_scoreboard_trigger(config.scoreboard.trigger_secs_of_day_ist);
     if trigger_invalid {
@@ -6713,7 +6717,7 @@ fn spawn_feed_scoreboard_tasks(
             configured = config.scoreboard.trigger_secs_of_day_ist,
             effective = sb_trigger,
             "SCOREBOARD-01: [scoreboard] trigger_secs_of_day_ist is outside \
-             [session close, 23:59:59] IST — falling back to the 15:45 IST \
+             [session close, 23:59:59] IST — falling back to the 15:50 IST \
              default so the daily scoreboard still fires"
         );
     }
@@ -6909,9 +6913,7 @@ fn spawn_feed_scoreboard_tasks(
         if refusal.is_none() {
             match decision {
                 ScoreboardStart::SkipNonTradingDay => {
-                    info!(
-                        "feed_scoreboard: skipping the daily aggregation (no dated capture window)"
-                    );
+                    tickvault_app::feed_scoreboard_boot::log_scoreboard_skip(today_ist);
                 }
                 ScoreboardStart::RunCatchUp => {
                     info!(
@@ -6945,7 +6947,7 @@ fn spawn_feed_scoreboard_tasks(
         // RunCatchUp/RunNow paths the run fires seconds after the
         // reconciler's flush, so the rows are folded in-memory instead of
         // relying on a SELECT read-back inside the WAL-apply window. The
-        // handle resolves in ≤ ~13 min worst case (the scheduled 15:45
+        // handle resolves in ≤ ~13 min worst case (the scheduled 15:50
         // path has long passed).
         let boot_reconciled_rows = match reconcile_handle.await {
             Ok(rows) => rows,

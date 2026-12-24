@@ -136,6 +136,15 @@ for all auth-family rules.
 4. **TOTP clock sync** — chrony runs as a systemd-timer; check its
    health via `chronyc tracking` weekly.
 
+5. **Data plan end date** — when the Dhan data plan has 14 days or less
+   left, or has ended, one phone message a day names the end date and the
+   days left (High at 3 days or less, Telegram only, noise lock §2.25). Renew the plan on
+   the Dhan website. The day's marker is
+   `data/state/daily/data-plan-ending-<date>.marker`; if it cannot be read
+   or written, no message goes out and one `DATA-806` line with
+   `source = "data_plan_message_not_sent"` is logged. An end date that
+   cannot be read is a log line only (`source = "data_plan_end_unreadable"`).
+
 ## Related files
 
 - `.claude/rules/dhan/authentication.md` — canonical Dhan auth rules

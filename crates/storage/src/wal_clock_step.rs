@@ -870,20 +870,23 @@ impl ClockStepLog {
             hi.max(seq.saturating_add(CLOCK_STEP_MARGIN_NANOS)),
         );
         self.widen_force_dirty(window);
-        warn!(
-            code = tickvault_common::error_code::ErrorCode::WsSpill01WriterRespawn.code_str(),
-            source = "clock_step_boot_counter_lead",
-            newest_frame_seq = seq,
-            newest_receipt_nanos = receipt,
-            gap_ms = seq.abs_diff(receipt) / 1_000_000,
-            seq_ahead_of_receipt = seq > receipt,
-            window = ?window,
-            "the last process's newest frame sequence is off its receipt by more than a \
-             lead or a refused anchor rewind explains: it may have ended inside an unrecorded frame-counter lead or clock \
-             step, so archive hours from 24 hours \
-             before that frame up to the boot are judged as stepped until every frame of \
-             them is acknowledged and unmarked"
-        );
+        // The boot bind runs before the tracing subscriber exists.
+        crate::boot_log_defer::log_now_or_after_init(move || {
+            warn!(
+                code = tickvault_common::error_code::ErrorCode::WsSpill01WriterRespawn.code_str(),
+                source = "clock_step_boot_counter_lead",
+                newest_frame_seq = seq,
+                newest_receipt_nanos = receipt,
+                gap_ms = seq.abs_diff(receipt) / 1_000_000,
+                seq_ahead_of_receipt = seq > receipt,
+                window = ?window,
+                "the last process's newest frame sequence is off its receipt by more than a \
+                 lead or a refused anchor rewind explains: it may have ended inside an unrecorded frame-counter lead or clock \
+                 step, so archive hours from 24 hours \
+                 before that frame up to the boot are judged as stepped until every frame of \
+                 them is acknowledged and unmarked"
+            );
+        });
         true
     }
 
@@ -1002,18 +1005,22 @@ impl ClockStepLog {
                 let last_receipt = newest.and_then(|(_, nanos)| u64::try_from(nanos).ok());
                 let window = rejected_file_window(now_nanos, last_receipt);
                 self.widen_force_dirty(window);
-                warn!(
-                    code = tickvault_common::error_code::ErrorCode::WsSpill01WriterRespawn
-                        .code_str(),
-                    source = "clock_step_window_file_rejected",
-                    path = %wal_dir.join(CLOCK_STEP_FILE).display(),
-                    lookback_hours = REJECTED_FILE_LOOKBACK_NANOS / 3_600_000_000_000,
-                    last_receipt_nanos = ?last_receipt,
-                    window = ?window,
-                    "wall clock step file cannot be read: archive hours from 24 hours before \
-                     the last process's newest frame up to the boot are judged as stepped \
-                     until every frame of them is acknowledged and unmarked"
-                );
+                let path = wal_dir.join(CLOCK_STEP_FILE);
+                // The boot bind runs before the tracing subscriber exists.
+                crate::boot_log_defer::log_now_or_after_init(move || {
+                    warn!(
+                        code = tickvault_common::error_code::ErrorCode::WsSpill01WriterRespawn
+                            .code_str(),
+                        source = "clock_step_window_file_rejected",
+                        path = %path.display(),
+                        lookback_hours = REJECTED_FILE_LOOKBACK_NANOS / 3_600_000_000_000,
+                        last_receipt_nanos = ?last_receipt,
+                        window = ?window,
+                        "wall clock step file cannot be read: archive hours from 24 hours before \
+                         the last process's newest frame up to the boot are judged as stepped \
+                         until every frame of them is acknowledged and unmarked"
+                    );
+                });
             }
         }
         self.note_boot_counter_lead(now_nanos, newest);

@@ -156,8 +156,11 @@ pub fn feed_gap_audit_create_ddl() -> String {
 /// `ALTER ADD COLUMN IF NOT EXISTS` → `DEDUP ENABLE`. Never a drop. Pure.
 ///
 /// The per-column ALTERs make the schema self-healing: a table created by an
-/// older build, or auto-created by a first ILP write without DEDUP, gains
-/// every missing column and the dedup key on the next boot.
+/// older build gains every missing column and the dedup key on the next boot.
+/// A table a first ILP write auto-created does NOT: QuestDB names its
+/// designated timestamp `timestamp`, the key leads with `ts`, and neither can
+/// be changed after the fact, so `DEDUP ENABLE` fails on every boot (measured
+/// on `market_depth_book`). Such a table must be renamed aside by hand.
 #[must_use]
 pub fn feed_gap_audit_ddl_statements() -> Vec<String> {
     let mut statements = vec![feed_gap_audit_create_ddl()];
@@ -183,11 +186,13 @@ pub fn feed_gap_audit_ddl_statements() -> Vec<String> {
 /// the same way `ws_event_audit` is ensured.
 ///
 /// Failures log at `error!` but never block the caller: the paired events
-/// still exist in `ws_event_audit`. A failed ensure leaves the table to be
-/// auto-created by the first ILP write WITHOUT DEDUP UPSERT KEYS — a
-/// duplicate-row window until a later boot's ensure succeeds.
+/// still exist in `ws_event_audit`. Returns whether every statement was
+/// accepted. After a refused CREATE the first ILP write may auto-create the
+/// table WITHOUT its key, and no later ensure can repair that (see
+/// [`feed_gap_audit_ddl_statements`]), so a caller that gets `false` starts
+/// the background re-run at once.
 // TEST-EXEMPT: live-QuestDB DDL runner (DDL strings unit-tested via feed_gap_audit_ddl_statements tests)
-pub async fn ensure_feed_gap_audit_table(questdb_config: &QuestDbConfig) {
+pub async fn ensure_feed_gap_audit_table(questdb_config: &QuestDbConfig) -> bool {
     let base_url = format!(
         "http://{}:{}/exec",
         questdb_config.host, questdb_config.http_port
@@ -203,11 +208,12 @@ pub async fn ensure_feed_gap_audit_table(questdb_config: &QuestDbConfig) {
                 stage = "feed_gap_ensure_client_build",
                 ?err,
                 "feed_gap_audit: HTTP client build failed — table not ensured (the first \
-                 ILP write may auto-create it WITHOUT dedup until the next boot)"
+                 ILP write may auto-create it WITHOUT its dedup key)"
             );
-            return;
+            return false;
         }
     };
+    let mut accepted = true;
     for ddl in &feed_gap_audit_ddl_statements() {
         match client
             .get(&base_url)
@@ -217,6 +223,7 @@ pub async fn ensure_feed_gap_audit_table(questdb_config: &QuestDbConfig) {
         {
             Ok(resp) if resp.status().is_success() => {}
             Ok(resp) => {
+                accepted = false;
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
                 error!(
@@ -229,15 +236,19 @@ pub async fn ensure_feed_gap_audit_table(questdb_config: &QuestDbConfig) {
                      duplicate-row window until a later ensure succeeds)"
                 );
             }
-            Err(err) => error!(
-                code = ErrorCode::AuditWs01EventWriteFailed.code_str(),
-                stage = "feed_gap_ensure_ddl",
-                ?err,
-                ddl = ddl.as_str(),
-                "feed_gap_audit: DDL request failed"
-            ),
+            Err(err) => {
+                accepted = false;
+                error!(
+                    code = ErrorCode::AuditWs01EventWriteFailed.code_str(),
+                    stage = "feed_gap_ensure_ddl",
+                    ?err,
+                    ddl = ddl.as_str(),
+                    "feed_gap_audit: DDL request failed"
+                );
+            }
         }
     }
+    accepted
 }
 
 /// ILP-over-HTTP conf. HTTP (not TCP) so every flush gets a server ACK and a
@@ -443,7 +454,7 @@ mod tests {
             ensure_feed_gap_audit_table(&cfg),
         )
         .await;
-        assert!(done.is_ok(), "the ensure must return, not hang");
+        assert_eq!(done, Ok(false), "it must return, and report the refusal");
         let mut w = FeedGapAuditWriter::for_test();
         w.append_row(&sample())
             .expect("append after a failed ensure");

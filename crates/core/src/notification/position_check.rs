@@ -91,7 +91,8 @@ impl PositionCheckTimes {
 }
 
 /// IST second of day as a 12-hour clock ("3:40 PM").
-fn clock_12h(secs_of_day: u32) -> String {
+#[must_use]
+pub fn clock_12h(secs_of_day: u32) -> String {
     NaiveTime::from_num_seconds_from_midnight_opt(secs_of_day % SECONDS_PER_DAY, 0)
         .unwrap_or_default()
         .format("%-I:%M %p")
@@ -117,6 +118,13 @@ mod tests {
         assert_eq!(t.close_clock(), "3:45 PM");
         assert_eq!(clock_12h(0), "12:00 AM");
         assert_eq!(clock_12h(12 * 3600 + 5 * 60), "12:05 PM");
+    }
+
+    #[test]
+    fn test_clock_12h_wraps_at_midnight_and_drops_the_seconds() {
+        assert_eq!(clock_12h(15 * 3600 + 45 * 60 + 59), "3:45 PM");
+        assert_eq!(clock_12h(9 * 3600 + 5 * 60), "9:05 AM");
+        assert_eq!(clock_12h(SECONDS_PER_DAY), "12:00 AM");
     }
 
     #[test]

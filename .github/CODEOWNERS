@@ -1,8 +1,10 @@
 # =============================================================================
 # dhan-live-trader — Code Owners
 # =============================================================================
-# GitHub enforces review from code owners before PR merge.
-# All code changes require Parthiban's review.
+# GitHub asks the code owner below to review every PR.
+# CORRECTED 2026-12-24: this said the review is required before merge. That
+# holds only if branch protection requires it; the recorded requirement is the
+# status checks (All Green), and bot and claude/ PRs auto-merge on them.
 # =============================================================================
 
 # Default: all files require review from Parthiban

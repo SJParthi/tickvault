@@ -77,6 +77,42 @@ fn both_spill_writers_sync_before_returning_ok() {
     );
 }
 
+/// 2026-12-24: the drain's inline spill must not fsync on its CAS fallback
+/// either. It passed `sync = true` to the Tier-3 write, one fsync per date on
+/// the task that empties the sockets, against its own "NOT synced" rule. The
+/// writer and rescue threads still sync.
+#[test]
+fn the_drain_inline_cas_fallback_is_not_synced() {
+    let ticks = production("tick_persistence.rs");
+    let squeeze = |text: &str| {
+        text.lines()
+            .map(str::trim)
+            .filter(|line| !line.starts_with("//"))
+            .collect::<String>()
+    };
+    let body = squeeze(body_of(&ticks, "fn spill_on_drain("));
+    assert!(
+        body.contains("\"spill_on_drain_failed\",false,)"),
+        "the drain's CAS fallback must pass sync = false"
+    );
+    let rest = squeeze(&ticks).replace(&body, "");
+    let off_drain: Vec<&str> = rest
+        .split("rescue_staged_cas_to_dlq(")
+        .skip(1)
+        .map(|call| call.split(");").next().unwrap_or_default())
+        .collect();
+    assert!(
+        !off_drain.is_empty(),
+        "the off-drain fallbacks must be found"
+    );
+    for call in off_drain {
+        assert!(
+            call.ends_with(",true,"),
+            "an off-drain CAS fallback must sync: {call}"
+        );
+    }
+}
+
 #[test]
 fn off_drain_paths_sync_and_the_drain_inline_path_does_not() {
     for file in ["tick_persistence.rs", "depth_persistence.rs"] {

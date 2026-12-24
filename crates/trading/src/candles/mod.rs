@@ -60,6 +60,7 @@ mod fold_counters;
 pub use fold_counters::seed_fold_counter_baselines;
 mod fold_warm_up;
 pub mod live_candle_state;
+mod low_counter;
 pub mod multi_tf_aggregator;
 pub mod seal_ring;
 pub mod tf_index;

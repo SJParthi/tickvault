@@ -219,8 +219,8 @@ aws ce get-cost-and-usage \
 
 See `docs/runbooks/aws-disaster-recovery.md` for:
 
-  * EC2 instance loss → terraform apply from scratch
-  * EBS root volume corruption → rebuild + restore hot data from S3 archive
+  * EC2 instance or root volume loss → rebuild (§12). No tool loads the S3
+    archive back into the database; one file at a time can be imported by hand
   * EIP released (only when `enable_eip = true`) → 7-day Dhan support coordination
   * IAM role compromise → key rotation procedure
   * Region-wide outage → manual failover to ap-south-2 (Hyderabad)

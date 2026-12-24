@@ -61,8 +61,15 @@ use middleware::{ApiAuthConfig, request_tracing, require_bearer_auth};
 use public_guard::{PublicEndpointLimiter, public_rate_limit};
 use state::SharedAppState;
 
-/// Maximum concurrent in-flight HTTP requests accepted by the router before
+/// Maximum concurrent in-flight HTTP requests on ONE route and method before
 /// [`tower::load_shed::LoadShedLayer`] rejects excess load with `503`.
+///
+/// This is not a limit for the whole API: `Router::layer` applies the layer to
+/// each route's handler, and every `ConcurrencyLimitLayer` application makes
+/// its own semaphore. A flood on one route therefore cannot shed another. The
+/// whole server is bounded by
+/// [`listener::MAX_CONCURRENT_CONNECTIONS`]. Pinned by
+/// `test_inflight_limit_counts_each_route_separately`.
 pub const MAX_INFLIGHT_REQUESTS: usize = 128;
 
 /// End-to-end per-request timeout in seconds enforced by `tower::timeout`.
@@ -160,6 +167,7 @@ pub fn build_router_with_auth(
     // DENSE from API-server start (a 0-delta /metrics event per 60s scrape)
     // and the alarm sees every 401, including the first.
     metrics::counter!("tv_api_auth_failed_total").increment(0);
+    public_guard::register_rate_limit_counters();
 
     let cors = build_cors_layer(allowed_origins);
 
@@ -204,12 +212,11 @@ pub fn build_router_with_auth(
     // on `feed_toggle_public`).
     //
     // 2026-11-02: corrected the former always-enabled runtime claim.
-    // Normal nonempty SSM credentials enable these legacy gates. Paper boot
-    // can intentionally choose PaperEmptyAuthDisabled, so disabled passthrough
-    // is reachable in production and these legacy debug routes then permit
-    // tokenless requests. That boot policy is unchanged here. The movers
-    // routes below use require_configured_bearer_auth and instead return 503
-    // when authentication is disabled or its configured token is empty.
+    // 2026-12-24: corrected again. An empty SSM token refuses the boot in every
+    // mode, paper included (`bearer_token_boot_verdict`), so the running app
+    // always has these gates on. The disabled passthrough is reachable only
+    // from tests and the `from_env` config. The movers routes below use
+    // require_configured_bearer_auth and return 503 even there.
     // Kept for the F&O stocks route below; `auth_config` itself moves into
     // `debug_routes`.
     let fno_auth_config = auth_config.clone();

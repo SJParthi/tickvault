@@ -102,6 +102,60 @@ async fn test_put_if_absent_bytes_sends_unsigned_payload_with_sha256_checksum() 
     assert_eq!(meta.checksum_sha256_b64.as_deref(), Some(sha.as_str()));
 }
 
+/// Regression (2026-12-24 audit, id 87): a PutObject that takes longer than
+/// the client's read timeout is not cancelled by it, while any other request
+/// still is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn test_put_if_absent_outlasts_the_clients_read_timeout() {
+    use aws_sdk_s3::config::{retry::RetryConfig, timeout::TimeoutConfig};
+    const CLIENT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(400);
+    const ANSWER_AFTER: std::time::Duration = std::time::Duration::from_millis(1_500);
+
+    let objects: StubObjects = Arc::new(Mutex::new(HashMap::new()));
+    let answer = s3_responder(Arc::clone(&objects));
+    let (s3_url, _log) = spawn_stub(Arc::new(move |req: &SeenRequest| {
+        std::thread::sleep(ANSWER_AFTER);
+        answer(req)
+    }))
+    .await;
+    let creds = aws_sdk_s3::config::Credentials::new("test", "test", None, None, "stub");
+    let conf = aws_sdk_s3::config::Builder::new()
+        .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+        .region(aws_sdk_s3::config::Region::new("ap-south-1"))
+        .endpoint_url(s3_url.as_str())
+        .credentials_provider(creds)
+        .force_path_style(true)
+        .retry_config(RetryConfig::disabled())
+        .timeout_config(
+            TimeoutConfig::builder()
+                .read_timeout(CLIENT_READ_TIMEOUT)
+                .build(),
+        )
+        .build();
+    let cold = S3Cold::from_client(
+        aws_sdk_s3::Client::from_conf(conf),
+        "tv-test-cold".to_string(),
+    );
+    let body = b"slow".to_vec();
+    let sha = sha256_b64(&body);
+    cold.put_if_absent_bytes("raw-frames/2026-12-24/a.gz", body.clone(), &sha, &[])
+        .await
+        .expect("an in-memory body is given its own time");
+    let dir = unique_temp_dir();
+    std::fs::create_dir_all(&dir).expect("dir");
+    let path = dir.join("part.csv.gz");
+    std::fs::write(&path, &body).expect("write");
+    cold.put_if_absent_path(&path, "questdb-partitions/ticks/slow.csv.gz", &sha)
+        .await
+        .expect("a file body is given its own time");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(objects.lock().expect("objects").len(), 2);
+    assert!(
+        cold.head("raw-frames/2026-12-24/a.gz").await.is_err(),
+        "every other request keeps the client's read timeout"
+    );
+}
+
 #[tokio::test]
 async fn test_put_if_absent_path_sends_unsigned_payload_with_sha256_checksum() {
     let objects: StubObjects = Arc::new(Mutex::new(HashMap::new()));

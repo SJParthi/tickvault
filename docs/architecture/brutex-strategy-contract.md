@@ -110,7 +110,10 @@ s3://tv-prod-cold/strategy-recipes/<name>/
     universe.json, manifest.json
 ```
 
-Files may be `.csv` or `.csv.gz`; the manifest names the exact file.
+Check files are plain `.csv` under exactly the names above. A compressed
+`.csv.gz` is not read: the folder is refused because `check_candles.csv` (or
+the other two) is not listed in the manifest. *(Corrected 2026-12-24: this
+line used to allow `.csv.gz`, which the loader never read.)*
 
 ### 3.1 `recipe.json` (schema `tickvault-strategy-recipe/1`)
 
@@ -157,7 +160,9 @@ the whole folder.
 - `check_candles.csv`: `ts_ist,security_id,exchange_segment,timeframe,open,high,low,close,volume`
 - `check_values.csv`: `ts_ist,security_id,exchange_segment,timeframe,<value columns…>` (one column per indicator value the crate exposes, names fixed by the recipe version)
 - `check_signals.csv`: `ts_ist,security_id,exchange_segment,timeframe,signal,side,qty_lots,entry_price,stop_loss,target`
-  (`signal` ∈ `none,entry,exit`)
+  (`signal` ∈ `none,entry,exit`). Exactly one row per bar, so at most one
+  signal per bar: a strategy that exits and re-enters on the same bar gives two
+  and the replay refuses it.
 
 `ts_ist` is `YYYY-MM-DDTHH:MM:SS` in IST (bar open time). Floats are compared
 bit for bit after parsing the text with Rust's `str::parse::<f64>`, so brutex
@@ -182,6 +187,11 @@ or before the trading day that passes every gate is used.
    against; otherwise refused (a new version needs a tickvault release).
 4. Snapshot gates: `gates.json.passed`, sanity limits against the previous
    snapshot, universe not empty and every instrument known to tickvault.
+   (Recorded 2026-12-24, what the code does today: the sanity check refuses a
+   snapshot whose parameter NAMES differ from the previous one, and any move
+   away from exactly 0. So `params.json` must not hold one name per stock:
+   the first F&O list change would refuse the whole snapshot. Allowing
+   per-stock numbers needs an owner decision on the rule.)
 5. Replay: feed `check_candles` through the pinned crate; compare every value
    and every signal bar by bar; the first difference (file, row, bar time,
    instrument, field, expected, got) refuses it.

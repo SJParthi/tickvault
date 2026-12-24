@@ -2,6 +2,13 @@
 //!
 //! Benchmarks and ordinary tests use this same fixture. All helpers are test/
 //! benchmark support only; no live encoder setting or production API changes.
+//!
+//! What it does not show (2026-12-24): every frame carries the same four
+//! contracts, in an ingest built for eight, and the frame time is divided by
+//! four. Production carries about 21,900 contracts at about one tick a frame,
+//! so per-contract state is usually out of the CPU cache there and a cost per
+//! cold contract hardly moves this figure. The live cost is the
+//! `drain_main_tick` stage in `hot_path_latency_minute`.
 
 use std::time::Instant;
 use tickvault_app::dhan_feed_stack::{

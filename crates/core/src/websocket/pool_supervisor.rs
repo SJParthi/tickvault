@@ -476,6 +476,7 @@ pub use tickvault_common::config::FrameSilenceFastPath;
 pub mod live_shed;
 mod outage_rows;
 mod park_notice;
+mod topup_audit;
 
 /// Why a frame-silence redial fired. Audit and counter label only; every
 /// basis schedules the same `ReconnectReason::IdleSilence` redial.
@@ -1703,8 +1704,8 @@ pub fn classify_disconnect(code: Option<DisconnectCode>) -> DisconnectClass {
         // rides the existing backoff ladder, the per-slot stagger and the
         // 6-per-300s flap floor, and it happens at most once per socket per
         // process. That is 1-16 extra dials in a whole session, not a cycle.
-        // Wave-28 (WS-C1): 811-814 are deterministic subscription rejections —
-        // bound them to one-shot SubscriptionRejected (never infinite Transient ladder).
+        // Wave-28 (WS-C1): 811-814 take the same one-shot path, never an
+        // endless ladder. The reset argument above does NOT hold for them.
         Some(
             DisconnectCode::InstrumentsExceedLimit
             | DisconnectCode::InvalidExpiryDate
@@ -4490,8 +4491,8 @@ pub enum ParkReason {
     /// 810, or an 808 whose refreshed token was rejected too (or whose refresh
     /// caps tripped; scope lock 2026-10-06).
     FatalDisconnect,
-    /// 804 — the vendor's per-connection count was over its cap. The ONLY
-    /// reason in this tree whose [`ParkReason::allows_one_respawn`] is `true`.
+    /// 804 (the vendor's per-connection count was over its cap) or, since
+    /// 2026-12-14, 811-814. The ONLY reason that `allows_one_respawn`.
     SubscriptionRejected,
     /// Orderly shutdown.
     Shutdown,
@@ -4555,8 +4556,10 @@ impl ParkReason {
     /// * [`Self::Shutdown`] — we asked for it. Re-dialing during shutdown is
     ///   not recovery, it is refusing to stop.
     ///
-    /// * [`Self::SubscriptionRejected`] (804) — **the one `true`.** It is
-    ///   neither overflow nor credential. Our subscribe set cannot be the
+    /// * [`Self::SubscriptionRejected`] — **the one `true`.** It is neither
+    ///   overflow nor credential. 811-814 share it since 2026-12-14, but our
+    ///   own replay re-sends what they rejected, so the reasoning here is
+    ///   804's alone: our subscribe set cannot be the
     ///   thing over the limit: [`SubscribeGuard`] refuses fail-closed at
     ///   `max_instruments_per_connection` in `try_new`, in `try_extend`, and
     ///   in `try_swap`'s already-held check, so the retained set is within cap
@@ -4592,7 +4595,7 @@ impl ParkReason {
             // credential and earns the identical rejection. 804 LEFT this
             // class on 2026-09-10 -- see below.
             Self::FatalDisconnect => false,
-            // 804. The one `true` in this tree, and the docblock above
+            // 804 (and 811-814). The one `true` here, and the docblock above
             // describes exactly this shape: neither overflow nor credential,
             // the worst case of being wrong is ONE wasted dial on this slot
             // alone, and the state that produced it CAN differ by the next
@@ -7447,11 +7450,11 @@ pub enum ExtendOutcome {
     /// held; the caller must free every offered instrument for a later
     /// attempt on a connection with room.
     Refused,
-    /// The wire budget expired (or a send timed out) part-way. The guard was
-    /// truncated to what really went out; `not_held` is the tail that did
-    /// NOT, handed back so the caller can un-mark exactly those and re-offer
-    /// them on the next top-up. The guard dedups a re-offer of anything it
-    /// already holds, so re-offering can never double-subscribe.
+    /// The wire budget expired (or a send timed out) part-way. The guard keeps
+    /// what went out AND the one batch whose write timed out: the writer still
+    /// owns that write, so it can land after the answer. `not_held` is only
+    /// the tail that was never handed to the writer, for the caller to
+    /// un-mark and re-offer, so a re-offer never double-subscribes.
     Truncated { not_held: Vec<SubscribeInstrument> },
 }
 
@@ -9612,9 +9615,9 @@ fn answer_resubscribe(
 ///
 /// A TIMED-OUT unsubscribe is counted as landed (if it did not, the old
 /// instruments keep streaming and are stored — no wanted data is lost); a
-/// TIMED-OUT subscribe is counted as not landed and handed back for a
-/// re-offer (if it did land, the guard dedups the re-offer). Both choices
-/// lean toward keeping the data the caller wants.
+/// TIMED-OUT subscribe batch stays in the guard and is not handed back: the
+/// writer still owns that write, and on a socket that dies first the replay
+/// sends it. Both choices lean toward keeping the data the caller wants.
 #[allow(clippy::too_many_arguments)] // APPROVED: the drain's four borrowed parts, the guard and the command's three fields.
 async fn apply_resubscribe<S, K>(
     socket: &mut S,
@@ -9799,7 +9802,7 @@ where
             answer_resubscribe(ack, ResubscribeOutcome::ReplayPending);
             return supervisor.on_event(ConnEvent::SubscribeFailed, Instant::now());
         }
-        let not_subscribed = guard.take_from(landed_until);
+        let not_subscribed = guard.take_from(landed_until.saturating_add(sub.timed_out));
         publish_connection_instruments(&supervisor.slot(), guard.len());
         note_held_set(supervisor, guard);
         count("stopped");
@@ -10916,6 +10919,8 @@ where
             match rx.try_recv() {
                 Ok(LiveSubscriptionCommand::Extend { more, ack }) => {
                     let added = more.len();
+                    let audit = ResubscribeAudit::new(supervisor.slot(), &[], &more);
+                    let (mut sent, mut offered) = (0_usize, added);
                     // Decided by the arms below; sent ONCE after the match so
                     // no arm can forget it. A missing ack would leave the
                     // caller's `sent` set frozen on its optimistic guess,
@@ -10935,17 +10940,12 @@ where
                     };
                     match extend_result {
                         Ok(start) => {
-                            // BOUNDED and PACED. Both were missing, and the
-                            // `SWAP_WIRE_BUDGET` doc two hundred lines up
-                            // already explains why that is dangerous: these
-                            // sends run ON the drain task, the automatic pong
-                            // is only emitted while `recv()` is polling, and
-                            // Dhan closes a silent socket after 40 seconds.
-                            // Unbounded, this loop's worst case is 42 messages
+                            offered = guard.len().saturating_sub(start);
+                            // BOUNDED and PACED: these sends run ON the drain
+                            // task, and Dhan closes a silent socket after 40
+                            // seconds. Unbounded, the worst case is 42 messages
                             // x the transport's 10-second send timeout = 420
-                            // seconds. The swap path one branch below was given
-                            // a budget for a TWENTY-second exposure; this one
-                            // had twenty times that and no budget.
+                            // seconds (see the `SWAP_WIRE_BUDGET` doc).
                             //
                             // Pacing is the same 25 ms the initial dispatch
                             // uses, and for the same reason: 42 messages fired
@@ -10975,7 +10975,7 @@ where
                                 deadline,
                             )
                             .await;
-                            let sent = run.sent;
+                            sent = run.sent;
                             let budget_exhausted = run.budget_exhausted;
                             // Set when a socket event read in a pacing gap
                             // decided this socket's fate (a `Closed`). Handled
@@ -10988,12 +10988,11 @@ where
                             }
                             if budget_exhausted {
                                 // Keep the guard honest: it is the reconnect
-                                // replay, so it must name only what the socket
-                                // actually holds. The cut tail goes BACK to
-                                // the caller (2026-09-01) so the next top-up
-                                // can offer it again instead of filtering it
-                                // out forever on a stale "already sent" set.
-                                let not_held = guard.take_from(start + sent);
+                                // replay. A timed-out batch STAYS in it (the
+                                // writer still owns that write, 2026-12-24);
+                                // only the tail never handed to the writer
+                                // goes BACK to the caller for the next top-up.
+                                let not_held = guard.take_from(start + sent + run.timed_out);
                                 publish_connection_instruments(&supervisor.slot(), guard.len());
                                 note_held_set(supervisor, guard);
                                 error!(
@@ -11002,6 +11001,7 @@ where
                                     pool_index = supervisor.slot().pool_index,
                                     added,
                                     sent,
+                                    unconfirmed = run.timed_out,
                                     not_held = not_held.len(),
                                     budget_secs = TOPUP_WIRE_BUDGET.as_secs(),
                                     source = "topup_budget_exhausted",
@@ -11012,7 +11012,7 @@ where
                                 );
                                 metrics::counter!("tv_dhan_ws_topup_budget_exhausted_total")
                                     .increment(1);
-                                outcome = ExtendOutcome::Truncated { not_held };
+                                outcome = topup_audit::budget_outcome(not_held);
                             } else if failed && !interrupted_by_socket {
                                 // Wave-27: the write failed locally (e.g. write queue
                                 // full or message build error) while the socket itself
@@ -11100,13 +11100,13 @@ where
                             outcome = ExtendOutcome::Refused;
                         }
                     }
+                    topup_audit::emit_topup(audit, &outcome, sent, offered, guard.len());
                     if let Some(ack) = ack {
                         // A dropped receiver means the caller stopped caring
                         // (its attach loop ended). Nothing to do about it and
                         // nothing lost: the guard is already truthful.
                         if ack.send(outcome).is_err() {
-                            // Receiver gone: the caller stopped waiting.
-                            // Nothing to do and nothing lost.
+                            // Receiver gone: nothing to do and nothing lost.
                         }
                     }
                 }

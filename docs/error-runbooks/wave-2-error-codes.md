@@ -69,6 +69,17 @@ until the next market open instead of giving up. Replaces the legacy
 > `tv-<env>-order-update-reconnect-storm`) are DELETED with the spawn.
 > Content below retained as historical audit + the re-wire reference.
 
+> **⚠ 2026-12-24 UPDATE — the socket is LIVE and this code is LOG-ONLY.** The
+> note above is out of date: since the 2026-07-21 activation
+> (`[dhan_order_push] enabled = true`, paper mode) `dhan_rest_stack` runs
+> `run_order_update_connection` every session. It is given no notifier (Dhan
+> noise lock), and WS-GAP-10 has no CloudWatch alarm, so an outage pages
+> NOBODY. The coded line says so, and `tv_order_update_outage_pages_total`
+> counts only real pages, so it stays at 0 in production. Look instead at the
+> coded `WS-GAP-10` line, the `ws_event_audit` rows with
+> `ws_type = 'order_update'`, and the `order_update` row on `/health`. The
+> two alarms named above are still deleted.
+
 **Trigger:** ≥ `ORDER_UPDATE_OUTAGE_PAGE_FAILURE_THRESHOLD` (3) consecutive
 in-market order-update reconnect failures → ONE
 `error!(code = "WS-GAP-10", reason = "in_market_outage")` + ONE `[HIGH]`
@@ -97,9 +108,12 @@ function (the WS-GAP-04 rewrite removed the legacy `return`).
 2. Dead-token signature: "Connection reset without closing handshake" ~10ms
    after login + DH-901/"Invalid Token" from the 15-min profile watchdog →
    restart / force re-auth (token re-mint automation is a LATER PR).
-3. Cross-check the `tv-prod-order-update-ws-inactive` CloudWatch alarm +
-   `tv_order_update_ws_active` gauge.
-4. Counters: `tv_order_update_outage_pages_total` (one per HIGH page) /
+3. Cross-check the `order_update` row on `/health`, the
+   `tv_order_update_ws_active` gauge and the `ws_event_audit` rows
+   (`ws_type = 'order_update'`). The CloudWatch alarm this step used to name
+   was deleted 2026-07-14.
+4. Counters: `tv_order_update_outage_pages_total` (one per HIGH page sent; 0 in
+   production, where no notifier is attached) /
    `tv_order_update_stable_reconnects_total` (one per survived recovery).
 
 **Honest envelope:** the recovery Telegram means "survived 60s connected",
@@ -174,6 +188,18 @@ pipeline that cannot persist. Operator action required.
 3. After QuestDB is up, restart the app — boot will succeed within 10s.
 
 **Source:** `crates/app/src/infra.rs::wait_for_questdb_ready`
+
+**⚠ CORRECTED 2026-12-24 — read `source` on the line first.** The trigger above
+no longer happens: `wait_for_questdb_ready` (now in
+`crates/storage/src/boot_probe.rs`) has no production caller, and a QuestDB that
+is down at boot does not stop the app. It is logged as BOOT-01, capture goes on
+into the frame log, and the `questdb-disconnected` alarm pages. Every BOOT-02
+line written today is about the app itself:
+
+| `source` | Meaning | Do |
+|---|---|---|
+| `tokio_runtime_stalled` | The app froze: its async runtime made no progress for over 120 s. The systemd watchdog ping is withheld, so systemd kills and restarts it. | Wait for the restart, check that `tv_boot_completed` comes back, then read the lines just before the stall (`HOT-PATH-STALL-01`, `HOT-PATH-02`) for the cause. |
+| `watchdog_beacon_not_started` | The thread that sends the watchdog ping could not start (thread or memory limit), so systemd restarts the app within `WatchdogSec`. | Check host memory and the thread limit. |
 
 ## AUDIT-01 — Phase 2 audit row write failed
 
@@ -434,7 +460,7 @@ QuestDB partition to S3 and the upload failed. Idempotency-key
 
 **`source = "brutex_daily_export"` (owner Quote 60, 2026-11-14).** The daily
 Brutex export gave up on a day (3 attempts with a 15/30/60-minute backoff;
-from 20:45 IST the session day is retried as a catch-up day, without a hold)
+from 20:50 IST the session day is retried as a catch-up day, without a hold)
 and wrote no `DONE`, so Brutex sees the day as not exported. Nothing was
 deleted or overwritten. Log-only: no CloudWatch filter matches STORAGE-GAP-04,
 and the export adds no page. Each failed attempt is a coded `warn!` with the
@@ -450,7 +476,7 @@ already holding other bytes).
    `DONE` logs `source = "brutex_daily_export_left_window"` (below).
 3. Turn it off with `[partition_retention] brutex_export_enabled = false`
    (the archiver keeps sorting only against an existing object, or one it
-   cannot rule out, and only outside 08:30-15:40 IST, so it still reuses
+   cannot rule out, and only outside 08:30-15:45 IST, so it still reuses
    what the export placed; amend records continue for every day that already
    has a `DONE`).
 
@@ -482,8 +508,8 @@ catch-up day. DONE is final; later copies appear only as amend records
 partition gets one, a reuse included). Log-only, like the line above.
 
 **Stopped, not failed.** An attempt stops (not counted, nothing sealed)
-when the window would close before the next partition could finish (30
-minutes before 08:30 IST on a session day) or when the scratch volume is
+when the window would close before the next partition could finish (70
+minutes, `EXPORT_PARTITION_WORST_SECS`, before 08:30 IST on a session day) or when the scratch volume is
 under the after-close depth pass's floor or the disk-pressure line
 (`pressure_high_water_pct`, whichever is larger) plus the partition's size (retried
 15 minutes later, so the export never pushes the disk toward the 5% line

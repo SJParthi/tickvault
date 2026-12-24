@@ -11,6 +11,10 @@
 //!    HTTP header terminator (`\r\n\r\n`) arrives, defeating both zero-byte
 //!    idle sockets and trickle 1-byte-per-second Slowloris clients in O(1)
 //!    memory (4-byte sliding suffix window, zero extra heap buffers).
+//! 3. **HTTP/1.x only**: a connection opening with the HTTP/2 preface is
+//!    refused. The timeouts above follow HTTP/1 request boundaries, which
+//!    HTTP/2 frames do not have, so an HTTP/2 client could clear the idle
+//!    deadline with a frame that needs no answer and keep its permit.
 
 use std::io;
 use std::net::SocketAddr;
@@ -72,6 +76,11 @@ const MAX_LEADING_CRLF_BYTES: u8 = 8;
 /// Length of the fixed stack buffer used to classify an HTTP request method
 /// prefix (`GET `, `HEAD `, `DELETE `, `OPTIONS ` — longest is 8 bytes).
 const REQ_METHOD_PREFIX_LEN: usize = 8;
+
+/// First bytes of the HTTP/2 connection preface (`PRI * HTTP/2.0\r\n...`).
+/// HTTP/2 is compiled in through another crate's features, so the server would
+/// accept it. No HTTP/1.x request the API serves starts with these bytes.
+const HTTP2_PREFACE_PREFIX: &[u8; REQ_METHOD_PREFIX_LEN] = b"PRI * HT";
 
 /// Byte-by-byte O(1), zero-allocation header line state machine detecting
 /// whether the current HTTP/1.x request declares a request body via a non-zero
@@ -533,6 +542,12 @@ impl AsyncRead for HeaderTimeoutStream {
                         if mlen < REQ_METHOD_PREFIX_LEN {
                             self.req_method[mlen] = byte;
                             self.req_method_len = self.req_method_len.saturating_add(1);
+                            if &self.req_method == HTTP2_PREFACE_PREFIX {
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "HTTP/2 is not served on this listener",
+                                )));
+                            }
                         }
                         self.req_body_scanner.push(byte);
                         self.header_tail = (self.header_tail << 8) | u32::from(byte);
@@ -867,6 +882,36 @@ mod tests {
         assert_eq!(err2.kind(), io::ErrorKind::InvalidData);
         drop(wrapped2);
         assert_eq!(permits.available_permits(), 2);
+    }
+
+    /// An HTTP/2 client could clear the idle deadline with a WINDOW_UPDATE
+    /// whose payload is CR LF CR LF and hold its permit for ever, so the
+    /// preface itself is refused, whole or in pieces.
+    #[tokio::test]
+    async fn test_regression_http2_preface_is_refused_and_releases_its_permit() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let permits = Arc::new(Semaphore::new(1));
+        let preface: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+        for split in [0, 5] {
+            let mut client = TcpStream::connect(addr).await.expect("connect");
+            let (server, _) = listener.accept().await.expect("accept");
+            let permit = Arc::clone(&permits).acquire_owned().await.expect("permit");
+            let mut wrapped = HeaderTimeoutStream::new(server, permit, Duration::from_secs(5));
+            let mut buf = [0u8; 64];
+            if split > 0 {
+                client.write_all(&preface[..split]).await.expect("send");
+                let n = wrapped.read(&mut buf).await.expect("partial preface");
+                assert_eq!(n, split);
+            }
+            client.write_all(&preface[split..]).await.expect("send");
+            let err = wrapped.read(&mut buf).await.expect_err("refused");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            drop(wrapped);
+            assert_eq!(permits.available_permits(), 1, "permit released");
+        }
     }
 
     #[tokio::test]

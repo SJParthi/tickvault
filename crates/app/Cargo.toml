@@ -75,6 +75,9 @@ notify = { workspace = true }
 # Pure-Rust zero-unsafe Linux fallocate for the 3 GiB emergency disk ballast
 # (`host_tuning/disk_ballast.rs`). Already pinned in workspace Cargo.toml.
 rustix = { workspace = true }
+# brutex's own Greeks and strike ladder, one pinned commit (owner 2026-12-24).
+# Named only in `src/brutex_tools.rs`.
+brutex_greeks = { workspace = true }
 # Only the feature-gated daily-universe boot orchestrator hashes the CSV
 # (source_csv_sha256 provenance); optional so the default build stays lean.
 

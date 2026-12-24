@@ -54,9 +54,69 @@ pub fn generate_totp_code(totp_secret: &SecretString) -> Result<String, Applicat
     generate_totp_code_at_unix_time(totp_secret, unix_secs)
 }
 
+/// Least life a code must have left when a login request is built.
+///
+/// The same rule and value as the scheduled minter Lambda
+/// (`dhan_token_minter::MIN_CODE_LIFE_SECS`, sized there from a measured
+/// 10,067 ms round trip). The Lambda is built without this crate, so the
+/// value is written twice; a test keeps the two equal.
+const MIN_CODE_LIFE_SECS: u64 = 12;
+
+/// Seconds to wait so the next code still has [`MIN_CODE_LIFE_SECS`] left:
+/// 0 when the current one does, else the rest of its 30 s step. Never more
+/// than 11. O(1).
+pub(crate) fn fresh_code_wait_secs() -> u64 {
+    now_unix_secs().map_or(0, fresh_code_wait_secs_at)
+}
+
+/// Seconds until the next 30 s step begins (1 to 30, never 0): after Dhan
+/// refused a code, the next try must use a step it has not judged yet. O(1).
+pub(crate) fn next_code_wait_secs() -> u64 {
+    now_unix_secs().map_or(TOTP_PERIOD_SECS, next_code_wait_secs_at)
+}
+
+/// Sleeps for a wait from one of the two functions above. Unit tests record
+/// the wait instead (`take_code_waits`), so no test sits out a real step.
+pub(crate) async fn wait_for_code(secs: u64) {
+    #[cfg(test)]
+    CODE_WAITS.with(|waits| waits.borrow_mut().push(secs));
+    #[cfg(not(test))]
+    tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+}
+
+#[cfg(test)]
+thread_local! {
+    static CODE_WAITS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The waits this test thread asked for since the last call.
+#[cfg(test)]
+pub(crate) fn take_code_waits() -> Vec<u64> {
+    CODE_WAITS.with(std::cell::RefCell::take)
+}
+
 // ---------------------------------------------------------------------------
 // Internal
 // ---------------------------------------------------------------------------
+
+/// The clock in whole seconds, `None` when it predates the unix epoch.
+fn now_unix_secs() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|since| since.as_secs())
+}
+
+/// Pure half of [`fresh_code_wait_secs`].
+const fn fresh_code_wait_secs_at(unix_secs: u64) -> u64 {
+    let left = next_code_wait_secs_at(unix_secs);
+    if left < MIN_CODE_LIFE_SECS { left } else { 0 }
+}
+
+/// Pure half of [`next_code_wait_secs`].
+const fn next_code_wait_secs_at(unix_secs: u64) -> u64 {
+    TOTP_PERIOD_SECS - (unix_secs % TOTP_PERIOD_SECS)
+}
 
 /// Generates the TOTP code for an EXPLICIT unix timestamp (seconds).
 ///
@@ -101,6 +161,61 @@ mod tests {
 
     /// A valid base32 secret for testing (32 characters = 160 bits).
     const TEST_TOTP_SECRET: &str = "OBWGC2LOFVZXI4TJNZTS243FMNZGK5BN";
+
+    #[test]
+    fn test_fresh_code_wait_secs_waits_only_when_the_code_is_nearly_spent() {
+        // One whole step, second by second: the code is used only with at
+        // least MIN_CODE_LIFE_SECS left, and the wait ends on a new step.
+        for second in 0..TOTP_PERIOD_SECS {
+            let now = 1_800_000_000 + second;
+            let left = TOTP_PERIOD_SECS - second;
+            let wait = fresh_code_wait_secs_at(now);
+            if left >= MIN_CODE_LIFE_SECS {
+                assert_eq!(wait, 0, "{left}s left is enough");
+            } else {
+                assert_eq!(wait, left, "{left}s left is too little");
+                assert_eq!((now + wait) % TOTP_PERIOD_SECS, 0);
+            }
+        }
+        assert!(fresh_code_wait_secs() < MIN_CODE_LIFE_SECS);
+    }
+
+    #[test]
+    fn test_next_code_wait_secs_always_reaches_a_new_step() {
+        for second in 0..TOTP_PERIOD_SECS {
+            let now = 1_800_000_000 + second;
+            let wait = next_code_wait_secs_at(now);
+            assert!((1..=TOTP_PERIOD_SECS).contains(&wait));
+            assert_eq!((now + wait) % TOTP_PERIOD_SECS, 0);
+        }
+        assert!((1..=TOTP_PERIOD_SECS).contains(&next_code_wait_secs()));
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_code_and_take_code_waits_record_each_wait_once() {
+        let _ = take_code_waits();
+        wait_for_code(7).await;
+        wait_for_code(30).await;
+        assert_eq!(take_code_waits(), vec![7, 30]);
+        assert!(take_code_waits().is_empty());
+    }
+
+    /// The scheduled minter Lambda is built without this crate, so its copy
+    /// of the rule is compared by source text.
+    #[test]
+    fn test_code_life_rule_matches_the_scheduled_minter() {
+        let lambda = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../aws-lambdas/src/dhan_token_minter.rs"
+        ))
+        .expect("the minter source is in the workspace");
+        for line in [
+            format!("const MIN_CODE_LIFE_SECS: u64 = {MIN_CODE_LIFE_SECS};"),
+            format!("const TOTP_STEP_SECS: u64 = {TOTP_PERIOD_SECS};"),
+        ] {
+            assert!(lambda.contains(&line), "the minter no longer has `{line}`");
+        }
+    }
 
     #[test]
     fn test_totp_generates_six_digit_code() {

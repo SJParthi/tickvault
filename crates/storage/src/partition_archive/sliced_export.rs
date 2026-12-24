@@ -593,6 +593,8 @@ impl PartitionArchiver {
             gzip_sha256_b64,
             gzip_sha256_hex,
             path,
+            // `export_partition_csv` says otherwise when it chose an order.
+            order: super::copy_order::ExportedRowOrder::Unsorted,
         })
     }
 

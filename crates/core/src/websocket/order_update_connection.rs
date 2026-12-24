@@ -38,8 +38,8 @@ use tickvault_storage::ws_frame_spill::{AppendOutcome, WsFrameSpill, WsType};
 
 use crate::auth::TokenHandle;
 use crate::parser::order_update::{
-    OrderUpdateParseError, build_order_update_login, parse_order_update,
-    unreadable_order_frame_type,
+    ORDER_UPDATE_MAX_FRAME_BYTES, OrderUpdateParseError, build_order_update_login,
+    parse_order_update, unreadable_order_frame_type,
 };
 
 /// PR-E: poll cadence (secs) while the Dhan feed is disabled at runtime — the
@@ -70,6 +70,10 @@ const ORDER_UPDATE_RECONNECT_STABILITY_SECS: u64 = 60;
 /// library as a read error, which ends this connection and takes the normal
 /// reconnect path.
 const ORDER_UPDATE_MAX_MESSAGE_BYTES: usize = 64 * 1024;
+
+// The socket refuses first, so the parser's own cap is only the backstop and
+// a refusal is counted in `unreadable_frames::note_oversize_read_error`.
+const _: () = assert!(ORDER_UPDATE_MAX_MESSAGE_BYTES <= ORDER_UPDATE_MAX_FRAME_BYTES);
 
 /// Read buffer of the order-update socket: one typical message fits many
 /// times over.
@@ -107,6 +111,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[path = "order_update_connection/idle_probe.rs"]
 mod idle_probe;
 use idle_probe::{IdleProbe, SessionWatchdog};
+#[path = "order_update_connection/unreadable_frames.rs"]
+mod unreadable_frames;
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -505,6 +511,10 @@ pub(crate) fn ws_audit_drop_reason(
 /// Dhan's documented auth-rejection delivery is a clean Close frame, so the
 /// page must be reachable from that arm too).
 ///
+/// The Telegram and the page counter happen only when a notifier is attached.
+/// The production spawn (`dhan_rest_stack`) passes none (Dhan noise lock), so
+/// there the coded line is the only signal, and it says nobody was paged.
+///
 /// COLD PATH — at most once per outage episode (caller gates via
 /// `should_page_outage` + the `outage_paged` latch).
 fn emit_in_market_outage_page(
@@ -512,16 +522,21 @@ fn emit_in_market_outage_page(
     consecutive_failures: u32,
     cause: &str,
 ) {
-    metrics::counter!("tv_order_update_outage_pages_total").increment(1);
+    let page_state = if notifier.is_some() {
+        "paging operator"
+    } else {
+        "no notifier attached, nobody is paged"
+    };
     error!(
         consecutive_failures,
         cause,
         code = tickvault_common::error_code::ErrorCode::WsGap10OrderUpdateOutage.code_str(),
         reason = "in_market_outage",
         "WS-GAP-10 order update WebSocket outage during market hours — \
-         paging operator, reconnect loop continues"
+         {page_state}, reconnect loop continues"
     );
     if let Some(n) = notifier {
+        metrics::counter!("tv_order_update_outage_pages_total").increment(1);
         // O(1) EXEMPT: begin — cold path, at most once per outage episode.
         n.notify(
             crate::notification::events::NotificationEvent::OrderUpdateDisconnected {
@@ -1031,8 +1046,9 @@ where
         }
 
         let msg = match frame_result {
-            Some(Ok(msg)) => msg,
+            Some(Ok(msg)) => unreadable_frames::binary_as_text(msg),
             Some(Err(err)) => {
+                unreadable_frames::note_oversize_read_error(&err);
                 // O(1) EXEMPT: error path, not hot path — .to_string() on cold disconnect
                 break Err(OrderUpdateConnectionError::Read(err.to_string()));
             }
@@ -1147,8 +1163,9 @@ where
                                 msg_type = %msg_type,
                                 excerpt = %redacted_frame_excerpt(&text),
                                 "order update PARSED but decoded HOLLOW — order_no, status and \
-                                 security_id are all empty in either casing, so this frame's key \
-                                 names do not match what OrderUpdate expects. The row is still \
+                                 security_id are all empty in either casing (or a blank order_no \
+                                 or status hid a real one in the other casing), so this frame's \
+                                 keys do not match what OrderUpdate expects. The row is still \
                                  captured; the excerpt above is the raw frame (client id \
                                  redacted, length bounded) and is what a schema fix must be \
                                  written against — do not guess at Dhan's field names from this \
@@ -1237,7 +1254,7 @@ where
                                     "reason" => "unparseable_order"
                                 )
                                 .increment(1);
-                                if seen.is_power_of_two() {
+                                if unreadable_frames::excerpt_due(seen) {
                                     // Line and column only: a serde type error
                                     // can quote a field value such as the client id.
                                     let (err_line, err_column) = match &err {
@@ -1257,7 +1274,8 @@ where
                                         "order update DROPPED: the frame carries the order-update \
                                          envelope but failed the typed parse, so this order event \
                                          never reaches the order book. Excerpt is the raw frame \
-                                         (client id redacted, length bounded); logged at powers of two."
+                                         (client id redacted, length bounded); the first 100 of \
+                                         a process are all logged, then powers of two."
                                     );
                                 }
                             }
@@ -1293,7 +1311,8 @@ where
                 break Ok(());
             }
             _ => {
-                // Binary, Pong, Frame — ignore.
+                // Pong, Frame, and a binary frame that was not text (already
+                // counted by `unreadable_frames::binary_as_text`).
             }
         }
     }
@@ -1409,7 +1428,7 @@ pub const ORDER_UPDATE_HOLLOW_DECODE_COUNTER: &str = "tv_order_update_hollow_dec
 
 /// R4 (2026-10-01). Order-update frames that failed the typed parse but carry
 /// the order envelope, process-wide. Read only to throttle the ORDER-EVT-02
-/// `typed_parse_failed` log to powers of two.
+/// `typed_parse_failed` log (`unreadable_frames::excerpt_due`).
 static UNPARSEABLE_ORDER_FRAMES: AtomicU64 = AtomicU64::new(0);
 
 /// R4 (2026-10-01). Pure, allocation-free. True iff a frame that FAILED
@@ -1619,7 +1638,7 @@ fn classify_auth_response(response_text: &str) -> AuthResponseKind {
 /// Pure function — no I/O.
 fn classify_auth_json(value: &serde_json::Value) -> AuthResponseKind {
     // Check for Dhan REST-style error response: {"errorType": "...", "errorCode": "...", "errorMessage": "..."}
-    if let Some(error_code) = value.get("errorCode").and_then(|v| v.as_str()) {
+    if let Some(error_code) = auth_error_code(value) {
         let error_msg = value
             .get("errorMessage")
             .and_then(|v| v.as_str())
@@ -1647,6 +1666,24 @@ fn classify_auth_json(value: &serde_json::Value) -> AuthResponseKind {
 
     // No error indicators found — treat as success.
     AuthResponseKind::Success
+}
+
+/// The error a login response names: `errorCode` as text, or as a number
+/// other than 0 (a numeric code read as text only used to pass as an accepted
+/// login), else a non-blank `errorType`. Pure; allocates on the error path.
+fn auth_error_code(value: &serde_json::Value) -> Option<String> {
+    match value.get("errorCode") {
+        Some(serde_json::Value::String(code)) => return Some(code.clone()), // O(1) EXEMPT: cold error path
+        Some(serde_json::Value::Number(code)) if code.as_f64() != Some(0.0) => {
+            return Some(code.to_string()); // O(1) EXEMPT: cold error path
+        }
+        _ => {}
+    }
+    value
+        .get("errorType")
+        .and_then(serde_json::Value::as_str)
+        .filter(|kind| !kind.trim().is_empty())
+        .map(str::to_string) // O(1) EXEMPT: cold error path
 }
 
 /// Truncates a string for safe logging (avoids unbounded log messages).
@@ -2644,6 +2681,41 @@ mod tests {
             result,
             AuthResponseKind::Failed("DH-904: Rate limit exceeded".to_string())
         );
+    }
+
+    /// A numeric `errorCode`, or an `errorType` alone, used to be filed as a
+    /// harmless non-order message at debug level.
+    #[test]
+    fn test_regression_auth_error_code_reads_a_number_and_an_error_type() {
+        for (json, reason) in [
+            (
+                r#"{"errorCode":807,"errorMessage":"token expired"}"#,
+                "807: token expired",
+            ),
+            (r#"{"errorType":"INVALID_AUTH"}"#, "INVALID_AUTH: unknown"),
+            (
+                r#"{"errorCode":0,"errorType":"INVALID_AUTH"}"#,
+                "INVALID_AUTH: unknown",
+            ),
+        ] {
+            assert_eq!(
+                classify_auth_response(json),
+                AuthResponseKind::Failed(reason.to_string()),
+                "{json}"
+            );
+        }
+        // No error named: an accepted login, as before.
+        for json in [
+            r#"{"errorCode":0}"#,
+            r#"{"errorCode":null,"errorType":null}"#,
+            r#"{"errorType":" "}"#,
+        ] {
+            assert_eq!(
+                classify_auth_response(json),
+                AuthResponseKind::Success,
+                "{json}"
+            );
+        }
     }
 
     #[test]

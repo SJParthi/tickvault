@@ -177,6 +177,13 @@ fn launcher_exists_executable_and_rust_only() {
         "launcher must exec the prebuilt binary via `exec \"$BIN\"` (in CODE, \
          not a comment)"
     );
+    // 2026-12-24: on a fresh machine two first-use toolchain installs collide
+    // and one cargo call fails, so the build must wait for a cargo that answers.
+    let waits = code.find("do cargo --version >/dev/null 2>&1 && break; sleep 2; done");
+    assert!(
+        waits.is_some() && waits < code.find("exec cargo run --release"),
+        "launcher must wait for the toolchain before it builds"
+    );
     // 2026-09-27 (audit PR29b): a stale prebuilt binary ran old code after a
     // fix was checked out. The launcher only takes the prebuilt path when no
     // crate file, Cargo.toml or Cargo.lock is newer than the binary.

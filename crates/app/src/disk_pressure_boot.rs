@@ -796,6 +796,7 @@ async fn run_disk_pressure_loop(
                 let (pass, aside_for_depth_only) =
                     run_one_pass(&questdb, &cfg, limits, projected_only).await;
                 let pass = refund_off_session_progress(pass, off_session);
+                let pass = contended_at_emergency_is_not_run(pass, emergency);
                 last_stood_aside = matches!(pass, PressurePass::StoodAside);
                 last_aside_for_depth_only = last_stood_aside && aside_for_depth_only;
                 last_in_session_aside = (in_session && matches!(pass, PressurePass::StoodAside))
@@ -809,7 +810,9 @@ async fn run_disk_pressure_loop(
                     gated_stall_after_pass(&mut gated_stall, pass, in_session, emergency, used);
                 let dropped = match pass {
                     PressurePass::Dropped(n) | PressurePass::GatedProgress(n) => Some(n),
-                    PressurePass::NotRun | PressurePass::StoodAside => None,
+                    PressurePass::NotRun | PressurePass::Contended | PressurePass::StoodAside => {
+                        None
+                    }
                 };
                 if let Some(n) = dropped {
                     metrics::counter!("tv_disk_pressure_partitions_dropped_total").increment(n);
@@ -892,9 +895,15 @@ async fn run_disk_pressure_loop(
 /// What one pressure pass did, as the episode logic reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PressurePass {
-    /// The pass never happened (no bucket, client build failure, another pass
-    /// holds the archive guard, or the WAL probe failed closed).
+    /// The pass never happened (no bucket, client build failure, or the WAL
+    /// probe failed closed). Counted against `pressure_max_passes`, so a loop
+    /// that can never run a pass still escalates.
     NotRun,
+    /// Another pass (the daily leg) held the archive guard for this poll: it
+    /// is doing this work, so nothing is counted. Until 2026-12-24 it counted
+    /// as [`Self::NotRun`], and four such polls paged "could not be relieved"
+    /// while the daily leg was freeing space.
+    Contended,
     /// DA-13d: the pass ran, dropped nothing, and held depth partitions
     /// because the after-close depth pass is writing rows back into them.
     /// Those partitions are reclaimable once that pass ends (at most
@@ -928,7 +937,11 @@ pub const fn classify_pressure_pass(
     summary: &tickvault_storage::partition_archive::ArchiveRunSummary,
 ) -> PressurePass {
     if !summary.pass_ran {
-        return PressurePass::NotRun;
+        return if summary.contended {
+            PressurePass::Contended
+        } else {
+            PressurePass::NotRun
+        };
     }
     // PR DP review H1: a CAPPED in-session pass (`pass_gated`) that dropped
     // nothing because a table's WAL was behind is standing aside, not
@@ -999,6 +1012,17 @@ pub const fn refund_off_session_progress(pass: PressurePass, off_session: bool) 
     }
 }
 
+/// At [`PRESSURE_EMERGENCY_USED_PCT`] (90%) a poll that found the archive
+/// guard taken counts as a pass that did not run, as before 2026-12-24: the
+/// other pass may be stuck, and at that level the episode must be able to
+/// escalate. Below it the pass that holds the guard is trusted. Pure, O(1).
+const fn contended_at_emergency_is_not_run(pass: PressurePass, emergency: bool) -> PressurePass {
+    match pass {
+        PressurePass::Contended if emergency => PressurePass::NotRun,
+        other => other,
+    }
+}
+
 /// Feeds one pass into the gated-stall tracker; returns `true` once the
 /// tracker says the episode has stalled. O(1).
 ///
@@ -1025,7 +1049,7 @@ fn gated_stall_after_pass(
             tracker.reset();
             false
         }
-        PressurePass::NotRun | PressurePass::StoodAside => false,
+        PressurePass::NotRun | PressurePass::Contended | PressurePass::StoodAside => false,
     }
 }
 
@@ -1092,7 +1116,8 @@ const fn depth_aside_holds_poll(
 /// pass, records no drop, and spends no re-arm, so it can never reach
 /// `Escalate` and its STORAGE-GAP-05 page. Further passes wait for the gate
 /// ([`pressure_pass_due`]); the first one after the depth pass releases its
-/// partitions counts normally.
+/// partitions counts normally. A poll that found the archive guard taken
+/// ([`PressurePass::Contended`]) is folded the same way.
 pub fn fold_pressure_pass(
     state: &mut PressureState,
     action: PressureAction,
@@ -1110,7 +1135,7 @@ pub fn fold_pressure_pass(
             }
         }
         PressurePass::NotRun => apply_action(state, action, now_secs, None),
-        PressurePass::StoodAside => {
+        PressurePass::StoodAside | PressurePass::Contended => {
             if matches!(action, PressureAction::StartEpisode) {
                 apply_action(state, action, now_secs, None);
                 if let Some(ep) = state.episode.as_mut() {
@@ -1144,15 +1169,17 @@ async fn run_one_pass(
             // back an all-zero summary, and `dropped == 0` is this function's
             // escalation signal, so reporting it as `Dropped(0)` would raise a
             // false STORAGE-GAP-05 Critical for a pass that never started.
-            // `NotRun` is exactly the "never happened" case this function's own
-            // doc comment reserves.
+            // `NotRun` (or `Contended`, when the guard was taken) is exactly
+            // the "never happened" case this function's own doc comment
+            // reserves.
             if !summary.pass_ran {
                 info!(
+                    contended = summary.contended,
                     "disk-pressure archive pass did not run (another pass holds the \
                      archive guard, or the WAL probe failed closed) — reporting as \
                      not-run rather than as nothing-reclaimable"
                 );
-                return (PressurePass::NotRun, false);
+                return (classify_pressure_pass(&summary), false);
             }
             info!(
                 verified = summary.verified,
@@ -1525,6 +1552,40 @@ mod tests {
             pressure_hot_days: 2,
             ..PartitionRetentionConfig::default()
         }
+    }
+
+    /// Four polls that met the daily leg's archive guard paged "could not be
+    /// relieved" while that leg was freeing space (2026-12-24).
+    #[test]
+    fn test_regression_contended_polls_never_escalate_below_emergency() {
+        use tickvault_storage::partition_archive::ArchiveRunSummary;
+        let contended = classify_pressure_pass(&ArchiveRunSummary {
+            contended: true,
+            ..ArchiveRunSummary::default()
+        });
+        assert_eq!(contended, PressurePass::Contended);
+        let cfg = cfg();
+        let over = PressureProbe::used(cfg.pressure_high_water_pct);
+        let polls = |emergency: bool| {
+            let mut state = PressureState::default();
+            for poll in 0..30_u64 {
+                let action = decide_pressure_action(over, &state, &cfg, poll * 60);
+                if action == PressureAction::Escalate {
+                    return Some(poll);
+                }
+                let pass = contended_at_emergency_is_not_run(contended, emergency);
+                fold_pressure_pass(&mut state, action, poll * 60, pass);
+            }
+            None
+        };
+        assert_eq!(polls(false), None, "another pass is doing the work");
+        // At 90% and above it still counts, so a stuck pass is reported.
+        assert_eq!(polls(true), Some(u64::from(cfg.pressure_max_passes)));
+        // No bucket, or a failed WAL probe, still escalates.
+        assert_eq!(
+            contended_at_emergency_is_not_run(PressurePass::NotRun, false),
+            PressurePass::NotRun
+        );
     }
 
     // Regression: 2026-10-13 (DA-13d review) — a pressure pass that held

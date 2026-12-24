@@ -8,16 +8,16 @@
 //! depth-20 or depth-200 socket is attached or dialled, and the main-feed half
 //! of the same attach runs unchanged.
 //!
-//! The steering loop never starts then, and its heartbeat
-//! (`tv_depth_rebalance_age_secs`) is what the in-session
-//! `depth-steering-stalled` alarm reads, with missing data treated as a
-//! breach. [`spawn_switched_off_heartbeat`] publishes 0 for it instead: there
-//! is no steering to stall. It also publishes `tv_depth_sockets_enabled`
-//! (local `/metrics` only) so a reader can tell "switched off" from "steering
-//! fine".
+//! The steering loop never starts then, so its heartbeat
+//! (`tv_depth_rebalance_age_secs`) is absent while depth is off, and
+//! [`spawn_switched_off_heartbeat`] publishes `tv_depth_sockets_enabled = 0`
+//! (local `/metrics` only) to say why. Until 2026-12-24 it also published a
+//! made-up steering age of 0, to keep the `depth-steering-stalled` alarm
+//! quiet; that alarm was removed on 2026-10-22 (noise lock §2.14), and it
+//! must come back before depth is switched on.
 //!
 //! Cost: one relaxed atomic load per read (a few per attach loop pass, cold);
-//! the heartbeat writes two gauges every 30 s. Never on the frame path.
+//! the heartbeat writes one gauge every 30 s. Never on the frame path.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -41,9 +41,15 @@ pub fn depth_sockets_enabled() -> bool {
     DEPTH_SOCKETS_ENABLED.load(Ordering::Acquire)
 }
 
-/// While depth is switched off: publishes the steering heartbeat at 0 and the
-/// switch gauge at 0 every [`crate::depth_rebalance::REBALANCE_HEARTBEAT_SECS`],
-/// for the life of the process. Call once at boot, only when switched off.
+/// One publish while depth is switched off: the switch gauge at 0, nothing
+/// about steering, which does not run. O(1).
+fn publish_switched_off() {
+    metrics::gauge!(DEPTH_SOCKETS_ENABLED_GAUGE).set(0.0);
+}
+
+/// While depth is switched off: publishes the switch gauge at 0 every
+/// [`crate::depth_rebalance::REBALANCE_HEARTBEAT_SECS`], for the life of the
+/// process. Call once at boot, only when switched off.
 // TEST-EXEMPT: an endless gauge loop; the switch it reports is unit-tested (test_set_depth_sockets_enabled_round_trips).
 pub fn spawn_switched_off_heartbeat() -> tokio::task::JoinHandle<()> {
     info!(
@@ -52,8 +58,7 @@ pub fn spawn_switched_off_heartbeat() -> tokio::task::JoinHandle<()> {
     );
     tokio::spawn(async move {
         loop {
-            metrics::gauge!(DEPTH_SOCKETS_ENABLED_GAUGE).set(0.0);
-            metrics::gauge!(crate::depth_rebalance::REBALANCE_AGE_SECS).set(0.0);
+            publish_switched_off();
             tokio::time::sleep(std::time::Duration::from_secs(
                 crate::depth_rebalance::REBALANCE_HEARTBEAT_SECS,
             ))
@@ -74,6 +79,23 @@ mod tests {
         assert!(!depth_sockets_enabled());
         set_depth_sockets_enabled(true);
         assert!(depth_sockets_enabled());
+    }
+
+    /// A steering age of 0 reads as "steering is fresh" while there is none.
+    #[test]
+    fn publish_switched_off_never_claims_a_steering_age() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, publish_switched_off);
+        let rendered = handle.render();
+        assert!(
+            rendered.contains(&format!("{DEPTH_SOCKETS_ENABLED_GAUGE} 0")),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains(crate::depth_rebalance::REBALANCE_AGE_SECS),
+            "{rendered}"
+        );
     }
 
     #[test]

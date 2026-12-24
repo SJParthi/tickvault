@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 const BANNED_SCANNER: &str = include_str!("../../../.claude/hooks/banned-pattern-scanner.sh");
 const SECRET_SCANNER: &str = include_str!("../../../.claude/hooks/secret-scanner.sh");
+const BOOT_SYMMETRY_GUARD: &str = include_str!("../../../.claude/hooks/boot-symmetry-guard.sh");
 
 struct Fixture(PathBuf);
 
@@ -287,4 +288,103 @@ access_token = "https://host.invalid/A1B2C3D4#fragment" // stub for tests
         String::from_utf8_lossy(&clean.stderr)
     );
     assert!(String::from_utf8_lossy(&clean.stderr).contains("CLEAN"));
+}
+
+/// 2026-12-24: none of these shapes matched any pattern before, so a pasted
+/// broker PIN, TOTP seed, bot token or bare JWT passed the scan.
+#[test]
+fn test_regression_secret_scanner_knows_the_broker_and_provider_token_shapes() {
+    let cases = [
+        (
+            // Split, so this file never holds a token-shaped literal itself.
+            concat!(
+                "notify = \"8123456789:",
+                "AAQ7m4R9v2C6n8D3s5Z8k5F2h9L4r6M3n7P3\""
+            ),
+            "Hardcoded Telegram bot token",
+        ),
+        (
+            "totp_secret = \"JBSWY3DPEHPK3PXPJBSWY3DP\"",
+            "Hardcoded broker PIN or TOTP seed",
+        ),
+        ("pin = \"482913\"", "Hardcoded broker PIN or TOTP seed"),
+        (
+            "client_secret = \"482913\"",
+            "Hardcoded broker PIN or TOTP seed",
+        ),
+        (
+            "key = \"github_pat_11Q7m4R9v2C6n8D3s5Z8k5F2\"",
+            "GitHub personal access token",
+        ),
+        (
+            "key = \"gho_Q7m4R9v2C6n8D3s5Z8k5F2h9\"",
+            "GitHub personal access token",
+        ),
+        (
+            "key = \"sk-ant-api03-Q7m4R9v2C6n8D3s5Z8\"",
+            "Hardcoded sk- API key",
+        ),
+        (
+            "jwt = \"eyJQ7m4R9v2C6n8D3.eyJs5Z8k5F2h9L4r6.M3n7P3d7W9b2T6j8\"",
+            "Hardcoded Dhan JWT token",
+        ),
+    ];
+    let fixture = Fixture::new();
+    for (line, family) in cases {
+        fixture.write("config/service.toml", &format!("{line}\n"));
+        let output = fixture.run(SECRET_SCANNER, &["config/service.toml"]);
+        let report = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{family}: {report}");
+        assert!(report.contains(family), "{family}: {report}");
+    }
+    // A name, a lookup or a longer word is not a credential.
+    fixture.write(
+        "config/service.toml",
+        "pin = var.pin\nclient_secret = \"$PIN\"\nspin = \"482913\"\ntotp_secret_path = \"/app/totp\"\n",
+    );
+    let clean = fixture.run(SECRET_SCANNER, &["config/service.toml"]);
+    let report = String::from_utf8_lossy(&clean.stderr);
+    assert!(clean.status.success(), "{report}");
+}
+
+/// 2026-12-24: the guard read each line number into bash's own `LINENO`, so
+/// it skipped every declaration and passed whatever the tree held.
+#[test]
+fn test_regression_boot_symmetry_guard_fails_on_an_unpolled_state_machine() {
+    const MACHINE: &str = "crates/storage/src/health.rs";
+    const WATCH: &str = "crates/core/src/websocket/watch.rs";
+    const MAIN: &str = "crates/app/src/main.rs";
+    let polled_main = "fn main() {\n    let mut health = lane::Health::new();\n    health.tick(true);\n    ticker.tick();\n}\n";
+    let run = |fixture: &Fixture| {
+        let output = fixture.run(BOOT_SYMMETRY_GUARD, &[]);
+        let report = String::from_utf8_lossy(&output.stderr).into_owned();
+        (output.status.code(), report)
+    };
+
+    let fixture = Fixture::new();
+    fixture.write(MAIN, polled_main);
+    let (code, report) = run(&fixture);
+    assert_eq!(code, Some(1), "nothing to check must not pass: {report}");
+
+    // `poll_with` is called by `poll`; the test-only call must not count.
+    fixture.write(
+        MACHINE,
+        "impl Health {\n    pub fn tick(&mut self, up: bool) {}\n}\n\n#[cfg(test)]\nmod tests {\n    fn t() {\n        w.poll_with(1);\n    }\n}\n",
+    );
+    let watch = "impl Watch {\n    pub fn poll(&mut self) {\n        self.poll_with(1)\n    }\n    pub fn poll_with(&mut self, n: u8) {}\n}\n";
+    fixture.write(WATCH, watch);
+    let (code, report) = run(&fixture);
+    assert_eq!(code, Some(0), "{report}");
+
+    // Another ticker's `.tick()` is not a poll of the state machine.
+    fixture.write(MAIN, &polled_main.replace("    health.tick(true);\n", ""));
+    let (code, report) = run(&fixture);
+    assert_eq!(code, Some(2), "{report}");
+    assert!(report.contains("health.rs:2: tick()"), "{report}");
+    fixture.write(MAIN, polled_main);
+
+    fixture.write(WATCH, &watch.replace("self.poll_with(1)", ""));
+    let (code, report) = run(&fixture);
+    assert_eq!(code, Some(2), "{report}");
+    assert!(report.contains("watch.rs:5: poll_with()"), "{report}");
 }

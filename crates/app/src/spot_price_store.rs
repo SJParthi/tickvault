@@ -107,8 +107,10 @@
 //! ## Nothing on the tick path touches the metrics registry
 //!
 //! The refusal counters are plain atomics on this struct, folded into the
-//! registry by [`SpotPriceStore::publish_metrics`], which the read side calls
-//! once a minute. `metrics::counter!` on a per-tick arm is the `record_ws_lag`
+//! registry by [`SpotPriceStore::publish_metrics`], which the frame drain's
+//! 30-second arm calls all session (until 2026-12-24 only `snapshot_prices`
+//! did, so the counters froze once the contract attach finished at about
+//! 09:16). `metrics::counter!` on a per-tick arm is the `record_ws_lag`
 //! class this repository has already removed once, and the refused population
 //! is not small: every exact-`0.0` pre-open sentinel print lands on the
 //! `RejectedValue` arm.
@@ -584,14 +586,14 @@ impl SpotPriceStore {
     /// the contract selector's join already consumes.
     ///
     /// O(tracked), and named `snapshot` rather than `get` because of it. This
-    /// is the ONE place a caller pays for the whole map. It runs on the attach
-    /// path once per retry and on the depth re-fit once a minute — never on
+    /// is the ONE place a caller pays for the whole map. It runs on the
+    /// contract and depth attach paths, once per retry — never on
     /// the tick path — and the alternative, handing out the map and letting
     /// the join probe it per symbol, would hold a `papaya` pin across the
     /// caller's whole join, which is a worse trade for a set of ~870.
     ///
-    /// Also the place the store's metrics reach the registry: a per-minute
-    /// reader is the right cadence for that, and the tick path is not.
+    /// Also publishes the store's metrics, so a figure read during the attach
+    /// is current; the drain's 30-second arm publishes them the rest of the day.
     #[must_use]
     pub fn snapshot_prices(&self) -> std::collections::HashMap<(u64, u8), i64> {
         self.publish_metrics();

@@ -39,6 +39,7 @@
 //! are in [`chain`].
 
 pub mod chain;
+pub mod event_loss;
 pub mod fill_window;
 pub mod taint;
 pub mod timing;
@@ -82,6 +83,34 @@ pub const ORDERS_SENT_COUNTER: &str = "tv_live_fill_orders_sent_total";
 pub const LATE_TICKS_COUNTER: &str = "tv_live_fill_late_ticks_total";
 /// Counter: untrusted stretches, by reason.
 pub const TAINT_COUNTER: &str = "tv_live_fill_taint_total";
+
+/// Counter: what the chain lost or could not use, by `kind` (local
+/// `/metrics` only; 2026-12-24, these were counted in memory and shown
+/// nowhere). One series per [`CHAIN_LOSS_KINDS`] entry, registered at 0.
+pub const CHAIN_LOSS_COUNTER: &str = "tv_live_fill_chain_loss_total";
+/// The `kind` labels of [`CHAIN_LOSS_COUNTER`]. `volume_discarded` counts
+/// shares; every other kind counts events.
+pub const CHAIN_LOSS_KINDS: [&str; 6] = [
+    "intents_over_sink",
+    "ticks_refused",
+    "bars_queue_full",
+    "executes_unsent",
+    "volume_discarded",
+    "volume_unknown_instruments",
+];
+
+/// The totals behind [`CHAIN_LOSS_COUNTER`], in [`CHAIN_LOSS_KINDS`] order.
+/// O(1).
+const fn chain_losses(c: &chain::ChainCounters) -> [u64; CHAIN_LOSS_KINDS.len()] {
+    [
+        c.intents_overflowed,
+        c.ticks_refused,
+        c.bars_lost_queue_full,
+        c.executes_unsent,
+        c.missed_volume_discarded,
+        c.volume_unknown_marked,
+    ]
+}
 
 /// The Reject reason when the order runtime's channel had no room for a
 /// priced order: the chain had worked its fill out (the daily re-pricing
@@ -195,6 +224,9 @@ pub fn register_metrics() {
     metrics::counter!(LATE_TICKS_COUNTER).increment(0);
     for r in TaintReason::ALL {
         metrics::counter!(TAINT_COUNTER, "reason" => r.as_str()).increment(0);
+    }
+    for kind in CHAIN_LOSS_KINDS {
+        metrics::counter!(CHAIN_LOSS_COUNTER, "kind" => kind).increment(0);
     }
 }
 
@@ -424,6 +456,7 @@ pub fn send_output(
             if events_tx.try_send(*e).is_err() {
                 drops.events = drops.events.saturating_add(1);
                 metrics::counter!(EVENTS_DROPPED_COUNTER).increment(1);
+                event_loss::note_event_rows_lost(1);
                 if drops.events.is_power_of_two() {
                     error!(
                         code = ErrorCode::Audit06OrderWriteFailed.code_str(),
@@ -468,6 +501,7 @@ pub fn send_output(
                         if events_tx.try_send(row).is_err() {
                             drops.events = drops.events.saturating_add(1);
                             metrics::counter!(EVENTS_DROPPED_COUNTER).increment(1);
+                            event_loss::note_event_rows_lost(1);
                         }
                         return Some(unsent);
                     }
@@ -490,6 +524,8 @@ pub struct CounterPublisher {
     /// `tv_live_fill_entries_blocked_feed_time_total` (UTC-SAFETY gates A and
     /// B), resolved once.
     entries_blocked: metrics::Counter,
+    /// [`CHAIN_LOSS_COUNTER`], one handle per kind.
+    losses: [metrics::Counter; CHAIN_LOSS_KINDS.len()],
     taints: [metrics::Counter; TaintReason::COUNT],
     published: chain::ChainCounters,
     taints_published: [u64; TaintReason::COUNT],
@@ -508,6 +544,8 @@ impl CounterPublisher {
             refused: metrics::counter!(ORDERS_REFUSED_COUNTER),
             late: metrics::counter!(LATE_TICKS_COUNTER),
             entries_blocked: metrics::counter!(crate::trade_safety::CHAIN_BLOCKED_COUNTER),
+            losses: CHAIN_LOSS_KINDS
+                .map(|kind| metrics::counter!(CHAIN_LOSS_COUNTER, "kind" => kind)),
             taints: std::array::from_fn(
                 |i| metrics::counter!(TAINT_COUNTER, "reason" => TaintReason::ALL[i].as_str()),
             ),
@@ -544,6 +582,19 @@ impl CounterPublisher {
         );
         for (i, counter) in self.taints.iter().enumerate() {
             counter.increment(t[i].saturating_sub(self.taints_published[i]));
+        }
+        let (now, before) = (chain_losses(&c), chain_losses(&published));
+        for (counter, (n, b)) in self.losses.iter().zip(now.iter().zip(before)) {
+            counter.increment(n.saturating_sub(b));
+        }
+        if c.intents_overflowed > published.intents_overflowed {
+            error!(
+                code = ErrorCode::OrderReady01GateRefused.code_str(),
+                source = "live_fill_intents_over_sink",
+                lost = c.intents_overflowed - published.intents_overflowed,
+                "live paper fill chain: the strategy returned more orders for one candle \
+                 than the chain takes; the extra ones were dropped with no row (paper only)"
+            );
         }
         if c.outbox_overflow > published.outbox_overflow {
             warn!(
@@ -835,6 +886,34 @@ mod tests {
         register_metrics();
         let w = wall_ist_ns();
         assert!(w > IST_OFFSET_NS);
+    }
+
+    /// Regression (2026-12-24): these six counts went up in memory and were
+    /// shown nowhere. Each reaches its own `kind` series, once per move.
+    #[test]
+    fn test_regression_counter_publisher_publish_exports_every_chain_loss_kind() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            let taints = [0u64; TaintReason::COUNT];
+            let mut publisher = CounterPublisher::new(chain::ChainCounters::default(), taints);
+            let c = chain::ChainCounters {
+                intents_overflowed: 1,
+                ticks_refused: 2,
+                bars_lost_queue_full: 3,
+                executes_unsent: 4,
+                missed_volume_discarded: 5,
+                volume_unknown_marked: 6,
+                ..chain::ChainCounters::default()
+            };
+            publisher.publish(c, taints);
+            publisher.publish(c, taints);
+        });
+        let text = handle.render();
+        for (i, kind) in CHAIN_LOSS_KINDS.iter().enumerate() {
+            let line = format!("{CHAIN_LOSS_COUNTER}{{kind=\"{kind}\"}} {}", i + 1);
+            assert!(text.contains(&line), "missing {line} in:\n{text}");
+        }
     }
 
     #[tokio::test]

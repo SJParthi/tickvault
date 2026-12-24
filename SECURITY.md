@@ -36,7 +36,6 @@ This project follows strict security practices defined in `CLAUDE.md`:
 - **2FA mandatory** — TOTP for every API session
 - **Audit trail** — Every order state transition logged
 - **Dependencies audited** — `cargo audit` + `cargo deny` in CI
-- **Supply chain tracked** — `cargo-vet` for dependency review
 
 ## Supported Versions
 

@@ -75,6 +75,13 @@ external side effects (checked before TOTP generation and any HTTP call).
    design, better than killing the owner's token).
 3. If the refusing process MUST win: stop the peer, or restart with
    `--force-instance-takeover` (audited overwrite).
+   **⚠ CORRECTED 2026-12-24:** that flag does nothing. No code parses it and
+   `force_takeover_instance_lock` has no caller. The step that works, also for
+   a corrupt lock value (`"instance-lock SSM value is not valid JSON"`): stop
+   the peer, confirm no other process runs, delete the parameter with
+   `aws ssm delete-parameter --name /tickvault/<env>/instance-lock`, then
+   restart. The "Escape hatch" row of §2 and the "Not changed" line of §3.6
+   describe the same unwired flag.
 
 **Honest envelope:** the tripwire covers every mint issued through a
 `TokenManager` constructed with the flag (the slow-boot lane). The FAST
@@ -113,8 +120,9 @@ never runs; the retained Dhan REST surface is brought up by
 boot):
 
 - **AlreadyHeld → bounded patience, then PARK (never seize, never lurk):**
-  holder machine identity is not reliably comparable (both lock call sites
-  generate `local:` host_ids — `generate_host_id(..., None)`), so ALL
+  holder machine identity is not reliably comparable (`local:` host_ids off
+  EC2; since 2026-12-24 the AWS box labels itself with its instance id, for
+  the operator to read, and no code compares it), so ALL
   AlreadyHeld gets a bounded patience window
   (`DHAN_REST_STACK_ALREADYHELD_PATIENCE_SECS` = 300s of cumulative backoff,
   ≥3× the 90s TTL — our own previous process's stale entry from a
@@ -168,7 +176,8 @@ CloudWatch metric allowlist), so nothing pages on them.
 **Operator action on `renew_contention` / `takeover_contention` /
 `dial_refused`:** another process is writing the lock parameter. Find it
 (`aws ssm get-parameter-history` on the lock path names every writer's
-`host_id`) and stop it. A process whose renewal read "lost" never re-takes
+`host_id`: since 2026-12-24 the AWS box starts with its instance id, `i-…`,
+and any other machine with `local`) and stop it. A process whose renewal read "lost" never re-takes
 the lock in-process (its heartbeat exits), so its refused sockets stay down
 until it is RESTARTED — restart it once the other process is stopped. The
 dial gate itself re-checks every 5 s, so it would resume on its own if the
@@ -186,6 +195,10 @@ flag were ever set again.
   sees the lock stale). Closing it needs a self-fence on renewal staleness
   (stop dialling after two consecutive renewal failures), which delays a
   re-dial during an SSM outage — an operator trade-off, not taken here.
+  **⚠ CORRECTED 2026-12-24:** renewal now settles. `renew_lock_at_path` waits
+  the same 10 s between its put and its read-back as a takeover does, and
+  does not trust a write whose read-to-put window was over 5 s. The process
+  also stops itself at the 90 s TTL (`stage = "renew_lapsed"`).
 - **Read-after-write consistency of `GetParameter` is Unknown** (not
   documented as strong). A read-back older than our own put is classified
   inconclusive and retried, never treated as held.
@@ -193,6 +206,8 @@ flag were ever set again.
   our own value stored, and the next boot attempt reads it as a fresh foreign
   holder until the 90 s TTL lapses; the boot loop's patience
   (`DHAN_REST_STACK_ALREADYHELD_PATIENCE_SECS`, 300 s) absorbs that.
+  **⚠ CORRECTED 2026-12-24:** it is implemented. A fresh value carrying this
+  process's own host id is rewritten and read back again, not read as a peer.
 - **A refused socket is not closed**, so a box that lost the lock keeps the
   sockets it already had until Dhan evicts them; an evicted socket is then
   not re-dialled.
@@ -246,6 +261,29 @@ did not say.**
   itself; "two missed renewals leave 30 s" holds only for instant failures.
   The log line now carries the whole error chain (the SDK cause, not only the
   outer context).
+
+**⚠ CORRECTED 2026-12-24 — what §3.6 says about renewal is no longer what the
+code does.** Wave-12 added the 10 s settle to every renewal, the re-check of a
+process's own earlier write, and a self-stop 90 s after the last good renewal,
+and this section was not updated (it still said "the self-fence is still not
+taken"). The self-stop on an outage is removed by the owner's decision of
+2026-12-24; the current behaviour is the last section of this file. The coded
+`renew_failed` warnings are gone too: retries log uncoded.
+Three more changes the same day:
+- **The wait after an outage is shorter.** While SSM does not answer, the
+  acquire loop retries at least every 30 s (`DHAN_REST_STACK_SSM_RETRY_CAP_SECS`;
+  the shared ladder went up to 300 s). A lock held by a peer keeps the shared
+  ladder and the 300 s park.
+- **A slow renewal that landed counts as landed.** A renewal whose own
+  read-to-put window is over 5 s, but whose write is read back after the 10 s
+  settle as ours at the version right after the one it read, is a good
+  renewal, not a failure. It is counted on `tv_instance_lock_renew_slow_total` (local
+  `/metrics` only) and logged as a coded `warn!` (`stage = "renew_slow"`). Any
+  other slow renewal still fails as inconclusive.
+- **A clean stop no longer waits behind a renewal's settle.** The stop ends
+  the 10 s settle early, so the release fits the 3 s budget. A put already
+  sent is always awaited first, because a late one could overwrite the next
+  process's lock.
 
 ## §4. What a PR that violates this lock looks like (REJECT)
 
@@ -304,6 +342,57 @@ Owner, 2026-12-24 (~15:03 IST), asked with a table of three decisions ending "Do
 | Parameter Store answers and names ANOTHER live holder | unchanged: this process stops, at once |
 | Unreachable at first start, with no proof this process ever held the lock | unchanged: no dial until the lock is taken |
 | Back after an outage | the holder is read and compared before anything is written |
+
+**How it works (code, same day).**
+
+- **While holding.** An error or a timeout never clears the held flag. The
+  heartbeat retries every 5 s (`INSTANCE_LOCK_FAST_RETRY_SECS`) for as long as
+  the outage lasts, so open sockets stay open, a dropped socket is dialled
+  again, and the token can still be renewed. There is no deadline: a process
+  frozen for minutes also asks Parameter Store before anything else.
+- **What you see.** One RESILIENCE-01 `error!`, `stage = "renew_failing"`, at
+  the second failure in a row; uncoded `renew_failed` warnings at powers of two
+  and once past 90 s; every failure counted on
+  `tv_instance_lock_renew_failed_total{reason}` and
+  `tv_instance_lock_renew_consecutive_failures` (local `/metrics` only); then
+  `stage = "renew_recovered"` with the attempts and `unrenewed_secs`. No page,
+  no alarm. A single failed attempt that recovers is a warning and a count, not
+  a coded line.
+- **When it answers.** Every renewal starts with a read. Our own value is
+  renewed. Another holder, a missing value or an unreadable one stops the
+  process on that read, with nothing written. A slow read-back that names
+  another holder now also stops it, whatever version it carries (it used to be
+  retried), and our own earlier write landing late no longer reads as a loss.
+  Nothing is written on a read older than 5 s (a slow answer, or a process
+  frozen in between): it reads again.
+- **A version gap right after a failed attempt is not a second process.** Our
+  own unanswered write is the likely cause, so it logs an uncoded warning
+  (`stage = "renew_version_gap"`). The same gap with no failure before it is
+  still the coded `renew_contention`.
+- **Permission refusals are not an outage.** `AccessDenied`,
+  `UnrecognizedClient` and `InvalidClientTokenId` are answers. The earlier rule
+  stands for them: 90 s of nothing else stops the process
+  (`stage = "renew_lapsed"`; check the instance role). The owner's decision
+  covers "cannot be reached, throttles or times out" only.
+- **A restart during an outage.** The new process has no proof it held the
+  lock, so it opens no socket. It tries again after 10 s, 20 s, then every 30 s
+  (`DHAN_REST_STACK_SSM_RETRY_CAP_SECS`, was up to 300 s). A claim that is
+  rejected while the holder cannot be read is now retried as an outage; before,
+  it counted as another holder and could park the feed for the whole day.
+- **Clock change.** Renewal compares the holder, never the time, so a clock
+  step does not end it. At start, our own value dated in our future is checked
+  again; another holder's is still refused.
+
+**Limits.** If only THIS server cannot reach Parameter Store while a second one
+can, the second one may take the lock after 90 s; this process keeps capturing
+until it can read again, then stops. After a restart in an outage, prices are missed until Parameter
+Store answers, plus up to 30 s for the retry, 10 s to confirm, the token step
+and up to 60 s for the feed's own re-check. The Telegram settings are read from
+Parameter Store even earlier in the start, and that step still refuses to boot
+without them (not changed here). In a full outage systemd restarts the app; past
+5 restarts in an hour the unit is `failed`, and the 15-minute autopilot
+(08:30-16:30 IST, Mon-Fri) starts it again. A stop during an outage usually
+cannot delete the lock inside its 3 s, so the next start waits out the 90 s.
 
 Limit, stated plainly: while Parameter Store is unreachable, two servers cannot see each other. Only one server exists, and the second one could not take the lock either, because taking it needs the same service.
 

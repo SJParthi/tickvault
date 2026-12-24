@@ -634,8 +634,8 @@ impl TfIndex {
 #[inline(always)]
 const fn bucket_start_every(tick_ist_secs: u32, secs: u32) -> u32 {
     let day_start = (tick_ist_secs / 86_400) * 86_400;
-    // 2026-08-28: anchored on the CANDLE session open (09:00), not the
-    // market open (09:15) — see CANDLE_SESSION_OPEN_SECS_OF_DAY_IST.
+    // Anchored on the CANDLE session open, 09:15 since 2026-10-05 (09:00 from
+    // 2026-08-28 until then) — see CANDLE_SESSION_OPEN_SECS_OF_DAY_IST.
     let session_open = day_start.saturating_add(CANDLE_SESSION_OPEN_SECS_OF_DAY_IST);
     if tick_ist_secs <= session_open {
         return session_open;

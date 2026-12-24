@@ -253,6 +253,7 @@ fn test_classify_seal_barriers_in_order() {
     );
     for r in [
         TfNotReady::NotSealed,
+        TfNotReady::NoSweep,
         TfNotReady::SealsPending,
         TfNotReady::SealSpillStaged,
         TfNotReady::NotApplied,

@@ -97,7 +97,7 @@ pub fn build_cas_debug_response(
     let total_packets = snapshot.total_packets();
     let window_packets = total_packets.saturating_sub(snapshot.window_start_packets);
     let total_accounted_rows = snapshot.total_accounted_rows();
-    let unsaved_rows = snapshot.rows_staged.saturating_sub(total_accounted_rows);
+    let unsaved_rows = snapshot.unsaved_rows();
     CasDebugResponse {
         total_packets,
         window_packets,
@@ -183,6 +183,7 @@ mod tests {
             index_name_packets: 12,
             ato_market_order_packets: 88,
             rows_staged: 1_257,
+            rows_replay_staged: 0,
             rows_encoded: 1_248,
             rows_spilled: 5,
             rows_wal_deferred: 2,

@@ -24,8 +24,9 @@
 //!
 //! # Honesty rules
 //!
-//! - Outside the trading session (`[09:00, 15:40)` IST on a trading day) the
-//!   endpoint runs no query and answers `status = "closed"` with no rows.
+//! - Outside the trading session (`[09:00, 15:45)` IST on a trading day) the
+//!   answer is `status = "closed"` with the day's stored session prices (owner
+//!   2026-11-03). Before the day's 09:15 there are none: no query, no rows.
 //! - Inside it, only rows from the last [`FNO_STOCKS_WINDOW_SECS`] are read,
 //!   and the answer is `live` only when the newest row is at most
 //!   [`FNO_STOCKS_LIVE_MAX_AGE_SECS`] old; otherwise `stale`, which the page

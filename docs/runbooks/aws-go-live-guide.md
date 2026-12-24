@@ -145,7 +145,7 @@ access key.)
 | EventBridge start/stop didn't fire | `docs/runbooks/aws-eventbridge-rule-missing.md` |
 | `StartInstances` failed | `docs/runbooks/aws-startinstances-failed.md` |
 | app exit-loops under systemd | `docs/runbooks/aws-tickvault-exit-loop.md` |
-| full DR (instance/volume loss) | `docs/runbooks/aws-disaster-recovery.md` |
+| full DR (instance/volume loss) | `docs/runbooks/aws-disaster-recovery.md` §12 |
 | `AccessDenied` on first workflow run | re-paste keys in GitHub Secrets |
 | `BucketAlreadyOwnedByYou` / DynamoDB `AlreadyExists` | safe — idempotent, re-run workflow |
 

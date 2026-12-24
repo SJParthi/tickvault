@@ -2991,7 +2991,7 @@ separately and are NOT done.
 - [x] **DA-1 — Instance-lock renewal failures are counted, bounded and escalated** (SUP-9).
   Files: `crates/core/src/instance_lock.rs`, `crates/app/src/feed_scoreboard_boot.rs`,
   `.claude/triage/error-rules.yaml`, `docs/error-runbooks/dual-instance-lock-2026-07-04.md`.
-  Tests: `instance_lock::tests::test_heartbeat_tick_logs_renew_lapsed_once_at_the_ttl`,
+  Tests: `instance_lock::tests::test_heartbeat_tick_permission_refusals_still_stop_after_a_ttl`,
   `feed_scoreboard_boot::tests::test_ssm_reachability_resilience_01_is_not_dual_instance_evidence`,
   `feed_scoreboard_boot::tests::test_resilience_01_non_peer_stages_match_their_emitters`.
   Owner decision, not done: CONC-3, LOCK-1, LOCK-2 (clear the held flag or close sockets on a

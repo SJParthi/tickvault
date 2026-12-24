@@ -369,11 +369,6 @@ const REVIEWED_WARN_SITES: &[(&str, &str, &str)] = &[
         "rows go to the disk spill at flush and are replayed; a spill refusal is logged at error",
     ),
     (
-        "crates/storage/src/index_constituency_persistence.rs",
-        "failed to write marker",
-        "a migration marker; the migration repeats next boot",
-    ),
-    (
         "crates/storage/src/seal_writer_loop.rs",
         "the unwritten-seal marker from the previous process could not",
         "a read failure of a report marker, matched only because the text says unwritten",

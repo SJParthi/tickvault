@@ -1501,7 +1501,7 @@ mod tests {
     /// Regression (2026-11-07, `ilp_table_gate`): THE path that made the live
     /// `market_depth_book` with its timestamp named `timestamp`. The depth
     /// replay is spawned before the lane ensures the book table and, outside
-    /// 08:00 to 15:40 IST, posts at once; a framed book (ILP v2) record that
+    /// 08:00 to 15:45 IST, posts at once; a framed book (ILP v2) record that
     /// reaches a QuestDB with no such table makes QuestDB create it. A record
     /// for a table not ensured is now HELD: not posted, the file kept from it
     /// on, the round not failed, the next file still drained.

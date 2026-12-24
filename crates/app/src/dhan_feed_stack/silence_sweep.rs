@@ -431,11 +431,38 @@ pub(super) struct SilencePager {
     /// Never-ticked instruments are paged once per session; see
     /// `silence_scan_pending` for why this is a separate latch.
     never_reported: bool,
+    /// The most never-ticked instruments already paged or logged. 0 until the
+    /// page fires.
+    never_high: u64,
     /// When the last RISK-GAP-03 page fired (unix seconds).
     last_silence_page: Option<u64>,
 }
 
 impl SilencePager {
+    /// Logs, never pages, never-ticked instruments that joined AFTER the
+    /// session's one never-ticked page (2026-12-24 audit). The set grows during
+    /// a session: contracts attach late and are judged only after a warmup, so
+    /// a lost subscribe message behind an earlier page left no line at all.
+    /// Judged against the highest count said so far, so instruments that tick
+    /// and leave cannot make it repeat. Returns whether it logged. O(1).
+    fn note_never_ticked_growth(&mut self, never: u64, tracked: u64) -> bool {
+        if !self.never_reported || never <= self.never_high {
+            return false;
+        }
+        warn!(
+            code = ErrorCode::RiskGapTickGap.code_str(),
+            source = "never_ticked_grew",
+            never_ticked = never,
+            already_reported = self.never_high,
+            tracked,
+            "Dhan live feed: more subscribed instruments have produced nothing since today's \
+             never-ticked page. Logged and counted, not paged again; their subscribe may not \
+             have taken"
+        );
+        self.never_high = never;
+        true
+    }
+
     /// The page logic that ran at the end of the 30 s timer arm until
     /// 2026-11-24, unchanged in text, codes, fields and order, judged on the
     /// sweep's frozen values. O(named), no allocation.
@@ -480,8 +507,10 @@ impl SilencePager {
             self.silence_reported = false;
             self.silence_logged = false;
             self.never_reported = false;
+            self.never_high = 0;
             return PagerAction::OutOfSession;
         }
+        self.note_never_ticked_growth(never, done.tracked);
         if !silence_scan_pending(silent, never, self.never_reported) {
             if self.silence_reported {
                 info!(
@@ -494,8 +523,8 @@ impl SilencePager {
             self.silent_scans = 0;
             // Re-arm whenever the went-quiet episode clears, even
             // while never-ticked instruments remain: those were
-            // reported once (`never_reported`) and cannot change
-            // except by ticking. Until 2026-10-06 this re-armed only
+            // paged once (`never_reported`); more of them are only
+            // logged, above. Until 2026-10-06 this re-armed only
             // at `never == 0`, which a never-traded far strike keeps
             // false all day, so the page fired once per session
             // (see `silence_scan_pending`).
@@ -581,6 +610,7 @@ impl SilencePager {
             self.silence_reported = true;
             if never > 0 {
                 self.never_reported = true;
+                self.never_high = self.never_high.max(never);
             }
             self.last_silence_page = Some(now_secs);
             error!(
@@ -981,7 +1011,7 @@ mod tests {
     }
 
     #[test]
-    fn test_timer_overrun_drops_the_stale_sweep_and_scans_fresh_inline() {
+    fn test_timer_overrun_keeps_the_pending_sweep_and_advances_one_step() {
         let (book, _rounds) = SubscribeReconcile::new(false);
         let mut ingest = lane(Some(&book), 16);
         let mut twin = lane(None, 16);
@@ -1243,6 +1273,34 @@ mod tests {
             pager.judge(&done_with(50, 0, gate, later)),
             PagerAction::Paged
         );
+    }
+
+    /// Regression, 2026-12-24 audit: one dead contract paged at 09:16, then a
+    /// lost subscribe left a hundred more never-ticked and nothing was written.
+    /// The growth is logged once per new high, and never pages.
+    #[test]
+    fn test_regression_never_ticked_growth_after_the_page_is_logged_once() {
+        let gate = u64::from(IN_SESSION);
+        let mut pager = SilencePager::default();
+        assert!(
+            !pager.note_never_ticked_growth(5, 1_000),
+            "nothing paged yet"
+        );
+        for want in [PagerAction::Counting, PagerAction::Paged] {
+            assert_eq!(pager.judge(&done_with(1, 1, gate, LATE_MILLIS)), want);
+        }
+        assert_eq!(pager.never_high, 1);
+        // The same one again: nothing to say.
+        assert!(!pager.note_never_ticked_growth(1, 1_000));
+        // A hundred more: no page (the page is once per session), one line.
+        let grown = done_with(101, 101, gate, LATE_MILLIS);
+        assert_eq!(pager.judge(&grown), PagerAction::Cleared);
+        assert_eq!(pager.never_high, 101, "logged by the judge");
+        assert!(!pager.note_never_ticked_growth(101, 1_000), "once");
+        // Some tick and leave, then the count comes back: already said.
+        assert!(!pager.note_never_ticked_growth(60, 1_000));
+        assert!(!pager.note_never_ticked_growth(101, 1_000));
+        assert!(pager.note_never_ticked_growth(102, 1_000));
     }
 
     #[test]

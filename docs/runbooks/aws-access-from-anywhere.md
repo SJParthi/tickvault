@@ -2,9 +2,14 @@
 
 > **What this gives you:** open the **QuestDB web console** and the **app API**
 > in your own browser (Mac / IntelliJ / phone-with-laptop) while they run on
-> the AWS box — **without exposing anything to the public internet**. The
+> the AWS box — **without opening a port to the public internet**. The
 > tunnel is authenticated by your AWS login (IAM) and encrypted end-to-end via
 > AWS Systems Manager (SSM). No SSH key, no public IP, no open ports.
+>
+> **⚠ CORRECTED 2026-12-24 — the tunnel is not the only way in.** A public web
+> address (the operator portal's console button) also reaches the database, read
+> only, behind the operator device key. If that key may have leaked, replace it:
+> see "If the device key may have leaked" below.
 >
 > **Why not a plain public URL?** The QuestDB web console has **no password** —
 > a public URL would let anyone who finds the IP read all your market data and
@@ -46,7 +51,12 @@ and CloudWatch → Alarms.
 
 ## 2. QuestDB web console (browse/query your market data)
 
-QuestDB's console runs on the box at `127.0.0.1:9000` (localhost-only = secure).
+QuestDB's console runs on the box on port 9000. **⚠ CORRECTED 2026-12-24:** it is
+not localhost-only. The deploy binds it on the box's private address
+(`TV_QDB_HTTP_BIND=0.0.0.0`), and the firewall admits port 9000 only from the
+console Lambda, never from the internet. There are two ways in: the tunnel below,
+and the public console address (`terraform output questdb_console_url`), which
+asks for the operator device key and accepts read-only queries only.
 
 **One command (recommended):**
 
@@ -157,12 +167,20 @@ make aws-cost           # current month bill estimate
 | Layer | State |
 |---|---|
 | Secrets | Encrypted in SSM Parameter Store (SecureString); never in repo/logs |
-| QuestDB console (:9000) | localhost-only on the box; reachable ONLY via your SSM tunnel |
+| QuestDB console (:9000) | bound on the box's private address; the firewall admits it only from the console Lambda. Reachable by your SSM tunnel, and by the public console address with the operator device key (read-only queries) |
 | App API (:3002) | localhost-only + bearer-token auth |
 | SSH (:22) | locked to your operator IP CIDR only |
 | Public internet | nothing exposed without auth; no open DB/API ports |
 | Instance metadata | IMDSv2 required |
 | Access audit | every SSM session is logged in CloudTrail (who/when/what) |
+
+### If the device key may have leaked
+
+The same key opens the operator portal and the public database console. Replace
+it: GitHub → Actions → the Terraform apply workflow → Run workflow, with
+`rotate_console_key` = `rotate` and `skip_apply` = `no`, outside market hours.
+The old key stops working within about a minute; every device then needs the new
+key once, read from Parameter Store (`/tickvault/prod/operator/control-secret`).
 
 **The "from anywhere" you wanted = the operator portal + AWS Console (logs/alarms) + SSM
 tunnels (QuestDB/API).** Works from Mac, IntelliJ terminal, or any laptop with
@@ -175,8 +193,8 @@ the AWS CLI — fully independent of your local Macbook, fully secure.
 Two safe options (NOT the raw QuestDB console — it has no auth):
 - **App API behind the bearer token** on the Elastic IP (when EIP is enabled
   for live trading) — already authenticated.
-- A small auth proxy in front of QuestDB — a future enhancement if you want
-  browser access without the CLI tunnel.
+- A small auth proxy in front of QuestDB — ⚠ CORRECTED 2026-12-24: built. It is
+  the public console address in section 2, behind the operator device key.
 
 Ask and I'll wire either — but the SSM tunnel above already gives you secure
 browser access from anywhere today.

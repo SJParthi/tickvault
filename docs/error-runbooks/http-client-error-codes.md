@@ -64,6 +64,7 @@ The site logs `error!(code = "HTTP-CLIENT-01", ...)`, increments
 |---|---|
 | `boot_probe` | one QuestDB readiness probe invocation returns `BootProbeError::ClientBuild` (typed) — the every-5s/10s scheduler retries next tick |
 | `instrument_fetch_audit_ensure` | **RETIRED 2026-07-18** (dead-code sweep batch 1, zero callers since PR-C3): the emit site — `instrument_fetch_audit_persistence.rs`, whose fetch-audit DDL leg lost its last caller when the Phase-C instrument chain died — was deleted; the `instrument_fetch_audit` TABLE stays (SEBI forensic, partition-manager sweep string). No src site carries this label anymore |
+| `orphan_position_watchdog` | (added 2026-12-24) the daily open-position check has no HTTP client; it is built again at check time, and if that fails too the page says the check could not read the positions (never "flat") |
 | `shadow_ensure_tables` | candle-table DDL skipped this boot (idempotent) |
 | `shadow_drop_legacy` | legacy candle cleanup skipped (marker not written — next boot retries) |
 | `lifecycle_ensure` / `lifecycle_audit_ensure` | lifecycle DDL skipped this boot (idempotent) |

@@ -338,7 +338,16 @@ fn test_tf_consistency_summary_message_variants() {
     // G3 (fix round 2): the one-liner carries the compact verified date
     // (the run's Dhan-side target day) so a forced past-day backfill's
     // PASS card is distinguishable from today's daily check.
-    assert!(m.contains("Timeframe check 3:40 PM \u{b7} 13 Jul"), "{m}");
+    // Regression (24 Dec 2026 audit): the card said 3:40 PM; the check runs
+    // at the session close.
+    let check_at = tickvault_core::notification::position_check::clock_12h(
+        tickvault_common::constants::TF_VERIFY_TRIGGER_SECS_OF_DAY_IST,
+    );
+    assert_eq!(check_at, "3:45 PM");
+    assert!(
+        m.contains(&format!("Timeframe check {check_at} \u{b7} 13 Jul")),
+        "{m}"
+    );
     assert!(m.contains("88,311 candles"), "{m}");
     assert!(m.contains("all match"), "{m}");
     assert_eq!(m.lines().count(), 1, "pass body is exactly one line: {m}");

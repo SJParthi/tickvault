@@ -355,7 +355,9 @@ pub fn should_write_marker(cmp: &DayComparison, persisted_ok: bool) -> bool {
 }
 
 /// The largest share of targets, in percent, whose vendor fetch may fail
-/// while the run still counts as complete enough to release the S3 hold.
+/// while the run still counts as complete enough to release the S3 hold. A
+/// vendor tape that stops part-way through the day counts as a failed fetch
+/// here (2026-12-24, `RunReport::rest_short_tapes`).
 pub const MAX_MARKER_REST_FAILURE_PERCENT: usize = 5;
 
 /// Whether the run covered enough of the day to release the S3 hold.
@@ -1564,22 +1566,57 @@ pub const fn past_day_worst_case_secs(run_budget_secs: u64) -> u64 {
 const MAX_PAST_DAYS_TRIED: usize =
     tickvault_storage::partition_archive::MAX_CROSSVERIFY_HOLD_DAYS as usize;
 
-/// Slack between a past day's worst-case end and 15:41 (review round 1).
+/// Slack between a past day's worst-case end and the 09:00 open (review
+/// round 1; 15:41 until 2026-12-24).
 pub const PAST_DAY_FIT_MARGIN_SECS: u64 = 60;
 
+/// The latest a past day started before today's run may end: 09:00 IST, when
+/// the day's capture opens.
+const PAST_DAY_END_BOUND_SECS_OF_DAY_IST: u64 =
+    tickvault_common::constants::TICK_PERSIST_START_SECS_OF_DAY_IST as u64;
+
+const _: () = assert!(
+    PAST_DAY_END_BOUND_SECS_OF_DAY_IST < XVERIFY_RUN_AT_SECS_OF_DAY_IST,
+    "a past day that ends by the open can never push today's own run"
+);
+
 /// Whether a past day started at `now_secs_of_day` ends, at its worst case,
-/// before today's own run at 15:41 (plan item 51g). Before the run a past day
-/// starts only when it does; otherwise it waits for the pass after today's
-/// run, so the one attempt today gets before the 16:30 stop (§12.15.12) is
-/// never pushed late. A margin of [`PAST_DAY_FIT_MARGIN_SECS`] keeps a pass
-/// that ends on the minute (whole seconds, a slow file write) off 15:41.
-/// Pure, O(1).
+/// before today's capture opens at 09:00 (plan item 51g). Before the run a
+/// past day starts only when it does; otherwise it waits for the pass after
+/// today's run, so the one attempt today gets before the 16:30 stop
+/// (§12.15.12) is never pushed late. A margin of [`PAST_DAY_FIT_MARGIN_SECS`]
+/// keeps a pass that ends on the minute (whole seconds, a slow file write)
+/// off the open. Pure, O(1).
+///
+/// 2026-12-24 audit: the bound was today's run, so a day left over from
+/// yesterday could do its one big database read, its ~860 vendor calls and
+/// its audit writes across the 09:15 open, and for nothing: a past day can
+/// never be recorded (§12.15.16). With the shipped budget four attempts and
+/// their sleeps no longer fit before the open, so every past day is now
+/// checked after the close.
 #[must_use]
 pub const fn past_day_fits_before_run(now_secs_of_day: u64, run_budget_secs: u64) -> bool {
     now_secs_of_day
         .saturating_add(past_day_worst_case_secs(run_budget_secs))
         .saturating_add(PAST_DAY_FIT_MARGIN_SECS)
-        <= XVERIFY_RUN_AT_SECS_OF_DAY_IST
+        <= PAST_DAY_END_BOUND_SECS_OF_DAY_IST
+}
+
+/// Whether a past day's failure is final for that day: its last attempt ran
+/// (`last_attempt_ran`; a skipped one ends the day with an EARLIER attempt's
+/// failure, which compared nothing), its rows landed, and only the missing proof that the old day was final
+/// (§12.15.16, [`AttemptFailure::LiveNotApplied`] from
+/// [`archive_release_verdict`]) kept it unrecorded. No later run can change
+/// that, so the refused marker is written and the catch-up stops repeating
+/// the same work every day of the hold window (2026-12-24 audit). It releases
+/// nothing: the archive never reads that marker. Today's own check is never
+/// settled here. Pure, O(1).
+const fn past_day_is_settled(
+    is_past_day: bool,
+    last_attempt_ran: bool,
+    failure: AttemptFailure,
+) -> bool {
+    is_past_day && last_attempt_ran && matches!(failure, AttemptFailure::LiveNotApplied)
 }
 
 /// When the supervisor checks the worker: 16:24 IST, the deadline every
@@ -1736,8 +1773,8 @@ async fn run_past_days(
 /// Records the boot set in the day's subscribe record first (plan item 51e),
 /// so the 15:41 run reads the day's own targets. Each day it checks today at
 /// 15:41 (or at once on a late boot), and the past trading days still inside
-/// the S3 hold window that were never recorded (plan item 51g): before
-/// today's run when they fit, otherwise after it.
+/// the S3 hold window that were never recorded (plan item 51g): before the
+/// open when they fit, otherwise after today's run.
 // TEST-EXEMPT: spawns a tokio task that waits for 15:41 IST and calls the vendor; its pure decisions (targets, schedule, catch-up, marker, divergence, same-day retry bound, attempt classification, past days, supervisor) are tested above and its emit contract by test_every_xverify_alarm_source_has_a_live_error_emit
 pub fn spawn_dhan_live_crossverify(
     deps: CrossverifyBootDeps,
@@ -1797,7 +1834,7 @@ pub fn spawn_dhan_live_crossverify(
                 }
                 WorkerStep::PastBeforeRun => {
                     state.before_run_tried = Some(today);
-                    // §12.15.15: past days first when they fit before 15:41.
+                    // §12.15.15: past days first when they fit before the open.
                     if run_past_days(&deps, &boot_set, today, true, &mut tried).await {
                         state.past_done = Some(today);
                     }
@@ -1888,7 +1925,7 @@ pub struct WorkerFlags {
 pub enum WorkerStep {
     /// Sleep until this second of the IST day, then decide again.
     WaitUntil(u64),
-    /// The past-day pass, only days that fit before 15:41.
+    /// The past-day pass, only days that fit before the 09:00 open.
     PastBeforeRun,
     /// Today's own check (or its skip on a non-trading or recorded day).
     Today,
@@ -1904,7 +1941,7 @@ pub enum WorkerStep {
 /// | Now | Flags | Step |
 /// |---|---|---|
 /// | before 08:00 | any | wait until 08:00 |
-/// | 08:00 to 15:41 | before-run pass not tried | past days that fit before 15:41 |
+/// | 08:00 to 15:41 | before-run pass not tried | past days that fit before the 09:00 open |
 /// | 08:00 to 15:41 | tried | wait until 15:41 |
 /// | 15:41 or later | today not done | today's check (at once: a late boot or an overrunning pass) |
 /// | 15:41 or later | today done, past days not done | every remaining past day |
@@ -2399,6 +2436,8 @@ async fn run_day(
     // `.await`.
     let spot_readiness: std::sync::Mutex<Option<LiveReadiness>> = std::sync::Mutex::new(None);
     let readiness_out = &spot_readiness;
+    let last_attempt_ran = AtomicBool::new(false);
+    let last_ran = &last_attempt_ran;
     let result = drive_day(
         today,
         deps.config.run_budget_secs,
@@ -2423,6 +2462,7 @@ async fn run_day(
                     record_day(today)
                 }
                 AttemptKind::Full => {
+                    last_ran.store(plan.is_last, Ordering::Relaxed);
                     // §12.15.8: the budget may be shrunk for a late attempt.
                     let cfg = DhanLiveCrossverifyConfig {
                         run_budget_secs: plan.run_budget_secs,
@@ -2453,6 +2493,10 @@ async fn run_day(
     if let Some(failure) = result.failure {
         page_final_failure_once(failure, today, result.attempts, targets.len());
         if failure.is_terminal() {
+            record_refused(today, failure);
+        }
+        let ran = last_attempt_ran.load(Ordering::Relaxed);
+        if past_day_is_settled(today != pass_day, ran, failure) {
             record_refused(today, failure);
         }
     }
@@ -2721,6 +2765,33 @@ fn report_final_failure(
     true
 }
 
+/// Seconds the shared HTTP client allows one request, connect to last byte:
+/// never shorter than the live read's own two waits (answer, then body) plus
+/// the connect. 2026-12-24 audit: a fixed 30 s here cut the one bulk candle
+/// read short of its 60 s `live_read_timeout_secs`, and that read failing
+/// costs the whole day's check. Each vendor call keeps its own, much shorter,
+/// `fetch_timeout_secs`. Pure, O(1).
+const fn xverify_http_timeout_secs(live_read_timeout_secs: u64) -> u64 {
+    live_read_timeout_secs
+        .saturating_mul(2)
+        .saturating_add(XVERIFY_HTTP_CONNECT_TIMEOUT_SECS)
+}
+
+/// Seconds to open one connection.
+const XVERIFY_HTTP_CONNECT_TIMEOUT_SECS: u64 = 10;
+
+/// The HTTP client of one attempt or option pass, or `None` when it cannot be
+/// built.
+fn xverify_http_client(cfg: &DhanLiveCrossverifyConfig) -> Option<reqwest::Client> {
+    let total = xverify_http_timeout_secs(cfg.live_read_timeout_secs);
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(XVERIFY_HTTP_CONNECT_TIMEOUT_SECS))
+        .timeout(Duration::from_secs(total))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .ok()
+}
+
 /// One attempt. Returns `Ok` only when the day's marker was written.
 ///
 /// Per-attempt problems log at `warn!` with sources no alarm filter matches;
@@ -2806,14 +2877,7 @@ async fn run_once(
              missing from our side is judged today"
         );
     }
-    const XVERIFY_HTTP_CONNECT_TIMEOUT_SECS: u64 = 10;
-    const XVERIFY_HTTP_TIMEOUT_SECS: u64 = 30;
-    let Ok(client) = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(XVERIFY_HTTP_CONNECT_TIMEOUT_SECS))
-        .timeout(Duration::from_secs(XVERIFY_HTTP_TIMEOUT_SECS))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    else {
+    let Some(client) = xverify_http_client(cfg) else {
         warn!(%today, "Dhan 1-minute cross-verification: HTTP client build failed");
         return Err(AttemptFailure::RunFailed);
     };
@@ -2863,6 +2927,9 @@ async fn run_once(
                 noise_max_paise = c.noise_max_paise,
                 volume_cells = c.volume_cells,
                 volume_exact = c.volume_exact,
+                volume_capture_p50_pct = c.volume_capture_p50_pct,
+                volume_capture_p05_pct = c.volume_capture_p05_pct,
+                volume_capture_min_pct = c.volume_capture_min_pct,
                 diverged_open = c.divergence_profile.open,
                 diverged_high = c.divergence_profile.high,
                 diverged_low = c.divergence_profile.low,
@@ -2882,6 +2949,7 @@ async fn run_once(
                 index_missing_rest_closing = c.divergence_profile.index_missing_rest_closing,
                 findings = c.findings.len(),
                 rest_failures = report.rest_failures,
+                rest_short_tapes = report.rest_short_tapes,
                 rest_failure_reasons = %report.rest_failure_breakdown.summary(),
                 malformed_rows = report.malformed_rows,
                 rest_rows_skipped = report.rest_rows_skipped,
@@ -2896,7 +2964,9 @@ async fn run_once(
             let complete = run_is_complete(
                 report.budget_elapsed,
                 report.live_truncated,
-                report.rest_failures,
+                // 2026-12-24: an answer that stops part-way through the day
+                // leaves the instrument as unchecked as no answer.
+                report.rest_failures.saturating_add(report.rest_short_tapes),
                 targets.len(),
             );
             // §12.15.9 review: one wall-clock reading per attempt, written on
@@ -2990,6 +3060,7 @@ async fn run_once(
                         missing_live = c.missing_live,
                         missing_rest = c.missing_rest,
                         rest_failures = report.rest_failures,
+                        rest_short_tapes = report.rest_short_tapes,
                         budget_elapsed = report.budget_elapsed,
                         live_truncated = report.live_truncated,
                         persisted_ok,
@@ -3684,6 +3755,18 @@ async fn run_option_pass(
     );
     if built.targets.is_empty() {
         metrics::counter!(XVERIFY_OPTION_PASS_COUNTER, "outcome" => "no_targets").increment(1);
+        if !crate::depth_switch::depth_sockets_enabled() {
+            // 2026-12-24 audit: this pass checks the contracts the depth
+            // sockets held, so with depth off (since 2026-10-21) it has
+            // nothing to check on any day, and the line below read as if
+            // today were the exception (§12.15.6).
+            info!(
+                %today,
+                "Dhan option cross-check is OFF while the depth sockets are switched off: \
+                 no option contract's candles are compared with Dhan's own record"
+            );
+            return;
+        }
         info!(
             %today,
             held = held.len(),
@@ -3731,14 +3814,7 @@ async fn run_option_pass(
         run_budget_secs: XVERIFY_OPTION_PASS_BUDGET_SECS,
         ..deps.config
     };
-    const XVERIFY_HTTP_CONNECT_TIMEOUT_SECS: u64 = 10;
-    const XVERIFY_HTTP_TIMEOUT_SECS: u64 = 30;
-    let Ok(client) = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(XVERIFY_HTTP_CONNECT_TIMEOUT_SECS))
-        .timeout(Duration::from_secs(XVERIFY_HTTP_TIMEOUT_SECS))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    else {
+    let Some(client) = xverify_http_client(&cfg) else {
         warn!(%today, "Dhan option cross-check: HTTP client build failed");
         return;
     };
@@ -4256,6 +4332,24 @@ mod tests {
         );
     }
 
+    /// Regression (2026-12-24 audit): the client's own 30 s limit fired
+    /// before the 60 s the one bulk candle read is allowed.
+    #[tokio::test]
+    async fn test_xverify_http_timeout_secs_never_cuts_the_live_read_short() {
+        for live_read in [1, 60, 300] {
+            assert!(xverify_http_timeout_secs(live_read) > 2 * live_read);
+        }
+        assert_eq!(xverify_http_timeout_secs(u64::MAX), u64::MAX);
+        let cfg = DhanLiveCrossverifyConfig::default();
+        assert!(xverify_http_timeout_secs(cfg.live_read_timeout_secs) >= 60);
+        assert!(xverify_http_client(&cfg).is_some());
+        for pass in ["async fn run_once(", "async fn run_option_pass("] {
+            let body = fn_body(prod_src(), pass);
+            assert!(body.contains("xverify_http_client("), "{pass}");
+            assert!(!body.contains("Client::builder()"), "{pass}");
+        }
+    }
+
     #[test]
     fn test_run_is_complete_holds_s3_on_a_short_run() {
         assert!(run_is_complete(false, false, 0, 868));
@@ -4561,6 +4655,7 @@ mod tests {
         let report = RunReport {
             comparison: c,
             rest_failures: 0,
+            rest_short_tapes: 0,
             rest_failure_breakdown: Default::default(),
             degraded: false,
             malformed_rows: 0,
@@ -4593,6 +4688,7 @@ mod tests {
         RunReport {
             comparison: c,
             rest_failures: 0,
+            rest_short_tapes: 0,
             rest_failure_breakdown: Default::default(),
             degraded: false,
             malformed_rows: 0,
@@ -6846,7 +6942,7 @@ mod tests {
                 Some(Completeness::Final),
                 Some(Completeness::Final)
             ],
-            "Final from the first sweep at 15:44:05, never earlier: {published:?}"
+            "Final from the first sweep at the live-final instant, never earlier: {published:?}"
         );
     }
 
@@ -7289,7 +7385,9 @@ mod tests {
     }
 
     /// 51g: before today's run a past day starts only when its worst case
-    /// ends by 15:41; after it, always.
+    /// ends before the 09:00 open; after it, always. Regression (2026-12-24
+    /// audit): the bound was 15:41, so an 08:30 boot put a past day's vendor
+    /// calls and database writes across the 09:15 open.
     #[test]
     fn test_past_day_fits_before_run_never_pushes_todays_run() {
         let worst = past_day_worst_case_secs(600);
@@ -7297,19 +7395,54 @@ mod tests {
             worst,
             4 * attempt_max_secs(600) + 3 * XVERIFY_RETRY_INTERVAL_SECS
         );
-        let last_start = XVERIFY_RUN_AT_SECS_OF_DAY_IST - worst - PAST_DAY_FIT_MARGIN_SECS;
+        let open = PAST_DAY_END_BOUND_SECS_OF_DAY_IST;
+        assert_eq!(open, 9 * 3_600);
+        let last_start = open - worst - PAST_DAY_FIT_MARGIN_SECS;
         assert!(past_day_fits_before_run(last_start, 600));
         assert!(
-            !past_day_fits_before_run(XVERIFY_RUN_AT_SECS_OF_DAY_IST - worst, 600),
-            "a pass whose worst case ends exactly at 15:41 does not start (review round 1)"
+            !past_day_fits_before_run(open - worst, 600),
+            "a pass whose worst case ends exactly at the open does not start"
         );
         assert!(!past_day_fits_before_run(last_start + 1, 600));
-        assert!(
-            past_day_fits_before_run(8 * 3_600 + 30 * 60, 600),
-            "an 08:30 boot fits"
-        );
+        for boot in [8 * 3_600 + 30 * 60, 9 * 3_600 + 15 * 60, 12 * 3_600] {
+            assert!(
+                !past_day_fits_before_run(boot, 600),
+                "a boot at {boot} leaves past days for after the close"
+            );
+        }
         assert!(!past_day_fits_before_run(u64::MAX, 600));
         assert!(!past_day_fits_before_run(0, u64::MAX));
+    }
+
+    /// 2026-12-24 audit: a past day whose comparison ran and landed is not
+    /// run again the next day; one that failed for a passing reason is, and
+    /// today is never settled this way.
+    #[test]
+    fn test_past_day_is_settled_only_by_the_missing_historical_proof() {
+        let missing_proof = AttemptFailure::LiveNotApplied;
+        assert!(past_day_is_settled(true, true, missing_proof));
+        assert!(!past_day_is_settled(false, true, missing_proof));
+        // A last attempt skipped for time leaves the failure of an earlier
+        // one that never read anything: the day stays open.
+        assert!(!past_day_is_settled(true, false, missing_proof));
+        for retryable in [
+            AttemptFailure::NoToken,
+            AttemptFailure::RunFailed,
+            AttemptFailure::Vacuous,
+            AttemptFailure::NotPersisted,
+            AttemptFailure::Incomplete,
+            AttemptFailure::SkippedNoTime,
+        ] {
+            assert!(!past_day_is_settled(true, true, retryable), "{retryable:?}");
+        }
+        // What a fully compared past day ends with is exactly that failure.
+        let past = chrono::NaiveDate::from_ymd_opt(2026, 12, 23).expect("date");
+        let now = past.succ_opt().expect("date");
+        let verdict = archive_release_verdict(Ok(()), past, now, LiveReadiness::PAST_DAY);
+        assert!(verdict.is_err_and(|f| past_day_is_settled(true, true, f)));
+        let run_day = fn_body(prod_src(), "async fn run_day(");
+        assert!(run_day.contains("last_ran.store(plan.is_last, Ordering::Relaxed);"));
+        assert!(run_day.contains("if past_day_is_settled(today != pass_day, ran, failure) {"));
     }
 
     /// Review round 1: the worker's step table, every flag combination at

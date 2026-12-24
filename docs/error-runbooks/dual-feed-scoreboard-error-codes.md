@@ -315,6 +315,11 @@ operator signal.
 | 'Network / connection' | indeterminate | `network_path` |
 | 'Unknown' | indeterminate | `unknown_cause` |
 | Dhan off-hours disconnect | indeterminate | `off_hours_idle` (excluded from the headline market-hours count) |
+| Market-data pool row with no Dhan code (2026-12-24: `source` names the socket, so the `reason` column decides) — `disconnected` | as the 'Dhan or network' rows above | `bare_rst` / `rate_limit_429` / `transport_ambiguous` |
+| … `dial_failed`, `subscribe_failed` | indeterminate | `network_path` |
+| … `token_stale` / `auth_rejected` | broker | `auth_token_expired` / `auth_entitlement` |
+| … `idle_silence` (our watchdog closed a quiet socket) | indeterminate | `idle_silence` |
+| … `shutdown`, `probe_close`, `overflow_probe` | ours | `planned_close` |
 | anything else (fail-closed floor) | indeterminate | `unclassified` |
 
 Blame can NEVER be blank: `BlameClass` is a 3-variant enum (no `Option`),

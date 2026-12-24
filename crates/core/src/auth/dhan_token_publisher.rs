@@ -8,7 +8,8 @@
 //! generating new token invalidates the old one"*). tickvault mints a Dhan
 //! token via TOTP and, before this module, never published it — it lived only
 //! in process memory (`arc-swap`) plus the local crash cache
-//! (`token_cache.rs` → `/tmp/tv-token-cache`, 0600, container-local).
+//! (`token_cache.rs` → `TOKEN_CACHE_FILE_PATH`, under `data/cache/` on the
+//! persistent disk, 0600).
 //!
 //! Any second consumer of the same Dhan account therefore had to mint its own
 //! token, which instantly invalidated tickvault's. tickvault's mid-session
@@ -17,13 +18,19 @@
 //!
 //! Groww already solved exactly this shape: ONE minter publishes to SSM and
 //! everyone else reads (`.claude/rules/project/groww-shared-token-minter-2026-07-02.md`).
-//! This module gives Dhan the same contract with the roles reversed —
-//! **tickvault is the sole Dhan minter and publisher**; peers read.
+//! This module gave Dhan the same contract with the roles reversed.
+//!
+//! **⚠ CORRECTED 2026-12-24 — tickvault is no longer the scheduled minter.**
+//! Since §10 of that rule file the `tv-<env>-dhan-token-minter` Lambda mints
+//! every day at 06:05 IST and publishes; this box ADOPTS that token from SSM at
+//! boot. It still renews during the day and mints only as a fallback, and
+//! either way it republishes through this module so peers keep reading the
+//! live token.
 //!
 //! | Broker | Minter | Publishes to SSM | tickvault's role |
 //! |---|---|---|---|
 //! | Groww  | bruteX Lambda | yes | reader (`secret_manager::fetch_groww_access_token`) |
-//! | Dhan   | **tickvault** | **yes — this module** | minter + publisher |
+//! | Dhan   | minter Lambda (scheduled); tickvault only as a fallback | yes — the Lambda, and this module after a renewal or fallback mint | reader, renewer, republisher |
 //!
 //! Operator directive 2026-08-08, recorded in that rule file's §9.
 //!
@@ -57,7 +64,9 @@ use tickvault_common::constants::{DHAN_ACCESS_TOKEN_SECRET, SSM_DHAN_SERVICE};
 use tracing::{debug, error};
 use zeroize::Zeroizing;
 
-use super::secret_manager::{build_ssm_path, create_ssm_client_public, resolve_environment};
+use super::secret_manager::{
+    build_ssm_path, create_ssm_client_public, resolve_environment, ssm_failure_text,
+};
 use super::types::TokenState;
 
 /// Serializes SSM `PutParameter` writes so concurrent token refreshes cannot
@@ -179,7 +188,7 @@ async fn publish_dhan_token(token: Zeroizing<String>) {
             error!(
                 code = tickvault_common::error_code::ErrorCode::AuthGapTokenExpiry.code_str(),
                 param = %path,
-                error = %e,
+                error = %ssm_failure_text(&e),
                 "Dhan token publish FAILED (fail-soft). tickvault's own token is \
                  unaffected (held in memory); a peer reading this parameter may \
                  use a stale token until the next mint republishes. Check the \

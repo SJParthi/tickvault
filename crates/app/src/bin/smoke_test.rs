@@ -5,8 +5,9 @@
 //!
 //! # What it checks
 //!
-//! 1. **Config loads and validates** — `config/base.toml` parses
-//!    correctly and passes `ApplicationConfig::validate()`.
+//! 1. **Config loads and validates** — the settings production boots
+//!    from (`config/base.toml`, `config/production.toml`,
+//!    `config/local.toml`) parse and pass `ApplicationConfig::validate()`.
 //! 2. **Sandbox gate holds** — today's IST date is OK'd by
 //!    `StrategyConfig::check_sandbox_window()` for the configured
 //!    trading mode (e.g., Paper or Sandbox is always OK; Live is
@@ -74,6 +75,9 @@ mod deploy_restore;
 
 const DEFAULT_DURATION_SECS: u64 = 30;
 const CONFIG_BASE_PATH: &str = "config/base.toml";
+/// The environment whose settings are checked: this gate runs only on the
+/// production box, before the new binary replaces the old one.
+const DEPLOY_CONFIG_ENV: &str = "prod";
 
 fn main() -> Result<(), String> {
     // Deployment preservation exits before config loading, directory probes or
@@ -123,13 +127,12 @@ fn main() -> Result<(), String> {
     }
     eprintln!("  [1/5] config file exists: {}", CONFIG_BASE_PATH);
 
-    // Load via figment + validate. Uses the same Figment::new().merge(Toml::file)
-    // pattern as crates/app/src/main.rs (canonical).
-    use figment::providers::{Format, Toml};
-    let config: tickvault_common::config::ApplicationConfig = figment::Figment::new()
-        .merge(Toml::file(CONFIG_BASE_PATH))
-        .extract()
-        .map_err(|e| format!("SMOKE FAIL: config parse failed: {e}"))?;
+    // The merge main.rs boots from. Reading base.toml alone passed a bad
+    // production.toml, and the app then exited on every start (2026-12-24).
+    let config: tickvault_common::config::ApplicationConfig =
+        tickvault_app::boot_helpers::layered_config_figment(DEPLOY_CONFIG_ENV)
+            .extract()
+            .map_err(|e| format!("SMOKE FAIL: config parse failed: {e}"))?;
     config
         .validate()
         .map_err(|e| format!("SMOKE FAIL: config validation failed: {e}"))?;
@@ -217,6 +220,17 @@ fn parse_duration_flag() -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    /// The gate must check the settings production boots from, not base.toml
+    /// alone: `config/production.toml` turns the SMS alerts on.
+    #[test]
+    fn smoke_gate_reads_the_production_settings() {
+        let sns: bool =
+            tickvault_app::boot_helpers::layered_config_figment(super::DEPLOY_CONFIG_ENV)
+                .extract_inner("notification.sns_enabled")
+                .expect("the merged settings carry it");
+        assert!(sns, "config/production.toml was not merged");
+    }
+
     /// Deep audit PROOF-6 (2026-10-12): the doc claimed chaos tests covered a
     /// full pipeline cycle, and none do. It must name the real post-open check
     /// (the `dhan-no-ticks-flowing` alarm) and must not bring the claim back.

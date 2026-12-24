@@ -121,10 +121,14 @@ use crate::wal_suspension_watcher::WalTableRow;
 mod snapshot_gate;
 // PR AA step 3 (owner Quote 51): which tables take the hour path in a pass.
 mod hour_path;
+// The row order of an export, and why a second copy exists (2026-12-24).
+mod copy_order;
 // PR AA review finding 11: bytes of hour-path partitions dropped per IST day.
 mod drop_tally;
 // Owner Quote 60 (2026-11-14): the daily Brutex export to the canonical keys.
 pub mod daily_export;
+// A DROP PARTITION that got no answer (2026-12-24).
+mod drop_settle;
 // 2026-11-15: the ordered export in time slices, header written once.
 mod sliced_export;
 // Daily-universe Quote 63 (2026-11-20): held days out of every pass.
@@ -1850,6 +1854,9 @@ struct ExportedCsv {
     /// SHA-256 of the compressed file, lowercase hex (audit provenance).
     gzip_sha256_hex: String,
     path: PathBuf,
+    /// The order the rows were written in (2026-12-24): names the cause of a
+    /// second copy.
+    order: copy_order::ExportedRowOrder,
 }
 
 /// QuestDB partition archiver — see the module docs for the full contract.
@@ -1906,6 +1913,9 @@ pub struct PartitionArchiver {
     /// Where accepted DROPs are counted for the drain hold (PR AA-G, finding
     /// 10): [`ARCHIVE_DROPS`] in production, a private ledger in tests.
     drop_ledger: &'static ArchiveDropLedger,
+    /// Canonical objects written unsorted whose drop is still to come
+    /// (2026-12-24): the process record in production, a private one in tests.
+    first_copies: &'static copy_order::UnsortedFirstCopies,
     /// `diskSize` of each hour-path-table partition this pass may drop,
     /// listed at the pass start before any quiesce lock (finding 11).
     drop_sizes: std::collections::HashMap<(String, String), u64>,
@@ -2175,6 +2185,7 @@ impl PartitionArchiver {
             spill_pending_reader: std::sync::Arc::new(process_spill_pending),
             dropped_tally: drop_tally::process_drop_tally(),
             drop_ledger: &ARCHIVE_DROPS,
+            first_copies: &copy_order::UNSORTED_FIRST_COPIES,
             drop_sizes: std::collections::HashMap::new(),
             depth_ack_bound_trusted: std::sync::Arc::new(
                 snapshot_gate::process_depth_ack_bound_trusted,
@@ -2233,6 +2244,7 @@ impl PartitionArchiver {
             spill_pending_reader: std::sync::Arc::new(process_spill_pending),
             dropped_tally: drop_tally::process_drop_tally(),
             drop_ledger: &ARCHIVE_DROPS,
+            first_copies: Box::leak(Box::new(copy_order::UnsortedFirstCopies::new())),
             drop_sizes: std::collections::HashMap::new(),
             depth_ack_bound_trusted: std::sync::Arc::new(
                 snapshot_gate::process_depth_ack_bound_trusted,
@@ -3329,15 +3341,21 @@ impl PartitionArchiver {
                         // A previous run already archived exactly this
                         // content under the sidecar key. Reuse it — this is
                         // the idempotent path, not a second upload.
-                        metrics::counter!("tv_partition_archive_sidecar_reused_total").increment(1);
+                        metrics::counter!(
+                            "tv_partition_archive_sidecar_reused_total",
+                            "cause" => exported.order.copy_cause()
+                        )
+                        .increment(1);
                         info!(
                             table,
                             partition,
                             s3_key = %sidecar_key,
                             reason = %reason,
-                            "canonical archive key differs from the current partition \
-                             (late-arriving rows changed it); identical sidecar archive \
-                             already present — reusing it, canonical key untouched"
+                            cause = exported.order.copy_cause(),
+                            why = exported.order.copy_detail(),
+                            "canonical archive key holds other bytes than this export; \
+                             identical sidecar archive already present — reusing it, \
+                             canonical key untouched"
                         );
                         s3_key = sidecar_key;
                     }
@@ -3381,22 +3399,27 @@ impl PartitionArchiver {
                             .saturating_add(exported.gzip_bytes);
                         metrics::counter!("tv_partition_archived_total").increment(1);
                         // Counted separately from a clean first archive: a
-                        // rising sidecar rate means partitions are being
-                        // re-dirtied after archival, which is the signal that
-                        // the hot window is shorter than the feed's real
-                        // out-of-order lateness.
-                        metrics::counter!("tv_partition_archive_sidecar_written_total")
-                            .increment(1);
+                        // rising `rows_changed` rate means partitions are
+                        // being re-dirtied after archival, which is the
+                        // signal that the hot window is shorter than the
+                        // feed's real out-of-order lateness. The other causes
+                        // are the same rows in another order (2026-12-24).
+                        metrics::counter!(
+                            "tv_partition_archive_sidecar_written_total",
+                            "cause" => exported.order.copy_cause()
+                        )
+                        .increment(1);
                         warn!(
                             code = ErrorCode::StorageGap04S3ArchiveFailed.code_str(),
                             table,
                             partition,
                             s3_key = %sidecar_key,
                             reason = %reason,
-                            "canonical archive key differs from the current partition \
-                             (late-arriving rows changed it) — archived to a \
-                             content-addressed sidecar key; canonical object NEVER \
-                             overwritten, both copies retained"
+                            cause = exported.order.copy_cause(),
+                            why = exported.order.copy_detail(),
+                            "canonical archive key holds other bytes than this export — \
+                             archived to a content-addressed sidecar key; canonical object \
+                             NEVER overwritten, both copies retained"
                         );
                         s3_key = sidecar_key;
                     }
@@ -3422,6 +3445,14 @@ impl PartitionArchiver {
                     .gzip_bytes_uploaded
                     .saturating_add(exported.gzip_bytes);
                 metrics::counter!("tv_partition_archived_total").increment(1);
+                // A retry after a withheld drop must export in this same
+                // order, or its bytes differ and a second full copy is kept
+                // for good (2026-12-24 audit).
+                if daily_export::export_order_by(table).is_some()
+                    && exported.order != copy_order::ExportedRowOrder::DedupKey
+                {
+                    self.first_copies.record(table, partition);
+                }
             }
         }
         Some((s3_key, uploaded_this_run))
@@ -3574,19 +3605,19 @@ impl PartitionArchiver {
         //     row applied between the two pass both. A table that has fallen
         //     behind since the export keeps this partition AND the S3 object:
         //     the object is a correct copy of what was applied at export
-        //     time, and the next run either reuses it (nothing landed here)
-        //     or writes a content-addressed sidecar beside it.
+        //     time, and the next run either reuses it (nothing landed here,
+        //     and this process exports it in the same row order again, see
+        //     `copy_order`) or writes a content-addressed sidecar beside it.
         if !self.wal_applied_gate(table, partition, "pre_drop").await {
             metrics::counter!("tv_partition_drop_withheld_total").increment(1);
             return PartitionStep::WalNotAppliedBeforeDrop;
         }
         // 4b/5. The re-read (count AND max(ts) against the values taken right
         // after the export) and the drop, shared with the snapshot gate. On a
-        // mismatch the stale object THIS run uploaded is removed (2026-08-19:
-        // otherwise the next export's different bytes raise S3Conflict
-        // forever and the partition is never dropped); a reused object, which
-        // an earlier run wrote and may be the only copy of dropped data, is
-        // left alone.
+        // mismatch the stale object THIS run uploaded is removed where the
+        // role may delete (prod may not: it stays, and the next run writes a
+        // content-addressed copy); a reused object, which an earlier run
+        // wrote and may be the only copy of dropped data, is left alone.
         recheck_and_drop(self, table, partition, &start, &end, copied, summary).await
     }
 
@@ -3746,13 +3777,29 @@ impl PartitionArchiver {
         // was made by `ArchiveIo::note_drop_intent`, BEFORE the last-moment
         // recount (review of the fix, 2026-11-09): no query runs between
         // that recount and this DROP.
-        let dropped = self.drop_partition(&proof).await;
+        let mut dropped = self.drop_partition(&proof).await;
+        if let Err(err) = &dropped
+            && drop_settle::drop_got_no_answer(err)
+        {
+            // 2026-12-24 audit: no answer does not mean the DROP stopped.
+            // The caller still holds the archive lock here, so wait (bounded)
+            // until QuestDB ran it or let go of it, before a waiting replay
+            // may post rows into this partition.
+            if self
+                .settle_unanswered_drop(&table, &partition, drop_settle::DROP_SETTLE)
+                .await
+                == drop_settle::DropSettle::Dropped
+            {
+                dropped = Ok(());
+            }
+        }
         match dropped {
             Ok(()) => {
                 summary.dropped = summary.dropped.saturating_add(1);
                 summary.rows_archived = summary.rows_archived.saturating_add(proof.rows);
                 metrics::counter!("tv_partition_dropped_total").increment(1);
                 self.drop_ledger.note(chrono::Utc::now().timestamp());
+                self.first_copies.forget(&table, &partition);
                 self.append_audit(
                     &table,
                     &partition,
@@ -4157,7 +4204,27 @@ impl PartitionArchiver {
             metrics::counter!("tv_partition_archive_export_unordered_in_session_total")
                 .increment(1);
         }
-        let order_by = daily_export::archiver_export_order(table, canonical_exists, in_window);
+        // 2026-12-24 audit: this process wrote the object at the canonical key
+        // unsorted and its drop was withheld. The same order again gives the
+        // same bytes, so the object is reused; sorted, the retry stored a
+        // second full copy for good.
+        let repeat = canonical_exists && self.first_copies.contains(table, partition);
+        let order_by = if repeat {
+            None
+        } else {
+            daily_export::archiver_export_order(table, canonical_exists, in_window)
+        };
+        let order = if repeat {
+            copy_order::ExportedRowOrder::UnsortedRepeat
+        } else if order_by.is_some() {
+            copy_order::ExportedRowOrder::DedupKey
+        } else if canonical_exists {
+            // An export table with an object at its key and no sort: only the
+            // trading-day window gives that.
+            copy_order::ExportedRowOrder::UnsortedInSession
+        } else {
+            copy_order::ExportedRowOrder::Unsorted
+        };
         // 2026-11-15: the ordered export runs in `ts` slices, each its own
         // request, joined into the same bytes the single query gave
         // (`sliced_export`); the unordered export is one request, as before.
@@ -4191,8 +4258,12 @@ impl PartitionArchiver {
                 );
                 self.export_query_csv(&build_export_sql(table, start, end), path)
                     .await
+                    .map(|exported| ExportedCsv {
+                        order: copy_order::ExportedRowOrder::UnsortedFallback,
+                        ..exported
+                    })
             }
-            other => other,
+            other => other.map(|exported| ExportedCsv { order, ..exported }),
         }
     }
 
@@ -4230,9 +4301,11 @@ impl PartitionArchiver {
     /// surviving copy of an already-dropped partition, and deleting it would
     /// destroy exactly what the never-overwrite policy exists to protect.
     ///
-    /// Best-effort by design. A failure here leaves the stale object in place,
-    /// which the next run reports as `S3Conflict` — visible and diagnosable,
-    /// never silent.
+    /// Best-effort by design. A failure here (every time on prod: the box role
+    /// has no delete permission) leaves the stale object in place; the
+    /// failure row says so with its key, and the next run writes the full
+    /// copy beside it under a content-addressed key (corrected 2026-12-24:
+    /// this said the next run reports `S3Conflict`).
     async fn delete_s3_object(&self, key: &str) -> Result<()> {
         self.cold.delete(key).await
     }

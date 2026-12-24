@@ -94,6 +94,8 @@ struct Recorder {
     exits: bool,
     /// An entry (`side`) on the first bar, the exit of it on the second.
     entry_then_exit: bool,
+    /// Extra copies of each bar's order, in the same call.
+    extra_copies: usize,
     cols: Vec<String>,
 }
 
@@ -132,7 +134,9 @@ impl StrategyEngine for Recorder {
             if self.exits {
                 i.kind = IntentKind::Exit;
             }
-            out.push(i);
+            for _ in 0..=self.extra_copies {
+                out.push(i);
+            }
         }
     }
     fn value_columns(&self) -> &[String] {
@@ -262,6 +266,24 @@ fn test_bars_waiting_per_key_covers_the_longest_wait() {
         3,
         "a zero size counts as 1 s"
     );
+}
+
+/// Regression (2026-12-24): a strategy that returns more orders for one
+/// candle than the sink holds lost the extra ones with no row, count or log.
+#[test]
+fn test_regression_counters_report_orders_past_the_intent_sink() {
+    let engine = Recorder {
+        emit_all: true,
+        extra_copies: INTENT_SINK_CAPACITY + 6,
+        ..Recorder::default()
+    };
+    let mut c = chain(engine, true);
+    assert_eq!(c.counters().intents_overflowed, 0);
+    let mut f = Feed::new();
+    f.drive(&mut c, (OPEN, OPEN + 61, 2), |_| 100.0, 10);
+    assert_eq!(c.engine().bars.len(), 1, "one minute bar released");
+    assert_eq!(c.counters().intents, INTENT_SINK_CAPACITY as u64);
+    assert_eq!(c.counters().intents_overflowed, 7);
 }
 
 #[test]
@@ -1118,7 +1140,7 @@ fn test_regression_taint_over_the_fill_window_before_the_decision_refuses_the_or
 /// LF-6b review round 2, finding 4: an order decided on the 15:29 bar fills
 /// on seconds up to 15:31:00, while F&O still trades. A stall from 15:30:10
 /// must refuse it: the feed-gap watch stays armed past the 15:30 strategy
-/// close, to 15:40.
+/// close, to the end of F&O trading.
 #[test]
 fn test_regression_feed_gap_after_the_strategy_close_refuses_the_held_order() {
     let mut c = chain(emitting(), true);

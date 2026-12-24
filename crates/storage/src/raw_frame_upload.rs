@@ -45,7 +45,7 @@
 //! # Where it runs
 //!
 //! Its own tokio task in `main.rs`: every [`RAW_UPLOAD_INTERVAL_SECS`] outside
-//! 09:00–15:40 IST, and at once on disk pressure (at most
+//! 09:00–15:45 IST, and at once on disk pressure (at most
 //! [`RAW_UPLOAD_PRESSURE_BATCH`] segments per pressure wake inside the
 //! session). The read, gzip and hashing run in `spawn_blocking` — never on
 //! the frame drain or the WAL writer thread. Cold path throughout.
@@ -83,9 +83,11 @@
 //!   but slower than 1 MiB/s sustained, every large segment runs out of
 //!   budget on every pass, is re-read and re-gzipped each time, never gets a
 //!   marker, and so is never pruned; the disk then fills. It is counted (each
-//!   pass fails and the cold-backup page fires) but not repaired. An
-//!   inactivity bound on the S3 client itself would avoid this and would also
-//!   cover `partition_archive`, which has no budget at all; neither is built.
+//!   pass fails and the cold-backup page fires) but not repaired. The S3
+//!   client itself (`S3Cold::connect`, shared with `partition_archive`) now
+//!   also bounds the connect (5 s), a stalled read (30 s), one attempt
+//!   (600 s) and one operation (900 s); that does not help a slow upload,
+//!   because the budget here is the shorter one.
 //! - The disk-side waits named in the 2026-10-11 correction above have no
 //!   bound. The pass-end stamp makes them visible on `/metrics`; nothing
 //!   pages on them.
@@ -177,8 +179,9 @@ const MAX_CONSECUTIVE_FAILURES: usize = 3;
 /// Fixed part of the time one file's S3 calls (HeadObject, PutObject,
 /// HeadObject, and the sidecar pair when the key is taken) may take.
 ///
-/// 2026-10-11 (audit SUP-5): the client is built with the SDK defaults, which
-/// bound the connect but not a read, so a PUT on a half-open connection could
+/// 2026-10-11 (audit SUP-5): the client was then built with the SDK defaults,
+/// which bound the connect but not a read (`S3Cold::connect` has since gained
+/// read, attempt and operation limits), so a PUT on a half-open connection could
 /// wait forever. The pass never returned, no failure was counted, and the
 /// cold-backup page never fired. Past this budget the file is an ordinary
 /// failed upload: counted, no marker, retried on the next pass. Cancelling a
@@ -773,13 +776,41 @@ fn sidecar_key(canonical: &str, gzip_sha256_hex: &str) -> String {
     format!("{stem}.sha-{gzip_sha256_hex}.gz")
 }
 
-/// Whether the scheduled pass may run: outside 09:00–15:40 IST.
+/// Whether the scheduled pass may run: outside 09:00–15:45 IST.
 #[must_use]
 pub fn upload_window_open(utc_secs: i64) -> bool {
     let ist_secs_of_day = utc_secs
         .saturating_add(IST_UTC_OFFSET_SECONDS_I64)
         .rem_euclid(86_400);
     !(SESSION_START_SECS_IST..SESSION_END_SECS_IST).contains(&ist_secs_of_day)
+}
+
+/// Whether a running pass may take its next file.
+///
+/// A pass that began in the open window has no batch limit, so it stops when
+/// the window closes, disk pressure or not: until 2026-12-24 a pressure pass
+/// begun at 08:55 ran on through the 09:15 open. If the disk is then at the
+/// emergency level the next pressure wake starts a pass inside the session,
+/// and that one is held to [`RAW_UPLOAD_PRESSURE_BATCH`]. Pure, O(1).
+#[must_use]
+const fn upload_pass_may_continue(
+    by_pressure: bool,
+    began_in_window: bool,
+    window_open_now: bool,
+) -> bool {
+    window_open_now || (by_pressure && !began_in_window)
+}
+
+/// The stop check of one pass, read before each file: the rule above
+/// against the wall clock.
+pub fn upload_pass_gate(
+    by_pressure: bool,
+    began_in_window: bool,
+) -> impl Fn() -> bool + Send + Sync + 'static {
+    move || {
+        let open = upload_window_open(chrono::Utc::now().timestamp());
+        upload_pass_may_continue(by_pressure, began_in_window, open)
+    }
 }
 
 /// A segment read, hashed, compressed and round-trip checked.
@@ -883,6 +914,10 @@ pub enum SegmentOutcome {
     Reused { key: String },
     /// No marker written.
     Failed { reason: String },
+    /// No marker written: the file could not be read on THIS box, so nothing
+    /// was asked of the store and the failure says nothing about it
+    /// (2026-12-24).
+    Unreadable { reason: String },
     /// No marker written: the file's S3 calls ran past their budget (audit
     /// SUP-5). Counted as a failure; `reason` names the call and key in
     /// flight.
@@ -1008,8 +1043,8 @@ async fn copy_verified<S: ColdObjectStore>(
     let mut prepared = match tokio::task::spawn_blocking(move || prepare_segment(&path)).await {
         Ok(Ok(p)) => p,
         Ok(Err(err)) => {
-            return Err(SegmentOutcome::Failed {
-                reason: format!("{err:#}"),
+            return Err(SegmentOutcome::Unreadable {
+                reason: format!("the file could not be read on this box: {err:#}"),
             });
         }
         Err(err) => {
@@ -1048,7 +1083,9 @@ async fn copy_verified<S: ColdObjectStore>(
         }
     };
     match outcome {
-        SegmentOutcome::Failed { .. } | SegmentOutcome::TimedOut { .. } => Err(outcome),
+        SegmentOutcome::Failed { .. }
+        | SegmentOutcome::Unreadable { .. }
+        | SegmentOutcome::TimedOut { .. } => Err(outcome),
         verified => Ok((verified, prepared)),
     }
 }
@@ -1079,7 +1116,9 @@ async fn upload_file_with<S: ColdObjectStore>(
         SegmentOutcome::Uploaded { key }
         | SegmentOutcome::UploadedSidecar { key }
         | SegmentOutcome::Reused { key } => key.clone(),
-        SegmentOutcome::Failed { .. } | SegmentOutcome::TimedOut { .. } => return outcome,
+        SegmentOutcome::Failed { .. }
+        | SegmentOutcome::Unreadable { .. }
+        | SegmentOutcome::TimedOut { .. } => return outcome,
     };
     let marker = UploadMarker {
         version: MARKER_VERSION,
@@ -1228,8 +1267,21 @@ fn pending_files(
     let mut out: Vec<(std::ffi::OsString, Candidate)> = Vec::with_capacity(256);
     let quiet = Duration::from_secs(RAW_UPLOAD_MIN_QUIET_SECS);
     for scan in dirs {
-        let Ok(entries) = std::fs::read_dir(&scan.dir) else {
-            continue;
+        let entries = match std::fs::read_dir(&scan.dir) {
+            Ok(entries) => entries,
+            // Most folders exist only once something was put in them.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                tracing::warn!(
+                    code = ErrorCode::StorageGap04S3ArchiveFailed.code_str(),
+                    source = "cold_copy_listing",
+                    dir = %scan.dir.display(),
+                    error = %err,
+                    "a folder waiting to be copied to S3 could not be listed; its files are \
+                     not in this pass or its backlog count"
+                );
+                continue;
+            }
         };
         for entry in entries.flatten() {
             let path = entry.path();
@@ -1242,11 +1294,7 @@ fn pending_files(
             if !meta.is_file() {
                 continue;
             }
-            let settled = meta
-                .modified()
-                .ok()
-                .and_then(|m| now.duration_since(m).ok())
-                .is_some_and(|age| age >= quiet);
+            let settled = meta.modified().is_ok_and(|m| quiet_since(now, m, quiet));
             let marked = match rule {
                 MarkerMatch::Length => marker_matches(&scan.markers, &path, meta.len()),
                 MarkerMatch::LengthAndMtime => {
@@ -1268,6 +1316,19 @@ fn pending_files(
     out.sort_by(|a, b| a.0.cmp(&b.0)); // name order == capture order for WAL and day files
     // O(1) EXEMPT: end
     out.into_iter().map(|(_, c)| c).collect()
+}
+
+/// Whether a file last written at `modified` has been quiet for `quiet`.
+///
+/// A time at least `quiet` AHEAD of `now` counts too (2026-12-24): the clock
+/// was ahead when the file was written and has been set back since, and a
+/// write made after that would carry the earlier time. Such a file used to
+/// wait, uncounted, until the clock caught up. Pure, O(1).
+fn quiet_since(now: SystemTime, modified: SystemTime, quiet: Duration) -> bool {
+    match now.duration_since(modified) {
+        Ok(age) => age >= quiet,
+        Err(ahead) => ahead.duration() >= quiet,
+    }
 }
 
 /// `*.wal`: a capture-log segment.
@@ -1479,7 +1540,7 @@ async fn upload_candidate<S: ColdObjectStore>(
 
 /// One upload pass over `wal_dir`, at most `max_segments`, stopping early
 /// when `should_continue` says so or after [`MAX_CONSECUTIVE_FAILURES`]
-/// failures in a row. Publishes the counters and the backlog gauge, and logs
+/// store failures in a row. Publishes the counters and the backlog gauge, and logs
 /// at most one coded line per pass.
 pub async fn run_pass<S: ColdObjectStore>(
     store: &S,
@@ -1660,11 +1721,28 @@ async fn upload_candidates<S: ColdObjectStore>(
     // Review of SUP-5: S3 time-outs in a row, reset by any other outcome.
     let mut consecutive_timeouts = 0usize;
     let mut first_failure: Option<String> = None;
-    for cand in pending.iter().take(max_files) {
-        if !should_continue() || consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+    // Files whose bytes reached the store's side of the work. A file this box
+    // cannot read neither uses a slot nor counts as a store failure: three
+    // unreadable old files, first in name order, used to stop every pass
+    // before any good file behind them.
+    let mut tried = 0usize;
+    for cand in pending {
+        if tried >= max_files
+            || !should_continue()
+            || consecutive_failures >= MAX_CONSECUTIVE_FAILURES
+        {
             break;
         }
+        tried += 1;
         match upload_candidate(store, kind, cand).await {
+            SegmentOutcome::Unreadable { reason } => {
+                tried -= 1;
+                summary.failed += 1;
+                debug!(file = %cand.path.display(), reason = %reason, "file could not be read for upload");
+                if first_failure.is_none() {
+                    first_failure = Some(format!("{}: {reason}", cand.path.display()));
+                }
+            }
             SegmentOutcome::Uploaded { key } => {
                 summary.uploaded += 1;
                 consecutive_failures = 0;
@@ -2024,6 +2102,33 @@ mod tests {
             sidecar_key("raw-frames/2026-09-21/a.wal.gz", "ab12"),
             "raw-frames/2026-09-21/a.wal.sha-ab12.gz"
         );
+    }
+
+    #[test]
+    fn test_regression_a_pressure_pass_begun_before_0900_stops_when_the_window_closes() {
+        // (by pressure, began in the window, window open now)
+        assert!(upload_pass_may_continue(true, true, true));
+        assert!(
+            !upload_pass_may_continue(true, true, false),
+            "an unlimited pass must not run into the session"
+        );
+        assert!(
+            upload_pass_may_continue(true, false, false),
+            "a pressure pass begun in the session keeps its small batch"
+        );
+        assert!(!upload_pass_may_continue(false, true, false));
+        assert!(upload_pass_may_continue(false, true, true));
+    }
+
+    #[test]
+    fn test_upload_pass_gate_reads_the_clock_for_every_file() {
+        let in_session_pressure = upload_pass_gate(true, false);
+        assert!(in_session_pressure(), "true at any time of day");
+        let scheduled = upload_pass_gate(false, true);
+        let before = upload_window_open(chrono::Utc::now().timestamp());
+        let gate = scheduled();
+        let after = upload_window_open(chrono::Utc::now().timestamp());
+        assert!(gate == before || gate == after);
     }
 
     #[test]
@@ -2415,6 +2520,51 @@ mod tests {
         let puts = store.puts.lock().expect("lock").clone(); // APPROVED: test-only
         assert!(puts[0].ends_with("04.wal.gz"));
         assert!(puts[1].ends_with("05.wal.gz"));
+    }
+
+    /// 2026-12-24: files this box cannot read sort first (oldest) and used to
+    /// end every pass after three, so nothing behind them was ever copied.
+    #[tokio::test]
+    async fn test_regression_unreadable_old_files_do_not_block_newer_ones() {
+        let dir = temp_wal_dir("unreadable-first");
+        let markers = markers_dir(&dir);
+        let candidate = |path: PathBuf| Candidate {
+            path,
+            markers: markers.clone(),
+        };
+        // Missing files fail to open for every user, root included.
+        let mut pending: Vec<Candidate> = (0..4)
+            .map(|i| candidate(dir.join(format!("ws-frames-0178000000000000000{i}.wal"))))
+            .collect();
+        for i in 0..2 {
+            let name = format!("ws-frames-0179000000000000000{i}.wal");
+            pending.push(candidate(plant(&dir, &name, b"x")));
+        }
+        let store = FakeStore::default();
+        let (s, first) = upload_candidates(&store, PassKind::Wal, &pending, 2, &always).await;
+        assert_eq!((s.uploaded, s.failed), (2, 4));
+        assert_eq!(s.backlog_after, 4);
+        assert!(!s.store_unreachable);
+        let first = first.expect("the unreadable file is named"); // APPROVED: test-only
+        assert!(first.contains("could not be read on this box"), "{first}");
+    }
+
+    #[test]
+    fn test_quiet_since_accepts_a_time_left_ahead_by_a_clock_set_back() {
+        let quiet = Duration::from_secs(RAW_UPLOAD_MIN_QUIET_SECS);
+        let now = UNIX_EPOCH + Duration::from_secs(1_790_000_000);
+        assert!(quiet_since(now, now - quiet, quiet));
+        assert!(!quiet_since(now, now - quiet / 2, quiet));
+        assert!(!quiet_since(now, now, quiet));
+        assert!(
+            !quiet_since(now, now + quiet / 2, quiet),
+            "written after the listing started: still active"
+        );
+        assert!(quiet_since(
+            now,
+            now + Duration::from_secs(6 * 3_600),
+            quiet
+        ));
     }
 
     #[tokio::test]

@@ -11,9 +11,9 @@
 //!  4. Emits Telegram CRITICAL `OrphanPositionDetected` on rising
 //!     edge (audit-findings Rule 4).
 //!  5. **Phase 0 (dry-run):** stops after the audit + Telegram.
-//!  6. **Phase 1+ (live):** cancels Super Order legs + places market
-//!     exit, upgrades audit row outcome from `Detected` →
-//!     `AutoClosed` / `ExitFailed`.
+//!  6. **Phase 1+ (live) — planned, NOT BUILT (2026-12-24):** cancel
+//!     Super Order legs + place a market exit. No code here or in the
+//!     runner does it; live mode alerts only, exactly like dry-run.
 //!
 //! The 5-minute headroom before 15:30 close lets the full DETECT →
 //! AUDIT → Telegram → exit chain complete before NSE rejects late

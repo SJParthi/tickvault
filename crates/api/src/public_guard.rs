@@ -103,6 +103,29 @@ impl Default for PublicEndpointLimiter {
     }
 }
 
+/// Counter of requests refused by the limiter, one series per endpoint label.
+const RATE_LIMITED_TOTAL: &str = "tv_api_rate_limited_total";
+
+/// Every label [`endpoint_label`] can return.
+const ENDPOINT_LABELS: [&str; 6] = [
+    "stats",
+    "quote",
+    "board",
+    "fno_stocks",
+    "stock_movers",
+    "other",
+];
+
+/// Registers the refusal counter at 0 for every endpoint. A series first
+/// created by a refusal loses that refusal as the metrics agent's baseline,
+/// and until then its absence cannot be told from "never refused". Cold, once
+/// per router build.
+pub(crate) fn register_rate_limit_counters() {
+    for endpoint in ENDPOINT_LABELS {
+        metrics::counter!(RATE_LIMITED_TOTAL, "endpoint" => endpoint).increment(0);
+    }
+}
+
 fn path_matches_route(path: &str, route: &str) -> bool {
     path == route
         || path
@@ -147,7 +170,7 @@ pub async fn public_rate_limit(
     }
 
     let endpoint = endpoint_label(request.uri().path());
-    metrics::counter!("tv_api_rate_limited_total", "endpoint" => endpoint).increment(1);
+    metrics::counter!(RATE_LIMITED_TOTAL, "endpoint" => endpoint).increment(1);
     // debug! ONLY — see module docs (log-amplification defence). The
     // counter is the operator signal; a per-request error!/warn! would let
     // an attacker flood errors.jsonl/CloudWatch through the limiter itself.
@@ -216,6 +239,27 @@ mod tests {
         assert_eq!(endpoint_label("/api/quote"), "quote");
         assert_eq!(endpoint_label("/evil\ninjected"), "other");
         assert_eq!(endpoint_label(""), "other");
+    }
+
+    /// The registered series must be exactly the labels the limiter uses.
+    #[test]
+    fn test_register_rate_limit_counters_covers_every_endpoint_label() {
+        for path in [
+            "/api/stats",
+            "/api/quote/1",
+            "/api/board/data",
+            "/api/fno-stocks",
+            "/api/stock-movers",
+            "/anything",
+        ] {
+            assert!(ENDPOINT_LABELS.contains(&endpoint_label(path)), "{path}");
+        }
+        register_rate_limit_counters();
+        let router = include_str!("lib.rs");
+        assert!(
+            router.contains("public_guard::register_rate_limit_counters();"),
+            "the router build must register the counters"
+        );
     }
 
     /// Direct middleware test: within budget the request reaches the

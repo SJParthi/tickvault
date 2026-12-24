@@ -12,6 +12,7 @@
 //! 2. Every entry has a valid `YYYY-MM-DD` date and a non-empty name.
 //! 3. Dates are unique (a duplicate row is a copy-paste rot signal).
 //! 4. The CURRENT IST year has >= MIN_CURRENT_YEAR_HOLIDAYS entries.
+//! 5. Every year with a holiday list also lists its Muhurat date.
 //!
 //! Sibling: `nse_holiday_calendar_currency_guard.rs` (2026-07-01) pins only
 //! that the calendar's NEWEST year >= the current IST year — it passes with a
@@ -105,6 +106,39 @@ fn test_current_year_holidays_present_and_valid() {
         "config/base.toml has only {current_year_count} NSE holidays for {current_year} \
          (need >= {MIN_CURRENT_YEAR_HOLIDAYS}). Add the official NSE trading-holiday \
          calendar for {current_year} to [[trading.nse_holidays]]."
+    );
+}
+
+/// The yearly update is prompted by the holiday list alone, so a forgotten
+/// Muhurat date would be noticed by nobody: no start is scheduled for a date
+/// that is not listed, and the "times not set" error fires only for one that
+/// is. Listing the date with empty times is enough to get that error on the day.
+#[test]
+fn test_every_year_with_holidays_lists_its_muhurat_date() {
+    let cfg = base_toml();
+    let years = |key: &str| -> std::collections::BTreeSet<i32> {
+        cfg.get("trading")
+            .and_then(|t| t.get(key))
+            .and_then(|d| d.as_array())
+            .unwrap_or_else(|| panic!("config/base.toml must carry [[trading.{key}]]"))
+            .iter()
+            .filter_map(|entry| entry.get("date").and_then(|d| d.as_str()))
+            .map(|d| {
+                NaiveDate::parse_from_str(d, "%Y-%m-%d")
+                    .unwrap_or_else(|e| panic!("{key} date `{d}`: {e}"))
+                    .year()
+            })
+            .collect()
+    };
+    let holiday_years = years("nse_holidays");
+    let muhurat_years = years("muhurat_trading_dates");
+    assert!(!holiday_years.is_empty(), "no holiday year found");
+    let missing: Vec<&i32> = holiday_years.difference(&muhurat_years).collect();
+    assert!(
+        missing.is_empty(),
+        "config/base.toml has NSE holidays but no [[trading.muhurat_trading_dates]] entry for \
+         {missing:?}. Add the Diwali Laxmi Pujan date (empty times until NSE publishes them) \
+         here and in terraform var.muhurat_sessions."
     );
 }
 

@@ -1,13 +1,13 @@
 //! Token cache for fast crash recovery.
 //!
 //! Saves the JWT access token + metadata to a local file so that a process
-//! restart within the same container can skip the full SSM → TOTP → Dhan auth
-//! chain. Security via file permissions (0600) + container isolation + 24h TTL.
+//! restart can skip the full SSM → TOTP → Dhan auth chain. Security via file
+//! permissions (0600) + 24h TTL.
 //!
 //! # Cache File Location
 //!
-//! `/tmp/tv-token-cache` — survives process crashes but is wiped on container
-//! restart. This is intentional: the cache is for crash recovery only.
+//! `TOKEN_CACHE_FILE_PATH`, under `data/cache/` on the persistent disk, so it
+//! survives a process crash and a reboot. (It was `/tmp/tv-token-cache` first.)
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};

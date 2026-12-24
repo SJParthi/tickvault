@@ -316,6 +316,8 @@ struct Socket {
     pending_delivering: u32,
     candidates: Vec<SubscribeInstrument>,
     silent_reported: bool,
+    /// Which main-feed connection this channel commands, once the dial said.
+    global_index: Option<u8>,
 }
 
 #[derive(Debug)]
@@ -507,6 +509,40 @@ impl SubscribeReconcile {
         self.record_subscribed_at(tx, instruments, Instant::now());
     }
 
+    /// Remembers which main-feed connection `tx` commands, so
+    /// [`Self::is_socket_down`] can answer for it. Called at the dial, right
+    /// after the first record. O(sockets), cold.
+    // TEST-EXEMPT: test_regression_a_parked_socket_is_offered_late_contracts_last
+    pub(crate) fn note_socket_index(
+        &self,
+        tx: &mpsc::Sender<LiveSubscriptionCommand>,
+        global_index: u8,
+    ) {
+        let mut inner = self.lock();
+        if let Some(socket) = inner.sockets.iter_mut().find(|s| s.tx.same_channel(tx)) {
+            socket.global_index = Some(global_index);
+        }
+    }
+
+    /// Whether `loss_word` (`live_shed::main_feed_socket_loss_state`) says the
+    /// socket behind `tx` is down now: parked, or between two dials. An
+    /// unknown socket, or one that was never up, reads as not down.
+    /// O(sockets), cold.
+    #[must_use]
+    // TEST-EXEMPT: test_regression_a_parked_socket_is_offered_late_contracts_last
+    pub(crate) fn is_socket_down(
+        &self,
+        tx: &mpsc::Sender<LiveSubscriptionCommand>,
+        loss_word: u64,
+    ) -> bool {
+        self.lock()
+            .sockets
+            .iter()
+            .find(|s| s.tx.same_channel(tx))
+            .and_then(|s| s.global_index)
+            .is_some_and(|index| u32::from(index) < u32::BITS && loss_word & (1u64 << index) != 0)
+    }
+
     pub(crate) fn record_subscribed_at(
         &self,
         tx: &mpsc::Sender<LiveSubscriptionCommand>,
@@ -527,6 +563,7 @@ impl SubscribeReconcile {
                     // it on the drain.
                     candidates: Vec::with_capacity(RECONCILE_MAX_PER_SOCKET_PER_ROUND),
                     silent_reported: false,
+                    global_index: None,
                 });
                 inner.epoch = inner.epoch.wrapping_add(1);
                 inner.sockets.len() - 1
@@ -836,9 +873,9 @@ impl SubscribeReconcile {
         summary
     }
 
-    /// Drops the pending chunked sweep (shutdown, or a timer overrun that
-    /// rescans at a fresh instant). It plans nothing and counts no interrupt,
-    /// but instruments its chunks already marked as having used their last
+    /// Drops the pending chunked sweep (shutdown, or a pass an earlier drain
+    /// left pending; a timer overrun keeps it). It plans nothing and counts no
+    /// interrupt, but instruments its chunks already marked as having used their last
     /// round are reported now (counter and named warn), as the one-go sweep's
     /// drop did, because their entries are marked reported and no later sweep
     /// would name them. Its partial candidate lists are cleared by the next

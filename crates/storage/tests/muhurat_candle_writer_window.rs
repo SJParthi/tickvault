@@ -12,10 +12,11 @@
 //! Its own binary because the calendar `OnceLock` is process-wide.
 //!
 //! The 18:30 bars are a synthetic evening session on 2026-11-08 (the shipped
-//! 2026 session is 14:05 to 15:40, inside the regular window). Today the
-//! fold opens no bucket outside 09:15 to 15:40, so this gate is defence in
-//! depth (see the honest-status note at the gate); the test pins the gate's
-//! own answer, not that such a bar is folded.
+//! 2026 session is 14:05 to 15:40, inside the regular window). On an ordinary
+//! day the fold opens no bucket outside the regular session, so this gate is
+//! defence in depth (see the honest-status note at the gate); on a Muhurat
+//! evening it does, and the bars that hold the session open must be kept.
+//! The test pins the gate's own answer, not that such a bar is folded.
 
 use std::sync::Arc;
 
@@ -122,6 +123,42 @@ fn test_regression_candle_writer_keeps_a_muhurat_evening_bar_on_a_later_day() {
         1,
         "an ordinary-date evening bar is still refused"
     );
+
+    // 2026-12-24: the 09:15 grid puts 18:00 inside these buckets, whose own
+    // starts are in no window. They are the evening's first bars.
+    let bar_at = |d: u32, table_name: &'static str, mins_before_bar: i64, id: i64| ShadowSealRow {
+        table_name,
+        timestamp_ist_nanos: evening_bar(d, id).timestamp_ist_nanos
+            - mins_before_bar * 60 * 1_000_000_000,
+        ..evening_bar(d, id)
+    };
+    for (kept, (table, mins)) in [
+        ("candles_10m", 35),
+        ("candles_30m", 45),
+        ("candles_60m", 75),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        writer
+            .append_row(&bar_at(15, table, mins, 4242))
+            .expect("append");
+        assert_eq!(writer.buffer_row_count(), kept + 2, "{table} holds 18:00");
+        writer
+            .append_row(&bar_at(9, table, mins, 4343))
+            .expect("append");
+        assert_eq!(
+            writer.buffer_row_count(),
+            kept + 2,
+            "{table} on an ordinary date is refused"
+        );
+    }
+    // 17:50 to 18:00 holds no session second.
+    writer
+        .append_row(&bar_at(15, "candles_10m", 40, 4343))
+        .expect("append");
+    assert_eq!(writer.buffer_row_count(), 4);
+
     let text = std::str::from_utf8(writer.buffer_bytes()).expect("utf8");
     assert!(text.contains("security_id=4242i"), "{text}");
     assert!(!text.contains("security_id=4243i"), "{text}");
