@@ -133,7 +133,9 @@ pub(crate) mod day_rebuild;
 use frame_tally::FrameTally;
 use std::time::Instant;
 use topup_slots::{
-    late_contract_slots, widen_slots, write_back_late_contract_rooms, write_back_widen_rooms,
+    PendingTopUp, SettleWait, late_chase_until, late_contract_slots,
+    open_sockets_for_late_contracts, reconcile_pending_topups, return_rooms, widen_slots,
+    write_back_late_contract_rooms, write_back_widen_rooms,
 };
 
 use secrecy::ExposeSecret;
@@ -12456,135 +12458,6 @@ pub(crate) fn ist_second_of_day_now() -> u32 {
 /// and a set keyed on it would treat an index and an option that happen to
 /// share a number as the same instrument, silently withholding one of them
 /// from a top-up forever.
-/// A top-up the connection task has been handed but not yet answered.
-///
-/// One per `Extend` command sent. `offered` is what this side marked as sent
-/// when the command was queued; the ack says how much of that the socket
-/// really took, and [`reconcile_pending_topups`] corrects `sent` by the
-/// difference. Bounded by the number of live slots per attempt (≤ 5), read
-/// once per attempt, never per tick.
-struct PendingTopUp {
-    ack: tokio::sync::oneshot::Receiver<ExtendOutcome>,
-    offered: Vec<SubscribeInstrument>,
-    reconciliation: Option<(
-        Arc<crate::subscribe_reconcile::SubscribeReconcile>,
-        tokio::sync::mpsc::Sender<LiveSubscriptionCommand>,
-    )>,
-}
-
-impl PendingTopUp {
-    fn queued(
-        ack: tokio::sync::oneshot::Receiver<ExtendOutcome>,
-        offered: Vec<SubscribeInstrument>,
-        reconcile: Option<&Arc<crate::subscribe_reconcile::SubscribeReconcile>>,
-        tx: &tokio::sync::mpsc::Sender<LiveSubscriptionCommand>,
-    ) -> Self {
-        let reconciliation = reconcile.map(|book| {
-            book.record_subscribed(tx, &offered);
-            (Arc::clone(book), tx.clone())
-        });
-        Self {
-            ack,
-            offered,
-            reconciliation,
-        }
-    }
-
-    fn forget(&self, instruments: &[SubscribeInstrument]) {
-        if let Some((book, tx)) = &self.reconciliation {
-            book.forget_on(tx, instruments);
-        }
-    }
-}
-
-/// Fold every answered top-up acknowledgement back into `sent`.
-///
-/// Non-blocking (`try_recv`), so it can run at the top of each attach attempt
-/// without ever waiting on a connection task that is mid-frame. Returns the
-/// number of instruments UN-marked, i.e. freed for the next top-up to offer.
-///
-/// | ack | meaning | action on `sent` |
-/// |---|---|---|
-/// | `Held` | in the guard; wire or replay delivers it | none |
-/// | `Refused` | whole chunk rejected at the cap | un-mark all offered |
-/// | `Truncated { not_held }` | budget expired part-way | un-mark exactly `not_held` |
-/// | not yet answered | task still sending | keep pending |
-/// | sender dropped | the connection task ended | un-mark all offered |
-///
-/// The last row is the one worth a sentence: a task that died mid-command
-/// never sent anything from this chunk, and whichever socket redials replays
-/// its OWN guard — which never contained these — so freeing them is the
-/// only answer that does not lose contracts. Re-offering can never
-/// double-subscribe, because `SubscribeGuard::try_extend` dedups against
-/// what the socket already holds.
-fn reconcile_pending_topups(
-    pending: &mut Vec<PendingTopUp>,
-    sent: &mut std::collections::HashSet<(u64, u8)>,
-    attempts: u32,
-) -> usize {
-    let mut freed = 0usize;
-    pending.retain_mut(|p| match p.ack.try_recv() {
-        Ok(ExtendOutcome::Held) => false,
-        Ok(ExtendOutcome::Refused) => {
-            p.forget(&p.offered);
-            for instrument in &p.offered {
-                if sent.remove(&contract_identity(instrument)) {
-                    freed = freed.saturating_add(1);
-                }
-            }
-            warn!(
-                code = ErrorCode::WsGapSubscriptionBatching.code_str(),
-                attempts,
-                offered = p.offered.len(),
-                source = "topup_ack_refused",
-                "a live connection REFUSED a late top-up it had queued — those contracts \
-                 are un-marked and will be offered to a connection with room on the next \
-                 attempt"
-            );
-            false
-        }
-        Ok(ExtendOutcome::Truncated { not_held }) => {
-            p.forget(&not_held);
-            for instrument in &not_held {
-                if sent.remove(&contract_identity(instrument)) {
-                    freed = freed.saturating_add(1);
-                }
-            }
-            warn!(
-                code = ErrorCode::WsGapSubscriptionBatching.code_str(),
-                attempts,
-                offered = p.offered.len(),
-                not_held = not_held.len(),
-                source = "topup_ack_truncated",
-                "a live connection ran out of wire budget part-way through a late top-up — \
-                 the tail it never sent is un-marked and will be re-offered on the next \
-                 attempt (the guard dedups anything it already holds, so this cannot \
-                 double-subscribe)"
-            );
-            false
-        }
-        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => true,
-        Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-            p.forget(&p.offered);
-            for instrument in &p.offered {
-                if sent.remove(&contract_identity(instrument)) {
-                    freed = freed.saturating_add(1);
-                }
-            }
-            warn!(
-                code = ErrorCode::WsGapSubscriptionBatching.code_str(),
-                attempts,
-                offered = p.offered.len(),
-                source = "topup_ack_lost",
-                "a live connection task ended before answering a late top-up — nothing \
-                 from that chunk reached the wire, so it is un-marked for the next attempt"
-            );
-            false
-        }
-    });
-    freed
-}
-
 fn contract_identity(
     instrument: &tickvault_core::websocket::pool_supervisor::SubscribeInstrument,
 ) -> (u64, u8) {
@@ -12639,6 +12512,9 @@ fn top_up_late_contracts_acked(
     pending: &mut Vec<PendingTopUp>,
     attempts: u32,
     budget: usize,
+    // Slots on connections not opened yet; the caller dials those next, so
+    // only what is left beyond them is a refusal.
+    unopened_room: usize,
     reconcile: Option<&Arc<crate::subscribe_reconcile::SubscribeReconcile>>,
 ) -> usize {
     let candidate: Vec<_> = selection
@@ -12683,7 +12559,10 @@ fn top_up_late_contracts_acked(
         return 0;
     }
     let placed = send_extend_chunks(&delta, sent, slots, pending, attempts, reconcile);
-    let unplaced = delta.len().saturating_sub(placed);
+    let unplaced = delta
+        .len()
+        .saturating_sub(placed)
+        .saturating_sub(unopened_room);
     if unplaced > 0 {
         // TWO causes, one message until 2026-08-22 — and they send triage in
         // opposite directions. An EMPTY `slots` means no connection ever
@@ -13136,7 +13015,9 @@ fn widen_running_session(
     date_ist: &str,
     attempts: u32,
 ) -> bool {
-    let freed = reconcile_pending_topups(&mut widen.acks, &mut widen.on_wire, attempts);
+    let mut rooms = Vec::new();
+    let freed = reconcile_pending_topups(&mut widen.acks, &mut widen.on_wire, &mut rooms, attempts);
+    return_rooms(rooms, ctx.spot_topup, ctx.spot_topup_used, ctx.live_topups);
     if freed > 0 {
         info!(
             attempts,
@@ -13584,6 +13465,11 @@ async fn attach_depth_when_available(
     // `return` that used to guarantee it.
     let mut readiness_published = false;
     let mut late_topped_up = 0usize;
+    // Selected contracts that belong on the wire and are not there yet: an
+    // overflow the spot socket would not queue, a truncated top-up, or late
+    // contracts with no slot. Offered again every attempt.
+    let mut late_owed = 0usize;
+    let mut late_settle = SettleWait::default();
     // Audit D3b: set once the depth and contract halves are finished (the
     // rebalance was handed its channels) or given up, while today's spot list
     // is still missing. From then on each attempt runs only the widen.
@@ -14058,7 +13944,15 @@ async fn attach_depth_when_available(
         // Fold last attempt's top-up answers into `sent_contracts` BEFORE
         // anything on this attempt reads it, so a truncated or refused chunk
         // is offered again rather than filtered out for the session.
-        let freed = reconcile_pending_topups(&mut pending_topups, &mut sent_contracts, attempts);
+        let mut rooms = Vec::new();
+        let freed = reconcile_pending_topups(
+            &mut pending_topups,
+            &mut sent_contracts,
+            &mut rooms,
+            attempts,
+        );
+        return_rooms(rooms, &mut spot_topup, spot_topup_used, &mut live_topups);
+        late_owed = late_owed.saturating_add(freed);
         if freed > 0 {
             info!(
                 attempts,
@@ -14312,6 +14206,7 @@ async fn attach_depth_when_available(
                             pool_dialed.insert(contract_identity(instrument));
                         }
                         dial_without_spot = Some(contracts.underlyings_without_spot);
+                        late_owed = widen_delta(&contracts.instruments, &sent_contracts).len();
                         // Make them VISIBLE to the silence detector, at the
                         // moment they reach the wire and not before. Seeding a
                         // set that failed to dial would report silence for
@@ -14698,7 +14593,10 @@ async fn attach_depth_when_available(
             let newly_priced = dial_without_spot
                 .unwrap_or(0)
                 .saturating_sub(contracts.underlyings_without_spot);
-            if newly_priced > 0 {
+            if newly_priced > 0 || late_owed > 0 {
+                let budget = newly_priced
+                    .saturating_mul(MAX_CONTRACTS_PER_LATE_UNDERLYING)
+                    .saturating_add(late_owed);
                 // The contract sockets first, then the free slots of the spot
                 // socket. Until 2026-12-24 the spot socket was offered only
                 // when the FIRST dial had already overflowed 20,000, so on a
@@ -14713,7 +14611,8 @@ async fn attach_depth_when_available(
                     &mut slots,
                     &mut pending_topups,
                     attempts,
-                    newly_priced.saturating_mul(MAX_CONTRACTS_PER_LATE_UNDERLYING),
+                    budget,
+                    widen_pool_room(main_feed_connections_used),
                     Some(&subscribe_reconcile),
                 ));
                 write_back_late_contract_rooms(
@@ -14722,6 +14621,38 @@ async fn attach_depth_when_available(
                     &mut spot_topup,
                     &mut live_topups,
                 );
+                let rest = widen_delta(&contracts.instruments, &sent_contracts);
+                // A rest over the budget was refused above as price drift.
+                late_owed = if rest.len() > budget {
+                    0
+                } else {
+                    let opened = open_sockets_for_late_contracts(
+                        &rest,
+                        WidenCtx {
+                            pool: &mut pool,
+                            frame_weak: &frame_weak,
+                            client_id: &client_id,
+                            spill: &spill,
+                            main_feed_budget: &main_feed_budget,
+                            depth_budget: &depth_budget,
+                            depth200_budget: &depth200_budget,
+                            ws_audit_tx: &ws_audit_tx,
+                            seed_tx: &seed_tx,
+                            spot_topup: &mut spot_topup,
+                            spot_topup_used,
+                            live_topups: &mut live_topups,
+                            main_feed_connections_used: &mut main_feed_connections_used,
+                            contract_capacity: &mut contract_capacity,
+                            instance_lock_held: &instance_lock_held,
+                            subscribe_reconcile: Some(&subscribe_reconcile),
+                        },
+                        &mut sent_contracts,
+                        &mut pool_dialed,
+                        attempts,
+                    );
+                    late_topped_up = late_topped_up.saturating_add(opened);
+                    rest.len().saturating_sub(opened)
+                };
             }
         }
         if contracts_done {
@@ -14792,14 +14723,27 @@ async fn attach_depth_when_available(
         // iteration it always did, having done nothing extra. The loop lingers
         // only to chase instruments it can name.
         if contracts_done && depth_done {
+            // The spot socket's own room, plus every live and unopened slot.
+            let free_slots = live_topups.iter().any(|(_, room)| *room > 0)
+                || spot_topup
+                    .as_ref()
+                    .is_some_and(|(_, spare)| !spot_topup_used && *spare > 0)
+                || widen_pool_room(main_feed_connections_used) > 0;
+            // Until the sockets answer, "sent" is only "queued": finishing here
+            // left a truncated tail off the wire for the day and let the backup
+            // copies take its slots.
+            let unsettled = !pending_topups.is_empty() || (late_owed > 0 && free_slots);
+            let settling = late_settle.keep_waiting(unsettled, Instant::now());
             let chasing = contracts.underlyings_without_spot > 0
-                && ist_second_of_day_now() < CONTRACT_TOPUP_CUTOFF_IST_SECS;
-            if !chasing {
+                && ist_second_of_day_now() < late_chase_until(attach_started_ist);
+            if !chasing && !settling {
                 info!(
                     attempts,
                     late_topped_up,
                     underlyings_without_spot = contracts.underlyings_without_spot,
                     subscribed_contracts = sent_contracts.len(),
+                    late_owed,
+                    unanswered = pending_topups.len(),
                     "late-attach finished: both halves on the wire and the late top-up window \
                      is closed"
                 );
@@ -20912,7 +20856,16 @@ mod tests {
         budget: usize,
     ) -> usize {
         let mut pending = Vec::new();
-        top_up_late_contracts_acked(selection, sent, slots, &mut pending, attempts, budget, None)
+        top_up_late_contracts_acked(
+            selection,
+            sent,
+            slots,
+            &mut pending,
+            attempts,
+            budget,
+            0,
+            None,
+        )
     }
 
     fn topup_slot(
@@ -21166,6 +21119,7 @@ mod tests {
             &mut pending,
             1,
             10_000,
+            0,
             None,
         );
         assert_eq!(placed, 3);
@@ -21173,7 +21127,10 @@ mod tests {
         assert_eq!(pending.len(), 1);
 
         // Unanswered: nothing moves, the entry stays pending.
-        assert_eq!(reconcile_pending_topups(&mut pending, &mut sent, 2), 0);
+        assert_eq!(
+            reconcile_pending_topups(&mut pending, &mut sent, &mut Vec::new(), 2),
+            0
+        );
         assert_eq!(pending.len(), 1);
         assert_eq!(sent.len(), 3);
 
@@ -21187,7 +21144,10 @@ mod tests {
         })
         .expect("receiver alive");
 
-        assert_eq!(reconcile_pending_topups(&mut pending, &mut sent, 3), 2);
+        assert_eq!(
+            reconcile_pending_topups(&mut pending, &mut sent, &mut Vec::new(), 3),
+            2
+        );
         assert!(pending.is_empty());
         assert!(sent.contains(&contract_identity(&inst(1, ExchangeSegment::NseFno))));
         assert!(!sent.contains(&contract_identity(&inst(2, ExchangeSegment::NseFno))));
@@ -21201,6 +21161,7 @@ mod tests {
             &mut pending,
             4,
             10_000,
+            0,
             None,
         );
         assert_eq!(
@@ -21232,11 +21193,15 @@ mod tests {
             &mut pending,
             1,
             10_000,
+            0,
             None,
         );
         let (_, ack) = extended_with_ack(rx.try_recv().expect("queued"));
         ack.send(ExtendOutcome::Held).expect("alive");
-        assert_eq!(reconcile_pending_topups(&mut pending, &mut sent, 2), 0);
+        assert_eq!(
+            reconcile_pending_topups(&mut pending, &mut sent, &mut Vec::new(), 2),
+            0
+        );
         assert_eq!(sent.len(), 2, "Held: nothing is freed");
         assert!(pending.is_empty());
 
@@ -21251,11 +21216,15 @@ mod tests {
             &mut pending,
             3,
             10_000,
+            0,
             None,
         );
         let (_, ack) = extended_with_ack(rx2.try_recv().expect("queued"));
         ack.send(ExtendOutcome::Refused).expect("alive");
-        assert_eq!(reconcile_pending_topups(&mut pending, &mut sent, 4), 1);
+        assert_eq!(
+            reconcile_pending_topups(&mut pending, &mut sent, &mut Vec::new(), 4),
+            1
+        );
         assert!(!sent.contains(&contract_identity(&inst(9, ExchangeSegment::NseFno))));
         assert_eq!(sent.len(), 2, "the earlier Held chunk is untouched");
     }
@@ -21281,13 +21250,17 @@ mod tests {
             &mut pending,
             1,
             10_000,
+            0,
             None,
         );
         assert_eq!(sent.len(), 2);
         // The "task" ends without answering: the command (and its ack
         // sender) is dropped with the receiver.
         drop(rx);
-        assert_eq!(reconcile_pending_topups(&mut pending, &mut sent, 2), 2);
+        assert_eq!(
+            reconcile_pending_topups(&mut pending, &mut sent, &mut Vec::new(), 2),
+            2
+        );
         assert!(sent.is_empty());
         assert!(pending.is_empty());
     }
@@ -21589,12 +21562,12 @@ mod tests {
             "the budget must be the FALL in underlyings_without_spot since the dial"
         );
         assert!(
-            src.contains("if newly_priced > 0 {"),
-            "no underlying priced since the dial means nothing legitimate to add — the \
-             top-up must not even look, because any delta present is pure drift"
+            src.contains("if newly_priced > 0 || late_owed > 0 {"),
+            "with no underlying newly priced and nothing owed from an earlier attempt \
+             there is nothing legitimate to add — any delta present is pure drift"
         );
         assert!(
-            src.contains("newly_priced.saturating_mul(MAX_CONTRACTS_PER_LATE_UNDERLYING)"),
+            src.contains(".saturating_mul(MAX_CONTRACTS_PER_LATE_UNDERLYING)"),
             "the budget is per-underlying, so it must scale with how many priced"
         );
     }

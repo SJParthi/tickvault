@@ -111,7 +111,10 @@ mod tests {
     fn a_held_topup_remains_expected_after_its_ack() {
         let (book, _rounds) = SubscribeReconcile::new(false);
         let (mut pending, mut sent, mut receiver) = queue_two(&book);
-        assert_eq!(reconcile_pending_topups(&mut pending, &mut sent, 2), 0);
+        assert_eq!(
+            reconcile_pending_topups(&mut pending, &mut sent, &mut Vec::new(), 2),
+            0
+        );
         assert_eq!(
             pending.len(),
             1,
@@ -120,7 +123,10 @@ mod tests {
         take_ack(&mut receiver)
             .send(ExtendOutcome::Held)
             .expect("receiver held");
-        assert_eq!(reconcile_pending_topups(&mut pending, &mut sent, 3), 0);
+        assert_eq!(
+            reconcile_pending_topups(&mut pending, &mut sent, &mut Vec::new(), 3),
+            0
+        );
         assert!(pending.is_empty());
         assert_eq!(book.expected_len(), 2);
         assert_eq!(sent.len(), 2);
@@ -133,7 +139,10 @@ mod tests {
         take_ack(&mut receiver)
             .send(ExtendOutcome::Refused)
             .expect("receiver held");
-        assert_eq!(reconcile_pending_topups(&mut pending, &mut sent, 2), 2);
+        assert_eq!(
+            reconcile_pending_topups(&mut pending, &mut sent, &mut Vec::new(), 2),
+            2
+        );
         assert!(pending.is_empty());
         assert!(sent.is_empty());
         assert_eq!(book.expected_len(), 0);
@@ -148,7 +157,10 @@ mod tests {
                 not_held: vec![instrument(2)],
             })
             .expect("receiver held");
-        assert_eq!(reconcile_pending_topups(&mut pending, &mut sent, 2), 1);
+        assert_eq!(
+            reconcile_pending_topups(&mut pending, &mut sent, &mut Vec::new(), 2),
+            1
+        );
         assert!(pending.is_empty());
         assert_eq!(sent, HashSet::from([contract_identity(&instrument(1))]));
         assert_eq!(book.expected_len(), 1);
@@ -159,7 +171,10 @@ mod tests {
         let (book, _rounds) = SubscribeReconcile::new(false);
         let (mut pending, mut sent, mut receiver) = queue_two(&book);
         drop(take_ack(&mut receiver));
-        assert_eq!(reconcile_pending_topups(&mut pending, &mut sent, 2), 2);
+        assert_eq!(
+            reconcile_pending_topups(&mut pending, &mut sent, &mut Vec::new(), 2),
+            2
+        );
         assert!(pending.is_empty());
         assert!(sent.is_empty());
         assert_eq!(book.expected_len(), 0);

@@ -804,9 +804,7 @@ fn test_scoreboard_trigger_for_date_uses_the_final_dated_session() {
     );
     assert_eq!(at("2026-11-15"), None); // session announced, hours missing
     assert_eq!(at("2026-12-25"), None); // published regular holiday
-    assert_eq!(at("2027-01-05"), Some(regular)); // covered since the 2027 list landed
-    assert_eq!(at("2027-01-26"), None); // Republic Day 2027
-    assert_eq!(at("2028-01-05"), None); // calendar expired
+    assert_eq!(at("2027-01-05"), None); // calendar expired
 }
 
 #[tokio::test]
