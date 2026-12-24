@@ -52,6 +52,7 @@
 //! I-P1-11 composite key.
 
 mod symbol_map_fallback;
+pub(crate) use symbol_map_fallback::attached_stock_symbols;
 
 use std::collections::{HashMap, HashSet};
 
@@ -262,6 +263,17 @@ fn read_contract_artifact_on_this_thread(
         return Ok(hit);
     }
 
+    // One parse at a time: at a start several daily jobs ask for today's file
+    // in the same second, and each would parse and hold its own copy of it.
+    // The ones that waited find it in the cache.
+    let _parsing = CONTRACT_ARTIFACT_PARSE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let stamp = artifact_stamp(&path);
+    if let Some(hit) = cached_artifact(date_ist, stamp) {
+        return Ok(hit);
+    }
+
     let body = std::fs::read_to_string(&path)?;
     let rows: Vec<ContractRow> = serde_json::from_str(&body)?;
     // Store FIRST, then hand back the very `Arc` the cache holds, so a miss
@@ -314,6 +326,10 @@ fn artifact_stamp(path: &std::path::Path) -> Option<(u64, i128)> {
 /// rewrite land on the next attempt.
 static CONTRACT_ARTIFACT_CACHE: std::sync::Mutex<Option<CachedArtifact>> =
     std::sync::Mutex::new(None);
+
+/// Held while the artifact is parsed, never while the cache is read, so a
+/// cached read does not wait for a parse.
+static CONTRACT_ARTIFACT_PARSE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// `(trading date, stat stamp, parsed rows)` — the one cached artifact.
 ///
@@ -2489,6 +2505,11 @@ pub async fn load_contract_universe(
                 .cloned()
                 .collect()
         });
+        crate::contract_clock_book::publish_for_attach(
+            &named_rows,
+            &selection.instruments,
+            today_ymd,
+        );
         let (legs, artifact_refusals) =
             crate::contract_underlying_map::legs_from_artifact(&named_rows, &symbols);
         // Counted by REASON, not just totalled. The count alone is what the
@@ -2897,6 +2918,40 @@ mod tests {
             u: "RELIANCE".into(),
             z: 0,
         }
+    }
+
+    /// Several jobs asking for a file nobody has read yet share one parse and
+    /// one copy of the rows.
+    #[test]
+    fn test_read_contract_artifact_asked_together_parses_the_file_once() {
+        const READERS: usize = 6;
+        let _g = CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // An impossible trading day, like the disk round-trip test's.
+        let date = "1970-01-05";
+        let rows: Vec<super::ContractRow> = (1..=40_000).map(crow).collect();
+        // Another test may replace the one cached file midway: up to 3 tries,
+        // each on a file of its own size, so an earlier try is never a hit.
+        let shared = (0..3).any(|attempt| {
+            super::write_contract_artifact(date, &rows[attempt..]).expect("writes");
+            let start = std::sync::Barrier::new(READERS);
+            let read = || {
+                start.wait();
+                super::read_contract_artifact(date).expect("reads")
+            };
+            let got: Vec<_> = std::thread::scope(|scope| {
+                let readers: Vec<_> = (0..READERS).map(|_| scope.spawn(read)).collect();
+                readers
+                    .into_iter()
+                    .map(|r| r.join().expect("reader"))
+                    .collect()
+            });
+            assert!(got.iter().all(|r| r.len() == rows.len() - attempt));
+            got.iter().all(|r| std::sync::Arc::ptr_eq(r, &got[0]))
+        });
+        std::fs::remove_file(super::contract_artifact_path(date)).expect("cleanup");
+        assert!(shared, "the readers hold more than one copy of the file");
     }
 
     /// The hit: same date, same stamp, rows come back without touching disk.

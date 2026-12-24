@@ -60,6 +60,14 @@ pub const QDB_CONSOLE_BUILD: &str = "b4-qdb-console-2026-07-06-r3";
 /// deviation; never looser than the oracle.
 pub const TIMEOUT_SECS: u64 = 12;
 
+/// Bound on opening the connection to the box (2026-12-24). The box answers
+/// a connection attempt inside the VPC in about a millisecond, and a STOPPED
+/// box never answers one, so waiting the full [`TIMEOUT_SECS`] only delayed
+/// the offline message: on 2026-12-22 and 2026-12-24 all 24 probes of the
+/// Terraform deploy gate that ran with the box off took 12 s here. 3 s still
+/// allows for one lost first packet (the kernel repeats it after 1 s).
+pub const CONNECT_TIMEOUT_SECS: u64 = 3;
+
 /// Keep base64+JSON under Lambda's 6 MiB invoke envelope.
 pub const MAX_BODY_BYTES: usize = 4_100_000;
 
@@ -712,11 +720,11 @@ pub fn handle_core(event: &Value, qdb_base: &str, upstream: &mut dyn Upstream) -
 
     let mut resp = match upstream.fetch(&relay_req) {
         Ok(r) => r,
-        // Diagnostic honesty (B4 r2): a connect/read timeout means the box
-        // was REACHABLE but slow — NOT a refused connection. Distinct code
-        // so the front returns 504, reserving the offline-503 for a genuine
-        // refusal (URLError-wrapping-timeout maps here too — see the live
-        // classifier).
+        // Diagnostic honesty (B4 r2): a timeout AFTER the connection opened
+        // means the box was REACHABLE but slow. Distinct code so the front
+        // returns 504. A box that never took the connection (refused, or a
+        // connect timeout: a stopped box) is the offline 503 — see the live
+        // classifier (2026-12-24; a connect timeout read as "slow" before).
         Err(FetchError::Timeout) => return err_json("upstream_timeout"),
         Err(FetchError::Unreachable) => return err_json("box_unreachable"),
     };
@@ -776,7 +784,7 @@ pub struct ReqwestUpstream {
 impl ReqwestUpstream {
     pub fn new() -> Result<Self, reqwest::Error> {
         Self::with_timeouts(
-            std::time::Duration::from_secs(TIMEOUT_SECS),
+            std::time::Duration::from_secs(CONNECT_TIMEOUT_SECS),
             std::time::Duration::from_secs(TIMEOUT_SECS),
         )
     }
@@ -802,9 +810,14 @@ impl ReqwestUpstream {
     }
 }
 
-/// A reqwest transport error is a timeout when any layer of its source
-/// chain says so (the legacy `URLError(reason=socket.timeout)` unwrap).
+/// A connection that never opened is an unreachable box, whether it was
+/// refused or timed out. After that, a reqwest transport error is a timeout
+/// when any layer of its source chain says so (the legacy
+/// `URLError(reason=socket.timeout)` unwrap).
 fn classify_transport_error(e: &reqwest::Error) -> FetchError {
+    if e.is_connect() {
+        return FetchError::Unreachable;
+    }
     if e.is_timeout() {
         return FetchError::Timeout;
     }
@@ -1517,8 +1530,8 @@ mod tests {
 
     #[test]
     fn socket_timeout_maps_to_upstream_timeout() {
-        // B4 r2 diagnostic honesty: a read/connect timeout is a
-        // REACHABLE-but-slow box, NOT a refused connection — distinct code
+        // B4 r2 diagnostic honesty: a timeout on an OPEN connection is a
+        // REACHABLE-but-slow box, NOT an offline one — distinct code
         // so the front returns 504, never a false 503 "offline".
         let mut up = FakeUpstream::new(vec![FakeReply::Fetch(FetchError::Timeout)]);
         let r = handle_core(&json!({"method": "GET", "path": "/"}), FAKE_BASE, &mut up);
@@ -1563,6 +1576,52 @@ mod tests {
             Ok(_) => panic!("silent server produced a response"),
         }
         let _ = srv.join();
+    }
+
+    /// Regression (2026-12-24): a stopped box drops the connection attempt, so
+    /// the page waited 12 s and then read "slow to respond". It is offline.
+    /// A full accept queue drops the attempt the same way on loopback.
+    #[test]
+    fn test_regression_connect_timeout_is_an_offline_box_not_a_slow_one() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut held = Vec::new();
+        while let Ok(sock) =
+            std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(200))
+        {
+            held.push(sock);
+            assert!(held.len() < 1_000, "the accept queue never filled");
+        }
+        let mut up = ReqwestUpstream::with_timeouts(
+            std::time::Duration::from_millis(200),
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        let out = up.fetch(&RelayRequest {
+            method: "GET".to_string(),
+            url: format!("http://{addr}/"),
+            headers: vec![],
+            timeout_secs: TIMEOUT_SECS,
+        });
+        assert!(
+            matches!(out, Err(FetchError::Unreachable)),
+            "a connection that never opened must read as an unreachable box"
+        );
+        drop(held);
+    }
+
+    /// The offline answer comes from the short connect bound, never from the
+    /// read budget a slow query is allowed.
+    #[test]
+    fn test_live_client_bounds_the_connect_below_the_read_budget() {
+        const { assert!(CONNECT_TIMEOUT_SECS >= 2 && CONNECT_TIMEOUT_SECS * 2 <= TIMEOUT_SECS) };
+        let src = include_str!("qdb_console_proxy.rs");
+        let new_fn = src
+            .split_once("pub fn new() -> Result<Self, reqwest::Error> {")
+            .and_then(|(_, rest)| rest.split_once("pub fn with_timeouts("))
+            .map(|(body, _)| body)
+            .expect("the live constructor");
+        assert!(new_fn.contains("from_secs(CONNECT_TIMEOUT_SECS)"));
     }
 
     #[test]

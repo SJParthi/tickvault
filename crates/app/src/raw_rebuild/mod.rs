@@ -620,8 +620,7 @@ fn run(args: &CheckArgs) -> Result<i32> {
     let absolute =
         |p: &Path| std::path::absolute(p).with_context(|| format!("resolve {}", p.display()));
     let config = load_config(&absolute(&args.config)?)?;
-    let calendar =
-        tickvault_common::trading_calendar::TradingCalendar::from_config(&config.trading)?;
+    let calendar = tickvault_common::trading_calendar::TradingCalendar::from_app_config(&config)?;
     ensure_session_day(&calendar, args.day)?;
     // Resolved before the current folder changes, like every other path.
     let args = &CheckArgs {

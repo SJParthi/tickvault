@@ -143,7 +143,7 @@ use topup_slots::{
     PendingTopUp, PriceWait, SettleWait, attach_retry_secs, is_last_attempt, late_chase_until,
     late_refusal_cause, place_late_contracts, reconcile_pending_topups,
     record_contracts_not_subscribed, register_topup_metrics, report_missing_at_finish,
-    return_rooms, widen_slots, write_back_widen_rooms,
+    return_rooms, save_contract_names, widen_slots, write_back_widen_rooms,
 };
 
 use secrecy::ExposeSecret;
@@ -3825,6 +3825,9 @@ impl LiveIngest {
             return;
         }
         let widened = tickvault_common::price_precision::f32_to_f64_clean(close);
+        let day = self.spot_prices.trading_day();
+        // One load while `[price_bands] check_stock_move` is off.
+        crate::price_bands::share_stock_close(tick.security_id, segment, widened, day);
         if let Some(held) = self.prev_close.get(tick.security_id, segment) {
             // First write wins, so a later packet that DISAGREES is not
             // applied — but it is counted (identity sweep rows 20/21,
@@ -14678,6 +14681,7 @@ async fn attach_depth_when_available(
                 dialed_spots.entry(underlying.clone()).or_insert(*paise);
             }
             dialed_centres::save_if_grown(&today_date, &dialed_spots, &mut centres_saved);
+            crate::contract_coverage::note_attempt(&contracts.instruments, &sent_contracts);
         }
 
         // ---- the BOUND on chasing an outstanding depth socket --------------
@@ -14762,6 +14766,7 @@ async fn attach_depth_when_available(
                     &pending_topups,
                     late_owed,
                 );
+                save_contract_names(&contracts.instruments, &sent_contracts, &pending_topups);
                 info!(
                     attempts,
                     late_topped_up,
@@ -15366,6 +15371,7 @@ fn main_feed_commands(
     guard: &SubscribeGuard,
     out_topups: Option<&mut Vec<(tokio::sync::mpsc::Sender<LiveSubscriptionCommand>, usize)>>,
     reconcile: Option<&Arc<crate::subscribe_reconcile::SubscribeReconcile>>,
+    wire_slot: u8,
 ) -> Option<tokio::sync::mpsc::Receiver<LiveSubscriptionCommand>> {
     if endpoint != DhanEndpointType::MainFeed || (out_topups.is_none() && reconcile.is_none()) {
         return None;
@@ -15375,6 +15381,7 @@ fn main_feed_commands(
         let held: Vec<_> = guard.batches().flatten().copied().collect();
         book.record_subscribed(&tx, &held);
         book.note_socket_index(&tx, global_index);
+        book.note_wire_slot(&tx, wire_slot);
     }
     if let Some(sink) = out_topups {
         sink.push((tx, guard.spare_capacity()));
@@ -15555,6 +15562,7 @@ fn dial_planned_connections(plan: FeedStackPlan, ctx: DialContext<'_>) -> usize 
             &guard,
             out_topups.as_deref_mut(),
             subscribe_reconcile,
+            depth_global_index,
         );
         // Depth sockets get their OWN channel, and it stays open for the
         // session rather than being consumed once. A top-up is a single event
@@ -17734,6 +17742,7 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
         crate::subscribe_reconcile::SubscribeReconcile::new(
             params.subscribe_reconcile_auto_resubscribe,
         );
+    crate::contract_quality::live::watch_book(&subscribe_reconcile);
     tokio::spawn(crate::subscribe_reconcile::run_reconcile_executor(
         Arc::downgrade(&subscribe_reconcile),
         reconcile_rounds,
@@ -17799,6 +17808,7 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
     // counter reading normal -- which is exactly the failure this path exists
     // to end.
     let spot_prices_for_attach = std::sync::Arc::clone(ingest.spot_prices());
+    crate::price_bands::share_spot_prices(&spot_prices_for_attach);
 
     // The top-volume writer threads that were spawned here were removed on
     // 2026-10-22 (plan item 62, operator Quote 34).
@@ -19406,7 +19416,10 @@ fn muhurat_silence_check_due_now(secs_of_day: u64) -> bool {
         tickvault_common::constants::IST_UTC_OFFSET_SECONDS,
     ));
     if let Some((s, e)) = chrono::DateTime::from_timestamp(ist_s, 0).and_then(|dt| {
-        tickvault_common::market_hours::installed_muhurat_session_secs(dt.date_naive())
+        // On a drill day in two parts, the part in force: quiet through the
+        // break and for the first 15 minutes of the second part.
+        let secs = u32::try_from(secs_of_day).unwrap_or(u32::MAX);
+        tickvault_common::market_hours::installed_special_window_in_force(dt.date_naive(), secs)
     }) {
         return secs_of_day >= u64::from(s).saturating_add(900) && secs_of_day < u64::from(e);
     }

@@ -568,6 +568,9 @@ struct DecisionFiles {
     /// The newest day this process has a file for: the one closed at shutdown
     /// and read at the next start.
     newest_day: Option<i64>,
+    /// A day and the first part of its file not known to end inside a block,
+    /// so a disk that keeps refusing never has the parts before it read again.
+    first_whole_part: (i64, u32),
     hole: Option<Hole>,
     scratch: Vec<u8>,
     failures: u64,
@@ -588,6 +591,7 @@ impl DecisionFiles {
             commit: id,
             open: None,
             newest_day: None,
+            first_whole_part: (0, 0),
             hole: None,
             scratch: Vec::new(),
             failures: 0,
@@ -796,12 +800,15 @@ impl DecisionFiles {
     /// Opens this process's file for `day`, writing the header when new. A
     /// file that ends inside a block (a failed write) is not appended to:
     /// the next free name (`-1`, `-2`, ...) is taken instead.
-    fn open_day(&self, day: i64) -> std::io::Result<std::fs::File> {
+    fn open_day(&mut self, day: i64) -> std::io::Result<std::fs::File> {
         let name = day_text(day).ok_or_else(|| std::io::Error::other("no such day"))?;
         let dir = self.dir.join(name);
         std::fs::create_dir_all(&dir)?;
         let stamp = process_stamp_nanos();
-        for part in 0_u32..1_000 {
+        if self.first_whole_part.0 != day {
+            self.first_whole_part = (day, 0);
+        }
+        for part in self.first_whole_part.1..1_000 {
             let suffix = if part == 0 {
                 String::new()
             } else {
@@ -821,8 +828,8 @@ impl DecisionFiles {
                     header.extend_from_slice(&day.to_le_bytes());
                     header.extend_from_slice(&stamp.to_le_bytes());
                     header.extend_from_slice(&self.commit);
-                    file.write_all(&header)?;
-                    file.sync_all()?;
+                    let started = file.write_all(&header).and_then(|()| file.sync_all());
+                    keep_if_started(&path, started)?;
                     std::fs::File::open(&dir)?.sync_all()?;
                     return Ok(file);
                 }
@@ -830,6 +837,7 @@ impl DecisionFiles {
                     if decode(&std::fs::read(&path)?).is_ok_and(|d| !d.torn) {
                         return std::fs::OpenOptions::new().append(true).open(&path);
                     }
+                    self.first_whole_part = (day, part.saturating_add(1));
                     debug!(path = %path.display(), "copy decisions: file ends mid-block; next name");
                 }
                 Err(err) => return Err(err),
@@ -837,6 +845,18 @@ impl DecisionFiles {
         }
         Err(std::io::Error::other("no free copy-decisions file name"))
     }
+}
+
+/// Passes on whether a new file's header landed, removing the file when it
+/// did not. A full disk still makes empty files: each one kept its name, and
+/// after 1,000 tries (about 8 minutes) no name was free for the rest of the
+/// day, disk space or not.
+fn keep_if_started(path: &Path, started: std::io::Result<()>) -> std::io::Result<()> {
+    if started.is_err() {
+        // Best effort: one that stays only costs its name.
+        drop(std::fs::remove_file(path));
+    }
+    started
 }
 
 fn encode_block(out: &mut Vec<u8>, kind: u8, words: &[u64]) {

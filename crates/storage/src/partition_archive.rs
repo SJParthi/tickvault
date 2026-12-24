@@ -131,10 +131,18 @@ pub mod daily_export;
 mod drop_settle;
 // 2026-11-15: the ordered export in time slices, header written once.
 mod sliced_export;
+mod wal_gate;
+
+#[cfg(test)]
+use wal_gate::PRE_DROP_WAL_POLL;
+use wal_gate::PRE_DROP_WAL_WAIT;
 // Daily-universe Quote 63 (2026-11-20): held days out of every pass.
 mod held_day_filter;
 // Daily-universe Quote 63: the 20 Nov repair's verified quarantine copy and drop.
 pub mod quarantine_copy;
+// 2026-12-24: each day's order records off the box, and the restore drill.
+pub mod order_records;
+pub mod order_records_drill;
 
 use hour_path::{
     HOUR_PATH_TABLES, TICK_SPILL_TABLES, hot_hour_floor, hour_window_for,
@@ -1131,6 +1139,15 @@ pub enum ArchiveOutcome {
     /// The DROP DDL failed AFTER a passed verify — the S3 copy exists;
     /// retried next run (same-length object is reused, never re-uploaded).
     DropFailed,
+    /// `order_records`: one order table's rows of a day are in S3 and named
+    /// by the day's seal. Nothing was dropped.
+    OrderRecordsSealed,
+    /// `order_records`: the paper book's safety file was copied off the box.
+    StateBackedUp,
+    /// `order_records_drill`: a saved file read back as recorded.
+    RestoreDrillPassed,
+    /// `order_records_drill`: a saved file could not be read back as recorded.
+    RestoreDrillFailed,
 }
 
 impl ArchiveOutcome {
@@ -1147,6 +1164,10 @@ impl ArchiveOutcome {
             Self::S3Conflict => "s3_conflict",
             Self::AuditFailed => "audit_failed",
             Self::DropFailed => "drop_failed",
+            Self::OrderRecordsSealed => "order_records_sealed",
+            Self::StateBackedUp => "state_backed_up",
+            Self::RestoreDrillPassed => "restore_drill_passed",
+            Self::RestoreDrillFailed => "restore_drill_failed",
         }
     }
 }
@@ -1871,6 +1892,9 @@ pub struct PartitionArchiver {
     export_busy_backoff: sliced_export::ExportBusyBackoff,
     /// A recent spent busy budget of this archiver (2026-11-17).
     busy_hold: sliced_export::ExportBusyHold,
+    /// How long the pre-drop gate waits out a lagging table. Production:
+    /// [`PRE_DROP_WAL_WAIT`]; tests start at zero (one probe, no wait).
+    pre_drop_wal_wait: Duration,
     cold: S3Cold,
     temp_dir: PathBuf,
     cfg: PartitionRetentionConfig,
@@ -2169,6 +2193,7 @@ impl PartitionArchiver {
             export_client,
             export_busy_backoff: sliced_export::ExportBusyBackoff::PRODUCTION,
             busy_hold: sliced_export::ExportBusyHold::default(),
+            pre_drop_wal_wait: PRE_DROP_WAL_WAIT,
             cold,
             temp_dir: PathBuf::from(ARCHIVE_TEMP_DIR),
             cfg: cfg.clone(),
@@ -2228,6 +2253,7 @@ impl PartitionArchiver {
                 .context("test export client")?,
             export_busy_backoff: sliced_export::ExportBusyBackoff::PRODUCTION,
             busy_hold: sliced_export::ExportBusyHold::default(),
+            pre_drop_wal_wait: Duration::ZERO,
             cold: S3Cold::from_client(s3, bucket),
             temp_dir,
             cfg,
@@ -3855,122 +3881,6 @@ impl PartitionArchiver {
         crate::wal_suspension_watcher::fetch_wal_tables(&self.ddl_client, &self.exec_url).await
     }
 
-    /// Per-partition WAL-applied gate (2026-10-02). Probes `wal_tables()`
-    /// fresh and returns `true` ONLY when `table` is not suspended and its
-    /// `writerTxn == sequencerTxn`. Anything else — lagging, suspended,
-    /// absent from the probe, txn columns missing, or the probe itself
-    /// failing — returns `false` after counting
-    /// `tv_partition_archive_skipped_total{reason="wal_not_applied"}` and
-    /// logging once; the caller keeps the partition and skips the table for
-    /// the rest of the run.
-    ///
-    /// `stage` is `"pre_export"` or `"pre_drop"` (bounded metric label).
-    async fn wal_applied_gate(&self, table: &str, partition: &str, stage: &'static str) -> bool {
-        let rows = match self.fetch_wal_tables().await {
-            Ok(rows) => rows,
-            Err(err) => {
-                metrics::counter!(
-                    "tv_partition_archive_skipped_total",
-                    "reason" => "wal_not_applied",
-                    "cause" => "probe_failed",
-                    "stage" => stage
-                )
-                .increment(1);
-                error!(
-                    ?err,
-                    code = ErrorCode::StorageGap04S3ArchiveFailed.code_str(),
-                    table,
-                    partition,
-                    stage,
-                    "partition archive: wal_tables() could not be read, so the table's \
-                     WAL cannot be proven applied — partition KEPT and the table skipped \
-                     this run (fail-closed; the next run retries)"
-                );
-                return false;
-            }
-        };
-        // Wave-28 (DB-C2 + Reviewer 2): if `partition_archive_audit` turned
-        // WAL-suspended mid-run, refuse DROP PARTITION so Step 4's verified
-        // receipt cannot silently land in a suspended audit WAL.
-        if wal_apply_verdict(&rows, PARTITION_ARCHIVE_AUDIT_TABLE) == WalApplyVerdict::Suspended {
-            metrics::counter!(
-                "tv_partition_archive_skipped_total",
-                "reason" => "wal_not_applied",
-                "cause" => "audit_suspended",
-                "stage" => stage
-            )
-            .increment(1);
-            error!(
-                code = ErrorCode::StorageGap04S3ArchiveFailed.code_str(),
-                table,
-                audit_table = PARTITION_ARCHIVE_AUDIT_TABLE,
-                partition,
-                stage,
-                "partition archive: partition_archive_audit WAL is SUSPENDED mid-run — \
-                 partition KEPT so verified receipt cannot vanish in a suspended WAL"
-            );
-            return false;
-        }
-        let verdict = wal_apply_verdict(&rows, table);
-        if verdict == WalApplyVerdict::Applied {
-            return true;
-        }
-        metrics::counter!(
-            "tv_partition_archive_skipped_total",
-            "reason" => "wal_not_applied",
-            "cause" => verdict.as_str(),
-            "stage" => stage
-        )
-        .increment(1);
-        match verdict {
-            WalApplyVerdict::Lagging {
-                writer_txn,
-                sequencer_txn,
-            } => {
-                // Expected and self-clearing (a writer is busy, or the
-                // after-close passes are still applying) — warn, not error.
-                warn!(
-                    code = ErrorCode::StorageGap04S3ArchiveFailed.code_str(),
-                    table,
-                    partition,
-                    stage,
-                    writer_txn,
-                    sequencer_txn,
-                    "partition archive: table WAL is BEHIND (acknowledged rows not yet \
-                     applied would be invisible to the export and recount) — partition \
-                     KEPT and the table skipped this run; the next run retries"
-                );
-            }
-            WalApplyVerdict::Suspended => {
-                warn!(
-                    code = ErrorCode::StorageGap04S3ArchiveFailed.code_str(),
-                    table,
-                    partition,
-                    stage,
-                    "partition archive: table became WAL-SUSPENDED during the run — \
-                     partition KEPT and the table skipped (see WAL-SUSPEND-01)"
-                );
-            }
-            WalApplyVerdict::NotReported
-            | WalApplyVerdict::TxnUnreadable
-            | WalApplyVerdict::Applied => {
-                // A table missing from wal_tables(), or a row with no txn
-                // columns, will not clear on its own — it needs a person.
-                error!(
-                    code = ErrorCode::StorageGap04S3ArchiveFailed.code_str(),
-                    table,
-                    partition,
-                    stage,
-                    cause = verdict.as_str(),
-                    "partition archive: wal_tables() does not let the table's WAL be \
-                     proven applied — partition KEPT and the table skipped this run \
-                     (fail-closed)"
-                );
-            }
-        }
-        false
-    }
-
     /// Is there anything in either spill directory that a replay could still
     /// POST back with ORIGINAL timestamps?
     ///
@@ -4380,7 +4290,14 @@ impl PartitionArchiver {
             ArchiveOutcome::S3Conflict => "s3_conflict",
             ArchiveOutcome::AuditFailed => "audit",
             ArchiveOutcome::DropFailed => "drop",
-            ArchiveOutcome::Verified | ArchiveOutcome::Dropped => "unexpected",
+            // Not failures of an archive attempt (the last four belong to
+            // `order_records` and its drill, which never call this).
+            ArchiveOutcome::Verified
+            | ArchiveOutcome::Dropped
+            | ArchiveOutcome::OrderRecordsSealed
+            | ArchiveOutcome::StateBackedUp
+            | ArchiveOutcome::RestoreDrillPassed
+            | ArchiveOutcome::RestoreDrillFailed => "unexpected",
         };
         // SEC-LOW1 (review round 1): the detail may embed an HTTP error body
         // — sanitize/redact/truncate before it reaches logs or QuestDB.
@@ -6452,6 +6369,14 @@ mod tests {
         assert_eq!(ArchiveOutcome::S3Conflict.as_str(), "s3_conflict");
         assert_eq!(ArchiveOutcome::AuditFailed.as_str(), "audit_failed");
         assert_eq!(ArchiveOutcome::DropFailed.as_str(), "drop_failed");
+        for (outcome, label) in [
+            (ArchiveOutcome::OrderRecordsSealed, "order_records_sealed"),
+            (ArchiveOutcome::StateBackedUp, "state_backed_up"),
+            (ArchiveOutcome::RestoreDrillPassed, "restore_drill_passed"),
+            (ArchiveOutcome::RestoreDrillFailed, "restore_drill_failed"),
+        ] {
+            assert_eq!(outcome.as_str(), label);
+        }
     }
 
     // ---- F5: quote-aware CSV record counting --------------------------------
@@ -6748,6 +6673,8 @@ mod stub_integration_tests {
     mod unsigned_payload_stub_tests;
     // Quote 63: the 20 Nov quarantine copy and drop against the same stubs.
     mod quarantine_copy_stub_tests;
+    // 2026-12-24: the daily order-record copy and the restore drill.
+    mod order_records_stub_tests;
 
     /// One parsed stub request (method + decoded target + lowercased headers).
     #[derive(Clone, Debug)]
@@ -8720,6 +8647,123 @@ mod stub_integration_tests {
                 .any(|r| r.method == "DELETE"),
             "the archived object must not be deleted on a WAL-lag refusal"
         );
+    }
+
+    /// Regression (2026-12-24): one transaction of lag at the pre-drop probe
+    /// threw a finished export away (`candles_1s`, 145 s, 461 MB). The gate now
+    /// waits the lag out; the export runs once and the drop goes through.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_regression_stub_a_short_wal_lag_before_the_drop_is_waited_out() {
+        // Probe 0 = run start, 1 = pre-export; probes 2 and 3 = pre-drop,
+        // behind; probe 4 on = caught up.
+        let wal: WalStub = Arc::new(|probe| {
+            let lagging: &[&str] = if (2..4).contains(&probe) {
+                &["ticks"]
+            } else {
+                &[]
+            };
+            (200, wal_tables_body(&[], lagging))
+        });
+        let (qdb_url, qdb_log) = spawn_stub(qdb_responder_with(
+            vec!["2026-04-01T09"],
+            Arc::new(|_call| (3, Some(STUB_MAX_TS.to_string()))),
+            CSV,
+            wal,
+        ))
+        .await;
+        let (ilp_url, _ilp_log) = spawn_stub(ilp_responder(204)).await;
+        let objects = Arc::new(Mutex::new(HashMap::new()));
+        let (s3_url, _s3_log) = spawn_stub(s3_responder(Arc::clone(&objects))).await;
+
+        let mut archiver =
+            build_archiver(&qdb_url, &ilp_url, &s3_url, test_retention_cfg(200)).await;
+        archiver.pre_drop_wal_wait = PRE_DROP_WAL_WAIT;
+        let summary = archiver.run_archive_pass().await;
+
+        assert_eq!(summary.verified, 1);
+        assert_eq!(summary.dropped, 1, "the lag cleared inside the wait");
+        assert_eq!(summary.tables_wal_not_applied, 0);
+        let qdb_reqs = qdb_log.lock().expect("qdb log").clone();
+        let position = |needle: &str, from_end: bool| {
+            let mut hits = qdb_reqs
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.target.contains(needle))
+                .map(|(i, _)| i);
+            if from_end {
+                hits.next_back()
+            } else {
+                hits.next()
+            }
+        };
+        assert_eq!(
+            qdb_reqs
+                .iter()
+                .filter(|r| r.target.starts_with("/exp"))
+                .count(),
+            1,
+            "the export is not run again"
+        );
+        assert!(
+            position("DROP PARTITION", false) > position("wal_tables()", true),
+            "the drop comes after the probe that read the table caught up"
+        );
+    }
+
+    /// The wait is bounded and belongs to the pre-drop gate alone: a table
+    /// that stays behind is still refused, and one that is behind before the
+    /// export is refused on its first probe, with nothing exported.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_stub_wal_lag_that_outlasts_the_pre_drop_wait_still_withholds_the_drop() {
+        // `behind_from`: the first lagging probe (1 = pre-export, 2 = pre-drop).
+        for (behind_from, exports) in [(1_usize, 0_usize), (2, 1)] {
+            let wal: WalStub = Arc::new(move |probe| {
+                let lagging: &[&str] = if probe >= behind_from {
+                    &["ticks"]
+                } else {
+                    &[]
+                };
+                (200, wal_tables_body(&[], lagging))
+            });
+            let (qdb_url, qdb_log) = spawn_stub(qdb_responder_with(
+                vec!["2026-04-01T09"],
+                Arc::new(|_call| (3, Some(STUB_MAX_TS.to_string()))),
+                CSV,
+                wal,
+            ))
+            .await;
+            let (ilp_url, _ilp_log) = spawn_stub(ilp_responder(204)).await;
+            let objects = Arc::new(Mutex::new(HashMap::new()));
+            let (s3_url, _s3_log) = spawn_stub(s3_responder(objects)).await;
+
+            let mut archiver =
+                build_archiver(&qdb_url, &ilp_url, &s3_url, test_retention_cfg(200)).await;
+            archiver.pre_drop_wal_wait = PRE_DROP_WAL_POLL * 4;
+            let summary = archiver.run_archive_pass().await;
+
+            assert_eq!(summary.dropped, 0, "behind from probe {behind_from}");
+            assert_eq!(summary.tables_wal_not_applied, 1);
+            let qdb_reqs = qdb_log.lock().expect("qdb log").clone();
+            let seen = |needle: &str| {
+                qdb_reqs
+                    .iter()
+                    .filter(|r| r.target.contains(needle))
+                    .count()
+            };
+            assert_eq!(seen("DROP PARTITION"), 0);
+            assert_eq!(
+                qdb_reqs
+                    .iter()
+                    .filter(|r| r.target.starts_with("/exp"))
+                    .count(),
+                exports
+            );
+            if behind_from == 1 {
+                assert_eq!(seen("wal_tables()"), 2, "the pre-export gate never waits");
+            } else {
+                assert!(seen("wal_tables()") > 3, "the pre-drop gate looked again");
+            }
+        }
     }
 
     // Multi-thread runtime: the questdb-rs ILP flush is SYNC-blocking;

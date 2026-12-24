@@ -99,16 +99,22 @@ pub struct EventRow {
 }
 
 /// The day's query. `day` is a validated date, so the SQL holds no caller
-/// text. Pure. The `LIMIT` bounds the REPLY, not the server: `ORDER BY` runs
-/// before it, so QuestDB sorts the whole day's `live_order_events` first
-/// (O(day rows log day rows) on the server; LF-7 review finding 8). A
-/// `square_off` row (a position the daily reset cleared) belongs to no signal,
-/// so it is left out: read as an order it would look orphaned by a restart.
+/// text. Pure.
+///
+/// Three kinds of rows belong to no order and are left out (read as one they
+/// would look orphaned by a restart): `square_off` (a position the daily reset
+/// cleared), `settle` (the app's `expiry_settlement`) and `position` (what the
+/// paper book holds, `restart_holding`).
+///
+/// The `LIMIT` bounds the REPLY, not the server: `ORDER BY` runs before it, so
+/// QuestDB sorts the whole day's `live_order_events` first
+/// (O(day rows log day rows) on the server; LF-7 review finding 8).
 #[must_use]
 pub fn day_sql(day: NaiveDate) -> String {
     format!(
         "SELECT {} FROM live_order_events WHERE ts IN '{}' AND feed = 'dhan' \
-         AND event != 'square_off' ORDER BY signal_id, seq, ts LIMIT {}",
+         AND event != 'square_off' AND event != 'settle' AND event != 'position' \
+         ORDER BY signal_id, seq, ts LIMIT {}",
         EVENT_COLUMNS.join(", "),
         day.format("%Y-%m-%d"),
         REPORT_ROW_CAP + 1
@@ -407,7 +413,12 @@ mod tests {
         let sql = day_sql(day);
         assert!(sql.contains("FROM live_order_events WHERE ts IN '2026-11-12'"));
         assert!(sql.contains("feed = 'dhan'"));
-        assert!(sql.contains("event != 'square_off'"));
+        for left_out in ["square_off", "settle", "position"] {
+            assert!(
+                sql.contains(&format!("event != '{left_out}'")),
+                "{left_out}"
+            );
+        }
         assert!(sql.contains("ORDER BY signal_id, seq, ts LIMIT 50001"));
         for c in EVENT_COLUMNS {
             assert!(sql.contains(c), "{c}");

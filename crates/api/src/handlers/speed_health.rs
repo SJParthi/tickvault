@@ -49,7 +49,7 @@
 //!
 //! # Cost
 //!
-//! Cold path only. One refresh is at most eleven QuestDB queries (each bounded
+//! Cold path only. One refresh is at most ten QuestDB queries (each bounded
 //! by [`SPEED_HEALTH_QUERY_TIMEOUT_SECS`] and by a time window on the
 //! designated timestamp) and one read of the metrics page (bounded by
 //! [`METRICS_SCRAPE_TIMEOUT_SECS`] and [`METRICS_SCRAPE_MAX_BYTES`]), run
@@ -4218,10 +4218,10 @@ garbage line without a number x
         );
         assert!(text.contains("Connection gaps closed today"), "{text}");
         assert!(text.contains("2026-10-29: differences found"), "{text}");
-        // 9 queries + table_columns + the metrics page; the missing minute
+        // 8 queries + table_columns + the metrics page; the missing minute
         // table is never queried for rows.
         let after_first = served.load(Ordering::SeqCst);
-        assert_eq!(after_first, 11);
+        assert_eq!(after_first, 10);
 
         let second = speed_health(State(state)).await;
         assert_eq!(

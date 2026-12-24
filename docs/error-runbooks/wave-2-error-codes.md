@@ -321,6 +321,23 @@ flush AND a refused disk-tier write). A failed flush normally goes to
   (a negative money or quantity value); the row is not written. A discard
   means the rows are gone; record the window.
 
+### 2026-12-24 note — the strategies' trade diary
+
+`crates/app/src/trade_diary/` also logs AUDIT-06, log only, always with a
+`source` that starts with `trade_diary_`. It never affects an order: orders
+and `live_order_events` go on without it.
+
+| `source` | What happened | What to do |
+|---|---|---|
+| `trade_diary_message_dropped` | the diary's queue was full | rows of the trades open then say `records_lost`; check them against `live_order_events` |
+| `trade_diary_write` / `trade_diary_candle_write` | the database did not take rows; they wait and are tried again | check QuestDB; nothing is lost yet |
+| `trade_diary_row_refused` / `trade_diary_candle_refused` | the database refused one row while it took others | the row is in the log line; usually a column with another type |
+| `trade_diary_rows_lost` | the database stayed away past 5,000 waiting rows | rebuild those trades from `live_order_events` |
+| `trade_diary_candle_dropped` / `trade_diary_candle_columns` | candle values not saved | only `strategy_bar_values` is short |
+| `trade_diary_file_damaged` / `trade_diary_file_save` | `data/state/trade-diary.json` unreadable or not saved | check the disk; the bad file is kept as `trade-diary.json.bad` |
+| `trade_diary_file_ahead` | the file was for a later day than today (a clock ran ahead) | check the clock; today's rows say `records_lost` |
+| `trade_diary_gap_skipped` / `trade_diary_calendar` | the app was away over 31 days / the calendar did not load | the days between have no row / the diary is off this process |
+
 ## STORAGE-GAP-03 — audit-table write failure (any table)
 
 **Trigger:** any audit-table writer hit an unrecoverable error after the
@@ -328,6 +345,24 @@ ring + spill backoff exhausted. Coalesces AUDIT-01..06.
 
 **Triage:** see specific AUDIT-NN code emitted alongside.
 **Source:** `crates/storage/src/{phase2,depth_rebalance,ws_reconnect,boot,selftest,order}_audit_persistence.rs`
+
+### 2026-12-24 note: the index joined/left diary
+
+`index_membership_changes` records which company joined or left which NSE
+index. Three `source` values, log only, no page:
+
+| `source` | Meaning | What to do |
+|---|---|---|
+| `index_membership_ensure` | QuestDB refused a table statement; nothing was written | check QuestDB; the next build writes the missing days under their own dates |
+| `index_diary` | all three tries of the day failed; `reason` says why | the same; the daily files stay on disk for a week |
+| `index_diary_state_unreadable` | `data/state/index-diary/last-lists.json` is damaged | no stock is marked as left until it is fixed. Move the file away: the next build rebuilds the diary from the daily files in the cold bucket and writes the same rows again |
+
+A `list_missing` or `list_held` row in the table names an index list that did
+not arrive, or came back too short to believe, that day.
+
+Until the diary holds an earlier copy of a list, nobody on it is marked as left
+in `index_constituency`. So while `index_diary` fails before its first day is
+saved (for example the cold bucket cannot be read), no stock is marked as left.
 
 ### 2026-10-11 note — SEBI lifecycle and constituency writes (audit OBS-2)
 
@@ -457,6 +492,28 @@ QuestDB partition to S3 and the upload failed. Idempotency-key
 3. Check Glacier 90-day minimum was honored — partition not re-archived.
 
 **Source:** `crates/storage/src/s3_archive.rs` (Wave 2 Item 9.4)
+
+**`source = "order_..."` (order records off the box, 2026-12-24).** From
+16:02 IST the day's order tables go to `order-records/<day>/` in the cold
+bucket, a changed paper book goes to `state-backup/trading-safety/<day>/`, and
+once in 28 days an old day is read back. Log only: no CloudWatch filter matches
+STORAGE-GAP-04, so nothing here pages. Each step also leaves a row in
+`partition_archive_audit` (`outcome` = `order_records_sealed`,
+`state_backed_up`, `restore_drill_passed`, `restore_drill_failed`).
+
+| `source` | Meaning | What to do |
+|---|---|---|
+| `order_records_day_not_sealed` | Four tries, no complete copy of that day. Its order rows are on one disk | Read the `order_records_attempt` lines before it for the reason. Leave the box up; the next evening tries again for 7 days |
+| `order_records_database_lost_rows` | QuestDB holds fewer order rows than S3. The S3 copy was not touched | `docs/runbooks/aws-disaster-recovery.md` §5b step 7 |
+| `order_records_restore_failed`, `order_records_restore_day_unreadable` | A day in `restore_order_days` was not put back | Fix what the line names; rows already sent are safe to send again |
+| `order_state_missing_here` | This box has no paper book while S3 has one. The book started empty | §5b step 6. Compare with the broker first |
+| `order_state_not_copied`, `order_state_unusable` | The newest book has no copy off the box, or cannot be read | S3 reachability, or the order runtime's own `RISK-GAP-01` line |
+| `order_records_drill_failed` | A saved day does not read back as recorded; `problems` names each file | Do not delete anything. Compare the file's SHA-256 with its seal |
+| `order_records_drill_overdue` | No drill passed for more than 35 days | Same, plus `order_records_drill_not_run` lines |
+
+Switch: `[partition_retention] order_records_enabled = false` stops all of it.
+`order_restore_load_enabled` (off) lets the drill also load a sample into
+scratch tables `restore_drill_<table>`, which it drops again.
 
 **`source = "brutex_daily_export"` (owner Quote 60, 2026-11-14).** The daily
 Brutex export gave up on a day (3 attempts with a 15/30/60-minute backoff;

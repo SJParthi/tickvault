@@ -6,6 +6,13 @@ paths:
 
 # Historical Candles & Cross-Verification Rules
 
+> **⚠ CORRECTED 2026-12-24: RETIRED.** Nothing described below runs. The Dhan
+> history download it describes was retired 2026-05-26 (`live-feed-purity.md`
+> rule 4). The only broker candle check is the after-close one in
+> `no-rest-except-live-feed-2026-06-27.md` §12.15. Strategy warm-up reads our
+> own stored candles (`crates/app/src/live_fill/warm_start.rs`), never a broker
+> download. Kept as history.
+
 > **Authority:** CLAUDE.md > this file.
 > **Scope:** Any file touching historical candle fetching, cross-verification, or candle persistence.
 > **Ground truth:** `docs/dhan-ref/05-historical-data.md`

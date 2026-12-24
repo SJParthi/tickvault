@@ -57,7 +57,11 @@ fn the_switch_is_seeded_at_boot_and_by_restore_latch_never_by_the_chain_or_repla
     assert!(page.contains("Self::with_writer(day, restored, persist, safety)"));
     // The chain never reads markers itself: the offline replay builds chains
     // with `new` and must never read the box's `data/state`.
-    let new = body(CHAIN, "pub fn new(\n        mut engine: E,", "\n    }\n");
+    let new = body(
+        CHAIN,
+        "pub fn new_holding(\n        mut engine: E,",
+        "\n    }\n",
+    );
     assert!(!new.contains("seed_from_markers"), "{new}");
     assert!(!CHAIN.contains("seed_from_markers"));
     let start = body(LIVE_FILL_MOD, "pub fn start_chain", "\n}\n");
@@ -78,7 +82,7 @@ fn every_gate_sits_inside_its_entry_guard_and_before_its_work() {
     assert!(
         gate_a
             < decide
-                .find("self\n            .taints")
+                .find("self.taints.taint_of_except(")
                 .expect("taint scan")
     );
     // Gate B: first statement of Filled, before the outbox check.

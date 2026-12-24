@@ -24,8 +24,9 @@ mod tests {
             vec![instrument(1), instrument(2)],
         )
         .expect("valid main-feed set");
-        let receiver = main_feed_commands(DhanEndpointType::MainFeed, 1, &guard, None, Some(&book))
-            .expect("the observer owns a sender even without a top-up collector");
+        let receiver =
+            main_feed_commands(DhanEndpointType::MainFeed, 1, &guard, None, Some(&book), 0)
+                .expect("the observer owns a sender even without a top-up collector");
         assert_eq!(book.expected_len(), 2);
         assert_eq!(receiver.capacity(), 1, "command queue stays bounded");
     }
@@ -42,6 +43,7 @@ mod tests {
             &guard,
             Some(&mut topups),
             Some(&book),
+            0,
         );
         assert_eq!(topups.len(), 1);
         assert_eq!(topups[0].1, guard.spare_capacity());
@@ -57,7 +59,8 @@ mod tests {
                 2,
                 &depth,
                 Some(&mut topups),
-                Some(&book)
+                Some(&book),
+                0
             )
             .is_none()
         );

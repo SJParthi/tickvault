@@ -57,6 +57,20 @@ const ORDER_LEG_PNL_COLUMNS: &[(&str, &str)] = &[
     ("realized_pnl", "DOUBLE"),
     ("unrealized_pnl", "DOUBLE"),
     ("mode", "SYMBOL"),
+    // 2026-12-24 (feature item 31): fees of this row's fill, then the
+    // contract's day. NULL = charges off or unknown, never zero.
+    ("charges_status", "SYMBOL"),
+    ("charges_paise", "LONG"),
+    ("brokerage_paise", "LONG"),
+    ("exchange_fee_paise", "LONG"),
+    ("sebi_fee_paise", "LONG"),
+    ("stt_paise", "LONG"),
+    ("stamp_paise", "LONG"),
+    ("gst_paise", "LONG"),
+    ("charges_rate_version", "LONG"),
+    ("charges_day_paise", "LONG"),
+    ("exit_charges_est_paise", "LONG"),
+    ("net_pnl", "DOUBLE"),
 ];
 
 /// Build the idempotent CREATE TABLE statement.
@@ -168,6 +182,68 @@ fn order_leg_pnl_ilp_http_conf(host: &str, http_port: u16) -> String {
     )
 }
 
+/// The fee lines of one fill, whole paise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LegFillCharge {
+    pub total_paise: i64,
+    pub brokerage_paise: i64,
+    pub exchange_fee_paise: i64,
+    pub sebi_fee_paise: i64,
+    pub stt_paise: i64,
+    pub stamp_paise: i64,
+    pub gst_paise: i64,
+    /// The price list used: `YYYYMMDD` of its first day, then its revision.
+    pub rate_version: i64,
+}
+
+/// The fee columns of one row (feature item 31). An absent number is written
+/// as NULL (unknown), never as zero.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LegChargeColumns {
+    /// `priced`, or why there is no charge (`no_rate`, `rate_expired`, ...).
+    pub status: &'static str,
+    /// This fill's own fees (fill rows only).
+    pub fill: Option<LegFillCharge>,
+    /// The contract's fees so far today.
+    pub day_paise: Option<i64>,
+    /// What closing the rest now would add.
+    pub exit_estimate_paise: Option<i64>,
+    /// Realized + unrealized less both, rupees.
+    pub net_pnl: Option<f64>,
+}
+
+impl LegChargeColumns {
+    /// Writes the numbers that are known. O(1).
+    fn append_to(&self, buffer: &mut Buffer) -> Result<()> {
+        let f = self.fill;
+        let longs = [
+            ("charges_paise", f.map(|c| c.total_paise)),
+            ("brokerage_paise", f.map(|c| c.brokerage_paise)),
+            ("exchange_fee_paise", f.map(|c| c.exchange_fee_paise)),
+            ("sebi_fee_paise", f.map(|c| c.sebi_fee_paise)),
+            ("stt_paise", f.map(|c| c.stt_paise)),
+            ("stamp_paise", f.map(|c| c.stamp_paise)),
+            ("gst_paise", f.map(|c| c.gst_paise)),
+            ("charges_rate_version", f.map(|c| c.rate_version)),
+            ("charges_day_paise", self.day_paise),
+            ("exit_charges_est_paise", self.exit_estimate_paise),
+        ];
+        for (name, value) in longs {
+            if let Some(v) = value {
+                buffer
+                    .column_i64(name, v)
+                    .with_context(|| format!("order_leg_pnl: {name}"))?;
+            }
+        }
+        if let Some(net) = self.net_pnl.filter(|n| n.is_finite()) {
+            buffer
+                .column_f64("net_pnl", net)
+                .context("order_leg_pnl: net_pnl")?;
+        }
+        Ok(())
+    }
+}
+
 /// One per-leg P&L snapshot row (mark or fill event).
 #[derive(Debug)]
 pub struct OrderLegPnlRecord {
@@ -203,6 +279,8 @@ pub struct OrderLegPnlRecord {
     pub realized_pnl: f64,
     /// Unrealized P&L at the mark (rupees).
     pub unrealized_pnl: f64,
+    /// Fees and profit after fees; `None` when charges are off or unknown.
+    pub charges: Option<LegChargeColumns>,
 }
 
 /// Lazy ILP writer with pending-count tracking + poisoned-buffer discard.
@@ -342,6 +420,11 @@ impl OrderLegPnlWriter {
             self.buffer
                 .symbol("mode", "paper")
                 .context("order_leg_pnl: mode")?;
+            if let Some(charges) = record.charges {
+                self.buffer
+                    .symbol("charges_status", charges.status)
+                    .context("order_leg_pnl: charges_status")?;
+            }
             self.buffer
                 .column_ts(
                     "trading_date_ist",
@@ -381,6 +464,9 @@ impl OrderLegPnlWriter {
                     clamp(record.unrealized_pnl, "unrealized_pnl"),
                 )
                 .context("order_leg_pnl: unrealized_pnl")?;
+            if let Some(charges) = record.charges {
+                charges.append_to(&mut self.buffer)?;
+            }
             self.buffer
                 .at(TimestampNanos::new(record.ts_ist_nanos))
                 .context("order_leg_pnl: designated timestamp")?;
@@ -546,7 +632,66 @@ mod tests {
             mark_price: 120.10,
             realized_pnl: 0.0,
             unrealized_pnl: 502.5,
+            charges: None,
         }
+    }
+
+    /// Feature item 31: known fees are written, unknown ones leave the column
+    /// out (NULL), and a row without fees is what it always was.
+    #[test]
+    fn test_order_leg_pnl_charge_columns_known_and_unknown() {
+        let line = |charges| {
+            let mut writer = OrderLegPnlWriter::for_test();
+            let record = OrderLegPnlRecord {
+                charges,
+                ..sample_record()
+            };
+            writer.append(&record).expect("append succeeds");
+            writer.buffer_utf8()
+        };
+        let priced = line(Some(LegChargeColumns {
+            status: "priced",
+            fill: Some(LegFillCharge {
+                total_paise: 6_266,
+                brokerage_paise: 4_000,
+                exchange_fee_paise: 462,
+                sebi_fee_paise: 1,
+                stt_paise: 1_000,
+                stamp_paise: 0,
+                gst_paise: 803,
+                rate_version: 2_026_040_101,
+            }),
+            day_paise: Some(6_266),
+            exit_estimate_paise: Some(0),
+            net_pnl: Some(-62.66),
+        }));
+        for token in [
+            "charges_status=priced",
+            "charges_paise=6266i",
+            "brokerage_paise=4000i",
+            "exchange_fee_paise=462i",
+            "sebi_fee_paise=1i",
+            "stt_paise=1000i",
+            "stamp_paise=0i",
+            "gst_paise=803i",
+            "charges_rate_version=2026040101i",
+            "charges_day_paise=6266i",
+            "exit_charges_est_paise=0i",
+            "net_pnl=",
+        ] {
+            assert!(priced.contains(token), "missing {token} in {priced}");
+        }
+        let unknown = line(Some(LegChargeColumns {
+            status: "no_rate",
+            fill: None,
+            day_paise: None,
+            exit_estimate_paise: None,
+            net_pnl: Some(f64::NAN),
+        }));
+        assert!(unknown.contains("charges_status=no_rate"));
+        assert!(!unknown.contains("_paise=0") && !unknown.contains("net_pnl"));
+        assert!(!unknown.contains("charges_paise"));
+        assert!(!line(None).contains("charges"));
     }
 
     #[test]

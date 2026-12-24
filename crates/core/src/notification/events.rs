@@ -27,6 +27,31 @@ fn mask_ip_for_notification(ip: &str) -> String {
     }
 }
 
+/// When a risk halt ends, in plain words. `reason` is either the risk
+/// engine's own name (the order runtime's alert) or the plain words of
+/// `plain_risk_reason` (the order log's alert). The owner's own stop holds
+/// until he resumes; every other halt is kept in the safety file, so a
+/// restart the same day does not clear it. A reason not listed may be a
+/// damaged safety file, which the daily reset does not end.
+fn risk_halt_until(reason: &str) -> &'static str {
+    match reason {
+        "ManualHalt" | "manual stop by operator" => {
+            "Trading stays stopped until you press resume. A restart or the daily reset does \
+             not start it again."
+        }
+        "MaxDailyLossExceeded"
+        | "daily loss limit hit"
+        | "PositionSizeLimitExceeded"
+        | "position size limit hit" => {
+            "Trading stays blocked until the daily reset at 4:00 PM. A restart does not clear it."
+        }
+        _ => {
+            "Trading stays blocked, at the longest until the daily reset at 4:00 PM, unless the \
+             trading safety file is damaged: then it stays blocked until that is fixed."
+        }
+    }
+}
+
 /// Escapes the three HTML-significant characters for Telegram's `HTML`
 /// parse mode (`crates/core/src/notification/service.rs` sends
 /// `"parse_mode": "HTML"`). External free-text fields (`reason`, `detail`,
@@ -2697,14 +2722,8 @@ impl NotificationEvent {
                 // The third line says what really ends it (audit 2026-12-24): a
                 // restart restores the halt from the safety file. The two file
                 // reasons arrive as slugs or in the plain words of
-                // `plain_risk_reason`.
-                let about_the_file =
-                    reason.contains("SafetyState") || reason.contains("safety file");
-                let until = if about_the_file {
-                    "Trading stays blocked until the safety file is saved again. If the file is damaged, a restart does not clear it: the file must be repaired first."
-                } else {
-                    "Trading stays blocked until the daily reset (4:00 PM on a normal day). A restart does not clear it."
-                };
+                // `plain_risk_reason`; `risk_halt_until` answers both.
+                let until = risk_halt_until(reason);
                 format!(
                     "<b>RISK HALT</b>\nTrading stopped: {}\nAll new orders are blocked.\nWhat you need to do RIGHT NOW:\n1. Open the broker app and check open positions.\n2. Decide: exit positions now, or accept no trading for the rest of the day.\n3. {until}",
                     html_escape(reason)
@@ -4739,6 +4758,34 @@ mod tests {
         // must tell the operator the system retries on its own.
         assert!(msg.contains("retries by itself"));
         assert_eq!(event.severity(), Severity::High);
+    }
+
+    #[test]
+    fn test_risk_halt_until_never_says_a_restart_clears_it() {
+        // Both spellings each alert path sends (the engine's name, the words).
+        for (reasons, want) in [
+            (
+                ["ManualHalt", "manual stop by operator"],
+                "until you press resume",
+            ),
+            (
+                ["MaxDailyLossExceeded", "daily loss limit hit"],
+                "until the daily reset at 4:00 PM. A restart",
+            ),
+            (
+                ["CorruptSafetyState", "risk limit hit"],
+                "safety file is damaged",
+            ),
+        ] {
+            for reason in reasons {
+                let msg = NotificationEvent::RiskHalt {
+                    reason: reason.to_string(),
+                }
+                .to_message();
+                assert!(!msg.contains("or a restart."), "{msg}");
+                assert!(msg.contains(want), "{msg}");
+            }
+        }
     }
 
     #[test]

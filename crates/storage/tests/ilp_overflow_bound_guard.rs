@@ -37,7 +37,7 @@ const LOSS_RETENTION_TF: &str =
 /// comparator read a table only the Groww feed could fill, so with one broker
 /// it could only ever compare against nothing. A retention bound on a writer
 /// that no longer exists is not coverage.
-const BOUNDED_WRITERS: [(&str, &str); 10] = [
+const BOUNDED_WRITERS: [(&str, &str); 11] = [
     // 2026-11-12 (LF-7): the daily live paper fill report summary row.
     (
         "live_fill_report_persistence",
@@ -75,6 +75,11 @@ const BOUNDED_WRITERS: [(&str, &str); 10] = [
     (
         "expiry_scope_audit_persistence",
         include_str!("../src/expiry_scope_audit_persistence.rs"),
+    ),
+    // 2026-12-24: the daily data mark and blind stretches per instrument.
+    (
+        "contract_quality_persistence",
+        include_str!("../src/contract_quality_persistence.rs"),
     ),
     // 2026-10-30: the per-minute hot-path latency proof rows.
     (

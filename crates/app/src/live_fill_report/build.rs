@@ -44,7 +44,7 @@ pub const FILL_SECONDS_BUCKETS: usize = FILL_OFFSET_BUCKETS + 1;
 /// the chain keeps an order until its window ends, then hands it over.
 /// `queue_wait_us` is the real delay, from that hand-off to the send, and is
 /// what the summary row's `p99_decision_to_sent_us` reads (2026-12-24).
-pub const LATENCY_SERIES: [&str; 7] = [
+pub const LATENCY_SERIES: [&str; 8] = [
     "decision_to_built_us",
     "built_to_sent_us",
     "sent_to_ack_us",
@@ -52,6 +52,8 @@ pub const LATENCY_SERIES: [&str; 7] = [
     "queue_wait_us",
     "feed_lag_us",
     "api_rtt_us",
+    // How long after its candle ended each decision came.
+    "candle_end_to_decision_us",
 ];
 
 /// LIVE-FILL-02 order lines logged per report before the one total line.
@@ -97,7 +99,8 @@ pub struct Counts {
     pub recheck_skipped: u64,
     /// New entries refused because the day's feed-time alarm was on (plan
     /// item UTC-SAFETY): the chain's `feed_time_alarm` (gates A and B) and
-    /// the runtime's `refused:feed_time_alarm` (gate C). Also counted in
+    /// the runtime's `refused:feed_time_alarm` (gate C), or because a
+    /// market-wide halt was on (`market_halt*`). Also counted in
     /// `skipped` or `rejected`. Serialize-only, so an older report without
     /// it never fails to load.
     pub entries_blocked: u64,
@@ -419,6 +422,11 @@ fn classify(group: &[&EventRow]) -> Classified {
         } else {
             "filled".to_owned()
         }
+    } else if reject
+        .is_some_and(|r| r.reason.as_deref() == Some(crate::restart_holding::REASON_LOST))
+    {
+        // Closed by the next start (`restart_safe`): still a restart loss.
+        "orphaned_by_restart".to_owned()
     } else if let Some(r) = reject {
         let why = r.reason.as_deref();
         if sent.is_some() || runtime_reject(why, find("built").is_some()) {
@@ -507,8 +515,27 @@ pub fn held_share_known(rows: &[EventRow]) -> BTreeMap<i64, bool> {
                             || why == crate::live_fill::PAPER_QUEUE_FULL_REASON
                             // Gate B (UTC-SAFETY): a held entry refused at its
                             // finish took no shares of its seconds.
-                            || why.split(';').next()
-                                == Some(crate::trade_safety::REASON_FEED_TIME_ALARM)
+                            || matches!(
+                                why.split(';').next(),
+                                Some(
+                                    crate::trade_safety::REASON_FEED_TIME_ALARM
+                                        // A held entry refused at the recipe's
+                                        // square-off: the same place, the same
+                                        // worked-out share.
+                                        | crate::live_fill::chain::REASON_SQUARE_OFF_REACHED
+                                )
+                            )
+                            // The same for a market-wide halt.
+                            || why
+                                .split(';')
+                                .next()
+                                .is_some_and(crate::live_fill::chain::halt::is_halt_refusal)
+                            // The owner's stop or pause, the same way.
+                            || crate::owner_trading::is_chain_owner_reason(why)
+                            // The strategy's own stop at the same point.
+                            || why.split(';').next().is_some_and(
+                                crate::live_fill::strategy_books::StopCause::is_stop_reason,
+                            )
                     })
             });
         out.insert(group[0].signal_id, worked_out);
@@ -530,7 +557,7 @@ pub fn build_report(
     let mut counts = Counts::default();
     let mut orders = Vec::new();
     let mut fill_seconds = vec![0u64; FILL_SECONDS_BUCKETS];
-    let mut series: [Vec<i64>; 7] = Default::default();
+    let mut series: [Vec<i64>; 8] = Default::default();
     let mut rejects: BTreeMap<String, RejectTotal> = BTreeMap::new();
     for group in sorted.chunk_by(|a, b| a.signal_id == b.signal_id) {
         let sid = group[0].signal_id;
@@ -564,13 +591,15 @@ pub fn build_report(
             _ => counts.skipped += 1,
         }
         if let Some(r) = reject {
+            let why = r.reason.as_deref().and_then(|why| why.split(';').next());
             if matches!(
-                r.reason.as_deref().and_then(|why| why.split(';').next()),
+                why,
                 Some(
                     crate::trade_safety::REASON_FEED_TIME_ALARM
                         | crate::trade_safety::RUNTIME_REASON_FEED_TIME_ALARM
                 )
-            ) {
+            ) || why.is_some_and(crate::live_fill::chain::halt::is_halt_refusal)
+            {
                 counts.entries_blocked += 1;
             }
             let e = rejects.entry(reject_key(r.reason.as_deref())).or_default();
@@ -640,6 +669,7 @@ pub fn build_report(
             group.iter().find_map(|r| r.queue_wait_us),
             decision.and_then(|d| d.feed_lag_us),
             sent.and_then(|s| s.api_rtt_us),
+            decision.and_then(|d| Some((d.decision_ns? - d.candle_end_ns?) / 1_000)),
         ];
         for (k, v) in samples.into_iter().enumerate() {
             if let Some(v) = v {

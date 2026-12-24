@@ -21,13 +21,14 @@ use tickvault_api::middleware::ApiAuthConfig;
 use tickvault_api::state::{SharedAppState, SystemHealthStatus};
 use tickvault_common::config::{DhanConfig, InstrumentConfig, QuestDbConfig};
 
-const DEBUG_PATHS: [&str; 6] = [
+const DEBUG_PATHS: [&str; 7] = [
     "/api/debug/logs/summary",
     "/api/debug/logs/jsonl/latest",
     "/api/debug/spill/status",
     "/api/debug/cross-verify/latest",
     "/api/debug/speed-health",
     "/api/debug/cas",
+    "/api/debug/coverage",
 ];
 
 const TEST_TOKEN: &str = "debug-gate-test-token";
@@ -197,5 +198,46 @@ async fn test_health_stays_public_without_auth() {
         status,
         StatusCode::OK,
         "/health must remain public (200 without auth) with auth enabled"
+    );
+}
+
+/// The owner's trading buttons are never open: no key and a wrong key are
+/// 401, and with no key configured the route refuses (503) instead of
+/// letting anyone through. With the right key they answer.
+#[tokio::test]
+async fn test_trading_buttons_always_need_the_key() {
+    let press = |router: axum::Router, auth: Option<String>| async move {
+        let mut b = Request::builder()
+            .method("POST")
+            .uri("/api/trading/stop")
+            .header("content-type", "application/json");
+        if let Some(a) = auth {
+            b = b.header("Authorization", a);
+        }
+        let request = b
+            .body(Body::from(r#"{"request_id":"t1"}"#))
+            .expect("request build should succeed"); // APPROVED: test-only
+        router
+            .oneshot(request)
+            .await
+            .expect("router should respond") // APPROVED: test-only
+            .status()
+    };
+    assert_eq!(
+        press(enabled_router(), None).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        press(enabled_router(), Some("Bearer wrong".to_owned())).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        press(disabled_router(), None).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    // Reached the handler: the buttons are switched off in this process.
+    assert_eq!(
+        press(enabled_router(), Some(format!("Bearer {TEST_TOKEN}"))).await,
+        StatusCode::SERVICE_UNAVAILABLE
     );
 }

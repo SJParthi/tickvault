@@ -180,6 +180,7 @@ fn test_record_fill_in_segment_boundary_saturation_denominator_and_pnl_overflow_
             },
             mark_price: None,
         }],
+        charges: Default::default(),
     };
     halt_engine
         .restore_safety_state(&snap)
@@ -471,6 +472,7 @@ fn test_restore_safety_state_boundary_empty_duplicate_nan_and_overflow_cap() {
         halted: false,
         halt_reason: None,
         positions: vec![],
+        charges: Default::default(),
     };
     assert!(engine.restore_safety_state(&empty).is_ok());
     assert_eq!(engine.open_position_count(), 0);
@@ -481,6 +483,7 @@ fn test_restore_safety_state_boundary_empty_duplicate_nan_and_overflow_cap() {
         halted: false,
         halt_reason: None,
         positions: vec![],
+        charges: Default::default(),
     };
     assert_eq!(
         engine.restore_safety_state(&bad_pnl),
@@ -503,6 +506,7 @@ fn test_restore_safety_state_boundary_empty_duplicate_nan_and_overflow_cap() {
             },
             mark_price: None,
         }],
+        charges: Default::default(),
     };
     assert_eq!(
         engine.restore_safety_state(&zero_lot),
@@ -526,6 +530,7 @@ fn test_restore_safety_state_boundary_empty_duplicate_nan_and_overflow_cap() {
         halted: false,
         halt_reason: None,
         positions: vec![dup_entry.clone(), dup_entry],
+        charges: Default::default(),
     };
     assert_eq!(
         engine.restore_safety_state(&dup),
@@ -551,6 +556,7 @@ fn test_restore_safety_state_boundary_empty_duplicate_nan_and_overflow_cap() {
         halted: false,
         halt_reason: None,
         positions: over_cap,
+        charges: Default::default(),
     };
     assert_eq!(
         engine.restore_safety_state(&unhalted_over),

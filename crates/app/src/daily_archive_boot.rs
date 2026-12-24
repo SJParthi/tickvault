@@ -832,6 +832,8 @@ pub fn spawn_supervised_daily_archive_loop(
     // Owner Quote 60: the daily Brutex export rides the same config and arm.
     let _brutex_export =
         crate::brutex_export_boot::spawn_brutex_export_loop(questdb.clone(), cfg.clone());
+    // 2026-12-24: the order records' daily copy off the box, same config and arm.
+    crate::order_records_boot::spawn_order_records(questdb.clone(), cfg.clone());
     Some(tokio::spawn(async move {
         loop {
             let d = data_dir.clone();

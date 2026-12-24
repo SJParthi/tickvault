@@ -86,6 +86,9 @@ struct SilenceSweep {
     gate_secs: u64,
     /// Today is a trading day (or the calendar is absent: fail open).
     page_allowed_today: bool,
+    /// How far back quiet time counts, milliseconds; `None` while the market
+    /// is shut ([`quiet_cap_millis`]).
+    quiet_cap_millis: Option<u64>,
     /// Tracked slots at the begin; slots added later wait for the next sweep.
     end: u32,
     /// The next slot to visit.
@@ -127,6 +130,11 @@ pub(super) struct SilenceSweepSlot {
     /// Whose turn the next idle step is when the catch-up seal and a silence
     /// sweep are both pending: `true` is the silence sweep.
     silence_turn: bool,
+    /// How long each instrument has been quiet today (2026-12-24): two
+    /// numbers per detector slot, written by the sweep and read off the drain.
+    quiet: std::sync::Arc<crate::contract_quality::quiet::QuietBook>,
+    /// Whether this drain's `quiet` is the one the cold readers see.
+    quiet_published: bool,
 }
 
 impl SilenceSweepSlot {
@@ -140,6 +148,8 @@ impl SilenceSweepSlot {
             overrun_counter,
             step_slots: SILENCE_SWEEP_STEP_SLOTS,
             silence_turn: false,
+            quiet: std::sync::Arc::default(),
+            quiet_published: false,
         }
     }
 
@@ -165,6 +175,21 @@ impl SilenceSweepSlot {
     }
 }
 
+/// How far back quiet time may count at `gate_secs` (IST seconds of the day):
+/// to the open of the special session's part in force (`special`), else to
+/// 09:15 on a trading day. `None` while the market is shut, a drill day's
+/// break included: silence then says nothing about an instrument. Pure, O(1).
+fn quiet_cap_millis(gate_secs: u64, trading_day: bool, special: Option<(u32, u32)>) -> Option<u64> {
+    let open = match special {
+        Some((from, to)) => (u64::from(from)..u64::from(to))
+            .contains(&gate_secs)
+            .then_some(u64::from(from)),
+        None => (trading_day && is_within_market_hours_ist(gate_secs))
+            .then_some(super::CONTINUOUS_SESSION_START_SECS_OF_DAY_IST),
+    }?;
+    Some(gate_secs.saturating_sub(open).saturating_mul(1_000))
+}
+
 impl LiveIngest {
     /// Starts a silence sweep at `now_millis` (the 30 s timer arm). **O(1)**
     /// plus O(sockets) to open the chunked reconcile pass; no allocation.
@@ -179,6 +204,10 @@ impl LiveIngest {
     /// at once.
     #[must_use]
     pub fn begin_silence_sweep(&mut self, now_millis: u64) -> Option<SilenceDone> {
+        if !self.silence_sweep.quiet_published {
+            self.silence_sweep.quiet_published = true;
+            crate::contract_quality::quiet::publish_quiet_book(&self.silence_sweep.quiet);
+        }
         let clock = (
             tickvault_core::websocket::silence_calendar::session_secs_of_day_now(),
             crate::subscribe_reconcile::ist_day_now(),
@@ -228,12 +257,20 @@ impl LiveIngest {
             Some(_) => true,
             None => false,
         };
+        let special =
+            tickvault_storage::ltt_correction::ist_day_date(reconcile_clock.1).and_then(|date| {
+                tickvault_common::market_hours::installed_special_window_in_force(
+                    date,
+                    u32::try_from(gate_secs).unwrap_or(u32::MAX),
+                )
+            });
         let sweep = SilenceSweep {
             now_millis,
             reconcile_clock,
             reconcile,
             gate_secs,
             page_allowed_today,
+            quiet_cap_millis: quiet_cap_millis(gate_secs, page_allowed_today, special),
             end,
             cursor: 0,
             tally: SilenceTally::default(),
@@ -305,6 +342,10 @@ impl LiveIngest {
         } else {
             None
         };
+        // Quiet time before the session opened is not quiet time in it.
+        let open_millis = sweep.quiet_cap_millis;
+        let ist_day = sweep.reconcile_clock.1;
+        let quiet = &self.silence_sweep.quiet;
         let SilenceSweep {
             now_millis,
             end,
@@ -321,6 +362,11 @@ impl LiveIngest {
             |slot, report| {
                 if let Some(chunk) = chunk.as_mut() {
                     chunk.note_at_slot(slot, &report);
+                }
+                if let Some(open_millis) = open_millis {
+                    let key = (report.key.0, report.key.1.binary_code());
+                    let silent = report.silent_millis.min(open_millis);
+                    quiet.note_slot(slot, key, ist_day, silent);
                 }
                 tally.observe(worst, &report);
             },
@@ -536,6 +582,23 @@ impl SilencePager {
             self.silence_logged = false;
             return PagerAction::Cleared;
         }
+        if crate::market_halt::silence_checks_paused() {
+            // A market-wide halt: everything is quiet and nothing is wrong
+            // with the feed. Said once, not paged.
+            self.silent_scans = 0;
+            if self.silence_logged {
+                return PagerAction::Counting;
+            }
+            self.silence_logged = true;
+            warn!(
+                code = ErrorCode::RiskGapTickGap.code_str(),
+                silent,
+                never_ticked = never,
+                "Dhan live feed: {silent} instrument(s) are quiet because the market is \
+                 halted; not paged"
+            );
+            return PagerAction::Logged;
+        }
         self.silent_scans = self.silent_scans.saturating_add(1);
         let silent_scans = self.silent_scans;
         // A cooldown between PAGES, not between episodes.
@@ -673,7 +736,9 @@ impl SilencePager {
 #[cfg(test)]
 mod tests {
     use super::super::*;
-    use super::{PagerAction, SILENCE_PAGE_COOLDOWN_SECS, SilenceDone, SilencePager};
+    use super::{
+        PagerAction, SILENCE_PAGE_COOLDOWN_SECS, SilenceDone, SilencePager, quiet_cap_millis,
+    };
     use crate::subscribe_reconcile::SubscribeReconcile;
     use proptest::prelude::*;
     use std::time::Duration;
@@ -936,6 +1001,59 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Regression (2026-12-24 audit): a drill day's break, the wait before an
+    /// afternoon Muhurat session and a holiday were counted as quiet time, and
+    /// an evening session was not counted at all.
+    #[test]
+    fn test_quiet_cap_millis_counts_only_the_session_in_force() {
+        let hm = |h: u64, m: u64| h * 3_600 + m * 60;
+        let second_part = Some((41_400, 45_000)); // 11:30 to 12:30
+        let afternoon = Some((50_700, 56_400)); // 14:05 to 15:40
+        let evening = Some((64_800, 70_200)); // 18:00 to 19:30
+        for (gate, trading, special, want) in [
+            (hm(11, 0), false, second_part, None),
+            (hm(11, 30), false, second_part, Some(0)),
+            (hm(11, 31), false, second_part, Some(60_000)),
+            (hm(12, 30), false, second_part, None),
+            (hm(14, 4), false, afternoon, None),
+            (hm(15, 35), false, afternoon, Some(5_400_000)),
+            (hm(18, 10), false, evening, Some(600_000)),
+            (hm(9, 14), true, None, None),
+            (hm(10, 0), true, None, Some(2_700_000)),
+            (hm(15, 30), true, None, None),
+            (hm(10, 0), false, None, None),
+        ] {
+            assert_eq!(
+                quiet_cap_millis(gate, trading, special),
+                want,
+                "{gate} {trading} {special:?}"
+            );
+        }
+    }
+
+    /// The sweep notes quiet time on a trading day, at most since the open,
+    /// and nothing at the same hour of a day with no session.
+    #[test]
+    fn test_sweep_notes_quiet_time_only_while_the_market_is_open() {
+        for (trading, want) in [(true, vec![2_700, 2_700]), (false, Vec::new())] {
+            let mut ingest = seeded(2);
+            let gate = u64::from(IN_SESSION);
+            let clock = (IN_SESSION, DAY);
+            let begun =
+                ingest.begin_silence_sweep_at(LATE_MILLIS, Instant::now(), clock, gate, trading);
+            assert!(begun.is_none());
+            assert!(ingest.step_silence_sweep().is_some());
+            let noted: Vec<u32> = ingest
+                .silence_sweep
+                .quiet
+                .read_day(DAY)
+                .iter()
+                .map(|q| q.longest_secs)
+                .collect();
+            assert_eq!(noted, want, "trading day: {trading}");
         }
     }
 

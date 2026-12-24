@@ -80,6 +80,9 @@ use crate::candles::tf_index::{
 };
 use crate::candles::{BufferOutcome, BufferedSeal, LiveCandleState, SealRing, TF_COUNT, TfIndex};
 
+#[path = "multi_tf_aggregator_official_close.rs"]
+mod official_close;
+
 /// Hard ceiling on distinct `(feed, security_id, segment)` identities the
 /// container will fold. Matches the `rest_candle_fold::FOLD_MAX_SLOTS` /
 /// `MAX_INDICATOR_INSTRUMENTS` house ceiling and the ~25,000-instrument target
@@ -2217,6 +2220,11 @@ impl MultiTfAggregator {
                 }
             });
         if out_of_session {
+            // A stock's official close on a post-close trade (owner,
+            // 2026-12-24) ends its last bars; see `official_close`.
+            if official_close::is_post_close_official(tick) {
+                return self.end_day_at_post_close_price(feed, tick, fold_secs, on_seal);
+            }
             // An equity's pre-open trade packet carries the auction volume
             // (2026-10-09). Kept only when the first bar excludes it.
             if secs_of_day < CANDLE_SESSION_OPEN_SECS_OF_DAY_IST
@@ -4177,6 +4185,9 @@ mod advanced_tests;
 #[cfg(test)]
 #[path = "multi_tf_aggregator_l3_tests.rs"]
 mod l3_tests;
+#[cfg(test)]
+#[path = "multi_tf_aggregator_official_close_tests.rs"]
+mod official_close_tests;
 #[cfg(test)]
 #[path = "multi_tf_aggregator_pf7_tests.rs"]
 mod pf7_tests;

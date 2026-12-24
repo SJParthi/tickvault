@@ -245,6 +245,16 @@ pub(super) fn add_master_tickers(
     Arc::new(merged)
 }
 
+/// The spot instrument of each stock option's underlying, exactly as the
+/// contract attach of `date_ist` finds it: the map of [`resolve_symbol_map`]
+/// with Dhan's own tickers added. For a reader that must name the same stocks
+/// the attach subscribes. Cold: two or three cached file reads and one pass
+/// over the contract rows.
+pub(crate) fn attached_stock_symbols(date_ist: &str, contracts: &[ContractRow]) -> SymbolMap {
+    let (mapped, source) = resolve_symbol_map(date_ist);
+    add_master_tickers(&source, mapped, contracts, date_ist)
+}
+
 /// The underlyings of today's NSE stock options that `symbols` has no entry
 /// for, sorted and distinct. O(contract rows).
 fn unknown_stock_tickers<'a>(
@@ -433,6 +443,32 @@ mod tests {
         );
         assert_eq!(before.stock_options, 0, "the reported fault");
         assert!(after.stock_options > 0, "{after:?}");
+    }
+
+    /// A reader that asks which spot each stock option belongs to gets the
+    /// attach's own answer, here from the F&O list because the mapping never
+    /// came; with no file at all it gets no name.
+    #[test]
+    fn test_attached_stock_symbols_is_the_map_the_attach_uses() {
+        // No other test uses this date or the week before it.
+        let date = "2097-10-22";
+        let contracts = ladder(50_000, "SBIN");
+        assert!(attached_stock_symbols(date, &contracts).is_empty());
+        let path = fno_underlying_artifact_path(date);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"count":1,"mappings":[{"index_name":"F","symbol":"SBIN","isin":"I",
+                "security_id":3045,"exchange_segment":1}]}"#,
+        )
+        .unwrap();
+        let got = attached_stock_symbols(date, &contracts);
+        let (attach, source) = resolve_symbol_map(date);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(source, SymbolMapSource::TodayFnoList);
+        assert_eq!(got, attach);
+        assert_eq!(got.get("SBIN"), Some(&(3045, 1)));
+        assert_eq!(got.len(), 1);
     }
 
     #[test]

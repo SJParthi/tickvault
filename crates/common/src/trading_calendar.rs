@@ -11,6 +11,7 @@ use chrono::{Datelike, FixedOffset, NaiveDate, Utc, Weekday};
 
 use crate::config::TradingConfig;
 use crate::constants::IST_UTC_OFFSET_SECONDS;
+use crate::special_days::SpecialDays;
 
 /// A holiday entry with parsed date and display name.
 #[derive(Debug, Clone)]
@@ -50,6 +51,10 @@ pub struct TradingCalendar {
     mock_trading_dates: HashSet<NaiveDate>,
     /// Mock trading session name lookup for display/logging.
     mock_trading_names: HashMap<NaiveDate, String>,
+    /// Full market days on a weekend, drill sessions with a break, and days
+    /// cut short (`[special_sessions]`). Empty from [`Self::from_config`];
+    /// filled by [`Self::from_app_config`]. See [`crate::special_days`].
+    special_days: SpecialDays,
 }
 
 impl TradingCalendar {
@@ -92,7 +97,13 @@ impl TradingCalendar {
             )? {
                 muhurat_sessions.insert(date, window);
             }
-            muhurat_dates.insert(date);
+            // A second row for one date used to replace the first silently.
+            if !muhurat_dates.insert(date) {
+                bail!(
+                    "Muhurat trading date '{}' is listed twice — keep one row per date",
+                    entry.date
+                );
+            }
             muhurat_names.insert(date, entry.name.clone());
         }
 
@@ -125,13 +136,52 @@ impl TradingCalendar {
             muhurat_sessions,
             mock_trading_dates,
             mock_trading_names,
+            special_days: SpecialDays::default(),
         })
+    }
+
+    /// [`Self::from_config`] plus the `[special_sessions]` days. The app, its
+    /// start gates and the offline replay build their calendar here, so a full
+    /// market day on a weekend is a trading day in all of them.
+    ///
+    /// # Errors
+    /// [`Self::from_config`] refused, or a `[special_sessions]` row is
+    /// incomplete, repeated or contradicts the other date lists.
+    pub fn from_app_config(config: &crate::config::ApplicationConfig) -> Result<Self> {
+        Self::from_config(&config.trading)?.with_special_days(&config.special_sessions)
+    }
+
+    /// Adds the `[special_sessions]` days. A full market day leaves the
+    /// Muhurat list (its row stays in the config, where it drives the box
+    /// start, the deploy freeze and the alarm arming) and is an ordinary
+    /// trading day from here on.
+    ///
+    /// # Errors
+    /// A row is incomplete, repeated or contradicts the other date lists.
+    pub fn with_special_days(
+        mut self,
+        config: &crate::special_days::SpecialSessionsConfig,
+    ) -> Result<Self> {
+        let special = SpecialDays::build(&self, config)?;
+        for date in special.full_market_days() {
+            self.muhurat_dates.remove(&date);
+            self.muhurat_names.remove(&date);
+            self.muhurat_sessions.remove(&date);
+        }
+        self.special_days = special;
+        Ok(self)
+    }
+
+    /// The `[special_sessions]` days of this calendar.
+    pub(crate) fn special_days(&self) -> &SpecialDays {
+        &self.special_days
     }
 
     /// Returns `true` if the given date is a regular NSE trading day.
     ///
     /// A date is a trading day if:
-    /// 1. It is NOT Saturday or Sunday
+    /// 1. It is NOT Saturday or Sunday (unless `[special_sessions]` lists it
+    ///    as a full market day, for example a Budget Sunday)
     /// 2. It is NOT in the NSE holiday list
     ///
     /// Note: Muhurat Trading sessions on holidays are special — they have
@@ -139,7 +189,7 @@ impl TradingCalendar {
     /// for Muhurat dates that are also holidays (e.g., Diwali).
     pub fn is_trading_day(&self, date: NaiveDate) -> bool {
         if matches!(date.weekday(), Weekday::Sat | Weekday::Sun) {
-            return false;
+            return self.special_days.is_full_market_day(date);
         }
         !self.holidays.contains(&date)
     }
@@ -374,7 +424,11 @@ impl TradingCalendar {
         // weekday with a pre-09:00 or post-close Muhurat wakes at whichever
         // session opens earliest (or returns 0 if already inside either).
         let is_regular_today = self.is_trading_day(today_ist);
-        let muhurat_today = self.muhurat_session_secs(today_ist);
+        // On a drill day with a break this is the part still to come, so a
+        // wait that starts in the break ends when trading resumes.
+        let muhurat_today = u32::try_from(ist_secs_of_day)
+            .ok()
+            .and_then(|secs| self.special_window_in_force(today_ist, secs));
         let in_regular_today = is_regular_today
             && (MARKET_OPEN_SEC_OF_DAY_IST..MARKET_CLOSE_SEC_OF_DAY_IST).contains(&ist_secs_of_day);
         let in_muhurat_today = muhurat_today
@@ -468,7 +522,7 @@ impl TradingCalendar {
 
 /// Parse one `HH:MM` IST time into seconds of day. Exactly five characters,
 /// so `9:05` or `09:05:00` are refused rather than guessed.
-fn parse_session_hhmm(raw: &str) -> Option<u32> {
+pub(crate) fn parse_session_hhmm(raw: &str) -> Option<u32> {
     let bytes = raw.as_bytes();
     if bytes.len() != 5 || bytes[2] != b':' {
         return None;

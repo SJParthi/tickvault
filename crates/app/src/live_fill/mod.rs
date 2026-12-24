@@ -40,14 +40,30 @@
 
 pub mod chain;
 pub mod event_loss;
+// The exit watch (`[live_fill.exit_watch]`, OFF): stops, targets, trails and
+// time exits of open paper positions, sent again until filled.
+pub mod exit_rules;
+pub mod exit_watch;
 pub mod fill_window;
+pub mod session_bells;
+pub(crate) mod special_day_gate;
 pub mod taint;
 pub mod timing;
+// Strategy warm-up: the green light, the history feed, and where the stored
+// candles come from (all off unless `[live_fill] require_warm_history`).
+pub mod warm_gate;
+pub mod warm_source;
+pub mod warm_start;
 // Plan item LF-8: the paper order rows, shared by the order runtime and the
 // offline replay; and the replay itself (never on the live path: a source
 // scan, `live_fill_replay_isolation_guard.rs`, keeps it there).
 pub mod paper_rows;
 pub mod replay;
+// Each strategy's own positions, score and stop, and several strategies on
+// one chain (`[strategy_books]`, default off).
+pub mod strategy_books;
+pub mod strategy_books_state;
+pub mod strategy_desk;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -62,6 +78,7 @@ use tickvault_trading::brutex_host::Refusal;
 use tickvault_trading::brutex_host::engine::{BarInput, IntentSink, StrategyEngine, TickInput};
 use tickvault_trading::brutex_host::live_candles::IST_OFFSET_NS;
 use tickvault_trading::brutex_host::recipe::{ParamSnapshot, Recipe};
+use tickvault_trading::brutex_host::strike_rule::StrikeBook;
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
@@ -147,6 +164,9 @@ pub struct PaperLink {
     /// What the runtime booked for each Execute, back to the chain (LF-9
     /// finding 2): a pre-allocated ring the chain thread busy-polls.
     pub positions: FrameRingSender<PositionReport>,
+    /// What the runtime closes when the chain's own square-off could not;
+    /// `None` unless `[live_fill] session_bells` runs a recipe's session.
+    pub square_off: Option<session_bells::SquareOffPlan>,
 }
 
 static TAP_SLOT: Mutex<Option<TapLink>> = Mutex::new(None);
@@ -253,6 +273,7 @@ pub fn register_metrics() {
     metrics::counter!(LATE_TICKS_COUNTER).increment(0);
     metrics::counter!(crate::order_runtime::LIVE_FILL_EXIT_RETRIES_COUNTER).increment(0);
     metrics::counter!(crate::order_runtime::POSITION_REPORTS_DROPPED).increment(0);
+    warm_source::publish_light(0, 0);
     for r in TaintReason::ALL {
         metrics::counter!(TAINT_COUNTER, "reason" => r.as_str()).increment(0);
     }
@@ -299,6 +320,9 @@ pub fn boot_decision(
 // TEST-EXEMPT: boot glue — every decision is the pure `boot_decision` (tested); the chain start is `start_chain` (tested with test-double engines); the writer has its own source-scan ratchet.
 pub fn boot(config: &ApplicationConfig) -> BootOutcome {
     register_metrics();
+    // Read-only, on every outcome: the morning strike lists against the last
+    // ones and against the fixed grid.
+    crate::strike_rules_boot::spawn_daily_strike_check(&config.strike_rules);
     // UTC-SAFETY (§28.7): seed today's trade-safety switch from the day's
     // feed-time latch markers on EVERY boot outcome, before the order
     // runtime and the drain start (fail closed on an unreadable marker).
@@ -307,7 +331,11 @@ pub fn boot(config: &ApplicationConfig) -> BootOutcome {
         crate::trade_safety::default_switch(),
         crate::trade_safety::ist_day_now(),
     );
+    special_day_gate::install_rules(&config.special_sessions);
+    // The owner's saved stop and pauses, before the first order too.
+    crate::owner_trading::boot(config);
     let engine = select_engine();
+    crate::trade_diary::boot(config, engine.as_ref().map(|(_, setup)| setup));
     let mut outcome = boot_decision(
         config.live_fill.enabled,
         config.order_runtime.enabled,
@@ -338,9 +366,44 @@ pub fn boot(config: &ApplicationConfig) -> BootOutcome {
                     "live fill chain idle: no approved strategy engine (no brutex strategy \
                      crate in this build); the event writer runs, no tap, no thread"
                 ),
-                Some((engine, setup)) => {
+                Some((mut engine, setup)) => {
                     let wall = wall_ist_ns();
-                    match start_chain(engine, setup, &config.live_fill, events_tx, wall) {
+                    let sheet = crate::contract_facts_boot::hand_over_contract_sheet(
+                        &mut engine,
+                        &setup,
+                        config,
+                    );
+                    let started = sheet.and_then(|()| {
+                        if config.strategy_books.enabled {
+                            desk_may_run(
+                                setup.recipe.session.is_some() || config.live_fill.session_bells,
+                                config.strike_rules.enabled,
+                                config.live_fill.require_warm_history,
+                            )?;
+                            return strategy_desk::start_desk(
+                                vec![(engine, setup)],
+                                &config.live_fill,
+                                &config.strategy_books,
+                                events_tx,
+                                wall,
+                            );
+                        }
+                        let strikes = crate::strike_rules_boot::strike_book_for(
+                            &config.strike_rules,
+                            setup.trading_day,
+                        );
+                        let warm = warm_source::WarmJob::from_config(config);
+                        start_chain(
+                            engine,
+                            setup,
+                            &config.live_fill,
+                            strikes,
+                            events_tx,
+                            wall,
+                            warm,
+                        )
+                    });
+                    match started {
                         Ok(()) => metrics::gauge!(ENGINE_CONFIGURED_GAUGE).set(1.0),
                         Err(e) => {
                             error!(
@@ -358,6 +421,41 @@ pub fn boot(config: &ApplicationConfig) -> BootOutcome {
     }
     record_boot_outcome(outcome);
     outcome
+}
+
+/// Whether a strategy may run on the strategy desk (`[strategy_books]`). The
+/// desk hands on ticks and candles only: an engine behind it would never hear
+/// the candle-end and clock bells, gets no strike lists for orders named by
+/// rule, and is never fed its history nor asked whether it is ready, so every
+/// entry would be refused `not_warm` all day. Such a start is refused, never
+/// run half deaf. Pure, O(1).
+///
+/// # Errors
+/// Which switch does not fit, as text.
+fn desk_may_run(
+    session_recipe: bool,
+    strike_rules: bool,
+    warm_history: bool,
+) -> anyhow::Result<()> {
+    if session_recipe {
+        anyhow::bail!(
+            "[strategy_books] does not pass the candle-end and clock bells on yet, so a recipe \
+             with a session block (or [live_fill] session_bells) cannot run with it"
+        );
+    }
+    if strike_rules {
+        anyhow::bail!(
+            "[strategy_books] does not pass orders named by a strike rule on yet, so \
+             [strike_rules] cannot be on with it"
+        );
+    }
+    if warm_history {
+        anyhow::bail!(
+            "[strategy_books] does not warm a strategy up yet, so [live_fill] \
+             require_warm_history cannot be on with it"
+        );
+    }
+    Ok(())
 }
 
 /// The boot outcome of this process, for the daily calibration report (plan
@@ -402,20 +500,107 @@ pub fn last_boot_outcome() -> Option<BootOutcome> {
     boot_outcome_of_code(LIVE_FILL_BOOT.load(std::sync::atomic::Ordering::Relaxed))
 }
 
-/// Builds the chain, spawns `tv-live-fill`, and publishes the tap sender and
+/// Builds the chain, spawns `tv-live-fill` (which first runs the strategy
+/// warm-up `warm`, when given), and publishes the tap sender and
 /// runtime link in their slots only after the thread spawn succeeds. Cold.
 ///
 /// # Errors
-/// The chain refused its setup, or the thread could not be spawned.
+/// The recipe's session cannot be honoured ([`session_bells::session_gate`]),
+/// the chain refused its setup, or the thread could not be spawned.
 pub fn start_chain<E: StrategyEngine + Send + 'static>(
     engine: E,
     setup: ChainSetup,
     config: &LiveFillConfig,
+    strikes: Option<StrikeBook>,
     events_tx: mpsc::Sender<LiveOrderEvent>,
     now_ist_ns: i64,
+    warm: Option<warm_source::WarmJob>,
 ) -> anyhow::Result<()> {
     let params = ChainParams::from(config);
-    let chain = LiveFillChain::new(engine, setup, params, now_ist_ns)?;
+    let held = held_from_last_run(config, &setup.universe, now_ist_ns);
+    let mut chain = LiveFillChain::new_holding(engine, setup, &held, params, now_ist_ns)?;
+    chain.set_strike_book(strikes);
+    launch_chain(chain, config, events_tx, warm)
+}
+
+/// `restart_safe`: what the last process still held keeps its prices even when
+/// it is not in today's list, and the order runtime hands it over
+/// (`crate::restart_holding`). None with the switch off. One small file read.
+fn held_from_last_run(
+    config: &LiveFillConfig,
+    universe: &[tickvault_trading::brutex_host::InstrumentKey],
+    now_ist_ns: i64,
+) -> Vec<tickvault_trading::brutex_host::InstrumentKey> {
+    if !config.restart_safe {
+        return Vec::new();
+    }
+    crate::restart_holding::load_held_outside(
+        universe,
+        std::path::Path::new(tickvault_trading::safety_state::DEFAULT_SAFETY_STATE_PATH),
+        now_ist_ns,
+    )
+}
+
+/// [`start_chain`] for a chain already built. Cold.
+///
+/// # Errors
+/// As [`start_chain`].
+fn start_built_chain<E: StrategyEngine + Send + 'static>(
+    chain: LiveFillChain<E>,
+    config: &LiveFillConfig,
+    events_tx: mpsc::Sender<LiveOrderEvent>,
+) -> anyhow::Result<()> {
+    launch_chain(chain, config, events_tx, None)
+}
+
+/// Turns on what `[live_fill]` asks for, then the rings, the thread and the
+/// slots: the shared end of [`start_chain`] and [`start_built_chain`], so a
+/// switch never works on one of them only. Cold.
+fn launch_chain<E: StrategyEngine + Send + 'static>(
+    mut chain: LiveFillChain<E>,
+    config: &LiveFillConfig,
+    events_tx: mpsc::Sender<LiveOrderEvent>,
+    warm: Option<warm_source::WarmJob>,
+) -> anyhow::Result<()> {
+    let params = ChainParams::from(config);
+    // Everything that can refuse the start comes before anything process-wide
+    // is told of it.
+    let setup = chain.setup();
+    let square_off = session_bells::session_gate(
+        config.session_bells,
+        setup,
+        session_bells::date_of_day(setup.trading_day)
+            .and_then(tickvault_common::market_hours::installed_calendar_says_muhurat),
+        i64::from(params.max_fill_seconds)
+            .saturating_add(i64::try_from(params.open_wait_ms.div_ceil(1_000)).unwrap_or(0)),
+    )
+    .map_err(|e| anyhow::anyhow!("session refused: {e}"))?;
+    session_bells::watch_fits_session(square_off.as_ref(), &config.exit_watch)
+        .map_err(|e| anyhow::anyhow!("session refused: {e}"))?;
+    if config.exit_watch.enabled {
+        chain.enable_exit_watch(config.exit_watch)?;
+    }
+    if config.contract_close_gate {
+        chain.set_contract_clock(crate::contract_clock_book::global());
+    }
+    let mut chain = chain.with_warm_gate(
+        config.require_warm_history,
+        config.refuse_dirty_indicator_state,
+    );
+    if config.restart_safe {
+        let handback = Arc::new(crate::restart_holding::Handback::default());
+        chain.enable_restart(Arc::clone(&handback));
+        crate::restart_holding::install_handback(handback);
+    }
+    // Contracts still held from before a restart included, so one that stops
+    // arriving is named.
+    let setup = chain.setup();
+    crate::contract_quality::needs::register_needed(
+        &setup.recipe.name,
+        setup.recipe.version,
+        &setup.universe,
+        chain.engine_key_count(),
+    );
     let (tap_tx, tap_rx) = live_fill_tap_ring(config.tap_capacity);
     let tap_loss = Arc::new(AtomicU64::new(0));
     let wake = Arc::new(ChainWake::new());
@@ -434,6 +619,7 @@ pub fn start_chain<E: StrategyEngine + Send + 'static>(
         cmds: cmd_rx,
         events: events_tx.clone(),
         positions: pos_tx,
+        square_off,
     };
     std::thread::Builder::new()
         .name("tv-live-fill".to_owned())
@@ -444,6 +630,10 @@ pub fn start_chain<E: StrategyEngine + Send + 'static>(
                 cmd_tx,
                 events_tx,
             };
+            // After the chain's last `configure`, before its first tick.
+            if let Some(job) = warm {
+                job.run(&mut chain);
+            }
             run_live_fill_thread(chain, ends, &tap_loss, wake);
         })?;
     *TAP_SLOT.lock().unwrap_or_else(PoisonError::into_inner) = Some(tap_link);
@@ -634,6 +824,18 @@ impl CounterPublisher {
                 "live paper fill chain: outputs over the per-pass outbox were lost"
             );
         }
+        if c.candle_end_unusable_runs > published.candle_end_unusable_runs {
+            // Once per run of three, never per candle.
+            warn!(
+                code = ErrorCode::OrderReady01GateRefused.code_str(),
+                source = "live_fill_candle_end_incomplete",
+                candle_ends = c.candle_ends,
+                unusable = c.candle_ends_unusable,
+                "live paper fill chain: three candle times in a row were not complete for \
+                 enough of the list, so no entry was allowed on them (paper only; exits \
+                 still go out)"
+            );
+        }
         if c.day_rolls_without_setup > published.day_rolls_without_setup {
             // Once per day roll (LF-9 finding 12), never per bar.
             warn!(
@@ -673,6 +875,8 @@ fn apply_position_reports<E: StrategyEngine>(
     chain: &mut LiveFillChain<E>,
     pos_rx: &mut FrameRingReceiver<PositionReport>,
 ) {
+    // First what the runtime held at its start, then what it booked since.
+    chain.apply_handback();
     while let Some(r) = pos_rx.try_recv() {
         chain.on_position_report(&r);
     }
@@ -699,6 +903,9 @@ fn forward_outputs<E: StrategyEngine>(
     });
     for r in unsent.drain(..) {
         chain.forget_unsent(r.security_id, r.segment, r.expected_shares);
+        if let Some(id) = r.signal_id {
+            chain.order_ended_unbooked(id);
+        }
     }
 }
 
@@ -814,7 +1021,9 @@ fn run_chain_loop<E: StrategyEngine, W: IdleWait>(
     let mut idle: u32 = 0;
     let mut drops = SendDrops::default();
     let mut publisher = CounterPublisher::new(chain.counters(), chain.taints_added());
+    let mut exits = exit_watch::ExitPublisher::default();
     let mut last_publish = Instant::now();
+    let mut light = warm_source::WarmLight::default();
     loop {
         let mut n = 0usize;
         while n < MAX_TICKS_PER_PASS {
@@ -867,6 +1076,10 @@ fn run_chain_loop<E: StrategyEngine, W: IdleWait>(
         if last_publish.elapsed() >= Duration::from_secs(COUNTER_PUBLISH_INTERVAL_SECS) {
             last_publish = Instant::now();
             publisher.publish(chain.counters(), chain.taints_added());
+            if let Some(c) = chain.exit_counters() {
+                exits.publish(c);
+            }
+            light.tick(chain.warm_counts(), wall);
         }
         if n == 0 {
             idle = idle.saturating_add(1);
@@ -893,6 +1106,15 @@ mod tests {
     #[test]
     fn test_select_engine_returns_none_until_an_approved_crate_exists() {
         assert!(select_engine().is_none());
+    }
+
+    #[test]
+    fn test_desk_may_run_refuses_what_the_desk_does_not_pass_on() {
+        assert!(desk_may_run(false, false, false).is_ok());
+        assert!(desk_may_run(true, false, false).is_err());
+        assert!(desk_may_run(false, true, false).is_err());
+        // Every entry would be refused `not_warm` for the whole day.
+        assert!(desk_may_run(false, false, true).is_err());
     }
 
     #[test]
@@ -1072,7 +1294,16 @@ mod tests {
         };
         let (ev_tx, _ev_rx) = mpsc::channel::<LiveOrderEvent>(64);
         let setup = test_support::setup();
-        start_chain(ReferenceDouble::new(), setup, &config, ev_tx, wall_ist_ns()).expect("start");
+        start_chain(
+            ReferenceDouble::new(),
+            setup,
+            &config,
+            None,
+            ev_tx,
+            wall_ist_ns(),
+            None,
+        )
+        .expect("start");
         let tap = take_tap_sender().expect("tap slot filled");
         let link = take_paper_link().expect("paper slot filled");
         assert!(take_tap_sender().is_none(), "taken once");

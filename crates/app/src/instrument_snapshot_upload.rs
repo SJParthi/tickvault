@@ -14,6 +14,8 @@
 //! | `dhan-ntm-spot-<date>.json` | `dhan_universe::write_narrowed_spot_artifacts` |
 //! | `dhan-contracts-<date>.json` | `dhan_contract_universe::write_contract_artifact` (called from `dhan_universe::build_once`) |
 //! | `main-feed-backup-set-<date>.json` | `main_feed_backup::record_backup_set` (since 2026-12-24, Quote 68 step 5; written during the session, so the next morning's pass copies it) |
+//! | `fno-ban-list-<date>.json` | `fno_ban::job` (NSE's F&O ban list as read that day; copied once its day is over, see [`is_open_day_record`]) |
+//! | `dhan-overnight-<date>.json` | `overnight_changes::job` (what changed since the last session; rewritten after the open, so copied once its day is over too) |
 //!
 //! Each one is copied to
 //! `s3://tv-<env>-cold/instrument-snapshots/<date>/<file>.gz` through the
@@ -348,6 +350,26 @@ pub(crate) fn snapshot_artifact_date(file_name: &str) -> Option<&str> {
     crate::dhan_universe::sweepable_artifact_date(file_name)
 }
 
+/// The dated files that are rewritten during their own day: the F&O ban list
+/// as lists arrive, the overnight changes once prices are in, and the
+/// twice-subscribed contracts at each publication.
+const REWRITTEN_IN_THE_DAY: [&str; 3] = [
+    tickvault_common::fno_ban_list::FNO_BAN_RECORD_PREFIX,
+    tickvault_common::overnight_changes::OVERNIGHT_RECORD_PREFIX,
+    crate::main_feed_backup::BACKUP_SET_DATED_PREFIX,
+];
+
+/// Whether this is such a file whose day (`date`) is not over on `today_ist`.
+/// The first copy takes the plain key for good, so it is copied only once it
+/// can no longer change.
+#[must_use]
+fn is_open_day_record(file_name: &str, date: &str, today_ist: &str) -> bool {
+    date >= today_ist
+        && REWRITTEN_IN_THE_DAY
+            .iter()
+            .any(|prefix| file_name.starts_with(prefix))
+}
+
 /// `instrument-snapshots/<date>/<file_name>.gz`. `date` comes from
 /// [`snapshot_artifact_date`] (a validated `YYYY-MM-DD`) and `file_name` from
 /// the allowlisted artifact names, so the key holds no caller-chosen text.
@@ -525,6 +547,10 @@ fn list_snapshot_candidates(dir: &Path) -> std::io::Result<SnapshotListing> {
         Err(err) => return Err(err),
     };
     let mut listing = SnapshotListing::default();
+    let today = (chrono::Utc::now()
+        + chrono::TimeDelta::seconds(tickvault_common::constants::IST_UTC_OFFSET_SECONDS_I64))
+    .format("%Y-%m-%d")
+    .to_string();
     for entry in entries {
         let Ok(entry) = entry else {
             listing.unreadable += 1;
@@ -537,6 +563,9 @@ fn list_snapshot_candidates(dir: &Path) -> std::io::Result<SnapshotListing> {
         let Some(date) = snapshot_artifact_date(name) else {
             continue;
         };
+        if is_open_day_record(name, date, &today) {
+            continue;
+        }
         let path = entry.path();
         let Ok(meta) = entry.metadata() else {
             listing.unreadable += 1;
@@ -1192,6 +1221,44 @@ mod tests {
         assert_eq!(listing.unreadable, 0);
         let dates: Vec<String> = listing.candidates.into_iter().map(|c| c.date).collect();
         assert_eq!(dates, ["2026-10-20", "2026-10-21", "2026-10-22"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A record rewritten during its day is copied only once the day is over,
+    /// so the plain key never holds a morning "no list yet" version. The
+    /// overnight record and the twice-subscribed set are rewritten like the
+    /// ban list and were copied half done until 2026-12-24.
+    #[test]
+    fn test_is_open_day_record_holds_back_only_the_unfinished_records() {
+        for name in [
+            "fno-ban-list-2026-12-24.json",
+            "dhan-overnight-2026-12-24.json",
+            "main-feed-backup-set-2026-12-24.json",
+        ] {
+            assert_eq!(snapshot_artifact_date(name), Some("2026-12-24"), "{name}");
+            assert!(is_open_day_record(name, "2026-12-24", "2026-12-24"));
+            assert!(!is_open_day_record(name, "2026-12-24", "2026-12-25"));
+        }
+        let other = "dhan-contracts-2026-12-24.json";
+        assert!(!is_open_day_record(other, "2026-12-24", "2026-12-24"));
+
+        let dir = scratch_dir("openban");
+        for name in [
+            "fno-ban-list-2026-10-20.json",
+            "fno-ban-list-2999-01-01.json",
+            "dhan-overnight-2999-01-01.json",
+            "main-feed-backup-set-2999-01-01.json",
+        ] {
+            std::fs::write(dir.join(name), b"{}").unwrap();
+        }
+        let listing = list_snapshot_candidates(&dir).unwrap();
+        assert_eq!(listing.unreadable, 0);
+        let names: Vec<String> = listing
+            .candidates
+            .into_iter()
+            .map(|c| c.file_name)
+            .collect();
+        assert_eq!(names, ["fno-ban-list-2026-10-20.json"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

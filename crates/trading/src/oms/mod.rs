@@ -11,6 +11,8 @@
 //! - `reconciliation` — REST-based state sync
 //! - `exit_rules` — pure exit-order rules (slicing math, OCO/CNC-MTF
 //!   validation, MPP verdict classification, verify backoff ladder)
+//! - `freeze` — exchange freeze quantity: dated limits, one-order maximum,
+//!   cutting a bigger order into whole lots
 //! - `engine` — Orchestrator composing all sub-components
 //!
 //! # Architecture
@@ -38,6 +40,7 @@ pub mod dh904_backoff;
 pub mod engine;
 pub mod error_taxonomy;
 pub mod exit_rules;
+pub mod freeze;
 pub mod idempotency;
 pub mod margin_gate;
 pub mod order_readiness;

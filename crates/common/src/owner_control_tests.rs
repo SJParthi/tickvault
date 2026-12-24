@@ -1,0 +1,450 @@
+#![cfg(test)]
+//! Tests of the owner's trading buttons.
+
+use super::*;
+use proptest::prelude::*;
+use std::sync::atomic::AtomicUsize;
+
+const T0: i64 = 1_798_000_000 * NANOS_PER_SEC;
+
+static DIRS: AtomicUsize = AtomicUsize::new(0);
+
+fn dir() -> PathBuf {
+    let d = std::env::temp_dir().join(format!(
+        "tv-owner-control-{}-{}",
+        std::process::id(),
+        DIRS.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+fn started(d: &Path) -> OwnerControl {
+    let c = OwnerControl::new();
+    assert_eq!(c.load(&d.join("s.json"), T0), LoadedDoc::Absent);
+    c
+}
+
+fn healthy(c: &OwnerControl, now: i64) {
+    c.note_runtime(RuntimeReport {
+        at_ist_ns: now,
+        seq: c.seq(),
+        halt: RuntimeHalt::Owner,
+        loss_limit_broken: false,
+        open_positions: 0,
+    });
+}
+
+fn at(secs: i64) -> i64 {
+    T0 + secs * NANOS_PER_SEC
+}
+
+#[test]
+fn test_is_enabled_off_entry_block_blocks_nothing_and_every_press_is_refused() {
+    let c = OwnerControl::new();
+    assert!(!c.is_enabled());
+    assert_eq!(c.entry_block(Some(0), 1), None);
+    assert_eq!(c.entry_block(None, 1), None);
+    assert_eq!(c.apply(&Action::Stop, "a", T0), Err(Refusal::SwitchedOff));
+    assert!(!c.is_stopped(), "a refused press leaves no gate closed");
+}
+
+#[test]
+fn test_apply_stop_is_stopped_until_resume_and_old_signals_never_fire() {
+    let d = dir();
+    let c = started(&d);
+    let slot = c.strategy_slot("alpha");
+    assert_eq!(c.entry_block(slot, T0), None);
+    let a = c.apply(&Action::Stop, "r1", at(1)).unwrap();
+    assert!(a.saved && !a.repeated);
+    assert!(c.is_stopped());
+    assert_eq!(
+        c.entry_block(slot, i64::MAX - 1),
+        Some(EntryBlock::StoppedAll)
+    );
+    healthy(&c, at(2));
+    let r = c
+        .apply(&Action::Resume { seq: a.seq }, "r2", at(3))
+        .unwrap();
+    assert!(r.saved);
+    assert!(!c.is_stopped());
+    assert_eq!(
+        c.entry_block(slot, at(2)),
+        Some(EntryBlock::StoppedAll),
+        "a signal decided before the resume stays refused"
+    );
+    assert_eq!(c.entry_block(slot, at(3)), None);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn test_load_seq_and_snapshot_keep_a_stop_and_a_pause_across_a_restart() {
+    let d = dir();
+    let c = started(&d);
+    c.apply(&Action::Stop, "r1", at(1)).unwrap();
+    c.apply(
+        &Action::Pause {
+            recipe: "alpha".into(),
+        },
+        "r2",
+        at(2),
+    )
+    .unwrap();
+    let again = OwnerControl::new();
+    assert!(matches!(
+        again.load(&d.join("s.json"), at(9)),
+        LoadedDoc::Doc(_)
+    ));
+    assert!(again.is_stopped());
+    assert_eq!(again.seq(), 2);
+    let s = again.snapshot();
+    assert_eq!(s.doc.stop.map(|x| x.since_ist_ns), Some(at(1)));
+    assert_eq!(s.doc.paused.len(), 1);
+    // A new version of the strategy has the same name, so it stays paused.
+    let slot = again.strategy_slot("alpha");
+    healthy(&again, at(10));
+    again
+        .apply(&Action::Resume { seq: 2 }, "r3", at(10))
+        .unwrap();
+    assert_eq!(again.entry_block(slot, at(11)), Some(EntryBlock::Paused));
+    assert_eq!(again.entry_block(again.strategy_slot("beta"), at(11)), None);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn test_read_doc_unreadable_file_starts_stopped() {
+    for body in ["", "{}", "{\"version\":1}\n0000", "not json\nffff"] {
+        let d = dir();
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("s.json");
+        std::fs::write(&p, body).unwrap();
+        assert!(matches!(read_doc(&p), LoadedDoc::Unreadable(_)), "{body:?}");
+        let c = OwnerControl::new();
+        assert!(matches!(c.load(&p, T0), LoadedDoc::Unreadable(_)));
+        assert!(c.is_stopped(), "{body:?} must start stopped");
+        // The owner can still release it once the runtime is healthy.
+        healthy(&c, T0);
+        let seq = c.seq();
+        assert!(c.apply(&Action::Resume { seq }, "r", T0).is_ok());
+        assert!(matches!(read_doc(&p), LoadedDoc::Doc(_)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[test]
+fn test_write_doc_round_trips_and_one_flipped_byte_is_refused() {
+    let d = dir();
+    let p = d.join("s.json");
+    let doc = ControlDoc {
+        version: DOC_VERSION,
+        seq: 7,
+        ..ControlDoc::default()
+    };
+    write_doc(&p, &doc).unwrap();
+    assert_eq!(read_doc(&p), LoadedDoc::Doc(Box::new(doc)));
+    let mut bytes = std::fs::read(&p).unwrap();
+    let i = bytes.iter().position(|b| *b == b'7').unwrap();
+    bytes[i] = b'8';
+    std::fs::write(&p, bytes).unwrap();
+    assert!(matches!(read_doc(&p), LoadedDoc::Unreadable(_)));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn test_resume_refused_for_every_other_cause() {
+    let d = dir();
+    let c = started(&d);
+    let seq = c.apply(&Action::Stop, "r1", at(1)).unwrap().seq;
+    let resume = Action::Resume { seq };
+    assert_eq!(c.apply(&resume, "r2", at(2)), Err(Refusal::RuntimeSilent));
+    let report = |halt, loss| RuntimeReport {
+        at_ist_ns: at(2),
+        seq,
+        halt,
+        loss_limit_broken: loss,
+        open_positions: 0,
+    };
+    c.note_runtime(report(RuntimeHalt::Other, false));
+    assert_eq!(
+        c.apply(&resume, "r2", at(2)),
+        Err(Refusal::HaltedForOtherReason)
+    );
+    c.note_runtime(report(RuntimeHalt::Owner, true));
+    assert_eq!(c.apply(&resume, "r2", at(2)), Err(Refusal::LossLimitBroken));
+    c.note_runtime(report(RuntimeHalt::Owner, false));
+    assert_eq!(
+        c.apply(
+            &resume,
+            "r2",
+            at(2) + (RUNTIME_SILENT_SECS + 1) * NANOS_PER_SEC
+        ),
+        Err(Refusal::RuntimeSilent),
+        "an old report is no report"
+    );
+    assert!(c.is_stopped());
+    assert!(c.apply(&resume, "r2", at(2)).is_ok());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn test_late_resume_never_releases_a_newer_stop_and_a_repeat_is_harmless() {
+    let d = dir();
+    let c = started(&d);
+    let first = c.apply(&Action::Stop, "s1", at(1)).unwrap().seq;
+    let second = c.apply(&Action::Stop, "s2", at(2)).unwrap().seq;
+    healthy(&c, at(3));
+    assert_eq!(
+        c.apply(&Action::Resume { seq: first }, "r1", at(3)),
+        Err(Refusal::StaleView)
+    );
+    assert!(c.is_stopped());
+    c.apply(&Action::Resume { seq: second }, "r2", at(3))
+        .unwrap();
+    let again = c.apply(&Action::Stop, "s2", at(4)).unwrap();
+    assert!(again.repeated);
+    assert!(!c.is_stopped(), "a re-sent old stop does not stop again");
+    assert_eq!(c.entry_block(c.strategy_slot("a"), at(5)), None);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn test_needs_save_unsaved_stop_holds_and_retry_save_writes_it_but_unsaved_resume_does_not_release()
+{
+    let d = dir();
+    std::fs::create_dir_all(&d).unwrap();
+    let c = started(&d.join("sub"));
+    // A file where the folder should be: every save fails.
+    std::fs::write(d.join("sub"), "x").unwrap();
+    let a = c.apply(&Action::Stop, "s1", at(1)).unwrap();
+    assert!(!a.saved);
+    assert!(c.needs_save() && c.is_stopped());
+    assert!(!c.retry_save());
+    healthy(&c, at(2));
+    assert_eq!(
+        c.apply(&Action::Resume { seq: a.seq }, "r1", at(2)),
+        Err(Refusal::NotSaved)
+    );
+    assert!(c.is_stopped());
+    std::fs::remove_file(d.join("sub")).unwrap();
+    assert!(c.retry_save());
+    assert!(!c.needs_save());
+    match read_doc(&d.join("sub").join("s.json")) {
+        LoadedDoc::Doc(doc) => assert!(doc.stop.is_some()),
+        other => panic!("{other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn test_finish_close_ends_only_its_own_close_and_close_pending_clears() {
+    let d = dir();
+    let c = started(&d);
+    c.note_runtime(RuntimeReport {
+        at_ist_ns: at(1),
+        seq: 0,
+        halt: RuntimeHalt::None,
+        loss_limit_broken: false,
+        open_positions: 3,
+    });
+    c.apply(&Action::CloseAll, "c1", at(1)).unwrap();
+    assert!(c.is_stopped(), "close everything also stops");
+    assert_eq!(c.close_pending(), Some(at(1)));
+    c.apply(&Action::CloseAll, "c2", at(2)).unwrap();
+    assert_eq!(
+        c.close_pending(),
+        Some(at(1)),
+        "a second press joins the first"
+    );
+    assert!(!c.finish_close(at(2), CloseOutcome::Flat, at(3)));
+    assert!(c.finish_close(at(1), CloseOutcome::Flat, at(3)));
+    assert_eq!(c.close_pending(), None);
+    assert!(c.needs_save());
+    let close = c.snapshot().doc.close.unwrap();
+    assert_eq!(close.open_at_request, Some(3));
+    assert_eq!(close.outcome, Some(CloseOutcome::Flat));
+    assert!(c.is_stopped(), "a finished close stays stopped");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn test_strategy_slot_full_table_blocks_unknown_names_only_while_enabled() {
+    let d = dir();
+    let c = started(&d);
+    for i in 0..MAX_STRATEGY_SLOTS {
+        assert_eq!(c.strategy_slot(&format!("s{i}")), Some(i));
+    }
+    assert_eq!(c.strategy_slot("s3"), Some(3));
+    assert_eq!(c.strategy_slot("extra"), None);
+    assert_eq!(c.entry_block(None, at(1)), Some(EntryBlock::Paused));
+    assert_eq!(
+        c.apply(
+            &Action::Pause {
+                recipe: "extra".into()
+            },
+            "p",
+            at(1)
+        ),
+        Err(Refusal::TooManyStrategies)
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn test_register_strategy_and_is_running_tell_a_mistyped_name() {
+    let c = OwnerControl::new();
+    let slot = c.register_strategy("alpha");
+    assert_eq!(slot, c.strategy_slot("alpha"));
+    assert!(c.is_running("alpha"));
+    assert!(!c.is_running("alhpa"));
+    // A name only a pause used has a slot and still is not running.
+    assert!(c.strategy_slot("alhpa").is_some());
+    assert!(!c.is_running("alhpa"));
+}
+
+/// Regression (2026-12-24): a save stuck on a slow disk holds the lock, and
+/// the order runtime waited behind it to report the end of a close.
+#[test]
+fn test_regression_finish_close_never_waits_behind_a_stuck_save() {
+    let d = dir();
+    let c = started(&d);
+    c.apply(&Action::CloseAll, "c1", at(1)).unwrap();
+    let held = c.lock();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        s.spawn(|| tx.send(c.finish_close(at(1), CloseOutcome::Flat, at(2))));
+        let answer = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(held);
+        assert_eq!(answer, Ok(false), "not ended, and not waited for");
+    });
+    assert_eq!(c.close_pending(), Some(at(1)), "still asked for");
+    assert!(c.finish_close(at(1), CloseOutcome::Flat, at(3)));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn test_apply_resume_says_when_it_ends_an_unfinished_close() {
+    let d = dir();
+    let c = started(&d);
+    let seq = c.apply(&Action::CloseAll, "c1", at(1)).unwrap().seq;
+    healthy(&c, at(2));
+    let r = c.apply(&Action::Resume { seq }, "r1", at(2)).unwrap();
+    assert!(r.close_dropped);
+    assert_eq!(c.close_pending(), None);
+    let seq = c.apply(&Action::Stop, "s1", at(3)).unwrap().seq;
+    healthy(&c, at(4));
+    let r = c.apply(&Action::Resume { seq }, "r2", at(4)).unwrap();
+    assert!(!r.close_dropped);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn test_valid_token_refuses_shell_and_path_characters() {
+    assert!(valid_token("gap-up_v2.1", 64));
+    for bad in ["", "a b", "a/b", "a;b", "a\"b", "é", "a\n"] {
+        assert!(!valid_token(bad, 64), "{bad:?}");
+    }
+    assert!(!valid_token(&"a".repeat(65), 64));
+}
+
+#[test]
+fn test_note_runtime_and_runtime_report_age_and_clock_step() {
+    let c = OwnerControl::new();
+    assert_eq!(c.runtime(at(0)), None, "never reported");
+    healthy(&c, at(0));
+    assert!(c.runtime(at(RUNTIME_SILENT_SECS)).is_some());
+    assert_eq!(c.runtime(at(RUNTIME_SILENT_SECS + 1)), None);
+    assert_eq!(
+        c.runtime(at(-RUNTIME_SILENT_SECS - 1)),
+        None,
+        "clock stepped back"
+    );
+}
+
+#[test]
+fn test_action_as_str_scope_and_refusal_plain_have_words() {
+    for (a, name, scope) in [
+        (Action::Stop, "stop", "all"),
+        (Action::CloseAll, "close-all", "all"),
+        (Action::Resume { seq: 1 }, "resume", "all"),
+        (Action::Pause { recipe: "x".into() }, "pause", "x"),
+        (
+            Action::Unpause {
+                recipe: "x".into(),
+                seq: 1,
+            },
+            "unpause",
+            "x",
+        ),
+    ] {
+        assert_eq!((a.as_str(), a.scope()), (name, scope));
+    }
+    assert!(Refusal::NotSaved.plain().contains("stays"));
+}
+
+proptest! {
+    /// Any order of presses, repeats, restarts and failed reports: the gate
+    /// is closed exactly while the last word was a stop, and a restart reads
+    /// the same state back.
+    #[test]
+    fn proptest_presses_in_any_order_agree_with_a_simple_model(
+        ops in proptest::collection::vec((0u8..7, 0u8..4, any::<bool>()), 1..40)
+    ) {
+        let d = dir();
+        let path = d.join("s.json");
+        let mut c = OwnerControl::new();
+        c.load(&path, T0);
+        let (mut stopped, mut paused) = (false, [false; 3]);
+        let mut seen: Vec<String> = Vec::new();
+        for (i, (op, pick, stale)) in ops.into_iter().enumerate() {
+            let now = at(i as i64 * 10 + 10);
+            let name = format!("s{}", pick % 3);
+            let k = usize::from(pick % 3);
+            healthy(&c, now);
+            let seq = if stale { c.seq().wrapping_sub(1) } else { c.seq() };
+            let id = format!("r{i}");
+            match op {
+                0 => { c.apply(&Action::Stop, &id, now).unwrap(); stopped = true; }
+                1 => {
+                    let r = c.apply(&Action::Resume { seq }, &id, now);
+                    prop_assert_eq!(r.is_ok(), stopped && !stale);
+                    if r.is_ok() { stopped = false; }
+                }
+                2 => {
+                    c.apply(&Action::Pause { recipe: name }, &id, now).unwrap();
+                    paused[k] = true;
+                }
+                3 => {
+                    let r = c.apply(&Action::Unpause { recipe: name, seq }, &id, now);
+                    prop_assert_eq!(r.is_ok(), paused[k] && !stale);
+                    if r.is_ok() { paused[k] = false; }
+                }
+                4 => {
+                    c = OwnerControl::new();
+                    c.load(&path, now);
+                }
+                5 => { c.apply(&Action::CloseAll, &id, now).unwrap(); stopped = true; }
+                _ => if let Some(old) = seen.last() {
+                    let before = c.seq();
+                    let r = c.apply(&Action::Stop, old, now).unwrap();
+                    prop_assert!(r.repeated);
+                    prop_assert_eq!(c.seq(), before);
+                },
+            }
+            if op == 0 || op == 5 { seen.push(id); }
+            prop_assert_eq!(c.is_stopped(), stopped);
+            let later = now + 1;
+            for (j, p) in paused.iter().enumerate() {
+                let slot = c.strategy_slot(&format!("s{j}"));
+                let want = if stopped {
+                    Some(EntryBlock::StoppedAll)
+                } else if *p {
+                    Some(EntryBlock::Paused)
+                } else {
+                    None
+                };
+                prop_assert_eq!(c.entry_block(slot, later), want);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

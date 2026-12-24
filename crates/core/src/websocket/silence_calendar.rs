@@ -213,6 +213,15 @@ pub fn session_clock_now() -> SessionClock {
             muhurat_window: clock.muhurat_window,
         };
     }
+    // A market-wide halt we are told to sit out reads like a shut market: a
+    // redial for silence alone would only drop a healthy socket. The ping
+    // watchdog and every close code are judged elsewhere, unchanged. One
+    // atomic load unless `[market_halt] pause_silence_checks` is on.
+    if tickvault_common::market_halt::SWITCH
+        .pauses_silence_checks(unix_secs.saturating_add(IST_UTC_OFFSET_SECONDS_I64))
+    {
+        return SessionClock::ZERO;
+    }
     let clock = session_clock_at(
         unix_secs,
         secs_of_day,
@@ -308,7 +317,12 @@ pub fn session_clock_at(
     cache: &AtomicU64,
 ) -> SessionClock {
     let schedule = day_schedule_cached(unix_secs, calendar, cache);
-    if schedule.trading || schedule.in_muhurat(secs_of_day) {
+    // The break of a drill day in two parts is shut like any closed hour. The
+    // calendar is asked only inside a special session (O(1), two hash probes).
+    if schedule.trading
+        || (schedule.in_muhurat(secs_of_day)
+            && !calendar.is_some_and(|c| c.in_session_break_at(unix_secs)))
+    {
         SessionClock {
             secs_of_day,
             muhurat_window: schedule.muhurat,
@@ -546,6 +560,71 @@ mod tests {
             session_secs_of_day_at(SATURDAY_10AM_UNIX, TEN_AM, Some(&calendar), &cache),
             NON_TRADING_DAY_SECS_OF_DAY_IST
         );
+    }
+
+    /// 2026-12-24: the break of a drill day in two parts is shut; both parts
+    /// are open and the hours around them are shut.
+    #[test]
+    fn test_the_break_of_a_drill_day_is_shut_and_both_parts_are_open() {
+        use tickvault_common::special_days::{
+            SpecialDayEntry, SpecialDayKind, SpecialSessionsConfig,
+        };
+        let cfg = TradingConfig {
+            market_open_time: "09:00:00".to_string(),
+            market_close_time: "15:30:00".to_string(),
+            order_cutoff_time: "15:29:00".to_string(),
+            data_collection_start: "09:00:00".to_string(),
+            data_collection_end: "15:30:00".to_string(),
+            timezone: "Asia/Kolkata".to_string(),
+            max_orders_per_second: 10,
+            nse_holidays: vec![],
+            muhurat_trading_dates: vec![tickvault_common::config::MuhuratTradingEntry {
+                date: "2026-05-16".to_string(),
+                name: "Drill".to_string(),
+                session_start_ist: "09:15".to_string(),
+                session_end_ist: "12:30".to_string(),
+            }],
+            nse_mock_trading_dates: vec![],
+        };
+        let special = SpecialSessionsConfig {
+            days: vec![SpecialDayEntry {
+                date: "2026-05-16".to_string(),
+                kind: SpecialDayKind::Drill,
+                circular: "NSE/TEST".to_string(),
+                break_start_ist: "10:00".to_string(),
+                break_end_ist: "11:30".to_string(),
+            }],
+            ..SpecialSessionsConfig::default()
+        };
+        let calendar = TradingCalendar::from_config(&cfg)
+            .and_then(|c| c.with_special_days(&special))
+            .expect("test calendar builds");
+        let midnight_utc = chrono::NaiveDate::from_ymd_opt(2026, 5, 16)
+            .and_then(|d| d.and_hms_opt(0, 0, 0))
+            .expect("date")
+            .and_utc()
+            .timestamp()
+            - IST_UTC_OFFSET_SECONDS_I64;
+        // One cache for the whole day, as in production.
+        let cache = AtomicU64::new(0);
+        for (secs, open) in [
+            (33_299_u32, false),
+            (33_300, true),
+            (35_999, true),
+            (36_000, false),
+            (41_399, false),
+            (41_400, true),
+            (44_999, true),
+            (45_000, false),
+        ] {
+            let clock = session_clock_at(
+                midnight_utc + i64::from(secs),
+                secs,
+                Some(&calendar),
+                &cache,
+            );
+            assert_eq!(clock != SessionClock::ZERO, open, "{secs}");
+        }
     }
 
     #[test]

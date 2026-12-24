@@ -243,6 +243,46 @@ name = "Mock Trading Session 11"
 date = "2026-12-05"
 name = "Mock Trading Session 12"
 
+# Special market days (crates/common/src/special_days.rs).
+#
+# A weekend day with a normal full session, or a drill day traded in two parts,
+# needs TWO rows, both typed from the NSE circular:
+#   1. its trading.muhurat_trading_dates row above (date and times). That
+#      row starts the box, freezes deploys and arms the alarms, and terraform's
+#      muhurat_sessions must carry the same line, then be applied.
+#   2. its row here, saying what kind of day it is.
+#
+#   [[special_sessions.days]]
+#   date = "YYYY-MM-DD"
+#   kind = "full_day"            # row 1 must say 09:00 to 15:45
+#   circular = "NSE/..."
+#
+#   [[special_sessions.days]]
+#   date = "YYYY-MM-DD"
+#   kind = "drill"               # row 1 runs from the first open to the last close
+#   circular = "NSE/..."
+#   break_start_ist = "10:00"
+#   break_end_ist = "11:30"
+#
+# The app stays quiet in the break of a drill day. The AWS market-hours
+# liveness alarms do not know the break: they stay armed from 20 minutes after
+# row 1's start to its end, so a page during the break can be false.
+#
+# A trading day the exchange cut short needs only a row here, with
+# kind = "cut_short": it then never counts as "yesterday". A row that is
+# incomplete or contradicts the other lists stops the config from loading.
+#
+# order_rules_enabled = true refuses NEW paper entries on a mock day, outside
+# the trading windows of a Muhurat or drill day, and for every strategy with no
+# "trade" rule on such a day. Exits always go out. Rule per strategy:
+#
+#   [[special_sessions.strategy_rules]]
+#   strategy = "<recipe name>"
+#   muhurat = "no_entry"         # or "trade"
+#   drill = "no_entry"           # or "trade"
+[special_sessions]
+order_rules_enabled = false
+
 [dhan]
 websocket_url = "wss://api-feed.dhan.co"
 order_update_websocket_url = "wss://api-order-update.dhan.co"
@@ -570,6 +610,19 @@ brutex_export_enabled = true
 # error), it never stops the boot. Removing 2026-11-20 later (PR-6) also needs
 # crates/app/tests/held_day_paths_guard.rs changed, which pins this line.
 held_days = ["2026-11-20"]
+# 2026-12-24: order rows used to leave this disk only after 90 days. From
+# 16:02 IST each trading day the order tables of the day go to
+# order-records/<day>/ in the cold bucket with a seal naming row counts and
+# SHA-256, a changed paper-book safety file goes to state-backup/ within about
+# a minute, and once a month one old day is read back and compared. Create-only:
+# nothing is dropped, overwritten or deleted. false stops all three.
+order_records_enabled = true
+# The read-back also loads a sample into scratch tables (restore_drill_*,
+# dropped again) in the live QuestDB. Off until one run has been watched.
+order_restore_load_enabled = false
+# Only during a recovery: IST days whose order rows are put back from their
+# sealed copy (docs/runbooks/aws-disaster-recovery.md section 5b).
+restore_order_days = []
 
 # [valkey] section DELETED in #O4 (2026-05-24). Valkey removed from
 # the runtime; the dual-instance lock moved to AWS SSM Parameter Store
@@ -885,7 +938,7 @@ segment     = "IDX_I"
 [scoreboard]
 enabled                 = true
 telegram_enabled        = true
-coverage_detail_rows    = true   # per-instrument detail rows (populated by PR-4)
+coverage_detail_rows    = false  # RETIRED: nothing has filled feed_coverage_daily since 2026-07-18; see [contract_quality]
 presence_fold_enabled   = true   # hot-path presence fold (lands in PR-4)
 trigger_secs_of_day_ist = 57000  # 15:50:00 IST (Wave-19A: 5 min past 15:45 close)
 
@@ -934,11 +987,11 @@ socket_close_arm = false
 # to apply. Off until the operator turns it on (step 4). Frames received before
 # the first boot with it on stay in `market_depth`; turn it on at a pre-market
 # boot. Turning it off again sends everything back to `market_depth`.
-# Common-runtime note (2026-10-12, deep audit HOT-6): production turns this on
-# (config/production.toml), so a Mac runs the 10-row-per-packet shape while the
-# server runs the 2-row one. Both are DHAT-gated in
-# crates/app/tests/dhat_live_ingest_seam.rs; set it true here to profile the
-# server's shape. Never in local.toml: it is deployed and wins over production.
+# Common-runtime note (deep audit HOT-6): production.toml turns this on, and it
+# is loaded unless TV_ENVIRONMENT (or ENVIRONMENT) says dev or local, so a plain
+# `make run` writes the server's 2-row shape and a dev/local run the 10-row one.
+# local.toml does not set it. Both shapes are DHAT-gated in
+# crates/app/tests/dhat_live_ingest_seam.rs.
 [depth_storage]
 array_rows = false
 
@@ -954,8 +1007,8 @@ tick_quotes_from = ""
 
 # Plan ITEM DT (owner 2026-10-30): our own ILP encoder for tick rows.
 # OFF = the questdb-rs library writes and sends them, as before. Production
-# turns it on (config/production.toml, plan PF-1, 2026-11-06); a Mac keeps the
-# library path unless you set it true here to profile the server's path.
+# turns it on (config/production.toml, plan PF-1, 2026-11-06), loaded unless
+# TV_ENVIRONMENT says dev or local; local.toml does not set it.
 [tick_storage]
 own_ilp_encoder = false
 
@@ -1082,6 +1135,12 @@ subscribe_reconcile_auto_resubscribe = false
 # Traders account. Flipping false + restart is the instant rollback switch.
 cas_feed_enabled = false
 
+# A cut or missing Nifty Total Market list (more than a quarter of its names
+# gone) shrinks the day's stock recording. OFF: it is only reported, by name.
+# true: the last good day's members are added back first, so the recording does
+# not shrink. The index membership table then also carries those names that day.
+short_spot_list_uses_last_good = false
+
 # ===========================================================================
 # Daily timeframe-consistency verifier (operator directive 2026-07-13 —
 # "how will you guarantee that all our defined timeframes internally are
@@ -1125,12 +1184,284 @@ band_bps = 1000
 participation_bps = 2500
 max_fill_seconds = 60
 event_channel_capacity = 4096
+# Run a recipe on its own session: candles cut from 09:15, the "candle time is
+# finished for everyone" and clock bells, and its square-off time. OFF: a recipe
+# with a session block, or a 2, 4, 10, 30 or 60 minute candle, is refused.
+session_bells = false
+# Refuse a new paper entry whose fill window does not end before its own
+# contract stops trading (15:30 for an index option on its expiry day, 15:45
+# for the rest), or whose closing time is not known. Exits always go out.
+contract_close_gate = false
+# Restart with a paper trade open. OFF. When on, after a restart: the chain is
+# told what the paper book still holds, so exits and price marks work; no new
+# entry goes out until the book matches today's order rows; a held trade is
+# watched against its order's stop and target, and one passed meanwhile is
+# closed at the price now; orders the last run never finished are closed as
+# lost and a lost exit is sent again until the trade is closed.
+restart_safe = false
+# Load stored history into the strategy before 09:00 and take no new entry on a
+# stock that is not ready. Exits always pass.
+require_warm_history = false
+# Take no new entry on a stock once a candle with missing or late ticks reached
+# the strategy today. Exits always pass.
+refuse_dirty_indicator_state = false
+# No NEW paper trade in an option whose price is not updating (owner 2026-12-24,
+# daily-universe rule file section 28.9): its newest packet must be at most
+# option_entry_max_quiet_secs old (1 to 10), and its packets must have come for
+# option_entry_steady_secs (at least twice that, at most 60) with no longer
+# silence. Always on: 0 is refused at boot. Exits always go out; shares and
+# indices are not judged.
+option_entry_max_quiet_secs = 5
+option_entry_steady_secs = 10
 
 # brutex's own Greeks and strike-ladder code (owner 2026-12-24, strategy-host
 # lock section 3.1). OFF = nothing of it runs. On = one check against known
 # answers at boot, logged only. No order and no tick path uses it.
 [brutex_tools]
 enabled = false
+
+# ===========================================================================
+# NSE's daily F&O ban list (stocks in which no NEW futures or options position
+# may be opened). enabled = the read-only job: it reads
+# data/instrument-cache/fo_secban_DDMMYYYY.csv when that file is there, checks
+# it, saves the day's record (copied to the cold bucket next morning) and shows
+# it on /dashboard. fetch = also download the file from base_url; OFF until the
+# owner's dated line is in no-rest-except-live-feed-2026-06-27.md and the
+# address has been seen to answer this server. block_new_entries = refuse new
+# PAPER entries in a banned stock, and in every stock while the list is not
+# known; exits always pass, index options are never on the list. Never touches
+# a real order.
+# ===========================================================================
+[fno_ban]
+enabled = true
+fetch = false
+block_new_entries = false
+base_url = "https://nsearchives.nseindia.com/archives/fo/sec_ban"
+
+# ===========================================================================
+# Contract facts: strike, call/put, expiry, lot and days left of every
+# contract, from the morning contract file. The file always labels the paper
+# profit and order rows; these switches decide what is checked.
+#
+# entry_checks: refuse a NEW paper entry whose contract is not in today's
+# file, is expired, has another lot or is not whole lots, a stock option on
+# its own expiry day, or an index option outside sessions_to_expiry. Exits
+# are never checked. OFF: it changes what a paper order does.
+# sessions_to_expiry: all | 0 | 1 | 2 | 3-4 | 5+ (index options only).
+# lot_trade_check: after the close, compare each lot with the day's traded
+# volumes. Read-only; one log line.
+# ===========================================================================
+[contract_facts]
+entry_checks = false
+sessions_to_expiry = "all"
+lot_trade_check = true
+
+# ===========================================================================
+# The daily data-quality mark of every instrument, and the gate that reads it.
+# report_enabled: after the close (16:02 IST) each instrument gets one mark for
+#   the day (OK / USABLE / BAD / UNKNOWN) and a list of the times it was blind,
+#   in contract_quality_daily and contract_holes. Reads candles only.
+# gate_enabled: OFF. When on, a NEW paper entry is refused in an instrument
+#   that is not on a live socket now or was BAD last session. Exits always pass.
+# gate_blocks_unknown: with the gate on, also refuse a contract with no usable
+#   mark. Thin options are often UNKNOWN, so the owner may set this false.
+# min_needed_live_pct: with the gate on, no new entry while fewer than this
+#   share of the strategy's instruments are live.
+# ===========================================================================
+[contract_quality]
+report_enabled = true
+gate_enabled = false
+gate_blocks_unknown = true
+min_needed_live_pct = 100
+needed_quiet_secs = 300
+
+# Exit watch for the paper chain above. OFF. When on: every open paper
+# position is watched each traded second for its order's stop and target and
+# its recipe's settings.live_exits rules; an exit that fired, was refused or
+# filled short is priced again from the newest trade until nothing is left;
+# everything is squared off from 15:10 and whatever is open at 15:30 is
+# written down as not closed. Turning it on needs the owner's dated words
+# first: his 2026-11-12 rule cancels an unfilled remainder after 60 seconds.
+[live_fill.exit_watch]
+enabled = false
+window_secs = 15
+square_off_secs_of_day_ist = 54600
+last_exit_secs_of_day_ist = 55800
+require_stop = true
+stuck_secs = 30
+
+# ===========================================================================
+# Exchange freeze quantity on the PAPER order path. OFF.
+# When on: a new paper entry above the most one order may carry
+# (floor(freeze / lot) x lot), not whole lots, or with no known limit is
+# refused; a bigger paper exit is cut into whole-lot orders and never refused;
+# and every piece counts against the order limits. The numbers come ONLY from
+# files the operator puts in freeze_files_dir (nothing is downloaded and no
+# number is in the code):
+#   qtyfreeze-YYYY-MM-DD.csv  NSE's qtyfreeze.csv, named with its first session
+#   dated-<any name>.tsv      tab separated: index, effective_from,
+#                             freeze_qty_units (optional exchange column:
+#                             NSE_FNO or BSE_FNO)
+# With no usable file, or before the day's contract list is on disk, new F&O
+# paper entries are refused and exits still go out.
+# ===========================================================================
+[freeze_limits]
+enabled = false
+freeze_files_dir = "data/freeze-limits"
+freeze_max_age_days = 35
+exit_reserve_orders = 25
+
+# ===========================================================================
+# Market-wide halt (NIFTY or SENSEX 10 / 15 / 20 percent from the previous
+# close, or a stop the owner marks). `enabled` runs a once-a-second look-out:
+# it logs, writes one market_halt_events row per change, answers
+# GET /api/market-halt and takes the owner's command by POST. It changes
+# nothing by itself. The two switches below change behaviour and ship OFF:
+#   guard_paper_orders   refuse new PAPER entries unless the market is known to
+#                        be open; send a paper exit the halt swallowed once,
+#                        after trading is back. Exits are never blocked.
+#   pause_silence_checks while halted, stop the time-only socket redial, the
+#                        no-candle page and the quiet-instrument page. Needs a
+#                        dated owner note in the two websocket / noise locks.
+# Until the rule table is filled the levels are not watched and the state stays
+# "unknown" (which refuses entries when guarded).
+# ===========================================================================
+[market_halt]
+enabled = true
+guard_paper_orders = false
+pause_silence_checks = false
+warn_percent = 8
+# The exchange page or circular the rows were read from, and the day a person
+# read it (YYYY-MM-DD). Empty = the rows are not used.
+rules_source = ""
+rules_checked_on = ""
+# NOT VERIFIED. A web search on 2026-12-24 reported these rows from
+# https://www.nseindia.com/products-services/equity-market-circuit-breakers ;
+# the page itself could not be opened. Read it, correct the rows, remove the
+# comment marks, and fill the two lines above.
+# rules = [
+#   { move_percent = 10, from_ist = "09:15", until_ist = "13:00", halt_minutes = 45, auction_minutes = 15 },
+#   { move_percent = 10, from_ist = "13:00", until_ist = "14:30", halt_minutes = 15, auction_minutes = 15 },
+#   { move_percent = 10, from_ist = "14:30", until_ist = "15:30", trading_goes_on = true },
+#   { move_percent = 15, from_ist = "09:15", until_ist = "13:00", halt_minutes = 105, auction_minutes = 15 },
+#   { move_percent = 15, from_ist = "13:00", until_ist = "14:00", halt_minutes = 45, auction_minutes = 15 },
+#   { move_percent = 15, from_ist = "14:00", until_ist = "15:30", rest_of_day = true },
+#   { move_percent = 20, from_ist = "09:15", until_ist = "15:30", rest_of_day = true },
+# ]
+
+# ===========================================================================
+# What changed overnight: every session morning, compare today's contract and
+# share files with the last session's (splits, relabelled strikes, new lot
+# sizes, changed or reused ids, vanished expiries, new names or ISINs) and save
+# data/instrument-cache/dhan-overnight-<date>.json. enabled = that compare,
+# files only (each day's files as written before 15:30 IST, kept as links in
+# data/instrument-cache/overnight-morning/). price_check = also compare the broker's previous close with our
+# own last saved price, once just after the open (two bounded database reads).
+# The two limits are OUR choice, in basis points, not an exchange rule.
+# block_new_entries = refuse new PAPER entries in a changed or unchecked name;
+# exits always pass. Clear a name by hand by writing it on a line of
+# data/instrument-cache/overnight-cleared-<date>.txt. The ex-date list is read
+# from data/instrument-cache/corporate_actions.ref when someone puts it there
+# (brutex's own reference-table format); nothing is downloaded. No real order
+# is ever touched and nothing pages.
+# ===========================================================================
+[overnight_check]
+enabled = true
+price_check = true
+block_new_entries = false
+price_basis_limit_bps = 300
+price_jump_limit_bps = 1000
+
+# ===========================================================================
+# The exchange's price rules on PAPER orders. All three checks are OFF: each
+# changes what a paper order does. None ever stops an exit; a check that is on
+# but has no file or no numbers refuses NEW entries by name.
+#
+# report: each morning read NSE's contract file of the previous session,
+#   data/price-bands/NSE_FO_contract_DDMMYYYY.csv.gz, if it is there, and log
+#   which contracts have a band. Nothing downloads it: a new download needs a
+#   dated owner line in the no-REST rule first.
+# check_daily_band: keep every limit inside the contract's daily low and high.
+# check_recent_trades: refuse an entry too far from the last 30 s of trades.
+#   Numbers: brutex 7a5428d3, common-fill-v26 tape.rs lpp_check (Rs 20 up to
+#   Rs 50, else 40%) and int34.rs (every option since 2023-03-31). Check them
+#   against NSE's current circular before real money.
+# check_stock_move: no new position in a stock's options near a band step, or
+#   while Dhan's file marks the stock as under surveillance. The steps go in
+#   order, in basis points, the last one repeating; they stay empty (= refuses)
+#   until read from NSE's current circular (NSE/FAOP/63405 or a later one).
+# ===========================================================================
+[price_bands]
+report = true
+check_daily_band = false
+check_recent_trades = false
+check_stock_move = false
+stock_band_steps_bps = []
+stock_near_step_bps = 0
+
+[[price_bands.recent_trades_rules]]
+from = "2023-03-31"
+low_price_rupees = 50
+low_price_distance_rupees = 20
+distance_percent = 40
+
+# ===========================================================================
+# Strike rules: a paper order may name its option by a rule ("CE ATM",
+# "PE ITM-1", "CE PREMIUM 5000 MISS 500") instead of by its id. The strategy
+# names the rule; tickvault finds the listed contract or refuses by name.
+#
+# enabled: OFF. It changes what a paper order does. Exits never need it.
+# max_price_age_secs: oldest index/share price, last trade or quote a pick may
+#   use. 60 is the fill window above. 0 refuses every rule.
+# max_spread_bps: widest bid-ask gap for a PREMIUM rule. 0 = not decided yet,
+#   so premium rules refuse; ATM/ITM/OTM rules do not read it.
+# daily_check: each morning compare the strike lists with the last ones and
+#   with the fixed NIFTY/BANKNIFTY/SENSEX gaps. Read-only; log lines only.
+# ===========================================================================
+[strike_rules]
+enabled = false
+max_price_age_secs = 60
+max_spread_bps = 0
+daily_check = true
+
+# ===========================================================================
+# The owner's trading buttons: stop all, pause one strategy, close everything,
+# resume. PRACTICE trading only. OFF: every button is refused and no paper
+# order changes. ON: a stop or pause refuses new paper entries, exits always
+# pass, and the state is kept in data/state/owner-control.json across a
+# restart and the 16:00 reset; a damaged file starts STOPPED.
+# ===========================================================================
+[trading_control]
+enabled = false
+
+# ===========================================================================
+# One position book, one score and one stop per PAPER strategy. OFF.
+# On: every strategy is told what really happened to each of its orders; a
+# strategy cannot open a contract (or the same stock, expiry and call/put)
+# another strategy holds, and cannot close another strategy's trade; each one
+# stops opening trades at its own daily loss. Closing is never stopped.
+# A strategy not listed here, or with a limit of 0, opens nothing.
+# The list order is the priority. At most 4. Example:
+#   [[strategy_books.strategy]]
+#   name = "the recipe's name"
+#   daily_loss_limit_rupees = 0
+#   entries_off = false
+# ===========================================================================
+[strategy_books]
+enabled = false
+
+# ===========================================================================
+# The strategies' trade diary (2026-12-24). Read-only: it writes down what the
+# paper chain above did and never places, changes or refuses an order.
+# strategy_trades: one row when a paper trade opens, one when it is over, one
+# per strategy a day, and one "not_running" row on a day no strategy ran (so an
+# empty table never looks like a quiet day). strategy_bar_values: what the
+# strategy saw on each finished candle, at most bar_rows_per_day_max a day.
+# ===========================================================================
+[trade_diary]
+enabled = true
+save_bar_values = true
+bar_rows_per_day_max = 500000
 
 # ===========================================================================
 # 🔷 DHAN order-update WS paper-mode push channel (operator directive
@@ -1280,3 +1611,113 @@ rest_self_cap_per_sec = 5
 # ===========================================================================
 [exit_orders]
 enabled = false
+
+# ===========================================================================
+# Fees on paper orders and profit after fees (feature item 31, 2026-12-24).
+# Every paper fill's brokerage, exchange charge, SEBI fee, STT, stamp duty and
+# GST are worked out, stored beside it (order_leg_pnl, live_order_events) and
+# taken off the day's profit. Paper only; it never places or stops an order.
+#
+# net_loss_stop = true would make the daily loss stop (and tv_daily_pnl) read
+# profit AFTER fees, and refuse new entries (never exits) once a fee is
+# unknown. That changes a risk rule: it stays false until the owner says yes.
+#
+# Rates are paise per crore rupees of premium: 0.15% = Rs 15,000 a crore =
+# 1_500_000. A card refuses to price after `valid_until`, or while
+# `unverified` is not empty; the start-up log says so, and also when
+# `last_checked` is over `stale_after_days` old. To correct a card, raise
+# `revision`; for a rate that changes from a date, ADD a card with the new
+# `effective_from` (never edit the old one: old days keep their old rates).
+# `valid_until` is OUR re-check date (the end of the tax year, because STT
+# last changed on 1 April), not an exchange date.
+# ===========================================================================
+[charges]
+enabled = true
+net_loss_stop = false
+stale_after_days = 30
+
+[[charges.rate_cards]]
+segment = "NSE_FNO"
+effective_from = "2026-04-01"
+valid_until = "2027-03-31"
+last_checked = "2026-10-16"
+revision = 1
+brokerage_paise_per_order = 2_000
+exchange_paise_per_crore = 355_300
+sebi_paise_per_crore = 1_000
+stt_sell_paise_per_crore = 1_500_000
+stamp_buy_paise_per_crore = 30_000
+gst_bps = 1_800
+unverified = ""
+sources = [
+    "Brokerage Rs 20 an executed F&O order; GST 18% on brokerage + exchange charge + SEBI fee: https://dhan.co/pricing/ (read 13 and 15 Oct 2026)",
+    "Exchange charge Rs 3,552.99 + investor protection Rs 0.01 a crore of premium, each side, from 1 Mar 2026: https://nsearchives.nseindia.com/content/circulars/FA73061.pdf",
+    "SEBI fee Rs 10 a crore, each side: https://nsearchives.nseindia.com/content/circulars/FA40632.pdf",
+    "STT 0.15% of premium sold, from 1 Apr 2026: https://nsearchives.nseindia.com/content/circulars/FATAX73524.pdf",
+    "Stamp duty 0.003% of premium bought: https://nsearchives.nseindia.com/content/circulars/CMPT43116.zip",
+]
+
+[[charges.rate_cards]]
+segment = "BSE_FNO"
+effective_from = "2026-04-01"
+valid_until = "2027-03-31"
+last_checked = "2026-10-16"
+revision = 1
+brokerage_paise_per_order = 2_000
+exchange_paise_per_crore = 325_000
+sebi_paise_per_crore = 1_000
+stt_sell_paise_per_crore = 1_500_000
+stamp_buy_paise_per_crore = 30_000
+gst_bps = 1_800
+unverified = "no BSE notice read for its options investor protection fee; taken as zero here"
+sources = [
+    "Exchange charge Rs 3,250 a crore of Sensex and Bankex option premium: BSE notice of 27 Sep 2024",
+    "Other lines: the same pages as the NSE_FNO card",
+]
+
+# ===========================================================================
+# Paper options still held on their last day (feature item 38, 2026-12-24).
+# At the daily reset the paper book is wiped; with this on, every option or
+# future still open is first saved, and an index option that expired that day
+# is settled once the exchange's final settlement price is typed in below.
+# It only records (live_order_events, event "settle", and
+# data/state/expiry-settlement/). It never places, changes or stops an order.
+#
+# Add one block per index and expiry that has a leftover, by pull request:
+#
+#   [[expiry_settlement.final_prices]]
+#   index = "NIFTY"
+#   expiry = "2026-12-29"
+#   price_paise = 2_613_625
+#   source = "https://... (the exchange page the number was read on)"
+#
+# It must be the FINAL SETTLEMENT PRICE, not the index close. A SEBI circular of
+# October 2026 (sebi.gov.in/sebi_data/attachdocs/oct-2026/1792079571420.pdf;
+# read only as a quote in a web search, the page itself was out of reach) takes
+# the expiry value from the last 30 minutes' average prices of the index's
+# shares, so the two can differ. Nothing is guessed: with no price here the
+# position stays "awaiting".
+#
+# Fee rates are paise per crore rupees of value (0.15% = 1_500_000). While
+# `unverified` is not empty the result is booked before fees and says so.
+# ===========================================================================
+[expiry_settlement]
+enabled = true
+
+[[expiry_settlement.exit_fee_cards]]
+segment = "NSE_FNO"
+effective_from = "2026-04-01"
+valid_until = "2027-03-31"
+brokerage_paise_per_order = 2_000
+exchange_paise_per_crore = 355_300
+sebi_paise_per_crore = 1_000
+stt_sell_paise_per_crore = 1_500_000
+stt_exercise_paise_per_crore = 1_500_000
+gst_bps = 1_800
+unverified = "(1) Dhan's Rs 20 on an expired or exercised contract, (2) whether the SEBI fee is taken on the full value of an exercised contract: brutex's two calculators differ"
+sources = [
+    "Brokerage Rs 20 an executed F&O order, also on an expired or exercised contract; GST 18%: https://dhan.co/pricing/ (as read by brutex, Oct 2026)",
+    "Exchange charge Rs 3,552.99 + investor protection Rs 0.01 a crore of premium: https://nsearchives.nseindia.com/content/circulars/FA73061.pdf",
+    "SEBI fee Rs 10 a crore: https://nsearchives.nseindia.com/content/circulars/FA40632.pdf",
+    "STT 0.15% of premium sold and 0.15% of the intrinsic value of an exercised option, from 1 Apr 2026: https://nsearchives.nseindia.com/content/circulars/FATAX73524.pdf",
+]

@@ -1096,6 +1096,12 @@ once per fire, on the SAME `tv_moneyness_unknown_total` counter under the
 distinct static label value `feed="groww_contract"` — so contract-leg
 UNKNOWNs never conflate with the chain legs' `dhan`/`groww` series.
 
+> **⚠ CORRECTED 2026-12-24:** none of the `tv_moneyness_*` counters named below
+> exists any more. Their writer was deleted with the per-minute option-chain
+> pull (2026-09-16), so an empty query for them says nothing. The strike-gap
+> check now runs once each morning against Dhan's contract file and writes one
+> log line (`strike lists: ...`, `crates/app/src/strike_rules_boot.rs`).
+
 **Chain-leg observability (three counters + latched warns, NO new
 ErrorCode):** `tv_moneyness_unknown_total{feed}` (one increment per UNKNOWN
 row), `tv_moneyness_atm_absent_total{feed}` (a classified chain whose

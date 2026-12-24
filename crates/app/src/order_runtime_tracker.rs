@@ -601,8 +601,8 @@ impl OrderShape {
 /// send. An exit (it reduces the position the risk engine holds) is capped
 /// at the units held, so a re-send never flips the position; the part above
 /// is not sent. An entry is not sent while the feed-time trade-safety switch
-/// is on, nor when the risk engine's pre-trade check refuses it (a halt, the
-/// daily loss, the position limit). O(1).
+/// or the owner's stop is on, nor when the risk engine's pre-trade check
+/// refuses it (a halt, the daily loss, the position limit). O(1).
 fn plan_send(shape: &OrderShape, qty: i64, risk: &mut RiskEngine, ctx: &RuntimeCtx) -> SendPlan {
     if qty <= 0 {
         return SendPlan::Nothing("zero_qty");
@@ -623,7 +623,16 @@ fn plan_send(shape: &OrderShape, qty: i64, risk: &mut RiskEngine, ctx: &RuntimeC
         .blocked_on(crate::trade_safety::ist_day_now())
         .is_some()
     {
-        return SendPlan::Nothing("entry_blocked");
+        return SendPlan::Nothing(ENTRY_BLOCKED);
+    }
+    if ctx.owner.is_stopped() {
+        return SendPlan::Nothing(ENTRY_OWNER_STOP);
+    }
+    // F&O ban list: the rest of an entry is a new position like any other.
+    let now = crate::fno_ban::ist_secs_of_nanos(crate::live_fill::wall_ist_ns());
+    if let Some(refusal) = ctx.ban.refuses(now, shape.security_id, shape.segment) {
+        crate::fno_ban::count_refusal(refusal, "resend");
+        return SendPlan::Nothing(refusal.as_str());
     }
     let lots =
         i32::try_from(qty.max(0).unsigned_abs().div_ceil(lot.unsigned_abs())).unwrap_or(i32::MAX);
@@ -636,6 +645,21 @@ fn plan_send(shape: &OrderShape, qty: i64, risk: &mut RiskEngine, ctx: &RuntimeC
         tickvault_trading::risk::types::RiskCheck::Rejected { .. } => {
             SendPlan::Nothing("risk_rejected")
         }
+    }
+}
+
+/// Why [`plan_send`] holds an entry back: today's feed-time alarm, or the
+/// owner's stop.
+const ENTRY_BLOCKED: &str = "entry_blocked";
+const ENTRY_OWNER_STOP: &str = "owner_stop";
+
+/// A self-test entry not sent for `reason` is a skipped test, not a failed
+/// one: its outcome label and text, each naming the real cause.
+fn self_test_skip(reason: &str) -> Option<(&'static str, &'static str)> {
+    match reason {
+        ENTRY_BLOCKED => Some((super::SKIP_OUTCOME_FEED_TIME, super::SKIP_TEXT_FEED_TIME)),
+        ENTRY_OWNER_STOP => Some((super::SKIP_OUTCOME_OWNER_STOP, super::SKIP_TEXT_OWNER_STOP)),
+        _ => None,
     }
 }
 
@@ -747,15 +771,16 @@ async fn drive_collected_due(
                 if cancelled_old {
                     book.sync_pending_paper_order(oms, id, None);
                 }
-                if let Some(new_id) = placed_new {
-                    book.sync_pending_paper_order(oms, &new_id, None);
+                for new_id in &placed_new {
+                    book.sync_pending_paper_order(oms, new_id, None);
                 }
             }
             StepKind::PlacePending => {
-                if let Some(new_id) =
-                    place_pending(tracker, oms, risk, self_test, ctx, id, now_us, secs_of_day).await
-                {
-                    book.sync_pending_paper_order(oms, &new_id, None);
+                let placed_new =
+                    place_pending(tracker, oms, risk, self_test, ctx, id, now_us, secs_of_day)
+                        .await;
+                for new_id in &placed_new {
+                    book.sync_pending_paper_order(oms, new_id, None);
                 }
                 tracker.ensure_heap_synced(id);
             }
@@ -771,7 +796,7 @@ fn stop_watch(tracker: &mut OrderTracker, id: &str) {
 }
 
 /// Cancels the open remainder of `id` and sends what [`plan_send`] allows as
-/// MARKET. Returns `(old_cancelled, newly_placed_order_id)` so the caller can
+/// MARKET. Returns `(old_cancelled, newly_placed_order_ids)` so the caller can
 /// sync `pending_paper` in O(1) without a full book rebuild.
 // APPROVED: argument list mirrors the single-owner loop's split borrows
 #[allow(clippy::too_many_arguments)]
@@ -784,17 +809,17 @@ async fn resend(
     id: &str,
     now_us: i64,
     secs_of_day: u32,
-) -> (bool, Option<String>) {
+) -> (bool, Vec<String>) {
     let Some(order) = oms.order(id) else {
         tracker.remove_watch(id);
-        return (false, None);
+        return (false, Vec::new());
     };
     let remaining = order.quantity.saturating_sub(order.traded_qty);
     let shape = OrderShape::of(order);
     if remaining <= 0 {
         // Nothing left to send: stop asking (the order ends on its next update).
         stop_watch(tracker, id);
-        return (false, None);
+        return (false, Vec::new());
     }
     if !oms.is_dry_run() {
         // Live, a cancel returns when the request is sent, not when it has
@@ -809,14 +834,14 @@ async fn resend(
             "order tracker: live order still open at 30 s; not re-sent without a \
              confirmed cancel"
         );
-        return (false, None);
+        return (false, Vec::new());
     }
     let cutoff = no_orders_cutoff_secs_ist(&ctx.calendar, now_us);
     if secs_of_day >= cutoff {
         // Never sent at or after session close (15:30 regular, Muhurat end on Muhurat days).
         stop_watch(tracker, id);
         info!(order_id = %id, cutoff_secs_ist = cutoff, "order tracker: open order not re-sent after session cutoff");
-        return (false, None);
+        return (false, Vec::new());
     }
     match oms.cancel_order(id).await {
         Ok(()) => {}
@@ -824,12 +849,12 @@ async fn resend(
             tracker.mutate_watch(id, |w| {
                 w.retry_at_us = now_us.saturating_add(RETRY_AFTER_US);
             });
-            return (false, None);
+            return (false, Vec::new());
         }
         Err(OmsError::OrderTerminal { .. }) => {
             // It ended meanwhile.
             tracker.remove_watch(id);
-            return (false, None);
+            return (false, Vec::new());
         }
         Err(err) => {
             stop_watch(tracker, id);
@@ -841,7 +866,7 @@ async fn resend(
                 ?err,
                 "OMS-GAP-01: open order could not be cancelled for its re-send; left open"
             );
-            return (false, None);
+            return (false, Vec::new());
         }
     }
     // The fill state the cancel left (dry-run: exact).
@@ -870,14 +895,10 @@ async fn resend(
         SendPlan::Nothing(reason) => {
             tracker.remove_watch(id);
             report_not_resent(id, remaining, reason);
-            if waited_on_by_self_test && reason == "entry_blocked" {
-                self_test.skip_with(
-                    crate::trade_safety::ist_day_now(),
-                    super::SKIP_OUTCOME_FEED_TIME,
-                    super::SKIP_TEXT_FEED_TIME,
-                );
+            if waited_on_by_self_test && let Some((outcome, why)) = self_test_skip(reason) {
+                self_test.skip_with(crate::trade_safety::ist_day_now(), outcome, why);
             }
-            None
+            Vec::new()
         }
     };
     (true, placed_new)
@@ -885,7 +906,7 @@ async fn resend(
 
 /// Sends again a remainder already cancelled (an earlier re-send refused by
 /// a gate that clears with time), re-deciding with [`plan_send`] each time.
-/// Returns the newly placed order id when placement succeeded.
+/// Returns the newly placed order ids (empty when nothing was placed).
 // APPROVED: argument list mirrors the single-owner loop's split borrows
 #[allow(clippy::too_many_arguments)]
 async fn place_pending(
@@ -897,14 +918,16 @@ async fn place_pending(
     id: &str,
     now_us: i64,
     secs_of_day: u32,
-) -> Option<String> {
-    let watch = tracker.get_watch(id)?;
+) -> Vec<String> {
+    let Some(watch) = tracker.get_watch(id) else {
+        return Vec::new();
+    };
     let qty = watch.resend_pending_qty;
     let shape = match oms.order(id) {
         Some(order) => OrderShape::of(order),
         None => {
             tracker.remove_watch(id);
-            return None;
+            return Vec::new();
         }
     };
     if watch.self_test && !names_order(self_test, id) {
@@ -912,7 +935,7 @@ async fn place_pending(
         // not sent again.
         tracker.remove_watch(id);
         report_not_resent(id, qty, "self_test_ended");
-        return None;
+        return Vec::new();
     }
     let cutoff = no_orders_cutoff_secs_ist(&ctx.calendar, now_us);
     if secs_of_day >= cutoff {
@@ -926,7 +949,7 @@ async fn place_pending(
             cutoff_secs_ist = cutoff,
             "OMS-GAP-01: cancelled remainder not sent again before session cutoff"
         );
-        return None;
+        return Vec::new();
     }
     match plan_send(&shape, qty, risk, ctx) {
         SendPlan::Send(send) => {
@@ -947,21 +970,20 @@ async fn place_pending(
         SendPlan::Nothing(reason) => {
             tracker.remove_watch(id);
             report_not_resent(id, qty, reason);
-            if watch.self_test && reason == "entry_blocked" {
-                self_test.skip_with(
-                    crate::trade_safety::ist_day_now(),
-                    super::SKIP_OUTCOME_FEED_TIME,
-                    super::SKIP_TEXT_FEED_TIME,
-                );
+            if watch.self_test
+                && let Some((outcome, why)) = self_test_skip(reason)
+            {
+                self_test.skip_with(crate::trade_safety::ist_day_now(), outcome, why);
             }
-            None
+            Vec::new()
         }
     }
 }
 
 /// Places `request` as the next re-send of `old_id`; on a refusal that
 /// clears with time keeps the quantity pending and retries in 1 s.
-/// Returns `Some(new_id)` when the replacement order was accepted by the OMS.
+/// Returns the id of every replacement order the OMS accepted (more than one
+/// when a freeze limit cut it), so each is put on the pending paper book.
 async fn place_again(
     tracker: &mut OrderTracker,
     oms: &mut OrderManagementSystem,
@@ -970,33 +992,40 @@ async fn place_again(
     request: PlaceOrderRequest,
     resends: u8,
     now_us: i64,
-) -> Option<String> {
+) -> Vec<String> {
     let qty = request.quantity;
-    match oms.place_order(request).await {
-        Ok(new_id) => {
+    // One order, or whole-lot pieces when a freeze limit loaded since the
+    // first send no longer lets one order carry it (`[freeze_limits]`).
+    match crate::freeze_limits::place_in_pieces(oms, request).await {
+        Ok(new_ids) => {
             let attempt = resends.saturating_add(1);
             tracker.remove_watch(old_id);
-            let new_key = oms
-                .order_key_arc(&new_id)
-                .unwrap_or_else(|| Arc::from(new_id.as_str()));
-            tracker.insert_watch(new_key, Watch::new(now_us, attempt));
-            follow_in_self_test(self_test, old_id, &new_id);
+            for id in &new_ids {
+                let new_key = oms
+                    .order_key_arc(id)
+                    .unwrap_or_else(|| Arc::from(id.as_str()));
+                tracker.insert_watch(new_key, Watch::new(now_us, attempt));
+            }
+            // The self-test sends one unit, so its order is never cut.
+            if let Some(last) = new_ids.last() {
+                follow_in_self_test(self_test, old_id, last);
+            }
             metrics::counter!(RESENT_COUNTER).increment(1);
             info!(
                 old_order_id = %old_id,
-                new_order_id = %new_id,
+                new_order_ids = ?new_ids,
                 qty,
                 attempt,
                 "order tracker: unfilled order cancelled and sent again as MARKET"
             );
-            Some(new_id)
+            new_ids
         }
         Err(err) if refusal_clears_with_time(&err) => {
             tracker.mutate_watch(old_id, |w| {
                 w.resend_pending_qty = qty;
                 w.retry_at_us = now_us.saturating_add(RETRY_AFTER_US);
             });
-            None
+            Vec::new()
         }
         Err(err) => {
             tracker.remove_watch(old_id);
@@ -1009,7 +1038,7 @@ async fn place_again(
                 ?err,
                 "OMS-GAP-01: cancelled remainder could not be sent again"
             );
-            None
+            Vec::new()
         }
     }
 }
@@ -1108,6 +1137,33 @@ mod tests {
             plan_send(&shape, 1, &mut risk, &ctx),
             SendPlan::Nothing("risk_rejected")
         );
+    }
+
+    /// The rest of a cancelled entry is a new position: with the F&O ban list
+    /// blocking and nothing loaded for today it is not sent again. The rest of
+    /// an exit is.
+    #[test]
+    fn test_plan_send_asks_the_ban_list_for_entries_only() {
+        let fno = tickvault_common::types::ExchangeSegment::NseFno;
+        let shape = |side| OrderShape {
+            security_id: 49081,
+            segment: fno,
+            side,
+            product: tickvault_common::order_types::ProductType::Intraday,
+            lot_size: 75,
+        };
+        let mut risk = RiskEngine::new(2.0, 100, 1_000_000.0);
+        let ctx = super::super::tests::make_ctx();
+        let buy = shape(TransactionType::Buy);
+        assert_eq!(plan_send(&buy, 75, &mut risk, &ctx), SendPlan::Send(75));
+        ctx.ban.set_blocking(true);
+        assert_eq!(
+            plan_send(&buy, 75, &mut risk, &ctx),
+            SendPlan::Nothing("fno_ban_contract_unknown")
+        );
+        risk.record_fill_in_segment(49081, fno, 2, 100.0, 75);
+        let sell = shape(TransactionType::Sell);
+        assert_eq!(plan_send(&sell, 75, &mut risk, &ctx), SendPlan::Send(75));
     }
 
     #[test]

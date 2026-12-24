@@ -194,6 +194,7 @@ pub(super) async fn handle_live_fill_cmd(
                     );
                 }
                 risk.evaluate_daily_loss_halt();
+                crate::trade_diary::note_mark(security_id, segment, price);
             }
             false
         }
@@ -208,6 +209,22 @@ pub(super) async fn handle_live_fill_cmd(
             // plus the day's marker read once a day.
             if !x.exit && entry_blocked_by_feed_time(ctx.safety, &x) {
                 refuse_feed_time_entry(risk, ctx, &x);
+                return true;
+            }
+            // F&O ban list backstop, judged on the same candle end as the
+            // chain's check. Exits pass.
+            if !x.exit
+                && let Some(refusal) = entry_on_ban_list(ctx.ban, &x)
+            {
+                refuse_banned_entry(risk, ctx, &x, refusal);
+                return true;
+            }
+            // The owner's stop and pause buttons: the same backstop, for an
+            // entry the chain sent just before the press. Exits pass.
+            if !x.exit
+                && let Some(reason) = owner_refusal(ctx.owner, &x)
+            {
+                refuse_for_owner(risk, ctx, &x, reason);
                 return true;
             }
             // An exit arriving while earlier exits wait for the order gates
@@ -237,11 +254,21 @@ pub(super) async fn handle_live_fill_cmd(
                     return true;
                 }
             }
+            let before = risk.net_lots_for_in_segment(x.security_id, x.segment);
             match execute(oms, risk, book, ctx, &x).await {
                 Placed::RetryExit(err) => {
+                    // Once per exit: its later resends log nothing.
+                    warn!(
+                        code = ErrorCode::OmsGapRateLimit.code_str(),
+                        source = "live_fill_exit_waits_for_order_limit",
+                        security_id = x.security_id,
+                        err = %err,
+                        "OMS-GAP-04: a paper exit was refused by an order limit; it is sent \
+                         again every second, for up to an hour"
+                    );
                     queue_exit_retry(book, risk, ctx, ExitRetry::new(x, err));
                 }
-                Placed::Done => report_position(risk, ctx, &x),
+                Placed::Done => report_booked(risk, ctx, &x, before),
             }
             true
         }
@@ -352,6 +379,58 @@ fn refuse_feed_time_entry(risk: &RiskEngine, ctx: &RuntimeCtx, x: &PaperExecutio
     report_position(risk, ctx, x);
 }
 
+/// What the F&O ban list says about `x`, on its decision candle's end (its
+/// row's time when the candle is not on it). O(1).
+fn entry_on_ban_list(
+    gate: &crate::fno_ban::BanGate,
+    x: &PaperExecution,
+) -> Option<crate::fno_ban::BanRefusal> {
+    let at = x.base.candle_end_ist_nanos.unwrap_or(x.base.ts_ist_nanos);
+    gate.refuses(
+        crate::fno_ban::ist_secs_of_nanos(at),
+        x.security_id,
+        x.segment,
+    )
+}
+
+/// Refuses an entry the F&O ban list does not allow: one Reject row, the
+/// counter and the position report. Nothing is booked. Cold.
+fn refuse_banned_entry(
+    risk: &RiskEngine,
+    ctx: &RuntimeCtx,
+    x: &PaperExecution,
+    refusal: crate::fno_ban::BanRefusal,
+) {
+    crate::fno_ban::count_refusal(refusal, "runtime");
+    let mut seq = x.next_seq;
+    emit(ctx, &x.base, LiveOrderEventKind::Reject, &mut seq, |row| {
+        paper_rows::fill_reject(row, x, refusal.runtime_reason().to_owned());
+    });
+    report_position(risk, ctx, x);
+}
+
+/// Why the owner's buttons refuse the entry `x`, judged at the instant it was
+/// decided. O(strategy slots), per paper order.
+fn owner_refusal(
+    owner: &tickvault_common::owner_control::OwnerControl,
+    x: &PaperExecution,
+) -> Option<&'static str> {
+    let decided = x.base.decision_ist_nanos.unwrap_or(x.base.ts_ist_nanos);
+    owner
+        .entry_block(owner.strategy_slot(&x.base.recipe), decided)
+        .map(crate::owner_trading::runtime_reason)
+}
+
+/// Refuses an entry for the owner's stop or pause: one Reject row and the
+/// position report. Nothing is booked. Cold.
+fn refuse_for_owner(risk: &RiskEngine, ctx: &RuntimeCtx, x: &PaperExecution, reason: &'static str) {
+    let mut seq = x.next_seq;
+    emit(ctx, &x.base, LiveOrderEventKind::Reject, &mut seq, |row| {
+        paper_rows::fill_reject(row, x, reason.to_owned());
+    });
+    report_position(risk, ctx, x);
+}
+
 /// A refusal that clears as time passes: the per-second rate limit, the
 /// per-minute/hour/day budget, the order-book ceiling (reset daily), the
 /// circuit breaker, and (2026-12-24) the halt for a safety file that could
@@ -380,12 +459,29 @@ pub(crate) const POSITION_REPORTS_DROPPED: &str = "tv_live_fill_position_reports
 /// `x` (as the chain sent it) is booked, refused or given up (LF-9 finding
 /// 2). Never waits: a full channel is counted, and the chain then keeps the
 /// shares it counted for `x` until the daily reset. O(1), one risk probe.
+/// For an `x` nothing was booked for; [`report_booked`] is the one after a
+/// place attempt.
 fn report_position(risk: &RiskEngine, ctx: &RuntimeCtx, x: &PaperExecution) {
+    let net = risk.net_lots_for_in_segment(x.security_id, x.segment);
+    report_booked(risk, ctx, x, net);
+}
+
+/// [`report_position`] with the lots held just before the place attempt
+/// (`before_lots`), so the strategies' books read `x`'s own fill as the
+/// difference and nothing else (a position lost in a restart is not a fill).
+/// O(1), one risk probe.
+fn report_booked(risk: &RiskEngine, ctx: &RuntimeCtx, x: &PaperExecution, before_lots: i32) {
     let Some(tx) = ctx.live_fill_positions.as_ref() else {
         return;
     };
     let net = risk.net_lots_for_in_segment(x.security_id, x.segment);
-    if tx.try_send(paper_rows::position_report(x, net)).is_err() {
+    let report = crate::live_fill::chain::PositionReport {
+        runtime_before_shares: Some(
+            i64::from(before_lots).saturating_mul(i64::from(x.lot_size.max(1))),
+        ),
+        ..paper_rows::position_report(x, net)
+    };
+    if tx.try_send(report).is_err() {
         // Rare: the channel is sized to every Execute that can be in flight.
         // One line per drop, per finished paper order, never per tick.
         warn!(
@@ -413,11 +509,13 @@ pub(super) fn report_restored_positions(risk: &RiskEngine, ctx: &RuntimeCtx) {
             continue;
         };
         let report = PositionReport {
+            signal_id: None,
             security_id,
             segment: segment.binary_code(),
             expected_shares: 0,
             runtime_net_shares: i64::from(pos.net_lots)
                 .saturating_mul(i64::from(pos.lot_size.max(1))),
+            runtime_before_shares: None,
         };
         if tx.try_send(report).is_err() {
             warn!(
@@ -553,6 +651,7 @@ pub(super) async fn retry_live_fill_exits(
             continue;
         }
         sent = sent.saturating_add(1);
+        let before = risk.net_lots_for_in_segment(r.x.security_id, r.x.segment);
         match execute(oms, risk, book, ctx, &r.x).await {
             Placed::RetryExit(err) => {
                 r.attempts = r.attempts.saturating_add(1);
@@ -560,7 +659,7 @@ pub(super) async fn retry_live_fill_exits(
                 refusal = Some(err);
                 queue_exit_retry(book, risk, ctx, r);
             }
-            Placed::Done => report_position(risk, ctx, &r.x),
+            Placed::Done => report_booked(risk, ctx, &r.x, before),
         }
     }
     metrics::counter!(LIVE_FILL_EXIT_RETRIES_COUNTER).increment(sent);
@@ -570,7 +669,7 @@ pub(super) async fn retry_live_fill_exits(
 // The exit clamp (`clamp_exit`) moved to `live_fill::paper_rows` unchanged
 // (plan item LF-8), shared with the offline replay.
 
-async fn execute(
+pub(super) async fn execute(
     oms: &mut OrderManagementSystem,
     risk: &mut RiskEngine,
     book: &mut BookState,
@@ -599,6 +698,24 @@ async fn execute(
             paper_rows::fill_reject(r, x, reason);
         });
     };
+    // `[freeze_limits]` (off by default): a NEW entry no single order may
+    // carry, or one that would take the orders kept for exits, is refused by
+    // name. An exit is never asked; a bigger one is cut below.
+    if !x.exit
+        && let Some(why) =
+            crate::freeze_limits::entry_block(oms, x, ctx.config.freeze_limits.exit_reserve_orders)
+    {
+        warn!(
+            code = ErrorCode::OrderReady01GateRefused.code_str(),
+            source = "live_fill_entry_freeze_refused",
+            security_id = x.security_id,
+            segment = x.segment.as_str(),
+            why = %why,
+            "live paper fill: a new paper entry was refused by the exchange freeze limit gate"
+        );
+        reject(&mut seq, why);
+        return Placed::Done;
+    }
     if !oms.is_dry_run() {
         error!(
             code = ErrorCode::OmsGapDryRunSafety.code_str(),
@@ -610,6 +727,16 @@ async fn execute(
         reject(&mut seq, "refused:not_dry_run".to_owned());
         return Placed::Done;
     }
+    // `[contract_facts] entry_checks` (off by default): a new entry must match
+    // today's contract file; an exit is never refused here.
+    let expiry_date = match crate::contract_facts::paper_order_expiry(&ctx.config.contract_facts, x)
+    {
+        Ok(expiry) => expiry,
+        Err(reason) => {
+            reject(&mut seq, format!("refused:{reason}"));
+            return Placed::Done;
+        }
+    };
     let lot = i64::from(x.lot_size.max(1));
     let lots = i32::try_from(x.qty / lot).unwrap_or(i32::MAX);
     let signed = match x.side {
@@ -642,11 +769,11 @@ async fn execute(
         price: x.limit_price,
         trigger_price: 0.0,
         lot_size: x.lot_size,
-        expiry_date: None,
+        expiry_date,
     };
     let started = std::time::Instant::now();
-    let order_id = match oms.place_order(request).await {
-        Ok(id) => id,
+    let order_ids = match crate::freeze_limits::place_in_pieces(oms, request).await {
+        Ok(ids) => ids,
         Err(err) => {
             // An exit a gate that rolls over time refused is kept and sent
             // again on the 1 s housekeeping tick (finding 7): the chain has
@@ -660,7 +787,7 @@ async fn execute(
         }
     };
     let rtt_us = i64::try_from(started.elapsed().as_micros()).unwrap_or(i64::MAX);
-    if !order_id.starts_with("PAPER-") {
+    if order_ids.iter().any(|id| !id.starts_with("PAPER-")) {
         error!(
             code = ErrorCode::OmsGapDryRunSafety.code_str(),
             source = "live_fill_non_paper_id",
@@ -670,8 +797,67 @@ async fn execute(
         reject(&mut seq, "refused:non_paper_id".to_owned());
         return Placed::Done;
     }
-    emit(ctx, &x.base, LiveOrderEventKind::Sent, &mut seq, |r| {
-        paper_rows::fill_sent(r, &order_id, Some(rtt_us));
+    if let [order_id] = order_ids.as_slice() {
+        book_paper_order(
+            oms,
+            risk,
+            book,
+            ctx,
+            x,
+            (order_id.as_str(), rtt_us),
+            &mut seq,
+        )
+        .await;
+        return Placed::Done;
+    }
+    // A cut exit: each piece books its own share of the fill, earlier pieces
+    // first, and cancels its own remainder. The pieces were placed all or
+    // nothing, so none is missing here.
+    info!(
+        security_id = x.security_id,
+        qty = x.qty,
+        pieces = order_ids.len(),
+        "live paper fill: a paper exit above the exchange freeze limit was cut into pieces"
+    );
+    let mut fill_left = x.filled_qty;
+    for (i, order_id) in order_ids.iter().enumerate() {
+        let units = oms.order(order_id).map_or(0, |o| o.quantity);
+        let piece = crate::freeze_limits::piece_of(x, i, order_ids.len(), units, fill_left);
+        fill_left = fill_left.saturating_sub(piece.filled_qty);
+        book_paper_order(
+            oms,
+            risk,
+            book,
+            ctx,
+            &piece,
+            (order_id.as_str(), rtt_us),
+            &mut seq,
+        )
+        .await;
+    }
+    Placed::Done
+}
+
+/// Books one placed paper order: its Sent and Ack rows, the worked-out fill,
+/// and the cancel of whatever the fill left. `placed` is the order's id and
+/// the placement's round trip in microseconds. Cold.
+async fn book_paper_order(
+    oms: &mut OrderManagementSystem,
+    risk: &mut RiskEngine,
+    book: &mut BookState,
+    ctx: &RuntimeCtx,
+    x: &PaperExecution,
+    placed: (&str, i64),
+    seq: &mut i32,
+) {
+    let (order_id, rtt_us) = placed;
+    let reject = |seq: &mut i32, reason: String| {
+        emit(ctx, &x.base, LiveOrderEventKind::Reject, seq, |r| {
+            paper_rows::fill_reject(r, x, reason);
+        });
+    };
+    emit(ctx, &x.base, LiveOrderEventKind::Sent, seq, |r| {
+        paper_rows::fill_sent(r, order_id, Some(rtt_us));
         // The chain stamped the template when the order's fill window ended
         // and it was handed over; what passed since is the real delay
         // (2026-12-24: only Built to Sent was kept, which holds the whole
@@ -681,26 +867,37 @@ async fn execute(
             r.ts_ist_nanos,
         ));
     });
-    emit(ctx, &x.base, LiveOrderEventKind::Ack, &mut seq, |r| {
-        paper_rows::fill_ack(r, &order_id);
+    emit(ctx, &x.base, LiveOrderEventKind::Ack, seq, |r| {
+        paper_rows::fill_ack(r, order_id);
     });
     let segment_code = x.segment.binary_code();
     let mut filled = 0i64;
     if x.filled_qty > 0
-        && let Some(order) = oms.order(&order_id).cloned()
+        && let Some(order) = oms.order(order_id).cloned()
         && let Some(update) =
             synthesize_paper_fill_qty(&order, x.avg_price, segment_code, x.filled_qty)
     {
         match oms.handle_order_update(&update) {
             Ok(Some(fill)) => {
-                apply_fill(risk, book, &fill, ctx.leg_pnl_tx.as_ref());
+                let booked = apply_fill(risk, book, &fill, ctx.leg_pnl_tx.as_ref());
                 filled = update.traded_qty;
-                emit(ctx, &x.base, LiveOrderEventKind::Fill, &mut seq, |r| {
-                    paper_rows::fill_fill(r, &order_id, x, filled);
+                // A fill `apply_fill` refused never reached the fee books: the
+                // last fee there is another order's.
+                let charge = risk
+                    .charge_ledger()
+                    .filter(|_| booked)
+                    .and_then(|l| l.last_fill_paise());
+                // What the paper book holds after this fill, in shares.
+                let held = i64::from(risk.net_lots_for_in_segment(x.security_id, x.segment))
+                    .saturating_mul(i64::from(x.lot_size.max(1)));
+                emit(ctx, &x.base, LiveOrderEventKind::Fill, seq, |r| {
+                    paper_rows::fill_fill(r, order_id, x, filled);
+                    r.charges_paise = charge;
+                    crate::trade_diary::note_fill(r, x.exit, held);
                 });
             }
             Ok(None) | Err(_) => {
-                reject(&mut seq, "fill_not_applied".to_owned());
+                reject(seq, "fill_not_applied".to_owned());
             }
         }
     }
@@ -713,15 +910,15 @@ async fn execute(
         // mark-driven paper filler would fill it at the next mark): on a
         // refusal, the dry-run order is closed through the OMS state machine
         // with a local CANCELLED update (no gate, no HTTP; paper only).
-        let closed = match oms.cancel_order(&order_id).await {
+        let closed = match oms.cancel_order(order_id).await {
             Ok(()) => Ok(why.to_owned()),
-            Err(err) => close_paper_remainder(oms, &order_id, segment_code)
+            Err(err) => close_paper_remainder(oms, order_id, segment_code)
                 .map(|()| format!("{why};oms_cancel_refused:{err}"))
                 .map_err(|local| format!("cancel_refused:{err};local_close_failed:{local}")),
         };
         match closed {
-            Ok(reason) => emit(ctx, &x.base, LiveOrderEventKind::Cancel, &mut seq, |r| {
-                paper_rows::fill_cancel(r, &order_id, remainder, reason);
+            Ok(reason) => emit(ctx, &x.base, LiveOrderEventKind::Cancel, seq, |r| {
+                paper_rows::fill_cancel(r, order_id, remainder, reason);
             }),
             Err(reason) => {
                 error!(
@@ -731,11 +928,11 @@ async fn execute(
                     "OMS-GAP-01: the live paper fill chain could not close a paper order's \
                      remainder; it stays open in the paper book (no broker order exists)"
                 );
-                reject(&mut seq, reason);
+                reject(seq, reason);
             }
         }
     }
-    book.sync_pending_paper_order(oms, &order_id, None);
+    book.sync_pending_paper_order(oms, order_id, None);
     info!(
         order_id = %order_id,
         security_id = x.security_id,
@@ -743,7 +940,6 @@ async fn execute(
         filled,
         "live paper fill: paper order placed, filled and closed (no broker call)"
     );
-    Placed::Done
 }
 
 #[cfg(test)]
@@ -815,7 +1011,10 @@ mod tests {
             leg_pnl_tx: None,
             live_fill_events: Some(events),
             live_fill_positions: None,
+            square_off: None,
             safety: crate::trade_safety::default_switch(),
+            ban: crate::fno_ban::default_gate(),
+            owner: crate::owner_trading::default_control(),
             safety_state_path: None,
         }
     }
@@ -994,6 +1193,47 @@ mod tests {
         assert!(seen.contains(&LiveOrderEventKind::Sent), "{seen:?}");
     }
 
+    /// `[contract_facts] entry_checks`: a new entry on a contract nothing
+    /// vouches for is refused with one row and books nothing; the exit of a
+    /// position held in the same contract still goes out.
+    #[tokio::test]
+    async fn test_entry_checks_refuse_an_unknown_contract_and_never_its_exit() {
+        let (tx, mut rx) = mpsc::channel(64);
+        let unchecked = ctx(tx.clone());
+        let mut checked = ctx(tx);
+        Arc::get_mut(&mut checked.config)
+            .expect("sole owner")
+            .contract_facts
+            .entry_checks = true;
+        let mut oms = oms();
+        let mut risk = RiskEngine::new(2.0, 100, 1_000_000.0);
+        let mut book = BookState::new();
+        let order = |exit: bool| {
+            let mut x = execution(10, 10);
+            x.security_id = 987_654_321;
+            x.segment = ExchangeSegment::NseFno;
+            x.exit = exit;
+            if exit {
+                x.side = Side::Sell;
+            }
+            PaperCmd::Execute(Box::new(x))
+        };
+        let net = |r: &RiskEngine| r.net_lots_for_in_segment(987_654_321, ExchangeSegment::NseFno);
+        handle_live_fill_cmd(&mut oms, &mut risk, &mut book, &checked, order(false)).await;
+        let rows = drain(&mut rx);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].0, LiveOrderEventKind::Reject);
+        let reason = rows[0].2.as_deref().unwrap_or("");
+        assert!(reason.starts_with("refused:contract_"), "{reason}");
+        assert_eq!(net(&risk), 0);
+        // The same entry with the checks off is placed, as before.
+        handle_live_fill_cmd(&mut oms, &mut risk, &mut book, &unchecked, order(false)).await;
+        assert_eq!(net(&risk), 10);
+        drain(&mut rx);
+        handle_live_fill_cmd(&mut oms, &mut risk, &mut book, &checked, order(true)).await;
+        assert_eq!(net(&risk), 0, "the exit went out: {:?}", drain(&mut rx));
+    }
+
     /// UTC-SAFETY gate C: with today's feed-time alarm on, an entry is
     /// refused with one `refused:feed_time_alarm` row, nothing is placed or
     /// booked, and the position report still goes back to the chain.
@@ -1041,6 +1281,57 @@ mod tests {
         assert_eq!(r.runtime_net_shares, 0);
     }
 
+    /// F&O ban list backstop: an entry in a listed stock is refused with one
+    /// row and a position report; the exit of a position opened earlier goes.
+    #[tokio::test]
+    async fn test_fno_ban_backstop_refuses_the_entry_and_passes_the_exit() {
+        use crate::fno_ban::tests::{DAY_START, gate_with, rows};
+        let (tx, mut rx) = mpsc::channel(64);
+        let mut ctx = ctx(tx);
+        let (pos_tx, mut pos_rx) = tickvault_core::websocket::frame_ring::frame_ring::<
+            crate::live_fill::chain::PositionReport,
+        >(8);
+        pos_rx.set_busy_polling(true);
+        ctx.live_fill_positions = Some(pos_tx);
+        let mut oms = oms();
+        let mut risk = RiskEngine::new(2.0, 100, 1_000_000.0);
+        let mut book = BookState::new();
+        let sail = |exit: bool| {
+            let mut x = execution(10, 10);
+            x.security_id = 2;
+            x.segment = ExchangeSegment::NseFno;
+            x.base.candle_end_ist_nanos = Some((DAY_START + 33_360) * 1_000_000_000);
+            x.exit = exit;
+            if exit {
+                x.side = Side::Sell;
+            }
+            PaperCmd::Execute(Box::new(x))
+        };
+        // Opened before the stock was on a list.
+        handle_live_fill_cmd(&mut oms, &mut risk, &mut book, &ctx, sail(false)).await;
+        assert_eq!(risk.net_lots_for_in_segment(2, ExchangeSegment::NseFno), 10);
+        let _ = drain(&mut rx);
+        let _ = pos_rx.try_recv();
+        ctx.ban = gate_with(&rows(), Some(&["SAIL"]));
+        handle_live_fill_cmd(&mut oms, &mut risk, &mut book, &ctx, sail(false)).await;
+        assert_eq!(
+            drain(&mut rx),
+            vec![(
+                LiveOrderEventKind::Reject,
+                2,
+                Some("refused:fno_ban".to_owned())
+            )]
+        );
+        let r = pos_rx.try_recv().expect("the position report");
+        assert_eq!(r.runtime_net_shares, 10, "nothing more was booked");
+        handle_live_fill_cmd(&mut oms, &mut risk, &mut book, &ctx, sail(true)).await;
+        assert_eq!(
+            risk.net_lots_for_in_segment(2, ExchangeSegment::NseFno),
+            0,
+            "the exit goes through"
+        );
+    }
+
     /// Gate C never touches an exit: a long is closed with the switch on.
     #[tokio::test]
     async fn test_gate_c_exit_placed() {
@@ -1083,6 +1374,52 @@ mod tests {
             "the exit closed the long: {:?}",
             drain(&mut rx)
         );
+    }
+
+    /// The owner's stop and pause at the same place: an entry the chain had
+    /// already sent is refused with a row and books nothing; an exit closes
+    /// the long.
+    #[tokio::test]
+    async fn test_owner_refusal_refuses_an_entry_and_never_an_exit() {
+        use tickvault_common::owner_control::Action;
+        for (tag, action, reason) in [
+            ("stop", Action::Stop, "refused:owner_stop_all"),
+            (
+                "pause",
+                Action::Pause {
+                    recipe: "toy".to_owned(),
+                },
+                "refused:owner_paused",
+            ),
+        ] {
+            let (tx, mut rx) = mpsc::channel(64);
+            let ctx = ctx(tx);
+            let mut oms = oms();
+            let mut risk = RiskEngine::new(2.0, 100, 1_000_000.0);
+            let mut book = BookState::new();
+            let entry = || PaperCmd::Execute(Box::new(execution(10, 10)));
+            let held = |r: &RiskEngine| r.net_lots_for_in_segment(2885, ExchangeSegment::NseEquity);
+            handle_live_fill_cmd(&mut oms, &mut risk, &mut book, &ctx, entry()).await;
+            assert_eq!(held(&risk), 10, "switched off, nothing changes");
+            let dir = std::env::temp_dir().join(format!("tv-owner-c-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            ctx.owner.load(&dir.join("s.json"), 1);
+            assert!(ctx.owner.apply(&action, "r1", 1).is_ok());
+            let _ = drain(&mut rx);
+            handle_live_fill_cmd(&mut oms, &mut risk, &mut book, &ctx, entry()).await;
+            assert_eq!(held(&risk), 10, "{tag}: nothing booked");
+            assert_eq!(
+                drain(&mut rx),
+                vec![(LiveOrderEventKind::Reject, 2, Some(reason.to_owned()))]
+            );
+            let mut exit = execution(10, 10);
+            exit.exit = true;
+            exit.side = Side::Sell;
+            let exit = PaperCmd::Execute(Box::new(exit));
+            handle_live_fill_cmd(&mut oms, &mut risk, &mut book, &ctx, exit).await;
+            assert_eq!(held(&risk), 0, "{tag}: the exit closed the long");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// Gate C blocks on the day the entry was decided OR today: an entry
@@ -1276,6 +1613,7 @@ mod tests {
         .await;
         let r = pos_rx.try_recv().expect("a report for the refused entry");
         assert_eq!(r.runtime_net_shares, 0, "nothing booked");
+        assert_eq!(r.runtime_before_shares, Some(0));
         assert_ne!(
             r.expected_shares, 0,
             "the chain's count comes back to be taken off"
@@ -1297,6 +1635,11 @@ mod tests {
         ));
         assert_eq!(r.runtime_net_shares, held * lot);
         assert_ne!(r.runtime_net_shares, 0);
+        assert_eq!(
+            r.runtime_before_shares,
+            Some(0),
+            "held before the attempt, so the fill is the difference"
+        );
         // A mark reports nothing.
         handle_live_fill_cmd(
             &mut oms,
@@ -2159,6 +2502,126 @@ mod tests {
         );
         // Without a chain there is nothing to wait for.
         drain_at_shutdown(&mut None, &mut oms, &mut risk, &mut book, &ctx).await;
+    }
+
+    /// The freeze book of contract 7 (`NSE_FNO`, lot 65) at a limit of 140:
+    /// one order carries 130.
+    fn freeze_book() -> Arc<tickvault_trading::oms::freeze::FreezeBook> {
+        use tickvault_trading::oms::freeze::{ContractRef, FreezeBook, FreezeRow, FreezeTable};
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 1, 6).expect("test date");
+        let table = FreezeTable::from_rows([FreezeRow {
+            segment: ExchangeSegment::NseFno,
+            symbol: "NIFTY".to_owned(),
+            effective_from: day,
+            units: 140,
+        }]);
+        let contract = ContractRef {
+            security_id: 7,
+            segment: ExchangeSegment::NseFno,
+            symbol: "NIFTY",
+            lot_size: 65,
+        };
+        Arc::new(FreezeBook::build(&table, day, [contract]).0)
+    }
+
+    fn option_order(side: Side, qty: i64, filled: i64, exit: bool) -> PaperCmd {
+        let mut x = execution(qty, filled);
+        x.security_id = 7;
+        x.segment = ExchangeSegment::NseFno;
+        x.lot_size = 65;
+        x.side = side;
+        x.exit = exit;
+        x.base.qty = qty;
+        PaperCmd::Execute(Box::new(x))
+    }
+
+    /// `[freeze_limits]`: an exit bigger than one order carries is cut into
+    /// whole-lot paper orders that close the WHOLE position (the raw cut at
+    /// the freeze number booked one lot too few), and an entry that big is
+    /// refused by name with nothing placed.
+    #[tokio::test]
+    async fn test_freeze_limit_cuts_a_big_exit_and_refuses_a_big_entry() {
+        let (tx, mut rx) = mpsc::channel(64);
+        let ctx = ctx(tx);
+        let mut oms = oms();
+        let mut risk = RiskEngine::new(2.0, 100, 1_000_000.0);
+        let mut book = BookState::new();
+        let seg = ExchangeSegment::NseFno;
+        // Five lots held, from several entries.
+        for (qty, filled) in [(130, 130), (195, 195)] {
+            let entry = option_order(Side::Buy, qty, filled, false);
+            handle_live_fill_cmd(&mut oms, &mut risk, &mut book, &ctx, entry).await;
+        }
+        assert_eq!(risk.net_lots_for_in_segment(7, seg), 5);
+        oms.set_freeze_book(freeze_book());
+        while rx.try_recv().is_ok() {}
+        let placed = oms.total_placed();
+
+        let entry = option_order(Side::Buy, 195, 195, false);
+        handle_live_fill_cmd(&mut oms, &mut risk, &mut book, &ctx, entry).await;
+        let rows = drain_any(&mut rx);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].0, LiveOrderEventKind::Reject);
+        assert_eq!(
+            rows[0].2.as_deref(),
+            Some("refused:above_freeze_limit;qty=195;one_order_max=130;freeze=140;lot=65")
+        );
+        assert_eq!(oms.total_placed(), placed);
+
+        let exit = option_order(Side::Sell, 325, 325, true);
+        handle_live_fill_cmd(&mut oms, &mut risk, &mut book, &ctx, exit).await;
+        assert_eq!(risk.net_lots_for_in_segment(7, seg), 0, "flat");
+        assert_eq!(oms.total_placed(), placed + 3);
+        assert_eq!(oms.active_order_count(), 0);
+        assert!(book.live_fill_exit_retry.is_empty());
+        let rows = drain_any(&mut rx);
+        let seqs: Vec<i32> = rows.iter().map(|r| r.1).collect();
+        assert_eq!(seqs, (2..=10).collect::<Vec<i32>>(), "no row overwrites");
+        let fills: Vec<&str> = rows
+            .iter()
+            .filter(|r| r.0 == LiveOrderEventKind::Fill)
+            .filter_map(|r| r.2.as_deref())
+            .collect();
+        assert_eq!(
+            fills,
+            vec![
+                "piece=1/3;units=130",
+                "piece=2/3;units=130",
+                "piece=3/3;units=65"
+            ]
+        );
+    }
+
+    /// An exit is never refused by the freeze gate: with no limit known it
+    /// goes out as one order, and a part fill leaves no piece open.
+    #[tokio::test]
+    async fn test_freeze_limit_unknown_or_part_filled_exit_still_goes_out() {
+        let (tx, mut rx) = mpsc::channel(64);
+        let ctx = ctx(tx);
+        let mut oms = oms_with_rate(1_000);
+        let mut risk = RiskEngine::new(2.0, 100, 1_000_000.0);
+        let mut book = BookState::new();
+        let seg = ExchangeSegment::NseFno;
+        let entry = option_order(Side::Buy, 325, 325, false);
+        handle_live_fill_cmd(&mut oms, &mut risk, &mut book, &ctx, entry).await;
+        oms.set_freeze_book(freeze_book());
+        // Two of the five lots fill: the first piece whole, the rest nothing.
+        let exit = option_order(Side::Sell, 325, 130, true);
+        handle_live_fill_cmd(&mut oms, &mut risk, &mut book, &ctx, exit).await;
+        assert_eq!(risk.net_lots_for_in_segment(7, seg), 3);
+        assert_eq!(oms.active_order_count(), 0, "every remainder is closed");
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 1, 7).expect("test date");
+        let empty = tickvault_trading::oms::freeze::FreezeBook::empty(day);
+        oms.set_freeze_book(Arc::new(empty));
+        while rx.try_recv().is_ok() {}
+        let exit = option_order(Side::Sell, 195, 195, true);
+        handle_live_fill_cmd(&mut oms, &mut risk, &mut book, &ctx, exit).await;
+        assert_eq!(risk.net_lots_for_in_segment(7, seg), 0);
+        assert!(
+            drain_any(&mut rx)
+                .iter()
+                .all(|r| r.0 != LiveOrderEventKind::Reject)
+        );
     }
 
     #[test]

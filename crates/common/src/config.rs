@@ -255,6 +255,61 @@ pub struct ApplicationConfig {
     /// 2026-12-24, strategy-host lock §3.1). Absent section ⇒ OFF.
     #[serde(default)]
     pub brutex_tools: BrutexToolsConfig,
+    /// `[fno_ban]` — NSE's daily F&O ban list (paper trading). Absent section
+    /// ⇒ everything OFF.
+    #[serde(default)]
+    pub fno_ban: FnoBanConfig,
+    /// `[charges]` — fees on paper orders and profit after fees.
+    #[serde(default)]
+    pub charges: crate::charges_config::ChargesConfig,
+    /// `[contract_facts]` — checks a paper entry against the day's contract
+    /// file. Absent section ⇒ OFF.
+    #[serde(default)]
+    pub contract_facts: crate::contract_facts_config::ContractFactsConfig,
+    /// `[contract_quality]` — the daily mark and holes list per instrument
+    /// (report on) and the paper-entry gate that reads them (OFF).
+    #[serde(default)]
+    pub contract_quality: crate::contract_quality_config::ContractQualityConfig,
+    /// `[expiry_settlement]` — keeps and settles paper options still held on
+    /// their expiry day. Records only. Absent section ⇒ OFF.
+    #[serde(default)]
+    pub expiry_settlement: crate::expiry_settlement_config::ExpirySettlementConfig,
+    /// `[freeze_limits]` — the exchange freeze quantity on the paper order
+    /// path. Absent section ⇒ OFF.
+    #[serde(default)]
+    pub freeze_limits: crate::freeze_limits_config::FreezeLimitsConfig,
+    /// `[market_halt]` — tells a market-wide halt from a broken feed. Absent
+    /// section ⇒ OFF.
+    #[serde(default)]
+    pub market_halt: crate::market_halt::MarketHaltConfig,
+    /// `[overnight_check]` — the morning compare with the last session's
+    /// contracts and shares. Absent section ⇒ everything OFF.
+    #[serde(default)]
+    pub overnight_check: crate::overnight_changes::OvernightCheckConfig,
+    /// `[price_bands]` — the exchange's price rules on paper orders. Absent
+    /// section ⇒ everything OFF.
+    #[serde(default)]
+    pub price_bands: crate::price_bands_config::PriceBandsConfig,
+    /// `[strike_rules]` — paper orders that name their contract by rule.
+    /// Absent section ⇒ OFF.
+    #[serde(default)]
+    pub strike_rules: crate::strike_rules_config::StrikeRulesConfig,
+    /// `[special_sessions]` — full weekend market days, drill days with a
+    /// break, days cut short, and what a paper strategy may do on a special
+    /// day. Absent section ⇒ no such day and no order rule.
+    #[serde(default)]
+    pub special_sessions: crate::special_days::SpecialSessionsConfig,
+    /// `[trading_control]` — the owner's stop, pause and close-everything
+    /// buttons (practice trading only). Absent section ⇒ OFF.
+    #[serde(default)]
+    pub trading_control: TradingControlConfig,
+    /// `[strategy_books]` — own position book, score and stop per paper
+    /// strategy, and the answer each gets about its orders. Absent ⇒ OFF.
+    #[serde(default)]
+    pub strategy_books: crate::strategy_books_config::StrategyBooksConfig,
+    /// `[trade_diary]` — one row per paper trade and per strategy day.
+    #[serde(default)]
+    pub trade_diary: crate::trade_diary_config::TradeDiaryConfig,
 }
 
 /// `[brutex_tools]` — the switch for `tickvault_app::brutex_tools`.
@@ -266,6 +321,69 @@ pub struct ApplicationConfig {
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 pub struct BrutexToolsConfig {
     /// Use brutex's shared tools.
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+/// `[fno_ban]` — NSE's daily F&O ban list: read it, save it, show it, and
+/// (behind its own switch) refuse NEW paper entries in a banned stock's
+/// futures and options. Exits and index contracts are never refused by a
+/// listed stock. See the app crate's `fno_ban`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct FnoBanConfig {
+    /// Run the daily job: read `data/instrument-cache/fo_secban_DDMMYYYY.csv`
+    /// if someone put it there, check it, save the day's record. Read-only.
+    /// Default off.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Also download the file from [`Self::base_url`]. Default off: a new
+    /// outside download needs a dated owner line in the no-REST rule first.
+    #[serde(default)]
+    pub fetch: bool,
+    /// Refuse new paper entries on the list (and while it is not known).
+    /// Changes what a paper order does, so default off.
+    #[serde(default)]
+    pub block_new_entries: bool,
+    /// Folder of NSE's dated files (https only).
+    #[serde(default = "default_fno_ban_base_url")]
+    pub base_url: String,
+    /// NSE name → the name today's contract file uses, for a name the two
+    /// spell differently. Empty by default; nothing is guessed.
+    #[serde(default)]
+    pub aliases: std::collections::BTreeMap<String, String>,
+}
+
+fn default_fno_ban_base_url() -> String {
+    crate::fno_ban_list::FNO_BAN_LIST_BASE_URL.to_owned()
+}
+
+impl Default for FnoBanConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            fetch: false,
+            block_new_entries: false,
+            base_url: default_fno_ban_base_url(),
+            aliases: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+impl FnoBanConfig {
+    /// Whether the daily job must run: any of the three switches needs it, so
+    /// blocking can never be on with nothing loading the list. O(1).
+    #[must_use]
+    pub const fn job_needed(&self) -> bool {
+        self.enabled || self.fetch || self.block_new_entries
+    }
+}
+
+/// `[trading_control]` — the owner's trading buttons
+/// (`tickvault_common::owner_control`). OFF: every button is refused and no
+/// paper order changes. ON: the saved stop and pauses are read at boot and
+/// refuse new paper entries; exits always pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+pub struct TradingControlConfig {
     #[serde(default)]
     pub enabled: bool,
 }
@@ -305,6 +423,151 @@ pub struct LiveFillConfig {
     /// Bounded event and paper-command channel capacity. Range 64..=65,536.
     #[serde(default = "default_live_fill_event_channel_capacity")]
     pub event_channel_capacity: usize,
+    /// Run a recipe on its own session: candles cut from 09:15:00, the
+    /// candle-end and clock bells, and its square-off time
+    /// (`live_fill::session_bells`). Default OFF: such a recipe is refused.
+    #[serde(default)]
+    pub session_bells: bool,
+    /// Refuse a NEW entry whose fill window does not end before its own
+    /// contract stops trading (15:30 for an index option on its expiry day),
+    /// or whose closing time is not known. Exits are never refused. Default
+    /// OFF: it changes which paper orders are placed.
+    #[serde(default)]
+    pub contract_close_gate: bool,
+    /// `[live_fill.exit_watch]` — paper stops, targets, trailing, time and
+    /// square-off exits that are sent again until filled. Absent ⇒ OFF.
+    #[serde(default)]
+    pub exit_watch: LiveFillExitWatchConfig,
+    /// After a restart with a paper trade open: hand the restored book to the
+    /// chain, take no new entry until it matches today's order rows, and
+    /// close a held trade whose stop or target was passed. Default OFF.
+    #[serde(default)]
+    pub restart_safe: bool,
+    /// Warm the strategy with stored history before 09:00 and refuse new
+    /// entries (`not_warm`) for every instrument that is not ready. Exits
+    /// always pass. Default OFF.
+    #[serde(default)]
+    pub require_warm_history: bool,
+    /// Refuse new entries (`indicator_state_dirty`) on an instrument once a
+    /// candle built from missing or late ticks reached the strategy today.
+    /// Exits always pass. Default OFF.
+    #[serde(default)]
+    pub refuse_dirty_indicator_state: bool,
+    /// A NEW entry in an option is refused (`option_price_not_updating`) when
+    /// no packet of it arrived for longer than this, seconds. Exits always
+    /// pass. ALWAYS ON (owner, 2026-12-24): there is no switch, a missing key
+    /// reads 5 and 0 is refused at boot. Range 1..=10.
+    #[serde(default = "default_live_fill_option_entry_max_quiet_secs")]
+    pub option_entry_max_quiet_secs: u32,
+    /// The same check's second half: the option's packets must have come for
+    /// at least this long with no longer silence, seconds. Range
+    /// `2 * option_entry_max_quiet_secs..=60`.
+    #[serde(default = "default_live_fill_option_entry_steady_secs")]
+    pub option_entry_steady_secs: u32,
+}
+
+/// `[live_fill.exit_watch]` — the paper chain's exit watch. OFF by default:
+/// the owner's 2026-11-12 rules cancel an unfilled remainder after 60 s, so
+/// sending it again needs his dated words first. PAPER ONLY.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct LiveFillExitWatchConfig {
+    /// Master switch. Default OFF.
+    #[serde(default)]
+    pub enabled: bool,
+    /// How long one exit order keeps filling before its rest is priced again
+    /// from the newest trade, seconds. Range 5..=600 and, when enabled, at
+    /// most `max_fill_seconds`. After a window that filled no whole lot for
+    /// want of volume the next one runs `max_fill_seconds`; none runs past
+    /// the last exit second.
+    #[serde(default = "default_exit_watch_window_secs")]
+    pub window_secs: u32,
+    /// When every position still open is squared off, IST seconds of day.
+    /// Default 54,600 = 15:10:00, brutex's own square-off.
+    #[serde(default = "default_exit_watch_square_off")]
+    pub square_off_secs_of_day_ist: u32,
+    /// The last second an exit may be sent, IST seconds of day; what is
+    /// still open then is written down as not closed. Default 55,800 =
+    /// 15:30:00. After the square-off, at most 15:30:00.
+    #[serde(default = "default_exit_watch_last_exit")]
+    pub last_exit_secs_of_day_ist: u32,
+    /// Refuse an entry that neither carries a stop nor has one in its recipe.
+    /// Default ON.
+    #[serde(default = "default_exit_watch_require_stop")]
+    pub require_stop: bool,
+    /// An exit still owed after this many seconds is reported once. Range
+    /// 5..=3,600.
+    #[serde(default = "default_exit_watch_stuck_secs")]
+    pub stuck_secs: u32,
+}
+
+const fn default_exit_watch_window_secs() -> u32 {
+    15
+}
+const fn default_exit_watch_square_off() -> u32 {
+    54_600
+}
+/// 15:30:00 IST, the strategy session close.
+const EXIT_WATCH_LAST_EXIT_CEILING_SECS: u32 = 55_800;
+/// 09:15:00 IST.
+const EXIT_WATCH_SQUARE_OFF_FLOOR_SECS: u32 = 33_300;
+const fn default_exit_watch_last_exit() -> u32 {
+    EXIT_WATCH_LAST_EXIT_CEILING_SECS
+}
+const fn default_exit_watch_require_stop() -> bool {
+    true
+}
+const fn default_exit_watch_stuck_secs() -> u32 {
+    30
+}
+
+impl Default for LiveFillExitWatchConfig {
+    /// Matches the serde field defaults.
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            window_secs: default_exit_watch_window_secs(),
+            square_off_secs_of_day_ist: default_exit_watch_square_off(),
+            last_exit_secs_of_day_ist: default_exit_watch_last_exit(),
+            require_stop: default_exit_watch_require_stop(),
+            stuck_secs: default_exit_watch_stuck_secs(),
+        }
+    }
+}
+
+impl LiveFillExitWatchConfig {
+    /// Bounds check against the chain's own fill window, run at boot whether
+    /// or not the watch is on. O(1).
+    ///
+    /// # Errors
+    /// The first field out of range, named.
+    pub fn validate(&self, max_fill_seconds: u32) -> Result<()> {
+        if !(5..=LIVE_FILL_MAX_FILL_SECONDS_CEILING).contains(&self.window_secs)
+            || (self.enabled && self.window_secs > max_fill_seconds)
+        {
+            bail!(
+                "live_fill.exit_watch.window_secs ({}) must be in [5, max_fill_seconds ({max_fill_seconds})]",
+                self.window_secs
+            );
+        }
+        if self.square_off_secs_of_day_ist <= EXIT_WATCH_SQUARE_OFF_FLOOR_SECS
+            || self.square_off_secs_of_day_ist >= self.last_exit_secs_of_day_ist
+            || self.last_exit_secs_of_day_ist > EXIT_WATCH_LAST_EXIT_CEILING_SECS
+        {
+            bail!(
+                "live_fill.exit_watch: 09:15 < square_off_secs_of_day_ist ({}) < \
+                 last_exit_secs_of_day_ist ({}) <= 15:30 must hold",
+                self.square_off_secs_of_day_ist,
+                self.last_exit_secs_of_day_ist
+            );
+        }
+        if !(5..=3_600).contains(&self.stuck_secs) {
+            bail!(
+                "live_fill.exit_watch.stuck_secs ({}) must be in [5, 3600]",
+                self.stuck_secs
+            );
+        }
+        Ok(())
+    }
 }
 
 const fn default_live_fill_tap_capacity() -> usize {
@@ -333,6 +596,12 @@ const fn default_live_fill_max_fill_seconds() -> u32 {
 const fn default_live_fill_event_channel_capacity() -> usize {
     4_096
 }
+const fn default_live_fill_option_entry_max_quiet_secs() -> u32 {
+    5
+}
+const fn default_live_fill_option_entry_steady_secs() -> u32 {
+    10
+}
 
 impl Default for LiveFillConfig {
     /// Matches the serde field defaults: an empty `[live_fill]` section and an
@@ -347,6 +616,14 @@ impl Default for LiveFillConfig {
             participation_bps: default_live_fill_participation_bps(),
             max_fill_seconds: default_live_fill_max_fill_seconds(),
             event_channel_capacity: default_live_fill_event_channel_capacity(),
+            session_bells: false,
+            contract_close_gate: false,
+            exit_watch: LiveFillExitWatchConfig::default(),
+            restart_safe: false,
+            require_warm_history: false,
+            refuse_dirty_indicator_state: false,
+            option_entry_max_quiet_secs: default_live_fill_option_entry_max_quiet_secs(),
+            option_entry_steady_secs: default_live_fill_option_entry_steady_secs(),
         }
     }
 }
@@ -401,7 +678,24 @@ impl LiveFillConfig {
                 self.event_channel_capacity
             );
         }
-        Ok(())
+        // 0 would switch the check off, and Dhan refreshes a slow option about
+        // every 26 s at best, so a longer silence than 10 s proves nothing.
+        if !(1..=10).contains(&self.option_entry_max_quiet_secs) {
+            bail!(
+                "live_fill.option_entry_max_quiet_secs ({}) must be in [1, 10]",
+                self.option_entry_max_quiet_secs
+            );
+        }
+        // Twice the silence: one short burst of a slow option never lasts it.
+        let steady_floor = self.option_entry_max_quiet_secs * 2;
+        if !(steady_floor..=60).contains(&self.option_entry_steady_secs) {
+            bail!(
+                "live_fill.option_entry_steady_secs ({}) must be in \
+                 [2 * option_entry_max_quiet_secs ({steady_floor}), 60]",
+                self.option_entry_steady_secs
+            );
+        }
+        self.exit_watch.validate(self.max_fill_seconds)
     }
 }
 
@@ -1591,6 +1885,13 @@ pub struct DhanUniverseConfig {
     /// Production opts in via `config/production.toml`.
     #[serde(default)]
     pub cas_feed_enabled: bool,
+
+    /// When the morning's Nifty Total Market list arrives missing, or with
+    /// more than a quarter of its names gone, add the last good day's members
+    /// back before the spot set is built. Default `false`: the cut list is
+    /// reported by name and used as it came. It only ever adds names.
+    #[serde(default)]
+    pub short_spot_list_uses_last_good: bool,
 }
 
 /// Default and starting value of `depth200_silent_swap_resubscribe_secs`.
@@ -1716,6 +2017,7 @@ impl Default for DhanUniverseConfig {
             depth200_silent_swap_resubscribe_secs: default_depth200_silent_swap_resubscribe_secs(),
             subscribe_reconcile_auto_resubscribe: false,
             cas_feed_enabled: false,
+            short_spot_list_uses_last_good: false,
         }
     }
 }
@@ -2660,6 +2962,25 @@ pub struct PartitionRetentionConfig {
     /// one coded error per process, until fixed.
     #[serde(default)]
     pub held_days: Vec<String>,
+    /// Copy each day's order tables, and the paper book's safety file, off
+    /// the box the same day (`order-records/<day>/` and `state-backup/` in
+    /// the cold bucket), and read one old day back once a month
+    /// (`order_records_boot`). Create-only; never drops, changes or deletes
+    /// anything. Needs `archive_enabled`.
+    #[serde(default)]
+    pub order_records_enabled: bool,
+    /// The monthly read-back also loads a sample of each file into a scratch
+    /// table (`restore_drill_<table>`, created and dropped by the drill) and
+    /// compares it. Off until one run was watched on the live QuestDB.
+    #[serde(default)]
+    pub order_restore_load_enabled: bool,
+    /// IST days (`YYYY-MM-DD`) whose order rows are put back into QuestDB from
+    /// their sealed copy, when QuestDB holds fewer rows than the seal (a new
+    /// or lost disk). Empty by default and always, except during a recovery
+    /// (`docs/runbooks/aws-disaster-recovery.md` §5b). A day whose rows are
+    /// still there is left alone.
+    #[serde(default)]
+    pub restore_order_days: Vec<String>,
     /// Internal marker: this config drives a DISK-PRESSURE archive pass.
     ///
     /// NOT a config knob. `#[serde(skip)]` means no TOML can set it and an
@@ -2719,6 +3040,9 @@ impl Default for PartitionRetentionConfig {
             drain_hold_counts_archive: true,
             brutex_export_enabled: false,
             held_days: Vec::new(),
+            order_records_enabled: false,
+            order_restore_load_enabled: false,
+            restore_order_days: Vec::new(),
             under_disk_pressure: false,
         }
     }
@@ -3321,6 +3645,100 @@ fn default_rate_mode() -> String {
 // ---------------------------------------------------------------------------
 
 impl ApplicationConfig {
+    /// Switches set here that do nothing because the switch they work under is
+    /// off, as `(set, needs)`. Empty for the shipped files. Read once at boot,
+    /// so such a setting is named instead of looking as if it worked. O(1).
+    #[must_use]
+    pub fn switches_without_effect(&self) -> Vec<(&'static str, &'static str)> {
+        const CHAIN: &str = "live_fill.enabled";
+        const RECORDS: &str = "partition_retention.order_records_enabled and archive_enabled";
+        let chain_off = !self.live_fill.enabled;
+        let keep = &self.partition_retention;
+        let records_off = !(keep.order_records_enabled && keep.archive_enabled);
+        [
+            (
+                self.charges.net_loss_stop && !self.charges.enabled,
+                "charges.net_loss_stop",
+                "charges.enabled",
+            ),
+            (
+                !keep.restore_order_days.is_empty() && records_off,
+                "partition_retention.restore_order_days",
+                RECORDS,
+            ),
+            (
+                keep.order_restore_load_enabled && records_off,
+                "partition_retention.order_restore_load_enabled",
+                RECORDS,
+            ),
+            (
+                self.market_halt.pause_silence_checks && !self.market_halt.enabled,
+                "market_halt.pause_silence_checks",
+                "market_halt.enabled",
+            ),
+            (
+                self.trade_diary.save_bar_values && !self.trade_diary.enabled,
+                "trade_diary.save_bar_values",
+                "trade_diary.enabled",
+            ),
+            (
+                self.contract_facts.sessions_to_expiry.trim() != "all"
+                    && !self.contract_facts.entry_checks,
+                "contract_facts.sessions_to_expiry",
+                "contract_facts.entry_checks",
+            ),
+            (
+                self.freeze_limits.enabled && !self.order_runtime.enabled,
+                "freeze_limits.enabled",
+                "order_runtime.enabled",
+            ),
+            (
+                self.strategy_books.enabled && chain_off,
+                "strategy_books.enabled",
+                CHAIN,
+            ),
+            (
+                self.strike_rules.enabled && chain_off,
+                "strike_rules.enabled",
+                CHAIN,
+            ),
+            (
+                self.live_fill.exit_watch.enabled && chain_off,
+                "live_fill.exit_watch.enabled",
+                CHAIN,
+            ),
+            (
+                self.live_fill.session_bells && chain_off,
+                "live_fill.session_bells",
+                CHAIN,
+            ),
+            (
+                self.live_fill.contract_close_gate && chain_off,
+                "live_fill.contract_close_gate",
+                CHAIN,
+            ),
+            (
+                self.live_fill.restart_safe && chain_off,
+                "live_fill.restart_safe",
+                CHAIN,
+            ),
+            (
+                self.live_fill.require_warm_history && chain_off,
+                "live_fill.require_warm_history",
+                CHAIN,
+            ),
+            (
+                self.live_fill.refuse_dirty_indicator_state && chain_off,
+                "live_fill.refuse_dirty_indicator_state",
+                CHAIN,
+            ),
+        ]
+        .into_iter()
+        .filter(|(inert, _, _)| *inert)
+        .map(|(_, set, needs)| (set, needs))
+        .collect()
+    }
+
     /// Validates all configuration values at startup.
     ///
     /// Catches invalid time formats, SEBI violations, and nonsensical ranges
@@ -3558,7 +3976,7 @@ impl ApplicationConfig {
         // Trading calendar: validate all holiday date strings parse correctly
         // and none fall on weekends. This also constructs the calendar to verify
         // internal consistency.
-        TradingCalendar::from_config(&self.trading)?;
+        TradingCalendar::from_app_config(self)?;
 
         // Historical: validate if enabled.
         if self.historical.enabled {
@@ -3683,6 +4101,10 @@ impl ApplicationConfig {
         // rejected at boot, BEFORE the trading pipeline spawns.
         self.exit_orders.validate()?;
         self.live_fill.validate()?;
+        self.contract_quality.validate()?;
+        self.freeze_limits.validate()?;
+        self.strategy_books.validate()?;
+        self.trade_diary.validate()?;
 
         // 2026-07-16 REST-era candle derivation: the boot catch-up window
         // must be a sane 1..=370-day envelope — rejected at boot, BEFORE
@@ -4500,6 +4922,20 @@ mod tests {
             operator_movers: OperatorMoversConfig::default(),
             live_fill: LiveFillConfig::default(),
             brutex_tools: BrutexToolsConfig::default(),
+            fno_ban: FnoBanConfig::default(),
+            charges: crate::charges_config::ChargesConfig::default(),
+            contract_facts: crate::contract_facts_config::ContractFactsConfig::default(),
+            contract_quality: Default::default(),
+            expiry_settlement: Default::default(),
+            freeze_limits: Default::default(),
+            market_halt: crate::market_halt::MarketHaltConfig::default(),
+            overnight_check: crate::overnight_changes::OvernightCheckConfig::default(),
+            price_bands: crate::price_bands_config::PriceBandsConfig::default(),
+            strike_rules: crate::strike_rules_config::StrikeRulesConfig::default(),
+            special_sessions: crate::special_days::SpecialSessionsConfig::default(),
+            trading_control: TradingControlConfig::default(),
+            strategy_books: crate::strategy_books_config::StrategyBooksConfig::default(),
+            trade_diary: crate::trade_diary_config::TradeDiaryConfig::default(),
         }
     }
 
@@ -6142,6 +6578,125 @@ mod tests {
         assert!(on.tf_consistency.enabled);
     }
 
+    /// The files as shipped name nothing; each switch alone under an off
+    /// parent is named, and never once its parent is on.
+    #[test]
+    fn test_switches_without_effect_names_each_and_ships_empty() {
+        use figment::Figment;
+        use figment::providers::{Format, Toml};
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config");
+        let load = |extra: &str| -> ApplicationConfig {
+            Figment::new()
+                .merge(Toml::file(dir.join("base.toml")))
+                .merge(Toml::file(dir.join("production.toml")))
+                .merge(Toml::file(dir.join("local.toml")))
+                .merge(Toml::string(extra))
+                .extract()
+                .expect("loads")
+        };
+        let named = load("").switches_without_effect();
+        assert!(named.is_empty(), "{named:?}");
+        let off = "[charges]\nenabled = false\n[market_halt]\nenabled = false\n";
+        let named = load(off).switches_without_effect();
+        assert!(named.is_empty(), "{named:?}");
+        for (toml, set) in [
+            (
+                "[charges]\nenabled = false\nnet_loss_stop = true\n",
+                "charges.net_loss_stop",
+            ),
+            (
+                "[partition_retention]\norder_records_enabled = false\n\
+                 restore_order_days = [\"2026-11-03\"]\n",
+                "partition_retention.restore_order_days",
+            ),
+            (
+                "[partition_retention]\narchive_enabled = false\n\
+                 order_restore_load_enabled = true\n",
+                "partition_retention.order_restore_load_enabled",
+            ),
+            (
+                "[market_halt]\nenabled = false\npause_silence_checks = true\n",
+                "market_halt.pause_silence_checks",
+            ),
+            (
+                "[trade_diary]\nenabled = false\n",
+                "trade_diary.save_bar_values",
+            ),
+            (
+                "[contract_facts]\nsessions_to_expiry = \"0\"\n",
+                "contract_facts.sessions_to_expiry",
+            ),
+            (
+                "[order_runtime]\nenabled = false\n[freeze_limits]\nenabled = true\n",
+                "freeze_limits.enabled",
+            ),
+            (
+                "[strategy_books]\nenabled = true\n",
+                "strategy_books.enabled",
+            ),
+            ("[strike_rules]\nenabled = true\n", "strike_rules.enabled"),
+            (
+                "[live_fill.exit_watch]\nenabled = true\n",
+                "live_fill.exit_watch.enabled",
+            ),
+            (
+                "[live_fill]\nsession_bells = true\n",
+                "live_fill.session_bells",
+            ),
+            (
+                "[live_fill]\ncontract_close_gate = true\n",
+                "live_fill.contract_close_gate",
+            ),
+            (
+                "[live_fill]\nrestart_safe = true\n",
+                "live_fill.restart_safe",
+            ),
+            (
+                "[live_fill]\nrequire_warm_history = true\n",
+                "live_fill.require_warm_history",
+            ),
+            (
+                "[live_fill]\nrefuse_dirty_indicator_state = true\n",
+                "live_fill.refuse_dirty_indicator_state",
+            ),
+        ] {
+            let named = load(toml).switches_without_effect();
+            let names: Vec<&str> = named.iter().map(|(set, _)| *set).collect();
+            assert_eq!(names, [set], "{toml}");
+        }
+        let mut on = load("[live_fill]\nrestart_safe = true\n");
+        on.live_fill.enabled = true;
+        on.strategy_books.enabled = true;
+        on.charges.net_loss_stop = true;
+        on.partition_retention.restore_order_days = vec!["2026-11-03".to_owned()];
+        let named = on.switches_without_effect();
+        assert!(named.is_empty(), "{named:?}");
+    }
+
+    /// The owner's trading buttons are off unless switched on by name.
+    #[test]
+    fn test_trading_control_config_defaults_off() {
+        use figment::Figment;
+        use figment::providers::{Format, Toml};
+        #[derive(Deserialize)]
+        struct Wrapper {
+            #[serde(default)]
+            trading_control: TradingControlConfig,
+        }
+        for (toml, want) in [
+            ("[other]\nx = 1\n", false),
+            ("[trading_control]\n", false),
+            ("[trading_control]\nenabled = true\n", true),
+        ] {
+            let w: Wrapper = Figment::new()
+                .merge(Toml::string(toml))
+                .extract()
+                .expect("parses");
+            assert_eq!(w.trading_control.enabled, want, "{toml}");
+        }
+        assert!(!TradingControlConfig::default().enabled);
+    }
+
     /// LF-6b: `[live_fill]` defaults OFF; an absent and an empty section read
     /// the same; `validate` refuses every out-of-range field and accepts the
     /// defaults.
@@ -6152,10 +6707,16 @@ mod tests {
 
         let d = LiveFillConfig::default();
         assert!(!d.enabled, "live_fill must default OFF");
+        assert!(!d.restart_safe, "restart_safe must default OFF");
         assert_eq!(d.tap_capacity, 65_536);
         assert_eq!(d.wait_ms, 1_000);
         assert_eq!(d.open_wait_ms, 1_000);
         assert_eq!(d.max_fill_seconds, 60);
+        // Always on: nothing in the file still means 5 s and 10 s.
+        assert_eq!(
+            (d.option_entry_max_quiet_secs, d.option_entry_steady_secs),
+            (5, 10)
+        );
         assert!(d.validate().is_ok());
 
         #[derive(Deserialize)]
@@ -6226,6 +6787,28 @@ mod tests {
                 event_channel_capacity: 65_537,
                 ..d
             },
+            // 0 would switch the option check off.
+            LiveFillConfig {
+                option_entry_max_quiet_secs: 0,
+                ..d
+            },
+            LiveFillConfig {
+                option_entry_max_quiet_secs: 11,
+                option_entry_steady_secs: 60,
+                ..d
+            },
+            LiveFillConfig {
+                option_entry_steady_secs: 0,
+                ..d
+            },
+            LiveFillConfig {
+                option_entry_steady_secs: 9,
+                ..d
+            },
+            LiveFillConfig {
+                option_entry_steady_secs: 61,
+                ..d
+            },
         ];
         for b in bad {
             assert!(b.validate().is_err(), "{b:?} must be refused");
@@ -6248,9 +6831,65 @@ mod tests {
                 open_wait_ms: 30_000,
                 ..d
             },
+            LiveFillConfig {
+                option_entry_max_quiet_secs: 1,
+                option_entry_steady_secs: 2,
+                ..d
+            },
+            LiveFillConfig {
+                option_entry_max_quiet_secs: 10,
+                option_entry_steady_secs: 60,
+                ..d
+            },
         ];
         for e in edges {
             assert!(e.validate().is_ok(), "{e:?} is inside the bounds");
+        }
+    }
+
+    #[test]
+    fn test_live_fill_exit_watch_ships_off_and_validate_refuses_bad_values() {
+        let d = LiveFillExitWatchConfig::default();
+        assert!(!d.enabled && d.require_stop);
+        assert!(d.validate(60).is_ok());
+        assert!(d.validate(1).is_ok(), "off: not held to the fill window");
+        let on = LiveFillExitWatchConfig { enabled: true, ..d };
+        assert!(on.validate(60).is_ok());
+        assert!(on.validate(14).is_err(), "longer than the fill window");
+        let empty: LiveFillExitWatchConfig = figment::Figment::new()
+            .merge(<figment::providers::Toml as figment::providers::Format>::string(""))
+            .extract()
+            .expect("an empty section defaults");
+        assert_eq!(empty, d);
+        for bad in [
+            LiveFillExitWatchConfig {
+                window_secs: 4,
+                ..d
+            },
+            LiveFillExitWatchConfig {
+                window_secs: 601,
+                ..d
+            },
+            LiveFillExitWatchConfig {
+                square_off_secs_of_day_ist: 33_300,
+                ..d
+            },
+            LiveFillExitWatchConfig {
+                square_off_secs_of_day_ist: 55_800,
+                ..d
+            },
+            LiveFillExitWatchConfig {
+                last_exit_secs_of_day_ist: 55_801,
+                ..d
+            },
+            LiveFillExitWatchConfig { stuck_secs: 4, ..d },
+        ] {
+            assert!(bad.validate(600).is_err(), "{bad:?}");
+            let chain = LiveFillConfig {
+                exit_watch: bad,
+                ..LiveFillConfig::default()
+            };
+            assert!(chain.validate().is_err(), "{bad:?}");
         }
     }
 
@@ -6802,6 +7441,44 @@ mod tests {
             vec!["1m", "5m", "15m", "30m", "1h", "2h", "3h", "4h", "1d"]
         );
         assert!(list.iter().all(|tf| !tf.ends_with('s')));
+    }
+
+    /// `[fno_ban]`: an absent section leaves everything off, and any one of
+    /// the three switches starts the job (blocking can never run with nothing
+    /// loading the list).
+    #[test]
+    fn test_fno_ban_config_defaults_off_and_job_needed() {
+        let d: FnoBanConfig = serde_json::from_str("{}").expect("defaults");
+        assert_eq!(d, FnoBanConfig::default());
+        assert!(!d.enabled && !d.fetch && !d.block_new_entries && !d.job_needed());
+        assert!(d.base_url.starts_with("https://") && d.aliases.is_empty());
+        for on in [
+            r#"{"enabled":true}"#,
+            r#"{"fetch":true}"#,
+            r#"{"block_new_entries":true}"#,
+        ] {
+            let c: FnoBanConfig = serde_json::from_str(on).expect("one switch");
+            assert!(c.job_needed(), "{on}");
+        }
+    }
+
+    /// The tracked config shows the list and neither blocks nor downloads.
+    #[test]
+    fn test_base_toml_fno_ban_neither_blocks_nor_fetches() {
+        use figment::Figment;
+        use figment::providers::{Format, Toml};
+        #[derive(Deserialize)]
+        struct Wrapper {
+            fno_ban: FnoBanConfig,
+        }
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/base.toml");
+        let w: Wrapper = Figment::new()
+            .merge(Toml::file(path))
+            .extract()
+            .expect("base.toml has [fno_ban]");
+        assert!(w.fno_ban.enabled);
+        assert!(!w.fno_ban.block_new_entries, "blocking ships off");
+        assert!(!w.fno_ban.fetch, "the download needs a dated owner line");
     }
 
     #[test]

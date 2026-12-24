@@ -161,6 +161,23 @@ pub(crate) const DAY_PARTITIONED_TABLES: &[&str] = &[
     // its underlying's nearest real expiry. Same SEBI-audit class + DAY
     // partitioning; `feed` is in the DEDUP key.
     "expiry_scope_audit",
+    // (2026-12-24) the daily coverage report's rows: per underlying, per index
+    // list, and per instrument the app wanted and did not record. The only
+    // record that a name was missed rather than quiet, so it ages out like the
+    // audit tables (archived to S3 before detach). At most ~25,000 rows a day;
+    // `feed` and `segment` are in the DEDUP key.
+    "instrument_coverage_daily",
+    // (2026-12-24) each instrument's daily data mark and its blind stretches.
+    // The mark is what the next morning's paper entries are judged by, so both
+    // age out like the audit tables (archived to S3 before detach). At most
+    // 25,000 marks a day; `feed` and `segment` are in both DEDUP keys.
+    "contract_quality_daily",
+    "contract_holes",
+    // (2026-12-24) one row per change of the market-wide halt state (index
+    // level crossed, halted, reopening, open, the owner's command). A handful
+    // of rows on a halt day, one or two on any other. Same SEBI-audit class +
+    // DAY partitioning; `segment` and `feed` are in the DEDUP key.
+    "market_halt_events",
     // (2026-10-30, owner: real-time proof that every in-memory step is under
     // 1 µs) one row per hot-path stage per minute, written by the
     // `tv-latency-minute` thread. Measurement, not SEBI audit: swept on the
@@ -283,6 +300,13 @@ pub(crate) const DAY_PARTITIONED_TABLES: &[&str] = &[
     // calibration report's summary. Same order-audit class and DAY sweep as
     // live_order_events above; `feed` is in the DEDUP key.
     "live_fill_report_daily",
+    // (2026-12-24) the strategies' trade diary: one row per opened and one per
+    // finished PAPER trade plus one per strategy day, and one row per finished
+    // candle a strategy was shown (at most `[trade_diary]
+    // bar_rows_per_day_max` a day). Same order-audit class and DAY sweep;
+    // `segment` and `feed` are in both DEDUP keys.
+    "strategy_trades",
+    "strategy_bar_values",
     // CADENCE-04) (2026-07-20, cross-fill visibility, operator directive):
     // one row per cadence cross-fill firing / Groww fallback launch — a
     // handful of rows/day by construction (one per degraded lane per
@@ -398,6 +422,11 @@ pub(crate) const RETENTION_EXEMPT_TABLES: &[&str] = &[
     // `day_repair_audit_persistence.rs`): a few hundred rows once, the only
     // record of a destructive repair, so kept and never swept.
     "day_repair_audit",
+    // (2026-12-24) which company joined or left which index, and when. A
+    // handful of rows a day after the first load, and a question about any past
+    // day needs every row before it, so it is kept whole like
+    // `index_constituency`.
+    "index_membership_changes",
 ];
 
 /// Scratch tables: their owner creates them fresh for every run and drops them after, so

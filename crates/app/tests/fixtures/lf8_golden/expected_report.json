@@ -264,6 +264,15 @@
       "p99": null,
       "max": null,
       "negative": 0
+    },
+    {
+      "series": "candle_end_to_decision_us",
+      "n": 5,
+      "p50": 1000000,
+      "p90": 2500000,
+      "p99": 2500000,
+      "max": 2500000,
+      "negative": 0
     }
   ],
   "rejects": {

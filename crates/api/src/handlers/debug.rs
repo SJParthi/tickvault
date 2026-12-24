@@ -1015,7 +1015,7 @@ async fn on_blocking_pool<T: Send + 'static>(
     tokio::task::spawn_blocking(scan).await.ok()
 }
 
-async fn read_text_file(
+pub(super) async fn read_text_file(
     path: &Path,
     content_type: &'static str,
 ) -> (StatusCode, [(header::HeaderName, &'static str); 2], String) {

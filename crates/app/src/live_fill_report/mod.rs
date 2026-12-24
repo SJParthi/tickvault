@@ -1469,7 +1469,8 @@ pub fn spawn_live_fill_report(
         let mut unfinished_old = BTreeSet::new();
         loop {
             let now = now_ist_ns();
-            if let Some(today) = ist_date_of(now).filter(|d| calendar.is_trading_day(*d)) {
+            if let Some(today) = ist_date_of(now).filter(|d| calendar.after_close_checks_apply(*d))
+            {
                 let sod = sod_of(now);
                 if in_session(sod) {
                     let wait = u64::from(REPORT_ATTEMPT_SECS[0].saturating_sub(sod));
@@ -1492,7 +1493,7 @@ pub fn spawn_live_fill_report(
                 // Then the leftovers, while the clock allows a whole run.
                 let leftovers = pending_days(
                     today,
-                    |d| calendar.is_trading_day(d),
+                    |d| calendar.after_close_checks_apply(d),
                     |d| {
                         off_worker(|| {
                             crate::daily_task_marker::daily_marker_exists(LIVE_FILL_REPORT_TASK, d)
@@ -1512,7 +1513,7 @@ pub fn spawn_live_fill_report(
                 // copied (LF-7 review round 3, finding 2): copy only, never a
                 // rebuild; an incomplete one is reported, not rebuilt.
                 if !deferred {
-                    let lookback = lookback_days(today, |d| calendar.is_trading_day(d));
+                    let lookback = lookback_days(today, |d| calendar.after_close_checks_apply(d));
                     deferred = run
                         .copy_old_days(
                             today,

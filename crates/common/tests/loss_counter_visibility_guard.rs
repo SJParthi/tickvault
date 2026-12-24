@@ -139,6 +139,10 @@ const UNREACHABLE_ALLOWLIST: &[(&str, &str)] = &[
     // counter that cannot emit asserts a pending decision that deletion has
     // already made — the stale-row false-OK this guard's own message names.
     (
+        "tv_contract_facts_entry_refused_total",
+        "paper only, and every refusal is already a row: each NEW paper entry refused by the contract checks is written as one Reject row `refused:<reason>` to live_order_events (`order_runtime_live_fill::execute`), the caller of `contract_facts::paper_order_expiry`, one file away from the emit. No market data is lost and no real order exists; the checks are off by default ([contract_facts] entry_checks = false). Same class as tv_live_fill_orders_refused_total below.",
+    ),
+    (
         "tv_depth_rows_out_of_window_refused_total",
         "logged, and the guard cannot see it — identical chain to tv_ticks_out_of_window_refused_total below (they share OutOfWindowCounters::note, which carries the throttled `warn!`). Recorded as its own row rather than left to an accidental pass: until 2026-09-05 the counter const was spelled at three struct-literal sites, which put it nine lines above the `error!` in the ILP-connect failure arm, and this guard reported the counter reachable on the strength of a log about a completely different event. The const is now named once, in `depth_out_of_window_counters`, so the verdict is honest. Its reason vocabulary says `arrival_*`, not `ts_*`, because market_depth has exactly ONE clock — the designated `ts` IS the receipt instant, the depth protocol carries no exchange timestamp at all. NOT EMF-shipped for the same reason and at the same cost as the row below.",
     ),

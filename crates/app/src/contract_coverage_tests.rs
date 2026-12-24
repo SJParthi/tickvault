@@ -1,0 +1,336 @@
+//! Tests for `contract_coverage`.
+
+use proptest::prelude::*;
+
+use super::*;
+
+fn day() -> NaiveDate {
+    NaiveDate::from_ymd_opt(2026, 12, 24).expect("date")
+}
+
+fn fno(security_id: SecurityId) -> SubscribeInstrument {
+    SubscribeInstrument {
+        security_id,
+        segment: ExchangeSegment::NseFno,
+    }
+}
+
+fn key(security_id: SecurityId) -> CoverageKey {
+    (security_id, ExchangeSegment::NseFno.binary_code())
+}
+
+fn entry(state: SentState, first_secs: Option<u32>) -> ContractEntry {
+    ContractEntry { state, first_secs }
+}
+
+fn record_of(entries: &[(CoverageKey, ContractEntry)]) -> ContractDayRecord {
+    let mut record = ContractDayRecord::new(day());
+    for (k, e) in entries {
+        record.insert(*k, *e);
+    }
+    record
+}
+
+/// A fresh folder under the OS temp dir, removed on drop.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "tv-contract-coverage-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).expect("temp dir");
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _removed = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn test_insert_get_len_is_empty_sorted_and_the_cap() {
+    let mut record = ContractDayRecord::new(day());
+    assert!(record.is_empty());
+    // The same number in two segments is two contracts (I-P1-11).
+    let bse = (7, ExchangeSegment::BseFno.binary_code());
+    record.insert(bse, entry(SentState::NotSent, None));
+    record.insert(key(9), entry(SentState::Sent, Some(1)));
+    record.insert(key(7), entry(SentState::Sent, Some(2)));
+    assert_eq!(record.len(), 3);
+    assert_eq!(record.get(bse), Some(entry(SentState::NotSent, None)));
+    assert_eq!(record.get(key(7)), Some(entry(SentState::Sent, Some(2))));
+    assert_eq!(record.get(key(8)), None);
+    let order: Vec<CoverageKey> = record.sorted().into_iter().map(|(k, _)| k).collect();
+    assert_eq!(order, vec![key(7), key(9), bse]);
+
+    for id in 0..MAX_CONTRACTS as u64 {
+        record.insert(key(1_000 + id), entry(SentState::Sent, None));
+    }
+    assert_eq!(record.len(), MAX_CONTRACTS);
+    assert!(!record.complete, "a refused contract marks the record");
+    record.insert(key(7), entry(SentState::Dropped, Some(2)));
+    assert_eq!(
+        record.get(key(7)).map(|e| e.state),
+        Some(SentState::Dropped)
+    );
+}
+
+#[test]
+fn test_merge_restart_keeps_the_early_second_and_names_what_was_dropped() {
+    let mut before = record_of(&[
+        (key(1), entry(SentState::Sent, Some(32_400))),
+        (key(2), entry(SentState::Sent, Some(32_400))),
+        (key(3), entry(SentState::NotSent, None)),
+        (key(4), entry(SentState::Sent, Some(32_400))),
+    ]);
+    before.finished = true;
+    let now = record_of(&[
+        (key(1), entry(SentState::Sent, Some(40_000))),
+        (key(4), entry(SentState::NotSent, None)),
+        (key(5), entry(SentState::NotSent, None)),
+    ]);
+    let merged = merge_restart(&before, &now);
+    assert_eq!(
+        merged.get(key(1)),
+        Some(entry(SentState::Sent, Some(32_400)))
+    );
+    // On a socket before the restart, not chosen after it.
+    assert_eq!(
+        merged.get(key(2)),
+        Some(entry(SentState::Dropped, Some(32_400)))
+    );
+    // Never on a socket and no longer wanted.
+    assert_eq!(merged.get(key(3)), None);
+    // On a socket before, still wanted, no room after.
+    assert_eq!(
+        merged.get(key(4)),
+        Some(entry(SentState::Dropped, Some(32_400)))
+    );
+    assert_eq!(merged.get(key(5)), Some(entry(SentState::NotSent, None)));
+    assert!(!merged.finished, "the running process decides that");
+}
+
+#[test]
+fn test_file_round_trip_and_every_refusal() {
+    let dir = TempDir::new("file");
+    assert_eq!(read_in(&dir.0, day()).expect("no file"), None);
+    let mut record = record_of(&[
+        (key(1), entry(SentState::Sent, Some(32_400))),
+        (key(2), entry(SentState::Unanswered, Some(33_000))),
+        (key(3), entry(SentState::NotSent, None)),
+    ]);
+    record.finished = true;
+    write_in(&dir.0, &record).expect("write");
+    assert_eq!(read_in(&dir.0, day()).expect("read"), Some(record));
+
+    let path = dated_path(&dir.0, FILE_PREFIX, day(), FILE_SUFFIX);
+    let head = r#"{"date_ist":"2026-12-24","finished":true,"selection_known":true,"complete":true,"contracts":["#;
+    let one = r#"{"security_id":1,"segment":2,"state":"sent","first_secs_of_day":5}"#;
+    for (body, why) in [
+        (String::new(), "empty"),
+        ("{".to_owned(), "cut short"),
+        (
+            format!("{head}{one}]}}").replace("12-24", "12-23"),
+            "another day",
+        ),
+        (format!("{head}{one},{one}]}}"), "a contract twice"),
+        (
+            format!("{head}{one}]}}").replace("\"segment\":2", "\"segment\":6"),
+            "no such segment",
+        ),
+        (
+            format!("{head}{one}]}}").replace("day\":5", "day\":86400"),
+            "no such second",
+        ),
+        (
+            format!("{head}{one}]}}").replace("\"sent\"", "\"gone\""),
+            "no such state",
+        ),
+    ] {
+        std::fs::write(&path, body).expect("write bad file");
+        assert!(read_in(&dir.0, day()).is_err(), "{why}");
+        // The next save starts from a record that says it is not whole.
+        assert!(!earlier_record(&dir.0, day()).complete, "{why}");
+    }
+}
+
+#[test]
+fn test_dated_path_write_atomic_sweep_dated_and_dated_files_touch_only_their_own() {
+    let dir = TempDir::new("sweep");
+    let old = day() - chrono::TimeDelta::try_days(KEEP_DAYS + 1).expect("days");
+    let kept = day() - chrono::TimeDelta::try_days(KEEP_DAYS).expect("days");
+    for d in [old, kept] {
+        write_atomic(&dated_path(&dir.0, FILE_PREFIX, d, FILE_SUFFIX), b"{}").expect("write");
+    }
+    std::fs::write(dir.0.join("contract-coverage-notes.json"), "x").expect("write");
+    std::fs::write(dir.0.join("dhan-contracts-2020-01-01.json"), "x").expect("write");
+    write_in(&dir.0, &ContractDayRecord::new(day())).expect("write");
+    let days: Vec<NaiveDate> = dated_files(&dir.0, FILE_PREFIX, FILE_SUFFIX)
+        .into_iter()
+        .map(|(d, _)| d)
+        .collect();
+    assert_eq!(days, vec![kept, day()]);
+    assert!(dir.0.join("contract-coverage-notes.json").exists());
+    assert!(dir.0.join("dhan-contracts-2020-01-01.json").exists());
+}
+
+#[test]
+fn test_read_bounded_refuses_a_file_over_its_limit() {
+    let dir = TempDir::new("bounded");
+    let path = dir.0.join("f");
+    std::fs::write(&path, [1_u8; 8]).expect("write");
+    assert_eq!(read_bounded(&path, 8).expect("fits"), Some(vec![1_u8; 8]));
+    assert!(read_bounded(&path, 7).is_err());
+    assert_eq!(read_bounded(&dir.0.join("none"), 7).expect("absent"), None);
+}
+
+/// The whole life of a day: the first dial, a give-back, the finish, a
+/// restart in the evening. The only unit test that touches the process-wide
+/// tracker (it uses its own folder and dates).
+#[test]
+fn test_note_attempt_and_note_finished_record_a_day_and_ignore_an_evening_start() {
+    let dir = TempDir::new("notes");
+    let base = &dir.0;
+    let chosen = [fno(1), fno(2), fno(3)];
+    let sent: HashSet<CoverageKey> = [key(1), key(2)].into();
+
+    // An evening start never opens a day.
+    note_in(
+        base,
+        day(),
+        TICK_PERSIST_END_SECS_OF_DAY_IST,
+        &chosen,
+        &sent,
+        None,
+    );
+    assert_eq!(read_day_in(base, day()).expect("read"), None);
+
+    note_in(base, day(), 32_700, &chosen, &sent, None);
+    let on_disk = read_in(base, day())
+        .expect("read")
+        .expect("first dial saved");
+    assert!(!on_disk.finished);
+    assert_eq!(on_disk.get(key(3)), Some(entry(SentState::NotSent, None)));
+
+    // 2 is given back and 3 goes out; an unreadable selection keeps the last.
+    let sent: HashSet<CoverageKey> = [key(1), key(3)].into();
+    note_in(base, day(), 32_760, &[], &sent, None);
+    let live = read_day_in(base, day()).expect("read").expect("live view");
+    assert!(!live.selection_known);
+    assert_eq!(live.get(key(2)), Some(entry(SentState::NotSent, None)));
+
+    // 2 goes out again and gets its own second; 3 never answers. A finish
+    // after the session still counts for a process that watched the day.
+    let sent: HashSet<CoverageKey> = [key(1), key(2), key(3)].into();
+    let unanswered: HashSet<CoverageKey> = [key(3)].into();
+    note_in(
+        base,
+        day(),
+        TICK_PERSIST_END_SECS_OF_DAY_IST,
+        &chosen,
+        &sent,
+        Some(&unanswered),
+    );
+    let done = read_in(base, day()).expect("read").expect("finish saved");
+    assert!(done.finished && done.selection_known && done.complete);
+    assert_eq!(done.get(key(1)), Some(entry(SentState::Sent, Some(32_700))));
+    assert_eq!(
+        done.get(key(2)),
+        Some(entry(
+            SentState::Sent,
+            Some(TICK_PERSIST_END_SECS_OF_DAY_IST)
+        ))
+    );
+    assert_eq!(
+        done.get(key(3)),
+        Some(entry(SentState::Unanswered, Some(32_760)))
+    );
+
+    // The next day starts empty.
+    let next = day().succ_opt().expect("next day");
+    note_in(base, next, 32_700, &chosen, &HashSet::new(), None);
+    let fresh = read_day_in(base, next).expect("read").expect("next day");
+    assert_eq!(fresh.get(key(1)), Some(entry(SentState::NotSent, None)));
+    // And the finished day is read from its file.
+    assert_eq!(read_day_in(base, day()).expect("read"), Some(done));
+}
+
+#[test]
+fn test_pre_register_contract_coverage_metrics_shows_every_reason_at_zero() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, pre_register_contract_coverage_metrics);
+    let page = handle.render();
+    for reason in ["not_sent", "unanswered"] {
+        let line = format!("{NOT_SUBSCRIBED_COUNTER}{{reason=\"{reason}\"}} 0");
+        assert!(page.contains(&line), "{line} missing in:\n{page}");
+    }
+}
+
+#[test]
+fn test_read_contract_day_record_is_none_for_a_day_nobody_recorded() {
+    let never = NaiveDate::from_ymd_opt(1999, 1, 1).expect("date");
+    assert_eq!(read_contract_day_record(never).expect("absent"), None);
+}
+
+fn any_state() -> impl Strategy<Value = SentState> {
+    prop_oneof![
+        Just(SentState::Sent),
+        Just(SentState::Unanswered),
+        Just(SentState::NotSent),
+        Just(SentState::Dropped),
+    ]
+}
+
+/// Records as this module makes them: a contract has a first second exactly
+/// when it was ever sent.
+fn any_record() -> impl Strategy<Value = ContractDayRecord> {
+    proptest::collection::hash_map(0_u64..12, (any_state(), 0_u32..86_400), 0..12).prop_map(
+        |entries| {
+            let mut record = ContractDayRecord::new(day());
+            for (id, (state, secs)) in entries {
+                let first = (state != SentState::NotSent).then_some(secs);
+                record.insert(key(id), entry(state, first));
+            }
+            record
+        },
+    )
+}
+
+proptest! {
+    /// Whatever two processes recorded: a contract that was ever on a socket
+    /// is still named, with the earliest second; nothing is invented; and a
+    /// contract that was on a socket never reads as "never subscribed".
+    #[test]
+    fn proptest_merge_restart_never_loses_a_contract_that_was_sent(
+        before in any_record(),
+        now in any_record(),
+    ) {
+        let merged = merge_restart(&before, &now);
+        for (k, e) in merged.sorted() {
+            let earliest = [before.get(k), now.get(k)]
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.first_secs)
+                .min();
+            prop_assert_eq!(e.first_secs, earliest);
+            prop_assert_eq!(e.state == SentState::NotSent, earliest.is_none());
+        }
+        for (k, e) in before.sorted() {
+            prop_assert_eq!(
+                merged.get(k).is_some(),
+                e.first_secs.is_some() || now.get(k).is_some()
+            );
+        }
+        for (k, _) in now.sorted() {
+            prop_assert!(merged.get(k).is_some());
+        }
+        // Reading the file back and merging again changes nothing.
+        prop_assert_eq!(merge_restart(&before, &merged), merged);
+    }
+}

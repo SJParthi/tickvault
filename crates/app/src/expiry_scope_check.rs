@@ -191,6 +191,7 @@ pub const EXPIRY_SCOPE_LOCAL_WORK_SLACK_SECS: u64 = 30;
 /// | the readiness wait (bounded by its deadline) | [`EXPIRY_SCOPE_READINESS_WAIT_SECS`] |
 /// | the contract-file read and the classification | [`EXPIRY_SCOPE_LOCAL_WORK_SLACK_SECS`] (Assumed) |
 /// | the reads: each under its timeout, a spacing between two | `reads × timeout + (reads − 1) × spacing` |
+/// | the closing-time check's one read | `CLOCK_QUERY_TIMEOUT_SECS` |
 /// | the writes: each re-runs the ensure, then one ILP flush; a spacing between two | `attempts × (ENSURE_WORST + FLUSH_WORST) + (attempts − 1) × spacing` |
 ///
 /// `ENSURE_WORST` is every DDL statement running to its timeout
@@ -210,13 +211,14 @@ pub const fn expiry_scope_run_worst_secs() -> u64 {
         + EXPIRY_SCOPE_LOCAL_WORK_SLACK_SECS
         + reads * EXPIRY_SCOPE_QUERY_TIMEOUT_SECS
         + reads.saturating_sub(1) * EXPIRY_SCOPE_READ_SPACING_SECS
+        + crate::contract_clock_check::CLOCK_QUERY_TIMEOUT_SECS
         + writes * (EXPIRY_SCOPE_AUDIT_ENSURE_WORST_SECS + EXPIRY_SCOPE_AUDIT_FLUSH_WORST_SECS)
         + writes.saturating_sub(1) * EXPIRY_SCOPE_PERSIST_SPACING_SECS
 }
 
 // The worst case, started at 15:50, ends before the 16:25 scheduled-stop
-// window opens. Today: 170 + 300 + 30 + 180 + 240 + 528 + 120 = 1,568 s,
-// so 16:16:08 IST, about 9 minutes clear.
+// window opens. Today: 200 + 300 + 30 + 180 + 240 + 60 + 618 + 120 = 1,748 s
+// from 15:55:00 IST, so 16:24:08 IST, 52 seconds clear.
 const _: () = assert!(
     EXPIRY_SCOPE_CHECK_SECS_OF_DAY_IST as u64 + expiry_scope_run_worst_secs()
         < crate::shutdown_class::SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST as u64
@@ -1615,6 +1617,10 @@ async fn run_one_check(
             }
         }
     };
+    // The closing-time check of the same evening: one more bounded read of
+    // `ticks`, its answer in this row's `clock_*` columns.
+    let contracts = artifact.as_ref().ok().map(|rows| rows.as_slice());
+    let clock = crate::contract_clock_check::check_closing_times(questdb, day, contracts).await;
     let read_error = rows.as_ref().err().cloned();
     let artifact_error = artifact.as_ref().err().cloned();
     let (inputs, sample) = match (artifact, rows) {
@@ -1680,6 +1686,7 @@ async fn run_one_check(
         subscribe_refused: subscribe_refused_for_day(today_ymd)
             .map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX)),
         sample_offender: sample.unwrap_or_default(),
+        clock,
     };
     report_daily(
         &row,

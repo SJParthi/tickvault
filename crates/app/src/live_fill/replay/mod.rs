@@ -392,6 +392,9 @@ pub fn replay_recipe(frames_secs: &[u32], universe: &[InstrumentKey]) -> Recipe 
         settings: serde_json::Value::Object(serde_json::Map::new()),
         backtest: serde_json::Value::Object(serde_json::Map::new()),
         sanity_limits: tickvault_trading::brutex_host::recipe::SanityLimits::default(),
+        // The replay keeps the midnight candle grid its schedule check uses.
+        session: None,
+        history_needed: None,
     }
 }
 
@@ -561,7 +564,7 @@ fn run(a: &ReplayArgs) -> Result<i32, Failure> {
         )));
     }
     let config = load_config(a.config.as_deref()).map_err(bad)?;
-    let calendar = TradingCalendar::from_config(&config.trading).map_err(|e| bad(e.to_string()))?;
+    let calendar = TradingCalendar::from_app_config(&config).map_err(|e| bad(e.to_string()))?;
     if !calendar.is_trading_day(day) && !a.allow_non_trading_day {
         return Err(bad(format!(
             "{day_text} is not a trading day (pass --allow-non-trading-day to replay it anyway)"

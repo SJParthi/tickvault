@@ -2224,6 +2224,10 @@ pub struct DepthWriter {
     /// `pin` names the table in `staged` the run's name came from. Cleared
     /// at the same points as `contract_label`.
     book_label: Option<(i64, &'static str, u8, Option<usize>)>,
+    /// Name lengths already looked up, per instrument and publish generation
+    /// (24 December 2026; see [`crate::depth_name_len`]). Empty for a level
+    /// writer.
+    name_lens: crate::depth_name_len::NameLenCache,
     /// PF-4b: spent staged batches coming back from the writer and rescue
     /// threads (cleared there), so a hand-off does not reserve a fresh one.
     spare_staged: Option<std::sync::mpsc::Receiver<crate::depth_stage::DepthStagedBatch>>,
@@ -2442,6 +2446,7 @@ impl DepthWriter {
                     contract_label: None,
                     staged: crate::depth_stage::DepthStagedBatch::for_layout(layout),
                     book_label: None,
+                    name_lens: crate::depth_name_len::NameLenCache::for_layout(layout),
                     spare_staged: None,
                     spare_staged_tx: None,
                     pin_cut_quiesce: None,
@@ -2480,6 +2485,7 @@ impl DepthWriter {
                     contract_label: None,
                     staged: crate::depth_stage::DepthStagedBatch::for_layout(layout),
                     book_label: None,
+                    name_lens: crate::depth_name_len::NameLenCache::for_layout(layout),
                     spare_staged: None,
                     spare_staged_tx: None,
                     pin_cut_quiesce: None,
@@ -2524,6 +2530,7 @@ impl DepthWriter {
             contract_label: None,
             staged: crate::depth_stage::DepthStagedBatch::new(),
             book_label: None,
+            name_lens: crate::depth_name_len::NameLenCache::for_layout(DepthLayout::Levels),
             spare_staged: None,
             spare_staged_tx: None,
             pin_cut_quiesce: None,
@@ -2570,6 +2577,7 @@ impl DepthWriter {
             layout: DepthLayout::Book,
             buffer: presized_depth_row_buffer(DepthLayout::Book),
             staged: crate::depth_stage::DepthStagedBatch::for_layout(DepthLayout::Book),
+            name_lens: crate::depth_name_len::NameLenCache::for_layout(DepthLayout::Book),
             ..Self::for_test(feed)
         }
     }
@@ -2944,11 +2952,18 @@ impl DepthWriter {
         let generation = crate::candle_contract_labels::candle_contract_labels_generation();
         let (pin, name_len) = match self.staged.current_pin_at_generation(generation) {
             Some(pin) => {
+                // 24 December 2026: a live frame carries one packet, so the
+                // run cache above misses on almost every one. The length is
+                // remembered per instrument for this generation.
+                let staged = &self.staged;
                 let name_len = self
-                    .staged
-                    .labels(pin)
-                    .get(&(security_id, segment))
-                    .map(|n| crate::depth_stage::escaped_symbol_len(n));
+                    .name_lens
+                    .resolve(security_id, segment, generation, || {
+                        staged
+                            .labels(pin)
+                            .get(&(security_id, segment))
+                            .map(|n| crate::depth_stage::escaped_symbol_len(n))
+                    });
                 (pin, name_len)
             }
             None => {

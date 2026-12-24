@@ -30,6 +30,8 @@
 //! way a day cannot pass without a build attempt, which is the property that
 //! actually matters.
 
+mod index_diary;
+mod index_diary_run;
 mod mtf_history;
 
 use std::collections::HashMap;
@@ -76,7 +78,7 @@ const FNO_UNDERLYING_TAG: &str = "FNO_UNDERLYING";
 /// selects ZERO constituents and the session quietly carries indices alone,
 /// which is why `ntm_display_name_matches_a_real_slug` pins the two together
 /// rather than trusting that two copies of a string stay equal.
-const NTM_INDEX_NAME: &str = "Nifty Total Market";
+pub(crate) const NTM_INDEX_NAME: &str = "Nifty Total Market";
 
 /// Row ceiling for a SINGLE index constituent list.
 ///
@@ -177,7 +179,7 @@ const INDEX_LISTS_FAILED_GAUGE: &str = "tv_dhan_universe_index_lists_failed";
 /// needs its own gate over the list COUNT.
 ///
 /// 2026-12-24: below the ceiling the rows of a missing list stay `active` as
-/// they were (`expiry_exemptions`); only their `last_seen_date` shows that the
+/// they were (`index_diary::expiry_scope`); only their `last_seen_date` shows that the
 /// list did not arrive.
 ///
 /// Set to 10% — about 4 of 49 — because individual niftyindices lists do
@@ -487,30 +489,6 @@ fn master_not_published_on(trading_date: &str, last_modified: Option<&str>) -> O
     ))
 }
 
-/// The rows today's expiry pass must not judge, from what the build saw: the
-/// lists that failed, any index with a listed member that carried no ISIN to
-/// name it by, and the ISINs that were listed but did not resolve. Sorted and
-/// distinct. O(unresolved log unresolved), once per build, cold.
-fn expiry_exemptions(
-    failed_lists: &[String],
-    unresolved: &[tickvault_core::instrument::master_csv::Unresolved],
-) -> (Vec<String>, Vec<String>) {
-    let mut lists: std::collections::BTreeSet<&str> =
-        failed_lists.iter().map(String::as_str).collect();
-    let mut isins: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-    for u in unresolved {
-        if u.isin.is_empty() {
-            lists.insert(&u.index_name);
-        } else {
-            isins.insert(&u.isin);
-        }
-    }
-    (
-        lists.into_iter().map(str::to_owned).collect(),
-        isins.into_iter().map(str::to_owned).collect(),
-    )
-}
-
 /// Whether the Nifty Total Market list itself joined well enough for its spot
 /// file to be written on a day the whole join is refused: at least one member
 /// resolved, and no more than [`NSE_MEMBERSHIP_TOLERANCE`] of it missing. A
@@ -617,7 +595,7 @@ fn distinct_instrument_count(mappings: &[MappingEntry]) -> usize {
 /// (`RELIANCE INDUSTRIES LTD` / `RELIANCE`, verified on prod 2026-09-23). A
 /// row with no `UNDERLYING_SYMBOL` falls back to `SYMBOL_NAME` rather than
 /// being dropped — never guessed from anything else. O(1), no allocation.
-fn equity_ticker(row: &tickvault_core::instrument::master_csv::MasterRow) -> &str {
+pub(crate) fn equity_ticker(row: &tickvault_core::instrument::master_csv::MasterRow) -> &str {
     if row.underlying_symbol.is_empty() {
         row.symbol_name.as_str()
     } else {
@@ -869,13 +847,19 @@ pub(crate) const ARTIFACT_RETENTION_DAYS: i64 = 7;
 /// argument: a glob deletes whatever a future change happens to put in this
 /// directory, and it would do it silently on a path that already runs
 /// unattended once a day. A name this list does not know is left alone.
-const SWEEPABLE_PREFIXES: [&str; 5] = [
+const SWEEPABLE_PREFIXES: [&str; 7] = [
     "dhan-nse-mapping-",
     "dhan-fno-underlyings-",
     "dhan-ntm-spot-",
     "dhan-contracts-",
     // Quote 68 step 5 (2026-12-24): the day's twice-subscribed contracts.
     crate::main_feed_backup::BACKUP_SET_DATED_PREFIX,
+    // The day's F&O ban list record (`fno_ban::job`), so it is copied to the
+    // cold bucket and swept like the four above.
+    tickvault_common::fno_ban_list::FNO_BAN_RECORD_PREFIX,
+    // The day's overnight-change record (`overnight_changes::job`): copied to
+    // the cold bucket and swept like the four above.
+    tickvault_common::overnight_changes::OVERNIGHT_RECORD_PREFIX,
 ];
 
 /// The suffix of a crash leftover between `write` and `rename`. Never a
@@ -1120,7 +1104,11 @@ fn tmp_sibling_is_copied(
         .is_ok_and(|meta| meta.is_file() && gate.allows_delete(&json_path, &meta))
 }
 
-async fn build_once(date: &str, questdb: &QuestDbConfig) -> anyhow::Result<JoinOutcome> {
+async fn build_once(
+    date: &str,
+    questdb: &QuestDbConfig,
+    short_spot_list_uses_last_good: bool,
+) -> anyhow::Result<JoinOutcome> {
     let client = build_hardened_csv_client().map_err(|e| anyhow::anyhow!("{e}"))?;
 
     // 1. The Dhan master. Logged by LABEL, never by URL (§18 last row).
@@ -1162,6 +1150,10 @@ async fn build_once(date: &str, questdb: &QuestDbConfig) -> anyhow::Result<JoinO
         master_csv.last_modified.as_deref(),
         detailed.mtf_leverage_by_security_id,
     );
+    // The surveillance marks, while the master's text is still here.
+    tokio::task::block_in_place(|| {
+        crate::price_bands::stock_watch::save_stock_watch(date, &master_csv.body);
+    });
     drop(master_csv);
     if detailed.bad_rows > 0 {
         // Too few to refuse the file, but each is an instrument that will not
@@ -1297,6 +1289,9 @@ async fn build_once(date: &str, questdb: &QuestDbConfig) -> anyhow::Result<JoinO
         constituents = constituents.len(),
         "NSE India index lists downloaded"
     );
+    // 2a. Each list against the last good day, by name (a list cut to half
+    // its names joins cleanly and reads healthy below).
+    crate::coverage_names::check_lists(date, &mut constituents, short_spot_list_uses_last_good);
 
     // 2b. Reject a build that is missing too many lists ENTIRELY. This gate
     // exists because the unresolved-fraction gate below structurally cannot
@@ -1335,6 +1330,8 @@ async fn build_once(date: &str, questdb: &QuestDbConfig) -> anyhow::Result<JoinO
     // 3. The join — the actual deliverable.
     let outcome = join_constituents(&constituents, &index);
     let fraction = outcome.unresolved_fraction();
+    // Every stock that did not match cleanly, by name, below the tolerance too.
+    crate::coverage_names::check_names(date, &master, &outcome);
 
     // 4. Fail-closed. An empty join reports fraction 1.0 by construction, so
     // "every list failed to download" lands here as a rejection rather than
@@ -1423,7 +1420,7 @@ async fn build_once(date: &str, questdb: &QuestDbConfig) -> anyhow::Result<JoinO
     // a write to either table needs a fresh dated quote first; the guard
     // `no_production_code_writes_the_frozen_lifecycle_tables` fails the build
     // otherwise.
-    persist_constituents(questdb, date, &outcome, &failed_names).await;
+    persist_constituents(questdb, date, &outcome).await;
 
     // Retention does NOT run here any more (2026-10-28, Quote 44 review): it
     // runs in the snapshot task the rider starts after this build returns,
@@ -1494,15 +1491,9 @@ pub(crate) fn sweep_artifacts_after_verified_copies(
 /// the writer's 10 s retry on a transport failure or a 5xx answer
 /// (`sebi_master_ilp_http_conf`); a failure past that is a missing day.
 ///
-/// `failed_lists` names the indices whose list did not arrive today; their
-/// members, and listed members that did not resolve, are never expired
-/// (`expiry_exemptions`).
-async fn persist_constituents(
-    questdb: &QuestDbConfig,
-    date: &str,
-    outcome: &JoinOutcome,
-    failed_lists: &[String],
-) {
+/// The members of a list that did not arrive today, and listed members that
+/// did not resolve, are never expired (`index_diary::expiry_scope`).
+async fn persist_constituents(questdb: &QuestDbConfig, date: &str, outcome: &JoinOutcome) {
     if outcome.resolved.is_empty() {
         // Unreachable while the tolerance gate stands (an empty join reports
         // fraction 1.0 and is rejected upstream), but asserted here anyway:
@@ -1577,22 +1568,33 @@ async fn persist_constituents(
             // error would read our own outage as "every stock left its index"
             // and expire the live universe in one pass. The gating is the
             // safety property; nothing inside the expiry call can recover it.
-            //
-            // CORRECTED 2026-12-24: the write's `Ok` alone was not enough. A
-            // list that failed to download, or a listed member that did not
-            // join, is absent from today's rows too, so both are exempt.
-            let (index_names, isins) = expiry_exemptions(failed_lists, &outcome.unresolved);
-            tickvault_storage::index_constituency_persistence::mark_missing_index_constituents_expired(
-                questdb,
-                tickvault_storage::index_constituency_persistence::INDEX_CONSTITUENCY_FEED_DHAN,
-                false,
-                trading_date_ist_nanos,
-                tickvault_storage::index_constituency_persistence::ExpiryExemptions {
-                    index_names: &index_names,
-                    isins: &isins,
-                },
-            )
-            .await;
+            // And only the lists that ARRIVED and can be compared with an
+            // earlier day: one that did not download, or came back too short,
+            // is not everybody on it leaving.
+            let scope = tickvault_storage::off_worker::off_worker(|| {
+                index_diary_run::todays_expiry_scope(date, outcome)
+            });
+            match scope {
+                Ok(scope) => {
+                    tickvault_storage::index_constituency_persistence::mark_missing_index_constituents_expired(
+                        questdb,
+                        tickvault_storage::index_constituency_persistence::INDEX_CONSTITUENCY_FEED_DHAN,
+                        false,
+                        trading_date_ist_nanos,
+                        &scope,
+                    )
+                    .await;
+                }
+                Err(err) => error!(
+                    code = tickvault_common::error_code::ErrorCode::StorageGap03AuditWriteFailed
+                        .code_str(),
+                    source = "index_diary_state_unreadable",
+                    date,
+                    error = %err,
+                    "the index diary's saved lists cannot be read, so a short list cannot be \
+                     told from a real one: no constituent is marked as left today"
+                ),
+            }
         }
         Err(err) => {
             metrics::counter!("tv_index_constituency_persist_failed_total").increment(1);
@@ -1791,7 +1793,7 @@ fn write_narrowed_spot_artifacts(
     // mapping artifact the live lane blocks on, and never able to fail this
     // function. A miss here degrades to today's behaviour — the wider set —
     // not to a silently narrower universe.
-    let ntm = ntm_spot_mappings(master, outcome);
+    let mut ntm = ntm_spot_mappings(master, outcome);
     let ntm_constituents = ntm
         .iter()
         .filter(|e| e.index_name == NTM_INDEX_NAME)
@@ -1812,10 +1814,26 @@ fn write_narrowed_spot_artifacts(
              master-sourced set. Indices alone would have looked like a successful narrowing."
         );
     } else {
+        let left_out = option_stocks_not_in(&ntm, master);
+        let option_stocks_added = left_out.len();
+        if option_stocks_added > 0 {
+            warn!(
+                code = tickvault_common::error_code::ErrorCode::WsGapConnectionState.code_str(),
+                source = "ntm_option_stocks_added",
+                date,
+                option_stocks_added,
+                stocks = ?left_out.iter().map(|e| &e.symbol).collect::<Vec<_>>(),
+                "these stocks have options today but did not join the Nifty Total Market list \
+                 (usually a new ISIN after a split, which niftyindices prints a day later) — \
+                 added from Dhan's own master, so they get a price and their options"
+            );
+            ntm.extend(left_out);
+        }
         match write_spot_artifact(ntm_spot_artifact_path(date), ntm) {
             Ok(p) => info!(
                 path = %p.display(),
                 ntm_constituents,
+                option_stocks_added,
                 nse_indices = ntm_indices,
                 "NTM spot set written"
             ),
@@ -1925,6 +1943,43 @@ fn ntm_spot_mappings(
     }
     out
 }
+
+/// The NSE stocks that have options today and are not in `held`.
+///
+/// Normally none: every option stock is in the Nifty Total Market. But that
+/// list joins by ISIN, and on 2026-12-23 BOSCHLTD's ISIN had changed in Dhan's
+/// master and not yet at niftyindices, so its share was not subscribed, no
+/// price ever arrived, and none of its options were taken that day. The ids
+/// come from the master alone, never from a name match with the index list.
+/// Options only: the vendor's test shares have futures and no options.
+///
+/// Compared by id, not by ticker: if the master ever lists two `EQ` shares
+/// under one ticker, the index list may still be matching the older one, so
+/// the second is watched too (one slot) rather than guessed to be stale.
+/// O(master + held), once a day, cold.
+fn option_stocks_not_in(
+    held: &[MappingEntry],
+    master: &[tickvault_core::instrument::master_csv::MasterRow],
+) -> Vec<MappingEntry> {
+    use tickvault_core::instrument::master_csv::InstrumentClass;
+    let with_options: std::collections::HashSet<&str> = master
+        .iter()
+        .filter(|r| r.exch_id == "NSE" && r.class == InstrumentClass::StockOption)
+        .map(|r| r.underlying_symbol.as_str())
+        .collect();
+    let have: std::collections::HashSet<(u64, u8)> = held
+        .iter()
+        .map(|e| (e.security_id, e.exchange_segment))
+        .collect();
+    fno_underlying_mappings(master)
+        .into_iter()
+        .filter(|e| {
+            with_options.contains(e.symbol.as_str())
+                && !have.contains(&(e.security_id, e.exchange_segment))
+        })
+        .collect()
+}
+
 /// The NARROWED spot universe: NSE indices PLUS the F&O stock underlyings.
 ///
 /// The indices half is not optional and is the reason this function exists
@@ -2097,7 +2152,7 @@ async fn run_dhan_universe_rider(
             // retries on the backoff ladder.
             let build = tokio::time::timeout(
                 Duration::from_secs(BUILD_DEADLINE_SECS),
-                build_once(&today, &questdb),
+                build_once(&today, &questdb, config.short_spot_list_uses_last_good),
             )
             .await
             .unwrap_or_else(|_| {
@@ -2123,6 +2178,13 @@ async fn run_dhan_universe_rider(
                         unresolved = outcome.unresolved.len(),
                         unresolved_fraction = outcome.unresolved_fraction(),
                         "[dhan_universe] daily build COMPLETE"
+                    );
+                    // The joined/left diary: its own task, from the files just
+                    // written.
+                    index_diary_run::spawn_index_diary(
+                        questdb.clone(),
+                        snapshot_bucket.clone(),
+                        today.clone(),
                     );
                     // Owner Quote 44 (2026-10-28): copy today's dated artifact
                     // files (and any earlier date still missing) to the cold
@@ -2598,6 +2660,13 @@ mod tests {
             sweepable_artifact_date("main-feed-backup-set-2026-12-28.json"),
             Some("2026-12-28")
         );
+        assert_eq!(
+            sweepable_artifact_date("fno-ban-list-2026-12-24.json"),
+            Some("2026-12-24"),
+            "the saved F&O ban record (the fifth name, 2026-12-24)"
+        );
+        // NSE's own file, placed by hand, is not ours to delete.
+        assert_eq!(sweepable_artifact_date("fo_secban_24122026.csv"), None);
         // A crash between write and rename leaves this beside the real file
         // forever. Same artifact, another name.
         assert_eq!(
@@ -3574,31 +3643,6 @@ mod tests {
         assert!(master_not_published_on(day, Some("yesterday")).is_some());
     }
 
-    /// 2026-12-24 audit: a failed list, and a listed member that did not
-    /// join, must both reach the expiry pass as rows not to judge.
-    #[test]
-    fn test_expiry_exemptions_cover_failed_lists_and_unresolved_members() {
-        use tickvault_core::instrument::master_csv::{Unresolved, UnresolvedReason};
-        let miss = |index: &str, isin: &str| Unresolved {
-            index_name: index.to_owned(),
-            symbol: "X".to_owned(),
-            isin: isin.to_owned(),
-            reason: UnresolvedReason::IsinNotInMaster,
-        };
-        let failed = ["Nifty Bank".to_owned()];
-        let unresolved = [
-            miss("Nifty 50", "INE2"),
-            miss("Nifty 500", "INE2"),
-            miss("Nifty 100", "INE1"),
-            // No ISIN to name the member by: the whole index is left alone.
-            miss("Nifty IT", ""),
-        ];
-        let (lists, isins) = expiry_exemptions(&failed, &unresolved);
-        assert_eq!(lists, ["Nifty Bank", "Nifty IT"]);
-        assert_eq!(isins, ["INE1", "INE2"]);
-        assert_eq!(expiry_exemptions(&[], &[]), (Vec::new(), Vec::new()));
-    }
-
     /// Three writers, three readers, one directory. A collision would have one
     /// set overwrite another and the lane would subscribe whichever ran last,
     /// with every log line still naming the set that was asked for.
@@ -3651,6 +3695,68 @@ mod tests {
                 .any(|e| e.security_id == 4444 || e.security_id == 5555),
             "a sibling list leaked into the NTM set"
         );
+    }
+
+    /// Regression (live 2026-12-23): BOSCHLTD's ISIN changed in the master a
+    /// day before niftyindices printed it, so the total-market list lost it and
+    /// every one of its options went with it. The written spot file must hold
+    /// every stock that has options, and nothing else it did not hold before.
+    #[test]
+    fn test_option_stocks_not_in_the_ntm_list_are_still_written_as_spots() {
+        use tickvault_core::instrument::master_csv::{InstrumentClass, JoinOutcome};
+        let share = |id: u64, ticker: &str| {
+            let mut row = master_row(id, ticker, "NSE", InstrumentClass::Equity);
+            row.series = "EQ".to_owned();
+            row.underlying_symbol = ticker.to_owned();
+            row
+        };
+        let derivative = |id: u64, ticker: &str, exch: &str, class: InstrumentClass| {
+            let mut row = master_row(id, "", exch, class);
+            row.underlying_symbol = ticker.to_owned();
+            row
+        };
+        let master = vec![
+            master_row(13, "NIFTY 50", "NSE", InstrumentClass::Index),
+            share(2181, "BOSCHLTD"),
+            share(2885, "RELIANCE"),
+            // A second share under a held ticker: watched too, since either
+            // of the two can be the live one.
+            share(2886, "RELIANCE"),
+            // A share with no derivative, a vendor test share with a future
+            // only, and one whose options are on BSE alone: none is added.
+            share(4444, "NOFNO"),
+            share(9001, "011NSETEST"),
+            share(9002, "BSEONLY"),
+            derivative(50_001, "BOSCHLTD", "NSE", InstrumentClass::StockOption),
+            derivative(50_002, "RELIANCE", "NSE", InstrumentClass::StockOption),
+            derivative(50_003, "011NSETEST", "NSE", InstrumentClass::StockFuture),
+            derivative(50_004, "BSEONLY", "BSE", InstrumentClass::StockOption),
+        ];
+        let outcome = JoinOutcome {
+            resolved: vec![resolved(NTM_INDEX_NAME, "RELIANCE", 2885)],
+            unresolved: Vec::new(),
+        };
+        let held = ntm_spot_mappings(&master, &outcome);
+        let added: Vec<u64> = option_stocks_not_in(&held, &master)
+            .iter()
+            .map(|e| e.security_id)
+            .collect();
+        assert_eq!(added, vec![2181, 2886]);
+
+        // No other test uses this date.
+        let date = "2097-07-23";
+        write_narrowed_spot_artifacts(date, &master, &outcome);
+        let body = std::fs::read_to_string(ntm_spot_artifact_path(date));
+        let _ = std::fs::remove_file(ntm_spot_artifact_path(date));
+        let _ = std::fs::remove_file(fno_underlying_artifact_path(date));
+        let mut ids: Vec<u64> =
+            crate::dhan_live_universe::parse_mapping_artifact(&body.expect("written"))
+                .expect("parses")
+                .iter()
+                .map(|e| e.security_id)
+                .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![13, 2181, 2885, 2886]);
     }
 
     /// `select_live_universe` REPLACES the four hardcoded index seeds with the

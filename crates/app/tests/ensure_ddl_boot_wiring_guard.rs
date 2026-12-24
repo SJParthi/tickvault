@@ -319,6 +319,24 @@ fn test_every_live_table_ensure_fn_keeps_its_boot_call_site() {
             "ensure_expiry_scope_audit_table",
             "src/expiry_scope_check.rs",
         ),
+        // instrument_coverage_daily: the 15:56 IST coverage report, ensured
+        // by its own task before the first row.
+        (
+            "ensure_instrument_coverage_table",
+            "src/coverage_report_boot.rs",
+        ),
+        // contract_quality_daily + contract_holes: the 16:02 IST data mark,
+        // ensured by its own task before the first row.
+        (
+            "ensure_contract_quality_tables",
+            "src/contract_quality/evening.rs",
+        ),
+        // market_halt_events: the halt state changes, ensured by the watcher
+        // task before every write.
+        (
+            "ensure_market_halt_events_table",
+            "src/market_halt/watcher.rs",
+        ),
         // scoreboard tables — 15:45 IST aggregation
         (
             "ensure_feed_scoreboard_tables",

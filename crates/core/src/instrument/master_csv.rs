@@ -923,6 +923,12 @@ pub enum UnresolvedReason {
     IsinNotInMaster,
     /// The ISIN matched more than one row; excluded rather than guessed.
     AmbiguousIsin,
+    /// The ISIN resolved, but the master row's symbol disagrees with the
+    /// index list's symbol, so one of the two files is stale about this
+    /// security. [`join_constituents`] never makes one: refusing the hit would
+    /// drop a live stock on its rename day. The app names the mismatch and
+    /// keeps the match (`coverage_names`, reason `symbol_differs`).
+    SymbolMismatch { master: String, listed: String },
 }
 
 /// A constituent that did not resolve, with its name and reason.
@@ -980,7 +986,9 @@ pub const NSE_MEMBERSHIP_TOLERANCE: f64 = 0.02;
 
 /// Joins index constituents to master instruments. §31.1 items 1–6.
 ///
-/// ISIN is the only key. Symbol-alone is banned as a key: tickers are reused
+/// ISIN is the only key. The symbol never produces a hit and never rejects
+/// one here; the app compares it afterwards and reports a difference by name
+/// (`coverage_names`). Symbol-alone is banned as a key: tickers are reused
 /// and renamed, so a symbol join can map to a different company's `security_id`
 /// and look completely healthy doing it.
 ///

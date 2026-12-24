@@ -92,7 +92,9 @@ static MISSED: AtomicBool = AtomicBool::new(false);
 
 /// The records of the candles worth keeping: every timeframe but 1 second.
 fn encode(seals: &[BufferedSeal]) -> Vec<u8> {
-    let mut out = Vec::new();
+    // Sized once: growing by doubling copied up to 2 MiB on the seal writer.
+    let kept = seals.iter().filter(|s| s.tf != TfIndex::S1).count();
+    let mut out = Vec::with_capacity(kept * SEAL_SPILL_RECORD_SIZE);
     for seal in seals.iter().filter(|s| s.tf != TfIndex::S1) {
         out.extend_from_slice(&SerializedSeal::from(seal).to_bytes());
     }
@@ -454,6 +456,17 @@ mod tests {
         ];
         assert_eq!(encode(&seals).len(), 2 * SEAL_SPILL_RECORD_SIZE);
         assert!(encode(&seals[..1]).is_empty());
+    }
+
+    #[test]
+    fn test_encode_sizes_its_buffer_once() {
+        let seals: Vec<BufferedSeal> = (0..1_000)
+            .flat_map(|id| [TfIndex::S1, TfIndex::M1].map(|tf| seal(id, tf, DAY + 36_000, 1)))
+            .collect();
+        let out = encode(&seals);
+        assert_eq!(out.len(), 1_000 * SEAL_SPILL_RECORD_SIZE);
+        assert_eq!(out.capacity(), out.len(), "grown by doubling");
+        assert_eq!(encode(&seals[..1]).capacity(), 0, "1-second bars only");
     }
 
     /// The database loses its last rows with the machine; every candle kept

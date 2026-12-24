@@ -575,12 +575,38 @@ pub fn spawn_dhan_rest_stack(params: DhanRestStackParams) -> Option<tokio::task:
         );
         return None;
     }
+    for (set, needs) in params.config.switches_without_effect() {
+        warn!(
+            code = ErrorCode::OrderReady01GateRefused.code_str(),
+            source = "config_switch_without_effect",
+            set,
+            needs,
+            "config: a switch is set that does nothing, because the switch it works under is off"
+        );
+    }
+    // NSE's F&O ban list job, first: its switch is armed before the chain can
+    // decide an order. Off path, its own task.
+    let _ban_job = crate::fno_ban::job::spawn(&params.config.fno_ban, Arc::clone(&params.calendar));
+    // The morning compare with the last session, first: its switch is armed
+    // before the chain can decide an order. Off path, its own task.
+    let _overnight = crate::overnight_changes::job::spawn(
+        &params.config.overnight_check,
+        &params.config.questdb,
+        Arc::clone(&params.calendar),
+    );
     // LF-6b: the live PAPER fill chain boots here, once, synchronously and
     // BEFORE main spawns the feed stack, because both stacks take their half
     // of the chain from slots this fills (the order runtime's link below,
     // the drain's tap at the lane setup). Off by default; idle until an
     // approved brutex strategy engine exists.
+    // The market-halt watcher first: the chain reads its switch.
+    let _market_halt = crate::market_halt::watcher::boot(&params.config);
+    // The exchange's price rules first: their switches are set before the chain
+    // can decide an order. The file loader is its own task, off the price path.
+    let _price_bands = crate::price_bands::job::spawn(&params.config.price_bands, &params.calendar);
     let _live_fill = crate::live_fill::boot(&params.config);
+    // Each instrument's daily data mark, and the paper-entry gate over it.
+    crate::contract_quality::spawn_contract_quality(&params.config, &params.calendar);
     let inner = tokio::spawn(run_dhan_rest_stack(params));
     Some(tokio::spawn(async move {
         // Exit monitor: the bring-up task normally COMPLETES after spawning

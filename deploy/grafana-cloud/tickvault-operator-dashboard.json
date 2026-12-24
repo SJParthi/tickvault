@@ -529,7 +529,7 @@
         "y": 5
       },
       "id": 9,
-      "title": "Daily Total P&L (INR)",
+      "title": "Daily P&L Before Fees (INR)",
       "type": "stat",
       "timeFrom": "10m",
       "targets": [
@@ -1171,6 +1171,65 @@
           "format": "table",
           "rawQuery": true,
           "rawSql": "SELECT to_str(trading_date, 'yyyy-MM-dd') AS trading_date, light, status, orders, filled, partial, unfilled, skipped, rejected, worse_than_worst, better_than_worst FROM live_fill_report_daily ORDER BY ts DESC LIMIT 10;",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 60
+      },
+      "id": 27,
+      "title": "Paper Profit After Fees (QuestDB Read-Only SELECT via PDC)",
+      "type": "row",
+      "panels": []
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_QUESTDB}"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 24,
+        "x": 0,
+        "y": 61
+      },
+      "id": 28,
+      "title": "Paper Profit Today \u2014 Before Fees, Fees, After Fees If Closed Now (Read-Only)",
+      "type": "table",
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT before_fees_rs, known_fees_so_far_rs, known_fees_to_close_rs, CASE WHEN contracts_with_unknown_fees = 0 THEN known_after_fees_rs END AS after_fees_rs, contracts_with_unknown_fees FROM (SELECT sum(realized_pnl + unrealized_pnl) AS before_fees_rs, sum(charges_day_paise) / 100.0 AS known_fees_so_far_rs, sum(exit_charges_est_paise) / 100.0 AS known_fees_to_close_rs, sum(net_pnl) AS known_after_fees_rs, sum(CASE WHEN net_pnl IS NULL THEN 1 ELSE 0 END) AS contracts_with_unknown_fees FROM (SELECT realized_pnl, unrealized_pnl, charges_day_paise, exit_charges_est_paise, net_pnl FROM order_leg_pnl WHERE ts >= date_trunc('day', dateadd('m', 330, now())) LATEST ON ts PARTITION BY security_id, segment));",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_QUESTDB}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 65
+      },
+      "id": 29,
+      "title": "Paper Profit Today by Contract (Read-Only)",
+      "type": "table",
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT dateadd('m', -330, ts) AS updated_at, security_id, segment, net_lots, realized_pnl, unrealized_pnl, charges_day_paise / 100.0 AS fees_so_far_rs, exit_charges_est_paise / 100.0 AS fees_to_close_rs, net_pnl, charges_status FROM order_leg_pnl WHERE ts >= date_trunc('day', dateadd('m', 330, now())) LATEST ON ts PARTITION BY security_id, segment ORDER BY net_pnl;",
           "refId": "A"
         }
       ]

@@ -318,7 +318,7 @@ function renderFeeds(feeds, feedsHealth) {
     const m = el("div", "metrics");
     appendKV(m, "connected", hv.connected ? "yes" : "no");
     appendKV(m, "ticks", String(hv.ticks_total || 0));
-    if (hv.last_tick_age_secs === null || hv.last_tick_age_secs === undefined) {
+    if (hv.last_tick_age_secs == null) {
       appendKV(m, "last tick", "none yet");
     } else {
       appendKV(m, "last tick", hv.last_tick_age_secs + "s ago");
@@ -348,14 +348,14 @@ function renderStats(stats) {
     stats.questdb_reachable ? "ok" : "warn");
   const grid = el("div", "grid");
   grid.style.marginTop = "10px";
-  grid.appendChild(tile("tables", String(stats.tables === null || stats.tables === undefined ? 0 : stats.tables)));
+  grid.appendChild(tile("tables", String(stats.questdb_reachable ? stats.tables : "unknown")));
   statsEl.appendChild(grid);
 }
 
 let fnoData = null, fnoMode = "gain", fnoDesc = true;
 const fnoNote = document.getElementById("fno-note");
 const fnoBody = document.getElementById("fno-body");
-const fnoNum = (v, d) => (v === null || v === undefined) ? "—"
+const fnoNum = (v, d) => v == null ? "—"
   : Number(v).toLocaleString("en-IN", { minimumFractionDigits: d, maximumFractionDigits: d });
 const FNO_STATUS = {
   live: "🟢 Live",
@@ -373,7 +373,8 @@ function renderFno() {
   let note = FNO_STATUS[d.status] || ("❔ " + d.status);
   if (d.as_of_ist) note += " · as of " + d.as_of_ist + " IST";
   if (d.fno_stocks_total) note += " · " + d.stocks_priced + " of " + d.fno_stocks_total + " F&O stocks priced";
-  fnoNote.textContent = note + ". " + d.value_basis + ".";
+  const ban = d.fno_ban || { banned: [], text: "F&O ban list: not read" };
+  fnoNote.textContent = note + ". " + d.value_basis + ". " + ban.text + ".";
   fnoNote.className = "fno-note " + (d.status === "live" ? "ok" : "warn");
   const q = document.getElementById("fno-q").value.trim().toUpperCase();
   let rows = (d.stocks || []).filter((s) => !q || s.name.toUpperCase().includes(q));
@@ -381,19 +382,17 @@ function renderFno() {
   const sign = (fnoMode === "lose" ? !fnoDesc : fnoDesc) ? -1 : 1;
   rows.sort((a, b) => sign * ((a.change_pct ?? -1e9) - (b.change_pct ?? -1e9)));
   for (const s of rows) {
-    const tr = document.createElement("tr");
+    const tr = el("tr");
     const cls = s.change > 0 ? "ok" : (s.change < 0 ? "err" : "");
-    const cells = [[s.name, ""], [fnoNum(s.ltp, 2), ""], [fnoNum(s.change, 2), cls],
+    const cells = [[s.name + (ban.banned.includes(s.name) ? " 🚫 ban" : ""), ""], [fnoNum(s.ltp, 2), ""], [fnoNum(s.change, 2), cls],
       [s.change_pct === null ? "—" : fnoNum(s.change_pct, 2) + "%", cls],
       [fnoNum(s.value_cr, 2), ""], [fnoNum(s.volume, 0), ""]];
-    for (const [text, c] of cells) {
-      tr.appendChild(el("td", c, text));
-    }
+    for (const [text, c] of cells) tr.appendChild(el("td", c, text));
     fnoBody.appendChild(tr);
   }
   if (rows.length === 0 && d.stocks && d.stocks.length) {
-    const tr = document.createElement("tr"), td = document.createElement("td");
-    td.colSpan = 6; td.textContent = "No stock matches."; tr.appendChild(td); fnoBody.appendChild(tr);
+    const tr = el("tr"), td = el("td", "", "No stock matches.");
+    td.colSpan = 6; tr.appendChild(td); fnoBody.appendChild(tr);
   }
 }
 for (const [id, mode] of [["fno-gain", "gain"], ["fno-lose", "lose"], ["fno-all", "all"]]) {
@@ -671,6 +670,8 @@ mod tests {
             .find("setStatus(\"Updated \"")
             .expect("updated status");
         assert!(check < updated);
+        // An unreachable database has an unknown number of tables, not 0.
+        assert!(DASHBOARD_HTML.contains("stats.questdb_reachable ? stats.tables : \"unknown\""));
     }
 
     #[test]
@@ -706,6 +707,8 @@ mod tests {
             "Volume",
             "as of ",
             " IST",
+            "ban.text",
+            "ban.banned.includes(s.name)",
         ] {
             assert!(
                 DASHBOARD_HTML.contains(marker),

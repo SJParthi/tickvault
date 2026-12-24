@@ -7,6 +7,7 @@
 use super::check_files::{CheckBar, CheckValues, SignalKind, SignalRow};
 use super::engine::{BarInput, IntentKind, IntentSink, Side, StrategyEngine};
 use super::recipe::{CHECK_SIGNALS, CHECK_VALUES};
+use super::strike_rule::ContractRule;
 use super::{InstrumentKey, Refusal};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +43,7 @@ pub struct ReplayReport {
     pub signals_checked: usize,
 }
 
-fn mm(
+pub(super) fn mm(
     file: &str,
     row: usize,
     ts: &str,
@@ -78,6 +79,76 @@ pub fn replay<E: StrategyEngine + ?Sized>(
     if candles.is_empty() {
         return Err(Refusal::EmptyCandles);
     }
+    check_value_header(engine, values)?;
+    let mut sink = IntentSink::with_capacity(8);
+    let mut got_values = vec![0.0_f64; values.columns.len()];
+    let mut report = ReplayReport::default();
+    let n = candles.len();
+    for (i, bar) in candles.iter().enumerate() {
+        let tf = bar_timeframe(timeframes, bar)?;
+        let open_ist_secs = bar_start_secs(bar)?;
+        sink.clear();
+        engine.on_bar(&bar_input(bar, tf, open_ist_secs), &mut sink);
+        report.bars += 1;
+
+        report.values_checked += check_value_row(engine, values, (i, n), bar, tf, &mut got_values)?;
+        check_signal_row(
+            signals,
+            (i, n),
+            bar,
+            (tf, open_ist_secs),
+            // The row names the rule of the one intent it stands for.
+            (sink.intents(), sink.rule_of(0)),
+        )?;
+        report.signals_checked += 1;
+    }
+    check_row_counts(values, signals, n)?;
+    Ok(report)
+}
+
+/// The recipe timeframe index of a check candle. O(timeframes).
+pub(super) fn bar_timeframe(timeframes: &[String], bar: &CheckBar) -> Result<u8, Refusal> {
+    let tf = timeframes
+        .iter()
+        .position(|t| *t == bar.timeframe)
+        .ok_or_else(|| Refusal::BadCheckFile {
+            name: "check_candles.csv".to_owned(),
+            row: bar.row,
+            detail: format!("timeframe {} not in the recipe", bar.timeframe),
+        })?;
+    u8::try_from(tf).map_err(|_| Refusal::BadRecipe("more than 255 timeframes".to_owned()))
+}
+
+/// A check candle's start, IST epoch seconds. O(1).
+pub(super) fn bar_start_secs(bar: &CheckBar) -> Result<i64, Refusal> {
+    chrono::NaiveDateTime::parse_from_str(&bar.ts_ist, "%Y-%m-%dT%H:%M:%S")
+        .map(|t| t.and_utc().timestamp())
+        .map_err(|_| Refusal::BadCheckFile {
+            name: "check_candles.csv".to_owned(),
+            row: bar.row,
+            detail: "ts_ist".to_owned(),
+        })
+}
+
+/// The engine's input for a check candle. O(1).
+pub(super) fn bar_input(bar: &CheckBar, timeframe: u8, open_ist_secs: i64) -> BarInput {
+    BarInput {
+        key: bar.key,
+        timeframe,
+        open_ist_secs,
+        open: bar.open,
+        high: bar.high,
+        low: bar.low,
+        close: bar.close,
+        volume: bar.volume,
+    }
+}
+
+/// The engine's value columns against the check file's header. O(columns).
+pub(super) fn check_value_header<E: StrategyEngine + ?Sized>(
+    engine: &E,
+    values: &CheckValues,
+) -> Result<(), Refusal> {
     if engine.value_columns() != values.columns.as_slice() {
         return Err(mm(
             CHECK_VALUES,
@@ -89,119 +160,122 @@ pub fn replay<E: StrategyEngine + ?Sized>(
             engine.value_columns().join("|"),
         ));
     }
-    let mut sink = IntentSink::with_capacity(8);
-    let mut got_values = vec![0.0_f64; values.columns.len()];
-    let mut report = ReplayReport::default();
-    let n = candles.len();
-    for (i, bar) in candles.iter().enumerate() {
-        let tf = timeframes
-            .iter()
-            .position(|t| *t == bar.timeframe)
-            .ok_or_else(|| Refusal::BadCheckFile {
-                name: "check_candles.csv".to_owned(),
-                row: bar.row,
-                detail: format!("timeframe {} not in the recipe", bar.timeframe),
-            })?;
-        let tf = u8::try_from(tf)
-            .map_err(|_| Refusal::BadRecipe("more than 255 timeframes".to_owned()))?;
-        let open_ist_secs = chrono::NaiveDateTime::parse_from_str(&bar.ts_ist, "%Y-%m-%dT%H:%M:%S")
-            .map(|t| t.and_utc().timestamp())
-            .map_err(|_| Refusal::BadCheckFile {
-                name: "check_candles.csv".to_owned(),
-                row: bar.row,
-                detail: "ts_ist".to_owned(),
-            })?;
-        sink.clear();
-        engine.on_bar(
-            &BarInput {
-                key: bar.key,
-                timeframe: tf,
-                open_ist_secs,
-                open: bar.open,
-                high: bar.high,
-                low: bar.low,
-                close: bar.close,
-                volume: bar.volume,
-            },
-            &mut sink,
-        );
-        report.bars += 1;
+    Ok(())
+}
 
-        // Values: one row per bar, same order.
-        let Some(exp) = values.rows.get(i) else {
-            return Err(mm(
-                CHECK_VALUES,
-                n + 1,
-                &bar.ts_ist,
-                Some(bar.key),
-                "row count",
-                n,
-                values.rows.len(),
-            ));
-        };
-        if exp.ts_ist != bar.ts_ist || exp.key != bar.key || exp.timeframe != bar.timeframe {
-            return Err(mm(
-                CHECK_VALUES,
-                exp.row,
-                &bar.ts_ist,
-                Some(bar.key),
-                "bar alignment",
-                format!("{} {}", bar.ts_ist, bar.timeframe),
-                format!("{} {}", exp.ts_ist, exp.timeframe),
-            ));
-        }
-        if !engine.bar_values(bar.key, tf, &mut got_values) {
-            return Err(mm(
-                CHECK_VALUES,
-                exp.row,
-                &bar.ts_ist,
-                Some(bar.key),
-                "values",
-                "a value row",
-                "none",
-            ));
-        }
-        for (c, (e, g)) in exp.values.iter().zip(got_values.iter()).enumerate() {
-            if !same_bits(*e, *g) {
-                return Err(mm(
-                    CHECK_VALUES,
-                    exp.row,
-                    &bar.ts_ist,
-                    Some(bar.key),
-                    &values.columns[c],
-                    e,
-                    g,
-                ));
-            }
-            report.values_checked += 1;
-        }
-
-        // Signals: one row per bar, same order.
-        let Some(s) = signals.get(i) else {
-            return Err(mm(
-                CHECK_SIGNALS,
-                n + 1,
-                &bar.ts_ist,
-                Some(bar.key),
-                "row count",
-                n,
-                signals.len(),
-            ));
-        };
-        if s.ts_ist != bar.ts_ist || s.key != bar.key || s.timeframe != bar.timeframe {
-            return Err(mm(
-                CHECK_SIGNALS,
-                s.row,
-                &bar.ts_ist,
-                Some(bar.key),
-                "bar alignment",
-                format!("{} {}", bar.ts_ist, bar.timeframe),
-                format!("{} {}", s.ts_ist, s.timeframe),
-            ));
-        }
-        compare_signal(s, tf, open_ist_secs, sink.intents())?;
-        report.signals_checked += 1;
+/// The value row of candle `i` of `n` against the engine's values after it:
+/// one row per bar, same order, bit for bit. The values compared. O(columns).
+pub(super) fn check_value_row<E: StrategyEngine + ?Sized>(
+    engine: &E,
+    values: &CheckValues,
+    (i, n): (usize, usize),
+    bar: &CheckBar,
+    tf: u8,
+    got: &mut [f64],
+) -> Result<usize, Refusal> {
+    let Some(exp) = values.rows.get(i) else {
+        return Err(mm(
+            CHECK_VALUES,
+            n + 1,
+            &bar.ts_ist,
+            Some(bar.key),
+            "row count",
+            n,
+            values.rows.len(),
+        ));
+    };
+    if exp.ts_ist != bar.ts_ist || exp.key != bar.key || exp.timeframe != bar.timeframe {
+        return Err(mm(
+            CHECK_VALUES,
+            exp.row,
+            &bar.ts_ist,
+            Some(bar.key),
+            "bar alignment",
+            format!("{} {}", bar.ts_ist, bar.timeframe),
+            format!("{} {}", exp.ts_ist, exp.timeframe),
+        ));
     }
+    if !engine.bar_values(bar.key, tf, got) {
+        return Err(mm(
+            CHECK_VALUES,
+            exp.row,
+            &bar.ts_ist,
+            Some(bar.key),
+            "values",
+            "a value row",
+            "none",
+        ));
+    }
+    for (c, (e, g)) in exp.values.iter().zip(got.iter()).enumerate() {
+        if !same_bits(*e, *g) {
+            return Err(mm(
+                CHECK_VALUES,
+                exp.row,
+                &bar.ts_ist,
+                Some(bar.key),
+                &values.columns[c],
+                e,
+                g,
+            ));
+        }
+    }
+    Ok(exp.values.len().min(got.len()))
+}
+
+/// The signal row of candle `i` of `n` against the intents the engine gave for
+/// it: one row per bar, same order. `rule` is the contract rule the engine's
+/// one intent names, if any; the row must name the same one. O(1).
+pub(super) fn check_signal_row(
+    signals: &[SignalRow],
+    (i, n): (usize, usize),
+    bar: &CheckBar,
+    (tf, open_ist_secs): (u8, i64),
+    (got, rule): (&[super::engine::OrderIntent], Option<ContractRule>),
+) -> Result<(), Refusal> {
+    let Some(s) = signals.get(i) else {
+        return Err(mm(
+            CHECK_SIGNALS,
+            n + 1,
+            &bar.ts_ist,
+            Some(bar.key),
+            "row count",
+            n,
+            signals.len(),
+        ));
+    };
+    if s.ts_ist != bar.ts_ist || s.key != bar.key || s.timeframe != bar.timeframe {
+        return Err(mm(
+            CHECK_SIGNALS,
+            s.row,
+            &bar.ts_ist,
+            Some(bar.key),
+            "bar alignment",
+            format!("{} {}", bar.ts_ist, bar.timeframe),
+            format!("{} {}", s.ts_ist, s.timeframe),
+        ));
+    }
+    compare_signal(s, tf, open_ist_secs, got)?;
+    if s.contract_rule != rule {
+        let text = |r: Option<ContractRule>| r.map_or_else(|| "none".to_owned(), |r| r.to_string());
+        return Err(mm(
+            CHECK_SIGNALS,
+            s.row,
+            &s.ts_ist,
+            Some(s.key),
+            "contract_rule",
+            text(s.contract_rule),
+            text(rule),
+        ));
+    }
+    Ok(())
+}
+
+/// No value or signal row past the `n` candles. O(1).
+pub(super) fn check_row_counts(
+    values: &CheckValues,
+    signals: &[SignalRow],
+    n: usize,
+) -> Result<(), Refusal> {
     if values.rows.len() != n {
         let r = values.rows.get(n).map_or(0, |r| r.row);
         return Err(mm(
@@ -226,7 +300,7 @@ pub fn replay<E: StrategyEngine + ?Sized>(
             signals.len(),
         ));
     }
-    Ok(report)
+    Ok(())
 }
 
 fn compare_signal(

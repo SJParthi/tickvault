@@ -542,6 +542,7 @@ mod tests {
             avg_price: 137.5,
             lot_size: 50,
             order_id: "b2".to_owned(),
+            opens_order: true,
         };
         g.record_booked_baseline(Some(&fill1), prev0);
         assert_eq!(g.booked_baseline(), (50, 137.5));

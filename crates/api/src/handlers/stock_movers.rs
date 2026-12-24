@@ -47,6 +47,17 @@ const MAX_MAPPING_ROWS: usize = 32_768;
 const CACHE_TTL_SECONDS: u64 = 2;
 const QUERY_TIMEOUT_SECONDS: u64 = 3;
 const CACHE_TTL: Duration = Duration::from_secs(CACHE_TTL_SECONDS);
+/// How long the price rows of a SETTLED closed read (a chosen past minute, or
+/// the day after its close) are reused (2026-12-24). That read covers the
+/// session from 09:15, up to a whole day of `ticks` (19,902,119 rows on
+/// 2026-12-23), and with the 2 s slot alone every sort, page and filter click
+/// ran it again. Same bound as the publisher's `CLOSED_REUSE_MAX_SECS`. The
+/// day's stock lists are reused with the rows, for as long.
+const SETTLED_REUSE_TTL_SECONDS: u64 = 60;
+const SETTLED_REUSE_TTL: Duration = Duration::from_secs(SETTLED_REUSE_TTL_SECONDS);
+/// A closed window is settled once it ended this long ago, so rows still being
+/// applied by the database are not frozen out of a first look.
+const SETTLED_AFTER_SECS: i64 = 300;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(QUERY_TIMEOUT_SECONDS);
 /// Body bound of the union query: two lists' worth of rows.
 const UNIVERSE_SOURCE_BYTES: usize = 2 * MAX_SOURCE_BYTES;
@@ -686,6 +697,7 @@ async fn build_universe(inputs: FnoStocksInputs<'_>) -> MoversUniverse {
     // never a runtime worker (plan PR MV review). A failed hand-off reads as
     // both lists unavailable, which the reply reports as such.
     let dir = inputs.artifact_dir.to_path_buf();
+    let day = date.clone();
     let (fno, membership) = tokio::task::spawn_blocking(move || {
         (
             fno_stocks::load_fno_underlyings(&fno_stocks::fno_underlying_artifact_path(
@@ -730,7 +742,13 @@ async fn build_universe(inputs: FnoStocksInputs<'_>) -> MoversUniverse {
             )
             .await
             {
-                Ok(rows) => Fetched::Rows(rows),
+                Ok(mut rows) => {
+                    // A split shows no fall against a close nobody rescaled.
+                    let rescaled =
+                        super::overnight_view::not_comparable(inputs.artifact_dir, &day).await;
+                    super::overnight_view::drop_previous_closes(&mut rows, &rescaled);
+                    Fetched::Rows(rows)
+                }
                 Err(failure) => Fetched::Failed(failure),
             }
         }
@@ -782,7 +800,15 @@ pub struct ClosedReadKey {
 /// moves every second) or a read that queries nothing. O(1).
 #[must_use]
 pub fn closed_read_key(clock: LiveClock) -> Option<ClosedReadKey> {
-    let plan = plan_read(clock.now_ist, clock.market_open, None);
+    closed_read_key_at(clock, None)
+}
+
+/// [`closed_read_key`] for a chosen minute as well.
+fn closed_read_key_at(
+    clock: LiveClock,
+    read_at_ist: Option<chrono::NaiveDateTime>,
+) -> Option<ClosedReadKey> {
+    let plan = plan_read(clock.now_ist, clock.market_open, read_at_ist);
     match plan.window {
         Some((_, end, true)) if !plan.open => Some(ClosedReadKey {
             date_ist: plan.at.format("%Y-%m-%d").to_string(),
@@ -806,17 +832,54 @@ pub fn restamped(
     key: &ClosedReadKey,
     clock: LiveClock,
 ) -> Option<MoversUniverse> {
-    if closed_read_key(clock).as_ref() != Some(key)
+    restamped_at(universe, key, clock, None)
+}
+
+fn restamped_at(
+    universe: &MoversUniverse,
+    key: &ClosedReadKey,
+    clock: LiveClock,
+    read_at_ist: Option<chrono::NaiveDateTime>,
+) -> Option<MoversUniverse> {
+    if closed_read_key_at(clock, read_at_ist).as_ref() != Some(key)
         || universe.market_open
         || universe.trading_date_ist != key.date_ist
     {
         return None;
     }
-    let plan = plan_read(clock.now_ist, clock.market_open, None);
+    let plan = plan_read(clock.now_ist, clock.market_open, read_at_ist);
     let mut out = universe.clone();
     out.observed_at_epoch_secs = plan.observed;
     out.read_at_ist_secs = plan.at.and_utc().timestamp();
     Some(out)
+}
+
+/// The held universe re-stamped for this read, when the read's window is
+/// closed, ended at least [`SETTLED_AFTER_SECS`] ago, and had already ended
+/// when the held rows were read, so a fresh query would read the same rows.
+/// `None` for an open read, a failed query, or another minute or day. The
+/// caller checks the `as_of` text and the age. O(n) copy, no database query.
+fn settled_reuse(
+    held: &MoversUniverse,
+    clock: LiveClock,
+    read_at_ist: Option<chrono::NaiveDateTime>,
+) -> Option<MoversUniverse> {
+    if !matches!(held.prices, UniversePrices::Rows { .. }) {
+        return None;
+    }
+    if read_at_ist
+        .is_some_and(|at| at.min(clock.now_ist).and_utc().timestamp() != held.read_at_ist_secs)
+    {
+        return None;
+    }
+    let key = closed_read_key_at(clock, read_at_ist)?;
+    let settled_from = key.window_end_ist_secs.saturating_add(SETTLED_AFTER_SECS);
+    if clock.now_ist.and_utc().timestamp() < settled_from
+        || held.read_at_ist_secs < key.window_end_ist_secs
+    {
+        return None;
+    }
+    restamped_at(held, &key, clock, read_at_ist)
 }
 
 /// The live universe (today's lists, at `clock`) for the app's publisher,
@@ -854,7 +917,8 @@ pub async fn build_live_universe_in(
 
 /// Same bearer gate and shared limiter as /api/fno-stocks. One bounded slot
 /// holds at most one universe (keyed on `as_of`); every filter is selected
-/// from it, so sort, page and filter changes inside 2 s hit the cache.
+/// from it, so sort, page and filter changes inside 2 s hit the cache (inside
+/// `SETTLED_REUSE_TTL` for a settled closed read, see `settled_reuse`).
 /// Concurrent builds return typed Busy.
 // TEST-EXEMPT: exercised by the async authenticated route and cache tests below.
 pub async fn get_stock_movers(
@@ -893,7 +957,14 @@ pub async fn get_stock_movers(
                 && stored.elapsed() < CACHE_TTL
                 && cache_current(*deadline, *captured_open, now, market_open)
         })
-        .map(|(_, _, universe, _, _)| Arc::clone(universe));
+        .map(|(_, _, universe, _, _)| Arc::clone(universe))
+        .or_else(|| {
+            let (stored, as_of, held, _, _) = slot.as_ref()?;
+            if *as_of != filter.as_of || stored.elapsed() >= SETTLED_REUSE_TTL {
+                return None;
+            }
+            settled_reuse(held, clock, read_at_ist).map(Arc::new)
+        });
     let (universe, cache_label) = if let Some(universe) = cached {
         (universe, "hit")
     } else {
@@ -3064,6 +3135,100 @@ mod tests {
         let mut open = built.clone();
         open.market_open = true;
         assert!(restamped(&open, &key, later).is_none());
+    }
+
+    /// Regression (2026-12-24): a chosen past minute kept only the 2 s slot,
+    /// so each click re-read the session from 09:15.
+    #[test]
+    fn test_regression_settled_reuse_serves_a_past_minute_without_a_query() {
+        let chosen = at("2026-10-30 15:29:00");
+        let first = clock("2026-10-30 18:00:00", false);
+        let rows = || {
+            Fetched::Rows(vec![TickRow {
+                security_id: 2,
+                segment_code: EXCHANGE_SEGMENT_NSE_EQ,
+                ltp: 110.0,
+                close: Some(100.0),
+                session_open: None,
+                session_high: None,
+                session_low: None,
+                volume: Some(5),
+                avg_price: None,
+                ts: at("2026-10-30 15:28:00"),
+            }])
+        };
+        let build = |c: LiveClock, read_at, fetched| {
+            assemble_universe(
+                &plan_read(c.now_ist, c.market_open, read_at),
+                None,
+                None,
+                fetched,
+            )
+        };
+        let held = build(first, Some(chosen), rows());
+        let later = clock("2026-10-30 18:00:40", false);
+        // Exactly what a fresh query at `later` with the same rows gives.
+        assert_eq!(
+            settled_reuse(&held, later, Some(chosen)),
+            Some(build(later, Some(chosen), rows()))
+        );
+        // The live view after the close is the same kind of read.
+        let evening = build(first, None, rows());
+        assert_eq!(
+            settled_reuse(&evening, later, None),
+            Some(build(later, None, rows()))
+        );
+        // Another minute or another day is another window.
+        for other in ["2026-10-30 11:00:00", "2026-10-29 15:29:00"] {
+            assert_eq!(settled_reuse(&held, later, Some(at(other))), None);
+        }
+        // An open session, an unsettled minute, and a failed read never reuse.
+        let open = clock("2026-10-30 11:00:00", true);
+        assert_eq!(settled_reuse(&build(open, None, rows()), open, None), None);
+        let recent = clock("2026-10-30 15:33:59", true);
+        let just_read = build(recent, Some(chosen), rows());
+        assert_eq!(settled_reuse(&just_read, recent, Some(chosen)), None);
+        let settled = clock("2026-10-30 15:34:00", true);
+        assert!(settled_reuse(&just_read, settled, Some(chosen)).is_some());
+        let failed = build(
+            first,
+            Some(chosen),
+            Fetched::Failed(QueryFailure::Unreachable),
+        );
+        assert_eq!(settled_reuse(&failed, later, Some(chosen)), None);
+    }
+
+    /// The route itself reuses a settled minute past the 2 s slot and re-reads
+    /// it after the 60 s bound (2026-12-24).
+    #[tokio::test]
+    async fn test_regression_route_reuses_a_settled_minute_for_a_bounded_time() {
+        let read_at = at("2026-11-03 15:29:00").and_utc().timestamp();
+        for (age_secs, label) in [
+            (CACHE_TTL_SECONDS + 1, "hit"),
+            (SETTLED_REUSE_TTL_SECONDS + 1, "miss"),
+        ] {
+            let Some(stored) = Instant::now().checked_sub(Duration::from_secs(age_secs)) else {
+                continue; // a host up for less than a minute cannot hold this age
+            };
+            let state = fno_stocks::tests::mock_state(1);
+            let mut held = cached_universe(read_at - IST_UTC_OFFSET_SECONDS_I64);
+            Arc::make_mut(&mut held).market_open = false;
+            let as_of = Some("2026-11-03T15:29".to_owned());
+            // A passed reply deadline: only the settled path can answer.
+            *state.stock_movers_cache().slot.lock().await =
+                Some((stored, as_of.clone(), held, 0, false));
+            let filter = Filter {
+                as_of,
+                ..Filter::default()
+            };
+            let before = chrono::Utc::now().timestamp();
+            let response = get_stock_movers(State(state), Query(filter)).await;
+            assert_eq!(response.headers()["x-tv-cache"], label, "{age_secs} s old");
+            assert!(
+                reply_of(response).await.captured_at_epoch_secs >= before,
+                "the reply carries this request's clock"
+            );
+        }
     }
 
     #[test]

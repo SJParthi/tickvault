@@ -16,16 +16,18 @@
 //! # Per tick (the hot path of the `tv-live-fill` thread)
 //!
 //! [`LiveFillChain::on_tap`]: the stream watch (O(1)), the held-order taint
-//! check when the watch tainted a stretch (O(64), rare), then for a tick that
-//! carried a NEW trade: the candle book's `on_tick` (one hash probe plus
-//! O(frames)), one more hash probe for the instrument's index (book quote,
-//! late-price marks), the engine's `on_tick` (its own O(1) contract), and one
-//! queue push per bar the tick closed (O(opening ends) for its release
-//! instant). A repeat quote or a first-sight packet (`new_trade` false) only
-//! refreshes the best bid/ask (one hash probe): its trade time and price are
+//! check when the watch tainted a stretch (O(64), rare), and one hash probe
+//! for the instrument's index. EVERY packet of a listed instrument, a repeat
+//! quote or an older trade too, then costs one array store of when it arrived
+//! (`option_updates`). For a tick that carried a NEW trade there follow the
+//! candle book's `on_tick` (one hash probe plus O(frames)), the book quote,
+//! the late-price marks, the engine's `on_tick` (its own O(1) contract), and
+//! one queue push per bar the tick closed (O(opening ends) for its release
+//! instant). A repeat quote or a first-sight packet (`new_trade` false)
+//! otherwise only refreshes the best bid/ask: its trade time and price are
 //! old and never reach a candle or the engine. A real but OLDER trade
-//! (`older_trade`) goes through the candle book only: its price joins the bar
-//! it belongs to, or counts late on a closed bar; it moves the close only
+//! (`older_trade`) otherwise goes through the candle book only: its price joins
+//! the bar it belongs to, or counts late on a closed bar; it moves the close only
 //! when it is not a stale packet and its second is at or past the close's, as
 //! the fold's close does (LF-9 review); it never reaches the engine. No
 //! allocation unless
@@ -46,9 +48,17 @@
 //! tick): the limit price, `worst_fill`, and the event rows, which allocate
 //! their text fields.
 
+// The session bells: candle ends, the second's clock and the square-off.
+#[path = "chain_bells.rs"]
+mod bells;
+pub(crate) use bells::REASON_SQUARE_OFF_REACHED;
+
 use std::collections::HashMap;
 
+use tickvault_common::owner_control::OwnerControl;
 use tickvault_common::price_precision::f32_to_f64_clean;
+use tickvault_common::special_days::EntryGate;
+use tickvault_common::strategy_books_config::MAX_STRATEGIES;
 use tickvault_common::types::ExchangeSegment;
 use tickvault_storage::live_order_events_persistence::{
     LIVE_ORDER_EVENTS_FEED_DHAN, LIVE_ORDER_EVENTS_SYMBOL_NA, LiveCandleCloseBy, LiveLimitBound,
@@ -56,28 +66,59 @@ use tickvault_storage::live_order_events_persistence::{
 };
 use tickvault_trading::brutex_host::InstrumentKey;
 use tickvault_trading::brutex_host::engine::{
-    IntentKind, IntentSink, OrderIntent, Side, StrategyEngine, TickInput,
+    IntentKind, IntentSink, OrderIntent, QuoteSide, Readiness, Side, StrategyEngine, TickInput,
 };
 use tickvault_trading::brutex_host::live_candles::{
     CloseBy, ClosedBar, ClosedBars, LiveCandleBook, TickVerdict, TradeVolume,
 };
-use tickvault_trading::brutex_host::order_price::{LimitBound, marketable_limit};
+use tickvault_trading::brutex_host::order_price::LimitBound;
 use tickvault_trading::brutex_host::recipe::{ParamSnapshot, Recipe};
+use tickvault_trading::brutex_host::strike_rule::StrikeBook;
 use tickvault_trading::brutex_host::worst_fill::{SecondBar, rupees_to_paise};
 use tickvault_trading::candles::multi_tf_aggregator::{
     CUMULATIVE_WRAP_SPAN, CUMULATIVE_WRAP_WINDOW,
 };
 
 use super::LATE_FILL_TICKS_KEY;
+use super::exit_rules::EntryLevels;
 use super::fill_window::{Finished, HeldOrder, MAX_PENDING_ORDERS, PendingBook};
+use super::strategy_books::{OpenOrder, StrategyBooks};
 use super::taint::{
     FEED_GAP_NS, StreamWatch, TaintRanges, TaintReason, chain_start_taint, session_open_ns,
 };
 use super::timing::{
-    BookClock, FEED_WATCH_CLOSE_SOD, ReleaseQueue, SESSION_OPEN_SOD, bar_in_session,
+    BookClock, FEED_WATCH_CLOSE_SOD, ReleaseQueue, SESSION_CLOSE_SOD, SESSION_OPEN_SOD,
+    bar_in_session,
 };
+use super::warm_gate::WarmGate;
+use crate::contract_clock_book::ContractClockBook;
+use crate::contract_quality::gate::QualityGate;
 use crate::dhan_feed_stack::live_fill_tap::TapTick;
+use crate::owner_trading::{OWNER_CLOSE_RETRY_SECS, REASON_OWNER_CLOSE, chain_reason};
+use crate::price_bands::paper::{LimitAsk, PaperPriceLimits};
 use crate::trade_safety::{REASON_FEED_TIME_ALARM, SafetySwitch, ist_day_of_ist_nanos};
+
+/// The exit watch's hooks into this chain (`[live_fill.exit_watch]`, OFF).
+#[path = "chain_exits.rs"]
+mod exits;
+use exits::ExitLink;
+
+/// The market-wide halt inside the chain (`[market_halt]`, default off).
+#[path = "chain_halt.rs"]
+pub mod halt;
+
+/// Trades still open from before a restart (`restart_safe`, OFF).
+#[path = "chain_restart.rs"]
+mod restart;
+use restart::RestartLink;
+
+// No new trade in an option whose price is not updating.
+mod option_updates;
+use option_updates::OptionUpdates;
+pub use option_updates::{REASON_OPTION_NOT_UPDATING, UpdateLimits};
+
+// Orders for a contract named by a rule ("CE ATM") instead of by its id.
+mod rule_orders;
 
 const NANOS_PER_SEC: i64 = 1_000_000_000;
 const SECS_PER_DAY: i64 = 86_400;
@@ -105,6 +146,12 @@ pub const REASON_DAY_VOLUME_UNKNOWN: &str = "day_volume_unknown";
 /// Reason on a refusal row when the instrument's first packet of the day came
 /// after the decision candle opened, so the candle is partial.
 pub const REASON_FIRST_BAR_PARTIAL: &str = "first_bar_partial";
+/// Reason on a refusal row when every held-order slot was taken.
+pub const REASON_HELD_ORDERS_FULL: &str = "held_orders_full";
+/// Reasons on refusal rows that say nothing about the decision candle.
+pub const REASON_NO_CONTRACT_SPEC: &str = "no_contract_spec";
+pub const REASON_BAD_LAST_PRICE: &str = "bad_last_price";
+pub const REASON_LIMIT_REFUSED: &str = "limit_price_refused";
 
 /// Tick size, lot size and label of one tradable contract.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,6 +188,10 @@ pub struct ChainParams {
     pub band_bps: u32,
     pub participation_bps: u32,
     pub max_fill_seconds: u32,
+    /// When an option counts as updating, for a NEW entry in it. Built from
+    /// the config this is always `Some`; `None` (never judged) is only for a
+    /// chain put together by hand in a test or a bench.
+    pub option_updates: Option<UpdateLimits>,
 }
 
 impl From<&tickvault_common::config::LiveFillConfig> for ChainParams {
@@ -151,6 +202,10 @@ impl From<&tickvault_common::config::LiveFillConfig> for ChainParams {
             band_bps: c.band_bps,
             participation_bps: c.participation_bps,
             max_fill_seconds: c.max_fill_seconds,
+            option_updates: Some(UpdateLimits {
+                max_quiet_secs: c.option_entry_max_quiet_secs,
+                steady_secs: c.option_entry_steady_secs,
+            }),
         }
     }
 }
@@ -214,6 +269,10 @@ pub enum ChainError {
     Book(String),
     /// More candle sizes than a `u8` frame index holds.
     TooManyFrames(usize),
+    /// The recipe's `session` block does not fit its candle sizes.
+    Session(String),
+    /// The recipe's exit rules could not be used (exit watch only).
+    ExitRules(String),
 }
 
 impl std::fmt::Display for ChainError {
@@ -222,6 +281,8 @@ impl std::fmt::Display for ChainError {
             Self::Engine(e) => write!(f, "the strategy engine refused its configuration: {e}"),
             Self::Book(e) => write!(f, "the candle book refused its configuration: {e}"),
             Self::TooManyFrames(n) => write!(f, "{n} candle sizes, at most 255"),
+            Self::Session(e) => write!(f, "the recipe's session does not fit: {e}"),
+            Self::ExitRules(e) => write!(f, "the recipe's exit rules were refused: {e}"),
         }
     }
 }
@@ -235,6 +296,9 @@ impl std::error::Error for ChainError {}
 /// position the runtime does not hold. `Copy`, no heap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PositionReport {
+    /// The signal of the Execute this answers; `None` for a report about no
+    /// Execute (a position the runtime already held).
+    pub signal_id: Option<i64>,
     pub security_id: u64,
     pub segment: u8,
     /// Signed shares the chain counted for this Execute when it sent it (its
@@ -243,6 +307,9 @@ pub struct PositionReport {
     /// Signed shares the runtime holds for the instrument once it has booked
     /// (or refused) this Execute.
     pub runtime_net_shares: i64,
+    /// Signed shares it held just before it worked on this Execute; `None`
+    /// when the sender did not look. Read only by the strategies' books.
+    pub runtime_before_shares: Option<i64>,
 }
 
 /// Counters the thread publishes.
@@ -301,6 +368,19 @@ pub struct ChainCounters {
     /// refused by the sink before any row exists. Read from the sink when
     /// the counters are read, so it costs nothing per tick or per bar.
     pub intents_overflowed: u64,
+    /// Candle times the engine was told are finished for everyone.
+    pub candle_ends: u64,
+    /// Of those, the ones whose coverage was under the recipe's floor (their
+    /// entries are refused).
+    pub candle_ends_unusable: u64,
+    /// Times three unusable candle ends came in a row.
+    pub candle_end_unusable_runs: u64,
+    /// Closing orders asked for at the recipe's square-off time.
+    pub square_off_orders: u64,
+    /// New entries refused because their fill window does not end before
+    /// their contract stops trading, or its closing time is not known. Each
+    /// also counts in `refused`. 0 while the gate is off.
+    pub entries_blocked_contract_close: u64,
 }
 
 /// Context carried with a held order, for its rows.
@@ -310,6 +390,12 @@ struct OrderMeta {
     lot_size: u32,
     limit_paise: i64,
     exit: bool,
+    /// The stop and target of a watched entry (exit watch only).
+    levels: EntryLevels,
+    /// The exit watch sent it, not the strategy.
+    watched: bool,
+    /// The intent as asked, for an exit a market halt left unfilled.
+    intent: OrderIntent,
 }
 
 /// Last best quote per instrument (from the tap's Full packets).
@@ -319,12 +405,18 @@ struct Quote {
     ask: f32,
     bid_qty: u32,
     ask_qty: u32,
+    /// Receipt of the packet that carried it, IST nanoseconds.
+    at_ns: i64,
 }
 
 /// The newest released 1 s bar per instrument.
 #[derive(Debug, Clone, Copy)]
 struct LastSecond {
     bar: SecondBar,
+    /// Receipt of its last tick, IST ns.
+    receipt_ns: i64,
+    /// Its close, rupees.
+    close: f64,
 }
 
 /// Fixed-size bounded set of the newest late-tick bucket opens per
@@ -391,7 +483,17 @@ pub struct LiveFillChain<E: StrategyEngine> {
     /// that received a late price; `i64::MIN` slots mean empty.
     late_bucket: Vec<LateBucketRing>,
     quotes: Vec<Quote>,
+    /// Per instrument: when its packets arrive; read once per entry order.
+    option_updates: OptionUpdates,
     last_second: Vec<Option<LastSecond>>,
+    /// The day's strike lists; `None` refuses every entry named by a rule.
+    strikes: Option<StrikeBook>,
+    /// The contracts opened by rule today, so the exit closes those.
+    rule_legs: Vec<rule_orders::RuleLeg>,
+    /// The instrument whose candle raised the order named by rule being
+    /// decided: the strategy's memory is judged there, not on the option the
+    /// rule picked. `None` for every other order.
+    signal_ki: Option<u32>,
     /// Signed shares this chain's paper fills hold, per instrument, as sent:
     /// the runtime may book less (a refusal), so this only sizes an exit
     /// early; the runtime's own clamp is the authority.
@@ -460,10 +562,66 @@ pub struct LiveFillChain<E: StrategyEngine> {
     signal_base: i64,
     signal_next: i64,
     now_ns: i64,
+    /// How far this pass has read the feed: the wall clock, or the newest
+    /// receipt while ticks are still queued ([`Self::on_pass_bounded`]).
+    stream_ns: i64,
     counters: ChainCounters,
     /// The trade-safety switch (UTC-SAFETY, §28.7): `trade_safety::SWITCH`
     /// in production; read by gates A and B only for entries.
     safety: &'static SafetySwitch,
+    /// NSE's F&O ban list gate (`fno_ban::GATE` in production, off by
+    /// default); read once per entry order, never per tick.
+    ban: &'static crate::fno_ban::BanGate,
+    /// The session bells, for a recipe with a `session` block.
+    bells: Option<bells::SessionBells>,
+    /// What rang for the order being decided (`trigger=...`), written as the
+    /// reason of its Decision and Built rows. `None` for an ordinary candle.
+    trigger_note: Option<String>,
+    /// Today's contract closing times, read for entries only. `None` (the
+    /// default) asks nothing: `[live_fill] contract_close_gate = false`.
+    contract_clock: Option<&'static ContractClockBook>,
+    /// The per-instrument data gate for new entries, off unless
+    /// `[contract_quality] gate_enabled` (2026-12-24).
+    quality: &'static QualityGate,
+    /// The exit watch; empty (and everything as without it) unless enabled.
+    exits: ExitLink,
+    /// The market-wide halt: entry refusals and exits owed after it.
+    halt: halt::HaltGate,
+    /// What changed overnight (`overnight_changes::GATE` in production, off by
+    /// default); read once per entry order, never per tick.
+    overnight: &'static crate::overnight_changes::OvernightGate,
+    /// The limit price of each order, with the exchange's price rules when
+    /// `[price_bands]` turns them on (off by default).
+    price_limits: PaperPriceLimits,
+    /// Trades handed over after a restart; empty unless `restart_safe`.
+    restart: RestartLink,
+    /// Contracts of the universe the engine was given. Any after them are
+    /// there only because a paper trade still holds them (`new_holding`).
+    engine_keys: usize,
+    /// What `[special_sessions]` allows today: open on an ordinary day and
+    /// while its order rule is off. Read only for entries.
+    special_day: EntryGate,
+    /// The owner's stop and pause buttons, read beside `safety`, only for
+    /// entries, and this strategy's slot in it (`button_slot` with a desk).
+    owner: &'static OwnerControl,
+    owner_slot: Option<usize>,
+    /// The owner asked to close everything (one load per pass).
+    owner_close: bool,
+    /// True while [`Self::decide`] runs an owner-close exit, for its rows.
+    owner_closing: bool,
+    /// Per instrument: the first second its next owner-close exit may use.
+    owner_close_next: Vec<i64>,
+    /// Each strategy's own positions, score and stop, and the answers to its
+    /// orders (`[strategy_books]`). `None` = off: nothing below reads it.
+    books: Option<Box<StrategyBooks>>,
+    /// The strategy slot of the intent being decided (0 without a desk).
+    slot: u8,
+    /// The intent being decided came from the strategy (or, by rule, from its
+    /// intent), not from the chain itself; read by [`Self::adopt_holder`].
+    asked_by_strategy: bool,
+    /// The strategy-memory light (`warm_gate`): off unless
+    /// [`Self::with_warm_gate`]. Read for entries only.
+    warm: WarmGate,
 }
 
 impl<E: StrategyEngine> LiveFillChain<E> {
@@ -474,14 +632,36 @@ impl<E: StrategyEngine> LiveFillChain<E> {
     /// # Errors
     /// The engine or the candle book refused, or too many candle sizes.
     pub fn new(
-        mut engine: E,
+        engine: E,
         setup: ChainSetup,
+        params: ChainParams,
+        now_ist_ns: i64,
+    ) -> Result<Self, ChainError> {
+        Self::new_holding(engine, setup, &[], params, now_ist_ns)
+    }
+
+    /// [`Self::new`] plus `held`: contracts outside today's list that a paper
+    /// trade still holds. They get prices, marks and exits; the engine is
+    /// never told of them, so its own list stays the approved one.
+    ///
+    /// # Errors
+    /// As [`Self::new`].
+    pub fn new_holding(
+        mut engine: E,
+        mut setup: ChainSetup,
+        held: &[InstrumentKey],
         params: ChainParams,
         now_ist_ns: i64,
     ) -> Result<Self, ChainError> {
         engine
             .configure(&setup.recipe, setup.snapshot.as_ref(), &setup.universe)
             .map_err(|e| ChainError::Engine(e.to_string()))?;
+        let engine_keys = setup.universe.len();
+        for k in held {
+            if !setup.universe.contains(k) {
+                setup.universe.push(*k);
+            }
+        }
         let mut frames_secs: Vec<u32> = Vec::with_capacity(setup.engine_frames_secs.len() + 1);
         frames_secs.push(1);
         for &f in &setup.engine_frames_secs {
@@ -500,7 +680,9 @@ impl<E: StrategyEngine> LiveFillChain<E> {
                 engine_tf[fi] = u8::try_from(tf).ok();
             }
         }
-        let book = LiveCandleBook::configure(&setup.universe, &frames_secs)
+        let bells = bells::SessionBells::from_setup(&setup, params.wait_ms, now_ist_ns)
+            .map_err(ChainError::Session)?;
+        let book = bells::configure_book(bells.as_ref(), &setup.universe, &frames_secs)
             .map_err(|e| ChainError::Book(e.to_string()))?;
         let keys = setup.universe.len();
         let nf = frames_secs.len();
@@ -514,14 +696,20 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         // Outbox: one mark per instrument (a pass folds an instrument's marks
         // into one), plus the room kept for decision rows and finished orders.
         let outbox_cap = keys.saturating_add(OUTBOX_ORDER_ROOM);
+        let owner = crate::owner_trading::default_control();
+        let owner_slot = owner.register_strategy(&setup.recipe.name);
         let mut chain = Self {
-            clock: BookClock::new(&frames_secs, params.wait_ms, params.open_wait_ms),
+            clock: bells::book_clock(bells.as_ref(), &frames_secs, &params),
             queue: ReleaseQueue::with_capacity(bar_cap),
             closed: ClosedBars::with_capacity(bar_cap),
             released: Vec::with_capacity(bar_cap),
             late_bucket: vec![LateBucketRing::EMPTY; keys * nf],
             quotes: vec![Quote::default(); keys],
+            option_updates: OptionUpdates::new(params.option_updates, keys),
             last_second: vec![None; keys],
+            strikes: None,
+            rule_legs: Vec::with_capacity(rule_orders::MAX_RULE_LEGS),
+            signal_ki: None,
             net_shares: vec![0; keys],
             inflight: vec![0; keys],
             traded_today: vec![false; keys],
@@ -549,8 +737,37 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             signal_base: now_ist_ns.max(0),
             signal_next: 0,
             now_ns: now_ist_ns,
+            stream_ns: now_ist_ns,
             counters: ChainCounters::default(),
             safety: crate::trade_safety::default_switch(),
+            ban: crate::fno_ban::default_gate(),
+            bells,
+            trigger_note: None,
+            contract_clock: None,
+            quality: crate::contract_quality::gate::default_gate(),
+            exits: ExitLink::default(),
+            halt: halt::HaltGate::new(ist_day_of_ist_nanos(now_ist_ns)),
+            overnight: crate::overnight_changes::default_gate(),
+            price_limits: PaperPriceLimits::new(
+                crate::price_bands::default_gate(),
+                keys,
+                ist_day_of_ist_nanos(now_ist_ns),
+            ),
+            restart: RestartLink::default(),
+            engine_keys,
+            special_day: super::special_day_gate::gate_for(
+                ist_day_of_ist_nanos(now_ist_ns),
+                &setup.recipe.name,
+            ),
+            owner,
+            owner_slot,
+            owner_close: false,
+            owner_closing: false,
+            owner_close_next: vec![i64::MIN; keys],
+            books: None,
+            slot: 0,
+            asked_by_strategy: false,
+            warm: WarmGate::off(),
             engine,
             setup,
             params,
@@ -563,11 +780,106 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         Ok(chain)
     }
 
+    /// Turns the contract-close gate on (`[live_fill] contract_close_gate`):
+    /// a new entry must have its whole fill window end before its own
+    /// contract stops trading. Exits never read the book. O(1).
+    pub fn set_contract_clock(&mut self, book: &'static ContractClockBook) {
+        self.contract_clock = Some(book);
+    }
+
+    /// Turns on the strategies' own books (`[strategy_books]`). Positions
+    /// they carry from earlier today count as held here too, so an exit after
+    /// a restart is not refused as "nothing held"; the order runtime still
+    /// clamps it to what it really holds. Cold, once, before the first tick.
+    pub fn attach_strategy_books(&mut self, books: StrategyBooks) {
+        for (ki, shares) in books.positions() {
+            let k = ki as usize;
+            if let Some(n) = self.net_shares.get_mut(k) {
+                *n = shares;
+            }
+            if let Some(t) = self.traded_today.get_mut(k) {
+                *t = true;
+            }
+        }
+        // The buttons know every strategy by its own name.
+        for slot in 0..MAX_STRATEGIES {
+            if let Some((name, _)) = u8::try_from(slot).ok().and_then(|s| books.recipe_of(s)) {
+                self.owner.register_strategy(name);
+            }
+        }
+        self.books = Some(Box::new(books));
+    }
+
+    /// The strategies' books, when on (tests).
+    #[cfg(test)]
+    pub(crate) fn strategy_books(&self) -> Option<&StrategyBooks> {
+        self.books.as_deref()
+    }
+
+    /// Turns on the strategy-memory light (`warm_gate`), all red: with
+    /// `require_warm` every entry is refused until `warm_up` (`warm_start`)
+    /// fed the history and the engine reports ready. Cold.
+    #[must_use]
+    pub fn with_warm_gate(mut self, require_warm: bool, refuse_dirty: bool) -> Self {
+        self.warm = if require_warm || refuse_dirty {
+            WarmGate::new(
+                // The engine's own list: a contract that is only held takes no
+                // entry and is never fed, so it must not read as "not ready".
+                self.engine_keys,
+                self.setup.engine_frames_secs.len(),
+                self.engine_tf.iter().flatten().count(),
+                require_warm,
+                refuse_dirty,
+            )
+        } else {
+            WarmGate::off()
+        };
+        if self.warm.active() {
+            // A start after 09:15 already tainted the session's first stretch.
+            self.apply_fresh_taints();
+        }
+        self
+    }
+
+    /// `(ready, total)` instruments, `None` when no light is required. O(1).
+    #[must_use]
+    pub fn warm_counts(&self) -> Option<(u32, u32)> {
+        self.warm.counts()
+    }
+
+    /// The parts the warm-up needs (`warm_start`), the last one the engine's
+    /// own list: contracts that are only held are not in it. Cold.
+    #[allow(clippy::type_complexity)] // APPROVED: disjoint borrows for one caller
+    pub(super) fn warm_parts(
+        &mut self,
+    ) -> (
+        &mut E,
+        &ChainSetup,
+        &[Option<u8>],
+        &mut WarmGate,
+        &[InstrumentKey],
+    ) {
+        (
+            &mut self.engine,
+            &self.setup,
+            &self.engine_tf,
+            &mut self.warm,
+            &self.setup.universe[..self.engine_keys],
+        )
+    }
+
     /// The chain's trade-safety switch (tests engage it; production reads
     /// `trade_safety::SWITCH` through it).
     #[cfg(test)]
     pub(crate) fn safety_switch(&self) -> &'static SafetySwitch {
         self.safety
+    }
+
+    /// The chain's owner buttons (tests press them).
+    #[cfg(test)]
+    // TEST-EXEMPT: test seam, used by the chain's owner tests
+    pub(crate) fn owner_control(&self) -> &'static OwnerControl {
+        self.owner
     }
 
     /// A start after 09:15:00 (a restart): every first bar is partial and the
@@ -597,27 +909,29 @@ impl<E: StrategyEngine> LiveFillChain<E> {
                 .configure(
                     &self.setup.recipe,
                     self.setup.snapshot.as_ref(),
-                    &self.setup.universe,
+                    &self.setup.universe[..self.engine_keys],
                 )
                 .map_err(|e| ChainError::Engine(e.to_string()))?;
+            self.bells =
+                bells::SessionBells::from_setup(&self.setup, self.params.wait_ms, now_ist_ns)
+                    .map_err(ChainError::Session)?;
         } else if day != self.day {
             self.counters.day_rolls_without_setup =
                 self.counters.day_rolls_without_setup.saturating_add(1);
         }
-        self.book = LiveCandleBook::configure(&self.setup.universe, &self.frames_secs)
-            .map_err(|e| ChainError::Book(e.to_string()))?;
-        self.clock = BookClock::new(
-            &self.frames_secs,
-            self.params.wait_ms,
-            self.params.open_wait_ms,
-        );
+        self.book =
+            bells::configure_book(self.bells.as_ref(), &self.setup.universe, &self.frames_secs)
+                .map_err(|e| ChainError::Book(e.to_string()))?;
+        self.clock = bells::book_clock(self.bells.as_ref(), &self.frames_secs, &self.params);
         let mut drained = Vec::with_capacity(self.released.capacity());
         self.queue.release_due(i64::MAX, &mut drained);
         self.late_bucket
             .iter_mut()
             .for_each(|v| *v = LateBucketRing::EMPTY);
         self.quotes.iter_mut().for_each(|q| *q = Quote::default());
+        self.option_updates.clear();
         self.last_second.iter_mut().for_each(|s| *s = None);
+        self.rule_legs.clear();
         self.net_shares.iter_mut().for_each(|n| *n = 0);
         self.inflight.iter_mut().for_each(|n| *n = 0);
         self.traded_today.iter_mut().for_each(|t| *t = false);
@@ -626,12 +940,22 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         self.missed_volume.iter_mut().for_each(|m| *m = 0);
         self.volume_unknown.iter_mut().for_each(|v| *v = false);
         self.restart_pending.iter_mut().for_each(|v| *v = false);
+        self.owner_close_next.iter_mut().for_each(|s| *s = i64::MIN);
         self.stream_lagging = false;
         self.taints.clear();
+        // The engine's memory is gone (or yesterday's): every light red.
+        self.warm.reset();
         self.watch.reset();
         self.day_drop_base = self.watch.drop_seq();
         self.day = day;
+        self.price_limits.new_day(day);
+        self.special_day = super::special_day_gate::gate_for(day, &self.setup.recipe.name);
+        if let Some(b) = self.books.as_deref_mut() {
+            b.start_day(day);
+        }
         let dropped = self.pending.clear();
+        self.exits.clear();
+        self.restart.clear();
         self.taint_chain_start(now_ist_ns);
         Ok(dropped)
     }
@@ -649,7 +973,16 @@ impl<E: StrategyEngine> LiveFillChain<E> {
     /// # Errors
     /// As [`Self::new`].
     pub fn reload_for_day(self, setup: ChainSetup, now_ist_ns: i64) -> Result<Self, ChainError> {
-        Self::new(self.engine, setup, self.params, now_ist_ns)
+        let watch = self.exits.config();
+        let (require_warm, refuse_dirty) = self.warm.switches();
+        let contract_clock = self.contract_clock;
+        let mut chain = Self::new(self.engine, setup, self.params, now_ist_ns)?
+            .with_warm_gate(require_warm, refuse_dirty);
+        chain.contract_clock = contract_clock;
+        if let Some(config) = watch {
+            chain.enable_exit_watch(config)?;
+        }
+        Ok(chain)
     }
     // O(1) EXEMPT: end
 
@@ -665,6 +998,12 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         let Some(ki) = self.key_index(&key) else {
             return;
         };
+        // A report about no order of this chain (the owner's close, a square-off,
+        // a restored position) answers nothing: an exit still waiting in the
+        // runtime stays unanswered, so the watch keeps its position.
+        if r.signal_id.is_some() || r.expected_shares != 0 {
+            self.exits.order_answered(ki);
+        }
         let ki = ki as usize;
         let inflight = self.inflight[ki].saturating_sub(r.expected_shares);
         self.inflight[ki] = inflight;
@@ -679,6 +1018,26 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             self.traded_today[ki] = true;
         }
         self.counters.position_reports = self.counters.position_reports.saturating_add(1);
+        // What was really booked, to the strategy that asked. O(1).
+        if let Some(b) = self.books.as_deref_mut() {
+            let ki = u32::try_from(ki).unwrap_or(u32::MAX);
+            if let Some(before) = r.runtime_before_shares {
+                b.on_count(ki, before, self.now_ns);
+            }
+            if let Some(n) = b.on_report(r.signal_id, ki, r.runtime_net_shares, self.now_ns) {
+                self.engine.on_order_update(&n);
+            }
+        }
+    }
+
+    /// Order `signal_id` ended without reaching the order runtime's book: its
+    /// strategy is told so. O(1); nothing while the books are off.
+    pub fn order_ended_unbooked(&mut self, signal_id: i64) {
+        if let Some(b) = self.books.as_deref_mut()
+            && let Some(n) = b.on_ended(signal_id, self.now_ns)
+        {
+            self.engine.on_order_update(&n);
+        }
     }
 
     /// An Execute the runtime's channel refused (`paper_queue_full`): its
@@ -692,6 +1051,7 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         let Some(ki) = self.key_index(&key) else {
             return;
         };
+        self.exits.order_answered(ki);
         let ki = ki as usize;
         self.inflight[ki] = self.inflight[ki].saturating_sub(expected_shares);
         self.net_shares[ki] = self.net_shares[ki].saturating_sub(expected_shares);
@@ -732,6 +1092,13 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         self.day
     }
 
+    /// The setup it runs on; its list also holds the contracts a paper trade
+    /// carried over a restart ([`Self::new_holding`]). O(1).
+    #[must_use]
+    pub fn setup(&self) -> &ChainSetup {
+        &self.setup
+    }
+
     /// The engine (tests and the thread's status line).
     #[must_use]
     pub fn engine(&self) -> &E {
@@ -767,6 +1134,8 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         let ki = self.key_index(&key);
         if let Some(ki) = ki {
             self.note_first_seen(ki, receipt);
+            // Every packet counts, a repeat quote too: before the returns below.
+            self.option_updates.note(ki, receipt);
             self.note_cumulative(ki, t);
         }
         if t.older_trade && !t.new_trade {
@@ -810,6 +1179,10 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             // Yesterday's setup: the engine sees nothing (LF-9 finding 12).
             return;
         }
+        if ki.is_some_and(|k| self.held_only(k)) {
+            // Here only because it is held: not in the engine's list.
+            return;
+        }
         self.sink.clear();
         let input = TickInput {
             key,
@@ -817,6 +1190,9 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             receipt_ns: receipt,
             ltp,
             cumulative_volume: u64::from(t.cum_volume),
+            best_bid: QuoteSide::from_feed(t.best_bid, t.best_bid_qty),
+            best_ask: QuoteSide::from_feed(t.best_ask, t.best_ask_qty),
+            open_interest: None,
         };
         self.engine.on_tick(&input, &mut self.sink);
         if !self.sink.intents().is_empty() {
@@ -824,8 +1200,22 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             // a tick-time order is refused with a row.
             for i in 0..self.sink.intents().len() {
                 let intent = self.sink.intents()[i];
+                self.slot = self.sink.owner(i);
                 self.counters.intents = self.counters.intents.saturating_add(1);
-                self.refuse_unplaced(&intent, None, "tick_intent_unsupported");
+                // An order named by rule carries the underlying's id, so it
+                // is never owed against the underlying's own position.
+                let owed = self.sink.rule_of(i).is_none() && self.owe_tick_exit(&intent, secs);
+                // The answer goes to the strategy that asked, not to whoever
+                // holds the contract.
+                self.asked_by_strategy = true;
+                if owed {
+                    // No order stands behind this ask itself (the watch sends
+                    // its own), so its one answer is given now.
+                    self.tell_refused(&intent);
+                } else {
+                    self.refuse_unplaced(&intent, None, "tick_intent_unsupported");
+                }
+                self.asked_by_strategy = false;
             }
             self.sink.clear();
         }
@@ -1082,6 +1472,7 @@ impl<E: StrategyEngine> LiveFillChain<E> {
                 ask: t.best_ask,
                 bid_qty: t.best_bid_qty,
                 ask_qty: t.best_ask_qty,
+                at_ns: t.receipt_ist_ns,
             };
         }
     }
@@ -1094,6 +1485,14 @@ impl<E: StrategyEngine> LiveFillChain<E> {
     fn apply_fresh_taints(&mut self) {
         if let Some((lo, hi, reason)) = self.taints.take_fresh() {
             self.pending.on_taint(lo, hi, reason);
+            // A lost stretch of today's session reaches the engine through
+            // every candle over it (`warm_gate`).
+            let midnight = self.day.saturating_mul(SECS_PER_DAY);
+            if hi >= midnight.saturating_add(SESSION_OPEN_SOD)
+                && lo < midnight.saturating_add(SESSION_CLOSE_SOD)
+            {
+                self.warm.mark_all_dirty();
+            }
         }
     }
 
@@ -1107,8 +1506,15 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             if !self.book.last_tick_late(fi) {
                 continue;
             }
-            let open = bucket_open(secs, self.frames_secs[fi]);
+            let open = self.note_late_candle(ki, secs, fi);
             self.late_bucket[ki as usize * nf + fi].record(open);
+            // The strategy got, or will get, this candle without this price.
+            // A candle it is never given (not wholly in session) marks nothing.
+            if self.engine_tf.get(fi).copied().flatten().is_some()
+                && bar_in_session(open, open.saturating_add(i64::from(self.frames_secs[fi])))
+            {
+                self.warm.mark_dirty(ki as usize);
+            }
             self.pending
                 .on_late_tick(ki, u8::try_from(fi).unwrap_or(u8::MAX), secs, price_paise);
         }
@@ -1175,6 +1581,7 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         }
         self.pass_floor = self.outbox.len();
         self.now_ns = wall_ist_ns;
+        self.owner_close = self.owner.close_pending().is_some();
         if self.watch.on_pass(wall_ist_ns, mono_ns, &mut self.taints) {
             self.counters.clock_steps = self.counters.clock_steps.saturating_add(1);
         }
@@ -1190,6 +1597,7 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         } else {
             wall_ist_ns
         };
+        self.stream_ns = stream_ns;
         let c = self.clock.reading(stream_ns);
         self.closed.clear();
         self.book.on_clock(c, &mut self.closed);
@@ -1200,8 +1608,13 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         self.queue.release_due(stream_ns, &mut self.released);
         for i in 0..self.released.len() {
             let bar = self.released[i];
+            // Every candle time before this bar's is finished for everyone.
+            self.ring_candle_ends(bar.bucket_end_secs.saturating_sub(1), stream_ns);
             self.on_released(&bar);
         }
+        self.ring_candle_ends(i64::MAX, stream_ns);
+        // On the wall clock, so a late or silent feed cannot delay an exit.
+        self.ring_clock(wall_ist_ns);
         self.released.clear();
         self.pending
             .collect_ready(stream_ns, &self.clock, &mut self.ready);
@@ -1210,6 +1623,11 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             if let Some(done) = self.pending.finish(slot) {
                 self.on_finished(done);
             }
+        }
+        self.run_exit_watch(stream_ns);
+        self.settle_owed_exits_at_close();
+        if let Some(b) = self.books.as_deref_mut() {
+            b.end_of_pass(wall_ist_ns);
         }
         Ok(())
     }
@@ -1220,6 +1638,10 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         let fi = bar.frame_index as usize;
         if fi == 0 {
             self.on_second_bar(bar);
+            self.send_owed_exits(bar);
+            if self.owner_close {
+                self.close_for_owner(bar);
+            }
         }
         let Some(tf) = self.engine_tf.get(fi).copied().flatten() else {
             return;
@@ -1233,16 +1655,146 @@ impl<E: StrategyEngine> LiveFillChain<E> {
                 self.counters.bars_unfed_stale_setup.saturating_add(1);
             return;
         }
+        // Before the candle-end count: a contract that is only held is not in
+        // the engine's list, so its candle is not one of the list's.
+        if self.engine_keys < self.setup.universe.len()
+            && self.key_index(&bar.key).is_none_or(|k| self.held_only(k))
+        {
+            return;
+        }
+        if let Some(b) = self.bells.as_mut()
+            && !b.hand_over(tf, bar)
+        {
+            return;
+        }
         let mut input = bar.to_bar_input();
         input.timeframe = tf;
         self.sink.clear();
         self.engine.on_bar(&input, &mut self.sink);
+        crate::trade_diary::note_bar(&self.engine, &input, bar.bucket_end_secs, &self.sink);
+        self.note_engine_state(bar, tf);
         for i in 0..self.sink.intents().len() {
             let intent = self.sink.intents()[i];
+            self.slot = self.sink.owner(i);
             self.counters.intents = self.counters.intents.saturating_add(1);
-            self.decide(&intent, bar);
+            self.asked_by_strategy = true;
+            match self.sink.rule_of(i) {
+                Some(rule) => self.decide_by_rule(&intent, rule, bar),
+                None => self.decide_strategy_order(&intent, bar),
+            }
+            self.asked_by_strategy = false;
         }
         self.sink.clear();
+    }
+
+    /// One order the strategy asked for on `bar`, by the contract's own id:
+    /// [`Self::decide`] through the exit watch, then a refused exit is owed to
+    /// the first follower that is on: the watch, the restart, the halt. With
+    /// all of them off it is `decide`. An exit of another strategy's trade is
+    /// owed to nobody: sent again it would be the holder's own. O(64).
+    fn decide_strategy_order(&mut self, intent: &OrderIntent, bar: &ClosedBar) {
+        let refused = self.counters.refused;
+        let held_before = self.counters.held;
+        self.decide_strategy_intent(intent, bar);
+        if self.closes_anothers(intent) {
+            return;
+        }
+        self.restart_after_decide(intent, held_before);
+        self.owe_refused_exit(intent, bar, refused);
+    }
+
+    /// Whether `intent` is an exit of a trade that belongs to another strategy
+    /// than the one asking (`slot`). Always `false` with the books off. O(1).
+    fn closes_anothers(&self, intent: &OrderIntent) -> bool {
+        intent.kind == IntentKind::Exit
+            && self.books.as_deref().is_some_and(|b| {
+                self.key_index(&intent.key)
+                    .is_some_and(|ki| b.judge_exit(self.slot, ki).is_err())
+            })
+    }
+
+    /// Whether the exit watch or the restart follower already asks again for
+    /// an exit of `ki` down to `keep` shares or fewer. O(1).
+    fn followed_down_to(&self, ki: u32, keep: i64) -> bool {
+        self.exits.owed_keep(ki).is_some_and(|k| k <= keep)
+            || self.restart.owed_keep(ki).is_some_and(|k| k <= keep)
+    }
+
+    /// An exit the chain itself asks for (square-off, owner's close, a stop, a
+    /// halt or restart follow-up) belongs to the strategy that holds the
+    /// contract, not to whichever one asked last, so the one-owner rule never
+    /// refuses it. O([`MAX_STRATEGIES`]), per such order; nothing while the
+    /// books are off.
+    fn adopt_holder(&mut self, intent: &OrderIntent) {
+        if self.asked_by_strategy || intent.kind != IntentKind::Exit {
+            return;
+        }
+        let (Some(b), Some(ki)) = (self.books.as_deref(), self.key_index(&intent.key)) else {
+            return;
+        };
+        let holder = (0..MAX_STRATEGIES)
+            .filter_map(|s| u8::try_from(s).ok())
+            .find(|s| b.recipe_of(*s).is_some() && b.judge_exit(*s, ki).is_ok());
+        if let Some(s) = holder {
+            self.slot = s;
+        }
+    }
+
+    /// The owner-button slot of the strategy that asked: its own one when
+    /// several share the chain. O(32) name compares then, else one read; per
+    /// entry order.
+    fn button_slot(&self) -> Option<usize> {
+        match self.books.as_deref() {
+            None => self.owner_slot,
+            Some(b) => b
+                .recipe_of(self.slot)
+                .and_then(|(name, _)| self.owner.strategy_slot(name)),
+        }
+    }
+
+    /// Today's special-session gate of the strategy that asked: its own rule
+    /// when several share the chain. Per entry order.
+    fn special_day_of_slot(&self) -> EntryGate {
+        self.books
+            .as_deref()
+            .and_then(|b| b.recipe_of(self.slot))
+            .map_or(self.special_day, |(name, _)| {
+                super::special_day_gate::gate_for(self.day, name)
+            })
+    }
+
+    /// The reason text of an order's first rows: the owner's close, or what
+    /// the exit watch notes (which a restart reads first), then what rang.
+    /// `None` when none of them has anything to say. Allocates, per order.
+    fn row_reason(&self, intent: &OrderIntent) -> Option<String> {
+        if self.owner_closing {
+            return Some(REASON_OWNER_CLOSE.to_owned());
+        }
+        match (self.exits.row_note(intent), self.trigger_note.as_deref()) {
+            (Some(n), Some(t)) => Some(format!("{n};{t}")),
+            (n, t) => n.or_else(|| t.map(str::to_owned)),
+        }
+    }
+
+    /// After the engine took a candle: its ready answer for that instrument
+    /// and timeframe, and whether the candle was partial (its first packet of
+    /// the day came after it opened). Nothing while the light is off, else
+    /// one hash probe, O(1).
+    fn note_engine_state(&mut self, bar: &ClosedBar, tf: u8) {
+        if !self.warm.active() {
+            return;
+        }
+        let Some(ki) = self.key_index(&bar.key) else {
+            return;
+        };
+        let ki = ki as usize;
+        if bar.bucket_open_secs < self.first_seen_secs[ki] {
+            self.warm.mark_dirty(ki);
+        }
+        if self.warm.requires_warm() {
+            let ready = self.engine.ready(bar.key, tf) == Readiness::Ready;
+            self.warm.note_ready(ki, usize::from(tf), ready);
+        }
     }
 
     /// A final 1 s bar: the instrument's newest second, the held orders'
@@ -1268,14 +1820,68 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             low_paise: low,
             volume: bar.volume,
         };
-        self.last_second[ki as usize] = Some(LastSecond { bar: sb });
+        self.last_second[ki as usize] = Some(LastSecond {
+            bar: sb,
+            receipt_ns: bar.last_tick_receipt_ns,
+            close: bar.close,
+        });
         self.pending.on_second(ki, sb);
+        self.watch_second(ki, &sb, bar);
+        self.price_limits.on_second(ki, &sb);
         if self.traded_today[ki as usize]
             && let Some(segment) = ExchangeSegment::from_byte(bar.key.exchange_segment)
         {
             self.counters.marks = self.counters.marks.saturating_add(1);
             self.push_mark(ki, bar.key.security_id, segment, bar.close);
+            if let Some(b) = self.books.as_deref_mut()
+                && let Ok(close) = rupees_to_paise(bar.close)
+            {
+                b.on_mark(ki, close);
+            }
         }
+        self.restart_on_second(ki, &sb, bar);
+    }
+
+    /// The owner's close-everything button: an exit for all this chain holds
+    /// in the bar's instrument, decided on its newest released second and
+    /// filled by the same worst-case model as any other exit. Asked again
+    /// every [`OWNER_CLOSE_RETRY_SECS`] until nothing is held, so a partial
+    /// or refused exit is followed by another. An instrument with no live
+    /// price gets no bar, so nothing is sent for it and it stays open.
+    /// O(1) per released 1 s bar, only while a close is pending.
+    fn close_for_owner(&mut self, bar: &ClosedBar) {
+        if self.awaiting_day_setup() || !bar_in_session(bar.bucket_open_secs, bar.bucket_end_secs) {
+            return;
+        }
+        let Some(ki) = self.key_index(&bar.key) else {
+            return;
+        };
+        let k = ki as usize;
+        let net = self.net_shares[k];
+        if net == 0 || bar.bucket_open_secs < self.owner_close_next[k] || self.pending.has_held(ki)
+        {
+            return;
+        }
+        let Some(lot) = self.setup.contracts.get(&bar.key).map(|c| c.lot_size) else {
+            return;
+        };
+        self.owner_close_next[k] = bar.bucket_end_secs.saturating_add(OWNER_CLOSE_RETRY_SECS);
+        let lots = net.unsigned_abs().div_ceil(u64::from(lot.max(1)));
+        let intent = OrderIntent {
+            key: bar.key,
+            timeframe: 0,
+            kind: IntentKind::Exit,
+            side: if net > 0 { Side::Sell } else { Side::Buy },
+            qty_lots: u32::try_from(lots).unwrap_or(u32::MAX),
+            entry_price: 0.0,
+            stop_loss: 0.0,
+            target: 0.0,
+            intent_id: 0,
+            at_ist_secs: bar.bucket_end_secs,
+        };
+        self.owner_closing = true;
+        self.decide(&intent, bar);
+        self.owner_closing = false;
     }
 
     /// Queues a mark (LF-6b review round 3, finding 1). An instrument's
@@ -1365,6 +1971,12 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             }
         };
         let qty_of = |v: u32| if v > 0 { Some(i64::from(v)) } else { None };
+        // The asking strategy's own recipe when several share the chain.
+        let (recipe, version) = self
+            .books
+            .as_deref()
+            .and_then(|b| b.recipe_of(self.slot))
+            .unwrap_or((self.setup.recipe.name.as_str(), self.setup.recipe.version));
         Some(LiveOrderEvent {
             ts_ist_nanos: self.now_ns,
             event: LiveOrderEventKind::Decision,
@@ -1372,8 +1984,8 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             seq: 0,
             feed: LIVE_ORDER_EVENTS_FEED_DHAN,
             mode: LiveOrderMode::Paper,
-            recipe: self.setup.recipe.name.clone(),
-            recipe_version: i32::try_from(self.setup.recipe.version).unwrap_or(i32::MAX),
+            recipe: recipe.to_owned(),
+            recipe_version: i32::try_from(version).unwrap_or(i32::MAX),
             security_id: i64::try_from(intent.key.security_id).unwrap_or(i64::MAX),
             segment,
             symbol,
@@ -1417,7 +2029,7 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             remainder_qty: None,
             model_price_paise: None,
             worse_than_model: None,
-            reason: None,
+            reason: self.row_reason(intent),
             charges_paise: None,
             tick_paise: None,
             lot_size: None,
@@ -1426,12 +2038,31 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         })
     }
 
+    /// Tells the strategy its intent was refused before any order existed.
+    /// Nothing for an exit the chain asks for itself (square-off, owner's
+    /// close, a stop, a halt or restart follow-up): the strategy never asked,
+    /// or its ask was answered already. O(1); nothing while the books are off.
+    fn tell_refused(&mut self, intent: &OrderIntent) {
+        if !self.asked_by_strategy {
+            return;
+        }
+        let ki = self.key_index(&intent.key);
+        if let Some(b) = self.books.as_deref_mut() {
+            let n = b.on_refused(self.slot, intent, ki, self.now_ns);
+            self.engine.on_order_update(&n);
+        }
+    }
+
     /// Decision row, then a Reject row with `reason`. No paper order exists.
     fn refuse_unplaced(&mut self, intent: &OrderIntent, bar: Option<&ClosedBar>, reason: &str) {
+        self.adopt_holder(intent);
+        self.exits.refusal = Some(refusal_for_watch(reason));
         self.counters.refused = self.counters.refused.saturating_add(1);
+        self.tell_refused(intent);
         let Some(base) = self.base_event(intent, bar, 0) else {
             return;
         };
+        crate::trade_diary::note_decision(&base, intent);
         let mut reject = base.clone();
         reject.event = LiveOrderEventKind::Reject;
         reject.seq = 1;
@@ -1443,6 +2074,7 @@ impl<E: StrategyEngine> LiveFillChain<E> {
     /// One intent on one released candle: refused with a reason, or held
     /// while its fill is worked out.
     fn decide(&mut self, intent: &OrderIntent, bar: &ClosedBar) {
+        self.adopt_holder(intent);
         if intent.key != bar.key {
             self.refuse_unplaced(intent, Some(bar), "intent_for_other_instrument");
             return;
@@ -1457,19 +2089,136 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             self.refuse_unplaced(intent, Some(bar), REASON_FEED_TIME_ALARM);
             return;
         }
+        // F&O ban list: no NEW position in a stock on the day's list, or in
+        // any stock while the list is not known. Judged on the candle's end,
+        // so every leg decided on it reads the same list. An exit never asks.
+        if intent.kind != IntentKind::Exit
+            && let Some(segment) = ExchangeSegment::from_byte(intent.key.exchange_segment)
+            && let Some(refusal) =
+                self.ban
+                    .refuses(bar.bucket_end_secs, intent.key.security_id, segment)
+        {
+            crate::fno_ban::count_refusal(refusal, "chain");
+            self.refuse_unplaced(intent, Some(bar), refusal.as_str());
+            return;
+        }
+        // The recipe's last own order time: nothing new is opened from it on.
+        // An exit always passes. One compare.
+        if intent.kind != IntentKind::Exit
+            && self
+                .bells
+                .as_ref()
+                .is_some_and(|b| b.past_last_own_order(bar.bucket_end_secs))
+        {
+            self.refuse_unplaced(intent, Some(bar), bells::REASON_AFTER_LAST_OWN_ORDER);
+            return;
+        }
+        // Is this instrument arriving now, and was its last session good? A
+        // NEW entry only; an exit never asks. One load while the gate is off.
+        if intent.kind != IntentKind::Exit
+            && let Some(block) = self.quality.entry_block(
+                (intent.key.security_id, intent.key.exchange_segment),
+                self.day,
+            )
+        {
+            self.refuse_unplaced(intent, Some(bar), block.as_str());
+            return;
+        }
+        // Market-wide halt (`[market_halt]`, off by default): entries only.
+        if intent.kind != IntentKind::Exit
+            && let Some(why) = self.halt_refuses_entry(bar.bucket_open_secs, bar.bucket_end_secs)
+        {
+            self.refuse_unplaced(intent, Some(bar), why);
+            return;
+        }
+        // No NEW position in a name that is not what it was at the last
+        // session, or that nobody could compare. An exit never asks.
+        if intent.kind != IntentKind::Exit
+            && let Some(segment) = ExchangeSegment::from_byte(intent.key.exchange_segment)
+            && let Some(refusal) =
+                self.overnight
+                    .refuses(bar.bucket_end_secs, intent.key.security_id, segment)
+        {
+            crate::overnight_changes::count_refusal(refusal);
+            self.refuse_unplaced(intent, Some(bar), refusal.as_str());
+            return;
+        }
+        // After a restart (`restart_safe`): no new entry before the paper book
+        // is checked against today's rows. An exit is never asked.
+        if intent.kind != IntentKind::Exit
+            && let Some(why) = self.restart_entry_refusal(&bar.key)
+        {
+            self.refuse_unplaced(intent, Some(bar), why);
+            return;
+        }
+        // An exit of a trade held across a restart may use a candle that
+        // start cut short; every other untrusted stretch still refuses it.
+        let closes_restored = self.closes_restored(intent);
+        // The owner's stop and pause buttons: the same place, the same rule
+        // (an exit never reads them). The signal's time is its candle's end,
+        // so one decided before a resume never fires after it. Two loads.
+        if intent.kind != IntentKind::Exit
+            && let Some(b) = self.owner.entry_block(
+                self.button_slot(),
+                bar.bucket_end_secs.saturating_mul(NANOS_PER_SEC),
+            )
+        {
+            self.refuse_unplaced(intent, Some(bar), chain_reason(b));
+            return;
+        }
         // The candle AND its whole fill window `[end, end + max_fill_seconds]`
         // (LF-6b review round 2, finding 3): a stretch tainted and handed out
         // to the held orders BEFORE this order existed (a feed gap starting
         // exactly at the candle's end, a lost 1 s bar of the first fill
         // second) is never re-offered to it, so it is checked here, the same
         // span `PendingBook::on_taint` checks later. O(256), once per order.
-        let horizon_end = bar
-            .bucket_end_secs
-            .saturating_add(i64::from(self.params.max_fill_seconds.max(1)));
-        if let Some(t) = self
-            .taints
-            .taint_of(bar.bucket_open_secs, horizon_end.saturating_add(1))
+        let window_secs = self.fill_window_secs(intent.kind == IntentKind::Exit);
+        let horizon_end = bar.bucket_end_secs.saturating_add(i64::from(window_secs));
+        // The contract-close gate: an entry whose fill window runs past its
+        // own contract's last second cannot fill in full, and one whose
+        // closing time is unknown is refused, never guessed. An exit never
+        // reads the book. One load and one probe per entry order, only when
+        // the gate is on.
+        if intent.kind != IntentKind::Exit
+            && let Some(book) = self.contract_clock
+            && let Some(segment) = ExchangeSegment::from_byte(bar.key.exchange_segment)
+            && let Some(why) = book.entry_refusal(
+                (bar.key.security_id, segment),
+                self.day,
+                bar.bucket_end_secs,
+                horizon_end,
+            )
         {
+            self.counters.entries_blocked_contract_close = self
+                .counters
+                .entries_blocked_contract_close
+                .saturating_add(1);
+            self.refuse_unplaced(intent, Some(bar), &why.reason());
+            return;
+        }
+        // Muhurat, drill and mock days (`[special_sessions]`): an entry the
+        // day or the strategy's rule does not allow. An exit always passes.
+        if intent.kind != IntentKind::Exit
+            && let Some(reason) = self
+                .special_day_of_slot()
+                .refusal(bar.bucket_open_secs, horizon_end)
+        {
+            self.refuse_unplaced(intent, Some(bar), reason);
+            return;
+        }
+        // A mid-session start makes CANDLES partial. Two exits pass over that
+        // one reason: one of a trade held across the start, and one that
+        // stands on no candle (no ticks in its bar: the clock's, the
+        // square-off's, the exit watch's), so a restart just before the
+        // square-off does not hold it. A drop, gap or step over the same
+        // seconds still refuses both.
+        let start_is_no_doubt =
+            closes_restored || (intent.kind == IntentKind::Exit && bar.tick_count == 0);
+        if let Some(t) = self.taints.taint_of_except(
+            bar.bucket_open_secs,
+            horizon_end.saturating_add(1),
+            start_is_no_doubt.then_some(TaintReason::ChainStart),
+        ) {
             self.refuse_unplaced(intent, Some(bar), t.as_str());
             return;
         }
@@ -1477,10 +2226,23 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             self.refuse_unplaced(intent, Some(bar), "instrument_not_in_universe");
             return;
         };
+        // The strategy's own stop, and whose contract this is. An exit is
+        // refused only when another strategy owns the position. O(1).
+        let refusal = self.books.as_deref().and_then(|b| {
+            if intent.kind == IntentKind::Exit {
+                b.judge_exit(self.slot, ki).err()
+            } else {
+                b.judge_entry(self.slot, ki).err()
+            }
+        });
+        if let Some(why) = refusal {
+            self.refuse_unplaced(intent, Some(bar), why);
+            return;
+        }
         // The instrument's first packet came after this bar opened (a late
         // subscribe, a widen or a resubscribe after the open): the bar holds
         // only the trades from then on (round 2, finding 2). One array read.
-        if bar.bucket_open_secs < self.first_seen_secs[ki as usize] {
+        if !closes_restored && bar.bucket_open_secs < self.first_seen_secs[ki as usize] {
             self.refuse_unplaced(intent, Some(bar), REASON_FIRST_BAR_PARTIAL);
             return;
         }
@@ -1497,6 +2259,22 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             self.refuse_unplaced(intent, Some(bar), REASON_DAY_VOLUME_UNKNOWN);
             return;
         }
+        // An option whose price is not updating (owner, 2026-12-24): entries
+        // only, an exit never asks. One array read.
+        if let Some(reason) = self.option_entry_refusal(intent, ki) {
+            self.refuse_unplaced(intent, Some(bar), &reason);
+            return;
+        }
+        // The strategy's memory (`warm_gate`): not ready, or a damaged candle
+        // reached it today. Entries only; an exit never asks. O(1).
+        if intent.kind != IntentKind::Exit
+            && let Some(reason) = self
+                .warm
+                .entry_refusal(self.signal_ki.unwrap_or(ki) as usize)
+        {
+            self.refuse_unplaced(intent, Some(bar), reason);
+            return;
+        }
         let nf = self.frames_secs.len();
         let fi = bar.frame_index as usize;
         if self.late_bucket[ki as usize * nf + fi].contains(bar.bucket_open_secs) {
@@ -1505,7 +2283,7 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             return;
         }
         let Some(spec) = self.setup.contracts.get(&bar.key) else {
-            self.refuse_unplaced(intent, Some(bar), "no_contract_spec");
+            self.refuse_unplaced(intent, Some(bar), REASON_NO_CONTRACT_SPEC);
             return;
         };
         let (tick_paise, lot_size) = (spec.tick_paise, spec.lot_size);
@@ -1551,24 +2329,41 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             qty = qty.min(can);
         }
         let Ok(ltp_paise) = rupees_to_paise(bar.close) else {
-            self.refuse_unplaced(intent, Some(bar), "bad_last_price");
+            self.refuse_unplaced(intent, Some(bar), REASON_BAD_LAST_PRICE);
             return;
         };
-        let limit = match marketable_limit(
-            intent.side,
-            ltp_paise,
-            self.params.band_bps,
+        // Exit watch only: an entry it could not get out of again as asked is
+        // refused; an exit is never looked at here.
+        let levels = if exit {
+            EntryLevels::default()
+        } else {
+            self.exits.set_asker(self.slot);
+            match self.exits.judge_entry(ki, intent, ltp_paise, bar) {
+                Ok(l) => l,
+                Err(why) => {
+                    self.refuse_unplaced(intent, Some(bar), why);
+                    return;
+                }
+            }
+        };
+        let priced = match self.price_limits.price(&LimitAsk {
+            key: bar.key,
+            key_index: ki,
+            side: intent.side,
+            exit,
+            last_paise: ltp_paise,
+            band_bps: self.params.band_bps,
             tick_paise,
             qty,
-            None,
-            None,
-        ) {
-            Ok(l) => l,
-            Err(_) => {
-                self.refuse_unplaced(intent, Some(bar), "limit_price_refused");
+            at_sec: bar.bucket_end_secs,
+        }) {
+            Ok(p) => p,
+            Err(reason) => {
+                self.refuse_unplaced(intent, Some(bar), reason);
                 return;
             }
         };
+        let (limit, tick_paise) = (priced.limit, priced.tick_paise);
         let decision_sec = bar.bucket_end_secs.saturating_sub(1);
         let decision_bar = match self.last_second[ki as usize] {
             Some(ls) if ls.bar.sec == decision_sec => ls.bar,
@@ -1600,6 +2395,7 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         else {
             return;
         };
+        crate::trade_diary::note_decision(&base, intent);
         base.second_volume = i64::try_from(decision_bar.volume).ok();
         base.limit_paise = Some(limit.price_paise);
         base.limit_bound = Some(match limit.bound {
@@ -1610,7 +2406,15 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         let mut built = base.clone();
         built.event = LiveOrderEventKind::Built;
         built.seq = 1;
+        // The stop, square-off or send-again row of a watched exit.
+        let marker = self.exits.marker_row(&built);
+        // What the price rules saw, beside whatever the row already says.
+        built.reason = match (built.reason.take(), priced.note) {
+            (Some(r), Some(n)) => Some(format!("{r};{n}")),
+            (r, n) => r.or(n),
+        };
         let template = base.clone();
+        let signal_id = template.signal_id;
         // The pricing inputs go on the Decision row only (plan item LF-7): the
         // daily report re-prices the order from the stored seconds with them.
         // The Built row and every later row of the order keep them NULL (the
@@ -1619,7 +2423,15 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         decision.tick_paise = Some(tick_paise);
         decision.lot_size = Some(i64::from(lot_size));
         decision.participation_bps = i32::try_from(self.params.participation_bps).ok();
-        decision.max_fill_seconds = i32::try_from(self.params.max_fill_seconds.max(1)).ok();
+        decision.max_fill_seconds = i32::try_from(window_secs).ok();
+        if let Some(note) = self.restart.note(intent) {
+            // First: a later start reads the stop and target back from here.
+            decision.reason = Some(match decision.reason.take() {
+                Some(r) if r.starts_with(&note) => r,
+                Some(r) => format!("{note};{r}"),
+                None => note,
+            });
+        }
         let order = HeldOrder {
             key_index: ki,
             key: bar.key,
@@ -1639,31 +2451,94 @@ impl<E: StrategyEngine> LiveFillChain<E> {
                 lot_size,
                 limit_paise: limit.price_paise,
                 exit,
+                levels,
+                watched: self.exits.tag.is_some(),
+                intent: *intent,
             },
         };
-        match self.pending.insert(order) {
+        match self.pending.insert_for(order, window_secs) {
             Ok(()) => {
                 self.counters.held = self.counters.held.saturating_add(1);
+                if let Some(b) = self.books.as_deref_mut() {
+                    b.on_held(
+                        signal_id,
+                        OpenOrder {
+                            owner: self.slot,
+                            ki,
+                            key: bar.key,
+                            intent_id: intent.intent_id,
+                            exit,
+                            side: intent.side,
+                            asked_lots: u32::try_from(qty / u64::from(lot_size.max(1)))
+                                .unwrap_or(u32::MAX),
+                            lot_size,
+                        },
+                    );
+                }
                 self.push_out(ChainOutput::Event(Box::new(decision)));
                 self.push_out(ChainOutput::Event(Box::new(built)));
+                if let Some(m) = marker {
+                    self.push_out(ChainOutput::Event(m));
+                }
+                if !exit {
+                    self.exits.entry_held(ki, intent.intent_id, bar);
+                }
             }
             Err(held) => {
+                self.exits.refusal = Some(REASON_HELD_ORDERS_FULL);
                 self.counters.refused = self.counters.refused.saturating_add(1);
+                self.tell_refused(intent);
                 let mut reject = held.meta.base;
                 reject.event = LiveOrderEventKind::Reject;
                 reject.seq = 1;
-                reject.reason = Some("held_orders_full".to_owned());
+                reject.reason = Some(REASON_HELD_ORDERS_FULL.to_owned());
                 self.push_out(ChainOutput::Event(Box::new(decision)));
                 self.push_out(ChainOutput::Event(Box::new(reject)));
             }
         }
     }
 
+    /// An entry whose fill was worked out but which may no longer be opened
+    /// (`why`): one Reject row, the same shape as `Tainted` plus the model
+    /// price, so the daily re-pricing does not read it as diverged; its
+    /// strategy is told. `priced` is the order's shares, its model price and
+    /// the late prints it saw.
+    fn refuse_held_entry(
+        &mut self,
+        base: LiveOrderEvent,
+        priced: (u64, Option<i64>, u32),
+        why: &str,
+    ) {
+        let (qty, model_price_paise, late_fill_ticks) = priced;
+        self.counters.refused = self.counters.refused.saturating_add(1);
+        self.order_ended_unbooked(base.signal_id);
+        let mut reject = base;
+        reject.ts_ist_nanos = self.now_ns;
+        reject.event = LiveOrderEventKind::Reject;
+        reject.seq = 2;
+        reject.remainder_qty = i64::try_from(qty).ok();
+        reject.model_price_paise = model_price_paise;
+        // A late print the entry saw is kept on the row (review 2026-11-22):
+        // the daily re-pricing then reads its share as unknown, as it would
+        // for a filled entry, and never compares a later exit against a wrong
+        // remainder.
+        reject.reason = Some(match late_fill_ticks {
+            0 => why.to_owned(),
+            l => format!("{why};{LATE_FILL_TICKS_KEY}={l}"),
+        });
+        let _queued = self.push_finished(ChainOutput::Event(Box::new(reject)));
+    }
+
     /// A held order whose fill is worked out (or whose candle took a late
     /// price): the paper order goes to the runtime, or a Reject row.
     fn on_finished(&mut self, done: Finished<OrderMeta>) {
+        self.watch_order_done(&done);
+        self.restart_after_finished(&done);
+        // Last: only what neither of them asks for again.
+        self.owe_unfilled_exit(&done);
         match done {
             Finished::LatePrice { order } => {
+                self.order_ended_unbooked(order.meta.base.signal_id);
                 self.counters.late_price_skipped =
                     self.counters.late_price_skipped.saturating_add(1);
                 let mut reject = order.meta.base;
@@ -1674,6 +2549,7 @@ impl<E: StrategyEngine> LiveFillChain<E> {
                 let _queued = self.push_finished(ChainOutput::Event(Box::new(reject)));
             }
             Finished::LateFillPrice { order } => {
+                self.order_ended_unbooked(order.meta.base.signal_id);
                 self.counters.refused = self.counters.refused.saturating_add(1);
                 let mut reject = order.meta.base;
                 reject.ts_ist_nanos = self.now_ns;
@@ -1684,6 +2560,7 @@ impl<E: StrategyEngine> LiveFillChain<E> {
                 let _queued = self.push_finished(ChainOutput::Event(Box::new(reject)));
             }
             Finished::Tainted { order, reason } => {
+                self.order_ended_unbooked(order.meta.base.signal_id);
                 self.counters.refused = self.counters.refused.saturating_add(1);
                 let mut reject = order.meta.base;
                 reject.ts_ist_nanos = self.now_ns;
@@ -1694,6 +2571,7 @@ impl<E: StrategyEngine> LiveFillChain<E> {
                 let _queued = self.push_finished(ChainOutput::Event(Box::new(reject)));
             }
             Finished::Refused { order, refusal } => {
+                self.order_ended_unbooked(order.meta.base.signal_id);
                 self.counters.refused = self.counters.refused.saturating_add(1);
                 let mut reject = order.meta.base;
                 reject.ts_ist_nanos = self.now_ns;
@@ -1715,27 +2593,80 @@ impl<E: StrategyEngine> LiveFillChain<E> {
                 // shape as `Tainted`, plus the model price so the daily
                 // re-pricing does not read it as diverged. Exits pass.
                 if !order.meta.exit && self.safety.blocked_on(self.day).is_some() {
-                    self.counters.refused = self.counters.refused.saturating_add(1);
                     self.counters.entries_blocked_feed_time =
                         self.counters.entries_blocked_feed_time.saturating_add(1);
-                    let mut reject = order.meta.base;
-                    reject.ts_ist_nanos = self.now_ns;
-                    reject.event = LiveOrderEventKind::Reject;
-                    reject.seq = 2;
-                    reject.remainder_qty = i64::try_from(order.qty).ok();
-                    reject.model_price_paise = summary.vwap_paise;
-                    // A late print the entry saw is kept on the row (review
-                    // 2026-11-22): the daily re-pricing then reads its share
-                    // as unknown, as it would for a filled entry, and never
-                    // compares a later exit against a wrong remainder.
-                    reject.reason = Some(match late_fill_ticks {
-                        0 => REASON_FEED_TIME_ALARM.to_owned(),
-                        l => format!("{REASON_FEED_TIME_ALARM};{LATE_FILL_TICKS_KEY}={l}"),
-                    });
-                    let _queued = self.push_finished(ChainOutput::Event(Box::new(reject)));
+                    self.refuse_held_entry(
+                        order.meta.base,
+                        (order.qty, summary.vwap_paise, late_fill_ticks),
+                        REASON_FEED_TIME_ALARM,
+                    );
+                    return;
+                }
+                let signal_id = order.meta.base.signal_id;
+                // The strategy's own stop fired while its entry was held: the
+                // same refusal. `None` for an exit, always.
+                if let Some(why) = self
+                    .books
+                    .as_deref()
+                    .and_then(|b| b.held_entry_stop(signal_id))
+                {
+                    self.refuse_held_entry(
+                        order.meta.base,
+                        (order.qty, summary.vwap_paise, late_fill_ticks),
+                        why,
+                    );
+                    return;
+                }
+                // An entry still held when the recipe's square-off time came
+                // must not open what was just closed.
+                if !order.meta.exit
+                    && self
+                        .bells
+                        .as_ref()
+                        .is_some_and(|b| b.square_off_reached(self.now_ns))
+                {
+                    self.refuse_held_at_square_off(
+                        order.meta.base,
+                        order.qty,
+                        summary.vwap_paise,
+                        late_fill_ticks,
+                    );
+                    return;
+                }
+                // The same for a market-wide halt: entries only.
+                if !order.meta.exit
+                    && let Some(why) =
+                        self.halt_refuses_entry(order.candle_open_secs, order.candle_end_secs)
+                {
+                    self.refuse_held_entry_in_halt(
+                        order.meta.base,
+                        order.qty,
+                        summary.vwap_paise,
+                        late_fill_ticks,
+                        why,
+                    );
+                    return;
+                }
+                // The owner's stop or pause pressed while this entry was
+                // held: refused here the same way.
+                if !order.meta.exit
+                    && let Some(b) = self.owner.entry_block(
+                        // Its own strategy's button, whoever asked last.
+                        self.owner.strategy_slot(&order.meta.base.recipe),
+                        order.meta.base.ts_ist_nanos,
+                    )
+                {
+                    // Its strategy is told too, or its book keeps the order
+                    // open and the contract busy for the rest of the day.
+                    self.refuse_held_entry(
+                        order.meta.base,
+                        (order.qty, summary.vwap_paise, late_fill_ticks),
+                        chain_reason(b),
+                    );
                     return;
                 }
                 let Some(segment) = ExchangeSegment::from_byte(order.key.exchange_segment) else {
+                    self.order_ended_unbooked(signal_id);
                     return;
                 };
                 // No room for the Execute (only when the outbox was not drained
@@ -1745,6 +2676,7 @@ impl<E: StrategyEngine> LiveFillChain<E> {
                 if self.outbox.len() >= self.outbox_cap {
                     self.counters.outbox_overflow = self.counters.outbox_overflow.saturating_add(1);
                     self.counters.executions_lost = self.counters.executions_lost.saturating_add(1);
+                    self.order_ended_unbooked(signal_id);
                     return;
                 }
                 let lot = u64::from(order.meta.lot_size.max(1));
@@ -1770,15 +2702,31 @@ impl<E: StrategyEngine> LiveFillChain<E> {
                 if let Some(n) = self.net_shares.get_mut(ki) {
                     *n = n.saturating_add(signed);
                 }
+                if let Some(b) = self.books.as_deref_mut() {
+                    b.on_sent(signal_id, signed, avg_paise);
+                }
                 // Until the runtime reports what it booked (LF-9 finding 2).
                 if let Some(n) = self.inflight.get_mut(ki) {
                     *n = n.saturating_add(signed);
+                }
+                if !order.meta.exit
+                    && let Some(price) = avg_paise
+                {
+                    let first_sec = order.decision_bar.sec.saturating_add(1);
+                    self.watch_entry_filled(
+                        order.key_index,
+                        signed,
+                        price,
+                        first_sec,
+                        order.meta.levels,
+                    );
                 }
                 if filled_i != 0
                     && let Some(t) = self.traded_today.get_mut(ki)
                 {
                     *t = true;
                 }
+                self.exits.order_sent(order.key_index);
                 self.counters.sent = self.counters.sent.saturating_add(1);
                 let limit_price = paise_to_rupees(order.meta.limit_paise);
                 let _queued = self.push_finished(ChainOutput::Cmd(PaperCmd::Execute(Box::new(
@@ -1863,6 +2811,19 @@ fn forward_cumulative(last: u32, cum: u32) -> Option<u64> {
         Some(u64::from(cum.wrapping_sub(last)))
     } else {
         None
+    }
+}
+
+/// `reason` as the exit watch reads a refusal: the ones that say nothing about
+/// the candle by their own constant (it asks again), any other as one word. A
+/// refusal text may be built per order, the watch keeps a constant. O(1).
+fn refusal_for_watch(reason: &str) -> &'static str {
+    match reason {
+        REASON_NO_CONTRACT_SPEC => REASON_NO_CONTRACT_SPEC,
+        REASON_BAD_LAST_PRICE => REASON_BAD_LAST_PRICE,
+        REASON_LIMIT_REFUSED => REASON_LIMIT_REFUSED,
+        REASON_HELD_ORDERS_FULL => REASON_HELD_ORDERS_FULL,
+        _ => "refused",
     }
 }
 

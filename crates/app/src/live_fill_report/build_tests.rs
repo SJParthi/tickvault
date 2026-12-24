@@ -416,6 +416,14 @@ fn test_orphan_decision_is_orphaned_by_restart() {
     assert_eq!(r.orders[0].outcome, "orphaned_by_restart");
     assert_eq!(r.counts.orphaned_by_restart, 1);
     assert_eq!(r.light, "amber");
+    // The next start closed it with a row (`restart_safe`): the same loss.
+    let mut lost = row(5, 2, "reject", T10 + 1);
+    lost.reason = Some(crate::restart_holding::REASON_LOST.to_owned());
+    let rows = [decision(5), row(5, 1, "built", T10), lost];
+    let r = build_report(DAY, &rows, &[], ctx());
+    assert_eq!(r.orders[0].outcome, "orphaned_by_restart");
+    assert_eq!(r.light, "amber");
+    assert_eq!(held_share_known(&rows).get(&5), Some(&false));
 }
 
 #[test]
@@ -856,6 +864,38 @@ fn test_feed_time_reject_is_worked_out_share() {
     rows.push(reject);
     let known = held_share_known(&rows);
     assert_eq!(known.get(&1), Some(&true), "{known:?}");
+    // The recipe's square-off refuses a held entry at the same place.
+    for reason in [
+        crate::live_fill::chain::REASON_SQUARE_OFF_REACHED.to_owned(),
+        format!(
+            "{};{}=2",
+            crate::live_fill::chain::REASON_SQUARE_OFF_REACHED,
+            crate::live_fill::LATE_FILL_TICKS_KEY
+        ),
+    ] {
+        rows[2].reason = Some(reason);
+        let known = held_share_known(&rows);
+        assert_eq!(known.get(&1), Some(&true), "{known:?}");
+    }
+}
+
+/// The same for an entry its own strategy's stop refused at its finish
+/// (`[strategy_books]`), with or without a late print.
+#[test]
+fn test_strategy_stop_reject_is_worked_out_share() {
+    for reason in [
+        "strategy_loss_limit",
+        "strategy_book_not_saved",
+        "strategy_book_unsure;late_fill_ticks=2",
+    ] {
+        let mut rows = vec![decision(1), row(1, 1, "built", T10 + 2_100_000)];
+        let mut reject = row(1, 2, "reject", T10 + 70 * NS);
+        reject.reason = Some(reason.to_owned());
+        reject.model_price_paise = Some(10_105);
+        rows.push(reject);
+        let known = held_share_known(&rows);
+        assert_eq!(known.get(&1), Some(&true), "{reason}: {known:?}");
+    }
 }
 
 /// `entries_blocked` counts the chain's `feed_time_alarm` (gate A at seq 1,

@@ -15,6 +15,14 @@
 //! more is one candle per day. Buckets are ordered by the key
 //! `day * ceil(86_400 / s) + idx`, which rises with time across midnight.
 //!
+//! That is the grid of [`LiveCandleBook::configure`]. A strategy tested by
+//! brutex counts its candles from the 09:15:00 session open instead, so a
+//! recipe with a `session` block uses [`LiveCandleBook::configure_in_session`]:
+//! `idx = floor((sod - open) / s)`, the last candle cut at the session close, a
+//! tick outside the session touches no candle of that size (and is not late).
+//! Only the 1 s size, which feeds the paper fills after the close, keeps the
+//! whole day; its seconds are the same on both grids.
+//!
 //! # Who closes a candle
 //!
 //! Whichever comes first, and the closing event is recorded on the bar:
@@ -76,7 +84,8 @@
 //! **Honest limit:** this holds where the chain's bucket grid is the fold's
 //! (every frame whose size divides the 09:15 open's offset from midnight,
 //! 1 s to 5 m and 15 m; a 10 m, 30 m or 60 m frame is midnight-aligned here
-//! and 09:15-aligned in the fold), and for ticks the fold folds in order; a
+//! and 09:15-aligned in the fold, unless the book was configured in session),
+//! and for ticks the fold folds in order; a
 //! late tick the fold carries into a later bucket is not mirrored.
 //!
 //! # Complexity (honest)
@@ -98,6 +107,7 @@ use std::collections::HashMap;
 
 use super::InstrumentKey;
 use super::engine::{BarInput, TickInput};
+use super::session_grid::SessionSpan;
 use crate::candles::multi_tf_aggregator::FOLD_FUTURE_TRADE_TIME_SKEW_SECS;
 
 /// IST is UTC + 5:30, in nanoseconds.
@@ -344,8 +354,11 @@ struct Frame {
     secs: u32,
     /// Size in seconds.
     size: i64,
-    /// Buckets per IST day: `ceil(86_400 / size)`.
+    /// Buckets per IST day: `ceil((close - open) / size)`.
     per_day: i64,
+    /// The seconds of day the grid covers, `[open, close)`: the whole day, or
+    /// the session the recipe was tested on.
+    span: SessionSpan,
     /// Buckets below this the clock has passed (the bucket key of the clock's
     /// second).
     min_live_bucket: i64,
@@ -357,32 +370,48 @@ struct Frame {
 }
 
 impl Frame {
+    /// Whether an IST second lies on this frame's grid (always, on the
+    /// whole-day grid). O(1).
+    #[inline]
+    fn covers(&self, secs: i64) -> bool {
+        let sod = secs.rem_euclid(SECS_PER_DAY);
+        sod >= self.span.open_sod() && sod < self.span.close_sod()
+    }
+
     /// The bucket key of an IST second: `day * per_day + idx`, rising with
-    /// time across midnight. O(1).
+    /// time across midnight. Before the grid's open it is the day's first
+    /// bucket, from its close on the next day's first. O(1).
     #[inline]
     fn bucket_of(&self, secs: i64) -> i64 {
         let day = secs.div_euclid(SECS_PER_DAY);
-        let idx = secs.rem_euclid(SECS_PER_DAY) / self.size;
+        let sod = secs.rem_euclid(SECS_PER_DAY);
+        let idx = if sod >= self.span.close_sod() {
+            self.per_day
+        } else {
+            (sod - self.span.open_sod()).max(0) / self.size
+        };
         day.saturating_mul(self.per_day).saturating_add(idx)
     }
 
     /// Whether bucket key `bucket` holds IST second `sec`. O(1).
     #[inline]
     fn holds(&self, bucket: i64, sec: i64) -> bool {
-        self.bucket_of(sec) == bucket
+        self.covers(sec) && self.bucket_of(sec) == bucket
     }
 
-    /// `(open, end)` IST seconds of a bucket key; the end is cut at the next
-    /// IST midnight. O(1).
+    /// `(open, end)` IST seconds of a bucket key; the end is cut at the grid's
+    /// close (the next IST midnight on the whole-day grid). O(1).
     #[inline]
     fn bounds(&self, bucket: i64) -> (i64, i64) {
         let day = bucket.div_euclid(self.per_day);
         let idx = bucket.rem_euclid(self.per_day);
         let midnight = day.saturating_mul(SECS_PER_DAY);
-        let open = midnight.saturating_add(idx.saturating_mul(self.size));
+        let open = midnight
+            .saturating_add(self.span.open_sod())
+            .saturating_add(idx.saturating_mul(self.size));
         let end = open
             .saturating_add(self.size)
-            .min(midnight.saturating_add(SECS_PER_DAY));
+            .min(midnight.saturating_add(self.span.close_sod()));
         (open, end)
     }
 
@@ -418,6 +447,20 @@ impl LiveCandleBook {
     /// # Errors
     /// Empty inputs, a zero size, a duplicate key or size, too many of either.
     pub fn configure(keys: &[InstrumentKey], frames_secs: &[u32]) -> Result<Self, ConfigError> {
+        Self::configure_in_session(keys, frames_secs, SessionSpan::WHOLE_DAY)
+    }
+
+    /// [`Self::configure`] with every candle size cut from the session open
+    /// and ended at its close, as brutex cuts them; the 1 s size keeps the
+    /// whole day (see the module docs). Cold.
+    ///
+    /// # Errors
+    /// As [`Self::configure`].
+    pub fn configure_in_session(
+        keys: &[InstrumentKey],
+        frames_secs: &[u32],
+        span: SessionSpan,
+    ) -> Result<Self, ConfigError> {
         if keys.is_empty() {
             return Err(ConfigError::EmptyKeys);
         }
@@ -438,10 +481,17 @@ impl LiveCandleBook {
                 return Err(ConfigError::DuplicateFrame(secs));
             }
             let size = i64::from(secs);
+            let span = if secs == 1 {
+                SessionSpan::WHOLE_DAY
+            } else {
+                span
+            };
             frames.push(Frame {
                 secs,
                 size,
-                per_day: i64::from(86_400u32.div_ceil(secs)),
+                // `len + size - 1` over `size`: both above 0.
+                per_day: (span.len_secs() + size - 1) / size,
+                span,
                 min_live_bucket: NO_BUCKET,
                 next_due_ns: i64::MAX,
                 open_heap: Vec::with_capacity(keys.len()),
@@ -670,6 +720,10 @@ impl LiveCandleBook {
         }
         for fi in 0..nf {
             let frame = &self.frames[fi];
+            if !frame.covers(secs) {
+                // Outside the session: no candle of this size holds it.
+                continue;
+            }
             let bucket = frame.bucket_of(secs);
             let delta = if first_differs && frame.holds(bucket, market_open) {
                 volume.first_session_delta

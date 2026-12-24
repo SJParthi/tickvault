@@ -130,6 +130,13 @@ pub const HOLIDAY_GATE_STOP_WINDOW_END_SECS_OF_DAY_IST: u32 =
 /// `test_muhurat_box_stop_tail_matches_the_start_watchdog`.
 pub const MUHURAT_BOX_STOP_TAIL_SECS: u32 = 3_600;
 
+/// The start watchdog never stops the box of a dated session before 16:30 IST
+/// (2026-12-24): the Lambda's
+/// `muhurat_window::MUHURAT_BOX_STOP_NOT_BEFORE_IST_MINUTES` in seconds,
+/// pinned by the same test. Without it a session that ends at 12:30 lost its
+/// last candles, because a stop before 15:45 leaves the open ones unwritten.
+pub const MUHURAT_BOX_STOP_NOT_BEFORE_SECS: u32 = 59_400;
+
 /// How long after the Muhurat box-stop instant the app's SIGTERM can land
 /// (2026-11-07): the start watchdog's `muhurat_check` fires every 15 minutes,
 /// so its first after-window stop lands up to 15 minutes after the stop
@@ -139,7 +146,8 @@ pub const MUHURAT_STOP_WINDOW_TRAIL_SECS: u32 = 2_400;
 
 /// Whether `ist_secs_of_day` falls in the window in which the start watchdog
 /// stops a box after today's Muhurat session (2026-11-07): from session end
-/// plus [`MUHURAT_BOX_STOP_TAIL_SECS`] for [`MUHURAT_STOP_WINDOW_TRAIL_SECS`].
+/// plus [`MUHURAT_BOX_STOP_TAIL_SECS`], never before
+/// [`MUHURAT_BOX_STOP_NOT_BEFORE_SECS`], for [`MUHURAT_STOP_WINDOW_TRAIL_SECS`].
 /// `muhurat_session` is today's `(start, end)` in IST seconds of day, `None`
 /// on any day without a timed Muhurat session. A window that would cross
 /// midnight is not recognised (the stop then stays loud). O(1).
@@ -152,7 +160,9 @@ pub fn in_muhurat_stop_window(muhurat_session: Option<(u32, u32)>, ist_secs_of_d
     let Some((_, end)) = muhurat_session else {
         return false;
     };
-    let start = end.saturating_add(MUHURAT_BOX_STOP_TAIL_SECS);
+    let start = end
+        .saturating_add(MUHURAT_BOX_STOP_TAIL_SECS)
+        .max(MUHURAT_BOX_STOP_NOT_BEFORE_SECS);
     let stop = start.saturating_add(MUHURAT_STOP_WINDOW_TRAIL_SECS);
     stop <= 86_400 && (start..stop).contains(&ist_secs_of_day)
 }
@@ -546,6 +556,11 @@ mod tests {
             start + MUHURAT_STOP_WINDOW_TRAIL_SECS
         ));
         assert!(!in_muhurat_stop_window(None, start));
+        // A session over at 12:30: the box stops from 16:30, not 13:30.
+        let early = Some((33_300, 45_000));
+        assert!(!in_muhurat_stop_window(early, 45_000 + 3_600));
+        assert!(!in_muhurat_stop_window(early, 59_399));
+        assert!(in_muhurat_stop_window(early, 59_400));
         // A late session whose stop window crosses midnight is not
         // recognised: the stop stays loud rather than quieting a wrong hour.
         assert!(!in_muhurat_stop_window(
@@ -569,6 +584,13 @@ mod tests {
             )),
             "MUHURAT_BOX_STOP_TAIL_SECS must equal the start watchdog's tail"
         );
+        assert!(
+            window.contains(&format!(
+                "pub const MUHURAT_BOX_STOP_NOT_BEFORE_IST_MINUTES: i64 = {};",
+                MUHURAT_BOX_STOP_NOT_BEFORE_SECS / 60
+            )),
+            "MUHURAT_BOX_STOP_NOT_BEFORE_SECS must equal the start watchdog's floor"
+        );
         let tf =
             std::fs::read_to_string(root.join("deploy/aws/terraform/start-watchdog-lambda.tf"))
                 .expect("start-watchdog-lambda.tf readable");
@@ -589,8 +611,8 @@ mod tests {
             .expect("main.rs classifies the stop");
         let block = &main[call..(call + 600).min(main.len())];
         assert!(
-            block.contains("trading_calendar.muhurat_session_secs(today_ist)"),
-            "main.rs must pass today's Muhurat session"
+            block.contains("trading_calendar.dated_box_session_secs(today_ist)"),
+            "main.rs must pass today's dated session (Muhurat, drill or full weekend day)"
         );
     }
 

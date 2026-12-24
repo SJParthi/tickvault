@@ -3,6 +3,7 @@
 //! O(rows) once per load, cold.
 
 // O(1) EXEMPT: begin — cold path: runs once before the market opens (or in the dry-run CLI), never per tick. The strategy crate behind `engine::StrategyEngine` carries the hot-path contract (R4–R6).
+use super::strike_rule::ContractRule;
 use super::{InstrumentKey, Refusal};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -52,11 +53,15 @@ pub struct SignalRow {
     pub entry_price: f64,
     pub stop_loss: f64,
     pub target: f64,
+    /// The contract the order is for, when the signal names it by rule.
+    pub contract_rule: Option<ContractRule>,
 }
 
 const CANDLE_HEADER: &str =
     "ts_ist,security_id,exchange_segment,timeframe,open,high,low,close,volume";
 const SIGNAL_HEADER: &str = "ts_ist,security_id,exchange_segment,timeframe,signal,side,qty_lots,entry_price,stop_loss,target";
+/// Optional last column of the signals file.
+const RULE_COLUMN: &str = ",contract_rule";
 const VALUE_PREFIX: &str = "ts_ist,security_id,exchange_segment,timeframe";
 
 fn bad(name: &str, row: usize, detail: impl Into<String>) -> Refusal {
@@ -205,15 +210,24 @@ pub fn parse_values(name: &str, bytes: &[u8]) -> Result<CheckValues, Refusal> {
 
 pub fn parse_signals(name: &str, bytes: &[u8]) -> Result<Vec<SignalRow>, Refusal> {
     let (header, rows) = lines(name, bytes)?;
-    if header != SIGNAL_HEADER {
+    let with_rule = header.strip_suffix(RULE_COLUMN) == Some(SIGNAL_HEADER);
+    if !with_rule && header != SIGNAL_HEADER {
         return Err(bad(name, 0, format!("header {header:?}")));
     }
+    let want = if with_rule { 11 } else { 10 };
     let mut out = Vec::with_capacity(rows.len());
     for (row, line) in rows {
         let c: Vec<&str> = line.split(',').collect();
-        if c.len() != 10 {
-            return Err(bad(name, row, format!("{} columns, want 10", c.len())));
+        if c.len() != want {
+            return Err(bad(name, row, format!("{} columns, want {want}", c.len())));
         }
+        let contract_rule = match c.get(10) {
+            None | Some(&"") => None,
+            Some(text) => Some(
+                ContractRule::parse(text)
+                    .map_err(|why| bad(name, row, format!("rule {text:?}: {}", why.as_str())))?,
+            ),
+        };
         let (ts_ist, _ts_secs, key, timeframe) = key_ts(name, row, &c)?;
         let signal = match c[4] {
             "none" => SignalKind::None,
@@ -239,6 +253,7 @@ pub fn parse_signals(name: &str, bytes: &[u8]) -> Result<Vec<SignalRow>, Refusal
             entry_price: f(name, row, "entry_price", c[7])?,
             stop_loss: f(name, row, "stop_loss", c[8])?,
             target: f(name, row, "target", c[9])?,
+            contract_rule,
         });
     }
     Ok(out)

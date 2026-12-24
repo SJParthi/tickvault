@@ -30,7 +30,10 @@
 //!     label_mismatch      LONG,       -- name disagrees with the contract file
 //!     unresolved          LONG,       -- no usable name and not in the file
 //!     subscribe_refused   LONG,       -- contracts the attach refused today, -1 unknown
-//!     sample_offender     STRING      -- first off-expiry or expired name, '' none
+//!     sample_offender     STRING,     -- first off-expiry or expired name, '' none
+//!     clock_verdict       SYMBOL,     -- closing times: clean / late_trades / quiet_early / not_judged
+//!     clock_late_contracts LONG,      -- contracts that traded after their close, -1 unknown
+//!     clock_detail        STRING      -- per group last trade/close used, unknown contracts, worst offender
 //! ) timestamp(ts) PARTITION BY DAY
 //!   DEDUP UPSERT KEYS(ts, trading_date_ist, feed);
 //! ```
@@ -119,7 +122,36 @@ pub const EXPIRY_SCOPE_AUDIT_COLUMNS: &[(&str, &str)] = &[
     ("unresolved", "LONG"),
     ("subscribe_refused", "LONG"),
     ("sample_offender", "STRING"),
+    // The contract closing-time check of the same evening (added with
+    // `contract_clock_check`; older rows read NULL).
+    ("clock_verdict", "SYMBOL"),
+    ("clock_late_contracts", "LONG"),
+    ("clock_detail", "STRING"),
 ];
+
+/// The contract closing-time check's columns of one daily row
+/// (`tickvault_app::contract_clock_check`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpiryScopeClock {
+    /// `clean` / `late_trades` / `quiet_early` / `not_judged`.
+    pub verdict: &'static str,
+    /// Contracts that traded after the close they were given, `-1` unknown.
+    pub late_contracts: i64,
+    /// Per group its last trade and the closing time used, then the unknown
+    /// contracts and the latest offender. A short fixed shape.
+    pub detail: String,
+}
+
+impl Default for ExpiryScopeClock {
+    /// A check that did not run: never reads as clean.
+    fn default() -> Self {
+        Self {
+            verdict: "not_judged",
+            late_contracts: -1,
+            detail: String::new(),
+        }
+    }
+}
 
 /// One daily check, ready for ILP write.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -156,6 +188,8 @@ pub struct ExpiryScopeRow {
     pub subscribe_refused: i64,
     /// First offending name (off-expiry or expired); empty when none.
     pub sample_offender: String,
+    /// The contract closing-time check of the same evening.
+    pub clock: ExpiryScopeClock,
 }
 
 impl ExpiryScopeRow {
@@ -185,7 +219,7 @@ impl ExpiryScopeRow {
 /// The idempotent `CREATE TABLE` DDL. Pure.
 #[must_use]
 pub fn expiry_scope_audit_create_ddl() -> String {
-    // O(1) EXEMPT: begin — boot-time DDL build over a fixed 16-column list
+    // O(1) EXEMPT: begin — boot-time DDL build over a fixed column list
     let cols = EXPIRY_SCOPE_AUDIT_COLUMNS
         .iter()
         .map(|(name, ty)| format!("{name} {ty}"))
@@ -204,7 +238,7 @@ pub fn expiry_scope_audit_create_ddl() -> String {
 #[must_use]
 pub fn expiry_scope_audit_ddl_statements() -> Vec<String> {
     let mut statements = vec![expiry_scope_audit_create_ddl()];
-    // O(1) EXEMPT: begin — boot-time DDL build over a fixed 16-column list
+    // O(1) EXEMPT: begin — boot-time DDL build over a fixed column list
     for (col, ty) in EXPIRY_SCOPE_AUDIT_COLUMNS {
         if *col == "ts" {
             continue;
@@ -347,6 +381,8 @@ impl ExpiryScopeAuditWriter {
                 .context("verdict")?
                 .symbol("reason", r.reason)
                 .context("reason")?
+                .symbol("clock_verdict", r.clock.verdict)
+                .context("clock_verdict")?
                 .column_ts(
                     "trading_date_ist",
                     TimestampNanos::new(r.trading_date_ist_nanos()),
@@ -374,6 +410,10 @@ impl ExpiryScopeAuditWriter {
                 .context("subscribe_refused")?
                 .column_str("sample_offender", r.bounded_sample())
                 .context("sample_offender")?
+                .column_i64("clock_late_contracts", r.clock.late_contracts)
+                .context("clock_late_contracts")?
+                .column_str("clock_detail", r.clock.detail.as_str())
+                .context("clock_detail")?
                 .at(TimestampNanos::new(r.checked_at_ist_nanos))
                 .context("designated timestamp")?;
             Ok(())
@@ -454,6 +494,11 @@ mod tests {
             unresolved: 0,
             subscribe_refused: 0,
             sample_offender: "SBIN-29Dec2026-1040-PE".to_string(),
+            clock: ExpiryScopeClock {
+                verdict: "late_trades",
+                late_contracts: 2,
+                detail: "unknown_contracts=0".to_string(),
+            },
         }
     }
 
@@ -567,9 +612,19 @@ mod tests {
             "unresolved=0i",
             "subscribe_refused=0i",
             "sample_offender=\"SBIN-29Dec2026-1040-PE\"",
+            ",clock_verdict=late_trades",
+            "clock_late_contracts=2i",
+            "clock_detail=\"unknown_contracts=0\"",
         ] {
             assert!(line.contains(needle), "{needle} missing in {line}");
         }
+    }
+
+    #[test]
+    fn test_expiry_scope_clock_default_never_reads_as_clean() {
+        let c = ExpiryScopeClock::default();
+        assert_eq!((c.verdict, c.late_contracts), ("not_judged", -1));
+        assert!(c.detail.is_empty());
     }
 
     #[test]

@@ -57,12 +57,27 @@ const BUDGET: &[(&str, usize)] = &[
     // Paired behaviour tests: the `test_observe_*` episode tests and
     // `test_feed_clock_offset_episode_uses_the_ist_minute_and_window`.
     ("clock_offset_page.rs", 1),
+    // 2026-12-24 (contract closing times): three wiring scans, one per module.
+    // The attach publishes the book (it needs the day's file and QuestDB);
+    // paired: `test_publish_for_attach_fills_the_global_book_with_session_kind_of_the_day`.
+    ("contract_clock_book_tests.rs", 1),
+    // The evening run stores the check's columns; paired:
+    // `test_audit_columns_carry_the_closes_used_and_the_latest_offender`.
+    ("contract_clock_check_tests.rs", 1),
+    // The order runtime's endless loop ticks the watch; paired:
+    // `test_findings_follow_each_contracts_own_close`.
+    ("contract_clock_watch.rs", 1),
     // 1 -> 2 (2026-11-14, owner Quote 60 second review): pins that the repair
     // loop publishes each run through `record_run` (a revert to a bare
     // `state.record` left the export gate pending with every test green).
     // Paired behaviour tests: `test_repair_state_is_set_only_when_the_day_is_over`,
     // `test_exhausted_repair_with_failures_is_not_clean`.
     ("contract_name_repair_boot.rs", 2),
+    // 2026-12-24 (join review): the evening reader (QuestDB for hours of a day,
+    // not staged in a unit test) must name a past day through `names_on_day`,
+    // never straight from today's names. Paired behaviour checks, same test:
+    // `test_regression_a_day_caught_up_later_is_named_by_its_own_files`.
+    ("contract_quality/evening_tests.rs", 1),
     // 1 -> 2 (2026-11-07, PR AA step 1, owner Quote 51): pins that the daily
     // loop seeds the quiesce counters before its first pass (the loop cannot
     // run without QuestDB and S3). Paired behaviour half in the same test:
@@ -262,6 +277,14 @@ const BUDGET: &[(&str, usize)] = &[
     // wall clock to `spawn_expiry_scope_check_with_clock`. Paired behaviour test:
     // `test_expiry_scope_check_spawn_runs_a_weekday_and_skips_a_weekend_whatever_the_wall_clock`.
     ("expiry_scope_check_tests.rs", 8),
+    // 2026-12-24 (feature item 38): one wiring scan pinning that the order
+    // runtime saves leftover positions BEFORE the daily reset wipes the paper
+    // book and before a stale safety file's positions are dropped (both sit
+    // inside the runtime's select loop, which a unit test cannot drive to
+    // 16:00). Paired behaviour tests:
+    // `test_note_reset_saves_the_book_before_it_is_wiped`,
+    // `test_note_not_carried_saves_an_unwiped_book_once`.
+    ("expiry_settlement/tests.rs", 1),
     // 2 -> 3 (2026-11-06, plan PR AL-2 review): pins that every QuestDB
     // failure site in the ~900-line scoreboard attempt logs through
     // `scoreboard_failure!` and returns Retry before the final attempt (a new

@@ -116,29 +116,29 @@ const SHELL_DEV_TOOLING_FILES: &[&str] = &[
 /// ADDITIONS ARE FORBIDDEN and a ceiling may never rise. A deletion removes
 /// the entry in the same PR; a ceiling may be lowered at any time.
 const SHELL_OPS_FILES: &[(&str, usize)] = &[
-    ("deploy/aws/terraform/user-data.sh.tftpl", 266),
-    ("scripts/100pct-audit.sh", 378),
+    ("deploy/aws/terraform/user-data.sh.tftpl", 249),
+    ("scripts/100pct-audit.sh", 363),
     ("scripts/all-green-equivalence-matrix.sh", 272),
     ("scripts/auto-fix-clear-spill-rollback.sh", 41),
     ("scripts/auto-fix-clear-spill.sh", 56),
     ("scripts/auto-fix-drain-spill-rollback.sh", 40),
     ("scripts/auto-fix-drain-spill.sh", 97),
     ("scripts/auto-fix-refresh-instruments-rollback.sh", 49),
-    ("scripts/auto-fix-refresh-instruments.sh", 65),
+    ("scripts/auto-fix-refresh-instruments.sh", 64),
     ("scripts/auto-fix-rotate-token-rollback.sh", 56),
     ("scripts/auto-fix-rotate-token.sh", 97),
-    ("scripts/aws-autopilot.sh", 468),
+    ("scripts/aws-autopilot.sh", 453),
     ("scripts/aws-bootstrap-state-backend.sh", 94),
-    ("scripts/aws-one-shot-bootstrap.sh", 323),
+    ("scripts/aws-one-shot-bootstrap.sh", 306),
     ("scripts/aws-seed-ssm-parameters.sh", 250),
     ("scripts/aws-upgrade-instance.sh", 542),
     ("scripts/bench-gate.selftest.sh", 208),
-    ("scripts/bench-gate.sh", 440),
-    ("scripts/bootstrap.sh", 323),
+    ("scripts/bench-gate.sh", 437),
+    ("scripts/bootstrap.sh", 301),
     ("scripts/claude-session-bootstrap.sh", 199),
     ("scripts/clippy-local.sh", 86),
     ("scripts/count-current-expiry-universe.sh", 128),
-    ("scripts/coverage-gate.sh", 372),
+    ("scripts/coverage-gate.sh", 368),
     ("scripts/diagnose-write-amplification.sh", 99),
     ("scripts/doctor.sh", 292),
     ("scripts/ensure-aws-cli.sh", 71),
@@ -147,7 +147,7 @@ const SHELL_OPS_FILES: &[(&str, usize)] = &[
     ("scripts/mcp-doctor.sh", 97),
     ("scripts/mcp-servers/tickvault-logs-launch.sh", 33),
     ("scripts/measure-ram-residency-cost.sh", 113),
-    ("scripts/notify-telegram.sh", 84),
+    ("scripts/notify-telegram.sh", 83),
     ("scripts/provision-infra-secrets.sh", 101),
     ("scripts/quality-full.sh", 137),
     ("scripts/questdb-console-gate-matrix.sh", 265),
@@ -165,8 +165,8 @@ const SHELL_OPS_FILES: &[(&str, usize)] = &[
     ("scripts/tv-tunnel/install-aws.sh", 138),
     ("scripts/tv-tunnel/install-mac.sh", 168),
     ("scripts/validate-automation.sh", 178),
-    ("scripts/validate-deploy-ssm-quoting.sh", 81),
-    ("scripts/verify-stack.sh", 125),
+    ("scripts/validate-deploy-ssm-quoting.sh", 74),
+    ("scripts/verify-stack.sh", 122),
 ];
 
 /// Developer-tooling hooks that a GitHub workflow or local composite action
@@ -1076,8 +1076,9 @@ fn shell_budget_guard_self_test() {
 //   A `*.awk` / `*.jq` program file is forbidden outright.
 //
 // Every number is a CEILING: it may stay level or fall, and may be lowered
-// in any PR. Raising one needs a dated operator quote in the rust-only lock
-// (§0.10) first. A file that leaves the tree must leave its row.
+// in any PR. Since 2026-12-24 a fall in the two SSM tables must also lower the
+// row in the same PR (`root_shell_ceilings_have_no_slack`). Raising one needs
+// a dated operator quote in the rust-only lock (§0.10) first. A file that leaves the tree must leave its row.
 //
 // HONEST LIMITS, stated rather than hidden:
 // - The console shell is NOT moved to Rust here; it is frozen. Porting it is
@@ -1093,16 +1094,22 @@ fn shell_budget_guard_self_test() {
 
 /// Console Lambda sources whose string literals are SSM shell:
 /// `(path, physical lines, bytes)` ceilings measured 2026-10-04.
+/// 2026-12-24: 537 / 34,447 → 302 / 21,861 and 1,819 → 1,807 bytes. The SEBI
+/// save step had become one shared constant and the ceiling stayed behind, so
+/// 235 lines of new root shell would have passed. `root_shell_ceilings_have_no_slack`
+/// now holds each ceiling at the measured value.
+/// 2026-12-24: 21,861 → 22,005 bytes, still under the 34,447 of the last
+/// merged ceiling: two new audit tables joined the names a wipe keeps.
 const CONSOLE_SHELL_SOURCES: &[(&str, usize, usize)] = &[
     (
         "crates/aws-lambdas/src/operator_control_action_commands.rs",
-        537,
-        34447,
+        302,
+        22005,
     ),
     (
         "crates/aws-lambdas/src/operator_control_commands.rs",
         27,
-        1819,
+        1807,
     ),
 ];
 
@@ -1122,11 +1129,12 @@ const CONSOLE_SHELL_SOURCES: &[(&str, usize, usize)] = &[
 /// 2026-12-24: `deploy-aws.yml` 94 / 11,907 → 85 / 11,574 (measured exactly):
 /// the rollback's eight shell elements became one call of the Rust restore
 /// tool, and the unconditional `bin/tickvault.backup` copy went.
+/// 2026-12-24: the other three rows lowered to what they measure.
 const SSM_WORKFLOW_SHELL_BUDGET: &[(&str, usize, usize)] = &[
-    (".github/workflows/aws-control.yml", 22, 1486),
+    (".github/workflows/aws-control.yml", 18, 1463),
     (".github/workflows/deploy-aws.yml", 85, 11574),
-    (".github/workflows/downsize-instance.yml", 43, 3767),
-    (".github/workflows/grow-ebs-volume.yml", 9, 353),
+    (".github/workflows/downsize-instance.yml", 29, 3417),
+    (".github/workflows/grow-ebs-volume.yml", 9, 352),
 ];
 
 /// Per file: awk/jq word-occurrence ceilings, measured 2026-10-04. A file
@@ -1178,7 +1186,7 @@ const AWK_JQ_BUDGET: &[(&str, usize)] = &[
     ("Makefile", 16),
     (
         "crates/aws-lambdas/src/operator_control_action_commands.rs",
-        7,
+        4,
     ),
     ("crates/aws-lambdas/src/operator_control_commands.rs", 2),
     ("deploy/aws/terraform/user-data.sh.tftpl", 1),
@@ -2068,6 +2076,59 @@ fn ssm_workflow_shell_never_grows() {
     );
 }
 
+/// Rows whose ceiling differs from what is measured, either way.
+fn off_exact(
+    measured: &[(String, usize, usize)],
+    budget: &[(&str, usize, usize)],
+) -> Vec<(String, usize, usize)> {
+    measured
+        .iter()
+        .filter(|(p, n, b)| budget.iter().any(|r| r.0 == p && (r.1, r.2) != (*n, *b)))
+        .cloned()
+        .collect()
+}
+
+/// The root shell these two tables count sits exactly at its ceiling: a
+/// shrink lowers the row in the same PR, as for
+/// `workflow_run_hooks_pinned_exactly`, so removed shell cannot come back
+/// unseen. Honest limit: SSM shell outside the tables is not covered, i.e.
+/// the lines `operator_control.rs` builds inline, `aws-autopilot.sh`,
+/// `aws-upgrade-instance.sh` and the Makefile's `aws-ssm-command`.
+#[test]
+fn root_shell_ceilings_have_no_slack() {
+    let console: Vec<(String, usize, usize)> = CONSOLE_SHELL_SOURCES
+        .iter()
+        .map(|(path, _, _)| {
+            let lits = rust_string_literals(&production_region(&read_listed(path)))
+                .unwrap_or_else(|| panic!("`{path}`: unterminated literal or comment"));
+            let (lines, bytes) = literal_lines_and_bytes(&lits);
+            ((*path).to_string(), lines, bytes)
+        })
+        .collect();
+    let workflows: Vec<(String, usize, usize)> = SSM_WORKFLOW_SHELL_BUDGET
+        .iter()
+        .map(|(path, _, _)| {
+            let payloads = ssm_payloads(&read_listed(path))
+                .unwrap_or_else(|| panic!("`{path}`: unterminated `commands=[` payload"));
+            let elems: usize = payloads.iter().map(Vec::len).sum();
+            let bytes: usize = payloads.iter().flatten().map(String::len).sum();
+            ((*path).to_string(), elems, bytes)
+        })
+        .collect();
+    let mut off = off_exact(&console, CONSOLE_SHELL_SOURCES);
+    off.extend(off_exact(&workflows, SSM_WORKFLOW_SHELL_BUDGET));
+    assert!(
+        off.is_empty(),
+        "root shell rows not at their measured value (path, lines or elements, bytes): \
+         {off:?}. If the shell shrank, lower the row to these numbers in this PR."
+    );
+    // Bite: one line of slack, and one line of growth, are both reported.
+    let row = [("x".to_string(), 10_usize, 100_usize)];
+    assert!(off_exact(&row, &[("x", 10, 100)]).is_empty());
+    assert_eq!(off_exact(&row, &[("x", 11, 100)]).len(), 1);
+    assert_eq!(off_exact(&row, &[("x", 9, 100)]).len(), 1);
+}
+
 #[test]
 fn awk_jq_usage_never_grows() {
     let names: Vec<&str> = AWK_JQ_BUDGET.iter().map(|r| r.0).collect();
@@ -2316,7 +2377,7 @@ fn embedded_shell_and_awk_jq_self_test() {
 const WORKFLOW_RUN_LINE_BUDGET: &[(&str, usize)] = &[
     (".github/workflows/auto-merge.yml", 25),
     (".github/workflows/aws-autopilot.yml", 7),
-    (".github/workflows/aws-control.yml", 260),
+    (".github/workflows/aws-control.yml", 256),
     // 2026-10-30 (PR #2143): 19 → 15. The p99 tail-miss step after the
     // baseline save (+1) is paid by printing the gate summary in one line (−5).
     // 2026-11-07 (same-runner A/B): 15 → 14. The A/B call, the saved-binary
@@ -2325,12 +2386,12 @@ const WORKFLOW_RUN_LINE_BUDGET: &[(&str, usize)] = &[
     // `shell: bash` (pipefail) replacing two `set -o pipefail` lines (−4).
     (".github/workflows/bench.yml", 14),
     (".github/workflows/chaos-nightly.yml", 64),
-    (".github/workflows/ci.yml", 293),
+    (".github/workflows/ci.yml", 284),
     (".github/workflows/claude-integration.yml", 17),
     // 2026-12-24: claude-mobile-command.yml (2) left the table; its two
     // `git config` lines became GIT_AUTHOR_* / GIT_COMMITTER_* variables.
     (".github/workflows/claude-triage-loop.yml", 6),
-    (".github/workflows/dep-freshness-nightly.yml", 82),
+    (".github/workflows/dep-freshness-nightly.yml", 47),
     // 2026-12-24: 58 → 49. The wait for 15:35 IST and the Terraform poll are
     // paid by the poll reusing one function and one-line branches.
     (".github/workflows/deploy-aws-after-close.yml", 49),
@@ -2341,21 +2402,21 @@ const WORKFLOW_RUN_LINE_BUDGET: &[(&str, usize)] = &[
     // for 15:52 IST and the red automatic skip are paid by the 30 MB cap check
     // in one line.
     (".github/workflows/deploy-aws.yml", 637),
-    (".github/workflows/downsize-instance.yml", 425),
+    (".github/workflows/downsize-instance.yml", 417),
     (".github/workflows/emergency-fs-recover.yml", 126),
     // 2026-11-06 (PR CI, CI-1/CI-2): 83 → 60. The duplicate `cargo check`
     // step went, the issue body is written to a file in one step (one open
     // issue, failure lines first), and both jobs print `df -h /` around the
     // build.
     (".github/workflows/full-test-nightly.yml", 60),
-    (".github/workflows/fuzz.yml", 107),
+    (".github/workflows/fuzz.yml", 106),
     (".github/workflows/grow-ebs-volume.yml", 157),
     (".github/workflows/local-branch-sync.yml", 34),
     (".github/workflows/mutation.yml", 79),
     // 2026-11-07: 75 → 74. The trading-day check (+3) and the deploy-aws skip
     // in the dispatch loop (+1) are paid by writing the step summary with one
     // printf (−5): no box start on an IST weekend or NSE holiday.
-    (".github/workflows/postmerge-catchup.yml", 74),
+    (".github/workflows/postmerge-catchup.yml", 62),
     (".github/workflows/safety.yml", 410),
     (".github/workflows/secret-scan.yml", 29),
     (".github/workflows/security-audit.yml", 2),

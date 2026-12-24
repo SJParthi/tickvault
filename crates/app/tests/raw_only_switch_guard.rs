@@ -41,14 +41,18 @@ const PROOF_DAYS: usize = 5;
 
 /// Every production file whose code names one of the two tables, with what
 /// happens to it on a day the table is not stored.
-const TABLE_USERS: [(&str, &str); 20] = [
+const TABLE_USERS: [(&str, &str); 21] = [
     (
         "crates/api/src/handlers/speed_health.rs",
         "says the rows are kept in the raw recording instead of an empty tile",
     ),
     (
         "crates/app/src/contract_name_repair_boot.rs",
-        "writes the name on the `tick_quotes` rows QuestDB holds; a left-out row has none to repair",
+        "names the rows that are stored; a day kept in the recording has fewer",
+    ),
+    (
+        "crates/app/src/coverage_report_boot.rs",
+        "asks the day's own record and then never judges a strike silent",
     ),
     (
         "crates/app/src/day_repair/mod.rs",
@@ -72,7 +76,7 @@ const TABLE_USERS: [(&str, &str); 20] = [
     ),
     (
         "crates/storage/src/contract_name_repair.rs",
-        "the repair itself: it only updates rows that are there",
+        "says which tables the repair may rewrite; needs no rows",
     ),
     (
         "crates/storage/src/depth_persistence.rs",

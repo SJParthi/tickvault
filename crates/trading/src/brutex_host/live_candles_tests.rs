@@ -487,6 +487,9 @@ fn test_on_tick_input_and_to_bar_input() {
         receipt_ns: ns(OPEN + 2),
         ltp: 42.5,
         cumulative_volume: 9,
+        best_bid: None,
+        best_ask: None,
+        open_interest: None,
     };
     assert_eq!(
         b.on_tick_input(&t, &mut out),

@@ -96,6 +96,9 @@ pub(crate) mod sync;
 // 2026-09-22: the day's option-contract names, published by the app and
 // read once per sealed bar to fill `candles_<tf>.contract`.
 pub mod candle_contract_labels;
+// Strategy warm-up: reads one past day of one-minute candles from the cold
+// bucket (List + Get only).
+pub mod candle_history_fetch;
 pub mod cas_dlq;
 pub mod cas_persistence;
 pub mod cas_session_audit_persistence;
@@ -156,13 +159,19 @@ pub mod delay_render;
 // RESTORED 2026-10-26 (plan item K4): the Dhan live lane writes `ticks`
 // again, so the daily conservation check writes new rows into the retained
 // table. `tick_conservation_ledger` is the process-side count it reads.
+/// Each instrument's daily data mark and the times it was blind.
+pub mod contract_quality_persistence;
 /// The one-off 20 Nov repair's own audit table (daily-universe Quote 63).
 pub mod day_repair_audit_persistence;
 pub mod day_repair_coverage;
 /// The daily expiry-scope check's audit table (owner 2026-10-28).
 pub mod expiry_scope_audit_persistence;
+/// The daily coverage report's rows: wanted, recorded and missed, by name.
+pub mod instrument_coverage_persistence;
 /// The daily live paper fill calibration report's summary row (plan item LF-7).
 pub mod live_fill_report_persistence;
+/// One row per change of the market-wide halt state.
+pub mod market_halt_events_persistence;
 /// The once-per-session TCP + TLS handshake timing table (plan item LF-6a).
 pub mod network_rtt_session_persistence;
 pub mod table_storage_probe;
@@ -219,6 +228,9 @@ pub mod instrument_lifecycle_persistence;
 // queryable both directions. Map-only (does NOT change the subscription).
 // PR-C3 (2026-07-14): compiles unconditionally (feature gate deleted).
 pub mod index_constituency_persistence;
+/// Joined/left diary of every NSE index, and the read-only fetch of its past days.
+pub mod index_membership_changes_persistence;
+pub mod instrument_snapshot_fetch;
 // Daily lifecycle reconciler — PURE decision logic (§5/§6/§23). PR-C3
 // (2026-07-14): compiles unconditionally (feature gate deleted). DORMANT:
 // its only consumer, the Groww shared master writer, was deleted with the
@@ -278,10 +290,14 @@ pub mod raw_frame_fetch;
 // audit — rebuild of the table deleted in #T4 (2026-05-20) on the modern
 // ILP-over-HTTP template with event-in-key DEDUP (AUDIT-06).
 pub mod order_audit_persistence;
+// One `order_audit` row per press of the owner's trading buttons.
+pub mod owner_action_audit;
 // Plan item LF-5 (2026-11-12, owner Quote 57): the paper order event log of
 // the live signal-timing work. One row per event; treated like order_audit
 // (never deleted, audit disk tier on a failed flush).
 pub mod live_order_events_persistence;
+/// The strategies' trade diary: `strategy_trades` and `strategy_bar_values`.
+pub mod strategy_diary_persistence;
 // Audit PR42b (2026-10-01): disk tier for the four order-side audit writers
 // (order_audit, pnl_audit, order_leg_pnl, and live_order_events since
 // 2026-11-12, plan item LF-5) — a failed flush is written to
@@ -348,6 +364,9 @@ pub mod depth_persistence;
 // their own length and CRC, so a binary ILP v2 batch is never cut at a
 // newline on replay. Step 1 of the depth array-row switch.
 pub mod depth_spill_frame;
+// 24 December 2026: the book writer's per-instrument name length, so the frame
+// drain does not probe the whole day's name table for every packet.
+mod depth_name_len;
 // Plan item PF-4b (2026-11-06): the depth book writer's staged rows; the frame
 // drain stages typed `market_depth_book` rows and the writer and rescue
 // threads write the ILP text.
@@ -363,6 +382,9 @@ pub mod feed_aux_repeat;
 // Real-time proof that the live path is not waiting (2026-10-02): per-stage
 // latency buckets, stall counters and task heartbeats, Prometheus only.
 pub mod hot_path_telemetry;
+
+/// One gzipped text file, whole, with its SHA-256 (NSE's contract file).
+pub mod gz_text;
 // 2026-11-07: which spilled tables this process may POST over ILP. The spill
 // replay holds a file until its table was ensured here, so QuestDB can never
 // auto-create one of them with the wrong designated timestamp.

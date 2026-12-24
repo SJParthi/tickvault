@@ -39,6 +39,7 @@ use super::placement_telemetry::{self, PaperTradeRecord, PlacementLatency};
 use super::rate_limiter::{OrderBudget, OrderRateLimiter};
 use super::reconciliation::reconcile_orders_with_active_aliases;
 
+mod freeze_gate;
 mod order_book;
 mod safety_snapshot;
 mod validation;
@@ -272,6 +273,9 @@ pub struct OrderManagementSystem {
     placement_latency: PlacementLatency,
     pending_verify_fills: Vec<FillEvent>,
     order_book_full_refusals: AtomicU64,
+    /// The day's exchange freeze limits; `None` (off) unless the order runtime
+    /// installs them. See `freeze_gate`.
+    freeze_book: Option<Arc<super::freeze::FreezeBook>>,
 }
 
 /// Cluster F: order-path halt record. Set idempotently; cleared only by
@@ -464,6 +468,7 @@ impl OrderManagementSystem {
             placement_latency: PlacementLatency::new(),
             pending_verify_fills: Vec::new(),
             order_book_full_refusals: AtomicU64::new(0),
+            freeze_book: None,
         };
         oms.prefault_order_book();
         oms
@@ -883,6 +888,12 @@ impl OrderManagementSystem {
         // Step 0: Pre-submission validation gates (before consuming rate limit)
         validation::refuse_corrupt_state_halt(self.halt.as_ref().map(|h| h.cause))?;
         validate_order_fields(&request)?;
+        self.refuse_above_freeze(
+            request.security_id,
+            request.exchange_segment,
+            request.quantity,
+            request.lot_size,
+        )?;
 
         // Step 1: Rate limiter check (runs even in dry-run for realistic simulation)
         self.check_order_book_capacity()?;
@@ -1191,6 +1202,12 @@ impl OrderManagementSystem {
         // Validate disclosed quantity if specified
         validate_disclosed_quantity(request.quantity, request.disclosed_quantity)
             .map_err(|reason| OmsError::RiskRejected { reason })?;
+        // Only a RAISED quantity is checked: a change that keeps or cuts it
+        // never makes an order bigger than the one already accepted.
+        if request.quantity > order.quantity {
+            let (id, segment) = (order.security_id, order.exchange_segment);
+            self.refuse_above_freeze(id, segment, request.quantity, order.lot_size)?;
+        }
 
         self.order_budget.try_consume_now()?;
 
@@ -1808,6 +1825,7 @@ impl OrderManagementSystem {
             avg_price: delta_price,
             lot_size,
             order_id: order.order_id.clone(),
+            opens_order: old_booked_lots == 0,
         })
     }
 
@@ -2954,7 +2972,9 @@ impl OrderManagementSystem {
     /// `quantity <= freeze_limit` ⇒ delegates to [`Self::place_order`] (never call
     /// `/orders/slicing` under-freeze, U5). `quantity > freeze_limit` ⇒ ONE
     /// `POST /orders/slicing` (`SlicingResponse`), every returned id tracked under
-    /// one correlation_id. Dry-run oversize: `compute_slices` ⇒ N paper orders.
+    /// one correlation_id. Dry-run oversize: `compute_lot_slices` ⇒ N paper
+    /// orders of whole lots. The order limits are charged one per slice. An
+    /// installed freeze book (`freeze_gate`) can only lower `freeze_limit`.
     #[instrument(skip_all, fields(security_id = request.security_id))]
     pub async fn place_order_sliced(
         &mut self,
@@ -2962,6 +2982,7 @@ impl OrderManagementSystem {
         freeze_limit: i64,
     ) -> Result<Vec<String>, OmsError> {
         validation::refuse_corrupt_state_halt(self.halt.as_ref().map(|h| h.cause))?;
+        let freeze_limit = self.tighten_freeze(&request, freeze_limit);
         // Within the freeze limit → the proven single-order flow.
         if !exit_rules::requires_slicing(request.quantity, freeze_limit) {
             let order_id = self.place_order(request).await?;
@@ -2969,9 +2990,10 @@ impl OrderManagementSystem {
         }
 
         // Step 0: plain-order validation + the slice plan (this is also the
-        // typed non-positive-freeze refusal via compute_slices).
+        // typed non-positive-freeze refusal via compute_lot_slices).
         validate_order_fields(&request)?;
-        let slices = exit_rules::compute_slices(request.quantity, freeze_limit)?;
+        let lot = i64::from(request.lot_size);
+        let slices = super::freeze::compute_lot_slices(request.quantity, freeze_limit, lot)?;
 
         validation::check_sliced_book_capacity(
             self.orders.len(),
@@ -2979,52 +3001,13 @@ impl OrderManagementSystem {
             Self::MAX_TRACKED_ORDERS,
         )?;
 
-        // Steps 1+2: rate limiter + circuit breaker.
-        let mut cb_probe = self.check_order_gates()?;
-
-        // Step 3: ONE correlation ID shared by every slice.
-        let correlation_id = self.correlations.next_id();
-        let now_us = now_epoch_us();
+        // Steps 1+2: order limits (one per slice, until Dhan says it counts one
+        // request as one) + circuit breaker.
+        let mut cb_probe = self.check_order_gates_for(slices.len())?;
 
         // ---- DRY-RUN: N paper orders, one per computed slice ----
         if self.dry_run {
-            let mut order_ids = Vec::with_capacity(slices.len());
-            for slice_qty in &slices {
-                self.paper_order_counter = self.paper_order_counter.saturating_add(1);
-                let paper_order_id = format!("PAPER-{}", self.paper_order_counter);
-
-                let order = ManagedOrder {
-                    order_id: paper_order_id.clone(),
-                    correlation_id: correlation_id.clone(),
-                    security_id: request.security_id,
-                    exchange_segment: request.exchange_segment,
-                    transaction_type: request.transaction_type,
-                    order_type: request.order_type,
-                    product_type: request.product_type,
-                    validity: request.validity,
-                    quantity: *slice_qty,
-                    price: request.price,
-                    trigger_price: request.trigger_price,
-                    status: OrderStatus::Confirmed,
-                    traded_qty: 0,
-                    avg_traded_price: 0.0,
-                    lot_size: request.lot_size,
-                    created_at_us: now_us,
-                    updated_at_us: now_us,
-                    needs_reconciliation: false,
-                    modification_count: 0,
-                };
-                self.orders.insert(paper_order_id.as_str(), order);
-                self.total_placed = self.total_placed.saturating_add(1);
-                counter!("tv_orders_placed_total", "mode" => "paper").increment(1);
-                order_ids.push(paper_order_id);
-            }
-            if order_ids.len() > 1 {
-                self.correlations.track_multi_slice(&correlation_id);
-            } else if let Some(first) = order_ids.first() {
-                self.correlations.track(correlation_id, first.clone());
-            }
-
+            let order_ids = self.insert_paper_slices(&request, &slices);
             info!(
                 security_id = request.security_id,
                 quantity = request.quantity,
@@ -3034,6 +3017,10 @@ impl OrderManagementSystem {
             );
             return Ok(order_ids);
         }
+
+        // Step 3: ONE correlation ID shared by every slice.
+        let correlation_id = self.correlations.next_id();
+        let now_us = now_epoch_us();
 
         // LIVE-EXIT-ARM
         // 2026-11-13 (audit B2 finding 8): the same live gates place_order runs
@@ -3478,25 +3465,7 @@ impl OrderManagementSystem {
     /// (modify/cancel) — exempt from `MAX_TRACKED_ORDERS` capacity cap so
     /// protective exits and cancellations are never blocked when full.
     fn check_existing_order_gates(&mut self) -> Result<OwnedHalfOpenProbeGuard, OmsError> {
-        self.order_budget.try_consume_now()?;
-
-        if let Err(err) = self.rate_limiter.check() {
-            self.order_budget.give_back(); // B2 review: nothing sent
-            self.fire_alert(OmsAlert::RateLimitExhausted {
-                limit_type: "per_second".to_string(),
-            });
-            return Err(err);
-        }
-        match self.circuit_breaker.check_owned_guard() {
-            Ok(guard) => Ok(guard),
-            Err(err) => {
-                self.order_budget.give_back(); // B2 review: nothing sent
-                self.fire_alert(OmsAlert::CircuitBreakerOpened {
-                    consecutive_failures: u64::from(self.circuit_breaker.failure_count()),
-                });
-                Err(err)
-            }
-        }
+        self.check_order_gates_for(1)
     }
 
     /// A live order refused by a local gate AFTER the budget and the circuit
@@ -4796,6 +4765,7 @@ mod tests {
             .expect("TRADED update with positive delta must yield a FillEvent"); // APPROVED: test
         assert_eq!(fill.security_id, 52432);
         assert_eq!(fill.fill_lots, 2, "Buy order → positive lots");
+        assert!(fill.opens_order, "the first booked lots open the order");
         assert_eq!(fill.lot_size, 25);
         assert!((fill.avg_price - 245.50).abs() < f64::EPSILON);
         assert_eq!(
@@ -4831,6 +4801,7 @@ mod tests {
             fill2.fill_lots, 1,
             "delta = 50-25 = 25 units = 1 lot — NOT the cumulative 2 lots"
         );
+        assert!(!fill2.opens_order, "a later part of the same order");
         // C1: the slice PRICE is the delta price, not the cumulative VWAP —
         // (50·101 − 25·100) / 25 = 102.0.
         assert!(
@@ -9928,4 +9899,5 @@ mod tests {
     mod b2_tests;
     mod capacity_and_exit_tests;
     mod extreme_permutations_tests;
+    mod freeze_gate_tests;
 }

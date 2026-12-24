@@ -9,11 +9,13 @@
 //! - `GET /feeds` — operator feed-control webpage (turn feeds on/off, single or multiple)
 //! - `GET /api/stats` — QuestDB table counts
 //! - `GET /api/quote/{security_id}` — latest tick for a security (from QuestDB)
+//! - `POST /api/trading/{action}` — the owner's stop, pause, close and resume buttons
 //! - `GET /api/debug/logs/summary` — Claude MCP read-only log summary
 //! - `GET /api/debug/logs/jsonl/latest` — Claude MCP read-only error JSONL
 //! - `GET /api/debug/spill/status` — spill & DLQ disk-health snapshot
 //! - `GET /api/debug/speed-health` — plain-English `/dashboard` evidence JSON
 //! - `GET /api/debug/cas` — O(1) CAS live-capture & ring-search snapshot
+//! - `GET /api/debug/coverage` — latest after-close coverage page, plain text
 //! - `GET /api/debug/cross-verify/latest` — newest saved daily price check against Dhan (`dhan_live_crossverify_daily`)
 //!
 //! # AWS-lifecycle PR #7d (2026-05-19) — frontend retired
@@ -220,6 +222,18 @@ pub fn build_router_with_auth(
     // Kept for the F&O stocks route below; `auth_config` itself moves into
     // `debug_routes`.
     let fno_auth_config = auth_config.clone();
+    let halt_auth_config = auth_config.clone();
+    // The owner's trading buttons (practice trading only). No limiter: a stop
+    // must never be turned away for being pressed twice.
+    let trading_routes: Router<SharedAppState> = Router::new()
+        .route(
+            "/api/trading/{action}",
+            axum::routing::post(handlers::trading_control::trading_control),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            auth_config.clone(),
+            middleware::require_configured_bearer_auth,
+        ));
     let debug_routes: Router<SharedAppState> = Router::new()
         // Autonomous-ops Layer 1 (observability): read-only log access
         // for Claude MCP / remote sessions.
@@ -253,6 +267,12 @@ pub fn build_router_with_auth(
         .route(
             "/api/debug/cas",
             axum::routing::get(handlers::cas_debug::cas_debug),
+        )
+        // What the app wanted to record today and what it missed, by name:
+        // the after-close coverage page, plain text, written by the app.
+        .route(
+            "/api/debug/coverage",
+            axum::routing::get(handlers::coverage::coverage_latest),
         )
         .route_layer(axum::middleware::from_fn_with_state(
             auth_config,
@@ -371,6 +391,18 @@ pub fn build_router_with_auth(
             fno_auth_config,
             middleware::require_configured_bearer_auth,
         ));
+    // The market-wide halt state and the owner's command to it. Changes only
+    // the halt state; no order, no feed toggle.
+    let market_halt_routes: Router<SharedAppState> = Router::new()
+        .route(
+            "/api/market-halt",
+            axum::routing::get(handlers::market_halt::get_market_halt)
+                .post(handlers::market_halt::set_market_halt),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            halt_auth_config,
+            middleware::require_configured_bearer_auth,
+        ));
     // The 4 `/api/debug/*` routes live on `debug_routes` above (bearer-auth
     // gated, security trim 2026-07-04) — no longer on the public router.
     //
@@ -384,8 +416,10 @@ pub fn build_router_with_auth(
     public_routes
         .merge(limited_public_routes)
         .merge(fno_stocks_routes)
+        .merge(market_halt_routes)
         .merge(debug_routes)
         .merge(protected_routes)
+        .merge(trading_routes)
         .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(
             tower::ServiceBuilder::new()

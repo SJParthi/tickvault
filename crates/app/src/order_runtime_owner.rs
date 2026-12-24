@@ -1,0 +1,262 @@
+//! The order runtime's half of the owner's trading buttons, on its 1 s
+//! housekeeping tick (practice trading only).
+//!
+//! It is level-triggered, so a press survives a runtime respawn and nothing
+//! can be lost in a queue: each tick reads the owner's state and
+//!
+//! - while stopped: halts the risk engine once per press (which sends the
+//!   existing risk halt message unless trading was already halted; the press
+//!   itself is the `owner_stop` audit row) and cancels open ENTRY orders;
+//!   exits are left alone;
+//! - after a resume: ends that halt and no other;
+//! - while a close-everything is pending: decides whether it ended. The
+//!   exits themselves come from the live paper chain
+//!   (`LiveFillChain::close_for_owner`), which owns the live prices; the
+//!   chain is first told every position this book holds, so one restored
+//!   after a restart is closed too;
+//! - reports what it holds, so the button's answer is read back, never
+//!   assumed.
+//!
+//! Switched off: one load.
+
+use std::time::{Duration, Instant};
+
+use tickvault_common::constants::{IST_UTC_OFFSET_NANOS, IST_UTC_OFFSET_SECONDS_I64};
+use tickvault_common::error_code::ErrorCode;
+use tickvault_common::order_types::TransactionType;
+use tickvault_common::owner_control::{CloseOutcome, RuntimeHalt, RuntimeReport};
+use tickvault_storage::order_audit_persistence::OrderAuditEvent;
+use tickvault_storage::owner_action_audit::{OwnerActionNote, record_owner_action};
+use tickvault_trading::oms::OrderManagementSystem;
+use tickvault_trading::risk::engine::RiskEngine;
+use tickvault_trading::risk::types::RiskBreach;
+use tracing::{error, info, warn};
+
+use super::{BookState, RuntimeCtx, reset_epoch_at};
+use crate::live_fill::chain::PositionReport;
+
+/// A close-everything still open after this long is reported.
+const CLOSE_OVERDUE_SECS: i64 = 60;
+/// Between two tries to save the owner's state after a failed write.
+const SAVE_RETRY_SECS: u64 = 30;
+const NANOS_PER_SEC: i64 = 1_000_000_000;
+
+/// What the runtime remembers between ticks.
+#[derive(Debug, Default)]
+pub(super) struct OwnerSync {
+    /// The first tick has run.
+    started: bool,
+    /// The press the risk engine was halted for.
+    halted_for: Option<u64>,
+    /// The close the chain was told the held positions for.
+    told_for: Option<i64>,
+    /// The close whose overdue line was written.
+    overdue_for: Option<i64>,
+    last_save: Option<Instant>,
+}
+
+/// How a pending close ended, `None` while it has not. `day_over`: the daily
+/// reset passed since the press. `book_known`: the paper book was not lost
+/// to an unreadable safety file, so an empty book really is flat. O(1).
+fn close_outcome(
+    day_over: bool,
+    book_known: bool,
+    open_positions: usize,
+    open_entries: usize,
+) -> Option<CloseOutcome> {
+    if day_over {
+        Some(CloseOutcome::ClearedByDailyReset)
+    } else if book_known && open_positions == 0 && open_entries == 0 {
+        Some(CloseOutcome::Flat)
+    } else {
+        None
+    }
+}
+
+/// Why trading is halted, as the owner's resume needs to know it. O(1).
+fn halt_of(risk: &RiskEngine, oms: &OrderManagementSystem) -> RuntimeHalt {
+    if oms.is_order_halted() {
+        return RuntimeHalt::Other;
+    }
+    match (risk.is_halted(), risk.halt_reason()) {
+        (false, _) => RuntimeHalt::None,
+        (true, Some(RiskBreach::ManualHalt)) => RuntimeHalt::Owner,
+        (true, _) => RuntimeHalt::Other,
+    }
+}
+
+/// Ids of the open orders that would open or grow a position. O(active
+/// orders), usually none.
+fn open_entry_ids(oms: &OrderManagementSystem, risk: &RiskEngine) -> Vec<String> {
+    oms.active_orders_iter()
+        .filter(|o| {
+            let net = risk.net_lots_for_in_segment(o.security_id, o.exchange_segment);
+            let reduces = match o.transaction_type {
+                TransactionType::Sell => net > 0,
+                TransactionType::Buy => net < 0,
+            };
+            !reduces
+        })
+        .map(|o| o.order_id.clone())
+        .collect()
+}
+
+/// Tells the chain every open position of the paper book, so the
+/// close-everything also reaches one the chain never sent (restored after a
+/// restart). Uses the chain's own position-report channel, so it stays in
+/// order with the reports of the orders in flight, and repeating it changes
+/// nothing. `false` when a report found no room. O(positions tracked today),
+/// once per close.
+fn tell_chain_what_is_held(risk: &RiskEngine, ctx: &RuntimeCtx) -> bool {
+    let Some(tx) = ctx.live_fill_positions.as_ref() else {
+        return true;
+    };
+    let mut all = true;
+    for (security_id, segment) in risk.position_keys() {
+        let Some(p) = risk.position_in_segment(security_id, segment) else {
+            continue;
+        };
+        if p.net_lots == 0 {
+            continue;
+        }
+        let report = PositionReport {
+            signal_id: None,
+            security_id,
+            segment: segment.binary_code(),
+            expected_shares: 0,
+            runtime_net_shares: i64::from(p.net_lots).saturating_mul(i64::from(p.lot_size.max(1))),
+            runtime_before_shares: None,
+        };
+        all &= tx.try_send(report).is_ok();
+    }
+    all
+}
+
+/// One tick (see the module doc). Cold: once a second.
+pub(super) async fn drive_owner(
+    sync: &mut OwnerSync,
+    oms: &mut OrderManagementSystem,
+    risk: &mut RiskEngine,
+    book: &mut BookState,
+    ctx: &RuntimeCtx,
+    now_utc_secs: i64,
+) {
+    let owner = ctx.owner;
+    if !owner.is_enabled() {
+        return;
+    }
+    let seq = owner.seq();
+    if owner.is_stopped() {
+        if sync.halted_for != Some(seq) {
+            risk.manual_halt();
+            sync.halted_for = Some(seq);
+        }
+        for id in open_entry_ids(oms, risk) {
+            // Tried again next tick if a rate or budget gate refuses it.
+            if let Err(err) = oms.cancel_order(&id).await {
+                warn!(?err, order_id = %id, "owner stop: an open paper entry was not cancelled yet");
+            }
+            book.sync_pending_paper_order(oms, &id, None);
+        }
+    } else if (sync.halted_for.take().is_some() || (!sync.started && seq > 0))
+        && risk.release_manual_halt()
+    {
+        // The first tick also covers a restart just after a resume, with the
+        // owner's halt still in the safety file. A loss breach the stop was
+        // covering halts again at once.
+        risk.evaluate_daily_loss_halt();
+    }
+    sync.started = true;
+
+    let now_ist = now_utc_secs
+        .saturating_add(IST_UTC_OFFSET_SECONDS_I64)
+        .saturating_mul(NANOS_PER_SEC);
+    if let Some(asked) = owner.close_pending() {
+        if sync.told_for != Some(asked) && tell_chain_what_is_held(risk, ctx) {
+            sync.told_for = Some(asked);
+        }
+        drive_close(sync, oms, risk, ctx, asked, now_utc_secs, now_ist);
+    }
+
+    let save_due = sync
+        .last_save
+        .is_none_or(|t| t.elapsed() >= Duration::from_secs(SAVE_RETRY_SECS));
+    if owner.needs_save() && save_due {
+        sync.last_save = Some(Instant::now());
+        let _save = tokio::task::spawn_blocking(move || {
+            if !owner.retry_save() {
+                error!(
+                    code = ErrorCode::OrderReady01GateRefused.code_str(),
+                    source = "owner_control_not_saved",
+                    "the owner's trading buttons: the state could not be saved; it holds in \
+                     memory only and is tried again"
+                );
+            }
+        });
+    }
+
+    owner.note_runtime(RuntimeReport {
+        at_ist_ns: now_ist,
+        seq,
+        halt: halt_of(risk, oms),
+        loss_limit_broken: risk.daily_loss_limit_broken(),
+        open_positions: u32::try_from(risk.open_position_count()).unwrap_or(u32::MAX),
+    });
+}
+
+/// The close-everything half of [`drive_owner`]: ends it when the book reads
+/// flat or the day was reset, and reports it once when it is overdue.
+fn drive_close(
+    sync: &mut OwnerSync,
+    oms: &OrderManagementSystem,
+    risk: &RiskEngine,
+    ctx: &RuntimeCtx,
+    asked_ist_ns: i64,
+    now_utc_secs: i64,
+    now_ist_ns: i64,
+) {
+    let asked_utc_secs = asked_ist_ns
+        .saturating_sub(IST_UTC_OFFSET_NANOS)
+        .div_euclid(NANOS_PER_SEC);
+    let day_over = reset_epoch_at(&ctx.calendar, asked_utc_secs)
+        != reset_epoch_at(&ctx.calendar, now_utc_secs);
+    let open = risk.open_position_count();
+    let book_known = risk.halt_reason() != Some(RiskBreach::CorruptSafetyState);
+    let ended = close_outcome(day_over, book_known, open, open_entry_ids(oms, risk).len());
+    let Some(outcome) = ended else {
+        let waited = now_ist_ns.saturating_sub(asked_ist_ns) / NANOS_PER_SEC;
+        if waited >= CLOSE_OVERDUE_SECS && sync.overdue_for != Some(asked_ist_ns) {
+            sync.overdue_for = Some(asked_ist_ns);
+            error!(
+                code = ErrorCode::OrderReady01GateRefused.code_str(),
+                source = "owner_close_incomplete",
+                open_positions = open,
+                waited_secs = waited,
+                "close everything: paper positions are still open; an instrument with no \
+                 live price or no buyers, or with the paper chain off or the market \
+                 closed, cannot be closed (practice only)"
+            );
+        }
+        return;
+    };
+    if !ctx.owner.finish_close(asked_ist_ns, outcome, now_ist_ns) {
+        return;
+    }
+    info!(?outcome, open_positions = open, "close everything ended");
+    let questdb = ctx.config.questdb.clone();
+    let note = OwnerActionNote {
+        at_ist_nanos: now_ist_ns,
+        event: OrderAuditEvent::OwnerCloseEnded,
+        request_id: format!("close-{asked_ist_ns}"),
+        ok: outcome == CloseOutcome::Flat,
+        detail: format!("outcome={outcome:?} open_positions={open}"),
+    };
+    // Never under this crate's tests: they have no database to write to.
+    if !cfg!(test) {
+        let _audit = tokio::spawn(async move { record_owner_action(&questdb, note).await });
+    }
+}
+
+#[cfg(test)]
+#[path = "order_runtime_owner_tests.rs"]
+mod tests;

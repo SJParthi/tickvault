@@ -124,6 +124,7 @@ impl LiveIngest {
             self.feed_time
                 .note_index_tick(tick.exchange_timestamp, frame.received_at_nanos);
         }
+        crate::market_halt::INPUTS.note_tick(tick, frame.received_at_nanos);
         if let Some(raw) = raw_last_trade_time(packet) {
             self.ltt
                 .observe(segment, tick.security_id, raw, frame.received_at_nanos);

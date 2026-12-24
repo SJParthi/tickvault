@@ -474,6 +474,35 @@ fn test_a_torn_file_gets_a_new_name() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A full disk makes a file and refuses its header, twice a second: the empty
+/// file must not keep its name, or 1,000 tries use up the day's names, and a
+/// part already found torn is not read again on every try.
+#[test]
+fn test_regression_a_full_disk_does_not_use_up_the_days_file_names() {
+    let d = dir("names");
+    let empty = d.join("copy-decisions-1.tvcd");
+    std::fs::write(&empty, b"").expect("empty file");
+    let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+    assert!(keep_if_started(&empty, Err(full)).is_err());
+    assert!(!empty.exists(), "the name is free again");
+    std::fs::write(&empty, b"header").expect("file");
+    assert!(keep_if_started(&empty, Ok(())).is_ok());
+    assert!(empty.exists());
+    std::fs::remove_file(&empty).expect("clean");
+
+    let mut files = DecisionFiles::new(d.clone(), "c");
+    files.write(&[SEQ0], None);
+    let day = ist_day_of_seq(SEQ0);
+    let path = list_local_files(&d).expect("list")[0].1.clone();
+    let whole = std::fs::read(&path).expect("read");
+    std::fs::write(&path, &whole[..whole.len() - 1]).expect("tear");
+    files.open = None;
+    files.write(&[SEQ0 + 1], None);
+    assert_eq!(files.first_whole_part, (day, 1), "part 0 is not read again");
+    assert_eq!(read_all(&d).verdict(SEQ0 + 1), CopyVerdict::Kept);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn test_cold_key_sits_beside_the_raw_frames_and_is_recognised() {
     let p = Path::new("data/copy-decisions/2026-12-28/copy-decisions-17.tvcd");

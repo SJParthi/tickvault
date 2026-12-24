@@ -1,0 +1,834 @@
+//! The owner's trading buttons: stop all, pause one strategy, close
+//! everything, resume (practice trading only).
+//!
+//! One process-wide [`OWNER`] holds the owner's decisions. The API sets them,
+//! the live paper chain and the order runtime read them, and a small file
+//! ([`OWNER_CONTROL_PATH`]) keeps them across restarts and across the 16:00
+//! daily reset: a stop stays a stop until the owner resumes.
+//!
+//! # The entry gate
+//!
+//! Each gate is one `AtomicI64`, the earliest decision time (IST epoch
+//! nanoseconds) that may still open a trade: `i64::MAX` while stopped or
+//! paused, the resume instant after a resume, `0` when never used. So one
+//! load and one compare answer both "is it stopped" and "was this signal
+//! decided before the owner pressed resume" (an old signal never fires on
+//! resume). [`OwnerControl::entry_block`] reads two of them: O(1), no lock,
+//! no allocation. It is asked per order decision, never per tick, and only
+//! for entries: an exit is never asked.
+//!
+//! # Fails closed
+//!
+//! * A file that is present but cannot be read or checked starts STOPPED.
+//! * A stop takes effect in memory first; if it cannot be saved the answer
+//!   says so and the save is tried again.
+//! * A resume is saved first; if that fails the stop stays.
+//! * A resume names the press it answers (`seq`): one that arrives late, for
+//!   an older stop, never releases a newer one.
+//! * A resume is refused while the order runtime is silent, halted for
+//!   another reason, or still over the daily loss limit.
+//!
+//! Off by default (`[trading_control] enabled = false`): every gate reads
+//! `0`, nothing is blocked and every command is refused.
+
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
+
+use serde::{Deserialize, Serialize};
+
+/// The state file, beside the app's other small state files.
+pub const OWNER_CONTROL_PATH: &str = "data/state/owner-control.json";
+/// Strategies (by recipe name) one process can tell apart.
+pub const MAX_STRATEGY_SLOTS: usize = 32;
+/// Longest strategy name accepted.
+pub const MAX_RECIPE_NAME_BYTES: usize = 64;
+/// Longest request id accepted.
+pub const MAX_REQUEST_ID_BYTES: usize = 64;
+/// How old the order runtime's last report may be before it counts as
+/// silent. It reports once a second.
+pub const RUNTIME_SILENT_SECS: i64 = 5;
+/// Request ids remembered, so a repeated press is harmless.
+const RECENT_REQUESTS: usize = 64;
+/// Largest state file read.
+const MAX_FILE_BYTES: u64 = 64 * 1024;
+const DOC_VERSION: u32 = 1;
+const NANOS_PER_SEC: i64 = 1_000_000_000;
+/// A gate value no decision time can reach.
+const BLOCKED: i64 = i64::MAX;
+
+/// Why an entry is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryBlock {
+    /// The owner stopped all new trades (or this signal is older than the
+    /// owner's resume).
+    StoppedAll,
+    /// The owner paused this strategy (or the signal is older than its
+    /// resume, or the strategy has no slot).
+    Paused,
+}
+
+/// One press.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// No new trades.
+    Stop,
+    /// Stop, then close every open paper position.
+    CloseAll,
+    /// Allow new trades again; `seq` is the state the owner was looking at.
+    Resume { seq: u64 },
+    /// No new trades from one strategy.
+    Pause { recipe: String },
+    /// Allow one strategy again.
+    Unpause { recipe: String, seq: u64 },
+}
+
+impl Action {
+    /// The action's name on the wire and in the audit row.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Stop => "stop",
+            Self::CloseAll => "close-all",
+            Self::Resume { .. } => "resume",
+            Self::Pause { .. } => "pause",
+            Self::Unpause { .. } => "unpause",
+        }
+    }
+
+    /// The strategy named, or `all`.
+    #[must_use]
+    pub fn scope(&self) -> &str {
+        match self {
+            Self::Pause { recipe } | Self::Unpause { recipe, .. } => recipe,
+            _ => "all",
+        }
+    }
+}
+
+/// Why a press was refused. Nothing changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// `[trading_control] enabled = false`.
+    SwitchedOff,
+    /// The app has not read the state file yet.
+    NotReady,
+    BadRequestId,
+    BadStrategyName,
+    /// The state changed since the owner's page was loaded.
+    StaleView,
+    /// Nothing to resume.
+    NotStopped,
+    /// No room for another strategy name.
+    TooManyStrategies,
+    /// The order runtime has not reported in the last seconds.
+    RuntimeSilent,
+    /// Trading is also halted for a reason the owner's resume may not clear.
+    HaltedForOtherReason,
+    /// The day's loss is still over the limit.
+    LossLimitBroken,
+    /// The resume could not be saved, so the stop stays.
+    NotSaved,
+}
+
+impl Refusal {
+    /// The plain words shown to the owner.
+    #[must_use]
+    pub const fn plain(self) -> &'static str {
+        match self {
+            Self::SwitchedOff => "The trading buttons are switched off in the app's settings.",
+            Self::NotReady => "The app is still starting. Try again in a minute.",
+            Self::BadRequestId => "The request had no valid id. Reload the page and try again.",
+            Self::BadStrategyName => "That is not a valid strategy name.",
+            Self::StaleView => {
+                "The state changed since this page was loaded. Press Check, then try again."
+            }
+            Self::NotStopped => "Nothing to resume: it is not stopped.",
+            Self::TooManyStrategies => "Too many strategy names are in use.",
+            Self::RuntimeSilent => {
+                "Not resumed: the order engine is not answering, so its state is unknown."
+            }
+            Self::HaltedForOtherReason => {
+                "Not resumed: trading is also halted for a safety reason that this button cannot clear."
+            }
+            Self::LossLimitBroken => "Not resumed: today's loss is still over the daily limit.",
+            Self::NotSaved => "Not resumed: the change could not be saved, so the stop stays.",
+        }
+    }
+}
+
+/// How a close-everything ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseOutcome {
+    /// The paper book was read as flat.
+    Flat,
+    /// The daily reset cleared the paper book before every position was
+    /// closed. Not a close.
+    ClearedByDailyReset,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StopRecord {
+    pub since_ist_ns: i64,
+    /// `owner`, or `state_file_unreadable`.
+    pub cause: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloseRecord {
+    pub requested_ist_ns: i64,
+    /// Open positions when pressed; `None` when the runtime was silent.
+    pub open_at_request: Option<u32>,
+    pub outcome: Option<CloseOutcome>,
+    pub finished_ist_ns: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PauseRecord {
+    pub recipe: String,
+    pub since_ist_ns: i64,
+}
+
+/// What the state file holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlDoc {
+    pub version: u32,
+    /// Moves on every press that changed something.
+    pub seq: u64,
+    pub stop: Option<StopRecord>,
+    pub close: Option<CloseRecord>,
+    pub paused: Vec<PauseRecord>,
+    /// The newest request ids, oldest first.
+    pub recent: Vec<String>,
+}
+
+/// What a press did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Applied {
+    /// This request id was already answered; nothing changed.
+    pub repeated: bool,
+    pub seq: u64,
+    /// The new state is on disk.
+    pub saved: bool,
+    /// A resume ended a close-everything that had not finished.
+    pub close_dropped: bool,
+}
+
+/// Why trading is halted in the risk engine, as the runtime reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeHalt {
+    None,
+    /// Only the owner's own stop.
+    Owner,
+    /// A loss limit, a safety-file fault, a capacity limit or an order-side
+    /// halt.
+    Other,
+}
+
+impl RuntimeHalt {
+    const fn code(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Owner => 1,
+            Self::Other => 2,
+        }
+    }
+
+    const fn of_code(code: u8) -> Self {
+        match code {
+            0 => Self::None,
+            1 => Self::Owner,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// The order runtime's once-a-second report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimeReport {
+    pub at_ist_ns: i64,
+    /// The newest press the runtime has acted on.
+    pub seq: u64,
+    pub halt: RuntimeHalt,
+    pub loss_limit_broken: bool,
+    pub open_positions: u32,
+}
+
+/// What the state file read said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadedDoc {
+    Absent,
+    Doc(Box<ControlDoc>),
+    Unreadable(String),
+}
+
+/// A copy of the owner's state for the status answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    pub enabled: bool,
+    pub ready: bool,
+    /// Every change so far is on disk.
+    pub saved: bool,
+    pub doc: ControlDoc,
+}
+
+#[derive(Debug)]
+struct Inner {
+    doc: ControlDoc,
+    path: Option<PathBuf>,
+    unsaved: bool,
+    /// Gate values while not blocked: the last resume instants.
+    all_open_from: i64,
+    slot_open_from: [i64; MAX_STRATEGY_SLOTS],
+}
+
+/// The owner's decisions. See the module doc.
+#[derive(Debug)]
+pub struct OwnerControl {
+    enabled: AtomicBool,
+    ready: AtomicBool,
+    all_gate: AtomicI64,
+    slot_gates: [AtomicI64; MAX_STRATEGY_SLOTS],
+    slot_names: [OnceLock<String>; MAX_STRATEGY_SLOTS],
+    /// Slots whose strategy a chain in this process runs.
+    slot_running: [AtomicBool; MAX_STRATEGY_SLOTS],
+    /// The instant of an unfinished close-everything, `0` for none.
+    close_from: AtomicI64,
+    seq: AtomicU64,
+    unsaved: AtomicBool,
+    rt_at: AtomicI64,
+    rt_seq: AtomicU64,
+    rt_halt: AtomicU8,
+    rt_loss: AtomicBool,
+    rt_open: AtomicU32,
+    inner: Mutex<Inner>,
+}
+
+/// The process-wide state every production reader uses.
+pub static OWNER: OwnerControl = OwnerControl::new();
+
+impl Default for OwnerControl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OwnerControl {
+    /// Switched off, nothing blocked.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            enabled: AtomicBool::new(false),
+            ready: AtomicBool::new(false),
+            all_gate: AtomicI64::new(0),
+            slot_gates: [const { AtomicI64::new(0) }; MAX_STRATEGY_SLOTS],
+            slot_names: [const { OnceLock::new() }; MAX_STRATEGY_SLOTS],
+            slot_running: [const { AtomicBool::new(false) }; MAX_STRATEGY_SLOTS],
+            close_from: AtomicI64::new(0),
+            seq: AtomicU64::new(0),
+            unsaved: AtomicBool::new(false),
+            rt_at: AtomicI64::new(0),
+            rt_seq: AtomicU64::new(0),
+            rt_halt: AtomicU8::new(0),
+            rt_loss: AtomicBool::new(false),
+            rt_open: AtomicU32::new(0),
+            inner: Mutex::new(Inner {
+                doc: ControlDoc {
+                    version: DOC_VERSION,
+                    seq: 0,
+                    stop: None,
+                    close: None,
+                    paused: Vec::new(),
+                    recent: Vec::new(),
+                },
+                path: None,
+                unsaved: false,
+                all_open_from: 0,
+                slot_open_from: [0; MAX_STRATEGY_SLOTS],
+            }),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Reads the state file and switches the buttons on. A file that cannot
+    /// be read or checked starts stopped. Cold, once at boot, before the
+    /// first order. Returns what the file said.
+    pub fn load(&self, path: &Path, now_ist_ns: i64) -> LoadedDoc {
+        let loaded = read_doc(path);
+        let mut inner = self.lock();
+        inner.path = Some(path.to_path_buf());
+        match &loaded {
+            LoadedDoc::Absent => {}
+            LoadedDoc::Doc(doc) => inner.doc = (**doc).clone(),
+            LoadedDoc::Unreadable(_) => {
+                inner.doc = ControlDoc {
+                    version: DOC_VERSION,
+                    // Above any sequence an open page can be holding.
+                    seq: u64::try_from(now_ist_ns.div_euclid(NANOS_PER_SEC)).unwrap_or(1),
+                    stop: Some(StopRecord {
+                        since_ist_ns: now_ist_ns,
+                        cause: "state_file_unreadable".to_owned(),
+                    }),
+                    ..ControlDoc::default()
+                };
+            }
+        }
+        // A name past the last slot cannot be blocked by itself: stop all.
+        let paused: Vec<String> = inner.doc.paused.iter().map(|p| p.recipe.clone()).collect();
+        if paused.iter().any(|r| self.strategy_slot(r).is_none()) && inner.doc.stop.is_none() {
+            inner.doc.stop = Some(StopRecord {
+                since_ist_ns: now_ist_ns,
+                cause: "too_many_paused_strategies".to_owned(),
+            });
+        }
+        self.publish(&inner);
+        self.enabled.store(true, Ordering::Release);
+        self.ready.store(true, Ordering::Release);
+        loaded
+    }
+
+    /// Whether the buttons are switched on.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    /// The slot of strategy `recipe`, taking a free one on first use. `None`
+    /// when all [`MAX_STRATEGY_SLOTS`] are taken by other names. O(slots),
+    /// cold: once per chain start and per paper order in the runtime.
+    pub fn strategy_slot(&self, recipe: &str) -> Option<usize> {
+        for (i, name) in self.slot_names.iter().enumerate() {
+            if name.get_or_init(|| recipe.to_owned()) == recipe {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// [`Self::strategy_slot`] for a strategy that starts running here. Cold,
+    /// once per chain start.
+    pub fn register_strategy(&self, recipe: &str) -> Option<usize> {
+        let slot = self.strategy_slot(recipe);
+        if let Some(running) = slot.and_then(|s| self.slot_running.get(s)) {
+            running.store(true, Ordering::Release);
+        }
+        slot
+    }
+
+    /// Whether a strategy of this name runs in this process, so a mistyped
+    /// name is told to the owner. O(slots), cold; takes no slot.
+    #[must_use]
+    pub fn is_running(&self, recipe: &str) -> bool {
+        self.slot_names
+            .iter()
+            .zip(&self.slot_running)
+            .any(|(n, r)| n.get().is_some_and(|n| n == recipe) && r.load(Ordering::Acquire))
+    }
+
+    /// Why an ENTRY of the strategy in `slot`, decided at `decided_ist_ns`,
+    /// may not go out; `None` lets it go. `slot` is `None` when the strategy
+    /// has no slot, which is refused while the buttons are on. Never ask it
+    /// for an exit. Two loads and two compares, O(1), no allocation.
+    #[inline]
+    #[must_use]
+    pub fn entry_block(&self, slot: Option<usize>, decided_ist_ns: i64) -> Option<EntryBlock> {
+        if decided_ist_ns < self.all_gate.load(Ordering::Acquire) {
+            return Some(EntryBlock::StoppedAll);
+        }
+        match slot.and_then(|s| self.slot_gates.get(s)) {
+            Some(gate) => {
+                (decided_ist_ns < gate.load(Ordering::Acquire)).then_some(EntryBlock::Paused)
+            }
+            None => self.is_enabled().then_some(EntryBlock::Paused),
+        }
+    }
+
+    /// Whether all new trades are stopped. One load.
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        self.all_gate.load(Ordering::Acquire) == BLOCKED
+    }
+
+    /// The newest press. One load.
+    #[must_use]
+    pub fn seq(&self) -> u64 {
+        self.seq.load(Ordering::Acquire)
+    }
+
+    /// When an unfinished close-everything was pressed. One load.
+    #[inline]
+    #[must_use]
+    pub fn close_pending(&self) -> Option<i64> {
+        Some(self.close_from.load(Ordering::Acquire)).filter(|at| *at != 0)
+    }
+
+    /// Whether a change still has to reach the disk. One load.
+    #[must_use]
+    pub fn needs_save(&self) -> bool {
+        self.unsaved.load(Ordering::Acquire)
+    }
+
+    /// Writes the state file again after a failed write. Blocking; call off
+    /// the runtime workers. `true` when the state is on disk.
+    pub fn retry_save(&self) -> bool {
+        let mut inner = self.lock();
+        if inner.unsaved {
+            save_inner(&mut inner);
+            self.unsaved.store(inner.unsaved, Ordering::Release);
+        }
+        !inner.unsaved
+    }
+
+    /// Records the order runtime's report. A few stores, once a second.
+    pub fn note_runtime(&self, r: RuntimeReport) {
+        self.rt_halt.store(r.halt.code(), Ordering::Relaxed);
+        self.rt_loss.store(r.loss_limit_broken, Ordering::Relaxed);
+        self.rt_open.store(r.open_positions, Ordering::Relaxed);
+        self.rt_seq.store(r.seq, Ordering::Release);
+        self.rt_at.store(r.at_ist_ns, Ordering::Release);
+    }
+
+    /// The runtime's last report, or `None` when it is older than
+    /// [`RUNTIME_SILENT_SECS`] (or stamped ahead of the clock by more).
+    #[must_use]
+    pub fn runtime(&self, now_ist_ns: i64) -> Option<RuntimeReport> {
+        let at_ist_ns = self.rt_at.load(Ordering::Acquire);
+        let limit = RUNTIME_SILENT_SECS.saturating_mul(NANOS_PER_SEC);
+        if at_ist_ns == 0 || now_ist_ns.saturating_sub(at_ist_ns).saturating_abs() > limit {
+            return None;
+        }
+        Some(RuntimeReport {
+            at_ist_ns,
+            seq: self.rt_seq.load(Ordering::Acquire),
+            halt: RuntimeHalt::of_code(self.rt_halt.load(Ordering::Relaxed)),
+            loss_limit_broken: self.rt_loss.load(Ordering::Relaxed),
+            open_positions: self.rt_open.load(Ordering::Relaxed),
+        })
+    }
+
+    /// The runtime's word on an unfinished close-everything pressed at
+    /// `requested_ist_ns`. Saved by the next [`Self::retry_save`]. `true`
+    /// when it ended that close. Never waits: a press or a save stuck on a
+    /// slow disk holds the lock, and the order runtime asks again next second.
+    pub fn finish_close(
+        &self,
+        requested_ist_ns: i64,
+        outcome: CloseOutcome,
+        now_ist_ns: i64,
+    ) -> bool {
+        let mut inner = match self.inner.try_lock() {
+            Ok(inner) => inner,
+            Err(TryLockError::Poisoned(held)) => held.into_inner(),
+            Err(TryLockError::WouldBlock) => return false,
+        };
+        let ended = match inner.doc.close.as_mut() {
+            Some(c) if c.outcome.is_none() && c.requested_ist_ns == requested_ist_ns => {
+                c.outcome = Some(outcome);
+                c.finished_ist_ns = Some(now_ist_ns);
+                true
+            }
+            _ => false,
+        };
+        if ended {
+            inner.unsaved = true;
+            self.publish(&inner);
+        }
+        ended
+    }
+
+    /// The owner's state. Takes the lock a save may hold, so call it off the
+    /// runtime workers.
+    #[must_use]
+    pub fn snapshot(&self) -> Snapshot {
+        let inner = self.lock();
+        Snapshot {
+            enabled: self.is_enabled(),
+            ready: self.ready.load(Ordering::Acquire),
+            saved: !inner.unsaved,
+            doc: inner.doc.clone(),
+        }
+    }
+
+    /// Carries out one press. Blocking (it writes the state file); call it
+    /// off the runtime workers.
+    ///
+    /// # Errors
+    /// The reason nothing changed.
+    pub fn apply(
+        &self,
+        action: &Action,
+        request_id: &str,
+        now_ist_ns: i64,
+    ) -> Result<Applied, Refusal> {
+        if !self.is_enabled() {
+            return Err(Refusal::SwitchedOff);
+        }
+        if !self.ready.load(Ordering::Acquire) {
+            return Err(Refusal::NotReady);
+        }
+        if !valid_token(request_id, MAX_REQUEST_ID_BYTES) {
+            return Err(Refusal::BadRequestId);
+        }
+        // A stop must not wait for a save another press is stuck in: close
+        // the gate first. The lock below settles it either way.
+        if matches!(action, Action::Stop | Action::CloseAll) {
+            self.all_gate.store(BLOCKED, Ordering::Release);
+        }
+        let mut inner = self.lock();
+        if inner.doc.recent.iter().any(|r| r == request_id) {
+            self.publish(&inner);
+            return Ok(Applied {
+                repeated: true,
+                seq: inner.doc.seq,
+                saved: !inner.unsaved,
+                close_dropped: false,
+            });
+        }
+        let mut next = inner.doc.clone();
+        next.version = DOC_VERSION;
+        next.seq = next.seq.saturating_add(1);
+        if next.recent.len() >= RECENT_REQUESTS {
+            let extra = next.recent.len() + 1 - RECENT_REQUESTS;
+            next.recent.drain(..extra);
+        }
+        next.recent.push(request_id.to_owned());
+        match action {
+            Action::Stop | Action::CloseAll => {
+                next.stop.get_or_insert_with(|| StopRecord {
+                    since_ist_ns: now_ist_ns,
+                    cause: "owner".to_owned(),
+                });
+                let pending = next.close.as_ref().is_some_and(|c| c.outcome.is_none());
+                if *action == Action::CloseAll && !pending {
+                    next.close = Some(CloseRecord {
+                        requested_ist_ns: now_ist_ns,
+                        open_at_request: self.runtime(now_ist_ns).map(|r| r.open_positions),
+                        outcome: None,
+                        finished_ist_ns: None,
+                    });
+                }
+                Ok(self.commit(&mut inner, next))
+            }
+            Action::Pause { recipe } => {
+                if !valid_token(recipe, MAX_RECIPE_NAME_BYTES) {
+                    return Err(Refusal::BadStrategyName);
+                }
+                if self.strategy_slot(recipe).is_none() {
+                    return Err(Refusal::TooManyStrategies);
+                }
+                if !next.paused.iter().any(|p| p.recipe == *recipe) {
+                    next.paused.push(PauseRecord {
+                        recipe: recipe.clone(),
+                        since_ist_ns: now_ist_ns,
+                    });
+                }
+                Ok(self.commit(&mut inner, next))
+            }
+            Action::Resume { seq } => {
+                if *seq != inner.doc.seq {
+                    return Err(Refusal::StaleView);
+                }
+                if next.stop.is_none() {
+                    return Err(Refusal::NotStopped);
+                }
+                self.may_resume(now_ist_ns)?;
+                let close_dropped = next.close.as_ref().is_some_and(|c| c.outcome.is_none());
+                next.stop = None;
+                next.close = None;
+                self.commit_release(&mut inner, next, |i| i.all_open_from = now_ist_ns)
+                    .map(|a| Applied { close_dropped, ..a })
+            }
+            Action::Unpause { recipe, seq } => {
+                if !valid_token(recipe, MAX_RECIPE_NAME_BYTES) {
+                    return Err(Refusal::BadStrategyName);
+                }
+                if *seq != inner.doc.seq {
+                    return Err(Refusal::StaleView);
+                }
+                let Some(at) = next.paused.iter().position(|p| p.recipe == *recipe) else {
+                    return Err(Refusal::NotStopped);
+                };
+                next.paused.remove(at);
+                let slot = self.strategy_slot(recipe);
+                self.commit_release(&mut inner, next, |i| {
+                    if let Some(from) = slot.and_then(|s| i.slot_open_from.get_mut(s)) {
+                        *from = now_ist_ns;
+                    }
+                })
+            }
+        }
+    }
+
+    /// Whether the runtime's last report allows a resume.
+    fn may_resume(&self, now_ist_ns: i64) -> Result<(), Refusal> {
+        let r = self.runtime(now_ist_ns).ok_or(Refusal::RuntimeSilent)?;
+        if r.loss_limit_broken {
+            return Err(Refusal::LossLimitBroken);
+        }
+        if r.halt == RuntimeHalt::Other {
+            return Err(Refusal::HaltedForOtherReason);
+        }
+        Ok(())
+    }
+
+    /// A change that only blocks more: in force first, then saved.
+    fn commit(&self, inner: &mut Inner, next: ControlDoc) -> Applied {
+        inner.doc = next;
+        inner.unsaved = true;
+        self.publish(inner);
+        save_inner(inner);
+        self.unsaved.store(inner.unsaved, Ordering::Release);
+        Applied {
+            repeated: false,
+            seq: inner.doc.seq,
+            saved: !inner.unsaved,
+            close_dropped: false,
+        }
+    }
+
+    /// A change that allows trades again: saved first, then in force. A
+    /// failed save changes nothing.
+    fn commit_release(
+        &self,
+        inner: &mut Inner,
+        next: ControlDoc,
+        open: impl FnOnce(&mut Inner),
+    ) -> Result<Applied, Refusal> {
+        let saved = inner
+            .path
+            .as_deref()
+            .is_some_and(|p| write_doc(p, &next).is_ok());
+        if !saved {
+            // The rename may have happened before the folder sync failed, so
+            // the state still in force is written back at once (and again by
+            // `retry_save` if that fails too): a crash now must not come back
+            // resumed.
+            save_inner(inner);
+            self.unsaved.store(inner.unsaved, Ordering::Release);
+            return Err(Refusal::NotSaved);
+        }
+        inner.doc = next;
+        inner.unsaved = false;
+        open(inner);
+        self.publish(inner);
+        Ok(Applied {
+            repeated: false,
+            seq: inner.doc.seq,
+            saved: true,
+            close_dropped: false,
+        })
+    }
+
+    /// Copies the decisions into the atomics the readers use.
+    fn publish(&self, inner: &Inner) {
+        let doc = &inner.doc;
+        for (i, name) in self.slot_names.iter().enumerate() {
+            let paused = name
+                .get()
+                .is_some_and(|n| doc.paused.iter().any(|p| p.recipe == *n));
+            let value = if paused {
+                BLOCKED
+            } else {
+                inner.slot_open_from[i]
+            };
+            self.slot_gates[i].store(value, Ordering::Release);
+        }
+        let all = if doc.stop.is_some() {
+            BLOCKED
+        } else {
+            inner.all_open_from
+        };
+        self.all_gate.store(all, Ordering::Release);
+        let close = doc
+            .close
+            .as_ref()
+            .filter(|c| c.outcome.is_none())
+            .map_or(0, |c| c.requested_ist_ns);
+        self.close_from.store(close, Ordering::Release);
+        self.unsaved.store(inner.unsaved, Ordering::Release);
+        self.seq.store(doc.seq, Ordering::Release);
+    }
+}
+
+fn save_inner(inner: &mut Inner) {
+    inner.unsaved = inner
+        .path
+        .as_deref()
+        .is_none_or(|p| write_doc(p, &inner.doc).is_err());
+}
+
+/// A request id or strategy name safe to log, store and put in a URL:
+/// 1 to `max` characters of `A-Z a-z 0-9 . _ -`.
+#[must_use]
+pub fn valid_token(s: &str, max: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// FNV-1a, 64 bits: catches a torn or edited file, not an attacker.
+fn checksum(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// Reads the state file: one JSON line, then its checksum in hex.
+#[must_use]
+pub fn read_doc(path: &Path) -> LoadedDoc {
+    let unreadable = LoadedDoc::Unreadable;
+    match std::fs::metadata(path) {
+        Ok(m) if m.len() > MAX_FILE_BYTES => return unreadable("file too large".to_owned()),
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return LoadedDoc::Absent,
+        Err(e) => return unreadable(e.to_string()),
+    }
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => return unreadable(e.to_string()),
+    };
+    let Some((json, sum)) = text.trim_end().split_once('\n') else {
+        return unreadable("no checksum line".to_owned());
+    };
+    if sum != format!("{:016x}", checksum(json.as_bytes())) {
+        return unreadable("checksum does not match".to_owned());
+    }
+    match serde_json::from_str::<ControlDoc>(json) {
+        Ok(doc) if doc.version == DOC_VERSION => LoadedDoc::Doc(Box::new(doc)),
+        Ok(doc) => unreadable(format!("unknown version {}", doc.version)),
+        Err(e) => unreadable(e.to_string()),
+    }
+}
+
+/// Writes the state file: a temp file, synced, renamed, folder synced.
+///
+/// # Errors
+/// Any step failed; the old file may or may not still be there.
+pub fn write_doc(path: &Path, doc: &ControlDoc) -> io::Result<()> {
+    let json = serde_json::to_string(doc)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no parent folder"))?;
+    std::fs::create_dir_all(parent)?;
+    let tmp = path.with_extension("json.tmp");
+    let mut f = std::fs::File::create(&tmp)?;
+    writeln!(f, "{json}\n{:016x}", checksum(json.as_bytes()))?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, path)?;
+    std::fs::File::open(parent)?.sync_all()
+}
+
+#[cfg(test)]
+#[path = "owner_control_tests.rs"]
+mod tests;

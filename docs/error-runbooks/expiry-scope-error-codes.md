@@ -33,6 +33,27 @@
 | `partial` | `malformed_labels` | a stored name does not parse (the contract file still identified the contract) |
 | `partial` | `unlabelled_rows` | a candle was stored with no contract name (the 2026-10-28 naming gap is back); the contract is still judged from the file, but the day is not `clean` |
 
+## Closing times (`expiry_scope_audit.clock_*`)
+
+The same evening run also checks the closing time given to each option
+contract (`crates/common/src/contract_clock.rs`: 15:45 since 2026-12-07, but
+15:30 for an index option on its own expiry day) against its last trade in
+`ticks`. Code: `crates/app/src/contract_clock_check.rs`. Log only, no page.
+
+| `clock_verdict` | meaning | what to do |
+|---|---|---|
+| `clean` | no contract traded more than 5 s after its close and every group traded to within 5 minutes of it | nothing |
+| `late_trades` | `clock_late_contracts` contracts traded after the close we used; `clock_detail` names the latest one | read the newest NSE circular; add a dated row to `CLOSE_ROWS` |
+| `quiet_early` | a whole group stopped over 5 minutes before its close | first check that `ticks` had caught up and the feed was up; then the circular |
+| `not_judged` | `clock_detail` ends in `why=...`: no contract file, a failed read, a special session, no calendar, no trades, or a traded contract with no known close | fix the named input; nothing was proved that day |
+
+`clock_detail` reads `expiring_index=15:29:59/15:30:00;...`: each group's last
+trade, then the closing time used. A group that did not trade is left out.
+`clock_late_contracts` is `-1` whenever the day was not judged, never 0.
+Limit: prices are stored only up to 15:45, so a trade after 15:45 is not seen.
+A line of this check is `EXPIRY-SCOPE-01` at `warn` with
+`stage = "contract_clock"`.
+
 The subscribe-time layer also refuses (as `unknown`) a selected id that the
 contract file lists on two different contracts: which one the vendor streams
 is unknown. Its `EXPIRY-SCOPE-01` line is written once per day per refused

@@ -192,6 +192,15 @@ fn run_replay<E: StrategyEngine + ?Sized>(
     keys.sort_unstable();
     keys.dedup();
     engine.configure(recipe, params, &keys)?;
+    if let Some(rules) = recipe.session.as_ref() {
+        // The strategy hears candle ends live, so it hears them here too.
+        return super::candle_end_replay::replay_with_candle_ends(
+            engine,
+            &recipe.timeframes,
+            rules.plan()?,
+            (&set.candles, &set.values, &set.signals),
+        );
+    }
     replay(
         engine,
         &recipe.timeframes,
@@ -415,6 +424,19 @@ fn try_load<E: StrategyEngine + ?Sized>(
         && prev.instruments == instruments
     {
         return Ok((prev.clone(), note));
+    }
+
+    // A strategy that names contracts by rule must bring strike answers, and
+    // every one must match tickvault's own.
+    let uses_rules = vchecks
+        .signals
+        .iter()
+        .chain(param_checks.iter().flat_map(|c| c.signals.iter()))
+        .any(|s| s.contract_rule.is_some());
+    let strike_answers = super::strike_quiz::check_folder(&vfolder, uses_rules)
+        .map_err(|r| at_version("strike answers", r))?;
+    if strike_answers > 0 {
+        note.push_str(&format!("; {strike_answers} strike answers matched"));
     }
 
     // Now replay the approved method (and parameter snapshot for dynamic).

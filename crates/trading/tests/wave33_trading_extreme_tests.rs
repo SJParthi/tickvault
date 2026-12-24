@@ -692,6 +692,7 @@ fn make_safety_state(counter: u64) -> TradingSafetyState {
             halted: false,
             halt_reason: None,
             positions: vec![],
+            charges: Default::default(),
         },
         oms: OmsSafetySnapshot {
             order_budget: OrderBudgetSnapshot {
@@ -894,6 +895,7 @@ fn test_wave33_brutex_replay_compare_signal_rejects_key_timeframe_and_timestamp_
             entry_price: 0.0,
             stop_loss: 0.0,
             target: 0.0,
+            contract_rule: None,
         },
         SignalRow {
             row: 3,
@@ -906,6 +908,7 @@ fn test_wave33_brutex_replay_compare_signal_rejects_key_timeframe_and_timestamp_
             entry_price: 0.0,
             stop_loss: 103.0,
             target: 106.0,
+            contract_rule: None,
         },
     ];
 

@@ -378,7 +378,10 @@ impl FeedTimePage {
         let muhurat = ist_day_date(day).and_then(|date| {
             super::TRADING_CALENDAR
                 .get()
-                .and_then(|c| c.muhurat_session_secs(date))
+                // The part in force on a drill day, so its break never counts.
+                .and_then(|c| {
+                    c.special_window_in_force(date, u32::try_from(sod).unwrap_or(u32::MAX))
+                })
         });
         let in_gate = match muhurat {
             Some((start, end)) => (u64::from(start)..u64::from(end)).contains(&sod),
@@ -400,6 +403,10 @@ impl FeedTimePage {
         };
         let t = ingest.feed_time;
         let seals = ingest.seals_emitted.saturating_add(ingest.seals_rescued);
+        if crate::market_halt::silence_checks_paused() {
+            // A market-wide halt: quotes come, no candle does (cause B only).
+            self.episode.b_streak = 0;
+        }
         let fired = self.episode.scan(
             day,
             in_gate,

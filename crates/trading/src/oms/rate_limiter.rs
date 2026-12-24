@@ -92,6 +92,25 @@ impl SlidingWindow {
         u128::from(now_nanos.saturating_sub(oldest)) > window_nanos
     }
 
+    /// [`Self::would_admit`] for `n` admissions at once (`1..=limit`): the
+    /// oldest admissions that would leave the ring must all be past the
+    /// window, and they are written in time order, so the newest of them is
+    /// the only one to read. O(1).
+    fn would_admit_many(&self, now_nanos: u64, n: usize) -> bool {
+        let leaving = (self.filled + n).saturating_sub(self.limit);
+        if leaving == 0 {
+            return true;
+        }
+        // `next` is the oldest once full; before that slot 0 is.
+        let oldest = if self.filled == self.limit {
+            self.next
+        } else {
+            0
+        };
+        let newest_leaving = self.slots[(oldest + leaving - 1) % self.limit];
+        u128::from(now_nanos.saturating_sub(newest_leaving)) > WINDOW.as_nanos()
+    }
+
     /// Records an admission at `now_nanos`, overwriting the oldest once full.
     fn record(&mut self, now_nanos: u64) {
         self.slots[self.next] = now_nanos;
@@ -115,6 +134,8 @@ impl SlidingWindow {
 ///
 /// Cold path — checked before each order submission (~1-100/day).
 pub struct OrderRateLimiter {
+    /// Orders per second (the burst of both the window and the GCRA).
+    per_second: NonZeroU32,
     limiter: RateLimiter<NotKeyed, InMemoryState, DefaultClock>,
     /// The strict window, `None` above `WINDOW_SLOTS` (tests and benches).
     /// A `Mutex` because `check` takes `&self`; uncontended in production
@@ -159,6 +180,7 @@ impl OrderRateLimiter {
         let window = (limit <= WINDOW_SLOTS).then(|| Mutex::new(SlidingWindow::new(limit)));
 
         Self {
+            per_second: max_burst,
             limiter: RateLimiter::direct(quota),
             window,
             anchor: Instant::now(),
@@ -183,6 +205,41 @@ impl OrderRateLimiter {
             Some(window) => self.admit_with(window, || {
                 u64::try_from(self.anchor.elapsed().as_nanos()).unwrap_or(u64::MAX)
             }),
+        };
+        self.report(admitted)
+    }
+
+    /// [`Self::check`] for one request the exchange counts as `orders` orders
+    /// (a big order cut into pieces). All or nothing: a refusal spends nothing.
+    /// A request for more than the per-second limit is charged the whole
+    /// second's allowance, so it waits for a clear second and is never refused
+    /// for good. O(orders), at most the per-second limit.
+    ///
+    /// # Errors
+    /// As [`Self::check`].
+    pub fn check_many(&self, orders: u32) -> Result<(), OmsError> {
+        let n = match NonZeroU32::new(orders) {
+            Some(n) if n.get() > 1 => n.min(self.per_second),
+            _ => return self.check(),
+        };
+        let gcra = || matches!(self.limiter.check_n(n), Ok(Ok(())));
+        let admitted = match &self.window {
+            None => gcra(),
+            Some(window) => {
+                let mut ring = match window.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                let now = u64::try_from(self.anchor.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                if ring.would_admit_many(now, n.get() as usize) && gcra() {
+                    for _ in 0..n.get() {
+                        ring.record(now);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
         };
         self.report(admitted)
     }
@@ -346,7 +403,7 @@ impl TierWindow {
     /// Production callers drive rolling tiers from a monotonic [`Instant`] anchor
     /// via [`OrderBudget::try_consume_now`] so NTP steps can neither stall nor
     /// reopen the rolling window.
-    fn would_admit(&mut self, now_secs: u64) -> bool {
+    fn would_admit(&mut self, now_secs: u64, orders: u32) -> bool {
         if self.ist_calendar_day {
             let start = ist_day_start_secs(now_secs);
             if start > self.window_start_secs {
@@ -357,18 +414,25 @@ impl TierWindow {
             self.window_start_secs = now_secs;
             self.used = 0;
         }
-        self.used < self.limit
+        // A request for more than the whole tier needs an unused window, so it
+        // waits for one instead of being refused for good.
+        self.used.saturating_add(orders.min(self.limit)) <= self.limit
     }
 
-    fn consume(&mut self) {
-        self.used = self.used.saturating_add(1);
+    fn consume(&mut self, orders: u32) {
+        self.used = self.used.saturating_add(orders);
     }
 
-    /// Undoes one [`Self::consume`]. Never rolls the window, so called right
-    /// after the consume it takes back (same `&mut` borrow, no other request
-    /// in between) it restores the exact count.
-    const fn give_back(&mut self) {
-        self.used = self.used.saturating_sub(1);
+    /// Orders left in the window as [`Self::would_admit`] last rolled it.
+    const fn left(&self) -> u32 {
+        self.limit.saturating_sub(self.used)
+    }
+
+    /// Undoes one [`Self::consume`] of `orders`. Never rolls the window, so
+    /// called right after the consume it takes back (same `&mut` borrow, no
+    /// other request in between) it restores the exact count.
+    const fn give_back(&mut self, orders: u32) {
+        self.used = self.used.saturating_sub(orders);
     }
 }
 
@@ -397,6 +461,8 @@ pub struct OrderBudget {
     /// the first monotonic call or restore so [`Self::new`] stays `const fn`
     /// and [`OrderBudget`] stays `Copy`.
     mono_anchor: Option<(Instant, u64)>,
+    /// Orders the last admission counted, what [`Self::give_back`] returns.
+    last_units: u32,
 }
 
 impl Default for OrderBudget {
@@ -419,6 +485,7 @@ impl OrderBudget {
             hour: TierWindow::new(Self::MAX_PER_HOUR, 3_600),
             day: TierWindow::ist_day(Self::MAX_PER_DAY),
             mono_anchor: None,
+            last_units: 1,
         }
     }
 
@@ -439,9 +506,41 @@ impl OrderBudget {
     /// [`OmsError::OrderBudgetExhausted`] naming the tier, its limit, and the
     /// seconds until that window rolls.
     pub fn try_consume_now(&mut self) -> Result<(), OmsError> {
+        self.try_consume_many_now(1)
+    }
+
+    /// [`Self::try_consume_now`] for one request the exchange counts as
+    /// `orders` orders (a big order cut into pieces). All or nothing. O(1).
+    ///
+    /// # Errors
+    /// As [`Self::try_consume_now`].
+    pub fn try_consume_many_now(&mut self, orders: u32) -> Result<(), OmsError> {
         let wall_secs = current_wall_epoch_secs();
         let mono_secs = self.mono_now_secs(wall_secs);
-        self.try_consume_at(mono_secs, wall_secs)
+        self.consume_at(mono_secs, wall_secs, orders)
+    }
+
+    /// Orders left now in the tightest of the minute, hour and day tiers (the
+    /// per-second pace is not counted: it clears by itself in a second). O(1).
+    pub fn left_now(&mut self) -> u32 {
+        let wall_secs = current_wall_epoch_secs();
+        let mono_secs = self.mono_now_secs(wall_secs);
+        self.left_at(mono_secs, wall_secs)
+    }
+
+    /// [`Self::left_now`] at explicit clocks. O(1).
+    fn left_at(&mut self, mono_secs: u64, wall_secs: u64) -> u32 {
+        let mut left = u32::MAX;
+        for (window, now) in [
+            (&mut self.minute, mono_secs),
+            (&mut self.hour, mono_secs),
+            (&mut self.day, wall_secs),
+        ] {
+            // Asked only for its roll-forward of an expired window.
+            let _rolled = window.would_admit(now, 1);
+            left = left.min(window.left());
+        }
+        left
     }
 
     /// Deterministic admission taking an explicit monotonic timestamp
@@ -457,12 +556,18 @@ impl OrderBudget {
     /// [`OmsError::OrderBudgetExhausted`] naming the tier, its limit, and the
     /// seconds until that window rolls.
     pub fn try_consume_at(&mut self, mono_secs: u64, wall_secs: u64) -> Result<(), OmsError> {
+        self.consume_at(mono_secs, wall_secs, 1)
+    }
+
+    /// The one admission body: `orders` counted on every tier or on none.
+    fn consume_at(&mut self, mono_secs: u64, wall_secs: u64, orders: u32) -> Result<(), OmsError> {
+        let orders = orders.max(1);
         for (tier, window, tier_now) in [
             ("minute", &mut self.minute, mono_secs),
             ("hour", &mut self.hour, mono_secs),
             ("day", &mut self.day, wall_secs),
         ] {
-            if !window.would_admit(tier_now) {
+            if !window.would_admit(tier_now, orders) {
                 let retry_after_secs = window
                     .window_secs
                     .saturating_sub(tier_now.saturating_sub(window.window_start_secs));
@@ -501,9 +606,10 @@ impl OrderBudget {
                 });
             }
         }
-        self.minute.consume();
-        self.hour.consume();
-        self.day.consume();
+        self.minute.consume(orders);
+        self.hour.consume(orders);
+        self.day.consume(orders);
+        self.last_units = orders;
         Ok(())
     }
 
@@ -518,19 +624,19 @@ impl OrderBudget {
         self.try_consume_at(now_secs, now_secs)
     }
 
-    /// Gives back the one order the last successful [`Self::try_consume`]
-    /// counted, on every tier, when a later local gate refused that order and
-    /// nothing reached the broker (B2 review, 2026-11-13). Without it a
-    /// refused order still spent budget: retries during a halt could spend
-    /// the hour tier, and after the halt was cleared every place, modify and
-    /// cancel was refused until the hour rolled.
+    /// Gives back what the last successful admission counted (one order, or
+    /// every piece of a cut order), on every tier, when a later local gate
+    /// refused it and nothing reached the broker (B2 review, 2026-11-13).
+    /// Without it a refused order still spent budget: retries during a halt
+    /// could spend the hour tier, and after the halt was cleared every place,
+    /// modify and cancel was refused until the hour rolled.
     ///
     /// Call it only for an order this process admitted and did not send, and
     /// only before any other `try_consume` on this budget. O(1), saturating.
     pub const fn give_back(&mut self) {
-        self.minute.give_back();
-        self.hour.give_back();
-        self.day.give_back();
+        self.minute.give_back(self.last_units);
+        self.hour.give_back(self.last_units);
+        self.day.give_back(self.last_units);
     }
 
     /// Orders consumed in the current day window — for the operator surface.
@@ -691,6 +797,59 @@ mod tests {
         }
         // 11th should be rate limited
         assert!(limiter.check().is_err());
+    }
+
+    #[test]
+    fn test_check_many_charges_every_piece_up_to_the_limit() {
+        let limiter = OrderRateLimiter::new(10);
+        limiter.check_many(4).expect("4 of 10");
+        limiter.check_many(4).expect("8 of 10");
+        assert!(limiter.check_many(4).is_err(), "12 of 10");
+        limiter
+            .check_many(2)
+            .expect("the refusal above spent nothing");
+        assert!(limiter.check().is_err(), "the second is spent");
+        // More pieces than a second holds take the whole second.
+        let limiter = OrderRateLimiter::new(10);
+        limiter.check_many(500).expect("a clear second");
+        assert!(limiter.check().is_err());
+        // 0 and 1 are the plain check; above the window the GCRA decides.
+        let limiter = OrderRateLimiter::new(1_000);
+        limiter.check_many(0).expect("one");
+        limiter.check_many(1).expect("one");
+        limiter.check_many(900).expect("902 of 1000");
+        assert!(limiter.check_many(900).is_err());
+    }
+
+    /// Admitting `n` at once agrees with admitting them one by one at the
+    /// same instant, from any ring state.
+    #[test]
+    fn test_would_admit_many_matches_one_by_one() {
+        const SEC: u64 = 1_000_000_000;
+        for limit in 1..=6_usize {
+            for history in 0..=(2 * limit) {
+                let mut ring = SlidingWindow::new(limit);
+                for i in 0..history {
+                    ring.record(i as u64 * SEC / 3);
+                }
+                for step in 0..12_u64 {
+                    let now = history as u64 * SEC / 3 + step * SEC / 4;
+                    for n in 1..=limit {
+                        let mut one_by_one = ring.clone();
+                        let all = (0..n).all(|_| {
+                            let ok = one_by_one.would_admit(now);
+                            one_by_one.record(now);
+                            ok
+                        });
+                        assert_eq!(
+                            ring.would_admit_many(now, n),
+                            all,
+                            "limit {limit} history {history} now {now} n {n}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -978,6 +1137,45 @@ mod tests {
         let mut empty = OrderBudget::new();
         empty.give_back();
         assert_eq!(empty.used_today(), 0);
+    }
+
+    /// A cut order counts every piece on every tier, all or nothing, and
+    /// `give_back` returns all of them.
+    #[test]
+    fn test_try_consume_many_now_and_left_now_count_to_the_limit() {
+        let mut budget = OrderBudget::new();
+        assert_eq!(budget.left_now(), OrderBudget::MAX_PER_MINUTE);
+        budget.try_consume_many_now(3).expect("room");
+        assert_eq!(budget.used_today(), 3);
+        assert_eq!(budget.left_now(), OrderBudget::MAX_PER_MINUTE - 3);
+        budget.give_back();
+        assert_eq!(budget.used_today(), 0, "all three come back");
+        budget.try_consume_many_now(0).expect("read as one");
+        assert_eq!(budget.used_today(), 1);
+        assert!(
+            budget
+                .try_consume_many_now(OrderBudget::MAX_PER_MINUTE)
+                .is_err(),
+            "one is used, so a whole minute does not fit"
+        );
+        assert_eq!(budget.used_today(), 1, "a refusal spends nothing");
+    }
+
+    /// More pieces than a tier holds wait for a clear window; they are never
+    /// refused for good. `left_at` follows an expired window.
+    #[test]
+    fn test_left_at_and_a_request_bigger_than_the_minute() {
+        let mut budget = OrderBudget::new();
+        let big = OrderBudget::MAX_PER_MINUTE + 50;
+        budget.consume_at(1_000, 1_000, 1).expect("one");
+        assert!(budget.consume_at(1_001, 1_001, big).is_err());
+        budget.consume_at(1_060, 1_060, big).expect("clear minute");
+        assert_eq!(budget.left_at(1_061, 1_061), 0);
+        assert_eq!(
+            budget.left_at(1_120, 1_120),
+            OrderBudget::MAX_PER_MINUTE,
+            "the hour still holds more than one minute's worth"
+        );
     }
 
     /// A wall clock stepping back across IST midnight never reopens the

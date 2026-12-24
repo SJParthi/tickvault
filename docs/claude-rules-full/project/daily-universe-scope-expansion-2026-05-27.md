@@ -2201,6 +2201,77 @@ orders; reusing this lift for any other indicator/strategy change.
 `crates/storage/tests/operator_boundary_indicator_strategy_guard.rs`; all 10 other
 frozen file pins remain byte-identical and the guard stays ACTIVE.
 
+### §28.9 — NO NEW PAPER TRADE IN AN OPTION WHOSE PRICE IS NOT UPDATING (owner-approved 2026-12-24)
+
+**The owner authorization (2026-12-24, verbatim).** Asked "Options with a frozen
+price: should practice trading refuse new buys while an option's price isn't
+updating? I recommend yes; selling to exit stays allowed.", the owner answered
+**"Yes to both"** (the other question is in `websocket-connection-scope-lock.md`,
+2026-12-24 FOURTH).
+
+**Why.** Dhan streams only about 560 to 700 options at a time. Every other
+option gets a short burst of packets about every 26 to 54 seconds and nothing in
+between, and the fast set changes at each clock minute, just when a one-minute
+candle closes (`docs/dhan-support/2026-12-24-options-45s-refresh-cycle.md`). A
+paper buy decided between two bursts is priced on an old quote.
+
+**The rule.** At the decision, a NEW entry in an option (`NSE_FNO`, `BSE_FNO`)
+is refused unless its newest packet arrived at most **5 s** ago AND its packets
+have come for at least **10 s** with no gap longer than 5 s.
+
+| Aspect | Rule |
+|---|---|
+| Which orders | every order that OPENS a position, by contract id or by a rule ("CE ATM", judged on the option picked, not on the share). The owner said "buys" first; asked later the same day "Should the block also stop a new trade opened by selling an option?", the owner answered **"Block both"** |
+| Never asked | an exit or any reduce-only order, whoever sends it; shares and indices |
+| What counts as an update | the ARRIVAL of any live packet of that contract (new trade, repeat quote, older trade). Never the trade time |
+| Which clock | how far the chain has read the feed, so packets still queued do not make an option look silent |
+| Unknown | refuses: before the first packet, after a restart or a new day, after a loss or clock step that leaves more than 5 s between two packets or sets the clock back more than 1 s, or on a stamp more than 1 s in the future. This check does not see a shorter loss or step; the older check for missing ticks and clock steps, which runs before it, judges those |
+| An entry already held for its fill | not judged again: a real order would have been sent by then |
+| Numbers | `[live_fill] option_entry_max_quiet_secs = 5` (1 to 10) and `option_entry_steady_secs = 10` (twice the first, to 60). The two numbers are our choice from the measurement below, not the owner's words. No switch: a missing key reads the default and 0 is refused at boot |
+| Record | the usual Decision and Reject rows in `live_order_events`, reason `option_price_not_updating;quiet_ms=..;steady_ms=..` (or `;no_packet_yet`). No page, alarm, metric filter or EMF name |
+| Cost | per tick one array read and one store (16 bytes per instrument), no allocation, no lock; the check itself runs once per entry order |
+| Live and replay | the same chain code on the same receipts, so `tv-live-fill-replay` refuses the same orders |
+
+**Measured (S3 copies of `ticks` and `tick_quotes`, 21 to 24 December 2026,
+09:15 to 15:30).** "Fast" = 40 or more packets in a minute. At the real decision
+instant (one second after each minute, contracts that traded in it):
+
+| Check | steady fast options refused | slow options let through |
+|---|---|---|
+| newest packet at most 5 s old, nothing else | 0.005 to 0.014% | 15.9 to 17.7% |
+| this rule | 0.03 to 0.08% | 0.10 to 0.26% |
+
+An age limit alone lets a slow option through for a few seconds after every
+burst; the 10 seconds of steady packets remove nearly all of that.
+
+**Honest limits.**
+- About 1.4 to 2.0% of the entries let through get no packet for more than 10 s
+  after the decision, mostly because the option left the fast set at that
+  minute. Nothing that looks back can see that coming.
+- A strategy that buys options outside the fast set is refused nearly every
+  time. So, usually, is the first candle after an option joins the fast set.
+- In slow contracts 52 to 55% of the packets that come 2 to 3.5 s after another
+  repeat it exactly, so an arrival is not proof of a new price.
+- Each order is judged on its own contract. When a strategy sends several
+  entries on one candle (a sold option and its bought hedge), one can be refused
+  while the others go out, and nothing cancels or closes the others. Hedges sit
+  away from the money, so often outside the fast set. The strategy is told of
+  the refusal (`on_order_update`) only while `[strategy_books]` is on, and must
+  close the rest itself.
+- An option with no trade yet today never reaches the paper chain, so it reads
+  as not updating.
+- No strategy engine runs today, so the share of real strategy orders this will
+  refuse is unknown.
+
+**REJECT:** refusing, delaying or cutting an exit or a reduce-only order for it;
+judging on trade time, or on the socket instead of the contract; a switch that
+turns it off, or either number outside its range, without a fresh dated quote;
+an age limit alone; failing open on an unknown; judging an entry already held;
+changing what a strategy, an indicator or the fill model decides; touching the
+OMS `dry_run` hardcode, the exit-order lockout or `[live_fill] enabled`; a lock,
+an allocation or a second array store per tick; a new page, alarm, filter or
+EMF name; using this for a real order; reusing this lift for any other change.
+
 ## §31.1 — Constituent → Dhan `security_id` mapping contract (LOCKED 2026-06-06)
 
 > **Authority for Sub-PR #4.** This is the precise, fail-closed mapping the

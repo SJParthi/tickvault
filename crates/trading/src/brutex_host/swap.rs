@@ -9,16 +9,19 @@ pub const SWAP_DEADLINE_SECS_OF_DAY_IST: u32 = 9 * 3600;
 
 /// Whether a swap may happen now.
 ///
-/// - Trading day: only strictly before 09:00:00 IST of that day.
-/// - Non-trading day: any time (no session).
+/// - Session day (`TradingCalendar::is_session_day`: a trading day, or a
+///   Muhurat or drill session on a weekend or holiday): only strictly before
+///   09:00:00 IST of that day. `is_trading_day` alone would let a version
+///   change in the middle of a Muhurat session.
+/// - Any other day: any time (no session).
 /// - `secs_of_day_ist` outside `0..86_400` is refused (a bad clock is never trusted).
-pub fn may_swap(is_trading_day: bool, secs_of_day_ist: u32) -> Result<(), Refusal> {
+pub fn may_swap(is_session_day: bool, secs_of_day_ist: u32) -> Result<(), Refusal> {
     if secs_of_day_ist >= 86_400 {
         return Err(Refusal::Swap(format!(
             "clock reading {secs_of_day_ist} is not a time of day"
         )));
     }
-    if !is_trading_day || secs_of_day_ist < SWAP_DEADLINE_SECS_OF_DAY_IST {
+    if !is_session_day || secs_of_day_ist < SWAP_DEADLINE_SECS_OF_DAY_IST {
         Ok(())
     } else {
         Err(Refusal::Swap(
@@ -35,7 +38,7 @@ pub fn may_swap(is_trading_day: bool, secs_of_day_ist: u32) -> Result<(), Refusa
 pub fn apply(
     outcome: super::loader::LoadOutcome,
     current: Option<&super::loader::Accepted>,
-    is_trading_day: bool,
+    is_session_day: bool,
     secs_of_day_ist: u32,
     at_ist: &str,
 ) -> (
@@ -59,7 +62,7 @@ pub fn apply(
         universe_date: new.universe_date.clone(),
         detail,
     };
-    match may_swap(is_trading_day, secs_of_day_ist) {
+    match may_swap(is_session_day, secs_of_day_ist) {
         Ok(()) => {
             let from = current.map_or_else(|| "nothing".to_owned(), |c| format!("v{}", c.version));
             events.push(event(AuditKind::Swapped, format!("now live (was {from})")));
@@ -83,14 +86,14 @@ pub fn apply_with_engine<E: super::engine::StrategyEngine + ?Sized>(
     outcome: super::loader::LoadOutcome,
     current: Option<&super::loader::Accepted>,
     engine: &mut E,
-    is_trading_day: bool,
+    is_session_day: bool,
     secs_of_day_ist: u32,
     at_ist: &str,
 ) -> (
     Option<super::loader::Accepted>,
     Vec<super::audit::AuditEvent>,
 ) {
-    let (live, mut events) = apply(outcome, current, is_trading_day, secs_of_day_ist, at_ist);
+    let (live, mut events) = apply(outcome, current, is_session_day, secs_of_day_ist, at_ist);
     if events
         .last()
         .is_some_and(|e| e.kind == super::audit::AuditKind::SwapRefused)

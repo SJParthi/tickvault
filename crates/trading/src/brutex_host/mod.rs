@@ -26,6 +26,8 @@
 //!   packet: a repeat adds to the bar's tick count and no volume. Per clock
 //!   reading: `LiveCandleBook::on_clock`, O(frames), plus one O(open bars of
 //!   a frame) scan when that frame's due bound passes (see `live_candles`).
+//! * Per order: `strike_rule::StrikeLadder::pick`, one binary search plus at
+//!   most 51 quote reads, no allocation. `strike_quiz` is cold (at load).
 //! * Per order (a hot call, not per tick): `worst_fill::worst_fill`,
 //!   O(fill seconds used + book levels); `order_price::marketable_limit`, O(1);
 //!   `send_queue::SendQueue` push and pop, O(log N) heap sifts with the
@@ -37,18 +39,25 @@
 
 // O(1) EXEMPT: begin — module declarations, the key type and the cold `hex_lower` helper only (no per-tick code in this file). The per-tick and per-order functions live in `live_candles`, `worst_fill`, `order_price` and `send_queue`; their complexity is stated in the module docs above and in each module.
 pub mod audit;
+pub mod candle_end_replay;
 pub mod check_files;
+pub mod contract_sheet;
 pub mod engine;
 pub mod fixture;
 pub mod gates;
+pub mod history_need;
 pub mod live_candles;
 pub mod loader;
 pub mod manifest;
 pub mod order_price;
+pub mod price_limits;
 pub mod recipe;
 pub mod replay;
 pub mod select;
 pub mod send_queue;
+pub mod session_grid;
+pub mod strike_quiz;
+pub mod strike_rule;
 pub mod swap;
 pub mod worst_fill;
 
