@@ -71,6 +71,21 @@ fn the_late_top_up_offers_the_spot_socket_and_freezes_dialed_prices() {
     }
 }
 
+/// One late top-up attempt exactly as the attach runs it.
+fn offer_late(
+    selection: &[SubscribeInstrument],
+    sent: &mut std::collections::HashSet<(u64, u8)>,
+    pending: &mut Vec<PendingTopUp>,
+    spot_topup: &mut Option<(tokio::sync::mpsc::Sender<LiveSubscriptionCommand>, usize)>,
+    live: &mut [(tokio::sync::mpsc::Sender<LiveSubscriptionCommand>, usize)],
+) -> usize {
+    let (mut slots, spot_offered) = late_contract_slots(spot_topup.as_ref(), false, live);
+    let placed =
+        top_up_late_contracts_acked(selection, sent, &mut slots, pending, 1, 10_000, 0, None);
+    write_back_late_contract_rooms(slots, spot_offered, spot_topup, live);
+    placed
+}
+
 /// A truncated top-up gives its unused slots back to the socket it went to,
 /// matched by channel because the slot order rotates.
 #[tokio::test]
@@ -84,18 +99,14 @@ async fn test_regression_a_truncated_late_top_up_returns_its_room() {
         .collect();
     let mut sent = std::collections::HashSet::new();
     let mut pending = Vec::new();
-    let mut offer =
-        |sent: &mut _, pending: &mut Vec<PendingTopUp>, spot_topup: &mut _, live: &mut Vec<_>| {
-            let (mut slots, spot_offered) =
-                late_contract_slots(Option::as_ref(spot_topup), false, live);
-            let placed = top_up_late_contracts_acked(
-                &selection, sent, &mut slots, pending, 1, 10_000, 0, None,
-            );
-            write_back_late_contract_rooms(slots, spot_offered, spot_topup, live);
-            placed
-        };
     assert_eq!(
-        offer(&mut sent, &mut pending, &mut spot_topup, &mut live),
+        offer_late(
+            &selection,
+            &mut sent,
+            &mut pending,
+            &mut spot_topup,
+            &mut live
+        ),
         3_181
     );
     assert_eq!(spot_topup.as_ref().map(|(_, r)| *r), Some(555));
@@ -118,7 +129,13 @@ async fn test_regression_a_truncated_late_top_up_returns_its_room() {
     );
     assert_eq!(live[0].1, 0, "another socket's room is untouched");
     assert_eq!(
-        offer(&mut sent, &mut pending, &mut spot_topup, &mut live),
+        offer_late(
+            &selection,
+            &mut sent,
+            &mut pending,
+            &mut spot_topup,
+            &mut live
+        ),
         2_181,
         "every contract the socket did not take is offered again"
     );
