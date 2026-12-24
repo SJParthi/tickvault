@@ -101,7 +101,7 @@ mod tests {
     fn test_regression_every_lost_record_report_reaches_the_lost_total() {
         use crate::wal_frame_fate::{FrameFate, note_lost_untracked};
         let before = wal_health_totals().lost_records;
-        let table: Box<FrameFate<8>> = Box::new(FrameFate::new());
+        let table: Box<FrameFate<8>> = Box::default();
         let seq = 5_u64 << crate::ws_frame_spill::PACKET_INDEX_BITS;
         let _fate = table.note_lost(seq, crate::ws_frame_spill::WsType::LiveFeed);
         note_lost_untracked(2);

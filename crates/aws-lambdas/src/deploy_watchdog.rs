@@ -345,6 +345,11 @@ async fn gh(
     }
 }
 
+/// The commit id in GitHub's answer for one branch ref.
+fn ref_answer_sha(body: &Value) -> Option<String> {
+    validated_full_sha(body.pointer("/object/sha").and_then(Value::as_str)).map(str::to_string)
+}
+
 /// Current HEAD sha of the desired ref (main). Legacy `_desired_sha`.
 async fn desired_sha(
     client: &reqwest::Client,
@@ -355,12 +360,15 @@ async fn desired_sha(
     let (status, body) = gh(
         client,
         token,
-        &format!("/repos/{repo}/commits/{desired_ref}"),
+        // The ref, not the commit: a commit answer carries every changed file
+        // (1.2 MB for 988ca63 on 2026-12-24), past the size this reader takes,
+        // and the stale copy then used raised a false "old code" alert.
+        &format!("/repos/{repo}/git/ref/heads/{desired_ref}"),
         None,
     )
     .await;
     if status == 200 {
-        return validated_full_sha(body.get("sha").and_then(Value::as_str)).map(str::to_string);
+        return ref_answer_sha(&body);
     }
     warn!(status, "could not fetch desired sha");
     None
@@ -880,6 +888,24 @@ pub async fn handle(event: Value) -> Result<Value, lambda_runtime::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression (live 2026-12-24): the commit answer for 988ca63 was
+    /// 1,214,825 bytes, past what this reader takes, so main read as unknown.
+    #[test]
+    fn test_regression_main_is_read_from_the_small_ref_answer() {
+        let sha = "988ca6338dc1f8ed9905aae682f6f44f404308d0";
+        let answer = json!({"ref": "refs/heads/main", "object": {"sha": sha, "type": "commit"}});
+        assert_eq!(ref_answer_sha(&answer).as_deref(), Some(sha));
+        for bad in [
+            json!({"sha": sha}),
+            json!({"object": {"sha": "988ca63"}}),
+            json!({}),
+        ] {
+            assert_eq!(ref_answer_sha(&bad), None, "{bad}");
+        }
+        let source = include_str!("deploy_watchdog.rs");
+        assert!(!source.contains(concat!("/repos/{repo}/", "commits/")));
+    }
 
     #[test]
     fn test_is_stale_true_when_shas_differ() {

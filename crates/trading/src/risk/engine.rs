@@ -1737,10 +1737,11 @@ mod tests {
         );
         let refresh_calls = production.matches("self.refresh_unrealized(key)").count();
         assert_eq!(
-            refresh_calls, 2,
-            "the running total is moved at exactly the two places an input to \
-             unrealized_at changes: record_fill_in_segment (the row) and \
-             update_market_price_in_segment (the mark). A third mutation site \
+            refresh_calls, 3,
+            "the running total is moved at exactly the three places an input to \
+             unrealized_at changes: record_fill_in_segment (the row), \
+             update_market_price_in_segment (the mark) and the restart restore \
+             (the marks put back, once at boot). A fourth mutation site \
              of positions or market_prices must call it too."
         );
 

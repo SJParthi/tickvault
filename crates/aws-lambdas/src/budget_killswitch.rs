@@ -302,9 +302,8 @@ async fn publish_alert(
         .message(&payload.message)
         .send()
         .await
-        .map_err(|e| {
-            error!(code = "LAMBDA-NOTIFY-01", error = %aws_error_text(&e), "sns:Publish to operator alerts topic failed");
-            e
+        .inspect_err(|e| {
+            error!(code = "LAMBDA-NOTIFY-01", error = %aws_error_text(e), "sns:Publish to operator alerts topic failed");
         })?;
     info!(message_id = ?publish.message_id(), "operator alert published");
     Ok(())
@@ -393,9 +392,8 @@ async fn run_killswitch(
         .instance_ids(instance_id)
         .send()
         .await
-        .map_err(|e| {
-            error!(code = "LAMBDA-AWS-02", error = %aws_error_text(&e), "ec2:StopInstances failed — instance may still be running");
-            e
+        .inspect_err(|e| {
+            error!(code = "LAMBDA-AWS-02", error = %aws_error_text(e), "ec2:StopInstances failed — instance may still be running");
         })?;
     let state_changes: Vec<StateTransition> = stop_result
         .stopping_instances()

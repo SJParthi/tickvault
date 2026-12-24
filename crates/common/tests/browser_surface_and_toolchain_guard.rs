@@ -902,6 +902,9 @@ fn spawn_allowlist_is_documented_and_has_no_language_runtime() {
         "systemctl",
         "modprobe",
         "/usr/bin/true",
+        // 2026-12-24: our own Rust server binary, not a runtime: putting back
+        // a failed install asks it to start a stopped database.
+        "/opt/tickvault/bin/tickvault-host",
         // 2026-11-02: only the reviewed backup supervisor sites, not a runtime.
         "timeout",
     ];

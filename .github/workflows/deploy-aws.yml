@@ -965,7 +965,8 @@ jobs:
         # nobody had checked, for the next morning. An install takes about
         # 2.5 min; 10 min leaves room for a slow start. 16:45 is when the stop
         # has been re-checked: a server still up then is held up on purpose.
-        # A person who starts a run by hand is not refused.
+        # A person who starts a run by hand is not refused, and neither is an
+        # ordinary weekend run: the 16:30 stop is Monday to Friday only.
         env:
           CONFIRM_MARKET_HOURS: ${{ github.event.inputs.confirm_market_hours }}
           DEPLOY_ORIGIN: ${{ inputs.automatic_retry && 'automatic_retry' || github.event_name }}
@@ -976,7 +977,7 @@ jobs:
             exit 0
           fi
           DOW=$(TZ='Asia/Kolkata' date +%u); MUHURAT=no; grep -A1 -xF '[[trading.muhurat_trading_dates]]' config/base.toml | grep -qxF "date = \"$(TZ=Asia/Kolkata date +%F)\"" && MUHURAT=yes; HHMM=$(TZ='Asia/Kolkata' date +%H%M); HHMM=$((10#$HHMM))
-          if [ "${DEPLOY_ORIGIN:-}" != workflow_dispatch ] && [ "$HHMM" -ge 1620 ] && [ "$HHMM" -lt 1645 ]; then echo "DEPLOY_SKIP_REASON=too_close_to_stop" >> "$GITHUB_ENV"; echo "::error::NOT INSTALLED: it is $HHMM IST and the server stops at 16:30, so this commit waits for the next automatic run. To install it now, start deploy-aws by hand."; exit 1; fi
+          if [ "${DEPLOY_ORIGIN:-}" != workflow_dispatch ] && { [ "$MUHURAT" = "yes" ] || [ "$DOW" -le 5 ]; } && [ "$HHMM" -ge 1620 ] && [ "$HHMM" -lt 1645 ]; then echo "DEPLOY_SKIP_REASON=too_close_to_stop" >> "$GITHUB_ENV"; echo "::error::NOT INSTALLED: it is $HHMM IST and the server stops at 16:30, so this commit waits for the next automatic run. To install it now, start deploy-aws by hand."; exit 1; fi
           if [ "$MUHURAT" = "yes" ] || { [ "$DOW" -le 5 ] && [ "$HHMM" -ge 840 ] && [ "$HHMM" -lt 1552 ]; }; then
             echo "DEPLOY_SKIP_REASON=market_hours_swap_abort" >> "$GITHUB_ENV"
             echo "::warning::Too late to install ($HHMM IST, MUHURAT=$MUHURAT) — the build crossed into the 08:40-15:52 IST weekday no-deploy band or a calendar Muhurat date. ABORTING the binary swap to avoid a mid-session restart. The next weekday after-close cron (15:53 IST) will redeploy this commit. (Override: re-run with confirm_market_hours=yes.)"

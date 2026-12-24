@@ -252,7 +252,8 @@ pub(crate) fn recorded(requests: &Arc<Mutex<Vec<LoopbackRequest>>>) -> Vec<Loopb
 pub(crate) fn json_error(type_name: &str, message: &str) -> LoopbackResponse {
     LoopbackResponse::json(
         400,
-        format!(r#"{{"__type":"{type_name}","message":"{message}"}}"#),
+        // SSM's own refusal carries `Message`, other JSON services `message`.
+        format!(r#"{{"__type":"{type_name}","message":"{message}","Message":"{message}"}}"#),
     )
 }
 

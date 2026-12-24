@@ -43,6 +43,7 @@ fn counters() -> &'static [metrics::Counter; CANDLE_SAVE_DELAY_BOXES.len()] {
 }
 
 /// Puts every box on `/metrics` at zero. Called once when the saver starts.
+// FINANCIAL-TEST-EXEMPT: registers its series at 0; no price or quantity.
 pub fn register_candle_save_delay() {
     for counter in counters() {
         counter.increment(0);
@@ -68,6 +69,7 @@ fn save_delay_boxes(saved: &[BufferedSeal], now_unix_secs: i64) -> Boxes {
 }
 
 /// Counts one batch the database has just accepted.
+// FINANCIAL-TEST-EXEMPT: a delay in seconds, no price; the bounds test below covers it.
 pub fn record_candle_save_delay(saved: &[BufferedSeal], now_unix_secs: i64) {
     let boxes = save_delay_boxes(saved, now_unix_secs);
     for (counter, count) in counters().iter().zip(boxes) {

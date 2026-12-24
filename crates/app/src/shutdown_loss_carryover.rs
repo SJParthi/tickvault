@@ -76,7 +76,7 @@ static ADDED: OnceLock<Losses> = OnceLock::new();
 
 /// Keeps the metrics handle for [`save_at_stop`]. Called once at start.
 pub fn remember_metrics(handle: &PrometheusHandle) {
-    let _ = METRICS.set(handle.clone());
+    let _already_set = METRICS.set(handle.clone());
 }
 
 /// Reads the stop-only counters out of a `/metrics` page.
@@ -159,7 +159,8 @@ fn save_within_budget(stop_reason: &str, now: i64, losses: Losses) -> std::io::R
     std::thread::Builder::new()
         .name("tv-stop-loss".to_owned())
         .spawn(move || {
-            let _ = tx.send(save(Path::new(CARRYOVER_PATH), &stop_reason, now, losses));
+            let _reader_gave_up =
+                tx.send(save(Path::new(CARRYOVER_PATH), &stop_reason, now, losses));
         })?;
     rx.recv_timeout(SAVE_BUDGET)
         .unwrap_or_else(|err| Err(std::io::Error::other(err)))
@@ -194,7 +195,7 @@ pub fn save_at_stop(stop_reason: &str) {
 /// Returns how many were added. Called once per start.
 pub fn add_previous_stop_losses() -> u64 {
     let added = add_from(Path::new(CARRYOVER_PATH));
-    let _ = ADDED.set(added);
+    let _already_set = ADDED.set(added);
     total(added)
 }
 
