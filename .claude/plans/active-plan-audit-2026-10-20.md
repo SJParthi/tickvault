@@ -3605,3 +3605,36 @@ Single PR revert (`git revert`) restores all 8 crates, workflow path filters, sc
 
 #### Observability
 Closes the `operator_control` >20-alarm blind spot, MCP `FilterLogEvents` `nextToken` empty-result blind spot, `depth_rebalance` post-15:40 stale-heartbeat false alarm, `chronyc` hang false-GREEN clock-skew alarm, `notify-telegram.sh` HTML-400 silent alert drops, `TokenManager` `RESILIENCE-03` 60s SMS storm, `cas_dlq` silent open/seek error swallowing, and `user-data.sh.tftpl` unmanaged `/system` log group leak.
+
+### Wave 34 (2026-12-24): live coverage gap, 2027 calendar, stock expiry roll, flaky nightly
+
+- [ ] W34-1 Late-priced stocks use every free main-feed slot, and dialed windows never slide
+  - Files: crates/app/src/dhan_feed_stack.rs, crates/app/src/dhan_feed_stack/topup_slots.rs, crates/app/src/dhan_contract_universe.rs
+  - Tests: test_regression_late_contracts_use_the_spot_sockets_free_slots_last, test_regression_held_dialed_spots_make_late_stocks_the_only_delta, the_late_top_up_offers_the_spot_socket_and_freezes_dialed_prices
+- [ ] W34-2 Stock options roll to the next expiry on their expiry day (scope lock 2026-12-24)
+  - Files: crates/app/src/dhan_contract_universe.rs, crates/app/src/expiry_scope_check.rs
+  - Tests: stock_options_roll_to_the_next_expiry_on_their_expiry_day_and_index_does_not, proptest_selector_output_always_passes_the_expiry_scope_check
+- [ ] W34-3 NSE 2027 holidays (circular NSE/FAOP/78112)
+  - Files: config/base.toml, crates/aws-lambdas/src/nse_calendar.rs
+  - Tests: test_regression_2027_weekday_holidays_are_not_trading_days, compiled_holidays_equal_config_base_toml
+- [ ] W34-4 Flaky ARM nightly tests wait out neighbour tests
+  - Files: crates/app/src/dhan_feed_stack.rs, crates/app/src/dhan_feed_stack/aux_repeat_tests.rs
+  - Tests: test_production_filter_writes_the_repeat_after_a_wal_record_loss, test_drain_main_feed_frame_folds_one_copy_of_a_backup_packet_from_two_sockets
+
+#### Design
+Measured live 2026-12-24: 218 stocks priced, 23,051 contracts selected, 20,000 subscribed, 3,181 refused as "universe no longer fits" while the spot socket had 3,736 free slots; it was offered only when the first dial had already overflowed. The late top-up now offers the contract sockets first and the spot socket last. The attach keeps the price each underlying was dialed at and hands it to later selections, so the only new contracts are those of stocks that had no price (21 to 23 Dec: the slide refused every late stock).
+
+#### Edge Cases
+Overflow day (the spot room already sits in the live list: not offered twice); a full command channel (retried, no longer reported as a capacity limit); no later real expiry (today's chain kept); index expiry day (unchanged); a year with no listed holidays (2028, still fails open and still paged by the coverage warning).
+
+#### Failure Modes
+A truncated subscribe frees its tail through the existing acknowledgement. Fewer backup copies when contracts need the slots, as the 2026-10-02 rule orders.
+
+#### Test Plan
+`cargo test -p tickvault-app`, `-p tickvault-aws-lambdas`, `-p tickvault-common`; full CI on the pull request.
+
+#### Rollback
+Revert the pull request; no schema, table or AWS change.
+
+#### Observability
+Existing lines carry it: `late_topped_up`, `WS-GAP-02` with a truthful cause, `contract universe resolved`, the 15:50 `expiry_scope_audit` row, `tv_calendar_coverage_days_remaining`. No new alarm.

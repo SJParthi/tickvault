@@ -114,6 +114,7 @@ pub mod close_seal;
 // 2026-11-15 audit (live-5): the WAL replay is paced on a non-trading day.
 mod frame_ring_spin;
 mod replay_pace;
+mod topup_slots;
 // 2026-11-17: the 30 s silence arm's per-report tally.
 mod inline_depth_sample;
 mod silence_tally;
@@ -131,6 +132,9 @@ mod feed_time_page;
 pub(crate) mod day_rebuild;
 use frame_tally::FrameTally;
 use std::time::Instant;
+use topup_slots::{
+    late_contract_slots, widen_slots, write_back_late_contract_rooms, write_back_widen_rooms,
+};
 
 use secrecy::ExposeSecret;
 use tickvault_common::config::QuestDbConfig;
@@ -12692,6 +12696,9 @@ fn top_up_late_contracts_acked(
         let cause = if slots.is_empty() {
             "no live connection ever registered a top-up channel — a WIRING failure, not a \
              capacity one: the contract half reported done without leaving a sender behind"
+        } else if slots.iter().any(|(_, room)| *room > 0) {
+            "a live connection with free slots would not take the subscribe (its command \
+             channel was full) — NOT a capacity limit; the next attempt offers them again"
         } else {
             "every main-feed connection is at its cap, which means the authorized universe no \
              longer fits the 5 x 5,000 budget"
@@ -13059,50 +13066,6 @@ fn widen_delta(
         .copied()
         .collect();
     dedup_subscribe_set(&candidate).0
-}
-
-/// The live connections a widen may extend, spot connection first.
-///
-/// The boot spot connection's room is offered only while the contract overflow
-/// has not claimed it (`spot_topup_used`); once it has, whatever it left is
-/// already in `live_topups`, and offering it twice would double-count the room.
-/// Returns the slots and whether slot 0 is the spot connection, so
-/// [`write_back_widen_rooms`] can return each room to its owner.
-fn widen_slots(
-    spot_topup: Option<&(tokio::sync::mpsc::Sender<LiveSubscriptionCommand>, usize)>,
-    spot_topup_used: bool,
-    live_topups: &[(tokio::sync::mpsc::Sender<LiveSubscriptionCommand>, usize)],
-) -> (
-    Vec<(tokio::sync::mpsc::Sender<LiveSubscriptionCommand>, usize)>,
-    bool,
-) {
-    let mut slots = Vec::with_capacity(live_topups.len().saturating_add(1));
-    let spot_first = match spot_topup {
-        Some((tx, spare)) if !spot_topup_used => {
-            slots.push((tx.clone(), *spare));
-            true
-        }
-        _ => false,
-    };
-    slots.extend(live_topups.iter().cloned());
-    (slots, spot_first)
-}
-
-/// Return each slot's remaining room to where it came from, after
-/// [`send_extend_chunks`] spent some of it.
-fn write_back_widen_rooms(
-    slots: Vec<(tokio::sync::mpsc::Sender<LiveSubscriptionCommand>, usize)>,
-    spot_first: bool,
-    spot_topup: &mut Option<(tokio::sync::mpsc::Sender<LiveSubscriptionCommand>, usize)>,
-    live_topups: &mut [(tokio::sync::mpsc::Sender<LiveSubscriptionCommand>, usize)],
-) {
-    let mut rooms = slots.into_iter().map(|(_, room)| room);
-    if spot_first && let (Some(room), Some((_, spare))) = (rooms.next(), spot_topup.as_mut()) {
-        *spare = room;
-    }
-    for (room, (_, live_room)) in rooms.zip(live_topups.iter_mut()) {
-        *live_room = room;
-    }
 }
 
 /// Everything the widen borrows from the attach for one attempt.
@@ -13632,6 +13595,10 @@ async fn attach_depth_when_available(
     // The top-up's budget is derived from how far this figure has since
     // fallen — see `MAX_CONTRACTS_PER_LATE_UNDERLYING`.
     let mut dial_without_spot: Option<usize> = None;
+    // The spot price each underlying's window was dialed at. Filled at the
+    // contract dial and extended as late stocks price, never overwritten, so a
+    // later selection can only ADD underlyings; it can never re-centre one.
+    let mut dialed_spots: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
     let started = Instant::now();
     loop {
         // The deadline gates RETRIES, never the FIRST attempt.
@@ -14082,6 +14049,7 @@ async fn attach_depth_when_available(
                 remaining_main_feed_capacity(main_feed_connections_used)
                     .saturating_add(spot_topup.as_ref().map_or(0, |(_, spare)| *spare))
             }),
+            &dialed_spots,
         )
         .await;
 
@@ -14731,15 +14699,34 @@ async fn attach_depth_when_available(
                 .unwrap_or(0)
                 .saturating_sub(contracts.underlyings_without_spot);
             if newly_priced > 0 {
+                // The contract sockets first, then the free slots of the spot
+                // socket. Until 2026-12-24 the spot socket was offered only
+                // when the FIRST dial had already overflowed 20,000, so on a
+                // day the dial fitted, 3,181 late contracts were refused with
+                // 3,736 slots free. The capacity the selection was sized for
+                // (`contract_capacity`) always counted those slots.
+                let (mut slots, spot_offered) =
+                    late_contract_slots(spot_topup.as_ref(), spot_topup_used, &live_topups);
                 late_topped_up = late_topped_up.saturating_add(top_up_late_contracts_acked(
                     &contracts.instruments,
                     &mut sent_contracts,
-                    &mut live_topups,
+                    &mut slots,
                     &mut pending_topups,
                     attempts,
                     newly_priced.saturating_mul(MAX_CONTRACTS_PER_LATE_UNDERLYING),
                     Some(&subscribe_reconcile),
                 ));
+                write_back_late_contract_rooms(
+                    slots,
+                    spot_offered,
+                    &mut spot_topup,
+                    &mut live_topups,
+                );
+            }
+        }
+        if contracts_done {
+            for (underlying, paise) in &contracts.spot_used {
+                dialed_spots.entry(underlying.clone()).or_insert(*paise);
             }
         }
 
@@ -26555,6 +26542,7 @@ mod tests {
     // stage tests live in `dhan_feed_stack/tests/` (size pin).
     mod b3_post_frame_tests;
     mod drain_arm_timing_tests;
+    mod late_contract_slots_tests;
 
     /// The drain must exit on the shutdown signal **while the ring is still
     /// open** — the exit path that did not exist until 2026-08-14.
@@ -31198,7 +31186,21 @@ mod frame_walk_accounting_tests {
                 }],
                 any_recv_nanos(),
             );
-            // The first frame installs the published set.
+            // Install the published set before the first frame. Adoption uses a
+            // `try_lock` and is retried on the next frame, so another test's
+            // drain holding the hand-off for an instant could delay it past the
+            // first copy, which then left no fingerprint for the second to
+            // match (ARM nightly, 2026-12-23). Production has one drain, and
+            // both copies of a packet arriving in that instant are folded twice
+            // at most once per publication.
+            for _ in 0..10_000 {
+                if ingest.backup.len() == 1 {
+                    break;
+                }
+                ingest.backup.on_frame(0, 999);
+                std::thread::yield_now();
+            }
+            assert_eq!(ingest.backup.len(), 1, "the set was installed");
             let first =
                 drain_main_feed_frame(&mut ingest, &frame(0), any_recv_nanos(), 1_000, counters());
             let second =
@@ -31206,7 +31208,6 @@ mod frame_walk_accounting_tests {
             crate::main_feed_backup::publish_backup_set(&[], any_recv_nanos());
             (first, second)
         };
-        assert_eq!(ingest.backup.len(), 1, "the set was installed by the frame");
         assert_eq!(first.folded, 1, "the first copy folds");
         assert_eq!(first.backup_dropped, 0);
         assert_eq!(second.folded, 0, "the second copy never reaches the fold");

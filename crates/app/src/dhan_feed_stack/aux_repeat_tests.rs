@@ -368,6 +368,10 @@ fn test_no_trade_today_row_labels_by_receipt_cutover() {
     assert_eq!(new.writer.aux_rows_appended(), 1);
 }
 
+/// How long [`quiet_run`] waits for other tests to leave the shared inputs
+/// alone. A healthy run needs one try.
+const QUIET_RUN_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// The four process-wide inputs of the production gap epoch, read apart.
 fn epoch_inputs() -> [u64; 4] {
     [
@@ -383,9 +387,17 @@ fn epoch_inputs() -> [u64; 4] {
 /// OTHER input moved. Other tests in this process bump the same statics, and
 /// a run in which one of them moved could pass with `own` removed from
 /// `gap_epoch`; a quiet run cannot, so reverting the term fails the test.
-/// `None` when no quiet run happened in 50 tries.
+/// `None` when no quiet run happened within [`QUIET_RUN_BUDGET`].
+///
+/// 2026-12-24: the bound was 50 tries back to back, a few milliseconds in all,
+/// so one busy neighbour test on another thread could spoil every one of them
+/// (both callers failed on the ARM nightly of 22 Dec). It is a time budget with
+/// a growing pause now, which waits such a neighbour out; what is asserted is
+/// unchanged.
 fn quiet_run(own: usize, mut scenario: impl FnMut() -> (u64, [u64; 4], [u64; 4])) -> Option<u64> {
-    for _ in 0..50 {
+    let started = std::time::Instant::now();
+    let mut pause = std::time::Duration::from_micros(50);
+    while started.elapsed() < QUIET_RUN_BUDGET {
         let before = epoch_inputs();
         let (rows, own_before, own_after) = scenario();
         let after = epoch_inputs();
@@ -397,6 +409,8 @@ fn quiet_run(own: usize, mut scenario: impl FnMut() -> (u64, [u64; 4], [u64; 4])
         if others_still {
             return Some(rows);
         }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(std::time::Duration::from_millis(20));
     }
     None
 }

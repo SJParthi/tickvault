@@ -111,6 +111,53 @@ name = "Prakash Gurpurb Sri Guru Nanak Dev"
 date = "2026-12-25"
 name = "Christmas"
 
+# 2027 (added 2026-12-24): NSE circular NSE/FAOP/78112, 22 Dec 2026 (F&O);
+# BSE notice 20261222-8 of the same day lists the same 10 weekday closures.
+# https://nsearchives.nseindia.in/content/circulars/FAOP78112.pdf
+# Assumed until checked against the PDF: the build environment cannot open the
+# exchange sites, so the dates were read from search excerpts of both documents.
+# Diwali Laxmi Pujan (29 Oct) is also the Muhurat day; NSE will publish the
+# times later, so its [[trading.muhurat_trading_dates]] entry is still to add.
+[[trading.nse_holidays]]
+date = "2027-01-26"
+name = "Republic Day"
+
+[[trading.nse_holidays]]
+date = "2027-03-10"
+name = "Ramzan Id (Id-ul-Fitr)"
+
+[[trading.nse_holidays]]
+date = "2027-03-22"
+name = "Holi"
+
+[[trading.nse_holidays]]
+date = "2027-03-26"
+name = "Good Friday"
+
+[[trading.nse_holidays]]
+date = "2027-04-14"
+name = "Dr. Baba Saheb Ambedkar Jayanti"
+
+[[trading.nse_holidays]]
+date = "2027-04-15"
+name = "Shri Ram Navami"
+
+[[trading.nse_holidays]]
+date = "2027-04-19"
+name = "Shri Mahavir Jayanti"
+
+[[trading.nse_holidays]]
+date = "2027-05-17"
+name = "Bakri Id (Id-ul-Adha)"
+
+[[trading.nse_holidays]]
+date = "2027-06-16"
+name = "Muharram"
+
+[[trading.nse_holidays]]
+date = "2027-10-29"
+name = "Diwali Laxmi Pujan"
+
 # Special trading sessions (market normally closed but opens for limited hours).
 # Muhurat Trading: ~1 hour special session on Diwali (2024 was evening, 2025
 # afternoon). session_start_ist / session_end_ist (HH:MM IST) are the ONE

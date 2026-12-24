@@ -28,7 +28,7 @@
 //! calendar has once its coverage runs out; the app's calendar-coverage
 //! warning covers that).
 //!
-//! Pure functions only: O(holidays) per call (16 entries), no I/O.
+//! Pure functions only: O(holidays) per call (26 entries), no I/O.
 
 use chrono::{DateTime, Datelike, NaiveDate, Utc, Weekday};
 
@@ -51,6 +51,16 @@ pub const NSE_HOLIDAYS: &[&str] = &[
     "2026-11-10",
     "2026-11-24",
     "2026-12-25",
+    "2027-01-26",
+    "2027-03-10",
+    "2027-03-22",
+    "2027-03-26",
+    "2027-04-14",
+    "2027-04-15",
+    "2027-04-19",
+    "2027-05-17",
+    "2027-06-16",
+    "2027-10-29",
 ];
 
 /// `true` when `date` is listed in [`NSE_HOLIDAYS`].
@@ -126,9 +136,31 @@ mod tests {
         ));
     }
 
+    /// 2026-12-24: the calendar ran out on 31 Dec 2026, so every 2027 weekday
+    /// holiday read as a trading day (box started, deploys allowed).
+    #[test]
+    fn test_regression_2027_weekday_holidays_are_not_trading_days() {
+        for (m, day) in [
+            (1, 26),
+            (3, 10),
+            (3, 22),
+            (3, 26),
+            (4, 14),
+            (4, 15),
+            (4, 19),
+            (5, 17),
+            (6, 16),
+            (10, 29),
+        ] {
+            assert!(!is_nse_trading_day(d(2027, m, day)), "2027-{m:02}-{day:02}");
+        }
+        // 1 Jan 2027 is a Friday and a normal trading day.
+        assert!(is_nse_trading_day(d(2027, 1, 1)));
+    }
+
     #[test]
     fn test_uncovered_year_weekday_reads_as_trading() {
-        // Honest limit pinned: the list covers 2026 only.
-        assert!(is_nse_trading_day(d(2027, 1, 26)));
+        // Honest limit pinned: the list covers 2026 and 2027 only.
+        assert!(is_nse_trading_day(d(2028, 1, 26)));
     }
 }

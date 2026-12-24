@@ -26,8 +26,10 @@
 //! rows of the day's contract file with expiry >= today, a usable strike, a
 //! `CE`/`PE` leg and a non-empty underlying, the SMALLEST expiry carrying at
 //! least `MIN_LEGS_FOR_A_REAL_EXPIRY` (4) legs. A thinner, earlier date is a
-//! stub and is skipped. The expiry day itself counts as current (expiry >=
-//! today), as it does for the selector. The bucket mirrors the selector's on
+//! stub and is skipped. For INDEX options the expiry day itself counts as
+//! current. For STOCK options it does not (owner, 2026-12-24): on a stock's own
+//! expiry day the next real expiry is current, and today's counts only when no
+//! later one has a real chain. Both as the selector does it. The bucket mirrors the selector's on
 //! purpose: a looser one (trimmed name, index and stock merged) could judge a
 //! contract against another chain and refuse one the selector rightly
 //! picked, and the subscribe-time layer refuses (fail-closed). Pinned by
@@ -507,7 +509,13 @@ pub fn build_expiry_index<'a>(
             index
                 .nearest
                 .entry(bucket)
-                .and_modify(|held| *held = (*held).min(expiry))
+                .and_modify(|held| {
+                    if expiry_rank(bucket, expiry, today_ymd)
+                        < expiry_rank(bucket, *held, today_ymd)
+                    {
+                        *held = expiry;
+                    }
+                })
                 .or_insert(expiry);
         }
     }
@@ -581,6 +589,17 @@ pub fn build_expiry_index<'a>(
         }
     }
     index
+}
+
+/// Orders a bucket's expiries: the smallest is the current one.
+///
+/// Nearest first, except that a STOCK option's own expiry day sorts last
+/// (owner, 2026-12-24): on that day the next expiry is current, and today's
+/// counts only when no later one carries a real chain. Index options keep the
+/// plain nearest, today included. The selector applies the same rule in
+/// `dhan_contract_universe::current_stock_expiry`. Pure, O(1).
+const fn expiry_rank(bucket: ExpiryBucket<'_>, expiry: u32, today_ymd: u32) -> (bool, u32) {
+    (!bucket.1 && expiry == today_ymd, expiry)
 }
 
 /// Two rows under one composite key name different contracts when their
