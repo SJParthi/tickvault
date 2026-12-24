@@ -370,7 +370,7 @@ jobs:
           TICKVAULT_BUILD_GIT_SHA: ${{ github.sha }}
         run: cargo build --release --target aarch64-unknown-linux-musl --bin smoke_test -p tickvault-app
 
-      - name: Verify binaries exist + tickvault under 30MB + statically linked
+      - name: Verify binaries exist + tickvault under 45 MiB + stripped + statically linked
         if: steps.built.outputs.cache-hit != 'true'
         run: |
           BIN_DIR=target/aarch64-unknown-linux-musl/release
@@ -381,25 +381,20 @@ jobs:
           # Confirm the file command reports ARM aarch64 (not x86)
           file "$BIN_DIR/tickvault" | grep -q 'aarch64\|ARM' \
             || (echo "FAIL: tickvault is not ARM64 — arch mismatch with Graviton box"; exit 1)
-          # Confirm statically linked (no GLIBC dependency at runtime)
-          file "$BIN_DIR/tickvault" | grep -q 'statically linked' \
-            || (echo "FAIL: tickvault is NOT statically linked — musl build broke; would hit GLIBC mismatch on AL2023"; exit 1)
+          # Confirm statically linked (no GLIBC dependency at runtime) and stripped
+          file "$BIN_DIR/tickvault" | grep -q 'statically linked, stripped' \
+            || (echo "FAIL: tickvault is NOT statically linked (musl build broke; would hit GLIBC mismatch on AL2023) or NOT stripped (a debug build)"; exit 1)
           SIZE_BYTES=$(stat -c%s "$BIN_DIR/tickvault")
           SIZE_MB=$((SIZE_BYTES / 1024 / 1024))
           echo "tickvault size: ${SIZE_MB}MB (${SIZE_BYTES} bytes)"
-          # Cap raised 15MB -> 30MB on 2026-05-30. The release binary grew to
-          # ~18MB through legitimate feature growth: it statically links THREE
-          # AWS SDKs (aws-sdk-ssm + aws-sdk-sns + aws-config), reqwest+rustls,
-          # tokio, questdb-rs and rkyv. 18MB *stripped* is normal for that set.
-          # Binary size has ZERO runtime/latency impact (it is not loaded into
-          # the hot path), and shrinking via opt-level="z" would TRADE AWAY the
-          # O(1) latency the charter mandates — so we raise the cap, not the
-          # binary. 30MB still catches catastrophic bloat (an accidentally
-          # un-stripped debug binary is ~80MB). Pinned by
-          # crates/common/tests/aws_infra_wiring.rs::
-          # test_deploy_aws_binary_size_cap_is_30mb.
-          # Note: musl static linking adds ~2-3MB vs glibc-dynamic; cap unchanged.
-          if [ "$SIZE_BYTES" -gt 31457280 ]; then echo "FAIL: binary exceeds 30MB cap"; exit 1; fi
+          # Cap 15 -> 30 MiB (2026-05-30) -> 45 MiB (2026-12-24). The program was
+          # 28.7, 29.4 and 31.9 MiB in that day's builds: features, all stripped.
+          # Its size costs no speed, and a smaller build (opt-level="z") would be
+          # slower, so the cap moves and not the program. What it is there to
+          # catch, a debug build of ~80 MB, still fails here twice: by size and
+          # by the stripped check above. Pinned by aws_infra_wiring.rs::
+          # test_deploy_aws_binary_size_cap_is_45_mib.
+          if [ "$SIZE_BYTES" -gt 47185920 ]; then echo "FAIL: binary exceeds 45 MiB cap"; exit 1; fi
 
       - name: Stage app, smoke test and read-only operator helper
         if: steps.built.outputs.cache-hit != 'true'
