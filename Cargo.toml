@@ -78,12 +78,12 @@ opentelemetry-otlp = { version = "=0.33.1", features = ["grpc-tonic"] }
 
 # ---- Section 5: Observability — Tracing ----
 tracing = "=0.1.44"
-tracing-subscriber = { version = "=0.3.23", features = ["json", "env-filter"] }
+tracing-subscriber = { version = "=0.3.24", features = ["json", "env-filter"] }
 tracing-opentelemetry = "=0.34.0"
 # Phase 2 of plans/active-plan.md: hourly-rotated ERROR-only JSONL stream
 # at data/logs/errors.jsonl so Claude Code / Loki / summary_writer can tail
 # a structured, append-only file instead of parsing journald prose.
-tracing-appender = "=0.2.5"
+tracing-appender = "=0.2.6"
 
 # ---- Section 6: Trading Domain — Auth ----
 # jsonwebtoken removed 2026-06-10 (operator-approved dead-pin cleanup): zero
@@ -180,9 +180,9 @@ aws-lc-rs = "=1.20.0"
 # routes through `aws-smithy-http-client/rustls-aws-lc` (rustls 0.23 +
 # aws-lc-rs — already pinned by the workspace at line 136). Closes the 3
 # RUSTSEC advisories on the AWS chain without an upstream SDK release.
-aws-config = { version = "=1.14.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio", "credentials-process", "sso"] }
-aws-sdk-sns = { version = "=1.127.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
-aws-sdk-ssm = { version = "=1.142.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
+aws-config = { version = "=1.15.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio", "credentials-process", "sso"] }
+aws-sdk-sns = { version = "=1.128.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
+aws-sdk-ssm = { version = "=1.143.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
 # 2026-10-31: coordinated AWS family repair for RUSTSEC-2026-0253.
 # S3 1.157.0 requires patched lru ^0.18.2. All nine config/service pins
 # move together because older pre-1.0 Smithy requirements cannot share
@@ -190,11 +190,11 @@ aws-sdk-ssm = { version = "=1.142.0", default-features = false, features = ["beh
 # feature arrays; dependency resolution and caller validation are tracked
 # in active-plan-feed-hardening.md. No advisory/duplicate exception added.
 # One S3 entry serves both BruteX GET/List and partition Put/Head/archive.
-aws-sdk-s3 = { version = "=1.165.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
+aws-sdk-s3 = { version = "=1.166.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
 # EC2 and CloudWatch share the same reviewed SDK/Smithy generation.
 # They remain Rust Lambda/control-plane dependencies, with modern HTTPS.
-aws-sdk-ec2 = { version = "=1.289.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
-aws-sdk-cloudwatch = { version = "=1.148.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
+aws-sdk-ec2 = { version = "=1.291.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
+aws-sdk-cloudwatch = { version = "=1.149.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
 # 2026-10-22 (plan item 63, operator Quote 37; owner approved the new
 # dependency on the decision card "Approve (Recommended)"): the free AWS
 # Budgets `DescribeBudget` replaces paid Cost Explorer `GetCostAndUsage` for
@@ -202,7 +202,7 @@ aws-sdk-cloudwatch = { version = "=1.148.0", default-features = false, features 
 # operator console, so `aws-sdk-costexplorer` (=1.121.0) is removed in the
 # same change. The current pin participates in the coordinated 2026-10-31
 # SDK family repair; the approved DescribeBudget scope is unchanged.
-aws-sdk-budgets = { version = "=1.137.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
+aws-sdk-budgets = { version = "=1.138.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
 # 2026-11-11 (noise lock §2.18, owner card "Yes, daily waste check
 # (Recommended)"): the daily AWS waste check makes ONE Cost Explorer
 # `GetCostAndUsage` per run (month-to-date, grouped by service) for the
@@ -212,13 +212,13 @@ aws-sdk-budgets = { version = "=1.137.0", default-features = false, features = [
 # free Budgets API. 1.138.0 is the release whose Smithy/runtime requirements
 # equal aws-sdk-budgets 1.130.0's exactly, so the lock gains this one crate
 # and moves nothing else. Same feature shape as every other AWS SDK pin.
-aws-sdk-costexplorer = { version = "=1.146.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
+aws-sdk-costexplorer = { version = "=1.147.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
 # The console front Lambda invokes the back relay through Lambda Invoke.
 # Preserve its existing features while upgrading the shared SDK family.
-aws-sdk-lambda = { version = "=1.165.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
+aws-sdk-lambda = { version = "=1.167.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
 # The hard-stop guard uses EventBridge DisableRule. Keep the existing
 # feature shape and exact version aligned with the SDK family repair.
-aws-sdk-eventbridge = { version = "=1.133.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
+aws-sdk-eventbridge = { version = "=1.134.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
 # Lambda runtime for the provided.al2023 bootstrap bins (tokio ^1.46 — the
 # workspace 1.52.3 pin satisfies it). cargo-lambda is a BUILD tool installed
 # in CI, never a dependency.
