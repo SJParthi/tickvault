@@ -3613,4 +3613,31 @@ mod select_equivalence {
         assert_eq!(new, old);
         assert_eq!(universe.prices, UniversePrices::BeforeSession);
     }
+
+    #[test]
+    fn test_mapping_artifact_refuses_a_repeated_or_missing_field() {
+        let whole = r#"{"trading_date_ist":"2026-12-24","resolved":1,"unresolved":0,"mappings":[],
+            "mtf_last_refresh_epoch_secs":5,"mtf_latest_source_modified_at_epoch_secs":4,
+            "mtf_observed_at_epoch_secs":5,"mtf_source_modified_at_epoch_secs":4,
+            "mtf_history":[],"mtf_leverage_by_security_id":{"1":4.0},"note":"x"}"#;
+        let read = |text: &str| serde_json::from_str::<MappingArtifact>(text);
+        let good = read(whole).expect("whole");
+        assert_eq!(good.trading_date_ist, "2026-12-24");
+        assert!(!good.mtf.ambiguous);
+        for (field, again) in [
+            ("trading_date_ist", r#""2026-12-24""#),
+            ("resolved", "1"),
+            ("unresolved", "0"),
+            ("mappings", "[]"),
+        ] {
+            let twice = whole.replacen('{', &format!("{{\"{field}\":{again},"), 1);
+            let err = read(&twice).err().expect("twice").to_string();
+            assert!(err.contains("duplicate field"), "{field}: {err}");
+            let without = whole.replacen(&format!("\"{field}\""), "\"other\"", 1);
+            let err = read(&without).err().expect("missing").to_string();
+            assert!(err.contains("missing field"), "{field}: {err}");
+        }
+        let err = read("[]").err().expect("not a map").to_string();
+        assert!(err.contains("dated stock mapping"), "{err}");
+    }
 }

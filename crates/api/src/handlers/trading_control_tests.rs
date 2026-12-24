@@ -258,3 +258,149 @@ fn test_close_text_says_closed_only_when_flat() {
     c.finished_ist_ns = Some(at + 1);
     assert!(close_text(&c, engine(2), at).contains("DONE"));
 }
+
+/// Every caveat is said beside the state it belongs to.
+#[test]
+fn test_status_text_adds_halt_loss_pauses_and_an_unsaved_state() {
+    use tickvault_common::owner_control::{ControlDoc, PauseRecord, StopRecord};
+    let now = 1_000 * NANOS_PER_SEC;
+    let snap = Snapshot {
+        enabled: true,
+        ready: true,
+        saved: false,
+        doc: ControlDoc {
+            stop: Some(StopRecord {
+                since_ist_ns: 1,
+                cause: "owner".to_owned(),
+            }),
+            close: Some(CloseRecord {
+                requested_ist_ns: now,
+                open_at_request: Some(1),
+                outcome: None,
+                finished_ist_ns: None,
+            }),
+            paused: ["toy", "other"]
+                .map(|recipe| PauseRecord {
+                    recipe: recipe.to_owned(),
+                    since_ist_ns: 1,
+                })
+                .to_vec(),
+            ..Default::default()
+        },
+    };
+    let text = status_text(
+        &snap,
+        Some(RuntimeReport {
+            at_ist_ns: now,
+            seq: 1,
+            halt: RuntimeHalt::Other,
+            loss_limit_broken: true,
+            open_positions: 1,
+        }),
+        now,
+    );
+    for want in [
+        "STOPPED",
+        "also halted for a safety reason",
+        "loss is over the limit",
+        "Paused: toy, other.",
+        "closed 0 of 1",
+        "NOT SAVED yet",
+    ] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+}
+
+/// Each press has its own words, and nothing doubtful is left out.
+#[test]
+fn test_done_text_has_words_for_every_press_and_every_doubt() {
+    let toy = || "toy".to_owned();
+    let sure = Applied {
+        repeated: false,
+        seq: 1,
+        saved: true,
+        close_dropped: false,
+    };
+    for (action, want) in [
+        (
+            Action::Stop,
+            "Stop recorded: new practice trades are refused",
+        ),
+        (
+            Action::CloseAll,
+            "closing every practice position has started",
+        ),
+        (
+            Action::Resume { seq: 1 },
+            "Resumed: new practice trades are allowed",
+        ),
+        (Action::Pause { recipe: toy() }, "toy is paused"),
+        (
+            Action::Unpause {
+                recipe: toy(),
+                seq: 1,
+            },
+            "toy is running again",
+        ),
+    ] {
+        let text = done_text(&action, &sure, true, true);
+        assert!(text.contains(want), "{text}");
+        assert!(!text.contains("NOT"), "{text}");
+    }
+    let doubtful = Applied {
+        repeated: true,
+        seq: 1,
+        saved: false,
+        close_dropped: true,
+    };
+    let text = done_text(&Action::Resume { seq: 1 }, &doubtful, false, true);
+    assert!(text.starts_with("Already done. "), "{text}");
+    for want in [
+        "had NOT finished and is now cancelled",
+        "has NOT confirmed it yet",
+        "NOT SAVED yet",
+    ] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+}
+
+/// Close everything answers with where the close stands, and a paused
+/// strategy comes back only by its own press.
+#[tokio::test]
+async fn test_trading_control_close_all_and_unpause_answer_with_the_state() {
+    let (c, dir) = control("close");
+    let engine = engine(c, RuntimeHalt::Owner, 2);
+    c.register_strategy("toy");
+    let (code, body, row) = press(c, "pause", req("a", 0)).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert!(row.is_some_and(|n| n.ok && n.detail.contains("scope=toy")));
+    let (code, body, _) = press(c, "unpause", req("b", c.seq())).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("toy is running again")),
+        "{body}"
+    );
+    let (code, body, _) = press(c, "close-all", req("c", 0)).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("has started") && m.contains("Close everything:")),
+        "{body}"
+    );
+    engine.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The route itself: switched off as shipped, it changes nothing and says so.
+#[tokio::test]
+async fn test_trading_control_route_is_switched_off_as_shipped() {
+    let state = crate::handlers::fno_stocks::tests::mock_state(1);
+    let (code, Json(body)) =
+        trading_control(State(state), Path("stop".to_owned()), Json(req("a", 0))).await;
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["message"], json!(Refusal::SwitchedOff.plain()));
+    assert!(!OWNER.is_stopped());
+}

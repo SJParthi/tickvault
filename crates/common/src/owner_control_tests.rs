@@ -448,3 +448,126 @@ proptest! {
         let _ = std::fs::remove_dir_all(&d);
     }
 }
+
+/// Every refusal the owner can meet has its own plain words.
+#[test]
+fn test_plain_says_something_different_for_every_refusal() {
+    let all = [
+        Refusal::SwitchedOff,
+        Refusal::NotReady,
+        Refusal::BadRequestId,
+        Refusal::BadStrategyName,
+        Refusal::StaleView,
+        Refusal::NotStopped,
+        Refusal::TooManyStrategies,
+        Refusal::RuntimeSilent,
+        Refusal::HaltedForOtherReason,
+        Refusal::LossLimitBroken,
+        Refusal::NotSaved,
+    ];
+    let said: std::collections::HashSet<_> = all.iter().map(|r| r.plain()).collect();
+    assert_eq!(said.len(), all.len());
+    assert!(said.iter().all(|s| s.ends_with('.') && s.len() > 20));
+}
+
+/// A file too large, a folder in its place, another version and a signed line
+/// that is not ours are all "unreadable", never "absent".
+#[test]
+fn test_read_doc_refuses_a_large_a_foreign_and_an_unreadable_file() {
+    let d = dir();
+    std::fs::create_dir_all(&d).unwrap();
+    let p = d.join("s.json");
+    let why = |p: &Path| match read_doc(p) {
+        LoadedDoc::Unreadable(w) => w,
+        other => panic!("{other:?}"),
+    };
+    let signed = |json: &str| format!("{json}\n{:016x}\n", checksum(json.as_bytes()));
+    let limit = usize::try_from(MAX_FILE_BYTES).unwrap();
+    std::fs::write(&p, vec![b'x'; limit + 1]).unwrap();
+    assert!(why(&p).contains("too large"));
+    std::fs::write(&p, signed("{\"not\":\"ours\"}")).unwrap();
+    assert!(!why(&p).is_empty());
+    let newer = ControlDoc {
+        version: DOC_VERSION + 1,
+        ..ControlDoc::default()
+    };
+    std::fs::write(&p, signed(&serde_json::to_string(&newer).unwrap())).unwrap();
+    assert!(why(&p).contains("unknown version"));
+    // A folder where the file belongs, and a path below a plain file.
+    assert!(!why(&d).is_empty());
+    assert!(!why(&p.join("below")).is_empty());
+    assert!(write_doc(Path::new("/"), &ControlDoc::default()).is_err());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// More paused names on disk than this process can tell apart: it starts with
+/// everything stopped, and says so.
+#[test]
+fn test_load_more_pauses_than_slots_starts_stopped() {
+    let d = dir();
+    let p = d.join("s.json");
+    let doc = ControlDoc {
+        version: DOC_VERSION,
+        seq: 5,
+        paused: (0..=MAX_STRATEGY_SLOTS)
+            .map(|i| PauseRecord {
+                recipe: format!("s{i}"),
+                since_ist_ns: T0,
+            })
+            .collect(),
+        ..ControlDoc::default()
+    };
+    write_doc(&p, &doc).unwrap();
+    let c = OwnerControl::default();
+    c.load(&p, T0);
+    assert!(c.is_stopped());
+    assert_eq!(
+        c.snapshot().doc.stop.map(|s| s.cause),
+        Some("too_many_paused_strategies".to_owned())
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Presses that name nothing, or a state the page no longer shows, change
+/// nothing; an old request id is forgotten only after many newer ones.
+#[test]
+fn test_apply_refuses_bad_names_stale_pages_and_remembers_recent_ids() {
+    let d = dir();
+    let c = started(&d);
+    let pause = |n: &str| Action::Pause { recipe: n.into() };
+    let unpause = |n: &str, seq| Action::Unpause {
+        recipe: n.into(),
+        seq,
+    };
+    assert_eq!(
+        c.apply(&pause("a b"), "r1", at(1)),
+        Err(Refusal::BadStrategyName)
+    );
+    assert_eq!(
+        c.apply(&unpause("a b", 0), "r2", at(1)),
+        Err(Refusal::BadStrategyName)
+    );
+    let seq = c.apply(&pause("alpha"), "r3", at(1)).unwrap().seq;
+    assert_eq!(
+        c.apply(&unpause("alpha", seq + 1), "r4", at(2)),
+        Err(Refusal::StaleView)
+    );
+    assert_eq!(
+        c.apply(&unpause("beta", seq), "r5", at(2)),
+        Err(Refusal::NotStopped)
+    );
+    assert_eq!(
+        c.apply(&Action::Resume { seq }, "r6", at(2)),
+        Err(Refusal::NotStopped)
+    );
+    assert_eq!(c.seq(), seq, "nothing above changed the state");
+    for i in 0..=RECENT_REQUESTS {
+        c.apply(&pause("alpha"), &format!("n{i}"), at(3)).unwrap();
+    }
+    let kept = c.snapshot().doc.recent;
+    assert_eq!(kept.len(), RECENT_REQUESTS);
+    assert!(!kept.contains(&"r3".to_owned()));
+    let last = format!("n{RECENT_REQUESTS}");
+    assert!(c.apply(&pause("alpha"), &last, at(4)).unwrap().repeated);
+    let _ = std::fs::remove_dir_all(&d);
+}

@@ -670,4 +670,20 @@ mod tests {
     // together with the `groww_overlay_suppressed` function it exercised. The
     // boot site it guarded -- one warn when a stale overlay tried to widen a
     // config-off Groww -- cannot fire for a feed that no longer exists.
+
+    #[test]
+    fn test_persist_that_cannot_replace_the_file_says_so_and_leaves_no_litter() {
+        let root = std::env::temp_dir().join(format!("tv-feed-state-dir-{}", std::process::id()));
+        let path = root.join(FEED_STATE_DIR).join(FEED_STATE_FILENAME);
+        // A folder that is not empty sits where the file belongs.
+        std::fs::create_dir_all(path.join("inside")).expect("dirs");
+        assert!(persist_feed_state(&status(true), &path).is_err());
+        let left: Vec<_> = std::fs::read_dir(root.join(FEED_STATE_DIR))
+            .expect("list")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(left, [std::ffi::OsString::from(FEED_STATE_FILENAME)]);
+        std::fs::remove_dir_all(&root).expect("clean");
+    }
 }

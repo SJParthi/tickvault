@@ -802,3 +802,12 @@ proptest! {
         prop_assert_eq!(crosses(close - moved, close, pct), crosses(close + moved, close, pct));
     }
 }
+
+/// A switch nobody has started knows nothing and asks for no pause.
+#[test]
+fn test_a_default_switch_is_not_watching() {
+    let s = HaltSwitch::default();
+    assert!(!s.is_fresh(1_798_000_000));
+    assert!(!s.pauses_silence_checks(1_798_000_000));
+    assert!(!s.guards_orders());
+}

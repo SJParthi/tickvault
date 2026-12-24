@@ -547,4 +547,25 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_every_refused_list_says_why_in_its_own_words() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 24).expect("date");
+        let all = [
+            BanListError::TooLarge(9),
+            BanListError::NotABanList,
+            BanListError::NoTradeDate,
+            BanListError::WrongDate(day),
+            BanListError::NoRowsAndNoNil,
+            BanListError::NilWithRows,
+            BanListError::BadRow(3),
+            BanListError::RowNumberGap(4),
+            BanListError::DuplicateSymbol("SAIL".to_owned()),
+            BanListError::TooManyRows,
+        ];
+        let said: std::collections::HashSet<String> = all.iter().map(|e| e.to_string()).collect();
+        assert_eq!(said.len(), all.len());
+        assert!(said.contains("SAIL is listed twice"));
+        assert!(said.contains("the list inside is for 2026-12-24, not today"));
+    }
 }

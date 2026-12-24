@@ -1262,4 +1262,47 @@ mod tests {
         client.read_exact(&mut got2).await.expect("read r2");
         assert_eq!(got2, r2);
     }
+
+    /// A request with no body, then a flood of empty lines where the next
+    /// request should start: refused, in the same read and in a later one.
+    #[tokio::test]
+    async fn test_a_flood_of_empty_lines_after_a_whole_request_is_refused() {
+        use tokio::io::AsyncReadExt;
+        const WHOLE: &[u8] = b"GET /health HTTP/1.1\r\nhost: x\r\n\r\n";
+        let flood = b"\r\n".repeat(usize::from(MAX_LEADING_CRLF_BYTES));
+        for together in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let mut client = TcpStream::connect(addr).await.expect("connect");
+            let (server, _) = listener.accept().await.expect("accept");
+            let permit = Arc::new(Semaphore::new(1))
+                .acquire_owned()
+                .await
+                .expect("permit");
+            let mut wrapped = HeaderTimeoutStream::new(server, permit, Duration::from_secs(5));
+            let mut buf = [0u8; 1_024];
+            if together {
+                client
+                    .write_all(&[WHOLE, &flood].concat())
+                    .await
+                    .expect("send");
+            } else {
+                client.write_all(WHOLE).await.expect("send");
+                let n = wrapped.read(&mut buf).await.expect("the whole request");
+                assert_eq!(&buf[..n], WHOLE);
+                client.write_all(&flood).await.expect("send");
+            }
+            let err = loop {
+                match wrapped.read(&mut buf).await {
+                    Ok(n) => assert!(n > 0, "refused before the stream ends"),
+                    Err(err) => break err,
+                }
+            };
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidData,
+                "together={together}"
+            );
+        }
+    }
 }
