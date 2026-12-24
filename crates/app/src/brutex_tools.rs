@@ -15,9 +15,13 @@
 //!
 //! # What uses it
 //!
-//! Only [`start_known_answer_check`], once at boot, and only when
-//! `[brutex_tools] enabled = true` (it ships `false`). Nothing here runs per
-//! tick, and nothing that places a paper order calls it.
+//! - The option chain (`option_chain::greeks`): [`option_greeks`] for every
+//!   option once a minute, to show and save. It runs the known answers first
+//!   and gives no Greeks on a machine that gets one wrong.
+//! - [`start_known_answer_check`], once at boot, and only when
+//!   `[brutex_tools] enabled = true` (it ships `false`).
+//!
+//! Nothing here runs per tick, and nothing that places a paper order calls it.
 //!
 //! # Cost
 //!

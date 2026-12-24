@@ -44,6 +44,7 @@ secrecy = { workspace = true }
 arc-swap = { workspace = true }
 
 [dev-dependencies]
+tickvault-common = { path = "../common", features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 # Plan PR MV: the movers `select` identity property test (existing workspace pin).
 proptest = { workspace = true }

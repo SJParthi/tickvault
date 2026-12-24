@@ -26,7 +26,9 @@
 //! A restart reads the record back and checks its last file again, so it does
 //! not wait for NSE. At [`DEADLINE_SECS_OF_DAY_IST`] a list that is still not
 //! usable is logged once per state at `warn!` (log only, no page) and shown on
-//! the dashboard; the recovery is logged at `info!`.
+//! the dashboard and the morning page, with the last usable list beside it
+//! marked OLD (`tickvault_common::fno_ban_records`); the recovery is logged at
+//! `info!`.
 //!
 //! Cost per look: one small file read, one cached contract-file handle, and
 //! only on a change O(contracts) to rebuild. Cold.
@@ -42,9 +44,9 @@ use tickvault_common::constants::IST_UTC_OFFSET_SECONDS_I64;
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::fno_ban_list::{
     BanDayRecord, BanDayState, BanFileVersion, BannedStock, FNO_BAN_RECORD_SCHEMA,
-    MAX_BAN_FILE_BYTES, MAX_BAN_RECORD_BYTES, ban_file_name, ban_record_file_name, parse_ban_csv,
-    parse_ban_record,
+    MAX_BAN_FILE_BYTES, ban_file_name, ban_record_file_name, parse_ban_csv,
 };
+use tickvault_common::fno_ban_records::read_day_record;
 use tickvault_common::trading_calendar::TradingCalendar;
 use tickvault_core::instrument::master_download::{
     build_hardened_csv_client, fetch_csv_hardened, nse_user_agent,
@@ -177,9 +179,7 @@ impl BanDay {
     /// refused record starts the day empty.
     fn open(dir: &Path, date: NaiveDate) -> Self {
         let mut d = Self::new(date);
-        let Some(record) = read_capped(&dir.join(ban_record_file_name(date)), MAX_BAN_RECORD_BYTES)
-            .and_then(|b| parse_ban_record(&b, date))
-        else {
+        let Some(record) = read_day_record(dir, date) else {
             return d;
         };
         if let Some(v) = record.versions.last()
@@ -258,8 +258,10 @@ impl BanDay {
         let wait = match got {
             Ok(text) => {
                 self.fetch_error = None;
+                // `last_bad` may be the hand-placed file's: this text alone.
+                let good = parse_ban_csv(&text, self.date).is_ok();
                 self.accept(text, ORIGIN_DOWNLOAD, now);
-                if self.last_bad.is_none() {
+                if good {
                     self.fetch_failures = 0;
                     FETCH_RECHECK_SECS
                 } else {
@@ -582,6 +584,7 @@ mod tests {
     use super::super::BanRefusal;
     use super::super::tests::{DAY, DAY_START, YMD, row, rows};
     use super::*;
+    use tickvault_common::fno_ban_list::parse_ban_record;
     use tickvault_common::types::ExchangeSegment;
 
     const FNO: ExchangeSegment = ExchangeSegment::NseFno;
@@ -823,6 +826,26 @@ mod tests {
         // A later failure does not take the valid list away.
         d.note_fetch(Err("timeout".to_owned()), at(9, 40, 0));
         assert!(d.now.is_some() && d.last_bad.is_none());
+    }
+
+    /// The wait after a download is about that download, never about a file put
+    /// on the server by hand.
+    #[test]
+    fn test_note_fetch_does_not_mix_up_the_hand_placed_file() {
+        let wait = |d: &BanDay, t| d.next_fetch_secs - ist_secs(t);
+        let mut d = BanDay::new(date());
+        d.note_fetch(Ok(list(&["SAIL"])), at(8, 31, 0));
+        d.accept("not a list".to_owned(), ORIGIN_LOCAL, at(8, 31, 0));
+        assert!(d.last_bad.is_some());
+        d.note_fetch(Ok(list(&["SAIL"])), at(9, 31, 0));
+        assert_eq!(wait(&d, at(9, 31, 0)), FETCH_RECHECK_SECS);
+        // The other way round: a bad download stays one, whatever else is good.
+        let mut d = BanDay::new(date());
+        d.note_fetch(Ok("not a list".to_owned()), at(8, 31, 0));
+        d.accept(list(&["SAIL"]), ORIGIN_LOCAL, at(8, 31, 0));
+        assert!(d.last_bad.is_none());
+        d.note_fetch(Ok("not a list".to_owned()), at(8, 32, 0));
+        assert_eq!(wait(&d, at(8, 32, 0)), 2 * FETCH_RETRY_BASE_SECS);
     }
 
     #[test]

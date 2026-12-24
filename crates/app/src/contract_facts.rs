@@ -23,7 +23,8 @@
 //! # Where this differs from brutex
 //!
 //! "Monthly" is the last expiry of its calendar month among the contracts in
-//! TODAY's Dhan file; brutex reads the exchange's file of the previous
+//! TODAY's Dhan file (`tickvault_common::expiry_days`, which every expiry and
+//! days-left answer comes from); brutex reads the exchange's file of the previous
 //! session. Muhurat dates count as sessions on both sides; any other special
 //! session counts here only once the calendar carries it.
 //!
@@ -40,6 +41,7 @@ use std::sync::Arc;
 use arc_swap::ArcSwapOption;
 use chrono::NaiveDate;
 use tickvault_common::contract_facts_config::ContractFactsConfig;
+use tickvault_common::expiry_days::{ListedExpiries, date_of_ymd, sessions_left};
 use tickvault_common::trading_calendar::TradingCalendar;
 use tickvault_common::types::{ExchangeSegment, OptionType};
 use tickvault_storage::live_order_events_persistence::{LiveOrderContract, LiveOrderEvent};
@@ -90,6 +92,14 @@ impl ContractFactsDay {
             .map_or(ContractLookup::Unknown, ContractLookup::Known)
     }
 
+    /// Every contract the file names without doubt, in no order. O(contracts).
+    pub fn known_contracts(&self) -> impl Iterator<Item = &ContractFacts> {
+        self.by_key
+            .iter()
+            .filter(|(key, _)| !self.ambiguous.contains(*key))
+            .map(|(_, facts)| facts)
+    }
+
     /// Contracts in the table, ambiguous ids included.
     #[must_use]
     pub fn contracts(&self) -> usize {
@@ -107,12 +117,6 @@ impl ContractFactsDay {
     pub fn without_lot(&self) -> usize {
         self.by_key.values().filter(|f| f.lot_size == 0).count()
     }
-}
-
-/// `YYYYMMDD` as a date; `None` for 0 or anything not a date. O(1).
-fn date_of_ymd(ymd: u32) -> Option<NaiveDate> {
-    let year = i32::try_from(ymd / 10_000).ok().filter(|y| *y >= 2000)?;
-    NaiveDate::from_ymd_opt(year, ymd / 100 % 100, ymd % 100)
 }
 
 /// The usable part of a file row.
@@ -150,31 +154,6 @@ fn shape_of(row: &ContractRow) -> Option<Shape> {
     })
 }
 
-/// Trading sessions from `today` (exclusive) to `expiry` (inclusive), 0 on or
-/// after the expiry day. Muhurat dates count. `None` when the holiday
-/// calendar ends before the expiry: a weekday past its last listed year is
-/// not known to be a session. O(days), at most what the calendar covers.
-#[must_use]
-pub fn sessions_left(
-    calendar: &TradingCalendar,
-    today: NaiveDate,
-    expiry: NaiveDate,
-) -> Option<u16> {
-    if expiry <= today {
-        return Some(0);
-    }
-    if calendar.coverage_end_date()? < expiry {
-        return None;
-    }
-    let count = today
-        .iter_days()
-        .skip(1)
-        .take_while(|d| *d <= expiry)
-        .filter(|d| calendar.is_session_day(*d))
-        .count();
-    u16::try_from(count).ok()
-}
-
 /// Builds the day's table. Two passes over the rows, O(rows), cold.
 ///
 /// One id on several rows: a live contract wins over an expired one (Dhan
@@ -189,16 +168,16 @@ pub fn build_contract_facts(
     suspects: &[SuspectLot],
 ) -> ContractFactsDay {
     let today_ymd = ymd_of(today);
-    // The last live expiry of each calendar month, per underlying and kind.
-    let mut month_last: HashMap<(u8, ContractKind, &str, u32), u32> = HashMap::new();
+    // The live expiries of each underlying and kind.
+    let mut listed: HashMap<(u8, ContractKind, &str), ListedExpiries> = HashMap::new();
     for row in rows {
         if row.e >= today_ymd
             && let Some(s) = shape_of(row)
         {
-            let last = month_last
-                .entry((s.segment, s.kind, row.u.as_str(), row.e / 100))
-                .or_insert(row.e);
-            *last = (*last).max(row.e);
+            listed
+                .entry((s.segment, s.kind, row.u.as_str()))
+                .or_default()
+                .add(row.e);
         }
     }
     let suspects: HashSet<(u8, &str, u32, u32)> = suspects
@@ -233,7 +212,9 @@ pub fn build_contract_facts(
             sessions_to_expiry: *sessions
                 .entry(s.expiry)
                 .or_insert_with(|| sessions_left(calendar, today, s.expiry)),
-            monthly: month_last.get(&(s.segment, s.kind, name, row.e / 100)) == Some(&row.e),
+            monthly: listed
+                .get(&(s.segment, s.kind, name))
+                .is_some_and(|l| l.is_monthly(row.e)),
             lot_suspect: suspects.contains(&(s.segment, name, row.e, row.z)),
         };
         keep(&mut out, facts, today);

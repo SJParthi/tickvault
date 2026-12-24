@@ -1,0 +1,418 @@
+//! Saving the numbers nothing else saves, one row a contract a minute: today
+//! the volatility and Greeks, in `option_greeks_1m`
+//! (`crates/storage/src/option_greeks_persistence.rs` has the columns, the
+//! size and the lists it is on). Price, open interest and volume of every
+//! contract are already saved each minute in `candles_1m`.
+//!
+//! # How
+//!
+//! [`save_minute`] only hands the picture over, so a slow database never holds
+//! the chain's thread. The `tv-chain-save` thread makes the table, then writes
+//! each picture. It takes its core from the thread that starts it, which in
+//! production is the background core, never the frame drain's.
+//!
+//! # When the database is down
+//!
+//! Up to [`MINUTES_KEPT`] pictures wait (about 7 MB each) and are tried again
+//! every minute, after the close too, until it answers. Past that the oldest
+//! minute is given up: its rows are missing, which a reader sees, and the log
+//! says how many minutes. Pictures still waiting when the program stops are
+//! not written.
+//!
+//! # Cost
+//!
+//! O(contracts) once a minute, about 7 MB of text in three requests.
+
+use std::collections::VecDeque;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use tickvault_common::config::{ApplicationConfig, QuestDbConfig};
+use tickvault_common::error_code::ErrorCode;
+use tickvault_common::feed::Feed;
+use tickvault_common::market_hours::{
+    installed_calendar_session_day, installed_muhurat_session_secs,
+};
+use tickvault_common::option_chain::{ChainGroup, ChainRow, ChainSnapshot};
+use tickvault_common::session_window::row_is_in_an_open_window;
+use tickvault_common::types::ExchangeSegment;
+use tickvault_storage::option_greeks_persistence::{
+    OptionGreeksRow, ensure_option_greeks_table, write_option_greeks_rows,
+};
+use tracing::{error, info, warn};
+
+/// Pictures that wait for the database at most.
+const MINUTES_KEPT: usize = 5;
+/// Pictures handed over and not yet taken by the saver.
+const HAND_OVER: usize = 2;
+/// How long to wait for a new picture before the waiting ones are tried again.
+const RETRY_EVERY: Duration = Duration::from_secs(RETRY_EVERY_SECS);
+const RETRY_EVERY_SECS: u64 = 60;
+const NANOS_PER_SEC: i64 = 1_000_000_000;
+const SECS_PER_DAY: i64 = 86_400;
+/// 09:15 IST. Before it no option trades, so a row could only say "no price".
+const OPTIONS_OPEN_SECS_OF_DAY: i64 = 9 * 3_600 + 15 * 60;
+
+static SAVER: OnceLock<SyncSender<Arc<ChainSnapshot>>> = OnceLock::new();
+
+/// Called on the chain's own thread right after each new picture is published.
+/// O(1), never waits.
+pub fn save_minute(snapshot: &Arc<ChainSnapshot>) {
+    let Some(saver) = SAVER.get() else { return };
+    if saver.try_send(Arc::clone(snapshot)).is_err() {
+        error!(
+            code = ErrorCode::StorageGap03AuditWriteFailed.code_str(),
+            source = "option_greeks_saver_busy",
+            minute_ist_secs = snapshot.minute_ist_secs,
+            "option chain: the saver is still busy; this minute's Greeks are not saved"
+        );
+    }
+}
+
+/// Whether the minute's own day has a session it belongs to, by the installed
+/// calendar. O(1).
+fn day_has_this_minute(minute_ist_secs: i64) -> bool {
+    let day = minute_ist_secs.div_euclid(SECS_PER_DAY);
+    let Some(date) = tickvault_storage::ltt_correction::ist_day_date(day) else {
+        return false;
+    };
+    session_has(
+        installed_calendar_session_day(date).map(|d| d.trading),
+        installed_muhurat_session_secs(date),
+        minute_ist_secs.rem_euclid(SECS_PER_DAY),
+    )
+}
+
+/// A trading day has every minute the time of day allows; another day only its
+/// published special hours. With no calendar (`None`) the time of day decides.
+/// Pure.
+fn session_has(trading: Option<bool>, special: Option<(u32, u32)>, secs_of_day: i64) -> bool {
+    trading.is_none_or(|yes| {
+        yes || special
+            .is_some_and(|(open, close)| (i64::from(open)..i64::from(close)).contains(&secs_of_day))
+    })
+}
+
+/// The rows a picture gives: every contract that sent a packet in its minute,
+/// while options trade. O(contracts).
+fn rows_of(s: &ChainSnapshot, yearly_rate: f64) -> impl Iterator<Item = OptionGreeksRow<'_>> {
+    let from_ns = s.minute_ist_secs.saturating_mul(NANOS_PER_SEC);
+    let open = row_is_in_an_open_window(from_ns)
+        && s.minute_ist_secs.rem_euclid(SECS_PER_DAY) >= OPTIONS_OPEN_SECS_OF_DAY
+        && day_has_this_minute(s.minute_ist_secs);
+    let groups = if open { s.groups.as_slice() } else { &[] };
+    groups.iter().flat_map(move |g| {
+        s.rows_of(g)
+            .iter()
+            .filter(move |r| r.updated_ist_ns.is_some_and(|at| at >= from_ns))
+            .filter_map(move |r| row_for(s.minute_ist_secs, g, r, yearly_rate))
+    })
+}
+
+fn row_for<'a>(
+    minute_ist_secs: i64,
+    g: &ChainGroup,
+    r: &'a ChainRow,
+    yearly_rate: f64,
+) -> Option<OptionGreeksRow<'a>> {
+    let quoted_ist_secs = r.updated_ist_ns?.div_euclid(NANOS_PER_SEC);
+    Some(OptionGreeksRow {
+        minute_ist_secs,
+        feed: Feed::Dhan,
+        security_id: i64::try_from(r.security_id).ok()?,
+        segment: ExchangeSegment::from_byte(r.segment)?.as_str(),
+        contract: &r.contract,
+        steps_from_money: r.steps_from_money,
+        quoted_ist_secs,
+        secs_to_close: g.ends_ist_secs.ok().map(|end| end - quoted_ist_secs),
+        spot_paise: r.spot_then_paise,
+        spot_traded_ist_secs: g.spot_trade_ist_secs,
+        yearly_rate,
+        greeks: r.greeks,
+    })
+}
+
+/// The pictures still to be written, oldest first.
+#[derive(Default)]
+struct Waiting {
+    pictures: VecDeque<Arc<ChainSnapshot>>,
+    /// The database refused the last write.
+    failing: bool,
+    /// Minutes given up since it began to refuse.
+    given_up: u32,
+}
+
+impl Waiting {
+    fn add(&mut self, picture: Arc<ChainSnapshot>) {
+        self.pictures.push_back(picture);
+        while self.pictures.len() > MINUTES_KEPT {
+            self.pictures.pop_front();
+            self.given_up = self.given_up.saturating_add(1);
+        }
+    }
+
+    /// Writes everything that waits, oldest first, up to the first failure. A
+    /// failure is said once, when it begins, and the end of it once.
+    fn write_all(&mut self, write: &mut impl FnMut(&ChainSnapshot) -> anyhow::Result<usize>) {
+        while let Some(oldest) = self.pictures.front() {
+            if let Err(err) = write(oldest) {
+                if !self.failing {
+                    error!(
+                        code = ErrorCode::StorageGap03AuditWriteFailed.code_str(),
+                        source = "option_greeks_not_saved",
+                        minute_ist_secs = oldest.minute_ist_secs,
+                        error = %format!("{err:#}"),
+                        kept_minutes = MINUTES_KEPT,
+                        "option chain: the Greeks could not be saved; the last minutes are kept \
+                         and tried again. Prices and orders are not affected"
+                    );
+                }
+                self.failing = true;
+                return;
+            }
+            self.pictures.pop_front();
+        }
+        if self.failing {
+            info!(
+                minutes_missing = self.given_up,
+                "option chain: the Greeks are saved again"
+            );
+        }
+        self.failing = false;
+        self.given_up = 0;
+    }
+}
+
+/// Makes the table before the first write, on a small runtime of its own, and
+/// never writes until QuestDB accepted it.
+fn write(
+    ready: &mut bool,
+    questdb: &QuestDbConfig,
+    yearly_rate: f64,
+    picture: &ChainSnapshot,
+) -> anyhow::Result<usize> {
+    if !*ready {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(ensure_option_greeks_table(questdb))?;
+        *ready = true;
+    }
+    write_option_greeks_rows(questdb, rows_of(picture, yearly_rate))
+}
+
+/// Writes pictures as they come. While some wait for the database it also
+/// tries every `retry_every` with no new one: after the close none may come.
+fn run(
+    rx: &Receiver<Arc<ChainSnapshot>>,
+    retry_every: Duration,
+    mut write: impl FnMut(&ChainSnapshot) -> anyhow::Result<usize>,
+) {
+    let mut waiting = Waiting::default();
+    loop {
+        let next = if waiting.pictures.is_empty() {
+            rx.recv().map_err(RecvTimeoutError::from)
+        } else {
+            rx.recv_timeout(retry_every)
+        };
+        match next {
+            Ok(picture) => waiting.add(picture),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        waiting.write_all(&mut write);
+    }
+}
+
+/// Starts the saver, once, before the chain. With `[option_chain] enabled` off
+/// it starts nothing.
+// TEST-EXEMPT: a thread around `run` and `rows_of`, which are tested; its call is pinned by tests/option_chain_isolation_guard.rs.
+pub fn spawn(config: &Arc<ApplicationConfig>) {
+    if !config.option_chain.enabled {
+        return;
+    }
+    let (tx, rx) = sync_channel(HAND_OVER);
+    let questdb = config.questdb.clone();
+    let yearly_rate = config.greeks.risk_free_rate;
+    let started = std::thread::Builder::new()
+        .name("tv-chain-save".to_owned())
+        .spawn(move || {
+            let mut ready = false;
+            run(&rx, RETRY_EVERY, |p| {
+                write(&mut ready, &questdb, yearly_rate, p)
+            });
+        });
+    match started {
+        Ok(_) => {
+            if SAVER.set(tx).is_err() {
+                warn!("option chain: a saver was already running; the first one stays");
+            }
+        }
+        Err(e) => {
+            warn!(error = %e, "option chain: the saver did not start; Greeks are shown and not saved")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::fixture::{NS, ten};
+    use super::*;
+    use tickvault_common::contract_clock::DerivativeKind;
+    use tickvault_common::moneyness::OptionLeg;
+    use tickvault_common::option_chain::pcr::Pcr;
+    use tickvault_common::option_chain::{Unknown, blank_row};
+
+    /// One group: a contract heard in the minute, one heard before it, one
+    /// never heard.
+    fn picture(minute: i64) -> Arc<ChainSnapshot> {
+        let heard = |id, at: Option<i64>| ChainRow {
+            updated_ist_ns: at,
+            spot_then_paise: Some(2_453_640),
+            steps_from_money: Some(-2),
+            greeks: Err(Unknown::NoUsablePrice),
+            ..blank_row(id, 2_455_000, OptionLeg::Ce)
+        };
+        Arc::new(ChainSnapshot {
+            minute_ist_secs: minute,
+            built_ist_ns: (minute + 62) * NS,
+            since_ist_ns: None,
+            packets_missed: 0,
+            unplaced: 0,
+            old_after_secs: 5,
+            groups: vec![ChainGroup {
+                underlying: Arc::from("NIFTY"),
+                underlying_key: Some((13, 0)),
+                option_segment: 2,
+                kind: DerivativeKind::Index,
+                expiry_ymd: 20_261_229,
+                ends_ist_secs: Ok(minute + 1_000),
+                spot_paise: Some(2_453_640),
+                spot_trade_ist_secs: Some(minute + 58),
+                at_the_money_paise: Err(Unknown::NoSpot),
+                strikes_listed: 1,
+                contracts_listed: 3,
+                contracts_watched: 3,
+                pcr: Pcr::default(),
+                history: Arc::from([]),
+                rows: 0..3,
+            }],
+            rows: vec![
+                heard(101, Some(minute * NS)),
+                heard(102, Some(minute * NS - 1)),
+                heard(103, None),
+            ],
+        })
+    }
+
+    #[test]
+    fn test_rows_of_keeps_the_contracts_heard_in_the_minute() {
+        let s = picture(ten());
+        let rows: Vec<_> = rows_of(&s, 0.10).collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0],
+            OptionGreeksRow {
+                minute_ist_secs: ten(),
+                feed: Feed::Dhan,
+                security_id: 101,
+                segment: "NSE_FNO",
+                contract: "TEST-2455000-CE",
+                steps_from_money: Some(-2),
+                quoted_ist_secs: ten(),
+                secs_to_close: Some(1_000),
+                spot_paise: Some(2_453_640),
+                spot_traded_ist_secs: Some(ten() + 58),
+                yearly_rate: 0.10,
+                greeks: Err(Unknown::NoUsablePrice),
+            }
+        );
+        // An evening restart hears old packets; they are not the market's.
+        let evening = picture(ten() + 9 * 3_600);
+        assert_eq!(rows_of(&evening, 0.10).count(), 0);
+        // 09:14 is before any option trades; 09:15 and 15:44 are saved, 15:45
+        // is after the close. `ten()` is 10:00.
+        for (minutes, rows) in [(-46, 0), (-45, 1), (344, 1), (345, 0)] {
+            let s = picture(ten() + minutes * 60);
+            assert_eq!(rows_of(&s, 0.10).count(), rows, "{minutes}");
+        }
+    }
+
+    #[test]
+    fn test_session_has_no_minute_on_a_closed_day() {
+        assert!(session_has(Some(true), None, 36_000));
+        assert!(!session_has(Some(false), None, 36_000), "a Saturday");
+        let evening = Some((64_800, 69_300));
+        assert!(!session_has(Some(false), evening, 36_000), "before Muhurat");
+        assert!(session_has(Some(false), evening, 64_800));
+        assert!(!session_has(Some(false), evening, 69_300));
+        assert!(session_has(None, None, 36_000), "no calendar");
+    }
+
+    #[test]
+    fn test_waiting_writes_in_order_keeps_a_few_and_counts_what_it_gave_up() {
+        let mut waiting = Waiting::default();
+        let mut tried = Vec::new();
+        for i in 0..8 {
+            waiting.add(picture(ten() + i * 60));
+            waiting.write_all(&mut |p| {
+                tried.push(p.minute_ist_secs);
+                anyhow::bail!("no database")
+            });
+        }
+        assert!(waiting.failing);
+        assert_eq!(waiting.pictures.len(), MINUTES_KEPT);
+        assert_eq!(waiting.given_up, 3);
+        assert_eq!(tried.len(), 8, "one try a minute, not one a picture");
+        let mut wrote = Vec::new();
+        waiting.add(picture(ten() + 8 * 60));
+        waiting.write_all(&mut |p| {
+            wrote.push((p.minute_ist_secs - ten()) / 60);
+            Ok(1)
+        });
+        assert_eq!(wrote, [4, 5, 6, 7, 8]);
+        assert!(waiting.pictures.is_empty() && !waiting.failing);
+        assert_eq!(waiting.given_up, 0);
+    }
+
+    /// The database comes back after the last picture of the day.
+    #[test]
+    fn test_run_tries_the_waiting_minutes_again_with_no_new_picture() {
+        let (tx, rx) = sync_channel(HAND_OVER);
+        tx.send(picture(ten())).expect("room");
+        let mut tx = Some(tx);
+        let mut tries = 0;
+        run(&rx, Duration::from_millis(1), |p| {
+            assert_eq!(p.minute_ist_secs, ten());
+            tries += 1;
+            if tries < 3 {
+                anyhow::bail!("no database");
+            }
+            // Saved: the program may stop now.
+            tx = None;
+            Ok(1)
+        });
+        assert_eq!(tries, 3);
+    }
+
+    #[test]
+    fn test_write_never_sends_rows_before_the_table_is_accepted() {
+        let dead = QuestDbConfig {
+            host: "tv-test-unreachable.invalid".to_owned(),
+            http_port: 1,
+            pg_port: 1,
+            ilp_port: 1,
+        };
+        let mut ready = false;
+        let err = write(&mut ready, &dead, 0.10, &picture(ten())).expect_err("no database");
+        assert!(format!("{err:#}").contains("CREATE TABLE"), "{err:#}");
+        assert!(!ready);
+    }
+
+    #[test]
+    fn test_save_minute_without_a_saver_does_nothing() {
+        save_minute(&picture(ten()));
+        assert!(SAVER.get().is_none());
+    }
+}

@@ -2877,3 +2877,46 @@ are also absent from Dhan's tape from 15:30 IST, so those minutes land in
 - Uses the pre-warm in place of, or to weaken, the OMS `dry_run` hardcode or the exit-order lockout.
 - Runs the pre-warm on a non-trading day, after 15:30 IST, or more than once a day per process.
 - Adds a page, alarm, metric filter or EMF name for it.
+
+## §12.17 — 2026-12-24: NSE's daily F&O ban list is downloaded every session day, READ-ONLY
+
+### §12.17.0 The owner's words
+
+> "Even ban list check everyday" (2026-12-24; also recorded in `brutex-strategy-host-2026-10-29.md` §3.1)
+
+> "as of now dont worry about brtuex startegy and worst case prcies and all dude i celalry told you to focus on coomon fucntionlaiites like lots greeks moneyness pcr greeks order flow data chart right dude even ban lost calendar brokerages that to oevrydya pre amrket check otself right dudwe that too for this tickvault" (2026-12-24)
+
+Both are written here as the coordinating session passed them on. He asked for the list to be checked every day before the market; he did not name the download itself. The list has one source, NSE's own file, so checking it every day means fetching it every day. If he says no, `[fno_ban] fetch = false` stops it, and a file put on the box by hand is still read.
+
+### §12.17.1 Why it was off, and what this changes
+
+`[fno_ban] fetch` shipped `false` on 2026-12-24 for one stated reason: a new outside download needs a dated owner line here first. This section is that line. No network change is needed: the server's outbound rule already allows every address.
+
+This is not a broker call and carries no market price. It is a static list of names from the exchange, the same class as the instrument files §2 keeps.
+
+### §12.17.2 What it is (LOCKED)
+
+| Aspect | Value |
+|---|---|
+| Address | `https://nsearchives.nseindia.com/archives/fo/sec_ban/fo_secban_DDMMYYYY.csv`, one small file a trade date |
+| When | session days only (trading or Muhurat), from the server's start; after a good file once an hour in case NSE corrects it; after a failure 1 minute, doubling to 10 |
+| Client | the hardened one the instrument files use: https only, no redirect followed, size and type checked, a time limit |
+| What counts | only a complete file whose own date is today. A page, a cut file or another day's file is refused and never read as "nobody is banned" |
+| Site down | today's list says it is missing and why. The last usable list is shown beside it, marked OLD with its own date, and is never used for today |
+| Where shown | `/dashboard` and `/premarket` |
+| Kept | the day's record, with every file word for word, copied to `instrument-snapshots/<date>/` like the other instrument files |
+| Paper orders | unchanged: `block_new_entries = false` |
+
+### §12.17.3 Honest limits
+
+- The address has never been seen to answer our server, and the build environment cannot open it. NSE often refuses servers. If it does, the page says so every morning and nothing else changes.
+- How NSE writes a day with nobody banned was not seen. A first line with no rows and no `NIL` reads as not known, never as clear.
+- The record is copied on the next daily snapshot pass, not the same evening.
+
+### §12.17.4 What a PR that violates §12.17 looks like (REJECT)
+
+- Any other file, page or address fetched under this section, or a broker call.
+- Fetching more often than the table says, or on a day with no session.
+- Using an old, partial or refused list as today's, or reading "no list" as "nobody is banned".
+- Turning `block_new_entries` on under this section, or letting the list touch an exit or a real order.
+- A page to the phone, an alarm, a metric filter or an EMF name for it.

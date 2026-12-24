@@ -5,6 +5,9 @@
 //! - `GET /dashboard` — comprehensive operator dashboard (feeds + ticks + candles + DB + health)
 //! - `GET /board` — animated Live Board operator page (approved design, real data)
 //! - `GET /api/board/data` — the JSON snapshot the Live Board polls (~3s)
+//! - `GET /chain`, `GET /chain/{name}` — the live option chain (Rust only, no script)
+//! - `GET /flow`, `GET /flow/{contract}` — who started an option's trades (Rust only, no script)
+//! - `GET /premarket` — the morning check (Rust only, no script)
 //! - `GET /health` — health check
 //! - `GET /feeds` — operator feed-control webpage (turn feeds on/off, single or multiple)
 //! - `GET /api/stats` — QuestDB table counts
@@ -367,6 +370,32 @@ pub fn build_router_with_auth(
             Arc::clone(&public_limiter),
             public_rate_limit,
         ));
+    // Owner 2026-12-24: the live option chain and the morning check, built
+    // from memory, no script. A budget of their own, so a flood here cannot
+    // use up the one above, and no other page can use up this one.
+    let chain_limiter = Arc::new(PublicEndpointLimiter::new());
+    let chain_routes: Router<SharedAppState> = Router::new()
+        .route(
+            "/chain",
+            axum::routing::get(handlers::option_chain_page::chain_list),
+        )
+        .route(
+            "/chain/{name}",
+            axum::routing::get(handlers::option_chain_page::chain_of),
+        )
+        .route("/flow", axum::routing::get(handlers::flow_page::flow_list))
+        .route(
+            "/flow/{contract}",
+            axum::routing::get(handlers::flow_page::flow_of),
+        )
+        .route(
+            "/premarket",
+            axum::routing::get(handlers::premarket_page::premarket),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            chain_limiter,
+            public_rate_limit,
+        ));
     // Owner 2026-10-30 ("yes add the fno stocks page to dashboard dude"): the
     // F&O stocks movers JSON the /dashboard page polls. One bounded QuestDB
     // query per miss (2 s cache), bearer-gated AND given its own limiter cell
@@ -415,6 +444,7 @@ pub fn build_router_with_auth(
     // on the merged routes block.
     public_routes
         .merge(limited_public_routes)
+        .merge(chain_routes)
         .merge(fno_stocks_routes)
         .merge(market_halt_routes)
         .merge(debug_routes)

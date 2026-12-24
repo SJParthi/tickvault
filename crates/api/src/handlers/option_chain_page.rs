@@ -1,0 +1,907 @@
+//! `GET /chain` and `GET /chain/{name}?expiry=YYYYMMDD`: the live option chain.
+//!
+//! The first page lists every share and index we listen to, one line an
+//! expiry. The second is one whole chain: every listed strike in the middle,
+//! the call on the left and the put on the right, first the prices and then
+//! the Greeks and who started the trades. Written wholly in Rust, no script.
+//!
+//! # Not knowing
+//!
+//! A number that is not known is a dash or its reason in words, never 0. A
+//! strike the exchange lists for one side only says "not listed" on the other,
+//! and two contracts on one strike and side get a line each.
+//!
+//! # Cost
+//!
+//! It reads the one picture in memory and the day's small ban file, never the
+//! database. A page is O(rows of one name) to draw, on the blocking pool, and
+//! is kept for [`PAGE_KEPT_FOR`]. Rate limited in `lib.rs` with a budget of its
+//! own.
+
+use std::path::Path as FilePath;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use axum::extract::{Path, Query};
+use axum::http::StatusCode;
+use axum::response::Response;
+use serde::Deserialize;
+
+use tickvault_common::contract_clock::DerivativeKind;
+use tickvault_common::moneyness::OptionLeg;
+use tickvault_common::option_chain::greeks::PriceFrom;
+use tickvault_common::option_chain::pcr::{DayPoint, Pcr, QUIET_AFTER_SECS};
+use tickvault_common::option_chain::{
+    ChainGroup, ChainRow, ChainSnapshot, OpenInterest, Unknown, latest_option_chain,
+};
+
+use super::fno_ban::{FnoBanView, load_ban_view};
+use super::fno_stocks::FNO_UNDERLYING_ARTIFACT_DIR;
+use super::plain_page::{
+    PICTURE_OLD_AFTER_SECS, age, escape_html, grouped, ist_clock, ist_date, now_ist_ns, path_part,
+    plain_page, rupees, signed,
+};
+
+const REFRESH_SECS: u32 = 30;
+const NANOS_PER_SEC: i64 = 1_000_000_000;
+const SECS_PER_DAY: i64 = 86_400;
+const SECS_PER_MINUTE: i64 = 60;
+const NONE_YET: &str = "<p>No option chain yet. It fills a minute after the live prices \
+     start. On a holiday, or when it is switched off, it stays empty.</p>";
+
+/// The strike stays in view while the table is moved sideways on a phone.
+const STYLE: &str = "<style>.wide{overflow-x:auto}.wide td,.wide th{text-align:right}\
+     .strike{position:sticky;left:0;right:0;background:#eef2f7;font-weight:bold}\
+     .money .strike{background:#ffe08a}.wide .gap{text-align:center}\
+     .wide .old,.wide .none{color:#666}</style>";
+
+/// Columns of the first table from the strike outwards; the call side is the
+/// same, mirrored.
+const PRICE_COLUMNS: [&str; 11] = [
+    "Lot",
+    "From the money",
+    "Price",
+    "Last trade",
+    "Bid",
+    "Ask",
+    "Volatility",
+    "Open interest",
+    "Change in it",
+    "Traded today",
+    "Updated",
+];
+/// Lot and distance from the money are known without any price.
+const COLUMNS_WITHOUT_A_PRICE: usize = 2;
+
+/// Columns of the second table: five Greeks, who started the trades, and the
+/// way to the day's drawing of them.
+const GREEK_COLUMNS: [&str; 9] = [
+    "Delta",
+    "Gamma",
+    "Theta a day",
+    "Vega",
+    "Rho",
+    "By buyers",
+    "By sellers",
+    "Not known",
+    "All day",
+];
+const GREEKS_ALONE: usize = 5;
+const SIDES_ALONE: usize = 3;
+
+fn whole(n: Option<u32>) -> String {
+    n.map_or_else(|| "-".to_owned(), |n| grouped(u64::from(n)))
+}
+
+/// A worked-out number, or a dash when it is not a number. One that rounds to
+/// nothing has no sign: `0.00`, never `-0.00`.
+fn fixed(x: f64, places: usize) -> String {
+    if !x.is_finite() {
+        return "-".to_owned();
+    }
+    let text = format!("{x:.places$}");
+    match text.strip_prefix('-') {
+        Some(size) if size.bytes().all(|b| matches!(b, b'0' | b'.')) => size.to_owned(),
+        _ => text,
+    }
+}
+
+/// `29 Dec 2026` of `20261229`.
+fn expiry_text(ymd: u32) -> String {
+    i32::try_from(ymd / 10_000)
+        .ok()
+        .and_then(|y| chrono::NaiveDate::from_ymd_opt(y, ymd / 100 % 100, ymd % 100))
+        .map_or_else(|| ymd.to_string(), |d| d.format("%d %b %Y").to_string())
+}
+
+/// `10:42:01 AM`, with the date when it is not the picture's day.
+fn when(ist_secs: i64, s: &ChainSnapshot) -> String {
+    let day = |secs: i64| secs.div_euclid(SECS_PER_DAY);
+    if day(ist_secs) == day(s.built_ist_ns.div_euclid(NANOS_PER_SEC)) {
+        ist_clock(ist_secs)
+    } else {
+        format!("{} on {}", ist_clock(ist_secs), ist_date(ist_secs))
+    }
+}
+
+/// `ITM-2`, `ATM`, `OTM+5` or a dash (brutex's own spelling). A star marks a
+/// count that the fixed grid would give differently.
+fn steps(row: &ChainRow) -> String {
+    let star = if row.differs_from_grid { "*" } else { "" };
+    match row.steps_from_money {
+        None => "-".to_owned(),
+        Some(0) => format!("ATM{star}"),
+        Some(n) if n < 0 => format!("ITM-{}{star}", n.unsigned_abs()),
+        Some(n) => format!("OTM+{n}{star}"),
+    }
+}
+
+/// When the picture was made, since when we listen, and what is wrong with it.
+fn heading(s: &ChainSnapshot, now_ist_ns: i64) -> String {
+    let made = s.built_ist_ns.div_euclid(NANOS_PER_SEC);
+    let old = now_ist_ns.saturating_sub(s.built_ist_ns) / NANOS_PER_SEC;
+    let mut out = format!("<p>Made at {} on {}.", ist_clock(made), ist_date(made));
+    if let Some(since) = s.since_ist_ns {
+        out.push_str(&format!(
+            " Listening since {}.",
+            ist_clock(since.div_euclid(NANOS_PER_SEC))
+        ));
+    }
+    out.push_str("</p>");
+    if old > PICTURE_OLD_AFTER_SECS {
+        out.push_str(&format!(
+            "<p class=\"look\">These numbers are old: nothing new for {}. That is normal when \
+             the market is closed. In market hours it means the live prices stopped.</p>",
+            age(old)
+        ));
+    }
+    if made.div_euclid(SECS_PER_DAY) < now_ist_ns.div_euclid(NANOS_PER_SEC * SECS_PER_DAY) {
+        out.push_str(&format!(
+            "<p class=\"look\">They are from {}, not from today. Where a number below says today, \
+             it means that day.</p>",
+            ist_date(made)
+        ));
+    }
+    if s.packets_missed > 0 {
+        out.push_str(&format!(
+            "<p class=\"look\">{} price updates did not reach this page since the app started. \
+             The saved prices are not touched by that.</p>",
+            grouped(s.packets_missed)
+        ));
+    }
+    out
+}
+
+fn is_banned(g: &ChainGroup, ban: &FnoBanView) -> bool {
+    g.kind == DerivativeKind::Stock && ban.banned.iter().any(|name| **name == *g.underlying)
+}
+
+/// The ban line of one name. The list holds shares only, so an index has none.
+fn ban_html(g: &ChainGroup, ban: &FnoBanView) -> String {
+    if g.kind == DerivativeKind::Index {
+        String::new()
+    } else if is_banned(g, ban) {
+        "<p class=\"look\">In today's F&amp;O ban: no new position may be opened in it today.</p>"
+            .to_owned()
+    } else if matches!(ban.state.as_str(), "listed" | "nil") {
+        "<p>Not in today's F&amp;O ban.</p>".to_owned()
+    } else {
+        format!(
+            "<p class=\"none\">We do not know if it is in today's F&amp;O ban. {}</p>",
+            escape_html(&ban.text)
+        )
+    }
+}
+
+fn ratio(x: Option<f64>) -> String {
+    x.map_or_else(|| "not known".to_owned(), |x| fixed(x, 2))
+}
+
+/// One side's total, or that it is not known: silence is never read as 0.
+fn total(shares: Option<u64>) -> String {
+    shares.map_or_else(|| "not known".to_owned(), grouped)
+}
+
+fn change(shares: Option<i64>) -> String {
+    shares.map_or_else(|| "not known".to_owned(), signed)
+}
+
+/// When the name's newest packet came, if the whole name had gone quiet as the
+/// picture was made: its totals are then of that time, not of now.
+fn quiet_since(s: &ChainSnapshot, g: &ChainGroup) -> Option<i64> {
+    g.pcr
+        .newest_ist_ns
+        .filter(|_| g.pcr.is_quiet_at(s.minute_ist_secs))
+}
+
+/// The list's put/call cell; grey and with its age when the name went quiet.
+fn ratio_cell(s: &ChainSnapshot, g: &ChainGroup, now_ist_ns: i64) -> String {
+    let Some(x) = g.pcr.by_open_interest() else {
+        return cell("", "-");
+    };
+    let x = fixed(x, 2);
+    match quiet_since(s, g) {
+        Some(at) => {
+            let secs = now_ist_ns.saturating_sub(at) / NANOS_PER_SEC;
+            cell("old", &format!("{x}, {} old", age(secs)))
+        }
+        None => cell("", &x),
+    }
+}
+
+fn pcr_html(p: &Pcr) -> String {
+    let mut out = format!(
+        "<h2>Puts against calls (PCR)</h2><p>By open interest: <b>{}</b>. By shares traded today: \
+         <b>{}</b>.",
+        ratio(p.by_open_interest()),
+        ratio(p.by_volume())
+    );
+    if p.puts_heard > 0 || p.calls_heard > 0 {
+        let (calls, puts) = p.open_interest();
+        let (calls_traded, puts_traded) = p.volume();
+        let (calls_added, puts_added) = p.open_interest_change();
+        let (heard, listed) = p.coverage();
+        out.push_str(&format!(
+            " Open interest heard from {} of {} puts and {} of {} calls: puts {}, calls {}. \
+             Traded today: puts {}, calls {}. Open interest added since the last session: puts \
+             {}, calls {}",
+            p.puts_heard,
+            p.puts,
+            p.calls_heard,
+            p.calls,
+            total(puts),
+            total(calls),
+            total(puts_traded),
+            total(calls_traded),
+            change(puts_added),
+            change(calls_added)
+        ));
+        if let Some(added) = p.by_open_interest_change() {
+            out.push_str(&format!(" ({} puts for each call)", fixed(added, 2)));
+        }
+        out.push_str(&format!(
+            ". Of every option the exchange lists here we heard {heard} of {listed}."
+        ));
+    }
+    if p.puts_quiet > 0 || p.calls_quiet > 0 {
+        out.push_str(&format!(
+            " Nothing new for over {} minutes from {} puts and {} calls; their last numbers are \
+             still counted.",
+            QUIET_AFTER_SECS / SECS_PER_MINUTE,
+            p.puts_quiet,
+            p.calls_quiet
+        ));
+    }
+    out.push_str("</p>");
+    out
+}
+
+/// The day's put/call line by open interest, or nothing with fewer than two
+/// points. A minute with no number, or with no point at all (nothing arrived),
+/// is a gap, never a straight line across.
+fn day_line(history: &[DayPoint]) -> String {
+    const WIDTH: f64 = 600.0;
+    const HEIGHT: f64 = 120.0;
+    let known = |p: &DayPoint| {
+        p.by_open_interest
+            .filter(|v| v.is_finite())
+            .map(|v| (p.minute_ist_secs, v))
+    };
+    let points: Vec<(i64, f64)> = history.iter().filter_map(known).collect();
+    let (Some(first), Some(last)) = (points.first(), points.last()) else {
+        return String::new();
+    };
+    if last.0 <= first.0 {
+        return String::new();
+    }
+    let low = points.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+    let high = points.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+    let minutes = |a: i64, b: i64| u32::try_from((b - a) / SECS_PER_MINUTE).map_or(0.0, f64::from);
+    let span = minutes(first.0, last.0).max(1.0);
+    let mut path = String::new();
+    let mut before = None;
+    for p in history {
+        let Some((at, value)) = known(p) else {
+            before = None;
+            continue;
+        };
+        let x = minutes(first.0, at) / span * WIDTH;
+        let y = if high > low {
+            (high - value) / (high - low) * HEIGHT
+        } else {
+            HEIGHT / 2.0
+        };
+        // `h0` draws a dot when the minute stands alone.
+        path.push_str(&if before.is_some_and(|b| at - b <= SECS_PER_MINUTE) {
+            format!("L{x:.1} {y:.1}")
+        } else {
+            format!("M{x:.1} {y:.1}h0")
+        });
+        before = Some(at);
+    }
+    let (from, to) = (ist_clock(first.0), ist_clock(last.0));
+    format!(
+        "<svg role=\"img\" viewBox=\"-4 -20 680 160\" width=\"680\" \
+         style=\"max-width:100%;height:auto\" font-size=\"13\" fill=\"#555\" \
+         aria-label=\"Puts for each call by open interest, {from} to {to}: lowest {low:.2}, \
+         highest {high:.2}, last {end:.2}\">\
+         <path d=\"M0 0H600M0 120H600\" stroke=\"#ddd\"/>\
+         <path d=\"{path}\" fill=\"none\" stroke=\"#2a6fbb\" stroke-width=\"2\" \
+         stroke-linecap=\"round\" stroke-linejoin=\"round\"/>\
+         <text x=\"0\" y=\"-6\">highest {high:.2}</text><text x=\"0\" y=\"136\">{from}</text>\
+         <text x=\"300\" y=\"136\" text-anchor=\"middle\">lowest {low:.2}</text>\
+         <text x=\"600\" y=\"136\" text-anchor=\"end\">{to}</text>\
+         <text x=\"600\" y=\"-6\" text-anchor=\"end\">last {end:.2}</text></svg>",
+        end = last.1,
+    )
+}
+
+fn list_html(s: &ChainSnapshot, ban: &FnoBanView, now_ist_ns: i64) -> String {
+    let mut out = heading(s, now_ist_ns);
+    out.push_str(&format!("<p>{}</p>", escape_html(&ban.text)));
+    if s.unplaced > 0 {
+        out.push_str(&format!(
+            "<p class=\"look\">{} options we listen to are not in today's contract file, so they \
+             are not shown.</p>",
+            s.unplaced
+        ));
+    }
+    out.push_str(
+        "<p>Touch a name to see its whole chain. <a href=\"/flow\">Who started the trades</a> | \
+         <a href=\"/premarket\">Morning check</a></p><div style=\"overflow-x:auto\"><table><tr><th>Name</th>\
+         <th>Last day</th><th>Price now</th><th>Strike at the money</th><th>Puts / calls</th>\
+         <th>Options listened to</th><th>Options listed</th></tr>",
+    );
+    for g in &s.groups {
+        out.push_str(&format!(
+            "<tr><td><a href=\"{}\">{}</a>{}</td><td>{}</td><td>{}</td><td>{}</td>{}\
+             <td>{}</td><td>{}</td></tr>",
+            link_of(g),
+            escape_html(&g.underlying),
+            if is_banned(g, ban) {
+                " <span class=\"look\">BAN</span>"
+            } else {
+                ""
+            },
+            expiry_text(g.expiry_ymd),
+            rupees(g.spot_paise),
+            rupees(g.at_the_money_paise.ok()),
+            ratio_cell(s, g, now_ist_ns),
+            g.contracts_watched,
+            g.contracts_listed,
+        ));
+    }
+    out.push_str("</table></div>");
+    out
+}
+
+fn link_of(g: &ChainGroup) -> String {
+    format!(
+        "/chain/{}?expiry={}",
+        path_part(&g.underlying),
+        g.expiry_ymd
+    )
+}
+
+/// One table line: a strike with its call and its put.
+struct Line<'a> {
+    strike_paise: i64,
+    call: Option<&'a ChainRow>,
+    put: Option<&'a ChainRow>,
+}
+
+/// The rows as lines, in the order they come (lowest strike first). A second
+/// contract on the same strike and side opens a line of its own, so none is
+/// lost, and each put goes on the first line of its strike with room. O(rows)
+/// when no strike is listed twice.
+fn lines_of(rows: &[ChainRow]) -> Vec<Line<'_>> {
+    let mut lines: Vec<Line<'_>> = Vec::with_capacity(rows.len() / 2 + 1);
+    for row in rows {
+        let is_same = |l: &&Line<'_>| l.strike_paise == row.strike_paise;
+        let same = lines.iter().rev().take_while(is_same).count();
+        let from = lines.len() - same;
+        let room = lines.iter_mut().skip(from).find(|l| match row.leg {
+            OptionLeg::Ce => l.call.is_none(),
+            OptionLeg::Pe => l.put.is_none(),
+        });
+        let (call, put) = match row.leg {
+            OptionLeg::Ce => (Some(row), None),
+            OptionLeg::Pe => (None, Some(row)),
+        };
+        if let Some(line) = room {
+            line.call = line.call.or(call);
+            line.put = line.put.or(put);
+        } else {
+            lines.push(Line {
+                strike_paise: row.strike_paise,
+                call,
+                put,
+            });
+        }
+    }
+    lines
+}
+
+fn cell(class: &str, text: &str) -> String {
+    if class.is_empty() {
+        format!("<td>{text}</td>")
+    } else {
+        format!("<td class=\"{class}\">{text}</td>")
+    }
+}
+
+/// Several columns with one reason in them.
+fn gap(columns: usize, why: &str) -> String {
+    format!("<td class=\"none gap\" colspan=\"{columns}\">{why}</td>")
+}
+
+/// Why a contract has no numbers at all, or `None` when it has some.
+fn silent(row: &ChainRow) -> Option<Unknown> {
+    if !row.watched {
+        Some(Unknown::NotWatched)
+    } else if row.updated_ist_ns.is_none() {
+        Some(Unknown::NoPacketYet)
+    } else {
+        None
+    }
+}
+
+/// How ages are told. They count to now. Whether a contract had gone quiet is
+/// judged at the moment the picture was made: it is made once a minute, so
+/// judged now every contract would read quiet for most of each minute. A
+/// picture that is itself old is judged now, and all of it is grey.
+#[derive(Clone, Copy)]
+struct Ages {
+    now_ist_ns: i64,
+    judged_ist_ns: i64,
+    old_after_secs: u32,
+}
+
+impl Ages {
+    fn of(s: &ChainSnapshot, now_ist_ns: i64) -> Self {
+        let old = now_ist_ns.saturating_sub(s.built_ist_ns) / NANOS_PER_SEC;
+        Self {
+            now_ist_ns,
+            judged_ist_ns: if old > PICTURE_OLD_AFTER_SECS {
+                now_ist_ns
+            } else {
+                s.built_ist_ns
+            },
+            old_after_secs: s.old_after_secs,
+        }
+    }
+
+    fn class(&self, row: &ChainRow) -> &'static str {
+        if row.is_old(self.judged_ist_ns, self.old_after_secs) {
+            "old"
+        } else {
+            ""
+        }
+    }
+}
+
+/// `48 s ago`, or a dash.
+fn ago(secs: Option<i64>) -> String {
+    secs.map_or_else(|| "-".to_owned(), |secs| format!("{} ago", age(secs)))
+}
+
+/// [`PRICE_COLUMNS`] of one contract, from the strike outwards.
+fn price_cells(row: &ChainRow, ages: &Ages) -> Vec<String> {
+    let lot = if row.lot_in_doubt {
+        cell("look", &format!("{}?", whole(row.lot)))
+    } else {
+        cell("", &whole(row.lot))
+    };
+    let mut cells = vec![lot, cell("", &steps(row))];
+    if let Some(why) = silent(row) {
+        cells.push(gap(
+            PRICE_COLUMNS.len() - COLUMNS_WITHOUT_A_PRICE,
+            why.plain(),
+        ));
+        return cells;
+    }
+    let held = match row.open_interest {
+        OpenInterest::NotHeard => "-".to_owned(),
+        OpenInterest::NoneReported => "none reported".to_owned(),
+        OpenInterest::Held(n) => grouped(u64::from(n)),
+    };
+    let volatility = row.greeks.map_or_else(
+        |_| "-".to_owned(),
+        |g| {
+            let percent = fixed(g.implied_volatility * 100.0, 1);
+            if percent == "-" {
+                percent
+            } else {
+                percent + "%"
+            }
+        },
+    );
+    // A quote can be new while the last trade is hours old, so both are told.
+    let now = ages.now_ist_ns.div_euclid(NANOS_PER_SEC);
+    let traded = row
+        .last_trade_ist_secs
+        .map(|at| now.saturating_sub(at).max(0));
+    let class = ages.class(row);
+    for text in [
+        rupees(row.last_paise),
+        ago(traded),
+        rupees(row.bid_paise),
+        rupees(row.ask_paise),
+        volatility,
+        held,
+        row.open_interest_change
+            .map_or_else(|_| "-".to_owned(), signed),
+        whole(row.day_volume),
+        ago(row.age_secs(ages.now_ist_ns)),
+    ] {
+        cells.push(cell(class, &text));
+    }
+    cells
+}
+
+/// [`GREEK_COLUMNS`] of one contract, from the strike outwards.
+fn greek_cells(row: &ChainRow, ages: &Ages) -> Vec<String> {
+    if let Some(why) = silent(row) {
+        return vec![gap(GREEK_COLUMNS.len(), why.plain())];
+    }
+    let class = ages.class(row);
+    let mut cells = match row.greeks {
+        Ok(g) => [
+            fixed(g.delta, 3),
+            fixed(g.gamma, 5),
+            fixed(g.theta_per_day, 2),
+            fixed(g.vega_per_vol_point, 2),
+            fixed(g.rho_per_rate_point, 2),
+        ]
+        .iter()
+        .map(|text| cell(class, text))
+        .collect(),
+        Err(why) => vec![gap(GREEKS_ALONE, why.plain())],
+    };
+    match row.flow {
+        // Shares traded and no side known: a 0 would say that nobody bought.
+        Ok(f) if f.buyer == 0 && f.seller == 0 && f.not_known > 0 => {
+            cells.extend(["-", "-"].map(|t| cell("", t)));
+            cells.push(cell("", &grouped(u64::from(f.not_known))));
+        }
+        Ok(f) => {
+            cells.extend([f.buyer, f.seller, f.not_known].map(|n| cell("", &grouped(u64::from(n)))))
+        }
+        Err(why) => cells.push(gap(SIDES_ALONE, why.plain())),
+    }
+    cells.push(cell(
+        "",
+        &format!("<a href=\"/flow/{}\">see</a>", path_part(&row.contract)),
+    ));
+    cells
+}
+
+/// Calls, strike, puts: the calls' `columns` run towards the strike and the
+/// puts' away from it. `mark` names the line at the money for a link to it.
+fn chain_table(
+    mark: &str,
+    lines: &[Line<'_>],
+    at_the_money: Option<i64>,
+    columns: &[&str],
+    cells_of: impl Fn(&ChainRow) -> Vec<String>,
+) -> String {
+    let side = |row: Option<&ChainRow>| {
+        row.map_or_else(|| vec![gap(columns.len(), "not listed")], &cells_of)
+    };
+    let mut out = format!(
+        "<div class=\"wide\"><table><tr><th class=\"gap\" colspan=\"{n}\">Calls</th><th></th>\
+         <th class=\"gap\" colspan=\"{n}\">Puts</th></tr><tr>",
+        n = columns.len()
+    );
+    for name in columns.iter().rev() {
+        out.push_str(&format!("<th>{name}</th>"));
+    }
+    out.push_str("<th class=\"strike\">Strike</th>");
+    for name in columns {
+        out.push_str(&format!("<th>{name}</th>"));
+    }
+    out.push_str("</tr>");
+    let mut marked = false;
+    for line in lines {
+        out.push_str(&if at_the_money != Some(line.strike_paise) {
+            "<tr>".to_owned()
+        } else if marked {
+            "<tr class=\"money\">".to_owned()
+        } else {
+            marked = true;
+            format!("<tr class=\"money\" id=\"{mark}\">")
+        });
+        out.extend(side(line.call).into_iter().rev());
+        out.push_str(&cell("strike", &rupees(Some(line.strike_paise))));
+        out.extend(side(line.put));
+        out.push_str("</tr>");
+    }
+    out.push_str("</table></div>");
+    out
+}
+
+/// `Volatility is missing on 12: 10 no trade today, 2 this contract has ended.`
+/// for the contracts that did send something, or nothing.
+fn missing_html(
+    what: &str,
+    rows: &[ChainRow],
+    why: impl Fn(&ChainRow) -> Option<Unknown>,
+) -> String {
+    let reasons: Vec<Unknown> = rows
+        .iter()
+        .filter(|r| silent(r).is_none())
+        .filter_map(why)
+        .collect();
+    if reasons.is_empty() {
+        return String::new();
+    }
+    let counts: Vec<String> = Unknown::ALL
+        .iter()
+        .map(|u| (reasons.iter().filter(|r| *r == u).count(), u))
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, u)| format!("{n} {}", u.plain()))
+        .collect();
+    format!(
+        "<p class=\"none\">{what} is missing on {}: {}.</p>",
+        reasons.len(),
+        counts.join(", ")
+    )
+}
+
+/// The other expiries of the same name.
+fn expiries_html(s: &ChainSnapshot, g: &ChainGroup) -> String {
+    let mut out = String::from("<p><a href=\"/chain\">All names</a> | Last day:");
+    for other in s.groups.iter().filter(|o| o.underlying == g.underlying) {
+        let text = expiry_text(other.expiry_ymd);
+        out.push_str(&if other.expiry_ymd == g.expiry_ymd {
+            format!(" <b>{text}</b>")
+        } else {
+            format!(" <a href=\"{}\">{text}</a>", link_of(other))
+        });
+    }
+    out.push_str("</p>");
+    out
+}
+
+fn group_html(s: &ChainSnapshot, g: &ChainGroup, ban: &FnoBanView, now_ist_ns: i64) -> String {
+    let rows = s.rows_of(g);
+    let lines = lines_of(rows);
+    let money = g.at_the_money_paise.ok();
+    let ages = Ages::of(s, now_ist_ns);
+    let mut out = STYLE.to_owned();
+    out.push_str(&expiries_html(s, g));
+    out.push_str(&heading(s, now_ist_ns));
+    out.push_str(&ban_html(g, ban));
+    out.push_str(&match (g.spot_paise, g.spot_trade_ist_secs) {
+        (Some(_), Some(at)) => format!(
+            "<p>Price now <b>{}</b>, traded at {}. ",
+            rupees(g.spot_paise),
+            when(at, s)
+        ),
+        (Some(_), None) => format!("<p>Price now <b>{}</b>. ", rupees(g.spot_paise)),
+        (None, _) => format!("<p>Price now: {}. ", Unknown::NoSpot.plain()),
+    });
+    out.push_str(&match g.at_the_money_paise {
+        Ok(strike) => format!(
+            "Strike at the money <b>{}</b> (<a href=\"#price\">go to its prices</a>, \
+             <a href=\"#greek\">to its Greeks</a>). ",
+            rupees(Some(strike))
+        ),
+        Err(why) => format!("Strike at the money: {}. ", why.plain()),
+    });
+    out.push_str(&match g.ends_ist_secs {
+        Ok(end) => format!(
+            "These options {} trading at {} on {}. ",
+            if end <= now_ist_ns.div_euclid(NANOS_PER_SEC) {
+                "stopped"
+            } else {
+                "stop"
+            },
+            ist_clock(end),
+            ist_date(end)
+        ),
+        Err(why) => format!("When they stop trading: {}. ", why.plain()),
+    });
+    out.push_str(&format!(
+        "{} strikes. We listen to {} of the {} options the exchange lists.</p>",
+        g.strikes_listed, g.contracts_watched, g.contracts_listed
+    ));
+    out.push_str(&pcr_html(&g.pcr));
+    if let Some(at) = quiet_since(s, g) {
+        out.push_str(&format!(
+            "<p class=\"look\">Nothing has come for these options since {}. The puts against \
+             calls numbers above are from then.</p>",
+            ist_clock(at.div_euclid(NANOS_PER_SEC))
+        ));
+    }
+    out.push_str(&day_line(&g.history));
+
+    out.push_str(&format!(
+        "<h2>Prices</h2><p>ATM is the strike nearest the price now. ITM-2 is two strikes in the \
+         money, OTM+5 is five strikes out of it. A dash means not known or no trade today. Open \
+         interest and traded are counted in shares, not in lots. The numbers are made once a \
+         minute. Grey means no update had come for over {} seconds when they were made.</p>",
+        s.old_after_secs
+    ));
+    if rows.iter().any(|r| r.differs_from_grid) {
+        out.push_str(
+            "<p>* counted along the strikes the exchange lists; they are not evenly spaced \
+             here.</p>",
+        );
+    }
+    if rows.iter().any(|r| r.lot_in_doubt) {
+        out.push_str(
+            "<p class=\"look\">A lot size with a ? does not fit what traded at the last check.</p>",
+        );
+    }
+    out.push_str(&chain_table("price", &lines, money, &PRICE_COLUMNS, |r| {
+        price_cells(r, &ages)
+    }));
+    out.push_str(&missing_html("Volatility", rows, |r| r.greeks.err()));
+    out.push_str(&missing_html("Change in open interest", rows, |r| {
+        r.open_interest_change.err()
+    }));
+
+    out.push_str(&format!(
+        "<h2>Greeks, and who started the trades</h2><p>Our own calculation, for one share; for a \
+         lot, multiply by the lot. Theta is rupees lost or gained in a day, vega is rupees for \
+         one point of volatility, rho is rupees for one point of interest rate. By buyers, by \
+         sellers and not known are the shares traded in the minute that began at {}; \
+         <a href=\"/flow\">see</a> opens the whole day.",
+        ist_clock(s.minute_ist_secs)
+    ));
+    let from = |want: PriceFrom| {
+        rows.iter()
+            .filter(|r| r.greeks.is_ok_and(|g| g.price_from == want))
+            .count()
+    };
+    let (trade, middle) = (from(PriceFrom::Trade), from(PriceFrom::Middle));
+    if trade + middle > 0 {
+        out.push_str(&format!(
+            " Worked out from the last trade on {trade} options, and from halfway between the \
+             bid and the ask on {middle}."
+        ));
+    }
+    out.push_str("</p>");
+    out.push_str(&chain_table("greek", &lines, money, &GREEK_COLUMNS, |r| {
+        greek_cells(r, &ages)
+    }));
+    out
+}
+
+const PAGE_KEPT_SECS: u64 = 3;
+/// How long a drawn page is kept.
+const PAGE_KEPT_FOR: Duration = Duration::from_secs(PAGE_KEPT_SECS);
+/// Most drawn pages kept. The rate limit allows fewer in [`PAGE_KEPT_FOR`].
+const PAGES_KEPT: usize = 32;
+
+struct DrawnPage {
+    name: Arc<str>,
+    expiry_ymd: u32,
+    drawn: Instant,
+    body: Arc<str>,
+}
+
+/// The pages drawn in the last few seconds. Only names that exist are kept, so
+/// a stranger's made-up names take no room. O([`PAGES_KEPT`]) a look.
+struct DrawnPages(Mutex<Vec<DrawnPage>>);
+
+static DRAWN: DrawnPages = DrawnPages(Mutex::new(Vec::new()));
+
+impl DrawnPages {
+    fn get(&self, name: &str, expiry_ymd: u32, now: Instant) -> Option<Arc<str>> {
+        let pages = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        pages
+            .iter()
+            .find(|p| p.expiry_ymd == expiry_ymd && *p.name == *name)
+            .filter(|p| now.saturating_duration_since(p.drawn) < PAGE_KEPT_FOR)
+            .map(|p| Arc::clone(&p.body))
+    }
+
+    fn put(&self, page: DrawnPage) {
+        let mut pages = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        pages.retain(|p| {
+            page.drawn.saturating_duration_since(p.drawn) < PAGE_KEPT_FOR
+                && !(p.expiry_ymd == page.expiry_ymd && p.name == page.name)
+        });
+        if pages.len() < PAGES_KEPT {
+            pages.push(page);
+        }
+    }
+}
+
+/// The kept page of `name` and expiry, or a new one from `draw`, which gets
+/// today's ban list and the time now.
+async fn page_of(
+    title: &str,
+    name: Arc<str>,
+    expiry_ymd: u32,
+    draw: impl FnOnce(&FnoBanView, i64) -> String + Send + 'static,
+) -> Response {
+    let body = match DRAWN.get(&name, expiry_ymd, Instant::now()) {
+        Some(body) => Ok(body),
+        None => {
+            tokio::task::spawn_blocking(move || {
+                let now = now_ist_ns();
+                let today = chrono::DateTime::from_timestamp(now.div_euclid(NANOS_PER_SEC), 0)
+                    .unwrap_or_default()
+                    .date_naive();
+                let ban = load_ban_view(FilePath::new(FNO_UNDERLYING_ARTIFACT_DIR), today);
+                let body: Arc<str> = Arc::from(draw(&ban, now));
+                DRAWN.put(DrawnPage {
+                    name,
+                    expiry_ymd,
+                    drawn: Instant::now(),
+                    body: Arc::clone(&body),
+                });
+                body
+            })
+            .await
+        }
+    };
+    match body {
+        Ok(body) => plain_page(StatusCode::OK, title, REFRESH_SECS, &body),
+        Err(_) => plain_page(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            title,
+            REFRESH_SECS,
+            "<p class=\"look\">This page could not be drawn. It tries again by itself.</p>",
+        ),
+    }
+}
+
+/// Every name we listen to.
+// TEST-EXEMPT: covered by test_chain_pages_answer_before_the_first_picture (tests/route_coverage.rs).
+pub async fn chain_list() -> Response {
+    const TITLE: &str = "Option chain";
+    match latest_option_chain() {
+        // No underlying has an empty name or expiry 0.
+        Some(s) => {
+            page_of(TITLE, Arc::from(""), 0, move |ban, now| {
+                list_html(&s, ban, now)
+            })
+            .await
+        }
+        None => plain_page(StatusCode::OK, TITLE, REFRESH_SECS, NONE_YET),
+    }
+}
+
+/// `?expiry=20261229`; the nearest one without it.
+#[derive(Debug, Default, Deserialize)]
+pub struct ChainQuery {
+    pub expiry: Option<String>,
+}
+
+/// The whole chain of one name. 404 for a name or expiry that is not there.
+// TEST-EXEMPT: covered by test_chain_pages_answer_before_the_first_picture (tests/route_coverage.rs).
+pub async fn chain_of(Path(name): Path<String>, Query(asked): Query<ChainQuery>) -> Response {
+    // An expiry that is not a number is not one of ours.
+    let expiry = asked.expiry.map(|e| e.parse::<u32>().unwrap_or(0));
+    let picture = latest_option_chain();
+    let found = picture.as_ref().and_then(|s| {
+        let g = s.group_named(&name, expiry)?;
+        Some((Arc::clone(s), Arc::clone(&g.underlying), g.expiry_ymd))
+    });
+    match found {
+        Some((s, name, expiry_ymd)) => {
+            let title = format!("{name} {}", expiry_text(expiry_ymd));
+            let key = Arc::clone(&name);
+            page_of(&title, key, expiry_ymd, move |ban, now| {
+                s.group_named(&name, Some(expiry_ymd))
+                    .map_or_else(String::new, |g| group_html(&s, g, ban, now))
+            })
+            .await
+        }
+        None => plain_page(
+            StatusCode::NOT_FOUND,
+            "Option chain",
+            REFRESH_SECS,
+            "<p>There is no chain under that name and last day now. <a href=\"/chain\">All \
+             names</a></p>",
+        ),
+    }
+}
+
+#[cfg(test)]
+#[path = "option_chain_page_tests.rs"]
+mod tests;

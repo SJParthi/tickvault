@@ -32,7 +32,14 @@ const BOUNDARY: &str = "crates/app/src/brutex_tools.rs";
 
 /// The files that may call the boundary module. An order path is added here
 /// only with the switch that turns it on.
-const BOUNDARY_CALLERS: &[&str] = &["crates/app/src/main.rs"];
+const BOUNDARY_CALLERS: &[&str] = &[
+    "crates/app/src/main.rs",
+    // The option chain's volatility and Greeks. It only shows and saves them
+    // (`crates/app/tests/option_chain_isolation_guard.rs`).
+    "crates/app/src/option_chain/greeks.rs",
+    // The morning check's known answers (2026-12-24). It only shows.
+    "crates/app/src/premarket/known_answers.rs",
+];
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

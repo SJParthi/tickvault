@@ -231,12 +231,16 @@ pub mod main_feed_backup;
 /// RAMSTORE-01 runbook: `.claude/rules/project/ram-store-error-codes.md`.
 pub mod market_ram_store_boot;
 pub mod movers;
+/// The live option chain, put together in memory once a minute. Shows only.
+pub mod option_chain;
 /// Option-contract ranking types and pure helpers the depth planners read
 /// (relocated from the deleted `volume_leaderboard`, 2026-10-22, plan item 62).
 pub mod option_rank;
 // What changed since the last session (splits, relabelled strikes, new lots,
 // new or reused ids): the morning compare and its paper-entry gate.
 pub mod overnight_changes;
+/// The morning check's lines. Reports only.
+pub mod premarket;
 pub mod prev_close_store;
 /// REST-era multi-TF candle derivation (operator directive 2026-07-16):
 /// folds persist-confirmed `spot_1m_rest` 1m bars into all 21 `candles_*`

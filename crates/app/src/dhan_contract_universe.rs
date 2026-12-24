@@ -57,6 +57,8 @@ pub(crate) use symbol_map_fallback::attached_stock_symbols;
 use std::collections::{HashMap, HashSet};
 
 use tickvault_common::constants::STOCK_OPTION_ATM_STRIKES_EACH_SIDE;
+use tickvault_common::contract_clock::DerivativeKind;
+use tickvault_common::expiry_days::ListedExpiries;
 use tickvault_common::types::{ExchangeSegment, SecurityId};
 use tickvault_core::instrument::master_csv::{InstrumentClass, MasterRow, OptionLeg};
 use tickvault_core::websocket::pool_supervisor::SubscribeInstrument;
@@ -1254,15 +1256,10 @@ fn push_contract(
     }
 }
 
-/// Legs an expiry must carry before it is treated as a real chain.
-///
-/// Two strikes, both legs. Below this it is not an option chain — it is one
-/// stray row, and treating it as the current expiry discards the real one.
-///
-/// Deliberately small. A genuinely thin weekly on an illiquid stock is real
-/// and must survive; the case this rejects is the single-row artefact, not the
-/// quiet market.
-pub(crate) const MIN_LEGS_FOR_A_REAL_EXPIRY: usize = 4;
+/// Legs an expiry must carry before it is treated as a real chain: two
+/// strikes, both legs. A genuinely thin weekly is real and must survive; what
+/// this rejects is the single stray row.
+pub(crate) use tickvault_common::expiry_days::MIN_LEGS_FOR_A_REAL_EXPIRY;
 
 /// The nearest expiry at or after today that carries a real chain.
 ///
@@ -1282,22 +1279,16 @@ pub(crate) const MIN_LEGS_FOR_A_REAL_EXPIRY: usize = 4;
 /// the caller can count them rather than discard the fact.
 ///
 /// Returns `None` when no expiry qualifies. `usize` is the number skipped.
+///
+/// Every contract here is already on or after today, so asking from day 0
+/// asks for the nearest of all. The rule itself is the shared one,
+/// [`ListedExpiries::current`].
 fn nearest_expiry(contracts: &[Contract<'_>]) -> (Option<u32>, usize) {
-    // APPROVED: not an instrument key — the key is an expiry date YYYYMMDD.
-    let mut legs: HashMap<u32, usize> = HashMap::new();
-    for c in contracts {
-        *legs.entry(c.expiry_ymd).or_insert(0) += 1;
-    }
-    let mut expiries: Vec<u32> = legs.keys().copied().collect();
-    expiries.sort_unstable();
-    let mut skipped = 0usize;
-    for e in expiries {
-        if legs.get(&e).copied().unwrap_or(0) >= MIN_LEGS_FOR_A_REAL_EXPIRY {
-            return (Some(e), skipped);
-        }
-        skipped += 1;
-    }
-    (None, skipped)
+    listed_expiries(contracts).current(0, DerivativeKind::Index)
+}
+
+fn listed_expiries(contracts: &[Contract<'_>]) -> ListedExpiries {
+    contracts.iter().map(|c| c.expiry_ymd).collect()
 }
 
 /// The expiry to subscribe for ONE stock's options today.
@@ -1313,15 +1304,7 @@ fn nearest_expiry(contracts: &[Contract<'_>]) -> (Option<u32>, usize) {
 /// none. Index options do not use this (they keep their nearest expiry, today
 /// included). O(contracts of the underlying), cold.
 fn current_stock_expiry(contracts: &[Contract<'_>], today_ymd: u32) -> (Option<u32>, usize) {
-    let later: Vec<Contract<'_>> = contracts
-        .iter()
-        .filter(|c| c.expiry_ymd > today_ymd)
-        .copied()
-        .collect();
-    match nearest_expiry(&later) {
-        (Some(expiry), skipped) => (Some(expiry), skipped),
-        (None, _) => nearest_expiry(contracts),
-    }
+    listed_expiries(contracts).current(today_ymd, DerivativeKind::Stock)
 }
 
 /// One underlying's current-expiry option ladder, positioned at ATM.

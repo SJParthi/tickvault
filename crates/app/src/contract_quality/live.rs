@@ -50,7 +50,9 @@ pub fn watch_book(book: &Arc<SubscribeReconcile>) {
     *BOOK.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(book);
 }
 
-fn watched_book() -> Option<Arc<SubscribeReconcile>> {
+/// The book of the running lane, `None` while there is none. One short lock.
+// TEST-EXEMPT: covered by test_watch_book_is_dropped_with_its_lane.
+pub(crate) fn watched_book() -> Option<Arc<SubscribeReconcile>> {
     BOOK.lock()
         .unwrap_or_else(PoisonError::into_inner)
         .upgrade()

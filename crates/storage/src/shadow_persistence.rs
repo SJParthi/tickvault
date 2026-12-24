@@ -1845,9 +1845,16 @@ mod tests {
                         .filter(|(_, v)| v == *t)
                         .map(|(ident, _)| format!("{{{ident}}}")),
                 );
-                names
-                    .iter()
-                    .any(|n| corpus.contains(&format!("CREATE TABLE IF NOT EXISTS {n}")))
+                // The whole name: `option_greeks` is retired, and
+                // `option_greeks_1m` (2026-12-24) is another table.
+                names.iter().any(|n| {
+                    corpus
+                        .split(&format!("CREATE TABLE IF NOT EXISTS {n}"))
+                        .skip(1)
+                        .any(|rest| {
+                            !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                        })
+                })
             })
             .copied()
             .collect();

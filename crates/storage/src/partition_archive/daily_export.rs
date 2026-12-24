@@ -2,7 +2,8 @@
 //!
 //! After the close, every partition of trading day D of the export tables
 //! (`ticks`, `tick_quotes`, `feed_aux_packets`, `market_depth`,
-//! `market_depth_book` and every emitted candle table) is written to the
+//! `market_depth_book`, `option_pcr_1m` and every emitted candle table) is
+//! written to the
 //! archive's OWN canonical key `questdb-partitions/<table>/<partition>.csv.gz`
 //! through the archiver's own export (gzip, SHA-256, quote-aware record
 //! count) and a create-only upload (`If-None-Match: "*"`). Rows are ordered
@@ -176,13 +177,15 @@ fn kept_in_raw_only_from(table: &str, day: NaiveDate) -> Result<Option<String>> 
     }
 }
 
-/// The five hour-partitioned tables of the export, in manifest order.
-const HOUR_EXPORT_TABLES: [&str; 5] = [
+/// The hour-partitioned tables of the export, in manifest order.
+const HOUR_EXPORT_TABLES: [&str; 6] = [
     "ticks",
     "tick_quotes",
     "feed_aux_packets",
     "market_depth",
     "market_depth_book",
+    // 2026-12-24 (Quote 60 note of that day): puts against calls per minute.
+    crate::option_pcr_persistence::OPTION_PCR_1M_TABLE,
 ];
 
 /// The table a session day must have rows in before its day is sealed
@@ -506,12 +509,14 @@ pub fn pressure_free_floor_bytes(total: u64, high_water_pct: u8) -> u64 {
     u64::try_from(u128::from(total) * u128::from(free_pct) / 100).unwrap_or(u64::MAX)
 }
 
-/// Every table the export covers: the five hour tables, then every emitted
+/// Every table the export covers: the hour tables, then every emitted
 /// candle table. O(tables).
 #[must_use]
 // TEST-EXEMPT: covered by test_export_order_by_equals_dedup_key_for_every_export_table
 pub fn export_tables() -> Vec<&'static str> {
     let mut out: Vec<&'static str> = HOUR_EXPORT_TABLES.to_vec();
+    // 2026-12-24: the volatility and Greeks of every option, hour partitions.
+    out.push(crate::option_greeks_persistence::OPTION_GREEKS_TABLE);
     out.extend(crate::shadow_persistence::emitted_candle_table_names());
     out
 }
@@ -523,10 +528,16 @@ pub fn export_tables() -> Vec<&'static str> {
 pub fn export_order_by(table: &str) -> Option<&'static str> {
     match table {
         "ticks" => Some(crate::tick_persistence::DEDUP_KEY_TICKS),
+        crate::option_greeks_persistence::OPTION_GREEKS_TABLE => {
+            Some(crate::option_greeks_persistence::DEDUP_KEY_OPTION_GREEKS)
+        }
         "tick_quotes" => Some(crate::tick_quotes_persistence::DEDUP_KEY_TICK_QUOTES),
         "feed_aux_packets" => Some(crate::feed_aux_persistence::DEDUP_KEY_FEED_AUX_PACKETS),
         "market_depth" => Some(crate::depth_persistence::DEDUP_KEY_MARKET_DEPTH),
         "market_depth_book" => Some(crate::depth_persistence::DEDUP_KEY_MARKET_DEPTH_BOOK),
+        crate::option_pcr_persistence::OPTION_PCR_1M_TABLE => {
+            Some(crate::option_pcr_persistence::DEDUP_KEY_OPTION_PCR_1M)
+        }
         other => crate::shadow_persistence::emitted_candle_table_names()
             .contains(&other)
             .then_some(crate::shadow_persistence::DEDUP_KEY_CANDLES),
@@ -2368,6 +2379,11 @@ mod tests {
     #[test]
     fn test_export_order_by_equals_dedup_key_for_every_export_table() {
         assert_eq!(
+            export_order_by("option_greeks_1m"),
+            Some(crate::option_greeks_persistence::DEDUP_KEY_OPTION_GREEKS)
+        );
+        assert!(export_tables().contains(&"option_greeks_1m"));
+        assert_eq!(
             export_order_by("ticks"),
             Some(crate::tick_persistence::DEDUP_KEY_TICKS)
         );
@@ -2387,6 +2403,11 @@ mod tests {
             export_order_by("market_depth_book"),
             Some(crate::depth_persistence::DEDUP_KEY_MARKET_DEPTH_BOOK)
         );
+        assert_eq!(
+            export_order_by("option_pcr_1m"),
+            Some(crate::option_pcr_persistence::DEDUP_KEY_OPTION_PCR_1M)
+        );
+        assert!(export_tables().contains(&"option_pcr_1m"));
         for t in crate::shadow_persistence::emitted_candle_table_names() {
             assert_eq!(
                 export_order_by(t),
@@ -2523,6 +2544,32 @@ mod tests {
         assert_eq!(
             canonical_step(ExistingObject::Different),
             CanonicalStep::GoToSidecar
+        );
+    }
+
+    /// A put/call row is of a share or index, not of one contract: its counts
+    /// line leaves the id empty, and never puts the share's id next to the
+    /// options' segment, which would name another instrument.
+    #[test]
+    fn test_tally_of_the_put_call_table_names_no_instrument() {
+        let columns = crate::option_pcr_persistence::OPTION_PCR_1M_COLUMNS;
+        let header: Vec<&str> = columns.iter().map(|(name, _)| *name).collect();
+        let row: Vec<&str> = header
+            .iter()
+            .map(|name| match *name {
+                "segment" => "NSE_FNO",
+                "underlying_segment" => "NSE_EQ",
+                "feed" => "dhan",
+                _ => "2031",
+            })
+            .collect();
+        let mut t = InstrumentTally::default();
+        t.update(format!("{}\n{}\n", header.join(","), row.join(",")).as_bytes());
+        t.finish();
+        let by = BTreeMap::from([("option_pcr_1m".to_string(), t.counts().clone())]);
+        assert_eq!(
+            render_counts_csv(&by),
+            "table,security_id,segment,feed,rows\noption_pcr_1m,,NSE_FNO,dhan,1\n"
         );
     }
 

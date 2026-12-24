@@ -22,11 +22,19 @@ pub mod dashboard_page;
 pub mod debug;
 pub mod feeds;
 pub mod feeds_page;
+/// Who started the trades, `/flow`.
+pub mod flow_page;
 pub mod fno_ban;
 pub mod fno_stocks;
 pub mod health;
 pub mod market_halt;
+/// The live option chain, `/chain`.
+pub mod option_chain_page;
 mod overnight_view;
+/// The shell of the pages written wholly in Rust.
+pub mod plain_page;
+/// The morning check, `/premarket`.
+pub mod premarket_page;
 pub mod quote;
 pub mod speed_health;
 pub mod stats;

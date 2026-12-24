@@ -78,6 +78,25 @@ fn test_pick_names_the_leg_the_expiry_and_the_atm() {
     assert_eq!((p.expiry_ymd, l.expiry_ymd()), (20_261_229, 20_261_229));
 }
 
+/// The place a display counts from is the strike `pick` calls at the money,
+/// for every paisa of two whole steps, and refuses where `pick` does.
+#[test]
+fn test_at_the_money_index_names_the_strike_pick_names() {
+    let l = nifty();
+    let strikes: Vec<i64> = l.strikes().collect();
+    for spot in 2_400_000..=2_410_000 {
+        let at = l.at_the_money_index(spot).expect("inside the list");
+        assert_eq!(strike_of(&l, "CE ATM", spot), Ok(strikes[at]), "{spot}");
+    }
+    for spot in [0, -1, i64::MIN, i64::MAX] {
+        assert_eq!(l.at_the_money_index(spot), Err(RuleRefusal::NoSpot));
+    }
+    assert_eq!(
+        l.at_the_money_index(2_000_000),
+        Err(RuleRefusal::SpotOffTheList)
+    );
+}
+
 /// Shares have uneven gaps: the count runs along the strikes that exist.
 #[test]
 fn test_pick_counts_listed_strikes_where_there_is_no_fixed_grid() {

@@ -383,6 +383,21 @@ impl StrikeLadder {
             .count()
     }
 
+    /// Which of [`Self::strikes`], counted from 0 at the lowest, is at the
+    /// money for `spot_paise`: the nearest listed one, a tie taking the higher
+    /// (brutex `costs::strike::at_the_money`). For a display that counts steps
+    /// along this same list. O(log strikes).
+    ///
+    /// # Errors
+    /// `NoSpot` for a spot outside the accepted range, `SpotOffTheList` for one
+    /// beyond the listed strikes.
+    pub fn at_the_money_index(&self, spot_paise: i64) -> Result<usize, RuleRefusal> {
+        if !(1..=MAX_PAISE).contains(&spot_paise) {
+            return Err(RuleRefusal::NoSpot);
+        }
+        self.atm_index(spot_paise)
+    }
+
     /// Index of the listed strike nearest `spot`; a tie takes the higher one.
     /// A spot further outside the list than half its end gap has no
     /// at-the-money strike. O(log strikes).

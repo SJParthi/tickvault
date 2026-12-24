@@ -86,6 +86,7 @@ brutex_greeks = { workspace = true }
 # (source_csv_sha256 provenance); optional so the default build stays lean.
 
 [dev-dependencies]
+tickvault-common = { path = "../common", features = ["test-support"] }
 # start_paused virtual-time tests for the exit-execution verify ladder
 # (same pattern as crates/core + crates/api dev-deps).
 tokio = { workspace = true, features = ["test-util"] }
@@ -128,6 +129,10 @@ harness = false
 
 [[bench]]
 name = "live_fill"
+harness = false
+
+[[bench]]
+name = "option_chain"
 harness = false
 
 [[bench]]

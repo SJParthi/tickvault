@@ -18,7 +18,15 @@ brutex's `main` on 2026-12-24.
 `crates/app/src/brutex_tools.rs` is the only file that may name brutex's code.
 It turns paise into rupees and natural units into the units a screen prints.
 With `[brutex_tools] enabled = true` it checks known answers once at boot and
-logs the result. It ships off. No tick path and no paper order uses it.
+logs the result. It ships off.
+
+Since 2026-12-24 the option chain asks it for the volatility and Greeks of
+every option once a minute (`crates/app/src/option_chain/greeks.rs`), to show
+and to save, and the morning check runs the known answers each session morning
+(`crates/app/src/premarket/known_answers.rs`). No tick path and no paper order
+uses it. The steps from the money are counted along the strikes the exchange
+lists; a test holds them equal to brutex's own count wherever the list is an
+even grid.
 
 ## What brutex has to change
 

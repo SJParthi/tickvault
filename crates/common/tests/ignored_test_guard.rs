@@ -361,6 +361,16 @@ const ALLOWED_IGNORED: &[(&str, &str)] = &[
         "crates/app/src/live_fill/replay/replay_tests.rs",
         "replay_full_day_cost_harness",
     ),
+    // Added 2026-12-24 with the option chain's Greeks: times one picture of
+    // 22,048 contracts and prints it. Same shape as the harnesses above: wall
+    // clock, run in release by hand, never a merge condition. The numbers
+    // themselves are gated by the ordinary tests in the same file.
+    //
+    //   cargo test --release -p tickvault-app --lib greeks_cost_of_the_whole_chain -- --ignored --nocapture
+    (
+        "crates/app/src/option_chain/greeks.rs",
+        "greeks_cost_of_the_whole_chain",
+    ),
     (
         "crates/storage/tests/critical_errcode_alarm_coverage_guard.rs",
         "report_critical_paging_coverage",

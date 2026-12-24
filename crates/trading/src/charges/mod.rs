@@ -3,7 +3,8 @@
 //!
 //! - [`rates`]: the dated price list, checked, chosen by segment and day;
 //! - [`bill`]: one contract's day, priced line by line in whole paise;
-//! - [`ledger`]: the running books the risk engine reads.
+//! - [`ledger`]: the running books the risk engine reads;
+//! - [`lot_cost`]: what one lot costs in full, for the pages.
 //!
 //! # What it follows
 //!
@@ -31,5 +32,8 @@
 //! probes and two fixed sets of integer products. Reading the total: O(1).
 
 pub mod bill;
+#[cfg(test)]
+mod brutex_golden_tests;
 pub mod ledger;
+pub mod lot_cost;
 pub mod rates;

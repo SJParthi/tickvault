@@ -1,0 +1,265 @@
+//! One saved row per check and session day.
+//!
+//! The row holds the morning's answer: looks up to 09:20 IST replace it, later
+//! ones only change the page. A small marker file says that a day was saved:
+//! a program started after 09:20 then saves nothing, and one started before
+//! that saves only what it does know, so a restart never writes "not known"
+//! over an answer. With no marker a late start saves its first quarter of an
+//! hour. A database that does not answer is asked again every minute.
+
+use std::sync::Arc;
+
+use chrono::NaiveDate;
+use tickvault_common::config::QuestDbConfig;
+use tickvault_common::error_code::ErrorCode;
+use tickvault_common::premarket::{LineState, MorningCheck};
+use tickvault_storage::premarket_checks_persistence::{
+    PremarketCheckRow, append_premarket_checks, ensure_premarket_checks_table,
+};
+use tracing::{error, info, warn};
+
+use super::{BUSY_UNTIL_SECS_OF_DAY, SECS_PER_DAY};
+use crate::daily_task_marker::{daily_marker_exists, try_write_daily_marker};
+
+const MARKER_TASK: &str = "premarket_check";
+const NANOS_PER_SEC: i64 = 1_000_000_000;
+
+const fn state_word(state: LineState) -> &'static str {
+    match state {
+        LineState::Good => "ok",
+        LineState::NeedsLook => "look",
+        LineState::NotKnown => "not_known",
+    }
+}
+
+/// The rows of one look, without the "not known" ones when `known_only`. A
+/// subject answered twice keeps both rows, the second as `<title> 2`: the
+/// title is in the key.
+fn rows_of(check: &MorningCheck, known_only: bool) -> Vec<PremarketCheckRow> {
+    let day_start_ist_nanos =
+        (check.at_ist_secs - check.at_ist_secs.rem_euclid(SECS_PER_DAY)) * NANOS_PER_SEC;
+    check
+        .lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| !known_only || l.state != LineState::NotKnown)
+        .map(|(i, l)| {
+            let nth = check.lines[..i]
+                .iter()
+                .filter(|earlier| earlier.title == l.title)
+                .count();
+            PremarketCheckRow {
+                day_start_ist_nanos,
+                check_name: if nth == 0 {
+                    l.title.to_owned()
+                } else {
+                    format!("{} {}", l.title, nth + 1)
+                },
+                feed: "dhan",
+                state: state_word(l.state),
+                answer: l.text.clone(),
+                details: l.details.join("; "),
+                checked_at_ist_nanos: check.at_ist_secs * NANOS_PER_SEC,
+            }
+        })
+        .collect()
+}
+
+/// The look to save, and whether it is.
+#[derive(Debug, Default)]
+pub(super) struct Saver {
+    held: Option<Arc<MorningCheck>>,
+    saved: bool,
+    failure_said: bool,
+    /// An earlier process of the day saved its answers.
+    saved_before: bool,
+    /// The day's rows stay as that process left them.
+    closed: bool,
+}
+
+impl Saver {
+    /// Takes a session day's look. `busy`: whether this look still counts for
+    /// the saved rows. `saved_before`: whether an earlier process of `day`
+    /// saved its morning.
+    pub(super) fn hold(
+        &mut self,
+        check: &Arc<MorningCheck>,
+        busy: bool,
+        saved_before: impl FnOnce(NaiveDate) -> bool,
+    ) {
+        let in_the_morning = check.at_ist_secs.rem_euclid(SECS_PER_DAY) < BUSY_UNTIL_SECS_OF_DAY;
+        match self.held.as_ref().filter(|h| h.day == check.day) {
+            None => {
+                let saved_before = saved_before(check.day);
+                let closed = saved_before && !in_the_morning;
+                *self = Self {
+                    held: Some(Arc::clone(check)),
+                    saved: closed,
+                    failure_said: false,
+                    saved_before,
+                    closed,
+                };
+            }
+            Some(held) if busy && !self.closed && held.lines != check.lines => {
+                self.held = Some(Arc::clone(check));
+                self.saved = false;
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// The look still to be written.
+    fn due(&self) -> Option<Arc<MorningCheck>> {
+        self.held.clone().filter(|_| !self.saved)
+    }
+
+    /// Writes what is due, if anything.
+    pub(super) async fn save_due(&mut self, questdb: &QuestDbConfig) {
+        let Some(check) = self.due() else {
+            return;
+        };
+        let rows = rows_of(&check, self.saved_before);
+        let done = match ensure_premarket_checks_table(questdb).await {
+            Ok(()) => append_premarket_checks(questdb, &rows).await,
+            Err(e) => Err(e),
+        };
+        match done {
+            Ok(()) => {
+                self.saved = true;
+                info!(day = %check.day, rows = rows.len(), "morning check: saved");
+                note_saved(check.day).await;
+            }
+            // Once a day: the next minute tries again.
+            Err(e) if !self.failure_said => {
+                self.failure_said = true;
+                error!(
+                    code = ErrorCode::StorageGap03AuditWriteFailed.code_str(),
+                    source = "premarket_checks",
+                    day = %check.day,
+                    error = %format!("{e:#}"),
+                    "morning check: today's answers could not be saved; tried again every \
+                     minute, and the page still shows them"
+                );
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+/// Whether an earlier process of `day` saved its morning. One small file read.
+pub(super) fn saved_before(day: NaiveDate) -> bool {
+    daily_marker_exists(MARKER_TASK, day)
+}
+
+async fn note_saved(day: NaiveDate) {
+    let written = tokio::task::spawn_blocking(move || try_write_daily_marker(MARKER_TASK, day))
+        .await
+        .map_err(std::io::Error::other)
+        .and_then(|r| r);
+    if let Err(e) = written {
+        warn!(
+            error = %e,
+            "morning check: no marker for today; a restart after 09:20 replaces the morning's rows"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::line;
+    use super::*;
+
+    const DAY: i64 = 20_811;
+
+    fn look(h: i64, m: i64, text: &str) -> Arc<MorningCheck> {
+        Arc::new(MorningCheck {
+            day: tickvault_storage::ltt_correction::ist_day_date(DAY).expect("a day"),
+            at_ist_secs: DAY * SECS_PER_DAY + h * 3_600 + m * 60,
+            lines: vec![line("Ban list", LineState::Good, text)],
+        })
+    }
+
+    #[test]
+    fn test_rows_of_keep_one_key_per_line_and_the_day_as_time() {
+        let mut check = (*look(9, 5, "No name.")).clone();
+        let mut second = line("Ban list", LineState::NeedsLook, "x");
+        second.details = vec!["SAIL".to_owned(), "M&M".to_owned()];
+        check.lines.push(second);
+        check
+            .lines
+            .push(MorningCheck::clone(&check).lines[0].clone());
+        let rows = rows_of(&check, false);
+        let names: Vec<&str> = rows.iter().map(|r| r.check_name.as_str()).collect();
+        assert_eq!(names, ["Ban list", "Ban list 2", "Ban list 3"]);
+        assert_eq!(rows[0].day_start_ist_nanos, DAY * 86_400 * NANOS_PER_SEC);
+        assert_eq!(
+            rows[0].checked_at_ist_nanos - rows[0].day_start_ist_nanos,
+            32_700 * NANOS_PER_SEC
+        );
+        assert_eq!((rows[0].state, rows[1].state), ("ok", "look"));
+        assert_eq!(rows[1].details, "SAIL; M&M");
+        assert_eq!(state_word(LineState::NotKnown), "not_known");
+        // After a restart the unknown one is left out and the names stay.
+        check.lines[0].state = LineState::NotKnown;
+        let names: Vec<String> = rows_of(&check, true)
+            .into_iter()
+            .map(|r| r.check_name)
+            .collect();
+        assert_eq!(names, ["Ban list 2", "Ban list 3"]);
+    }
+
+    #[test]
+    fn test_saver_keeps_the_mornings_answer() {
+        let mut s = Saver::default();
+        assert!(s.due().is_none());
+        s.hold(&look(8, 50, "a"), true, |_| false);
+        assert_eq!(s.due(), Some(look(8, 50, "a")));
+        assert!(!s.saved_before);
+        // Not saved yet, and the answer moved on.
+        s.hold(&look(9, 10, "b"), true, |_| panic!("asked once a day"));
+        assert_eq!(s.due(), Some(look(9, 10, "b")));
+        s.saved = true;
+        // The same answer again is not written again; a new one is.
+        s.hold(&look(9, 11, "b"), true, |_| false);
+        assert!(s.due().is_none());
+        s.hold(&look(9, 12, "c"), true, |_| false);
+        assert_eq!(s.due(), Some(look(9, 12, "c")));
+        // Later the morning's stays, saved or not.
+        s.hold(&look(10, 20, "d"), false, |_| false);
+        assert_eq!(s.due(), Some(look(9, 12, "c")));
+    }
+
+    #[test]
+    fn test_saver_after_a_restart_leaves_what_the_morning_saved() {
+        // Late, and the morning was saved: never written.
+        let mut s = Saver::default();
+        s.hold(&look(11, 0, "late"), true, |_| true);
+        assert!(s.due().is_none());
+        s.hold(&look(11, 1, "later"), true, |_| true);
+        assert!(s.due().is_none());
+        // Late, and nothing was saved: the first quarter of an hour counts.
+        let mut s = Saver::default();
+        s.hold(&look(11, 0, "late"), true, |_| false);
+        s.hold(&look(11, 1, "later"), true, |_| false);
+        assert_eq!(s.due(), Some(look(11, 1, "later")));
+        // Before 09:20 and saved: only what is known is written over it.
+        let mut s = Saver::default();
+        s.hold(&look(9, 17, "again"), true, |_| true);
+        assert!(s.due().is_some() && s.saved_before);
+    }
+
+    #[tokio::test]
+    async fn test_save_due_with_no_database_keeps_the_look() {
+        let mut s = Saver::default();
+        s.hold(&look(9, 0, "a"), true, |_| false);
+        let nobody = QuestDbConfig {
+            host: "127.0.0.1".to_owned(),
+            http_port: 1,
+            pg_port: 1,
+            ilp_port: 1,
+        };
+        s.save_due(&nobody).await;
+        assert!(s.failure_said);
+        assert_eq!(s.due(), Some(look(9, 0, "a")));
+    }
+}
