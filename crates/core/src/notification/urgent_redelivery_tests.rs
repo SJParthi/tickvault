@@ -120,7 +120,7 @@ async fn until_empty(queue: &UrgentRedelivery) {
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    panic!("the queue never emptied: {} waiting", queue.waiting());
+    assert_eq!(queue.waiting(), 0, "the queue never emptied");
 }
 
 /// Runs `body` on one thread, so the background task records there too.
