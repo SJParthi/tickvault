@@ -30,24 +30,20 @@ fn mask_ip_for_notification(ip: &str) -> String {
 /// When a risk halt ends, in plain words. `reason` is either the risk
 /// engine's own name (the order runtime's alert) or the plain words of
 /// `plain_risk_reason` (the order log's alert). The owner's own stop holds
-/// until he resumes; every other halt is kept in the safety file, so a
-/// restart the same day does not clear it. A reason not listed may be a
-/// damaged safety file, which the daily reset does not end.
+/// until he resumes, and a safety file that could not be saved or read holds
+/// until that is fixed. Every other halt is kept in the safety file until the
+/// daily reset, so a restart the same day does not clear it.
 fn risk_halt_until(reason: &str) -> &'static str {
     match reason {
         "ManualHalt" | "manual stop by operator" => {
             "Trading stays stopped until you press resume. A restart or the daily reset does \
              not start it again."
         }
-        "MaxDailyLossExceeded"
-        | "daily loss limit hit"
-        | "PositionSizeLimitExceeded"
-        | "position size limit hit" => {
-            "Trading stays blocked until the daily reset (4:00 PM on a normal day). A restart does not clear it."
+        r if r.contains("SafetyState") || r.contains("safety file") => {
+            "Trading stays blocked until the safety file is saved again. If the file is damaged, a restart does not clear it: the file must be repaired first."
         }
         _ => {
-            "Trading stays blocked, at the longest until the daily reset (4:00 PM on a normal day), unless the \
-             trading safety file is damaged: then it stays blocked until that is fixed."
+            "Trading stays blocked until the daily reset (4:00 PM on a normal day). A restart does not clear it."
         }
     }
 }
@@ -4773,8 +4769,15 @@ mod tests {
                 "until the daily reset (4:00 PM on a normal day). A restart",
             ),
             (
-                ["CorruptSafetyState", "risk limit hit"],
-                "safety file is damaged",
+                ["PositionSizeLimitExceeded", "risk limit hit"],
+                "until the daily reset (4:00 PM on a normal day). A restart",
+            ),
+            (
+                [
+                    "CorruptSafetyState",
+                    "the safety file could not be saved or read",
+                ],
+                "the file must be repaired first",
             ),
         ] {
             for reason in reasons {
