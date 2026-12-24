@@ -100,8 +100,10 @@ async fn test_spawn_coverage_report_writes_a_trading_day_and_skips_the_others() 
     )
     .expect("subscribe record");
 
-    // A Wednesday morning: the task waits for 15:56 and writes one run.
-    let (rows, queries) = run_from(at(day, 15, 0), Duration::from_secs(3 * 3_600)).await;
+    // A Wednesday: the task waits for 15:56 and writes one run. It starts a
+    // minute before, because the test clock's steps double while nothing
+    // happens: after a long wait one step is longer than a whole run may take.
+    let (rows, queries) = run_from(at(day, 15, 55), Duration::from_secs(3 * 3_600)).await;
     let total = rows
         .iter()
         .find(|r| r.contains("scope=total") && r.contains("kind=option"))

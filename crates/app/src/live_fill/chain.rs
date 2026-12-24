@@ -1770,7 +1770,14 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         if self.owner_closing {
             return Some(REASON_OWNER_CLOSE.to_owned());
         }
-        match (self.exits.row_note(intent), self.trigger_note.as_deref()) {
+        // An exit the restart owes is not the strategy's, so the watch's note
+        // for a strategy exit does not apply to it.
+        let watch = if self.restart.is_sending() {
+            None
+        } else {
+            self.exits.row_note(intent)
+        };
+        match (watch, self.trigger_note.as_deref()) {
             (Some(n), Some(t)) => Some(format!("{n};{t}")),
             (n, t) => n.or_else(|| t.map(str::to_owned)),
         }

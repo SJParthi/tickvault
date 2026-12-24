@@ -393,6 +393,7 @@ async fn answer(
 }
 
 /// `POST /api/trading/{action}` — see the module doc.
+// WIRING-EXEMPT: wired in crates/api/src/lib.rs as `post(handlers::trading_control::trading_control)`; an axum handler is passed by reference, which the `name(` matcher cannot see.
 pub async fn trading_control(
     State(state): State<SharedAppState>,
     Path(op): Path<String>,

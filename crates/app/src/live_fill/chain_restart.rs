@@ -106,6 +106,11 @@ impl RestartLink {
         self.handback.is_some()
     }
 
+    /// Whether the exit being decided is one a handed-over trade owes. O(1).
+    pub(super) fn is_sending(&self) -> bool {
+        self.sending.is_some()
+    }
+
     /// The Decision row's note; `None` with the switch off. Allocates, per
     /// order.
     pub(super) fn note(&self, intent: &OrderIntent) -> Option<String> {

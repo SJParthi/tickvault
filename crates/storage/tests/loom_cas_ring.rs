@@ -431,7 +431,10 @@ mod std_concurrency_tests {
             let d = Arc::clone(&done);
             let s = Arc::clone(&samples);
             reader_handles.push(thread::spawn(move || {
-                while !d.load(Ordering::Acquire) {
+                // One more pass after the writers are done, as below.
+                let mut last_pass = false;
+                while !last_pass {
+                    last_pass = d.load(Ordering::Acquire);
                     for entry in r.read_drops(None, 2) {
                         s.fetch_add(1, Ordering::Relaxed);
                         let writer_id = entry.security_id / 1_000_000;
@@ -508,7 +511,11 @@ mod std_concurrency_tests {
             let d = Arc::clone(&done);
             let s = Arc::clone(&samples);
             reader_handles.push(thread::spawn(move || {
-                while !d.load(Ordering::Acquire) {
+                // One more pass after the writers are done: a reader scheduled
+                // only then still checks the finished slots.
+                let mut last_pass = false;
+                while !last_pass {
+                    last_pass = d.load(Ordering::Acquire);
                     for entry in r.read_snapshots(None, None, 2) {
                         s.fetch_add(1, Ordering::Relaxed);
                         let w = entry.security_id / 1_000_000;

@@ -587,9 +587,10 @@ fn test_square_off_after_a_restart_still_sees_a_feed_gap() {
     assert_eq!(c.net_shares[0], 10, "still counted, tried again");
 }
 
-/// Without bells a report of a kept position starts no marks, as before.
+/// Without bells a report of a kept position starts its 1 s marks and nothing
+/// else: no order and no order row.
 #[test]
-fn test_no_bells_leaves_the_marks_as_they_were() {
+fn test_no_bells_marks_a_kept_position_and_orders_nothing() {
     let mut c = chain(Log::default(), setup(&["1m"], &[60], 1, ""), OPEN - 600);
     c.on_position_report(&PositionReport {
         signal_id: None,
@@ -600,7 +601,12 @@ fn test_no_bells_leaves_the_marks_as_they_were() {
         runtime_before_shares: None,
     });
     let out = drive(&mut c, OPEN, OPEN + 10, |_| vec![1]);
-    assert!(out.is_empty(), "{out:?}");
+    assert!(!out.is_empty(), "the held contract is priced");
+    assert!(
+        out.iter()
+            .all(|o| matches!(o, ChainOutput::Cmd(PaperCmd::Mark { security_id: 1, .. }))),
+        "{out:?}"
+    );
 }
 
 /// The second's clock never repeats, survives a small step back and starts

@@ -4828,9 +4828,9 @@ mod tests {
         let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(
             hex,
-            "d603ee5c4a149fa0313d591c93713512ab7b0d307a518f64d5fd87b42538cd04"
+            "bf7d5b7efcf3858a005d705e9b8b955481a942d0747bde57f99ac1e33abca7d6"
         );
-        assert_eq!(CONSOLE_HTML.len(), 109_075);
+        assert_eq!(CONSOLE_HTML.len(), 109_068);
     }
 
     #[test]

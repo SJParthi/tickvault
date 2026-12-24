@@ -43,10 +43,10 @@ fn risk_halt_until(reason: &str) -> &'static str {
         | "daily loss limit hit"
         | "PositionSizeLimitExceeded"
         | "position size limit hit" => {
-            "Trading stays blocked until the daily reset at 4:00 PM. A restart does not clear it."
+            "Trading stays blocked until the daily reset (4:00 PM on a normal day). A restart does not clear it."
         }
         _ => {
-            "Trading stays blocked, at the longest until the daily reset at 4:00 PM, unless the \
+            "Trading stays blocked, at the longest until the daily reset (4:00 PM on a normal day), unless the \
              trading safety file is damaged: then it stays blocked until that is fixed."
         }
     }
@@ -4770,7 +4770,7 @@ mod tests {
             ),
             (
                 ["MaxDailyLossExceeded", "daily loss limit hit"],
-                "until the daily reset at 4:00 PM. A restart",
+                "until the daily reset (4:00 PM on a normal day). A restart",
             ),
             (
                 ["CorruptSafetyState", "risk limit hit"],
