@@ -286,6 +286,10 @@ pub struct ApplicationConfig {
     /// contracts and shares. Absent section ⇒ everything OFF.
     #[serde(default)]
     pub overnight_check: crate::overnight_changes::OvernightCheckConfig,
+    /// `[option_chain]` — the live option chain and the morning check. Shows
+    /// only, never touches an order. Absent section ⇒ OFF.
+    #[serde(default)]
+    pub option_chain: crate::option_chain_config::OptionChainConfig,
     /// `[price_bands]` — the exchange's price rules on paper orders. Absent
     /// section ⇒ everything OFF.
     #[serde(default)]
@@ -336,8 +340,8 @@ pub struct FnoBanConfig {
     /// Default off.
     #[serde(default)]
     pub enabled: bool,
-    /// Also download the file from [`Self::base_url`]. Default off: a new
-    /// outside download needs a dated owner line in the no-REST rule first.
+    /// Also download the file from [`Self::base_url`] (no-REST rule section
+    /// 12.17, 2026-12-24). Default off, on in `config/base.toml`.
     #[serde(default)]
     pub fetch: bool,
     /// Refuse new paper entries on the list (and while it is not known).
@@ -4102,6 +4106,7 @@ impl ApplicationConfig {
         self.exit_orders.validate()?;
         self.live_fill.validate()?;
         self.contract_quality.validate()?;
+        self.option_chain.validate()?;
         self.freeze_limits.validate()?;
         self.strategy_books.validate()?;
         self.trade_diary.validate()?;
@@ -4930,6 +4935,7 @@ mod tests {
             freeze_limits: Default::default(),
             market_halt: crate::market_halt::MarketHaltConfig::default(),
             overnight_check: crate::overnight_changes::OvernightCheckConfig::default(),
+            option_chain: Default::default(),
             price_bands: crate::price_bands_config::PriceBandsConfig::default(),
             strike_rules: crate::strike_rules_config::StrikeRulesConfig::default(),
             special_sessions: crate::special_days::SpecialSessionsConfig::default(),
@@ -7462,9 +7468,10 @@ mod tests {
         }
     }
 
-    /// The tracked config shows the list and neither blocks nor downloads.
+    /// The tracked config downloads and shows the list, from NSE's own https
+    /// folder, and stops no paper order.
     #[test]
-    fn test_base_toml_fno_ban_neither_blocks_nor_fetches() {
+    fn test_base_toml_fno_ban_downloads_and_never_blocks() {
         use figment::Figment;
         use figment::providers::{Format, Toml};
         #[derive(Deserialize)]
@@ -7478,7 +7485,11 @@ mod tests {
             .expect("base.toml has [fno_ban]");
         assert!(w.fno_ban.enabled);
         assert!(!w.fno_ban.block_new_entries, "blocking ships off");
-        assert!(!w.fno_ban.fetch, "the download needs a dated owner line");
+        assert!(w.fno_ban.fetch, "no-REST rule section 12.17");
+        assert_eq!(
+            w.fno_ban.base_url,
+            crate::fno_ban_list::FNO_BAN_LIST_BASE_URL
+        );
     }
 
     #[test]

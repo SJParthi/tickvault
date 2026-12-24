@@ -1,0 +1,306 @@
+//! Saves the put/call numbers, one row an underlying and expiry a minute, in
+//! `option_pcr_1m`.
+//!
+//! Its own task: it reads the published picture (one lock-free load every
+//! [`LOOK_SECS`]) and writes once a new minute is there, so a slow database
+//! never holds the chain's thread or a price. Only minutes of the session are
+//! saved, 09:15 to 15:45 IST (the published hours of a Muhurat day), so the
+//! day's last row is there before the daily export starts.
+//!
+//! The table is made as soon as the task starts, not at the first row. While
+//! the database is away the rows wait in memory, a day of them at most, are
+//! tried again every [`RETRY_SECS`], after the close too, and go out together
+//! when it is back. A restart in that time loses them; they can be worked out
+//! again from `candles_1m`.
+//!
+//! After a restart the first picture is of a minute this process did not hear.
+//! It is not saved: the row the process before it wrote is the whole one.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tickvault_common::config::{ApplicationConfig, QuestDbConfig};
+use tickvault_common::constants::TICK_PERSIST_END_SECS_OF_DAY_IST;
+use tickvault_common::error_code::ErrorCode;
+use tickvault_common::option_chain::{ChainSnapshot, latest_option_chain};
+use tickvault_common::trading_calendar::TradingCalendar;
+use tickvault_storage::ltt_correction::ist_day_date;
+use tickvault_storage::option_pcr_persistence::{OptionPcrWriter, ensure_option_pcr_1m_table};
+use tracing::{error, info};
+
+use crate::contract_quality::evening::session_of;
+use crate::option_chain::{NANOS_PER_SEC, SECS_PER_DAY};
+
+const LOOK_SECS: u64 = 5;
+/// How long after a try that left something to do comes the next one.
+const RETRY_SECS: u64 = 60;
+const RETRY_EVERY: Duration = Duration::from_secs(RETRY_SECS);
+
+/// Whether the minute starting at `minute_ist_secs` belongs in the table. Pure.
+fn is_saved(calendar: &TradingCalendar, minute_ist_secs: i64) -> bool {
+    let Some(date) = ist_day_date(minute_ist_secs.div_euclid(SECS_PER_DAY)) else {
+        return false;
+    };
+    let Some(session) = session_of(calendar, date) else {
+        return false;
+    };
+    let end = if calendar.is_trading_day(date) {
+        TICK_PERSIST_END_SECS_OF_DAY_IST
+    } else {
+        session.close()
+    };
+    (i64::from(session.open())..i64::from(end)).contains(&minute_ist_secs.rem_euclid(SECS_PER_DAY))
+}
+
+/// Whether this process was listening before the picture's minute ended. Pure.
+fn was_heard(picture: &ChainSnapshot) -> bool {
+    let end = picture
+        .minute_ist_secs
+        .saturating_add(60)
+        .saturating_mul(NANOS_PER_SEC);
+    picture.since_ist_ns.is_some_and(|since| since < end)
+}
+
+/// What the task carries from one minute to the next.
+struct Saver {
+    /// `None` while a write is under way, or when the address is unusable.
+    writer: Option<OptionPcrWriter>,
+    /// The table is there with its key.
+    ready: bool,
+    last_minute: Option<i64>,
+    /// When the last try began.
+    tried_at: Option<Instant>,
+    /// The database is away, and that was said.
+    away: bool,
+}
+
+impl Saver {
+    const fn new(writer: Option<OptionPcrWriter>) -> Self {
+        Self {
+            writer,
+            ready: false,
+            last_minute: None,
+            tried_at: None,
+            away: false,
+        }
+    }
+
+    /// Whether `picture` is a minute not seen before that belongs in the table.
+    fn takes(&mut self, calendar: &TradingCalendar, picture: &ChainSnapshot) -> bool {
+        let new = self.last_minute != Some(picture.minute_ist_secs);
+        self.last_minute = Some(picture.minute_ist_secs);
+        new && was_heard(picture) && is_saved(calendar, picture.minute_ist_secs)
+    }
+
+    /// Whether the table or some rows still wait and the last try is long ago.
+    fn retry_is_due(&self, now: Instant) -> bool {
+        let waiting = !self.ready || self.writer.as_ref().is_none_or(|w| w.pending() > 0);
+        waiting
+            && self
+                .tried_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= RETRY_EVERY)
+    }
+
+    /// Adds `picture`'s rows, when there is one, and sends everything that
+    /// waits.
+    async fn save(&mut self, questdb: &QuestDbConfig, picture: Option<Arc<ChainSnapshot>>) {
+        self.tried_at = Some(Instant::now());
+        let outcome = self.try_save(questdb, picture).await;
+        let waiting = self.writer.as_ref().map_or(0, OptionPcrWriter::pending);
+        match outcome {
+            Ok(()) if self.away => {
+                self.away = false;
+                info!("put/call table: the database is back and the waiting rows are saved");
+            }
+            Err(err) if !self.away => {
+                self.away = true;
+                error!(
+                    code = ErrorCode::StorageGap03AuditWriteFailed.code_str(),
+                    stage = "option_pcr_1m",
+                    ?err,
+                    waiting,
+                    "put/call table: the database did not take it. The page still shows every \
+                     minute; the rows wait in memory and are tried again each minute"
+                );
+            }
+            Ok(()) | Err(_) => {}
+        }
+    }
+
+    async fn try_save(
+        &mut self,
+        questdb: &QuestDbConfig,
+        picture: Option<Arc<ChainSnapshot>>,
+    ) -> anyhow::Result<()> {
+        let mut writer = self
+            .writer
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("there is no writer"))?;
+        let added = picture.map_or(Ok(()), |p| writer.append_picture(&p));
+        let table = if self.ready {
+            Ok(())
+        } else {
+            ensure_option_pcr_1m_table(questdb).await
+        };
+        if table.is_err() {
+            // Rows sent now could make the table without its key.
+            self.writer = Some(writer);
+            return table;
+        }
+        self.ready = true;
+        // The send blocks for as long as the database takes.
+        let (writer, sent) = tokio::task::spawn_blocking(move || {
+            let sent = writer.flush();
+            (writer, sent)
+        })
+        .await?;
+        self.writer = Some(writer);
+        sent.and(added)
+    }
+}
+
+async fn run(config: Arc<ApplicationConfig>, calendar: Arc<TradingCalendar>) {
+    let writer = match OptionPcrWriter::new(&config.questdb) {
+        Ok(writer) => writer,
+        Err(err) => {
+            error!(
+                code = ErrorCode::StorageGap03AuditWriteFailed.code_str(),
+                stage = "option_pcr_1m_address",
+                ?err,
+                "put/call table: the database address cannot be used, so nothing is saved today"
+            );
+            return;
+        }
+    };
+    let mut saver = Saver::new(Some(writer));
+    loop {
+        tokio::time::sleep(Duration::from_secs(LOOK_SECS)).await;
+        let picture = latest_option_chain().filter(|p| saver.takes(&calendar, p));
+        if picture.is_some() || saver.retry_is_due(Instant::now()) {
+            saver.save(&config.questdb, picture).await;
+        }
+    }
+}
+
+/// Starts the saver, once.
+// TEST-EXEMPT: one spawned loop around `Saver`, which is tested; its call is pinned by tests/ensure_ddl_boot_wiring_guard.rs.
+pub fn spawn(config: &Arc<ApplicationConfig>, calendar: &Arc<TradingCalendar>) {
+    tokio::spawn(run(Arc::clone(config), Arc::clone(calendar)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::group;
+    use super::*;
+    use crate::contract_facts::tests::calendar;
+    use crate::option_chain::fixture::ten;
+
+    fn picture(minute_ist_secs: i64) -> ChainSnapshot {
+        ChainSnapshot {
+            minute_ist_secs,
+            built_ist_ns: 0,
+            since_ist_ns: Some((minute_ist_secs + 59) * NANOS_PER_SEC),
+            packets_missed: 0,
+            unplaced: 0,
+            old_after_secs: 5,
+            groups: vec![group("NIFTY", 20_261_229, 120)],
+            rows: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_is_saved_takes_the_session_minutes_only() {
+        let c = calendar();
+        let day = ten() - 36_000;
+        let at = |h: i64, m: i64| is_saved(&c, day + h * 3_600 + m * 60);
+        assert!(!at(9, 14));
+        assert!(at(9, 15));
+        assert!(at(15, 44));
+        assert!(!at(15, 45));
+        // 25 December 2026 is a holiday, 26 December a Saturday.
+        assert!(!at(24 + 10, 0));
+        assert!(!at(48 + 10, 0));
+        // The Muhurat day of 8 November 2026, by its published hours.
+        let muhurat = chrono::NaiveDate::from_ymd_opt(2026, 11, 8).expect("a date");
+        let (open, close) = c.muhurat_session_secs(muhurat).expect("published");
+        let start = tickvault_storage::ltt_correction::date_ist_day(muhurat) * SECS_PER_DAY;
+        assert!(!is_saved(&c, start + i64::from(open) - 60));
+        assert!(is_saved(&c, start + i64::from(open)));
+        assert!(!is_saved(&c, start + i64::from(close)));
+    }
+
+    #[test]
+    fn test_takes_each_session_minute_once() {
+        let c = calendar();
+        let mut s = Saver::new(None);
+        assert!(s.takes(&c, &picture(ten())));
+        assert!(!s.takes(&c, &picture(ten())), "the same picture again");
+        assert!(s.takes(&c, &picture(ten() + 60)));
+        assert!(
+            !s.takes(&c, &picture(ten() + 12 * 3_600)),
+            "after the close"
+        );
+    }
+
+    /// A restart: the first picture is of a minute the process before this one
+    /// saved whole, and must not write over it.
+    #[test]
+    fn test_takes_no_minute_this_process_did_not_hear() {
+        let c = calendar();
+        let mut s = Saver::new(None);
+        let mut p = picture(ten());
+        p.since_ist_ns = None;
+        assert!(!s.takes(&c, &p), "no packet yet");
+        p.minute_ist_secs += 60;
+        p.since_ist_ns = Some((ten() + 120) * NANOS_PER_SEC);
+        assert!(!s.takes(&c, &p), "the first packet came after it");
+        p.minute_ist_secs += 60;
+        assert!(s.takes(&c, &p));
+    }
+
+    /// The table is made at the start, and what waits is tried again without a
+    /// new picture: the last minute of the day has none after it.
+    #[test]
+    fn test_retry_is_due_a_minute_after_a_try_that_left_something() {
+        let now = Instant::now();
+        let mut s = Saver::new(Some(OptionPcrWriter::for_test()));
+        assert!(s.retry_is_due(now), "the table is not made yet");
+        s.tried_at = Some(now);
+        assert!(!s.retry_is_due(now + Duration::from_secs(RETRY_SECS - 1)));
+        assert!(s.retry_is_due(now + RETRY_EVERY));
+        s.ready = true;
+        assert!(!s.retry_is_due(now + RETRY_EVERY), "nothing waits");
+        if let Some(writer) = s.writer.as_mut() {
+            writer.append_picture(&picture(ten())).expect("appended");
+        }
+        assert!(s.retry_is_due(now + RETRY_EVERY));
+    }
+
+    /// The database is away: the rows wait, it is said once, and nothing is
+    /// sent before the table is there with its key.
+    #[tokio::test]
+    async fn test_save_keeps_the_rows_while_the_database_is_away() {
+        let questdb = QuestDbConfig {
+            host: "127.0.0.1".to_owned(),
+            http_port: 1,
+            pg_port: 1,
+            ilp_port: 1,
+        };
+        let mut s = Saver::new(OptionPcrWriter::new(&questdb).ok());
+        for n in 1..=2 {
+            s.save(&questdb, Some(Arc::new(picture(ten() + n * 60))))
+                .await;
+            assert!(s.away && !s.ready);
+        }
+        assert_eq!(s.writer.as_ref().map(OptionPcrWriter::pending), Some(2));
+        // The table was there before and only the send fails.
+        s.ready = true;
+        s.save(&questdb, Some(Arc::new(picture(ten() + 180)))).await;
+        assert_eq!(s.writer.as_ref().map(OptionPcrWriter::pending), Some(3));
+        s.save(&questdb, None).await;
+        assert_eq!(s.writer.as_ref().map(OptionPcrWriter::pending), Some(3));
+        let mut none = Saver::new(None);
+        none.save(&questdb, None).await;
+        assert!(none.away, "no writer is said, not a crash");
+    }
+}

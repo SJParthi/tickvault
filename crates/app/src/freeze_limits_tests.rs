@@ -369,3 +369,31 @@ fn test_piece_of_shares_the_fill_out_in_order() {
     assert_eq!(p.filled_qty, 0);
     assert_eq!(p.base.reason.as_deref(), Some("piece=1/2;units=130"));
 }
+
+#[test]
+fn test_freeze_morning_reports_and_refuses_like_the_order_path() {
+    let cfg = FreezeLimitsConfig {
+        freeze_files_dir: "/no/such/folder".to_owned(),
+        ..FreezeLimitsConfig::default()
+    };
+    assert!(freeze_morning(&cfg, d("2026-01-12")).is_err());
+    let m = morning_of(LoadReport {
+        skipped: vec!["a.csv: cut short".to_owned()],
+        stale: true,
+        newest: d("2026-01-01"),
+        build: BuildReport {
+            contracts: 10,
+            covered: 8,
+            unknown_total: 1,
+            lot_above_freeze: vec!["SAIL".to_owned()],
+            ..BuildReport::default()
+        },
+        ..LoadReport::default()
+    });
+    assert_eq!((m.contracts, m.with_limit, m.names_without), (10, 8, 1));
+    assert!(m.stale && m.newest_limit == d("2026-01-01"));
+    assert_eq!(
+        m.problems,
+        ["a.csv: cut short", "SAIL: one lot is above the limit"]
+    );
+}

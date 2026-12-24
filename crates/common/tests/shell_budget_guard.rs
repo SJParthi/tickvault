@@ -1100,11 +1100,12 @@ fn shell_budget_guard_self_test() {
 /// now holds each ceiling at the measured value.
 /// 2026-12-24: 21,861 → 22,005 bytes, still under the 34,447 of the last
 /// merged ceiling: two new audit tables joined the names a wipe keeps.
+/// 2026-12-24: 22,005 → 22,022 bytes: `premarket_checks` joined them too.
 const CONSOLE_SHELL_SOURCES: &[(&str, usize, usize)] = &[
     (
         "crates/aws-lambdas/src/operator_control_action_commands.rs",
         302,
-        22005,
+        22022,
     ),
     (
         "crates/aws-lambdas/src/operator_control_commands.rs",

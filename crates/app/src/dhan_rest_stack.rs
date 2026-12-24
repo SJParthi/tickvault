@@ -607,6 +607,11 @@ pub fn spawn_dhan_rest_stack(params: DhanRestStackParams) -> Option<tokio::task:
     let _live_fill = crate::live_fill::boot(&params.config);
     // Each instrument's daily data mark, and the paper-entry gate over it.
     crate::contract_quality::spawn_contract_quality(&params.config, &params.calendar);
+    // The live option chain and the morning check. They only show; the chain's
+    // tap must be on before the live lane starts.
+    crate::option_chain::save::spawn(&params.config);
+    crate::option_chain::spawn(&params.config, &params.calendar);
+    crate::premarket::spawn(&params.config, &params.calendar);
     let inner = tokio::spawn(run_dhan_rest_stack(params));
     Some(tokio::spawn(async move {
         // Exit monitor: the bring-up task normally COMPLETES after spawning

@@ -331,11 +331,24 @@ fn test_every_live_table_ensure_fn_keeps_its_boot_call_site() {
             "ensure_contract_quality_tables",
             "src/contract_quality/evening.rs",
         ),
+        // premarket_checks: the morning check's rows, ensured by the check's
+        // own task before every write.
+        ("ensure_premarket_checks_table", "src/premarket/save.rs"),
         // market_halt_events: the halt state changes, ensured by the watcher
         // task before every write.
         (
             "ensure_market_halt_events_table",
             "src/market_halt/watcher.rs",
+        ),
+        // option_pcr_1m: puts against calls each minute, ensured by its own
+        // task before the first row is sent.
+        (
+            "ensure_option_pcr_1m_table",
+            "src/option_chain/history/saved.rs",
+        ),
+        (
+            "super::history::saved::spawn(config, calendar);",
+            "src/option_chain/yesterday.rs",
         ),
         // scoreboard tables — 15:45 IST aggregation
         (
@@ -372,6 +385,11 @@ fn test_every_live_table_ensure_fn_keeps_its_boot_call_site() {
         (
             "ensure_order_leg_pnl_table(&questdb).await",
             "src/order_leg_pnl_boot.rs",
+        ),
+        // option_greeks_1m: its saver ensures it before the first write.
+        (
+            "ensure_option_greeks_table(questdb)",
+            "src/option_chain/save.rs",
         ),
     ];
 

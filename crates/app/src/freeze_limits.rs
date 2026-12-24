@@ -379,6 +379,55 @@ fn log_loaded(day: NaiveDate, r: &LoadReport) {
     }
 }
 
+/// What the day's freeze files hold, for the morning check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FreezeMorning {
+    pub newest_limit: NaiveDate,
+    /// The newest limit is more than `freeze_max_age_days` back.
+    pub stale: bool,
+    pub contracts: usize,
+    pub with_limit: usize,
+    /// Underlyings with no limit.
+    pub names_without: usize,
+    /// Files not used, and names whose one lot is above their limit.
+    pub problems: Vec<String>,
+}
+
+/// Reads the freeze files as the order path would, whether or not its switch
+/// is on, and changes nothing. Blocking; O(files + rows + contracts).
+///
+/// # Errors
+/// No usable freeze file, or no contract list of `today`.
+pub(crate) fn freeze_morning(
+    cfg: &FreezeLimitsConfig,
+    today: NaiveDate,
+) -> Result<FreezeMorning, String> {
+    load_day(
+        Path::new(&cfg.freeze_files_dir),
+        today,
+        cfg.freeze_max_age_days,
+    )
+    .map(|(_, r)| morning_of(r))
+}
+
+fn morning_of(r: LoadReport) -> FreezeMorning {
+    let mut problems = r.skipped;
+    problems.extend(
+        r.build
+            .lot_above_freeze
+            .iter()
+            .map(|name| format!("{name}: one lot is above the limit")),
+    );
+    FreezeMorning {
+        newest_limit: r.newest,
+        stale: r.stale,
+        contracts: r.build.contracts,
+        with_limit: r.build.covered,
+        names_without: r.build.unknown_total,
+        problems,
+    }
+}
+
 /// Why a NEW ENTRY may not go out, as its Reject row's reason: no single order
 /// may carry it, or the orders left are kept for exits and cancels. `None`
 /// while the feature is off. Callers never ask it for an exit. O(1).

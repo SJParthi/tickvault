@@ -503,7 +503,9 @@ fn is_intraday_table(table: &str) -> bool {
     // intraday window they were archived on while they were written.
     // 2026-10-27 (plan item M5): `tick_quotes` holds rows `ticks` held before
     // the split, so it keeps the same window.
+    // 2026-12-24: the option Greeks need no history on the box; S3 has it.
     if table == TICKS_TABLE
+        || table == crate::option_greeks_persistence::OPTION_GREEKS_TABLE
         || table == crate::tick_quotes_persistence::TICK_QUOTES_TABLE
         || crate::shadow_persistence::ARCHIVE_ONLY_CANDLE_TABLES.contains(&table)
     {
@@ -5821,6 +5823,10 @@ mod tests {
         // Renamed and re-blessed 2026-08-19. `ticks` runs ~14 GB/day at the
         // 25,000-instrument target; 35 days of it is ~480 GB on a 200 GB root.
         assert_eq!(retention_class("ticks"), RetentionClass::Intraday);
+        assert_eq!(
+            retention_class("option_greeks_1m"),
+            RetentionClass::Intraday
+        );
     }
 
     #[test]

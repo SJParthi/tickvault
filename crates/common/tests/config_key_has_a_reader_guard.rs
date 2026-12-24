@@ -113,7 +113,6 @@ const UNREAD_FIELDS: &[&str] = &[
     "fetch_interval_secs",
     "iv_solver_max_iterations",
     "iv_solver_tolerance",
-    "risk_free_rate",
     // [historical]: The candle fetcher it configured was deleted.
     "lookback_days",
     "max_retries",

@@ -126,6 +126,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
   <h1>TickVault — Operator Dashboard</h1>
   <p class="sub">Everything at a glance — feeds, live ticks, candles, database, speed and
      overall health. Updates automatically every few seconds.</p>
+  <p class="links"><a href="/chain">Option chain</a><a href="/premarket">Morning check</a></p>
 
   <div class="token-row">
     <input id="token" type="password" placeholder="API token (leave blank in dev)"
@@ -672,6 +673,17 @@ mod tests {
         assert!(check < updated);
         // An unreachable database has an unknown number of tables, not 0.
         assert!(DASHBOARD_HTML.contains("stats.questdb_reachable ? stats.tables : \"unknown\""));
+    }
+
+    #[test]
+    fn test_dashboard_page_links_to_the_option_chain_and_the_morning_check() {
+        // Plain links above the script, so its size ceilings are not touched.
+        let page = DASHBOARD_HTML
+            .split("const tokenEl")
+            .next()
+            .expect("a page");
+        assert!(page.contains("<a href=\"/chain\">Option chain</a>"));
+        assert!(page.contains("<a href=\"/premarket\">Morning check</a>"));
     }
 
     #[test]

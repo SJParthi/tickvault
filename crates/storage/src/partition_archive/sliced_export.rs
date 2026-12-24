@@ -263,7 +263,13 @@ const _: () = {
         crate::depth_persistence::DEDUP_KEY_MARKET_DEPTH_BOOK
     ));
     assert!(order_key_leads_with_ts(
+        crate::option_pcr_persistence::DEDUP_KEY_OPTION_PCR_1M
+    ));
+    assert!(order_key_leads_with_ts(
         crate::shadow_persistence::DEDUP_KEY_CANDLES
+    ));
+    assert!(order_key_leads_with_ts(
+        crate::option_greeks_persistence::DEDUP_KEY_OPTION_GREEKS
     ));
 };
 

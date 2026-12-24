@@ -284,6 +284,13 @@ pub fn share_spot_prices(store: &Arc<SpotPriceStore>) {
     default_gate().set_spot_prices(store);
 }
 
+/// The drain's price store, for a reader that only shows prices (the option
+/// chain). `None` until the live lane starts. One load.
+#[must_use]
+pub(crate) fn shared_spot_prices() -> Option<Arc<SpotPriceStore>> {
+    default_gate().spot.load_full()
+}
+
 /// See [`PriceBandGate::note_stock_close`]. The test build has no shared gate,
 /// so there it does nothing.
 #[inline]
@@ -513,6 +520,8 @@ mod tests {
     /// The drain's calls are pinned by `tests/price_bands_wiring_guard.rs`.
     #[test]
     fn test_share_spot_prices_and_share_stock_close_never_panic_under_test() {
+        // Each test caller has its own gate, so nothing is shared here.
+        assert!(shared_spot_prices().is_none());
         share_stock_close(1, ExchangeSegment::NseEquity, 1.0, DAY);
         share_spot_prices(&spot(DAY, 1.0));
     }

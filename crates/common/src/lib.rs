@@ -37,11 +37,15 @@ pub mod dhan_intraday_parse;
 pub mod disconnect_cause;
 pub mod error;
 pub mod error_code;
+/// Current, next and monthly expiry, and trading days left: one answer.
+pub mod expiry_days;
 pub mod expiry_settlement_config;
 pub mod feed;
 pub mod feed_blame;
 pub mod feed_health;
 pub mod fno_ban_list;
+/// The ban list's day records on disk: today's and the last usable one.
+pub mod fno_ban_records;
 pub mod freeze_limits_config;
 // Dead-code batch 2 (2026-07-18): `feed_parity` DELETED — the CANCELLED
 // §33.2 Groww live-vs-backtest 1m comparer (zero refs; NOT the index_futures
@@ -58,6 +62,9 @@ pub mod market_halt;
 pub mod market_hours;
 pub mod moneyness;
 pub mod muhurat;
+/// The live option chain, once a minute, as the pages and saved tables read it.
+pub mod option_chain;
+pub mod option_chain_config;
 // Dead-code batch 2 (2026-07-18): `open_price_rest_fallback` +
 // `open_price_source` DELETED as a pair — the retired `/marketfeed/quote`
 // open-price fallback (already a REMOVE class in
@@ -66,6 +73,8 @@ pub mod operator_movers_wire;
 pub mod order_types;
 pub mod overnight_changes;
 pub mod owner_control;
+/// The morning check's lines.
+pub mod premarket;
 pub mod price_bands_config;
 pub mod price_precision;
 pub mod sanitize;

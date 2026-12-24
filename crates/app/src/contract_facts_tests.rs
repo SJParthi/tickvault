@@ -184,6 +184,16 @@ fn test_lookup_prefers_the_live_twin_and_ambiguous_ids_answer_nothing() {
 }
 
 #[test]
+fn test_known_contracts_leaves_out_an_ambiguous_id() {
+    let a = option(7, "OPTIDX", "NIFTY", 20_261_229, 2_500_000, "CE");
+    let twin = option(7, "OPTSTK", "SBIN", 20_261_229, 80_000, "PE");
+    let b = option(8, "OPTIDX", "NIFTY", 20_261_229, 2_505_000, "CE");
+    let t = table(&[a, twin, b]);
+    let ids: Vec<u64> = t.known_contracts().map(|f| f.key.security_id).collect();
+    assert_eq!(ids, [8]);
+}
+
+#[test]
 fn test_build_contract_facts_marks_only_the_suspect_group() {
     let rows = [
         option(1, "OPTIDX", "NIFTY", 20_261_229, 2_600_000, "CE"),

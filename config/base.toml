@@ -1215,8 +1215,9 @@ option_entry_max_quiet_secs = 5
 option_entry_steady_secs = 10
 
 # brutex's own Greeks and strike-ladder code (owner 2026-12-24, strategy-host
-# lock section 3.1). OFF = nothing of it runs. On = one check against known
-# answers at boot, logged only. No order and no tick path uses it.
+# lock section 3.1). On = one check against known answers at boot, logged only.
+# The morning check at /premarket asks the same questions whatever this says,
+# and only shows the answer. No order and no tick path uses it.
 [brutex_tools]
 enabled = false
 
@@ -1225,16 +1226,17 @@ enabled = false
 # may be opened). enabled = the read-only job: it reads
 # data/instrument-cache/fo_secban_DDMMYYYY.csv when that file is there, checks
 # it, saves the day's record (copied to the cold bucket next morning) and shows
-# it on /dashboard. fetch = also download the file from base_url; OFF until the
-# owner's dated line is in no-rest-except-live-feed-2026-06-27.md and the
-# address has been seen to answer this server. block_new_entries = refuse new
+# it on /dashboard and /premarket. fetch = also download the file from base_url
+# (ON 2026-12-24, no-rest-except-live-feed-2026-06-27.md section 12.17; whether
+# NSE answers this server is not known until the first morning. When it does
+# not, the last list is shown marked OLD). block_new_entries = refuse new
 # PAPER entries in a banned stock, and in every stock while the list is not
 # known; exits always pass, index options are never on the list. Never touches
 # a real order.
 # ===========================================================================
 [fno_ban]
 enabled = true
-fetch = false
+fetch = true
 block_new_entries = false
 base_url = "https://nsearchives.nseindia.com/archives/fo/sec_ban"
 
@@ -1274,6 +1276,21 @@ gate_enabled = false
 gate_blocks_unknown = true
 min_needed_live_pct = 100
 needed_quiet_secs = 300
+
+# ===========================================================================
+# The live option chain (owner, 2026-12-24: "we need the entire option chain
+# even for this tickvbault also"). Every listed strike of every underlying we
+# listen to, put together in memory once a minute and shown at /chain, and the
+# morning check at /premarket. ON: both only read, show and save. No order,
+# order size or page to the phone depends on them. Saved: option_greeks_1m
+# (volatility and Greeks), option_pcr_1m (puts against calls), and
+# premarket_checks (one row a check and session day).
+# old_after_secs: a price older than this is marked old on the page.
+# ===========================================================================
+[option_chain]
+enabled = true
+old_after_secs = 5
+morning_lines = true
 
 # Exit watch for the paper chain above. OFF. When on: every open paper
 # position is watched each traded second for its order's stop and target and

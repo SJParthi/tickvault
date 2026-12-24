@@ -69,12 +69,21 @@ pub(crate) const HOUR_PARTITIONED_TABLES: &[&str] = &[
     // 2026-10-09 (plan item 49e step 3): the array-row depth table, swept on
     // the same depth window as `market_depth` (see `partition_archive`).
     "market_depth_book",
+    // 2026-12-24: the volatility and Greeks of every option, once a minute.
+    // About 1.2 GB a day, so it leaves the box as soon as `ticks` does.
+    "option_greeks_1m",
     "top_volume",
     "top_volume_1s",
     "top_volume_3s",
     "top_volume_5s",
     "top_volume_1m",
     "feed_aux_packets",
+    // (2026-12-24, owner: "greeks moneyness pcr") puts against calls, one row
+    // an underlying and expiry a minute. Made from market data and possible to
+    // make again from `candles_1m`, so it is kept the market-data window and
+    // not as an audit table; copied to S3 before it leaves the server. About
+    // 90,000 rows, 21 MB a day.
+    "option_pcr_1m",
 ];
 
 /// DAY-partitioned **audit + daily-data** tables the retention sweep DETACHes
@@ -191,6 +200,10 @@ pub(crate) const DAY_PARTITIONED_TABLES: &[&str] = &[
     // (2026-11-12, plan item LF-6a, Quote 57) TCP + TLS handshake times to the
     // Dhan hosts, 15 rows once per session. Measurement; same DAY window.
     "network_rtt_session",
+    // (2026-12-24, owner: "oevrydya pre amrket check") what the morning check
+    // said, about 14 rows a session day. Same DAY window as the audit tables;
+    // `feed` is in the DEDUP key.
+    "premarket_checks",
     // (2026-08-29, per-table disk-footprint measurement): one row per
     // (trading day, table) recording OBSERVED disk bytes. Same SEBI-audit
     // class + DAY partitioning as the scoreboard tables above. Swept with
@@ -1092,12 +1105,14 @@ mod tests {
                 "tick_quotes",
                 "market_depth",
                 "market_depth_book",
+                "option_greeks_1m",
                 "top_volume",
                 "top_volume_1s",
                 "top_volume_3s",
                 "top_volume_5s",
                 "top_volume_1m",
                 "feed_aux_packets",
+                crate::option_pcr_persistence::OPTION_PCR_1M_TABLE,
             ]
         );
         assert!(

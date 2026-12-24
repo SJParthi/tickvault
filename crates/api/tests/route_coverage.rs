@@ -42,6 +42,63 @@ fn test_state() -> SharedAppState {
     )
 }
 
+/// The option chain and the morning check answer before their first numbers,
+/// carry no script, and an unknown name is a 404.
+#[tokio::test]
+async fn test_chain_pages_answer_before_the_first_picture() {
+    let router = build_router(test_state(), &[], true);
+    for (uri, want) in [
+        ("/chain", StatusCode::OK),
+        ("/chain/NO%26SUCH", StatusCode::NOT_FOUND),
+        ("/premarket", StatusCode::OK),
+    ] {
+        let request = Request::builder()
+            .uri(uri)
+            .body(Body::empty())
+            .expect("request build should succeed"); // APPROVED: test-only
+        let response = router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("router should respond"); // APPROVED: test-only
+        assert_eq!(response.status(), want, "{uri}");
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("a small page"); // APPROVED: test-only
+        let html = String::from_utf8_lossy(&body);
+        assert!(html.contains("</html>"), "{uri}");
+        assert!(!html.contains("script"), "{uri}");
+    }
+}
+
+/// The pages of who started the trades answer before their first numbers,
+/// carry no script, and an unknown option is a 404.
+#[tokio::test]
+async fn test_flow_pages_answer_before_the_first_picture() {
+    let router = build_router(test_state(), &[], true);
+    for (uri, want) in [
+        ("/flow", StatusCode::OK),
+        ("/flow/NO%26SUCH-29Dec2026-100-CE", StatusCode::NOT_FOUND),
+    ] {
+        let request = Request::builder()
+            .uri(uri)
+            .body(Body::empty())
+            .expect("request build should succeed"); // APPROVED: test-only
+        let response = router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("router should respond"); // APPROVED: test-only
+        assert_eq!(response.status(), want, "{uri}");
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("a small page"); // APPROVED: test-only
+        let html = String::from_utf8_lossy(&body);
+        assert!(html.contains("Who started the trades"), "{uri}");
+        assert!(!html.contains("script"), "{uri}");
+    }
+}
+
 /// `GET /api/stats` must return 200 (handler returns JSON with zero counts
 /// when QuestDB is unreachable — it never 5xx on connection failure).
 #[tokio::test]

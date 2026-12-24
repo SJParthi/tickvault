@@ -1131,7 +1131,8 @@ async fn build_once(
         );
     }
     let detailed = parse_detailed_master(&master_csv.body).map_err(|e| anyhow::anyhow!("{e}"))?;
-    if let Some(reason) = master_not_published_on(date, master_csv.last_modified.as_deref()) {
+    let not_todays = master_not_published_on(date, master_csv.last_modified.as_deref());
+    if let Some(reason) = &not_todays {
         metrics::counter!(MASTER_NOT_TODAY_COUNTER).increment(1);
         warn!(
             code = tickvault_common::error_code::ErrorCode::WsGapConnectionState.code_str(),
@@ -1150,9 +1151,11 @@ async fn build_once(
         master_csv.last_modified.as_deref(),
         detailed.mtf_leverage_by_security_id,
     );
-    // The surveillance marks, while the master's text is still here.
+    // The surveillance marks and the price steps, while the master's text is
+    // still here.
     tokio::task::block_in_place(|| {
         crate::price_bands::stock_watch::save_stock_watch(date, &master_csv.body);
+        crate::premarket::master_notes::save_master_notes(date, &master_csv.body, not_todays);
     });
     drop(master_csv);
     if detailed.bad_rows > 0 {

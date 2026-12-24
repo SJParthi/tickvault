@@ -174,6 +174,8 @@ pub mod live_fill_report_persistence;
 pub mod market_halt_events_persistence;
 /// The once-per-session TCP + TLS handshake timing table (plan item LF-6a).
 pub mod network_rtt_session_persistence;
+/// The volatility and Greeks of every option, once a minute (owner 2026-12-24).
+pub mod option_greeks_persistence;
 pub mod table_storage_probe;
 pub mod tick_conservation_audit_persistence;
 pub mod tick_conservation_ledger;
@@ -309,6 +311,8 @@ pub mod audit_spill;
 pub mod order_leg_pnl_persistence;
 pub mod order_update_events_persistence;
 pub mod position_update_events_persistence;
+// `premarket_checks`: the morning check, one row per check and session day.
+pub mod premarket_checks_persistence;
 // Cluster-C order-side observability (2026-07-14): daily P&L snapshot
 // audit — rebuild of the Phase-0 Item-25 table deleted in #T4 (2026-05-20);
 // the OnEod row is the daily heartbeat/denominator (STORAGE-GAP-03).
@@ -341,6 +345,8 @@ pub mod shadow_seal_columns;
 // `option_contract_1m_rest` table DDL + ILP-over-HTTP writer (feed in the
 // DEDUP key; retention registered in partition_manager.rs).
 pub mod option_contract_1m_rest_persistence;
+// Puts against calls per underlying and expiry, one row a minute (2026-12-24).
+pub mod option_pcr_persistence;
 // Stage-2 dead-WS sweep (2026-07-17): `tick_flush_worker` / `tick_persistence`
 // / `tick_row_builder` / `tick_spill_drain` were DELETED with the dead Dhan
 // tick chain (`run_tick_processor` died in PR-C2/C3; the Groww live feed
@@ -478,5 +484,7 @@ pub mod wal_unapplied_ranges;
 // Stage-2 dead-WS sweep (2026-07-17): the `tick_persistence_testing` shim and
 // `spill_dir_test_lock` (both consumed only by the deleted tick benches/DHAT
 // tests) retired with the tick chain.
+#[cfg(test)]
+pub(crate) mod test_questdb;
 #[cfg(test)]
 mod wave29_internal_boundary_test;

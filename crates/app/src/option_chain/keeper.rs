@@ -1,0 +1,478 @@
+//! The newest reading of every option, and the picture made from them.
+//!
+//! One owner, the `tv-option-chain` thread; no lock. A packet costs one hash
+//! probe and a few stores, O(1). A picture is O(contracts), once a minute, made
+//! in slices with a pause between them so it cannot sit on a core.
+//!
+//! # What is believed
+//!
+//! - A last price and a day volume count only when the trade happened on the
+//!   day the packet arrived, and not in the future. A contract that has not
+//!   traded today still gives its live bid, ask and open interest.
+//! - A late copy (an older trade, or a lower volume at the same trade time)
+//!   changes nothing.
+//! - A side of the book that is gone is gone: its old price is not kept.
+//! - The spot kept with a reading is the spot when that packet was read, so a
+//!   quiet option's old price is never paired with a new spot.
+//!
+//! # A restart in the middle of the day
+//!
+//! Everything starts empty, and each contract is known again from its next
+//! packet. Until then it reads "no update yet today".
+
+use std::collections::HashMap;
+
+use tickvault_common::constants::{EXCHANGE_SEGMENT_NSE_FNO, MAX_DAILY_UNIVERSE_SIZE};
+use tickvault_common::contract_clock::{
+    CloseRefusal, DerivativeKind, SessionKind, contract_close, ist_midnight_secs,
+};
+use tickvault_common::moneyness::{Moneyness, OptionLeg, atm_strike_paise, price_to_paise_guarded};
+use tickvault_common::option_chain::pcr::{Pcr, pcr_of};
+use tickvault_common::option_chain::{
+    ChainGroup, ChainRow, ChainSnapshot, Known, OpenInterest, Unknown,
+};
+use tickvault_common::price_precision::f32_to_f64_clean;
+use tickvault_trading::brutex_host::strike_rule::RuleRefusal;
+
+use super::ContractKey;
+use super::flow::FlowState;
+use super::greeks::{GreeksInput, greeks_of};
+use super::history::DayHistory;
+use super::layout::{Layout, LayoutGroup, LayoutRow};
+use super::tap::{ChainPacket, PacketKind};
+use super::yesterday::YesterdayOpenInterest;
+use crate::expiry_scope_check::ymd_of;
+
+const NANOS_PER_SEC: i64 = 1_000_000_000;
+const SECS_PER_DAY: i64 = 86_400;
+/// A trade stamped further ahead of its arrival than this is not believed.
+const FUTURE_TRADE_SKEW_SECS: i64 = 5;
+/// Rows between two pauses while a picture is made.
+pub const ROWS_PER_SLICE: usize = 512;
+
+/// What is known about one contract right now. Everything is of the current
+/// IST day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Reading {
+    /// When the newest packet arrived, IST epoch nanoseconds.
+    pub updated_ist_ns: Option<i64>,
+    pub last_paise: Option<i64>,
+    pub last_trade_ist_secs: Option<i64>,
+    pub day_volume: Option<u32>,
+    pub bid_paise: Option<i64>,
+    pub ask_paise: Option<i64>,
+    pub bid_qty: u32,
+    pub ask_qty: u32,
+    /// When that bid and ask arrived, IST epoch nanoseconds.
+    pub book_ist_ns: Option<i64>,
+    pub open_interest: OpenInterest,
+    /// The share's or index's price when the newest packet was read.
+    pub spot_paise: Option<i64>,
+    /// [`ChainPacket::loss_seq`] of the newest packet, or another number when
+    /// a packet may have been lost right after it.
+    pub loss_seq: u32,
+}
+
+fn paise(rupees: f32) -> Option<i64> {
+    price_to_paise_guarded(f32_to_f64_clean(rupees))
+}
+
+impl Reading {
+    /// Whether `p` says something older than what is held. O(1).
+    fn is_late(&self, p: &ChainPacket) -> bool {
+        let Some(held_at) = self.last_trade_ist_secs else {
+            return false;
+        };
+        let at = i64::from(p.trade_ist_secs);
+        at < held_at
+            || (at == held_at
+                && p.kind != PacketKind::Ticker
+                && self.day_volume.is_some_and(|held| p.day_volume < held))
+    }
+
+    /// Takes a packet that is not late. O(1).
+    fn take(&mut self, p: &ChainPacket, spot_paise: Option<i64>) {
+        self.updated_ist_ns = self.updated_ist_ns.max(Some(p.received_ist_ns));
+        self.spot_paise = spot_paise;
+        self.loss_seq = p.loss_seq;
+        let at = i64::from(p.trade_ist_secs);
+        let arrived = p.received_ist_ns.div_euclid(NANOS_PER_SEC);
+        let traded_today = at.div_euclid(SECS_PER_DAY) == arrived.div_euclid(SECS_PER_DAY)
+            && at <= arrived.saturating_add(FUTURE_TRADE_SKEW_SECS);
+        if traded_today && let Some(last) = paise(p.last) {
+            self.last_paise = Some(last);
+            self.last_trade_ist_secs = Some(at);
+            if p.kind != PacketKind::Ticker {
+                self.day_volume = Some(p.day_volume);
+            }
+        }
+        if p.kind == PacketKind::Full {
+            self.bid_paise = paise(p.bid);
+            self.ask_paise = paise(p.ask);
+            self.bid_qty = p.bid_qty;
+            self.ask_qty = p.ask_qty;
+            self.book_ist_ns = Some(p.received_ist_ns);
+            self.open_interest = OpenInterest::from_wire(p.open_interest);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Held {
+    reading: Reading,
+    flow: FlowState,
+}
+
+/// A share's or index's price and when it last traded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Spot {
+    pub paise: i64,
+    pub trade_ist_secs: i64,
+}
+
+/// The moment a picture is made for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Moment {
+    pub now_ist_ns: i64,
+    /// Start of the minute just closed, IST epoch seconds.
+    pub minute_ist_secs: i64,
+    pub session: SessionKind,
+    pub packets_missed: u64,
+}
+
+/// See the module docs.
+#[derive(Debug)]
+pub struct ChainKeeper {
+    /// IST day number of everything held.
+    day: i64,
+    held: HashMap<ContractKey, Held, ahash::RandomState>,
+    since_ist_ns: Option<i64>,
+    layout: Option<Layout>,
+    history: DayHistory,
+    yearly_rate: f64,
+    old_after_secs: u32,
+    /// The newest loss count seen, and the latest moment that loss can have
+    /// happened (IST epoch nanoseconds).
+    loss_seq: u32,
+    lost_by_ist_ns: i64,
+}
+
+impl ChainKeeper {
+    #[must_use]
+    pub fn new(yearly_rate: f64, old_after_secs: u32) -> Self {
+        Self {
+            day: i64::MIN,
+            held: HashMap::default(),
+            since_ist_ns: None,
+            layout: None,
+            history: DayHistory::default(),
+            yearly_rate,
+            old_after_secs,
+            loss_seq: 0,
+            lost_by_ist_ns: i64::MIN,
+        }
+    }
+
+    /// Called before each packet with its loss count. The count moves when a
+    /// frame is shed, while older ones still wait in the socket ring, so the
+    /// gap can be anywhere up to `by_ist_ns`. O(1).
+    pub fn note_loss(&mut self, loss_seq: u32, by_ist_ns: i64) {
+        if loss_seq != self.loss_seq {
+            self.loss_seq = loss_seq;
+            self.lost_by_ist_ns = by_ist_ns;
+        }
+    }
+
+    /// Forgets everything when `day` is a new IST day. O(1) otherwise.
+    pub fn roll_to(&mut self, day: i64) {
+        if day != self.day {
+            self.day = day;
+            self.held.clear();
+            self.since_ist_ns = None;
+            self.layout = None;
+            self.history = DayHistory::default();
+        }
+    }
+
+    /// The shape the next picture takes.
+    pub fn set_layout(&mut self, layout: Layout) {
+        self.layout = Some(layout);
+    }
+
+    /// What is held for one contract.
+    #[must_use]
+    pub fn reading(&self, key: ContractKey) -> Option<Reading> {
+        self.held.get(&key).map(|h| h.reading)
+    }
+
+    /// One packet, with the spot of now. A packet of another day is not taken.
+    /// Past the subscription ceiling a new contract is not taken either (no
+    /// more can be on our sockets). O(1).
+    pub fn on_packet(&mut self, p: &ChainPacket, spot_paise: Option<i64>) {
+        if p.received_ist_ns.div_euclid(SECS_PER_DAY * NANOS_PER_SEC) != self.day {
+            return;
+        }
+        let key = (p.security_id, p.segment);
+        if self.held.len() >= MAX_DAILY_UNIVERSE_SIZE && !self.held.contains_key(&key) {
+            return;
+        }
+        self.since_ist_ns.get_or_insert(p.received_ist_ns);
+        let held = self.held.entry(key).or_default();
+        if held.reading.is_late(p) {
+            return;
+        }
+        held.flow.note(&held.reading, p);
+        held.reading.take(p, spot_paise);
+        if p.received_ist_ns <= self.lost_by_ist_ns {
+            // A lost packet can lie between this one and the next.
+            held.reading.loss_seq = p.loss_seq.wrapping_sub(1);
+        }
+    }
+
+    /// The picture at `at`, or `None` while there is no contract to show.
+    /// `pause` runs after every [`ROWS_PER_SLICE`] rows. O(contracts), plus
+    /// whatever [`greeks_of`] costs a row.
+    pub fn picture(
+        &mut self,
+        at: &Moment,
+        spot_of: impl Fn(ContractKey) -> Option<Spot>,
+        yesterday: Option<&YesterdayOpenInterest>,
+        mut pause: impl FnMut(),
+    ) -> Option<ChainSnapshot> {
+        let layout = self.layout.as_ref().filter(|l| !l.groups.is_empty())?;
+        let mut out = ChainSnapshot {
+            minute_ist_secs: at.minute_ist_secs,
+            built_ist_ns: at.now_ist_ns,
+            since_ist_ns: self.since_ist_ns,
+            packets_missed: at.packets_missed,
+            unplaced: layout.unplaced,
+            old_after_secs: self.old_after_secs,
+            groups: Vec::with_capacity(layout.groups.len()),
+            rows: Vec::with_capacity(layout.rows.len()),
+        };
+        let minute = at.minute_ist_secs;
+        for g in &layout.groups {
+            let spot = g.underlying_key.and_then(&spot_of);
+            let money = at_the_money(g, spot);
+            let ends = ends_ist_secs(g, ymd_of(layout.day), at.session);
+            let input = GreeksInput {
+                now_ist_ns: at.now_ist_ns,
+                ends_ist_secs: ends.and_then(|end| {
+                    if end.saturating_mul(NANOS_PER_SEC) > at.now_ist_ns {
+                        Ok(end)
+                    } else {
+                        Err(Unknown::Expired)
+                    }
+                }),
+                yearly_rate: self.yearly_rate,
+                spot_traded_ist_secs: spot.map(|s| s.trade_ist_secs),
+            };
+            let from = out.rows.len();
+            for r in layout.rows.get(g.rows.clone()).unwrap_or(&[]) {
+                let held = self.held.get_mut(&r.key);
+                out.rows
+                    .push(row_of(g, r, held, money.ok(), yesterday, &input, minute));
+                if out.rows.len().is_multiple_of(ROWS_PER_SLICE) {
+                    pause();
+                }
+            }
+            let rows = from..out.rows.len();
+            let mut group = ChainGroup {
+                underlying: g.underlying.clone(),
+                underlying_key: g.underlying_key,
+                option_segment: g.option_segment,
+                kind: g.kind,
+                expiry_ymd: g.expiry_ymd,
+                ends_ist_secs: ends,
+                spot_paise: spot.map(|s| s.paise),
+                spot_trade_ist_secs: spot.map(|s| s.trade_ist_secs),
+                at_the_money_paise: money.map(|m| m.strike_paise),
+                strikes_listed: g.strikes,
+                contracts_listed: u32::try_from(rows.len()).unwrap_or(u32::MAX),
+                contracts_watched: g.watched,
+                pcr: Pcr::default(),
+                history: std::sync::Arc::from([]),
+                rows,
+            };
+            group.pcr = pcr_of(out.rows_of(&group));
+            group.history = self.history.note_minute(at.minute_ist_secs, &group);
+            out.groups.push(group);
+        }
+        Some(out)
+    }
+}
+
+/// Where the money is on a group's list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Money {
+    rung: i64,
+    strike_paise: i64,
+    /// The at-the-money strike and the gap of the fixed grid, where the
+    /// underlying has one.
+    grid: Option<(i64, i64)>,
+}
+
+/// The listed strike nearest the spot, a tie taking the higher one (brutex
+/// `costs::strike::at_the_money`). O(log strikes) plus one walk to it.
+fn at_the_money(g: &LayoutGroup, spot: Option<Spot>) -> Known<Money> {
+    let spot = spot.ok_or(Unknown::NoSpot)?.paise;
+    let ladder = g.ladder.as_ref().ok_or(Unknown::SpotOffTheList)?;
+    let at = ladder.at_the_money_index(spot).map_err(|e| match e {
+        RuleRefusal::NoSpot => Unknown::NoSpot,
+        _ => Unknown::SpotOffTheList,
+    })?;
+    Ok(Money {
+        rung: i64::try_from(at).map_err(|_| Unknown::SpotOffTheList)?,
+        strike_paise: ladder.strikes().nth(at).ok_or(Unknown::SpotOffTheList)?,
+        grid: ladder
+            .grid_step_paise()
+            .and_then(|step| Some((atm_strike_paise(spot, step)?, step))),
+    })
+}
+
+/// When the group's contracts stop trading for good, IST epoch seconds. A
+/// special session matters only when it is the expiry day itself. O(1).
+fn ends_ist_secs(g: &LayoutGroup, today_ymd: u32, session: SessionKind) -> Known<i64> {
+    ends_of(g.kind, g.option_segment, g.expiry_ymd, today_ymd, session)
+}
+
+fn ends_of(
+    kind: DerivativeKind,
+    option_segment: u8,
+    expiry_ymd: u32,
+    today_ymd: u32,
+    session: SessionKind,
+) -> Known<i64> {
+    if today_ymd > expiry_ymd {
+        return Err(Unknown::Expired);
+    }
+    // No source for another exchange's closing time is recorded.
+    if option_segment != EXCHANGE_SEGMENT_NSE_FNO {
+        return Err(Unknown::NoClosingTime);
+    }
+    let session = if today_ymd == expiry_ymd {
+        session
+    } else {
+        SessionKind::Regular
+    };
+    let why = |_: CloseRefusal| Unknown::NoClosingTime;
+    let close = contract_close(kind, expiry_ymd, expiry_ymd, session).map_err(why)?;
+    let midnight = ist_midnight_secs(expiry_ymd).map_err(why)?;
+    Ok(midnight.saturating_add(i64::from(close)))
+}
+
+/// Listed strikes between a contract's strike and the money. O(1).
+struct Place {
+    class: Moneyness,
+    from_money: Option<i32>,
+    above_money: Option<i32>,
+    differs_from_grid: bool,
+}
+
+/// brutex's count and sign (`costs::moneyness`): strikes above the money are
+/// out of it for a call and in it for a put; out of the money is positive.
+fn place(r: &LayoutRow, money: Option<Money>) -> Place {
+    let nowhere = Place {
+        class: Moneyness::Unknown,
+        from_money: None,
+        above_money: None,
+        differs_from_grid: false,
+    };
+    let (Some(rung), Some(money)) = (r.rung, money) else {
+        return nowhere;
+    };
+    let above = i64::from(rung) - money.rung;
+    let Ok(above_money) = i32::try_from(above) else {
+        return nowhere;
+    };
+    let from_money = match r.leg {
+        OptionLeg::Ce => above_money,
+        OptionLeg::Pe => above_money.saturating_neg(),
+    };
+    Place {
+        class: match from_money {
+            0 => Moneyness::Atm,
+            n if n < 0 => Moneyness::Itm,
+            _ => Moneyness::Otm,
+        },
+        from_money: Some(from_money),
+        above_money: Some(above_money),
+        differs_from_grid: money.grid.is_some_and(|(atm, step)| {
+            r.strike_paise.saturating_sub(atm) != above.saturating_mul(step)
+        }),
+    }
+}
+
+/// Open interest now less the previous session's last. O(1).
+fn change_of(
+    r: &LayoutRow,
+    now: OpenInterest,
+    yesterday: Option<&YesterdayOpenInterest>,
+) -> Known<i64> {
+    let now = now.held().ok_or(Unknown::NoOpenInterest)?;
+    let before = yesterday
+        .and_then(|y| y.shares.get(&r.key))
+        .ok_or(Unknown::NoYesterday)?;
+    Ok(i64::from(now) - i64::from(*before))
+}
+
+fn row_of(
+    g: &LayoutGroup,
+    r: &LayoutRow,
+    held: Option<&mut Held>,
+    money: Option<Money>,
+    yesterday: Option<&YesterdayOpenInterest>,
+    input: &GreeksInput,
+    minute_ist_secs: i64,
+) -> ChainRow {
+    let nothing = if r.watched {
+        Unknown::NoPacketYet
+    } else {
+        Unknown::NotWatched
+    };
+    let heard = held.is_some();
+    let lot = r.lot.filter(|_| !r.lot_in_doubt);
+    let (reading, flow) = held.map_or((Reading::default(), Err(nothing)), |h| {
+        let flow = h.flow.close_minute(minute_ist_secs);
+        (h.reading, flow.map(|m| m.in_whole_lots(lot)))
+    });
+    let place = place(r, money);
+    let mut row = ChainRow {
+        security_id: r.key.0,
+        segment: r.key.1,
+        contract: r.contract.clone(),
+        leg: r.leg,
+        strike_paise: r.strike_paise,
+        expiry_ymd: g.expiry_ymd,
+        lot: r.lot,
+        lot_in_doubt: r.lot_in_doubt,
+        watched: r.watched,
+        last_paise: reading.last_paise,
+        last_trade_ist_secs: reading.last_trade_ist_secs,
+        bid_paise: reading.bid_paise,
+        ask_paise: reading.ask_paise,
+        open_interest: reading.open_interest,
+        open_interest_change: if heard {
+            change_of(r, reading.open_interest, yesterday)
+        } else {
+            Err(nothing)
+        },
+        day_volume: reading.day_volume,
+        updated_ist_ns: reading.updated_ist_ns,
+        spot_then_paise: reading.spot_paise,
+        class: place.class,
+        steps_from_money: place.from_money,
+        steps_above_money: place.above_money,
+        differs_from_grid: place.differs_from_grid,
+        greeks: Err(nothing),
+        flow,
+    };
+    if heard {
+        row.greeks = greeks_of(&row, input);
+    }
+    row
+}
+
+#[cfg(test)]
+#[path = "keeper_tests.rs"]
+mod tests;
