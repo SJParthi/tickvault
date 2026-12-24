@@ -1,6 +1,40 @@
 //! Late contracts use every free main-feed slot (2026-12-24).
 
+use super::super::topup_slots::{
+    LateAttempt, LatePlacement, TopUpSlot, place_late_contracts_in_order,
+};
 use super::*;
+
+/// One late attempt as the attach runs it, with no unopened connection.
+fn offer_late(
+    selection: &[SubscribeInstrument],
+    sent: &mut std::collections::HashSet<(u64, u8)>,
+    pending: &mut Vec<PendingTopUp>,
+    spot_topup: &mut Option<TopUpSlot>,
+    live: &mut Vec<TopUpSlot>,
+) -> LatePlacement {
+    let at = LateAttempt {
+        attempts: 1,
+        budget: 10_000,
+        unopened_room: 0,
+    };
+    place_late_contracts_in_order(
+        selection,
+        sent,
+        pending,
+        live,
+        spot_topup.as_mut(),
+        &at,
+        None,
+        |_, _, _| panic!("no connection is left to open"),
+    )
+}
+
+fn contracts(n: u64) -> Vec<SubscribeInstrument> {
+    (1..=n)
+        .map(|id| inst(id, ExchangeSegment::NseFno))
+        .collect()
+}
 
 /// Regression, live 2026-12-24: the first dial fitted the four contract
 /// sockets, so the spot socket was never offered, and 3,181 late contracts
@@ -12,39 +46,97 @@ async fn test_regression_late_contracts_use_the_spot_sockets_free_slots_last() {
     let (live_a, mut rx_a) = topup_slot(141);
     let mut spot_topup = Some(spot);
     let mut live = vec![live_a];
-    let selection: Vec<SubscribeInstrument> = (1..=3_322)
-        .map(|id| inst(id, ExchangeSegment::NseFno))
-        .collect();
     let mut sent = std::collections::HashSet::new();
-
-    let (mut slots, spot_offered) = late_contract_slots(spot_topup.as_ref(), false, &live);
-    assert!(spot_offered);
-    let placed = top_up_late_contracts(&selection, &mut sent, &mut slots, 1, 10_000);
-    write_back_late_contract_rooms(slots, spot_offered, &mut spot_topup, &mut live);
-
-    assert_eq!(placed, 3_322, "nothing is refused while a slot is free");
-    assert_eq!(
-        extended(rx_a.recv().await.expect("contract socket")).len(),
-        141
+    let mut pending = Vec::new();
+    let late = offer_late(
+        &contracts(3_322),
+        &mut sent,
+        &mut pending,
+        &mut spot_topup,
+        &mut live,
     );
-    assert_eq!(
-        extended(spot_rx.recv().await.expect("spot socket")).len(),
-        3_181
-    );
-    assert_eq!(live.iter().map(|(_, r)| *r).collect::<Vec<_>>(), vec![0]);
+    assert_eq!((late.placed.len(), late.owed), (3_322, 0));
+    assert_eq!(pending.len(), 2, "both sockets still have to answer");
+    let (on_a, _) = extended_with_ack(rx_a.recv().await.expect("contract socket"));
+    let (on_spot, _) = extended_with_ack(spot_rx.recv().await.expect("spot socket"));
+    assert_eq!((on_a.len(), on_spot.len()), (141, 3_181));
+    assert_eq!(live[0].1, 0);
     assert_eq!(
         backup_socket_room(spot_topup.as_ref(), false, &live),
         Some(555),
         "the backup copies get only what the contracts did not need"
     );
-    // Once the overflow used the spot socket its room is already in
-    // `live_topups`, and it is not offered twice.
-    let (slots, spot_offered) = late_contract_slots(spot_topup.as_ref(), true, &live);
-    assert!(!spot_offered);
-    assert_eq!(slots.len(), live.len());
 }
 
-/// The attach itself must go through [`late_contract_slots`] and hand the
+/// A connection nobody opened is used before the spot socket, so the spot
+/// socket keeps its room for the backup copies.
+#[tokio::test]
+async fn an_unopened_connection_is_used_before_the_spot_socket() {
+    let run = |unopened_room: usize, opens: usize| {
+        let (spot, _spot_rx) = topup_slot(3_736);
+        let (live_a, _rx_a) = topup_slot(1_000);
+        let mut spot = spot;
+        let mut live = vec![live_a];
+        let mut sent = std::collections::HashSet::new();
+        let at = LateAttempt {
+            attempts: 1,
+            budget: 10_000,
+            unopened_room,
+        };
+        let late = place_late_contracts_in_order(
+            &contracts(6_500),
+            &mut sent,
+            &mut Vec::new(),
+            &mut live,
+            Some(&mut spot),
+            &at,
+            None,
+            |rest, sent, _| {
+                assert_eq!(rest.len(), 5_500, "the live contract socket goes first");
+                sent.extend(rest[..opens].iter().map(contract_identity));
+                opens
+            },
+        );
+        (late.placed.len(), late.owed, spot.1)
+    };
+    assert_eq!(
+        run(5_000, 5_000),
+        (6_500, 0, 3_236),
+        "500 on the spot socket"
+    );
+    assert_eq!(run(10_000, 5_500), (6_500, 0, 3_736), "spot room untouched");
+    // The connection would not open: the spot socket takes what it can, and
+    // the rest is owed and offered again.
+    assert_eq!(run(5_000, 0), (4_736, 1_764, 0));
+}
+
+/// More contracts than newly priced stocks explain is price drift: nothing is
+/// sent and nothing is owed.
+#[test]
+fn a_drifted_selection_is_refused_and_not_owed() {
+    let (live_a, _rx) = topup_slot(5_000);
+    let mut live = vec![live_a];
+    let mut sent = std::collections::HashSet::new();
+    let at = LateAttempt {
+        attempts: 1,
+        budget: 102,
+        unopened_room: 5_000,
+    };
+    let late = place_late_contracts_in_order(
+        &contracts(103),
+        &mut sent,
+        &mut Vec::new(),
+        &mut live,
+        None,
+        &at,
+        None,
+        |_, _, _| panic!("a refused selection opens nothing"),
+    );
+    assert_eq!((late.placed.len(), late.owed, sent.len()), (0, 0, 0));
+    assert_eq!(live[0].1, 5_000);
+}
+
+/// The attach itself must go through [`place_late_contracts`] and hand the
 /// dialed prices back to the selection. The test module is cut out first,
 /// so the needles cannot match themselves.
 #[test]
@@ -59,31 +151,14 @@ fn the_late_top_up_offers_the_spot_socket_and_freezes_dialed_prices() {
         .nth(1)
         .expect("the attach");
     for needle in [
-        "late_contract_slots(spot_topup.as_ref(), spot_topup_used, &live_topups)",
-        "write_back_late_contract_rooms(",
+        "let late = place_late_contracts(",
         "&dialed_spots,",
-        "open_sockets_for_late_contracts(",
-        "late_settle.keep_waiting(unsettled, Instant::now())",
-        "if !chasing && !settling {",
+        "late_settle.keep_waiting(unsettled, late_progress, Instant::now())",
+        "if !(chasing || settling) || is_last_attempt(ist_second_of_day_now()) {",
         "dialed_spots.entry(underlying.clone()).or_insert(*paise)",
     ] {
         assert!(attach.contains(needle), "the attach lost: {needle}");
     }
-}
-
-/// One late top-up attempt exactly as the attach runs it.
-fn offer_late(
-    selection: &[SubscribeInstrument],
-    sent: &mut std::collections::HashSet<(u64, u8)>,
-    pending: &mut Vec<PendingTopUp>,
-    spot_topup: &mut Option<(tokio::sync::mpsc::Sender<LiveSubscriptionCommand>, usize)>,
-    live: &mut [(tokio::sync::mpsc::Sender<LiveSubscriptionCommand>, usize)],
-) -> usize {
-    let (mut slots, spot_offered) = late_contract_slots(spot_topup.as_ref(), false, live);
-    let placed =
-        top_up_late_contracts_acked(selection, sent, &mut slots, pending, 1, 10_000, 0, None);
-    write_back_late_contract_rooms(slots, spot_offered, spot_topup, live);
-    placed
 }
 
 /// A truncated top-up gives its unused slots back to the socket it went to,
@@ -94,9 +169,7 @@ async fn test_regression_a_truncated_late_top_up_returns_its_room() {
     let (live_a, _rx_a) = topup_slot(0);
     let mut spot_topup = Some(spot);
     let mut live = vec![live_a];
-    let selection: Vec<SubscribeInstrument> = (1..=3_181)
-        .map(|id| inst(id, ExchangeSegment::NseFno))
-        .collect();
+    let selection = contracts(3_181);
     let mut sent = std::collections::HashSet::new();
     let mut pending = Vec::new();
     assert_eq!(
@@ -106,7 +179,9 @@ async fn test_regression_a_truncated_late_top_up_returns_its_room() {
             &mut pending,
             &mut spot_topup,
             &mut live
-        ),
+        )
+        .placed
+        .len(),
         3_181
     );
     assert_eq!(spot_topup.as_ref().map(|(_, r)| *r), Some(555));
@@ -135,7 +210,9 @@ async fn test_regression_a_truncated_late_top_up_returns_its_room() {
             &mut pending,
             &mut spot_topup,
             &mut live
-        ),
+        )
+        .placed
+        .len(),
         2_181,
         "every contract the socket did not take is offered again"
     );
@@ -170,12 +247,17 @@ fn the_settle_wait_is_bounded_and_starts_over() {
     let t0 = Instant::now();
     let at = |secs| t0 + std::time::Duration::from_secs(secs);
     let mut wait = SettleWait::default();
-    assert!(!wait.keep_waiting(false, t0));
-    assert!(wait.keep_waiting(true, t0));
-    assert!(wait.keep_waiting(true, at(179)));
-    assert!(!wait.keep_waiting(true, at(180)));
-    assert!(!wait.keep_waiting(false, at(181)));
-    assert!(wait.keep_waiting(true, at(200)), "a new wait starts fresh");
+    assert!(!wait.keep_waiting(false, true, t0));
+    assert!(wait.keep_waiting(true, true, t0));
+    assert!(wait.keep_waiting(true, false, at(10)));
+    assert!(wait.keep_waiting(true, false, at(189)));
+    assert!(!wait.keep_waiting(true, false, at(190)));
+    // Four stocks price on four polls in a row: each new top-up gets the
+    // whole wait, however long ago the first one went out.
+    for poll in 4..8 {
+        assert!(wait.keep_waiting(true, true, at(poll * 60)));
+    }
+    assert!(!wait.keep_waiting(false, false, at(481)));
 }
 
 /// A normal morning keeps the 09:30 cutoff; a midday restart still gets
@@ -187,4 +269,16 @@ fn late_prices_are_chased_after_a_midday_restart_too() {
         CONTRACT_TOPUP_CUTOFF_IST_SECS
     );
     assert_eq!(late_chase_until(12 * 3_600), 12 * 3_600 + 900);
+}
+
+/// An app started after the close finishes on its first attempt instead of
+/// sleeping into the hard stop and logging a false error.
+#[test]
+fn the_attempt_before_the_hard_stop_is_the_last() {
+    let stop = DEPTH_ATTACH_HARD_STOP_IST_SECS;
+    let poll = u32::try_from(preopen_retry_secs(stop)).expect("fits");
+    assert!(is_last_attempt(stop + 1_800));
+    assert!(is_last_attempt(stop - poll));
+    assert!(!is_last_attempt(stop - poll - 1));
+    assert!(!is_last_attempt(CONTRACT_TOPUP_CUTOFF_IST_SECS));
 }

@@ -1,6 +1,7 @@
 //! Which live sockets a widen or a late contract top-up may extend, and how
 //! each socket gets its unused room back. O(sockets) per attempt, cold.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,8 +13,9 @@ use tokio::sync::mpsc::Sender;
 use tracing::{error, info, warn};
 
 use super::{
-    CONTRACT_TOPUP_CUTOFF_IST_SECS, DIAL_HALF_MAIN_FEED, DialContext, WidenCtx,
-    build_feed_stack_plan, contract_identity, dial_planned_connections, report_dial_shortfall,
+    CONTRACT_TOPUP_CUTOFF_IST_SECS, DEPTH_ATTACH_HARD_STOP_IST_SECS, DIAL_HALF_MAIN_FEED,
+    DialContext, WidenCtx, build_feed_stack_plan, contract_identity, dial_planned_connections,
+    preopen_retry_secs, report_dial_shortfall, top_up_late_contracts_acked, widen_delta,
     widen_pool_room,
 };
 
@@ -89,7 +91,7 @@ impl PendingTopUp {
 /// was the wrong one), and neither does a socket whose task has ended.
 pub(super) fn reconcile_pending_topups(
     pending: &mut Vec<PendingTopUp>,
-    sent: &mut std::collections::HashSet<(u64, u8)>,
+    sent: &mut HashSet<(u64, u8)>,
     rooms: &mut Vec<TopUpSlot>,
     attempts: u32,
 ) -> usize {
@@ -202,6 +204,14 @@ pub(super) fn late_chase_until(attach_started_ist: u32) -> u32 {
         .max(attach_started_ist.saturating_add(LATE_CHASE_AFTER_START_SECS))
 }
 
+/// Whether this attempt must finish because the next one would land on the hard
+/// stop, whose arm reports an unfinished attach and skips the normal finish
+/// (an app restarted after the close would log a false error every evening).
+pub(super) fn is_last_attempt(now_ist: u32) -> bool {
+    u64::from(now_ist).saturating_add(preopen_retry_secs(now_ist))
+        >= u64::from(DEPTH_ATTACH_HARD_STOP_IST_SECS)
+}
+
 /// Bounds the wait for late contracts to settle, so a socket that never
 /// answers cannot keep the attach alive.
 #[derive(Default)]
@@ -210,11 +220,14 @@ pub(super) struct SettleWait {
 }
 
 impl SettleWait {
-    /// Whether to run another attempt. Starts at the first unsettled attempt
-    /// and starts over once everything settled.
-    pub(super) fn keep_waiting(&mut self, unsettled: bool, now: Instant) -> bool {
-        if !unsettled {
+    /// Whether to run another attempt. The clock starts at the first unsettled
+    /// attempt and starts over on `progress` (a socket answered, or a new
+    /// top-up went out), so the newest top-up always gets the whole wait.
+    pub(super) fn keep_waiting(&mut self, unsettled: bool, progress: bool, now: Instant) -> bool {
+        if !unsettled || progress {
             self.since = None;
+        }
+        if !unsettled {
             return false;
         }
         let since = *self.since.get_or_insert(now);
@@ -230,11 +243,12 @@ impl SettleWait {
 /// and until 2026-12-24 nothing in the late path could open one: the rest was
 /// refused as "at its cap". Same rules as the spot-list widen: never after an
 /// 805, never past five connections, and the slots are charged when planned.
-pub(super) fn open_sockets_for_late_contracts(
+fn open_sockets_for_late_contracts(
     rest: &[SubscribeInstrument],
-    ctx: WidenCtx<'_>,
-    sent: &mut std::collections::HashSet<(u64, u8)>,
-    pool_dialed: &mut std::collections::HashSet<(u64, u8)>,
+    ctx: &mut WidenCtx<'_>,
+    sent: &mut HashSet<(u64, u8)>,
+    pool_dialed: &mut HashSet<(u64, u8)>,
+    live: &mut Vec<TopUpSlot>,
     attempts: u32,
 ) -> usize {
     let room = widen_pool_room(*ctx.main_feed_connections_used);
@@ -251,7 +265,7 @@ pub(super) fn open_sockets_for_late_contracts(
         );
         return 0;
     };
-    let plan = match build_feed_stack_plan(ctx.pool, Instant::now(), to_pool, &[], &[]) {
+    let plan = match build_feed_stack_plan(&mut *ctx.pool, Instant::now(), to_pool, &[], &[]) {
         Ok(plan) => plan,
         Err(err) => {
             error!(
@@ -268,7 +282,7 @@ pub(super) fn open_sockets_for_late_contracts(
     let dialed = dial_planned_connections(
         plan,
         DialContext {
-            pool: ctx.pool,
+            pool: &mut *ctx.pool,
             client_id: ctx.client_id,
             spill: ctx.spill,
             frame_tx: &frame_tx,
@@ -276,7 +290,7 @@ pub(super) fn open_sockets_for_late_contracts(
             depth_budget: ctx.depth_budget,
             depth200_budget: ctx.depth200_budget,
             ws_audit_tx: Some(ctx.ws_audit_tx),
-            out_topups: Some(ctx.live_topups),
+            out_topups: Some(live),
             out_depth_commands: None,
             instance_lock_held: ctx.instance_lock_held,
             subscribe_reconcile: ctx.subscribe_reconcile,
@@ -289,13 +303,6 @@ pub(super) fn open_sockets_for_late_contracts(
         sent.insert(contract_identity(instrument));
         pool_dialed.insert(contract_identity(instrument));
     }
-    if let Err(err) = ctx.seed_tx.try_send(to_pool.to_vec()) {
-        warn!(
-            %err,
-            count = to_pool.len(),
-            "late contracts dialed but could not be seeded into the silence detector"
-        );
-    }
     info!(
         attempts,
         contracts = to_pool.len(),
@@ -304,6 +311,143 @@ pub(super) fn open_sockets_for_late_contracts(
         "late contracts opened connections the first dial had left unused"
     );
     to_pool.len()
+}
+
+/// One late-contract attempt's figures.
+pub(super) struct LateAttempt {
+    pub(super) attempts: u32,
+    /// The most contracts the attempt may add; more is price drift.
+    pub(super) budget: usize,
+    /// Slots on main-feed connections not opened yet.
+    pub(super) unopened_room: usize,
+}
+
+/// What one attempt put on the wire, and how many it still owes.
+#[derive(Default)]
+pub(super) struct LatePlacement {
+    pub(super) placed: Vec<SubscribeInstrument>,
+    pub(super) owed: usize,
+}
+
+/// Places late contracts: live contract sockets, then connections nobody has
+/// opened, then the spot socket.
+///
+/// The spot socket comes LAST because the backup copies can go nowhere else
+/// (scope lock 2026-10-02: they take only slots contracts do not need). `spot`
+/// is `None` once the first overflow used that socket: its remainder is then
+/// already in `live`, and offering it twice would double-count the room.
+///
+/// `open` dials unopened connections for what it is given and marks it `sent`.
+/// O(selection), at most three passes, cold.
+pub(super) fn place_late_contracts_in_order(
+    selection: &[SubscribeInstrument],
+    sent: &mut HashSet<(u64, u8)>,
+    pending: &mut Vec<PendingTopUp>,
+    live: &mut Vec<TopUpSlot>,
+    spot: Option<&mut TopUpSlot>,
+    at: &LateAttempt,
+    reconcile: Option<&Arc<crate::subscribe_reconcile::SubscribeReconcile>>,
+    open: impl FnOnce(&[SubscribeInstrument], &mut HashSet<(u64, u8)>, &mut Vec<TopUpSlot>) -> usize,
+) -> LatePlacement {
+    let wanted = widen_delta(selection, sent);
+    if wanted.is_empty() {
+        return LatePlacement::default();
+    }
+    let still_ahead = at
+        .unopened_room
+        .saturating_add(spot.as_ref().map_or(0, |(_, room)| *room));
+    top_up_late_contracts_acked(
+        &wanted,
+        sent,
+        live,
+        pending,
+        at.attempts,
+        at.budget,
+        still_ahead,
+        reconcile,
+    );
+    if wanted.len() > at.budget {
+        // Refused whole, and reported, by the call above.
+        return LatePlacement::default();
+    }
+    let rest = widen_delta(&wanted, sent);
+    if !rest.is_empty() && at.unopened_room > 0 {
+        open(&rest, sent, live);
+    }
+    let rest = widen_delta(&wanted, sent);
+    if let Some(slot) = spot {
+        let slot = std::slice::from_mut(slot);
+        let budget = rest.len();
+        top_up_late_contracts_acked(
+            &rest,
+            sent,
+            slot,
+            pending,
+            at.attempts,
+            budget,
+            0,
+            reconcile,
+        );
+    }
+    let (placed, owed): (Vec<_>, Vec<_>) = wanted
+        .into_iter()
+        .partition(|i| sent.contains(&contract_identity(i)));
+    LatePlacement {
+        placed,
+        owed: owed.len(),
+    }
+}
+
+/// [`place_late_contracts_in_order`] on the attach's own sockets, then makes
+/// what was placed visible to the silence detector. Until 2026-12-24 a late
+/// contract that never ticked was reported by nothing.
+pub(super) fn place_late_contracts(
+    selection: &[SubscribeInstrument],
+    mut ctx: WidenCtx<'_>,
+    sent: &mut HashSet<(u64, u8)>,
+    pool_dialed: &mut HashSet<(u64, u8)>,
+    pending: &mut Vec<PendingTopUp>,
+    attempts: u32,
+    budget: usize,
+) -> LatePlacement {
+    let at = LateAttempt {
+        attempts,
+        budget,
+        unopened_room: widen_pool_room(*ctx.main_feed_connections_used),
+    };
+    let reconcile = ctx.subscribe_reconcile;
+    let mut live = std::mem::take(&mut *ctx.live_topups);
+    let mut spot = ctx.spot_topup.take();
+    let offered_spot = if ctx.spot_topup_used {
+        None
+    } else {
+        spot.as_mut()
+    };
+    let result = place_late_contracts_in_order(
+        selection,
+        sent,
+        pending,
+        &mut live,
+        offered_spot,
+        &at,
+        reconcile,
+        |rest, sent, live| {
+            open_sockets_for_late_contracts(rest, &mut ctx, sent, pool_dialed, live, attempts)
+        },
+    );
+    *ctx.live_topups = live;
+    *ctx.spot_topup = spot;
+    if !result.placed.is_empty()
+        && let Err(err) = ctx.seed_tx.try_send(result.placed.clone())
+    {
+        warn!(
+            %err,
+            count = result.placed.len(),
+            "late contracts subscribed but could not be seeded into the silence detector: \
+             one that never ticks is not reported"
+        );
+    }
+    result
 }
 
 /// The live connections a widen may extend, spot connection first.
@@ -345,35 +489,4 @@ pub(super) fn write_back_widen_rooms(
     for (room, (_, live_room)) in rooms.zip(live_topups.iter_mut()) {
         *live_room = room;
     }
-}
-
-/// The live connections a late contract top-up may extend: the contract
-/// sockets first, the spot socket LAST, so the spot socket's room stays free
-/// for the backup copies whenever the contract sockets can carry the rest
-/// (scope lock 2026-10-02: backups take only slots contracts do not need).
-/// Same one-owner rule as [`widen_slots`]: once the overflow used the spot
-/// socket, its remainder is already in `live_topups` and is not offered twice.
-pub(super) fn late_contract_slots(
-    spot_topup: Option<&TopUpSlot>,
-    spot_topup_used: bool,
-    live_topups: &[TopUpSlot],
-) -> (Vec<TopUpSlot>, bool) {
-    let (mut slots, spot_first) = widen_slots(spot_topup, spot_topup_used, live_topups);
-    if spot_first {
-        slots.rotate_left(1);
-    }
-    (slots, spot_first)
-}
-
-/// Undo [`late_contract_slots`]' order and return each room to its owner.
-pub(super) fn write_back_late_contract_rooms(
-    mut slots: Vec<TopUpSlot>,
-    spot_offered: bool,
-    spot_topup: &mut Option<TopUpSlot>,
-    live_topups: &mut [TopUpSlot],
-) {
-    if spot_offered {
-        slots.rotate_right(1);
-    }
-    write_back_widen_rooms(slots, spot_offered, spot_topup, live_topups);
 }

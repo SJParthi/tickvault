@@ -133,9 +133,8 @@ pub(crate) mod day_rebuild;
 use frame_tally::FrameTally;
 use std::time::Instant;
 use topup_slots::{
-    PendingTopUp, SettleWait, late_chase_until, late_contract_slots,
-    open_sockets_for_late_contracts, reconcile_pending_topups, return_rooms, widen_slots,
-    write_back_late_contract_rooms, write_back_widen_rooms,
+    PendingTopUp, SettleWait, is_last_attempt, late_chase_until, place_late_contracts,
+    reconcile_pending_topups, return_rooms, widen_slots, write_back_widen_rooms,
 };
 
 use secrecy::ExposeSecret;
@@ -13945,6 +13944,7 @@ async fn attach_depth_when_available(
         // anything on this attempt reads it, so a truncated or refused chunk
         // is offered again rather than filtered out for the session.
         let mut rooms = Vec::new();
+        let unanswered = pending_topups.len();
         let freed = reconcile_pending_topups(
             &mut pending_topups,
             &mut sent_contracts,
@@ -13953,6 +13953,7 @@ async fn attach_depth_when_available(
         );
         return_rooms(rooms, &mut spot_topup, spot_topup_used, &mut live_topups);
         late_owed = late_owed.saturating_add(freed);
+        let mut late_progress = pending_topups.len() < unanswered;
         if freed > 0 {
             info!(
                 attempts,
@@ -14597,62 +14598,35 @@ async fn attach_depth_when_available(
                 let budget = newly_priced
                     .saturating_mul(MAX_CONTRACTS_PER_LATE_UNDERLYING)
                     .saturating_add(late_owed);
-                // The contract sockets first, then the free slots of the spot
-                // socket. Until 2026-12-24 the spot socket was offered only
-                // when the FIRST dial had already overflowed 20,000, so on a
-                // day the dial fitted, 3,181 late contracts were refused with
-                // 3,736 slots free. The capacity the selection was sized for
-                // (`contract_capacity`) always counted those slots.
-                let (mut slots, spot_offered) =
-                    late_contract_slots(spot_topup.as_ref(), spot_topup_used, &live_topups);
-                late_topped_up = late_topped_up.saturating_add(top_up_late_contracts_acked(
+                let late = place_late_contracts(
                     &contracts.instruments,
+                    WidenCtx {
+                        pool: &mut pool,
+                        frame_weak: &frame_weak,
+                        client_id: &client_id,
+                        spill: &spill,
+                        main_feed_budget: &main_feed_budget,
+                        depth_budget: &depth_budget,
+                        depth200_budget: &depth200_budget,
+                        ws_audit_tx: &ws_audit_tx,
+                        seed_tx: &seed_tx,
+                        spot_topup: &mut spot_topup,
+                        spot_topup_used,
+                        live_topups: &mut live_topups,
+                        main_feed_connections_used: &mut main_feed_connections_used,
+                        contract_capacity: &mut contract_capacity,
+                        instance_lock_held: &instance_lock_held,
+                        subscribe_reconcile: Some(&subscribe_reconcile),
+                    },
                     &mut sent_contracts,
-                    &mut slots,
+                    &mut pool_dialed,
                     &mut pending_topups,
                     attempts,
                     budget,
-                    widen_pool_room(main_feed_connections_used),
-                    Some(&subscribe_reconcile),
-                ));
-                write_back_late_contract_rooms(
-                    slots,
-                    spot_offered,
-                    &mut spot_topup,
-                    &mut live_topups,
                 );
-                let rest = widen_delta(&contracts.instruments, &sent_contracts);
-                // A rest over the budget was refused above as price drift.
-                late_owed = if rest.len() > budget {
-                    0
-                } else {
-                    let opened = open_sockets_for_late_contracts(
-                        &rest,
-                        WidenCtx {
-                            pool: &mut pool,
-                            frame_weak: &frame_weak,
-                            client_id: &client_id,
-                            spill: &spill,
-                            main_feed_budget: &main_feed_budget,
-                            depth_budget: &depth_budget,
-                            depth200_budget: &depth200_budget,
-                            ws_audit_tx: &ws_audit_tx,
-                            seed_tx: &seed_tx,
-                            spot_topup: &mut spot_topup,
-                            spot_topup_used,
-                            live_topups: &mut live_topups,
-                            main_feed_connections_used: &mut main_feed_connections_used,
-                            contract_capacity: &mut contract_capacity,
-                            instance_lock_held: &instance_lock_held,
-                            subscribe_reconcile: Some(&subscribe_reconcile),
-                        },
-                        &mut sent_contracts,
-                        &mut pool_dialed,
-                        attempts,
-                    );
-                    late_topped_up = late_topped_up.saturating_add(opened);
-                    rest.len().saturating_sub(opened)
-                };
+                late_progress |= !late.placed.is_empty();
+                late_topped_up = late_topped_up.saturating_add(late.placed.len());
+                late_owed = late.owed;
             }
         }
         if contracts_done {
@@ -14733,10 +14707,10 @@ async fn attach_depth_when_available(
             // left a truncated tail off the wire for the day and let the backup
             // copies take its slots.
             let unsettled = !pending_topups.is_empty() || (late_owed > 0 && free_slots);
-            let settling = late_settle.keep_waiting(unsettled, Instant::now());
+            let settling = late_settle.keep_waiting(unsettled, late_progress, Instant::now());
             let chasing = contracts.underlyings_without_spot > 0
                 && ist_second_of_day_now() < late_chase_until(attach_started_ist);
-            if !chasing && !settling {
+            if !(chasing || settling) || is_last_attempt(ist_second_of_day_now()) {
                 info!(
                     attempts,
                     late_topped_up,
