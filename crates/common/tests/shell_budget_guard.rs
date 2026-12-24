@@ -1119,9 +1119,12 @@ const CONSOLE_SHELL_SOURCES: &[(&str, usize, usize)] = &[
 /// byte of slack), and that unit's copy lost its `if [ -f … ]`
 /// wrapper so a missing file fails the deploy instead of silently failing
 /// the combined enable (−71 bytes).
+/// 2026-12-24: `deploy-aws.yml` 94 / 11,907 → 85 / 11,574 (measured exactly):
+/// the rollback's eight shell elements became one call of the Rust restore
+/// tool, and the unconditional `bin/tickvault.backup` copy went.
 const SSM_WORKFLOW_SHELL_BUDGET: &[(&str, usize, usize)] = &[
     (".github/workflows/aws-control.yml", 22, 1486),
-    (".github/workflows/deploy-aws.yml", 94, 11907),
+    (".github/workflows/deploy-aws.yml", 85, 11574),
     (".github/workflows/downsize-instance.yml", 43, 3767),
     (".github/workflows/grow-ebs-volume.yml", 9, 353),
 ];
@@ -2331,7 +2334,8 @@ const WORKFLOW_RUN_LINE_BUDGET: &[(&str, usize)] = &[
     // 2026-10-20: 643 → 642, the two deploy `systemctl enable` lines became one;
     // then 642 → 640: the holiday-stop skip before the self-start added 4 lines,
     // paid by merging the two 4-line instance-state branches into one line each.
-    (".github/workflows/deploy-aws.yml", 640),
+    // 2026-12-24: 640 → 638 (measured), with the on-box restore.
+    (".github/workflows/deploy-aws.yml", 638),
     (".github/workflows/downsize-instance.yml", 425),
     (".github/workflows/emergency-fs-recover.yml", 126),
     // 2026-11-06 (PR CI, CI-1/CI-2): 83 → 60. The duplicate `cargo check`

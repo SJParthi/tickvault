@@ -3311,6 +3311,7 @@ impl LiveIngest {
         // frames from earlier sessions used to take a slot per contract per
         // day, never released, so the live contracts seeded after the replay
         // were refused (RISK-GAP-03 "ran out of slots"). One bool test, O(1).
+        // `finish_wal_replay` then forgets these ticks: they are not delivery.
         if let Some(obs) = TickObservation::from_parsed_tick(tick, recv_monotonic_millis) {
             let assessment = if self.replaying_wal {
                 self.detector.observe_tracked(obs)
@@ -4569,7 +4570,7 @@ impl LiveIngest {
     /// unread.
     ///
     /// # Complexity
-    /// O(slots × TF), once per lane start.
+    /// O(slots × TF + detector slots), once per lane start.
     pub fn finish_wal_replay(&mut self, ended_on_gap: bool) {
         // The replay's backup dedup is done with; live frames use `backup`.
         self.replay_backup = None;
@@ -4587,6 +4588,11 @@ impl LiveIngest {
         // an uncapped first sweep would let a future-stamped trade inside the
         // REPLAYED frames close buckets early once per boot.
         self.note_wall_clock(now_ist_secs.saturating_mul(1_000_000_000));
+        // Replayed ticks prove nothing about THIS process's sockets: without
+        // this, an ignored subscribe read as "quiet", never "never ticked".
+        self.detector.forget_replayed_ticks(
+            u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
+        );
         // Bars the replay still HELD (sealed, but amendable until the next
         // bar of their timeframe sealed) are final now; the complete ones go
         // down the same seal path as a catch-up seal.

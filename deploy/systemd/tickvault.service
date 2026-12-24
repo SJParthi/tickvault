@@ -98,8 +98,8 @@ WorkingDirectory=/opt/tickvault
 #   (c) a recreate needs QDB_PG_* creds from SSM, absent from this unit's env.
 # The self-heal was scripts/ensure-questdb.sh until 2026-10-01 (audit D6d); it
 # is now `tickvault ensure-questdb`, run from the root-owned copy
-# `bin/tickvault-host` (see tickvault-host-tuning.service: the deploy rollback
-# restores `bin/tickvault`, and a binary from before the port would ignore the
+# `bin/tickvault-host` (see tickvault-host-tuning.service: a failed deploy can
+# leave an older `bin/tickvault`, and one from before the port would ignore the
 # subcommand and boot the whole app here). It handles running/stopped/removed,
 # reads the PG creds from SSM itself, tries compose v2→v1→plugin-path, and
 # falls back to `docker run` so the box recovers even with no compose. Every

@@ -36,8 +36,8 @@ Group=ec2-user
 WorkingDirectory=/opt/tickvault
 # The gate was a shell script until 2026-10-01 (audit D6c); it is now a
 # subcommand of the app binary, run from its root-owned copy `bin/tickvault-host`
-# (see tickvault-host-tuning.service for why never `bin/tickvault`: the deploy
-# rollback restores that one, and a binary from before the port would ignore the
+# (see tickvault-host-tuning.service for why never `bin/tickvault`: a failed
+# deploy can leave an older one there, and one from before the port ignores the
 # subcommand and boot the whole trading app here). The leading `-` keeps the
 # fail-open default: a missing copy (a new instance before its first deploy)
 # lets the app start, exactly as the script did when the binary was absent.

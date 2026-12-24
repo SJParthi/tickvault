@@ -539,6 +539,192 @@ fn test_regression_backup_branch_precedes_all_normal_smoke_actions() {
     assert!(ensure.contains("LC_ALL=C expected=10"));
 }
 
+const RESTORE: &str = "/var/lib/tickvault-deploy-backups/restore";
+
+/// The EXIT trap of the on-box script, pointed at the fixture's restore tool.
+fn armed_trap(fixture: &Fixture, commands: &[String]) -> String {
+    let armed: Vec<&String> = commands.iter().filter(|c| c.contains("trap ")).collect();
+    assert_eq!(armed.len(), 2, "one trap set, one trap cleared: {armed:?}");
+    let (snapshot, trap) = armed[0].split_once("; trap ").expect("trap follows");
+    assert!(snapshot.ends_with("smoke_test --preserve-deploy)"));
+    let tool = fixture.0.join("bin/restore");
+    fixture.script(
+        "restore",
+        "echo \"restore $*\" >> \"$FIXTURE/calls\"; exit \"${RESTORE_CODE:-87}\"\n",
+    );
+    assert!(trap.contains(RESTORE));
+    format!("trap {}", trap.replace(RESTORE, tool.to_str().unwrap()))
+}
+
+#[test]
+fn test_regression_on_box_failure_after_the_snapshot_restores_and_reports_by_exit_code() {
+    let fixture = Fixture::new();
+    let commands = fixture.ssm_commands();
+    let trap = armed_trap(&fixture, &commands);
+    // Every way an element fails under `set -e`: a plain failure, the
+    // `(…; exit 1)` form (a subshell must not run the restore itself), and an
+    // unset variable. A restore that fails keeps its own failing code.
+    for (failing, code) in [
+        ("false", 87),
+        ("true || true; (echo x; exit 1)", 88),
+        ("echo $NEVER_SET_HERE", 87),
+        ("exit 1", 1),
+    ] {
+        fs::write(fixture.0.join("calls"), "").unwrap();
+        // The SSM agent runs the script with `sh`, bash in POSIX mode there.
+        let output = fixture
+            .command(&format!(
+                "set -o posix\n{}\n{trap}\n{failing}\necho DEPLOY OK\n",
+                commands[0]
+            ))
+            .env("RESTORE_CODE", code.to_string())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{failing}: {output:?}");
+        assert_eq!(fixture.text("calls"), "restore --restore-deploy\n");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("DEPLOY OK"));
+    }
+}
+
+#[test]
+fn test_regression_build_that_never_becomes_ready_is_restored_and_a_ready_one_is_not() {
+    for (state, code, restored) in [
+        ("active", 0, false),
+        ("failed", 87, true),
+        ("activating", 87, true),
+    ] {
+        let fixture = Fixture::new();
+        let commands = fixture.ssm_commands();
+        let trap = armed_trap(&fixture, &commands);
+        let first = commands
+            .iter()
+            .position(|c| c.starts_with("systemctl restart tickvault --no-block"))
+            .unwrap();
+        let ready = commands
+            .iter()
+            .position(|c| c.ends_with("echo TICKVAULT-UP"))
+            .unwrap();
+        fixture.script("journalctl", "echo journal\n");
+        fixture.script(
+            "systemctl",
+            r#"case "$1" in is-active) [ "$UNIT" = active ];; is-failed) [ "$UNIT" = failed ];; *) exit 0;; esac
+"#,
+        );
+        let output = fixture
+            .command(&format!(
+                "set -o posix\n{}\n{trap}\n{}\n",
+                commands[0],
+                commands[first..=ready].join("\n")
+            ))
+            .env("UNIT", state)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{state}: {output:?}");
+        assert_eq!(
+            fixture.text("calls").contains("restore --restore-deploy"),
+            restored,
+            "{state}"
+        );
+    }
+}
+
+#[test]
+fn test_regression_restore_is_armed_before_any_overwrite_and_its_result_is_read() {
+    let fixture = Fixture::new();
+    let commands = fixture.ssm_commands();
+    let position = |needle: &str| {
+        commands
+            .iter()
+            .position(|line| line.contains(needle))
+            .expect(needle)
+    };
+    // One stray `(` in an echo stops the whole script on the box, and the
+    // checks above run only parts of it: parse all of it as `sh` there does.
+    let parsed = Command::new("bash")
+        .args(["--posix", "-n", "-c", &commands.join("\n")])
+        .output()
+        .unwrap();
+    assert!(parsed.status.success(), "{parsed:?}");
+    let armed = position("; trap ");
+    for overwrite in [
+        "git -C repo reset --hard",
+        "cp -f repo/config/",
+        "mv tickvault smoke_test tv-movers",
+        "/etc/systemd/system/tickvault.service",
+        "systemctl restart tickvault --no-block",
+    ] {
+        assert!(armed < position(overwrite), "unprotected: {overwrite}");
+    }
+    assert!(position("if [ \"$READY_OK\" != yes ]") < position("trap - EXIT"));
+    let workflow: String = workflow()
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !workflow.contains("tickvault.backup"),
+        "an unconditional copy of the installed binary is not a good build"
+    );
+    // The post-deploy crash path runs the same tool, and both paths read its
+    // exit code, in lockstep with the Rust side.
+    assert!(workflow.contains(&format!("commands=[\"exec {RESTORE} --restore-deploy\"]")));
+    assert!(workflow.contains("--query '[Status,ResponseCode]'"));
+    assert!(workflow.contains("--query '[ResponseCode,StandardErrorContent]'"));
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let tool =
+        fs::read_to_string(root.join("../app/src/bin/smoke_test/deploy_restore.rs")).unwrap();
+    for (outcome, code, text) in [
+        ("Running", 87, "running"),
+        ("Starting", 88, "still starting"),
+    ] {
+        assert!(tool.contains(&format!("Self::{outcome} => {code},")));
+        let set = format!("{code}) echo \"ROLLBACK_RESULT={text}\" >> \"$GITHUB_ENV\"");
+        assert_eq!(workflow.matches(&set).count(), 2, "{set}");
+    }
+    // A good build that is back, or was never touched, is not stopped.
+    let stop = workflow
+        .split("- name: Auto-stop tickvault service on deploy failure")
+        .nth(1)
+        .unwrap();
+    assert!(
+        stop.lines()
+            .nth(1)
+            .unwrap()
+            .contains("env.ROLLBACK_RESULT == ''")
+    );
+    // On the box: only a restart loop is stopped. An active app, or one still
+    // starting that never crashed, would stay down until the next boot.
+    let parameters = stop.split("--parameters 'commands=").nth(1).unwrap();
+    let array = parameters.split("]'").next().unwrap();
+    let commands: Vec<String> = serde_json::from_str(&format!("{array}]")).unwrap();
+    for (active, restarts, stopped) in [
+        (true, "0", false),
+        (true, "3", false),
+        (false, "0", false),
+        (false, "3", true),
+        (false, "", true),
+    ] {
+        fs::write(fixture.0.join("calls"), "").unwrap();
+        fixture.script(
+            "systemctl",
+            r#"case "$1" in is-active) [ "$ACTIVE" = true ];; show) echo "$RESTARTS";; *) echo "$*" >> "$FIXTURE/calls";; esac
+"#,
+        );
+        let output = fixture
+            .command(&format!("set -o posix\n{}", commands.join("\n")))
+            .env("ACTIVE", active.to_string())
+            .env("RESTARTS", restarts)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            fixture.text("calls") == "stop tickvault\n",
+            stopped,
+            "active={active} restarts={restarts:?}"
+        );
+    }
+}
+
 fn terraform_budget_steps() -> Vec<String> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let source =

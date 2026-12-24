@@ -3,7 +3,9 @@
 # Builds the release binary on GitHub Actions, ships it to the EC2
 # instance via SSM Session Manager (no SSH key in the workflow),
 # runs the smoke test, then swaps the systemd unit and monitors the
-# first 60 seconds for crashes. Rolls back on failure.
+# first 60 seconds for crashes. Rolls back on failure: the box itself puts the
+# last build proven healthy back, with its config and systemd units
+# (crates/app/src/bin/smoke_test/deploy_restore.rs).
 #
 # Triggers (PR #772 added the push-to-main trigger):
 #   - Push to main with Rust/binary-relevant paths (auto-fire after merge)
@@ -23,7 +25,9 @@
 #      delivers main HEAD only, so a green tag deferral would silently
 #      never deploy).
 #   3. concurrency.group serializes deploys; never two at once.
-#   4. Existing rollback path triggers on failed smoke test.
+#   4. From the pre-deploy snapshot until the app is ready, any on-box failure
+#      runs the restore tool (EXIT trap). A crash in the check after that runs
+#      it once more. A build that dies later is not rolled back by itself.
 #
 # Secrets required (GitHub repo > Settings > Secrets and variables > Actions):
 #   AWS_ROLE_ARN                — OIDC role assumed by the workflow (optional if
@@ -510,7 +514,9 @@ jobs:
   deploy:
     name: Deploy to EC2
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # 60: instance start (up to 8 min) + the on-box script with its restore
+    # (up to 44 min, see "Wait for SSM command completion").
+    timeout-minutes: 60
     needs: [preflight, build, guard_market_hours]
     # deploy_allowed gate (2026-07-17): on an in-window MAIN-BRANCH push run
     # the guard now exits GREEN with deploy_allowed=false (deferred no-op)
@@ -976,7 +982,16 @@ jobs:
       # only) — the legacy sidecar ship + venv-reset steps were removed with
       # scripts/groww-sidecar/. Clean any leftover on-box sidecar artifacts so
       # nothing stale can be launched (idempotent no-ops once clean).
-      # Back up the current binary so we can roll back
+      # RESTORE ON FAILURE (2026-12-24): the snapshot element also arms an EXIT
+      # trap that runs a copy of the restore tool kept outside bin/. Until then
+      # a build that never became ready skipped the only rollback (it sat in a
+      # later workflow step), was left installed and enabled, and the next
+      # deploy copied it over bin/tickvault.backup, the only good copy. The
+      # trap is cleared once the app is ready. Which build counts as good is
+      # decided by the tool at the START of a deploy (app active 15 minutes on
+      # exactly the installed files), never by this script. The tool exits 87
+      # (a good build is running) or 88 (still starting); `exec` makes that the
+      # exit code of the whole SSM command.
       # Download the new binaries from S3
       # Run smoke test using the NEW standalone binary (must exit 0 in < 30s)
       # Atomic swap of both binaries after smoke passes
@@ -1155,7 +1170,7 @@ jobs:
               "timeout 300 aws s3 cp \"$TVS3/smoke_test\" smoke_test",
               "timeout 300 aws s3 cp \"$TVS3/tv-movers\" tv-movers",
               "chmod 755 tickvault smoke_test tv-movers",
-              "(cd ../..; timeout -k 5 120 bin/.next/smoke_test --preserve-deploy)",
+              "(cd ../..; timeout -k 5 120 bin/.next/smoke_test --preserve-deploy); trap \"exec /var/lib/tickvault-deploy-backups/restore --restore-deploy\" EXIT",
               "chown root:root /opt/tickvault{,/bin,/bin/.next} && chmod 755 /opt/tickvault{,/bin,/bin/.next} && chown -R ec2-user:ec2-user /opt/tickvault/{config,data,logs,repo}",
               "if [ ! -d /opt/tickvault/repo/.git ]; then sudo -u ec2-user git clone --depth 1 https://github.com/SJParthi/tickvault.git /opt/tickvault/repo; fi",
               "cd /opt/tickvault",
@@ -1170,7 +1185,6 @@ jobs:
               "rm -rf scripts/groww-sidecar && echo GROWW-SIDECAR-RETIRED: on-box sidecar source removed",
               "rm -rf /opt/tickvault/data/groww/venv && echo GROWW-VENV-RETIRED: stale sidecar venv removed",
               "timeout 40 bin/.next/smoke_test --duration 30",
-              "if [ -f bin/tickvault ]; then cp bin/tickvault bin/tickvault.backup; fi",
               "(cd bin/.next; chown root:root tickvault smoke_test tv-movers; mv tickvault smoke_test tv-movers ..)",
               "install -m 0755 -o root -g root bin/tickvault bin/tickvault-host",
               "cp -f repo/deploy/systemd/tickvault-holiday-gate.service /etc/systemd/system/tickvault-holiday-gate.service",
@@ -1196,9 +1210,9 @@ jobs:
               "cat /opt/tickvault/net-tuning.status 2>/dev/null || echo \"host-tuning: no net-tuning.status yet\"",
               "if systemctl is-active --quiet tickvault; then date +%s > /opt/tickvault/data/planned-restart.marker && chown ec2-user:ec2-user /opt/tickvault/data/planned-restart.marker && echo PLANNED-RESTART-MARKER-WRITTEN || echo WARN: planned-restart marker not written - this restart will page as an unexpected stop; else echo planned-restart-marker: app not running, no stop to announce; fi; systemctl reset-failed tickvault || true",
               "systemctl restart tickvault --no-block || (echo == restart failed == && systemctl status tickvault.service --no-pager -l || true; echo == journal -xeu == && journalctl -xeu tickvault.service -n 100 --no-pager || true; exit 1)",
-              "READY_OK=no; for i in $(seq 1 150); do if systemctl is-active --quiet tickvault; then READY_OK=yes; break; fi; sleep 5; done",
-              "if [ \"$READY_OK\" != yes ]; then echo ===== tickvault not active within 750s - app likely never sent READY=1 - start job continues in background ===== && systemctl status tickvault.service --no-pager -l || true; echo ===== app stdout/stderr ONLY last 200 ===== && journalctl -u tickvault.service -n 200 --no-pager --output=cat || true; echo ===== journalctl -xeu last 100 ===== && journalctl -xeu tickvault.service -n 100 --no-pager || true; exit 1; fi",
-              "echo TICKVAULT-UP",
+              "READY_OK=no; for i in $(seq 1 150); do if systemctl is-active --quiet tickvault; then READY_OK=yes; break; fi; systemctl is-failed -q tickvault && sleep 5 && systemctl is-failed -q tickvault && break; sleep 5; done",
+              "if [ \"$READY_OK\" != yes ]; then echo ===== tickvault not active: failed or no READY=1 within 750s ===== && systemctl status tickvault.service --no-pager -l || true; echo ===== app stdout/stderr ONLY last 200 ===== && journalctl -u tickvault.service -n 200 --no-pager --output=cat || true; echo ===== journalctl -xeu last 100 ===== && journalctl -xeu tickvault.service -n 100 --no-pager || true; exit 1; fi",
+              "trap - EXIT; echo TICKVAULT-UP",
               "command -v amazon-cloudwatch-agent-ctl >/dev/null 2>&1 || sudo timeout 180 dnf install -y amazon-cloudwatch-agent || sudo timeout 180 yum install -y amazon-cloudwatch-agent || (curl -fsSL --max-time 120 https://amazoncloudwatch-agent-ap-south-1.s3.ap-south-1.amazonaws.com/amazon_linux/arm64/latest/amazon-cloudwatch-agent.rpm -o /tmp/cwa.rpm && sudo rpm -i /tmp/cwa.rpm) || true",
               "sudo mkdir -p /opt/aws/amazon-cloudwatch-agent/etc",
               "if [ -f repo/deploy/aws/cloudwatch-agent.json ]; then sudo cp -f repo/deploy/aws/cloudwatch-agent.json /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json; fi",
@@ -1233,13 +1247,17 @@ jobs:
         # Status=InProgress (with EMPTY stdout/stderr, because SSM only fills
         # those at a terminal state) and hard-failed a deploy that was actually
         # still progressing (deploy run 26732460896, 2026-06-01). We poll
-        # manually with a ~25-minute budget for a genuine TERMINAL state instead.
+        # manually with a ~44-minute budget for a genuine TERMINAL state instead.
         continue-on-error: true
         run: |
           set -uo pipefail
           REGION="${{ vars.AWS_REGION || 'ap-south-1' }}"
           CMD_ID="${{ steps.ssm.outputs.command_id }}"
           IID="${IID:?instance id was not resolved — the Resolve-the-LIVE-instance-id-by-tag step must run first}"
+          # 420 polls ≈ 44 min REAL since 2026-12-24 (was 240): a failed deploy
+          # now also restores the last good build on the box (up to 10 min after
+          # the 750s readiness wait), and giving up in the middle would let the
+          # auto-stop below stop that restored app while it boots.
           # 240 polls × 5s = 1200s nominal. Bumped 120 → 240 (2026-07-13):
           # the observed cadence is ~6.3s/poll (5s sleep + ~1.3s API
           # round-trip — runs 29269805430 / 29273283894 burned 120 polls in
@@ -1258,11 +1276,11 @@ jobs:
           # the per-stage bounds, not this budget, are the primary defense.
           # SSM send-command default execution timeout is 3600s, so the
           # command itself is never killed under us.
-          for i in $(seq 1 240); do
+          for i in $(seq 1 420); do
             STATUS=$(aws ssm get-command-invocation \
               --region "$REGION" --command-id "$CMD_ID" --instance-id "$IID" \
               --query 'Status' --output text 2>/dev/null || echo "Pending")
-            echo "poll $i/240: status=$STATUS"
+            echo "poll $i/420: status=$STATUS"
             case "$STATUS" in
               Success|Failed|Cancelled|TimedOut)
                 echo "reached terminal state: $STATUS"
@@ -1271,7 +1289,7 @@ jobs:
             esac
             sleep 5
           done
-          echo "::warning::SSM command still non-terminal after ~25 min — the Fetch step below will report the real status."
+          echo "::warning::SSM command still non-terminal after ~44 min — the Fetch step below will report the real status."
 
       - name: Fetch SSM command output + fail loudly on box-side error
         # if: always() — print the box-side STDOUT/STDERR no matter what, so a
@@ -1283,12 +1301,13 @@ jobs:
         # ParamValidation noise — see the "Ensure instance running" step).
         if: always() && env.DEPLOY_SKIP_REASON == ''
         run: |
-          STATUS=$(aws ssm get-command-invocation \
-            --region ${{ vars.AWS_REGION || 'ap-south-1' }} \
-            --command-id ${{ steps.ssm.outputs.command_id }} \
-            --instance-id "$IID" \
-            --query 'Status' --output text)
-          echo "===== SSM command status: ${STATUS} ====="
+          # The exit code carries the restore result: SSM keeps only the first
+          # 24,000 characters of output, and the journal dumps come first.
+          read -r STATUS CODE <<< "$(aws ssm get-command-invocation \
+            --region ${{ vars.AWS_REGION || 'ap-south-1' }} --command-id ${{ steps.ssm.outputs.command_id }} \
+            --instance-id "$IID" --query '[Status,ResponseCode]' --output text)"
+          case "$CODE" in 87) echo "ROLLBACK_RESULT=running" >> "$GITHUB_ENV" ;; 88) echo "ROLLBACK_RESULT=still starting" >> "$GITHUB_ENV" ;; esac
+          echo "===== SSM command status: ${STATUS} (exit ${CODE}; 87 = the earlier build is running, 88 = it is still starting) ====="
           echo "----- STDOUT (on-box) -----"
           aws ssm get-command-invocation \
             --region ${{ vars.AWS_REGION || 'ap-south-1' }} \
@@ -1302,7 +1321,7 @@ jobs:
             --instance-id "$IID" \
             --query 'StandardErrorContent' --output text || true
           if [ "${STATUS}" != "Success" ]; then
-            echo "::error::SSM command on the box failed with status=${STATUS} — see STDOUT/STDERR above for the on-box reason."
+            echo "::error::SSM command on the box failed with status=${STATUS} exit=${CODE} — see STDOUT/STDERR above for the on-box reason."
             exit 1
           fi
 
@@ -1468,37 +1487,19 @@ jobs:
               echo "EOF_DIAG"
             } >> "$GITHUB_ENV"
             echo "ROLLBACK: tickvault is not active after deploy — rolling back"
-            # `reset-failed` BEFORE the restart, and it is the whole reason a
-            # rollback can leave the box dead. The unit sets StartLimitBurst=5
-            # / RestartSec=3 (was 8/600s until 2026-09-03), so a binary that
-            # exits immediately trips the start limit within ~15s and systemd
-            # then REFUSES every further start with "Start request repeated too
-            # quickly" until the 3600s StartLimitIntervalSec window expires --
-            # an hour, not ten minutes, which makes the `reset-failed` below
-            # MORE load-bearing than it was, not less. A bare `systemctl restart`
-            # in that state is a no-op: the good binary is back on disk and
-            # nothing runs it.
-            #
-            # Verified live on 2026-08-28, by hand, during the outage this was
-            # written for: `systemctl start` alone did nothing, and only
-            # `reset-failed` followed by `start` brought the app up.
-            #
-            # `cp` not `mv` for the backup: `mv` CONSUMES it, so a second
-            # rollback in the same session finds no backup and silently does
-            # nothing (the `if [ -f ... ]` simply falls through). Keeping the
-            # file means the recovery path is repeatable.
-            #
-            # The result is now READ instead of fired and forgotten, so a
-            # rollback that failed to restore service says so in the log
-            # rather than reporting the same "exit 1" as one that worked.
+            # The tool the deploy left on the box puts back the last build proven
+            # healthy with its config and units, clears the start limit (without
+            # `reset-failed` a crash-looped unit refuses every start for an hour,
+            # verified live 2026-08-28), starts it and reports by exit code. It
+            # is repeatable: the snapshot is never consumed.
             RB_CMD=$(aws ssm send-command \
               --region "$REGION" \
               --instance-ids "$IID" \
               --document-name "AWS-RunShellScript" \
-              --parameters 'commands=["set -euo pipefail","[ -d /opt/tickvault ]||{ echo SKIP_ROLLBACK_NO_DIR;exit 0; }","cd /opt/tickvault","[ -f bin/tickvault.backup ]||{ echo ROLLBACK_NO_BACKUP_BINARY;exit 1; }","cp -f bin/tickvault.backup bin/tickvault","systemctl reset-failed tickvault||true;systemctl start tickvault --no-block","for i in $(seq 30);do systemctl is-active -q tickvault&&{ echo ROLLBACK_ACTIVE;exit 0; };sleep 2;done","echo ROLLBACK_NOT_ACTIVE;systemctl status tickvault --no-pager|head -20;exit 1"]' \
+              --parameters 'commands=["exec /var/lib/tickvault-deploy-backups/restore --restore-deploy"]' \
               --query 'Command.CommandId' --output text 2>/dev/null || echo "")
             if [ -n "$RB_CMD" ]; then
-              for _ in $(seq 1 24); do
+              for _ in $(seq 1 160); do  # about 16 min: stop up to 165 s, start up to 10 min
                 sleep 5
                 RB_STATE=$(aws ssm get-command-invocation --region "$REGION" \
                   --command-id "$RB_CMD" --instance-id "$IID" \
@@ -1507,12 +1508,12 @@ jobs:
               done
               RB_OUT=$(aws ssm get-command-invocation --region "$REGION" \
                 --command-id "$RB_CMD" --instance-id "$IID" \
-                --query 'StandardOutputContent' --output text 2>/dev/null || echo "")
-              if printf '%s' "$RB_OUT" | grep -q ROLLBACK_ACTIVE; then
-                echo "ROLLBACK_SUCCEEDED=yes" >> "$GITHUB_ENV"; echo "::warning::ROLLBACK SUCCEEDED — previous binary is running (auto-stop skipped)."
-              else
-                echo "::error::ROLLBACK DID NOT RESTORE SERVICE (state=${RB_STATE:-unknown}). The box has NO APP. Output: ${RB_OUT}"
-              fi
+                --query '[ResponseCode,StandardErrorContent]' --output text 2>/dev/null || echo "")
+              case "${RB_OUT%%[[:space:]]*}" in
+                87) echo "ROLLBACK_RESULT=running" >> "$GITHUB_ENV"; echo "::warning::ROLLBACK SUCCEEDED — an earlier build is running (auto-stop skipped). ${RB_OUT}" ;;
+                88) echo "ROLLBACK_RESULT=still starting" >> "$GITHUB_ENV"; echo "::warning::ROLLBACK: an earlier build is installed and still starting (auto-stop skipped). ${RB_OUT}" ;;
+                *) echo "::error::ROLLBACK DID NOT RESTORE SERVICE (state=${RB_STATE:-unknown}). The box may have NO APP. Output: ${RB_OUT}" ;;
+              esac
             else
               echo "::error::ROLLBACK could not be dispatched — the box may have NO APP."
             fi
@@ -1645,7 +1646,14 @@ jobs:
         # deliberately — auto-stopping again would fight that session and
         # mask its intent. The verify step failed with a DISTINCT
         # "EXTERNAL-STOP-DETECTED (not a crash)" message instead.
-        if: failure() && env.DEPLOY_SKIP_REASON == '' && env.EXTERNAL_STOP_DETECTED != 'yes' && env.ROLLBACK_SUCCEEDED != 'yes'
+        # Not when an earlier build is back (ROLLBACK_RESULT, 2026-12-24), and
+        # on the box never an ACTIVE app: a deploy that fails before it swaps
+        # anything leaves the previous build running, and stopping that would
+        # also cut the evening write-back the drain hold keeps the box up for.
+        # Nor one that is still starting and has not crashed (NRestarts=0): the
+        # stop is for a restart loop, and an app stopped here stays down until
+        # the next boot, so an early failure could cost the whole session.
+        if: failure() && env.DEPLOY_SKIP_REASON == '' && env.EXTERNAL_STOP_DETECTED != 'yes' && env.ROLLBACK_RESULT == ''
         # When the deploy fails AFTER the binary is in place, systemd's
         # Restart=always keeps relaunching it every few seconds. If each
         # boot reaches the auth step (it does after PR #921/#922), each
@@ -1695,7 +1703,7 @@ jobs:
           aws ssm send-command \
             --region ${{ vars.AWS_REGION || 'ap-south-1' }} --instance-ids "$IID" \
             --document-name "AWS-RunShellScript" --comment "tickvault auto-stop on deploy failure sha=${{ github.sha }}" \
-            --parameters 'commands=["systemctl stop tickvault || true","echo AUTO-STOPPED-UNIT-STAYS-ENABLED: stopped to break the Restart=always spam loop for this boot","echo unit kept ENABLED so it auto-starts at the next boot and aws-autopilot self-heals it"]' \
+            --parameters 'commands=["systemctl is-active -q tickvault || [ $(systemctl show -P NRestarts tickvault) = 0 ] || systemctl stop tickvault || true","echo AUTO-STOPPED-UNIT-STAYS-ENABLED: stopped to break the Restart=always spam loop for this boot","echo unit kept ENABLED so it auto-starts at the next boot and aws-autopilot self-heals it"]' \
             --query Command.CommandId --output text || echo "(could not dispatch auto-stop — AWS creds likely not configured at this stage)"
 
       - name: Notify Telegram on failure
@@ -1714,8 +1722,10 @@ jobs:
             # stopped the service during verify. The binary is healthy, no
             # rollback and no auto-stop happened; the operator just re-runs.
             MSG="⚠️ Deploy could not be verified at ${IST_TIME} (version ${SHORT_SHA}) — another session STOPPED the app during the check (this is NOT a crash; the new code is healthy). What you need to do RIGHT NOW: re-run the deploy once the other session finishes. Run: ${{ github.run_id }}"
+          elif [ -n "${ROLLBACK_RESULT:-}" ]; then
+            MSG="⚠️ Deploy FAILED at ${IST_TIME} (version ${SHORT_SHA}). The new code is NOT live. An earlier version is ${ROLLBACK_RESULT}. What you need to do: fix the new code before the next deploy. Run: ${{ github.run_id }}"
           else
-            MSG="🆘 Deploy FAILED at ${IST_TIME} (version ${SHORT_SHA}). The app was auto-stopped to avoid repeated alerts; it stays set to auto-start at the next boot/deploy. Check the run: ${{ github.run_id }}"
+            MSG="🆘 Deploy FAILED at ${IST_TIME} (version ${SHORT_SHA}) and the app may be DOWN: no earlier version was confirmed running. What you need to do RIGHT NOW: open the run and check the app before the next market open. Run: ${{ github.run_id }}"
           fi
           # If the app started then crashed inside the 60s verify window, the
           # Monitor step captured WHY into CRASH_DIAG — forward it so the

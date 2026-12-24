@@ -1,0 +1,883 @@
+//! Put the last good build back when a deploy fails. Cold path, once per
+//! failed deploy, O(total file bytes) of one bounded snapshot.
+//!
+//! Two pointers beside the snapshots of `deploy_backup`:
+//! - `PREVIOUS`: what was installed just before the current deploy.
+//! - `LAST_GOOD`: the newest snapshot whose build was PROVEN. It moves only
+//!   at the start of a later deploy, when the app has been active for
+//!   [`PROVEN_SECS`] on exactly the installed files. So a build that reaches
+//!   ready and dies ten minutes later never becomes the last good one, and a
+//!   failed deploy can never replace it.
+//!
+//! Honest limits: nothing runs this after the deploy workflow has ended, so a
+//! build that dies later stays installed until a person runs
+//! `/var/lib/tickvault-deploy-backups/restore --restore-deploy` or deploys
+//! again; the source clone, the compose `.env` and unit drop-ins are left as
+//! they are; a file the new build added is not removed; a power cut between
+//! two renames leaves a mix.
+use super::deploy_backup::{BACKUPS, checked_metadata, output, sha256_command};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const UNIT: &str = "tickvault";
+const APP: &str = "opt/tickvault/bin/tickvault";
+/// Still here means the deploy failed before it swapped the binaries.
+const STAGED_APP: &str = "opt/tickvault/bin/.next/tickvault";
+const BINARIES: &str = "opt/tickvault/bin/";
+const CONFIG: &str = "opt/tickvault/config/";
+const UNITS: &str = "etc/systemd/system/";
+const PREVIOUS: &str = "PREVIOUS";
+const LAST_GOOD: &str = "LAST_GOOD";
+/// Copy of this binary that the EXIT trap runs; the staged one moves mid-deploy.
+const TOOL: &str = "restore";
+/// Longer than a build that dies about ten minutes after it is ready.
+const PROVEN_SECS: u64 = 900;
+const POLL_SECS: u64 = 5;
+/// 10 minutes: up to 165 s to stop a hung build, then a boot with WAL replay.
+const POLLS: u32 = 120;
+/// Polls in a row a state must hold, so a flap is not read as an answer.
+const STEADY_POLLS: u32 = 3;
+type Result<T> = std::result::Result<T, String>;
+
+fn failure(reason: &str) -> String {
+    format!("DEPLOY_RESTORE: {reason}")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Outcome {
+    Running,
+    Starting,
+}
+impl Outcome {
+    /// The workflow reads the exit code, because SSM keeps only the first
+    /// 24,000 characters of output and the journal dumps come first.
+    pub(super) fn exit_code(&self) -> i32 {
+        match self {
+            Self::Running => 87,
+            Self::Starting => 88,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct UnitState {
+    active: String,
+    sub: String,
+    main_pid: u32,
+    restarts: u32,
+    active_since_secs: u64,
+}
+impl UnitState {
+    fn parse(text: &str) -> Self {
+        let mut state = Self::default();
+        for (key, value) in text.lines().filter_map(|line| line.split_once('=')) {
+            match key {
+                "ActiveState" => state.active = value.to_string(),
+                "SubState" => state.sub = value.to_string(),
+                "MainPID" => state.main_pid = value.parse().unwrap_or(0),
+                "NRestarts" => state.restarts = value.parse().unwrap_or(0),
+                "ActiveEnterTimestampMonotonic" => {
+                    state.active_since_secs = value.parse::<u64>().unwrap_or(0) / 1_000_000;
+                }
+                _ => (),
+            }
+        }
+        state
+    }
+    /// Booting (`Type=notify`, not ready yet), as opposed to waiting between
+    /// two crashes.
+    fn booting(&self) -> bool {
+        self.active == "activating" && !self.sub.starts_with("auto-restart")
+    }
+}
+
+pub(super) trait Host {
+    fn show(&self) -> Result<UnitState>;
+    fn systemctl(&self, args: &[&str]) -> Result<()>;
+    /// Device and inode of the file a process runs.
+    fn exe(&self, pid: u32) -> Option<(u64, u64)>;
+    fn uptime_secs(&self) -> Option<u64>;
+    fn pause(&self);
+}
+
+pub(super) struct Systemd;
+impl Host for Systemd {
+    fn show(&self) -> Result<UnitState> {
+        let mut command = Command::new("systemctl");
+        command.args([
+            "show",
+            UNIT,
+            "--property=ActiveState,SubState,MainPID,NRestarts,ActiveEnterTimestampMonotonic",
+        ]);
+        let bytes = output(command).map_err(|_| failure("unit state unavailable"))?;
+        Ok(UnitState::parse(&String::from_utf8_lossy(&bytes)))
+    }
+    fn systemctl(&self, args: &[&str]) -> Result<()> {
+        match Command::new("systemctl").args(args).status() {
+            Ok(status) if status.success() => Ok(()),
+            _ => Err(failure("systemctl refused a request")),
+        }
+    }
+    fn exe(&self, pid: u32) -> Option<(u64, u64)> {
+        if pid == 0 {
+            return None;
+        }
+        // Follows the link to the running inode, even one already replaced.
+        identity(Path::new(&format!("/proc/{pid}/exe")))
+    }
+    fn uptime_secs(&self) -> Option<u64> {
+        let text = fs::read_to_string("/proc/uptime").ok()?;
+        text.split('.').next()?.parse().ok()
+    }
+    fn pause(&self) {
+        std::thread::sleep(Duration::from_secs(POLL_SECS));
+    }
+}
+
+fn identity(path: &Path) -> Option<(u64, u64)> {
+    fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// Write beside `path`, sync, then rename over it.
+fn replace(path: &Path, body: &[u8], mode: u32) -> Result<()> {
+    let temp = path.with_extension("tmp");
+    let _ = fs::remove_file(&temp);
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&temp)
+        .and_then(|mut file| {
+            file.write_all(body)?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&temp, path))
+        .and_then(|()| match path.parent() {
+            Some(parent) => File::open(parent)?.sync_all(),
+            None => Ok(()),
+        })
+        .map_err(|_| {
+            let _ = fs::remove_file(&temp);
+            failure("cannot record the restore point")
+        })
+}
+
+/// Files the deploy overwrites that belong to the build. Not the compose
+/// `.env` (it describes the host) and not unit drop-ins (it never writes them).
+fn belongs_to_build(name: &str) -> bool {
+    name.starts_with(BINARIES)
+        || name.starts_with(CONFIG)
+        || (name.starts_with(UNITS) && name.ends_with(".service"))
+}
+
+/// Why the installed build cannot be called good yet; `Ok` when it can.
+fn proven(root: &Path, snapshot: &Snapshot, host: &impl Host) -> Result<()> {
+    let unit = host.show()?;
+    if unit.active != "active" {
+        return Err(failure("the app is not active"));
+    }
+    let up = host
+        .uptime_secs()
+        .and_then(|now| now.checked_sub(unit.active_since_secs))
+        .ok_or_else(|| failure("the app's running time is unknown"))?;
+    if up < PROVEN_SECS {
+        return Err(failure("the app has been active under 15 minutes"));
+    }
+    let running = host.exe(unit.main_pid);
+    if running.is_none() || running != identity(&root.join(APP)) {
+        return Err(failure("the running binary is not the installed one"));
+    }
+    let started = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|now| i64::try_from(now.as_secs().saturating_sub(up)).ok())
+        .ok_or_else(|| failure("the clock is unavailable"))?;
+    if snapshot
+        .rows
+        .iter()
+        .any(|row| !row.name.starts_with(BINARIES) && row.modified.0 > started)
+    {
+        return Err(failure("config or unit changed since the app started"));
+    }
+    Ok(())
+}
+
+/// Called right after the snapshot and before the first overwrite: install the
+/// restore tool, record the snapshot, and promote it if the app proves it.
+pub(super) fn arm(root: &Path, snapshot: &Path, tool: &Path, host: &impl Host) -> Result<()> {
+    let backups = root.join(BACKUPS);
+    let name = snapshot
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| failure("snapshot name invalid"))?;
+    let program = fs::read(tool).map_err(|_| failure("restore tool unreadable"))?;
+    replace(&backups.join(TOOL), &program, 0o700)?;
+    replace(&backups.join(PREVIOUS), name.as_bytes(), 0o600)?;
+    match load(root, PREVIOUS).and_then(|saved| proven(root, &saved, host)) {
+        Ok(()) => {
+            replace(&backups.join(LAST_GOOD), name.as_bytes(), 0o600)?;
+            eprintln!("DEPLOY_LAST_GOOD {name}");
+        }
+        Err(reason) => eprintln!("DEPLOY_LAST_GOOD unchanged: {reason}"),
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct Row {
+    name: String,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    modified: (i64, u32),
+}
+#[derive(Debug)]
+struct Snapshot {
+    directory: PathBuf,
+    rows: Vec<Row>,
+}
+
+/// The snapshot a pointer names, refused unless complete and undamaged.
+fn load(root: &Path, pointer: &str) -> Result<Snapshot> {
+    let backups = root.join(BACKUPS);
+    let name = fs::read_to_string(backups.join(pointer))
+        .map_err(|_| failure("no such restore point recorded"))?;
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err(failure("restore point name invalid"));
+    }
+    let directory = backups.join(name);
+    if !directory.join("COMPLETE").is_file() {
+        return Err(failure("the snapshot is incomplete"));
+    }
+    let manifest: serde_json::Value = fs::read(directory.join("manifest.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .ok_or_else(|| failure("the snapshot manifest is unreadable"))?;
+    let files = manifest["files"]
+        .as_array()
+        .ok_or_else(|| failure("the snapshot manifest is invalid"))?;
+    let mut hashes = sha256_command(&directory);
+    let mut rows = Vec::new();
+    for file in files.iter().filter(|file| file["present"] == true) {
+        let row = row(file).ok_or_else(|| failure("the snapshot manifest is invalid"))?;
+        hashes.arg(format!("files/{}", row.name));
+        if belongs_to_build(&row.name) {
+            rows.push(row);
+        }
+    }
+    hashes.arg("manifest.json");
+    let expected = fs::read(directory.join("SHA256SUMS"))
+        .map_err(|_| failure("the snapshot checksums are unreadable"))?;
+    if output(hashes).ok().as_ref() != Some(&expected) {
+        return Err(failure("the snapshot is damaged"));
+    }
+    if !rows.iter().any(|row| row.name == APP) {
+        return Err(failure("the snapshot holds no app binary"));
+    }
+    Ok(Snapshot { directory, rows })
+}
+
+fn row(file: &serde_json::Value) -> Option<Row> {
+    let number = |key: &str| u32::try_from(file[key].as_u64()?).ok();
+    Some(Row {
+        name: file["path"].as_str()?.to_string(),
+        mode: number("mode")? & 0o7777,
+        uid: number("uid")?,
+        gid: number("gid")?,
+        modified: (file["mtime_secs"].as_i64()?, number("mtime_nanos")?),
+    })
+}
+
+/// Already installed with the same bytes, mode and owner.
+fn unchanged(source: &Path, target: &Path, row: &Row) -> Result<bool> {
+    let Some(now) = checked_metadata(target).map_err(|_| failure("unsafe install path"))? else {
+        return Ok(false);
+    };
+    Ok(now.is_file()
+        && now.mode() & 0o7777 == row.mode
+        && now.uid() == row.uid
+        && now.gid() == row.gid
+        && matches!((fs::read(source), fs::read(target)), (Ok(a), Ok(b)) if a == b))
+}
+
+fn copy_private(source: &Path, temp: &Path) -> std::io::Result<()> {
+    let body = fs::read(source)?;
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(temp)?
+        .write_all(&body)
+}
+
+fn stage(source: &Path, temp: &Path, row: &Row) -> std::io::Result<()> {
+    // A binary is only ever replaced by rename, never written in place, so it
+    // is linked: this needs no space on a full disk. Text is copied, because
+    // the next deploy copies over config in place. When the disk has no room
+    // for the copy it is linked too: that later overwrite damages only this
+    // snapshot, which the checksums then refuse, and a good build that cannot
+    // be put back at all is worse.
+    let linked = row.name.starts_with(BINARIES) && fs::hard_link(source, temp).is_ok();
+    if !linked && copy_private(source, temp).is_err() {
+        let _ = fs::remove_file(temp);
+        fs::hard_link(source, temp)?;
+    }
+    let file = File::open(temp)?;
+    fchown(&file, Some(row.uid), Some(row.gid))?;
+    file.set_permissions(fs::Permissions::from_mode(row.mode))?;
+    if !linked {
+        let secs = u64::try_from(row.modified.0).unwrap_or(0);
+        file.set_modified(UNIX_EPOCH + Duration::new(secs, row.modified.1))?;
+    }
+    file.sync_all()
+}
+
+/// Stage every file first, then rename, so a full disk changes nothing.
+fn put_back(root: &Path, snapshot: &Snapshot) -> Result<usize> {
+    let mut staged = Vec::new();
+    let mut problem = None;
+    for row in &snapshot.rows {
+        let source = snapshot.directory.join("files").join(&row.name);
+        let target = root.join(&row.name);
+        match unchanged(&source, &target, row) {
+            Ok(true) => continue,
+            Ok(false) => (),
+            Err(reason) => {
+                problem = Some(reason);
+                break;
+            }
+        }
+        let Some(file_name) = target.file_name().and_then(|name| name.to_str()) else {
+            problem = Some(failure("snapshot file name invalid"));
+            break;
+        };
+        let temp = target.with_file_name(format!(".{file_name}.restore"));
+        let _ = fs::remove_file(&temp);
+        let result = stage(&source, &temp, row);
+        staged.push((temp, target));
+        if result.is_err() {
+            problem = Some(failure("cannot stage the saved files (disk full?)"));
+            break;
+        }
+    }
+    if problem.is_none() {
+        for (temp, target) in &staged {
+            if fs::rename(temp, target).is_err() {
+                problem = Some(failure("cannot put a saved file back"));
+                break;
+            }
+            // Best effort: the new name is live either way.
+            if let Some(parent) = target.parent() {
+                let _ = File::open(parent).and_then(|directory| directory.sync_all());
+            }
+        }
+    }
+    if let Some(reason) = problem {
+        for (temp, _) in &staged {
+            let _ = fs::remove_file(temp);
+        }
+        return Err(reason);
+    }
+    Ok(staged.len())
+}
+
+/// The failed deploy is dealt with, so its downloaded binary must stop saying
+/// "not swapped yet". Left there, a second run would take the build this one
+/// started for the build from before the deploy, and put that one's files back
+/// under it for the next boot.
+fn forget_staged(root: &Path) {
+    let _ = fs::remove_file(root.join(STAGED_APP));
+}
+
+/// Leave a good build installed, and running unless it cannot start.
+pub(super) fn restore(root: &Path, host: &impl Host) -> Result<Outcome> {
+    // An unreadable state reads as "not running": the files still go back.
+    let unit = host.show().unwrap_or_default();
+    let running = host.exe(unit.main_pid);
+    let swapped = !root.join(STAGED_APP).exists();
+    let untouched = !swapped || (running.is_some() && running != identity(&root.join(APP)));
+    if (unit.active == "active" || unit.booting()) && untouched {
+        // The deploy failed before it restarted anything. The process is the
+        // build from before it: match the disk to it and do not interrupt it.
+        let count = put_back(root, &load(root, PREVIOUS)?)?;
+        forget_staged(root);
+        if count > 0 {
+            // The process keeps running either way.
+            let _ = host.systemctl(&["daemon-reload"]);
+        }
+        eprintln!(
+            "DEPLOY_RESTORE: the new build never started; {count} file(s) put back, the \
+             earlier build was not interrupted ({})",
+            unit.active
+        );
+        return Ok(if unit.active == "active" {
+            Outcome::Running
+        } else {
+            Outcome::Starting
+        });
+    }
+    let snapshot = match load(root, LAST_GOOD) {
+        Ok(snapshot) => {
+            eprintln!("DEPLOY_RESTORE: putting back the last build proven healthy");
+            snapshot
+        }
+        Err(reason) => {
+            eprintln!(
+                "{reason} (last good build); putting back the build installed before this \
+                 deploy, which was NOT proven healthy"
+            );
+            load(root, PREVIOUS)?
+        }
+    };
+    let count = put_back(root, &snapshot)?;
+    forget_staged(root);
+    eprintln!(
+        "DEPLOY_RESTORE: {count} file(s) put back from {}",
+        snapshot.directory.display()
+    );
+    if count == 0 && unit.active == "active" && running.is_some() {
+        eprintln!("DEPLOY_RESTORE: the app already runs that build; it is not restarted");
+        return wait_until_steady(host);
+    }
+    // Best effort: the good binary under the old unit beats no app.
+    let _ = host.systemctl(&["daemon-reload"]);
+    // A crash-looped unit is refused by a plain restart until this clears it.
+    let _ = host.systemctl(&["reset-failed", UNIT]);
+    host.systemctl(&["restart", "--no-block", UNIT])?;
+    wait_until_steady(host)
+}
+
+fn wait_until_steady(host: &impl Host) -> Result<Outcome> {
+    let (mut up, mut down) = (0, 0);
+    let mut baseline = None;
+    let mut crashed = false;
+    let mut last = UnitState::default();
+    for _ in 0..POLLS {
+        host.pause();
+        last = host.show().unwrap_or_default();
+        crashed = last.restarts > *baseline.get_or_insert(last.restarts);
+        (up, down) = match last.active.as_str() {
+            "active" => (up + 1, 0),
+            // `failed` also shows for a moment while a hung build is killed.
+            "failed" => (0, down + 1),
+            _ => (0, 0),
+        };
+        if up == STEADY_POLLS {
+            eprintln!("DEPLOY_RESTORE: the restored build is running");
+            return Ok(Outcome::Running);
+        }
+        if down == STEADY_POLLS {
+            break;
+        }
+    }
+    if last.booting() && !crashed {
+        eprintln!("DEPLOY_RESTORE: the restored build is still starting after 10 minutes");
+        return Ok(Outcome::Starting);
+    }
+    Err(failure(
+        "the restored build is installed but did not start; the app is DOWN",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::deploy_backup::preserve_deployment;
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    const CONFIG_FILE: &str = "opt/tickvault/config/base.toml";
+    const UNIT_FILE: &str = "etc/systemd/system/tickvault.service";
+    const HOST_FILE: &str = "opt/tickvault/bin/tickvault-host";
+
+    /// A box on disk plus a scripted systemd: `show` returns the scripted
+    /// states in order and then repeats the last one.
+    struct TestBox {
+        root: PathBuf,
+        states: RefCell<Vec<UnitState>>,
+        running: Cell<Option<(u64, u64)>>,
+        uptime: Cell<u64>,
+        calls: RefCell<Vec<String>>,
+    }
+    impl Host for TestBox {
+        fn show(&self) -> Result<UnitState> {
+            let mut states = self.states.borrow_mut();
+            if states.len() > 1 {
+                return Ok(states.remove(0));
+            }
+            states.first().cloned().ok_or_else(|| failure("no systemd"))
+        }
+        fn systemctl(&self, args: &[&str]) -> Result<()> {
+            self.calls.borrow_mut().push(args.join(" "));
+            Ok(())
+        }
+        fn exe(&self, pid: u32) -> Option<(u64, u64)> {
+            if pid == 0 { None } else { self.running.get() }
+        }
+        fn uptime_secs(&self) -> Option<u64> {
+            Some(self.uptime.get())
+        }
+        fn pause(&self) {}
+    }
+    impl Drop for TestBox {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+    fn state(active: &str, sub: &str, main_pid: u32) -> UnitState {
+        UnitState {
+            active: active.to_string(),
+            sub: sub.to_string(),
+            main_pid,
+            ..UnitState::default()
+        }
+    }
+    impl TestBox {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "tickvault-restore-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&root).unwrap();
+            for directory in [
+                "var/lib",
+                "opt/tickvault/config",
+                "opt/tickvault/bin/.next",
+                "etc/systemd/system",
+            ] {
+                fs::create_dir_all(root.join(directory)).unwrap();
+            }
+            let host = Self {
+                root,
+                states: RefCell::new(Vec::new()),
+                running: Cell::new(None),
+                uptime: Cell::new(100_000),
+                calls: RefCell::new(Vec::new()),
+            };
+            host.write("tool", "restore tool");
+            host
+        }
+        fn write(&self, name: &str, body: &str) {
+            // Replace like the deploy's `mv`: the new inode exists before the
+            // old one is freed, so the two numbers always differ.
+            let temp = self.root.join(format!("{name}.new"));
+            fs::write(&temp, body).unwrap();
+            fs::rename(temp, self.root.join(name)).unwrap();
+        }
+        fn read(&self, name: &str) -> String {
+            fs::read_to_string(self.root.join(name)).unwrap()
+        }
+        fn install(&self, build: &str) {
+            for name in [APP, HOST_FILE, CONFIG_FILE, UNIT_FILE] {
+                self.write(name, build);
+                // Written well before the app started.
+                File::options()
+                    .write(true)
+                    .open(self.root.join(name))
+                    .unwrap()
+                    .set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000))
+                    .unwrap();
+            }
+        }
+        fn installed(&self) -> [String; 4] {
+            [APP, HOST_FILE, CONFIG_FILE, UNIT_FILE].map(|name| self.read(name))
+        }
+        /// Start the installed build; it has been active for `secs`.
+        fn run_installed(&self, secs: u64) {
+            self.running.set(identity(&self.root.join(APP)));
+            let mut unit = state("active", "running", 7);
+            unit.active_since_secs = self.uptime.get() - secs;
+            self.script(vec![unit]);
+        }
+        fn script(&self, states: Vec<UnitState>) {
+            *self.states.borrow_mut() = states;
+        }
+        /// `--preserve-deploy`: snapshot, pointers, restore tool.
+        fn preserve(&self) -> PathBuf {
+            let owner = fs::metadata(&self.root).unwrap().uid();
+            let snapshot = preserve_deployment(&self.root, owner, None).unwrap();
+            arm(&self.root, &snapshot, &self.root.join("tool"), self).unwrap();
+            snapshot
+        }
+        /// The rest of a deploy, up to the restart.
+        fn swap_in(&self, build: &str) {
+            self.install(build);
+            let _ = fs::remove_file(self.root.join(STAGED_APP));
+        }
+        fn pointer(&self, name: &str) -> Option<String> {
+            fs::read_to_string(self.root.join(BACKUPS).join(name)).ok()
+        }
+    }
+    fn all(build: &str) -> [String; 4] {
+        [(); 4].map(|()| build.to_string())
+    }
+    fn steady(active: &str, sub: &str) -> Vec<UnitState> {
+        vec![state("failed", "failed", 0), state(active, sub, 9)]
+    }
+
+    #[test]
+    fn test_regression_failed_build_is_replaced_by_the_proven_binary_config_and_units() {
+        let host = TestBox::new();
+        host.install("A");
+        host.run_installed(PROVEN_SECS);
+        host.preserve();
+        host.swap_in("B");
+        host.write("opt/tickvault/bin/tv-movers", "kept: A had none");
+        host.script(steady("active", "running"));
+        assert_eq!(restore(&host.root, &host), Ok(Outcome::Running));
+        assert_eq!(host.installed(), all("A"));
+        assert_eq!(
+            *host.calls.borrow(),
+            [
+                "daemon-reload",
+                "reset-failed tickvault",
+                "restart --no-block tickvault"
+            ]
+        );
+        // Repeatable: the snapshot survives, nothing is left to change.
+        host.script(steady("active", "running"));
+        assert_eq!(restore(&host.root, &host), Ok(Outcome::Running));
+        assert_eq!(host.installed(), all("A"));
+        assert_eq!(host.read("opt/tickvault/bin/tv-movers"), "kept: A had none");
+    }
+
+    #[test]
+    fn test_regression_build_dead_after_ten_minutes_never_becomes_the_last_good() {
+        let host = TestBox::new();
+        host.install("A");
+        host.run_installed(PROVEN_SECS);
+        let good = host.preserve();
+        // B was ready, died ten minutes later, and C is deployed over it.
+        host.swap_in("B");
+        host.run_installed(600);
+        let bad = host.preserve();
+        assert_ne!(good, bad);
+        let name = |path: &Path| path.file_name().unwrap().to_str().unwrap().to_string();
+        assert_eq!(host.pointer(LAST_GOOD), Some(name(&good)));
+        assert_eq!(host.pointer(PREVIOUS), Some(name(&bad)));
+        host.script(vec![state("failed", "failed", 0)]);
+        host.preserve();
+        assert_eq!(host.pointer(LAST_GOOD), Some(name(&good)));
+        host.swap_in("C");
+        host.script(steady("active", "running"));
+        assert_eq!(restore(&host.root, &host), Ok(Outcome::Running));
+        assert_eq!(host.installed(), all("A"), "neither B nor C");
+    }
+
+    #[test]
+    fn test_arm_does_not_prove_files_the_running_app_never_loaded() {
+        let host = TestBox::new();
+        host.install("A");
+        host.run_installed(PROVEN_SECS);
+        // Same bytes, but not the inode the process runs.
+        host.write(APP, "A");
+        host.preserve();
+        assert_eq!(host.pointer(LAST_GOOD), None);
+        host.install("A");
+        host.run_installed(PROVEN_SECS);
+        // Config edited after the app started.
+        host.write(CONFIG_FILE, "edited");
+        host.preserve();
+        assert_eq!(host.pointer(LAST_GOOD), None);
+        assert!(host.pointer(PREVIOUS).is_some());
+        let tool = host.root.join(BACKUPS).join(TOOL);
+        assert_eq!(fs::read(&tool).unwrap(), b"restore tool");
+        assert_eq!(fs::metadata(tool).unwrap().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn test_first_use_or_damaged_last_good_falls_back_to_the_previous_build() {
+        // First use on a box whose app has just started: nothing is proven.
+        let host = TestBox::new();
+        host.install("A");
+        host.run_installed(60);
+        host.preserve();
+        assert_eq!(host.pointer(LAST_GOOD), None);
+        host.swap_in("B");
+        host.script(steady("active", "running"));
+        assert_eq!(restore(&host.root, &host), Ok(Outcome::Running));
+        assert_eq!(host.installed(), all("A"));
+        // A damaged last good snapshot is refused, not installed.
+        host.run_installed(PROVEN_SECS);
+        let good = host.preserve();
+        fs::write(good.join("files").join(APP), "torn").unwrap();
+        host.swap_in("P");
+        host.run_installed(60);
+        host.preserve();
+        host.swap_in("Q");
+        host.script(steady("active", "running"));
+        assert_eq!(restore(&host.root, &host), Ok(Outcome::Running));
+        assert_eq!(host.installed(), all("P"));
+        // No snapshot at all: refused, and the box is left as it is.
+        let empty = TestBox::new();
+        empty.install("A");
+        empty.script(vec![state("failed", "failed", 0)]);
+        assert!(restore(&empty.root, &empty).is_err());
+        assert_eq!(empty.installed(), all("A"));
+        assert!(empty.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn test_regression_deploy_failing_before_the_restart_leaves_the_running_app_alone() {
+        // B runs but is too young to be proven; the last good one is A.
+        for half_swapped in [false, true] {
+            for (active, sub, outcome) in [
+                ("active", "running", Outcome::Running),
+                ("activating", "start", Outcome::Starting),
+            ] {
+                let host = TestBox::new();
+                host.install("A");
+                host.run_installed(PROVEN_SECS);
+                host.preserve();
+                host.install("B");
+                host.run_installed(60);
+                host.preserve();
+                host.write(STAGED_APP, "C");
+                host.write(CONFIG_FILE, "C");
+                if half_swapped {
+                    // `mv` done, then `install` of the host copy tore it.
+                    fs::rename(host.root.join(STAGED_APP), host.root.join(APP)).unwrap();
+                    host.write(HOST_FILE, "to");
+                }
+                host.script(vec![state(active, sub, 7)]);
+                assert_eq!(restore(&host.root, &host), Ok(outcome));
+                assert_eq!(host.installed(), all("B"), "half_swapped={half_swapped}");
+                assert_eq!(*host.calls.borrow(), ["daemon-reload"], "no restart");
+            }
+        }
+    }
+
+    #[test]
+    fn test_regression_second_run_never_puts_the_crash_looping_build_back() {
+        // A is proven. P replaced it and crash-loops. C fails before its swap.
+        let host = TestBox::new();
+        host.install("A");
+        host.run_installed(PROVEN_SECS);
+        host.preserve();
+        host.swap_in("P");
+        host.script(vec![state("activating", "auto-restart", 0)]);
+        host.preserve();
+        host.write(STAGED_APP, "C");
+        host.script(steady("active", "running"));
+        assert_eq!(restore(&host.root, &host), Ok(Outcome::Running));
+        assert_eq!(host.installed(), all("A"));
+        // A runs now. A second run must not read it as "the build from before
+        // the deploy" and put P's files under it for the next boot.
+        host.run_installed(60);
+        let calls = host.calls.borrow().len();
+        assert_eq!(restore(&host.root, &host), Ok(Outcome::Running));
+        assert_eq!(host.installed(), all("A"));
+        assert_eq!(host.calls.borrow().len(), calls, "A is not interrupted");
+    }
+
+    #[test]
+    fn test_restored_config_keeps_its_time_so_the_build_can_still_be_proven() {
+        let host = TestBox::new();
+        host.install("A");
+        host.run_installed(PROVEN_SECS);
+        host.preserve();
+        host.write(STAGED_APP, "B");
+        host.write(CONFIG_FILE, "B");
+        assert_eq!(restore(&host.root, &host), Ok(Outcome::Running));
+        fs::remove_file(host.root.join(BACKUPS).join(LAST_GOOD)).unwrap();
+        host.preserve();
+        assert!(host.pointer(LAST_GOOD).is_some());
+    }
+
+    #[test]
+    fn test_restore_that_cannot_stage_changes_nothing() {
+        let host = TestBox::new();
+        host.install("A");
+        host.run_installed(PROVEN_SECS);
+        host.preserve();
+        host.swap_in("B");
+        // The last file in order cannot be written; the unit and the binaries
+        // were staged before it and must not have been put in place.
+        fs::remove_file(host.root.join(CONFIG_FILE)).unwrap();
+        fs::remove_dir(host.root.join("opt/tickvault/config")).unwrap();
+        host.script(vec![state("failed", "failed", 0)]);
+        assert!(restore(&host.root, &host).is_err());
+        for name in [APP, HOST_FILE, UNIT_FILE] {
+            assert_eq!(host.read(name), "B", "{name}");
+        }
+        for directory in ["opt/tickvault/bin", "etc/systemd/system"] {
+            assert!(
+                fs::read_dir(host.root.join(directory))
+                    .unwrap()
+                    .all(|entry| !entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .ends_with(".restore"))
+            );
+        }
+        assert!(host.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn test_restored_build_that_fails_or_loops_is_reported_down() {
+        let looping = |restarts| UnitState {
+            restarts,
+            ..state("activating", "start", 9)
+        };
+        let boot = |last: Vec<UnitState>| {
+            let host = TestBox::new();
+            host.install("A");
+            host.run_installed(PROVEN_SECS);
+            host.preserve();
+            host.swap_in("B");
+            host.script([vec![state("failed", "failed", 0)], last].concat());
+            let result = restore(&host.root, &host);
+            assert_eq!(host.installed(), all("A"), "the good build stays installed");
+            result
+        };
+        assert!(
+            boot(vec![state("failed", "failed", 0)])
+                .unwrap_err()
+                .contains("DOWN")
+        );
+        assert!(boot(vec![looping(0), looping(3)]).is_err());
+        assert!(boot(vec![state("activating", "auto-restart", 0)]).is_err());
+        assert_eq!(boot(vec![looping(0)]), Ok(Outcome::Starting));
+        // Killing a hung build shows `failed` for a moment; not an answer.
+        assert_eq!(
+            boot(vec![
+                state("deactivating", "stop-sigterm", 9),
+                state("failed", "failed", 0),
+                state("activating", "start", 9),
+                state("active", "running", 9),
+            ]),
+            Ok(Outcome::Running)
+        );
+    }
+
+    #[test]
+    fn test_exit_code_and_unit_state_parse() {
+        assert_eq!(Outcome::Running.exit_code(), 87);
+        assert_eq!(Outcome::Starting.exit_code(), 88);
+        let unit = UnitState::parse(
+            "ActiveState=activating\nSubState=auto-restart\nMainPID=0\nNRestarts=4\n\
+             ActiveEnterTimestampMonotonic=1234567890\nOther=x\n",
+        );
+        assert_eq!(unit.restarts, 4);
+        assert_eq!(unit.active_since_secs, 1_234);
+        assert!(!unit.booting());
+        assert!(state("activating", "start-pre", 0).booting());
+        assert_eq!(UnitState::parse("garbage"), UnitState::default());
+        for (name, wanted) in [
+            (APP, true),
+            (CONFIG_FILE, true),
+            (UNIT_FILE, true),
+            ("opt/tickvault/repo/deploy/docker/.env", false),
+            ("etc/systemd/system/tickvault.service.d/x.conf", false),
+        ] {
+            assert_eq!(belongs_to_build(name), wanted, "{name}");
+        }
+    }
+}

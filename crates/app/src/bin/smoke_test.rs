@@ -35,7 +35,16 @@
 //!   about ten minutes of the gate opening.
 //! - **NO automatic rollback** on a zero-row morning. Most deploys land
 //!   after the close, so the alarm fires the next morning, and recovery
-//!   is a manual redeploy of the previous commit.
+//!   is a manual redeploy of the previous commit. (A build that never
+//!   becomes ready IS rolled back, by `--restore-deploy` below.)
+//!
+//! # Deploy subcommands (root, on the box, not smoke checks)
+//!
+//! - `--preserve-deploy`: snapshot what is installed before the deploy
+//!   overwrites it, and record it as the last good build when the running app
+//!   proves it (`deploy_restore`).
+//! - `--restore-deploy`: put the last good build, its config and its units
+//!   back and start it. Exit 87 = running, 88 = still starting, 1 = failed.
 //!
 //! # Exit codes
 //!
@@ -59,6 +68,9 @@ use std::time::Instant;
 #[cfg(target_os = "linux")]
 #[path = "smoke_test/deploy_backup.rs"]
 mod deploy_backup;
+#[cfg(target_os = "linux")]
+#[path = "smoke_test/deploy_restore.rs"]
+mod deploy_restore;
 
 const DEFAULT_DURATION_SECS: u64 = 30;
 const CONFIG_BASE_PATH: &str = "config/base.toml";
@@ -71,10 +83,28 @@ fn main() -> Result<(), String> {
             return Err("DEPLOY_BACKUP: unexpected arguments".to_string());
         }
         #[cfg(target_os = "linux")]
-        return deploy_backup::preserve_deployment(Path::new("/"), 0, Some("ec2-user"))
-            .map(|path| eprintln!("DEPLOY_BACKUP_CREATED {}", path.display()));
+        return deploy_backup::preserve_deployment(Path::new("/"), 0, Some("ec2-user")).and_then(
+            |path| {
+                eprintln!("DEPLOY_BACKUP_CREATED {}", path.display());
+                let tool = std::env::current_exe()
+                    .map_err(|_| "DEPLOY_RESTORE: own executable unknown".to_string())?;
+                deploy_restore::arm(Path::new("/"), &path, &tool, &deploy_restore::Systemd)
+            },
+        );
         #[cfg(not(target_os = "linux"))]
         return Err("DEPLOY_BACKUP: Linux host required".to_string());
+    }
+    // The deploy's EXIT trap and its post-deploy check run this copy after a
+    // failure. It starts only `tickvault.service`, through systemd.
+    if std::env::args().nth(1).as_deref() == Some("--restore-deploy") {
+        if std::env::args().count() != 2 {
+            return Err("DEPLOY_RESTORE: unexpected arguments".to_string());
+        }
+        #[cfg(target_os = "linux")]
+        return deploy_restore::restore(Path::new("/"), &deploy_restore::Systemd)
+            .and_then(|outcome| std::process::exit(outcome.exit_code()));
+        #[cfg(not(target_os = "linux"))]
+        return Err("DEPLOY_RESTORE: Linux host required".to_string());
     }
     let start = Instant::now();
     let duration = parse_duration_flag().unwrap_or(DEFAULT_DURATION_SECS);
