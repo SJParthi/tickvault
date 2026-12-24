@@ -116,7 +116,9 @@ async fn test_put_if_absent_outlasts_the_clients_read_timeout() {
     let objects: StubObjects = Arc::new(Mutex::new(HashMap::new()));
     let answer = s3_responder(Arc::clone(&objects));
     let (s3_url, _log) = spawn_stub(Arc::new(move |req: &SeenRequest| {
-        std::thread::sleep(ANSWER_AFTER);
+        // Hands this worker's other tasks on first: a plain sleep could also
+        // hold the timers the client's read timeout runs on.
+        tokio::task::block_in_place(|| std::thread::sleep(ANSWER_AFTER));
         answer(req)
     }))
     .await;
