@@ -3418,7 +3418,7 @@ mod tests {
         stock_opt.insert("RELIANCE", bucket);
 
         let mut sel = ContractSelection::default();
-        let ladders = build_ladders(&stock_opt, &spot("RELIANCE", 1000), &mut sel);
+        let ladders = build_ladders(&stock_opt, &spot("RELIANCE", 1000), 0, &mut sel);
         assert!(!ladders.is_empty(), "the fixture must produce a ladder");
 
         for ladder in &ladders {

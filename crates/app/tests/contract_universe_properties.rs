@@ -204,7 +204,7 @@ proptest! {
 
     /// CURRENT EXPIRY ONLY, FOR OPTIONS.
     ///
-    /// Options take the nearest expiry and nothing else — the operator's rule,
+    /// Options take the current expiry and nothing else — the operator's rule,
     /// and the difference between a liquid book and a dead one. Futures take
     /// every expiry by the same rule, so this asks only about options.
     #[test]
@@ -219,6 +219,11 @@ proptest! {
             if !r.class.is_option() || !chosen.contains(&r.security_id) {
                 continue;
             }
+            // A stock rolls to the next expiry on its own expiry day and falls
+            // back to today's only when no later one exists (owner,
+            // 2026-12-24). An index keeps today's. Every expiry here carries
+            // at least 6 legs, so none is a stub.
+            let is_index = r.class == InstrumentClass::IndexOption;
             let nearest = rows
                 .iter()
                 .filter(|o| {
@@ -227,7 +232,7 @@ proptest! {
                         && o.expiry_ymd >= TODAY
                 })
                 .map(|o| o.expiry_ymd)
-                .min();
+                .min_by_key(|e| (!is_index && *e == TODAY, *e));
             prop_assert_eq!(
                 Some(r.expiry_ymd),
                 nearest,
