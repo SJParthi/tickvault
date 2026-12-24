@@ -512,6 +512,66 @@ mod tests {
         assert!(tiles[2].detail.contains("may be missing"));
     }
 
+    /// Every answer a check can save has its own words and light. Only the
+    /// clean one is green, and an answer this page does not know is shown grey.
+    #[test]
+    fn test_every_saved_answer_has_its_own_words_and_light() {
+        type Judge = fn(&[String], &[Value]) -> Answer;
+        let cross: (&str, Judge, &[(&str, Light, &str)]) = (
+            "outcome",
+            judge_cross_verify,
+            &[
+                ("clean", Light::Green, "same prices as Dhan"),
+                ("diverged", Light::Red, "differences found"),
+                ("partial", Light::Amber, "only part was compared"),
+                ("blind", Light::Amber, "nothing could be compared"),
+                ("degraded", Light::Amber, "the check did not finish"),
+                ("no_data", Light::Grey, "no prices to compare"),
+                ("later_word", Light::Grey, "later_word"),
+            ],
+        );
+        let month: (&str, Judge, &[(&str, Light, &str)]) = (
+            "verdict",
+            judge_option_month,
+            &[
+                ("clean", Light::Green, "all in the right month"),
+                ("violation", Light::Red, "wrong options found"),
+                ("partial", Light::Amber, "only part was checked"),
+                ("later_word", Light::Grey, "later_word"),
+            ],
+        );
+        let card: (&str, Judge, &[(&str, Light, &str)]) = (
+            "outcome",
+            judge_report_card,
+            &[
+                ("complete", Light::Green, "complete"),
+                ("partial", Light::Amber, "part of the day is missing"),
+                ("degraded", Light::Amber, "some figures could not be read"),
+                ("feed_off", Light::Grey, "the feed was off"),
+                ("later_word", Light::Grey, "later_word"),
+            ],
+        );
+        for (column, judge, answers) in [cross, month, card] {
+            for &(saved, light, words) in answers {
+                let row = one_row(&[
+                    ("trading_date_ist", day("2026-10-30")),
+                    (column, json!(saved)),
+                ]);
+                let tile = row_tile("check", &row, NOW, judge);
+                assert_eq!(tile.value, format!("2026-10-30: {words}"));
+                assert_eq!(tile.status, light, "{saved}");
+                assert!(tile.detail.contains("unknown"), "{}", tile.detail);
+            }
+            // A row that names no day is not an answer for today.
+            let undated = one_row(&[(column, json!("clean"))]);
+            let tile = row_tile("check", &undated, NOW, judge);
+            assert_eq!(
+                (tile.value.as_str(), tile.status),
+                ("unknown day", Light::Grey)
+            );
+        }
+    }
+
     #[test]
     fn test_long_candles_use_the_newer_of_findings_and_pass() {
         let found = |d: &str| one_row(&[("trading_date_ist", day(d)), ("findings", json!(1_500))]);
