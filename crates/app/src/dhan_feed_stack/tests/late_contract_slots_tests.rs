@@ -26,7 +26,10 @@ fn offer_late(
         spot_topup.as_mut(),
         &at,
         None,
-        |_, _, _| panic!("no connection is left to open"),
+        |rest, _, _| {
+            assert_eq!(rest.len(), 0, "no connection is left to open");
+            0
+        },
     )
 }
 
@@ -130,7 +133,10 @@ fn a_drifted_selection_is_refused_and_not_owed() {
         None,
         &at,
         None,
-        |_, _, _| panic!("a refused selection opens nothing"),
+        |rest, _, _| {
+            assert_eq!(rest.len(), 0, "a refused selection opens nothing");
+            0
+        },
     );
     assert_eq!((late.placed.len(), late.owed, sent.len()), (0, 0, 0));
     assert_eq!(live[0].1, 5_000);
