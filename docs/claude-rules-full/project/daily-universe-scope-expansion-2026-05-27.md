@@ -4040,3 +4040,19 @@ Owner wrote (2026-12-14), verbatim, typos preserved:
 - Dropping any KEPT failure mode, loss counter, or `ErrorCode` filter from paging, or trimming local `/metrics`.
 - Raising the standing stop line above $54 without a fresh dated quote, or weakening October ($185) / November ($140) historical guard checks.
 - Packing any CloudWatch metric filter pattern over 900 chars or pushing any log group past the 95-filter safety ceiling.
+
+#### Quote 67 (2026-12-24, ~14:15 IST) — DECEMBER 2026 ONLY: THE STOP LINE MOVES $54 → $66 SO THE LAST FOUR TRADING DAYS ARE RECORDED; ₹5,000 STAYS THE LIMIT FROM JANUARY 2027 (preserve EXACTLY)
+
+Owner wrote (2026-12-24), verbatim, typos kept: "see its simplw dude even including gst after conevrsion from. ussd to inr also it hsdu lneevr evr cross mroe than 5k per mpnth ddue opklay?" Then, asked "Should I keep the server on for the last four trading days of December, for about ₹350 more?" with the figures below: "yes keep it dude atekast starting jan mon th 2027 can ti be alwyas inside with 5k inr that too alwyas after considerg all oru newre requiemenets fucntionlaities scenarios and evryhtign as well dude okay?"
+
+What he was shown (one Cost Explorer read, $0.01, 24 December; estimates at ₹92.19/USD with GST): $47.32 spent to the morning of 24 December; a closed day costs about $1.33 and a trading day about $2.30; $54 is crossed on Monday 28 December. Server stopped from the 28th: about $59.20 (₹5,460). Server on every trading day: about $63.05 (₹5,810). So the stop saves about ₹350 and loses up to four sessions, the 29 December stock expiry included.
+
+**What this changes, and nothing else:** `DECEMBER_2026_KILL_USD` = **$66** and the native `limit_amount` = **"66"**, for December 2026 (UTC month) only. From 1 January 2027 the standing line is $54 (Quote 66) again: the code clamp enforces it by itself, and the native `limit_amount` returns to **"54"** on or after 1 January.
+
+**January is not solved by the line alone.** At December's daily costs January is about ₹5,600, and stored data adds about ₹160 to ₹210 a month to every later bill, so the $54 stop would fire near the end of the month. Savings with no tick loss must land first, each with its own dated owner decision.
+
+##### What violates Quote 67 (REJECT)
+- Any month other than December 2026 above $54 without a fresh dated quote, or treating $66 as standing.
+- Leaving the native `limit_amount` at "66" into January 2027, or a native stop below $66 during December 2026.
+- Changing instance, disk, IOPS, throughput, storage classes, retention or the fixed address under Quote 67.
+- Calling $66 the expected bill: it is a ceiling.

@@ -40,6 +40,17 @@ paths:
 >
 > **⚠ OPERATOR RULING 2026-07-19 — 30 GB accepted, t4g.medium as-of-now, NEW HARD TARGET < ₹1,000/mo:** verbatim quote + the itemized sub-1K path live in the dedicated "OPERATOR RULING 2026-07-19" section below. The base bill alone (~₹1,077/mo at the ~176-hr auto-schedule basis) EXCEEDS the target — <₹1,000 is UNREACHABLE without at least one operator-gated lever; see the lever table.
 
+## OPERATOR RULING 2026-12-24 — December 2026 only: stop at $66 so the last four trading days are recorded; ₹5,000 from January 2027 (Quote 67)
+
+Owner, 2026-12-24: "yes keep it dude atekast starting jan mon th 2027 can ti be alwyas inside with 5k inr that too alwyas after considerg all oru newre requiemenets fucntionlaities scenarios and evryhtign as well dude okay?" Full record and REJECT list: `docs/claude-rules-full/project/daily-universe-scope-expansion-2026-05-27.md` §0 Quote 67.
+
+| | Before (Quote 66) | After (Quote 67) |
+|---|---|---|
+| December 2026 (`DECEMBER_2026_KILL_USD`, code clamp + native `limit_amount`) | $54 | **$66**, December 2026 (UTC month) only; expected bill about $63 (₹5,810) |
+| From 1 January 2027 | $54, GST included | **unchanged: $54**; native `limit_amount` "66" -> "54" on or after 1 January |
+
+Measured 24 December (Cost Explorer, before GST): r8g.large about $0.67 a trading day; disk $0.44, stored files about $0.30, alarms $0.21 and the fixed address $0.12 every day, server on or off.
+
 ## OPERATOR RULING 2026-12-14 — strict under-₹5,000/month incl. 18% GST (@ ₹92.19/USD): $54 standing stop line & zero-monitoring-loss CloudWatch consolidation (Quote 66)
 
 Owner, 2026-12-14 (verbatim, typos preserved): `"see you shdou lrun 30 days also with buffer without missign any single ttradign day buffere runnign horus m anually or uaotmically also wihtout even stoppign anythgin ddue but still with in 5 k inr including gst tax other chanregs dude okay? not 5.5k only 5 k inr per motnhd dude okayu?"`, `"but not msisign any ticks or data or not even the single latency issues also dude okay?"`, `"jsut go ahea dwith whatver your reocmmendation dude okauy? jsut go ajea dide okay?"`. Full record and REJECT list: `docs/claude-rules-full/project/daily-universe-scope-expansion-2026-05-27.md` §0 Quote 66.

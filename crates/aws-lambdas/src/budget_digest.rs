@@ -56,7 +56,8 @@ pub const GST_MULT: f64 = 1.18;
 /// (2026-10-13, operator Quote 30: AWS at or under ₹15,000 a month) → $185
 /// (2026-10-28, operator Quote 45: October 2026 only; November onward $75)
 /// → $90 November 2026 only (Quote 52) → $140 November 2026 only (Quote 59)
-/// → $62 from December 2026 (Quote 54) → $54 from 2026-12-14 (Quote 66).
+/// → $62 from December 2026 (Quote 54) → $54 from 2026-12-14 (Quote 66)
+/// → $66 December 2026 only (2026-12-24, Quote 67), $54 again from January 2027.
 /// KEEP IN SYNC with budget.tf limit_amount + budget-guards.tf
 /// BUDGET_KILL_USD + hard_stop_guard::DEFAULT_BUDGET_KILL_USD —
 /// `budget_ceiling_lockstep_guard.rs` fails the build if they drift.
@@ -375,7 +376,7 @@ mod tests {
         assert!(msg.contains("_This month_:  ₹3829   ($41.54)"), "{msg}");
         assert!(msg.contains("_Forecast EOM_: ₹4748   ($51.51)"), "{msg}");
         assert!(msg.contains("₹92.19/USD"), "{msg}");
-        assert!((pct - 41.537 / 54.0 * 100.0).abs() < 1e-9);
+        assert!((pct - 41.537 / 66.0 * 100.0).abs() < 1e-9);
     }
 
     #[test]
