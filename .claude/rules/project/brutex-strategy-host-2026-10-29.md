@@ -46,6 +46,20 @@
 - `daily-universe-scope-expansion-2026-05-27.md` §28.5 (the same-day speed-only lift for the old indicator/strategy modules, if merged): WITHDRAWN — those modules do not trade brutex strategies, so speeding them up serves no live path.
 - `dhan-rest-only-noise-lock-2026-07-14.md`: decision 4's alert ("I get an alert") is the dated quote for ONE new page family, "strategy version or snapshot refused", edge-triggered once per refused version/snapshot per day; its row in that file lands with the code that sends it.
 
+## §3.1 Amendment 2026-12-24: brutex's shared tools may also be used, pinned
+
+Owner, 2026-12-24 (~15:03 IST), asked with a table of three decisions ending "Do you say yes to all three?", answered: "Yes to all three". The row read: "Tickvault uses brutex's own ban list, lots, moneyness and Greeks code, read-only and locked to one tested version", because "Both sides always give the same answer". Earlier the same day he wrote: "Even ban list check everyday … whenever brutex common functionalities gets updated or changed this tickvault should be entirely usable".
+
+| Aspect | Locked value |
+|---|---|
+| What | brutex crates holding the ban-list rule, lot sizes, moneyness and Greeks, and what those crates need, as Cargo `git` dependencies |
+| Pin | one exact brutex commit, `rev = "<40-char sha>"`, the same for every brutex crate; moved only by a reviewed tickvault pull request with golden tests passing. A robot may open that pull request, never merge it |
+| Access | READ only, as `brutex-readonly-lock-2026-07-18.md` §1.1 and §1.3. No copy of the code into this repository |
+| `deny.toml` | `allow-git = ["https://github.com/SJParthi/brutex"]`, nothing wider, in the same pull request as the first dependency |
+| Trading | the tools feed practice trading and checks only; no real order, no strategy logic, and the tick path stays O(1) without allocation |
+
+REJECT: a branch, tag, range or path dependency; two different brutex commits in one build; vendored copies; an automatic merge of a pin move; a wider `allow-git`; using this to bring in strategy logic (§2 governs that).
+
 ## §4. REJECT (any PR that does one of these)
 
 - Adds strategy logic of tickvault's own, or trades a brutex strategy through `crates/trading/src/indicator` or `crates/trading/src/strategy`.
