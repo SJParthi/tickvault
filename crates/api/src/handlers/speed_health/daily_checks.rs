@@ -79,11 +79,16 @@ fn long_candles_sql(ist_now: i64) -> String {
     )
 }
 
+/// The newest day's option-month check. A restart after the close runs it
+/// again, and a run that could not wait for the day's last candles saves
+/// `partial`: it must not hide the day's finished answer, so a wrong option
+/// comes first, then a clean day, then the newest of the rest.
 fn option_month_sql(ist_now: i64) -> String {
     format!(
-        "SELECT trading_date_ist, verdict, contracts_checked, off_expiry, expired \
+        "SELECT trading_date_ist, verdict, contracts_checked, off_expiry, expired, ts, \
+         CASE WHEN verdict = 'violation' THEN 2 WHEN verdict = 'clean' THEN 1 ELSE 0 END said \
          FROM {EXPIRY_SCOPE_AUDIT_TABLE} WHERE ts >= '{}' AND feed = 'dhan' \
-         ORDER BY ts DESC LIMIT 1",
+         ORDER BY trading_date_ist DESC, said DESC, ts DESC LIMIT 1",
         since(ist_now)
     )
 }
@@ -626,6 +631,14 @@ mod tests {
             cross_verify_sql(NOW, 1)
                 .contains("ORDER BY trading_date_ist DESC, differs DESC, attempt_at DESC")
         );
+        // Regression (2026-12-24): a `partial` re-run hid a finished answer.
+        let month = option_month_sql(NOW);
+        for part in [
+            "CASE WHEN verdict = 'violation' THEN 2 WHEN verdict = 'clean' THEN 1 ELSE 0 END said",
+            "ORDER BY trading_date_ist DESC, said DESC, ts DESC LIMIT 1",
+        ] {
+            assert!(month.contains(part), "{month}");
+        }
     }
 
     #[test]

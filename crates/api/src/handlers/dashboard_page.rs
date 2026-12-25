@@ -172,7 +172,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
   <div id="status"></div>
 
   <div class="links">
-    <a href="/feeds">Feed control</a>
+    <a href="/feeds">Feed status</a>
     <a href="/health">Raw health</a>
   </div>
 
@@ -324,7 +324,6 @@ function renderFeeds(feeds, feedsHealth) {
     } else {
       appendKV(m, "last tick", hv.last_tick_age_secs + "s ago");
     }
-    appendKV(m, "candles", String(hv.candles_total || 0));
     if ((hv.subscribed_total || 0) > 0) appendKV(m, "subscribed", String(hv.subscribed_total));
     if ((hv.decoded_emitted || 0) > 0) appendKV(m, "decoded", String(hv.decoded_emitted));
     if ((hv.decoded_dropped || 0) > 0) appendKV(m, "unmatched", String(hv.decoded_dropped));
@@ -360,8 +359,8 @@ const fnoNum = (v, d) => v == null ? "—"
   : Number(v).toLocaleString("en-IN", { minimumFractionDigits: d, maximumFractionDigits: d });
 const FNO_STATUS = {
   live: "🟢 Live",
-  stale: "⚠️ Not live — the newest price is old; the feed may be stalled",
-  closed: "⭕ Market closed — any prices below are stored session prices",
+  stale: "⚠️ Not live — ",
+  closed: "⭕ Market closed — ",
   no_fno_list: "❔ Today's F&O stock list is not ready yet",
   no_data: "❔ No F&O stock price captured in the last few minutes",
   unreachable: "🆘 The database did not answer — no prices shown",
@@ -371,7 +370,7 @@ function renderFno() {
   fnoBody.replaceChildren();
   const d = fnoData;
   if (!d) { fnoNote.textContent = "— could not read F&O stocks."; fnoNote.className = "fno-note err"; return; }
-  let note = FNO_STATUS[d.status] || ("❔ " + d.status);
+  let note = (FNO_STATUS[d.status] || ("❔ " + d.status)) + d.why;
   if (d.as_of_ist) note += " · as of " + d.as_of_ist + " IST";
   if (d.fno_stocks_total) note += " · " + d.stocks_priced + " of " + d.fno_stocks_total + " F&O stocks priced";
   const ban = d.fno_ban || { banned: [], text: "F&O ban list: not read" };
@@ -552,8 +551,8 @@ mod tests {
         // We assert the structural section/metric markers instead.
         // "underlyings" / "derivatives" retired 2026-07-19 (BATCH-5) with the
         // dead instrument-master stats tiles (their source tables are dropped
-        // at boot). "ticks" / "candles" / "last tick" survive via the live
-        // per-feed section (hv.ticks_total / hv.candles_total).
+        // at boot). "ticks" / "last tick" survive via the live per-feed
+        // section; its candle count was never reported and left 2026-12-24.
         for marker in [
             "Feeds",
             "Overall health",
@@ -748,6 +747,18 @@ mod tests {
                 "the page must explain status {status}"
             );
         }
+    }
+
+    /// The server says why a price is old (`fno_stocks::why`): the page used to
+    /// blame the feed during every closing auction (2026-12-24).
+    #[test]
+    fn test_regression_dashboard_page_takes_the_reason_from_the_server() {
+        assert!(DASHBOARD_HTML.contains("|| (\"❔ \" + d.status)) + d.why;"));
+        assert!(!DASHBOARD_HTML.contains("may be stalled"));
+        assert!(
+            !DASHBOARD_HTML.contains("candles_total"),
+            "nothing reports it"
+        );
     }
 
     #[test]

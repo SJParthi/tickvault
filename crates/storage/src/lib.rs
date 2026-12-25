@@ -88,6 +88,8 @@ mod global_qcfg_tests {
 pub mod archive_quiesce;
 pub(crate) mod boot_log_defer;
 pub mod boot_probe;
+/// Signs of life while the app starts, read by the app's `boot_deadline`.
+pub mod boot_progress;
 pub(crate) mod sync;
 // 2026-09-22 ("no views anywhere"): `console_views` no longer creates any
 // view. It DROPS every retired console view name at boot, before any table
@@ -136,6 +138,9 @@ pub mod feed_gap_audit_persistence;
 /// Dual-feed scoreboard (operator 2026-07-10): the per-day per-feed
 /// scoreboard row + the per-instrument coverage detail table.
 pub mod feed_scoreboard_persistence;
+/// One row per live message that was not read to its end: which one, and on
+/// which connection.
+pub mod feed_unreadable_frames_persistence;
 /// Daily timeframe-consistency verifier (operator 2026-07-13): one row per
 /// finding cell where a stored higher-TF candle disagrees with its
 /// recomputed-from-1m value (TF-VERIFY-01/02).
@@ -300,6 +305,8 @@ pub mod owner_action_audit;
 pub mod live_order_events_persistence;
 /// The strategies' trade diary: `strategy_trades` and `strategy_bar_values`.
 pub mod strategy_diary_persistence;
+/// One row per thing that happened to our Dhan token (used, renewed, failed).
+pub mod token_event_audit_persistence;
 // Audit PR42b (2026-10-01): disk tier for the four order-side audit writers
 // (order_audit, pnl_audit, order_leg_pnl, and live_order_events since
 // 2026-11-12, plan item LF-5) — a failed flush is written to
@@ -317,11 +324,17 @@ pub mod premarket_checks_persistence;
 // audit — rebuild of the Phase-0 Item-25 table deleted in #T4 (2026-05-20);
 // the OnEod row is the daily heartbeat/denominator (STORAGE-GAP-03).
 pub mod pnl_audit_persistence;
+/// One `pnl_audit` row written on its own, kept on disk while the database is
+/// down.
+pub mod pnl_day_record;
 // Dead-code sweep batch 1 (2026-07-18): `prev_day_ohlcv_persistence` DELETED
 // — zero callers since its sole feeder `prev_day_ohlcv_boot.rs` died in
 // PR-C3 (2026-07-14). The `prev_day_ohlcv` TABLE stays read-only (forensic;
 // partition_manager sweep string retains it).
 // One-shot `2026-09-19-fresh-start` schema reset (scope lock: "THIS TIME ALONE").
+#[cfg(test)]
+#[path = "faulty_questdb_tests.rs"]
+mod faulty_questdb;
 pub mod fresh_start_reset;
 pub mod questdb_health;
 pub mod seal_absorption;
@@ -404,6 +417,8 @@ pub mod hot_thread_sched;
 // 2026-12-24: messages and packets the frame drain read, or could not read,
 // per IST day; stored on the daily `tick_conservation_audit` row.
 pub mod decode_day_tally;
+// Saves that tally about once a minute, so a restart keeps the whole day.
+pub mod decode_day_file;
 // Owner 2026-10-30: per-minute host evidence (CPU wait, CPU, disk, QuestDB
 // backlog, ticks) and the daily "is the 4-core box needed" verdict.
 pub mod host_capacity_minute;
@@ -453,6 +468,8 @@ pub mod wal_backlog_trend;
 // Applied-watermark for the frame WAL (2026-09-05): a restart must never replay
 // frames whose rows already reached the database. Sibling of `ws_frame_spill`.
 pub mod wal_applied_watermark;
+// The watcher's verdict on the candle tables alone (2026-12-24).
+pub(crate) mod candle_sink_view;
 // Deferred-depth marks (2026-09-29, plan item 45a): frames whose depth rows the
 // ingest shed skipped are kept from the WAL prunes until written back.
 pub mod wal_deferred_depth;

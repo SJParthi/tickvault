@@ -6,10 +6,14 @@
 //!   risk (`RiskEngine::set_entry_block`): its loss is not being measured. So
 //!   does a book that failed the local reconcile, until it agrees again. An
 //!   order that shrinks a position always passes; nothing is halted or paged.
-//! - [`reset_day`]: the daily reset, which first writes down every paper
-//!   position it is about to forget and every exit still waiting. A reset the
-//!   app was off for is written down at the next start
+//! - [`reset_day`]: the daily reset, which first writes down the day's profit,
+//!   every paper position it is about to forget and every exit still waiting.
+//!   A reset the app was off for is written down at the next start
 //!   ([`record_reset_while_off`]).
+//!
+//! A cleared position goes to `live_order_events` while the live paper chain
+//! runs, else to `order_audit`: exactly one of them, so it is never lost
+//! because that chain is switched off.
 //!
 //! Cold: once a second and per marked second, never per tick. The once a
 //! second walk is O(open positions), O(1) while nothing is held.
@@ -23,6 +27,7 @@ use tickvault_storage::live_order_events_persistence::{
     LIVE_ORDER_EVENTS_FEED_DHAN, LIVE_ORDER_EVENTS_SYMBOL_NA, LiveOrderEvent, LiveOrderEventKind,
     LiveOrderMode, LiveOrderSide,
 };
+use tickvault_storage::order_audit_persistence::OrderAuditRow;
 use tickvault_trading::brutex_host::worst_fill::rupees_to_paise;
 use tickvault_trading::oms::OrderManagementSystem;
 use tickvault_trading::risk::engine::RiskEngine;
@@ -31,7 +36,8 @@ use tickvault_trading::safety_state::{PositionSnapshotEntry, SafetyLoadOutcome};
 use tracing::{info, warn};
 
 use super::{
-    BookState, LegPnlKind, RuntimeCtx, SelfTestState, emit_leg_pnl, live_fill_arm, square_off_arm,
+    BookState, LegPnlKind, RuntimeCtx, SelfTestState, day_audit, emit_leg_pnl, live_fill_arm,
+    square_off_arm,
 };
 
 /// Seconds without a price, in the session, after which a held position's
@@ -225,6 +231,7 @@ pub(super) fn reset_day(
     self_test: &mut SelfTestState,
     ctx: &RuntimeCtx,
 ) {
+    day_audit::note_day_end(ctx, risk, oms.is_dry_run());
     record_book_before_reset(risk, book, ctx);
     super::perform_daily_reset(risk, oms, book, self_test, &ctx.marks_wanted);
 }
@@ -235,6 +242,7 @@ pub(super) fn reset_day(
 /// wiped. O(open + waiting), once a day.
 fn record_book_before_reset(risk: &RiskEngine, book: &mut BookState, ctx: &RuntimeCtx) {
     let now_ns = crate::live_fill::wall_ist_ns();
+    let mut order_rows = Vec::new();
     for (i, (security_id, segment)) in risk.open_position_keys().enumerate() {
         let Some(pos) = risk.position_in_segment(security_id, segment) else {
             continue;
@@ -254,14 +262,18 @@ fn record_book_before_reset(risk: &RiskEngine, book: &mut BookState, ctx: &Runti
         // its plan owns: one position, one `square_off` row.
         if !square_off_arm::owns(ctx.square_off.as_ref(), (security_id, segment)) {
             let seq = i32::try_from(i).unwrap_or(i32::MAX);
-            record_cleared_position(ctx, (security_id, segment), pos, mark, now_ns, seq);
+            let key = (security_id, segment);
+            order_rows.extend(record_cleared_position(ctx, key, pos, mark, now_ns, seq));
         }
     }
+    day_audit::send_orders(ctx, order_rows);
     live_fill_arm::refuse_waiting_exits(book, ctx, "daily_reset");
 }
 
 /// The coded warning and the `square_off` row of one position a daily reset
-/// clears.
+/// clears. Returns the `order_audit` row to write instead when the live paper
+/// chain's events took none.
+#[must_use]
 fn record_cleared_position(
     ctx: &RuntimeCtx,
     (security_id, segment): (u64, ExchangeSegment),
@@ -269,7 +281,7 @@ fn record_cleared_position(
     mark: Option<f64>,
     now_ns: i64,
     seq: i32,
-) {
+) -> Option<OrderAuditRow> {
     warn!(
         code = ErrorCode::RiskGapPositionPnl.code_str(),
         source = "open_position_at_daily_reset",
@@ -283,18 +295,24 @@ fn record_cleared_position(
         "RISK-GAP-02: a paper position was still open at the daily reset; its book entry \
          is cleared without a sale (paper only, no broker order)"
     );
-    if let Some(tx) = ctx.live_fill_events.as_ref()
-        && tx
-            .try_send(square_off_row(
-                (security_id, segment),
-                pos,
-                mark,
-                now_ns,
-                seq,
-            ))
-            .is_err()
-    {
-        metrics::counter!(crate::live_fill::EVENTS_DROPPED_COUNTER).increment(1);
+    let key = (security_id, segment);
+    if let Some(tx) = ctx.live_fill_events.as_ref() {
+        if tx
+            .try_send(square_off_row(key, pos, mark, now_ns, seq))
+            .is_ok()
+        {
+            return None;
+        }
+        crate::live_fill::event_loss::note_event_row_dropped("daily_reset_event_channel");
+    }
+    Some(day_audit::cleared_row(key, pos, mark))
+}
+
+/// Why and at what profit a daily reset cleared a position.
+pub(super) fn cleared_reason(pos: &PositionInfo, mark: Option<f64>) -> String {
+    match mark {
+        Some(m) => format!("daily_reset;not_sold;open_pnl={:.2}", pos.unrealized_at(m)),
+        None => "daily_reset;not_sold;never_priced".to_owned(),
     }
 }
 
@@ -321,12 +339,16 @@ pub(super) fn positions_reset_while_off(
 /// would have. The row's time is this start. Cold, once per boot.
 pub(super) fn record_reset_while_off(cleared: &[PositionSnapshotEntry], ctx: &RuntimeCtx) {
     let now_ns = crate::live_fill::wall_ist_ns();
+    let mut order_rows = Vec::new();
     for (i, p) in cleared.iter().enumerate() {
         let mark = p.mark_price.filter(|m| m.is_finite() && *m > 0.0);
         let seq = i32::try_from(i).unwrap_or(i32::MAX);
         let key = (p.security_id, p.exchange_segment);
-        record_cleared_position(ctx, key, &p.info, mark, now_ns, seq);
+        order_rows.extend(record_cleared_position(
+            ctx, key, &p.info, mark, now_ns, seq,
+        ));
     }
+    day_audit::send_orders(ctx, order_rows);
 }
 
 /// The `square_off` row of a position the daily reset clears. It belongs to
@@ -395,10 +417,7 @@ fn square_off_row(
         remainder_qty: None,
         model_price_paise: None,
         worse_than_model: None,
-        reason: Some(match mark {
-            Some(m) => format!("daily_reset;not_sold;open_pnl={:.2}", pos.unrealized_at(m)),
-            None => "daily_reset;not_sold;never_priced".to_owned(),
-        }),
+        reason: Some(cleared_reason(pos, mark)),
         charges_paise: None,
         tick_paise: None,
         lot_size: Some(i64::from(pos.lot_size.max(1))),

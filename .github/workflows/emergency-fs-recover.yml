@@ -56,7 +56,12 @@
 #     restarted, docker is reset-failed + started, and a QuestDB that never
 #     answers now FAILS the run instead of reporting nothing to drop.
 #
-# WHAT IT DOES ON THE BOX (in order; every step fails loudly)
+# WHAT IT DOES ON THE BOX (in order; every step fails loudly). Since 2026-12-24
+# this is the Rust program already on the box, `tickvault-host host-tuning
+# fs-recover` (crates/app/src/host_tuning/fs_recover.rs), not a script this file
+# writes and pipes into a root shell. The program must be on the box: one older
+# than that date answers "unknown action" and this run stops there; dispatch
+# this workflow from a branch at a commit before that date for such a box.
 #   1. record enabled/disabled state, then stop + disable tickvault for recovery
 #   2. vacuum the system journal and the package cache (no market data)
 #   3. growpart + xfs_growfs so the grown volume is actually usable
@@ -203,81 +208,19 @@ jobs:
             || case "$OUT" in *InvalidPermission.Duplicate*) echo "rule already present";; *) echo "::error::could not open port 22 to ${RUNNER_IP}/32: $OUT"; exit 1;; esac
           echo "port 22 open to ${RUNNER_IP}/32 on $SG for this run"
 
-      - name: Write the on-box recovery script
-        env:
-          FORCE_DISK: ${{ inputs.force_disk_check }}
-        run: |
-          set -euo pipefail
-          cat > recover.sh <<'EOS'
-          set -u
-          echo "=== 0. before ==="; df -B1G / | tail -1
-          # Precondition (2026-09-08): this script is for a FULL root. On a box
-          # whose disk is fine it would still stop and disable the app, so it
-          # refuses unless the disk is actually full or the operator forced it.
-          # Exit 3 is the "refused" code the caller treats as terminal (never
-          # retried as an sshd-not-ready failure).
-          USED_PCT=$(df --output=pcent / | tail -1 | tr -dc '0-9')
-          if [ "${USED_PCT:-0}" -lt 95 ] && [ "__FORCE_DISK__" != "yes" ]; then
-            echo "REFUSED: root is ${USED_PCT:-?}% used, not full — this recovery stops and disables the app. Re-run with force_disk_check=yes if you really mean it."
-            exit 3
-          fi
-          # Preserve stop-app's intentional disable and runtime-only enablement.
-          APP_ENABLED_RC=0; APP_ENABLED=$(sudo systemctl is-enabled tickvault 2>/dev/null) || APP_ENABLED_RC=$?
-          case "$APP_ENABLED:$APP_ENABLED_RC" in enabled:0|disabled:1) APP_ENABLE_ARGS=();; enabled-runtime:0) APP_ENABLE_ARGS=(--runtime);; *) echo "REFUSED: tickvault enablement could not be classified safely"; exit 3;; esac
-          # Exit 4 is terminal: a retry must not adopt a failed disable as its baseline.
-          restore_app_enabled() {
-            rc=$?
-            if [ "$APP_ENABLED" != disabled ] && ! sudo systemctl enable "${APP_ENABLE_ARGS[@]}" tickvault; then echo "FAILED: could not restore tickvault enablement"; rc=4; fi
-            RESTORED_RC=0; RESTORED=$(sudo systemctl is-enabled tickvault 2>/dev/null) || RESTORED_RC=$?
-            [ "$RESTORED:$RESTORED_RC" = "$APP_ENABLED:$APP_ENABLED_RC" ] || { echo "FAILED: tickvault enablement restoration was not confirmed"; rc=4; }
-            exit "$rc"
-          }
-          trap restore_app_enabled EXIT
-          sudo systemctl stop tickvault || true
-          sudo systemctl disable "${APP_ENABLE_ARGS[@]}" tickvault || true
-          # Sizes are printed so the operator can see what fills the disk; the
-          # WAL, spill and DLQ are KEPT (no verified S3 copy is checked here).
-          sudo du -sBG /opt/tickvault/data/spill /opt/tickvault/data/dlq /opt/tickvault/data/ws_wal /opt/tickvault/data/spill-hold 2>/dev/null || true
-          sudo rm -f /var/lib/tickvault/emergency-ballast.bin || true; sudo journalctl --vacuum-size=200M || true
-          sudo dnf clean all >/dev/null 2>&1 || true
-          sync
-          echo "AFTER-VACUUM"; df -B1G / | tail -1
-          ROOT=$(findmnt -no SOURCE /); DISK=$(lsblk -no PKNAME "$ROOT")
-          # Only the TRAILING digits are the partition number: /dev/nvme0n1p1 -> "1".
-          # The first live run used 's/[^0-9]*//' and got "0n1p1", which growpart
-          # rejected — the filesystem stayed at its old size while the run said OK.
-          PART=$(lsblk -no KNAME "$ROOT" | sed 's/.*[^0-9]//')
-          case "$PART" in ''|*[!0-9]*) echo "FAILED: could not derive a numeric partition number from $ROOT"; exit 1;; esac
-          sudo growpart "/dev/$DISK" "$PART" || echo "growpart-nochange"
-          FSTYPE=$(findmnt -no FSTYPE /)
-          if [ "$FSTYPE" = xfs ]; then sudo xfs_growfs -d /; else sudo resize2fs "$ROOT"; fi || { echo "FAILED: fs grow failed"; exit 1; }
-          echo "AFTER-GROW"; df -B1G / | tail -1
-          # After a disk-full boot dockerd could not dial containerd (first live run);
-          # restarting containerd and clearing docker's failed state fixed it.
-          sudo systemctl restart containerd || true
-          sudo systemctl reset-failed docker docker.socket 2>/dev/null || true
-          sudo systemctl start docker || true
-          sleep 5
-          sudo docker start tv-questdb >/dev/null 2>&1 || true
-          up=0
-          for i in $(seq 1 90); do curl -fsS 'http://127.0.0.1:9000/exec?query=SELECT%201' >/dev/null 2>&1 && { up=1; break; }; sleep 2; done
-          if [ "$up" != 1 ]; then echo "FAILED: QuestDB never answered on :9000"; sudo docker ps -a; exit 1; fi
-          sudo systemctl restart amazon-ssm-agent || true
-          sleep 5; systemctl is-active amazon-ssm-agent || true
-          echo "FINAL"; df -h / | tail -1
-          EOS
-          sed -i "s/__FORCE_DISK__/$([ "$FORCE_DISK" = yes ] && echo yes || echo no)/" recover.sh
-
       - name: Push a 60-second key via EC2 Instance Connect and run the recovery
         env:
           IID: ${{ steps.box.outputs.iid }}
           IP: ${{ steps.box.outputs.ip }}
           AZ: ${{ steps.box.outputs.az }}
+          FORCE_DISK: ${{ inputs.force_disk_check }}
         run: |
           # GitHub runs the step with `bash -e`. A freshly started box refuses
           # the first connections (sshd is not up yet), so a failed ssh or key
           # push must reach the retry below, not end the step.
           set +e -uo pipefail
+          # Only the exact word yes forces it; the input itself never reaches ssh.
+          FORCE_ARG=; [ "$FORCE_DISK" != yes ] || FORCE_ARG=' force'
           ssh-keygen -q -t ed25519 -N '' -f eic_key || exit 1
           ok=0
           for attempt in $(seq 1 30); do
@@ -289,17 +232,15 @@ jobs:
               sleep 10; continue
             fi
             ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes \
-                   -i eic_key ec2-user@"$IP" 'bash -s' < recover.sh; rc=$?
-            if [ "$rc" -eq 0 ]; then ok=1; break; fi
-            if [ "$rc" -eq 3 ] || [ "$rc" -eq 4 ]; then
-              echo "::error::the on-box safety precondition refused or enablement restoration was unconfirmed; review the reason above. No further SSH attempts will run."
-              exit 1
-            fi
+                   -i eic_key ec2-user@"$IP" "sudo /opt/tickvault/bin/tickvault-host host-tuning fs-recover$FORCE_ARG" < /dev/null; rc=$?
+            # 2: the program on the box is too old. 3: refused, nothing touched.
+            # 4: enablement not confirmed; a retry would adopt the disabled state.
+            case "$rc" in 0) ok=1; break;; 2|3|4) echo "::error::the recovery stopped with code $rc; the reason is above. No further SSH attempts will run."; exit 1;; esac
             echo "ssh attempt $attempt did not complete — sshd may still be starting; retrying in 15s"
             sleep 15
           done
           rm -f eic_key eic_key.pub
-          [ "$ok" = 1 ] || { echo "::error::recovery script never ran to completion"; exit 1; }
+          [ "$ok" = 1 ] || { echo "::error::the recovery never ran to completion"; exit 1; }
 
       - name: Close the run's SSH opening again
         if: always() && steps.ssh_open.outputs.cidr != ''

@@ -78,7 +78,8 @@ aws-sdk-ssm = { workspace = true }
 notify = { workspace = true }
 # Pure-Rust zero-unsafe Linux fallocate for the 3 GiB emergency disk ballast
 # (`host_tuning/disk_ballast.rs`). Already pinned in workspace Cargo.toml.
-rustix = { workspace = true }
+# `termios` (no new crate): `tv_secrets` hides a secret while it is typed.
+rustix = { workspace = true, features = ["termios"] }
 # brutex's own Greeks and strike ladder, one pinned commit (owner 2026-12-24).
 # Named only in `src/brutex_tools.rs`.
 brutex_greeks = { workspace = true }
@@ -151,6 +152,11 @@ harness = false
 
 [[bench]]
 name = "backup_dedup"
+harness = false
+
+# What the hot path pays to measure itself and to hand off a log line.
+[[bench]]
+name = "telemetry_record"
 harness = false
 
 [package.metadata.cargo-machete]

@@ -6,6 +6,8 @@
 //!   flood rejection, and pipelined `GET`+`POST` / `GET`+`GET`+`POST` JSON body
 //!   leading whitespace without false leading-CRLF flood errors or premature
 //!   idle timeouts.
+//! - 2026-12-24: 10,000 different ids on the quote endpoint (cache bound, right
+//!   answers, and 429 past the burst through the full router).
 //! - Attacker 8 M7 (`crates/api/src/middleware.rs`): rejecting duplicate
 //!   `Authorization` headers across all permutations with `401 Unauthorized`.
 
@@ -22,8 +24,13 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tower::ServiceExt;
 
+use tickvault_api::handlers::quote::get_quote;
 use tickvault_api::listener::HeaderTimeoutStream;
 use tickvault_api::middleware::{ApiAuthConfig, require_bearer_auth};
+use tickvault_api::public_guard::PUBLIC_API_BURST;
+use tickvault_api::response_cache::QUOTE_CACHE_MAX_ENTRIES;
+use tickvault_api::state::{SharedAppState, SystemHealthStatus};
+use tickvault_common::config::{DhanConfig, InstrumentConfig, QuestDbConfig};
 
 async fn ok_handler() -> &'static str {
     "ok"
@@ -495,4 +502,175 @@ async fn test_duplicate_authorization_headers_rejected_across_all_permutations()
         .append(axum::http::header::AUTHORIZATION, wrong_val);
     let resp_open = open_app.oneshot(req_open).await.expect("resp_open");
     assert_eq!(resp_open.status(), StatusCode::OK);
+}
+
+// ---------------------------------------------------------------------------
+// 2026-12-24: many different ids on `GET /api/quote/{security_id}`
+// ---------------------------------------------------------------------------
+
+/// Different ids asked for: about five times the quote cache's cap.
+const QUOTE_FLOOD_IDS: u64 = 10_000;
+/// Requests in flight at once.
+const QUOTE_FLOOD_IN_FLIGHT: u64 = 100;
+
+/// The price the fake database holds for an id; every seventh id has none.
+fn fake_ltp(security_id: u64) -> Option<f64> {
+    let whole = u32::try_from(security_id).expect("a small test id");
+    (!security_id.is_multiple_of(7)).then_some(f64::from(whole) + 0.25)
+}
+
+/// A loopback database answering the latest-tick query for the id it names.
+async fn start_quote_database() -> u16 {
+    async fn exec(uri: axum::http::Uri) -> String {
+        let id: u64 = uri
+            .query()
+            .unwrap_or("")
+            .split_once("security_id+%3D+")
+            .or_else(|| uri.query().unwrap_or("").split_once("security_id%20%3D%20"))
+            .map(|(_, rest)| rest.chars().take_while(char::is_ascii_digit).collect())
+            .and_then(|digits: String| digits.parse().ok())
+            .expect("the query names a security_id");
+        let rows = fake_ltp(id).map_or_else(Vec::new, |ltp| {
+            vec![serde_json::json!([
+                id,
+                "dhan",
+                "NSE_FNO",
+                ltp,
+                75,
+                100,
+                0,
+                null,
+                null,
+                null,
+                null,
+                "2026-12-24T09:20:00.000000Z"
+            ])]
+        });
+        serde_json::json!({ "dataset": rows }).to_string()
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind db");
+    let port = listener.local_addr().expect("db addr").port();
+    let app: Router = Router::new().route("/exec", get(exec));
+    tokio::spawn(async move {
+        let _stopped = axum::serve(listener, app).await;
+    });
+    port
+}
+
+fn quote_state(http_port: u16) -> SharedAppState {
+    SharedAppState::new(
+        QuestDbConfig {
+            host: "127.0.0.1".to_string(),
+            http_port,
+            pg_port: 8812,
+            ilp_port: 9009,
+        },
+        DhanConfig {
+            websocket_url: "wss://test".to_string(),
+            order_update_websocket_url: "wss://test".to_string(),
+            rest_api_base_url: "https://test".to_string(),
+            auth_base_url: "https://test".to_string(),
+            instrument_csv_url: "https://test/csv".to_string(),
+            instrument_csv_fallback_url: "https://test/csv2".to_string(),
+            max_instruments_per_connection: 100,
+            max_websocket_connections: 5,
+            sandbox_base_url: String::new(),
+        },
+        InstrumentConfig {
+            daily_download_time: "06:30:00".to_string(),
+            csv_cache_directory: std::env::temp_dir().display().to_string(),
+            csv_cache_filename: "test.csv".to_string(),
+            csv_download_timeout_secs: 30,
+            build_window_start: "06:00:00".to_string(),
+            build_window_end: "09:15:00".to_string(),
+        },
+        Arc::new(SystemHealthStatus::new()),
+    )
+}
+
+/// Asks for one id; returns the status and the body.
+async fn ask_quote(app: Router, security_id: u64) -> (StatusCode, serde_json::Value) {
+    let reply = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/quote/{security_id}"))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("reply");
+    let status = reply.status();
+    let body = axum::body::to_bytes(reply.into_body(), 64 * 1024)
+        .await
+        .expect("body");
+    (
+        status,
+        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+/// 10,000 different ids against the handler, with no rate limit in front: the
+/// cache fills to its cap and never past it, and every answer is that id's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_ten_thousand_quote_ids_keep_the_cache_bounded_and_every_answer_right() {
+    let state = quote_state(start_quote_database().await);
+    let app: Router = Router::new()
+        .route("/api/quote/{security_id}", get(get_quote))
+        .with_state(state.clone());
+    let (mut first, mut most_held) = (1, 0);
+    while first <= QUOTE_FLOOD_IDS {
+        let last = (first + QUOTE_FLOOD_IN_FLIGHT - 1).min(QUOTE_FLOOD_IDS);
+        let asked: Vec<_> = (first..=last)
+            .map(|id| (id, tokio::spawn(ask_quote(app.clone(), id))))
+            .collect();
+        for (id, reply) in asked {
+            let (status, body) = reply.await.expect("join");
+            match fake_ltp(id) {
+                Some(ltp) => {
+                    assert_eq!(status, StatusCode::OK, "id {id}: {body}");
+                    assert_eq!(body["security_id"], id);
+                    assert_eq!(body["last_traded_price"], ltp, "id {id}");
+                }
+                None => assert_eq!(status, StatusCode::NOT_FOUND, "id {id}: {body}"),
+            }
+        }
+        let held = state.quote_cache().len();
+        assert!(
+            held <= QUOTE_CACHE_MAX_ENTRIES,
+            "{held} cached after {last}"
+        );
+        most_held = most_held.max(held);
+        first = last + 1;
+    }
+    // Below the cap nothing is evicted, so the batch before it is held whole.
+    let one_batch = usize::try_from(QUOTE_FLOOD_IN_FLIGHT).expect("small");
+    assert!(
+        most_held + one_batch >= QUOTE_CACHE_MAX_ENTRIES,
+        "the flood reached the cap: at most {most_held} held"
+    );
+}
+
+/// Through the full router the rate limit is what a flood meets: past the
+/// burst every other id is refused with 429 and never reaches the cache.
+#[tokio::test]
+async fn test_a_quote_flood_through_the_full_router_is_refused_past_the_burst() {
+    let state = quote_state(start_quote_database().await);
+    let router = tickvault_api::build_router(state.clone(), &[], true);
+    let started = std::time::Instant::now();
+    let (mut answered, mut refused) = (0_usize, 0_usize);
+    for id in 1..=500 {
+        match ask_quote(router.clone(), id).await.0 {
+            StatusCode::OK | StatusCode::NOT_FOUND => answered += 1,
+            StatusCode::TOO_MANY_REQUESTS => refused += 1,
+            other => panic!("id {id}: {other}"),
+        }
+    }
+    // The burst, plus what the limiter gives back while the loop runs.
+    let burst = usize::try_from(PUBLIC_API_BURST).expect("small");
+    let refill = usize::try_from(started.elapsed().as_secs() + 1).expect("small") * burst;
+    assert!(answered >= burst, "{answered} answered");
+    assert!(answered <= burst + refill, "{answered} answered");
+    assert!(refused > 0, "no request was refused");
+    assert_eq!(answered + refused, 500);
+    assert!(state.quote_cache().len() <= answered);
 }

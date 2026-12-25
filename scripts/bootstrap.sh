@@ -17,7 +17,7 @@
 #   5. Starts Docker infrastructure (8 services) — fails fast if Docker not running
 #   6. Waits for services to be healthy (QuestDB, Prometheus, Grafana)
 #   7. Initializes QuestDB tables (CREATE TABLE IF NOT EXISTS — idempotent)
-#   8. Verifies secrets in real AWS SSM + sends test Telegram notification
+#   8. Verifies secrets in real AWS SSM
 #   9. Verifies cargo check + cargo test
 #   10. Verifies observability stack (Prometheus targets, Grafana dashboards, etc.)
 #
@@ -141,7 +141,7 @@ if ! aws sts get-caller-identity --region "${REGION}" > /dev/null 2>&1; then
 fi
 
 # Auto-create QuestDB secrets if they don't exist (idempotent)
-ENVIRONMENT="${SSM_ENV}" bash scripts/provision-infra-secrets.sh
+cargo run --quiet -p tickvault-app --bin tv_secrets -- provision --env "${SSM_ENV}"
 
 # Fetch credentials and export for docker-compose
 echo -n "  Exporting QuestDB credentials... "
@@ -233,11 +233,7 @@ echo ""
 
 # ---- Step 7: Verify Secrets in Real AWS SSM ----
 echo -e "${CYAN}[8/10]${NC} Verifying secrets in AWS SSM..."
-if [ -f "scripts/setup-secrets.sh" ]; then
-    bash scripts/setup-secrets.sh
-else
-    echo -e "  ${YELLOW}scripts/setup-secrets.sh not found — skipping${NC}"
-fi
+cargo run --quiet -p tickvault-app --bin tv_secrets -- verify --env "${SSM_ENV}" || echo -e "  ${YELLOW}Add the missing ones with tv_secrets seed${NC}"
 echo ""
 
 # ---- Step 8: Verify ----

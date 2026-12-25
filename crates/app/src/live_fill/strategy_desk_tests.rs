@@ -735,9 +735,68 @@ fn test_regression_the_desk_keeps_a_contract_that_left_the_list() {
             expected_shares: 0,
             runtime_net_shares: 5,
             runtime_before_shares: None,
+            booked_avg_paise: None,
         });
         assert_eq!(chain.counters().position_reports, known);
     }
+}
+
+/// Regression: the process stops just after an entry was sent. The runtime
+/// still books it, and nobody read its answer, so the next start found a
+/// position with no owner. The stop now waits for the answer and saves.
+#[test]
+fn test_regression_settle_books_at_stop_keeps_the_owner_of_the_last_fill() {
+    let dir = std::env::temp_dir().join(format!("tv-sdesk-stop-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("books.state");
+    let (a, _) = planned(&[(1, Entry, Side::Buy)]);
+    let mut chain = chain_of(
+        vec![(a, setup("a", &[60], &[KEY]))],
+        &config(&[("a", 1_000)]),
+        (OPEN - 600) * NS,
+        Some(&path),
+    );
+    assert!(!chain.books_await_reports());
+    let mut sent = None;
+    let mut cum = 0;
+    for s in OPEN..OPEN + 80 {
+        cum += 1_000;
+        chain.on_tap(&tap(s, s * NS + 300_000_000, 100.0, cum));
+        let now = s * NS + 500_000_000;
+        chain.on_pass(now, now - DAY * NS).expect("pass");
+        chain.drain_outputs(|o| {
+            if let ChainOutput::Cmd(PaperCmd::Execute(x)) = o {
+                sent = Some(x);
+            }
+        });
+        if sent.is_some() {
+            break;
+        }
+    }
+    let x = sent.expect("the entry was sent");
+    assert!(chain.books_await_reports());
+    let (tx, mut rx) = tickvault_core::websocket::frame_ring::frame_ring(4);
+    let runtime = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(tx.try_send(position_report(&x, 10)).is_ok());
+    });
+    super::super::settle_books_at_stop(&mut chain, &mut rx);
+    runtime.join().expect("runtime");
+    assert!(!chain.books_await_reports());
+    // The writer's thread writes what waits and ends.
+    drop(chain);
+    let end = Instant::now() + Duration::from_secs(20);
+    let held = loop {
+        if let LoadedBooks::Today(s) = load_books(&path, DAY / 86_400)
+            && let Some(h) = s.holdings.first()
+        {
+            break h.clone();
+        }
+        assert!(Instant::now() < end, "the position was never saved");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!((held.owner.as_deref(), held.shares), (Some("a"), 10));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A trade opened earlier today in a contract that left the list keeps its

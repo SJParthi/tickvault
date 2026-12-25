@@ -25,7 +25,7 @@
 //!     subscribed             LONG,      -- on a socket at the end of the day's attach
 //!     not_subscribed         LONG,      -- wanted, never on a socket
 //!     dropped                LONG,      -- subscribed earlier today, not after a restart
-//!     nothing_received       LONG,      -- subscribed, no candle and no stored packet
+//!     nothing_received       LONG,      -- subscribed, no candle and no stored packet; a spot with packets and no candle too
 //!     late                   LONG,      -- subscribed after the open
 //!     no_trade               LONG,      -- packets came, nothing traded (normal)
 //!     unknown                LONG,      -- could not be judged

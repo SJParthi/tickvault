@@ -6,7 +6,9 @@
 //! query over the union of today's F&O list and index-membership list, plus
 //! both lists) and answers every filter from it with the shared pure
 //! [`select`]; the universe is cached for 2 s, so a sort, page or filter
-//! change inside that window reads no file and runs no query. The app
+//! change inside that window reads no file and runs no query. After the close
+//! a second bounded query gives each stock its official closing price
+//! (`official_close`). The app
 //! publishes the same universe for the operator Lambda
 //! ([`build_live_universe`]). The per-filter path this replaced is kept as the
 //! test oracle (`oracle` module) and a property test proves the two equal.
@@ -54,10 +56,10 @@ const CACHE_TTL: Duration = Duration::from_secs(CACHE_TTL_SECONDS);
 /// ran it again. Same bound as the publisher's `CLOSED_REUSE_MAX_SECS`. The
 /// day's stock lists are reused with the rows, for as long.
 const SETTLED_REUSE_TTL_SECONDS: u64 = 60;
-const SETTLED_REUSE_TTL: Duration = Duration::from_secs(SETTLED_REUSE_TTL_SECONDS);
+pub(super) const SETTLED_REUSE_TTL: Duration = Duration::from_secs(SETTLED_REUSE_TTL_SECONDS);
 /// A closed window is settled once it ended this long ago, so rows still being
 /// applied by the database are not frozen out of a first look.
-const SETTLED_AFTER_SECS: i64 = 300;
+pub(super) const SETTLED_AFTER_SECS: i64 = 300;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(QUERY_TIMEOUT_SECONDS);
 /// Body bound of the union query: two lists' worth of rows.
 const UNIVERSE_SOURCE_BYTES: usize = 2 * MAX_SOURCE_BYTES;
@@ -362,13 +364,15 @@ impl Memberships {
     }
 }
 
-fn parse_memberships(bytes: &[u8], date: &str) -> Option<Memberships> {
+/// Reads the day's index list, or says why it is refused.
+fn parse_memberships(bytes: &[u8], date: &str) -> Result<Memberships, &'static str> {
     if bytes.len() > MAX_DAILY_MAPPING_BYTES {
-        return None;
+        return Err("the file is too large");
     }
-    let artifact: MappingArtifact = serde_json::from_slice(bytes).ok()?;
+    let artifact: MappingArtifact =
+        serde_json::from_slice(bytes).map_err(|_| "it does not parse")?;
     if artifact.trading_date_ist != date || artifact.mappings.len() > MAX_MAPPING_ROWS {
-        return None;
+        return Err("another day's file, or too many rows");
     }
     let (mtf, mtf_history) = artifact.mtf.mtf_versions(date).unwrap_or_default();
     let equity_rows: Vec<_> = artifact
@@ -377,7 +381,7 @@ fn parse_memberships(bytes: &[u8], date: &str) -> Option<Memberships> {
         .filter(|r| r.exchange_segment == EXCHANGE_SEGMENT_NSE_EQ)
         .collect();
     if equity_rows.len() != artifact.resolved || equity_rows.is_empty() {
-        return None;
+        return Err("the row count is not the one the file states");
     }
     let mut names = HashMap::with_capacity(MAX_SOURCE_ROWS);
     let mut labels = BTreeSet::new();
@@ -392,24 +396,26 @@ fn parse_memberships(bytes: &[u8], date: &str) -> Option<Memberships> {
             || row.index_name.chars().any(char::is_control)
             || !pairs.insert((row.security_id, row.index_name.as_str()))
         {
-            return None;
+            return Err("a row with a bad id or name, or the same row twice");
         }
         let key = (row.security_id, row.exchange_segment);
         if names
             .insert(key, row.symbol.clone())
             .is_some_and(|held| held != row.symbol)
         {
-            return None;
+            return Err("one stock under two names");
         }
         labels.insert(row.index_name.clone());
     }
     if names.len() > MAX_SOURCE_ROWS || labels.len() > MAX_INDEX_NAMES {
-        return None;
+        return Err("too many stocks or indices");
     }
     let indices: Vec<String> = labels.into_iter().collect();
     let mut by_stock: HashMap<_, Vec<usize>> = HashMap::with_capacity(names.len());
     for row in equity_rows {
-        let index = indices.binary_search(&row.index_name).ok()?;
+        let index = indices
+            .binary_search(&row.index_name)
+            .map_err(|_| "an index with no name")?;
         by_stock
             .entry((row.security_id, row.exchange_segment))
             .or_default()
@@ -422,7 +428,7 @@ fn parse_memberships(bytes: &[u8], date: &str) -> Option<Memberships> {
         || INDEX_CONSTITUENCY_SLUGS
             .iter()
             .any(|(name, _)| indices.binary_search_by(|s| s.as_str().cmp(name)).is_err());
-    Some(Memberships {
+    Ok(Memberships {
         mtf,
         mtf_history,
         names,
@@ -435,14 +441,46 @@ fn parse_memberships(bytes: &[u8], date: &str) -> Option<Memberships> {
 /// The two most recent membership files by path and observed metadata
 /// (today's and one chosen other date), never a stale version of either.
 static MEMBERSHIP_CACHE: fno_stocks::FileCache<Memberships> = fno_stocks::FileCache::new();
+/// The last few files refused, so each is warned about once and not every poll.
+static MEMBERSHIP_REFUSED: std::sync::Mutex<Vec<RefusedFile>> = std::sync::Mutex::new(Vec::new());
+type RefusedFile = (std::path::PathBuf, u64, std::time::SystemTime);
+const REFUSED_FILES_KEPT: usize = 8;
+
+/// Warns the first time this version of a file is refused; `true` when it did.
+/// While a file is refused every view that needs the index list is empty.
+fn warn_refused_once(file: RefusedFile, reason: &str) -> bool {
+    let mut seen = MEMBERSHIP_REFUSED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if seen.contains(&file) {
+        return false;
+    }
+    tracing::warn!(
+        path = %file.0.display(),
+        reason,
+        "the day's index list was refused: the Stocks pages that need it stay empty until it is \
+         written again"
+    );
+    if seen.len() >= REFUSED_FILES_KEPT {
+        seen.remove(0);
+    }
+    seen.push(file);
+    true
+}
+
 fn load_memberships(dir: &Path, date: &str) -> Option<Arc<Memberships>> {
     let path = dir.join(format!("{INDEX_MAPPING_PREFIX}{date}.json"));
     let mut file = std::fs::File::open(&path).ok()?;
     let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_DAILY_MAPPING_BYTES as u64 {
+    if !metadata.is_file() {
         return None;
     }
     let modified = metadata.modified().ok()?;
+    let refused = |reason| warn_refused_once((path.clone(), metadata.len(), modified), reason);
+    if metadata.len() > MAX_DAILY_MAPPING_BYTES as u64 {
+        refused("the file is too large");
+        return None;
+    }
     if let Some(data) = MEMBERSHIP_CACHE.get(&path, metadata.len(), modified) {
         return Some(data);
     }
@@ -451,7 +489,13 @@ fn load_memberships(dir: &Path, date: &str) -> Option<Arc<Memberships>> {
         .take((MAX_DAILY_MAPPING_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
         .ok()?;
-    let data = Arc::new(parse_memberships(&bytes, date)?);
+    let data = match parse_memberships(&bytes, date) {
+        Ok(data) => Arc::new(data),
+        Err(reason) => {
+            refused(reason);
+            return None;
+        }
+    };
     MEMBERSHIP_CACHE.put(&path, metadata.len(), modified, Arc::clone(&data));
     Some(data)
 }
@@ -743,6 +787,15 @@ async fn build_universe(inputs: FnoStocksInputs<'_>) -> MoversUniverse {
             .await
             {
                 Ok(mut rows) => {
+                    if closed {
+                        super::official_close::apply(
+                            inputs.client,
+                            inputs.base_url,
+                            plan.at,
+                            &mut rows,
+                        )
+                        .await;
+                    }
                     // A split shows no fall against a close nobody rescaled.
                     let rescaled =
                         super::overnight_view::not_comparable(inputs.artifact_dir, &day).await;
@@ -1966,7 +2019,7 @@ mod tests {
         artifact["mtf_leverage_by_security_id"] = json!(terms);
         let bytes = serde_json::to_vec(&artifact).unwrap();
         assert!(bytes.len() < MAX_DAILY_MAPPING_BYTES);
-        assert!(parse_memberships(&bytes[..bytes.len() - 1], DATE).is_none());
+        assert!(parse_memberships(&bytes[..bytes.len() - 1], DATE).is_err());
         let m = parse_memberships(&bytes, DATE).unwrap();
         assert_eq!(
             m.mtf.as_ref().unwrap().leverage_by_security_id.len(),
@@ -2301,7 +2354,7 @@ mod tests {
             let mut changed = value.clone();
             *changed.pointer_mut(pointer).unwrap() = bad;
             assert!(
-                parse_memberships(&serde_json::to_vec(&changed).unwrap(), DATE).is_none(),
+                parse_memberships(&serde_json::to_vec(&changed).unwrap(), DATE).is_err(),
                 "{pointer}"
             );
         }
@@ -2309,12 +2362,39 @@ mod tests {
         let row = duplicate["mappings"][0].clone();
         duplicate["mappings"].as_array_mut().unwrap().push(row);
         duplicate["resolved"] = json!(12);
-        assert!(parse_memberships(&serde_json::to_vec(&duplicate).unwrap(), DATE).is_none());
+        assert!(parse_memberships(&serde_json::to_vec(&duplicate).unwrap(), DATE).is_err());
         let mut conflict = value;
         conflict["mappings"][8]["symbol"] = json!("WRONG");
-        assert!(parse_memberships(&serde_json::to_vec(&conflict).unwrap(), DATE).is_none());
-        assert!(parse_memberships(&vec![b' '; MAX_DAILY_MAPPING_BYTES + 1], DATE).is_none());
+        assert!(parse_memberships(&serde_json::to_vec(&conflict).unwrap(), DATE).is_err());
+        assert!(parse_memberships(&vec![b' '; MAX_DAILY_MAPPING_BYTES + 1], DATE).is_err());
     }
+
+    /// Regression (2026-12-24): a refused file emptied most Stocks views with
+    /// no log line at all.
+    #[test]
+    fn test_regression_a_refused_index_list_is_named_once_per_version() {
+        let mut conflict = mapping(8);
+        conflict["mappings"][8]["symbol"] = json!("WRONG");
+        let bytes = serde_json::to_vec(&conflict).unwrap();
+        assert_eq!(
+            parse_memberships(&bytes, DATE).unwrap_err(),
+            "one stock under two names"
+        );
+        let dir = std::env::temp_dir().join(format!("tv-refused-list-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{INDEX_MAPPING_PREFIX}{DATE}.json"));
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(load_memberships(&dir, DATE).is_none());
+        let meta = std::fs::metadata(&path).unwrap();
+        let version = |len| (path.clone(), len, meta.modified().unwrap());
+        assert!(
+            !warn_refused_once(version(meta.len()), "again"),
+            "the load above already said it"
+        );
+        assert!(warn_refused_once(version(meta.len() + 1), "a new version"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[tokio::test]
     async fn index_and_fno_filter_the_universe_before_top_page() {
         let f = Fixture::new(80);

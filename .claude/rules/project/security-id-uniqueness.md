@@ -138,9 +138,8 @@ one of them, leading to:
 - Grafana dashboards must not use `count_distinct(security_id)` on
   cross-segment tables (ticks, market_depth, deep_market_depth,
   candles_*, historical_candles) without also qualifying by
-  `segment`. Enforced by
-  `crates/storage/tests/grafana_dashboard_snapshot_filter_guard.rs::
-  dashboard_distinct_security_id_must_include_segment`.
+  `segment`. Was enforced by `dashboard_distinct_security_id_must_include_segment` in
+  `crates/storage/tests/grafana_dashboard_snapshot_filter_guard.rs` (DELETED 2026-05-19 with Grafana; nothing checks this now).
 - The offending query in `market-data.json` was rewritten to
   `SELECT count(*) AS total FROM (SELECT DISTINCT security_id,
   segment FROM ticks)`.

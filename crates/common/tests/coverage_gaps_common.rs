@@ -1,13 +1,10 @@
 //! Targeted tests for production lines in `tickvault-common` that the
 //! existing suites never executed (llvm-cov, 0-hit lines on main c309f59).
 //!
-//! Every test drives a PUBLIC entry point (or the `coverage_file_floors`
-//! binary through `CARGO_BIN_EXE_*`) and asserts the behaviour the targeted
-//! line produces. Lines that cannot be reached from a test are listed in the
+//! Every test drives a PUBLIC entry point and asserts the behaviour the
+//! targeted line produces. Lines that cannot be reached from a test are listed in the
 //! PR / workflow result with a reason, never faked here.
 
-use std::path::PathBuf;
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use figment::Figment;
@@ -15,8 +12,9 @@ use figment::providers::{Format, Toml};
 use tickvault_common::config::{ApplicationConfig, TradingMode};
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::ingest_shed::{
-    IngestShedGate, MIN_BURN_OBSERVATION_SECS, ShedLevel, decide_shed_level_all_signals,
-    decide_shed_level_by_exhaustion, decide_shed_level_with_runway,
+    IngestShedGate, MAX_PLAUSIBLE_BURN_BYTES_PER_SEC, MIN_BURN_OBSERVATION_SECS, ShedLevel,
+    decide_shed_level, decide_shed_level_all_signals, decide_shed_level_by_exhaustion,
+    decide_shed_level_with_runway, seconds_to_disk_full,
 };
 use tickvault_common::instrument_registry::{
     InstrumentRegistry, SubscribedInstrument, SubscriptionCategory,
@@ -117,155 +115,6 @@ fn load_base_config() -> ApplicationConfig {
         .merge(Toml::file("../../config/base.toml"))
         .extract()
         .expect("config/base.toml must deserialize into ApplicationConfig") // APPROVED: test
-}
-
-/// A unique temp file path, removed by the returned guard on drop.
-struct TempFile(PathBuf);
-
-impl TempFile {
-    fn with_contents(tag: &str, contents: &str) -> Self {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        const MAX_ATTEMPTS: usize = 64;
-        for _ in 0..MAX_ATTEMPTS {
-            let next = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "tv_cov_gaps_common_{}_{next}_{tag}",
-                std::process::id()
-            ));
-            match Self::create_at(path, contents) {
-                Ok(file) => return file,
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => panic!("create temp file: {error}"),
-            }
-        }
-        panic!("could not claim a temp file after {MAX_ATTEMPTS} attempts")
-    }
-
-    fn create_at(path: PathBuf, contents: &str) -> std::io::Result<Self> {
-        use std::io::Write as _;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
-        let owned = Self(path);
-        file.write_all(contents.as_bytes())?;
-        Ok(owned)
-    }
-
-    fn path_str(&self) -> &str {
-        self.0.to_str().expect("temp path is UTF-8") // APPROVED: test
-    }
-}
-
-impl Drop for TempFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-#[test]
-fn test_temp_file_collision_neither_truncates_nor_removes_an_existing_file() {
-    let original = TempFile::with_contents("collision-owner", "original fixture contents");
-    let collision = TempFile::create_at(original.0.clone(), "replacement");
-    assert!(
-        matches!(collision, Err(ref error) if error.kind() == std::io::ErrorKind::AlreadyExists)
-    );
-    drop(collision);
-    assert_eq!(
-        std::fs::read_to_string(&original.0).expect("original file retained"),
-        "original fixture contents"
-    );
-}
-
-fn run_floors(args: &[&str]) -> (i32, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_coverage_file_floors"))
-        .args(args)
-        .output()
-        .expect("coverage_file_floors binary must run"); // APPROVED: test
-    (
-        output.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    )
-}
-
-const REPORT_JSON: &str = r#"{"data":[{"files":[
-    {"filename":"/w/crates/app/src/main.rs","summary":{"lines":{"count":200,"covered":150}}},
-    {"filename":"/w/crates/core/src/lib.rs","summary":{"lines":{"count":100,"covered":100}}}
-]}]}"#;
-
-// ---------------------------------------------------------------------------
-// crates/common/src/bin/coverage_file_floors.rs — main() + parse_floors
-// ---------------------------------------------------------------------------
-
-#[test]
-fn test_coverage_file_floors_binary_usage_error_exits_2() {
-    let (code, stderr) = run_floors(&[]);
-    assert_eq!(code, 2, "missing arguments is bad usage → exit 2");
-    assert!(
-        stderr.contains("usage: coverage_file_floors"),
-        "usage text printed to stderr: {stderr}"
-    );
-}
-
-#[test]
-fn test_coverage_file_floors_binary_floor_holds_exits_0() {
-    let report = TempFile::with_contents("report_ok.json", REPORT_JSON);
-    let floors = TempFile::with_contents(
-        "floors_ok.toml",
-        "[files]\n\"crates/app/src/main.rs\" = 70\n\"crates/core/src/lib.rs\" = 99.5\n",
-    );
-    let (code, stderr) = run_floors(&[report.path_str(), floors.path_str()]);
-    assert_eq!(code, 0, "every floor holds → exit 0; stderr: {stderr}");
-    assert!(stderr.contains("ok: crates/app/src/main.rs 75.00% >= 70.00"));
-    assert!(stderr.contains("ok: crates/core/src/lib.rs 100.00% >= 99.50"));
-    assert!(stderr.contains("Largest 15 files by line count:"));
-}
-
-#[test]
-fn test_coverage_file_floors_binary_below_floor_exits_1() {
-    let report = TempFile::with_contents("report_below.json", REPORT_JSON);
-    let floors = TempFile::with_contents(
-        "floors_below.toml",
-        "[files]\n\"crates/app/src/main.rs\" = 80.0\n",
-    );
-    let (code, stderr) = run_floors(&[report.path_str(), floors.path_str()]);
-    assert_eq!(code, 1, "a floor failed → exit 1");
-    assert!(stderr.contains("BELOW FLOOR: crates/app/src/main.rs 75.00% < 80.00"));
-}
-
-#[test]
-fn test_coverage_file_floors_binary_no_files_table_is_report_only() {
-    let report = TempFile::with_contents("report_nofiles.json", REPORT_JSON);
-    let floors = TempFile::with_contents("floors_nofiles.toml", "[other]\nx = 1\n");
-    let (code, stderr) = run_floors(&[report.path_str(), floors.path_str()]);
-    assert_eq!(code, 0, "no [files] table → report only, exit 0");
-    assert!(stderr.contains("No [files] floors set: report only."));
-}
-
-#[test]
-fn test_coverage_file_floors_binary_unreadable_input_exits_2() {
-    let floors = TempFile::with_contents("floors_unreadable.toml", "[files]\n");
-    let missing = std::env::temp_dir().join(format!(
-        "tv_cov_gaps_common_missing_{}.json",
-        std::process::id()
-    ));
-    let missing_str = missing.to_str().expect("temp path is UTF-8"); // APPROVED: test
-    let (code, stderr) = run_floors(&[missing_str, floors.path_str()]);
-    assert_eq!(code, 2, "unreadable input → exit 2");
-    assert!(stderr.contains("coverage_file_floors: cannot read"));
-}
-
-#[test]
-fn test_coverage_file_floors_binary_bad_floor_value_exits_2() {
-    let report = TempFile::with_contents("report_badfloor.json", REPORT_JSON);
-    let floors = TempFile::with_contents(
-        "floors_badfloor.toml",
-        "[files]\n\"crates/app/src/main.rs\" = 101.0\n",
-    );
-    let (code, stderr) = run_floors(&[report.path_str(), floors.path_str()]);
-    assert_eq!(code, 2, "an out-of-range floor is refused → exit 2");
-    assert!(stderr.contains("must be 0 to 100 with at most two decimals"));
 }
 
 // ---------------------------------------------------------------------------
@@ -486,4 +335,57 @@ fn test_strip_rust_comments_unterminated_raw_string_keeps_everything() {
     let stripped = strip_rust_comments(closed);
     assert_eq!(stripped.len(), closed.len());
     assert_eq!(stripped.trim_end(), "let y = r#\"a\"#;");
+}
+
+/// 2026-12-24: the weekly mutation run of 21 December left ten wrong
+/// comparisons in the shed decision undetected, because no test stood exactly
+/// on a threshold. "Below" is strict everywhere: AT a threshold the milder
+/// answer holds.
+#[test]
+fn test_shed_decisions_exactly_on_their_thresholds() {
+    use ShedLevel::{AllDepth, InlineDepth, None};
+    for (free, retention_at_floor, want) in [
+        (0.04, false, None),
+        (0.039, false, AllDepth),
+        (0.08, true, InlineDepth),
+        (0.079, true, AllDepth),
+        (0.15, true, None),
+        (0.149, true, InlineDepth),
+    ] {
+        assert_eq!(
+            decide_shed_level(None, free, retention_at_floor),
+            want,
+            "free {free}, retention at floor {retention_at_floor}"
+        );
+    }
+    // `left` is how many times over the disk outlasts the session, times 1,000.
+    for (left, current, want) in [
+        (999, None, AllDepth),
+        (1_000, None, InlineDepth),
+        (1_499, None, InlineDepth),
+        (1_500, None, None),
+        (1_800, None, None),
+        (1_800, AllDepth, InlineDepth),
+        (2_000, AllDepth, None),
+    ] {
+        assert_eq!(
+            decide_shed_level_by_exhaustion(current, left, 1_000),
+            want,
+            "exhaustion {left}, {current:?}"
+        );
+        assert_eq!(
+            decide_shed_level_with_runway(current, 0.9, left, 1_000, false),
+            want,
+            "runway {left}, {current:?}"
+        );
+    }
+}
+
+#[test]
+fn test_seconds_to_disk_full_accepts_the_fastest_plausible_burn_and_no_faster() {
+    let (rate, secs) = (MAX_PLAUSIBLE_BURN_BYTES_PER_SEC, MIN_BURN_OBSERVATION_SECS);
+    let left = rate * 60;
+    let full_in = |rate: u64| seconds_to_disk_full(left + rate * secs, 0, left, secs);
+    assert_eq!(full_in(rate), Some(60));
+    assert_eq!(full_in(rate + 1), None);
 }

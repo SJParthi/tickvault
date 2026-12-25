@@ -79,6 +79,11 @@ Wants=network-online.target docker.service
 # missing metrics either way; `failed` additionally stops the churn.
 StartLimitIntervalSec=3600
 StartLimitBurst=5
+# 2026-12-24: once the unit is `failed`, put the last good build back
+# (tickvault-restore.service). An automatic restart does not trigger this;
+# reaching the limit above does. A stop that had to be killed triggers it too,
+# and the tool then changes nothing.
+OnFailure=tickvault-restore.service
 
 [Service]
 Type=notify
@@ -127,6 +132,11 @@ ExecStartPre=-/opt/tickvault/bin/tickvault-host ensure-questdb
 # The app's OWN gates decide boot failure (they HALT + page on a real fault);
 # systemd's blunt 90s timer must not pre-empt them. Restart=always (below) still
 # restarts a genuine crash that happens AFTER READY=1.
+# 2026-12-24: a start that HANGS ends itself. A thread of the app exits when
+# no boot step was done and no recorded segment was read for 15 minutes
+# (crates/app/src/boot_deadline.rs), and Restart=always starts it again. A long
+# replay that still moves is never ended. Four such exits an hour stay under
+# StartLimitBurst.
 TimeoutStartSec=infinity
 
 # Auto-restart on ANY failure. RestartSec prevents tight restart loops.
@@ -136,10 +146,14 @@ TimeoutStartSec=infinity
 # and stops restarting, so a true crash-loop becomes an observable hard failure
 # instead of an infinite silent churn under a re-emitted stale gauge.
 # CORRECTED 2026-10-26 (audit PR L4): this said to recover a `failed` unit
-# manually. No human step is needed while the unit is enabled:
-# scripts/aws-autopilot.sh runs `systemctl reset-failed tickvault` then
+# manually. No human step is needed while the unit is enabled. Since 2026-12-24
+# tickvault-restore.service (OnFailure= above) does it on the server: it puts
+# the last good build back, or, when that is not the answer, starts the same
+# app again after 5 minutes, at most 8 times a day (auto_restore.rs). The
+# second helper is a GitHub schedule that has started 5 to 9 hours late, so it
+# is only the backstop: scripts/aws-autopilot.sh runs `systemctl reset-failed tickvault` then
 # `systemctl start tickvault` on any pass that finds the enabled unit not
-# active (passes run every 15 minutes, 08:30-16:30 IST
+# active (passes are asked for every 15 minutes, 08:30-16:30 IST
 # Mon-Fri, .github/workflows/aws-autopilot.yml). A DISABLED unit is read as an
 # intentional kill switch and is left alone.
 Restart=always

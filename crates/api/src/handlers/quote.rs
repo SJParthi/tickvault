@@ -169,7 +169,7 @@ pub async fn get_quote(
     let client = state.questdb_http_client();
 
     match query_latest_ticks(client, &base_url, security_id, segment_code).await {
-        Some(mut rows) if rows.len() == 1 => {
+        Ok(mut rows) if rows.len() == 1 => {
             let Some(quote) = rows.pop() else {
                 return internal_error();
             };
@@ -182,7 +182,7 @@ pub async fn get_quote(
                 Err(_) => internal_error(),
             }
         }
-        Some(rows) if rows.len() > 1 => {
+        Ok(rows) if rows.len() > 1 => {
             // Only reachable without `?segment=`: with one, the query returns
             // at most one row per (security_id, segment).
             let segments: Vec<&str> = rows.iter().map(|q| q.segment.as_str()).collect();
@@ -198,24 +198,26 @@ pub async fn get_quote(
         }
         // QuestDB answered with no row: it is reachable, there is no data.
         // Cached like a hit (2026-10-09), so a repeat does not query again.
-        Some(_) => {
+        Ok(_) => {
             state
                 .quote_cache()
                 .put(cache_key, QUOTE_MISS_CACHED_BODY.to_string());
             not_found()
         }
-        None => {
-            // The query failed. Distinguish QuestDB unreachable from a query
-            // QuestDB refused (for example a missing table).
-            if check_questdb_reachable(client, &base_url).await {
-                not_found()
-            } else {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(serde_json::json!({"error": "QuestDB is unreachable"})),
-                )
-                    .into_response()
-            }
+        Err(failure) => {
+            // The query failed. Only a missing table means "no ticks"; a slow
+            // or failing database is not evidence that the id has none
+            // (2026-12-24: a timeout was answered 404 until then).
+            let error = match (check_questdb_reachable(client, &base_url).await, failure) {
+                (true, QueryFailure::NoTable) => return not_found(),
+                (true, QueryFailure::NoAnswer) => "the database did not answer in time",
+                (false, _) => "QuestDB is unreachable",
+            };
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error": error})),
+            )
+                .into_response()
         }
     }
 }
@@ -276,19 +278,27 @@ fn build_latest_tick_sql(security_id: u64, segment_code: Option<u8>) -> String {
     }
 }
 
+/// Why the latest-tick query gave no answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueryFailure {
+    /// QuestDB says the `ticks` table does not exist: nothing is stored.
+    NoTable,
+    /// A timeout, an error, or a body that is not a dataset.
+    NoAnswer,
+}
+
 /// Queries QuestDB for the latest tick of `security_id`, one row per segment
 /// (or only `segment_code`'s row when given).
 ///
-/// `None` when the request failed or the answer was not a well-formed
-/// dataset (any malformed row makes the whole answer `None`, as one bad row
-/// is not evidence about the others). `Some(empty)` when QuestDB answered
-/// with no row.
+/// An error when the request failed or the answer was not a well-formed
+/// dataset (any malformed row fails the whole answer, as one bad row is not
+/// evidence about the others). `Ok(empty)` when QuestDB answered with no row.
 async fn query_latest_ticks(
     client: &reqwest::Client,
     base_url: &str,
     security_id: u64,
     segment_code: Option<u8>,
-) -> Option<Vec<QuoteResponse>> {
+) -> Result<Vec<QuoteResponse>, QueryFailure> {
     let sql = build_latest_tick_sql(security_id, segment_code);
     let url = format!("{base_url}/exec");
     let resp = client
@@ -297,17 +307,29 @@ async fn query_latest_ticks(
         .query(&[("query", sql.as_str())])
         .send()
         .await
-        .ok()?;
+        .map_err(|_| QueryFailure::NoAnswer)?;
     let body = crate::response_cache::read_json_capped(
         resp,
         crate::response_cache::MAX_QUESTDB_EXEC_JSON_BYTES,
     )
-    .await?;
-    let dataset = body.get("dataset")?.as_array()?;
-    dataset
-        .iter()
-        .map(|row| parse_quote_row(row.as_array()?))
-        .collect()
+    .await
+    .ok_or(QueryFailure::NoAnswer)?;
+    if body
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|error| error.contains("does not exist"))
+    {
+        return Err(QueryFailure::NoTable);
+    }
+    body.get("dataset")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|dataset| {
+            dataset
+                .iter()
+                .map(|row| parse_quote_row(row.as_array()?))
+                .collect()
+        })
+        .ok_or(QueryFailure::NoAnswer)
 }
 
 /// Parses one `ticks` row in the [`build_latest_tick_sql`] column order:
@@ -362,7 +384,9 @@ mod tests {
         base_url: &str,
         security_id: u64,
     ) -> Option<QuoteResponse> {
-        let mut rows = query_latest_ticks(client, base_url, security_id, None).await?;
+        let mut rows = query_latest_ticks(client, base_url, security_id, None)
+            .await
+            .ok()?;
         if rows.len() == 1 { rows.pop() } else { None }
     }
 
@@ -484,10 +508,9 @@ mod tests {
         let body = r#"{"dataset":[[27,"dhan","IDX_I",21500.5,null,null,null,null,null,null,null,"ts"],[27]]}"#;
         let base_url = start_mock_server(body).await;
         let client = reqwest::Client::new();
-        assert!(
-            query_latest_ticks(&client, &base_url, 27, None)
-                .await
-                .is_none()
+        assert_eq!(
+            query_latest_ticks(&client, &base_url, 27, None).await.err(),
+            Some(QueryFailure::NoAnswer)
         );
     }
 
@@ -496,7 +519,7 @@ mod tests {
         let base_url = start_mock_server(r#"{"dataset":[]}"#).await;
         let client = reqwest::Client::new();
         let rows = query_latest_ticks(&client, &base_url, 27, None).await;
-        assert!(rows.is_some_and(|r| r.is_empty()));
+        assert!(rows.is_ok_and(|r| r.is_empty()));
     }
 
     // ---- handler: segment ----
@@ -977,6 +1000,62 @@ mod tests {
     // -----------------------------------------------------------------------
     // get_quote handler: QuestDB reachable but no data → 404
     // -----------------------------------------------------------------------
+
+    /// Regression (2026-12-24): the tick query timed out while `SHOW TABLES`
+    /// answered, and a contract with rows was reported as having none.
+    #[tokio::test]
+    async fn test_regression_get_quote_slow_query_is_503_not_no_data() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            // The tick query is accepted and never answered.
+            let (_stalled, _) = listener.accept().await.expect("accept");
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0u8; 4096];
+            let read = stream.read(&mut buf).await.expect("read");
+            assert!(String::from_utf8_lossy(&buf[..read]).contains("SHOW+TABLES"));
+            let body = r#"{"dataset":[]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+        let state = mock_state(port);
+        let response = get_quote(State(state.clone()), Path(12345), no_segment())
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("body");
+        assert!(String::from_utf8_lossy(&body).contains("did not answer in time"));
+        assert_eq!(state.quote_cache().len(), 0, "never cached");
+    }
+
+    /// A refusal other than a missing table is not "no data" either.
+    #[tokio::test]
+    async fn test_query_latest_ticks_tells_a_missing_table_from_any_other_error() {
+        let client = reqwest::Client::new();
+        for (body, failure) in [
+            (
+                r#"{"error":"table does not exist [table=ticks]"}"#,
+                QueryFailure::NoTable,
+            ),
+            (
+                r#"{"error":"table busy [reason=alter]"}"#,
+                QueryFailure::NoAnswer,
+            ),
+        ] {
+            let base_url = start_status_mock_server("400 Bad Request", body).await;
+            let rows = query_latest_ticks(&client, &base_url, 27, None).await;
+            assert_eq!(rows.err(), Some(failure), "{body}");
+        }
+    }
 
     #[tokio::test]
     async fn test_get_quote_no_data_returns_404() {

@@ -178,8 +178,10 @@ bound while stopped for EIPs, though you pay Rs 0.005/hr when the
 instance is stopped). After `start-instances` the same IP returns —
 Dhan's static-IP whitelist stays valid.
 
-If the box comes up and then cannot mount its disk, run the
-`emergency-fs-recover.yml` workflow. If that fails too, or the disk is gone,
+If the box comes up and its disk is 100% full, run the
+`emergency-fs-recover.yml` workflow. It starts the recovery program already on
+the box (`tickvault-host host-tuning fs-recover`) and deletes no captured data.
+If that fails too, or the disk cannot be read or is gone,
 go to §5b.
 
 ## §5b. The box or its disk is lost: build a new one

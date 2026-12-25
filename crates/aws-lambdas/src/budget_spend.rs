@@ -62,6 +62,17 @@
 //! of these change WHEN the guard stops the box: the stop still reads only
 //! `ActualSpend`. A missing, non-finite or future-dated `LastUpdatedTime`
 //! reads as unknown, never as a guess.
+//!
+//! **⚠ CORRECTED 2026-12-24 (night audit) — the 2026-11-16 note above misread
+//! that field, and it is no longer read.** The AWS SDK documents
+//! `last_updated_time` as "The last time that you updated this budget": the
+//! last EDIT (the 14 Nov 06:29 UTC stamp was the terraform apply that changed
+//! the limit), not a refresh of the spend. Read as a refresh, it made every
+//! reading look like last month's in any month nobody edits the budget, so the
+//! guard ignored the spend and could not stop the box. No field of the reply
+//! says when AWS last recalculated the spend, so a live [`SpendReading`]
+//! carries no such time, and the only distrust left is by today's date:
+//! [`may_be_last_months_total`], UTC days 1 to 3 at or above the line.
 
 use chrono::{DateTime, Datelike, TimeZone, Utc};
 use tracing::{error, warn};
@@ -85,17 +96,27 @@ pub const UNSTAMPED_LAST_DAY_OF_MONTH: u32 = 2;
 /// decision does not read it.
 pub const BUDGET_DATA_STALE_WARN_SECS: f64 = 48.0 * 3600.0;
 const SECS_PER_DAY: f64 = 86_400.0;
+/// The last UTC day of a month on which a reading at or above the line may
+/// still be last month's total. Day 3 keeps the margin for a slow refresh that
+/// the misread `LastUpdatedTime` used to give (2026-12-24); a real breach on
+/// day 3 stops the box on day 4.
+pub const LAST_MONTHS_TOTAL_LAST_DAY: u32 = 3;
 
-/// One `DescribeBudget` reading: the month-to-date actual spend and when AWS
-/// last recalculated it (2026-11-16).
+/// True when a reading taken on UTC day `utc_day` of a month is at or above
+/// `line_usd` and may still be the total of the month that just ended.
+pub fn may_be_last_months_total(spend_usd: f64, line_usd: f64, utc_day: u32) -> bool {
+    utc_day <= LAST_MONTHS_TOTAL_LAST_DAY && spend_usd >= line_usd
+}
+
+/// One month-to-date spend reading.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpendReading {
     /// `Budget.CalculatedSpend.ActualSpend`, USD, validated by
     /// [`parse_spend_amount`].
     pub actual_usd: f64,
-    /// `Budget.LastUpdatedTime` as Unix seconds (the API sends epoch seconds
-    /// as a float). `None` when the reply has no such field or it is not a
-    /// finite number.
+    /// When AWS last recalculated the figure, Unix seconds. The Budgets API
+    /// does not say, so a live reading is always `None` (2026-12-24;
+    /// `Budget.LastUpdatedTime` is the last EDIT of the budget).
     pub last_updated_unix_secs: Option<f64>,
 }
 
@@ -184,26 +205,15 @@ pub fn actual_spend_of(
     parse_spend_amount(actual.amount(), actual.unit())
 }
 
-/// `Budget.LastUpdatedTime` of one `DescribeBudget` reply as Unix seconds, or
-/// `None` when the reply has no budget, no such field, or a non-finite value
-/// (2026-11-16). Never a guess.
-pub fn last_updated_unix_secs_of(
-    out: &aws_sdk_budgets::operation::describe_budget::DescribeBudgetOutput,
-) -> Option<f64> {
-    let secs = out.budget()?.last_updated_time()?.as_secs_f64();
-    secs.is_finite().then_some(secs)
-}
-
-/// The spend and its `LastUpdatedTime` from one `DescribeBudget` reply
-/// (2026-11-16). The spend is refused exactly as [`actual_spend_of`] refuses
-/// it; a missing `LastUpdatedTime` is `None`, not an error, because the stop
-/// decision does not depend on it.
+/// The spend from one `DescribeBudget` reply, refused exactly as
+/// [`actual_spend_of`] refuses it. `Budget.LastUpdatedTime` is deliberately not
+/// carried: it is the time of the last budget edit (see the module header).
 pub fn spend_reading_of(
     out: &aws_sdk_budgets::operation::describe_budget::DescribeBudgetOutput,
 ) -> Result<SpendReading, String> {
     Ok(SpendReading {
         actual_usd: actual_spend_of(out)?,
-        last_updated_unix_secs: last_updated_unix_secs_of(out),
+        last_updated_unix_secs: None,
     })
 }
 
@@ -348,8 +358,8 @@ pub fn is_from_earlier_utc_month(
 ///   earlier than `(now_utc.year(), now_utc.month())` (AWS Budgets lagged past
 ///   the month boundary, e.g. >48 h lag onto UTC day 3+, regardless of
 ///   day-of-month or spend magnitude), OR
-/// - during UTC days 1 and 2, a reading at or above `line_usd` (an unstamped
-///   or early-month reply may still hold last month's total).
+/// - during UTC days 1 to 3, a reading at or above `line_usd`
+///   ([`may_be_last_months_total`]).
 ///
 /// Every other reading passes through unchanged.
 pub fn trusted_spend_for_line(
@@ -374,12 +384,12 @@ pub fn trusted_spend_for_line(
         );
         return None;
     }
-    if in_unstamped_month_start(now_utc) && v >= line_usd {
+    if may_be_last_months_total(v, line_usd, now_utc.day()) {
         warn!(
             spend_usd = v,
             line_usd,
             source = SPEND_SOURCE,
-            "first 48 h (UTC) of the month: a Budgets reading at or above the line may be last month's; treated as unknown"
+            "UTC days 1 to 3 of the month: a Budgets reading at or above the line may be last month's; treated as unknown"
         );
         return None;
     }
@@ -396,9 +406,8 @@ pub async fn describe_actual_spend(
         .map(|r| r.actual_usd)
 }
 
-/// One `DescribeBudget` call returning the spend and its `LastUpdatedTime`
-/// (2026-11-16). Exercised through the real SDK deserializer by the hard-stop
-/// guard's loopback test `test_sdk_budgets_describe_spend_reading_reads_last_updated_time`.
+/// One `DescribeBudget` call returning the spend. Exercised through the real
+/// SDK deserializer by the hard-stop guard's loopback tests.
 pub async fn describe_spend_reading(
     client: &aws_sdk_budgets::Client,
     coords: &BudgetCoordinates,
@@ -527,27 +536,58 @@ mod tests {
         let out = output_from_recorded_body(RECORDED_BODY);
         let got = actual_spend_of(&out).expect("spend");
         assert!((got - 57.312).abs() < 1e-9, "{got}");
-        // 2026-11-16: the same body's LastUpdatedTime (epoch seconds, float).
         let reading = spend_reading_of(&out).expect("reading");
         assert!((reading.actual_usd - 57.312).abs() < 1e-9);
-        let stamp = reading.last_updated_unix_secs.expect("LastUpdatedTime");
-        assert!((stamp - RECORDED_LAST_UPDATED).abs() < 1e-3, "{stamp}");
-        assert_eq!(last_updated_unix_secs_of(&out), Some(stamp));
+        // 2026-12-24: the body carries LastUpdatedTime, the last budget EDIT;
+        // it is never handed on as the time the spend was refreshed.
+        assert!(out.budget().expect("budget").last_updated_time().is_some());
+        assert_eq!(reading.last_updated_unix_secs, None);
     }
 
     #[test]
-    fn test_spend_reading_of_and_last_updated_unix_secs_of_missing_stamp_is_none() {
+    fn test_spend_reading_of_missing_stamp_is_none_and_a_bad_spend_is_refused() {
         let out = output_with_spend(Some(("10", "USD")));
         let reading = spend_reading_of(&out).expect("spend still read");
         assert_eq!(reading.actual_usd, 10.0);
         assert_eq!(reading.last_updated_unix_secs, None);
-        assert_eq!(
-            last_updated_unix_secs_of(&DescribeBudgetOutput::builder().build()),
-            None
-        );
         // A refused spend is still refused when the stamp is present.
         let bad = output_with_spend_and_stamp(Some(("NaN", "USD")), Some(RECORDED_LAST_UPDATED));
         assert!(spend_reading_of(&bad).is_err());
+    }
+
+    /// 2026-12-24: with no budget edit in February the reply still carries a
+    /// January `LastUpdatedTime`; it read as last month's total all month.
+    #[test]
+    fn test_regression_a_budget_not_edited_this_month_still_counts() {
+        // APPROVED: exact test epoch timestamp in f64.
+        #[allow(clippy::cast_precision_loss)]
+        let edited = utc(2027, 1, 4, 6).timestamp() as f64;
+        let out = output_with_spend_and_stamp(Some(("60.5", "USD")), Some(edited));
+        let reading = spend_reading_of(&out).expect("reading");
+        let feb_20 = utc(2027, 2, 20, 4);
+        assert_eq!(
+            trusted_spend_for_line(
+                Some(reading.actual_usd),
+                reading.last_updated_unix_secs,
+                54.0,
+                feb_20
+            ),
+            Some(60.5)
+        );
+        assert!(!is_from_earlier_utc_month(
+            reading.last_updated_unix_secs,
+            feb_20
+        ));
+    }
+
+    #[test]
+    fn test_may_be_last_months_total_is_days_one_to_three_at_or_above_the_line() {
+        for day in 1..=3 {
+            assert!(may_be_last_months_total(54.0, 54.0, day), "day {day}");
+            assert!(!may_be_last_months_total(53.99, 54.0, day), "day {day}");
+        }
+        assert!(!may_be_last_months_total(500.0, 54.0, 4));
+        assert!(!may_be_last_months_total(500.0, 54.0, 31));
     }
 
     #[test]
@@ -713,10 +753,17 @@ mod tests {
             Some(3.0)
         );
         assert_eq!(trusted_spend_for_line(None, None, 75.0, day1), None);
-        // From day 3 a breach reading is trusted when unstamped or same-month.
-        let day3 = utc(2026, 11, 3, 0);
+        // 2026-12-24: day 3 too, now that no field of the reply can prove the
+        // month. From day 4 a breach reading is trusted.
+        let day3 = utc(2026, 11, 3, 23);
+        assert_eq!(trusted_spend_for_line(Some(80.0), None, 75.0, day3), None);
         assert_eq!(
-            trusted_spend_for_line(Some(80.0), None, 75.0, day3),
+            trusted_spend_for_line(Some(3.0), None, 75.0, day3),
+            Some(3.0)
+        );
+        let day4 = utc(2026, 11, 4, 0);
+        assert_eq!(
+            trusted_spend_for_line(Some(80.0), None, 75.0, day4),
             Some(80.0)
         );
     }
@@ -764,12 +811,13 @@ mod tests {
             None
         );
 
-        // Exact UTC month boundary: Nov 1 00:00:00 is same month (still subject to day 1-2 guard on breach,
-        // and trusted on day 3+ even if >48h stale within the same month!).
+        // Exact UTC month boundary: Nov 1 00:00:00 is same month (still subject to day 1-3 guard on breach,
+        // and trusted on day 4+ even if >48h stale within the same month!).
+        let nov_4 = utc(2026, 11, 4, 4);
         #[allow(clippy::cast_precision_loss)]
         let nov_1_start = utc(2026, 11, 1, 0).timestamp() as f64;
         assert_eq!(
-            trusted_spend_for_line(Some(60.0), Some(nov_1_start), 54.0, nov_3),
+            trusted_spend_for_line(Some(60.0), Some(nov_1_start), 54.0, nov_4),
             Some(60.0)
         );
         // Same-month >48h stale on Nov 17 (Nov 14 stamp) stays trusted!
@@ -794,11 +842,11 @@ mod tests {
             Some(dec_1),
         ] {
             assert_eq!(
-                trusted_spend_for_line(Some(60.0), stamp, 54.0, nov_3),
+                trusted_spend_for_line(Some(60.0), stamp, 54.0, nov_4),
                 Some(60.0),
                 "stamp={stamp:?}"
             );
-            assert!(!is_from_earlier_utc_month(stamp, nov_3), "stamp={stamp:?}");
+            assert!(!is_from_earlier_utc_month(stamp, nov_4), "stamp={stamp:?}");
         }
         assert!(is_from_earlier_utc_month(Some(oct_31_end), nov_3));
         assert!(is_from_earlier_utc_month(Some(dec_31_2026), jan_5_2027));

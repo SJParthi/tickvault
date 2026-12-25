@@ -17,7 +17,7 @@ This rule defines the protocol that prevents stream timeouts at the source: **ch
 |---|------|-----------|-----------------|
 | B1 | **File is the source of truth, chat is a pointer** | Every plan / decision / multi-table content goes to `.claude/plans/*.md`; the chat carries only a 1-page summary + file paths | Pre-push gate verifies any path cited in the chat exists |
 | B2 | **Chunk every output to ≤ 2K tokens** | Tables, bullet lists, file references — no prose paragraphs | Code-review hook scans turns; warns if any single tool/text block > 2K tokens |
-| B3 | **Spawn ≥ 3 specialist agents in parallel** for any decision touching > 3 crates | Each agent `report under 400 words`, writes to `.claude/plans/research/<topic>.md` | `make plan-research` aggregates the files |
+| B3 | **Spawn ≥ 3 specialist agents in parallel** for any decision touching > 3 crates | Each agent `report under 400 words`, writes to `.claude/plans/research/<topic>.md` | `make plan-research` aggregates the files (NOT BUILT: no such target) |
 | B4 | **Background agents for ≥ 5 min work** | `run_in_background: true`; main thread continues with planning while agents run | Notification on completion; results in file |
 | B5 | **Every Telegram event has a coalescing window** | Bucket: max 1 event/topic/60s; bursts → 1 summary | `tv_telegram_dropped_total` Prom counter |
 | B6 | **Every error has a typed `ErrorCode` + runbook + triage YAML rule** | Tag-guard meta-test fails build if `error!` mentions code without `code = ErrorCode::X.code_str()` | `crates/common/tests/error_code_*.rs` |

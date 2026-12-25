@@ -31,10 +31,6 @@ max_position_size_lots = 50
 # Production uses the same Dhan API — no sandbox
 sandbox_base_url = ""
 
-[websocket]
-# Production: infinite retries (0 = never give up)
-reconnect_max_attempts = 0
-
 # [network] IP verification keys (`ip_verification_enabled`, `ip_check_interval_secs`)
 # and [risk] `auto_halt_on_error` were removed in Wave-12: the IP verifier was retired
 # on 2026-07-13 and no Rust config struct reads those keys. Real risk halts are driven

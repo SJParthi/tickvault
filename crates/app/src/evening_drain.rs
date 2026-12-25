@@ -487,10 +487,26 @@ pub const fn crossverify_settled(marker_written: bool, secs_ist: u64) -> bool {
         || secs_ist < crate::drain_hold::DRAIN_HOLD_CEILING_SECS_IST
 }
 
+/// Whether the day's coverage report (15:56 IST) can no longer be cut short
+/// by a restart (2026-12-24 audit): a report of the day is saved, or its
+/// longest run is over, the hours after midnight included. A restart that lands
+/// inside it leaves the day's only report to a process whose candles may not
+/// be final in time, which then cannot name an instrument that delivered
+/// nothing. O(1).
+#[must_use]
+pub const fn coverage_settled(marker_written: bool, secs_ist: u64) -> bool {
+    marker_written
+        || secs_ist
+            >= crate::coverage_report_boot::REPORT_SECS_OF_DAY_IST as u64
+                + crate::coverage_report_boot::RUN_MAX_SECS
+        || secs_ist < crate::drain_hold::DRAIN_HOLD_CEILING_SECS_IST
+}
+
 /// Decides the evening's next step. `other_done` is the day's own work done
 /// (everything but the backlog); `xverify_settled` is
-/// [`crossverify_settled`]; `backlog` is the pinned segment count, `None`
-/// when unreadable. Pure, O(1).
+/// [`crossverify_settled`], [`coverage_settled`] and `tick_conservation`'s
+/// `recheck_settled`; `backlog` is the pinned segment count, `None` when
+/// unreadable. Pure, O(1).
 ///
 /// Order matters (hostile review, 2026-10-21): a restart's own catch-up is
 /// held for the whole spacing before the cap or the clock can end the
@@ -986,6 +1002,28 @@ mod tests {
     }
 
     #[test]
+    fn test_regression_restart_waits_for_the_coverage_report() {
+        let start = EVENING_DRAIN_FIRST_SECS_IST;
+        let step = |saved: bool, secs: u64| {
+            evening_step(
+                &EveningState::default(),
+                DAY,
+                true,
+                crossverify_settled(true, secs) && coverage_settled(saved, secs),
+                Some(9),
+                NOW,
+                secs,
+            )
+        };
+        assert_eq!(step(false, start), EveningStep::Wait, "report not saved");
+        assert_eq!(step(true, start), EveningStep::Restart, "report saved");
+        // 16:21 IST: the longest run of the report is over.
+        assert!(!coverage_settled(false, 16 * 3_600 + 21 * 60 - 1));
+        assert_eq!(step(false, 16 * 3_600 + 21 * 60), EveningStep::Restart);
+        assert!(coverage_settled(false, 2 * 3_600), "after midnight");
+    }
+
+    #[test]
     fn crossverify_settled_by_marker_or_clock() {
         assert!(!crossverify_settled(false, 16 * 3_600));
         assert!(crossverify_settled(true, 16 * 3_600));
@@ -1173,6 +1211,11 @@ mod tests {
         assert!(hold.contains("crate::evening_drain::request_self_restart()"));
         assert!(hold.contains("crate::evening_drain::state_for_give_up("));
         assert!(hold.contains("crate::evening_drain::crossverify_settled("));
+        // 2026-12-24 audit: the restart waits for the coverage report too.
+        assert!(
+            hold.contains("&& crate::evening_drain::coverage_settled(coverage_marker, secs_ist)")
+        );
+        assert!(hold.contains("crate::coverage_report_boot::SAVED_MARKER_TASK"));
     }
 
     // Regression: 2026-11-11 — noise lock §2.17 note. Every planned

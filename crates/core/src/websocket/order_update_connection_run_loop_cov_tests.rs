@@ -562,10 +562,12 @@ mod tests {
         }
     }
 
-    /// Clean server closes before the stability window count as failures:
-    /// Connected, then alternating clean-close / Reconnected rows with a growing
-    /// streak, until the budget is spent; off-hours that ends in the post-close
-    /// sleep, after which the next connect is a fresh `Connected`.
+    /// Clean server closes before the stability window count as failures with a
+    /// growing streak, until the budget is spent; off-hours that ends in the
+    /// post-close sleep, after which the next close opens a fresh outage. A
+    /// session closed right after its login never proved it, so the whole flap
+    /// is ONE outage with no come-back row (2026-12-24; it used to write a
+    /// `Reconnected` for each refused login).
     #[test]
     fn test_run_loop_clean_close_flap_counts_failures_and_sleeps_off_hours() {
         let _guard = lock();
@@ -592,22 +594,23 @@ mod tests {
                 Some(audit_tx),
                 None,
             ));
-            // Connected + (max+1) clean closes + max Reconnected + 2 sleep rows +
-            // the next Connected.
-            let rows = recv_rows(&mut audit_rx, 2 * max + 5).await;
+            // (max+1) clean closes + 2 sleep rows + the next close.
+            let rows = recv_rows(&mut audit_rx, max + 4).await;
             task.abort();
             let _ = task.await;
             (rows, logins, accepted)
         });
 
-        assert_eq!(rows[0].event_kind, WsEventKind::Connected);
-        assert_eq!(rows[0].attempts, 0);
         for k in 1..=max + 1 {
-            let close = &rows[2 * k - 1];
+            let close = &rows[k - 1];
             assert_order_update_row_shape(close);
             assert_eq!(
                 close.event_kind,
-                WsEventKind::DisconnectedOffHours,
+                if k == 1 {
+                    WsEventKind::DisconnectedOffHours
+                } else {
+                    WsEventKind::OutageContinued
+                },
                 "close {k}"
             );
             assert_eq!(close.source, "clean close", "close {k}");
@@ -616,31 +619,18 @@ mod tests {
                 i64::try_from(k).expect("small"),
                 "close {k}"
             );
-            if k <= max {
-                let reconnect = &rows[2 * k];
-                assert_eq!(
-                    reconnect.event_kind,
-                    WsEventKind::Reconnected,
-                    "reconnect {k}"
-                );
-                assert_eq!(
-                    reconnect.attempts,
-                    i64::try_from(k).expect("small"),
-                    "a reconnect carries the streak it recovers from"
-                );
-            }
         }
-        let entered = &rows[2 * max + 2];
+        let entered = &rows[max + 1];
         assert_eq!(entered.event_kind, WsEventKind::SleepEntered);
         assert_eq!(entered.attempts, i64::try_from(max + 1).expect("small"));
-        assert_eq!(rows[2 * max + 3].event_kind, WsEventKind::SleepResumed);
-        let after = &rows[2 * max + 4];
+        assert_eq!(rows[max + 2].event_kind, WsEventKind::SleepResumed);
+        let after = &rows[max + 3];
         assert_eq!(
             after.event_kind,
-            WsEventKind::Connected,
-            "the post-sleep connect starts a fresh episode"
+            WsEventKind::DisconnectedOffHours,
+            "the first close after the sleep starts a fresh episode"
         );
-        assert_eq!(after.attempts, 0);
+        assert_eq!(after.attempts, 1);
 
         let logins = logins.lock().expect("logins").clone();
         assert!(logins.len() > max, "every connect sent the login frame");
@@ -690,8 +680,8 @@ mod tests {
                 Some(audit_tx),
                 None,
             ));
-            // Connected, then 5 x (clean close, Reconnected), then a 6th close.
-            let rows = recv_rows(&mut audit_rx, 12).await;
+            // Six short sessions, none of which proved its login.
+            let rows = recv_rows(&mut audit_rx, 6).await;
             task.abort();
             let _ = task.await;
             rows
@@ -706,23 +696,21 @@ mod tests {
         if in_hours_before != in_hours_after {
             return;
         }
+        assert!(
+            closes[1..]
+                .iter()
+                .all(|r| r.event_kind == WsEventKind::OutageContinued),
+            "six refused logins are one outage"
+        );
         if in_hours_before {
-            assert!(
-                closes
-                    .iter()
-                    .all(|r| r.event_kind == WsEventKind::Disconnected)
-            );
+            assert_eq!(closes[0].event_kind, WsEventKind::Disconnected);
             assert_eq!(
                 recorder.get("tv_order_update_outage_pages_total"),
                 1,
                 "the third short session pages once; later ones do not repeat it"
             );
         } else {
-            assert!(
-                closes
-                    .iter()
-                    .all(|r| r.event_kind == WsEventKind::DisconnectedOffHours)
-            );
+            assert_eq!(closes[0].event_kind, WsEventKind::DisconnectedOffHours);
             assert_eq!(recorder.get("tv_order_update_outage_pages_total"), 0);
         }
     }
@@ -738,7 +726,10 @@ mod tests {
         let cal = off_hours_calendar();
 
         let rows = run_paused(&recorder, || async move {
-            let (url, _logins, _accepted) = spawn_close_server(vec![0, 3_600]).await;
+            // The first session outlives the stability window, so it is a proven
+            // connect, and closes a second later.
+            let hold = ORDER_UPDATE_RECONNECT_STABILITY_SECS + 1;
+            let (url, _logins, _accepted) = spawn_close_server(vec![hold, 3_600]).await;
             let handle = token_handle(Some(token_state(86_400)));
             let (audit_tx, mut audit_rx) = mpsc::channel(512);
             let (order_tx, _order_rx) = broadcast::channel(16);
@@ -780,7 +771,8 @@ mod tests {
                 WsEventKind::Reconnected,
             ]
         );
-        let backoff_ms: u64 = (1..=5).map(compute_reconnect_backoff_ms).sum();
+        // The stable session's close counts as no failure, the four dials do.
+        let backoff_ms: u64 = (0..=4).map(compute_reconnect_backoff_ms).sum();
         let back = &rows[6];
         assert!(backoff_ms >= 1_000, "the outage lasts whole seconds");
         assert!(
@@ -789,24 +781,28 @@ mod tests {
             back.down_secs
         );
         assert_eq!(rows[..6].iter().map(|r| r.down_secs).sum::<i64>(), 0);
+        assert!(
+            back.down_secs
+                < i64::try_from(backoff_ms / 1_000 + ORDER_UPDATE_RECONNECT_STABILITY_SECS)
+                    .expect("small"),
+            "the 60 s it took to prove the login are not down time, got {} s",
+            back.down_secs
+        );
     }
 
-    /// A session that survives the stability window ends the outage episode: its
-    /// clean close resets the streak to 0 and the next connect is a fresh
-    /// `Connected`, not a `Reconnected`.
+    /// Dhan refuses a login after the dial was answered. Five refused logins
+    /// and then an accepted one are ONE outage; they used to be stored as five
+    /// healed drops.
     #[test]
-    fn test_run_loop_stable_session_resets_the_streak_and_next_connect_is_fresh() {
+    fn test_regression_refused_logins_then_an_accepted_one_are_one_outage() {
         let _guard = lock();
         install_fresh_global_token_manager();
         install_crypto_provider();
         let recorder = CountingRecorder::default();
         let cal = off_hours_calendar();
-        let hold = ORDER_UPDATE_RECONNECT_STABILITY_SECS + 1;
 
         let rows = run_paused(&recorder, || async move {
-            // Connection 0 closes at once (a failure), connection 1 is held past
-            // the stability window, connection 2 closes at once.
-            let (url, _logins, _accepted) = spawn_close_server(vec![0, hold, 0]).await;
+            let (url, _logins, _accepted) = spawn_close_server(vec![0, 0, 0, 0, 0, 3_600]).await;
             let (audit_tx, mut audit_rx) = mpsc::channel(512);
             let (order_tx, _order_rx) = broadcast::channel(16);
             let task = tokio::spawn(run_order_update_connection(
@@ -832,21 +828,80 @@ mod tests {
         assert_eq!(
             kinds,
             vec![
-                WsEventKind::Connected,
+                WsEventKind::DisconnectedOffHours,
+                WsEventKind::OutageContinued,
+                WsEventKind::OutageContinued,
+                WsEventKind::OutageContinued,
+                WsEventKind::OutageContinued,
+                WsEventKind::Reconnected,
+            ]
+        );
+        assert_eq!(rows[5].attempts, 5);
+        let backoff_ms: u64 = (1..=5).map(compute_reconnect_backoff_ms).sum();
+        assert!(
+            rows[5].down_secs >= i64::try_from(backoff_ms / 1_000).expect("small"),
+            "the row carries the whole outage, got {} s",
+            rows[5].down_secs
+        );
+        assert_order_update_row_shape(&rows[5]);
+    }
+
+    /// A session that survives the stability window ends the outage episode: its
+    /// clean close resets the streak to 0 and the next connect is a fresh
+    /// `Connected`, not a `Reconnected`.
+    #[test]
+    fn test_run_loop_stable_session_resets_the_streak_and_next_connect_is_fresh() {
+        let _guard = lock();
+        install_fresh_global_token_manager();
+        install_crypto_provider();
+        let recorder = CountingRecorder::default();
+        let cal = off_hours_calendar();
+        let hold = ORDER_UPDATE_RECONNECT_STABILITY_SECS + 1;
+
+        let rows = run_paused(&recorder, || async move {
+            // Connection 0 closes at once (a failure); connections 1 and 2 are
+            // held past the stability window; connection 3 closes at once.
+            let (url, _logins, _accepted) = spawn_close_server(vec![0, hold, hold, 0]).await;
+            let (audit_tx, mut audit_rx) = mpsc::channel(512);
+            let (order_tx, _order_rx) = broadcast::channel(16);
+            let task = tokio::spawn(run_order_update_connection(
+                url,
+                TEST_CLIENT_ID.to_string(),
+                token_handle(Some(token_state(86_400))),
+                order_tx,
+                cal,
+                None,
+                None,
+                None,
+                Some(NotificationService::disabled()),
+                Some(audit_tx),
+                None,
+            ));
+            let rows = recv_rows(&mut audit_rx, 6).await;
+            task.abort();
+            let _ = task.await;
+            rows
+        });
+
+        let kinds: Vec<WsEventKind> = rows.iter().map(|r| r.event_kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
                 WsEventKind::DisconnectedOffHours,
                 WsEventKind::Reconnected,
                 WsEventKind::DisconnectedOffHours,
                 WsEventKind::Connected,
                 WsEventKind::DisconnectedOffHours,
+                WsEventKind::OutageContinued,
             ]
         );
         let attempts: Vec<i64> = rows.iter().map(|r| r.attempts).collect();
         assert_eq!(
             attempts,
-            vec![0, 1, 1, 0, 0, 1],
+            vec![1, 1, 0, 0, 0, 1],
             "the stable session's close resets the streak; the next short session starts it again"
         );
-        assert_eq!(rows[3].source, "clean close");
+        assert_eq!(rows[2].source, "clean close");
         assert_eq!(
             recorder.get("tv_order_update_stable_reconnects_total"),
             1,

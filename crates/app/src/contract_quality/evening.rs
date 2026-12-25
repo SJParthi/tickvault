@@ -18,9 +18,11 @@ use tickvault_common::error_code::ErrorCode;
 use tickvault_common::trading_calendar::TradingCalendar;
 use tickvault_storage::candle_contract_labels::{CandleContractLabels, candle_contract_labels};
 use tickvault_storage::contract_quality_persistence::{
-    CONTRACT_QUALITY_ROWS_PER_FLUSH, ContractQualityWriter, ensure_contract_quality_tables,
+    CONTRACT_QUALITY_DAILY_TABLE, CONTRACT_QUALITY_ROWS_PER_FLUSH, ContractQualityWriter,
+    ensure_contract_quality_tables,
 };
 use tickvault_storage::feed_gap_audit_persistence::FEED_GAP_AUDIT_TABLE;
+use tickvault_storage::ilp_overflow::{count_given_up_rows, register_given_up_rows};
 use tickvault_trading::candles::tf_index::TfIndex;
 use tracing::{error, info, warn};
 
@@ -146,6 +148,13 @@ enum RunEnd {
     Written(usize),
     /// Not ready or a read failed; nothing written.
     Later(String),
+    /// The day's `rows` were built and the database did not take them all.
+    Unsaved { why: String, rows: usize },
+}
+
+/// Puts the day's lost-rows series on the wire at zero, once at boot.
+pub(super) fn register_unsaved_rows() {
+    register_given_up_rows(CONTRACT_QUALITY_DAILY_TABLE);
 }
 
 async fn read_answer(
@@ -164,6 +173,30 @@ async fn read_answer(
         return Err(format!("status {status}"));
     }
     resp.text().await.map_err(|e| format!("body: {e}"))
+}
+
+/// Waits until no down-time the database refused earlier is left in `dir`. A
+/// file goes only once its rows are confirmed in the table.
+async fn wait_saved_downtimes_landed(
+    dir: std::path::PathBuf,
+    deadline: tokio::time::Instant,
+) -> Result<(), String> {
+    loop {
+        let look = dir.clone();
+        let waiting = tokio::task::spawn_blocking(move || {
+            !tickvault_storage::tick_spill_replay::list_spill_files(&look).is_empty()
+        })
+        .await
+        .map_err(|e| format!("down-time spill listing: {e}"))?;
+        if !waiting {
+            return Ok(());
+        }
+        let next = tokio::time::Instant::now() + Duration::from_secs(READY_POLL_SECS);
+        if next >= deadline {
+            return Err("a down-time is still waiting on disk".to_owned());
+        }
+        tokio::time::sleep_until(next).await;
+    }
 }
 
 /// Whether the day's candles and down-times are all in the database.
@@ -196,6 +229,9 @@ async fn wait_ready(
             return Err("candles are still waiting on disk".to_owned());
         }
     }
+    // Before the snapshot below, so it covers the rows of a file that went.
+    let saved = tickvault_storage::audit_spill::AuditSpillTable::FeedGapAudit.default_dir();
+    wait_saved_downtimes_landed(saved, deadline).await?;
     // What was written by the first look must be readable, not what is written
     // after it.
     let tables = [TfIndex::M1.table_name(), FEED_GAP_AUDIT_TABLE];
@@ -306,8 +342,10 @@ async fn run_day(
     if rows.marks.is_empty() {
         return RunEnd::Later("no instrument was subscribed and no candle is stored".to_owned());
     }
+    let built = rows.marks.len().saturating_add(rows.holes.len());
+    let unsaved = |why: String| RunEnd::Unsaved { why, rows: built };
     if !ensure_contract_quality_tables(questdb).await {
-        return RunEnd::Later("the tables are not ready".to_owned());
+        return unsaved("the tables are not ready".to_owned());
     }
     let questdb = questdb.clone();
     let written = tokio::task::spawn_blocking(move || {
@@ -320,8 +358,8 @@ async fn run_day(
             report(date, &rows);
             RunEnd::Written(rows.marks.len())
         }
-        Ok(Err(err)) => RunEnd::Later(format!("write: {err:#}")),
-        Err(err) => RunEnd::Later(format!("write: {err}")),
+        Ok(Err(err)) => unsaved(format!("write: {err:#}")),
+        Err(err) => unsaved(format!("write: {err}")),
     }
 }
 
@@ -551,15 +589,24 @@ fn finish_run(date: NaiveDate, end: &RunEnd, last: bool, attempts: &mut HashMap<
                 warn!(%date, ?err, "contract quality: the day is marked but its marker is not saved");
             }
         }
-        RunEnd::Later(why) if last => error!(
-            code = ErrorCode::StorageGap03AuditWriteFailed.code_str(),
-            stage = "contract_quality_day",
-            %date,
-            why,
-            "contract quality: the day could not be marked, so every instrument reads as \
-             unknown for it. The next start tries again while it is the last session day"
-        ),
-        RunEnd::Later(why) => {
+        RunEnd::Later(why) | RunEnd::Unsaved { why, .. } if last => {
+            // Rows never built (a read was not ready) are not lost rows: 0.
+            let rows = match end {
+                RunEnd::Unsaved { rows, .. } => *rows,
+                _ => 0,
+            };
+            error!(
+                code = ErrorCode::StorageGap03AuditWriteFailed.code_str(),
+                stage = "contract_quality_day",
+                %date,
+                why,
+                rows,
+                "contract quality: the day could not be marked, so every instrument reads as \
+                 unknown for it. The next start tries again while it is the last session day"
+            );
+            count_given_up_rows(CONTRACT_QUALITY_DAILY_TABLE, rows);
+        }
+        RunEnd::Later(why) | RunEnd::Unsaved { why, .. } => {
             warn!(%date, why, "contract quality: the day is not marked yet; it is tried again");
         }
     }

@@ -170,8 +170,8 @@ fn load_gate_trading_calendar() -> Option<TradingCalendar> {
 }
 
 /// What the holiday gate (`tickvault holiday-gate`) needs to know about one
-/// IST date (2026-10-20): a weekday NSE holiday is the only verdict it stops
-/// on, and a Muhurat or mock session never counts as one. A load error is
+/// IST date (2026-10-20): it stops only on a weekday NSE holiday, quietly
+/// when a Muhurat session comes later that day. A load error is
 /// `Unreadable`, which the gate treats as "let the app start". Asked
 /// in-process by `holiday_gate::run`; the `--check-trading-day` contract
 /// above is unchanged.
@@ -181,11 +181,7 @@ fn holiday_gate_calendar_day(
     let Some(calendar) = load_gate_trading_calendar() else {
         return tickvault_app::holiday_gate::CalendarDay::Unreadable;
     };
-    tickvault_app::holiday_gate::classify_calendar_day(
-        today_ist,
-        calendar.is_holiday(today_ist),
-        calendar.is_muhurat_trading_day(today_ist) || calendar.is_mock_trading_day(today_ist),
-    )
+    tickvault_app::holiday_gate::calendar_day_of(&calendar, today_ist)
 }
 
 /// Metric name for the dedicated boot-completed CloudWatch signal.
@@ -778,8 +774,7 @@ async fn async_main() -> Result<()> {
     // -----------------------------------------------------------------------
     // Step 0.5: `tickvault holiday-gate` (audit D6c; was deploy/aws/holiday-gate.sh)
     // -----------------------------------------------------------------------
-    // Run by tickvault-holiday-gate.service before the app: same calendar as `--check-trading-day`;
-    // on a definitive holiday it stamps the stop marker, pages, stops the instance (TLS: IMDS/AWS).
+    // Run before the app: on a holiday it stamps the stop marker, pages, stops the box (needs TLS).
     let cli_args: Vec<String> = std::env::args().collect();
     if tickvault_app::holiday_gate::is_invocation(&cli_args) {
         let code = tickvault_app::holiday_gate::run(holiday_gate_calendar_day).await;
@@ -794,6 +789,7 @@ async fn async_main() -> Result<()> {
     if tickvault_app::day_repair::is_invocation(&cli_args) {
         std::process::exit(tickvault_app::day_repair::run_cli(&cli_args).await);
     }
+    tickvault_app::boot_deadline::start(); // a start that hangs restarts itself after 15 minutes
 
     // -----------------------------------------------------------------------
     // Step 0.9: Panic hook (audit CR-3, 2026-10-11)
@@ -899,10 +895,10 @@ async fn async_main() -> Result<()> {
     // `boot_helpers::layered_config_figment`, shared with the
     // `--check-trading-day` gate so the two can never read different files.
     let config_env = tickvault_app::boot_helpers::resolve_config_env();
-    let mut config: ApplicationConfig =
-        tickvault_app::boot_helpers::layered_config_figment(&config_env)
-            .extract()
-            .context("failed to load configuration from config/base.toml")?;
+    let mut config: ApplicationConfig = tickvault_app::config_unknown_keys::load_checked(
+        &tickvault_app::boot_helpers::layered_config_figment(&config_env),
+    )
+    .context("failed to load configuration from config/base.toml")?;
 
     config
         .validate()
@@ -2511,8 +2507,7 @@ async fn async_main() -> Result<()> {
         use std::time::Duration;
         // Monotonic, so the pressure floor cannot be defeated by a wall-clock
         // jump (NTP step, DST, a container clock correction).
-        let reclaim_clock = tokio::time::Instant::now();
-        let mut last_pressure_reclaim_secs: Option<u64> = None;
+        let mut last_pressure_sweep: Option<tokio::time::Instant> = None;
         loop {
             // ⚠ CHANGED 2026-10-03 (O(1) sweep S3): the four sweeps below list,
             // stat and delete files, so they run on the blocking pool. On a
@@ -2587,31 +2582,17 @@ async fn async_main() -> Result<()> {
             //
             // The floor keeps a long episode from turning this cold path into
             // a hot loop: the pressure loop polls often and stays in an
-            // episode for many polls, so requests are honoured at most once a
-            // minute. The SCHEDULED pass is never floored — it is the
-            // guarantee; pressure only ever makes it earlier.
-            let by_pressure =
-                tickvault_app::reclaim_signal::wait_for_reclaim_or(Duration::from_secs(
+            // episode for many polls, so pressure sweeps run at most once a
+            // minute; a request inside the minute waits for its end. The
+            // SCHEDULED pass is never floored — it is the guarantee; pressure
+            // only ever makes it earlier.
+            tickvault_app::reclaim_signal::wait_for_next_sweep(
+                &mut last_pressure_sweep,
+                Duration::from_secs(
                     tickvault_common::constants::WS_WAL_ARCHIVE_PRUNE_INTERVAL_SECS,
-                ))
-                .await;
-            if by_pressure {
-                let now_secs = reclaim_clock.elapsed().as_secs();
-                if tickvault_app::reclaim_signal::should_honor_reclaim(
-                    last_pressure_reclaim_secs,
-                    now_secs,
-                    tickvault_app::reclaim_signal::RECLAIM_MIN_INTERVAL_SECS,
-                ) {
-                    last_pressure_reclaim_secs = Some(now_secs);
-                    metrics::counter!("tv_reclaim_pressure_sweeps_total").increment(1);
-                } else {
-                    // Inside the floor: skip straight back to waiting rather
-                    // than sweeping again. Counted so a storm of refused
-                    // requests is visible instead of looking like inactivity.
-                    metrics::counter!("tv_reclaim_floored_total").increment(1);
-                    continue;
-                }
-            }
+                ),
+            )
+            .await;
         }
     });
 
@@ -4947,10 +4928,8 @@ async fn build_shared_infra(
     // tables exist before the first 15:41 run can write to them. On refusal
     // (logged) the writer refuses to post and each run re-runs this ensure
     // first (B1), so ILP never auto-creates an un-keyable table.
-    tickvault_storage::dhan_live_crossverify_persistence::ensure_dhan_live_crossverify_tables(
-        &config.questdb,
-    )
-    .await;
+    // Bounded: a database that never answers must not keep the sockets closed.
+    tickvault_app::candle_ddl_boot::ensure_xverify_tables_at_boot(&config.questdb).await;
 
     // --- Contract names BEFORE the seal writer's boot drain ---
     // The drain rewrites spilled candles at once; a row written without its
@@ -5273,10 +5252,7 @@ async fn build_shared_infra(
         api_state,
         &config.api.allowed_origins,
         api_auth_config,
-        // 2026-07-04 operator quote: flag accepted-but-IGNORED — the feed
-        // toggle is bearer-protected in ALL modes (see
-        // websocket-connection-scope-lock.md). Kept to avoid a cascade.
-        config.strategy.dry_run,
+        config.strategy.dry_run, // accepted but IGNORED since 2026-07-04
     );
     let bind_addr: SocketAddr = format_bind_addr(&config.api.host, config.api.port)
         .parse()
@@ -5285,7 +5261,8 @@ async fn build_shared_infra(
         .await
         .context("failed to bind API server")?;
     info!(address = %bind_addr, "SHARED-INFRA BOOT: API server listening (/api/feeds reachable regardless of Dhan ON/OFF)");
-    let api_handle = tokio::spawn(async move {
+    // On its own low-priority thread, so a request flood cannot slow the writers.
+    let serve = |listener| async move {
         if let Err(err) = axum::serve(
             tickvault_api::listener::HardenedTcpListener::new(listener),
             router,
@@ -5298,7 +5275,9 @@ async fn build_shared_infra(
                 "API server error — the HTTP API stopped serving; trading lanes are unaffected"
             );
         }
-    });
+    };
+    let api_handle = tickvault_app::api_runtime::spawn_api_server(listener, serve)
+        .context("failed to move the API server to its own thread")?;
 
     Ok(SharedInfraHandles {
         notifier,

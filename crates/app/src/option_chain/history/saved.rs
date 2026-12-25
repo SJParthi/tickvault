@@ -11,7 +11,7 @@
 //! the database is away the rows wait in memory, a day of them at most, are
 //! tried again every [`RETRY_SECS`], after the close too, and go out together
 //! when it is back. A restart in that time loses them; they can be worked out
-//! again from `candles_1m`.
+//! again from `candles_1m`. A row that could not wait is counted as given up.
 //!
 //! After a restart the first picture is of a minute this process did not hear.
 //! It is not saved: the row the process before it wrote is the whole one.
@@ -24,8 +24,11 @@ use tickvault_common::constants::TICK_PERSIST_END_SECS_OF_DAY_IST;
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::option_chain::{ChainSnapshot, latest_option_chain};
 use tickvault_common::trading_calendar::TradingCalendar;
+use tickvault_storage::ilp_overflow::{count_given_up_rows, register_given_up_rows};
 use tickvault_storage::ltt_correction::ist_day_date;
-use tickvault_storage::option_pcr_persistence::{OptionPcrWriter, ensure_option_pcr_1m_table};
+use tickvault_storage::option_pcr_persistence::{
+    OPTION_PCR_1M_TABLE, OptionPcrWriter, ensure_option_pcr_1m_table,
+};
 use tracing::{error, info};
 
 use crate::contract_quality::evening::session_of;
@@ -132,11 +135,15 @@ impl Saver {
         questdb: &QuestDbConfig,
         picture: Option<Arc<ChainSnapshot>>,
     ) -> anyhow::Result<()> {
-        let mut writer = self
-            .writer
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("there is no writer"))?;
+        let offered = picture.as_ref().map_or(0, |p| p.groups.len());
+        let Some(mut writer) = self.writer.take() else {
+            count_given_up_rows(OPTION_PCR_1M_TABLE, offered);
+            anyhow::bail!("there is no writer");
+        };
+        let all = writer.pending().saturating_add(offered);
         let added = picture.map_or(Ok(()), |p| writer.append_picture(&p));
+        // The rows the writer would not take; each one it took waits in it.
+        count_given_up_rows(OPTION_PCR_1M_TABLE, all.saturating_sub(writer.pending()));
         let table = if self.ready {
             Ok(())
         } else {
@@ -161,7 +168,7 @@ impl Saver {
 
 async fn run(config: Arc<ApplicationConfig>, calendar: Arc<TradingCalendar>) {
     let writer = match OptionPcrWriter::new(&config.questdb) {
-        Ok(writer) => writer,
+        Ok(writer) => Some(writer),
         Err(err) => {
             error!(
                 code = ErrorCode::StorageGap03AuditWriteFailed.code_str(),
@@ -169,10 +176,13 @@ async fn run(config: Arc<ApplicationConfig>, calendar: Arc<TradingCalendar>) {
                 ?err,
                 "put/call table: the database address cannot be used, so nothing is saved today"
             );
-            return;
+            None
         }
     };
-    let mut saver = Saver::new(Some(writer));
+    register_given_up_rows(OPTION_PCR_1M_TABLE);
+    let mut saver = Saver::new(writer);
+    // With no writer every minute is counted as given up, and it was just said.
+    saver.away = saver.writer.is_none();
     loop {
         tokio::time::sleep(Duration::from_secs(LOOK_SECS)).await;
         let picture = latest_option_chain().filter(|p| saver.takes(&calendar, p));
@@ -300,7 +310,14 @@ mod tests {
         s.save(&questdb, None).await;
         assert_eq!(s.writer.as_ref().map(OptionPcrWriter::pending), Some(3));
         let mut none = Saver::new(None);
-        none.save(&questdb, None).await;
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        {
+            let _here = metrics::set_default_local_recorder(&recorder);
+            none.save(&questdb, Some(Arc::new(picture(ten())))).await;
+        }
         assert!(none.away, "no writer is said, not a crash");
+        let line = "tv_daily_rows_given_up_total{table=\"option_pcr_1m\"} 1";
+        assert!(handle.render().lines().any(|l| l == line), "and counted");
     }
 }

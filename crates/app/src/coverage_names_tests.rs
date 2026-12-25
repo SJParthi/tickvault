@@ -224,6 +224,50 @@ fn test_needs_attention_and_new_today_come_from_the_day_before() {
     assert_eq!(flagged, vec![("NEW", true), ("OLD", false)]);
 }
 
+/// Regression (2026-12-24): a list sent once with every row twice raised the
+/// last good count, so the next normal days read short; a cut list sent twice
+/// read whole.
+#[test]
+fn test_check_lists_counts_a_repeated_row_once() {
+    let dir = TempDir::new("repeats");
+    let base = &dir.0;
+    let full = [
+        member(NTM_INDEX_NAME, "S0", RELIANCE),
+        member(NTM_INDEX_NAME, "S1", INFOSYS),
+        member(NTM_INDEX_NAME, "S2", HDFC_BANK),
+        // No ISIN: told apart by symbol.
+        member(NTM_INDEX_NAME, "S3", ""),
+        member(NTM_INDEX_NAME, "S4", ""),
+    ];
+    let verdict = |day: u32, rows: &[Constituent]| {
+        check_lists_in(base, &format!("2026-12-{day}"), &mut rows.to_vec(), false);
+        read_in(base, NaiveDate::from_ymd_opt(2026, 12, day).expect("date"))
+            .expect("read")
+            .expect("written")
+            .lists
+            .into_iter()
+            .find(|l| l.name == NTM_INDEX_NAME)
+            .expect("the spot list is always judged")
+    };
+    let doubled = verdict(21, &[full.clone(), full.clone()].concat());
+    assert_eq!(doubled.count, 5);
+    let clean = verdict(22, &full);
+    assert_eq!((clean.count, clean.last_good), (5, 5));
+    assert_eq!(
+        clean.state,
+        ListState::Ok,
+        "a normal day after a doubled one"
+    );
+    let cut = &full[..3];
+    let cut_and_doubled = verdict(23, &[cut, cut].concat());
+    assert_eq!(cut_and_doubled.count, 3);
+    assert_eq!(cut_and_doubled.state, ListState::Short);
+    // The same stock on two lists counts on both.
+    let two = [full[0].clone(), member("NIFTY 50", "S0", RELIANCE)];
+    assert!(names_per_list(&two).values().all(|n| *n == 1));
+    assert_eq!(names_per_list(&two).len(), 2);
+}
+
 /// Day one is only recorded; day two arrives cut to half: named, and topped up
 /// only when the switch is on. The cut count does not become the new normal.
 #[test]
@@ -302,6 +346,68 @@ fn test_check_lists_and_check_names_across_days() {
     // A date that is not one writes nothing.
     check_names_in(base, "today", &master, &outcome);
     assert_eq!(dated_files(base, FILE_PREFIX, FILE_SUFFIX).len(), 3);
+}
+
+/// An 11:00 restart builds the day again and gets a cut Nifty Total Market
+/// list, then none, and no Nifty 50 list either. The morning's names and
+/// verdicts stay; until 2026-12-24 the cut list replaced the whole one.
+#[test]
+fn test_regression_a_worse_rebuild_keeps_this_mornings_lists() {
+    let dir = TempDir::new("rebuild");
+    let base = &dir.0;
+    let date = "2026-12-24";
+    let day = NaiveDate::from_ymd_opt(2026, 12, 24).expect("date");
+    let isins = [RELIANCE, INFOSYS, HDFC_BANK, "US0378331005"];
+    let of = |list: &str| -> Vec<Constituent> {
+        (0..)
+            .zip(isins)
+            .map(|(n, isin)| member(list, &format!("S{n}"), isin))
+            .collect()
+    };
+    let spot_list = of(NTM_INDEX_NAME);
+    let state = |record: &NamesRecord, name: &str| {
+        let list = record.lists.iter().find(|l| l.name == name);
+        list.map(|l| (l.state, l.count)).expect("judged")
+    };
+    let build = |mut rows: Vec<Constituent>| {
+        check_lists_in(base, date, &mut rows, false);
+        let record = read_in(base, day).expect("read").expect("written");
+        rows.retain(|r| r.index_name == NTM_INDEX_NAME);
+        (rows, record)
+    };
+    let (_, first) = build([spot_list.clone(), of("Nifty 50")].concat());
+    let whole = (ListState::NoHistory, 4);
+    assert_eq!(state(&first, NTM_INDEX_NAME), whole);
+    assert!(!first.spot_topped_up);
+
+    // Its spot file could not be written: nothing to keep the names from, so
+    // the cut list is called cut.
+    let (rows, cut) = build(spot_list[..2].to_vec());
+    assert_eq!(rows.len(), 2);
+    assert_eq!(state(&cut, NTM_INDEX_NAME).1, 2);
+    assert_eq!(state(&cut, "Nifty 50"), whole, "another list needs no file");
+
+    // The usual morning: verdict and spot file are there.
+    build([spot_list.clone(), of("Nifty 50")].concat());
+    let mappings: Vec<serde_json::Value> = spot_list
+        .iter()
+        .map(
+            |c| serde_json::json!({"index_name": c.index_name, "symbol": c.symbol, "isin": c.isin}),
+        )
+        .collect();
+    let file = serde_json::json!({ "mappings": mappings }).to_string();
+    std::fs::write(base.join(format!("dhan-ntm-spot-{date}.json")), file).expect("spot file");
+    for kept in [2, 0] {
+        let (rows, record) = build(spot_list[..kept].to_vec());
+        assert_eq!(rows, spot_list, "{kept} arrived");
+        assert_eq!(state(&record, NTM_INDEX_NAME), whole);
+        assert_eq!(state(&record, "Nifty 50"), whole);
+        // The names are this morning's, not this download's.
+        assert!(record.spot_topped_up);
+    }
+    // A whole list again is simply taken.
+    let (_, again) = build(spot_list.clone());
+    assert!(!again.spot_topped_up);
 }
 
 /// The list the stocks are taken from is judged by itself: another index's

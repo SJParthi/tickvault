@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::dhan_feed_stack::live_fill_tap::TapTick;
-use crate::live_fill::chain::{ChainOutput, ChainParams, ChainSetup};
+use crate::live_fill::chain::{ChainOutput, ChainParams, ChainSetup, ContractSpec};
 use crate::live_fill::warm_gate::{REASON_NOT_WARM, REASON_STATE_DIRTY};
 use proptest::prelude::*;
 use std::collections::{BTreeMap, HashSet};
@@ -23,6 +23,9 @@ fn stock() -> InstrumentKey {
         exchange_segment: 1,
     }
 }
+
+/// The twin's contract name today.
+const TWIN_NAME: &str = "RELIANCE-28May2026-1400-CE";
 
 /// The same id in another segment: a different instrument.
 fn twin() -> InstrumentKey {
@@ -113,7 +116,19 @@ fn setup(history: Option<&str>, frames: &[(&str, u32)], universe: &[InstrumentKe
         snapshot: None,
         engine_frames_secs: frames.iter().map(|(_, s)| *s).collect(),
         universe: universe.to_vec(),
-        contracts: HashMap::new(),
+        // An option needs today's name; a stock's row says nothing here.
+        contracts: universe
+            .iter()
+            .filter(|k| is_derivative(k.exchange_segment))
+            .map(|k| {
+                let spec = ContractSpec {
+                    tick_paise: 5,
+                    lot_size: 1,
+                    symbol: TWIN_NAME.to_owned(),
+                };
+                (*k, spec)
+            })
+            .collect(),
         trading_day: TODAY,
     }
 }
@@ -139,6 +154,7 @@ fn row(key: InstrumentKey, open_ist_secs: i64, price: f64, volume: u64) -> Histo
         low: price - 1.0,
         close: price + 0.5,
         volume,
+        contract: contract_tag(TWIN_NAME),
     }
 }
 
@@ -407,6 +423,66 @@ fn test_warm_up_feeds_a_special_session_or_refuses() {
     }
 }
 
+/// Regression: the broker gives a new option the id of an expired one. The
+/// old contract's candles were fed as the new one's and its light went green.
+#[test]
+fn test_regression_candles_of_another_contract_under_a_reused_id_are_not_fed() {
+    let h = need(&[("1m", 1, 2)], 0);
+    // What the older day's rows of the option carry; a stock has no check.
+    for (stored, fits) in [
+        (TWIN_NAME, true),
+        ("RELIANCE-30Apr2026-1380-CE", false),
+        ("", false),
+    ] {
+        let s = setup(Some(&h), &[("1m", 60)], &[stock(), twin()]);
+        let mut c = chain(Probe::default(), s, true, false);
+        let mut shelf = Shelf::default();
+        for back in 1..=2 {
+            let day = TODAY - back;
+            let mut rows = session(day, stock(), &[]);
+            rows.extend(session(day, twin(), &[]));
+            if back == 2 {
+                rows.iter_mut()
+                    .for_each(|r| r.contract = contract_tag(stored));
+            }
+            shelf.0.insert(day, rows);
+        }
+        let r = warm(&mut c, &mut shelf);
+        assert_eq!(r.refused, None);
+        assert_eq!(r.instruments[0].problem, None, "{stored}");
+        assert_eq!(r.instruments[1].ready, fits, "{stored}");
+        let fed = if fits { 750 } else { 375 };
+        assert_eq!(r.instruments[1].candles_fed, vec![fed], "{stored}");
+        let why = r.instruments[1].problem.as_deref().unwrap_or_default();
+        assert_eq!(why.contains("contract name"), !fits, "{why}");
+    }
+    // Stored names are cleaned for the database; today's is compared as such.
+    let mut s = setup(Some(&h), &[("1m", 60)], &[twin()]);
+    for c in s.contracts.values_mut() {
+        c.symbol = TWIN_NAME.replace("RELIANCE", "REL,IANCE");
+    }
+    let mut c = chain(Probe::default(), s, true, false);
+    let mut shelf = Shelf::default();
+    for back in 1..=2 {
+        let day = TODAY - back;
+        shelf.0.insert(day, session(day, twin(), &[]));
+    }
+    let r = warm(&mut c, &mut shelf);
+    assert_eq!((r.refused, r.instruments_ready), (None, 1));
+    // Today's own name is not known: nothing can be checked, so nothing fits.
+    let mut s = setup(Some(&h), &[("1m", 60)], &[twin()]);
+    s.contracts.clear();
+    let mut c = chain(Probe::default(), s, true, false);
+    let mut shelf = Shelf::default();
+    for back in 1..=2 {
+        let day = TODAY - back;
+        shelf.0.insert(day, session(day, twin(), &[]));
+    }
+    let r = warm(&mut c, &mut shelf);
+    assert_eq!((r.refused, r.instruments_ready), (None, 0));
+    assert!(c.engine().bars.is_empty());
+}
+
 /// Damage stays with its own instrument.
 #[test]
 fn test_a_damaged_duplicate_or_misplaced_candle_reddens_only_its_instrument() {
@@ -590,6 +666,39 @@ fn test_a_lost_stretch_keeps_every_instrument_dirty() {
     assert!(after.iter().all(|r| r != "no_contract_spec"), "{after:?}");
 }
 
+/// Quote 69 row 14 (2026-12-25): a hiccup at 09:14:10 used to refuse every
+/// entry until the close, because its 60 s margin reaches past 09:15:00. Only
+/// a loss seen at or after 09:15:00 does now; the first candle stays refused.
+#[test]
+fn test_regression_a_loss_before_the_open_does_not_cost_the_day() {
+    let run = |loss_at: i64| {
+        let s = setup(None, &[("1m", 60)], &[stock()]);
+        let mut c = chain(asking(IntentKind::Entry, 0), s, false, true);
+        for step in -240..0i64 {
+            if step == loss_at * 4 {
+                c.note_tap_loss(1);
+            }
+            let now = OPEN * NS + 250_000_000 * step;
+            c.on_pass(now, now - TODAY * SECS_PER_DAY * NS)
+                .expect("pass");
+        }
+        let split = loss_at.max(0);
+        let mut reasons = drive(&mut c, 0, split, 0);
+        reasons.extend(drive(&mut c, split, 425, 1));
+        reasons
+    };
+    let early = run(-50);
+    assert_eq!(early.first().map(String::as_str), Some("tick_dropped"));
+    assert_eq!(early.last().map(String::as_str), Some("no_contract_spec"));
+    assert!(early.iter().all(|r| r != REASON_STATE_DIRTY), "{early:?}");
+    let session = run(1);
+    assert_eq!(session.last().map(String::as_str), Some(REASON_STATE_DIRTY));
+    assert!(
+        session.iter().all(|r| r != "no_contract_spec"),
+        "{session:?}"
+    );
+}
+
 /// A start after 09:15 misses the morning: dirty from the first candle on.
 #[test]
 fn test_a_start_after_the_open_is_dirty_and_reload_for_day_keeps_the_switches() {
@@ -637,6 +746,7 @@ proptest! {
                 low,
                 close: low + (open + up - low) * part * 0.99,
                 volume,
+                contract: contract_tag(TWIN_NAME),
             };
             all.push(r);
             if let Some(v) = shelf.0.get_mut(&day) {
@@ -691,6 +801,7 @@ proptest! {
             .map(|(t, id, segment, a, b, volume)| HistoryRow {
                 open_ist_secs: t, security_id: 2_884 + id, segment,
                 open: a, high: b, low: a, close: b, volume,
+                contract: contract_tag(TWIN_NAME),
             })
             .collect();
         rows.extend(near.into_iter().map(|sod| {

@@ -19,6 +19,14 @@
 //! before. A thresholds path that cannot be read now fails instead of
 //! silently turning the check off.
 //!
+//! 2026-12-24: the same rule for single files. A crate's average hides one
+//! large file losing its tests, so a file listed in the `[files]` table must
+//! reach its own floor on the same production-only figure. The
+//! [`LARGEST_FILES`] files with the most production lines are printed either
+//! way, so a floor is copied from a CI run, never guessed. (It replaces the
+//! separate `coverage_file_floors` tool, which needed common's dependencies
+//! and so never ran in CI.)
+//!
 //! Usage: `coverage_prod_report <coverage.json> [crate-coverage-thresholds.toml]`
 //!
 //! It uses std only, so CI compiles it with one `rustc` call instead of
@@ -53,6 +61,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+
+/// How many of the largest files are printed with their coverage.
+const LARGEST_FILES: usize = 15;
 
 // ---------------------------------------------------------------------------
 // A small JSON reader for the llvm-cov export. It decodes only the fields
@@ -919,6 +930,8 @@ struct CrateReport {
 #[derive(Debug, Clone, PartialEq, Default)]
 struct Report {
     crates: BTreeMap<String, CrateReport>,
+    /// Production lines of each file that has any, by its name in the export.
+    files: BTreeMap<String, Tally>,
     /// Files whose per-line totals differ from llvm-cov's per-function summary.
     summary_differs: usize,
     /// Files with no segments in the export (counted from the summary, as production).
@@ -971,10 +984,18 @@ fn build_report(files: &[FileRecord], read_source: impl Fn(&Path) -> Option<Stri
                 tally.lines += file.summary_count;
                 tally.covered += file.summary_covered;
             }
+            if !whole_test {
+                let tally = Tally {
+                    lines: file.summary_count,
+                    covered: file.summary_covered,
+                };
+                report.files.insert(file.filename.clone(), tally);
+            }
             continue;
         };
         let stats = line_stats(segments);
         let mut file_total = Tally::default();
+        let mut file_production = Tally::default();
         for stat in &stats {
             file_total.add(stat.covered);
             entry.all.add(stat.covered);
@@ -986,7 +1007,11 @@ fn build_report(files: &[FileRecord], read_source: impl Fn(&Path) -> Option<Stri
                 entry.test.add(stat.covered);
             } else {
                 entry.production.add(stat.covered);
+                file_production.add(stat.covered);
             }
+        }
+        if file_production.lines > 0 {
+            report.files.insert(file.filename.clone(), file_production);
         }
         if file_total.lines != file.summary_count || file_total.covered != file.summary_covered {
             report.summary_differs += 1;
@@ -1028,23 +1053,28 @@ fn parse_floors(toml: &str) -> (Option<String>, BTreeMap<String, String>) {
 /// under the pinned line would lower the gate while a check reading the
 /// first line still saw the pin (B3 review, 2026-11-13).
 fn parse_production_floors(toml: &str) -> Result<BTreeMap<String, String>, String> {
+    parse_floor_table(toml, "[production]")
+}
+
+/// One floor table of the thresholds file, `header` being its `[name]` line.
+fn parse_floor_table(toml: &str, header: &str) -> Result<BTreeMap<String, String>, String> {
     let mut floors = BTreeMap::new();
-    let mut in_production = false;
+    let mut in_table = false;
     for raw in toml.lines() {
         let line = raw.split('#').next().unwrap_or_default().trim();
         if line.starts_with('[') {
-            in_production = line == "[production]";
+            in_table = line == header;
             continue;
         }
-        if !in_production {
+        if !in_table {
             continue;
         }
         if let Some((key, value)) = line.split_once('=') {
             let key = key.trim().trim_matches('"').to_string();
             if floors.contains_key(&key) {
                 return Err(format!(
-                    "FAIL: crate `{key}` is written twice in the [production] table; \
-                     write one floor per crate\n"
+                    "FAIL: `{key}` is written twice in the {header} table; \
+                     write one floor for it\n"
                 ));
             }
             floors.insert(key, value.trim().to_string());
@@ -1096,14 +1126,63 @@ fn check_production_floors(report: &Report, floors: &BTreeMap<String, String>) -
             continue;
         };
         let prod = entry.production;
-        let passes = prod.lines > 0
-            && u128::from(prod.covered) * 10_000 >= hundredths * u128::from(prod.lines);
+        let passes = meets(prod, hundredths);
         let verdict = if passes { "PASS" } else { "FAIL" };
         out.push_str(&format!(
             "  {verdict}: {krate} {}% production (floor: {floor}%)\n",
             prod.percent()
         ));
         ok &= passes;
+    }
+    out.push('\n');
+    (out, ok)
+}
+
+/// Whether `tally` reaches a floor given in hundredths of a percent, by exact
+/// integer arithmetic. Nothing measured never passes.
+fn meets(tally: Tally, hundredths: u128) -> bool {
+    tally.lines > 0 && u128::from(tally.covered) * 10_000 >= hundredths * u128::from(tally.lines)
+}
+
+/// The largest files by production lines, then the verdict on every file in
+/// `floors` (repo-relative paths; the export's names are absolute). A listed
+/// file the export does not hold fails, so a rename cannot switch its floor off.
+fn check_file_floors(report: &Report, floors: &BTreeMap<String, String>) -> (String, bool) {
+    let mut out = format!("## Largest {LARGEST_FILES} files (production lines)\n\n");
+    let mut largest: Vec<(&String, &Tally)> = report.files.iter().collect();
+    largest.sort_by(|a, b| b.1.lines.cmp(&a.1.lines).then(a.0.cmp(b.0)));
+    for (name, tally) in largest.into_iter().take(LARGEST_FILES) {
+        out.push_str(&format!(
+            "  {:>6}%  {:>6} lines  {name}\n",
+            tally.percent(),
+            tally.lines
+        ));
+    }
+    out.push_str("\n## File floors (`[files]` in quality/crate-coverage-thresholds.toml)\n\n");
+    if floors.is_empty() {
+        out.push_str("  none set: copy a figure from the list above to floor a file\n");
+    }
+    let mut ok = true;
+    for (path, floor) in floors {
+        let tail = format!("/{path}");
+        let found = report
+            .files
+            .iter()
+            .find(|(name, _)| *name == path || name.ends_with(&tail));
+        let line = match (floor_hundredths(floor), found) {
+            (None, _) => format!("FAIL: {path} floor `{floor}` does not parse"),
+            (_, None) => format!("MISSING: {path} is not in the coverage report"),
+            (Some(hundredths), Some((_, tally))) => {
+                let passes = meets(*tally, hundredths);
+                let verdict = if passes { "PASS" } else { "FAIL" };
+                format!(
+                    "{verdict}: {path} {}% production (floor: {floor}%)",
+                    tally.percent()
+                )
+            }
+        };
+        ok &= line.starts_with("PASS");
+        out.push_str(&format!("  {line}\n"));
     }
     out.push('\n');
     (out, ok)
@@ -1203,19 +1282,33 @@ fn outcome(args: &[String]) -> (String, i32) {
         None => None,
     };
     let floors = thresholds.as_deref().map(parse_floors).unwrap_or_default();
-    let production_floors = match thresholds.as_deref().map(parse_production_floors) {
-        Some(Ok(floors)) => floors,
-        Some(Err(refusal)) => return (refusal, 1),
-        None => BTreeMap::new(),
+    let tables = thresholds.as_deref().map_or_else(
+        || Ok((BTreeMap::new(), BTreeMap::new())),
+        |text| {
+            Ok((
+                parse_production_floors(text)?,
+                parse_floor_table(text, "[files]")?,
+            ))
+        },
+    );
+    let (production_floors, file_floors) = match tables {
+        Ok(tables) => tables,
+        Err(refusal) => return (refusal, 1),
     };
     let report = build_report(&files, |path| std::fs::read_to_string(path).ok());
     let mut text = render(&report, &floors);
-    if production_floors.is_empty() {
-        return (text, 0);
+    let mut ok = true;
+    if !production_floors.is_empty() {
+        let (checked, passed) = check_production_floors(&report, &production_floors);
+        text.push_str(&checked);
+        ok &= passed;
     }
-    let (checked, ok) = check_production_floors(&report, &production_floors);
-    text.push_str(&checked);
-    (text, if ok { 0 } else { 1 })
+    if thresholds.is_some() {
+        let (checked, passed) = check_file_floors(&report, &file_floors);
+        text.push_str(&checked);
+        ok &= passed;
+    }
+    (text, i32::from(!ok))
 }
 
 fn main() {
@@ -1726,6 +1819,69 @@ mod tests {
             assert!(!text.contains("PASS: app"), "{dup:?} -> {text}");
         }
         assert!(parse_production_floors("[production]\napp = 1\n\"app\" = 2\n").is_err());
+    }
+
+    /// lib.rs has 3 production lines, 2 covered (66.66%); its test module
+    /// does not lift the figure, and the all-test file has none at all.
+    #[test]
+    fn test_file_floors_gate_one_file_on_its_production_lines_only() {
+        let files = parse_export(FIXTURE.as_bytes()).expect("fixture parses");
+        let report = build_report(&files, |path| {
+            (path == Path::new("/w/crates/app/src/lib.rs")).then(|| FIXTURE_LIB.to_string())
+        });
+        let gate = |path: &str, floor: &str| {
+            let toml = format!("[files]\n\"{path}\" = {floor} # measured\n[production]\napp = 1\n");
+            check_file_floors(
+                &report,
+                &parse_floor_table(&toml, "[files]").expect("one line per file"),
+            )
+        };
+        let (text, ok) = gate("crates/app/src/lib.rs", "66.66");
+        assert!(ok, "{text}");
+        assert!(
+            text.contains("PASS: crates/app/src/lib.rs 66.66% production"),
+            "{text}"
+        );
+        // Largest first.
+        let nosegs = text.find("10 lines  /w/crates/app/src/nosegs.rs");
+        let lib = text.find("3 lines  /w/crates/app/src/lib.rs");
+        assert!(nosegs.is_some() && nosegs < lib, "{text}");
+        for (path, floor, why) in [
+            ("crates/app/src/lib.rs", "66.67", "FAIL: "),
+            ("crates/app/src/lib.rs", "\"most\"", "does not parse"),
+            ("rates/app/src/lib.rs", "1.0", "MISSING: "),
+            ("crates/app/src/gone.rs", "1.0", "MISSING: "),
+            ("crates/app/src/x_tests.rs", "1.0", "MISSING: "),
+        ] {
+            let (text, ok) = gate(path, floor);
+            assert!(!ok && text.contains(why), "{path} {floor}: {text}");
+        }
+        let (text, ok) = check_file_floors(&report, &BTreeMap::new());
+        assert!(ok && text.contains("none set"), "{text}");
+    }
+
+    #[test]
+    fn test_outcome_fails_on_a_file_floor_even_when_every_crate_floor_holds() {
+        let temp_file = fixture_writer("file_floor");
+        let source = temp_file("crates/app/src/lib.rs", FIXTURE_LIB);
+        let json = FIXTURE.replace("/w/crates/app/src/lib.rs", &source.to_string_lossy());
+        let good = temp_file("good_files.json", &json);
+        let run = |floors: &str| {
+            let path = temp_file("file_floors.toml", floors);
+            outcome(&[
+                "x".into(),
+                good.to_string_lossy().into_owned(),
+                path.to_string_lossy().into_owned(),
+            ])
+        };
+        let crate_ok = "[production]\napp = 38.46\n[files]\n";
+        assert_eq!(run(crate_ok).1, 0);
+        let line = "\"crates/app/src/lib.rs\" = ";
+        assert_eq!(run(&format!("{crate_ok}{line}66.66\n")).1, 0);
+        assert_eq!(run(&format!("{crate_ok}{line}66.67\n")).1, 1);
+        assert_eq!(run(&format!("[files]\n{line}66.67\n")).1, 1);
+        let (text, code) = run(&format!("[files]\n{line}66.66\n{line}1.0\n"));
+        assert!(code == 1 && text.contains("written twice"), "{text}");
     }
 
     #[test]

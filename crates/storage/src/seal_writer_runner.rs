@@ -80,8 +80,8 @@ use crate::seal_absorption::{SealAbsorptionPipeline, SubmitOutcome};
 use crate::seal_dlq::SealDlqWriter;
 use crate::seal_spill::SealSpillWriter;
 use crate::seal_writer_task::{
-    BootDrainOutcome, DrainOutcome, MidSessionReplay, ReplayOutcome, drain_once_reusing,
-    drain_recovered_seals_for_replay,
+    BootDrainOutcome, DrainOutcome, MidSessionReplay, ReplayOutcome, STAGED_AT_BOOT_LEDGER_MAX,
+    drain_once_reusing, drain_recovered_seals_for_replay, note_staged_copies_at_boot,
 };
 use crate::shadow_candle_writer::ShadowCandleWriter;
 
@@ -1336,13 +1336,17 @@ impl SealWriterRunner {
     /// which archives it only after the watcher confirms it, instead of being
     /// archived on the bare 2xx.
     pub fn boot_drain(&mut self) -> BootDrainOutcome {
-        drain_recovered_seals_for_replay(
+        let outcome = drain_recovered_seals_for_replay(
             &mut self.writer,
             &self.spill_dir,
             &self.dlq_dir,
             self.max_drain_per_cycle,
             &mut self.replay,
-        )
+        );
+        // What stayed on disk is read again later in this process: the ledger
+        // must know it before the first live flush (2026-12-24).
+        note_staged_copies_at_boot(&self.spill, &self.spill_dir, STAGED_AT_BOOT_LEDGER_MAX);
+        outcome
     }
 
     /// Spill directory this runner recovers from (test observability).
@@ -3272,6 +3276,76 @@ mod tests {
 
     #[test]
     fn chaos_a_database_outage_spills_every_seal_and_recovery_replays_each_once() {
+        let fake = spawn_fake_ilp_server();
+        let down = |yes: bool| fake.outage.store(yes, std::sync::atomic::Ordering::Release);
+        down(true);
+        assert_an_outage_spills_and_replays_each_seal_once(
+            "chaos-outage-recovery",
+            fake.port,
+            12,
+            || down(false),
+            || fake.acked_rows.lock().expect("rows").clone(),
+        );
+    }
+
+    /// 2026-12-24: the same outage and recovery against a database that breaks
+    /// in the middle of a write instead of answering 503. `outage_cycles` is
+    /// small where the database freezes: one refused flush then costs the
+    /// writer four tries of 5 s each.
+    fn assert_a_broken_write_loses_no_seal(
+        fault: crate::faulty_questdb::Fault,
+        outage_cycles: usize,
+    ) {
+        let broken = crate::faulty_questdb::FaultyQuestDb::start(fault);
+        assert_an_outage_spills_and_replays_each_seal_once(
+            &format!("chaos-{fault:?}"),
+            broken.port(),
+            outage_cycles,
+            || broken.heal(),
+            || {
+                broken
+                    .acked()
+                    .iter()
+                    .flat_map(|body| {
+                        String::from_utf8_lossy(body)
+                            .lines()
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>()
+                    })
+                    .collect()
+            },
+        );
+        assert!(
+            broken.faults_met() >= outage_cycles,
+            "{fault:?}: every outage flush must have met the fault"
+        );
+    }
+
+    #[test]
+    fn chaos_a_database_frozen_after_reading_the_candles_loses_no_seal() {
+        assert_a_broken_write_loses_no_seal(crate::faulty_questdb::Fault::FreezeAfterBody, 1);
+    }
+
+    #[test]
+    fn chaos_a_database_frozen_halfway_through_the_candles_loses_no_seal() {
+        assert_a_broken_write_loses_no_seal(crate::faulty_questdb::Fault::FreezeMidBody, 1);
+    }
+
+    #[test]
+    fn chaos_a_connection_cut_halfway_through_the_candles_loses_no_seal() {
+        assert_a_broken_write_loses_no_seal(crate::faulty_questdb::Fault::CutMidBody, 6);
+    }
+
+    /// Runs `outage_cycles` flushes against a database at `port` that is
+    /// already failing, calls `recover`, and checks every seal is
+    /// acknowledged exactly once in `acked_rows`.
+    fn assert_an_outage_spills_and_replays_each_seal_once(
+        tag: &str,
+        port: u16,
+        outage_cycles: usize,
+        recover: impl Fn(),
+        acked_rows: impl Fn() -> Vec<String>,
+    ) {
         // Audit PR40c: the replay tests use a fake sink, so none of them
         // proves the REAL writer puts spilled seals back in the database. Here
         // the real `ShadowCandleWriter` speaks real ILP over HTTP to a fake
@@ -3282,17 +3356,16 @@ mod tests {
         //      spilled seals through the same writer;
         //   3. every seal, live or spilled, is acknowledged EXACTLY once and
         //      the spill ends empty with its file archived.
-        let fake = spawn_fake_ilp_server();
         let config = tickvault_common::config::QuestDbConfig {
             host: "127.0.0.1".to_string(),
-            http_port: fake.port,
+            http_port: port,
             pg_port: 1,
             ilp_port: 1,
         };
         let writer = ShadowCandleWriter::new(&config)
             .expect("writer builds")
             .with_keyed_for_test(&PR40C_TABLES_KEYED);
-        let (spill, dlq) = temp_pair("chaos-outage-recovery");
+        let (spill, dlq) = temp_pair(tag);
         let mut runner =
             SealWriterRunner::with_writer_for_test(writer, spill.clone(), dlq.clone(), 64, 64, 64);
         let tx = runner.sender();
@@ -3310,13 +3383,10 @@ mod tests {
         };
 
         // 1. Outage.
-        fake.outage
-            .store(true, std::sync::atomic::Ordering::Release);
-        const OUTAGE_CYCLES: usize = 12;
         const OUTAGE_SEALS_PER_CYCLE: u32 = 50;
         let mut spilled = 0usize;
         let mut to_dlq = 0usize;
-        for _ in 0..OUTAGE_CYCLES {
+        for _ in 0..outage_cycles {
             send(OUTAGE_SEALS_PER_CYCLE, &mut expected);
             let (cycle, replay) = runner.run_one_cycle_with_replay(now);
             assert!(!cycle.drain.flushed_ok, "the database is down");
@@ -3325,20 +3395,19 @@ mod tests {
             to_dlq += cycle.drain.rescued_to_dlq;
             now += 1;
         }
-        let outage_seals = OUTAGE_CYCLES * OUTAGE_SEALS_PER_CYCLE as usize;
+        let outage_seals = outage_cycles * OUTAGE_SEALS_PER_CYCLE as usize;
         assert_eq!(
             spilled, outage_seals,
             "every refused seal went to the spill ({to_dlq} went to the DLQ instead: the \
              spill refuses below SEAL_ESCALATION_MIN_FREE_BYTES of free disk)"
         );
         assert!(
-            fake.acked_rows.lock().expect("rows").is_empty(),
+            acked_rows().is_empty(),
             "nothing was acknowledged during the outage"
         );
 
         // 2. Recovery: one live seal a second until the spill is drained.
-        fake.outage
-            .store(false, std::sync::atomic::Ordering::Release);
+        recover();
         let mut reingested = 0usize;
         let mut archived = 0usize;
         for _ in 0..600 {
@@ -3365,7 +3434,7 @@ mod tests {
         assert_eq!(live_left, 0, "no spill file is left to replay");
 
         // 3. Exactly once.
-        let acked = fake.acked_rows.lock().expect("rows").clone();
+        let acked = acked_rows();
         let mut seen: std::collections::BTreeMap<i64, usize> = std::collections::BTreeMap::new();
         for row in &acked {
             let ts: i64 = row
@@ -3475,7 +3544,8 @@ mod tests {
 
     /// One copy of the same 1-minute bar with `ticks` ticks.
     fn z6_copy(ticks: u32) -> BufferedSeal {
-        let mut seal = mk_seal(13, 2, TfIndex::M1, 34_260, 99.0);
+        // A real day: the candle writer leaves out a bar of any other date.
+        let mut seal = mk_seal(13, 2, TfIndex::M1, session_bucket(0), 99.0);
         seal.state.tick_count = ticks;
         seal
     }
@@ -3490,6 +3560,22 @@ mod tests {
     fn z6_unblock_spill(spill: &std::path::Path) {
         std::fs::remove_file(spill).expect("unblock");
         std::fs::create_dir_all(spill).expect("spill dir");
+    }
+
+    /// A spill file the boot drain could not send is known to the ledger
+    /// before the first live flush, so a fuller live commit outlives it.
+    #[test]
+    fn test_boot_drain_tells_the_ledger_what_it_left_staged() {
+        let (spill, dlq) = temp_pair("boot-left-staged");
+        let now = jan1_noon_utc();
+        SealSpillWriter::with_spill_dir_for_test(spill.clone())
+            .append_seal(&crate::seal_spill::SerializedSeal::from(&z6_copy(4)), now)
+            .expect("spill by the previous process");
+        let mut runner = SealWriterRunner::for_test(spill.clone(), dlq.clone(), 16, 16, 16);
+        assert_eq!(runner.boot_drain().files_left_pending, 1);
+        assert_eq!(runner.pipeline.note_live_commits(&[z6_copy(5)], now), 1);
+        assert!(runner.spill.replay_is_superseded(&z6_copy(4)));
+        cleanup(&spill, &dlq);
     }
 
     /// Path B: the original is still in the escalation queue when its amend

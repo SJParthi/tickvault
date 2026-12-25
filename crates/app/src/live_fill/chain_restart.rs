@@ -56,6 +56,10 @@ struct RestoredTrade {
     owed: Option<Owed>,
     /// The earliest second the next exit may be asked for.
     not_before: i64,
+    /// The lowest and highest price traded since the start: the levels can
+    /// come later (the day's rows could not be read), and the database may
+    /// not hold these prices yet (a spill file).
+    range: (Option<i64>, Option<i64>),
 }
 
 impl RestoredTrade {
@@ -239,12 +243,13 @@ impl<E: StrategyEngine> LiveFillChain<E> {
     fn take_verdict(&mut self, v: &Verdict) {
         let mut other_version = false;
         for l in &v.trades {
-            let Some(i) = self
+            let Some((ki, i)) = self
                 .key_index(&l.key)
-                .and_then(|ki| self.restart.trade_index(ki))
+                .and_then(|ki| Some((ki, self.restart.trade_index(ki)?)))
             else {
                 continue;
             };
+            let net = self.net_shares[ki as usize];
             if let Some((name, version)) = l.opened_by.as_ref() {
                 other_version |= !self.runs_recipe(name, *version);
             }
@@ -259,6 +264,11 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             t.target_paise = l.target_paise.or(t.target_paise);
             if let Some((why, keep)) = l.owed {
                 t.owe(why, keep);
+            }
+            if net != 0
+                && let Some(why) = passed(net > 0, (t.stop_paise, t.target_paise), t.range)
+            {
+                t.owe(why.missed(), 0);
             }
         }
         if other_version && self.restart.sticky.is_none() {
@@ -362,6 +372,11 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         let Some(t) = self.restart.trades.get_mut(i) else {
             return;
         };
+        let (low, high) = t.range;
+        t.range = (
+            Some(low.map_or(sb.low_paise, |l| l.min(sb.low_paise))),
+            Some(high.map_or(sb.high_paise, |h| h.max(sb.high_paise))),
+        );
         if let Some(why) = passed(
             net > 0,
             (t.stop_paise, t.target_paise),

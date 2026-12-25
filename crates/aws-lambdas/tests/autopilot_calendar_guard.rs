@@ -41,6 +41,53 @@ fn every_holiday_header_is_followed_by_its_date_line() {
     );
 }
 
+/// Regression (2026-12-24): a box that did start at 08:30 and was stopped by
+/// hand later was reported as "start-automation likely failed". The launch
+/// time, which a stopped instance keeps, tells the two apart.
+#[test]
+fn autopilot_blames_the_morning_start_only_when_the_box_never_started_today() {
+    let sh = read("scripts/aws-autopilot.sh");
+    let (_, tail) = sh
+        .split_once("      LAUNCHED=$(aws ec2 describe-instances ")
+        .expect("the launch time is read");
+    let end = tail
+        .find("diagnose_eventbridge_start; fi\n")
+        .expect("the decision line")
+        + "diagnose_eventbridge_start; fi\n".len();
+    let script = format!(
+        "set -u\nREGION=r; INSTANCE_ID=i; TODAY_IST=2026-12-24\n\
+         aws() {{ [ -n \"$FAKE\" ] || return 1; echo \"$FAKE\"; }}\n\
+         note_issue() {{ echo \"ISSUE $1\"; }}\n\
+         diagnose_eventbridge_start() {{ echo DIAGNOSE; }}\n\
+         LAUNCHED=$(aws ec2 describe-instances {}",
+        &tail[..end]
+    );
+    for (launched, blames_the_start) in [
+        // 08:30 IST today, and 08:30 IST yesterday (nothing started it today).
+        ("2026-12-24T03:00:05+00:00", false),
+        ("2026-12-23T03:00:05+00:00", true),
+        // The launch time could not be read.
+        ("", true),
+    ] {
+        let output = std::process::Command::new("bash")
+            .args(["--noprofile", "--norc", "-c", &script])
+            .env("FAKE", launched)
+            .output()
+            .expect("bash runs");
+        let said = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert_eq!(
+            said.contains("DIAGNOSE"),
+            blames_the_start,
+            "{launched}: {said}"
+        );
+        assert_eq!(
+            said.contains("ISSUE EC2 instance started today at 08:30 IST"),
+            !blames_the_start,
+            "{launched}: {said}"
+        );
+    }
+}
+
 /// Regression (2026-11-07): autopilot started the box on a weekday holiday
 /// whenever the holiday-stop marker was missing. It must read the calendar
 /// itself, refuse a holiday, and refuse after 09:00 IST when the calendar is

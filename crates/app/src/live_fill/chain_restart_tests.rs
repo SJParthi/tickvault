@@ -222,6 +222,7 @@ fn test_a_passed_stop_closes_the_handed_over_trade_with_a_silent_strategy() {
         expected_shares: -100,
         runtime_net_shares: 0,
         runtime_before_shares: None,
+        booked_avg_paise: None,
     });
     f.drive(&mut c, (START + 40, START + 140, 0), |_| 94.0, 1_000);
     assert_eq!(executions(&f.out).len(), 1, "closed once");
@@ -320,6 +321,41 @@ fn test_a_passed_stop_is_not_replaced_by_a_part_exit() {
     assert_eq!(x[0].filled_qty, 100);
 }
 
+/// A stop touched after the start but before the day's rows could be read is
+/// still acted on when it comes: those prices may be in a spill file, where
+/// the look-back cannot see them. One never touched closes nothing.
+#[test]
+fn test_regression_a_stop_touched_before_its_level_arrived_closes_the_trade() {
+    for touched in [true, false] {
+        let mut c = LiveFillChain::new(Recorder::default(), setup(true), params(), START * NS + 1)
+            .expect("chain");
+        let h = Arc::new(Handback::default());
+        c.enable_restart(Arc::clone(&h));
+        let run = h.begin_run(vec![held(100)]);
+        c.apply_handback();
+        let mut f = Feed::new();
+        let dip = if touched { 94.0 } else { 96.0 };
+        let price = |s: i64| if s == START + 10 { dip } else { 100.0 };
+        f.drive(&mut c, (START, START + 30, 0), price, 1_000);
+        assert!(executions(&f.out).is_empty(), "no level is known yet");
+        assert!(h.publish(
+            run,
+            open_with(vec![levels(Some(9_500), None)]).expect("verdict")
+        ));
+        c.apply_handback();
+        f.drive(&mut c, (START + 30, START + 110, 0), |_| 100.0, 1_000);
+        let x = executions(&f.out);
+        assert_eq!(x.len(), usize::from(touched), "{:?}", events(&f.out));
+        if touched {
+            assert_eq!((x[0].side, x[0].filled_qty), (Side::Sell, 100));
+            assert_eq!(
+                decision_notes(&f.out),
+                vec![Some("restart:missed_during_restart_stop".to_owned())]
+            );
+        }
+    }
+}
+
 /// A strategy exit that was held and then refused (a dropped tick in its fill
 /// window) sent nothing, so it is owed like one refused at once.
 #[test]
@@ -360,6 +396,7 @@ fn test_an_unbooked_exit_is_asked_again() {
         expected_shares: 100,
         runtime_net_shares: -100,
         runtime_before_shares: None,
+        booked_avg_paise: None,
     });
     f.drive(&mut c, (START + 10, START + 80, 0), |_| 100.0, 1_000);
     assert_eq!(executions(&f.out).len(), 2);

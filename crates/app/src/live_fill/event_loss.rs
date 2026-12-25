@@ -15,6 +15,9 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use tickvault_common::error_code::ErrorCode;
+use tracing::error;
+
 const COUNT_BITS: u32 = 32;
 const COUNT_MASK: u64 = u32::MAX as u64;
 
@@ -67,6 +70,23 @@ pub fn note_event_rows_lost(rows: u64) -> u64 {
     EVENT_ROWS_LOST.note(crate::trade_safety::ist_day_now(), rows)
 }
 
+/// One event row found its channel full or closed: counts it on `/metrics` and
+/// for the day's report, and logs it (at powers of two, so a stall cannot flood
+/// the log). `stage` names the sender. O(1).
+pub fn note_event_row_dropped(stage: &'static str) {
+    metrics::counter!(super::EVENTS_DROPPED_COUNTER).increment(1);
+    let lost_today = note_event_rows_lost(1);
+    if lost_today.is_power_of_two() {
+        error!(
+            code = ErrorCode::Audit06OrderWriteFailed.code_str(),
+            stage,
+            lost_today,
+            "AUDIT-06: live_order_events row dropped — the event channel was full or \
+             closed (paper chain only; no order is affected); today's report reads Amber"
+        );
+    }
+}
+
 /// Event rows this process lost on `day` (an IST day number). O(1).
 #[must_use]
 pub fn event_rows_lost_on(day: i64) -> u64 {
@@ -95,6 +115,44 @@ mod tests {
         assert_eq!(l.note(20_001, u64::MAX), COUNT_MASK);
         assert_eq!(l.on(20_001), COUNT_MASK);
         assert_eq!(l.on(-1), 0);
+    }
+
+    /// Every sender that counts a dropped row also counts it for the report:
+    /// three of them did not, so a day whose only lost row was the backstop's
+    /// own read complete.
+    #[test]
+    fn test_regression_note_event_row_dropped_every_drop_reaches_the_report() {
+        let day = crate::trade_safety::ist_day_now();
+        let before = event_rows_lost_on(day);
+        note_event_row_dropped("test");
+        assert!(event_rows_lost_on(day) > before || crate::trade_safety::ist_day_now() != day);
+
+        let count = concat!("EVENTS_DROPPED", "_COUNTER).increment(1);");
+        let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        let mut seen = 0;
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).expect("src").flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                let lines: Vec<&str> = text.lines().collect();
+                for (i, _) in lines.iter().enumerate().filter(|(_, l)| l.contains(count)) {
+                    seen += 1;
+                    assert!(
+                        lines
+                            .get(i + 1)
+                            .is_some_and(|n| n.contains("note_event_rows_lost(")),
+                        "{}:{}: a dropped row the report never hears of",
+                        path.display(),
+                        i + 1
+                    );
+                }
+            }
+        }
+        assert!(seen >= 3, "the scan found only {seen} senders");
     }
 
     /// The process-wide count (other tests of this binary may add to it).

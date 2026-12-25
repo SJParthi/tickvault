@@ -52,8 +52,8 @@ was no clean way to answer "what's active right now?".
 - `instrument_persistence.rs` MUST NOT contain `DELETE FROM` for lifecycle
   tables — SEBI 5-year retention applies.
 - Dashboard + operator queries MUST include `WHERE status = 'active'`.
-  Enforced mechanically by
-  `crates/storage/tests/grafana_dashboard_snapshot_filter_guard.rs`.
+  Was enforced by
+  `crates/storage/tests/grafana_dashboard_snapshot_filter_guard.rs` (DELETED 2026-05-19 with Grafana; nothing checks this now).
 - `instrument_build_metadata` is NOT a lifecycle table — it intentionally
   accumulates one row per daily build (build history).
 - Migration: run `scripts/migrate-instrument-tables-phase2.sql` once before
@@ -67,8 +67,8 @@ was no clean way to answer "what's active right now?".
 - `test_ddl_contains_status_column_all_three_tables`
 - `test_ddl_contains_last_seen_and_expired_date_columns`
 - `test_instrument_status_active_and_expired_constants`
-- `crates/storage/tests/instrument_uniqueness_guard.rs` — property guard
-- `crates/storage/tests/grafana_dashboard_snapshot_filter_guard.rs` — scans
+- `crates/storage/tests/instrument_uniqueness_guard.rs` — property guard (NOT BUILT: no such file)
+- `crates/storage/tests/grafana_dashboard_snapshot_filter_guard.rs` (DELETED 2026-05-19 with Grafana; nothing checks this now) — scanned
   every dashboard JSON for missing `status =`-style predicates
 
 ## I-P1-11: segment-aware security_id uniqueness (NEW 2026-04-17)
@@ -137,7 +137,7 @@ key is `(security_id, exchange_segment)`. See the full rule body in
   serialized WebSocket subscribe JSON
 - `crates/storage/tests/dedup_segment_meta_guard.rs` (4 meta-guard tests)
   — workspace-scanning guard
-- `crates/storage/tests/grafana_dashboard_snapshot_filter_guard.rs`
+- `crates/storage/tests/grafana_dashboard_snapshot_filter_guard.rs` (DELETED 2026-05-19 with Grafana; nothing checks this now)
   `dashboard_distinct_security_id_must_include_segment` — blocks any
   `count_distinct(security_id)` on cross-segment tables without
   segment-qualified distinct.
@@ -371,6 +371,9 @@ Tests: `order_observability::tests::test_reconcile_verdict_*`.
 - `dry_run` field defaults to `true` (safe by default)
 - When `dry_run = true`, all HTTP calls are blocked
 - Orders simulated with `PAPER-{counter}` IDs
+- `source = "config_unknown_keys"` (2026-12-24, log only) is not an order: at
+  start, a key in the config files that no setting reads (usually misspelt),
+  so the default or base value is in force. Fix the spelling or delete the key
 - Test: OMS engine tests in dry-run mode
 
 ---
@@ -459,6 +462,20 @@ coded `warn!` (named instruments at `warn!` too), which the
 `never_ticked = 0`. Tests: `test_silence_page_floor_is_one_percent_rounded_up_and_at_least_one`,
 `test_regression_silence_warrants_page_ignores_a_few_slow_stocks`,
 `test_regression_a_reported_never_ticked_set_does_not_lift_a_slow_stock_over_the_floor`.
+
+### 2026-12-25 note — one silent main-feed socket pages
+
+Noise lock §2.26 row 2. An option that has ticked never counts as silent, so a
+main-feed socket carrying only options could die and page nothing. The same
+30 s sweep (`silence_sweep/deaf_socket.rs`) now writes one `RISK-GAP-03`
+`error!` (`source = "socket_deaf"`, `connection`, `silent_secs`) when a
+main-feed socket that has subscribed delivers no frame for 600 s inside
+09:15–15:30 IST or the Muhurat session: once per outage (a redial, a subscribe
+answer or a market halt does not repeat it), no recovery page, same alarm. A
+depth-20 socket is only a `warn!`. **When it fires:** open the socket's rows in
+`ws_event_audit` for that `connection`, check `tv_dhan_ws_subscribe_failed_total`
+and the token; a socket parked by the broker has its own page and gets this one
+ten minutes later. Tests: `deaf_socket::tests`.
 
 ---
 

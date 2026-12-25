@@ -509,6 +509,45 @@ pub fn daily_pass_stop_unix_secs(session_day: NaiveDate) -> Option<i64> {
     Some(end.and_utc().timestamp() - i64::from(tickvault_common::constants::IST_UTC_OFFSET_SECONDS))
 }
 
+/// Whether the day's sweep waits for `session_day`'s Muhurat session, whose
+/// calendar entry is `is_muhurat` and `session_secs` (2026-12-24 audit): on an
+/// evening session the first tick after 15:45 started a full, uncapped sweep
+/// through the live market, and stored a second copy of every partition the
+/// daily export had already placed. The same rule as the evening restart: until
+/// ten minutes past the session's end, all day while its times are not
+/// published. After midnight nothing waits. Pure, O(1).
+const fn sweep_waits_for_muhurat(
+    same_day: bool,
+    is_muhurat: bool,
+    session_secs: Option<(u32, u32)>,
+    secs_ist: u32,
+) -> bool {
+    same_day
+        && crate::evening_drain::restart_blocked_by_muhurat_info(
+            is_muhurat,
+            session_secs,
+            secs_ist as u64,
+        )
+}
+
+/// Hands the drain hold what a daily pass left (PR AA step 6, AA-5): its
+/// measured bytes, or, when the disk-pressure leg held the pass lock, that
+/// copy work is still going on (2026-12-24 audit). O(1).
+fn note_backlog_after_pass(
+    cell: &crate::archive_backlog::ArchiveBacklog,
+    summary: &ArchiveRunSummary,
+    below_target: bool,
+    now_unix: i64,
+) {
+    if summary.pass_ran {
+        cell.publish(summary.archive_backlog_bytes, below_target, now_unix);
+    } else if summary.contended {
+        cell.note_contended(below_target, now_unix);
+    } else {
+        cell.note_pass_ended();
+    }
+}
+
 /// What one pass means for the day (PR AA step 5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LatchDecision {
@@ -971,6 +1010,16 @@ async fn run_daily_archive_loop(
             }
             ArchiveTick::Run => {}
         }
+        if sweep_waits_for_muhurat(
+            today_date == calendar_date,
+            tickvault_common::market_hours::installed_calendar_says_muhurat(today_date)
+                .unwrap_or(false),
+            tickvault_common::market_hours::installed_muhurat_session_secs(today_date),
+            calendar_secs,
+        ) {
+            debug!("daily archive tick: waiting for today's Muhurat session to end");
+            continue;
+        }
 
         ledger.record(today);
         let attempt = ledger.attempts_on(today);
@@ -1076,16 +1125,12 @@ async fn run_daily_archive_loop(
         // PR AA step 6 (AA-5): the copy work this pass left, for the drain
         // hold. Off with `drain_hold_counts_archive = false`.
         if cfg.drain_hold_counts_archive {
-            let cell = &crate::archive_backlog::ARCHIVE_BACKLOG;
-            if report.summary.pass_ran {
-                cell.publish(
-                    report.summary.archive_backlog_bytes,
-                    free_and_target.is_some_and(|(free, target)| free < target),
-                    chrono::Utc::now().timestamp(),
-                );
-            } else {
-                cell.note_pass_ended();
-            }
+            note_backlog_after_pass(
+                &crate::archive_backlog::ARCHIVE_BACKLOG,
+                &report.summary,
+                free_and_target.is_some_and(|(free, target)| free < target),
+                chrono::Utc::now().timestamp(),
+            );
         }
         info!(
             attempt,
@@ -1213,6 +1258,55 @@ mod tests {
             pass_verdict(&absent_and_failed, 200),
             PassVerdict::Incomplete("table_list_failed")
         ));
+    }
+
+    /// Regression (2026-12-24 audit): a tick that found the disk-pressure leg
+    /// copying told the drain hold that no work was left.
+    #[test]
+    fn test_regression_a_contended_tick_keeps_the_box_up() {
+        use crate::archive_backlog::{ArchiveBacklog, backlog_holds};
+        const NOW: i64 = 1_762_500_000;
+        let cell = ArchiveBacklog::new();
+        let holds = || backlog_holds(cell.reading(), None, NOW).is_some();
+        let contended = ArchiveRunSummary {
+            contended: true,
+            ..ArchiveRunSummary::default()
+        };
+        cell.note_pass_started(NOW, true);
+        note_backlog_after_pass(&cell, &contended, true, NOW);
+        assert!(holds(), "copy work is going on below the target");
+        note_backlog_after_pass(&cell, &contended, false, NOW);
+        assert!(!holds(), "free space is at its target");
+        // A pass that ran speaks for itself; one that could not start leaves
+        // nothing behind.
+        let ran = ArchiveRunSummary {
+            archive_backlog_bytes: Some(0),
+            ..summary(0, 0, 0)
+        };
+        note_backlog_after_pass(&cell, &ran, true, NOW);
+        assert!(!holds());
+        cell.publish(None, true, NOW);
+        cell.note_pass_started(NOW, true);
+        note_backlog_after_pass(&cell, &ArchiveRunSummary::default(), true, NOW);
+        assert!(!holds());
+    }
+
+    /// Regression (2026-12-24 audit): with an 18:15 to 19:15 IST session the
+    /// sweep started at the first tick after 15:45 and ran through it.
+    #[test]
+    fn test_regression_sweep_waits_for_an_evening_muhurat_session() {
+        let hm = |h: u32, m: u32| h * 3_600 + m * 60;
+        let session = Some((hm(18, 15), hm(19, 15)));
+        for secs in [56_702, hm(17, 15), hm(18, 30), hm(19, 15), hm(19, 25) - 1] {
+            assert!(sweep_waits_for_muhurat(true, true, session, secs), "{secs}");
+        }
+        assert!(!sweep_waits_for_muhurat(true, true, session, hm(19, 25)));
+        // Times not published: the whole day waits, the night after does not.
+        assert!(sweep_waits_for_muhurat(true, true, None, hm(23, 59)));
+        assert!(!sweep_waits_for_muhurat(false, true, None, hm(0, 10)));
+        assert!(!sweep_waits_for_muhurat(false, true, session, hm(6, 0)));
+        // Any other day is unchanged.
+        assert!(!sweep_waits_for_muhurat(true, false, None, 56_702));
     }
 
     // ---- the tick decision -------------------------------------------------

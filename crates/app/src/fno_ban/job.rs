@@ -70,7 +70,8 @@ pub const DEADLINE_SECS_OF_DAY_IST: u32 = 9 * 3_600 + 10 * 60;
 /// Room for a new list's table to be built and swapped before it applies, so
 /// no two orders on one candle can read different tables.
 const APPLY_MARGIN_SECS: i64 = 5;
-/// Distinct valid files kept per day: the first one and the newest ones.
+/// Valid files kept per day, each new text of each origin: the first one, the
+/// newest of each origin and the newest others.
 const MAX_VERSIONS: usize = 16;
 
 /// Gauge: 1 while today's list is usable, else 0. Local `/metrics` only.
@@ -225,19 +226,36 @@ impl BanDay {
             }
         };
         self.last_bad = None;
-        if self.now.as_ref().is_some_and(|a| a.text == text) {
-            return;
-        }
         if self.versions.len() >= MAX_VERSIONS {
-            // Keep the first file and the newest ones.
-            self.versions.remove(1);
+            // Not the first file, and not the newest of an origin: `open`
+            // reads those to know an unchanged file.
+            let drop_at = (1..self.versions.len())
+                .find(|&i| {
+                    let (older, newer) = self.versions.split_at(i + 1);
+                    older
+                        .last()
+                        .is_some_and(|o| newer.iter().any(|n| n.origin == o.origin))
+                })
+                .unwrap_or(1);
+            self.versions.remove(drop_at);
         }
-        self.versions.push(BanFileVersion {
+        let version = BanFileVersion {
             source_file: ban_file_name(self.date),
             origin: origin.to_owned(),
             first_seen_ist: now.format(TIME_FORMAT).to_string(),
             raw_text: text.clone(),
-        });
+        };
+        // The other origin already gave this list: nothing changes, but the
+        // record keeps that this origin gave it too, just before the entry in
+        // force, which stays the last one. Without that a restart took the
+        // unchanged file for a new one and put it back over a list corrected
+        // since (2026-12-24).
+        if self.now.as_ref().is_some_and(|a| a.text == text) {
+            let before_last = self.versions.len().saturating_sub(1);
+            self.versions.insert(before_last, version);
+            return;
+        }
+        self.versions.push(version);
         let at = ist_secs(now);
         let replaced = self.now.replace(Accepted { text, banned });
         // A list that had not taken effect yet was never used: the answer in
@@ -804,6 +822,59 @@ mod tests {
         assert!(BanDay::open(&dir, next).now.is_none());
         std::fs::write(dir.join(ban_record_file_name(date())), b"{").expect("write");
         assert!(BanDay::open(&dir, date()).now.is_none());
+    }
+
+    /// Regression (2026-12-24): a file with the text the other origin had
+    /// already given was not in the record, so after a restart it was taken
+    /// for a new one and replaced the list corrected since.
+    #[test]
+    fn test_regression_open_never_puts_an_old_file_back_over_a_corrected_list() {
+        let (a, b) = (list(&["SAIL"]), list(&["SAIL", "GNFC"]));
+        let contracts = Arc::new(rows());
+        // The download corrected, the hand-placed file unchanged.
+        let dir = temp_dir("corrected");
+        let mut d = BanDay::open(&dir, date());
+        d.note_fetch(Ok(a.clone()), at(8, 31, 0));
+        std::fs::write(dir.join(ban_file_name(date())), &a).expect("write");
+        see(&mut d, &dir, at(8, 32, 0), Some(&contracts), gate());
+        assert_eq!(d.now.as_ref().map(|n| n.text.clone()), Some(a.clone()));
+        let origins: Vec<&str> = d.versions.iter().map(|v| v.origin.as_str()).collect();
+        assert_eq!(origins, [ORIGIN_LOCAL, ORIGIN_DOWNLOAD], "in force last");
+        d.note_fetch(Ok(b.clone()), at(9, 32, 0));
+        see(&mut d, &dir, at(9, 32, 0), Some(&contracts), gate());
+        let mut d = BanDay::open(&dir, date());
+        let r = see(&mut d, &dir, at(11, 0, 0), Some(&contracts), gate());
+        assert_eq!(d.now.as_ref().map(|n| n.text.clone()), Some(b.clone()));
+        assert_eq!(r.banned.len(), 2);
+        // The other way round: the hand-placed file corrected, the download
+        // unchanged.
+        let dir = temp_dir("corrected-local");
+        let mut d = BanDay::open(&dir, date());
+        std::fs::write(dir.join(ban_file_name(date())), &a).expect("write");
+        see(&mut d, &dir, at(8, 31, 0), Some(&contracts), gate());
+        d.note_fetch(Ok(a.clone()), at(8, 32, 0));
+        std::fs::write(dir.join(ban_file_name(date())), &b).expect("write");
+        see(&mut d, &dir, at(9, 0, 0), Some(&contracts), gate());
+        let mut d = BanDay::open(&dir, date());
+        d.note_fetch(Ok(a), at(11, 0, 0));
+        see(&mut d, &dir, at(11, 0, 0), Some(&contracts), gate());
+        assert_eq!(d.now.as_ref().map(|n| n.text.clone()), Some(b));
+    }
+
+    /// A long day of corrections pushes out neither the first file nor what
+    /// the other origin gave last.
+    #[test]
+    fn test_accept_keeps_the_newest_file_of_each_origin_when_the_record_is_full() {
+        let mut d = BanDay::new(date());
+        d.accept(list(&["SAIL"]), ORIGIN_DOWNLOAD, at(8, 31, 0));
+        d.accept(list(&["GNFC"]), ORIGIN_LOCAL, at(8, 32, 0));
+        for i in 0..40 {
+            d.accept(list(&[&format!("S{i}")]), ORIGIN_DOWNLOAD, at(9, 0, 0));
+        }
+        let kept: Vec<&str> = d.versions.iter().map(|v| v.raw_text.as_str()).collect();
+        assert_eq!(kept.len(), MAX_VERSIONS);
+        assert_eq!(kept[..2], [list(&["SAIL"]), list(&["GNFC"])]);
+        assert_eq!(kept[MAX_VERSIONS - 1], list(&["S39"]));
     }
 
     #[test]

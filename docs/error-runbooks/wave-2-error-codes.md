@@ -346,6 +346,27 @@ ring + spill backoff exhausted. Coalesces AUDIT-01..06.
 **Triage:** see specific AUDIT-NN code emitted alongside.
 **Source:** `crates/storage/src/{phase2,depth_rebalance,ws_reconnect,boot,selftest,order}_audit_persistence.rs`
 
+### 2026-12-24 note: the token events
+
+`token_event_audit` holds one row per thing that happened to our Dhan token:
+taken over at start, renewed, logged in, put off, failed. A row the database did
+not take waits in `data/spill/audit/token_event_audit` and is replayed. The
+token itself is in no row. A line naming this table is log only; check QuestDB,
+then:
+
+`SELECT ts, trigger, method, outcome, expires_at, generation FROM token_event_audit WHERE ts IN today() ORDER BY ts`
+
+A row the disk also refused counts on the existing `audit-rows-lost` page.
+
+### 2026-12-24 note: rows given up on are counted
+
+When the last try to save a day's rows fails, the rows are also counted on
+`tv_daily_rows_given_up_total{table}` (local `/metrics` only, no
+page): `instrument_coverage_daily`, `contract_quality_daily`,
+`expiry_scope_audit`, `tick_conservation_audit`, and `feed_gap_audit` (this
+boot's downtime row). The index diary below loses no row, so it counts only on
+the box, as `tv_index_diary_runs_failed_total`.
+
 ### 2026-12-24 note: the index joined/left diary
 
 `index_membership_changes` records which company joined or left which NSE
@@ -480,6 +501,14 @@ activates whenever the Dhan lane / live trading runs. `on_fill` /
 `on_minute` are Phase-1 emits (documented, dormant). Log-sink-only
 delivery boundary, same as AUDIT-06.
 
+**2026-12-24:** the paper order runtime now writes the `on_eod` row itself, at
+its daily reset (16:00 IST) and before it clears the book, with
+`open_positions` = how many positions were still open. It does not need the
+trading pipeline. `stage = "order_runtime_day_pnl"` means neither the database
+nor the disk tier (`data/spill/audit/pnl_audit`) took the row; the line carries
+its figures. A day the app was off at its reset has no row. Query:
+`SELECT * FROM pnl_audit ORDER BY ts DESC LIMIT 10`.
+
 ## STORAGE-GAP-04 — S3 archive failure
 
 **Trigger:** the partition manager attempted to archive a detached
@@ -492,6 +521,15 @@ QuestDB partition to S3 and the upload failed. Idempotency-key
 3. Check Glacier 90-day minimum was honored — partition not re-archived.
 
 **Source:** `crates/storage/src/s3_archive.rs` (Wave 2 Item 9.4)
+
+**`source = "upload_file_unreadable"` (2026-12-25, noise lock §2.26 row 7).**
+One raw segment, spill or quarantine file on this box cannot be read (`file`,
+`reason`), so it has no copy in S3. Named once per start; counted every pass on
+the local `tv_raw_upload_unreadable_files_total{set}`. Log only: it is left out
+of the counters behind `cold-backup-failing`, which now means the copy itself
+fails. The file is never deleted. Check the disk (`dmesg`, SMART or EBS volume
+status) and the file's owner and mode; if every file is named, the folder or the
+disk is the problem and nothing new is being backed up.
 
 **`source = "order_..."` (order records off the box, 2026-12-24).** From
 16:02 IST the day's order tables go to `order-records/<day>/` in the cold
@@ -696,8 +734,12 @@ to QuestDB once it answers (at once, then every 60 s). Each step logs AUDIT-06:
 - "QuestDB is not accepting the <table> spill backlog" — logged once per episode while the
   replay keeps failing. DO: check QuestDB health (`make doctor`); the rows wait on disk.
 - "rows have waited on local disk for at least 1800s" — the oldest waiting file is 30 minutes
-  old. This pages the order-audit chain-loss alarm once per backlog episode
-  (`tv_order_audit_persist_errors_total{stage="spill_backlog"}`). The rows are kept, not lost.
+  old (a file left from before the last start counts from that start). This pages once per
+  backlog episode: the order-audit chain-loss alarm for the order-side tables
+  (`tv_order_audit_persist_errors_total{stage="spill_backlog"}`), and since 2026-12-25
+  `audit-rows-lost` for every other table (`tv_audit_spill_backlog_stuck_total{table}`; noise lock
+  §2.26 row 4). A replay round that could not finish no longer pages by itself. The rows are kept,
+  not lost.
   DO: check QuestDB health and whether `/write` accepts rows for that table.
 - "the disk tier refused the batch" — the waiting files reached 64 MiB or 50,000 (quarantine
   is not counted), or the write failed. These rows ARE lost and reach the order-audit

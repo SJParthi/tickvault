@@ -434,6 +434,11 @@ fn the_supervisor_model_matches_drain_hold_rs() {
         "&& !(e.day == evening_day && e.gave_up)",
         "crate::evening_drain::state_for_give_up(&evening, evening_day)",
         "evening_step == crate::evening_drain::EveningStep::Restart && !stalled",
+        // 2026-12-25: a restart right after an install read as a crash of the
+        // new build, which was then rolled back.
+        "let restart_now = restart_now && old_enough_to_restart(started.elapsed());",
+        // 2026-12-25: a restart ended the evening's row-count recheck.
+        "&& crate::tick_conservation::recheck_settled(secs_ist),",
         "let backlog = work.wal_backlog.unwrap_or(0);",
         "crate::evening_drain::state_for_restart(evening, day, backlog, now_unix)",
         // Owner Quote 60 (2026-11-14 third review): the Brutex export's
@@ -487,6 +492,24 @@ fn the_supervisor_model_matches_drain_hold_rs() {
         "EVENING_REPLAY_PUBLISHED.load(Ordering::Acquire);",
     ] {
         assert!(body.contains(needle), "drain_hold.rs lost: {needle}");
+    }
+    // 2026-12-25: the restart gate reads a flag the daily count holds from its
+    // first look to the end of its last one.
+    let count = include_str!("../src/tick_conservation.rs");
+    let at = count
+        .find("async fn run_daily_checks(")
+        .expect("the daily count");
+    let mut rest = &count[at..];
+    for step in [
+        "COUNT_PENDING.store(true, Ordering::Release);",
+        "run_one_check(",
+        "recheck_until_answered(",
+        "COUNT_PENDING.store(false, Ordering::Release);",
+        "} else if let (true, Some(day))",
+    ] {
+        let found = rest.find(step);
+        assert!(found.is_some(), "missing or out of order: {step}");
+        rest = &rest[found.unwrap_or_default() + step.len()..];
     }
     // The restart is asked only after the record landed.
     let fn_at = src

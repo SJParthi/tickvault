@@ -706,15 +706,18 @@ fn test_regression_workflow_stop_guards_cover_the_capture_window() {
         std::fs::read_to_string(workspace_root().join(rel))
             .unwrap_or_else(|e| panic!("{rel} must be readable: {e}")) // APPROVED: test
     };
-    // 09:00 IST = 03:30 UTC = minute 210; 15:52 IST = 10:22 UTC = minute 622.
+    // 08:55 IST = 03:25 UTC = minute 205 (five minutes before the first price,
+    // 2026-12-24: a stop sent at 08:59 could be delivered after 09:00);
+    // 15:52 IST = 10:22 UTC = minute 622.
     let control = read(".github/workflows/aws-control.yml");
     assert!(
-        control.contains(r#"[ "$mins" -ge 210 ] && [ "$mins" -le 622 ]"#),
+        control.contains(r#"[ "$mins" -ge 205 ] && [ "$mins" -le 622 ]"#),
         "aws-control.yml must refuse stop/reboot/restart-app/stop-app/rotate-ip \
-         for UTC minutes 210-622 (09:00-15:52 IST)"
+         for UTC minutes 205-622 (08:55-15:52 IST)"
     );
     assert!(
-        !control.contains("-ge 225")
+        !control.contains("-ge 210")
+            && !control.contains("-ge 225")
             && !control.contains("-le 600")
             && !control.contains("-le 615"),
         "aws-control.yml still carries a stale pre-15:52 IST window"

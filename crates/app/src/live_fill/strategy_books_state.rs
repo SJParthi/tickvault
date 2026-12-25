@@ -7,7 +7,9 @@
 //! synced, by its own thread (`tv-strategy-books`): the chain thread only
 //! hands over the newest copy and never waits for the disk. A copy that cannot
 //! be written is tried again every second, and until one lands no strategy
-//! opens a new trade ([`BooksWriter::failing`]); closing is never stopped.
+//! opens a new trade ([`BooksWriter::failing`]); closing is never stopped. A
+//! write that neither lands nor fails within [`SAVE_STUCK_AFTER_SECS`] counts as
+//! failed.
 //!
 //! A file for another day is ignored (paper positions do not carry over). A
 //! file that cannot be read stops every new entry for the day: the positions
@@ -17,9 +19,9 @@
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tickvault_common::error_code::ErrorCode;
@@ -34,6 +36,9 @@ const BOOKS_SCHEMA: u32 = 1;
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// How long the writer waits before it tries a failed write again.
 const WRITE_RETRY_SECS: u64 = 1;
+/// How long a copy may stay unsaved before entries stop: a disk that hangs
+/// returns no error.
+const SAVE_STUCK_AFTER_SECS: u64 = 5;
 
 /// Everything kept.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,15 +161,31 @@ pub fn store_books(path: &Path, books: &SavedBooks) -> std::io::Result<()> {
 
 #[derive(Debug, Default)]
 struct Slot {
-    latest: Option<SavedBooks>,
+    /// The newest copy, and when the first change in it was handed over (as
+    /// [`Shared::unsaved_since`]).
+    latest: Option<(SavedBooks, u64)>,
     closed: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Shared {
     slot: Mutex<Slot>,
     wake: Condvar,
     failing: AtomicBool,
+    started: Instant,
+    /// When the oldest change not on disk yet was handed over: milliseconds
+    /// since `started`, plus one. 0 = everything is saved. Written under
+    /// `slot`.
+    unsaved_since: AtomicU64,
+    stuck_logged: AtomicBool,
+}
+
+impl Shared {
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis())
+            .unwrap_or(u64::MAX - 1)
+            .saturating_add(1)
+    }
 }
 
 /// The writer thread's handle. Dropping it lets the thread write what is
@@ -172,6 +193,7 @@ struct Shared {
 #[derive(Debug)]
 pub struct BooksWriter {
     shared: Arc<Shared>,
+    stuck_after: Duration,
 }
 
 impl BooksWriter {
@@ -180,29 +202,78 @@ impl BooksWriter {
     /// # Errors
     /// The thread could not be started.
     pub fn start(path: PathBuf) -> std::io::Result<Self> {
-        let shared = Arc::new(Shared::default());
+        Self::start_with(Duration::from_secs(SAVE_STUCK_AFTER_SECS), move |books| {
+            store_books(&path, books)
+        })
+    }
+
+    /// [`Self::start`] with the save step and its longest time given.
+    fn start_with(
+        stuck_after: Duration,
+        store: impl Fn(&SavedBooks) -> std::io::Result<()> + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let shared = Arc::new(Shared {
+            slot: Mutex::default(),
+            wake: Condvar::new(),
+            failing: AtomicBool::new(false),
+            started: Instant::now(),
+            unsaved_since: AtomicU64::new(0),
+            stuck_logged: AtomicBool::new(false),
+        });
         let theirs = Arc::clone(&shared);
         std::thread::Builder::new()
             .name("tv-strategy-books".to_owned())
-            .spawn(move || write_loop(&path, &theirs))?;
-        Ok(Self { shared })
+            .spawn(move || write_loop(&store, &theirs))?;
+        Ok(Self {
+            shared,
+            stuck_after,
+        })
     }
 
     /// Hands over the newest books; an older copy still waiting is replaced.
     /// Never waits for the disk. O(1).
     pub fn publish(&self, books: SavedBooks) {
-        self.shared
-            .slot
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .latest = Some(books);
-        self.shared.wake.notify_one();
+        let shared = &*self.shared;
+        let now = shared.now_ms();
+        let mut slot = shared.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        let since = slot.latest.take().map_or(now, |(_, since)| since);
+        slot.latest = Some((books, since));
+        if shared.unsaved_since.load(Ordering::Acquire) == 0 {
+            shared.unsaved_since.store(since, Ordering::Release);
+        }
+        drop(slot);
+        shared.wake.notify_one();
     }
 
-    /// Whether the last write failed and none has landed since. One load.
+    /// Whether the last write failed and none has landed since, or a change
+    /// has been waiting for the disk longer than [`SAVE_STUCK_AFTER_SECS`]. Two
+    /// loads, and a clock read while a save is under way. O(1).
     #[must_use]
     pub fn failing(&self) -> bool {
-        self.shared.failing.load(Ordering::Acquire)
+        let shared = &*self.shared;
+        if shared.failing.load(Ordering::Acquire) {
+            return true;
+        }
+        let since = shared.unsaved_since.load(Ordering::Acquire);
+        if since == 0 {
+            return false;
+        }
+        let waited = Duration::from_millis(shared.now_ms().saturating_sub(since));
+        if waited < self.stuck_after {
+            return false;
+        }
+        // One line per episode.
+        if !shared.stuck_logged.swap(true, Ordering::AcqRel) {
+            error!(
+                code = ErrorCode::OrderReady01GateRefused.code_str(),
+                source = "strategy_books_not_saved",
+                waited_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+                "strategy books: a save of the day's positions and scores has not returned \
+                 (the disk hangs); no strategy opens a new paper trade until it lands \
+                 (closing still works)"
+            );
+        }
+        true
     }
 }
 
@@ -217,7 +288,7 @@ impl Drop for BooksWriter {
     }
 }
 
-fn write_loop(path: &Path, shared: &Shared) {
+fn write_loop(store: &impl Fn(&SavedBooks) -> std::io::Result<()>, shared: &Shared) {
     loop {
         let mut slot = shared.slot.lock().unwrap_or_else(PoisonError::into_inner);
         while slot.latest.is_none() && !slot.closed {
@@ -227,13 +298,18 @@ fn write_loop(path: &Path, shared: &Shared) {
                 .unwrap_or_else(PoisonError::into_inner);
         }
         let closed = slot.closed;
-        let Some(books) = slot.latest.take() else {
+        let Some((books, since)) = slot.latest.take() else {
             return;
         };
         drop(slot);
-        match store_books(path, &books) {
+        match store(&books) {
             Ok(()) => {
-                if shared.failing.swap(false, Ordering::AcqRel) {
+                let slot = shared.slot.lock().unwrap_or_else(PoisonError::into_inner);
+                let next = slot.latest.as_ref().map_or(0, |(_, since)| *since);
+                shared.unsaved_since.store(next, Ordering::Release);
+                drop(slot);
+                let failed = shared.failing.swap(false, Ordering::AcqRel);
+                if shared.stuck_logged.swap(false, Ordering::AcqRel) || failed {
                     info!("strategy books: saved again; new paper entries may resume");
                 }
             }
@@ -254,7 +330,7 @@ fn write_loop(path: &Path, shared: &Shared) {
                     return;
                 }
                 if slot.latest.is_none() {
-                    slot.latest = Some(books);
+                    slot.latest = Some((books, since));
                 }
                 drop(slot);
                 std::thread::sleep(Duration::from_secs(WRITE_RETRY_SECS));
@@ -266,7 +342,6 @@ fn write_loop(path: &Path, shared: &Shared) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     fn books(day: i64) -> SavedBooks {
         SavedBooks {
@@ -339,6 +414,38 @@ mod tests {
             "a folder in its place is not an empty book"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: a write that never returned gave no error, so it was not a
+    /// failed save and strategies went on opening trades that were not saved.
+    #[test]
+    fn test_regression_failing_when_a_save_hangs_and_clears_when_it_lands() {
+        let (go, gate) = std::sync::mpsc::channel::<()>();
+        let (begun, saw) = std::sync::mpsc::channel::<i64>();
+        let w = BooksWriter::start_with(Duration::from_millis(50), move |b| {
+            let _heard = begun.send(b.day);
+            let _released = gate.recv();
+            Ok(())
+        })
+        .expect("start");
+        assert!(!w.failing(), "nothing to save");
+        w.publish(books(1));
+        assert_eq!(saw.recv(), Ok(1), "the save is under way");
+        wait("the hang shows", || w.failing());
+        // A newer copy does not make the old one saved.
+        w.publish(books(2));
+        assert!(w.failing());
+        go.send(()).expect("first save");
+        assert_eq!(saw.recv(), Ok(2));
+        wait("the second hang shows", || w.failing());
+        go.send(()).expect("second save");
+        wait("all saved", || !w.failing());
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            !w.failing(),
+            "nothing waits, however long ago the last save"
+        );
+        drop(go);
     }
 
     #[test]

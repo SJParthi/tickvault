@@ -25,6 +25,11 @@
 //! 3. (2026-11-07) A QuestDB that is UP but refuses every batch (HTTP 400)
 //!    takes the same rescue: each row is sent once, never retried, and every
 //!    refused row reaches the spill exactly once.
+//! 4. (2026-12-24) A QuestDB that breaks IN THE MIDDLE of a write takes the
+//!    same rescue: one that froze after reading the rows, one that froze with
+//!    half of them read, and a connection cut halfway. The rows a frozen
+//!    QuestDB may already hold are replayed byte for byte the same, so they
+//!    fall on their own DEDUP keys and land once.
 //!
 //! A child of `tick_persistence`, so it can assert the sink really holds a
 //! network sender (the rescue is caused by the network, not by the test
@@ -32,6 +37,7 @@
 //! scratch directory.
 
 use super::*;
+use crate::faulty_questdb::{Fault, FaultyQuestDb};
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::sync::{Arc, Mutex};
 
@@ -440,5 +446,55 @@ fn chaos_cascade_01_refused_offloaded_tick_batches_are_spilled_not_lost() {
             "{encoder:?}: the rescue was caused by the server's refusal of these rows"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The live offloaded writer against a QuestDB that breaks every write by
+/// `fault`: nothing is reported landed, every row is spilled once, and the
+/// replay lands each once when QuestDB is back. Each frozen write costs the
+/// writer's own timeout (about 5 s), hence one encoder per frozen test.
+fn assert_a_write_broken_halfway_loses_nothing(encoder: TickIlpEncoder, fault: Fault) {
+    let broken = FaultyQuestDb::start(fault);
+    let dir = assert_offloaded_rows_spill(encoder, broken.port(), &format!("{fault:?}"));
+    assert!(
+        broken.faults_met() >= usize::try_from(BATCHES).expect("small"),
+        "{encoder:?} {fault:?}: every batch must have met the fault, or this proves nothing"
+    );
+    assert!(broken.acked().is_empty(), "{encoder:?} {fault:?}");
+    if fault == Fault::FreezeAfterBody {
+        let spilled: Vec<u8> = crate::tick_spill_replay::list_spill_files(&dir)
+            .iter()
+            .flat_map(|path| std::fs::read(path).expect("read spill"))
+            .collect();
+        assert_eq!(
+            broken.unanswered().concat(),
+            spilled,
+            "{encoder:?}: the replay sends exactly the rows the frozen QuestDB may already \
+             have kept, so each falls on its own DEDUP key"
+        );
+    }
+    assert_spilled_rows_land_once_questdb_is_back(encoder, &dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn chaos_questdb_frozen_after_reading_the_rows_loses_no_tick_own_encoder() {
+    assert_a_write_broken_halfway_loses_nothing(TickIlpEncoder::Own, Fault::FreezeAfterBody);
+}
+
+#[test]
+fn chaos_questdb_frozen_after_reading_the_rows_loses_no_tick_library_encoder() {
+    assert_a_write_broken_halfway_loses_nothing(TickIlpEncoder::Library, Fault::FreezeAfterBody);
+}
+
+#[test]
+fn chaos_questdb_frozen_halfway_through_the_rows_loses_no_tick() {
+    assert_a_write_broken_halfway_loses_nothing(TickIlpEncoder::Own, Fault::FreezeMidBody);
+}
+
+#[test]
+fn chaos_a_connection_cut_halfway_through_the_rows_loses_no_tick() {
+    for encoder in [TickIlpEncoder::Library, TickIlpEncoder::Own] {
+        assert_a_write_broken_halfway_loses_nothing(encoder, Fault::CutMidBody);
     }
 }

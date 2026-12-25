@@ -201,13 +201,17 @@ const BOARD_HTML: &str = r##"<!DOCTYPE html>
   tokenEl.value = sessionStorage.getItem("tv_api_token") || "";
   document.getElementById("saveToken").addEventListener("click", function () {
     sessionStorage.setItem("tv_api_token", tokenEl.value.trim());
-    probDenied = false;
+    probDenied = false; polls = 0;
     refresh();
   });
   function authHeaders() {
     var h = {}, t = tokenEl.value.trim();
     if (t) { h["Authorization"] = "Bearer " + t; }
     return h;
+  }
+  // A dead line must not hold the page: every read ends after 10 s.
+  function read(url, headers) {
+    return fetch(url, { headers: headers, signal: AbortSignal.timeout(10000) });
   }
   function el(tag, cls, text) {
     var n = document.createElement(tag);
@@ -307,9 +311,8 @@ const BOARD_HTML: &str = r##"<!DOCTYPE html>
       span.appendChild(b);
       meta.appendChild(span);
     }
-    kv("Instruments watched", fmtInt(row.subscribed_total));
+    kv("Instruments watched", row.subscribed_total ? fmtInt(row.subscribed_total) : "not reported");
     kv("Last update", fmtAge(row.last_tick_age_secs), true);
-    kv("Candles sealed", fmtInt(row.candles_total));
     if (row.reason) { meta.appendChild(el("span", null, row.reason)); }
     card.appendChild(meta);
     return card;
@@ -338,10 +341,6 @@ const BOARD_HTML: &str = r##"<!DOCTYPE html>
     var strip = document.getElementById("dbStrip");
     strip.replaceChildren();
     var db = d.db || {};
-    // "Price updates saved today" tile RETIRED 2026-07-19 (BATCH-5): the `ticks`
-    // writer was deleted 2026-07-17, so `db.ticks_today` no longer exists in the
-    // BoardDb payload and the tile rendered a permanent "—". Removed, not
-    // repointed — the "ticks captured" concept is dead in the REST-era runtime.
     var c = el("span"); c.id = "dbCandles";
     if (typeof db.candles_1m_today === "number") countUp(c, db.candles_1m_today); else c.textContent = "—";
     strip.appendChild(dbCell("Minute summaries (candles) sealed today", c));
@@ -364,8 +363,8 @@ const BOARD_HTML: &str = r##"<!DOCTYPE html>
     strip.appendChild(xfCell);
   }
 
-  // 6. problems (bearer-gated error log)
-  var probDenied = false;
+  // 6. problems (bearer-gated error log), every 10th refresh
+  var probDenied = false; var polls = 0;
   function probRow(sevCls, timeText, mainText, subText) {
     var p = el("div", "prob");
     p.appendChild(el("span", "sev " + sevCls));
@@ -384,7 +383,7 @@ const BOARD_HTML: &str = r##"<!DOCTYPE html>
     if (probDenied) return;
     var box = document.getElementById("probList");
     try {
-      var res = await fetch("/api/debug/logs/jsonl/latest", { headers: authHeaders() });
+      var res = await read("/api/debug/logs/jsonl/latest?tail_bytes=65536", authHeaders());
       if (res.status === 401) {
         probDenied = true;
         renderProblemsMessage("a", "This panel needs the operator token.",
@@ -434,7 +433,7 @@ const BOARD_HTML: &str = r##"<!DOCTYPE html>
     if (refreshing) return;
     refreshing = true;
     try {
-      var res = await fetch("/api/board/data");
+      var res = await read("/api/board/data");
       if (!res.ok) throw new Error("bad status");
       var d = await res.json();
       renderStatus(d);
@@ -442,8 +441,9 @@ const BOARD_HTML: &str = r##"<!DOCTYPE html>
       renderDb(d);
       updatedBox.className = "updated";
       updatedText.textContent = "Updated " + new Date().toLocaleTimeString();
-      await refreshProblems();
+      if (polls++ % 10 === 0) await refreshProblems();
     } catch (e) {
+      ["statusPills", "feedCards", "dbStrip"].forEach(function (id) { document.getElementById(id).replaceChildren(); });
       updatedBox.className = "updated err";
       updatedText.textContent = "reconnecting…";
     } finally {
@@ -524,6 +524,41 @@ mod tests {
         assert!(
             BOARD_HTML.contains("Authorization"),
             "sends the bearer token for the gated fetch"
+        );
+    }
+
+    /// Regression (2026-12-24): a read on a dead line never ended, so the
+    /// refresh flag stayed set and the green LIVE card stayed on screen.
+    #[test]
+    fn test_regression_board_page_bounds_every_read_and_drops_old_cards() {
+        assert_eq!(
+            BOARD_HTML.matches("fetch(").count(),
+            1,
+            "one bounded helper"
+        );
+        assert!(BOARD_HTML.contains("signal: AbortSignal.timeout(10000)"));
+        let failed = BOARD_HTML
+            .split("await read(\"/api/board/data\")")
+            .nth(1)
+            .and_then(|rest| rest.split("} catch (e) {").nth(1))
+            .expect("the refresh's failure branch");
+        // The feed cards, and the green RUNNING and database lights with them.
+        assert!(failed.trim_start().starts_with(
+            "[\"statusPills\", \"feedCards\", \"dbStrip\"].forEach(function (id) { \
+             document.getElementById(id).replaceChildren(); });"
+        ));
+    }
+
+    /// Regression (2026-12-24): the last ten problems cost up to 10 MiB every
+    /// 3 s, and two figures nothing reported were printed as 0.
+    #[test]
+    fn test_regression_board_page_asks_for_a_small_log_tail_and_shows_no_unreported_zero() {
+        assert!(BOARD_HTML.contains("/api/debug/logs/jsonl/latest?tail_bytes=65536"));
+        assert!(BOARD_HTML.contains("if (polls++ % 10 === 0) await refreshProblems();"));
+        assert!(!BOARD_HTML.contains("candles_total"));
+        assert!(
+            BOARD_HTML
+                .contains("row.subscribed_total ? fmtInt(row.subscribed_total) : \"not reported\"")
         );
     }
 

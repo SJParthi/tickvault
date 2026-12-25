@@ -88,6 +88,16 @@ fn read_hour(path: &Path) -> Option<Hour> {
 /// The build of the process that ran through the newest session, and when it
 /// started (Unix seconds).
 pub(super) fn newest_full_session(root: &Path) -> Option<(String, i64)> {
+    full_session(root, false)
+}
+
+/// The same for the session day before the newest one: a session that is
+/// crashing now must not hide the whole one the build ran the day before.
+pub(super) fn full_session_before_newest(root: &Path) -> Option<(String, i64)> {
+    full_session(root, true)
+}
+
+fn full_session(root: &Path, skip_newest: bool) -> Option<(String, i64)> {
     let logs = root.join(LOGS);
     // The names carry the hour, so the reverse order is newest first.
     let mut names: Vec<String> = fs::read_dir(&logs)
@@ -99,6 +109,7 @@ pub(super) fn newest_full_session(root: &Path) -> Option<(String, i64)> {
     let began = Instant::now();
     let mut starts: Vec<(NaiveDateTime, String)> = Vec::new();
     let (mut day, mut after_close) = (None, None);
+    let mut skipped: Option<NaiveDate> = None;
     for name in names.iter().take(MAX_FILES) {
         if began.elapsed() >= BUDGET {
             return None;
@@ -106,7 +117,10 @@ pub(super) fn newest_full_session(root: &Path) -> Option<(String, i64)> {
         let hour = read_hour(&logs.join(name))?;
         starts.extend(hour.starts);
         if day.is_none() {
-            day = hour.session;
+            if skip_newest && skipped.is_none() {
+                skipped = hour.session;
+            }
+            day = hour.session.filter(|at| skipped != Some(*at));
             after_close = hour.after_close.or(after_close);
         }
         let Some(day) = day else {
@@ -184,13 +198,21 @@ pub(super) mod tests {
     }
 
     fn session(lines: &[(&str, &str)]) -> Option<(String, i64)> {
+        both_sessions(lines).0
+    }
+
+    /// What the newest session day proves, and what the one before it does.
+    fn both_sessions(lines: &[(&str, &str)]) -> (Option<(String, i64)>, Option<(String, i64)>) {
         let root = std::env::temp_dir().join(format!(
             "tickvault-session-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         write_log(&root, lines);
-        let found = newest_full_session(&root);
+        let found = (
+            newest_full_session(&root),
+            full_session_before_newest(&root),
+        );
         fs::remove_dir_all(root).unwrap();
         found
     }
@@ -263,6 +285,23 @@ pub(super) mod tests {
         ] {
             assert_eq!(session(&lines), None, "{why}");
         }
+    }
+
+    /// A Tuesday that crashes must not hide the whole Monday before it, on
+    /// that Tuesday or on the morning after it.
+    #[test]
+    fn test_full_session_before_newest_finds_the_whole_day_behind_a_broken_one() {
+        let monday = [START, OPEN, LATE, AFTER];
+        let ran = Some((A.to_string(), 1_798_426_920));
+        assert_eq!(both_sessions(&monday), (ran.clone(), None));
+        let mut lines = monday.to_vec();
+        lines.extend([("2026-12-29T08:31:00", A), ("2026-12-29T10:00:00", "")]);
+        assert_eq!(both_sessions(&lines), (None, ran.clone()));
+        lines.extend([("2026-12-29T18:00:00", A), ("2026-12-30T08:31:00", A)]);
+        assert_eq!(both_sessions(&lines), (None, ran));
+        // Two broken days: nothing is proven any more.
+        lines.push(("2026-12-30T10:00:00", ""));
+        assert_eq!(both_sessions(&lines), (None, None));
     }
 
     #[test]

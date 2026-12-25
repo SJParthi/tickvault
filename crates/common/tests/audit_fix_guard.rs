@@ -204,6 +204,45 @@ fn ratchet_guards_are_wired_into_ci() {
     }
 }
 
+/// 2026-12-24: runs the real script on a two-file tree. A comment or a string
+/// naming the attribute is not a test, a dropped count fails, and so does a
+/// floor more than 100 tests behind.
+#[test]
+fn test_count_guard_counts_attributes_only_and_refuses_a_stale_floor() {
+    let root = std::env::temp_dir().join(format!("tv_test_count_guard_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("crates/x/src")).expect("temp tree");
+    let script = root.join("test-count-guard.sh");
+    std::fs::write(&script, read(".claude/hooks/test-count-guard.sh")).expect("script copied");
+    let run = |tests: usize, floor: usize| {
+        let source = format!(
+            "// a #[test] in a comment\nconst S: &str = \"#[tokio::test]\";\n{}",
+            "    #[test]\n    fn a() {}\n#[tokio::test(flavor = \"multi_thread\")]\nasync fn b() {}\n"
+                .repeat(tests / 2)
+        );
+        std::fs::write(root.join("crates/x/src/lib.rs"), source).expect("source written");
+        std::fs::write(root.join(".test-count-baseline"), floor.to_string()).expect("floor");
+        let out = std::process::Command::new("bash")
+            .arg(&script)
+            .arg(&root)
+            .output()
+            .expect("bash runs the guard");
+        let text = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code(), text)
+    };
+    for (tests, floor, code) in [
+        (102, 102, 0),
+        (102, 2, 0),
+        (102, 1, 2),
+        // One below the floor. The comment and the string would hide it.
+        (102, 103, 2),
+    ] {
+        let (got, text) = run(tests, floor);
+        assert_eq!(got, Some(code), "{tests} tests, floor {floor}: {text}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn bench_gate_selftest_exists_and_covers_both_directions() {
     let body = read("scripts/bench-gate.selftest.sh");

@@ -145,7 +145,12 @@ async fn logs_jsonl_latest_in_404_then_serves_lexically_newest_file() {
     let dir = unique_temp_dir("logs");
 
     // Empty dir → 404 with the documented JSON error body.
-    let (status, body) = body_string(logs_jsonl_latest_in(dir.clone()).await.into_response()).await;
+    let (status, body) = body_string(
+        logs_jsonl_latest_in(dir.clone(), None)
+            .await
+            .into_response(),
+    )
+    .await;
     assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
     assert!(
         body.contains("no errors.jsonl file present"),
@@ -155,7 +160,12 @@ async fn logs_jsonl_latest_in_404_then_serves_lexically_newest_file() {
     // Two hourly-rotated files → the LEXICALLY newest (ISO-8601 suffix) wins.
     write_file(&dir, "errors.jsonl.2026-07-01-09", b"{\"old\":true}\n");
     write_file(&dir, "errors.jsonl.2026-07-02-10", b"{\"new\":true}\n");
-    let (status, body) = body_string(logs_jsonl_latest_in(dir.clone()).await.into_response()).await;
+    let (status, body) = body_string(
+        logs_jsonl_latest_in(dir.clone(), None)
+            .await
+            .into_response(),
+    )
+    .await;
     assert_eq!(status, axum::http::StatusCode::OK);
     assert!(
         body.contains("\"new\":true"),

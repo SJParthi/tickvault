@@ -103,7 +103,10 @@ fn test_regression_packets_are_read_from_both_tables_that_hold_them() {
 fn test_the_reads_are_bounded_to_one_day_and_one_feed() {
     let aux = packets_sql(FEED_AUX_PACKETS_TABLE, day());
     let quotes = packets_sql(TICK_QUOTES_TABLE, day());
-    assert!(aux.contains("kind != 'market_status'"), "{aux}");
+    // None of these says that an instrument's prices came.
+    for kind in ["market_status", "disconnect", "prev_close"] {
+        assert!(aux.contains(&format!("kind != '{kind}'")), "{aux}");
+    }
     assert!(
         !quotes.contains("kind"),
         "tick_quotes has no kind: {quotes}"
@@ -163,4 +166,6 @@ fn test_pre_register_coverage_report_metrics_shows_every_verdict_at_zero() {
         let line = format!("{RUNS_COUNTER}{{verdict=\"{verdict}\"}} 0");
         assert!(page.contains(&line), "{line} missing in:\n{page}");
     }
+    let lost = "tv_daily_rows_given_up_total{table=\"instrument_coverage_daily\"} 0";
+    assert!(page.contains(lost), "{lost} missing in:\n{page}");
 }

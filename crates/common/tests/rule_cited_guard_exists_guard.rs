@@ -66,44 +66,9 @@ use std::process::Command;
 /// fails (⚠ CHANGED 2026-11-15: rows were matched on the token alone, which
 /// excused the token in every scanned file). Sorted. SHRINK ONLY.
 ///
-/// Why each is dead: the cadence guards went with the cadence module
-/// (2026-09-16), the Grafana guard with Grafana (2026-05-19), the Groww
-/// mint guard with the Groww feed (2026-08-21); the other two were never
-/// built.
-const KNOWN_MISSING: &[(&str, &str)] = &[
-    (
-        "cadence_composition_contract_guard.rs",
-        ".claude/rules/project/cadence-error-codes.md",
-    ),
-    (
-        "cadence_executor_purity_guard.rs",
-        ".claude/rules/project/cadence-error-codes.md",
-    ),
-    (
-        "grafana_dashboard_snapshot_filter_guard.rs",
-        ".claude/rules/project/audit-findings-2026-04-17.md",
-    ),
-    (
-        "grafana_dashboard_snapshot_filter_guard.rs",
-        ".claude/rules/project/gap-enforcement.md",
-    ),
-    (
-        "grafana_dashboard_snapshot_filter_guard.rs",
-        ".claude/rules/project/security-id-uniqueness.md",
-    ),
-    (
-        "groww_no_mint_guard.rs",
-        ".claude/rules/project/groww-shared-token-minter-2026-07-02.md",
-    ),
-    (
-        "instrument_uniqueness_guard.rs",
-        ".claude/rules/project/gap-enforcement.md",
-    ),
-    (
-        "make plan-research",
-        ".claude/rules/project/stream-resilience.md",
-    ),
-];
+/// Empty since 2026-12-24: the last eight rows' citations are marked DELETED or
+/// NOT BUILT where they stand.
+const KNOWN_MISSING: &[(&str, &str)] = &[];
 
 /// Folders whose `.md` files are scanned, beside `CLAUDE.md`. Each must hold
 /// at least one `.md` file.

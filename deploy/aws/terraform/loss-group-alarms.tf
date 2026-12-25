@@ -83,6 +83,11 @@ locals {
     "instance-lock-dial-refused" = { group = "subscription_gap", counter = "tv_instance_lock_dial_refused_total", slice = "" }
 
     # ---- 3. audit rows lost (N3: socket-audit write failures) --------------
+    # 2026-12-25 (noise lock section 2.26 row 4): a replay round that could not
+    # finish left the group, because its rows are still on disk, and so did a
+    # socket-audit flush whose rows were saved on disk (the app counts it apart).
+    # A backlog older than 30 minutes still pages: here for the tables outside
+    # the order-side chain-loss page, once per backlog.
     "ws-audit-write-errors"       = { group = "audit_rows", counter = "tv_ws_event_audit_write_errors_total", slice = "" }
     "feed-gap-audit-write-errors" = { group = "audit_rows", counter = "tv_feed_gap_audit_write_errors_total", slice = "" }
     # live_feed_forward already pages through HOT-PATH-02.
@@ -93,7 +98,7 @@ locals {
     "tf-verify-audit-rows-discarded" = { group = "audit_rows", counter = "tv_tf_verify_audit_rows_discarded_total", slice = "" }
     "audit-spill-refused"            = { group = "audit_rows", counter = "tv_audit_spill_refused_rows_total", slice = "" }
     "audit-spill-quarantined"        = { group = "audit_rows", counter = "tv_audit_spill_quarantined_rows_total", slice = "" }
-    "audit-spill-replay-failed"      = { group = "audit_rows", counter = "tv_audit_spill_replay_failed_total", slice = "" }
+    "audit-spill-backlog-stuck"      = { group = "audit_rows", counter = "tv_audit_spill_backlog_stuck_total", slice = "" }
     "pnl-audit-persist-errors"       = { group = "audit_rows", counter = "tv_pnl_audit_persist_errors_total", slice = "" }
     "order-leg-pnl-persist-errors"   = { group = "audit_rows", counter = "tv_order_leg_pnl_persist_errors_total", slice = "" }
     "order-leg-pnl-dropped"          = { group = "audit_rows", counter = "tv_order_leg_pnl_dropped_total", slice = "" }
@@ -226,7 +231,7 @@ locals {
     # ---- 3. audit_rows (13 unsliced packed into 1 + 1 sliced) --------------
     "audit-rows-pack-1" = {
       group   = "audit_rows"
-      pattern = "{ $.tv_ws_event_audit_write_errors_total > 0 || $.tv_feed_gap_audit_write_errors_total > 0 || $.tv_order_update_ws_audit_dropped_total > 0 || $.tv_dhan_feed_xverify_persist_errors_total > 0 || $.tv_dhan_live_xverify_audit_rows_discarded_total > 0 || $.tv_tf_verify_audit_rows_discarded_total > 0 || $.tv_audit_spill_refused_rows_total > 0 || $.tv_audit_spill_quarantined_rows_total > 0 || $.tv_audit_spill_replay_failed_total > 0 || $.tv_pnl_audit_persist_errors_total > 0 || $.tv_order_leg_pnl_persist_errors_total > 0 || $.tv_order_leg_pnl_dropped_total > 0 || $.tv_order_alert_dropped_total > 0 }"
+      pattern = "{ $.tv_ws_event_audit_write_errors_total > 0 || $.tv_feed_gap_audit_write_errors_total > 0 || $.tv_order_update_ws_audit_dropped_total > 0 || $.tv_dhan_feed_xverify_persist_errors_total > 0 || $.tv_dhan_live_xverify_audit_rows_discarded_total > 0 || $.tv_tf_verify_audit_rows_discarded_total > 0 || $.tv_audit_spill_refused_rows_total > 0 || $.tv_audit_spill_quarantined_rows_total > 0 || $.tv_audit_spill_backlog_stuck_total > 0 || $.tv_pnl_audit_persist_errors_total > 0 || $.tv_order_leg_pnl_persist_errors_total > 0 || $.tv_order_leg_pnl_dropped_total > 0 || $.tv_order_alert_dropped_total > 0 }"
       value   = "1"
     }
     "ws-audit-dropped" = {
@@ -333,7 +338,7 @@ resource "aws_cloudwatch_metric_alarm" "subscription_coverage_lost" {
 # ---------------------------------------------------------------------------
 resource "aws_cloudwatch_metric_alarm" "audit_rows_lost" {
   alarm_name          = "tv-${var.environment}-audit-rows-lost"
-  alarm_description   = "AUDIT HISTORY ROWS WERE LOST. Sums fourteen counters: socket-lifecycle and feed-gap audit rows that failed to write, audit rows dropped at a full channel, cross-verification and timeframe-check audit rows discarded, order and P&L audit rows refused, quarantined or not replayed by the disk spill, P&L and order-leg rows that failed to write or were dropped, and order-side events dropped at a full channel. DO: (1) grep /tickvault/<env>/app for AUDIT-WS-01, AUDIT-06, STORAGE-GAP-03 and ORDER-PNL-01 lines; they name the table. (2) check QuestDB health and ls data/audit-spill/quarantine. (3) record the window as an audit gap. Authority: dhan-rest-only-noise-lock-2026-07-14.md section 2.10."
+  alarm_description   = "AUDIT HISTORY ROWS WERE LOST. Sums fourteen counters: socket-lifecycle and feed-gap audit rows that failed to write, audit rows dropped at a full channel, cross-verification and timeframe-check audit rows discarded, audit rows the disk spill refused or quarantined, audit rows kept on this disk for over 30 minutes because the database does not take them (not lost), P&L and order-leg rows that failed to write or were dropped, and order-side events dropped at a full channel. DO: (1) grep /tickvault/<env>/app for AUDIT-WS-01, AUDIT-06, STORAGE-GAP-03 and ORDER-PNL-01 lines; they name the table. (2) check QuestDB health and ls data/audit-spill/quarantine. (3) record the window as an audit gap. Authority: dhan-rest-only-noise-lock-2026-07-14.md section 2.10."
   comparison_operator = "GreaterThanOrEqualToThreshold"
   threshold           = 1
   evaluation_periods  = 1

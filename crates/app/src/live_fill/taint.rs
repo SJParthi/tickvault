@@ -25,8 +25,8 @@
 //!   the monotonic clock between two passes; candles closed across the step
 //!   were closed at the wrong instant.
 //! * `chain_start`: the chain started after 09:15:00 (a restart): every
-//!   instrument's first bar on every frame holds only the ticks after the
-//!   start, and the volume baseline swallows the first tick's volume.
+//!   candle open at the start holds only the ticks after it, and the volume
+//!   baseline swallows the first tick's volume.
 //!
 //! # Complexity
 //!
@@ -107,6 +107,8 @@ pub struct TaintRanges {
     /// The hull of every range added or extended since the last
     /// [`Self::take_fresh`], with the first reason, for the held orders.
     fresh: Option<(i64, i64, TaintReason)>,
+    /// A range of [`Self::fresh`] has another reason than a lost tick.
+    fresh_beyond_drops: bool,
 }
 
 impl Default for TaintRanges {
@@ -125,6 +127,7 @@ impl TaintRanges {
             floor: None,
             added: [0; TaintReason::COUNT],
             fresh: None,
+            fresh_beyond_drops: false,
         }
     }
 
@@ -140,6 +143,7 @@ impl TaintRanges {
         self.head = 0;
         self.floor = None;
         self.fresh = None;
+        self.fresh_beyond_drops = false;
     }
 
     /// Marks seconds `lo..=hi` (either order) as untrusted and counts one
@@ -158,11 +162,20 @@ impl TaintRanges {
 
     /// The hull of the ranges added since the last call, or `None`. O(1).
     pub fn take_fresh(&mut self) -> Option<(i64, i64, TaintReason)> {
+        self.fresh_beyond_drops = false;
         self.fresh.take()
+    }
+
+    /// Whether every range the next [`Self::take_fresh`] covers is a lost
+    /// tick. O(1).
+    #[must_use]
+    pub fn fresh_only_drops(&self) -> bool {
+        !self.fresh_beyond_drops
     }
 
     fn insert(&mut self, a: i64, b: i64, reason: TaintReason) {
         let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        self.fresh_beyond_drops |= reason != TaintReason::TickDropped;
         self.fresh = Some(match self.fresh {
             Some((flo, fhi, fr)) => (flo.min(lo), fhi.max(hi), fr),
             None => (lo, hi, reason),
@@ -268,18 +281,34 @@ pub fn in_feed_watch_ns(ist_ns: i64) -> bool {
 }
 
 /// The stretch a chain started at `now_ist_ns` cannot trust: from 09:15:00 of
-/// the day to the end of the longest bucket open at the start, when the start
-/// lies inside the session (strictly after 09:15:00); else `None`. O(1).
+/// the day to the last second of any candle open at the start, when the start
+/// lies inside the session (strictly after 09:15:00); else `None`. Candles of
+/// `frames_secs` are cut from `grid_open_sod` (0: midnight; 09:15:00 with
+/// session bells). The next candle of each size is whole, so it is left alone.
+/// O(frames).
 #[must_use]
-pub fn chain_start_taint(now_ist_ns: i64, longest_frame_secs: u32) -> Option<(i64, i64)> {
+pub fn chain_start_taint(
+    now_ist_ns: i64,
+    frames_secs: &[u32],
+    grid_open_sod: i64,
+) -> Option<(i64, i64)> {
     let open_ns = session_open_ns(now_ist_ns);
     if now_ist_ns <= open_ns || !in_session_ns(now_ist_ns) {
         return None;
     }
     let now_secs = now_ist_ns.div_euclid(NANOS_PER_SEC);
+    let on_grid = now_secs
+        .rem_euclid(SECS_PER_DAY)
+        .saturating_sub(grid_open_sod);
+    let left = frames_secs
+        .iter()
+        .map(|&f| i64::from(f.max(1)))
+        .map(|f| f - on_grid.rem_euclid(f))
+        .max()
+        .unwrap_or(1);
     Some((
         open_ns.div_euclid(NANOS_PER_SEC),
-        now_secs.saturating_add(i64::from(longest_frame_secs.max(1))),
+        now_secs.saturating_add(left).saturating_sub(1),
     ))
 }
 
@@ -585,6 +614,23 @@ mod tests {
         assert_eq!(t.take_fresh(), Some((70, 70, TaintReason::ClockStep)));
     }
 
+    /// A hull keeps its first reason, so a clock step merged behind a lost
+    /// tick is told apart here.
+    #[test]
+    fn test_fresh_only_drops_sees_another_reason_merged_behind_a_lost_tick() {
+        let mut t = TaintRanges::new();
+        t.add(10, 20, TaintReason::TickDropped);
+        assert!(t.fresh_only_drops());
+        t.add(15, 16, TaintReason::ClockStep);
+        assert!(!t.fresh_only_drops());
+        assert_eq!(t.take_fresh(), Some((10, 20, TaintReason::TickDropped)));
+        t.extend(30, 40, TaintReason::TickDropped);
+        assert!(t.fresh_only_drops(), "judged per hull");
+        t.add(30, 40, TaintReason::FeedGap);
+        t.clear();
+        assert!(t.fresh_only_drops());
+    }
+
     #[test]
     fn test_taint_ranges_overflow_folds_into_a_floor_that_only_refuses_more() {
         let mut t = TaintRanges::new();
@@ -636,14 +682,32 @@ mod tests {
         assert!(!in_session_ns((DAY + 33_299) * NS));
         assert!(!in_session_ns((DAY + 55_800) * NS));
         // Before or at the open, or after the close: nothing to taint.
-        assert_eq!(chain_start_taint((DAY + 30_000) * NS, 60), None);
-        assert_eq!(chain_start_taint((DAY + 33_300) * NS, 60), None);
-        assert_eq!(chain_start_taint((DAY + 56_000) * NS, 60), None);
-        // A restart at 10:00:00.5: 09:15:00 to the end of the longest bucket.
+        assert_eq!(chain_start_taint((DAY + 30_000) * NS, &[60], 0), None);
+        assert_eq!(chain_start_taint((DAY + 33_300) * NS, &[60], 0), None);
+        assert_eq!(chain_start_taint((DAY + 56_000) * NS, &[60], 0), None);
+        // A restart at 10:00:00.5: 09:15:00 to the last second of the longest
+        // candle open then; the 10:05:00 candle is whole.
         assert_eq!(
-            chain_start_taint(T10 * NS + 500_000_000, 300),
-            Some((DAY + 33_300, T10 + 300))
+            chain_start_taint(T10 * NS + 500_000_000, &[1, 300], 0),
+            Some((DAY + 33_300, T10 + 299))
         );
+    }
+
+    /// Regression: the stretch ran one whole candle past the start, so the
+    /// first candle built only from live ticks was refused too.
+    #[test]
+    fn test_regression_chain_start_taint_ends_with_the_candle_open_at_the_start() {
+        let end = |sod: i64, frames: &[u32], grid: i64| {
+            chain_start_taint((DAY + sod) * NS, frames, grid).map(|(_, hi)| hi - DAY)
+        };
+        // 10:16:00 on 15 minutes: to 10:29:59.
+        assert_eq!(end(36_960, &[1, 60, 900], 0), Some(37_799));
+        // The last second of a candle: that second only.
+        assert_eq!(end(37_799, &[900], 0), Some(37_799));
+        // Hours from midnight (to 10:59:59) and from 09:15:00 (to 11:14:59).
+        assert_eq!(end(36_960, &[3_600], 0), Some(39_599));
+        assert_eq!(end(36_960, &[3_600], SESSION_OPEN_SOD), Some(40_499));
+        assert_eq!(end(36_960, &[], 0), Some(36_960));
     }
 
     /// LF-6b review finding 3: a loss read out of band taints once, from the

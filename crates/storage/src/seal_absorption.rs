@@ -496,6 +496,8 @@ pub struct SealAbsorptionPipeline {
     /// Empty until the first rescue; cleared, never shrunk, after each use,
     /// so they hold at most one chunk ([`RESCUE_BATCH_MAX_SEALS`] seals).
     rescue_scratch: RescueScratch,
+    /// What the live drain did in the current candle-table suspicion episode.
+    pub(crate) candle_episode: crate::candle_sink_view::CandleEpisodeNotes,
 }
 
 impl SealAbsorptionPipeline {
@@ -512,6 +514,7 @@ impl SealAbsorptionPipeline {
             spill_failure: FailureEpisode::default(),
             dlq_failure: FailureEpisode::default(),
             rescue_scratch: RescueScratch::default(),
+            candle_episode: crate::candle_sink_view::CandleEpisodeNotes::default(),
         };
         pipeline.prefault_ring();
         // Plan item US1-C: map the spill ledger table now, so the first rescue
@@ -534,6 +537,7 @@ impl SealAbsorptionPipeline {
             spill_failure: FailureEpisode::default(),
             dlq_failure: FailureEpisode::default(),
             rescue_scratch: RescueScratch::default(),
+            candle_episode: crate::candle_sink_view::CandleEpisodeNotes::default(),
         }
     }
 
@@ -555,6 +559,7 @@ impl SealAbsorptionPipeline {
             spill_failure: FailureEpisode::default(),
             dlq_failure: FailureEpisode::default(),
             rescue_scratch: RescueScratch::default(),
+            candle_episode: crate::candle_sink_view::CandleEpisodeNotes::default(),
         }
     }
 
@@ -846,7 +851,7 @@ impl SealAbsorptionPipeline {
     }
 
     /// [`SealDiskFloor::has_room`] for this pipeline. O(1).
-    fn has_room_to_escalate(&self, payload_len: u64, now_unix_secs: i64) -> bool {
+    pub(crate) fn has_room_to_escalate(&self, payload_len: u64, now_unix_secs: i64) -> bool {
         self.floor.has_room(payload_len, now_unix_secs)
     }
 

@@ -15,6 +15,8 @@ use chrono::NaiveDate;
 use tickvault_common::constants::EXCHANGE_SEGMENT_IDX_I;
 use tickvault_common::contract_quality_config::ContractQualityConfig;
 use tickvault_common::error_code::ErrorCode;
+use tickvault_common::feed::Feed;
+use tickvault_common::feed_health::FeedHealthRegistry;
 use tickvault_storage::off_worker::off_worker;
 use tracing::{info, warn};
 
@@ -86,6 +88,20 @@ struct PollInputs {
     book: Option<Arc<SubscribeReconcile>>,
     backup: Vec<ContractKey>,
     connected: SocketsNow,
+    /// Where the feeds screens read how many instruments are listened to.
+    feed_health: Option<Arc<FeedHealthRegistry>>,
+}
+
+/// Tells the feeds screens how many instruments the live connections were asked
+/// for: everything but the indices, then the indices. Until 2026-12-24 nothing
+/// did, and they showed 0 all day. O(instruments), only when the set moved.
+fn publish_subscribed(contracts: &[Assignment], feed_health: &FeedHealthRegistry) {
+    let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    let indices = contracts
+        .iter()
+        .filter(|a| a.key.1 == EXCHANGE_SEGMENT_IDX_I)
+        .count();
+    feed_health.set_subscribed(Feed::Dhan, count(contracts.len() - indices), count(indices));
 }
 
 /// The poll's memory.
@@ -189,6 +205,9 @@ impl Poller {
     fn poll(&mut self, inputs: &PollInputs) {
         let secs = super::secs_of_day(inputs.now_ist_ns);
         if self.refresh(inputs, secs) {
+            if let Some(feed_health) = &inputs.feed_health {
+                publish_subscribed(&self.contracts, feed_health);
+            }
             let live: LiveMap = self
                 .contracts
                 .iter()
@@ -409,6 +428,7 @@ pub(super) async fn run_live_poll(config: ContractQualityConfig, gate: &'static 
             book: watched_book(),
             backup: crate::main_feed_backup::published_keys(),
             connected: SocketsNow::read_connected(),
+            feed_health: crate::dhan_feed_stack::FEED_HEALTH.get().map(Arc::clone),
         });
         needs.run(now_ist_ns, &poller, delivering);
         tokio::time::sleep(Duration::from_secs(POLL_SECS)).await;

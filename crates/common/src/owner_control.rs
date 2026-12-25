@@ -175,6 +175,12 @@ pub struct StopRecord {
     pub since_ist_ns: i64,
     /// `owner`, or `state_file_unreadable`.
     pub cause: String,
+    /// The press whose halt message has not gone out yet; `None` once it has,
+    /// so a stop kept overnight is applied again without a message. In the
+    /// file only until then: a file without it reads as already told, and an
+    /// older program can read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untold_seq: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,6 +307,8 @@ pub struct OwnerControl {
     /// The instant of an unfinished close-everything, `0` for none.
     close_from: AtomicI64,
     seq: AtomicU64,
+    /// A stop is in force and its halt message has gone out.
+    stop_told: AtomicBool,
     unsaved: AtomicBool,
     rt_at: AtomicI64,
     rt_seq: AtomicU64,
@@ -332,6 +340,7 @@ impl OwnerControl {
             slot_running: [const { AtomicBool::new(false) }; MAX_STRATEGY_SLOTS],
             close_from: AtomicI64::new(0),
             seq: AtomicU64::new(0),
+            stop_told: AtomicBool::new(false),
             unsaved: AtomicBool::new(false),
             rt_at: AtomicI64::new(0),
             rt_seq: AtomicU64::new(0),
@@ -370,13 +379,15 @@ impl OwnerControl {
             LoadedDoc::Absent => {}
             LoadedDoc::Doc(doc) => inner.doc = (**doc).clone(),
             LoadedDoc::Unreadable(_) => {
+                // Above any sequence an open page can be holding.
+                let seq = u64::try_from(now_ist_ns.div_euclid(NANOS_PER_SEC)).unwrap_or(1);
                 inner.doc = ControlDoc {
                     version: DOC_VERSION,
-                    // Above any sequence an open page can be holding.
-                    seq: u64::try_from(now_ist_ns.div_euclid(NANOS_PER_SEC)).unwrap_or(1),
+                    seq,
                     stop: Some(StopRecord {
                         since_ist_ns: now_ist_ns,
                         cause: "state_file_unreadable".to_owned(),
+                        untold_seq: Some(seq),
                     }),
                     ..ControlDoc::default()
                 };
@@ -388,6 +399,7 @@ impl OwnerControl {
             inner.doc.stop = Some(StopRecord {
                 since_ist_ns: now_ist_ns,
                 cause: "too_many_paused_strategies".to_owned(),
+                untold_seq: Some(inner.doc.seq),
             });
         }
         self.publish(&inner);
@@ -462,6 +474,37 @@ impl OwnerControl {
     #[must_use]
     pub fn seq(&self) -> u64 {
         self.seq.load(Ordering::Acquire)
+    }
+
+    /// Whether the halt message of the stop in force has already gone out.
+    /// `false` while a press is still being recorded. One load. Read it AFTER
+    /// [`Self::seq`]: a new press is then never taken for an old one.
+    #[must_use]
+    pub fn stop_told(&self) -> bool {
+        self.stop_told.load(Ordering::Acquire)
+    }
+
+    /// The runtime's word that the halt message went out for the stop as of
+    /// press `seq`. Saved by the next [`Self::retry_save`]. `false` when it
+    /// could not be noted now; ask again next second. Never waits, like
+    /// [`Self::finish_close`]. A press newer than `seq` stays untold.
+    pub fn note_stop_told(&self, seq: u64) -> bool {
+        let mut inner = match self.inner.try_lock() {
+            Ok(inner) => inner,
+            Err(TryLockError::Poisoned(held)) => held.into_inner(),
+            Err(TryLockError::WouldBlock) => return false,
+        };
+        // A state no press ever wrote stands for a file that could not be
+        // read: that file is left as it is, not written over by a note.
+        let pressed = !inner.doc.recent.is_empty();
+        if let Some(stop) = inner.doc.stop.as_mut()
+            && stop.untold_seq.is_some_and(|untold| untold <= seq)
+        {
+            stop.untold_seq = None;
+            inner.unsaved |= pressed;
+            self.publish(&inner);
+        }
+        true
     }
 
     /// When an unfinished close-everything was pressed. One load.
@@ -603,10 +646,14 @@ impl OwnerControl {
         next.recent.push(request_id.to_owned());
         match action {
             Action::Stop | Action::CloseAll => {
-                next.stop.get_or_insert_with(|| StopRecord {
-                    since_ist_ns: now_ist_ns,
-                    cause: "owner".to_owned(),
-                });
+                let seq = next.seq;
+                next.stop
+                    .get_or_insert_with(|| StopRecord {
+                        since_ist_ns: now_ist_ns,
+                        cause: "owner".to_owned(),
+                        untold_seq: None,
+                    })
+                    .untold_seq = Some(seq);
                 let pending = next.close.as_ref().is_some_and(|c| c.outcome.is_none());
                 if *action == Action::CloseAll && !pending {
                     next.close = Some(CloseRecord {
@@ -755,6 +802,9 @@ impl OwnerControl {
             .map_or(0, |c| c.requested_ist_ns);
         self.close_from.store(close, Ordering::Release);
         self.unsaved.store(inner.unsaved, Ordering::Release);
+        let told = doc.stop.as_ref().is_some_and(|s| s.untold_seq.is_none());
+        // Before the sequence: see `stop_told`.
+        self.stop_told.store(told, Ordering::Release);
         self.seq.store(doc.seq, Ordering::Release);
     }
 }

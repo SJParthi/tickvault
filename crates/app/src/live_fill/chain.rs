@@ -310,6 +310,10 @@ pub struct PositionReport {
     /// Signed shares it held just before it worked on this Execute; `None`
     /// when the sender did not look. Read only by the strategies' books.
     pub runtime_before_shares: Option<i64>,
+    /// The average price it booked this Execute at, paise: not the chain's own
+    /// for an exit sent late. `None` for no Execute or no fill. Read only by
+    /// the strategies' books.
+    pub booked_avg_paise: Option<i64>,
 }
 
 /// Counters the thread publishes.
@@ -510,7 +514,9 @@ pub struct LiveFillChain<E: StrategyEngine> {
     /// was received, `i64::MIN` when that was inside the session's opening
     /// release window (listening from the open), `i64::MAX` before any packet.
     /// A bar opening before it was built from part of its bucket only
-    /// (`first_bar_partial`; LF-6b review round 2, finding 2).
+    /// (`first_bar_partial`; LF-6b review round 2, finding 2). After a
+    /// mid-session start it moves once more, to the second after the trade that
+    /// only set the fold's volume baseline (`on_tap`, 2026-12-25).
     first_seen_secs: Vec<i64>,
     /// Per instrument: the raw cumulative and `drop_seq` of its newest
     /// non-stale tapped tick (LF-9 review), to find the volume of tapped
@@ -530,10 +536,16 @@ pub struct LiveFillChain<E: StrategyEngine> {
     /// instrument's next trade carries it as a restart, so each frame's next
     /// bar adds nothing for its opening tick, as the fold's does.
     restart_pending: Vec<bool>,
-    /// The tap's loss count when the day began: an instrument first tapped
-    /// after a loss of the same day, whose first tapped tick is not credited
-    /// with its whole cumulative, may have lost volume before it (finding 9).
+    /// The tap's loss count at 09:15:00 (or when a later start began): an
+    /// instrument first tapped after a loss of the same session, whose first
+    /// tapped tick is not credited with its whole cumulative, may have lost
+    /// volume before it (finding 9). See [`Self::judge_losses_before_open`].
     day_drop_base: u32,
+    /// The loss count at the end of the last pass before 09:15:00.
+    pre_open_drop_seq: u32,
+    /// A pass of this day ran at or after 09:15:00, or the day began later.
+    /// Never taken back by a clock step.
+    open_reached: bool,
     /// The newest tapped tick's receipt trailed the last pass's wall clock by
     /// more than the wait: the frame drain is behind, so passes run on the
     /// newest receipt, not the wall (round 2, finding 5).
@@ -719,6 +731,8 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             volume_unknown: vec![false; keys],
             restart_pending: vec![false; keys],
             day_drop_base: 0,
+            pre_open_drop_seq: 0,
+            open_reached: now_ist_ns >= session_open_ns(now_ist_ns),
             stream_lagging: false,
             taints: TaintRanges::new(),
             watch: StreamWatch::new(),
@@ -886,8 +900,13 @@ impl<E: StrategyEngine> LiveFillChain<E> {
     /// volume baseline swallows the first tick, so the stretch up to the end
     /// of the longest bucket open now is untrusted (`chain_start`). O(frames).
     fn taint_chain_start(&mut self, now_ist_ns: i64) {
-        let longest = self.frames_secs.iter().copied().max().unwrap_or(1);
-        if let Some((lo, hi)) = chain_start_taint(now_ist_ns, longest) {
+        // The grid `bells::configure_book` cuts the candles on.
+        let grid = if self.bells.is_some() {
+            SESSION_OPEN_SOD
+        } else {
+            0
+        };
+        if let Some((lo, hi)) = chain_start_taint(now_ist_ns, &self.frames_secs, grid) {
             self.taints.add(lo, hi, TaintReason::ChainStart);
         }
     }
@@ -947,6 +966,8 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         self.warm.reset();
         self.watch.reset();
         self.day_drop_base = self.watch.drop_seq();
+        self.pre_open_drop_seq = self.day_drop_base;
+        self.open_reached = now_ist_ns >= session_open_ns(now_ist_ns);
         self.day = day;
         self.price_limits.new_day(day);
         self.special_day = super::special_day_gate::gate_for(day, &self.setup.recipe.name);
@@ -955,6 +976,8 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         }
         let dropped = self.pending.clear();
         self.exits.clear();
+        self.exits
+            .set_times(|c| super::special_day_gate::exit_times_for(c, day));
         self.restart.clear();
         self.taint_chain_start(now_ist_ns);
         Ok(dropped)
@@ -973,7 +996,7 @@ impl<E: StrategyEngine> LiveFillChain<E> {
     /// # Errors
     /// As [`Self::new`].
     pub fn reload_for_day(self, setup: ChainSetup, now_ist_ns: i64) -> Result<Self, ChainError> {
-        let watch = self.exits.config();
+        let watch = self.exits.base();
         let (require_warm, refuse_dirty) = self.warm.switches();
         let contract_clock = self.contract_clock;
         let mut chain = Self::new(self.engine, setup, self.params, now_ist_ns)?
@@ -1023,6 +1046,9 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             let ki = u32::try_from(ki).unwrap_or(u32::MAX);
             if let Some(before) = r.runtime_before_shares {
                 b.on_count(ki, before, self.now_ns);
+            }
+            if let (Some(id), Some(paise)) = (r.signal_id, r.booked_avg_paise) {
+                b.on_booked_price(id, paise);
             }
             if let Some(n) = b.on_report(r.signal_id, ki, r.runtime_net_shares, self.now_ns) {
                 self.engine.on_order_update(&n);
@@ -1134,6 +1160,17 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         let ki = self.key_index(&key);
         if let Some(ki) = ki {
             self.note_first_seen(ki, receipt);
+            // After a mid-session start an instrument's first trade only sets
+            // the volume baseline (delta 0): every candle open at it is short
+            // of that trade, and the fold withholds the same ones. `i64::MIN`:
+            // heard from the open, so nothing is missing.
+            if (t.fold_seed || t.fold_gap_reseed)
+                && t.volume_delta == 0
+                && let Some(first) = self.first_seen_secs.get_mut(ki as usize)
+                && *first != i64::MIN
+            {
+                *first = receipt.div_euclid(NANOS_PER_SEC).saturating_add(1);
+            }
             // Every packet counts, a repeat quote too: before the returns below.
             self.option_updates.note(ki, receipt);
             self.note_cumulative(ki, t);
@@ -1483,16 +1520,45 @@ impl<E: StrategyEngine> LiveFillChain<E> {
     /// O(64).
     #[inline]
     fn apply_fresh_taints(&mut self) {
+        let only_drops = self.taints.fresh_only_drops();
         if let Some((lo, hi, reason)) = self.taints.take_fresh() {
             self.pending.on_taint(lo, hi, reason);
             // A lost stretch of today's session reaches the engine through
             // every candle over it (`warm_gate`).
             let midnight = self.day.saturating_mul(SECS_PER_DAY);
-            if hi >= midnight.saturating_add(SESSION_OPEN_SOD)
-                && lo < midnight.saturating_add(SESSION_CLOSE_SOD)
-            {
+            let open = midnight.saturating_add(SESSION_OPEN_SOD);
+            // A tick lost before the open: only `judge_losses_before_open` may
+            // call the day lost. Its range still reaches past 09:15:00 (the
+            // 60 s margin), so the first candle and a held order stay refused.
+            // A stretch that begins at or after 09:15:00 (a session candle the
+            // release queue lost) is never such a loss.
+            let judged_later = !self.open_reached && only_drops && lo < open;
+            if !judged_later && hi >= open && lo < midnight.saturating_add(SESSION_CLOSE_SOD) {
                 self.warm.mark_all_dirty();
             }
+        }
+    }
+
+    /// Which lost ticks count against the whole day (owner, 2026-12-25,
+    /// Quote 69 row 14): only a loss seen at or after 09:15:00. No candle and
+    /// no tapped trade is older than that, so an earlier loss took nothing
+    /// from the day. The loss count is read just after a pass's clock, so a
+    /// loss is proven early only when the pass BEFORE one that is still before
+    /// 09:15:00 had counted it; anything newer counts as a session loss.
+    /// Once a pass; one test after the open. O(1).
+    #[inline]
+    fn judge_losses_before_open(&mut self, wall_ist_ns: i64) {
+        if self.open_reached {
+            return;
+        }
+        if wall_ist_ns < session_open_ns(wall_ist_ns) {
+            self.day_drop_base = self.pre_open_drop_seq;
+            self.pre_open_drop_seq = self.watch.drop_seq();
+            return;
+        }
+        self.open_reached = true;
+        if self.watch.drop_seq() != self.day_drop_base {
+            self.warm.mark_all_dirty();
         }
     }
 
@@ -1605,6 +1671,7 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         // Before any candle is decided: orders already held learn of this
         // pass's drops, gaps and steps; new decisions read them via `taint_of`.
         self.apply_fresh_taints();
+        self.judge_losses_before_open(wall_ist_ns);
         self.queue.release_due(stream_ns, &mut self.released);
         for i in 0..self.released.len() {
             let bar = self.released[i];
@@ -2213,14 +2280,15 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             self.refuse_unplaced(intent, Some(bar), reason);
             return;
         }
-        // A mid-session start makes CANDLES partial. Two exits pass over that
-        // one reason: one of a trade held across the start, and one that
+        // A mid-session start makes CANDLES partial. Three exits pass over
+        // that one reason: one of a trade held across the start, one that
         // stands on no candle (no ticks in its bar: the clock's, the
         // square-off's, the exit watch's), so a restart just before the
-        // square-off does not hold it. A drop, gap or step over the same
-        // seconds still refuses both.
-        let start_is_no_doubt =
-            closes_restored || (intent.kind == IntentKind::Exit && bar.tick_count == 0);
+        // square-off does not hold it, and the owner's close, priced on 1 s
+        // bars that opened after the start. A drop, gap or step over the same
+        // seconds still refuses all three.
+        let start_is_no_doubt = closes_restored
+            || (intent.kind == IntentKind::Exit && (self.owner_closing || bar.tick_count == 0));
         if let Some(t) = self.taints.taint_of_except(
             bar.bucket_open_secs,
             horizon_end.saturating_add(1),
@@ -2593,6 +2661,7 @@ impl<E: StrategyEngine> LiveFillChain<E> {
                 summary,
                 late_fill_ticks,
                 beyond_limit_qty,
+                ..
             } => {
                 // Gate B (UTC-SAFETY, §28.7): an entry already held when
                 // today's feed-time alarm fired is refused here, before the
@@ -2768,6 +2837,19 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             reject.remainder_qty = i64::try_from(order.qty).ok();
             reject.reason = Some(REASON_PROCESS_SHUTDOWN.to_owned());
             let _queued = self.push_finished(ChainOutput::Event(Box::new(reject)));
+        }
+    }
+
+    /// Whether the strategies' books still miss what the runtime booked for a
+    /// sent order. `false` with the books off. O(open orders), cold.
+    pub(super) fn books_await_reports(&self) -> bool {
+        self.books.as_deref().is_some_and(|b| b.awaits_report())
+    }
+
+    /// Hands changed books to their writer now, not at the next pass.
+    pub(super) fn save_books(&mut self) {
+        if let Some(b) = self.books.as_deref_mut() {
+            b.end_of_pass(self.now_ns);
         }
     }
 

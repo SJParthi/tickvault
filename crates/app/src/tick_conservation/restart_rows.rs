@@ -9,7 +9,8 @@
 //!   live message arrives. Both writes share the start, so the second
 //!   replaces the first.
 //! - [`day_has_no_row`]: whether a day still needs its price-count row, for a
-//!   process that started after the daily check.
+//!   process that started after the daily check. [`day_row_missing`] is the
+//!   same question for any daily receipt table; the closing auction asks it.
 //!
 //! Honest limits: only the session the server died in gets a row, so a later
 //! session that passed entirely while it was off has none. The first message
@@ -85,9 +86,11 @@ pub fn missed_session_gap_row(
     (session_over && long_enough).then(|| process_down_row(start, end))
 }
 
-/// Writes [`missed_session_gap_row`], and for an earlier day with no
-/// price-count row, one marked `partial`. The same day's price-count row is
-/// left to the daily loop. Cold, once per boot.
+/// Writes [`missed_session_gap_row`], and for an earlier session day with no
+/// price-count row, one marked `partial`: also when nothing of the session was
+/// missed, because the server can die after the close and before that day's
+/// check. The same day's price-count row is left to the daily loop. Cold, once
+/// per boot.
 pub(super) async fn write_missed_session(
     questdb: &QuestDbConfig,
     calendar: &TradingCalendar,
@@ -96,21 +99,23 @@ pub(super) async fn write_missed_session(
     now_utc_nanos: &impl Fn() -> i64,
 ) {
     let now = now_utc_nanos();
-    let day = previous_receipt_utc_nanos
-        .and_then(|p| ist_date_of(p.saturating_add(IST_UTC_OFFSET_NANOS)));
+    let previous_ist = previous_receipt_utc_nanos.map(|p| p.saturating_add(IST_UTC_OFFSET_NANOS));
+    let day = previous_ist.and_then(ist_date_of);
     let session = day.and_then(|d| session_window_nanos(calendar, d));
-    let Some(row) = missed_session_gap_row(previous_receipt_utc_nanos, now, session) else {
-        return;
-    };
-    write_down_row(questdb, &row).await;
-    let Some(day) = day else { return };
-    if ist_date_of(now.saturating_add(IST_UTC_OFFSET_NANOS)) != Some(day)
+    if let Some(row) = missed_session_gap_row(previous_receipt_utc_nanos, now, session) {
+        write_down_row(questdb, &row).await;
+    }
+    let today = ist_date_of(now.saturating_add(IST_UTC_OFFSET_NANOS));
+    if let (Some(previous_ist), Some(day)) = (previous_ist, day)
+        && today.is_some_and(|today| day < today)
+        && calendar.is_session_day(day)
         && day_has_no_row(questdb, day).await
     {
+        // An earlier process's day: this one cannot say more than `partial`.
         run_one_check(
             questdb,
             day,
-            row.gap_start_ist_nanos,
+            previous_ist,
             process_start_ist_nanos,
             now_utc_nanos,
         )
@@ -118,7 +123,7 @@ pub(super) async fn write_missed_session(
     }
 }
 
-/// Whether a price-count row of `day` waits in `dir` for the database: it was
+/// Whether a receipt row of `day` waits in `dir` for the database: it was
 /// journalled while the database was down and lands later. Cold: the folder
 /// is empty on a healthy evening.
 fn receipt_waiting(dir: &Path, day: NaiveDate) -> bool {
@@ -137,22 +142,34 @@ fn receipt_waiting(dir: &Path, day: NaiveDate) -> bool {
     })
 }
 
+/// Whether the daily receipt table `table` has no row for `day`. A row that
+/// waits on disk is not missing. `None` when the database did not answer.
+pub(crate) async fn day_row_missing(
+    questdb: &QuestDbConfig,
+    table: AuditSpillTable,
+    day: NaiveDate,
+) -> Option<bool> {
+    let waiting = table.default_dir();
+    if off_worker(|| receipt_waiting(&waiting, day)) {
+        return Some(false);
+    }
+    let sql = format!(
+        "select count() from {} \
+         where trading_date_ist = '{day}T00:00:00.000000Z' and feed = '{}'",
+        table.table_name(),
+        Feed::Dhan.as_str()
+    );
+    read_count(&sql, questdb).await.map(|rows| rows == 0)
+}
+
 /// `true` only when the database answered that `day` has no price-count row
 /// and none waits on disk. An unreadable answer is retried, then read as
 /// "leave it alone".
 pub(super) async fn day_has_no_row(questdb: &QuestDbConfig, day: NaiveDate) -> bool {
-    let waiting = AuditSpillTable::TickConservationAudit.default_dir();
-    if off_worker(|| receipt_waiting(&waiting, day)) {
-        return false;
-    }
-    let sql = format!(
-        "select count() from tick_conservation_audit \
-         where trading_date_ist = '{day}T00:00:00.000000Z' and feed = '{}'",
-        Feed::Dhan.as_str()
-    );
     for attempt in 1..=TICK_CONSERVATION_MAX_READS {
-        if let Some(rows) = read_count(&sql, questdb).await {
-            return rows == 0;
+        let table = AuditSpillTable::TickConservationAudit;
+        if let Some(missing) = day_row_missing(questdb, table, day).await {
+            return missing;
         }
         if attempt < TICK_CONSERVATION_MAX_READS {
             tokio::time::sleep(Duration::from_secs(TICK_CONSERVATION_READ_SPACING_SECS)).await;
@@ -345,6 +362,46 @@ mod tests {
         }
         assert!(!receipt_waiting(&dir.join("absent"), day));
         std::fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    /// Each daily table is asked about its own rows, and no answer is not
+    /// "no row".
+    #[tokio::test]
+    async fn test_day_row_missing_asks_the_named_table_and_keeps_unknown_apart() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let day = NaiveDate::from_ymd_opt(2026, 1, 6).expect("day");
+        let count = |n: u8| format!(r#"{{"dataset":[[{n}]]}}"#);
+        for (status, body, expected) in [
+            ("200 OK", count(0), Some(true)),
+            ("200 OK", count(2), Some(false)),
+            ("400 Bad Request", "{}".to_owned(), None),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let questdb = QuestDbConfig {
+                host: "127.0.0.1".to_owned(),
+                http_port: listener.local_addr().expect("addr").port(),
+                pg_port: 0,
+                ilp_port: 0,
+            };
+            let served = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut asked = vec![0_u8; 4_096];
+                let n = stream.read(&mut asked).await.expect("read");
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.expect("reply");
+                String::from_utf8_lossy(&asked[..n]).into_owned()
+            });
+            let missing = day_row_missing(&questdb, AuditSpillTable::CasSessionAudit, day).await;
+            assert_eq!(missing, expected, "{status}");
+            let asked = served.await.expect("served");
+            assert!(asked.contains("cas_session_audit"), "{asked}");
+            assert!(asked.contains("2026-01-06T00"), "{asked}");
+        }
     }
 
     #[test]

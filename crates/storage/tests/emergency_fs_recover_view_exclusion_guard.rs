@@ -14,6 +14,11 @@
 //! their ABSENCE. Retired console views need no workflow step: the app's boot
 //! sweep (`console_views`, `RETIRED_CONSOLE_VIEWS`) drops them.
 //!
+//! ⚠ CHANGED 2026-12-24: the on-box half is the Rust program
+//! `crates/app/src/host_tuning/fs_recover.rs`, no longer a script in the
+//! workflow, so both files are read, and the program may remove no file at all
+//! (the ballast goes through `disk_ballast::release_disk_ballast`).
+//!
 //! The file keeps its name so its history stays in one place.
 
 use std::path::PathBuf;
@@ -23,16 +28,74 @@ use tickvault_storage::console_views::{RETIRED_CONSOLE_VIEWS, VIEW_NAMES_NOW_TAB
 /// The raw-data folders under `/opt/tickvault/data` the recovery must keep.
 const KEPT_DATA_DIRS: [&str; 4] = ["ws_wal", "spill", "dlq", "spill-hold"];
 
-fn workflow_text() -> String {
+fn repo_text(rel: &str) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.github/workflows/emergency-fs-recover.yml");
+        .join("../..")
+        .join(rel);
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
 }
 
-/// Non-comment lines of `text` (YAML and shell comments start with `#`).
+/// The program the workflow runs on the box, without its tests.
+fn program_text() -> String {
+    let text = repo_text("crates/app/src/host_tuning/fs_recover.rs");
+    let (production, _tests) = text
+        .split_once("\n#[cfg(test)]\nmod tests {")
+        .expect("the program ends in its test module");
+    production.to_string()
+}
+
+/// Everything the recovery runs: the workflow and the program on the box.
+fn workflow_text() -> String {
+    repo_text(".github/workflows/emergency-fs-recover.yml") + "\n" + &program_text()
+}
+
+/// Non-comment lines of `text` (`#` in YAML and shell, `//` in Rust).
 fn code_lines(text: &str) -> Vec<&str> {
     text.lines()
-        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter(|l| !l.trim_start().starts_with('#') && !l.trim_start().starts_with("//"))
+        .collect()
+}
+
+/// Ways a Rust program removes or empties a file itself.
+const RUST_REMOVALS: [&str; 5] = [
+    "remove_file",
+    "remove_dir",
+    "truncate",
+    "set_len",
+    "File::create",
+];
+
+/// The programs the recovery may start. A new one is added here on purpose,
+/// after checking that it cannot delete captured data.
+const PROGRAMS: [&str; 12] = [
+    "df",
+    "dnf",
+    "docker",
+    "du",
+    "findmnt",
+    "growpart",
+    "journalctl",
+    "lsblk",
+    "resize2fs",
+    "sync",
+    "systemctl",
+    "xfs_growfs",
+];
+
+/// Lines of Rust `text` that remove or empty a file, or start a program that
+/// is not on [`PROGRAMS`].
+fn rust_removal_lines(text: &str) -> Vec<String> {
+    code_lines(text)
+        .into_iter()
+        .filter(|l| {
+            let started = l
+                .split("host.run(\"")
+                .nth(1)
+                .and_then(|r| r.split('"').next());
+            RUST_REMOVALS.iter().any(|r| l.contains(r))
+                || started.is_some_and(|p| !PROGRAMS.contains(&p))
+        })
+        .map(str::to_string)
         .collect()
 }
 
@@ -119,8 +182,15 @@ fn test_regression_the_recovery_script_keeps_the_wal_spill_and_dlq() {
         "emergency-fs-recover.yml deletes raw capture, spill or dead-letter data: \
          {hits:#?}"
     );
+    let program = program_text();
+    let removals = rust_removal_lines(&program);
     assert!(
-        code_lines(&text).iter().any(|l| l.contains("growpart")),
+        removals.is_empty(),
+        "the on-box recovery program removes or empties a file, or starts a program that is \
+         not on the list; it may only release the ballast: {removals:#?}"
+    );
+    assert!(
+        program.contains("host.run(\"growpart\""),
         "anti-vacuity: the recovery must still grow the partition"
     );
 }
@@ -145,4 +215,13 @@ fn guard_self_test() {
 "#;
     assert!(raw_data_rm_lines(new).is_empty());
     assert!(drop_lines(new).is_empty());
+
+    let rust = r#"
+    // std::fs::remove_dir_all named in a comment
+    std::fs::remove_file(path)?;
+    host.run("shred", &[path]);
+    host.run("sync", &[]);
+    host.release_ballast();
+"#;
+    assert_eq!(rust_removal_lines(rust).len(), 2);
 }

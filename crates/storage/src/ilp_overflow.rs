@@ -116,6 +116,27 @@ pub fn discard_if_overflowing(
     dropped
 }
 
+/// Rows of a daily table given up on after its last save try. Not
+/// [`PENDING_DISCARDED_COUNTER`]: that one pages as lost ticks or depth, and a
+/// new page needs the owner's dated noise-lock row first. Local `/metrics` only.
+pub const GIVEN_UP_ROWS_COUNTER: &str = "tv_daily_rows_given_up_total";
+
+/// Puts a daily table's series on the wire at zero, from the boot of the task
+/// that writes it. Those tasks build their writer only when the day's rows are
+/// ready, so without this the first loss would be the series' first sample,
+/// which the metrics agent drops.
+pub fn register_given_up_rows(table: &'static str) {
+    metrics::counter!(GIVEN_UP_ROWS_COUNTER, "table" => table).increment(0);
+}
+
+/// Counts rows whose last save try in this process failed (2026-12-24). Only
+/// `contract_quality_daily` may still get them: the next start marks the last
+/// session day again. Until then the only sign was one STORAGE-GAP-03 log line.
+/// Local `/metrics` only; no alarm reads it.
+pub fn count_given_up_rows(table: &'static str, rows: usize) {
+    metrics::counter!(GIVEN_UP_ROWS_COUNTER, "table" => table).increment(rows as u64);
+}
+
 /// The context line for a failed flush, naming whether the bound discarded.
 ///
 /// Extracted from the four writers rather than repeated in each, for two
@@ -171,6 +192,16 @@ mod tests {
             "and it must name the bound that caused it, so the reader can tell \
              a capacity problem from a transient one: {discarded}"
         );
+    }
+
+    /// The counted values are read back in the app's
+    /// `given_up_rows_counted_guard.rs`; here both must be safe to call with
+    /// no recorder installed.
+    #[test]
+    fn test_register_given_up_rows_and_count_given_up_rows_never_panic_without_a_recorder() {
+        register_given_up_rows("instrument_coverage_daily");
+        count_given_up_rows("instrument_coverage_daily", 0);
+        count_given_up_rows("instrument_coverage_daily", usize::MAX);
     }
 
     #[test]

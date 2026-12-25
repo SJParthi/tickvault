@@ -1545,6 +1545,27 @@ pub fn spill_file_pending(path: &Path, len: u64) -> bool {
     len > resume_offset_for(path)
 }
 
+/// Whether the drained spill file `path`, `len` bytes long, is still waiting
+/// to be emptied (2026-12-24 audit): its hour ended at most two replay rounds
+/// after the quiet period, or has not ended yet. How far a file was drained is
+/// kept in memory, so a box stopped before the emptying reads the whole file
+/// as pending next morning; the depth replay is held until the close, so all
+/// that day no order-book hour could leave the disk. A name without an hour,
+/// an hour that has not begun, and a file no round emptied in time read as
+/// not waiting, so this never holds anything for long. O(1).
+#[must_use]
+pub fn drained_file_waits_to_be_emptied(path: &Path, len: u64, now_unix_secs: u64) -> bool {
+    let Some(hour_start) = spill_file_hour(path).and_then(|h| h.checked_mul(SPILL_FILE_HOUR_SECS))
+    else {
+        return false;
+    };
+    let give_up_at = hour_start
+        .saturating_add(SPILL_FILE_HOUR_SECS)
+        .saturating_add(SPILL_LIVE_FILE_QUIET_SECS)
+        .saturating_add(2 * REPLAY_INTERVAL_SECS);
+    len > 0 && (hour_start..give_up_at).contains(&now_unix_secs) && !spill_file_pending(path, len)
+}
+
 /// Whether the after-close drain hold may leave the spill file `path` out of
 /// the night's work (2026-11-07, `ilp_table_gate`): the replay holds it at its
 /// current resume offset for a table this process has not ensured, and no ack
@@ -7584,6 +7605,27 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
         view.now_unix_secs = hour_end + SPILL_LIVE_FILE_QUIET_SECS;
         assert!(spill_file_closed_and_quiet(&path, &meta, &view));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2026-12-24 audit: a drained file of the current hour waits for the
+    /// round that empties it, for a bounded time only.
+    #[test]
+    fn test_drained_file_waits_to_be_emptied_only_until_the_next_rounds() {
+        let hour = 700_000_u64;
+        let start = hour * SPILL_FILE_HOUR_SECS;
+        let path = temp_dir("drained-waits").join(format!("depth-dhan-{hour}.dspl"));
+        let waits = |len, now| drained_file_waits_to_be_emptied(&path, len, now);
+        assert!(!waits(42, start + 60), "undrained: pending, counted there");
+        record_resume_offset(&path, 42);
+        assert!(!waits(42, start - 1), "an hour that has not begun");
+        assert!(waits(42, start), "drained, still full size");
+        let quiet_end = start + SPILL_FILE_HOUR_SECS + SPILL_LIVE_FILE_QUIET_SECS;
+        assert!(waits(42, quiet_end), "closed, the next round empties it");
+        assert!(!waits(0, quiet_end), "emptied");
+        assert!(!waits(42, quiet_end + 2 * REPLAY_INTERVAL_SECS), "bounded");
+        let odd = path.with_file_name("notes.dspl");
+        assert!(!drained_file_waits_to_be_emptied(&odd, 42, start));
+        forget_resume_offset(&path);
     }
 
     /// C3: the rewind lowers the offset BEFORE it clears the acks, and the

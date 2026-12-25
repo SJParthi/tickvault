@@ -74,7 +74,7 @@ silent prompts for SecureString):
 
 ```bash
 cd ~/tickvault
-./scripts/aws-seed-ssm-parameters.sh prod      # prompts for each value below
+cargo run -p tickvault-app --bin tv_secrets -- seed --env prod      # prompts for each value below
 ```
 
 Seeds `/tickvault/prod/*`: `dhan/client-id`, `dhan/client-secret`,

@@ -7,7 +7,20 @@ obtained (`AuthenticationFailed`, `TokenRenewalFailed`), the
 
 **Consequence if not resolved:** without a valid token the feed cannot
 reconnect and orders are refused. The app keeps retrying by itself and sends a
-message only when it could not get a token.
+message only when it could not get a token. One exception: after `DATA-808` each
+connection stops trying after about 5 minutes without a new token, and only a
+restart of the app brings it back.
+
+**A login Dhan refuses for good at start** (wrong PIN, blocked account, or the
+login code still refused after 2 retries; since 2026-12-25): one Critical
+message per refused login. The app then reads the saved details again every 2
+to 5 minutes and sends a new login only when the client id, PIN or TOTP secret
+has changed, or after an hour. So fix the value in SSM and wait 5 minutes; no
+restart is needed. The log says `source="login_held_back"` meanwhile. A first
+refused login code is a Low message with no SMS while a retry is left. If Dhan is
+so slow that the 90-second limit cuts the retries off, the next try goes on
+counting refused codes, so the Critical message still comes. A firewall page
+instead of an answer from Dhan is not held: it is tried again as before.
 
 ## Alert or code → action (60-second version)
 

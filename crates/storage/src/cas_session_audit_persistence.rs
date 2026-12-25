@@ -100,7 +100,7 @@ pub struct CasSessionAuditRow {
     /// Feed identifier (e.g. `Feed::Dhan`).
     pub feed: Feed,
     /// `ok` / `aborted` / `zero_packets` / `mismatch` / `subscribe_failed` / `cohort_empty` /
-    /// `partial` (overlay incomplete) / `db_partial` (rows staged but not in the table yet).
+    /// `partial` (overlay incomplete, packets refused, or no receipt until a restart) / `db_partial` (rows staged but not in the table yet).
     pub verdict: &'static str,
     /// Fixed short cause token (never free text).
     pub reason: &'static str,

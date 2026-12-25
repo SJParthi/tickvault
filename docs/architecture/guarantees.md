@@ -130,7 +130,7 @@ But we CAN mechanically guarantee:
 | Operator dashboards (CloudWatch) | AWS CloudWatch Dashboards | provisioned via `deploy/aws/terraform/` _(the 5 local Grafana dashboards + `operator_health_dashboard_guard` were retired in the CloudWatch-only migration #O1, 2026-05-19)_ |
 | Operator alarms (CloudWatch) | AWS CloudWatch Alarms over the app metrics | _(the Prometheus recording/alert rules `tickvault-alerts.yml` + `recording_rules_guard` were retired #O2/#O3)_ |
 | ERROR logs → CloudWatch Logs | CloudWatch Logs metric filters / alarms | _(the opt-in Loki LogQL alerts + Loki/Alloy containers were retired in the CloudWatch-only migration)_ |
-| `make doctor` = 7-section health in one command | `scripts/doctor.sh` | run any time |
+| `make doctor` = 7-section health in one command | `crates/tickvault-logs-mcp/src/doctor.rs` | run any time |
 | 12 MCP tools for Claude workspace access | `crates/tickvault-logs-mcp` _(2026-07-18 Rust cutover — the Python server was deleted; launched via `scripts/mcp-servers/tickvault-logs-launch.sh`)_ | `tickvault_logs_mcp_guard` |
 
 ## Tier 8 — Automation surface (100% searchable/findable)
@@ -199,7 +199,7 @@ Added this session; every row points at a real test created alongside it.
 ```bash
 # Every row above points at a file. Every file exists:
 make validate-automation
-# Expected: 30/30 PASS
+# Expected: 27/27 PASS
 
 # Every row's test passes:
 cargo test --workspace --no-fail-fast

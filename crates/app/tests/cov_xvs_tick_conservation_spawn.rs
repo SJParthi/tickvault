@@ -20,6 +20,8 @@
 //! | after the check | Tue 2026-11-10 16:00:00 | yes, 14:00 to the 15:45 close (6,300 s) | none on Tue (the database says it has one); Wed at 15:45 |
 //! | after the check, no row yet | Tue 2026-12-08 16:00:00 | no (no earlier message) | Tue at once, then Wed at 15:45 |
 //! | next morning | Tue 2026-11-10 08:30:00, died Mon 14:00 | yes, Mon 14:00 to 15:45 | Mon at once |
+//! | next morning, died after the close | Fri 2026-12-11 08:30:00, died Thu 15:47 | no | Thu at once |
+//! | database back in the evening | Wed 2026-12-02 15:44:55 | none | unverified after three reads, then a second row once the database answers |
 //! | weekend | Sat 2026-11-14 11:00:00 | no (not a trading day) | none Sat/Sun; Mon at 15:45 |
 //! | IST midnight | Tue 2026-11-10 23:59:58 | no | none on Tue; Wed at 15:45 |
 //! | restart edge | Tue 09:15:05 / 09:15:06 | no at a 5 s gap; yes (6 s) at 6 s | not driven |
@@ -324,6 +326,15 @@ async fn assert_late_and_missed_days_get_their_row() {
             (2026, 11, 9),
             Some(6_300),
         ),
+        (
+            // Regression (2026-12-24): nothing of the session was missed, so
+            // the day's missing price-count row was not looked for either.
+            "next morning, died after the close",
+            ist((2026, 12, 11), (8, 30, 0)),
+            Some(utc_nanos_of(ist((2026, 12, 10), (15, 47, 0)))),
+            (2026, 12, 10),
+            None,
+        ),
     ] {
         let srv = FakeQuestDb::start(Arc::new(|q: &str| {
             if q.contains("table_columns('tick_conservation_audit')") {
@@ -361,6 +372,79 @@ async fn assert_late_and_missed_days_get_their_row() {
         }
         s.finish(label).await;
     }
+}
+
+/// Regression (2026-12-24): three reads in four minutes ended the day for
+/// good. A database that catches up later in the evening is counted then, and
+/// a real shortfall becomes a mismatch, in a second, newer row.
+async fn assert_a_late_database_is_compared_again() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let day = (2026, 12, 2);
+    let start = ist(day, (15, 44, 55));
+    let ledger = tickvault_storage::tick_conservation_ledger::ledger();
+    for _ in 0..100 {
+        ledger.note_row_appended(ist_nanos_of(start));
+    }
+    let caught_up = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&caught_up);
+    let srv = FakeQuestDb::start(Arc::new(move |q| {
+        if q.contains("table_columns('tick_conservation_audit')") {
+            (200, RECEIPT_CATALOG.to_owned())
+        } else if q.contains(DESTINATION_QUERY) {
+            if seen.load(Ordering::SeqCst) {
+                (200, APPLIED_DESTINATIONS.to_owned())
+            } else {
+                (200, APPLIED_DESTINATIONS.replace("10,10", "10,11"))
+            }
+        } else if q.contains("from wal_tables()") {
+            (200, r#"{"dataset":[[1]]}"#.to_owned())
+        } else if q.contains("from partition_archive_audit") {
+            (200, r#"{"dataset":[[0]]}"#.to_owned())
+        } else if q.contains("from ticks where") {
+            (200, r#"{"dataset":[[40]]}"#.to_owned())
+        } else if q.contains("from tick_quotes where") {
+            (200, r#"{"dataset":[[0]]}"#.to_owned())
+        } else {
+            (200, r#"{"ddl":"OK"}"#.to_owned())
+        }
+    }));
+    let s = Scenario::start_with_server(weekday_calendar(), start, None, ist(day, (8, 0, 0)), srv);
+    s.until_daily(Duration::from_secs(15 * 60)).await;
+    // Still behind for the next looks: no further row.
+    s.advance(Duration::from_secs(40 * 60)).await;
+    let rows = s.daily();
+    let [first] = rows.as_slice() else {
+        panic!("one row while the database is behind: {rows:?}")
+    };
+    assert!(
+        first.contains("verdict=unverified,reason=destination_wal_unverified"),
+        "{first}"
+    );
+    caught_up.store(true, Ordering::SeqCst);
+    let srv = &s.srv;
+    let _ = drive_paused(srv, Duration::from_secs(60 * 60), || {
+        srv.ilp_lines("tick_conservation_audit").len() > 1
+    })
+    .await;
+    let rows = s.daily();
+    let [first, second] = rows.as_slice() else {
+        panic!("a second row once the database answers: {rows:?}")
+    };
+    assert!(
+        second.contains("verdict=mismatch,reason=unexplained_shortfall"),
+        "{second}"
+    );
+    assert!(second.contains("db_tick_rows=40i"), "{second}");
+    let midnight = ist_nanos_of(ist(day, (0, 0, 0)));
+    assert!(has_ts_field(second, "trading_date_ist", midnight));
+    assert!(
+        designated_ts(second) > designated_ts(first),
+        "the newer row"
+    );
+    // Answered: nothing more is written that evening.
+    s.advance(Duration::from_secs(2 * 3_600)).await;
+    assert_eq!(s.daily().len(), 2);
+    s.finish("late database").await;
 }
 
 /// Hours that disk pressure moved to the cold bucket count again: 55 rows
@@ -911,6 +995,9 @@ async fn test_tick_conservation_spawn_tick_conservation_writes_rows_the_clock_ca
     assert_archive_coverage_verdicts().await;
     assert_moved_hours_are_added_back().await;
     assert_destination_wal_verdicts().await;
+    // Last: the ledger keeps eight days, so 2 December takes the slot of the
+    // 16 and 24 November checks above and would refuse their rows.
+    assert_a_late_database_is_compared_again().await;
 
     drop(cwd);
 }

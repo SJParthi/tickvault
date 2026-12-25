@@ -463,7 +463,10 @@ fn test_regression_deploy_invalid_sha_fails_before_ssm_and_no_shell_expansion() 
 fn test_regression_deploy_snapshots_before_overwrite_and_pins_source_and_binaries() {
     let fixture = Fixture::new();
     let commands = fixture.ssm_commands();
-    assert_eq!(commands[0], format!("set -euo pipefail; DEPLOY_SHA={SHA}"));
+    assert_eq!(
+        commands[0],
+        format!("set -euo pipefail; DEPLOY_SHA={SHA} FORCE=no")
+    );
     let position = |needle: &str| {
         commands
             .iter()
@@ -585,6 +588,169 @@ fn test_regression_backup_branch_precedes_all_normal_smoke_actions() {
     assert!(ensure.contains("head -c 4097"));
     assert!(ensure.contains("rc=$?; printf '.'; exit \"$rc\""));
     assert!(ensure.contains("LC_ALL=C expected=10"));
+}
+
+/// Until 2026-12-24 the clock was read only on GitHub, before the command was
+/// sent. The server now asks before the swap, before a database re-create and
+/// right before the restart, and a refusal there changes nothing more.
+#[test]
+fn test_regression_the_server_reads_the_clock_before_the_swap_and_the_restart() {
+    const CHECK: &str = "smoke_test --check-window $FORCE";
+    let fixture = Fixture::new();
+    let commands = fixture.ssm_commands();
+    let position = |needle: &str| {
+        commands
+            .iter()
+            .position(|line| line.contains(needle))
+            .expect(needle)
+    };
+    let swap = position("mv tickvault smoke_test tv-movers");
+    assert_eq!(commands[swap - 1], format!("bin/.next/{CHECK}"));
+    assert!(position("; trap ") < swap - 1, "a refusal must be restored");
+    assert!(swap < position("docker compose up -d"));
+    let recreate = &commands[position("--force-recreate")];
+    assert!(recreate.find(CHECK).unwrap() < recreate.find("--force-recreate").unwrap());
+    let restart = commands
+        .iter()
+        .position(|line| line.starts_with("systemctl restart tickvault --no-block"))
+        .unwrap();
+    assert!(commands[restart - 1].starts_with(&format!("bin/{CHECK}; ")));
+
+    // Run the two elements with a server that allows or refuses.
+    let trap = armed_trap(&fixture, &commands);
+    fs::create_dir_all(fixture.0.join("bin/.next")).unwrap();
+    for name in ["systemctl", "chown"] {
+        fixture.script(
+            name,
+            "echo \"$(basename \"$0\") $*\" >> \"$FIXTURE/calls\"\n",
+        );
+    }
+    for path in ["smoke_test", ".next/smoke_test"] {
+        fixture.script(
+            path,
+            "echo \"$*\" >> \"$FIXTURE/calls\"; [ \"$OPEN\" = no ] || [ \"$2\" = yes ]\n",
+        );
+    }
+    for (open, elements, confirm, passes) in [
+        ("no", swap - 1..swap, "no", true),
+        ("yes", swap - 1..swap, "no", false),
+        ("yes", swap - 1..swap, "yes", true),
+        ("yes", restart - 1..restart + 1, "no", false),
+    ] {
+        fs::write(fixture.0.join("calls"), "").unwrap();
+        let head = commands[0].replace("FORCE=no", &format!("FORCE={confirm}"));
+        let output = fixture
+            .command(&format!(
+                "set -o posix\n{head}\n{trap}\n{}\ntrap - EXIT\n",
+                commands[elements].join("\n")
+            ))
+            .env("OPEN", open)
+            .output()
+            .unwrap();
+        let calls = fixture.text("calls");
+        assert_eq!(output.status.success(), passes, "{output:?}");
+        assert!(calls.contains(&format!("--check-window {confirm}")));
+        assert_eq!(calls.contains("restore --restore-deploy"), !passes);
+        assert!(!calls.contains("systemctl"), "{calls}");
+    }
+}
+
+/// The owner's override reaches the server as yes or no and nothing else.
+#[test]
+fn test_market_hours_override_is_passed_as_yes_or_no_only() {
+    for (confirm, forced) in [
+        ("yes", "yes"),
+        ("no", "no"),
+        ("", "no"),
+        ("YES", "no"),
+        ("yes; touch injected", "no"),
+    ] {
+        let fixture = Fixture::new();
+        let output = fixture
+            .command(&step_run(&workflow(), "        id: ssm\n"))
+            .env("CONFIRM_MARKET_HOURS", confirm)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let sent = fixture.text("parameters");
+        let first = format!("DEPLOY_SHA={SHA} FORCE={forced}\"");
+        assert!(sent.contains(&first), "{confirm:?}");
+        assert!(!sent.contains("injected"));
+    }
+}
+
+/// A step without a limit can hold an install into the session. The first
+/// clone, `docker rm`, the database re-create and the database poll had none.
+#[test]
+fn test_regression_every_slow_install_step_has_a_time_limit() {
+    let commands = Fixture::new().ssm_commands();
+    let mut seen = 0;
+    for line in &commands {
+        for step in [
+            "git clone ",
+            "docker rm -f",
+            "docker compose up -d",
+            "docker compose ps -aq",
+            "dnf install ",
+            "yum install ",
+            "git -C repo fetch ",
+            "aws s3 cp ",
+            "systemctl enable --now docker",
+        ] {
+            for (at, _) in line.match_indices(step) {
+                let words: Vec<&str> = line[..at].split_whitespace().rev().take(2).collect();
+                assert!(
+                    words.len() == 2 && words[1] == "timeout" && words[0].parse::<u32>().is_ok(),
+                    "no time limit on `{step}` in: {line}"
+                );
+                seen += 1;
+            }
+        }
+        for call in line.split("curl ").skip(1) {
+            let options = call.split("http").next().unwrap();
+            assert!(options.contains("--max-time"), "no limit on curl: {line}");
+            seen += 1;
+        }
+    }
+    assert!(seen >= 20, "only {seen} steps found; the scan is broken");
+}
+
+/// A build that crash-loops after the workflow has ended is replaced by the
+/// tool the deploy left behind. The names must agree across the three files.
+#[test]
+fn test_the_crash_loop_restore_unit_is_wired_and_installed() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let read = |path: &str| fs::read_to_string(root.join(path)).unwrap();
+    let app = read("deploy/systemd/tickvault.service");
+    let (unit, service) = app.split_once("\n[Service]\n").unwrap();
+    let handler = "OnFailure=tickvault-restore.service";
+    assert!(unit.lines().any(|line| line == handler));
+    assert!(!service.lines().any(|line| line.starts_with("OnFailure=")));
+
+    let restore = read("deploy/systemd/tickvault-restore.service");
+    let exec: Vec<&str> = restore
+        .lines()
+        .filter(|line| line.starts_with("Exec"))
+        .collect();
+    assert_eq!(exec, [format!("ExecStart={RESTORE} --auto-restore")]);
+    assert!(restore.lines().any(|line| line == "Type=oneshot"));
+    assert!(
+        !restore.contains("[Install]") && !restore.contains("\nRestart="),
+        "only a failure of the app may start it, once"
+    );
+    let entry = read("crates/app/src/bin/smoke_test.rs");
+    assert!(entry.contains("Some(\"--auto-restore\")"));
+
+    let commands = Fixture::new().ssm_commands();
+    let copy = commands
+        .iter()
+        .position(|line| line.contains("repo/deploy/systemd/tickvault-restore.service"))
+        .expect("the deploy installs the unit");
+    let reload = commands
+        .iter()
+        .position(|line| line == "systemctl daemon-reload")
+        .unwrap();
+    assert!(commands[copy].ends_with(" /etc/systemd/system/") && copy < reload);
 }
 
 const RESTORE: &str = "/var/lib/tickvault-deploy-backups/restore";
@@ -1146,12 +1312,13 @@ const OLD_SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 /// GitHub as the Compare step sees it. `APPLIED_AT` is the IST minute from
 /// which Terraform run 77 (for main) is a success; `DEPLOYED` is the commit of
-/// the last real deploy; `DEPLOY_BUSY` marks a deploy in flight.
+/// the last real deploy and `DEPLOYED_REF` the branch or tag it came from;
+/// `DEPLOY_BUSY` marks a deploy in flight.
 const GH: &str = r#"
 minute=$(cat "$FIXTURE/minute")
 case "$*" in
   'workflow run terraform-apply.yml --ref main') echo terraform >> "$FIXTURE/dispatched";;
-  *'/workflows/deploy-aws.yml/runs?branch=main&status=success'*) echo "11 $DEPLOYED";;
+  *'/workflows/deploy-aws.yml/runs?status=success&'*) echo "11 $DEPLOYED ${DEPLOYED_REF:-main}";;
   *'/actions/runs/11/jobs'*) echo 1;;
   *'/commits?sha=main&path=deploy/aws/terraform&'*) echo "$MAIN 2026-12-24T09:00:00Z";;
   *'/commits?sha=main&path='*) echo "$DEPLOYED 2026-12-01T09:00:00Z";;
@@ -1269,6 +1436,226 @@ fn test_regression_a_commit_that_failed_twice_on_the_server_is_not_sent_again() 
     assert!(workflow().contains(&format!("      - name: {step}\n")));
 }
 
+/// Owner Quote 69 row 11: a version installed from a release tag stays. The
+/// job read only main's runs, so it called main "already deployed" and the
+/// watchdog kept reporting a redeploy that never came.
+#[test]
+fn test_regression_after_close_leaves_a_version_installed_from_a_tag() {
+    let script = step_run(&workflow_file(AFTER_CLOSE), COMPARE_STEP);
+    for (deployed, from, automatic, dispatches) in [
+        (OLD_SHA, "v1.2.3", "true", false),
+        // Whatever its commit, a tag install is the owner's choice.
+        (MAIN_SHA, "v1.2.3", "true", false),
+        // By hand: main is sent, also when the tag was main's own commit.
+        (OLD_SHA, "v1.2.3", "false", true),
+        (MAIN_SHA, "v1.2.3", "false", true),
+        (OLD_SHA, "main", "true", true),
+        (MAIN_SHA, "main", "false", false),
+    ] {
+        let fixture = clock_fixture(ist(15, 35));
+        fixture.script("gh", GH);
+        fixture.script(
+            "git",
+            "case \"$1\" in fetch) :;; rev-parse) echo \"$MAIN\";; *) exit 95;; esac\n",
+        );
+        let output = fixture
+            .command(&script)
+            .env("GITHUB_REPOSITORY", "owner/repository")
+            .env("GITHUB_STEP_SUMMARY", fixture.0.join("summary"))
+            .env("MAIN", MAIN_SHA)
+            .env("DEPLOYED", deployed)
+            .env("DEPLOYED_REF", from)
+            .env("APPLIED_AT", "0")
+            .env("AUTOMATIC_RETRY", automatic)
+            .output()
+            .unwrap();
+        let row = (deployed, from, automatic);
+        assert!(output.status.success(), "{row:?}: {output:?}");
+        assert_eq!(
+            fixture.text("outputs"),
+            format!("dispatch={dispatches}\n"),
+            "{row:?}"
+        );
+        assert_eq!(
+            fixture.text("summary").contains("version v1.2.3 is pinned"),
+            from != "main" && automatic == "true",
+            "{row:?}"
+        );
+    }
+}
+
+/// Owner Quote 69 rows 10 and 11, in the install itself: an automatic run
+/// neither replaces a pinned version nor starts a server its owner stopped.
+#[test]
+fn test_regression_an_automatic_install_leaves_a_pin_and_an_owner_stop() {
+    const STEP: &str = "- name: Leave a pinned version, and a server its owner stopped, alone";
+    const NOTES_AWS: &str = r#"
+case "$1 $2 $*" in
+  'ssm get-parameter '*'--name /tickvault/prod/deploy/pinned-git-sha '*) note=$PINNED;;
+  'ssm get-parameter '*'--name /tickvault-guard/prod/owner-stop-day '*) note=$STOPPED;;
+  'events describe-rule '*'--name tv-prod-daily-start '*) echo "$RULE"; exit 0;;
+  'ec2 describe-instances '*'.LaunchTime '*) echo 2026-12-24T03:00:21+00:00; exit 0;;
+  'ec2 describe-instances '*) echo "$INITIAL_STATE"; exit 0;;
+  *) exit 98;;
+esac
+case "$note" in
+  absent) echo 'An error occurred (ParameterNotFound) when calling the GetParameter operation: x' >&2; exit 254;;
+  denied) echo 'An error occurred (AccessDeniedException) when calling the GetParameter operation: x' >&2; exit 254;;
+  *) echo "$note";;
+esac
+"#;
+    let text = workflow();
+    let script = step_run(&text, STEP);
+    let noisy = format!("a warning from the command line\n{SHA}");
+    for (pinned, stopped, rule, state, succeeds, skip) in [
+        ("absent", "absent", "DISABLED", "stopped", true, ""),
+        ("none", "started", "DISABLED", "stopped", true, ""),
+        (SHA, "absent", "ENABLED", "running", true, "pinned"),
+        // A guess here would replace the version the owner chose.
+        ("denied", "absent", "ENABLED", "running", false, "pinned"),
+        (
+            noisy.as_str(),
+            "absent",
+            "ENABLED",
+            "running",
+            false,
+            "pinned",
+        ),
+        (
+            "none",
+            "2026-12-28",
+            "ENABLED",
+            "stopped",
+            true,
+            "owner_stop",
+        ),
+        (
+            "none",
+            "2026-12-28",
+            "ENABLED",
+            "stopping",
+            true,
+            "owner_stop",
+        ),
+        // He started it again some other way.
+        ("none", "2026-12-28", "ENABLED", "running", true, ""),
+        // An earlier day: only with the 08:30 start switched off, and only
+        // while the last launch (24 December, 08:30 IST) is before its end.
+        ("none", "2026-12-25", "ENABLED", "stopped", true, ""),
+        (
+            "none",
+            "2026-12-25",
+            "DISABLED",
+            "stopped",
+            true,
+            "owner_stop",
+        ),
+        ("none", "2026-12-23", "DISABLED", "stopped", true, ""),
+        ("none", "denied", "DISABLED", "stopped", true, ""),
+    ] {
+        let fixture = Fixture::new();
+        // The step runs in the checkout and reads the autopilot's function.
+        fs::create_dir(fixture.0.join("scripts")).unwrap();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let autopilot = "scripts/aws-autopilot.sh";
+        fs::copy(root.join(autopilot), fixture.0.join(autopilot)).unwrap();
+        fixture.script("aws", NOTES_AWS);
+        fixture.script(
+            "date",
+            "if [ \"$*\" = '-u -d -3 hours +%F' ]; then echo 2026-12-28; \
+             else PATH=/usr/bin:/bin; date \"$@\"; fi\n",
+        );
+        // GitHub runs a step without its own shell line under `bash -e`.
+        let output = fixture
+            .command(&format!("set -e\n{script}"))
+            .env("GITHUB_STEP_SUMMARY", fixture.0.join("summary"))
+            .env("PINNED", pinned)
+            .env("STOPPED", stopped)
+            .env("RULE", rule)
+            .env("ENVIRONMENT", "prod")
+            .env("INSTANCE_ID", "i-owned-fixture")
+            .env("INITIAL_STATE", state)
+            .output()
+            .unwrap();
+        let row = (pinned, stopped, rule, state);
+        assert_eq!(output.status.success(), succeeds, "{row:?}: {output:?}");
+        let expected = if skip.is_empty() {
+            String::new()
+        } else {
+            format!("DEPLOY_SKIP_REASON={skip}\n")
+        };
+        assert_eq!(fixture.text("environment"), expected, "{row:?}");
+        assert_eq!(
+            fixture.text("summary").contains("NOT INSTALLED"),
+            !skip.is_empty(),
+            "{row:?}"
+        );
+    }
+    // Automatic runs only, and before anything that starts the server.
+    let step = |marker: &str| {
+        let (_, tail) = text.split_once(marker).expect(marker);
+        let step = tail.split("\n      - name:").next().unwrap();
+        let condition = step.lines().find(|l| l.starts_with("        if: "));
+        condition.unwrap_or_default().trim().to_string()
+    };
+    assert_eq!(
+        step(STEP),
+        "if: github.ref_type != 'tag' && (github.event_name == 'push' || inputs.automatic_retry)"
+    );
+    const ENSURE: &str = "- name: Ensure instance running (self-start";
+    assert_eq!(step(ENSURE), "if: env.DEPLOY_SKIP_REASON == ''");
+    assert!(text.find(STEP).unwrap() < text.find(ENSURE).unwrap());
+}
+
+/// Only an install from a tag pins, only main deployed by hand unpins, and a
+/// note that cannot be stored never fails a healthy install.
+#[test]
+fn test_a_tag_install_records_the_pin_and_a_hand_deploy_of_main_clears_it() {
+    const STEP: &str = "- name: Record deployed binary git SHA to SSM (B9 deploy provenance)";
+    let script = plain_step(STEP);
+    for (pin, fails) in [(SHA, false), ("none", false), ("", false), (SHA, true)] {
+        let fixture = Fixture::new();
+        fixture.script(
+            "aws",
+            "echo \"$*\" >> \"$FIXTURE/calls\"; [ \"$FAILS\" = false ]\n",
+        );
+        let output = fixture
+            .command(&format!("set -e\n{script}"))
+            .env("GITHUB_SHA", SHA)
+            .env("PIN", pin)
+            .env("FAILS", fails.to_string())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{pin} {fails}: {output:?}");
+        let calls = fixture.text("calls");
+        assert!(calls.contains(&format!(
+            "--name /tickvault/prod/deploy/binary-git-sha --type String --overwrite --value {SHA}\n"
+        )));
+        let stored = format!(
+            "--name /tickvault/prod/deploy/pinned-git-sha --type String --overwrite --value {pin}\n"
+        );
+        assert_eq!(calls.contains(&stored), !pin.is_empty(), "{calls}");
+        assert_eq!(calls.lines().count(), 1 + usize::from(!pin.is_empty()));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).contains("::error::the pinned version"),
+            fails
+        );
+    }
+    let text = workflow();
+    let (_, step) = text.split_once(STEP).unwrap();
+    let step = step.split("\n      - name:").next().unwrap();
+    assert!(step.contains(
+        "PIN: ${{ github.ref_type == 'tag' && github.sha || (github.event_name == \
+         'workflow_dispatch' && !inputs.automatic_retry && github.ref == 'refs/heads/main') \
+         && 'none' || '' }}"
+    ));
+    // The role may store and read it.
+    let oidc = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../deploy/aws/terraform/oidc.tf");
+    let oidc = fs::read_to_string(oidc).unwrap();
+    let arn = "parameter/tickvault/${var.environment}/deploy/pinned-git-sha\"";
+    assert_eq!(oidc.matches(arn).count(), 2, "one write and one read grant");
+}
+
 /// Runs the start-of-deploy band check of `name` at `start` for `event`.
 fn band_check(name: &str, event: &str, start: u32, day: (&str, &str), confirm: &str) -> Fixture {
     let script = step_script(&workflow_file(name), BAND_STEP)
@@ -1363,26 +1750,36 @@ fn test_regression_no_install_starts_in_the_minutes_before_the_market() {
 #[test]
 fn test_regression_an_automatic_install_is_refused_close_to_the_daily_stop() {
     let script = step_run(&workflow(), SWAP_STEP);
-    for (origin, start, installs) in [
-        ("automatic_retry", ist(16, 19), true),
-        ("automatic_retry", ist(16, 20), false),
-        ("automatic_retry", ist(16, 44), false),
-        ("automatic_retry", ist(16, 45), true),
-        ("push", ist(16, 20), false),
-        ("push", ist(16, 19), true),
+    for (origin, ref_type, start, installs) in [
+        ("automatic_retry", "branch", ist(16, 19), true),
+        ("automatic_retry", "branch", ist(16, 20), false),
+        ("automatic_retry", "branch", ist(16, 44), false),
+        // Until later that day this was allowed again from 16:45, while the
+        // evening sweeps (16:55 to 17:55) stop a held server the moment its
+        // work ends, whatever else is running on it.
+        ("automatic_retry", "branch", ist(16, 45), false),
+        ("automatic_retry", "branch", ist(17, 5), false),
+        ("push", "branch", ist(23, 59), false),
+        ("push", "branch", ist(16, 20), false),
+        ("push", "branch", ist(16, 19), true),
         // A person decides for themselves.
-        ("workflow_dispatch", ist(16, 20), true),
+        ("workflow_dispatch", "branch", ist(16, 20), true),
+        ("workflow_dispatch", "branch", ist(17, 5), true),
+        // So does the one who pushes a release tag: no automatic run ever
+        // installs a tag, so a refusal here would be for good.
+        ("push", "tag", ist(17, 5), true),
     ] {
         let fixture = clock_fixture(start);
         let output = fixture
             .command(&script)
             .env("CONFIRM_MARKET_HOURS", "no")
             .env("DEPLOY_ORIGIN", origin)
+            .env("GITHUB_REF_TYPE", ref_type)
             .env("IST_DAY", "2026-12-24")
             .env("IST_DOW", "4")
             .output()
             .unwrap();
-        let row = (origin, start);
+        let row = (origin, ref_type, start);
         assert_eq!(output.status.success(), installs, "{row:?}: {output:?}");
         assert_eq!(
             fixture
@@ -1431,6 +1828,7 @@ fn test_regression_deploy_job_outlasts_its_own_waits_and_reports_a_timeout() {
     assert!(deploy.contains(&format!("for i in $(seq 1 {box_polls}); do\n")));
     let ready_secs = number_between(deploy, "READINESS_TIMEOUT_SECS: \"", "\"");
     let ready_poll = number_between(deploy, "READINESS_POLL_SECS: \"", "\"");
+    let hold_secs = number_between(deploy, "READINESS_HOLD_SECS: \"", "\"");
     let restore_polls = number_between(
         deploy.split_once("RB_CMD=").expect("restore dispatch").1,
         "for _ in $(seq 1 ",
@@ -1438,9 +1836,13 @@ fn test_regression_deploy_job_outlasts_its_own_waits_and_reports_a_timeout() {
     );
     let log_secs = 12 * 28;
     assert!(deploy.contains("for i in $(seq 1 12); do\n            sleep 25\n"));
+    // The wait for Terraform: a 30 s sleep and about 10 short API calls.
+    let terraform_secs = 20 * 40;
+    assert!(deploy.contains("for _ in $(seq 1 20); do if tf_current; then exit 0; fi; sleep 30;"));
     let waits = (start_polls + box_polls + restore_polls) * POLL_SECS
-        + ready_secs / ready_poll * (ready_poll + PROBE_SECS)
-        + log_secs;
+        + (ready_secs + hold_secs) / ready_poll * (ready_poll + PROBE_SECS)
+        + log_secs
+        + terraform_secs;
     let limit = number_between(deploy, "    timeout-minutes: ", "\n");
     assert!(
         limit * 60 >= waits + 300,
@@ -1475,6 +1877,302 @@ fn test_regression_deploy_job_outlasts_its_own_waits_and_reports_a_timeout() {
             "`{step}` stays silent when the job is cut off: {condition}"
         );
     }
+}
+
+/// GitHub ends a job that ran out of time as "cancelled". Until 2026-12-24 a
+/// Terraform run cut off that way matched neither message step.
+#[test]
+fn test_regression_terraform_reports_every_way_an_apply_can_end() {
+    let text = workflow_file("terraform-apply.yml");
+    let condition = |step: &str| {
+        let (_, tail) = text
+            .split_once(&format!("- name: {step}\n"))
+            .unwrap_or_else(|| panic!("step `{step}`"));
+        tail.lines()
+            .find(|line| line.starts_with("        if: "))
+            .unwrap()
+            .to_string()
+    };
+    assert!(condition("Notify on success").contains("needs.terraform-apply.result == 'success'"));
+    let failure = condition("Notify on failure");
+    for job in ["terraform-plan", "terraform-apply"] {
+        for result in ["failure", "cancelled"] {
+            assert!(
+                failure.contains(&format!("needs.{job}.result == '{result}'")),
+                "nobody is told when {job} ends as {result}: {failure}"
+            );
+        }
+    }
+    assert!(!failure.contains("&&"), "{failure}");
+}
+
+/// `step`'s shell with every `${{ … }}` replaced by `x`.
+fn plain_step(marker: &str) -> String {
+    let script = step_script(&workflow(), marker);
+    let mut parts = script.split("${{");
+    let mut plain = parts.next().unwrap().to_string();
+    for part in parts {
+        let (_, rest) = part.split_once("}}").expect("closed expression");
+        plain.push('x');
+        plain.push_str(rest);
+    }
+    plain
+}
+
+/// The server as the readiness step sees it: probe N answers line N of
+/// `states` (the last line repeats, `none` is no answer).
+const VERIFY_AWS: &str = r#"
+case "$1 $2" in
+  'ssm send-command')
+    case "$*" in
+      *NRESTARTS=*) echo probe;;
+      *JOURNAL-LAST-20*) echo external;;
+      *--restore-deploy*) echo restore; echo yes > "$FIXTURE/restored";;
+      *) echo diagnostics;;
+    esac;;
+  'ssm get-command-invocation')
+    case "$*" in
+      *'--command-id probe '*)
+        n=$(cat "$FIXTURE/n" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$FIXTURE/n"
+        line=$(sed -n "${n}p" "$FIXTURE/states"); [ -n "$line" ] || line=$(tail -n 1 "$FIXTURE/states")
+        [ "$line" = none ] || echo "$line";;
+      *'--command-id external '*) cat "$FIXTURE/external";;
+      *'--command-id restore '*ResponseCode*) echo '87 back';;
+      *'--command-id restore '*) echo Success;;
+      *) echo journal;;
+    esac;;
+  *) echo "unexpected aws call: $*" >&2; exit 98;;
+esac
+"#;
+
+/// Until 2026-12-24 the first "active" reading ended the check and the first
+/// restart count read was taken as normal, so a build that crashed right after
+/// it was ready passed; and a stopped or unreadable app passed as "slow".
+#[test]
+fn test_regression_a_deploy_is_verified_only_by_an_app_that_stays_up() {
+    let script = plain_step("- name: Verify app readiness (gate on readiness");
+    let stopped = "ActiveState=inactive\nSubState=dead\nResult=success\n";
+    let crashed = "ActiveState=activating\nSubState=auto-restart\nResult=exit-code\n";
+    // What `systemctl` answers in turn; then: verified, restored, stopped by
+    // somebody else.
+    for (states, external, verified, restored, outside) in [
+        ("STATE=active NRESTARTS=0", crashed, true, false, false),
+        // One crash before the first reading: 1 is not the normal value.
+        ("STATE=active NRESTARTS=1", crashed, false, true, false),
+        // It crashes 30 s after it was ready.
+        (
+            "STATE=active NRESTARTS=0\nSTATE=active NRESTARTS=0\n\
+             STATE=activating NRESTARTS=0\nSTATE=active NRESTARTS=1",
+            crashed,
+            false,
+            true,
+            false,
+        ),
+        ("STATE=failed NRESTARTS=5", crashed, false, true, false),
+        // A slow start, a slow start that ends, and one probe with no answer.
+        ("STATE=activating NRESTARTS=0", crashed, true, false, false),
+        (
+            "STATE=activating NRESTARTS=0\nSTATE=active NRESTARTS=0",
+            crashed,
+            true,
+            false,
+            false,
+        ),
+        (
+            "STATE=active NRESTARTS=0\nnone\nSTATE=active NRESTARTS=0",
+            crashed,
+            true,
+            false,
+            false,
+        ),
+        // Somebody stopped it: not a pass, and not a crash to roll back.
+        ("STATE=inactive NRESTARTS=0", stopped, false, false, true),
+        // Stopped and started again by somebody.
+        (
+            "STATE=inactive NRESTARTS=0\nSTATE=active NRESTARTS=0",
+            stopped,
+            true,
+            false,
+            false,
+        ),
+        // No answer at all.
+        ("none", crashed, false, false, false),
+    ] {
+        let fixture = Fixture::new();
+        fixture.script("aws", VERIFY_AWS);
+        fs::write(fixture.0.join("states"), format!("{states}\n")).unwrap();
+        fs::write(fixture.0.join("external"), external).unwrap();
+        let text = workflow();
+        let number =
+            |key: &str| number_between(&text, &format!("          {key}: \""), "\"").to_string();
+        let mut command = fixture.command(&script);
+        for key in [
+            "READINESS_HOLD_SECS",
+            "READINESS_TIMEOUT_SECS",
+            "READINESS_POLL_SECS",
+        ] {
+            command.env(key, number(key));
+        }
+        let output = command.output().unwrap();
+        let said = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert_eq!(output.status.success(), verified, "{states}: {output:?}");
+        assert_eq!(said.contains("DEPLOY VERIFIED"), verified, "{states}");
+        assert_eq!(!fixture.text("restored").is_empty(), restored, "{states}");
+        assert_eq!(
+            fixture
+                .text("environment")
+                .contains("EXTERNAL_STOP_DETECTED=yes"),
+            outside,
+            "{states}"
+        );
+        if states == "none" {
+            assert!(said.contains("could not be read"), "{said}");
+        }
+        if states == "STATE=active NRESTARTS=0" {
+            let probes: u32 = fixture.text("n").trim().parse().unwrap();
+            assert!(
+                probes >= 7,
+                "60 s at one probe in 10 s, not {probes} probes"
+            );
+        }
+    }
+}
+
+/// Until 2026-12-24 the deploy stopped a server it had started without asking
+/// whether the app was still writing the day's data (operator Quote 31).
+#[test]
+fn test_regression_the_final_stop_leaves_a_held_server_running() {
+    const HELD_AWS: &str = r#"
+case "$1 $2" in
+  'ssm get-parameter')
+    case "$*" in
+      *'/tickvault/prod/drain-hold '*) f=hold;;
+      *'/tickvault/prod/keep-alive-until '*) f=keep;;
+      *) exit 97;;
+    esac
+    [ -s "$FIXTURE/$f" ] || { echo ParameterNotFound >&2; exit 254; }
+    cat "$FIXTURE/$f";;
+  'ssm send-command') echo marker;;
+  'ssm wait') :;;
+  'ec2 stop-instances') echo yes > "$FIXTURE/stopped";;
+  *) exit 98;;
+esac
+"#;
+    let script = step_run(
+        &workflow(),
+        "- name: Stop the box this run self-started (if now outside the up-window)",
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let hold = |state: &str, until: u64| {
+        format!(
+            r#"{{"left":"seals","state":"{state}","until_unix":{until},"v":1,"written_unix":1}}"#
+        )
+    };
+    for (hold, keep, stops) in [
+        (hold("holding", now + 1_200), "", false),
+        (hold("holding", now - 1), "", true),
+        // More than an hour ahead is not a real hold, as in the stop Lambdas.
+        (hold("holding", now + 7_200), "", true),
+        (hold("released", 0), "", true),
+        (hold("released", now + 1_200), "", true),
+        ("not a record".to_string(), "", true),
+        (String::new(), "", true),
+        (String::new(), "2099-01-01T00:00:00", false),
+        (String::new(), "2099-01-01T00:00:00+05:30", false),
+        (String::new(), "2020-01-01T00:00:00", true),
+        (String::new(), "soon", true),
+    ] {
+        let fixture = Fixture::new();
+        fixture.script("aws", HELD_AWS);
+        fs::write(fixture.0.join("hold"), &hold).unwrap();
+        fs::write(fixture.0.join("keep"), keep).unwrap();
+        let output = fixture.command(&script).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            !fixture.text("stopped").is_empty(),
+            stops,
+            "hold `{hold}`, keep `{keep}`: {output:?}"
+        );
+    }
+    // The role that runs this may read both; without it every read is empty.
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let oidc = fs::read_to_string(root.join("../../deploy/aws/terraform/oidc.tf")).unwrap();
+    for name in ["drain-hold", "keep-alive-until"] {
+        assert!(
+            oidc.contains(&format!(
+                "parameter/tickvault/${{var.environment}}/{name}\""
+            )),
+            "{name}"
+        );
+    }
+}
+
+/// A merge by hand that changes the cloud setup and the app starts both
+/// workflows at once. Until 2026-12-24 only the two other deploy routes
+/// waited for Terraform.
+#[test]
+fn test_regression_a_pushed_merge_waits_for_its_terraform_commit() {
+    const STEP: &str = "- name: Leave the commit to the after-close run while its Terraform";
+    let text = workflow();
+    let script = step_run(&text, STEP);
+    for (applied_at, github_answers, installs) in [
+        (0, true, true),
+        // The apply that started with this run ends a few minutes later.
+        (ist(15, 58), true, true),
+        (ist(23, 0), true, false),
+        // GitHub gives no answer: not known to be applied.
+        (0, false, false),
+    ] {
+        let fixture = clock_fixture(ist(15, 53));
+        fixture.script("gh", if github_answers { GH } else { "exit 1\n" });
+        let folder = fixture.0.join(".github/workflows");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join(AFTER_CLOSE), workflow_file(AFTER_CLOSE)).unwrap();
+        let output = fixture
+            .command(&script)
+            .env("GITHUB_REPOSITORY", "owner/repository")
+            .env("MAIN", MAIN_SHA)
+            .env("DEPLOYED", OLD_SHA)
+            .env("APPLIED_AT", applied_at.to_string())
+            .output()
+            .unwrap();
+        let row = (applied_at, github_answers);
+        assert!(output.status.success(), "{row:?}: {output:?}");
+        assert_eq!(
+            fixture.text("environment"),
+            if installs {
+                ""
+            } else {
+                "DEPLOY_SKIP_REASON=terraform_not_applied\n"
+            },
+            "{row:?}: {output:?}"
+        );
+        // Twenty short waits (the fixture's clock moves a minute in each).
+        let waited = if installs {
+            applied_at.max(ist(15, 53))
+        } else {
+            ist(16, 13)
+        };
+        assert_eq!(fixture.minute(), waited, "{row:?}");
+    }
+    // Before the last clock check, so its wait cannot carry an install past
+    // it. For merges only: a tag is delivered by nobody else, and a person
+    // decides for themselves.
+    let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("`{needle}`"));
+    assert!(at(STEP) < at(SWAP_STEP) && at(SWAP_STEP) < at("- name: Run SSM command — download"));
+    let (_, step) = text.split_once(STEP).unwrap();
+    let condition = step
+        .lines()
+        .find(|line| line.starts_with("        if: "))
+        .unwrap();
+    assert_eq!(
+        condition.trim(),
+        "if: env.DEPLOY_SKIP_REASON == '' && github.event_name == 'push' && \
+         github.ref == 'refs/heads/main'"
+    );
 }
 
 /// One commit is compiled once: a run that deferred, or that found the server

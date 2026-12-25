@@ -571,3 +571,65 @@ fn test_apply_refuses_bad_names_stale_pages_and_remembers_recent_ids() {
     assert!(c.apply(&pause("alpha"), &last, at(4)).unwrap().repeated);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Regression (24 Dec 2026 audit): which stop was already told to the phone
+/// was kept in memory only. It is now in the state file: a new press is
+/// untold, a pause is not a new press, and the file holds the field only until
+/// the message went out.
+#[test]
+fn test_note_stop_told_and_stop_told_follow_the_press_across_a_restart() {
+    let d = dir();
+    let p = d.join("s.json");
+    let c = started(&d);
+    assert!(!c.stop_told(), "no stop");
+    let a = c.apply(&Action::Stop, "s1", at(1)).unwrap();
+    assert!(!c.stop_told());
+    assert!(std::fs::read_to_string(&p).unwrap().contains("untold_seq"));
+    let reload = || {
+        let again = OwnerControl::new();
+        assert!(matches!(again.load(&p, at(9)), LoadedDoc::Doc(_)));
+        assert!(again.is_stopped());
+        again
+    };
+    assert!(!reload().stop_told(), "died before the message");
+
+    assert!(c.note_stop_told(a.seq));
+    assert!(c.stop_told() && c.needs_save());
+    assert!(c.retry_save());
+    assert!(!std::fs::read_to_string(&p).unwrap().contains("untold_seq"));
+    assert!(reload().stop_told());
+
+    // A pause under the stop is no new stop; pressing stop again is.
+    let pause = Action::Pause {
+        recipe: "alpha".into(),
+    };
+    c.apply(&pause, "p1", at(2)).unwrap();
+    assert!(c.stop_told());
+    let b = c.apply(&Action::CloseAll, "c1", at(3)).unwrap();
+    assert!(!c.stop_told());
+    assert!(c.note_stop_told(a.seq));
+    assert!(!c.stop_told(), "an older press never tells a newer one");
+    assert!(c.note_stop_told(b.seq) && c.stop_told());
+    // Nothing is noted while a press holds the lock.
+    let held = c.lock();
+    assert!(!c.note_stop_told(b.seq));
+    drop(held);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A state file that cannot be read is a fault, not the owner's old stop: it
+/// is told at every start, and a note never writes over the file.
+#[test]
+fn test_note_stop_told_leaves_an_unreadable_file_alone() {
+    let d = dir();
+    std::fs::create_dir_all(&d).unwrap();
+    let p = d.join("s.json");
+    std::fs::write(&p, "damaged").unwrap();
+    let c = OwnerControl::new();
+    assert!(matches!(c.load(&p, T0), LoadedDoc::Unreadable(_)));
+    assert!(c.is_stopped() && !c.stop_told());
+    assert!(c.note_stop_told(c.seq()) && c.stop_told());
+    assert!(!c.needs_save());
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "damaged");
+    let _ = std::fs::remove_dir_all(&d);
+}

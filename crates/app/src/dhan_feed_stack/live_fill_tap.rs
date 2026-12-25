@@ -509,20 +509,7 @@ impl LiveFillTap {
         if self.closed {
             return false;
         }
-        let shed = (self.shed_total)();
-        if shed != self.shed_seen {
-            self.upstream_lost = self
-                .upstream_lost
-                .saturating_add(shed.wrapping_sub(self.shed_seen));
-            self.shed_seen = shed;
-        }
-        // One loss per change of the down-slot mask (a socket went down or
-        // came back), never per second while one stays down (LF-9 finding 11).
-        let sock = (self.socket_state)();
-        if sock != self.socket_seen {
-            self.socket_seen = sock;
-            self.upstream_lost = self.upstream_lost.saturating_add(1);
-        }
+        self.read_upstream();
         let t = TapTick::from_parsed(tick, best, self.drop_seq(), new_trade, older_trade, volume);
         match self.tx.try_send(t) {
             Ok(()) => {
@@ -544,12 +531,37 @@ impl LiveFillTap {
         }
     }
 
+    /// Counts the frames shed and the main-feed sockets lost or back since
+    /// the last read into the loss total. O(1), two relaxed loads.
+    #[inline]
+    fn read_upstream(&mut self) {
+        let shed = (self.shed_total)();
+        if shed != self.shed_seen {
+            self.upstream_lost = self
+                .upstream_lost
+                .saturating_add(shed.wrapping_sub(self.shed_seen));
+            self.shed_seen = shed;
+        }
+        // One loss per change of the down-slot mask (a socket went down or
+        // came back), never per second while one stays down (LF-9 finding 11).
+        let sock = (self.socket_state)();
+        if sock != self.socket_seen {
+            self.socket_seen = sock;
+            self.upstream_lost = self.upstream_lost.saturating_add(1);
+        }
+    }
+
     /// Wakes the chain thread when a tick was queued since the last call.
     /// Called ONCE per frame, after the frame walk, so a frame costs at most
     /// one [`ChainWake::wake`] (one unpark on the idle-to-busy edge) however
     /// many ticks it queued. No tick is stranded: every push precedes this
-    /// `SeqCst` load in program order (see [`ChainWake`]). O(1): one branch
-    /// when nothing was queued.
+    /// `SeqCst` load in program order (see [`ChainWake`]).
+    ///
+    /// A frame that queued nothing reads the upstream losses instead (owner,
+    /// 2026-12-25, Quote 69 row 14). No tick folds before 09:15:00, so no
+    /// [`Self::offer`] runs then, and a socket that dropped and came back at
+    /// 09:10 used to be counted with the first trade after the open, as if the
+    /// session had lost it. O(1): two relaxed loads on such a frame.
     #[inline]
     pub fn flush_wake(&mut self) {
         if self.wake_pending {
@@ -557,6 +569,9 @@ impl LiveFillTap {
             if let Some(w) = self.wake.as_deref() {
                 w.wake();
             }
+        } else if !self.closed {
+            self.read_upstream();
+            self.publish_loss();
         }
     }
 
@@ -566,6 +581,9 @@ impl LiveFillTap {
     #[inline(never)]
     fn on_closed(&mut self) {
         self.closed = true;
+        if tickvault_storage::hot_path_telemetry::is_shutting_down() {
+            return; // a planned stop ends the chain first
+        }
         tracing::error!(
             code = ErrorCode::OrderReady01GateRefused.code_str(),
             source = "live_fill_tap_closed",
@@ -824,6 +842,36 @@ mod tests {
     static SOCKETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     fn sockets_now() -> u64 {
         SOCKETS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    static PRE_OPEN_SOCKETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    fn pre_open_sockets_now() -> u64 {
+        PRE_OPEN_SOCKETS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Quote 69 row 14: before 09:15:00 no tick folds, so only the frame's
+    /// flush can tell the chain that a socket dropped and came back. The first
+    /// tick after the open then names no new loss.
+    #[test]
+    fn test_regression_flush_wake_publishes_a_loss_of_a_frame_that_queued_nothing() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (tx, mut rx) = live_fill_tap_ring(4);
+        let loss = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut tap = LiveFillTap::with_sources(tx, || 0, pre_open_sockets_now)
+            .with_loss_out(std::sync::Arc::clone(&loss));
+        tap.flush_wake();
+        assert_eq!(loss.load(Relaxed), 0);
+        PRE_OPEN_SOCKETS.store((1u64 << 32) | 1, Relaxed);
+        tap.flush_wake();
+        assert_eq!(loss.load(Relaxed), 1, "down, told without any tick");
+        PRE_OPEN_SOCKETS.store(2u64 << 32, Relaxed);
+        tap.flush_wake();
+        tap.flush_wake();
+        assert_eq!(loss.load(Relaxed), 2, "back, counted once");
+        let p = parsed(1, 10.0, 100, 1);
+        assert!(tap.offer(&p, None, true, false, TapVolume::default()));
+        assert_eq!(rx.try_recv().map(|t| t.drop_seq), Some(2));
+        assert_eq!(loss.load(Relaxed), 2, "the open adds no loss");
     }
 
     /// LF-6b review finding 1, as LF-9 finding 11 bounds it: one of two

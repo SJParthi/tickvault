@@ -21,8 +21,11 @@
 //!    by `RequestCode 17` — zero duplicate-17 (`804`), zero dark `INDIA VIX`
 //!    during `15:41–15:45`.
 
+#[path = "cas_refusal.rs"]
+mod refusal;
+
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use tickvault_common::constants::{
@@ -36,10 +39,13 @@ use tracing::{error, info, warn};
 
 use super::{
     ConnEvent, ConnectionSupervisor, DhanFeedSocket, DrainThrottle, FrameSink, SubscribeGuard,
-    SubscribeInstrument, SupervisorAction, TOPUP_WIRE_BUDGET, await_write, read_until,
-    rotation_halted,
+    SubscribeInstrument, SupervisorAction, TOPUP_WIRE_BUDGET, await_write,
+    main_feed_overflow_widen_permitted, read_until,
 };
 use crate::websocket::pool_budget::DhanEndpointType;
+
+pub(super) use refusal::AuctionOnSocket;
+pub use refusal::cas_plan_refusal_signalled;
 
 /// Inter-batch pacing between 100-instrument CAS subscribe/unsubscribe frames
 /// (matches the 25 ms pacing of initial & in-place subscribe writes).
@@ -65,6 +71,33 @@ static CAS_OVERLAY_LIVE_LEN: AtomicU64 = AtomicU64::new(0);
 /// scheduler can cap/trim gracefully on `full_master` fallback boots without
 /// tripping all-or-nothing `REASON_ABOVE_CAP`.
 static SOCKET0_CONTINUOUS_LEN: AtomicU64 = AtomicU64::new(0);
+
+/// IST day whose reconnect replay was dropped while the main feed was still
+/// recovering from an 805 (`0` = none). The scheduler takes it and subscribes
+/// again once the feed has recovered. Per reconnect, never per frame.
+static CAS_REPLAY_HALTED_DAY: AtomicU32 = AtomicU32::new(0);
+
+/// Whether a replay of `session_day_ist` was dropped for an 805 since the last
+/// call; taking it clears it. O(1), one compare-and-swap.
+#[must_use]
+pub fn take_cas_replay_halted(session_day_ist: u32) -> bool {
+    session_day_ist != 0
+        && CAS_REPLAY_HALTED_DAY
+            .compare_exchange(session_day_ist, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+}
+
+/// Whether an 805 keeps the closing-auction subscribe off Socket 0 right now.
+///
+/// This read `rotation_halted()` until 2026-12-24, the DEPTH breaker, which
+/// nothing clears for the rest of the process: one 805 in the morning, healed
+/// within minutes, cancelled the whole auction. The question here is only
+/// whether the main feed itself has recovered. Tested in
+/// `tests/cas_after_805_recovery.rs`, which has a process of its own: an 805
+/// halts every depth change of the process it is seen in. O(1), one load.
+fn halted_by_805() -> bool {
+    !main_feed_overflow_widen_permitted()
+}
 
 #[inline]
 const fn pack_abort_state(day: u32, code: u16) -> u64 {
@@ -130,6 +163,7 @@ pub fn reset_cas_aborted_session_day_for_test() {
     CAS_ABORT_STATE.store(0, Ordering::Release);
     CAS_OVERLAY_LIVE_LEN.store(0, Ordering::Release);
     SOCKET0_CONTINUOUS_LEN.store(0, Ordering::Release);
+    CAS_REPLAY_HALTED_DAY.store(0, Ordering::Release);
 }
 
 /// Result of a [`super::LiveSubscriptionCommand::CasSubscribe`] or `CasUnsubscribe`.
@@ -159,6 +193,7 @@ impl CasOutcome {
     pub const REASON_ABOVE_CAP: &'static str = "above_cap";
     pub const REASON_ABORTED_804: &'static str = "aborted_804";
     pub const REASON_RESPAWN_USED: &'static str = "respawn_used";
+    /// The main feed has not recovered from an 805 yet; ask again later.
     pub const REASON_HALTED_805: &'static str = "halted_805";
     pub const REASON_EXPIRED: &'static str = "expired";
     pub const REASON_INVALID_SEGMENT: &'static str = "invalid_segment";
@@ -276,7 +311,11 @@ impl CasOverlayState {
     /// active CAS overlay (so non-Socket-0 disconnects can never clobber Socket 0).
     /// If Socket 0 received `804`, `805`, or `806` while CAS was active or within
     /// its 30s grace window, atomically latches `(session_day_ist, code)` and
-    /// clears `active` BEFORE one-shot respawn so continuous feed recovers clean.
+    /// clears `active`, so whatever brings the socket back carries the
+    /// continuous set only. After `804` that is the one-shot respawn, after
+    /// `805` the overflow probe, after `806` the one redial of
+    /// `cas_refusal` (scope lock 2026-12-25); the latch here covers that session
+    /// day, the app's file the days after it.
     pub(super) fn on_disconnect(
         &mut self,
         disconnect_code: Option<u16>,
@@ -754,7 +793,7 @@ where
         );
         return None;
     }
-    if rotation_halted() {
+    if halted_by_805() {
         answer_cas(
             ack,
             CasOutcome::Refused {
@@ -827,6 +866,7 @@ where
     cas_overlay.expires_at = Some(expires_at);
     cas_overlay.armed_for_804_until = Some(now + CAS_804_GRACE);
     cas_overlay.active = deduped;
+    supervisor.auction.note_requested(session_day_ist);
 
     let run = subscribe_cas_overlay(
         socket,
@@ -936,6 +976,7 @@ where
 
     let total = cleared.len();
     if total == 0 {
+        supervisor.auction.note_gone();
         answer_cas(
             ack,
             CasOutcome::Unsubscribed {
@@ -984,6 +1025,7 @@ where
         );
         return Some(decided);
     }
+    supervisor.auction.note_gone();
 
     // Dual-model-safe IDX_I restore: cycle overlapping IDX_I instruments
     // through RequestCode 18 (Quote Unsubscribe) -> RequestCode 17 (Quote Subscribe)
@@ -1154,11 +1196,12 @@ where
         publish_overlay_live_len(0);
         return None;
     }
-    if supervisor.respawn_used() || rotation_halted() {
+    if supervisor.respawn_used() || halted_by_805() {
         let cleared = cas_overlay.active.len();
         let reason = if supervisor.respawn_used() {
             CasOutcome::REASON_RESPAWN_USED
         } else {
+            CAS_REPLAY_HALTED_DAY.store(cas_overlay.session_day_ist, Ordering::Release);
             CasOutcome::REASON_HALTED_805
         };
         cas_overlay.active.clear();
@@ -1220,6 +1263,9 @@ where
 
     let total = cas_overlay.active.len();
     cas_overlay.armed_for_804_until = Some(now + CAS_804_GRACE);
+    supervisor
+        .auction
+        .note_requested(cas_overlay.session_day_ist);
     let run = subscribe_cas_overlay(
         socket,
         supervisor,
@@ -1375,9 +1421,9 @@ mod tests {
     use bytes::Bytes;
 
     use crate::websocket::pool_supervisor::{
-        ConnEvent, DisconnectCode, FrameSinkOutcome, LiveSubscriptionCommand, SocketEvent,
-        SocketFailure, TokenRefreshOutcome, TokenRefreshReport, WriteTicket,
-        run_connection_with_commands,
+        ConnEvent, ConnectionExit, DisconnectCode, FrameSinkOutcome, LiveSubscriptionCommand,
+        ParkReason, SocketEvent, SocketFailure, TokenRefreshOutcome, TokenRefreshReport,
+        WriteTicket, run_connection_with_commands,
     };
 
     /// Serializes async tests that touch the process-wide `CAS_ABORTED_SESSION_DAY` atomic.
@@ -1546,6 +1592,17 @@ mod tests {
         let _ = sup.on_event(ConnEvent::DialSucceeded, now);
         let _ = sup.on_event(ConnEvent::SubscribeAcked, now);
         sup
+    }
+
+    #[tokio::test]
+    async fn test_take_cas_replay_halted_is_taken_once_and_only_for_its_own_day() {
+        let _lock = CAS_ASYNC_LOCK.lock().await;
+        reset_cas_aborted_session_day_for_test();
+        assert!(!take_cas_replay_halted(0), "no day is never a note");
+        CAS_REPLAY_HALTED_DAY.store(2026_1224, Ordering::Release);
+        assert!(!take_cas_replay_halted(2026_1225));
+        assert!(take_cas_replay_halted(2026_1224));
+        assert!(!take_cas_replay_halted(2026_1224));
     }
 
     #[tokio::test(start_paused = true)]
@@ -2832,8 +2889,103 @@ mod tests {
         reset_cas_aborted_session_day_for_test();
     }
 
+    /// Scope lock 2026-12-25, row 9. Until then an 806 answering the 15:30
+    /// request parked Socket 0, so index and stock prices ended for the day.
     #[tokio::test(start_paused = true)]
-    async fn test_wave25_apply_cas_subscribe_disconnect_806_park_latches_abort_state() {
+    async fn test_regression_cas_plan_refusal_signalled_and_one_redial_with_normal_prices_only() {
+        const DAY: u32 = 2027_0108;
+        let _lock = CAS_ASYNC_LOCK.lock().await;
+        reset_cas_aborted_session_day_for_test();
+        let (sock, state) = MockCasSocket::new();
+        let sup = ConnectionSupervisor::new(
+            ConnectionSlot {
+                account: DhanAccount::Primary,
+                endpoint: DhanEndpointType::MainFeed,
+                pool_index: 0,
+                global_index: 0,
+            },
+            std::time::Instant::now(),
+        );
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(4);
+        let driver = tokio::spawn(run_connection_with_commands(
+            sock,
+            sup,
+            main_guard(2),
+            Arc::new(DummySink),
+            |_req| async {
+                TokenRefreshReport {
+                    presented: 0,
+                    outcome: TokenRefreshOutcome::NotAttempted,
+                }
+            },
+            Some(cmd_rx),
+        ));
+        let eq = SubscribeInstrument {
+            security_id: 1333,
+            segment: ExchangeSegment::NseEquity,
+        };
+        let subscribe = |ack| LiveSubscriptionCommand::CasSubscribe {
+            instruments: vec![eq],
+            session_day_ist: DAY,
+            expires_at: tokio::time::Instant::now() + Duration::from_secs(600),
+            ack: Some(ack),
+        };
+        let refuse = || {
+            state.lock().expect("lock").recv_events.push_back((
+                Duration::ZERO,
+                SocketEvent::Closed {
+                    code: Some(DisconnectCode::DataApiSubscriptionRequired),
+                },
+            ));
+        };
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        cmd_tx.send(subscribe(ack_tx)).await.expect("asked");
+        assert_eq!(
+            ack_rx.await.expect("ack"),
+            CasOutcome::Applied { subscribed: 1 }
+        );
+
+        // Another test's refusal may still be waiting to be read.
+        let _stale = tokio::time::timeout(Duration::ZERO, cas_plan_refusal_signalled()).await;
+        refuse();
+        assert_eq!(cas_plan_refusal_signalled().await, DAY);
+        // The redial's normal subscribe, after at most its backoff.
+        for _ in 0..600 {
+            if state.lock().expect("lock").calls.len() > 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let normal_only = vec![
+            WireCall::ContSub(2),
+            WireCall::CasSub(1),
+            WireCall::ContSub(2),
+        ];
+        assert_eq!(state.lock().expect("lock").calls, normal_only);
+        assert_eq!(state.lock().expect("lock").connects, 2);
+        assert_eq!(cas_abort_state(), (DAY, DATA_API_NOT_SUBSCRIBED));
+
+        // Asked again the same day: refused before anything reaches the wire.
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        cmd_tx.send(subscribe(ack_tx)).await.expect("asked");
+        assert!(matches!(
+            ack_rx.await.expect("ack"),
+            CasOutcome::Refused { .. }
+        ));
+
+        // A second 806 parks, as every other 806 does.
+        refuse();
+        assert_eq!(
+            driver.await.expect("driver"),
+            ConnectionExit::Parked(ParkReason::FatalDisconnect)
+        );
+        assert_eq!(state.lock().expect("lock").calls, normal_only);
+        assert_eq!(state.lock().expect("lock").connects, 2);
+        reset_cas_aborted_session_day_for_test();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_wave25_apply_cas_subscribe_disconnect_806_redials_and_latches_abort_state() {
         let _lock = CAS_ASYNC_LOCK.lock().await;
         reset_cas_aborted_session_day_for_test();
         let eq = SubscribeInstrument {
@@ -2872,13 +3024,13 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(dec, Some(SupervisorAction::Park { .. })),
-            "disconnect 806 must return SupervisorAction::Park: {dec:?}"
+            matches!(dec, Some(SupervisorAction::SleepThenDial { .. })),
+            "a refused auction request redials the socket once (scope lock 2026-12-25): {dec:?}"
         );
         assert_eq!(
             cas_abort_state(),
             (2026_1213, DATA_API_NOT_SUBSCRIBED),
-            "806 Park during apply_cas_subscribe must latch CAS_ABORT_STATE before on_park clears armed_for_804_until"
+            "806 during apply_cas_subscribe must latch CAS_ABORT_STATE so the redial replays no auction set"
         );
         assert_eq!(overlay.active_len(), 0);
         assert_eq!(cas_overlay_live_len(), 0);

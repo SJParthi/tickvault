@@ -1162,6 +1162,66 @@ pub fn vendor_tape_is_short(bars: &[SideBar], day_start_ist_nanos: i64) -> bool 
         .is_none_or(|last| last < floor)
 }
 
+/// How much later than our own first traded minute a full vendor tape may
+/// begin: half an hour, the slack [`vendor_tape_is_short`] gives its end.
+const VENDOR_TAPE_LATE_START_SECS: i64 = 30 * 60;
+
+/// Our own traded minutes of one instrument after 09:15.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OurMinutes {
+    /// The first of them, IST nanoseconds.
+    pub first_ist_nanos: i64,
+    /// How many there are.
+    pub count: usize,
+}
+
+/// [`OurMinutes`] per `(security_id, segment)`. An index carries no volume, so
+/// all its minutes count. The 09:15 minute is left out: our bar there can hold
+/// only the pre-open auction. O(bars log instruments), once per run, cold.
+#[must_use]
+pub fn our_minutes_by_instrument(
+    live: &[SideBar],
+    day_start_ist_nanos: i64,
+) -> std::collections::BTreeMap<(i64, &str), OurMinutes> {
+    let open = day_start_ist_nanos
+        .saturating_add(SESSION_OPEN_SECS_OF_DAY_IST.saturating_mul(NANOS_PER_SEC));
+    let mut out: std::collections::BTreeMap<(i64, &str), OurMinutes> =
+        std::collections::BTreeMap::new();
+    for b in live.iter().filter(|b| {
+        b.minute_ts_ist_nanos > open && (b.bar.volume != 0 || b.segment == INDEX_SEGMENT)
+    }) {
+        let ours = out
+            .entry((b.security_id, b.segment.as_str()))
+            .or_insert(OurMinutes {
+                first_ist_nanos: b.minute_ts_ist_nanos,
+                count: 0,
+            });
+        ours.first_ist_nanos = ours.first_ist_nanos.min(b.minute_ts_ist_nanos);
+        ours.count = ours.count.saturating_add(1);
+    }
+    out
+}
+
+/// Whether one instrument's vendor tape leaves out most of the day we hold: it
+/// begins more than half an hour after our own first traded minute, or has
+/// fewer than half as many bars as we have traded minutes. `false` when we
+/// hold none, so nothing can be said. O(bars), once per target, cold.
+#[must_use]
+pub fn vendor_tape_misses_our_day(bars: &[SideBar], ours: Option<&OurMinutes>) -> bool {
+    let Some(ours) = ours else {
+        return false;
+    };
+    let latest_start = ours
+        .first_ist_nanos
+        .saturating_add(VENDOR_TAPE_LATE_START_SECS.saturating_mul(NANOS_PER_SEC));
+    let starts_late = bars
+        .iter()
+        .map(|b| b.minute_ts_ist_nanos)
+        .min()
+        .is_none_or(|first| first > latest_start);
+    starts_late || bars.len().saturating_mul(2) < ours.count
+}
+
 /// How one diverged cell's vendor value relates to our own bars (§12.15.17,
 /// a SHADOW measurement: it never changes `cells_diverged` or the verdict).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2376,7 +2436,8 @@ pub struct RunReport {
     /// alone said 815-of-865 without ever saying WHY.
     pub rest_failure_breakdown: RestFailureBreakdown,
     /// Targets whose fetch succeeded but whose tape stops part-way through the
-    /// day ([`vendor_tape_is_short`]). Never also counted in `rest_failures`.
+    /// day ([`vendor_tape_is_short`]) or leaves out most of the day we hold
+    /// ([`vendor_tape_misses_our_day`]). Never also counted in `rest_failures`.
     /// ADDED 2026-12-24: a vendor answer holding half a day for every
     /// instrument had no failed fetch, so the run counted as complete and
     /// released the archive with the afternoon never checked.
@@ -2825,6 +2886,10 @@ pub async fn run_cross_verification(
     )
     .await?;
 
+    let our_minutes = tickvault_storage::off_worker::off_worker(|| {
+        our_minutes_by_instrument(&live, day_start_ist_nanos)
+    });
+
     let mut rest: Vec<SideBar> = Vec::new();
     // The vendor tape, captured as it arrives. Stamped PER TARGET rather than
     // once for the run: this loop runs for up to ten minutes, so a single
@@ -2893,7 +2958,10 @@ pub async fn run_cross_verification(
         {
             Ok((mut bars, faults)) => {
                 vendor_faults.absorb(faults);
-                if vendor_tape_is_short(&bars, day_start_ist_nanos) {
+                let ours = our_minutes.get(&(target.security_id, target.segment.as_str()));
+                if vendor_tape_is_short(&bars, day_start_ist_nanos)
+                    || vendor_tape_misses_our_day(&bars, ours)
+                {
                     rest_short_tapes = rest_short_tapes.saturating_add(1);
                 }
                 let fetched_at_nanos = fetched_at_ist_nanos_now();
@@ -4868,6 +4936,61 @@ mod tests {
         let mut b = bar(o, h, l, c);
         b.volume = v;
         b
+    }
+
+    /// Regression (2026-12-24 audit): a tape holding only the afternoon, or
+    /// only the first and last bars, ends late enough and read as a full day.
+    #[test]
+    fn test_regression_our_minutes_by_instrument_show_vendor_tape_misses_our_day() {
+        let b = bar(10.0, 10.0, 10.0, 10.0);
+        let tape = |from: i64, to: i64| -> Vec<SideBar> {
+            (from / 60..to / 60).map(|m| side(1, m * 60, b)).collect()
+        };
+        let close = 15 * 3_600 + 30 * 60;
+        let live = tape(OPEN, close);
+        let ours = our_minutes_by_instrument(&live, DAY_START_NANOS);
+        let ours = ours.get(&(1, "IDX_I"));
+        assert_eq!(
+            ours,
+            Some(&OurMinutes {
+                first_ist_nanos: minute(OPEN + 60),
+                count: 374
+            }),
+            "09:15 is left out"
+        );
+        let two = [side(1, OPEN, b), side(1, close - 60, b)];
+        for short in [
+            tape(13 * 3_600, close),
+            tape(12 * 3_600, close),
+            two.to_vec(),
+        ] {
+            assert!(
+                !vendor_tape_is_short(&short, DAY_START_NANOS),
+                "the end alone does not show it"
+            );
+            assert!(vendor_tape_misses_our_day(&short, ours));
+        }
+        assert!(!vendor_tape_misses_our_day(&live, ours));
+        // A few minutes missing, or a day we did not hold ourselves.
+        assert!(!vendor_tape_misses_our_day(
+            &tape(OPEN + 1_200, close),
+            ours
+        ));
+        assert!(!vendor_tape_misses_our_day(&two, None));
+        // Only the minutes a stock traded are asked for, and each segment is
+        // its own instrument.
+        let mut quiet = side(1, OPEN + 60, bar_vol(1.0, 1.0, 1.0, 1.0, 0));
+        quiet.segment = "NSE_EQ".to_string();
+        let mut late = side(1, 11 * 3_600, b);
+        late.segment = "NSE_EQ".to_string();
+        let live = [quiet, late, side(1, OPEN + 60, b)];
+        let ours = our_minutes_by_instrument(&live, DAY_START_NANOS);
+        assert_eq!(
+            ours.get(&(1, "NSE_EQ"))
+                .map(|o| (o.first_ist_nanos, o.count)),
+            Some((minute(11 * 3_600), 1))
+        );
+        assert_eq!(ours.get(&(1, "IDX_I")).map(|o| o.count), Some(1));
     }
 
     /// Regression (2026-12-24 audit): Dhan answers for every instrument, but

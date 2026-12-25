@@ -193,6 +193,21 @@ fn test_on_held_on_sent_on_report_answer_what_was_really_booked() {
     assert!(b.on_report(Some(4), 99, 0, 5).is_none());
 }
 
+/// An exit the runtime sent late is booked at another price than the one it
+/// was sent with: the strategy's own profit follows the booked one.
+#[test]
+fn test_on_booked_price_moves_the_profit_to_the_price_really_booked() {
+    let mut b = two();
+    trade(&mut b, 1, order(0, 0, false, Side::Buy, 1), 10_000);
+    b.on_held(2, order(0, 0, true, Side::Sell, 1));
+    b.on_sent(2, -75, Some(10_000));
+    b.on_booked_price(2, 6_000);
+    b.on_booked_price(99, 1);
+    let n = b.on_report(Some(2), 0, 0, 5).expect("answer");
+    assert_eq!(n.avg_price_paise, Some(6_000));
+    assert_eq!(b.score(0).realised_paise, -75 * 4_000);
+}
+
 #[test]
 fn test_on_refused_and_on_ended_leave_the_book_as_it_was() {
     let mut b = two();
@@ -310,18 +325,40 @@ fn test_on_report_a_change_no_order_explains_stops_only_the_owner() {
     trade(&mut b, 1, order(0, 0, false, Side::Buy, 2), 10_000);
     assert!(b.on_report(None, 0, 150, 5).is_none());
     assert_eq!(b.entry_stop(0), None);
-    // A position from before anyone looked: no owner, so no entry for either
-    // and no score, while either may close it.
+}
+
+/// Regression: a fill booked as the chain stopped comes back with no owner
+/// after the start, and no strategy was stopped or charged for it. It is on
+/// nobody's score, so neither opens anything more, while either may close it.
+#[test]
+fn test_regression_on_report_shares_nobody_owns_stop_every_strategy() {
+    let unsure = Some("strategy_book_unsure");
     let mut b = two();
     assert!(b.on_report(None, 2, -75, 5).is_none());
-    assert_eq!(b.judge_entry(0, 2), Err(REASON_HELD_UNKNOWN));
+    assert_eq!((b.entry_stop(0), b.entry_stop(1)), (unsure, unsure));
+    assert_eq!(b.judge_entry(0, 2), Err("strategy_book_unsure"));
+    assert!(b.held[2].busy && b.held[2].owner == NO_OWNER);
     assert_eq!(b.judge_exit(1, 2), Ok(()));
     b.on_held(3, order(1, 2, true, Side::Buy, 1));
+    assert!(!b.awaits_report());
     b.on_sent(3, 75, Some(500));
+    assert!(b.awaits_report());
     let n = b.on_report(Some(3), 2, 0, 5).expect("answer");
+    assert!(!b.awaits_report());
     assert_eq!((n.outcome, n.net_lots), (OrderOutcome::Filled, 0));
     assert_eq!(b.score(1).realised_paise, 0, "its cost was never known");
-    assert_eq!(b.judge_entry(0, 2), Ok(()));
+    assert!(!b.held[2].busy, "the contract is free again");
+    assert_eq!(b.entry_stop(1), unsure, "all day");
+    // Known to be nobody's (its strategy is not loaded now): closing a part
+    // of it is no news, more of it is.
+    let mut a = two();
+    trade(&mut a, 1, order(0, 0, false, Side::Buy, 2), 10_000);
+    let mut b = books_of(&[member("b", 10_000)]);
+    b.restore(&a.saved());
+    assert!(b.on_report(None, 0, 75, 5).is_none());
+    assert_eq!(b.entry_stop(0), None);
+    assert!(b.on_report(None, 0, 150, 5).is_none());
+    assert_eq!(b.entry_stop(0), unsure);
 }
 
 #[test]

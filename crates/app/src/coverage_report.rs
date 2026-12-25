@@ -22,6 +22,7 @@
 //! | `unanswered` | queued to a socket that never confirmed, and nothing arrived (both reads were there to show it) |
 //! | `dropped_mid_day` | recorded for part of the day only: a later start did not subscribe it again |
 //! | `nothing_received` | on a socket all day, no candle and no stored packet |
+//! | `no_candle` | a stock or index on a socket that sent packets and has no candle all day: a miss, unlike a far strike |
 //! | `late` | on a socket only after the 09:15 open, so its missing morning is ours |
 //! | `no_trade` | sent packets, never traded: normal for a far strike |
 //! | `ok` | subscribed before the open, and it traded |
@@ -33,8 +34,9 @@
 //! # The verdict
 //!
 //! `short` when anything wanted was not recorded for the whole session (a
-//! `late` instrument lost its morning, and a cut Nifty Total Market list left
-//! its stocks out), `partial` when nothing was found missing but an input was,
+//! `late` instrument lost its morning, a cut Nifty Total Market list left its
+//! stocks out, strikes cut for lack of room were never asked for), `partial`
+//! when nothing was found missing but an input was,
 //! `clean` only when every input was there and nothing was missing. A missing
 //! input is never read as "nothing missing". Without the Nifty Total Market
 //! list the stocks come from the other lists, so which ones were left out is
@@ -63,7 +65,7 @@ use tickvault_common::feed::Feed;
 use tickvault_common::segment::segment_code_to_str;
 use tickvault_storage::instrument_coverage_persistence::InstrumentCoverageRow;
 
-use crate::contract_coverage::{ContractDayRecord, ContractEntry, CoverageKey, SentState};
+use crate::contract_coverage::{ContractDayRecord, ContractEntry, CoverageKey, RoomUse, SentState};
 use crate::contract_underlying_map::contract_label;
 use crate::coverage_names::{ListState, NamesRecord};
 use crate::dhan_contract_universe::{ContractRow, FULL_CHAIN_INDEX_UNDERLYINGS};
@@ -128,6 +130,9 @@ pub enum CoverageState {
     DroppedMidDay,
     /// On a socket, nothing stored.
     NothingReceived,
+    /// A spot instrument on a socket with no candle all day, whatever else it
+    /// sent.
+    NoCandle,
     /// On a socket after the open.
     Late,
     /// Packets, no trade.
@@ -147,6 +152,7 @@ impl CoverageState {
             Self::Unanswered => "unanswered",
             Self::DroppedMidDay => "dropped_mid_day",
             Self::NothingReceived => "nothing_received",
+            Self::NoCandle => "no_candle",
             Self::Late => "late",
             Self::NoTrade => "no_trade",
             Self::Ok => "ok",
@@ -163,6 +169,7 @@ impl CoverageState {
                 | Self::Unanswered
                 | Self::DroppedMidDay
                 | Self::NothingReceived
+                | Self::NoCandle
                 | Self::Late
         )
     }
@@ -179,7 +186,8 @@ pub struct CoverageCounts {
     pub not_subscribed: usize,
     /// Recorded for part of the day only.
     pub dropped: usize,
-    /// On a socket, nothing stored.
+    /// On a socket, nothing stored; for a spot instrument also packets and no
+    /// candle.
     pub nothing_received: usize,
     /// On a socket after the open.
     pub late: usize,
@@ -195,7 +203,7 @@ impl CoverageCounts {
         match state {
             CoverageState::NotSubscribed | CoverageState::Unanswered => self.not_subscribed += 1,
             CoverageState::DroppedMidDay => self.dropped += 1,
-            CoverageState::NothingReceived => {
+            CoverageState::NothingReceived | CoverageState::NoCandle => {
                 self.subscribed += 1;
                 self.nothing_received += 1;
             }
@@ -269,6 +277,9 @@ pub struct CoverageReport {
     pub verdict: CoverageVerdict,
     /// Every input that was missing or cut short, in a fixed order.
     pub gaps: Vec<&'static str>,
+    /// Set when authorised strikes were left out because the sockets were
+    /// full. They were never chosen, so no count below holds them.
+    pub strikes_cut: Option<RoomUse>,
     /// Option contracts.
     pub options: CoverageCounts,
     /// Spot instruments.
@@ -343,6 +354,18 @@ impl Evidence<'_> {
             (Some(false), Some(true)) => CoverageState::NoTrade,
         }
     }
+
+    /// [`Self::judge`] for a stock or an index. Unlike a far strike it trades
+    /// every day, so no candle is a miss whatever packet it sent: the one that
+    /// answers the morning's subscribe carries an earlier day's trade and
+    /// comes even when nothing follows. The candles alone settle it.
+    fn judge_spot(&self, key: CoverageKey, entry: Option<ContractEntry>) -> CoverageState {
+        match self.judge(key, entry) {
+            CoverageState::NoTrade => CoverageState::NoCandle,
+            CoverageState::Unknown if self.candles.is_some() => CoverageState::NoCandle,
+            other => other,
+        }
+    }
 }
 
 /// Builds one day's report. Pure: O(contract file + chosen + spot list), one
@@ -358,6 +381,10 @@ pub fn build_coverage(inputs: &CoverageInputs<'_>) -> CoverageReport {
         day: inputs.day,
         verdict: CoverageVerdict::Partial,
         gaps: input_gaps(inputs),
+        strikes_cut: inputs
+            .record
+            .and_then(|r| r.room)
+            .filter(|room| room.is_cut()),
         options: CoverageCounts::default(),
         spots: CoverageCounts::default(),
         underlyings: BTreeMap::new(),
@@ -385,7 +412,7 @@ pub fn build_coverage(inputs: &CoverageInputs<'_>) -> CoverageReport {
     let cut_list = inputs
         .names
         .is_some_and(|n| n.spot_list_as_used() == Some(ListState::Short));
-    report.verdict = if missed > 0 || cut_list {
+    report.verdict = if missed > 0 || cut_list || report.strikes_cut.is_some() {
         CoverageVerdict::Short
     } else if report.gaps.is_empty() {
         CoverageVerdict::Clean
@@ -507,7 +534,7 @@ fn judge_spots(inputs: &CoverageInputs<'_>, evidence: Evidence<'_>, report: &mut
             continue;
         }
         let entry = on_wire(spot.key);
-        let state = evidence.judge(spot.key, entry);
+        let state = evidence.judge_spot(spot.key, entry);
         report.spots.add(state);
         if state.is_named() {
             report.spot_names.push(NamedInstrument {
@@ -602,6 +629,18 @@ fn describe(named: &NamedInstrument) -> String {
     }
 }
 
+/// One line for strikes that were never asked for because the sockets were full.
+fn describe_cut(room: RoomUse) -> String {
+    let kept = room.strikes_each_side.map_or_else(
+        || "contracts left out".to_owned(),
+        |kept| format!("strikes cut to {kept} each side"),
+    );
+    format!(
+        "{kept} for lack of room, {} contracts dropped outright",
+        room.dropped
+    )
+}
+
 /// The page a person reads: what we wanted, what we got, what we missed.
 /// Plain text. Pure, O(names printed + underlyings).
 #[must_use]
@@ -623,6 +662,9 @@ pub fn render_page(report: &CoverageReport, names: Option<&NamesRecord>) -> Stri
             &mut out,
             format_args!("Could not be checked: {}", report.gaps.join(", ")),
         );
+    }
+    if let Some(room) = report.strikes_cut {
+        line(&mut out, format_args!("{}", describe_cut(room)));
     }
     out.push('\n');
     print_counts(&mut out, "Options", &report.options, report.options_read());
@@ -778,6 +820,12 @@ pub fn table_rows(
         let mut row = blank("total", kind);
         row.state = report.verdict.as_str();
         row.detail = report.gaps.join(",");
+        if kind == "option"
+            && let Some(room) = report.strikes_cut
+        {
+            let comma = if row.detail.is_empty() { "" } else { "," };
+            row.detail = format!("{}{comma}{}", describe_cut(room), row.detail);
+        }
         // A side that could not be read keeps -1, never a row of zeros.
         rows.push(if read { with_counts(row, counts) } else { row });
     }

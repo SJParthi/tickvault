@@ -38,10 +38,9 @@
 //!
 //! # Why triggering it early is safe
 //!
-//! This module adds NO deletion logic and changes NO retention bound. The
-//! sweep it wakes deletes exactly what the timer would have deleted — segments
-//! past their age or byte cap — just sooner. A pressure-triggered pass can
-//! therefore never remove anything the scheduled pass would have kept.
+//! This module adds NO deletion logic. The sweep it wakes reads the disk for
+//! itself and deletes exactly what the timer's pass would have deleted at that
+//! moment, just sooner.
 //!
 //! # Why the floor exists
 //!
@@ -49,7 +48,19 @@
 //! many polls. Without a floor, every poll would wake the sweep and turn a
 //! 6-hourly cold path into a hot loop against a struggling disk — trading one
 //! failure for another. [`RECLAIM_MIN_INTERVAL_SECS`] bounds it: at most one
-//! pressure-triggered sweep per minute, however often pressure is reported.
+//! pressure-triggered sweep per minute, however often pressure is reported. A
+//! request inside that minute is DELAYED to its end ([`wait_for_next_sweep`]),
+//! never dropped: the uploader asks right after it has made segments
+//! deletable, so the late sweep is the one that frees space.
+//!
+//! # What an early sweep can free
+//!
+//! Since operator Quote 69 (2026-12-25) free space is an input: past 75% used
+//! the sweep takes raw log segments oldest first, before their age and under
+//! the folder caps, until the disk is back at that line
+//! (`ws_frame_spill::pressure_prune`). It still frees nothing from segments
+//! the database has not taken, that have no verified S3 copy, or that hold
+//! order-book rows still to be written.
 //!
 //! # Complexity
 //!
@@ -59,7 +70,7 @@
 
 use std::sync::LazyLock;
 use tokio::sync::Notify;
-use tokio::time::Duration;
+use tokio::time::{Duration, Instant};
 
 /// Smallest gap between two PRESSURE-triggered sweeps.
 ///
@@ -112,13 +123,45 @@ pub fn should_honor_reclaim(last_run_secs: Option<u64>, now_secs: u64, floor_sec
 /// Wait for either the scheduled interval or a pressure request.
 ///
 /// Returns `true` when a pressure request woke it, `false` when the scheduled
-/// interval elapsed — the caller uses that to apply the floor only to
-/// pressure-triggered passes, never to the scheduled one.
+/// interval elapsed. No floor: the sweep loop uses [`wait_for_next_sweep`].
 pub async fn wait_for_reclaim_or(interval: Duration) -> bool {
+    pressed_within(&RECLAIM_NOW, interval).await
+}
+
+/// `true` when `signal` fired before `interval` elapsed.
+async fn pressed_within(signal: &Notify, interval: Duration) -> bool {
     tokio::select! {
         () = tokio::time::sleep(interval) => false,
-        () = RECLAIM_NOW.notified() => true,
+        () = signal.notified() => true,
     }
+}
+
+/// Waits until the reclaim sweep must run again: after `interval`, or on a
+/// pressure request, at least [`RECLAIM_MIN_INTERVAL_SECS`] after the last
+/// sweep pressure asked for (`last_pressure_sweep`, kept by the caller and set
+/// here). The caller sweeps every time this returns.
+pub async fn wait_for_next_sweep(last_pressure_sweep: &mut Option<Instant>, interval: Duration) {
+    next_sweep_on(&RECLAIM_NOW, last_pressure_sweep, interval).await;
+}
+
+/// [`wait_for_next_sweep`] on any signal. O(1).
+async fn next_sweep_on(signal: &Notify, last: &mut Option<Instant>, interval: Duration) {
+    if !pressed_within(signal, interval).await {
+        return;
+    }
+    if let Some(previous) = *last
+        && !should_honor_reclaim(
+            Some(0),
+            previous.elapsed().as_secs(),
+            RECLAIM_MIN_INTERVAL_SECS,
+        )
+    {
+        // Counts the requests the floor made wait.
+        metrics::counter!("tv_reclaim_floored_total").increment(1);
+        tokio::time::sleep_until(previous + Duration::from_secs(RECLAIM_MIN_INTERVAL_SECS)).await;
+    }
+    *last = Some(Instant::now());
+    metrics::counter!("tv_reclaim_pressure_sweeps_total").increment(1);
 }
 
 /// Process-global wake for the raw-frame S3 uploader (plan item 45e-1).
@@ -136,8 +179,9 @@ static RAW_UPLOAD_NOW: LazyLock<Notify> = LazyLock::new(Notify::new);
 
 /// Ask the raw-frame uploader to run now, inside the trading session too.
 ///
-/// Called by the disk-pressure loop beside [`request_reclaim`]. Never blocks
-/// and never fails; a request with no waiter is stored as one permit.
+/// Called by the disk-pressure loop beside [`request_reclaim`], and alone on a
+/// poll that holds or skips its pass at 90% used or more. Never blocks and never
+/// fails; a request with no waiter is stored as one permit.
 pub fn request_raw_upload() {
     RAW_UPLOAD_NOW.notify_one();
 }
@@ -156,6 +200,10 @@ pub async fn wait_for_raw_upload_or(interval: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Held by every test that waits on the process-wide `RECLAIM_NOW`, so
+    /// one cannot take another's request.
+    static ONE_WAITER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[test]
     fn should_honor_reclaim_always_honours_the_first_request() {
@@ -214,6 +262,7 @@ mod tests {
 
     #[tokio::test]
     async fn request_reclaim_wakes_wait_for_reclaim_or_before_the_interval() {
+        let _one = ONE_WAITER.lock().await;
         // The whole point: a request must win against a long interval.
         request_reclaim();
         let woke_by_pressure = wait_for_reclaim_or(Duration::from_secs(3600)).await;
@@ -226,12 +275,58 @@ mod tests {
 
     #[tokio::test]
     async fn wait_for_reclaim_or_still_fires_the_interval_with_no_request() {
+        let _one = ONE_WAITER.lock().await;
         let woke_by_pressure = wait_for_reclaim_or(Duration::from_millis(1)).await;
         assert!(
             !woke_by_pressure,
             "with no request pending the scheduled interval must still elapse — \
              the timer is the floor of the guarantee, not an optimisation"
         );
+    }
+
+    /// Two requests 5 s apart are two sweeps, the second a full minute after
+    /// the first: neither run at once nor dropped. A signal of its own, so no
+    /// other test races it.
+    #[tokio::test(start_paused = true)]
+    async fn test_regression_a_request_inside_the_floor_is_delayed_not_run_or_dropped() {
+        let signal = Notify::new();
+        let long = Duration::from_secs(21_600);
+        let floor = Duration::from_secs(RECLAIM_MIN_INTERVAL_SECS);
+        let start = Instant::now();
+        let mut last = None;
+
+        signal.notify_one();
+        next_sweep_on(&signal, &mut last, long).await;
+        assert_eq!(start.elapsed(), Duration::ZERO, "the first one runs now");
+
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        signal.notify_one();
+        next_sweep_on(&signal, &mut last, long).await;
+        let second = start.elapsed();
+        assert!(second >= floor, "{second:?}");
+        assert!(second < floor + Duration::from_secs(1), "{second:?}");
+
+        // Nothing more was asked for: the next sweep is the scheduled one,
+        // which the floor never touches.
+        next_sweep_on(&signal, &mut last, long).await;
+        assert!(start.elapsed() >= second + long);
+
+        // Past the floor a request runs at once again.
+        let before = Instant::now();
+        signal.notify_one();
+        next_sweep_on(&signal, &mut last, long).await;
+        assert_eq!(before.elapsed(), Duration::ZERO);
+    }
+
+    /// The sweep loop's wait listens to [`request_reclaim`] and remembers when
+    /// pressure last ran it.
+    #[tokio::test]
+    async fn test_wait_for_next_sweep_wakes_on_a_request() {
+        let _one = ONE_WAITER.lock().await;
+        request_reclaim();
+        let mut last = None;
+        wait_for_next_sweep(&mut last, Duration::from_secs(3600)).await;
+        assert!(last.is_some());
     }
 
     #[tokio::test]

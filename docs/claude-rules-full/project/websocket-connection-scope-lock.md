@@ -9848,3 +9848,16 @@ The same packet overwrote yesterday's close, the baseline of the percent column,
 **REJECT:** dropping a stock that has options because the website's list does not match it; taking its id from a name match with that list; adding stocks without options, or BSE stocks, under this quote; writing an added stock into an index's membership; adding one without naming it in the log; exceeding the socket caps; a new page or alarm.
 
 "Any such PR MUST be rejected in review even if the operator approves verbally — the operator must update this section FIRST with a dated quote."
+
+---
+
+## 2026-12-25 — A REFUSED CLOSING-AUCTION REQUEST NEVER COSTS THE NORMAL PRICES; A SPECIAL SESSION ENDS AT ITS OWN END
+
+Owner, 2026-12-25 IST, verbatim: "Yes to all". He was asked to approve a numbered list of 15 decisions, each with its reason, that came out of the night audit of 24 to 25 December 2026. The words of the rows recorded here are quoted from that list.
+
+| # | What the owner approved | What it means here |
+|---|---|---|
+| 9 | "If Dhan refuses the closing auction, reconnect once with normal prices only" | When code 806 arrives on a socket while the closing-auction set is requested or live on it, that socket redials ONCE with only its normal instruments, the auction is given up for the day, and the later days do not ask again until the owner confirms the plan (a persisted latch, named in one coded line). An 806 at any other time, or a second one after that redial, parks as before |
+| 15 | "On short or special trading days, candles and practice trades follow that day's own closing time" | On a date whose published session (the calendar's special session) ends before 15:30 IST or starts after it, the fold takes trades only inside that session, its last candles end at the session's own end, the official-close rule starts from that end, and paper square-off and last entry are counted back from it. Ordinary days, raw ticks and the WAL are unchanged |
+
+**REJECT:** a redial after 806 outside a closing-auction request, or more than one; asking for the auction again before the owner confirms; changing an ordinary day's candle grid, the 09:15 start or the 15:40 official-close rule on an ordinary day; dropping a raw tick because it is outside a special session.

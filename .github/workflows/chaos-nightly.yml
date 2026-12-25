@@ -1,7 +1,7 @@
 # =============================================================================
 # tickvault — Chaos Test Suite (Weekly)
 # =============================================================================
-# Runs every chaos test function in the `chaos_*` test files (19 files on
+# Runs every chaos test function in the `chaos_*` test files (21 files on
 # 2026-12-24; count them, this number goes stale) that exercise:
 #
 # 1. QuestDB outage / pause / sigkill / disk-full
@@ -10,12 +10,19 @@
 # 4. Mock WS server end-to-end
 #
 # HONESTY NOTE (rewritten 2026-12-24): NO test here proves the database
-# writers survive a PROLONGED QuestDB outage. The one test that pauses the real
-# QuestDB (chaos_cascade_triple_failure.rs) writes only to the raw frame log,
-# which has no QuestDB client. The manual "include prolonged-outage tests"
+# writers survive a PROLONGED QuestDB outage. chaos_questdb_kill_mid_write.rs
+# pauses and kills the real QuestDB under the tick, book and candle writers,
+# for seconds, not hours; chaos_cascade_triple_failure.rs pauses it under the
+# raw frame log, which has no QuestDB client. The manual "include prolonged-outage tests"
 # switch was removed the same day: it set TV_SLOW_CHAOS, which no test ever
 # read, so a run with it on was identical to a run without it. The unread
 # TV_METRICS_PORT and TV_QUESTDB_HTTP_URL variables went with it.
+#
+# Added later on 2026-12-24: chaos_questdb_pause_rows.rs (storage) pauses the
+# real QuestDB for under a minute while ticks, repeat quotes, order-book rows
+# and candles are written, and counts every row back exactly once. Its
+# order-book half needs over 17 GiB free on the runner and prints a warning
+# when it has to leave that out.
 #
 # Why weekly (not every push):
 # - Each test spins up Docker compose, runs Rust tests, tears down.
@@ -111,7 +118,6 @@ jobs:
           set -euo pipefail
           {
             docker compose -f deploy/docker/docker-compose.yml up -d
-            echo "Waiting for QuestDB to be ready..."
             # Readiness probe = the same SELECT 1 /exec probe the app's own
             # wait_for_questdb_ready boot gate uses (boot_probe.rs,
             # BOOT-01/BOOT-02). QuestDB 9.x serves NO /status on the :9000
@@ -148,10 +154,12 @@ jobs:
 
       - name: Run chaos tests (--include-ignored)
         id: chaos
-        # 2026-11-07: the one ignored chaos test (the QuestDB pause in
-        # chaos_cascade_triple_failure.rs) FAILS instead of skipping when the
-        # stack is not running, and probes this address to prove the pause
-        # really took QuestDB down and that it came back.
+        # 2026-11-07: the ignored real-QuestDB chaos tests (the pause in
+        # chaos_cascade_triple_failure.rs and, since 2026-12-24,
+        # chaos_questdb_pause_rows.rs and chaos_questdb_kill_mid_write.rs)
+        # FAIL instead of skipping when the stack is not running, and probe
+        # this address to prove the pause or kill really took QuestDB down
+        # and that it came back.
         env:
           TV_QDB_REAL_HTTP: 127.0.0.1:9000
           TV_QDB_REAL_REQUIRED: '1'
@@ -160,8 +168,8 @@ jobs:
           # `--include-ignored`, NOT `--ignored` (corrected 2026-08-18).
           #
           # In libtest, `--ignored` runs ONLY the ignored tests; it EXCLUDES
-          # every normal one. Across all 11 `chaos_*.rs` files there is exactly
-          # ONE `#[ignore]` attribute today (chaos_cascade_triple_failure.rs),
+          # every normal one. Across all 11 `chaos_*.rs` files there was exactly
+          # ONE `#[ignore]` attribute that day (chaos_cascade_triple_failure.rs),
           # and that test's body self-skipped when the stack was unreachable
           # (since 2026-11-07 the env above makes that a failure). So
           # this lane was running ONE test that could return immediately while
@@ -202,6 +210,21 @@ jobs:
           TV_QDB_REAL_HTTP: 127.0.0.1:9000
           TV_QDB_REAL_REQUIRED: '1'
         run: cargo test -p tickvault-storage --lib tg4_archiver_export_contention -- --ignored --nocapture 2>&1 | tee -a /tmp/chaos.log
+
+      - name: Deploy put-back vs a real systemd
+        # 2026-12-24: every other test of the deploy's put-back fakes systemd.
+        # This installs the live unit's restart rules on the runner, lets a bad
+        # build crash-loop into the start limit and checks that the good build
+        # comes back, once through the deploy's own tool and once through
+        # tickvault-restore.service. It needs root, so cargo starts the test
+        # program through sudo (the build itself stays with the normal user);
+        # the test refuses any machine but a fresh GitHub runner. The run line
+        # is paid by one progress echo above.
+        if: ${{ !cancelled() && (steps.chaos.outcome == 'success' || steps.chaos.outcome == 'failure') }}
+        shell: bash
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+        run: cargo test -p tickvault-app --test deploy_real_systemd -- --ignored --nocapture 2>&1 | tee -a /tmp/chaos.log
 
       - name: Tear down Docker compose stack
         if: always()

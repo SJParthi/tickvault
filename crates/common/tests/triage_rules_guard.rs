@@ -1,8 +1,8 @@
 //! Phase 6 of `.claude/plans/active-plan.md` — triage rules YAML guard.
 //!
 //! `.claude/triage/error-rules.yaml` is the runtime classifier used by
-//! both the Claude `/loop` prompt and the shell hook
-//! `.claude/hooks/error-triage.sh`. If the YAML drifts out of sync with
+//! both the Claude `/loop` prompt and `make triage-dry-run`
+//! (`crates/tickvault-logs-mcp/src/triage.rs`). If the YAML drifts out of sync with
 //! the enum OR points at non-existent scripts/runbooks, the triage
 //! daemon silently does nothing — exactly the failure mode the whole
 //! zero-touch plan is trying to prevent.

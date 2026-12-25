@@ -87,16 +87,6 @@ http_port = 9000
 pg_port = 8812
 ilp_port = 9009
 
-[websocket]
-ping_interval_secs = 10
-pong_timeout_secs = 10
-max_consecutive_pong_failures = 2
-reconnect_initial_delay_ms = 500
-reconnect_max_delay_ms = 30000
-reconnect_max_attempts = 10
-subscription_batch_size = 100
-connection_stagger_ms = 10000
-
 [network]
 request_timeout_ms = 10000
 websocket_connect_timeout_ms = 10000
@@ -188,9 +178,17 @@ fn test_config_toml_deserializes_all_sections() {
     assert_eq!(config.trading.nse_holidays.len(), 10);
     assert_eq!(config.dhan.rest_api_base_url, "https://api.dhan.co/v2");
     assert_eq!(config.questdb.http_port, 9000);
-    assert_eq!(config.websocket.subscription_batch_size, 100);
     assert_eq!(config.network.retry_max_attempts, 5);
     assert_eq!(config.token.token_validity_hours, 24);
+    assert_eq!(config.api.port, 3001);
+}
+
+/// The `[websocket]` section was removed on 2026-12-24 because nothing read
+/// it. A config file that still carries one must keep loading.
+#[test]
+fn test_regression_a_leftover_websocket_section_is_ignored_not_an_error() {
+    let old = format!("{VALID_CONFIG_TOML}\n[websocket]\nping_interval_secs = 0\n");
+    let config: ApplicationConfig = toml::from_str(&old).expect("an old config must still load");
     assert_eq!(config.api.port, 3001);
 }
 

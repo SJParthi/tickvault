@@ -900,7 +900,10 @@ impl RiskEngine {
         // Computed before the halted return: it publishes the P&L gauges, and
         // positions still held keep moving while trading is stopped.
         let (total_pnl, max_loss) = self.daily_loss_state();
-        if self.halted {
+        // A stop that can end the same day (the owner's, or a failed file
+        // write) must not hide a crossed limit: it is written down below, so
+        // a recovered price cannot open trading again once that stop ends.
+        if self.halted && !self.halt_can_end_today() {
             return true;
         }
         // S1 fail-closed arm (fix-round 2026-07-14): a non-finite total P&L
@@ -923,7 +926,16 @@ impl RiskEngine {
             self.trigger_halt(RiskBreach::MaxDailyLossExceeded);
             return true;
         }
-        false
+        self.halted
+    }
+
+    /// Whether the halt in force can end before the daily reset: the owner's
+    /// stop, or a failed safety-file write covering nothing else. O(1).
+    fn halt_can_end_today(&self) -> bool {
+        match self.write_failure_halt {
+            Some(held) => matches!(held.prior, None | Some(RiskBreach::ManualHalt)),
+            None => self.halt_reason == Some(RiskBreach::ManualHalt),
+        }
     }
 
     /// Shared daily-loss computation: `(realized + unrealized, threshold)` —
@@ -963,6 +975,35 @@ impl RiskEngine {
     /// Manually halts trading (operator-initiated).
     pub fn manual_halt(&mut self) {
         self.trigger_halt(RiskBreach::ManualHalt);
+    }
+
+    /// [`Self::manual_halt`] for an owner's stop whose message already went
+    /// out: a stop kept overnight halts again after the daily reset, with a
+    /// log line only (noise lock §2.26 row 5). Returns whether it changed
+    /// anything; any halt already in force stays as it is.
+    pub fn reapply_manual_halt(&mut self) -> bool {
+        match self.write_failure_halt.as_mut() {
+            Some(held) if held.prior.is_none() => held.prior = Some(RiskBreach::ManualHalt),
+            None if !self.halted => {
+                self.halted = true;
+                self.halt_reason = Some(RiskBreach::ManualHalt);
+            }
+            _ => return false,
+        }
+        self.state_revision = self.state_revision.wrapping_add(1);
+        info!("risk halt: the owner's earlier stop still holds and is applied again");
+        true
+    }
+
+    /// Whether the owner's stop is the halt in force, or the one kept under a
+    /// failed safety-file write.
+    #[must_use]
+    pub fn owner_stop_in_force(&self) -> bool {
+        let breach = match self.write_failure_halt {
+            Some(held) => held.prior,
+            None => self.halt_reason,
+        };
+        breach == Some(RiskBreach::ManualHalt)
     }
 
     /// Ends a halt that only the owner's stop caused ([`Self::manual_halt`]).
@@ -1241,18 +1282,31 @@ impl RiskEngine {
     // Internal
     // -----------------------------------------------------------------------
 
+    /// The first halt wins, except that a real breach takes the place of the
+    /// owner's stop: the owner's resume must not end it. (A corrupt file has
+    /// its own escalation, [`Self::force_halt_corrupt_state`].)
     fn trigger_halt(&mut self, breach: RiskBreach) {
+        let over_owner_stop = !matches!(
+            breach,
+            RiskBreach::ManualHalt | RiskBreach::CorruptSafetyState
+        );
         let first = match self.write_failure_halt.as_mut() {
             // Already stopped by a failed safety-file write: keep this breach
             // under it, so it still halts once the file is safe again.
             Some(held) => {
-                let first = held.prior.is_none();
+                let first = match held.prior {
+                    None => true,
+                    Some(prior) => over_owner_stop && prior == RiskBreach::ManualHalt,
+                };
                 if first {
                     held.prior = Some(breach);
                 }
                 first
             }
-            None => !self.halted,
+            None => {
+                !self.halted
+                    || (over_owner_stop && self.halt_reason == Some(RiskBreach::ManualHalt))
+            }
         };
         if first {
             // ERROR level + typed code (2026-07-14: the previously-uncoded
@@ -1467,6 +1521,8 @@ impl RiskEngine {
     /// ([`Self::clear_safety_state_write_failed`]), and it keeps the halt it
     /// covers. Returns `true` on the rising edge; a repeat changes nothing, so
     /// it never asks for another write. A corrupt-file halt stays as it is.
+    /// Logs only: the safety-file writer sends the one Critical message for
+    /// the failure (noise lock §2.26 row 5).
     pub fn halt_safety_state_write_failed(&mut self) -> bool {
         if self.write_failure_halt.is_some()
             || self.halt_reason == Some(RiskBreach::CorruptSafetyState)
@@ -1484,9 +1540,6 @@ impl RiskEngine {
             "RISK-GAP-01 CRITICAL: the trading safety file could not be written — trading \
              HALTED until a write succeeds"
         );
-        if let Some(ref sink) = self.alert_sink {
-            sink.fire_risk_halt("CorruptSafetyState");
-        }
         true
     }
 
@@ -2442,11 +2495,76 @@ mod tests {
         assert!(engine.is_halted());
         assert_eq!(engine.halt_reason(), Some(RiskBreach::ManualHalt));
 
-        // Second halt — should not change the reason or state
+        // A real breach takes the place of the owner's stop, so a resume
+        // cannot end it (2026-12-24: the breach used to be dropped).
         engine.trigger_halt(RiskBreach::MaxDailyLossExceeded);
         assert!(engine.is_halted());
-        // Reason stays as ManualHalt (first halt wins)
-        assert_eq!(engine.halt_reason(), Some(RiskBreach::ManualHalt));
+        assert_eq!(engine.halt_reason(), Some(RiskBreach::MaxDailyLossExceeded));
+
+        // Nothing changes the reason or state after that (first breach wins).
+        let revision = engine.state_revision();
+        engine.trigger_halt(RiskBreach::PositionCapacityExhausted);
+        engine.manual_halt();
+        assert!(engine.is_halted());
+        assert_eq!(engine.halt_reason(), Some(RiskBreach::MaxDailyLossExceeded));
+        assert_eq!(engine.state_revision(), revision);
+    }
+
+    /// Regression (2026-12-24): the loss limit crossed while another stop was
+    /// on, and a price that came back, left nothing behind once that stop
+    /// ended, so new trades could start the same day.
+    #[test]
+    fn test_regression_a_loss_crossed_under_another_stop_still_halts_after_it_ends() {
+        // (the owner's stop, a failed file write)
+        for (owner, file) in [(true, false), (false, true), (true, true)] {
+            let fires = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let last_reason = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+            let mut engine = make_engine();
+            // 1 lot of 75 at 400; the limit is 20,000.
+            engine.record_fill(1001, 1, 400.0, 75);
+            if owner {
+                engine.manual_halt();
+            }
+            if file {
+                assert!(engine.halt_safety_state_write_failed());
+            }
+            engine.set_alert_sink(Box::new(CountingSink {
+                fires: std::sync::Arc::clone(&fires),
+                last_reason: std::sync::Arc::clone(&last_reason),
+            }));
+            assert!(
+                engine.evaluate_daily_loss_halt(),
+                "halted, inside the limit"
+            );
+            let revision = engine.state_revision();
+            engine.update_market_price(1001, 100.0); // -22,500
+            for _ in 0..3 {
+                assert!(engine.evaluate_daily_loss_halt());
+            }
+            assert_eq!(engine.state_revision(), revision + 1, "saved once");
+            assert_eq!(
+                engine.snapshot_safety_state().halt_reason,
+                Some(RiskBreach::MaxDailyLossExceeded),
+                "and it survives a restart"
+            );
+            engine.update_market_price(1001, 399.0); // back inside the limit
+            assert!(!engine.daily_loss_limit_broken());
+            assert_eq!(engine.clear_safety_state_write_failed(), file);
+            assert!(!engine.release_manual_halt(), "a resume ends no loss halt");
+            engine.evaluate_daily_loss_halt();
+            assert!(engine.is_halted(), "owner={owner} file={file}");
+            assert_eq!(engine.halt_reason(), Some(RiskBreach::MaxDailyLossExceeded));
+            assert!(!engine.check_order(1002, 1).is_approved());
+            assert_eq!(fires.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(
+                *last_reason
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                "MaxDailyLossExceeded"
+            );
+            engine.reset_daily();
+            assert!(!engine.is_halted(), "it ends with the day");
+        }
     }
 
     #[test]
@@ -3733,6 +3851,44 @@ mod tests {
         assert!((engine.total_unrealized_pnl() + 225.0).abs() < 1e-9);
         engine.record_fill_in_segment(7, seg, -5, 111.0, 75);
         assert!((engine.total_unrealized_pnl() - 300.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_reapply_manual_halt_halts_without_a_message_and_owner_stop_in_force_sees_it() {
+        let fires = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sent = || fires.load(std::sync::atomic::Ordering::SeqCst);
+        for file_failed in [false, true] {
+            let mut engine = make_engine();
+            engine.set_alert_sink(Box::new(CountingSink {
+                fires: std::sync::Arc::clone(&fires),
+                last_reason: std::sync::Arc::default(),
+            }));
+            if file_failed {
+                assert!(engine.halt_safety_state_write_failed());
+            }
+            assert!(!engine.owner_stop_in_force());
+            let revision = engine.state_revision();
+            assert!(engine.reapply_manual_halt());
+            assert!(!engine.reapply_manual_halt(), "a repeat changes nothing");
+            assert_eq!(engine.state_revision(), revision + 1, "saved once");
+            assert!(engine.owner_stop_in_force());
+            assert!(!engine.check_order(1002, 1).is_approved());
+            assert_eq!(
+                engine.snapshot_safety_state().halt_reason,
+                Some(RiskBreach::ManualHalt)
+            );
+            assert_eq!(engine.clear_safety_state_write_failed(), file_failed);
+            assert!(engine.is_halted(), "the stop outlives the file fault");
+            assert!(engine.release_manual_halt(), "and a resume ends it");
+            assert!(!engine.is_halted());
+        }
+        assert_eq!(sent(), 0);
+
+        // A loss halt is never replaced by it.
+        let mut engine = make_engine();
+        engine.trigger_halt(RiskBreach::MaxDailyLossExceeded);
+        assert!(!engine.reapply_manual_halt() && !engine.owner_stop_in_force());
+        assert_eq!(engine.halt_reason(), Some(RiskBreach::MaxDailyLossExceeded));
     }
 
     #[test]

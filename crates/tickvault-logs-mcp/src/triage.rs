@@ -1,0 +1,288 @@
+//! `make triage-dry-run`: what the triage rules say about the errors active
+//! right now.
+//!
+//! Ported 2026-12-24 from the shell hook it replaces. It reads the error
+//! summary the app rewrites every minute, takes each active error code from
+//! its table, looks up the first rule for that code in
+//! `.claude/triage/error-rules.yaml` and writes one line per code to
+//! `data/logs/auto-fix.log` and one to `.claude/state/triage-seen.jsonl`.
+//!
+//! It never runs a fix and never sends anything. The hook could not either:
+//! its `--execute-autofix` flag only changed the wording of the line. A code
+//! with no rule is an escalation, as before. One difference: the hook knew
+//! ten families of codes by name and said nothing about any other; this
+//! reads the code column, so every active code is reported.
+
+use std::io::Write;
+use std::path::Path;
+
+use serde_json::json;
+
+use crate::config::{self, Ctx};
+use crate::tools::AUTO_FIX_LOG;
+
+const RULES_FILE: &str = ".claude/triage/error-rules.yaml";
+const SEEN_FILE: &str = "triage-seen.jsonl";
+
+/// The codes in the summary's signature table, each once, in table order.
+/// A signature with no code (`-`) is left out.
+pub fn active_codes(summary: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in summary.lines() {
+        let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+        // `| 1 | signature | CODE | ...` splits into "", "1", signature, CODE.
+        let (Some(n), Some(code)) = (cells.get(1), cells.get(3)) else {
+            continue;
+        };
+        let is_row =
+            cells.first() == Some(&"") && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+        let is_code = code.contains('-')
+            && code.bytes().any(|b| b.is_ascii_alphanumeric())
+            && code
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-');
+        if is_row && is_code && !out.iter().any(|c| c == code) {
+            out.push((*code).to_string());
+        }
+    }
+    out
+}
+
+/// The value of `key:` on a rule line, without a comment or quotes.
+fn value_of<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let line = line.trim_start();
+    if line.starts_with('#') {
+        return None;
+    }
+    let value = line.strip_prefix(key)?.strip_prefix(':')?;
+    let value = value.split('#').next().unwrap_or_default();
+    Some(value.trim().trim_matches('"'))
+}
+
+/// The action of the first rule whose `code:` is `code`.
+pub fn action_for<'a>(rules: &'a str, code: &str) -> Option<&'a str> {
+    let mut in_rule = false;
+    for line in rules.lines() {
+        if line.trim_start().starts_with("- name:") {
+            in_rule = false;
+        } else if let Some(v) = value_of(line, "code") {
+            in_rule = v == code;
+        } else if in_rule && let Some(action) = value_of(line, "action") {
+            return Some(action);
+        }
+    }
+    None
+}
+
+fn append(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(path)?
+        .write_all(text.as_bytes())
+}
+
+/// The log lines (without their time), the codes seen with the action
+/// recorded for each, and the exit code.
+fn judge(ctx: &Ctx) -> (Vec<String>, Vec<(String, String)>, i32) {
+    let Ok(rules) = std::fs::read_to_string(ctx.repo_root.join(RULES_FILE)) else {
+        return (
+            vec![format!("error=rules_file_missing path={RULES_FILE}")],
+            Vec::new(),
+            1,
+        );
+    };
+    let path = ctx.machine_logs_dir().join("errors.summary.md");
+    let Ok(summary) = std::fs::read_to_string(&path) else {
+        return (
+            vec![format!("noop=no_summary path={}", path.display())],
+            Vec::new(),
+            0,
+        );
+    };
+    if summary.contains("Zero ERROR-level events") {
+        return (vec!["status=all_green".to_string()], Vec::new(), 0);
+    }
+    let codes = active_codes(&summary);
+    if codes.is_empty() {
+        return (vec!["status=no_codes_extracted".to_string()], Vec::new(), 0);
+    }
+    let mut lines = vec![format!("status=processing codes_seen={}", codes.join(","))];
+    let mut seen = Vec::new();
+    for code in codes {
+        let (line, recorded) = match action_for(&rules, &code) {
+            None => (
+                "action=escalate reason=no_matching_rule".to_string(),
+                "escalate_unmatched".to_string(),
+            ),
+            Some(a @ ("silence" | "escalate")) => (format!("action={a}"), a.to_string()),
+            Some(a) => (
+                format!("action={a} execute=no reason=this_command_never_runs_a_fix"),
+                format!("{a}_deferred"),
+            ),
+        };
+        lines.push(format!("code={code} {line}"));
+        seen.push((code, recorded));
+    }
+    lines.push("status=done".to_string());
+    (lines, seen, 0)
+}
+
+/// Judges the active errors, prints and records the result, and returns the
+/// exit code: 0, or 1 when the rules file is missing or a record could not be
+/// written.
+pub fn run_cli(ctx: &Ctx) -> i32 {
+    let now = chrono::Utc::now();
+    let (lines, seen, mut code) = judge(ctx);
+    let stamp = now.format("%Y-%m-%dT%H:%M:%SZ");
+    let log: String = lines
+        .iter()
+        .map(|l| format!("{stamp} error-triage {l}\n"))
+        .collect();
+    let seen: String = seen
+        .iter()
+        .map(|(c, action)| {
+            let row = json!({"signature": "-", "code": c, "action": action, "ts": now.timestamp()});
+            format!("{row}\n")
+        })
+        .collect();
+    let mut out = std::io::stdout().lock();
+    let _ignored = out.write_all(log.as_bytes());
+    let state = config::state_dir(&ctx.repo_root).join(SEEN_FILE);
+    let mut writes = vec![append(&ctx.logs_dir().join(AUTO_FIX_LOG), &log)];
+    if !seen.is_empty() {
+        writes.push(append(&state, &seen));
+    }
+    for e in writes.into_iter().filter_map(Result::err) {
+        let _ignored = writeln!(
+            out,
+            "{stamp} error-triage error=record_not_written cause={e}"
+        );
+        code = 1;
+    }
+    code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::EndpointsConfig;
+
+    const SUMMARY: &str = "## Top 10 active error signatures\n\n\
+        | # | signature | code | severity | count |\n\
+        |---|-----------|------|----------|-------|\n\
+        | 1 | `aa` | DH-901 | critical | 3 |\n\
+        | 2 | `bb` | - | - | 1 |\n\
+        | 3 | `cc` | HOT-PATH-STALL-01 | high | 1 |\n\
+        | 4 | `dd` | DH-901 | critical | 1 |\n";
+
+    const RULES: &str = "rules:\n\
+        \x20 # code: DH-901 in a comment is not a rule\n\
+        \x20 - name: a\n    match:\n      code: DH-901   # note\n    action: escalate\n\
+        \x20 - name: b\n    match:\n      code: DATA-805\n    action: auto_fix\n\
+        \x20 - name: c\n    match:\n      code: DH-901\n    action: silence\n";
+
+    #[test]
+    fn test_active_codes_reads_the_code_column_once_each() {
+        assert_eq!(active_codes(SUMMARY), ["DH-901", "HOT-PATH-STALL-01"]);
+        assert!(active_codes("| Gap | Status | DH-901 |\n").is_empty());
+        assert!(active_codes("").is_empty());
+    }
+
+    #[test]
+    fn test_action_for_takes_the_first_rule_of_the_code() {
+        assert_eq!(action_for(RULES, "DH-901"), Some("escalate"));
+        assert_eq!(action_for(RULES, "DATA-805"), Some("auto_fix"));
+        assert_eq!(action_for(RULES, "DH-90"), None);
+        // An action before any matching code belongs to another rule.
+        assert_eq!(
+            action_for("- name: x\n  action: silence\n  code: A-1\n", "A-1"),
+            None
+        );
+    }
+
+    /// Every code the real rules file names resolves to a valid action.
+    #[test]
+    fn the_real_rules_file_answers_for_every_code_it_names() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(RULES_FILE);
+        let rules = std::fs::read_to_string(path).unwrap();
+        let codes: Vec<&str> = rules
+            .lines()
+            .filter_map(|l| value_of(l, "code"))
+            .filter(|c| !c.is_empty())
+            .collect();
+        assert!(codes.len() > 100, "only {} rules read", codes.len());
+        for code in codes {
+            let action = action_for(&rules, code);
+            assert!(
+                matches!(
+                    action,
+                    Some("silence" | "escalate" | "auto_fix" | "auto_restart")
+                ),
+                "{code}: {action:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_run_cli_records_every_code_and_runs_nothing() {
+        let root = std::env::temp_dir().join(format!("tv-triage-{}", std::process::id()));
+        let _ignored = std::fs::remove_dir_all(&root);
+        let ctx = Ctx {
+            repo_root: root.clone(),
+            cfg: EndpointsConfig::default(),
+        };
+        std::fs::create_dir_all(root.join("data/logs/machine")).unwrap();
+        // No rules file: a configuration fault, not a quiet success.
+        assert_eq!(run_cli(&ctx), 1);
+
+        append(&root.join(RULES_FILE), RULES).unwrap();
+        assert_eq!(run_cli(&ctx), 0);
+        let summary = root.join("data/logs/machine/errors.summary.md");
+        let table = SUMMARY.replace("| - | - | 1 |", "| DATA-805 | high | 1 |");
+        std::fs::write(&summary, table).unwrap();
+        assert_eq!(run_cli(&ctx), 0);
+        std::fs::write(&summary, "**Zero ERROR-level events**\n").unwrap();
+        assert_eq!(run_cli(&ctx), 0);
+
+        let log = std::fs::read_to_string(root.join("data/logs").join(AUTO_FIX_LOG)).unwrap();
+        for want in [
+            "error=rules_file_missing",
+            "noop=no_summary",
+            "codes_seen=DH-901,DATA-805,HOT-PATH-STALL-01",
+            "code=DH-901 action=escalate\n",
+            "code=DATA-805 action=auto_fix execute=no",
+            "code=HOT-PATH-STALL-01 action=escalate reason=no_matching_rule",
+            "status=done",
+            "status=all_green",
+        ] {
+            assert!(log.contains(want), "missing {want:?} in {log}");
+        }
+        let seen = std::fs::read_to_string(root.join(".claude/state").join(SEEN_FILE)).unwrap();
+        let actions: Vec<String> = seen
+            .lines()
+            .map(|l| {
+                let v: serde_json::Value = serde_json::from_str(l).unwrap();
+                format!(
+                    "{} {}",
+                    v["code"].as_str().unwrap(),
+                    v["action"].as_str().unwrap()
+                )
+            })
+            .collect();
+        assert_eq!(
+            actions,
+            [
+                "DH-901 escalate",
+                "DATA-805 auto_fix_deferred",
+                "HOT-PATH-STALL-01 escalate_unmatched"
+            ]
+        );
+        let _ignored = std::fs::remove_dir_all(&root);
+    }
+}

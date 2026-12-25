@@ -6,7 +6,7 @@
 
 **Original lock (§1–§3, 2026-07-02):** ONE MINTER ONLY for Groww (the bruteX-owned Lambda); tickvault is READ-ONLY on the token, never reads `groww/api-key` / `groww/totp-secret`, never writes any `/tickvault/*/groww/*` param, never adds a second Groww minter.
 
-**§8 (2026-08-08):** native Groww mint is authorized but GATED: "Ships ANY Groww mint code before the §8.4 probe verdict is recorded in this file" = REJECT; `secret_manager.rs` stays read-only (`groww_no_mint_guard.rs`).
+**§8 (2026-08-08):** native Groww mint is authorized but GATED: "Ships ANY Groww mint code before the §8.4 probe verdict is recorded in this file" = REJECT; `secret_manager.rs` stays read-only (its guard `groww_no_mint_guard.rs` was DELETED 2026-08-21 with the Groww feed).
 
 **§9 (Dhan shared token):** Dhan is single-token PER ACCOUNT. REJECT: removing the publish; awaiting the publish on the mint path; moving the SSM write into `secret_manager.rs`; logging the token; pointing the publish at the Groww service segment; broadening the IAM grant; "Adds a SECOND Dhan minter anywhere".
 

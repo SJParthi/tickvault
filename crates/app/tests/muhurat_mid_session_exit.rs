@@ -59,6 +59,8 @@ fn install_calendar() {
             entry("2026-11-22", "14:30", "16:00"),
             entry("2026-11-11", "18:00", "19:00"),
             entry("2026-11-29", "14:05", "15:40"),
+            // A short day on a Saturday (scope lock 2026-12-25, row 15).
+            entry("2026-12-05", "13:45", "14:45"),
         ],
         nse_mock_trading_dates: vec![],
     };
@@ -192,6 +194,36 @@ fn ist_day(y: i32, mo: u32, d: u32) -> i64 {
 /// `ist` as the fold's `u32` seconds.
 fn secs(y: i32, mo: u32, d: u32, h: u32, m: u32, s: u32) -> u32 {
     u32::try_from(ist(y, mo, d, h, m, s)).expect("fits u32")
+}
+
+/// Scope lock 2026-12-25, row 15: a special day that ends at 14:45 seals its
+/// last bars at 14:49:05 and an exit after 14:45 writes them, where both waited
+/// for 15:45 before. The Monday after it is an ordinary day.
+#[test]
+fn test_regression_a_short_special_day_closes_at_its_own_end() {
+    install_calendar();
+    let (plan, missing) = ClosePlan::for_installed_calendar(ist_day(2026, 12, 5));
+    assert!(!missing);
+    assert_eq!(
+        plan.sessions(),
+        &[(secs(2026, 12, 5, 13, 45, 0), secs(2026, 12, 5, 14, 45, 0))]
+    );
+    let watermark = secs(2026, 12, 5, 14, 44, 50);
+    assert_eq!(plan.cutoff(secs(2026, 12, 5, 14, 49, 4), watermark), 0);
+    assert_eq!(
+        plan.cutoff(secs(2026, 12, 5, 14, 49, 5), watermark),
+        secs(2026, 12, 5, 15, 45, 0)
+    );
+    assert!(is_mid_session_exit_at(ist(2026, 12, 5, 14, 44, 59)));
+    assert!(!is_mid_session_exit_at(ist(2026, 12, 5, 14, 45, 0)));
+    assert!(!is_mid_session_exit_at(ist(2026, 12, 5, 15, 30, 0)));
+
+    let (monday, _) = ClosePlan::for_installed_calendar(ist_day(2026, 12, 7));
+    assert_eq!(
+        monday.sessions(),
+        &[(secs(2026, 12, 7, 9, 0, 0), secs(2026, 12, 7, 15, 45, 0))]
+    );
+    assert!(is_mid_session_exit_at(ist(2026, 12, 7, 15, 30, 0)));
 }
 
 /// Plan item PR23 with the B1 review note: an exit between 15:45 and 15:49

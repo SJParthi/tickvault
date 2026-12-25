@@ -51,6 +51,7 @@ fn inputs(
         book: book.map(Arc::clone),
         backup: backup.to_vec(),
         connected,
+        feed_health: None,
     }
 }
 
@@ -92,6 +93,33 @@ fn test_poll_writes_the_day_record_and_publishes_the_live_map() {
     assert_eq!(option.backup[0].span, (31_005, 59_400));
     assert!(poller.live.is_empty(), "nothing is on a socket any more");
     assert_eq!(day.app_silent, [(0, 31_000), (59_490, 86_400)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression (2026-12-24): nothing told the feeds screens how many
+/// instruments are listened to, so the Live Board said 0 all day.
+#[test]
+fn test_regression_poll_gives_the_feeds_screens_the_instrument_count() {
+    let dir = folder("count");
+    let gate = crate::contract_quality::gate::default_gate();
+    let mut poller = Poller::new(ContractQualityConfig::default(), dir.clone(), gate);
+    let (book, _rounds) = SubscribeReconcile::new(false);
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    let screens = Arc::new(FeedHealthRegistry::new());
+    let mut poll = |secs, book: Option<&Arc<SubscribeReconcile>>| {
+        poller.poll(&PollInputs {
+            feed_health: Some(Arc::clone(&screens)),
+            ..inputs(secs, book, &[], sockets(&[0]))
+        });
+        let input = screens.snapshot(Feed::Dhan, true, true, true, 0).input;
+        (input.subscribed_stocks, input.subscribed_indices)
+    };
+    book.record_subscribed(&tx, &[instrument(SPOT), instrument(OPTION)]);
+    assert_eq!(poll(33_000, Some(&book)), (1, 1));
+    // A late top-up, then the end of the lane.
+    book.record_subscribed(&tx, &[instrument((50_002, 2)), instrument((50_003, 2))]);
+    assert_eq!(poll(33_300, Some(&book)), (3, 1));
+    assert_eq!(poll(59_400, None), (0, 0));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

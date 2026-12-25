@@ -162,6 +162,7 @@ fn test_contract_close_gate_never_touches_an_exit() {
                     expected_shares: 0,
                     runtime_net_shares: 10,
                     runtime_before_shares: None,
+                    booked_avg_paise: None,
                 });
                 let mut i = intent(option_key(id), Side::Sell);
                 i.kind = IntentKind::Exit;

@@ -16,8 +16,9 @@
 
 use tickvault_storage::live_order_events_persistence::{LiveOrderEvent, LiveOrderEventKind};
 use tickvault_trading::brutex_host::engine::Side;
+use tickvault_trading::brutex_host::worst_fill::{fill_is_worse_than_model, rupees_to_paise};
 
-use super::chain::{PaperExecution, PositionReport};
+use super::chain::{PaperExecution, PositionReport, paise_to_rupees};
 
 /// One row from the signal's template: `kind`, the next `seq` (then moved
 /// on), stamped at `ts_ist_nanos`. The caller fills the step's own fields.
@@ -59,15 +60,18 @@ pub fn fill_ack(row: &mut LiveOrderEvent, order_id: &str) {
 }
 
 /// The Fill row's own fields: `filled` shares at the model's price, which IS
-/// the paper fill, so it is never worse than the model. O(1).
+/// the paper fill, so it is worse than the model only for an exit sent late
+/// ([`price_late_exit`]). O(1).
 pub fn fill_fill(row: &mut LiveOrderEvent, order_id: &str, x: &PaperExecution, filled: i64) {
     row.order_id = Some(order_id.to_owned());
     row.fill_qty = Some(filled);
     row.fill_price_paise = x.avg_price_paise;
     row.avg_price_paise = x.avg_price_paise;
     row.remainder_qty = Some(x.qty.saturating_sub(filled));
-    // The paper fill IS the worst-case model's price.
-    row.worse_than_model = Some(false);
+    row.worse_than_model = Some(match (x.avg_price_paise, x.base.model_price_paise) {
+        (Some(fill), Some(model)) => fill_is_worse_than_model(x.side, fill, model),
+        _ => false,
+    });
 }
 
 /// The Cancel row's own fields. O(1).
@@ -183,6 +187,59 @@ pub fn clamp_exit(held_lots: i32, x: &PaperExecution) -> Option<PaperExecution> 
     Some(c)
 }
 
+/// An exit sent this long after the chain handed it over is late.
+pub const LATE_EXIT_AFTER_US: i64 = 5_000_000;
+
+/// `x` as it is booked when it goes out at `now_ist_ns` more than
+/// [`LATE_EXIT_AFTER_US`] after the chain handed it over (owner, 2026-12-25,
+/// Quote 69 row 13; paper only): at the worse of its own price and `newest`,
+/// the last price seen of the instrument, never a better one, with the wait
+/// and its first price on every row from Sent on. The LIMIT follows a worse
+/// price, as a fresh order's would. `None` for an entry, an exit in time, and
+/// one that filled nothing. Cold, one clone per late exit.
+///
+/// Honest limit: the wait is read off the wall clock, as the Sent row's
+/// `queue_wait_us` is, so a clock stepped back hides a wait.
+#[must_use]
+pub fn price_late_exit(
+    x: &PaperExecution,
+    newest: Option<f64>,
+    now_ist_ns: i64,
+) -> Option<PaperExecution> {
+    let wait_us = hand_off_wait_us(x.base.ts_ist_nanos, now_ist_ns);
+    if !x.exit || x.filled_qty <= 0 || wait_us <= LATE_EXIT_AFTER_US {
+        return None;
+    }
+    let first = x.avg_price_paise?;
+    let mut late = x.clone();
+    if let Some(now_paise) = newest.and_then(|p| rupees_to_paise(p).ok())
+        && fill_is_worse_than_model(x.side, now_paise, first)
+    {
+        let price = paise_to_rupees(now_paise);
+        late.avg_price = price;
+        late.avg_price_paise = Some(now_paise);
+        late.limit_price = match x.side {
+            Side::Buy => x.limit_price.max(price),
+            Side::Sell => x.limit_price.min(price),
+        };
+        late.base.limit_paise = x.base.limit_paise.map(|l| match x.side {
+            Side::Buy => l.max(now_paise),
+            Side::Sell => l.min(now_paise),
+        });
+    }
+    let note = format!(
+        "{}={};{}={first}",
+        super::LATE_EXIT_WAIT_KEY,
+        wait_us / 1_000_000,
+        super::LATE_EXIT_FIRST_PRICE_KEY,
+    );
+    late.base.reason = Some(match x.base.reason.as_deref() {
+        Some(r) if !r.is_empty() => format!("{r};{note}"),
+        _ => note,
+    });
+    Some(late)
+}
+
 /// The report sent back to the chain once the runtime has booked (or
 /// refused, or given up) Execute `x` and holds `net_lots` of its instrument
 /// (LF-9 finding 2). `x` is the Execute as the chain sent it (before any exit
@@ -200,6 +257,7 @@ pub fn position_report(x: &PaperExecution, net_lots: i32) -> PositionReport {
         },
         runtime_net_shares: i64::from(net_lots).saturating_mul(i64::from(x.lot_size.max(1))),
         runtime_before_shares: None,
+        booked_avg_paise: x.avg_price_paise,
     }
 }
 
@@ -233,6 +291,63 @@ mod tests {
             avg_price_paise: Some(10_000),
             exit,
         }
+    }
+
+    /// Quote 69 row 13: only an exit more than 5 s late moves, only to a
+    /// worse price, for a sell and for a buy, and its rows say so.
+    #[test]
+    fn test_price_late_exit_takes_the_worse_price_only_after_five_seconds() {
+        let handed = 1_000 * 1_000_000_000;
+        let late = handed + 2_400 * 1_000_000_000;
+        let mut x = execution(20, 20, true);
+        x.base.ts_ist_nanos = handed;
+        x.base.model_price_paise = Some(10_000);
+        x.base.limit_paise = Some(9_950);
+        assert!(price_late_exit(&x, Some(60.0), handed + 5_000_000_000).is_none());
+        let sold = price_late_exit(&x, Some(60.0), late).expect("late");
+        assert_eq!((sold.avg_price, sold.avg_price_paise), (60.0, Some(6_000)));
+        assert_eq!(
+            (sold.limit_price, sold.base.limit_paise),
+            (60.0, Some(6_000))
+        );
+        assert_eq!(
+            sold.base.reason.as_deref(),
+            Some("late_exit_wait_s=2400;first_price_paise=10000")
+        );
+        let mut row = x.base.clone();
+        fill_fill(&mut row, "PAPER-1", &sold, 20);
+        assert_eq!(row.worse_than_model, Some(true));
+        fill_fill(&mut row, "PAPER-1", &x, 20);
+        assert_eq!(row.worse_than_model, Some(false));
+        // A better price, or none at all: the first price stays, noted.
+        for newest in [Some(140.0), Some(100.0), Some(f64::NAN), None] {
+            let y = price_late_exit(&x, newest, late).expect("late");
+            assert_eq!((y.avg_price, y.limit_price), (100.0, 99.5), "{newest:?}");
+            assert!(y.base.reason.is_some());
+        }
+        // A buy that closes a short pays the higher price.
+        x.side = Side::Buy;
+        x.limit_price = 101.0;
+        x.base.limit_paise = Some(10_100);
+        x.base.reason = Some("late_fill_ticks=2".to_owned());
+        assert_eq!(
+            price_late_exit(&x, Some(60.0), late)
+                .expect("late")
+                .avg_price,
+            100.0
+        );
+        let bought = price_late_exit(&x, Some(140.0), late).expect("late");
+        assert_eq!((bought.avg_price, bought.limit_price), (140.0, 140.0));
+        assert_eq!(
+            bought.base.reason.as_deref(),
+            Some("late_fill_ticks=2;late_exit_wait_s=2400;first_price_paise=10000")
+        );
+        // Nothing filled, or an entry: never touched.
+        x.filled_qty = 0;
+        assert!(price_late_exit(&x, Some(140.0), late).is_none());
+        x.filled_qty = 20;
+        x.exit = false;
+        assert!(price_late_exit(&x, Some(140.0), late).is_none());
     }
 
     /// The rows the runtime's `emit` closures wrote before 2026-11-12, kept as

@@ -142,6 +142,12 @@ pub const PAPER_QUEUE_FULL_REASON: &str = "paper_queue_full";
 /// already settled.
 pub const LATE_FILL_TICKS_KEY: &str = "late_fill_ticks";
 
+/// On the rows of an exit the order runtime sent late
+/// ([`paper_rows::price_late_exit`]): the wait in seconds, and the price the
+/// chain first worked out, which the daily report judges.
+pub const LATE_EXIT_WAIT_KEY: &str = "late_exit_wait_s";
+pub const LATE_EXIT_FIRST_PRICE_KEY: &str = "first_price_paise";
+
 /// Ticks one pass takes from the ring at most.
 pub const MAX_TICKS_PER_PASS: usize = 4_096;
 const IDLE_PASSES_BEFORE_SLOW_SLEEP: u32 = 50;
@@ -181,6 +187,15 @@ static EVENT_WRITER: Mutex<Option<tokio::task::JoinHandle<()>>> = Mutex::new(Non
 /// no-op without a chain. One store.
 pub(crate) fn request_chain_stop() {
     CHAIN_STOP.store(true, Ordering::Release);
+}
+
+/// Whether the chain thread must write down what it holds and end: it was asked
+/// to, or the process began to stop. The process says so before it closes the
+/// feed sockets, so an exit still held is written down as cut off by the stop
+/// (the next start sends it again), not as refused for a gap in the prices
+/// the stop itself made. One load.
+fn chain_must_stop(process_stopping: bool) -> bool {
+    process_stopping || CHAIN_STOP.load(Ordering::Acquire)
 }
 
 /// Waits at most `budget` for the event writer to end, which it does after
@@ -379,6 +394,7 @@ pub fn boot(config: &ApplicationConfig) -> BootOutcome {
                                 setup.recipe.session.is_some() || config.live_fill.session_bells,
                                 config.strike_rules.enabled,
                                 config.live_fill.require_warm_history,
+                                config.live_fill.restart_safe,
                             )?;
                             return strategy_desk::start_desk(
                                 vec![(engine, setup)],
@@ -427,8 +443,9 @@ pub fn boot(config: &ApplicationConfig) -> BootOutcome {
 /// desk hands on ticks and candles only: an engine behind it would never hear
 /// the candle-end and clock bells, gets no strike lists for orders named by
 /// rule, and is never fed its history nor asked whether it is ready, so every
-/// entry would be refused `not_warm` all day. Such a start is refused, never
-/// run half deaf. Pure, O(1).
+/// entry would be refused `not_warm` all day. Without the restart check its
+/// saved positions are never settled with the paper book. Such a start is
+/// refused, never run half deaf. Pure, O(1).
 ///
 /// # Errors
 /// Which switch does not fit, as text.
@@ -436,6 +453,7 @@ fn desk_may_run(
     session_recipe: bool,
     strike_rules: bool,
     warm_history: bool,
+    restart_safe: bool,
 ) -> anyhow::Result<()> {
     if session_recipe {
         anyhow::bail!(
@@ -447,6 +465,13 @@ fn desk_may_run(
         anyhow::bail!(
             "[strategy_books] does not pass orders named by a strike rule on yet, so \
              [strike_rules] cannot be on with it"
+        );
+    }
+    if !restart_safe {
+        anyhow::bail!(
+            "[strategy_books] keeps its own positions across a restart, and only [live_fill] \
+             restart_safe settles them with the paper book: without it a position sold \
+             meanwhile stays one strategy's for the day and closes that contract to all others"
         );
     }
     if warm_history {
@@ -882,6 +907,28 @@ fn apply_position_reports<E: StrategyEngine>(
     }
 }
 
+/// The longest wait at a clean stop for what the runtime booked last, inside
+/// the 500 ms it gives this thread's own last commands.
+const STOP_REPORTS_WAIT_MS: u64 = 300;
+/// How often that wait looks.
+const STOP_REPORTS_POLL_MS: u64 = 1;
+
+/// A clean stop with `[strategy_books]` on: an order sent just before it is
+/// still booked by the runtime, so its report is waited for and the books are
+/// saved once more. Otherwise the next start finds a position nobody owns.
+/// No wait with the books off or nothing in flight. Cold, once.
+fn settle_books_at_stop<E: StrategyEngine>(
+    chain: &mut LiveFillChain<E>,
+    pos_rx: &mut FrameRingReceiver<PositionReport>,
+) {
+    let end = Instant::now() + Duration::from_millis(STOP_REPORTS_WAIT_MS);
+    while chain.books_await_reports() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(STOP_REPORTS_POLL_MS));
+        apply_position_reports(chain, pos_rx);
+    }
+    chain.save_books();
+}
+
 /// Sends the chain's outputs and takes back the shares of every Execute the
 /// command channel refused (`forget_unsent`, LF-9 finding 2). `unsent` is the
 /// thread's pre-sized scratch, left empty. The thread's own step, split out
@@ -992,7 +1039,7 @@ fn run_live_fill_thread<E: StrategyEngine>(
     let start = Instant::now();
     info!("live paper fill chain: thread running (paper only)");
     run_chain_loop(chain, ends, tap_loss, &ParkWait(wake), || {
-        if CHAIN_STOP.load(Ordering::Acquire) {
+        if chain_must_stop(tickvault_storage::hot_path_telemetry::is_shutting_down()) {
             return None;
         }
         let mono = i64::try_from(start.elapsed().as_nanos()).unwrap_or(i64::MAX);
@@ -1046,6 +1093,9 @@ fn run_chain_loop<E: StrategyEngine, W: IdleWait>(
                 &mut drops,
                 &mut unsent,
             );
+            // The runtime's last drain ends once this sender is gone.
+            drop(ends.cmd_tx);
+            settle_books_at_stop(&mut chain, &mut ends.pos_rx);
             publisher.publish(chain.counters(), chain.taints_added());
             return;
         };
@@ -1110,11 +1160,22 @@ mod tests {
 
     #[test]
     fn test_desk_may_run_refuses_what_the_desk_does_not_pass_on() {
-        assert!(desk_may_run(false, false, false).is_ok());
-        assert!(desk_may_run(true, false, false).is_err());
-        assert!(desk_may_run(false, true, false).is_err());
+        assert!(desk_may_run(false, false, false, true).is_ok());
+        assert!(desk_may_run(true, false, false, true).is_err());
+        assert!(desk_may_run(false, true, false, true).is_err());
         // Every entry would be refused `not_warm` for the whole day.
-        assert!(desk_may_run(false, false, true).is_err());
+        assert!(desk_may_run(false, false, true, true).is_err());
+        // A saved position the paper book no longer holds would never clear.
+        assert!(desk_may_run(false, false, false, false).is_err());
+    }
+
+    /// A planned stop ends the chain before the feed sockets close: held exits
+    /// used to be refused as `feed_gap`, which the next start never sends again.
+    /// The order in `main` is pinned by `shutdown_sequence_guard.rs`.
+    #[test]
+    fn test_regression_the_chain_stops_when_the_process_begins_to() {
+        assert!(chain_must_stop(true));
+        assert!(chain::REASON_PROCESS_SHUTDOWN.ends_with(crate::restart_holding::PROCESS_SHUTDOWN));
     }
 
     #[test]

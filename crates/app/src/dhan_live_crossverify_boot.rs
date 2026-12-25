@@ -44,8 +44,8 @@ use tickvault_storage::wal_suspension_watcher::{AppliedThrough, WalTableRow};
 use tracing::{error, info, warn};
 
 use crate::daily_task_marker::{
-    MarkerDurability, daily_marker_exists, daily_marker_path, try_write_daily_marker,
-    try_write_daily_marker_keeping,
+    MarkerDurability, ROWS_ON_DISK_LAG, daily_marker_exists, daily_marker_path, settle_before_mark,
+    try_write_daily_marker, try_write_daily_marker_keeping,
 };
 use crate::dhan_live_crossverify::{
     AttemptStamp, DayComparison, DhanLiveCrossverifyConfig, LIVE_FINAL_SECS_OF_DAY_IST,
@@ -2121,7 +2121,7 @@ struct AttemptPlan {
     is_last: bool,
     /// When a full attempt's timeout fires: its start plus
     /// [`attempt_max_secs`] of its budget. The audit persist, which runs
-    /// synchronously after the last `.await` and so cannot be cut by the
+    /// synchronously between two `.await`s and so cannot be cut by the
     /// timeout, stops itself here (§12.15.8). `None` for a marker-only
     /// attempt, which is one file write.
     deadline: Option<tokio::time::Instant>,
@@ -2141,8 +2141,8 @@ struct DayResult {
 /// Runs `attempt` under `tokio::time::timeout_at(deadline)` (§12.15.8), where
 /// `deadline` is `limit_secs` after the attempt started. An elapsed timeout is
 /// an incomplete attempt: coded `warn!`, no marker, no page. The timeout can
-/// stop an attempt only at an `.await`; the synchronous audit persist after
-/// the last `.await` is bounded by the same `deadline` itself
+/// stop an attempt only at an `.await`; the synchronous audit persist between
+/// two of them is bounded by the same `deadline` itself
 /// ([`persist_report_into`]), so it never runs past it.
 async fn bounded_attempt<F>(
     today: chrono::NaiveDate,
@@ -2806,7 +2806,7 @@ fn xverify_http_client(cfg: &DhanLiveCrossverifyConfig) -> Option<reqwest::Clien
 /// an `AtomicBool` because each attempt is a separate future of the injected
 /// day loop; one `swap` per catastrophic attempt, cold. `deadline` is the
 /// instant this attempt's timeout fires: the audit persist, which runs
-/// synchronously after the last `.await` and so cannot be cut by the timeout,
+/// synchronously between two `.await`s and so cannot be cut by the timeout,
 /// stops itself there, and the marker is not written past it (§12.15.8).
 ///
 /// §12.15.10 (plan item 51d): the token wait and the readiness wait run
@@ -3032,6 +3032,12 @@ async fn run_once(
                     && coverage_refusal(coverage).is_ok()
                     && archive_release_verdict(Ok(()), today, observed_today, readiness).is_ok()
             );
+            if verdict.is_ok() {
+                // The marker releases the day's S3 hold and is synced at once,
+                // while the rows it speaks for are not on the database's disk
+                // yet. Inside the attempt's own time, never on top of it.
+                settle_before_mark(ROWS_ON_DISK_LAG, Some(deadline)).await;
+            }
             match marker_step(verdict, tokio::time::Instant::now(), deadline) {
                 // §12.15.8: a persist that finished never started a flush it
                 // could not end by the deadline, so this is a belt: past the
@@ -4403,6 +4409,10 @@ mod tests {
             body.contains("match marker_step(verdict, tokio::time::Instant::now(), deadline) {"),
             "the marker decision reads the clock against the attempt's deadline"
         );
+        // The rows had time to reach the database's disk first.
+        let settled = body.find("settle_before_mark(ROWS_ON_DISK_LAG, Some(deadline)).await;");
+        assert!(settled.is_some() && settled < body.find("match marker_step(verdict,"));
+        assert!(settled > body.find("persist_verdict("));
         assert!(body.contains("MarkerStep::PastDeadline => {"));
         let run_day = fn_body(prod, "async fn run_day(");
         assert!(run_day.contains("AttemptKind::MarkerOnly => {"));

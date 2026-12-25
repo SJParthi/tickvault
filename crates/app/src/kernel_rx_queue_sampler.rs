@@ -578,6 +578,15 @@ pub fn spawn_kernel_rx_queue_sampler_scoped() -> KernelRxQueueSamplerGuard {
     }
 }
 
+/// Whether the sampler runs at `utc_secs` (Unix seconds): the trading
+/// calendar's session, so a Muhurat session and a weekend trading day count
+/// and an NSE holiday does not (audit 2026-12-24: the old gate knew only
+/// weekdays and 09:00 to 15:45). O(1).
+#[must_use]
+pub fn sampling_due_at(utc_secs: i64) -> bool {
+    tickvault_common::market_hours::is_trading_session_at(utc_secs)
+}
+
 async fn run_kernel_rx_queue_sampler(shutdown: Arc<tokio::sync::Notify>) {
     // Registered BEFORE the loop, so a `notify_waiters` that lands while a
     // sample is being taken is not lost (audit-findings Rule 16).
@@ -625,7 +634,7 @@ async fn run_kernel_rx_queue_sampler(shutdown: Arc<tokio::sync::Notify>) {
             () = &mut notified => return,
             _ = timer.tick() => {}
         }
-        if !tickvault_common::market_hours::is_within_trading_session_ist() {
+        if !sampling_due_at(chrono::Utc::now().timestamp()) {
             // Outside the session the sockets are idle; a stale latch must not
             // carry into the next morning.
             latch = BacklogLatch::new(

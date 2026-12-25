@@ -281,30 +281,6 @@ fn test_guarded_fields_refuse_forbidden_values_and_name_the_field() {
             "csv_download_timeout_secs",
         ),
         (
-            "websocket",
-            "ping_interval_secs",
-            Value::Integer(0),
-            "ping_interval_secs",
-        ),
-        (
-            "websocket",
-            "pong_timeout_secs",
-            Value::Integer(0),
-            "pong_timeout_secs",
-        ),
-        (
-            "websocket",
-            "subscription_batch_size",
-            Value::Integer(0),
-            "subscription_batch_size",
-        ),
-        (
-            "websocket",
-            "subscription_batch_size",
-            Value::Integer(101),
-            "subscription_batch_size",
-        ),
-        (
             "dhan",
             "max_websocket_connections",
             Value::Integer(0),
@@ -377,8 +353,6 @@ fn test_guarded_fields_accept_their_boundaries() {
             "max_daily_loss_percent",
             Value::Float(f64::MIN_POSITIVE),
         ),
-        ("websocket", "subscription_batch_size", Value::Integer(1)),
-        ("websocket", "subscription_batch_size", Value::Integer(100)),
         (
             "dhan_universe",
             "depth200_silent_swap_resubscribe_secs",

@@ -339,6 +339,11 @@ impl SystemHealthStatus {
         if !self.questdb_reachable() {
             return "degraded";
         }
+        // 2026-12-24: the database can answer while it takes no price (the
+        // table refused, every batch going to spill files).
+        if self.tick_persistence_reported() && !self.tick_persistence_connected() {
+            return "degraded";
+        }
         "healthy"
     }
 }
@@ -405,6 +410,7 @@ struct AppStateInner {
     /// TTL cache for the `/api/fno-stocks` response body (2026-10-30).
     /// Single slot, 2s TTL — see [`FNO_STOCKS_CACHE_TTL_SECS`].
     fno_stocks_cache: crate::response_cache::SingleSlotTtlCache,
+    fno_stocks_settled: crate::handlers::fno_stocks::SettledSlot,
     stock_movers_cache: crate::handlers::stock_movers::MoversCache,
 }
 
@@ -494,6 +500,7 @@ impl SharedAppState {
                 metrics_scrape_url: std::sync::OnceLock::new(),
                 speed_health_refresh: tokio::sync::Mutex::new(()),
                 stock_movers_cache: crate::handlers::stock_movers::MoversCache::default(),
+                fno_stocks_settled: crate::handlers::fno_stocks::SettledSlot::default(),
                 fno_stocks_cache: crate::response_cache::SingleSlotTtlCache::new(
                     std::time::Duration::from_secs(FNO_STOCKS_CACHE_TTL_SECS),
                 ),
@@ -593,6 +600,11 @@ impl SharedAppState {
     // TEST-EXEMPT: trivial accessor; exercised by the fno-stocks cache test.
     pub(crate) fn stock_movers_cache(&self) -> &crate::handlers::stock_movers::MoversCache {
         &self.inner.stock_movers_cache
+    }
+
+    /// The settled day's `/api/fno-stocks` answer and its one-reader lock.
+    pub(crate) fn fno_stocks_settled(&self) -> &crate::handlers::fno_stocks::SettledSlot {
+        &self.inner.fno_stocks_settled
     }
 
     pub fn fno_stocks_cache(&self) -> &crate::response_cache::SingleSlotTtlCache {
@@ -1015,6 +1027,21 @@ mod tests {
         assert!(health.websocket_reported());
         health.set_websocket_connections(0);
         assert!(health.websocket_reported(), "the flag must never un-latch");
+    }
+
+    /// Regression, 2026-12-24 audit: a reachable database that takes no price
+    /// read "healthy" while every tick went to spill files.
+    #[test]
+    fn test_regression_overall_status_degrades_while_no_price_is_saved() {
+        let health = SystemHealthStatus::new();
+        health.set_token_valid(true);
+        health.set_websocket_connections(2);
+        health.set_questdb_reachable(true);
+        assert_eq!(health.overall_status(), "healthy", "no flush reported yet");
+        health.set_tick_persistence_connected(false);
+        assert_eq!(health.overall_status(), "degraded");
+        health.set_tick_persistence_connected(true);
+        assert_eq!(health.overall_status(), "healthy");
     }
 
     #[test]

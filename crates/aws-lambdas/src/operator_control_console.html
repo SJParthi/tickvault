@@ -331,7 +331,7 @@ body.stocks-open{padding:0;background:#000;color:#ccc;font-family:Arial,Helvetic
           <label class="switch" data-operator-only><input type="checkbox" id="force_inst"> force (override market-hours guard)</label>
           <span class="muted" id="updated"></span>
         </div>
-        <div data-operator-only class="muted" style="margin-top:8px">One button, context-aware: ▶ Start when the box is stopped, ■ Stop when it is running. Stop is blocked 9:00 AM–3:52 PM IST Mon–Fri unless force is ticked.</div>
+        <div data-operator-only class="muted" style="margin-top:8px">One button, context-aware: ▶ Start when the box is stopped, ■ Stop when it is running. Stop is blocked 8:55 AM–3:52 PM IST Mon–Fri unless force is ticked.</div>
       </div>
       <div class="card" data-operator-only>
         <details class="fold" id="awsdetails">
@@ -353,11 +353,11 @@ body.stocks-open{padding:0;background:#000;color:#ccc;font-family:Arial,Helvetic
         <div id="trademsg" role="status" style="margin-top:10px">Not checked yet. Press Check.</div>
         <div class="muted" style="margin-top:6px">Practice trades only. A stop refuses new trades, lets exits pass, and lasts until you resume. Works in market hours.</div>
       </div>
-      <div class="card" data-operator-only><div class="lbl">feeds — per-broker official-candle pulls (toggle on/off)</div>
+      <div class="card" data-operator-only><div class="lbl">feeds — is each price feed on and healthy</div>
         <div class="row" style="margin-bottom:10px"><button class="b-blu" onclick="loadFeeds()">🔄 Load feeds</button></div>
         <div id="feeds"><span class="muted">not loaded yet</span></div>
         <div class="muted" id="feedsmsg" style="margin-top:8px"></div>
-        <div class="muted" style="margin-top:6px">Every feed the app reports appears here automatically (a future feed #3 needs zero portal changes). Turning a feed OFF asks for confirmation; disabling Dhan during live trading is refused by the app itself. The pull line below each feed comes from today's fetch log: how many minute-pulls succeeded / failed / were rate-limited, and how fast the successful pulls landed in the last hour.</div>
+        <div class="muted" style="margin-top:6px">Every feed the app reports appears here automatically. Read only: a feed is turned on or off in the settings file, and the change needs a restart.</div>
       </div>
       <div class="card" data-operator-only><div class="lbl">latency — live feed, and how fast each official minute candle arrives</div>
         <div class="row" style="margin-bottom:12px"><button class="b-blu" onclick="loadLatency()">⚡ Measure now</button></div>
@@ -415,7 +415,7 @@ body.stocks-open{padding:0;background:#000;color:#ccc;font-family:Arial,Helvetic
           <button class="b-amb" onclick="act('restart-app')">♻ Restart app</button>
           <button class="b-amb" onclick="act('restart-questdb')">♻ Restart QuestDB</button>
           <button class="b-stop" onclick="act('stop-app')">⏹ Stop app</button></div>
-        <div class="muted" style="margin-top:10px">Stop / restart are blocked 9:00 AM–3:52 PM IST Mon–Fri.</div>
+        <div class="muted" style="margin-top:10px">Stop / restart are blocked 8:55 AM–3:52 PM IST Mon–Fri. Restart app also turns the morning auto-start back on after a Stop app.</div>
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="force"> force (override market-hours guard)</label>
       </div>
       <div class="card">
@@ -486,17 +486,14 @@ RUNNING box with unreachable data keeps the real warnings below.
 // health response's `feeds` array (one row per feed the app knows about), with
 // a generic fallback that derives feed names from the `<name>_enabled` keys of
 // GET /api/feeds. No feed name is hardcoded, so a future feed #3/#4 added to
-// the app automatically appears here with its own toggle. Errors are rendered
-// VERBATIM (esc()-wrapped) — never silent defaults.
+// the app automatically appears here. Errors are rendered VERBATIM
+// (esc()-wrapped) — never silent defaults. No on/off button since 2026-12-24:
+// the app refuses every one, because no socket reads the flag.
   // Prefer the /api/feeds runtime flags when both payloads are present.
-    // safe token for the onclick attribute (display uses esc()); the Lambda
-    // re-validates the same charset server-side before any shell command.
     // The REST-pull line was REMOVED 2026-09-17 with its rest_fetch_audit
     // source (the per-minute legs are gone; see operator_control.rs). It is
     // not replaced: there is no per-minute fetch left to count or to time,
     // and an always-empty "pulls today" line would read as a failure.
-        // feedToggle surfaces the APP's own message verbatim, incl. the 409 Dhan
-        // live-trading guard ("refusing to disable the Dhan feed …").
 // openQdbConsole opens the window in the click itself (popup-safe), before the
 // await; call() already toasts the {error}/non-ok case, and returns null, so a
 // caller that gets null must not toast a second, wrong reason over it.
@@ -535,9 +532,9 @@ RUNNING box with unreachable data keeps the real warnings below.
 // result: complete, FAILED/PARTIAL (something still in-use), or still-running.
 // Owner 2026-11-17 ("Remember 30 days"): keyLoad/keySave keep the key in THIS browser for 30
 // days under tv_key (never in a link); Lock and a 401 forget it; an old tv_token copy is removed.
-// A URL ending in #key=<secret> (or ?key=) keeps the key in this browser, strips it from the
-// address bar and unlocks. No alert sends such a link since 2026-09-27 (audit PR36a:
-// the key reached email and SMS history); the paste form above is the normal path.
+// A key inside a link is never read (2026-12-24; no alert sends one since 2026-09-27, audit
+// PR36a): a page opened with #key= or ?key= only wipes it from the address bar and history
+// entry. The paste form above is the one way in.
 -->
 <script>
 const $=id=>document.getElementById(id),$$=s=>document.querySelectorAll(s);
@@ -591,12 +588,12 @@ function tab(name){ if(viewerExpires&&name!=='movers'&&name!=='overview')return;
 async function call(action, extra, signal){
   if(viewerExpired()||!TOKEN)return null;
   if(viewerExpires&&action!=='view'&&action!=='stock-movers')return null;
-  const version=authVersion;
+  const version=authVersion,key=TOKEN;
   try{ const r=await fetch(portalEndpoint,{method:'POST',redirect:'error',credentials:'omit',cache:'no-store',
-      headers:{'authorization':'Bearer '+TOKEN,'content-type':'application/json'},
+      headers:{'authorization':'Bearer '+key,'content-type':'application/json'},
       body:JSON.stringify({action,...extra}),signal});
     const j=await r.json().catch(()=>({}));
-    if(version!==authVersion||viewerExpired())return null;
+    if(version!==authVersion||viewerExpired())return null;const k=r.status===401&&!viewerExpires&&keyLoad(); if(k&&k!==key){TOKEN=k; return call(action,extra,signal);}
     if(r.status===401){ lock(viewerExpires?'Read-only session ended. '+telegramPrompt:'Wrong or old key — paste the current one'); return null; }
     if(r.status===409){ toast(j.error||'Blocked during market hours'); return null; }
     if(!r.ok){ toast(j.error||('Error '+r.status)); return null; }
@@ -662,18 +659,11 @@ async function loadFeeds(quiet){ $('feeds').dataset.loaded=performance.now(); if
   if(!list.length){ $('feeds').innerHTML='<span class="warn">'+esc(j.feeds_error||j.health_error||'no feed data returned')+'</span>'; return; }
   const vb=v=>({ok:'success',down:'failure',disabled:'unknown',unknown:'unknown'})[v]||'pending';
   $('feeds').innerHTML=list.map(f=>{
-    const safeName=String(f.name).toLowerCase().replace(/[^a-z0-9_-]/g,'');
     const h=f.h; const badge=h?('<span class="badge '+vb(h.verdict)+'">'+esc(h.verdict||'?')+'</span>'):'<span class="badge unknown">no health</span>';
     const detail='<div class="muted">'+(h&&h.reason?esc(h.reason):'')+'</div>';
     return '<div class="pr"><div class="t"><b>'+esc(f.name)+'</b> — <span class="'+(f.enabled?'ok':'bad')+'">'+(f.enabled?'ENABLED':'disabled')+'</span>'
-      +' · lane '+(f.lane?'<span class="ok">running</span>':'<span class="warn">not running</span>')+' '+badge+detail+'</div>'
-      +'<button class="'+(f.enabled?'b-stop':'b-go')+' mini" onclick="feedToggle(\''+safeName+'\','+(!f.enabled)+')">'+(f.enabled?'⏹ turn OFF':'▶ turn ON')+'</button></div>'; }).join('');
+      +' · lane '+(f.lane?'<span class="ok">running</span>':'<span class="warn">not running</span>')+' '+badge+detail+'</div></div>'; }).join('');
   $('feedsmsg').textContent=[j.feeds_error,j.health_error,'read at '+clock()].filter(Boolean).join(' · '); }
-async function feedToggle(feed,enabled){
-  if(!enabled&&!confirm('Turn OFF "'+feed+'"?'))return toast('cancelled');
-  const j=await call('feed-toggle',{feed,enabled}); if(!j) return;
-  const m=j.ok?'✅ '+feed+' '+(enabled?'enabled':'disabled'):'⚠ '+(j.app_response?.error||j.error||'app status '+j.app_status);
-  if(!j.ok)$('feedsmsg').textContent=m; toast(m); setTimeout(loadFeeds,1200); }
 let tradeSeq=0,stops=0;
 async function trade(op){ const x={op,request_id:crypto.randomUUID(),seq:tradeSeq},m=$('trademsg'),k=/stop|close/.test(op);
   if(!op||k&&!confirm(op+' now?')||/pause/.test(op)&&!(x.recipe=prompt('Strategy name'))||/resume|un/.test(op)&&(x.confirm=prompt('Type RESUME')?.trim())!=='RESUME')return x.confirm&&toast('Not resumed: type RESUME');
@@ -758,7 +748,7 @@ async function loadLatency(){ $('latnet').innerHTML='<span class="muted">measuri
 
 async function act(action,forceId){ if(!confirm('Run "'+action+'" on the trading box?')) return;
   const force=!!$(forceId||'force')?.checked; toast(action+'…');
-  const j=await call(action,{force}); if(j){ toast('✅ '+action+' sent'); setTimeout(loadOverview,1600); } }
+  const j=await call(action,{force}),id=j?.command_id; if(j){ toast((id?'⏳ ':'✅ ')+action+' sent'); id?pollNuke(id,0,action):setTimeout(loadOverview,1600); } }
 
 function dangerExecute(){ const sel=document.querySelector('input[name="danger"]:checked');
   if(!sel)return toast('Pick a danger-zone action first');
@@ -769,38 +759,38 @@ async function wipeData(){
   if(prompt('This DELETES every stored market-data row — legacy ticks/candles AND the official minute candles + fetch log for BOTH brokers — then restarts empty. The box must be RUNNING. Type WIPE to confirm:')!=='WIPE')return toast('cancelled');
   toast('wiping → fresh start…');
   const j=await call('wipe-questdb',{force:true,confirm:'WIPE'});
-  if(j&&j.ok){ toast('✅ wipe started — fresh data from next session'); setTimeout(loadOverview,4000); }
+  if(j?.ok){ toast('✅ wipe started — fresh data from next session'); setTimeout(loadOverview,4000); }
   else if(j) toast(j.error||'wipe failed — is the box running?'); }
 async function dockerReset(){
   if(prompt('☢ FULL DOCKER NUKE. Stops the app, DELETES Docker containers + volumes + images (full QuestDB wipe — ALL data INCLUDING the SEBI-retention audit tables) + prune, then rebuilds QuestDB fresh + restarts the app. The box must be RUNNING. Type NUKE-DOCKER to confirm:')!=='NUKE-DOCKER')return toast('cancelled');
   if(!confirm('Last check: every table is destroyed, including audit history. Continue?'))return toast('cancelled');
   toast('☢ full docker nuke dispatched → wiping in background (~2-3 min)…');
   const j=await call('docker-reset',{force:$('force').checked,confirm:'NUKE-DOCKER'});
-  if(!(j&&j.ok)){ if(j) toast(j.error||'docker-reset failed — is the box running?'); return; }
-  if(!j.command_id){ toast('⚠️ nuke dispatched but no command id — re-check the ticks count in ~3 min'); setTimeout(loadOverview,8000); return; }
+  if(!j?.ok){ if(j) toast(j.error||'docker-reset failed — is the box running?'); return; }
+  if(!j.command_id)return toast('⚠️ nuke dispatched but no command id — re-check the ticks count in ~3 min');
   pollNuke(j.command_id,0); }
 async function bareNuke(){
   if(prompt('☢️ BARE NUKE. Deletes EVERY Docker container + image + volume and LEAVES THE BOX COMPLETELY EMPTY — nothing rebuilt, nothing running, trading OFF until you redeploy (exactly like deleting all three in Docker Desktop). Type ERASE to confirm:')!=='ERASE')return toast('cancelled');
   if(!confirm('Final check: the box is left BARE and DEAD (no QuestDB, no app). You will need to redeploy to bring it back. Continue?'))return toast('cancelled');
   toast('☢️ bare nuke dispatched → erasing everything…');
   const j=await call('docker-nuke-bare',{force:true,confirm:'ERASE'});
-  if(!(j&&j.ok)){ if(j) toast(j.error||'bare-nuke failed — is the box running?'); return; }
+  if(!j?.ok){ if(j) toast(j.error||'bare-nuke failed — is the box running?'); return; }
   if(!j.command_id)return toast('⚠️ dispatched but no command id — re-check the box in ~1 min');
   pollNuke(j.command_id,0); }
-async function pollNuke(cid,n){
-  if(n>40){ toast('⏳ still running after 3+ min — re-check the box manually'); setTimeout(loadOverview,4000); return; }
-  const s=await call('command-status',{command_id:cid}); const st=(s&&s.status)||'', out=(s&&s.stdout_tail)||'';
-  if(st==='DeliveryTimedOut'){ toast('⏳ the box did not pick this up within 2 minutes, so it was NOT run. Nothing was deleted.'); setTimeout(loadOverview,4000); return; }
-  if(/^(Success|Failed|Cancelled|TimedOut)$/.test(st)){
-    if(out.includes('LOCKED-ON-BOX')){ toast('🔒 refused on the box: it is inside the 9:00 AM to 3:52 PM lock. Nothing was stopped or deleted.'); }
-    else if(out.includes('SEBI-PRESERVE-ABORT')){ toast('🔴 stopped before deleting anything: the 5-year records could not be saved first. The app was restarted.'); }
-    else if(out.includes('DOCKER-RESET-FAILED')){ toast('🔴 NUKE FAILED — QuestDB volume still in use, data NOT wiped. Check the box.'); }
-    else if(out.includes('bare-nuke-complete')){ toast('☢️ BARE NUKE complete — 0 containers, 0 images, 0 volumes. Box is empty + DEAD (redeploy to restart).'); }
-    else if(out.includes('bare-nuke-PARTIAL')){ toast('🟠 bare nuke PARTIAL — something is still in-use. '+(out.match(/BARE-NUKE-RESULT[^\n]*/)||[''])[0]); }
-    else if(out.includes('docker-reset-dispatched')){ toast('✅ nuke complete — empty DB; app restarting'); }
-    else { toast('⚠️ nuke finished ('+st+') — re-check the box'); }
-    setTimeout(loadOverview,6000); return; }
-  setTimeout(()=>pollNuke(cid,n+1),5000); }
+async function pollNuke(cid,n,name){
+  const say=m=>{toast(m);setTimeout(loadOverview,6000);};
+  if(n>40)return say('⏳ still running after 3+ min — re-check the box manually');
+  const s=await call('command-status',{command_id:cid}), st=s?.status, has=t=>s.stdout_tail?.includes(t);
+  if(st==='DeliveryTimedOut')return say('⏳ the box did not pick this up within 2 minutes, so it was NOT run. Nothing was deleted.');
+  if(/^(Success|Failed|Cancelled|TimedOut)$/.test(st))return say(name?(st==='Success'?'✅ '+name+' done':'🔴 '+name+' FAILED on the box ('+st+')')
+    :has('LOCKED-ON-BOX')?'🔒 refused on the box: it is inside the 9:00 AM to 3:52 PM lock. Nothing was stopped or deleted.'
+    :has('SEBI-PRESERVE-ABORT')?'🔴 stopped before deleting anything: the 5-year records could not be saved first. The app was restarted.'
+    :has('DOCKER-RESET-FAILED')?'🔴 NUKE FAILED — QuestDB volume still in use, data NOT wiped. Check the box.'
+    :has('bare-nuke-complete')?'☢️ BARE NUKE complete — 0 containers, 0 images, 0 volumes. Box is empty + DEAD (redeploy to restart).'
+    :has('bare-nuke-PARTIAL')?'🟠 bare nuke PARTIAL — something is still in-use. '+(s.stdout_tail.match(/BARE-NUKE-RESULT[^\n]*/)||[''])[0]
+    :has('docker-reset-dispatched')?'✅ nuke complete — empty DB; app restarting'
+    :'⚠️ nuke finished ('+st+') — re-check the box');
+  setTimeout(()=>pollNuke(cid,n+1,name),5000); }
 
 function startAuto(){ stopAuto(); if($('auto').checked) timer=setInterval(()=>{ if(curTab==='overview') loadOverview(); if(curTab==='movers'&&!document.hidden&&performance.now()-moversLastAttempt>=30000) loadMovers(); },8000); }
 function stopAuto(){ clearInterval(timer); }
@@ -1151,20 +1141,18 @@ function takeLaunch(){
   const target=query.get('tab')||fragment.get('tgWebAppStartParam')||location.hash.slice(1)||location.pathname.split('/').pop();
   initialTab=target==='status'||target==='overview'?'overview':'movers';
   const initData=fragment.get('tgWebAppData');
-  const legacyKey=fragment.get('key')||query.get('key');
-  if(initData!==null||legacyKey||[...query.keys(),...fragment.keys()].some(k=>k.startsWith('tgWebApp'))){
+  if([...query.keys(),...fragment.keys()].some(k=>k==='key'||k.startsWith('tgWebApp'))){
     history.replaceState(null,'',location.pathname);
   }
-  return {initData,legacyKey};
+  return initData;
 }
 
 async function startPortal(){
-  let launch;
-  try{ launch=takeLaunch(); }catch{
+  let initData;
+  try{ initData=takeLaunch(); }catch{
     TOKEN=''; $('login-status').textContent='Unable to open a private session. '+telegramPrompt; return;
   }
-  if(launch.initData===null){
-    if(launch.legacyKey){ TOKEN=launch.legacyKey; keySave(TOKEN); }
+  if(initData===null){
     if(TOKEN){ $('tok').value=TOKEN; showSession(); }
     return;
   }
@@ -1176,7 +1164,7 @@ async function startPortal(){
   const timeout=setTimeout(()=>controller.abort(),15e3);
   try{
     const response=await fetch(portalEndpoint,{method:'POST',credentials:'omit',redirect:'error',cache:'no-store',
-      headers:{'content-type':'application/json'},body:JSON.stringify({action:'telegram-session',init_data:launch.initData}),
+      headers:{'content-type':'application/json'},body:JSON.stringify({action:'telegram-session',init_data:initData}),
       signal:controller.signal});
     if(!response.ok)throw new Error();
     const session=await response.json();

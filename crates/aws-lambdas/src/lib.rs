@@ -50,6 +50,7 @@ pub mod operator_control_commands;
 pub mod operator_movers;
 #[path = "../../common/src/operator_movers_wire.rs"]
 pub mod operator_movers_wire;
+pub mod owner_stop;
 pub mod qdb_console_front;
 pub mod qdb_console_proxy;
 pub mod start_watchdog;

@@ -216,7 +216,7 @@ fn classify(i: FeedHealthInput) -> (FeedHealthVerdict, &'static str) {
     match i.last_tick_age_secs {
         None => (Down, "connected but no ticks received yet"),
         Some(age) if age > FEED_STALE_TICK_SECS => (Down, "connected but ticks have gone silent"),
-        Some(_) => (Ok, "live — ticks flowing, no loss"),
+        Some(_) => (Ok, "live — ticks flowing"),
     }
 }
 

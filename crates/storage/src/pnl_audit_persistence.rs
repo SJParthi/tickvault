@@ -2,6 +2,12 @@
 //! 2026-07-14 of the Phase-0 Item-25 table deleted in #T4 2026-05-20;
 //! runbook `.claude/rules/project/wave-2-error-codes.md` STORAGE-GAP-03).
 //!
+//! Since 2026-12-24 the paper order runtime writes the `OnEod` row at its
+//! daily reset, just before it clears the book
+//! (`crates/app/src/order_runtime_day_audit.rs`, through
+//! [`crate::pnl_day_record`]). The text on dormancy below is about the older
+//! emitter, `order_observability.rs`.
+//!
 //! Snapshot triggers (the `snapshot_kind` SYMBOL):
 //!   * `OnEod` — **the ONLY emitted kind today**: ONE aggregate row per
 //!     trading day at the market-close signal (sentinel `security_id = 0`,
@@ -47,7 +53,8 @@
 //!     security_id LONG, exchange_segment SYMBOL, snapshot_kind SYMBOL,
 //!     net_position_qty LONG, avg_entry_price DOUBLE, mark_price DOUBLE,
 //!     realized_pnl DOUBLE, unrealized_pnl DOUBLE,
-//!     mode SYMBOL, feed SYMBOL
+//!     mode SYMBOL, feed SYMBOL,
+//!     open_positions LONG
 //! ) timestamp(ts) PARTITION BY DAY
 //! DEDUP UPSERT KEYS(ts, trading_date_ist, security_id, exchange_segment, snapshot_kind, feed);
 //! ```
@@ -150,6 +157,9 @@ pub struct PnlAuditRow {
     pub mode: &'static str,
     /// Source broker (`dhan` always today).
     pub feed: &'static str,
+    /// Positions still open at the snapshot, for the aggregate OnEod row.
+    /// `None` leaves the column NULL.
+    pub open_positions: Option<i64>,
 }
 
 /// The idempotent `CREATE TABLE` DDL for `pnl_audit`. Pure.
@@ -169,7 +179,8 @@ pub fn pnl_audit_create_ddl() -> String {
             realized_pnl     DOUBLE, \
             unrealized_pnl   DOUBLE, \
             mode             SYMBOL, \
-            feed             SYMBOL\
+            feed             SYMBOL, \
+            open_positions   LONG\
         ) timestamp(ts) PARTITION BY DAY \
         DEDUP UPSERT KEYS({DEDUP_KEY_PNL_AUDIT});"
     )
@@ -228,6 +239,7 @@ pub async fn ensure_pnl_audit_table(questdb_config: &QuestDbConfig) -> bool {
         ("unrealized_pnl", "DOUBLE"),
         ("mode", "SYMBOL"),
         ("feed", "SYMBOL"),
+        ("open_positions", "LONG"),
     ] {
         statements.push(format!(
             "ALTER TABLE {PNL_AUDIT_TABLE} ADD COLUMN IF NOT EXISTS {col} {ty};"
@@ -372,6 +384,16 @@ impl PnlAuditWriter {
         }
     }
 
+    /// A writer that sends nothing: every flush goes to the disk tier, whose
+    /// drain keys the table before it replays. For a row whose table is not
+    /// confirmed yet ([`crate::pnl_day_record`]).
+    pub(crate) fn disk_only() -> Self {
+        Self {
+            spill: Some(AuditSpill::for_table(SPILL_TABLE)),
+            ..Self::for_test()
+        }
+    }
+
     /// Test constructor — disconnected writer, empty buffer.
     #[must_use]
     // TEST-EXEMPT: test-only helper used by the append/flush unit tests below.
@@ -440,7 +462,13 @@ impl PnlAuditWriter {
                     "unrealized_pnl",
                     clamp_finite(r.unrealized_pnl, "unrealized_pnl"),
                 )
-                .context("unrealized_pnl")?
+                .context("unrealized_pnl")?;
+            if let Some(open) = r.open_positions {
+                self.buffer
+                    .column_i64("open_positions", open)
+                    .context("open_positions")?;
+            }
+            self.buffer
                 .at(TimestampNanos::new(r.ts_ist_nanos))
                 .context("designated timestamp")?;
             Ok(())
@@ -621,6 +649,7 @@ mod tests {
             unrealized_pnl: 340.25,
             mode: "paper",
             feed: "dhan",
+            open_positions: Some(2),
         }
     }
 
@@ -640,6 +669,7 @@ mod tests {
             "unrealized_pnl",
             "mode",
             "feed",
+            "open_positions",
         ] {
             assert!(ddl.contains(col), "DDL missing column {col:?}: {ddl}");
         }
@@ -725,6 +755,26 @@ mod tests {
             line.contains("unrealized_pnl=340.25"),
             "unrealized_pnl: {line}"
         );
+        assert!(line.contains("open_positions=2i"), "{line}");
+    }
+
+    /// An unknown count is left out (NULL), never written as zero.
+    #[test]
+    fn test_append_pnl_audit_row_leaves_an_unknown_open_position_count_out() {
+        for (open, wanted) in [(None, None), (Some(0), Some("open_positions=0i"))] {
+            let mut w = PnlAuditWriter::for_test();
+            w.append_pnl_audit_row(&PnlAuditRow {
+                open_positions: open,
+                ..sample_row()
+            })
+            .expect("append");
+            assert_eq!(w.pending(), 1);
+            let line = w.buffer_utf8();
+            match wanted {
+                Some(text) => assert!(line.contains(text), "{line}"),
+                None => assert!(!line.contains("open_positions"), "{line}"),
+            }
+        }
     }
 
     /// Financial boundary: a flat zero-P&L day (no trades) appends a

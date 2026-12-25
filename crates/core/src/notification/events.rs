@@ -2041,7 +2041,8 @@ impl NotificationEvent {
                          What to do RIGHT NOW:\n\
                          1. Check the database is up and reachable.\n\
                          2. Confirm the live feeds recorded candles today.\n\
-                         3. Re-run the check once the database is healthy."
+                         3. Nothing to re-run: this day is checked again by itself \
+                         at the next start."
                     )
                 } else {
                     let dhan_date_ist = html_escape(dhan_date_ist);

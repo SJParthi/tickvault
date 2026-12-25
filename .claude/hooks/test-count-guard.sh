@@ -3,7 +3,7 @@
 # Prevents accidental test deletion. Count can only go UP.
 # Called by: pre-commit (Gate 8), pre-push (Gate 5), pre-PR (Gate 5)
 #
-# Baseline stored in .claude/hooks/.test-count-baseline (gitignored)
+# Baseline stored in .claude/hooks/.test-count-baseline (tracked in git)
 #
 # 2026-08-22 — SECOND BLIND SPOT, covered elsewhere, recorded here so nobody
 # assumes this file handles it: counting ATTRIBUTES cannot see a test that is
@@ -39,11 +39,11 @@ BASELINE_FILE="$HOOKS_DIR/.test-count-baseline"
 # functions — roughly an eighth of the suite — which could have been deleted
 # wholesale without the "count may only increase" guard noticing.
 #
-# Both forms are now counted. Because this ADDS a category the total can only
-# rise, so the baseline is re-stamped to the true combined count in the same
-# commit; the ratchet stays strictly stronger, never weaker.
-SYNC_COUNT=$(grep -r '#\[test\]' crates/ --include='*.rs' 2>/dev/null | wc -l | tr -d ' ')
-ASYNC_COUNT=$(grep -rE '#\[(tokio|async_std)::test' crates/ --include='*.rs' 2>/dev/null | wc -l | tr -d ' ')
+# Both forms are now counted. 2026-12-24: the attribute must open its line.
+# Before, a comment or a string that names it counted as a test (104 of them),
+# so a comment could stand in for a deleted test.
+SYNC_COUNT=$(grep -rhE '^[[:space:]]*#\[test\]' crates/ --include='*.rs' 2>/dev/null | wc -l | tr -d ' ')
+ASYNC_COUNT=$(grep -rhE '^[[:space:]]*#\[(tokio|async_std)::test' crates/ --include='*.rs' 2>/dev/null | wc -l | tr -d ' ')
 CURRENT_COUNT=$(( SYNC_COUNT + ASYNC_COUNT ))
 
 if [ -z "$CURRENT_COUNT" ] || [ "$CURRENT_COUNT" -eq 0 ]; then
@@ -85,17 +85,17 @@ if [ "$CURRENT_COUNT" -lt "$BASELINE" ]; then
   exit 2
 fi
 
-if [ "$CURRENT_COUNT" -gt "$BASELINE" ]; then
-  # Baseline is TRACKED IN GIT since 2026-08-07 so the ratchet is real in CI.
-  # Auto-writing it here would dirty every working tree on every machine whose
-  # count differs -- exactly the breakage that forced the 2026-07-13 untracking
-  # (see .claude/rules/project/enforcement.md). Ratchet movement is now a
-  # deliberate, PR-visible edit, same discipline as
-  # quality/crate-coverage-thresholds.toml. Improvement still PASSES.
-  echo "  PASS: Test count increased ($BASELINE -> $CURRENT_COUNT)." >&2
-  echo "  Ratchet it in THIS PR:  echo $CURRENT_COUNT > $BASELINE_FILE" >&2
+# The baseline is TRACKED IN GIT since 2026-08-07 and moved by hand: writing it
+# here would dirty every working tree whose count differs (the 2026-07-13
+# untracking; see .claude/rules/project/enforcement.md).
+# 2026-12-24: a floor left far behind protects nothing (it was 1,082 tests
+# behind, so that many could go unnoticed), so falling more than 100 behind
+# fails too. The slack lets changes that add tests merge side by side.
+if [ "$((CURRENT_COUNT - BASELINE))" -gt 100 ]; then
+  echo "  FAIL: the floor ($BASELINE) is more than 100 tests behind ($CURRENT_COUNT). Raise it in this PR: echo $CURRENT_COUNT > $BASELINE_FILE" >&2
+  exit 2
 else
-  echo "  PASS: Test count stable ($CURRENT_COUNT tests)" >&2
+  echo "  PASS: $CURRENT_COUNT tests (floor $BASELINE)" >&2
 fi
 
 exit 0

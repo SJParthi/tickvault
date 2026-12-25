@@ -19,8 +19,13 @@
 //!    changed), the kept candles become one ordinary seal spill file and the
 //!    existing boot drain writes them again. One coded `warn!` names how many
 //!    and which candle times. The table's key makes a repeat replace the same
-//!    row. In every other case the files are removed: a crash of the program
-//!    alone leaves the page cache, so nothing was lost.
+//!    row.
+//! 3. When only the program restarted, the page cache is intact but may not
+//!    be on disk yet, so the kept candles move to `previous.bin` for the next
+//!    [`FILE_COVERS_SECS`]: a power cut soon after the restart still finds
+//!    them. A clean stop followed by a machine restart removes everything.
+//!
+//! Only the fullest copy of each candle is put back, whichever file it is in.
 //!
 //! 1-second candles are left out: they are most of the volume, and the
 //! restart's own replay rebuilds them.
@@ -41,10 +46,13 @@
 //! - When the thread cannot keep up or cannot write, what it held is dropped
 //!   rather than kept with a hole, because a missing newer copy would let an
 //!   older one overwrite it. Counted on [`RECENT_RESET_COUNTER`].
+//! - A power cut seconds after a CLEAN stop, with no start in between, reads
+//!   as an ordinary machine restart: nothing is put back.
 //! - Where the kernel gives no boot id (macOS), any unclean stop counts as a
 //!   machine restart.
 //! - Tested with files and a stub clock, never with a real power cut.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -84,6 +92,10 @@ const QUEUE_COMMITS: usize = 64;
 pub const RECENT_RESET_COUNTER: &str = "tv_seal_recent_reset_total";
 
 const FILES: [&str; 2] = ["a.bin", "b.bin"];
+/// What the earlier process of this machine boot kept.
+const PREVIOUS_FILE: &str = "previous.bin";
+/// Every file that can hold kept candles, oldest first.
+const KEPT_FILES: [&str; 3] = [PREVIOUS_FILE, FILES[0], FILES[1]];
 const BOOT_ID_FILE: &str = "boot_id";
 const KERNEL_BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
 
@@ -121,6 +133,8 @@ struct RecentPair {
     last_sync: Instant,
     dirty: bool,
     failing: bool,
+    /// When [`PREVIOUS_FILE`] has outlived the writeback it waits for.
+    previous_until: Option<Instant>,
 }
 
 impl RecentPair {
@@ -134,6 +148,14 @@ impl RecentPair {
             last_sync: now,
             dirty: false,
             failing: false,
+            previous_until: Some(now + Duration::from_secs(FILE_COVERS_SECS)),
+        }
+    }
+
+    /// Removes the earlier process's candles once their rows are on disk.
+    fn drop_previous_if_due(&mut self, now: Instant) {
+        if self.previous_until.take_if(|until| now >= *until).is_some() {
+            drop(std::fs::remove_file(self.dir.join(PREVIOUS_FILE)));
         }
     }
 
@@ -202,7 +224,7 @@ impl RecentPair {
 }
 
 fn remove_files(dir: &Path) {
-    for name in FILES {
+    for name in KEPT_FILES {
         drop(std::fs::remove_file(dir.join(name)));
     }
 }
@@ -223,6 +245,7 @@ fn run(rx: &Receiver<Vec<u8>>, mut pair: RecentPair) {
             Err(RecvTimeoutError::Disconnected) => return,
         }
         pair.sync_if_due(Instant::now());
+        pair.drop_previous_if_due(Instant::now());
     }
 }
 
@@ -234,12 +257,18 @@ struct Restored {
     range: Option<(u32, u32)>,
 }
 
-/// Every intact record of both files, in file order. The tail a power cut left
-/// torn or zeroed fails its checksum and is left out.
+/// Security id, segment, feed, timeframe and start: one row of a candle table.
+type CandleKey = (u64, u8, usize, u8, u32);
+
+/// The fullest intact copy of every candle in the kept files. The files take
+/// turns, so their order says nothing about which copy is newer. The tail a
+/// power cut left torn or zeroed fails its checksum and is left out.
 fn intact_records(dir: &Path) -> (Vec<u8>, Restored) {
     let mut bytes = Vec::new();
     let mut found = Restored::default();
-    for name in FILES {
+    // How full each candle's kept copy is, and where that copy starts.
+    let mut kept: HashMap<CandleKey, ((u32, u64), usize)> = HashMap::new();
+    for name in KEPT_FILES {
         let Ok(raw) = std::fs::read(dir.join(name)) else {
             continue;
         };
@@ -254,6 +283,23 @@ fn intact_records(dir: &Path) -> (Vec<u8>, Restored) {
             if at == 0 {
                 continue; // a zeroed block is not a candle
             }
+            let candle: CandleKey = (
+                seal.security_id,
+                seal.exchange_segment_code,
+                seal.feed.index(),
+                seal.tf_ordinal,
+                at,
+            );
+            let fullness = (seal.tick_count, seal.volume);
+            if let Some((held, start)) = kept.get_mut(&candle) {
+                let slot = bytes.get_mut(*start..*start + SEAL_SPILL_RECORD_SIZE);
+                if let Some(slot) = slot.filter(|_| fullness > *held) {
+                    slot.copy_from_slice(record);
+                    *held = fullness;
+                }
+                continue;
+            }
+            kept.insert(candle, (fullness, bytes.len()));
             bytes.extend_from_slice(record);
             found.candles += 1;
             found.range = Some(
@@ -291,6 +337,26 @@ fn restore(dir: &Path, spill_dir: &Path, now_unix_secs: i64) -> std::io::Result<
     Ok(found)
 }
 
+/// Sets what this machine boot's earlier process kept aside for the first
+/// [`FILE_COVERS_SECS`] of this one. A crash loop adds to the same file, whose
+/// oldest candles go past [`FILE_MAX_BYTES`].
+fn keep_previous(dir: &Path) -> std::io::Result<()> {
+    let (mut bytes, _) = intact_records(dir);
+    let max = usize::try_from(FILE_MAX_BYTES).unwrap_or(usize::MAX);
+    bytes.drain(..bytes.len().saturating_sub(max));
+    if !bytes.is_empty() {
+        let tmp = dir.join("previous.tmp");
+        crate::wal_applied_watermark::write_fresh(&tmp, &bytes)?;
+        std::fs::rename(&tmp, dir.join(PREVIOUS_FILE))?;
+        // Durable before the files it was read from go.
+        sync_directory(dir)?;
+    }
+    for name in FILES {
+        drop(std::fs::remove_file(dir.join(name)));
+    }
+    Ok(())
+}
+
 /// Whether the candles kept by the previous process may be missing from the
 /// database: it did not stop cleanly, and the machine restarted since (an
 /// unknown boot id counts as restarted).
@@ -300,8 +366,12 @@ fn machine_went_down(
     boot_id: Option<&str>,
 ) -> bool {
     let clean = matches!(previous, PreviousUnwritten::Read(record) if record.clean);
-    let same_boot = kept_boot_id.is_some() && kept_boot_id == boot_id;
-    !clean && !same_boot
+    !clean && !same_machine_boot(kept_boot_id, boot_id)
+}
+
+/// Whether the machine is still in the boot the kept candles were written in.
+fn same_machine_boot(kept_boot_id: Option<&str>, boot_id: Option<&str>) -> bool {
+    kept_boot_id.is_some() && kept_boot_id == boot_id
 }
 
 fn read_trimmed(path: &Path) -> Option<String> {
@@ -310,8 +380,8 @@ fn read_trimmed(path: &Path) -> Option<String> {
     (!text.is_empty()).then(|| text.to_string())
 }
 
-/// Restores or clears what the previous process kept, and leaves the folder
-/// ready for this one.
+/// Restores, sets aside or clears what the previous process kept, and leaves
+/// the folder ready for this one.
 fn prepare(
     dir: &Path,
     spill_dir: &Path,
@@ -322,6 +392,12 @@ fn prepare(
     std::fs::create_dir_all(dir)?;
     let boot_id_path = dir.join(BOOT_ID_FILE);
     let kept_boot_id = read_trimmed(&boot_id_path);
+    if same_machine_boot(kept_boot_id.as_deref(), boot_id) {
+        // Left behind, stale files could be put back over newer candles. The
+        // boot id file already names this boot.
+        keep_previous(dir).inspect_err(|_| remove_files(dir))?;
+        return Ok(Restored::default());
+    }
     let restored = if machine_went_down(previous, kept_boot_id.as_deref(), boot_id) {
         restore(dir, spill_dir, now_unix_secs)?
     } else {
@@ -338,7 +414,7 @@ fn prepare(
 
 /// Call once at boot, after the previous process's marker is published
 /// ([`crate::seal_writer_loop::publish_previous_unwritten`]) and before the
-/// seal writer's boot drain. Cold: at most two file reads and one write.
+/// seal writer's boot drain. Cold: reads what was kept and writes it once.
 // TEST-EXEMPT: the process-wide wiring over the tested `prepare`, `RecentPair` and `run`.
 pub fn start_at_boot(spill_dir: &Path) {
     metrics::counter!(RECENT_RESET_COUNTER).increment(0);
@@ -384,12 +460,17 @@ pub fn start_at_boot(spill_dir: &Path) {
             let first = QUEUE.set(tx).is_ok();
             info!(first, "spare copy of the newest candles is on");
         }
-        Err(err) => warn!(
-            code = ErrorCode::AggregatorSeal01IlpFailed.code_str(),
-            source = "seal_recent",
-            ?err,
-            "the spare copy of the newest candles is off for this run: no thread"
-        ),
+        Err(err) => {
+            // Nothing would ever drop what was set aside, and hours later it
+            // could be put back over newer candles.
+            remove_files(dir);
+            warn!(
+                code = ErrorCode::AggregatorSeal01IlpFailed.code_str(),
+                source = "seal_recent",
+                ?err,
+                "the spare copy of the newest candles is off for this run: no thread"
+            );
+        }
     }
 }
 
@@ -508,7 +589,7 @@ mod tests {
         assert_eq!(
             restored,
             Restored {
-                candles: 3,
+                candles: 2,
                 range: Some((DAY + 36_000, DAY + 36_900)),
             }
         );
@@ -518,7 +599,8 @@ mod tests {
         assert!(crate::seal_spill::is_spill_record_name(name), "{name}");
         assert_eq!(
             std::fs::read(&files[0]).expect("spill"),
-            encode(&[first, fuller, later])
+            encode(&[fuller, later]),
+            "one record per candle, the fuller copy"
         );
         assert!(!path.exists(), "restored once");
         let again = prepare(
@@ -531,6 +613,81 @@ mod tests {
         .expect("third boot");
         assert_eq!(again, Restored::default());
         assert_eq!(spill_files(spill.path()).len(), 1);
+    }
+
+    /// The files take turns, so the amended copy can sit in the one read
+    /// first. Only it may come back, whichever file holds it.
+    #[test]
+    fn test_regression_the_fuller_copy_comes_back_whichever_file_holds_it() {
+        let first = seal(7, TfIndex::M5, DAY + 36_000, 5);
+        let mut amended = seal(7, TfIndex::M5, DAY + 36_000, 6);
+        amended.state.close = 101.0;
+        // Same id and time on another segment and timeframe: other candles.
+        let segment = BufferedSeal::new(7, 2, TfIndex::M5, first.state, Feed::Dhan);
+        let frame = BufferedSeal::new(7, 1, TfIndex::M1, first.state, Feed::Dhan);
+        for (older, newer) in [(FILES[0], FILES[1]), (FILES[1], FILES[0])] {
+            let recent = TestDir::new();
+            let old = encode(&[first, segment, frame]);
+            std::fs::write(recent.path().join(older), old).expect("older file");
+            std::fs::write(recent.path().join(newer), encode(&[amended])).expect("newer file");
+            let (bytes, found) = intact_records(recent.path());
+            assert_eq!(found.candles, 3, "newer copy in {newer}");
+            let record = |seal: &BufferedSeal| encode(std::slice::from_ref(seal));
+            let back: Vec<&[u8]> = bytes.chunks_exact(SEAL_SPILL_RECORD_SIZE).collect();
+            for expected in [&amended, &segment, &frame] {
+                assert!(back.contains(&record(expected).as_slice()), "{newer}");
+            }
+        }
+    }
+
+    /// The program restarts on the same machine boot, crashed or not, and the
+    /// power goes seconds later, before the first rows reached the disk.
+    #[test]
+    fn test_regression_a_cut_soon_after_a_program_restart_loses_no_candle() {
+        for stop in [unclean, clean] {
+            let recent = TestDir::new();
+            let spill = TestDir::new();
+            let now = Instant::now();
+            let boot = |previous, id| prepare(recent.path(), spill.path(), previous, Some(id), 0);
+            boot(clean(), "boot-1").expect("first start");
+            // Three processes in the one machine boot, each keeping a candle.
+            for minute in 0..3_u32 {
+                let mut pair = RecentPair::new(recent.path().to_path_buf(), now);
+                let kept = seal(9, TfIndex::M5, DAY + 36_000 + minute * 300, 5);
+                pair.append(&encode(&[kept]), now);
+                drop(pair);
+                if minute < 2 {
+                    let again = boot(stop(), "boot-1").expect("program restart");
+                    assert_eq!(again, Restored::default(), "nothing is written again yet");
+                    assert!(spill_files(spill.path()).is_empty());
+                }
+            }
+            let restored = boot(unclean(), "boot-2").expect("after the cut");
+            assert_eq!(restored.candles, 3);
+            assert_eq!(restored.range, Some((DAY + 36_000, DAY + 36_600)));
+            assert_eq!(spill_files(spill.path()).len(), 1);
+            assert!(!recent.path().join(PREVIOUS_FILE).exists(), "put back once");
+        }
+    }
+
+    /// The earlier process's candles go once their rows are on disk, and at
+    /// once when the copy is dropped for a hole.
+    #[test]
+    fn test_previous_candles_are_dropped_after_the_window_and_on_a_reset() {
+        let recent = TestDir::new();
+        let previous = recent.path().join(PREVIOUS_FILE);
+        let now = Instant::now();
+        let window = Duration::from_secs(FILE_COVERS_SECS);
+        std::fs::write(&previous, b"kept").expect("previous");
+        let mut pair = RecentPair::new(recent.path().to_path_buf(), now);
+        pair.drop_previous_if_due(now + window - Duration::from_secs(1));
+        assert!(previous.exists());
+        pair.drop_previous_if_due(now + window);
+        assert!(!previous.exists());
+
+        std::fs::write(&previous, b"kept").expect("previous");
+        pair.reset(None);
+        assert!(!previous.exists(), "a hole drops both");
     }
 
     #[test]

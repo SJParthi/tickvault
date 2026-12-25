@@ -5,7 +5,7 @@
 # automation primitives the operator asked to happen "automatically
 # every session":
 #
-#   1. `scripts/doctor.sh`                — infrastructure health snapshot
+#   1. `make doctor`                      — infrastructure health snapshot
 #   2. `scripts/validate-automation.sh`   — ratchet audit (30 checks)
 #   3. `scripts/mcp-doctor.sh`            — MCP server connectivity
 #
@@ -84,11 +84,7 @@ SUMMARY="$LOG_DIR/session-auto-health.latest.txt"
     fi
   }
 
-  if [[ -x "$PROJECT_DIR/scripts/doctor.sh" ]]; then
-    run_stage "doctor" "$PROJECT_DIR/scripts/doctor.sh"
-  else
-    echo "[doctor] SKIP (scripts/doctor.sh missing)"
-  fi
+  run_stage "doctor" "make -C '$PROJECT_DIR' doctor"
 
   if [[ -x "$PROJECT_DIR/scripts/validate-automation.sh" ]]; then
     run_stage "validate-automation" "$PROJECT_DIR/scripts/validate-automation.sh"

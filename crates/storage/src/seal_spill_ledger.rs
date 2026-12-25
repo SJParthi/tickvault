@@ -43,6 +43,8 @@
 //!   ([`SpillLedger::replay_is_older`]) and records what it commits
 //!   ([`SpillLedger::on_replay_commit`]), so a parked file resumed late
 //!   cannot write an older copy over one a later file already replayed.
+//! * The copies an earlier process left staged are entries too, recorded
+//!   after the boot drain (2026-12-24).
 //! * A live commit with no entry while the escalation queue holds anything
 //!   records a committed-only entry, so a queued original arriving later is
 //!   refused.
@@ -60,9 +62,12 @@
 //!
 //! **At capacity the ledger fails toward writing data.** A copy it cannot
 //! track is still written (counted as `untracked`), and while any untracked
-//! copy may be on disk, every live commit with no entry is mirrored to the
-//! spill (counted as `mirrored_overflow`), so the fullest copy is always on
-//! disk for the boot drain's max rule. Nothing is dropped.
+//! copy may be on disk, every live commit with no entry whose bucket is no
+//! later than the latest untracked copy's is mirrored to the spill (counted as
+//! `mirrored_overflow`), so the fullest copy is always on disk for the boot
+//! drain's max rule. Nothing is dropped. (Until 2026-12-24 every bar was
+//! mirrored; each mirrored copy was itself untracked, so the overflow never
+//! ended while candles kept coming.)
 
 use std::collections::HashMap;
 
@@ -193,6 +198,9 @@ struct Overflow {
     active: bool,
     disk_epoch: u32,
     queue_mark: u64,
+    /// Latest bucket of any untracked copy. No bar with a later bucket can
+    /// have an untracked copy on disk, so only bars up to it are mirrored.
+    max_bucket: Option<u32>,
     /// Latest bucket of any untracked copy written to the dead-letter file
     /// (audit PR L, L2). Only the boot drain reads that file, so such a copy
     /// stays on disk for the whole process; a live commit of a bar whose
@@ -342,12 +350,18 @@ impl SpillLedger {
     fn note_untracked(&mut self, bucket: u32, epoch: u32, dead_lettered: bool, queue_mark: u64) {
         let o = &mut self.overflow;
         o.active = true;
+        o.max_bucket = Some(o.max_bucket.map_or(bucket, |b| b.max(bucket)));
         if dead_lettered {
             o.dead_letter_max_bucket =
                 Some(o.dead_letter_max_bucket.map_or(bucket, |b| b.max(bucket)));
         }
         o.disk_epoch = o.disk_epoch.max(epoch);
         o.queue_mark = o.queue_mark.max(queue_mark);
+    }
+
+    /// Whether an untracked copy of a bar with this bucket may be on disk.
+    fn overflow_covers(&self, bucket: u32) -> bool {
+        self.overflow.active && self.overflow.max_bucket.is_some_and(|max| bucket <= max)
     }
 
     /// Decide what to do with a copy about to be appended to the spill.
@@ -442,9 +456,9 @@ impl SpillLedger {
             .overflow
             .dead_letter_max_bucket
             .is_some_and(|max| key.bucket_start_ist_secs <= max);
-        if !self.overflow.active && !queue_busy && !dead_letter_covers {
-            // No copy of this bar is on disk this process (or every one has
-            // been replayed and forgotten), and none can be in the queue.
+        if !self.overflow_covers(key.bucket_start_ist_secs) && !queue_busy && !dead_letter_covers {
+            // No known copy of this bar is on disk (or every one has been
+            // replayed and forgotten), and none can be in the queue.
             return LiveCommit::Nothing;
         }
         match self.entry(key) {
@@ -455,7 +469,7 @@ impl SpillLedger {
             // Full: the queued original, if any, may be written untracked.
             None => self.note_untracked(key.bucket_start_ist_secs, epoch, false, queue_mark),
         }
-        if self.overflow.active || dead_letter_covers {
+        if self.overflow_covers(key.bucket_start_ist_secs) || dead_letter_covers {
             LiveCommit::MirrorOverflow
         } else {
             LiveCommit::Nothing
@@ -1061,6 +1075,37 @@ mod tests {
         ledger.forget_replayed(1, IDLE);
         assert!(!ledger.overflowed());
         assert_eq!(ledger.len(), 0);
+    }
+
+    /// Regression: 2026-12-24 — after one outage filled the ledger, every
+    /// later live candle was mirrored to the spill, and each mirrored copy
+    /// (untracked too) kept the overflow going for the rest of the day.
+    #[test]
+    fn test_regression_an_overflow_ends_while_live_candles_keep_coming() {
+        let mut ledger = SpillLedger::with_capacity(2);
+        for sid in 1..=3 {
+            ledger.record_on_disk(&copy_of(sid, 2, TfIndex::M1, 600, 1, 1), 1, false, false, 0);
+        }
+        assert!(ledger.overflowed());
+        // The runner's order: commit, and append what the ledger asks for.
+        let mut epoch = 2;
+        let mut mirrored = 0;
+        let mut commit = |ledger: &mut SpillLedger, seal: &SerializedSeal| {
+            if ledger.on_live_commit(seal, false, epoch, 0) != LiveCommit::Nothing {
+                ledger.record_on_disk(seal, epoch, false, true, 0);
+                mirrored += 1;
+            }
+            epoch += 1;
+        };
+        // A fuller copy of the untracked bar is still kept on disk.
+        commit(&mut ledger, &copy_of(3, 2, TfIndex::M1, 600, 2, 1));
+        for minute in 11..100 {
+            commit(&mut ledger, &copy_of(3, 2, TfIndex::M1, minute * 60, 2, 1));
+        }
+        assert_eq!(mirrored, 1, "later bars cannot have an older copy on disk");
+        // Every spill copy so far is replayed: the overflow is over.
+        ledger.forget_replayed(2, IDLE);
+        assert!(!ledger.overflowed());
     }
 
     /// Regression: 2026-10-26 (audit PR L, L2) — the replay re-wrote a copy

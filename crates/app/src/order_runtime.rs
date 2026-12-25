@@ -225,7 +225,15 @@ impl MarkForwarder {
             })
             .is_err()
         {
-            metrics::counter!("tv_mark_forward_dropped_total").increment(1);
+            // The handle is kept from the first drop: `counter!` builds a new
+            // one on the heap (32 bytes) at every call once the production
+            // recorder is installed, which `dhat_mark_forward` could not see
+            // until 2026-12-24. Not taken at construction: the forwarder is
+            // built before the recorder is.
+            static DROPPED: std::sync::OnceLock<metrics::Counter> = std::sync::OnceLock::new();
+            DROPPED
+                .get_or_init(|| metrics::counter!("tv_mark_forward_dropped_total"))
+                .increment(1);
             // Counted here, REPORTED from the reconcile heartbeat.
             //
             // Until 2026-08-12 this site had the counter and nothing else:
@@ -766,6 +774,10 @@ mod book_watch;
 // The order_audit row of every trading stop and its end.
 #[path = "order_runtime_halt_audit.rs"]
 mod halt_audit;
+
+// The day's P&L row, and order rows no other table keeps.
+#[path = "order_runtime_day_audit.rs"]
+mod day_audit;
 
 pub(crate) use live_fill_arm::{LIVE_FILL_EXIT_RETRIES_COUNTER, POSITION_REPORTS_DROPPED};
 
@@ -2107,6 +2119,7 @@ async fn run_order_runtime(
     // sends prices for it and can sell it.
     live_fill_arm::report_restored_positions(&risk, &ctx);
     book_watch::register_metrics();
+    day_audit::ensure_table_at_start(&ctx);
     let mut halt_watch = halt_audit::HaltWatch::new();
     let mut last_persisted_rev = current_safety_revision(&risk, &oms);
     if file_needs_rewrite {
@@ -2700,6 +2713,7 @@ async fn process_mark(
         {
             // HP-2: O(1) incremental insert of the new self-test entry order.
             book.sync_pending_paper_order(oms, &entry_id, None);
+            day_audit::note_placed(ctx, oms, &entry_id);
         }
     }
 
@@ -2840,6 +2854,7 @@ async fn fill_paper_order(
             metrics::counter!("tv_paper_fills_synthesized_total").increment(1);
             let filled_order_id = fill.order_id.clone();
             let placed_close = if apply_fill(risk, book, &fill, ctx.leg_pnl_tx.as_ref()) {
+                day_audit::note_filled(ctx, oms.is_dry_run(), &order, &fill);
                 advance_self_test_on_fill(oms, risk, self_test, ctx, &filled_order_id, true).await
             } else {
                 None
@@ -3291,6 +3306,7 @@ async fn advance_self_test_on_fill(
             match oms.place_order(request).await {
                 Ok(close_id) => {
                     info!(order_id = %close_id, security_id = sid, "paper self-test close order placed");
+                    day_audit::note_placed(ctx, oms, &close_id);
                     let placed = close_id.clone();
                     self_test.phase = SelfTestPhase::AwaitingCloseFill {
                         order_id: close_id,

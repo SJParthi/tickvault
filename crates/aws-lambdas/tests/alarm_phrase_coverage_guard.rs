@@ -145,7 +145,8 @@ fn live_alarm_slugs() -> BTreeSet<String> {
 
 /// The keys of `local.error_code_alarm_groups` — the for_each the errcode
 /// alarm resource iterates (Quote 66 consolidated the 21 individual alarms
-/// into 6 operator-triage family alarms while keeping all 21 filters).
+/// into 6 operator-triage family alarms while keeping all 21 filters; three
+/// once-only codes have their own alarm again since 2026-12-25).
 fn error_code_keys() -> Vec<String> {
     let mut out = Vec::new();
     let src = error_code_alarms_tf();
@@ -214,6 +215,93 @@ fn every_phrase_names_an_alarm_that_still_exists() {
     );
 }
 
+/// Messages that name neither the broker nor the host, each on purpose: the
+/// cloud account, the order book, or our own storage and helpers. Sorted.
+const NAMES_NO_BROKER_OR_HOST: &[&str] = &[
+    "api-auth-failed",
+    "audit-rows-lost",
+    "aws-waste-check-not-invoked",
+    "binary-sha-stale",
+    "boot-heartbeat-gate-errors",
+    "boot-heartbeat-gate-not-invoked",
+    "boot-heartbeat-missing",
+    "budget-killswitch-errors",
+    "cold-backup-failing",
+    "daily-budget-digest-errors",
+    "daily-budget-digest-not-invoked",
+    "daily-loss-breach",
+    "deploy-provenance-blind",
+    "disk-used-high",
+    "durability-sync-failing",
+    "durable-floor-breach",
+    "errcode-data-loss",
+    "errcode-spill-deferral",
+    "errcode-stream-silent",
+    "hard-stop-guard-errors",
+    "hard-stop-guard-not-invoked",
+    "instance-status-failed",
+    "log-lines-dropped",
+    "market-data-persistence-loss",
+    "market-hours-gate-errors",
+    "market-hours-gate-not-invoked",
+    "order-audit-chain-loss",
+    "orders-placed-storm",
+    "questdb-disconnected",
+    "questdb-wal-suspended",
+    "safety-bound-or-monitor-blind",
+    "seal-writer-dropped",
+    "spill-dir-free-low",
+    "start-watchdog-errors",
+    "start-watchdog-not-invoked",
+    "system-status-failed",
+    "telegram-drops",
+    "telegram-webhook-errors",
+    "tick-spill-quarantined",
+    "ticks-dropped",
+    "ticks-lost-spill",
+    "wal-suspension-probe-blind",
+];
+
+/// Every message is one of three kinds, so a new one cannot arrive undecided:
+/// it opens with the broker, it opens with the host, or it is listed above.
+/// Until 2026-12-24 only five hand-picked messages were checked, and a new
+/// broker page without its broker's name passed.
+#[test]
+fn every_phrase_names_the_broker_or_the_host_or_is_listed_as_general() {
+    let mut sorted = NAMES_NO_BROKER_OR_HOST.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(sorted, NAMES_NO_BROKER_OR_HOST, "sorted and unique");
+
+    let (mut broker, mut host) = (0, 0);
+    for (key, phrase) in &ALARM_PHRASES {
+        let both = phrase.starts_with("🔷 DHAN / HOST: ");
+        let names_broker = both || phrase.starts_with("🔷 DHAN: ");
+        let names_host = both || phrase.starts_with("🖥️ HOST: ");
+        broker += usize::from(names_broker);
+        host += usize::from(names_host);
+        assert_ne!(
+            names_broker || names_host,
+            NAMES_NO_BROKER_OR_HOST.contains(key),
+            "{key}: open the message with the broker or the host it is about, or list \
+             it in NAMES_NO_BROKER_OR_HOST: {phrase:?}"
+        );
+        if !names_broker {
+            assert!(
+                !key.contains("dhan") && !phrase.to_lowercase().contains("dhan"),
+                "{key} is about the broker, so it must open with the broker's name: {phrase:?}"
+            );
+        }
+    }
+    assert!(broker >= 17 && host >= 5, "{broker} broker, {host} host");
+    for key in NAMES_NO_BROKER_OR_HOST {
+        assert!(
+            ALARM_PHRASES.iter().any(|(k, _)| k == key),
+            "{key} is listed but has no message any more"
+        );
+    }
+}
+
 #[test]
 fn the_alarm_file_discovery_actually_finds_files() {
     // The scan enumerates deploy/aws/terraform at runtime, so a NEW *.tf full
@@ -250,10 +338,11 @@ fn the_scan_is_not_vacuous() {
     let live = live_alarm_slugs();
     // ⚠ FLOOR LOWERED 90 -> 60 on 2026-11-11 (Quote 53) and held at 60 on
     // 2026-12-14 (Quote 66 consolidated 21 errcode alarms -> 6 family alarms
-    // with all 21 filters kept; 62 slugs live: 60 prod + 2 count-gated depth).
+    // with all 21 filters kept). 65 slugs since 2026-12-25: 63 prod + 2
+    // count-gated depth.
     assert!(
         live.len() >= 60,
-        "expected 62 live alarm slugs, parsed {}. A parser that silently returns few \
+        "expected 65 live alarm slugs, parsed {}. A parser that silently returns few \
          or none makes both directions of this guard pass while proving nothing — which \
          is the exact false-OK shape it exists to stop.",
         live.len()
@@ -265,6 +354,9 @@ fn the_scan_is_not_vacuous() {
         "errcode-live-feed",
         "errcode-boot-auth-oms",
         "errcode-universe-xverify",
+        "errcode-proc-01",
+        "errcode-clock-skew-01",
+        "errcode-dhan-feed-time-01",
     ] {
         assert!(
             live.contains(family),
@@ -283,11 +375,12 @@ fn guard_self_test_parser_bites() {
     let keys = error_code_keys();
     // 2026-12-14 (Quote 66): 6 operator-triage family alarms in
     // `error_code_alarm_groups`, backed by all 20 `error_code_alerts` filters +
-    // `hot_path_02` filter (zero error-code filters dropped).
+    // `hot_path_02` filter (zero error-code filters dropped). 2026-12-25 (noise
+    // lock §2.26 row 3): plus one alarm each for three once-only codes.
     assert_eq!(
         keys.len(),
-        6,
-        "error_code_alarm_groups key extraction expected 6 family alarms, found {}: {keys:?}",
+        9,
+        "error_code_alarm_groups key extraction expected 9 alarms, found {}: {keys:?}",
         keys.len()
     );
     assert!(keys.iter().all(|k| !k.contains(' ')), "keys must be slugs");

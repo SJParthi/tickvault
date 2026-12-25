@@ -121,6 +121,9 @@ pub struct WatchdogEnv {
     /// happened in. While it names this UTC month the 08:45 self-start is
     /// skipped, so the watchdog never undoes a budget stop.
     pub budget_stop_param: String,
+    /// The owner's own stop (`owner_stop`, Quote 69 row 10): while it holds,
+    /// no mode starts the box.
+    pub owner_stop_param: String,
     /// The drain hold (`drain_hold`, operator Quote 31, 2026-10-21): while
     /// the app reports the day's data is not yet in the database, the 16:30
     /// daily stop, the 16:45 stop check and the hourly curfew leave the box
@@ -147,6 +150,8 @@ impl WatchdogEnv {
             budget_stop_param: std::env::var("BUDGET_STOP_PARAM").unwrap_or_else(|_| {
                 crate::budget_stop_latch::DEFAULT_BUDGET_STOP_PARAM.to_string()
             }),
+            owner_stop_param: std::env::var(crate::owner_stop::OWNER_STOP_PARAM_ENV)
+                .unwrap_or_else(|_| crate::owner_stop::DEFAULT_OWNER_STOP_PARAM.to_string()),
             drain_hold_param: std::env::var("DRAIN_HOLD_PARAM")
                 .unwrap_or_else(|_| crate::drain_hold::DEFAULT_DRAIN_HOLD_PARAM.to_string()),
             muhurat_sessions: std::env::var(crate::muhurat_window::MUHURAT_SESSIONS_ENV)
@@ -170,6 +175,10 @@ pub trait Ec2Api {
     async fn describe(&self, instance_id: &str) -> Result<Option<InstanceDesc>, String>;
     async fn start_instances(&self, instance_id: &str) -> Result<(), String>;
     async fn stop_instances(&self, instance_id: &str) -> Result<(), String>;
+    /// `true` only when the 08:30 start is known to be switched off.
+    async fn daily_start_is_off(&self) -> bool {
+        false
+    }
 }
 
 /// SSM surface. `Err` mirrors a raised boto3 exception (ParameterNotFound,
@@ -635,6 +644,33 @@ pub async fn budget_stop_is_this_month<S: SsmApi>(
     crate::budget_stop_latch::budget_stop_is_latched(raw.as_deref(), now_utc)
 }
 
+/// `true` while the owner's own stop holds (`owner_stop`, Quote 69 row 10):
+/// pressed since the latest 08:30, or earlier with the 08:30 start switched
+/// off and the box not launched since. FAIL-OPEN like the two reads above; the
+/// box and the rule are read only for a note from an earlier day.
+pub async fn owner_stop_holds<E: Ec2Api, S: SsmApi>(
+    ec2: &E,
+    ssm: &S,
+    env: &WatchdogEnv,
+    now_utc: DateTime<Utc>,
+) -> bool {
+    let raw = match ssm.get_parameter(&env.owner_stop_param).await {
+        Ok(raw) => Some(raw),
+        Err(exc) => {
+            info!(error = %exc, "stopped-by-owner note unavailable — treating as not stopped");
+            None
+        }
+    };
+    match crate::owner_stop::owner_stop(raw.as_deref(), now_utc) {
+        crate::owner_stop::OwnerStop::None => false,
+        crate::owner_stop::OwnerStop::Today => true,
+        crate::owner_stop::OwnerStop::Earlier { next_start } => {
+            let (_, launched) = instance_info(ec2, &env.instance_id).await;
+            launched.is_some_and(|at| at < next_start) && ec2.daily_start_is_off().await
+        }
+    }
+}
+
 /// Read the drain hold (operator Quote 31). A failed read is no hold: the
 /// stop paths then behave exactly as before (the cost-safe direction).
 pub async fn read_drain_hold<S: SsmApi>(
@@ -774,6 +810,13 @@ async fn run_muhurat_check<E: Ec2Api, S: SsmApi, N: SnsApi>(
                     "started": false, "skipped": "holiday_stop"
                 }));
             }
+            if owner_stop_holds(ec2, ssm, env, now).await {
+                info!("muhurat_check — the owner stopped the box; not starting");
+                return Ok(json!({
+                    "mode": "muhurat_check", "phase": "in_window", "state": state,
+                    "started": false, "skipped": "owner_stop"
+                }));
+            }
             let attempt = try_self_start(ec2, &env.instance_id).await;
             let started = attempt.started();
             let capacity_refused =
@@ -908,6 +951,12 @@ pub async fn run_watchdog<E: Ec2Api, S: SsmApi, N: SnsApi>(
         if budget_stop_is_this_month(ssm, &env.budget_stop_param, now).await {
             info!("ping — budget stop holds this month; start message not sent");
             return Ok(json!({"mode": "ping", "published": false, "skipped": "budget_stop"}));
+        }
+        // At 08:30 the note holds only while the schedule is switched off, and
+        // then nothing has started the box.
+        if owner_stop_holds(ec2, ssm, env, now).await {
+            info!("ping — the owner keeps the box off; start message not sent");
+            return Ok(json!({"mode": "ping", "published": false, "skipped": "owner_stop"}));
         }
         let mut message = "🟢 8:30 AM IST instance start triggered (Mon-Fri). \
 The app should report live in ~3 minutes. \
@@ -1074,13 +1123,18 @@ session. If you are NOT using it right now, press \
                 sns,
                 env,
                 "16:30 auto-stop FAILED — watchdog stopped the box itself",
-                "🆘 The 4:30 PM IST auto-stop did NOT stop the box (it had been \
+                // 2026-12-24: this said a box started after 4:30 PM is never
+                // auto-stopped; `curfew_check` below stops it after the grace.
+                &format!(
+                    "🆘 The 4:30 PM IST auto-stop did NOT stop the box (it had been \
 running since before 4:30 PM). I have sent the stop command \
-myself. If you WANTED it running this evening, just press \
-'Start instance' on the portal — a box you start manually \
-after 4:30 PM is never auto-stopped. Also investigate why the \
-4:30 PM stop failed: AWS console → CloudWatch → Log groups → \
-/aws/lambda/tv-prod-start-watchdog (the daily_stop run at 4:30 PM).",
+myself. If you WANTED it running this evening, press \
+'Start instance' on the portal — it is stopped again after about \
+{CURFEW_START_GRACE_MINUTES} minutes unless keep-alive is set. Also \
+investigate why the 4:30 PM stop failed: AWS console → CloudWatch → \
+Log groups → /aws/lambda/tv-prod-start-watchdog (the daily_stop run \
+at 4:30 PM)."
+                ),
             )
             .await?;
         } else {
@@ -1366,6 +1420,16 @@ back sooner: delete the parameter {param} and enable the daily-start rule.\n",
         }));
     }
 
+    // The owner switched the box off himself (Quote 69 row 10): it stays off
+    // until he starts it, and he needs no message about it.
+    if owner_stop_holds(ec2, ssm, env, now).await {
+        info!(state = %state, "check — the owner stopped the box; no self-start, no page");
+        return Ok(json!({
+            "mode": "check", "state": state, "alerted": false, "self_started": false,
+            "skipped": "owner_stop"
+        }));
+    }
+
     // Fix first, page second.
     let attempt = try_self_start(ec2, &env.instance_id).await;
 
@@ -1510,6 +1574,10 @@ impl Ec2Api for SdkEc2 {
             .await
             .map(|_| ())
             .map_err(sdk_err)
+    }
+
+    async fn daily_start_is_off(&self) -> bool {
+        crate::owner_stop::daily_start_is_off().await
     }
 }
 
@@ -1691,6 +1759,8 @@ mod tests {
         start_error_text: String,
         stop_raises: bool,
         public_ip: Option<String>,
+        /// The 08:30 start rule is switched off.
+        schedule_off: bool,
         start_calls: RefCell<Vec<String>>,
         stop_calls: RefCell<Vec<String>>,
     }
@@ -1704,6 +1774,7 @@ mod tests {
                 start_error_text: "AccessDenied".to_string(),
                 stop_raises: false,
                 public_ip: None,
+                schedule_off: false,
                 start_calls: RefCell::new(Vec::new()),
                 stop_calls: RefCell::new(Vec::new()),
             }
@@ -1759,6 +1830,10 @@ mod tests {
             }
             self.stop_calls.borrow_mut().push(instance_id.to_string());
             Ok(())
+        }
+
+        async fn daily_start_is_off(&self) -> bool {
+            self.schedule_off
         }
     }
 
@@ -1824,8 +1899,77 @@ mod tests {
             keep_alive_param: DEFAULT_KEEP_ALIVE_PARAM.to_string(),
             holiday_stop_param: DEFAULT_HOLIDAY_STOP_PARAM.to_string(),
             budget_stop_param: crate::budget_stop_latch::DEFAULT_BUDGET_STOP_PARAM.to_string(),
+            owner_stop_param: crate::owner_stop::DEFAULT_OWNER_STOP_PARAM.to_string(),
             drain_hold_param: crate::drain_hold::DEFAULT_DRAIN_HOLD_PARAM.to_string(),
             muhurat_sessions: String::new(),
+        }
+    }
+
+    /// Quote 69 row 10: the owner's stop is obeyed by every start this Lambda
+    /// makes, silently, and never past the next 08:30 start unless that start
+    /// is switched off.
+    #[tokio::test]
+    async fn test_owner_stop_holds_every_start_until_the_next_0830() {
+        // Wednesday 2026-06-10: the 08:45 check and its 09:00 retry. The box
+        // was last launched at 08:31 IST on `launched`.
+        for (note, launched, schedule_off, held) in [
+            // Pressed since today's 08:30, the schedule on or off.
+            (Some("2026-06-10"), 10, false, true),
+            (Some("2026-06-10"), 10, true, true),
+            // Pressed yesterday: today's 08:30 start ended it, and a start
+            // that failed is still repaired.
+            (Some("2026-06-09"), 9, false, false),
+            // Yesterday, and the 08:30 start is switched off.
+            (Some("2026-06-09"), 9, true, true),
+            // An old note: the box was started since, so switching the
+            // schedule off now (a budget stop does too) does not revive it.
+            (Some("2026-06-08"), 9, true, false),
+            // The owner pressed Start, or never pressed Stop.
+            (Some(crate::owner_stop::OWNER_STARTED), 9, true, false),
+            (None, 9, true, false),
+        ] {
+            let ssm = match note {
+                Some(day) => FakeSsm::empty().set(crate::owner_stop::DEFAULT_OWNER_STOP_PARAM, day),
+                None => FakeSsm::empty(),
+            };
+            for now in [in_window_now(), utc(2026, 6, 10, 3, 30)] {
+                let mut ec2 = FakeEc2::new(Some("stopped")).launch(utc(2026, 6, launched, 3, 1));
+                ec2.schedule_off = schedule_off;
+                let sns = FakeSns::default();
+                let row = (note, launched, schedule_off, now);
+                assert_eq!(
+                    owner_stop_holds(&ec2, &ssm, &test_env(), now).await,
+                    held,
+                    "{row:?}"
+                );
+                let out = run(json!({"mode": "check"}), &ec2, &ssm, &sns, now).await;
+                assert_eq!(ec2.start_calls.borrow().is_empty(), held, "{row:?}");
+                assert_eq!(out["skipped"] == "owner_stop", held, "{row:?}");
+                if held {
+                    assert!(sns.published.borrow().is_empty(), "{row:?}");
+                }
+            }
+        }
+        // An unreadable launch time is no proof of an owner's stop.
+        let old = FakeSsm::empty().set(crate::owner_stop::DEFAULT_OWNER_STOP_PARAM, "2026-06-09");
+        let mut ec2 = FakeEc2::new(Some("stopped"));
+        ec2.schedule_off = true;
+        assert!(!owner_stop_holds(&ec2, &old, &test_env(), in_window_now()).await);
+        // The 08:30 message says a start was triggered: not while it is off.
+        for (schedule_off, published) in [(false, true), (true, false)] {
+            let mut ec2 = FakeEc2::new(Some("stopped")).launch(utc(2026, 6, 9, 3, 1));
+            ec2.schedule_off = schedule_off;
+            let sns = FakeSns::default();
+            let out = run(json!({"mode": "ping"}), &ec2, &old, &sns, in_window_now()).await;
+            assert_eq!(out["published"], json!(published));
+        }
+        // The Muhurat start: Sunday 2026-11-08, inside the box window.
+        for (day, started) in [("2026-11-08", false), ("2026-11-06", true)] {
+            let ssm = FakeSsm::empty().set(crate::owner_stop::DEFAULT_OWNER_STOP_PARAM, day);
+            let ec2 = FakeEc2::new(Some("stopped"));
+            let sns = FakeSns::default();
+            let out = run_muhurat(MUHURAT, &ec2, &ssm, &sns, utc(2026, 11, 8, 8, 0)).await;
+            assert_eq!(out["started"], json!(started), "{day}");
         }
     }
 
@@ -2505,6 +2649,16 @@ mod tests {
             sns.published.borrow()[0]
                 .subject
                 .contains("stopped the box itself")
+        );
+        // 2026-12-24: the curfew stops an evening start after its grace, so the
+        // page must not promise it is left running.
+        let page = sns.published.borrow()[0].message.clone();
+        assert!(!page.contains("never auto-stopped"), "{page}");
+        assert!(
+            page.contains(&format!(
+                "stopped again after about {CURFEW_START_GRACE_MINUTES} minutes unless keep-alive"
+            )),
+            "{page}"
         );
     }
 
@@ -4258,6 +4412,7 @@ mod sdk_loopback_tests {
             "KEEP_ALIVE_PARAM",
             "HOLIDAY_STOP_PARAM",
             "BUDGET_STOP_PARAM",
+            "OWNER_STOP_PARAM",
             "DRAIN_HOLD_PARAM",
             crate::muhurat_window::MUHURAT_SESSIONS_ENV,
         ];
@@ -4272,6 +4427,10 @@ mod sdk_loopback_tests {
             assert_eq!(
                 env.budget_stop_param,
                 crate::budget_stop_latch::DEFAULT_BUDGET_STOP_PARAM
+            );
+            assert_eq!(
+                env.owner_stop_param,
+                crate::owner_stop::DEFAULT_OWNER_STOP_PARAM
             );
             assert_eq!(
                 env.drain_hold_param,
@@ -4293,6 +4452,7 @@ mod sdk_loopback_tests {
         assert_eq!(env.keep_alive_param, "v-KEEP_ALIVE_PARAM");
         assert_eq!(env.holiday_stop_param, "v-HOLIDAY_STOP_PARAM");
         assert_eq!(env.budget_stop_param, "v-BUDGET_STOP_PARAM");
+        assert_eq!(env.owner_stop_param, "v-OWNER_STOP_PARAM");
         assert_eq!(env.drain_hold_param, "v-DRAIN_HOLD_PARAM");
         assert_eq!(
             env.muhurat_sessions,

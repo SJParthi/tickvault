@@ -14,6 +14,7 @@
 //! 256 pending rows; a failed flush goes to the audit disk tier inside the
 //! writer. Cold path: a few rows per paper order, never per tick.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tickvault_common::config::QuestDbConfig;
@@ -33,6 +34,87 @@ pub const LIVE_ORDER_EVENTS_FLUSH_ROWS: usize = 256;
 const FLUSH_INTERVAL_SECS: u64 = 1;
 /// Longest wait between two ensure attempts.
 const ENSURE_RETRY_MAX_SECS: u64 = 60;
+
+/// Between two looks of [`rows_saved`], milliseconds.
+const SAVED_POLL_MILLIS: u64 = 100;
+
+/// How the writer's flushes ended, for [`rows_saved`].
+struct Flushes {
+    /// Every finished flush, an empty one included.
+    done: AtomicU64,
+    /// Those that lost their rows: the database and the disk tier refused.
+    lost: AtomicU64,
+}
+
+impl Flushes {
+    const fn new() -> Self {
+        Self {
+            done: AtomicU64::new(0),
+            lost: AtomicU64::new(0),
+        }
+    }
+
+    /// Books one finished flush: the loss first, so whoever sees the flush
+    /// sees its loss too.
+    fn note(&self, stored: bool) {
+        if !stored {
+            self.lost.fetch_add(1, Ordering::Release);
+        }
+        self.done.fetch_add(1, Ordering::Release);
+    }
+}
+
+static FLUSHES: Flushes = Flushes::new();
+
+/// Flushes that lost their rows so far; read it BEFORE sending the rows that
+/// [`rows_saved`] is then asked about.
+pub(crate) fn flushes_lost() -> u64 {
+    FLUSHES.lost.load(Ordering::Acquire)
+}
+
+/// Waits until every row sent on `tx` before the call is in the database or on
+/// the disk tier, for at most `limit`; `false` when that was not seen (a flush
+/// that lost rows since `lost_before`, a silent database, a writer that is
+/// behind). For a sender that writes down that its row was stored.
+pub(crate) async fn rows_saved(
+    tx: &mpsc::Sender<LiveOrderEvent>,
+    lost_before: u64,
+    limit: Duration,
+) -> bool {
+    rows_saved_in(tx, &FLUSHES, lost_before, limit).await
+}
+
+/// [`rows_saved`] against given counters (the test seam). The writer takes
+/// rows in order and appends each before it does anything else, so a flush
+/// that ended after the channel was seen empty holds them all.
+async fn rows_saved_in<T>(
+    tx: &mpsc::Sender<T>,
+    flushes: &Flushes,
+    lost_before: u64,
+    limit: Duration,
+) -> bool {
+    let end = tokio::time::Instant::now() + limit;
+    let mut taken_at: Option<u64> = None;
+    loop {
+        // `done` first: a flush counted here has its loss counted too.
+        let done = flushes.done.load(Ordering::Acquire);
+        if flushes.lost.load(Ordering::Acquire) != lost_before {
+            return false;
+        }
+        match taken_at {
+            // Read again after the empty channel, never before it.
+            None if tx.capacity() == tx.max_capacity() => {
+                taken_at = Some(flushes.done.load(Ordering::Acquire));
+            }
+            Some(n) if done != n => return true,
+            _ => {}
+        }
+        if tokio::time::Instant::now() >= end {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(SAVED_POLL_MILLIS)).await;
+    }
+}
 
 /// The next ensure retry delay: 2 s doubling, capped at 60 s. Pure, O(1).
 #[must_use]
@@ -101,17 +183,28 @@ async fn run_live_order_events_writer(
 
 /// Saves each row that comes to `on_disk`, a [`LiveOrderEventsWriter::disk_only`]
 /// writer, until every sender is gone. Safe to drop at its one wait: no row is
-/// held across it.
+/// held across it. The timed flush is empty; it lets [`rows_saved`] see that
+/// the row before it is on disk.
 async fn save_until_closed(
     rx: &mut mpsc::Receiver<LiveOrderEvent>,
     on_disk: &mut LiveOrderEventsWriter,
 ) {
-    while let Some(row) = rx.recv().await {
-        append(on_disk, row);
-        while on_disk.pending() < LIVE_ORDER_EVENTS_FLUSH_ROWS
-            && let Ok(row) = rx.try_recv()
-        {
-            append(on_disk, row);
+    let mut tick = tokio::time::interval(Duration::from_secs(FLUSH_INTERVAL_SECS));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            row = rx.recv() => {
+                let Some(row) = row else {
+                    return;
+                };
+                append(on_disk, row);
+                while on_disk.pending() < LIVE_ORDER_EVENTS_FLUSH_ROWS
+                    && let Ok(row) = rx.try_recv()
+                {
+                    append(on_disk, row);
+                }
+            }
+            _ = tick.tick() => {}
         }
         flush(on_disk);
     }
@@ -144,6 +237,7 @@ fn flush(writer: &mut LiveOrderEventsWriter) {
     } else {
         run()
     };
+    FLUSHES.note(result.is_ok());
     if let Err(err) = result {
         // `Err` means the disk tier refused the whole batch too.
         note_event_rows_lost(rows);
@@ -234,5 +328,81 @@ mod tests {
         let mut w = LiveOrderEventsWriter::for_test();
         flush(&mut w);
         assert_eq!(w.pending(), 0);
+    }
+
+    fn a_row() -> LiveOrderEvent {
+        crate::restart_holding::bare_row(
+            1,
+            tickvault_storage::live_order_events_persistence::LiveOrderEventKind::Position,
+            (13, tickvault_common::types::ExchangeSegment::NseFno),
+            75,
+        )
+    }
+
+    /// With the table not keyed yet a row goes to disk at once, and the sender
+    /// is told so; a flush refused by the database and the disk tier is a loss.
+    #[tokio::test(start_paused = true)]
+    async fn test_rows_saved_sees_the_disk_tier_and_flushes_lost_a_refused_batch() {
+        let dir = std::env::temp_dir().join(format!("tv-rows-saved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lost = flushes_lost();
+        let (tx, mut rx) = mpsc::channel(4);
+        tx.try_send(a_row()).expect("room");
+        let mut on_disk = LiveOrderEventsWriter::disk_only(dir.clone());
+        let saved = tokio::select! {
+            () = save_until_closed(&mut rx, &mut on_disk) => false,
+            saved = rows_saved(&tx, lost, Duration::from_secs(10)) => saved,
+        };
+        assert!(saved);
+        assert!(std::fs::read_dir(&dir).expect("on disk").next().is_some());
+        // No sender and no disk tier: the batch is lost.
+        let mut nowhere = LiveOrderEventsWriter::for_test();
+        append(&mut nowhere, a_row());
+        assert_eq!(nowhere.pending(), 1);
+        flush(&mut nowhere);
+        assert!(flushes_lost() > lost);
+        assert!(!rows_saved(&tx, lost, Duration::from_secs(10)).await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only a flush that ended after the row was taken from the channel says
+    /// that the row left memory.
+    #[tokio::test(start_paused = true)]
+    async fn test_rows_saved_needs_a_flush_after_the_row_was_taken() {
+        let limit = Duration::from_secs(5);
+        let flushes = Flushes::new();
+        flushes.note(true);
+        let (tx, mut rx) = mpsc::channel::<u8>(4);
+        tx.try_send(1).expect("room");
+        // Still in the channel: a flush says nothing about it.
+        let flushed_early = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            flushes.note(true);
+        };
+        let (saved, ()) = tokio::join!(rows_saved_in(&tx, &flushes, 0, limit), flushed_early);
+        assert!(!saved, "nobody took the row");
+        // Taken and never flushed.
+        assert_eq!(rx.recv().await, Some(1));
+        assert!(!rows_saved_in(&tx, &flushes, 0, limit).await);
+        // Taken, then flushed.
+        tx.try_send(2).expect("room");
+        let writer = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(rx.recv().await, Some(2));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            flushes.note(true);
+        };
+        let (saved, ()) = tokio::join!(rows_saved_in(&tx, &flushes, 0, limit), writer);
+        assert!(saved);
+        // Taken, lost by its flush; the empty flush after it proves nothing.
+        tx.try_send(3).expect("room");
+        let writer = async {
+            assert_eq!(rx.recv().await, Some(3));
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            flushes.note(false);
+            flushes.note(true);
+        };
+        let (saved, ()) = tokio::join!(rows_saved_in(&tx, &flushes, 0, limit), writer);
+        assert!(!saved);
     }
 }

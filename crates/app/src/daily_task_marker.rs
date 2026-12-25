@@ -47,6 +47,8 @@
 use chrono::NaiveDate;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tickvault_storage::wal_applied_watermark::WATERMARK_DURABILITY_LAG_SECS;
 
 /// Directory holding the per-day task markers (relative to the app working
 /// directory, like the sibling `data/` state paths).
@@ -76,6 +78,29 @@ pub enum MarkerDurability {
     /// folder sync failed, so a host crash could lose the rename. The day
     /// counts as recorded; callers log a coded `warn!`.
     RenamedNotDirSynced,
+}
+
+/// How long rows the database has accepted may still be in memory only (it
+/// answers before they are on its disk; the constant says why this long).
+pub(crate) const ROWS_ON_DISK_LAG: Duration = Duration::from_secs(WATERMARK_DURABILITY_LAG_SECS);
+
+/// Seconds of a deadline [`settle_before_mark`] leaves for the mark itself.
+const MARK_WRITE_ROOM_SECS: u64 = 5;
+
+/// Waits `lag` between the database's yes and the synced mark that says the
+/// job is done. Without it a power cut in that minute kept the mark and lost
+/// the rows, and nothing wrote them again; a crash during the wait only
+/// repeats the job, onto the same rows. A `deadline` shortens the wait, never
+/// the job: the mark is then written as early as it was before.
+pub(crate) async fn settle_before_mark(lag: Duration, deadline: Option<tokio::time::Instant>) {
+    let left = deadline.map_or(lag, |at| {
+        at.saturating_duration_since(tokio::time::Instant::now())
+            .saturating_sub(Duration::from_secs(MARK_WRITE_ROOM_SECS))
+    });
+    let wait = lag.min(left);
+    if !wait.is_zero() {
+        tokio::time::sleep(wait).await;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -382,6 +407,24 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// The whole minute with no deadline or a far one; near a deadline only
+    /// what it leaves, so the mark is still written inside the job's time.
+    #[tokio::test(start_paused = true)]
+    async fn test_settle_before_mark_waits_the_lag_but_never_past_a_deadline() {
+        let took = |left: Option<u64>| async move {
+            let start = tokio::time::Instant::now();
+            let deadline = left.map(|secs| start + Duration::from_secs(secs));
+            settle_before_mark(ROWS_ON_DISK_LAG, deadline).await;
+            assert!(deadline.is_none_or(|at| tokio::time::Instant::now() <= at));
+            start.elapsed().as_secs()
+        };
+        assert_eq!(took(None).await, WATERMARK_DURABILITY_LAG_SECS);
+        assert_eq!(took(Some(600)).await, WATERMARK_DURABILITY_LAG_SECS);
+        assert_eq!(took(Some(30)).await, 25);
+        assert_eq!(took(Some(3)).await, 0);
+        assert_eq!(took(Some(0)).await, 0);
     }
 
     static TMP_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

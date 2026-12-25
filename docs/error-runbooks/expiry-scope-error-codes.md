@@ -61,7 +61,9 @@ set; later attach attempts that refuse the same set log at `debug` (the
 counter still counts every refusal).
 
 The daily row is written up to 3 times, 60 s apart; the table's DDL (with its
-DEDUP key) is re-run before each attempt. `EXPIRY-SCOPE-01` at `warn` level
+DEDUP key) is re-run before each attempt. If the last one fails the row is
+counted on `tv_daily_rows_given_up_total{table="expiry_scope_audit"}` (local
+`/metrics` only). `EXPIRY-SCOPE-01` at `warn` level
 with `verdict = "partial"` is the could-not-vouch line (no page).
 
 ## EXPIRY-SCOPE-01 — a contract outside its underlying's current expiry

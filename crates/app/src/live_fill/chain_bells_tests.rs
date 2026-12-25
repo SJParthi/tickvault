@@ -551,6 +551,7 @@ fn test_square_off_after_a_restart_with_a_position_kept_by_the_runtime() {
         expected_shares: 0,
         runtime_net_shares: -30,
         runtime_before_shares: None,
+        booked_avg_paise: None,
     });
     let out = drive(&mut c, at(15, 9, 0), at(15, 11, 0), |_| vec![1, 2]);
     let x = executions(&out);
@@ -576,6 +577,7 @@ fn test_square_off_after_a_restart_still_sees_a_feed_gap() {
         expected_shares: 0,
         runtime_net_shares: 10,
         runtime_before_shares: None,
+        booked_avg_paise: None,
     });
     // Nothing at all is heard from 15:09:55 on.
     let out = drive(&mut c, at(15, 9, 0), at(15, 10, 5), |s| {
@@ -599,6 +601,7 @@ fn test_no_bells_marks_a_kept_position_and_orders_nothing() {
         expected_shares: 0,
         runtime_net_shares: 10,
         runtime_before_shares: None,
+        booked_avg_paise: None,
     });
     let out = drive(&mut c, OPEN, OPEN + 10, |_| vec![1]);
     assert!(!out.is_empty(), "the held contract is priced");

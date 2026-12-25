@@ -1037,7 +1037,7 @@ from a variable is not seen; Rust literals are read only up to the first
 |---|---|
 | `workflow_run_lines_never_grow` (`shell_budget_guard.rs`) | per workflow, non-blank non-comment lines inside `run:` steps; a workflow with no row may carry none |
 | `makefile_recipe_lines_never_grow` (`shell_budget_guard.rs`) | Makefile recipe lines (tab-led, non-comment) |
-| `rust_shell_spawns_are_allowlisted` (`rust_only_guard.rs`) | spawn literals naming a shell in `crates/*/src` and `build.rs`; one dev-only row, the MCP server's `bash scripts/doctor.sh` plus one `sh -c` in its own test module |
+| `rust_shell_spawns_are_allowlisted` (`rust_only_guard.rs`) | spawn literals naming a shell in `crates/*/src` and `build.rs`; one dev-only row, the MCP server's `bash scripts/doctor.sh` plus one `sh -c` in its own test module (2026-12-24: that script is deleted, its checks are Rust; the row is 1, the `sh -c` test) |
 | `github_script_usage_only_shrinks` (`rust_only_guard.rs`) | `GITHUB_SCRIPT_BUDGET` is now EMPTY: the last 14 `actions/github-script` steps (12 in `safety.yml`, 2 in `dep-freshness-nightly.yml`) became `gh issue` run steps with the same titles, labels and dedup rule |
 
 Two orphan scripts were deleted with their rows:

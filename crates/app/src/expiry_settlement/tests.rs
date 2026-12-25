@@ -31,6 +31,42 @@ impl Facts for Fake {
     ) -> Result<(i64, i64), String> {
         self.traded.clone()
     }
+
+    async fn rows_saved(&self, _events: &mpsc::Sender<LiveOrderEvent>, _lost: u64) -> bool {
+        true
+    }
+}
+
+/// [`Fake`] with a writer that stores a row or does not, and that looks at
+/// what the day's file says while the row is still on its way.
+struct SlowWriter {
+    facts: Fake,
+    dir: PathBuf,
+    stores: bool,
+}
+
+impl Facts for SlowWriter {
+    fn contracts(&self, day: NaiveDate) -> Option<Arc<Vec<ContractRow>>> {
+        self.facts.contracts(day)
+    }
+
+    async fn traded(
+        &self,
+        day: NaiveDate,
+        security_id: u64,
+        segment: ExchangeSegment,
+    ) -> Result<(i64, i64), String> {
+        self.facts.traded(day, security_id, segment).await
+    }
+
+    async fn rows_saved(&self, _events: &mpsc::Sender<LiveOrderEvent>, _lost: u64) -> bool {
+        let on_disk = store::load_day(&self.dir, day()).expect("the day's file");
+        assert!(
+            on_disk.positions.iter().all(|p| !p.final_row_sent),
+            "a stop now would lose the row for good"
+        );
+        self.stores
+    }
 }
 
 fn day() -> NaiveDate {
@@ -424,6 +460,49 @@ async fn test_run_pass_keeps_a_row_the_writer_had_no_room_for() {
     // Next week's option did not expire and gets no row.
     assert!(rx.try_recv().is_err());
     assert!(memo.finished.contains(&day()));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Regression (2026-12-24): the result was saved as sent as soon as it was in
+/// the writer's memory queue, so a stop in the next second lost it for good.
+#[tokio::test]
+async fn test_regression_a_row_not_seen_stored_is_sent_again() {
+    let d = dir("not-stored");
+    let open = vec![leftover_of(41, FNO, &info(3, 100.0)).expect("open")];
+    store::add_to_day(&d, day(), FOUR_PM, open).expect("saved");
+    let mut facts = SlowWriter {
+        facts: Fake {
+            rows: Some(vec![contract_row(41, "OPTIDX", "CE", 20_261_229)]),
+            traded: Ok((14_000, 20_000)),
+        },
+        dir: d.clone(),
+        stores: false,
+    };
+    let (tx, mut rx) = mpsc::channel(8);
+    let cfg = priced();
+    let mut memo = Memo::default();
+    run_pass(&d, &cfg, &facts, Some(&tx), FOUR_PM, &mut memo).await;
+    let first = rx.try_recv().expect("sent");
+    assert_eq!(first.seq, 1);
+    assert!(memo.finished.is_empty(), "not stored, so not done");
+    let held = store::load_day(&d, day()).expect("kept");
+    assert!(
+        matches!(held.positions[0].state, LeftoverState::Settled { .. }),
+        "the result itself is saved"
+    );
+    // The app was stopped with the row still in memory.
+    facts.stores = true;
+    let mut memo = Memo::default();
+    run_pass(&d, &cfg, &facts, Some(&tx), FOUR_PM, &mut memo).await;
+    let again = rx.try_recv().expect("sent again");
+    assert_eq!(
+        (again.ts_ist_nanos, again.signal_id, again.seq, again.reason),
+        (first.ts_ist_nanos, first.signal_id, first.seq, first.reason),
+        "the same key, so it replaces itself"
+    );
+    assert!(memo.finished.contains(&day()));
+    run_pass(&d, &cfg, &facts, Some(&tx), FOUR_PM, &mut Memo::default()).await;
+    assert!(rx.try_recv().is_err(), "stored: never again");
     let _ = std::fs::remove_dir_all(&d);
 }
 

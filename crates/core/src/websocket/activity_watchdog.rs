@@ -58,6 +58,10 @@ pub const WATCHDOG_POLL_INTERVAL_SECS: u64 = 5;
 /// `P2.1`: the watchdog MUST NOT fire before the server itself would
 /// close an idle socket.
 pub const WATCHDOG_THRESHOLD_LIVE_AND_DEPTH_SECS: u64 = 50;
+const _: () = assert!(
+    WATCHDOG_THRESHOLD_LIVE_AND_DEPTH_SECS > tickvault_common::constants::SERVER_PING_TIMEOUT_SECS,
+    "the watchdog must not fire before Dhan itself closes an idle socket"
+);
 
 // ---------------------------------------------------------------------------
 // AWS-lifecycle LOCKED (PR #7b) — tightened per-segment activity watchdog
@@ -674,16 +678,6 @@ mod tests {
         // bound under dense Phase 0 data rates). Compile-fail if the
         // ordering ever inverts.
         assert!(WATCHDOG_THRESHOLD_IDX_I_SECS < WATCHDOG_THRESHOLD_LIVE_AND_DEPTH_SECS);
-    }
-
-    #[test]
-    fn websocket_config_default_threshold_matches_legacy_const() {
-        // Cross-crate ratchet referenced by
-        // `tickvault_common::config::default_activity_watchdog_threshold_secs`.
-        // If WATCHDOG_THRESHOLD_LIVE_AND_DEPTH_SECS ever changes, the
-        // common-crate hard-pinned default must move in lockstep.
-        let common_default: u64 = 50;
-        assert_eq!(common_default, WATCHDOG_THRESHOLD_LIVE_AND_DEPTH_SECS);
     }
 
     // -----------------------------------------------------------------------

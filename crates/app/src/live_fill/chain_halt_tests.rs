@@ -85,6 +85,7 @@ fn caught(guard: bool) -> (LiveFillChain<OneExit>, Feed) {
         expected_shares: 0,
         runtime_net_shares: 10,
         runtime_before_shares: None,
+        booked_avg_paise: None,
     });
     let mut f = Feed::new();
     f.drive(&mut c, (OPEN, OPEN + 60, 0), |_| 100.0, 1_000);
@@ -149,6 +150,7 @@ fn test_send_owed_exits_checks_the_position_again() {
         expected_shares: 0,
         runtime_net_shares: 0,
         runtime_before_shares: None,
+        booked_avg_paise: None,
     });
     trade_again(&mut c, &mut f);
     assert!(executions(&f.out).is_empty(), "nothing left to close");
@@ -225,6 +227,7 @@ fn test_owe_unfilled_exit_keeps_whole_lots_of_what_is_left() {
             },
             late_fill_ticks: 0,
             beyond_limit_qty: 0,
+            beyond_limit_seconds: false,
         });
         c.take_owed_lots()
     };
@@ -455,6 +458,7 @@ fn test_regression_an_exit_of_anothers_trade_is_not_owed_after_a_halt() {
         expected_shares: 0,
         runtime_net_shares: 10,
         runtime_before_shares: None,
+        booked_avg_paise: None,
     });
     let mut f = Feed::new();
     f.drive(&mut c, (OPEN, OPEN + 60, 0), |_| 100.0, 1_000);
@@ -516,6 +520,7 @@ fn test_regression_the_chains_own_refused_exit_is_not_told_to_the_strategy() {
         expected_shares: 0,
         runtime_net_shares: 10,
         runtime_before_shares: None,
+        booked_avg_paise: None,
     });
     let mut f = Feed::new();
     f.drive(&mut c, (OPEN, OPEN + 60, 0), |_| 100.0, 1_000);

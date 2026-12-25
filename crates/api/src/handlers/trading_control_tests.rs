@@ -194,6 +194,7 @@ fn test_status_text_names_why_it_started_stopped() {
             stop: Some(tickvault_common::owner_control::StopRecord {
                 since_ist_ns: 1,
                 cause: cause.to_owned(),
+                untold_seq: None,
             }),
             ..Default::default()
         };
@@ -272,6 +273,7 @@ fn test_status_text_adds_halt_loss_pauses_and_an_unsaved_state() {
             stop: Some(StopRecord {
                 since_ist_ns: 1,
                 cause: "owner".to_owned(),
+                untold_seq: None,
             }),
             close: Some(CloseRecord {
                 requested_ist_ns: now,

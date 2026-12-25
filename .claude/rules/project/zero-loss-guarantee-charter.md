@@ -31,7 +31,8 @@ This is a **checklist contract**, not an aspiration. The mechanical reality:
 > **⚠ CORRECTED 2026-11-15 (audit repo-3) — the first row is not what
 > runs.** The two SessionStart hooks in `.claude/settings.json` are
 > `session-sanity.sh` and `session-auto-health.sh`; they run shell scripts
-> (`scripts/doctor.sh` among them), not `run_doctor` or `summary_snapshot`.
+> and `make doctor` (in Rust since 2026-12-24), not `run_doctor` or
+> `summary_snapshot`.
 > A command hook cannot call an MCP tool, so the session must call those two
 > itself. The row is kept as history.
 

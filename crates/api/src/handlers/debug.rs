@@ -14,6 +14,7 @@
 
 use std::path::{Path, PathBuf};
 
+use axum::extract::Query;
 use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
 
@@ -55,6 +56,9 @@ const AUDIT_SPILL_TABLES: &[&str] = &[
     "cas_session_audit",
     "order_update_events",
     "position_update_events",
+    "ws_event_audit",
+    "feed_gap_audit",
+    "token_event_audit",
 ];
 
 fn resolve_logs_dir() -> PathBuf {
@@ -117,14 +121,32 @@ const MAX_TRUNCATION_HEADER_BYTES: usize = 96;
 /// [`MAX_JSONL_RESPONSE_BYTES`] is served as its last 10 MiB, starting at a
 /// line boundary, with the header [`TRUNCATED_HEADER`] set to `true` and a
 /// first NDJSON line `{"truncated":true,"file_bytes":N,"served_bytes":M}`.
-pub async fn logs_jsonl_latest() -> axum::response::Response {
-    logs_jsonl_latest_in(resolve_logs_dir()).await
+///
+/// `?tail_bytes=N` asks for a shorter tail, never more than the 10 MiB
+/// (2026-12-24: the Live Board fetched the whole of it every 3 s to show ten
+/// lines). Such a tail is log lines only, without the marker line; the header
+/// still says it is a tail.
+pub async fn logs_jsonl_latest(Query(params): Query<JsonlParams>) -> axum::response::Response {
+    logs_jsonl_latest_in(resolve_logs_dir(), params.tail_bytes).await
+}
+
+/// Query parameters of `GET /api/debug/logs/jsonl/latest`.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct JsonlParams {
+    /// How much of the end of the file to serve, in bytes.
+    pub tail_bytes: Option<u64>,
 }
 
 /// Core implementation of [`logs_jsonl_latest`] taking an explicit logs
 /// directory so integration tests can verify 404/200/truncation behaviour
 /// without process-global `std::env::set_var` races.
-pub async fn logs_jsonl_latest_in(dir: PathBuf) -> axum::response::Response {
+pub async fn logs_jsonl_latest_in(
+    dir: PathBuf,
+    tail_bytes: Option<u64>,
+) -> axum::response::Response {
+    let cap = tail_bytes.map_or(MAX_JSONL_RESPONSE_BYTES, |n| {
+        n.min(MAX_JSONL_RESPONSE_BYTES)
+    });
     let Ok(_permit) = DEBUG_HEAVY_SEMAPHORE.try_acquire() else {
         return service_unavailable_json(
             "logs_jsonl_latest_concurrency",
@@ -154,9 +176,7 @@ pub async fn logs_jsonl_latest_in(dir: PathBuf) -> axum::response::Response {
         }
     };
     let read_path = path.clone();
-    match on_blocking_pool(move || read_tail_inner(&read_path, MAX_JSONL_RESPONSE_BYTES, true))
-        .await
-    {
+    match on_blocking_pool(move || read_tail_inner(&read_path, cap, tail_bytes.is_none())).await {
         Some(Ok(tail)) => {
             let truncated = if tail.truncated { "true" } else { "false" };
             (
@@ -421,7 +441,7 @@ fn spill_status_body_in(dir: &Path) -> String {
     let mut categories = String::from("{");
     let mut first = true;
     // `top_volume` added 2026-10-13 (top_volume spill plan item 7).
-    // `audit` (data/spill/audit/<8 tables>) and `dlq` (data/dlq + replaying)
+    // `audit` (data/spill/audit/<table>) and `dlq` (data/dlq + replaying)
     // added 2026-12-03; `cas_dlq` added Wave-21; `held_cas_snapshots` and
     // `cas_dlq_corrupt` added Wave-22; `audit_quarantine` added Wave-25.
     for kind in [
@@ -720,7 +740,7 @@ fn scan_spill_category(dir: &Path) -> SpillScanSummary {
     (count, bytes, newest.map(|(_, n)| n), truncated)
 }
 
-/// Per-table O(1) entry ceiling for `scan_audit_spill` (6 tables x 1,024 = 6,144 max),
+/// Per-table O(1) entry ceiling for `scan_audit_spill` (1,024 per table),
 /// so a backlog in one table (`order_audit`) can never starve sibling tables.
 const MAX_AUDIT_TABLE_ENTRIES: usize = 1_024;
 
@@ -729,7 +749,7 @@ const MAX_AUDIT_TABLE_ENTRIES: usize = 1_024;
 const MAX_DLQ_DIR_ENTRIES: usize = 2_048;
 
 /// Scans `<spill_dir>/audit/<table_name>/` for waiting `.ilp` audit spills
-/// across the 6 fixed audit tables (excluding `.ilp.tmp` and `quarantine/`),
+/// across the fixed audit tables (excluding `.ilp.tmp` and `quarantine/`),
 /// bounded per table to [`MAX_AUDIT_TABLE_ENTRIES`] directory entries.
 fn scan_audit_spill(audit_root: &Path) -> SpillScanSummary {
     let mut count = 0u64;
@@ -752,7 +772,7 @@ fn scan_audit_spill(audit_root: &Path) -> SpillScanSummary {
 }
 
 /// Scans `<spill_dir>/audit/<table_name>/quarantine/` for permanently refused
-/// audit spill files and `.rejected-lines` across the 6 fixed audit tables,
+/// audit spill files and `.rejected-lines` across the fixed audit tables,
 /// bounded per table to [`MAX_AUDIT_TABLE_ENTRIES`] entries.
 fn scan_audit_quarantine(audit_root: &Path) -> SpillScanSummary {
     let mut count = 0u64;
@@ -1082,7 +1102,7 @@ mod tests {
         for (handler, scan) in [
             (
                 "pub async fn logs_jsonl_latest(",
-                "logs_jsonl_latest_in(resolve_logs_dir())",
+                "logs_jsonl_latest_in(resolve_logs_dir(), ",
             ),
             (
                 "pub async fn logs_jsonl_latest_in(",
@@ -1276,7 +1296,9 @@ mod tests {
         unsafe {
             std::env::set_var(LOGS_DIR_ENV, tmp.path().to_str().unwrap());
         }
-        let response = logs_jsonl_latest().await.into_response();
+        let response = logs_jsonl_latest(Query(JsonlParams::default()))
+            .await
+            .into_response();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         unsafe {
             std::env::remove_var(LOGS_DIR_ENV);
@@ -1342,7 +1364,7 @@ mod tests {
         unsafe {
             std::env::set_var(LOGS_DIR_ENV, tmp.path().to_str().unwrap());
         }
-        let response = logs_jsonl_latest().await;
+        let response = logs_jsonl_latest(Query(JsonlParams::default())).await;
         unsafe {
             std::env::remove_var(LOGS_DIR_ENV);
         }
@@ -1373,7 +1395,7 @@ mod tests {
             unsafe {
                 std::env::set_var(LOGS_DIR_ENV, tmp.path().to_str().unwrap());
             }
-            let resp2 = logs_jsonl_latest().await;
+            let resp2 = logs_jsonl_latest(Query(JsonlParams::default())).await;
             unsafe {
                 std::env::remove_var(LOGS_DIR_ENV);
             }
@@ -1449,7 +1471,7 @@ mod tests {
         unsafe {
             std::env::set_var(LOGS_DIR_ENV, tmp.path().to_str().unwrap());
         }
-        let response = logs_jsonl_latest().await;
+        let response = logs_jsonl_latest(Query(JsonlParams::default())).await;
         unsafe {
             std::env::remove_var(LOGS_DIR_ENV);
         }
@@ -1480,7 +1502,7 @@ mod tests {
         unsafe {
             std::env::set_var(LOGS_DIR_ENV, tmp.path().to_str().unwrap());
         }
-        let response = logs_jsonl_latest().await;
+        let response = logs_jsonl_latest(Query(JsonlParams::default())).await;
         unsafe {
             std::env::remove_var(LOGS_DIR_ENV);
         }
@@ -1498,6 +1520,47 @@ mod tests {
         // Marker line plus at most the cap.
         assert!(body.len() as u64 <= MAX_JSONL_RESPONSE_BYTES + 128);
         assert!(text.lines().skip(1).all(|l| l == line.trim_end()));
+    }
+
+    /// Regression (2026-12-24): ten lines on a page cost up to 10 MiB every
+    /// 3 s during an error storm.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // APPROVED: keeps this test off the endpoint's two read permits while an env test uses them; each tokio::test is its own current-thread runtime.
+    async fn test_regression_logs_jsonl_latest_in_serves_at_most_the_tail_asked_for() {
+        const ASKED: u64 = 65_536;
+        let _env = env_guard();
+        let tmp = mktemp("jsonl-tail");
+        let line = format!("{{\"message\":\"{}\"}}\n", "e".repeat(1000));
+        let lines = 2 * MAX_JSONL_RESPONSE_BYTES as usize / line.len();
+        fs::write(
+            tmp.path().join("errors.jsonl.2026-12-24-09"),
+            line.repeat(lines),
+        )
+        .unwrap();
+        let read = |tail_bytes| {
+            let dir = tmp.path().to_path_buf();
+            async move {
+                let response = logs_jsonl_latest_in(dir, tail_bytes).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(response.headers().get(TRUNCATED_HEADER).unwrap(), "true");
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                String::from_utf8(body.to_vec()).unwrap()
+            }
+        };
+        let short = read(Some(ASKED)).await;
+        assert!(short.len() as u64 <= ASKED, "{} bytes", short.len());
+        assert!(short.lines().count() >= 10);
+        assert!(
+            short.lines().all(|l| l == line.trim_end()),
+            "whole log lines"
+        );
+        // A caller cannot ask for more than the endpoint's own bound.
+        let most = read(Some(u64::MAX)).await;
+        assert!(most.len() as u64 <= MAX_JSONL_RESPONSE_BYTES);
+        // Without the parameter the answer is as before, marker line first.
+        assert!(read(None).await.starts_with("{\"truncated\":true,"));
     }
 
     #[test]
@@ -1940,7 +2003,7 @@ mod tests {
             "cap must be exactly {DEBUG_HEAVY_CONCURRENCY_LIMIT}"
         );
 
-        let log_resp = logs_jsonl_latest_in(tmp.path().to_path_buf()).await;
+        let log_resp = logs_jsonl_latest_in(tmp.path().to_path_buf(), None).await;
         assert_eq!(log_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         let log_body = axum::body::to_bytes(log_resp.into_body(), usize::MAX)
             .await
@@ -1991,7 +2054,7 @@ mod tests {
 
         drop((p1, p2));
         // Once permits are released, empty dir returns 404 (not 503) and spill_status returns 200.
-        let after = logs_jsonl_latest_in(tmp.path().to_path_buf()).await;
+        let after = logs_jsonl_latest_in(tmp.path().to_path_buf(), None).await;
         assert_eq!(after.status(), StatusCode::NOT_FOUND);
         let after_spill = spill_status_in(tmp.path().to_path_buf())
             .await

@@ -667,8 +667,8 @@ fn every_composite_filter_source_counter_is_registered_at_boot() {
         }
     }
     assert_eq!(
-        total_sources, 16,
-        "expected 16 composite filter source counters (3 cold-backup + 6 order-audit + 3 durable-floor + 4 market-data-persistence), found {total_sources}"
+        total_sources, 14,
+        "expected 14 composite filter source counters (3 cold-backup + 6 order-audit + 3 durable-floor + 2 market-data-persistence), found {total_sources}"
     );
     assert!(
         missing.is_empty(),
@@ -1719,8 +1719,8 @@ fn every_error_code_filter_matches_its_family_alarm_semantics() {
     );
     assert_eq!(
         groups.len(),
-        6,
-        "expected 6 error_code_alarm_groups families, found {}",
+        9,
+        "expected 9 error_code_alarm_groups entries (6 families + 3 own alarms), found {}",
         groups.len()
     );
 
@@ -1774,4 +1774,45 @@ fn every_error_code_filter_matches_its_family_alarm_semantics() {
         Some("false"),
         "data_loss family must keep ok_recovery = false (Rule-11 permanent loss)"
     );
+}
+
+/// 2026-12-25 (noise lock §2.26 row 3): these codes log one line per episode.
+/// An alarm sends one message when it turns red, so in a family that was
+/// already red that one line sent nothing. Each needs an alarm no other filter
+/// feeds, and every other code stays on a shared one.
+#[test]
+fn test_regression_once_only_codes_have_their_own_alarm() {
+    let src = read("deploy/aws/terraform/error-code-alarms.tf");
+    let alerts = parse_local_map_entries(&src, "error_code_alerts");
+    let groups = parse_local_map_entries(&src, "error_code_alarm_groups");
+    let group_of = |key: &str| {
+        alerts
+            .iter()
+            .find(|(k, _)| k.as_str() == key)
+            .and_then(|(_, attrs)| attrs.get("group").cloned())
+            .unwrap_or_else(|| panic!("error_code_alerts has no `{key}` with a group"))
+    };
+    for code in ["proc-01", "clock-skew-01", "dhan-feed-time-01"] {
+        let own = group_of(code);
+        let feeders: Vec<_> = alerts
+            .iter()
+            .filter(|(_, attrs)| attrs.get("group") == Some(&own))
+            .map(|(k, _)| k.as_str())
+            .collect();
+        assert_eq!(feeders, [code], "`{own}` must be fed by `{code}` alone");
+        let alarms: Vec<_> = groups
+            .iter()
+            .filter(|(_, attrs)| attrs.get("group") == Some(&own))
+            .map(|(k, _)| k.as_str())
+            .collect();
+        assert_eq!(alarms, [code], "`{code}` needs exactly one alarm, its own");
+    }
+    // The standalone filter publishes a literal metric name.
+    let live = strip_hcl_comment_lines(&src);
+    for own in ["proc_01", "clock_skew_01", "dhan_feed_time_01"] {
+        assert!(
+            !live.contains(&format!("\"tv_errcode_group_{own}\"")),
+            "a second filter publishes into tv_errcode_group_{own}"
+        );
+    }
 }

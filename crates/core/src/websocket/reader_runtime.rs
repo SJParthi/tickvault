@@ -23,7 +23,10 @@
 //! # The fix
 //!
 //! The read tasks run on a runtime of their own, on OS threads named
-//! `tv-ws-reader`, that nothing else is spawned onto. The operating system
+//! `tv-ws-reader`. Since 2026-12-24 the order-update line runs here too: it
+//! parses each order message on this thread, a few a day, so watch
+//! `reader_runtime_lag` if that ever grows. Beside the sockets only that lag
+//! probe is spawned here. The operating system
 //! DOES preempt, so a busy drain or a stuck background task now costs the
 //! readers a scheduler time slice, never an unbounded wait. Everything the
 //! reader touches across the boundary is runtime-agnostic: tokio `mpsc`

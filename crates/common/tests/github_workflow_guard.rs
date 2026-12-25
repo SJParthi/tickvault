@@ -792,12 +792,18 @@ fn mutation_weekly_sweep_is_sharded_with_a_timeout_it_can_finish_in() {
     let wf = read(MUTATION_WORKFLOW);
     assert_contains(
         &wf,
-        "fromJSON('[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]')",
+        &format!(
+            "fromJSON('[{}]')",
+            (0..96)
+                .map(|k| k.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         "mutation sweep shard matrix",
     );
     assert_contains(
         &wf,
-        "MUTATION_SHARDS: ${{ (github.event_name == 'push' || inputs.changed_lines_only) && 1 || 32 }}",
+        "MUTATION_SHARDS: ${{ (github.event_name == 'push' || inputs.changed_lines_only) && 1 || 96 }}",
         "mutation shard count matches the matrix",
     );
     assert_contains(
@@ -824,6 +830,11 @@ fn mutation_weekly_sweep_is_sharded_with_a_timeout_it_can_finish_in() {
         &wf,
         "fail-fast: false",
         "one shard's result never cancels the others",
+    );
+    assert_contains(
+        &wf,
+        "max-parallel: 14",
+        "the sweep leaves runners free for pull requests",
     );
     assert_contains(
         &wf,
@@ -860,6 +871,31 @@ fn mutation_push_run_mutates_only_the_changed_lines() {
         assert!(
             wf.contains(needle),
             "{label}: expected to contain {needle:?}"
+        );
+    }
+}
+
+/// The weekly memory and thread checks need hours. A 45-minute limit set on
+/// 2026-12-19 cancelled both sanitizer jobs in their next run, so they checked
+/// nothing. Each limit must stay above the longest green run seen before that.
+#[test]
+fn weekly_sanitizer_jobs_have_a_timeout_they_can_finish_in() {
+    let wf = read(".github/workflows/safety.yml");
+    for (job, longest_green_run) in [
+        ("cargo-careful test", 42),
+        ("AddressSanitizer", 131),
+        ("ThreadSanitizer", 174),
+    ] {
+        let minutes: u32 = wf
+            .split(&format!("\n    name: \"{job}\"\n"))
+            .nth(1)
+            .and_then(|body| body.split("\n    timeout-minutes: ").nth(1))
+            .and_then(|rest| rest.lines().next())
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or_else(|| panic!("{job}: no timeout-minutes found"));
+        assert!(
+            (longest_green_run + 20..=360).contains(&minutes),
+            "{job}: {minutes} minutes, but a green run has taken {longest_green_run}"
         );
     }
 }
@@ -1462,9 +1498,9 @@ fn r_dispatch_input_scan_bites() {
     assert!(hits[1].starts_with("x.yml:15:"), "{hits:?}");
 }
 
-/// Exercise the workflow's actual GNU sed command on an inert template.
-/// No recovery command runs: only a temporary file is rewritten. The GitHub
-/// runner is Linux, where the workflow's `sed -i` syntax is supported.
+/// Runs the workflow's own line that turns the input into the word sent to the
+/// box. No recovery command runs. Since 2026-12-24 the input is compared and
+/// never pasted: before, `sed` wrote it into the script sent to the box.
 #[cfg(target_os = "linux")]
 #[test]
 fn emergency_fs_recover_normalises_force_disk_input() {
@@ -1472,9 +1508,9 @@ fn emergency_fs_recover_normalises_force_disk_input() {
     let commands: Vec<&str> = run_script_lines(&workflow)
         .into_iter()
         .map(|(_, line)| line.trim())
-        .filter(|line| line.starts_with("sed -i ") && line.contains("__FORCE_DISK__"))
+        .filter(|line| line.contains("$FORCE_DISK"))
         .collect();
-    assert_eq!(commands.len(), 1, "expected one FORCE_DISK substitution");
+    assert_eq!(commands.len(), 1, "expected one use of FORCE_DISK");
 
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1501,14 +1537,9 @@ fn emergency_fs_recover_normalises_force_disk_input() {
     ];
     let mut results = Vec::new();
     for (input, expected) in cases {
-        fs::write(
-            dir.join("recover.sh"),
-            "before\nflag=\"__FORCE_DISK__\"\nafter\n",
-        )
-        .unwrap();
         let output = std::process::Command::new("bash")
             .args(["--noprofile", "--norc", "-euo", "pipefail", "-c"])
-            .arg(commands[0])
+            .arg(format!("{}\nprintf %s \"$FORCE_ARG\"", commands[0]))
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("LC_ALL", "C")
@@ -1516,17 +1547,17 @@ fn emergency_fs_recover_normalises_force_disk_input() {
             .current_dir(&dir)
             .output()
             .unwrap();
-        let rewritten = fs::read_to_string(dir.join("recover.sh")).unwrap();
-        results.push((input, expected, output.status.success(), rewritten));
+        let word = String::from_utf8(output.stdout).unwrap();
+        results.push((input, expected, output.status.success(), word));
     }
     let executed = dir.join("force-input-executed").exists();
     fs::remove_dir_all(&dir).unwrap();
     assert!(!executed, "FORCE_DISK input must never execute a command");
-    for (input, expected, success, rewritten) in results {
+    for (input, expected, success, word) in results {
         assert!(success, "normalization must succeed for {input:?}");
         assert_eq!(
-            rewritten,
-            format!("before\nflag=\"{expected}\"\nafter\n"),
+            word,
+            if expected == "yes" { " force" } else { "" },
             "only exact yes may enable the disk-check override: {input:?}"
         );
     }

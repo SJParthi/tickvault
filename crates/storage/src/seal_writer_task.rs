@@ -53,6 +53,10 @@ use tracing::{error, info, warn};
 use tickvault_common::error_code::ErrorCode;
 use tickvault_trading::candles::BufferedSeal;
 
+use crate::archive_quiesce::{
+    ArchiveQuiesce, COPY_CLAIM_POLL, QuiesceWriter, note_quiesce_held, replay_quiesce_wait,
+};
+use crate::candle_sink_view::CandleSinkReading;
 use crate::seal_absorption::{
     RESCUE_BATCH_MAX_SEALS, RescueBatchOutcome, SealAbsorptionPipeline, SubmitOutcome,
 };
@@ -185,6 +189,22 @@ pub fn drain_once_reusing(
     now_unix_secs: i64,
     popped: &mut Vec<BufferedSeal>,
 ) -> DrainOutcome {
+    let wm = crate::wal_applied_watermark::applied_watermark();
+    drain_once_reading(pipeline, writer, max_drain, now_unix_secs, popped, || {
+        wm.candle_sink()
+    })
+}
+
+/// [`drain_once_reusing`] with the watcher's verdict on the candle tables read
+/// through `candle_sink`, so a test can drive it.
+fn drain_once_reading(
+    pipeline: &mut SealAbsorptionPipeline,
+    writer: &mut ShadowCandleWriter,
+    max_drain: usize,
+    now_unix_secs: i64,
+    popped: &mut Vec<BufferedSeal>,
+    candle_sink: impl Fn() -> CandleSinkReading,
+) -> DrainOutcome {
     let mut outcome = DrainOutcome::default();
     popped.clear();
 
@@ -269,10 +289,22 @@ pub fn drain_once_reusing(
     // their empty flush also returns Ok without making an HTTP request.
     // Only a nonempty successful send can rearm the failure episodes.
     let had_pending_rows = writer.pending_count() > 0;
-    let wm = crate::wal_applied_watermark::applied_watermark();
-    let pre_episode = wm.suspect_episode_count();
-    let pre_suspect = wm.is_sink_suspect();
-    if pre_suspect {
+    //
+    // 2026-12-24: a suspect candle table no longer stops the send. Until then
+    // any lagging table, or one failed health check, sent every candle to the
+    // disk only. Now the rows go to QuestDB AND to the spill (the table key
+    // makes the later replay harmless), and only the candle tables' own state
+    // counts. One exception: once a send has failed in an episode that is more
+    // than lag, the seals go straight to the disk for five minutes, so a frozen
+    // database does not cost a full time-out every cycle; then one more send is
+    // tried. The next clean probe ends it at once.
+    let before = candle_sink();
+    if before.suspect
+        && !before.lag_only
+        && pipeline
+            .candle_episode
+            .flush_failed(before.episodes, now_unix_secs)
+    {
         writer.discard_pending();
         let batch = pipeline.rescue_in_flight_batch(popped, now_unix_secs);
         add_batch(&mut outcome, &batch);
@@ -280,14 +312,40 @@ pub fn drain_once_reusing(
     }
     match writer.flush() {
         Ok(()) => {
-            let post_suspect = wm.is_sink_suspect();
-            let post_episode = wm.suspect_episode_count();
-            if post_suspect || post_episode != pre_episode {
-                // Wave-27 (DA-13b): QuestDB turned suspect mid-flush — HTTP 204
-                // is not proof of WAL application. Rescue popped seals to
-                // SealSpillWriter (DEDUP UPSERT makes replay idempotent) and
+            let after = candle_sink();
+            if before.suspect || after.suspect || after.episodes != before.episodes {
+                // Wave-27 (DA-13b): QuestDB suspect around the flush — HTTP 204
+                // is not proof of WAL application. Keep the popped seals on
+                // disk too (DEDUP UPSERT makes replay idempotent) and
                 // skip note_clean_flush / note_live_commits.
-                let batch = pipeline.rescue_in_flight_batch(popped, now_unix_secs);
+                let lag_only = after.lag_only && (before.lag_only || !before.suspect);
+                if pipeline.candle_episode.first_log(after.episodes) {
+                    warn!(
+                        code = ErrorCode::AggregatorSeal01IlpFailed.code_str(),
+                        source = "candle_tables_suspect",
+                        lag_only,
+                        "a candle table is behind, stopped or unreadable: candles still go to \
+                         QuestDB, and a second copy stays on disk until the check is clean \
+                         (the WAL-SUSPEND-01 line names the table)"
+                    );
+                }
+                let copy_bytes = u64::try_from(popped.len().saturating_mul(SEAL_SPILL_RECORD_SIZE))
+                    .unwrap_or(u64::MAX);
+                if lag_only && !pipeline.has_room_to_escalate(copy_bytes, now_unix_secs) {
+                    // Lag alone means QuestDB holds these rows in its own log.
+                    // With no room for the second copy they are late, not lost.
+                    // A bar the spill already holds an older copy of still gets
+                    // its fuller one there (128 bytes each), or a later replay
+                    // would put the older one back over it.
+                    pipeline.note_live_commits(popped.as_slice(), now_unix_secs);
+                    popped.clear();
+                    return outcome;
+                }
+                let mut batch = pipeline.rescue_in_flight_batch(popped, now_unix_secs);
+                if lag_only {
+                    batch.dropped = 0;
+                    batch.dropped_below_floor = 0;
+                }
                 add_batch(&mut outcome, &batch);
                 return outcome;
             }
@@ -308,6 +366,9 @@ pub fn drain_once_reusing(
             popped.clear();
         }
         Err(flush_err) => {
+            pipeline
+                .candle_episode
+                .note_flush_failed(candle_sink().episodes, now_unix_secs);
             // Finding S3: seal-time ILP flush failure is a persist
             // failure — logged at `error!` with the AGGREGATOR-SEAL-01
             // code per `error_level_meta_guard.rs` Rule 5.
@@ -1560,6 +1621,57 @@ fn observe_boot_episode(
     episode_changed
 }
 
+/// The process's archive quiesce lock. In this crate's own unit tests a lock
+/// of their own, so a drain here never makes a test of the process lock wait.
+fn default_quiesce() -> &'static ArchiveQuiesce {
+    #[cfg(not(test))]
+    {
+        crate::archive_quiesce::process_archive_quiesce()
+    }
+    #[cfg(test)]
+    {
+        static PRIVATE: ArchiveQuiesce = ArchiveQuiesce::new();
+        &PRIVATE
+    }
+}
+
+/// Seconds since the epoch in IST.
+fn ist_secs(now_unix_secs: i64) -> i64 {
+    now_unix_secs.saturating_add(tickvault_common::constants::IST_UTC_OFFSET_SECONDS_I64)
+}
+
+/// Whether any of `seals` belongs to an IST day before today: a partition the
+/// archiver may be copying right now. O(seals), cold.
+fn holds_an_earlier_day(seals: &[BufferedSeal], now_unix_secs: i64) -> bool {
+    let now = ist_secs(now_unix_secs);
+    let today_start = now.saturating_sub(now.rem_euclid(86_400));
+    seals
+        .iter()
+        .any(|s| i64::from(s.state.bucket_start_ist_secs) < today_start)
+}
+
+/// The writer's side of the archive lock for a whole boot drain: at most
+/// [`replay_quiesce_wait`] behind the one partition an archive pass may have
+/// in flight, a try only inside the capture window. Blocking: the boot drain
+/// runs off the runtime worker, before the writer's ticker.
+fn hold_for_boot_drain(
+    quiesce: &'static ArchiveQuiesce,
+    now_unix_secs: i64,
+) -> Option<tokio::sync::RwLockReadGuard<'static, ()>> {
+    let secs_of_day = u64::try_from(ist_secs(now_unix_secs).rem_euclid(86_400)).unwrap_or(0);
+    let wait = replay_quiesce_wait(secs_of_day).unwrap_or_default();
+    let began = std::time::Instant::now();
+    loop {
+        if let Some(guard) = quiesce.try_shared() {
+            return Some(guard);
+        }
+        if began.elapsed() >= wait {
+            return None;
+        }
+        std::thread::sleep(COPY_CLAIM_POLL);
+    }
+}
+
 /// One boot drain; see [`drain_recovered_seals_for_replay`].
 ///
 /// `probe` is read before each file, after each of its flushes, and once more
@@ -1614,6 +1726,24 @@ fn drain_recovered_seals_once<S: SealSink>(
         files = staged.len(),
         "seal recovery: replaying orphaned spill/DLQ files from disk"
     );
+
+    // 2026-12-24 audit: these are mostly bars of earlier days, whose
+    // partitions an archive pass may be copying and dropping. A fuller copy of
+    // a stored bar changes neither count() nor max(ts), so the archiver's
+    // recount cannot see it: keep the archiver out for the whole drain.
+    let quiesce = replay.quiesce.unwrap_or_else(default_quiesce);
+    let _no_new_archive = quiesce.intend_replay();
+    let Some(_old_day_hold) = hold_for_boot_drain(quiesce, now_unix_secs) else {
+        note_quiesce_held(QuiesceWriter::SealReplay);
+        outcome.files_left_pending = staged.len();
+        info!(
+            files = staged.len(),
+            "seal recovery: an archive pass is copying a partition — every file stays \
+             staged (spill files are read again by the mid-session replay, dead-letter \
+             files by the next boot)"
+        );
+        return outcome;
+    };
 
     // Audit PR41a, Z6: the fullest copy of each bar (slot and bucket) written
     // so far in this drain, so the result does not depend on the order the
@@ -2082,6 +2212,68 @@ fn drain_recovered_seals_once<S: SealSink>(
 }
 
 // ---------------------------------------------------------------------------
+// Copies the boot drain left staged (2026-12-24)
+// ---------------------------------------------------------------------------
+
+/// Most records of the files left staged that the spill ledger is told about:
+/// half of it, so a long outage's files leave room for this process's bars.
+pub(crate) const STAGED_AT_BOOT_LEDGER_MAX: usize =
+    crate::seal_spill::SEAL_SPILL_LEDGER_CAPACITY / 2;
+
+/// Tells the spill ledger which bars the spill files still in `replaying/`
+/// hold, so the mid-session replay cannot put an older copy over a fuller one
+/// committed live since. Called after the boot drain, before any live flush.
+///
+/// Newest records first, at most `max` of them: a fuller copy can be missing
+/// from these files only for the bars being written when the process died.
+/// Past `max`, an older record is replayed unguarded, as all were before.
+///
+/// Cold, once per boot: one directory listing and at most `max` records read.
+pub(crate) fn note_staged_copies_at_boot(
+    spill: &crate::seal_spill::SealSpillWriter,
+    spill_dir: &Path,
+    max: usize,
+) {
+    let mut staged = live_spill_files(&spill_dir.join(SEAL_REPLAYING_SUBDIR));
+    sort_by_write_time(&mut staged);
+    let mut room = max;
+    // O(1) EXEMPT: files the boot drain left staged, once per boot
+    for path in staged.iter().rev() {
+        let copies = staged_spill_tail(path, room);
+        spill.note_staged_at_boot(&copies);
+        room = room.saturating_sub(copies.len());
+        if room == 0 {
+            return;
+        }
+    }
+}
+
+/// The decodable seals among the last `max` records of a staged spill file; a
+/// file that stops reading gives what came before. O(`max`), cold.
+fn staged_spill_tail(path: &Path, max: usize) -> Vec<SerializedSeal> {
+    use std::io::Seek;
+    let mut tail = Vec::new();
+    let record = u64::try_from(SEAL_SPILL_RECORD_SIZE).unwrap_or(u64::MAX);
+    let max = u64::try_from(max).unwrap_or(u64::MAX);
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return tail;
+    };
+    let records = file.metadata().map_or(0, |meta| meta.len() / record);
+    let from = records.saturating_sub(max).saturating_mul(record);
+    if file.seek(std::io::SeekFrom::Start(from)).is_err() {
+        return tail;
+    }
+    let mut reader = BufReader::new(file);
+    // O(1) EXEMPT: at most `max` records, once per boot
+    while let Some(Some(read)) = next_spill_record(&mut reader, path) {
+        if let SpillRecordRead::Seal(seal) = read {
+            tail.push(seal);
+        }
+    }
+    tail
+}
+
+// ---------------------------------------------------------------------------
 // Mid-session spill replay (audit PR15, 2026-09-27)
 // ---------------------------------------------------------------------------
 //
@@ -2149,6 +2341,8 @@ fn drain_recovered_seals_once<S: SealSink>(
 //   a fuller copy of, and the boot drain never writes a copy less full than
 //   one it already wrote. Counted on `tv_seal_spill_superseded_total{kind}`
 //   and `tv_seal_writer_drain_total{kind="boot_superseded"}`.
+//   A copy an earlier process left in `replaying/` is known too
+//   (`note_staged_copies_at_boot`).
 //   What is NOT covered: a crash between a live flush and its mirror append
 //   (one drain cycle), and a mirror append that fails (counted as
 //   `mirror_failed`, coded `error!`). In both, the next replay can still write
@@ -2170,13 +2364,18 @@ fn drain_recovered_seals_once<S: SealSink>(
 //   the last failure and [`SEAL_REPLAY_HEALTHY_SECS`] have passed since it.
 // * **A suspect table closes the gate and keeps the file.** An ILP `2xx` from
 //   a WAL-suspended table is acknowledged and never applied (see
-//   `wal_applied_watermark`). While the watcher reports a table suspended,
+//   `wal_applied_watermark`). While the watcher reports a candle table suspended,
 //   lagging, or itself blind, nothing replays. A file read to its end is not
 //   archived until two more clean probes have reported, so one whole probe
 //   ran after its last write. If suspicion begins first, the file is read
-//   again from its start, and so is the file being read: the DEDUP keys
-//   collapse what had landed. With no watcher running (no probe ever seen),
-//   a finished file is archived at once, as before.
+//   again, and so is the file being read: the DEDUP keys collapse what had
+//   landed. Each is read again from its last CONFIRMED point (2026-12-24: two
+//   clean probes and the durability lag behind it), not from its first record,
+//   or a database that hiccups every few minutes would never let a large file
+//   finish. Once a file has been parked the files are no longer replayed in
+//   order, so until the backlog is empty each is read again whole. With no
+//   watcher running (no probe ever seen), a finished file is archived at once,
+//   as before.
 // * **A flapping database is not a bad record.** A failed flush whose error is
 //   the transport, the server's configuration, or the candle tables not yet
 //   keyed says nothing about the record and never counts toward skipping it.
@@ -2242,15 +2441,17 @@ const SEAL_REPLAY_HELD_LIMIT: usize = SEAL_REPLAY_SKIP_LIMIT;
 /// archived. Two, so one whole probe started after that write.
 const SEAL_REPLAY_ARCHIVE_CONFIRM_PROBES: u64 = 2;
 
-/// What the QuestDB WAL-suspension watcher last reported, as the replay reads
-/// it (audit PR41b, Wave-27 DA-13b).
+/// What the QuestDB WAL-suspension watcher last reported about the candle
+/// tables, as the replay reads it (audit PR41b, Wave-27 DA-13b; the candle
+/// tables alone since 2026-12-24).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReplayProbe {
     /// Clean probes reported so far this process. `0` with `suspect == false`
     /// and `expected == false` means no watcher runs in this process, and the
     /// replay behaves as before PR41b.
     pub clean_probes: u64,
-    /// `true` while a table is suspended, lagging, or the probe is blind.
+    /// `true` while a candle table is suspended or lagging, or the probe is
+    /// blind.
     pub suspect: bool,
     /// DA-13a review: this process will run the watcher
     /// ([`crate::wal_applied_watermark::AppliedWatermark::mark_probe_expected`]),
@@ -2265,21 +2466,18 @@ pub struct ReplayProbe {
 }
 
 impl ReplayProbe {
-    /// The process-global watcher's current view, bracketed on
-    /// `suspect_episode_count()` so a mid-read transition reports suspect.
+    /// The process-global watcher's current view of the candle tables. A
+    /// mid-read transition reports suspect
+    /// ([`crate::candle_sink_view::CandleSinkView::read`]).
     #[must_use]
     pub fn current() -> Self {
         let wm = crate::wal_applied_watermark::applied_watermark();
-        let episodes_before = wm.suspect_episode_count();
-        let clean_probes = wm.clean_probe_count();
-        let suspect = wm.is_sink_suspect();
-        let expected = wm.is_probe_expected();
-        let episodes_after = wm.suspect_episode_count();
+        let candles = wm.candle_sink();
         Self {
-            clean_probes,
-            suspect: suspect || episodes_after != episodes_before,
-            expected,
-            suspect_episodes: episodes_after,
+            clean_probes: candles.clean_probes,
+            suspect: candles.suspect,
+            expected: wm.is_probe_expected(),
+            suspect_episodes: candles.episodes,
         }
     }
 
@@ -2442,6 +2640,40 @@ struct ReplayCursor {
     /// The same for a seal the writer refused to append; moved only when
     /// the step that read it is committed.
     append_counted_through: u64,
+    /// Everything before this offset is confirmed: two clean probes and the
+    /// durability lag passed after its last flush with no suspicion episode.
+    confirmed_offset: u64,
+    /// Offsets written and not confirmed yet, oldest first, at most
+    /// [`REPLAY_MARKS_MAX`].
+    marks: Vec<ReplayMark>,
+}
+
+/// Every record before `offset` was flushed by the time of this mark.
+#[derive(Clone, Copy, Debug)]
+struct ReplayMark {
+    offset: u64,
+    clean_probes: u64,
+    episode: u64,
+    mono_secs: u64,
+}
+
+/// Least seconds between two marks of one file.
+const REPLAY_MARK_EVERY_SECS: u64 = 10;
+/// Most marks a file holds. A mark is confirmed about two minutes after it is
+/// made, so 32 at one per ten seconds never fill while probes report.
+const REPLAY_MARKS_MAX: usize = 32;
+
+/// `true` once two clean probes and the durability lag have passed since
+/// `(clean_probes, mono_secs)` with no suspicion episode after `episode`.
+fn replay_write_confirmed(
+    probe: ReplayProbe,
+    now_mono_secs: u64,
+    (clean_probes, episode, mono_secs): (u64, u64, u64),
+) -> bool {
+    probe.clean_probes >= clean_probes.saturating_add(SEAL_REPLAY_ARCHIVE_CONFIRM_PROBES)
+        && now_mono_secs
+            >= mono_secs.saturating_add(crate::wal_applied_watermark::WATERMARK_DURABILITY_LAG_SECS)
+        && probe.suspect_episodes == episode
 }
 
 impl ReplayCursor {
@@ -2457,15 +2689,61 @@ impl ReplayCursor {
             counted_through: 0,
             refused_counted_through: 0,
             append_counted_through: 0,
+            confirmed_offset: 0,
+            marks: Vec::new(),
         }
     }
 
-    /// Start the file again from its first record.
-    fn rewind(&mut self) {
-        self.offset = 0;
+    /// Go back to the last confirmed offset, or to the first record when
+    /// `whole`. Returns `true` when that moved the offset.
+    fn rewind(&mut self, whole: bool) -> bool {
+        if whole {
+            self.confirmed_offset = 0;
+        }
+        self.marks.clear();
+        if self.offset <= self.confirmed_offset {
+            return false;
+        }
+        self.offset = self.confirmed_offset;
         self.step_records = SEAL_REPLAY_SEALS_PER_CYCLE;
         self.single_record_failures = 0;
         self.failures_at_offset = 0;
+        true
+    }
+
+    /// Move `confirmed_offset` up to the newest mark the watcher confirmed.
+    /// O([`REPLAY_MARKS_MAX`]).
+    fn confirm_marks(&mut self, probe: ReplayProbe, now_mono_secs: u64) {
+        let confirmed = self
+            .marks
+            .iter()
+            .take_while(|m| {
+                replay_write_confirmed(
+                    probe,
+                    now_mono_secs,
+                    (m.clean_probes, m.episode, m.mono_secs),
+                )
+            })
+            .count();
+        if let Some(last) = self.marks.drain(..confirmed).next_back() {
+            self.confirmed_offset = last.offset;
+        }
+    }
+
+    /// Remember that everything before `offset` is now written.
+    fn mark_written(&mut self, probe: ReplayProbe, mono_secs: u64) {
+        let due = self
+            .marks
+            .last()
+            .is_none_or(|m| mono_secs >= m.mono_secs.saturating_add(REPLAY_MARK_EVERY_SECS));
+        if due && self.marks.len() < REPLAY_MARKS_MAX {
+            self.marks.push(ReplayMark {
+                offset: self.offset,
+                clean_probes: probe.clean_probes,
+                episode: probe.suspect_episodes,
+                mono_secs,
+            });
+        }
     }
 }
 
@@ -2537,6 +2815,13 @@ pub struct MidSessionReplay {
     parked: Vec<ParkedFile>,
     /// Files read to their end, waiting for a clean probe behind them.
     awaiting_archive: Vec<AwaitingArchive>,
+    /// The cursors of files this replay read to their end and has not
+    /// archived, so one read again resumes at its confirmed offset. At most
+    /// [`SEAL_REPLAY_HELD_LIMIT`]; past it a file is read again whole.
+    finished: Vec<ReplayCursor>,
+    /// A file was parked and the backlog has not been empty since, so files
+    /// are not replayed in the order they were written.
+    out_of_order: bool,
     /// The dead-letter folder, known once the boot drain ran. See
     /// [`keep_copies_fuller_than_dead_letters`].
     dead_letter_dir: Option<PathBuf>,
@@ -2546,6 +2831,11 @@ pub struct MidSessionReplay {
     /// writer refuses is counted once however often its step is re-read
     /// (row 296). Reused like `batch`.
     batch_offsets: Vec<u64>,
+    /// The archive quiesce lock (2026-12-24): `None` is the process lock,
+    /// tests set their own.
+    quiesce: Option<&'static ArchiveQuiesce>,
+    /// The last step waited for that lock, so one wait is counted once.
+    quiesce_held: bool,
 }
 
 /// Spill files every live [`MidSessionReplay`] in this process holds parked
@@ -2613,8 +2903,8 @@ impl MidSessionReplay {
     }
 
     /// Feed the QuestDB watcher's current view into the replay (audit PR41b).
-    /// Returns how many files are to be read again from their start because
-    /// the database turned suspect before it confirmed them.
+    /// Returns how many files are to be read again, from their last confirmed
+    /// record, because the database turned suspect before it confirmed them.
     ///
     /// O([`SEAL_REPLAY_HELD_LIMIT`]) on the transition into suspicion, O(1)
     /// otherwise.
@@ -2635,30 +2925,36 @@ impl MidSessionReplay {
         // Every ack since the last clean probe may have been a lie, so what
         // was read since then is read again. The DEDUP keys collapse what did
         // land; the file is never archived on an unconfirmed read.
+        // Resuming at the confirmed offset is safe only while the files are
+        // read in order: a parked older file could otherwise put an older copy
+        // over a confirmed row that is not read again.
+        let whole = self.out_of_order;
         let mut rewound = 0usize;
         if let Some(cursor) = self.cursor.as_mut()
-            && cursor.offset > 0
+            && cursor.rewind(whole)
         {
-            cursor.rewind();
             rewound += 1;
         }
         // O(1) EXEMPT: at most SEAL_REPLAY_HELD_LIMIT entries, once per suspicion
         for parked in &mut self.parked {
-            if parked.cursor.offset > 0 {
-                parked.cursor.rewind();
+            if parked.cursor.rewind(whole) {
                 rewound += 1;
             }
         }
         // A file waiting for confirmation leaves the list, so the next scan
-        // picks it up again and reads it from its first record.
+        // picks it up again and reads it from its last confirmed record.
         rewound += self.awaiting_archive.len();
         self.awaiting_archive.clear();
+        self.finished.retain_mut(|cursor| {
+            cursor.rewind(whole);
+            cursor.confirmed_offset > 0
+        });
         if rewound > 0 {
             warn!(
                 files_rewound = rewound,
                 "seal replay: QuestDB reports a suspended or lagging table — files the \
-                 replay wrote since the last clean check are read again from their start \
-                 once it is healthy"
+                 replay wrote since the last clean check are read again from their last \
+                 confirmed record once it is healthy"
             );
         }
         rewound
@@ -2770,6 +3066,11 @@ impl MidSessionReplay {
         }
         let mut outcome = ReplayOutcome::default();
         self.archive_confirmed(mono_secs, &mut outcome);
+        if !self.probe.suspect {
+            for cursor in self.cursor.iter_mut().chain(&mut self.finished) {
+                cursor.confirm_marks(self.probe, mono_secs);
+            }
+        }
         if !ring_is_empty || !self.is_healthy(now_unix_secs) {
             return outcome;
         }
@@ -2793,6 +3094,8 @@ impl MidSessionReplay {
                     && self.awaiting_archive.is_empty()
                     && self.skipped.is_empty()
                 {
+                    self.out_of_order = false;
+                    self.finished.clear();
                     let forgotten = spill.forget_replayed();
                     if forgotten > 0 {
                         tracing::debug!(
@@ -2817,12 +3120,18 @@ impl MidSessionReplay {
                     cursor
                 }
                 None => {
+                    let again = self.finished.iter().position(|c| c.path == path);
+                    let cursor = match again {
+                        Some(at) => self.finished.swap_remove(at),
+                        None => ReplayCursor::new(path),
+                    };
                     info!(
-                        ?path,
+                        path = ?cursor.path,
+                        offset = cursor.offset,
                         files_staged = outcome.files_staged,
                         "seal replay: re-ingesting a spill file mid-session"
                     );
-                    ReplayCursor::new(path)
+                    cursor
                 }
             };
             self.cursor = Some(cursor);
@@ -2840,24 +3149,22 @@ impl MidSessionReplay {
         if self.probe.suspect || self.awaiting_archive.is_empty() {
             return;
         }
-        let clean_probes = self.probe.clean_probes;
-        let current_episode = self.probe.suspect_episodes;
-        let lag = crate::wal_applied_watermark::WATERMARK_DURABILITY_LAG_SECS;
+        let probe = self.probe;
         let mut i = 0usize;
         // O(1) EXEMPT: at most SEAL_REPLAY_HELD_LIMIT entries, cold writer cycle
         while i < self.awaiting_archive.len() {
             let entry = &self.awaiting_archive[i];
-            let probes_ok = clean_probes
-                >= entry
-                    .clean_probes_at_finish
-                    .saturating_add(SEAL_REPLAY_ARCHIVE_CONFIRM_PROBES);
-            let lag_ok = mono_secs >= entry.finished_mono_secs.saturating_add(lag);
-            let episode_ok = current_episode == entry.first_episode;
-            if !(probes_ok && lag_ok && episode_ok) {
+            let finished = (
+                entry.clean_probes_at_finish,
+                entry.first_episode,
+                entry.finished_mono_secs,
+            );
+            if !replay_write_confirmed(probe, mono_secs, finished) {
                 i += 1;
                 continue;
             }
             let entry = self.awaiting_archive.swap_remove(i);
+            self.finished.retain(|cursor| cursor.path != entry.path);
             keep_copies_fuller_than_dead_letters(
                 &entry.path,
                 entry.refused,
@@ -2960,6 +3267,13 @@ impl MidSessionReplay {
         let Some(cursor) = self.cursor.as_ref() else {
             return;
         };
+        // The last read of this step found a bar of an earlier day and the
+        // archiver still holds the lock: do not read (and log a damaged
+        // record of) the same step ten times a second meanwhile.
+        let quiesce = self.quiesce.unwrap_or_else(default_quiesce);
+        if self.quiesce_held && quiesce.try_shared().is_none() {
+            return;
+        }
         let path = cursor.path.clone();
         let offset = cursor.offset;
         let step_records = cursor.step_records;
@@ -2974,6 +3288,26 @@ impl MidSessionReplay {
             self.skip_current();
             return;
         };
+
+        // 2026-12-24 audit: a bar of an earlier day may belong to a partition
+        // the archiver is copying right now. A fuller copy of a stored bar
+        // changes neither count() nor max(ts), so it would be dropped with the
+        // partition, unseen. Take the writer's side of the archive lock for
+        // this step; while the archiver holds it the cursor stays and the
+        // next cycle reads the step again (never a wait: this task also
+        // writes the live candles).
+        let _old_day_hold = if holds_an_earlier_day(&self.batch, now_unix_secs) {
+            let Some(guard) = quiesce.try_shared() else {
+                if !std::mem::replace(&mut self.quiesce_held, true) {
+                    note_quiesce_held(QuiesceWriter::SealReplay);
+                }
+                return;
+            };
+            Some(guard)
+        } else {
+            None
+        };
+        self.quiesce_held = false;
 
         // Keep in `self.batch` only the seals handed to the writer, so a clean
         // flush can record exactly those as committed (Z6).
@@ -3067,6 +3401,13 @@ impl MidSessionReplay {
                 .step_records
                 .saturating_mul(2)
                 .min(SEAL_REPLAY_SEALS_PER_CYCLE);
+            if self.probe.is_running() {
+                let mut written_at = self.probe;
+                if let Some((_, post_clean)) = post_flush_clean_probes {
+                    written_at.clean_probes = written_at.clean_probes.max(post_clean);
+                }
+                cursor.mark_written(written_at, finish_mono_secs);
+            }
         }
         if at_eof {
             // Wave-32 F11: replace additive clean_probes delta with monotonic
@@ -3103,7 +3444,12 @@ impl MidSessionReplay {
                 first_episode: self.probe.suspect_episodes,
                 finished_mono_secs: mono,
             });
-            self.cursor = None;
+            if let Some(cursor) = self.cursor.take()
+                && (cursor.confirmed_offset > 0 || !cursor.marks.is_empty())
+                && self.finished.len() < SEAL_REPLAY_HELD_LIMIT
+            {
+                self.finished.push(cursor);
+            }
             self.last_scan = None;
             return;
         }
@@ -3229,6 +3575,7 @@ impl MidSessionReplay {
                 retry_at: mono_secs.saturating_add(park_secs),
             });
             note_parked_replay_files(1);
+            self.out_of_order = true;
             self.last_scan = None;
             outcome.files_parked += 1;
         }
@@ -5718,6 +6065,160 @@ mod tests {
         cleanup(&spill, &dlq);
     }
 
+    /// The previous run spilled a bar and died before its late tick. This run
+    /// commits the fuller bar live while the old file is still staged, and the
+    /// replay of that file must not replace it.
+    #[test]
+    fn test_regression_a_file_left_staged_at_boot_never_replaces_a_fuller_live_commit() {
+        let (spill, dlq) = temp_pair("staged-at-boot");
+        let t0 = jan1_noon_utc();
+        let before = crate::seal_spill::SealSpillWriter::with_spill_dir_for_test(spill.clone());
+        z6_spill(&before, &copy_with_ticks(600, 50), t0);
+        drop(before);
+        let mut down = S1DyingSink {
+            pending: Vec::new(),
+            committed: Vec::new(),
+            ok_flushes: 0,
+        };
+        let boot = drain_recovered_seals(&mut down, &spill, &dlq, 64);
+        assert_eq!(boot.files_left_pending, 1);
+
+        let writer = crate::seal_spill::SealSpillWriter::with_spill_dir_for_test(spill.clone());
+        note_staged_copies_at_boot(&writer, &spill, STAGED_AT_BOOT_LEDGER_MAX);
+        let mut sink = CopySink::default();
+        let live = copy_with_ticks(600, 51);
+        sink.append_seal(&live).expect("append");
+        sink.flush().expect("flush");
+        writer.note_live_commits(&[live], t0);
+
+        let mut replay = MidSessionReplay::default();
+        replay.observe(&healthy_drain(), t0);
+        let mut archived = 0;
+        for step in 1..=4 {
+            let now = t0 + step * SEAL_REPLAY_HEALTHY_SECS;
+            archived += replay
+                .step(&mut sink, &writer, &spill, true, now)
+                .files_archived;
+        }
+        assert!(archived >= 1, "the old file was read");
+        assert_eq!(z6_final_ticks(&sink.committed, 600), Some(51));
+        cleanup(&spill, &dlq);
+    }
+
+    /// Only the newest records are recorded, across files and within one.
+    #[test]
+    fn test_note_staged_copies_at_boot_takes_the_newest_records_first() {
+        let (spill, dlq) = temp_pair("staged-at-boot-room");
+        let t0 = jan1_noon_utc();
+        let before = crate::seal_spill::SealSpillWriter::with_spill_dir_for_test(spill.clone());
+        // Three bars in the first file, two in the second.
+        for minutes in [0..3_u32, 3..5] {
+            for minute in minutes {
+                z6_spill(&before, &copy_with_ticks(600 + minute * 60, 4), t0);
+            }
+            assert_eq!(stage_live_spill_files(&before, &spill), 1);
+        }
+        for (max, known) in [(0, 0), (1, 1), (2, 2), (3, 3), (5, 5), (64, 5)] {
+            let writer = crate::seal_spill::SealSpillWriter::with_spill_dir_for_test(dlq.clone());
+            note_staged_copies_at_boot(&writer, &spill, max);
+            let committed: Vec<BufferedSeal> = (0..5_u32)
+                .map(|minute| copy_with_ticks(600 + minute * 60, 5))
+                .collect();
+            assert_eq!(writer.note_live_commits(&committed, t0), known, "max {max}");
+            assert_eq!(
+                writer.replay_is_superseded(&copy_with_ticks(840, 4)),
+                known > 0,
+                "max {max}: the newest record"
+            );
+        }
+        cleanup(&spill, &dlq);
+    }
+
+    fn private_quiesce() -> &'static ArchiveQuiesce {
+        Box::leak(Box::new(ArchiveQuiesce::new()))
+    }
+
+    /// Regression (2026-12-24 audit): a replayed bar of an earlier day was
+    /// posted while the archiver was between its export and its drop. A
+    /// fuller copy of a stored bar changes neither count() nor max(ts), so the
+    /// partition was dropped with the correction in it. It is now held back
+    /// until the archiver lets go; a bar of today never waits.
+    #[tokio::test]
+    async fn test_regression_old_day_seal_waits_for_the_archiver() {
+        let (spill, dlq) = temp_pair("quiesce-replay");
+        let writer = crate::seal_spill::SealSpillWriter::with_spill_dir_for_test(spill.clone());
+        let t0 = jan1_noon_utc();
+        let now_ist = u32::try_from(ist_secs(t0)).expect("fits");
+        let yesterday = now_ist - 86_400;
+        writer
+            .append_seal(&SerializedSeal::from(&copy_with_ticks(yesterday, 5)), t0)
+            .expect("spill");
+        let lock = private_quiesce();
+        let mut replay = MidSessionReplay::default();
+        replay.quiesce = Some(lock);
+        let mut sink = CopySink::default();
+        replay.observe(&healthy_drain(), t0);
+        let now = t0 + SEAL_REPLAY_HEALTHY_SECS;
+
+        let archiver = lock
+            .hold_writers(std::time::Duration::ZERO)
+            .await
+            .expect("free lock");
+        for _ in 0..3 {
+            let out = replay.step(&mut sink, &writer, &spill, true, now);
+            assert_eq!((out.seals_reingested, out.files_archived), (0, 0));
+        }
+        assert!(sink.committed.is_empty() && sink.pending.is_empty());
+        drop(archiver);
+
+        let out = replay.step(&mut sink, &writer, &spill, true, now);
+        assert_eq!((out.seals_reingested, out.files_archived), (1, 1));
+        assert_eq!(sink.committed, vec![(yesterday, 5)]);
+        assert!(
+            lock.hold_writers(std::time::Duration::ZERO).await.is_some(),
+            "the step let go of the lock"
+        );
+
+        // A bar of today is written whatever the archiver holds.
+        assert!(holds_an_earlier_day(&[copy_with_ticks(yesterday, 1)], t0));
+        assert!(!holds_an_earlier_day(&[copy_with_ticks(now_ist, 1)], t0));
+        cleanup(&spill, &dlq);
+    }
+
+    /// Regression (2026-12-24 audit): the boot drain takes the same lock, and
+    /// on a miss leaves every file staged for a later reader.
+    #[tokio::test]
+    async fn test_regression_boot_drain_leaves_files_staged_while_the_archiver_copies() {
+        let (spill, dlq) = temp_pair("quiesce-boot");
+        // 10:00 IST: a try only, so the test never sleeps.
+        let t0 = jan1_noon_utc() - 27_000;
+        let writer = crate::seal_spill::SealSpillWriter::with_spill_dir_for_test(spill.clone());
+        writer
+            .append_seal(&SerializedSeal::from(&copy_with_ticks(600, 5)), t0)
+            .expect("spill");
+        let lock = private_quiesce();
+        let mut replay = MidSessionReplay::default();
+        replay.quiesce = Some(lock);
+        let mut sink = CopySink::default();
+        let archiver = lock
+            .hold_writers(std::time::Duration::ZERO)
+            .await
+            .expect("free lock");
+        let drain = |sink: &mut CopySink, replay: &mut MidSessionReplay| {
+            drain_recovered_seals_once(sink, &spill, &dlq, 64, &ReplayProbe::default, replay, t0, 1)
+        };
+        let held = drain(&mut sink, &mut replay);
+        assert_eq!((held.files_left_pending, held.files_archived), (1, 0));
+        assert!(sink.committed.is_empty());
+        assert_eq!(count_bin(&spill.join(SEAL_REPLAYING_SUBDIR)), 1);
+        drop(archiver);
+        let done = drain(&mut sink, &mut replay);
+        assert_eq!((done.files_left_pending, done.files_archived), (0, 1));
+        assert_eq!(sink.committed, vec![(600, 5)]);
+        assert!(!lock.replay_registered(), "the intent ends with the drain");
+        cleanup(&spill, &dlq);
+    }
+
     #[test]
     fn pr41a_boot_drain_never_writes_an_older_copy_after_a_fuller_one() {
         let (spill, dlq) = temp_pair("pr41a-boot");
@@ -7855,5 +8356,254 @@ mod tests {
         assert_eq!(second.seals_superseded, 1);
         assert_eq!(boot2.committed, vec![(720, 1)]);
         cleanup(&spill, &dlq);
+    }
+
+    static CANDLES_KEYED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+    /// One live cycle of two in-session candles under a fixed verdict on the
+    /// candle tables, against the real writer.
+    fn drain_under(
+        pipeline: &mut SealAbsorptionPipeline,
+        writer: &mut ShadowCandleWriter,
+        first_bucket: u32,
+        reading: CandleSinkReading,
+        now: i64,
+    ) -> DrainOutcome {
+        for i in 0..2 {
+            pipeline.submit(mk_seal(13, 0, TfIndex::M1, first_bucket + i, 100.0), now);
+        }
+        drain_once_reading(pipeline, writer, 16, now, &mut Vec::new(), || reading)
+    }
+
+    /// 09:30 IST on a trading day, as the IST seconds a bucket carries.
+    fn in_session_bucket() -> u32 {
+        chrono::Utc
+            .with_ymd_and_hms(2026, 9, 24, 9, 30, 0)
+            .single()
+            .and_then(|t| u32::try_from(t.timestamp()).ok())
+            .expect("fits u32")
+    }
+
+    /// Regression, 2026-12-24: a lagging table, or one failed health check,
+    /// sent every candle to the disk only. Every cycle must reach QuestDB, and
+    /// keep its copy on disk. Bite: return before the flush while suspect.
+    #[test]
+    fn test_regression_a_suspect_table_never_stops_the_candles_reaching_questdb() {
+        let now = jan1_noon_utc();
+        for (lag_only, label) in [(true, "suspect-lag"), (false, "suspect-blind")] {
+            let questdb = crate::faulty_questdb::FaultyQuestDb::healthy();
+            let mut writer = ShadowCandleWriter::new(&questdb.config())
+                .expect("writer")
+                .with_keyed_for_test(&CANDLES_KEYED);
+            let (spill, dlq) = temp_pair(label);
+            let mut pipeline = SealAbsorptionPipeline::with_capacity_and_dirs_for_test(
+                8,
+                spill.clone(),
+                dlq.clone(),
+            );
+            pipeline.set_free_probe_for_test(|_| Some(64 * 1024 * 1024 * 1024));
+            let reading = CandleSinkReading {
+                suspect: true,
+                lag_only,
+                episodes: 1,
+                clean_probes: 5,
+            };
+            for cycle in 0..3u32 {
+                let first = in_session_bucket() + cycle * 10;
+                let out = drain_under(&mut pipeline, &mut writer, first, reading, now);
+                assert!(!out.flushed_ok, "an answer under suspicion is not proof");
+                assert_eq!((out.rescued_to_spill, out.rescued_dropped), (2, 0));
+                assert_eq!(questdb.acked().len(), cycle as usize + 1, "{label}");
+            }
+            // The disk has no room: late, not lost, while it is only lag.
+            pipeline = SealAbsorptionPipeline::with_capacity_and_dirs_for_test(
+                8,
+                spill.clone(),
+                dlq.clone(),
+            );
+            pipeline.set_free_probe_for_test(|_| Some(0));
+            let first = in_session_bucket() + 100;
+            let out = drain_under(&mut pipeline, &mut writer, first, reading, now);
+            assert_eq!(questdb.acked().len(), 4);
+            assert_eq!(out.rescued_dropped, if lag_only { 0 } else { 2 });
+            cleanup(&spill, &dlq);
+        }
+    }
+
+    /// Regression, 2026-12-25: a bar spilled while its table lagged was then
+    /// amended with the disk below the floor. The fuller copy reached QuestDB
+    /// and nothing else, so the replay after the lag put the older one back.
+    /// Bite: drop `note_live_commits` from the no-room branch.
+    #[test]
+    fn test_regression_an_amended_bar_below_the_floor_still_follows_its_spilled_copy() {
+        let now = jan1_noon_utc();
+        let questdb = crate::faulty_questdb::FaultyQuestDb::healthy();
+        let mut writer = ShadowCandleWriter::new(&questdb.config())
+            .expect("writer")
+            .with_keyed_for_test(&CANDLES_KEYED);
+        let (spill, dlq) = temp_pair("suspect-lag-amended");
+        let mut pipeline =
+            SealAbsorptionPipeline::with_capacity_and_dirs_for_test(8, spill.clone(), dlq.clone());
+        let lagging = CandleSinkReading {
+            suspect: true,
+            lag_only: true,
+            episodes: 1,
+            clean_probes: 5,
+        };
+        let mut drain = |pipeline: &mut SealAbsorptionPipeline, bucket: u32, ticks: u32, at| {
+            let mut seal = mk_seal(13, 0, TfIndex::M1, bucket, 100.0);
+            seal.state.tick_count = ticks;
+            pipeline.submit(seal, at);
+            drain_once_reading(pipeline, &mut writer, 16, at, &mut Vec::new(), || lagging)
+        };
+
+        let bar = in_session_bucket();
+        pipeline.set_free_probe_for_test(|_| Some(64 * 1024 * 1024 * 1024));
+        assert_eq!(drain(&mut pipeline, bar, 5, now).rescued_to_spill, 1);
+        // The disk fills in the same episode; a minute is past the probe cache.
+        pipeline.set_free_probe_for_test(|_| Some(0));
+        for (bucket, ticks) in [(bar, 6), (bar + 60, 5)] {
+            let out = drain(&mut pipeline, bucket, ticks, now + 60);
+            assert_eq!((out.rescued_to_spill, out.rescued_dropped), (0, 0));
+        }
+        assert_eq!(questdb.acked().len(), 3);
+
+        let on_disk: Vec<(u32, u32)> =
+            crate::seal_spill::SealSpillWriter::with_spill_dir_for_test(spill.clone())
+                .read_all(now)
+                .expect("read the spill")
+                .iter()
+                .map(|s| (s.bucket_start_ist_secs, s.tick_count))
+                .collect();
+        // Only the amended bar is added; a bar with no older copy is not.
+        assert_eq!(on_disk, vec![(bar, 5), (bar, 6)]);
+        cleanup(&spill, &dlq);
+    }
+
+    /// A database that fails its writes costs one failed send per five minutes
+    /// of a suspicion episode, not one per cycle, and the next episode tries
+    /// again at once. Without the retry a table suspended all day plus one
+    /// failed send would keep every candle on the disk again.
+    #[test]
+    fn test_a_failed_send_under_suspicion_waits_before_the_next_try() {
+        let questdb =
+            crate::faulty_questdb::FaultyQuestDb::start(crate::faulty_questdb::Fault::Refuse);
+        let mut writer = ShadowCandleWriter::new(&questdb.config())
+            .expect("writer")
+            .with_keyed_for_test(&CANDLES_KEYED);
+        let (spill, dlq) = temp_pair("suspect-failed-send");
+        let mut pipeline =
+            SealAbsorptionPipeline::with_capacity_and_dirs_for_test(8, spill.clone(), dlq.clone());
+        pipeline.set_free_probe_for_test(|_| Some(64 * 1024 * 1024 * 1024));
+        let mut first = in_session_bucket();
+        for (episodes, after_secs, want_sends) in [
+            (1, 0, 1),
+            (1, 1, 1),
+            (1, 299, 1),
+            (1, 300, 2),
+            (1, 301, 2),
+            (2, 302, 3),
+            (2, 303, 3),
+        ] {
+            let reading = CandleSinkReading {
+                suspect: true,
+                lag_only: false,
+                episodes,
+                clean_probes: 0,
+            };
+            let now = jan1_noon_utc() + after_secs;
+            let out = drain_under(&mut pipeline, &mut writer, first, reading, now);
+            assert_eq!(out.rescued_to_spill, 2);
+            assert_eq!(questdb.faults_met(), want_sends);
+            first += 10;
+        }
+        cleanup(&spill, &dlq);
+    }
+
+    /// Regression, 2026-12-24: every suspicion episode sent the replay back to
+    /// the first record, so a file that takes longer to read than the gap
+    /// between two episodes never finished. Here the file needs 240 s of
+    /// reading and one check in five is bad (180 s of reading per gap).
+    /// Bite: rewind to 0 in `observe_probe`.
+    #[test]
+    fn test_regression_a_database_that_hiccups_every_five_minutes_still_drains_the_file() {
+        let (spill, dlq) = temp_pair("replay-confirmed-offset");
+        let writer = crate::seal_spill::SealSpillWriter::with_spill_dir_for_test(spill.clone());
+        let t0 = jan1_noon_utc();
+        let total = u32::try_from(SEAL_REPLAY_SEALS_PER_CYCLE * 40).expect("fits");
+        spill_n(&writer, total, t0);
+        let mut replay = MidSessionReplay::default();
+        let mut sink = ReplaySink::default();
+        let mut probe = ReplayProbe {
+            expected: true,
+            ..ReplayProbe::default()
+        };
+        let mut archived_at = None;
+        // One step every six seconds, for two hours.
+        for tick in 0..1_200i64 {
+            let secs = tick * 6;
+            if secs % 60 == 0 {
+                probe.suspect = (secs / 60) % 5 == 4;
+                if probe.suspect {
+                    probe.suspect_episodes += 1;
+                } else {
+                    probe.clean_probes += 1;
+                }
+            }
+            replay.observe_probe(probe, t0 + secs);
+            let mono = 1_000 + u64::try_from(secs).expect("positive");
+            let out = replay.step_at_mono(&mut sink, &writer, &spill, true, t0 + secs, mono);
+            if out.files_archived > 0 {
+                archived_at = Some(secs);
+                break;
+            }
+        }
+        assert!(archived_at.is_some(), "the file never finished");
+        assert!(replay.finished.is_empty() && replay.awaiting_archive.is_empty());
+        let landed: std::collections::BTreeSet<u32> = sink.committed.iter().copied().collect();
+        assert_eq!(landed.len(), total as usize, "no record was skipped");
+        cleanup(&spill, &dlq);
+    }
+
+    /// What is confirmed stays confirmed; what is not is read again. A parked
+    /// file breaks the order, so then every file is read again whole.
+    #[test]
+    fn test_observe_probe_rewinds_to_the_confirmed_offset_only_while_in_order() {
+        let clean = |clean_probes| ReplayProbe {
+            clean_probes,
+            ..ReplayProbe::default()
+        };
+        for (out_of_order, want) in [(false, 1_280), (true, 0)] {
+            let mut cursor = ReplayCursor::new(PathBuf::from("a.bin"));
+            cursor.offset = 1_280;
+            cursor.mark_written(clean(3), 100);
+            cursor.offset = 2_560;
+            cursor.mark_written(clean(3), 105); // too soon for another mark
+            cursor.mark_written(clean(4), 120);
+            cursor.confirm_marks(clean(4), 1_000);
+            assert_eq!(cursor.confirmed_offset, 0, "one clean probe is not two");
+            cursor.confirm_marks(clean(5), 159);
+            assert_eq!(cursor.confirmed_offset, 0, "inside the durability lag");
+            cursor.confirm_marks(clean(5), 1_000);
+            assert_eq!(cursor.confirmed_offset, 1_280);
+            cursor.confirm_marks(
+                ReplayProbe {
+                    suspect_episodes: 1,
+                    ..clean(9)
+                },
+                1_000,
+            );
+            assert_eq!(cursor.confirmed_offset, 1_280, "an episode voids a mark");
+
+            let mut replay = MidSessionReplay::default();
+            replay.out_of_order = out_of_order;
+            replay.cursor = Some(cursor);
+            let suspect = ReplayProbe {
+                suspect: true,
+                ..clean(5)
+            };
+            assert_eq!(replay.observe_probe(suspect, 10), 1);
+            assert_eq!(replay.cursor.as_ref().map(|c| c.offset), Some(want));
+        }
     }
 }

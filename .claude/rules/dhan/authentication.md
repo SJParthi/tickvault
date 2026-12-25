@@ -6,7 +6,7 @@ paths:
   - "crates/core/src/network/ip_verifier.rs"
   - "crates/core/src/websocket/connection.rs"
   - "crates/trading/src/oms/api_client.rs"
-  - "scripts/setup-secrets.sh"
+  - "crates/app/src/bin/tv_secrets.rs"
 ---
 
 # Dhan Authentication Enforcement
@@ -107,5 +107,5 @@ This rule activates when editing files matching:
 - `crates/core/src/network/ip_verifier.rs`
 - `crates/core/src/websocket/connection.rs` (token usage in WS auth)
 - `crates/trading/src/oms/api_client.rs` (token usage in REST)
-- `scripts/setup-secrets.sh`
+- `crates/app/src/bin/tv_secrets.rs`
 - Any file containing `access_token`, `RenewToken`, `generateAccessToken`, `UserProfileResponse`, `GenerateTokenResponse`, `totp`, `dataPlan`, `tokenValidity`, `token_manager`, `token_cache`, `secret_manager`, `ip_setIP`, `ip_modifyIP`

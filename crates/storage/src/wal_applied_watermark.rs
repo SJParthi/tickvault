@@ -1297,6 +1297,8 @@ pub struct AppliedWatermark {
     /// none. So while suspect, acks do NOT move the watermark (they park in
     /// `suspect_max_*`), and on recovery the parked range is marked unapplied.
     sink_suspect: AtomicBool,
+    /// The same verdict for the candle tables alone (2026-12-24).
+    candle_sink: crate::candle_sink_view::CandleSinkView,
     /// Serialises the suspect-flag check with the watermark or parked-ack
     /// update in [`Self::note_ticks_acked`] / [`Self::note_depth_acked`],
     /// and the flag flip with the watermark and parked-ack reads at both
@@ -1696,6 +1698,7 @@ impl AppliedWatermark {
             ack_gate: Mutex::new(()),
             dir_tag: AtomicU64::new(0),
             sink_suspect: AtomicBool::new(false),
+            candle_sink: crate::candle_sink_view::CandleSinkView::new(),
             persist_failing: AtomicBool::new(false),
             healthy_ticks: AtomicU64::new(0),
             healthy_depth: AtomicU64::new(0),
@@ -1752,6 +1755,7 @@ impl AppliedWatermark {
             ack_gate: Mutex::new(()),
             dir_tag: AtomicU64::new(0),
             sink_suspect: AtomicBool::new(false),
+            candle_sink: crate::candle_sink_view::CandleSinkView::new(),
             persist_failing: AtomicBool::new(false),
             healthy_ticks: AtomicU64::new(0),
             healthy_depth: AtomicU64::new(0),
@@ -2060,6 +2064,7 @@ impl AppliedWatermark {
     /// episode range when the next probe failed.
     pub fn note_questdb_probe_with_basis(&self, clean: bool, basis: (u64, u64)) {
         self.note_questdb_probe_full(ProbeVerdict::from_clean(clean), Some(basis), mono_nanos());
+        self.candle_sink.note(ProbeVerdict::from_clean(clean));
     }
 
     /// [`Self::note_questdb_probe_with_basis`] with the probe's full
@@ -2070,12 +2075,31 @@ impl AppliedWatermark {
     /// [`Self::note_questdb_probe`]`(false)`, which is
     /// [`ProbeVerdict::Unsafe`].
     pub fn note_questdb_probe_verdict(&self, verdict: ProbeVerdict, basis: (u64, u64)) {
+        self.note_questdb_probe_verdicts(verdict, verdict, basis);
+    }
+
+    /// [`Self::note_questdb_probe_verdict`] with the candle tables judged on
+    /// their own (`candles`), so a backlog in an unrelated table does not hold
+    /// the candles back.
+    pub(crate) fn note_questdb_probe_verdicts(
+        &self,
+        verdict: ProbeVerdict,
+        candles: ProbeVerdict,
+        basis: (u64, u64),
+    ) {
         self.note_questdb_probe_full(verdict, Some(basis), mono_nanos());
+        self.candle_sink.note(candles);
+    }
+
+    /// The watcher's latest verdict on the candle tables. O(1), no lock.
+    pub(crate) fn candle_sink(&self) -> crate::candle_sink_view::CandleSinkReading {
+        self.candle_sink.read()
     }
 
     /// [`Self::note_questdb_probe`] at monotonic instant `now`.
     fn note_questdb_probe_at(&self, clean: bool, now: u64) {
         self.note_questdb_probe_full(ProbeVerdict::from_clean(clean), None, now);
+        self.candle_sink.note(ProbeVerdict::from_clean(clean));
     }
 
     /// The probe report: `basis` = the marks when the query was sent, or
@@ -3272,14 +3296,34 @@ impl AppliedWatermark {
         mono_now: u64,
         state: &RangesState,
     ) -> AppliedSnapshot {
+        self.durable_view_with(lag, mono_now, state, || {})
+    }
+
+    /// [`Self::durable_view`] with `between` run after the floors are read and
+    /// before the marks are, so a test can fail a rescue in that gap.
+    fn durable_view_with(
+        &self,
+        lag: &mut DurabilityLag,
+        mono_now: u64,
+        state: &RangesState,
+        between: impl FnOnce(),
+    ) -> AppliedSnapshot {
         // The watermarks are read BEFORE the floors. A floor is pushed before
         // its batch is handed off, and every ack that can lift the watermark
         // past that batch happens after; so a watermark value read here that
         // has passed the batch guarantees the floor is visible to the loads
         // below (Acquire on the watermark, Release on the floor store).
-        let mut snap = self.snapshot_with(state);
+        let hwm_ticks = self.hwm_ticks.load(Ordering::Acquire);
+        let hwm_depth = self.hwm_depth.load(Ordering::Acquire);
         let floor_ticks = self.rescue_floor_min(AppliedSink::Ticks);
         let floor_depth = self.rescue_floor_min(AppliedSink::Depth);
+        between();
+        // The unapplied marks are read AFTER the floors (2026-12-24). A failed
+        // rescue marks its range, then releases its floor; read the other way
+        // round, a persist could see neither and save a value past the batch.
+        let mut snap = self.snapshot_with(state);
+        snap.hwm_ticks = snap.hwm_ticks.min(hwm_ticks);
+        snap.hwm_depth = snap.hwm_depth.min(hwm_depth);
         lag.record(mono_now, snap.hwm_ticks, snap.hwm_depth);
         let (durable_ticks, durable_depth) =
             lag.durable_at(mono_now, WATERMARK_DURABILITY_LAG_NANOS);
@@ -5611,6 +5655,37 @@ mod tests {
                 (seq(80), seq(80)),
                 "{sink:?}"
             );
+        }
+    }
+
+    /// A rescue that fails while a persist is being taken: the persisted view
+    /// holds its floor or its unapplied mark, never neither.
+    #[test]
+    fn test_regression_a_rescue_failing_mid_persist_is_never_read_as_applied() {
+        for sink in [AppliedSink::Ticks, AppliedSink::Depth] {
+            let wm = AppliedWatermark::new_for_tests();
+            let floor = wm.hold_rescue_floor(sink, seq(50), seq(60)).expect("slot");
+            wm.note_ticks_acked(seq(80));
+            wm.note_depth_acked(seq(80));
+            let _ = wm.durable_view_at(0);
+            let mut lag = wm.lock_lag();
+            let state = *wm.lock_ranges();
+            // The order the rescue threads use: mark, then release.
+            let during = wm.durable_view_with(&mut lag, LAG, &state, || {
+                wm.note_unapplied_range(seq(50), seq(60));
+                wm.release_rescue_floor(floor);
+            });
+            let after = wm.durable_view(&mut lag, LAG + SEC, &state);
+            for view in [&during, &after] {
+                assert!(
+                    !view.range_is_applied(sink, seq(50), seq(60)),
+                    "{sink:?}: the failed batch reads as applied"
+                );
+            }
+            // The floor was already gone when `after` was taken: its mark
+            // alone holds the batch.
+            assert_eq!(after.hwm_ticks, seq(80), "{sink:?}");
+            assert!(after.range_has_unapplied(seq(50), seq(60)), "{sink:?}");
         }
     }
 

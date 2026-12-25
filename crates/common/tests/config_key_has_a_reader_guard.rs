@@ -53,33 +53,11 @@ fn repo_root() -> PathBuf {
 /// This list may SHRINK freely — wiring a key up or deleting it is progress.
 /// Growing it means a new dead switch was written, and that needs saying out
 /// loud in the same change.
-const KNOWN_INERT: &[(&str, &str)] = &[
-    (
-        "morning_run_ist",
-        "base.toml [cross_verify], schedule for a comparator that no longer runs.",
-    ),
-    (
-        "intraday_run_ist",
-        "base.toml [cross_verify], same comparator.",
-    ),
-    (
-        "timeframes_intraday",
-        "base.toml [cross_verify], same comparator.",
-    ),
-    (
-        "tolerance_price",
-        "base.toml [cross_verify], same comparator.",
-    ),
-    (
-        "tolerance_volume",
-        "base.toml [cross_verify], same comparator.",
-    ),
-    (
-        "block_trading_on_mismatch",
-        "base.toml [cross_verify]. Reads as a trading kill-switch driven by \
-         comparator disagreement. Nothing reads it.",
-    ),
-];
+///
+/// Empty since 2026-12-24: the last six were the `[cross_verify]` section of
+/// base.toml, which no struct ever read. The app also reports such a key itself
+/// at start, in any config file (`config_unknown_keys.rs`).
+const KNOWN_INERT: &[(&str, &str)] = &[];
 
 /// Keys that DO match a struct field, which nothing outside `config.rs` reads.
 ///
@@ -142,15 +120,6 @@ const UNREAD_FIELDS: &[&str] = &[
     "market_open_time",
     "order_cutoff_time",
     "timezone",
-    // [websocket]: Settings of the deleted connection pool; the live feed uses constants.
-    "connection_stagger_ms",
-    "max_consecutive_pong_failures",
-    "ping_interval_secs",
-    "pong_timeout_secs",
-    "reconnect_initial_delay_ms",
-    "reconnect_max_attempts",
-    "reconnect_max_delay_ms",
-    "subscription_batch_size",
 ];
 
 /// Keys read through a method of their config struct: `(key, method)`.
@@ -409,4 +378,19 @@ fn guard_self_test() {
         "matcher treats `questdb` as read because `questdb_host` exists — it \
          would mark almost every key as having a reader"
     );
+}
+
+/// The `[websocket]` section looked like the socket controls (ping, reconnect
+/// delays, batch size) and was read by nothing; it was deleted on 2026-12-24.
+/// The live values are constants beside the code that uses them
+/// (`reconnect_ladder.rs`, `subscription_builder.rs`).
+#[test]
+fn the_websocket_section_nothing_read_stays_deleted() {
+    for rel in CONFIG_FILES {
+        let body = std::fs::read_to_string(repo_root().join(rel)).expect("config file");
+        assert!(
+            !body.lines().any(|l| l.trim() == "[websocket]"),
+            "{rel} has a [websocket] section again; no code reads one"
+        );
+    }
 }

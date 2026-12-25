@@ -185,9 +185,24 @@ fn tick(security_id: u64, price: f32, exchange_ts: u32) -> ParsedTick {
 /// makes each measurement see only its own allocations.
 static DHAT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Takes [`DHAT_LOCK`], with the recorder production uses installed first.
+///
+/// With no recorder every metric handle is a no-op, so until 2026-12-24 these
+/// gates could not see what the recorder itself allocates (a histogram sample
+/// takes a new 64-slot block about every 64 samples; an uncached handle can
+/// build its label list on the heap).
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static RECORDER: std::sync::Once = std::sync::Once::new();
+    RECORDER.call_once(|| {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        metrics::set_global_recorder(recorder).expect("no recorder installed yet"); // APPROVED: test
+    });
+    DHAT_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[test]
 fn ingest_tick_seam_does_not_allocate_per_tick() {
-    let _serial = DHAT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let mut ingest = LiveIngest::new(TickWriter::for_test(Feed::Dhan), 8);
     // The four instruments are STOCK-OPTION contracts to the ranking layer, so
     // the per-tick `observe` (the 2026-09-06 volume board) runs INSIDE the
@@ -270,7 +285,7 @@ fn gate_is_not_vacuous() {
     // ingest built and dropped here moves process-wide state the wrong-day
     // gate reads (the aux repeat gap epoch), and its allocations would land in
     // another test's profiling window.
-    let _serial = DHAT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     // The budget above is an UPPER bound, which a loop that never ran would
     // satisfy trivially. This proves the seam does real work.
     //
@@ -322,7 +337,7 @@ fn gate_is_not_vacuous() {
 /// production takes before 09:00.
 #[test]
 fn out_of_window_refusal_does_not_allocate_per_tick() {
-    let _serial = DHAT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     use tickvault_app::dhan_feed_stack::{counters, drain_main_feed_frame};
     use tickvault_core::websocket::pool_budget::DhanEndpointType;
     use tickvault_core::websocket::pool_supervisor::CapturedFrame;
@@ -453,7 +468,7 @@ fn out_of_window_refusal_does_not_allocate_per_tick() {
 /// same 256-block ceiling applies and means the same thing.
 #[test]
 fn frame_drain_seam_does_not_allocate_per_tick() {
-    let _serial = DHAT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     use tickvault_app::dhan_feed_stack::{counters, drain_main_feed_frame};
     use tickvault_core::websocket::pool_budget::DhanEndpointType;
     use tickvault_core::websocket::pool_supervisor::CapturedFrame;
@@ -620,7 +635,7 @@ fn frame_drain_gate_is_not_vacuous() {
     use tickvault_core::websocket::pool_budget::DhanEndpointType;
     use tickvault_core::websocket::pool_supervisor::CapturedFrame;
     // Serialised with the profiled gates, for the reason in `gate_is_not_vacuous`.
-    let _serial = DHAT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
 
     let mut buf = vec![0u8; 50];
     buf[0] = 4;
@@ -691,7 +706,7 @@ fn frame_drain_gate_is_not_vacuous() {
 /// comment here should be read as saying so.
 #[test]
 fn full_mode_frame_with_inline_depth_does_not_allocate_per_tick() {
-    let _serial = DHAT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     use tickvault_app::dhan_feed_stack::DepthIngest;
     use tickvault_app::dhan_feed_stack::{counters, drain_main_feed_frame};
     use tickvault_core::websocket::pool_budget::DhanEndpointType;
@@ -843,7 +858,7 @@ fn full_mode_frame_with_inline_depth_does_not_allocate_per_tick() {
 /// `dhat_depth_drain.rs::depth20_book_drain_does_not_allocate_per_packet`.
 #[test]
 fn full_mode_frame_with_inline_depth_book_rows_does_not_allocate_per_tick() {
-    let _serial = DHAT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     use tickvault_app::dhan_feed_stack::DepthIngest;
     use tickvault_app::dhan_feed_stack::{counters, drain_main_feed_frame};
     use tickvault_core::websocket::pool_budget::DhanEndpointType;
@@ -967,7 +982,7 @@ fn full_mode_frame_with_inline_depth_book_rows_does_not_allocate_per_tick() {
 /// predicts (a filter that never skips, or always skips, fails here).
 #[test]
 fn wrong_day_repeats_do_not_allocate_per_tick() {
-    let _serial = DHAT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     use std::collections::HashMap;
     use tickvault_app::dhan_feed_stack::IngestOutcome;
 
@@ -1057,7 +1072,7 @@ fn wrong_day_repeats_do_not_allocate_per_tick() {
 /// is not empty. MEASURED 2026-11-21 (x86 dev container): 0 blocks, 0 bytes.
 #[test]
 fn post_cutover_frame_drain_with_reversion_guard_does_not_allocate() {
-    let _serial = DHAT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     use tickvault_app::dhan_feed_stack::{counters, drain_main_feed_frame};
     use tickvault_common::config::LttUtcAutocorrect;
     use tickvault_core::websocket::pool_budget::DhanEndpointType;
@@ -1192,7 +1207,7 @@ fn test_dhat_cas_frame_ingest_stock_and_index_zero_alloc() {
     use tickvault_core::websocket::pool_budget::DhanEndpointType;
     use tickvault_core::websocket::pool_supervisor::CapturedFrame;
 
-    let _serial = DHAT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     tickvault_core::parser::prewarm_dispatcher_counters();
     tickvault_storage::cas_persistence::prewarm_cas_counters();
 

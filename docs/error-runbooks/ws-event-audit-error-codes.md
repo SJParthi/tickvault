@@ -56,14 +56,25 @@ reconnect).
 1. `mcp__tickvault-logs__tail_errors` — look for `AUDIT-WS-01`; the payload carries `ws_type`,
    `connection_index`, `event_kind`.
 2. `tv_ws_event_audit_write_errors_total` rate non-zero → QuestDB ILP degraded; run `make doctor`
+   (since 2026-12-25 a failed flush whose rows were saved on disk counts on the local
+   `tv_ws_event_audit_flush_kept_total` / `tv_feed_gap_audit_flush_kept_total` instead and pages
+   nothing by itself: noise lock §2.26 row 4)
    (cross-check BOOT-01/BOOT-02 if it coincides with boot).
 3. The WS events themselves are still in CloudWatch logs (#1111) + Telegram, so no operator-visible
    event is lost — only the queryable forensic row for that one event is missing until QuestDB
    recovers. The next event re-appends normally.
 
-**Honest envelope:** the audit is best-effort. A sustained ILP outage loses forensic rows for the
-outage window (the live logs/Telegram still fired); it never affects tick capture, order placement,
-or reconnect behaviour.
+**Honest envelope:** the audit is best-effort. None of it affects tick capture, order placement or
+reconnect behaviour (the live logs/Telegram still fire).
+
+**2026-12-24:** the rows have a disk copy. `ws_event_audit` and `feed_gap_audit` rows a flush could not send, or the 1,024-row channel had no room for, are written to
+`data/spill/audit/<table>/` and replayed once QuestDB answers, by this process or the next. Rows are
+lost only when the disk keeps refusing them until the app stops or the buffer is full
+(`tv_audit_spill_refused_rows_total{table}` counts each refusal), when the process is killed with rows
+still in the channel, or when a
+socket's own 1,024-event queue in front of the audit task is full. The downtime rows written at boot
+are retried but have no disk copy: they can be written twice with different ends, and an older copy
+replayed later would undo the newer one.
 
 **Source:**
 - `crates/common/src/error_code.rs::ErrorCode::AuditWs01EventWriteFailed`
@@ -171,7 +182,12 @@ windows were closed, plus one missing lifecycle row:
    `WsEventKind::Connected` (source `n/a`, reason "order-update initial
    connect / clean-close reconnect") on every successful connect that is NOT a
    failure-recovery (those keep emitting `Reconnected`). Edge semantics hold:
-   exactly one row per connect episode, never per loop turn.
+   exactly one row per connect episode, never per loop turn. Since
+   2026-12-24 the `connected` / `reconnected` row is written only once the
+   login is proven (the first order message, or 60 s up) and is dated at the
+   dial, so logins Dhan keeps refusing are one `disconnected` row and then
+   `outage_continued`, with no come-back row between them. On a quiet morning
+   the row, and the order line on `/health`, appear about 60 s after the dial.
 4. **Metric semantics note:** `tv_ws_event_audit_rows_total{ws_type,event_kind}`
    counts CLIENT-SIDE successful append+flush sends in the consumer — with the
    HTTP ACK it now implies the server accepted the flush, but it remains a
@@ -212,6 +228,25 @@ windows were closed, plus one missing lifecycle row:
    connection events must leave both kinds out. A list the hand-off channel
    refused is counted on `tv_ws_held_set_audit_dropped_total` (local
    `/metrics` only) and is recorded again at that socket's next change.
+7. **Which message could not be read (2026-12-24).** One `feed_unreadable_frames`
+   row for each live main-feed message that was not read to its end: an unknown
+   code ended it (`unreadable`), it stopped inside a packet (`cut_short`), or an
+   unknown packet was stepped over (`skipped`). `connection_index` joins to
+   `feed_gap_audit`; `capture_seq` is the number the write-ahead log stored the
+   message under, so its bytes can be found there or in `raw-frames/`
+   (`in_log = false`: the log refused it, no copy exists):
+
+   ```sql
+   SELECT ts, connection_index, capture_seq, unreadable, cut_short, skipped, bytes_lost
+   FROM feed_unreadable_frames WHERE ts IN today();
+   ```
+
+   At most 5,000 rows a day (a restart starts the count again);
+   `tick_conservation_audit.decode_*` still counts every message. A failed
+   write is AUDIT-WS-01 with `source = "feed_unreadable_frames"`; the rows are
+   kept and sent again.
+   Fate of the rows: `tv_feed_unreadable_rows_total{outcome}` (local `/metrics`
+   only).
 
 ---
 

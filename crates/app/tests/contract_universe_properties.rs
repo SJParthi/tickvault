@@ -25,7 +25,7 @@ use proptest::prelude::*;
 use std::collections::{BTreeSet, HashMap};
 
 use tickvault_app::dhan_contract_universe::{
-    FULL_CHAIN_INDEX_UNDERLYINGS, select_contract_universe,
+    FULL_CHAIN_INDEX_UNDERLYINGS, contract_verdict_reasons, select_contract_universe,
 };
 use tickvault_common::constants::STOCK_OPTION_ATM_STRIKES_EACH_SIDE;
 use tickvault_core::instrument::master_csv::{InstrumentClass, MasterRow, OptionLeg};
@@ -410,6 +410,46 @@ proptest! {
         prop_assert_eq!(
             forward.instruments.iter().map(|i| (i.security_id, i.segment as u8)).collect::<BTreeSet<_>>(),
             backward.instruments.iter().map(|i| (i.security_id, i.segment as u8)).collect::<BTreeSet<_>>()
+        );
+    }
+
+    /// A LOST INDEX CHAIN IS ALWAYS NAMED.
+    ///
+    /// Whatever else the file holds, and whatever room there is, a file
+    /// without NIFTY's or BANKNIFTY's options gives the reason and the name,
+    /// and a file with both gives neither.
+    #[test]
+    fn dropping_either_index_chain_always_gives_the_reason(
+        rows in master(),
+        spot in spots(),
+        capacity in 0_usize..3000,
+        which in 0_usize..FULL_CHAIN_INDEX_UNDERLYINGS.len(),
+    ) {
+        let gone = FULL_CHAIN_INDEX_UNDERLYINGS[which];
+        let left: Vec<MasterRow> = rows
+            .iter()
+            .filter(|r| !(r.class == InstrumentClass::IndexOption && r.underlying_symbol == gone))
+            .cloned()
+            .collect();
+        let got = select_contract_universe(&left, &spot, TODAY, capacity);
+        prop_assert!(got.missing_index_chains.contains(&gone));
+        prop_assert!(contract_verdict_reasons(&got).contains(&"missing_index_chain"));
+
+        let as_it_came = select_contract_universe(&rows, &spot, TODAY, capacity);
+        let listed = |index: &str| {
+            rows.iter()
+                .any(|r| r.class == InstrumentClass::IndexOption && r.underlying_symbol == index)
+        };
+        for index in FULL_CHAIN_INDEX_UNDERLYINGS {
+            prop_assert_eq!(
+                as_it_came.missing_index_chains.contains(&index),
+                !listed(index),
+                "{}", index
+            );
+        }
+        prop_assert_eq!(
+            contract_verdict_reasons(&as_it_came).contains(&"missing_index_chain"),
+            FULL_CHAIN_INDEX_UNDERLYINGS.into_iter().any(|index| !listed(index))
         );
     }
 

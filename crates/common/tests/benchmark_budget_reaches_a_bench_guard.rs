@@ -222,6 +222,23 @@ fn feed_drain_benches_take_their_own_budget_key_first() {
     }
 }
 
+/// The real token handle's single-read budget holds a clock read, so it must
+/// not be the batched stand-in's 50 ns, nor the other way round.
+#[test]
+fn token_handle_benches_take_their_own_budget_key() {
+    let (budgets, _) = budget_keys();
+    let ids = normalised_bench_ids();
+    for (bench, key) in [
+        ("token_real_handle_load", "token_real_handle"),
+        ("token_handle_load", "token_handle"),
+        ("token_handle_load_none", "token_handle"),
+        ("token_handle_clone_arc", "token_handle"),
+    ] {
+        assert!(ids.iter().any(|b| b == bench), "no benchmark `{bench}`");
+        assert_eq!(first_budget_key(bench, &budgets), Some(key));
+    }
+}
+
 #[test]
 fn claude_md_states_the_real_budget_key_count() {
     let (budgets, elements) = budget_keys();

@@ -28,6 +28,7 @@ pub mod fno_ban;
 pub mod fno_stocks;
 pub mod health;
 pub mod market_halt;
+mod official_close;
 /// The live option chain, `/chain`.
 pub mod option_chain_page;
 mod overnight_view;

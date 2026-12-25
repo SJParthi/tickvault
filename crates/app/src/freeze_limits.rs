@@ -73,9 +73,12 @@ struct LoadReport {
     used: Vec<String>,
     /// `name: why` for every file not used.
     skipped: Vec<String>,
-    /// The newest limit's date is more than `freeze_max_age_days` back.
+    /// `newest_daily` is missing or more than `freeze_max_age_days` back.
     stale: bool,
     newest: NaiveDate,
+    /// The newest `qtyfreeze` file used. Only it lists every symbol: a dated
+    /// table holds changes, so a fresh row there says nothing about the rest.
+    newest_daily: Option<NaiveDate>,
     changed: Vec<String>,
     conflicts: usize,
     build: BuildReport,
@@ -298,6 +301,9 @@ fn assemble(
                 rows_before = r.len();
                 rows.extend(r);
                 report.used.push(name.to_owned());
+                if day <= today {
+                    report.newest_daily = Some(day);
+                }
             }
             Err(why) => report.skipped.push(format!("{name}: {why}")),
         }
@@ -312,7 +318,14 @@ fn assemble(
     report.newest = table
         .newest_from(today)
         .ok_or("every limit on file starts after today")?;
-    report.stale = (today - report.newest).num_days() > i64::from(max_age_days);
+    report.stale = report
+        .newest_daily
+        .is_none_or(|day| (today - day).num_days() > i64::from(max_age_days));
+    if report.newest_daily.is_none() {
+        report.skipped.push(format!(
+            "no usable {CSV_PREFIX}<date>{CSV_SUFFIX}: the {TABLE_PREFIX} files list only changes"
+        ));
+    }
     report.conflicts = table.conflicts();
     if let Some(earlier) = today.checked_sub_days(chrono::Days::new(CHANGE_LOOKBACK_DAYS)) {
         report.changed = table.changes_between(earlier, today);
@@ -350,6 +363,7 @@ fn log_loaded(day: NaiveDate, r: &LoadReport) {
     info!(
         %day,
         newest_limit = %r.newest,
+        newest_full_file = ?r.newest_daily,
         files = ?r.used,
         contracts = r.build.contracts,
         with_limit = r.build.covered,
@@ -367,6 +381,7 @@ fn log_loaded(day: NaiveDate, r: &LoadReport) {
             source = "freeze_limits_incomplete",
             %day,
             newest_limit = %r.newest,
+            newest_full_file = ?r.newest_daily,
             stale = r.stale,
             files_skipped = ?r.skipped,
             conflicting_dates = r.conflicts,
@@ -382,8 +397,10 @@ fn log_loaded(day: NaiveDate, r: &LoadReport) {
 /// What the day's freeze files hold, for the morning check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FreezeMorning {
+    /// The date of the newest file that lists every symbol; without one, of
+    /// the newest limit.
     pub newest_limit: NaiveDate,
-    /// The newest limit is more than `freeze_max_age_days` back.
+    /// That file is missing or more than `freeze_max_age_days` back.
     pub stale: bool,
     pub contracts: usize,
     pub with_limit: usize,
@@ -419,7 +436,7 @@ fn morning_of(r: LoadReport) -> FreezeMorning {
             .map(|name| format!("{name}: one lot is above the limit")),
     );
     FreezeMorning {
-        newest_limit: r.newest,
+        newest_limit: r.newest_daily.unwrap_or(r.newest),
         stale: r.stale,
         contracts: r.build.contracts,
         with_limit: r.build.covered,

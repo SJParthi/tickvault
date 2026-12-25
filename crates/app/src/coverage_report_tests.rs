@@ -147,6 +147,40 @@ fn test_build_coverage_reads_clean_only_when_all_of_it_was_recorded() {
     assert!(report.without_options.is_empty() && report.fno_without_spot.is_empty());
 }
 
+/// Regression, 2026-12-24: strikes cut for lack of room were in no record, so
+/// a day that left them out read CLEAN.
+#[test]
+fn test_regression_strikes_cut_for_room_are_never_clean() {
+    let mut d = Day::clean();
+    d.record.room = Some(RoomUse {
+        strikes_each_side: Some(25),
+        dropped: 0,
+    });
+    let whole = d.report();
+    assert_eq!(whole.verdict, CoverageVerdict::Clean);
+    assert!(!render_page(&whole, None).contains("lack of room"));
+    for (kept, dropped, said) in [
+        (Some(22), 0, "strikes cut to 22 each side for lack of room"),
+        (None, 40, "contracts left out for lack of room"),
+    ] {
+        d.record.room = Some(RoomUse {
+            strikes_each_side: kept,
+            dropped,
+        });
+        let report = d.report();
+        assert_eq!(report.verdict, CoverageVerdict::Short, "{said}");
+        let page = render_page(&report, None);
+        assert!(page.contains(said), "{page}");
+        let rows = table_rows(&report, None, 1);
+        let total = |kind: &str| {
+            rows.iter()
+                .find(|r| r.scope == "total" && r.kind == kind)
+                .map(|r| r.detail.contains(said))
+        };
+        assert_eq!((total("option"), total("spot")), (Some(true), Some(false)));
+    }
+}
+
 #[test]
 fn test_build_coverage_names_each_kind_of_miss() {
     let mut d = Day::clean();
@@ -370,6 +404,37 @@ fn test_regression_a_late_instrument_is_never_a_clean_day() {
     assert_eq!(d.report().verdict, CoverageVerdict::Short);
 }
 
+/// A stock whose feed died right after the 08:35 subscribe leaves one packet
+/// with yesterday's trade and no candle. The day read CLEAN with it silent.
+#[test]
+fn test_regression_a_stock_with_a_packet_and_no_candle_is_never_clean() {
+    let mut d = Day::clean();
+    d.candles.remove(&eq(2));
+    d.packets.insert(eq(2));
+    let report = d.report();
+    assert_eq!(report.verdict, CoverageVerdict::Short);
+    let named: Vec<(&str, &str)> = report
+        .spot_names
+        .iter()
+        .map(|n| (n.name.as_str(), n.state.as_str()))
+        .collect();
+    assert_eq!(named, vec![("INFY", "no_candle")]);
+    assert_eq!((report.spots.missed(), report.spots.no_trade), (1, 0));
+    assert!(render_page(&report, None).contains("INFY (no_candle"));
+    // The same silence of a strike stays normal.
+    assert_eq!((report.options.no_trade, report.options.missed()), (1, 0));
+
+    // Packets that could not be read do not hide it either.
+    let mut inputs = d.inputs();
+    inputs.packets = None;
+    assert_eq!(build_coverage(&inputs).verdict, CoverageVerdict::Short);
+    // Candles that could not be read leave it open.
+    let mut inputs = d.inputs();
+    inputs.candles = None;
+    let report = build_coverage(&inputs);
+    assert_eq!((report.spots.missed(), report.spots.unknown), (0, 2));
+}
+
 /// Stocks come from the Nifty Total Market list. When it never arrived a
 /// smaller wanted list was all recorded and the day read CLEAN; a cut sector
 /// list, or a cut list that was filled again, leaves no stock out.
@@ -560,6 +625,7 @@ fn test_as_str_is_named_and_missed_agree() {
         CoverageState::Unanswered,
         CoverageState::DroppedMidDay,
         CoverageState::NothingReceived,
+        CoverageState::NoCandle,
         CoverageState::Late,
         CoverageState::NoTrade,
         CoverageState::Ok,

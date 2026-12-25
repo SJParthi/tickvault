@@ -30,7 +30,7 @@ fn workflow() -> String {
 
 fn guard_script(source: &str) -> String {
     let (_, tail) = source
-        .split_once("      - name: Market-hours guard (IST 09:00-15:52 Mon-Fri)")
+        .split_once("      - name: Market-hours guard (IST 08:55-15:52 Mon-Fri)")
         .unwrap();
     let step = tail.split("\n      - name:").next().unwrap();
     assert!(step.contains("ACTION_INPUT: ${{ github.event.inputs.action }}"));
@@ -198,7 +198,8 @@ fn aws_control_capture_guard_covers_all_sensitive_actions_and_inclusive_boundari
     let fixture = Fixture::new(false);
     for action in SENSITIVE {
         for (hour, minute, blocked) in [
-            ("03", "29", false),
+            ("03", "24", false),
+            ("03", "25", true),
             ("03", "30", true),
             ("10", "22", true),
             ("10", "23", false),
@@ -243,6 +244,27 @@ fn aws_control_capture_guard_preserves_all_day_muhurat_and_force_semantics() {
         fixture.expect(action, "no", "23", "59", "7", true);
         fixture.expect(action, "yes", "23", "59", "7", false);
     }
+}
+
+/// "stop-app" disables the service on purpose, so "restart-app" must enable it
+/// again before the restart: a restart alone left the app without its start on
+/// the next morning's boot.
+#[test]
+fn aws_control_restart_app_enables_the_service_before_restarting_it() {
+    let source = workflow();
+    let step = |name: &str| {
+        let (_, tail) = source
+            .split_once(&format!("      - name: {name}\n"))
+            .unwrap();
+        tail.split("\n      - name:").next().unwrap().to_string()
+    };
+    assert!(step("stop-app").contains("systemctl disable $s"));
+    let restart = step("restart-app");
+    let enable_at = restart.find("systemctl enable tickvault;").unwrap();
+    let restart_at = restart
+        .find("systemctl restart tickvault --no-block")
+        .unwrap();
+    assert!(enable_at < restart_at);
 }
 
 #[test]

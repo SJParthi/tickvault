@@ -106,9 +106,23 @@ pub async fn record_order_audit_row(
     questdb: &QuestDbConfig,
     row: OrderAuditRow,
 ) -> Result<(), String> {
+    record_order_audit_rows(questdb, vec![row]).await
+}
+
+/// [`record_order_audit_row`] for several rows: one look at the table and one
+/// flush, so a book of positions waits for a silent database once, not once
+/// a position.
+///
+/// # Errors
+/// A row was refused by the buffer (the others are still written), or neither
+/// the database nor the disk tier took the batch.
+pub async fn record_order_audit_rows(
+    questdb: &QuestDbConfig,
+    rows: Vec<OrderAuditRow>,
+) -> Result<(), String> {
     let keyed = keyed_now(questdb).await;
     let config = questdb.clone();
-    let written = put_row(row, move || writer_for(keyed, &config)).await;
+    let written = put_rows(rows, move || writer_for(keyed, &config)).await;
     spawn_audit_spill_drain_once(AuditSpillTable::OrderAudit, questdb);
     written
 }
@@ -139,15 +153,30 @@ fn writer_for(keyed: bool, questdb: &QuestDbConfig) -> OrderAuditWriter {
     }
 }
 
-/// Appends and flushes one row off the runtime workers.
+/// [`put_rows`] for one row.
 async fn put_row(
     row: OrderAuditRow,
     writer: impl FnOnce() -> OrderAuditWriter + Send + 'static,
 ) -> Result<(), String> {
+    put_rows(vec![row], writer).await
+}
+
+/// Appends and flushes the rows off the runtime workers. A row the buffer
+/// refuses never takes the others with it.
+async fn put_rows(
+    rows: Vec<OrderAuditRow>,
+    writer: impl FnOnce() -> OrderAuditWriter + Send + 'static,
+) -> Result<(), String> {
     let written = tokio::task::spawn_blocking(move || {
         let mut writer = writer();
-        writer.append_order_audit_row(&row)?;
-        writer.flush()
+        let mut refused = None;
+        for row in &rows {
+            if let Err(err) = writer.append_order_audit_row(row) {
+                refused = Some(err);
+            }
+        }
+        writer.flush()?;
+        refused.map_or(Ok(()), Err)
     })
     .await;
     match written {
@@ -304,6 +333,46 @@ mod tests {
         assert_eq!(put_row(row.clone(), writer).await, Ok(()));
         assert!(std::fs::read_dir(&dir).is_ok_and(|d| d.count() > 0));
         assert!(put_row(row, OrderAuditWriter::for_test).await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Several rows wait for the table once and land in one disk file; each
+    /// keeps its own key although all carry the same instant.
+    #[tokio::test]
+    async fn test_record_order_audit_rows_keeps_every_row_and_takes_zero_rows() {
+        let dir = std::env::temp_dir().join(format!("tv-order-rows-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rows: Vec<OrderAuditRow> = (1..=3)
+            .map(|i| {
+                let mut row = owner_action_row(&OwnerActionNote {
+                    at_ist_nanos: 1,
+                    event: OrderAuditEvent::PositionCleared,
+                    request_id: String::new(),
+                    ok: true,
+                    detail: String::new(),
+                });
+                row.order_id = format!("position-{i}-NSE_FNO");
+                row
+            })
+            .collect();
+        let spill = dir.clone();
+        let writer = move || OrderAuditWriter::disk_only().with_spill_dir(spill);
+        assert_eq!(put_rows(rows, writer).await, Ok(()));
+        // Nothing to write asks for nothing, not even a disk tier.
+        let none = put_rows(Vec::new(), OrderAuditWriter::for_test).await;
+        assert_eq!(none, Ok(()));
+        let files: Vec<String> = std::fs::read_dir(&dir)
+            .expect("spill folder")
+            .map(|e| std::fs::read_to_string(e.expect("entry").path()).expect("rows"))
+            .collect();
+        assert_eq!(files.len(), 1);
+        for i in 1..=3 {
+            assert!(
+                files[0].contains(&format!("order_id=position-{i}-NSE_FNO")),
+                "{}",
+                files[0]
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

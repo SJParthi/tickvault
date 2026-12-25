@@ -33,8 +33,8 @@
 rotated, 48h retention swept by a tokio task), and the
 `NotificationService` webhook which relays to Telegram + AWS SNS.
 A background `summary_writer` task reads the JSONL every 60s and
-writes `data/logs/errors.summary.md`. A shell hook
-(`.claude/hooks/error-triage.sh`) OR Claude Code's `/loop`
+writes `data/logs/errors.summary.md`. A command
+(`make triage-dry-run`) OR Claude Code's `/loop`
 runbook reads the summary, applies
 `.claude/triage/error-rules.yaml`, and takes one of four actions:
 silence, auto_restart, auto_fix, escalate. Optional Loki + Alloy
@@ -76,9 +76,8 @@ blocking regression. Validation: `make validate-automation` runs
          ┌──────────────────┼──────────────────┐
          │                                     │
          ▼                                     ▼
-  .claude/hooks/          Claude Code /loop 5m .claude/triage/
-  error-triage.sh         claude-loop-prompt.md
-  (shell, dep-free)
+  make triage-dry-run     Claude Code /loop 5m .claude/triage/
+  (Rust, runs no fix)     claude-loop-prompt.md
          │                                     │
          │  reads .claude/triage/error-rules.yaml
          │                                     │
@@ -130,7 +129,7 @@ AWS path (opt-in):
 | Summary writer | `crates/core/src/notification/summary_writer.rs` |
 | Triage rules | `.claude/triage/error-rules.yaml` |
 | Claude loop prompt | `.claude/triage/claude-loop-prompt.md` |
-| Shell triage hook | `.claude/hooks/error-triage.sh` |
+| Triage command | `crates/tickvault-logs-mcp/src/triage.rs` (`make triage-dry-run`) |
 | Auto-fix scripts | `scripts/auto-fix-*.sh` |
 | MCP log server | `crates/tickvault-logs-mcp` _(2026-07-18 Rust cutover — the Python server was deleted; launched via `scripts/mcp-servers/tickvault-logs-launch.sh`)_ |
 | AWS triage Lambda | RETIRED 2026-07-18 — `deploy/aws/lambda/claude-triage/handler.py` deleted in the Rust-only purge, never provisioned (0 of 13 AWS functions); see git history |
@@ -163,7 +162,7 @@ Run `make validate-automation` to exercise all of these in ~30 seconds.
 14. `loki_alloy_profile_guard` _(RETIRED with Loki/Alloy removal)_
 
 **File-level invariants (10):**
-- architecture doc / triage YAML / loop prompt / 4 auto-fix scripts / error-triage hook / MCP server / MCP self-test passes. _(The local operator-health dashboard invariant was retired with Grafana #O1; the dashboard now lives in CloudWatch.)_
+- architecture doc / triage YAML / loop prompt / 2 auto-fix scripts (refresh-instruments, clear-spill) / MCP server / MCP self-test passes. _(The local operator-health dashboard invariant was retired with Grafana #O1; the dashboard now lives in CloudWatch.)_
 
 **Source-code invariants (3):**
 - `flatten_event(true)` in main.rs tracing layer (regression risk).

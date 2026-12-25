@@ -10,7 +10,7 @@
 //!      `.session-env` on every SessionStart.
 //!   4. `.claude/settings.json` has a PreCompact hook that re-invokes the
 //!      bootstrap so the post-compaction session still has runtime context.
-//!   5. `scripts/doctor.sh` accepts `--gate` to treat runtime SKIP as FAIL.
+//!   5. The health check accepts `--gate` to treat runtime SKIP as FAIL.
 //!   6. `.gitignore` excludes the generated `.claude/.session-env` so it
 //!      never lands in a commit.
 //!
@@ -139,15 +139,21 @@ fn precompact_hook_reinvokes_bootstrap() {
 
 #[test]
 fn doctor_accepts_gate_flag() {
-    let doctor = read("scripts/doctor.sh");
+    let doctor = read("crates/tickvault-logs-mcp/src/doctor.rs");
     assert!(
-        doctor.contains("--gate"),
-        "scripts/doctor.sh must accept --gate to fail (not SKIP) when runtime \
-         endpoints are unreachable during a live session"
+        doctor.contains("--gate") && doctor.contains("precondition not met, --gate"),
+        "the health check must accept --gate to fail (not SKIP) when the app \
+         has not run during a live session"
+    );
+    // The behaviour itself is tested there:
+    // `an_app_that_never_ran_is_skipped_and_fails_under_gate`.
+    assert!(
+        read("Makefile").contains("tickvault-logs-launch.sh --doctor"),
+        "`make doctor` must run the health check"
     );
     assert!(
-        doctor.contains("GATE_FAIL") || doctor.contains("GATE_MODE"),
-        "doctor --gate must actually mutate exit behaviour, not just accept the flag"
+        read(".claude/hooks/session-auto-health.sh").contains("run_stage \"doctor\" \"make -C "),
+        "every session start must run the health check"
     );
 }
 
@@ -423,7 +429,7 @@ fn health_slash_command_exists_and_wires_all_layers() {
     // go via questdb_sql / CloudWatch.
     for required in [
         "validate-automation.sh",
-        "doctor.sh",
+        "make doctor",
         "100pct-audit.sh",
         "tail_errors",
         "summary_snapshot",

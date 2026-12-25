@@ -32,7 +32,10 @@
 //! the ring cannot show that (a lag past the ring, equal keys, a replayed
 //! frame) the packet is dropped and counted as `older`, as before, so one
 //! packet is never written twice. The fold refuses a stale cumulative for
-//! volume either way. Anything else is accepted,
+//! volume either way. A LOWER cumulative with a trade second later than every
+//! accepted one is no old copy (the counter fell, or an earlier reading was too
+//! high): it is accepted and becomes the newest, so one wrong reading never
+//! hides the packets after it (2026-12-24). Anything else is accepted,
 //! whichever socket it came from — so when one socket is down the other's copies are
 //! simply accepted.
 //!
@@ -362,6 +365,10 @@ struct Slot {
     has_newest: bool,
     newest_cum: u32,
     newest_ltt: u32,
+    /// First trade second after today's last volume fall, and the highest
+    /// cumulative before any of today's falls; `run_ltt == 0`: none today.
+    run_ltt: u32,
+    run_cum: u32,
     /// The first two live connections this contract arrived on; `u8::MAX`
     /// until learned.
     conn_a: u8,
@@ -388,6 +395,23 @@ impl Slot {
         } else {
             None
         }
+    }
+
+    /// Whether the packet belongs before today's last volume fall: its trade
+    /// second is earlier and its cumulative no higher than what was reached
+    /// before the fall. Without this, a copy of such a packet lagging past the
+    /// ring would read as newer than the low counter and be written twice.
+    /// O(1).
+    fn is_before_fall(&self, cum: u32, ltt: u32) -> bool {
+        ltt < self.run_ltt && cum.wrapping_sub(self.run_cum) as i32 <= 0
+    }
+
+    /// Records that the volume fell to a packet traded at `ltt`. O(1).
+    fn note_fall(&mut self, ltt: u32) {
+        if self.run_ltt == 0 || self.newest_cum.wrapping_sub(self.run_cum) as i32 > 0 {
+            self.run_cum = self.newest_cum;
+        }
+        self.run_ltt = ltt;
     }
 
     fn learn(&mut self, conn: u8) {
@@ -436,8 +460,9 @@ fn is_ahead_of_receipt(ltt: u32, received_at_nanos: i64) -> bool {
 /// this packet's copy included, is still in the ring: a late packet matching
 /// none of them is not a copy. Equal keys, a replayed frame (no socket id) or
 /// no other-socket entry cannot be decided and return `false`. Serial-number
-/// compare on the cumulative, as in `admit_tick`. O(`FINGERPRINT_RING`), zero
-/// allocation.
+/// compare on the cumulative, as in `admit_tick`. After a volume fall a lower
+/// cumulative alone no longer means older, so the entry must not have traded
+/// later either. O(`FINGERPRINT_RING`), zero allocation.
 fn ring_covers(slot: &Slot, cum: u32, ltt: u32, conn: u8) -> bool {
     if conn == u8::MAX {
         return false;
@@ -459,7 +484,7 @@ fn ring_covers(slot: &Slot, cum: u32, ltt: u32, conn: u8) -> bool {
             (Some(d_pkt), Some(d_fp)) if d_pkt != d_fp => d_pkt > d_fp,
             _ => {
                 let step = cum.wrapping_sub(slot.fp_cum[i]) as i32;
-                step > 0 || (step == 0 && ltt > fp_ltt)
+                (step > 0 && (slot.run_ltt == 0 || fp_ltt <= ltt)) || (step == 0 && ltt > fp_ltt)
             }
         }
     })
@@ -791,6 +816,7 @@ impl BackupDedup {
                         // packet still counts as DropIdentical.
                         slot.newest_cum = cum;
                         slot.newest_ltt = ltt;
+                        slot.run_ltt = 0;
                     }
                     std::cmp::Ordering::Less => {
                         // Prior-day connect snapshot on a contract that already
@@ -809,7 +835,16 @@ impl BackupDedup {
                         // socket never sent it (the fold refuses its stale
                         // cumulative for volume and keeps its price), else
                         // dropped as older.
-                        let late = step < 0 || (step == 0 && ltt < slot.newest_ltt);
+                        // A copy of an accepted packet never traded later than
+                        // the newest accepted, so a lower volume with a later
+                        // trade second is a counter that fell, not a late
+                        // packet. Decided from the packet alone: live and
+                        // replay agree.
+                        let fell = step < 0 && ltt > slot.newest_ltt;
+                        let late = !fell
+                            && (step < 0
+                                || (step == 0 && ltt < slot.newest_ltt)
+                                || slot.is_before_fall(cum, ltt));
                         if late {
                             // Its own ring, never the main one: a late packet
                             // evicting a recent entry would let that entry's
@@ -839,9 +874,10 @@ impl BackupDedup {
                             self.late_accepted.increment(1);
                             return BackupVerdict::AcceptLate;
                         }
-                        if step > 0 {
-                            slot.newest_cum = cum;
+                        if fell {
+                            slot.note_fall(ltt);
                         }
+                        slot.newest_cum = cum;
                         // The newest trade time never goes backwards.
                         slot.newest_ltt = slot.newest_ltt.max(ltt);
                     }
@@ -1698,6 +1734,79 @@ mod tests {
         assert!(!is_ahead_of_receipt(open + cap, received(open)));
         assert!(is_ahead_of_receipt(open + cap + 1, received(open)));
         assert!(!is_ahead_of_receipt(u32::MAX, 0));
+    }
+
+    /// Drives `stream` from two sockets, `behind` packets apart, live or as a
+    /// replay (no socket id), and returns how often each packet was folded.
+    fn folds_with_lag(stream: &[ParsedTick], behind: usize, replay: bool) -> Vec<u32> {
+        let mut d = dedup_with(&[42]);
+        let mut folds = vec![0u32; stream.len()];
+        for step in 0..stream.len() + behind {
+            for (conn, at) in [(0u8, Some(step)), (4u8, step.checked_sub(behind))] {
+                let Some((i, t)) = at.and_then(|i| stream.get(i).map(|t| (i, t))) else {
+                    continue;
+                };
+                let conn = if replay { u8::MAX } else { conn };
+                if !d.admit_tick(t, &bytes(t, 0), conn, 0).is_drop() {
+                    folds[i] += 1;
+                }
+            }
+        }
+        folds
+    }
+
+    /// Regression, 2026-12-24 audit: once a contract's day volume fell, or its
+    /// first reading was far too high, every later honest packet read as older
+    /// than the newest accepted and was dropped from both sockets until
+    /// midnight, in the replay too. Each is folded exactly once, also when the
+    /// second copies lag past the ring.
+    #[test]
+    fn test_regression_a_volume_fall_never_hides_the_later_packets() {
+        let honest = |from: u32, n: u32, ltt: u32| {
+            (0..n).map(move |i| tick(42, from + 10 * i, ltt + i, 10.0))
+        };
+        // The counter restarts lower and stays low.
+        let reset: Vec<ParsedTick> = honest(500_000, 20, 1_000)
+            .chain(honest(200, 60, 1_020))
+            .collect();
+        // One corrupt high reading, as the first packet and in the middle.
+        let first_high: Vec<ParsedTick> = std::iter::once(tick(42, 5_000_000, 999, 10.0))
+            .chain(honest(1_000, 60, 1_000))
+            .collect();
+        let mid_high: Vec<ParsedTick> = honest(1_000, 20, 1_000)
+            .chain(std::iter::once(tick(42, 5_000_000, 1_020, 10.0)))
+            .chain(honest(1_300, 60, 1_021))
+            .collect();
+        // One corrupt low reading: the honest counter goes on from where it was.
+        let mid_low: Vec<ParsedTick> = honest(1_000, 20, 1_000)
+            .chain(std::iter::once(tick(42, 5, 1_020, 10.0)))
+            .chain(honest(1_300, 60, 1_021))
+            .collect();
+        for (name, stream) in [
+            ("reset", &reset),
+            ("first_high", &first_high),
+            ("mid_high", &mid_high),
+            ("mid_low", &mid_low),
+        ] {
+            for behind in [0, 1, 5, FINGERPRINT_RING + 4] {
+                for replay in [false, true] {
+                    let folds = folds_with_lag(stream, behind, replay);
+                    assert!(
+                        folds.iter().all(|n| *n == 1),
+                        "{name}, {behind} behind, replay {replay}: {folds:?}"
+                    );
+                }
+            }
+            // One socket left: nothing is a copy, everything is folded.
+            let mut d = dedup_with(&[42]);
+            for t in stream {
+                assert_eq!(
+                    d.admit_tick(t, &bytes(t, 0), 0, 0),
+                    BackupVerdict::Accept,
+                    "{name}, one socket"
+                );
+            }
+        }
     }
 
     /// Regression, 2026-12-24 audit: a set that could not be saved left one
@@ -2816,6 +2925,62 @@ mod tests {
         );
     }
     proptest! {
+        /// 2026-12-24: the counter may fall at any packet, and any reading may
+        /// be too high or too low. With one packet a second, no packet is
+        /// folded twice at any lag; within four packets of lag every packet
+        /// both sockets deliver is folded exactly once, live and in replay.
+        #[test]
+        fn proptest_volume_falls_never_hide_or_double_a_packet(
+            steps in proptest::collection::vec((1u32..50, 0u8..20, 0u32..1_000_000), 1..60),
+            order in proptest::collection::vec(any::<bool>(), 0..160),
+            lag in 1usize..30,
+            replay in any::<bool>(),
+        ) {
+            let mut cum = 5_000u32;
+            let stream: Vec<ParsedTick> = steps
+                .iter()
+                .enumerate()
+                .map(|(i, (step, kind, by))| {
+                    cum = if *kind == 0 { by % (cum + 1) } else { cum + step };
+                    let read = match kind {
+                        1 => cum + by + 1,
+                        2 => by % (cum + 1),
+                        _ => cum,
+                    };
+                    tick(42, read, 1_000 + i as u32, 10.0)
+                })
+                .collect();
+            let mut d = dedup_with(&[42]);
+            let mut folds = vec![0u32; stream.len()];
+            let (mut ia, mut ib, mut k) = (0usize, 0usize, 0usize);
+            while ia < stream.len() || ib < stream.len() {
+                let take_a = if ia >= stream.len() {
+                    false
+                } else if ib >= stream.len() || ia + lag <= ib {
+                    true
+                } else if ib + lag <= ia {
+                    false
+                } else {
+                    order.get(k).copied().unwrap_or(true)
+                };
+                k += 1;
+                let (conn, idx) = if take_a { (0u8, &mut ia) } else { (4u8, &mut ib) };
+                let at = *idx;
+                *idx += 1;
+                let t = &stream[at];
+                let conn = if replay { u8::MAX } else { conn };
+                if !d.admit_tick(t, &bytes(t, 0), conn, k as u64).is_drop() {
+                    folds[at] += 1;
+                }
+            }
+            for (i, n) in folds.iter().enumerate() {
+                prop_assert!(*n <= 1, "packet {} folded {} times", i, n);
+                if lag <= 4 {
+                    prop_assert_eq!(*n, 1, "packet {} was not folded", i);
+                }
+            }
+        }
+
         /// Two sockets carry the same stream of trades, each possibly
         /// delayed against the other, interleaved in any order. Whatever the
         /// order, the accepted stream's cumulative volume never goes

@@ -19,6 +19,8 @@ use tracing::{error, info};
 
 pub(crate) mod held_set;
 pub(crate) mod order_update_gaps;
+pub(crate) mod refused_rows;
+pub(crate) mod unreadable_frames;
 
 /// Bounded capacity for the WS-event audit channel. WS lifecycle events are
 /// rare (a few per connection per day), so a small bound is ample; the producer
@@ -68,6 +70,7 @@ pub fn spawn_live_feed_lifecycle_audit(
     };
 
     held_set::spawn_held_set_audit(&questdb_cfg);
+    unreadable_frames::spawn_unreadable_frame_writer(&questdb_cfg);
     let rows_tx = spawn_ws_event_audit_consumer(questdb_cfg.clone());
     let gap_tx = spawn_feed_gap_audit_consumer(questdb_cfg);
     let (tx, mut rx) =
@@ -137,11 +140,11 @@ pub fn spawn_live_feed_lifecycle_audit(
                         Ok(()) => {
                             let _ = record_forward_ok(&latch, &event);
                         }
-                        Err(TrySendError::Full(_)) => {
-                            let _ = record_forward_drop(&latch, &event, "full");
+                        Err(TrySendError::Full(row)) => {
+                            keep_or_drop(&latch, &event, "full", &row);
                         }
-                        Err(TrySendError::Closed(_)) => {
-                            let _ = record_forward_drop(&latch, &event, "closed");
+                        Err(TrySendError::Closed(row)) => {
+                            keep_or_drop(&latch, &event, "closed", &row);
                         }
                     }
                 }
@@ -155,11 +158,11 @@ pub fn spawn_live_feed_lifecycle_audit(
                         Ok(()) => {
                             let _ = record_forward_ok(&latch, &event);
                         }
-                        Err(TrySendError::Full(_)) => {
-                            let _ = record_forward_drop(&latch, &event, "full");
+                        Err(TrySendError::Full(row)) => {
+                            keep_or_drop(&latch, &event, "full", &row);
                         }
-                        Err(TrySendError::Closed(_)) => {
-                            let _ = record_forward_drop(&latch, &event, "closed");
+                        Err(TrySendError::Closed(row)) => {
+                            keep_or_drop(&latch, &event, "closed", &row);
                         }
                     }
                 }
@@ -409,8 +412,9 @@ fn gap_row(
 const FEED_GAP_CHANNEL_CAPACITY: usize = WS_EVENT_AUDIT_CHANNEL_CAPACITY;
 
 /// Hands one gap row to its writer. `try_send`, never blocking the forwarder;
-/// a refused row is counted and logged (gap rows are a few a day, so one line
-/// per refusal cannot storm).
+/// a refused row goes to disk, and is counted and logged only when the disk
+/// refuses it too (gap rows are a few a day, so one line per loss cannot
+/// storm).
 fn forward_gap_row(
     tx: &tokio::sync::mpsc::Sender<tickvault_storage::feed_gap_audit_persistence::FeedGapRow>,
     row: tickvault_storage::feed_gap_audit_persistence::FeedGapRow,
@@ -420,6 +424,9 @@ fn forward_gap_row(
             TrySendError::Full(_) => "full",
             TrySendError::Closed(_) => "closed",
         };
+        if refused_rows::save_gap_row(&row) {
+            return;
+        }
         metrics::counter!("tv_feed_gap_audit_dropped_total", "reason" => reason).increment(1);
         error!(
             code = tickvault_common::error_code::ErrorCode::HotPath02WriterQueueDrop.code_str(),
@@ -452,10 +459,10 @@ fn spawn_feed_gap_audit_consumer(
 /// append each row (and any rows already queued behind it, up to
 /// [`AUDIT_BATCH_MAX_ROWS`]) and flush the batch once. A failure is
 /// AUDIT-WS-01 (the same forensic class as `ws_event_audit`), never a
-/// recovery-path failure. After a failed flush the rows stay buffered and the
-/// next flush waits for [`FlushBackoff`] (5 s doubling to 60 s), whether or
-/// not more rows arrive, so an outage costs one request per backoff step
-/// instead of one per gap.
+/// recovery-path failure. After a failed flush the rows go to disk, where a
+/// crash cannot lose them, and the next flush waits for [`FlushBackoff`]
+/// (5 s doubling to 60 s); rows that arrive meanwhile go to disk too. So an
+/// outage costs one request per backoff step instead of one per gap.
 async fn run_feed_gap_audit_consumer(
     mut rx: tokio::sync::mpsc::Receiver<tickvault_storage::feed_gap_audit_persistence::FeedGapRow>,
     questdb_cfg: tickvault_common::config::QuestDbConfig,
@@ -470,7 +477,9 @@ async fn run_feed_gap_audit_consumer(
         crate::candle_ddl_boot::spawn_audit_ensure_until_keyed_once(&questdb_cfg);
     }
     let mut writer = FeedGapAuditWriter::new(&questdb_cfg);
+    metrics::counter!("tv_feed_gap_audit_flush_kept_total").increment(0);
     let mut backoff = FlushBackoff::new();
+    let mut disk_ok = true;
     let mut tally: LabelTally<&'static str> = LabelTally::new();
     loop {
         let (first, closed) = next_audit_row(&mut rx, backoff.wait_until(writer.pending())).await;
@@ -509,22 +518,38 @@ async fn run_feed_gap_audit_consumer(
                 });
             }
             FlushStep::Failed { err, retry_in_secs } => {
+                let emptied = writer.pending() == 0;
+                let saved = !emptied
+                    && crate::order_observability::blocking_flush(|| writer.spill_pending());
+                disk_ok = emptied || saved;
+                // Saved rows are not lost, so they do not page (noise lock
+                // §2.26 row 4); the drain pages once they wait 30 minutes.
+                if saved {
+                    metrics::counter!("tv_feed_gap_audit_flush_kept_total").increment(1);
+                } else {
+                    metrics::counter!("tv_feed_gap_audit_write_errors_total", "stage" => "flush")
+                        .increment(1);
+                }
                 error!(
                     code = ErrorCode::AuditWs01EventWriteFailed.code_str(),
                     pending,
                     retry_in_secs,
                     ?err,
                     "feed_gap_audit: flush failed; {}",
-                    flush_failed_note(closed)
+                    flush_failed_note(emptied, disk_ok, closed)
                 );
-                metrics::counter!("tv_feed_gap_audit_write_errors_total", "stage" => "flush")
-                    .increment(1);
-                if writer.pending() == 0 {
-                    // The bounded buffer discarded them (counted by ilp_overflow).
-                    tally.clear();
-                }
+            }
+            // Waiting out a failed flush: to disk, not memory, unless the disk
+            // refused last time (tried again at the next flush).
+            FlushStep::Skipped if disk_ok && writer.pending() > 0 => {
+                disk_ok = crate::order_observability::blocking_flush(|| writer.spill_pending());
             }
             FlushStep::Skipped => {}
+        }
+        if writer.pending() == 0 {
+            // Sent (counted above), on disk (counted by `audit_spill`) or
+            // discarded by the bounded buffer (counted by `ilp_overflow`).
+            tally.clear();
         }
         if closed {
             break;
@@ -586,6 +611,7 @@ fn record_forward_drop(
 /// episode (one `info!` on the falling edge); routine otherwise. Returns
 /// whether this call closed an episode.
 fn record_forward_ok(latch: &DropLatch, event: &impl ForwardedEvent) -> bool {
+    refused_rows::note_row_fits();
     let recovered = latch.on_ok();
     if recovered {
         info!(
@@ -598,6 +624,19 @@ fn record_forward_ok(latch: &DropLatch, event: &impl ForwardedEvent) -> bool {
         );
     }
     recovered
+}
+
+/// The writer's channel refused `row`: it goes to disk, and is a counted loss
+/// only when the disk refuses it too.
+fn keep_or_drop(
+    latch: &DropLatch,
+    event: &impl ForwardedEvent,
+    reason: &'static str,
+    row: &tickvault_common::ws_event_types::WsEventAuditRow,
+) {
+    if !refused_rows::save_event_row(row) {
+        let _ = record_forward_drop(latch, event, reason);
+    }
 }
 
 /// The facts the forwarder's drop and recovery lines name, shared by the two
@@ -786,6 +825,10 @@ fn lifecycle_row(
 /// at start, then appends + flushes each row as it arrives. A flush failure
 /// emits AUDIT-WS-01 (Medium) — the WS events still reached CloudWatch logs +
 /// Telegram, so this is a forensic-record gap, never a recovery-path failure.
+/// Since 2026-12-24 rows the database did not take are saved on disk at once
+/// and put back by the audit spill drain; while the backoff wait runs, later
+/// rows go straight to disk with no request. Only a disk that refuses them
+/// leaves rows in memory.
 /// Exits cleanly when all producers (the pool connections) drop their senders.
 async fn run_ws_event_audit_consumer(
     mut rx: tokio::sync::mpsc::Receiver<tickvault_common::ws_event_types::WsEventAuditRow>,
@@ -801,7 +844,11 @@ async fn run_ws_event_audit_consumer(
         crate::candle_ddl_boot::spawn_audit_ensure_until_keyed_once(&questdb_cfg);
     }
     let mut writer = WsEventAuditWriter::new(&questdb_cfg);
+    metrics::counter!("tv_ws_event_audit_flush_kept_total").increment(0);
     let mut backoff = FlushBackoff::new();
+    // Cleared when the disk refuses a batch, so a full disk is asked again
+    // after the next failed flush, not once per event.
+    let mut disk_ok = true;
     let mut tally: LabelTally<(&'static str, &'static str)> = LabelTally::new();
     loop {
         let (first, closed) = next_audit_row(&mut rx, backoff.wait_until(writer.pending())).await;
@@ -845,25 +892,40 @@ async fn run_ws_event_audit_consumer(
                 });
             }
             FlushStep::Failed { err, retry_in_secs } => {
+                let emptied = writer.pending() == 0;
+                let saved = !emptied
+                    && crate::order_observability::blocking_flush(|| writer.spill_pending());
+                disk_ok = emptied || saved;
+                // As in `run_feed_gap_audit_consumer`: saved rows do not page.
                 // Increment the counter BEFORE emitting the log line so any
                 // observer awaiting the log line sees the updated counter
                 // without a cross-thread race (fixes TSan cov_ws_audit_consumer).
-                metrics::counter!("tv_ws_event_audit_write_errors_total", "stage" => "flush")
-                    .increment(1);
+                if saved {
+                    metrics::counter!("tv_ws_event_audit_flush_kept_total").increment(1);
+                } else {
+                    metrics::counter!("tv_ws_event_audit_write_errors_total", "stage" => "flush")
+                        .increment(1);
+                }
                 error!(
                     code = ErrorCode::AuditWs01EventWriteFailed.code_str(),
                     pending,
                     retry_in_secs,
                     ?err,
                     "ws_event_audit: flush failed; {}",
-                    flush_failed_note(closed)
+                    flush_failed_note(emptied, disk_ok, closed)
                 );
-                if writer.pending() == 0 {
-                    // The bounded buffer discarded them (counted by ilp_overflow).
-                    tally.clear();
-                }
+            }
+            // As in `run_feed_gap_audit_consumer`.
+            FlushStep::Skipped if disk_ok && writer.pending() > 0 => {
+                disk_ok = crate::order_observability::blocking_flush(|| writer.spill_pending());
             }
             FlushStep::Skipped => {}
+        }
+        if writer.pending() == 0 {
+            // Saved on disk (the drain counts them when it puts them back) or
+            // discarded by the bounded buffer (counted by ilp_overflow): not
+            // written by this consumer either way.
+            tally.clear();
         }
         if closed {
             break;
@@ -877,10 +939,16 @@ async fn run_ws_event_audit_consumer(
 // O(1) sweep note on these two writers)
 // ---------------------------------------------------------------------------
 
-/// What a failed flush means for the rows it held. After the last producer is
-/// gone the consumer exits, and its buffer (the only copy) goes with it.
-const fn flush_failed_note(closed: bool) -> &'static str {
-    if closed {
+/// What a failed flush means for the rows it held. When the disk refused them
+/// too, the buffer is the only copy, and it goes with the consumer once the
+/// last producer is gone. `emptied`: the buffer was full, so the flush itself
+/// moved its rows to disk or, if the disk refused, discarded them.
+const fn flush_failed_note(emptied: bool, on_disk: bool, closed: bool) -> &'static str {
+    if emptied {
+        "the buffer was full; the error says whether its rows are on disk or discarded"
+    } else if on_disk {
+        "the `pending` rows are on local disk and are written once QuestDB answers"
+    } else if closed {
         "the app is stopping, so the `pending` rows are LOST (no other copy)"
     } else {
         "rows kept for the next try"
@@ -903,9 +971,10 @@ const AUDIT_FLUSH_RETRY_MAX_SECS: u64 = 60;
 ///
 /// Before this, each consumer flushed after every event, so during a QuestDB
 /// outage every event re-sent every retained row: O(retained rows) per event,
-/// one request per event. Now a failure sets a retry time; rows that arrive
-/// before it are appended to the buffer and wait, and the retry fires at that
-/// time whether or not more rows came. O(1) per call.
+/// one request per event. Now a failure sets a retry time and the rows go to
+/// disk; rows that arrive before it go to disk without a request, and the next
+/// row after it is sent. Only rows the disk refused stay buffered, and those
+/// are tried at that time whether or not more came. O(1) per call.
 #[derive(Debug)]
 struct FlushBackoff {
     retry_at: Option<std::time::Instant>,
@@ -952,8 +1021,8 @@ enum FlushStep {
     Skipped,
     /// The buffered rows were sent and acknowledged.
     Flushed,
-    /// The flush failed; the rows stay buffered (bounded by the writer) and
-    /// the next try waits `retry_in_secs`.
+    /// The flush failed; the rows are still buffered for the caller to put on
+    /// disk, and the next try waits `retry_in_secs`.
     Failed {
         err: anyhow::Error,
         retry_in_secs: u64,
@@ -1394,10 +1463,15 @@ mod lifecycle_row_tests {
     #[test]
     fn test_flush_failed_note_says_lost_only_when_the_app_is_stopping() {
         assert_eq!(
-            super::flush_failed_note(false),
+            super::flush_failed_note(false, false, false),
             "rows kept for the next try"
         );
-        assert!(super::flush_failed_note(true).contains("LOST"));
+        assert!(super::flush_failed_note(false, false, true).contains("LOST"));
+        for closed in [false, true] {
+            let saved = super::flush_failed_note(false, true, closed);
+            assert!(saved.contains("on local disk") && !saved.contains("LOST"));
+            assert!(super::flush_failed_note(true, true, closed).contains("the error says"));
+        }
     }
 
     /// Every cause the socket pool writes on a close row must reach a named

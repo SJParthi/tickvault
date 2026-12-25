@@ -14,9 +14,11 @@ use serde_json::{Value, json};
 use tickvault_app::tf_consistency_boot::{
     CandleRow, TF_VERIFY_DISCOVERY_ROW_LIMIT, TF_VERIFY_MAX_AUDIT_ROWS_PER_RUN,
     TF_VERIFY_MAX_RESPONSE_BYTES, TF_VERIFY_TF_UNION_ROW_LIMIT, TfConsistencySummaryData,
-    bucket_grid, compare_tf, ist_day_start_nanos, parse_tf_union_dataset, previous_trading_day,
-    recompute_window, run_tf_consistency, tf_verify_targets,
+    bucket_grid, compare_tf, ist_day_start_nanos, judge_candles, parse_tf_union_dataset,
+    previous_trading_day, recompute_window, run_tf_consistency, summary_event, tf_verify_targets,
 };
+use tickvault_app::tf_consistency_readiness::{TfNotReady, TfReadiness};
+use tickvault_app::tf_consistency_retry::check_previous_session;
 use tickvault_common::config::{QuestDbConfig, TradingConfig};
 use tickvault_common::trading_calendar::TradingCalendar;
 use tickvault_storage::tf_consistency_audit_persistence::FindingCategory;
@@ -1070,4 +1072,215 @@ fn test_tf_consistency_boot_compare_tf_skips_pre_session_1m_rows() {
     );
     assert_eq!(missing[0].one_m_rows, 1);
     assert_eq!(counts.buckets_compared, 0);
+}
+
+// ---------------------------------------------------------------------------
+// 2026-12-24: candles still on their way in, a price correction between the
+// two reads, and a session day whose check never finished
+// ---------------------------------------------------------------------------
+
+/// The wait gave up with candles still on their way in: an absent longer row,
+/// or a day whose tail is on neither side, is no finding and no pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_regression_judge_candles_never_judges_rows_that_are_still_arriving() {
+    let rows = full_day_1m();
+    let all = tf_rows_for(&rows);
+    let mut one_absent = all.clone();
+    one_absent.pop();
+    let cut = ds() + 54_000 * 1_000_000_000; // 15:00
+    let head_1m: Vec<CandleRow> = rows.iter().copied().filter(|r| r.ts_nanos < cut).collect();
+    let head_tf = tf_rows_for(&head_1m);
+    for (one_m, tf) in [(&rows, &one_absent), (&head_1m, &head_tf)] {
+        for reason in [
+            TfNotReady::SealsPending,
+            TfNotReady::SealSpillStaged,
+            TfNotReady::NotApplied,
+            TfNotReady::NoSweep,
+        ] {
+            let mut sc = Scenario {
+                discovery: Some(discovery(&[(5010, "NSE_EQ")])),
+                ..Scenario::default()
+            };
+            sc.one_m.insert(5010, one_m_json(one_m));
+            sc.union.insert(5010, union_json(tf));
+            let mock = spawn_mock(handler_for(sc)).await;
+            let config = qcfg(mock.port);
+            let readiness = TfReadiness {
+                sealed_through_secs_of_day: None,
+                verdict: Err(reason),
+            };
+            let s = judge_candles(&config, &reqwest::Client::new(), day(), readiness).await;
+            assert_eq!(s.status_label, "degraded", "{reason:?}: {s:?}");
+            assert_eq!(s.missing_tf_rows + s.no_coverage + s.mismatches, 0);
+            assert!(s.degraded && s.buckets_compared > 0);
+            assert!(s.top_detail.is_empty());
+        }
+    }
+}
+
+/// No row at all while the day's candles wait on disk is not an empty day; a
+/// feed that was off still is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_judge_candles_with_every_candle_still_on_disk_is_blind() {
+    for (reason, status) in [
+        (TfNotReady::SealSpillStaged, "blind"),
+        (TfNotReady::NoSweep, "no_data"),
+    ] {
+        let mock = spawn_mock(handler_for(Scenario::default())).await;
+        let config = qcfg(mock.port);
+        let readiness = TfReadiness {
+            sealed_through_secs_of_day: None,
+            verdict: Err(reason),
+        };
+        let s = judge_candles(&config, &reqwest::Client::new(), day(), readiness).await;
+        assert_eq!(s.status_label, status, "{reason:?}: {s:?}");
+    }
+}
+
+/// The answer reaches the Telegram event unchanged.
+#[test]
+fn test_summary_event_carries_the_answer() {
+    let event = summary_event(TfConsistencySummaryData {
+        dhan_date_ist: "2025-06-02".to_string(),
+        instruments: 3,
+        buckets_compared: 40,
+        mismatches: 1,
+        missing_tf_rows: 2,
+        no_coverage: 0,
+        off_grid: 0,
+        duplicates: 0,
+        degraded: false,
+        truncated: false,
+        status_label: "mismatch".to_string(),
+        top_detail: Vec::new(),
+    });
+    let text = event.to_message();
+    assert!(
+        text.contains("Value differences: 1 | Missing candles: 2"),
+        "{text}"
+    );
+}
+
+/// An official closing price rewrites the last bars between the 1-minute read
+/// and the longer one: the second read of the contract agrees, so the day
+/// passes. A difference that stays is still a finding.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_regression_a_price_correction_between_two_reads_is_no_finding() {
+    let before = full_day_1m();
+    let mut after = before.clone();
+    let last = after.len() - 1;
+    after[last].close += 3.0;
+    after[last].high += 3.0;
+    let corrected_tf = tf_rows_for(&after);
+    for (second_1m, status) in [(&after, "pass"), (&before, "mismatch")] {
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut first = Scenario {
+            discovery: Some(discovery(&[(5011, "NSE_EQ")])),
+            ..Scenario::default()
+        };
+        first.union.insert(5011, union_json(&corrected_tf));
+        let mut second = first.clone();
+        first.one_m.insert(5011, one_m_json(&before));
+        second.one_m.insert(5011, one_m_json(second_1m));
+        let (first, second) = (handler_for(first), handler_for(second));
+        let seen = Arc::clone(&reads);
+        let mock = spawn_mock(Arc::new(move |path: &str, q: &str| {
+            let is_1m = q.contains("FROM candles_1m") && q.contains("security_id = 5011");
+            if is_1m && seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                return first(path, q);
+            }
+            second(path, q)
+        }))
+        .await;
+        let s = run_tf_consistency(&qcfg(mock.port), day()).await;
+        assert_eq!(s.status_label, status, "{s:?}");
+        assert_eq!(s.buckets_compared, corrected_tf.len() as u64);
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+}
+
+fn no_holiday_calendar() -> TradingCalendar {
+    let cfg: TradingConfig = serde_json::from_value(json!({
+        "market_open_time": "09:15:00",
+        "market_close_time": "15:30:00",
+        "order_cutoff_time": "15:29:00",
+        "data_collection_start": "09:00:00",
+        "data_collection_end": "16:00:00",
+        "timezone": "Asia/Kolkata",
+        "max_orders_per_second": 10,
+        "nse_holidays": [],
+    }))
+    .expect("trading config");
+    TradingCalendar::from_config(&cfg).expect("calendar")
+}
+
+/// The previous day is not judged while its candles are still going into the
+/// tables: the check waits for its second chance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_check_previous_session_waits_until_settled_without_a_sweep() {
+    let mock = spawn_mock(Arc::new(|_: &str, q: &str| {
+        if q.contains("wal_tables()") {
+            return Resp::json(&json!({
+                "columns": [{"name": "name"}, {"name": "suspended"}],
+                "dataset": [["candles_1m", true]]
+            }));
+        }
+        Resp::json(&json!({ "dataset": [] }))
+    }))
+    .await;
+    let config = qcfg(mock.port);
+    let notifier = tickvault_core::notification::NotificationService::disabled();
+    let today = day().succ_opt().expect("next day");
+    let done =
+        check_previous_session(&config, &no_holiday_calendar(), &notifier, (today, 30_660)).await;
+    assert!(!done);
+    let asked = mock.requests();
+    assert!(asked.iter().any(|r| r.contains("wal_tables()")));
+    assert!(!asked.iter().any(|r| r.contains("SELECT DISTINCT")));
+}
+
+/// Monday 2025-06-02 is the previous session day of Tuesday 2025-06-03.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_regression_check_previous_session_checks_a_day_with_no_answer_once() {
+    let calendar = no_holiday_calendar();
+    let notifier = tickvault_core::notification::NotificationService::disabled();
+    let today = day().succ_opt().expect("next day");
+    let (morning, midday) = (30_660, 43_200);
+    // (saved answer, second of the day, done, was the day read)
+    for (saved, now, done, read) in [
+        (Some("blind"), morning, true, true),
+        (None, morning, true, true),
+        (Some("pass"), morning, true, false),
+        (Some("mismatch"), morning, true, false),
+        (Some("blind"), midday, false, false),
+    ] {
+        // A repeating difference, so the check ends `mismatch` and writes no
+        // pass file.
+        let inner = handler_for(mismatch_scenario(5012, 204));
+        let mock = spawn_mock(Arc::new(move |path: &str, q: &str| {
+            if q.starts_with("SELECT run_status") {
+                let rows: Vec<Value> = saved.iter().map(|s| json!([s])).collect();
+                return Resp::json(&json!({ "dataset": rows }));
+            }
+            if q.contains("wal_tables()") {
+                return Resp::json(&json!({
+                    "columns": [{"name": "name"}, {"name": "suspended"}],
+                    "dataset": []
+                }));
+            }
+            inner(path, q)
+        }))
+        .await;
+        let config = qcfg(mock.port);
+        let answered = check_previous_session(&config, &calendar, &notifier, (today, now)).await;
+        assert_eq!(answered, done, "{saved:?} at {now}");
+        let asked = mock.requests();
+        assert_eq!(
+            asked
+                .iter()
+                .any(|r| r.contains("SELECT DISTINCT security_id")),
+            read,
+            "{saved:?} at {now}: {asked:?}"
+        );
+    }
 }

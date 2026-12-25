@@ -34,7 +34,7 @@ use super::dhan_token_publisher;
 use super::secret_manager;
 use super::token_cache;
 use super::token_install_record::{
-    CurrentTrigger, TokenMethod, TokenTrigger, register_tokens_obtained,
+    CurrentTrigger, HeldToken, TokenMethod, TokenNote, TokenTrigger, register_tokens_obtained,
 };
 use super::totp_generator::{self, generate_totp_code};
 use super::types::{DhanCredentials, DhanGenerateTokenResponse, TokenState};
@@ -110,6 +110,15 @@ const MINT_DHAN_VERDICT_WRAPPER: &str = "Dhan auth error:";
 /// Reason PREFIX of a boot login Dhan refused for its "once every 2 minutes"
 /// limit. [`TokenManager::initialize`] returns it at once; the caller waits.
 const MINT_RATE_LIMITED_REASON_PREFIX: &str = "mint-rate-limited";
+
+/// How long a boot login that Dhan refused for good is not sent again with the
+/// same saved details (noise lock §2.26 row 5). A changed detail ends it at
+/// once.
+const REFUSED_LOGIN_HOLD_SECS: u64 = 3_600;
+
+/// The last boot login Dhan refused. Process-wide: the caller's retry loop
+/// builds a new manager, with freshly read details, on every try.
+static REFUSED_BOOT_LOGIN: std::sync::Mutex<Option<RefusedLogin>> = std::sync::Mutex::new(None);
 
 /// Shortest time a login request may take before it is given up. The same
 /// bound as the scheduled minter Lambda, which measured one 10,067 ms answer:
@@ -535,17 +544,19 @@ impl TokenManager {
             current_trigger: CurrentTrigger::default(),
         });
 
-        // Set when SSM held a well-formed, unexpired token that Dhan REJECTED.
+        // The token SSM held when it was well formed and unexpired and Dhan
+        // REJECTED it.
         //
         // That rejection is positive evidence the account's ONE active token is
-        // not ours — and the local cache below is strictly STALER than the token
-        // just proven dead, because every mint publishes to SSM. Returning the
-        // cache there would skip the mint and run the whole session on a
-        // guaranteed-dead token, 401-ing every REST leg, which is the exact
-        // class this ladder exists to prevent. The warning in that arm says
-        // "falling through to mint"; before this flag it fell through to the
-        // cache instead.
-        let mut shared_token_rejected_by_broker = false;
+        // not this one, so the local cache below must never hand it back: that
+        // would run the whole session on a dead token, 401-ing every REST leg.
+        //
+        // ⚠ CORRECTED 2026-12-25: this said the cache is then always staler,
+        // "because every mint publishes to SSM". The publish is sent once and
+        // never retried, so after one that failed the cache holds the LIVE
+        // token and SSM the dead one. A cached token with a different text is
+        // therefore still tried (and probed) before a login replaces it.
+        let mut shared_token_rejected_by_broker: Option<secrecy::SecretString> = None;
 
         // FIRST path: adopt the SHARED token from SSM.
         //
@@ -693,6 +704,7 @@ impl TokenManager {
                                              minter's token stays the one active token for this \
                                              account"
                                         );
+                                        manager.note_token_event(TokenNote::SharedAdopted);
                                         notifier.notify(NotificationEvent::AuthenticationSuccess);
                                         return Ok(manager);
                                     }
@@ -721,12 +733,15 @@ impl TokenManager {
                                              mid-session profile watchdog re-checks it"
                                         );
                                         count_shared_token_outcome("adopted_unverified");
+                                        manager
+                                            .note_token_event(TokenNote::SharedAdoptedUnverified);
                                         notifier.notify(NotificationEvent::AuthenticationSuccess);
                                         return Ok(manager);
                                     }
                                     Err(e) => {
                                         manager.token.store(Arc::new(None));
-                                        shared_token_rejected_by_broker = true;
+                                        let refused = secrecy::SecretString::from(raw.to_owned());
+                                        shared_token_rejected_by_broker = Some(refused);
                                         warn!(
                                             code = tickvault_common::error_code::ErrorCode::AuthGapTokenExpiry
                                                 .code_str(),
@@ -734,8 +749,9 @@ impl TokenManager {
                                             error = %e,
                                             "the shared Dhan token in SSM parses and has not \
                                              expired, but Dhan rejected it — something minted \
-                                             after the scheduled minter did. Falling through to \
-                                             mint. If this repeats, a second minter is running \
+                                             after the scheduled minter did. Trying the token \
+                                             saved on this box if it is a different one, then a \
+                                             login. If this repeats, a second minter is running \
                                              against this account"
                                         );
                                         count_shared_token_outcome("rejected_by_broker");
@@ -815,13 +831,12 @@ impl TokenManager {
         // boot time on crash recovery. SSM credentials are still fetched above
         // (needed for the renewal loop).
         //
-        // SKIPPED when SSM's token was broker-rejected: the cache is strictly
-        // staler than a token Dhan has already refused, so taking it here would
-        // hand the session a dead token and never reach the mint below.
-        if !shared_token_rejected_by_broker
-            && let Some(cached_token) =
-                token_cache::load_token_cache(&manager.credentials.client_id)
-        {
+        // SKIPPED when it is the token Dhan has just refused: taking it here
+        // would probe a known-dead token a second time.
+        if let Some(cached_token) = saved_token_unless_refused(
+            token_cache::load_token_cache(&manager.credentials.client_id),
+            shared_token_rejected_by_broker.as_ref(),
+        ) {
             manager.token.store(Arc::new(Some(cached_token)));
             // Audit PR22 hardening: see the SSM adoption above.
             manager
@@ -845,10 +860,9 @@ impl TokenManager {
             // the only alarm that catches it is `dhan-no-ticks-flowing`, ten
             // minutes into the session.
             //
-            // `shared_token_rejected_by_broker` guards only the case where SSM
-            // was READ and its token was REFUSED. An SSM read FAILURE leaves
-            // that flag false, which is precisely the path that reaches an
-            // unprobed cache.
+            // `shared_token_rejected_by_broker` rules out only the very token
+            // SSM held and Dhan REFUSED. Any other saved token, and every one
+            // after an SSM read FAILURE, is unproven until this probe.
             //
             // On failure the token is cleared and control falls through to the
             // mint below, so a probe that cannot run (network down, Dhan down)
@@ -861,6 +875,12 @@ impl TokenManager {
                         "using cached token — VERIFIED against /v2/profile, so a token the \
                          06:05 minter has since invalidated cannot be adopted silently"
                     );
+                    if shared_token_rejected_by_broker.is_some() {
+                        // SSM still holds the dead token: the publish after
+                        // this one's login failed. Give peers the live one.
+                        manager.publish_current_token_to_ssm();
+                    }
+                    manager.note_token_event(TokenNote::SavedAdopted);
                     notifier.notify(NotificationEvent::AuthenticationSuccess);
                     return Ok(manager);
                 }
@@ -882,21 +902,33 @@ impl TokenManager {
         }
 
         // Slow path: full auth via Dhan API.
-        manager.first_login().await?;
+        manager
+            .first_login_unless_refused(&REFUSED_BOOT_LOGIN)
+            .await?;
         Ok(manager)
     }
 
     /// The boot login. Infinite retry for transient errors, fail fast for
     /// permanent errors. TOTP errors get limited retries (window boundary
-    /// timing can cause valid secrets to produce rejected codes).
+    /// timing can cause valid secrets to produce rejected codes). Boot goes
+    /// through [`Self::first_login_unless_refused`].
     ///
     /// Dhan's "once every 2 minutes" limit is returned at once
     /// ([`is_mint_rate_limited`]) and the caller waits it out. Waiting here
     /// could never finish: the caller gives a whole attempt 90 s and the
     /// limit needs 125 s, so the wait was cut off and then started again.
-    async fn first_login(&self) -> Result<(), ApplicationError> {
+    ///
+    /// Those 90 s can also cut off the retries of a refused code when Dhan is
+    /// slow. `codes_refused` carries the codes an attempt that was cut off had
+    /// refused, and `on_code_refused` hears each new count, so the Critical
+    /// still goes out once every retry has failed.
+    async fn first_login(
+        &self,
+        codes_refused: u32,
+        on_code_refused: impl Fn(u32),
+    ) -> Result<(), ApplicationError> {
         let mut attempt = 0u32;
-        let mut totp_retries = 0u32;
+        let mut totp_retries = codes_refused;
         let mut delay = Duration::from_millis(self.network_config.retry_initial_delay_ms);
         let max_delay = Duration::from_secs(AUTH_RETRY_MAX_BACKOFF_SECS);
 
@@ -914,6 +946,7 @@ impl TokenManager {
                     return Ok(());
                 }
                 Err(err) => {
+                    self.note_failed_try(&err);
                     let reason = err.to_string();
 
                     // Permanent errors — fail fast with clear notification.
@@ -982,11 +1015,20 @@ impl TokenManager {
                             wait_secs,
                             "TOTP rejected — waiting for next 30s window before retry"
                         );
-                        self.notifier.notify(NotificationEvent::AuthenticationFailed {
-                            reason: format!(
-                                "TOTP rejected (retry {totp_retries}/{TOTP_MAX_RETRIES}) — waiting {wait_secs}s for fresh window"
-                            ),
-                        });
+                        on_code_refused(totp_retries);
+                        // Low, no SMS: a retry is left, and the next code
+                        // usually works (noise lock §2.26 row 5). The Critical
+                        // is sent above, once the retries are used up.
+                        self.notifier
+                            .notify(NotificationEvent::AuthenticationTransientFailure {
+                                attempt,
+                                reason: format!(
+                                    "Dhan refused the login code (retry \
+                                     {totp_retries}/{TOTP_MAX_RETRIES}); trying again with the \
+                                     next code"
+                                ),
+                                next_retry_ms: wait_secs.saturating_mul(1_000),
+                            });
                         tokio::select! {
                             () = totp_generator::wait_for_code(wait_secs) => {}
                             _ = tokio::signal::ctrl_c() => {
@@ -1064,6 +1106,57 @@ impl TokenManager {
                 }
             }
         }
+    }
+
+    /// [`Self::first_login`], unless Dhan already refused these very details
+    /// for good less than [`REFUSED_LOGIN_HOLD_SECS`] ago: then no login is
+    /// sent and nothing is paged. Each refused login is one more failed login
+    /// on the account, and one Critical message.
+    async fn first_login_unless_refused(
+        &self,
+        last_refused: &std::sync::Mutex<Option<RefusedLogin>>,
+    ) -> Result<(), ApplicationError> {
+        let slot = || {
+            last_refused
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        let (held, codes_refused) = slot()
+            .as_ref()
+            .filter(|refused| refused.used(&self.credentials))
+            .map_or((None, 0), |refused| {
+                (
+                    refused.hold(std::time::Instant::now()),
+                    refused.codes_refused,
+                )
+            });
+        if let Some(err) = held {
+            // Once per held try (at most 5 minutes apart), as each refused
+            // login did: the DH-901 alarm needs a line every 15 minutes, or
+            // it says "recovered" and rings again.
+            error!(
+                code = tickvault_common::error_code::ErrorCode::Dh901InvalidAuth.code_str(),
+                source = "login_held_back",
+                error = %err,
+                "DH-901: Dhan refused the saved login details; no login is sent with them again \
+                 until one changes or an hour has passed"
+            );
+            return Err(err);
+        }
+        let result = self
+            .first_login(codes_refused, |codes| {
+                *slot() = Some(RefusedLogin::new(&self.credentials, codes, None));
+            })
+            .await;
+        // Not reached when the caller cuts the attempt off: then the count of
+        // refused codes stays for the next one.
+        *slot() = match &result {
+            Err(err) if login_refused_for_good(err) => {
+                Some(RefusedLogin::new(&self.credentials, 0, Some(err)))
+            }
+            _ => None,
+        };
+        result
     }
 
     // C4 sweep (2026-07-15): `initialize_deferred` DELETED — dormant since
@@ -1495,8 +1588,11 @@ impl TokenManager {
         // instead of issuing a request that would invalidate this one.
         self.renew_generation
             .fetch_add(1, std::sync::atomic::Ordering::Release);
-        self.current_trigger
-            .note_token_obtained(TokenMethod::LoggedIn, &self.current_expiry_display());
+        self.current_trigger.note_token_obtained(
+            TokenMethod::LoggedIn,
+            &self.current_expiry_display(),
+            self.held_token(),
+        );
 
         // Cache for fast restart on crash recovery
         self.save_current_token_to_cache();
@@ -1599,8 +1695,11 @@ impl TokenManager {
         // renewal is exactly as much a new-token event as a mint is.
         self.renew_generation
             .fetch_add(1, std::sync::atomic::Ordering::Release);
-        self.current_trigger
-            .note_token_obtained(TokenMethod::Renewed, &self.current_expiry_display());
+        self.current_trigger.note_token_obtained(
+            TokenMethod::Renewed,
+            &self.current_expiry_display(),
+            self.held_token(),
+        );
 
         // Update cache for fast restart
         self.save_current_token_to_cache();
@@ -1699,6 +1798,9 @@ impl TokenManager {
         }
         self.current_trigger.set(trigger);
         let result = self.renew_or_mint().await;
+        if let Err(err) = &result {
+            self.note_failed_try(err);
+        }
         if reuse_recent_failure && let Err(err) = &result {
             // Stored redacted and bounded: the reason is logged again by
             // every socket that reuses it. The redaction keeps our own
@@ -2183,6 +2285,33 @@ impl TokenManager {
         }
     }
 
+    /// The token held now, for an event row: its end and its number.
+    fn held_token(&self) -> HeldToken {
+        let guard = self.token.load();
+        HeldToken {
+            expires_at_utc_nanos: guard
+                .as_ref()
+                .as_ref()
+                .and_then(|state| state.expires_at().timestamp_nanos_opt()),
+            generation: self.renew_generation(),
+        }
+    }
+
+    /// Stores one event that made no new token.
+    fn note_token_event(&self, note: TokenNote) {
+        self.current_trigger
+            .note_token_event(note, self.held_token());
+    }
+
+    /// Stores one try that got no token: put off by our own rules, or failed.
+    fn note_failed_try(&self, err: &ApplicationError) {
+        self.note_token_event(if is_deferred_renewal_failure(err) {
+            TokenNote::Deferred
+        } else {
+            TokenNote::Failed
+        });
+    }
+
     /// Returns the current token expiry as a display string (for logging).
     fn current_expiry_display(&self) -> String {
         let guard = self.token.load();
@@ -2400,9 +2529,12 @@ impl TokenManager {
                     reason: format!(
                         "a Dhan live-feed connection was told its login is no longer valid (Dhan \
                      code 807, 808 or 809) and both the renewal and a fresh login failed ({}). \
-                     The Dhan live feed cannot reconnect until a login is obtained; it keeps \
-                     retrying on its own",
-                        capture_rest_error_body(&rendered)
+                     The Dhan live feed cannot reconnect until a login is obtained. After code \
+                     807 or 809 it keeps retrying on its own. After code 808 each connection \
+                     stops trying after about {} minutes: if a message says a market data \
+                     connection has stopped, restart the app",
+                        capture_rest_error_body(&rendered),
+                        crate::websocket::pool_supervisor::AUTH_REJECT_EPISODE_MAX_MS / 60_000
                     ),
                 });
         }
@@ -2610,6 +2742,18 @@ fn totp_refused_by_dhan(err: &ApplicationError) -> bool {
                 .is_some_and(is_client_refusal_status))
 }
 
+/// Pure. The token saved on this box, unless it is the very one Dhan has just
+/// refused (then only a login helps).
+fn saved_token_unless_refused(
+    saved: Option<TokenState>,
+    refused: Option<&secrecy::SecretString>,
+) -> Option<TokenState> {
+    saved.filter(|saved| {
+        refused
+            .is_none_or(|refused| saved.access_token().expose_secret() != refused.expose_secret())
+    })
+}
+
 /// Pure. True iff [`TokenManager::initialize`] gave up because Dhan allows
 /// one login every 2 minutes. The caller owns the wait and must leave at
 /// least `DHAN_TOKEN_GENERATION_COOLDOWN_SECS` before it tries again.
@@ -2620,6 +2764,87 @@ pub fn is_mint_rate_limited(err: &ApplicationError) -> bool {
         ApplicationError::AuthenticationFailed { reason }
             if reason.starts_with(MINT_RATE_LIMITED_REASON_PREFIX)
     )
+}
+
+/// Pure. True iff the boot login failed for good: Dhan's own answer (on a 2xx,
+/// or on a 4xx other than 429) is permanent, or it still refuses the login code
+/// after every retry, or no code can be made from the saved secret. Our own
+/// lock refusal, the 2-minute limit, a request that never reached Dhan, a 5xx
+/// and a firewall's web page say nothing about the saved details.
+fn login_refused_for_good(err: &ApplicationError) -> bool {
+    let reason = match err {
+        ApplicationError::TotpGenerationFailed { .. } => return true,
+        ApplicationError::AuthenticationFailed { reason } => reason,
+        _ => return false,
+    };
+    let dhans_answer = reason.starts_with(MINT_DHAN_VERDICT_WRAPPER)
+        || reason
+            .strip_prefix(MINT_HTTP_STATUS_WRAPPER)
+            .is_some_and(|after| {
+                let page = after.to_ascii_lowercase();
+                is_client_refusal_status(after)
+                    && !page.contains("<html")
+                    && !page.contains("<!doctype")
+            });
+    dhans_answer && (is_permanent_auth_error(reason) || is_totp_error(reason))
+}
+
+/// The last boot login Dhan refused: the saved details it used, when, why.
+struct RefusedLogin {
+    /// Client id, PIN and TOTP secret; wiped on drop.
+    details: [secrecy::SecretString; 3],
+    at: std::time::Instant,
+    /// Login codes refused so far, while a retry is left.
+    codes_refused: u32,
+    /// Dhan's last word, once refused for good. Already redacted by the login
+    /// that failed.
+    for_good: Option<String>,
+}
+
+impl RefusedLogin {
+    fn new(
+        used: &DhanCredentials,
+        codes_refused: u32,
+        for_good: Option<&ApplicationError>,
+    ) -> Self {
+        Self {
+            details: [
+                used.client_id.clone(),
+                used.client_secret.clone(),
+                used.totp_secret.clone(),
+            ],
+            at: std::time::Instant::now(),
+            codes_refused,
+            for_good: for_good
+                .map(|err| super::mid_session_watchdog::reason_core(&err.to_string()).to_string()),
+        }
+    }
+
+    /// Whether the refused login used exactly these details.
+    fn used(&self, saved: &DhanCredentials) -> bool {
+        let saved = [&saved.client_id, &saved.client_secret, &saved.totp_secret];
+        self.details
+            .iter()
+            .zip(saved)
+            .all(|(used, saved)| used.expose_secret() == saved.expose_secret())
+    }
+
+    /// The error to return instead of a login with the same details, or `None`
+    /// when one may be sent: it was not refused for good, or an hour ago.
+    fn hold(&self, now: std::time::Instant) -> Option<ApplicationError> {
+        let ago_secs = now.saturating_duration_since(self.at).as_secs();
+        let answer = self
+            .for_good
+            .as_ref()
+            .filter(|_| ago_secs < REFUSED_LOGIN_HOLD_SECS)?;
+        Some(ApplicationError::AuthenticationFailed {
+            reason: format!(
+                "login held back: these saved login details were refused {} min ago; no login is \
+                 sent until one of them changes or an hour has passed (the answer was: {answer})",
+                ago_secs / 60
+            ),
+        })
+    }
 }
 
 /// Returns `true` if the error is Dhan's token generation rate limit.
@@ -2838,6 +3063,99 @@ mod tests {
         let mut registered = SHARED_TOKEN_OUTCOMES.to_vec();
         registered.sort_unstable();
         assert_eq!(counted, registered);
+    }
+
+    /// The takeover arms at start each store their event after they commit to
+    /// the token and before they return it. They need the cloud, so the call
+    /// sites are pinned here; the rows are tested in `token_install_record`.
+    #[test]
+    fn test_initialize_stores_an_event_for_every_token_it_takes_over() {
+        let src = include_str!("token_manager.rs");
+        let start = src.find("pub async fn initialize(").expect("fn exists");
+        let end = src[start..]
+            .find("async fn first_login(")
+            .expect("the next fn follows");
+        let body = &src[start..start + end];
+        let mut from = 0;
+        for (log, note) in [
+            (
+                "adopted the SHARED Dhan token from SSM and VERIFIED",
+                "TokenNote::SharedAdopted)",
+            ),
+            (
+                "adopted the SHARED Dhan token from SSM WITHOUT",
+                "TokenNote::SharedAdoptedUnverified)",
+            ),
+            ("using cached token — VERIFIED", "TokenNote::SavedAdopted)"),
+        ] {
+            let at = from + body[from..].find(log).expect("the takeover log line");
+            let arm_end = at + body[at..].find("return Ok(manager)").expect("the return");
+            assert!(body[at..arm_end].contains(note), "{log}: no {note}");
+            from = arm_end;
+        }
+        assert_eq!(
+            body.matches("return Ok(manager)").count(),
+            3,
+            "a new way to return a token needs its own event"
+        );
+    }
+
+    /// A renewal that is put off, one that fails and one that works each leave
+    /// one row; a reused failure leaves none.
+    #[tokio::test]
+    async fn test_renew_with_fallback_since_stores_failed_deferred_and_renewed_events() {
+        use tickvault_storage::token_event_audit_persistence::TokenEventSender;
+
+        let held = || {
+            Some(TokenState::from_response(&DhanAuthResponseData {
+                access_token: "old-jwt".to_string(),
+                token_type: "Bearer".to_string(),
+                expires_in: 86400,
+            }))
+        };
+        let (sender, mut rows) = TokenEventSender::channel(16);
+        let with_rows = |mut manager: Arc<TokenManager>| {
+            Arc::get_mut(&mut manager)
+                .expect("the only holder")
+                .current_trigger = CurrentTrigger::with_rows(Some(sender.clone()));
+            manager
+        };
+
+        let (url, _, server) = start_counting_mock_server(r#"{"unexpected":true}"#).await;
+        let manager = with_rows(make_mock_manager(&url, &url, held()));
+        assert!(manager.force_renewal_unless_replaced(0).await.is_err());
+        let row = rows.try_recv().expect("the failure is stored");
+        assert_eq!(
+            (row.trigger, row.method, row.outcome),
+            ("stale_credential", "renew_or_login", "failed")
+        );
+        assert!(row.expires_at_ist_nanos.is_some(), "the old token is held");
+        assert_eq!(row.generation, 0);
+
+        // Reused: no request was made, so no second row.
+        assert!(manager.force_renewal_unless_replaced(0).await.is_err());
+        assert!(rows.try_recv().is_err());
+
+        // Our own login cooldown now holds the next try back.
+        assert!(manager.force_renewal().await.is_err());
+        let row = rows.try_recv().expect("the deferral is stored");
+        assert_eq!((row.trigger, row.outcome), ("explicit", "deferred"));
+        server.abort();
+
+        let (url, server) = start_mock_server(
+            200,
+            r#"{"dhanClientId":"test","accessToken":"renewed-jwt","expiryTime":"2026-03-02T13:00:00+05:30"}"#,
+        )
+        .await;
+        let manager = with_rows(make_mock_manager(&url, &url, held()));
+        manager.force_renewal().await.expect("the renewal works");
+        let row = rows.try_recv().expect("the new token is stored");
+        assert_eq!(
+            (row.trigger, row.method, row.outcome, row.generation),
+            ("explicit", "renewed", "renewed", 1)
+        );
+        assert!(rows.try_recv().is_err());
+        server.abort();
     }
 
     /// A token got in the middle of the day used to leave no line and no
@@ -3184,7 +3502,7 @@ mod tests {
         ])
         .await;
         let manager = make_mock_manager("http://127.0.0.1:1", &url, None);
-        let err = tokio::time::timeout(Duration::from_secs(30), manager.first_login())
+        let err = tokio::time::timeout(Duration::from_secs(30), manager.first_login(0, |_| ()))
             .await
             .expect("no wait inside the login")
             .expect_err("a rate limit is not a login");
@@ -3192,6 +3510,27 @@ mod tests {
         assert!(err.to_string().contains("once every 2 minutes"), "{err}");
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
         server.abort();
+    }
+
+    /// Regression (24 Dec 2026 audit): after a failed publish SSM holds a dead
+    /// token and the disk the live one, and a restart threw the live one away
+    /// and logged in again. Only the very token Dhan refused is ruled out.
+    #[test]
+    fn test_regression_saved_token_unless_refused_keeps_a_different_token() {
+        let saved = || {
+            Some(TokenState::from_response(&DhanAuthResponseData {
+                access_token: "live-jwt".to_string(),
+                token_type: "Bearer".to_string(),
+                expires_in: 86_400,
+            }))
+        };
+        let refused = |jwt: &str| secrecy::SecretString::from(jwt.to_string());
+        let kept = saved_token_unless_refused(saved(), Some(&refused("dead-jwt")))
+            .expect("a different token is tried");
+        assert_eq!(kept.access_token().expose_secret(), "live-jwt");
+        assert!(saved_token_unless_refused(saved(), Some(&refused("live-jwt"))).is_none());
+        assert!(saved_token_unless_refused(saved(), None).is_some());
+        assert!(saved_token_unless_refused(None, None).is_none());
     }
 
     #[test]
@@ -3208,6 +3547,285 @@ mod tests {
         )));
     }
 
+    /// Regression (24 Dec 2026 audit): a wrong PIN was sent again every five
+    /// minutes all day, with a Critical message each time (`first_login` sends
+    /// it). Same details: one login. A changed detail or an hour: the next.
+    #[tokio::test]
+    async fn test_regression_first_login_unless_refused_sends_a_refused_login_once() {
+        for (body, logins) in [
+            (r#"{"status":"error","message":"Invalid Pin"}"#, 1),
+            (TOTP_REFUSED, TOTP_MAX_RETRIES as usize + 1),
+        ] {
+            let (url, hits, server) = start_scripted_server(vec![body.to_string()]).await;
+            let sent = || hits.load(std::sync::atomic::Ordering::SeqCst);
+            let slot = std::sync::Mutex::new(None);
+            for round in 0..10 {
+                // As the app does: a new manager on every try.
+                let manager = make_mock_manager("http://127.0.0.1:1", &url, None);
+                let err = manager
+                    .first_login_unless_refused(&slot)
+                    .await
+                    .expect_err("refused");
+                assert_eq!(sent(), logins, "round {round}: {body}");
+                assert_eq!(
+                    err.to_string().contains("login held back"),
+                    round > 0,
+                    "{err}"
+                );
+                assert!(!is_mint_rate_limited(&err));
+            }
+
+            // Each detail counts: a corrected one is tried at once.
+            for detail in 0..3 {
+                let mut fixed = make_mock_manager("http://127.0.0.1:1", &url, None);
+                let own = &mut Arc::get_mut(&mut fixed).expect("unique").credentials;
+                match detail {
+                    0 => own.client_id = secrecy::SecretString::from("other-id".to_string()),
+                    1 => own.client_secret = secrecy::SecretString::from("654321".to_string()),
+                    _ => {
+                        own.totp_secret = secrecy::SecretString::from(
+                            "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP".to_string(),
+                        );
+                    }
+                }
+                let before = sent();
+                assert!(fixed.first_login_unless_refused(&slot).await.is_err());
+                assert_eq!(sent(), before + logins, "detail {detail}");
+            }
+
+            // Unchanged details are tried again after an hour, not before.
+            let manager = make_mock_manager("http://127.0.0.1:1", &url, None);
+            assert!(manager.first_login_unless_refused(&slot).await.is_err());
+            let before = sent();
+            let refused_at = |ago: u64| {
+                let mut held = slot.lock().expect("slot");
+                held.as_mut().expect("a refused login is kept").at = std::time::Instant::now()
+                    .checked_sub(Duration::from_secs(ago))
+                    .expect("the clock is past the hour");
+            };
+            refused_at(REFUSED_LOGIN_HOLD_SECS - 60);
+            assert!(manager.first_login_unless_refused(&slot).await.is_err());
+            assert_eq!(sent(), before, "still held");
+            refused_at(REFUSED_LOGIN_HOLD_SECS);
+            assert!(manager.first_login_unless_refused(&slot).await.is_err());
+            assert_eq!(sent(), before + logins, "tried after the hour");
+            server.abort();
+        }
+    }
+
+    /// A login that works leaves nothing held, and the boot path is wired to
+    /// the process-wide slot.
+    #[tokio::test]
+    async fn test_first_login_unless_refused_clears_on_success_and_is_wired() {
+        let fixture = crate::test_support::ssm::FailureFixture::new();
+        fixture
+            .scope(async {
+                let (url, _hits, server) = start_scripted_server(vec![minted_body()]).await;
+                let manager = make_mock_manager("http://127.0.0.1:1", &url, None);
+                let mut old = RefusedLogin::new(
+                    &manager.credentials,
+                    0,
+                    Some(&ApplicationError::AuthenticationFailed {
+                        reason: "Dhan auth error: Invalid Pin".to_string(),
+                    }),
+                );
+                old.at = old
+                    .at
+                    .checked_sub(Duration::from_secs(REFUSED_LOGIN_HOLD_SECS))
+                    .expect("the clock is past the hour");
+                let slot = std::sync::Mutex::new(Some(old));
+                manager
+                    .first_login_unless_refused(&slot)
+                    .await
+                    .expect("Dhan takes it now");
+                assert!(slot.lock().expect("slot").is_none());
+                server.abort();
+            })
+            .await;
+
+        let src = include_str!("token_manager.rs");
+        let start = src.find("pub async fn initialize(").expect("fn exists");
+        let len = src[start..].find("async fn first_login(").expect("next fn");
+        let body = &src[start..start + len];
+        assert!(body.contains(".first_login_unless_refused(&REFUSED_BOOT_LOGIN)"));
+        assert!(!body.contains(".first_login("), "no login past the hold");
+        // A held try writes the DH-901 line, or its alarm says "recovered"
+        // while nobody is logged in.
+        let hold = src
+            .split_once("if let Some(err) = held {")
+            .and_then(|(_, rest)| rest.split_once("return Err(err);"))
+            .map(|(arm, _)| arm)
+            .expect("the held arm");
+        assert!(hold.contains("error!(") && hold.contains("Dh901InvalidAuth.code_str()"));
+    }
+
+    #[test]
+    fn test_login_refused_for_good_is_dhans_answer_only() {
+        let auth = |reason: &str| ApplicationError::AuthenticationFailed {
+            reason: reason.to_string(),
+        };
+        for refused in [
+            "Dhan auth error: Invalid Pin",
+            "Dhan auth error: account blocked",
+            "Dhan auth error: Invalid TOTP",
+            "generateAccessToken HTTP 400 Bad Request url=x body={\"message\":\"Invalid Pin\"}",
+        ] {
+            assert!(login_refused_for_good(&auth(refused)), "{refused}");
+        }
+        for other in [
+            "RESILIENCE-03: instance lock not held — generateAccessToken mint refused",
+            "mint-rate-limited: Dhan auth error: Token can be generated once every 2 minutes",
+            "generateAccessToken request failed: connection reset",
+            "generateAccessToken HTTP 502 Bad Gateway url=x body=blocked",
+            "generateAccessToken HTTP 503 Service Unavailable url=x body=Invalid TOTP",
+            "generateAccessToken HTTP 403 Forbidden url=x body=<!DOCTYPE html><title>You have \
+             been blocked</title>",
+            "shutdown during auth retry",
+        ] {
+            assert!(!login_refused_for_good(&auth(other)), "{other}");
+        }
+        assert!(login_refused_for_good(
+            &ApplicationError::TotpGenerationFailed {
+                reason: "invalid base32 secret".to_string(),
+            }
+        ));
+    }
+
+    /// A slow Dhan: the caller's 90 s limit cuts the attempt off before the
+    /// last code is refused. The next attempt goes on counting, so the
+    /// Critical is sent once and the login is then held; without the count
+    /// every attempt would end in silence.
+    #[tokio::test]
+    async fn test_a_login_cut_off_between_codes_keeps_the_count_of_refused_ones() {
+        // Refuses every code but the third, which it never answers.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let (stuck_tx, stuck_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut open = Vec::new();
+            for n in 0..=TOTP_MAX_RETRIES {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut buf = vec![0u8; 4096];
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+                if n == TOTP_MAX_RETRIES {
+                    open.push(stream);
+                    continue;
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{TOTP_REFUSED}",
+                    TOTP_REFUSED.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+            let _ = stuck_tx.send(());
+            std::future::pending::<()>().await;
+            drop(open);
+        });
+        let slot = std::sync::Mutex::new(None);
+        let manager = make_mock_manager("http://127.0.0.1:1", &url, None);
+        tokio::select! {
+            result = manager.first_login_unless_refused(&slot) => {
+                unreachable!("the last code is never answered: {result:?}")
+            }
+            _ = stuck_rx => {}
+        }
+        server.abort();
+        let kept = slot
+            .lock()
+            .expect("slot")
+            .as_ref()
+            .map(|refused| (refused.codes_refused, refused.for_good.is_some()));
+        assert_eq!(kept, Some((TOTP_MAX_RETRIES, false)));
+
+        // Another saved secret has all its own retries.
+        let (url, hits, server) = start_scripted_server(vec![TOTP_REFUSED.to_string()]).await;
+        let sent = || hits.load(std::sync::atomic::Ordering::SeqCst);
+        let mut fixed = make_mock_manager("http://127.0.0.1:1", &url, None);
+        Arc::get_mut(&mut fixed)
+            .expect("unique")
+            .credentials
+            .totp_secret =
+            secrecy::SecretString::from("JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP".to_string());
+        let other = std::sync::Mutex::new(slot.lock().expect("slot").as_ref().map(|refused| {
+            RefusedLogin {
+                details: refused.details.clone(),
+                at: refused.at,
+                codes_refused: refused.codes_refused,
+                for_good: None,
+            }
+        }));
+        assert!(fixed.first_login_unless_refused(&other).await.is_err());
+        assert_eq!(sent(), TOTP_MAX_RETRIES as usize + 1);
+
+        // The same details: one more refused code is the last one.
+        let manager = make_mock_manager("http://127.0.0.1:1", &url, None);
+        for _ in 0..3 {
+            assert!(manager.first_login_unless_refused(&slot).await.is_err());
+            assert_eq!(sent(), TOTP_MAX_RETRIES as usize + 2, "then held");
+        }
+        server.abort();
+    }
+
+    /// Regression (24 Dec 2026 audit): one refused login code, fixed by the
+    /// next one, sent a Critical message and an SMS. While a retry is left the
+    /// message is the Low one; the Critical stays for when none is.
+    #[test]
+    fn test_regression_a_refused_code_is_critical_only_when_no_retry_is_left() {
+        let src = include_str!("token_manager.rs");
+        let start = src.find("async fn first_login(").expect("fn exists");
+        let branch = &src[start..];
+        let branch = &branch[branch.find("if is_totp_error(&reason) {").expect("branch")..];
+        let branch = &branch[..branch.find("continue;").expect("retry ends the branch")];
+        let (used_up, retry) = branch
+            .split_once("return Err(err);")
+            .expect("the retries run out first");
+        assert!(used_up.contains("if totp_retries > TOTP_MAX_RETRIES {"));
+        assert!(used_up.contains("NotificationEvent::AuthenticationFailed {"));
+        assert!(retry.contains("NotificationEvent::AuthenticationTransientFailure {"));
+        assert!(!retry.contains("NotificationEvent::AuthenticationFailed"));
+
+        let low = NotificationEvent::AuthenticationTransientFailure {
+            attempt: 1,
+            reason: "Dhan refused the login code (retry 1/2)".to_string(),
+            next_retry_ms: 30_000,
+        };
+        assert_eq!(low.severity(), crate::notification::events::Severity::Low);
+        assert!(!low.copies_to_sms());
+    }
+
+    /// The login-failed message says what happens after each code, with the
+    /// limit the sockets really use.
+    #[test]
+    fn test_regression_the_login_failed_page_says_808_needs_a_restart() {
+        use crate::websocket::pool_supervisor::AUTH_REJECT_EPISODE_MAX_MS;
+        const {
+            assert!(
+                AUTH_REJECT_EPISODE_MAX_MS.is_multiple_of(60_000)
+                    && AUTH_REJECT_EPISODE_MAX_MS >= 120_000,
+                "the text says whole minutes"
+            );
+        }
+        let src = include_str!("token_manager.rs");
+        let start = src
+            .find("pub async fn force_renewal_unless_replaced")
+            .expect("fn exists");
+        let len = src[start..]
+            .find("pub fn next_renewal_at")
+            .expect("the next fn follows");
+        let text = src[start..start + len].replace('\\', " ");
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        for said in [
+            "After code 807 or 809 it keeps retrying on its own.",
+            "After code 808 each connection stops trying after about {} minutes:",
+            "connection has stopped, restart the app",
+            "AUTH_REJECT_EPISODE_MAX_MS / 60_000",
+        ] {
+            assert!(text.contains(said), "{said}");
+        }
+        assert!(!text.contains("obtained; it keeps retrying"));
+    }
+
     /// The boot login tries again with the next step's code and then adopts
     /// the token; it gives up after TOTP_MAX_RETRIES.
     #[tokio::test]
@@ -3219,7 +3837,12 @@ mod tests {
                     start_scripted_server(vec![TOTP_REFUSED.to_string(), minted_body()]).await;
                 let manager = make_mock_manager("http://127.0.0.1:1", &url, None);
                 let _ = totp_generator::take_code_waits();
-                manager.first_login().await.expect("the next code works");
+                let counted = std::sync::Mutex::new(Vec::new());
+                manager
+                    .first_login(0, |codes| counted.lock().expect("counts").push(codes))
+                    .await
+                    .expect("the next code works");
+                assert_eq!(*counted.lock().expect("counts"), [1]);
                 assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
                 let waits = totp_generator::take_code_waits();
                 assert!(!waits.is_empty());
@@ -3230,7 +3853,7 @@ mod tests {
 
         let (url, hits, server) = start_scripted_server(vec![TOTP_REFUSED.to_string()]).await;
         let manager = make_mock_manager("http://127.0.0.1:1", &url, None);
-        assert!(manager.first_login().await.is_err());
+        assert!(manager.first_login(0, |_| ()).await.is_err());
         assert_eq!(
             hits.load(std::sync::atomic::Ordering::SeqCst),
             TOTP_MAX_RETRIES as usize + 1
@@ -5966,7 +6589,7 @@ mod tests {
     /// 1. `TOKEN_SWEEP_STALENESS_THRESHOLD_SECS` constant is i64 and
     ///    compatible with `force_renewal_if_stale`'s signature (catches
     ///    accidental u64 / i32 type drift).
-    /// 2. The sweep cadence (4h) is documented in `constants.rs` and
+    /// 2. The sweep cadence (4h) and threshold (4h30) are documented in `constants.rs` and
     ///    cannot silently drift.
     #[tokio::test]
     async fn test_token_sweep_threshold_constant_matches_force_renewal_signature() {
@@ -5979,12 +6602,12 @@ mod tests {
             4 * 3600,
             "token sweep cadence must remain 4h to keep worst-case staleness bounded"
         );
-        // The staleness threshold is 4h, matching the WS-wake call sites
-        // (main/depth/order WS) per AUTH-GAP-03.
+        // The staleness threshold is 4h30: above the 4h line of the
+        // token-remaining-low alarm, so the sweep renews before it rings.
         assert_eq!(
             TOKEN_SWEEP_STALENESS_THRESHOLD_SECS,
-            4 * 3600,
-            "sweep threshold must match the WS-wake AUTH-GAP-03 threshold for uniform behaviour"
+            4 * 3600 + 1800,
+            "the sweep must renew before the 4h alarm line is crossed"
         );
 
         // The sweep call itself: pass the constant directly. If the

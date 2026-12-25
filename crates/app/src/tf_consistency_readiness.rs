@@ -291,7 +291,7 @@ async fn wait_for_first_sweep(wait: std::time::Duration) -> Option<(u32, u32)> {
 /// earlier process captured: no saved-frame replay is running, no spilled bar
 /// of the day is waiting, and every candle table has applied its log. That is
 /// an evening restart, where nothing is left to seal. O(spill files + tables).
-async fn settled_without_a_sweep(
+pub(crate) async fn settled_without_a_sweep(
     client: &reqwest::Client,
     exec_url: &str,
     date: chrono::NaiveDate,
@@ -401,7 +401,10 @@ pub async fn wait_for_sealed_candles(
                     // the target and the drain and spill barriers hold: no
                     // target bucket ends between the target and the hourly
                     // bar's 16:15, so a later sweep seals nothing the run
-                    // judges. Dropped whenever a barrier fails again.
+                    // judges. An official closing price can still rewrite a
+                    // stock's last bars after this; the run reads a bar that
+                    // differs twice (`tf_consistency_boot::recheck`).
+                    // Dropped whenever a barrier fails again.
                     let snap =
                         snapshot.get_or_insert_with(|| snapshot_sequencer_txns(&tables, &rows));
                     if !tables_applied(snap, &rows) {
@@ -418,7 +421,8 @@ pub async fn wait_for_sealed_candles(
                     reason = reason.as_str(),
                     sealed_through_secs_of_day = sealed,
                     "tf_consistency: candles not final by the wait deadline — \
-                     buckets past the sealed floor are skipped, the rest judged"
+                     buckets past the sealed floor are skipped, and the run is \
+                     never a pass"
                 );
             }
             return TfReadiness {

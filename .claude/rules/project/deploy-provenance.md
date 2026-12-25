@@ -76,6 +76,15 @@ terraform outputs: portal_git_sha + binary_git_sha_ssm_param
   `treat_missing_data = "ignore"`, and the watchdog publishes nothing on a
   weekend, NSE holiday or Muhurat date. Missing data still never pages, and
   it no longer turns a Friday ALARM into a false Saturday "recovered".)*
+- **Pinned version (2026-12-25, owner Quote 69 row 11).** An install from a
+  release tag also writes its commit to
+  `/tickvault/prod/deploy/pinned-git-sha`; deploying main by hand (not a merge
+  or an automatic retry) writes `none`. While a commit is stored, automatic
+  runs of `deploy-aws.yml` install nothing, the after-close job leaves it
+  (it reads the run history, not the note), and the watchdog dispatches
+  nothing, publishes no mismatch metric and says so once a day at 08:50.
+  Limit: a tag on a commit from before this change runs that commit's own
+  workflow, which writes no note.
 - The watchdog **skips** publishing when either SHA is unknown — no false
   signal on uncertainty (mirrors the `is_stale` no-false-OK contract).
 - When the deploy-provenance-blind alarm fires, check `binary_sha_known` and

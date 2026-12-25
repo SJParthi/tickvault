@@ -8,7 +8,7 @@
 #   scripts/triage/rollback.sh <fix_name> <correlation_id> [--dry-run]
 #
 # Example:
-#   scripts/triage/rollback.sh auto-fix-rotate-token rotate-token-1234-567
+#   scripts/triage/rollback.sh auto-fix-drain-spill drain-spill-1234-567
 #
 # The dispatcher looks up scripts/<fix_name>-rollback.sh and runs it.
 # Every M3 auto-fix script MUST have a matching *-rollback.sh pair

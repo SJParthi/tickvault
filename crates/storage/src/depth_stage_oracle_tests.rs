@@ -519,8 +519,8 @@ fn test_parked_staged_batch_spills_the_legacy_bytes_at_shutdown() {
     assert_eq!(got, legacy.buffer.as_bytes());
 }
 
-/// The drain's INLINE spill (the rescue queue full, rows the WAL holds but
-/// the deferral check refuses, nothing parkable) writes the staged rows as
+/// The drain's INLINE spill (the rescue queue and the park both full, rows the
+/// deferral check refuses) writes the staged rows as
 /// text first and spills exactly the legacy bytes; the pins stay with the
 /// batch (never dropped on the drain).
 #[test]
@@ -539,8 +539,10 @@ fn test_inline_spill_of_staged_rows_writes_the_legacy_bytes() {
     let mut seq = 500_i64;
     let mut queued = Vec::new();
     // Every row carries a capture sequence and nothing is marked unbacked,
-    // so a full rescue queue cannot park the third batch: it spills inline.
-    for round in 0..3_i64 {
+    // but the check refuses the deferral: two batches queue, eight park, and
+    // the last one has no room left, so it spills inline.
+    let rounds = DEPTH_RESCUE_QUEUE_DEPTH + DEPTH_PARKED_RESCUE_MAX_BATCHES + 1;
+    for round in 0..rounds as i64 {
         for k in 0..6_i64 {
             for side in [DEPTH_SIDE_BID, DEPTH_SIDE_ASK] {
                 seq += 1;
@@ -562,17 +564,23 @@ fn test_inline_spill_of_staged_rows_writes_the_legacy_bytes() {
         assert!(!w.pending_unbacked());
         assert!(w.discard_pending() > 0);
     }
-    assert!(w.parked_rescue.is_empty(), "nothing was parkable");
+    assert_eq!(w.parked_rescue.len(), DEPTH_PARKED_RESCUE_MAX_BATCHES);
     assert!(w.staged.is_empty(), "the inline arm cleared the rows");
     assert!(w.staged.pin_count() > 0, "the drain kept the pins");
-    while let Ok(b) = rescue_rx.try_recv() {
-        queued.extend_from_slice(&rescue_batch_bytes(&b));
-        release_floor(b);
+    loop {
+        while let Ok(b) = rescue_rx.try_recv() {
+            queued.extend_from_slice(&rescue_batch_bytes(&b));
+            release_floor(b);
+        }
+        if w.parked_rescue.is_empty() {
+            break;
+        }
+        w.flush().expect("nothing pending; the park is handed on");
     }
     let inline = read_v2_spill_dir(&spill);
     let _ = std::fs::remove_dir_all(&spill);
     publish_candle_contract_labels(CandleContractLabels::default());
-    assert!(!inline.is_empty(), "the third batch was spilled inline");
+    assert!(!inline.is_empty(), "the last batch was spilled inline");
     let mut got = queued;
     got.extend_from_slice(&inline);
     assert_eq!(got, legacy.buffer.as_bytes());

@@ -190,6 +190,12 @@ pub const COLD_FILE_UPLOAD_OK_COUNTER: &str = "tv_cold_file_upload_ok_total";
 /// Counter: spill / quarantine file attempts that ended without a marker,
 /// labelled `set`.
 pub const COLD_FILE_UPLOAD_FAILED_COUNTER: &str = "tv_cold_file_upload_failed_total";
+/// Counter: files a pass left out because this box could not read them,
+/// labelled `set` (`wal` for the WAL pass), once per file per pass. Local
+/// Prometheus only: such a file says nothing about the bucket, so it is not in
+/// the failed counters the cold-backup page reads (2026-12-25, noise lock
+/// §2.26 row 7). Each file is named once per start in the log.
+pub const UNREADABLE_FILES_COUNTER: &str = "tv_raw_upload_unreadable_files_total";
 /// Gauge: spill / quarantine files still without a valid marker after the
 /// last pass, labelled `set`.
 pub const COLD_FILE_UPLOAD_BACKLOG_GAUGE: &str = "tv_cold_file_upload_backlog_files";
@@ -960,6 +966,25 @@ struct PreparedSegment {
     gzip_sha256_hex: String,
 }
 
+/// The disk refused this file: open, stat or read returned an error. Kept
+/// apart from every other way a preparation can fail, because only this one is
+/// left out of the cold-backup page.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+struct FileUnreadable(std::io::Error);
+
+/// Wraps an open, stat or read error of one file. A process out of handles or
+/// memory, or an interrupted call, says nothing about the file, so it stays an
+/// ordinary failure.
+fn file_read_error(err: std::io::Error) -> anyhow::Error {
+    match err.raw_os_error() {
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM | libc::EINTR | libc::EAGAIN) => {
+            anyhow::Error::new(err)
+        }
+        _ => anyhow::Error::new(FileUnreadable(err)),
+    }
+}
+
 /// Reads `file` to its end into `sink`, hashing it on the way. Returns the
 /// bytes read. O(bytes).
 fn copy_hashed<W: Write>(
@@ -971,7 +996,10 @@ fn copy_hashed<W: Write>(
     let mut chunk = vec![0u8; READ_CHUNK_BYTES];
     let mut len: u64 = 0;
     loop {
-        let n = file.read(&mut chunk).context("read the segment")?;
+        let n = file
+            .read(&mut chunk)
+            .map_err(file_read_error)
+            .context("read the segment")?;
         if n == 0 {
             return Ok(len);
         }
@@ -1014,8 +1042,13 @@ fn digest_of<R: Read>(mut reader: R, max_len: u64) -> Result<(u64, [u8; 32])> {
 /// Runs inside `spawn_blocking`.
 fn prepare_segment(path: &Path, stored_as: StoredAs) -> Result<PreparedSegment> {
     use sha2::Digest as _;
-    let mut file = std::fs::File::open(path).context("open the segment")?;
-    let meta = file.metadata().context("stat the segment")?;
+    let mut file = std::fs::File::open(path)
+        .map_err(file_read_error)
+        .context("open the segment")?;
+    let meta = file
+        .metadata()
+        .map_err(file_read_error)
+        .context("stat the segment")?;
     let raw_mtime_secs = meta
         .modified()
         .ok()
@@ -1062,7 +1095,9 @@ fn prepare_segment(path: &Path, stored_as: StoredAs) -> Result<PreparedSegment> 
             "gzip round trip does not reproduce the segment ({check_len} bytes back, {raw_len} read)"
         );
     }
-    let meta_now = std::fs::metadata(path).context("re-stat the segment")?;
+    let meta_now = std::fs::metadata(path)
+        .map_err(file_read_error)
+        .context("re-stat the segment")?;
     let len_now = meta_now.len();
     if len_now != raw_len {
         anyhow::bail!("segment changed length while it was read ({raw_len} -> {len_now})");
@@ -1308,9 +1343,15 @@ async fn copy_verified<S: ColdObjectStore>(
     };
     let mut prepared = match tokio::task::spawn_blocking(prepare).await {
         Ok(Ok(p)) => p,
-        Ok(Err(err)) => {
+        Ok(Err(err)) if err.is::<FileUnreadable>() => {
             return Err(SegmentOutcome::Unreadable {
                 reason: format!("the file could not be read on this box: {err:#}"),
+            });
+        }
+        // The file can be read, so this is an ordinary failed copy.
+        Ok(Err(err)) => {
+            return Err(SegmentOutcome::Failed {
+                reason: format!("the file could not be prepared for upload: {err:#}"),
             });
         }
         Err(err) => {
@@ -1935,7 +1976,12 @@ pub struct UploadPassSummary {
     pub uploaded: usize,
     pub uploaded_sidecar: usize,
     pub reused: usize,
+    /// Files that ended with no marker: store failures, time-outs and the
+    /// `unreadable` ones.
     pub failed: usize,
+    /// How many of `failed` could not be read on this box: the store was
+    /// asked nothing about them.
+    pub unreadable: usize,
     /// Files still without a valid marker when the pass ended.
     pub backlog_after: usize,
     /// The pass stopped after [`MAX_CONSECUTIVE_FAILURES`] S3 time-outs in a
@@ -1951,6 +1997,13 @@ impl UploadPassSummary {
         self.uploaded + self.uploaded_sidecar + self.reused
     }
 
+    /// Failures the cold-backup page counts: every one but the files this box
+    /// could not read.
+    #[must_use]
+    pub const fn copy_failures(&self) -> usize {
+        self.failed.saturating_sub(self.unreadable)
+    }
+
     /// Field-wise sum, for a caller that runs several sets.
     #[must_use]
     pub const fn plus(self, other: Self) -> Self {
@@ -1959,6 +2012,7 @@ impl UploadPassSummary {
             uploaded_sidecar: self.uploaded_sidecar + other.uploaded_sidecar,
             reused: self.reused + other.reused,
             failed: self.failed + other.failed,
+            unreadable: self.unreadable + other.unreadable,
             backlog_after: self.backlog_after + other.backlog_after,
             store_unreachable: self.store_unreachable || other.store_unreachable,
         }
@@ -2070,28 +2124,57 @@ impl PassKind<'_> {
     }
 }
 
+/// Whether `outcome` says only that the file is no longer at `path`. Replay,
+/// settle, promote and the spill replay rename files between the folders a
+/// pass has already listed.
+fn left_its_folder(outcome: &SegmentOutcome, path: &Path) -> bool {
+    matches!(outcome, SegmentOutcome::Unreadable { .. })
+        && crate::off_worker::off_worker(|| matches!(path.try_exists(), Ok(false)))
+}
+
+/// Where the WAL segment listed as `cand` sits now, `None` when it is in no
+/// folder a WAL pass scans. O(folders).
+fn moved_segment(cand: &Candidate) -> Option<PathBuf> {
+    let name = cand.path.file_name()?;
+    wal_scan_dirs(cand.markers.parent()?)
+        .into_iter()
+        .map(|scan| scan.dir.join(name))
+        .find(|path| path.is_file())
+}
+
 /// Uploads one candidate the way its pass kind needs. `packing` is asked for
 /// each WAL segment as its turn comes, so a pass that runs into the session
-/// stops packing there.
+/// stops packing there. A WAL segment moved since the listing is uploaded from
+/// where it is now. `None`: the file is not where it was listed, so nothing
+/// was tried; the next pass lists it again.
 async fn upload_candidate<S: ColdObjectStore>(
     store: &S,
     kind: PassKind<'_>,
     cand: &Candidate,
     packing: &(dyn Fn() -> Packing + Send + Sync),
-) -> SegmentOutcome {
+) -> Option<SegmentOutcome> {
     match kind {
-        PassKind::Wal => upload_segment(store, &cand.markers, &cand.path, packing()).await,
+        PassKind::Wal => {
+            let outcome = upload_segment(store, &cand.markers, &cand.path, packing()).await;
+            if !left_its_folder(&outcome, &cand.path) {
+                return Some(outcome);
+            }
+            let now_at = crate::off_worker::off_worker(|| moved_segment(cand))?;
+            let outcome = upload_segment(store, &cand.markers, &now_at, packing()).await;
+            (!left_its_folder(&outcome, &now_at)).then_some(outcome)
+        }
         PassKind::Files(set) => {
             let Some(name) = cand.path.file_name().and_then(|n| n.to_str()) else {
-                return SegmentOutcome::Failed {
+                return Some(SegmentOutcome::Failed {
                     reason: "file path has no file name".to_string(),
-                };
+                });
             };
             let mtime = crate::off_worker::off_worker(|| {
                 std::fs::metadata(&cand.path).map_or(0, |m| mtime_secs_of(&m))
             });
             let key = cold_file_key(set.prefix, name, mtime);
-            upload_file(store, &cand.markers, &cand.path, &key).await
+            let outcome = upload_file(store, &cand.markers, &cand.path, &key).await;
+            (!left_its_folder(&outcome, &cand.path)).then_some(outcome)
         }
     }
 }
@@ -2152,15 +2235,18 @@ async fn run_wal_pass_with<S: ColdObjectStore>(
     )
     .await;
     metrics::counter!(RAW_UPLOAD_OK_COUNTER).increment(summary.marked() as u64);
-    metrics::counter!(RAW_UPLOAD_FAILED_COUNTER).increment(summary.failed as u64);
+    metrics::counter!(RAW_UPLOAD_FAILED_COUNTER).increment(summary.copy_failures() as u64);
+    metrics::counter!(UNREADABLE_FILES_COUNTER, "set" => WAL_SET_LABEL)
+        .increment(summary.unreadable as u64);
     // APPROVED: cast — a segment count, far below f64 precision loss.
     #[allow(clippy::cast_precision_loss)] // APPROVED: segment count
     metrics::gauge!(RAW_UPLOAD_BACKLOG_GAUGE).set(summary.backlog_after as f64);
-    if let Some(first) = first_failure {
+    if let Some(first) = first_failure.filter(|_| summary.copy_failures() > 0) {
         error!(
             code = ErrorCode::StorageGap04S3ArchiveFailed.code_str(),
             source = "raw_frame_upload",
             failed = summary.failed,
+            unreadable = summary.unreadable,
             marked = summary.marked(),
             backlog = summary.backlog_after,
             bucket = %store.bucket_name(),
@@ -2238,17 +2324,20 @@ async fn run_file_pass_with<S: ColdObjectStore>(
     metrics::counter!(COLD_FILE_UPLOAD_OK_COUNTER, "set" => set.label)
         .increment(summary.marked() as u64);
     metrics::counter!(COLD_FILE_UPLOAD_FAILED_COUNTER, "set" => set.label)
-        .increment(summary.failed as u64);
+        .increment(summary.copy_failures() as u64);
+    metrics::counter!(UNREADABLE_FILES_COUNTER, "set" => set.label)
+        .increment(summary.unreadable as u64);
     // APPROVED: cast — a file count, far below f64 precision loss.
     #[allow(clippy::cast_precision_loss)] // APPROVED: file count
     metrics::gauge!(COLD_FILE_UPLOAD_BACKLOG_GAUGE, "set" => set.label)
         .set(summary.backlog_after as f64);
-    if let Some(first) = first_failure {
+    if let Some(first) = first_failure.filter(|_| summary.copy_failures() > 0) {
         error!(
             code = ErrorCode::StorageGap04S3ArchiveFailed.code_str(),
             source = "cold_file_upload",
             set = set.label,
             failed = summary.failed,
+            unreadable = summary.unreadable,
             marked = summary.marked(),
             backlog = summary.backlog_after,
             bucket = %store.bucket_name(),
@@ -2272,8 +2361,49 @@ async fn run_file_pass_with<S: ColdObjectStore>(
     summary
 }
 
+/// Most unreadable files named in one process. Past it a file is only counted
+/// ([`UNREADABLE_FILES_COUNTER`]): that many is a failing disk, not a file.
+const UNREADABLE_NAMED_MAX: usize = 1_024;
+
+/// The files this process has already named as unreadable. Cold: touched only
+/// when a file could not be read.
+static UNREADABLE_NAMED: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Names a file this box cannot read, once per start (2026-12-25, noise lock
+/// §2.26 row 7). It fails the same way on every pass, every two minutes, so
+/// the pass's own failure line and the cold-backup page leave it out. A WAL
+/// segment is known by its name alone, because replay moves it between folders.
+/// Returns whether this call named it.
+fn name_unreadable_once(kind: PassKind<'_>, path: &Path, reason: &str) -> bool {
+    let known_as = match kind {
+        PassKind::Wal => path.file_name().map_or(path, Path::new),
+        PassKind::Files(_) => path,
+    };
+    let first = {
+        let mut named = UNREADABLE_NAMED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        named.len() < UNREADABLE_NAMED_MAX && named.insert(known_as.to_path_buf())
+    };
+    if first {
+        error!(
+            code = ErrorCode::StorageGap04S3ArchiveFailed.code_str(),
+            source = "upload_file_unreadable",
+            set = kind.set_label(),
+            file = %path.display(),
+            reason,
+            "a file on this server cannot be read, so it has no copy in S3; it stays on the \
+             disk, is never deleted, and is tried again on every pass. Named once per start."
+        );
+    }
+    first
+}
+
 /// The upload loop shared by both pass kinds. Returns the totals and the
-/// first failure, for the caller's one coded line.
+/// first failure, for the caller's one coded line. A store failure is named
+/// before a file this box cannot read: such a file fails on every pass, is
+/// often first in name order, and used to hide the bucket's own error.
 async fn upload_candidates<S: ColdObjectStore>(
     store: &S,
     kind: PassKind<'_>,
@@ -2287,6 +2417,7 @@ async fn upload_candidates<S: ColdObjectStore>(
     // Review of SUP-5: S3 time-outs in a row, reset by any other outcome.
     let mut consecutive_timeouts = 0usize;
     let mut first_failure: Option<String> = None;
+    let mut first_unreadable: Option<String> = None;
     // Files whose bytes reached the store's side of the work. A file this box
     // cannot read neither uses a slot nor counts as a store failure: three
     // unreadable old files, first in name order, used to stop every pass
@@ -2300,13 +2431,23 @@ async fn upload_candidates<S: ColdObjectStore>(
             break;
         }
         tried += 1;
-        match upload_candidate(store, kind, cand, packing).await {
+        let Some(outcome) = upload_candidate(store, kind, cand, packing).await else {
+            tried -= 1;
+            info!(
+                file = %cand.path.display(),
+                "file left its folder while the cold-bucket pass ran; if it only moved, the next \
+                 pass copies it"
+            );
+            continue;
+        };
+        match outcome {
             SegmentOutcome::Unreadable { reason } => {
                 tried -= 1;
                 summary.failed += 1;
-                debug!(file = %cand.path.display(), reason = %reason, "file could not be read for upload");
-                if first_failure.is_none() {
-                    first_failure = Some(format!("{}: {reason}", cand.path.display()));
+                summary.unreadable += 1;
+                name_unreadable_once(kind, &cand.path, &reason);
+                if first_unreadable.is_none() {
+                    first_unreadable = Some(format!("{}: {reason}", cand.path.display()));
                 }
             }
             SegmentOutcome::Uploaded { key } => {
@@ -2356,7 +2497,7 @@ async fn upload_candidates<S: ColdObjectStore>(
     }
     summary.backlog_after = pending.len().saturating_sub(summary.marked());
     summary.store_unreachable = consecutive_timeouts >= MAX_CONSECUTIVE_FAILURES;
-    (summary, first_failure)
+    (summary, first_failure.or(first_unreadable))
 }
 
 /// Uploads the sealed-candle spill files and the tick, depth and top_volume
@@ -3254,9 +3395,14 @@ mod tests {
             path,
             markers: markers.clone(),
         };
-        // Missing files fail to open for every user, root included.
+        // A folder with a segment's name cannot be read as a file by any user,
+        // root included, and unlike a missing file it has not moved away.
         let mut pending: Vec<Candidate> = (0..4)
-            .map(|i| candidate(dir.join(format!("ws-frames-0178000000000000000{i}.wal"))))
+            .map(|i| {
+                let path = dir.join(format!("ws-frames-0178000000000000000{i}.wal"));
+                std::fs::create_dir(&path).expect("mkdir"); // APPROVED: test-only
+                candidate(path)
+            })
             .collect();
         for i in 0..2 {
             let name = format!("ws-frames-0179000000000000000{i}.wal");
@@ -3267,11 +3413,185 @@ mod tests {
             Packing::Plain
         })
         .await;
-        assert_eq!((s.uploaded, s.failed), (2, 4));
+        assert_eq!((s.uploaded, s.failed, s.unreadable), (2, 4, 4));
         assert_eq!(s.backlog_after, 4);
         assert!(!s.store_unreachable);
         let first = first.expect("the unreadable file is named"); // APPROVED: test-only
         assert!(first.contains("could not be read on this box"), "{first}");
+
+        // The bucket fails too: its error is the one named, although the
+        // unreadable files come first.
+        let good = plant(&dir, "ws-frames-01790000000000000009.wal", b"y");
+        pending.push(candidate(good));
+        let down = FakeStore {
+            fail_heads: true,
+            ..FakeStore::default()
+        };
+        let (s, first) = upload_candidates(&down, PassKind::Wal, &pending, 9, &always, &|| {
+            Packing::Plain
+        })
+        .await;
+        assert_eq!((s.uploaded, s.failed, s.unreadable), (0, 7, 4));
+        let first = first.expect("the failure is named"); // APPROVED: test-only
+        assert!(first.contains("HeadObject"), "{first}");
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// 2026-12-25 (noise lock §2.26 row 7): one old file this box cannot read
+    /// kept the cold-backup page red while every other file reached the bucket.
+    /// It is counted apart; a store failure beside it still counts.
+    #[test]
+    fn test_regression_an_unreadable_file_is_left_out_of_the_cold_backup_counters() {
+        use crate::tick_spill_replay::tests::{OneCounterRecorder, counter_test_runtime};
+        let rt = counter_test_runtime();
+        // Listed as a file, then a folder of the same name when its turn comes:
+        // unreadable for any user, root included.
+        let pass = |counter: &'static str, store: &FakeStore, dir: &Path| {
+            let bad = plant(dir, "ws-frames-01780000000000000001.wal", b"bad");
+            plant(dir, "ws-frames-01790000000000000001.wal", b"good");
+            let spoil = move || {
+                if bad.is_file() {
+                    std::fs::remove_file(&bad).expect("remove"); // APPROVED: test-only
+                    std::fs::create_dir(&bad).expect("mkdir"); // APPROVED: test-only
+                }
+                Packing::Plain
+            };
+            let (s, moved) = OneCounterRecorder::new(counter).count_during(
+                &rt,
+                run_wal_pass_with(
+                    store,
+                    dir,
+                    usize::MAX,
+                    &always,
+                    &never_open,
+                    SystemTime::now(),
+                    &spoil,
+                ),
+            );
+            assert_eq!(s.unreadable, 1);
+            assert_eq!(s.copy_failures(), s.failed - 1);
+            moved
+        };
+        let down = || FakeStore {
+            fail_heads: true,
+            ..FakeStore::default()
+        };
+        for (tag, counter, store, expected) in [
+            ("up", RAW_UPLOAD_FAILED_COUNTER, FakeStore::default(), 0),
+            ("up-own", UNREADABLE_FILES_COUNTER, FakeStore::default(), 1),
+            ("down", RAW_UPLOAD_FAILED_COUNTER, down(), 1),
+        ] {
+            let dir = temp_wal_dir(&format!("unreadable-{tag}"));
+            assert_eq!(pass(counter, &store, &dir), expected, "{tag}");
+            drop(std::fs::remove_dir_all(&dir));
+        }
+    }
+
+    #[test]
+    fn test_name_unreadable_once_names_a_file_once_per_start() {
+        let set = ColdFileSet::seal_spill(Path::new("/d/spill"));
+        let wal = "ws-frames-01780000000000009999.wal";
+        let name = |kind, path: &str| name_unreadable_once(kind, Path::new(path), "EIO");
+        assert!(name(PassKind::Wal, &format!("/w/{wal}")));
+        assert!(!name(PassKind::Wal, &format!("/w/{wal}")));
+        assert!(
+            !name(PassKind::Wal, &format!("/w/archive/{wal}")),
+            "replay moved it: the same segment"
+        );
+        assert!(name(
+            PassKind::Files(&set),
+            "/d/spill/unreadable-once-a.bin"
+        ));
+        assert!(!name(
+            PassKind::Files(&set),
+            "/d/spill/unreadable-once-a.bin"
+        ));
+        assert!(
+            name(
+                PassKind::Files(&set),
+                "/d/spill/archive/unreadable-once-a.bin"
+            ),
+            "another folder of a file set holds another file"
+        );
+    }
+
+    /// Only a file the DISK refuses is left out of the page; a box out of
+    /// handles, or a file that was read, still counts as a failed copy.
+    #[test]
+    fn test_file_read_error_marks_only_a_refused_file_unreadable() {
+        for (errno, unreadable) in [
+            (libc::EIO, true),
+            (libc::EACCES, true),
+            (libc::ENOENT, true),
+            (libc::EMFILE, false),
+            (libc::ENOMEM, false),
+        ] {
+            let err = file_read_error(std::io::Error::from_raw_os_error(errno))
+                .context("read the segment");
+            assert_eq!(err.is::<FileUnreadable>(), unreadable, "errno {errno}");
+        }
+        assert!(!anyhow::anyhow!("segment changed length").is::<FileUnreadable>());
+    }
+
+    /// Replay renames a listed segment before its turn: it is copied from its
+    /// new folder, and nothing is reported as failed.
+    #[tokio::test]
+    async fn test_regression_a_segment_moved_during_the_pass_is_copied_from_its_new_folder() {
+        let dir = temp_wal_dir("moved");
+        let archive = dir.join("archive");
+        std::fs::create_dir_all(&archive).expect("mkdir"); // APPROVED: test-only
+        let listed = plant(&dir, SEG, b"frames on the move");
+        let now_at = archive.join(SEG);
+        let store = FakeStore::default();
+        // Asked right before each upload, so after the listing.
+        let (from, to) = (listed.clone(), now_at.clone());
+        let move_then_plain = move || {
+            if from.exists() {
+                std::fs::rename(&from, &to).expect("rename"); // APPROVED: test-only
+            }
+            Packing::Plain
+        };
+        let s = run_wal_pass_with(
+            &store,
+            &dir,
+            usize::MAX,
+            &always,
+            &never_open,
+            SystemTime::now(),
+            &move_then_plain,
+        )
+        .await;
+        assert_eq!((s.uploaded, s.failed, s.backlog_after), (1, 0, 0));
+        assert!(!listed.exists());
+        assert!(marker_matches(&markers_dir(&dir), &now_at, 18));
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A listed file found in no scanned folder is left for the next pass: not
+    /// a failure, not a used slot, and still in the backlog.
+    #[tokio::test]
+    async fn test_regression_a_file_gone_since_the_listing_is_not_a_failed_copy() {
+        let dir = temp_wal_dir("gone");
+        let set = ColdFileSet::seal_spill(&dir);
+        let store = FakeStore::default();
+        for (kind, gone, here) in [
+            (PassKind::Wal, SEG, "ws-frames-01799999999999999999.wal"),
+            (PassKind::Files(&set), DAY_FILE, "seals_v4-2099-01-01.bin"),
+        ] {
+            let candidate = |path: PathBuf| Candidate {
+                path,
+                markers: markers_dir(&dir),
+            };
+            let pending = [
+                candidate(dir.join(gone)),
+                candidate(plant(&dir, here, b"still here")),
+            ];
+            let (s, first) =
+                upload_candidates(&store, kind, &pending, 1, &always, &|| Packing::Plain).await;
+            assert_eq!((s.uploaded, s.failed, s.backlog_after), (1, 0, 1), "{here}");
+            assert_eq!(first, None, "{here}");
+        }
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     #[test]
@@ -3739,6 +4059,7 @@ mod tests {
             uploaded_sidecar: 2,
             reused: 3,
             failed: 4,
+            unreadable: 6,
             backlog_after: 5,
             store_unreachable: false,
         };
@@ -3747,6 +4068,7 @@ mod tests {
             uploaded_sidecar: 20,
             reused: 30,
             failed: 40,
+            unreadable: 60,
             backlog_after: 50,
             store_unreachable: false,
         };
@@ -3757,9 +4079,10 @@ mod tests {
                 s.uploaded_sidecar,
                 s.reused,
                 s.failed,
+                s.unreadable,
                 s.backlog_after
             ),
-            (11, 22, 33, 44, 55)
+            (11, 22, 33, 44, 66, 55)
         );
         assert_eq!(s.marked(), 66);
     }

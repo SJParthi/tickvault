@@ -168,10 +168,22 @@ halt today (paper only):
 
 | Halt | Ends when |
 |---|---|
-| Safety file could not be written (`SAFETY_STATE_WRITE_FAILED`, risk reason `CorruptSafetyState`) | by itself, at the next good write (since 2026-12-24); paper exits refused meanwhile are kept and sent again |
+| Safety file could not be written (`SAFETY_STATE_WRITE_FAILED`, risk reason `CorruptSafetyState`) | by itself, at the next good write (since 2026-12-24); paper exits refused meanwhile are kept and sent again; one sent more than 5 s after it was handed over is booked at the worse of its first and the newest price, with `late_exit_wait_s` and `first_price_paise` on its rows (2026-12-25) |
 | Safety file damaged at boot (`CORRUPT_STATE`) | never by itself: stop the app, copy the file elsewhere for inspection, then move it away and start the app |
 | DH-901 / DH-902 / DH-903 / DATA-810 | never by itself: fix the account or token first, then the same file step |
 | Daily loss, position cap, manual | the daily reset: 16:00 IST, or 30 minutes after the session end on a Muhurat date |
+
+A loss limit crossed while a manual stop or a failed file write already holds
+trading is kept (2026-12-24): when that stop ends, the daily loss halt stays
+until the daily reset, also when the price has come back.
+
+**Messages (2026-12-25, noise lock §2.26 row 5).** A failed safety-file save
+sends one Critical message, from the file writer; a disk that fails, works and
+fails again sends the next one only after saves have worked for 5 minutes.
+Trading halts at every failure either way. An owner STOP kept overnight halts
+again at the next start with a log line only; its message went out when it was
+pressed (`untold_seq` in `data/state/owner-control.json` marks one that has
+not).
 
 The file is `data/state/trading-safety.state.json`. With no file the app starts
 clean: the day's paper positions, P&L and order count in it are forgotten, so
@@ -290,6 +302,8 @@ The same code marks these lines of the paper order path. `source` names each:
 | `restart_trade_without_contract` | Neither today's list nor the entry's row gives a held contract's tick and lot size, so it cannot be closed | As above |
 | `restart_look_back_no_new_tick` | No price newer than the start was stored in two minutes; only the stored ones were judged | Check that the feed is live for that contract |
 | `restart_look_back_failed` | The prices since the entry could not be read | Stop and target are watched from now on |
+| `restart_look_back_quotes_failed` | The packets with an old trade time (`tick_quotes`) could not be read; only `ticks` was judged | A stop only they show is not seen; check that contract by hand |
+| `restart_look_back_prices_on_disk` | Some prices since the entry still wait in `data/spill/ticks`, so the look-back cannot see them all | Prices since the start are judged by the chain; check the earlier ones once the spill has drained |
 | `restart_order_lost` | An order the last run never finished is closed as `lost_in_restart` | A lost exit is sent again; a lost entry is not |
 | `restart_trade_of_other_version` | The open trade came from another recipe or version | No new entry today |
 | `paper_position_forgotten` | The daily reset, or a start on a later day, drops an open paper position | One `position` row holds its size, entry and last price |

@@ -89,6 +89,7 @@ impl Fixture {
         let session_notify = Arc::clone(&watchdog_notify);
         let session = tokio::spawn(async move {
             let mut stable = false;
+            let mut outage = OrderOutage::default();
             listen_on_connected_order_stream(
                 stream,
                 gauge,
@@ -102,6 +103,7 @@ impl Fixture {
                     notifier: None,
                     failures_before_attempt: 0,
                     stability_reached: &mut stable,
+                    connect_row: ConnectRow::new(&mut outage, None, 0),
                     test_watchdog_notify: Some(session_notify),
                 },
             )

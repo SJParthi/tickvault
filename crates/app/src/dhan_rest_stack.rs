@@ -106,7 +106,7 @@
 //! it. The next boot's stack absorbs that window: its acquire loop retries
 //! with backoff inside the bounded AlreadyHeld patience window and wins
 //! once the TTL expires; the DualInstanceDetected Telegram is deferred
-//! past the TTL window ([`DHAN_REST_STACK_PEER_PAGE_MIN_ATTEMPT`]) so a
+//! past the TTL window ([`DHAN_REST_STACK_PEER_PAGE_AFTER_SECS`]) so a
 //! quick restart never pages against its own stale entry. A holder that
 //! SURVIVES the patience window is a genuine live peer (its heartbeat kept
 //! renewing past the TTL) → one page + permanent park (see module item 1).
@@ -121,6 +121,7 @@ use tracing::{debug, error, info, warn};
 use tickvault_api::feed_state::FeedRuntimeState;
 use tickvault_common::config::ApplicationConfig;
 use tickvault_common::constants::TOKEN_INIT_TIMEOUT_SECS;
+use tickvault_common::error::ApplicationError;
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::trading_calendar::TradingCalendar;
 use tickvault_core::auth::secret_manager;
@@ -141,14 +142,21 @@ const DHAN_REST_STACK_SSM_RETRY_CAP_SECS: u64 = 30;
 /// Nth thereafter; the attempts in between log at `debug!` (audit Rule 4 —
 /// no per-attempt error spam from a retry-forever loop).
 const DHAN_REST_STACK_LOG_EVERY_N_ATTEMPTS: u32 = 10;
-/// The DualInstanceDetected Telegram fires only from this attempt onward.
-/// Rationale: a quick restart (<90s after a stop) sees its OWN previous
-/// process's lock entry as AlreadyHeld until the
-/// [`instance_lock::INSTANCE_LOCK_TTL_SECS`] (90s) TTL clears it. Cumulative
-/// backoff before attempt 5 = 10+20+40+80 = 150s > 90s TTL, so a holder that
-/// STILL exists at attempt 5 is a genuine live peer (its heartbeat kept
+/// The DualInstanceDetected Telegram fires only after this many seconds of
+/// waiting on a held lock. Rationale: a quick restart (<90s after a stop) sees
+/// its OWN previous process's lock entry as AlreadyHeld until the
+/// [`instance_lock::INSTANCE_LOCK_TTL_SECS`] (90s) TTL clears it. A holder that
+/// STILL exists after 150s is a genuine live peer (its heartbeat kept
 /// renewing past the TTL) — page-worthy; the self-stale window is not.
-const DHAN_REST_STACK_PEER_PAGE_MIN_ATTEMPT: u32 = 5;
+const DHAN_REST_STACK_PEER_PAGE_AFTER_SECS: u64 = 150;
+/// Wait between looks while the held lock may still be our own crashed
+/// process's entry ageing out (2026-12-25). No socket dials without the lock,
+/// so every second between the expiry and the next look is lost capture: the
+/// 10/20/40/80s ladder used here before could sleep up to 80s past it.
+const HELD_LOCK_LOOK_SECS: u64 = 5;
+/// How long the short looks go on: the lock lifetime plus a margin for clock
+/// skew and a slow last heartbeat write.
+const HELD_LOCK_LOOK_WINDOW_SECS: u64 = instance_lock::INSTANCE_LOCK_TTL_SECS + 15;
 /// Bounded AlreadyHeld patience (2026-07-13 lurk-and-steal fix): total
 /// cumulative backoff the stack is willing to wait on a held lock before
 /// PARKING permanently. 5 minutes ≫ the 90s TTL, so a same-machine
@@ -507,20 +515,35 @@ const fn ssm_lock_retry_should_log(attempt: u32) -> bool {
 }
 
 /// Edge-latched Telegram decision for a persisting AlreadyHeld peer: fires
-/// once per process, and only from
-/// [`DHAN_REST_STACK_PEER_PAGE_MIN_ATTEMPT`] onward (past the 90s TTL
+/// once per process, and only after
+/// [`DHAN_REST_STACK_PEER_PAGE_AFTER_SECS`] of waiting (past the 90s TTL
 /// self-stale window of a quick restart). Pure — unit-tested.
 #[must_use]
-pub fn dhan_rest_peer_page_due(attempt: u32, already_paged: bool) -> bool {
-    !already_paged && attempt >= DHAN_REST_STACK_PEER_PAGE_MIN_ATTEMPT
+pub fn dhan_rest_peer_page_due(already_held_wait_secs: u64, already_paged: bool) -> bool {
+    !already_paged && already_held_wait_secs >= DHAN_REST_STACK_PEER_PAGE_AFTER_SECS
 }
 
 /// True while an AlreadyHeld streak is still inside the window where the
 /// holder is most plausibly THIS machine's previous process whose 90s TTL
 /// has not yet lapsed — the same boundary the Telegram page waits for
-/// ([`DHAN_REST_STACK_PEER_PAGE_MIN_ATTEMPT`]). Pure — unit-tested.
-fn held_is_expected_self_stale(attempt: u32) -> bool {
-    attempt < DHAN_REST_STACK_PEER_PAGE_MIN_ATTEMPT
+/// ([`DHAN_REST_STACK_PEER_PAGE_AFTER_SECS`]). Pure — unit-tested.
+fn held_is_expected_self_stale(already_held_wait_secs: u64) -> bool {
+    already_held_wait_secs < DHAN_REST_STACK_PEER_PAGE_AFTER_SECS
+}
+
+/// Wait before the next look at a held lock: short looks until a crashed
+/// process's entry must have expired, one wait to the page, one to the park.
+/// Never 0. Pure, O(1).
+fn held_lock_wait_secs(already_held_wait_secs: u64) -> u64 {
+    if already_held_wait_secs < HELD_LOCK_LOOK_WINDOW_SECS {
+        return HELD_LOCK_LOOK_SECS;
+    }
+    let until = if held_is_expected_self_stale(already_held_wait_secs) {
+        DHAN_REST_STACK_PEER_PAGE_AFTER_SECS
+    } else {
+        DHAN_REST_STACK_ALREADYHELD_PATIENCE_SECS
+    };
+    until.saturating_sub(already_held_wait_secs).max(1)
 }
 
 /// PARK decision for the lock-acquire loop (2026-07-13 lurk-and-steal fix):
@@ -553,6 +576,24 @@ pub fn dhan_rest_token_backoff_secs(attempt: u32) -> u64 {
     // Shift clamped to 2: 130 << 2 = 520 already exceeds the 300s cap.
     let shift = attempt.saturating_sub(1).min(2);
     (DHAN_REST_STACK_TOKEN_RETRY_FLOOR_SECS << shift).min(DHAN_REST_STACK_BACKOFF_CAP_SECS)
+}
+
+/// True iff the login details could not be read from Parameter Store. Nothing
+/// was sent to Dhan then, so its login limit does not apply.
+const fn login_details_unread(err: &ApplicationError) -> bool {
+    matches!(err, ApplicationError::SecretRetrieval { .. })
+}
+
+/// Wait after `TokenManager::initialize` failed `tries` times with this kind of
+/// error: the lock's short Parameter Store ladder (30s at most) when the login
+/// details could not be read (2026-12-25; it was 130 to 300s with no socket
+/// open), else [`dhan_rest_token_backoff_secs`]. Pure, O(1).
+fn token_init_retry_secs(err: &ApplicationError, tries: u32) -> u64 {
+    if login_details_unread(err) {
+        ssm_lock_retry_secs(tries)
+    } else {
+        dhan_rest_token_backoff_secs(tries)
+    }
 }
 
 /// Spawn the Dhan REST-only stack bring-up as ONE background task (plus a
@@ -718,9 +759,8 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
                 //
                 // Invariant (round-2 FIX B — the former defensive re-page
                 // here was dead code): the DualInstanceDetected page has
-                // ALWAYS fired before park — the ladder's page attempt (5,
-                // 150s cumulative) strictly precedes the 300s park threshold
-                // (first reachable at 310s, loop top), pinned by
+                // ALWAYS fired before park — the look at 150s of waiting
+                // strictly precedes the 300s park threshold, pinned by
                 // test_dhan_rest_peer_page_due_genuine_peer_pages_once_then_parks.
                 error!(
                     code = ErrorCode::Resilience01DualInstanceDetected.code_str(),
@@ -759,7 +799,7 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
                 Ok(instance_lock::AcquireOutcome::AlreadyHeld { holder }) => {
                     held_attempt = held_attempt.saturating_add(1);
                     if dhan_rest_retry_should_log(held_attempt)
-                        && held_is_expected_self_stale(held_attempt)
+                        && held_is_expected_self_stale(held_wait_secs)
                     {
                         // 2026-09-23: a deploy/daily restart finds its OWN
                         // predecessor's lock (the heartbeat never releases
@@ -802,7 +842,7 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
                             "dual-instance lock still held — bounded patience retry"
                         );
                     }
-                    if dhan_rest_peer_page_due(held_attempt, peer_paged) {
+                    if dhan_rest_peer_page_due(held_wait_secs, peer_paged) {
                         // Past the 90s TTL self-stale window (see the const
                         // docs) — a genuine live peer. Page ONCE per process.
                         params
@@ -814,7 +854,7 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
                         peer_paged = true;
                     }
                     last_holder = holder;
-                    let wait = dhan_rest_stack_backoff_secs(held_attempt);
+                    let wait = held_lock_wait_secs(held_wait_secs);
                     held_wait_secs = held_wait_secs.saturating_add(wait);
                     tokio::time::sleep(Duration::from_secs(wait)).await;
                 }
@@ -869,7 +909,7 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
     // Phase 2: TokenManager (SSM creds → TOTP → JWT), the SAME wiring the
     // lane uses — the `instance_lock_held` flag rides in as the
     // RESILIENCE-03 mint tripwire. Retry-forever with a ≥130s floor between
-    // initialize attempts (`dhan_rest_token_backoff_secs`: 130 → 260 →
+    // initialize attempts that may have sent a login (`dhan_rest_token_backoff_secs`: 130 → 260 →
     // 300s cap) so EVERY retry clears Dhan's ~125s generateAccessToken
     // cooldown from attempt 1 (2026-07-13 fix — the generic 10/20/40/80s
     // early rungs sat INSIDE the cooldown). A failed/timed-out init logs
@@ -886,9 +926,18 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
     // Dhan's "once every 2 minutes" refusal comes back at once (2026-12-24)
     // and is waited out here, once, at the 130s floor. The wait used to sit
     // inside the 90s timeout, which always cut it off.
+    //
+    // A login Dhan refuses for good is sent and paged once (2026-12-25, noise
+    // lock §2.26 row 5): the tries after it read the saved details again but
+    // send no login until one of them changes or an hour has passed.
     // -----------------------------------------------------------------------
+    // Before the first login, so what became of the morning token is a row.
+    let _ = tickvault_storage::token_event_audit_persistence::start_token_event_log(
+        &params.config.questdb,
+    );
     let token_manager = {
         let mut attempt: u32 = 0;
+        let mut unread_attempt: u32 = 0;
         loop {
             let wait_secs = match tokio::time::timeout(
                 Duration::from_secs(TOKEN_INIT_TIMEOUT_SECS),
@@ -921,7 +970,13 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
                     dhan_rest_rate_limited_wait_secs()
                 }
                 Ok(Err(err)) => {
-                    attempt = attempt.saturating_add(1);
+                    let tries = if login_details_unread(&err) {
+                        &mut unread_attempt
+                    } else {
+                        &mut attempt
+                    };
+                    *tries = tries.saturating_add(1);
+                    let attempt = *tries;
                     if dhan_rest_retry_should_log(attempt) {
                         error!(
                             code = ErrorCode::Dh901InvalidAuth.code_str(),
@@ -935,7 +990,7 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
                     } else {
                         debug!(attempt, error = %err, "REST-stack auth failed — retrying");
                     }
-                    dhan_rest_token_backoff_secs(attempt)
+                    token_init_retry_secs(&err, attempt)
                 }
                 Err(_elapsed) => {
                     attempt = attempt.saturating_add(1);
@@ -956,7 +1011,8 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
                     dhan_rest_token_backoff_secs(attempt)
                 }
             };
-            // ≥130s floor — every gap clears the ~125s mint cooldown.
+            // ≥130s floor after anything that may have sent a login — every
+            // such gap clears the ~125s mint cooldown.
             tokio::time::sleep(Duration::from_secs(wait_secs)).await;
         }
     };
@@ -1030,7 +1086,7 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
     // backstop the lane's 4h sweep used to be, at a 900s cadence matched
     // to how fast the spot/chain legs feel a dead token. SILENT on
     // no-op/success (debug!); `force_renewal_if_stale` renews only on
-    // < 4h local headroom, honoring the RESILIENCE-03 lock tripwire; a
+    // < 4h30 local headroom, honoring the RESILIENCE-03 lock tripwire; a
     // terminal mint failure pages via the token machinery's own
     // family-(3) paths. NOT market-hours gated.
     // L-fix (2026-07-14 fix round): supervised — a silent sweep death
@@ -1255,7 +1311,14 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
                     health_for_audit.set_order_update_connected(connected);
                     gaps.on_row(&row);
                     let row_kind = row.event_kind.as_str();
-                    if persist_tx.try_send(row).is_err() {
+                    // A row the channel refuses goes to disk (2026-12-24);
+                    // only one the disk refuses too is lost.
+                    let lost = persist_tx.try_send(row).is_err_and(|refused| {
+                        !crate::ws_audit_consumer::refused_rows::save_event_row(
+                            &refused.into_inner(),
+                        )
+                    });
+                    if lost {
                         metrics::counter!("tv_order_update_ws_audit_dropped_total").increment(1);
                         // Counted AND said out loud. Until 2026-08-12 this arm
                         // incremented a counter that was in no EMF selector and
@@ -1287,7 +1350,8 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
                                 source = "order_update_ws_audit_row_dropped",
                                 event_kind = row_kind,
                                 "order-update audit row DROPPED — the persist channel \
-                                 was full. The WebSocket health verdict is unaffected, \
+                                 was full and the disk refused it too. The \
+                                 WebSocket health verdict is unaffected, \
                                  but this lifecycle transition will be missing from \
                                  ws_event_audit and cannot be reconstructed later. \
                                  Logged once per drop episode; every dropped row is \
@@ -1313,19 +1377,24 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
         // (WIRED 2026-08-10 via the tee above — it also drives the
         // /health order_update row), and the runtime feed flag (this
         // channel is config-gated instead).
-        tokio::spawn(tickvault_core::websocket::run_order_update_connection(
-            config.dhan.order_update_websocket_url.clone(),
-            client_id.clone(),
-            Arc::clone(&token_handle),
-            order_push_sender,
-            Arc::clone(&params.calendar),
-            None,
-            None,
-            None,
-            order_push_notifier,
-            order_push_audit_tx,
-            None,
-        ));
+        // On the sockets' own runtime (2026-12-24): on the busy main one an
+        // order message could sit unread behind another task (its lag peaked
+        // at 100.7 ms that day).
+        tickvault_core::websocket::reader_runtime::spawn_on_reader_runtime(
+            tickvault_core::websocket::run_order_update_connection(
+                config.dhan.order_update_websocket_url.clone(),
+                client_id.clone(),
+                Arc::clone(&token_handle),
+                order_push_sender,
+                Arc::clone(&params.calendar),
+                None,
+                None,
+                None,
+                order_push_notifier,
+                order_push_audit_tx,
+                None,
+            ),
+        );
         info!(
             "Dhan REST-only stack: PAPER-MODE order-update push channel spawned \
              (receive-only; order events recorded as paper order_audit rows; \
@@ -1495,7 +1564,7 @@ async fn run_token_sweep_loop(token_manager: Arc<TokenManager>) {
             .await
         {
             Ok(true) => {
-                info!("Dhan REST-only stack token sweep: renewed stale token (< 4h headroom)");
+                info!("Dhan REST-only stack token sweep: renewed stale token (< 4h30 headroom)");
                 metrics::counter!("tv_token_sweep_renewals_total", "result" => "renewed")
                     .increment(1);
             }
@@ -1876,59 +1945,116 @@ mod tests {
         // The warn-not-error window and the Telegram-page gate are the SAME
         // boundary: every attempt either reads as a restart's own stale entry
         // (warn) or is eligible to page (error) — never both, never neither.
-        for attempt in 1..=DHAN_REST_STACK_PEER_PAGE_MIN_ATTEMPT + 3 {
+        for waited in 0..=DHAN_REST_STACK_ALREADYHELD_PATIENCE_SECS {
             assert_ne!(
-                held_is_expected_self_stale(attempt),
-                dhan_rest_peer_page_due(attempt, false),
-                "attempt {attempt}"
+                held_is_expected_self_stale(waited),
+                dhan_rest_peer_page_due(waited, false),
+                "waited {waited}s"
             );
         }
-        assert!(held_is_expected_self_stale(1));
+        assert!(held_is_expected_self_stale(0));
         assert!(!held_is_expected_self_stale(
-            DHAN_REST_STACK_PEER_PAGE_MIN_ATTEMPT
+            DHAN_REST_STACK_PEER_PAGE_AFTER_SECS
         ));
+    }
+
+    /// The waited seconds at which the loop looks at a lock held throughout,
+    /// and the total when it parks.
+    fn held_lock_looks() -> (Vec<u64>, u64) {
+        let mut looks = Vec::new();
+        let mut waited = 0;
+        while !dhan_rest_lock_park_due(waited) {
+            looks.push(waited);
+            waited += held_lock_wait_secs(waited);
+        }
+        (looks, waited)
+    }
+
+    /// Regression (24 Dec 2026 audit): after a crash the 10/20/40/80s ladder
+    /// looked at +70s and then at +150s, so a lock free at +71s left every
+    /// socket closed for another 79s. Whatever the age of the dead process's
+    /// last heartbeat at the first look, the lock is now looked at again
+    /// within 10s of its expiry.
+    #[test]
+    fn test_regression_held_lock_wait_secs_looks_soon_after_the_expiry() {
+        let (looks, _) = held_lock_looks();
+        for age in 0..=instance_lock::INSTANCE_LOCK_TTL_SECS {
+            // Stale means OLDER than the lifetime.
+            let free_at = instance_lock::INSTANCE_LOCK_TTL_SECS + 1 - age;
+            let taken_at = looks.iter().find(|look| **look >= free_at);
+            assert!(
+                taken_at.is_some_and(|look| look - free_at < 10),
+                "heartbeat {age}s old: free at {free_at}s, taken at {taken_at:?}"
+            );
+        }
+        assert!(looks.len() < 30, "{} looks at a live peer", looks.len());
+        for waited in [0, 104, 105, 149, 150, 299, 300, u64::MAX] {
+            assert!(held_lock_wait_secs(waited) > 0, "waited {waited}s spins");
+        }
+    }
+
+    /// Regression (24 Dec 2026 audit): login details that could not be read
+    /// waited 130 to 300s, the limit for logins, though none had been sent.
+    #[test]
+    fn test_regression_token_init_retry_secs_is_short_when_no_login_was_sent() {
+        let unread = ApplicationError::SecretRetrieval {
+            path: "/tickvault/unit-test/dhan/client-id".to_string(),
+            source: anyhow::anyhow!("no answer"),
+        };
+        let refused = ApplicationError::AuthenticationFailed {
+            reason: "Dhan auth error: Invalid Pin".to_string(),
+        };
+        assert!(login_details_unread(&unread) && !login_details_unread(&refused));
+        for tries in 0..64 {
+            assert!(token_init_retry_secs(&unread, tries) <= 30, "try {tries}");
+            assert!(token_init_retry_secs(&unread, tries) >= 10, "try {tries}");
+            assert_eq!(
+                token_init_retry_secs(&refused, tries),
+                dhan_rest_token_backoff_secs(tries)
+            );
+        }
     }
 
     /// Foreign-machine (genuine live peer) arm: the page fires ONCE, only
     /// past the TTL self-stale window (a holder still fresh past the TTL
-    /// has a live heartbeat = a real peer), and the loop then PARKS —
-    /// cumulative backoff reaches the park threshold within one more
-    /// attempt, so a lurking retry-forever loop is structurally impossible.
+    /// has a live heartbeat = a real peer), and the loop then PARKS — the
+    /// waited seconds reach the park threshold within one more wait, so a
+    /// lurking retry-forever loop is structurally impossible.
     #[test]
     fn test_dhan_rest_peer_page_due_genuine_peer_pages_once_then_parks() {
-        // Page timing: cumulative backoff before the page attempt > TTL.
-        let cumulative_before_page: u64 = (1..DHAN_REST_STACK_PEER_PAGE_MIN_ATTEMPT)
-            .map(dhan_rest_stack_backoff_secs)
-            .sum();
+        // Page timing: the look that pages sits past the TTL.
+        let (looks, parked_at) = held_lock_looks();
+        let paged_at = *looks
+            .iter()
+            .find(|look| dhan_rest_peer_page_due(**look, false))
+            .expect("a live peer is paged before the park");
+        assert_eq!(paged_at, 150, "the page did not move");
         assert!(
-            cumulative_before_page > instance_lock::INSTANCE_LOCK_TTL_SECS,
-            "the page threshold must sit past the {}s lock TTL (self-stale \
-             quick-restart window); cumulative backoff before the page = {}s",
-            instance_lock::INSTANCE_LOCK_TTL_SECS,
-            cumulative_before_page
+            paged_at > instance_lock::INSTANCE_LOCK_TTL_SECS,
+            "the page must sit past the {}s lock TTL (self-stale \
+             quick-restart window); it fires after {paged_at}s",
+            instance_lock::INSTANCE_LOCK_TTL_SECS
         );
-        assert!(!dhan_rest_peer_page_due(1, false));
-        assert!(!dhan_rest_peer_page_due(4, false));
-        assert!(dhan_rest_peer_page_due(5, false));
+        assert!(!dhan_rest_peer_page_due(0, false));
+        assert!(!dhan_rest_peer_page_due(149, false));
+        assert!(dhan_rest_peer_page_due(150, false));
         // Latched: once paged, never again.
-        assert!(!dhan_rest_peer_page_due(5, true));
+        assert!(!dhan_rest_peer_page_due(150, true));
         assert!(!dhan_rest_peer_page_due(500, true));
-        // Page-before-park: the page attempt precedes the park instant...
+        // Page-before-park: the page precedes the park instant...
         assert!(
-            cumulative_before_page < DHAN_REST_STACK_ALREADYHELD_PATIENCE_SECS,
+            paged_at < DHAN_REST_STACK_ALREADYHELD_PATIENCE_SECS,
             "the peer page must fire BEFORE the park threshold"
         );
-        // ...and the park is reached within ONE more backoff step after the
-        // page (bounded lurk window; never retry-forever).
-        let cumulative_through_page_attempt: u64 = (1..=DHAN_REST_STACK_PEER_PAGE_MIN_ATTEMPT)
-            .map(dhan_rest_stack_backoff_secs)
-            .sum();
+        // ...and the park is reached within ONE more wait after the page
+        // (bounded lurk window; never retry-forever).
+        assert_eq!(looks.last(), Some(&paged_at), "no look after the page");
+        assert_eq!(parked_at, paged_at + held_lock_wait_secs(paged_at));
         assert!(
-            dhan_rest_lock_park_due(cumulative_through_page_attempt),
-            "cumulative backoff through the page attempt ({}s) must reach the \
-             {}s park threshold — AlreadyHeld can never lurk forever",
-            cumulative_through_page_attempt,
-            DHAN_REST_STACK_ALREADYHELD_PATIENCE_SECS
+            dhan_rest_lock_park_due(parked_at),
+            "the wait after the page ({parked_at}s in all) must reach the \
+             {DHAN_REST_STACK_ALREADYHELD_PATIENCE_SECS}s park threshold — \
+             AlreadyHeld can never lurk forever"
         );
     }
 
@@ -2097,15 +2223,15 @@ mod tests {
         assert!(!dhan_rest_retry_should_log(0), "attempt 0 never logs");
 
         // (d) Peer-page decision matrix: fires exactly once, only from the
-        //     min-attempt boundary onward, and never re-fires once paged.
-        let min = DHAN_REST_STACK_PEER_PAGE_MIN_ATTEMPT;
+        //     150s boundary onward, and never re-fires once paged.
+        let min = DHAN_REST_STACK_PEER_PAGE_AFTER_SECS;
         assert!(!dhan_rest_peer_page_due(min - 1, false), "below boundary");
         assert!(dhan_rest_peer_page_due(min, false), "at boundary");
         assert!(dhan_rest_peer_page_due(min + 1, false), "above boundary");
-        for attempt in 0..=64u32 {
+        for waited in 0..=2 * min {
             assert!(
-                !dhan_rest_peer_page_due(attempt, true),
-                "attempt {attempt}: already-paged must never re-page"
+                !dhan_rest_peer_page_due(waited, true),
+                "waited {waited}s: already-paged must never re-page"
             );
         }
 
@@ -2177,6 +2303,16 @@ mod tests {
             spawns, 1,
             "dhan_rest_stack.rs production region must contain EXACTLY ONE \
              run_order_update_connection spawn (Phase 5a, config-gated); found {spawns}"
+        );
+        // 2026-12-24: the order line reads on the sockets' own runtime.
+        let squeezed: String = prod.split_whitespace().collect();
+        assert!(
+            squeezed.contains(
+                "reader_runtime::spawn_on_reader_runtime(\
+                 tickvault_core::websocket::run_order_update_connection("
+            ),
+            "the order-update line must be spawned with spawn_on_reader_runtime: on the \
+             main runtime a busy task leaves an order message unread"
         );
     }
 

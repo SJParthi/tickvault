@@ -83,3 +83,34 @@ fn test_rest_stack_wires_profile_truth_into_both_writers() {
          only, resurrecting the pre-F15 false-valid class."
     );
 }
+
+/// Regression (24 Dec 2026 audit): the sweep renewed at the same 4h line the
+/// `token-remaining-low` alarm fires at, up to 900s after it, so a night with
+/// the box held up paged for a token that renewed by itself. The sweep must
+/// start, and have time for a login, before the alarm's line is reached.
+#[test]
+fn test_regression_token_sweep_renews_before_the_low_token_alarm_line() {
+    use tickvault_common::constants::{
+        DHAN_REST_STACK_TOKEN_SWEEP_INTERVAL_SECS, TOKEN_INIT_TIMEOUT_SECS,
+        TOKEN_SWEEP_STALENESS_THRESHOLD_SECS,
+    };
+    let tf = include_str!("../../../deploy/aws/terraform/app-alarms.tf");
+    let alarm = tf
+        .split("\"token_remaining_low\" {")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}").next())
+        .expect("the token-remaining-low alarm exists");
+    assert!(alarm.contains("tv_token_remaining_seconds"));
+    let line: u64 = alarm
+        .lines()
+        .find_map(|text| text.trim().strip_prefix("threshold"))
+        .and_then(|text| text.trim_start().strip_prefix('='))
+        .and_then(|text| text.split('#').next())
+        .and_then(|text| text.trim().parse().ok())
+        .expect("a plain number of seconds");
+    let sweep_from = u64::try_from(TOKEN_SWEEP_STALENESS_THRESHOLD_SECS).expect("positive");
+    assert!(
+        sweep_from >= line + DHAN_REST_STACK_TOKEN_SWEEP_INTERVAL_SECS + TOKEN_INIT_TIMEOUT_SECS,
+        "the sweep starts at {sweep_from}s left, too close to the alarm's {line}s"
+    );
+}

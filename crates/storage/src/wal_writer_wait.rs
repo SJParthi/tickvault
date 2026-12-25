@@ -101,15 +101,39 @@ pub fn idle_step(waited: Duration, stop_poll: Duration) -> IdleStep {
 /// sender is gone and the channel is empty.
 pub fn next_record<T>(rx: &Receiver<T>, stop_poll: Duration) -> Result<T, RecvTimeoutError> {
     let started = Instant::now();
+    wait_for_record(
+        || rx.try_recv(),
+        || started.elapsed(),
+        thread::sleep,
+        |rest| rx.recv_timeout(rest),
+        stop_poll,
+    )
+}
+
+/// The wait rule of [`next_record`], with the channel, the clock and the nap
+/// passed in, so `tests/loom_wal_writer_wait.rs` can run THIS loop against a
+/// sender in every interleaving (2026-12-24; crossbeam channels do not run
+/// under Loom). The channel is always asked first, so a queued record is
+/// handed over before the wait is called timed out.
+///
+/// # Errors
+/// As [`next_record`].
+pub fn wait_for_record<T>(
+    mut try_take: impl FnMut() -> Result<T, TryRecvError>,
+    mut waited: impl FnMut() -> Duration,
+    mut nap: impl FnMut(Duration),
+    block: impl FnOnce(Duration) -> Result<T, RecvTimeoutError>,
+    stop_poll: Duration,
+) -> Result<T, RecvTimeoutError> {
     loop {
-        match rx.try_recv() {
+        match try_take() {
             Ok(record) => return Ok(record),
             Err(TryRecvError::Disconnected) => return Err(RecvTimeoutError::Disconnected),
             Err(TryRecvError::Empty) => {}
         }
-        match idle_step(started.elapsed(), stop_poll) {
-            IdleStep::Poll(nap) => thread::sleep(nap),
-            IdleStep::Block(rest) => return rx.recv_timeout(rest),
+        match idle_step(waited(), stop_poll) {
+            IdleStep::Poll(step) => nap(step),
+            IdleStep::Block(rest) => return block(rest),
             IdleStep::TimedOut => return Err(RecvTimeoutError::Timeout),
         }
     }
@@ -158,6 +182,29 @@ mod tests {
             idle_step(Duration::from_micros(100), short),
             IdleStep::Poll(Duration::from_micros(200))
         );
+    }
+
+    /// A hand-driven clock: polls through the hot window, then one block for
+    /// exactly what is left of the wait.
+    #[test]
+    fn test_wait_for_record_polls_the_hot_window_then_blocks_once_for_the_rest() {
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let mut polls = 0;
+        let got = wait_for_record(
+            || {
+                polls += 1;
+                Err::<u8, _>(TryRecvError::Empty)
+            },
+            || clock.get(),
+            |step| clock.set(clock.get() + step),
+            |rest| {
+                assert_eq!(rest, STOP - WAL_WRITER_HOT_POLL_WINDOW);
+                Ok(3)
+            },
+            STOP,
+        );
+        assert_eq!(got, Ok(3));
+        assert_eq!(polls, 51, "one look per millisecond, and one at the edge");
     }
 
     // Regression: 2026-10-26 (audit PR M / M4) — the writer waited in a

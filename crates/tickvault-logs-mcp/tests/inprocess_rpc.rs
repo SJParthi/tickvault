@@ -12,7 +12,7 @@
 //! What is still exercised for real, because these are the tool's OWN
 //! documented behaviors (not the retired transport mechanism):
 //!   - `run_doctor` / `git_recent_log` / `docker_status` spawn real local
-//!     `bash` / `git` / `docker` binaries (exactly like production) —
+//!     `git` / `docker` binaries (exactly like production) —
 //!     this file never calls `Command::new` itself; it only drives the
 //!     library, which does the spawning internally.
 //!   - `questdb_sql` / `tickvault_api` talk to a LOCAL loopback mock HTTP
@@ -730,56 +730,38 @@ fn grep_codebase_success_and_error_paths() {
 
 // ---------------------------------------------------------------------------
 // 4. Subprocess-backed tools: run_doctor, git_recent_log, docker_status.
-//    The library spawns real `bash`/`git`/`docker` — this file never spawns
+//    The library spawns real `git`/`docker` — this file never spawns
 //    anything itself.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn run_doctor_success_and_missing_script() {
+fn run_doctor_answers_through_the_wire_without_any_script() {
+    // An app log with no error files beside it: the app has run, so its
+    // missing error files are failures, not skips.
     let root = fixture_root("doctor");
     write_fixture(
-        &root.join("scripts").join("doctor.sh"),
-        concat!(
-            "#!/bin/sh\n",
-            "printf '%s\\n' '[PASS] questdb reachable (fixture)'\n",
-            "printf '%s\\n' '[FAIL] disk usage 91%'\n",
-            "printf '%s\\n' '[WARN] token headroom 3h'\n",
-            "exit 0\n",
-        ),
+        &root.join("data/logs/machine").join("app.2026-12-24-10"),
+        "line\n",
     );
     let ctx = ctx_at(&root);
     let resp = call_tool_via_line(&ctx, 1, "run_doctor", json!({}));
     let out = inner_result(&resp);
-    // Wave-28 (OBS-H1): any [FAIL] row forces ok=false even if script exits 0.
     assert_eq!(out["ok"], false);
-    assert_eq!(out["pass_count"], 1);
-    assert_eq!(out["fail_count"], 1);
-    assert_eq!(out["rows"].as_array().expect("rows array").len(), 3);
-
-    // Clean doctor run with zero [FAIL] rows reports ok=true.
-    let ok_root = fixture_root("doctor_ok");
-    write_fixture(
-        &ok_root.join("scripts").join("doctor.sh"),
-        concat!(
-            "#!/bin/sh\n",
-            "printf '%s\\n' '[PASS] questdb reachable (fixture)'\n",
-            "printf '%s\\n' '[WARN] token headroom 3h'\n",
-            "exit 0\n",
-        ),
-    );
-    let ok_ctx = ctx_at(&ok_root);
-    let ok_resp = call_tool_via_line(&ok_ctx, 3, "run_doctor", json!({}));
-    let ok_out = inner_result(&ok_resp);
-    assert_eq!(ok_out["ok"], true);
-    assert_eq!(ok_out["pass_count"], 1);
-    assert_eq!(ok_out["fail_count"], 0);
-
-    // No scripts/doctor.sh at all: bash itself is still available and
-    // exits non-zero — a graceful ok:false, never a panic.
-    let missing_ctx = empty_ctx();
-    let resp = call_tool_via_line(&missing_ctx, 2, "run_doctor", json!({}));
-    let out = inner_result(&resp);
-    assert_eq!(out["ok"], false);
+    assert_eq!(out["exit_code"], 1);
+    let rows = out["rows"].as_array().expect("rows array");
+    let status = |needle: &str| {
+        rows.iter()
+            .find(|r| r["detail"].as_str().is_some_and(|d| d.contains(needle)))
+            .unwrap_or_else(|| panic!("no row {needle}: {out}"))["status"]
+            .as_str()
+            .expect("status is a string")
+            .to_string()
+    };
+    assert_eq!(status("data/logs/ directory exists"), "PASS");
+    assert_eq!(status("errors.jsonl appender wrote"), "FAIL");
+    assert_eq!(status("compile and guard suite not run"), "SKIP");
+    let fails = rows.iter().filter(|r| r["status"] == "FAIL").count();
+    assert_eq!(out["fail_count"], fails);
 }
 
 #[test]

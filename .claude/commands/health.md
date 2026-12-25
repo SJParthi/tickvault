@@ -14,10 +14,10 @@ existing, Mac local or AWS remote) with zero manual setup.
    ```
 
 2. **Static guards — `scripts/validate-automation.sh`**
-   31 mechanical checks (compile gates, observability guards, file-level
-   invariants, source-code invariants). Must be 31/31 PASS.
+   27 mechanical checks (compile gates, observability guards, file-level
+   invariants, source-code invariants). Must be 27/27 PASS.
 
-3. **Full-system health — `scripts/doctor.sh`**
+3. **Full-system health — `make doctor`**
    7 sections: source invariants, Docker stack, service endpoints,
    zero-touch artefacts, live error signal, env vars, AWS readiness.
    On a Mac with `make docker-up` done, every section must be PASS
@@ -77,7 +77,7 @@ Print **exactly** this markdown table at the end (no filler prose above/below):
 | # | Check | Status | Detail |
 |---|-------|--------|--------|
 | 1 | Runtime attach | PASS | profile=local qdb=REACHABLE api=OFFLINE |
-| 2 | Static guards (validate-automation) | PASS | 31/31 |
+| 2 | Static guards (validate-automation) | PASS | 27/27 |
 | 3 | Doctor full-system health | PASS | 6/7 sections green (aws SKIP) |
 | 4 | 100% audit | PASS | P=41/41 R=4/4 |
 | 5 | ERROR tail (last 10) | PASS | count=0 |

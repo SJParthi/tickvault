@@ -123,8 +123,6 @@ run_check "auto-fix refresh-instruments executable" \
     test -x scripts/auto-fix-refresh-instruments.sh
 run_check "auto-fix clear-spill executable" \
     test -x scripts/auto-fix-clear-spill.sh
-run_check "error-triage hook executable" \
-    test -x .claude/hooks/error-triage.sh
 # 2026-07-18 (rust-only phase 2c, CUTOVER): .mcp.json launches the Rust
 # server via the launcher; the legacy server + its placeholder-fallback
 # test are DELETED from git (the parity harness re-materializes server.py

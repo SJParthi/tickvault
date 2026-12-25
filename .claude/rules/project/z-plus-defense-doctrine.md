@@ -143,7 +143,8 @@ Every new Claude Code / Cowork session automatically inherits via SessionStart h
 > runs.** `.claude/settings.json` wires only TWO SessionStart hooks:
 > `session-sanity.sh` (branch and uncommitted check, auto-save snapshots,
 > the last 10 errors from the newest `errors.jsonl` file, and the error
-> summary glance) and `session-auto-health.sh` (`scripts/doctor.sh`,
+> summary glance) and `session-auto-health.sh` (`make doctor`,
+> in Rust since 2026-12-24,
 > `scripts/validate-automation.sh` and `scripts/mcp-doctor.sh` in the background;
 > results go to a log file under `data/logs/`). `session-context-brief.sh`
 > exists but nothing runs it. A command hook cannot call an MCP tool, so

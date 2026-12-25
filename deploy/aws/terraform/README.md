@@ -56,7 +56,7 @@ per `.claude/rules/project/aws-budget.md` — **~₹1,022/mo** on `t4g.medium`
    ```
    On first apply, AWS sends a confirmation email — click the link to activate SNS alarm delivery.
 7. **Install Terraform** >= 1.9.0.
-8. **Seed SSM parameters** with Dhan / Telegram / QuestDB credentials BEFORE first boot — run `../../../scripts/aws-seed-ssm-parameters.sh`.
+8. **Seed SSM parameters** with Dhan / Telegram / QuestDB credentials BEFORE first boot — run `cargo run -p tickvault-app --bin tv_secrets -- seed --env prod`.
 9. **(Optional but recommended)** Migrate Terraform state to S3 backend after first apply — see `BACKEND-BOOTSTRAP.md`.
 
 ## First apply

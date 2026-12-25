@@ -96,6 +96,14 @@ data "aws_iam_policy_document" "operator_control_permissions" {
     resources = ["arn:aws:ssm:${var.aws_region}:*:parameter/tickvault/${var.environment}/operator/control-secret"]
   }
 
+  # Quote 69 row 10: Stop stores the stopped-by-owner note, Start clears it.
+  statement {
+    sid       = "WriteOwnerStopNote"
+    effect    = "Allow"
+    actions   = ["ssm:PutParameter"]
+    resources = ["arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault-guard/${var.environment}/owner-stop-day"]
+  }
+
   # Only the portal's Telegram session exchange reads these existing parameters.
   # Terraform passes parameter names. Their SecureString values stay out of state.
   statement {
@@ -231,6 +239,7 @@ resource "aws_lambda_function" "operator_control" {
       TELEGRAM_CHAT_ID_SSM_PARAM    = var.telegram_chat_id_ssm_param
       GH_REPO                       = var.operator_github_repo
       GH_DEPLOY_WORKFLOW            = "deploy-aws.yml"
+      OWNER_STOP_PARAM              = "/tickvault-guard/${var.environment}/owner-stop-day"
       # 2026-12-24: the portal's stop and restart buttons need force on the
       # whole of a Muhurat date, as aws-control.yml does.
       MUHURAT_SESSIONS = local.muhurat_sessions_env

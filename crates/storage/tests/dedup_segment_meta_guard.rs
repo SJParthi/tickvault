@@ -1,13 +1,17 @@
-//! I-P1-11 meta-guard — every DEDUP key in `crates/storage/src/` that
-//! includes `security_id` MUST also include `segment` (or
-//! `exchange_segment`).
+//! I-P1-11 meta-guard — every DEDUP key in `crates/storage/src/` and
+//! `crates/app/src/` that includes `security_id` MUST also include `segment`
+//! (or `exchange_segment`) and `feed`, each as a column of its own.
 //!
 //! Rationale: Dhan reuses numeric `security_id` across different
 //! `ExchangeSegment` values. If a QuestDB DEDUP UPSERT key omits
 //! `segment`, two distinct instruments that happen to share an id
 //! would dedupe into one row and silently corrupt storage. This
-//! file scans every `DEDUP_KEY_*` constant in storage src and fails
+//! file scans every `DEDUP_KEY_*` constant in both crates and fails
 //! the build if any of them lacks `segment`.
+//!
+//! 2026-12-24: the key is split into its columns. Before, any text holding
+//! "segment" or "exchange" passed (`exchange_timestamp` alone was enough), and
+//! only the storage crate was read.
 //!
 //! See: `.claude/rules/project/security-id-uniqueness.md` (I-P1-11)
 //! and `.claude/rules/project/gap-enforcement.md` (STORAGE-GAP-01).
@@ -16,8 +20,31 @@
 
 use std::path::{Path, PathBuf};
 
-fn storage_src_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")
+/// The crates that create tables.
+fn scanned_src_dirs() -> [PathBuf; 2] {
+    let storage = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    [storage.join("src"), storage.join("../app/src")]
+}
+
+/// The columns of a DEDUP key body.
+fn columns(body: &str) -> Vec<&str> {
+    body.split(',').map(str::trim).collect()
+}
+
+/// What an instrument key still needs to name one instrument of one feed:
+/// empty for a key with no `security_id`.
+fn missing_identity_columns(body: &str) -> Vec<&'static str> {
+    let columns = columns(body);
+    let mut missing = Vec::new();
+    if columns.contains(&"security_id") {
+        if !columns.contains(&"segment") && !columns.contains(&"exchange_segment") {
+            missing.push("segment");
+        }
+        if !columns.contains(&"feed") {
+            missing.push("feed");
+        }
+    }
+    missing
 }
 
 fn read_rust_files(dir: &Path) -> Vec<(PathBuf, String)> {
@@ -41,19 +68,20 @@ fn read_rust_files(dir: &Path) -> Vec<(PathBuf, String)> {
     out
 }
 
-/// Returns every line that declares a `DEDUP_KEY_*` constant with its
-/// `"..."` body, across all storage src files.
 /// Returns every `DEDUP_KEY_*` constant with its `"..."` body, across all
-/// storage src files. Robust to rustfmt wrapping the declaration across lines
+/// scanned src files. Robust to rustfmt wrapping the declaration across lines
 /// (`const X: &str =\n    "...";`): when the declaration line has no quote, the
 /// body is found on a following continuation line.
 fn collect_dedup_key_declarations() -> Vec<(PathBuf, usize, String, String)> {
     let mut out = Vec::new();
-    for (path, content) in read_rust_files(&storage_src_dir()) {
+    let files = scanned_src_dirs()
+        .into_iter()
+        .flat_map(|dir| read_rust_files(&dir));
+    for (path, content) in files {
         let lines: Vec<&str> = content.lines().collect();
         for (idx, line) in lines.iter().enumerate() {
             let trimmed = line.trim_start();
-            if !trimmed.contains("DEDUP_KEY_") {
+            if !trimmed.contains("DEDUP_KEY_") || trimmed.starts_with("//") {
                 continue;
             }
             // Only match declarations: `const DEDUP_KEY_X: &str = "..."`.
@@ -102,23 +130,13 @@ fn every_dedup_key_with_security_id_must_include_segment() {
 
     let mut violations: Vec<String> = Vec::new();
     for (path, line, name, body) in &decls {
-        if !body.contains("security_id") {
-            // Constant doesn't touch security_id — out of scope.
-            continue;
-        }
-        // Accept any of: `segment`, `exchange_segment`, bare `exchange`
-        // (the column name used in `subscribed_indices` — a SYMBOL column
-        // that carries the segment string).
-        let has_segment = body.contains("segment")
-            || body.contains("exchange_segment")
-            || body.contains("exchange");
-        if !has_segment {
+        let missing = missing_identity_columns(body);
+        if !missing.is_empty() {
             violations.push(format!(
-                "{}:{} — {} = \"{}\" contains `security_id` but NOT `segment`. \
+                "{}:{} — {} = \"{}\" contains `security_id` but NOT {missing:?}. \
                  Dhan reuses security_id across segments; without `segment` in \
                  the DEDUP key, two distinct instruments with the same id \
-                 silently collapse into one row. Fix by adding `segment` to \
-                 the key.",
+                 silently collapse into one row, and without `feed` two feeds do.",
                 path.display(),
                 line,
                 name,
@@ -134,6 +152,23 @@ fn every_dedup_key_with_security_id_must_include_segment() {
          Rule: .claude/rules/project/security-id-uniqueness.md",
         violations.join("\n\n")
     );
+}
+
+/// A column that only looks like the segment or the feed is not one.
+#[test]
+fn missing_identity_columns_reads_whole_columns_only() {
+    for (body, missing) in [
+        ("ts, security_id, segment, feed", vec![]),
+        ("ts, security_id, exchange_segment, feed", vec![]),
+        ("ts, order_id, event", vec![]),
+        ("ts, security_id, feed", vec!["segment"]),
+        ("ts, security_id, exchange_timestamp, feed", vec!["segment"]),
+        ("ts, security_id, segment_note, feed", vec!["segment"]),
+        ("ts, security_id, segment, feed_seq", vec!["feed"]),
+        ("ts,security_id", vec!["segment", "feed"]),
+    ] {
+        assert_eq!(missing_identity_columns(body), missing, "{body}");
+    }
 }
 
 #[test]

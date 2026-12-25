@@ -16,7 +16,8 @@
 //!    what it could not close in the same spirit (`trade::never_closed_value`:
 //!    the highest traded high), but over a longer stretch (to the session end,
 //!    and from the entry unless its from-exit switch is on), so brutex can show
-//!    a worse price;
+//!    a worse price. The last close of the run before a restart counts too:
+//!    it comes back with the book;
 //! 3. with no price at all nothing is made up: the position stays open and is
 //!    reported.
 //!
@@ -185,7 +186,13 @@ impl SquareOffArm {
             let entry = risk
                 .position_in_segment(key.0, key.1)
                 .map_or(0.0, |p| p.avg_entry_price);
-            let Some(x) = worst_close(net, entry, self.seen.get(&key).copied())
+            // An option that has not traded since this start has no close here;
+            // the last one of the run before came back with the book.
+            let seen = self.seen.get(&key).copied().or_else(|| {
+                risk.last_mark_in_segment(key.0, key.1)
+                    .map(|last| Seen { last, since: None })
+            });
+            let Some(x) = worst_close(net, entry, seen)
                 .and_then(|price| closing_order(&plan, key, net, price, spec))
             else {
                 unpriced = unpriced.saturating_add(1);
@@ -291,6 +298,7 @@ fn report_to_chain(ctx: &RuntimeCtx, key: Key, net_lots: i32, spec: &ContractSpe
         expected_shares: 0,
         runtime_net_shares: i64::from(net_lots).saturating_mul(i64::from(spec.lot_size.max(1))),
         runtime_before_shares: None,
+        booked_avg_paise: None,
     };
     if tx.try_send(r).is_err() {
         metrics::counter!(POSITION_REPORTS_DROPPED).increment(1);
@@ -301,7 +309,7 @@ fn push_row(ctx: &RuntimeCtx, row: LiveOrderEvent) {
     if let Some(tx) = ctx.live_fill_events.as_ref()
         && tx.try_send(row).is_err()
     {
-        metrics::counter!(crate::live_fill::EVENTS_DROPPED_COUNTER).increment(1);
+        crate::live_fill::event_loss::note_event_row_dropped("square_off_event_channel");
     }
 }
 

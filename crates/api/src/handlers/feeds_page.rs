@@ -1,25 +1,18 @@
-//! Operator feed-control webpage (operator directive 2026-06-21: *"only choice
-//! is in webpage it should allow me to turn on or off the feed — single or
-//! multiple feeds"*).
+//! Feed status webpage, served at `GET /feeds`.
 //!
-//! A single self-contained HTML page (no framework, no build step, no external
-//! CDN) served at `GET /feeds`. It is the operator-facing front-end for the
-//! already-existing feed-toggle API:
-//! - `GET  /api/feeds`        → reads each feed's live on/off state
-//! - `POST /api/feeds/{feed}` → flips a feed. PR-E: BOTH Dhan and Groww are
-//!   live-toggleable; the Dhan *disable* direction is safety-gated server-side
-//!   (refused once live trading is on) and the page surfaces that 409 + re-syncs.
+//! One self-contained HTML page (no framework, no build step, no external
+//! CDN) that shows each feed's state and health:
+//! - `GET /api/feeds`        → each feed's on/off state
+//! - `GET /api/feeds/health` → each feed's health verdict
 //!
-//! The HTML shell itself carries no secrets, so it is a PUBLIC route; the
-//! read-only `GET /api/feeds` + `/api/feeds/health` reads it renders from are
-//! public too. The MUTATING toggle `POST /api/feeds/{feed}` is bearer-gated in
-//! ALL modes (2026-07-04 operator quote, websocket-connection-scope-lock.md
-//! "FEED TOGGLE BEARER-GATED IN ALL MODES" — the 2026-06-23 tokenless dry-run
-//! carve-out is retired). The page keeps the operator's API token in
-//! `sessionStorage` and sends it as `Authorization: Bearer <token>`; fetch the
-//! token via `aws ssm get-parameter --name /tickvault/<env>/api/bearer-token
-//! --with-decryption`. The feed rows are rendered from a small descriptor list
-//! so adding a future feed is a one-line change here once the API reports it.
+//! It offers NO switch (2026-12-24). It drew an on/off slider per feed since
+//! 2026-06-21, but no socket reads the flag behind it and
+//! `POST /api/feeds/{feed}` answers 409 for every feed, so each click was
+//! refused. A feed changes by configuration and a restart. The API-token box
+//! went with the slider: both reads are public.
+//!
+//! The feed rows are rendered from [`Feed::ALL`], so a future feed needs no
+//! edit here.
 
 use axum::http::header;
 use axum::response::{Html, IntoResponse};
@@ -33,14 +26,14 @@ const FEEDS_PAGE_CSP: &str = "default-src 'self'; script-src 'unsafe-inline'; \
      style-src 'unsafe-inline'; img-src 'self'; connect-src 'self'; \
      frame-ancestors 'self'; base-uri 'none'; form-action 'none'";
 
-/// The self-contained operator feed-control page (HTML + CSS + JS, no external
+/// The self-contained feed status page (HTML + CSS + JS, no external
 /// deps). Static content — served at `GET /feeds`.
 const FEEDS_PAGE_HTML: &str = r#"<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>TickVault — Feed Control</title>
+<title>TickVault — Feed Status</title>
 <style>
   :root { color-scheme: light dark; }
   body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
@@ -48,12 +41,6 @@ const FEEDS_PAGE_HTML: &str = r#"<!DOCTYPE html>
          line-height: 1.5; }
   h1 { font-size: 1.4rem; margin: 0 0 4px; }
   .sub { color: #888; margin: 0 0 20px; font-size: 0.9rem; }
-  .token-row { display: flex; gap: 8px; margin-bottom: 20px; align-items: center; }
-  .token-row input { flex: 1; padding: 8px 10px; font-size: 0.95rem;
-                     border: 1px solid #8884; border-radius: 8px; }
-  button { padding: 8px 14px; font-size: 0.95rem; border: 1px solid #8884;
-           border-radius: 8px; background: #8881; cursor: pointer; }
-  button:hover { background: #8883; }
   .feed { display: flex; align-items: center; justify-content: space-between;
           padding: 16px; border: 1px solid #8884; border-radius: 12px;
           margin-bottom: 12px; }
@@ -73,16 +60,6 @@ const FEEDS_PAGE_HTML: &str = r#"<!DOCTYPE html>
   .badge.v-disabled { background: #99999922; color: #777;    } /* grey   */
   .badge.v-unknown  { background: #6d28d922; color: #6d28d9; } /* purple */
   .badge.v-none     { background: #8881;     color: #999;    } /* neutral */
-  .switch { position: relative; width: 52px; height: 30px; flex: none; }
-  .switch input { opacity: 0; width: 0; height: 0; }
-  .slider { position: absolute; inset: 0; background: #ccc; border-radius: 999px;
-            transition: .2s; cursor: pointer; }
-  .slider:before { content: ""; position: absolute; height: 24px; width: 24px;
-                   left: 3px; top: 3px; background: #fff; border-radius: 50%;
-                   transition: .2s; }
-  input:checked + .slider { background: #15803d; }
-  input:checked + .slider:before { transform: translateX(22px); }
-  input:disabled + .slider { opacity: .45; cursor: not-allowed; }
   #status { margin-top: 16px; font-size: 0.9rem; min-height: 1.2em; }
   .warn { color: #b45309; }
   .err  { color: #b91c1c; }
@@ -90,48 +67,25 @@ const FEEDS_PAGE_HTML: &str = r#"<!DOCTYPE html>
 </style>
 </head>
 <body>
-  <h1>TickVault — Feed Control</h1>
+  <h1>TickVault — Feed Status</h1>
   <p class="sub"><b>📊 Market data comes from two places: the live Dhan
-     price feed, and the per-minute Dhan catch-up pulls. Both run regardless
-     of the switches below.</b> Today's numbers are on the
-     <a href="/board">Live Board</a>.</p>
-  <p class="sub">The switches below do <b>not</b> start or stop the live
-     price feed — that is set before start-up and reported here, not
-     controlled here. Leave them alone unless you have been told otherwise.</p>
-
-  <div class="token-row">
-    <input id="token" type="password" placeholder="API token (required to toggle feeds)"
-           autocomplete="off">
-    <button id="save">Save &amp; refresh</button>
-  </div>
+     price feed, and the per-minute Dhan catch-up pulls.</b> Today's numbers
+     are on the <a href="/board">Live Board</a>.</p>
+  <p class="sub">This page only shows the feeds. It does <b>not</b> start or stop the live
+     price feed: that is set in the settings file, and a change needs a restart.</p>
 
   <div id="feeds"></div>
   <div id="status"></div>
 
 <script>
 // Feed descriptors — SERVER-RENDERED from common::feed::Feed::ALL (the single
-// source). Adding a feed to the enum makes its switch appear here with ZERO page
+// source). Adding a feed to the enum makes its row appear here with ZERO page
 // edits (operator: "no static, always dynamic"). JSON-injected (serde) so values
 // are escape-safe; the DOM render below still uses textContent (XSS-proof).
 const FEEDS = __TV_FEEDS_JSON__;
 
-const tokenEl  = document.getElementById("token");
 const feedsEl  = document.getElementById("feeds");
 const statusEl = document.getElementById("status");
-
-tokenEl.value = sessionStorage.getItem("tv_api_token") || "";
-
-function authHeaders(extra) {
-  const h = extra || {};
-  const t = tokenEl.value.trim();
-  if (t) {
-    h["Authorization"] = "Bearer " + t;
-    // Persist on every use (not just the Save button) so a reload keeps the
-    // token and doesn't drop back to "Unauthorized" (hostile-review LOW).
-    sessionStorage.setItem("tv_api_token", t);
-  }
-  return h;
-}
 
 function setStatus(msg, cls) {
   statusEl.textContent = msg;
@@ -148,29 +102,24 @@ const VERDICTS = {
   unknown:  { label: "UNKNOWN",  cls: "v-unknown"  },
 };
 
-// SP6 in-flight guard (hostile-review HIGH): refresh() is async with two awaited
-// fetches; the 5s auto-refresh timer + a manual Save on a slow network could
-// otherwise overlap and re-render (replaceChildren) mid-click, snapping a toggle
-// back. A single boolean serialises refreshes — no overlap, no flicker, no leak.
+// One refresh at a time. Every read ends after 10 s, so a dead line cannot
+// hold the flag and leave old lights on screen.
+const opts = () => ({ signal: AbortSignal.timeout(10000) });
 let refreshing = false;
 async function refresh() {
   if (refreshing) return;
   refreshing = true;
   try {
-    const res = await fetch("/api/feeds", { headers: authHeaders() });
-    if (res.status === 401) {
-      setStatus("Unauthorized — enter your API token above.", "err");
-      feedsEl.replaceChildren();
-      return;
-    }
-    if (!res.ok) { setStatus("Failed to read feeds (HTTP " + res.status + ").", "err"); return; }
+    const res = await fetch("/api/feeds", opts());
+    if (!res.ok) { feedsEl.replaceChildren(); setStatus("Failed to read feeds (HTTP " + res.status + ").", "err"); return; }
     const data = await res.json();
     // SP6: best-effort live-feed health overlay. If it fails, the on/off rows
-    // still render (badge shows a neutral "—") — the control never breaks.
+    // still render (badge shows a neutral "—").
     const health = await fetchHealth();
     render(data, health);
     setStatus("Updated " + new Date().toLocaleTimeString(), "ok");
   } catch (e) {
+    feedsEl.replaceChildren();
     setStatus("Network error reading feeds.", "err");
   } finally {
     refreshing = false;
@@ -181,7 +130,7 @@ async function refresh() {
 // any error returns an empty map so the page degrades to the on/off rows.
 async function fetchHealth() {
   try {
-    const res = await fetch("/api/feeds/health", { headers: authHeaders() });
+    const res = await fetch("/api/feeds/health", opts());
     if (!res.ok) return {};
     const body = await res.json();
     const byKey = {};
@@ -217,10 +166,8 @@ function render(data, health) {
 
     const metaDiv = document.createElement("div");
     metaDiv.className = "meta" + (laneStalled ? " warn" : "");
-    // 2026-08-21: the runtime cold-start branch here belonged to the removed
-    // second feed — every remaining feed is config+restart for cold start (the
-    // toggle only pauses/resumes an already-running pool), so a stalled lane
-    // has exactly one honest explanation.
+    // Every feed starts from configuration, so a stalled lane has exactly one
+    // honest explanation.
     metaDiv.textContent = laneStalled
       ? "Enabled, but the feed was not started at boot — set it on in config and restart to actually stream."
       : f.note;
@@ -248,20 +195,14 @@ function render(data, health) {
       // Plain-English, no jargon (operator commandments). Numbers are real.
       const parts = [];
       if (hv.reason) parts.push(hv.reason);
-      // Connection wording (operator 2026-06-29 — kill the "not connected ·
-      // subscribed 767" self-contradiction): `connected` reflects STREAMING, not
-      // the socket, so a subscribed-but-not-yet-streaming feed (e.g. market
-      // closed) had connected=false yet subscribed=767. A successful subscribe IS
-      // proof the socket was up (you cannot subscribe without a live socket), so
-      // when there is a subscribe proof but no stream yet, say "connected ·
-      // awaiting first tick" — never a blunt "not connected" beside a subscribe
-      // count. "not connected" stays only when there is NO subscribe proof.
+      // Operator 2026-06-29: a feed that is subscribed and has not sent a
+      // price yet is awaiting its first tick, not "not connected". Once it has
+      // sent one, no live connection means just that.
       const subscribed = (hv.subscribed_total || 0) > 0;
       if (hv.connected) {
         parts.push("connected");
       } else if (subscribed) {
-        parts.push("connected");
-        parts.push("awaiting first tick");
+        parts.push(hv.last_tick_age_secs == null ? "awaiting first tick" : "not connected");
       } else {
         parts.push("not connected");
       }
@@ -283,55 +224,15 @@ function render(data, health) {
       left.appendChild(healthLine);
     }
 
-    const sw = document.createElement("label");
-    sw.className = "switch";
-    const cb = document.createElement("input");
-    cb.type = "checkbox";
-    cb.checked = enabled;
-    cb.disabled = !f.toggleable;
-    if (f.toggleable) cb.addEventListener("change", () => setFeed(f.key, cb.checked));
-    const sl = document.createElement("span");
-    sl.className = "slider";
-    sw.appendChild(cb); sw.appendChild(sl);
-
-    row.appendChild(left); row.appendChild(sw);
+    row.appendChild(left);
     feedsEl.appendChild(row);
   }
 }
 
-async function setFeed(key, enabled) {
-  setStatus("Setting " + key + " " + (enabled ? "ON" : "OFF") + "…", "");
-  try {
-    const res = await fetch("/api/feeds/" + key, {
-      method: "POST",
-      headers: authHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify({ enabled: enabled }),
-    });
-    if (res.status === 401) { setStatus("Unauthorized — enter your API token.", "err"); await refresh(); return; }
-    if (!res.ok) {
-      let msg = "HTTP " + res.status;
-      try { const b = await res.json(); if (b.error) msg = b.error; } catch (e) {}
-      setStatus("Could not change " + key + ": " + msg, "err");
-      await refresh();
-      return;
-    }
-    await refresh();
-  } catch (e) {
-    setStatus("Network error changing " + key + ".", "err");
-    await refresh();
-  }
-}
-
-document.getElementById("save").addEventListener("click", () => {
-  sessionStorage.setItem("tv_api_token", tokenEl.value.trim());
-  refresh();
-});
-
 refresh();
 // SP6: auto-refresh every 5s so the health lights update live ("watch in real
-// time"). The on/off control still works between ticks. Skip polling when the
-// tab is hidden (security-review LOW — no needless load on a backgrounded tab);
-// a manual focus/Save still refreshes immediately.
+// time"). Skip polling when the tab is hidden (security-review LOW — no needless
+// load on a backgrounded tab).
 setInterval(() => { if (!document.hidden) refresh(); }, 5000);
 </script>
 </body>
@@ -348,7 +249,6 @@ const FEEDS_JSON_MARKER: &str = "__TV_FEEDS_JSON__";
 struct FeedRowDescriptor {
     key: &'static str,
     label: &'static str,
-    toggleable: bool,
     note: String,
 }
 
@@ -372,15 +272,11 @@ fn feed_note(feed: Feed) -> String {
             feed.display_name()
         );
     }
-    if feed.is_runtime_toggleable() {
-        format!(
-            "{} live market-data feed — turn on/off. Off disconnects the live feed + stops \
-             storing; on reconnects + re-subscribes.",
-            feed.display_name()
-        )
-    } else {
-        format!("{} feed — status only.", feed.display_name())
-    }
+    format!(
+        "{} live price feed. Shown here, not switched here: a change needs the settings file \
+         and a restart.",
+        feed.display_name()
+    )
 }
 
 /// The JSON descriptor array for every feed in [`Feed::ALL`]. `serde_json` escapes
@@ -392,7 +288,6 @@ fn feeds_descriptors_json() -> String {
         .map(|feed| FeedRowDescriptor {
             key: feed.as_str(),
             label: feed.display_name(),
-            toggleable: feed.is_runtime_toggleable(),
             note: feed_note(feed),
         })
         .collect();
@@ -400,15 +295,14 @@ fn feeds_descriptors_json() -> String {
     serde_json::to_string(&rows).unwrap_or_else(|_| "[]".to_string())
 }
 
-/// Render the full feed-control page with the `Feed::ALL`-derived descriptor array
+/// Render the full feed status page with the `Feed::ALL`-derived descriptor array
 /// injected (operator: "no static, always dynamic").
 fn render_feeds_page_html() -> String {
     FEEDS_PAGE_HTML.replace(FEEDS_JSON_MARKER, &feeds_descriptors_json())
 }
 
-/// `GET /feeds` — serve the operator feed-control webpage. Public route (the HTML
-/// shell holds no secrets); all reads/toggles it issues go through the bearer-auth
-/// `/api/feeds` endpoints. Ships `X-Frame-Options: SAMEORIGIN` + a CSP with
+/// `GET /feeds` — serve the feed status webpage. Public route (the HTML shell
+/// holds no secrets, and both endpoints it reads are public). Ships `X-Frame-Options: SAMEORIGIN` + a CSP with
 /// `frame-ancestors 'self'` to block click-jacking (security-review). The feed rows
 /// are rendered dynamically from [`Feed::ALL`].
 // WIRING-EXEMPT: wired at crates/api/src/lib.rs as `get(handlers::feeds_page::feeds_page)`. An axum route handler is passed by REFERENCE and never called by us, so the guard's `name(` call-shape matcher cannot see it — true of every page handler here, not a dormancy claim.
@@ -433,7 +327,7 @@ mod tests {
             "is an HTML document"
         );
         assert!(
-            FEEDS_PAGE_HTML.contains("TickVault — Feed Control"),
+            FEEDS_PAGE_HTML.contains("TickVault — Feed Status"),
             "has the title"
         );
         // Operator-scare fix (2026-07-20): the REST cadence capture status is
@@ -442,16 +336,15 @@ mod tests {
         // Dhan live lane was revived 2026-08-09 and runs, so the page told the
         // operator that the switch beside his RUNNING feed was retired and
         // safe to ignore — and this assertion is what kept that sentence
-        // there. The page must now say the live feed exists and that these
-        // switches do not control it.
+        // there. The page must say the live feed exists and that this page
+        // does not control it.
         assert!(
             FEEDS_PAGE_HTML.contains("live Dhan") && FEEDS_PAGE_HTML.contains("catch-up pulls"),
             "the page must name BOTH market-data sources"
         );
         assert!(
-            FEEDS_PAGE_HTML.contains("do <b>not</b> start or stop the live"),
-            "the page must say plainly that these switches do not control the \
-             live feed"
+            FEEDS_PAGE_HTML.contains("does <b>not</b> start or stop the live"),
+            "the page must say plainly that it does not control the live feed"
         );
         assert!(
             !FEEDS_PAGE_HTML.contains("RETIRED live-WS lanes"),
@@ -481,46 +374,55 @@ mod tests {
         );
     }
 
+    /// Regression (2026-12-24): a read on a dead line never ended, so old
+    /// green lights stayed on screen.
     #[test]
-    fn test_feeds_page_calls_the_feed_toggle_api() {
-        // The page must read GET /api/feeds and POST /api/feeds/{feed} — the
-        // existing backend contract. Guards against the page drifting from the API.
-        assert!(
-            FEEDS_PAGE_HTML.contains("/api/feeds"),
-            "reads the feeds API"
-        );
-        assert!(
-            FEEDS_PAGE_HTML.contains("\"/api/feeds/\" + key"),
-            "posts the per-feed toggle"
-        );
-        assert!(
-            FEEDS_PAGE_HTML.contains("Authorization"),
-            "sends the bearer token"
-        );
+    fn test_regression_feeds_page_bounds_every_read_and_drops_old_lights() {
+        assert!(FEEDS_PAGE_HTML.contains("signal: AbortSignal.timeout(10000)"));
+        assert_eq!(FEEDS_PAGE_HTML.matches("fetch(").count(), 2);
+        assert_eq!(FEEDS_PAGE_HTML.matches(", opts());").count(), 2);
+        for failed in [
+            "if (!res.ok) { feedsEl.replaceChildren();",
+            "feedsEl.replaceChildren();\n    setStatus(\"Network error reading feeds.\"",
+        ] {
+            assert!(FEEDS_PAGE_HTML.contains(failed), "{failed}");
+        }
+        // A feed that lost its connection after sending prices says so, with
+        // its subscribe count beside it.
+        assert!(FEEDS_PAGE_HTML.contains(
+            "hv.last_tick_age_secs == null ? \"awaiting first tick\" : \"not connected\""
+        ));
     }
 
     #[test]
-    fn test_feeds_page_renders_both_feeds_single_or_multiple() {
-        // Operator demand: turn feeds on/off, single OR multiple. Each feed has its
-        // own independent switch descriptor — now SERVER-RENDERED from Feed::ALL.
+    fn test_feeds_page_offers_no_switch_the_server_refuses() {
+        // `POST /api/feeds/{feed}` answers 409 for every feed (pinned beside
+        // it in `feeds.rs`), so the page reads and never writes.
         let html = render_feeds_page_html();
-        assert!(
-            html.contains("\"key\":\"dhan\""),
-            "dhan row present (rendered)"
-        );
-        assert!(
-            html.contains("\"key\":\"truedata\""),
-            "truedata row present (rendered)"
-        );
-        // Retargeted from the groww row on 2026-08-21: the claim under test is
-        // that EVERY Feed::ALL member is server-rendered as its own switch, so
-        // the second row has to be whatever the second feed is today.
-        // PR-E: BOTH feeds are live-toggleable now (Dhan disable is safety-gated
-        // server-side; the page shows the API's 409 + re-syncs on a gated reject).
-        assert!(
-            html.contains("\"toggleable\":true"),
-            "feeds are live-toggleable (rendered)"
-        );
+        assert!(html.contains("fetch(\"/api/feeds\", "), "reads the state");
+        for gone in [
+            "method:",
+            "\"POST\"",
+            "checkbox",
+            "<input",
+            "<button",
+            "setFeed",
+            "toggleable",
+            "turn on/off",
+            "Authorization",
+            "tv_api_token",
+        ] {
+            assert!(!html.contains(gone), "the page still carries `{gone}`");
+        }
+        assert!(html.contains("a change needs the settings file and a restart"));
+    }
+
+    #[test]
+    fn test_feeds_page_renders_both_feeds() {
+        let html = render_feeds_page_html();
+        for key in ["\"key\":\"dhan\"", "\"key\":\"truedata\""] {
+            assert!(html.contains(key), "{key} row present (rendered)");
+        }
     }
 
     #[test]
@@ -535,7 +437,7 @@ mod tests {
             let needle = format!("\"key\":\"{}\"", feed.as_str());
             assert!(
                 html.contains(&needle),
-                "rendered feed-control page is missing a row for feed '{}' (Feed::ALL)",
+                "rendered feed status page is missing a row for feed '{}' (Feed::ALL)",
                 feed.as_str()
             );
             // The label + a non-empty note are present too.
@@ -619,7 +521,7 @@ mod tests {
         // Operator 2026-06-29: a subscribed-but-not-yet-streaming feed (e.g.
         // market closed) must NOT show a self-contradictory "not connected ·
         // subscribed 767". A successful subscribe proves the socket was up, so the
-        // page derives "awaiting first tick" from connected + subscribed_total
+        // page derives "awaiting first tick" from the first-tick age beside them
         // rather than blurting "not connected" next to a subscribe count.
         assert!(
             FEEDS_PAGE_HTML.contains("awaiting first tick"),
@@ -666,13 +568,13 @@ mod tests {
 
     #[test]
     fn test_feeds_page_serialises_refresh_no_overlap() {
-        // SP6 (hostile-review HIGH): the 5s auto-refresh + a manual Save must not
-        // overlap and re-render mid-click. An in-flight guard serialises refreshes.
+        // SP6 (hostile-review HIGH): two refreshes must not overlap on a slow
+        // network. An in-flight guard serialises them.
         assert!(
             FEEDS_PAGE_HTML.contains("let refreshing = false")
                 && FEEDS_PAGE_HTML.contains("if (refreshing) return"),
             "refresh() has an in-flight guard so concurrent refreshes can't race \
-             replaceChildren() mid-toggle"
+             replaceChildren()"
         );
     }
 

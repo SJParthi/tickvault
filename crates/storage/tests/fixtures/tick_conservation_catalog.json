@@ -17,6 +17,9 @@
     ["decode_cut_short", "LONG", false, false, true, true, "DAY", "ts", 32, 32, 32, false],
     ["decode_skipped", "LONG", false, false, true, true, "DAY", "ts", 32, 32, 32, false],
     ["decode_bytes_lost", "LONG", false, false, true, true, "DAY", "ts", 32, 32, 32, false],
-    ["decode_size_mismatch", "LONG", false, false, true, true, "DAY", "ts", 32, 32, 32, false]
+    ["decode_size_mismatch", "LONG", false, false, true, true, "DAY", "ts", 32, 32, 32, false],
+    ["decode_bad_price", "LONG", false, false, true, true, "DAY", "ts", 32, 32, 32, false],
+    ["decode_bad_time", "LONG", false, false, true, true, "DAY", "ts", 32, 32, 32, false],
+    ["decode_not_saved", "LONG", false, false, true, true, "DAY", "ts", 32, 32, 32, false]
   ]
 }

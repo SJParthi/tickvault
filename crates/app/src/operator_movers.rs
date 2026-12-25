@@ -9,7 +9,9 @@ use tickvault_common::operator_movers_wire::{
     Reply, SELECTION_LIMIT, Snapshot, SourceStatus, Stock,
 };
 
-const LOCAL_API_TIMEOUT_SECS: u64 = 5;
+/// 7 (was 5): after the close the API makes a second read, for the official
+/// closing prices.
+const LOCAL_API_TIMEOUT_SECS: u64 = 7;
 const CAPTURE_TIMEOUT_SECS: u64 = 12;
 
 #[derive(Deserialize)]
@@ -481,6 +483,18 @@ mod tests {
                 .unwrap()
                 .unwrap();
         }
+    }
+
+    /// The closing-price read must not turn an answer that took up to 5 s
+    /// into "app unavailable" on the portal.
+    #[test]
+    fn test_local_client_waits_for_the_closing_price_read_too() {
+        use std::time::Duration;
+        let local = Duration::from_secs(LOCAL_API_TIMEOUT_SECS);
+        let closing = tickvault_api::handlers::fno_stocks::CLOSING_QUERY_TIMEOUT;
+        assert!(local >= Duration::from_secs(5) + closing);
+        // The secret read before the call needs the rest.
+        assert!(local + Duration::from_secs(5) <= Duration::from_secs(CAPTURE_TIMEOUT_SECS));
     }
 
     #[tokio::test]

@@ -97,7 +97,7 @@ make aws-deploy
 
 1. **Confirm the alert email.** AWS sends `sjparthi93@gmail.com` a
    *"Subscription Confirmation"* — click the link so alerts can reach you.
-2. **Give the robot your secrets once.** Run `./scripts/aws-seed-ssm-parameters.sh prod`
+2. **Give the robot your secrets once.** Run `cargo run -p tickvault-app --bin tv_secrets -- seed --env prod`
    and paste your Dhan client-id / secret / TOTP + Telegram token when prompted.
    (These are YOUR private credentials — by design only you can supply them; AWS
    stores them encrypted and the app reads them automatically every boot.)

@@ -344,6 +344,51 @@ fn test_next_special_day_looks_ahead_a_bounded_number_of_days() {
     );
 }
 
+/// Scope lock 2026-12-25, row 15: only a day whose published session ends
+/// before 15:30 or starts after it keeps hours of its own.
+#[test]
+fn test_own_session_secs_only_for_a_session_away_from_the_ordinary_close() {
+    let mut config = trading();
+    for (date, start, end) in [
+        ("2026-06-06", "13:45", "14:45"),
+        ("2026-06-07", "18:00", "19:15"),
+        ("2026-06-13", "09:15", "15:30"),
+        ("2026-06-14", "15:30", "15:45"),
+        // A Wednesday with an evening session on top of its ordinary day.
+        ("2026-06-17", "18:00", "19:00"),
+        // A Thursday with an extra session before its ordinary one.
+        ("2026-06-18", "07:30", "08:30"),
+        // A Friday the exchange shortened beforehand.
+        ("2026-06-19", "09:15", "13:00"),
+        ("2026-06-20", "", ""),
+    ] {
+        config.muhurat_trading_dates.push(session(date, start, end));
+    }
+    let cal = TradingCalendar::from_config(&config)
+        .and_then(|c| c.with_special_days(&special()))
+        .expect("calendar");
+    let own = |m, d| cal.own_session_secs(day(2026, m, d));
+    assert_eq!(own(5, 16), Some((9 * H + 15 * M, 12 * H + 30 * M)), "drill");
+    assert_eq!(own(6, 6), Some((13 * H + 45 * M, 14 * H + 45 * M)));
+    assert_eq!(own(6, 7), Some((18 * H, 19 * H + 15 * M)));
+    assert_eq!(own(6, 19), Some((9 * H + 15 * M, 13 * H)), "short weekday");
+    for (m, d) in [
+        (6, 13),
+        (6, 14),
+        (6, 17),
+        (6, 18),
+        (6, 20),
+        (2, 1),
+        (11, 8),
+        (2, 24),
+        (3, 7),
+        (5, 21),
+        (6, 21),
+    ] {
+        assert_eq!(own(m, d), None, "2026-{m}-{d}");
+    }
+}
+
 #[test]
 fn test_after_close_checks_apply_to_daytime_sessions_only() {
     let mut config = trading();

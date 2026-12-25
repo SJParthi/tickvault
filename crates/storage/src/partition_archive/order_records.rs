@@ -32,6 +32,12 @@
 //! * A table QuestDB does not report at all is listed under `no_table`, apart
 //!   from `no_rows`: nothing is known about its rows of that day. It does not
 //!   hold the seal back, because a table whose feature never ran is not there.
+//! * A row QuestDB refused for good is in no table. The files holding such rows
+//!   (`<spill>/<table>/quarantine/`) are copied as they are to
+//!   `order-records/<day>/quarantine/` and listed under `quarantined`, and that
+//!   seal is never `complete` (2026-12-24 audit). The day of such a file is the
+//!   IST day its name says it was spilled on; a file with another name is not
+//!   copied.
 //! * Trade diary rows not sent yet wait in `data/state/trade-diary.json`, not
 //!   in an audit spill folder, so a seal can read complete while they wait. The
 //!   next look inside the caller's look-back picks them up.
@@ -143,13 +149,23 @@ pub struct SealedTable {
     pub sha256_hex: String,
 }
 
+/// One audit spill file with rows QuestDB refused for good, copied as it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantinedFile {
+    pub table: String,
+    pub key: String,
+    pub bytes: u64,
+    pub sha256_hex: String,
+}
+
 /// `order-records/<day>/seal-<n>.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaySeal {
     pub schema_version: u32,
     pub day: String,
     pub sealed_at_ist: String,
-    /// `false` when rows of the day may still be waiting on disk (`pending`).
+    /// `false` when rows of the day may still be waiting on disk (`pending`)
+    /// or are only in the refused files (`quarantined`).
     pub complete: bool,
     pub pending: Vec<String>,
     pub tables: Vec<SealedTable>,
@@ -158,12 +174,17 @@ pub struct DaySeal {
     /// Tables QuestDB did not report at all.
     #[serde(default)]
     pub no_table: Vec<String>,
+    /// Files of rows QuestDB refused for good: `tables` does not hold them.
+    #[serde(default)]
+    pub quarantined: Vec<QuarantinedFile>,
 }
 
 /// How one [`OrderRecords::seal_day`] call ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SealOutcome {
-    /// A new seal was written.
+    /// A new seal was written. `complete` is `false` when rows may still be
+    /// waiting on disk, so another try can help; refused rows never land, so
+    /// they make only the seal itself incomplete ([`DaySeal::quarantined`]).
     Sealed {
         key: String,
         rows: u64,
@@ -204,6 +225,16 @@ const fn busy_backoff() -> ExportBusyBackoff {
 /// `YYYY-MM-DD`.
 fn day_text(day: NaiveDate) -> String {
     day.format("%Y-%m-%d").to_string()
+}
+
+/// `HHMMSS` of an IST second of day (`240000` for the day's end). Pure.
+fn clock_text(secs_of_day: u32) -> String {
+    format!(
+        "{:02}{:02}{:02}",
+        secs_of_day / 3_600,
+        secs_of_day / 60 % 60,
+        secs_of_day % 60
+    )
 }
 
 /// `order-records/<day>/`. Pure.
@@ -264,13 +295,49 @@ fn shrunk_from(prev: Option<&DaySeal>, table: &str, rows_now: u64) -> Option<u64
 /// Whether `now` says something the current seal does not: other files, or
 /// the same files with nothing pending any more. Pure, O(tables).
 fn needs_new_seal(prev: Option<&DaySeal>, now: &DaySeal) -> bool {
-    prev.is_none_or(|p| p.tables != now.tables || (now.complete && !p.complete))
+    prev.is_none_or(|p| {
+        p.tables != now.tables
+            || p.quarantined != now.quarantined
+            || (now.complete && !p.complete)
+            || (now.pending.is_empty() && !p.pending.is_empty())
+    })
+}
+
+/// The IST day an audit spill file was written on, from the unix nanoseconds
+/// its name starts with. Pure.
+fn spilled_on(name: &str) -> Option<NaiveDate> {
+    let nanos: i64 = name.split('-').next()?.parse().ok()?;
+    let at = chrono::DateTime::from_timestamp(nanos.div_euclid(1_000_000_000), 0)?;
+    let ist = at.with_timezone(&tickvault_common::trading_calendar::ist_offset());
+    Some(ist.date_naive())
+}
+
+/// The files of `table` that QuestDB refused for good and that were spilled on
+/// `day`, sorted, whole files and `.rejected-lines` alike. A folder that does
+/// not exist holds none. Blocking, O(files log files).
+fn quarantined_on(base: &Path, table: &str, day: NaiveDate) -> std::io::Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(base.join(table).join("quarantine")) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let of_day = entry.file_name().to_str().and_then(spilled_on) == Some(day);
+        if of_day && entry.file_type()?.is_file() {
+            files.push(entry.path());
+        }
+    }
+    files.sort_unstable();
+    Ok(files)
 }
 
 /// Whether a failed flush of `table` left rows in its audit spill folder that
 /// the drain has not written to QuestDB yet. A folder that cannot be listed
 /// reads as waiting (never a silent "complete"); one that does not exist holds
-/// nothing. Quarantined rows sit in a sub-folder and are not waiting.
+/// nothing. Quarantined rows sit in a sub-folder and are not waiting: no retry
+/// lands them, and [`quarantined_on`] copies them.
 /// Blocking, O(files).
 fn audit_spill_waiting(base: &Path, table: &str) -> bool {
     match std::fs::read_dir(base.join(table)) {
@@ -300,7 +367,7 @@ enum TableCopy {
 pub struct OrderRecords {
     pub(super) archiver: PartitionArchiver,
     /// Where failed audit flushes wait (`crate::audit_spill::AUDIT_SPILL_BASE`).
-    spill_base: PathBuf,
+    pub(super) spill_base: PathBuf,
     /// Whether QuestDB accepted every `partition_archive_audit` statement in
     /// this process. No row is sent before that: a row written to a missing
     /// table would make QuestDB create one with no DEDUP key, and a new box
@@ -506,6 +573,9 @@ impl OrderRecords {
             tables: Vec::new(),
             no_rows: Vec::new(),
             no_table: Vec::new(),
+            // Kept from seal to seal: refused rows stay refused, and a new
+            // disk no longer has the folder they came from.
+            quarantined: prev.map_or_else(Vec::new, |p| p.quarantined.clone()),
         };
         for (table, order_by) in ORDER_RECORD_TABLES {
             if !keep_going() {
@@ -513,6 +583,19 @@ impl OrderRecords {
             }
             if off_worker(|| audit_spill_waiting(&self.spill_base, table)) {
                 now.pending.push(format!("spill_waiting:{table}"));
+            }
+            // Also read after the spill folder: a file leaves that one only
+            // once its rows landed or its refused rows are set aside.
+            match off_worker(|| quarantined_on(&self.spill_base, table, day)) {
+                Ok(files) => {
+                    for path in files {
+                        let copied = self.copy_quarantined(day, table, &path).await?;
+                        if !now.quarantined.contains(&copied) {
+                            now.quarantined.push(copied);
+                        }
+                    }
+                }
+                Err(_) => now.pending.push(format!("quarantine_unreadable:{table}")),
             }
             // Read after the spill folder: a file the drain has just posted is
             // gone from the folder, and its rows then show here as not applied.
@@ -559,8 +642,9 @@ impl OrderRecords {
                 }
             }
         }
-        now.complete = now.pending.is_empty();
-        if now.tables.is_empty() && prev.is_none() {
+        let settled = now.pending.is_empty();
+        now.complete = settled && now.quarantined.is_empty();
+        if now.tables.is_empty() && now.quarantined.is_empty() && prev.is_none() {
             if !must_seal {
                 return Ok(SealOutcome::NothingToSeal);
             }
@@ -576,9 +660,7 @@ impl OrderRecords {
         if !needs_new_seal(prev, &now) {
             // Never "complete" while rows may wait on disk, even when the
             // seal was complete before they arrived.
-            return Ok(SealOutcome::Unchanged {
-                complete: now.complete,
-            });
+            return Ok(SealOutcome::Unchanged { complete: settled });
         }
         let n = current.as_ref().map_or(1, |(n, _)| n.saturating_add(1));
         self.write_seal(day, n, now).await
@@ -619,12 +701,48 @@ impl OrderRecords {
         self.record(&audit).await;
         info!(
             %day, seal = %key, rows, complete = seal.complete, pending = ?seal.pending,
+            quarantined_files = seal.quarantined.len(),
             "order records: the day is sealed in S3"
         );
         Ok(SealOutcome::Sealed {
             key,
             rows,
-            complete: seal.complete,
+            complete: seal.pending.is_empty(),
+        })
+    }
+
+    /// Copies one file of refused rows, byte for byte, to
+    /// `order-records/<day>/quarantine/`. The local file stays. The key holds
+    /// the SHA-256, so a file that grew later is copied again beside the first.
+    async fn copy_quarantined(
+        &self,
+        day: NaiveDate,
+        table: &str,
+        path: &Path,
+    ) -> Result<QuarantinedFile> {
+        let (bytes, (sha256_hex, sha_b64)) = off_worker(|| {
+            std::fs::read(path).map(|body| {
+                let len = u64::try_from(body.len()).unwrap_or(u64::MAX);
+                (len, sha256_pair(&body))
+            })
+        })
+        .with_context(|| format!("{table}: read a quarantined file"))?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("a quarantined file has no readable name")?;
+        let key = format!(
+            "{}quarantine/{table}/{name}.sha-{sha256_hex}",
+            day_prefix(day)
+        );
+        self.place_file(path, &key, bytes, &sha_b64)
+            .await
+            .with_context(|| format!("{table}: upload a quarantined file"))?;
+        Ok(QuarantinedFile {
+            table: table.to_string(),
+            key,
+            bytes,
+            sha256_hex,
         })
     }
 
@@ -714,11 +832,9 @@ impl OrderRecords {
         let (sha_hex, sha_b64) = sha256_pair(&body);
         let short: String = sha_hex.chars().take(12).collect();
         let key = format!(
-            "{STATE_BACKUP_PREFIX}/{}/{:02}{:02}{:02}-{short}.json",
+            "{STATE_BACKUP_PREFIX}/{}/{}-{short}.json",
             day_text(day),
-            secs_of_day / 3_600,
-            secs_of_day / 60 % 60,
-            secs_of_day % 60
+            clock_text(secs_of_day)
         );
         let bytes = i64::try_from(body.len()).unwrap_or(i64::MAX);
         self.put_small(&key, body, &sha_b64).await?;
@@ -738,22 +854,33 @@ impl OrderRecords {
         Ok(key)
     }
 
-    /// The newest copy of the safety file on `day` or one of the `look_back`
-    /// days before it. O(copies of those days).
+    /// The newest copy of the safety file made before `secs_of_day` on `day`,
+    /// or on one of the `look_back` days before it. The time of day keeps out
+    /// the copies a new box makes of its own empty book. O(copies of those
+    /// days).
     ///
     /// # Errors
     /// A listing failed.
     pub async fn latest_state_backup(
         &self,
         day: NaiveDate,
+        secs_of_day: u32,
         look_back: u32,
     ) -> Result<Option<String>> {
+        // A copy's name starts with its time (`backup_state`), so names compare
+        // as times.
+        let before = format!(
+            "{STATE_BACKUP_PREFIX}/{}/{}",
+            day_text(day),
+            clock_text(secs_of_day)
+        );
         let mut at = Some(day);
         for _ in 0..=look_back {
             let Some(d) = at else { break };
             let prefix = format!("{STATE_BACKUP_PREFIX}/{}/", day_text(d));
             let keys = self.archiver.cold.list_keys(&prefix).await?;
-            if let Some(newest) = keys.into_iter().map(|(key, _)| key).max() {
+            let newest = keys.into_iter().map(|(key, _)| key);
+            if let Some(newest) = newest.filter(|key| *key < before).max() {
                 return Ok(Some(newest));
             }
             at = d.pred_opt();
@@ -813,6 +940,7 @@ mod tests {
             tables,
             no_rows: Vec::new(),
             no_table: Vec::new(),
+            quarantined: Vec::new(),
         }
     }
 
@@ -907,6 +1035,53 @@ mod tests {
         let pending = seal(false, one.tables.clone());
         assert!(needs_new_seal(Some(&pending), &one), "nothing pending now");
         assert!(!needs_new_seal(Some(&one), &pending), "never back to less");
+        let mut refused = seal(false, one.tables.clone());
+        refused.quarantined.push(QuarantinedFile {
+            table: "order_audit".to_string(),
+            key: "k".to_string(),
+            bytes: 1,
+            sha256_hex: "c".to_string(),
+        });
+        assert!(
+            needs_new_seal(Some(&one), &refused),
+            "refused rows are news"
+        );
+        assert!(!needs_new_seal(Some(&refused), &refused), "and not twice");
+        let mut waiting = refused.clone();
+        waiting
+            .pending
+            .push("spill_waiting:order_audit".to_string());
+        assert!(
+            needs_new_seal(Some(&waiting), &refused),
+            "nothing waits now"
+        );
+    }
+
+    /// The day filter: one old refused file must not mark every later day.
+    #[test]
+    fn a_quarantined_file_belongs_to_the_ist_day_of_its_name() {
+        // 2026-12-24 00:00:00 IST is 18:30 UTC of the 23rd.
+        const START: i64 = 1_798_050_600;
+        let name = |secs: i64| format!("{:020}-7-0000000001-2.ilp", secs * 1_000_000_000);
+        assert_eq!(spilled_on(&name(START)), Some(d(24)));
+        assert_eq!(spilled_on(&name(START - 1)), Some(d(23)));
+        assert_eq!(spilled_on("unnamed.ilp"), None);
+
+        let base = std::env::temp_dir().join(format!("tv-order-refused-{}", std::process::id()));
+        let found = |table| quarantined_on(&base, table, d(24));
+        assert!(found("order_audit").expect("no folder").is_empty());
+        let dir = base.join("order_audit").join("quarantine");
+        std::fs::create_dir_all(dir.join(name(START + 9))).expect("dirs");
+        let lines = dir.join(format!("{}.rejected-lines", name(START + 60)));
+        for path in [&lines, &dir.join(name(START - 1)), &dir.join("x.ilp")] {
+            std::fs::write(path, b"x").expect("file");
+        }
+        assert_eq!(found("order_audit").expect("list"), vec![lines]);
+        // A path that cannot be listed is an error, never "none".
+        std::fs::create_dir_all(base.join("pnl_audit")).expect("dir");
+        std::fs::write(base.join("pnl_audit/quarantine"), b"x").expect("file");
+        assert!(found("pnl_audit").is_err());
+        std::fs::remove_dir_all(&base).expect("clean");
     }
 
     #[test]
@@ -930,9 +1105,10 @@ mod tests {
         let body = serde_json::to_vec_pretty(&s).expect("json");
         let back: DaySeal = serde_json::from_slice(&body).expect("parse");
         assert_eq!(back, s);
-        // A seal written before `no_table` existed still reads.
+        // A seal written before `no_table` and `quarantined` still reads.
         let mut old = serde_json::to_value(&s).expect("json");
         old.as_object_mut().expect("object").remove("no_table");
+        old.as_object_mut().expect("object").remove("quarantined");
         assert_eq!(serde_json::from_value::<DaySeal>(old).expect("old"), s);
     }
 }

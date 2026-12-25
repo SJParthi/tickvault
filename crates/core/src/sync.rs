@@ -7,7 +7,7 @@
 //!
 //! Audit H3 (2026-10-05, finished 2026-10-06): the core loom tests modelled
 //! hand-written copies of the code, so a change to the real orderings could
-//! not fail them. Three production structures now take their atomics from
+//! not fail them. The production structures below take their atomics from
 //! here, and each has a loom file that drives the real methods:
 //!
 //! | Structure | Loom file |
@@ -15,6 +15,8 @@
 //! | `websocket::pool_supervisor::GhostRegister` | `tests/loom_ghost_register.rs` |
 //! | `websocket::pool_supervisor::RingByteBudget` | `tests/loom_ws_decoupling.rs` |
 //! | `websocket::activity_watchdog::{ProgressProbe, note_activity}` and the counter it reads | `tests/loom_activity_watchdog.rs` |
+//! | `websocket::silent_swap::SilentSwapRegister` | `tests/loom_silent_swap.rs` |
+//! | `websocket::frame_ring_wake::WakeGate` (2026-12-24) | `tests/loom_frame_ring.rs` |
 //!
 //! Everything else in the crate keeps the std atomics.
 //!

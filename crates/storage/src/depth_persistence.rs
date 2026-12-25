@@ -676,10 +676,10 @@ const MARKET_DEPTH_BOOK_TS_REMEDY: &str = "outside market hours, with the app st
 /// Counts boots that found `market_depth_book` with a designated timestamp
 /// other than `ts` and kept depth in `market_depth` (review, 2026-10-29).
 ///
-/// Deliberately NOT `tv_depth_persist_errors_total`: that series is summed by
-/// the always-armed market-data persistence-loss alarm, whose text says rows
-/// did not reach QuestDB and are not recoverable. This refusal loses nothing
-/// (every depth row goes to `market_depth`), so it counts here, local
+/// Deliberately NOT `tv_depth_persist_errors_total`: that series counts a
+/// failed setup of the depth tables (until 2026-12-25 it also fed the
+/// market-data persistence-loss page). This refusal loses nothing (every depth
+/// row goes to `market_depth`), so it counts here, local
 /// `/metrics` only (not EMF-selected, no alarm), registered at 0 at boot.
 pub const MARKET_DEPTH_BOOK_LAYOUT_REFUSED_COUNTER: &str = "tv_depth_book_layout_refused_total";
 
@@ -3509,8 +3509,12 @@ impl DepthWriter {
                     // H4 (2026-10-03): rows the WAL cannot defer would be
                     // written on the drain below; park them in RAM instead
                     // while the bound allows. Counted as rescued now, like a
-                    // queued batch; the floor stays held.
-                    if (range.0 == 0 || unbacked) && self.park_rescue_fits(&returned) {
+                    // queued batch; the floor stays held. 2026-12-24: the WAL
+                    // check decides, so rows in a frame the WAL has not
+                    // flushed yet park too instead of being written here.
+                    if !(self.wal_defer_check)(range.0, range.1, unbacked)
+                        && self.park_rescue_fits(&returned)
+                    {
                         self.park_rescue(returned);
                         wm.note_depth_handed_off();
                         self.rescued = self.rescued.saturating_add(rows as u64);
@@ -9487,3 +9491,7 @@ mod depth_stage_golden_tests;
 #[cfg(test)]
 #[path = "depth_stage_oracle_tests.rs"]
 mod depth_stage_oracle_tests;
+
+#[cfg(test)]
+#[path = "depth_questdb_down_chaos_tests.rs"]
+mod depth_questdb_down_chaos_tests;

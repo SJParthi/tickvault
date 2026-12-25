@@ -31,6 +31,11 @@
 //! list is topped up with the members of the last good day, so the spot
 //! recording does not shrink. It only ever adds names.
 //!
+//! A second build of the same day (after a restart) can get a worse copy of a
+//! list than the first one did. The day then keeps the verdict of the first,
+//! and a cut or missing spot list gets the names of this morning's own spot
+//! file back, whatever the switch says ([`keep_this_mornings`]).
+//!
 //! # Reasons a name is listed
 //!
 //! | reason | meaning |
@@ -178,8 +183,9 @@ pub struct NamesRecord {
     pub date_ist: String,
     /// Every index list.
     pub lists: Vec<ListVerdict>,
-    /// Members of the last good day were added to the spot list, so what the
-    /// build matched is not the list that arrived.
+    /// Members of the last good day, or of this morning's own first build,
+    /// were added to the spot list, so what the build matched is not the list
+    /// that arrived.
     #[serde(default)]
     pub spot_topped_up: bool,
     /// The names were compared (the build got as far as the match).
@@ -436,14 +442,32 @@ pub(crate) fn check_lists(date: &str, constituents: &mut Vec<Constituent>, top_u
     });
 }
 
+/// How many different names each list carries, by ISIN, or by symbol when a row
+/// has none. A row sent twice counts once: a doubled file would otherwise raise
+/// the last good count and make the next week's normal lists read short, and a
+/// cut file sent twice would read whole. O(rows).
+fn names_per_list(rows: &[Constituent]) -> BTreeMap<String, usize> {
+    let mut seen: HashSet<(&str, String)> = HashSet::with_capacity(rows.len());
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for row in rows {
+        let isin = row.isin.trim();
+        let name = if isin.is_empty() {
+            row.symbol.trim()
+        } else {
+            isin
+        };
+        if seen.insert((row.index_name.as_str(), name.to_uppercase())) {
+            *counts.entry(row.index_name.clone()).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
 fn check_lists_in(base: &Path, date: &str, constituents: &mut Vec<Constituent>, top_up: bool) {
     let Ok(day) = date.parse::<NaiveDate>() else {
         return;
     };
-    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    for row in constituents.iter() {
-        *counts.entry(row.index_name.clone()).or_insert(0) += 1;
-    }
+    let counts = names_per_list(constituents);
     let mut last_good: BTreeMap<String, usize> = BTreeMap::new();
     let mut last_good_spot: Option<(usize, NaiveDate)> = None;
     for (earlier_day, record) in earlier_records(base, day) {
@@ -459,7 +483,9 @@ fn check_lists_in(base: &Path, date: &str, constituents: &mut Vec<Constituent>, 
         }
     }
     let expected = INDEX_CONSTITUENCY_SLUGS.iter().map(|(name, _)| *name);
-    let lists = judge_lists(expected, &counts, &last_good);
+    let mut lists = judge_lists(expected, &counts, &last_good);
+    let mut record = read_in(base, day).ok().flatten().unwrap_or_default();
+    let refilled = keep_this_mornings(base, date, &record.lists, &mut lists, constituents);
     for list in &lists {
         match list.state {
             ListState::Short => error!(
@@ -488,11 +514,69 @@ fn check_lists_in(base: &Path, date: &str, constituents: &mut Vec<Constituent>, 
     });
     let topped_up =
         spot_is_cut && top_up && top_up_spot_list(base, date, last_good_spot, constituents);
-    let mut record = read_in(base, day).ok().flatten().unwrap_or_default();
     record.date_ist = day.to_string();
     record.lists = lists;
-    record.spot_topped_up = topped_up;
+    record.spot_topped_up = refilled || topped_up;
     save_in(base, day, &record);
+}
+
+/// Puts back what an earlier build of the same day (`earlier`, its verdicts)
+/// already had: a list that arrived whole then and lost more than a quarter of
+/// its names since keeps its first verdict. The spot list keeps it only when
+/// this morning's spot file fills the hole; `true` when it did. O(lists +
+/// spot list), cold.
+fn keep_this_mornings(
+    base: &Path,
+    date: &str,
+    earlier: &[ListVerdict],
+    lists: &mut [ListVerdict],
+    constituents: &mut Vec<Constituent>,
+) -> bool {
+    let mut refilled = false;
+    for list in lists {
+        let Some(first) = earlier.iter().find(|e| {
+            e.name == list.name
+                && matches!(e.state, ListState::Ok | ListState::NoHistory)
+                && lost_more_than_a_quarter(e.count, list.count)
+        }) else {
+            continue;
+        };
+        if list.name == NTM_INDEX_NAME {
+            let members = spot_members(base, date)
+                .map(|held| members_to_add(&held, NTM_INDEX_NAME, constituents))
+                .unwrap_or_default();
+            if lost_more_than_a_quarter(first.count, list.count.saturating_add(members.len())) {
+                continue;
+            }
+            constituents.extend(members);
+            refilled = true;
+        }
+        warn!(
+            source = "index_list_kept_from_first_build",
+            date,
+            list = %list.name,
+            names = list.count,
+            first_build = first.count,
+            "an index list came back cut or not at all, and an earlier build today had it whole: \
+             the day keeps that verdict, and the spot list its names"
+        );
+        list.clone_from(first);
+    }
+    refilled
+}
+
+/// The rows of the spot file of `date`, `None` when it does not read.
+fn spot_members(base: &Path, date: &str) -> Option<Vec<SpotMember>> {
+    let bytes = read_bounded(&spot_path(base, date), SPOT_LIST_READ_CAP_BYTES)
+        .ok()
+        .flatten()?;
+    let file: SpotFile = serde_json::from_slice(&bytes).ok()?;
+    Some(file.mappings)
+}
+
+/// Where the spot file of `date` is under `base`.
+fn spot_path(base: &Path, date: &str) -> std::path::PathBuf {
+    base.join(ntm_spot_artifact_path(date).file_name().unwrap_or_default())
 }
 
 /// Adds the last good day's members back to the spot list; `false` when none
@@ -510,13 +594,8 @@ fn top_up_spot_list(
         );
         return false;
     };
-    let artifact = ntm_spot_artifact_path(&day.to_string());
-    let path = base.join(artifact.file_name().unwrap_or_default());
-    let members = read_bounded(&path, SPOT_LIST_READ_CAP_BYTES)
-        .ok()
-        .flatten()
-        .and_then(|bytes| serde_json::from_slice::<SpotFile>(&bytes).ok())
-        .map(|file| members_to_add(&file.mappings, NTM_INDEX_NAME, constituents));
+    let members = spot_members(base, &day.to_string())
+        .map(|held| members_to_add(&held, NTM_INDEX_NAME, constituents));
     match members {
         Some(members) => {
             info!(
@@ -534,7 +613,7 @@ fn top_up_spot_list(
                 code = ErrorCode::WsGapSubscriptionBatching.code_str(),
                 source = "spot_list_top_up_unreadable",
                 date,
-                path = %path.display(),
+                path = %spot_path(base, &day.to_string()).display(),
                 "the spot list is cut and the last good list cannot be read, so nothing was added"
             );
             false

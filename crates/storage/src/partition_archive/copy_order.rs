@@ -113,6 +113,26 @@ impl UnsortedFirstCopies {
     }
 }
 
+/// The same bounded set, for the partitions whose last attempt failed.
+pub(super) type PartitionSet = UnsortedFirstCopies;
+
+/// Partitions whose last archive attempt in this process failed (2026-12-24
+/// audit). A capped (in-session) pass tries them last.
+pub(super) static FAILED_PARTITIONS: PartitionSet = PartitionSet::new();
+
+/// `worklist` with the partitions `failed` names moved behind the others,
+/// each group in its order. O(n), cold, once per capped pass.
+pub(super) fn failed_last(
+    worklist: Vec<(&'static str, String)>,
+    failed: impl Fn(&str, &str) -> bool,
+) -> Vec<(&'static str, String)> {
+    let (last, mut first): (Vec<_>, Vec<_>) = worklist
+        .into_iter()
+        .partition(|(table, partition)| failed(table, partition));
+    first.extend(last);
+    first
+}
+
 /// The process's record: every archive pass builds its own archiver.
 pub(super) static UNSORTED_FIRST_COPIES: UnsortedFirstCopies = UnsortedFirstCopies::new();
 

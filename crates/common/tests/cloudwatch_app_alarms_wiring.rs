@@ -3571,3 +3571,191 @@ fn the_app_alarms_output_names_every_alarm_in_the_file() {
          first."
     );
 }
+
+// ---------------------------------------------------------------------------
+// Depth on means its pages are back (noise lock §2.14, 2026-12-24)
+// ---------------------------------------------------------------------------
+
+/// The three depth alarms §2.14 removed while depth is off, by the end of
+/// their `alarm_name`, with the numbers each one read.
+const DEPTH_ALARMS: [(&str, &[&str]); 3] = [
+    ("-depth-steering-stalled", &["tv_depth_rebalance_age_secs"]),
+    (
+        "-depth-rescue-abandoned",
+        &["tv_depth_rescue_abandoned_total"],
+    ),
+    (
+        "-dhan-depth-new-contract-blank",
+        &[
+            "tv_depth_first_packet_arrived_total",
+            "tv_depth_first_packet_silent_total",
+        ],
+    ),
+];
+
+/// Whether a tracked config turns the depth sockets on.
+fn depth_is_switched_on(config: &str) -> bool {
+    let parsed: toml::Value = toml::from_str(config).expect("config must parse"); // APPROVED: test
+    parsed
+        .get("dhan_universe")
+        .and_then(|section| section.get("depth_sockets_enabled"))
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Whether `metric` can reach the cloud: the agent ships it, or a log filter
+/// reads it from the metrics log (`$.name`, or a `counter = "name"` row that
+/// builds such a filter). `terraform` must be comment-stripped.
+fn depth_number_reaches_cloud(metric: &str, terraform: &str, agent: &str) -> bool {
+    let read_by_a_filter = terraform.lines().any(|line| {
+        let by_path = line.split("$.").skip(1).any(|rest| {
+            rest.strip_prefix(metric).is_some_and(|tail| {
+                !tail.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            })
+        });
+        let by_row = line.split_once("counter").is_some_and(|(_, rest)| {
+            rest.trim_start()
+                .strip_prefix('=')
+                .is_some_and(|v| v.trim_start().starts_with(&format!("\"{metric}\"")))
+        });
+        by_path || by_row
+    });
+    read_by_a_filter || emf_all_declared_names(agent).iter().any(|n| n == metric)
+}
+
+/// What is still missing before depth may be switched on. Empty while depth
+/// is off in every config. `terraform` and `error_codes` are comment-stripped.
+fn depth_pages_missing(
+    configs: &[&str],
+    terraform: &str,
+    error_codes: &str,
+    agent: &str,
+) -> Vec<String> {
+    if !configs.iter().any(|c| depth_is_switched_on(c)) {
+        return Vec::new();
+    }
+    let mut missing = Vec::new();
+    for (alarm, metrics) in DEPTH_ALARMS {
+        let declared = terraform.lines().any(|line| {
+            line.trim_start().starts_with("alarm_name") && line.contains(&format!("{alarm}\""))
+        });
+        if !declared {
+            missing.push(format!("alarm *{alarm}"));
+        }
+        for metric in metrics {
+            if !depth_number_reaches_cloud(metric, terraform, agent) {
+                missing.push(format!("number {metric}"));
+            }
+        }
+    }
+    let entry = error_codes.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with('"') && line.contains("swap-emptied-socket\"") && line.contains('{')
+    });
+    if !entry || !error_codes.contains("swap_emptied_socket") {
+        missing.push("error-code entry *-swap-emptied-socket".to_owned());
+    }
+    missing
+}
+
+/// Noise lock §2.14: "Turning depth back on must restore the four depth pages
+/// and the four selector names in the same change." Nothing enforced it.
+#[test]
+fn depth_cannot_be_switched_on_without_its_four_pages() {
+    let base = read("config/base.toml");
+    let production = read("config/production.toml");
+    assert!(
+        base.contains("depth_sockets_enabled"),
+        "the switch must be written out in config/base.toml, or this test reads nothing"
+    );
+    let terraform: String = terraform_bodies().into_iter().map(|(_, b)| b).collect();
+    let error_codes = strip_hcl_comments(&read("deploy/aws/terraform/error-code-alarms.tf"));
+    let missing = depth_pages_missing(
+        &[&base, &production],
+        &terraform,
+        &error_codes,
+        &read(DEPLOYED_CW_AGENT_CONFIG),
+    );
+    assert!(
+        missing.is_empty(),
+        "depth_sockets_enabled = true, but these are not back: {missing:?}. Noise lock §2.14 \
+         requires the depth pages in the same change that turns depth on."
+    );
+}
+
+#[test]
+fn depth_page_guard_self_test() {
+    const ON: &str = "[dhan_universe]\ndepth_sockets_enabled = true\n";
+    const OFF: &str = "[dhan_universe]\ndepth_sockets_enabled = false\n";
+    const AGENT: &str =
+        r#""metric_selectors": ["^(tv_boot_completed|tv_depth_rebalance_age_secs)$"]"#;
+    const CODES: &str = r#"
+        "ws-gap-02-swap-emptied-socket" = {
+          pattern = "{ $.code = \"WS-GAP-02\" && $.source = \"swap_emptied_socket\" }"
+        }
+    "#;
+    const TF: &str = r#"
+        alarm_name = "tv-${var.environment}-depth-steering-stalled"
+        alarm_name = "tv-${var.environment}-depth-rescue-abandoned"
+        alarm_name = "tv-${var.environment}-dhan-depth-new-contract-blank"
+        "depth-rescue" = { group = "x", counter = "tv_depth_rescue_abandoned_total" }
+        pattern = "{ $.tv_depth_first_packet_arrived_total > 0 || $.tv_depth_first_packet_silent_total > 0 }"
+    "#;
+    assert!(!depth_is_switched_on(OFF) && !depth_is_switched_on(""));
+    assert!(depth_is_switched_on(ON));
+
+    // Off: nothing is asked. On in either file: everything is.
+    assert!(depth_pages_missing(&[OFF, ""], "", "", "").is_empty());
+    assert_eq!(depth_pages_missing(&[OFF, ON], "", "", "").len(), 8);
+    assert!(depth_pages_missing(&[ON], TF, CODES, AGENT).is_empty());
+
+    // Each piece is needed on its own.
+    for (tf, codes, agent, want) in [
+        (
+            TF.replace("-depth-steering-stalled", "-other"),
+            CODES,
+            AGENT,
+            "alarm *-depth-steering-stalled",
+        ),
+        (
+            TF.replace("tv_depth_rescue_abandoned_total", "tv_other"),
+            CODES,
+            AGENT,
+            "number tv_depth_rescue_abandoned_total",
+        ),
+        // A longer name is another number.
+        (
+            TF.replace("silent_total", "silent_total_v2"),
+            CODES,
+            AGENT,
+            "number tv_depth_first_packet_silent_total",
+        ),
+        (
+            TF.to_owned(),
+            CODES,
+            "",
+            "number tv_depth_rebalance_age_secs",
+        ),
+        (
+            TF.to_owned(),
+            "",
+            AGENT,
+            "error-code entry *-swap-emptied-socket",
+        ),
+    ] {
+        assert_eq!(depth_pages_missing(&[ON], &tf, codes, agent), [want]);
+    }
+
+    // While depth is off its pages are gone, so switching it on in today's
+    // tree must be refused, naming all eight missing pieces.
+    let on_now = ["config/base.toml", "config/production.toml"]
+        .iter()
+        .any(|file| depth_is_switched_on(&read(file)));
+    if !on_now {
+        let terraform: String = terraform_bodies().into_iter().map(|(_, b)| b).collect();
+        let codes = strip_hcl_comments(&read("deploy/aws/terraform/error-code-alarms.tf"));
+        let missing =
+            depth_pages_missing(&[ON], &terraform, &codes, &read(DEPLOYED_CW_AGENT_CONFIG));
+        assert_eq!(missing.len(), 8, "{missing:?}");
+    }
+}

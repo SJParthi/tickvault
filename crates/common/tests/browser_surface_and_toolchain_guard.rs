@@ -514,6 +514,51 @@ const SPAWN_ALLOWLIST: &[(&str, &str)] = &[
          loader, not a language runtime; the unit's former `/bin/sh -c` ran it.",
     ),
     (
+        "df",
+        "disk-full recovery (`tickvault-host host-tuning fs-recover`, 2026-12-24): \
+         shows how full the root disk is. A system tool the shell script it replaced already ran.",
+    ),
+    (
+        "du",
+        "disk-full recovery (`tickvault-host host-tuning fs-recover`, 2026-12-24): \
+         measures the captured-data folders, deletes nothing. A system tool the shell script it replaced already ran.",
+    ),
+    (
+        "findmnt",
+        "disk-full recovery (`tickvault-host host-tuning fs-recover`, 2026-12-24): \
+         names the root device and its filesystem. A system tool the shell script it replaced already ran.",
+    ),
+    (
+        "lsblk",
+        "disk-full recovery (`tickvault-host host-tuning fs-recover`, 2026-12-24): \
+         names its disk and partition. A system tool the shell script it replaced already ran.",
+    ),
+    (
+        "growpart",
+        "disk-full recovery (`tickvault-host host-tuning fs-recover`, 2026-12-24): \
+         grows the partition to the volume. A system tool the shell script it replaced already ran.",
+    ),
+    (
+        "resize2fs",
+        "disk-full recovery (`tickvault-host host-tuning fs-recover`, 2026-12-24): \
+         grows an ext4 root filesystem. A system tool the shell script it replaced already ran.",
+    ),
+    (
+        "xfs_growfs",
+        "disk-full recovery (`tickvault-host host-tuning fs-recover`, 2026-12-24): \
+         grows an xfs root filesystem. A system tool the shell script it replaced already ran.",
+    ),
+    (
+        "journalctl",
+        "disk-full recovery (`tickvault-host host-tuning fs-recover`, 2026-12-24): \
+         trims the system journal to 200 MB. A system tool the shell script it replaced already ran.",
+    ),
+    (
+        "sync",
+        "disk-full recovery (`tickvault-host host-tuning fs-recover`, 2026-12-24): \
+         writes the page cache out. A system tool the shell script it replaced already ran.",
+    ),
+    (
         "/opt/tickvault/bin/tickvault-host",
         "our own Rust binary on the server (2026-12-24): putting back a failed \
          install asks its `ensure-questdb` to start a stopped database. Named \
@@ -896,6 +941,7 @@ fn spawn_allowlist_is_documented_and_has_no_language_runtime() {
         "sh",
         "docker",
         // "df" left 2026-10-12 (deep audit DA-12): statvfs replaced the fork.
+        // It is back below, for the disk-full recovery only.
         // "kill" left 2026-12-02: libc::raise(SIGTERM) replaced the fork.
         "open",
         "chronyc",
@@ -907,6 +953,20 @@ fn spawn_allowlist_is_documented_and_has_no_language_runtime() {
         "/opt/tickvault/bin/tickvault-host",
         // 2026-11-02: only the reviewed backup supervisor sites, not a runtime.
         "timeout",
+        // 2026-12-24: the disk-full recovery moved from a shell script piped
+        // over SSH into Rust, which put the system tools it already ran in
+        // front of this scan. None is a runtime or a package manager. The one
+        // that is, the script's cache-cleaning step, is NOT here: it needs the
+        // dated operator note named below first.
+        "df",
+        "du",
+        "findmnt",
+        "growpart",
+        "journalctl",
+        "lsblk",
+        "resize2fs",
+        "sync",
+        "xfs_growfs",
     ];
 
     let mut actual: Vec<&str> = SPAWN_ALLOWLIST.iter().map(|(b, _)| *b).collect();
@@ -988,10 +1048,12 @@ const JS_VOLUME_BUDGET: &[(&str, usize)] = &[
     // 301 → 275 the same day: the speed-and-health panel compacted the script.
     // 275 → 273 on 2026-12-24: one row helper reused; every read has a time limit.
     ("crates/api/src/handlers/dashboard_page.rs", 272),
-    ("crates/api/src/handlers/feeds_page.rs", 226),
+    // 226 → 162 on 2026-12-24: the refused on/off switch and its token box are gone.
+    ("crates/api/src/handlers/feeds_page.rs", 162),
     // Stocks and Telegram read-only entry, measured in rust-only-forever-lock §0.24.
     // 659 → 655 on 2026-12-24: the trading buttons added five, folded branches gave back nine.
-    ("crates/aws-lambdas/src/operator_control_console.html", 655),
+    // 655 → 646 the same day: no feed on/off button, no key read from a link.
+    ("crates/aws-lambdas/src/operator_control_console.html", 646),
 ];
 
 /// Inline event-handler attributes (`onclick=`, `onerror=`, …) per file.
@@ -1005,7 +1067,7 @@ const JS_VOLUME_BUDGET: &[(&str, usize)] = &[
 /// shows up as a count change.
 const INLINE_HANDLER_BUDGET: &[(&str, usize)] = &[
     ("crates/aws-lambdas/src/operator_control.rs", 1),
-    ("crates/aws-lambdas/src/operator_control_console.html", 21),
+    ("crates/aws-lambdas/src/operator_control_console.html", 20),
 ];
 
 /// The handler attributes scanned for. Not exhaustive by construction — no
@@ -1480,7 +1542,7 @@ const JS_BYTE_BUDGET: &[(&str, usize)] = &[
     // 10,953 → 10,906 on 2026-12-24: one row helper reused; every read has a time limit.
     // 10,906 → 10,881 the same day: the F&O ban list paid for by shorter null checks.
     ("crates/api/src/handlers/dashboard_page.rs", 10_881),
-    ("crates/api/src/handlers/feeds_page.rs", 9_720),
+    ("crates/api/src/handlers/feeds_page.rs", 7_169),
     // Requested Stocks reference view, 2026-11-02; measured scope in §0.17.
     // 34,530 → 34,714 on 2026-11-03: the movers date and time selection,
     // owner-requested in rust-only-forever-lock-2026-07-19.md §0.18.
@@ -1495,9 +1557,10 @@ const JS_BYTE_BUDGET: &[(&str, usize)] = &[
     // 53,057 → 53,053 on 2026-12-24: the overview cards re-read once a minute,
     // paid for by moving script comments to the notes block.
     // 53,053 → 52,946 the same day: the trading buttons, paid for by shorter script.
+    // 52,946 → 52,133 the same day: no feed on/off button, no key read from a link.
     (
         "crates/aws-lambdas/src/operator_control_console.html",
-        52_946,
+        52_133,
     ),
 ];
 

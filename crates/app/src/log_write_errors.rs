@@ -10,12 +10,15 @@
 //!
 //! It also repairs the line after a cut one: when a write stopped part way,
 //! the next line starts with a newline, so it is not glued to the cut one
-//! and still parses as JSON.
+//! and still parses as JSON. A crash or a full disk can leave such a cut line
+//! for the NEXT process, so a sink that opens its file again looks at how it
+//! ends first ([`CountedWriter::after`]).
 //!
 //! Runs on the sink's own thread, never on the thread that logged. One
 //! branch per line on top of the write, no allocation.
 
-use std::io::{Error, ErrorKind, Write};
+use std::io::{Error, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -34,6 +37,18 @@ pub fn failed_log_lines(sink: &str) -> u64 {
         .fold(0_u64, |sum, (_, failed)| {
             sum.saturating_add(failed.load(Ordering::Relaxed))
         })
+}
+
+/// Whether the file at `path` ends part way through a line: it has bytes and
+/// the last one is not a newline. A missing or unreadable file reads `false`.
+/// One open and a one-byte read.
+#[must_use]
+pub fn ends_mid_line(path: &Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut last = [0_u8; 1];
+    file.seek(SeekFrom::End(-1)).is_ok() && file.read_exact(&mut last).is_ok() && last != *b"\n"
 }
 
 /// A sink's file, with its failed lines counted under the sink's name.
@@ -58,6 +73,14 @@ impl<W: Write> CountedWriter<W> {
             failed,
             cut_line: false,
         }
+    }
+
+    /// Starts the first line on a line of its own when `file`, the one this
+    /// sink appends to, was left with a cut line by an earlier process.
+    #[must_use]
+    pub fn after(mut self, file: &Path) -> Self {
+        self.cut_line = ends_mid_line(file);
+        self
     }
 
     fn write_line(&mut self, line: &[u8]) -> std::io::Result<()> {
@@ -158,6 +181,19 @@ mod tests {
         assert!(writer.write_all(b"{\"d\":4}\n").is_ok());
         assert_eq!(text(&file), "{\"a\":1}\n{\"\n{\"d\":4}\n");
         assert_eq!(failed_log_lines("test_full_disk"), 2);
+    }
+
+    #[test]
+    fn test_ends_mid_line_reads_only_a_cut_file_as_cut() {
+        let path = std::env::temp_dir().join(format!("tv-mid-line-{}", std::process::id()));
+        for (body, cut) in [("", false), ("{}\n", false), ("{\"a", true), ("a\nb", true)] {
+            std::fs::write(&path, body).unwrap();
+            assert_eq!(ends_mid_line(&path), cut, "{body:?}");
+            let writer = CountedWriter::new("test_after", Vec::<u8>::new()).after(&path);
+            assert_eq!(writer.cut_line, cut, "{body:?}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(!ends_mid_line(&path), "no file");
     }
 
     #[test]

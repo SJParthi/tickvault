@@ -123,6 +123,7 @@ mod tests {
         .await;
         let (orders, _receiver) = broadcast::channel(1);
         let mut stable = false;
+        let mut outage = OrderOutage::default();
         listen_on_connected_order_stream(
             stream,
             active,
@@ -136,6 +137,7 @@ mod tests {
                 notifier: None,
                 failures_before_attempt: 0,
                 stability_reached: &mut stable,
+                connect_row: ConnectRow::new(&mut outage, None, 0),
                 test_watchdog_notify: None,
             },
         )
@@ -344,6 +346,16 @@ mod tests {
         inbound: Vec<u8>,
         wal_spill: Option<&Arc<WsFrameSpill>>,
     ) -> Result<(), OrderUpdateConnectionError> {
+        run_raw_frames_session_audited(inbound, wal_spill, None).await
+    }
+
+    async fn run_raw_frames_session_audited(
+        inbound: Vec<u8>,
+        wal_spill: Option<&Arc<WsFrameSpill>>,
+        ws_audit_tx: Option<
+            &tokio::sync::mpsc::Sender<tickvault_common::ws_event_types::WsEventAuditRow>,
+        >,
+    ) -> Result<(), OrderUpdateConnectionError> {
         let active = metrics::Gauge::noop();
         let stream = WebSocketStream::from_raw_socket(
             RawFramesIo { inbound, offset: 0 },
@@ -353,6 +365,7 @@ mod tests {
         .await;
         let (orders, _receiver) = broadcast::channel(4);
         let mut stable = false;
+        let mut outage = OrderOutage::default();
         listen_on_connected_order_stream(
             stream,
             active,
@@ -366,6 +379,7 @@ mod tests {
                 notifier: None,
                 failures_before_attempt: 0,
                 stability_reached: &mut stable,
+                connect_row: ConnectRow::new(&mut outage, ws_audit_tx, 0),
                 test_watchdog_notify: None,
             },
         )
@@ -443,6 +457,48 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&wal_dir);
+    }
+
+    fn text_frame(payload: &str) -> Vec<u8> {
+        let mut frame = vec![0x81, u8::try_from(payload.len()).expect("short frame")];
+        frame.extend_from_slice(payload.as_bytes());
+        frame
+    }
+
+    /// The come-back row waits for a proven login: a real order frame proves
+    /// it, a refusal (a Close, or an error text) and a ping do not.
+    #[tokio::test]
+    async fn test_regression_only_a_proven_login_writes_the_connect_row() {
+        let order = text_frame(
+            r#"{"Data":{"OrderNo":"1124091136546","Status":"Pending","SecurityId":"14366"}}"#,
+        );
+        for (inbound, proven) in [
+            (vec![0x88, 0x00], false),
+            (vec![0x89, 0x00, 0x88, 0x00], false),
+            (
+                text_frame(r#"{"status":"failed","message":"Invalid Token"}"#),
+                false,
+            ),
+            ([order.clone(), order, vec![0x88, 0x00]].concat(), true),
+        ] {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            // A session that never ends is a wrong fixture, not a pass.
+            let ended = time::timeout(
+                Duration::from_secs(5),
+                run_raw_frames_session_audited(inbound, None, Some(&tx)),
+            )
+            .await;
+            assert!(ended.is_ok(), "the session ends");
+            let rows: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+                .map(|row| row.event_kind)
+                .collect();
+            let expected = if proven {
+                vec![tickvault_common::ws_event_types::WsEventKind::Connected]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(rows, expected);
+        }
     }
 
     #[tokio::test]

@@ -18,7 +18,7 @@
 #   1. Create a Telegram bot via @BotFather → get the bot token.
 #   2. Start a chat with the bot, /start → grab the numeric chat ID
 #      via https://api.telegram.org/bot<TOKEN>/getUpdates
-#   3. Push both to SSM via scripts/aws-seed-ssm-parameters.sh:
+#   3. Push both to SSM via `tv_secrets seed` (crates/app/src/bin/tv_secrets.rs):
 #        /tickvault/prod/telegram/bot-token   (SecureString)
 #        /tickvault/prod/telegram/chat-id     (SecureString)
 #

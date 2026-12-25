@@ -343,7 +343,7 @@ Dated factual notes on what the code/config does as of 2026-07-17:
   `crates/app/src/groww_cadence_executor.rs`, reusing the legacy legs'
   limiter-free `*_unpaced` fetch inners (`spot_1m_fetch_once_unpaced` /
   `chain_fetch_once_unpaced` and the Groww twins; RS5 purity ratchet:
-  `crates/app/tests/cadence_executor_purity_guard.rs`).
+  `crates/app/tests/cadence_executor_purity_guard.rs`) (DELETED 2026-09-16 with the cadence module; nothing checks this now).
 - `config/base.toml` now sets `[cadence] enabled = true` with the four legacy
   per-minute leg sections (`[spot_1m_rest]`, `[option_chain_1m]`,
   `[groww_spot_1m]`, `[groww_option_chain_1m]`) `enabled = false`, satisfying
@@ -703,7 +703,7 @@ existing floors — never fight them, never bypass them:
 
 The heading of this section and the `pub fn global_dhan_gates` handle are
 pinned by the source-scan ratchet
-`crates/core/tests/cadence_composition_contract_guard.rs` — deleting either
+`crates/core/tests/cadence_composition_contract_guard.rs` (DELETED 2026-09-16 with the cadence module; nothing checks this now) — deleting either
 fails the build.
 
 ## §3c. Groww request-volume envelope (verifier F4, dated 2026-07-15)
@@ -873,7 +873,7 @@ never affects the fetch cadence, the decisions, or any order path.
 > 2026-07-15): the finalize guard routes through the pure, unit-pinned
 > `decision::may_decide_at_completion` (boundary tests in decision.rs) and
 > the call site + early return are source-scan-ratcheted by
-> `cadence_composition_contract_guard.rs::test_cadence_finalize_pins_never_a_late_decided_guard`
+> `cadence_composition_contract_guard.rs::test_cadence_finalize_pins_never_a_late_decided_guard` (DELETED 2026-09-16 with the cadence module; nothing checks this now)
 > — the replay proptest's matching assert exercises its own honest MIRROR of
 > that guard (labeled as such in the sim), never the runner code path itself.
 > NOT claimed:

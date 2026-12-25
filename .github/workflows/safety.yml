@@ -73,7 +73,8 @@ jobs:
   careful:
     name: "cargo-careful test"
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Measured 33 to 42 minutes on the last four runs (2026-12-24).
+    timeout-minutes: 75
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_UNSTABLE_FEATURE_UNIFICATION: "true"
@@ -112,7 +113,7 @@ jobs:
       - name: Install cargo-careful
         uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # cargo-careful
         with:
-          tool: cargo-careful
+          tool: cargo-careful@0.4.10
 
       - name: Build with cargo-careful
         id: build
@@ -304,7 +305,9 @@ jobs:
   sanitizer-asan:
     name: "AddressSanitizer"
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Green runs took 98 to 131 minutes; the 45 set on 2026-12-19 cancelled the
+    # next run (21 Dec) before it could find anything (2026-12-24).
+    timeout-minutes: 200
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_UNSTABLE_FEATURE_UNIFICATION: "true"
@@ -578,7 +581,8 @@ jobs:
   sanitizer-tsan:
     name: "ThreadSanitizer"
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Green runs took 142 to 174 minutes; see the ASan job (2026-12-24).
+    timeout-minutes: 260
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_UNSTABLE_FEATURE_UNIFICATION: "true"

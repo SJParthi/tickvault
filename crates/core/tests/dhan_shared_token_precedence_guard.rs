@@ -25,8 +25,16 @@
 //! publishes to SSM, so SSM is a superset of the cache). The session then ran
 //! on a guaranteed-dead token, 401-ing every REST leg, without ever minting.
 //! The log line said one thing and the control flow did another.
+//!
+//! **⚠ CORRECTED 2026-12-25:** "every mint publishes to SSM" is not enough to
+//! call the cache staler: the publish is sent once and never retried. After one
+//! that failed the cache holds the live token. So the cache is ruled out only
+//! when it holds the very token Dhan refused; any other one is probed first.
 
 const TOKEN_MANAGER: &str = include_str!("../src/auth/token_manager.rs");
+
+/// The rejection arm remembering which token Dhan refused.
+const REJECTION_RECORDED: &str = "shared_token_rejected_by_broker = Some(";
 
 /// Strip `//` line comments so a symbol named in prose cannot satisfy a scan
 /// meant to find real code.
@@ -72,21 +80,38 @@ fn an_ssm_token_is_never_adopted_without_a_broker_probe() {
 }
 
 #[test]
-fn a_broker_rejected_token_does_not_fall_through_to_the_staler_cache() {
+fn a_broker_rejected_token_is_never_taken_back_from_the_cache() {
     let code = code_only(TOKEN_MANAGER);
     assert!(
-        code.contains("shared_token_rejected_by_broker = true"),
-        "the broker-rejection arm must record that it happened; without the flag the arm's \
-         own warning (\"falling through to mint\") is false"
+        code.contains(REJECTION_RECORDED),
+        "the broker-rejection arm must record WHICH token was refused; without it the cache \
+         can hand the same dead token back"
     );
-    assert!(
-        code.contains("if !shared_token_rejected_by_broker"),
-        "the local-cache fast path must be skipped once the broker has rejected the SSM \
-         token. The cache is strictly staler than a token Dhan already refused, so taking \
-         it hands the session a dead token and never reaches the mint."
+    // CHANGED 2026-12-25: the cache used to be skipped whole. The publish to
+    // SSM is never retried, so after a failed one the cache holds the LIVE
+    // token; it is now skipped only when it is the refused token itself.
+    let filter = index_of(
+        &code,
+        "if let Some(cached_token) = saved_token_unless_refused(",
     );
-    let flag_set = index_of(&code, "shared_token_rejected_by_broker = true");
     let cache = index_of(&code, "load_token_cache(");
+    let refused = index_of(&code, "shared_token_rejected_by_broker.as_ref()");
+    let probe = cache + index_of(&code[cache..], "get_user_profile(");
+    assert!(
+        filter < cache && cache < refused && refused < probe,
+        "the local-cache fast path must drop the token Dhan has just refused, and probe any \
+         other one, or the session runs on a dead token and never reaches the login."
+    );
+    let republish = index_of(&code, "if shared_token_rejected_by_broker.is_some()");
+    let adopted = index_of(&code, "TokenNote::SavedAdopted)");
+    assert!(
+        probe < republish
+            && republish < adopted
+            && code[republish..adopted].contains("manager.publish_current_token_to_ssm()"),
+        "a saved token that works where SSM's was refused must be published, or every peer \
+         and the next boot keep reading the dead one"
+    );
+    let flag_set = index_of(&code, REJECTION_RECORDED);
     assert!(
         flag_set < cache,
         "the rejection flag must be set BEFORE the cache is consulted, or the guard on the \
@@ -142,7 +167,7 @@ fn test_regression_boot_probe_mints_only_on_a_real_rejection() {
     let code = code_only(TOKEN_MANAGER);
     let probe = index_of(&code, "get_user_profile(");
     let classify = index_of(&code, "profile_failure_rejects_token(");
-    let flag_set = index_of(&code, "shared_token_rejected_by_broker = true");
+    let flag_set = index_of(&code, REJECTION_RECORDED);
     assert!(
         probe < classify && classify < flag_set,
         "the probe error must go through profile_failure_rejects_token before the \

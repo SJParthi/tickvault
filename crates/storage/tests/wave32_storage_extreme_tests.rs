@@ -783,9 +783,34 @@ fn test_counts_as_order_chain_loss_boundary_all_audit_tables() {
     // 2026-12-24: the broker push records are the broker's words, not our chain.
     assert!(!AuditSpillTable::OrderUpdateEvents.counts_as_order_chain_loss());
     assert!(!AuditSpillTable::PositionUpdateEvents.counts_as_order_chain_loss());
+    // Nor are the socket records.
+    assert!(!AuditSpillTable::WsEventAudit.counts_as_order_chain_loss());
+    assert!(!AuditSpillTable::FeedGapAudit.counts_as_order_chain_loss());
+    assert!(!AuditSpillTable::TokenEventAudit.counts_as_order_chain_loss());
     let order_tables = AuditSpillTable::ALL
         .iter()
         .filter(|t| t.counts_as_order_chain_loss())
         .count();
-    assert_eq!(order_tables, AuditSpillTable::ALL.len() - 3);
+    assert_eq!(order_tables, AuditSpillTable::ALL.len() - 6);
+}
+
+/// `/api/debug/spill/status` keeps its own list of audit folders; a table
+/// missing from it would hide its waiting files.
+#[test]
+fn test_the_debug_spill_status_lists_every_audit_spill_table() {
+    use tickvault_storage::audit_spill::AuditSpillTable;
+
+    let debug =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../api/src/handlers/debug.rs");
+    let src = std::fs::read_to_string(debug).expect("debug.rs");
+    let list = src
+        .split("const AUDIT_SPILL_TABLES: &[&str] = &[")
+        .nth(1)
+        .and_then(|rest| rest.split("];").next())
+        .expect("the audit folder list");
+    for table in AuditSpillTable::ALL {
+        let name = format!("\"{}\"", table.table_name());
+        assert!(list.contains(&name), "{name} is missing from debug.rs");
+    }
+    assert_eq!(list.matches(',').count(), AuditSpillTable::ALL.len());
 }

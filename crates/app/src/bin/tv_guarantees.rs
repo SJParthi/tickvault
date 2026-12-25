@@ -1459,12 +1459,9 @@ fn main() {
     // Section 4 — test surface
     // ---------------------------------------------------------------
     //
-    // This DELIBERATELY disagrees with `.test-count-baseline` (10243 today),
-    // and the gap is the point. The ratchet counts the attribute ANYWHERE on a
-    // line, so it also counts every `// ... #[test] ...` in a comment; that is
-    // fine for a ratchet, which only has to be monotonic. This row claims to
-    // report the number of TESTS, so it requires the attribute at line start
-    // and comes out ~100 lower. `#[async_std::test]` is not in the needle list
+    // The attribute must open its line, so a `// ... #[test] ...` comment is
+    // not a test. `test-count-guard.sh` counts the same way since 2026-12-24;
+    // its `.test-count-baseline` is a floor and may sit up to 100 below. `#[async_std::test]` is not in the needle list
     // because the workspace has zero of them (verified 2026-08-22) -- adding a
     // needle for a class that does not exist would be decoration, not rigour.
     // If one ever appears, add it here: an invisible test class is worse than

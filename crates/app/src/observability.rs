@@ -25,7 +25,7 @@ use tracing_opentelemetry::OpenTelemetryLayer;
 
 use tickvault_common::config::ObservabilityConfig;
 
-use crate::log_write_errors::{CountedWriter, failed_log_lines};
+use crate::log_write_errors::{CountedWriter, ends_mid_line, failed_log_lines};
 
 /// Top-level log directory — the HUMAN surface.
 ///
@@ -523,7 +523,9 @@ pub fn init_errors_jsonl_appender(
             )
         })?;
     let (non_blocking, guard) =
-        tracing_appender::non_blocking(CountedWriter::new(ERRORS_JSONL_SINK, appender));
+        tracing_appender::non_blocking(CountedWriter::new(ERRORS_JSONL_SINK, appender).after(
+            &hour_log_path(&dir, ERRORS_JSONL_PREFIX, chrono::Utc::now()),
+        ));
 
     info!(
         dir = %dir.display(),
@@ -581,8 +583,13 @@ pub fn init_app_log_appender(
                 dir.display()
             )
         })?;
-    let (non_blocking, guard) =
-        tracing_appender::non_blocking(CountedWriter::new(APP_LOG_SINK, appender));
+    let (non_blocking, guard) = tracing_appender::non_blocking(
+        CountedWriter::new(APP_LOG_SINK, appender).after(&hour_log_path(
+            &dir,
+            APP_LOG_PREFIX,
+            chrono::Utc::now(),
+        )),
+    );
 
     info!(
         dir = %dir.display(),
@@ -778,10 +785,16 @@ pub fn errors_jsonl_hour_path(
     dir: &std::path::Path,
     now: chrono::DateTime<chrono::Utc>,
 ) -> PathBuf {
-    dir.join(format!(
-        "{ERRORS_JSONL_PREFIX}.{}",
-        now.format("%Y-%m-%d-%H")
-    ))
+    hour_log_path(dir, ERRORS_JSONL_PREFIX, now)
+}
+
+/// The hourly file a rolling appender with `prefix` writes at `now` (UTC).
+fn hour_log_path(
+    dir: &std::path::Path,
+    prefix: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> PathBuf {
+    dir.join(format!("{prefix}.{}", now.format("%Y-%m-%d-%H")))
 }
 
 /// Appends the PROC-03 panic line SYNCHRONOUSLY to the current hourly
@@ -857,7 +870,9 @@ pub fn append_panic_wal_drain_jsonl_line_sync(dir: &std::path::Path, wal_drain: 
 /// `path` opened for append, creating the parent directory first (the panic
 /// hook is installed before logging creates `data/logs/machine`). Every
 /// failure is ignored: these lines are best-effort by design. Also used by
-/// `boot_fatal` for a boot that halts before logging is on.
+/// `boot_fatal` for a boot that halts before logging is on. When the file ends
+/// in a cut line, the line starts with a newline, in the same `write_all`, so
+/// it still parses on its own.
 pub(crate) fn append_whole_line_best_effort(path: &std::path::Path, line: &serde_json::Value) {
     use std::io::Write as _;
     if let Some(parent) = path.parent() {
@@ -867,6 +882,9 @@ pub(crate) fn append_whole_line_best_effort(path: &std::path::Path, line: &serde
         return;
     };
     text.push('\n');
+    if ends_mid_line(path) {
+        text.insert(0, '\n');
+    }
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -910,7 +928,11 @@ pub fn init_category_log_appender(
             )
         })?;
     let (non_blocking, guard) =
-        tracing_appender::non_blocking(CountedWriter::new(prefix, appender));
+        tracing_appender::non_blocking(CountedWriter::new(prefix, appender).after(&hour_log_path(
+            &dir,
+            prefix,
+            chrono::Utc::now(),
+        )));
 
     info!(
         dir = %dir.display(),
@@ -1388,6 +1410,43 @@ mod tests {
         panic!("three attempts crossed an hour boundary");
     }
 
+    /// Regression: a crash or a full disk left half a line in this hour's
+    /// file. The restarted app's first line was glued to it, so neither parsed
+    /// and the error filters never matched it.
+    #[test]
+    fn test_regression_first_line_after_a_cut_line_parses_on_its_own() {
+        use std::io::Write as _;
+        type Open =
+            fn(PathBuf) -> Result<(tracing_appender::non_blocking::NonBlocking, WorkerGuard)>;
+        let sinks: [(&str, Open); 3] = [
+            (ERRORS_JSONL_PREFIX, init_errors_jsonl_appender),
+            (APP_LOG_PREFIX, init_app_log_appender),
+            (CATEGORY_CANDLES_PREFIX, |dir| {
+                init_category_log_appender(dir, CATEGORY_CANDLES_PREFIX)
+            }),
+        ];
+        for (prefix, open) in sinks {
+            let dir = panic_test_dir(&format!("cut-line-{prefix}"));
+            let checked = (0..3).any(|_attempt| {
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).expect("temp dir");
+                let file = hour_log_path(&dir, prefix, chrono::Utc::now());
+                std::fs::write(&file, "{\"half\":").expect("half a line");
+                let (mut sink, guard) = open(dir.clone()).expect("appender");
+                sink.write_all(b"{\"code\":\"X\"}\n").expect("queued");
+                drop(guard); // the log thread writes its queue
+                if hour_log_path(&dir, prefix, chrono::Utc::now()) != file {
+                    return false; // crossed an hour mid-attempt: start again
+                }
+                let text = std::fs::read_to_string(&file).expect("log file");
+                assert_eq!(text, "{\"half\":\n{\"code\":\"X\"}\n", "{prefix}");
+                true
+            });
+            assert!(checked, "three attempts crossed an hour boundary");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     // Audit OBS-1 (2026-10-11): one `write_all` per line, never `writeln!`.
     #[test]
     fn test_append_panic_line_sync_writes_one_whole_line() {
@@ -1465,6 +1524,11 @@ mod tests {
         }
         let text = std::fs::read_to_string(&path).expect("line file");
         assert_eq!(text, "{\"n\":1}\n{\"n\":2}\n");
+        // Regression: a crash left half a line; the next line stands alone.
+        std::fs::write(&path, "{\"n\":").expect("half a line");
+        super::append_whole_line_best_effort(&path, &serde_json::json!({ "n": 3 }));
+        let text = std::fs::read_to_string(&path).expect("line file");
+        assert_eq!(text, "{\"n\":\n{\"n\":3}\n");
         std::fs::remove_dir_all(&dir).expect("remove the test folder");
     }
 

@@ -27,6 +27,12 @@ name = "config_parser"
 path = "fuzz_targets/config_parser.rs"
 doc = false
 
+# The candle fold: random ticks across a session, every bar rebuilt and compared.
+[[bin]]
+name = "candle_fold"
+path = "fuzz_targets/candle_fold.rs"
+doc = false
+
 [[bin]]
 name = "ws_frame_wal_replay"
 path = "fuzz_targets/ws_frame_wal_replay.rs"
@@ -93,4 +99,10 @@ doc = false
 [[bin]]
 name = "dhan_intraday_json"
 path = "fuzz_targets/dhan_intraday_json.rs"
+doc = false
+
+# Dhan's login replies and the shared token's own expiry (2026-12-24).
+[[bin]]
+name = "dhan_auth_reply"
+path = "fuzz_targets/dhan_auth_reply.rs"
 doc = false

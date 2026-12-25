@@ -69,6 +69,7 @@ pub(crate) mod freeze_limits;
 // verifies the PREVIOUS trading day (TF-VERIFY-01/02).
 pub mod tf_consistency_boot;
 pub mod tf_consistency_readiness;
+pub mod tf_consistency_retry;
 pub mod tf_consistency_run_row;
 /// Daily look at the 1-second candles against the 1-minute ones.
 pub mod tf_consistency_seconds;
@@ -104,6 +105,8 @@ pub mod archive_backlog;
 /// The daily archive leg's free-space target and its session-size file
 /// (PR AA step 5, owner Quote 51).
 pub mod archive_free_target;
+/// Ends a start that made no progress for 15 minutes, so systemd restarts it.
+pub mod boot_deadline;
 /// Fatal boot errors before logging is on: stderr and the error files.
 pub mod boot_fatal;
 pub mod boot_helpers;
@@ -113,6 +116,8 @@ pub mod boot_log_capture;
 pub mod boot_wal_confirm;
 /// The running build in the first log line and the installed-version note.
 pub mod build_note;
+/// Settings no part of the app reads (a misspelt key), named once at start.
+pub mod config_unknown_keys;
 /// Today's closing time of every option contract, one answer for all readers.
 pub mod contract_clock_book;
 /// The evening check of those closing times against our own ticks.
@@ -405,6 +410,8 @@ pub mod metrics_catalog;
 // the Groww shared-master writer remains their live producer.
 // `index_constituency_boot` is KEPT (ungated) TRIMMED to its process-global
 // ts-pin migration half — load-bearing for the Groww append MigrationGate.
+/// The web API's own low-priority thread (2026-12-24).
+pub mod api_runtime;
 /// W2#7 (2026-07-10): supervised SSM re-read loop so the operator can
 /// rotate the API bearer token (/tickvault/<env>/api/bearer-token) without
 /// an app restart — closes audit row 13.

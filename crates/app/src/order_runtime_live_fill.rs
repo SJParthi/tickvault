@@ -140,17 +140,7 @@ fn emit(
     let mut row = paper_rows::order_row(base, crate::live_fill::wall_ist_ns(), kind, seq);
     fill(&mut row);
     if tx.try_send(row).is_err() {
-        metrics::counter!(crate::live_fill::EVENTS_DROPPED_COUNTER).increment(1);
-        let lost_today = crate::live_fill::event_loss::note_event_rows_lost(1);
-        if lost_today.is_power_of_two() {
-            error!(
-                code = ErrorCode::Audit06OrderWriteFailed.code_str(),
-                stage = "live_fill_runtime_event_channel",
-                lost_today,
-                "AUDIT-06: live_order_events row dropped — the event channel was full or \
-                 closed (paper chain only; no order is affected); today's report reads Amber"
-            );
-        }
+        crate::live_fill::event_loss::note_event_row_dropped("live_fill_runtime_event_channel");
     }
 }
 
@@ -255,7 +245,9 @@ pub(super) async fn handle_live_fill_cmd(
                 }
             }
             let before = risk.net_lots_for_in_segment(x.security_id, x.segment);
-            match execute(oms, risk, book, ctx, &x).await {
+            let late = late_exit(risk, &x);
+            let sent = late.as_ref().unwrap_or(&x);
+            match execute(oms, risk, book, ctx, sent).await {
                 Placed::RetryExit(err) => {
                     // Once per exit: its later resends log nothing.
                     warn!(
@@ -268,7 +260,7 @@ pub(super) async fn handle_live_fill_cmd(
                     );
                     queue_exit_retry(book, risk, ctx, ExitRetry::new(x, err));
                 }
-                Placed::Done => report_booked(risk, ctx, &x, before),
+                Placed::Done => report_booked(risk, ctx, sent, before),
             }
             true
         }
@@ -321,6 +313,13 @@ impl ExitRetry {
             last_err: "queued_behind_earlier_exits".to_owned(),
         }
     }
+}
+
+/// `x` priced for a late send, judged at each try on the newest mark; `None`
+/// when it is in time. The queued exit keeps its first price. One probe, O(1).
+fn late_exit(risk: &RiskEngine, x: &PaperExecution) -> Option<PaperExecution> {
+    let newest = risk.last_mark_in_segment(x.security_id, x.segment);
+    paper_rows::price_late_exit(x, newest, crate::live_fill::wall_ist_ns())
 }
 
 /// Whether an exit waiting for a resend is for `x`'s instrument (the
@@ -516,6 +515,7 @@ pub(super) fn report_restored_positions(risk: &RiskEngine, ctx: &RuntimeCtx) {
             runtime_net_shares: i64::from(pos.net_lots)
                 .saturating_mul(i64::from(pos.lot_size.max(1))),
             runtime_before_shares: None,
+            booked_avg_paise: None,
         };
         if tx.try_send(report).is_err() {
             warn!(
@@ -561,7 +561,7 @@ pub(super) async fn drain_at_shutdown(
              commands it sends after this are not booked (paper only)"
         );
     }
-    refuse_waiting_exits(book, ctx, "process_shutdown");
+    refuse_waiting_exits(book, ctx, crate::restart_holding::PROCESS_SHUTDOWN);
 }
 
 /// Writes one Reject row per exit still waiting for the order gates and
@@ -652,14 +652,16 @@ pub(super) async fn retry_live_fill_exits(
         }
         sent = sent.saturating_add(1);
         let before = risk.net_lots_for_in_segment(r.x.security_id, r.x.segment);
-        match execute(oms, risk, book, ctx, &r.x).await {
+        let late = late_exit(risk, &r.x);
+        let sent_now = late.as_ref().unwrap_or(&r.x);
+        match execute(oms, risk, book, ctx, sent_now).await {
             Placed::RetryExit(err) => {
                 r.attempts = r.attempts.saturating_add(1);
                 r.last_err.clone_from(&err);
                 refusal = Some(err);
                 queue_exit_retry(book, risk, ctx, r);
             }
-            Placed::Done => report_booked(risk, ctx, &r.x, before),
+            Placed::Done => report_booked(risk, ctx, sent_now, before),
         }
     }
     metrics::counter!(LIVE_FILL_EXIT_RETRIES_COUNTER).increment(sent);
@@ -1944,6 +1946,75 @@ mod tests {
         while rx.try_recv().is_ok() {}
     }
 
+    /// Quote 69 row 13 (2026-12-25): an exit asked for at 100 waited out a
+    /// failed safety-file write while the price fell to 60, and was booked at
+    /// 100. It is booked at 60 now, its rows say how long it waited, and the
+    /// chain is told the price. An exit in time keeps its own price, and a
+    /// better newest price is never taken.
+    #[tokio::test]
+    async fn test_regression_a_late_exit_is_booked_at_the_worse_price_late_exit() {
+        let (sid, seg) = (5_000, ExchangeSegment::NseEquity);
+        // Seconds since the hand-off and the newest price, to the fill, paise.
+        for (waited, mark, want) in [
+            (2_400, 60.0, 6_000),
+            (2_400, 140.0, 10_000),
+            (0, 60.0, 10_000),
+        ] {
+            let (tx, mut rx) = mpsc::channel(64);
+            let mut ctx = ctx(tx);
+            let (pos_tx, mut pos_rx) =
+                tickvault_core::websocket::frame_ring::frame_ring::<PositionReport>(8);
+            pos_rx.set_busy_polling(true);
+            ctx.live_fill_positions = Some(pos_tx);
+            let mut oms = oms();
+            let mut risk = RiskEngine::new(2.0, 1_000, 1_000_000.0);
+            let mut book = BookState::new();
+            let priced = |side: Side, exit: bool| {
+                let mut x = execution_for(sid, side, exit);
+                x.base.ts_ist_nanos =
+                    crate::live_fill::wall_ist_ns() - i64::from(waited) * 1_000_000_000;
+                (x.avg_price, x.avg_price_paise) = (100.0, Some(10_000));
+                PaperCmd::Execute(Box::new(x))
+            };
+            let entry = priced(Side::Buy, false);
+            handle_live_fill_cmd(&mut oms, &mut risk, &mut book, &ctx, entry).await;
+            assert!(oms.halt_safety_state_write_failed());
+            let exit = priced(Side::Sell, true);
+            handle_live_fill_cmd(&mut oms, &mut risk, &mut book, &ctx, exit).await;
+            assert_eq!(book.live_fill_exit_retry.len(), 1, "waits for the gate");
+            let mark = PaperCmd::Mark {
+                security_id: sid,
+                segment: seg,
+                price: mark,
+            };
+            handle_live_fill_cmd(&mut oms, &mut risk, &mut book, &ctx, mark).await;
+            assert!(oms.clear_safety_state_write_failed());
+            while rx.try_recv().is_ok() {}
+            while pos_rx.try_recv().is_some() {}
+            retry_live_fill_exits(&mut oms, &mut risk, &mut book, &ctx).await;
+            assert_eq!(risk.net_lots_for_in_segment(sid, seg), 0, "flat");
+            let mut fill = None;
+            while let Ok(r) = rx.try_recv() {
+                if r.event == LiveOrderEventKind::Fill {
+                    fill = Some(r);
+                }
+            }
+            let fill = fill.expect("booked");
+            assert_eq!(fill.fill_price_paise, Some(want), "waited {waited}");
+            let note = fill.reason.unwrap_or_default();
+            assert_eq!(
+                note.contains("first_price_paise=10000"),
+                waited > 5,
+                "{note}"
+            );
+            let pnl = risk.total_realized_pnl();
+            let want_pnl = f64::from(i32::try_from(want).expect("fits")) / 100.0 - 100.0;
+            assert!((pnl - want_pnl).abs() < 1e-9, "{pnl}");
+            let told = pos_rx.try_recv().expect("the report");
+            assert_eq!(told.booked_avg_paise, Some(want));
+        }
+    }
+
     /// Audit 2026-12-24: an exit refused while the safety file cannot be
     /// written is kept and sent once the halt ends; it was refused once and
     /// forgotten, leaving the position open until the daily reset. An entry is
@@ -2532,6 +2603,8 @@ mod tests {
         x.side = side;
         x.exit = exit;
         x.base.qty = qty;
+        // Handed over now: no late-exit note in front of the piece notes.
+        x.base.ts_ist_nanos = crate::live_fill::wall_ist_ns();
         PaperCmd::Execute(Box::new(x))
     }
 
