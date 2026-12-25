@@ -106,6 +106,7 @@ mod restart_rows;
 pub(crate) use restart_rows::day_row_missing;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use chrono::NaiveDate;
@@ -148,6 +149,37 @@ pub const TICK_CONSERVATION_RECHECK_UNTIL_SECS_OF_DAY_IST: u32 = 23 * 3_600;
 
 /// Timeout on one count query.
 pub const TICK_COUNT_QUERY_TIMEOUT_SECS: u64 = 30;
+
+/// 16:40 IST: the evening WAL restart waits for today's count no longer than
+/// this.
+const COUNT_HOLDS_RESTART_UNTIL_SECS_IST: u64 = 16 * 3_600 + 40 * 60;
+
+// Past the drain hold's one-hour stall rule no restart is made at all, so the
+// wait must end before the earliest stall.
+#[allow(clippy::cast_sign_loss)] // APPROVED: a positive constant
+const _: () = assert!(
+    COUNT_HOLDS_RESTART_UNTIL_SECS_IST
+        < crate::drain_hold::DRAIN_HOLD_START_SECS_IST
+            + crate::drain_hold::DRAIN_HOLD_STALL_SECS as u64
+);
+
+/// Today's check, its later looks included, is still running in this process.
+static COUNT_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the evening WAL restart may end this process without cutting
+/// today's count short: no look is running or still to come, or it is past
+/// 16:40 IST, the hours after midnight included. Only this process holds the
+/// day's exact accepted count. O(1).
+pub(crate) fn recheck_settled(secs_ist: u64) -> bool {
+    recheck_settled_with(COUNT_PENDING.load(Ordering::Acquire), secs_ist)
+}
+
+/// [`recheck_settled`]'s rule. Pure, O(1).
+const fn recheck_settled_with(pending: bool, secs_ist: u64) -> bool {
+    !pending
+        || secs_ist >= COUNT_HOLDS_RESTART_UNTIL_SECS_IST
+        || secs_ist < crate::drain_hold::DRAIN_HOLD_CEILING_SECS_IST
+}
 
 /// A gap at or under this is a restart, not downtime worth a row (the WAL
 /// replay's own process-boundary threshold).
@@ -599,6 +631,7 @@ async fn run_daily_checks(
             (session_day, today, secs_until_check(secs_of_day(now_ist)))
         {
             tokio::time::sleep(Duration::from_secs(wait)).await;
+            COUNT_PENDING.store(true, Ordering::Release);
             let reason = run_one_check(
                 questdb,
                 day,
@@ -616,6 +649,7 @@ async fn run_daily_checks(
                 reason,
             )
             .await;
+            COUNT_PENDING.store(false, Ordering::Release);
         } else if let (true, Some(day)) = (session_day, today)
             && restart_rows::day_has_no_row(questdb, day).await
         {
@@ -1506,6 +1540,17 @@ mod tests {
             + u64::from(TICK_CONSERVATION_MAX_READS)
                 * (TICK_CONSERVATION_READ_SPACING_SECS + 8 * TICK_COUNT_QUERY_TIMEOUT_SECS);
         assert!(u64::from(TICK_CONSERVATION_RECHECK_UNTIL_SECS_OF_DAY_IST) + longest < 86_400);
+    }
+
+    /// The evening WAL restart waits for today's count, but only until 16:40.
+    #[test]
+    fn test_recheck_settled_holds_the_restart_only_while_pending_and_before_1640() {
+        let end = 16 * 3_600 + 40 * 60;
+        assert!(!recheck_settled_with(true, 15 * 3_600 + 50 * 60));
+        assert!(!recheck_settled_with(true, end - 1));
+        assert!(recheck_settled_with(true, end));
+        assert!(recheck_settled_with(true, 2 * 3_600), "after midnight");
+        assert!(recheck_settled_with(false, 16 * 3_600));
     }
 
     #[test]

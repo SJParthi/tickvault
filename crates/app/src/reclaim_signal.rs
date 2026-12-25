@@ -179,8 +179,9 @@ static RAW_UPLOAD_NOW: LazyLock<Notify> = LazyLock::new(Notify::new);
 
 /// Ask the raw-frame uploader to run now, inside the trading session too.
 ///
-/// Called by the disk-pressure loop beside [`request_reclaim`]. Never blocks
-/// and never fails; a request with no waiter is stored as one permit.
+/// Called by the disk-pressure loop beside [`request_reclaim`], and alone on a
+/// poll that holds or skips its pass at 90% used or more. Never blocks and never
+/// fails; a request with no waiter is stored as one permit.
 pub fn request_raw_upload() {
     RAW_UPLOAD_NOW.notify_one();
 }

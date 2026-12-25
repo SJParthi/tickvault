@@ -265,7 +265,8 @@ of the server's output, so those lines can be missing from it.
 
 Automatic deploys stop by themselves in two cases, and the run says why: the
 same commit has already failed on the server twice, or it is 16:20 IST or later
-and the server stops at 16:30. Starting `deploy-aws` by hand still works.
+and the server stops at 16:30. Starting `deploy-aws` by hand still works. From
+16:20 pushing a release tag works too, while the server is still on.
 
 ## ⚠ Rolling back ACROSS the 2026-09-22 spill format change (seal spill v4)
 

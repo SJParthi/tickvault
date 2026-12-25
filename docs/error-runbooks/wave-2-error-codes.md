@@ -734,8 +734,9 @@ to QuestDB once it answers (at once, then every 60 s). Each step logs AUDIT-06:
 - "QuestDB is not accepting the <table> spill backlog" — logged once per episode while the
   replay keeps failing. DO: check QuestDB health (`make doctor`); the rows wait on disk.
 - "rows have waited on local disk for at least 1800s" — the oldest waiting file is 30 minutes
-  old. This pages once per backlog episode: the order-audit chain-loss alarm for the order-side
-  tables (`tv_order_audit_persist_errors_total{stage="spill_backlog"}`), and since 2026-12-25
+  old (a file left from before the last start counts from that start). This pages once per
+  backlog episode: the order-audit chain-loss alarm for the order-side tables
+  (`tv_order_audit_persist_errors_total{stage="spill_backlog"}`), and since 2026-12-25
   `audit-rows-lost` for every other table (`tv_audit_spill_backlog_stuck_total{table}`; noise lock
   §2.26 row 4). A replay round that could not finish no longer pages by itself. The rows are kept,
   not lost.

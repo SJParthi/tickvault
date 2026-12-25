@@ -3266,21 +3266,22 @@ async fn run_feed_scoreboard_attempt(
     //    unbounded under load), so a same-run read-back can silently fold
     //    the day's episodes in as ZEROS stamped outcome=complete.
     let ws_sql = build_ws_events_day_sql(target_ist_day);
-    // A drop row the database has not applied yet is missing from a valid
-    // answer, and the day then reads clean (2026-12-24). Same-day runs only,
-    // as for the tick tables in step 4a.
+    // A drop row the database has not applied yet, or that still waits on this
+    // disk, is missing from a valid answer, and the day then reads clean
+    // (2026-12-24). Same-day runs only, as for the tick tables in step 4a.
     if is_same_day_run
         && !forced_early_run
-        && !crate::ws_connection_rollup::ws_event_rows_applied(|sql| {
-            exec_query(&client, questdb, sql)
-        })
-        .await
+        && (crate::ws_connection_rollup::ws_event_rows_on_disk()
+            || !crate::ws_connection_rollup::ws_event_rows_applied(|sql| {
+                exec_query(&client, questdb, sql)
+            })
+            .await)
     {
         scoreboard_failure!(
             final_attempt,
             stage = "ws_events_not_applied",
-            "SCOREBOARD-01: ws_event_audit is behind, suspended or its position \
-             could not be read, so today's drops may be missing"
+            "SCOREBOARD-01: ws_event_audit is behind, suspended, has rows waiting \
+             on disk or its position could not be read, so today's drops may be missing"
         );
         if !final_attempt {
             return ScoreboardAttemptEnd::Retry;

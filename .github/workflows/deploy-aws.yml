@@ -1009,8 +1009,9 @@ jobs:
         # and no stop path asks whether an install is running: the sweeps from
         # 16:55 stop it the moment that work ends. The 15:52 install and the
         # next trading day deliver the commit.
-        # A person who starts a run by hand is not refused, and neither is an
-        # ordinary weekend run: the 16:30 stop is Monday to Friday only.
+        # A person who starts a run by hand or pushes a release tag is not
+        # refused (no automatic run installs a tag), and neither is an ordinary
+        # weekend run: the 16:30 stop is Monday to Friday only.
         env:
           CONFIRM_MARKET_HOURS: ${{ github.event.inputs.confirm_market_hours }}
           DEPLOY_ORIGIN: ${{ inputs.automatic_retry && 'automatic_retry' || github.event_name }}
@@ -1021,7 +1022,7 @@ jobs:
             exit 0
           fi
           DOW=$(TZ='Asia/Kolkata' date +%u); MUHURAT=no; grep -A1 -xF '[[trading.muhurat_trading_dates]]' config/base.toml | grep -qxF "date = \"$(TZ=Asia/Kolkata date +%F)\"" && MUHURAT=yes; HHMM=$(TZ='Asia/Kolkata' date +%H%M); HHMM=$((10#$HHMM))
-          if [ "${DEPLOY_ORIGIN:-}" != workflow_dispatch ] && { [ "$MUHURAT" = "yes" ] || [ "$DOW" -le 5 ]; } && [ "$HHMM" -ge 1620 ]; then echo "DEPLOY_SKIP_REASON=too_close_to_stop" >> "$GITHUB_ENV"; echo "::error::NOT INSTALLED: it is $HHMM IST and the server stops at 16:30, or as soon as its evening work ends, so this commit waits for the next automatic run. To install it now, start deploy-aws by hand."; exit 1; fi
+          if [ "${DEPLOY_ORIGIN:-}" != workflow_dispatch ] && [ "${GITHUB_REF_TYPE:-}" != tag ] && { [ "$MUHURAT" = "yes" ] || [ "$DOW" -le 5 ]; } && [ "$HHMM" -ge 1620 ]; then echo "DEPLOY_SKIP_REASON=too_close_to_stop" >> "$GITHUB_ENV"; echo "::error::NOT INSTALLED: it is $HHMM IST and the server stops at 16:30, or as soon as its evening work ends, so this commit waits for the next automatic run. To install it now, start deploy-aws by hand."; exit 1; fi
           if [ "$MUHURAT" = "yes" ] || { [ "$DOW" -le 5 ] && [ "$HHMM" -ge 840 ] && [ "$HHMM" -lt 1552 ]; }; then
             echo "DEPLOY_SKIP_REASON=market_hours_swap_abort" >> "$GITHUB_ENV"
             echo "::warning::Too late to install ($HHMM IST, MUHURAT=$MUHURAT) — the build crossed into the 08:40-15:52 IST weekday no-deploy band or a calendar Muhurat date. ABORTING the binary swap to avoid a mid-session restart. The next weekday after-close cron (15:53 IST) will redeploy this commit. (Override: re-run with confirm_market_hours=yes.)"

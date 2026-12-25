@@ -75,6 +75,11 @@ fn setup_env() {
             std::env::set_var("NO_PROXY", &no_proxy);
             std::env::set_var("no_proxy", &no_proxy);
         }
+        // A socket-drop row waiting under the working directory leaves the day
+        // open, so another test binary's spill files must not be seen here.
+        let cwd = std::env::temp_dir().join(format!("tv-cov-scoreboard-{}", std::process::id()));
+        std::fs::create_dir_all(&cwd).expect("temp cwd");
+        std::env::set_current_dir(&cwd).expect("enter temp cwd");
     });
 }
 

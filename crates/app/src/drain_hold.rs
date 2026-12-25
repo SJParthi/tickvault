@@ -552,6 +552,19 @@ pub enum HoldAction {
 /// while it pauses.
 pub const DRAIN_HOLD_STALL_SECS: i64 = 3_600;
 
+/// Least age of this process before it makes the planned evening restart
+/// (20 min). A deploy's check counts any restart as a crash and puts the old
+/// build back, so a restart due right after an install waits until that check
+/// is over. Limits in `deploy-aws.yml`: 12.5 min for the app to become ready,
+/// about 2 min of log-agent steps, then 1 min of running (about 2 min of
+/// polling), so about 17 min from the start at the longest.
+const EVENING_RESTART_MIN_UPTIME: Duration = Duration::from_secs(1_200);
+
+/// Whether a process this old may make the planned evening restart. O(1).
+fn old_enough_to_restart(uptime: Duration) -> bool {
+    uptime >= EVENING_RESTART_MIN_UPTIME
+}
+
 /// Tracks whether the day's work is still moving. Pure, O(1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ProgressTracker {
@@ -785,6 +798,8 @@ pub fn spawn_drain_hold_supervisor(environment: String) -> tokio::task::JoinHand
         let mut stall_reported = false;
         let mut put_failing = false;
         let mut evening_state_bad = false;
+        // The supervisor starts with the process.
+        let started = std::time::Instant::now();
         loop {
             let secs_ist = crate::dhan_feed_stack::now_ist_secs_of_day();
             if !in_hold_window(secs_ist) {
@@ -871,7 +886,8 @@ pub fn spawn_drain_hold_supervisor(environment: String) -> tokio::task::JoinHand
                     // Owner Quote 60: the restart waits for the export.
                     work.evening_work_done(),
                     crate::evening_drain::crossverify_settled(xverify_marker, secs_ist)
-                        && crate::evening_drain::coverage_settled(coverage_marker, secs_ist),
+                        && crate::evening_drain::coverage_settled(coverage_marker, secs_ist)
+                        && crate::tick_conservation::recheck_settled(secs_ist),
                     work.wal_backlog,
                     now_unix,
                     secs_ist,
@@ -941,6 +957,8 @@ pub fn spawn_drain_hold_supervisor(environment: String) -> tokio::task::JoinHand
             let done = work.is_done();
             let restart_now =
                 evening_step == crate::evening_drain::EveningStep::Restart && !stalled;
+            // Until then the step stays `Restart`, so the hold stays too.
+            let restart_now = restart_now && old_enough_to_restart(started.elapsed());
             if restart_now {
                 // Refresh the hold this minute, so the restarted process
                 // finds a fresh one while it boots.
@@ -1254,6 +1272,17 @@ mod tests {
         assert!(!evening_replay_value(EveningStep::Wait, None, false));
         assert!(!evening_replay_value(EveningStep::Idle, Some(3), false));
         assert!(!evening_replay_value(EveningStep::GaveUp, Some(3), false));
+    }
+
+    /// 2026-12-25: a planned evening restart a few minutes after an install
+    /// read as a crash of the new build, which was then rolled back.
+    #[test]
+    fn test_old_enough_to_restart_outlasts_a_deploys_check() {
+        assert!(!old_enough_to_restart(Duration::ZERO));
+        assert!(!old_enough_to_restart(Duration::from_secs(1_199)));
+        assert!(old_enough_to_restart(Duration::from_secs(1_200)));
+        // The wait is over long before the stall rule gives the evening up.
+        assert!(EVENING_RESTART_MIN_UPTIME.as_secs() * 2 < DRAIN_HOLD_STALL_SECS.unsigned_abs());
     }
 
     /// Regression (2026-11-15 audit, fix2252-1, MEDIUM): an evening that

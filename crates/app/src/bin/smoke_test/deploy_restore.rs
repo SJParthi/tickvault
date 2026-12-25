@@ -1244,6 +1244,15 @@ mod tests {
         let answer = auto_restore(&host.root, &host).unwrap_err();
         assert!(answer.contains("ran a whole session"), "{answer}");
         assert_eq!(host.read(APP), A);
+        // The next day it crash-loops inside the session: still that build.
+        write_log(
+            &host.root,
+            &[("2026-12-29T08:31:00", A), ("2026-12-29T10:00:00", "")],
+        );
+        host.script(vec![start_limit()]);
+        let answer = auto_restore(&host.root, &host).unwrap_err();
+        assert!(answer.contains("ran a whole session"), "{answer}");
+        assert_eq!(host.read(APP), A);
         // Nothing was ever proven: the build before it is not put back.
         let host = TestBox::crash_looped(3_600);
         fs::remove_file(host.root.join(BACKUPS).join(LAST_GOOD)).unwrap();

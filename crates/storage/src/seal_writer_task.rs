@@ -334,6 +334,10 @@ fn drain_once_reading(
                 if lag_only && !pipeline.has_room_to_escalate(copy_bytes, now_unix_secs) {
                     // Lag alone means QuestDB holds these rows in its own log.
                     // With no room for the second copy they are late, not lost.
+                    // A bar the spill already holds an older copy of still gets
+                    // its fuller one there (128 bytes each), or a later replay
+                    // would put the older one back over it.
+                    pipeline.note_live_commits(popped.as_slice(), now_unix_secs);
                     popped.clear();
                     return outcome;
                 }
@@ -8424,6 +8428,56 @@ mod tests {
             assert_eq!(out.rescued_dropped, if lag_only { 0 } else { 2 });
             cleanup(&spill, &dlq);
         }
+    }
+
+    /// Regression, 2026-12-25: a bar spilled while its table lagged was then
+    /// amended with the disk below the floor. The fuller copy reached QuestDB
+    /// and nothing else, so the replay after the lag put the older one back.
+    /// Bite: drop `note_live_commits` from the no-room branch.
+    #[test]
+    fn test_regression_an_amended_bar_below_the_floor_still_follows_its_spilled_copy() {
+        let now = jan1_noon_utc();
+        let questdb = crate::faulty_questdb::FaultyQuestDb::healthy();
+        let mut writer = ShadowCandleWriter::new(&questdb.config())
+            .expect("writer")
+            .with_keyed_for_test(&CANDLES_KEYED);
+        let (spill, dlq) = temp_pair("suspect-lag-amended");
+        let mut pipeline =
+            SealAbsorptionPipeline::with_capacity_and_dirs_for_test(8, spill.clone(), dlq.clone());
+        let lagging = CandleSinkReading {
+            suspect: true,
+            lag_only: true,
+            episodes: 1,
+            clean_probes: 5,
+        };
+        let mut drain = |pipeline: &mut SealAbsorptionPipeline, bucket: u32, ticks: u32, at| {
+            let mut seal = mk_seal(13, 0, TfIndex::M1, bucket, 100.0);
+            seal.state.tick_count = ticks;
+            pipeline.submit(seal, at);
+            drain_once_reading(pipeline, &mut writer, 16, at, &mut Vec::new(), || lagging)
+        };
+
+        let bar = in_session_bucket();
+        pipeline.set_free_probe_for_test(|_| Some(64 * 1024 * 1024 * 1024));
+        assert_eq!(drain(&mut pipeline, bar, 5, now).rescued_to_spill, 1);
+        // The disk fills in the same episode; a minute is past the probe cache.
+        pipeline.set_free_probe_for_test(|_| Some(0));
+        for (bucket, ticks) in [(bar, 6), (bar + 60, 5)] {
+            let out = drain(&mut pipeline, bucket, ticks, now + 60);
+            assert_eq!((out.rescued_to_spill, out.rescued_dropped), (0, 0));
+        }
+        assert_eq!(questdb.acked().len(), 3);
+
+        let on_disk: Vec<(u32, u32)> =
+            crate::seal_spill::SealSpillWriter::with_spill_dir_for_test(spill.clone())
+                .read_all(now)
+                .expect("read the spill")
+                .iter()
+                .map(|s| (s.bucket_start_ist_secs, s.tick_count))
+                .collect();
+        // Only the amended bar is added; a bar with no older copy is not.
+        assert_eq!(on_disk, vec![(bar, 5), (bar, 6)]);
+        cleanup(&spill, &dlq);
     }
 
     /// A database that fails its writes costs one failed send per five minutes

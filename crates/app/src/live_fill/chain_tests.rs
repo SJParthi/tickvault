@@ -1178,6 +1178,60 @@ fn test_regression_first_bar_after_a_late_first_packet_is_refused_first_bar_part
     );
 }
 
+/// 2026-12-25: a restart at 10:16:20, a repeat quote every second from
+/// 10:16:50, the first real trade at 10:17:05. That trade ends the fold's
+/// replay gap and is credited nothing, so the 10:17 candle is short of it and
+/// the fold never stores it. The chain asked on it, because the repeat had
+/// already marked the instrument as heard before the candle opened.
+#[test]
+fn test_regression_the_candle_of_a_restarts_first_trade_is_refused_first_bar_partial() {
+    let minute = DAY + 37_020; // 10:17:00
+    let run = |ends_gap: bool| {
+        let engine = Recorder {
+            emit_all: true,
+            ..Recorder::default()
+        };
+        let mut c =
+            LiveFillChain::new(engine, setup(true), params(), (minute - 40) * NS).expect("chain");
+        let mut f = Feed::new();
+        f.cum = 75_000;
+        for s in minute - 10..minute + 5 {
+            let mut repeat = tap(minute - 90, s * NS + 300_000_000, 100.0, f.cum, 0);
+            repeat.new_trade = false;
+            c.on_tap(&repeat);
+            f.passes(&mut c, s * NS + 300_000_000, (s + 1) * NS + 300_000_000);
+        }
+        f.cum += 75;
+        let mut first = tap(minute + 5, (minute + 5) * NS + 300_000_000, 100.0, f.cum, 0);
+        first.fold_gap_reseed = ends_gap;
+        c.on_tap(&first);
+        f.passes(&mut c, (minute + 5) * NS + 300_000_000, (minute + 6) * NS);
+        f.drive(&mut c, (minute + 6, minute + 62, 0), |_| 100.0, 1_000);
+        let first_candle = events(&f.out);
+        f.out.clear();
+        f.drive(&mut c, (minute + 62, minute + 122, 0), |_| 100.0, 1_000);
+        (first_candle, events(&f.out))
+    };
+    let (first_candle, second_candle) = run(true);
+    let partial = (
+        LiveOrderEventKind::Reject,
+        1,
+        Some(REASON_FIRST_BAR_PARTIAL.to_owned()),
+    );
+    assert!(first_candle.contains(&partial), "{first_candle:?}");
+    let built = |ev: &[(LiveOrderEventKind, i32, Option<String>)]| {
+        ev.iter().any(|e| e.0 == LiveOrderEventKind::Built)
+    };
+    assert!(!built(&first_candle), "{first_candle:?}");
+    // The next candle is whole.
+    assert!(!second_candle.contains(&partial), "{second_candle:?}");
+    assert!(built(&second_candle), "{second_candle:?}");
+    // The same feed with no gap ended: the first candle decides.
+    let (first_candle, _) = run(false);
+    assert!(!first_candle.contains(&partial), "{first_candle:?}");
+    assert!(built(&first_candle), "{first_candle:?}");
+}
+
 /// LF-6b review round 2, finding 3: the stream is silent from 09:16:00.05 to
 /// 09:16:02.2. The feed gap `[09:16:00, 09:16:02]` is recorded and handed out
 /// before the opening candle is decided (09:16:02.5) and does not touch the

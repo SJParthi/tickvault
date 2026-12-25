@@ -582,6 +582,11 @@ async fn run_disk_pressure_loop(
 
         match action {
             PressureAction::Disabled | PressureAction::Idle | PressureAction::Hold => {
+                // Not `request_reclaim`: the uploader asks for the prune itself
+                // once it has marked a segment, so an empty minute sweeps nothing.
+                if hold_wakes_uploader(action, in_session, emergency) {
+                    crate::reclaim_signal::request_raw_upload();
+                }
                 apply_action(&mut state, action, now_secs, None);
             }
             PressureAction::Cooldown => {
@@ -648,6 +653,10 @@ async fn run_disk_pressure_loop(
                         "disk-pressure pass skipped: the last in-session pass stood aside \
                          and nothing it depends on has changed"
                     );
+                    // As on a `Hold`: no pass runs, so nothing else wakes it.
+                    if raw_upload_wanted(in_session, emergency) {
+                        crate::reclaim_signal::request_raw_upload();
+                    }
                     continue;
                 }
                 // Wake the spill/WAL reclaim sweep NOW rather than letting it
@@ -1118,6 +1127,15 @@ pub const fn raw_upload_wanted(in_session: bool, emergency: bool) -> bool {
     !in_session || emergency
 }
 
+/// Whether a poll that runs no pass still wakes the raw-frame uploader. On a
+/// `Hold` nothing else frees space, and the prune takes only segments the
+/// uploader has copied (Quote 69 row 8). Inside the session the uploader runs
+/// only when woken, a few segments a time, so until 2026-12-25 raw logs sealed
+/// during a hold stayed on a 90% full disk for hours. Pure, O(1).
+const fn hold_wakes_uploader(action: PressureAction, in_session: bool, emergency: bool) -> bool {
+    matches!(action, PressureAction::Hold) && raw_upload_wanted(in_session, emergency)
+}
+
 /// Off-session (after the gate, or a day with no session) a pass that
 /// dropped partitions is refunded like a gated one (PR DP review M3): the
 /// passes run back to back until the stop, and `pressure_max_passes` would
@@ -1493,6 +1511,35 @@ mod tests {
         assert!(!raw_upload_wanted(true, false));
         assert!(raw_upload_wanted(true, true));
         assert!(raw_upload_wanted(false, false));
+    }
+
+    /// Regression, 2026-12-25: an escalated episode holds for hours in session,
+    /// and only a pass or an escalation woke the uploader. The state here is the
+    /// one the loop decides `Hold` on. The call in the loop is pinned by
+    /// `test_projected_fill_is_wired_into_the_loop`.
+    #[test]
+    fn test_regression_an_in_session_hold_at_90_pct_wakes_the_uploader() {
+        let cfg = cfg();
+        let mut state = PressureState::default();
+        fold_pressure_pass(
+            &mut state,
+            PressureAction::StartEpisode,
+            0,
+            PressurePass::Dropped(0),
+        );
+        apply_action(&mut state, PressureAction::Escalate, 60, None);
+        let probe = PressureProbe::used(PRESSURE_EMERGENCY_USED_PCT);
+        let action = decide_pressure_action(probe, &state, &cfg, 120);
+        assert_eq!(action, PressureAction::Hold);
+        assert!(hold_wakes_uploader(action, true, true));
+        assert!(
+            !hold_wakes_uploader(action, true, false),
+            "below 90% the session's disk and network stay with capture"
+        );
+        for quiet in [PressureAction::Idle, PressureAction::Disabled] {
+            assert!(!hold_wakes_uploader(quiet, true, true), "{quiet:?}");
+            assert!(!hold_wakes_uploader(quiet, false, true), "{quiet:?}");
+        }
     }
 
     // Regression: 2026-11-06 (PR DP-2) — a gated pass that dropped nothing
@@ -2616,6 +2663,10 @@ mod probe_health_wiring_tests {
             "depth_aside_skipped_polls = depth_aside_skipped_polls.saturating_add(1);",
             "depth_aside_skipped_polls = 0;",
             "last_aside_for_depth_only = last_stood_aside && aside_for_depth_only;",
+            // 2026-12-25: a hold keeps the uploader that feeds the prune awake.
+            "if hold_wakes_uploader(action, in_session, emergency) {\n                    crate::reclaim_signal::request_raw_upload();",
+            // So does a skipped rerun after a pass that stood aside at 90%.
+            "if raw_upload_wanted(in_session, emergency) {\n                        crate::reclaim_signal::request_raw_upload();\n                    }\n                    continue;",
         ] {
             assert!(prod.contains(needle), "missing in the loop: {needle}");
         }

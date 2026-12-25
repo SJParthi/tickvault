@@ -64,16 +64,22 @@ impl BoxPress {
 
     /// The record, once the console's answer is known.
     pub(super) fn finished(self, answer: &Value) -> PressRecord {
-        let outcome = match answer.get("statusCode").and_then(Value::as_u64) {
-            Some(200) => "accepted",
-            Some(409) => "refused",
-            _ => "failed",
-        };
-        let command_id = answer
+        let body = answer
             .get("body")
             .and_then(Value::as_str)
             .and_then(|body| serde_json::from_str::<Value>(body).ok())
-            .and_then(|body| body.get("command_id")?.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        let outcome = match answer.get("statusCode").and_then(Value::as_u64) {
+            Some(200) => "accepted",
+            Some(409) => "refused",
+            // AWS took the stop; only the stopped-by-owner note failed.
+            _ if body.get("stays_off").is_some() => "accepted",
+            _ => "failed",
+        };
+        let command_id = body
+            .get("command_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
             .unwrap_or_default();
         PressRecord {
             action: self.action,
@@ -139,6 +145,11 @@ mod tests {
             (answer(200, json!({"ok": true})), "accepted", ""),
             (answer(409, json!({"error": "blocked"})), "refused", ""),
             (answer(500, json!({"error": "action failed"})), "failed", ""),
+            (
+                answer(500, json!({"error": "e", "stays_off": false})),
+                "accepted",
+                "",
+            ),
             (json!({}), "failed", ""),
         ] {
             // 2026-12-24 03:20:05 UTC.

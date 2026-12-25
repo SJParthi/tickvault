@@ -10,8 +10,10 @@
 //! - nobody switched the app off (`systemctl disable`, the kill switch);
 //! - no deploy began within [`INSTALL_SECS`]; inside it, it waits, because the
 //!   deploy restores by itself and must not mistake this for its own build;
-//! - the installed build never ran a whole market session. One that did is
-//!   good, so something else is wrong and older code would not help;
+//! - the installed build did not run the newest whole market session, nor the
+//!   one before it when the newest session is broken (it may be crashing right
+//!   now). One that did is good, so something else is wrong and older code
+//!   would not help;
 //! - `LAST_GOOD` is undamaged and differs from what is installed.
 //!
 //! When it could not bring an app back, the app is DOWN and held there by the
@@ -21,7 +23,8 @@
 //! [`MAX_STARTS_A_DAY`] times an IST day. Each new crash loop runs this again
 //! through `OnFailure=`. A switched-off app and an ordinary stop stay down.
 //!
-//! Honest limits: a build that crashes fewer than about five times an hour
+//! Honest limits: after two broken session days in a row a build that was good
+//! before them is replaced; a build that crashes fewer than about five times an hour
 //! never reaches the start limit, so it is never replaced; a crash loop in the
 //! first hour after a deploy waits for that hour to end; `LAST_GOOD` can be
 //! some deploys old; a stop whose child processes lived two seconds longer
@@ -107,6 +110,7 @@ pub(in super::super) fn auto_restore(root: &Path, host: &impl Host) -> Result<Op
         ));
     }
     if session_proof::newest_full_session(root)
+        .or_else(|| session_proof::full_session_before_newest(root))
         .is_some_and(|(build, _)| session_proof::is_build(&root.join(APP), &build))
     {
         return Err(failure(

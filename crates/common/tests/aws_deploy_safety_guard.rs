@@ -1750,32 +1750,36 @@ fn test_regression_no_install_starts_in_the_minutes_before_the_market() {
 #[test]
 fn test_regression_an_automatic_install_is_refused_close_to_the_daily_stop() {
     let script = step_run(&workflow(), SWAP_STEP);
-    for (origin, start, installs) in [
-        ("automatic_retry", ist(16, 19), true),
-        ("automatic_retry", ist(16, 20), false),
-        ("automatic_retry", ist(16, 44), false),
+    for (origin, ref_type, start, installs) in [
+        ("automatic_retry", "branch", ist(16, 19), true),
+        ("automatic_retry", "branch", ist(16, 20), false),
+        ("automatic_retry", "branch", ist(16, 44), false),
         // Until later that day this was allowed again from 16:45, while the
         // evening sweeps (16:55 to 17:55) stop a held server the moment its
         // work ends, whatever else is running on it.
-        ("automatic_retry", ist(16, 45), false),
-        ("automatic_retry", ist(17, 5), false),
-        ("push", ist(23, 59), false),
-        ("push", ist(16, 20), false),
-        ("push", ist(16, 19), true),
+        ("automatic_retry", "branch", ist(16, 45), false),
+        ("automatic_retry", "branch", ist(17, 5), false),
+        ("push", "branch", ist(23, 59), false),
+        ("push", "branch", ist(16, 20), false),
+        ("push", "branch", ist(16, 19), true),
         // A person decides for themselves.
-        ("workflow_dispatch", ist(16, 20), true),
-        ("workflow_dispatch", ist(17, 5), true),
+        ("workflow_dispatch", "branch", ist(16, 20), true),
+        ("workflow_dispatch", "branch", ist(17, 5), true),
+        // So does the one who pushes a release tag: no automatic run ever
+        // installs a tag, so a refusal here would be for good.
+        ("push", "tag", ist(17, 5), true),
     ] {
         let fixture = clock_fixture(start);
         let output = fixture
             .command(&script)
             .env("CONFIRM_MARKET_HOURS", "no")
             .env("DEPLOY_ORIGIN", origin)
+            .env("GITHUB_REF_TYPE", ref_type)
             .env("IST_DAY", "2026-12-24")
             .env("IST_DOW", "4")
             .output()
             .unwrap();
-        let row = (origin, start);
+        let row = (origin, ref_type, start);
         assert_eq!(output.status.success(), installs, "{row:?}: {output:?}");
         assert_eq!(
             fixture

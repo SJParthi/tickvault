@@ -934,7 +934,11 @@ async fn body_at(
             .ok();
     let priced = !prices.stocks.is_empty();
     let muhurat = tickvault_common::market_hours::installed_muhurat_session_secs(date);
-    let why = why(prices.status, clock.now_ist, muhurat);
+    let why = if prices.status == "closed" && !priced {
+        "no stored price to show for today"
+    } else {
+        why(prices.status, clock.now_ist, muhurat)
+    };
     let page = FnoStocksPage {
         prices,
         why,
@@ -1639,6 +1643,17 @@ pub(super) mod tests {
                     .1
             );
         }
+    }
+
+    /// Regression (2026-12-25): from the 08:30 start until 09:15 the page
+    /// called the prices of an empty table official closing prices.
+    #[tokio::test]
+    async fn test_regression_body_at_claims_no_closing_price_over_an_empty_table() {
+        let dir = list_dir("no-prices-yet");
+        let state = mock_state(1);
+        let (body, _) = poll(&mut None, &state, &dir, "2026-10-30 08:31:00", false).await;
+        assert!(body.contains("no stored price to show for today"), "{body}");
+        assert!(!body.contains("official closing price"), "{body}");
     }
 
     /// Two tabs that miss together run one read: the second waits for it.

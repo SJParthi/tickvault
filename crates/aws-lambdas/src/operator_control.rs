@@ -2218,16 +2218,28 @@ async fn answer_request<S: OpsShell>(
             }
         }
         "stop" => match shell.ec2_stop().await {
-            // Quote 69 row 10: noted once AWS has taken the stop. `stays_off`
-            // is false when the note could not be stored, so a helper may
-            // start the box again.
+            // Quote 69 row 10: noted once AWS has taken the stop. When the
+            // note could not be stored, a helper may start the box again, so
+            // the answer is not a 200: the page shows `error` only then. Short,
+            // because its message is gone after 2.6 seconds. Not "press Stop
+            // now": once the box is stopping, that button reads Start.
             Ok(()) => {
                 let now = DateTime::from_timestamp(shell.now_epoch(), 0).unwrap_or_else(Utc::now);
-                let stays_off = note_owner_stop(shell, &crate::owner_stop::stop_day(now)).await;
-                resp(
-                    200,
-                    &json!({"ok": true, "action": action, "stays_off": stays_off}),
-                )
+                if note_owner_stop(shell, &crate::owner_stop::stop_day(now)).await {
+                    resp(
+                        200,
+                        &json!({"ok": true, "action": action, "stays_off": true}),
+                    )
+                } else {
+                    resp(
+                        500,
+                        &json!({
+                            "error": "⚠️ Stopping. If it starts again by itself, press Stop again.",
+                            "action": action,
+                            "stays_off": false,
+                        }),
+                    )
+                }
             }
             Err(exc) => {
                 tracing::error!(code = "LAMBDA-PORTAL-01", %action, %exc, "operator-portal action failed");
@@ -8006,8 +8018,9 @@ data-pull phase, so the system is never blinded mid-trade";
         let now = Utc.with_ymd_and_hms(2026, 12, 28, 5, 0, 0).unwrap();
         for (action, ec2_ok, note_ok, status, stays_off, notes) in [
             ("stop", true, true, 200, json!(true), vec!["2026-12-28"]),
-            // The stop still happens, and the reply says it may not last.
-            ("stop", true, false, 200, json!(false), vec![]),
+            // The stop still happens, and the page says it may not last: it
+            // shows a green tick for every 200 (2026-12-25).
+            ("stop", true, false, 500, json!(false), vec![]),
             // AWS refused the stop: the box is up, so no note.
             ("stop", false, true, 500, Value::Null, vec![]),
             ("start", true, true, 200, Value::Null, vec!["started"]),
@@ -8026,7 +8039,12 @@ data-pull phase, so the system is never blinded mid-trade";
             let reply = post(&shell, json!({"action": action})).await;
             let row = (action, ec2_ok, note_ok);
             assert_eq!(status_of(&reply), status, "{row:?}");
-            assert_eq!(body_of(&reply)["stays_off"], stays_off, "{row:?}");
+            let body = body_of(&reply);
+            assert_eq!(body["stays_off"], stays_off, "{row:?}");
+            let warned = body["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("If it starts again by itself, press Stop"));
+            assert_eq!(warned, stays_off == json!(false), "{row:?}");
             assert_eq!(*shell.owner_notes.lock().unwrap(), notes, "{row:?}");
         }
         // Refused by the capture window: nothing was stopped, so no note.

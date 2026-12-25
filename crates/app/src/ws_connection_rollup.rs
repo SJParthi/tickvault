@@ -671,6 +671,17 @@ where
     wait_for_episode_rows_applied(|| fetch(WS_EVENT_TABLE_APPLIED_SQL)).await
 }
 
+/// Whether `ws_event_audit` rows the database did not take still wait on this
+/// disk, where the table's own position says nothing about them. Ask this
+/// BEFORE [`ws_event_rows_applied`]: a file goes only after its rows were
+/// taken, so the applied check that follows covers them. O(files), cold.
+pub(crate) fn ws_event_rows_on_disk() -> bool {
+    use tickvault_storage::audit_spill::AuditSpillTable;
+    use tickvault_storage::tick_spill_replay::list_spill_files;
+    let dir = AuditSpillTable::WsEventAudit.default_dir();
+    tickvault_storage::off_worker::off_worker(|| !list_spill_files(&dir).is_empty())
+}
+
 /// Most looks at [`EPISODE_TABLE_APPLIED_SQL`] in one attempt.
 const EPISODE_APPLIED_MAX_READS: u32 = 5;
 
@@ -877,7 +888,8 @@ async fn run_ws_connection_rollup_once(
 
     let mut folded: BTreeMap<ConnKey, WsConnectionDailyRow> = BTreeMap::new();
 
-    let events_applied = ws_event_rows_applied(|sql| fetch(sql.to_string())).await;
+    let events_applied =
+        !ws_event_rows_on_disk() && ws_event_rows_applied(|sql| fetch(sql.to_string())).await;
     if !events_applied {
         if !final_attempt {
             return RollupOnce::Retryable;
@@ -885,8 +897,8 @@ async fn run_ws_connection_rollup_once(
         error!(
             code = "SCOREBOARD-01",
             stage = "ws_connection_rollup_events_not_applied",
-            "SCOREBOARD-01: ws_event_audit is behind, suspended or its position \
-             could not be read, so today's drops may be missing: \
+            "SCOREBOARD-01: ws_event_audit is behind, suspended, has rows waiting \
+             on disk or its position could not be read, so today's drops may be missing: \
              ws_connection_daily rows are marked episodes_complete = false"
         );
     }

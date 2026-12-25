@@ -504,8 +504,9 @@ pub const fn coverage_settled(marker_written: bool, secs_ist: u64) -> bool {
 
 /// Decides the evening's next step. `other_done` is the day's own work done
 /// (everything but the backlog); `xverify_settled` is
-/// [`crossverify_settled`] and [`coverage_settled`]; `backlog` is the pinned segment count, `None`
-/// when unreadable. Pure, O(1).
+/// [`crossverify_settled`], [`coverage_settled`] and `tick_conservation`'s
+/// `recheck_settled`; `backlog` is the pinned segment count, `None` when
+/// unreadable. Pure, O(1).
 ///
 /// Order matters (hostile review, 2026-10-21): a restart's own catch-up is
 /// held for the whole spacing before the cap or the clock can end the

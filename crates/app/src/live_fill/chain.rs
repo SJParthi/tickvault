@@ -514,7 +514,9 @@ pub struct LiveFillChain<E: StrategyEngine> {
     /// was received, `i64::MIN` when that was inside the session's opening
     /// release window (listening from the open), `i64::MAX` before any packet.
     /// A bar opening before it was built from part of its bucket only
-    /// (`first_bar_partial`; LF-6b review round 2, finding 2).
+    /// (`first_bar_partial`; LF-6b review round 2, finding 2). After a
+    /// mid-session start it moves once more, to the second after the trade that
+    /// only set the fold's volume baseline (`on_tap`, 2026-12-25).
     first_seen_secs: Vec<i64>,
     /// Per instrument: the raw cumulative and `drop_seq` of its newest
     /// non-stale tapped tick (LF-9 review), to find the volume of tapped
@@ -1158,6 +1160,17 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         let ki = self.key_index(&key);
         if let Some(ki) = ki {
             self.note_first_seen(ki, receipt);
+            // After a mid-session start an instrument's first trade only sets
+            // the volume baseline (delta 0): every candle open at it is short
+            // of that trade, and the fold withholds the same ones. `i64::MIN`:
+            // heard from the open, so nothing is missing.
+            if (t.fold_seed || t.fold_gap_reseed)
+                && t.volume_delta == 0
+                && let Some(first) = self.first_seen_secs.get_mut(ki as usize)
+                && *first != i64::MIN
+            {
+                *first = receipt.div_euclid(NANOS_PER_SEC).saturating_add(1);
+            }
             // Every packet counts, a repeat quote too: before the returns below.
             self.option_updates.note(ki, receipt);
             self.note_cumulative(ki, t);

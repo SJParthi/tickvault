@@ -44,7 +44,8 @@
 //! that alarm counts one `tv_audit_spill_backlog_stuck_total` instead, which
 //! `audit-rows-lost` reads (2026-12-25, noise lock §2.26 row 4; until then
 //! only its failed rounds paged). A failed round alone pages nothing: its rows
-//! are still on disk.
+//! are still on disk. A file left by an earlier run counts from this start:
+//! see [`backlog_age_this_run`].
 //!
 //! # Why this is not `tick_spill_replay`
 //!
@@ -1876,6 +1877,16 @@ async fn ensure_table(table: AuditSpillTable, questdb: &QuestDbConfig) -> bool {
     }
 }
 
+/// The oldest waiting file's age, no more than this drain has been running.
+///
+/// Hours the server was off are not a stuck backlog. A count in the first
+/// seconds is also lost: it is the first sample of its series, which the
+/// metrics agent drops, and the latch then keeps the rest of the day silent.
+/// Honest limit: a process that never stays up 30 minutes sends no page.
+fn backlog_age_this_run(oldest_age_secs: Option<u64>, running_secs: u64) -> Option<u64> {
+    oldest_age_secs.map(|age| age.min(running_secs))
+}
+
 /// Edge latch for the stale-backlog page: one page per backlog episode.
 #[derive(Debug, Default)]
 struct BacklogPager {
@@ -1920,6 +1931,7 @@ async fn run_drain_loop(dir: PathBuf, table: AuditSpillTable, url: String, quest
     let name = table.table_name();
     let code = table.error_code().code_str();
     let interval = Duration::from_secs(AUDIT_SPILL_DRAIN_INTERVAL_SECS);
+    let started = std::time::Instant::now();
     let client = loop {
         match crate::http_client::build_probe_client(AUDIT_SPILL_REQUEST_TIMEOUT_SECS) {
             Ok(client) => break client,
@@ -2021,7 +2033,7 @@ async fn run_drain_loop(dir: PathBuf, table: AuditSpillTable, url: String, quest
         }
         let now_nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
         let oldest = crate::off_worker::off_worker(|| oldest_spill_age_secs(&dir, now_nanos));
-        if pager.observe(oldest) {
+        if pager.observe(backlog_age_this_run(oldest, started.elapsed().as_secs())) {
             count_stale_backlog(table);
             error!(
                 code = code,
@@ -2233,6 +2245,67 @@ mod tests {
         assert!(!pager.observe(Some(AUDIT_SPILL_BACKLOG_PAGE_SECS * 10)));
         assert!(!pager.observe(None));
         assert!(pager.observe(Some(AUDIT_SPILL_BACKLOG_PAGE_SECS + 1)));
+    }
+
+    /// Regression, 2026-12-25: a file left over a stop was counted in the first
+    /// round, before any metrics scrape, so its page never came and the latch
+    /// kept it silent all day. Bite: pass `oldest` to the pager uncapped.
+    #[test]
+    fn test_regression_a_backlog_from_the_last_run_is_not_counted_in_the_first_round() {
+        use crate::tick_spill_replay::tests::{OneCounterRecorder, counter_test_runtime};
+        let tmp = TestDir::new();
+        // Written in 1970: hours past the page age at the first look.
+        std::fs::write(
+            tmp.path().join("00000000000000000001-1-0000000000-1.ilp"),
+            b"ws_event_audit x=1i 1\n",
+        )
+        .expect("left over");
+        let nobody_listens = QuestDbConfig {
+            host: "127.0.0.1".to_string(),
+            http_port: 1,
+            pg_port: 1,
+            ilp_port: 1,
+        };
+        let rt = counter_test_runtime();
+        // One round each: the next is AUDIT_SPILL_DRAIN_INTERVAL_SECS away.
+        let first_round = |counter: &'static str| {
+            let drain = run_drain_loop(
+                tmp.path().to_path_buf(),
+                AuditSpillTable::WsEventAudit,
+                audit_write_url(&nobody_listens),
+                nobody_listens.clone(),
+            );
+            OneCounterRecorder::new(counter)
+                .count_during(&rt, async {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), drain).await;
+                })
+                .1
+        };
+        assert_eq!(first_round("tv_audit_spill_replay_failed_total"), 1);
+        assert_eq!(first_round("tv_audit_spill_backlog_stuck_total"), 0);
+    }
+
+    /// The left-over file still pages, once this run has waited 30 minutes for
+    /// it, and a file written in this run pages at its own age.
+    #[test]
+    fn test_backlog_age_this_run_pages_thirty_minutes_after_the_start() {
+        let overnight = Some(50_000);
+        let page = AUDIT_SPILL_BACKLOG_PAGE_SECS;
+        let mut pager = BacklogPager::default();
+        for (running, pages) in [
+            (0, false),
+            (page - 1, false),
+            (page, true),
+            (page + 60, false),
+        ] {
+            assert_eq!(
+                pager.observe(backlog_age_this_run(overnight, running)),
+                pages,
+                "{running}"
+            );
+        }
+        assert_eq!(backlog_age_this_run(Some(60), 9_000), Some(60));
+        assert_eq!(backlog_age_this_run(None, 9_000), None);
     }
 
     /// 2026-12-25 (noise lock §2.26 row 4): a backlog older than 30 minutes
