@@ -199,6 +199,7 @@ pub(super) fn sync_wal_dir(dir: &Path) {
 /// WAL lost high-water mark (via [`super::sync_failure_raises_lost_mark`],
 /// which also increments `wal_health`'s sync-error counter) so spill rescues do
 /// not defer to a segment whose directory entry may not survive a power cut.
+// TEST-EXEMPT: Wave 42 internal helper exercised by test_wave42_wal_dir_sync_failure_raises_lost_mark_and_watermark_unlocks_fsync
 pub(crate) fn report_dir_sync_result(dir: &Path, result: std::io::Result<()>) {
     let Err(err) = result else {
         return;

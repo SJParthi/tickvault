@@ -689,6 +689,7 @@ pub(crate) fn confirm_or_rescue_post_flush(
 
 /// Same as [`confirm_or_rescue_post_flush`], reading from an explicit watermark
 /// instance (allows isolated unit testing without mutating the process global).
+// TEST-EXEMPT: Wave 42 internal helper exercised by test_wave42_token_and_audit_writers_respect_da13b_sink_suspect
 pub(crate) fn confirm_or_rescue_post_flush_on(
     spill: Option<&AuditSpill>,
     wm: &crate::wal_applied_watermark::AppliedWatermark,

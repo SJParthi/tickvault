@@ -931,6 +931,7 @@ impl<E: StrategyEngine> LiveFillChain<E> {
     /// can be exercised deterministically without mutating the process-wide
     /// calendar `OnceLock`.
     #[cfg(test)]
+    // TEST-EXEMPT: Wave 42 test helper exercised by test_wave42_live_fill_special_and_muhurat_session_windows
     pub(crate) fn set_session_window_for_test(&mut self, open_sod: u32, close_sod: u32) {
         let (open, close, feed_close) =
             super::timing::session_window_from_own(Some((open_sod, close_sod)));

@@ -478,4 +478,67 @@ mod tests {
             "close_field_is_todays must reject post-close LTP == day_close flip"
         );
     }
+
+    #[test]
+    fn test_note_previous_close_day_stamped() {
+        let f = FeedInputs::new();
+        let ist_to_utc_ns = |day: i64, sod: i64| -> i64 {
+            let ist_secs = day * SECS_PER_DAY + sod;
+            let utc_secs =
+                ist_secs - i64::from(tickvault_common::constants::IST_UTC_OFFSET_SECONDS);
+            utc_secs * 1_000_000_000
+        };
+        let day1 = 20_510_i64;
+        let day2 = day1 + 1;
+        let d1_0905_utc = ist_to_utc_ns(day1, 32_700);
+        let d1_1000_utc = ist_to_utc_ns(day1, 36_000);
+        let d1_1000_ist = day1 * SECS_PER_DAY + 36_000;
+
+        // Inert until turned on.
+        f.note_previous_close(13, 24_100.0, d1_0905_utc);
+        f.turn_on();
+        f.note_tick(
+            &tick(SEGMENT_IDX_I, 13, 24_200.0, 0.0, d1_1000_ist),
+            d1_1000_utc,
+        );
+        assert_eq!(
+            f.index_reading(0, d1_1000_ist, 60).map(|r| r.close_paise),
+            Some(0)
+        );
+
+        // Stores valid close stamped with receipt IST day; ignores invalid inputs.
+        f.note_previous_close(13, 24_100.5, d1_0905_utc);
+        f.note_previous_close(13, f32::INFINITY, d1_0905_utc);
+        f.note_previous_close(13, 0.0, d1_0905_utc);
+        f.note_previous_close(999, 25_000.0, d1_0905_utc);
+        assert_eq!(
+            f.index_reading(0, d1_1000_ist, 60).map(|r| r.close_paise),
+            Some(2_410_050)
+        );
+
+        // 15:30-18:00 post-close freeze preserves the already-stored same-day close.
+        let d1_1600_utc = ist_to_utc_ns(day1, 57_600);
+        f.note_previous_close(13, 24_999.0, d1_1600_utc);
+        assert_eq!(
+            f.index_reading(0, d1_1000_ist, 60).map(|r| r.close_paise),
+            Some(2_410_050)
+        );
+
+        // Next IST day accepts a fresh previous close.
+        let d2_0915_utc = ist_to_utc_ns(day2, 33_300);
+        let d2_0915_ist = day2 * SECS_PER_DAY + 33_300;
+        f.note_tick(
+            &tick(SEGMENT_IDX_I, 13, 24_300.0, 0.0, d2_0915_ist),
+            d2_0915_utc,
+        );
+        assert_eq!(
+            f.index_reading(0, d2_0915_ist, 60).map(|r| r.close_paise),
+            Some(0)
+        );
+        f.note_previous_close(13, 24_250.0, d2_0915_utc);
+        assert_eq!(
+            f.index_reading(0, d2_0915_ist, 60).map(|r| r.close_paise),
+            Some(2_425_000)
+        );
+    }
 }

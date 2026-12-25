@@ -2669,4 +2669,120 @@ mod tests {
             "api_key=[REDACTED]&ok=1"
         );
     }
+
+    #[test]
+    fn test_wave42_find_header_line_end_and_redact_secret_params_edge_cases() {
+        // 1. Whitespace between `=` and `"` plus escaped quotes `\"` inside quoted
+        //    Digest / Cookie parameter values, and whitespace before a closing JSON `"`.
+        let spaced_digest =
+            r#"Authorization: Digest username= "alice\"bob", response=	"fake_digest_val""#;
+        assert_eq!(
+            redact_header_secret_fields(spaced_digest),
+            "Authorization: Digest [REDACTED]"
+        );
+        assert_eq!(
+            capture_rest_error_body(spaced_digest),
+            "Authorization: Digest [REDACTED]"
+        );
+        let json_spaced_cookie = r#"{"hdr":"Cookie: a= \"x\"; sid=fake_cookie_val ","ok":true}"#;
+        assert_eq!(
+            redact_header_secret_fields(json_spaced_cookie),
+            r#"{"hdr":"Cookie: [REDACTED]","ok":true}"#
+        );
+        assert_eq!(
+            capture_rest_error_body(json_spaced_cookie),
+            r#"{"hdr":"Cookie: [REDACTED]","ok":true}"#
+        );
+
+        // 2. Balanced nested `{...}` and `[...]` inside non-newline header values are
+        //    consumed as part of the secret, while unmatched enclosing `}` / `]` stop early.
+        let braced_cookie = "{Cookie: ctx={a:{b:1}}; sid=fake_brace_val}";
+        assert_eq!(
+            redact_header_secret_fields(braced_cookie),
+            "{Cookie: [REDACTED]}"
+        );
+        assert_eq!(
+            redact_header_secret_fields("{Cookie: [REDACTED]}"),
+            "{Cookie: [REDACTED]}"
+        );
+        assert_eq!(
+            capture_rest_error_body(braced_cookie),
+            "{Cookie: [REDACTED]}"
+        );
+
+        let bracketed_set_cookie = "[Set-Cookie: tags=[a,b]; sid=fake_bracket_val]";
+        assert_eq!(
+            redact_header_secret_fields(bracketed_set_cookie),
+            "[Set-Cookie: [REDACTED]]"
+        );
+        assert_eq!(
+            redact_header_secret_fields("[Set-Cookie: [REDACTED]]"),
+            "[Set-Cookie: [REDACTED]]"
+        );
+        assert_eq!(
+            capture_rest_error_body(bracketed_set_cookie),
+            "[Set-Cookie: [REDACTED]]"
+        );
+
+        let bracketed_digest =
+            r#"[Authorization: Digest params=[1,2], response="fake_digest_arr"]"#;
+        assert_eq!(
+            redact_header_secret_fields(bracketed_digest),
+            "[Authorization: Digest [REDACTED]]"
+        );
+
+        // 3. Empty `Cookie:` / `Set-Cookie:` and `Authorization: Digest` values terminated
+        //    immediately by CRLF, enclosing `}` / `]`, or JSON `"`, plus already-redacted lines.
+        assert_eq!(
+            redact_header_secret_fields("Cookie: \r\nHost: api.dhan.co"),
+            "Cookie: \r\nHost: api.dhan.co"
+        );
+        assert_eq!(
+            redact_header_secret_fields("{Set-Cookie: }"),
+            "{Set-Cookie: }"
+        );
+        assert_eq!(redact_header_secret_fields("[Cookie: ]"), "[Cookie: ]");
+        assert_eq!(redact_header_secret_fields("Cookie: "), "Cookie: ");
+        assert_eq!(
+            redact_header_secret_fields("Cookie: [REDACTED]\r\nHost: x"),
+            "Cookie: [REDACTED]\r\nHost: x"
+        );
+        assert_eq!(
+            redact_header_secret_fields("Authorization: Digest \r\nHost: api.dhan.co"),
+            "Authorization: Digest \r\nHost: api.dhan.co"
+        );
+        assert_eq!(
+            redact_header_secret_fields("{Authorization: Digest }"),
+            "{Authorization: Digest }"
+        );
+        assert_eq!(
+            redact_header_secret_fields(r#"{"hdr":"Authorization: Digest ","ok":true}"#),
+            r#"{"hdr":"Authorization: Digest ","ok":true}"#
+        );
+        assert_eq!(
+            redact_header_secret_fields("Authorization: Digest [REDACTED]\r\nHost: x"),
+            "Authorization: Digest [REDACTED]\r\nHost: x"
+        );
+        assert_eq!(
+            redact_header_secret_fields("access-token: , ok"),
+            "access-token: , ok"
+        );
+        assert_eq!(redact_url_params("Bearer , ok"), "Bearer , ok");
+
+        // 4. `redact_secret_params` empty key, dash-only key, empty value, leading dashes,
+        //    and idempotent `[REDACTED-JWT]` marker edge cases.
+        assert_eq!(redact_url_params("=abc&---=def&ok=1"), "=abc&---=def&ok=1");
+        assert_eq!(
+            redact_url_params("token=&client_secret=&pin="),
+            "token=&client_secret=&pin="
+        );
+        assert_eq!(
+            redact_url_params("--token=fake_cli_tok&ok=1"),
+            "--token=[REDACTED]&ok=1"
+        );
+        assert_eq!(
+            redact_url_params("token=[REDACTED-JWT]&ok=1"),
+            "token=[REDACTED-JWT]&ok=1"
+        );
+    }
 }

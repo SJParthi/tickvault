@@ -68,6 +68,7 @@ const _: () = assert!(FEED_WATCH_CLOSE_SOD > SESSION_CLOSE_SOD);
 /// `None` when the frame's grid has no boundary at `open_sod` (for example 7 s).
 /// The end is cut at midnight, as the candle book cuts it. O(1).
 #[must_use]
+// TEST-EXEMPT: Wave 42 internal helper exercised by test_wave42_live_fill_special_and_muhurat_session_windows
 pub(crate) fn opening_bar_end_sod_at(frame_secs: u32, open_sod: i64) -> Option<i64> {
     if frame_secs == 0 {
         return None;
@@ -90,6 +91,7 @@ pub fn opening_bar_end_sod(frame_secs: u32) -> Option<i64> {
 /// Whether a bar opening at `bucket_open_secs` (IST epoch seconds) is a
 /// first-of-session bar for a session opening at `open_sod`. O(1).
 #[must_use]
+// TEST-EXEMPT: Wave 42 internal helper exercised by test_wave42_live_fill_special_and_muhurat_session_windows
 pub(crate) fn is_opening_bar_at(bucket_open_secs: i64, open_sod: i64) -> bool {
     bucket_open_secs.rem_euclid(SECS_PER_DAY) == open_sod
 }
@@ -103,6 +105,7 @@ pub fn is_opening_bar(bucket_open_secs: i64) -> bool {
 
 /// Whether a bar lies inside `[open_sod, close_sod]` of its IST day. O(1).
 #[must_use]
+// TEST-EXEMPT: Wave 42 internal helper exercised by test_wave42_live_fill_special_and_muhurat_session_windows
 pub(crate) fn bar_in_window(
     bucket_open_secs: i64,
     bucket_end_secs: i64,
@@ -135,6 +138,7 @@ const FEED_WATCH_TAIL_SECS: i64 = FEED_WATCH_CLOSE_SOD - SESSION_CLOSE_SOD;
 /// special-day session `[start, end)`. Defaults to the regular session
 /// `(SESSION_OPEN_SOD, SESSION_CLOSE_SOD, FEED_WATCH_CLOSE_SOD)`. Pure, O(1).
 #[must_use]
+// TEST-EXEMPT: Wave 42 internal helper exercised by test_wave42_live_fill_special_and_muhurat_session_windows
 pub(crate) fn session_window_from_own(own_session: Option<(u32, u32)>) -> (i64, i64, i64) {
     match own_session {
         Some((start, end)) if start < end => {
@@ -154,6 +158,7 @@ pub(crate) fn session_window_from_own(own_session: Option<(u32, u32)>) -> (i64, 
 /// regular 09:15–15:30 session (and 15:45 feed watch). Called once at chain
 /// build and once per IST day roll. O(1).
 #[must_use]
+// TEST-EXEMPT: Wave 42 internal helper exercised by test_wave42_live_fill_special_and_muhurat_session_windows
 pub(crate) fn session_window_for_day(ist_day: i64) -> (i64, i64, i64) {
     let own = u32::try_from(ist_day)
         .ok()
@@ -183,6 +188,7 @@ impl BookClock {
     /// [`Self::new`] for a session opening at `open_sod` (e.g. a Muhurat or
     /// special session). Cold; allocates the opening-end list once.
     #[must_use]
+    // TEST-EXEMPT: Wave 42 internal helper exercised by test_wave42_live_fill_special_and_muhurat_session_windows
     pub(crate) fn new_at(
         frames_secs: &[u32],
         open_sod: i64,
@@ -210,6 +216,7 @@ impl BookClock {
 
     /// [`Self::with_opening_ends`] with an explicit session open `open_sod`. Cold.
     #[must_use]
+    // TEST-EXEMPT: Wave 42 internal helper exercised by test_wave42_special_session_bells_uses_plan_open_sod_for_book_clock_and_start_taint
     pub(crate) fn with_opening_ends_at(
         opening_ends_sod: Vec<i64>,
         open_sod: i64,

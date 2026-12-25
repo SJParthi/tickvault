@@ -184,6 +184,7 @@ pub async fn write_feed_unreadable_frames(
     .await
 }
 
+// TEST-EXEMPT: Wave 42 internal helper exercised by test_wave42_token_and_audit_writers_respect_da13b_sink_suspect
 pub(crate) async fn write_feed_unreadable_frames_with_watermark(
     questdb: &QuestDbConfig,
     rows: &[UnreadableFrameRow],

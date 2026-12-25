@@ -1178,4 +1178,54 @@ mod tests {
         );
         assert_eq!(spacing[0].load(Ordering::Acquire), stepped_back_ms);
     }
+
+    #[test]
+    fn test_current_ist_day_advances_across_ist_midnight() {
+        struct UnixSecsGuard;
+        impl Drop for UnixSecsGuard {
+            fn drop(&mut self) {
+                TEST_UNIX_SECS.with(|s| s.set(None));
+            }
+        }
+        let _guard = UnixSecsGuard;
+
+        // 2026-10-19 23:59:59 IST vs 2026-10-20 00:00:00 IST.
+        let before_midnight = HOLIDAY_10AM_UNIX - 10 * 3600 - 1;
+        TEST_UNIX_SECS.with(|s| s.set(Some(before_midnight)));
+        let day_before = current_ist_day();
+        assert_eq!(day_before, ist_day_and_secs_from_unix(before_midnight).0);
+
+        TEST_UNIX_SECS.with(|s| s.set(Some(before_midnight + 1)));
+        let day_after = current_ist_day();
+        assert_eq!(day_after, day_before + 1);
+    }
+
+    #[test]
+    fn test_session_clock_and_day_now_returns_consistent_clock_and_day() {
+        struct ClockHooksGuard;
+        impl Drop for ClockHooksGuard {
+            fn drop(&mut self) {
+                TEST_STREAMING.with(|s| s.set(false));
+                TEST_UNIX_SECS.with(|s| s.set(None));
+            }
+        }
+        let _hooks = ClockHooksGuard;
+        let _cal = TestCalendarGuard::install(calendar_with_holidays(&["2026-10-20"]));
+
+        // Regular trading day (2026-10-19 10:00 IST): non-zero clock paired with that IST day.
+        let trading_10am = HOLIDAY_10AM_UNIX - 86_400;
+        let (expected_trading_day, expected_sod) = ist_day_and_secs_from_unix(trading_10am);
+        TEST_UNIX_SECS.with(|s| s.set(Some(trading_10am)));
+        let (clock_trading, day_trading) = session_clock_and_day_now();
+        assert_eq!(day_trading, expected_trading_day);
+        assert_eq!(clock_trading.secs_of_day, expected_sod);
+        assert_eq!(clock_trading.muhurat_window, None);
+
+        // Listed holiday (2026-10-20 10:00 IST) without streaming evidence: SessionClock::ZERO
+        // paired with the strictly next IST day derived from the same clock read.
+        TEST_UNIX_SECS.with(|s| s.set(Some(HOLIDAY_10AM_UNIX)));
+        let (clock_holiday, day_holiday) = session_clock_and_day_now();
+        assert_eq!(day_holiday, expected_trading_day + 1);
+        assert_eq!(clock_holiday, SessionClock::ZERO);
+    }
 }

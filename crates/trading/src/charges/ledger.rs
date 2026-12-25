@@ -142,6 +142,7 @@ impl ChargeLedger {
     /// `ledger_unknown` fail-closed if the cap is reached so memory stays O(1).
     /// Returns `true` if `key` was newly marked unknown.
     fn mark_unknown(&mut self, key: (u64, ExchangeSegment)) -> bool {
+        // O(1) EXEMPT: one HashSet probe, not a list scan; once per refused fill.
         if self.unknown.contains(&key) {
             return false;
         }

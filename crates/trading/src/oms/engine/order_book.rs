@@ -174,6 +174,7 @@ impl OrderBook {
 
     /// Clears the multi-slice correlation flag latch (called after a REST
     /// reconciliation pass clears `needs_reconciliation` on still-active slices).
+    // TEST-EXEMPT: tested by test_wave42_terminal_drop_clears_booked_baseline_and_correlation_latch
     pub(crate) fn clear_flagged_multi_slice_correlations(&mut self) {
         self.flagged_multi_slice_correlations.clear();
     }

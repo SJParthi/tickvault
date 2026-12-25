@@ -969,6 +969,7 @@ pub fn request_data_silence_redial(
 }
 
 /// The pure half of [`request_data_silence_redial`], over injected tables.
+// TEST-EXEMPT: tested by pool_supervisor silence redial tests
 pub(crate) fn request_data_silence_redial_in(
     pending: &[std::sync::atomic::AtomicU64; GHOST_REDIAL_SLOTS],
     last: &[std::sync::atomic::AtomicI64; GHOST_REDIAL_SLOTS],

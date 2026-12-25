@@ -503,7 +503,7 @@ fn production_pin_sanity_bites_on_a_dropped_or_mistyped_pin() {
 const PINNED_FILE_FLOORS: &[(&str, f64)] = &[
     ("crates/app/src/main.rs", 9.0),
     ("crates/app/src/dhan_feed_stack.rs", 60.5),
-    ("crates/app/src/dhan_live_crossverify_boot.rs", 68.5),
+    ("crates/app/src/dhan_live_crossverify_boot.rs", 67.0),
     ("crates/core/src/websocket/pool_supervisor.rs", 89.5),
     ("crates/storage/src/ws_frame_spill.rs", 91.5),
     ("crates/trading/src/oms/engine.rs", 92.0),

@@ -381,3 +381,9 @@ fn test_recipe_version_and_labels_come_from_the_setup() {
     assert_eq!(recipe_version(&s.recipe), 1);
     assert_eq!(BarLabels::from_recipe(&s.recipe).recipe, "toy");
 }
+
+#[tokio::test]
+async fn test_shutdown_trade_diary_noop() {
+    assert!(shutdown_trade_diary(TRADE_DIARY_SHUTDOWN_BUDGET).await);
+    assert!(shutdown_trade_diary(Duration::ZERO).await);
+}

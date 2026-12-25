@@ -1104,6 +1104,7 @@ pub(crate) fn http_client() -> Result<&'static reqwest::blocking::Client, String
 /// `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` environment variables can never
 /// hijack or leak local QuestDB, loopback API (with bearer token), or `doctor`
 /// health probes.
+// TEST-EXEMPT: tested by test_http_client_does_not_follow_a_redirect and doctor tests
 pub(crate) fn local_http_client() -> Result<&'static reqwest::blocking::Client, String> {
     if let Some(client) = SHARED_LOCAL_HTTP_CLIENT.get() {
         return Ok(client);

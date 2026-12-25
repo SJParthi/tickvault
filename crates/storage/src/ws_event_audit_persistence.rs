@@ -526,6 +526,7 @@ impl WsEventAuditWriter {
         self.flush_with_watermark(crate::wal_applied_watermark::applied_watermark())
     }
 
+    // TEST-EXEMPT: Wave 42 internal helper exercised by test_wave42_token_and_audit_writers_respect_da13b_sink_suspect
     pub(crate) fn flush_with_watermark(
         &mut self,
         wm: &crate::wal_applied_watermark::AppliedWatermark,

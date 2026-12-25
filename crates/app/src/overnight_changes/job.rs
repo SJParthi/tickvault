@@ -1157,6 +1157,7 @@ fn ist_now() -> NaiveDateTime {
 
 /// Sets both overnight-check gauges to `0.0` (used at boot, on non-session
 /// days, and at IST midnight rollover).
+// TEST-EXEMPT: Wave 42 internal helper exercised by test_wave42_trade_diary_shutdown_drain_and_metrics_preregistration
 pub(crate) fn reset_gauges() {
     metrics::gauge!(COMPARED_GAUGE).set(0.0);
     metrics::gauge!(CHANGED_GAUGE).set(0.0);

@@ -1220,3 +1220,135 @@ fn test_wave42_adversarial_regular_day_evening_muhurat_clears_suspected_at_1916(
     );
     assert_eq!(m.day().state, HaltState::Open);
 }
+
+#[test]
+fn test_wave42_own_session_suspect_clear_window_bounds_and_recovery() {
+    use crate::config::{MuhuratTradingEntry, TradingConfig};
+    use crate::trading_calendar::TradingCalendar;
+
+    // Weekend Muhurat / drill dates have `own_session_secs == Some((start, end))`,
+    // exercising the `own_session_for` branch of `in_suspect_clear_window`.
+    let cfg = TradingConfig {
+        market_open_time: "09:00:00".to_owned(),
+        market_close_time: "15:30:00".to_owned(),
+        order_cutoff_time: "15:29:00".to_owned(),
+        data_collection_start: "09:00:00".to_owned(),
+        data_collection_end: "16:00:00".to_owned(),
+        timezone: "Asia/Kolkata".to_owned(),
+        max_orders_per_second: 10,
+        nse_holidays: vec![],
+        muhurat_trading_dates: vec![
+            MuhuratTradingEntry {
+                date: "2026-05-16".to_owned(), // Saturday drill
+                name: "Saturday Drill".to_owned(),
+                session_start_ist: "09:15".to_owned(),
+                session_end_ist: "12:30".to_owned(),
+            },
+            MuhuratTradingEntry {
+                date: "2026-11-08".to_owned(), // Diwali Sunday Muhurat
+                name: "Diwali Sunday Muhurat".to_owned(),
+                session_start_ist: "18:00".to_owned(),
+                session_end_ist: "19:15".to_owned(),
+            },
+            MuhuratTradingEntry {
+                date: "2026-11-15".to_owned(), // Late Sunday session testing midnight clamp
+                name: "Late Sunday Session".to_owned(),
+                session_start_ist: "22:00".to_owned(),
+                session_end_ist: "23:55".to_owned(),
+            },
+        ],
+        nse_mock_trading_dates: vec![],
+    };
+    let cal = TradingCalendar::from_config(&cfg).expect("calendar");
+    let ist_secs = |y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32| {
+        chrono::NaiveDate::from_ymd_opt(y, mo, d)
+            .and_then(|dt| dt.and_hms_opt(h, mi, s))
+            .expect("time")
+            .and_utc()
+            .timestamp()
+    };
+
+    // Sunday Muhurat (18:00-19:15): only 19:15..19:30 is the suspect-clear tail,
+    // NOT ordinary 15:30..15:45.
+    assert!(!in_suspect_clear_window(
+        ist_secs(2026, 11, 8, 15, 35, 0),
+        Some(&cal)
+    ));
+    assert!(!in_suspect_clear_window(
+        ist_secs(2026, 11, 8, 19, 14, 59),
+        Some(&cal)
+    ));
+    assert!(in_suspect_clear_window(
+        ist_secs(2026, 11, 8, 19, 15, 0),
+        Some(&cal)
+    ));
+    assert!(in_suspect_clear_window(
+        ist_secs(2026, 11, 8, 19, 29, 59),
+        Some(&cal)
+    ));
+    assert!(!in_suspect_clear_window(
+        ist_secs(2026, 11, 8, 19, 30, 0),
+        Some(&cal)
+    ));
+
+    // Saturday drill (09:15-12:30): clear tail is 12:30..12:45.
+    assert!(!in_suspect_clear_window(
+        ist_secs(2026, 5, 16, 12, 29, 59),
+        Some(&cal)
+    ));
+    assert!(in_suspect_clear_window(
+        ist_secs(2026, 5, 16, 12, 30, 0),
+        Some(&cal)
+    ));
+    assert!(in_suspect_clear_window(
+        ist_secs(2026, 5, 16, 12, 44, 59),
+        Some(&cal)
+    ));
+    assert!(!in_suspect_clear_window(
+        ist_secs(2026, 5, 16, 12, 45, 0),
+        Some(&cal)
+    ));
+
+    // Late Sunday session (22:00-23:55): tail clamps cleanly at SECS_PER_DAY.
+    assert!(!in_suspect_clear_window(
+        ist_secs(2026, 11, 15, 23, 54, 59),
+        Some(&cal)
+    ));
+    assert!(in_suspect_clear_window(
+        ist_secs(2026, 11, 15, 23, 55, 0),
+        Some(&cal)
+    ));
+    assert!(in_suspect_clear_window(
+        ist_secs(2026, 11, 15, 23, 59, 59),
+        Some(&cal)
+    ));
+
+    // End-to-end HaltMachine on Saturday drill (09:15-12:30, inside SEBI rule hours):
+    // bad print at 12:29:55 recovers and clears Suspected -> Open inside the 12:30..12:45
+    // own-session post-close tail.
+    let mut m = machine();
+    for t in ist_secs(2026, 5, 16, 12, 29, 40)..ist_secs(2026, 5, 16, 12, 29, 55) {
+        let _ = m.step_with_calendar(&live(t, 1_000_000), None, &cal);
+    }
+    assert_eq!(m.day().state, HaltState::Open);
+    let _ = m.step_with_calendar(
+        &live(ist_secs(2026, 5, 16, 12, 29, 55), 840_000),
+        None,
+        &cal,
+    );
+    assert_eq!(m.day().state, HaltState::Suspected);
+
+    let mut cleared = None;
+    for t in ist_secs(2026, 5, 16, 12, 29, 56)..=ist_secs(2026, 5, 16, 12, 30, 15) {
+        let step = m.step_with_calendar(&live(t, 1_000_000), None, &cal);
+        if let Some(ev) = step.event {
+            cleared = Some((ev.at, ev.state));
+        }
+    }
+    assert_eq!(
+        cleared,
+        Some((ist_secs(2026, 5, 16, 12, 30, 6), HaltState::Open)),
+        "Suspected must clear during own-session post-close tail"
+    );
+    assert_eq!(m.day().state, HaltState::Open);
+}

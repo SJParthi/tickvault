@@ -142,6 +142,7 @@ static SHUTDOWN: Mutex<Option<ShutdownHandle>> = Mutex::new(None);
 
 /// Pre-registers `tv_daily_rows_given_up_total` at 0 for both trade diary
 /// tables so Prometheus scrapes see both series from boot.
+// TEST-EXEMPT: Wave 42 internal helper exercised by test_wave42_trade_diary_shutdown_drain_and_metrics_preregistration
 pub(crate) fn register_given_up_rows_metrics() {
     register_given_up_rows(STRATEGY_TRADES_TABLE);
     register_given_up_rows(STRATEGY_BAR_VALUES_TABLE);

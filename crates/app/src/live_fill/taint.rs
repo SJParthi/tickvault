@@ -254,6 +254,7 @@ impl TaintRanges {
 
 /// `open_sod` IST of the day `ist_ns` falls in, IST epoch nanoseconds. O(1).
 #[must_use]
+// TEST-EXEMPT: Wave 42 internal helper exercised by test_wave42_live_fill_special_and_muhurat_session_windows
 pub(crate) fn session_open_ns_at(ist_ns: i64, open_sod: i64) -> i64 {
     ist_ns
         .div_euclid(NANOS_PER_SEC)
@@ -271,6 +272,7 @@ pub fn session_open_ns(ist_ns: i64) -> i64 {
 
 /// Whether `ist_ns` lies in `[open_sod, close_sod)` of its day. O(1).
 #[must_use]
+// TEST-EXEMPT: Wave 42 internal helper exercised by test_wave42_live_fill_special_and_muhurat_session_windows
 pub(crate) fn in_window_ns(ist_ns: i64, open_sod: i64, close_sod: i64) -> bool {
     let sod = ist_ns.div_euclid(NANOS_PER_SEC).rem_euclid(SECS_PER_DAY);
     (open_sod..close_sod).contains(&sod)
@@ -294,6 +296,7 @@ pub fn in_feed_watch_ns(ist_ns: i64) -> bool {
 /// [`chain_start_taint`] parameterized by `[open_sod, close_sod)` for Muhurat
 /// and special sessions. O(frames).
 #[must_use]
+// TEST-EXEMPT: Wave 42 internal helper exercised by test_wave42_live_fill_special_and_muhurat_session_windows
 pub(crate) fn chain_start_taint_in_window(
     now_ist_ns: i64,
     frames_secs: &[u32],
@@ -424,6 +427,7 @@ impl StreamWatch {
 
     /// [`Self::on_tick`] anchored to the active day's `open_sod` (supports
     /// Muhurat and special sessions). O(1).
+    // TEST-EXEMPT: Wave 42 internal helper exercised by test_wave42_live_fill_special_and_muhurat_session_windows
     pub(crate) fn on_tick_at(
         &mut self,
         drop_seq: u32,
@@ -528,6 +532,7 @@ impl StreamWatch {
 
     /// [`Self::on_pass`] using the active day's `[open_sod, feed_watch_close_sod)`
     /// feed-gap watch window (supports Muhurat and special sessions). O(1).
+    // TEST-EXEMPT: Wave 42 internal helper exercised by test_wave42_live_fill_special_and_muhurat_session_windows
     pub(crate) fn on_pass_in_window(
         &mut self,
         wall_ist_ns: i64,

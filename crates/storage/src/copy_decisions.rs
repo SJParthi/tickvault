@@ -1200,6 +1200,7 @@ pub fn is_this_process(path: &Path) -> bool {
 }
 
 #[cfg(test)]
+// TEST-EXEMPT: Wave 42 test helper exercised by test_wave42_candle_sink_view_unsafe_episodes_and_copy_decisions_holes
 pub(crate) fn write_hole_and_verdict_for_test(dir: &Path, words: &[u64], hole: Option<Hole>) {
     let mut files = DecisionFiles::new(dir.to_path_buf(), "wave42");
     files.write(words, hole);

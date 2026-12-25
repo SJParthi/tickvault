@@ -2230,6 +2230,7 @@ pub fn close_field_is_todays(tick: &ParsedTick) -> bool {
 }
 
 #[inline]
+// TEST-EXEMPT: tested by test_wave42_candle_session_atomic_cache_and_muhurat_close
 pub(crate) fn close_field_is_todays_with(tick: &ParsedTick, muhurat_active: bool) -> bool {
     if tick.last_traded_price.to_bits() != tick.day_close.to_bits() {
         return false;

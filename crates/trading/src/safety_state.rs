@@ -269,6 +269,7 @@ fn sha256_hex(payload: &[u8]) -> String {
     out
 }
 
+// TEST-EXEMPT: tested by test_wave42_restore_safety_state_evaluates_loss_halt_and_rejects_zero_avg_entry
 pub(crate) fn validate_state_semantics(state: &TradingSafetyState) -> Result<(), String> {
     if state.schema_version != SAFETY_STATE_SCHEMA_VERSION {
         return Err(format!(

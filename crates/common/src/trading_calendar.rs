@@ -1953,4 +1953,76 @@ mod tests {
         assert_eq!(cal.secs_until_next_market_open(i64::MAX), None);
         assert_eq!(cal.secs_until_next_market_open(i64::MIN), None);
     }
+
+    #[test]
+    fn test_coverage_start_date_bounds() {
+        // Empty holiday list -> None even if Muhurat/mock entries are present.
+        let mut empty_cfg = make_test_config();
+        empty_cfg.nse_holidays.clear();
+        let empty_cal = TradingCalendar::from_config(&empty_cfg).unwrap();
+        assert_eq!(empty_cal.coverage_start_date(), None);
+
+        // Single-year 2026 config -> 2026-01-01.
+        let cal_2026 = TradingCalendar::from_config(&make_test_config()).unwrap();
+        assert_eq!(cal_2026.coverage_start_date(), Some(ymd(2026, 1, 1)));
+
+        // Multi-year unsorted holidays -> Jan 1 of earliest year, Dec 31 of latest.
+        let mut multi_cfg = make_test_config();
+        multi_cfg.nse_holidays = vec![
+            NseHolidayEntry {
+                date: "2027-01-26".to_string(),
+                name: "Republic Day 2027".to_string(),
+            },
+            NseHolidayEntry {
+                date: "2025-10-21".to_string(),
+                name: "Diwali 2025".to_string(),
+            },
+        ];
+        let multi_cal = TradingCalendar::from_config(&multi_cfg).unwrap();
+        assert_eq!(multi_cal.coverage_start_date(), Some(ymd(2025, 1, 1)));
+        assert_eq!(multi_cal.coverage_end_date(), Some(ymd(2027, 12, 31)));
+    }
+
+    #[test]
+    fn test_covers_year_range_bounds() {
+        // Empty holiday calendar returns false (hits None guard on line 391).
+        let mut empty_cfg = make_test_config();
+        empty_cfg.nse_holidays.clear();
+        let empty_cal = TradingCalendar::from_config(&empty_cfg).unwrap();
+        assert!(!empty_cal.covers_year_range(ymd(2026, 1, 1), ymd(2026, 12, 31)));
+
+        // Single-year 2026 calendar bounds and inverted range.
+        let cal_2026 = TradingCalendar::from_config(&make_test_config()).unwrap();
+        assert!(cal_2026.covers_year_range(ymd(2026, 1, 1), ymd(2026, 12, 31)));
+        assert!(cal_2026.covers_year_range(ymd(2026, 6, 15), ymd(2026, 6, 15)));
+        assert!(!cal_2026.covers_year_range(ymd(2026, 6, 16), ymd(2026, 6, 15)));
+        assert!(!cal_2026.covers_year_range(ymd(2025, 12, 31), ymd(2026, 1, 1)));
+        assert!(!cal_2026.covers_year_range(ymd(2026, 12, 31), ymd(2027, 1, 1)));
+
+        // Discontiguous years (2025 and 2027, gap in 2026): spanning the gap fails.
+        let mut gap_cfg = make_test_config();
+        gap_cfg.nse_holidays = vec![
+            NseHolidayEntry {
+                date: "2025-10-21".to_string(),
+                name: "Diwali 2025".to_string(),
+            },
+            NseHolidayEntry {
+                date: "2027-01-26".to_string(),
+                name: "Republic Day 2027".to_string(),
+            },
+        ];
+        let gap_cal = TradingCalendar::from_config(&gap_cfg).unwrap();
+        assert!(gap_cal.covers_year_range(ymd(2025, 1, 1), ymd(2025, 12, 31)));
+        assert!(gap_cal.covers_year_range(ymd(2027, 1, 1), ymd(2027, 12, 31)));
+        assert!(!gap_cal.covers_year_range(ymd(2025, 1, 1), ymd(2027, 12, 31)));
+        assert!(!gap_cal.covers_year_range(ymd(2026, 1, 1), ymd(2026, 12, 31)));
+
+        // Filling the 2026 gap makes the full 2025..=2027 range covered.
+        gap_cfg.nse_holidays.push(NseHolidayEntry {
+            date: "2026-01-26".to_string(),
+            name: "Republic Day 2026".to_string(),
+        });
+        let full_cal = TradingCalendar::from_config(&gap_cfg).unwrap();
+        assert!(full_cal.covers_year_range(ymd(2025, 1, 1), ymd(2027, 12, 31)));
+    }
 }

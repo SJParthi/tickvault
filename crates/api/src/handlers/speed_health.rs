@@ -1138,6 +1138,7 @@ fn muhurat_session_for_ist_secs(ist_secs: i64) -> (Option<(u32, u32)>, Option<(u
 /// that replacement window instead of ordinary 09:15..15:45 hours. When
 /// `own_session` is `None` (a regular trading day), keeps ordinary 09:15..15:45
 /// hours AND ORs them with any `extra_muhurat` evening/special session window.
+// TEST-EXEMPT: tested by test_wave42_regular_trading_day_with_evening_muhurat_keeps_both_windows
 pub(crate) fn in_continuous_trading_with_muhurat(
     minute_start: i64,
     own_session: Option<(u32, u32)>,
@@ -1169,6 +1170,7 @@ pub(crate) fn in_continuous_trading(minute_start: i64) -> bool {
 /// `Some((start, end))`, every main-feed socket is expected across that
 /// replacement window; on regular days (`own_session == None`), 09:15 to 15:30
 /// IST OR any `extra_muhurat` evening/special session window.
+// TEST-EXEMPT: tested by test_wave42_regular_trading_day_with_evening_muhurat_keeps_both_windows
 pub(crate) fn every_socket_due_with_muhurat(
     ist_now: i64,
     own_session: Option<(u32, u32)>,

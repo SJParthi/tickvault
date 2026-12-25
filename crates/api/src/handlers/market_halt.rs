@@ -106,6 +106,7 @@ fn session_close_sod(muhurat_window: Option<(u32, u32)>, is_muhurat_day: bool) -
 /// Pure core of [`command_from`] taking explicit Muhurat session info so unit
 /// tests can verify ordinary and Muhurat evening sessions without mutating
 /// the global calendar.
+// TEST-EXEMPT: tested by test_wave42_coverage_semaphore_and_market_halt_muhurat
 pub(crate) fn command_from_with_muhurat(
     req: &MarketHaltRequest,
     now: i64,
