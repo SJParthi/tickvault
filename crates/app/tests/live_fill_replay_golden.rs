@@ -2,7 +2,7 @@
 //!
 //! The WAL segments are written at test time with the real WAL writer
 //! (`WsFrameSpill::append_with_seq_at`, fixed receipts), so no binary fixture
-//! is checked in. The day (Wed 18 Nov 2026, 09:14:55 to 09:21:00 IST) holds:
+//! is checked in. The day (Wed 18 Nov 2026, 09:09:50 to 09:21:00 IST) holds:
 //! the 09:15 opening minute (opening wait 2.5 s), a tick-closed and a
 //! clock-closed candle, a late tick that skips a candle, seconds with no
 //! trade, a repeat quote, a backup duplicate (dropped through
@@ -105,10 +105,12 @@ fn full(
 fn day_frames() -> Vec<(i64, Vec<u8>)> {
     let mut out = Vec::new();
     // Pre-open: the first frame. The chain and the fold start at the boot
-    // (`--boot-ist 08:30:00`), as live builds both at boot.
+    // (`--boot-ist 08:30:00`), as live builds both at boot. More than five
+    // minutes before the open: a later first frame is a late start, whose
+    // first candles the fold does not store and the chain refuses.
     out.push((
-        sod(9, 14, 55) * NS + 2_000_000,
-        full(B, 99.0, sod(9, 14, 55), 0, 98.95, 99.05, 500, 400),
+        sod(9, 9, 50) * NS + 2_000_000,
+        full(B, 99.0, sod(9, 9, 50), 0, 98.95, 99.05, 500, 400),
     ));
     let (mut vb, mut va, mut vc) = (1_000u32, 2_000u32, 300u32);
     let mut last_a: Vec<u8> = Vec::new();
@@ -266,8 +268,7 @@ fn args(wal: &Path, out: &Path, history: &Path) -> Vec<String> {
         history.to_str().expect("utf8"),
         "--open-wait-ms",
         "2500",
-        // The scheduled pre-market boot: the first frame (09:14:55) is after
-        // 09:10, so without it the boot is unknown and the day incomplete.
+        // The scheduled pre-market boot, named as it is for any recorded day.
         "--boot-ist",
         "08:30:00",
         "--allow-partial",
