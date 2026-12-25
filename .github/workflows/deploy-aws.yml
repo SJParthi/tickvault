@@ -739,6 +739,7 @@ jobs:
           REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
           ENVIRONMENT: prod
           INSTANCE_ID: ${{ env.IID }}
+        shell: bash
         run: |
           PIN=$(aws ssm get-parameter --region "$REGION" --name /tickvault/prod/deploy/pinned-git-sha --query Parameter.Value --output text 2>&1) || case "$PIN" in *"(ParameterNotFound)"*) PIN=none ;; *) PIN=unreadable ;; esac
           [[ "$PIN" =~ ^([0-9a-f]{40}|none)$ ]] || PIN=unreadable

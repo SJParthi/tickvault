@@ -155,9 +155,13 @@ fn the_control_workflow_stores_and_clears_the_note() {
         )
     };
     let run = |step: &str, fails: &str| {
-        // The note's own output goes to /dev/null, so record on stderr.
-        let fakes = fakes.replace("echo \"AWS $*\"", "echo \"AWS $*\" >&2");
-        let script = format!("{fakes}{CLOCK}sleep() {{ :; }}\n{}", control_step(step));
+        // The steps drop or capture the output of these calls, stderr too, so
+        // record on a copy of stderr of its own.
+        let fakes = fakes.replace("echo \"AWS $*\"", "echo \"AWS $*\" >&9");
+        let script = format!(
+            "exec 9>&2\n{fakes}{CLOCK}sleep() {{ :; }}\n{}",
+            control_step(step)
+        );
         let output = bash(&script, &[("FAILS", fails), ("AWS_REGION", "r")]);
         (
             output.status.success(),

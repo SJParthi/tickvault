@@ -104,3 +104,25 @@ fn the_scheduler_reads_both_answers_and_asks_again_inside_the_window() {
         assert!(window.contains(needle), "{needle}");
     }
 }
+
+/// A standing latch ends the pass before anything is asked. Behaviour half:
+/// `test_regression_a_refused_auction_stays_latched_until_the_file_is_removed`.
+#[test]
+fn test_the_scheduler_asks_nothing_while_the_latch_stands() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/dhan_feed_stack/cas.rs");
+    let src = std::fs::read_to_string(&path).expect("the scheduler's file");
+    let production = src.split("\n#[cfg(test)]\nmod tests").next().expect("code");
+    let (spawner, body) = production
+        .split_once("async fn run_cas_scheduler(")
+        .expect("the scheduler");
+    assert!(spawner.contains("() = plan_latch::keep_refusals_on_disk() => {}"));
+    let (before_latch, after) = body
+        .split_once("plan_latch::standing(Path::new(plan_latch::CAS_PLAN_LATCH_PATH))")
+        .expect("the latch is read");
+    assert!(before_latch.contains("if now_sod < sched.subscribe_sod {"));
+    assert!(!before_latch.contains("LiveSubscriptionCommand::CasSubscribe {"));
+    let (branch, rest) = after.split_once("            continue;\n").expect("ends");
+    assert!(branch.contains("plan_latch::note_day_not_asked("));
+    assert!(branch.contains("completed_session_day_ist = sched.session_day_ist;"));
+    assert!(rest.contains("LiveSubscriptionCommand::CasSubscribe {"));
+}

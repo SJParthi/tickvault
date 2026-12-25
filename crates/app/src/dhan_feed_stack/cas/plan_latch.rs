@@ -14,6 +14,9 @@
 //! Honest limit: a process killed between the 806 and the write (normally
 //! milliseconds) keeps nothing, so the next one may ask once more.
 //!
+//! The scheduler runs on the wall clock, so that it asks nothing while the
+//! latch stands is pinned in `crates/app/tests/cas_receipt_wiring_guard.rs`.
+//!
 //! Cold: one file read a day at the window's start, one write per refusal.
 
 use std::path::Path;
@@ -180,26 +183,5 @@ mod tests {
         std::fs::remove_file(&path).expect("the owner confirmed");
         assert_eq!(standing(&path), None);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The scheduler runs on the wall clock, so its wiring is pinned by
-    /// source: a standing latch ends the pass before anything is asked.
-    #[test]
-    fn test_the_scheduler_asks_nothing_while_the_latch_stands() {
-        let src = include_str!("../cas.rs");
-        let production = src.split("\n#[cfg(test)]\nmod tests").next().expect("code");
-        let (spawner, body) = production
-            .split_once("async fn run_cas_scheduler(")
-            .expect("the scheduler");
-        assert!(spawner.contains("() = plan_latch::keep_refusals_on_disk() => {}"));
-        let (before_latch, after) = body
-            .split_once("plan_latch::standing(Path::new(plan_latch::CAS_PLAN_LATCH_PATH))")
-            .expect("the latch is read");
-        assert!(before_latch.contains("if now_sod < sched.subscribe_sod {"));
-        assert!(!before_latch.contains("LiveSubscriptionCommand::CasSubscribe {"));
-        let (branch, rest) = after.split_once("            continue;\n").expect("ends");
-        assert!(branch.contains("plan_latch::note_day_not_asked("));
-        assert!(branch.contains("completed_session_day_ist = sched.session_day_ist;"));
-        assert!(rest.contains("LiveSubscriptionCommand::CasSubscribe {"));
     }
 }

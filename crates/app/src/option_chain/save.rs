@@ -69,7 +69,8 @@ pub fn save_minute(snapshot: &Arc<ChainSnapshot>) {
             minute_ist_secs = snapshot.minute_ist_secs,
             "option chain: the saver is still busy; this minute's Greeks are not saved"
         );
-        count_given_up_minute(snapshot);
+        // The rate goes into every row and leaves none out.
+        count_given_up_rows(OPTION_GREEKS_TABLE, rows_of(snapshot, 0.0).count());
     }
 }
 

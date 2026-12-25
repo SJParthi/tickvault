@@ -2740,6 +2740,31 @@ mod tests {
         }
     }
 
+    /// The edges of the candle view: nothing probed yet, a long run of bad
+    /// probes is one episode, and only a pure lag episode reads as lag.
+    #[test]
+    fn test_candle_sink_from_zero_through_one_long_episode_and_a_second() {
+        use crate::wal_applied_watermark::{AppliedWatermark, ProbeVerdict};
+        let wm = AppliedWatermark::new();
+        let view = || {
+            let r = wm.candle_sink();
+            (r.suspect, r.lag_only, r.episodes, r.clean_probes)
+        };
+        let note = |candles| wm.note_questdb_probe_verdicts(ProbeVerdict::Clean, candles, (0, 0));
+        assert_eq!(view(), (false, false, 0, 0), "never probed");
+        for _ in 0..1_000 {
+            note(ProbeVerdict::LagOnly);
+        }
+        assert_eq!(view(), (true, true, 1, 0), "one episode, all lag");
+        note(ProbeVerdict::Unsafe);
+        note(ProbeVerdict::LagOnly);
+        assert_eq!(view(), (true, false, 1, 0), "no longer only lag");
+        note(ProbeVerdict::Clean);
+        assert_eq!(view(), (false, false, 1, 1), "over, still remembered");
+        note(ProbeVerdict::LagOnly);
+        assert_eq!(view(), (true, true, 2, 1), "a second one, judged anew");
+    }
+
     /// 2026-12-24: one lagging depth table held every candle back. The candle
     /// verdict reads the candle tables only; the whole-database one is
     /// unchanged. Bite: judge the candles with `probe_verdict` over all rows.
