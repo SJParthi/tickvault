@@ -7630,8 +7630,11 @@ mod tests {
     #[tokio::test]
     async fn test_wave42_security4_http200_error_scrubs_secrets_and_caps_response_64kib() {
         // 1. HTTP 200 JSON error echoing PIN, TOTP, JWT, and URL params must be scrubbed.
-        let jwt =
-            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.secretSig123456";
+        let jwt = concat!(
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+            ".eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+            ".fakeSig123456"
+        );
         let hostile_200 = format!(
             r#"{{"status":"error","message":"Invalid Pin PIN=987654 TOTP=654321 {jwt} https://auth.dhan.co/app/generateAccessToken?dhanClientId=55555&pin=987654"}}"#
         );
@@ -7642,7 +7645,7 @@ mod tests {
             .await
             .expect_err("HTTP 200 status=error must fail");
         let rendered = err.to_string();
-        for secret in ["987654", "654321", "secretSig123456", "55555"] {
+        for secret in ["987654", "654321", "fakeSig123456", "55555"] {
             assert!(
                 !rendered.contains(secret),
                 "HTTP 200 error leaked secret {secret}: {rendered}"

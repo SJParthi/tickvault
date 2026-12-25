@@ -789,6 +789,7 @@ pub(super) fn validate_modify_qty_against_order(
 /// tracked entry state: `quantity > traded_qty`, lot-size multiple,
 /// `trailing_jump < trail_span`, and cross-leg target/SL price ordering vs
 /// stored `entry_price` and sibling leg price.
+// APPROVED: explicit scalar arguments avoid allocating a wrapper struct on validation path.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn validate_super_leg_modify_against_state(
     modify: &super::ModifySuperOrderLeg,

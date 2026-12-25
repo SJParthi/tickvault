@@ -1067,6 +1067,13 @@ static SHARED_HTTP_CLIENT: std::sync::OnceLock<reqwest::blocking::Client> =
 static SHARED_LOCAL_HTTP_CLIENT: std::sync::OnceLock<reqwest::blocking::Client> =
     std::sync::OnceLock::new();
 
+const HTTP_DEFAULT_TIMEOUT_SECS: u64 = 30;
+const QUESTDB_QUERY_TIMEOUT_SECS: u64 = 15;
+const TICKVAULT_API_TIMEOUT_SECS: u64 = 10;
+const HTTP_DEFAULT_TIMEOUT: Duration = Duration::from_secs(HTTP_DEFAULT_TIMEOUT_SECS);
+const QUESTDB_QUERY_TIMEOUT: Duration = Duration::from_secs(QUESTDB_QUERY_TIMEOUT_SECS);
+const TICKVAULT_API_TIMEOUT: Duration = Duration::from_secs(TICKVAULT_API_TIMEOUT_SECS);
+
 /// Every tool talks to one fixed address (QuestDB, the app API, CloudWatch
 /// Logs, the portal) and none of them answers with a redirect. Following one
 /// would let a reply send the next request somewhere the tool never checked,
@@ -1081,7 +1088,7 @@ pub(crate) fn http_client() -> Result<&'static reqwest::blocking::Client, String
         return Ok(client);
     }
     let built = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(30))
+        .timeout(HTTP_DEFAULT_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| format!("http client build failed: {e}"))?;
@@ -1103,7 +1110,7 @@ pub(crate) fn local_http_client() -> Result<&'static reqwest::blocking::Client, 
     }
     let built = reqwest::blocking::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(30))
+        .timeout(HTTP_DEFAULT_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| format!("local http client build failed: {e}"))?;
@@ -1208,7 +1215,7 @@ pub fn tool_questdb_sql(ctx: &Ctx, query: &str) -> Value {
         Ok(c) => c,
         Err(e) => return json!({"ok": false, "query": query, "sent_query": sent, "error": e}),
     };
-    let resp = match client.get(&full).timeout(Duration::from_secs(15)).send() {
+    let resp = match client.get(&full).timeout(QUESTDB_QUERY_TIMEOUT).send() {
         Ok(r) => r,
         Err(e) => {
             // Transport error text differs from urllib's — a documented
@@ -1420,7 +1427,7 @@ fn tool_tickvault_api_with_env(
         http_client()
     };
     let mut req_builder = match client {
-        Ok(c) => c.get(&full).timeout(Duration::from_secs(10)),
+        Ok(c) => c.get(&full).timeout(TICKVAULT_API_TIMEOUT),
         Err(e) => return json!({"ok": false, "error": e, "url": safe_url}),
     };
     if !bearer.is_empty() {
@@ -2646,10 +2653,7 @@ fn cloudwatch_via_sigv4(
             session_token.as_deref(),
             &amz,
         );
-        let mut req = client
-            .post(&url)
-            .timeout(Duration::from_secs(30))
-            .body(body);
+        let mut req = client.post(&url).timeout(HTTP_DEFAULT_TIMEOUT).body(body);
         for (name, value) in &headers {
             req = req.header(name, value);
         }
@@ -2790,7 +2794,7 @@ fn cloudwatch_via_portal(env: &dyn Env, filter_pattern: Option<&str>, limit: i64
     };
     let resp = client
         .post(&url)
-        .timeout(Duration::from_secs(30))
+        .timeout(HTTP_DEFAULT_TIMEOUT)
         .header("Authorization", format!("Bearer {token}"))
         .header("Content-Type", "application/json")
         .body("{\"action\": \"logs\"}")

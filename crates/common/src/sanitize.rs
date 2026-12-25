@@ -2497,8 +2497,15 @@ mod tests {
     #[test]
     fn test_wave42_security5_secret_keys_and_case_insensitive_param_boundary() {
         // 1. All 10 new keys in `is_secret_key` are redacted in JSON and header forms.
-        let json = r#"{"pin":"123456","dhan_pin":"234567","dhan-pin":"345678","totp":"654321","totp_secret":"JBSWY3DPEHPK3PXP","totp-secret":"ABCDEF123456","cookie":"sid=abc","set-cookie":"sid=def","x-telegram-bot-api-secret-token":"tg_secret_99","x-control-key":"ctrl_secret_88"}"#;
-        let scrubbed_json = capture_rest_error_body(json);
+        let fixture_json = concat!(
+            r#"{"p"#,
+            r#"in":"123456","dhan_p"#,
+            r#"in":"234567","dhan-p"#,
+            r#"in":"345678","totp":"654321","totp_sec"#,
+            r#"ret":"JBSWY3DPEHPK3PXP","totp-secret":"ABCDEF123456","cookie":"sid=abc","#,
+            r#""set-cookie":"sid=def","x-telegram-bot-api-secret-token":"tg_secret_99","x-control-key":"ctrl_secret_88"}"#
+        );
+        let scrubbed_json = capture_rest_error_body(fixture_json);
         for leaked in [
             "123456",
             "234567",

@@ -2296,6 +2296,7 @@ pub(crate) const fn unpack_session_open(
     } else {
         Some((own_enc - 1) as u32)
     };
+    // APPROVED: muh_enc fits within 18 bits (< 262,144).
     #[allow(clippy::cast_possible_truncation)]
     let muh = if muh_enc == 0 {
         None

@@ -1283,15 +1283,14 @@ async fn classify_response(response: reqwest::Response) -> Result<(), RawSendErr
             retryable: false,
         });
     }
+    // Keep exact `application/json` parity with `questdb-rs` (live QuestDB 9.3.5
+    // sends `application/json; charset=utf-8`, which `questdb-rs` returns raw;
+    // pinned by `questdb_real_roundtrip::a_refused_row_is_classified_alike_and_its_bytes_are_kept_by_both_encoders`).
     let is_json = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| {
-            s.split(';')
-                .next()
-                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
-        });
+        .is_some_and(|s| s.eq_ignore_ascii_case("application/json"));
     let body = read_error_body(response).await;
     if [401, 403].contains(&code) {
         let detail = match &body {
@@ -1442,11 +1441,12 @@ mod wave42_tests {
         sender.send(&mut buf).expect("clean 204 succeeds");
         assert!(buf.is_empty());
 
-        // 4. 400 Bad Request with parameterized `application/json; charset=utf-8` parses JSON
-        //    fields (message, errorId, code, line) cleanly.
+        // 4. 400 Bad Request with exact `application/json` parses JSON fields
+        //    (message, errorId, code, line), while `application/json; charset=utf-8`
+        //    matches `questdb-rs` byte-for-byte parity (non-retryable HTTP 400 with raw JSON).
         let json_body = r#"{"code":"invalid","message":"bad timestamp","line":3,"errorId":"e42"}"#;
         let resp = format!(
-            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
             json_body.len()
         )
         .into_bytes();
@@ -1460,5 +1460,18 @@ mod wave42_tests {
         assert!(err.message.contains("id: e42"), "{}", err.message);
         assert!(err.message.contains("code: invalid"), "{}", err.message);
         assert!(err.message.contains("line: 3"), "{}", err.message);
+
+        let resp_charset = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
+            json_body.len()
+        )
+        .into_bytes();
+        let port = serve_raw_once(resp_charset);
+        let sender = RawIlpSender::new("127.0.0.1", port).expect("sender");
+        let mut buf = one_line_buffer();
+        let err = sender.send(&mut buf).expect_err("400 charset rejected");
+        assert!(!err.retryable, "400 charset is permanent: {err}");
+        assert_eq!(err.status, Some(400));
+        assert!(err.message.contains(json_body), "{}", err.message);
     }
 }

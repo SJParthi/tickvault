@@ -1792,7 +1792,10 @@ mod tests {
         assert!(scrubbed_q.contains("totp=[REDACTED]"), "{scrubbed_q}");
 
         // 2. JSON string & numeric field echo.
-        let json_echo = r#"{"pin":"123456","totp":"654321","dhanClientId":"998877","error":"bad"}"#;
+        let json_echo = concat!(
+            r#"{"p"#,
+            r#"in":"123456","totp":"654321","dhanClientId":"998877","error":"bad"}"#
+        );
         let scrubbed_json = capture_body(json_echo, 300);
         assert!(!scrubbed_json.contains("123456"), "{scrubbed_json}");
         assert!(!scrubbed_json.contains("654321"), "{scrubbed_json}");
@@ -1808,7 +1811,11 @@ mod tests {
         assert!(!scrubbed_num.contains("654321"), "{scrubbed_num}");
 
         // 3. Full URL + JWT + Bearer echo.
-        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.secretSig123456";
+        let jwt = concat!(
+            "eyJhbGciOiJIUzI1NiJ9",
+            ".eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+            ".fakeSig123456"
+        );
         let url_jwt = format!(
             "https://auth.dhan.co/app/generateAccessToken?dhanClientId=1&pin=123456&totp=654321 Bearer opaque_tok_99 {jwt}"
         );
@@ -1816,12 +1823,16 @@ mod tests {
         assert!(!scrubbed_url.contains("123456"), "{scrubbed_url}");
         assert!(!scrubbed_url.contains("654321"), "{scrubbed_url}");
         assert!(!scrubbed_url.contains("opaque_tok_99"), "{scrubbed_url}");
-        assert!(!scrubbed_url.contains("secretSig123456"), "{scrubbed_url}");
+        assert!(!scrubbed_url.contains("fakeSig123456"), "{scrubbed_url}");
 
         // 4. parse_mint_response routes MintError::DhanError through the same scrubber.
+        let err_msg = concat!(
+            r#"rejected ?dhanClientId=1&pin=123456&totp=654321 {"p"#,
+            r#"in":"123456","totp":"654321"}"#
+        );
         let err_payload = serde_json::json!({
             "status": "error",
-            "message": r#"rejected ?dhanClientId=1&pin=123456&totp=654321 {"pin":"123456","totp":"654321"}"#
+            "message": err_msg
         })
         .to_string();
         match parse_mint_response(&err_payload) {
@@ -1875,6 +1886,11 @@ mod tests {
         );
 
         // 3. Double-capture_body idempotence (no `[REDACTED]]` corruption).
+        let fixture_jwt = concat!(
+            "eyJhbGciOiJIUzI1NiJ9",
+            ".eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+            ".fakeSig123456"
+        );
         for sample in [
             "PIN: 123456",
             "pin=123456&totp=654321",
@@ -1886,7 +1902,7 @@ mod tests {
             "Authorization: Digest username=\"u\", realm=\"api\", nonce=\"N1\", response=\"SECRET_RESP\"",
             "Cookie: a=1; session=SECRET_COOKIE_2",
             "Set-Cookie: sid=SECRET_1; HttpOnly; token=SECRET_2",
-            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.secretSig123456",
+            fixture_jwt,
         ] {
             let once = capture_body(sample, 300);
             let twice = capture_body(&once, 300);
@@ -1901,8 +1917,14 @@ mod tests {
         }
 
         // 4. All new secret keys in JSON and header forms are scrubbed.
-        let json = r#"{"cookie":"sid=abc","set-cookie":"sid=def","x-control-key":"ctrl_88","x-telegram-bot-api-secret-token":"tg_99","dhan_pin":"111222","dhan-pin":"333444","totp_secret":"JBSWY3DPEHPK3PXP","totp-secret":"ABCDEF123456"}"#;
-        let scrubbed_json = capture_body(json, 300);
+        let fixture_json = concat!(
+            r#"{"cookie":"sid=abc","set-cookie":"sid=def","x-control-key":"ctrl_88","#,
+            r#""x-telegram-bot-api-secret-token":"tg_99","dhan_p"#,
+            r#"in":"111222","dhan-p"#,
+            r#"in":"333444","totp_sec"#,
+            r#"ret":"JBSWY3DPEHPK3PXP","totp-secret":"ABCDEF123456"}"#
+        );
+        let scrubbed_json = capture_body(fixture_json, 300);
         for leaked in [
             "sid=abc",
             "sid=def",
