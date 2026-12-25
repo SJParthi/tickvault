@@ -236,6 +236,7 @@ fn bench_chain(c: &mut Criterion) {
                             stale_packet: false,
                             fold_seed: false,
                             fold_gap_reseed: false,
+                            fold_untrusted_delta: false,
                         }));
                     }
                     let t = sec * NS + 500_000_000;
@@ -315,6 +316,7 @@ fn live_fill_tail_gate() -> Result<(), String> {
             stale_packet: false,
             fold_seed: false,
             fold_gap_reseed: false,
+            fold_untrusted_delta: false,
         };
         chain.on_tap(black_box(&tick));
         if id == KEYS {

@@ -98,16 +98,18 @@ fn driver_booted(schedule: &str, pass_ns: i64, boot: BootInstant) -> ReplayDrive
 }
 
 /// `B` trades every 500 ms from 09:15:00 to `until`; `A` only once a minute
-/// (09:15:00, 09:16:00, ...). Volumes climb.
+/// (09:15:00, 09:16:00, ...). Volumes climb. The first frame is more than five
+/// minutes before the open, as on any normal morning.
 fn feed_stream(d: &mut ReplayDriver, until: i64) {
+    feed_stream_from(d, sod(9, 9, 50), until);
+}
+
+fn feed_stream_from(d: &mut ReplayDriver, first: i64, until: i64) {
     let mut vol_a = 100u32;
     let mut vol_b = 100u32;
     // A pre-open frame first: the live chain starts at boot, before 09:15
     // (a chain built after 09:15 marks its first candles untrusted).
-    d.feed_frame(&frame(
-        quote(B, 50.0, sod(9, 14, 55), 1),
-        sod(9, 14, 55) * NS,
-    ));
+    d.feed_frame(&frame(quote(B, 50.0, first, 1), first * NS));
     let mut t = sod(9, 15, 0) * NS;
     let mut n = 0i64;
     while t <= until * NS {
@@ -296,6 +298,24 @@ fn test_replay_driver_feed_frame_finish_decides_on_the_grid() {
         "the order was placed (paper rows): {kinds:?}"
     );
     assert!(out::worse_than_worst_rows(&o.events).is_empty());
+}
+
+/// 2026-12-25: the first frame of the day only at 09:14:55 is a late start: the
+/// fold cannot tell how much of `A`'s 09:16:00 trade was traded unheard, and
+/// stores no 09:16 candle. The order on that candle is refused, not sent.
+#[test]
+fn test_regression_a_late_first_frame_refuses_the_order_the_fold_has_no_candle_for() {
+    let mut d = driver(SCHEDULE_0916, 1_000_000);
+    feed_stream_from(&mut d, sod(9, 14, 55), sod(9, 19, 0));
+    let o = d.finish().expect("finish");
+    let any = |kind, reason| {
+        o.events
+            .iter()
+            .any(|e| e.event == kind && e.reason.as_deref() == reason)
+    };
+    assert!(any(LiveOrderEventKind::Reject, Some("first_bar_partial")));
+    assert!(!any(LiveOrderEventKind::Sent, None), "{:?}", o.events);
+    assert!(!any(LiveOrderEventKind::Built, None), "{:?}", o.events);
 }
 
 /// D1's flaw, pinned: every folded tick is tapped, not only the universe's,
@@ -2492,10 +2512,7 @@ fn test_records_of_another_transport_are_skipped_not_walked_feed_frame() {
     let clean = run(SCHEDULE_0916, sod(9, 19, 0));
     let mut d = driver(SCHEDULE_0916, 1_000_000);
     let mut vol = 100;
-    let mut frames = vec![frame(
-        quote(B, 50.0, sod(9, 14, 55), 1),
-        sod(9, 14, 55) * NS,
-    )];
+    let mut frames = vec![frame(quote(B, 50.0, sod(9, 9, 50), 1), sod(9, 9, 50) * NS)];
     frames.extend(stream_frames(sod(9, 15, 0), sod(9, 19, 0), &mut vol));
     let mut other = 0u64;
     for (i, f) in frames.into_iter().enumerate() {
@@ -2540,10 +2557,7 @@ fn test_a_real_segment_with_other_transports_replays_clean_read_main_feed_segmen
     let tmp = dir.join("w");
     std::fs::create_dir_all(&tmp).expect("dir");
     let mut vol = 100;
-    let mut frames = vec![frame(
-        quote(B, 50.0, sod(9, 14, 55), 1),
-        sod(9, 14, 55) * NS,
-    )];
+    let mut frames = vec![frame(quote(B, 50.0, sod(9, 9, 50), 1), sod(9, 9, 50) * NS)];
     frames.extend(stream_frames(sod(9, 15, 0), sod(9, 19, 0), &mut vol));
     let spill = WsFrameSpill::new(&tmp).expect("spill");
     let mut seq = 1u64;

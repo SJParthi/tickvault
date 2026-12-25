@@ -217,6 +217,7 @@ fn tap_at(secs: i64, cum: u32) -> TapTick {
         stale_packet: false,
         fold_seed: false,
         fold_gap_reseed: false,
+        fold_untrusted_delta: false,
     }
 }
 

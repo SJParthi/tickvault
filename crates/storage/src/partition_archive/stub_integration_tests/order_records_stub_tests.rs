@@ -658,3 +658,48 @@ async fn test_restore_order_day_sends_nothing_when_a_file_is_wrong() {
     let log = r.qdb_log.lock().expect("log");
     assert!(!log.iter().any(|q| q.target.contains("INSERT")));
 }
+
+/// 2026-12-25: a day with no order whose candles have already moved to S3 was
+/// refused four times an evening and reported as "no complete copy". The
+/// database's own archive record of that day proves it held the day; without
+/// one (a new box) the day is still not sealed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_regression_a_day_whose_candles_moved_to_s3_is_sealed_without_orders() {
+    let past = NaiveDate::from_ymd_opt(2026, 12, 21).expect("date");
+    let with_audit = |row: &'static str| -> Responder {
+        let inner = qdb(ORDERS, 0, vec![]);
+        Arc::new(move |req: &SeenRequest| {
+            if req.target.contains("FROM partition_archive_audit")
+                || req.target.contains("FROM+partition_archive_audit")
+            {
+                let body =
+                    format!("{{\"columns\":[{{\"name\":\"table_name\"}}],\"dataset\":[{row}]}}");
+                return (200, Vec::new(), body.into_bytes());
+            }
+            inner(req)
+        })
+    };
+    let mut r = rig(with_audit("[\"candles_1m\"]"), no_bodies()).await;
+    let out = r.records.seal_day(past, true, &go).await.expect("sealed");
+    assert_eq!(
+        out,
+        SealOutcome::Sealed {
+            key: "order-records/2026-12-21/seal-1.json".to_string(),
+            rows: 0,
+            complete: true
+        }
+    );
+    let asked = r.qdb_log.lock().expect("log").iter().any(|q| {
+        q.target.contains("candles_1m")
+            && q.target.contains("'verified'")
+            && q.target.contains("2026-12-21")
+    });
+    assert!(asked, "the archive record of that day's candles is read");
+    // Nothing recorded (a new box), or the day's orders left with its candles.
+    for record in ["", "[\"candles_1m\"],[\"order_audit\"]"] {
+        let mut other = rig(with_audit(record), no_bodies()).await;
+        let refused = other.records.seal_day(past, true, &go).await;
+        assert!(refused.is_err(), "{record}: {refused:?}");
+        assert_eq!(uploaded(&other, "seal-"), 0);
+    }
+}

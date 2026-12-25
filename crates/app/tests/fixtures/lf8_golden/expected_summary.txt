@@ -21,7 +21,7 @@ ticks kept as rows only: 1
 ticks refused: 0
 loss count at the end: 1
 losses wholly before the day's chain (not handed to it): 0
-chain passes: 488501
+chain passes: 793501
 decisions: 5
 decisions skipped for a late price: 1
 decisions refused on an untrusted stretch: 0

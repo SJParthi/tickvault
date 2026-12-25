@@ -160,6 +160,11 @@ pub struct TapTick {
     /// WAL tail. Like `fold_seed`, nothing earlier of this instrument can
     /// have been missed by the chain.
     pub fold_gap_reseed: bool,
+    /// The fold's `volume_delta` of this tick may hold volume traded while no
+    /// process listened (`ConsumeStats::untrusted_delta`): after a mid-session
+    /// start whose first packet may have been an old copy. The fold stores no
+    /// candle this tick is in.
+    pub fold_untrusted_delta: bool,
 }
 
 /// The fold's per-tick volume for a [`TapTick`] (LF-9). O(1).
@@ -174,6 +179,8 @@ pub struct TapVolume {
     pub seed: bool,
     /// `ConsumeStats::gap_reseed` (LF-9 review, third pass).
     pub gap_reseed: bool,
+    /// `ConsumeStats::untrusted_delta`.
+    pub untrusted: bool,
 }
 
 impl TapVolume {
@@ -190,6 +197,7 @@ impl TapVolume {
             stale: stats.stale_packet,
             seed: stats.seeded,
             gap_reseed: stats.gap_reseed,
+            untrusted: stats.untrusted_delta,
         }
     }
 }
@@ -231,6 +239,7 @@ impl TapTick {
             stale_packet: volume.stale,
             fold_seed: volume.seed,
             fold_gap_reseed: volume.gap_reseed,
+            fold_untrusted_delta: volume.untrusted,
         }
     }
 }
