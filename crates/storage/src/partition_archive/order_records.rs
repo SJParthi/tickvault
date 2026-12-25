@@ -41,6 +41,9 @@
 //! * Trade diary rows not sent yet wait in `data/state/trade-diary.json`, not
 //!   in an audit spill folder, so a seal can read complete while they wait. The
 //!   next look inside the caller's look-back picks them up.
+//! * "No order that day" is proven by the day's candles, not by their start: a
+//!   disk replaced in the middle of a session, with no order after it, seals
+//!   the day without the morning's orders.
 //! * There is no S3 object lock: an account administrator can still delete.
 //!
 //! ## Cost
@@ -66,9 +69,10 @@ use tickvault_common::sanitize::capture_rest_error_body;
 use super::daily_export::partitions_of_day;
 use super::sliced_export::ExportBusyBackoff;
 use super::{
-    ArchiveOutcome, PartitionArchiveAuditRow, PartitionArchiver, WalApplyVerdict, now_ist_nanos,
-    partition_archive_audit_create_ddl, partition_archive_audit_self_heal_ddl,
-    partition_range_bounds, remove_temp_file, wal_apply_verdict,
+    ArchiveOutcome, PARTITION_ARCHIVE_AUDIT_TABLE, PartitionArchiveAuditRow, PartitionArchiver,
+    WalApplyVerdict, now_ist_nanos, partition_archive_audit_create_ddl,
+    partition_archive_audit_self_heal_ddl, partition_range_bounds, remove_temp_file,
+    wal_apply_verdict,
 };
 use crate::off_worker::off_worker;
 use crate::s3_cold::{base64_encode, hex_encode};
@@ -649,10 +653,12 @@ impl OrderRecords {
                 return Ok(SealOutcome::NothingToSeal);
             }
             // "No order that day" is a claim about the day, not about this
-            // disk: a new box has no rows of any earlier day either.
+            // disk: a new box has no rows of any earlier day either. The
+            // day's candles prove it, here or moved to S3 from here.
             let candles = self.archiver.partition_sizes(PROOF_OF_DAY).await?;
             anyhow::ensure!(
-                !partitions_of_day(candles.iter().map(|(n, _)| n.as_str()), day).is_empty(),
+                !partitions_of_day(candles.iter().map(|(n, _)| n.as_str()), day).is_empty()
+                    || self.archived_without_orders(day).await?,
                 "no order row and no candle of {day} here: this database may be newer than \
                  the day, so it is not sealed as a day without orders"
             );
@@ -664,6 +670,36 @@ impl OrderRecords {
         }
         let n = current.as_ref().map_or(1, |(n, _)| n.saturating_add(1));
         self.write_seal(day, n, now).await
+    }
+
+    /// Whether this database's own `partition_archive_audit` proves it held
+    /// `day` and no order of it: its candles were copied to S3 from here (they
+    /// leave after about two days; 2026-12-25: such days could not be sealed
+    /// and were reported every evening), and no order table's rows were. A new
+    /// box has no such record. One bounded query.
+    async fn archived_without_orders(&self, day: NaiveDate) -> Result<bool> {
+        let day = day_text(day);
+        let tables: String = ORDER_RECORD_TABLES
+            .iter()
+            .map(|(table, _)| format!(", '{table}'"))
+            .collect();
+        let body = self
+            .exec(&format!(
+                "SELECT DISTINCT table_name FROM {PARTITION_ARCHIVE_AUDIT_TABLE} \
+                 WHERE outcome = 'verified' AND ts >= '{day}T00:00:00.000000Z' \
+                 AND partition_name = '{day}' AND table_name IN ('{PROOF_OF_DAY}'{tables})"
+            ))
+            .await?;
+        let answer: serde_json::Value =
+            serde_json::from_str(&body).context("archive audit answer unreadable")?;
+        let rows = answer
+            .get("dataset")
+            .and_then(|d| d.as_array())
+            .context("archive audit answer has no rows field")?;
+        Ok(!rows.is_empty()
+            && rows
+                .iter()
+                .all(|r| r.get(0).and_then(|t| t.as_str()) == Some(PROOF_OF_DAY)))
     }
 
     /// Writes seal `n` and its audit rows.

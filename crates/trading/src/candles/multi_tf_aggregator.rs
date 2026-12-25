@@ -796,6 +796,10 @@ pub struct ConsumeStats {
     /// ticks only, cannot have missed an earlier credit of this instrument.
     /// Informational only. O(1).
     pub gap_reseed: bool,
+    /// LIVE: `volume_delta` may hold downtime volume, because the packet that
+    /// ended the gap may have been an old copy. Every bar this tick lands in
+    /// is withheld here. Informational only. O(1).
+    pub untrusted_delta: bool,
     /// Timeframes whose seal or late amendment was NOT emitted because a WAL
     /// replay could only partly see that bar (plan ITEM 47). The complete bar
     /// the live process stored survives. `0..=TF_COUNT`.
@@ -2978,6 +2982,7 @@ impl MultiTfAggregator {
             // these buckets partial instead.
             if !replay_mode {
                 slot.replay_taint_open = REPLAY_ALL_TF_MASK;
+                stats.untrusted_delta = true;
             }
         }
 
@@ -10972,6 +10977,7 @@ mod tests {
             seeded: _,
             // Informational (LF-9 review, third pass): a live replay-gap end.
             gap_reseed: _,
+            untrusted_delta: _,
             // Not a refusal either: the tick WAS folded; only the output of a
             // bar a replay could partly see was held back (plan ITEM 47).
             replay_partial_suppressed: _,

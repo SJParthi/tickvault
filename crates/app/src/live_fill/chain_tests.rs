@@ -86,6 +86,7 @@ fn tap(secs: i64, receipt_ns: i64, ltp: f32, cum: u32, drop_seq: u32) -> TapTick
         stale_packet: false,
         fold_seed: false,
         fold_gap_reseed: false,
+        fold_untrusted_delta: false,
     }
 }
 
@@ -1230,6 +1231,103 @@ fn test_regression_the_candle_of_a_restarts_first_trade_is_refused_first_bar_par
     let (first_candle, _) = run(false);
     assert!(!first_candle.contains(&partial), "{first_candle:?}");
     assert!(built(&first_candle), "{first_candle:?}");
+}
+
+/// 2026-12-25: a restart at 10:15:00 whose first live packet is an old copy of
+/// a downtime trade. The fold cannot tell how much of the next trade's volume
+/// was traded in the downtime, so it stores no candle of that trade. The chain
+/// was not told: it built the 10:18 candle with 310 shares too many and could
+/// trade on it.
+#[test]
+fn test_regression_the_first_trade_after_an_old_copy_adds_no_volume_and_no_order() {
+    let mid = OPEN + 3_600;
+    let r = 300_000_000;
+    let replayed = [
+        (mid - 90, r, 99.5_f32, 49_000_u32),
+        (mid - 40, r, 99.8, 49_600),
+    ];
+    let live = [
+        // Traded in the downtime, received 10:16:40. Lost: 49,700 to 50,000.
+        (mid - 20, 120 * NS, 99.9_f32, 49_700_u32),
+        (mid + 190, r, 100.0, 50_010),
+        (mid + 200, r, 100.5, 50_020),
+        (mid + 250, r, 101.0, 50_060),
+        (mid + 310, r, 101.5, 50_100),
+    ];
+    let (stored, chain, c) = fold_and_chain_after_replay(key(), &replayed, &live, &[], mid, 0);
+    assert!(!stored.contains_key(&(mid + 180)), "{stored:?}");
+    let volume = |open: i64| chain.get(&open).map(|(v, _)| *v);
+    assert_eq!(volume(mid + 180), Some(10), "{chain:?}");
+    assert!(c.first_seen_secs[0] > mid + 180, "that candle is refused");
+    // The next candle is whole, stored, and the same on both sides.
+    assert!(c.first_seen_secs[0] <= mid + 240, "{:?}", c.first_seen_secs);
+    assert_eq!(chain.get(&(mid + 240)), stored.get(&(mid + 240)));
+    assert_eq!(volume(mid + 240), Some(40));
+    assert_eq!(c.counters().volume_unknown_marked, 0);
+}
+
+/// The same restart with the trade after the old copy dropped by the tap: the
+/// volume found missing at the next tick holds the downtime's 300 shares too,
+/// so it is not added to any candle. And a trade stamped a second ahead of the
+/// box clock still refuses the candle it opens.
+#[test]
+fn test_volume_missed_behind_an_old_copy_is_never_added() {
+    let mid = OPEN + 3_600;
+    let r = 300_000_000;
+    let replayed = [(mid - 40, r, 99.8_f32, 49_600_u32)];
+    let live = [
+        (mid - 20, 120 * NS, 99.9_f32, 49_700_u32),
+        (mid + 190, r, 100.0, 50_010),
+        (mid + 200, r, 100.5, 50_020),
+        (mid + 250, r, 101.0, 50_060),
+        (mid + 310, r, 101.5, 50_100),
+    ];
+    let (_, chain, c) = fold_and_chain_after_replay(key(), &replayed, &live, &[1], mid, 0);
+    let total: u64 = chain.values().map(|(v, _)| *v).sum();
+    assert!(total <= 50, "the downtime's volume got in: {chain:?}");
+    assert_eq!(c.counters().missed_volume_discarded, 310);
+
+    let mut ahead = live;
+    ahead[1] = (mid + 180, -NS / 20, 100.0, 50_010);
+    let (stored, _, c) = fold_and_chain_after_replay(key(), &replayed, &ahead, &[], mid, 0);
+    assert!(!stored.contains_key(&(mid + 180)), "{stored:?}");
+    assert!(c.first_seen_secs[0] > mid + 180, "{:?}", c.first_seen_secs);
+}
+
+/// The same tick on an instrument heard from the open, and through the order
+/// path: the candle it is in is refused, the next one decides.
+#[test]
+fn test_an_untrusted_volume_refuses_its_own_candle_only() {
+    let engine = Recorder {
+        emit_all: true,
+        ..Recorder::default()
+    };
+    let mut c = chain(engine, true);
+    let mut f = Feed::new();
+    f.drive(&mut c, (OPEN, OPEN + 70, 0), |_| 100.0, 1_000);
+    f.out.clear();
+    f.cum += 1_000;
+    let mut t = tap(OPEN + 70, (OPEN + 70) * NS + 300_000_000, 100.0, f.cum, 0);
+    t.volume_delta = 900_000;
+    t.fold_untrusted_delta = true;
+    c.on_tap(&t);
+    f.passes(&mut c, (OPEN + 70) * NS + 300_000_000, (OPEN + 71) * NS);
+    f.drive(&mut c, (OPEN + 71, OPEN + 185, 0), |_| 100.0, 1_000);
+    let of = |open: i64, kind: LiveOrderEventKind| {
+        f.out.iter().any(|o| {
+            matches!(o, ChainOutput::Event(e)
+                if e.candle_start_ist_nanos == Some(open * NS) && e.event == kind)
+        })
+    };
+    assert!(of(OPEN + 60, LiveOrderEventKind::Reject));
+    assert!(!of(OPEN + 60, LiveOrderEventKind::Built));
+    assert!(of(OPEN + 120, LiveOrderEventKind::Built));
+    let bar = c
+        .engine()
+        .bars
+        .iter()
+        .find(|b| b.open_ist_secs == OPEN + 60);
+    assert!(bar.is_some_and(|b| b.volume < 900_000), "{bar:?}");
 }
 
 /// LF-6b review round 2, finding 3: the stream is silent from 09:16:00.05 to

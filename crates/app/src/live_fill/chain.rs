@@ -515,8 +515,9 @@ pub struct LiveFillChain<E: StrategyEngine> {
     /// release window (listening from the open), `i64::MAX` before any packet.
     /// A bar opening before it was built from part of its bucket only
     /// (`first_bar_partial`; LF-6b review round 2, finding 2). After a
-    /// mid-session start it moves once more, to the second after the trade that
-    /// only set the fold's volume baseline (`on_tap`, 2026-12-25).
+    /// mid-session start it moves again, to the second after a trade that only
+    /// set the fold's volume baseline or may carry downtime volume (`on_tap`,
+    /// 2026-12-25).
     first_seen_secs: Vec<i64>,
     /// Per instrument: the raw cumulative and `drop_seq` of its newest
     /// non-stale tapped tick (LF-9 review), to find the volume of tapped
@@ -536,6 +537,9 @@ pub struct LiveFillChain<E: StrategyEngine> {
     /// instrument's next trade carries it as a restart, so each frame's next
     /// bar adds nothing for its opening tick, as the fold's does.
     restart_pending: Vec<bool>,
+    /// Per instrument: its newest cumulative may be an old copy's, after a
+    /// mid-session start; until its next trade the fold trusts (2026-12-25).
+    volume_doubtful: Vec<bool>,
     /// The tap's loss count at 09:15:00 (or when a later start began): an
     /// instrument first tapped after a loss of the same session, whose first
     /// tapped tick is not credited with its whole cumulative, may have lost
@@ -730,6 +734,7 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             missed_volume: vec![0; keys],
             volume_unknown: vec![false; keys],
             restart_pending: vec![false; keys],
+            volume_doubtful: vec![false; keys],
             day_drop_base: 0,
             pre_open_drop_seq: 0,
             open_reached: now_ist_ns >= session_open_ns(now_ist_ns),
@@ -959,6 +964,7 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         self.missed_volume.iter_mut().for_each(|m| *m = 0);
         self.volume_unknown.iter_mut().for_each(|v| *v = false);
         self.restart_pending.iter_mut().for_each(|v| *v = false);
+        self.volume_doubtful.iter_mut().for_each(|v| *v = false);
         self.owner_close_next.iter_mut().for_each(|s| *s = i64::MIN);
         self.stream_lagging = false;
         self.taints.clear();
@@ -1163,13 +1169,21 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             // After a mid-session start an instrument's first trade only sets
             // the volume baseline (delta 0): every candle open at it is short
             // of that trade, and the fold withholds the same ones. `i64::MIN`:
-            // heard from the open, so nothing is missing.
-            if (t.fold_seed || t.fold_gap_reseed)
-                && t.volume_delta == 0
+            // heard from the open, so nothing is missing. When that trade may
+            // itself have been an old copy, the next one that adds volume may
+            // carry the downtime's, and the fold withholds its candles too
+            // (`fold_untrusted_delta`; 2026-12-25), whatever was heard before.
+            let baseline_only = (t.fold_seed || t.fold_gap_reseed) && t.volume_delta == 0;
+            if (baseline_only || t.fold_untrusted_delta)
                 && let Some(first) = self.first_seen_secs.get_mut(ki as usize)
-                && *first != i64::MIN
+                && (t.fold_untrusted_delta || *first != i64::MIN)
             {
-                *first = receipt.div_euclid(NANOS_PER_SEC).saturating_add(1);
+                // The box clock can run behind the exchange's.
+                *first = receipt
+                    .div_euclid(NANOS_PER_SEC)
+                    .max(secs)
+                    .saturating_add(1);
+                self.volume_doubtful[ki as usize] = true;
             }
             // Every packet counts, a repeat quote too: before the returns below.
             self.option_updates.note(ki, receipt);
@@ -1405,7 +1419,15 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         {
             if let Some(raw) = forward_cumulative(last, t.cum_volume) {
                 let missed = raw.saturating_sub(u64::from(t.volume_delta));
-                self.missed_volume[k] = self.missed_volume[k].saturating_add(missed);
+                if self.volume_doubtful[k] {
+                    // Counted from a baseline that may be an old copy: it may
+                    // hold downtime volume, and every candle it could belong
+                    // to is refused (the drop's taint, `first_seen_secs`).
+                    self.counters.missed_volume_discarded =
+                        self.counters.missed_volume_discarded.saturating_add(missed);
+                } else {
+                    self.missed_volume[k] = self.missed_volume[k].saturating_add(missed);
+                }
             } else {
                 self.restart_pending[k] = true;
                 self.counters.dropped_tick_restarts =
@@ -1414,6 +1436,9 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             }
         }
         self.cum_seen[k] = Some((t.cum_volume, t.drop_seq));
+        if t.volume_delta > 0 && !t.fold_untrusted_delta {
+            self.volume_doubtful[k] = false;
+        }
     }
 
     /// The volume a trade adds to the chain's bars: the fold's own
@@ -2871,12 +2896,21 @@ impl<E: StrategyEngine> LiveFillChain<E> {
 /// chain's bars add exactly what the stored candles add. Only a stale packet
 /// is kept off a close (LF-9 review): an older trade that is not stale (an
 /// index tick at the same second with another price) moves the close, as the
-/// fold's close does. O(1).
+/// fold's close does. A delta that may hold downtime volume adds nothing: no
+/// stored candle has it, and it would raise the share a paper fill may take
+/// of that second. O(1).
 #[inline]
 fn trade_volume(t: &TapTick) -> TradeVolume {
+    let credited = |v: u32| {
+        if t.fold_untrusted_delta {
+            0
+        } else {
+            u64::from(v)
+        }
+    };
     TradeVolume {
-        delta: u64::from(t.volume_delta),
-        first_session_delta: u64::from(t.first_bucket_volume_delta),
+        delta: credited(t.volume_delta),
+        first_session_delta: credited(t.first_bucket_volume_delta),
         stale: t.stale_packet,
         restart: t.cumulative_restarted,
     }

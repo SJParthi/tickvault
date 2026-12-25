@@ -247,6 +247,7 @@ fn tap(secs: i64, receipt_ist_ns: i64, ltp: f32, cum_volume: u32) -> TapTick {
         stale_packet: false,
         fold_seed: false,
         fold_gap_reseed: false,
+        fold_untrusted_delta: false,
     }
 }
 

@@ -212,6 +212,7 @@ impl Feed {
                         stale_packet: false,
                         fold_seed: false,
                         fold_gap_reseed: false,
+                        fold_untrusted_delta: false,
                     });
                 }
                 s += 1;
@@ -548,6 +549,7 @@ fn test_decide_by_rule_skips_a_signal_candle_that_took_a_late_price() {
         stale_packet: false,
         fold_seed: false,
         fold_gap_reseed: false,
+        fold_untrusted_delta: false,
     });
     f.drive(&mut c, (OPEN + 61, OPEN + 70, 4), prices);
     assert_eq!(f.only_refusal(), REASON_LATE_PRICE);

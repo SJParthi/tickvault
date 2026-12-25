@@ -572,13 +572,14 @@ fn the_streams_reach_every_fold_outcome() {
 /// text (`, name: value` up to the next `,` or `}`), so the golden digests
 /// recorded before LF-9 still pin every pre-existing field.
 fn strip_lf9_fields(text: &str) -> String {
-    const LF9_FIELDS: [&str; 6] = [
+    const LF9_FIELDS: [&str; 7] = [
         "volume_delta",
         "first_bucket_volume_delta",
         "cumulative_restarted",
         "stale_packet",
         "seeded",
         "gap_reseed",
+        "untrusted_delta",
     ];
     let mut out = text.to_owned();
     for name in LF9_FIELDS {
@@ -597,7 +598,7 @@ fn strip_lf9_fields(text: &str) -> String {
 #[test]
 fn strip_lf9_fields_removes_only_the_named_fields() {
     let s = "ConsumeStats { older_trade: true, volume_delta: 40, first_bucket_volume_delta: 0, \
-             cumulative_restarted: false, stale_packet: true, seeded: false, gap_reseed: true, \
+             cumulative_restarted: false, stale_packet: true, seeded: false, gap_reseed: true, untrusted_delta: true, \
              replay_partial_suppressed: 2 }";
     assert_eq!(
         strip_lf9_fields(s),

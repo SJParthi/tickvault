@@ -186,6 +186,7 @@ fn print(c: &mut LiveFillChain<Log>, id: u64, s: i64, cum: &mut u32) {
         stale_packet: false,
         fold_seed: false,
         fold_gap_reseed: false,
+        fold_untrusted_delta: false,
     });
 }
 
