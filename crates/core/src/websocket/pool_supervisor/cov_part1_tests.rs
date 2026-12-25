@@ -176,6 +176,9 @@ mod tests {
 
     /// A slot no real pool owns (the two accounts tile 0..26).
     const COV_SLOT: u8 = 26;
+    /// Another one, for the register round trip alone: the tests on
+    /// [`COV_SLOT`] dial, and a dial makes a request on that slot stale.
+    const SILENCE_SLOT: u8 = 28;
 
     fn slot_at(endpoint: DhanEndpointType, global_index: u8) -> ConnectionSlot {
         ConnectionSlot {
@@ -301,13 +304,13 @@ mod tests {
         // The live register on a slot no pool owns. Only refused when an 805
         // already halted rotation in this process (another test may have).
         let halted = rotation_halted();
-        let outcome = request_data_silence_redial(COV_SLOT, 1_000);
+        let outcome = request_data_silence_redial(SILENCE_SLOT, 1_000);
         if halted {
             assert_eq!(outcome, Err(DataSilenceRefusal::Halted));
-            assert!(!take_data_silence_redial(COV_SLOT));
+            assert!(!take_data_silence_redial(SILENCE_SLOT));
             return;
         }
-        let taken = capture(|| take_data_silence_redial(COV_SLOT));
+        let taken = capture(|| take_data_silence_redial(SILENCE_SLOT));
         match outcome {
             Ok(()) => {
                 assert!(taken.value, "a request made against this dial is taken");
@@ -321,7 +324,7 @@ mod tests {
             }
         }
         assert!(
-            !take_data_silence_redial(COV_SLOT),
+            !take_data_silence_redial(SILENCE_SLOT),
             "a take clears the slot"
         );
     }

@@ -757,7 +757,9 @@ mod tests {
             let mut lines = std::io::BufReader::new(stream.try_clone().unwrap()).lines();
             let request = lines.next().unwrap().unwrap();
             while lines.next().is_some_and(|l| l.is_ok_and(|l| !l.is_empty())) {}
-            write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").unwrap();
+            // In one write: the caller hangs up after the status line.
+            let answer = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+            stream.write_all(answer.as_bytes()).unwrap();
             request
         });
         (addr, served)

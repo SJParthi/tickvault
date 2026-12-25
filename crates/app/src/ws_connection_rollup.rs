@@ -676,10 +676,12 @@ where
 /// BEFORE [`ws_event_rows_applied`]: a file goes only after its rows were
 /// taken, so the applied check that follows covers them. O(files), cold.
 pub(crate) fn ws_event_rows_on_disk() -> bool {
-    use tickvault_storage::audit_spill::AuditSpillTable;
-    use tickvault_storage::tick_spill_replay::list_spill_files;
-    let dir = AuditSpillTable::WsEventAudit.default_dir();
-    tickvault_storage::off_worker::off_worker(|| !list_spill_files(&dir).is_empty())
+    let dir = tickvault_storage::audit_spill::AuditSpillTable::WsEventAudit.default_dir();
+    tickvault_storage::off_worker::off_worker(|| rows_wait_in(&dir))
+}
+
+fn rows_wait_in(dir: &std::path::Path) -> bool {
+    !tickvault_storage::tick_spill_replay::list_spill_files(dir).is_empty()
 }
 
 /// Most looks at [`EPISODE_TABLE_APPLIED_SQL`] in one attempt.
@@ -1120,6 +1122,19 @@ mod tests {
     }
 
     // ---- plan PR AL-2: bounded rollup retries ----
+
+    /// Missing and empty folders hold nothing; a waiting file does.
+    #[test]
+    fn test_ws_event_rows_on_disk_counts_only_a_waiting_file() {
+        let dir = std::env::temp_dir().join(format!("tv-ws-drop-disk-{}", std::process::id()));
+        let _old = std::fs::remove_dir_all(&dir);
+        assert!(!rows_wait_in(&dir), "no folder yet");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        assert!(!rows_wait_in(&dir), "nothing waits");
+        std::fs::write(dir.join("ws_event_audit-1.ilp"), b"x 1\n").expect("file");
+        assert!(rows_wait_in(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn test_rollup_retry_delay_secs_retries_until_the_1620_deadline() {

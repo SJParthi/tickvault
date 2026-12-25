@@ -309,7 +309,15 @@ async fn test_close_everything_is_flat_only_when_the_book_is_empty() {
         "one position still open"
     );
     r.record_fill_in_segment(7, ExchangeSegment::IdxI, -1, 100.0, 75);
-    drive_owner(&mut sync, &mut o, &mut r, &mut b, &ctx, now_utc()).await;
+    // A save of the press may still hold the state on its own thread; the
+    // runtime then asks again on its next tick, never waits.
+    for _ in 0..1_000 {
+        drive_owner(&mut sync, &mut o, &mut r, &mut b, &ctx, now_utc()).await;
+        if ctx.owner.close_pending().is_none() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
     let close = ctx.owner.snapshot().doc.close.expect("kept"); // APPROVED: test
     assert_eq!(close.outcome, Some(CloseOutcome::Flat));
     assert!(ctx.owner.is_stopped(), "still stopped after a close");
