@@ -173,7 +173,7 @@ pub fn in_muhurat_session_at(calendar: Option<&TradingCalendar>, utc_secs: i64) 
     };
     let date = ist.date_naive();
     let secs = ist_secs_of_day_at(utc_secs);
-    cal.muhurat_session_secs(date)
+    cal.special_window_in_force(date, secs)
         .is_some_and(|(start, end)| (start..end).contains(&secs))
 }
 

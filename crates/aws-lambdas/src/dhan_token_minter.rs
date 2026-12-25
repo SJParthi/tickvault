@@ -199,11 +199,504 @@ pub fn looks_like_jwt(token: &str) -> bool {
     dots == 2 && seg_len > 0
 }
 
-/// Truncates an upstream body so a huge or hostile response cannot flood the
-/// logs, and so no unbounded third-party text lands in an error message.
+/// True when `key` (ASCII case-insensitive) names a Dhan/HTTP credential field
+/// whose value must never reach CloudWatch logs or Lambda errors.
+fn is_dhan_secret_key(key: &str) -> bool {
+    const SECRET_KEYS: &[&str] = &[
+        "pin",
+        "dhan_pin",
+        "dhan-pin",
+        "totp",
+        "totp_secret",
+        "totp-secret",
+        "dhanclientid",
+        "dhan_client_id",
+        "dhan-client-id",
+        "clientid",
+        "client_id",
+        "client-id",
+        "accesstoken",
+        "access_token",
+        "access-token",
+        "refreshtoken",
+        "refresh_token",
+        "refresh-token",
+        "authtoken",
+        "auth_token",
+        "auth-token",
+        "authorization",
+        "api_key",
+        "api-key",
+        "apikey",
+        "x-api-key",
+        "x_api_key",
+        "x-amz-security-token",
+        "x_amz_security_token",
+        "cookie",
+        "set-cookie",
+        "x-control-key",
+        "x-telegram-bot-api-secret-token",
+        "secret",
+        "app_secret",
+        "app-secret",
+        "appsecret",
+        "client_secret",
+        "client-secret",
+        "clientsecret",
+        "token",
+        "password",
+    ];
+    SECRET_KEYS.iter().any(|k| key.eq_ignore_ascii_case(k))
+}
+
+#[inline]
+fn is_secret_delim(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '"' | '\'' | ')' | ']' | '}' | '<' | '>' | ',' | ';' | '&'
+        )
+}
+
+/// Returns the byte length of a leading `[REDACTED-JWT]` or `[REDACTED]`
+/// prefix regardless of what follows.
+#[inline]
+fn redaction_marker_prefix_len(s: &str) -> Option<usize> {
+    if s.starts_with("[REDACTED-JWT]") {
+        Some("[REDACTED-JWT]".len())
+    } else if s.starts_with("[REDACTED]") {
+        Some("[REDACTED]".len())
+    } else {
+        None
+    }
+}
+
+/// Returns the byte length of a standalone leading redaction sentinel
+/// (`[REDACTED]` or `[REDACTED-JWT]`), if present AND immediately followed by
+/// EOF or a token delimiter, so redaction passes stay idempotent without
+/// skipping smuggled secrets like `[REDACTED]real_secret`.
+#[inline]
+fn redaction_marker_len(s: &str) -> Option<usize> {
+    let marker_len = redaction_marker_prefix_len(s)?;
+    let next_ok = s[marker_len..].chars().next().is_none_or(is_secret_delim);
+    next_ok.then_some(marker_len)
+}
+
+/// Finds the byte end (relative to `input`) of an unquoted credential token
+/// starting at `start`. Skips any non-standalone leading `[REDACTED]` /
+/// `[REDACTED-JWT]` prefix(es) so their own closing `]` cannot terminate
+/// redaction prematurely on `[REDACTED]real_secret` or control-char-split
+/// `[REDACTED]3456`.
+#[inline]
+fn find_unquoted_token_end(input: &str, start: usize) -> usize {
+    let mut scan_from = start;
+    while let Some(prefix_len) = redaction_marker_prefix_len(&input[scan_from..]) {
+        scan_from += prefix_len;
+    }
+    input[scan_from..]
+        .find(is_secret_delim)
+        .map_or(input.len(), |off| scan_from + off)
+}
+
+fn find_unescaped_byte(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let mut idx = start;
+    let mut escaped = false;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == quote {
+            break;
+        }
+        idx += 1;
+    }
+    idx
+}
+
+fn redact_dhan_urls(input: &str) -> String {
+    const SCHEMES: [&str; 4] = ["https://", "http://", "wss://", "ws://"];
+    let mut result = String::with_capacity(input.len());
+    let mut remaining = input;
+    while let Some(sep_pos) = remaining.find("://") {
+        let bytes = remaining.as_bytes();
+        let matched = SCHEMES.iter().find_map(|scheme| {
+            let name = &scheme.as_bytes()[..scheme.len() - 3];
+            if sep_pos >= name.len() {
+                let start = sep_pos - name.len();
+                let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+                if left_ok && bytes[start..sep_pos].eq_ignore_ascii_case(name) {
+                    return Some(start);
+                }
+            }
+            None
+        });
+        let Some(url_start) = matched else {
+            result.push_str(&remaining[..sep_pos + 3]);
+            remaining = &remaining[sep_pos + 3..];
+            continue;
+        };
+        result.push_str(&remaining[..url_start]);
+        let scheme_end = (sep_pos - url_start) + 3;
+        remaining = &remaining[url_start..];
+        let url_end = remaining
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | '"' | '\'' | '<' | '>'))
+            .unwrap_or(remaining.len());
+        let url = &remaining[..url_end];
+        let after_scheme = &url[scheme_end..];
+        let auth_end = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..auth_end];
+        let rest_of_url = &after_scheme[auth_end..];
+        result.push_str(&url[..scheme_end]);
+        if let Some(at_pos) = authority.rfind('@') {
+            result.push_str("[REDACTED]@");
+            result.push_str(&authority[at_pos + 1..]);
+        } else {
+            result.push_str(authority);
+        }
+        if let Some(q_pos) = rest_of_url.find('?') {
+            result.push_str(&rest_of_url[..q_pos]);
+            result.push_str("?[REDACTED]");
+        } else {
+            result.push_str(rest_of_url);
+        }
+        remaining = &remaining[url_end..];
+    }
+    result.push_str(remaining);
+    result
+}
+
+fn redact_dhan_query_params(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut copy_from = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'=' {
+            i += 1;
+            continue;
+        }
+        let mut key_start = i;
+        while key_start > copy_from
+            && (bytes[key_start - 1].is_ascii_alphanumeric()
+                || bytes[key_start - 1] == b'_'
+                || bytes[key_start - 1] == b'-')
+        {
+            key_start -= 1;
+        }
+        let key = &input[key_start..i];
+        let left_ok = key_start == 0
+            || !(bytes[key_start - 1].is_ascii_alphanumeric() || bytes[key_start - 1] == b'_');
+        if !left_ok || !is_dhan_secret_key(key) {
+            i += 1;
+            continue;
+        }
+        let val_start = i + 1;
+        if let Some(marker_len) = redaction_marker_len(&input[val_start..]) {
+            i = val_start + marker_len;
+            continue;
+        }
+        let val_end = find_unquoted_token_end(input, val_start);
+        if val_end > val_start {
+            out.push_str(&input[copy_from..val_start]);
+            out.push_str("[REDACTED]");
+            copy_from = val_end;
+            i = val_end;
+        } else {
+            i = val_start;
+        }
+    }
+    out.push_str(&input[copy_from..]);
+    out
+}
+
+fn redact_dhan_json_fields(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut copy_from = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let close_key = find_unescaped_byte(bytes, i + 1, b'"');
+        if close_key >= bytes.len() {
+            break;
+        }
+        let key = &input[i + 1..close_key];
+        if is_dhan_secret_key(key) {
+            let mut j = close_key + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b':' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'"' {
+                    let val_start = j + 1;
+                    let val_end = find_unescaped_byte(bytes, val_start, b'"');
+                    out.push_str(&input[copy_from..val_start]);
+                    out.push_str("[REDACTED]");
+                    copy_from = val_end;
+                    i = if val_end < bytes.len() {
+                        val_end + 1
+                    } else {
+                        bytes.len()
+                    };
+                    continue;
+                } else if j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'-') {
+                    let val_start = j;
+                    let val_end = find_unquoted_token_end(input, val_start);
+                    out.push_str(&input[copy_from..val_start]);
+                    out.push_str("[REDACTED]");
+                    copy_from = val_end;
+                    i = val_end;
+                    continue;
+                } else if j < bytes.len()
+                    && redaction_marker_prefix_len(&input[j..]).is_some()
+                    && redaction_marker_len(&input[j..]).is_none()
+                {
+                    let val_end = find_unquoted_token_end(input, j);
+                    out.push_str(&input[copy_from..j]);
+                    out.push_str("[REDACTED]");
+                    copy_from = val_end;
+                    i = val_end;
+                    continue;
+                }
+            }
+        }
+        i = close_key;
+    }
+    out.push_str(&input[copy_from..]);
+    out
+}
+
+fn redact_dhan_header_fields(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut copy_from = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b':' {
+            i += 1;
+            continue;
+        }
+        if i + 2 < bytes.len() && bytes[i + 1] == b'/' && bytes[i + 2] == b'/' {
+            i += 3;
+            continue;
+        }
+        let mut key_end = i;
+        while key_end > copy_from && matches!(bytes[key_end - 1], b' ' | b'\t') {
+            key_end -= 1;
+        }
+        if key_end == 0 || bytes[key_end - 1] == b'"' {
+            i += 1;
+            continue;
+        }
+        let mut key_start = key_end;
+        while key_start > 0
+            && (bytes[key_start - 1].is_ascii_alphanumeric()
+                || bytes[key_start - 1] == b'-'
+                || bytes[key_start - 1] == b'_')
+        {
+            key_start -= 1;
+        }
+        let key = &input[key_start..key_end];
+        let left_ok = key_start == 0 || !matches!(bytes[key_start - 1], b'.' | b'/');
+        if !left_ok || !is_dhan_secret_key(key) {
+            i += 1;
+            continue;
+        }
+        let mut val_start = i + 1;
+        while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+            val_start += 1;
+        }
+        if val_start >= bytes.len() {
+            break;
+        }
+        // Multi-pair `Cookie:` / `Set-Cookie:` headers carry `;`- and space-separated
+        // pairs — redact through the end of the header line (`\r`/`\n`).
+        if key.eq_ignore_ascii_case("cookie") || key.eq_ignore_ascii_case("set-cookie") {
+            let line_end = input[val_start..]
+                .find(['\r', '\n'])
+                .map_or(input.len(), |off| val_start + off);
+            let slice = &input[val_start..line_end];
+            if slice.is_empty() || matches!(slice, "[REDACTED]" | "[REDACTED-JWT]") {
+                i = line_end;
+                continue;
+            }
+            out.push_str(&input[copy_from..val_start]);
+            out.push_str("[REDACTED]");
+            copy_from = line_end;
+            i = line_end;
+            continue;
+        }
+        if matches!(bytes[val_start], b'"' | b'\'') {
+            let quote = bytes[val_start];
+            let inner_start = val_start + 1;
+            let inner_end = find_unescaped_byte(bytes, inner_start, quote);
+            out.push_str(&input[copy_from..inner_start]);
+            out.push_str("[REDACTED]");
+            copy_from = inner_end;
+            i = if inner_end < bytes.len() {
+                inner_end + 1
+            } else {
+                bytes.len()
+            };
+            continue;
+        }
+        if let Some(marker_len) = redaction_marker_len(&input[val_start..]) {
+            i = val_start + marker_len;
+            continue;
+        }
+        let first_end = find_unquoted_token_end(input, val_start);
+        if first_end == val_start {
+            i = val_start;
+            continue;
+        }
+        let first_tok = &input[val_start..first_end];
+        if key.eq_ignore_ascii_case("authorization")
+            && ["bearer", "basic", "token", "apikey", "digest"]
+                .iter()
+                .any(|s| first_tok.eq_ignore_ascii_case(s))
+        {
+            let mut cred_start = first_end;
+            while cred_start < bytes.len() && matches!(bytes[cred_start], b' ' | b'\t') {
+                cred_start += 1;
+            }
+            if cred_start < bytes.len() {
+                // `Authorization: Digest ...` carries comma/space-separated parameters
+                // including `nonce="..."` and `response="..."` — redact through `\r`/`\n`.
+                if first_tok.eq_ignore_ascii_case("digest") {
+                    let cred_end = input[cred_start..]
+                        .find(['\r', '\n'])
+                        .map_or(input.len(), |off| cred_start + off);
+                    let slice = &input[cred_start..cred_end];
+                    if !slice.is_empty() && !matches!(slice, "[REDACTED]" | "[REDACTED-JWT]") {
+                        out.push_str(&input[copy_from..cred_start]);
+                        out.push_str("[REDACTED]");
+                        copy_from = cred_end;
+                    }
+                    i = cred_end;
+                    continue;
+                }
+                if let Some(marker_len) = redaction_marker_len(&input[cred_start..]) {
+                    i = cred_start + marker_len;
+                    continue;
+                }
+                let cred_end = find_unquoted_token_end(input, cred_start);
+                if cred_end > cred_start {
+                    out.push_str(&input[copy_from..cred_start]);
+                    out.push_str("[REDACTED]");
+                    copy_from = cred_end;
+                    i = cred_end;
+                    continue;
+                }
+            }
+            i = cred_start;
+            continue;
+        }
+        out.push_str(&input[copy_from..val_start]);
+        out.push_str("[REDACTED]");
+        copy_from = first_end;
+        i = first_end;
+    }
+    out.push_str(&input[copy_from..]);
+    out
+}
+
+fn redact_dhan_bearer_and_jwt(input: &str) -> String {
+    // Pass 1: opaque `Bearer <tok>` (idempotent on standalone markers; never
+    // allows `[REDACTED]REAL_SECRET` marker-prefix smuggling).
+    let bytes = input.as_bytes();
+    let mut mid = String::with_capacity(input.len());
+    let mut copy_from = 0;
+    let mut i = 0;
+    while i + 6 < bytes.len() {
+        if matches!(bytes[i], b'b' | b'B')
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
+            && matches!(bytes[i + 6], b' ' | b'\t')
+        {
+            let mut tok_start = i + 7;
+            while tok_start < bytes.len() && matches!(bytes[tok_start], b' ' | b'\t') {
+                tok_start += 1;
+            }
+            if let Some(marker_len) = redaction_marker_len(&input[tok_start..]) {
+                i = tok_start + marker_len;
+                continue;
+            }
+            let tok_end = find_unquoted_token_end(input, tok_start);
+            if tok_end > tok_start {
+                mid.push_str(&input[copy_from..tok_start]);
+                mid.push_str("[REDACTED]");
+                copy_from = tok_end;
+                i = tok_end;
+                continue;
+            }
+            i = tok_start;
+            continue;
+        }
+        i += 1;
+    }
+    mid.push_str(&input[copy_from..]);
+
+    // Pass 2: JWT-like tokens matching `sanitize::redact_jwt_like` (`eyJ` + >= 20
+    // chars of `[A-Za-z0-9._-%]`), catching percent-encoded (`%2E`) and truncated
+    // 2-segment tokens as well as full 3-segment JWTs.
+    const JWT_MIN_TAIL_LEN: usize = 20;
+    let mut out = String::with_capacity(mid.len());
+    let mut rest = mid.as_str();
+    while let Some(pos) = rest.find("eyJ") {
+        let (before, candidate) = rest.split_at(pos);
+        out.push_str(before);
+        let tail = &candidate[3..];
+        let run_len = tail
+            .find(|c: char| {
+                !(c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' || c == '%')
+            })
+            .unwrap_or(tail.len());
+        if run_len >= JWT_MIN_TAIL_LEN {
+            out.push_str("[REDACTED-JWT]");
+            rest = &tail[run_len..];
+        } else {
+            out.push_str("eyJ");
+            rest = tail;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Scrubs credentials (Dhan PIN, TOTP, clientId, JWTs, Bearer/header secrets,
+/// URL query params, and control characters) before any body/message text can
+/// land in CloudWatch logs or Lambda error responses.
+fn sanitize_dhan_error_body(body: &str) -> String {
+    if body.is_empty() {
+        return String::new();
+    }
+    let pre_headers = redact_dhan_header_fields(body);
+    let stripped: String = pre_headers.chars().filter(|c| !c.is_control()).collect();
+    let urls = redact_dhan_urls(&stripped);
+    let params = redact_dhan_query_params(&urls);
+    let json_redacted = redact_dhan_json_fields(&params);
+    let bearer_jwt = redact_dhan_bearer_and_jwt(&json_redacted);
+    redact_dhan_header_fields(&bearer_jwt)
+}
+
+/// Scrubs credentials and truncates an upstream body so a huge or hostile
+/// response cannot flood the logs or leak echoed PIN / TOTP / JWT / query
+/// parameters into CloudWatch Logs or Lambda errors.
 #[must_use]
 pub fn capture_body(body: &str, max_len: usize) -> String {
-    let trimmed = body.trim();
+    let sanitized = sanitize_dhan_error_body(body);
+    let trimmed = sanitized.trim();
     if trimmed.len() <= max_len {
         return trimmed.to_string();
     }
@@ -234,11 +727,11 @@ pub fn parse_mint_response(body: &str) -> Result<SecretString, MintError> {
     // Dhan's 200-with-error envelope. Checked FIRST — the body may carry both
     // an error status and an empty/absent token field.
     if parsed.get("status").and_then(serde_json::Value::as_str) == Some("error") {
-        let message = parsed
+        let raw_message = parsed
             .get("message")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("no message supplied");
-        return Err(MintError::DhanError(message.to_string()));
+        return Err(MintError::DhanError(capture_body(raw_message, 300)));
     }
 
     let token = parsed
@@ -1282,6 +1775,232 @@ mod tests {
         let body = "नमस्ते".repeat(100);
         let captured = capture_body(&body, 17);
         assert!(captured.ends_with("… [truncated]"));
+    }
+
+    #[test]
+    fn test_capture_body_and_dhan_error_scrub_pin_totp_jwt_and_query_params() {
+        // 1. Bare query-param echo (no scheme).
+        let query_echo = "bad params ?dhanClientId=1&pin=123456&totp=654321 failed";
+        let scrubbed_q = capture_body(query_echo, 300);
+        assert!(!scrubbed_q.contains("123456"), "PIN leaked: {scrubbed_q}");
+        assert!(!scrubbed_q.contains("654321"), "TOTP leaked: {scrubbed_q}");
+        assert!(
+            !scrubbed_q.contains("dhanClientId=1"),
+            "dhanClientId leaked: {scrubbed_q}"
+        );
+        assert!(scrubbed_q.contains("pin=[REDACTED]"), "{scrubbed_q}");
+        assert!(scrubbed_q.contains("totp=[REDACTED]"), "{scrubbed_q}");
+
+        // 2. JSON string & numeric field echo.
+        let json_echo = concat!(
+            r#"{"p"#,
+            r#"in":"123456","totp":"654321","dhanClientId":"998877","error":"bad"}"#
+        );
+        let scrubbed_json = capture_body(json_echo, 300);
+        assert!(!scrubbed_json.contains("123456"), "{scrubbed_json}");
+        assert!(!scrubbed_json.contains("654321"), "{scrubbed_json}");
+        assert!(!scrubbed_json.contains("998877"), "{scrubbed_json}");
+        assert!(
+            scrubbed_json.contains("\"error\":\"bad\""),
+            "{scrubbed_json}"
+        );
+
+        let json_num = r#"{"pin":123456,"totp":654321}"#;
+        let scrubbed_num = capture_body(json_num, 300);
+        assert!(!scrubbed_num.contains("123456"), "{scrubbed_num}");
+        assert!(!scrubbed_num.contains("654321"), "{scrubbed_num}");
+
+        // 3. Full URL + JWT + Bearer echo.
+        let jwt = concat!(
+            "eyJhbGciOiJIUzI1NiJ9",
+            ".eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+            ".fakeSig123456"
+        );
+        let url_jwt = format!(
+            "https://auth.dhan.co/app/generateAccessToken?dhanClientId=1&pin=123456&totp=654321 Bearer opaque_tok_99 {jwt}"
+        );
+        let scrubbed_url = capture_body(&url_jwt, 300);
+        assert!(!scrubbed_url.contains("123456"), "{scrubbed_url}");
+        assert!(!scrubbed_url.contains("654321"), "{scrubbed_url}");
+        assert!(!scrubbed_url.contains("opaque_tok_99"), "{scrubbed_url}");
+        assert!(!scrubbed_url.contains("fakeSig123456"), "{scrubbed_url}");
+
+        // 4. parse_mint_response routes MintError::DhanError through the same scrubber.
+        let err_msg = concat!(
+            r#"rejected ?dhanClientId=1&pin=123456&totp=654321 {"p"#,
+            r#"in":"123456","totp":"654321"}"#
+        );
+        let err_payload = serde_json::json!({
+            "status": "error",
+            "message": err_msg
+        })
+        .to_string();
+        match parse_mint_response(&err_payload) {
+            Err(MintError::DhanError(msg)) => {
+                assert!(!msg.contains("123456"), "DhanError leaked PIN: {msg}");
+                assert!(!msg.contains("654321"), "DhanError leaked TOTP: {msg}");
+                assert!(
+                    !msg.contains("dhanClientId=1"),
+                    "DhanError leaked clientId: {msg}"
+                );
+            }
+            other => panic!("expected DhanError, got {:?}", other.map(|_| "<token>")),
+        }
+    }
+
+    #[test]
+    fn test_wave42_capture_body_idempotence_control_split_cookies_digest_and_jwt_variants() {
+        // 1. Control-char-split headers must never leak their tail or corrupt markers.
+        let split_pin = capture_body("PIN: 12\r\n3456", 300);
+        assert_eq!(split_pin, "PIN: [REDACTED]");
+        assert_eq!(capture_body(&split_pin, 300), split_pin);
+
+        let split_jwt_hdr = capture_body("access-token: eyJaaa\nbbb.ccc.ddd", 300);
+        assert_eq!(split_jwt_hdr, "access-token: [REDACTED]");
+        assert_eq!(capture_body(&split_jwt_hdr, 300), split_jwt_hdr);
+
+        let split_basic = capture_body("Authorization: Basic dXNlc\njpwYXNz ok", 300);
+        assert_eq!(split_basic, "Authorization: Basic [REDACTED] ok");
+        assert_eq!(capture_body(&split_basic, 300), split_basic);
+
+        // 2. Redaction-marker prefix smuggling must never leak trailing secrets.
+        assert_eq!(
+            capture_body("Bearer [REDACTED]REAL_SECRET_TOK", 300),
+            "Bearer [REDACTED]"
+        );
+        assert_eq!(
+            capture_body("access-token: [REDACTED]REAL_SECRET_TOK", 300),
+            "access-token: [REDACTED]"
+        );
+        assert_eq!(
+            capture_body("access-token: [REDACTED-JWT]REAL_SECRET_TOK", 300),
+            "access-token: [REDACTED]"
+        );
+        assert_eq!(
+            capture_body("Authorization: Basic [REDACTED]REAL_SECRET_TOK ok", 300),
+            "Authorization: Basic [REDACTED] ok"
+        );
+        assert_eq!(
+            capture_body("pin=[REDACTED]998877&ok=1", 300),
+            "pin=[REDACTED]&ok=1"
+        );
+
+        // 3. Double-capture_body idempotence (no `[REDACTED]]` corruption).
+        let fixture_jwt = concat!(
+            "eyJhbGciOiJIUzI1NiJ9",
+            ".eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+            ".fakeSig123456"
+        );
+        for sample in [
+            "PIN: 123456",
+            "pin=123456&totp=654321",
+            "access-token: secret_tok_xyz",
+            "access-token: [REDACTED], ok",
+            "Bearer opaque_tok_99",
+            "Bearer [REDACTED-JWT] ok",
+            "Authorization: Basic dXNlcjpwYXNz",
+            "Authorization: Digest username=\"u\", realm=\"api\", nonce=\"N1\", response=\"SECRET_RESP\"",
+            "Cookie: a=1; session=SECRET_COOKIE_2",
+            "Set-Cookie: sid=SECRET_1; HttpOnly; token=SECRET_2",
+            fixture_jwt,
+        ] {
+            let once = capture_body(sample, 300);
+            let twice = capture_body(&once, 300);
+            assert!(
+                !once.contains("[REDACTED]]"),
+                "corrupted marker on first pass: {sample:?} -> {once:?}"
+            );
+            assert_eq!(
+                twice, once,
+                "capture_body must be idempotent for {sample:?}"
+            );
+        }
+
+        // 4. All new secret keys in JSON and header forms are scrubbed.
+        let fixture_json = concat!(
+            r#"{"cookie":"sid=abc","set-cookie":"sid=def","x-control-key":"ctrl_88","#,
+            r#""x-telegram-bot-api-secret-token":"tg_99","dhan_p"#,
+            r#"in":"111222","dhan-p"#,
+            r#"in":"333444","totp_sec"#,
+            r#"ret":"JBSWY3DPEHPK3PXP","totp-secret":"ABCDEF123456"}"#
+        );
+        let scrubbed_json = capture_body(fixture_json, 300);
+        for leaked in [
+            "sid=abc",
+            "sid=def",
+            "ctrl_88",
+            "tg_99",
+            "111222",
+            "333444",
+            "JBSWY3DPEHPK3PXP",
+            "ABCDEF123456",
+        ] {
+            assert!(
+                !scrubbed_json.contains(leaked),
+                "JSON secret {leaked} leaked: {scrubbed_json}"
+            );
+        }
+
+        let hdrs = "X-Control-Key: ctrl_hdr_88\r\nX-Telegram-Bot-Api-Secret-Token: tg_hdr_99\r\n\
+                    dhan-pin: 555666\r\ntotp-secret: TOTPSEC999";
+        let scrubbed_hdrs = capture_body(hdrs, 300);
+        for leaked in ["ctrl_hdr_88", "tg_hdr_99", "555666", "TOTPSEC999"] {
+            assert!(
+                !scrubbed_hdrs.contains(leaked),
+                "header secret {leaked} leaked: {scrubbed_hdrs}"
+            );
+        }
+
+        // 5. Multi-pair Cookie / Set-Cookie and Authorization: Digest redact through CRLF.
+        let cookie_multi = capture_body(
+            "Cookie: a=1; session=SECRET_COOKIE_2; csrf=SECRET_CSRF\r\nHost: api.dhan.co",
+            300,
+        );
+        for leaked in ["a=1", "SECRET_COOKIE_2", "SECRET_CSRF"] {
+            assert!(
+                !cookie_multi.contains(leaked),
+                "Cookie leaked {leaked}: {cookie_multi}"
+            );
+        }
+        assert_eq!(capture_body(&cookie_multi, 300), cookie_multi);
+
+        let set_cookie_multi = capture_body(
+            "Set-Cookie: sid=SECRET_1; Path=/; HttpOnly; extra=SECRET_2\r\nX-Req: 1",
+            300,
+        );
+        for leaked in ["SECRET_1", "SECRET_2"] {
+            assert!(
+                !set_cookie_multi.contains(leaked),
+                "Set-Cookie leaked {leaked}: {set_cookie_multi}"
+            );
+        }
+        assert_eq!(capture_body(&set_cookie_multi, 300), set_cookie_multi);
+
+        let digest_multi = capture_body(
+            "Authorization: Digest username=\"admin\", realm=\"api\", nonce=\"SECRET_NONCE\", response=\"SECRET_HASH\"\r\nHost: api.dhan.co",
+            300,
+        );
+        for leaked in ["admin", "SECRET_NONCE", "SECRET_HASH"] {
+            assert!(
+                !digest_multi.contains(leaked),
+                "Digest auth leaked {leaked}: {digest_multi}"
+            );
+        }
+        assert_eq!(digest_multi, "Authorization: Digest [REDACTED]");
+        assert_eq!(capture_body(&digest_multi, 300), digest_multi);
+
+        // 6. Percent-encoded (`%2E`) and truncated 2-segment `eyJ...` JWTs are redacted.
+        let pct_jwt = capture_body(
+            "echo eyJhbGciOiJIUzI1NiJ9%2EeyJzdWIiOiIxMjM0NTY3ODkwIn0%2EsecretSig end",
+            300,
+        );
+        assert_eq!(pct_jwt, "echo [REDACTED-JWT] end");
+
+        let two_seg_jwt = capture_body(
+            "truncated eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0 end",
+            300,
+        );
+        assert_eq!(two_seg_jwt, "truncated [REDACTED-JWT] end");
     }
 
     #[test]

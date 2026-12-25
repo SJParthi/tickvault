@@ -220,17 +220,32 @@ fn note_day(
     day: NaiveDate,
     from: NaiveDate,
 ) -> std::io::Result<()> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
     let path = day_file(dir, table, day);
     if path.exists() {
         return Ok(());
     }
     std::fs::create_dir_all(dir)?;
-    let tmp = path.with_extension("tmp");
-    let mut file = std::fs::File::create(&tmp)?;
-    file.write_all(from.format("%Y-%m-%d").to_string().as_bytes())?;
-    file.sync_all()?;
-    std::fs::rename(&tmp, &path)?;
-    std::fs::File::open(dir)?.sync_all()
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("raw-only");
+    let tmp = dir.join(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
+    let written = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(from.format("%Y-%m-%d").to_string().as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, &path)?;
+        std::fs::File::open(dir)?.sync_all()
+    })();
+    if written.is_err() {
+        drop(std::fs::remove_file(&tmp));
+    }
+    written
 }
 
 /// Records every IST day of `[first_seq, last_seq]` before the first batch of

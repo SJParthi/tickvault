@@ -42,6 +42,8 @@ use serde::{Deserialize, Serialize};
 pub const OWNER_CONTROL_PATH: &str = "data/state/owner-control.json";
 /// Strategies (by recipe name) one process can tell apart.
 pub const MAX_STRATEGY_SLOTS: usize = 32;
+/// Maximum distinct paused strategy records kept in [`ControlDoc::paused`].
+pub(crate) const MAX_PAUSED_RECORDS: usize = 64;
 /// Longest strategy name accepted.
 pub const MAX_RECIPE_NAME_BYTES: usize = 64;
 /// Longest request id accepted.
@@ -57,6 +59,8 @@ const DOC_VERSION: u32 = 1;
 const NANOS_PER_SEC: i64 = 1_000_000_000;
 /// A gate value no decision time can reach.
 const BLOCKED: i64 = i64::MAX;
+/// Empty sentinel for `close_from`, avoiding aliasing with timestamp `0`.
+const NO_CLOSE_PENDING: i64 = i64::MIN;
 
 /// Why an entry is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,7 +308,7 @@ pub struct OwnerControl {
     slot_names: [OnceLock<String>; MAX_STRATEGY_SLOTS],
     /// Slots whose strategy a chain in this process runs.
     slot_running: [AtomicBool; MAX_STRATEGY_SLOTS],
-    /// The instant of an unfinished close-everything, `0` for none.
+    /// The instant of an unfinished close-everything, [`NO_CLOSE_PENDING`] for none.
     close_from: AtomicI64,
     seq: AtomicU64,
     /// A stop is in force and its halt message has gone out.
@@ -338,7 +342,7 @@ impl OwnerControl {
             slot_gates: [const { AtomicI64::new(0) }; MAX_STRATEGY_SLOTS],
             slot_names: [const { OnceLock::new() }; MAX_STRATEGY_SLOTS],
             slot_running: [const { AtomicBool::new(false) }; MAX_STRATEGY_SLOTS],
-            close_from: AtomicI64::new(0),
+            close_from: AtomicI64::new(NO_CLOSE_PENDING),
             seq: AtomicU64::new(0),
             stop_told: AtomicBool::new(false),
             unsaved: AtomicBool::new(false),
@@ -393,9 +397,13 @@ impl OwnerControl {
                 };
             }
         }
-        // A name past the last slot cannot be blocked by itself: stop all.
-        let paused: Vec<String> = inner.doc.paused.iter().map(|p| p.recipe.clone()).collect();
-        if paused.iter().any(|r| self.strategy_slot(r).is_none()) && inner.doc.stop.is_none() {
+        // More paused names on disk than `MAX_PAUSED_RECORDS` (or more slots
+        // occupied than `MAX_STRATEGY_SLOTS`): fail closed by stopping all
+        // without burning `OnceLock` slots for non-running recipes.
+        if (self.occupied_slots() > MAX_STRATEGY_SLOTS
+            || inner.doc.paused.len() > MAX_PAUSED_RECORDS)
+            && inner.doc.stop.is_none()
+        {
             inner.doc.stop = Some(StopRecord {
                 since_ist_ns: now_ist_ns,
                 cause: "too_many_paused_strategies".to_owned(),
@@ -414,12 +422,38 @@ impl OwnerControl {
         self.enabled.load(Ordering::Acquire)
     }
 
+    /// Read-only slot lookup that NEVER claims a `OnceLock` slot. O(slots).
+    fn find_slot(&self, recipe: &str) -> Option<usize> {
+        self.slot_names
+            .iter()
+            .position(|name| name.get().is_some_and(|n| n == recipe))
+    }
+
+    /// Number of currently occupied strategy slots. O(slots).
+    fn occupied_slots(&self) -> usize {
+        self.slot_names.iter().filter(|n| n.get().is_some()).count()
+    }
+
     /// The slot of strategy `recipe`, taking a free one on first use. `None`
     /// when all [`MAX_STRATEGY_SLOTS`] are taken by other names. O(slots),
     /// cold: once per chain start and per paper order in the runtime.
     pub fn strategy_slot(&self, recipe: &str) -> Option<usize> {
+        if let Some(i) = self.find_slot(recipe) {
+            return Some(i);
+        }
+        // Bind the slot under `inner` so any pause already recorded in
+        // `doc.paused` (e.g., before this strategy started) is copied into
+        // `slot_gates[i]` before the slot index is returned.
+        let inner = self.lock();
         for (i, name) in self.slot_names.iter().enumerate() {
             if name.get_or_init(|| recipe.to_owned()) == recipe {
+                let paused = inner.doc.paused.iter().any(|p| p.recipe == recipe);
+                let value = if paused {
+                    BLOCKED
+                } else {
+                    inner.slot_open_from[i]
+                };
+                self.slot_gates[i].store(value, Ordering::Release);
                 return Some(i);
             }
         }
@@ -511,7 +545,7 @@ impl OwnerControl {
     #[inline]
     #[must_use]
     pub fn close_pending(&self) -> Option<i64> {
-        Some(self.close_from.load(Ordering::Acquire)).filter(|at| *at != 0)
+        Some(self.close_from.load(Ordering::Acquire)).filter(|at| *at != NO_CLOSE_PENDING)
     }
 
     /// Whether a change still has to reach the disk. One load.
@@ -669,10 +703,13 @@ impl OwnerControl {
                 if !valid_token(recipe, MAX_RECIPE_NAME_BYTES) {
                     return Err(Refusal::BadStrategyName);
                 }
-                if self.strategy_slot(recipe).is_none() {
+                if self.find_slot(recipe).is_none() && self.occupied_slots() >= MAX_STRATEGY_SLOTS {
                     return Err(Refusal::TooManyStrategies);
                 }
                 if !next.paused.iter().any(|p| p.recipe == *recipe) {
+                    if next.paused.len() >= MAX_PAUSED_RECORDS {
+                        return Err(Refusal::TooManyStrategies);
+                    }
                     next.paused.push(PauseRecord {
                         recipe: recipe.clone(),
                         since_ist_ns: now_ist_ns,
@@ -691,8 +728,10 @@ impl OwnerControl {
                 let close_dropped = next.close.as_ref().is_some_and(|c| c.outcome.is_none());
                 next.stop = None;
                 next.close = None;
-                self.commit_release(&mut inner, next, |i| i.all_open_from = now_ist_ns)
-                    .map(|a| Applied { close_dropped, ..a })
+                self.commit_release(&mut inner, next, |i| {
+                    i.all_open_from = i.all_open_from.max(now_ist_ns);
+                })
+                .map(|a| Applied { close_dropped, ..a })
             }
             Action::Unpause { recipe, seq } => {
                 if !valid_token(recipe, MAX_RECIPE_NAME_BYTES) {
@@ -705,10 +744,10 @@ impl OwnerControl {
                     return Err(Refusal::NotStopped);
                 };
                 next.paused.remove(at);
-                let slot = self.strategy_slot(recipe);
+                let slot = self.find_slot(recipe);
                 self.commit_release(&mut inner, next, |i| {
                     if let Some(from) = slot.and_then(|s| i.slot_open_from.get_mut(s)) {
-                        *from = now_ist_ns;
+                        *from = (*from).max(now_ist_ns);
                     }
                 })
             }
@@ -799,7 +838,7 @@ impl OwnerControl {
             .close
             .as_ref()
             .filter(|c| c.outcome.is_none())
-            .map_or(0, |c| c.requested_ist_ns);
+            .map_or(NO_CLOSE_PENDING, |c| c.requested_ist_ns);
         self.close_from.store(close, Ordering::Release);
         self.unsaved.store(inner.unsaved, Ordering::Release);
         let told = doc.stop.as_ref().is_some_and(|s| s.untold_seq.is_none());
@@ -866,9 +905,16 @@ pub fn read_doc(path: &Path) -> LoadedDoc {
 /// Any step failed; the old file may or may not still be there.
 pub fn write_doc(path: &Path, doc: &ControlDoc) -> io::Result<()> {
     let json = serde_json::to_string(doc)?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no parent folder"))?;
+    let parent = match path.parent() {
+        Some(p) if p.as_os_str().is_empty() => Path::new("."),
+        Some(p) => p,
+        None => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "no parent folder",
+            ));
+        }
+    };
     std::fs::create_dir_all(parent)?;
     let tmp = path.with_extension("json.tmp");
     let mut f = std::fs::File::create(&tmp)?;

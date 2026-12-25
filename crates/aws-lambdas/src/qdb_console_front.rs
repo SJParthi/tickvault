@@ -1588,7 +1588,7 @@ mod tests {
             back::SQL_ALLOWED_PREFIXES,
             ["select", "show", "explain", "with"]
         );
-        assert_eq!(back::SQL_BANNED.len(), 30);
+        assert_eq!(back::SQL_BANNED.len(), 31);
         for (q, opctl_verdict) in sql_corpus() {
             assert_eq!(
                 is_safe_sql(&q),
@@ -1745,6 +1745,11 @@ mod tests {
         corpus.push(("select * from long_sequence(1000000)".to_string(), false));
         corpus.push((
             "select * from read_parquet('/etc/passwd')".to_string(),
+            false,
+        ));
+        corpus.push(("select * from parquet_metadata('x')".to_string(), false));
+        corpus.push((
+            r#"SELECT 1 AS "'", flush_query_cache(), 1 AS "'""#.to_string(),
             false,
         ));
         corpus.push(("select touch(select * from ticks)".to_string(), false));

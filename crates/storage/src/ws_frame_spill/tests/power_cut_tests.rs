@@ -196,6 +196,7 @@ fn test_power_cut_loses_only_the_last_sync_interval() {
                 RecordCounts {
                     persisted: &spill.persisted_total,
                     flushed: &spill.flushed_total,
+                    drop_critical: &spill.drop_critical,
                 },
                 &spill.stop,
                 &spill.queued_bytes,

@@ -32,7 +32,7 @@
 //! `PASS_INTERVAL_SECS` outside 09:00-15:50 IST, lists one small folder and
 //! does O(waiting positions) work.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -44,6 +44,7 @@ use tickvault_common::constants::{
 };
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::expiry_settlement_config::ExpirySettlementConfig;
+use tickvault_common::trading_calendar::TradingCalendar;
 use tickvault_common::types::ExchangeSegment;
 use tickvault_storage::live_order_events_persistence::{
     LIVE_ORDER_EVENTS_FEED_DHAN, LiveOrderEvent, LiveOrderEventKind, LiveOrderMode, LiveOrderSide,
@@ -257,10 +258,11 @@ pub(crate) fn spawn(
         let facts = StoredFacts {
             exec_url: format!("http://{}:{}/exec", db.host, db.http_port),
         };
+        let calendar = TradingCalendar::from_app_config(&config).ok();
         let mut memo = Memo::default();
         loop {
             let now = crate::live_fill::wall_ist_ns();
-            if pass_allowed(now) {
+            if pass_allowed_on(calendar.as_ref(), now) {
                 let sender = events.as_ref().and_then(mpsc::WeakSender::upgrade);
                 let cfg = &config.expiry_settlement;
                 run_pass(&dir, cfg, &facts, sender.as_ref(), now, &mut memo).await;
@@ -291,12 +293,37 @@ pub(crate) fn days_changed_within(safety_file: &Path, days: u64) -> Vec<NaiveDat
     )
 }
 
-/// Outside the capture window and the minutes its last candles need. O(1).
+/// Outside the capture window (including Muhurat evening sessions) and the
+/// minutes its last candles need. O(1).
+#[cfg(test)]
 fn pass_allowed(now_ist_nanos: i64) -> bool {
-    let secs = now_ist_nanos.div_euclid(NANOS_PER_SEC).rem_euclid(DAY_SECS);
+    pass_allowed_on(None, now_ist_nanos)
+}
+
+/// [`pass_allowed`] against an explicit [`TradingCalendar`] (falling back to
+/// the process-installed calendar when `None`). Pure, O(1).
+fn pass_allowed_on(calendar: Option<&TradingCalendar>, now_ist_nanos: i64) -> bool {
+    let ist_secs = now_ist_nanos.div_euclid(NANOS_PER_SEC);
+    let secs = ist_secs.rem_euclid(DAY_SECS);
     let busy = i64::from(TICK_PERSIST_START_SECS_OF_DAY_IST)
         ..i64::from(TICK_PERSIST_END_SECS_OF_DAY_IST + AFTER_CLOSE_WAIT_SECS);
-    !busy.contains(&secs)
+    if busy.contains(&secs) {
+        return false;
+    }
+    let muhurat = date_of(ist_secs.div_euclid(DAY_SECS)).and_then(|date| {
+        calendar.map_or_else(
+            || tickvault_common::market_hours::installed_muhurat_session_secs(date),
+            |cal| cal.muhurat_session_secs(date),
+        )
+    });
+    if let Some((start, end)) = muhurat {
+        let muhurat_busy = i64::from(start).saturating_sub(900)
+            ..i64::from(end).saturating_add(i64::from(AFTER_CLOSE_WAIT_SECS));
+        if muhurat_busy.contains(&secs) {
+            return false;
+        }
+    }
+    true
 }
 
 /// What a pass reads from outside this module.
@@ -351,10 +378,53 @@ impl Facts for StoredFacts {
     }
 }
 
+/// `(file_len, mtime_nanos)` fingerprint for a day's leftover file. O(1) stat.
+fn day_file_stamp(dir: &Path, day: NaiveDate) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(store::day_path(dir, day)).ok()?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Some((meta.len(), mtime_nanos))
+}
+
+/// Finished days keyed by `(file_len, mtime_nanos)` so an appended leftover
+/// position invalidates the cache in O(1) stat.
+#[derive(Debug, Default)]
+struct FinishedMemo(HashMap<NaiveDate, (u64, u128)>);
+
+impl FinishedMemo {
+    fn matches(&self, day: NaiveDate, stamp: Option<(u64, u128)>) -> bool {
+        let Some(stamp) = stamp else {
+            return false;
+        };
+        self.0.get(&day).copied() == Some(stamp)
+    }
+
+    fn insert(&mut self, day: NaiveDate, stamp: (u64, u128)) {
+        self.0.insert(day, stamp);
+    }
+
+    fn remove(&mut self, day: &NaiveDate) {
+        self.0.remove(day);
+    }
+
+    #[cfg(test)]
+    fn contains(&self, day: &NaiveDate) -> bool {
+        self.0.contains_key(day)
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 /// What this process has already finished or said.
 #[derive(Debug, Default)]
 struct Memo {
-    finished: HashSet<NaiveDate>,
+    finished: FinishedMemo,
     told: HashSet<NaiveDate>,
 }
 
@@ -614,7 +684,8 @@ async fn run_pass<F: Facts + Sync>(
     };
     let today = date_of(now_ist_nanos.div_euclid(NANOS_PER_SEC * DAY_SECS));
     for day in days {
-        if memo.finished.contains(&day) {
+        let stamp = off_worker(|| day_file_stamp(dir, day));
+        if memo.finished.matches(day, stamp) {
             continue;
         }
         let mut held = match off_worker(|| store::load_day(dir, day)) {
@@ -655,9 +726,19 @@ async fn run_pass<F: Facts + Sync>(
             continue;
         }
         if held.positions.iter().all(Leftover::finished) {
-            memo.finished.insert(day);
-        } else if today.is_some_and(|t| t > day) && memo.told.insert(day) {
-            warn_still_waiting(&held);
+            let final_stamp = if held != before {
+                off_worker(|| day_file_stamp(dir, day))
+            } else {
+                stamp
+            };
+            if let Some(st) = final_stamp {
+                memo.finished.insert(day, st);
+            }
+        } else {
+            memo.finished.remove(&day);
+            if today.is_some_and(|t| t > day) && memo.told.insert(day) {
+                warn_still_waiting(&held);
+            }
         }
     }
 }
@@ -727,3 +808,212 @@ fn warn_still_waiting(held: &LeftoverDay) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod wave42_tests {
+    use super::*;
+    use crate::live_fill::strategy_books::{BookMember, REASON_FACTS_UNKNOWN, StrategyBooks};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tickvault_trading::brutex_host::InstrumentKey;
+
+    struct CountingFacts {
+        rows: Arc<Vec<ContractRow>>,
+        lookups: AtomicUsize,
+    }
+
+    impl Facts for CountingFacts {
+        fn contracts(&self, _day: NaiveDate) -> Option<Arc<Vec<ContractRow>>> {
+            self.lookups.fetch_add(1, Ordering::Relaxed);
+            Some(Arc::clone(&self.rows))
+        }
+
+        async fn traded(
+            &self,
+            _day: NaiveDate,
+            _security_id: u64,
+            _segment: ExchangeSegment,
+        ) -> Result<(i64, i64), String> {
+            Ok((10_000, 12_000))
+        }
+
+        async fn rows_saved(
+            &self,
+            _events: &mpsc::Sender<LiveOrderEvent>,
+            _lost_before: u64,
+        ) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn test_wave42_strategy_books_accepts_futures_and_expiry_settlement_stat_memo() {
+        // Part 1: StrategyBooks multi-strategy desk accepts NSE & BSE -FUT futures while
+        // still rejecting unparseable derivative labels as UNKNOWN_GROUP.
+        let members = [
+            BookMember {
+                name: "s1".to_owned(),
+                version: 1,
+                daily_loss_limit_rupees: 5_000,
+                entries_off: false,
+            },
+            BookMember {
+                name: "s2".to_owned(),
+                version: 1,
+                daily_loss_limit_rupees: 5_000,
+                entries_off: false,
+            },
+        ];
+        let universe = [
+            InstrumentKey {
+                security_id: 70_001,
+                exchange_segment: ExchangeSegment::NseFno.binary_code(),
+            },
+            InstrumentKey {
+                security_id: 70_002,
+                exchange_segment: ExchangeSegment::BseFno.binary_code(),
+            },
+            InstrumentKey {
+                security_id: 70_003,
+                exchange_segment: ExchangeSegment::NseFno.binary_code(),
+            },
+        ];
+        let books = StrategyBooks::new(
+            &members,
+            &universe,
+            |k| match k.security_id {
+                70_001 => Some("NIFTY-25Jun2026-FUT"),
+                70_002 => Some("SENSEX-25Jun2026-FUT"),
+                70_003 => Some("BAD_DERIV_LABEL"),
+                _ => None,
+            },
+            20_600,
+        );
+        assert_eq!(books.judge_entry(0, 0), Ok(()));
+        assert_eq!(books.judge_entry(1, 1), Ok(()));
+        assert_eq!(books.judge_entry(0, 2), Err(REASON_FACTS_UNKNOWN));
+
+        // Part 2: pass_allowed_on respects Muhurat evening sessions.
+        let cal = TradingCalendar::from_config(&tickvault_common::config::TradingConfig {
+            market_open_time: "09:00:00".to_owned(),
+            market_close_time: "15:30:00".to_owned(),
+            order_cutoff_time: "15:29:00".to_owned(),
+            data_collection_start: "09:00:00".to_owned(),
+            data_collection_end: "15:30:00".to_owned(),
+            timezone: "Asia/Kolkata".to_owned(),
+            max_orders_per_second: 10,
+            nse_holidays: vec![],
+            muhurat_trading_dates: vec![tickvault_common::config::MuhuratTradingEntry {
+                date: "2026-11-08".to_owned(),
+                name: "Synthetic Muhurat".to_owned(),
+                session_start_ist: "18:15".to_owned(),
+                session_end_ist: "19:15".to_owned(),
+            }],
+            nse_mock_trading_dates: vec![],
+        })
+        .expect("calendar");
+        let muhurat_day = NaiveDate::from_ymd_opt(2026, 11, 8).expect("date");
+        let day_ord = muhurat_day
+            .signed_duration_since(NaiveDate::default())
+            .num_days();
+        let at = |sod: i64| (day_ord * DAY_SECS + sod) * NANOS_PER_SEC;
+        // Before Muhurat pre-open (17:59 IST = 64_740): allowed.
+        assert!(pass_allowed_on(Some(&cal), at(64_740)));
+        // During Muhurat pre-open / trading / post-close wait (18:00..19:20 IST): blocked.
+        assert!(!pass_allowed_on(Some(&cal), at(64_800)));
+        assert!(!pass_allowed_on(Some(&cal), at(66_000)));
+        assert!(!pass_allowed_on(Some(&cal), at(69_599)));
+        // After Muhurat close + AFTER_CLOSE_WAIT_SECS (19:20 IST = 69_600): allowed.
+        assert!(pass_allowed_on(Some(&cal), at(69_600)));
+
+        // Part 3: Stat-keyed FinishedMemo skips unchanged finished day in O(1) stat, and
+        // immediately invalidates when another leftover position is appended to the same file.
+        let dir = std::env::temp_dir().join(format!("tv-w42-expiry-settle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let day = NaiveDate::from_ymd_opt(2026, 6, 18).expect("date");
+        let now_ns = (day.signed_duration_since(NaiveDate::default()).num_days() * DAY_SECS
+            + 70_000)
+            * NANOS_PER_SEC;
+        let first = Leftover {
+            security_id: 101,
+            segment: ExchangeSegment::NseFno,
+            net_shares: 75,
+            lot_size: 75,
+            entry_value_paise: 100_000,
+            contract: None,
+            traded: None,
+            state: LeftoverState::Saved,
+            waiting_row_sent: false,
+            final_row_sent: false,
+        };
+        store::add_to_day(&dir, day, now_ns, vec![first]).expect("add first");
+
+        // Contract 101 expires in the future (RunsOn -> immediately finished); contract 102 is a future (Refused).
+        let rows = Arc::new(vec![
+            ContractRow {
+                i: 101,
+                x: "NSE".to_owned(),
+                c: "OPTIDX".to_owned(),
+                e: 20260625,
+                s: 2_500_000,
+                l: "CE".to_owned(),
+                u: "NIFTY".to_owned(),
+                z: 75,
+            },
+            ContractRow {
+                i: 102,
+                x: "NSE".to_owned(),
+                c: "FUTIDX".to_owned(),
+                e: 20260618,
+                s: 0,
+                l: String::new(),
+                u: "NIFTY".to_owned(),
+                z: 75,
+            },
+        ]);
+        let facts = CountingFacts {
+            rows,
+            lookups: AtomicUsize::new(0),
+        };
+        let cfg = ExpirySettlementConfig::default();
+        let (tx, _rx) = mpsc::channel(16);
+        let mut memo = Memo::default();
+
+        // Pass 1 settles 101 as RunsOn and caches (file_len, mtime_nanos).
+        run_pass(&dir, &cfg, &facts, Some(&tx), now_ns, &mut memo).await;
+        assert!(memo.finished.contains(&day));
+        assert_eq!(facts.lookups.load(Ordering::Relaxed), 1);
+
+        // Pass 2 sees unchanged stat -> O(1) skip (no contract reload).
+        run_pass(&dir, &cfg, &facts, Some(&tx), now_ns, &mut memo).await;
+        assert_eq!(facts.lookups.load(Ordering::Relaxed), 1);
+
+        // Append a second leftover position to the SAME day file -> file_len/mtime changes!
+        let second = Leftover {
+            security_id: 102,
+            segment: ExchangeSegment::NseFno,
+            net_shares: 75,
+            lot_size: 75,
+            entry_value_paise: 100_000,
+            contract: None,
+            traded: None,
+            state: LeftoverState::Saved,
+            waiting_row_sent: false,
+            final_row_sent: false,
+        };
+        store::add_to_day(&dir, day, now_ns + 1_000, vec![second]).expect("add second");
+
+        // Pass 3 detects changed stat, reloads, settles position 102, and re-caches new stamp.
+        run_pass(&dir, &cfg, &facts, Some(&tx), now_ns, &mut memo).await;
+        assert_eq!(facts.lookups.load(Ordering::Relaxed), 2);
+        let reloaded = store::load_day(&dir, day).expect("load");
+        assert_eq!(reloaded.positions.len(), 2);
+        assert!(reloaded.positions.iter().all(Leftover::finished));
+        assert!(memo.finished.contains(&day));
+
+        // Pass 4 skips again with the new stamp.
+        run_pass(&dir, &cfg, &facts, Some(&tx), now_ns, &mut memo).await;
+        assert_eq!(facts.lookups.load(Ordering::Relaxed), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

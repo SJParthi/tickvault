@@ -1924,7 +1924,11 @@ fn segments_without_copy_with(
     is_open: &dyn Fn(&Path) -> bool,
 ) -> std::io::Result<RawCopyGap> {
     let mut gap = RawCopyGap::default();
-    for scan in wal_scan_dirs(wal_dir) {
+    // Scan in reverse lifecycle order (archive -> settling/unreadable ->
+    // settling -> replaying -> wal_dir) so a concurrent forward move from an
+    // earlier stage to a later stage cannot jump past the scan and hide an
+    // uncopied segment.
+    for scan in wal_scan_dirs(wal_dir).into_iter().rev() {
         let entries = match std::fs::read_dir(&scan.dir) {
             Ok(entries) => entries,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,

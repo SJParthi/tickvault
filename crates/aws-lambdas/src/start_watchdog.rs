@@ -1313,6 +1313,19 @@ with no keep-alive, and my stop attempt FAILED. Press \
         }));
     }
 
+    // 2026-11-07 (review of the holiday fixes) + Wave-42: check the compiled
+    // NSE calendar BEFORE the running/late-start branch so (a) a manual start
+    // on a weekday NSE holiday never triggers a false `LAMBDA-START-01` alert,
+    // and (b) a stopped box on a holiday never self-starts even if the holiday
+    // marker write failed.
+    if !crate::nse_calendar::is_nse_trading_day_at(now) {
+        info!(state = %state, "check — not an NSE trading day; no self-start, no late-start page");
+        return Ok(json!({
+            "mode": "check", "state": state, "alerted": false, "self_started": false,
+            "skipped": "non_trading_day"
+        }));
+    }
+
     if state == "running" {
         // Late-start detection: only meaningful inside the scheduled check
         // window (03:00-04:00 UTC). A manual `mode=check` at another hour
@@ -1346,18 +1359,6 @@ for AWS-StartEC2Instance, and the EventBridge rule's FailedInvocations."
         info!("check OK — instance is running; staying silent");
         return Ok(json!({
             "mode": "check", "state": state, "alerted": false, "self_started": false
-        }));
-    }
-
-    // 2026-11-07 (review of the holiday fixes): on a weekday NSE holiday the
-    // box is meant to be stopped, so a missing holiday marker (the gate's
-    // marker write failed, or the 08:30 start never ran) must not start it
-    // here and page. The compiled calendar decides first, as the ping does.
-    if !crate::nse_calendar::is_nse_trading_day_at(now) {
-        info!(state = %state, "check — not an NSE trading day; no self-start, no page");
-        return Ok(json!({
-            "mode": "check", "state": state, "alerted": false, "self_started": false,
-            "skipped": "non_trading_day"
         }));
     }
 
@@ -4117,6 +4118,101 @@ mod tests {
         .expect("run_watchdog");
         assert_eq!(out["stopped"], json!(true));
         assert_eq!(ec2.stop_calls.borrow().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_wave42_budget_stop_latch_72h_and_digest_day3_and_holiday_watchdog() {
+        // 1. budget_stop_latch & budget_killswitch agree on 72h lag (UTC days 1-3).
+        assert_eq!(
+            crate::budget_stop_latch::KILLSWITCH_NOTIFICATION_LAG_HOURS,
+            72
+        );
+        assert_eq!(
+            crate::budget_stop_latch::killswitch_billing_month(utc(2026, 10, 3, 23, 59)),
+            "2026-09"
+        );
+        assert_eq!(
+            crate::budget_stop_latch::killswitch_billing_month(utc(2026, 10, 4, 0, 0)),
+            "2026-10"
+        );
+        assert_eq!(
+            crate::budget_killswitch::notice_for_an_ended_month(
+                utc(2026, 12, 3, 23, 0),
+                utc(2026, 12, 3, 23, 30),
+            )
+            .as_deref(),
+            Some("2026-11")
+        );
+        assert_eq!(
+            crate::budget_killswitch::notice_for_an_ended_month(
+                utc(2026, 12, 4, 0, 0),
+                utc(2026, 12, 4, 0, 15),
+            ),
+            None
+        );
+        let ended = crate::budget_killswitch::ended_month_payload(
+            "i-0test",
+            "2026-11",
+            "2026-12",
+            "notice body",
+        );
+        assert!(
+            ended.message.contains("from the 4th on"),
+            "ended-month message must say 'from the 4th on': {}",
+            ended.message
+        );
+
+        // 2. budget_digest suppresses red emoji and 100%+ percentage on UTC days 1-3
+        // when spend may still be last month's total; day 4+ renders red normally.
+        for day in 1..=3 {
+            let d = chrono::NaiveDate::from_ymd_opt(2027, 1, day).unwrap();
+            let (msg, _) = crate::budget_digest::render_digest(d, 63.0, Some(f64::from(day)));
+            assert!(
+                msg.starts_with("ℹ️ *AWS Cost — tickvault*"),
+                "day {day} must use neutral emoji: {msg}"
+            );
+            assert!(!msg.contains("🔴"), "day {day} must not show red: {msg}");
+            assert!(
+                !msg.contains("100%") && !msg.contains("117%"),
+                "day {day} must not show alarming percentage: {msg}"
+            );
+            assert!(
+                msg.contains("stop-budget_: pending (may still be last month's total)"),
+                "day {day} must mark stop-budget pending: {msg}"
+            );
+        }
+        let day4 = chrono::NaiveDate::from_ymd_opt(2027, 1, 4).unwrap();
+        let (msg_day4, _) = crate::budget_digest::render_digest(day4, 63.0, Some(4.0));
+        assert!(
+            msg_day4.starts_with("🔴 *AWS Cost — tickvault*"),
+            "day 4 over-budget must render red: {msg_day4}"
+        );
+
+        // 3. start_watchdog mode=check on a weekday NSE holiday (Tue 2026-11-10)
+        // when the box was manually started late (03:12 UTC = 08:42 IST) during
+        // the 03:15 UTC check window MUST NOT emit LAMBDA-START-01 or page.
+        let holiday_check_now = utc(2026, 11, 10, 3, 15);
+        assert!(!crate::nse_calendar::is_nse_trading_day_at(
+            holiday_check_now
+        ));
+        let holiday_manual_launch = utc(2026, 11, 10, 3, 12);
+        let sns = FakeSns::default();
+        let ec2 = FakeEc2::new(Some("running")).launch(holiday_manual_launch);
+        let out = run(
+            json!({"mode": "check"}),
+            &ec2,
+            &FakeSsm::raising(),
+            &sns,
+            holiday_check_now,
+        )
+        .await;
+        assert_eq!(out["alerted"], json!(false), "{out}");
+        assert_eq!(out["self_started"], json!(false), "{out}");
+        assert_eq!(out["skipped"], json!("non_trading_day"), "{out}");
+        assert!(
+            sns.published.borrow().is_empty(),
+            "manual start on NSE weekday holiday must never page"
+        );
     }
 }
 

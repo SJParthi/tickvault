@@ -300,27 +300,32 @@ fn muhurat_evening_bucket_not_sealed_at_1544() {
     );
 }
 
-/// PR23 review (2026-11-22) + Wave-32 F-3: the shipped 2026 shape, a DAYTIME
-/// Muhurat on a non-trading date (Sunday 2026-11-29, 14:05-15:40, wholly inside
-/// 09:00-15:45), gets the regular close seal at 15:49:05; a daytime Muhurat
-/// extending past 15:45 (2026-11-22, 14:30-16:00) keeps its configured window
-/// and seals at 16:04:05 without prematurely sealing `[14:30, 16:00)` buckets.
+/// PR23 review (2026-11-22) + Wave-32 F-3 + Wave-42 C2: a closed-day daytime
+/// Muhurat ending before 15:45 (Sunday 2026-11-29, 14:05-15:40) is its own
+/// session and seals 245 s after its own close at 15:44:05 (-> 16:40:00); a
+/// daytime Muhurat extending past 15:45 (2026-11-22, 14:30-16:00) keeps its
+/// configured window and seals at 16:04:05 without prematurely sealing
+/// `[14:30, 16:00)` buckets.
 #[test]
 fn test_regression_weekend_daytime_muhurat_gets_the_close_seal() {
     install_calendar();
     let (plan, missing) = ClosePlan::for_installed_calendar(ist_day(2026, 11, 29));
     assert!(!missing);
-    assert_eq!(plan.sessions().len(), 1, "2026-11-29: the regular session");
-    let watermark = secs(2026, 11, 29, 15, 39, 50);
-    assert_eq!(plan.cutoff(secs(2026, 11, 29, 15, 49, 4), watermark), 0);
     assert_eq!(
-        plan.cutoff(secs(2026, 11, 29, 15, 49, 5), watermark),
-        secs(2026, 11, 29, 16, 45, 0),
-        "2026-11-29: the close seal runs on a weekend daytime Muhurat"
+        plan.sessions(),
+        &[(secs(2026, 11, 29, 14, 5, 0), secs(2026, 11, 29, 15, 40, 0))],
+        "2026-11-29: closed-day 14:05-15:40 owns its own session"
+    );
+    let watermark = secs(2026, 11, 29, 15, 39, 50);
+    assert_eq!(plan.cutoff(secs(2026, 11, 29, 15, 44, 4), watermark), 0);
+    assert_eq!(
+        plan.cutoff(secs(2026, 11, 29, 15, 44, 5), watermark),
+        secs(2026, 11, 29, 16, 40, 0),
+        "2026-11-29: the close seal runs 245 s after its own 15:40 close"
     );
     assert_eq!(
         plan.cutoff(secs(2026, 11, 29, 15, 50, 0), secs(2026, 11, 29, 14, 20, 0)),
-        secs(2026, 11, 29, 16, 45, 0)
+        secs(2026, 11, 29, 16, 40, 0)
     );
 
     // Extended daytime Muhurat (14:30-16:00) overlaps [09:00, 15:45): merged

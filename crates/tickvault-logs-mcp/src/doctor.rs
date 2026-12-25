@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 
 use crate::config::{self, Ctx, Env, RealEnv};
 use crate::legacy_compat::legacy_tail_chars;
-use crate::tools::{http_client, run_with_timeout};
+use crate::tools::{local_http_client, run_with_timeout};
 
 /// The app rewrites its error summary every 60 s; older than this, it is the
 /// summary of an app that stopped.
@@ -99,6 +99,12 @@ impl Row {
     }
 }
 
+/// Maximum bytes read from `errors.summary.md` (2 MiB) so an oversized or
+/// corrupt summary file can never exhaust doctor's heap.
+const SUMMARY_MAX_BYTES: u64 = 2 * 1024 * 1024;
+/// Maximum bytes read from an HTTP health/probe response body (64 KiB).
+const HEALTH_BODY_MAX_BYTES: u64 = 64 * 1024;
+
 /// Runs a program in the repository folder and gives its exit code and output,
 /// or `None` when it could not be started or ran past its budget in seconds.
 type RunProgram<'a> = dyn Fn(&str, &[&str], u64) -> Option<(i64, String)> + 'a;
@@ -106,8 +112,33 @@ type RunProgram<'a> = dyn Fn(&str, &[&str], u64) -> Option<(i64, String)> + 'a;
 /// How the checks reach the outside world. Tests replace both.
 struct Probes<'a> {
     run: &'a RunProgram<'a>,
-    /// True when the address answered with a success status in time.
-    answers: &'a dyn Fn(&str) -> bool,
+    /// Returns the bounded response body when the address answered with a
+    /// success status in time, or `None` on transport/non-2xx failure.
+    get: &'a dyn Fn(&str) -> Option<String>,
+}
+
+/// True only when `/health` returned valid JSON whose top-level `"status"` is
+/// `"healthy"` or `"ok"` (never `"degraded"`, missing, or malformed).
+fn app_health_body_is_ok(body: &str) -> bool {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("status").and_then(Value::as_str).map(str::to_owned))
+        .is_some_and(|s| matches!(s.as_str(), "healthy" | "ok"))
+}
+
+/// Reads at most [`SUMMARY_MAX_BYTES`] from a regular summary file.
+fn read_summary_capped(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "summary path is not a regular file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(SUMMARY_MAX_BYTES).read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Every check of one run, in order.
@@ -148,9 +179,10 @@ impl Report {
             out.push_str(&format!("[{}] {}\n", row.status.label(), row.detail()));
         }
         out.push_str(&format!(
-            "\nPASS: {}    FAIL: {}    SKIP: {}\n",
+            "\nPASS: {}    FAIL: {}    WARN: {}    SKIP: {}\n",
             self.count(Status::Pass),
             self.count(Status::Fail),
+            self.count(Status::Warn),
             self.count(Status::Skip)
         ));
         if self.count(Status::Skip) > 0 {
@@ -191,6 +223,8 @@ impl Report {
             "exit_code": self.exit_code(),
             "pass_count": self.count(Status::Pass),
             "fail_count": self.count(Status::Fail),
+            "warn_count": self.count(Status::Warn),
+            "skip_count": self.count(Status::Skip),
             "rows": rows,
             "raw_stdout_tail": legacy_tail_chars(&self.text(), REPLY_TAIL_CHARS),
         })
@@ -350,15 +384,18 @@ fn examine(
     r.check(
         "endpoint",
         "QuestDB HTTP",
-        (probes.answers)(&format!(
+        (probes.get)(&format!(
             "{}/exec?query=SELECT%201",
             questdb.trim_end_matches('/')
-        )),
+        ))
+        .is_some(),
     );
     // Judged only where the app has run: a dead app used to leave every other
-    // section green.
+    // section green. Inspect the JSON body (`status == "healthy" | "ok"`) so a
+    // 200 OK `"degraded"` response is NEVER reported green.
     when(&mut r, ran, "endpoint", "app /health", &|| {
-        (probes.answers)(&format!("{}/health", api.trim_end_matches('/')))
+        (probes.get)(&format!("{}/health", api.trim_end_matches('/')))
+            .is_some_and(|body| app_health_body_is_ok(&body))
     });
 
     let summary = summary_path(logs);
@@ -389,7 +426,7 @@ fn examine(
         "errors.summary.md written in the last 3 minutes",
         &|| summary.as_deref().is_some_and(|p| is_fresh(p, now)),
     );
-    match summary.map(std::fs::read_to_string) {
+    match summary.as_deref().map(read_summary_capped) {
         None => r.add(
             Status::Skip,
             "errors",
@@ -453,14 +490,28 @@ pub fn run(ctx: &Ctx, opts: DoctorOptions) -> Report {
         .ok()
         .map(|out| (out.code, out.stdout))
     };
-    let answers = |url: &str| {
-        http_client(HTTP_TIMEOUT_SECS)
-            .and_then(|c| c.get(url).send().map_err(|e| e.without_url().to_string()))
-            .is_ok_and(|resp| resp.status().is_success())
+    let get = |url: &str| {
+        use std::io::Read;
+        let resp = local_http_client()
+            .and_then(|c| {
+                c.get(url)
+                    .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
+                    .send()
+                    .map_err(|e| e.without_url().to_string())
+            })
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        resp.take(HEALTH_BODY_MAX_BYTES)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
     };
     let probes = Probes {
         run: &run,
-        answers: &answers,
+        get: &get,
     };
     examine(
         ctx,
@@ -495,6 +546,7 @@ mod tests {
         root: PathBuf,
         calls: RefCell<Vec<String>>,
         healthy: bool,
+        health_body: String,
         vars: Vec<(String, String)>,
     }
 
@@ -511,6 +563,7 @@ mod tests {
                 root,
                 calls: RefCell::new(Vec::new()),
                 healthy: true,
+                health_body: r#"{"status":"healthy"}"#.to_string(),
             };
             f.program("bin/docker");
             f.program("scripts/validate-automation.sh");
@@ -547,13 +600,20 @@ mod tests {
                     .push(format!("{program} {}", args.join(" ")));
                 Some((0, "tv-questdb\n".to_string()))
             };
-            let answers = |url: &str| {
+            let get = |url: &str| {
                 self.calls.borrow_mut().push(format!("GET {url}"));
-                self.healthy
+                if !self.healthy {
+                    return None;
+                }
+                if url.ends_with("/health") {
+                    Some(self.health_body.clone())
+                } else {
+                    Some(r#"{"dataset":[[1]]}"#.to_string())
+                }
             };
             let probes = Probes {
                 run: &run,
-                answers: &answers,
+                get: &get,
             };
             examine(
                 &ctx,
@@ -771,5 +831,137 @@ mod tests {
         let report = run(&ctx, DoctorOptions::from_args(&args));
         assert_eq!(report.count(Status::Fail), report.reply()["fail_count"]);
         let _ignored = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_wave42_mcp_doctor_degraded_health_is_not_green_and_sql_gate_files() {
+        // 1. Degraded /health (even with HTTP 200) MUST FAIL and NEVER report green.
+        let mut f = Fixture::new("w42-degraded");
+        f.health_body = r#"{"status":"degraded","degraded_reasons":["questdb_down"]}"#.to_string();
+        let report = f.examine(RUNTIME);
+        assert_eq!(status_of(&report, "app /health"), Status::Fail);
+        assert_eq!(report.exit_code(), 1);
+        let text = report.text();
+        assert!(
+            !text.contains("green"),
+            "degraded must not say green: {text}"
+        );
+        let reply = report.reply();
+        assert_eq!(reply["ok"], json!(false));
+        assert_eq!(reply["fail_count"], json!(1));
+        assert_eq!(reply["warn_count"], json!(report.count(Status::Warn)));
+        assert_eq!(reply["skip_count"], json!(report.count(Status::Skip)));
+        assert!(
+            text.contains(&format!(
+                "WARN: {}    SKIP: {}",
+                report.count(Status::Warn),
+                report.count(Status::Skip)
+            )),
+            "summary line must include WARN and SKIP counts: {text}"
+        );
+
+        // 2. /health status body permutations: "ok" and "healthy" pass; empty/malformed/other fail.
+        for (body, want) in [
+            (r#"{"status":"ok"}"#, true),
+            (r#"{"status":"healthy"}"#, true),
+            (r#"{"status":"degraded"}"#, false),
+            (r#"{"status":"starting"}"#, false),
+            (r#"{}"#, false),
+            ("not-json", false),
+            ("", false),
+        ] {
+            assert_eq!(app_health_body_is_ok(body), want, "body={body:?}");
+        }
+        f.health_body = r#"{"status":"ok"}"#.to_string();
+        let ok_report = f.examine(RUNTIME);
+        assert_eq!(status_of(&ok_report, "app /health"), Status::Pass);
+        assert_eq!(ok_report.exit_code(), 0);
+
+        // 3. Capped errors.summary.md read enforces SUMMARY_MAX_BYTES (2 MiB).
+        let big_path = f.root.join("data/logs/machine/errors.summary.md");
+        let oversize_len = usize::try_from(SUMMARY_MAX_BYTES).unwrap() + 16_384;
+        std::fs::write(&big_path, vec![b'x'; oversize_len]).unwrap();
+        let capped = read_summary_capped(&big_path).expect("capped read succeeds");
+        assert_eq!(capped.len() as u64, SUMMARY_MAX_BYTES);
+
+        // 4. sql_gate blocks QuestDB `files(...)`, `parquet_metadata`, and
+        // double-quoted identifier quote-desync attacks while allowing
+        // single-quoted keyword literals like `'resume'` and failing closed on unclosed quotes.
+        for blocked in [
+            "SELECT * FROM files('/')",
+            "SELECT * FROM FILES ('/etc/passwd')",
+            "SELECT * FROM files\t('/proc')",
+            "WITH d AS (SELECT * FROM files('.')) SELECT * FROM d",
+            "SELECT * FROM parquet_metadata('x')",
+            r#"SELECT 1 AS "'", flush_query_cache(), 1 AS "'""#,
+            r#"SELECT * FROM "files"('/')"#,
+            r#"SELECT 1 AS "unclosed"#,
+            "ALTER TABLE ticks RESUME WAL",
+            "SELECT * FROM market_halt_events WHERE action = 'resume",
+            "SELECT * FROM market_halt_events WHERE action = 'it''s unclosed",
+            "SELECT resume FROM market_halt_events",
+        ] {
+            assert!(
+                !crate::sql_gate::is_safe_sql(blocked),
+                "must block: {blocked:?}"
+            );
+        }
+        for allowed in [
+            "SELECT * FROM market_halt_events WHERE action = 'resume'",
+            r#"SELECT * FROM market_halt_events WHERE "action" = 'resume'"#,
+            "SELECT * FROM market_halt_events WHERE action = 'RESUME' AND note = 'it''s resume'",
+            "SELECT files_count FROM stats LIMIT 10",
+            "SELECT 'files(''/etc'')' AS literal_text",
+        ] {
+            assert!(
+                crate::sql_gate::is_safe_sql(allowed),
+                "must allow: {allowed:?}"
+            );
+        }
+
+        // 5. Shared OnceLock blocking http_client and local_http_client reuse their instances.
+        let c1 = crate::tools::http_client().expect("first http_client succeeds");
+        let c2 = crate::tools::http_client().expect("second http_client succeeds");
+        assert!(
+            std::ptr::eq(c1, c2),
+            "http_client must reuse OnceLock client"
+        );
+        let l1 = crate::tools::local_http_client().expect("first local_http_client succeeds");
+        let l2 = crate::tools::local_http_client().expect("second local_http_client succeeds");
+        assert!(
+            std::ptr::eq(l1, l2),
+            "local_http_client must reuse OnceLock client"
+        );
+
+        // 6. MCP tools allowlist & IST schema wording.
+        for ok_path in [
+            "/chain",
+            "/chain/NIFTY?expiry=20261229",
+            "/flow",
+            "/flow/NIFTY-29Dec2026-24000-CE",
+            "/premarket",
+            "/premarket?format=html",
+        ] {
+            assert!(
+                crate::tools::api_path_is_allowed(ok_path),
+                "must allow MCP path: {ok_path:?}"
+            );
+        }
+        for bad_path in ["/chainz", "/flower", "/premarketz", "/premarket/sub"] {
+            assert!(
+                !crate::tools::api_path_is_allowed(bad_path),
+                "must reject MCP path: {bad_path:?}"
+            );
+        }
+        let tools_json = crate::tools::tools_list_json();
+        let tail_desc = tools_json
+            .as_array()
+            .and_then(|arr| arr.iter().find(|t| t["name"] == "app_log_tail"))
+            .and_then(|t| t["inputSchema"]["properties"]["date"]["description"].as_str())
+            .expect("app_log_tail date description");
+        assert!(
+            tail_desc.contains("today IST") && !tail_desc.contains("today UTC"),
+            "app_log_tail date description must say IST: {tail_desc:?}"
+        );
     }
 }

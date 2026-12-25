@@ -16,8 +16,10 @@ INPUT=$(cat)
 COMMAND=$(echo "$INPUT" | jq -r '.tool_input.command // empty')
 
 # Gate: gh pr create OR gh api calls that create PRs
-IS_GH_PR_CREATE=$(echo "$COMMAND" | grep -cE '^\s*gh\s+pr\s+create' || true)
-IS_GH_API_PR=$(echo "$COMMAND" | grep -cE 'gh\s+api.*repos/.*/pulls\s' || true)
+# Hardened against env/var/path prefixes, shell separators, quotes, and end-of-line.
+CMD_PREFIX='(^|[;&|(])[[:space:]]*((env|command|exec)([[:space:]]+(-[uC][[:space:]]+[^[:space:]]+|-[A-Za-z]+))*[[:space:]]+|[A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*([^[:space:]]*/)?'
+IS_GH_PR_CREATE=$(echo "$COMMAND" | grep -cE "${CMD_PREFIX}gh[[:space:]]+pr[[:space:]]+create([[:space:]]|\$)" || true)
+IS_GH_API_PR=$(echo "$COMMAND" | grep -cE "${CMD_PREFIX}gh[[:space:]]+api([[:space:]]+.*)?repos/[^[:space:]]+/pulls([[:space:]\"']|\$)" || true)
 
 if [ "$IS_GH_PR_CREATE" -eq 0 ] && [ "$IS_GH_API_PR" -eq 0 ]; then
   exit 0

@@ -514,6 +514,7 @@ impl PartitionManager {
     // TEST-EXEMPT: HTTP client creation — requires live QuestDB
     pub fn new(config: &QuestDbConfig, retention_days: u32) -> Result<Self> {
         let client = Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(PARTITION_DDL_TIMEOUT_SECS))
             .build()
             .context("failed to create HTTP client for partition manager")?;

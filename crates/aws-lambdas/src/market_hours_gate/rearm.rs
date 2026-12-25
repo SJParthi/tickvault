@@ -95,35 +95,68 @@ pub(super) async fn alarms_to_rearm(
     Ok(targets)
 }
 
-/// The names among `names` whose actions are disabled; `None` when the read
-/// failed (logged here).
+/// Maximum `DescribeAlarms` pages followed during one re-arm read.
+const MAX_REARM_ALARM_PAGES: usize = 10;
+
+/// The names among `names` whose actions are disabled (both metric and
+/// composite alarms, following `NextToken` up to [`MAX_REARM_ALARM_PAGES`]
+/// pages); `None` when any page fails (logged here).
 pub(super) async fn read_disarmed(
     cw: &aws_sdk_cloudwatch::Client,
     names: &[String],
 ) -> Option<Vec<String>> {
-    match cw
-        .describe_alarms()
-        .set_alarm_names(Some(names.to_vec()))
-        .max_records(100)
-        .send()
-        .await
-    {
-        Ok(out) => Some(
-            out.metric_alarms()
-                .iter()
-                .filter(|a| a.actions_enabled() == Some(false))
-                .filter_map(|a| a.alarm_name().map(str::to_string))
-                .collect(),
-        ),
-        Err(err) => {
-            tracing::error!(
-                code = "LAMBDA-AWS-01",
-                error = %crate::clients::aws_error_text(&err),
-                "could not read which gated alarms are disarmed; the next re-arm check retries"
-            );
-            None
+    let mut disarmed: Vec<String> = Vec::new();
+    let mut next_token: Option<String> = None;
+    for _ in 0..MAX_REARM_ALARM_PAGES {
+        let mut req = cw
+            .describe_alarms()
+            .set_alarm_names(Some(names.to_vec()))
+            .alarm_types(aws_sdk_cloudwatch::types::AlarmType::MetricAlarm)
+            .alarm_types(aws_sdk_cloudwatch::types::AlarmType::CompositeAlarm)
+            .max_records(100);
+        if let Some(tok) = next_token {
+            req = req.next_token(tok);
+        }
+        match req.send().await {
+            Ok(out) => {
+                disarmed.extend(
+                    out.metric_alarms()
+                        .iter()
+                        .filter(|a| a.actions_enabled() == Some(false))
+                        .filter_map(|a| a.alarm_name().map(str::to_string)),
+                );
+                disarmed.extend(
+                    out.composite_alarms()
+                        .iter()
+                        .filter(|a| a.actions_enabled() == Some(false))
+                        .filter_map(|a| a.alarm_name().map(str::to_string)),
+                );
+                next_token = out
+                    .next_token()
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_string);
+                if next_token.is_none() {
+                    break;
+                }
+            }
+            Err(err) => {
+                tracing::error!(
+                    code = "LAMBDA-AWS-01",
+                    error = %crate::clients::aws_error_text(&err),
+                    "could not read which gated alarms are disarmed; the next re-arm check retries"
+                );
+                return None;
+            }
         }
     }
+    if next_token.is_some() {
+        tracing::warn!(
+            count = disarmed.len(),
+            max_pages = MAX_REARM_ALARM_PAGES,
+            "re-arm describe_alarms truncated at page cap"
+        );
+    }
+    Some(disarmed)
 }
 
 /// The instance's launch time, when EC2 reports one.
@@ -297,6 +330,86 @@ mod tests {
         assert_eq!(
             skipped_result("already_armed"),
             json!({"mode": "open", "rearm": true, "enabled": false, "skipped": "already_armed"})
+        );
+    }
+
+    #[tokio::test]
+    async fn sdk_loopback_read_disarmed_paginates_composite_alarms_and_caps_pages() {
+        use crate::test_support::{LoopbackResponse, loopback_sdk_config, start_loopback_aws};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Page 1: MetricAlarms [{"liveness": true}, {"no-ticks": false}] + NextToken "p2"
+        let mut page1 = vec![0xA2];
+        page1.extend(cbor_text("MetricAlarms"));
+        page1.push(0x82);
+        for (name, enabled) in [("liveness", 0xF5), ("no-ticks", 0xF4)] {
+            page1.push(0xA2);
+            page1.extend(cbor_text("AlarmName"));
+            page1.extend(cbor_text(name));
+            page1.extend(cbor_text("ActionsEnabled"));
+            page1.push(enabled);
+        }
+        page1.extend(cbor_text("NextToken"));
+        page1.extend(cbor_text("p2"));
+
+        // Page 2: CompositeAlarms [{"comp-off": false}, {"comp-on": true}]
+        let mut page2 = vec![0xA1];
+        page2.extend(cbor_text("CompositeAlarms"));
+        page2.push(0x82);
+        for (name, enabled) in [("comp-off", 0xF4), ("comp-on", 0xF5)] {
+            page2.push(0xA2);
+            page2.extend(cbor_text("AlarmName"));
+            page2.extend(cbor_text(name));
+            page2.extend(cbor_text("ActionsEnabled"));
+            page2.push(enabled);
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let (endpoint, requests) = start_loopback_aws(move |_| {
+            let n = calls_cb.fetch_add(1, Ordering::SeqCst);
+            LoopbackResponse {
+                status: 200,
+                content_type: "application/cbor",
+                body: if n == 0 { page1.clone() } else { page2.clone() },
+            }
+        })
+        .await;
+        let cw = crate::clients::cloudwatch(&loopback_sdk_config(&endpoint).await);
+        let got = read_disarmed(
+            &cw,
+            &names(&["liveness", "no-ticks", "comp-off", "comp-on"]),
+        )
+        .await;
+        assert_eq!(got, Some(names(&["no-ticks", "comp-off"])));
+        assert_eq!(crate::test_support::recorded(&requests).len(), 2);
+
+        // Endless NextToken stops cleanly at MAX_REARM_ALARM_PAGES (10).
+        let mut loop_page = vec![0xA2];
+        loop_page.extend(cbor_text("CompositeAlarms"));
+        loop_page.push(0x81);
+        loop_page.push(0xA2);
+        loop_page.extend(cbor_text("AlarmName"));
+        loop_page.extend(cbor_text("comp-off"));
+        loop_page.extend(cbor_text("ActionsEnabled"));
+        loop_page.push(0xF4);
+        loop_page.extend(cbor_text("NextToken"));
+        loop_page.extend(cbor_text("more"));
+        let (ep_cap, req_cap) = start_loopback_aws(move |_| LoopbackResponse {
+            status: 200,
+            content_type: "application/cbor",
+            body: loop_page.clone(),
+        })
+        .await;
+        let cw_cap = crate::clients::cloudwatch(&loopback_sdk_config(&ep_cap).await);
+        let capped = read_disarmed(&cw_cap, &names(&["comp-off"]))
+            .await
+            .expect("capped read returns partial list");
+        assert_eq!(capped.len(), MAX_REARM_ALARM_PAGES);
+        assert_eq!(
+            crate::test_support::recorded(&req_cap).len(),
+            MAX_REARM_ALARM_PAGES
         );
     }
 }

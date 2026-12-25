@@ -20,38 +20,67 @@ VIOLATIONS=0
 WARNINGS=0
 REPORT=""
 
-scan_pattern() {
-  local pattern="$1"
-  local description="$2"
-  local files="$3"
-  local is_hot_path="${4:-false}"
+extract_prod_code() {
+  local file="$1"
+  awk '
+    BEGIN { skip=0; depth=0; exempt=0; skip_next=0; seen_item=0; buf="" }
+    skip==0 && /^[[:space:]]*#\[cfg\(test\)\]/ { skip=1; depth=0; seen_item=0; next }
+    skip==0 && /^[[:space:]]*#\[test\]/ { skip=1; depth=0; seen_item=0; next }
+    skip==1 && depth > 0 {
+      depth += gsub(/\{/, "{"); depth -= gsub(/\}/, "}")
+      if (depth <= 0) { skip=0; depth=0; seen_item=0 }
+      next
+    }
+    skip==1 && /\{/ {
+      depth += gsub(/\{/, "{"); depth -= gsub(/\}/, "}")
+      if (depth <= 0) { skip=0; depth=0; seen_item=0 }
+      next
+    }
+    # Brace-less #[cfg(test)] terminator (Wave 42, matches banned-pattern-scanner.sh).
+    skip==1 && depth==0 && seen_item==0 && /^[[:space:]]*$/ { next }
+    skip==1 && depth==0 && seen_item==0 && /^[[:space:]]*(\/\/|\/\*|\*)/ { next }
+    skip==1 && depth==0 && seen_item==0 && /^[[:space:]]*#\[/ { next }
+    skip==1 && depth==0 && seen_item==0 {
+      seen_item=1
+      if ($0 ~ /;[[:space:]]*(\/\/.*)?$/) { skip=0; depth=0; seen_item=0 }
+      next
+    }
+    skip==1 { next }
+    /O\(1\) EXEMPT: begin/ { exempt=1; next }
+    /O\(1\) EXEMPT: end/ { exempt=0; next }
+    exempt==1 { next }
+    /^[[:space:]]*\/\/.*APPROVED:/ || /^[[:space:]]*\/\/.*O\(1\) EXEMPT:/ {
+      if (buf != "" && buf ~ /#\[allow\(/) { buf = ""; next }
+      if (buf != "") print buf
+      buf = ""; skip_next = 1; next
+    }
+    skip_next > 0 && /^[[:space:]]*\/\// { next }
+    skip_next > 0 { skip_next = 0; next }
+    { if (buf != "") print buf; buf = NR": "$0 }
+    END { if (buf != "") print buf }
+  ' "$file"
+}
 
+scan_pattern() {
+  local pattern="$1" description="$2" files="$3" is_hot_path="${4:-false}"
   while IFS= read -r file; do
     [ -z "$file" ] && continue
     local full_path="$PROJECT_DIR/$file"
     [ ! -f "$full_path" ] && continue
 
-    # Skip test files (and, 2026-07-05, examples/ + src/bin/ non-production
-    # binaries — kept in lockstep with banned-pattern-scanner.sh).
+    # Skip test files, benches, examples, and src/bin (lockstep with banned-pattern-scanner.sh).
     if echo "$file" | grep -qE '(_test\.rs|/tests/|/test_|_tests\.rs|/benches/|/examples/|/src/bin/)'; then
       continue
     fi
 
-    # If hot-path only, filter to actual hot-path code.
-    # 2026-07-05 REAL-PATH FIX: the previous filter referenced non-existent
-    # crates (`crates/websocket/`, `crates/oms/`) and `core/src/ticker/`, so
-    # the real per-tick chain was never scanned. The canonical set below is
-    # kept in lockstep with banned-pattern-scanner.sh (HOT_PATH_INCLUDE_REGEX)
-    # and self-tested by .claude/hooks/hot-path-scanner-selftest.sh.
-    # NOT hot: core/src/auth/, core/src/instrument/, core/src/notification/,
-    # core/src/historical/ (cold path); trading/src/oms/ (order management is
-    # network-I/O-bound, not per-tick latency-critical — documented exclusion).
-    # 2026-09-05: tick_persistence.rs and depth_persistence.rs are BACK in the
-    # list. They returned on 2026-08-26 with the Dhan live-WS revival and the
-    # full-depth capture authorization; the note that used to sit here still
-    # called them deleted. groww_bridge.rs stays out (deleted 2026-07-15 with
-    # the Groww live feed). Kept in lockstep with banned-pattern-scanner.sh,
-    # enforced by hot-path-scanner-selftest.sh.
+    # Hot-path canonical set (lockstep with banned-pattern-scanner.sh HOT_PATH_INCLUDE_REGEX,
+    # self-tested by hot-path-scanner-selftest.sh). OMS is excluded (I/O-bound, not per-tick).
+    # 2026-07-05 REAL-PATH FIX: replaced phantom crates/websocket, crates/oms, core/src/ticker.
+    # NOT hot: core/src/auth/, core/src/instrument/, core/src/notification/, core/src/historical/.
+    # 2026-09-05: tick_persistence.rs and depth_persistence.rs are BACK in the list (Dhan live-WS
+    # revival and full-depth capture). groww_bridge.rs stays out (deleted 2026-07-15).
+    # 2026-12-25 (Wave 42): extract_prod_code adds seen_item brace-less #[cfg(test)] terminator
+    # and scans .sort_unstable_by(, .sort_by_key(, .sort_unstable_by_key(.
     if [ "$is_hot_path" = "true" ]; then
       if ! echo "$file" | grep -qE '^crates/core/src/parser/|^crates/core/src/pipeline/|^crates/core/src/websocket/|^crates/trading/|^crates/storage/src/ws_frame_spill\.rs$|^crates/storage/src/tick_persistence\.rs$|^crates/storage/src/depth_persistence\.rs$'; then
         continue
@@ -64,39 +93,7 @@ scan_pattern() {
 
     # Extract only production code (skip #[cfg(test)] blocks)
     local matches
-    matches=$(awk '
-      BEGIN { skip=0; depth=0; exempt=0; skip_next=0; buf="" }
-      /^[[:space:]]*#\[cfg\(test\)\]/ { skip=1; next }
-      /^[[:space:]]*#\[test\]/ { skip=1; next }
-      skip==1 && /\{/ {
-        depth += gsub(/\{/, "{")
-        depth -= gsub(/\}/, "}")
-        if (depth <= 0) { skip=0; depth=0 }
-        next
-      }
-      skip==1 {
-        depth += gsub(/\{/, "{")
-        depth -= gsub(/\}/, "}")
-        if (depth <= 0) { skip=0; depth=0 }
-        next
-      }
-      /O\(1\) EXEMPT: begin/ { exempt=1; next }
-      /O\(1\) EXEMPT: end/ { exempt=0; next }
-      exempt==1 { next }
-      /^[[:space:]]*\/\/.*APPROVED:/ || /^[[:space:]]*\/\/.*O\(1\) EXEMPT:/ {
-        if (buf != "" && buf ~ /#\[allow\(/) { buf = ""; next }
-        if (buf != "") print buf
-        buf = ""
-        skip_next = 1
-        next
-      }
-      skip_next > 0 { skip_next = 0; next }
-      {
-        if (buf != "") print buf
-        buf = NR": "$0
-      }
-      END { if (buf != "") print buf }
-    ' "$full_path" \
+    matches=$(extract_prod_code "$full_path" \
       | grep "$pattern" \
       | grep -v '// test' \
       | grep -v '/// ' \
@@ -129,6 +126,9 @@ scan_pattern '\.contains(&' 'O(n) contains on Vec — use HashSet or sorted+bina
 scan_pattern '\.sort(' 'O(n log n) sort on hot path — pre-sort or use BTreeMap' "$STAGED_FILES" true
 scan_pattern '\.sort_by(' 'O(n log n) sort on hot path — pre-sort or use BTreeMap' "$STAGED_FILES" true
 scan_pattern '\.sort_unstable(' 'O(n log n) sort on hot path — pre-sort or use BTreeMap' "$STAGED_FILES" true
+scan_pattern '\.sort_unstable_by(' 'O(n log n) sort on hot path — pre-sort or use BTreeMap' "$STAGED_FILES" true
+scan_pattern '\.sort_by_key(' 'O(n log n) sort on hot path — pre-sort or use BTreeMap' "$STAGED_FILES" true
+scan_pattern '\.sort_unstable_by_key(' 'O(n log n) sort on hot path — pre-sort or use BTreeMap' "$STAGED_FILES" true
 
 # NOTE: Recursion detection removed — structurally impossible with grep.
 # Covered by hot-path-reviewer agent (AST-level review).

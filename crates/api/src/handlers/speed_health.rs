@@ -1079,22 +1079,117 @@ fn ist_day_at(ist_now: i64, secs_of_day: i64) -> i64 {
     ist_now.div_euclid(SECS_PER_DAY) * SECS_PER_DAY + secs_of_day
 }
 
-/// True for a minute that starts inside continuous trading, 09:15 to 15:45.
-/// Outside it (the pre-open, after the close) trades are not expected every
-/// minute, so no verdict is given.
-pub(crate) fn in_continuous_trading(minute_start: i64) -> bool {
+/// True when `ist_secs` falls inside `[start, end)` (IST seconds of day) on
+/// its IST calendar day.
+fn in_ist_window(ist_secs: i64, start: u32, end: u32) -> bool {
+    let open = ist_day_at(ist_secs, i64::from(start));
+    let close = ist_day_at(ist_secs, i64::from(end));
+    (open..close).contains(&ist_secs)
+}
+
+/// Resolves `(own_session, extra_session)` in IST seconds of day for
+/// `ist_secs`:
+/// - When the calendar says the day has its own replacement session
+///   (`own_session_on_ist_day` / `TradingCalendar::own_session_secs` is
+///   `Some`), returns `(Some(active_window), None)` so ordinary 09:15..15:45
+///   hours are replaced (honoring drill breaks via `special_window_in_force`).
+/// - When `own_session` is `None` (regular trading day, full weekend day, or
+///   no calendar), returns `(None, special)` so ordinary hours stay active
+///   OR'd with any extra evening/special Muhurat window on that day.
+fn muhurat_session_for_ist_secs_with_calendar(
+    ist_secs: i64,
+    calendar: Option<&tickvault_common::trading_calendar::TradingCalendar>,
+) -> (Option<(u32, u32)>, Option<(u32, u32)>) {
+    let Some(date) = chrono::DateTime::from_timestamp(ist_secs, 0).map(|dt| dt.date_naive()) else {
+        return (None, None);
+    };
+    let Ok(sod) = u32::try_from(ist_secs.rem_euclid(SECS_PER_DAY)) else {
+        return (None, None);
+    };
+    let (own, special) = match calendar {
+        Some(cal) => (
+            cal.own_session_secs(date),
+            cal.special_window_in_force(date, sod)
+                .or_else(|| cal.muhurat_session_secs(date)),
+        ),
+        None => (
+            u32::try_from(ist_secs.div_euclid(SECS_PER_DAY))
+                .ok()
+                .and_then(tickvault_common::market_hours::own_session_on_ist_day),
+            tickvault_common::market_hours::installed_special_window_in_force(date, sod)
+                .or_else(|| tickvault_common::market_hours::installed_muhurat_session_secs(date)),
+        ),
+    };
+    if let Some((own_start, own_end)) = own {
+        (Some(special.unwrap_or((own_start, own_end))), None)
+    } else {
+        (None, special)
+    }
+}
+
+/// Active Muhurat or special session schedule `(own_session, extra_session)`
+/// in IST seconds of day for `ist_secs`, from the installed calendar.
+fn muhurat_session_for_ist_secs(ist_secs: i64) -> (Option<(u32, u32)>, Option<(u32, u32)>) {
+    muhurat_session_for_ist_secs_with_calendar(ist_secs, None)
+}
+
+/// Pure Muhurat-aware core of [`in_continuous_trading`]. When `own_session` is
+/// `Some((start, end))` (IST seconds of day, end exclusive), judges against
+/// that replacement window instead of ordinary 09:15..15:45 hours. When
+/// `own_session` is `None` (a regular trading day), keeps ordinary 09:15..15:45
+/// hours AND ORs them with any `extra_muhurat` evening/special session window.
+// TEST-EXEMPT: tested by test_wave42_regular_trading_day_with_evening_muhurat_keeps_both_windows
+pub(crate) fn in_continuous_trading_with_muhurat(
+    minute_start: i64,
+    own_session: Option<(u32, u32)>,
+    extra_muhurat: Option<(u32, u32)>,
+) -> bool {
+    if let Some((start, end)) = own_session {
+        return in_ist_window(minute_start, start, end);
+    }
     let open = ist_day_at(
         minute_start,
         tickvault_common::constants::MARKET_OPEN_IST_NANOS / NANOS_PER_SEC,
     );
     let close = ist_day_at(minute_start, CONTINUOUS_TRADING_CLOSE_SECS_OF_DAY_IST);
     (open..close).contains(&minute_start)
+        || extra_muhurat.is_some_and(|(start, end)| in_ist_window(minute_start, start, end))
 }
 
-/// True while every main-feed socket should be delivering, 09:15 to 15:30.
+/// True for a minute that starts inside continuous trading: 09:15 to 15:45 on
+/// regular days (OR any extra evening Muhurat session on that day), or the
+/// configured own Muhurat/special session window when it replaces ordinary
+/// hours. Outside it (the pre-open, after the close) trades are not expected
+/// every minute, so no verdict is given.
+pub(crate) fn in_continuous_trading(minute_start: i64) -> bool {
+    let (own, extra) = muhurat_session_for_ist_secs(minute_start);
+    in_continuous_trading_with_muhurat(minute_start, own, extra)
+}
+
+/// Pure Muhurat-aware core of [`every_socket_due`]. When `own_session` is
+/// `Some((start, end))`, every main-feed socket is expected across that
+/// replacement window; on regular days (`own_session == None`), 09:15 to 15:30
+/// IST OR any `extra_muhurat` evening/special session window.
+// TEST-EXEMPT: tested by test_wave42_regular_trading_day_with_evening_muhurat_keeps_both_windows
+pub(crate) fn every_socket_due_with_muhurat(
+    ist_now: i64,
+    own_session: Option<(u32, u32)>,
+    extra_muhurat: Option<(u32, u32)>,
+) -> bool {
+    if let Some((start, end)) = own_session {
+        return in_ist_window(ist_now, start, end);
+    }
+    let in_regular = in_continuous_trading_with_muhurat(ist_now, None, None)
+        && ist_now < ist_day_at(ist_now, EVERY_SOCKET_DUE_UNTIL_SECS_OF_DAY_IST);
+    in_regular || extra_muhurat.is_some_and(|(start, end)| in_ist_window(ist_now, start, end))
+}
+
+/// True while every main-feed socket should be delivering: 09:15 to 15:30 on
+/// regular days (OR any extra evening Muhurat session), or the configured own
+/// Muhurat/special session window.
 pub(crate) fn every_socket_due(ist_now: i64) -> bool {
-    in_continuous_trading(ist_now)
-        && ist_now < ist_day_at(ist_now, EVERY_SOCKET_DUE_UNTIL_SECS_OF_DAY_IST)
+    let (own, extra) = muhurat_session_for_ist_secs(ist_now);
+    every_socket_due_with_muhurat(ist_now, own, extra)
 }
 
 /// The verdict on the trade counts. Grey when the counts are unreadable, the
@@ -2563,6 +2658,102 @@ mod tests {
             i64::from(chrono::Timelike::num_seconds_from_midnight(&parsed)),
             EVERY_SOCKET_DUE_UNTIL_SECS_OF_DAY_IST
         );
+    }
+
+    #[test]
+    fn test_wave42_regular_trading_day_with_evening_muhurat_keeps_both_windows() {
+        use tickvault_common::config::{MuhuratTradingEntry, TradingConfig};
+        use tickvault_common::trading_calendar::TradingCalendar;
+
+        let cfg = TradingConfig {
+            market_open_time: "09:00:00".to_string(),
+            market_close_time: "15:30:00".to_string(),
+            order_cutoff_time: "15:29:00".to_string(),
+            data_collection_start: "09:00:00".to_string(),
+            data_collection_end: "15:30:00".to_string(),
+            timezone: "Asia/Kolkata".to_string(),
+            max_orders_per_second: 10,
+            nse_holidays: vec![],
+            muhurat_trading_dates: vec![
+                // Sunday Muhurat (closed day -> own replacement session 18:00..19:00).
+                MuhuratTradingEntry {
+                    date: "2026-11-08".to_string(),
+                    name: "Diwali Sunday".to_string(),
+                    session_start_ist: "18:00".to_string(),
+                    session_end_ist: "19:00".to_string(),
+                },
+                // Monday regular trading day + extra evening Muhurat session 18:00..19:00.
+                MuhuratTradingEntry {
+                    date: "2026-11-09".to_string(),
+                    name: "Evening Muhurat on Regular Day".to_string(),
+                    session_start_ist: "18:00".to_string(),
+                    session_end_ist: "19:00".to_string(),
+                },
+            ],
+            nse_mock_trading_dates: vec![],
+        };
+        let cal = TradingCalendar::from_config(&cfg).expect("calendar builds");
+
+        let ist_ts = |y: i32, m: u32, d: u32, h: i64, min: i64| -> i64 {
+            chrono::NaiveDate::from_ymd_opt(y, m, d)
+                .expect("valid date")
+                .and_hms_opt(0, 0, 0)
+                .expect("midnight")
+                .and_utc()
+                .timestamp()
+                + h * 3_600
+                + min * 60
+        };
+
+        // Regular trading day with an evening Muhurat session:
+        // own_session_secs is None, so BOTH 10:00 IST and 18:30 IST are active,
+        // while 16:30 IST (between regular close and evening Muhurat) is false.
+        for (h, min, want_cont, want_due) in [
+            (10, 0, true, true),
+            (15, 35, true, false),
+            (16, 30, false, false),
+            (18, 30, true, true),
+            (19, 0, false, false),
+        ] {
+            let ts = ist_ts(2026, 11, 9, h, min);
+            let (own, extra) = muhurat_session_for_ist_secs_with_calendar(ts, Some(&cal));
+            assert_eq!(own, None, "regular day must not replace ordinary hours");
+            assert_eq!(extra, Some((18 * 3_600, 19 * 3_600)));
+            assert_eq!(
+                in_continuous_trading_with_muhurat(ts, own, extra),
+                want_cont,
+                "regular+muhurat continuous at {h:02}:{min:02}"
+            );
+            assert_eq!(
+                every_socket_due_with_muhurat(ts, own, extra),
+                want_due,
+                "regular+muhurat sockets_due at {h:02}:{min:02}"
+            );
+        }
+
+        // Closed Sunday Muhurat day: own_session_secs is Some((18:00, 19:00)),
+        // so 10:00 IST is false (ordinary window replaced) while 18:30 IST is true.
+        for (h, min, want) in [
+            (10, 0, false),
+            (16, 30, false),
+            (18, 30, true),
+            (19, 0, false),
+        ] {
+            let ts = ist_ts(2026, 11, 8, h, min);
+            let (own, extra) = muhurat_session_for_ist_secs_with_calendar(ts, Some(&cal));
+            assert_eq!(own, Some((18 * 3_600, 19 * 3_600)));
+            assert_eq!(extra, None);
+            assert_eq!(
+                in_continuous_trading_with_muhurat(ts, own, extra),
+                want,
+                "closed-day muhurat continuous at {h:02}:{min:02}"
+            );
+            assert_eq!(
+                every_socket_due_with_muhurat(ts, own, extra),
+                want,
+                "closed-day muhurat sockets_due at {h:02}:{min:02}"
+            );
+        }
     }
 
     #[test]

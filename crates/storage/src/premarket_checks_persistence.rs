@@ -118,11 +118,20 @@ pub async fn ensure_premarket_checks_table(questdb: &QuestDbConfig) -> anyhow::R
     Ok(())
 }
 
+fn symbol_or_na(raw: &str) -> std::borrow::Cow<'_, str> {
+    let clean = sanitize_ilp_symbol(raw);
+    if clean.is_empty() {
+        std::borrow::Cow::Borrowed("n/a")
+    } else {
+        clean
+    }
+}
+
 fn build_premarket_check_row(buffer: &mut Buffer, row: &PremarketCheckRow) -> anyhow::Result<()> {
     buffer.table(PREMARKET_CHECKS_TABLE)?;
-    buffer.symbol("check_name", sanitize_ilp_symbol(&row.check_name).as_ref())?;
-    buffer.symbol("feed", row.feed)?;
-    buffer.symbol("state", row.state)?;
+    buffer.symbol("check_name", symbol_or_na(&row.check_name).as_ref())?;
+    buffer.symbol("feed", symbol_or_na(row.feed).as_ref())?;
+    buffer.symbol("state", symbol_or_na(row.state).as_ref())?;
     buffer.column_str("answer", &sanitize_ilp_string(&row.answer))?;
     buffer.column_str("details", &sanitize_ilp_string(&row.details))?;
     buffer.column_ts("checked_at", TimestampNanos::new(row.checked_at_ist_nanos))?;
@@ -134,15 +143,34 @@ fn build_premarket_check_row(buffer: &mut Buffer, row: &PremarketCheckRow) -> an
 /// pool. Writing the same day again replaces its rows.
 ///
 /// # Errors
-/// A row that cannot be built, no sender, or a refused or failed request. The
-/// caller keeps the rows and tries again.
+/// A row that cannot be built, no sender, a refused or failed request, or a
+/// suspect QuestDB WAL sink. The caller keeps the rows and tries again.
 pub async fn append_premarket_checks(
     questdb: &QuestDbConfig,
     rows: &[PremarketCheckRow],
 ) -> anyhow::Result<()> {
+    append_premarket_checks_with_watermark(
+        questdb,
+        rows,
+        crate::wal_applied_watermark::applied_watermark(),
+    )
+    .await
+}
+
+// TEST-EXEMPT: Wave 42 internal helper exercised by test_wave42_token_and_audit_writers_respect_da13b_sink_suspect
+pub(crate) async fn append_premarket_checks_with_watermark(
+    questdb: &QuestDbConfig,
+    rows: &[PremarketCheckRow],
+    wm: &crate::wal_applied_watermark::AppliedWatermark,
+) -> anyhow::Result<()> {
     if rows.is_empty() {
         return Ok(());
     }
+    let pre_episode = wm.suspect_episode_count();
+    ensure!(
+        !wm.is_sink_suspect(),
+        "premarket_checks: QuestDB WAL sink is suspect; deferring write for retry"
+    );
     let conf = crate::instrument_lifecycle_persistence::sebi_master_ilp_http_conf(questdb);
     let mut buffer = Buffer::new(ProtocolVersion::V1);
     for row in rows {
@@ -157,7 +185,12 @@ pub async fn append_premarket_checks(
         Ok(())
     })
     .await
-    .context("premarket_checks flush task")?
+    .context("premarket_checks flush task")??;
+    ensure!(
+        !wm.is_sink_suspect() && wm.suspect_episode_count() == pre_episode,
+        "premarket_checks: QuestDB WAL sink turned suspect during write; deferring write for retry"
+    );
+    Ok(())
 }
 
 #[cfg(test)]

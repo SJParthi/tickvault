@@ -7,14 +7,19 @@
 //! when its option had gone quiet (the chain page's rule). When no share has a
 //! known side the counts are a dash: 0 would say that nobody bought.
 //!
-//! Cost a request: finding a contract is a scan of the picture's rows (about
-//! 22,000 names) and its line O(minutes × log contracts), see
-//! `tickvault_common::option_chain::flow::day`. The list page sorts the
-//! contracts that traded today and does the second for at most [`BUSIEST`] of
-//! them and two for each index. Rate limited in
-//! `lib.rs` together with the chain pages.
+//! Cost a request: finding a contract is O(1) via a cached contract-name
+//! index keyed by snapshot identity (built once per published snapshot,
+//! cleared on memory-watchdog shed), and its line O(minutes × log contracts),
+//! see `tickvault_common::option_chain::flow::day`. Rendered pages are drawn
+//! on the blocking pool and kept in a bounded TTL cache (32 entries, 3 s TTL,
+//! cleared immediately on memory pressure). Rate limited in `lib.rs` together
+//! with the chain pages.
 
 use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 use axum::extract::Path;
 use axum::http::StatusCode;
@@ -501,6 +506,7 @@ fn contract_html(s: &ChainSnapshot, r: &ChainRow, day: &FlowDay, now_ist_ns: i64
 /// Every contract of that name. Two ids can carry one (a strike and side listed
 /// twice): both are shown, one below the other, as the chain page does. `None`
 /// for a name that is not listed.
+#[cfg_attr(not(test), allow(dead_code))]
 fn contracts_html(s: &ChainSnapshot, name: &str, day: &FlowDay, now_ist_ns: i64) -> Option<String> {
     let body: String = s
         .rows
@@ -511,31 +517,376 @@ fn contracts_html(s: &ChainSnapshot, name: &str, day: &FlowDay, now_ist_ns: i64)
     (!body.is_empty()).then_some(body)
 }
 
+const FLOW_PAGE_KEPT_SECS: u64 = 3;
+/// How long a drawn flow page is kept.
+const FLOW_PAGE_KEPT_FOR: Duration = Duration::from_secs(FLOW_PAGE_KEPT_SECS);
+/// Most drawn flow pages kept. Bounded to prevent memory growth.
+const FLOW_PAGES_KEPT: usize = 32;
+
+struct FlowDrawnPage {
+    /// `""` for `/flow` (list), or the exact contract name for `/flow/{contract}`.
+    key: Arc<str>,
+    built_ist_ns: i64,
+    day_until: Option<i64>,
+    drawn: Instant,
+    body: Arc<str>,
+}
+
+struct FlowDrawnPagesInner {
+    shed_seen: u64,
+    pages: Vec<FlowDrawnPage>,
+}
+
+/// Bounded TTL cache for drawn `/flow` and `/flow/{contract}` pages. Only
+/// listed contracts are cached so made-up paths take zero slots. Clears and
+/// shrinks immediately when `memory_watchdog::shed_generation()` moves.
+struct FlowDrawnPages {
+    inner: Mutex<FlowDrawnPagesInner>,
+    shed_seen: AtomicU64,
+}
+
+static FLOW_DRAWN: FlowDrawnPages = FlowDrawnPages {
+    inner: Mutex::new(FlowDrawnPagesInner {
+        shed_seen: 0,
+        pages: Vec::new(),
+    }),
+    shed_seen: AtomicU64::new(0),
+};
+
+impl FlowDrawnPages {
+    #[cfg(test)]
+    fn new() -> Self {
+        let generation = tickvault_storage::memory_watchdog::shed_generation();
+        Self {
+            inner: Mutex::new(FlowDrawnPagesInner {
+                shed_seen: generation,
+                pages: Vec::new(),
+            }),
+            shed_seen: AtomicU64::new(generation),
+        }
+    }
+
+    fn shed_locked(&self, inner: &mut FlowDrawnPagesInner, generation: u64) {
+        if generation > inner.shed_seen {
+            inner.pages.clear();
+            inner.pages.shrink_to_fit();
+            inner.shed_seen = generation;
+            self.shed_seen.store(generation, Ordering::Release);
+        }
+    }
+
+    fn shed_if_signalled_at(&self, generation: u64) {
+        if self.shed_seen.load(Ordering::Acquire) < generation {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            self.shed_locked(&mut inner, generation);
+        }
+    }
+
+    fn get_at(
+        &self,
+        key: &str,
+        built_ist_ns: i64,
+        day_until: Option<i64>,
+        now: Instant,
+        generation: u64,
+    ) -> Option<Arc<str>> {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        self.shed_locked(&mut inner, generation);
+        inner
+            .pages
+            .iter()
+            .find(|p| p.built_ist_ns == built_ist_ns && p.day_until == day_until && *p.key == *key)
+            .filter(|p| now.saturating_duration_since(p.drawn) < FLOW_PAGE_KEPT_FOR)
+            .map(|p| Arc::clone(&p.body))
+    }
+
+    fn put_at(&self, page: FlowDrawnPage, generation: u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        self.shed_locked(&mut inner, generation);
+        if generation < inner.shed_seen {
+            return;
+        }
+        inner.pages.retain(|p| {
+            page.drawn.saturating_duration_since(p.drawn) < FLOW_PAGE_KEPT_FOR
+                && !(p.built_ist_ns == page.built_ist_ns
+                    && p.day_until == page.day_until
+                    && p.key == page.key)
+        });
+        if inner.pages.len() < FLOW_PAGES_KEPT {
+            inner.pages.push(page);
+        }
+    }
+}
+
+/// Row indices matching a single contract name. Keeps zero secondary heap
+/// allocation for the common singleton case while still returning all rows
+/// when two security IDs share a contract name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RowIndices {
+    first: usize,
+    extra: Vec<usize>,
+}
+
+impl RowIndices {
+    const fn single(idx: usize) -> Self {
+        Self {
+            first: idx,
+            extra: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, idx: usize) {
+        self.extra.push(idx);
+    }
+
+    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        std::iter::once(self.first).chain(self.extra.iter().copied())
+    }
+}
+
+struct CachedContractIndex {
+    snapshot: Weak<ChainSnapshot>,
+    built_ist_ns: i64,
+    row_count: usize,
+    map: HashMap<Arc<str>, RowIndices>,
+}
+
+struct ContractNameIndexInner {
+    shed_seen: u64,
+    cached: Option<CachedContractIndex>,
+}
+
+/// Pre-built `HashMap<Arc<str>, RowIndices>` keyed by published snapshot
+/// identity so `GET /flow/{contract}` resolves in O(1) instead of scanning all
+/// ~22,000 rows per request. Cleared immediately on memory pressure.
+struct ContractNameIndex {
+    inner: Mutex<ContractNameIndexInner>,
+    shed_seen: AtomicU64,
+    builds: AtomicU64,
+}
+
+static CONTRACT_INDEX: ContractNameIndex = ContractNameIndex {
+    inner: Mutex::new(ContractNameIndexInner {
+        shed_seen: 0,
+        cached: None,
+    }),
+    shed_seen: AtomicU64::new(0),
+    builds: AtomicU64::new(0),
+};
+
+impl ContractNameIndex {
+    #[cfg(test)]
+    fn new() -> Self {
+        let generation = tickvault_storage::memory_watchdog::shed_generation();
+        Self {
+            inner: Mutex::new(ContractNameIndexInner {
+                shed_seen: generation,
+                cached: None,
+            }),
+            shed_seen: AtomicU64::new(generation),
+            builds: AtomicU64::new(0),
+        }
+    }
+
+    fn shed_locked(&self, inner: &mut ContractNameIndexInner, generation: u64) {
+        if generation > inner.shed_seen {
+            inner.cached = None;
+            inner.shed_seen = generation;
+            self.shed_seen.store(generation, Ordering::Release);
+        }
+    }
+
+    fn shed_if_signalled_at(&self, generation: u64) {
+        if self.shed_seen.load(Ordering::Acquire) < generation {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            self.shed_locked(&mut inner, generation);
+        }
+    }
+
+    fn lookup_at(
+        &self,
+        snapshot: &Arc<ChainSnapshot>,
+        name: &str,
+        generation: u64,
+    ) -> Option<RowIndices> {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        self.shed_locked(&mut inner, generation);
+        let matches_snapshot = inner.cached.as_ref().is_some_and(|idx| {
+            idx.built_ist_ns == snapshot.built_ist_ns
+                && idx.row_count == snapshot.rows.len()
+                && idx
+                    .snapshot
+                    .upgrade()
+                    .is_some_and(|alive| Arc::ptr_eq(&alive, snapshot))
+        });
+        if matches_snapshot {
+            return inner
+                .cached
+                .as_ref()
+                .and_then(|idx| idx.map.get(name).cloned());
+        }
+        // Never repopulate a freshly shed index from a stale pre-shed generation.
+        if generation < inner.shed_seen {
+            drop(inner);
+            let mut found: Option<RowIndices> = None;
+            for (i, row) in snapshot.rows.iter().enumerate() {
+                if *row.contract == *name {
+                    match &mut found {
+                        Some(indices) => indices.push(i),
+                        None => found = Some(RowIndices::single(i)),
+                    }
+                }
+            }
+            return found;
+        }
+        let mut map: HashMap<Arc<str>, RowIndices> = HashMap::with_capacity(snapshot.rows.len());
+        for (i, row) in snapshot.rows.iter().enumerate() {
+            map.entry(Arc::clone(&row.contract))
+                .and_modify(|e| e.push(i))
+                .or_insert_with(|| RowIndices::single(i));
+        }
+        self.builds.fetch_add(1, Ordering::Relaxed);
+        inner.cached = Some(CachedContractIndex {
+            snapshot: Arc::downgrade(snapshot),
+            built_ist_ns: snapshot.built_ist_ns,
+            row_count: snapshot.rows.len(),
+            map,
+        });
+        inner
+            .cached
+            .as_ref()
+            .and_then(|idx| idx.map.get(name).cloned())
+    }
+}
+
+fn contracts_html_indexed(
+    index: &ContractNameIndex,
+    s: &Arc<ChainSnapshot>,
+    name: &str,
+    day: &FlowDay,
+    now_ist_ns: i64,
+    generation: u64,
+) -> Option<String> {
+    let indices = index.lookup_at(s, name, generation)?;
+    let body: String = indices
+        .iter()
+        .filter_map(|i| s.rows.get(i))
+        .map(|r| contract_html(s, r, day, now_ist_ns))
+        .collect();
+    (!body.is_empty()).then_some(body)
+}
+
 /// The index options at the money and the busiest contracts.
 // TEST-EXEMPT: covered by test_flow_pages_answer_before_the_first_picture (tests/route_coverage.rs).
 pub async fn flow_list() -> Response {
-    let body = match (latest_option_chain(), latest_flow_day()) {
-        (Some(s), Some(day)) => list_html(&s, &day, now_ist_ns()),
-        _ => NONE_YET.to_owned(),
+    let (Some(s), Some(day)) = (latest_option_chain(), latest_flow_day()) else {
+        return plain_page(StatusCode::OK, TITLE, REFRESH_SECS, NONE_YET);
     };
-    plain_page(StatusCode::OK, TITLE, REFRESH_SECS, &body)
+    let built_ist_ns = s.built_ist_ns;
+    let day_until = day.until();
+    let generation = tickvault_storage::memory_watchdog::shed_generation();
+    if let Some(body) = FLOW_DRAWN.get_at("", built_ist_ns, day_until, Instant::now(), generation) {
+        return plain_page(StatusCode::OK, TITLE, REFRESH_SECS, &body);
+    }
+    let rendered = tokio::task::spawn_blocking(move || {
+        let gen_now = tickvault_storage::memory_watchdog::shed_generation();
+        let body: Arc<str> = Arc::from(list_html(&s, &day, now_ist_ns()));
+        let put_gen = tickvault_storage::memory_watchdog::shed_generation();
+        if put_gen > gen_now {
+            FLOW_DRAWN.shed_if_signalled_at(put_gen);
+        } else {
+            FLOW_DRAWN.put_at(
+                FlowDrawnPage {
+                    key: Arc::from(""),
+                    built_ist_ns,
+                    day_until,
+                    drawn: Instant::now(),
+                    body: Arc::clone(&body),
+                },
+                put_gen,
+            );
+        }
+        body
+    })
+    .await;
+    match rendered {
+        Ok(body) => plain_page(StatusCode::OK, TITLE, REFRESH_SECS, &body),
+        Err(_) => plain_page(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            TITLE,
+            REFRESH_SECS,
+            "<p class=\"look\">This page could not be drawn. It tries again by itself.</p>",
+        ),
+    }
 }
 
 /// One contract, by tickvault's own name. 404 for a name that is not listed.
 // TEST-EXEMPT: covered by test_flow_pages_answer_before_the_first_picture (tests/route_coverage.rs).
 pub async fn flow_of(Path(contract): Path<String>) -> Response {
-    let (picture, day) = (latest_option_chain(), latest_flow_day());
-    let found = picture
-        .as_deref()
-        .zip(day.as_deref())
-        .and_then(|(s, d)| contracts_html(s, &contract, d, now_ist_ns()));
-    match found {
-        Some(body) => plain_page(StatusCode::OK, &contract, REFRESH_SECS, &body),
-        None => plain_page(
+    let (Some(s), Some(day)) = (latest_option_chain(), latest_flow_day()) else {
+        return plain_page(
             StatusCode::NOT_FOUND,
             TITLE,
             REFRESH_SECS,
             "<p>There is no option under that name now. <a href=\"/flow\">All options</a></p>",
+        );
+    };
+    let built_ist_ns = s.built_ist_ns;
+    let day_until = day.until();
+    let generation = tickvault_storage::memory_watchdog::shed_generation();
+    if let Some(body) = FLOW_DRAWN.get_at(
+        &contract,
+        built_ist_ns,
+        day_until,
+        Instant::now(),
+        generation,
+    ) {
+        return plain_page(StatusCode::OK, &contract, REFRESH_SECS, &body);
+    }
+    let lookup_name = contract.clone();
+    let rendered = tokio::task::spawn_blocking(move || {
+        let gen_now = tickvault_storage::memory_watchdog::shed_generation();
+        let body = contracts_html_indexed(
+            &CONTRACT_INDEX,
+            &s,
+            &lookup_name,
+            &day,
+            now_ist_ns(),
+            gen_now,
+        )?;
+        let body: Arc<str> = Arc::from(body);
+        let put_gen = tickvault_storage::memory_watchdog::shed_generation();
+        if put_gen > gen_now {
+            FLOW_DRAWN.shed_if_signalled_at(put_gen);
+            CONTRACT_INDEX.shed_if_signalled_at(put_gen);
+        } else {
+            FLOW_DRAWN.put_at(
+                FlowDrawnPage {
+                    key: Arc::from(lookup_name.as_str()),
+                    built_ist_ns,
+                    day_until,
+                    drawn: Instant::now(),
+                    body: Arc::clone(&body),
+                },
+                put_gen,
+            );
+        }
+        Some(body)
+    })
+    .await;
+    match rendered {
+        Ok(Some(body)) => plain_page(StatusCode::OK, &contract, REFRESH_SECS, &body),
+        Ok(None) => plain_page(
+            StatusCode::NOT_FOUND,
+            TITLE,
+            REFRESH_SECS,
+            "<p>There is no option under that name now. <a href=\"/flow\">All options</a></p>",
+        ),
+        Err(_) => plain_page(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            TITLE,
+            REFRESH_SECS,
+            "<p class=\"look\">This page could not be drawn. It tries again by itself.</p>",
         ),
     }
 }
@@ -543,3 +894,306 @@ pub async fn flow_of(Path(contract): Path<String>) -> Response {
 #[cfg(test)]
 #[path = "flow_page_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wave42_tests {
+    use super::*;
+    use tickvault_common::option_chain::blank_row;
+    use tickvault_common::option_chain::flow::FlowMinute;
+    use tickvault_common::option_chain::flow::day::MAX_KEPT;
+
+    fn big_snapshot(built_ist_ns: i64, count: usize) -> Arc<ChainSnapshot> {
+        let mut rows = Vec::with_capacity(count + 2);
+        for i in 0..count {
+            let mut r = blank_row(i as u64 + 1, 2_400_000 + (i as i64) * 50, OptionLeg::Ce);
+            r.contract = Arc::from(format!("OPT-{i:05}-CE"));
+            r.lot = Some(65);
+            r.day_volume = Some(650);
+            r.last_paise = Some(10_000);
+            r.flow = Ok(FlowMinute {
+                buyer: 65,
+                seller: 0,
+                not_known: 0,
+            });
+            rows.push(r);
+        }
+        // Two rows sharing the exact same contract name (duplicate listing).
+        let mut dup_a = blank_row(99_001, 2_400_000, OptionLeg::Ce);
+        dup_a.contract = Arc::from("NIFTY-DUP-CE");
+        dup_a.watched = false;
+        let mut dup_b = blank_row(99_002, 2_400_000, OptionLeg::Ce);
+        dup_b.contract = Arc::from("NIFTY-DUP-CE");
+        dup_b.lot = Some(65);
+        dup_b.last_paise = Some(12_345);
+        dup_b.flow = Ok(FlowMinute {
+            buyer: 130,
+            seller: 65,
+            not_known: 0,
+        });
+        rows.push(dup_a);
+        rows.push(dup_b);
+
+        Arc::new(ChainSnapshot {
+            minute_ist_secs: 1_798_103_700,
+            built_ist_ns,
+            since_ist_ns: None,
+            packets_missed: 0,
+            unplaced: 0,
+            old_after_secs: 5,
+            groups: Vec::new(),
+            rows,
+        })
+    }
+
+    #[test]
+    fn test_wave42_flow_page_bounded_cache_and_o1_contract_lookup() {
+        // 1. Bounded TTL cache: 32-entry cap, 3s TTL, overwrite, and immediate shed eviction.
+        let cache = FlowDrawnPages::new();
+        let start = Instant::now();
+        let gen0 = cache.shed_seen.load(Ordering::Relaxed);
+        let mk = |key: &str, drawn: Instant, body: &str| FlowDrawnPage {
+            key: Arc::from(key),
+            built_ist_ns: 100,
+            day_until: Some(200),
+            drawn,
+            body: Arc::from(body),
+        };
+
+        cache.put_at(mk("NIFTY-A", start, "body-a"), gen0);
+        assert_eq!(
+            cache
+                .get_at("NIFTY-A", 100, Some(200), start, gen0)
+                .as_deref(),
+            Some("body-a")
+        );
+        // Different snapshot built_ist_ns or day_until misses immediately.
+        assert!(
+            cache
+                .get_at("NIFTY-A", 101, Some(200), start, gen0)
+                .is_none()
+        );
+        assert!(
+            cache
+                .get_at("NIFTY-A", 100, Some(201), start, gen0)
+                .is_none()
+        );
+        // Expired at TTL boundary (3s) misses.
+        assert!(
+            cache
+                .get_at("NIFTY-A", 100, Some(200), start + FLOW_PAGE_KEPT_FOR, gen0)
+                .is_none()
+        );
+        // Overwriting same key replaces in place without growing count.
+        cache.put_at(mk("NIFTY-A", start, "body-a2"), gen0);
+        assert_eq!(
+            cache
+                .get_at("NIFTY-A", 100, Some(200), start, gen0)
+                .as_deref(),
+            Some("body-a2")
+        );
+        // Cap strictly enforced at FLOW_PAGES_KEPT (32).
+        for i in 0..200 {
+            cache.put_at(mk(&format!("K-{i}"), start, "x"), gen0);
+        }
+        assert_eq!(
+            cache
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pages
+                .len(),
+            FLOW_PAGES_KEPT
+        );
+        // Advancing memory_watchdog shed_generation clears and shrinks immediately.
+        let gen1 = gen0.wrapping_add(1);
+        assert!(
+            cache
+                .get_at("NIFTY-A", 100, Some(200), start, gen1)
+                .is_none()
+        );
+        assert_eq!(
+            cache
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pages
+                .len(),
+            0
+        );
+        // Subsequent insert under gen1 works normally.
+        cache.put_at(mk("NIFTY-B", start, "body-b"), gen1);
+        assert_eq!(
+            cache
+                .get_at("NIFTY-B", 100, Some(200), start, gen1)
+                .as_deref(),
+            Some("body-b")
+        );
+
+        // 2. Pre-built O(1) contract index: builds ONCE for a 22,000-row snapshot,
+        // handles duplicate contract names, unknown names, snapshot rollover, and shed.
+        let index = ContractNameIndex::new();
+        let idx_gen0 = index.shed_seen.load(Ordering::Relaxed);
+        let snap_a = big_snapshot(1_798_103_762_000_000_000, 22_000);
+        let day_a = FlowDay::default().with(&snap_a, MAX_KEPT);
+
+        assert_eq!(index.builds.load(Ordering::Relaxed), 0);
+        // Many lookups against the same snapshot trigger exactly ONE index build.
+        for probe in [
+            "OPT-00000-CE",
+            "OPT-11000-CE",
+            "OPT-21999-CE",
+            "MISSING-OPT",
+        ] {
+            let res = index.lookup_at(&snap_a, probe, idx_gen0);
+            if probe == "MISSING-OPT" {
+                assert!(res.is_none());
+            } else {
+                assert!(res.is_some(), "expected {probe} in index");
+            }
+        }
+        assert_eq!(
+            index.builds.load(Ordering::Relaxed),
+            1,
+            "index must build once per snapshot and serve all lookups in O(1)"
+        );
+
+        // Duplicate contract name returns BOTH row indices and matches linear contracts_html.
+        let dup_indices = index
+            .lookup_at(&snap_a, "NIFTY-DUP-CE", idx_gen0)
+            .expect("duplicate contract indexed");
+        let collected: Vec<usize> = dup_indices.iter().collect();
+        assert_eq!(collected, vec![22_000, 22_001]);
+        let indexed_html = contracts_html_indexed(
+            &index,
+            &snap_a,
+            "NIFTY-DUP-CE",
+            &day_a,
+            snap_a.built_ist_ns,
+            idx_gen0,
+        )
+        .expect("indexed html");
+        let linear_html =
+            contracts_html(&snap_a, "NIFTY-DUP-CE", &day_a, snap_a.built_ist_ns).expect("linear");
+        assert_eq!(indexed_html, linear_html);
+        assert_eq!(index.builds.load(Ordering::Relaxed), 1);
+
+        // New snapshot identity triggers exactly one rebuild.
+        let snap_b = big_snapshot(1_798_103_822_000_000_000, 100);
+        assert!(index.lookup_at(&snap_b, "OPT-00050-CE", idx_gen0).is_some());
+        assert!(index.lookup_at(&snap_b, "OPT-21999-CE", idx_gen0).is_none());
+        assert_eq!(index.builds.load(Ordering::Relaxed), 2);
+
+        // Shed generation signal immediately drops the cached HashMap and rebuilds lazily.
+        let idx_gen1 = idx_gen0.wrapping_add(1);
+        index.shed_if_signalled_at(idx_gen1);
+        assert!(
+            index
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .cached
+                .is_none()
+        );
+        assert!(index.lookup_at(&snap_b, "OPT-00050-CE", idx_gen1).is_some());
+        assert_eq!(index.builds.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn test_wave42_monotonic_shed_seen_never_rewinds_or_inserts_stale_html() {
+        let cache = FlowDrawnPages::new();
+        let now = Instant::now();
+        let gen0 = cache.shed_seen.load(Ordering::Acquire);
+        let gen2 = gen0.saturating_add(2);
+        let gen1 = gen0.saturating_add(1);
+        let mk = |key: &str, body: &str| FlowDrawnPage {
+            key: Arc::from(key),
+            built_ist_ns: 100,
+            day_until: Some(200),
+            drawn: now,
+            body: Arc::from(body),
+        };
+
+        // Advance cache to gen2 and store a post-shed entry.
+        cache.put_at(mk("FRESH", "fresh-html"), gen2);
+        assert_eq!(cache.shed_seen.load(Ordering::Acquire), gen2);
+        assert_eq!(
+            cache
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .shed_seen,
+            gen2
+        );
+
+        // An older generation (gen1 < gen2) MUST NOT rewind shed_seen, MUST NOT clear
+        // the fresh gen2 entry, and MUST NOT insert stale pre-shed HTML.
+        cache.shed_if_signalled_at(gen1);
+        assert_eq!(cache.shed_seen.load(Ordering::Acquire), gen2);
+        assert_eq!(
+            cache.get_at("FRESH", 100, Some(200), now, gen1).as_deref(),
+            Some("fresh-html")
+        );
+        cache.put_at(mk("STALE", "stale-pre-shed-html"), gen1);
+        assert!(
+            cache.get_at("STALE", 100, Some(200), now, gen2).is_none(),
+            "stale pre-shed put_at must never insert HTML after a newer shed generation"
+        );
+        assert_eq!(cache.shed_seen.load(Ordering::Acquire), gen2);
+        assert_eq!(
+            cache
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .shed_seen,
+            gen2
+        );
+
+        // After a gen3 shed clears the cache, a stale gen2 put_at leaves the cache empty.
+        let gen3 = gen2.saturating_add(1);
+        cache.shed_if_signalled_at(gen3);
+        cache.put_at(mk("PRE-SHED", "must-drop"), gen2);
+        assert_eq!(
+            cache
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pages
+                .len(),
+            0
+        );
+        assert_eq!(cache.shed_seen.load(Ordering::Acquire), gen3);
+
+        // ContractNameIndex: older generation never rewinds shed_seen and never
+        // repopulates the cleared HashMap after a newer shed, yet still resolves rows.
+        let index = ContractNameIndex::new();
+        let idx_gen0 = index.shed_seen.load(Ordering::Acquire);
+        let idx_gen2 = idx_gen0.saturating_add(2);
+        let idx_gen1 = idx_gen0.saturating_add(1);
+        let snap = big_snapshot(1_798_103_822_000_000_000, 10);
+        index.shed_if_signalled_at(idx_gen2);
+        index.shed_if_signalled_at(idx_gen1);
+        assert_eq!(index.shed_seen.load(Ordering::Acquire), idx_gen2);
+        assert_eq!(
+            index
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .shed_seen,
+            idx_gen2
+        );
+        let found = index
+            .lookup_at(&snap, "NIFTY-DUP-CE", idx_gen1)
+            .expect("stale-generation lookup still serves accurate rows");
+        assert_eq!(found.iter().collect::<Vec<_>>(), vec![10, 11]);
+        assert!(
+            index
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .cached
+                .is_none(),
+            "stale pre-shed lookup must not repopulate cleared HashMap cache"
+        );
+        assert_eq!(index.builds.load(Ordering::Relaxed), 0);
+    }
+}

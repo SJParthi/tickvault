@@ -803,7 +803,12 @@ fn mutation_weekly_sweep_is_sharded_with_a_timeout_it_can_finish_in() {
     );
     assert_contains(
         &wf,
-        "MUTATION_SHARDS: ${{ (github.event_name == 'push' || inputs.changed_lines_only) && 1 || 96 }}",
+        "fromJSON('[0, 1, 2, 3, 4, 5, 6, 7]')",
+        "mutation push/changed-lines 8-shard matrix",
+    );
+    assert_contains(
+        &wf,
+        "MUTATION_SHARDS: ${{ (github.event_name == 'push' || inputs.changed_lines_only) && 8 || 96 }}",
         "mutation shard count matches the matrix",
     );
     assert_contains(
@@ -823,7 +828,7 @@ fn mutation_weekly_sweep_is_sharded_with_a_timeout_it_can_finish_in() {
     );
     assert_contains(
         &wf,
-        "timeout-minutes: ${{ (github.event_name == 'push' || inputs.changed_lines_only) && 60 || 350 }}",
+        "timeout-minutes: ${{ (github.event_name == 'push' || inputs.changed_lines_only) && 90 || 350 }}",
         "scheduled shards get the long timeout",
     );
     assert_contains(

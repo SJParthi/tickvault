@@ -340,6 +340,8 @@ impl InstrumentCoverageWriter {
     /// # Errors
     /// The ILP buffer refused the row; the buffer keeps the rows before it.
     pub fn append_row(&mut self, r: &InstrumentCoverageRow) -> Result<()> {
+        let clean_underlying = tickvault_common::sanitize::sanitize_ilp_symbol(&r.underlying);
+        let clean_detail = tickvault_common::sanitize::sanitize_ilp_string(&r.detail);
         self.buffer.set_marker().context("set_marker")?;
         let appended: Result<()> = (|| {
             self.buffer
@@ -351,7 +353,10 @@ impl InstrumentCoverageWriter {
                 .context("scope")?
                 .symbol("kind", r.kind)
                 .context("kind")?
-                .symbol("underlying", bounded_coverage_text(&r.underlying))
+                .symbol(
+                    "underlying",
+                    bounded_coverage_text(clean_underlying.as_ref()),
+                )
                 .context("underlying")?
                 .symbol("segment", r.segment)
                 .context("segment")?
@@ -364,7 +369,7 @@ impl InstrumentCoverageWriter {
                 .context("trading_date_ist")?
                 .column_i64("security_id", r.security_id)
                 .context("security_id")?
-                .column_str("detail", bounded_coverage_text(&r.detail))
+                .column_str("detail", bounded_coverage_text(&clean_detail))
                 .context("detail")?
                 .column_i64("chosen", r.chosen)
                 .context("chosen")?

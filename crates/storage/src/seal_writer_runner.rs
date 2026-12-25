@@ -555,6 +555,9 @@ impl SealEscalationSink {
                 // safe into reported losses.
                 let kept = failure.kept.min(run.len());
                 for item in &run[kept..] {
+                    if self.spill.holds_a_fuller_copy(&item.seal) {
+                        continue;
+                    }
                     let record = crate::seal_dlq::SealDlqRecord::from(&item.seal);
                     if self.dlq.append_record(&record, item.now_unix_secs).is_ok() {
                         // Z6: a fuller copy committed later must be mirrored
@@ -3827,5 +3830,77 @@ mod tests {
             !dir.as_os_str().is_empty(),
             "production_dlq_dir must be non-empty"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_wave42_chaos_h3_dlq_fallback_skips_superseded_seal() {
+        use std::os::unix::fs::PermissionsExt;
+        let (spill_dir, dlq_dir) = temp_pair("wave42-chaos-h3-dlq-superseded");
+        let day1 = jan1_noon_utc();
+        let day2 = day1 + 86_400;
+
+        let spill = std::sync::Arc::new(
+            crate::seal_spill::SealSpillWriter::with_spill_dir_for_test(spill_dir.clone()),
+        );
+        let dlq = std::sync::Arc::new(crate::seal_dlq::SealDlqWriter::with_dlq_dir_for_test(
+            dlq_dir.clone(),
+        ));
+
+        // Spill already holds a fuller copy (tick_count = 10) for (13, 0, M1, 34_200).
+        let mut fuller_bs = mk_seal(13, 0, TfIndex::M1, 34_200, 105.0);
+        fuller_bs.state.tick_count = 10;
+        let fuller = crate::seal_spill::SerializedSeal::from(&fuller_bs);
+        spill.append_seal(&fuller, day1).expect("seed fuller copy");
+
+        // Make spill_dir read-only so rotating to day2 fails append_seals.
+        std::fs::set_permissions(&spill_dir, std::fs::Permissions::from_mode(0o555))
+            .expect("chmod 555");
+
+        let mut weaker_bs = mk_seal(13, 0, TfIndex::M1, 34_200, 101.0);
+        weaker_bs.state.tick_count = 2;
+        let weaker = crate::seal_spill::SerializedSeal::from(&weaker_bs);
+        let unrelated =
+            crate::seal_spill::SerializedSeal::from(&mk_seal(25, 0, TfIndex::M1, 34_260, 200.0));
+
+        let mut overflow =
+            SealOverflow::new(std::sync::Arc::clone(&spill), std::sync::Arc::clone(&dlq));
+        let sink = overflow.split_escalation_offload();
+        assert_eq!(overflow.escalate(&weaker_bs, day2), OverflowOutcome::Queued);
+        assert_eq!(
+            overflow.escalate(&mk_seal(25, 0, TfIndex::M1, 34_260, 200.0), day2),
+            OverflowOutcome::Queued
+        );
+        drop(overflow);
+
+        let _ = sink.run(|_| {});
+
+        // Restore permissions before asserting / cleaning up.
+        std::fs::set_permissions(&spill_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 755");
+
+        assert!(spill.holds_a_fuller_copy(&weaker));
+        let dlq_files: Vec<_> = std::fs::read_dir(&dlq_dir)
+            .expect("read dlq dir")
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "ndjson"))
+            .collect();
+        assert_eq!(
+            dlq_files.len(),
+            1,
+            "one DLQ file written for unrelated seal"
+        );
+        let dlq_content = std::fs::read_to_string(&dlq_files[0]).expect("read dlq");
+        let lines: Vec<&str> = dlq_content.lines().collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "Chaos H3: superseded seal must be skipped in DLQ fallback loop"
+        );
+        let parsed: crate::seal_dlq::SealDlqRecord =
+            serde_json::from_str(lines[0]).expect("parse dlq line");
+        assert_eq!(parsed.security_id, unrelated.security_id);
+        cleanup(&spill_dir, &dlq_dir);
     }
 }

@@ -216,6 +216,7 @@ pub async fn ensure_index_constituency_table(questdb_config: &QuestDbConfig) {
         questdb_config.host, questdb_config.http_port
     );
     let client = match Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(QUESTDB_EXEC_TIMEOUT_SECS))
         .build()
     {
@@ -591,15 +592,22 @@ pub fn build_index_constituency_expiry_sql(
         feed = literal(feed)
     );
     for kept in &scope.listed_unmatched {
-        let column = match kept.by {
-            ListedBy::Isin => "isin",
-            ListedBy::Symbol => "symbol_name",
-        };
-        sql.push_str(&format!(
-            " AND NOT (index_name = {} AND {column} = {})",
-            literal(&kept.index_name),
-            literal(&kept.value)
-        ));
+        match kept.by {
+            ListedBy::Isin => {
+                sql.push_str(&format!(
+                    " AND NOT (index_name = {} AND isin IS NOT NULL AND isin = {})",
+                    literal(&kept.index_name),
+                    literal(&kept.value)
+                ));
+            }
+            ListedBy::Symbol => {
+                sql.push_str(&format!(
+                    " AND NOT (index_name = {} AND symbol_name = {})",
+                    literal(&kept.index_name),
+                    literal(&kept.value)
+                ));
+            }
+        }
     }
     sql.push(';');
     Some(sql)
@@ -671,6 +679,7 @@ pub async fn mark_missing_index_constituents_expired(
         questdb_config.host, questdb_config.http_port
     );
     let client = match Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(QUESTDB_EXEC_TIMEOUT_SECS))
         .build()
     {
@@ -782,7 +791,9 @@ mod tests {
         let sql =
             build_index_constituency_expiry_sql("dhan", false, 1_000, &s).expect("lists arrived");
         assert!(
-            sql.contains(" AND NOT (index_name = 'Nifty 50' AND isin = 'INE002A01018')"),
+            sql.contains(
+                " AND NOT (index_name = 'Nifty 50' AND isin IS NOT NULL AND isin = 'INE002A01018')"
+            ),
             "{sql}"
         );
         assert!(

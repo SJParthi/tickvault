@@ -3,8 +3,7 @@
 use super::halt::{REASON_CLOSED_WITH_POSITION, is_halt_refusal};
 use super::*;
 use tickvault_common::market_halt::{
-    HaltDay, HaltState, HaltSwitch, HaltWindow, REASON_HALT_CANDLE, REASON_HALT_UNKNOWN,
-    REASON_HALTED,
+    HaltDay, HaltState, HaltWindow, REASON_HALT_CANDLE, REASON_HALT_UNKNOWN, REASON_HALTED,
 };
 
 /// Asks for one exit of ten shares on its first strategy candle.
@@ -58,17 +57,47 @@ fn exit_intent(key: InstrumentKey) -> OrderIntent {
     }
 }
 
-fn publish(sw: &HaltSwitch, state: HaltState, windows: &[(i64, Option<i64>)]) {
-    let day = HaltDay {
+fn halt_day(state: HaltState, windows: &[(i64, Option<i64>)]) -> HaltDay {
+    HaltDay {
         state,
         windows: windows
             .iter()
             .map(|&(from, to)| HaltWindow { from, to })
             .collect(),
         ..HaltDay::new(DAY / 86_400)
-    };
-    // A beat late in the day: fresh for every second these tests use.
-    sw.publish(&day, OPEN + 20_000);
+    }
+}
+
+/// Drives `f` over `(from, to, tail)` while beating `day` at every simulated
+/// pass so `HaltSwitch::is_fresh` stays within its two-sided 30 s freshness
+/// window, mirroring the production 1 Hz watcher heartbeat.
+fn drive_beating<E: StrategyEngine>(
+    f: &mut Feed,
+    c: &mut LiveFillChain<E>,
+    day: Option<&HaltDay>,
+    (from, to, tail): (i64, i64, i64),
+    price: impl Fn(i64) -> f32,
+    vol: u32,
+) {
+    let mut s = from;
+    let mut now = from * NS;
+    let end = (to + tail) * NS;
+    while now <= end {
+        if let Some(d) = day {
+            c.halt_switch().publish(d, now / NS);
+        }
+        while s < to && s * NS + 300_000_000 <= now {
+            f.cum += vol;
+            let mut t = tap(s, s * NS + 300_000_000, price(s), f.cum, f.drop_seq);
+            t.volume_delta = vol;
+            t.first_bucket_volume_delta = vol;
+            c.on_tap(&t);
+            s += 1;
+        }
+        pass(c, now);
+        c.drain_outputs(|o| f.out.push(o));
+        now += 100_000_000;
+    }
 }
 
 /// A chain holding ten shares, whose only exit was caught by a halt that
@@ -77,7 +106,8 @@ fn caught(guard: bool) -> (LiveFillChain<OneExit>, Feed) {
     let mut c = LiveFillChain::new(OneExit::default(), setup(true), params(), (OPEN - 600) * NS)
         .expect("chain");
     c.halt_switch().set_effects(guard, false);
-    publish(c.halt_switch(), HaltState::Open, &[]);
+    let open = halt_day(HaltState::Open, &[]);
+    c.halt_switch().publish(&open, OPEN);
     c.on_position_report(&PositionReport {
         signal_id: None,
         security_id: 2885,
@@ -88,20 +118,37 @@ fn caught(guard: bool) -> (LiveFillChain<OneExit>, Feed) {
         booked_avg_paise: None,
     });
     let mut f = Feed::new();
-    f.drive(&mut c, (OPEN, OPEN + 60, 0), |_| 100.0, 1_000);
-    publish(c.halt_switch(), HaltState::Halted, &[(OPEN + 60, None)]);
-    f.drive(&mut c, (OPEN + 60, OPEN + 60, 300), |_| 100.0, 1_000);
+    drive_beating(
+        &mut f,
+        &mut c,
+        Some(&open),
+        (OPEN, OPEN + 60, 0),
+        |_| 100.0,
+        1_000,
+    );
+    let halted = halt_day(HaltState::Halted, &[(OPEN + 60, None)]);
+    drive_beating(
+        &mut f,
+        &mut c,
+        Some(&halted),
+        (OPEN + 60, OPEN + 60, 300),
+        |_| 100.0,
+        1_000,
+    );
     assert!(executions(&f.out).is_empty(), "nothing trades in the halt");
     (c, f)
 }
 
 fn trade_again(c: &mut LiveFillChain<OneExit>, f: &mut Feed) {
-    publish(
-        c.halt_switch(),
-        HaltState::Open,
-        &[(OPEN + 60, Some(OPEN + 400))],
+    let open = halt_day(HaltState::Open, &[(OPEN + 60, Some(OPEN + 400))]);
+    drive_beating(
+        f,
+        c,
+        Some(&open),
+        (OPEN + 400, OPEN + 500, 66),
+        |_| 90.0,
+        1_000,
     );
-    f.drive(c, (OPEN + 400, OPEN + 500, 66), |_| 90.0, 1_000);
 }
 
 #[test]
@@ -121,12 +168,15 @@ fn test_send_owed_exits_sends_a_caught_exit_once_at_the_new_price() {
 fn test_send_owed_exits_does_not_wait_for_the_rule_table() {
     let (mut c, mut f) = caught(true);
     // Halted and cleared by the owner with no rules filled in.
-    publish(
-        c.halt_switch(),
-        HaltState::Unknown,
-        &[(OPEN + 60, Some(OPEN + 400))],
+    let unknown = halt_day(HaltState::Unknown, &[(OPEN + 60, Some(OPEN + 400))]);
+    drive_beating(
+        &mut f,
+        &mut c,
+        Some(&unknown),
+        (OPEN + 400, OPEN + 500, 66),
+        |_| 90.0,
+        1_000,
     );
-    f.drive(&mut c, (OPEN + 400, OPEN + 500, 66), |_| 90.0, 1_000);
     assert_eq!(executions(&f.out).len(), 1, "{:?}", events(&f.out));
     assert_eq!(c.owed_exits(), 0);
 }
@@ -161,8 +211,15 @@ fn test_send_owed_exits_checks_the_position_again() {
 fn test_send_owed_exits_drops_an_exit_no_halt_touched() {
     let (mut c, mut f) = caught(true);
     // It was our own feed: the day has no halt.
-    publish(c.halt_switch(), HaltState::Open, &[]);
-    f.drive(&mut c, (OPEN + 400, OPEN + 500, 66), |_| 90.0, 1_000);
+    let open = halt_day(HaltState::Open, &[]);
+    drive_beating(
+        &mut f,
+        &mut c,
+        Some(&open),
+        (OPEN + 400, OPEN + 500, 66),
+        |_| 90.0,
+        1_000,
+    );
     assert!(executions(&f.out).is_empty());
     assert_eq!(c.owed_exits(), 0);
 }
@@ -170,8 +227,15 @@ fn test_send_owed_exits_drops_an_exit_no_halt_touched() {
 #[test]
 fn test_settle_owed_exits_at_close_records_the_open_position_once() {
     let (mut c, mut f) = caught(true);
-    publish(c.halt_switch(), HaltState::Closed, &[(OPEN + 60, None)]);
-    f.drive(&mut c, (OPEN + 400, OPEN + 400, 60), |_| 90.0, 1_000);
+    let closed = halt_day(HaltState::Closed, &[(OPEN + 60, None)]);
+    drive_beating(
+        &mut f,
+        &mut c,
+        Some(&closed),
+        (OPEN + 400, OPEN + 400, 60),
+        |_| 90.0,
+        1_000,
+    );
     let rows = events(&f.out)
         .into_iter()
         .filter(|e| e.2.as_deref() == Some(REASON_CLOSED_WITH_POSITION))
@@ -249,11 +313,16 @@ fn test_halt_refuses_entry_while_halted_or_unknown() {
     ] {
         let mut c = chain(emitting(), true);
         c.halt_switch().set_effects(true, false);
-        if let Some(state) = state {
-            publish(c.halt_switch(), state, &[(OPEN + 30, None)]);
-        }
+        let day = state.map(|s| halt_day(s, &[(OPEN + 30, None)]));
         let mut f = Feed::new();
-        f.drive(&mut c, (OPEN, OPEN + 130, 66), rising, 1_000);
+        drive_beating(
+            &mut f,
+            &mut c,
+            day.as_ref(),
+            (OPEN, OPEN + 130, 66),
+            rising,
+            1_000,
+        );
         assert!(executions(&f.out).is_empty());
         assert!(
             events(&f.out)
@@ -272,11 +341,16 @@ fn test_halt_refuses_entry_while_halted_or_unknown() {
 fn test_halt_refuses_entry_changes_nothing_with_the_guard_off() {
     let run = |halted: bool| {
         let mut c = chain(emitting(), true);
-        if halted {
-            publish(c.halt_switch(), HaltState::Halted, &[(OPEN, None)]);
-        }
+        let day = halted.then(|| halt_day(HaltState::Halted, &[(OPEN, None)]));
         let mut f = Feed::new();
-        f.drive(&mut c, (OPEN, OPEN + 130, 66), rising, 1_000);
+        drive_beating(
+            &mut f,
+            &mut c,
+            day.as_ref(),
+            (OPEN, OPEN + 130, 66),
+            rising,
+            1_000,
+        );
         format!("{:?}", executions(&f.out))
     };
     assert_eq!(run(true), run(false));
@@ -290,13 +364,16 @@ fn test_halt_refuses_entry_only_on_the_candle_the_halt_touched() {
     };
     let mut c = chain(engine, true);
     c.halt_switch().set_effects(true, false);
-    publish(
-        c.halt_switch(),
-        HaltState::Open,
-        &[(OPEN + 10, Some(OPEN + 20))],
-    );
+    let open = halt_day(HaltState::Open, &[(OPEN + 10, Some(OPEN + 20))]);
     let mut f = Feed::new();
-    f.drive(&mut c, (OPEN, OPEN + 130, 66), rising, 1_000);
+    drive_beating(
+        &mut f,
+        &mut c,
+        Some(&open),
+        (OPEN, OPEN + 130, 66),
+        rising,
+        1_000,
+    );
     let ev = events(&f.out);
     assert_eq!(
         ev.iter()
@@ -316,13 +393,34 @@ fn test_refuse_held_entry_in_halt_stops_a_held_entry_and_never_the_exit() {
     };
     let mut c = chain(engine, true);
     c.halt_switch().set_effects(true, false);
-    publish(c.halt_switch(), HaltState::Open, &[]);
+    let open = halt_day(HaltState::Open, &[]);
     let mut f = Feed::new();
-    f.drive(&mut c, (OPEN, OPEN + 60, 0), |_| 100.0, 1_000);
-    f.drive(&mut c, (OPEN + 60, OPEN + 119, 0), |_| 100.0, 0);
+    drive_beating(
+        &mut f,
+        &mut c,
+        Some(&open),
+        (OPEN, OPEN + 60, 0),
+        |_| 100.0,
+        1_000,
+    );
+    drive_beating(
+        &mut f,
+        &mut c,
+        Some(&open),
+        (OPEN + 60, OPEN + 119, 0),
+        |_| 100.0,
+        0,
+    );
     assert!(executions(&f.out).is_empty(), "the entry is still held");
-    publish(c.halt_switch(), HaltState::Halted, &[(OPEN + 119, None)]);
-    f.drive(&mut c, (OPEN + 119, OPEN + 200, 5), |_| 100.0, 1_000);
+    let halted = halt_day(HaltState::Halted, &[(OPEN + 119, None)]);
+    drive_beating(
+        &mut f,
+        &mut c,
+        Some(&halted),
+        (OPEN + 119, OPEN + 200, 5),
+        |_| 100.0,
+        1_000,
+    );
     let rows: Vec<_> = f
         .out
         .iter()
@@ -379,19 +477,34 @@ fn test_regression_a_held_entry_refused_late_leaves_the_strategys_book() {
             DAY / 86_400,
         ));
         c.halt_switch().set_effects(true, false);
-        publish(c.halt_switch(), HaltState::Open, &[]);
+        let open = halt_day(HaltState::Open, &[]);
         let dir = owner_on(&c, &format!("books-{way}"));
         let mut f = Feed::new();
-        f.drive(&mut c, (OPEN, OPEN + 60, 0), |_| 100.0, 1_000);
-        f.drive(&mut c, (OPEN + 60, OPEN + 119, 0), |_| 100.0, 0);
+        drive_beating(
+            &mut f,
+            &mut c,
+            Some(&open),
+            (OPEN, OPEN + 60, 0),
+            |_| 100.0,
+            1_000,
+        );
+        drive_beating(
+            &mut f,
+            &mut c,
+            Some(&open),
+            (OPEN + 60, OPEN + 119, 0),
+            |_| 100.0,
+            0,
+        );
         assert_eq!(c.held_orders(), 1, "{way}: the entry is still held");
         let refused = |c: &LiveFillChain<Recorder>| {
             c.strategy_books()
                 .map_or(u64::MAX, |b| b.score(0).entries_refused)
         };
         assert_eq!(refused(&c), 0, "{way}");
+        let mut after_day = open.clone();
         match way {
-            "halt" => publish(c.halt_switch(), HaltState::Halted, &[(OPEN + 119, None)]),
+            "halt" => after_day = halt_day(HaltState::Halted, &[(OPEN + 119, None)]),
             "owner" => assert!(
                 c.owner_control()
                     .apply(&Action::Stop, "r1", (OPEN + 119) * NS)
@@ -408,7 +521,14 @@ fn test_regression_a_held_entry_refused_late_leaves_the_strategys_book() {
             }
         }
         if way != "square_off" {
-            f.drive(&mut c, (OPEN + 119, OPEN + 200, 5), |_| 100.0, 1_000);
+            drive_beating(
+                &mut f,
+                &mut c,
+                Some(&after_day),
+                (OPEN + 119, OPEN + 200, 5),
+                |_| 100.0,
+                1_000,
+            );
         }
         assert_eq!(refused(&c), 1, "{way}: {:?}", events(&f.out));
         let _ = std::fs::remove_dir_all(&dir);
@@ -450,7 +570,8 @@ fn test_regression_an_exit_of_anothers_trade_is_not_owed_after_a_halt() {
     });
     c.attach_strategy_books(books);
     c.halt_switch().set_effects(true, false);
-    publish(c.halt_switch(), HaltState::Open, &[]);
+    let open = halt_day(HaltState::Open, &[]);
+    c.halt_switch().publish(&open, OPEN);
     c.on_position_report(&PositionReport {
         signal_id: None,
         security_id: 2885,
@@ -461,9 +582,23 @@ fn test_regression_an_exit_of_anothers_trade_is_not_owed_after_a_halt() {
         booked_avg_paise: None,
     });
     let mut f = Feed::new();
-    f.drive(&mut c, (OPEN, OPEN + 60, 0), |_| 100.0, 1_000);
-    publish(c.halt_switch(), HaltState::Halted, &[(OPEN + 60, None)]);
-    f.drive(&mut c, (OPEN + 60, OPEN + 60, 300), |_| 100.0, 1_000);
+    drive_beating(
+        &mut f,
+        &mut c,
+        Some(&open),
+        (OPEN, OPEN + 60, 0),
+        |_| 100.0,
+        1_000,
+    );
+    let halted = halt_day(HaltState::Halted, &[(OPEN + 60, None)]);
+    drive_beating(
+        &mut f,
+        &mut c,
+        Some(&halted),
+        (OPEN + 60, OPEN + 60, 300),
+        |_| 100.0,
+        1_000,
+    );
     assert!(
         events(&f.out)
             .iter()
@@ -512,7 +647,8 @@ fn test_regression_the_chains_own_refused_exit_is_not_told_to_the_strategy() {
     });
     c.attach_strategy_books(books);
     c.halt_switch().set_effects(true, false);
-    publish(c.halt_switch(), HaltState::Open, &[]);
+    let open = halt_day(HaltState::Open, &[]);
+    c.halt_switch().publish(&open, OPEN);
     c.on_position_report(&PositionReport {
         signal_id: None,
         security_id: 2885,
@@ -523,13 +659,34 @@ fn test_regression_the_chains_own_refused_exit_is_not_told_to_the_strategy() {
         booked_avg_paise: None,
     });
     let mut f = Feed::new();
-    f.drive(&mut c, (OPEN, OPEN + 60, 0), |_| 100.0, 1_000);
-    publish(c.halt_switch(), HaltState::Halted, &[(OPEN + 60, None)]);
-    f.drive(&mut c, (OPEN + 60, OPEN + 60, 300), |_| 100.0, 1_000);
+    drive_beating(
+        &mut f,
+        &mut c,
+        Some(&open),
+        (OPEN, OPEN + 60, 0),
+        |_| 100.0,
+        1_000,
+    );
+    let halted = halt_day(HaltState::Halted, &[(OPEN + 60, None)]);
+    drive_beating(
+        &mut f,
+        &mut c,
+        Some(&halted),
+        (OPEN + 60, OPEN + 60, 300),
+        |_| 100.0,
+        1_000,
+    );
     assert_eq!(c.owed_exits(), 1, "{:?}", events(&f.out));
     assert_eq!(c.engine().heard, vec![7], "its one answer");
-    publish(c.halt_switch(), HaltState::Closed, &[(OPEN + 60, None)]);
-    f.drive(&mut c, (OPEN + 400, OPEN + 400, 60), |_| 90.0, 1_000);
+    let closed = halt_day(HaltState::Closed, &[(OPEN + 60, None)]);
+    drive_beating(
+        &mut f,
+        &mut c,
+        Some(&closed),
+        (OPEN + 400, OPEN + 400, 60),
+        |_| 90.0,
+        1_000,
+    );
     let closed = |e: &(LiveOrderEventKind, i32, Option<String>)| {
         e.2.as_deref() == Some(REASON_CLOSED_WITH_POSITION)
     };

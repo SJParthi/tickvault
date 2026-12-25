@@ -34,13 +34,13 @@ impl FlowMinute {
         if whole(self.buyer) && whole(self.seller) {
             return self;
         }
+        let combined = u64::from(self.not_known)
+            .saturating_add(u64::from(self.buyer))
+            .saturating_add(u64::from(self.seller));
         Self {
             buyer: 0,
             seller: 0,
-            not_known: self
-                .not_known
-                .saturating_add(self.buyer)
-                .saturating_add(self.seller),
+            not_known: u32::try_from(combined).unwrap_or(u32::MAX),
         }
     }
 
@@ -127,6 +127,9 @@ mod tests {
         assert_eq!(sold.in_whole_lots(Some(8_000)), of(0, 0, 8_001));
         let right = of(16_000, 8_000, 5);
         assert_eq!(right.in_whole_lots(Some(8_000)), right);
+        // u64 accumulation safely saturates to u32::MAX without intermediate overflow.
+        let huge = of(u32::MAX - 1, u32::MAX - 1, u32::MAX - 1);
+        assert_eq!(huge.in_whole_lots(Some(8_000)), of(0, 0, u32::MAX));
     }
 
     #[test]

@@ -243,6 +243,7 @@ fn replace(path: &Path, body: &[u8], mode: u32) -> Result<()> {
         .write(true)
         .create_new(true)
         .mode(mode)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
         .open(&temp)
         .and_then(|mut file| {
             file.write_all(body)?;
@@ -408,35 +409,89 @@ fn unchanged(source: &Path, target: &Path, row: &Row) -> Result<bool> {
         && matches!((fs::read(source), fs::read(target)), (Ok(a), Ok(b)) if a == b))
 }
 
-fn copy_private(source: &Path, temp: &Path) -> std::io::Result<()> {
-    let body = fs::read(source)?;
-    OpenOptions::new()
+/// Copies `source` into a brand-new private file at `temp` (`O_CREAT|O_EXCL|O_NOFOLLOW`,
+/// mode `0o600`) and returns the open handle so the caller can `fchown`/`fchmod`/sync
+/// without a close-then-reopen TOCTOU window.
+fn copy_private(source: &Path, temp: &Path) -> std::io::Result<File> {
+    let mut src = OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(source)?;
+    if !src.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "non-regular snapshot file",
+        ));
+    }
+    let mut body = Vec::new();
+    src.read_to_end(&mut body)?;
+    let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(temp)?
-        .write_all(&body)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(temp)?;
+    file.write_all(&body)?;
+    Ok(file)
 }
 
 fn stage(source: &Path, temp: &Path, row: &Row) -> std::io::Result<()> {
-    // A binary is only ever replaced by rename, never written in place, so it
-    // is linked: this needs no space on a full disk. Text is copied, because
-    // the next deploy copies over config in place. When the disk has no room
-    // for the copy it is linked too: that later overwrite damages only this
-    // snapshot, which the checksums then refuse, and a good build that cannot
-    // be put back at all is worse.
-    let linked = row.name.starts_with(BINARIES) && fs::hard_link(source, temp).is_ok();
-    if !linked && copy_private(source, temp).is_err() {
+    stage_with(source, temp, row, copy_private)
+}
+
+fn stage_with(
+    source: &Path,
+    temp: &Path,
+    row: &Row,
+    copy: impl FnOnce(&Path, &Path) -> std::io::Result<File>,
+) -> std::io::Result<()> {
+    // Prefer a private copy first (new inode, `nlink == 1`) so restoring mode
+    // and owner never mutates the root-only backup snapshot inode and never
+    // suffers a close-then-reopen `fchown` TOCTOU. Fall back to a hard link
+    // only when copying fails (e.g. ENOSPC on a full disk). The backup
+    // snapshot lives inside the `0o700 root:root` backup directory, so on a
+    // valid hard-link fallback `nlink == 2` (`source` + `temp`) with matching
+    // `(dev, ino)` is expected; applying `fchown`, `set_permissions(row.mode)`,
+    // and `set_modified` ensures full-disk rollback restores an executable
+    // `ec2-user`-readable binary instead of leaving `0o600 root:root`, while
+    // any unexpected extra link (`nlink != 1` on copy, `nlink != 2` on hard
+    // link) or non-regular file is refused.
+    let (file, expected_nlink, expected_id) = match copy(source, temp) {
+        Ok(file) => (file, 1_u64, None),
+        Err(_) => {
+            let src_meta = fs::symlink_metadata(source)?;
+            if !src_meta.is_file() || src_meta.nlink() != 1 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "unexpected backup snapshot file type or link count",
+                ));
+            }
+            let _ = fs::remove_file(temp);
+            fs::hard_link(source, temp)?;
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(
+                    (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+                )
+                .open(temp)?;
+            (file, 2_u64, Some((src_meta.dev(), src_meta.ino())))
+        }
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || meta.nlink() != expected_nlink
+        || expected_id.is_some_and(|id| (meta.dev(), meta.ino()) != id)
+    {
         let _ = fs::remove_file(temp);
-        fs::hard_link(source, temp)?;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "unexpected staged file type, identity, or link count",
+        ));
     }
-    let file = File::open(temp)?;
     fchown(&file, Some(row.uid), Some(row.gid))?;
     file.set_permissions(fs::Permissions::from_mode(row.mode))?;
-    if !linked {
-        let secs = u64::try_from(row.modified.0).unwrap_or(0);
-        file.set_modified(UNIX_EPOCH + Duration::new(secs, row.modified.1))?;
-    }
+    let secs = u64::try_from(row.modified.0).unwrap_or(0);
+    file.set_modified(UNIX_EPOCH + Duration::new(secs, row.modified.1))?;
     file.sync_all()
 }
 
@@ -507,6 +562,7 @@ fn one_at_a_time(root: &Path) -> Option<File> {
         .create(true)
         .truncate(false)
         .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
         .open(path)
         .ok()?;
     file.lock().ok().map(|()| file)
@@ -1416,5 +1472,120 @@ mod tests {
         ] {
             assert_eq!(belongs_to_build(name), wanted, "{name}");
         }
+    }
+
+    #[test]
+    fn test_wave42_stage_copies_privately_without_mutating_backup_inode_or_following_symlinks() {
+        let host = TestBox::new();
+        let src = host.root.join("backup-bin");
+        fs::write(&src, b"binary-bytes").unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o600)).unwrap();
+        let src_meta_before = fs::metadata(&src).unwrap();
+
+        let temp = host.root.join(".tickvault.restore");
+        let row = Row {
+            name: APP.to_string(),
+            mode: 0o755,
+            uid: src_meta_before.uid(),
+            gid: src_meta_before.gid(),
+            modified: (1_700_000_000, 0),
+        };
+        stage(&src, &temp, &row).expect("stage succeeds via private copy");
+        let temp_meta = fs::metadata(&temp).unwrap();
+        let src_meta_after = fs::metadata(&src).unwrap();
+        assert_ne!(
+            temp_meta.ino(),
+            src_meta_after.ino(),
+            "staged binary must be a separate private inode, not a hard-link to backup"
+        );
+        assert_eq!(src_meta_after.nlink(), 1);
+        assert_eq!(
+            src_meta_after.mode() & 0o777,
+            0o600,
+            "backup snapshot inode permissions must stay 0600 untouched"
+        );
+        assert_eq!(temp_meta.mode() & 0o777, 0o755);
+
+        // `copy_private` refuses to follow an existing symlink at `temp`.
+        let victim = host.root.join("victim");
+        fs::write(&victim, b"keep").unwrap();
+        let link = host.root.join(".symlink.restore");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(copy_private(&src, &link).is_err());
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn test_wave42_stage_hard_link_fallback_restores_mode_and_refuses_extra_links() {
+        let host = TestBox::new();
+        let src = host.root.join("backup-bin-enospc");
+        fs::write(&src, b"binary-bytes").unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o600)).unwrap();
+        let src_meta_before = fs::metadata(&src).unwrap();
+
+        let temp = host.root.join(".tickvault.enospc.restore");
+        let row = Row {
+            name: APP.to_string(),
+            mode: 0o755,
+            uid: src_meta_before.uid(),
+            gid: src_meta_before.gid(),
+            modified: (1_700_000_000, 0),
+        };
+        let enospc = |_: &Path, _: &Path| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "no space left on device",
+            ))
+        };
+        stage_with(&src, &temp, &row, enospc).expect("hard-link fallback must succeed on ENOSPC");
+        let temp_meta = fs::metadata(&temp).unwrap();
+        assert_eq!(
+            temp_meta.ino(),
+            src_meta_before.ino(),
+            "ENOSPC fallback must hard-link the snapshot inode"
+        );
+        assert_eq!(temp_meta.nlink(), 2);
+        assert_eq!(
+            temp_meta.mode() & 0o777,
+            0o755,
+            "hard-link fallback must restore executable row.mode instead of leaving 0600"
+        );
+        assert_eq!(temp_meta.mtime(), 1_700_000_000);
+
+        // An unexpected extra link on `source` (`nlink == 2` before hard-link) must be refused.
+        let src2 = host.root.join("backup-bin-linked");
+        fs::write(&src2, b"binary-bytes").unwrap();
+        fs::set_permissions(&src2, fs::Permissions::from_mode(0o600)).unwrap();
+        let attacker_src_link = host.root.join("attacker-src-link");
+        fs::hard_link(&src2, &attacker_src_link).unwrap();
+        let temp2 = host.root.join(".tickvault.linked.restore");
+        assert!(stage_with(&src2, &temp2, &row, enospc).is_err());
+        assert_eq!(fs::metadata(&src2).unwrap().mode() & 0o777, 0o600);
+        assert!(!temp2.exists());
+
+        // An unexpected extra link created on a private copy (`nlink > 1`) must also be refused.
+        let src3 = host.root.join("backup-bin-copy-race");
+        fs::write(&src3, b"binary-bytes").unwrap();
+        fs::set_permissions(&src3, fs::Permissions::from_mode(0o600)).unwrap();
+        let temp3 = host.root.join(".tickvault.race.restore");
+        let attacker_copy_link = host.root.join("attacker-copy-link");
+        let raced_copy = |s: &Path, t: &Path| {
+            let f = copy_private(s, t)?;
+            fs::hard_link(t, &attacker_copy_link)?;
+            Ok(f)
+        };
+        assert!(stage_with(&src3, &temp3, &row, raced_copy).is_err());
+        assert_eq!(
+            fs::metadata(&attacker_copy_link).unwrap().mode() & 0o777,
+            0o600
+        );
+        assert!(!temp3.exists());
+
+        // A symlink as `source` must be refused on the hard-link fallback path too.
+        let sym_src = host.root.join("backup-symlink");
+        std::os::unix::fs::symlink(&src3, &sym_src).unwrap();
+        let temp4 = host.root.join(".tickvault.sym.restore");
+        assert!(stage_with(&sym_src, &temp4, &row, enospc).is_err());
+        assert!(!temp4.exists());
     }
 }

@@ -68,6 +68,8 @@ pub enum ClockUnknown {
     NotListed,
     /// The contract is listed and the dated rule refused it.
     Refused(CloseRefusal),
+    /// Two live contract rows in the same file disagree for the same key.
+    Ambiguous,
 }
 
 impl ClockUnknown {
@@ -79,6 +81,7 @@ impl ClockUnknown {
             Self::OtherDay => "other_day",
             Self::NotListed => "not_listed",
             Self::Refused(why) => why.as_str(),
+            Self::Ambiguous => "ambiguous",
         }
     }
 }
@@ -118,7 +121,29 @@ struct DayClocks {
     /// [`rows_print`] of the rows the build read, so an unchanged file is not
     /// built twice and a changed one of the same length is.
     rows_print: (usize, u64),
-    clocks: HashMap<ContractKey, Result<ContractClock, CloseRefusal>, ahash::RandomState>,
+    clocks: HashMap<ContractKey, Result<ContractClock, ClockUnknown>, ahash::RandomState>,
+}
+
+/// Merges two clock outcomes for the same `(security_id, segment)` key.
+/// Commutative, associative, and idempotent so row order never changes the
+/// book: `Expired` never overwrites a live clock (mirroring
+/// `contract_facts::keep`), identical live clocks stay live, and disagreeing
+/// live outcomes collapse to [`ClockUnknown::Ambiguous`]. Pure, O(1).
+fn merge_clock(
+    cur: Result<ContractClock, ClockUnknown>,
+    next: Result<ContractClock, ClockUnknown>,
+) -> Result<ContractClock, ClockUnknown> {
+    if cur == next {
+        return cur;
+    }
+    match (cur, next) {
+        (Err(ClockUnknown::Ambiguous), _) | (_, Err(ClockUnknown::Ambiguous)) => {
+            Err(ClockUnknown::Ambiguous)
+        }
+        (Err(ClockUnknown::Refused(CloseRefusal::Expired)), other)
+        | (other, Err(ClockUnknown::Refused(CloseRefusal::Expired))) => other,
+        _ => Err(ClockUnknown::Ambiguous),
+    }
 }
 
 /// The kind of an option class of the contract file, or `None` for anything
@@ -210,7 +235,11 @@ impl ContractClockBook {
             HashMap::with_capacity_and_hasher(rows.len(), ahash::RandomState::default());
         for row in rows {
             if let Some(segment) = artifact_option_segment(&row.x) {
-                clocks.insert((row.i, segment), clock_of_row(row, day_ymd, session));
+                let outcome = clock_of_row(row, day_ymd, session).map_err(ClockUnknown::Refused);
+                clocks
+                    .entry((row.i, segment))
+                    .and_modify(|cur| *cur = merge_clock(*cur, outcome))
+                    .or_insert(outcome);
             }
         }
         self.day.store(Some(Arc::new(DayClocks {
@@ -239,8 +268,7 @@ impl ContractClockBook {
         day.clocks
             .get(&key)
             .copied()
-            .ok_or(ClockUnknown::NotListed)?
-            .map_err(ClockUnknown::Refused)
+            .unwrap_or(Err(ClockUnknown::NotListed))
     }
 
     /// Whether a NEW entry must be refused: its fill window runs to
@@ -395,3 +423,94 @@ pub fn publish_for_attach(
 #[cfg(test)]
 #[path = "contract_clock_book_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wave42_tests {
+    use super::*;
+
+    fn row(i: u64, x: &str, c: &str, e: u32) -> ContractRow {
+        ContractRow {
+            i,
+            x: x.to_owned(),
+            c: c.to_owned(),
+            e,
+            s: 0,
+            l: String::new(),
+            u: "NIFTY".to_owned(),
+            z: 0,
+        }
+    }
+
+    #[test]
+    fn test_wave42_contract_clock_reused_id_never_overwrites_live() {
+        let day_ymd = 20260618;
+        let day_num = ist_midnight_secs(day_ymd)
+            .expect("valid date")
+            .div_euclid(SECS_PER_DAY);
+        let expired = row(42_001, "NSE", "OPTIDX", 20260611);
+        let live_idx = row(42_001, "NSE", "OPTIDX", 20260625);
+        let live_other_exp = row(42_001, "NSE", "OPTIDX", 20260702);
+        let live_stk = row(42_001, "NSE", "OPTSTK", 20260625);
+        let bse_same_id = row(42_001, "BSE", "OPTIDX", 20260625);
+        let expected_live = clock_of_row(&live_idx, day_ymd, SessionKind::Regular).expect("live");
+        let nse_key = (42_001, ExchangeSegment::NseFno);
+        let bse_key = (42_001, ExchangeSegment::BseFno);
+
+        // Both orders of [expired, live] and [live, expired] yield the live clock.
+        for rows in [
+            vec![expired.clone(), live_idx.clone()],
+            vec![live_idx.clone(), expired.clone()],
+            vec![expired.clone(), live_idx.clone(), expired.clone()],
+            vec![live_idx.clone(), live_idx.clone(), expired.clone()],
+        ] {
+            let book = ContractClockBook::new();
+            assert!(book.publish(&rows, day_ymd, SessionKind::Regular));
+            assert_eq!(book.clock(nse_key, day_num), Ok(expected_live));
+        }
+
+        // Only expired rows stays Refused(Expired).
+        let book_exp = ContractClockBook::new();
+        assert!(book_exp.publish(
+            &[expired.clone(), expired.clone()],
+            day_ymd,
+            SessionKind::Regular
+        ));
+        assert_eq!(
+            book_exp.clock(nse_key, day_num),
+            Err(ClockUnknown::Refused(CloseRefusal::Expired))
+        );
+
+        // Two disagreeing live rows (different expiry or different kind) collapse to Ambiguous
+        // regardless of row order and even if an expired row also appears.
+        for rows in [
+            vec![live_idx.clone(), live_other_exp.clone()],
+            vec![live_other_exp.clone(), live_idx.clone()],
+            vec![expired.clone(), live_idx.clone(), live_other_exp.clone()],
+            vec![live_idx.clone(), live_other_exp.clone(), expired.clone()],
+            vec![live_idx.clone(), live_stk.clone()],
+            vec![live_stk.clone(), live_idx.clone()],
+        ] {
+            let book = ContractClockBook::new();
+            assert!(book.publish(&rows, day_ymd, SessionKind::Regular));
+            assert_eq!(book.clock(nse_key, day_num), Err(ClockUnknown::Ambiguous));
+            assert_eq!(ClockUnknown::Ambiguous.as_str(), "ambiguous");
+            assert_eq!(
+                EntryRefusal::Unknown(ClockUnknown::Ambiguous).reason(),
+                "contract_close_unknown:ambiguous"
+            );
+        }
+
+        // Same security id on BSE never collides with NSE.
+        let book_seg = ContractClockBook::new();
+        assert!(book_seg.publish(
+            &[live_idx, bse_same_id, expired],
+            day_ymd,
+            SessionKind::Regular
+        ));
+        assert_eq!(book_seg.clock(nse_key, day_num), Ok(expected_live));
+        assert_eq!(
+            book_seg.clock(bse_key, day_num),
+            Err(ClockUnknown::Refused(CloseRefusal::VenueNotCovered))
+        );
+    }
+}

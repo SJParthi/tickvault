@@ -642,7 +642,12 @@ impl DecisionFiles {
             high_seq: lost.high_seq,
             words: 0,
         })?;
-        std::fs::write(hole_note_of(&lost.file), b"")
+        let note = hole_note_of(&lost.file);
+        crate::wal_applied_watermark::write_fresh(&note, b"")?;
+        if let Some(parent) = note.parent() {
+            crate::seal_spill::sync_directory(parent)?;
+        }
+        Ok(())
     }
 
     /// Writes one hole into the file of every day it touches: a day's reader
@@ -834,7 +839,7 @@ impl DecisionFiles {
                     return Ok(file);
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if decode(&std::fs::read(&path)?).is_ok_and(|d| !d.torn) {
+                    if file_is_intact(&path)? {
                         return std::fs::OpenOptions::new().append(true).open(&path);
                     }
                     self.first_whole_part = (day, part.saturating_add(1));
@@ -844,6 +849,25 @@ impl DecisionFiles {
             }
         }
         Err(std::io::Error::other("no free copy-decisions file name"))
+    }
+}
+
+/// Streams a copy-decisions file block by block using a `BufReader` to verify
+/// its header and every block checksum without loading the entire file into RAM.
+fn file_is_intact(path: &Path) -> std::io::Result<bool> {
+    let mut reader = std::io::BufReader::new(std::fs::File::open(path)?);
+    let mut header = [0_u8; HEADER_BYTES];
+    if fill(&mut reader, &mut header)? != HEADER_BYTES || !header.starts_with(FILE_MAGIC) {
+        return Ok(false);
+    }
+    loop {
+        match next_block(&mut reader)? {
+            NextBlock::End => return Ok(true),
+            NextBlock::Block(KIND_VERDICTS, _) => {}
+            NextBlock::Block(KIND_HOLE, words) if words.len() == 3 => {}
+            NextBlock::Block(KIND_CLOSED, words) if words.is_empty() => {}
+            NextBlock::Block(..) | NextBlock::Torn => return Ok(false),
+        }
     }
 }
 
@@ -1058,7 +1082,18 @@ impl DayDecisions {
                             }
                         }
                     }
-                    NextBlock::Block(..) => {}
+                    NextBlock::Block(KIND_HOLE, words) if words.len() == 3 => {
+                        let hole = Hole {
+                            low_seq: words[0],
+                            high_seq: words[1],
+                            words: words[2],
+                        };
+                        if hole.high_seq >= low_seq && hole.low_seq <= high_seq {
+                            out.holes.push(hole);
+                        }
+                    }
+                    NextBlock::Block(KIND_CLOSED, words) if words.is_empty() => {}
+                    NextBlock::Block(..) => torn = true,
                 }
             }
             out.torn_files = out.torn_files.saturating_add(u64::from(torn));
@@ -1162,6 +1197,13 @@ pub fn is_this_process(path: &Path) -> bool {
         n.strip_prefix(COPY_DECISIONS_FILE_PREFIX)
             .is_some_and(|r| r.starts_with(&process_stamp_nanos().to_string()))
     })
+}
+
+#[cfg(test)]
+// TEST-EXEMPT: Wave 42 test helper exercised by test_wave42_candle_sink_view_unsafe_episodes_and_copy_decisions_holes
+pub(crate) fn write_hole_and_verdict_for_test(dir: &Path, words: &[u64], hole: Option<Hole>) {
+    let mut files = DecisionFiles::new(dir.to_path_buf(), "wave42");
+    files.write(words, hole);
 }
 
 #[cfg(test)]

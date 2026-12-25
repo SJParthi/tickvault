@@ -328,9 +328,16 @@ fn restore(dir: &Path, spill_dir: &Path, now_unix_secs: i64) -> std::io::Result<
             .map(|n| spill_dir.join(format!("{name}.{n}")))
             .find(|p| !p.exists())
             .ok_or_else(|| std::io::Error::other("no free spill file name"))?;
-        let tmp = dir.join("restore.tmp");
-        crate::wal_applied_watermark::write_fresh(&tmp, &bytes)?;
-        std::fs::rename(&tmp, &free)?;
+        // Stage the temp file inside `spill_dir` so the atomic rename never
+        // crosses filesystems (EXDEV) when `dir` and `spill_dir` live on
+        // different mounts.
+        let tmp = spill_dir.join(format!("restore.{}.tmp", std::process::id()));
+        let staged = crate::wal_applied_watermark::write_fresh(&tmp, &bytes)
+            .and_then(|()| std::fs::rename(&tmp, &free));
+        if let Err(err) = staged {
+            drop(std::fs::remove_file(&tmp));
+            return Err(err);
+        }
         sync_directory(spill_dir)?;
     }
     remove_files(dir);

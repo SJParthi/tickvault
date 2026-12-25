@@ -134,9 +134,14 @@ fn test_regression_the_fold_takes_trades_only_inside_a_special_days_own_session(
         (MORNING, (12, 30, 0), false),
         (SHORT_WEEKDAY, (12, 59, 59), true),
         (SHORT_WEEKDAY, (13, 0, 0), false),
+        // Closed-day late-afternoon session (Sunday 14:05..15:40): owns its own window
+        // (W42-1 C2: sessions on a non-trading day straddling 15:30 are not ordinary days).
+        (LATE_AFTERNOON, (10, 0, 0), false),
+        (LATE_AFTERNOON, (14, 5, 0), true),
+        (LATE_AFTERNOON, (15, 39, 59), true),
+        (LATE_AFTERNOON, (15, 40, 0), false),
+        (LATE_AFTERNOON, (15, 44, 59), false),
         // Unchanged: the ordinary window, plus the evening where there is one.
-        (LATE_AFTERNOON, (10, 0, 0), true),
-        (LATE_AFTERNOON, (15, 44, 59), true),
         (WEEKDAY_EVENING, (10, 0, 0), true),
         (WEEKDAY_EVENING, (15, 44, 59), true),
         (WEEKDAY_EVENING, (18, 30, 0), true),
@@ -149,6 +154,10 @@ fn test_regression_the_fold_takes_trades_only_inside_a_special_days_own_session(
     }
     let day = |date: &str| at(date, 0, 0, 0) / 86_400;
     assert_eq!(own_session_on_ist_day(day(SHORT)), Some((49_500, 53_100)));
+    assert_eq!(
+        own_session_on_ist_day(day(LATE_AFTERNOON)),
+        Some((50_700, 56_400))
+    );
     assert_eq!(own_session_on_ist_day(day(ORDINARY)), None);
     assert_eq!(own_session_on_ist_day(u32::MAX), None);
 }

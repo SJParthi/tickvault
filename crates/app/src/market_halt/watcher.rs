@@ -25,8 +25,9 @@ use tickvault_common::market_halt::{
     HALT_INDICES, HALT_WATCH_CLOSE_SOD, HaltCommand, HaltDay, HaltEvent, HaltInputs, HaltMachine,
     HaltRules, HaltSource, HaltState, HaltStep, HaltSwitch, MarketHaltConfig, SWITCH,
 };
+use tickvault_storage::ilp_overflow::{count_given_up_rows, register_given_up_rows};
 use tickvault_storage::market_halt_events_persistence::{
-    ensure_market_halt_events_table, write_market_halt_event,
+    MARKET_HALT_EVENTS_TABLE, ensure_market_halt_events_table, write_market_halt_event,
 };
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
@@ -175,12 +176,15 @@ impl Watcher {
             self.closes_checked = false;
         }
         let sod = now.rem_euclid(SECS_PER_DAY);
+        let muhurat = tickvault_storage::ltt_correction::ist_day_date(day)
+            .and_then(tickvault_common::market_hours::installed_muhurat_session_secs);
+        let latch_open = close_latch_allowed(sod, muhurat);
         let mut indices = [None; 2];
         for (i, latch) in self.closes.iter_mut().enumerate() {
             let Some(mut r) = inputs.index_reading(i, now, INDEX_FRESH_SECS) else {
                 continue;
             };
-            if (CLOSE_READ_FROM_SOD..HALT_WATCH_CLOSE_SOD).contains(&sod) {
+            if latch_open {
                 let before = latch.held;
                 if latch.see(r.close_paise) {
                     warn!(
@@ -222,8 +226,16 @@ impl Watcher {
         );
         if let Some(e) = step.event {
             if self.unsent.len() >= MAX_UNSENT {
-                self.unsent.pop_front();
+                let dropped = self.unsent.pop_front();
                 self.pushed_out = self.pushed_out.saturating_add(1);
+                error!(
+                    code = ErrorCode::StorageGap03AuditWriteFailed.code_str(),
+                    stage = "market_halt_events_overflow",
+                    dropped_state = dropped.map_or("none", |d| d.state.label()),
+                    max_unsent = MAX_UNSENT,
+                    "market halt watch: unsent event queue full; oldest audit row dropped"
+                );
+                count_given_up_rows(MARKET_HALT_EVENTS_TABLE, 1);
             }
             self.unsent.push_back(e);
         }
@@ -313,6 +325,18 @@ fn log_event(e: &HaltEvent) {
     }
 }
 
+/// Whether second-of-day `sod` allows latching yesterday's index close:
+/// regular trading pre-open through close (`09:00..15:30 IST`), or a Muhurat
+/// evening session (`start - 15 min..end`). Pure.
+fn close_latch_allowed(sod: i64, muhurat: Option<(u32, u32)>) -> bool {
+    if (CLOSE_READ_FROM_SOD..HALT_WATCH_CLOSE_SOD).contains(&sod) {
+        return true;
+    }
+    muhurat.is_some_and(|(from, to)| {
+        (i64::from(from).saturating_sub(SPECIAL_OPEN_QUIET_SECS)..i64::from(to)).contains(&sod)
+    })
+}
+
 /// Whether second-of-day `sod` lies outside the special session `window` (a
 /// drill day's break included) or in its first [`SPECIAL_OPEN_QUIET_SECS`].
 /// `false` on an ordinary day. Pure.
@@ -386,6 +410,7 @@ fn checked_rules(cfg: &MarketHaltConfig) -> Option<HaltRules> {
 /// `None` when `[market_halt] enabled = false`.
 // TEST-EXEMPT: spawn glue. The step (`second`), the file and the sender are tested below; the call site is pinned by market_halt_wiring_guard.rs.
 pub fn boot(config: &ApplicationConfig) -> Option<JoinHandle<()>> {
+    register_given_up_rows(MARKET_HALT_EVENTS_TABLE);
     let cfg = &config.market_halt;
     SWITCH.set_effects(cfg.guard_paper_orders, cfg.pause_silence_checks);
     if !cfg.enabled {
@@ -510,3 +535,45 @@ async fn run(
 #[cfg(test)]
 #[path = "watcher_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wave42_tests {
+    use super::*;
+
+    #[test]
+    fn test_wave42_watcher_muhurat_close_latch_and_overflow_accounting() {
+        // Regular day: 09:00..15:30 allowed; 18:00..19:15 disallowed.
+        assert!(close_latch_allowed(32_400, None));
+        assert!(close_latch_allowed(55_799, None));
+        assert!(!close_latch_allowed(55_800, None));
+        assert!(!close_latch_allowed(65_700, None));
+
+        // Muhurat evening session (18:15..19:15 = 65_700..69_300): allows 18:00..19:15.
+        let muhurat = Some((65_700, 69_300));
+        assert!(!close_latch_allowed(64_799, muhurat));
+        assert!(close_latch_allowed(64_800, muhurat));
+        assert!(close_latch_allowed(65_700, muhurat));
+        assert!(close_latch_allowed(69_299, muhurat));
+        assert!(!close_latch_allowed(69_300, muhurat));
+
+        // Overflow beyond MAX_UNSENT drops oldest row, tracks pushed_out, and counts given_up_rows.
+        register_given_up_rows(MARKET_HALT_EVENTS_TABLE);
+        let day = 20_500_i64;
+        let base = day * SECS_PER_DAY + 36_000;
+        let mut w = Watcher::new(None, 80, Saved::default(), base);
+        let inputs = FeedInputs::new();
+        for i in 0..=MAX_UNSENT {
+            let cmd = if i % 2 == 0 {
+                HaltCommand::Halt { resume_at: None }
+            } else {
+                HaltCommand::Clear
+            };
+            let _ = w.second(base + i64::try_from(i).expect("fits"), &inputs, Some(cmd));
+        }
+        assert_eq!(w.unsent.len(), MAX_UNSENT);
+        assert!(
+            w.pushed_out >= 1,
+            "at least one audit row must have been evicted on overflow"
+        );
+    }
+}

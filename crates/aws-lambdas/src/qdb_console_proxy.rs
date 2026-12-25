@@ -87,7 +87,7 @@ pub const READ_CHUNK: usize = 262_144;
 pub const SQL_ALLOWED_PREFIXES: [&str; 4] = ["select", "show", "explain", "with"];
 
 /// Banned mutating keywords, whole-word, anywhere (parity: `_SQL_BANNED`).
-pub const SQL_BANNED: [&str; 30] = [
+pub const SQL_BANNED: [&str; 31] = [
     "insert",
     "update",
     "delete",
@@ -118,6 +118,7 @@ pub const SQL_BANNED: [&str; 30] = [
     "touch",
     "long_sequence",
     "read_parquet",
+    "parquet_metadata",
 ];
 
 pub const MAX_SQL_LEN: usize = 20_000;
@@ -289,11 +290,97 @@ fn is_standalone_allowed_func_call(q: &str) -> bool {
     tail.is_empty() || is_limit_clause_only(tail)
 }
 
+/// Replace single-quoted SQL string literals (handling `''` escapes) with
+/// spaces so data values like `'resume'` do not trip operational keyword bans,
+/// while explicitly lexing double-quoted SQL identifiers (`"..."`, handling
+/// `""` escapes) so a `'` inside `"'"` can NEVER enter single-quoted string
+/// mode and hide real SQL tokens. Emits double-quoted identifier contents
+/// delimited by spaces so `"files"('/')` and `"flush_query_cache"()` remain
+/// visible. Returns `None` (fail closed) on unterminated `'` / `"` quotes,
+/// backticks, or bare `$` dollar-quotes (`$$` / `$tag$`).
+fn strip_single_quoted_literals(input: &str) -> Option<String> {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' => {
+                out.push(' ');
+                let mut closed = false;
+                while let Some(inner) = chars.next() {
+                    if inner == '\'' {
+                        if matches!(chars.peek(), Some('\'')) {
+                            chars.next();
+                        } else {
+                            closed = true;
+                            break;
+                        }
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+                out.push(' ');
+            }
+            '"' => {
+                out.push(' ');
+                let mut closed = false;
+                while let Some(inner) = chars.next() {
+                    if inner == '"' {
+                        if matches!(chars.peek(), Some('"')) {
+                            chars.next();
+                            out.push(' ');
+                        } else {
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        out.push(inner);
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+                out.push(' ');
+            }
+            '`' | '$' => return None,
+            _ => out.push(ch),
+        }
+    }
+    Some(out)
+}
+
+/// True when `unquoted` (already lowercased) invokes QuestDB's `files(...)`
+/// table function (`\bfiles[\s\p{Cc}]*\(`), preventing host filesystem
+/// enumeration via ASCII, Unicode NBSP, or control-char separators.
+fn calls_files_table_fn(unquoted: &str) -> bool {
+    let mut start = 0;
+    while let Some(rel) = unquoted[start..].find("files") {
+        let at = start + rel;
+        let end = at + "files".len();
+        let before_ok = unquoted[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_word_char(c));
+        if before_ok
+            && unquoted[end..]
+                .chars()
+                .find(|c| !(c.is_whitespace() || c.is_control()))
+                .is_some_and(|c| c == '(')
+        {
+            return true;
+        }
+        start = end;
+    }
+    false
+}
+
 /// Read-only gate (hardened 2026-07-02; introspection superset 2026-07-03;
-/// Wave-32 W32-A5-02 bare-func suffix hardening).
+/// Wave-32 W32-A5-02 bare-func suffix hardening; Wave-42 `files(...)`,
+/// control-char, dollar-quote, and single-quoted literal hardening).
 /// Rules, all fail-closed — legacy `_is_safe_sql` parity:
-/// 1. SINGLE STATEMENT: one trailing ';' is stripped; ANY remaining ';'
-///    rejects (closes the "select 1; <unlisted mutator>" chaining gap).
+/// 1. NO CONTROL CHARS outside `\t`, `\n`, `\r`, and SINGLE STATEMENT: one
+///    trailing ';' is stripped; ANY remaining ';' rejects (closes the
+///    "select 1; <unlisted mutator>" chaining gap).
 /// 2. NO SQL COMMENTS ('--' or '/*'): keeps the banned-word scan honest —
 ///    comments could otherwise hide/split keywords.
 /// 3. First TOKEN must be an allowed read-only keyword (select/show/explain/
@@ -303,12 +390,21 @@ fn is_standalone_allowed_func_call(q: &str) -> bool {
 ///    introspection works while `tables() UNION ALL SELECT * FROM ticks` /
 ///    `JOIN` / comma-join bypasses are rejected. "explainx ..." / "selector ..."
 ///    are still rejected.
-/// 4. No mutating keyword (whole-word) anywhere — incl. QuestDB mutators
-///    (BACKUP/CHECKPOINT/SNAPSHOT/...). False-positive rejects on string
-///    literals are accepted (fail-closed).
+/// 4. No core SQL mutator keyword (`SQL_BANNED[..16]`) anywhere, no QuestDB
+///    operational mutator (`SQL_BANNED[16..]`) or `files(...)` call outside
+///    single-quoted string literals (an unclosed quote, backtick, or bare `$`
+///    dollar-quote fails closed).
 ///
 /// Pure function — fully unit-tested.
 pub fn is_safe_sql(query: &str) -> bool {
+    // Fail closed on any control character outside ordinary SQL whitespace
+    // (`\t`, `\n`, `\r`) — catches post-decode `%0b` etc. before `.trim()`.
+    if query
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+    {
+        return false;
+    }
     let lowered = query.trim().to_lowercase();
     let mut q: &str = &lowered;
     if q.is_empty() {
@@ -331,8 +427,22 @@ pub fn is_safe_sql(query: &str) -> bool {
     if !allowed_first {
         return false;
     }
-    // Rule 4 — banned keywords anywhere (still applies to func calls).
-    !SQL_BANNED.iter().any(|kw| contains_word(q, kw))
+    // Rule 4 — balanced quotes + no `files(...)` + no banned keywords.
+    // Core SQL DML/DDL mutators (`SQL_BANNED[..16]`) remain fail-closed even
+    // inside quotes (preserving legacy oracle corpus parity), while QuestDB
+    // operational keywords (`SQL_BANNED[16..]`, e.g. `resume`/`suspend`/`set`)
+    // and `files(...)` are scanned outside single-quoted string literals so
+    // queries like `WHERE action = 'resume'` succeed.
+    let Some(unquoted) = strip_single_quoted_literals(q) else {
+        return false;
+    };
+    if calls_files_table_fn(&unquoted) {
+        return false;
+    }
+    !SQL_BANNED[..16].iter().any(|kw| contains_word(q, kw))
+        && !SQL_BANNED[16..]
+            .iter()
+            .any(|kw| contains_word(&unquoted, kw))
 }
 
 // --------------------------------------------------------------- path gating
@@ -781,12 +891,24 @@ pub struct ReqwestUpstream {
     client: reqwest::blocking::Client,
 }
 
+static SHARED_QDB_CLIENT: std::sync::OnceLock<reqwest::blocking::Client> =
+    std::sync::OnceLock::new();
+
 impl ReqwestUpstream {
     pub fn new() -> Result<Self, reqwest::Error> {
-        Self::with_timeouts(
+        if let Some(client) = SHARED_QDB_CLIENT.get() {
+            return Ok(Self {
+                client: client.clone(),
+            });
+        }
+        let upstream = Self::with_timeouts(
             std::time::Duration::from_secs(CONNECT_TIMEOUT_SECS),
             std::time::Duration::from_secs(TIMEOUT_SECS),
-        )
+        )?;
+        if SHARED_QDB_CLIENT.set(upstream.client.clone()).is_err() {
+            // Another thread initialized the shared client concurrently.
+        }
+        Ok(upstream)
     }
 
     /// Timeout-injectable constructor so the live tests can exercise the
@@ -796,6 +918,9 @@ impl ReqwestUpstream {
         read: std::time::Duration,
     ) -> Result<Self, reqwest::Error> {
         let client = reqwest::blocking::Client::builder()
+            // Never route private VPC QuestDB relay traffic through ambient
+            // HTTP_PROXY / HTTPS_PROXY / ALL_PROXY env vars.
+            .no_proxy()
             // The `_NoFollowRedirect` port: never follow ANY 3xx (QuestDB's
             // / 301 is unframed on a never-closed socket; following would
             // hang draining it).
@@ -1152,7 +1277,7 @@ mod tests {
         // byte-for-byte (operator-control/handler.py — the Rust port of
         // that lambda re-pins the same literals on its side).
         assert_eq!(SQL_ALLOWED_PREFIXES, ["select", "show", "explain", "with"]);
-        assert_eq!(SQL_BANNED.len(), 30);
+        assert_eq!(SQL_BANNED.len(), 31);
         assert_eq!(
             SQL_BANNED,
             [
@@ -1186,6 +1311,7 @@ mod tests {
                 "touch",
                 "long_sequence",
                 "read_parquet",
+                "parquet_metadata",
             ]
         );
         for (q, want) in [
@@ -1194,6 +1320,13 @@ mod tests {
             ("select /* x */ 1", false),
             ("backup table ticks", false),
             ("select backup from t", false),
+            (r#"SELECT 1 AS "'", flush_query_cache(), 1 AS "'""#, false),
+            ("SELECT * FROM parquet_metadata('x')", false),
+            (r#"SELECT * FROM "files"('/')"#, false),
+            (
+                r#"SELECT * FROM market_halt_events WHERE "action" = 'resume'"#,
+                true,
+            ),
             ("WITH x AS (SELECT 1) SELECT * FROM x", true),
             ("show tables", true),
             ("select 1;", true),
@@ -2029,5 +2162,42 @@ mod tests {
         assert_eq!(leading_func_name("TABLES()"), None);
         assert_eq!(leading_func_name("123func()"), None);
         assert_eq!(leading_func_name("select * from ticks"), None);
+    }
+
+    #[test]
+    fn test_wave42_sql_gate_blocks_percent_0b_control_chars_nbsp_files_and_tagged_dollar() {
+        for bad in [
+            "SELECT * FROM files\x0b('/')",
+            "SELECT * FROM files\u{00a0}('/')",
+            "SELECT * FROM files\u{2003}('/')",
+            "SELECT\x0b1",
+            "\x0bSELECT 1",
+            "SELECT 1\x0c",
+            "SELECT 1\x00",
+            "SELECT $a$'$a$, flush_query_cache(), $a$'$a$",
+            "SELECT $tag$'drop'$tag$",
+            "SELECT $1",
+        ] {
+            assert!(!is_safe_sql(bad), "qdb proxy must block: {bad:?}");
+        }
+        assert!(is_safe_sql("SELECT\t'$100'\nFROM ticks"));
+
+        // Post-decode `%0b` in rawQuery (which passes ASCII raw_query check) must be
+        // rejected fail-closed by `gate()` / `is_safe_sql()` inside `handle_core`.
+        for raw_q in [
+            "query=SELECT+*+FROM+files%0b(%27/%27)",
+            "query=SELECT%0b1",
+            "query=SELECT+%24a%24%27%24a%24%2C+flush_query_cache()%2C+%24a%24%27%24a%24",
+            "query=SELECT+*+FROM+files%C2%A0(%27/%27)",
+        ] {
+            let mut up = FakeUpstream::never_called();
+            let resp = handle_core(&event("GET", "/exec", raw_q), FAKE_BASE, &mut up);
+            assert_eq!(
+                resp,
+                json!({"err": "denied_sql"}),
+                "handle_core must reject encoded payload {raw_q:?}"
+            );
+            assert!(up.calls.borrow().is_empty());
+        }
     }
 }

@@ -313,6 +313,10 @@ mod tests {
                 day(2027, 1, 7),
                 "Dhan data plan ends 2027-01-08 (1 day left)",
             ),
+            (
+                day(2027, 1, 8),
+                "Dhan data plan ends 2027-01-08 (0 days left)",
+            ),
             (day(2027, 1, 9), "Dhan data plan ended 2027-01-08"),
         ] {
             assert_eq!(describe_end(end, today), words);

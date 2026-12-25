@@ -218,6 +218,18 @@ fn special_open(calendar: &TradingCalendar, now: i64) -> bool {
         })
 }
 
+/// Whether today's session open (or a Muhurat evening open) has not yet
+/// finished its busy-look window, so saving stays open across restarts. Pure.
+pub(super) fn still_expecting_open(calendar: &TradingCalendar, day: NaiveDate, now: i64) -> bool {
+    let sod = now.rem_euclid(SECS_PER_DAY);
+    let until = calendar
+        .muhurat_session_secs(day)
+        .map_or(BUSY_UNTIL_SECS_OF_DAY, |(start, _)| {
+            BUSY_UNTIL_SECS_OF_DAY.max(i64::from(start).saturating_add(SPECIAL_BUSY_SECS))
+        });
+    sod < until
+}
+
 /// [`next_look`], and one every minute while a special session opens. Pure.
 fn look_due(now: i64, looks: Option<Looks>, opening: bool) -> Option<Looks> {
     next_look(now, looks).or_else(|| {
@@ -267,7 +279,8 @@ async fn run(config: Arc<ApplicationConfig>, calendar: Arc<TradingCalendar>) {
             publish_morning_check(Arc::clone(&check));
             if calendar.is_session_day(day) {
                 let more_to_come = opening || busy(now, due.first);
-                saver.hold(&check, more_to_come, save::saved_before);
+                let expecting_open = still_expecting_open(&calendar, day, now);
+                saver.hold(&check, more_to_come, expecting_open, save::saved_before);
             }
         }
         saver.save_due(&config.questdb).await;

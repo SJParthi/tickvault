@@ -220,6 +220,9 @@ jobs:
   # rapid merges replace each other's waiting push run by design; a hung lane
   # is named only once GitHub has ended it; if this workflow itself does not
   # run, nothing reports that.
+  # 2026-12-25 (Wave 42, Issue #2404): filter by `.created_at` instead of
+  # `.updated_at` so GitHub's 90-day log retention sweep bumping `updated_at`
+  # never resurrects 3-month-old archived runs as fresh regressions.
   report_red_lanes:
     name: Open an issue for scheduled lanes that did not finish green
     runs-on: ubuntu-24.04
@@ -237,7 +240,7 @@ jobs:
           SINCE=$(date -u -d '25 hours ago' +%Y-%m-%dT%H:%M:%SZ); : > /tmp/red.md
           for lane in mutation bench full-test-nightly chaos-nightly fuzz safety; do
             events='event=schedule&'; if [ "$lane" = mutation ]; then events=; fi
-            gh api "repos/${GH_REPO}/actions/workflows/${lane}.yml/runs?${events}branch=main&status=completed&per_page=30" --template '{{range .workflow_runs}}{{if and (ge .updated_at "'"$SINCE"'") (ne .conclusion "success")}}- {{.name}} ended {{.conclusion}}: {{.html_url}}{{"\n"}}{{end}}{{end}}' >> /tmp/red.md || echo "- ${lane}: its runs could not be read" >> /tmp/red.md
+            gh api "repos/${GH_REPO}/actions/workflows/${lane}.yml/runs?${events}branch=main&status=completed&per_page=30" --template '{{range .workflow_runs}}{{if and (ge .created_at "'"$SINCE"'") (ne .conclusion "success")}}- {{.name}} ended {{.conclusion}}: {{.html_url}}{{"\n"}}{{end}}{{end}}' >> /tmp/red.md || echo "- ${lane}: its runs could not be read" >> /tmp/red.md
           done
           if [ ! -s /tmp/red.md ]; then echo "every scheduled lane that finished since $SINCE is green"; exit 0; fi
           cat /tmp/red.md; gh label create scheduled-lane-red --color B60205 --force

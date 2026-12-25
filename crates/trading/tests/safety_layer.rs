@@ -261,8 +261,9 @@ mod reconciliation_safety {
         // Fill data mismatch should generate an update
         assert_eq!(updates.len(), 1, "quantity mismatch must generate update");
         assert_eq!(updates[0].traded_qty, 8);
-        // No status mismatch (both TRADED) but fill data differs
-        assert_eq!(report.mismatches_found, 0); // status matches
+        // Fill data divergence counts as a mismatch even when statuses agree
+        assert_eq!(report.mismatches_found, 1);
+        assert_eq!(report.mismatched_order_ids, vec!["1"]);
     }
 
     /// SAFETY-B1-02: Reconciliation with matching data produces no updates.

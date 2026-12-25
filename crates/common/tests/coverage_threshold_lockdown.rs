@@ -270,15 +270,17 @@ fn coverage_lockdown_pinned_floors_are_sane() {
 /// and enforced by `coverage_prod_report` in the Coverage & Perf job). Same
 /// up-only rule as `PINNED_CRATE_FLOORS`: the four-run minimum of the
 /// production-only figure, rounded down to one decimal, minus 0.3.
+/// Wave 42 (2026-12-25): conservatively ratcheted UP from green main CI run
+/// 51750797088 leaving ~0.6-2.8% headroom so PR CI never flakes.
 const PINNED_PRODUCTION_FLOORS: &[(&str, f64)] = &[
-    ("api", 96.6),
-    ("app", 71.4),
-    ("aws-lambdas", 77.8),
+    ("api", 97.0),
+    ("app", 76.0),
+    ("aws-lambdas", 82.0),
     ("common", 99.2),
-    ("core", 88.4),
-    ("storage", 87.8),
-    ("tickvault-logs-mcp", 88.1),
-    ("trading", 94.9),
+    ("core", 89.0),
+    ("storage", 88.5),
+    ("tickvault-logs-mcp", 89.5),
+    ("trading", 95.2),
 ];
 
 /// Every problem with the `[production]` table of `content`: a missing or
@@ -363,7 +365,7 @@ fn production_floor_checker_refuses_duplicates_unpinned_and_lowered_floors() {
     assert!(production_floor_violations(&real).is_empty());
 
     let insert_after_app =
-        |extra: &str| real.replacen("app = 71.4\n", &format!("app = 71.4\n{extra}\n"), 1);
+        |extra: &str| real.replacen("app = 76.0\n", &format!("app = 76.0\n{extra}\n"), 1);
     for planted in ["app = 1.0", "\"app\" = 1.0", "app = 99.0"] {
         let text = insert_after_app(planted);
         assert_ne!(text, real, "the plant must land in the real file");
@@ -385,7 +387,7 @@ fn production_floor_checker_refuses_duplicates_unpinned_and_lowered_floors() {
             .iter()
             .any(|p| p.contains("no pin"))
     );
-    let lowered = real.replacen("app = 71.4\n", "app = 71.3\n", 1);
+    let lowered = real.replacen("app = 76.0\n", "app = 75.9\n", 1);
     assert!(
         production_floor_violations(&lowered)
             .iter()
@@ -493,4 +495,67 @@ fn production_pin_sanity_bites_on_a_dropped_or_mistyped_pin() {
         problems.iter().any(|p| p.contains("names no pinned crate")),
         "{problems:?}"
     );
+}
+
+/// Wave 42 (2026-12-25): per-file production-only floors (the `[files]` table,
+/// enforced by `coverage_prod_report`). Same up-only ratchet rule as
+/// `PINNED_PRODUCTION_FLOORS`: measured on green main CI run 51750797088.
+const PINNED_FILE_FLOORS: &[(&str, f64)] = &[
+    ("crates/app/src/main.rs", 9.0),
+    ("crates/app/src/dhan_feed_stack.rs", 60.5),
+    ("crates/app/src/dhan_live_crossverify_boot.rs", 63.0),
+    ("crates/core/src/websocket/pool_supervisor.rs", 89.5),
+    ("crates/storage/src/ws_frame_spill.rs", 91.5),
+    ("crates/trading/src/oms/engine.rs", 92.0),
+    ("crates/storage/src/tick_persistence.rs", 85.2),
+    ("crates/storage/src/depth_persistence.rs", 87.0),
+    ("crates/storage/src/partition_archive.rs", 86.8),
+    ("crates/storage/src/seal_writer_task.rs", 90.0),
+    ("crates/app/src/order_runtime.rs", 78.6),
+    ("crates/aws-lambdas/src/operator_control.rs", 76.0),
+    ("crates/tickvault-logs-mcp/src/tools.rs", 87.5),
+];
+
+#[test]
+fn coverage_lockdown_file_floors_present_and_at_or_above_pins() {
+    let content = read_thresholds_toml();
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root"); // APPROVED: test
+    let mut in_files = false;
+    let mut found: Vec<(String, f64)> = Vec::new();
+    let mut problems = Vec::new();
+    for line in canonical_lines(&content) {
+        if line.starts_with('[') {
+            in_files = line == "[files]";
+            continue;
+        }
+        if !in_files {
+            continue;
+        }
+        let Some((name, value)) = parse_threshold_line(&line) else {
+            problems.push(format!("unparseable [files] line: {line}"));
+            continue;
+        };
+        let path = name.trim_matches('"').to_string();
+        if found.iter().any(|(p, _)| *p == path) {
+            problems.push(format!("[files] writes `{path}` twice"));
+            continue;
+        }
+        if !workspace_root.join(&path).is_file() {
+            problems.push(format!("[files] path `{path}` does not exist on disk"));
+        }
+        found.push((path, value));
+    }
+    for (path, floor) in PINNED_FILE_FLOORS {
+        match found.iter().find(|(p, _)| p == path) {
+            None => problems.push(format!("[files] lost the `{path}` floor")),
+            Some((_, value)) if *value < *floor => problems.push(format!(
+                "[files] `{path}` = {value} is BELOW the pinned {floor}; floors only move up"
+            )),
+            Some(_) => {}
+        }
+    }
+    assert!(problems.is_empty(), "Wave 42 [files]: {problems:#?}");
 }

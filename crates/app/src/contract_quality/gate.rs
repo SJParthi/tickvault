@@ -28,8 +28,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 use arc_swap::ArcSwapOption;
+use chrono::NaiveDate;
 use tickvault_common::constants::{
     EXCHANGE_SEGMENT_BSE_EQ, EXCHANGE_SEGMENT_IDX_I, EXCHANGE_SEGMENT_NSE_EQ,
+    TICK_PERSIST_END_SECS_OF_DAY_IST,
 };
 use tickvault_common::segment::segment_code_to_str;
 use tickvault_core::websocket::pool_supervisor;
@@ -37,6 +39,7 @@ use tickvault_storage::candle_contract_labels::{CandleContractLabels, candle_con
 
 use super::ContractKey;
 use super::grade::{Grade, SOCKET_SLOTS};
+use crate::trade_safety::ist_day_of_ist_nanos;
 
 /// Oldest socket check an entry is judged on.
 pub const LIVE_CHECK_MAX_AGE_SECS: i64 = 60;
@@ -51,10 +54,215 @@ pub const ENTRIES_BLOCKED_COUNTER: &str = "tv_contract_quality_entries_blocked_t
 const NANOS_PER_SEC: i64 = 1_000_000_000;
 const MILLIS_PER_SEC: i64 = 1_000;
 
-/// Sockets are held to [`SOCKET_FRESH_SECS`] from 09:16 to 15:30 IST. Before
-/// that the exchange itself is quiet, so any frame since the start counts.
-const FRESH_FROM_SECS_OF_DAY: u32 = 33_360;
-const FRESH_TO_SECS_OF_DAY: u32 = 55_800;
+/// Regular session open (09:15 IST) and close (15:45 IST, matching
+/// [`TICK_PERSIST_END_SECS_OF_DAY_IST`]) used when the calendar has no
+/// replacement own session for the day.
+pub(super) const REGULAR_SESSION_OPEN_SECS: u32 = 33_300;
+pub(super) const REGULAR_SESSION_CLOSE_SECS: u32 = TICK_PERSIST_END_SECS_OF_DAY_IST;
+const FRESH_WARMUP_SECS: u32 = 60;
+const MAX_SECS_OF_DAY: u32 = 86_400;
+/// 11 bits hold any minute of day `0..=1_440` (`2^11 = 2_048`); 4 fields take
+/// 44 bits, leaving 20 bits for `ist_day + 1` (~2,870 years from epoch).
+const MIN_BITS: u32 = 11;
+const MIN_MASK: u64 = (1_u64 << MIN_BITS) - 1;
+const DAY_SHIFT: u32 = 4 * MIN_BITS;
+const MAX_DAY_KEY: u64 = 1_u64 << (64 - DAY_SHIFT);
+
+const _: () = assert!(MAX_SECS_OF_DAY / 60 <= MIN_MASK as u32);
+const _: () = assert!(REGULAR_SESSION_OPEN_SECS.is_multiple_of(60));
+const _: () = assert!(REGULAR_SESSION_CLOSE_SECS.is_multiple_of(60));
+
+/// Active session window(s) for one IST day:
+/// - `primary`: either the day's own replacement session (e.g. a holiday
+///   Muhurat or special afternoon-only Sunday session) or the regular
+///   `09:15..15:45 IST` window.
+/// - `extra`: an optional second window on the same regular trading day (e.g.
+///   an evening Muhurat session on a regular weekday), so neither session
+///   blinds the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DaySessionWindows {
+    pub(super) primary: (u32, u32),
+    pub(super) extra: Option<(u32, u32)>,
+}
+
+impl DaySessionWindows {
+    pub(super) const REGULAR: Self = Self {
+        primary: (REGULAR_SESSION_OPEN_SECS, REGULAR_SESSION_CLOSE_SECS),
+        extra: None,
+    };
+
+    pub(super) const fn single(window: (u32, u32)) -> Self {
+        Self {
+            primary: window,
+            extra: None,
+        }
+    }
+
+    /// Whether `secs_of_day` is past the 60 s opening warmup and before the
+    /// close of any session window on this day. O(1).
+    pub(super) const fn holds_freshness(self, secs_of_day: u32) -> bool {
+        const fn in_one(window: (u32, u32), secs_of_day: u32) -> bool {
+            let fresh_from = window.0.saturating_add(FRESH_WARMUP_SECS);
+            secs_of_day >= fresh_from && secs_of_day < window.1
+        }
+        in_one(self.primary, secs_of_day)
+            || match self.extra {
+                Some(extra) => in_one(extra, secs_of_day),
+                None => false,
+            }
+    }
+
+    /// Whether `secs_of_day` falls within `[open - preopen_secs, close)` of
+    /// any session window on this day. O(1).
+    pub(super) const fn contains_with_preopen(self, secs_of_day: u32, preopen_secs: u32) -> bool {
+        const fn in_one(window: (u32, u32), secs_of_day: u32, preopen_secs: u32) -> bool {
+            let from = window.0.saturating_sub(preopen_secs);
+            secs_of_day >= from && secs_of_day < window.1
+        }
+        in_one(self.primary, secs_of_day, preopen_secs)
+            || match self.extra {
+                Some(extra) => in_one(extra, secs_of_day, preopen_secs),
+                None => false,
+            }
+    }
+}
+
+/// Resolves a day's session window(s) from its optional replacement session
+/// (`own_session_on_ist_day`) and optional Muhurat session
+/// (`installed_muhurat_session_secs`). Pure, O(1).
+pub(super) fn resolve_day_windows(
+    own_session: Option<(u32, u32)>,
+    muhurat_session: Option<(u32, u32)>,
+) -> DaySessionWindows {
+    let valid = |&(s, e): &(u32, u32)| s < e && e <= MAX_SECS_OF_DAY;
+    if let Some(own) = own_session.filter(valid) {
+        return DaySessionWindows::single(own);
+    }
+    DaySessionWindows {
+        primary: (REGULAR_SESSION_OPEN_SECS, REGULAR_SESSION_CLOSE_SECS),
+        extra: muhurat_session.filter(valid),
+    }
+}
+
+const fn pack_day_windows(day_key: u64, windows: DaySessionWindows) -> Option<u64> {
+    if day_key == 0 || day_key >= MAX_DAY_KEY {
+        return None;
+    }
+    let (p_open, p_close) = windows.primary;
+    if p_open >= p_close || p_close > MAX_SECS_OF_DAY || p_open % 60 != 0 || p_close % 60 != 0 {
+        return None;
+    }
+    let (e_open_m, e_close_m) = match windows.extra {
+        Some((e_open, e_close)) => {
+            if e_open >= e_close
+                || e_close > MAX_SECS_OF_DAY
+                || e_open % 60 != 0
+                || e_close % 60 != 0
+            {
+                return None;
+            }
+            ((e_open / 60) as u64, (e_close / 60) as u64)
+        }
+        None => (0, 0),
+    };
+    let p_open_m = (p_open / 60) as u64;
+    let p_close_m = (p_close / 60) as u64;
+    Some(
+        (day_key << DAY_SHIFT)
+            | (p_open_m << (3 * MIN_BITS))
+            | (p_close_m << (2 * MIN_BITS))
+            | (e_open_m << MIN_BITS)
+            | e_close_m,
+    )
+}
+
+const fn unpack_day_windows(packed: u64, day_key: u64) -> Option<DaySessionWindows> {
+    if packed == 0 || (packed >> DAY_SHIFT) != day_key {
+        return None;
+    }
+    // APPROVED: each field is 11 bits (<= 1_440) and multiplied by 60 (<= 86_400 < u32::MAX).
+    #[allow(clippy::cast_possible_truncation)]
+    let p_open = (((packed >> (3 * MIN_BITS)) & MIN_MASK) as u32) * 60;
+    // APPROVED: each field is 11 bits (<= 1_440) and multiplied by 60 (<= 86_400 < u32::MAX).
+    #[allow(clippy::cast_possible_truncation)]
+    let p_close = (((packed >> (2 * MIN_BITS)) & MIN_MASK) as u32) * 60;
+    // APPROVED: each field is 11 bits (<= 1_440) and multiplied by 60 (<= 86_400 < u32::MAX).
+    #[allow(clippy::cast_possible_truncation)]
+    let e_open = (((packed >> MIN_BITS) & MIN_MASK) as u32) * 60;
+    // APPROVED: each field is 11 bits (<= 1_440) and multiplied by 60 (<= 86_400 < u32::MAX).
+    #[allow(clippy::cast_possible_truncation)]
+    let e_close = ((packed & MIN_MASK) as u32) * 60;
+    let extra = if e_close == 0 {
+        None
+    } else {
+        Some((e_open, e_close))
+    };
+    Some(DaySessionWindows {
+        primary: (p_open, p_close),
+        extra,
+    })
+}
+
+/// 1-slot lock-free per-day cache packing
+/// `(ist_day + 1) << 44 | p_open_m << 33 | p_close_m << 22 | e_open_m << 11 | e_close_m`.
+/// Refuses to cache when `lookup` returns `None` (no calendar installed yet),
+/// preventing boot-order cache poisoning.
+struct DaySessionCache(AtomicU64);
+
+impl DaySessionCache {
+    const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    fn windows_for(
+        &self,
+        ist_day: i64,
+        lookup: impl FnOnce(u32, NaiveDate) -> Option<DaySessionWindows>,
+    ) -> DaySessionWindows {
+        let Some(date) = tickvault_storage::ltt_correction::ist_day_date(ist_day) else {
+            return DaySessionWindows::REGULAR;
+        };
+        let Ok(day_u32) = u32::try_from(ist_day) else {
+            return DaySessionWindows::REGULAR;
+        };
+        let day_key = u64::from(day_u32) + 1;
+        let packed = self.0.load(Ordering::Relaxed);
+        if let Some(windows) = unpack_day_windows(packed, day_key) {
+            return windows;
+        }
+        let Some(windows) = lookup(day_u32, date) else {
+            // Calendar is not installed yet: return regular hours WITHOUT
+            // writing to the cache so early boot queries cannot poison it.
+            return DaySessionWindows::REGULAR;
+        };
+        if let Some(word) = pack_day_windows(day_key, windows) {
+            self.0.store(word, Ordering::Relaxed);
+        }
+        windows
+    }
+}
+
+static SESSION_WINDOW_CACHE: DaySessionCache = DaySessionCache::new();
+
+/// Resolves today's session window(s) in O(1) via a 1-slot per-day atomic
+/// cache:
+/// - Replacement special/holiday Muhurat session when `own_session_on_ist_day`
+///   is present;
+/// - Regular `09:15..15:45 IST` plus any evening/extra Muhurat session when
+///   `own_session_on_ist_day` is absent;
+/// - Does NOT cache before the trading calendar is installed.
+pub(super) fn session_window_for_ist_day(ist_day: i64) -> DaySessionWindows {
+    SESSION_WINDOW_CACHE.windows_for(ist_day, |day_u32, date| {
+        tickvault_common::market_hours::installed_calendar_session_day(date)?;
+        let own = tickvault_common::market_hours::own_session_on_ist_day(day_u32);
+        let muhurat = if own.is_some() {
+            None
+        } else {
+            tickvault_common::market_hours::installed_muhurat_session_secs(date)
+        };
+        Some(resolve_day_windows(own, muhurat))
+    })
+}
 
 /// Why an entry is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,7 +363,8 @@ pub struct SocketsNow(u32);
 
 impl SocketsNow {
     /// `down` is the feed's down mask, `last_frame_ms` each socket's last
-    /// frame (unix millis). Pure, O(32).
+    /// frame (unix millis), using the regular session window (`09:15..15:45`).
+    /// Pure, O(32).
     #[must_use]
     pub fn judge(
         down: u64,
@@ -163,7 +372,27 @@ impl SocketsNow {
         now_ms: i64,
         secs_of_day: u32,
     ) -> Self {
-        let held_to_fresh = (FRESH_FROM_SECS_OF_DAY..FRESH_TO_SECS_OF_DAY).contains(&secs_of_day);
+        Self::judge_in_window(
+            down,
+            last_frame_ms,
+            now_ms,
+            secs_of_day,
+            DaySessionWindows::REGULAR,
+        )
+    }
+
+    /// [`Self::judge`] parameterized by the day's [`DaySessionWindows`] so
+    /// Muhurat evening sessions, regular-day+evening Muhurat days, and regular
+    /// 15:30–15:45 F&O trading enforce socket freshness identically. Pure, O(32).
+    #[must_use]
+    pub(super) fn judge_in_window(
+        down: u64,
+        last_frame_ms: impl Fn(u8) -> Option<i64>,
+        now_ms: i64,
+        secs_of_day: u32,
+        session_windows: DaySessionWindows,
+    ) -> Self {
+        let held_to_fresh = session_windows.holds_freshness(secs_of_day);
         let mut bits = 0_u32;
         for slot in 0..SOCKET_SLOTS {
             let Ok(slot) = u8::try_from(slot) else {
@@ -200,11 +429,13 @@ impl SocketsNow {
         let now_ms = now_ist_ns
             .saturating_sub(tickvault_common::constants::IST_UTC_OFFSET_NANOS)
             .div_euclid(NANOS_PER_SEC / MILLIS_PER_SEC);
-        Self::judge(
+        let window = session_window_for_ist_day(ist_day_of_ist_nanos(now_ist_ns));
+        Self::judge_in_window(
             pool_supervisor::live_shed::main_feed_socket_loss_state(),
             pool_supervisor::last_frame_wall_ms,
             now_ms,
             super::secs_of_day(now_ist_ns),
+            window,
         )
     }
 
@@ -358,11 +589,13 @@ pub fn default_gate() -> &'static QualityGate {
     Box::leak(Box::new(QualityGate::new()))
 }
 
-/// Registers the counter at 0 per reason, so "none" is a reading.
+/// Registers the counter at 0 per reason and the per-grade instrument gauges
+/// at 0, so "none" is a reading from boot.
 pub fn register_gate_metrics() {
     for block in EntryBlock::ALL {
         metrics::counter!(ENTRIES_BLOCKED_COUNTER, "reason" => block.as_str()).increment(0);
     }
+    super::evening::register_grade_gauges();
 }
 
 #[cfg(test)]
@@ -577,6 +810,214 @@ mod tests {
         let names: std::collections::HashSet<_> =
             EntryBlock::ALL.iter().map(|b| b.as_str()).collect();
         assert_eq!(names.len(), EntryBlock::ALL.len());
+    }
+
+    #[test]
+    fn test_wave42_contract_quality_muhurat_session_cache() {
+        use std::sync::atomic::AtomicUsize;
+
+        let cache = DaySessionCache::new();
+        let calls = AtomicUsize::new(0);
+        let muhurat_day = 20_765_i64; // 2026-11-08 (Diwali Muhurat)
+        let regular_day = muhurat_day + 1;
+        let muhurat_window = DaySessionWindows::single((65_700_u32, 69_300_u32)); // 18:15..19:15 IST
+        let lookup = |_day: u32, d: NaiveDate| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            if d == tickvault_storage::ltt_correction::ist_day_date(muhurat_day).expect("date") {
+                Some(muhurat_window)
+            } else {
+                Some(DaySessionWindows::REGULAR)
+            }
+        };
+
+        // First call on Muhurat day populates cache; second call hits cache without lookup.
+        assert_eq!(cache.windows_for(muhurat_day, lookup), muhurat_window);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(cache.windows_for(muhurat_day, lookup), muhurat_window);
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            1,
+            "same day must hit 1-slot atomic cache"
+        );
+
+        // Next day invalidates the 1-slot cache and falls back to 09:15..15:45 (33_300..56_700).
+        let regular = DaySessionWindows::REGULAR;
+        assert_eq!(regular.primary, (33_300, TICK_PERSIST_END_SECS_OF_DAY_IST));
+        assert_eq!(cache.windows_for(regular_day, lookup), regular);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(cache.windows_for(regular_day, lookup), regular);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // Negative test day bypasses cache safely and still resolves fallback.
+        assert_eq!(cache.windows_for(-1, lookup), regular);
+
+        // Freshness checks in SocketsNow::judge_in_window:
+        let last = |slot: u8| match slot {
+            0 => Some(1_000_000),
+            1 => Some(1_000_000 - 60_001), // stale
+            _ => None,
+        };
+        // Regular day 15:35 IST (56_100): between 15:30 and 15:45 F&O end -> stale socket 1 rejected!
+        assert_eq!(
+            SocketsNow::judge_in_window(0, last, 1_000_000, 56_100, regular),
+            sockets(&[0])
+        );
+        // After 15:45 IST (56_700): outside regular session -> freshness relaxed.
+        assert_eq!(
+            SocketsNow::judge_in_window(0, last, 1_000_000, 56_700, regular),
+            sockets(&[0, 1])
+        );
+        // Muhurat evening: 18:15:59 (warmup) relaxed, 18:16:00..19:14:59 enforces freshness, 19:15 relaxed.
+        assert_eq!(
+            SocketsNow::judge_in_window(0, last, 1_000_000, 65_759, muhurat_window),
+            sockets(&[0, 1])
+        );
+        assert_eq!(
+            SocketsNow::judge_in_window(0, last, 1_000_000, 65_760, muhurat_window),
+            sockets(&[0])
+        );
+        assert_eq!(
+            SocketsNow::judge_in_window(0, last, 1_000_000, 69_299, muhurat_window),
+            sockets(&[0])
+        );
+        assert_eq!(
+            SocketsNow::judge_in_window(0, last, 1_000_000, 69_300, muhurat_window),
+            sockets(&[0, 1])
+        );
+
+        // NeedsWatch window covers [open - 5min, close) for both regular (09:10..15:45) and Muhurat (18:10..19:15).
+        assert!(!super::super::live::needs_window_contains(32_999, regular));
+        assert!(super::super::live::needs_window_contains(33_000, regular));
+        assert!(super::super::live::needs_window_contains(56_699, regular));
+        assert!(!super::super::live::needs_window_contains(56_700, regular));
+        assert!(!super::super::live::needs_window_contains(
+            65_399,
+            muhurat_window
+        ));
+        assert!(super::super::live::needs_window_contains(
+            65_400,
+            muhurat_window
+        ));
+        assert!(super::super::live::needs_window_contains(
+            69_299,
+            muhurat_window
+        ));
+        assert!(!super::super::live::needs_window_contains(
+            69_300,
+            muhurat_window
+        ));
+
+        // Pre-registration of both gate counters and evening grade gauges succeeds at boot.
+        register_gate_metrics();
+        super::super::evening::register_unsaved_rows();
+    }
+
+    #[test]
+    fn test_wave42_uninstalled_calendar_does_not_poison_session_cache() {
+        use std::sync::atomic::AtomicUsize;
+
+        let cache = DaySessionCache::new();
+        let installed = AtomicBool::new(false);
+        let calls = AtomicUsize::new(0);
+        let day = 20_765_i64;
+        let muhurat_only = DaySessionWindows::single((65_700, 69_300)); // 18:15..19:15 IST
+
+        let lookup = |_d: u32, _date: NaiveDate| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            installed.load(Ordering::Relaxed).then_some(muhurat_only)
+        };
+
+        // Calls before the trading calendar is installed return regular hours WITHOUT
+        // populating the cache, so subsequent calls keep retrying until install.
+        assert_eq!(cache.windows_for(day, lookup), DaySessionWindows::REGULAR);
+        assert_eq!(cache.0.load(Ordering::Relaxed), 0);
+        assert_eq!(cache.windows_for(day, lookup), DaySessionWindows::REGULAR);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(cache.0.load(Ordering::Relaxed), 0);
+
+        // Once the calendar is installed, the next call loads and caches the real window.
+        installed.store(true, Ordering::Relaxed);
+        assert_eq!(cache.windows_for(day, lookup), muhurat_only);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_ne!(cache.0.load(Ordering::Relaxed), 0);
+
+        // Following calls hit the 1-slot atomic cache with zero lookup calls.
+        assert_eq!(cache.windows_for(day, lookup), muhurat_only);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn test_wave42_regular_trading_day_plus_evening_muhurat_keeps_both_windows_active() {
+        use std::sync::atomic::AtomicUsize;
+
+        let cache = DaySessionCache::new();
+        let calls = AtomicUsize::new(0);
+        let day = 20_766_i64;
+        let evening_muhurat = (64_800_u32, 69_300_u32); // 18:00..19:15 IST
+
+        // Regular trading day with an evening Muhurat session:
+        // `own_session_on_ist_day` is `None`, `installed_muhurat_session_secs` is `Some(18:00..19:15)`.
+        let dual = resolve_day_windows(None, Some(evening_muhurat));
+        assert_eq!(
+            dual,
+            DaySessionWindows {
+                primary: (REGULAR_SESSION_OPEN_SECS, REGULAR_SESSION_CLOSE_SECS),
+                extra: Some(evening_muhurat),
+            }
+        );
+
+        // Round-trip through the single-AtomicU64 DaySessionCache (O(1), lock-free).
+        let lookup = |_d: u32, _date: NaiveDate| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Some(dual)
+        };
+        assert_eq!(cache.windows_for(day, lookup), dual);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(cache.windows_for(day, lookup), dual);
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            1,
+            "dual regular+Muhurat windows must pack into single AtomicU64 cache"
+        );
+
+        let last = |slot: u8| match slot {
+            0 => Some(1_000_000),
+            1 => Some(1_000_000 - 60_001), // stale
+            _ => None,
+        };
+        // 10:00 IST (36_000): active during regular session -> stale socket 1 rejected!
+        assert_eq!(
+            SocketsNow::judge_in_window(0, last, 1_000_000, 36_000, dual),
+            sockets(&[0])
+        );
+        assert!(super::super::live::needs_window_contains(36_000, dual));
+
+        // 16:30 IST (59_400): gap between 15:45 regular close and 18:00 Muhurat open -> OFF!
+        assert_eq!(
+            SocketsNow::judge_in_window(0, last, 1_000_000, 59_400, dual),
+            sockets(&[0, 1])
+        );
+        assert!(!super::super::live::needs_window_contains(59_400, dual));
+
+        // 18:30 IST (66_600): active during evening Muhurat -> stale socket 1 rejected!
+        assert_eq!(
+            SocketsNow::judge_in_window(0, last, 1_000_000, 66_600, dual),
+            sockets(&[0])
+        );
+        assert!(super::super::live::needs_window_contains(66_600, dual));
+
+        // Holiday / own replacement session (e.g. Diwali Sunday 18:15..19:15): replaces 09:15..15:45.
+        let own_only = resolve_day_windows(Some((65_700, 69_300)), Some((65_700, 69_300)));
+        assert_eq!(own_only, DaySessionWindows::single((65_700, 69_300)));
+        assert_eq!(
+            SocketsNow::judge_in_window(0, last, 1_000_000, 36_000, own_only),
+            sockets(&[0, 1]),
+            "replacement session must NOT enforce regular morning hours"
+        );
+        assert_eq!(
+            SocketsNow::judge_in_window(0, last, 1_000_000, 66_600, own_only),
+            sockets(&[0])
+        );
     }
 
     proptest! {

@@ -170,10 +170,25 @@ pub async fn ensure_feed_unreadable_frames_table(questdb: &QuestDbConfig) -> boo
 /// with a warning, so it never holds the others back.
 ///
 /// # Errors
-/// The request, or a non-2xx answer: none of the rows is known to be stored.
+/// The request, a non-2xx answer, or a suspect QuestDB WAL sink: none of the
+/// rows is known to be stored.
 pub async fn write_feed_unreadable_frames(
     questdb: &QuestDbConfig,
     rows: &[UnreadableFrameRow],
+) -> Result<()> {
+    write_feed_unreadable_frames_with_watermark(
+        questdb,
+        rows,
+        crate::wal_applied_watermark::applied_watermark(),
+    )
+    .await
+}
+
+// TEST-EXEMPT: Wave 42 internal helper exercised by test_wave42_token_and_audit_writers_respect_da13b_sink_suspect
+pub(crate) async fn write_feed_unreadable_frames_with_watermark(
+    questdb: &QuestDbConfig,
+    rows: &[UnreadableFrameRow],
+    wm: &crate::wal_applied_watermark::AppliedWatermark,
 ) -> Result<()> {
     let mut body = Vec::new();
     for row in rows {
@@ -185,6 +200,11 @@ pub async fn write_feed_unreadable_frames(
     if body.is_empty() {
         return Ok(());
     }
+    let pre_episode = wm.suspect_episode_count();
+    anyhow::ensure!(
+        !wm.is_sink_suspect(),
+        "feed_unreadable_frames: QuestDB WAL sink is suspect; deferring write for retry"
+    );
     let client = crate::http_client::build_probe_client(QUESTDB_TIMEOUT_SECS)
         .map_err(|err| anyhow::anyhow!("{err}"))?;
     let url = format!(
@@ -201,6 +221,10 @@ pub async fn write_feed_unreadable_frames(
         resp.status().is_success(),
         "feed_unreadable_frames write answered {}",
         resp.status()
+    );
+    anyhow::ensure!(
+        !wm.is_sink_suspect() && wm.suspect_episode_count() == pre_episode,
+        "feed_unreadable_frames: QuestDB WAL sink turned suspect during write; deferring write for retry"
     );
     Ok(())
 }

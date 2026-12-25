@@ -38,7 +38,7 @@ use tickvault_common::error_code::ErrorCode;
 use tickvault_common::feed::Feed;
 
 use crate::audit_spill::{
-    AuditSpill, AuditSpillTable, confirm_or_rescue_post_flush, spawn_audit_spill_drain_once,
+    AuditSpill, AuditSpillTable, confirm_or_rescue_post_flush_on, spawn_audit_spill_drain_once,
     spill_failed_batch,
 };
 use crate::tick_ilp::{IlpLine, OwnIlpBuffer};
@@ -206,9 +206,25 @@ async fn post_row(questdb: &QuestDbConfig, body: Vec<u8>) -> bool {
 /// Writes every queued event until the last sender is gone: to the table once
 /// it is ensured, else to the disk tier.
 async fn run_token_event_writer(
+    rows: mpsc::Receiver<TokenEventRow>,
+    questdb: QuestDbConfig,
+    spill: AuditSpill,
+) {
+    run_token_event_writer_with_watermark(
+        rows,
+        questdb,
+        spill,
+        crate::wal_applied_watermark::applied_watermark(),
+    )
+    .await;
+}
+
+// TEST-EXEMPT: Wave 42 internal helper exercised by test_wave42_token_and_audit_writers_respect_da13b_sink_suspect
+pub(crate) async fn run_token_event_writer_with_watermark(
     mut rows: mpsc::Receiver<TokenEventRow>,
     questdb: QuestDbConfig,
     spill: AuditSpill,
+    wal: &crate::wal_applied_watermark::AppliedWatermark,
 ) {
     let mut ensured = false;
     while let Some(row) = rows.recv().await {
@@ -223,16 +239,22 @@ async fn run_token_event_writer(
                 continue;
             }
         };
-        let wal = crate::wal_applied_watermark::applied_watermark();
         let episode = wal.suspect_episode_count();
+        if wal.is_sink_suspect() {
+            crate::off_worker::off_worker(|| {
+                let _spilled = spill_failed_batch(Some(&spill), &body, 1);
+            });
+            continue;
+        }
         if !ensured {
             ensured = ensure_token_event_audit_table(&questdb).await;
         }
-        let posted = ensured && post_row(&questdb, body.clone()).await;
+        let posted = ensured && !wal.is_sink_suspect() && post_row(&questdb, body.clone()).await;
         // Each arm that fails logs and counts itself (`spill_failed_batch`).
         crate::off_worker::off_worker(|| {
             if posted {
-                let _confirmed = confirm_or_rescue_post_flush(Some(&spill), episode, &body, 1);
+                let _confirmed =
+                    confirm_or_rescue_post_flush_on(Some(&spill), wal, episode, &body, 1);
             } else {
                 let _spilled = spill_failed_batch(Some(&spill), &body, 1);
             }
@@ -418,5 +440,297 @@ mod tests {
         ];
         expected.sort();
         assert_eq!(stored, expected);
+    }
+
+    #[tokio::test]
+    async fn test_wave42_token_and_audit_writers_respect_da13b_sink_suspect() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        use crate::feed_gap_audit_persistence::{FeedGapAuditWriter, FeedGapRow};
+        use crate::feed_unreadable_frames_persistence::{
+            UnreadableFrameRow, write_feed_unreadable_frames_with_watermark,
+        };
+        use crate::market_halt_events_persistence::write_market_halt_event_with_watermark;
+        use crate::premarket_checks_persistence::{
+            PremarketCheckRow, append_premarket_checks_with_watermark,
+        };
+        use crate::tick_spill_replay::list_spill_files;
+        use crate::wal_applied_watermark::AppliedWatermark;
+        use crate::ws_event_audit_persistence::WsEventAuditWriter;
+        use tickvault_common::feed::Feed;
+        use tickvault_common::market_halt::{HaltEvent, HaltSource, HaltState};
+        use tickvault_common::ws_event_types::{
+            WsEventAuditRow, WsEventKind, WsSubscriptionDetail, WsType,
+        };
+
+        let wm = Arc::new(AppliedWatermark::new_for_tests());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let trigger_mid_flight = Arc::new(AtomicBool::new(false));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub");
+        let port = listener.local_addr().expect("addr").port();
+        let hits_srv = Arc::clone(&hits);
+        let wm_srv = Arc::clone(&wm);
+        let mid_srv = Arc::clone(&trigger_mid_flight);
+        let srv_handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let hits_c = Arc::clone(&hits_srv);
+                let wm_c = Arc::clone(&wm_srv);
+                let mid_c = Arc::clone(&mid_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 16_384];
+                    let _ = stream.read(&mut buf).await;
+                    hits_c.fetch_add(1, Ordering::SeqCst);
+                    if mid_c.load(Ordering::SeqCst) {
+                        // Simulate a WAL suspension episode starting and recovering mid-POST
+                        // before HTTP 204 returns.
+                        wm_c.note_questdb_probe(false);
+                        wm_c.note_questdb_probe(true);
+                    }
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let cfg = QuestDbConfig {
+            host: "127.0.0.1".to_owned(),
+            http_port: port,
+            pg_port: 1,
+            ilp_port: 1,
+        };
+        let gap_row = FeedGapRow {
+            gap_start_ist_nanos: DAY + 100,
+            gap_end_ist_nanos: DAY + 200,
+            feed: Feed::Dhan,
+            ws_type: WsType::MainFeed,
+            connection_index: 0,
+            reason: "eof",
+            dhan_code: -1,
+            instruments_held: 10,
+            attempts: 1,
+            open_at_shutdown: false,
+            silent_secs: None,
+        };
+        let ws_row = WsEventAuditRow {
+            event_ts_ist_nanos: DAY + 300,
+            trading_date_ist_nanos: DAY,
+            feed: Feed::Dhan,
+            ws_type: WsType::MainFeed,
+            connection_index: 0,
+            pool_size: 1,
+            event_kind: WsEventKind::Disconnected,
+            source: "test".to_owned(),
+            reason: "eof".to_owned(),
+            dhan_code: -1,
+            down_secs: 1,
+            attempts: 1,
+            market_hours: true,
+            subscription: WsSubscriptionDetail::NONE,
+        };
+        let halt_event = HaltEvent {
+            at: 1_728_036_010,
+            state: HaltState::Halted,
+            source: HaltSource::Rule,
+            index: Some(1),
+            move_bps: -1_003,
+            percent: 10,
+            halted_from: Some(1_728_036_001),
+            resume_at: Some(1_728_038_700),
+            trading_from: None,
+        };
+        let pm_row = PremarketCheckRow {
+            day_start_ist_nanos: DAY,
+            check_name: "Ban list".to_owned(),
+            feed: "dhan",
+            state: "ok",
+            answer: "none".to_owned(),
+            details: "clean".to_owned(),
+            checked_at_ist_nanos: DAY + 1_000,
+        };
+        let unreadable_row = UnreadableFrameRow {
+            received_at_ist_nanos: DAY + 2_000,
+            feed: Feed::Dhan,
+            connection_index: 0,
+            capture_seq: 1_786_000_000_000_131_072,
+            unreadable: 1,
+            cut_short: 0,
+            skipped: 0,
+            bytes_lost: 32,
+            message_bytes: 64,
+            in_log: true,
+        };
+
+        // --- Phase 1: Pre-existing WAL suspect MUST skip HTTP POST completely ---
+        wm.note_questdb_probe(false);
+        assert!(wm.is_sink_suspect());
+
+        // 1. TokenEventAudit writer spills directly without calling HTTP POST.
+        let tok_dir = TestDir::new();
+        let tok_spill = AuditSpill::in_dir(
+            AuditSpillTable::TokenEventAudit,
+            tok_dir.path().to_path_buf(),
+        );
+        let (tok_tx, tok_rx) = TokenEventSender::channel(4);
+        assert!(tok_tx.record(row()));
+        drop(tok_tx);
+        run_token_event_writer_with_watermark(tok_rx, cfg.clone(), tok_spill, &wm).await;
+        assert_eq!(
+            list_spill_files(tok_dir.path()).len(),
+            1,
+            "token_event_audit must spill directly when WAL sink is suspect"
+        );
+
+        // 2. FeedGapAuditWriter spills directly without calling HTTP POST.
+        let gap_dir = TestDir::new();
+        let mut gap_writer = FeedGapAuditWriter::new(&cfg).with_spill_dir(gap_dir.path());
+        gap_writer.append_row(&gap_row).expect("append gap");
+        let wm_c = Arc::clone(&wm);
+        tokio::task::spawn_blocking(move || {
+            gap_writer
+                .flush_with_watermark(&wm_c)
+                .expect("spilled cleanly");
+            assert_eq!(gap_writer.pending(), 0);
+        })
+        .await
+        .expect("join gap");
+        assert_eq!(
+            list_spill_files(gap_dir.path()).len(),
+            1,
+            "feed_gap_audit must spill directly when WAL sink is suspect"
+        );
+
+        // 3. WsEventAuditWriter spills directly without calling HTTP POST.
+        let ws_dir = TestDir::new();
+        let mut ws_writer = WsEventAuditWriter::new(&cfg).with_spill_dir(ws_dir.path());
+        ws_writer.append_row(&ws_row).expect("append ws");
+        let wm_c = Arc::clone(&wm);
+        tokio::task::spawn_blocking(move || {
+            ws_writer
+                .flush_with_watermark(&wm_c)
+                .expect("spilled cleanly");
+            assert_eq!(ws_writer.pending(), 0);
+        })
+        .await
+        .expect("join ws");
+        assert_eq!(
+            list_spill_files(ws_dir.path()).len(),
+            1,
+            "ws_event_audit must spill directly when WAL sink is suspect"
+        );
+
+        // 4-6. Stateless writers return retryable Err without sending HTTP POST.
+        assert!(
+            write_market_halt_event_with_watermark(&cfg, &halt_event, &wm)
+                .await
+                .is_err(),
+            "market_halt_events must fail retryably when WAL sink is suspect"
+        );
+        assert!(
+            append_premarket_checks_with_watermark(&cfg, std::slice::from_ref(&pm_row), &wm)
+                .await
+                .is_err(),
+            "premarket_checks must fail retryably when WAL sink is suspect"
+        );
+        assert!(
+            write_feed_unreadable_frames_with_watermark(&cfg, &[unreadable_row], &wm)
+                .await
+                .is_err(),
+            "feed_unreadable_frames must fail retryably when WAL sink is suspect"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "ZERO HTTP requests may hit QuestDB while WAL sink is suspect"
+        );
+
+        // --- Phase 2: Mid-flight WAL suspension episode during HTTP 204 ---
+        wm.note_questdb_probe(true);
+        assert!(!wm.is_sink_suspect());
+        trigger_mid_flight.store(true, Ordering::SeqCst);
+
+        let gap_mid_dir = TestDir::new();
+        let mut gap_writer = FeedGapAuditWriter::new(&cfg).with_spill_dir(gap_mid_dir.path());
+        gap_writer.append_row(&gap_row).expect("append gap");
+        let wm_c = Arc::clone(&wm);
+        tokio::task::spawn_blocking(move || {
+            gap_writer
+                .flush_with_watermark(&wm_c)
+                .expect("mid-flight rescue succeeds to spill");
+        })
+        .await
+        .expect("join gap mid");
+        assert_eq!(
+            list_spill_files(gap_mid_dir.path()).len(),
+            1,
+            "feed_gap_audit must rescue to disk when episode flips mid-HTTP-204"
+        );
+
+        let ws_mid_dir = TestDir::new();
+        let mut ws_writer = WsEventAuditWriter::new(&cfg).with_spill_dir(ws_mid_dir.path());
+        ws_writer.append_row(&ws_row).expect("append ws");
+        let wm_c = Arc::clone(&wm);
+        tokio::task::spawn_blocking(move || {
+            ws_writer
+                .flush_with_watermark(&wm_c)
+                .expect("mid-flight rescue succeeds to spill");
+        })
+        .await
+        .expect("join ws mid");
+        assert_eq!(
+            list_spill_files(ws_mid_dir.path()).len(),
+            1,
+            "ws_event_audit must rescue to disk when episode flips mid-HTTP-204"
+        );
+
+        assert!(
+            write_market_halt_event_with_watermark(&cfg, &halt_event, &wm)
+                .await
+                .is_err(),
+            "market_halt_events must reject HTTP 204 when episode flipped mid-flight"
+        );
+        assert!(
+            append_premarket_checks_with_watermark(&cfg, std::slice::from_ref(&pm_row), &wm)
+                .await
+                .is_err(),
+            "premarket_checks must reject HTTP 204 when episode flipped mid-flight"
+        );
+        assert!(
+            write_feed_unreadable_frames_with_watermark(&cfg, &[unreadable_row], &wm)
+                .await
+                .is_err(),
+            "feed_unreadable_frames must reject HTTP 204 when episode flipped mid-flight"
+        );
+
+        // --- Phase 3: Clean WAL succeeds normally with 0 new spills ---
+        trigger_mid_flight.store(false, Ordering::SeqCst);
+        let tok_clean_dir = TestDir::new();
+        let tok_clean_spill = AuditSpill::in_dir(
+            AuditSpillTable::TokenEventAudit,
+            tok_clean_dir.path().to_path_buf(),
+        );
+        let (tok_tx, tok_rx) = TokenEventSender::channel(4);
+        assert!(tok_tx.record(row()));
+        drop(tok_tx);
+        run_token_event_writer_with_watermark(tok_rx, cfg.clone(), tok_clean_spill, &wm).await;
+        assert_eq!(list_spill_files(tok_clean_dir.path()).len(), 0);
+        write_market_halt_event_with_watermark(&cfg, &halt_event, &wm)
+            .await
+            .expect("clean halt write");
+        append_premarket_checks_with_watermark(&cfg, &[pm_row], &wm)
+            .await
+            .expect("clean premarket write");
+        write_feed_unreadable_frames_with_watermark(&cfg, &[unreadable_row], &wm)
+            .await
+            .expect("clean unreadable write");
+        assert!(hits.load(Ordering::SeqCst) > 0);
+        srv_handle.abort();
     }
 }

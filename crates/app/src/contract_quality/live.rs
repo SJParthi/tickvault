@@ -37,9 +37,17 @@ pub const POLL_SECS: u64 = 5;
 /// Polls between two looks at the strategy's quiet instruments.
 const POLLS_PER_QUIET_LOOK: u32 = 12;
 
-/// The strategy's instruments are judged from five minutes before the open.
-const NEEDS_FROM_SECS_OF_DAY: u32 = 33_000;
-const SESSION_CLOSE_SECS_OF_DAY: u32 = 55_800;
+/// The strategy's instruments are judged from five minutes before the session open.
+const NEEDS_PREOPEN_SECS: u32 = 300;
+
+/// Whether `secs` falls within `[open - 5 min, close)` for any active session
+/// window on this day. Pure.
+pub(super) const fn needs_window_contains(
+    secs: u32,
+    session_windows: super::gate::DaySessionWindows,
+) -> bool {
+    session_windows.contains_with_preopen(secs, NEEDS_PREOPEN_SECS)
+}
 
 /// Names one log line carries.
 const NAMED_IN_LOG: usize = 20;
@@ -361,14 +369,14 @@ impl NeedsWatch {
     }
 
     fn run(&mut self, now_ist_ns: i64, poller: &Poller, delivering: SocketsNow) {
+        let day = ist_day_of_ist_nanos(now_ist_ns);
         let secs = super::secs_of_day(now_ist_ns);
-        if !(NEEDS_FROM_SECS_OF_DAY..SESSION_CLOSE_SECS_OF_DAY).contains(&secs) {
+        if !needs_window_contains(secs, super::gate::session_window_for_ist_day(day)) {
             return;
         }
         let Some(needed) = needed_now() else {
             return;
         };
-        let day = ist_day_of_ist_nanos(now_ist_ns);
         let config = &poller.config;
         let min_pct = config.min_needed_live_pct;
         let (check, enough, say) = self.judge(day, &needed, &poller.live, delivering, min_pct);

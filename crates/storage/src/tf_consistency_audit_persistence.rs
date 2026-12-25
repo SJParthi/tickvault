@@ -196,6 +196,7 @@ pub async fn ensure_tf_consistency_audit_table(questdb_config: &QuestDbConfig) {
         questdb_config.host, questdb_config.http_port
     );
     let client = match reqwest::Client::builder()
+        .no_proxy()
         .timeout(std::time::Duration::from_secs(QUESTDB_DDL_TIMEOUT_SECS))
         .build()
     {

@@ -194,6 +194,7 @@ pub async fn drop_retired_views(questdb_config: &QuestDbConfig) {
     // Panic-free client build — Client::new() panics on TLS/resolver/fd init
     // failure (silent tokio-task death). Degrade: skip the sweep this boot.
     let client = match Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(QUESTDB_DDL_TIMEOUT_SECS))
         .build()
     {

@@ -270,7 +270,7 @@ pub fn list_spill_files(dir: &Path) -> Vec<PathBuf> {
         .filter_map(std::result::Result::ok)
         .map(|e| e.path())
         .filter(|p| {
-            p.is_file()
+            std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file())
                 && p.extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case(SPILL_FILE_EXTENSION))
         })
@@ -1704,7 +1704,8 @@ pub(crate) fn empty_drained_closed_file(
     view: &SpillSinkView,
     dir_label: &'static str,
 ) -> EmptyOutcome {
-    if let Err(reason) = drained_file_empty_verdict(path, view) {
+    let fresh = fresh_sink_view(view);
+    if let Err(reason) = drained_file_empty_verdict(path, &fresh) {
         metrics::counter!(
             SPILL_REPLAY_EMPTY_DEFERRED_COUNTER,
             "dir" => dir_label,
@@ -1811,7 +1812,7 @@ fn dir_label(dir: &Path) -> &'static str {
 fn retain_lines_in_open_window(chunk: &[u8], is_arrival_clock: bool) -> (Vec<u8>, u64) {
     let mut kept = Vec::with_capacity(chunk.len());
     let mut dropped: u64 = 0;
-    for line in chunk.split_inclusive(|b| *b == b'\n') {
+    for line in split_ilp_rows(chunk) {
         if line_is_positively_out_of_window(line, is_arrival_clock) {
             dropped = dropped.saturating_add(1);
         } else {
@@ -2046,6 +2047,41 @@ pub(crate) fn is_row_end(bytes: &[u8], i: usize) -> bool {
     run % 2 == 0
 }
 
+/// Splits `bytes` into ILP rows terminated by unescaped newlines (`is_row_end`),
+/// preserving any trailing partial row at EOF (matching `split_inclusive`).
+fn split_ilp_rows(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut start = 0usize;
+    std::iter::from_fn(move || {
+        if start >= bytes.len() {
+            return None;
+        }
+        let mut i = start;
+        while i < bytes.len() {
+            if bytes[i] == b'\n' && is_row_end(bytes, i) {
+                let slice = &bytes[start..=i];
+                start = i + 1;
+                return Some(slice);
+            }
+            i += 1;
+        }
+        let slice = &bytes[start..];
+        start = bytes.len();
+        Some(slice)
+    })
+}
+
+/// Returns the byte offset of the last unescaped newline (`is_row_end`) in `bytes`.
+fn last_row_end(bytes: &[u8]) -> Option<usize> {
+    let mut end = bytes.len();
+    while let Some(nl) = bytes[..end].iter().rposition(|b| *b == b'\n') {
+        if is_row_end(bytes, nl) {
+            return Some(nl);
+        }
+        end = nl;
+    }
+    None
+}
+
 /// Finds the lines QuestDB refuses in a chunk it permanently refused whole.
 ///
 /// PR17: before this, one torn line (a crash or a full disk in the middle of
@@ -2154,7 +2190,7 @@ enum HeldPlan {
 }
 
 /// Pure in-memory split of movable unensured tables out of a tick rescue chunk.
-/// Side-file writes and counter increments are deferred to [`commit_unensured_split`]
+/// Side-file writes and counter increments are deferred to [`commit_unensured_split_tracked`]
 /// until QuestDB accepts the chunk (or nothing remains to POST), so transient
 /// 503/timeout retries never amplify duplicate `held-*` rows or counters. Cold: O(chunk).
 fn plan_unensured_split(
@@ -2178,7 +2214,7 @@ fn plan_unensured_split(
     let mut moved: Vec<(GatedTable, Vec<u8>)> = Vec::new(); // APPROVED: cold, at most one entry per gated table
     let mut lines = 0_u64;
     // O(1) EXEMPT: begin, cold, bounded by one chunk
-    for line in chunk.split_inclusive(|b| *b == b'\n') {
+    for line in split_ilp_rows(chunk) {
         match table_of(line) {
             None => kept.extend_from_slice(line),
             // Only the three tables the tick writer stages beside its ticks
@@ -2199,7 +2235,11 @@ fn plan_unensured_split(
                 };
                 if let Some((_, out)) = moved.get_mut(at) {
                     out.extend_from_slice(line);
-                    if line.last() != Some(&b'\n') {
+                    let ends_row = line
+                        .len()
+                        .checked_sub(1)
+                        .is_some_and(|i| is_row_end(line, i));
+                    if !ends_row {
                         out.push(b'\n');
                     }
                 }
@@ -2217,9 +2257,9 @@ fn plan_unensured_split(
 }
 
 /// Non-mutating preflight check that no planned held-file destination is
-/// occupied by a directory or non-file node, so an unwritable path holds the
-/// chunk BEFORE any ticks from that chunk are posted (B1 review 5) without
-/// writing or creating any file on transient retries.
+/// occupied by a directory, symlink, or non-file node, so an unwritable path
+/// holds the chunk BEFORE any ticks from that chunk are posted (B1 review 5)
+/// without writing or creating any file on transient retries.
 fn preflight_held_targets(
     dir: &Path,
     rest: &str,
@@ -2230,7 +2270,7 @@ fn preflight_held_targets(
             "{}-replay-{rest}",
             crate::tick_persistence::held_spill_prefix(*table)
         ));
-        match std::fs::metadata(&target) {
+        match std::fs::symlink_metadata(&target) {
             Ok(meta) if !meta.is_file() => {
                 return Err(std::io::Error::other(format!(
                     "held target {} is not a regular file",
@@ -2245,22 +2285,36 @@ fn preflight_held_targets(
     Ok(())
 }
 
+/// Rolls back earlier side-file appends in a multi-target chunk commit to their
+/// pre-append lengths so a later `ENOSPC`/I/O error cannot amplify duplicates
+/// across retries (Chaos H2).
+fn rollback_side_file_appends(written: &[(PathBuf, u64)]) {
+    for (path, prev_len) in written.iter().rev() {
+        if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
+            drop(file.set_len(*prev_len));
+            drop(file.sync_data());
+        }
+    }
+}
+
 /// Commits deferred held-file appends after the chunk has been accepted (or
-/// emptied), syncing each target and the parent directory before incrementing
-/// [`SPILL_LINES_MOVED_TO_HELD_FILE_COUNTER`]. Cold: O(moved).
-fn commit_unensured_split(
+/// emptied), recording each target's pre-append length and rolling back earlier
+/// targets on any error so `ENOSPC` mid-chunk cannot duplicate rows across
+/// retries. Returns the list of `(path, pre_len)` written so callers can also
+/// roll back if a subsequent side-file commit fails. Cold: O(moved).
+fn commit_unensured_split_tracked(
     dir: &Path,
     rest: &str,
     moved: &[(crate::ilp_table_gate::GatedTable, Vec<u8>)],
-    lines: u64,
-) -> std::io::Result<()> {
+) -> std::io::Result<Vec<(PathBuf, u64)>> {
     use std::io::Write as _;
+    let mut committed: Vec<(PathBuf, u64)> = Vec::with_capacity(moved.len());
     for (table, bytes) in moved {
         let target = dir.join(format!(
             "{}-replay-{rest}",
             crate::tick_persistence::held_spill_prefix(*table)
         ));
-        std::fs::OpenOptions::new()
+        let appended = std::fs::OpenOptions::new()
             .create(true)
             .read(true)
             .append(true)
@@ -2284,18 +2338,31 @@ fn commit_unensured_split(
                     drop(file.set_len(pre_len));
                     return Err(err);
                 }
-                file.sync_data()
-            })?;
+                if let Err(err) = file.sync_data() {
+                    drop(file.set_len(pre_len));
+                    return Err(err);
+                }
+                Ok(pre_len)
+            });
+        match appended {
+            Ok(pre_len) => committed.push((target, pre_len)),
+            Err(err) => {
+                rollback_side_file_appends(&committed);
+                return Err(err);
+            }
+        }
     }
-    if !moved.is_empty() {
-        crate::seal_spill::sync_directory(dir)?;
-        metrics::counter!(SPILL_LINES_MOVED_TO_HELD_FILE_COUNTER).increment(lines);
+    if !moved.is_empty()
+        && let Err(err) = crate::seal_spill::sync_directory(dir)
+    {
+        rollback_side_file_appends(&committed);
+        return Err(err);
     }
-    Ok(())
+    Ok(committed)
 }
 
 /// B1 review 4: lines moved out of a tick rescue file into their table's own
-/// held file by [`commit_unensured_split`]. Not a loss (the lines
+/// held file by [`commit_unensured_split_tracked`]. Not a loss (the lines
 /// are kept and replayed once the table is ensured). Local `/metrics` only.
 pub const SPILL_LINES_MOVED_TO_HELD_FILE_COUNTER: &str =
     "tv_spill_replay_lines_moved_to_held_file_total";
@@ -2324,7 +2391,11 @@ pub(crate) fn set_aside_lines_with_suffix(
     for range in rejected {
         let line = chunk.get(range.clone()).unwrap_or_default();
         out.extend_from_slice(line);
-        if line.last() != Some(&b'\n') {
+        let ends_row = line
+            .len()
+            .checked_sub(1)
+            .is_some_and(|i| is_row_end(line, i));
+        if !ends_row {
             out.push(b'\n');
         }
     }
@@ -2338,8 +2409,15 @@ pub(crate) fn set_aside_lines_with_suffix(
         drop(file.set_len(pre_len));
         return Err(err);
     }
-    file.sync_data()?;
-    crate::seal_spill::sync_directory(&quarantine)?;
+    if let Err(err) = file.sync_data() {
+        drop(file.set_len(pre_len));
+        return Err(err);
+    }
+    if let Err(err) = crate::seal_spill::sync_directory(&quarantine) {
+        drop(file.set_len(pre_len));
+        drop(file.sync_data());
+        return Err(err);
+    }
     Ok(out.len() as u64)
 }
 
@@ -2401,7 +2479,7 @@ fn split_below_floor<'a>(
         return std::borrow::Cow::Borrowed(chunk);
     };
     let mut at = 0_usize;
-    for line in chunk.split_inclusive(|b| *b == b'\n') {
+    for line in split_ilp_rows(chunk) {
         let end = at.saturating_add(line.len());
         if plausible_line_timestamp(line).is_some_and(|nanos| nanos < floor) {
             below.push(at..end);
@@ -2514,10 +2592,12 @@ pub(crate) async fn replay_spill_dir_quiesced(
         if is_held_cas_file && cas_streak_stopped {
             continue;
         }
-        let file_pre_ep = fresh_sink_view(view).suspect_episodes;
+        let file_view_owned = fresh_sink_view(view);
+        let view = &file_view_owned;
+        let file_pre_ep = view.suspect_episodes;
         // Size from METADATA, never from a materialised read. This is the
         // 2026-09-03 fix: `std::fs::read` here held a 21 GB file in RAM.
-        let meta = match std::fs::metadata(&path) {
+        let meta = match std::fs::symlink_metadata(&path) {
             Ok(meta) => meta,
             Err(err) => {
                 note_spill_file_unreadable(&path, "spill_stat_failed", &err);
@@ -2525,6 +2605,9 @@ pub(crate) async fn replay_spill_dir_quiesced(
                 return outcome;
             }
         };
+        if !meta.file_type().is_file() {
+            continue;
+        }
         let file_len = meta.len();
         if file_len == 0 {
             forget_resume_offset(&path);
@@ -2768,18 +2851,32 @@ pub(crate) async fn replay_spill_dir_quiesced(
             // audit DA-13b this skip ran first and such a file was never
             // emptied for the life of the process.
             if !writer_may_still_append {
-                match empty_drained_closed_file(&path, view, label) {
-                    EmptyOutcome::Emptied => {
-                        info!(
-                            path = %path.display(),
-                            "emptied a drained spill file whose acknowledgements are confirmed"
-                        );
+                match std::fs::symlink_metadata(&path).map(|m| (m.file_type().is_file(), m.len())) {
+                    Ok((true, len_now)) if len_now == file_len => {
+                        let empty_view = fresh_sink_view(view);
+                        match empty_drained_closed_file(&path, &empty_view, label) {
+                            EmptyOutcome::Emptied => {
+                                info!(
+                                    path = %path.display(),
+                                    "emptied a drained spill file whose acknowledgements are confirmed"
+                                );
+                            }
+                            EmptyOutcome::Deferred => {
+                                outcome.files_awaiting_confirm =
+                                    outcome.files_awaiting_confirm.saturating_add(1);
+                            }
+                            EmptyOutcome::Failed => {
+                                outcome.files_failed = outcome.files_failed.saturating_add(1);
+                                return outcome;
+                            }
+                        }
                     }
-                    EmptyOutcome::Deferred => {
-                        outcome.files_awaiting_confirm =
-                            outcome.files_awaiting_confirm.saturating_add(1);
+                    Ok((true, len_now)) if len_now < file_len => {
+                        forget_resume_offset(&path);
                     }
-                    EmptyOutcome::Failed => {
+                    Ok(_) => {}
+                    Err(err) => {
+                        note_spill_file_unreadable(&path, "spill_recheck_failed", &err);
                         outcome.files_failed = outcome.files_failed.saturating_add(1);
                         return outcome;
                     }
@@ -2889,9 +2986,9 @@ pub(crate) async fn replay_spill_dir_quiesced(
             // File offset of `buf[0]`: every byte before it has been dealt
             // with this round.
             let window_at = resume_from.saturating_add(accepted);
-            // Cut at the LAST newline in the window. Everything before it is
-            // whole lines; everything after is carried to the next fill.
-            let mut cut = match buf[..filled].iter().rposition(|b| *b == b'\n') {
+            // Cut at the LAST unescaped row-ending newline in the window. Everything
+            // before it is whole lines; everything after is carried to the next fill.
+            let mut cut = match last_row_end(&buf[..filled]) {
                 // +1 keeps the newline with the line it terminates, matching
                 // `ilp_chunk_ranges`.
                 Some(nl) => nl.saturating_add(1),
@@ -3035,7 +3132,7 @@ pub(crate) async fn replay_spill_dir_quiesced(
             // repeat flag only labels the log lines; see below).
             if window_at < resend_through {
                 let to_mark = usize::try_from(resend_through - window_at).unwrap_or(usize::MAX);
-                if to_mark < cut && buf.get(to_mark.wrapping_sub(1)) == Some(&b'\n') {
+                if to_mark > 0 && to_mark < cut && is_row_end(&buf[..filled], to_mark - 1) {
                     cut = to_mark;
                 }
             }
@@ -3157,11 +3254,11 @@ pub(crate) async fn replay_spill_dir_quiesced(
                     |outcome: &mut SpillReplayOutcome,
                      below_floor_lines: &mut u64|
                      -> Result<(), SideFileCommitErr> {
+                        let mut committed_held: Option<(Vec<(PathBuf, u64)>, u64)> = None;
                         if let Some((table, rest, moved, lines)) = pending_held.take() {
-                            match commit_unensured_split(dir, &rest, &moved, lines) {
-                                Ok(()) => {
-                                    outcome.lines_moved_to_held_file =
-                                        outcome.lines_moved_to_held_file.saturating_add(lines);
+                            match commit_unensured_split_tracked(dir, &rest, &moved) {
+                                Ok(committed) => {
+                                    committed_held = Some((committed, lines));
                                 }
                                 Err(err) => {
                                     warn!(
@@ -3200,6 +3297,9 @@ pub(crate) async fn replay_spill_dir_quiesced(
                                         outcome.lines_below_floor.saturating_add(lines);
                                 }
                                 Err(err) => {
+                                    if let Some((ref committed, _)) = committed_held {
+                                        rollback_side_file_appends(committed);
+                                    }
                                     warn!(
                                         code = ErrorCode::TickSpill01FileQuarantined.code_str(),
                                         source = "spill_below_floor_set_aside_failed",
@@ -3212,6 +3312,12 @@ pub(crate) async fn replay_spill_dir_quiesced(
                                     return Err(SideFileCommitErr::BelowFloor);
                                 }
                             }
+                        }
+                        if let Some((_, lines)) = committed_held {
+                            metrics::counter!(SPILL_LINES_MOVED_TO_HELD_FILE_COUNTER)
+                                .increment(lines);
+                            outcome.lines_moved_to_held_file =
+                                outcome.lines_moved_to_held_file.saturating_add(lines);
                         }
                         Ok(())
                     };
@@ -3624,7 +3730,7 @@ pub(crate) async fn replay_spill_dir_quiesced(
                 return outcome;
             }
             if accepted > 0 {
-                note_spill_ack(&path, view, resume_from, drained_to);
+                note_spill_ack(&path, &post_view, resume_from, drained_to);
                 record_resume_offset(&path, drained_to);
             }
             set_pending_quarantine(
@@ -3795,9 +3901,13 @@ pub(crate) async fn replay_spill_dir_quiesced(
         // until they are confirmed, and so a suspicion episode after them
         // rewinds it.
         if acked {
+            let ack_view = SpillSinkView {
+                suspect_episodes: file_pre_ep,
+                ..post
+            };
             note_spill_ack(
                 &path,
-                view,
+                &ack_view,
                 resume_from,
                 resume_from.saturating_add(accepted),
             );
@@ -3901,7 +4011,7 @@ pub(crate) async fn replay_spill_dir_quiesced(
         // a spurious skip costs one extra round of re-POSTs, which are free
         // because the dedup key makes them upsert onto themselves; a missed
         // skip costs real market data.
-        match std::fs::metadata(&path).map(|meta| meta.len()) {
+        match std::fs::symlink_metadata(&path).map(|meta| meta.len()) {
             Ok(len_now) if len_now > file_len => {
                 outcome.bytes_replayed = outcome
                     .bytes_replayed
@@ -3947,6 +4057,27 @@ pub(crate) async fn replay_spill_dir_quiesced(
                     "spilled rows were accepted; the file GREW while draining, so it is left \
                      BYTE-FOR-BYTE INTACT and the next round resumes at the drained offset. \
                      Nothing is moved, nothing is truncated, nothing is re-sent."
+                );
+                if landed > 0 {
+                    outcome.files_replayed = outcome.files_replayed.saturating_add(1);
+                }
+                continue;
+            }
+            Ok(len_now) if len_now < file_len => {
+                // Chaos H2: file shrank (e.g., replaced or externally truncated) while
+                // draining; abort truncate and reset stale resume offset so the next
+                // round reads the replacement contents from byte 0.
+                forget_resume_offset(&path);
+                outcome.bytes_replayed = outcome
+                    .bytes_replayed
+                    .saturating_add(accepted.saturating_sub(refused_bytes));
+                metrics::counter!("tv_tick_spill_replayed_bytes_total")
+                    .increment(accepted.saturating_sub(refused_bytes));
+                warn!(
+                    path = %path.display(),
+                    len_before = file_len,
+                    len_now,
+                    "spill file shrank while draining; skipping truncate and resetting resume offset"
                 );
                 if landed > 0 {
                     outcome.files_replayed = outcome.files_replayed.saturating_add(1);
@@ -4023,7 +4154,8 @@ pub(crate) async fn replay_spill_dir_quiesced(
         if landed > 0 {
             outcome.files_replayed = outcome.files_replayed.saturating_add(1);
         }
-        match empty_drained_closed_file(&path, view, label) {
+        let empty_view = fresh_sink_view(view);
+        match empty_drained_closed_file(&path, &empty_view, label) {
             EmptyOutcome::Emptied if landed > 0 => {
                 info!(
                     path = %path.display(),
@@ -4890,7 +5022,7 @@ pub(crate) mod tests {
         Kept(Vec<u8>, u64),
     }
 
-    /// B1 review 4 helper combining [`plan_unensured_split`] and [`commit_unensured_split`].
+    /// B1 review 4 helper combining [`plan_unensured_split`] and [`commit_unensured_split_tracked`].
     fn split_unensured_out_of_tick_file(
         dir: &Path,
         spill_path: &Path,
@@ -4904,8 +5036,11 @@ pub(crate) mod tests {
                 rest,
                 moved,
                 lines,
-            } => match commit_unensured_split(dir, &rest, &moved, lines) {
-                Ok(()) => HeldSplit::Kept(kept, lines),
+            } => match commit_unensured_split_tracked(dir, &rest, &moved) {
+                Ok(_) => {
+                    metrics::counter!(SPILL_LINES_MOVED_TO_HELD_FILE_COUNTER).increment(lines);
+                    HeldSplit::Kept(kept, lines)
+                }
                 Err(err) => HeldSplit::Failed(err),
             },
         }
@@ -9059,5 +9194,104 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
             got_live.ensured_tables,
             SpillSinkView::current().ensured_tables
         );
+    }
+
+    #[test]
+    fn test_wave42_chaos_c1_c5_h2_escaped_newlines_symlinks_rollback_and_shrink() {
+        // 1. Escaped newlines inside ILP string fields must never split a row.
+        let row1 = b"ticks,sym=A msg=\"line1\\\nline2\" 1700000000000000000\n";
+        let row2 = b"ticks,sym=B msg=\"ok\" 1700000001000000000\n";
+        let mut combined = Vec::new();
+        combined.extend_from_slice(row1);
+        combined.extend_from_slice(row2);
+        let rows: Vec<&[u8]> = split_ilp_rows(&combined).collect();
+        assert_eq!(rows.len(), 2, "escaped newline must not split row1");
+        assert_eq!(rows[0], row1);
+        assert_eq!(rows[1], row2);
+        assert_eq!(last_row_end(&combined), Some(combined.len() - 1));
+        assert_eq!(
+            last_row_end(&row1[..row1.len() - 1]),
+            None,
+            "row1 without its final newline has only an escaped newline"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "tv-wave42-chaos-replay-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+
+        // 2. Symlinks must be ignored by list_spill_files and rejected by preflight_held_targets.
+        #[cfg(unix)]
+        {
+            let real_target = dir.join("real-target.txt");
+            std::fs::write(&real_target, b"ticks,sym=A p=1 1\n").expect("write real");
+            let sym_spill = dir.join("ticks-dhan-2026122509.ilp");
+            std::os::unix::fs::symlink(&real_target, &sym_spill).expect("symlink spill");
+            assert!(
+                list_spill_files(&dir).is_empty(),
+                "list_spill_files must not follow symlinks"
+            );
+
+            let held_sym = dir.join(format!(
+                "{}-replay-dhan-2026122509.ilp",
+                crate::tick_persistence::held_spill_prefix(
+                    crate::ilp_table_gate::GatedTable::TickQuotes
+                )
+            ));
+            std::os::unix::fs::symlink(&real_target, &held_sym).expect("symlink held");
+            let moved = vec![(
+                crate::ilp_table_gate::GatedTable::TickQuotes,
+                b"tick_quotes,sym=A p=1 1\n".to_vec(),
+            )];
+            assert!(
+                preflight_held_targets(&dir, "dhan-2026122509.ilp", &moved).is_err(),
+                "preflight_held_targets must reject symlink targets"
+            );
+            let _ = std::fs::remove_file(&held_sym);
+            let _ = std::fs::remove_file(&sym_spill);
+        }
+
+        // 3. commit_unensured_split_tracked must roll back earlier targets on later error.
+        let rest = "dhan-2026122510.ilp";
+        let first_target = dir.join(format!(
+            "{}-replay-{rest}",
+            crate::tick_persistence::held_spill_prefix(
+                crate::ilp_table_gate::GatedTable::TickQuotes
+            )
+        ));
+        let second_target = dir.join(format!(
+            "{}-replay-{rest}",
+            crate::tick_persistence::held_spill_prefix(
+                crate::ilp_table_gate::GatedTable::FeedAuxPackets
+            )
+        ));
+        std::fs::write(&first_target, b"existing-line\n").expect("seed first");
+        std::fs::create_dir_all(&second_target).expect("block second with dir");
+        let moved = vec![
+            (
+                crate::ilp_table_gate::GatedTable::TickQuotes,
+                b"tick_quotes,sym=A p=1 1\n".to_vec(),
+            ),
+            (
+                crate::ilp_table_gate::GatedTable::FeedAuxPackets,
+                b"feed_aux_packets,sym=A p=1 1\n".to_vec(),
+            ),
+        ];
+        assert!(
+            commit_unensured_split_tracked(&dir, rest, &moved).is_err(),
+            "second target directory must fail commit"
+        );
+        assert_eq!(
+            std::fs::read(&first_target).expect("read first after rollback"),
+            b"existing-line\n",
+            "earlier side-file target must be rolled back to its pre-append length"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

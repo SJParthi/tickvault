@@ -91,39 +91,57 @@ pub(super) fn apply_reconcile_update(
     update: &ReconciliationUpdate,
     now_us: i64,
     prior_invalid_broker_status: bool,
+    pending_fills: &mut Vec<super::FillEvent>,
 ) -> bool {
     let has_positive_fill_delta = update.traded_qty > order.traded_qty;
     let price_valid = update.avg_traded_price.is_finite()
         && (update.avg_traded_price > 0.0
             || (update.traded_qty == 0 && update.avg_traded_price == 0.0));
 
-    // C8 (fix-round 2026-07-14, honest envelope): an UPWARD traded_qty
-    // correction raises the delta baseline WITHOUT emitting a FillEvent —
-    // the missed fill can never reach `record_fill` afterwards (any later WS
-    // redelivery computes delta 0). Loud until the pre-live follow-up
-    // (reconcile-emitted FillEvents) lands — see
-    // `.claude/rules/project/order-runtime-dryrun.md` §3.
-    if has_positive_fill_delta && price_valid {
-        error!(
-            code = ErrorCode::OmsGapReconciliation.code_str(),
-            order_id = %update.order_id,
-            local_qty = order.traded_qty,
-            broker_qty = update.traded_qty,
-            "OMS-GAP-02: reconcile corrected traded_qty UPWARD — the \
-             missed fill delta is SWALLOWED (no FillEvent); the risk \
-             book diverges from the broker until manually corrected \
-             (pre-live follow-up: reconcile-emitted fills)"
-        );
-    }
+    let lot_i64 = i64::from(order.lot_size.max(1));
 
     if order.is_terminal() {
         let status_suppressed = order.status != update.status;
         let fill_rejected = if has_positive_fill_delta {
             if price_valid {
+                let prev_booked = order.booked_baseline();
+                let emitted = extract_verify_fill_event(
+                    order,
+                    prev_booked,
+                    update.traded_qty,
+                    update.avg_traded_price,
+                );
+                let prev_qty = order.traded_qty;
                 order.traded_qty = update.traded_qty;
                 order.avg_traded_price = update.avg_traded_price;
-                order.clear_booked_baseline();
-                false
+                order.record_booked_baseline(emitted.as_ref(), prev_booked);
+                let emitted_lots = emitted.as_ref().map_or(0, |f| f.fill_lots);
+                if let Some(fill) = emitted {
+                    pending_fills.push(fill);
+                }
+                warn!(
+                    code = ErrorCode::OmsGapReconciliation.code_str(),
+                    order_id = %update.order_id,
+                    local_qty = prev_qty,
+                    broker_qty = update.traded_qty,
+                    emitted_lots,
+                    "OMS-GAP-02: reconcile corrected traded_qty UPWARD on terminal order — \
+                     recovered missed fill delta into pending_fills"
+                );
+                if update.traded_qty % lot_i64 != 0 {
+                    error!(
+                        code = ErrorCode::OmsGapReconciliation.code_str(),
+                        order_id = %update.order_id,
+                        broker_qty = update.traded_qty,
+                        lot_size = lot_i64,
+                        unbooked_remainder = update.traded_qty % lot_i64,
+                        "OMS-GAP-02: reconcile upward fill on terminal order left unbooked \
+                         sub-lot remainder — keeping needs_reconciliation=true"
+                    );
+                    true
+                } else {
+                    false
+                }
             } else {
                 warn!(
                     code = ErrorCode::OmsGapReconciliation.code_str(),
@@ -145,8 +163,10 @@ pub(super) fn apply_reconcile_update(
             && update.avg_traded_price > 0.0
         {
             order.avg_traded_price = update.avg_traded_price;
-            order.clear_booked_baseline();
-            false
+            if update.traded_qty <= 0 || update.traded_qty % lot_i64 == 0 {
+                order.clear_booked_baseline();
+            }
+            update.traded_qty > 0 && update.traded_qty % lot_i64 != 0
         } else {
             !price_valid
         };
@@ -233,10 +253,55 @@ pub(super) fn apply_reconcile_update(
              keeping needs_reconciliation=true"
         );
     }
-    order.traded_qty = update.traded_qty;
-    order.avg_traded_price = update.avg_traded_price;
-    order.clear_booked_baseline();
-    order.needs_reconciliation = !status_valid || prior_invalid_broker_status;
+    let terminal_unbooked_remainder = if has_positive_fill_delta {
+        let prev_booked = order.booked_baseline();
+        let emitted = extract_verify_fill_event(
+            order,
+            prev_booked,
+            update.traded_qty,
+            update.avg_traded_price,
+        );
+        let prev_qty = order.traded_qty;
+        order.traded_qty = update.traded_qty;
+        order.avg_traded_price = update.avg_traded_price;
+        order.record_booked_baseline(emitted.as_ref(), prev_booked);
+        let emitted_lots = emitted.as_ref().map_or(0, |f| f.fill_lots);
+        if let Some(fill) = emitted {
+            pending_fills.push(fill);
+        }
+        warn!(
+            code = ErrorCode::OmsGapReconciliation.code_str(),
+            order_id = %update.order_id,
+            local_qty = prev_qty,
+            broker_qty = update.traded_qty,
+            emitted_lots,
+            "OMS-GAP-02: reconcile corrected traded_qty UPWARD — recovered \
+             missed fill delta into pending_fills"
+        );
+        if order.is_terminal() && update.traded_qty % lot_i64 != 0 {
+            error!(
+                code = ErrorCode::OmsGapReconciliation.code_str(),
+                order_id = %update.order_id,
+                broker_qty = update.traded_qty,
+                lot_size = lot_i64,
+                unbooked_remainder = update.traded_qty % lot_i64,
+                "OMS-GAP-02: reconcile sealed terminal order with unbooked \
+                 sub-lot remainder — keeping needs_reconciliation=true"
+            );
+            true
+        } else {
+            false
+        }
+    } else {
+        order.traded_qty = update.traded_qty;
+        order.avg_traded_price = update.avg_traded_price;
+        if update.traded_qty <= 0 || update.traded_qty % lot_i64 == 0 {
+            order.clear_booked_baseline();
+        }
+        order.is_terminal() && update.traded_qty > 0 && update.traded_qty % lot_i64 != 0
+    };
+    order.needs_reconciliation =
+        !status_valid || prior_invalid_broker_status || terminal_unbooked_remainder;
     order.updated_at_us = now_us;
     false
 }
@@ -486,9 +551,14 @@ pub(super) fn apply_verify_fill_mutation(
                 order.record_booked_baseline(Some(&fill), prev_booked);
                 pending_fills.push(fill);
                 (true, false)
-            } else if *avg_price > 0.0 && (order.avg_traded_price - *avg_price).abs() > f64::EPSILON
+            } else if *avg_price > 0.0
+                && !crate::oms::reconciliation::prices_equal_within_paise(
+                    order.avg_traded_price,
+                    *avg_price,
+                )
             {
                 order.avg_traded_price = *avg_price;
+                order.clear_booked_baseline();
                 (true, false)
             } else {
                 (false, false)
@@ -689,6 +759,175 @@ pub(super) fn validate_place_lot_size_and_expiry(
         }
     }
     Ok(())
+}
+
+/// Validates modified total quantity against already-traded quantity and lot
+/// size (even when lowering quantity).
+pub(super) fn validate_modify_qty_against_order(
+    quantity: i64,
+    traded_qty: i64,
+    lot_size: u32,
+) -> Result<(), OmsError> {
+    if quantity <= traded_qty {
+        return Err(OmsError::RiskRejected {
+            reason: format!(
+                "modify order quantity ({quantity}) must exceed already-traded quantity ({traded_qty})"
+            ),
+        });
+    }
+    if lot_size > 1 && quantity % i64::from(lot_size) != 0 {
+        return Err(OmsError::RiskRejected {
+            reason: format!(
+                "modify order quantity ({quantity}) is not a multiple of lot size ({lot_size})"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Validates a super-order leg modify against the stored super-order and
+/// tracked entry state: `quantity > traded_qty`, lot-size multiple,
+/// `trailing_jump < trail_span`, and cross-leg target/SL price ordering vs
+/// stored `entry_price` and sibling leg price.
+// APPROVED: explicit scalar arguments avoid allocating a wrapper struct on validation path.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn validate_super_leg_modify_against_state(
+    modify: &super::ModifySuperOrderLeg,
+    transaction_type: tickvault_common::order_types::TransactionType,
+    stored_entry_price: f64,
+    stored_target_price: f64,
+    stored_stop_loss_price: f64,
+    stored_trailing_jump: f64,
+    tracked_traded_qty: i64,
+    tracked_lot_size: u32,
+) -> Result<(), OmsError> {
+    use tickvault_common::order_types::{OrderType, TransactionType};
+    let check_trail = |trailing_jump: f64, span: f64| -> Result<(), OmsError> {
+        if trailing_jump != 0.0 && trailing_jump >= span {
+            return Err(OmsError::RiskRejected {
+                reason: format!(
+                    "super order modify trailingJump ({trailing_jump}) must be below span ({span})"
+                ),
+            });
+        }
+        Ok(())
+    };
+    match modify {
+        super::ModifySuperOrderLeg::Entry {
+            order_type,
+            quantity,
+            price,
+            target_price,
+            stop_loss_price,
+            trailing_jump,
+        } => {
+            validate_modify_qty_against_order(*quantity, tracked_traded_qty, tracked_lot_size)?;
+            match order_type {
+                OrderType::Limit => {
+                    super::validate_super_order_prices(
+                        transaction_type.as_str(),
+                        *price,
+                        *target_price,
+                        *stop_loss_price,
+                    )?;
+                }
+                OrderType::Market => match transaction_type {
+                    TransactionType::Buy if target_price <= stop_loss_price => {
+                        return Err(OmsError::RiskRejected {
+                            reason: format!(
+                                "BUY MARKET super order modify requires targetPrice ({target_price}) > stopLossPrice ({stop_loss_price})"
+                            ),
+                        });
+                    }
+                    TransactionType::Sell if target_price >= stop_loss_price => {
+                        return Err(OmsError::RiskRejected {
+                            reason: format!(
+                                "SELL MARKET super order modify requires targetPrice ({target_price}) < stopLossPrice ({stop_loss_price})"
+                            ),
+                        });
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+            let trail_span = if *order_type == OrderType::Market {
+                (*target_price - *stop_loss_price).abs()
+            } else {
+                (*price - *stop_loss_price).abs()
+            };
+            check_trail(*trailing_jump, trail_span)
+        }
+        super::ModifySuperOrderLeg::Target { target_price } => {
+            if stored_entry_price > 0.0 {
+                super::validate_super_order_prices(
+                    transaction_type.as_str(),
+                    stored_entry_price,
+                    *target_price,
+                    stored_stop_loss_price,
+                )?;
+            } else {
+                match transaction_type {
+                    TransactionType::Buy if *target_price <= stored_stop_loss_price => {
+                        return Err(OmsError::RiskRejected {
+                            reason: format!(
+                                "BUY super order target ({target_price}) must exceed stop loss ({stored_stop_loss_price})"
+                            ),
+                        });
+                    }
+                    TransactionType::Sell if *target_price >= stored_stop_loss_price => {
+                        return Err(OmsError::RiskRejected {
+                            reason: format!(
+                                "SELL super order target ({target_price}) must be below stop loss ({stored_stop_loss_price})"
+                            ),
+                        });
+                    }
+                    _ => {}
+                }
+                check_trail(
+                    stored_trailing_jump,
+                    (*target_price - stored_stop_loss_price).abs(),
+                )?;
+            }
+            Ok(())
+        }
+        super::ModifySuperOrderLeg::StopLoss {
+            stop_loss_price,
+            trailing_jump,
+        } => {
+            if stored_entry_price > 0.0 {
+                super::validate_super_order_prices(
+                    transaction_type.as_str(),
+                    stored_entry_price,
+                    stored_target_price,
+                    *stop_loss_price,
+                )?;
+            } else {
+                match transaction_type {
+                    TransactionType::Buy if *stop_loss_price >= stored_target_price => {
+                        return Err(OmsError::RiskRejected {
+                            reason: format!(
+                                "BUY super order stop loss ({stop_loss_price}) must be below target ({stored_target_price})"
+                            ),
+                        });
+                    }
+                    TransactionType::Sell if *stop_loss_price <= stored_target_price => {
+                        return Err(OmsError::RiskRejected {
+                            reason: format!(
+                                "SELL super order stop loss ({stop_loss_price}) must exceed target ({stored_target_price})"
+                            ),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            let trail_span = if stored_entry_price > 0.0 {
+                (stored_entry_price - *stop_loss_price).abs()
+            } else {
+                (stored_target_price - *stop_loss_price).abs()
+            };
+            check_trail(*trailing_jump, trail_span)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -994,8 +1233,10 @@ mod tests {
         };
         {
             let mut guard = book.get_mut("ORD-1").expect("order tracked");
-            let skipped = apply_reconcile_update(&mut guard, &bad_terminal, 100, false);
+            let mut fills = Vec::new();
+            let skipped = apply_reconcile_update(&mut guard, &bad_terminal, 100, false, &mut fills);
             assert!(!skipped);
+            assert!(fills.is_empty());
             assert_eq!(
                 guard.status,
                 OrderStatus::Pending,
@@ -1012,8 +1253,11 @@ mod tests {
         };
         {
             let mut guard = book.get_mut("ORD-1").expect("order tracked");
-            let skipped = apply_reconcile_update(&mut guard, &bad_non_terminal, 200, false);
+            let mut fills = Vec::new();
+            let skipped =
+                apply_reconcile_update(&mut guard, &bad_non_terminal, 200, false, &mut fills);
             assert!(!skipped);
+            assert!(fills.is_empty());
             assert_eq!(guard.status, OrderStatus::Confirmed);
             assert!(guard.needs_reconciliation);
         }
@@ -1067,8 +1311,14 @@ mod tests {
             );
 
             let mut guard = book.get_mut("ORD-C").expect("order tracked");
-            let skipped =
-                apply_reconcile_update(&mut guard, &updates[0], 1_000, invalid.contains("ORD-C"));
+            let mut fills = Vec::new();
+            let skipped = apply_reconcile_update(
+                &mut guard,
+                &updates[0],
+                1_000,
+                invalid.contains("ORD-C"),
+                &mut fills,
+            );
             assert!(!skipped);
             assert_eq!(guard.status, OrderStatus::Traded);
             assert!(
@@ -1197,5 +1447,776 @@ mod tests {
             assert_eq!(fills4[0].fill_lots, 1);
             assert!(!guard.needs_reconciliation);
         }
+    }
+
+    struct Wave42TokenProvider;
+    impl crate::oms::TokenProvider for Wave42TokenProvider {
+        fn get_access_token(&self) -> Result<secrecy::SecretString, OmsError> {
+            Ok(secrecy::SecretString::from("wave42-test-token".to_owned()))
+        }
+    }
+
+    fn make_wave42_dry_oms(rate_per_sec: u32) -> crate::oms::OrderManagementSystem {
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            .expect("http client");
+        let api_client = crate::oms::OrderApiClient::new(
+            http,
+            "http://127.0.0.1:9".to_owned(),
+            "100".to_owned(),
+        );
+        let rate_limiter = crate::oms::OrderRateLimiter::new(rate_per_sec);
+        crate::oms::OrderManagementSystem::new(
+            api_client,
+            rate_limiter,
+            Box::new(Wave42TokenProvider),
+            "100".to_owned(),
+        )
+    }
+
+    fn make_wave42_broker_order(
+        order_id: &str,
+        status: &str,
+        traded_qty: i64,
+        avg_price: f64,
+    ) -> crate::oms::types::DhanOrderResponse {
+        crate::oms::types::DhanOrderResponse {
+            order_id: order_id.to_owned(),
+            order_status: status.to_owned(),
+            correlation_id: String::new(),
+            transaction_type: String::new(),
+            exchange_segment: String::new(),
+            product_type: String::new(),
+            order_type: String::new(),
+            validity: String::new(),
+            security_id: String::new(),
+            quantity: 0,
+            price: 0.0,
+            trigger_price: 0.0,
+            traded_quantity: traded_qty,
+            traded_price: avg_price,
+            remaining_quantity: 0,
+            filled_qty: traded_qty,
+            average_traded_price: avg_price,
+            exchange_order_id: String::new(),
+            exchange_time: String::new(),
+            create_time: String::new(),
+            update_time: String::new(),
+            rejection_reason: String::new(),
+            tag: String::new(),
+            oms_error_code: String::new(),
+            oms_error_description: String::new(),
+            trading_symbol: String::new(),
+            drv_expiry_date: String::new(),
+            drv_option_type: String::new(),
+            drv_strike_price: 0.0,
+        }
+    }
+
+    #[test]
+    fn test_wave42_reconcile_emits_missed_fill_and_reports_fill_mismatch() {
+        use crate::oms::reconciliation::{
+            ReconciliationUpdate, reconcile_orders_with_active_aliases,
+        };
+        use std::collections::HashMap;
+
+        // Part A: reconcile_orders_with_active_aliases reports fill-only mismatch (qty or half-paise price).
+        let mut local = HashMap::new();
+        let mut o1 = make_test_order("1", OrderStatus::PartTraded, 25);
+        o1.traded_qty = 25;
+        o1.avg_traded_price = 100.0;
+        local.insert("1".to_owned(), o1);
+        let aliases: HashMap<String, String> = HashMap::new();
+
+        let broker_qty_drift = vec![make_wave42_broker_order("1", "PART_TRADED", 50, 100.0)];
+        let (rep_qty, upd_qty) = reconcile_orders_with_active_aliases(
+            &local,
+            local.iter().map(|(k, v)| (k.as_str(), v)),
+            &aliases,
+            &broker_qty_drift,
+        );
+        assert_eq!(rep_qty.mismatches_found, 1);
+        assert_eq!(rep_qty.mismatched_order_ids, vec!["1"]);
+        assert_eq!(upd_qty.len(), 1);
+
+        // Price-only divergence (>= 0.005 rupee = half paise) also counts as a mismatch.
+        let broker_price_drift = vec![make_wave42_broker_order("1", "PART_TRADED", 25, 100.02)];
+        let (rep_px, upd_px) = reconcile_orders_with_active_aliases(
+            &local,
+            local.iter().map(|(k, v)| (k.as_str(), v)),
+            &aliases,
+            &broker_price_drift,
+        );
+        assert_eq!(rep_px.mismatches_found, 1);
+        assert_eq!(rep_px.mismatched_order_ids, vec!["1"]);
+        assert_eq!(upd_px.len(), 1);
+
+        // Sub-half-paise float jitter (< 0.005 rupee) does NOT false-alarm.
+        let broker_jitter = vec![make_wave42_broker_order("1", "PART_TRADED", 25, 100.001)];
+        let (rep_jit, upd_jit) = reconcile_orders_with_active_aliases(
+            &local,
+            local.iter().map(|(k, v)| (k.as_str(), v)),
+            &aliases,
+            &broker_jitter,
+        );
+        assert_eq!(rep_jit.mismatches_found, 0);
+        assert!(upd_jit.is_empty());
+
+        // Part B: apply_reconcile_update emits missed FillEvent for BOTH non-terminal and terminal orders,
+        // updates booked_baseline across sub-lot carry, and never double-emits on repeat reconcile.
+        let mut book = super::super::order_book::OrderBook::with_capacity(4);
+        let mut non_term = make_test_order("NT-1", OrderStatus::Pending, 25);
+        non_term.quantity = 100;
+        book.insert("NT-1", non_term);
+
+        let mut pending = Vec::new();
+        {
+            let mut guard = book.get_mut("NT-1").expect("tracked");
+            let u1 = ReconciliationUpdate {
+                order_id: "NT-1".to_owned(),
+                status: OrderStatus::PartTraded,
+                traded_qty: 35, // 1 full lot (25) + 10 sub-lot carry
+                avg_traded_price: 120.0,
+            };
+            assert!(!apply_reconcile_update(
+                &mut guard,
+                &u1,
+                100,
+                false,
+                &mut pending
+            ));
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].fill_lots, 1);
+            assert!((pending[0].avg_price - 120.0).abs() < 1e-9);
+            assert_eq!(guard.booked_baseline(), (25, 120.0));
+
+            // Subsequent reconcile completes to 50 @ 130.0 -> incremental lot at 140.0!
+            let u2 = ReconciliationUpdate {
+                order_id: "NT-1".to_owned(),
+                status: OrderStatus::Traded,
+                traded_qty: 50,
+                avg_traded_price: 130.0,
+            };
+            assert!(!apply_reconcile_update(
+                &mut guard,
+                &u2,
+                200,
+                false,
+                &mut pending
+            ));
+            assert_eq!(pending.len(), 2);
+            assert_eq!(pending[1].fill_lots, 1);
+            assert!(
+                (pending[1].avg_price - 140.0).abs() < 1e-6,
+                "incremental VWAP from carried baseline must be 140.0, got {}",
+                pending[1].avg_price
+            );
+            // Repeat identical reconcile emits zero duplicate fills.
+            let _ = apply_reconcile_update(&mut guard, &u2, 300, false, &mut pending);
+            assert_eq!(pending.len(), 2);
+        }
+
+        // Terminal order (Cancelled locally with 0 qty) recovering missed broker fill of 25 @ 210.5.
+        let mut term = make_test_order("TERM-REC-1", OrderStatus::Cancelled, 25);
+        term.quantity = 50;
+        book.insert("TERM-REC-1", term);
+        {
+            let mut guard = book.get_mut("TERM-REC-1").expect("tracked");
+            let u_term = ReconciliationUpdate {
+                order_id: "TERM-REC-1".to_owned(),
+                status: OrderStatus::Cancelled,
+                traded_qty: 25,
+                avg_traded_price: 210.5,
+            };
+            assert!(!apply_reconcile_update(
+                &mut guard,
+                &u_term,
+                400,
+                false,
+                &mut pending
+            ));
+            assert_eq!(pending.len(), 3);
+            assert_eq!(pending[2].fill_lots, 1);
+            assert!((pending[2].avg_price - 210.5).abs() < 1e-9);
+            assert!(!guard.needs_reconciliation);
+        }
+    }
+
+    #[test]
+    fn test_wave42_verify_fill_mutation_half_paise_and_clears_baseline() {
+        use crate::oms::ExecutionVerdict;
+
+        let mut book = super::super::order_book::OrderBook::with_capacity(2);
+        let mut o = make_test_order("VF-1", OrderStatus::PartTraded, 50);
+        o.traded_qty = 50;
+        o.avg_traded_price = 100.0;
+        book.insert("VF-1", o);
+
+        let mut fills = Vec::new();
+        {
+            let mut g = book.get_mut("VF-1").expect("tracked");
+            let prev = g.booked_baseline();
+            g.traded_qty = 80;
+            g.avg_traded_price = 120.0;
+            g.record_booked_baseline(None, prev);
+            assert_eq!(g.booked_baseline(), (50, 100.0));
+
+            // Sub-half-paise price drift (120.001 vs 120.0) on same qty must NOT mutate.
+            let verdict = ExecutionVerdict::Filled {
+                traded_qty: 80,
+                avg_price: 120.001,
+            };
+            let (mutated, flagged) =
+                apply_verify_fill_mutation(&mut g, &verdict, Some(80), Some(120.001), &mut fills);
+            assert!(!mutated);
+            assert!(!flagged);
+            assert_eq!(g.booked_baseline(), (50, 100.0));
+
+            // Half-paise+ price revision (120.05) mutates avg_traded_price AND clears booked baseline.
+            let verdict2 = ExecutionVerdict::Filled {
+                traded_qty: 80,
+                avg_price: 120.05,
+            };
+            let (mutated2, flagged2) =
+                apply_verify_fill_mutation(&mut g, &verdict2, Some(80), Some(120.05), &mut fills);
+            assert!(mutated2);
+            assert!(!flagged2);
+            assert!((g.avg_traded_price - 120.05).abs() < 1e-9);
+            assert_eq!(g.booked_baseline(), (50, 120.05));
+        }
+    }
+
+    #[test]
+    fn test_wave42_redteam_equal_qty_reconcile_preserves_open_sublot_baseline() {
+        use crate::oms::reconciliation::ReconciliationUpdate;
+
+        // Order has lot_size=50, 1 full lot booked at 100.0, plus 30 carried sub-lot -> 80 @ 137.5.
+        // Sparse booked_baseline MUST stay (50, 100.0).
+        let mut book = super::super::order_book::OrderBook::with_capacity(2);
+        let mut o = make_test_order("RT4-1", OrderStatus::PartTraded, 50);
+        o.quantity = 100;
+        o.traded_qty = 50;
+        o.avg_traded_price = 100.0;
+        book.insert("RT4-1", o);
+
+        let mut pending = Vec::new();
+        {
+            let mut g = book.get_mut("RT4-1").expect("tracked");
+            let prev = g.booked_baseline();
+            g.traded_qty = 80;
+            g.avg_traded_price = 137.5;
+            g.record_booked_baseline(None, prev);
+            assert_eq!(g.booked_baseline(), (50, 100.0));
+
+            // Equal-qty REST reconcile on an OPEN sub-lot order (status stays PartTraded, qty=80)
+            // must NOT wipe sparse booked_baselines!
+            let eq_upd = ReconciliationUpdate {
+                order_id: "RT4-1".to_owned(),
+                status: OrderStatus::PartTraded,
+                traded_qty: 80,
+                avg_traded_price: 137.55,
+            };
+            assert!(!apply_reconcile_update(
+                &mut g,
+                &eq_upd,
+                100,
+                false,
+                &mut pending
+            ));
+            assert!(pending.is_empty());
+            assert_eq!(
+                g.booked_baseline(),
+                (50, 100.0),
+                "equal-qty reconcile on open sub-lot fill must preserve sparse booked_baseline"
+            );
+
+            // When lot 2 completes to 100 @ 150.0, incremental lot 2 price must still be 200.0!
+            let fin_upd = ReconciliationUpdate {
+                order_id: "RT4-1".to_owned(),
+                status: OrderStatus::Traded,
+                traded_qty: 100,
+                avg_traded_price: 150.0,
+            };
+            assert!(!apply_reconcile_update(
+                &mut g,
+                &fin_upd,
+                200,
+                false,
+                &mut pending
+            ));
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].fill_lots, 1);
+            assert!(
+                (pending[0].avg_price - 200.0).abs() < 1e-6,
+                "preserved baseline (50, 100.0) must price lot 2 at 200.0, got {}",
+                pending[0].avg_price
+            );
+        }
+    }
+
+    #[test]
+    fn test_wave42_terminal_sublot_cancelled_retains_baseline_for_late_reconcile() {
+        use crate::oms::reconciliation::ReconciliationUpdate;
+
+        // 1st lot booked at 50 @ 100.0 (notional 5,000), then sub-lot carry to 80 @ 137.5
+        // (30 shares @ 200.0 -> cumulative notional 11,000).
+        let mut book = super::super::order_book::OrderBook::with_capacity(2);
+        let mut o = make_test_order("TERM-SUB-1", OrderStatus::PartTraded, 50);
+        o.quantity = 100;
+        o.traded_qty = 50;
+        o.avg_traded_price = 100.0;
+        book.insert("TERM-SUB-1", o);
+
+        let mut pending = Vec::new();
+        {
+            let mut g = book.get_mut("TERM-SUB-1").expect("tracked");
+            let prev = g.booked_baseline();
+            g.traded_qty = 80;
+            g.avg_traded_price = 137.5;
+            g.record_booked_baseline(None, prev);
+            assert_eq!(g.booked_baseline(), (50, 100.0));
+
+            // Equal-qty REST reconcile seals the order Cancelled while still carrying
+            // the 30-share sub-lot remainder -> must NOT clear booked_baselines, and
+            // OrderMut::drop at scope exit must ALSO retain it.
+            let cancel_upd = ReconciliationUpdate {
+                order_id: "TERM-SUB-1".to_owned(),
+                status: OrderStatus::Cancelled,
+                traded_qty: 80,
+                avg_traded_price: 137.5,
+            };
+            assert!(!apply_reconcile_update(
+                &mut g,
+                &cancel_upd,
+                100,
+                false,
+                &mut pending
+            ));
+            assert!(pending.is_empty());
+            assert_eq!(g.status, OrderStatus::Cancelled);
+            assert!(g.needs_reconciliation);
+            assert_eq!(g.booked_baseline(), (50, 100.0));
+        }
+        assert!(
+            book.has_booked_baseline("TERM-SUB-1"),
+            "terminal Cancelled order with sub-lot remainder must retain booked_baselines after drop"
+        );
+
+        // An intermediate equal-qty poll on the already-terminal Cancelled order must
+        // keep both booked_baselines and needs_reconciliation intact.
+        {
+            let mut g = book.get_mut("TERM-SUB-1").expect("tracked");
+            let poll_upd = ReconciliationUpdate {
+                order_id: "TERM-SUB-1".to_owned(),
+                status: OrderStatus::Cancelled,
+                traded_qty: 80,
+                avg_traded_price: 137.55,
+            };
+            assert!(!apply_reconcile_update(
+                &mut g,
+                &poll_upd,
+                150,
+                false,
+                &mut pending
+            ));
+            assert!(pending.is_empty());
+            assert!(g.needs_reconciliation);
+            assert_eq!(g.booked_baseline(), (50, 100.0));
+        }
+        assert!(book.has_booked_baseline("TERM-SUB-1"));
+
+        // Late REST reconcile advances the terminal Cancelled order to 100 @ 150.0
+        // (total notional 15,000 - booked 5,000 = 10,000 / 50 = ₹200.00, NOT ₹162.50).
+        {
+            let mut g = book.get_mut("TERM-SUB-1").expect("tracked");
+            let late_upd = ReconciliationUpdate {
+                order_id: "TERM-SUB-1".to_owned(),
+                status: OrderStatus::Cancelled,
+                traded_qty: 100,
+                avg_traded_price: 150.0,
+            };
+            assert!(!apply_reconcile_update(
+                &mut g,
+                &late_upd,
+                200,
+                false,
+                &mut pending
+            ));
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].fill_lots, 1);
+            assert!(
+                (pending[0].avg_price - 200.0).abs() < 1e-6,
+                "late reconcile on terminal sub-lot order must price lot 2 at 200.0 (not 162.5), got {}",
+                pending[0].avg_price
+            );
+            assert!(!g.needs_reconciliation);
+        }
+        assert!(
+            !book.has_booked_baseline("TERM-SUB-1"),
+            "booked_baselines must be cleared once late reconcile lot-aligns the terminal order"
+        );
+    }
+
+    #[test]
+    fn test_wave42_redteam_ws_fill_keeps_authoritative_order_segment() {
+        use tickvault_common::order_types::OrderUpdate;
+        use tickvault_common::types::ExchangeSegment;
+
+        let mut oms = make_wave42_dry_oms(50);
+        let mut ord = make_test_order("RT3-SEG", OrderStatus::Pending, 75);
+        ord.exchange_segment = ExchangeSegment::BseFno;
+        ord.quantity = 75;
+        oms.orders.insert("RT3-SEG", ord);
+
+        // Adversarial WS frame carries conflicting NSE/D ("NSE_FNO") wire chars for a tracked BSE_FNO order!
+        let ws = OrderUpdate {
+            order_no: "RT3-SEG".to_owned(),
+            status: "TRADED".to_owned(),
+            correlation_id: String::new(),
+            exchange: "NSE".to_owned(),
+            segment: "D".to_owned(),
+            security_id: "52432".to_owned(),
+            client_id: "100".to_owned(),
+            exch_order_no: String::new(),
+            product: String::new(),
+            txn_type: "B".to_owned(),
+            order_type: "LMT".to_owned(),
+            validity: "DAY".to_owned(),
+            quantity: 75,
+            traded_qty: 75,
+            remaining_quantity: 0,
+            price: 100.0,
+            trigger_price: 0.0,
+            traded_price: 100.0,
+            avg_traded_price: 100.0,
+            symbol: String::new(),
+            display_name: String::new(),
+            remarks: String::new(),
+            reason_description: String::new(),
+            order_date_time: String::new(),
+            exch_order_time: String::new(),
+            last_updated_time: String::new(),
+            instrument: String::new(),
+            lot_size: 75,
+            strike_price: 0.0,
+            expiry_date: String::new(),
+            opt_type: String::new(),
+            isin: String::new(),
+            disc_quantity: 0,
+            disc_qty_rem: 0,
+            leg_no: 0,
+            product_name: String::new(),
+            ref_ltp: 0.0,
+            tick_size: 0.0,
+            source: String::new(),
+            off_mkt_flag: String::new(),
+            algo_ord_no: String::new(),
+            mkt_type: String::new(),
+            series: String::new(),
+            good_till_days_date: String::new(),
+            algo_id: String::new(),
+            multiplier: 0,
+        };
+        let fill = oms
+            .handle_order_update(&ws)
+            .expect("ok")
+            .expect("fill emitted");
+        assert_eq!(
+            fill.segment_code,
+            ExchangeSegment::BseFno.binary_code(),
+            "WS fill must keep authoritative tracked order.exchange_segment, never wire override"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_wave42_super_order_and_modify_freeze_lot_and_traded_qty_guards() {
+        use crate::oms::freeze::{ContractRef, FreezeBook, FreezeRow, FreezeTable};
+        use crate::oms::types::{ModifyOrderRequest, ModifySuperOrderLeg, PlaceSuperOrderRequest};
+        use chrono::NaiveDate;
+        use std::sync::Arc;
+        use tickvault_common::order_types::{
+            OrderType, OrderValidity, ProductType, TransactionType,
+        };
+        use tickvault_common::types::ExchangeSegment;
+
+        let mut oms = make_wave42_dry_oms(50);
+        let day = NaiveDate::from_ymd_opt(2027, 4, 15).expect("date");
+        let table = FreezeTable::from_rows([FreezeRow {
+            segment: ExchangeSegment::NseFno,
+            symbol: "NIFTY".to_owned(),
+            effective_from: NaiveDate::from_ymd_opt(2026, 4, 1).expect("date"),
+            units: 900,
+        }]);
+        let (book, _report) = FreezeBook::build(
+            &table,
+            day,
+            [ContractRef {
+                security_id: 52432,
+                segment: ExchangeSegment::NseFno,
+                symbol: "NIFTY",
+                lot_size: 75,
+            }],
+        );
+        oms.set_freeze_book(Arc::new(book));
+
+        // 1. place_super_order enforces installed FreezeBook (cap 900 tightens caller freeze_limit 1800).
+        let oversize_super = PlaceSuperOrderRequest {
+            security_id: 52432,
+            transaction_type: TransactionType::Buy,
+            order_type: OrderType::Limit,
+            product_type: ProductType::Intraday,
+            quantity: 975, // > 900 book cap, even though caller passes 1800!
+            price: 100.0,
+            target_price: 130.0,
+            stop_loss_price: 80.0,
+            trailing_jump: 5.0,
+            lot_size: 75,
+            expiry_date: Some(day),
+        };
+        assert!(
+            oms.place_super_order(oversize_super.clone(), 1_800)
+                .await
+                .is_err(),
+            "place_super_order must enforce installed FreezeBook cap"
+        );
+
+        let mut ok_super = oversize_super;
+        ok_super.quantity = 300;
+        let placed = oms
+            .place_super_order(ok_super, 1_800)
+            .await
+            .expect("valid super order within freeze cap must succeed");
+
+        // 2. modify_order enforces quantity > traded_qty and lot_size multiple even when lowering!
+        let mut ord = make_test_order("MOD-1", OrderStatus::PartTraded, 75);
+        ord.security_id = 52432;
+        ord.quantity = 300;
+        ord.traded_qty = 150;
+        oms.orders.insert("MOD-1", ord);
+
+        let mk_mod = |quantity: i64| ModifyOrderRequest {
+            order_type: OrderType::Limit,
+            quantity,
+            price: 101.0,
+            trigger_price: 0.0,
+            validity: OrderValidity::Day,
+            disclosed_quantity: 0,
+        };
+        assert!(
+            oms.modify_order("MOD-1", mk_mod(150)).await.is_err(),
+            "modify_order must reject quantity == traded_qty"
+        );
+        assert!(
+            oms.modify_order("MOD-1", mk_mod(75)).await.is_err(),
+            "modify_order must reject quantity < traded_qty"
+        );
+        assert!(
+            oms.modify_order("MOD-1", mk_mod(200)).await.is_err(),
+            "modify_order must reject non-lot-multiple even when lowering from 300 to 200"
+        );
+        oms.modify_order("MOD-1", mk_mod(225))
+            .await
+            .expect("225 > 150 traded and 225 % 75 == 0 must succeed");
+
+        // 3. modify_super_order_leg enforces freeze, lot multiple, quantity > traded_qty,
+        // trailing_jump < trail_span, cross-leg ordering vs entry_price, and bumps state_revision.
+        if let Some(mut entry) = oms.orders.get_mut(&placed.entry_order_id) {
+            entry.traded_qty = 75;
+            entry.status = OrderStatus::PartTraded;
+        }
+        // Entry leg above freeze book cap (975 > 900) refused:
+        assert!(
+            oms.modify_super_order_leg(
+                &placed.entry_order_id,
+                ModifySuperOrderLeg::Entry {
+                    order_type: OrderType::Limit,
+                    quantity: 975,
+                    price: 100.0,
+                    target_price: 130.0,
+                    stop_loss_price: 80.0,
+                    trailing_jump: 5.0,
+                },
+            )
+            .await
+            .is_err()
+        );
+        // Entry leg quantity <= traded_qty (75 <= 75) refused:
+        assert!(
+            oms.modify_super_order_leg(
+                &placed.entry_order_id,
+                ModifySuperOrderLeg::Entry {
+                    order_type: OrderType::Limit,
+                    quantity: 75,
+                    price: 100.0,
+                    target_price: 130.0,
+                    stop_loss_price: 80.0,
+                    trailing_jump: 5.0,
+                },
+            )
+            .await
+            .is_err()
+        );
+        // Entry leg non-lot-multiple (200 % 75 != 0) refused:
+        assert!(
+            oms.modify_super_order_leg(
+                &placed.entry_order_id,
+                ModifySuperOrderLeg::Entry {
+                    order_type: OrderType::Limit,
+                    quantity: 200,
+                    price: 100.0,
+                    target_price: 130.0,
+                    stop_loss_price: 80.0,
+                    trailing_jump: 5.0,
+                },
+            )
+            .await
+            .is_err()
+        );
+        // Target leg <= entry_price (100.0) on BUY refused:
+        assert!(
+            oms.modify_super_order_leg(
+                &placed.entry_order_id,
+                ModifySuperOrderLeg::Target { target_price: 95.0 },
+            )
+            .await
+            .is_err()
+        );
+        // StopLoss leg >= entry_price (100.0) on BUY refused:
+        assert!(
+            oms.modify_super_order_leg(
+                &placed.entry_order_id,
+                ModifySuperOrderLeg::StopLoss {
+                    stop_loss_price: 105.0,
+                    trailing_jump: 1.0,
+                },
+            )
+            .await
+            .is_err()
+        );
+        // StopLoss trailing_jump >= span (|100 - 90| = 10, jump = 10) refused:
+        assert!(
+            oms.modify_super_order_leg(
+                &placed.entry_order_id,
+                ModifySuperOrderLeg::StopLoss {
+                    stop_loss_price: 90.0,
+                    trailing_jump: 10.0,
+                },
+            )
+            .await
+            .is_err()
+        );
+        // Valid StopLoss leg modify succeeds AND bumps state_revision!
+        let rev_before = oms.safety_state_revision_tuple().2;
+        oms.modify_super_order_leg(
+            &placed.entry_order_id,
+            ModifySuperOrderLeg::StopLoss {
+                stop_loss_price: 90.0,
+                trailing_jump: 5.0,
+            },
+        )
+        .await
+        .expect("valid StopLoss modify must succeed");
+        let rev_after = oms.safety_state_revision_tuple().2;
+        assert!(
+            rev_after > rev_before,
+            "apply_super_modify must bump state_revision ({rev_before} -> {rev_after})"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_wave42_open_circuit_breaker_does_not_burn_rate_limiter() {
+        // Wave 42 #9: when circuit breaker is Open, check_order_gates must refuse
+        // BEFORE consuming the single rate-limiter slot.
+        let mut oms = make_wave42_dry_oms(1);
+        for _ in 0..10 {
+            oms.circuit_breaker.record_failure();
+        }
+        assert!(
+            matches!(oms.check_order_gates(), Err(OmsError::CircuitBreakerOpen)),
+            "tripped circuit breaker must fail with CircuitBreakerOpen"
+        );
+        // Resetting the circuit breaker leaves the 1/sec rate-limiter slot untouched!
+        oms.circuit_breaker.reset();
+        let _probe_guard = oms
+            .check_order_gates()
+            .expect("rate-limiter slot must NOT have been burned while circuit breaker was Open");
+    }
+
+    #[tokio::test]
+    async fn test_wave42_place_order_sliced_deduplicates_broker_order_ids() {
+        use crate::oms::order_readiness::{OrderReadinessState, ProbeOutcome, apply_probe_outcome};
+        use crate::oms::types::PlaceOrderRequest;
+        use std::sync::Arc;
+        use tickvault_common::order_types::{
+            OrderType, OrderValidity, ProductType, TransactionType,
+        };
+        use tickvault_common::types::ExchangeSegment;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let body = r#"[{"orderId":"DUP-1","orderStatus":"PENDING"},{"orderId":"DUP-1","orderStatus":"PENDING"},{"orderId":"UNIQ-2","orderStatus":"PENDING"}]"#;
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            .expect("http");
+        let api_client =
+            crate::oms::OrderApiClient::new(http, format!("http://{addr}"), "100".to_owned());
+        let mut oms = crate::oms::OrderManagementSystem::new(
+            api_client,
+            crate::oms::OrderRateLimiter::new(20),
+            Box::new(Wave42TokenProvider),
+            "100".to_owned(),
+        );
+        oms.enable_live_mode();
+        let readiness = Arc::new(OrderReadinessState::new());
+        apply_probe_outcome(
+            &readiness,
+            ProbeOutcome {
+                profile_ok: true,
+                token_headroom_secs: 86_400,
+            },
+            crate::oms::engine::now_epoch_s(),
+        );
+        oms.set_order_readiness(readiness);
+
+        let req = PlaceOrderRequest {
+            security_id: 52432,
+            exchange_segment: ExchangeSegment::NseFno,
+            transaction_type: TransactionType::Sell,
+            order_type: OrderType::Limit,
+            product_type: ProductType::Intraday,
+            validity: OrderValidity::Day,
+            quantity: 1_800,
+            price: 100.0,
+            trigger_price: 0.0,
+            lot_size: 75,
+            expiry_date: None,
+        };
+        let ids = oms
+            .place_order_sliced(req, 900)
+            .await
+            .expect("sliced placement must succeed");
+        assert_eq!(
+            ids,
+            vec!["DUP-1".to_owned(), "UNIQ-2".to_owned()],
+            "duplicate broker orderId must be deduplicated"
+        );
+        server.abort();
     }
 }

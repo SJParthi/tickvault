@@ -1189,18 +1189,31 @@ async fn post_once(
 /// 2026-10-30).
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
-/// Reads at most [`MAX_ERROR_BODY_BYTES`] of the body, invalid UTF-8 replaced
-/// (the library reads it lossily too).
-async fn read_error_body(mut response: reqwest::Response) -> Result<String, reqwest::Error> {
+/// Reads at most `max_bytes` from `response` using bounded chunks. Returns
+/// `(bytes, truncated)` where `truncated` is `true` when more bytes exist past
+/// `max_bytes`.
+async fn read_bounded_chunks(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, bool), reqwest::Error> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await? {
-        let room = MAX_ERROR_BODY_BYTES.saturating_sub(body.len());
-        body.extend_from_slice(chunk.get(..room.min(chunk.len())).unwrap_or_default());
-        if body.len() >= MAX_ERROR_BODY_BYTES {
-            break;
+        let room = max_bytes.saturating_sub(body.len());
+        if chunk.len() > room {
+            body.extend_from_slice(chunk.get(..room).unwrap_or_default());
+            return Ok((body, true));
         }
+        body.extend_from_slice(&chunk);
     }
-    Ok(String::from_utf8_lossy(&body).into_owned())
+    Ok((body, false))
+}
+
+/// Reads at most [`MAX_ERROR_BODY_BYTES`] of the body, invalid UTF-8 replaced
+/// (the library reads it lossily too).
+async fn read_error_body(response: reqwest::Response) -> Result<String, reqwest::Error> {
+    read_bounded_chunks(response, MAX_ERROR_BODY_BYTES)
+        .await
+        .map(|(body, _truncated)| String::from_utf8_lossy(&body).into_owned())
 }
 
 /// The library's text for a JSON error body (`parse_json_error`): the
@@ -1233,15 +1246,36 @@ fn json_error_description(json: &serde_json::Value, message: &str) -> String {
 /// "does not support ILP", 401/403 an authentication error, any other error
 /// status the server's message (a JSON body's `message` plus its id, code and
 /// line, as the library prints it). None is retried; a body that cannot be
-/// read is the transport class, as in the library.
+/// read or a truncated/oversized 2xx response body is the retryable transport
+/// class.
 async fn classify_response(response: reqwest::Response) -> Result<(), RawSendError> {
     let status = response.status();
-    if status.is_success() {
-        // Drain the body so the connection can be reused.
-        let _drained = response.bytes().await;
-        return Ok(());
-    }
     let code = status.as_u16();
+    if status.is_success() {
+        // Drain the body with a 64 KiB cap so the connection can be reused
+        // without unbounded allocation; treat a read error or truncation as a
+        // retryable transport failure rather than assuming the batch landed.
+        return match read_bounded_chunks(response, MAX_ERROR_BODY_BYTES).await {
+            Ok((_, false)) => Ok(()),
+            Ok((_, true)) => Err(RawSendError {
+                // APPROVED: failure path only
+                message: format!(
+                    "Could not flush buffer: HTTP {code} response body exceeded \
+                     {MAX_ERROR_BODY_BYTES} bytes"
+                ),
+                status: Some(code),
+                retryable: true,
+            }),
+            Err(err) => Err(RawSendError {
+                // APPROVED: failure path only
+                message: format!(
+                    "Could not flush buffer: failed to drain HTTP {code} response body: {err}"
+                ),
+                status: Some(code),
+                retryable: true,
+            }),
+        };
+    }
     if code == 404 {
         return Err(RawSendError {
             message: "Could not flush buffer: HTTP endpoint does not support ILP.".to_owned(),
@@ -1249,6 +1283,9 @@ async fn classify_response(response: reqwest::Response) -> Result<(), RawSendErr
             retryable: false,
         });
     }
+    // Keep exact `application/json` parity with `questdb-rs` (live QuestDB 9.3.5
+    // sends `application/json; charset=utf-8`, which `questdb-rs` returns raw;
+    // pinned by `questdb_real_roundtrip::a_refused_row_is_classified_alike_and_its_bytes_are_kept_by_both_encoders`).
     let is_json = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -1335,3 +1372,106 @@ impl TickIlpSender {
 #[cfg(test)]
 #[path = "tick_ilp_tests.rs"]
 mod tick_ilp_tests;
+
+#[cfg(test)]
+mod wave42_tests {
+    use super::*;
+    use std::io::{Read as _, Write as _};
+
+    fn serve_raw_once(raw_response: Vec<u8>) -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req = [0u8; 4096];
+                let _ = stream.read(&mut req);
+                let _ = stream.write_all(&raw_response);
+                let _ = stream.flush();
+            }
+        });
+        port
+    }
+
+    fn one_line_buffer() -> OwnIlpBuffer {
+        let mut b = OwnIlpBuffer::new();
+        b.bytes
+            .extend_from_slice(b"tick_quotes,feed=dhan security_id=1i 1798087500000000000\n");
+        b
+    }
+
+    #[test]
+    fn test_wave42_raw_ilp_sender_rejects_truncated_2xx_and_charset_json() {
+        // 1. Truncated 2xx response (advertises Content-Length: 100, closes after 5 bytes)
+        //    must return a RETRYABLE error and keep buffer bytes intact for rescue.
+        let port = serve_raw_once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort".to_vec(),
+        );
+        let sender = RawIlpSender::new("127.0.0.1", port).expect("sender");
+        let mut buf = one_line_buffer();
+        let expected_bytes = buf.as_bytes().to_vec();
+        let err = sender
+            .send(&mut buf)
+            .expect_err("truncated 2xx body must fail");
+        assert!(err.retryable, "truncated 2xx must be retryable: {err}");
+        assert_eq!(err.status, Some(200));
+        assert_eq!(buf.as_bytes(), expected_bytes.as_slice());
+
+        // 2. Oversized >64 KiB 2xx response body exceeds bounded drain cap -> retryable error.
+        let mut big = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            MAX_ERROR_BODY_BYTES + 1024
+        )
+        .into_bytes();
+        big.resize(big.len() + MAX_ERROR_BODY_BYTES + 1024, b'a');
+        let port = serve_raw_once(big);
+        let sender = RawIlpSender::new("127.0.0.1", port).expect("sender");
+        let mut buf = one_line_buffer();
+        let err = sender
+            .send(&mut buf)
+            .expect_err("oversized 2xx body must fail");
+        assert!(err.retryable, "oversized 2xx must be retryable: {err}");
+        assert_eq!(err.status, Some(200));
+
+        // 3. Normal 204 No Content succeeds and clears buffer.
+        let port = serve_raw_once(
+            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        );
+        let sender = RawIlpSender::new("127.0.0.1", port).expect("sender");
+        let mut buf = one_line_buffer();
+        sender.send(&mut buf).expect("clean 204 succeeds");
+        assert!(buf.is_empty());
+
+        // 4. 400 Bad Request with exact `application/json` parses JSON fields
+        //    (message, errorId, code, line), while `application/json; charset=utf-8`
+        //    matches `questdb-rs` byte-for-byte parity (non-retryable HTTP 400 with raw JSON).
+        let json_body = r#"{"code":"invalid","message":"bad timestamp","line":3,"errorId":"e42"}"#;
+        let resp = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
+            json_body.len()
+        )
+        .into_bytes();
+        let port = serve_raw_once(resp);
+        let sender = RawIlpSender::new("127.0.0.1", port).expect("sender");
+        let mut buf = one_line_buffer();
+        let err = sender.send(&mut buf).expect_err("400 rejected");
+        assert!(!err.retryable, "400 is permanent: {err}");
+        assert_eq!(err.status, Some(400));
+        assert!(err.message.contains("bad timestamp"), "{}", err.message);
+        assert!(err.message.contains("id: e42"), "{}", err.message);
+        assert!(err.message.contains("code: invalid"), "{}", err.message);
+        assert!(err.message.contains("line: 3"), "{}", err.message);
+
+        let resp_charset = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
+            json_body.len()
+        )
+        .into_bytes();
+        let port = serve_raw_once(resp_charset);
+        let sender = RawIlpSender::new("127.0.0.1", port).expect("sender");
+        let mut buf = one_line_buffer();
+        let err = sender.send(&mut buf).expect_err("400 charset rejected");
+        assert!(!err.retryable, "400 charset is permanent: {err}");
+        assert_eq!(err.status, Some(400));
+        assert!(err.message.contains(json_body), "{}", err.message);
+    }
+}

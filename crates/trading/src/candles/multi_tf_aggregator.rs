@@ -2721,12 +2721,17 @@ impl MultiTfAggregator {
             restarted = true;
             log_low_counter_reanchored(key.1, key.2, slot.last_cumulative, cumulative_volume);
         }
+        let effective_stale = is_stale_packet && !restarted;
         if restarted {
             // RE-ANCHOR on the new value rather than refusing it. This costs
             // exactly one tick's delta (the wrapping tick's own volume is
             // unattributable — its true delta spans the wrap and cannot be
             // recovered from a truncated counter) and keeps the instrument
-            // alive for the remainder of the session.
+            // alive for the remainder of the session. The restarting tick IS
+            // a live post-restart trade, so adopt its LTP/trade_ts and fold it
+            // with `effective_stale = false`.
+            slot.last_ltp = prices.last_traded_price;
+            slot.last_trade_ts = fold_secs;
             slot.last_cumulative = cumulative_volume;
             // Re-anchoring the SLOT baseline alone is NOT sufficient: every
             // bucket that is already OPEN still holds a
@@ -2896,8 +2901,9 @@ impl MultiTfAggregator {
                 // tick (24 timeframes × the bucket site and one fold arm).
                 fold_secs,
                 // Audit L3: the fold widens high/low on a stale packet but
-                // never moves close, close time, OI or the book totals.
-                is_stale_packet,
+                // never moves close, close time, OI or the book totals. A
+                // re-anchored counter restart is a live tick (`effective_stale = false`).
+                effective_stale,
             ) {
                 ConsumeOutcome::Updated => {}
                 ConsumeOutcome::Sealed { sealed_state } => {
@@ -3107,7 +3113,7 @@ impl MultiTfAggregator {
         stats.advanced = advanced;
         stats.fresh_first = fresh_first;
         stats.older_trade = older_trade;
-        stats.stale_packet = is_stale_packet;
+        stats.stale_packet = effective_stale;
         stats
     }
 
@@ -4025,6 +4031,8 @@ where
     Released::Emitted
 }
 
+#[cfg(test)]
+use crate::candles::aggregator_cell::effective_candle_session_open_secs_with;
 /// `true` when a bucket starting at `bucket_start` STARTED at or before
 /// `captured_from`, the instant an instrument was known to be captured (0 =
 /// not set), and packets could already have arrived by then: part of the
@@ -4042,44 +4050,9 @@ where
 /// pre-open packets carrying prices but no volume do reach the fold from
 /// 09:00, and a boot at 09:05 would then write a first bar without them.
 /// O(1).
-/// Effective candle session open (seconds of IST day) for `ist_secs` (Wave-27):
-/// on a configured Muhurat trading date (e.g. afternoon Diwali Muhurat at
-/// 14:05 IST or evening Muhurat at 18:00 IST), returns that session's start
-/// instead of `CANDLE_SESSION_OPEN_SECS_OF_DAY_IST` (09:15 IST), so a clean
-/// scheduled Muhurat boot before `muhurat_start - PRE_OPEN_DIAL_WINDOW_SECS` is
-/// never mistaken for a mid-session restart that suppresses opening candles.
-/// Zero-alloc, O(1).
-#[inline]
-fn effective_candle_session_open_secs_with(
-    ist_secs: u32,
-    installed_muhurat: Option<(u32, u32)>,
-    muhurat_flag: bool,
-) -> u32 {
-    if let Some((start_secs, _end_secs)) = installed_muhurat {
-        return start_secs;
-    }
-    if muhurat_flag
-        && ist_secs % SECS_PER_DAY
-            >= tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
-                .saturating_sub(PRE_OPEN_DIAL_WINDOW_SECS)
-    {
-        return tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST;
-    }
-    CANDLE_SESSION_OPEN_SECS_OF_DAY_IST
-}
-
-#[inline]
-fn effective_candle_session_open_secs_of_day(ist_secs: u32) -> u32 {
-    let day_start_secs = i64::from(ist_secs / SECS_PER_DAY) * i64::from(SECS_PER_DAY);
-    let installed_muhurat = chrono::DateTime::from_timestamp(day_start_secs, 0).and_then(|dt| {
-        tickvault_common::market_hours::installed_muhurat_session_secs(dt.date_naive())
-    });
-    effective_candle_session_open_secs_with(
-        ist_secs,
-        installed_muhurat,
-        tickvault_common::muhurat::current(),
-    )
-}
+use crate::candles::aggregator_cell::{
+    PRE_OPEN_DIAL_WINDOW_SECS, effective_candle_session_open_secs_of_day,
+};
 
 #[inline]
 fn started_before_capture(bucket_start: u32, captured_from: u32) -> bool {
@@ -4116,8 +4089,8 @@ fn capture_is_mid_session(live_from: u32, fold_secs: u32) -> bool {
 /// And a boot inside the window withholds each instrument's first bars
 /// whenever it first trades that day, as a mid-session boot does, not only
 /// near the open (review round 25): counted, never written wrong.
-const PRE_OPEN_DIAL_WINDOW_SECS: u32 = 300;
-
+/// Defined in `aggregator_cell::PRE_OPEN_DIAL_WINDOW_SECS` (300 s).
+///
 /// Sets or clears `bit` in `mask`. O(1).
 #[inline]
 fn set_bit(mask: &mut u16, bit: u16, on: bool) {
@@ -12840,29 +12813,44 @@ mod out_of_band_timestamp_tests {
     fn test_wave27_muhurat_effective_candle_session_open_override() {
         // Regular trading day: returns CANDLE_SESSION_OPEN_SECS_OF_DAY_IST (09:15 IST).
         assert_eq!(
-            effective_candle_session_open_secs_with(CANDLE_OPEN + 60, None, false),
+            effective_candle_session_open_secs_with(CANDLE_OPEN + 60, None, None, false),
             CANDLE_SESSION_OPEN_SECS_OF_DAY_IST
         );
-        // Installed afternoon Muhurat window (13:45-14:45 IST) takes precedence over 09:15.
+        // Holiday with afternoon Muhurat window (13:45-14:45 IST) -> own_session_start overrides 09:15.
         let afternoon_start = 13 * 3600 + 45 * 60;
-        let afternoon_end = 14 * 3600 + 45 * 60;
         assert_eq!(
             effective_candle_session_open_secs_with(
                 CANDLE_OPEN + 60,
-                Some((afternoon_start, afternoon_end)),
+                Some(afternoon_start),
+                Some(afternoon_start),
                 false,
             ),
             afternoon_start
         );
-        // Legacy evening Muhurat flag overrides evening timestamps without altering morning boots.
-        let evening_ts = (CANDLE_OPEN / SECS_PER_DAY) * SECS_PER_DAY
-            + tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST;
+        // Trading day that ALSO has an evening Muhurat session (own_session_start = None):
+        // morning session keeps 09:15 (mid-session suppression active); evening uses 18:00.
+        let evening_start = tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST;
+        let evening_ts = (CANDLE_OPEN / SECS_PER_DAY) * SECS_PER_DAY + evening_start;
         assert_eq!(
-            effective_candle_session_open_secs_with(evening_ts, None, true),
-            tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
+            effective_candle_session_open_secs_with(
+                CANDLE_OPEN + 60,
+                None,
+                Some(evening_start),
+                false,
+            ),
+            CANDLE_SESSION_OPEN_SECS_OF_DAY_IST
         );
         assert_eq!(
-            effective_candle_session_open_secs_with(CANDLE_OPEN + 60, None, true),
+            effective_candle_session_open_secs_with(evening_ts, None, Some(evening_start), false),
+            evening_start
+        );
+        // Legacy evening Muhurat flag overrides evening timestamps without altering morning boots.
+        assert_eq!(
+            effective_candle_session_open_secs_with(evening_ts, None, None, true),
+            evening_start
+        );
+        assert_eq!(
+            effective_candle_session_open_secs_with(CANDLE_OPEN + 60, None, None, true),
             CANDLE_SESSION_OPEN_SECS_OF_DAY_IST
         );
     }

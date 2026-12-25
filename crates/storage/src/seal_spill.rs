@@ -787,9 +787,15 @@ pub(crate) fn ist_day_number(now_unix_secs: i64) -> i64 {
         .div_euclid(86_400)
 }
 
+/// Bumped by every [`prune_spill_files_inner`] pass so [`SealSpillWriter::current_file`]
+/// re-checks `nlink() > 0` once after a prune and never keeps appending to an
+/// unlinked orphaned inode after an NTP jump (Chaos C3).
+static PRUNE_GEN: AtomicU64 = AtomicU64::new(0);
+
 /// The currently-open daily spill file plus the IST day it belongs to.
 struct OpenSpillFile {
     ist_day: i64,
+    prune_gen: u64,
     file: File,
 }
 
@@ -979,6 +985,10 @@ struct SpillTestProbes {
     /// real volume.
     fail_write_armed: AtomicBool,
     fail_write_after_bytes: AtomicU64,
+    /// Wave 42 TOCTOU probe: when armed, unlinks the newly opened spill path
+    /// and bumps `PRUNE_GEN` once right after `open_append_handle` succeeds
+    /// inside `current_file`. Compiled out of production builds.
+    unlink_after_open_once: AtomicBool,
 }
 
 /// A batch spill write that failed (deep audit DA-14), and how much of the
@@ -1469,7 +1479,28 @@ impl SealSpillWriter {
         now_unix_secs: i64,
     ) -> Result<&'s mut OpenSpillFile> {
         let day = ist_day_number(now_unix_secs);
-        if open.as_ref().is_none_or(|current| current.ist_day != day) {
+        let prune_gen = PRUNE_GEN.load(Ordering::Acquire);
+        let need_reopen = match open.as_mut() {
+            None => true,
+            Some(current) if current.ist_day != day => true,
+            Some(current) if current.prune_gen != prune_gen => {
+                #[cfg(unix)]
+                let still_linked = {
+                    use std::os::unix::fs::MetadataExt;
+                    current.file.metadata().is_ok_and(|m| m.nlink() > 0)
+                };
+                #[cfg(not(unix))]
+                let still_linked = true;
+                if still_linked {
+                    current.prune_gen = prune_gen;
+                    false
+                } else {
+                    true
+                }
+            }
+            Some(_) => false,
+        };
+        if need_reopen {
             // PR17: the previous day's last seals must reach the device, but
             // this runs under the append lock and can be reached from the
             // drain's inline fallback, so it never syncs here. The handle is
@@ -1490,6 +1521,15 @@ impl SealSpillWriter {
                 self.park_closing_handle(rotated, failed, closing, opened.as_ref().ok());
             }
             let mut file = opened?;
+            #[cfg(test)]
+            if self
+                .probes
+                .unlink_after_open_once
+                .swap(false, Ordering::SeqCst)
+            {
+                let _ = std::fs::remove_file(&path);
+                PRUNE_GEN.fetch_add(1, Ordering::Release);
+            }
             // Audit PR41c: a file left with a torn tail (a crash mid-write,
             // or the third failure in a row on the write paths) would put
             // every record appended now off its 128-byte boundary, and every
@@ -1549,7 +1589,19 @@ impl SealSpillWriter {
                     }
                 }
             }
-            *open = Some(OpenSpillFile { ist_day: day, file });
+            // Store the pre-open `prune_gen` (loaded with Acquire before
+            // `open_append_handle`) instead of re-reading `PRUNE_GEN` after
+            // open. Closing this TOCTOU window guarantees that if
+            // `prune_spill_files_inner` unlinks `path` and bumps `PRUNE_GEN`
+            // (Release) between `open_append_handle` and storing
+            // `OpenSpillFile`, the stored generation stays strictly behind
+            // `PRUNE_GEN` and forces the next append to `fstat` (`nlink == 0`)
+            // and reopen a fresh linked file.
+            *open = Some(OpenSpillFile {
+                ist_day: day,
+                prune_gen,
+                file,
+            });
         }
         match open.as_mut() {
             Some(current) => {
@@ -2613,6 +2665,7 @@ fn prune_spill_files_inner(
         &spill_dir.join(crate::seal_writer_task::SEAL_REFUSED_SUBDIR),
         &mut outcome,
     );
+    PRUNE_GEN.fetch_add(1, Ordering::Release);
     outcome
 }
 
@@ -6378,5 +6431,121 @@ mod pr41c_tests {
         );
         assert!(writer.sync_failing.load(Ordering::Relaxed));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_wave42_chaos_c3_prune_gen_reopens_unlinked_inode() {
+        let dir = std::env::temp_dir().join(format!(
+            "tv-wave42-chaos-c3-prune-gen-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let writer = SealSpillWriter::with_spill_dir_for_test(dir.clone());
+        let now = chrono::Utc::now().timestamp();
+        let mk = |sid: u64, bucket: u32, close: f64| SerializedSeal {
+            security_id: sid,
+            exchange_segment_code: 0,
+            tf_ordinal: 0,
+            feed: Feed::Dhan,
+            bucket_start_ist_secs: bucket,
+            tick_count: 5,
+            volume: 1234,
+            bucket_start_cumulative: 1000,
+            oi: 50_000,
+            open: 100.0,
+            high: 105.0,
+            low: 99.0,
+            close,
+            close_pct_from_prev_day: 1.5,
+            bucket_open_prev_close: 98.5,
+            total_buy_qty: 89_600,
+            total_sell_qty: 4_800,
+            open_pct: 7.7,
+            change_pct: 1.5,
+            open_gap_pct: 0.8,
+        };
+        let s1 = mk(13, 1_716_000_900, 100.0);
+        let s2 = mk(25, 1_716_001_500, 200.0);
+        writer.append_seal(&s1, now).expect("append s1");
+
+        // Simulate a forward NTP jump causing prune_spill_files_inner to unlink
+        // the open day file and bump PRUNE_GEN while SealSpillWriter still holds
+        // the old OpenSpillFile fd.
+        let far_future = std::time::SystemTime::now() + std::time::Duration::from_secs(15 * 86_400);
+        let removed = prune_spill_files_inner(
+            &dir,
+            0,
+            far_future,
+            crate::raw_frame_upload::CopyGate::NotRequired,
+            false,
+        );
+        assert!(
+            removed.deleted >= 1,
+            "prune must have unlinked the open day file"
+        );
+
+        // Clock steps back to `now`: SealSpillWriter must notice PRUNE_GEN moved +
+        // nlink == 0 and reopen a fresh linked file instead of writing to the orphan fd.
+        writer.append_seal(&s2, now).expect("append s2");
+        let drained = writer.read_all(now).expect("read after reopen");
+        assert_eq!(
+            drained,
+            vec![s2],
+            "s2 must be persisted to a newly linked day file after prune unlinked the previous inode"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Part 2 (TOCTOU regression): if `prune_spill_files_inner` unlinks the file and
+        // bumps `PRUNE_GEN` *between* `open_append_handle` and storing `OpenSpillFile`,
+        // storing the pre-open `prune_gen` must leave `open.prune_gen < PRUNE_GEN` so
+        // the very next append `fstat`s (`nlink == 0`) and reopens a fresh linked file.
+        let dir2 = std::env::temp_dir().join(format!(
+            "tv-wave42-chaos-c3-prune-gen-toctou-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir2);
+        let writer2 = SealSpillWriter::with_spill_dir_for_test(dir2.clone());
+        let s3 = mk(37, 1_716_002_100, 300.0);
+        let s4 = mk(41, 1_716_002_700, 400.0);
+
+        writer2
+            .probes
+            .unlink_after_open_once
+            .store(true, Ordering::SeqCst);
+        writer2.append_seal(&s3, now).expect("append s3");
+
+        let stored_gen = writer2
+            .lock_state()
+            .open
+            .as_ref()
+            .expect("open file cached after s3")
+            .prune_gen;
+        let current_gen = PRUNE_GEN.load(Ordering::Acquire);
+        assert!(
+            stored_gen < current_gen,
+            "OpenSpillFile must record pre-open prune_gen ({stored_gen}) < post-prune PRUNE_GEN ({current_gen})"
+        );
+        assert!(
+            writer2
+                .read_all(now)
+                .expect("read after concurrent unlink")
+                .is_empty(),
+            "concurrent unlink must have unlinked the file opened during s3"
+        );
+
+        writer2.append_seal(&s4, now).expect("append s4");
+        let drained2 = writer2.read_all(now).expect("read after TOCTOU reopen");
+        assert_eq!(
+            drained2,
+            vec![s4],
+            "next append must fstat (nlink == 0) and reopen a fresh linked file for s4"
+        );
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

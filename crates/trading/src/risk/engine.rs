@@ -425,8 +425,10 @@ impl RiskEngine {
         // through only what shrinks a position. A reversal through flat opens
         // a new one, however small, so it is refused too.
         let held = i64::from(current_pos.net_lots);
-        let shrinks = new_net == 0
-            || (new_net.signum() == held.signum() && new_net.unsigned_abs() < held.unsigned_abs());
+        let shrinks = order_lots != 0
+            && (new_net == 0
+                || (new_net.signum() == held.signum()
+                    && new_net.unsigned_abs() < held.unsigned_abs()));
         if let Some(breach) = self.entry_block
             && !shrinks
         {
@@ -449,7 +451,9 @@ impl RiskEngine {
                 ),
             };
         }
-        if new_net.unsigned_abs() > u64::from(self.max_position_lots) {
+        // Risk-reducing orders (partial or freeze-sliced exits) must NEVER be
+        // trapped by max_position_lots when an existing position is oversized.
+        if !shrinks && new_net.unsigned_abs() > u64::from(self.max_position_lots) {
             self.total_rejections = self.total_rejections.saturating_add(1);
             return RiskCheck::Rejected {
                 breach: RiskBreach::PositionSizeLimitExceeded,
@@ -1427,6 +1431,14 @@ impl RiskEngine {
             {
                 return Err("risk_invalid_position_float");
             }
+            if entry.info.net_lots != 0 && entry.info.avg_entry_price <= 0.0 {
+                return Err("risk_non_flat_non_positive_avg_entry_price");
+            }
+            if let Some(mark) = entry.mark_price
+                && (!mark.is_finite() || mark <= 0.0)
+            {
+                return Err("risk_invalid_mark_price");
+            }
             if entry.info.net_lots != 0 && entry.info.lot_size == 0 {
                 return Err("risk_non_flat_zero_lot_size");
             }
@@ -1461,8 +1473,9 @@ impl RiskEngine {
             None
         };
         // Last, so a loss past the limit (or an overflow halt) found here is
-        // not overwritten by the saved halt above. A price that is not usable
-        // leaves the position unpriced, never refuses the whole file.
+        // not overwritten by the saved halt above. Implausible-high marks still
+        // leave the position unpriced (finite non-positive / NaN marks already
+        // failed closed above).
         for entry in &snap.positions {
             let Some(mark) = entry.mark_price else {
                 continue;
@@ -1478,6 +1491,7 @@ impl RiskEngine {
             }
         }
         metrics::gauge!("tv_realized_pnl").set(self.total_realized_pnl);
+        let _ = self.evaluate_daily_loss_halt();
         self.state_revision = self.state_revision.wrapping_add(1);
         info!(
             positions = self.positions.len(),
@@ -3605,16 +3619,29 @@ mod tests {
         after.restore_safety_state(&snap).expect("restores");
         assert_eq!(after.last_mark_in_segment(49_081, seg), Some(150.0));
         assert!((after.total_unrealized_pnl() - loss).abs() < 1e-6);
+        assert!(after.is_halted());
         assert!(after.evaluate_daily_loss_halt());
         assert_eq!(after.halt_reason(), Some(RiskBreach::MaxDailyLossExceeded));
 
-        // A bad or missing price leaves the position unpriced, nothing more.
-        for bad in [None, Some(f64::NAN), Some(0.0), Some(-1.0), Some(1e25)] {
+        // Non-finite or non-positive mark prices fail closed.
+        for bad in [Some(f64::NAN), Some(0.0), Some(-1.0)] {
             let mut s = snap.clone();
             s.positions[0].mark_price = bad;
             let mut e = make_engine();
+            assert_eq!(
+                e.restore_safety_state(&s),
+                Err("risk_invalid_mark_price"),
+                "{bad:?}"
+            );
+        }
+
+        // Missing or implausibly high finite marks leave the position unpriced.
+        for unpriced in [None, Some(1e25)] {
+            let mut s = snap.clone();
+            s.positions[0].mark_price = unpriced;
+            let mut e = make_engine();
             e.restore_safety_state(&s).expect("still restores");
-            assert_eq!(e.last_mark_in_segment(49_081, seg), None, "{bad:?}");
+            assert_eq!(e.last_mark_in_segment(49_081, seg), None, "{unpriced:?}");
             assert_eq!(e.net_lots_for_in_segment(49_081, seg), 10);
         }
     }
@@ -3953,5 +3980,188 @@ mod tests {
         assert!(!engine.halt_safety_state_write_failed());
         assert!(!engine.clear_safety_state_write_failed());
         assert_eq!(engine.halt_reason(), Some(RiskBreach::CorruptSafetyState));
+    }
+
+    #[test]
+    fn test_wave42_restore_safety_state_evaluates_loss_halt_and_rejects_zero_avg_entry() {
+        use crate::safety_state::{
+            OmsSafetySnapshot, PositionSnapshotEntry, RiskSafetySnapshot,
+            SAFETY_STATE_SCHEMA_VERSION, TradingSafetyState, validate_state_semantics,
+        };
+
+        let make_state = |risk: RiskSafetySnapshot| TradingSafetyState {
+            schema_version: SAFETY_STATE_SCHEMA_VERSION,
+            ist_day_ordinal: 20_800,
+            reset_epoch: 20_799,
+            saved_at_epoch_secs: 1_796_200_000,
+            risk,
+            oms: OmsSafetySnapshot {
+                order_budget: crate::oms::rate_limiter::OrderBudget::new().snapshot(),
+                paper_order_counter: 0,
+                halt: None,
+                active_orders: vec![],
+                order_no_aliases: vec![],
+                multi_slice_correlations: vec![],
+            },
+        };
+
+        // 1. Restoring a checkpoint where realized + unrealized loss breaches max_daily_loss
+        // (even though snap.halted == false, e.g. limit tightened across restart) MUST
+        // immediately evaluate_daily_loss_halt() inside restore_safety_state().
+        let mut engine = RiskEngine::new(2.0, 100, 1_000_000.0); // max_daily_loss = 20_000
+        let breaching_snap = RiskSafetySnapshot {
+            total_realized_pnl: -15_000.0,
+            halted: false,
+            halt_reason: None,
+            positions: vec![PositionSnapshotEntry {
+                security_id: 50001,
+                exchange_segment: ExchangeSegment::NseFno,
+                info: PositionInfo {
+                    net_lots: 2,
+                    avg_entry_price: 200.0,
+                    realized_pnl: -15_000.0,
+                    lot_size: 75,
+                },
+                // Unrealized = (150 - 200) * 2 * 75 = -7_500 => total -22_500 <= -20_000!
+                mark_price: Some(150.0),
+            }],
+            charges: Default::default(),
+        };
+        assert!(validate_state_semantics(&make_state(breaching_snap.clone())).is_ok());
+        engine
+            .restore_safety_state(&breaching_snap)
+            .expect("valid breaching snapshot must restore");
+        assert!(
+            engine.is_halted(),
+            "restore_safety_state must immediately evaluate daily loss halt"
+        );
+        assert_eq!(engine.halt_reason(), Some(RiskBreach::MaxDailyLossExceeded));
+        // Opening order must be immediately rejected without needing a follow-up mark/fill.
+        assert!(matches!(
+            engine.check_order_in_segment(50002, ExchangeSegment::NseFno, 1),
+            RiskCheck::Rejected {
+                breach: RiskBreach::MaxDailyLossExceeded,
+                ..
+            }
+        ));
+
+        // 2. Non-flat position with avg_entry_price <= 0.0 must be rejected in BOTH
+        // restore_safety_state AND validate_state_semantics.
+        for (lots, avg) in [(1, 0.0), (-2, 0.0), (1, -5.0), (-1, -0.01)] {
+            let bad_avg = RiskSafetySnapshot {
+                total_realized_pnl: 0.0,
+                halted: false,
+                halt_reason: None,
+                positions: vec![PositionSnapshotEntry {
+                    security_id: 50003,
+                    exchange_segment: ExchangeSegment::NseFno,
+                    info: PositionInfo {
+                        net_lots: lots,
+                        avg_entry_price: avg,
+                        realized_pnl: 0.0,
+                        lot_size: 75,
+                    },
+                    mark_price: Some(100.0),
+                }],
+                charges: Default::default(),
+            };
+            assert!(
+                validate_state_semantics(&make_state(bad_avg.clone())).is_err(),
+                "validate_state_semantics must reject lots={lots} avg={avg}"
+            );
+            let mut e = RiskEngine::new(2.0, 100, 1_000_000.0);
+            assert!(
+                e.restore_safety_state(&bad_avg).is_err(),
+                "restore_safety_state must reject lots={lots} avg={avg}"
+            );
+        }
+
+        // 3. Non-finite or non-positive mark_price must be rejected in BOTH.
+        for bad_mark in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let bad_mark_snap = RiskSafetySnapshot {
+                total_realized_pnl: 0.0,
+                halted: false,
+                halt_reason: None,
+                positions: vec![PositionSnapshotEntry {
+                    security_id: 50004,
+                    exchange_segment: ExchangeSegment::NseFno,
+                    info: PositionInfo {
+                        net_lots: 1,
+                        avg_entry_price: 100.0,
+                        realized_pnl: 0.0,
+                        lot_size: 75,
+                    },
+                    mark_price: Some(bad_mark),
+                }],
+                charges: Default::default(),
+            };
+            assert!(
+                validate_state_semantics(&make_state(bad_mark_snap.clone())).is_err(),
+                "validate_state_semantics must reject mark_price={bad_mark}"
+            );
+            let mut e = RiskEngine::new(2.0, 100, 1_000_000.0);
+            assert!(
+                e.restore_safety_state(&bad_mark_snap).is_err(),
+                "restore_safety_state must reject mark_price={bad_mark}"
+            );
+        }
+
+        // 4. Flat position (net_lots == 0) with avg_entry_price == 0.0 and mark_price == None is legal.
+        let flat_snap = RiskSafetySnapshot {
+            total_realized_pnl: -1_000.0,
+            halted: false,
+            halt_reason: None,
+            positions: vec![PositionSnapshotEntry {
+                security_id: 50005,
+                exchange_segment: ExchangeSegment::NseFno,
+                info: PositionInfo {
+                    net_lots: 0,
+                    avg_entry_price: 0.0,
+                    realized_pnl: -1_000.0,
+                    lot_size: 75,
+                },
+                mark_price: None,
+            }],
+            charges: Default::default(),
+        };
+        assert!(validate_state_semantics(&make_state(flat_snap.clone())).is_ok());
+        let mut e_flat = RiskEngine::new(2.0, 100, 1_000_000.0);
+        e_flat
+            .restore_safety_state(&flat_snap)
+            .expect("flat position with zero avg_entry_price must restore");
+        assert!(!e_flat.is_halted());
+    }
+
+    #[test]
+    fn test_wave42_risk_shrinks_rejects_zero_lots_and_net_pnl_consistency() {
+        // Wave 42 #18: order_lots == 0 must NOT count as shrinking exposure even when
+        // holding a position under an active entry_block.
+        let mut engine = RiskEngine::new(2.0, 100, 1_000_000.0);
+        engine.set_charge_ledger(crate::charges::ledger::ChargeLedger::new(vec![], true));
+        engine.record_fill_in_segment(50010, ExchangeSegment::NseFno, 2, 100.0, 75);
+        engine.update_market_price_in_segment(50010, ExchangeSegment::NseFno, 90.0);
+        let expected_unrealized = (90.0 - 100.0) * 2.0 * 75.0; // -1500
+        assert!((engine.unrealized_total - expected_unrealized).abs() < 1e-6);
+        assert!(
+            (engine.net_pnl_if_closed().expect("net_pnl_if_closed") - expected_unrealized).abs()
+                < 1e-6
+        );
+        // Under an active entry_block: risk-reducing (-1) is Approved, adding (+1) and 0 are Rejected.
+        engine.set_entry_block(Some(RiskBreach::ChargesUnknown));
+        assert_eq!(
+            engine.check_order_in_segment(50010, ExchangeSegment::NseFno, -1),
+            RiskCheck::Approved
+        );
+        assert!(matches!(
+            engine.check_order_in_segment(50010, ExchangeSegment::NseFno, 1),
+            RiskCheck::Rejected {
+                breach: RiskBreach::ChargesUnknown,
+                ..
+            }
+        ));
+        assert!(matches!(
+            engine.check_order_in_segment(50010, ExchangeSegment::NseFno, 0),
+            RiskCheck::Rejected { .. }
+        ));
     }
 }

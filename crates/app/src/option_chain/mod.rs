@@ -168,13 +168,41 @@ struct Worker {
     watched: Vec<ContractKey>,
     /// The file the present layout was built from.
     facts: Option<Arc<ContractFactsDay>>,
+    /// The IST day of the most recent pass (`None` before the first).
+    day: Option<i64>,
+    /// Set when a pass rolls over IST midnight so `run` publishes a cleared
+    /// snapshot for the new day.
+    rolled_cleared: Option<i64>,
+    old_after_secs: u32,
     /// The minute last looked at.
     minute: Option<i64>,
     /// Something changed since the last picture.
     changed: bool,
     /// When the newest packet read so far arrived, IST epoch nanoseconds.
     newest_ist_ns: i64,
+    /// Packets arriving strictly after the minute waiting to be pictured
+    /// (`received_ist_ns > (minute + 60) * NANOS_PER_SEC`), held with their
+    /// receipt-time spot and loss deadline until after `keeper.picture()`.
+    /// Bounded by [`MAX_CARRY_PACKETS`].
+    carry: Vec<(ChainPacket, Option<i64>, i64)>,
+    /// Persistent scratch buffer swapped with `carry` on each 100 ms pass so
+    /// filtering carried packets never allocates per pass.
+    carry_scratch: Vec<(ChainPacket, Option<i64>, i64)>,
+    /// The minute boundary (`boundary_ns`) that carried packets are waiting
+    /// past (`0` when `carry` is empty). Guards the pre-pass replay so ~20
+    /// in-window 100 ms passes during the 2 s settle window do O(0) work on
+    /// `carry` until `boundary_ns` advances or `awaiting_picture` clears.
+    carry_boundary_ns: i64,
+    /// Cumulative packets dropped because `carry` reached [`MAX_CARRY_PACKETS`].
+    carry_dropped: u64,
 }
+
+/// Hard bound on next-minute packets held in [`Worker::carry`] across the
+/// 2 s minute-boundary settle window (matches [`RING_CAPACITY`]).
+const MAX_CARRY_PACKETS: usize = 65_536;
+/// Steady-state capacity retained by [`Worker::carry`] and
+/// [`Worker::carry_scratch`] once empty after a burst (~2.7 s at 1,500 pkt/s).
+const CARRY_STEADY_CAP: usize = 4_096;
 
 impl Worker {
     fn new(rx: FrameRingReceiver<ChainPacket>, config: &ApplicationConfig) -> Self {
@@ -186,10 +214,55 @@ impl Worker {
             rx,
             watched: Vec::new(),
             facts: None,
+            day: None,
+            rolled_cleared: None,
+            old_after_secs: config.option_chain.old_after_secs,
             minute: None,
             changed: false,
             newest_ist_ns: i64::MIN,
+            carry: Vec::new(),
+            carry_scratch: Vec::new(),
+            carry_boundary_ns: 0,
+            carry_dropped: 0,
         }
+    }
+
+    fn apply_packet(&mut self, p: &ChainPacket, spot_paise: Option<i64>, loss_at_ns: i64) {
+        self.keeper.note_loss(p.loss_seq, loss_at_ns);
+        self.keeper.on_packet(p, spot_paise);
+        self.changed = true;
+        self.newest_ist_ns = self.newest_ist_ns.max(p.received_ist_ns);
+    }
+
+    /// Shrinks `carry` and `carry_scratch` back to [`CARRY_STEADY_CAP`] once
+    /// `carry` has drained after a burst so peak 5+ MB allocations are not held
+    /// indefinitely across quiet minutes.
+    fn trim_carry_buffers(&mut self) {
+        if !self.carry.is_empty() {
+            return;
+        }
+        if self.carry.capacity() > CARRY_STEADY_CAP {
+            self.carry.shrink_to(CARRY_STEADY_CAP);
+        }
+        if self.carry_scratch.is_empty() && self.carry_scratch.capacity() > CARRY_STEADY_CAP {
+            self.carry_scratch.shrink_to(CARRY_STEADY_CAP);
+        }
+    }
+
+    /// Consumes a pending IST midnight rollover and builds an empty cleared
+    /// snapshot so `/chain` never shows yesterday's stale numbers after midnight.
+    fn take_midnight_cleared(&mut self, now_ist_ns: i64) -> Option<ChainSnapshot> {
+        let day = self.rolled_cleared.take()?;
+        Some(ChainSnapshot {
+            minute_ist_secs: day.saturating_mul(SECS_PER_DAY),
+            built_ist_ns: now_ist_ns,
+            since_ist_ns: None,
+            packets_missed: 0,
+            unplaced: 0,
+            old_after_secs: self.old_after_secs,
+            groups: Vec::new(),
+            rows: Vec::new(),
+        })
     }
 
     /// One pass: takes what arrived, and once a minute makes the picture.
@@ -203,7 +276,51 @@ impl Worker {
     ) -> Option<ChainSnapshot> {
         let now = now_ist_ns.div_euclid(NANOS_PER_SEC);
         let day = now.div_euclid(SECS_PER_DAY);
+        if self.day.is_some_and(|prev| prev != day) {
+            self.carry.clear();
+            self.carry_scratch.clear();
+            self.carry.shrink_to_fit();
+            self.carry_scratch.shrink_to_fit();
+            self.carry_boundary_ns = 0;
+            self.facts = None;
+            self.changed = false;
+            self.rolled_cleared = Some(day);
+        }
+        self.day = Some(day);
         self.keeper.roll_to(day);
+        let into = now.rem_euclid(60);
+        let minute = now - into - 60;
+        let awaiting_picture = self.minute != Some(minute);
+        let boundary_ns = (now - into).saturating_mul(NANOS_PER_SEC);
+        let loss_at_ns = now_ist_ns.saturating_add(NANOS_PER_SEC);
+        // Apply any carried packets that now belong to the current or earlier
+        // minute, reusing `carry_scratch` capacity across passes (zero heap churn).
+        // Skip entirely during in-window 100 ms passes while `awaiting_picture`
+        // holds for the same `carry_boundary_ns` (O(0) instead of copying every
+        // carried packet back and forth ~20 times across the 2 s settle window).
+        if !self.carry.is_empty() && (!awaiting_picture || boundary_ns > self.carry_boundary_ns) {
+            self.carry_scratch.clear();
+            std::mem::swap(&mut self.carry, &mut self.carry_scratch);
+            self.carry_boundary_ns = 0;
+            let mut carried = std::mem::take(&mut self.carry_scratch);
+            for (p, spot_paise, at_ns) in carried.drain(..) {
+                if awaiting_picture && p.received_ist_ns > boundary_ns {
+                    if self.carry.len() < MAX_CARRY_PACKETS {
+                        if self.carry.is_empty() {
+                            self.carry_boundary_ns = boundary_ns;
+                        }
+                        self.carry.push((p, spot_paise, at_ns));
+                    } else {
+                        self.carry_dropped = self.carry_dropped.saturating_add(1);
+                        self.keeper.note_loss(p.loss_seq.wrapping_add(1), at_ns);
+                    }
+                } else {
+                    self.apply_packet(&p, spot_paise, at_ns);
+                }
+            }
+            self.carry_scratch = carried;
+            self.trim_carry_buffers();
+        }
         // No more than the ring holds, so a pass always ends.
         for _ in 0..RING_CAPACITY {
             let Some(p) = self.rx.try_recv() else { break };
@@ -215,36 +332,74 @@ impl Worker {
                 .filter(|s| {
                     let at = p.received_ist_ns.div_euclid(NANOS_PER_SEC);
                     !greeks::spot_had_stopped(at, s.trade_ist_secs)
-                });
-            // One second more: this pass began at `now_ist_ns`.
-            self.keeper
-                .note_loss(p.loss_seq, now_ist_ns.saturating_add(NANOS_PER_SEC));
-            self.keeper.on_packet(&p, spot.map(|s| s.paise));
-            self.changed = true;
-            self.newest_ist_ns = self.newest_ist_ns.max(p.received_ist_ns);
+                })
+                .map(|s| s.paise);
+            // Hold packets arriving strictly after minute `minute`'s end
+            // (`received_ist_ns > (minute + 60) * NANOS_PER_SEC`) until after
+            // minute `minute`'s snapshot is built so next-minute trades never
+            // bleed into minute `minute`.
+            if awaiting_picture && p.received_ist_ns > boundary_ns {
+                if self.carry.len() < MAX_CARRY_PACKETS {
+                    if self.carry.is_empty() {
+                        self.carry_boundary_ns = boundary_ns;
+                    } else {
+                        self.carry_boundary_ns = self.carry_boundary_ns.min(boundary_ns);
+                    }
+                    self.carry.push((p, spot, loss_at_ns));
+                } else {
+                    let dropped = self.carry_dropped.saturating_add(1);
+                    self.carry_dropped = dropped;
+                    self.keeper
+                        .note_loss(p.loss_seq.wrapping_add(1), loss_at_ns);
+                    if dropped == 1 || dropped.is_power_of_two() {
+                        warn!(
+                            dropped,
+                            cap = MAX_CARRY_PACKETS,
+                            "option chain: carry buffer full across minute boundary; dropping excess next-minute packet"
+                        );
+                    }
+                }
+            } else {
+                // One second more: this pass began at `now_ist_ns`.
+                self.apply_packet(&p, spot, loss_at_ns);
+            }
         }
-        let into = now.rem_euclid(60);
-        let minute = now - into - 60;
-        if into < AFTER_MINUTE_SECS || self.minute == Some(minute) {
+        if into < AFTER_MINUTE_SECS || !awaiting_picture {
             return None;
         }
         self.minute = Some(minute);
-        let date = ist_day_date(day)?;
-        self.refresh_layout(date, sources);
-        if !self.changed {
-            return None;
-        }
-        // What already arrived after this minute waits for the next picture.
-        self.changed = self.newest_ist_ns >= (now - into).saturating_mul(NANOS_PER_SEC);
-        let moment = Moment {
-            now_ist_ns,
-            minute_ist_secs: minute,
-            session: session_kind_of(Some(date)),
-            packets_missed: u64::from(missed),
+        let snapshot = if let Some(date) = ist_day_date(day) {
+            self.refresh_layout(date, sources);
+            if self.changed {
+                self.changed = false;
+                let moment = Moment {
+                    now_ist_ns,
+                    minute_ist_secs: minute,
+                    session: session_kind_of(Some(date)),
+                    packets_missed: u64::from(missed).saturating_add(self.carry_dropped),
+                };
+                let yesterday = sources.yesterday(date);
+                self.keeper
+                    .picture(&moment, |k| sources.spot(k), yesterday.as_deref(), pause)
+            } else {
+                None
+            }
+        } else {
+            None
         };
-        let yesterday = sources.yesterday(date);
-        self.keeper
-            .picture(&moment, |k| sources.spot(k), yesterday.as_deref(), pause)
+        if !self.carry.is_empty() {
+            let mut carried = std::mem::take(&mut self.carry);
+            for (p, spot_paise, at_ns) in carried.drain(..) {
+                self.apply_packet(&p, spot_paise, at_ns);
+            }
+            self.carry = carried;
+            self.carry_boundary_ns = 0;
+        }
+        self.trim_carry_buffers();
+        if snapshot.is_some() {
+            self.rolled_cleared = None;
+        }
+        snapshot
     }
 
     /// Builds the layout again when the day's file or the sockets' list is
@@ -290,6 +445,8 @@ fn run(mut worker: Worker) {
         if let Some(picture) = picture.map(Arc::new) {
             publish_option_chain(Arc::clone(&picture));
             save::save_minute(&picture);
+        } else if let Some(cleared) = worker.take_midnight_cleared(now).map(Arc::new) {
+            publish_option_chain(cleared);
         }
         std::thread::sleep(PASS_EVERY);
     }
@@ -322,3 +479,283 @@ pub fn spawn(config: &Arc<ApplicationConfig>, calendar: &Arc<TradingCalendar>) {
 #[cfg(test)]
 #[path = "worker_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wave42_tests {
+    use super::fixture::{NIFTY_IDS, NS, chain, facts, packet, ten, watched};
+    use super::*;
+    use tickvault_core::websocket::frame_ring::frame_ring;
+
+    #[derive(Default)]
+    struct TestSources {
+        facts: Option<Arc<ContractFactsDay>>,
+        moved: Option<Vec<ContractKey>>,
+        spot: Option<i64>,
+    }
+
+    impl Sources for TestSources {
+        fn facts(&self, day: NaiveDate) -> Option<Arc<ContractFactsDay>> {
+            self.facts.clone().filter(|f| f.day == day)
+        }
+        fn moved_watch_list(&mut self) -> Option<Vec<ContractKey>> {
+            self.moved.take()
+        }
+        fn owner(&self, _option: ContractKey) -> Option<ContractKey> {
+            Some((13, 0))
+        }
+        fn spot(&self, _key: ContractKey) -> Option<Spot> {
+            self.spot.map(|paise| Spot {
+                paise,
+                trade_ist_secs: ten(),
+            })
+        }
+        fn yesterday(&self, _day: NaiveDate) -> Option<Arc<YesterdayOpenInterest>> {
+            None
+        }
+    }
+
+    fn test_app_config() -> ApplicationConfig {
+        use figment::Figment;
+        use figment::providers::{Format, Toml};
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/base.toml");
+        Figment::new()
+            .merge(Toml::file(path))
+            .extract()
+            .expect("config/base.toml must parse")
+    }
+
+    #[test]
+    fn test_wave42_option_chain_minute_boundary_carry_and_midnight_clear() {
+        let rows = chain(
+            "OPTIDX",
+            "NIFTY",
+            20_261_229,
+            &[2_400_000, 2_405_000],
+            NIFTY_IDS,
+        );
+        let mut sources = TestSources {
+            facts: Some(Arc::new(facts(&rows))),
+            moved: Some(watched(&[NIFTY_IDS])),
+            spot: Some(2_400_000),
+        };
+        let (tx, rx) = frame_ring(64);
+        let mut w = Worker::new(rx, &test_app_config());
+
+        // Seed minute M-1 (`ten - 120`) so `w.minute` is established.
+        tx.try_send(packet(NIFTY_IDS, ten() - 70, 99.0, 100))
+            .expect("send");
+        assert!(w.pass((ten() - 58) * NS, 0, &mut sources, || {}).is_some());
+
+        // Packet inside minute M (`ten - 60`..`ten`): price 100.00.
+        tx.try_send(packet(NIFTY_IDS, ten() - 10, 100.0, 200))
+            .expect("send");
+        assert!(w.pass((ten() - 5) * NS, 0, &mut sources, || {}).is_none());
+
+        // Next-minute packet arriving at M+60.5s (during 100ms passes before M+62s):
+        // price 125.00 MUST NOT bleed into minute M's snapshot!
+        let mut next_min_pkt = packet(NIFTY_IDS, ten() + 1, 125.0, 400);
+        next_min_pkt.received_ist_ns = ten() * NS + 500_000_000;
+        tx.try_send(next_min_pkt).expect("send");
+        assert!(
+            w.pass(ten() * NS + 600_000_000, 0, &mut sources, || {})
+                .is_none(),
+            "pass at M+60.6s holds next-minute packet in carry buffer"
+        );
+        assert_eq!(w.carry.len(), 1);
+
+        // At M+62s: minute M snapshot MUST show price 100.00 (NOT 125.00!), and then
+        // carry flushes into keeper for minute M+1.
+        let pic_m = w
+            .pass((ten() + 2) * NS, 0, &mut sources, || {})
+            .expect("minute M snapshot");
+        assert_eq!(pic_m.minute_ist_secs, ten() - 60);
+        assert_eq!(
+            pic_m.rows[0].last_paise,
+            Some(10_000),
+            "next-minute packet must not bleed into minute M snapshot"
+        );
+        assert!(
+            w.carry.is_empty(),
+            "carry must flush after minute M picture"
+        );
+
+        // At M+122s (with no further packets): minute M+1 shows the carried 125.00 price!
+        let pic_next = w
+            .pass((ten() + 62) * NS, 0, &mut sources, || {})
+            .expect("minute M+1 snapshot from carry");
+        assert_eq!(pic_next.minute_ist_secs, ten());
+        assert_eq!(pic_next.rows[0].last_paise, Some(12_500));
+
+        // IST midnight rollover: `pass` returns None and `take_midnight_cleared` emits an
+        // empty cleared snapshot once for the new IST day.
+        let next_day_secs = (ten().div_euclid(SECS_PER_DAY) + 1) * SECS_PER_DAY;
+        assert!(
+            w.pass((next_day_secs + 2) * NS, 0, &mut sources, || {})
+                .is_none()
+        );
+        let cleared = w
+            .take_midnight_cleared((next_day_secs + 2) * NS)
+            .expect("cleared snapshot on IST midnight rollover");
+        assert!(cleared.groups.is_empty() && cleared.rows.is_empty());
+        assert_eq!(cleared.minute_ist_secs, next_day_secs);
+        assert!(
+            w.take_midnight_cleared((next_day_secs + 3) * NS).is_none(),
+            "cleared snapshot is emitted once per rollover"
+        );
+    }
+
+    #[test]
+    fn test_wave42_option_chain_carry_cap_and_scratch_reuse() {
+        let rows = chain("OPTIDX", "NIFTY", 20_261_229, &[2_400_000], NIFTY_IDS);
+        let mut sources = TestSources {
+            facts: Some(Arc::new(facts(&rows))),
+            moved: Some(watched(&[NIFTY_IDS])),
+            spot: Some(2_400_000),
+        };
+        let (tx, rx) = frame_ring(16);
+        let mut w = Worker::new(rx, &test_app_config());
+
+        // Pre-fill `carry` to `MAX_CARRY_PACKETS` with next-minute packets.
+        let mut next_pkt = packet(NIFTY_IDS, ten() + 1, 105.0, 300);
+        next_pkt.received_ist_ns = ten() * NS + 500_000_000;
+        w.carry
+            .resize(MAX_CARRY_PACKETS, (next_pkt, Some(2_400_000), ten() * NS));
+        let cap_before = w.carry.capacity();
+
+        // Send 3 more next-minute packets at M+60.6s: carry must stay capped at
+        // MAX_CARRY_PACKETS, drops counted, and carry_scratch retains capacity across passes.
+        for i in 0..3 {
+            let mut extra = next_pkt;
+            extra.received_ist_ns = ten() * NS + 550_000_000 + i;
+            tx.try_send(extra).expect("send");
+        }
+        assert!(
+            w.pass(ten() * NS + 600_000_000, 0, &mut sources, || {})
+                .is_none()
+        );
+        assert_eq!(w.carry.len(), MAX_CARRY_PACKETS);
+        assert_eq!(w.carry_dropped, 3);
+        assert!(w.carry_scratch.capacity() >= cap_before);
+        let scratch_cap_after_first = w.carry_scratch.capacity();
+        // A second 100 ms pass reuses the existing scratch buffer capacity.
+        assert!(
+            w.pass(ten() * NS + 700_000_000, 0, &mut sources, || {})
+                .is_none()
+        );
+        assert_eq!(w.carry.len(), MAX_CARRY_PACKETS);
+        assert_eq!(w.carry_scratch.capacity(), scratch_cap_after_first);
+    }
+
+    #[test]
+    fn test_wave42_option_chain_in_window_passes_skip_carry_replay_and_trim_buffers() {
+        let rows = chain("OPTIDX", "NIFTY", 20_261_229, &[2_400_000], NIFTY_IDS);
+        let mut sources = TestSources {
+            facts: Some(Arc::new(facts(&rows))),
+            moved: Some(watched(&[NIFTY_IDS])),
+            spot: Some(2_400_000),
+        };
+        let (tx, rx) = frame_ring(64);
+        let mut w = Worker::new(rx, &test_app_config());
+
+        // Seed minute M-1 so `w.minute` is established, then feed minute M.
+        tx.try_send(packet(NIFTY_IDS, ten() - 70, 99.0, 100))
+            .expect("send");
+        assert!(w.pass((ten() - 58) * NS, 0, &mut sources, || {}).is_some());
+        tx.try_send(packet(NIFTY_IDS, ten() - 10, 100.0, 200))
+            .expect("send");
+        assert!(w.pass((ten() - 5) * NS, 0, &mut sources, || {}).is_none());
+
+        // Next-minute packet arrives at M+60.5s: pushed directly into `carry`
+        // (recording `carry_boundary_ns == ten() * NS`) without touching `carry_scratch`.
+        let mut next_pkt = packet(NIFTY_IDS, ten() + 1, 130.0, 400);
+        next_pkt.received_ist_ns = ten() * NS + 400_000_000;
+        tx.try_send(next_pkt).expect("send");
+        assert!(
+            w.pass(ten() * NS + 500_000_000, 0, &mut sources, || {})
+                .is_none()
+        );
+        assert_eq!(w.carry.len(), 1);
+        assert_eq!(w.carry_boundary_ns, ten() * NS);
+        assert_eq!(w.carry_scratch.capacity(), 0);
+        let ptr_before = w.carry.as_ptr();
+
+        // ~15 in-window 100 ms passes before M+62s MUST NOT swap or re-drain `carry`.
+        for step in 6..=19 {
+            assert!(
+                w.pass(ten() * NS + step * 100_000_000, 0, &mut sources, || {})
+                    .is_none()
+            );
+            assert_eq!(w.carry.len(), 1);
+            assert_eq!(
+                w.carry_scratch.capacity(),
+                0,
+                "in-window pass at +{step}00ms must skip pre-pass carry replay"
+            );
+            assert_eq!(w.carry.as_ptr(), ptr_before);
+        }
+
+        // Case 1: Advancing `boundary_ns` while `awaiting_picture` is still true
+        // triggers pre-pass carry replay and applies carried packets <= new boundary.
+        let mut w_advance = Worker::new(frame_ring(16).1, &test_app_config());
+        w_advance.day = Some(ten().div_euclid(SECS_PER_DAY));
+        w_advance.minute = Some(ten() - 120);
+        w_advance
+            .carry
+            .push((next_pkt, Some(2_400_000), ten() * NS + 500_000_000));
+        w_advance.carry_boundary_ns = ten() * NS;
+        assert!(
+            w_advance
+                .pass((ten() + 60) * NS + 500_000_000, 0, &mut sources, || {})
+                .is_none()
+        );
+        assert!(
+            w_advance.carry.is_empty(),
+            "advancing boundary_ns must drain carried packets belonging to <= new boundary"
+        );
+        assert_eq!(w_advance.carry_boundary_ns, 0);
+        assert!(w_advance.changed);
+
+        // Case 2: Clearing `awaiting_picture` at M+62s builds minute M cleanly,
+        // flushes `carry` immediately, resets `carry_boundary_ns`, and trims
+        // oversized empty buffers back to `CARRY_STEADY_CAP`.
+        w.carry.reserve(MAX_CARRY_PACKETS);
+        w.carry_scratch.reserve(MAX_CARRY_PACKETS);
+        assert!(w.carry.capacity() > CARRY_STEADY_CAP);
+        assert!(w.carry_scratch.capacity() > CARRY_STEADY_CAP);
+
+        let pic_m = w
+            .pass((ten() + 2) * NS, 0, &mut sources, || {})
+            .expect("minute M snapshot");
+        assert_eq!(pic_m.rows[0].last_paise, Some(10_000));
+        assert!(w.carry.is_empty());
+        assert_eq!(w.carry_boundary_ns, 0);
+        assert!(
+            w.carry.capacity() <= CARRY_STEADY_CAP,
+            "oversized carry buffer must shrink after draining"
+        );
+        assert!(
+            w.carry_scratch.capacity() <= CARRY_STEADY_CAP,
+            "oversized carry_scratch buffer must shrink after draining"
+        );
+
+        // Case 3: If `carry` holds a packet when `awaiting_picture` is already false,
+        // the next pass immediately drains it via `!awaiting_picture`.
+        let mut extra_pkt = packet(NIFTY_IDS, ten() + 3, 135.0, 450);
+        extra_pkt.received_ist_ns = (ten() + 3) * NS;
+        w.carry.push((extra_pkt, Some(2_400_000), (ten() + 3) * NS));
+        w.carry_boundary_ns = ten() * NS;
+        assert!(w.pass((ten() + 3) * NS, 0, &mut sources, || {}).is_none());
+        assert!(w.carry.is_empty());
+        assert_eq!(w.carry_boundary_ns, 0);
+
+        // IST midnight rollover frees carry buffers completely.
+        let next_day_secs = (ten().div_euclid(SECS_PER_DAY) + 1) * SECS_PER_DAY;
+        assert!(
+            w.pass((next_day_secs + 2) * NS, 0, &mut sources, || {})
+                .is_none()
+        );
+        assert_eq!(w.carry.capacity(), 0);
+        assert_eq!(w.carry_scratch.capacity(), 0);
+        assert_eq!(w.carry_boundary_ns, 0);
+    }
+}

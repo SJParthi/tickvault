@@ -16,10 +16,15 @@
 //! Until 2026-09-27 the `questdb_sql` tool sent the caller's text to the
 //! live database's `/exec` endpoint as-is, so `drop table ticks` or
 //! `truncate table ...` would have run. After this gate: exactly ONE
-//! statement, no comments, first word `select`/`show`/`explain`/`with`, and
-//! none of 25 mutating keywords anywhere as a whole word. `SELECT`/`WITH`
-//! also get a row cap (`SQL_MAX_ROWS`). The gate is fail-closed: a string
-//! literal that happens to contain a banned word is refused too.
+//! statement, no comments, no control chars outside `\t`/`\n`/`\r`, first word
+//! `select`/`show`/`explain`/`with`, no `files(...)` table function, and none
+//! of 31 mutating/filesystem keywords (`SQL_BANNED`). `SELECT`/`WITH` also get
+//! a row cap (`SQL_MAX_ROWS`). Core SQL DML/DDL mutators (`SQL_BANNED[..16]`)
+//! are fail-closed even inside single-quoted string literals (defense in depth
+//! matching `qdb_console_proxy`), while operational QuestDB keywords
+//! (`SQL_BANNED[16..]`, e.g. `'resume'`) and `files(...)` are scanned outside
+//! single-quoted string literals (unterminated quotes, backticks, and bare `$`
+//! dollar-quotes fail closed).
 //!
 //! It is a TEXT gate, not a database permission. The stronger control is a
 //! read-only database user, which QuestDB's `/exec` endpoint does not offer
@@ -38,7 +43,7 @@ pub const SQL_ALLOWED_PREFIXES: [&str; 4] = ["select", "show", "explain", "with"
 /// anywhere (whole-word). The tail 12 are QuestDB-specific mutators
 /// (DB-console hardening 2026-07-02) kept banned anywhere as belt-and-braces
 /// on top of the single-statement rule.
-pub const SQL_BANNED: [&str; 30] = [
+pub const SQL_BANNED: [&str; 31] = [
     "insert",
     "update",
     "delete",
@@ -69,6 +74,7 @@ pub const SQL_BANNED: [&str; 30] = [
     "touch",
     "long_sequence",
     "read_parquet",
+    "parquet_metadata",
 ];
 
 /// legacy: `_SQL_MAX_ROWS = 1000` — server-side row cap for the read-only
@@ -95,15 +101,118 @@ fn first_word(q: &str) -> &str {
 }
 
 /// legacy: `_is_safe_sql` (handler.py:220-253) — read-only gate (hardened
-/// 2026-07-02). Rules, all fail-closed:
-/// 1. SINGLE STATEMENT: one trailing ';' is stripped; ANY remaining ';'
-///    rejects (closes the "select 1; <unlisted mutator>" chaining gap).
+/// 2026-07-02; Wave-42 single-quote, control-char, dollar-quote & `files(...)`
+/// hardening). Rules, all fail-closed:
+/// 1. NO CONTROL CHARS outside `\t`, `\n`, `\r`, and SINGLE STATEMENT: one
+///    trailing ';' is stripped; ANY remaining ';' rejects (closes the
+///    "select 1; <unlisted mutator>" chaining gap).
 /// 2. NO SQL COMMENTS ('--' or '/*'): keeps the banned-word scan honest.
 /// 3. First WORD must be an allowed read-only keyword (not just a prefix,
 ///    so "explainx ..." / "selector ..." are rejected).
-/// 4. No mutating keyword (whole-word) anywhere — incl. QuestDB mutators.
-///    False-positive rejects on string literals are accepted (fail-closed).
+/// 4. No core SQL mutator (`SQL_BANNED[..16]`) anywhere (even inside quotes),
+///    and no operational mutator (`SQL_BANNED[16..]`) or QuestDB `files(...)`
+///    filesystem enumeration call outside single-quoted string literals
+///    (unclosed `'`/`"` quotes, backticks, or bare `$` dollar-quotes fail
+///    closed).
 pub fn is_safe_sql(query: &str) -> bool {
+    static SQL_CORE_BANNED_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        let alt = SQL_BANNED[..16].join("|");
+        Regex::new(&format!(r"\b(?:{alt})\b")).ok()
+    });
+
+    /// Replace single-quoted SQL string literals (handling `''` escapes) with
+    /// spaces so data values like `'resume'` do not trip operational keyword
+    /// bans, while explicitly lexing double-quoted SQL identifiers (`"..."`,
+    /// handling `""` escapes) so a `'` inside `"'"` can NEVER enter
+    /// single-quoted string mode and hide real SQL tokens. Emits double-quoted
+    /// identifier contents delimited by spaces so `"files"('/')` and
+    /// `"flush_query_cache"()` remain visible. Returns `None` (fail closed) on
+    /// unterminated `'` / `"` quotes, backticks, or bare `$` dollar-quotes
+    /// (`$$` / `$tag$`).
+    fn strip_single_quoted_literals(input: &str) -> Option<String> {
+        let mut out = String::with_capacity(input.len());
+        let mut chars = input.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\'' => {
+                    out.push(' ');
+                    let mut closed = false;
+                    while let Some(inner) = chars.next() {
+                        if inner == '\'' {
+                            if matches!(chars.peek(), Some('\'')) {
+                                chars.next();
+                            } else {
+                                closed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !closed {
+                        return None;
+                    }
+                    out.push(' ');
+                }
+                '"' => {
+                    out.push(' ');
+                    let mut closed = false;
+                    while let Some(inner) = chars.next() {
+                        if inner == '"' {
+                            if matches!(chars.peek(), Some('"')) {
+                                chars.next();
+                                out.push(' ');
+                            } else {
+                                closed = true;
+                                break;
+                            }
+                        } else {
+                            out.push(inner);
+                        }
+                    }
+                    if !closed {
+                        return None;
+                    }
+                    out.push(' ');
+                }
+                '`' | '$' => return None,
+                _ => out.push(ch),
+            }
+        }
+        Some(out)
+    }
+
+    /// True when `unquoted` (already lowercased) invokes QuestDB's `files(...)`
+    /// table function (`\bfiles[\s\p{Cc}]*\(`), preventing host filesystem
+    /// enumeration via ASCII, Unicode NBSP, or control-char separators.
+    fn calls_files_table_fn(unquoted: &str) -> bool {
+        let mut start = 0;
+        while let Some(rel) = unquoted[start..].find("files") {
+            let at = start + rel;
+            let end = at + "files".len();
+            let before_ok = unquoted[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+            if before_ok
+                && unquoted[end..]
+                    .chars()
+                    .find(|c| !(c.is_whitespace() || c.is_control()))
+                    .is_some_and(|c| c == '(')
+            {
+                return true;
+            }
+            start = end;
+        }
+        false
+    }
+
+    // Fail closed on any control character outside ordinary SQL whitespace
+    // (`\t`, `\n`, `\r`) before `.trim()` could strip leading/trailing `\x0b`.
+    if query
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+    {
+        return false;
+    }
     let mut q = query.trim().to_lowercase();
     if q.is_empty() {
         return false;
@@ -123,11 +232,21 @@ pub fn is_safe_sql(query: &str) -> bool {
     if !SQL_ALLOWED_PREFIXES.contains(&first_word(&q)) {
         return false;
     }
-    // Rule 4 — banned keywords anywhere (fail closed if the static regex
-    // somehow failed to build — unreachable).
-    match SQL_BANNED_RE.as_ref() {
-        Some(re) => !re.is_match(&q),
-        None => false,
+    // Rule 4 — balanced quotes + no `files(...)` + no banned keywords.
+    // Core SQL DML/DDL mutators (`SQL_BANNED[..16]`) remain fail-closed even
+    // inside single-quoted literals (defense in depth matching
+    // `qdb_console_proxy`), while operational keywords (`SQL_BANNED[16..]`,
+    // e.g. `'resume'`) and `files(...)` are scanned outside single-quoted
+    // literals.
+    let Some(unquoted) = strip_single_quoted_literals(&q) else {
+        return false;
+    };
+    if calls_files_table_fn(&unquoted) {
+        return false;
+    }
+    match (SQL_CORE_BANNED_RE.as_ref(), SQL_BANNED_RE.as_ref()) {
+        (Some(core_re), Some(all_re)) => !core_re.is_match(&q) && !all_re.is_match(&unquoted),
+        _ => false,
     }
 }
 
@@ -368,5 +487,57 @@ mod tests {
             cap_sql_rows_with("select 1 limit 99;", 5),
             "select 1 LIMIT 5"
         );
+    }
+
+    #[test]
+    fn test_sql_gate_blocks_double_quote_desync_and_parquet_metadata() {
+        for blocked in [
+            r#"SELECT 1 AS "'", flush_query_cache(), 1 AS "'""#,
+            r#"SELECT 1 AS "a""'b", flush_query_cache(), 1 AS "'""#,
+            r#"SELECT * FROM "files"('/')"#,
+            r#"SELECT * FROM "parquet_metadata"('x')"#,
+            "SELECT * FROM parquet_metadata('x')",
+            "SELECT * FROM PARQUET_METADATA ('/etc/passwd')",
+            r#"SELECT 1 AS "unterminated"#,
+            "SELECT 1 AS `'`, flush_query_cache(), 1 AS `'`",
+            "SELECT $$'$$, flush_query_cache(), $$'$$",
+        ] {
+            assert!(!is_safe_sql(blocked), "must block: {blocked:?}");
+        }
+        for allowed in [
+            r#"SELECT * FROM market_halt_events WHERE "action" = 'resume'"#,
+            r#"SELECT 'it''s "ok"' AS label LIMIT 5"#,
+            r#"SELECT 1 AS "a""b", 2"#,
+        ] {
+            assert!(is_safe_sql(allowed), "must allow: {allowed:?}");
+        }
+    }
+
+    #[test]
+    fn test_sql_gate_blocks_control_chars_nbsp_files_tagged_dollar_and_quoted_core_ddl() {
+        for blocked in [
+            "SELECT * FROM files\x0b('/')",
+            "SELECT * FROM files\u{00a0}('/')",
+            "SELECT * FROM files\u{2003}('/')",
+            "SELECT\x0b1",
+            "\x0bSELECT 1",
+            "SELECT 1\x0c",
+            "SELECT 1\x00",
+            "SELECT $a$'$a$, flush_query_cache(), $a$'$a$",
+            "SELECT $tag$'drop'$tag$",
+            "SELECT $1",
+            "SELECT 'drop' FROM ticks",
+            "SELECT 'delete' FROM ticks",
+            "SELECT 'insert' FROM ticks",
+        ] {
+            assert!(!is_safe_sql(blocked), "must block: {blocked:?}");
+        }
+        for allowed in [
+            "SELECT\t1,\n2\r\nFROM ticks",
+            "SELECT '$100' AS price",
+            "SELECT * FROM market_halt_events WHERE action = 'resume'",
+        ] {
+            assert!(is_safe_sql(allowed), "must allow: {allowed:?}");
+        }
     }
 }

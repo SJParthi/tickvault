@@ -240,14 +240,22 @@ async fn upload_round<S: ColdObjectStore>(
     };
     for (day_name, path) in files {
         let own = is_this_process(&path);
-        let (Ok(size), Ok(day)) = (
-            std::fs::metadata(&path).map(|m| m.len()),
-            NaiveDate::parse_from_str(&day_name, "%Y-%m-%d"),
-        ) else {
+        let path_stat = path.clone();
+        let stat = tokio::task::spawn_blocking(move || {
+            let size = std::fs::metadata(&path_stat).ok()?.len();
+            let prev = copied(&path_stat);
+            Some((size, prev))
+        })
+        .await
+        .ok()
+        .flatten();
+        let (Some((size, prev_copied)), Ok(day)) =
+            (stat, NaiveDate::parse_from_str(&day_name, "%Y-%m-%d"))
+        else {
             continue;
         };
         let cuts = own_file_cuts(day);
-        if copy_due(own, size, copied(&path), cuts, now_utc_secs) {
+        if copy_due(own, size, prev_copied, cuts, now_utc_secs) {
             let Some(key) = cold_key(&day_name, &path) else {
                 continue;
             };
@@ -256,9 +264,14 @@ async fn upload_round<S: ColdObjectStore>(
                 | SegmentOutcome::UploadedSidecar { .. }
                 | SegmentOutcome::Reused { .. } => {
                     metrics::counter!(UPLOAD_COUNTER, "outcome" => "copied").increment(1);
-                    if let Err(err) =
-                        std::fs::write(note_path(&path), format!("{size} {now_utc_secs}"))
-                    {
+                    let note = note_path(&path);
+                    let body = format!("{size} {now_utc_secs}");
+                    let noted = tokio::task::spawn_blocking(move || std::fs::write(note, body))
+                        .await
+                        .unwrap_or_else(|e| {
+                            Err(std::io::Error::other(format!("blocking task failed: {e}")))
+                        });
+                    if let Err(err) = noted {
                         warn!(path = %path.display(), %err, "copy decisions: the copy was not noted");
                         continue;
                     }
@@ -280,11 +293,24 @@ async fn upload_round<S: ColdObjectStore>(
             }
         }
         if !own && now_utc_secs >= cuts[1] && !depth_waits(day) {
-            match may_remove(dir, &path) {
-                Ok(true) => remove_copied(&path),
-                Ok(false) => {}
-                Err(err) => {
+            let dir_buf = dir.to_path_buf();
+            let path_buf = path.clone();
+            match tokio::task::spawn_blocking(move || match may_remove(&dir_buf, &path_buf) {
+                Ok(true) => {
+                    remove_copied(&path_buf);
+                    Ok(())
+                }
+                Ok(false) => Ok(()),
+                Err(err) => Err(err),
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
                     warn!(path = %path.display(), %err, "copy decisions: a copied file is kept");
+                }
+                Err(err) => {
+                    warn!(path = %path.display(), %err, "copy decisions: removal task failed");
                 }
             }
         }

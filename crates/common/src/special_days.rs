@@ -221,11 +221,12 @@ impl SessionWindows {
         }
     }
 
-    /// Whether `[from, to]` lies inside ONE window.
+    /// Whether `[from, to]` lies inside ONE window (with `from < end` so a
+    /// zero-duration span at an exclusive window end / break boundary is refused).
     #[must_use]
     pub fn holds(&self, from: i64, to: i64) -> bool {
         let inside = |(start, end): (u32, u32)| {
-            (i64::from(start)..=to).contains(&from) && to <= i64::from(end)
+            from >= i64::from(start) && from < i64::from(end) && from <= to && to <= i64::from(end)
         };
         inside(self.first) || self.second.is_some_and(inside)
     }
@@ -411,13 +412,15 @@ impl TradingCalendar {
     }
 
     /// The session `[start, end)` that replaces the ordinary trading hours on
-    /// `date` (owner, 2026-12-25, scope lock row 15): on a closed day, a
-    /// published session that ends before 15:30 IST or starts after it; on a
-    /// trading day, one that ends between 09:15 and 15:30, because the
-    /// exchange shortened the day. `None` on an ordinary trading day, one with
-    /// an extra session before 09:15 or in the evening included (it keeps its
-    /// ordinary hours), on a full market day, and when the times are not
-    /// published. O(1).
+    /// `date` (owner, 2026-12-25, scope lock row 15): on a closed day, any
+    /// remaining published special session (a `FullDay` weekend session is
+    /// already promoted to a trading day and removed from `muhurat_sessions`,
+    /// so every remaining entry is a non-`FullDay` special session — even when
+    /// it starts at, ends at, or straddles 15:30 IST); on a trading day, one
+    /// that ends between 09:15 and 15:30, because the exchange shortened the
+    /// day. `None` on an ordinary trading day, one with an extra session before
+    /// 09:15 or in the evening included (it keeps its ordinary hours), on a
+    /// full market day, and when the times are not published. O(1).
     #[must_use]
     pub fn own_session_secs(&self, date: NaiveDate) -> Option<(u32, u32)> {
         let (start, end) = self.muhurat_session_secs(date)?;
@@ -425,7 +428,7 @@ impl TradingCalendar {
         let own = if self.is_trading_day(date) {
             end > FULL_DAY_START_AT_LATEST_SECS && end < close
         } else {
-            end < close || start > close
+            true
         };
         own.then_some((start, end))
     }

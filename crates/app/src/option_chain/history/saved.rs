@@ -156,13 +156,29 @@ impl Saver {
         }
         self.ready = true;
         // The send blocks for as long as the database takes.
-        let (writer, sent) = tokio::task::spawn_blocking(move || {
+        let pending_before_flush = writer.pending();
+        match tokio::task::spawn_blocking(move || {
             let sent = writer.flush();
             (writer, sent)
         })
-        .await?;
-        self.writer = Some(writer);
-        sent.and(added)
+        .await
+        {
+            Ok((writer, sent)) => {
+                self.writer = Some(writer);
+                sent.and(added)
+            }
+            Err(join_err) => {
+                self.recover_after_join_error(questdb, pending_before_flush);
+                Err(anyhow::anyhow!(
+                    "option_pcr_1m flush task failed: {join_err}"
+                ))
+            }
+        }
+    }
+
+    fn recover_after_join_error(&mut self, questdb: &QuestDbConfig, lost_pending: usize) {
+        count_given_up_rows(OPTION_PCR_1M_TABLE, lost_pending);
+        self.writer = OptionPcrWriter::new(questdb).ok();
     }
 }
 
@@ -319,5 +335,32 @@ mod tests {
         assert!(none.away, "no writer is said, not a crash");
         let line = "tv_daily_rows_given_up_total{table=\"option_pcr_1m\"} 1";
         assert!(handle.render().lines().any(|l| l == line), "and counted");
+    }
+
+    #[test]
+    fn test_wave42_option_pcr_saver_recreates_writer_on_join_error() {
+        let questdb = QuestDbConfig {
+            host: "127.0.0.1".to_owned(),
+            http_port: 9000,
+            pg_port: 8812,
+            ilp_port: 9009,
+        };
+        let mut saver = Saver::new(None);
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            register_given_up_rows(OPTION_PCR_1M_TABLE);
+            saver.recover_after_join_error(&questdb, 4);
+        });
+        assert!(
+            saver.writer.is_some(),
+            "writer must be recreated after JoinError instead of remaining permanently None"
+        );
+        let page = handle.render();
+        let expected = "tv_daily_rows_given_up_total{table=\"option_pcr_1m\"} 4";
+        assert!(
+            page.lines().any(|l| l == expected),
+            "lost pending rows must be counted in given_up_rows:\n{page}"
+        );
     }
 }

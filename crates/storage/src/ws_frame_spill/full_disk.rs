@@ -18,11 +18,13 @@
 //! error other than a full disk, and any failure once a stop is requested,
 //! takes the old path.
 
+use std::cell::Cell;
 use std::io::{BufWriter, Error, ErrorKind, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
+use crossbeam_channel::Receiver;
 use tickvault_common::error_code::ErrorCode;
 use tracing::{debug, error};
 
@@ -30,12 +32,121 @@ use tracing::{debug, error};
 /// minute at the writer's 50 ms retry pause.
 const LOG_EVERY_ATTEMPTS: u64 = 1_200;
 
+thread_local! {
+    /// Set by the WAL writer thread when its most recent segment open or
+    /// `write_record` failed with an unwritable-disk error (`ENOSPC`/`EROFS`/
+    /// `EACCES`/`EDQUOT`), so `writer_loop` can exit cleanly on shutdown
+    /// instead of spinning through the queue creating 0-byte `.wal` files.
+    static LAST_IO_UNWRITABLE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Records whether the writer thread's latest open/write I/O error is an
+/// unwritable-disk condition.
+pub(super) fn note_open_error(err: Option<&Error>) {
+    LAST_IO_UNWRITABLE.with(|flag| flag.set(err.is_some_and(is_unwritable_on_stop)));
+}
+
+/// Returns and clears the writer thread's unwritable-disk latch.
+pub(super) fn take_open_unwritable() -> bool {
+    LAST_IO_UNWRITABLE.with(|flag| flag.replace(false))
+}
+
 /// Whether `err` means the volume (or this user's share of it) has no space.
 fn is_disk_full(err: &Error) -> bool {
     matches!(
         err.kind(),
         ErrorKind::StorageFull | ErrorKind::QuotaExceeded
     )
+}
+
+/// Whether `err` indicates a persistent unwritable-disk condition (`ENOSPC`,
+/// `EDQUOT`, `EROFS`, `EACCES`) where spinning during shutdown (`stop == true`)
+/// would only create 0-byte segments and burn the stop deadline.
+pub(super) fn is_unwritable_on_stop(err: &Error) -> bool {
+    if matches!(
+        err.kind(),
+        ErrorKind::StorageFull
+            | ErrorKind::QuotaExceeded
+            | ErrorKind::ReadOnlyFilesystem
+            | ErrorKind::PermissionDenied
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = err.raw_os_error() {
+        return matches!(
+            code,
+            libc::ENOSPC | libc::EDQUOT | libc::EROFS | libc::EACCES
+        );
+    }
+    false
+}
+
+/// Best-effort removes a newly opened WAL segment that failed its first flush
+/// with 0 bytes on disk so a full/unwritable disk never leaves empty `.wal` litter.
+pub(super) fn unlink_empty_segment(path: Option<&Path>, on_disk_bytes: u64) {
+    if on_disk_bytes == 0
+        && let Some(p) = path
+    {
+        drop(std::fs::remove_file(p));
+    }
+}
+
+/// Checks `path` after discarding a failed writer and unlinks it if it is a
+/// regular 0-byte file so a failed first flush leaves no empty `.wal` litter.
+pub(super) fn unlink_if_empty_segment(path: Option<&Path>) {
+    if let Some(p) = path
+        && let Ok(meta) = std::fs::symlink_metadata(p)
+        && meta.file_type().is_file()
+    {
+        unlink_empty_segment(Some(p), meta.len());
+    }
+}
+
+/// Chaos H1: abandons remaining queued records cleanly when shutdown (`stop`)
+/// encounters a persistent unwritable-disk error (`ENOSPC`/`EROFS`/`EACCES`),
+/// accounting every abandoned frame via `drop_critical`, `wal_frame_fate`,
+/// `queued_bytes`, and `WAL_SPILL_SHUTDOWN_INCOMPLETE_COUNTER`.
+pub(super) fn abandon_unwritable_on_stop(
+    rx: &Receiver<super::WalRecord>,
+    drop_critical: &AtomicU64,
+    queued_bytes: &AtomicU64,
+    stage: &'static str,
+) {
+    let fate = crate::wal_frame_fate::frame_fate();
+    let mut abandoned: u64 = 0;
+    let mut released_bytes: u64 = 0;
+    // O(1) EXEMPT: begin — once at writer shutdown on unwritable disk, bounded by channel capacity
+    for r in rx.try_iter() {
+        released_bytes = released_bytes.saturating_add(r.frame.len() as u64);
+        let _fate = fate.note_lost(r.frame_seq, r.ws_type);
+        abandoned = abandoned.saturating_add(1);
+    }
+    // O(1) EXEMPT: end
+    if released_bytes > 0 {
+        let _previous = queued_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some(cur.saturating_sub(released_bytes))
+        });
+    }
+    if abandoned > 0 {
+        drop_critical.fetch_add(abandoned, Ordering::Relaxed);
+        metrics::counter!(super::WAL_SPILL_SHUTDOWN_INCOMPLETE_COUNTER).increment(abandoned);
+    }
+    error!(
+        code = ErrorCode::WsSpill01WriterRespawn.code_str(),
+        stage,
+        abandoned,
+        "WAL spill writer stopping immediately on unwritable disk — abandoned remaining queued frames instead of spinning"
+    );
+}
+
+pub(super) fn abandon_on_stop(
+    rx: &Receiver<super::WalRecord>,
+    drop_critical: &AtomicU64,
+    queued_bytes: &AtomicU64,
+    stage: &'static str,
+) {
+    abandon_unwritable_on_stop(rx, drop_critical, queued_bytes, stage);
 }
 
 /// Flushes `w`. While the disk is full it waits `pause`, calls `waiting` and
@@ -81,7 +192,16 @@ pub(super) fn flush_waiting_for_space<W: Write>(
 /// A folder that is gone, or a filesystem that cannot sync one, is not a
 /// failure of the device.
 pub(super) fn sync_wal_dir(dir: &Path) {
-    let Err(err) = crate::seal_spill::sync_directory(dir) else {
+    report_dir_sync_result(dir, crate::seal_spill::sync_directory(dir));
+}
+
+/// Reports the outcome of syncing a WAL folder. Real I/O failures raise the
+/// WAL lost high-water mark (via [`super::sync_failure_raises_lost_mark`],
+/// which also increments `wal_health`'s sync-error counter) so spill rescues do
+/// not defer to a segment whose directory entry may not survive a power cut.
+// TEST-EXEMPT: Wave 42 internal helper exercised by test_wave42_wal_dir_sync_failure_raises_lost_mark_and_watermark_unlocks_fsync
+pub(crate) fn report_dir_sync_result(dir: &Path, result: std::io::Result<()>) {
+    let Err(err) = result else {
         return;
     };
     if is_sync_not_applicable(err.kind()) {
@@ -89,7 +209,7 @@ pub(super) fn sync_wal_dir(dir: &Path) {
         return;
     }
     metrics::counter!("tv_wal_fsync_errors_total").increment(1);
-    crate::host_capacity_minute::wal_health::note_wal_sync_error();
+    super::sync_failure_raises_lost_mark();
     error!(
         code = ErrorCode::WsSpill01WriterRespawn.code_str(),
         stage = "fsync_dir",
@@ -236,7 +356,10 @@ mod tests {
             .split_once("fn sync_wal_dir(")
             .and_then(|(_, rest)| rest.split_once("fn is_sync_not_applicable("))
             .expect("the folder sync");
-        assert!(sync.contains("note_wal_sync_error()"), "{sync}");
+        assert!(
+            sync.contains("sync_failure_raises_lost_mark()"),
+            "folder sync failure must raise the WAL lost mark and count sync_errors: {sync}"
+        );
     }
 
     /// The writer waits on a full disk, and the folder sync left it: both are
@@ -254,5 +377,85 @@ mod tests {
         assert!(!body("fn open_new_segment(").contains("sync_"));
         let syncer = body("impl WalSyncer {");
         assert!(syncer.contains("full_disk::sync_wal_dir("));
+    }
+
+    #[test]
+    fn test_wave42_chaos_c4_and_h1_seq_cap_and_unwritable_stop() {
+        // Chaos C4: frame sequence ceiling never exceeds i64::MAX in both
+        // next_frame_seq and seed_frame_seq_from_disk (verified without mutating
+        // process-global WAL_FRAME_SEQ to i64::MAX).
+        let cap_base = (i64::MAX as u64) >> super::super::PACKET_INDEX_BITS;
+        let minted = super::super::mint_base(
+            u64::MAX >> super::super::PACKET_INDEX_BITS,
+            u64::MAX >> super::super::PACKET_INDEX_BITS,
+            cap_base,
+        );
+        assert!(
+            (minted << super::super::PACKET_INDEX_BITS) <= i64::MAX as u64,
+            "minted base shifted back must stay <= i64::MAX"
+        );
+        let parent = include_str!("../ws_frame_spill.rs");
+        let seed_fn = parent
+            .split_once("pub fn seed_frame_seq_from_disk(")
+            .and_then(|(_, rest)| rest.split_once("\n}\n"))
+            .expect("seed_frame_seq_from_disk exists")
+            .0;
+        assert!(
+            seed_fn.contains("(i64::MAX as u64) >> PACKET_INDEX_BITS"),
+            "seed_frame_seq_from_disk must cap to i64::MAX >> PACKET_INDEX_BITS"
+        );
+
+        // Chaos H1: unwritable-on-stop error classification + empty segment unlink.
+        assert!(is_unwritable_on_stop(&Error::from(ErrorKind::StorageFull)));
+        assert!(is_unwritable_on_stop(&Error::from(
+            ErrorKind::ReadOnlyFilesystem
+        )));
+        assert!(is_unwritable_on_stop(&Error::from(
+            ErrorKind::PermissionDenied
+        )));
+        assert!(!is_unwritable_on_stop(&Error::from(ErrorKind::Interrupted)));
+
+        let dir = std::env::temp_dir().join(format!(
+            "tv-wave42-chaos-h1-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+
+        let empty_seg = dir.join("ws-frames-00000000000000000001.wal");
+        let nonempty_seg = dir.join("ws-frames-00000000000000000002.wal");
+        std::fs::write(&empty_seg, b"").expect("write empty");
+        std::fs::write(&nonempty_seg, b"payload").expect("write nonempty");
+        unlink_if_empty_segment(Some(&empty_seg));
+        unlink_if_empty_segment(Some(&nonempty_seg));
+        assert!(!empty_seg.exists(), "0-byte segment must be unlinked");
+        assert!(nonempty_seg.exists(), "non-empty segment must be kept");
+
+        // Chaos H1: abandon_unwritable_on_stop accounts queued records via
+        // drop_critical and releases queued_bytes.
+        let (tx, rx) = crossbeam_channel::bounded(16);
+        let queued_bytes = AtomicU64::new(0);
+        let drop_critical = AtomicU64::new(0);
+        for i in 0..5u64 {
+            let frame = bytes::Bytes::from_static(b"1234567890");
+            queued_bytes.fetch_add(frame.len() as u64, Ordering::Relaxed);
+            tx.try_send(super::super::WalRecord {
+                ws_type: super::super::WsType::LiveFeed,
+                frame_seq: (i + 1) << super::super::PACKET_INDEX_BITS,
+                received_at_nanos: 1,
+                endpoint: super::super::WalEndpoint::MainFeed,
+                frame,
+            })
+            .expect("enqueue");
+        }
+        abandon_unwritable_on_stop(&rx, &drop_critical, &queued_bytes, "test");
+        assert_eq!(drop_critical.load(Ordering::Relaxed), 5);
+        assert_eq!(queued_bytes.load(Ordering::Relaxed), 0);
+        assert!(rx.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

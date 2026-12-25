@@ -88,11 +88,31 @@ pub fn view_at(switch: &HaltSwitch, now: i64) -> MarketHaltView {
     }
 }
 
-/// Reads the request as a command.
-///
-/// # Errors
-/// What is wrong with it, in words.
-pub fn command_from(req: &MarketHaltRequest, now: i64) -> Result<HaltCommand, &'static str> {
+/// Resolves the session close cutoff for `resume_at` on the IST day of `now`.
+/// On an ordinary day this is [`HALT_WATCH_CLOSE_SOD`] (15:30 IST). On a
+/// Muhurat or special evening session it widens up to the configured session
+/// end (capped at [`MUHURAT_PERSIST_END_SECS_OF_DAY_IST`], 19:30 IST).
+fn session_close_sod(muhurat_window: Option<(u32, u32)>, is_muhurat_day: bool) -> i64 {
+    let muhurat_cap = i64::from(tickvault_common::constants::MUHURAT_PERSIST_END_SECS_OF_DAY_IST);
+    if let Some((_, end)) = muhurat_window {
+        return i64::from(end).min(muhurat_cap).max(HALT_WATCH_CLOSE_SOD);
+    }
+    if is_muhurat_day {
+        return muhurat_cap;
+    }
+    HALT_WATCH_CLOSE_SOD
+}
+
+/// Pure core of [`command_from`] taking explicit Muhurat session info so unit
+/// tests can verify ordinary and Muhurat evening sessions without mutating
+/// the global calendar.
+// TEST-EXEMPT: tested by test_wave42_coverage_semaphore_and_market_halt_muhurat
+pub(crate) fn command_from_with_muhurat(
+    req: &MarketHaltRequest,
+    now: i64,
+    muhurat_window: Option<(u32, u32)>,
+    is_muhurat_day: bool,
+) -> Result<HaltCommand, &'static str> {
     let resume_at = match &req.resume_at {
         None => None,
         Some(_) if req.action != "halt" => {
@@ -100,8 +120,13 @@ pub fn command_from(req: &MarketHaltRequest, now: i64) -> Result<HaltCommand, &'
         }
         Some(t) => {
             let sod = parse_hhmm(t).ok_or("resume_at must be HH:MM, IST")?;
-            if sod <= now.rem_euclid(SECS_PER_DAY) || sod >= HALT_WATCH_CLOSE_SOD {
-                return Err("resume_at must be later than now and before 15:30 IST");
+            let close_sod = session_close_sod(muhurat_window, is_muhurat_day);
+            if sod <= now.rem_euclid(SECS_PER_DAY) || sod >= close_sod {
+                return Err(if close_sod == HALT_WATCH_CLOSE_SOD {
+                    "resume_at must be later than now and before 15:30 IST"
+                } else {
+                    "resume_at must be later than now and before Muhurat session close IST"
+                });
             }
             Some(now.div_euclid(SECS_PER_DAY) * SECS_PER_DAY + sod)
         }
@@ -112,6 +137,23 @@ pub fn command_from(req: &MarketHaltRequest, now: i64) -> Result<HaltCommand, &'
         "clear" => Ok(HaltCommand::Clear),
         _ => Err("action must be halt, close or clear"),
     }
+}
+
+/// Reads the request as a command.
+///
+/// # Errors
+/// What is wrong with it, in words.
+pub fn command_from(req: &MarketHaltRequest, now: i64) -> Result<HaltCommand, &'static str> {
+    let date = chrono::DateTime::from_timestamp(now, 0).map(|dt| dt.date_naive());
+    let sod_u32 = u32::try_from(now.rem_euclid(SECS_PER_DAY)).unwrap_or(0);
+    let muhurat_window = date.and_then(|d| {
+        tickvault_common::market_hours::installed_special_window_in_force(d, sod_u32)
+            .or_else(|| tickvault_common::market_hours::installed_muhurat_session_secs(d))
+    });
+    let is_muhurat_day = date.is_some_and(|d| {
+        tickvault_common::market_hours::installed_calendar_says_muhurat(d) == Some(true)
+    });
+    command_from_with_muhurat(req, now, muhurat_window, is_muhurat_day)
 }
 
 fn answer(switch: &HaltSwitch, req: &MarketHaltRequest, now: i64) -> (StatusCode, &'static str) {
@@ -129,14 +171,23 @@ fn answer(switch: &HaltSwitch, req: &MarketHaltRequest, now: i64) -> (StatusCode
 }
 
 /// `GET /api/market-halt`.
-pub async fn get_market_halt() -> Json<MarketHaltView> {
-    Json(view_at(&SWITCH, now_ist_secs()))
+pub async fn get_market_halt() -> Response {
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(view_at(&SWITCH, now_ist_secs())),
+    )
+        .into_response()
 }
 
 /// `POST /api/market-halt`.
 pub async fn set_market_halt(Json(req): Json<MarketHaltRequest>) -> Response {
     let (code, message) = answer(&SWITCH, &req, now_ist_secs());
-    (code, Json(serde_json::json!({ "message": message }))).into_response()
+    (
+        code,
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({ "message": message })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -233,8 +284,28 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_market_halt_and_set_market_halt_with_no_look_out() {
-        assert!(!get_market_halt().await.0.watching);
+        let get_resp = get_market_halt().await;
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        assert_eq!(
+            get_resp
+                .headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let body = axum::body::to_bytes(get_resp.into_body(), 64 * 1024)
+            .await
+            .expect("body");
+        let parsed: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(parsed["watching"], serde_json::json!(false));
+
         let r = set_market_halt(Json(req("close", None))).await;
         assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            r.headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
     }
 }

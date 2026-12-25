@@ -19,6 +19,7 @@
 //! own.
 
 use std::path::Path as FilePath;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -782,30 +783,78 @@ struct DrawnPage {
     body: Arc<str>,
 }
 
+struct DrawnPagesInner {
+    shed_seen: u64,
+    pages: Vec<DrawnPage>,
+}
+
 /// The pages drawn in the last few seconds. Only names that exist are kept, so
 /// a stranger's made-up names take no room. O([`PAGES_KEPT`]) a look.
-struct DrawnPages(Mutex<Vec<DrawnPage>>);
+struct DrawnPages {
+    inner: Mutex<DrawnPagesInner>,
+    shed_seen: AtomicU64,
+}
 
-static DRAWN: DrawnPages = DrawnPages(Mutex::new(Vec::new()));
+static DRAWN: DrawnPages = DrawnPages::new_at(0);
 
 impl DrawnPages {
-    fn get(&self, name: &str, expiry_ymd: u32, now: Instant) -> Option<Arc<str>> {
-        let pages = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        pages
+    const fn new_at(generation: u64) -> Self {
+        Self {
+            inner: Mutex::new(DrawnPagesInner {
+                shed_seen: generation,
+                pages: Vec::new(),
+            }),
+            shed_seen: AtomicU64::new(generation),
+        }
+    }
+
+    fn shed_locked(&self, inner: &mut DrawnPagesInner, generation: u64) {
+        if generation > inner.shed_seen {
+            inner.pages.clear();
+            inner.pages.shrink_to_fit();
+            inner.shed_seen = generation;
+            self.shed_seen.store(generation, Ordering::Release);
+        }
+    }
+
+    /// Empties and shrinks the page cache when `memory_watchdog::shed_generation()`
+    /// advances strictly past the last observed generation.
+    fn shed_if_signalled(&self, generation: u64) {
+        if self.shed_seen.load(Ordering::Acquire) < generation {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            self.shed_locked(&mut inner, generation);
+        }
+    }
+
+    fn get_at(
+        &self,
+        name: &str,
+        expiry_ymd: u32,
+        now: Instant,
+        generation: u64,
+    ) -> Option<Arc<str>> {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        self.shed_locked(&mut inner, generation);
+        inner
+            .pages
             .iter()
             .find(|p| p.expiry_ymd == expiry_ymd && *p.name == *name)
             .filter(|p| now.saturating_duration_since(p.drawn) < PAGE_KEPT_FOR)
             .map(|p| Arc::clone(&p.body))
     }
 
-    fn put(&self, page: DrawnPage) {
-        let mut pages = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        pages.retain(|p| {
+    fn put_at(&self, page: DrawnPage, generation: u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        self.shed_locked(&mut inner, generation);
+        if generation < inner.shed_seen {
+            return;
+        }
+        inner.pages.retain(|p| {
             page.drawn.saturating_duration_since(p.drawn) < PAGE_KEPT_FOR
                 && !(p.expiry_ymd == page.expiry_ymd && p.name == page.name)
         });
-        if pages.len() < PAGES_KEPT {
-            pages.push(page);
+        if inner.pages.len() < PAGES_KEPT {
+            inner.pages.push(page);
         }
     }
 }
@@ -818,22 +867,32 @@ async fn page_of(
     expiry_ymd: u32,
     draw: impl FnOnce(&FnoBanView, i64) -> String + Send + 'static,
 ) -> Response {
-    let body = match DRAWN.get(&name, expiry_ymd, Instant::now()) {
+    let generation = tickvault_storage::memory_watchdog::shed_generation();
+    let body = match DRAWN.get_at(&name, expiry_ymd, Instant::now(), generation) {
         Some(body) => Ok(body),
         None => {
             tokio::task::spawn_blocking(move || {
+                let gen_now = tickvault_storage::memory_watchdog::shed_generation();
                 let now = now_ist_ns();
                 let today = chrono::DateTime::from_timestamp(now.div_euclid(NANOS_PER_SEC), 0)
                     .unwrap_or_default()
                     .date_naive();
                 let ban = load_ban_view(FilePath::new(FNO_UNDERLYING_ARTIFACT_DIR), today);
                 let body: Arc<str> = Arc::from(draw(&ban, now));
-                DRAWN.put(DrawnPage {
-                    name,
-                    expiry_ymd,
-                    drawn: Instant::now(),
-                    body: Arc::clone(&body),
-                });
+                let put_gen = tickvault_storage::memory_watchdog::shed_generation();
+                if put_gen > gen_now {
+                    DRAWN.shed_if_signalled(put_gen);
+                } else {
+                    DRAWN.put_at(
+                        DrawnPage {
+                            name,
+                            expiry_ymd,
+                            drawn: Instant::now(),
+                            body: Arc::clone(&body),
+                        },
+                        put_gen,
+                    );
+                }
                 body
             })
             .await
@@ -905,3 +964,105 @@ pub async fn chain_of(Path(name): Path<String>, Query(asked): Query<ChainQuery>)
 #[cfg(test)]
 #[path = "option_chain_page_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wave42_tests {
+    use super::*;
+
+    #[test]
+    fn test_wave42_option_chain_drawn_cache_clears_on_shed_generation() {
+        let pages = DrawnPages::new_at(0);
+        let now = Instant::now();
+        pages.put_at(
+            DrawnPage {
+                name: Arc::from("NIFTY"),
+                expiry_ymd: 20_261_229,
+                drawn: now,
+                body: Arc::from("<p>chain</p>"),
+            },
+            0,
+        );
+        // Same generation keeps cached page.
+        pages.shed_if_signalled(0);
+        assert_eq!(
+            pages.get_at("NIFTY", 20_261_229, now, 0).as_deref(),
+            Some("<p>chain</p>")
+        );
+        // Advancing shed generation clears immediately.
+        pages.shed_if_signalled(1);
+        assert!(pages.get_at("NIFTY", 20_261_229, now, 1).is_none());
+        assert_eq!(
+            pages
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pages
+                .len(),
+            0
+        );
+        // Subsequent entry under generation 1 stays until generation 2.
+        pages.put_at(
+            DrawnPage {
+                name: Arc::from("BANKNIFTY"),
+                expiry_ymd: 20_261_229,
+                drawn: now,
+                body: Arc::from("<p>bn</p>"),
+            },
+            1,
+        );
+        pages.shed_if_signalled(1);
+        assert_eq!(
+            pages.get_at("BANKNIFTY", 20_261_229, now, 1).as_deref(),
+            Some("<p>bn</p>")
+        );
+
+        // Older generation (0 < 1) must NEVER rewind shed_seen, clear fresh gen-1 HTML,
+        // or insert stale pre-shed HTML after gen 1.
+        pages.shed_if_signalled(0);
+        assert_eq!(pages.shed_seen.load(Ordering::Acquire), 1);
+        assert_eq!(
+            pages
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .shed_seen,
+            1
+        );
+        assert_eq!(
+            pages.get_at("BANKNIFTY", 20_261_229, now, 0).as_deref(),
+            Some("<p>bn</p>")
+        );
+        pages.put_at(
+            DrawnPage {
+                name: Arc::from("STALE"),
+                expiry_ymd: 20_261_229,
+                drawn: now,
+                body: Arc::from("<p>stale</p>"),
+            },
+            0,
+        );
+        assert!(pages.get_at("STALE", 20_261_229, now, 1).is_none());
+
+        // After gen 2 clears the cache, a stale gen-1 put_at leaves it empty.
+        pages.shed_if_signalled(2);
+        pages.put_at(
+            DrawnPage {
+                name: Arc::from("PRE-SHED"),
+                expiry_ymd: 20_261_229,
+                drawn: now,
+                body: Arc::from("<p>old</p>"),
+            },
+            1,
+        );
+        assert_eq!(
+            pages
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pages
+                .len(),
+            0
+        );
+        assert_eq!(pages.shed_seen.load(Ordering::Acquire), 2);
+    }
+}

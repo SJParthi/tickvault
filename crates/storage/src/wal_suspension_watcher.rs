@@ -509,16 +509,17 @@ impl WalSuspensionTracker {
         // table. Strictly worse than the false recovery it replaced: a false
         // alarm that can never clear trains an operator to ignore the one
         // detector for silent WAL loss.
+        let present: std::collections::HashSet<&str> =
+            rows.iter().map(|r| r.name.as_str()).collect();
         for name in &delta.recovered {
-            let seen_healthy = rows.iter().any(|r| &r.name == name);
-            if !seen_healthy {
+            if !present.contains(name.as_str()) {
                 self.suspended.insert(name.clone());
             }
         }
         let recovered: Vec<String> = delta
             .recovered
             .iter()
-            .filter(|name| rows.iter().any(|r| &r.name == *name))
+            .filter(|name| present.contains(name.as_str()))
             .cloned()
             .collect();
         WalSuspensionDelta {

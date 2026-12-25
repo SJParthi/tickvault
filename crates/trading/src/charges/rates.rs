@@ -70,6 +70,25 @@ pub struct OptionRates {
     pub gst_bps: i64,
 }
 
+impl OptionRates {
+    /// Whether every fee rate sits within its legal `[0, MAX_*]` bound. O(1).
+    #[must_use]
+    pub const fn is_sane(&self) -> bool {
+        self.brokerage_paise_per_order >= 0
+            && self.brokerage_paise_per_order <= MAX_BROKERAGE_PAISE
+            && self.exchange_ppb >= 0
+            && self.exchange_ppb <= MAX_RATE_PAISE_PER_CRORE
+            && self.sebi_ppb >= 0
+            && self.sebi_ppb <= MAX_RATE_PAISE_PER_CRORE
+            && self.stt_sell_ppb >= 0
+            && self.stt_sell_ppb <= MAX_RATE_PAISE_PER_CRORE
+            && self.stamp_buy_ppb >= 0
+            && self.stamp_buy_ppb <= MAX_RATE_PAISE_PER_CRORE
+            && self.gst_bps >= 0
+            && self.gst_bps <= MAX_GST_BPS
+    }
+}
+
 /// A checked card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RateCard {
@@ -146,6 +165,28 @@ fn refusing_card(c: &ChargeRateCardConfig, segment: ExchangeSegment) -> RateCard
     }
 }
 
+/// Stand-in refusing card covering all days on or after `effective_from` for a
+/// segment whose newer card(s) exceeded [`MAX_RATE_CARDS`]. Uses `i64::MAX`
+/// version so no earlier card can silently price those days with stale rates.
+const fn overflow_refusing_card(segment: ExchangeSegment, effective_from: NaiveDate) -> RateCard {
+    RateCard {
+        segment,
+        effective_from,
+        valid_until: NaiveDate::MAX,
+        last_checked: effective_from,
+        unverified: true,
+        rates: OptionRates {
+            version: i64::MAX,
+            brokerage_paise_per_order: 0,
+            exchange_ppb: 0,
+            sebi_ppb: 0,
+            stt_sell_ppb: 0,
+            stamp_buy_ppb: 0,
+            gst_bps: 0,
+        },
+    }
+}
+
 /// Checks one raw card. O(1).
 ///
 /// # Errors
@@ -198,7 +239,10 @@ pub fn check_card(c: &ChargeRateCardConfig) -> Result<RateCard, String> {
 /// problem. A bad card stays in as one that only refuses: left out, an older
 /// card still in date would price its days with the old rates. Two cards of
 /// one segment starting on one day need different revisions; when they differ
-/// neither is used. Cold, O(cards^2) over at most [`MAX_RATE_CARDS`].
+/// neither is used. Cards past [`MAX_RATE_CARDS`] insert per-segment refusing
+/// stand-in cards from their earliest `effective_from` (or `NaiveDate::MIN`) so
+/// newer rate revisions are never silently dropped. Cold, O(cards^2) over at
+/// most [`MAX_RATE_CARDS`].
 #[must_use]
 pub fn check_cards(cfg: &ChargesConfig) -> (Vec<RateCard>, Vec<String>) {
     let mut good: Vec<RateCard> = Vec::new();
@@ -206,6 +250,29 @@ pub fn check_cards(cfg: &ChargesConfig) -> (Vec<RateCard>, Vec<String>) {
     for (i, raw) in cfg.rate_cards.iter().enumerate() {
         if i >= MAX_RATE_CARDS {
             problems.push(format!("only the first {MAX_RATE_CARDS} cards are read"));
+            let mut nse_earliest: Option<NaiveDate> = None;
+            let mut bse_earliest: Option<NaiveDate> = None;
+            for dropped in &cfg.rate_cards[MAX_RATE_CARDS..] {
+                let from =
+                    date("effective_from", &dropped.effective_from).unwrap_or(NaiveDate::MIN);
+                for &seg in segments_a_bad_card_covers(&dropped.segment) {
+                    let slot = match seg {
+                        ExchangeSegment::NseFno => &mut nse_earliest,
+                        ExchangeSegment::BseFno => &mut bse_earliest,
+                        _ => continue,
+                    };
+                    *slot = Some(slot.map_or(from, |cur| cur.min(from)));
+                }
+                if nse_earliest == Some(NaiveDate::MIN) && bse_earliest == Some(NaiveDate::MIN) {
+                    break;
+                }
+            }
+            if let Some(from) = nse_earliest {
+                good.push(overflow_refusing_card(ExchangeSegment::NseFno, from));
+            }
+            if let Some(from) = bse_earliest {
+                good.push(overflow_refusing_card(ExchangeSegment::BseFno, from));
+            }
             break;
         }
         match check_card(raw) {

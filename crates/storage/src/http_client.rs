@@ -637,4 +637,46 @@ mod tests {
         // message() accessor is redacted too (same underlying field).
         assert!(!err.message().contains("hunter2"), "{}", err.message());
     }
+
+    /// Audit K1 (Wave 42): every internal QuestDB `Client::builder()` across
+    /// `crates/storage/src/` must set `.no_proxy()` so ambient proxy env vars
+    /// never hijack local/Docker QuestDB traffic.
+    #[test]
+    fn test_wave42_k1_all_storage_questdb_clients_disable_proxy() {
+        fn scan_dir(dir: &std::path::Path, violations: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).expect("read_dir").flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    scan_dir(&path, violations);
+                    continue;
+                }
+                if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                    continue;
+                }
+                let Ok(src) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let lines: Vec<&str> = src.lines().collect();
+                let needle = concat!("Client::", "builder()");
+                for (i, line) in lines.iter().enumerate() {
+                    let trimmed = line.trim_start();
+                    if trimmed.starts_with("//") || !trimmed.contains(needle) {
+                        continue;
+                    }
+                    let window_end = (i + 6).min(lines.len());
+                    let window = lines[i..window_end].join("\n");
+                    if !window.contains(".no_proxy()") {
+                        violations.push(format!("{}:{}", path.display(), i + 1));
+                    }
+                }
+            }
+        }
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut violations = Vec::new();
+        scan_dir(&src_dir, &mut violations);
+        assert!(
+            violations.is_empty(),
+            "QuestDB reqwest::Client::builder() missing .no_proxy(): {violations:?}"
+        );
+    }
 }

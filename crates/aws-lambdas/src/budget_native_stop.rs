@@ -10,12 +10,15 @@
 //! Read-only (`budgets:DescribeBudgetActionsForBudget`, free), cold path.
 
 use aws_sdk_budgets::types::{Action, ActionStatus, ActionType, NotificationType};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::budget_spend::BudgetCoordinates;
 
-/// The longest the money message waits for this read.
+/// The longest the money message waits for this read (across all pages).
 const NATIVE_STOP_READ_TIMEOUT_SECS: u64 = 8;
+
+/// Maximum `DescribeBudgetActionsForBudget` pages followed per read.
+const MAX_BUDGET_ACTION_PAGES: usize = 10;
 
 /// What the budget's action list says about AWS's own stop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,23 +72,40 @@ pub fn native_stop_note(stop: NativeStop) -> Option<&'static str> {
     }
 }
 
-/// Read the state of AWS's own stop. Never fails the caller: an error or a
-/// timeout is logged and is [`NativeStop::Unknown`].
+/// Read the state of AWS's own stop, following `NextToken` pagination up to
+/// [`MAX_BUDGET_ACTION_PAGES`] pages within [`NATIVE_STOP_READ_TIMEOUT_SECS`].
+/// Never fails the caller: an error, timeout, or truncated non-failed listing
+/// is logged and returns [`NativeStop::Unknown`].
 pub async fn read_native_stop(
     client: &aws_sdk_budgets::Client,
     coords: &BudgetCoordinates,
 ) -> NativeStop {
     let read = tokio::time::timeout(
         std::time::Duration::from_secs(NATIVE_STOP_READ_TIMEOUT_SECS),
-        client
-            .describe_budget_actions_for_budget()
-            .account_id(&coords.account_id)
-            .budget_name(&coords.budget_name)
-            .send(),
+        async {
+            let mut all_actions: Vec<Action> = Vec::new();
+            let mut next_token: Option<String> = None;
+            for _ in 0..MAX_BUDGET_ACTION_PAGES {
+                let mut req = client
+                    .describe_budget_actions_for_budget()
+                    .account_id(&coords.account_id)
+                    .budget_name(&coords.budget_name);
+                if let Some(tok) = next_token {
+                    req = req.next_token(tok);
+                }
+                let out = req.send().await?;
+                all_actions.extend(out.actions);
+                next_token = out.next_token.filter(|t| !t.is_empty());
+                if next_token.is_none() {
+                    break;
+                }
+            }
+            Ok::<_, aws_sdk_budgets::error::SdkError<aws_sdk_budgets::operation::describe_budget_actions_for_budget::DescribeBudgetActionsForBudgetError>>((all_actions, next_token.is_some()))
+        },
     )
     .await;
-    let actions = match read {
-        Ok(Ok(out)) => out.actions,
+    let (actions, truncated) = match read {
+        Ok(Ok(pair)) => pair,
         Ok(Err(e)) => {
             error!(
                 code = "LAMBDA-AWS-01",
@@ -103,9 +123,20 @@ pub async fn read_native_stop(
             return NativeStop::Unknown;
         }
     };
-    let stop = native_stop_from_actions(&actions);
+    let stop = match native_stop_from_actions(&actions) {
+        NativeStop::Failed => NativeStop::Failed,
+        _ if truncated => {
+            warn!(
+                count = actions.len(),
+                max_pages = MAX_BUDGET_ACTION_PAGES,
+                "budgets:DescribeBudgetActionsForBudget truncated at page cap; treating native stop as Unknown"
+            );
+            NativeStop::Unknown
+        }
+        other => other,
+    };
     let statuses: Vec<&str> = actions.iter().map(|a| a.status().as_str()).collect();
-    info!(?stop, ?statuses, "AWS's own budget stop checked");
+    info!(?stop, truncated, ?statuses, "AWS's own budget stop checked");
     stop
 }
 
@@ -198,5 +229,59 @@ mod tests {
             let note = native_stop_note(stop).expect("a line");
             assert!(note.contains(word), "{note}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_read_native_stop_follows_next_token_and_caps_at_max_pages() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Multi-page listing: page 1 has a STANDBY action + NextToken, page 2
+        // has EXECUTION_FAILURE -> returns Failed after 2 calls.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let (endpoint, requests) = start_loopback_aws(move |req| {
+            let n = calls_cb.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                let body = format!(
+                    r#"{{"Actions":[{}],"NextToken":"page-2"}}"#,
+                    action_json("RUN_SSM_DOCUMENTS", "ACTUAL", "STANDBY")
+                );
+                LoopbackResponse::json(200, body)
+            } else {
+                assert!(
+                    req.body.contains("page-2"),
+                    "second request must forward NextToken: {}",
+                    req.body
+                );
+                let body = format!(
+                    r#"{{"Actions":[{}]}}"#,
+                    action_json("RUN_SSM_DOCUMENTS", "ACTUAL", "EXECUTION_FAILURE")
+                );
+                LoopbackResponse::json(200, body)
+            }
+        })
+        .await;
+        let stop = read_native_stop(&client(&endpoint).await, &coords()).await;
+        assert_eq!(stop, NativeStop::Failed);
+        assert_eq!(recorded(&requests).len(), 2);
+
+        // 2. Infinite NextToken with only STANDBY actions stops at
+        // MAX_BUDGET_ACTION_PAGES (10) and fails safe to Unknown.
+        let cap_calls = Arc::new(AtomicUsize::new(0));
+        let cap_cb = Arc::clone(&cap_calls);
+        let (endpoint_cap, requests_cap) = start_loopback_aws(move |_| {
+            let n = cap_cb.fetch_add(1, Ordering::SeqCst);
+            let body = format!(
+                r#"{{"Actions":[{}],"NextToken":"tok-{}"}}"#,
+                action_json("RUN_SSM_DOCUMENTS", "ACTUAL", "STANDBY"),
+                n + 1
+            );
+            LoopbackResponse::json(200, body)
+        })
+        .await;
+        let stop_cap = read_native_stop(&client(&endpoint_cap).await, &coords()).await;
+        assert_eq!(stop_cap, NativeStop::Unknown);
+        assert_eq!(recorded(&requests_cap).len(), MAX_BUDGET_ACTION_PAGES);
     }
 }

@@ -895,17 +895,11 @@ impl OrderManagementSystem {
             request.lot_size,
         )?;
 
-        // Step 1: Rate limiter check (runs even in dry-run for realistic simulation)
+        // Step 1: Capacity, budget, and circuit breaker before the
+        // non-rollbackable per-second rate limiter so an open breaker never
+        // burns rate slots (runs even in dry-run for realistic simulation).
         self.check_order_book_capacity()?;
         self.order_budget.try_consume_now()?;
-
-        if let Err(err) = self.rate_limiter.check() {
-            self.order_budget.give_back(); // B2 review: nothing sent
-            self.fire_alert(OmsAlert::RateLimitExhausted {
-                limit_type: "per_second".to_string(),
-            });
-            return Err(err);
-        }
 
         // Step 2: Circuit breaker check
         let mut cb_probe = match self.circuit_breaker.check_owned_guard() {
@@ -918,6 +912,15 @@ impl OrderManagementSystem {
                 return Err(err);
             }
         };
+
+        if let Err(err) = self.rate_limiter.check() {
+            drop(cb_probe); // Release HalfOpen probe if taken
+            self.order_budget.give_back(); // B2 review: nothing sent
+            self.fire_alert(OmsAlert::RateLimitExhausted {
+                limit_type: "per_second".to_string(),
+            });
+            return Err(err);
+        }
 
         // Step 3: Generate correlation ID
         let correlation_id = self.correlations.next_id();
@@ -1198,6 +1201,11 @@ impl OrderManagementSystem {
 
         // Validate order type / price / trigger consistency
         validate_modify_fields(&request)?;
+        validation::validate_modify_qty_against_order(
+            request.quantity,
+            order.traded_qty,
+            order.lot_size,
+        )?;
 
         // Validate disclosed quantity if specified
         validate_disclosed_quantity(request.quantity, request.disclosed_quantity)
@@ -1815,9 +1823,18 @@ impl OrderManagementSystem {
             TransactionType::Buy => lots,
             TransactionType::Sell => lots.saturating_neg(),
         };
-        let segment_code = parse_segment_chars(&update.exchange, &update.segment)
-            .unwrap_or(order.exchange_segment)
-            .binary_code();
+        if let Some(wire_segment) = parse_segment_chars(&update.exchange, &update.segment)
+            && wire_segment != order.exchange_segment
+        {
+            warn!(
+                order_id = %order.order_id,
+                security_id = order.security_id,
+                tracked_segment = order.exchange_segment.as_str(),
+                wire_segment = wire_segment.as_str(),
+                "OMS: WS fill wire segment disagrees with tracked order segment — keeping authoritative tracked segment"
+            );
+        }
+        let segment_code = order.exchange_segment.binary_code();
         Some(FillEvent {
             security_id: order.security_id,
             segment_code,
@@ -1865,7 +1882,13 @@ impl OrderManagementSystem {
             if let Some(mut order) = self.orders.get_mut(&update.order_id) {
                 reconciled_any = true;
                 let prior_invalid = invalid_status_ids.contains(&update.order_id);
-                if validation::apply_reconcile_update(&mut order, &update, now_us, prior_invalid) {
+                if validation::apply_reconcile_update(
+                    &mut order,
+                    &update,
+                    now_us,
+                    prior_invalid,
+                    &mut self.pending_verify_fills,
+                ) {
                     skipped_local_terminal = skipped_local_terminal.saturating_add(1);
                 }
             }
@@ -1881,6 +1904,7 @@ impl OrderManagementSystem {
                 reconciled_any = true;
             }
         }
+        self.orders.clear_flagged_multi_slice_correlations();
         if reconciled_any {
             self.state_revision = self.state_revision.wrapping_add(1);
         }
@@ -2084,17 +2108,30 @@ impl OrderManagementSystem {
             )?;
         }
 
-        // Step 0c: freeze refusal — an oversize super order is a typed
-        // refusal (no sliced-super endpoint exists), never an auto-slice.
-        if exit_rules::requires_slicing(request.quantity, freeze_limit) {
+        // Step 0c: freeze refusal — tighten against the installed freeze book
+        // so an oversize super order is refused locally (no sliced-super
+        // endpoint exists).
+        let effective_freeze = self.tighten_freeze_for(
+            request.security_id,
+            order_segment,
+            request.lot_size,
+            freeze_limit,
+        );
+        if exit_rules::requires_slicing(request.quantity, effective_freeze) {
             return Err(OmsError::RiskRejected {
                 reason: format!(
                     "super order quantity {} exceeds freeze limit {} — no sliced-super \
                      endpoint exists; cap the per-signal quantity at the freeze limit",
-                    request.quantity, freeze_limit
+                    request.quantity, effective_freeze
                 ),
             });
         }
+        self.refuse_above_freeze(
+            request.security_id,
+            order_segment,
+            request.quantity,
+            request.lot_size,
+        )?;
 
         // Steps 1+2: rate limiter + circuit breaker (alerts mirror place_order).
         let mut cb_probe = self.check_order_gates()?;
@@ -2429,8 +2466,13 @@ impl OrderManagementSystem {
 
         // Step 0: registry lookup + gates (copy out to end the borrow).
         let (
+            security_id,
             modification_count,
             transaction_type,
+            entry_price,
+            target_price,
+            stop_loss_price,
+            trailing_jump,
             entry_status_raw,
             target_status_raw,
             stop_status_raw,
@@ -2442,8 +2484,13 @@ impl OrderManagementSystem {
                     order_id: order_id.to_owned(),
                 })?;
             (
+                so.security_id,
                 so.modification_count,
                 so.transaction_type,
+                so.entry_price,
+                so.target.price,
+                so.stop_loss.price,
+                so.trailing_jump,
                 so.entry_status_raw.clone(),
                 so.target.status_raw.clone(),
                 so.stop_loss.status_raw.clone(),
@@ -2474,25 +2521,33 @@ impl OrderManagementSystem {
         // handle_order_update / reconcile() lands on the tracked
         // ManagedOrder, so the TRACKED status is consulted too (registry
         // staleness defense AT THE GATE, never inside the fill path).
-        if matches!(modify, ModifySuperOrderLeg::Entry { .. })
-            && let Some(tracked) = self.orders.get(order_id)
-            && tracked.is_terminal()
+        let (tracked_segment, tracked_traded_qty, tracked_lot_size) = if let Some(tracked) =
+            self.orders.get(order_id)
         {
-            error!(
-                code = ErrorCode::ExitOrder01ExecutionDegraded.code_str(),
-                order_id = %order_id,
-                tracked_status = tracked.status.as_str(),
-                registry_entry_status = %entry_status_raw,
-                "ENTRY_LEG modify refused — tracked entry order is terminal (super registry stale)"
-            );
-            return Err(OmsError::RiskRejected {
-                reason: format!(
-                    "ENTRY_LEG modify refused for order {order_id}: tracked entry status {} \
-                     is terminal (super registry stale)",
-                    tracked.status.as_str()
-                ),
-            });
-        }
+            if matches!(modify, ModifySuperOrderLeg::Entry { .. }) && tracked.is_terminal() {
+                error!(
+                    code = ErrorCode::ExitOrder01ExecutionDegraded.code_str(),
+                    order_id = %order_id,
+                    tracked_status = tracked.status.as_str(),
+                    registry_entry_status = %entry_status_raw,
+                    "ENTRY_LEG modify refused — tracked entry order is terminal (super registry stale)"
+                );
+                return Err(OmsError::RiskRejected {
+                    reason: format!(
+                        "ENTRY_LEG modify refused for order {order_id}: tracked entry status {} \
+                             is terminal (super registry stale)",
+                        tracked.status.as_str()
+                    ),
+                });
+            }
+            (
+                tracked.exchange_segment,
+                tracked.traded_qty,
+                tracked.lot_size,
+            )
+        } else {
+            (ExchangeSegment::NseFno, 0, 1)
+        };
 
         // M4 (2026-07-14 hostile review): a Target/StopLoss modify on a
         // DEAD leg is refused (fail-open on unknown/empty raw statuses —
@@ -2527,43 +2582,19 @@ impl OrderManagementSystem {
         }
 
         validate_modify_super_fields(&modify)?;
-        if let ModifySuperOrderLeg::Entry {
-            order_type,
-            price,
+        if let ModifySuperOrderLeg::Entry { quantity, .. } = &modify {
+            self.refuse_above_freeze(security_id, tracked_segment, *quantity, tracked_lot_size)?;
+        }
+        validation::validate_super_leg_modify_against_state(
+            &modify,
+            transaction_type,
+            entry_price,
             target_price,
             stop_loss_price,
-            ..
-        } = &modify
-        {
-            match order_type {
-                OrderType::Limit => {
-                    validate_super_order_prices(
-                        transaction_type.as_str(),
-                        *price,
-                        *target_price,
-                        *stop_loss_price,
-                    )?;
-                }
-                OrderType::Market => match transaction_type {
-                    TransactionType::Buy if target_price <= stop_loss_price => {
-                        return Err(OmsError::RiskRejected {
-                            reason: format!(
-                                "BUY MARKET super order modify requires targetPrice ({target_price}) > stopLossPrice ({stop_loss_price})"
-                            ),
-                        });
-                    }
-                    TransactionType::Sell if target_price >= stop_loss_price => {
-                        return Err(OmsError::RiskRejected {
-                            reason: format!(
-                                "SELL MARKET super order modify requires targetPrice ({target_price}) < stopLossPrice ({stop_loss_price})"
-                            ),
-                        });
-                    }
-                    _ => {}
-                },
-                _ => {}
-            }
-        }
+            trailing_jump,
+            tracked_traded_qty,
+            tracked_lot_size,
+        )?;
 
         // Steps 1+2: budget + rate limiter + circuit breaker (existing order: exempt from capacity cap).
         let mut cb_probe = self.check_existing_order_gates()?;
@@ -3162,6 +3193,31 @@ impl OrderManagementSystem {
             });
         }
 
+        // Deduplicate broker-returned order_ids before tracking so duplicate
+        // rows never overwrite earlier slice quantities or double-count totals.
+        let mut seen_ids: std::collections::HashSet<&str> =
+            std::collections::HashSet::with_capacity(responses.len());
+        let mut unique_indices: Vec<usize> = Vec::with_capacity(responses.len());
+        let mut duplicate_count: usize = 0;
+        for (idx, resp) in responses.iter().enumerate() {
+            if seen_ids.insert(resp.order_id.as_str()) {
+                unique_indices.push(idx);
+            } else {
+                duplicate_count = duplicate_count.saturating_add(1);
+            }
+        }
+        if duplicate_count > 0 {
+            error!(
+                code = ErrorCode::ExitOrder01ExecutionDegraded.code_str(),
+                correlation_id = %correlation_id,
+                returned = responses.len(),
+                unique = unique_indices.len(),
+                duplicates = duplicate_count,
+                "slicing response anomaly — duplicate orderId rows deduplicated; \
+                 tracking unique ids for reconciliation"
+            );
+        }
+
         // Per-slice quantity attribution: exact when the server split
         // matches our computed plan; a single object carries the total; any
         // other mismatch is an anomaly. M3 (2026-07-14 hostile review): the
@@ -3169,20 +3225,22 @@ impl OrderManagementSystem {
         // sliced order is reconciliation-flagged (count match or not,
         // single-object included) — quantities are corrected from the REST
         // order book, never assumed.
-        let counts_match = responses.len() == slices.len();
-        let single_object = responses.len() == 1;
+        let unique_len = unique_indices.len();
+        let counts_match = duplicate_count == 0 && unique_len == slices.len();
+        let single_object = unique_len == 1;
         if !counts_match && !single_object {
             error!(
                 code = ErrorCode::ExitOrder01ExecutionDegraded.code_str(),
                 correlation_id = %correlation_id,
                 expected_slices = slices.len(),
-                returned = responses.len(),
+                returned = unique_len,
                 "slicing response anomaly — slice count mismatch; tracking all ids for reconciliation"
             );
         }
 
-        let mut order_ids = Vec::with_capacity(responses.len());
-        for (idx, resp) in responses.iter().enumerate() {
+        let mut order_ids = Vec::with_capacity(unique_len);
+        for (idx, &resp_idx) in unique_indices.iter().enumerate() {
+            let resp = &responses[resp_idx];
             let quantity = validation::resolve_sliced_order_qty(
                 request.quantity,
                 request.lot_size,
@@ -3190,7 +3248,7 @@ impl OrderManagementSystem {
                 idx,
                 counts_match,
                 single_object,
-                responses.len(),
+                unique_len,
             );
             let order = ManagedOrder {
                 order_id: resp.order_id.clone(),
@@ -3479,19 +3537,25 @@ impl OrderManagementSystem {
         self.order_budget.give_back();
     }
 
-    /// The per-second limiter and the circuit breaker for the arms that run
-    /// them without alerts (`modify_order`, `cancel_order`). A refusal sends
-    /// nothing, so it gives back the one order of budget the caller spent
-    /// just before (B2 review, 2026-11-13). O(1).
+    /// The circuit breaker and per-second limiter for the arms that run them
+    /// without alerts (`modify_order`, `cancel_order`). Checks the circuit
+    /// breaker before the non-rollbackable rate limiter so an open breaker
+    /// never burns rate slots; any refusal gives back the budget spent just
+    /// before (B2 review, 2026-11-13). O(1).
     fn rate_and_circuit_or_give_back(&mut self) -> Result<OwnedHalfOpenProbeGuard, OmsError> {
-        let verdict = self
-            .rate_limiter
-            .check()
-            .and_then(|()| self.circuit_breaker.check_owned_guard());
-        if verdict.is_err() {
+        let cb_probe = match self.circuit_breaker.check_owned_guard() {
+            Ok(guard) => guard,
+            Err(err) => {
+                self.order_budget.give_back();
+                return Err(err);
+            }
+        };
+        if let Err(err) = self.rate_limiter.check() {
+            drop(cb_probe);
             self.order_budget.give_back();
+            return Err(err);
         }
-        verdict
+        Ok(cb_probe)
     }
 
     /// The live-arm gates `place_order` and `modify_order` run, for every exit
@@ -3723,6 +3787,7 @@ impl OrderManagementSystem {
     /// `ManagedOrder` (shared by the dry-run and live-success paths).
     fn apply_super_modify(&mut self, order_id: &str, modify: &ModifySuperOrderLeg) {
         let now_us = now_epoch_us();
+        let mut mutated = false;
         if let Some(so) = self.super_orders.get_mut(order_id) {
             match modify {
                 ModifySuperOrderLeg::Entry {
@@ -3752,6 +3817,7 @@ impl OrderManagementSystem {
             }
             so.modification_count = so.modification_count.saturating_add(1);
             so.updated_at_us = now_us;
+            mutated = true;
         }
         if let ModifySuperOrderLeg::Entry {
             order_type,
@@ -3766,6 +3832,10 @@ impl OrderManagementSystem {
             order.price = *price;
             order.modification_count = order.modification_count.saturating_add(1);
             order.updated_at_us = now_us;
+            mutated = true;
+        }
+        if mutated {
+            self.state_revision = self.state_revision.wrapping_add(1);
         }
     }
 
@@ -6521,7 +6591,7 @@ mod tests {
         for i in 0..3 {
             let request = ModifyOrderRequest {
                 order_type: OrderType::Limit,
-                quantity: 50 + i,
+                quantity: 50 + i * 25,
                 price: 250.0 + (i as f64),
                 trigger_price: 0.0,
                 validity: OrderValidity::Day,
@@ -7497,8 +7567,13 @@ mod tests {
         );
 
         let report = oms.reconcile().await.unwrap();
-        // No status mismatch — fill-only drift is not an OMS-GAP-02 page.
-        assert_eq!(report.mismatches_found, 0);
+        // Wave 42 #1: fill-only drift counts as a mismatch and emits the missed FillEvent.
+        assert_eq!(report.mismatches_found, 1);
+        assert_eq!(report.mismatched_order_ids, vec!["1"]);
+        let fills = oms.drain_verify_fills();
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].fill_lots, 1);
+        assert!((fills[0].avg_price - 245.5).abs() < 1e-9);
         let local = oms.order("1").unwrap();
         assert_eq!(local.status, OrderStatus::Cancelled);
         assert_eq!(local.traded_qty, 25, "broker fill qty must apply (B1)");

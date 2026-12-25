@@ -139,9 +139,8 @@ fn ring<E: StrategyEngine + ?Sized>(
     sink.clear();
     engine.on_candle_end(end, sink);
     for (j, g) in sink.intents().iter().enumerate() {
-        let Some(i) = group
-            .iter()
-            .position(|r| r.bar.key == g.key && r.timeframe == end.timeframe)
+        let Ok(i) =
+            group.binary_search_by_key(&(end.timeframe, g.key), |r| (r.timeframe, r.bar.key))
         else {
             return Err(mm(
                 CHECK_SIGNALS,

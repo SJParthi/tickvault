@@ -247,6 +247,12 @@ impl OptionGreeksWriter {
     /// # Errors
     /// The ILP buffer refused the row; the buffer keeps the rows before it.
     pub fn append_row(&mut self, r: &OptionGreeksRow<'_>) -> Result<()> {
+        let clean_contract = tickvault_common::sanitize::sanitize_ilp_symbol(r.contract);
+        let contract = if clean_contract.is_empty() {
+            "n/a"
+        } else {
+            clean_contract.as_ref()
+        };
         self.buffer.set_marker().context("set_marker")?;
         let appended: Result<()> = (|| {
             let mut row = self
@@ -257,7 +263,7 @@ impl OptionGreeksWriter {
                 .context("feed")?
                 .symbol("segment", r.segment)
                 .context("segment")?
-                .symbol("contract", r.contract)
+                .symbol("contract", contract)
                 .context("contract")?;
             row = match &r.greeks {
                 Ok(g) => row.symbol("price_from", g.price_from.as_str()),
@@ -268,9 +274,12 @@ impl OptionGreeksWriter {
                 .column_i64("security_id", r.security_id)
                 .context("security_id")?
                 .column_ts("quoted_at", nanos(r.quoted_ist_secs))
-                .context("quoted_at")?
-                .column_f64("yearly_rate", r.yearly_rate)
-                .context("yearly_rate")?;
+                .context("quoted_at")?;
+            if r.yearly_rate.is_finite() {
+                row = row
+                    .column_f64("yearly_rate", r.yearly_rate)
+                    .context("yearly_rate")?;
+            }
             if let Some(steps) = r.steps_from_money {
                 row = row
                     .column_i64("steps_from_money", i64::from(steps))
@@ -292,19 +301,19 @@ impl OptionGreeksWriter {
             if let Ok(g) = &r.greeks {
                 row = row
                     .column_i64("price_paise", g.price_paise)
-                    .context("price_paise")?
-                    .column_f64("implied_volatility", to_places(g.implied_volatility, 6))
-                    .context("implied_volatility")?
-                    .column_f64("delta", to_places(g.delta, 6))
-                    .context("delta")?
-                    .column_f64("gamma", to_places(g.gamma, 9))
-                    .context("gamma")?
-                    .column_f64("vega_per_vol_point", to_places(g.vega_per_vol_point, 5))
-                    .context("vega_per_vol_point")?
-                    .column_f64("theta_per_day", to_places(g.theta_per_day, 5))
-                    .context("theta_per_day")?
-                    .column_f64("rho_per_rate_point", to_places(g.rho_per_rate_point, 5))
-                    .context("rho_per_rate_point")?;
+                    .context("price_paise")?;
+                for (name, val) in [
+                    ("implied_volatility", to_places(g.implied_volatility, 6)),
+                    ("delta", to_places(g.delta, 6)),
+                    ("gamma", to_places(g.gamma, 9)),
+                    ("vega_per_vol_point", to_places(g.vega_per_vol_point, 5)),
+                    ("theta_per_day", to_places(g.theta_per_day, 5)),
+                    ("rho_per_rate_point", to_places(g.rho_per_rate_point, 5)),
+                ] {
+                    if val.is_finite() {
+                        row = row.column_f64(name, val).context(name)?;
+                    }
+                }
             }
             row.at(nanos(r.minute_ist_secs))
                 .context("designated timestamp")?;
@@ -571,5 +580,464 @@ mod tests {
             .await
             .expect("joined");
         assert!(wrote.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_wave42_wave40_ilp_writers_guard_nonfinite_and_sanitize_symbols() {
+        use std::borrow::Cow;
+        use std::sync::Arc;
+
+        use crate::contract_quality_persistence::{
+            ContractHoleRow, ContractQualityRow, ContractQualityWriter,
+        };
+        use crate::expiry_scope_audit_persistence::{
+            EXPIRY_SCOPE_SAMPLE_MAX_BYTES, ExpiryScopeAuditWriter, ExpiryScopeClock, ExpiryScopeRow,
+        };
+        use crate::index_membership_changes_persistence::{
+            IndexMembershipChangeRow, MembershipChange, append_index_membership_changes,
+        };
+        use crate::instrument_coverage_persistence::{
+            COVERAGE_TEXT_MAX_BYTES, InstrumentCoverageRow, InstrumentCoverageWriter,
+        };
+        use crate::option_pcr_persistence::OptionPcrWriter;
+        use crate::order_leg_pnl_persistence::{
+            LegChargeColumns, OrderLegPnlRecord, OrderLegPnlWriter,
+        };
+        use crate::premarket_checks_persistence::{PremarketCheckRow, append_premarket_checks};
+        use crate::strategy_diary_persistence::{StrategyBarRow, StrategyDiaryWriter};
+        use tickvault_common::contract_clock::DerivativeKind;
+        use tickvault_common::option_chain::pcr::Pcr;
+        use tickvault_common::option_chain::{ChainGroup, ChainSnapshot};
+
+        let db = TestQuestDb::answering("200 OK");
+
+        // 1. option_greeks_persistence: non-finite yearly_rate & all 6 Greeks omitted,
+        //    control-only contract falls back to "n/a", dirty contract sanitized.
+        let mut g_bad = row();
+        g_bad.yearly_rate = f64::NAN;
+        g_bad.contract = "\n\r\t";
+        g_bad.greeks = Ok(Greeks {
+            implied_volatility: f64::INFINITY,
+            delta: f64::NEG_INFINITY,
+            gamma: f64::NAN,
+            vega_per_vol_point: f64::NAN,
+            theta_per_day: f64::INFINITY,
+            rho_per_rate_point: f64::NEG_INFINITY,
+            price_paise: 15_000,
+            price_from: PriceFrom::Trade,
+        });
+        let mut g_dirty = row();
+        g_dirty.security_id = 41_235;
+        g_dirty.contract = "NIFTY,24550=CE\n";
+        let cfg = db.config.clone();
+        let before = db.bodies().len();
+        tokio::task::spawn_blocking(move || write_option_greeks_rows(&cfg, [g_bad, g_dirty]))
+            .await
+            .expect("join greeks")
+            .expect("greeks written");
+        let greeks_wire = &db.bodies()[before];
+        let lines: Vec<&str> = greeks_wire.lines().collect();
+        assert_eq!(lines.len(), 2, "{greeks_wire}");
+        assert!(lines[0].contains("contract=n/a"), "{}", lines[0]);
+        for col in [
+            "yearly_rate=",
+            "implied_volatility=",
+            "delta=",
+            "gamma=",
+            "vega_per_vol_point=",
+            "theta_per_day=",
+            "rho_per_rate_point=",
+        ] {
+            assert!(
+                !lines[0].contains(col),
+                "non-finite {col} must be omitted: {}",
+                lines[0]
+            );
+        }
+        assert!(
+            !lines[1].contains('\r') && lines[1].contains("contract=NIFTY"),
+            "{}",
+            lines[1]
+        );
+
+        // 2. option_pcr_persistence: underlying sanitization + "n/a" fallback,
+        //    atomic MAX_PENDING_ROWS check, and whole-picture mid-loop rewind.
+        let mk_group = |u: &str| ChainGroup {
+            underlying: Arc::from(u),
+            underlying_key: Some((13, 0)),
+            option_segment: 2,
+            kind: DerivativeKind::Stock,
+            expiry_ymd: 20_261_229,
+            ends_ist_secs: Err(Unknown::NoClosingTime),
+            spot_paise: Some(2_450_000),
+            spot_trade_ist_secs: None,
+            at_the_money_paise: Err(Unknown::NoSpot),
+            strikes_listed: 1,
+            contracts_listed: 2,
+            contracts_watched: 2,
+            pcr: Pcr {
+                call_open_interest: 1_000,
+                put_open_interest: 1_250,
+                call_volume: 100,
+                put_volume: 50,
+                call_open_interest_change: 40,
+                put_open_interest_change: -10,
+                calls_listed: 2,
+                puts_listed: 2,
+                calls: 1,
+                calls_heard: 1,
+                puts: 1,
+                puts_heard: 1,
+                calls_blank: 0,
+                puts_blank: 0,
+                calls_volume_known: 1,
+                puts_volume_known: 1,
+                calls_change_known: 1,
+                puts_change_known: 1,
+                calls_quiet: 0,
+                puts_quiet: 1,
+                newest_ist_ns: Some(1_061 * NANOS_PER_SEC),
+            },
+            history: Arc::from([]),
+            rows: 0..0,
+        };
+        let pcr_pic = ChainSnapshot {
+            minute_ist_secs: 1_000,
+            built_ist_ns: 1_062 * NANOS_PER_SEC,
+            since_ist_ns: None,
+            packets_missed: 0,
+            unplaced: 0,
+            old_after_secs: 5,
+            groups: vec![mk_group("\n\t"), mk_group("M&M,FO=1\n")],
+            rows: Vec::new(),
+        };
+        let cfg = db.config.clone();
+        let before = db.bodies().len();
+        let pcr_pic_c = pcr_pic.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut w = OptionPcrWriter::new(&cfg).expect("pcr writer");
+            w.append_picture(&pcr_pic_c).expect("append pcr");
+            assert_eq!(w.pending(), 2);
+            // Negative timestamp fails and rewinds the ENTIRE picture atomically.
+            let mut bad_pic = pcr_pic_c.clone();
+            bad_pic.minute_ist_secs = -1;
+            assert!(w.append_picture(&bad_pic).is_err());
+            assert_eq!(
+                w.pending(),
+                2,
+                "failed picture must leave pending untouched"
+            );
+            w.flush().expect("flush pcr");
+            // Atomic MAX_PENDING_ROWS bound: fill to MAX-1, then reject a 2-group picture whole.
+            let single = ChainSnapshot {
+                groups: vec![mk_group("NIFTY")],
+                ..pcr_pic_c.clone()
+            };
+            let max = crate::ilp_overflow::MAX_PENDING_ROWS;
+            let mut bounded = OptionPcrWriter::for_test();
+            for _ in 0..(max - 1) {
+                bounded.append_picture(&single).expect("fits");
+            }
+            assert_eq!(bounded.pending(), max - 1);
+            assert!(
+                bounded.append_picture(&pcr_pic_c).is_err(),
+                "2-group picture past MAX_PENDING_ROWS must be rejected atomically"
+            );
+            assert_eq!(bounded.pending(), max - 1);
+        })
+        .await
+        .expect("join pcr");
+        let pcr_wire = &db.bodies()[before];
+        let pcr_lines: Vec<&str> = pcr_wire.lines().collect();
+        assert_eq!(pcr_lines.len(), 2, "{pcr_wire}");
+        assert!(pcr_lines[0].contains("underlying=n/a"), "{}", pcr_lines[0]);
+        assert!(!pcr_lines[1].contains('\r'), "{}", pcr_lines[1]);
+
+        // 3. order_leg_pnl_persistence: sanitize underlying + zero-alloc Cow::Borrowed check.
+        assert!(matches!(
+            tickvault_common::sanitize::sanitize_ilp_symbol("NIFTY"),
+            Cow::Borrowed("NIFTY")
+        ));
+        let cfg = db.config.clone();
+        let before = db.bodies().len();
+        tokio::task::spawn_blocking(move || {
+            let mut w = OrderLegPnlWriter::new(&cfg);
+            let rec = OrderLegPnlRecord {
+                ts_ist_nanos: 1_770_000_900_000_000_000,
+                feed: "dhan",
+                security_id: 12_345,
+                segment: "NSE_FNO",
+                event_seq: 7,
+                event_kind: "mark",
+                underlying: "\n\r\t".to_owned(),
+                expiry: "2026-07-30\n".to_owned(),
+                strike_paise: 2_450_000,
+                option_type: "CE",
+                net_lots: -2,
+                lot_size: 75,
+                avg_entry_price: 123.45,
+                mark_price: 120.10,
+                realized_pnl: 0.0,
+                unrealized_pnl: 502.5,
+                charges: Some(LegChargeColumns {
+                    status: "priced",
+                    fill: None,
+                    day_paise: Some(100),
+                    exit_estimate_paise: None,
+                    net_pnl: Some(f64::NAN),
+                }),
+            };
+            w.append(&rec).expect("append leg pnl");
+            w.flush().expect("flush leg pnl");
+        })
+        .await
+        .expect("join leg pnl");
+        let leg_wire = &db.bodies()[before];
+        assert!(leg_wire.contains("underlying=n/a"), "{leg_wire}");
+        assert!(!leg_wire.contains("net_pnl="), "{leg_wire}");
+        assert_eq!(leg_wire.lines().count(), 1, "{leg_wire}");
+
+        // 4. contract_quality_persistence: sanitize contract + clamp negative hole_secs.
+        let cfg = db.config.clone();
+        let before = db.bodies().len();
+        tokio::task::spawn_blocking(move || {
+            let mut w = ContractQualityWriter::new(&cfg);
+            let day = 1_798_070_400_000_000_000_i64;
+            w.append_quality(&ContractQualityRow {
+                day_start_ist_nanos: day,
+                feed: Feed::Dhan,
+                security_id: 13,
+                segment: "NSE_EQ",
+                contract: "RELIANCE\n\"BAD".to_owned(),
+                grade: "OK",
+                reason_bits: 0,
+                subscribed_from_secs: 33_300,
+                minutes_expected: 375,
+                minutes_with_ticks: 375,
+                minutes_lost: 0,
+                hole_count: 0,
+                hole_secs: 0,
+                longest_hole_secs: 0,
+                live_longest_quiet_secs: 1,
+                day_ticks: 100,
+                day_volume: 1_000,
+                settled: true,
+                graded_at_ist_nanos: day + 1_000,
+            })
+            .expect("append quality");
+            w.append_hole(&ContractHoleRow {
+                start_ist_nanos: day + 50_000_000_000,
+                end_ist_nanos: day + 10_000_000_000, // reversed: end < start -> clamped to 0!
+                day_start_ist_nanos: day,
+                feed: Feed::Dhan,
+                security_id: 13,
+                segment: "NSE_EQ",
+                contract: "RELIANCE\r\nHOLE".to_owned(),
+                source: "socket_gap",
+                connection_index: 0,
+                live_blind: true,
+                stored_minutes: 0,
+                graded_at_ist_nanos: day + 60_000_000_000,
+            })
+            .expect("append hole");
+            w.flush().expect("flush quality+hole");
+        })
+        .await
+        .expect("join cq");
+        let cq_wire = &db.bodies()[before];
+        assert_eq!(cq_wire.lines().count(), 2, "{cq_wire}");
+        assert!(
+            cq_wire.contains("hole_secs=0i"),
+            "reversed hole must clamp to 0: {cq_wire}"
+        );
+
+        // 5. instrument_coverage_persistence: sanitize detail BEFORE UTF-8 cap.
+        let cfg = db.config.clone();
+        let before = db.bodies().len();
+        tokio::task::spawn_blocking(move || {
+            let mut w = InstrumentCoverageWriter::new(&cfg);
+            let day = 1_798_070_400_000_000_000_i64;
+            w.append_row(&InstrumentCoverageRow {
+                day_ist_nanos: day,
+                checked_at_ist_nanos: day + 1_000,
+                feed: Feed::Dhan,
+                scope: "instrument",
+                kind: "spot",
+                underlying: "NIFTY\nBAD".to_owned(),
+                segment: "NSE_EQ",
+                state: "ok",
+                security_id: 13,
+                detail: format!("bad\nline{}", "é".repeat(COVERAGE_TEXT_MAX_BYTES)),
+                chosen: 1,
+                subscribed: 1,
+                not_subscribed: 0,
+                dropped: 0,
+                nothing_received: 0,
+                late: 0,
+                no_trade: 0,
+                unknown: 0,
+                first_subscribed_secs: 33_300,
+            })
+            .expect("append coverage");
+            w.flush().expect("flush coverage");
+        })
+        .await
+        .expect("join cov");
+        let cov_wire = &db.bodies()[before];
+        assert_eq!(cov_wire.lines().count(), 1, "{cov_wire}");
+        assert!(cov_wire.len() < COVERAGE_TEXT_MAX_BYTES + 400, "{cov_wire}");
+
+        // 6. premarket_checks_persistence: control-only DEDUP symbol -> "n/a".
+        let before = db.bodies().len();
+        append_premarket_checks(
+            &db.config,
+            &[PremarketCheckRow {
+                day_start_ist_nanos: 1_798_070_400_000_000_000,
+                check_name: "\n\r\t".to_owned(),
+                feed: "dhan",
+                state: "ok",
+                answer: "ok".to_owned(),
+                details: "ok".to_owned(),
+                checked_at_ist_nanos: 1_798_103_107_000_000_000,
+            }],
+        )
+        .await
+        .expect("append premarket");
+        let pm_wire = &db.bodies()[before];
+        assert!(pm_wire.contains("check_name=n/a"), "{pm_wire}");
+
+        // 7. index_membership_changes_persistence: "n/a" fallback + 1,000-row batch chunking.
+        let before = db.bodies().len();
+        let mut changes = Vec::with_capacity(1_005);
+        for i in 0..1_005 {
+            changes.push(IndexMembershipChangeRow {
+                ts_nanos: 1_798_070_400_000_000_000 + i,
+                index_name: if i == 0 {
+                    "\n\t".to_owned()
+                } else {
+                    "NIFTY 50".to_owned()
+                },
+                member_key: if i == 0 {
+                    "\r\n".to_owned()
+                } else {
+                    format!("ISIN{i}")
+                },
+                change: MembershipChange::Joined,
+                exchange_segment: "NSE_EQ",
+                feed: "dhan",
+                isin: String::new(),
+                symbol: String::new(),
+                other_isin: String::new(),
+                other_symbol: String::new(),
+                security_id: None,
+                compared_with: String::new(),
+                file_sha256: String::new(),
+                recorded_at_nanos: 1_798_070_400_000_000_000,
+            });
+        }
+        append_index_membership_changes(&db.config, &changes)
+            .await
+            .expect("membership written");
+        let mem_bodies = db.bodies();
+        let mem_batches: Vec<usize> = mem_bodies[before..]
+            .iter()
+            .map(|b| b.lines().count())
+            .collect();
+        assert_eq!(
+            mem_batches,
+            vec![1_000, 5],
+            "index_membership_changes must chunk into 1,000-row batches"
+        );
+        let first_mem = mem_bodies[before].lines().next().expect("line");
+        assert!(
+            first_mem.contains("index_name=n/a") && first_mem.contains("member_key=n/a"),
+            "{first_mem}"
+        );
+
+        // 8. expiry_scope_audit_persistence: sanitize & cap clock_detail.
+        let cfg = db.config.clone();
+        let before = db.bodies().len();
+        tokio::task::spawn_blocking(move || {
+            let mut w = ExpiryScopeAuditWriter::new(&cfg);
+            let day = 1_798_070_400_000_000_000_i64;
+            w.append_row(&ExpiryScopeRow {
+                checked_at_ist_nanos: day + 1_000,
+                day_ist_nanos: day,
+                feed: Feed::Dhan,
+                verdict: "ok",
+                reason: "none",
+                rows_read: 1,
+                contracts_checked: 1,
+                off_expiry: 0,
+                expired: 0,
+                unlabelled: 0,
+                unknown_underlying: 0,
+                malformed_labels: 0,
+                label_mismatch: 0,
+                unresolved: 0,
+                subscribe_refused: 0,
+                sample_offender: "ok\nsample".to_owned(),
+                clock: ExpiryScopeClock {
+                    verdict: "ok",
+                    late_contracts: 0,
+                    detail: format!("line1\nline2{}", "é".repeat(EXPIRY_SCOPE_SAMPLE_MAX_BYTES)),
+                },
+            })
+            .expect("append expiry scope");
+            w.flush().expect("flush expiry scope");
+        })
+        .await
+        .expect("join expiry");
+        let exp_wire = &db.bodies()[before];
+        assert_eq!(exp_wire.lines().count(), 1, "{exp_wire}");
+        assert!(
+            exp_wire.len() < EXPIRY_SCOPE_SAMPLE_MAX_BYTES + 500,
+            "clock_detail must be capped: len={}",
+            exp_wire.len()
+        );
+
+        // 9. strategy_diary_persistence: columns.len() != values.len() rejected cleanly + NaN omitted.
+        let cfg = db.config.clone();
+        let before = db.bodies().len();
+        tokio::task::spawn_blocking(move || {
+            let mut w = StrategyDiaryWriter::new(&cfg);
+            let cols = vec!["v_a".to_owned(), "v_b".to_owned()];
+            let bad_vals = vec![1.0];
+            let good_vals = vec![1.5, f64::NAN];
+            let bar = StrategyBarRow {
+                ts_ist_nanos: 1_798_070_400_000_000_000,
+                bar_open_ist_nanos: 1_798_070_340_000_000_000,
+                security_id: 13,
+                segment_code: 1,
+                timeframe: "1m",
+                recipe: "orb",
+                recipe_version: 1,
+                engine_commit: "abc123",
+                ready: true,
+                decision: "hold",
+                intents: 0,
+                columns: &cols,
+                values: &bad_vals,
+            };
+            assert!(
+                w.append_bar(&bar).is_err(),
+                "mismatched columns/values length must return Err"
+            );
+            assert_eq!(w.pending(), 0, "failed bar must not advance pending");
+            let good_bar = StrategyBarRow {
+                values: &good_vals,
+                ..bar
+            };
+            w.append_bar(&good_bar).expect("append valid bar");
+            w.flush().expect("flush bar");
+        })
+        .await
+        .expect("join diary");
+        let diary_wire = &db.bodies()[before];
+        assert!(diary_wire.contains("v_a=1.5"), "{diary_wire}");
+        assert!(
+            !diary_wire.contains("v_b="),
+            "NaN bar value omitted: {diary_wire}"
+        );
     }
 }

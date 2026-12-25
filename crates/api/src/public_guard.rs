@@ -107,12 +107,15 @@ impl Default for PublicEndpointLimiter {
 const RATE_LIMITED_TOTAL: &str = "tv_api_rate_limited_total";
 
 /// Every label [`endpoint_label`] can return.
-const ENDPOINT_LABELS: [&str; 6] = [
+const ENDPOINT_LABELS: [&str; 9] = [
     "stats",
     "quote",
     "board",
     "fno_stocks",
     "stock_movers",
+    "chain",
+    "flow",
+    "premarket",
     "other",
 ];
 
@@ -135,7 +138,7 @@ fn path_matches_route(path: &str, route: &str) -> bool {
 
 /// Maps a request path to a STATIC endpoint label for the
 /// `tv_api_rate_limited_total{endpoint}` counter. Total function —
-/// attacker-controlled paths can only ever produce one of six fixed
+/// attacker-controlled paths can only ever produce one of nine fixed
 /// `&'static str` values (no per-request label allocation, no cardinality
 /// explosion).
 fn endpoint_label(path: &str) -> &'static str {
@@ -149,6 +152,12 @@ fn endpoint_label(path: &str) -> &'static str {
         "fno_stocks"
     } else if path_matches_route(path, "/api/stock-movers") {
         "stock_movers"
+    } else if path_matches_route(path, "/chain") {
+        "chain"
+    } else if path_matches_route(path, "/flow") {
+        "flow"
+    } else if path_matches_route(path, "/premarket") {
+        "premarket"
     } else {
         "other"
     }
@@ -235,6 +244,14 @@ mod tests {
         assert_eq!(endpoint_label("/api/board/data"), "board");
         assert_eq!(endpoint_label("/api/fno-stocks"), "fno_stocks");
         assert_eq!(endpoint_label("/api/stock-movers"), "stock_movers");
+        assert_eq!(endpoint_label("/chain"), "chain");
+        assert_eq!(endpoint_label("/chain/NIFTY"), "chain");
+        assert_eq!(endpoint_label("/chain_evil"), "other");
+        assert_eq!(endpoint_label("/flow"), "flow");
+        assert_eq!(endpoint_label("/flow/NIFTY-29Dec2026-24000-CE"), "flow");
+        assert_eq!(endpoint_label("/flow_evil"), "other");
+        assert_eq!(endpoint_label("/premarket"), "premarket");
+        assert_eq!(endpoint_label("/premarket_evil"), "other");
         // Attacker-shaped garbage maps to the fixed "other" label — never
         // an attacker-controlled label value.
         assert_eq!(endpoint_label("/api/quote"), "quote");
@@ -251,6 +268,11 @@ mod tests {
             "/api/board/data",
             "/api/fno-stocks",
             "/api/stock-movers",
+            "/chain",
+            "/chain/NIFTY",
+            "/flow",
+            "/flow/NIFTY-29Dec2026-24000-CE",
+            "/premarket",
             "/anything",
         ] {
             assert!(ENDPOINT_LABELS.contains(&endpoint_label(path)), "{path}");

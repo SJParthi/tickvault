@@ -2810,9 +2810,10 @@ fn test_true_stale_packet_is_still_skipped_by_note_cumulative() {
     assert_eq!(bars, clean);
 }
 
-/// Audit 2026-11-14, finding 2: the fold itself flags a vendor counter
-/// restart as BOTH `stale_packet` and `cumulative_restarted`, which is the
-/// pair `note_cumulative` must read as a restart, not a stale packet.
+/// Audit 2026-11-14, finding 2 / Wave 42: the fold flags a vendor counter
+/// restart with `cumulative_restarted = true` and clears `stale_packet` so the
+/// restarting tick updates `bar.close` and `last_ltp`; `note_cumulative` also
+/// handles `(stale_packet = true, cumulative_restarted = true)` defensively.
 #[test]
 fn test_fold_flags_a_counter_restart_as_stale_and_restarted() {
     use tickvault_common::feed::Feed as TickFeed;
@@ -2838,7 +2839,7 @@ fn test_fold_flags_a_counter_restart_as_stale_and_restarted() {
     }
     let stats = last.expect("three ticks");
     assert!(stats.cumulative_restarted);
-    assert!(stats.stale_packet);
+    assert!(!stats.stale_packet);
 }
 
 // ---------------------------------------------------------------------------
@@ -3728,4 +3729,148 @@ fn test_owner_close_everything_repeats_until_flat_when_volume_is_thin() {
     assert_eq!(sold, 100, "{x:?}");
     assert_eq!(c.net_shares[0], 0);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Wave 42 Critical Financial #2:
+/// Special post-15:30 sessions (e.g. `2026-11-08 14:05–15:40`) and evening
+/// Muhurat sessions (`18:00–19:15`) must NOT silently drop strategy bars,
+/// equity fills/marks, feed-gap watches, opening waits, or mid-session start
+/// taints due to hardcoded `09:15..=15:30` constants.
+#[test]
+fn test_wave42_live_fill_special_and_muhurat_session_windows() {
+    use crate::live_fill::taint::{
+        StreamWatch, TaintRanges, TaintReason, chain_start_taint_in_window,
+    };
+    use crate::live_fill::timing::BookClock;
+
+    // 1. Special post-15:30 session: 14:05–15:40 (50_700..=56_400).
+    //    Bars and NSE_EQ fills after 15:30 (55_800) must flow and fill!
+    let special_open_sod: i64 = 14 * 3600 + 5 * 60; // 50_700 (14:05)
+    let special_close_sod: i64 = 15 * 3600 + 40 * 60; // 56_400 (15:40)
+    let start_special = DAY + 15 * 3600 + 31 * 60; // 15:31 IST (past regular 15:30!)
+    let mut c = LiveFillChain::new(
+        emitting(),
+        setup(true),
+        params(),
+        (DAY + special_open_sod - 600) * NS,
+    )
+    .expect("chain");
+    c.set_session_window_for_test(
+        u32::try_from(special_open_sod).expect("fits"),
+        u32::try_from(special_close_sod).expect("fits"),
+    );
+    assert!(
+        c.bar_in_day_session(start_special, start_special + 60),
+        "15:31–15:32 bar must be inside 14:05–15:40 special session"
+    );
+    let mut f = Feed::new();
+    f.drive(
+        &mut c,
+        (start_special, start_special + 180, 10),
+        |_| 100.0,
+        1_000,
+    );
+    assert!(
+        c.engine().bars.len() >= 2,
+        "strategy must receive bars during 15:31–15:34 on 14:05–15:40 special day, got {}",
+        c.engine().bars.len()
+    );
+    let execs = executions(&f.out);
+    assert!(
+        !execs.is_empty(),
+        "NSE_EQ orders emitted at 15:32+ must fill during 14:05–15:40 special day: {:?}",
+        events(&f.out)
+    );
+
+    // 2. Evening Muhurat session: 18:00–19:15 (64_800..=69_300).
+    let muh_open_sod: i64 = 18 * 3600; // 64_800 (18:00)
+    let muh_close_sod: i64 = 19 * 3600 + 15 * 60; // 69_300 (19:15)
+    let muh_open = DAY + muh_open_sod;
+    let mut cm = LiveFillChain::new(emitting(), setup(true), params(), (muh_open - 600) * NS)
+        .expect("muhurat chain");
+    cm.set_session_window_for_test(
+        u32::try_from(muh_open_sod).expect("fits"),
+        u32::try_from(muh_close_sod).expect("fits"),
+    );
+    let mut fm = Feed::new();
+    fm.drive(&mut cm, (muh_open, muh_open + 180, 10), |_| 100.0, 1_000);
+    assert!(
+        cm.engine().bars.len() >= 2,
+        "strategy must receive bars during 18:00–19:15 Muhurat session, got {}",
+        cm.engine().bars.len()
+    );
+    assert!(
+        !executions(&fm.out).is_empty(),
+        "orders must fill during 18:00–19:15 Muhurat session: {:?}",
+        events(&fm.out)
+    );
+    assert!(
+        !cm.bar_in_day_session(OPEN, OPEN + 60),
+        "09:15–09:16 must NOT count as inside an evening 18:00–19:15 Muhurat session"
+    );
+
+    // 3. BookClock opening wait anchors to 18:00 (not 09:15) on Muhurat days.
+    let clock = BookClock::new_at(&[60], muh_open_sod, 1_000, 2_500);
+    assert_eq!(clock.release_wait_ns(muh_open), 2_500_000_000);
+    assert_eq!(clock.release_wait_ns(OPEN), 1_000_000_000);
+
+    // 4. Mid-session start taint uses active session window:
+    //    - 17:50 (before 18:00 Muhurat open) -> None
+    //    - 18:30 (mid-Muhurat restart) -> Some(taint)
+    assert!(
+        chain_start_taint_in_window(
+            (muh_open - 600) * NS,
+            &[60],
+            muh_open_sod,
+            muh_open_sod,
+            muh_close_sod,
+        )
+        .is_none()
+    );
+    assert!(
+        chain_start_taint_in_window(
+            (muh_open + 1_800) * NS,
+            &[60],
+            muh_open_sod,
+            muh_open_sod,
+            muh_close_sod,
+        )
+        .is_some()
+    );
+
+    // 5. Feed-gap watch (`StreamWatch`) does NOT false-fire at 10:00 on a Muhurat
+    //    day, and DOES detect feed silence during 18:00–19:15!
+    let mut watch = StreamWatch::new();
+    let mut taints = TaintRanges::new();
+    watch.on_pass_in_window(
+        (OPEN + 600) * NS,
+        (OPEN + 600 - DAY) * NS,
+        muh_open_sod,
+        muh_close_sod,
+        &mut taints,
+    );
+    assert_eq!(
+        taints.added()[TaintReason::FeedGap as usize],
+        0,
+        "no false gap before Muhurat 18:00 open"
+    );
+    watch.on_tick_at(
+        0,
+        muh_open + 10,
+        (muh_open + 10) * NS,
+        true,
+        muh_open_sod,
+        &mut taints,
+    );
+    watch.on_pass_in_window(
+        (muh_open + 40) * NS,
+        (muh_open + 40 - DAY) * NS,
+        muh_open_sod,
+        muh_close_sod,
+        &mut taints,
+    );
+    assert!(
+        taints.added()[TaintReason::FeedGap as usize] >= 1,
+        "feed silence inside 18:00–19:15 Muhurat session must record a gap taint"
+    );
 }

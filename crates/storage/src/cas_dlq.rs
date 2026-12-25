@@ -2873,6 +2873,7 @@ mod tests {
             ensured_tables: crate::ilp_table_gate::EnsuredTables::ALL,
         };
         let client = reqwest::Client::builder()
+            .no_proxy()
             .timeout(std::time::Duration::from_secs(5))
             .build()
             .unwrap();
@@ -3155,6 +3156,7 @@ mod tests {
 
         let url = format!("http://{addr}/write?precision=n");
         let client = reqwest::Client::builder()
+            .no_proxy()
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .unwrap();

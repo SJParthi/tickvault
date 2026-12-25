@@ -480,13 +480,13 @@ fn text(value: &str) -> String {
         .collect()
 }
 
-/// SYMBOL text, never empty.
-fn symbol(value: &str) -> String {
+/// SYMBOL text, never empty (borrows without allocating when clean).
+fn symbol(value: &str) -> std::borrow::Cow<'_, str> {
     let clean = sanitize_ilp_symbol(value);
     if clean.is_empty() {
-        STRATEGY_DIARY_NA.to_owned()
+        std::borrow::Cow::Borrowed(STRATEGY_DIARY_NA)
     } else {
-        clean.into_owned()
+        clean
     }
 }
 
@@ -584,11 +584,11 @@ impl StrategyDiaryWriter {
                 .context("feed")?
                 .symbol("mode", "paper")
                 .context("mode")?
-                .symbol("recipe", symbol(&r.recipe))
+                .symbol("recipe", symbol(&r.recipe).as_ref())
                 .context("recipe")?
                 .symbol("segment", segment_text(r.segment_code))
                 .context("segment")?
-                .symbol("symbol", symbol(&r.symbol))
+                .symbol("symbol", symbol(&r.symbol).as_ref())
                 .context("symbol")?;
             if let Some(buy) = r.buy {
                 b.symbol("side", if buy { "BUY" } else { "SELL" })
@@ -656,8 +656,15 @@ impl StrategyDiaryWriter {
     /// Appends one candle row.
     ///
     /// # Errors
-    /// The ILP buffer refused the row (it is taken back out).
+    /// `columns` and `values` differ in length, or the ILP buffer refused the
+    /// row (it is taken back out).
     pub fn append_bar(&mut self, r: &StrategyBarRow<'_>) -> Result<()> {
+        anyhow::ensure!(
+            r.columns.len() == r.values.len(),
+            "strategy_bar_values: columns length ({}) != values length ({})",
+            r.columns.len(),
+            r.values.len()
+        );
         self.whole_row(|b| {
             b.table(STRATEGY_BAR_VALUES_TABLE)
                 .context("table")?
@@ -665,11 +672,11 @@ impl StrategyDiaryWriter {
                 .context("segment")?
                 .symbol("feed", STRATEGY_DIARY_FEED)
                 .context("feed")?
-                .symbol("timeframe", symbol(r.timeframe))
+                .symbol("timeframe", symbol(r.timeframe).as_ref())
                 .context("timeframe")?
-                .symbol("recipe", symbol(r.recipe))
+                .symbol("recipe", symbol(r.recipe).as_ref())
                 .context("recipe")?
-                .symbol("engine_commit", symbol(r.engine_commit))
+                .symbol("engine_commit", symbol(r.engine_commit).as_ref())
                 .context("engine_commit")?
                 .symbol("ready", if r.ready { "yes" } else { "no" })
                 .context("ready")?

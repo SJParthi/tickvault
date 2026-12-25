@@ -920,6 +920,7 @@ async fn self_heal_empty_market_depth_book(
         questdb_config.host, questdb_config.http_port
     );
     let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
         .timeout(std::time::Duration::from_secs(QUESTDB_DDL_TIMEOUT_SECS))
         .build()
     else {
@@ -1458,6 +1459,7 @@ async fn run_depth_ddl(questdb_config: &QuestDbConfig, table: &str, statements: 
         questdb_config.host, questdb_config.http_port
     );
     let client = match reqwest::Client::builder()
+        .no_proxy()
         .timeout(std::time::Duration::from_secs(QUESTDB_DDL_TIMEOUT_SECS))
         .build()
     {

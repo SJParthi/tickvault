@@ -57,6 +57,9 @@ use super::tap::{ChainPacket, PacketKind};
 /// A trade is judged only against a bid and ask that arrived within this many
 /// seconds of it. The measurement is in the module docs.
 pub const BOOK_NEAR_TRADE_SECS: i64 = 2;
+/// A trade stamped further ahead of its arrival than this is not believed
+/// (matches `keeper::FUTURE_TRADE_SKEW_SECS`).
+const FUTURE_TRADE_SKEW_SECS: i64 = 5;
 const NANOS_PER_SEC: i64 = 1_000_000_000;
 const SECS_PER_DAY: i64 = 86_400;
 
@@ -78,6 +81,11 @@ pub struct FlowState {
     minute: FlowMinute,
     /// The day's volume counted so far. `None` until one was heard.
     counted_to: Option<u32>,
+    /// True only after a `Quote`/`Full` packet proved zero volume today
+    /// (`day_volume == 0` or a prior-day trade timestamp), so a restart that
+    /// first saw a `Ticker` or a bad-price/future packet never counts the
+    /// whole day's cumulative volume into one minute.
+    saw_zero_volume: bool,
     covers: Covers,
     /// The arrival minute (IST epoch minutes) `minute` and `covers` are of.
     at: i64,
@@ -139,21 +147,32 @@ impl FlowState {
             self.done = joined(self.done, self.take_open());
             self.at = at;
         }
+        let traded_secs = i64::from(p.trade_ist_secs);
+        let arrived_secs = p.received_ist_ns.div_euclid(NANOS_PER_SEC);
+        // Reject future-skewed trade timestamps before touching `covers` or
+        // `saw_zero_volume` so corrupt wire timestamps cannot poison the baseline.
+        if traded_secs > arrived_secs.saturating_add(FUTURE_TRADE_SKEW_SECS) {
+            return;
+        }
         if self.covers == Covers::Nothing {
             self.covers = Covers::All;
         }
-        let traded_on = i64::from(p.trade_ist_secs).div_euclid(SECS_PER_DAY);
-        let arrived_on = p
-            .received_ist_ns
-            .div_euclid(SECS_PER_DAY.saturating_mul(NANOS_PER_SEC));
-        // Its newest trade is of another day: it has not traded today.
+        let traded_on = traded_secs.div_euclid(SECS_PER_DAY);
+        let arrived_on = arrived_secs.div_euclid(SECS_PER_DAY);
+        // Its newest trade is of an earlier day: it has not traded today.
         if traded_on != arrived_on {
+            if traded_on < arrived_on {
+                self.saw_zero_volume = true;
+            }
             return;
+        }
+        if p.day_volume == 0 {
+            self.saw_zero_volume = true;
         }
         let from = match self.counted_to {
             Some(n) => n,
-            // Heard earlier today, before its first trade: all of it is new.
-            None if before.updated_ist_ns.is_some() && before.last_trade_ist_secs.is_none() => 0,
+            // Heard earlier today on a Quote/Full before its first trade: all of it is new.
+            None if self.saw_zero_volume => 0,
             // The first we hear of it: what came before cannot be placed.
             None => {
                 self.counted_to = Some(p.day_volume);
@@ -212,3 +231,45 @@ impl FlowState {
 #[cfg(test)]
 #[path = "flow_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wave42_tests {
+    use super::super::fixture::{NS, packet, ten};
+    use super::*;
+
+    #[test]
+    fn test_wave42_restart_bad_ticker_and_future_packet_never_dump_session_volume() {
+        let mut flow = FlowState::default();
+        // Simulate mid-day restart where Reading saw a Ticker with bad price or
+        // future trade time (`updated_ist_ns = Some`, `last_trade_ist_secs = None`).
+        let mut bad_ticker = packet(1, ten() + 60, f32::NAN, 0);
+        bad_ticker.kind = PacketKind::Ticker;
+        bad_ticker.received_ist_ns = ten() * NS;
+        flow.note(&Reading::default(), &bad_ticker);
+
+        let reading_after_bad_ticker = Reading {
+            updated_ist_ns: Some(ten() * NS),
+            last_trade_ist_secs: None,
+            day_volume: None,
+            ..Reading::default()
+        };
+        // A future-skewed Quote packet (> +5s ahead of receipt) must also be ignored
+        // and must NOT set `saw_zero_volume`.
+        let mut future_quote = packet(1, ten() + 30, 100.0, 0);
+        future_quote.received_ist_ns = ten() * NS;
+        flow.note(&reading_after_bad_ticker, &future_quote);
+
+        // Now the real Quote arrives with cumulative day volume = 500,000.
+        // Without `saw_zero_volume`, it MUST baseline at 500,000 (Part) instead of
+        // dumping 500,000 shares into 1 minute!
+        let real_quote = packet(1, ten() + 1, 100.0, 500_000);
+        flow.note(&reading_after_bad_ticker, &real_quote);
+        assert_eq!(flow.close_minute(ten()), Err(Unknown::NotWorkedOut));
+
+        // Subsequent real trade adds only the 65-share delta.
+        let next_quote = packet(1, ten() + 2, 100.5, 500_065);
+        flow.note(&reading_after_bad_ticker, &next_quote);
+        let m = flow.close_minute(ten()).expect("delta counted cleanly");
+        assert_eq!(m.total(), 65);
+    }
+}

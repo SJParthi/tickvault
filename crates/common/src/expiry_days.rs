@@ -137,27 +137,51 @@ impl ListedExpiries {
     }
 
     /// The weekday more than half of the real expiries fall on; `None` with
-    /// no such weekday.
+    /// no such weekday. Zero-alloc O(n) stack histogram.
     #[must_use]
     pub fn usual_weekday(&self) -> Option<Weekday> {
-        let days: Vec<Weekday> = self
-            .legs
+        const WEEKDAYS: [Weekday; 7] = [
+            Weekday::Mon,
+            Weekday::Tue,
+            Weekday::Wed,
+            Weekday::Thu,
+            Weekday::Fri,
+            Weekday::Sat,
+            Weekday::Sun,
+        ];
+        let mut counts = [0usize; 7];
+        let mut total = 0usize;
+        for (&ymd, &legs) in &self.legs {
+            if legs < MIN_LEGS_FOR_A_REAL_EXPIRY {
+                continue;
+            }
+            let Some(date) = date_of_ymd(ymd) else {
+                continue;
+            };
+            let idx = usize::try_from(date.weekday().num_days_from_monday()).unwrap_or(0);
+            if let Some(slot) = counts.get_mut(idx) {
+                *slot = slot.saturating_add(1);
+                total = total.saturating_add(1);
+            }
+        }
+        counts
             .iter()
-            .filter(|(_, legs)| **legs >= MIN_LEGS_FOR_A_REAL_EXPIRY)
-            .filter_map(|(ymd, _)| date_of_ymd(*ymd))
-            .map(|d| d.weekday())
-            .collect();
-        days.iter()
-            .copied()
-            .find(|w| days.iter().filter(|d| *d == w).count() * 2 > days.len())
+            .enumerate()
+            .find(|&(_, &c)| c.saturating_mul(2) > total)
+            .and_then(|(i, _)| WEEKDAYS.get(i).copied())
     }
 }
 
+/// Maximum calendar-day span `sessions_left` will walk (bounded so even an
+/// extreme multi-century calendar cannot loop unboundedly; any span above
+/// `2 * u16::MAX` days cannot fit a `u16` session count).
+const MAX_SESSIONS_LEFT_SPAN_DAYS: i64 = 131_070;
+
 /// Trading sessions from `today` (exclusive) to `expiry` (inclusive), 0 on or
 /// after the expiry day. Muhurat dates count, as brutex counts its special
-/// sessions. `None` when the holiday calendar ends before the expiry: a
-/// weekday past its last listed year is not known to be a session. O(days),
-/// at most what the calendar covers.
+/// sessions. `None` when the holiday calendar does not cover `(today, expiry]`:
+/// a weekday outside listed years is not known to be a session. O(days),
+/// bounded to covered calendar years.
 #[must_use]
 pub fn sessions_left(
     calendar: &TradingCalendar,
@@ -170,10 +194,17 @@ pub fn sessions_left(
     if calendar.coverage_end_date()? < expiry {
         return None;
     }
-    let count = today
+    let start = today.succ_opt()?;
+    if !calendar.covers_year_range(start, expiry) {
+        return None;
+    }
+    let span = expiry.signed_duration_since(today).num_days();
+    if span > MAX_SESSIONS_LEFT_SPAN_DAYS {
+        return None;
+    }
+    let count = start
         .iter_days()
-        .skip(1)
-        .take_while(|d| *d <= expiry)
+        .take(usize::try_from(span).ok()?)
         .filter(|d| calendar.is_session_day(*d))
         .count();
     u16::try_from(count).ok()
@@ -202,15 +233,19 @@ pub fn last_weekday_of_month(day: NaiveDate, weekday: Weekday) -> Option<NaiveDa
 const MAX_CLOSED_RUN_DAYS: usize = 14;
 
 /// `day` when the exchange trades that day, else the trading day before it:
-/// where an expiry goes when a holiday takes its day. `None` past the
-/// calendar's last listed year, or with no trading day in two weeks.
+/// where an expiry goes when a holiday takes its day. `None` outside the
+/// calendar's covered years, or with no trading day in two weeks.
 #[must_use]
 pub fn trading_day_on_or_before(calendar: &TradingCalendar, day: NaiveDate) -> Option<NaiveDate> {
     if calendar.coverage_end_date()? < day {
         return None;
     }
+    if calendar.coverage_start_date()? > day {
+        return None;
+    }
     std::iter::successors(Some(day), NaiveDate::pred_opt)
         .take(MAX_CLOSED_RUN_DAYS)
+        .take_while(|d| calendar.covers_year(*d))
         .find(|d| calendar.is_trading_day(*d))
 }
 
@@ -246,6 +281,9 @@ pub fn expiry_shift(calendar: &TradingCalendar, listed: NaiveDate, usual: Weekda
         return ExpiryShift::NotKnown;
     };
     if calendar.coverage_end_date().is_none_or(|end| end < planned) {
+        return ExpiryShift::NotKnown;
+    }
+    if !calendar.covers_year_range(listed, planned) {
         return ExpiryShift::NotKnown;
     }
     match trading_day_on_or_before(calendar, planned) {
@@ -514,5 +552,81 @@ mod tests {
             }
             prop_assert!(!l.is_monthly(at) || expiries.contains(&at));
         }
+    }
+
+    #[test]
+    fn test_wave42_expiry_days_lower_bound_and_o1_usual_weekday() {
+        let c = calendar();
+        let start = c.coverage_start_date().expect("covered start");
+        let end = c.coverage_end_date().expect("covered end");
+        let before_start = start.pred_opt().expect("day before start");
+        let after_end = end.succ_opt().expect("day after end");
+
+        // H7 lower-bound O(1) rejection: dates predating calendar coverage
+        // (including NaiveDate::MIN) return None / NotKnown cleanly in O(1)
+        // instead of iterating millions of days.
+        assert_eq!(sessions_left(&c, NaiveDate::MIN, end), None);
+        assert_eq!(sessions_left(&c, d(1970, 1, 1), end), None);
+        assert_eq!(
+            sessions_left(&c, before_start.pred_opt().expect("two days before"), start),
+            None
+        );
+        // `today == before_start` is exclusive, so `(before_start, start]` starts at `start`.
+        assert!(sessions_left(&c, before_start, start).is_some());
+        assert_eq!(trading_day_on_or_before(&c, before_start), None);
+        assert_eq!(trading_day_on_or_before(&c, NaiveDate::MIN), None);
+        assert_eq!(
+            expiry_shift(&c, before_start, Weekday::Tue),
+            ExpiryShift::NotKnown
+        );
+        assert_eq!(
+            expiry_shift(&c, NaiveDate::MIN, Weekday::Tue),
+            ExpiryShift::NotKnown
+        );
+
+        // Kill live mutation run 51698602121 mutant #1 (expiry_days.rs:209 `<` vs `<=`
+        // in `trading_day_on_or_before`): at exact `day == coverage_end_date()`,
+        // `<` is false so a valid trading day is returned, whereas `<=` returns None.
+        let on_end = trading_day_on_or_before(&c, end);
+        assert!(
+            on_end.is_some(),
+            "exact coverage_end_date ({end}) must be covered, not rejected as past end"
+        );
+        if c.is_trading_day(end) {
+            assert_eq!(on_end, Some(end));
+        }
+        assert_eq!(trading_day_on_or_before(&c, after_end), None);
+
+        // Kill live mutation run 51698602121 mutant #2 (expiry_days.rs:248 `<` vs `<=`
+        // in `expiry_shift`): when `planned == coverage_end_date()`, `end < planned`
+        // is false so `expiry_shift` resolves (Usual on a trading end date, or
+        // Unexplained if closed), NEVER `NotKnown`!
+        let end_shift = expiry_shift(&c, end, end.weekday());
+        assert_ne!(
+            end_shift,
+            ExpiryShift::NotKnown,
+            "exact planned == coverage_end_date ({end}) must NOT return NotKnown"
+        );
+        if c.is_trading_day(end) {
+            assert_eq!(end_shift, ExpiryShift::Usual);
+        }
+        assert_eq!(
+            expiry_shift(&c, after_end, after_end.weekday()),
+            ExpiryShift::NotKnown
+        );
+
+        // Zero-alloc O(n) stack-histogram `usual_weekday` across every weekday,
+        // strict-majority boundary (50% tie -> None, >50% -> Some), and thin dates ignored.
+        let tie = listed(&[(20_261_229, 8), (20_261_230, 8)]); // Tue + Wed = 1/2 each
+        assert_eq!(tie.usual_weekday(), None);
+        let majority = listed(&[
+            (20_261_228, 3), // thin Mon, ignored
+            (20_261_229, 8), // Tue
+            (20_270_105, 8), // Tue
+            (20_261_230, 8), // Wed
+            (99_999_999, 8), // invalid ymd, ignored
+        ]);
+        assert_eq!(majority.usual_weekday(), Some(Weekday::Tue));
+        assert_eq!(ListedExpiries::default().usual_weekday(), None);
     }
 }

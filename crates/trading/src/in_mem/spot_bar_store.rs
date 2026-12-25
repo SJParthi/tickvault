@@ -228,8 +228,28 @@ impl TfRing {
     }
 
     /// Upsert one bar by bucket ts, keeping the ring sorted ascending.
+    /// O(1) fast path for monotonic live appends and latest-bar amendments.
     fn upsert(&mut self, bar: RamBar) -> UpsertOutcome {
         let ts = bar.bucket_start_ist_secs;
+        if let Some(last) = self.bars.back_mut() {
+            if ts > last.bucket_start_ist_secs {
+                if self.bars.len() == self.capacity {
+                    self.bars.pop_front();
+                }
+                self.bars.push_back(bar);
+                return UpsertOutcome::Appended;
+            }
+            if ts == last.bucket_start_ist_secs {
+                *last = bar;
+                return UpsertOutcome::Replaced;
+            }
+        } else {
+            if self.capacity == 0 {
+                return UpsertOutcome::DroppedOverWindow;
+            }
+            self.bars.push_back(bar);
+            return UpsertOutcome::Appended;
+        }
         match self
             .bars
             .binary_search_by(|b| b.bucket_start_ist_secs.cmp(&ts))
@@ -575,7 +595,10 @@ impl SpotBarStore {
             return 0;
         };
         let rings = slot.rings.read();
-        let ring = &rings[TfIndex::M1.as_ordinal()];
+        Self::ring_depth_days(&rings[TfIndex::M1.as_ordinal()])
+    }
+
+    fn ring_depth_days(ring: &TfRing) -> u32 {
         let mut days = 0u32;
         let mut last_day = u32::MAX;
         for bar in ring.bars.iter() {
@@ -624,8 +647,8 @@ impl SpotBarStore {
                         (ring.capacity as u64) * (core::mem::size_of::<RamBar>() as u64);
                 }
             }
+            let depth = Self::ring_depth_days(&rings[TfIndex::M1.as_ordinal()]);
             drop(rings);
-            let depth = self.depth_days(slot.key);
             if depth < min_depth_days_per_feed[feed_idx] {
                 min_depth_days_per_feed[feed_idx] = depth;
             }
@@ -1496,5 +1519,45 @@ mod tests {
 
         store.append_sealed(key(), TfIndex::M1, bar(DAY0 + 86_400 + 33_300, 102.0));
         assert_eq!(store.depth_days(key()), 2);
+    }
+
+    #[test]
+    fn test_wave42_spot_bar_store_o1_upsert_and_stats_depth() {
+        let store = SpotBarStore::new(5);
+        // Append monotonic bars (O(1) back fast path), then overwrite back in place (O(1)),
+        // then insert an out-of-order historical bar (binary-search path).
+        store.append_sealed(key(), TfIndex::M1, bar(DAY0 + 33_300, 100.0));
+        store.append_sealed(key(), TfIndex::M1, bar(DAY0 + 33_360, 101.0));
+        store.append_sealed(key(), TfIndex::M1, bar(DAY0 + 33_360, 101.5)); // O(1) replace back
+        store.append_sealed(key(), TfIndex::M1, bar(DAY0 + 33_240, 99.0)); // out-of-order insert
+        store.append_sealed(key(), TfIndex::M1, bar(DAY0 + 86_400 + 33_300, 105.0));
+
+        assert_eq!(
+            store
+                .bar_at(key(), TfIndex::M1, DAY0 + 33_360)
+                .map(|b| b.close),
+            Some(101.5)
+        );
+        assert_eq!(
+            store
+                .bar_at(key(), TfIndex::M1, DAY0 + 33_240)
+                .map(|b| b.close),
+            Some(99.0)
+        );
+        let stats = store.stats();
+        assert_eq!(stats.slots, 1);
+        assert_eq!(
+            stats.min_depth_days_per_feed[key().feed.index()],
+            store.depth_days(key())
+        );
+        assert_eq!(stats.min_depth_days_per_feed[key().feed.index()], 2);
+
+        // Zero-capacity TfRing::upsert must safely no-op without panicking.
+        let mut zero_ring = TfRing::new(0);
+        assert_eq!(
+            zero_ring.upsert(bar(DAY0 + 33_300, 100.0)),
+            UpsertOutcome::DroppedOverWindow
+        );
+        assert!(zero_ring.bars.is_empty());
     }
 }

@@ -2226,6 +2226,12 @@ fn receipt_ist_nanos(received_at_nanos: i64) -> i64 {
 /// no allocation.
 #[inline]
 pub fn close_field_is_todays(tick: &ParsedTick) -> bool {
+    close_field_is_todays_with(tick, tickvault_common::muhurat::current())
+}
+
+#[inline]
+// TEST-EXEMPT: tested by test_wave42_candle_session_atomic_cache_and_muhurat_close
+pub(crate) fn close_field_is_todays_with(tick: &ParsedTick, muhurat_active: bool) -> bool {
     if tick.last_traded_price.to_bits() != tick.day_close.to_bits() {
         return false;
     }
@@ -2233,8 +2239,136 @@ pub fn close_field_is_todays(tick: &ParsedTick) -> bool {
     let own = u32::try_from(receipt / 86_400)
         .ok()
         .and_then(tickvault_common::market_hours::own_session_on_ist_day);
-    let over = own.map_or(CAS_WINDOW_CLOSE_SECS_OF_DAY_IST, |(_, end)| end);
+    let over = match own {
+        Some((_, end)) => end,
+        None if muhurat_active => tickvault_common::constants::MUHURAT_PERSIST_END_SECS_OF_DAY_IST,
+        None => CAS_WINDOW_CLOSE_SECS_OF_DAY_IST,
+    };
     receipt % 86_400 >= i64::from(over)
+}
+
+/// How long before the candle session open a boot may still be dialling its
+/// sockets when the session opens (5 minutes).
+pub(crate) const PRE_OPEN_DIAL_WINDOW_SECS: u32 = 300;
+
+/// Packed per-IST-day cache for [`effective_candle_session_open_secs_of_day`]:
+/// `(ist_day + 1)` in top 28 bits, `own_session_start` (`0` = None, else
+/// `start + 1`) in middle 18 bits, `installed_muhurat_start` (`0` = None, else
+/// `start + 1`) in low 18 bits. Eliminates per-tick `DateTime::from_timestamp`
+/// and calendar `HashMap` lookups on every seeding and sealed bar.
+static CANDLE_SESSION_OPEN_CACHE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+const SESSION_OPEN_FIELD_BITS: u32 = 18;
+const SESSION_OPEN_FIELD_MASK: u64 = (1u64 << SESSION_OPEN_FIELD_BITS) - 1;
+
+pub(crate) const fn pack_session_open(
+    ist_day: u32,
+    own_start: Option<u32>,
+    muhurat_start: Option<u32>,
+) -> Option<u64> {
+    let day = ist_day as u64 + 1;
+    let own_enc = match own_start {
+        Some(s) => s as u64 + 1,
+        None => 0,
+    };
+    let muh_enc = match muhurat_start {
+        Some(s) => s as u64 + 1,
+        None => 0,
+    };
+    if day >> 28 != 0 || (own_enc | muh_enc) >> SESSION_OPEN_FIELD_BITS != 0 {
+        return None;
+    }
+    Some((day << (2 * SESSION_OPEN_FIELD_BITS)) | (own_enc << SESSION_OPEN_FIELD_BITS) | muh_enc)
+}
+
+pub(crate) const fn unpack_session_open(
+    held: u64,
+    ist_day: u32,
+) -> Option<(Option<u32>, Option<u32>)> {
+    if held >> (2 * SESSION_OPEN_FIELD_BITS) != ist_day as u64 + 1 {
+        return None;
+    }
+    let own_enc = (held >> SESSION_OPEN_FIELD_BITS) & SESSION_OPEN_FIELD_MASK;
+    let muh_enc = held & SESSION_OPEN_FIELD_MASK;
+    // APPROVED: both fields fit within 18 bits (< 262,144).
+    #[allow(clippy::cast_possible_truncation)]
+    let own = if own_enc == 0 {
+        None
+    } else {
+        Some((own_enc - 1) as u32)
+    };
+    // APPROVED: muh_enc fits within 18 bits (< 262,144).
+    #[allow(clippy::cast_possible_truncation)]
+    let muh = if muh_enc == 0 {
+        None
+    } else {
+        Some((muh_enc - 1) as u32)
+    };
+    Some((own, muh))
+}
+
+#[cold]
+fn load_candle_session_open_for_day(ist_day: u32) -> (Option<u32>, Option<u32>) {
+    let day_start_secs = i64::from(ist_day) * 86_400;
+    let Some(date) = chrono::DateTime::from_timestamp(day_start_secs, 0).map(|dt| dt.date_naive())
+    else {
+        return (None, None);
+    };
+    if tickvault_common::market_hours::installed_calendar_session_day(date).is_none() {
+        return (None, None);
+    }
+    let own = tickvault_common::market_hours::own_session_on_ist_day(ist_day).map(|(s, _)| s);
+    let muh = tickvault_common::market_hours::installed_muhurat_session_secs(date).map(|(s, _)| s);
+    if let Some(packed) = pack_session_open(ist_day, own, muh) {
+        CANDLE_SESSION_OPEN_CACHE.store(packed, std::sync::atomic::Ordering::Relaxed);
+    }
+    (own, muh)
+}
+
+/// Pure resolver for [`effective_candle_session_open_secs_of_day`]:
+/// - On a special day whose own session replaces the regular hours
+///   (`own_session_start = Some(start)`), returns `start` immediately.
+/// - On a regular trading day that also hosts an evening Muhurat session
+///   (`own_session_start = None`), keeps the regular `09:15` open throughout
+///   the day session so mid-session restarts remain suppressed, and switches
+///   to the evening open only once past `18:00 - PRE_OPEN_DIAL_WINDOW_SECS`.
+#[inline]
+pub(crate) fn effective_candle_session_open_secs_with(
+    ist_secs: u32,
+    own_session_start: Option<u32>,
+    installed_muhurat_start: Option<u32>,
+    muhurat_flag: bool,
+) -> u32 {
+    if let Some(start_secs) = own_session_start {
+        return start_secs;
+    }
+    let evening_gate = tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
+        .saturating_sub(PRE_OPEN_DIAL_WINDOW_SECS);
+    if ist_secs % 86_400 >= evening_gate {
+        if let Some(start_secs) = installed_muhurat_start {
+            return start_secs;
+        }
+        if muhurat_flag {
+            return tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST;
+        }
+    }
+    crate::candles::tf_index::CANDLE_SESSION_OPEN_SECS_OF_DAY_IST
+}
+
+/// Effective candle session open (seconds of IST day) for `ist_secs`, backed
+/// by [`CANDLE_SESSION_OPEN_CACHE`] (O(1) atomic load, zero allocation).
+#[inline]
+pub(crate) fn effective_candle_session_open_secs_of_day(ist_secs: u32) -> u32 {
+    let ist_day = ist_secs / 86_400;
+    let held = CANDLE_SESSION_OPEN_CACHE.load(std::sync::atomic::Ordering::Relaxed);
+    let (own, muh) = unpack_session_open(held, ist_day)
+        .unwrap_or_else(|| load_candle_session_open_for_day(ist_day));
+    effective_candle_session_open_secs_with(
+        ist_secs,
+        own,
+        muh,
+        tickvault_common::muhurat::current(),
+    )
 }
 
 /// Builds the state of a bucket being opened by `tick`.
@@ -6585,5 +6719,315 @@ mod open_bucket_ordering_tests {
         assert!((snap.close - 101.0).abs() < 1e-6);
         assert_eq!(snap.volume, 35);
         assert_eq!(snap.net_volume(), Some(35));
+    }
+
+    #[test]
+    fn test_wave42_volume_restart_clears_stale_and_updates_ltp() {
+        use crate::candles::MultiTfAggregator;
+        use crate::candles::low_counter::LOW_COUNTER_RUN_LIMIT;
+        use tickvault_common::feed::Feed;
+
+        // Session open on a trading day (IST epoch secs).
+        const BASE_DAY: u32 = 20_500 * 86_400;
+        const OPEN: u32 = BASE_DAY + 33_300; // 09:15:00 IST
+
+        // Part A: Large drop >= CUMULATIVE_RESTART_DROP_FLOOR (1 << 31).
+        let mut agg = MultiTfAggregator::new(FeedStrategy::DEFAULT);
+        let mk = |sec: u32, ltp: f32, vol: u32| ParsedTick {
+            security_id: 7001,
+            exchange_segment_code: 2,
+            exchange_timestamp: sec,
+            last_traded_price: ltp,
+            volume: vol,
+            day_open: 100.0,
+            day_high: ltp.max(100.0),
+            day_low: ltp.min(100.0),
+            ..Default::default()
+        };
+
+        // Tick 1 (M1 bucket #1): high day cumulative volume (3_000_000_000) at LTP 100.0.
+        let s1 = agg.consume_tick(
+            Feed::Dhan,
+            &mk(OPEN + 1, 100.0, 3_000_000_000),
+            None,
+            |_, _, _, _, _| {},
+        );
+        assert!(!s1.stale_packet);
+        assert!(!s1.cumulative_restarted);
+
+        // Tick 2 (M1 bucket #2): +100 vol at LTP 105.0 (BUY +100 -> bucket volume = 100).
+        let s2_open = agg.consume_tick(
+            Feed::Dhan,
+            &mk(OPEN + 61, 105.0, 3_000_000_100),
+            None,
+            |_, _, _, _, _| {},
+        );
+        assert!(!s2_open.stale_packet);
+
+        // Tick 3 (same M1 bucket #2): volume wraps/restarts to 500 at LTP 120.0 (drop >= 2^31).
+        let s2 = agg.consume_tick(
+            Feed::Dhan,
+            &mk(OPEN + 65, 120.0, 500),
+            None,
+            |_, _, _, _, _| {},
+        );
+        assert!(
+            s2.cumulative_restarted,
+            "large drop >= 2^31 must trigger restart"
+        );
+        assert!(
+            !s2.stale_packet,
+            "restarting tick must clear effective stale_packet"
+        );
+        let snap2 = agg
+            .snapshot(Feed::Dhan, 7001, 2, TfIndex::M1)
+            .expect("open M1 bar");
+        assert!(
+            (snap2.close - 120.0).abs() < 1e-6,
+            "restart tick must update bar close to post-restart LTP, got {}",
+            snap2.close
+        );
+
+        // Tick 4: LTP drops to 115.0 (below 120.0, ABOVE pre-restart 105.0) with +40 vol.
+        // Because slot.last_ltp was updated to 120.0 on restart, 115.0 < 120.0 MUST classify
+        // as SELL (-40 -> net +100 - 40 = +60), NOT BUY (+140 from stale 105.0)!
+        let s3 = agg.consume_tick(
+            Feed::Dhan,
+            &mk(OPEN + 70, 115.0, 540),
+            None,
+            |_, _, _, _, _| {},
+        );
+        assert!(!s3.stale_packet);
+        let snap3 = agg
+            .snapshot(Feed::Dhan, 7001, 2, TfIndex::M1)
+            .expect("open M1 bar");
+        assert_eq!(
+            snap3.volume, 140,
+            "open bucket must rebase and count 100 + 40"
+        );
+        assert_eq!(
+            snap3.net_volume(),
+            Some(60),
+            "post-restart tick 115 < 120 must classify as SELL (-40) using updated last_ltp"
+        );
+
+        // Part B: Low-counter sustained restart (< 2^31 drop across LOW_COUNTER_RUN_LIMIT distinct secs).
+        let mut agg_low = MultiTfAggregator::new(FeedStrategy::DEFAULT);
+        let _ = agg_low.consume_tick(
+            Feed::Dhan,
+            &mk(OPEN + 1, 200.0, 10_000),
+            None,
+            |_, _, _, _, _| {},
+        );
+        // Open M1 bucket #2 with +50 BUY at 205.0.
+        let _ = agg_low.consume_tick(
+            Feed::Dhan,
+            &mk(OPEN + 61, 205.0, 10_050),
+            None,
+            |_, _, _, _, _| {},
+        );
+        for i in 1..u32::from(LOW_COUNTER_RUN_LIMIT) {
+            let st = agg_low.consume_tick(
+                Feed::Dhan,
+                &mk(OPEN + 61 + i, 210.0, 100 + i),
+                None,
+                |_, _, _, _, _| {},
+            );
+            assert!(st.stale_packet, "pre-reanchor packet #{i} remains stale");
+            assert!(!st.cumulative_restarted);
+        }
+        // Tick #32 triggers low-counter re-anchor at LTP 250.0, cum 200.
+        let reanchor_sec = OPEN + 61 + u32::from(LOW_COUNTER_RUN_LIMIT);
+        let st_re = agg_low.consume_tick(
+            Feed::Dhan,
+            &mk(reanchor_sec, 250.0, 200),
+            None,
+            |_, _, _, _, _| {},
+        );
+        assert!(st_re.cumulative_restarted);
+        assert!(
+            !st_re.stale_packet,
+            "low-counter re-anchor tick must clear effective stale_packet"
+        );
+        let snap_re = agg_low
+            .snapshot(Feed::Dhan, 7001, 2, TfIndex::M1)
+            .expect("open M1 bar after low-counter re-anchor");
+        assert!(
+            (snap_re.close - 250.0).abs() < 1e-6,
+            "low-counter re-anchor must update close to 250.0, got {}",
+            snap_re.close
+        );
+        // Next tick at 240.0 (< 250.0, > pre-restart 205.0) with +25 vol classifies as SELL (-25).
+        let st_next = agg_low.consume_tick(
+            Feed::Dhan,
+            &mk(reanchor_sec + 1, 240.0, 225),
+            None,
+            |_, _, _, _, _| {},
+        );
+        assert!(!st_next.stale_packet);
+        let snap_next = agg_low
+            .snapshot(Feed::Dhan, 7001, 2, TfIndex::M1)
+            .expect("open M1 bar");
+        assert_eq!(snap_next.volume, 75);
+        assert_eq!(snap_next.net_volume(), Some(25));
+    }
+
+    #[test]
+    fn test_wave42_candle_session_atomic_cache_and_muhurat_close() {
+        use crate::candles::tf_index::CANDLE_SESSION_OPEN_SECS_OF_DAY_IST;
+        use tickvault_common::constants::{
+            MUHURAT_PERSIST_END_SECS_OF_DAY_IST, MUHURAT_PERSIST_START_SECS_OF_DAY_IST,
+        };
+        const IST_OFFSET_SECS: i64 = 19_800;
+
+        // 1. Packed AtomicU64 cache codec round-trip + mismatch + overflow guards.
+        for (day, own, muh) in [
+            (0_u32, None, None),
+            (20_500, Some(0), Some(0)),
+            (20_500, Some(33_300), Some(64_800)),
+            (20_500, None, Some(65_700)),
+            ((1_u32 << 28) - 2, Some(86_399), Some(86_399)),
+        ] {
+            let packed = pack_session_open(day, own, muh).expect("valid inputs must pack");
+            assert_eq!(unpack_session_open(packed, day), Some((own, muh)));
+            assert_eq!(unpack_session_open(packed, day.wrapping_add(1)), None);
+        }
+        assert_eq!(pack_session_open(1 << 28, None, None), None);
+        assert_eq!(pack_session_open(20_500, Some(1 << 18), None), None);
+        assert_eq!(pack_session_open(20_500, None, Some(1 << 18)), None);
+
+        // 2. Mid-session suppression on a regular trading day that also has an evening Muhurat:
+        // must stay on 09:15 during regular hours and switch only at 18:00 - PRE_OPEN_DIAL_WINDOW_SECS.
+        let day_base: u32 = 20_500 * 86_400;
+        let evening_gate = MUHURAT_PERSIST_START_SECS_OF_DAY_IST - PRE_OPEN_DIAL_WINDOW_SECS;
+        assert_eq!(
+            effective_candle_session_open_secs_with(day_base + 37_800, None, Some(65_700), true),
+            CANDLE_SESSION_OPEN_SECS_OF_DAY_IST,
+            "10:30 IST mid-session must NOT adopt evening Muhurat open"
+        );
+        assert_eq!(
+            effective_candle_session_open_secs_with(
+                day_base + evening_gate - 1,
+                None,
+                Some(65_700),
+                true,
+            ),
+            CANDLE_SESSION_OPEN_SECS_OF_DAY_IST,
+            "one second before evening dial window must still use regular 09:15 open"
+        );
+        assert_eq!(
+            effective_candle_session_open_secs_with(
+                day_base + evening_gate,
+                None,
+                Some(65_700),
+                true,
+            ),
+            65_700,
+            "at 18:00 - PRE_OPEN_DIAL_WINDOW_SECS must switch to installed evening Muhurat open"
+        );
+        assert_eq!(
+            effective_candle_session_open_secs_with(day_base + evening_gate, None, None, true),
+            MUHURAT_PERSIST_START_SECS_OF_DAY_IST,
+            "without calendar times, muhurat_flag switches to default 18:00 open at evening gate"
+        );
+        // Own-session special day (e.g. afternoon 13:45 Muhurat) always uses its own open.
+        assert_eq!(
+            effective_candle_session_open_secs_with(day_base + 36_000, Some(49_500), None, false),
+            49_500
+        );
+        // Hot-path cache wrapper returns deterministic results across repeated calls.
+        let first = effective_candle_session_open_secs_of_day(day_base + 37_800);
+        let second = effective_candle_session_open_secs_of_day(day_base + 37_860);
+        assert_eq!(first, second);
+
+        // 3. close_field_is_todays_with uses MUHURAT_PERSIST_END_SECS_OF_DAY_IST (19:30)
+        // when muhurat_active is true and own_session_on_ist_day is None.
+        let make_tick_at_ist_sod = |sod_secs: i64, ltp: f32, day_close: f32| {
+            let utc_secs = i64::from(day_base) + sod_secs - IST_OFFSET_SECS;
+            ParsedTick {
+                last_traded_price: ltp,
+                day_close,
+                received_at_nanos: utc_secs * 1_000_000_000,
+                ..Default::default()
+            }
+        };
+        let t_1539 = make_tick_at_ist_sod(
+            i64::from(CAS_WINDOW_CLOSE_SECS_OF_DAY_IST) - 1,
+            100.0,
+            100.0,
+        );
+        let t_1540 =
+            make_tick_at_ist_sod(i64::from(CAS_WINDOW_CLOSE_SECS_OF_DAY_IST), 100.0, 100.0);
+        let t_1929 = make_tick_at_ist_sod(
+            i64::from(MUHURAT_PERSIST_END_SECS_OF_DAY_IST) - 1,
+            100.0,
+            100.0,
+        );
+        let t_1930 =
+            make_tick_at_ist_sod(i64::from(MUHURAT_PERSIST_END_SECS_OF_DAY_IST), 100.0, 100.0);
+        let t_mismatch =
+            make_tick_at_ist_sod(i64::from(MUHURAT_PERSIST_END_SECS_OF_DAY_IST), 100.0, 99.5);
+
+        assert!(!close_field_is_todays_with(&t_1539, false));
+        assert!(close_field_is_todays_with(&t_1540, false));
+        assert!(
+            !close_field_is_todays_with(&t_1540, true),
+            "at 15:40 on a Muhurat day, day_close must NOT be treated as today's final close"
+        );
+        assert!(!close_field_is_todays_with(&t_1929, true));
+        assert!(
+            close_field_is_todays_with(&t_1930, true),
+            "at 19:30 MUHURAT_PERSIST_END_SECS_OF_DAY_IST, close_field_is_todays must flip true"
+        );
+        assert!(!close_field_is_todays_with(&t_mismatch, true));
+    }
+
+    #[test]
+    fn test_effective_candle_session_open_secs_with_boundary_zero_max_and_evening_gate() {
+        let evening_gate = tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
+            .saturating_sub(PRE_OPEN_DIAL_WINDOW_SECS);
+        // Zero and u32::MAX timestamps stay bounded and valid without panic.
+        assert_eq!(
+            effective_candle_session_open_secs_with(0, None, None, false),
+            crate::candles::tf_index::CANDLE_SESSION_OPEN_SECS_OF_DAY_IST
+        );
+        assert_eq!(
+            effective_candle_session_open_secs_with(0, Some(0), Some(64_800), true),
+            0
+        );
+        assert_eq!(
+            effective_candle_session_open_secs_with(u32::MAX, Some(86_399), None, false),
+            86_399
+        );
+        // Exact evening gate boundary: one second before stays 09:15; at gate switches to Muhurat.
+        assert_eq!(
+            effective_candle_session_open_secs_with(
+                evening_gate.saturating_sub(1),
+                None,
+                Some(64_800),
+                true
+            ),
+            crate::candles::tf_index::CANDLE_SESSION_OPEN_SECS_OF_DAY_IST
+        );
+        assert_eq!(
+            effective_candle_session_open_secs_with(evening_gate, None, Some(64_800), false),
+            64_800
+        );
+        assert_eq!(
+            effective_candle_session_open_secs_with(evening_gate, None, None, true),
+            tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
+        );
+    }
+
+    #[test]
+    fn test_effective_candle_session_open_secs_of_day_boundary_zero_and_midnight() {
+        // Zero, midnight-minus-1, and u32::MAX never panic and return a valid second-of-day.
+        for ist_secs in [0_u32, 86_399, 86_400, u32::MAX] {
+            let open = effective_candle_session_open_secs_of_day(ist_secs);
+            assert!(
+                open < 86_400,
+                "open {open} must be within a day for {ist_secs}"
+            );
+        }
     }
 }

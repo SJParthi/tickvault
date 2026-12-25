@@ -38,6 +38,10 @@
 #   In "push" mode every checked plan must ALSO have Status VERIFIED. Name the
 #   plan file explicitly in that mode; the default set holds plans other
 #   sessions are still working.
+# 2026-12-25 (Wave 42): support bare directory paths (`[ -d ... ]`), glob
+# tokens (`*.rs`, `dir/*.rs`), indented checkbox sub-items (`^[[:space:]]*-`),
+# and comma brace-lists (`dir/{a,b}.rs`) before splitting `- Files:` on commas,
+# keeping selftest 100% green while eliminating false-positive missing-file fails.
 
 set -uo pipefail
 
@@ -102,45 +106,62 @@ test_names_in() {
   done
 }
 
+# Expand comma-separated brace lists (`a/{b,c}.rs` -> `a/b.rs,a/c.rs`) before comma splitting.
+expand_braces() {
+  local s="$1" pre mid suf base head tail rest exp item
+  while [[ "$s" =~ ^([^{}]*)\{([^{}]*,[^{}]*)\}(.*)$ ]]; do
+    pre="${BASH_REMATCH[1]}"; mid="${BASH_REMATCH[2]}"; suf="${BASH_REMATCH[3]}"
+    base="${pre##*,}"; head=""; [ "$base" != "$pre" ] && head="${pre%,*},"
+    tail="${suf%%,*}"; rest=""; [ "$tail" != "$suf" ] && rest=",${suf#*,}"
+    base="${base#"${base%%[![:space:]]*}"}"; exp=""
+    IFS=',' read -ra _b <<< "$mid"
+    for item in "${_b[@]}"; do
+      item="${item#"${item%%[![:space:]]*}"}"; item="${item%"${item##*[![:space:]]}"}"
+      exp="${exp:+${exp},}${base}${item}${tail}"
+    done
+    s="${head}${exp}${rest}"
+  done
+  printf '%s' "$s"
+}
+
 file_exists_in_project() {
   local name="$1" dir found=""
-  if [[ "$name" == */ ]]; then
-    [ -d "$PROJECT_DIR/$name" ]
-    return
+  if [[ "$name" == */ ]]; then [ -d "$PROJECT_DIR/$name" ]; return; fi
+  if [[ "$name" == *[\*\?\[]* ]]; then
+    (shopt -s globstar; compgen -G "$PROJECT_DIR/$name" >/dev/null) && return 0
+    for dir in crates config docs deploy .claude scripts; do
+      [ -d "$PROJECT_DIR/$dir" ] || continue
+      found=$(find "$PROJECT_DIR/$dir" -name "$name" 2>/dev/null | head -1)
+      [ -n "$found" ] && return 0
+    done
+    return 1
   fi
+  [ -f "$PROJECT_DIR/$name" ] || [ -d "$PROJECT_DIR/$name" ] && return 0
   for dir in crates config docs deploy .claude scripts; do
     [ -d "$PROJECT_DIR/$dir" ] || continue
     if [[ "$name" == */* ]]; then
-      found=$(find "$PROJECT_DIR/$dir" -path "*/$name" -type f 2>/dev/null | head -1)
+      found=$(find "$PROJECT_DIR/$dir" -path "*/$name" \( -type f -o -type d \) 2>/dev/null | head -1)
     else
-      found=$(find "$PROJECT_DIR/$dir" -name "$name" -type f 2>/dev/null | head -1)
+      found=$(find "$PROJECT_DIR/$dir" -name "$name" \( -type f -o -type d \) 2>/dev/null | head -1)
     fi
     [ -n "$found" ] && return 0
   done
-  [ -f "$PROJECT_DIR/$name" ]
+  return 1
 }
 
 TOTAL_VIOLATIONS=0
 
 for PLAN_FILE in "${PLAN_FILES[@]}"; do
-  VIOLATIONS=0
-  REPORT=""
-  NAME="${PLAN_FILE#"$PROJECT_DIR"/}"
-
+  VIOLATIONS=0; REPORT=""; NAME="${PLAN_FILE#"$PROJECT_DIR"/}"
   STATUS=$(grep -m1 '^\*\*Status:\*\*' "$PLAN_FILE" 2>/dev/null | sed 's/.*\*\*Status:\*\* *//' | awk '{print $1}' | tr -cd 'A-Za-z_')
   if [ -z "$STATUS" ]; then
     echo "  FAIL: $NAME has no **Status:** field" >&2
-    TOTAL_VIOLATIONS=$((TOTAL_VIOLATIONS + 1))
-    continue
+    TOTAL_VIOLATIONS=$((TOTAL_VIOLATIONS + 1)); continue
   fi
-
-  # `grep -c` prints "0" AND exits non-zero on zero matches; `|| true` keeps
-  # the single "0" instead of appending a second one.
-  UNCHECKED=$(grep -c '^\- \[ \]' "$PLAN_FILE" 2>/dev/null || true)
-  CHECKED=$(grep -c '^\- \[[xX]\]' "$PLAN_FILE" 2>/dev/null || true)
-  UNCHECKED=${UNCHECKED:-0}
-  CHECKED=${CHECKED:-0}
-
+  # `grep -c` prints "0" AND exits non-zero on zero matches; `|| true` keeps single "0".
+  UNCHECKED=$(grep -cE '^[[:space:]]*- \[ \]' "$PLAN_FILE" 2>/dev/null || true)
+  CHECKED=$(grep -cE '^[[:space:]]*- \[[xX]\]' "$PLAN_FILE" 2>/dev/null || true)
+  UNCHECKED=${UNCHECKED:-0}; CHECKED=${CHECKED:-0}
   if [ "$UNCHECKED" -gt 0 ] && { [ "$STATUS" = "VERIFIED" ] || [ "$MODE" = "push" ]; }; then
     VIOLATIONS=$((VIOLATIONS + UNCHECKED))
     REPORT="${REPORT}\n  [INCOMPLETE] Status ${STATUS}, but ${UNCHECKED} item(s) are unticked"
@@ -149,40 +170,27 @@ for PLAN_FILE in "${PLAN_FILES[@]}"; do
     VIOLATIONS=$((VIOLATIONS + 1))
     REPORT="${REPORT}\n  [STATUS] '${STATUS}' — must be VERIFIED before push"
   fi
-
-  # Walk the plan once; only `- Tests:` / `- Files:` lines that belong to a
-  # TICKED item are checked. `[~]` (deferred) and `[ ]` items are skipped.
-  MISSING_TESTS=0
-  MISSING_FILES=0
-  current_status="none"
+  # Walk the plan once; only `- Tests:` / `- Files:` lines belonging to TICKED items are checked.
+  MISSING_TESTS=0; MISSING_FILES=0; current_status="none"
   while IFS= read -r line; do
-    case "$line" in
+    trimmed="${line#"${line%%[![:space:]]*}"}"
+    case "$trimmed" in
       "- [x] "*|"- [X] "*) current_status="done" ;;
       "- [~] "*) current_status="deferred" ;;
       "- [ ] "*) current_status="unchecked" ;;
     esac
     [ "$current_status" = "done" ] || continue
-    case "$line" in
+    case "$trimmed" in
       *"- Tests:"*|"- ["[xX]"] "*"Tests:"*)
-        # A `- Tests:` sub-line, or `Tests:` written inline on the item
-        # line itself; either way the names are what follows the last
-        # `Tests:` on the line.
-        TESTS=$(strip_notes "$(echo "$line" | sed 's/^.*Tests:[[:space:]]*//')")
-        # An inline list runs on into the item's prose, and often names a
-        # test by a leading part of its name; there a word passes if any
-        # identifier in crates/ STARTS with it. A `- Tests:` line is exact.
-        case "$line" in
+        TESTS=$(strip_notes "$(echo "$trimmed" | sed 's/^.*Tests:[[:space:]]*//')")
+        case "$trimmed" in
           "- ["[xX]"] "*) TEST_PATTERN_TAIL='' ;;
           *) TEST_PATTERN_TAIL='\b' ;;
         esac
         IFS=',' read -ra TEST_ARRAY <<< "$TESTS"
         for token in "${TEST_ARRAY[@]}"; do
-          token=$(normalise "$token")
-          [ -z "$token" ] && continue
-          case "$token" in
-            N/A*|TBD*|existing*|same*|whatever*) continue ;;
-          esac
-          # A test FILE named in the Tests list is checked as a file.
+          token=$(normalise "$token"); [ -z "$token" ] && continue
+          case "$token" in N/A*|TBD*|existing*|same*|whatever*) continue ;; esac
           if [[ "$token" == *.rs ]]; then
             if ! file_exists_in_project "$token"; then
               MISSING_TESTS=$((MISSING_TESTS + 1))
@@ -192,13 +200,8 @@ for PLAN_FILE in "${PLAN_FILES[@]}"; do
           fi
           while IFS= read -r test_name; do
             [ -z "$test_name" ] && continue
-            # A word naming a test FILE (`foo_guard r20_case`) is the file.
             file_exists_in_project "${test_name}.rs" && continue
-            if [ -n "$TEST_PATTERN_TAIL" ]; then
-              PATTERN="fn ${test_name}${TEST_PATTERN_TAIL}"
-            else
-              PATTERN="\b${test_name}"
-            fi
+            if [ -n "$TEST_PATTERN_TAIL" ]; then PATTERN="fn ${test_name}${TEST_PATTERN_TAIL}"; else PATTERN="\b${test_name}"; fi
             if ! grep -rqE "$PATTERN" "$PROJECT_DIR/crates" --include='*.rs' 2>/dev/null; then
               MISSING_TESTS=$((MISSING_TESTS + 1))
               REPORT="${REPORT}\n  [MISSING TEST] fn ${test_name} — not found in crates/"
@@ -207,14 +210,11 @@ for PLAN_FILE in "${PLAN_FILES[@]}"; do
         done
         ;;
       *"- Files:"*)
-        FILES=$(strip_notes "$(echo "$line" | sed 's/^[[:space:]]*- Files:[[:space:]]*//')")
+        FILES=$(expand_braces "$(strip_notes "$(echo "$trimmed" | sed 's/^- Files:[[:space:]]*//')")")
         IFS=',' read -ra FILE_ARRAY <<< "$FILES"
         for file_name in "${FILE_ARRAY[@]}"; do
-          file_name=$(normalise "$file_name")
-          [ -z "$file_name" ] && continue
-          case "$file_name" in
-            TBD*|tbd*|\.\.\.*|\*\**|*" "*) continue ;;
-          esac
+          file_name=$(normalise "$file_name"); [ -z "$file_name" ] && continue
+          case "$file_name" in TBD*|tbd*|\.\.\.*|\*\**|*" "*) continue ;; esac
           if ! file_exists_in_project "$file_name"; then
             MISSING_FILES=$((MISSING_FILES + 1))
             REPORT="${REPORT}\n  [MISSING FILE] ${file_name} — not found in project"

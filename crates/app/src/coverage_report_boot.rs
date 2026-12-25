@@ -315,8 +315,12 @@ async fn query(questdb: &QuestDbConfig, sql: &str) -> Result<String, String> {
 async fn read_keys(questdb: &QuestDbConfig, what: &'static str, sql: &str) -> Option<Keys> {
     let mut attempt = 1;
     loop {
-        let why = match query(questdb, sql).await.and_then(|body| parse_keys(&body)) {
-            Ok(keys) => return Some(keys),
+        let why = match query(questdb, sql).await {
+            Ok(body) => match tokio::task::spawn_blocking(move || parse_keys(&body)).await {
+                Ok(Ok(keys)) => return Some(keys),
+                Ok(Err(why)) => why,
+                Err(err) => format!("parse task: {err}"),
+            },
             Err(why) => why,
         };
         if attempt >= READ_ATTEMPTS {
@@ -435,7 +439,8 @@ pub const fn secs_until_report(now_secs_of_day_ist: u32) -> u64 {
     REPORT_SECS_OF_DAY_IST.saturating_sub(now_secs_of_day_ist) as u64
 }
 
-/// Registers the run counter at 0 for every verdict.
+/// Registers the run counter, missed-instrument gauges, and given-up-rows
+/// counter at 0 at boot.
 pub fn pre_register_coverage_report_metrics() {
     for verdict in [
         CoverageVerdict::Clean,
@@ -443,6 +448,9 @@ pub fn pre_register_coverage_report_metrics() {
         CoverageVerdict::Partial,
     ] {
         metrics::counter!(RUNS_COUNTER, "verdict" => verdict.as_str()).increment(0);
+    }
+    for kind in ["option", "spot"] {
+        metrics::gauge!(MISSED_GAUGE, "kind" => kind).set(0.0);
     }
     register_given_up_rows(INSTRUMENT_COVERAGE_TABLE);
 }
@@ -485,24 +493,29 @@ where
             let day = chrono::DateTime::from_timestamp(now_ist.div_euclid(NANOS_PER_SEC), 0)
                 .map(|at| at.date_naive())
                 .filter(|day| calendar.is_trading_day(*day));
-            if let Some(day) = day
-                && !crate::daily_task_marker::daily_marker_exists(MARKER_TASK, day)
-            {
-                let second = now_ist.rem_euclid(NANOS_PER_DAY) / NANOS_PER_SEC;
-                let wait = secs_until_report(u32::try_from(second).unwrap_or(0));
-                tokio::time::sleep(Duration::from_secs(wait)).await;
-                let run = run_one(&questdb, &universe, day, now_ist, &now_utc_nanos);
-                if tokio::time::timeout(Duration::from_secs(RUN_MAX_SECS), run)
-                    .await
-                    .is_err()
-                {
-                    error!(
-                        code = ErrorCode::WsGapSubscriptionBatching.code_str(),
-                        source = "coverage_report_timeout",
-                        %day,
-                        limit_secs = RUN_MAX_SECS,
-                        "today's coverage report did not finish in time"
-                    );
+            if let Some(day) = day {
+                let marker_done = tokio::task::spawn_blocking(move || {
+                    crate::daily_task_marker::daily_marker_exists(MARKER_TASK, day)
+                })
+                .await
+                .unwrap_or(false);
+                if !marker_done {
+                    let second = now_ist.rem_euclid(NANOS_PER_DAY) / NANOS_PER_SEC;
+                    let wait = secs_until_report(u32::try_from(second).unwrap_or(0));
+                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    let run = run_one(&questdb, &universe, day, now_ist, &now_utc_nanos);
+                    if tokio::time::timeout(Duration::from_secs(RUN_MAX_SECS), run)
+                        .await
+                        .is_err()
+                    {
+                        error!(
+                            code = ErrorCode::WsGapSubscriptionBatching.code_str(),
+                            source = "coverage_report_timeout",
+                            %day,
+                            limit_secs = RUN_MAX_SECS,
+                            "today's coverage report did not finish in time"
+                        );
+                    }
                 }
             }
             let after = now_utc_nanos().saturating_add(IST_UTC_OFFSET_NANOS);
@@ -547,13 +560,20 @@ async fn run_one(
     // An app restarted after the close cannot show that the day's candles are
     // all saved. Its report would say less than the one already there, and
     // would take its place as the newest.
-    if candles.is_none() && crate::daily_task_marker::daily_marker_exists(SAVED_MARKER_TASK, day) {
-        info!(
-            source = "coverage_report_kept",
-            %day,
-            "coverage report: today already has one and this start cannot say more, so it is kept"
-        );
-        return;
+    if candles.is_none() {
+        let saved_marker = tokio::task::spawn_blocking(move || {
+            crate::daily_task_marker::daily_marker_exists(SAVED_MARKER_TASK, day)
+        })
+        .await
+        .unwrap_or(false);
+        if saved_marker {
+            info!(
+                source = "coverage_report_kept",
+                %day,
+                "coverage report: today already has one and this start cannot say more, so it is kept"
+            );
+            return;
+        }
     }
     let packets = read_packets(questdb, day).await;
     let every_read = candles.is_some() && packets.is_some();
@@ -591,9 +611,21 @@ async fn run_one(
         (SAVED_MARKER_TASK, saved),
         (MARKER_TASK, saved && every_read),
     ] {
-        if due && let Err(err) = crate::daily_task_marker::try_write_daily_marker(task, day) {
-            // Only costs a second run if the app restarts tonight.
-            warn!(source = "coverage_report_marker", %day, task, %err, "day marker not written");
+        if due {
+            match tokio::task::spawn_blocking(move || {
+                crate::daily_task_marker::try_write_daily_marker(task, day)
+            })
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    // Only costs a second run if the app restarts tonight.
+                    warn!(source = "coverage_report_marker", %day, task, %err, "day marker not written");
+                }
+                Err(err) => {
+                    warn!(source = "coverage_report_marker", %day, task, %err, "day marker task failed");
+                }
+            }
         }
     }
 }

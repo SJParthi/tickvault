@@ -103,15 +103,34 @@ struct StockClose {
     paise: i64,
 }
 
+/// Initial hash map capacity for daily equity previous closes (covers NSE EQ universe).
+const INITIAL_CLOSES_CAPACITY: usize = 4_096;
+/// Hard ceiling on entries held in `PriceBandGate::closes` to bound heap memory.
+const MAX_CLOSES: usize = tickvault_common::constants::MAX_DAILY_UNIVERSE_SIZE;
+
 /// The switches and what the checks read. One per process
 /// ([`default_gate`]); everything is lock-free to read.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PriceBandGate {
     /// Set once at boot; unset reads as all off.
     config: OnceLock<PriceBandsConfig>,
     day: ArcSwapOption<DayLimits>,
     spot: ArcSwapOption<SpotPriceStore>,
     closes: papaya::HashMap<Key, StockClose, ahash::RandomState>,
+}
+
+impl Default for PriceBandGate {
+    fn default() -> Self {
+        Self {
+            config: OnceLock::new(),
+            day: ArcSwapOption::empty(),
+            spot: ArcSwapOption::empty(),
+            closes: papaya::HashMap::with_capacity_and_hasher(
+                INITIAL_CLOSES_CAPACITY,
+                ahash::RandomState::default(),
+            ),
+        }
+    }
 }
 
 impl PriceBandGate {
@@ -154,9 +173,14 @@ impl PriceBandGate {
         )
     }
 
-    /// Makes a day's table the one in force.
+    /// Makes a day's table the one in force, clearing stale prior-day entries
+    /// from `closes` on IST day rollover.
     pub fn publish_day(&self, limits: DayLimits) {
-        self.day.store(Some(Arc::new(limits)));
+        let new_day = limits.day;
+        let prev_day = self.day.swap(Some(Arc::new(limits))).map(|prev| prev.day);
+        if prev_day.is_some_and(|prev| prev != new_day) {
+            self.closes.pin().retain(|_, close| close.day >= new_day);
+        }
     }
 
     /// The band of one contract on `day`. One load, one probe.
@@ -179,7 +203,8 @@ impl PriceBandGate {
 
     /// A stock's previous close, from its own tick. Called per tick on stocks
     /// and indices: one load while the check is off; one probe when it is on;
-    /// an insert (which allocates) only for a stock's first tick of the day.
+    /// an insert only for a stock's first tick of the day, bounded by
+    /// [`MAX_CLOSES`].
     #[inline]
     pub fn note_stock_close(
         &self,
@@ -193,8 +218,11 @@ impl PriceBandGate {
         }
         let key = (security_id, segment);
         let closes = self.closes.pin();
-        if closes.get(&key).is_some_and(|c| c.day == day) {
-            return;
+        match closes.get(&key) {
+            Some(c) if c.day == day => return,
+            Some(_) => {}
+            None if closes.len() >= MAX_CLOSES => return,
+            None => {}
         }
         if let Some(paise) = rupees_to_paise(close_rupees) {
             closes.insert(key, StockClose { day, paise });
@@ -524,5 +552,54 @@ mod tests {
         assert!(shared_spot_prices().is_none());
         share_stock_close(1, ExchangeSegment::NseEquity, 1.0, DAY);
         share_spot_prices(&spot(DAY, 1.0));
+    }
+
+    #[test]
+    fn test_wave42_price_band_closes_cap_and_day_rollover_clear() {
+        let g = gate(&all_on());
+        g.publish_day(DayLimits {
+            day: DAY,
+            bands: None,
+            watched: None,
+        });
+        g.note_stock_close(101, ExchangeSegment::NseEquity, 500.0, DAY);
+        g.note_stock_close(102, ExchangeSegment::NseEquity, 600.0, DAY + 1);
+        assert_eq!(g.closes.pin().len(), 2);
+
+        // Day rollover evicts stale prior-day closes while retaining new-day closes.
+        g.publish_day(DayLimits {
+            day: DAY + 1,
+            bands: None,
+            watched: None,
+        });
+        assert_eq!(g.closes.pin().len(), 1);
+        assert!(
+            g.closes
+                .pin()
+                .get(&(101, ExchangeSegment::NseEquity))
+                .is_none()
+        );
+        assert_eq!(
+            g.closes
+                .pin()
+                .get(&(102, ExchangeSegment::NseEquity))
+                .map(|c| c.paise),
+            Some(60_000)
+        );
+
+        // Enforce MAX_CLOSES cap: filling to MAX_CLOSES rejects additional distinct keys
+        // while allowing updates to existing keys on a new day.
+        for id in 1_000u64..(1_000u64 + MAX_CLOSES as u64 + 10) {
+            g.note_stock_close(id, ExchangeSegment::NseEquity, 100.0, DAY + 1);
+        }
+        assert_eq!(g.closes.pin().len(), MAX_CLOSES);
+        g.note_stock_close(1_000, ExchangeSegment::NseEquity, 123.45, DAY + 2);
+        assert_eq!(
+            g.closes
+                .pin()
+                .get(&(1_000, ExchangeSegment::NseEquity))
+                .map(|c| (c.day, c.paise)),
+            Some((DAY + 2, 12_345))
+        );
     }
 }

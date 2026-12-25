@@ -541,7 +541,7 @@ fn test_day_line_leaves_a_gap_and_needs_two_minutes() {
 
 #[test]
 fn test_drawn_pages_are_kept_for_seconds_only_and_never_grow() {
-    let pages = DrawnPages(Mutex::new(Vec::new()));
+    let pages = DrawnPages::new_at(0);
     let start = Instant::now();
     let page = |name: &str, expiry_ymd, drawn, body: &str| DrawnPage {
         name: Arc::from(name),
@@ -549,21 +549,21 @@ fn test_drawn_pages_are_kept_for_seconds_only_and_never_grow() {
         drawn,
         body: Arc::from(body),
     };
-    pages.put(page("NIFTY", 1, start, "a"));
-    pages.put(page("NIFTY", 2, start, "b"));
-    assert_eq!(pages.get("NIFTY", 1, start).as_deref(), Some("a"));
-    assert_eq!(pages.get("NIFTY", 2, start).as_deref(), Some("b"));
-    assert!(pages.get("NIFTY", 3, start).is_none());
-    assert!(pages.get("TCS", 1, start).is_none());
-    assert!(pages.get("NIFTY", 1, start + PAGE_KEPT_FOR).is_none());
-    pages.put(page("NIFTY", 1, start, "c"));
-    assert_eq!(pages.get("NIFTY", 1, start).as_deref(), Some("c"));
+    pages.put_at(page("NIFTY", 1, start, "a"), 0);
+    pages.put_at(page("NIFTY", 2, start, "b"), 0);
+    assert_eq!(pages.get_at("NIFTY", 1, start, 0).as_deref(), Some("a"));
+    assert_eq!(pages.get_at("NIFTY", 2, start, 0).as_deref(), Some("b"));
+    assert!(pages.get_at("NIFTY", 3, start, 0).is_none());
+    assert!(pages.get_at("TCS", 1, start, 0).is_none());
+    assert!(pages.get_at("NIFTY", 1, start + PAGE_KEPT_FOR, 0).is_none());
+    pages.put_at(page("NIFTY", 1, start, "c"), 0);
+    assert_eq!(pages.get_at("NIFTY", 1, start, 0).as_deref(), Some("c"));
     for n in 10..200 {
-        pages.put(page("X", n, start, ""));
+        pages.put_at(page("X", n, start, ""), 0);
     }
-    assert_eq!(pages.0.lock().expect("lock").len(), PAGES_KEPT);
-    pages.put(page("Y", 1, start + PAGE_KEPT_FOR, ""));
-    assert_eq!(pages.0.lock().expect("lock").len(), 1);
+    assert_eq!(pages.inner.lock().expect("lock").pages.len(), PAGES_KEPT);
+    pages.put_at(page("Y", 1, start + PAGE_KEPT_FOR, ""), 0);
+    assert_eq!(pages.inner.lock().expect("lock").pages.len(), 1);
 }
 
 /// Asks through real routes, so the name and the expiry come out of a link.

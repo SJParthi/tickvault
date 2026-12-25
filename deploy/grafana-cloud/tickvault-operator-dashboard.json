@@ -1229,7 +1229,217 @@
         {
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT dateadd('m', -330, ts) AS updated_at, security_id, segment, net_lots, realized_pnl, unrealized_pnl, charges_day_paise / 100.0 AS fees_so_far_rs, exit_charges_est_paise / 100.0 AS fees_to_close_rs, net_pnl, charges_status FROM order_leg_pnl WHERE ts >= date_trunc('day', dateadd('m', 330, now())) LATEST ON ts PARTITION BY security_id, segment ORDER BY net_pnl;",
+          "rawSql": "SELECT dateadd('m', -330, ts) AS updated_at, security_id, segment, net_lots, realized_pnl, unrealized_pnl, charges_day_paise / 100.0 AS fees_so_far_rs, exit_charges_est_paise / 100.0 AS fees_to_close_rs, net_pnl, charges_status FROM order_leg_pnl WHERE ts >= date_trunc('day', dateadd('m', 330, now())) LATEST ON ts PARTITION BY security_id, segment ORDER BY net_pnl LIMIT 500;",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 73
+      },
+      "id": 30,
+      "title": "O(1) & p99 Hot-Path Latency & Host Capacity (QuestDB Read-Only SELECT via PDC)",
+      "type": "row",
+      "panels": []
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_QUESTDB}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 74
+      },
+      "id": 31,
+      "title": "Hot-Path Stage p99 Latencies (Read-Only)",
+      "type": "table",
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT dateadd('m', -330, ts) AS minute_at, stage, feed, histogram, samples, p50_ns, p99_ns, p999_ns, max_ns, mean_ns, samples_over_1024ns, strict_samples, strict_samples_at_or_above_1000ns FROM hot_path_latency_minute WHERE ts >= date_trunc('day', dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 200;",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_QUESTDB}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 74
+      },
+      "id": 32,
+      "title": "Host Capacity & WAL Health per Minute (Read-Only)",
+      "type": "table",
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT dateadd('m', -330, ts) AS minute_at, feed, process_cpu_pct, host_cpu_busy_pct, host_cpu_steal_pct, reader_cpu_wait_max_ns_per_s, drain_cpu_wait_max_ns_per_s, disk_write_await_us, questdb_backlog_txns, questdb_suspended_tables, questdb_slowest_table, ticks_accepted, ticks_not_landed, ticks_lost, ring_refused_frames, wal_write_errors, wal_lost_records FROM host_capacity_minute WHERE ts >= date_trunc('day', dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 200;",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 81
+      },
+      "id": 33,
+      "title": "Wave 38-41 Intelligence, Option Chain, Premarket & Audit Tables (QuestDB Read-Only SELECT via PDC)",
+      "type": "row",
+      "panels": []
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_QUESTDB}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 82
+      },
+      "id": 34,
+      "title": "Morning Self-Check (premarket_checks, Read-Only)",
+      "type": "table",
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT to_str(ts, 'yyyy-MM-dd') AS session_day, dateadd('m', -330, checked_at) AS checked_at, check_name, feed, state, answer, details FROM premarket_checks ORDER BY ts DESC LIMIT 100;",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_QUESTDB}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 82
+      },
+      "id": 35,
+      "title": "Option Chain PCR & Greeks Coverage (option_pcr_1m, Read-Only)",
+      "type": "table",
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT dateadd('m', -330, ts) AS minute_at, underlying, expiry_ymd, segment, spot, pcr_oi, pcr_volume, pcr_oi_change, calls_watched, puts_watched, calls_heard, puts_heard, calls_quiet, puts_quiet FROM option_pcr_1m WHERE ts >= date_trunc('day', dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 200;",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_QUESTDB}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 89
+      },
+      "id": 36,
+      "title": "Contract Quality & Coverage Daily (contract_quality_daily, Read-Only)",
+      "type": "table",
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT to_str(trading_date_ist, 'yyyy-MM-dd') AS trading_date_ist, feed, security_id, segment, contract, grade, minutes_expected, minutes_with_ticks, minutes_lost, hole_count, hole_secs, longest_hole_secs, day_ticks, settled FROM contract_quality_daily ORDER BY ts DESC LIMIT 200;",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_QUESTDB}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 89
+      },
+      "id": 37,
+      "title": "Market Halt Events (market_halt_events, Read-Only)",
+      "type": "table",
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT dateadd('m', -330, ts) AS event_at, security_id, segment, state, feed, source, move_bps, level_percent, dateadd('m', -330, halted_from) AS halted_from, dateadd('m', -330, resume_at) AS resume_at, dateadd('m', -330, trading_from) AS trading_from FROM market_halt_events ORDER BY ts DESC LIMIT 100;",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_QUESTDB}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 96
+      },
+      "id": 38,
+      "title": "Strategy Trade Diary (strategy_trades, Read-Only)",
+      "type": "table",
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT dateadd('m', -330, ts) AS event_at, state, feed, mode, recipe, recipe_version, trade_id, symbol, side, qty_in, qty_out, gross_paise / 100.0 AS gross_rs, charges_paise / 100.0 AS charges_rs, net_paise / 100.0 AS net_rs, trades, winners_gross, losers_gross, reason FROM strategy_trades ORDER BY ts DESC LIMIT 100;",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_QUESTDB}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 96
+      },
+      "id": 39,
+      "title": "Token Lifecycle Audit (token_event_audit, Read-Only)",
+      "type": "table",
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT dateadd('m', -330, ts) AS event_at, to_str(trading_date_ist, 'yyyy-MM-dd') AS trading_date_ist, feed, trigger, method, outcome, dateadd('m', -330, expires_at) AS expires_at, generation FROM token_event_audit ORDER BY ts DESC LIMIT 100;",
           "refId": "A"
         }
       ]

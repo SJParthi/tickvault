@@ -89,7 +89,7 @@ done
 for plan in "$PLANS_DIR"/active-plan*.md; do
   [[ -e "$plan" ]] || continue
   name="$(basename "$plan")"
-  if grep -qE 'Status:.*(VERIFIED|ARCHIVED|SUPERSEDED)' "$plan"; then continue; fi
+  if grep -qE '^\*\*Status:\*\*\s+(VERIFIED|ARCHIVED|SUPERSEDED)' "$plan"; then continue; fi
 
   if grep -qE '100\s*(%|percent|percentage)\s+guarantee' "$plan"; then
     if ! grep -qE 'inside the tested envelope|ratcheted regression coverage|honest charter|honest non-claim' "$plan"; then

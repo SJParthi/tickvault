@@ -61,9 +61,8 @@ impl RiskEngine {
     #[must_use]
     pub fn net_pnl_if_closed(&self) -> Option<f64> {
         let ledger = self.charges.as_ref()?;
-        (ledger.refused() == 0).then(|| {
-            self.total_realized_pnl + self.total_unrealized_pnl() - ledger.deduction_rupees()
-        })
+        (ledger.refused() == 0)
+            .then(|| self.total_realized_pnl + self.unrealized_total - ledger.deduction_rupees())
     }
 
     /// The profit the loss stop judges: after charges only when the ledger's
@@ -96,8 +95,9 @@ impl RiskEngine {
     /// passes. O(1).
     pub(super) fn entry_blocked_by_unknown_charge(&self, held: i32, after: i64) -> bool {
         let held = i64::from(held);
-        let reduces =
-            after.unsigned_abs() < held.unsigned_abs() && (after == 0 || (after > 0) == (held > 0));
+        let reduces = after != held
+            && after.unsigned_abs() < held.unsigned_abs()
+            && (after == 0 || (after > 0) == (held > 0));
         !reduces
             && self
                 .charges

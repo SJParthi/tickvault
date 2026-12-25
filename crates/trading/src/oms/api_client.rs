@@ -65,14 +65,23 @@ const HTTP_TOO_MANY_REQUESTS: u16 = 429;
 /// taxonomy to a known `ErrorCode::code_str()`, or the literal `"unknown"`.
 /// This prevents an attacker-controllable label-cardinality bomb (R23) — a
 /// hostile error body can no longer inject arbitrary metric-label values.
-fn record_dh_error_metric(body: &str) {
-    // Shape-gated token extraction handles BOTH the quoted (`"errorCode":"DH-905"`)
-    // and bare-numeric (`"errorCode":805`) forms so DATA-8xx codes (Dhan sends
-    // them numeric) get a proper closed-set label instead of "unknown".
-    let label: &'static str = super::error_taxonomy::extract_dhan_error_code_token(body)
-        .and_then(|token| super::error_taxonomy::class_for_code_token(&token))
-        .map(|class| super::error_taxonomy::error_code_for(class).code_str())
-        .unwrap_or("unknown");
+fn dh_error_metric_label(status: u16, body: &str) -> &'static str {
+    // Use the full status-aware shape-gated classifier so HTTP 429 payloads
+    // like `{"data":{"805":"Too many requests..."}}` resolve to `"DATA-805"`
+    // while keeping the label strictly within the closed `ErrorCode` set + `"unknown"`.
+    match super::error_taxonomy::classify_dhan_error(status, body) {
+        super::error_taxonomy::DhanErrorClass::Http429NoCode
+        | super::error_taxonomy::DhanErrorClass::AuthNoCode
+        | super::error_taxonomy::DhanErrorClass::ServerErrorNoCode
+        | super::error_taxonomy::DhanErrorClass::ClientErrorNoCode
+        | super::error_taxonomy::DhanErrorClass::UnknownCode
+        | super::error_taxonomy::DhanErrorClass::Transport => "unknown",
+        known => super::error_taxonomy::error_code_for(known).code_str(),
+    }
+}
+
+fn record_dh_error_metric(status: u16, body: &str) {
+    let label = dh_error_metric_label(status, body);
     metrics::counter!("tv_dhan_error_total", "code" => label).increment(1);
 }
 
@@ -231,7 +240,7 @@ impl OrderApiClient {
         let (status, body) = self.read_body_checked(response, "place").await?;
 
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -324,7 +333,7 @@ impl OrderApiClient {
         let (status, body) = self.read_body_checked(response, "get_all_orders").await?;
 
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -355,7 +364,7 @@ impl OrderApiClient {
         let (status, body) = self.read_body_checked(response, "get_positions").await?;
 
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -392,7 +401,7 @@ impl OrderApiClient {
         let (status, body) = self.read_body_checked(response, "get_holdings").await?;
 
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -465,7 +474,7 @@ impl OrderApiClient {
             .await?;
 
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -507,7 +516,7 @@ impl OrderApiClient {
         let (status, body) = self.read_body_checked(response, "calculate_margin").await?;
 
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -552,7 +561,7 @@ impl OrderApiClient {
             .await?;
 
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -581,7 +590,7 @@ impl OrderApiClient {
         let (status, body) = self.read_body_checked(response, "get_fund_limit").await?;
 
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -615,7 +624,7 @@ impl OrderApiClient {
             .read_body_checked(response, "create_conditional_trigger")
             .await?;
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -644,7 +653,7 @@ impl OrderApiClient {
             .read_body_checked(response, "modify_conditional_trigger")
             .await?;
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -671,7 +680,7 @@ impl OrderApiClient {
             .read_body_checked(response, "delete_conditional_trigger")
             .await?;
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -698,7 +707,7 @@ impl OrderApiClient {
             .read_body_checked(response, "get_conditional_trigger")
             .await?;
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -724,7 +733,7 @@ impl OrderApiClient {
             .read_body_checked(response, "get_all_conditional_triggers")
             .await?;
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -775,7 +784,7 @@ impl OrderApiClient {
             .read_body_checked(response, "place_multi_order")
             .await?;
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -826,7 +835,7 @@ impl OrderApiClient {
             .read_body_checked(response, "generate_edis_form")
             .await?;
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -852,7 +861,7 @@ impl OrderApiClient {
             .read_body_checked(response, "inquire_edis_approval")
             .await?;
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -885,7 +894,7 @@ impl OrderApiClient {
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
         let (status, body) = self.read_body_checked(response, "get_ledger").await?;
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -917,7 +926,7 @@ impl OrderApiClient {
             .read_body_checked(response, "get_trade_history")
             .await?;
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -953,7 +962,7 @@ impl OrderApiClient {
             .await?;
 
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -997,7 +1006,7 @@ impl OrderApiClient {
             .await?;
 
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -1044,7 +1053,7 @@ impl OrderApiClient {
             .await?;
 
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -1073,7 +1082,7 @@ impl OrderApiClient {
         let (status, body) = self.read_body_checked(response, "get_super_orders").await?;
 
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -1112,7 +1121,7 @@ impl OrderApiClient {
             .await?;
 
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -1146,7 +1155,7 @@ impl OrderApiClient {
             .await?;
 
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -1178,7 +1187,7 @@ impl OrderApiClient {
             .await?;
 
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -1209,7 +1218,7 @@ impl OrderApiClient {
             .await?;
 
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -1258,7 +1267,7 @@ impl OrderApiClient {
             .await?;
 
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -1290,7 +1299,7 @@ impl OrderApiClient {
             .await?;
 
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -1316,7 +1325,7 @@ impl OrderApiClient {
         let (status, body) = self.read_body_checked(response, "get_trades").await?;
 
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -1348,7 +1357,7 @@ impl OrderApiClient {
             .await?;
 
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -1391,7 +1400,7 @@ impl OrderApiClient {
             .await?;
 
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -1426,7 +1435,7 @@ impl OrderApiClient {
             .await?;
 
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -1457,7 +1466,7 @@ impl OrderApiClient {
             .await?;
 
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -1495,7 +1504,7 @@ impl OrderApiClient {
             .await?;
 
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -1521,7 +1530,7 @@ impl OrderApiClient {
         let (status, body) = self.read_body_checked(response, "stop_pnl_exit").await?;
 
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -1556,7 +1565,7 @@ impl OrderApiClient {
             .await?;
 
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -1616,14 +1625,14 @@ impl OrderApiClient {
                 error_taxonomy::DhanErrorClass::Http429NoCode
                     | error_taxonomy::DhanErrorClass::Dh904
             ) {
-                record_dh_error_metric(body);
+                record_dh_error_metric(status, body);
                 return Err(OmsError::DhanApiError {
                     status_code: status,
                     message: body.to_owned(),
                 });
             }
             if class == error_taxonomy::DhanErrorClass::Dh904 {
-                record_dh_error_metric(body);
+                record_dh_error_metric(status, body);
             }
             return self.check_rate_limit(status, operation);
         }
@@ -1673,7 +1682,7 @@ impl OrderApiClient {
                     .map_err(|err| OmsError::HttpError(err.to_string()))?
             };
             self.check_rate_limit_with_body(status, operation, &body)?;
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -1691,7 +1700,7 @@ impl OrderApiClient {
         let (status, body) = self.read_body_checked(response, operation).await?;
 
         if !(200..300).contains(&status) {
-            record_dh_error_metric(&body);
+            record_dh_error_metric(status, &body);
             return Err(OmsError::DhanApiError {
                 status_code: status,
                 message: body,
@@ -6087,22 +6096,28 @@ mod tests {
 
     #[test]
     fn test_record_dh_error_metric_label_closed_set_and_unknown() {
-        // Mirrors record_dh_error_metric's production extraction path exactly
-        // (shape-gated token, quoted + numeric).
-        let label = |body: &str| -> String {
-            error_taxonomy::extract_dhan_error_code_token(body)
-                .and_then(|t| error_taxonomy::class_for_code_token(&t))
-                .map(|c| error_taxonomy::error_code_for(c).code_str().to_owned())
-                .unwrap_or_else(|| "unknown".to_owned())
-        };
-        assert_eq!(label(DH905_BODY), "DH-905");
+        assert_eq!(dh_error_metric_label(400, DH905_BODY), "DH-905");
         // F-H fix: a bare-numeric DATA code now gets its real label, not "unknown".
-        assert_eq!(label(r#"{"errorType":"x","errorCode":807}"#), "DATA-807");
-        assert_eq!(label(r#"{"errorCode":"DH-999"}"#), "unknown");
-        assert_eq!(label(r#"{"foo":"bar"}"#), "unknown");
+        assert_eq!(
+            dh_error_metric_label(400, r#"{"errorType":"x","errorCode":807}"#),
+            "DATA-807"
+        );
+        // Wave-42: HTTP 429 with `{"data":{"805":...}}` (no `"status":"failed"`)
+        // resolves to `"DATA-805"` instead of `"unknown"`.
+        assert_eq!(
+            dh_error_metric_label(429, r#"{"data":{"805":"Too many requests"}}"#),
+            "DATA-805"
+        );
+        assert_eq!(
+            dh_error_metric_label(400, r#"{"errorCode":"DH-999"}"#),
+            "unknown"
+        );
+        assert_eq!(dh_error_metric_label(400, r#"{"foo":"bar"}"#), "unknown");
+        assert_eq!(dh_error_metric_label(429, ""), "unknown");
         // record_dh_error_metric must never panic on a hostile / empty body.
-        record_dh_error_metric(r#"{"errorCode":"<script>alert(1)</script>"}"#);
-        record_dh_error_metric("");
+        record_dh_error_metric(400, r#"{"errorCode":"<script>alert(1)</script>"}"#);
+        record_dh_error_metric(429, r#"{"data":{"805":"Too many requests"}}"#);
+        record_dh_error_metric(500, "");
     }
 
     #[tokio::test]

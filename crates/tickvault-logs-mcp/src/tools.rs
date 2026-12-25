@@ -1061,16 +1061,66 @@ pub fn tool_find_runbook_for_code(ctx: &Ctx, code: &str) -> Value {
 // HTTP tools (blocking reqwest — cold path, out-of-process)
 // ---------------------------------------------------------------------------
 
+static SHARED_HTTP_CLIENT: std::sync::OnceLock<reqwest::blocking::Client> =
+    std::sync::OnceLock::new();
+
+static SHARED_LOCAL_HTTP_CLIENT: std::sync::OnceLock<reqwest::blocking::Client> =
+    std::sync::OnceLock::new();
+
+const HTTP_DEFAULT_TIMEOUT_SECS: u64 = 30;
+const QUESTDB_QUERY_TIMEOUT_SECS: u64 = 15;
+const TICKVAULT_API_TIMEOUT_SECS: u64 = 10;
+const HTTP_DEFAULT_TIMEOUT: Duration = Duration::from_secs(HTTP_DEFAULT_TIMEOUT_SECS);
+const QUESTDB_QUERY_TIMEOUT: Duration = Duration::from_secs(QUESTDB_QUERY_TIMEOUT_SECS);
+const TICKVAULT_API_TIMEOUT: Duration = Duration::from_secs(TICKVAULT_API_TIMEOUT_SECS);
+
 /// Every tool talks to one fixed address (QuestDB, the app API, CloudWatch
 /// Logs, the portal) and none of them answers with a redirect. Following one
 /// would let a reply send the next request somewhere the tool never checked,
 /// such as the database behind the read-only SQL gate, so redirects are off.
-pub(crate) fn http_client(timeout_secs: u64) -> Result<reqwest::blocking::Client, String> {
-    reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
+///
+/// Cached in a process-wide `OnceLock` so the TLS root store and connection
+/// pool are constructed once; callers pass their per-request `.timeout(...)`.
+/// Used for external HTTPS targets (CloudWatch Logs, remote portal/API) that
+/// may legitimately traverse a corporate `HTTPS_PROXY`.
+pub(crate) fn http_client() -> Result<&'static reqwest::blocking::Client, String> {
+    if let Some(client) = SHARED_HTTP_CLIENT.get() {
+        return Ok(client);
+    }
+    let built = reqwest::blocking::Client::builder()
+        .timeout(HTTP_DEFAULT_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|e| format!("http client build failed: {e}"))
+        .map_err(|e| format!("http client build failed: {e}"))?;
+    if SHARED_HTTP_CLIENT.set(built).is_err() {
+        // Another thread initialized the shared client concurrently.
+    }
+    SHARED_HTTP_CLIENT
+        .get()
+        .ok_or_else(|| "http client cache init failed".to_string())
+}
+
+/// Loopback/local-endpoint `OnceLock` client with `.no_proxy()` so ambient
+/// `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` environment variables can never
+/// hijack or leak local QuestDB, loopback API (with bearer token), or `doctor`
+/// health probes.
+// TEST-EXEMPT: tested by test_http_client_does_not_follow_a_redirect and doctor tests
+pub(crate) fn local_http_client() -> Result<&'static reqwest::blocking::Client, String> {
+    if let Some(client) = SHARED_LOCAL_HTTP_CLIENT.get() {
+        return Ok(client);
+    }
+    let built = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(HTTP_DEFAULT_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("local http client build failed: {e}"))?;
+    if SHARED_LOCAL_HTTP_CLIENT.set(built).is_err() {
+        // Another thread initialized the local shared client concurrently.
+    }
+    SHARED_LOCAL_HTTP_CLIENT
+        .get()
+        .ok_or_else(|| "local http client cache init failed".to_string())
 }
 
 /// Bytes one HTTP reply may hold before the tool refuses it. 8 MiB, the same
@@ -1162,11 +1212,11 @@ pub fn tool_questdb_sql(ctx: &Ctx, query: &str) -> Value {
     );
     let qdb = qdb.trim_end_matches('/');
     let full = format!("{qdb}/exec?query={}", legacy_urllib_quote(&sent));
-    let client = match http_client(15) {
+    let client = match local_http_client() {
         Ok(c) => c,
         Err(e) => return json!({"ok": false, "query": query, "sent_query": sent, "error": e}),
     };
-    let resp = match client.get(&full).send() {
+    let resp = match client.get(&full).timeout(QUESTDB_QUERY_TIMEOUT).send() {
         Ok(r) => r,
         Err(e) => {
             // Transport error text differs from urllib's — a documented
@@ -1251,9 +1301,23 @@ pub const API_BASE_IS_QUESTDB_REFUSAL: &str = "refused: the configured tickvault
 
 /// A `tickvault_api` path is allowed only when it is one of the app's own
 /// read routes and carries nothing that could redirect the request
-/// (audit PR29b). O(len) over the path.
+/// (audit PR29b; Wave 42 adds `/chain`, `/flow`, `/premarket`). O(len) over the path.
 pub fn api_path_is_allowed(path: &str) -> bool {
-    let route_ok = path == "/health" || path.starts_with("/health?") || path.starts_with("/api/");
+    let route_matches = |prefix: &str, allow_subpath: bool| -> bool {
+        if path == prefix {
+            return true;
+        }
+        match path.strip_prefix(prefix) {
+            Some(rest) if rest.starts_with('?') => true,
+            Some(rest) if allow_subpath && rest.starts_with('/') => true,
+            _ => false,
+        }
+    };
+    let route_ok = route_matches("/health", false)
+        || path.starts_with("/api/")
+        || route_matches("/chain", true)
+        || route_matches("/flow", true)
+        || route_matches("/premarket", false);
     let chars_ok = path
         .chars()
         .all(|c| !c.is_control() && !c.is_whitespace() && !matches!(c, '%' | '@' | '\\' | '#'));
@@ -1355,16 +1419,21 @@ fn tool_tickvault_api_with_env(
     let full = format!("{api_url}{path}");
     let safe_url = redact_url_userinfo(&full);
     let bearer = env_resolved(env, "TICKVAULT_API_BEARER_TOKEN").unwrap_or_default();
-    let mut req_builder = match http_client(10) {
-        Ok(c) => c.get(&full),
+    let (scheme, host) = split_scheme_host(&full);
+    let host = host.unwrap_or_default();
+    let is_local = is_loopback_host(&host);
+    let client = if is_local {
+        local_http_client()
+    } else {
+        http_client()
+    };
+    let mut req_builder = match client {
+        Ok(c) => c.get(&full).timeout(TICKVAULT_API_TIMEOUT),
         Err(e) => return json!({"ok": false, "error": e, "url": safe_url}),
     };
     if !bearer.is_empty() {
         // Security parity with the retired reference implementation (adversarial re-review 2026-07-04):
         // never send the bearer over plaintext http to a non-local host.
-        let (scheme, host) = split_scheme_host(&full);
-        let host = host.unwrap_or_default();
-        let is_local = is_loopback_host(&host);
         if scheme != "https" && !is_local {
             return json!({
                 "ok": false,
@@ -2559,7 +2628,7 @@ fn cloudwatch_via_sigv4(
         .unwrap_or_default()
         .as_secs_f64();
     let start_ms = ((now_unix - (minutes as f64) * 60.0).max(0.0) * 1000.0) as i64;
-    let client = match http_client(30) {
+    let client = match http_client() {
         Ok(c) => c,
         Err(e) => {
             return json!({
@@ -2585,7 +2654,7 @@ fn cloudwatch_via_sigv4(
             session_token.as_deref(),
             &amz,
         );
-        let mut req = client.post(&url).body(body);
+        let mut req = client.post(&url).timeout(HTTP_DEFAULT_TIMEOUT).body(body);
         for (name, value) in &headers {
             req = req.header(name, value);
         }
@@ -2713,7 +2782,7 @@ fn cloudwatch_via_portal(env: &dyn Env, filter_pattern: Option<&str>, limit: i64
             "error": "TICKVAULT_PORTAL_URL must use https:// (refusing to send the bearer token over plaintext).",
         });
     }
-    let client = match http_client(30) {
+    let client = match http_client() {
         Ok(c) => c,
         Err(e) => {
             return json!({
@@ -2726,6 +2795,7 @@ fn cloudwatch_via_portal(env: &dyn Env, filter_pattern: Option<&str>, limit: i64
     };
     let resp = client
         .post(&url)
+        .timeout(HTTP_DEFAULT_TIMEOUT)
         .header("Authorization", format!("Bearer {token}"))
         .header("Content-Type", "application/json")
         .body("{\"action\": \"logs\"}")
@@ -2882,11 +2952,11 @@ const DESC_SUMMARY: &str = "Return the current errors.summary.md markdown. Regen
 const DESC_TRIAGE: &str = "Last N lines of data/logs/auto-fix.log — audit trail of `make triage-dry-run` and the auto-fix scripts. Reads at most the last 32 MiB and returns at most 5000 lines; `truncated` says when the file was longer.";
 const DESC_SIG_HISTORY: &str = "All events whose computed signature hash equals `signature`. Newest first; `limit_reached` says when older ones may be missing. Use after list_novel_signatures to drill into a specific signature's history.";
 const DESC_RUNBOOK: &str = "Given an ErrorCode string (e.g. 'DH-904', 'I-P1-11'), search every file under docs/runbooks/, docs/error-runbooks/, .claude/rules/ AND docs/claude-rules-full/ for the code and return matching file paths + a preview of the relevant section. Lets Claude jump from a Telegram alert to the operator runbook in one tool call.";
-const DESC_QUESTDB: &str = "Run READ-ONLY SQL against the local QuestDB (HTTP /exec). Exactly one SELECT, SHOW, EXPLAIN or WITH statement, no comments, no data-changing keyword (the operator console's gate); anything else is refused before it is sent. SELECT and WITH are capped at 1000 rows and a reply at 8 MiB. Returns columnar JSON. Lets Claude query the trading data plane — ticks, cas_snapshots, cas_session_audit, orders, candles — without pg CLI.";
+const DESC_QUESTDB: &str = "Run READ-ONLY SQL against the local QuestDB (HTTP /exec). Exactly one SELECT, SHOW, EXPLAIN or WITH statement, no comments, no data-changing keyword or files(...) table function outside single-quoted literals (the operator console's gate); anything else is refused before it is sent. SELECT and WITH are capped at 1000 rows and a reply at 8 MiB. Returns columnar JSON. Lets Claude query the trading data plane — ticks, tick_quotes, cas_snapshots, cas_session_audit, orders, candles_1m, hot_path_latency_minute, host_capacity_minute, premarket_checks, option_pcr_1m, contract_quality_daily, contract_holes, market_halt_events, strategy_trades, strategy_bar_values, order_leg_pnl, live_order_events, live_fill_report_daily, token_event_audit — without pg CLI.";
 const DESC_GREP: &str = "Regex-search the repo for a pattern. Skips target/, .git/, node_modules/, data/, .terraform/. Returns up to 200 matches of {file, line, text}. Lets Claude find any function, error string, config key, test name across the workspace in one call.";
-const DESC_DOCTOR: &str = "Run the health check (services, app health, logs; NOT the compile and guard checks, and NOT CloudWatch alarms) and return it as {pass_count, fail_count, rows[{status, detail}]}. One-call runtime health check for Claude.";
+const DESC_DOCTOR: &str = "Run the health check (services, app health, logs; NOT the compile and guard checks, and NOT CloudWatch alarms) and return it as {pass_count, fail_count, warn_count, skip_count, rows[{status, detail}]}. One-call runtime health check for Claude.";
 const DESC_GIT: &str = "Return the last N commits on the current branch with sha/author/date/subject. Lets Claude investigate 'what changed recently' without leaving the MCP surface.";
-const DESC_API: &str = "HTTP GET against the tickvault app's own REST API (port 3001 by default). Paths: /health, /api/stats, /api/quote/{security_id}, /api/feeds/health, /api/debug/speed-health, /api/debug/cas, /api/debug/spill/status, /api/debug/logs/summary. Returns status + json (or text).";
+const DESC_API: &str = "HTTP GET against the tickvault app's own REST API (port 3001 by default). Paths: /health, /api/stats, /api/quote/{security_id}, /api/feeds/health, /api/board/data, /api/market-halt, /api/fno-stocks, /api/stock-movers, /api/debug/speed-health, /api/debug/cas, /api/debug/coverage, /api/debug/cross-verify/latest, /api/debug/spill/status, /api/debug/logs/summary, /chain, /chain/{name}, /flow, /flow/{contract}, /premarket. Returns status + json (or text).";
 const DESC_DOCKER: &str = "Return `docker compose ps --format json` for the tickvault stack. Gives Claude container name/service/state/health without shelling into the host.";
 const DESC_APP_LOG: &str = "Last N lines of data/logs/app.YYYY-MM-DD.log (full INFO/DEBUG output, not just ERRORs). Optional `date` (YYYY-MM-DD) picks a different day; defaults to today IST. Reads at most the last 32 MiB of the file and returns at most 5000 lines; `truncated` says when the file was longer.";
 const DESC_CLOUDWATCH: &str = "Read recent PROD logs — fully automated, no human paste/download. PREFERRED: direct CloudWatch read via a SigV4-signed HTTPS request — the ONLY input is a read-only AWS key in the env (AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY [+ AWS_SESSION_TOKEN], AWS_DEFAULT_REGION); no aws CLI, no portal, no boto3. NEXT: the operator-control dashboard's logs endpoint (TICKVAULT_PORTAL_URL + TICKVAULT_PORTAL_TOKEN). Args: minutes (lookback; SigV4 path), filter_pattern (CloudWatch filter on SigV4, substring on portal, e.g. \"ERROR\" or \"WS-GAP-05\"), limit (default 100). The AWS secret/token is NEVER logged nor returned. Clear ok=false error if no path is configured."; // secret-scan-ignore: env-var NAMES in a tool description, no credential value
@@ -3087,7 +3157,7 @@ pub fn tools_list_json() -> Value {
                     },
                     "date": {
                         "type": "string",
-                        "description": "YYYY-MM-DD (default: today UTC)",
+                        "description": "YYYY-MM-DD (default: today IST)",
                     },
                 },
             },
@@ -4131,6 +4201,15 @@ mod tests {
             "/api/debug/cas?security_id=1333&kind=stock_cas&limit=10",
             "/api/debug/spill/status",
             "/api/debug/speed-health",
+            "/chain",
+            "/chain?symbol=NIFTY",
+            "/chain/NIFTY",
+            "/chain/BANKNIFTY?expiry=20261229",
+            "/flow",
+            "/flow?sort=oi",
+            "/flow/NIFTY-29Dec2026-24000-CE",
+            "/premarket",
+            "/premarket?date=2026-12-25",
         ] {
             assert!(api_path_is_allowed(ok), "{ok}");
         }
@@ -4140,6 +4219,10 @@ mod tests {
             "/exec",
             "/imp",
             "/healthz",
+            "/chainz",
+            "/flower",
+            "/premarketz",
+            "/premarket/extra",
             "/api",
             "/api/../exec",
             "/api/%2e%2e/exec",
@@ -5304,18 +5387,35 @@ mod failure_arm_tests {
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/a", server.local_addr().unwrap());
         let next = url.clone();
-        let one_reply = std::thread::spawn(move || {
-            let (mut conn, _) = server.accept().unwrap();
-            let _ = conn.read(&mut [0u8; 1024]).unwrap();
-            write!(
-                conn,
-                "HTTP/1.1 302 Found\r\nLocation: {next}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            )
-            .unwrap();
+        let two_replies = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut conn, _) = server.accept().unwrap();
+                let _ = conn.read(&mut [0u8; 1024]).unwrap();
+                write!(
+                    conn,
+                    "HTTP/1.1 302 Found\r\nLocation: {next}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            }
         });
-        let resp = http_client(5).unwrap().get(&url).send().unwrap();
+        let c1 = http_client().unwrap();
+        let c2 = http_client().unwrap();
+        assert!(
+            std::ptr::eq(c1, c2),
+            "http_client must reuse OnceLock client"
+        );
+        let resp = c1.get(&url).timeout(Duration::from_secs(5)).send().unwrap();
         assert_eq!(resp.status().as_u16(), 302);
-        one_reply.join().unwrap();
+
+        let l1 = local_http_client().unwrap();
+        let l2 = local_http_client().unwrap();
+        assert!(
+            std::ptr::eq(l1, l2),
+            "local_http_client must reuse OnceLock client"
+        );
+        let local_resp = l1.get(&url).timeout(Duration::from_secs(5)).send().unwrap();
+        assert_eq!(local_resp.status().as_u16(), 302);
+        two_replies.join().unwrap();
     }
 
     /// A run cut at its budget keeps what it printed, and its children die.

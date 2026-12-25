@@ -202,7 +202,7 @@ pub const SQL_ALLOWED_PREFIXES: [&str; 4] = ["select", "show", "explain", "with"
 /// anywhere (whole-word). The tail 12 are QuestDB-specific mutators
 /// (DB-console hardening 2026-07-02) kept banned anywhere as belt-and-braces
 /// on top of the single-statement rule.
-pub const SQL_BANNED: [&str; 30] = [
+pub const SQL_BANNED: [&str; 31] = [
     "insert",
     "update",
     "delete",
@@ -233,6 +233,7 @@ pub const SQL_BANNED: [&str; 30] = [
     "touch",
     "long_sequence",
     "read_parquet",
+    "parquet_metadata",
 ];
 
 /// legacy: `_SQL_MAX_ROWS = 1000` — server-side row cap for the read-only
@@ -301,6 +302,14 @@ pub fn is_data_destructive_locked(now_utc: DateTime<Utc>) -> bool {
     let sod = ist.hour() * 3600 + ist.minute() * 60 + ist.second();
     (DATA_DESTRUCTIVE_LOCK_OPEN_SECS..DATA_DESTRUCTIVE_LOCK_CLOSE_SECS).contains(&sod)
 }
+
+#[path = "operator_control_wave42_helpers.rs"]
+mod wave42_helpers;
+
+pub use wave42_helpers::is_data_destructive_locked_with_muhurat;
+use wave42_helpers::{ALARMS_TRUNCATED_SENTINEL, firing_alarms_from_client, store_cached_param};
+#[cfg(test)]
+use wave42_helpers::{MAX_ALARM_PAGES, MAX_PARAM_CACHE_ENTRIES, paginate_firing_alarms};
 
 /// True while a [`DESTRUCTIVE`] action needs force: 08:55 ≤ t < 15:52 IST,
 /// Mon-Fri, the capture window `aws-control.yml` guards. The live shell adds
@@ -658,15 +667,118 @@ fn first_word(q: &str) -> &str {
 }
 
 /// legacy: `_is_safe_sql` (handler.py:220-253) — read-only gate (hardened
-/// 2026-07-02). Rules, all fail-closed:
-/// 1. SINGLE STATEMENT: one trailing ';' is stripped; ANY remaining ';'
-///    rejects (closes the "select 1; <unlisted mutator>" chaining gap).
+/// 2026-07-02; Wave-42 single-quote, control-char, dollar-quote & `files(...)`
+/// hardening). Rules, all fail-closed:
+/// 1. NO CONTROL CHARS outside `\t`, `\n`, `\r`, and SINGLE STATEMENT: one
+///    trailing ';' is stripped; ANY remaining ';' rejects (closes the
+///    "select 1; <unlisted mutator>" chaining gap).
 /// 2. NO SQL COMMENTS ('--' or '/*'): keeps the banned-word scan honest.
 /// 3. First WORD must be an allowed read-only keyword (not just a prefix,
 ///    so "explainx ..." / "selector ..." are rejected).
-/// 4. No mutating keyword (whole-word) anywhere — incl. QuestDB mutators.
-///    False-positive rejects on string literals are accepted (fail-closed).
+/// 4. No core SQL mutator (`SQL_BANNED[..16]`) anywhere (even inside quotes),
+///    and no operational mutator (`SQL_BANNED[16..]`) or QuestDB `files(...)`
+///    filesystem enumeration call outside single-quoted string literals
+///    (unclosed `'`/`"` quotes, backticks, or bare `$` dollar-quotes fail
+///    closed).
 pub fn is_safe_sql(query: &str) -> bool {
+    static SQL_CORE_BANNED_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        let alt = SQL_BANNED[..16].join("|");
+        Regex::new(&format!(r"\b(?:{alt})\b")).ok()
+    });
+
+    /// Replace single-quoted SQL string literals (handling `''` escapes) with
+    /// spaces so data values like `'resume'` do not trip operational keyword
+    /// bans, while explicitly lexing double-quoted SQL identifiers (`"..."`,
+    /// handling `""` escapes) so a `'` inside `"'"` can NEVER enter
+    /// single-quoted string mode and hide real SQL tokens. Emits double-quoted
+    /// identifier contents delimited by spaces so `"files"('/')` and
+    /// `"flush_query_cache"()` remain visible. Returns `None` (fail closed) on
+    /// unterminated `'` / `"` quotes, backticks, or bare `$` dollar-quotes
+    /// (`$$` / `$tag$`).
+    fn strip_single_quoted_literals(input: &str) -> Option<String> {
+        let mut out = String::with_capacity(input.len());
+        let mut chars = input.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\'' => {
+                    out.push(' ');
+                    let mut closed = false;
+                    while let Some(inner) = chars.next() {
+                        if inner == '\'' {
+                            if matches!(chars.peek(), Some('\'')) {
+                                chars.next();
+                            } else {
+                                closed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !closed {
+                        return None;
+                    }
+                    out.push(' ');
+                }
+                '"' => {
+                    out.push(' ');
+                    let mut closed = false;
+                    while let Some(inner) = chars.next() {
+                        if inner == '"' {
+                            if matches!(chars.peek(), Some('"')) {
+                                chars.next();
+                                out.push(' ');
+                            } else {
+                                closed = true;
+                                break;
+                            }
+                        } else {
+                            out.push(inner);
+                        }
+                    }
+                    if !closed {
+                        return None;
+                    }
+                    out.push(' ');
+                }
+                '`' | '$' => return None,
+                _ => out.push(ch),
+            }
+        }
+        Some(out)
+    }
+
+    /// True when `unquoted` (already lowercased) invokes QuestDB's `files(...)`
+    /// table function (`\bfiles[\s\p{Cc}]*\(`), preventing host filesystem
+    /// enumeration via ASCII, Unicode NBSP, or control-char separators.
+    fn calls_files_table_fn(unquoted: &str) -> bool {
+        let mut start = 0;
+        while let Some(rel) = unquoted[start..].find("files") {
+            let at = start + rel;
+            let end = at + "files".len();
+            let before_ok = unquoted[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+            if before_ok
+                && unquoted[end..]
+                    .chars()
+                    .find(|c| !(c.is_whitespace() || c.is_control()))
+                    .is_some_and(|c| c == '(')
+            {
+                return true;
+            }
+            start = end;
+        }
+        false
+    }
+
+    // Fail closed on any control character outside ordinary SQL whitespace
+    // (`\t`, `\n`, `\r`) before `.trim()` could strip leading/trailing `\x0b`.
+    if query
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+    {
+        return false;
+    }
     let mut q = query.trim().to_lowercase();
     if q.is_empty() {
         return false;
@@ -686,11 +798,21 @@ pub fn is_safe_sql(query: &str) -> bool {
     if !SQL_ALLOWED_PREFIXES.contains(&first_word(&q)) {
         return false;
     }
-    // Rule 4 — banned keywords anywhere (fail closed if the static regex
-    // somehow failed to build — unreachable).
-    match SQL_BANNED_RE.as_ref() {
-        Some(re) => !re.is_match(&q),
-        None => false,
+    // Rule 4 — balanced quotes + no `files(...)` + no banned keywords.
+    // Core SQL DML/DDL mutators (`SQL_BANNED[..16]`) remain fail-closed even
+    // inside single-quoted literals (defense in depth matching
+    // `qdb_console_proxy`), while operational keywords (`SQL_BANNED[16..]`,
+    // e.g. `'resume'`) and `files(...)` are scanned outside single-quoted
+    // literals.
+    let Some(unquoted) = strip_single_quoted_literals(&q) else {
+        return false;
+    };
+    if calls_files_table_fn(&unquoted) {
+        return false;
+    }
+    match (SQL_CORE_BANNED_RE.as_ref(), SQL_BANNED_RE.as_ref()) {
+        (Some(core_re), Some(all_re)) => !core_re.is_match(&q) && !all_re.is_match(&unquoted),
+        _ => false,
     }
 }
 
@@ -2385,6 +2507,15 @@ async fn answer_request<S: OpsShell>(
             // table incl. the SEBI-retention audit tables. The operator
             // explicitly chose this; the UI asks the operator to TYPE the
             // confirm phrase and spells out the audit-data loss.
+            if !force {
+                return resp(
+                    409,
+                    &json!({
+                        "error": "docker-reset is destructive — re-send with {\"force\": true}",
+                        "action": action,
+                    }),
+                );
+            }
             if payload_str(&payload, "confirm") != "NUKE-DOCKER" {
                 return resp(
                     409,
@@ -2870,7 +3001,8 @@ impl AwsShell {
     }
 
     /// legacy `_cached_param` — refetch when absent, empty, or older than
-    /// `SECRET_TTL_SECS`.
+    /// `SECRET_TTL_SECS`. Empty error values are never cached, and the map is
+    /// bounded at [`MAX_PARAM_CACHE_ENTRIES`].
     async fn cached_param(&self, param: &str) -> String {
         {
             let cache = lock_unpoisoned(&self.param_cache);
@@ -2882,10 +3014,8 @@ impl AwsShell {
             }
         }
         let value = self.load_param(param).await;
-        lock_unpoisoned(&self.param_cache).insert(
-            param.to_string(),
-            (value.clone(), std::time::Instant::now()),
-        );
+        let mut cache = lock_unpoisoned(&self.param_cache);
+        store_cached_param(&mut cache, param, &value, std::time::Instant::now());
         value
     }
 
@@ -2924,34 +3054,6 @@ impl AwsShell {
             Some(sha.to_string())
         }
     }
-}
-
-const MAX_ALARM_PAGES: usize = 5;
-const ALARM_PAGE_MAX_RECORDS: i32 = 100;
-const ALARMS_TRUNCATED_SENTINEL: &str = "... (truncated: more firing alarms exist)";
-
-async fn paginate_firing_alarms<F, Fut>(mut fetch_page: F) -> Option<(Vec<String>, bool)>
-where
-    F: FnMut(Option<String>) -> Fut,
-    Fut: std::future::Future<Output = Result<(Vec<String>, Option<String>), String>>,
-{
-    let mut names = Vec::new();
-    let mut next_token: Option<String> = None;
-    for _ in 0..MAX_ALARM_PAGES {
-        let (page_names, page_next) = match fetch_page(next_token).await {
-            Ok(page) => page,
-            Err(exc) => {
-                tracing::warn!(exc = %exc, "operator-portal describe_alarms failed");
-                return None;
-            }
-        };
-        names.extend(page_names);
-        next_token = page_next.filter(|t| !t.is_empty());
-        if next_token.is_none() {
-            break;
-        }
-    }
-    Some((names, next_token.is_some()))
 }
 
 impl OpsShell for AwsShell {
@@ -3030,9 +3132,12 @@ impl OpsShell for AwsShell {
         if fresh.is_empty() {
             return None;
         }
-        lock_unpoisoned(&self.param_cache).insert(
-            self.secret_param.clone(),
-            (fresh.clone(), std::time::Instant::now()),
+        let mut cache = lock_unpoisoned(&self.param_cache);
+        store_cached_param(
+            &mut cache,
+            &self.secret_param,
+            &fresh,
+            std::time::Instant::now(),
         );
         (fresh != used).then_some(fresh)
     }
@@ -3052,7 +3157,10 @@ impl OpsShell for AwsShell {
     }
 
     fn data_destructive_locked_now(&self) -> bool {
-        is_data_destructive_locked(Utc::now())
+        is_data_destructive_locked_with_muhurat(
+            Utc::now(),
+            &self.env(crate::muhurat_window::MUHURAT_SESSIONS_ENV),
+        )
     }
 
     fn data_wipes_authorized(&self) -> bool {
@@ -3213,33 +3321,7 @@ impl OpsShell for AwsShell {
     }
 
     async fn firing_alarms_paged(&self) -> Option<(Vec<String>, bool)> {
-        let cw = &self.cloudwatch;
-        let res = paginate_firing_alarms(|token| async move {
-            let mut req = cw
-                .describe_alarms()
-                .state_value(aws_sdk_cloudwatch::types::StateValue::Alarm)
-                .max_records(ALARM_PAGE_MAX_RECORDS);
-            if let Some(tok) = token {
-                req = req.next_token(tok);
-            }
-            let out = req.send().await.map_err(|exc| format!("{exc:?}"))?;
-            let page_names = out
-                .metric_alarms()
-                .iter()
-                .filter_map(|a| a.alarm_name().map(ToString::to_string))
-                .collect();
-            let next = out.next_token().map(ToString::to_string);
-            Ok((page_names, next))
-        })
-        .await;
-        if let Some((ref names, true)) = res {
-            tracing::warn!(
-                count = names.len(),
-                max_pages = MAX_ALARM_PAGES,
-                "operator-portal describe_alarms truncated at page cap"
-            );
-        }
-        res
+        firing_alarms_from_client(&self.cloudwatch).await
     }
 
     async fn month_to_date_cost(&self) -> String {
@@ -3336,7 +3418,7 @@ pub fn format_mtd_cost_reading(
             || {
                 let day = chrono::Datelike::day(&now_utc);
                 if day <= crate::budget_spend::LAST_MONTHS_TOTAL_LAST_DAY {
-                    "may be last month's) (date unknown".to_string()
+                    "may be last month's, date unknown".to_string()
                 } else {
                     "date unknown".to_string()
                 }
@@ -3421,7 +3503,7 @@ mod tests {
         // On UTC days 1 to 3 it may still be December's total.
         assert_eq!(
             format_mtd_cost_reading(unstamped, jan_4 - TimeDelta::days(1)),
-            "4.50 of $54 (may be last month's) (date unknown)"
+            "4.50 of $54 (may be last month's, date unknown)"
         );
     }
 
@@ -9753,7 +9835,7 @@ data-pull phase, so the system is never blinded mid-trade";
         assert_eq!(names, vec!["a1", "a2", "a3"]);
         assert!(!truncated);
 
-        // 2) Hits MAX_ALARM_PAGES = 5 cap and surfaces truncated = true.
+        // 2) Hits MAX_ALARM_PAGES = 10 cap and surfaces truncated = true.
         let mut calls = 0usize;
         let (capped, is_truncated) = paginate_firing_alarms(|_| {
             calls += 1;
@@ -9870,4 +9952,18 @@ data-pull phase, so the system is never blinded mid-trade";
                 .contains("<footer>v-test</footer>")
         );
     }
+
+    pub(super) async fn docker_reset_off_hours_no_force() -> (i64, Value) {
+        let shell = MockShell {
+            market_hours: false,
+            forbid_ssm: Some("SSM must not be called for docker-reset without force"),
+            ..MockShell::default()
+        };
+        let resp = docker_reset(&shell, false, "NUKE-DOCKER", AUTH_SECRET).await;
+        (status_of(&resp), body_of(&resp))
+    }
 }
+
+#[cfg(test)]
+#[path = "operator_control_wave42_tests.rs"]
+mod wave42_tests;

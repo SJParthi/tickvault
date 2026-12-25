@@ -55,6 +55,13 @@ pub struct BoardDb {
     pub reachable: bool,
     /// 1m candles sealed since IST midnight; `null` on query failure.
     pub candles_1m_today: Option<u64>,
+    /// Cross-fill rows recorded since IST midnight (`cross_fill_audit`);
+    /// `null` when the table is absent or unreadable (never fabricated as 0).
+    pub cross_fill_today: Option<u64>,
+    /// Empty list when `cross_fill_today` is known (`Some`), `null` when the
+    /// table is absent or unreadable — keeps `/board`'s cross-fill tile honest
+    /// without adding any client JS.
+    pub cross_fill_events: Option<Vec<String>>,
     // `ticks_today` tile RETIRED 2026-07-19 (BATCH-5): the `ticks` writer was
     // deleted 2026-07-17 (dead live-WS sweep), so `ticks` receives no new
     // rows — the count would be a permanently-stale/zero "live ticks captured
@@ -138,10 +145,13 @@ pub(crate) async fn compute_board_data(state: &SharedAppState) -> BoardDataRespo
     // `ticks_today` tile retired 2026-07-19 (BATCH-5) — the ticks writer is
     // gone, so no ticks query is issued anymore.
     let candles_sql = format!("SELECT count() FROM candles_1m WHERE ts >= '{midnight}'");
-    let (probe, candles_1m_today) = tokio::join!(
+    let cross_fill_sql = format!("SELECT count() FROM cross_fill_audit WHERE ts >= '{midnight}'");
+    let (probe, candles_1m_today, cross_fill_today) = tokio::join!(
         super::stats::query_count(client, &base_url, "SHOW TABLES"),
         super::stats::query_count(client, &base_url, &candles_sql),
+        super::stats::query_count(client, &base_url, &cross_fill_sql),
     );
+    let cross_fill_events = cross_fill_today.map(|_| Vec::new());
 
     BoardDataResponse {
         status: BoardStatus {
@@ -155,6 +165,8 @@ pub(crate) async fn compute_board_data(state: &SharedAppState) -> BoardDataRespo
         db: BoardDb {
             reachable: probe.is_some(),
             candles_1m_today,
+            cross_fill_today,
+            cross_fill_events,
         },
     }
 }
@@ -397,8 +409,70 @@ mod tests {
             body.db.candles_1m_today.is_none(),
             "a failed count query must be null, never a fabricated 0"
         );
+        assert!(
+            body.db.cross_fill_today.is_none(),
+            "a failed cross_fill query must be null, never a fabricated 0"
+        );
+        assert!(body.db.cross_fill_events.is_none());
         // The endpoint still answers with whatever IS known.
         assert!(!body.status.build_sha_short.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_compute_board_data_cross_fill_today_handles_present_and_absent_table() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn start_query_routing_mock(cross_fill_body: &'static str) -> u16 {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind should succeed");
+            let port = listener.local_addr().expect("local_addr").port();
+            tokio::spawn(async move {
+                for _ in 0..3 {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.contains("cross_fill_audit") {
+                        cross_fill_body
+                    } else if req.contains("candles_1m") {
+                        r#"{"dataset":[[42]]}"#
+                    } else {
+                        r#"{"dataset":[["ticks"],["candles_1m"]]}"#
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+            port
+        }
+
+        // Absent `cross_fill_audit` table -> honest None (never 0), while reachable & candles stay populated.
+        let port_absent = start_query_routing_mock(
+            r#"{"error":"table does not exist [table=cross_fill_audit]"}"#,
+        )
+        .await;
+        let absent = compute_board_data(&test_state_with_port(port_absent)).await;
+        assert!(absent.db.reachable);
+        assert_eq!(absent.db.candles_1m_today, Some(42));
+        assert_eq!(absent.db.cross_fill_today, None);
+        assert_eq!(absent.db.cross_fill_events, None);
+
+        // Present `cross_fill_audit` table -> populated count + empty events list.
+        let port_ok = start_query_routing_mock(r#"{"dataset":[[3]]}"#).await;
+        let ok = compute_board_data(&test_state_with_port(port_ok)).await;
+        assert!(ok.db.reachable);
+        assert_eq!(ok.db.candles_1m_today, Some(42));
+        assert_eq!(ok.db.cross_fill_today, Some(3));
+        assert_eq!(ok.db.cross_fill_events, Some(Vec::new()));
     }
 
     // (parity/scan_connections/parse_status_json test suites deleted

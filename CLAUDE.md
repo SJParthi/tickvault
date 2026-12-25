@@ -642,13 +642,13 @@ make questdb                         # localhost:9000 (QuestDB web console)
 > | Crate | Gate floor (test-inclusive) | Production-only floor |
 > |---|---|---|
 > | common | 99.4 | 99.2 |
-> | api | 98.6 | 96.6 |
-> | trading | 97.1 | 94.9 |
-> | core | 94.5 | 88.4 |
-> | storage | 93.7 | 87.8 |
-> | tickvault-logs-mcp | 92.0 | 88.1 |
-> | aws-lambdas | 90.5 | 77.8 |
-> | **app** | **86.4** | **71.4** |
+> | api | 98.6 | 97.0 |
+> | trading | 97.1 | 95.2 |
+> | core | 94.5 | 89.0 |
+> | storage | 93.7 | 88.5 |
+> | tickvault-logs-mcp | 92.0 | 89.5 |
+> | aws-lambdas | 90.5 | 82.0 |
+> | **app** | **86.4** | **76.0** |
 > | *(any crate not listed)* | *default 63.0* | *(none)* |
 >
 > **`app` is the crate to watch, and it is the largest crate in the
@@ -838,7 +838,7 @@ Tests in `crates/*/tests/gap_enforcement.rs` verify:
 
 ## BENCHMARK BUDGETS
 
-`quality/benchmark-budgets.toml` is the executable source of truth (56 keys — 38 latency budgets + 16 per-element divisors + max_regression_pct + min_regression_delta_ns, the 1 ns noise floor added 2026-10-11 — enforced by `scripts/bench-gate.sh` via the post-merge + nightly `bench.yml` workflow). Headline subset — budget keys match real Criterion IDs mechanically (lowercased, `/`→`_`, substring match):
+`quality/benchmark-budgets.toml` is the executable source of truth (64 keys — 46 latency budgets + 16 per-element divisors + max_regression_pct + min_regression_delta_ns, the 1 ns noise floor added 2026-10-11 — enforced by `scripts/bench-gate.sh` via the post-merge + nightly `bench.yml` workflow). Headline subset — budget keys match real Criterion IDs mechanically (lowercased, `/`→`_`, substring match):
 
 | Budget key (benchmark-budgets.toml) | Real Criterion bench | Budget |
 |-------------------------------------|----------------------|--------|

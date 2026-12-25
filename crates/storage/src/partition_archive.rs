@@ -2183,6 +2183,7 @@ impl PartitionArchiver {
             return Ok(None);
         };
         let ddl_client = Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(ARCHIVE_DDL_TIMEOUT_SECS))
             .build()
             .context("failed to create DDL HTTP client for partition archiver")?;
@@ -2194,6 +2195,7 @@ impl PartitionArchiver {
         // was refused with numOfConnections=3. One fresh local TCP connect
         // per /exp request costs microseconds.
         let export_client = Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(ARCHIVE_EXPORT_TIMEOUT_SECS))
             .pool_max_idle_per_host(EXPORT_CLIENT_MAX_IDLE_PER_HOST)
             .build()

@@ -219,8 +219,9 @@ impl OrderRateLimiter {
     /// As [`Self::check`].
     pub fn check_many(&self, orders: u32) -> Result<(), OmsError> {
         let n = match NonZeroU32::new(orders) {
-            Some(n) if n.get() > 1 => n.min(self.per_second),
-            _ => return self.check(),
+            None => return Ok(()),
+            Some(n) if n.get() == 1 => return self.check(),
+            Some(n) => n.min(self.per_second),
         };
         let gcra = || matches!(self.limiter.check_n(n), Ok(Ok(())));
         let admitted = match &self.window {
@@ -1664,5 +1665,23 @@ mod tests {
             .try_consume_at(1_061, day_wall.saturating_sub(30))
             .expect("monotonic minute roll must admit even when wall clock stepped backward");
         assert_eq!(budget.used_today(), OrderBudget::MAX_PER_MINUTE + 1);
+    }
+
+    #[test]
+    fn test_wave42_check_many_zero_never_consumes_or_rejects() {
+        let limiter = OrderRateLimiter::new(1);
+        // Zero-order check before any slots are used must not consume the sole slot.
+        limiter
+            .check_many(0)
+            .expect("check_many(0) must be a no-op Ok(())");
+        // The single slot must still be available.
+        limiter
+            .check_many(1)
+            .expect("single slot must remain unused after check_many(0)");
+        // Even when completely exhausted, check_many(0) must still succeed.
+        assert!(limiter.check_many(1).is_err());
+        limiter
+            .check_many(0)
+            .expect("check_many(0) must still succeed when limiter is saturated");
     }
 }

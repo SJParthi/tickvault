@@ -152,9 +152,19 @@ enum RunEnd {
     Unsaved { why: String, rows: usize },
 }
 
-/// Puts the day's lost-rows series on the wire at zero, once at boot.
+/// Pre-registers `tv_contract_quality_instruments` at `0.0` for every grade so
+/// Prometheus scrapes see every label from boot before the first evening mark.
+pub(super) fn register_grade_gauges() {
+    for grade in ["ok", "usable", "bad", "unknown"] {
+        metrics::gauge!("tv_contract_quality_instruments", "grade" => grade).set(0.0);
+    }
+}
+
+/// Puts the day's lost-rows series and per-grade instrument gauges on the wire
+/// at zero, once at boot.
 pub(super) fn register_unsaved_rows() {
     register_given_up_rows(CONTRACT_QUALITY_DAILY_TABLE);
+    register_grade_gauges();
 }
 
 async fn read_answer(
@@ -392,13 +402,14 @@ async fn read_and_build(
     let exec_url = format!("http://{}:{}/exec", questdb.host, questdb.http_port);
     wait_ready(&client, &exec_url, date, today).await?;
     let day_start = day_start_ist_nanos(date);
-    let gaps: Vec<GapCells> = parse_rows(
-        &read_answer(&client, &exec_url, &gaps_sql(day_start))
+    let gaps_body = read_answer(&client, &exec_url, &gaps_sql(day_start))
+        .await
+        .map_err(|e| format!("down-times: {e}"))?;
+    let gaps: Vec<GapCells> =
+        tokio::task::spawn_blocking(move || parse_rows(&gaps_body, MAX_GAP_ROWS))
             .await
-            .map_err(|e| format!("down-times: {e}"))?,
-        MAX_GAP_ROWS,
-    )
-    .map_err(|e| format!("down-times: {e}"))?;
+            .map_err(|e| format!("down-times: {e}"))?
+            .map_err(|e| format!("down-times: {e}"))?;
     let candles = read_candles(&client, &exec_url, day_start, session).await?;
     let built = tokio::task::spawn_blocking(move || {
         let sockets = read_socket_log(Path::new(SOCKET_LOG_DIR), date)
@@ -495,13 +506,21 @@ async fn load_marks(
     let exec_url = format!("http://{}:{}/exec", questdb.host, questdb.http_port);
     let sql = marks_sql(day_start_ist_nanos(marked));
     let body = read_answer(&client, &exec_url, &sql).await?;
-    let rows: Vec<MarkCells> = parse_rows(&body, MAX_MARK_ROWS)?;
-    // Rows this process wrote are not all readable at once; a part of them
-    // would leave the rest unknown all day.
-    if rows.is_empty() || rows.len() < written_here {
+    let today_day = ist_day_of_ist_nanos(day_start_ist_nanos(today));
+    let marks = tokio::task::spawn_blocking(move || {
+        let rows: Vec<MarkCells> = parse_rows(&body, MAX_MARK_ROWS)?;
+        // Rows this process wrote are not all readable at once; a part of them
+        // would leave the rest unknown all day.
+        if rows.is_empty() || rows.len() < written_here {
+            return Ok::<_, String>(None);
+        }
+        Ok(Some(marks_for_gate(today_day, &rows)))
+    })
+    .await
+    .map_err(|e| format!("marks: {e}"))??;
+    let Some(marks) = marks else {
         return Ok(false);
-    }
-    let marks = marks_for_gate(ist_day_of_ist_nanos(day_start_ist_nanos(today)), &rows);
+    };
     gate.publish_marks(Arc::new(marks));
     Ok(true)
 }
@@ -533,13 +552,23 @@ pub(super) async fn run_evening(
             if config.contract_quality.report_enabled
                 && may_start_run(secs, calendar.is_session_day(today))
             {
-                let due = days_to_look_at(&calendar, today, secs)
+                let candidates: Vec<NaiveDate> = days_to_look_at(&calendar, today, secs)
                     .into_iter()
-                    .find(|d| {
-                        attempts.get(d).copied().unwrap_or(0) < MAX_ATTEMPTS
-                            && !crate::daily_task_marker::daily_marker_exists(MARKER_TASK, *d)
+                    .filter(|d| attempts.get(d).copied().unwrap_or(0) < MAX_ATTEMPTS)
+                    .collect();
+                let next_day = if candidates.is_empty() {
+                    None
+                } else {
+                    tokio::task::spawn_blocking(move || {
+                        candidates.into_iter().find(|d| {
+                            !crate::daily_task_marker::daily_marker_exists(MARKER_TASK, *d)
+                        })
                     })
-                    .and_then(|d| session_of(&calendar, d).map(|session| (d, session)));
+                    .await
+                    .ok()
+                    .flatten()
+                };
+                let due = next_day.and_then(|d| session_of(&calendar, d).map(|s| (d, s)));
                 if let Some((date, session)) = due {
                     let tried = attempts.entry(date).or_default();
                     *tried += 1;
@@ -585,7 +614,9 @@ fn finish_run(date: NaiveDate, end: &RunEnd, last: bool, attempts: &mut HashMap<
             // Without the marker a restart marks the day again, onto the same
             // rows; this process does not.
             attempts.insert(date, MAX_ATTEMPTS);
-            if let Err(err) = crate::daily_task_marker::try_write_daily_marker(MARKER_TASK, date) {
+            if let Err(err) = tickvault_storage::off_worker::off_worker(|| {
+                crate::daily_task_marker::try_write_daily_marker(MARKER_TASK, date)
+            }) {
                 warn!(%date, ?err, "contract quality: the day is marked but its marker is not saved");
             }
         }

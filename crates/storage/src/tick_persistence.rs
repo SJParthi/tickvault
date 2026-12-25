@@ -980,10 +980,7 @@ async fn ensure_ticks_tables_verdict(questdb_config: &QuestDbConfig) -> TicksEns
         "http://{}:{}/exec",
         questdb_config.host, questdb_config.http_port
     );
-    let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(QUESTDB_DDL_TIMEOUT_SECS))
-        .build()
-    {
+    let client = match crate::http_client::build_probe_client(QUESTDB_DDL_TIMEOUT_SECS) {
         Ok(c) => c,
         Err(err) => {
             metrics::counter!("tv_tick_persist_errors_total", "stage" => "ensure_client_build")

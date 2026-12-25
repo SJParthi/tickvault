@@ -129,6 +129,7 @@ fn write_private(path: &Path, body: &[u8]) -> Result<()> {
         .write(true)
         .create_new(true)
         .mode(0o600)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
         .open(path)
         .map_err(|_| failure("cannot create backup record"))?;
     file.write_all(body)
@@ -369,7 +370,11 @@ fn copy_one(source: &Path, destination: &Path, expected: &Stamp) -> Result<()> {
     if Stamp::from(&metadata) != *expected || !metadata.is_file() {
         return Err(failure("source changed before capture"));
     }
-    let mut input = File::open(source).map_err(|_| failure("source unreadable"))?;
+    let mut input = OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(source)
+        .map_err(|_| failure("source unreadable"))?;
     if Stamp::from(
         &input
             .metadata()
@@ -389,6 +394,7 @@ fn copy_one(source: &Path, destination: &Path, expected: &Stamp) -> Result<()> {
         .write(true)
         .create_new(true)
         .mode(0o600)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
         .open(destination)
         .map_err(|_| failure("cannot create snapshot file"))?;
     let written = std::io::copy(

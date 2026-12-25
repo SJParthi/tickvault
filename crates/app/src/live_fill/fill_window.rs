@@ -1128,11 +1128,21 @@ const fn worse(side: Side, a: i64, b: i64) -> i64 {
     }
 }
 
-/// `price` moved `tick` against `side`. O(1).
+/// `price` moved `tick` against `side`. For a valid sell price (`price >= tick`,
+/// `tick > 0`), floors at `tick` (e.g. ₹0.05 = 5 paise) so expiry-day long-option
+/// sell exits at the exchange minimum tick remain fillable instead of dropping to 0.
+/// O(1).
 const fn against(side: Side, price: i64, tick: i64) -> i64 {
     match side {
         Side::Buy => price.saturating_add(tick),
-        Side::Sell => price.saturating_sub(tick),
+        Side::Sell => {
+            if tick > 0 && price >= tick {
+                let moved = price.saturating_sub(tick);
+                if moved < tick { tick } else { moved }
+            } else {
+                price.saturating_sub(tick)
+            }
+        }
     }
 }
 
@@ -2298,5 +2308,52 @@ mod tests {
             proptest::prop_assert_eq!(a, b);
             proptest::prop_assert_eq!(sa.slices(), sb.slices());
         }
+    }
+
+    #[test]
+    fn test_wave42_sell_exit_at_single_tick_floors_at_tick_and_fills() {
+        // ₹0.05 (5 paise) expiry-day option Sell exit with 5-paise tick and
+        // 5-paise limit: adverse movement must floor at 5 paise (not 0), so
+        // the second is NOT falsely marked beyond_limit and the exit fills.
+        assert_eq!(against(Side::Sell, 5, 5), 5);
+        assert_eq!(against(Side::Sell, 10, 5), 5);
+        assert_eq!(against(Side::Sell, 15, 5), 10);
+        assert_eq!(
+            against(Side::Sell, 0, 5),
+            -5,
+            "invalid 0 price stays rejected"
+        );
+        assert_eq!(against(Side::Buy, 5, 5), 10);
+
+        let mut secs = vec![SecondBar {
+            sec: DEC + 1,
+            high_paise: 5,
+            low_paise: 5,
+            volume: 1_000,
+        }];
+        let mut sched = FillSchedule::with_capacity(FillSchedule::required_capacity(5, 0));
+        let (summary, beyond) = price_held_window(
+            &HeldPricing {
+                side: Side::Sell,
+                qty: 50,
+                tick_paise: 5,
+                participation_bps: 10_000,
+                max_fill_seconds: 5,
+                limit_paise: 5,
+                decision_bar: SecondBar {
+                    sec: DEC,
+                    high_paise: 5,
+                    low_paise: 5,
+                    volume: 100,
+                },
+                book: Default::default(),
+            },
+            &mut secs,
+            &mut sched,
+        )
+        .expect("₹0.05 expiry Sell exit must fill");
+        assert_eq!(beyond, 0);
+        assert_eq!(summary.filled_qty, 50);
+        assert_eq!(summary.vwap_paise, Some(5));
     }
 }

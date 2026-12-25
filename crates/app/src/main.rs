@@ -3148,9 +3148,11 @@ async fn async_main() -> Result<()> {
     // Operator Quote 31 (2026-10-21): after the close, hold the scheduled
     // stops off until the day's data is in the database. No environment
     // (a dev run without TV_ENVIRONMENT) means no hold to write.
-    let _drain_hold = tickvault_core::auth::secret_manager::resolve_environment()
-        .ok()
-        .map(tickvault_app::drain_hold::spawn_drain_hold_supervisor);
+    let _drain_hold = (std::env::var_os("TV_ENVIRONMENT").is_some()
+        || std::env::var_os("ENVIRONMENT").is_some())
+    .then(|| tickvault_core::auth::secret_manager::resolve_environment().ok())
+    .flatten()
+    .map(tickvault_app::drain_hold::spawn_drain_hold_supervisor);
 
     // BP-07 (PROC-01, 2026-07-01): supervised OOM-kill monitor. Reads the
     // cgroup-v2 `memory.events` `oom_kill` counter vs a boot baseline every
@@ -6005,6 +6007,10 @@ async fn run_process_runloop(
     .await;
     let _ = tickvault_app::order_runtime::shutdown_order_runtime(
         tickvault_app::order_runtime::ORDER_RUNTIME_SHUTDOWN_BUDGET,
+    )
+    .await;
+    let _ = tickvault_app::trade_diary::shutdown_trade_diary(
+        tickvault_app::trade_diary::TRADE_DIARY_SHUTDOWN_BUDGET,
     )
     .await;
 

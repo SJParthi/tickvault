@@ -70,6 +70,35 @@ pub const WS_BOOT_DEFER_RELEASED_METRIC: &str = "tv_websocket_boot_connect_defer
 /// Callers that want to cancel the defer (e.g. on graceful shutdown)
 /// should race this future against their shutdown signal via
 /// `tokio::select!`.
+/// Maximum single sleep slice while waiting for market open (60 s).
+/// Recomputing remaining wall time every slice ensures a forward NTP step or
+/// host suspend/resume wakes within at most one slice instead of sleeping
+/// through live trading.
+const DEFER_SLEEP_SLICE_SECS: u64 = 60;
+
+/// Sleeps up to `initial_sleep_secs` in `slice_secs` increments, recomputing
+/// the remaining wall-clock time via `wall_remaining_secs` before each slice.
+/// Returns the total seconds actually slept.
+async fn sleep_rechecking_wall_clock(
+    initial_sleep_secs: u64,
+    slice_secs: u64,
+    mut wall_remaining_secs: impl FnMut() -> u64,
+) -> u64 {
+    let slice_cap = slice_secs.max(1);
+    let mut slept_secs = 0_u64;
+    while slept_secs < initial_sleep_secs {
+        let wall_rem = wall_remaining_secs();
+        if wall_rem == 0 {
+            break;
+        }
+        let budget_rem = initial_sleep_secs.saturating_sub(slept_secs);
+        let step = wall_rem.min(budget_rem).min(slice_cap);
+        tokio::time::sleep(Duration::from_secs(step)).await;
+        slept_secs = slept_secs.saturating_add(step);
+    }
+    slept_secs
+}
+
 // TEST-EXEMPT: covered by defer_returns_immediately_during_market_hours, defer_sleeps_when_outside_market_hours, defer_is_cancel_safe_and_sleeps_expected_duration, and source-scanning regression guards below
 pub async fn defer_until_market_open_ist(ws_kind: &'static str, task_label: &str) {
     if is_trading_session_now() {
@@ -92,12 +121,19 @@ pub async fn defer_until_market_open_ist(ws_kind: &'static str, task_label: &str
     );
     metrics::counter!(WS_BOOT_DEFER_METRIC, "ws_kind" => ws_kind).increment(1);
 
-    tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
+    let slept_secs = sleep_rechecking_wall_clock(sleep_secs, DEFER_SLEEP_SLICE_SECS, || {
+        if is_trading_session_now() {
+            0
+        } else {
+            secs_until_next_trading_session_open_ist()
+        }
+    })
+    .await;
 
     info!(
         ws_kind,
         task_label,
-        slept_secs = sleep_secs,
+        slept_secs,
         "WebSocket boot connect gate released — trading session entered, proceeding to connect"
     );
     metrics::counter!(WS_BOOT_DEFER_RELEASED_METRIC, "ws_kind" => ws_kind).increment(1);
@@ -250,5 +286,39 @@ mod tests {
             "order_update_connection.rs MUST tag the defer call with \
              ws_kind=\"order_update\"."
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_wave42_defer_sleep_slices_wake_early_on_forward_clock_jump() {
+        // Simulate a 3h (10_800s) initial off-hours sleep where after 2 slices
+        // (120s), an NTP forward step / VM suspend-resume lands in live trading
+        // (wall_remaining_secs() -> 0): must wake at 120s, not 10_800s.
+        let calls = std::cell::Cell::new(0_u32);
+        let start = tokio::time::Instant::now();
+        let slept = sleep_rechecking_wall_clock(10_800, DEFER_SLEEP_SLICE_SECS, || {
+            let n = calls.get();
+            calls.set(n + 1);
+            if n < 2 { 10_800 - u64::from(n) * 60 } else { 0 }
+        })
+        .await;
+        assert_eq!(slept, 120);
+        assert_eq!(start.elapsed(), Duration::from_secs(120));
+
+        // Simulate a forward jump that shortens remaining time from 10_800s to 25s
+        // after one 60s slice: must sleep 60 + 25 = 85s total.
+        let calls2 = std::cell::Cell::new(0_u32);
+        let start2 = tokio::time::Instant::now();
+        let slept2 = sleep_rechecking_wall_clock(10_800, DEFER_SLEEP_SLICE_SECS, || {
+            let n = calls2.get();
+            calls2.set(n + 1);
+            match n {
+                0 => 10_800,
+                1 => 25,
+                _ => 0,
+            }
+        })
+        .await;
+        assert_eq!(slept2, 85);
+        assert_eq!(start2.elapsed(), Duration::from_secs(85));
     }
 }

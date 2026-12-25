@@ -438,6 +438,8 @@ pub struct LiveCandleBook {
     /// late on frame `fi` ([`MAX_FRAMES`] bits). Reset at the start of every
     /// tick: 4 stores, no allocation.
     last_tick_late: [u64; MAX_FRAMES / 64],
+    /// Configured session open (seconds of IST day); 0 on `SessionSpan::WHOLE_DAY`.
+    session_open_sod: i64,
 }
 
 impl LiveCandleBook {
@@ -481,7 +483,7 @@ impl LiveCandleBook {
                 return Err(ConfigError::DuplicateFrame(secs));
             }
             let size = i64::from(secs);
-            let span = if secs == 1 {
+            let frame_span = if secs == 1 {
                 SessionSpan::WHOLE_DAY
             } else {
                 span
@@ -490,8 +492,8 @@ impl LiveCandleBook {
                 secs,
                 size,
                 // `len + size - 1` over `size`: both above 0.
-                per_day: (span.len_secs() + size - 1) / size,
-                span,
+                per_day: (frame_span.len_secs() + size - 1) / size,
+                span: frame_span,
                 min_live_bucket: NO_BUCKET,
                 next_due_ns: i64::MAX,
                 open_heap: Vec::with_capacity(keys.len()),
@@ -518,6 +520,7 @@ impl LiveCandleBook {
                 ..Counters::default()
             },
             last_tick_late: [0; MAX_FRAMES / 64],
+            session_open_sod: span.open_sod(),
         })
     }
     // O(1) EXEMPT: end
@@ -706,12 +709,12 @@ impl LiveCandleBook {
     ) -> TickVerdict {
         let nf = self.frames.len();
         let mut late_frames: u16 = 0;
-        // The day's market open (09:15:00) as an IST epoch second, for the
-        // first session bucket's volume (one division per tick).
-        let market_open = secs
-            .div_euclid(SECS_PER_DAY)
-            .saturating_mul(SECS_PER_DAY)
-            .saturating_add(MARKET_OPEN_SECS_OF_DAY);
+        let day_midnight = secs.div_euclid(SECS_PER_DAY).saturating_mul(SECS_PER_DAY);
+        let default_open_sod = if self.session_open_sod > 0 {
+            self.session_open_sod
+        } else {
+            MARKET_OPEN_SECS_OF_DAY
+        };
         let first_differs = volume.first_session_delta != volume.delta;
         if volume.restart {
             for fi in 0..nf {
@@ -725,6 +728,12 @@ impl LiveCandleBook {
                 continue;
             }
             let bucket = frame.bucket_of(secs);
+            let open_sod = if frame.span.open_sod() > 0 {
+                frame.span.open_sod()
+            } else {
+                default_open_sod
+            };
+            let market_open = day_midnight.saturating_add(open_sod);
             let delta = if first_differs && frame.holds(bucket, market_open) {
                 volume.first_session_delta
             } else {
@@ -785,7 +794,10 @@ impl LiveCandleBook {
                 // bucket on the live cumulative: its opening tick adds 0.
                 volume: if slot.chain_broken { 0 } else { delta },
                 tick_count: 1,
-                last_exchange_secs: secs,
+                // When opening on a stale packet, seed `last_exchange_secs` to
+                // `i64::MIN` so the first non-stale trade in this bucket always
+                // supersedes the stale close regardless of exchange second.
+                last_exchange_secs: if volume.stale { i64::MIN } else { secs },
                 last_receipt_ns: receipt_ns,
                 chain_broken: false,
             };
