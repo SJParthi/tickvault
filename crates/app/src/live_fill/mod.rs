@@ -295,6 +295,8 @@ pub fn register_metrics() {
     for kind in CHAIN_LOSS_KINDS {
         metrics::counter!(CHAIN_LOSS_COUNTER, "kind" => kind).increment(0);
     }
+    exit_watch::register_exit_metrics();
+    crate::trade_diary::register_given_up_rows_metrics();
 }
 
 /// What the boot decided.

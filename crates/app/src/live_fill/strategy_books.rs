@@ -76,6 +76,7 @@ pub const REASON_NOT_IN_BOOK: &str = "strategy_or_contract_not_in_book";
 const NO_OWNER: u8 = u8::MAX;
 const NO_GROUP: u32 = u32::MAX;
 const UNKNOWN_GROUP: u32 = u32::MAX - 1;
+const NO_POS: u32 = u32::MAX;
 const NANOS_PER_MINUTE: i64 = 60 * 1_000_000_000;
 
 /// Why a strategy opens nothing new. Never applied to an exit.
@@ -196,6 +197,8 @@ struct Strategy {
     /// Fired today.
     day_stop: Option<StopCause>,
     held_entries: u32,
+    /// Count of contracts currently open (`shares != 0`) for this strategy. O(1).
+    open_contracts: usize,
     score: Score,
 }
 
@@ -232,7 +235,11 @@ pub struct StrategyBooks {
     groups: Vec<Group>,
     /// Indexes of the busy contracts.
     active: Vec<u32>,
+    /// Per contract: index in `active`, or [`NO_POS`], for O(1) `swap_remove`.
+    active_pos: Vec<u32>,
     orders: HashMap<i64, Tracked, ahash::RandomState>,
+    /// Number of tracked orders currently marked `sent = true`. O(1) `awaits_report`.
+    sent_count: usize,
     /// Strategies that ran earlier today and are not loaded now: kept, so a
     /// later start that loads them again still sees their loss and their stop.
     absent: Vec<SavedStrategy>,
@@ -273,7 +280,9 @@ impl StrategyBooks {
         let mut groups = Vec::new();
         let mut held = Vec::with_capacity(universe.len());
         for key in universe {
-            let group = match label_of(key).and_then(option_parts) {
+            let group = match label_of(key)
+                .and_then(|label| option_parts(label).or_else(|| future_parts(label)))
+            {
                 Some((under, expiry, right)) => *ids
                     .entry((key.exchange_segment, under, expiry, right))
                     .or_insert_with(|| {
@@ -313,19 +322,23 @@ impl StrategyBooks {
                 },
                 day_stop: None,
                 held_entries: 0,
+                open_contracts: 0,
                 score: Score::default(),
             })
             .collect();
+        let active_pos = vec![NO_POS; universe.len()];
         Self {
             strategies,
             keys: universe.to_vec(),
             held,
             groups,
             active: Vec::with_capacity(MAX_PENDING_ORDERS),
+            active_pos,
             orders: HashMap::with_capacity_and_hasher(
                 MAX_PENDING_ORDERS * 2,
                 ahash::RandomState::new(),
             ),
+            sent_count: 0,
             absent: Vec::new(),
             writer: None,
             dirty: true,
@@ -399,11 +412,13 @@ impl StrategyBooks {
             let Some(mine) = self.held.get_mut(k) else {
                 continue;
             };
+            let (old_owner, was_open) = (mine.owner, mine.shares != 0);
             mine.owner = owner;
             mine.shares = h.shares;
             mine.cost = h.cost_paise;
             mine.lot_size = h.lot_size;
             mine.mark = h.mark_paise.max(0);
+            self.update_open_contracts(old_owner, was_open, owner, h.shares != 0);
             // Not judged yet: half of the positions is not the score.
             self.revalue(k);
             self.refresh_busy(k);
@@ -435,7 +450,9 @@ impl StrategyBooks {
     pub fn start_day(&mut self, day: i64) {
         self.day = day;
         self.orders.clear();
+        self.sent_count = 0;
         self.active.clear();
+        self.active_pos.fill(NO_POS);
         self.absent.clear();
         for g in &mut self.groups {
             g.owner = NO_OWNER;
@@ -457,6 +474,7 @@ impl StrategyBooks {
         for s in &mut self.strategies {
             s.day_stop = None;
             s.held_entries = 0;
+            s.open_contracts = 0;
             s.score = Score::default();
         }
         self.dirty = true;
@@ -600,7 +618,7 @@ impl StrategyBooks {
         {
             s.held_entries = s.held_entries.saturating_add(1);
         }
-        self.orders.insert(
+        if let Some(old) = self.orders.insert(
             signal_id,
             Tracked {
                 order,
@@ -608,7 +626,10 @@ impl StrategyBooks {
                 expected: 0,
                 avg_paise: None,
             },
-        );
+        ) && old.sent
+        {
+            self.sent_count = self.sent_count.saturating_sub(1);
+        }
         self.refresh_busy(k);
     }
 
@@ -621,6 +642,7 @@ impl StrategyBooks {
         t.expected = expected;
         t.avg_paise = avg_paise;
         if !std::mem::replace(&mut t.sent, true) {
+            self.sent_count = self.sent_count.saturating_add(1);
             let order = t.order;
             self.leave_held(&order);
         }
@@ -639,7 +661,9 @@ impl StrategyBooks {
     /// once. O(1).
     pub fn on_ended(&mut self, signal_id: i64, now_ns: i64) -> Option<OrderNotice> {
         let t = self.orders.remove(&signal_id)?;
-        if !t.sent {
+        if t.sent {
+            self.sent_count = self.sent_count.saturating_sub(1);
+        } else {
             self.leave_held(&t.order);
         }
         self.close_order(&t.order);
@@ -672,7 +696,9 @@ impl StrategyBooks {
         let t = signal_id.and_then(|s| self.orders.remove(&s));
         let mut booked = 0;
         if let Some(t) = &t {
-            if !t.sent {
+            if t.sent {
+                self.sent_count = self.sent_count.saturating_sub(1);
+            } else {
                 self.leave_held(&t.order);
             }
             booked = change.clamp(t.expected.min(0), t.expected.max(0));
@@ -738,10 +764,9 @@ impl StrategyBooks {
         }
     }
 
-    /// Whether an order handed to the order runtime has no answer yet.
-    /// O(open orders), cold.
+    /// Whether an order handed to the order runtime has no answer yet. O(1).
     pub(super) fn awaits_report(&self) -> bool {
-        self.orders.values().any(|t| t.sent)
+        self.sent_count > 0
     }
 
     /// The positions held: contract index and signed shares. O(held).
@@ -754,7 +779,7 @@ impl StrategyBooks {
 
     /// The end of one pass of the chain: hands changed books to the writer,
     /// and logs one line per active strategy when the minute turns. Two
-    /// compares when neither is due.
+    /// compares when neither is due; O(strategies) on minute turn.
     pub fn end_of_pass(&mut self, now_ns: i64) {
         if self.dirty {
             self.dirty = false;
@@ -768,25 +793,16 @@ impl StrategyBooks {
         }
         self.minute = minute;
         for (i, s) in self.strategies.iter().enumerate() {
-            if s.score == Score::default() && s.held_entries == 0 {
+            if s.score == Score::default() && s.held_entries == 0 && s.open_contracts == 0 {
                 continue;
             }
             let owner = slot_of(i);
-            let open = self
-                .active
-                .iter()
-                .filter(|&&ki| {
-                    self.held
-                        .get(ki as usize)
-                        .is_some_and(|h| h.owner == owner && h.shares != 0)
-                })
-                .count();
             info!(
                 strategy = %s.name,
                 version = s.version,
                 realised_paise = s.score.realised_paise,
                 running_paise = s.score.running_paise,
-                open_contracts = open,
+                open_contracts = s.open_contracts,
                 fills = s.score.fills,
                 entries_refused = s.score.entries_refused,
                 new_entries = self.entry_stop(owner).unwrap_or("on"),
@@ -882,6 +898,26 @@ impl StrategyBooks {
         self.refresh_busy(k);
     }
 
+    /// Maintains each strategy's O(1) `open_contracts` count when a holding
+    /// transitions between flat and open or changes owner. O(1).
+    fn update_open_contracts(
+        &mut self,
+        old_owner: u8,
+        was_open: bool,
+        new_owner: u8,
+        now_open: bool,
+    ) {
+        if was_open == now_open && old_owner == new_owner {
+            return;
+        }
+        if was_open && let Some(s) = self.strategies.get_mut(usize::from(old_owner)) {
+            s.open_contracts = s.open_contracts.saturating_sub(1);
+        }
+        if now_open && let Some(s) = self.strategies.get_mut(usize::from(new_owner)) {
+            s.open_contracts = s.open_contracts.saturating_add(1);
+        }
+    }
+
     /// Books `q` signed shares of contract `k` at `price`. A booked fill with
     /// no usable price makes the owner's score unsure. O(1).
     fn book(&mut self, k: usize, q: i64, price: Option<i64>) {
@@ -889,6 +925,7 @@ impl StrategyBooks {
             return;
         };
         let owner = h.owner;
+        let was_open = h.shares != 0;
         let known = price.filter(|p| *p > 0);
         if let Some(p) = known {
             h.price_unpriced(p);
@@ -909,6 +946,8 @@ impl StrategyBooks {
         if h.mark == 0 {
             h.mark = price;
         }
+        let now_open = shares != 0;
+        self.update_open_contracts(owner, was_open, owner, now_open);
         if let Some(s) = self.strategies.get_mut(usize::from(owner)) {
             s.score.realised_paise = s.score.realised_paise.saturating_add(made);
         }
@@ -1009,8 +1048,7 @@ impl StrategyBooks {
         );
     }
 
-    /// Moves contract `k` in or out of the held set after a change. O(1), and
-    /// O(positions held) when it is let go.
+    /// Moves contract `k` in or out of the held set after a change. O(1).
     fn refresh_busy(&mut self, k: usize) {
         let Some(h) = self.held.get_mut(k) else {
             return;
@@ -1024,19 +1062,40 @@ impl StrategyBooks {
         let ki = u32::try_from(k).unwrap_or(u32::MAX);
         let group = self.groups.get_mut(group as usize);
         if busy {
-            self.active.push(ki);
+            if let Some(slot) = self.active_pos.get_mut(k)
+                && *slot == NO_POS
+            {
+                *slot = u32::try_from(self.active.len()).unwrap_or(NO_POS);
+                self.active.push(ki);
+            }
             if let Some(g) = group {
                 if g.busy == 0 {
                     g.owner = owner;
+                } else if g.owner != owner {
+                    g.owner = NO_OWNER;
                 }
                 g.busy = g.busy.saturating_add(1);
             }
         } else {
             h.owner = NO_OWNER;
             h.cost = 0;
-            self.active.retain(|&a| a != ki);
+            if let Some(pos) = self.active_pos.get(k).copied().filter(|&p| p != NO_POS) {
+                let idx = pos as usize;
+                self.active_pos[k] = NO_POS;
+                if idx < self.active.len() {
+                    self.active.swap_remove(idx);
+                    if let Some(&moved_ki) = self.active.get(idx)
+                        && let Some(moved_slot) = self.active_pos.get_mut(moved_ki as usize)
+                    {
+                        *moved_slot = pos;
+                    }
+                }
+            }
             if let Some(g) = group {
                 g.busy = g.busy.saturating_sub(1);
+                if g.busy == 0 {
+                    g.owner = NO_OWNER;
+                }
             }
         }
     }
@@ -1114,6 +1173,202 @@ fn option_parts(label: &str) -> Option<(&str, &str, &str)> {
     ok.then_some((under, expiry, right))
 }
 
+/// The underlying, expiry and `"FUT"` marker of a futures label, such as
+/// `NIFTY-Jun2026-FUT`, `BANKNIFTY-25Jun2026-FUT`, or
+/// `BAJAJ-AUTO-Jun2026-FUT`. `None` when it is not one. O(label).
+fn future_parts(label: &str) -> Option<(&str, &str, &str)> {
+    let (rest, right) = label.rsplit_once('-')?;
+    let (under, expiry) = rest.rsplit_once('-')?;
+    let ok = right == "FUT"
+        && !under.is_empty()
+        && expiry.bytes().any(|b| b.is_ascii_digit())
+        && expiry.bytes().any(|b| b.is_ascii_alphabetic());
+    ok.then_some((under, expiry, right))
+}
+
 #[cfg(test)]
 #[path = "strategy_books_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wave42_tests {
+    use super::*;
+
+    fn member(name: &str, version: u32) -> BookMember {
+        BookMember {
+            name: name.to_owned(),
+            version,
+            daily_loss_limit_rupees: 10_000,
+            entries_off: false,
+        }
+    }
+
+    #[test]
+    fn test_wave42_strategy_books_futures_grouping_and_invalid_labels() {
+        assert_eq!(
+            future_parts("NIFTY-Jun2026-FUT"),
+            Some(("NIFTY", "Jun2026", "FUT"))
+        );
+        assert_eq!(
+            future_parts("BAJAJ-AUTO-25Jun2026-FUT"),
+            Some(("BAJAJ-AUTO", "25Jun2026", "FUT"))
+        );
+        for bad in [
+            "",
+            "-",
+            "NIFTY-FUT",
+            "-Jun2026-FUT",
+            "NIFTY-2026-FUT",
+            "NIFTY-Jun-FUT",
+            "NIFTY-Jun2026-CE",
+            "NIFTY-25Jun2026-26000-CE",
+            "weird",
+        ] {
+            assert_eq!(future_parts(bad), None, "{bad}");
+        }
+
+        let nse_fut = InstrumentKey {
+            security_id: 50_001,
+            exchange_segment: ExchangeSegment::NseFno.binary_code(),
+        };
+        let bse_fut = InstrumentKey {
+            security_id: 50_002,
+            exchange_segment: ExchangeSegment::BseFno.binary_code(),
+        };
+        let nse_ce = InstrumentKey {
+            security_id: 50_003,
+            exchange_segment: ExchangeSegment::NseFno.binary_code(),
+        };
+        let bad_deriv = InstrumentKey {
+            security_id: 50_004,
+            exchange_segment: ExchangeSegment::NseFno.binary_code(),
+        };
+        let universe = [nse_fut, bse_fut, nse_ce, bad_deriv];
+        let books = StrategyBooks::new(
+            &[member("alpha", 1), member("beta", 1)],
+            &universe,
+            |k| match k.security_id {
+                50_001 => Some("NIFTY-25Jun2026-FUT"),
+                50_002 => Some("SENSEX-Jun2026-FUT"),
+                50_003 => Some("NIFTY-25Jun2026-25000-CE"),
+                50_004 => Some("NIFTY-FUT"),
+                _ => None,
+            },
+            20_500,
+        );
+        assert_ne!(books.held[0].group, UNKNOWN_GROUP);
+        assert_ne!(books.held[1].group, UNKNOWN_GROUP);
+        assert_ne!(books.held[0].group, books.held[2].group);
+        assert_eq!(books.held[3].group, UNKNOWN_GROUP);
+        assert_eq!(books.judge_entry(0, 0), Ok(()));
+        assert_eq!(books.judge_entry(1, 1), Ok(()));
+        assert_eq!(books.judge_entry(0, 3), Err(REASON_FACTS_UNKNOWN));
+    }
+
+    #[test]
+    fn test_wave42_strategy_books_mixed_owner_and_o1_bookkeeping() {
+        let ce1 = InstrumentKey {
+            security_id: 60_001,
+            exchange_segment: ExchangeSegment::NseFno.binary_code(),
+        };
+        let ce2 = InstrumentKey {
+            security_id: 60_002,
+            exchange_segment: ExchangeSegment::NseFno.binary_code(),
+        };
+        let ce3 = InstrumentKey {
+            security_id: 60_003,
+            exchange_segment: ExchangeSegment::NseFno.binary_code(),
+        };
+        let universe = [ce1, ce2, ce3];
+        let mut books = StrategyBooks::new(
+            &[member("alpha", 1), member("beta", 1)],
+            &universe,
+            |k| match k.security_id {
+                60_001 => Some("NIFTY-25Jun2026-25000-CE"),
+                60_002 => Some("NIFTY-25Jun2026-25050-CE"),
+                60_003 => Some("NIFTY-25Jun2026-25100-CE"),
+                _ => None,
+            },
+            20_500,
+        );
+
+        // Restoring two holdings in the SAME option group with DIFFERENT owners
+        // must mark the group `NO_OWNER` so neither strategy can enter a third strike
+        // in that mixed-owner group until both positions clear.
+        books.restore(&SavedBooks {
+            day: 20_500,
+            strategies: vec![],
+            holdings: vec![
+                SavedHolding {
+                    security_id: ce1.security_id,
+                    segment: ce1.exchange_segment,
+                    owner: Some("alpha".to_owned()),
+                    shares: 65,
+                    cost_paise: 65 * 10_000,
+                    lot_size: 65,
+                    mark_paise: 10_000,
+                },
+                SavedHolding {
+                    security_id: ce2.security_id,
+                    segment: ce2.exchange_segment,
+                    owner: Some("beta".to_owned()),
+                    shares: 65,
+                    cost_paise: 65 * 10_000,
+                    lot_size: 65,
+                    mark_paise: 10_000,
+                },
+            ],
+        });
+        assert_eq!(books.strategies[0].open_contracts, 1);
+        assert_eq!(books.strategies[1].open_contracts, 1);
+        assert_eq!(books.judge_entry(0, 2), Err(REASON_SAME_SIDE_HELD));
+        assert_eq!(books.judge_entry(1, 2), Err(REASON_SAME_SIDE_HELD));
+
+        // O(1) sent_count + active_pos swap_remove on close of first active entry.
+        assert!(!books.awaits_report());
+        books.on_held(
+            101,
+            OpenOrder {
+                owner: 0,
+                ki: 0,
+                key: ce1,
+                intent_id: 1,
+                exit: true,
+                side: Side::Sell,
+                asked_lots: 1,
+                lot_size: 65,
+            },
+        );
+        assert!(!books.awaits_report());
+        books.on_sent(101, -65, Some(10_500));
+        assert!(books.awaits_report());
+        books.on_report(Some(101), 0, 0, 1_000);
+        assert!(!books.awaits_report());
+        assert_eq!(books.strategies[0].open_contracts, 0);
+        assert_eq!(books.strategies[1].open_contracts, 1);
+        assert_eq!(books.active_pos[0], NO_POS);
+        assert_eq!(books.active_pos[1], 0, "swap_remove updated moved index");
+        assert_eq!(books.active, vec![1]);
+
+        // Closing beta's position empties the group and re-opens it.
+        books.on_held(
+            102,
+            OpenOrder {
+                owner: 1,
+                ki: 1,
+                key: ce2,
+                intent_id: 2,
+                exit: true,
+                side: Side::Sell,
+                asked_lots: 1,
+                lot_size: 65,
+            },
+        );
+        books.on_sent(102, -65, Some(10_500));
+        books.on_report(Some(102), 1, 0, 2_000);
+        assert_eq!(books.strategies[1].open_contracts, 0);
+        assert!(books.active.is_empty());
+        assert_eq!(books.active_pos[1], NO_POS);
+        assert_eq!(books.judge_entry(0, 2), Ok(()));
+    }
+}

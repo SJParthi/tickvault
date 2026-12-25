@@ -62,14 +62,19 @@ impl PriceBandsConfig {
     }
 
     /// The recent-trades row in force on `day`: the latest one that has
-    /// started. `None` when there is none, or when ANY row's date cannot be
-    /// read (a misspelt newer row must not leave an old one in force).
+    /// started. `None` when there is none, when ANY row's date cannot be
+    /// read (a misspelt newer row must not leave an old one in force), or when
+    /// two rows carry the same `from` date (ambiguous rule order).
     /// O(rows), once a day.
     #[must_use]
     pub fn recent_trades_rule_on(&self, day: NaiveDate) -> Option<&RecentTradesRuleConfig> {
         let mut best: Option<(NaiveDate, &RecentTradesRuleConfig)> = None;
+        let mut seen = std::collections::HashSet::with_capacity(self.recent_trades_rules.len());
         for row in &self.recent_trades_rules {
             let from = NaiveDate::parse_from_str(row.from.trim(), "%Y-%m-%d").ok()?;
+            if !seen.insert(from) {
+                return None;
+            }
             if from <= day && best.is_none_or(|(b, _)| from > b) {
                 best = Some((from, row));
             }
@@ -144,6 +149,21 @@ mod tests {
             ..PriceBandsConfig::default()
         };
         assert_eq!(bad.recent_trades_rule_on(day("2026-12-31")), None);
+        // Duplicate `from` dates (active or future) are rejected fail-closed.
+        let dup_active = PriceBandsConfig {
+            recent_trades_rules: vec![row("2023-03-31", 40), row("2023-03-31", 25)],
+            ..PriceBandsConfig::default()
+        };
+        assert_eq!(dup_active.recent_trades_rule_on(day("2026-12-31")), None);
+        let dup_future = PriceBandsConfig {
+            recent_trades_rules: vec![
+                row("2023-03-31", 40),
+                row("2027-01-01", 30),
+                row(" 2027-01-01 ", 20),
+            ],
+            ..PriceBandsConfig::default()
+        };
+        assert_eq!(dup_future.recent_trades_rule_on(day("2026-12-31")), None);
         assert_eq!(
             PriceBandsConfig::default().recent_trades_rule_on(day("2026-12-31")),
             None

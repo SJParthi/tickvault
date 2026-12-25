@@ -22,6 +22,8 @@
 //! one empty-list check per 1 s candle and per pass. With it on: O(8) per
 //! decision, and O(owed ≤ 64) per 1 s candle only while something is owed.
 
+use std::collections::VecDeque;
+
 use tickvault_common::market_halt::{HaltState, HaltSwitch, REASON_HALT_CANDLE};
 
 use super::*;
@@ -56,7 +58,7 @@ struct OwedExit {
 #[derive(Debug)]
 pub(super) struct HaltGate {
     switch: &'static HaltSwitch,
-    owed: Vec<OwedExit>,
+    owed: VecDeque<OwedExit>,
     /// The IST day `owed` belongs to.
     day: i64,
 }
@@ -66,7 +68,7 @@ impl HaltGate {
     pub(super) fn new(day: i64) -> Self {
         Self {
             switch: crate::market_halt::default_switch(),
-            owed: Vec::with_capacity(MAX_OWED_EXITS),
+            owed: VecDeque::with_capacity(MAX_OWED_EXITS),
             day,
         }
     }
@@ -85,7 +87,7 @@ impl HaltGate {
             // The same exit caught again: only what is left of it now counts.
             let first = self.owed[i];
             if exit.intent.qty_lots == 0 {
-                self.owed.remove(i);
+                self.owed.swap_remove_back(i);
             } else {
                 self.owed[i] = OwedExit {
                     from: first.from.min(exit.from),
@@ -99,9 +101,9 @@ impl HaltGate {
             return;
         }
         if self.owed.len() >= MAX_OWED_EXITS {
-            self.owed.remove(0);
+            self.owed.pop_front();
         }
-        self.owed.push(exit);
+        self.owed.push_back(exit);
     }
 }
 
@@ -121,7 +123,7 @@ impl<E: StrategyEngine> LiveFillChain<E> {
     /// Lots of the newest owed exit; forgets every one.
     #[cfg(test)]
     pub(super) fn take_owed_lots(&mut self) -> Option<u32> {
-        let left = self.halt.owed.last().map(|o| o.intent.qty_lots);
+        let left = self.halt.owed.back().map(|o| o.intent.qty_lots);
         self.halt.owed.clear();
         left
     }
@@ -241,7 +243,9 @@ impl<E: StrategyEngine> LiveFillChain<E> {
     /// A released 1 s candle: the first one after the halt carries the
     /// instrument's owed exits, each exactly once.
     pub(super) fn send_owed_exits(&mut self, bar: &ClosedBar) {
-        if self.halt.owed.is_empty() || !bar_in_session(bar.bucket_open_secs, bar.bucket_end_secs) {
+        if self.halt.owed.is_empty()
+            || !self.bar_in_day_session(bar.bucket_open_secs, bar.bucket_end_secs)
+        {
             return;
         }
         let Some(ki) = self.key_index(&bar.key) else {
@@ -289,14 +293,14 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             }
             // It failed for a reason that is no halt, or the position is gone.
             let Some(end) = end.filter(|_| self.net_shares[ki as usize] != 0) else {
-                self.halt.owed.remove(i);
+                self.halt.owed.swap_remove_back(i);
                 continue;
             };
             if bar.bucket_open_secs < end || !clean {
                 i += 1;
                 continue;
             }
-            self.halt.owed.remove(i);
+            self.halt.owed.swap_remove_back(i);
             self.decide(&o.intent, bar);
         }
     }
@@ -309,7 +313,7 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         {
             return;
         }
-        while let Some(o) = self.halt.owed.pop() {
+        while let Some(o) = self.halt.owed.pop_back() {
             if self.halt.day == self.day && self.net_shares[o.ki as usize] != 0 {
                 self.refuse_unplaced(&o.intent, None, REASON_CLOSED_WITH_POSITION);
             }

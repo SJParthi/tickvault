@@ -425,6 +425,12 @@ pub fn compute_lot_slices(quantity: i64, freeze: i64, lot: i64) -> Result<Vec<i6
 /// the reason; the rest is the figures. O(1).
 #[must_use]
 pub fn entry_refusal(limit: FreezeLimit, quantity: i64, lot: i64) -> Option<String> {
+    if quantity <= 0 {
+        return Some(format!(
+            "non_positive_quantity;qty={quantity};lot={}",
+            lot.max(1)
+        ));
+    }
     let freeze = match limit {
         FreezeLimit::NotADerivative => return None,
         FreezeLimit::Unknown => return Some("freeze_limit_unknown".to_owned()),
@@ -726,5 +732,25 @@ mod tests {
             back.reverse();
             prop_assert_eq!(make(&rows), make(&back));
         }
+    }
+
+    #[test]
+    fn test_wave42_entry_refusal_rejects_non_positive_quantity() {
+        for qty in [0_i64, -1, -75, i64::MIN] {
+            for limit in [
+                FreezeLimit::Units(1_800),
+                FreezeLimit::NotADerivative,
+                FreezeLimit::Unknown,
+            ] {
+                let reason = entry_refusal(limit, qty, 75)
+                    .expect("non-positive quantity must always be refused");
+                assert!(
+                    reason.contains("non_positive_quantity"),
+                    "expected non_positive_quantity for qty={qty}, limit={limit:?}, got {reason}"
+                );
+            }
+        }
+        assert!(entry_refusal(FreezeLimit::Units(1_800), 75, 75).is_none());
+        assert!(entry_refusal(FreezeLimit::NotADerivative, 75, 75).is_none());
     }
 }

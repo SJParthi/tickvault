@@ -431,6 +431,30 @@ fn register_shared_token_outcomes() {
     }
 }
 
+/// Hard cap on auth REST response bodies read from Dhan (64 KiB).
+/// Normal JSON responses (`generateAccessToken`, `RenewToken`, `profile`)
+/// are < 2 KiB; capping via bounded chunk reading prevents an unbounded or
+/// hostile upstream body from causing OOM before parsing or redaction.
+const AUTH_RESPONSE_MAX_BYTES: usize = 64 * 1024;
+
+/// Reads a `reqwest::Response` body in chunks capped at `max_bytes`, returning
+/// lossy UTF-8 text. Never buffers more than `max_bytes` bytes in memory.
+async fn read_response_text_bounded(mut response: reqwest::Response, max_bytes: usize) -> String {
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 impl TokenManager {
     /// Creates a new `TokenManager` and performs initial authentication.
     ///
@@ -968,6 +992,28 @@ impl TokenManager {
                         return Err(err);
                     }
 
+                    // Local TOTP generation errors (e.g. invalid base32 secret) are
+                    // permanent local defects — fail fast before `is_totp_error` so
+                    // we do not burn 30s TOTP windows or retry a malformed secret.
+                    if matches!(err, ApplicationError::TotpGenerationFailed { .. }) {
+                        error!(
+                            code = tickvault_common::error_code::ErrorCode::Dh901InvalidAuth.code_str(),
+                            severity = tickvault_common::error_code::ErrorCode::Dh901InvalidAuth
+                                .severity()
+                                .as_str(),
+                            attempt,
+                            error = %reason,
+                            "DH-901: local TOTP generation failed — cannot retry"
+                        );
+                        self.notifier
+                            .notify(NotificationEvent::AuthenticationFailed {
+                                reason: format!(
+                                    "PERMANENT: local TOTP generation failed ({reason}) — check SSM totp-secret"
+                                ),
+                            });
+                        return Err(err);
+                    }
+
                     // TOTP errors — retry with a fresh 30-second window, but cap retries
                     // to avoid infinite loops when the secret is genuinely wrong.
                     if is_totp_error(&reason) {
@@ -1150,12 +1196,25 @@ impl TokenManager {
             .await;
         // Not reached when the caller cuts the attempt off: then the count of
         // refused codes stays for the next one.
-        *slot() = match &result {
-            Err(err) if login_refused_for_good(err) => {
-                Some(RefusedLogin::new(&self.credentials, 0, Some(err)))
+        {
+            let mut guard = slot();
+            match &result {
+                Err(err) if login_refused_for_good(err) => {
+                    *guard = Some(RefusedLogin::new(&self.credentials, 0, Some(err)));
+                }
+                Err(err) if is_mint_rate_limited(err) => {
+                    if !guard
+                        .as_ref()
+                        .is_some_and(|r| r.used(&self.credentials) && r.for_good.is_none())
+                    {
+                        *guard = None;
+                    }
+                }
+                _ => {
+                    *guard = None;
+                }
             }
-            _ => None,
-        };
+        }
         result
     }
 
@@ -1275,7 +1334,7 @@ impl TokenManager {
             })?;
 
         let status = response.status();
-        let body_text = response.text().await.unwrap_or_default();
+        let body_text = read_response_text_bounded(response, AUTH_RESPONSE_MAX_BYTES).await;
 
         if !status.is_success() {
             // DHAN-REST-400 (2026-06-10): the previous code dropped Dhan's
@@ -1534,7 +1593,7 @@ impl TokenManager {
             })?;
 
         let status = response.status();
-        let body_text = response.text().await.unwrap_or_default();
+        let body_text = read_response_text_bounded(response, AUTH_RESPONSE_MAX_BYTES).await;
 
         if !status.is_success() {
             // DHAN-REST-400 (2026-06-10): bounded secret-redacted body +
@@ -1551,6 +1610,8 @@ impl TokenManager {
 
         // Dhan returns HTTP 200 even on error — check for error response first.
         // Error format: {"status":"error","message":"Invalid Pin"}
+        // Route `message` through `capture_rest_error_body` so echoed PIN/TOTP/JWT
+        // or URL query params can never reach logs or Telegram alerts.
         if let Ok(error_check) = serde_json::from_str::<serde_json::Value>(&body_text)
             && error_check.get("status").and_then(|s| s.as_str()) == Some("error")
         {
@@ -1559,7 +1620,10 @@ impl TokenManager {
                 .and_then(|m| m.as_str())
                 .unwrap_or("unknown error");
             return Err(ApplicationError::AuthenticationFailed {
-                reason: format!("{MINT_DHAN_VERDICT_WRAPPER} {message}"),
+                reason: format!(
+                    "{MINT_DHAN_VERDICT_WRAPPER} {}",
+                    capture_rest_error_body(message)
+                ),
             });
         }
 
@@ -1653,8 +1717,8 @@ impl TokenManager {
             })?;
 
         let status = response.status();
+        let body_text = read_response_text_bounded(response, AUTH_RESPONSE_MAX_BYTES).await;
         if !status.is_success() {
-            let body_text = response.text().await.unwrap_or_default();
             // DHAN-REST-400 (2026-06-10): bounded secret-redacted body +
             // final URL so a renewal failure names its cause.
             return Err(ApplicationError::TokenRenewalFailed {
@@ -1668,17 +1732,15 @@ impl TokenManager {
         }
 
         // Renewal response uses the same flat format as generateAccessToken
-        let body: DhanGenerateTokenResponse =
-            response
-                .json()
-                .await
-                .map_err(|err| ApplicationError::TokenRenewalFailed {
-                    attempts: 0,
-                    reason: format!(
-                        "failed to parse renewal response (HTTP {status}): {}",
-                        redact_url_params(&err.to_string())
-                    ),
-                })?;
+        let body: DhanGenerateTokenResponse = serde_json::from_str(&body_text).map_err(|err| {
+            ApplicationError::TokenRenewalFailed {
+                attempts: 0,
+                reason: format!(
+                    "failed to parse renewal response (HTTP {status}): {}",
+                    redact_url_params(&err.to_string())
+                ),
+            }
+        })?;
 
         if body.access_token.is_empty() {
             return Err(ApplicationError::TokenRenewalFailed {
@@ -7334,6 +7396,288 @@ mod tests {
                 "subsequent RESILIENCE-03 refusals must stay latched at 1 alert"
             );
         });
+    }
+
+    #[tokio::test]
+    async fn test_wave42_token_manager_totp_local_fail_fast_and_rate_limit_preserves_refusals() {
+        // Part 1: invalid local base32 TOTP secret must fail fast on attempt 1 with
+        // zero HTTP calls and zero TOTP retry callbacks, and be held for_good.
+        let (url, hits, server) = start_scripted_server(vec![TOTP_REFUSED.to_string()]).await;
+        let mut bad_secret = make_mock_manager("http://127.0.0.1:1", &url, None);
+        Arc::get_mut(&mut bad_secret)
+            .expect("unique")
+            .credentials
+            .totp_secret = secrecy::SecretString::from("NOT!VALID!BASE32!!!".to_string());
+
+        let refusal_callbacks = std::sync::atomic::AtomicUsize::new(0);
+        let err = bad_secret
+            .first_login(0, |_| {
+                refusal_callbacks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+            .await
+            .expect_err("invalid local TOTP secret must fail fast");
+        assert!(
+            matches!(err, ApplicationError::TotpGenerationFailed { .. }),
+            "expected TotpGenerationFailed, got {err:?}"
+        );
+        assert_eq!(
+            refusal_callbacks.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "local TOTP failure must not enter is_totp_error retry loop"
+        );
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "local TOTP failure must not send any HTTP request"
+        );
+
+        let held_slot = std::sync::Mutex::new(None);
+        assert!(
+            bad_secret
+                .first_login_unless_refused(&held_slot)
+                .await
+                .is_err()
+        );
+        let held_state = held_slot
+            .lock()
+            .expect("slot")
+            .as_ref()
+            .map(|r| (r.codes_refused, r.for_good.is_some()));
+        assert_eq!(
+            held_state,
+            Some((0, true)),
+            "TotpGenerationFailed must be held for_good immediately"
+        );
+        server.abort();
+
+        // Part 2: TOTP refusal followed by Dhan 2-minute mint rate limit preserves
+        // `codes_refused` in `last_refused` instead of resetting it to 0.
+        const RATE_LIMITED: &str =
+            r#"{"status":"error","message":"Token can be generated once every 2 minutes"}"#;
+        let (url, hits, server) = start_scripted_server(vec![
+            TOTP_REFUSED.to_string(),
+            RATE_LIMITED.to_string(),
+            TOTP_REFUSED.to_string(),
+        ])
+        .await;
+        let manager = make_mock_manager("http://127.0.0.1:1", &url, None);
+        let slot = std::sync::Mutex::new(None);
+
+        let err1 = manager
+            .first_login_unless_refused(&slot)
+            .await
+            .expect_err("first attempt stops on mint rate limit");
+        assert!(
+            is_mint_rate_limited(&err1),
+            "expected mint-rate-limited error, got {err1:?}"
+        );
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let preserved = slot
+            .lock()
+            .expect("slot")
+            .as_ref()
+            .map(|r| (r.codes_refused, r.for_good.is_some()));
+        assert_eq!(
+            preserved,
+            Some((1, false)),
+            "mint rate limit must preserve prior codes_refused=1"
+        );
+
+        // Next call starts from codes_refused=1, so only TOTP_MAX_RETRIES (2) more
+        // refused codes are needed to exhaust retries and hold for_good.
+        let err2 = manager
+            .first_login_unless_refused(&slot)
+            .await
+            .expect_err("second attempt exhausts remaining TOTP retries");
+        assert!(!is_mint_rate_limited(&err2));
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            2 + TOTP_MAX_RETRIES as usize,
+            "second attempt must continue from preserved codes_refused=1"
+        );
+        let final_state = slot
+            .lock()
+            .expect("slot")
+            .as_ref()
+            .map(|r| (r.codes_refused, r.for_good.is_some()));
+        assert_eq!(final_state, Some((0, true)));
+        server.abort();
+
+        // Part 3: mint rate limit with no prior TOTP refusal leaves slot empty.
+        let (url, _hits, server) = start_scripted_server(vec![RATE_LIMITED.to_string()]).await;
+        let fresh_manager = make_mock_manager("http://127.0.0.1:1", &url, None);
+        let empty_slot = std::sync::Mutex::new(None);
+        let err3 = fresh_manager
+            .first_login_unless_refused(&empty_slot)
+            .await
+            .expect_err("rate limited");
+        assert!(is_mint_rate_limited(&err3));
+        assert!(empty_slot.lock().expect("slot").is_none());
+        server.abort();
+    }
+
+    /// Kills live mutation run 51614247606 missed mutants on
+    /// `count_shared_token_outcome` and `register_shared_token_outcomes`.
+    #[test]
+    fn test_wave42_shared_token_outcome_counters_register_and_increment() {
+        let totals = crate::test_support::metric_totals::MetricTotals::default();
+        metrics::with_local_recorder(&totals, || {
+            register_shared_token_outcomes();
+            for outcome in SHARED_TOKEN_OUTCOMES {
+                let series = format!("tv_dhan_shared_token_adoption_total{{outcome={outcome}}}");
+                assert_eq!(
+                    totals.counter(&series),
+                    Some(0),
+                    "outcome {outcome} must be registered at 0"
+                );
+            }
+            count_shared_token_outcome("adopted");
+            assert_eq!(
+                totals.counter("tv_dhan_shared_token_adoption_total{outcome=adopted}"),
+                Some(1),
+                "count_shared_token_outcome must increment by 1"
+            );
+        });
+    }
+
+    /// Kills live mutation run 51614247606 missed mutant on
+    /// `TokenManager::pre_market_check` (replacing body with `Ok(())`).
+    #[tokio::test]
+    async fn test_wave42_pre_market_check_rejects_bad_plan_segment_or_short_expiry_and_passes_valid()
+     {
+        let fresh_token = || {
+            TokenState::from_response(&DhanAuthResponseData {
+                access_token: "fresh-jwt".to_string(),
+                token_type: "Bearer".to_string(),
+                expires_in: 12 * 3600,
+            })
+        };
+
+        // 1. Inactive dataPlan -> Err.
+        let inactive_body = r#"{"dhanClientId":"1","tokenValidity":"17/03/2026 23:59","activeSegment":"Equity, Derivative","dataPlan":"Inactive","dataValidity":"2099-12-31 09:37:52.0"}"#;
+        let (url, server) = start_mock_server(200, inactive_body).await;
+        let mgr = make_mock_manager(&url, &url, Some(fresh_token()));
+        assert!(
+            mgr.pre_market_check().await.is_err(),
+            "inactive dataPlan must fail pre_market_check"
+        );
+        server.abort();
+
+        // 2. Missing Derivative segment -> Err.
+        let no_fno_body = r#"{"dhanClientId":"1","tokenValidity":"17/03/2026 23:59","activeSegment":"Equity","dataPlan":"Active","dataValidity":"2099-12-31 09:37:52.0"}"#;
+        let (url, server) = start_mock_server(200, no_fno_body).await;
+        let mgr = make_mock_manager(&url, &url, Some(fresh_token()));
+        assert!(
+            mgr.pre_market_check().await.is_err(),
+            "missing Derivative segment must fail pre_market_check"
+        );
+        server.abort();
+
+        // 3. Token with < 4h remaining -> Err.
+        let short_token = TokenState::from_response(&DhanAuthResponseData {
+            access_token: "short-jwt".to_string(),
+            token_type: "Bearer".to_string(),
+            expires_in: 3 * 3600,
+        });
+        let valid_body = r#"{"dhanClientId":"1","tokenValidity":"17/03/2026 23:59","activeSegment":"Equity, Derivative","dataPlan":"Active","dataValidity":"2099-12-31 09:37:52.0"}"#;
+        let (url, server) = start_mock_server(200, valid_body).await;
+        let mgr_short = make_mock_manager(&url, &url, Some(short_token));
+        assert!(
+            mgr_short.pre_market_check().await.is_err(),
+            "< 4h token headroom must fail pre_market_check"
+        );
+
+        // 4. Active dataPlan + Derivative + > 4h token -> Ok(()).
+        let mgr_ok = make_mock_manager(&url, &url, Some(fresh_token()));
+        assert!(
+            mgr_ok.pre_market_check().await.is_ok(),
+            "valid profile and > 4h token must pass pre_market_check"
+        );
+        server.abort();
+    }
+
+    /// Kills live mutation run 51614247606 missed mutant on
+    /// `TokenManager::renewal_loop` (`while attempts < max_attempts` -> `<=`).
+    #[tokio::test(start_paused = true)]
+    async fn test_wave42_renewal_loop_respects_zero_max_attempts_without_entering_loop() {
+        let mut mgr = make_mock_manager("http://127.0.0.1:1", "http://127.0.0.1:1", None);
+        {
+            let m = Arc::get_mut(&mut mgr).expect("unique");
+            m.network_config.retry_max_attempts = 0;
+            m.instance_lock_held = Some(Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        }
+
+        let start = tokio::time::Instant::now();
+        mgr.renewal_loop().await;
+        let elapsed = tokio::time::Instant::now().duration_since(start);
+
+        let expected = Duration::from_secs(
+            tickvault_common::constants::TOKEN_RENEWAL_CIRCUIT_BREAKER_RESET_SECS
+                * u64::from(
+                    tickvault_common::constants::TOKEN_RENEWAL_MAX_CIRCUIT_BREAKER_CYCLES - 1,
+                ),
+        );
+        assert_eq!(
+            elapsed, expected,
+            "with retry_max_attempts=0, renewal_loop must skip inner retry loop (never hitting \
+             lock_lost early exit) and halt via circuit breaker after {expected:?}"
+        );
+    }
+
+    /// Red-Team Security #4: HTTP 200 `{"status":"error","message":"..."}` routes
+    /// `message` through `capture_rest_error_body` (zero PIN/TOTP/JWT leak), and
+    /// `read_response_text_bounded` caps responses at 64 KiB across auth endpoints.
+    #[tokio::test]
+    async fn test_wave42_security4_http200_error_scrubs_secrets_and_caps_response_64kib() {
+        // 1. HTTP 200 JSON error echoing PIN, TOTP, JWT, and URL params must be scrubbed.
+        let jwt =
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.secretSig123456";
+        let hostile_200 = format!(
+            r#"{{"status":"error","message":"Invalid Pin PIN=987654 TOTP=654321 {jwt} https://auth.dhan.co/app/generateAccessToken?dhanClientId=55555&pin=987654"}}"#
+        );
+        let (url, server) = start_mock_server(200, &hostile_200).await;
+        let mgr = make_mock_manager(&url, &url, None);
+        let err = mgr
+            .acquire_token()
+            .await
+            .expect_err("HTTP 200 status=error must fail");
+        let rendered = err.to_string();
+        for secret in ["987654", "654321", "secretSig123456", "55555"] {
+            assert!(
+                !rendered.contains(secret),
+                "HTTP 200 error leaked secret {secret}: {rendered}"
+            );
+        }
+        assert!(
+            rendered.contains("Invalid Pin"),
+            "diagnostic prefix preserved: {rendered}"
+        );
+        server.abort();
+
+        // 2. Oversized 128 KiB response body is capped at 64 KiB (`AUTH_RESPONSE_MAX_BYTES`)
+        //    by `read_response_text_bounded` without buffering the excess.
+        let oversized = "A".repeat(AUTH_RESPONSE_MAX_BYTES * 2);
+        let (url, server) = start_mock_server(200, &oversized).await;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client");
+        let resp = client.get(&url).send().await.expect("GET mock");
+        let bounded = read_response_text_bounded(resp, AUTH_RESPONSE_MAX_BYTES).await;
+        assert_eq!(bounded.len(), AUTH_RESPONSE_MAX_BYTES);
+
+        // Also verify oversized bodies on acquire_token, get_user_profile, and try_renew_token
+        // fail cleanly with bounded error output (never OOMing or returning Ok).
+        let token = TokenState::from_response(&DhanAuthResponseData {
+            access_token: "live-jwt".to_string(),
+            token_type: "Bearer".to_string(),
+            expires_in: 12 * 3600,
+        });
+        let mgr_big = make_mock_manager(&url, &url, Some(token));
+        assert!(mgr_big.acquire_token().await.is_err());
+        assert!(mgr_big.get_user_profile().await.is_err());
+        assert!(mgr_big.try_renew_token().await.is_err());
+        server.abort();
     }
 }
 

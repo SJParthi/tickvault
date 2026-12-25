@@ -278,8 +278,10 @@ where
                 let fill_mismatch = oms_order.traded_qty != row.traded_qty
                     || !prices_equal_within_paise(oms_order.avg_traded_price, row.avg_price);
 
-                if status_mismatch {
-                    // OMS-GAP-02: order book divergence between local + Dhan.
+                if status_mismatch || fill_mismatch {
+                    // OMS-GAP-02: order book divergence between local + Dhan
+                    // (status divergence, traded_qty divergence, or >0.5 paise
+                    // average traded price divergence).
                     error!(
                         code = tickvault_common::error_code::ErrorCode::OmsGapReconciliation
                             .code_str(),
@@ -287,17 +289,20 @@ where
                             .severity()
                             .as_str(),
                         order_id = %row.canonical_id,
+                        status_mismatch,
+                        fill_mismatch,
                         oms_status = %oms_order.status.as_str(),
                         dhan_status = %row.status.as_str(),
-                        "RECONCILIATION MISMATCH — OMS and Dhan disagree on order status"
+                        oms_traded_qty = oms_order.traded_qty,
+                        dhan_traded_qty = row.traded_qty,
+                        oms_avg_price = oms_order.avg_traded_price,
+                        dhan_avg_price = row.avg_price,
+                        "RECONCILIATION MISMATCH — OMS and Dhan disagree on order state or fills"
                     );
                     report.mismatches_found = report.mismatches_found.saturating_add(1);
                     report
                         .mismatched_order_ids
                         .push(row.canonical_id.to_owned());
-                }
-
-                if status_mismatch || fill_mismatch {
                     updates.push(ReconciliationUpdate {
                         order_id: row.canonical_id.to_owned(),
                         status: row.status,
@@ -513,7 +518,8 @@ mod tests {
         let dhan = vec![dhan];
 
         let (report, updates) = reconcile_orders(&oms, &dhan);
-        assert_eq!(report.mismatches_found, 0); // status matches
+        assert_eq!(report.mismatches_found, 1); // fill divergence is a real mismatch
+        assert_eq!(report.mismatched_order_ids, vec!["1"]);
         assert_eq!(updates.len(), 1); // fill data mismatch triggers update
         assert_eq!(updates[0].traded_qty, 50);
         assert!((updates[0].avg_traded_price - 102.5).abs() < f64::EPSILON);
@@ -840,9 +846,10 @@ mod tests {
 
         let (report, updates) = reconcile_orders(&oms, &dhan);
         assert_eq!(
-            report.mismatches_found, 0,
-            "status matches — no status mismatch"
+            report.mismatches_found, 1,
+            "qty divergence counts as a reconciliation mismatch"
         );
+        assert_eq!(report.mismatched_order_ids, vec!["1"]);
         assert_eq!(updates.len(), 1, "qty mismatch should generate an update");
         assert_eq!(updates[0].traded_qty, 25);
     }

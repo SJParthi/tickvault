@@ -20,7 +20,7 @@ use tickvault_storage::premarket_checks_persistence::{
 };
 use tracing::{error, info, warn};
 
-use super::{BUSY_UNTIL_SECS_OF_DAY, SECS_PER_DAY};
+use super::SECS_PER_DAY;
 use crate::daily_task_marker::{daily_marker_exists, try_write_daily_marker};
 
 const MARKER_TASK: &str = "premarket_check";
@@ -86,15 +86,17 @@ pub(super) struct Saver {
 
 impl Saver {
     /// Takes a session day's look. `busy`: whether this look still counts for
-    /// the saved rows. `saved_before`: whether an earlier process of `day`
+    /// the saved rows. `still_expecting_open`: whether today's regular or
+    /// Muhurat open window is still ahead or in progress, keeping saving open
+    /// across restarts. `saved_before`: whether an earlier process of `day`
     /// saved its morning.
     pub(super) fn hold(
         &mut self,
         check: &Arc<MorningCheck>,
         busy: bool,
+        still_expecting_open: bool,
         saved_before: impl FnOnce(NaiveDate) -> bool,
     ) {
-        let in_the_morning = check.at_ist_secs.rem_euclid(SECS_PER_DAY) < BUSY_UNTIL_SECS_OF_DAY;
         match self.held.as_ref().filter(|h| h.day == check.day) {
             None => {
                 // A new day: a morning still not saved is given up here.
@@ -103,7 +105,7 @@ impl Saver {
                     count_given_up_rows(PREMARKET_CHECKS_TABLE, rows);
                 }
                 let saved_before = saved_before(check.day);
-                let closed = saved_before && !in_the_morning;
+                let closed = saved_before && !still_expecting_open;
                 *self = Self {
                     held: Some(Arc::clone(check)),
                     saved: closed,
@@ -158,9 +160,10 @@ impl Saver {
     }
 }
 
-/// Whether an earlier process of `day` saved its morning. One small file read.
+/// Whether an earlier process of `day` saved its morning. Offloaded from
+/// async workers via `off_worker`.
 pub(super) fn saved_before(day: NaiveDate) -> bool {
-    daily_marker_exists(MARKER_TASK, day)
+    tickvault_storage::off_worker::off_worker(|| daily_marker_exists(MARKER_TASK, day))
 }
 
 async fn note_saved(day: NaiveDate) {
@@ -178,7 +181,7 @@ async fn note_saved(day: NaiveDate) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::line;
+    use super::super::{BUSY_UNTIL_SECS_OF_DAY, line, still_expecting_open};
     use super::*;
 
     const DAY: i64 = 20_811;
@@ -189,6 +192,10 @@ mod tests {
             at_ist_secs: DAY * SECS_PER_DAY + h * 3_600 + m * 60,
             lines: vec![line("Ban list", LineState::Good, text)],
         })
+    }
+
+    fn regular_open(check: &MorningCheck) -> bool {
+        check.at_ist_secs.rem_euclid(SECS_PER_DAY) < BUSY_UNTIL_SECS_OF_DAY
     }
 
     #[test]
@@ -224,20 +231,25 @@ mod tests {
     fn test_saver_keeps_the_mornings_answer() {
         let mut s = Saver::default();
         assert!(s.due().is_none());
-        s.hold(&look(8, 50, "a"), true, |_| false);
+        let l1 = look(8, 50, "a");
+        s.hold(&l1, true, regular_open(&l1), |_| false);
         assert_eq!(s.due(), Some(look(8, 50, "a")));
         assert!(!s.saved_before);
         // Not saved yet, and the answer moved on.
-        s.hold(&look(9, 10, "b"), true, |_| panic!("asked once a day"));
+        let l2 = look(9, 10, "b");
+        s.hold(&l2, true, regular_open(&l2), |_| panic!("asked once a day"));
         assert_eq!(s.due(), Some(look(9, 10, "b")));
         s.saved = true;
         // The same answer again is not written again; a new one is.
-        s.hold(&look(9, 11, "b"), true, |_| false);
+        let l3 = look(9, 11, "b");
+        s.hold(&l3, true, regular_open(&l3), |_| false);
         assert!(s.due().is_none());
-        s.hold(&look(9, 12, "c"), true, |_| false);
+        let l4 = look(9, 12, "c");
+        s.hold(&l4, true, regular_open(&l4), |_| false);
         assert_eq!(s.due(), Some(look(9, 12, "c")));
         // Later the morning's stays, saved or not.
-        s.hold(&look(10, 20, "d"), false, |_| false);
+        let l5 = look(10, 20, "d");
+        s.hold(&l5, false, regular_open(&l5), |_| false);
         assert_eq!(s.due(), Some(look(9, 12, "c")));
     }
 
@@ -245,19 +257,57 @@ mod tests {
     fn test_saver_after_a_restart_leaves_what_the_morning_saved() {
         // Late, and the morning was saved: never written.
         let mut s = Saver::default();
-        s.hold(&look(11, 0, "late"), true, |_| true);
+        let l1 = look(11, 0, "late");
+        s.hold(&l1, true, regular_open(&l1), |_| true);
         assert!(s.due().is_none());
-        s.hold(&look(11, 1, "later"), true, |_| true);
+        let l2 = look(11, 1, "later");
+        s.hold(&l2, true, regular_open(&l2), |_| true);
         assert!(s.due().is_none());
         // Late, and nothing was saved: the first quarter of an hour counts.
         let mut s = Saver::default();
-        s.hold(&look(11, 0, "late"), true, |_| false);
-        s.hold(&look(11, 1, "later"), true, |_| false);
+        s.hold(&l1, true, regular_open(&l1), |_| false);
+        s.hold(&l2, true, regular_open(&l2), |_| false);
         assert_eq!(s.due(), Some(look(11, 1, "later")));
         // Before 09:20 and saved: only what is known is written over it.
         let mut s = Saver::default();
-        s.hold(&look(9, 17, "again"), true, |_| true);
+        let l3 = look(9, 17, "again");
+        s.hold(&l3, true, regular_open(&l3), |_| true);
         assert!(s.due().is_some() && s.saved_before);
+        // Muhurat day: a restart after 09:20 but before Muhurat open keeps saving open!
+        let muhurat_date = NaiveDate::from_ymd_opt(2026, 11, 8).expect("date");
+        let m = super::super::tests::morning(muhurat_date);
+        let (open_secs, _) = m
+            .calendar
+            .muhurat_session_secs(muhurat_date)
+            .expect("muhurat");
+        let mid = tickvault_storage::ltt_correction::date_ist_day(muhurat_date) * SECS_PER_DAY;
+        assert!(still_expecting_open(
+            &m.calendar,
+            muhurat_date,
+            mid + i64::from(open_secs) + 60
+        ));
+        assert!(!still_expecting_open(
+            &m.calendar,
+            muhurat_date,
+            mid + i64::from(open_secs) + super::super::SPECIAL_BUSY_SECS
+        ));
+        let mut sm = Saver::default();
+        let m_check = Arc::new(MorningCheck {
+            day: muhurat_date,
+            at_ist_secs: mid + i64::from(open_secs) + 60,
+            lines: vec![line("Prices arriving", LineState::Good, "Arriving.")],
+        });
+        sm.hold(
+            &m_check,
+            true,
+            still_expecting_open(&m.calendar, muhurat_date, m_check.at_ist_secs),
+            |_| true,
+        );
+        assert_eq!(
+            sm.due(),
+            Some(m_check),
+            "Muhurat restart before open end must remain open for saving"
+        );
     }
 
     /// Tried until the next day comes; then the row is gone and is counted.
@@ -278,11 +328,14 @@ mod tests {
         metrics::with_local_recorder(&recorder, || {
             register_unsaved_rows();
             let mut s = Saver::default();
-            s.hold(&later(0), true, |_| false);
+            let d0 = later(0);
+            s.hold(&d0, true, regular_open(&d0), |_| false);
             s.saved = true;
-            s.hold(&later(1), true, |_| false);
+            let d1 = later(1);
+            s.hold(&d1, true, regular_open(&d1), |_| false);
             assert!(shows(0), "the first day was saved");
-            s.hold(&later(2), true, |_| false);
+            let d2 = later(2);
+            s.hold(&d2, true, regular_open(&d2), |_| false);
             assert!(shows(1), "the second was not");
         });
     }
@@ -290,7 +343,8 @@ mod tests {
     #[tokio::test]
     async fn test_save_due_with_no_database_keeps_the_look() {
         let mut s = Saver::default();
-        s.hold(&look(9, 0, "a"), true, |_| false);
+        let l = look(9, 0, "a");
+        s.hold(&l, true, regular_open(&l), |_| false);
         let nobody = QuestDbConfig {
             host: "127.0.0.1".to_owned(),
             http_port: 1,

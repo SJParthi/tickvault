@@ -147,9 +147,27 @@ pub async fn ensure_market_halt_events_table(questdb: &QuestDbConfig) -> bool {
 /// makes QuestDB create it without its DEDUP key.
 ///
 /// # Errors
-/// The encoding, the request, or a non-2xx answer.
+/// The encoding, the request, a non-2xx answer, or a suspect QuestDB WAL sink.
 pub async fn write_market_halt_event(questdb: &QuestDbConfig, e: &HaltEvent) -> Result<()> {
+    write_market_halt_event_with_watermark(
+        questdb,
+        e,
+        crate::wal_applied_watermark::applied_watermark(),
+    )
+    .await
+}
+
+pub(crate) async fn write_market_halt_event_with_watermark(
+    questdb: &QuestDbConfig,
+    e: &HaltEvent,
+    wm: &crate::wal_applied_watermark::AppliedWatermark,
+) -> Result<()> {
     let body = encode_market_halt_event_ilp(e)?;
+    let pre_episode = wm.suspect_episode_count();
+    anyhow::ensure!(
+        !wm.is_sink_suspect(),
+        "market_halt_events: QuestDB WAL sink is suspect; deferring write for retry"
+    );
     let client = crate::http_client::build_probe_client(QUESTDB_TIMEOUT_SECS)
         .map_err(|err| anyhow::anyhow!("{err}"))?;
     let url = format!(
@@ -166,6 +184,10 @@ pub async fn write_market_halt_event(questdb: &QuestDbConfig, e: &HaltEvent) -> 
         resp.status().is_success(),
         "market_halt_events write answered {}",
         resp.status()
+    );
+    anyhow::ensure!(
+        !wm.is_sink_suspect() && wm.suspect_episode_count() == pre_episode,
+        "market_halt_events: QuestDB WAL sink turned suspect during write; deferring write for retry"
     );
     Ok(())
 }

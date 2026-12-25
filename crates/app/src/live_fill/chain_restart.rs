@@ -397,7 +397,7 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         }
         if busy
             || bar.bucket_open_secs < t.not_before
-            || !bar_in_session(bar.bucket_open_secs, bar.bucket_end_secs)
+            || !self.bar_in_day_session(bar.bucket_open_secs, bar.bucket_end_secs)
             || self.awaiting_day_setup()
         {
             return;

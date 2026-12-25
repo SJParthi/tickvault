@@ -78,8 +78,9 @@ impl WalApplyStallTracker {
     pub fn observe(&mut self, rows: &[WalTableRow], complete: bool) -> StallDelta {
         let mut delta = StallDelta::default();
         if complete {
-            self.state
-                .retain(|name, _| rows.iter().any(|r| &r.name == name));
+            let present: std::collections::HashSet<&str> =
+                rows.iter().map(|r| r.name.as_str()).collect();
+            self.state.retain(|name, _| present.contains(name.as_str()));
         }
         for row in rows {
             if row.suspended {

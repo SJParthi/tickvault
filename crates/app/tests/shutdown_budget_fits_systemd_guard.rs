@@ -158,6 +158,12 @@ const STOP_PATH_WAITS: &[(&str, &str, &str, &str)] = &[
         "crates/app/src/order_runtime.rs",
     ),
     (
+        "shutdown_trade_diary",
+        "TRADE_DIARY_SHUTDOWN_BUDGET",
+        "TRADE_DIARY_SHUTDOWN_BUDGET_SECS",
+        "crates/app/src/trade_diary/mod.rs",
+    ),
+    (
         "shutdown_flush",
         "",
         "SHUTDOWN_FLUSH_TIMEOUT_SECS",

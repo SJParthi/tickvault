@@ -25,6 +25,8 @@ use super::rates::{ChargeRefusal, OptionRates, RateCard, resolve};
 const PAISE_PER_RUPEE: f64 = 100.0;
 /// Rows held before the books grow.
 const OPEN_ROWS_AT_START: usize = 64;
+/// Hard O(1) space cap on tracked contracts in `rows` and `unknown`.
+pub(crate) const MAX_TRACKED_CONTRACTS: usize = 4096;
 
 /// One booked fill, as the ledger needs it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +97,9 @@ pub struct ChargeSnapshot {
     /// Contracts with a fill today that has no charge.
     #[serde(default)]
     pub unknown: Vec<(u64, ExchangeSegment)>,
+    /// Latched fail-closed when `unknown` overflowed [`MAX_TRACKED_CONTRACTS`].
+    #[serde(default)]
+    pub ledger_unknown: bool,
 }
 
 /// Today's charges.
@@ -106,6 +111,9 @@ pub struct ChargeLedger {
     /// Contracts whose day cannot be added up: one of today's fills has no
     /// charge. They stay unknown until the daily reset.
     unknown: HashSet<(u64, ExchangeSegment)>,
+    /// Latched fail-closed when `unknown` hits [`MAX_TRACKED_CONTRACTS`] so
+    /// refused fills never grow `unknown` unboundedly.
+    ledger_unknown: bool,
     booked_paise: i64,
     exit_paise: i64,
     refused: u32,
@@ -122,11 +130,26 @@ impl ChargeLedger {
             net_loss_stop,
             rows: HashMap::with_capacity(OPEN_ROWS_AT_START),
             unknown: HashSet::new(),
+            ledger_unknown: false,
             booked_paise: 0,
             exit_paise: 0,
             refused: 0,
             last: None,
         }
+    }
+
+    /// Records `key` in `unknown` up to [`MAX_TRACKED_CONTRACTS`], latching
+    /// `ledger_unknown` fail-closed if the cap is reached so memory stays O(1).
+    /// Returns `true` if `key` was newly marked unknown.
+    fn mark_unknown(&mut self, key: (u64, ExchangeSegment)) -> bool {
+        if self.unknown.contains(&key) {
+            return false;
+        }
+        if self.unknown.len() >= MAX_TRACKED_CONTRACTS {
+            self.ledger_unknown = true;
+            return true;
+        }
+        self.unknown.insert(key)
     }
 
     /// Books one fill. All or nothing: a refused fill is counted, changes no
@@ -142,7 +165,7 @@ impl ChargeLedger {
                 Ok(charge) => FillOutcome::Charged(charge),
                 Err(why) => {
                     self.refused = self.refused.saturating_add(1);
-                    self.unknown.insert((fill.security_id, fill.segment));
+                    self.mark_unknown((fill.security_id, fill.segment));
                     FillOutcome::Refused(why)
                 }
             }
@@ -161,8 +184,12 @@ impl ChargeLedger {
                 if rates != Err(ChargeRefusal::UnsupportedSegment) && !fill.known_option {
                     return Err(ChargeRefusal::NotAKnownOption);
                 }
+                let rates = rates?;
+                if self.rows.len() >= MAX_TRACKED_CONTRACTS {
+                    return Err(ChargeRefusal::Overflow);
+                }
                 Row {
-                    rates: rates?,
+                    rates,
                     totals: DayTotals::default(),
                     bill: ChargeBill::default(),
                     exit_paise: 0,
@@ -173,7 +200,7 @@ impl ChargeLedger {
             return Err(ChargeRefusal::BadFill);
         }
         // O(1) EXEMPT: one HashSet probe, not a list scan; once per fill.
-        if self.unknown.contains(&key) {
+        if self.ledger_unknown || self.unknown.contains(&key) {
             return Err(ChargeRefusal::EarlierFillUnknown);
         }
         let totals = before
@@ -247,7 +274,7 @@ impl ChargeLedger {
     #[must_use]
     pub fn is_unknown(&self, security_id: u64, segment: ExchangeSegment) -> bool {
         // O(1) EXEMPT: one HashSet probe, not a list scan; per profit row (a fill, or a price mark of a held option).
-        self.unknown.contains(&(security_id, segment))
+        self.ledger_unknown || self.unknown.contains(&(security_id, segment))
     }
 
     /// One contract's (charges today, exit estimate), paise. `None` when it
@@ -286,6 +313,7 @@ impl ChargeLedger {
     pub fn reset_daily(&mut self) {
         self.rows.clear();
         self.unknown.clear();
+        self.ledger_unknown = false;
         self.booked_paise = 0;
         self.exit_paise = 0;
         self.refused = 0;
@@ -310,6 +338,7 @@ impl ChargeLedger {
                 })
                 .collect(),
             unknown: self.unknown.iter().copied().collect(),
+            ledger_unknown: self.ledger_unknown,
         }
         // O(1) EXEMPT: end
     }
@@ -326,16 +355,19 @@ impl ChargeLedger {
     ) -> bool {
         self.reset_daily();
         self.refused = snap.refused;
-        self.unknown.extend(snap.unknown.iter().copied());
-        let mut whole = snap.unknown.is_empty() || snap.refused > 0;
+        self.ledger_unknown = snap.ledger_unknown;
+        for &key in &snap.unknown {
+            self.mark_unknown(key);
+        }
+        let mut whole = !self.ledger_unknown && (snap.unknown.is_empty() || snap.refused > 0);
         for r in &snap.rows {
             if self.restore_row(r).is_none() {
-                self.unknown.insert((r.security_id, r.segment));
+                self.mark_unknown((r.security_id, r.segment));
                 whole = false;
             }
         }
         for key in traded {
-            if !self.rows.contains_key(&key) && self.unknown.insert(key) {
+            if !self.rows.contains_key(&key) && self.mark_unknown(key) {
                 whole = false;
             }
         }
@@ -347,7 +379,13 @@ impl ChargeLedger {
 
     fn restore_row(&mut self, r: &ChargeSnapshotRow) -> Option<()> {
         let key = (r.security_id, r.segment);
-        if r.exit_paise < 0 || self.rows.contains_key(&key) {
+        if self.rows.len() >= MAX_TRACKED_CONTRACTS
+            || !r.rates.is_sane()
+            || !r.totals.is_sane()
+            || r.exit_paise < 0
+            || (r.totals.buy_units == r.totals.sell_units && r.exit_paise != 0)
+            || self.rows.contains_key(&key)
+        {
             return None;
         }
         let bill = day_bill(&r.rates, &r.totals)?;
@@ -619,5 +657,132 @@ mod tests {
             prop_assert_eq!(r.booked_paise(), booked);
             prop_assert_eq!(r.exit_estimate_total_paise(), exits);
         }
+    }
+
+    #[test]
+    fn test_wave42_charge_ledger_bounded_capacity_and_unknown_latch() {
+        // 1. rows cap: up to MAX_TRACKED_CONTRACTS distinct contracts are tracked;
+        // existing contracts still update, while new contracts refuse with Overflow.
+        let mut l = ledger(true);
+        for sid in 0..MAX_TRACKED_CONTRACTS as u64 {
+            let outcome = l.add(&fill(sid, true, 75, 100_000));
+            assert!(
+                matches!(outcome, FillOutcome::Charged(_)),
+                "contract {sid} within cap must charge"
+            );
+        }
+        assert_eq!(l.rows.len(), MAX_TRACKED_CONTRACTS);
+        assert!(!l.ledger_unknown);
+
+        // Existing contract exit still books cleanly at cap.
+        assert!(matches!(
+            l.add(&fill(0, false, 75, 105_000)),
+            FillOutcome::Charged(_)
+        ));
+        assert_eq!(l.rows.len(), MAX_TRACKED_CONTRACTS);
+
+        // New contract past cap refuses with Overflow without growing rows.
+        assert_eq!(
+            l.add(&fill(MAX_TRACKED_CONTRACTS as u64, true, 75, 100_000)),
+            FillOutcome::Refused(ChargeRefusal::Overflow)
+        );
+        assert_eq!(l.rows.len(), MAX_TRACKED_CONTRACTS);
+        assert_eq!(l.unknown.len(), 1);
+        assert!(!l.ledger_unknown);
+
+        // 2. unknown cap + fail-closed ledger_unknown latch:
+        // refusing MAX_TRACKED_CONTRACTS + 25 distinct contracts never grows unknown past cap.
+        for sid in (MAX_TRACKED_CONTRACTS as u64 + 1)..(2 * MAX_TRACKED_CONTRACTS as u64 + 25) {
+            assert_eq!(
+                l.add(&fill(sid, true, 75, 100_000)),
+                FillOutcome::Refused(ChargeRefusal::Overflow)
+            );
+        }
+        assert_eq!(
+            l.unknown.len(),
+            MAX_TRACKED_CONTRACTS,
+            "unknown set must stay strictly bounded at MAX_TRACKED_CONTRACTS"
+        );
+        assert!(
+            l.ledger_unknown,
+            "overflowing unknown cap must latch ledger_unknown fail-closed"
+        );
+        assert!(l.is_unknown(0, ExchangeSegment::NseFno));
+        assert!(l.is_unknown(999_999, ExchangeSegment::NseFno));
+        assert_eq!(l.contract_paise(0, ExchangeSegment::NseFno), None);
+        assert_eq!(
+            l.add(&fill(0, true, 75, 100_000)),
+            FillOutcome::Refused(ChargeRefusal::EarlierFillUnknown)
+        );
+
+        // reset_daily clears both maps and unlatches ledger_unknown.
+        l.reset_daily();
+        assert!(!l.ledger_unknown);
+        assert!(l.rows.is_empty());
+        assert!(l.unknown.is_empty());
+        assert!(!l.is_unknown(0, ExchangeSegment::NseFno));
+        assert!(matches!(
+            l.add(&fill(0, true, 75, 100_000)),
+            FillOutcome::Charged(_)
+        ));
+
+        // 3. restore with > MAX_TRACKED_CONTRACTS unknown entries stays bounded & latches.
+        let hostile_snap = ChargeSnapshot {
+            refused: 1,
+            rows: vec![],
+            unknown: (0..(MAX_TRACKED_CONTRACTS as u64 + 10))
+                .map(|sid| (sid, ExchangeSegment::NseFno))
+                .collect(),
+            ledger_unknown: false,
+        };
+        let mut r = ledger(true);
+        assert!(!r.restore(&hostile_snap, []));
+        assert_eq!(r.unknown.len(), MAX_TRACKED_CONTRACTS);
+        assert!(r.ledger_unknown);
+    }
+
+    #[test]
+    fn test_wave42_snapshot_json_roundtrip_preserves_ledger_unknown_latch() {
+        let mut l = ledger(true);
+        for sid in 0..MAX_TRACKED_CONTRACTS as u64 {
+            assert!(l.mark_unknown((sid, ExchangeSegment::NseFno)));
+        }
+        assert_eq!(l.unknown.len(), MAX_TRACKED_CONTRACTS);
+        assert!(!l.ledger_unknown);
+
+        // 4097th contract overflows the unknown cap and latches ledger_unknown fail-closed.
+        let overflow_sid = MAX_TRACKED_CONTRACTS as u64;
+        assert!(l.mark_unknown((overflow_sid, ExchangeSegment::NseFno)));
+        assert_eq!(l.unknown.len(), MAX_TRACKED_CONTRACTS);
+        assert!(l.ledger_unknown);
+
+        let snap = l.snapshot();
+        assert_eq!(snap.unknown.len(), MAX_TRACKED_CONTRACTS);
+        assert!(snap.ledger_unknown);
+
+        let json = serde_json::to_string(&snap).expect("serialize ChargeSnapshot");
+        let decoded: ChargeSnapshot =
+            serde_json::from_str(&json).expect("deserialize ChargeSnapshot");
+        assert_eq!(decoded, snap);
+        assert!(decoded.ledger_unknown);
+
+        // Restore into a fresh ledger must keep ledger_unknown latched true even though
+        // decoded.unknown.len() == MAX_TRACKED_CONTRACTS (does not itself overflow mark_unknown).
+        let mut restored = ledger(true);
+        assert!(
+            !restored.restore(&decoded, []),
+            "restore of overflow-latched ledger must report incomplete"
+        );
+        assert_eq!(restored.unknown.len(), MAX_TRACKED_CONTRACTS);
+        assert!(
+            restored.ledger_unknown,
+            "ledger_unknown latch must survive snapshot -> JSON -> restore across restart"
+        );
+        assert!(restored.is_unknown(overflow_sid, ExchangeSegment::NseFno));
+        assert!(restored.is_unknown(999_999, ExchangeSegment::NseFno));
+        assert_eq!(
+            restored.add(&fill(overflow_sid, true, 75, 100_000)),
+            FillOutcome::Refused(ChargeRefusal::EarlierFillUnknown)
+        );
     }
 }

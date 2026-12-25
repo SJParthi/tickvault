@@ -71,14 +71,27 @@ impl OrderManagementSystem {
         }
     }
 
+    /// The smaller of the caller's freeze limit and the day's own for an explicit
+    /// `(security_id, segment, lot_size)`. O(1).
+    pub(super) fn tighten_freeze_for(
+        &self,
+        security_id: u64,
+        segment: ExchangeSegment,
+        lot_size: u32,
+        freeze_limit: i64,
+    ) -> i64 {
+        self.piece_units(security_id, segment, lot_size)
+            .map_or(freeze_limit, |max| freeze_limit.min(max))
+    }
+
     /// The smaller of the caller's freeze limit and the day's own. O(1).
     pub(super) fn tighten_freeze(&self, request: &PlaceOrderRequest, freeze_limit: i64) -> i64 {
-        self.piece_units(
+        self.tighten_freeze_for(
             request.security_id,
             request.exchange_segment,
             request.lot_size,
+            freeze_limit,
         )
-        .map_or(freeze_limit, |max| freeze_limit.min(max))
     }
 
     /// Whether the exchange would refuse `request` as one order. O(1).
@@ -138,30 +151,34 @@ impl OrderManagementSystem {
 
     /// The order limits and the circuit breaker for one request the exchange
     /// counts as `orders` orders. A refusal gives back whatever the earlier
-    /// gate counted. O(orders), at most the per-second limit.
+    /// gate counted. Checks the circuit breaker before the non-rollbackable
+    /// per-second rate limiter so an open breaker never burns rate slots.
+    /// O(orders), at most the per-second limit.
     pub(super) fn check_order_gates_for(
         &mut self,
         orders: usize,
     ) -> Result<OwnedHalfOpenProbeGuard, OmsError> {
         let orders = u32::try_from(orders).unwrap_or(u32::MAX);
         self.order_budget.try_consume_many_now(orders)?;
+        let guard = match self.circuit_breaker.check_owned_guard() {
+            Ok(guard) => guard,
+            Err(err) => {
+                self.order_budget.give_back(); // B2 review: nothing sent
+                self.fire_alert(OmsAlert::CircuitBreakerOpened {
+                    consecutive_failures: u64::from(self.circuit_breaker.failure_count()),
+                });
+                return Err(err);
+            }
+        };
         if let Err(err) = self.rate_limiter.check_many(orders) {
+            drop(guard); // Release HalfOpen probe if taken
             self.order_budget.give_back(); // B2 review: nothing sent
             self.fire_alert(OmsAlert::RateLimitExhausted {
                 limit_type: "per_second".to_string(),
             });
             return Err(err);
         }
-        match self.circuit_breaker.check_owned_guard() {
-            Ok(guard) => Ok(guard),
-            Err(err) => {
-                self.order_budget.give_back(); // B2 review: nothing sent
-                self.fire_alert(OmsAlert::CircuitBreakerOpened {
-                    consecutive_failures: u64::from(self.circuit_breaker.failure_count()),
-                });
-                Err(err)
-            }
-        }
+        Ok(guard)
     }
 
     /// Records one confirmed PAPER order per slice under one correlation id

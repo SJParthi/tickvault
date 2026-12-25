@@ -259,9 +259,17 @@ impl RecentTrades {
         }
     }
 
-    /// Adds one closed second. O(1): one slot.
+    /// Adds one closed second. Refuses invalid timestamps or prices so a bad
+    /// print cannot poison the recent-trades range. O(1): one slot.
     #[inline]
     pub fn push_second(&mut self, sec: i64, high_paise: i64, low_paise: i64) {
+        if sec == Self::NO_SECOND
+            || low_paise <= 0
+            || high_paise < low_paise
+            || high_paise > MAX_PRICE_PAISE
+        {
+            return;
+        }
         self.ring[self.next] = TradedSecond {
             sec,
             high_paise,
@@ -301,8 +309,15 @@ impl RecentTrades {
         }
         let from = newest.saturating_sub(AVERAGE_WINDOW_SECS);
         let mut range = DayRange::EMPTY;
-        for t in self.ring.iter().filter(|t| t.sec >= from && t.sec < at_sec) {
+        for t in self
+            .ring
+            .iter()
+            .filter(|t| t.sec != Self::NO_SECOND && t.sec >= from && t.sec < at_sec)
+        {
             range.widen(t.high_paise, t.low_paise);
+        }
+        if range.is_empty() {
+            return RecentTradesCheck::Unknown;
         }
         let average = match side {
             Side::Buy => range.low_paise,
@@ -670,5 +685,28 @@ mod tests {
                 prop_assert_eq!(holds, b.holds(last));
             }
         }
+    }
+
+    #[test]
+    fn test_wave42_recent_trades_push_second_rejects_invalid_inputs() {
+        let mut ring = RecentTrades::empty();
+        // Invalid pushes must be ignored and leave the ring Unknown.
+        ring.push_second(RecentTrades::NO_SECOND, 10_000, 9_900);
+        ring.push_second(100, 10_000, 0);
+        ring.push_second(101, 10_000, -5);
+        ring.push_second(102, 9_900, 10_000);
+        ring.push_second(103, MAX_PRICE_PAISE + 1, 10_000);
+        assert_eq!(
+            ring.check(&rule(), Side::Buy, 10_000, 135),
+            RecentTradesCheck::Unknown,
+            "invalid push_second entries must never pollute the window"
+        );
+
+        // Valid push works immediately afterward once 30s settled.
+        ring.push_second(104, 10_000, 10_000);
+        assert_eq!(
+            ring.check(&rule(), Side::Buy, 10_000, 135),
+            RecentTradesCheck::Allowed
+        );
     }
 }

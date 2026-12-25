@@ -126,8 +126,8 @@ for phantom in 'crates/(trading|websocket|oms)/' 'core/src/(websocket|ticker)/';
 done
 
 # ---------------------------------------------------------------------------
-# 7. BRACE-LESS `#[cfg(test)]` terminator — bite-proof, BOTH scanners, BOTH
-#    directions.
+# 7. BRACE-LESS `#[cfg(test)]` terminator — bite-proof, ALL THREE scanners,
+#    BOTH directions.
 #
 #    Found 2026-09-16. `extract_prod_code` sets skip=1 on `#[cfg(test)]` and,
 #    for an item carrying no brace (`const X = ...;`, `mod tests;`,
@@ -141,10 +141,10 @@ done
 #    them were FALSE POSITIVES — a guard that blocks a legitimate commit is a
 #    guard that gets disabled. All five shapes are pinned below.
 #
-#    Scoped to BOTH scanners deliberately: the arm is duplicated in
-#    banned-pattern-scanner.sh and data-integrity-guard.sh, and until now only
-#    the first copy was covered — the one-file-guarded-two-copies shape this
-#    repo records repeatedly. Deleting the arm from EITHER file now fails here.
+#    Scoped to ALL THREE scanners deliberately: the arm is shared across
+#    banned-pattern-scanner.sh, data-integrity-guard.sh, and
+#    dedup-latency-scanner.sh (Wave 42 — closed the 3rd copy gap).
+#    Deleting the arm from ANY of the three files now fails here.
 # ---------------------------------------------------------------------------
 SELFTEST_TMP="$(mktemp -d)"
 trap 'rm -rf "$SELFTEST_TMP"' EXIT
@@ -194,7 +194,7 @@ mod tests {
 FIXTURE
 
 
-for scanner in "$BANNED_SCANNER" ".claude/hooks/data-integrity-guard.sh"; do
+for scanner in "$BANNED_SCANNER" ".claude/hooks/data-integrity-guard.sh" "$DEDUP_SCANNER"; do
   scanner_name="$(basename "$scanner")"
   if [ ! -f "$scanner" ]; then
     fail "$scanner not found — cannot bite-proof its extract_prod_code copy"
@@ -268,5 +268,5 @@ if [ "$FAILED" -ne 0 ]; then
   exit 2
 fi
 
-echo "  hot-path scanner self-test: PASS ($ALT_COUNT alternatives, all match real files; brace-less #[cfg(test)] terminator bite-proven in BOTH scanners across 5 shapes)" >&2
+echo "  hot-path scanner self-test: PASS ($ALT_COUNT alternatives, all match real files; brace-less #[cfg(test)] terminator bite-proven in ALL THREE scanners across 5 shapes)" >&2
 exit 0

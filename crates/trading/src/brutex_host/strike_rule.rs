@@ -251,6 +251,7 @@ impl LegQuote {
         let sane = self.bid_paise >= 1
             && self.ask_paise >= self.bid_paise
             && self.ask_paise <= MAX_PAISE
+            && self.age_secs >= 0
             && self.age_secs <= i64::from(limits.max_price_age_secs)
             && (self.ask_paise - self.bid_paise) * 10_000
                 <= i64::from(limits.max_spread_bps) * self.ask_paise;
@@ -553,19 +554,20 @@ impl StrikeLadder {
         if miss > max_miss {
             return Err(RuleRefusal::NoPremiumNearTarget);
         }
-        let look_up = match leg {
-            OptionLeg::Ce => p > target,
-            OptionLeg::Pe => p < target,
-        };
-        let next = if p == target {
-            None
-        } else if look_up {
-            at.checked_add(1)
+        let look_up = if p == target {
+            true
         } else {
-            at.checked_sub(1)
+            match leg {
+                OptionLeg::Ce => p > target,
+                OptionLeg::Pe => p < target,
+            }
+        };
+        let next = if look_up {
+            ((at + 1)..self.rungs.len()).find(|&idx| self.rungs[idx].id(leg).is_some())
+        } else {
+            (0..at).rev().find(|&idx| self.rungs[idx].id(leg).is_some())
         };
         if let Some(n) = next
-            && self.rungs.get(n).is_some_and(|r| r.id(leg).is_some())
             && (!(lo..=hi).contains(&n) || price(n).is_none())
         {
             return Err(RuleRefusal::NearerStrikeUnpriced);

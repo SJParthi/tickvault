@@ -400,6 +400,22 @@ fn is_secret_key(key: &str) -> bool {
         "client_secret",
         "client-secret",
         "clientsecret",
+        "dhanclientid",
+        "dhan_client_id",
+        "dhan-client-id",
+        "clientid",
+        "client_id",
+        "client-id",
+        "pin",
+        "dhan_pin",
+        "dhan-pin",
+        "totp",
+        "totp_secret",
+        "totp-secret",
+        "cookie",
+        "set-cookie",
+        "x-telegram-bot-api-secret-token",
+        "x-control-key",
     ];
     SECRET_KEYS.iter().any(|k| key.eq_ignore_ascii_case(k))
 }
@@ -521,11 +537,12 @@ fn capture_rest_body_bounded(body: &str, max_chars: usize) -> String {
     redacted.chars().take(max_chars).collect()
 }
 
-/// Single-pass O(n) JSON secret-field redactor. Replaces the string VALUE of
-/// every `"<key>" : "<value>"` whose key satisfies `matches_key` with
-/// `[REDACTED]`. Tolerates whitespace around `:`, escaped quotes/backslashes
-/// inside values, and stray unmatched quotes before valid JSON fields.
-/// Non-string values (numbers, null, objects) are left untouched.
+/// Single-pass O(n) JSON secret-field redactor. Replaces the string or numeric
+/// VALUE of every `"<key>" : "<value>"` or `"<key>" : <number>` whose key
+/// satisfies `matches_key` with `[REDACTED]`. Tolerates whitespace around `:`,
+/// escaped quotes/backslashes inside string values, and stray unmatched quotes
+/// before valid JSON fields. Non-scalar values (`null`, booleans, objects,
+/// arrays) are left untouched.
 fn redact_json_fields_matching(input: &str, matches_key: impl Fn(&str) -> bool) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
@@ -564,6 +581,15 @@ fn redact_json_fields_matching(input: &str, matches_key: impl Fn(&str) -> bool) 
                         bytes.len()
                     };
                     continue;
+                } else if j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'-') {
+                    let value_end = input[j..]
+                        .find(is_token_delimiter)
+                        .map_or(input.len(), |off| j + off);
+                    out.push_str(&input[copy_from..j]);
+                    out.push_str("[REDACTED]");
+                    copy_from = value_end;
+                    i = value_end;
+                    continue;
                 }
             }
         }
@@ -577,15 +603,99 @@ fn redact_json_fields_matching(input: &str, matches_key: impl Fn(&str) -> bool) 
     out
 }
 
-/// Replaces the string VALUE of every `"<key>" : "<value>"` occurrence with
-/// `[REDACTED]` (ASCII case-insensitive on `key`). Kept for unit tests.
+/// Replaces the string or numeric VALUE of every `"<key>" : <value>`
+/// occurrence with `[REDACTED]` (ASCII case-insensitive on `key`). Kept for
+/// unit tests.
 #[cfg(test)]
 fn redact_json_string_field(input: &str, key: &str) -> String {
     redact_json_fields_matching(input, |candidate| candidate.eq_ignore_ascii_case(key))
 }
 
+/// Finds the byte end (relative to `input`) of a multi-pair HTTP header value
+/// (`Cookie`, `Set-Cookie`, `Authorization: Digest`) starting at `start`.
+///
+/// Always stops at `\r` or `\n` (HTTP header line boundary). In non-newline
+/// snippets (e.g. a header embedded inside a JSON string or Rust `Debug`
+/// output), stops at an unquoted, unbalanced structural `}`, `]`, or `"` while
+/// preserving quoted parameter values (`param="value"`), JSON-escaped `\"`,
+/// and balanced `{...}` / `[...]` inside the value. Skips leading `[REDACTED]`
+/// / `[REDACTED-JWT]` prefixes so smuggling or control-char-split suffixes
+/// cannot hide behind `]`.
+fn find_header_line_end(input: &str, start: usize) -> usize {
+    let bytes = input.as_bytes();
+    let mut scan_from = start;
+    while let Some(prefix_len) = redaction_marker_prefix_len(&input[scan_from..]) {
+        scan_from += prefix_len;
+    }
+
+    let mut idx = scan_from;
+    let mut escaped = false;
+    let mut in_quote = false;
+    let mut brace_depth: usize = 0;
+    let mut bracket_depth: usize = 0;
+
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if matches!(b, b'\r' | b'\n') {
+            break;
+        }
+        if escaped {
+            escaped = false;
+            idx += 1;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            idx += 1;
+            continue;
+        }
+        if in_quote {
+            if b == b'"' {
+                in_quote = false;
+            }
+            idx += 1;
+            continue;
+        }
+        match b {
+            b'"' => {
+                // Inside Digest / Cookie headers, quoted param values follow `=`
+                // (e.g. `username="u", response="SECRET"`, `a="1;2"`). An
+                // unescaped `"` not preceded by `=` ends an enclosing JSON
+                // string (e.g. `{"err":"Cookie: a=1; b=2","ok":true}`).
+                let mut prev = idx;
+                while prev > scan_from && matches!(bytes[prev - 1], b' ' | b'\t') {
+                    prev -= 1;
+                }
+                if prev > scan_from && bytes[prev - 1] == b'=' {
+                    in_quote = true;
+                } else {
+                    break;
+                }
+            }
+            b'{' => brace_depth += 1,
+            b'}' => {
+                if brace_depth == 0 {
+                    break;
+                }
+                brace_depth -= 1;
+            }
+            b'[' => bracket_depth += 1,
+            b']' => {
+                if bracket_depth == 0 {
+                    break;
+                }
+                bracket_depth -= 1;
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    idx
+}
+
 /// Single-pass O(n) redactor for unquoted HTTP header / `key: value` secret
-/// lines (e.g. `Authorization: Basic ...`, `access-token: ...`,
+/// lines (e.g. `Authorization: Basic ...`, `Authorization: Digest ...`,
+/// `Cookie: ...`, `Set-Cookie: ...`, `access-token: ...`,
 /// `x-amz-security-token: ...`, `x-api-key: ...`). Skips JSON-quoted keys
 /// (handled by [`redact_json_fields_matching`]) and URL scheme separators.
 fn redact_header_secret_fields(input: &str) -> String {
@@ -649,6 +759,27 @@ fn redact_header_secret_fields(input: &str) -> String {
             };
             continue;
         }
+        // Multi-pair `Cookie:` and `Set-Cookie:` headers carry `;`-separated
+        // pairs where the session secret is often not the first pair; scrub
+        // the entire header value through CR/LF (or enclosing structural end).
+        if key.eq_ignore_ascii_case("cookie") || key.eq_ignore_ascii_case("set-cookie") {
+            let val_end = find_header_line_end(input, val_start);
+            if let Some(marker_len) = redaction_marker_prefix_len(&input[val_start..])
+                && val_start + marker_len == val_end
+            {
+                i = val_end;
+                continue;
+            }
+            if val_end > val_start {
+                out.push_str(&input[copy_from..val_start]);
+                out.push_str("[REDACTED]");
+                copy_from = val_end;
+                i = val_end;
+                continue;
+            }
+            i = val_start;
+            continue;
+        }
         if let Some(marker_len) = redaction_marker_len(&input[val_start..]) {
             i = val_start + marker_len;
             continue;
@@ -666,17 +797,34 @@ fn redact_header_secret_fields(input: &str) -> String {
                 cred_start += 1;
             }
             if cred_start < bytes.len() {
-                if let Some(marker_len) = redaction_marker_len(&input[cred_start..]) {
-                    i = cred_start + marker_len;
-                    continue;
-                }
-                let cred_end = find_unquoted_token_end(input, cred_start);
-                if cred_end > cred_start {
-                    out.push_str(&input[copy_from..cred_start]);
-                    out.push_str("[REDACTED]");
-                    copy_from = cred_end;
-                    i = cred_end;
-                    continue;
+                if first_tok.eq_ignore_ascii_case("digest") {
+                    let cred_end = find_header_line_end(input, cred_start);
+                    if let Some(marker_len) = redaction_marker_prefix_len(&input[cred_start..])
+                        && cred_start + marker_len == cred_end
+                    {
+                        i = cred_end;
+                        continue;
+                    }
+                    if cred_end > cred_start {
+                        out.push_str(&input[copy_from..cred_start]);
+                        out.push_str("[REDACTED]");
+                        copy_from = cred_end;
+                        i = cred_end;
+                        continue;
+                    }
+                } else {
+                    if let Some(marker_len) = redaction_marker_len(&input[cred_start..]) {
+                        i = cred_start + marker_len;
+                        continue;
+                    }
+                    let cred_end = find_unquoted_token_end(input, cred_start);
+                    if cred_end > cred_start {
+                        out.push_str(&input[copy_from..cred_start]);
+                        out.push_str("[REDACTED]");
+                        copy_from = cred_end;
+                        i = cred_end;
+                        continue;
+                    }
                 }
             }
             i = cred_start;
@@ -773,14 +921,8 @@ pub fn redact_url_params(input: &str) -> String {
     let mut result = redact_urls(input);
     result = redact_bearer_tokens(&result);
     // Standalone (non-URL) credential params — defense-in-depth for log lines
-    // that print a bare `token=...` without a recognized URL scheme.
-    result = redact_param_value(&result, "token=");
-    result = redact_param_value(&result, "clientId=");
-    result = redact_param_value(&result, "authType=");
-    result = redact_param_value(&result, "dhanClientId=");
-    result = redact_param_value(&result, "pin=");
-    result = redact_param_value(&result, "totp=");
-    result
+    // that print bare `key=value` secret assignments without a URL scheme.
+    redact_secret_params(&result)
 }
 
 /// Every URL scheme whose query string may carry a secret. `wss://`/`ws://`
@@ -870,38 +1012,83 @@ fn redact_urls(input: &str) -> String {
     result
 }
 
-/// Redacts the value portion of a `key=value` pattern.
+/// True when `key` is a standalone `key=value` credential parameter name.
+/// Covers every key in [`is_secret_key`] plus Dhan's `authType` feed param.
+#[inline]
+fn is_secret_param_key(key: &str) -> bool {
+    is_secret_key(key) || key.eq_ignore_ascii_case("authtype")
+}
+
+/// True when `c` terminates a standalone `key=value` query/form parameter.
+#[inline]
+fn is_param_delimiter(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '&' | ')' | '"' | '\'' | '<' | '>' | ';' | ',' | '}' | ']'
+        )
+}
+
+/// Single-pass O(n) redactor for standalone `key=value` credential parameters
+/// (ASCII case-insensitive on `key`, matched against [`is_secret_param_key`]).
 ///
-/// Replaces `key=<value>` with `key=[REDACTED]` where `<value>` extends
-/// to the next `&`, whitespace, delimiter (`)`, `"`, `'`, `<`, `>`, `;`), or
-/// end-of-string.
-///
-/// Uses `str::find` for UTF-8–safe scanning (no byte-level indexing).
-fn redact_param_value(input: &str, key: &str) -> String {
+/// Walks backward from each `=` across the full ASCII identifier
+/// (`[A-Za-z0-9_-]`) so `PIN=`/`TOTP=`/`client_secret=`/`api_key=`/
+/// `x-control-key=`/`totp_secret=` are scrubbed without corrupting unrelated
+/// keys like `spin=`. Replaces `key=<value>` with `key=[REDACTED]` while
+/// keeping existing `[REDACTED]` / `[REDACTED-JWT]` markers idempotent and
+/// blocking marker-prefix smuggling (`token=[REDACTED]real_secret`).
+fn redact_secret_params(input: &str) -> String {
+    let bytes = input.as_bytes();
     let mut result = String::with_capacity(input.len());
-    let mut search_from = 0;
+    let mut copy_from = 0;
+    let mut i = 0;
 
-    while let Some(pos) = input[search_from..].find(key) {
-        let abs_pos = search_from.saturating_add(pos);
-        // Copy everything before this match
-        result.push_str(&input[search_from..abs_pos]);
-        result.push_str(key);
+    while i < bytes.len() {
+        if bytes[i] != b'=' {
+            i += 1;
+            continue;
+        }
+        let key_end = i;
+        let mut key_start = key_end;
+        while key_start > 0
+            && (bytes[key_start - 1].is_ascii_alphanumeric()
+                || matches!(bytes[key_start - 1], b'-' | b'_'))
+        {
+            key_start -= 1;
+        }
+        let key = input[key_start..key_end].trim_start_matches('-');
+        if key.is_empty() || !is_secret_param_key(key) {
+            i += 1;
+            continue;
+        }
+
+        let value_start = i + 1;
+        let mut scan_from = value_start;
+        while let Some(prefix_len) = redaction_marker_prefix_len(&input[scan_from..]) {
+            scan_from += prefix_len;
+        }
+        let value_end = input[scan_from..]
+            .find(is_param_delimiter)
+            .map_or(input.len(), |off| scan_from + off);
+        if value_end == value_start {
+            i = value_start;
+            continue;
+        }
+        if let Some(marker_len) = redaction_marker_prefix_len(&input[value_start..])
+            && value_start + marker_len == value_end
+        {
+            i = value_end;
+            continue;
+        }
+
+        result.push_str(&input[copy_from..value_start]);
         result.push_str("[REDACTED]");
-
-        // Skip past the value using char-aware scanning
-        let value_start = abs_pos.saturating_add(key.len());
-        let value_end = input[value_start..]
-            .find(|c: char| {
-                c.is_whitespace() || matches!(c, '&' | ')' | '"' | '\'' | '<' | '>' | ';')
-            })
-            .map(|i| value_start.saturating_add(i))
-            .unwrap_or(input.len());
-
-        search_from = value_end;
+        copy_from = value_end;
+        i = value_end;
     }
 
-    // Copy any remaining text after the last match
-    result.push_str(&input[search_from..]);
+    result.push_str(&input[copy_from..]);
     result
 }
 
@@ -1748,11 +1935,20 @@ mod tests {
 
     #[test]
     fn test_redact_json_field_non_string_value_left_untouched() {
-        // Documented contract: non-string values (numbers, null) are left
-        // untouched — only string values are replaced with [REDACTED].
-        let input = "{\"accessToken\": 12345}";
-        let out = redact_json_string_field(input, "accessToken");
-        assert_eq!(out, input);
+        // Non-scalar values (null, booleans, objects, arrays) are left untouched;
+        // numeric secret values (e.g. PIN, TOTP, dhanClientId) ARE redacted.
+        for untouched in [
+            r#"{"accessToken": null}"#,
+            r#"{"accessToken": true}"#,
+            r#"{"accessToken": {}}"#,
+        ] {
+            let out = redact_json_string_field(untouched, "accessToken");
+            assert_eq!(out, untouched);
+        }
+        assert_eq!(
+            redact_json_string_field(r#"{"accessToken": 12345}"#, "accessToken"),
+            r#"{"accessToken": [REDACTED]}"#
+        );
     }
 
     #[test]
@@ -2294,7 +2490,176 @@ mod tests {
         );
         assert_eq!(
             capture_rest_error_body("Authorization: Digest user_secret_abc, realm=api"),
-            "Authorization: Digest [REDACTED], realm=api"
+            "Authorization: Digest [REDACTED]"
+        );
+    }
+
+    #[test]
+    fn test_wave42_security5_secret_keys_and_case_insensitive_param_boundary() {
+        // 1. All 10 new keys in `is_secret_key` are redacted in JSON and header forms.
+        let json = r#"{"pin":"123456","dhan_pin":"234567","dhan-pin":"345678","totp":"654321","totp_secret":"JBSWY3DPEHPK3PXP","totp-secret":"ABCDEF123456","cookie":"sid=abc","set-cookie":"sid=def","x-telegram-bot-api-secret-token":"tg_secret_99","x-control-key":"ctrl_secret_88"}"#;
+        let scrubbed_json = capture_rest_error_body(json);
+        for leaked in [
+            "123456",
+            "234567",
+            "345678",
+            "654321",
+            "JBSWY3DPEHPK3PXP",
+            "ABCDEF123456",
+            "sid=abc",
+            "sid=def",
+            "tg_secret_99",
+            "ctrl_secret_88",
+        ] {
+            assert!(
+                !scrubbed_json.contains(leaked),
+                "JSON secret {leaked} leaked in: {scrubbed_json}"
+            );
+        }
+
+        let headers = "Cookie: session_val_1\r\nSet-Cookie: session_val_2; HttpOnly\r\n\
+                       X-Telegram-Bot-Api-Secret-Token: tg_hdr_tok\r\n\
+                       X-Control-Key: ctrl_hdr_key\r\n\
+                       PIN: 778899\r\nTOTP: 112233";
+        let scrubbed_hdrs = capture_rest_error_body(headers);
+        for leaked in [
+            "session_val_1",
+            "session_val_2",
+            "tg_hdr_tok",
+            "ctrl_hdr_key",
+            "778899",
+            "112233",
+        ] {
+            assert!(
+                !scrubbed_hdrs.contains(leaked),
+                "header secret {leaked} leaked in: {scrubbed_hdrs}"
+            );
+        }
+
+        // 2. `redact_secret_params` is ASCII case-insensitive with a word boundary:
+        //    PIN=/TOTP=/Token=/dhanclientid= are scrubbed, while `spin=` is preserved!
+        let mixed = "PIN=123456&TOTP=654321&Token=opaque_tok&dhanclientid=998877&spin=42&₹pin=5555";
+        let out = redact_url_params(mixed);
+        assert_eq!(
+            out,
+            "PIN=[REDACTED]&TOTP=[REDACTED]&Token=[REDACTED]&dhanclientid=[REDACTED]&spin=42&₹pin=[REDACTED]"
+        );
+        // Normal broker messages without `:` or `=` stay intact for error classification.
+        assert_eq!(capture_rest_error_body("Invalid Pin"), "Invalid Pin");
+        assert_eq!(capture_rest_error_body("Invalid TOTP"), "Invalid TOTP");
+    }
+
+    #[test]
+    fn test_wave42_adversarial_numeric_json_multipair_headers_and_general_params() {
+        // 1. Numeric JSON credentials + client ID key variants (`pin`, `totp`, `dhanClientId`,
+        //    `client_id`, negative numeric edge case) are redacted while sibling fields survive.
+        let num_json = r#"{"pin":987654,"totp":654321,"dhanClientId":1106656882,"dhan_client_id":"2207767993","dhan-client-id":3308878114,"clientId":"4409989225","client_id":5501122334,"client-id":-778899,"status":"ok"}"#;
+        let scrubbed_num = capture_rest_error_body(num_json);
+        for leaked in [
+            "987654",
+            "654321",
+            "1106656882",
+            "2207767993",
+            "3308878114",
+            "4409989225",
+            "5501122334",
+            "778899",
+        ] {
+            assert!(
+                !scrubbed_num.contains(leaked),
+                "numeric/client-id secret `{leaked}` leaked in: {scrubbed_num}"
+            );
+        }
+        assert!(
+            scrubbed_num.contains(r#""status":"ok""#),
+            "sibling JSON field corrupted: {scrubbed_num}"
+        );
+        assert_eq!(
+            capture_rest_error_body(&scrubbed_num),
+            scrubbed_num,
+            "numeric JSON redaction must be idempotent"
+        );
+
+        // 2. Multi-pair `Cookie:` / `Set-Cookie:` and `Authorization: Digest` never leak
+        //    subsequent pairs (both raw CRLF lines and JSON-embedded snippets).
+        let cookie_line = "Cookie: _ga=123; qdb_session=SECRET\r\nHost: x";
+        assert_eq!(
+            redact_header_secret_fields(cookie_line),
+            "Cookie: [REDACTED]\r\nHost: x"
+        );
+        let scrubbed_cookie = capture_rest_error_body(cookie_line);
+        assert!(!scrubbed_cookie.contains("_ga=123"), "{scrubbed_cookie}");
+        assert!(
+            !scrubbed_cookie.contains("qdb_session"),
+            "{scrubbed_cookie}"
+        );
+        assert!(!scrubbed_cookie.contains("SECRET"), "{scrubbed_cookie}");
+        assert_eq!(capture_rest_error_body(&scrubbed_cookie), scrubbed_cookie);
+
+        let set_cookie = "Set-Cookie: a=1; sid=SECRET_2; HttpOnly";
+        let scrubbed_set_cookie = capture_rest_error_body(set_cookie);
+        assert_eq!(scrubbed_set_cookie, "Set-Cookie: [REDACTED]");
+        assert_eq!(
+            capture_rest_error_body(&scrubbed_set_cookie),
+            scrubbed_set_cookie
+        );
+
+        let digest = r#"Authorization: Digest username="u", response="SECRET""#;
+        let scrubbed_digest = capture_rest_error_body(digest);
+        assert_eq!(scrubbed_digest, "Authorization: Digest [REDACTED]");
+        assert_eq!(capture_rest_error_body(&scrubbed_digest), scrubbed_digest);
+
+        // Multi-pair headers embedded inside JSON preserve sibling JSON fields.
+        let json_cookie = r#"{"hdr":"Cookie: _ga=123; qdb_session=SECRET","status":"ok"}"#;
+        assert_eq!(
+            capture_rest_error_body(json_cookie),
+            r#"{"hdr":"Cookie: [REDACTED]","status":"ok"}"#
+        );
+        let json_digest =
+            r#"{"hdr":"Authorization: Digest username=\"u\", response=\"SECRET\"","status":"ok"}"#;
+        assert_eq!(
+            capture_rest_error_body(json_digest),
+            r#"{"hdr":"Authorization: Digest [REDACTED]","status":"ok"}"#
+        );
+
+        // Smuggling behind `[REDACTED]` in Cookie/Digest is also collapsed.
+        assert_eq!(
+            capture_rest_error_body("Cookie: [REDACTED]; qdb_session=SECRET"),
+            "Cookie: [REDACTED]"
+        );
+        assert_eq!(
+            capture_rest_error_body(r#"Authorization: Digest [REDACTED], response="SECRET""#),
+            "Authorization: Digest [REDACTED]"
+        );
+
+        // 3. General `=`-scanner in `redact_url_params` catches all `SECRET_KEYS` + `authType`.
+        let standalone = "client_secret=SUPERSECRET&api_key=MYKEY&x-control-key=MYCTRL&totp_secret=JBSWY3DPEHPK3PXP&authType=2&client-id=998877&dhan_client_id=112233";
+        let scrubbed_params = redact_url_params(standalone);
+        for leaked in [
+            "SUPERSECRET",
+            "MYKEY",
+            "MYCTRL",
+            "JBSWY3DPEHPK3PXP",
+            "998877",
+            "112233",
+        ] {
+            assert!(
+                !scrubbed_params.contains(leaked),
+                "standalone param `{leaked}` leaked in: {scrubbed_params}"
+            );
+        }
+        assert_eq!(
+            scrubbed_params,
+            "client_secret=[REDACTED]&api_key=[REDACTED]&x-control-key=[REDACTED]&totp_secret=[REDACTED]&authType=[REDACTED]&client-id=[REDACTED]&dhan_client_id=[REDACTED]"
+        );
+        assert_eq!(
+            redact_url_params(&scrubbed_params),
+            scrubbed_params,
+            "standalone param redaction must be idempotent"
+        );
+        assert_eq!(
+            redact_url_params("api_key=[REDACTED]real_secret&ok=1"),
+            "api_key=[REDACTED]&ok=1"
         );
     }
 }

@@ -8,7 +8,7 @@
 //!
 //! Cold: read only while a leftover position waits, O(rows typed in).
 
-use chrono::NaiveDate;
+use chrono::{Datelike as _, NaiveDate};
 use serde::Deserialize;
 
 /// The `[expiry_settlement]` section. Absent ⇒ off.
@@ -108,14 +108,17 @@ const PAISE_PER_CRORE: i64 = 1_000_000_000;
 const FULL_BPS: i64 = 10_000;
 
 /// `YYYY-MM-DD` as `YYYYMMDD`, the form the contract file uses. `None` for
-/// anything else.
+/// anything else. Zero-alloc O(1).
 #[must_use]
 pub fn parse_day_ymd(text: &str) -> Option<u32> {
     if text.len() != 10 {
         return None;
     }
     let day = NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()?;
-    day.format("%Y%m%d").to_string().parse().ok()
+    let year = u32::try_from(day.year()).ok()?;
+    year.checked_mul(10_000)?
+        .checked_add(day.month().checked_mul(100)?)?
+        .checked_add(day.day())
 }
 
 impl ExpirySettlementConfig {

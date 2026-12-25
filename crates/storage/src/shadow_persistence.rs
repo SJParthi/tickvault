@@ -368,6 +368,7 @@ pub async fn ensure_shadow_candle_tables(questdb_config: &QuestDbConfig) -> bool
     // skip the DDL this boot; the next boot re-runs it (idempotent), and
     // the seal writer falls back to ring/spill on ILP errors as documented.
     let client = match Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(QUESTDB_DDL_TIMEOUT_SECS))
         .build()
     {
@@ -926,6 +927,7 @@ pub async fn drop_legacy_candle_objects(questdb_config: &QuestDbConfig) {
     // skip the legacy cleanup this boot (marker not written, so the next
     // boot retries the sweep).
     let client = match Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(QUESTDB_DDL_TIMEOUT_SECS))
         .build()
     {
@@ -1208,6 +1210,7 @@ pub async fn drop_retired_candle_tables(questdb_config: &QuestDbConfig) {
         questdb_config.host, questdb_config.http_port
     );
     let client = match Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(QUESTDB_DDL_TIMEOUT_SECS))
         .build()
     {

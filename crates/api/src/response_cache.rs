@@ -53,8 +53,14 @@ pub(crate) fn cached_json_response(body: String, cache_marker: &'static str) -> 
 /// handlers so a huge unexpected payload can never OOM the API process.
 pub(crate) const MAX_QUESTDB_EXEC_JSON_BYTES: usize = 4 * 1024 * 1024;
 
+/// Threshold above which `read_json_capped` offloads JSON parsing off the
+/// Tokio async worker pool onto `spawn_blocking` (16 KiB).
+const JSON_SPAWN_BLOCKING_THRESHOLD_BYTES: usize = 16 * 1024;
+
 /// Streams a `reqwest::Response` into memory with a hard `max_bytes` ceiling
 /// and parses it as JSON. Returns `None` on oversized, transport, or parse errors.
+/// Payloads larger than [`JSON_SPAWN_BLOCKING_THRESHOLD_BYTES`] are parsed on
+/// `tokio::task::spawn_blocking` so multi-MiB QuestDB replies never stall Tokio workers.
 pub(crate) async fn read_json_capped(
     mut resp: reqwest::Response,
     max_bytes: usize,
@@ -72,7 +78,14 @@ pub(crate) async fn read_json_capped(
         }
         buf.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&buf).ok()
+    if buf.len() > JSON_SPAWN_BLOCKING_THRESHOLD_BYTES {
+        tokio::task::spawn_blocking(move || serde_json::from_slice(&buf).ok())
+            .await
+            .ok()
+            .flatten()
+    } else {
+        serde_json::from_slice(&buf).ok()
+    }
 }
 
 /// Recovers the guard from a poisoned lock. Worst case one stale/partial
@@ -691,5 +704,57 @@ mod tests {
         let zero = BoundedTtlCache::new(Duration::from_secs(60), 0);
         zero.put((1, NSE_EQ), "ignored".to_string());
         assert!(zero.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_read_json_capped_offloads_large_payload_above_16kib_threshold() {
+        use tokio::io::AsyncWriteExt;
+
+        // Valid JSON > 16 KiB exercises the spawn_blocking path.
+        let big_pad = "a".repeat(JSON_SPAWN_BLOCKING_THRESHOLD_BYTES + 2048);
+        let big_json = format!(r#"{{"ok":true,"pad":"{big_pad}"}}"#);
+        let invalid_big = format!(
+            "{{not-json-{}",
+            "b".repeat(JSON_SPAWN_BLOCKING_THRESHOLD_BYTES + 1024)
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let valid_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            big_json.len(),
+            big_json
+        );
+        let bad_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            invalid_big.len(),
+            invalid_big
+        );
+        tokio::spawn(async move {
+            for payload in [valid_resp, bad_resp] {
+                if let Ok((mut s, _)) = listener.accept().await {
+                    let mut buf = [0u8; 512];
+                    let _ = tokio::io::AsyncReadExt::read(&mut s, &mut buf).await;
+                    let _ = s.write_all(payload.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                }
+            }
+        });
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/");
+        let r_ok = client.get(&url).send().await.unwrap();
+        let parsed = read_json_capped(r_ok, MAX_QUESTDB_EXEC_JSON_BYTES)
+            .await
+            .expect(">16 KiB valid JSON must parse via spawn_blocking");
+        assert_eq!(parsed["ok"], serde_json::json!(true));
+        assert_eq!(
+            parsed["pad"].as_str().map(str::len),
+            Some(JSON_SPAWN_BLOCKING_THRESHOLD_BYTES + 2048)
+        );
+        let r_bad = client.get(&url).send().await.unwrap();
+        assert_eq!(
+            read_json_capped(r_bad, MAX_QUESTDB_EXEC_JSON_BYTES).await,
+            None,
+            ">16 KiB malformed JSON must return None"
+        );
     }
 }

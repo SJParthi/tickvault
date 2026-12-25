@@ -327,8 +327,8 @@ impl<T> Drop for FrameRingReceiver<T> {
                 .unwrap_or_else(|e| e.into_inner()),
         );
         while let Ok((tag, item)) = self.shared.queue.pop() {
-            if tag != 0 {
-                (handlers[tag - 1].handle)(&item);
+            if let Some(handler) = tag.checked_sub(1).and_then(|idx| handlers.get(idx)) {
+                (handler.handle)(&item);
             }
         }
     }

@@ -481,7 +481,8 @@ fn emit_order_update_ws_audit_ago(
         .saturating_add(tickvault_common::constants::IST_UTC_OFFSET_NANOS)
         .saturating_sub(i64::try_from(ago.as_nanos()).unwrap_or(0));
     let nanos_per_day: i64 = 86_400 * 1_000_000_000;
-    let trading_date_ist_nanos = now_ist_nanos - now_ist_nanos.rem_euclid(nanos_per_day);
+    let trading_date_ist_nanos =
+        now_ist_nanos.saturating_sub(now_ist_nanos.rem_euclid(nanos_per_day));
     let row = tickvault_common::ws_event_types::WsEventAuditRow {
         event_ts_ist_nanos: now_ist_nanos,
         trading_date_ist_nanos,
@@ -635,6 +636,11 @@ fn resolve_post_close_sleep_secs(calendar: &TradingCalendar, now_utc: i64) -> u6
 /// Always returns — caller resets the attempt counter and continues
 /// the reconnect loop. If the calendar cannot resolve the next open
 /// (e.g., test fixture exhausted), falls back to a 1h sleep.
+/// Maximum single sleep slice during post-close dormancy (60 s).
+/// Recomputing remaining wall time every slice ensures a forward NTP step or
+/// host suspend/resume never sleeps through live trading.
+const ORDER_UPDATE_POST_CLOSE_SLICE_SECS: u64 = 60;
+
 async fn order_update_post_close_sleep(
     calendar: &TradingCalendar,
     attempt: u32,
@@ -643,9 +649,9 @@ async fn order_update_post_close_sleep(
         &tokio::sync::mpsc::Sender<tickvault_common::ws_event_types::WsEventAuditRow>,
     >,
 ) {
-    order_update_post_close_sleep_at(
+    order_update_post_close_sleep_with_clock(
         calendar,
-        chrono::Utc::now().timestamp(),
+        || chrono::Utc::now().timestamp(),
         attempt,
         notifier,
         ws_audit_tx,
@@ -653,6 +659,7 @@ async fn order_update_post_close_sleep(
     .await;
 }
 
+#[cfg(test)]
 async fn order_update_post_close_sleep_at(
     calendar: &TradingCalendar,
     now_utc: i64,
@@ -662,7 +669,20 @@ async fn order_update_post_close_sleep_at(
         &tokio::sync::mpsc::Sender<tickvault_common::ws_event_types::WsEventAuditRow>,
     >,
 ) {
-    let sleep_secs = resolve_post_close_sleep_secs(calendar, now_utc);
+    order_update_post_close_sleep_with_clock(calendar, || now_utc, attempt, notifier, ws_audit_tx)
+        .await;
+}
+
+async fn order_update_post_close_sleep_with_clock(
+    calendar: &TradingCalendar,
+    mut now_utc: impl FnMut() -> i64,
+    attempt: u32,
+    notifier: Option<&Arc<crate::notification::NotificationService>>,
+    ws_audit_tx: Option<
+        &tokio::sync::mpsc::Sender<tickvault_common::ws_event_types::WsEventAuditRow>,
+    >,
+) {
+    let sleep_secs = resolve_post_close_sleep_secs(calendar, now_utc());
     if sleep_secs == 0 {
         return;
     }
@@ -692,10 +712,22 @@ async fn order_update_post_close_sleep_at(
         sleep_secs,
         attempt,
     );
-    time::sleep(Duration::from_secs(sleep_secs)).await;
+    let mut slept_secs = 0_u64;
+    while slept_secs < sleep_secs {
+        let wall_rem = resolve_post_close_sleep_secs(calendar, now_utc());
+        if wall_rem == 0 {
+            break;
+        }
+        let budget_rem = sleep_secs.saturating_sub(slept_secs);
+        let step = wall_rem
+            .min(budget_rem)
+            .min(ORDER_UPDATE_POST_CLOSE_SLICE_SECS);
+        time::sleep(Duration::from_secs(step)).await;
+        slept_secs = slept_secs.saturating_add(step);
+    }
     info!(
         attempt,
-        slept_for_secs = sleep_secs,
+        slept_for_secs = slept_secs,
         feed = "order_update",
         "Order update WebSocket sleep resumed — attempting reconnect"
     );
@@ -705,7 +737,7 @@ async fn order_update_post_close_sleep_at(
         tickvault_common::ws_event_types::WsEventKind::SleepResumed,
         "n/a",
         "order-update resumed from dormant sleep at market open",
-        sleep_secs,
+        slept_secs,
         attempt,
     );
     // AUTH-GAP-03 — proactively renew the token if < 4h validity remains
@@ -1710,7 +1742,9 @@ fn classify_auth_json(value: &serde_json::Value) -> AuthResponseKind {
 /// login), else a non-blank `errorType`. Pure; allocates on the error path.
 fn auth_error_code(value: &serde_json::Value) -> Option<String> {
     match value.get("errorCode") {
-        Some(serde_json::Value::String(code)) => return Some(code.clone()), // O(1) EXEMPT: cold error path
+        Some(serde_json::Value::String(code)) if !code.trim().is_empty() => {
+            return Some(code.clone()); // O(1) EXEMPT: cold error path
+        }
         Some(serde_json::Value::Number(code)) if code.as_f64() != Some(0.0) => {
             return Some(code.to_string()); // O(1) EXEMPT: cold error path
         }
@@ -2734,6 +2768,10 @@ mod tests {
                 r#"{"errorCode":0,"errorType":"INVALID_AUTH"}"#,
                 "INVALID_AUTH: unknown",
             ),
+            (
+                r#"{"errorCode":"  ","errorType":"INVALID_AUTH"}"#,
+                "INVALID_AUTH: unknown",
+            ),
         ] {
             assert_eq!(
                 classify_auth_response(json),
@@ -2744,6 +2782,8 @@ mod tests {
         // No error named: an accepted login, as before.
         for json in [
             r#"{"errorCode":0}"#,
+            r#"{"errorCode":""}"#,
+            r#"{"errorCode":"   "}"#,
             r#"{"errorCode":null,"errorType":null}"#,
             r#"{"errorType":" "}"#,
         ] {
@@ -3498,6 +3538,59 @@ mod tests {
             "the RAW excerpt is the whole point — a counter alone leaves the \
              next occurrence as undiagnosable as this one was"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_wave42_post_close_sleep_slices_wake_early_on_forward_clock_jump() {
+        let cfg = tickvault_common::config::TradingConfig {
+            market_open_time: "09:00:00".to_string(),
+            market_close_time: "15:30:00".to_string(),
+            order_cutoff_time: "15:29:00".to_string(),
+            data_collection_start: "09:00:00".to_string(),
+            data_collection_end: "15:30:00".to_string(),
+            timezone: "Asia/Kolkata".to_string(),
+            max_orders_per_second: 10,
+            nse_holidays: vec![],
+            muhurat_trading_dates: vec![],
+            nse_mock_trading_dates: vec![],
+        };
+        let cal = TradingCalendar::from_config(&cfg).expect("calendar");
+        // Wednesday 2026-07-08 06:00:00 IST == 00:30:00 UTC (3h before 09:00 IST open).
+        let pre_open_utc = chrono::NaiveDate::from_ymd_opt(2026, 7, 8)
+            .expect("date")
+            .and_hms_opt(0, 30, 0)
+            .expect("time")
+            .and_utc()
+            .timestamp();
+        // Wednesday 2026-07-08 09:05:00 IST == 03:35:00 UTC (inside live trading).
+        let in_session_utc = pre_open_utc + 3 * 3_600 + 5 * 60;
+
+        let calls = std::cell::Cell::new(0_u32);
+        let (audit_tx, mut audit_rx) = tokio::sync::mpsc::channel(8);
+        let start = tokio::time::Instant::now();
+        order_update_post_close_sleep_with_clock(
+            &cal,
+            || {
+                let n = calls.get();
+                calls.set(n + 1);
+                // Initial read + first 2 slice checks are pre-open; third check jumps into live session.
+                if n < 3 {
+                    pre_open_utc + i64::from(n) * 60
+                } else {
+                    in_session_utc
+                }
+            },
+            1,
+            None,
+            Some(&audit_tx),
+        )
+        .await;
+        // Must wake after 2 slices (120s), NOT 3h (10_800s).
+        assert_eq!(start.elapsed(), Duration::from_secs(120));
+        let entered = audit_rx.try_recv().expect("SleepEntered");
+        let resumed = audit_rx.try_recv().expect("SleepResumed");
+        assert_eq!(entered.down_secs, 10_800);
+        assert_eq!(resumed.down_secs, 120);
     }
 }
 

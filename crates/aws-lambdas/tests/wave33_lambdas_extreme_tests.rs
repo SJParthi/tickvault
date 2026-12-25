@@ -552,8 +552,13 @@ fn test_is_from_earlier_utc_month_budget_spend_digest_and_portal_5000_cases() {
                 portal_mtd.starts_with(&format!("{actual_usd:.2} of ${line:.0} (")),
                 "{portal_mtd}"
             );
+            let expected_unknown_suffix = if now_d <= 3 {
+                "(may be last month's, date unknown)"
+            } else {
+                "(date unknown)"
+            };
             assert_eq!(
-                portal_mtd.ends_with("(date unknown)"),
+                portal_mtd.ends_with(expected_unknown_suffix),
                 figure_date_ist(stamp, now).is_none(),
                 "an undated figure must say so: {portal_mtd}"
             );

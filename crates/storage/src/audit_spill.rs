@@ -678,7 +678,24 @@ pub(crate) fn confirm_or_rescue_post_flush(
     saved_bytes: &[u8],
     rows: usize,
 ) -> std::result::Result<bool, ()> {
-    let wm = crate::wal_applied_watermark::applied_watermark();
+    confirm_or_rescue_post_flush_on(
+        spill,
+        crate::wal_applied_watermark::applied_watermark(),
+        pre_episode,
+        saved_bytes,
+        rows,
+    )
+}
+
+/// Same as [`confirm_or_rescue_post_flush`], reading from an explicit watermark
+/// instance (allows isolated unit testing without mutating the process global).
+pub(crate) fn confirm_or_rescue_post_flush_on(
+    spill: Option<&AuditSpill>,
+    wm: &crate::wal_applied_watermark::AppliedWatermark,
+    pre_episode: u64,
+    saved_bytes: &[u8],
+    rows: usize,
+) -> std::result::Result<bool, ()> {
     confirm_or_rescue_post_flush_with(
         spill,
         wm.is_sink_suspect(),
@@ -1759,14 +1776,25 @@ fn quarantine_synced_by(
     Ok(target)
 }
 
+/// Extracts the PID encoded in `<unix_nanos>-<pid>-<seq>-<rows>.ilp[.tmp]`.
+fn pid_in_spill_file_name(path: &Path) -> Option<u32> {
+    let name = path.file_name()?.to_str()?;
+    let mut parts = name.split('-');
+    let _nanos = parts.next()?;
+    parts.next()?.parse().ok()
+}
+
 /// Moves `.tmp` files older than [`AUDIT_SPILL_STALE_TMP_SECS`] to quarantine.
 /// They are from a crash between write and rename and may be partial.
+/// Files carrying the current process PID are skipped so a live slow write
+/// or a clock jump can never quarantine an in-progress spill from this process.
 fn quarantine_stale_tmp_files(dir: &Path, table: AuditSpillTable) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     let code = table.error_code().code_str();
     let stale = Duration::from_secs(AUDIT_SPILL_STALE_TMP_SECS);
+    let own_pid = std::process::id();
     for path in entries
         .filter_map(std::result::Result::ok)
         .map(|e| e.path())
@@ -1775,6 +1803,9 @@ fn quarantine_stale_tmp_files(dir: &Path, table: AuditSpillTable) {
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case(TMP_EXTENSION));
         if !is_tmp {
+            continue;
+        }
+        if pid_in_spill_file_name(&path) == Some(own_pid) {
             continue;
         }
         let old_enough = std::fs::metadata(&path)
@@ -1888,9 +1919,12 @@ fn backlog_age_this_run(oldest_age_secs: Option<u64>, running_secs: u64) -> Opti
 }
 
 /// Edge latch for the stale-backlog page: one page per backlog episode.
+/// Tracks the monotonic first-seen [`std::time::Instant`] alongside wall-clock
+/// age so a backward NTP step cannot mask a stuck backlog.
 #[derive(Debug, Default)]
 struct BacklogPager {
     paged: bool,
+    first_seen: Option<std::time::Instant>,
 }
 
 impl BacklogPager {
@@ -1901,6 +1935,7 @@ impl BacklogPager {
         match oldest_age_secs {
             None => {
                 self.paged = false;
+                self.first_seen = None;
                 false
             }
             Some(age) if age >= AUDIT_SPILL_BACKLOG_PAGE_SECS && !self.paged => {
@@ -1909,6 +1944,26 @@ impl BacklogPager {
             }
             Some(_) => false,
         }
+    }
+
+    /// Combines wall-clock age (capped to `running_secs`) with monotonic
+    /// first-seen elapsed age via `max`, returning `Some(effective_age_secs)`
+    /// on the rising edge that crosses [`AUDIT_SPILL_BACKLOG_PAGE_SECS`].
+    fn observe_at(
+        &mut self,
+        oldest_wall_age_secs: Option<u64>,
+        running_secs: u64,
+        now: std::time::Instant,
+    ) -> Option<u64> {
+        let Some(wall_age) = backlog_age_this_run(oldest_wall_age_secs, running_secs) else {
+            self.paged = false;
+            self.first_seen = None;
+            return None;
+        };
+        let first_seen = *self.first_seen.get_or_insert(now);
+        let mono_age = now.saturating_duration_since(first_seen).as_secs();
+        let effective = wall_age.max(mono_age);
+        self.observe(Some(effective)).then_some(effective)
     }
 }
 
@@ -2033,12 +2088,16 @@ async fn run_drain_loop(dir: PathBuf, table: AuditSpillTable, url: String, quest
         }
         let now_nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
         let oldest = crate::off_worker::off_worker(|| oldest_spill_age_secs(&dir, now_nanos));
-        if pager.observe(backlog_age_this_run(oldest, started.elapsed().as_secs())) {
+        if let Some(effective_age_secs) = pager.observe_at(
+            oldest,
+            started.elapsed().as_secs(),
+            std::time::Instant::now(),
+        ) {
             count_stale_backlog(table);
             error!(
                 code = code,
                 table = name,
-                oldest_age_secs = oldest.unwrap_or(0),
+                oldest_age_secs = effective_age_secs,
                 "{code}: {name} rows have waited on local disk for at least \
                  {AUDIT_SPILL_BACKLOG_PAGE_SECS}s — QuestDB is not taking the backlog; \
                  the rows are kept, not lost, but are not yet in the database"
@@ -2137,6 +2196,7 @@ mod tests {
 
     fn client() -> Client {
         Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(5))
             .build()
             .expect("client")
@@ -3341,6 +3401,7 @@ mod tests {
 
         let url = format!("http://{addr}/write?precision=n");
         let client = Client::builder()
+            .no_proxy()
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .unwrap();
@@ -3489,6 +3550,7 @@ mod tests {
         });
         let url = format!("http://{addr}/write?precision=n");
         let client = Client::builder()
+            .no_proxy()
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .unwrap();
@@ -3636,6 +3698,7 @@ mod tests {
             ));
         }
         let client = Client::builder()
+            .no_proxy()
             .timeout(std::time::Duration::from_secs(5))
             .build()
             .unwrap();
@@ -3812,6 +3875,73 @@ mod tests {
         );
         forget_audit_rejected_high_water(&p);
         assert_eq!(audit_rejected_high_water(&p, 5), 0);
+    }
+
+    #[test]
+    fn test_wave42_m4_quarantine_skips_current_pid_tmp_and_backlog_age_uses_monotonic_clock() {
+        let tmp = TestDir::new();
+        let my_pid = std::process::id();
+        let other_pid = my_pid.wrapping_add(1).max(1);
+        let own_tmp = tmp
+            .path()
+            .join(format!("1700000000000000000-{my_pid}-0-1.ilp.tmp"));
+        let dead_tmp = tmp
+            .path()
+            .join(format!("1700000000000000001-{other_pid}-0-1.ilp.tmp"));
+        std::fs::write(&own_tmp, b"in-flight-write\n").expect("write own tmp");
+        std::fs::write(&dead_tmp, b"crashed-process\n").expect("write other tmp");
+        let old_mtime = std::time::SystemTime::now()
+            - std::time::Duration::from_secs(AUDIT_SPILL_STALE_TMP_SECS + 60);
+        for p in [&own_tmp, &dead_tmp] {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(p)
+                .expect("open tmp")
+                .set_modified(old_mtime)
+                .expect("backdate mtime");
+        }
+
+        quarantine_stale_tmp_files(tmp.path(), AuditSpillTable::OrderAudit);
+        assert!(
+            own_tmp.exists(),
+            "current process's active .tmp file must never be quarantined even when mtime looks stale"
+        );
+        assert!(
+            !dead_tmp.exists(),
+            "stale .tmp file from another PID must be quarantined"
+        );
+        let qdir = tmp.path().join(QUARANTINE_DIR);
+        let qcount = std::fs::read_dir(&qdir)
+            .expect("quarantine dir")
+            .flatten()
+            .count();
+        assert_eq!(qcount, 1, "only the foreign-PID .tmp may be quarantined");
+
+        // BacklogPager uses max(wall_age, monotonic_age): even if wall-clock
+        // jumped backward so wall_age is 0, monotonic elapsed >= threshold
+        // still pages.
+        let mut pager = BacklogPager::default();
+        let t0 = std::time::Instant::now();
+        let thresh = std::time::Duration::from_secs(AUDIT_SPILL_BACKLOG_PAGE_SECS);
+        let past = t0.checked_sub(thresh + std::time::Duration::from_secs(5));
+        if let Some(earlier) = past {
+            assert!(
+                pager.observe_at(Some(0), 0, earlier).is_none(),
+                "first observation starts monotonic clock at `earlier`"
+            );
+            let paged_age = pager
+                .observe_at(Some(0), 0, t0)
+                .expect("monotonic elapsed past threshold must page even when wall_age == 0");
+            assert!(paged_age >= AUDIT_SPILL_BACKLOG_PAGE_SECS);
+            assert!(
+                pager.observe_at(None, 0, t0).is_none(),
+                "empty backlog resets first_seen and paged state"
+            );
+            assert!(
+                pager.observe_at(Some(0), 0, t0).is_none(),
+                "fresh backlog after reset does not immediately page"
+            );
+        }
     }
 }
 

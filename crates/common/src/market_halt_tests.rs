@@ -811,3 +811,412 @@ fn test_a_default_switch_is_not_watching() {
     assert!(!s.pauses_silence_checks(1_798_000_000));
     assert!(!s.guards_orders());
 }
+
+#[test]
+fn test_wave42_halt_switch_snapshot_consistent_ordering_and_midnight_clamp() {
+    // C1: verify source-level Acquire ordering (`beat` loaded before `word`,
+    // single `word` load per snapshot) matching `publish`'s Release order.
+    let src = include_str!("market_halt.rs");
+    let snap_fn = src
+        .split_once("fn snapshot(&self, now: i64) -> SwitchSnapshot {")
+        .and_then(|(_, rest)| rest.split_once("pub fn is_fresh("))
+        .map(|(body, _)| body)
+        .expect("HaltSwitch::snapshot must exist");
+    let beat_pos = snap_fn
+        .find("self.beat.load(Ordering::Acquire)")
+        .expect("beat Acquire load");
+    let word_pos = snap_fn
+        .find("self.word.load(Ordering::Acquire)")
+        .expect("word Acquire load");
+    assert!(
+        beat_pos < word_pos,
+        "snapshot must load beat (Acquire) BEFORE word (Acquire)"
+    );
+    assert_eq!(
+        snap_fn.matches("self.word.load(").count(),
+        1,
+        "snapshot must load word exactly once"
+    );
+
+    // H3: midnight and cross-day `trading_from` and `w.to` clamp to `DAY + 86_400`
+    // instead of wrapping 24h into the past via `rem_euclid`.
+    let sw = HaltSwitch::new();
+    sw.set_effects(true, true);
+    let late_now = DAY + 86_350;
+    let cross_day = HaltDay {
+        state: HaltState::Halted,
+        trading_from: Some(DAY + 86_400 + 1_800), // next day 00:30 IST
+        resume_at: Some(DAY + 86_400 + 900),
+        windows: vec![
+            HaltWindow {
+                from: DAY + 85_000,
+                to: Some(DAY + 86_400), // exact midnight end-of-day
+            },
+            HaltWindow {
+                from: DAY + 86_100,
+                to: Some(DAY + 86_400 + 1_800), // cross-day close
+            },
+            HaltWindow {
+                from: DAY - 120, // before day start clamps to 0
+                to: Some(DAY - 60),
+            },
+        ],
+        ..HaltDay::new(DAY / SECS_PER_DAY)
+    };
+    sw.publish(&cross_day, late_now);
+
+    assert_eq!(sw.state_at(late_now), HaltState::Halted);
+    assert_eq!(
+        sw.trading_from(late_now),
+        Some(DAY + SECS_PER_DAY),
+        "cross-day trading_from must clamp to end-of-day instead of wrapping to 00:30 today"
+    );
+    assert!(
+        sw.pauses_silence_checks(late_now),
+        "clamped trading_from must keep silence checks paused near midnight"
+    );
+    let windows: Vec<HaltWindow> = sw.halt_windows(cross_day.day).collect();
+    assert_eq!(
+        windows,
+        vec![
+            HaltWindow {
+                from: DAY + 85_000,
+                to: Some(DAY + SECS_PER_DAY),
+            },
+            HaltWindow {
+                from: DAY + 86_100,
+                to: Some(DAY + SECS_PER_DAY),
+            },
+            HaltWindow {
+                from: DAY,
+                to: Some(DAY + 1),
+            },
+        ]
+    );
+    // Exact midnight `trading_from` also stays `Some(DAY + 86_400)`, not `None`.
+    let exact_midnight = HaltDay {
+        trading_from: Some(DAY + SECS_PER_DAY),
+        ..cross_day
+    };
+    sw.publish(&exact_midnight, late_now);
+    assert_eq!(sw.trading_from(late_now), Some(DAY + SECS_PER_DAY));
+}
+
+#[test]
+fn test_wave42_h1_backward_clock_guards_is_fresh_trading_now_and_midnight_rollover() {
+    // 1) HaltSwitch::is_fresh and snapshot guard backward clock skew > WATCHER_STALE_SECS.
+    let sw = HaltSwitch::new();
+    sw.set_effects(true, true);
+    let beat = OPEN + 1_000;
+    sw.publish(&halted_day(), beat);
+    assert!(sw.is_fresh(beat - WATCHER_STALE_SECS));
+    assert!(sw.is_fresh(beat + WATCHER_STALE_SECS));
+    assert!(!sw.is_fresh(beat - WATCHER_STALE_SECS - 1));
+    assert!(!sw.is_fresh(beat + WATCHER_STALE_SECS + 1));
+    assert_eq!(
+        sw.state_at(beat - WATCHER_STALE_SECS - 1),
+        HaltState::Unknown
+    );
+    assert_eq!(sw.trading_from(beat - WATCHER_STALE_SECS - 1), None);
+    assert_eq!(
+        sw.entry_refusal(beat - WATCHER_STALE_SECS - 1, OPEN, OPEN + 60),
+        Some(REASON_HALT_UNKNOWN)
+    );
+    assert!(!sw.pauses_silence_checks(beat - WATCHER_STALE_SECS - 1));
+
+    // 2) trading_now rejects backward clock steps exceeding 5s skew.
+    let t = OPEN + 500;
+    assert!(trading_now(&HaltInputs {
+        now: t,
+        indices: nifty(1_000_000),
+        last_stock_trade: t + 5,
+        last_option_trade: t - TRADING_LIVE_SECS,
+    }));
+    assert!(!trading_now(&HaltInputs {
+        now: t,
+        indices: nifty(1_000_000),
+        last_stock_trade: t + 6,
+        last_option_trade: t,
+    }));
+    assert!(!trading_now(&HaltInputs {
+        now: t,
+        indices: nifty(1_000_000),
+        last_stock_trade: t,
+        last_option_trade: t + 3_600,
+    }));
+
+    // 3) HaltMachine::step does NOT wipe active halt / spent_percent on a
+    // backward midnight step (`day < self.day.day`), but DOES roll on `day > self.day.day`.
+    let mut m = machine();
+    let t0 = at("10:00:00");
+    run(&mut m, t0, t0 + 2, |ts| live(ts, 900_000));
+    run(&mut m, t0 + 2, t0 + 20, |ts| silent(ts, t0 + 1, 900_000));
+    assert_eq!(m.day().state, HaltState::Halted);
+    assert_eq!(m.day().spent_percent, 10);
+    assert_eq!(m.day().windows.len(), 1);
+    let prev_day_ts = DAY - 1; // 23:59:59 of the previous day
+    let _ = m.step(&silent(prev_day_ts, t0 + 1, 900_000), None);
+    assert_eq!(
+        m.day().state,
+        HaltState::Halted,
+        "backward midnight step must preserve active halt"
+    );
+    assert_eq!(m.day().spent_percent, 10);
+    assert_eq!(m.day().windows.len(), 1);
+    assert_eq!(m.day().day, DAY / SECS_PER_DAY);
+    // Moving forward into the next day still rolls over cleanly.
+    let _ = m.step(&silent(DAY + SECS_PER_DAY, t0 + 1, 900_000), None);
+    assert_eq!(m.day().day, DAY / SECS_PER_DAY + 1);
+    assert_eq!(m.day().state, HaltState::Unknown);
+    assert_eq!(m.day().spent_percent, 0);
+    assert!(m.day().windows.is_empty());
+}
+
+#[test]
+fn test_wave42_h2_post_close_suspected_clear_and_calendar_special_windows() {
+    // 1) A bad print at 15:29:55 (15%-tier crossing, RestOfDay under SEBI rules)
+    // that recovers at 15:29:56 continues clearing during 15:30-15:45
+    // (`TICK_PERSIST_END_SECS_OF_DAY_IST`) instead of freezing in `Suspected`.
+    let mut m = machine();
+    let t_before = at("15:29:40");
+    run(&mut m, t_before, at("15:29:55"), |t| live(t, 1_000_000));
+    assert_eq!(m.day().state, HaltState::Open);
+    let _ = m.step(&live(at("15:29:55"), 840_000), None);
+    assert_eq!(m.day().state, HaltState::Suspected);
+    let ev = run(&mut m, at("15:29:56"), at("15:30:15"), |t| {
+        live(t, 1_000_000)
+    });
+    assert_eq!(
+        ev,
+        vec![(at("15:30:06"), HaltState::Open)],
+        "Suspected must clear during the 15:30-15:45 post-close tail"
+    );
+    assert_eq!(m.day().state, HaltState::Open);
+
+    // A crossing that stays beyond the level after 15:30 with post-close silence
+    // must NOT clear falsely and must NOT fabricate a post-close halt.
+    let mut m2 = machine();
+    run(&mut m2, t_before, at("15:29:55"), |t| live(t, 1_000_000));
+    let _ = m2.step(&live(at("15:29:55"), 840_000), None);
+    assert_eq!(m2.day().state, HaltState::Suspected);
+    run(&mut m2, at("15:29:56"), at("15:30:20"), |t| {
+        silent(t, at("15:29:55"), 840_000)
+    });
+    assert_eq!(m2.day().state, HaltState::Suspected);
+    assert!(m2.day().windows.is_empty());
+
+    // 2) Calendar special/Muhurat and two-part drill windows.
+    use crate::config::{MuhuratTradingEntry, TradingConfig};
+    use crate::special_days::{SpecialDayEntry, SpecialDayKind, SpecialSessionsConfig};
+    use crate::trading_calendar::TradingCalendar;
+    let cfg = TradingConfig {
+        market_open_time: "09:00:00".to_owned(),
+        market_close_time: "15:30:00".to_owned(),
+        order_cutoff_time: "15:29:00".to_owned(),
+        data_collection_start: "09:00:00".to_owned(),
+        data_collection_end: "16:00:00".to_owned(),
+        timezone: "Asia/Kolkata".to_owned(),
+        max_orders_per_second: 10,
+        nse_holidays: vec![],
+        muhurat_trading_dates: vec![
+            MuhuratTradingEntry {
+                date: "2026-05-16".to_owned(),
+                name: "Drill".to_owned(),
+                session_start_ist: "09:15".to_owned(),
+                session_end_ist: "12:30".to_owned(),
+            },
+            MuhuratTradingEntry {
+                date: "2026-11-08".to_owned(),
+                name: "Muhurat".to_owned(),
+                session_start_ist: "18:00".to_owned(),
+                session_end_ist: "19:15".to_owned(),
+            },
+        ],
+        nse_mock_trading_dates: vec![],
+    };
+    let special = SpecialSessionsConfig {
+        days: vec![SpecialDayEntry {
+            date: "2026-05-16".to_owned(),
+            kind: SpecialDayKind::Drill,
+            circular: "NSE/TEST/W42".to_owned(),
+            break_start_ist: "10:00".to_owned(),
+            break_end_ist: "11:30".to_owned(),
+        }],
+        ..SpecialSessionsConfig::default()
+    };
+    let cal = TradingCalendar::from_config(&cfg)
+        .and_then(|c| c.with_special_days(&special))
+        .expect("calendar");
+    let ist_secs = |y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32| {
+        chrono::NaiveDate::from_ymd_opt(y, mo, d)
+            .and_then(|dt| dt.and_hms_opt(h, mi, s))
+            .expect("time")
+            .and_utc()
+            .timestamp()
+    };
+
+    // Evening Muhurat (18:00-19:15): watched during 18:00-19:15, not at 10:00.
+    let mut m_muh = machine();
+    let morning = ist_secs(2026, 11, 8, 10, 0, 0);
+    let _ = m_muh.step_with_calendar(&live(morning, 1_000_000), None, &cal);
+    assert_eq!(m_muh.day().state, HaltState::Unknown);
+    let evening = ist_secs(2026, 11, 8, 18, 15, 0);
+    let _ = m_muh.step_with_calendar(&live(evening, 1_000_000), None, &cal);
+    assert_eq!(m_muh.day().state, HaltState::Open);
+
+    // Two-part drill (09:15-10:00, break 10:00-11:30, 11:30-12:30):
+    // quiet during the break must NOT trigger `quiet_started`.
+    let mut m_drill = machine();
+    let part1_end = ist_secs(2026, 5, 16, 9, 59, 59);
+    let _ = m_drill.step_with_calendar(&live(part1_end, 1_000_000), None, &cal);
+    assert_eq!(m_drill.day().state, HaltState::Open);
+    for off in 1..=120 {
+        let s =
+            m_drill.step_with_calendar(&silent(part1_end + off, part1_end, 1_000_000), None, &cal);
+        assert!(
+            !s.quiet_started,
+            "drill break must not report quiet_started at +{off}s"
+        );
+    }
+    assert!(in_watch_with(ist_secs(2026, 5, 16, 11, 30, 0), Some(&cal)));
+    assert!(!in_watch_with(ist_secs(2026, 5, 16, 12, 30, 0), Some(&cal)));
+}
+
+#[test]
+fn test_wave42_m1_ninth_halt_window_does_not_trigger_instant_trades_back() {
+    let mut m = machine();
+    let mut t = at("09:20:00");
+    // Fill all MAX_HALT_WINDOWS (8) halt/clear cycles.
+    for _ in 0..MAX_HALT_WINDOWS {
+        let _ = m.step(
+            &live(t, 1_000_000),
+            Some(HaltCommand::Halt { resume_at: None }),
+        );
+        t += 10;
+        let _ = m.step(&live(t, 1_000_000), Some(HaltCommand::Clear));
+        t += 10;
+    }
+    assert_eq!(m.day().windows.len(), MAX_HALT_WINDOWS);
+    assert!(m.day().windows.last().is_some_and(|w| w.to.is_some()));
+
+    // Trade continuously for 10 minutes so `trading_since` is far in the past.
+    let start_live = t;
+    for ts in start_live..start_live + 600 {
+        let _ = m.step(&live(ts, 1_000_000), None);
+    }
+    let ninth_at = start_live + 600;
+
+    // 9th halt while trading is active: `trades_back` must NOT trigger instantly.
+    let step0 = m.step(
+        &live(ninth_at, 1_000_000),
+        Some(HaltCommand::Halt { resume_at: None }),
+    );
+    assert_eq!(m.day().windows.len(), MAX_HALT_WINDOWS);
+    assert!(
+        !m.day().trades_back,
+        "9th halt must not read stale last.from"
+    );
+    assert!(!step0.trades_back_started);
+
+    // Stay false for 59 seconds, then turn true at exactly EARLY_RESUME_TRADING_SECS.
+    for offset in 1..EARLY_RESUME_TRADING_SECS {
+        let s = m.step(&live(ninth_at + offset, 1_000_000), None);
+        assert!(
+            !m.day().trades_back && !s.trades_back_started,
+            "too early at +{offset}s"
+        );
+    }
+    let s_done = m.step(&live(ninth_at + EARLY_RESUME_TRADING_SECS, 1_000_000), None);
+    assert!(m.day().trades_back && s_done.trades_back_started);
+}
+
+#[test]
+fn test_wave42_adversarial_regular_day_evening_muhurat_clears_suspected_at_1916() {
+    use crate::config::{MuhuratTradingEntry, TradingConfig};
+    use crate::trading_calendar::TradingCalendar;
+
+    // Wed 2026-11-11: regular trading day (NOT in nse_holidays) that ALSO hosts
+    // an evening Muhurat session (18:00-19:15 IST), so `own_session_secs` is None.
+    let cfg = TradingConfig {
+        market_open_time: "09:00:00".to_owned(),
+        market_close_time: "15:30:00".to_owned(),
+        order_cutoff_time: "15:29:00".to_owned(),
+        data_collection_start: "09:00:00".to_owned(),
+        data_collection_end: "16:00:00".to_owned(),
+        timezone: "Asia/Kolkata".to_owned(),
+        max_orders_per_second: 10,
+        nse_holidays: vec![],
+        muhurat_trading_dates: vec![MuhuratTradingEntry {
+            date: "2026-11-11".to_owned(),
+            name: "Weekday Evening Muhurat".to_owned(),
+            session_start_ist: "18:00".to_owned(),
+            session_end_ist: "19:15".to_owned(),
+        }],
+        nse_mock_trading_dates: vec![],
+    };
+    let cal = TradingCalendar::from_config(&cfg).expect("calendar");
+    let date = chrono::NaiveDate::from_ymd_opt(2026, 11, 11).expect("date");
+    assert!(cal.is_trading_day(date));
+    assert_eq!(cal.own_session_secs(date), None);
+    assert_eq!(
+        cal.muhurat_session_secs(date),
+        Some((18 * 3_600, 19 * 3_600 + 15 * 60))
+    );
+
+    let ist_secs = |h: u32, mi: u32, s: u32| {
+        date.and_hms_opt(h, mi, s)
+            .expect("time")
+            .and_utc()
+            .timestamp()
+    };
+
+    // Both the regular post-close tail (15:30-15:45) and the evening Muhurat
+    // post-close tail (19:15-19:30) are valid suspect-clear windows.
+    assert!(in_suspect_clear_window(ist_secs(15, 30, 0), Some(&cal)));
+    assert!(!in_suspect_clear_window(ist_secs(15, 45, 0), Some(&cal)));
+    assert!(!in_suspect_clear_window(ist_secs(19, 14, 59), Some(&cal)));
+    assert!(in_suspect_clear_window(ist_secs(19, 15, 0), Some(&cal)));
+    assert!(in_suspect_clear_window(ist_secs(19, 16, 0), Some(&cal)));
+    assert!(in_suspect_clear_window(ist_secs(19, 29, 59), Some(&cal)));
+    assert!(!in_suspect_clear_window(ist_secs(19, 30, 0), Some(&cal)));
+
+    // End-to-end HaltMachine: a Suspected crossing carried into the evening
+    // Muhurat close clears cleanly at 19:16:00 once trading recovers for 10s.
+    let mut m = machine();
+    for t in ist_secs(15, 29, 40)..ist_secs(15, 29, 55) {
+        let _ = m.step_with_calendar(&live(t, 1_000_000), None, &cal);
+    }
+    assert_eq!(m.day().state, HaltState::Open);
+
+    let crossing_t = ist_secs(15, 29, 55);
+    let _ = m.step_with_calendar(&live(crossing_t, 840_000), None, &cal);
+    assert_eq!(m.day().state, HaltState::Suspected);
+
+    // Stay crossed across post-close silence and into the end of evening Muhurat.
+    for t in ist_secs(15, 29, 56)..=ist_secs(15, 30, 20) {
+        let _ = m.step_with_calendar(&silent(t, crossing_t, 840_000), None, &cal);
+    }
+    assert_eq!(m.day().state, HaltState::Suspected);
+
+    for t in ist_secs(19, 14, 55)..=ist_secs(19, 14, 59) {
+        assert!(in_watch_with(t, Some(&cal)));
+        let _ = m.step_with_calendar(&live(t, 840_000), None, &cal);
+    }
+    assert_eq!(m.day().state, HaltState::Suspected);
+
+    // After 19:15:00 watch closes, recovery over 19:15:50..=19:16:00 clears Suspected at 19:16:00.
+    let mut cleared_at = None;
+    for t in ist_secs(19, 15, 50)..=ist_secs(19, 16, 0) {
+        assert!(!in_watch_with(t, Some(&cal)));
+        let step = m.step_with_calendar(&live(t, 1_000_000), None, &cal);
+        if let Some(ev) = step.event {
+            cleared_at = Some((ev.at, ev.state));
+        }
+    }
+    assert_eq!(
+        cleared_at,
+        Some((ist_secs(19, 16, 0), HaltState::Open)),
+        "Suspected must clear at 19:16:00 during the evening Muhurat tail"
+    );
+    assert_eq!(m.day().state, HaltState::Open);
+}

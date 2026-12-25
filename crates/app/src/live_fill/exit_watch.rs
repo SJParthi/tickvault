@@ -935,6 +935,12 @@ impl Default for ExitPublisher {
     }
 }
 
+/// Pre-registers all 8 [`ExitPublisher`] gauges and counters at 0 at boot so
+/// Prometheus scrapes see every exit-watch series even while the chain idles.
+pub(super) fn register_exit_metrics() {
+    let _ = ExitPublisher::default();
+}
+
 impl ExitPublisher {
     /// Adds what moved since the last call. O(1); allocates only for a log
     /// line.

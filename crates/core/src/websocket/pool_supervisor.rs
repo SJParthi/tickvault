@@ -969,7 +969,7 @@ pub fn request_data_silence_redial(
 }
 
 /// The pure half of [`request_data_silence_redial`], over injected tables.
-fn request_data_silence_redial_in(
+pub(crate) fn request_data_silence_redial_in(
     pending: &[std::sync::atomic::AtomicU64; GHOST_REDIAL_SLOTS],
     last: &[std::sync::atomic::AtomicI64; GHOST_REDIAL_SLOTS],
     connection_index: u8,
@@ -988,9 +988,10 @@ fn request_data_silence_redial_in(
         return Err(DataSilenceRefusal::StillPending);
     }
     let previous = last.load(std::sync::atomic::Ordering::Relaxed);
+    let elapsed = now_wall_ms.saturating_sub(previous);
     if previous != 0
-        && now_wall_ms.saturating_sub(previous)
-            < DATA_SILENCE_REQUEST_COOLDOWN_SECS.saturating_mul(1_000)
+        && elapsed >= SIBLING_FUTURE_SKEW_MS.saturating_neg()
+        && elapsed < DATA_SILENCE_REQUEST_COOLDOWN_SECS.saturating_mul(1_000)
     {
         return Err(DataSilenceRefusal::CoolingDown);
     }
@@ -1084,7 +1085,7 @@ impl FrameSilenceGate {
     /// calendar once per 1 s idle poll; active in Muhurat evening windows).
     #[must_use]
     pub fn is_open(self) -> bool {
-        let c = self.clock_now();
+        let (c, _) = self.clock_now();
         self.in_window(
             c.secs_of_day,
             CONTINUOUS_SESSION_CLOSE_SECS_OF_DAY_IST,
@@ -1130,10 +1131,13 @@ impl FrameSilenceGate {
         }
     }
 
-    fn clock_now(self) -> super::silence_calendar::SessionClock {
+    fn clock_now(self) -> (super::silence_calendar::SessionClock, i64) {
         match self {
-            Self::ContinuousSessionIst => super::silence_calendar::session_clock_now(),
-            Self::AlwaysOn | Self::Off => super::silence_calendar::SessionClock::ZERO,
+            Self::ContinuousSessionIst => super::silence_calendar::session_clock_and_day_now(),
+            Self::AlwaysOn | Self::Off => (
+                super::silence_calendar::SessionClock::ZERO,
+                super::silence_calendar::current_ist_day(),
+            ),
         }
     }
 }
@@ -4901,11 +4905,12 @@ pub struct ConnectionSupervisor {
     would_redials: u64,
     /// When this socket next publishes its last-frame wall time.
     next_activity_publish_at: Instant,
-    /// Whether the confirmed window was open at the last poll; a false to
-    /// true edge resets the gap peak.
+    /// Whether the confirmed window was open at the last poll.
     gap_window_open: bool,
     /// The largest frame gap seen inside the confirmed window, ms.
     gap_peak_ms: u64,
+    /// IST day on which `gap_peak_ms` was last reset (`i64::MIN` before first open).
+    gap_peak_ist_day: i64,
 }
 
 impl ConnectionSupervisor {
@@ -4948,6 +4953,7 @@ impl ConnectionSupervisor {
             next_activity_publish_at: now,
             gap_window_open: false,
             gap_peak_ms: 0,
+            gap_peak_ist_day: i64::MIN,
         }
     }
 
@@ -5549,14 +5555,15 @@ impl ConnectionSupervisor {
             return self.on_event(ConnEvent::IdleElapsed, now);
         }
         // The wall-clock reads, only for the IST gate (silence_calendar + Muhurat).
-        let clock = self.frame_silence_gate.clock_now();
+        let (clock, ist_day) = self.frame_silence_gate.clock_now();
         let confirmed_open = self.frame_silence_gate.in_window(
             clock.secs_of_day,
             CONFIRMED_SILENCE_CLOSE_SECS_OF_DAY_IST,
             clock.muhurat_window,
         );
-        if confirmed_open && !self.gap_window_open {
-            // The window just opened: a fresh day's gap peak.
+        if confirmed_open && ist_day > self.gap_peak_ist_day {
+            // Fresh IST trading day inside the confirmed window: reset the day's gap peak.
+            self.gap_peak_ist_day = ist_day;
             self.gap_peak_ms = 0;
             if let Some(peak) = SLOT_FRAME_GAP_PEAK_MS.get(usize::from(self.slot.global_index)) {
                 peak.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -5615,9 +5622,10 @@ impl ConnectionSupervisor {
             siblings = live_siblings(self.slot.global_index, endpoint, wall_ms, &inputs.stamps);
             if let Some(slot) = kind.and_then(|k| spacing.get(k)) {
                 spacing_last = slot.load(std::sync::atomic::Ordering::Acquire);
+                let elapsed = wall_ms.saturating_sub(spacing_last);
                 spacing_ok = spacing_last == 0
-                    || wall_ms.saturating_sub(spacing_last)
-                        >= CONFIRMED_REDIAL_SPACING_SECS.saturating_mul(1_000);
+                    || elapsed >= CONFIRMED_REDIAL_SPACING_SECS.saturating_mul(1_000)
+                    || elapsed < SIBLING_FUTURE_SKEW_MS.saturating_neg();
                 spacing_slot = Some(slot);
             }
         }

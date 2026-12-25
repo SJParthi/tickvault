@@ -727,3 +727,82 @@ fn test_regression_a_held_only_contract_is_not_in_the_candle_end_count() {
         assert_eq!(executions(&out).len(), 1, "the entry is not held back");
     }
 }
+
+#[test]
+fn test_wave42_special_session_bells_uses_plan_open_sod_for_book_clock_and_start_taint() {
+    use super::super::TaintReason;
+    use tickvault_trading::brutex_host::session_grid::SessionSpan;
+
+    let s = setup(&["60m"], &[3_600], 1, &session("keep_short", 1));
+    let mut p = params();
+    p.wait_ms = 1_000;
+    p.open_wait_ms = 2_500;
+
+    // Part A: A `SessionBells` plan on a non-09:15 special session (14:05:00..15:40:00,
+    // `open_sod = 50_700`, `close_sod = 56_400`, 60m candles cut from 14:05 -> [14:05..15:05),
+    // [15:05..15:40)).
+    let mut c = LiveFillChain::new(Log::default(), s, p, at(14, 20, 0) * NS).expect("chain");
+    {
+        let b = c.bells.as_mut().expect("bells");
+        b.plan.span = SessionSpan::new(50_700, 56_400).expect("valid special span");
+        b.plan.last_own_order_sod = 55_500;
+        b.plan.square_off_sod = 55_800;
+    }
+    let clock = book_clock(c.bells.as_ref(), &c.frames_secs, &p);
+
+    // 1. BookClock opening wait must key off `b.plan.span.open_sod()` (14:05:00), NOT 09:15:00.
+    assert_eq!(
+        clock.release_wait_ns(at(14, 5, 0)),
+        2_500_000_000,
+        "special-session opening bar at 14:05:00 must get open_wait_ms"
+    );
+    assert_eq!(
+        clock.release_wait_ns(at(9, 15, 0)),
+        1_000_000_000,
+        "09:15:00 is not the opening bar of a 14:05 special session"
+    );
+    assert_eq!(
+        clock.release_wait_ns(at(15, 5, 0)),
+        1_000_000_000,
+        "second candle at 15:05:00 must get regular wait_ms"
+    );
+    assert_eq!(
+        clock.release_ns(at(14, 5, 0), at(15, 5, 0)),
+        at(15, 5, 0) * NS + 2_500_000_000
+    );
+
+    // 2. `taint_chain_start` must align the partial-candle end to `b.plan.span.open_sod()`
+    //    (14:05:00 -> partial 60m ends at 15:05:00), NOT `session_open_sod` (09:15:00 -> 15:15:00).
+    c.taints.clear();
+    c.taint_chain_start(at(14, 20, 0) * NS);
+    assert_eq!(
+        c.taints.taint_of(at(14, 5, 0), at(15, 5, 0)),
+        Some(TaintReason::ChainStart)
+    );
+    assert_eq!(
+        c.taints.taint_of(at(15, 5, 0), at(15, 40, 0)),
+        None,
+        "candle starting at 15:05:00 must not be tainted past 15:05:00"
+    );
+
+    // Also verify when `session_open_sod` matches the special day window.
+    c.set_session_window_for_test(50_700, 56_400);
+    assert_eq!(
+        c.taints.taint_of(at(14, 5, 0), at(15, 5, 0)),
+        Some(TaintReason::ChainStart)
+    );
+    assert_eq!(c.taints.taint_of(at(15, 5, 0), at(15, 40, 0)), None);
+
+    // Part B (converse): a 09:15..15:30 `SessionBells` recipe running under a 14:05..15:40
+    // calendar window still cuts candles on 09:15 ([14:15..15:15)), so a 14:20 start
+    // must taint through 15:14:59 and leave [15:15..15:30) clean.
+    let s_reg = setup(&["60m"], &[3_600], 1, &session("keep_short", 1));
+    let mut c_reg =
+        LiveFillChain::new(Log::default(), s_reg, p, at(14, 20, 0) * NS).expect("chain");
+    c_reg.set_session_window_for_test(50_700, 56_400);
+    assert_eq!(
+        c_reg.taints.taint_of(at(15, 5, 0), at(15, 15, 0)),
+        Some(TaintReason::ChainStart)
+    );
+    assert_eq!(c_reg.taints.taint_of(at(15, 15, 0), at(15, 30, 0)), None);
+}

@@ -14,7 +14,7 @@ use super::deploy_backup::checked_metadata;
 use chrono::{FixedOffset, SecondsFormat, Utc};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use tickvault_common::constants::IST_UTC_OFFSET_SECONDS;
 
@@ -72,12 +72,16 @@ pub(super) fn record(root: &Path, message: &str) -> bool {
     if !seen.is_file() || seen.nlink() != 1 {
         return false;
     }
-    let Ok(mut log) = OpenOptions::new().append(true).open(&path) else {
+    let Ok(mut log) = OpenOptions::new()
+        .append(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(&path)
+    else {
         return false;
     };
-    log.metadata()
-        .is_ok_and(|now| (now.dev(), now.ino()) == (seen.dev(), seen.ino()))
-        && log.write_all(line(message).as_bytes()).is_ok()
+    log.metadata().is_ok_and(|now| {
+        now.is_file() && now.nlink() == 1 && (now.dev(), now.ino()) == (seen.dev(), seen.ino())
+    }) && log.write_all(line(message).as_bytes()).is_ok()
 }
 
 #[cfg(test)]

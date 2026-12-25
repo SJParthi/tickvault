@@ -500,7 +500,7 @@ fn test_read_doc_refuses_a_large_a_foreign_and_an_unreadable_file() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// More paused names on disk than this process can tell apart: it starts with
+/// More paused names on disk than `MAX_PAUSED_RECORDS`: it starts with
 /// everything stopped, and says so.
 #[test]
 fn test_load_more_pauses_than_slots_starts_stopped() {
@@ -509,7 +509,7 @@ fn test_load_more_pauses_than_slots_starts_stopped() {
     let doc = ControlDoc {
         version: DOC_VERSION,
         seq: 5,
-        paused: (0..=MAX_STRATEGY_SLOTS)
+        paused: (0..=MAX_PAUSED_RECORDS)
             .map(|i| PauseRecord {
                 recipe: format!("s{i}"),
                 since_ist_ns: T0,
@@ -631,5 +631,282 @@ fn test_note_stop_told_leaves_an_unreadable_file_alone() {
     assert!(c.note_stop_told(c.seq()) && c.stop_told());
     assert!(!c.needs_save());
     assert_eq!(std::fs::read_to_string(&p).unwrap(), "damaged");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn test_wave42_owner_control_unknown_pause_does_not_exhaust_slots() {
+    let d = dir();
+    let c = started(&d);
+
+    // H6: pausing many non-running/unknown strategy names must NOT permanently
+    // consume `OnceLock` slots in `slot_names`.
+    for i in 0..48 {
+        let name = format!("unknown_recipe_{i}");
+        let res = c
+            .apply(
+                &Action::Pause {
+                    recipe: name.clone(),
+                },
+                &format!("unk-p-{i}"),
+                at(1),
+            )
+            .expect("pausing an unknown recipe must succeed without burning a slot");
+        assert!(res.saved);
+        assert!(!c.is_running(&name));
+    }
+
+    // All MAX_STRATEGY_SLOTS (32) real strategies can still register slots!
+    for i in 0..MAX_STRATEGY_SLOTS {
+        let real = format!("real_strat_{i}");
+        assert_eq!(
+            c.register_strategy(&real),
+            Some(i),
+            "slot {i} must remain free after pausing 48 unknown recipes"
+        );
+        assert!(c.is_running(&real));
+        assert_eq!(c.entry_block(Some(i), at(2)), None);
+    }
+
+    // Separate instance: pausing a not-yet-started recipe stores it in `doc.paused`
+    // only, and when `register_strategy` binds its real slot later, it inherits
+    // the paused state immediately (even after unpausing many unknown names).
+    let d2 = dir();
+    let c2 = started(&d2);
+    for i in 0..40 {
+        let typo = format!("typo_{i}");
+        let a = c2
+            .apply(
+                &Action::Pause {
+                    recipe: typo.clone(),
+                },
+                &format!("tp-{i}"),
+                at(1),
+            )
+            .unwrap();
+        c2.apply(
+            &Action::Unpause {
+                recipe: typo,
+                seq: a.seq,
+            },
+            &format!("tu-{i}"),
+            at(2),
+        )
+        .unwrap();
+    }
+    c2.apply(
+        &Action::Pause {
+            recipe: "late_starter".into(),
+        },
+        "pause-late",
+        at(3),
+    )
+    .unwrap();
+    let slot = c2
+        .register_strategy("late_starter")
+        .expect("slot must be free");
+    assert_eq!(slot, 0, "first real strategy must get slot 0");
+    assert_eq!(
+        c2.entry_block(Some(slot), at(10)),
+        Some(EntryBlock::Paused),
+        "register_strategy must copy existing pause state from doc.paused"
+    );
+
+    // M2: monotonic `all_open_from` and `slot_open_from` across backward clock steps.
+    let s1 = c2.apply(&Action::Stop, "m2-stop1", at(20)).unwrap().seq;
+    healthy(&c2, at(30));
+    c2.apply(&Action::Resume { seq: s1 }, "m2-res1", at(30))
+        .unwrap();
+    assert_eq!(
+        c2.entry_block(Some(slot), at(29)),
+        Some(EntryBlock::StoppedAll)
+    );
+    let s2 = c2.apply(&Action::Stop, "m2-stop2", at(31)).unwrap().seq;
+    // Clock steps backward to at(15): resume must NOT roll `all_open_from` back.
+    healthy(&c2, at(15));
+    c2.apply(&Action::Resume { seq: s2 }, "m2-res2", at(15))
+        .unwrap();
+    assert_eq!(
+        c2.entry_block(Some(slot), at(29)),
+        Some(EntryBlock::StoppedAll),
+        "backward clock step on resume must never admit pre-resume signals"
+    );
+
+    // Same monotonic guarantee for `slot_open_from` on Unpause.
+    let seq_u1 = c2.seq();
+    c2.apply(
+        &Action::Unpause {
+            recipe: "late_starter".into(),
+            seq: seq_u1,
+        },
+        "m2-unp1",
+        at(50),
+    )
+    .unwrap();
+    assert_eq!(c2.entry_block(Some(slot), at(49)), Some(EntryBlock::Paused));
+    let seq_p2 = c2
+        .apply(
+            &Action::Pause {
+                recipe: "late_starter".into(),
+            },
+            "m2-p2",
+            at(51),
+        )
+        .unwrap()
+        .seq;
+    c2.apply(
+        &Action::Unpause {
+            recipe: "late_starter".into(),
+            seq: seq_p2,
+        },
+        "m2-unp2",
+        at(40), // backward clock step
+    )
+    .unwrap();
+    assert_eq!(
+        c2.entry_block(Some(slot), at(49)),
+        Some(EntryBlock::Paused),
+        "backward clock step on unpause must never admit pre-unpause signals"
+    );
+    assert_eq!(c2.entry_block(Some(slot), at(50)), None);
+
+    // M2: `close_from` uses `i64::MIN` sentinel so timestamp `0` is preserved.
+    let d3 = dir();
+    let c3 = started(&d3);
+    assert_eq!(c3.close_pending(), None);
+    c3.apply(&Action::CloseAll, "close-at-zero", 0).unwrap();
+    assert_eq!(
+        c3.close_pending(),
+        Some(0),
+        "close_pending must not alias timestamp 0 with empty sentinel"
+    );
+    assert!(c3.finish_close(0, CloseOutcome::Flat, 1));
+    assert_eq!(c3.close_pending(), None);
+
+    // M2: `write_doc` treats bare filename with empty `path.parent()` as `.`.
+    let bare = PathBuf::from(format!(
+        "tv-wave42-bare-{}-{}.json",
+        std::process::id(),
+        DIRS.fetch_add(1, Ordering::Relaxed)
+    ));
+    let doc = ControlDoc {
+        version: DOC_VERSION,
+        seq: 1,
+        ..ControlDoc::default()
+    };
+    let write_res = write_doc(&bare, &doc);
+    let read_back = read_doc(&bare);
+    let _ = std::fs::remove_file(&bare);
+    let _ = std::fs::remove_file(bare.with_extension("json.tmp"));
+    assert!(
+        write_res.is_ok(),
+        "bare filename write_doc must succeed: {write_res:?}"
+    );
+    assert_eq!(read_back, LoadedDoc::Doc(Box::new(doc)));
+
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&d2);
+    let _ = std::fs::remove_dir_all(&d3);
+}
+
+#[test]
+fn test_wave42_adversarial_unknown_pauses_survive_load_and_cap_at_max_paused_records() {
+    let d = dir();
+    let p = d.join("s.json");
+    let c = started(&d);
+
+    // Pause 48 unknown strategy names (exceeds MAX_STRATEGY_SLOTS = 32, within MAX_PAUSED_RECORDS = 64).
+    for i in 0..48 {
+        let applied = c
+            .apply(
+                &Action::Pause {
+                    recipe: format!("unknown_pause_{i}"),
+                },
+                &format!("p48-{i}"),
+                at(1),
+            )
+            .expect("48 unknown pauses must succeed");
+        assert!(applied.saved);
+    }
+
+    // Restart / reload from disk: 48 unknown paused names must survive WITHOUT
+    // latching a surprise global stop-all.
+    let reloaded = OwnerControl::new();
+    assert!(matches!(reloaded.load(&p, at(10)), LoadedDoc::Doc(_)));
+    assert!(
+        !reloaded.is_stopped(),
+        "48 unknown paused names must not trigger global stop-all on restart"
+    );
+    assert_eq!(reloaded.snapshot().doc.stop, None);
+    assert_eq!(reloaded.snapshot().doc.paused.len(), 48);
+
+    // Late-registering one of those paused recipes enforces its pause on demand,
+    // while an unpaused strategy remains unblocked.
+    let paused_slot = reloaded
+        .register_strategy("unknown_pause_7")
+        .expect("slot must still be free after reload");
+    let active_slot = reloaded
+        .register_strategy("active_real_strategy")
+        .expect("slot must still be free after reload");
+    assert_eq!(
+        reloaded.entry_block(Some(paused_slot), at(11)),
+        Some(EntryBlock::Paused)
+    );
+    assert_eq!(reloaded.entry_block(Some(active_slot), at(11)), None);
+
+    // Fill up to exactly MAX_PAUSED_RECORDS (64) distinct pauses.
+    for i in 48..MAX_PAUSED_RECORDS {
+        let applied = reloaded
+            .apply(
+                &Action::Pause {
+                    recipe: format!("unknown_pause_{i}"),
+                },
+                &format!("p64-{i}"),
+                at(12),
+            )
+            .expect("pause up to MAX_PAUSED_RECORDS must succeed");
+        assert!(applied.saved);
+    }
+    assert_eq!(reloaded.snapshot().doc.paused.len(), MAX_PAUSED_RECORDS);
+
+    // Re-pausing an already-paused recipe at the cap remains idempotent.
+    assert!(
+        reloaded
+            .apply(
+                &Action::Pause {
+                    recipe: "unknown_pause_0".into(),
+                },
+                "p64-repeat-existing",
+                at(13),
+            )
+            .is_ok()
+    );
+    assert_eq!(reloaded.snapshot().doc.paused.len(), MAX_PAUSED_RECORDS);
+
+    // A 65th distinct pause is refused cleanly with TooManyStrategies.
+    assert_eq!(
+        reloaded.apply(
+            &Action::Pause {
+                recipe: "unknown_pause_65th".into(),
+            },
+            "p65-refused",
+            at(14),
+        ),
+        Err(Refusal::TooManyStrategies)
+    );
+    assert_eq!(reloaded.snapshot().doc.paused.len(), MAX_PAUSED_RECORDS);
+
+    // Reloading the exact MAX_PAUSED_RECORDS (64) file still starts unstopped.
+    let reloaded_at_cap = OwnerControl::new();
+    assert!(matches!(
+        reloaded_at_cap.load(&p, at(20)),
+        LoadedDoc::Doc(_)
+    ));
+    assert!(!reloaded_at_cap.is_stopped());
+    assert_eq!(
+        reloaded_at_cap.snapshot().doc.paused.len(),
+        MAX_PAUSED_RECORDS
+    );
+
     let _ = std::fs::remove_dir_all(&d);
 }

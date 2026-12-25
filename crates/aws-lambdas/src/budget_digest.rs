@@ -245,15 +245,24 @@ pub fn render_digest(
     } else {
         0.0
     };
-    let emoji = emoji_for_pct(pct);
-    // The same days the hourly guard will not act on such a figure.
+    // The same days (UTC 1–3) the hourly guard will not act on such a figure.
     let last_month =
         crate::budget_spend::may_be_last_months_total(mtd_usd, ceiling, today_utc.day());
+    let emoji = if last_month {
+        "ℹ️"
+    } else {
+        emoji_for_pct(pct)
+    };
     let days_elapsed = days_elapsed.filter(|_| !last_month);
     let m = month_math(today_utc, mtd_usd, days_elapsed);
     let forecast = match m.forecast_usd {
         Some(usd) => format!("₹{:.0}   (${usd:.2})", estimated_inr(usd)),
         None => "pending (this figure may still be last month's)".to_string(),
+    };
+    let budget_line = if last_month {
+        format!("_Of ${ceiling:.0} stop-budget_: pending (may still be last month's total)")
+    } else {
+        format!("_Of ${ceiling:.0} stop-budget_: {pct:.0}%")
     };
 
     let mut lines = vec![
@@ -264,7 +273,7 @@ pub fn render_digest(
             mtd_usd
         ),
         // Derived from the EFFECTIVE ceiling for this UTC month.
-        format!("_Of ${ceiling:.0} stop-budget_: {pct:.0}%"),
+        budget_line,
         format!("_Forecast EOM_: {forecast}"),
     ];
     if let Some(crossing) = stop_line_crossing_date(today_utc, mtd_usd, days_elapsed, ceiling) {
@@ -272,7 +281,7 @@ pub fn render_digest(
     }
     lines.push(format!("_Days left_:   {}", m.days_remaining));
     lines.push(inr_rate_line(today_utc));
-    // 2026-10-26 (audit PR L4): days 1 and 2, the same window the guard distrusts.
+    // 2026-10-26 (audit PR L4): days 1 and 2, plus day 3 when over the line.
     if (crate::budget_spend::UNSTAMPED_FIRST_DAY_OF_MONTH
         ..=crate::budget_spend::UNSTAMPED_LAST_DAY_OF_MONTH)
         .contains(&today_utc.day())
@@ -640,9 +649,19 @@ mod tests {
     fn test_regression_day_three_figure_over_the_line_is_not_forecast() {
         let on = |day| NaiveDate::from_ymd_opt(2027, 1, day).unwrap();
         let (msg, _) = render_digest(on(3), 63.0, Some(3.0));
+        assert!(msg.starts_with("ℹ️ *AWS Cost — tickvault*"), "{msg}");
+        assert!(
+            !msg.contains("🔴"),
+            "day 3 carryover must not be red: {msg}"
+        );
+        assert!(
+            msg.contains("stop-budget_: pending (may still be last month's total)"),
+            "{msg}"
+        );
         assert!(msg.contains(FIRST_DAY_CAVEAT), "{msg}");
         assert!(msg.contains("_Forecast EOM_: pending"), "{msg}");
         let (msg, _) = render_digest(on(5), 63.0, Some(5.0));
+        assert!(msg.starts_with("🔴 *AWS Cost — tickvault*"), "{msg}");
         assert!(!msg.contains(FIRST_DAY_CAVEAT), "{msg}");
         assert!(!msg.contains("pending"), "{msg}");
     }

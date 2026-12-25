@@ -334,7 +334,12 @@ fn archive_untrusted_state(
     let quarantine = quarantine_directory(path, start_unix);
     // create_dir reserves the destination without overwriting evidence.
     std::fs::create_dir(&quarantine)?;
-    rename(path, &quarantine.join("state"))?;
+    if let Err(err) = rename(path, &quarantine.join("state")) {
+        // Roll back the empty reservation so transient rename errors do not
+        // poison later retries this evening with `AlreadyExists`.
+        drop(std::fs::remove_dir(&quarantine));
+        return Err(err);
+    }
     Ok(quarantine)
 }
 
@@ -502,6 +507,11 @@ pub const fn coverage_settled(marker_written: bool, secs_ist: u64) -> bool {
         || secs_ist < crate::drain_hold::DRAIN_HOLD_CEILING_SECS_IST
 }
 
+/// Maximum backward wall-clock step (e.g. NTP slew/step across a restart)
+/// tolerated without either wedging catch-up spacing or discarding a freshly
+/// written pending-restart flag.
+const EVENING_DRAIN_BACKWARD_CLOCK_TOLERANCE_SECS: i64 = 60;
+
 /// Decides the evening's next step. `other_done` is the day's own work done
 /// (everything but the backlog); `xverify_settled` is
 /// [`crossverify_settled`], [`coverage_settled`] and `tick_conservation`'s
@@ -527,7 +537,9 @@ pub fn evening_step(
     }
     let restarts = if tonight { state.restarts } else { 0 };
     let since_last = now_unix.saturating_sub(state.last_unix);
-    let catching_up = restarts > 0 && since_last < EVENING_DRAIN_SPACING_SECS;
+    let catching_up = restarts > 0
+        && (-EVENING_DRAIN_BACKWARD_CLOCK_TOLERANCE_SECS..EVENING_DRAIN_SPACING_SECS)
+            .contains(&since_last);
     let backlog = match backlog {
         // A scan that raced the catch-up's segment moves keeps the hold.
         None if catching_up => return EveningStep::Wait,
@@ -620,7 +632,9 @@ pub fn catchup_allowance_for(
     secs_ist: u64,
 ) -> CatchupAllowance {
     let age = now_unix.saturating_sub(state.pending_unix);
-    let fresh = state.pending_unix != 0 && (0..=EVENING_DRAIN_PENDING_MAX_AGE_SECS).contains(&age);
+    let fresh = state.pending_unix != 0
+        && (-EVENING_DRAIN_BACKWARD_CLOCK_TOLERANCE_SECS..=EVENING_DRAIN_PENDING_MAX_AGE_SECS)
+            .contains(&age);
     let evening = in_restart_window(secs_ist)
         || secs_ist
             < EVENING_DRAIN_LAST_RESTART_SECS_IST + EVENING_DRAIN_PENDING_MAX_AGE_SECS as u64;
@@ -1073,15 +1087,70 @@ mod tests {
             catchup_allowance_for(&pending, 20, NOW + 30, 10 * 3_600),
             standard(20)
         );
-        // A flag stamped in the future is not fresh.
+        // Small backward NTP step (up to 60 s) is tolerated so a fresh evening
+        // restart flag is not lost; larger future stamps (> 60 s) are rejected.
         assert_eq!(
             catchup_allowance_for(&pending, 300, NOW - 5, EVENING),
+            evening
+        );
+        assert_eq!(
+            catchup_allowance_for(&pending, 300, NOW - 60, EVENING),
+            evening
+        );
+        assert_eq!(
+            catchup_allowance_for(&pending, 300, NOW - 61, EVENING),
             standard(300)
         );
         // The standard clock never shrinks on the evening boot.
         assert_eq!(
             catchup_allowance_for(&pending, 5_000, NOW + 30, EVENING).budget_secs,
             5_000
+        );
+    }
+
+    #[test]
+    fn test_wave42_evening_drain_quarantine_rollback_and_backward_ntp_clamping() {
+        // 1. Failed rename removes empty `.bad-<start>` directory so a subsequent retry succeeds.
+        let dir =
+            std::env::temp_dir().join(format!("tv-wave42-evening-rollback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("directory");
+        let path = dir.join("state");
+        std::fs::write(&path, b"corrupt").expect("fixture");
+        let metadata = regular_metadata(&path).expect("metadata");
+        assert!(
+            archive_untrusted_state(&path, &metadata, NOW, |_, _| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "transient rename error",
+                ))
+            })
+            .is_err()
+        );
+        assert!(
+            !quarantine_directory(&path, NOW).exists(),
+            "empty quarantine reservation must be rolled back on rename failure"
+        );
+        let q =
+            archive_untrusted_state(&path, &metadata, NOW, |from, to| std::fs::rename(from, to))
+                .expect("retry succeeds once empty dir was cleaned up");
+        assert_eq!(
+            std::fs::read(q.join("state")).expect("preserved"),
+            b"corrupt"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 2. Large backward NTP jump does not wedge `evening_step` in `catching_up` forever.
+        let s = tonight(1, NOW, 100);
+        assert_eq!(
+            step(&s, Some(100), NOW - 30, EVENING),
+            EveningStep::Wait,
+            "small backward NTP step stays inside spacing wait"
+        );
+        assert_eq!(
+            step(&s, Some(100), NOW - 3_600, EVENING),
+            EveningStep::GaveUp,
+            "large backward NTP jump (> 60s) must not wedge catching_up indefinitely"
         );
     }
 

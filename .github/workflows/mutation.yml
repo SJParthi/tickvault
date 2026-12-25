@@ -44,7 +44,7 @@ on:
   workflow_dispatch: # Manual trigger for on-demand mutation testing
     inputs:
       changed_lines_only:
-        description: "Mutate only the newest commit's changed lines (one shard), as a push run does"
+        description: "Mutate only the newest commit's changed lines (8 shards), as a push run does"
         type: boolean
         required: false
         default: false
@@ -92,19 +92,22 @@ jobs:
   # 2026-12-24: 32 -> 96 weekly shards. Run 50778422657 (21 Dec) gave each
   # shard 453 mutants; 22 of 32 were killed at 350 minutes, and one that
   # finished took 334. A third of the work per shard leaves room.
+  # 2026-12-25 (Wave-42): shard changed-lines / push runs 1 -> 8 with a
+  # 90-minute cap so large wave pushes (~367 mutants) split to ~46/shard
+  # (<55 min) instead of timing out at 60 minutes on a single shard.
   # `max-parallel` keeps the sweep off some of the account's 20 runners, so a
   # pull request's own checks still start while it runs.
   mutants:
     name: "Mutation Testing (critical crates, shard ${{ matrix.shard }})"
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ (github.event_name == 'push' || inputs.changed_lines_only) && 60 || 350 }}
+    timeout-minutes: ${{ (github.event_name == 'push' || inputs.changed_lines_only) && 90 || 350 }}
     strategy:
       fail-fast: false
       max-parallel: 14
       matrix:
-        shard: ${{ (github.event_name == 'push' || inputs.changed_lines_only) && fromJSON('[0]') || fromJSON('[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95]') }}
+        shard: ${{ (github.event_name == 'push' || inputs.changed_lines_only) && fromJSON('[0, 1, 2, 3, 4, 5, 6, 7]') || fromJSON('[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95]') }}
     env:
-      MUTATION_SHARDS: ${{ (github.event_name == 'push' || inputs.changed_lines_only) && 1 || 96 }}
+      MUTATION_SHARDS: ${{ (github.event_name == 'push' || inputs.changed_lines_only) && 8 || 96 }}
       CHANGED_LINES_ONLY: ${{ github.event_name == 'push' || inputs.changed_lines_only }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -253,26 +256,18 @@ jobs:
             CAUGHT=$(grep -oE '[0-9]+ caught' mutation-results.clean.txt 2>/dev/null | tail -1 | cut -d' ' -f1 || true)
             TOTAL=$(grep -oE '[0-9]+ mutants tested' mutation-results.clean.txt 2>/dev/null | tail -1 | cut -d' ' -f1 || true)
             TOTAL=${TOTAL:-0}; MISSED=${MISSED:-0}; CAUGHT=${CAUGHT:-0}; TIMEOUT=${TIMEOUT:-0}
-            if [ "$TOTAL" -gt 0 ]; then
-              # Language port 2026-07-18 (rust-only purge Phase 2a-1): the
-              # former interpreter f'{c / t * 100:.1f}' one-liner, re-expressed as
-              # awk printf "%.1f" — both format the same IEEE-754 double with
-              # correctly-rounded decimal output (byte-identical values;
-              # spot-checked across the caught/total range in the porting PR).
-              SCORE=$(awk -v c="$CAUGHT" -v t="$TOTAL" 'BEGIN{printf "%.1f", c / t * 100}')
-            else
-              SCORE="N/A"
-            fi
-            {
-              echo "## Mutation Testing Results"
-              echo "| Metric | Count |"
-              echo "|--------|-------|"
-              echo "| Total mutants tested | $TOTAL |"
-              echo "| Caught | $CAUGHT |"
-              echo "| Missed | $MISSED |"
-              echo "| Timeout | $TIMEOUT |"
-              echo "| **Score** | **${SCORE}%** |"
-            } >> "$GITHUB_STEP_SUMMARY"
+            if [ -s mutants.out/missed.txt ]; then M_OUT=$(wc -l < mutants.out/missed.txt | tr -d ' '); [ "${M_OUT:-0}" -gt "$MISSED" ] && MISSED="$M_OUT"; fi
+            # Language port 2026-07-18 (rust-only purge Phase 2a-1): the
+            # former interpreter f'{c / t * 100:.1f}' one-liner, re-expressed as
+            # awk printf "%.1f" — both format the same IEEE-754 double with
+            # correctly-rounded decimal output (byte-identical values;
+            # spot-checked across the caught/total range in the porting PR).
+            if [ "$TOTAL" -gt 0 ]; then SCORE=$(awk -v c="$CAUGHT" -v t="$TOTAL" 'BEGIN{printf "%.1f", c / t * 100}'); else SCORE="N/A"; fi
+            printf '## Mutation Testing Results\n| Metric | Count |\n|--------|-------|\n| Total mutants tested | %s |\n| Caught | %s |\n| Missed | %s |\n| Timeout | %s |\n| **Score** | **%s%%** |\n' "$TOTAL" "$CAUGHT" "$MISSED" "$TIMEOUT" "$SCORE" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -s mutants.out/missed.txt ]; then
+            printf '\n### Missed mutants (mutants.out/missed.txt)\n```\n%s\n```\n' "$(cat mutants.out/missed.txt)" >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::MISSED mutants logged in mutants.out/missed.txt:"; cat mutants.out/missed.txt
           fi
 
       - name: Upload mutation results
@@ -280,5 +275,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mutation-results-shard-${{ matrix.shard }}
-          path: mutation-results.txt
+          path: |
+            mutation-results.txt
+            mutants.out/missed.txt
           retention-days: 30

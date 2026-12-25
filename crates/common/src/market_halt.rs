@@ -567,6 +567,9 @@ pub struct HaltMachine {
     stopped_percent: u32,
     /// The first second this process stepped.
     started: Option<i64>,
+    /// Start second of the stop currently in force, tracked directly so a 9th
+    /// halt window (`MAX_HALT_WINDOWS`) never reuses a stale `last.from`.
+    current_stop_from: Option<i64>,
 }
 
 impl HaltMachine {
@@ -574,6 +577,11 @@ impl HaltMachine {
     /// dropped at the first step.
     #[must_use]
     pub fn new(rules: Option<HaltRules>, warn_percent: u32, saved: Option<HaltDay>) -> Self {
+        let current_stop_from = saved
+            .as_ref()
+            .and_then(|d| d.windows.last())
+            .filter(|w| w.to.is_none())
+            .map(|w| w.from);
         Self {
             rules,
             warn_bps: i64::from(warn_percent) * 100,
@@ -583,6 +591,7 @@ impl HaltMachine {
             quiet_reported: false,
             stopped_percent: 0,
             started: None,
+            current_stop_from,
         }
     }
 
@@ -600,13 +609,35 @@ impl HaltMachine {
 
     /// One second. See the module docs for the rules.
     pub fn step(&mut self, inp: &HaltInputs, command: Option<HaltCommand>) -> HaltStep {
+        self.step_with(inp, command, None)
+    }
+
+    #[cfg(test)]
+    fn step_with_calendar(
+        &mut self,
+        inp: &HaltInputs,
+        command: Option<HaltCommand>,
+        calendar: &crate::trading_calendar::TradingCalendar,
+    ) -> HaltStep {
+        self.step_with(inp, command, Some(calendar))
+    }
+
+    fn step_with(
+        &mut self,
+        inp: &HaltInputs,
+        command: Option<HaltCommand>,
+        calendar: Option<&crate::trading_calendar::TradingCalendar>,
+    ) -> HaltStep {
         let day = inp.now.div_euclid(SECS_PER_DAY);
-        if day != self.day.day {
+        // Only roll forward on a strictly newer IST day so a backward clock
+        // step across midnight never wipes an active halt or `spent_percent`.
+        if day > self.day.day {
             self.day = HaltDay::new(day);
             self.trading_since = None;
             self.back_since = None;
             self.quiet_reported = false;
             self.stopped_percent = 0;
+            self.current_stop_from = None;
         }
         self.started = self.started.or(Some(inp.now));
         let marks = |d: &HaltDay| (d.state, d.source, d.resume_at, d.trading_from);
@@ -632,9 +663,9 @@ impl HaltMachine {
         let crossed = self.day.crossing;
         match command {
             Some(c) => self.command(c, inp, reading),
-            None => self.advance(inp, reading),
+            None => self.advance(inp, reading, calendar),
         }
-        let quiet_started = self.note_quiet(inp);
+        let quiet_started = self.note_quiet(inp, calendar);
         self.day.trades_back = matches!(
             self.day.state,
             HaltState::Halted | HaltState::Reopening | HaltState::Closed
@@ -656,7 +687,9 @@ impl HaltMachine {
                 index: c.map(|c| c.index).or(reading.map(|r| r.index)),
                 move_bps: c.map_or(reading.map_or(0, |r| r.move_bps), |c| c.move_bps),
                 percent: c.map_or(0, |c| c.percent),
-                halted_from: self.day.windows.last().map(|w| w.from),
+                halted_from: self
+                    .current_stop_from
+                    .or_else(|| self.day.windows.last().map(|w| w.from)),
                 resume_at: self.day.resume_at,
                 trading_from: self.day.trading_from,
             }
@@ -701,7 +734,10 @@ impl HaltMachine {
 
     /// Steady trading since the present stop began, -1 for none.
     fn traded_since_stop(&self, now: i64) -> i64 {
-        let stopped = self.day.windows.last().map_or(i64::MIN, |w| w.from);
+        let stopped = self
+            .current_stop_from
+            .or_else(|| self.day.windows.last().map(|w| w.from))
+            .unwrap_or(i64::MIN);
         self.trading_since
             .map_or(-1, |s| now.saturating_sub(s.max(stopped)))
     }
@@ -710,15 +746,20 @@ impl HaltMachine {
         self.day.source == HaltSource::Rule && self.trading_for(now) >= EARLY_RESUME_TRADING_SECS
     }
 
-    fn advance(&mut self, inp: &HaltInputs, reading: Option<Reading>) {
+    fn advance(
+        &mut self,
+        inp: &HaltInputs,
+        reading: Option<Reading>,
+        calendar: Option<&crate::trading_calendar::TradingCalendar>,
+    ) {
         let now = inp.now;
         match self.day.state {
             HaltState::Unknown | HaltState::Open | HaltState::NearHalt | HaltState::Suspected => {
-                self.watch(inp, reading);
+                self.watch(inp, reading, calendar);
             }
             HaltState::Halted => {
                 if self.resumed_early(now) {
-                    self.resume(inp, reading);
+                    self.resume(inp, reading, calendar);
                 } else if self.day.resume_at.is_some_and(|r| now >= r) {
                     self.day.state = HaltState::Reopening;
                 }
@@ -727,21 +768,32 @@ impl HaltMachine {
                 let due = self.day.trading_from.is_none_or(|t| now >= t);
                 if (due && self.trading_for(now) >= REOPEN_TRADING_SECS) || self.resumed_early(now)
                 {
-                    self.resume(inp, reading);
+                    self.resume(inp, reading, calendar);
                 }
             }
             HaltState::Closed => {
                 if self.resumed_early(now) {
-                    self.resume(inp, reading);
+                    self.resume(inp, reading, calendar);
                 }
             }
         }
     }
 
     /// Looks for a crossing and, once there is one, for the trades to stop.
-    fn watch(&mut self, inp: &HaltInputs, reading: Option<Reading>) {
+    fn watch(
+        &mut self,
+        inp: &HaltInputs,
+        reading: Option<Reading>,
+        calendar: Option<&crate::trading_calendar::TradingCalendar>,
+    ) {
         let now = inp.now;
-        if !in_watch(now) {
+        if !in_watch_with(now, calendar) {
+            if self.day.state == HaltState::Suspected
+                && self.day.crossing.is_some()
+                && in_suspect_clear_window(now, calendar)
+            {
+                self.try_clear_suspected(now, reading);
+            }
             return;
         }
         let Some(rules) = self.rules.as_ref() else {
@@ -797,6 +849,29 @@ impl HaltMachine {
             self.back_since = None;
         }
         self.day.state = self.classify(reading);
+    }
+
+    /// Continues clearing a pre-close `Suspected` crossing during the
+    /// 15:30–15:45 (`TICK_PERSIST_END_SECS_OF_DAY_IST`) post-close tail
+    /// without opening new crossings or fabricating halts from post-close quiet.
+    fn try_clear_suspected(&mut self, now: i64, reading: Option<Reading>) {
+        if let Some(r) = reading {
+            if r.percent > self.day.spent_percent {
+                self.back_since = None;
+                return;
+            }
+            if self.back_since.is_none() {
+                self.back_since = Some(now);
+            }
+        }
+        let back = self
+            .back_since
+            .is_some_and(|b| now.saturating_sub(b) >= SUSPECT_CLEAR_SECS);
+        if back && self.trading_for(now) >= SUSPECT_CLEAR_SECS {
+            self.day.crossing = None;
+            self.back_since = None;
+            self.day.state = self.classify(reading);
+        }
     }
 
     /// The state with no halt in sight.
@@ -870,9 +945,14 @@ impl HaltMachine {
     /// Trading came back by itself. Only a level reached before that is used
     /// up: one crossed in the first seconds after it is a new crossing, looked
     /// at in the same second, or a second halt would be missed.
-    fn resume(&mut self, inp: &HaltInputs, reading: Option<Reading>) {
+    fn resume(
+        &mut self,
+        inp: &HaltInputs,
+        reading: Option<Reading>,
+        calendar: Option<&crate::trading_calendar::TradingCalendar>,
+    ) {
         self.reopen(inp.now, reading, self.stopped_percent);
-        self.watch(inp, reading);
+        self.watch(inp, reading, calendar);
     }
 
     /// Trading is on again: the window ends and every level up to `seen` is
@@ -887,6 +967,7 @@ impl HaltMachine {
         let crossed = self.day.crossing.map_or(0, |c| c.percent);
         self.day.spent_percent = self.day.spent_percent.max(seen).max(crossed);
         self.stopped_percent = 0;
+        self.current_stop_from = None;
         self.day.crossing = None;
         self.day.resume_at = None;
         self.day.trading_from = None;
@@ -904,17 +985,23 @@ impl HaltMachine {
             Some(HaltWindow { to: None, .. }) => return,
             Some(last) if !room => {
                 last.to = None;
+                self.current_stop_from = Some(from);
                 return;
             }
             Some(last) => last.to.unwrap_or(from).max(from),
         };
+        self.current_stop_from = Some(after);
         self.day.windows.push(HaltWindow {
             from: after,
             to: None,
         });
     }
 
-    fn note_quiet(&mut self, inp: &HaltInputs) -> bool {
+    fn note_quiet(
+        &mut self,
+        inp: &HaltInputs,
+        calendar: Option<&crate::trading_calendar::TradingCalendar>,
+    ) -> bool {
         let looking = matches!(
             self.day.state,
             HaltState::Unknown | HaltState::Open | HaltState::NearHalt
@@ -927,9 +1014,10 @@ impl HaltMachine {
         // Trading went quiet only if it was on today: the first minute still
         // remembers the pre-open, and a holiday shows yesterday's trades.
         let last = inp.last_stock_trade.max(inp.last_option_trade);
-        let traded_today =
-            in_watch(last) && last.div_euclid(SECS_PER_DAY) == inp.now.div_euclid(SECS_PER_DAY);
-        let started = looking && !self.quiet_reported && in_watch(inp.now) && traded_today;
+        let traded_today = in_watch_with(last, calendar)
+            && last.div_euclid(SECS_PER_DAY) == inp.now.div_euclid(SECS_PER_DAY);
+        let started =
+            looking && !self.quiet_reported && in_watch_with(inp.now, calendar) && traded_today;
         if started {
             self.quiet_reported = true;
         }
@@ -937,15 +1025,100 @@ impl HaltMachine {
     }
 }
 
-fn in_watch(now: i64) -> bool {
-    (HALT_WATCH_OPEN_SOD..HALT_WATCH_CLOSE_SOD).contains(&now.rem_euclid(SECS_PER_DAY))
+fn ist_date_from_ist_secs(ist_secs: i64) -> Option<chrono::NaiveDate> {
+    let day = ist_secs.div_euclid(SECS_PER_DAY);
+    let midnight = day.checked_mul(SECS_PER_DAY)?;
+    chrono::DateTime::from_timestamp(midnight, 0).map(|dt| dt.date_naive())
 }
 
-/// Both a stock and an option traded in the last few seconds.
+fn own_session_for(
+    now: i64,
+    calendar: Option<&crate::trading_calendar::TradingCalendar>,
+) -> Option<(u32, u32)> {
+    match calendar {
+        None => {
+            let ist_day = u32::try_from(now.div_euclid(SECS_PER_DAY)).ok()?;
+            crate::market_hours::own_session_on_ist_day(ist_day)
+        }
+        Some(cal) => cal.own_session_secs(ist_date_from_ist_secs(now)?),
+    }
+}
+
+fn resolve_calendar(
+    calendar: Option<&crate::trading_calendar::TradingCalendar>,
+) -> Option<&crate::trading_calendar::TradingCalendar> {
+    match calendar {
+        Some(cal) => Some(cal),
+        None => crate::market_hours::installed_session_calendar(),
+    }
+}
+
+fn in_watch_with(now: i64, calendar: Option<&crate::trading_calendar::TradingCalendar>) -> bool {
+    let sod = now.rem_euclid(SECS_PER_DAY);
+    let sod_u32 = u32::try_from(sod).unwrap_or(0);
+    if let Some((start, end)) = own_session_for(now, calendar) {
+        if !(i64::from(start)..i64::from(end)).contains(&sod) {
+            return false;
+        }
+        let in_break = resolve_calendar(calendar).is_some_and(|cal| {
+            ist_date_from_ist_secs(now)
+                .and_then(|date| cal.special_windows(date))
+                .is_some_and(|w| w.in_break(sod_u32))
+        });
+        return !in_break;
+    }
+    if let Some(cal) = resolve_calendar(calendar)
+        && let Some(date) = ist_date_from_ist_secs(now)
+        && cal
+            .special_window_in_force(date, sod_u32)
+            .is_some_and(|(s, e)| (s..e).contains(&sod_u32))
+    {
+        return true;
+    }
+    (HALT_WATCH_OPEN_SOD..HALT_WATCH_CLOSE_SOD).contains(&sod)
+}
+
+fn in_suspect_clear_window(
+    now: i64,
+    calendar: Option<&crate::trading_calendar::TradingCalendar>,
+) -> bool {
+    let sod = now.rem_euclid(SECS_PER_DAY);
+    let tail = i64::from(crate::constants::TICK_PERSIST_END_SECS_OF_DAY_IST)
+        .saturating_sub(HALT_WATCH_CLOSE_SOD);
+    if let Some((_, end)) = own_session_for(now, calendar) {
+        let close = i64::from(end);
+        return (close..close.saturating_add(tail).min(SECS_PER_DAY)).contains(&sod);
+    }
+    if let Some(cal) = resolve_calendar(calendar)
+        && let Some(date) = ist_date_from_ist_secs(now)
+        && let Some((_, end)) = cal.muhurat_session_secs(date)
+    {
+        let close = i64::from(end);
+        if (close..close.saturating_add(tail).min(SECS_PER_DAY)).contains(&sod) {
+            return true;
+        }
+    }
+    (HALT_WATCH_CLOSE_SOD..i64::from(crate::constants::TICK_PERSIST_END_SECS_OF_DAY_IST))
+        .contains(&sod)
+}
+
+#[cfg(test)]
+fn in_watch(now: i64) -> bool {
+    in_watch_with(now, None)
+}
+
+/// Both a stock and an option traded in the last few seconds (guarding
+/// backward clock steps so a trade far in the future never looks live).
 fn trading_now(inp: &HaltInputs) -> bool {
     [inp.last_stock_trade, inp.last_option_trade]
         .iter()
-        .all(|&t| t > 0 && inp.now.saturating_sub(t) <= TRADING_LIVE_SECS)
+        .all(|&t| {
+            if t <= 0 {
+                return false;
+            }
+            let delta = inp.now.saturating_sub(t);
+            (-5..=TRADING_LIVE_SECS).contains(&delta)
+        })
 }
 
 /// Seconds since the last trade of either kind. `None` when none was seen.
@@ -970,6 +1143,15 @@ const SOD_BITS: u32 = 17;
 const SOD_MASK: u64 = (1 << SOD_BITS) - 1;
 /// The bit of `word` above the trading second: trades are back.
 const TRADES_BACK_BIT: u64 = 1 << (8 + SOD_BITS);
+
+/// Consistent single-read snapshot of [`HaltSwitch`] (`beat` Acquire first,
+/// then `word` Acquire once).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SwitchSnapshot {
+    state: HaltState,
+    trading_from: Option<i64>,
+    trades_back: bool,
+}
 
 /// What the watcher publishes and everyone else reads. One writer.
 #[derive(Debug)]
@@ -999,8 +1181,12 @@ fn day_bits(day: i64) -> u64 {
     u64::try_from(day).unwrap_or(0)
 }
 
-fn sod_bits(secs: i64) -> u64 {
-    u64::try_from(secs.rem_euclid(SECS_PER_DAY)).unwrap_or(0)
+/// Seconds relative to `day * SECS_PER_DAY`, clamped to `0..=86_400` so
+/// midnight or cross-day timestamps never wrap 24h into the past.
+fn rel_sod_bits(day: i64, secs: i64) -> u64 {
+    let day_start = day.saturating_mul(SECS_PER_DAY);
+    let rel = secs.saturating_sub(day_start).clamp(0, SECS_PER_DAY);
+    u64::try_from(rel).unwrap_or(0)
 }
 
 impl HaltSwitch {
@@ -1038,47 +1224,72 @@ impl HaltSwitch {
     pub fn publish(&self, day: &HaltDay, now: i64) {
         for (i, slot) in self.windows.iter().enumerate() {
             let packed = day.windows.get(i).map_or(0, |w| {
-                let to = w.to.map_or(0, |t| sod_bits(t).max(1));
-                (day_bits(day.day) << (SOD_BITS * 2)) | (sod_bits(w.from) << SOD_BITS) | to
+                let to = w.to.map_or(0, |t| rel_sod_bits(day.day, t).max(1));
+                (day_bits(day.day) << (SOD_BITS * 2))
+                    | (rel_sod_bits(day.day, w.from) << SOD_BITS)
+                    | to
             });
             slot.store(packed, Ordering::Release);
         }
         let word = (day_bits(day.day) << 32)
-            | (day.trading_from.map_or(0, sod_bits) << 8)
+            | (day.trading_from.map_or(0, |t| rel_sod_bits(day.day, t)) << 8)
             | (if day.trades_back { TRADES_BACK_BIT } else { 0 })
             | u64::from(day.state.code());
         self.word.store(word, Ordering::Release);
         self.beat.store(now, Ordering::Release);
     }
 
+    /// Loads `beat` (`Acquire`) FIRST, then `word` (`Acquire`) ONCE, matching
+    /// [`Self::publish`]'s release order (`windows` -> `word` -> `beat`) so
+    /// ARM64 readers never observe a torn state or stale word.
+    fn snapshot(&self, now: i64) -> SwitchSnapshot {
+        let beat = self.beat.load(Ordering::Acquire);
+        let fresh = beat > 0 && now.saturating_sub(beat).saturating_abs() <= WATCHER_STALE_SECS;
+        if !fresh {
+            return SwitchSnapshot {
+                state: HaltState::Unknown,
+                trading_from: None,
+                trades_back: false,
+            };
+        }
+        let word = self.word.load(Ordering::Acquire);
+        let day = now.div_euclid(SECS_PER_DAY);
+        if word >> 32 != day_bits(day) {
+            return SwitchSnapshot {
+                state: HaltState::Unknown,
+                trading_from: None,
+                trades_back: false,
+            };
+        }
+        // APPROVED: masked to the low byte.
+        #[allow(clippy::cast_possible_truncation)]
+        let code = (word & 0xff) as u8;
+        let sod = i64::try_from((word >> 8) & SOD_MASK).unwrap_or(0);
+        SwitchSnapshot {
+            state: HaltState::from_code(code),
+            trading_from: (sod > 0).then(|| day.saturating_mul(SECS_PER_DAY).saturating_add(sod)),
+            trades_back: word & TRADES_BACK_BIT != 0,
+        }
+    }
+
     /// Whether the watcher beat recently.
     #[must_use]
     pub fn is_fresh(&self, now: i64) -> bool {
         let beat = self.beat.load(Ordering::Acquire);
-        beat > 0 && now.saturating_sub(beat) <= WATCHER_STALE_SECS
+        beat > 0 && now.saturating_sub(beat).saturating_abs() <= WATCHER_STALE_SECS
     }
 
     /// The state at IST epoch second `now`. A stopped watcher or another
     /// day's word reads `Unknown`, which refuses. Two loads.
     #[must_use]
     pub fn state_at(&self, now: i64) -> HaltState {
-        let word = self.word.load(Ordering::Acquire);
-        if !self.is_fresh(now) || word >> 32 != day_bits(now.div_euclid(SECS_PER_DAY)) {
-            return HaltState::Unknown;
-        }
-        // APPROVED: masked to the low byte.
-        #[allow(clippy::cast_possible_truncation)]
-        let code = (word & 0xff) as u8;
-        HaltState::from_code(code)
+        self.snapshot(now).state
     }
 
     /// The second normal trading is expected, when a halt is timed.
     #[must_use]
     pub fn trading_from(&self, now: i64) -> Option<i64> {
-        let word = self.word.load(Ordering::Acquire);
-        let day = now.div_euclid(SECS_PER_DAY);
-        let sod = i64::try_from((word >> 8) & SOD_MASK).unwrap_or(0);
-        (word >> 32 == day_bits(day) && sod > 0).then(|| day * SECS_PER_DAY + sod)
+        self.snapshot(now).trading_from
     }
 
     /// Whether `[open, end)` shares a second with a halt of its day. O(8).
@@ -1095,7 +1306,10 @@ impl HaltSwitch {
             if w == 0 || w >> (SOD_BITS * 2) != day_bits(day) {
                 return None;
             }
-            let secs = |bits: u64| day * SECS_PER_DAY + i64::try_from(bits).unwrap_or(0);
+            let secs = |bits: u64| {
+                day.saturating_mul(SECS_PER_DAY)
+                    .saturating_add(i64::try_from(bits).unwrap_or(0))
+            };
             let to = w & SOD_MASK;
             Some(HaltWindow {
                 from: secs((w >> SOD_BITS) & SOD_MASK),
@@ -1112,7 +1326,8 @@ impl HaltSwitch {
         if !self.guards_orders() {
             return None;
         }
-        self.state_at(now)
+        self.snapshot(now)
+            .state
             .entry_refusal()
             .or_else(|| self.touches_halt(open, end).then_some(REASON_HALT_CANDLE))
     }
@@ -1129,12 +1344,13 @@ impl HaltSwitch {
         if self.flags.load(Ordering::Acquire) & FLAG_PAUSE_CHECKS == 0 {
             return false;
         }
-        if self.word.load(Ordering::Acquire) & TRADES_BACK_BIT != 0 {
+        let snap = self.snapshot(now);
+        if snap.trades_back {
             return false;
         }
-        match self.state_at(now) {
-            HaltState::Halted | HaltState::Reopening => self
-                .trading_from(now)
+        match snap.state {
+            HaltState::Halted | HaltState::Reopening => snap
+                .trading_from
                 .is_none_or(|t| now < t.saturating_add(CHECK_PAUSE_GRACE_SECS)),
             HaltState::Closed => true,
             HaltState::Unknown | HaltState::Open | HaltState::NearHalt | HaltState::Suspected => {

@@ -252,22 +252,34 @@ impl TaintRanges {
     }
 }
 
-/// 09:15:00 IST of the day `ist_ns` falls in, IST epoch nanoseconds. O(1).
+/// `open_sod` IST of the day `ist_ns` falls in, IST epoch nanoseconds. O(1).
 #[must_use]
-pub fn session_open_ns(ist_ns: i64) -> i64 {
+pub(crate) fn session_open_ns_at(ist_ns: i64, open_sod: i64) -> i64 {
     ist_ns
         .div_euclid(NANOS_PER_SEC)
         .div_euclid(SECS_PER_DAY)
         .saturating_mul(SECS_PER_DAY)
-        .saturating_add(SESSION_OPEN_SOD)
+        .saturating_add(open_sod)
         .saturating_mul(NANOS_PER_SEC)
+}
+
+/// 09:15:00 IST of the day `ist_ns` falls in, IST epoch nanoseconds. O(1).
+#[must_use]
+pub fn session_open_ns(ist_ns: i64) -> i64 {
+    session_open_ns_at(ist_ns, SESSION_OPEN_SOD)
+}
+
+/// Whether `ist_ns` lies in `[open_sod, close_sod)` of its day. O(1).
+#[must_use]
+pub(crate) fn in_window_ns(ist_ns: i64, open_sod: i64, close_sod: i64) -> bool {
+    let sod = ist_ns.div_euclid(NANOS_PER_SEC).rem_euclid(SECS_PER_DAY);
+    (open_sod..close_sod).contains(&sod)
 }
 
 /// Whether `ist_ns` lies in 09:15:00-15:30:00 of its day. O(1).
 #[must_use]
 pub fn in_session_ns(ist_ns: i64) -> bool {
-    let sod = ist_ns.div_euclid(NANOS_PER_SEC).rem_euclid(SECS_PER_DAY);
-    (SESSION_OPEN_SOD..SESSION_CLOSE_SOD).contains(&sod)
+    in_window_ns(ist_ns, SESSION_OPEN_SOD, SESSION_CLOSE_SOD)
 }
 
 /// Whether `ist_ns` lies in 09:15:00 to `FEED_WATCH_CLOSE_SOD` of its day: the stretch the
@@ -276,24 +288,21 @@ pub fn in_session_ns(ist_ns: i64) -> bool {
 /// (LF-6b review round 2, finding 4). O(1).
 #[must_use]
 pub fn in_feed_watch_ns(ist_ns: i64) -> bool {
-    let sod = ist_ns.div_euclid(NANOS_PER_SEC).rem_euclid(SECS_PER_DAY);
-    (SESSION_OPEN_SOD..FEED_WATCH_CLOSE_SOD).contains(&sod)
+    in_window_ns(ist_ns, SESSION_OPEN_SOD, FEED_WATCH_CLOSE_SOD)
 }
 
-/// The stretch a chain started at `now_ist_ns` cannot trust: from 09:15:00 of
-/// the day to the last second of any candle open at the start, when the start
-/// lies inside the session (strictly after 09:15:00); else `None`. Candles of
-/// `frames_secs` are cut from `grid_open_sod` (0: midnight; 09:15:00 with
-/// session bells). The next candle of each size is whole, so it is left alone.
-/// O(frames).
+/// [`chain_start_taint`] parameterized by `[open_sod, close_sod)` for Muhurat
+/// and special sessions. O(frames).
 #[must_use]
-pub fn chain_start_taint(
+pub(crate) fn chain_start_taint_in_window(
     now_ist_ns: i64,
     frames_secs: &[u32],
     grid_open_sod: i64,
+    open_sod: i64,
+    close_sod: i64,
 ) -> Option<(i64, i64)> {
-    let open_ns = session_open_ns(now_ist_ns);
-    if now_ist_ns <= open_ns || !in_session_ns(now_ist_ns) {
+    let open_ns = session_open_ns_at(now_ist_ns, open_sod);
+    if now_ist_ns <= open_ns || !in_window_ns(now_ist_ns, open_sod, close_sod) {
         return None;
     }
     let now_secs = now_ist_ns.div_euclid(NANOS_PER_SEC);
@@ -310,6 +319,27 @@ pub fn chain_start_taint(
         open_ns.div_euclid(NANOS_PER_SEC),
         now_secs.saturating_add(left).saturating_sub(1),
     ))
+}
+
+/// The stretch a chain started at `now_ist_ns` cannot trust: from 09:15:00 of
+/// the day to the last second of any candle open at the start, when the start
+/// lies inside the session (strictly after 09:15:00); else `None`. Candles of
+/// `frames_secs` are cut from `grid_open_sod` (0: midnight; 09:15:00 with
+/// session bells). The next candle of each size is whole, so it is left alone.
+/// O(frames).
+#[must_use]
+pub fn chain_start_taint(
+    now_ist_ns: i64,
+    frames_secs: &[u32],
+    grid_open_sod: i64,
+) -> Option<(i64, i64)> {
+    chain_start_taint_in_window(
+        now_ist_ns,
+        frames_secs,
+        grid_open_sod,
+        SESSION_OPEN_SOD,
+        SESSION_CLOSE_SOD,
+    )
 }
 
 /// Whether loss count `seq` is ahead of `last` (wrapping, 32 bits). O(1).
@@ -361,7 +391,7 @@ impl StreamWatch {
 
     /// The lower bound of a silence ending at or after `prev_ns`: the newest
     /// exchange second seen (lagging trades may still be missing) or the last
-    /// receipt second, whichever is earlier, never before 09:15:00. O(1).
+    /// receipt second, whichever is earlier, never before the session open. O(1).
     fn gap_lo(&self, prev_eff_ns: i64) -> i64 {
         let prev_secs = prev_eff_ns.div_euclid(NANOS_PER_SEC);
         if self.max_exchange_secs > 0 {
@@ -382,6 +412,27 @@ impl StreamWatch {
         in_session: bool,
         taints: &mut TaintRanges,
     ) {
+        self.on_tick_at(
+            drop_seq,
+            exchange_secs,
+            receipt_ist_ns,
+            in_session,
+            SESSION_OPEN_SOD,
+            taints,
+        );
+    }
+
+    /// [`Self::on_tick`] anchored to the active day's `open_sod` (supports
+    /// Muhurat and special sessions). O(1).
+    pub(crate) fn on_tick_at(
+        &mut self,
+        drop_seq: u32,
+        exchange_secs: i64,
+        receipt_ist_ns: i64,
+        in_session: bool,
+        open_sod: i64,
+        taints: &mut TaintRanges,
+    ) {
         let receipt_secs = receipt_ist_ns.div_euclid(NANOS_PER_SEC);
         if seq_ahead(drop_seq, self.last_drop_seq) {
             self.note_drop(exchange_secs.max(receipt_secs), taints);
@@ -390,7 +441,7 @@ impl StreamWatch {
         if let Some(prev) = self.last_receipt_ns
             && in_session
         {
-            let prev_eff = prev.max(session_open_ns(receipt_ist_ns));
+            let prev_eff = prev.max(session_open_ns_at(receipt_ist_ns, open_sod));
             if receipt_ist_ns.saturating_sub(prev_eff) >= FEED_GAP_NS {
                 // Exchange seconds the gap may have hidden trades in: from the
                 // newest second seen before it to this tick's second.
@@ -466,6 +517,25 @@ impl StreamWatch {
     /// last pass, tainting the wall-clock stretch when they disagree by more
     /// than [`CLOCK_STEP_NS`]. Returns whether a step was seen. O(1).
     pub fn on_pass(&mut self, wall_ist_ns: i64, mono_ns: i64, taints: &mut TaintRanges) -> bool {
+        self.on_pass_in_window(
+            wall_ist_ns,
+            mono_ns,
+            SESSION_OPEN_SOD,
+            FEED_WATCH_CLOSE_SOD,
+            taints,
+        )
+    }
+
+    /// [`Self::on_pass`] using the active day's `[open_sod, feed_watch_close_sod)`
+    /// feed-gap watch window (supports Muhurat and special sessions). O(1).
+    pub(crate) fn on_pass_in_window(
+        &mut self,
+        wall_ist_ns: i64,
+        mono_ns: i64,
+        open_sod: i64,
+        feed_watch_close_sod: i64,
+        taints: &mut TaintRanges,
+    ) -> bool {
         let wall_secs = wall_ist_ns.div_euclid(NANOS_PER_SEC);
         if let Some(lo) = self.drop_pending_lo.take() {
             taints.extend(
@@ -475,9 +545,9 @@ impl StreamWatch {
             );
         }
         if let Some(prev) = self.last_receipt_ns
-            && in_feed_watch_ns(wall_ist_ns)
+            && in_window_ns(wall_ist_ns, open_sod, feed_watch_close_sod)
         {
-            let prev_eff = prev.max(session_open_ns(wall_ist_ns));
+            let prev_eff = prev.max(session_open_ns_at(wall_ist_ns, open_sod));
             if wall_ist_ns.saturating_sub(prev_eff) >= FEED_GAP_NS {
                 let lo = self.gap_lo(prev_eff);
                 if self.gap_open_lo.is_some() {

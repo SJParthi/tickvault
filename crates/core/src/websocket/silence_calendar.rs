@@ -164,6 +164,14 @@ fn unpack_day_schedule(stored: u64, key: u64) -> Option<DaySchedule> {
     Some(DaySchedule { trading, muhurat })
 }
 
+#[inline]
+const fn ist_day_and_secs_from_unix(unix_secs: i64) -> (i64, u32) {
+    let ist_secs = unix_secs.saturating_add(IST_UTC_OFFSET_SECONDS_I64);
+    let day = ist_secs.div_euclid(SECONDS_PER_DAY as i64);
+    let sod = ist_secs.rem_euclid(SECONDS_PER_DAY as i64) as u32;
+    (day, sod)
+}
+
 #[cfg(test)]
 thread_local! {
     /// Per-test calendar, so a test can model a holiday without touching
@@ -175,6 +183,8 @@ thread_local! {
     /// Per-test stand-in for [`market_is_streaming`], so a test never reads
     /// the process-wide activity register other tests write.
     static TEST_STREAMING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Per-test wall-clock override in unix seconds for deterministic day/break tests.
+    static TEST_UNIX_SECS: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
 }
 
 /// Installs the trading calendar the frame-silence gate consults. The first
@@ -193,25 +203,59 @@ fn install_calendar_in(
     cell.set(calendar).is_ok()
 }
 
-/// Returns the effective IST clock and optional Muhurat window the
-/// frame-silence gate reads now (O(1) single-atomic cache lookup, zero alloc).
+#[inline]
+fn now_unix_secs() -> i64 {
+    #[cfg(test)]
+    if let Some(secs) = TEST_UNIX_SECS.with(std::cell::Cell::get) {
+        return secs;
+    }
+    chrono::Utc::now().timestamp()
+}
+
+/// Current IST day number derived from a single wall-clock read.
 #[must_use]
-pub fn session_clock_now() -> SessionClock {
-    let unix_secs = chrono::Utc::now().timestamp();
-    let secs_of_day = tickvault_common::market_hours::now_ist_secs_of_day();
+pub(crate) fn current_ist_day() -> i64 {
+    ist_day_and_secs_from_unix(now_unix_secs()).0
+}
+
+/// Resolves the effective session clock for a single `unix_secs` instant.
+/// A configured drill break returns [`SessionClock::ZERO`] unconditionally
+/// before `override_on_evidence`, so stale/stray ticks during an intentional
+/// two-part break can never reopen the silence gate.
+fn resolve_session_clock(
+    unix_secs: i64,
+    secs_of_day: u32,
+    calendar: Option<&TradingCalendar>,
+    cache: &AtomicU64,
+    streaming: impl FnOnce() -> bool,
+) -> SessionClock {
+    if calendar.is_some_and(|c| c.in_session_break_at(unix_secs)) {
+        return SessionClock::ZERO;
+    }
+    let clock = session_clock_at(unix_secs, secs_of_day, calendar, cache);
+    let secs = override_on_evidence(clock.secs_of_day, secs_of_day, streaming);
+    SessionClock {
+        secs_of_day: secs,
+        muhurat_window: clock.muhurat_window,
+    }
+}
+
+/// Returns the effective IST clock (with optional Muhurat window) AND the
+/// IST day number derived from the SAME wall-clock read (O(1), zero alloc).
+#[must_use]
+pub(crate) fn session_clock_and_day_now() -> (SessionClock, i64) {
+    let unix_secs = now_unix_secs();
+    let (ist_day, secs_of_day) = ist_day_and_secs_from_unix(unix_secs);
     #[cfg(test)]
     if let Some(clock) = TEST_CALENDAR.with(|cell| {
         cell.borrow().as_ref().map(|calendar| {
-            TEST_VERDICT
-                .with(|cache| session_clock_at(unix_secs, secs_of_day, Some(calendar), cache))
+            let streaming = TEST_STREAMING.with(std::cell::Cell::get);
+            TEST_VERDICT.with(|cache| {
+                resolve_session_clock(unix_secs, secs_of_day, Some(calendar), cache, || streaming)
+            })
         })
     }) {
-        let streaming = TEST_STREAMING.with(std::cell::Cell::get);
-        let secs = override_on_evidence(clock.secs_of_day, secs_of_day, || streaming);
-        return SessionClock {
-            secs_of_day: secs,
-            muhurat_window: clock.muhurat_window,
-        };
+        return (clock, ist_day);
     }
     // A market-wide halt we are told to sit out reads like a shut market: a
     // redial for silence alone would only drop a healthy socket. The ping
@@ -220,27 +264,31 @@ pub fn session_clock_now() -> SessionClock {
     if tickvault_common::market_halt::SWITCH
         .pauses_silence_checks(unix_secs.saturating_add(IST_UTC_OFFSET_SECONDS_I64))
     {
-        return SessionClock::ZERO;
+        return (SessionClock::ZERO, ist_day);
     }
-    let clock = session_clock_at(
+    let clock = resolve_session_clock(
         unix_secs,
         secs_of_day,
         CALENDAR.get().map(AsRef::as_ref),
         &DAY_VERDICT,
+        || {
+            let now_wall_ms =
+                tickvault_storage::ws_frame_spill::receipt_nanos_from(std::time::Instant::now())
+                    / 1_000_000;
+            market_is_streaming(
+                now_wall_ms,
+                &super::pool_supervisor::snapshot_frame_activity(),
+            )
+        },
     );
-    let secs = override_on_evidence(clock.secs_of_day, secs_of_day, || {
-        let now_wall_ms =
-            tickvault_storage::ws_frame_spill::receipt_nanos_from(std::time::Instant::now())
-                / 1_000_000;
-        market_is_streaming(
-            now_wall_ms,
-            &super::pool_supervisor::snapshot_frame_activity(),
-        )
-    });
-    SessionClock {
-        secs_of_day: secs,
-        muhurat_window: clock.muhurat_window,
-    }
+    (clock, ist_day)
+}
+
+/// Returns the effective IST clock and optional Muhurat window the
+/// frame-silence gate reads now (O(1) single-atomic cache lookup, zero alloc).
+#[must_use]
+pub fn session_clock_now() -> SessionClock {
+    session_clock_and_day_now().0
 }
 
 /// The IST seconds-of-day the frame-silence gate reads now: the wall clock
@@ -819,9 +867,9 @@ mod tests {
         let _guard = TestCalendarGuard::install(calendar_with_holidays(&[today_ist().as_str()]));
         let _streaming = StreamingGuard;
         TEST_STREAMING.with(|s| s.set(true));
-        let before = tickvault_common::market_hours::now_ist_secs_of_day();
+        let before = ist_day_and_secs_from_unix(chrono::Utc::now().timestamp()).1;
         let secs = session_secs_of_day_now();
-        let after = tickvault_common::market_hours::now_ist_secs_of_day();
+        let after = ist_day_and_secs_from_unix(chrono::Utc::now().timestamp()).1;
         assert!(
             (before..=after).contains(&secs) || after < before,
             "the real time of day ({secs}), not the holiday midnight"
@@ -844,5 +892,290 @@ mod tests {
             ),
             "a close code is acted on as on any other day"
         );
+    }
+
+    #[test]
+    fn test_wave42_silence_calendar_drill_break_and_gap_peak_day_reset() {
+        use crate::websocket::pool_supervisor::frame_gap_peak_secs;
+        use tickvault_common::special_days::{
+            SpecialDayEntry, SpecialDayKind, SpecialSessionsConfig,
+        };
+
+        struct TestHooksGuard;
+        impl Drop for TestHooksGuard {
+            fn drop(&mut self) {
+                TEST_STREAMING.with(|s| s.set(false));
+                TEST_UNIX_SECS.with(|s| s.set(None));
+            }
+        }
+        let _hooks = TestHooksGuard;
+
+        // 1. Single-clock midnight derivation never splits day and secs_of_day across a boundary.
+        let before_midnight = HOLIDAY_10AM_UNIX - 10 * 3600 - 1; // 2026-10-19 23:59:59 IST
+        let (day_before, sod_before) = ist_day_and_secs_from_unix(before_midnight);
+        let (day_at, sod_at) = ist_day_and_secs_from_unix(before_midnight + 1);
+        assert_eq!(sod_before, 86_399);
+        assert_eq!(sod_at, 0);
+        assert_eq!(day_at, day_before + 1);
+
+        // 2. Drill break returns SessionClock::ZERO even when streaming evidence is true.
+        let cfg = TradingConfig {
+            market_open_time: "09:00:00".to_string(),
+            market_close_time: "15:30:00".to_string(),
+            order_cutoff_time: "15:29:00".to_string(),
+            data_collection_start: "09:00:00".to_string(),
+            data_collection_end: "15:30:00".to_string(),
+            timezone: "Asia/Kolkata".to_string(),
+            max_orders_per_second: 10,
+            nse_holidays: vec![],
+            muhurat_trading_dates: vec![tickvault_common::config::MuhuratTradingEntry {
+                date: "2026-05-16".to_string(),
+                name: "Drill".to_string(),
+                session_start_ist: "09:15".to_string(),
+                session_end_ist: "12:30".to_string(),
+            }],
+            nse_mock_trading_dates: vec![],
+        };
+        let special = SpecialSessionsConfig {
+            days: vec![SpecialDayEntry {
+                date: "2026-05-16".to_string(),
+                kind: SpecialDayKind::Drill,
+                circular: "NSE/TEST".to_string(),
+                break_start_ist: "10:00".to_string(),
+                break_end_ist: "11:30".to_string(),
+            }],
+            ..SpecialSessionsConfig::default()
+        };
+        let calendar = TradingCalendar::from_config(&cfg)
+            .and_then(|c| c.with_special_days(&special))
+            .expect("drill calendar builds");
+        let _cal_guard = TestCalendarGuard::install(calendar);
+
+        let drill_midnight_utc = chrono::NaiveDate::from_ymd_opt(2026, 5, 16)
+            .and_then(|d| d.and_hms_opt(0, 0, 0))
+            .expect("date")
+            .and_utc()
+            .timestamp()
+            - IST_UTC_OFFSET_SECONDS_I64;
+        let monday_midnight_utc = drill_midnight_utc + 2 * 86_400; // 2026-05-18 (Monday)
+
+        // During break (10:30 IST = 37_800), streaming = true must STILL yield SessionClock::ZERO.
+        TEST_STREAMING.with(|s| s.set(true));
+        TEST_UNIX_SECS.with(|s| s.set(Some(drill_midnight_utc + 37_800)));
+        assert_eq!(
+            session_clock_now(),
+            SessionClock::ZERO,
+            "drill break must not be overridden by streaming evidence"
+        );
+        TEST_STREAMING.with(|s| s.set(false));
+
+        // 3. ConnectionSupervisor gap_peak_ms persists across same-IST-day drill break close->reopen
+        //    and resets only on a strictly newer IST day rollover.
+        let slot_idx = 26_u8;
+        let (mut sup, t0) = live_supervisor(DhanEndpointType::MainFeed, slot_idx);
+
+        // Part 1 open (09:30 IST = 34_200): establish a 6s frame gap peak.
+        TEST_UNIX_SECS.with(|s| s.set(Some(drill_midnight_utc + 34_200)));
+        assert_eq!(sup.poll(t0), SupervisorAction::Continue);
+        let _ = sup.on_event(ConnEvent::FrameReceived, t0 + Duration::from_secs(1));
+        let _ = sup.on_event(ConnEvent::FrameReceived, t0 + Duration::from_secs(7));
+        assert_eq!(
+            frame_gap_peak_secs(slot_idx),
+            Some(6),
+            "part 1 peak recorded"
+        );
+
+        // Enter drill break (10:30 IST = 37_800): confirmed window closes.
+        TEST_UNIX_SECS.with(|s| s.set(Some(drill_midnight_utc + 37_800)));
+        assert_eq!(
+            sup.poll(t0 + Duration::from_secs(8)),
+            SupervisorAction::Continue
+        );
+        assert_eq!(
+            frame_gap_peak_secs(slot_idx),
+            Some(6),
+            "peak preserved while break is active"
+        );
+
+        // Part 2 reopens on the SAME IST day (11:45 IST = 42_300): peak must NOT reset!
+        TEST_UNIX_SECS.with(|s| s.set(Some(drill_midnight_utc + 42_300)));
+        assert_eq!(
+            sup.poll(t0 + Duration::from_secs(9)),
+            SupervisorAction::Continue
+        );
+        assert_eq!(
+            frame_gap_peak_secs(slot_idx),
+            Some(6),
+            "same-IST-day drill reopen must not wipe gap_peak_ms"
+        );
+
+        // Next trading day (Monday 09:30 IST): IST day strictly advances -> peak resets to 0.
+        TEST_UNIX_SECS.with(|s| s.set(Some(monday_midnight_utc + 34_200)));
+        assert_eq!(
+            sup.poll(t0 + Duration::from_secs(10)),
+            SupervisorAction::Continue
+        );
+        assert_eq!(
+            frame_gap_peak_secs(slot_idx),
+            Some(0),
+            "new IST day must reset gap_peak_ms"
+        );
+
+        // Establish a 4s peak on Monday, then step clock backward to Sunday (1 day earlier):
+        // backward day step must NOT wipe Monday's peak.
+        let _ = sup.on_event(ConnEvent::FrameReceived, t0 + Duration::from_secs(11));
+        let _ = sup.on_event(ConnEvent::FrameReceived, t0 + Duration::from_secs(15));
+        assert_eq!(frame_gap_peak_secs(slot_idx), Some(4));
+        TEST_UNIX_SECS.with(|s| s.set(Some(drill_midnight_utc + 42_300)));
+        assert_eq!(
+            sup.poll(t0 + Duration::from_secs(16)),
+            SupervisorAction::Continue
+        );
+        assert_eq!(
+            frame_gap_peak_secs(slot_idx),
+            Some(4),
+            "backward IST day step must not reset gap_peak_ms"
+        );
+    }
+
+    /// Kills live mutation run 51614247606 missed mutants on
+    /// `DhanFeedSocket::last_close_detail` (`None` -> `Some("")` / `Some("xyzzy")`).
+    #[test]
+    fn test_wave42_dhan_feed_socket_default_last_close_detail_is_none() {
+        use crate::websocket::pool_supervisor::{
+            DhanFeedSocket, SocketEvent, SocketFailure, SubscribeInstrument, WriteTicket,
+        };
+        use bytes::Bytes;
+
+        struct DefaultDetailSocket;
+
+        impl DhanFeedSocket for DefaultDetailSocket {
+            async fn connect(&mut self) -> Result<(), SocketFailure> {
+                Ok(())
+            }
+            fn write_generation(&self) -> u64 {
+                1
+            }
+            fn send_subscribe(&mut self, _batch: &[SubscribeInstrument]) -> WriteTicket {
+                WriteTicket::resolved(1, Ok(()))
+            }
+            fn send_ping(&mut self) -> WriteTicket {
+                WriteTicket::resolved(1, Ok(()))
+            }
+            async fn recv(&mut self) -> SocketEvent {
+                SocketEvent::KeepAlive
+            }
+            async fn close<F>(&mut self, _on_frame: F) -> Option<DisconnectCode>
+            where
+                F: FnMut(Bytes) + Send,
+            {
+                None
+            }
+            fn take_owed_close(&mut self) -> Option<DisconnectCode> {
+                None
+            }
+        }
+
+        let socket = DefaultDetailSocket;
+        assert_eq!(socket.last_close_detail(), None);
+        assert_eq!(socket.last_dial_failure_reason(), "unknown");
+    }
+
+    /// Red-Team Chaos #H3: a backward NTP clock step (> SIBLING_FUTURE_SKEW_MS)
+    /// must escape both `poll_with` confirmed spacing and
+    /// `request_data_silence_redial_in` cooldown instead of locking out redials
+    /// for the size of the backward jump.
+    #[test]
+    fn test_wave42_chaos_h3_backward_ntp_step_escapes_silence_redial_lockout() {
+        use crate::websocket::pool_supervisor::{
+            CONFIRMED_SPACING_KINDS, DataSilenceRefusal, FrameSilenceFastPath, GHOST_REDIAL_SLOTS,
+            MAIN_FEED_CONFIRMED_MIN_HELD, SIBLING_FUTURE_SKEW_MS, SiblingEvidence, SilenceInputs,
+            request_data_silence_redial_in,
+        };
+        use std::sync::atomic::AtomicI64;
+
+        // Part 1: `request_data_silence_redial_in` cooldown escape on backward NTP step.
+        let pending: [AtomicU64; GHOST_REDIAL_SLOTS] =
+            [const { AtomicU64::new(0) }; GHOST_REDIAL_SLOTS];
+        let last: [AtomicI64; GHOST_REDIAL_SLOTS] =
+            [const { AtomicI64::new(0) }; GHOST_REDIAL_SLOTS];
+        let base_ms: i64 = 1_800_000_000_000;
+        assert_eq!(
+            request_data_silence_redial_in(&pending, &last, 10, base_ms, false, 1),
+            Ok(())
+        );
+        // Simulate connection task taking the pending request.
+        pending[10].store(0, Ordering::Release);
+        // Within future skew tolerance (-5_000 ms): still CoolingDown.
+        assert_eq!(
+            request_data_silence_redial_in(
+                &pending,
+                &last,
+                10,
+                base_ms - SIBLING_FUTURE_SKEW_MS,
+                false,
+                2
+            ),
+            Err(DataSilenceRefusal::CoolingDown)
+        );
+        // Backward NTP jump past skew tolerance: escapes CoolingDown and updates `last`.
+        let stepped_back_ms = base_ms - SIBLING_FUTURE_SKEW_MS - 1;
+        assert_eq!(
+            request_data_silence_redial_in(&pending, &last, 10, stepped_back_ms, false, 2),
+            Ok(())
+        );
+        assert_eq!(last[10].load(Ordering::Relaxed), stepped_back_ms);
+
+        // Part 2: `ConnectionSupervisor::poll_with` confirmed spacing escape on backward NTP step.
+        let (mut sup, t0) = live_supervisor(DhanEndpointType::MainFeed, 0);
+        sup.set_frame_silence_gate(FrameSilenceGate::AlwaysOn);
+        sup.set_silence_evidence(SiblingEvidence::Pool);
+        sup.set_fast_path(FrameSilenceFastPath::Act);
+        sup.set_held_instruments(MAIN_FEED_CONFIRMED_MIN_HELD);
+        // First frame marks socket healthy; then stay silent past confirmed threshold (60 s)
+        // while keeping transport alive via keepalive pings.
+        let _ = sup.on_event(ConnEvent::FrameReceived, t0);
+        let mut at = t0;
+        for _ in 0..4 {
+            at += Duration::from_secs(20);
+            let _ = sup.on_event(ConnEvent::KeepAliveReceived, at);
+        }
+        // `at` is now t0 + 80 s (past 60 s confirmed threshold, below 300 s fallback).
+        let spacing: [AtomicI64; CONFIRMED_SPACING_KINDS] =
+            [AtomicI64::new(base_ms), AtomicI64::new(0)];
+        let make_stamps = |now_ms: i64| {
+            let mut stamps = [0_i64; GHOST_REDIAL_SLOTS];
+            // Two live MainFeed siblings (global indices 1 and 2).
+            stamps[1] = now_ms - 1_000;
+            stamps[2] = now_ms - 1_000;
+            stamps
+        };
+
+        // Within skew (-SIBLING_FUTURE_SKEW_MS): spacing slot still holds -> Continue.
+        let skew_ms = base_ms - SIBLING_FUTURE_SKEW_MS;
+        let act_skew = sup.poll_with(at, || SilenceInputs {
+            wall_ms: skew_ms,
+            overflow_or_halted: false,
+            stamps: make_stamps(skew_ms),
+            spacing: &spacing,
+        });
+        assert_eq!(
+            act_skew,
+            SupervisorAction::Continue,
+            "within skew tolerance spacing must still hold"
+        );
+
+        // Beyond backward NTP step (-SIBLING_FUTURE_SKEW_MS - 1): escapes lockout and redials!
+        let act_step = sup.poll_with(at, || SilenceInputs {
+            wall_ms: stepped_back_ms,
+            overflow_or_halted: false,
+            stamps: make_stamps(stepped_back_ms),
+            spacing: &spacing,
+        });
+        assert!(
+            matches!(act_step, SupervisorAction::SleepThenDial { .. }),
+            "backward NTP step must escape confirmed spacing lockout, got {act_step:?}"
+        );
+        assert_eq!(spacing[0].load(Ordering::Acquire), stepped_back_ms);
     }
 }

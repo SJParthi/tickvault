@@ -9240,6 +9240,15 @@ pub fn drain_main_feed_frame(
                     if !(frozen && ingest.prev_close().get(security_id, segment).is_some()) {
                         ingest.record_previous_close(security_id, segment, widened);
                     }
+                    if segment == tickvault_common::types::ExchangeSegment::IdxI
+                        && frame.connection_index != u8::MAX
+                    {
+                        crate::market_halt::INPUTS.note_previous_close(
+                            security_id,
+                            previous_close,
+                            received_at_nanos,
+                        );
+                    }
                 }
             }
             Ok(ParsedFrame::CasStock(ref cas)) => {
@@ -11351,8 +11360,10 @@ pub const fn session_open_utc_millis(now_millis: i64) -> i64 {
     const IST_OFFSET_MS: i64 = tickvault_common::constants::IST_UTC_OFFSET_SECONDS_I64 * 1_000;
     const OPEN_MS_OF_DAY: i64 = tickvault_common::constants::MARKET_OPEN_IST_NANOS / 1_000_000;
     let ist_ms = now_millis.saturating_add(IST_OFFSET_MS);
-    let day_start_ist = ist_ms - ist_ms.rem_euclid(DAY_MS);
-    day_start_ist + OPEN_MS_OF_DAY - IST_OFFSET_MS
+    let day_start_ist = ist_ms.saturating_sub(ist_ms.rem_euclid(DAY_MS));
+    day_start_ist
+        .saturating_add(OPEN_MS_OF_DAY)
+        .saturating_sub(IST_OFFSET_MS)
 }
 
 /// One slot's delivery age for the deaf-socket gauge (plan item PR54). Pure,
@@ -16819,7 +16830,7 @@ pub fn refold_wal_frames(
         tickvault_common::constants::IST_UTC_OFFSET_SECONDS,
     ));
     let ist_day_start = ist_now_secs.saturating_sub(ist_now_secs.rem_euclid(86_400));
-    let ist_day_start_secs = u32::try_from(ist_day_start).unwrap_or(0);
+    let ist_day_start_secs = u32::try_from(ist_day_start.max(0)).unwrap_or(u32::MAX);
     ingest
         .aggregator
         .seed_watermark_at_least(ist_day_start_secs);

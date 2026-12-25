@@ -345,6 +345,7 @@ pub async fn diagnose_refused_key(
         questdb_config.host, questdb_config.http_port
     );
     let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
         .timeout(std::time::Duration::from_secs(DIAGNOSE_TIMEOUT_SECS))
         .build()
     else {

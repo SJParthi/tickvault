@@ -161,10 +161,13 @@ impl ReadFailureState {
         if !self.book_dirty {
             return;
         }
-        if let Some(book) = self.book_path.as_deref() {
-            write_read_failure_book(book, &self.book_entries, &self.book_order);
+        let persisted = match self.book_path.as_deref() {
+            Some(book) => write_read_failure_book(book, &self.book_entries, &self.book_order),
+            None => true,
+        };
+        if persisted {
+            self.book_dirty = false;
         }
-        self.book_dirty = false;
     }
 
     fn is_non_empty(&self) -> bool {
@@ -366,14 +369,16 @@ fn write_read_failure_book(
     book: &Path,
     entries: &std::collections::HashMap<std::ffi::OsString, (u64, u32)>,
     order: &std::collections::VecDeque<(u64, std::ffi::OsString)>,
-) {
+) -> bool {
     if entries.is_empty() {
-        if let Err(err) = std::fs::remove_file(book)
-            && err.kind() != std::io::ErrorKind::NotFound
-        {
-            debug!(book = ?book, error = %err, "WAL replay read-failure book: remove failed");
+        match std::fs::remove_file(book) {
+            Ok(()) => return true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(err) => {
+                debug!(book = ?book, error = %err, "WAL replay read-failure book: remove failed");
+                return false;
+            }
         }
-        return;
     }
     let count = entries.len().min(SEGMENT_READ_FAILURES_MAX);
     let mut text = String::with_capacity(count * 48); // APPROVED: boot replay error path, bounded book
@@ -413,7 +418,9 @@ fn write_read_failure_book(
             "WAL replay read-failure book could not be written; a failing segment's \
              attempts are counted in this process only (more retries, never fewer)"
         );
+        return false;
     }
+    true
 }
 
 /// Counts and logs one failed staging step of a replay pass (K2). The segment
@@ -642,5 +649,38 @@ mod b1_review5_tests {
 
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn test_wave42_chaos_m2_book_dirty_stays_true_on_write_failure() {
+        let dir = temp_wal_dir("chaos-m2-dirty");
+        let blocker = dir.join("not-a-dir");
+        std::fs::write(&blocker, b"x").expect("write blocker");
+        let unwritable_book = blocker.join(READ_FAILURE_BOOK_FILE);
+
+        let mut state = ReadFailureState {
+            book_path: Some(unwritable_book),
+            ..Default::default()
+        };
+        assert!(state.upsert_book_entry(std::ffi::OsStr::new("seg-a.wal"), 1));
+        state.book_dirty = true;
+        state.flush_book_if_dirty();
+        assert!(
+            state.book_dirty,
+            "Chaos M2: book_dirty must stay true when write_read_failure_book fails"
+        );
+
+        let writable_book = dir.join(READ_FAILURE_BOOK_FILE);
+        state.book_path = Some(writable_book.clone());
+        state.flush_book_if_dirty();
+        assert!(
+            !state.book_dirty,
+            "book_dirty clears only after write_read_failure_book succeeds"
+        );
+        assert_eq!(
+            read_failure_book(&writable_book),
+            vec![(std::ffi::OsString::from("seg-a.wal"), 1)]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -32,13 +32,20 @@ pipeline                 = 100          # <100ns per tick — matches pipeline/b
 # Criterion IDs are unchanged — only the methods measured moved to the segment-aware
 # accessors after the id-only ones were deleted.
 registry_get             = 50           # <50ns  — matches registry/get_hit, registry/get_miss (HashMap O(1) composite lookup)
-token_real_handle        = 150          # <150ns per single read, clock pair included (20-48ns of it) — matches token_real_handle/load: the auth TokenHandle holding a TokenState, one read per timed sample (2026-12-24). Not measured yet; the read itself is budgeted at 50ns below
+registry_contains_hit    = 50           # <50ns  — matches registry/contains_hit (Wave 42, run 51750800124)
+token_real_handle        = 150          # <150ns per single read, clock pair included — matches token_real_handle/load: the auth TokenHandle holding a TokenState, one read per timed sample (2026-12-24; measured run 51750800124: Criterion median 12ns, per-call p99 41ns; the batched read itself is budgeted at 50ns below)
 token_handle             = 50           # <50ns  — matches token_handle/load (arc-swap hot-path read)
 # f32_to_f64_clean budget removed in the stage-2 dead-WS sweep (2026-07-17):
 # its Criterion bench lived in the deleted crates/storage/benches/
 # tick_persistence.rs (the dead tick chain). The primitive itself is
 # unchanged in tickvault_common::price_precision (unit + wiring tested).
 ws_reader_frame_handle   = 1000         # <1μs  — the socket read path per frame (plan ITEM DT, 2026-10-30; was 5000): classify_frame + note_depth200_frame + WalRingSink::accept (receipt stamp, sequence, WAL hand-off to a real writer, ring budget, ring push), consumer awake. Measured median 255 ns (x86 dev VM). Excludes the wake of a PARKED drain (a futex/eventfd syscall, ~18 μs on the dev VM), measured by crates/core/tests/socket_to_wal_tail_harness.rs; spaced p50/p99 in socket_read_in_memory_harness.rs.
+# Wave 42 (2026-12-25): individual ws_reader sub-stage benches (run 51750800124)
+ws_reader_classify_frame = 50           # <50ns  — matches ws_reader/classify_frame (measured 4ns)
+ws_reader_next_frame_seq = 150          # <150ns — matches ws_reader/next_frame_seq (measured 30ns)
+ws_reader_receipt_stamp  = 150          # <150ns — matches ws_reader/receipt_stamp (measured 26ns)
+ws_reader_ring_push      = 150          # <150ns — matches ws_reader/ring_push (measured 24ns)
+ws_reader_wal_append     = 150          # <150ns — matches ws_reader/wal_append (measured 23ns)
 # tick_gap_record_tick_steady_state / tick_gap_scan_gaps_full_universe budgets
 # removed in PR-C3 (2026-07-14) with the deleted tick-gap detector
 # (operator Q4-ii 2026-07-13).
@@ -71,6 +78,7 @@ moneyness = 50                           # <50ns — matches moneyness/classify 
 
 # Trading crate — OMS
 oms_state_transition     = 100          # <100ns — matches oms/state_transition
+oms_invalid_transition   = 100          # <100ns — matches oms/invalid_transition (Wave 42, measured 2ns in run 51750800124; closes [elements] entry)
 
 
 # Trading crate — Wave 7-A4 BarCache budget key RETIRED (dead live-WS sweep
@@ -163,6 +171,7 @@ order_path               = 1000         # <1us per step — matches order_path/*
 
 # Common crate
 is_trading_day           = 50           # <50ns  — matches calendar/is_trading_day
+calendar_is_holiday      = 50           # <50ns  — matches calendar/is_holiday (Wave 42, run 51750800124)
 config_toml_load         = 10000000     # <10ms = 10,000,000ns — matches config/toml_load
 
 # Storage crate — the sealed-candle path (owner directive 2026-10-30: every

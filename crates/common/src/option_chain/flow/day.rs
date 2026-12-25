@@ -155,11 +155,23 @@ impl FlowDay {
         if entries.is_empty() {
             return out;
         }
+        entries.sort_unstable_by_key(|e| e.key);
+        entries.dedup_by(|dup, dst| {
+            if dup.key != dst.key {
+                return false;
+            }
+            if dup.last_paise.is_some() {
+                dst.last_paise = dup.last_paise;
+            }
+            dst.flow.buyer = dst.flow.buyer.saturating_add(dup.flow.buyer);
+            dst.flow.seller = dst.flow.seller.saturating_add(dup.flow.seller);
+            dst.flow.not_known = dst.flow.not_known.saturating_add(dup.flow.not_known);
+            true
+        });
         if out.kept.saturating_add(entries.len()) > max_kept {
             out.full = true;
             return out;
         }
-        entries.sort_unstable_by_key(|e| e.key);
         out.kept += entries.len();
         for e in &entries {
             out.total.add(e.flow);
@@ -324,5 +336,35 @@ mod tests {
         // The next morning yesterday is gone before the first trade.
         let next = day.with(&quiet(1_440 - 40), MAX_KEPT);
         assert_eq!(next, FlowDay::default());
+    }
+
+    #[test]
+    fn test_wave42_duplicate_keys_are_coalesced_before_capacity_check() {
+        let mut no_price_dup = row(7, 10_000, 10, 5, 2);
+        no_price_dup.last_paise = None;
+        let rows = vec![
+            row(7, 10_005, 20, 3, 1),
+            row(9, 5_000, 4, 1, 0),
+            no_price_dup,
+            row(7, 10_020, 30, 7, 4),
+        ];
+        // Three rows share key (7, 2) and one row has key (9, 2), so coalescing
+        // yields 2 unique entries, fitting tightly under max_kept = 2.
+        let day = FlowDay::default().with(&picture(0, rows), 2);
+        assert!(!day.is_full(), "coalesced count (2) must fit in max_kept=2");
+        let line7 = day.line_of(7, 2);
+        assert_eq!(line7.len(), 1, "one coalesced point per minute");
+        // buyer = 20+10+30 = 60, seller = 3+5+7 = 15, running = 45
+        assert_eq!(line7[0].running, Some(45));
+        assert!(
+            matches!(line7[0].last_paise, Some(10_005 | 10_020)),
+            "last_paise retains a non-empty price across duplicate rows: {:?}",
+            line7[0].last_paise
+        );
+        let line9 = day.line_of(9, 2);
+        assert_eq!(line9.len(), 1);
+        assert_eq!(line9[0].running, Some(3));
+        let total = day.total();
+        assert_eq!((total.buyer, total.seller, total.not_known), (64, 16, 7));
     }
 }

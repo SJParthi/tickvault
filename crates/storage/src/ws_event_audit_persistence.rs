@@ -157,6 +157,7 @@ pub async fn ensure_ws_event_audit_table(questdb_config: &QuestDbConfig) -> bool
     );
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(QUESTDB_DDL_TIMEOUT_SECS))
+        .no_proxy()
         .build()
     {
         Ok(c) => c,
@@ -402,7 +403,7 @@ impl WsEventAuditWriter {
 
     /// Points this writer's disk tier at `dir` (tests).
     #[cfg(test)]
-    fn with_spill_dir(mut self, dir: &std::path::Path) -> Self {
+    pub(crate) fn with_spill_dir(mut self, dir: &std::path::Path) -> Self {
         self.spill = Some(AuditSpill::in_dir(SPILL_TABLE, dir.to_path_buf()));
         self
     }
@@ -518,11 +519,40 @@ impl WsEventAuditWriter {
     ///
     /// # Errors
     /// `Err` when disconnected or the HTTP flush fails — including a
-    /// SERVER-SIDE reject, which the HTTP ACK surfaces (TCP never did). Rows
-    /// stay buffered; the consumer's AUDIT-WS-01 arm pages.
+    /// SERVER-SIDE reject, which the HTTP ACK surfaces (TCP never did) — or
+    /// when WAL is suspect and the disk tier refuses the batch. Rows stay
+    /// buffered; the consumer's AUDIT-WS-01 arm pages.
     pub fn flush(&mut self) -> Result<()> {
+        self.flush_with_watermark(crate::wal_applied_watermark::applied_watermark())
+    }
+
+    pub(crate) fn flush_with_watermark(
+        &mut self,
+        wm: &crate::wal_applied_watermark::AppliedWatermark,
+    ) -> Result<()> {
         if self.pending == 0 {
             return Ok(());
+        }
+        let pre_episode = wm.suspect_episode_count();
+        if wm.is_sink_suspect() {
+            if spill_buffered_rows(self.spill.as_ref(), &mut self.buffer, &mut self.pending) {
+                return Ok(());
+            }
+            let dropped = crate::ilp_overflow::discard_if_overflowing(
+                &mut self.buffer,
+                &mut self.pending,
+                "ws_event_audit",
+            );
+            if dropped > 0 {
+                anyhow::bail!(
+                    "ws_event_audit: QuestDB WAL sink is suspect and the disk tier refused the \
+                     batch; {}",
+                    crate::ilp_overflow::flush_failure_context("ws_event_audit ILP flush", dropped)
+                );
+            }
+            anyhow::bail!(
+                "ws_event_audit: QuestDB WAL sink is suspect and the disk tier refused the batch"
+            );
         }
         let Some(sender) = self.sender.as_mut() else {
             let saved = spill_when_full(self.spill.as_ref(), &mut self.buffer, &mut self.pending);
@@ -545,6 +575,8 @@ impl WsEventAuditWriter {
             }
             anyhow::bail!("ws_event_audit: no ILP sender (QuestDB unreachable)");
         };
+        let rows = self.pending;
+        let saved_bytes = self.buffer.as_bytes().to_vec();
         if let Err(err) = sender.flush(&mut self.buffer) {
             let saved = spill_when_full(self.spill.as_ref(), &mut self.buffer, &mut self.pending);
             if saved > 0 {
@@ -566,8 +598,32 @@ impl WsEventAuditWriter {
                 crate::ilp_overflow::flush_failure_context("ws_event_audit ILP flush", dropped),
             ));
         }
-        self.pending = 0;
-        Ok(())
+        match crate::audit_spill::confirm_or_rescue_post_flush_on(
+            self.spill.as_ref(),
+            wm,
+            pre_episode,
+            &saved_bytes,
+            rows,
+        ) {
+            Ok(_) => {
+                self.pending = 0;
+                Ok(())
+            }
+            Err(()) => {
+                let dropped = std::mem::take(&mut self.pending);
+                if dropped > 0 {
+                    metrics::counter!(
+                        crate::ilp_overflow::PENDING_DISCARDED_COUNTER,
+                        "table" => WS_EVENT_AUDIT_TABLE
+                    )
+                    .increment(dropped as u64);
+                }
+                anyhow::bail!(
+                    "ws_event_audit: QuestDB WAL turned suspect mid-flush and the disk tier \
+                     refused the batch — {dropped} pending row(s) not confirmed"
+                );
+            }
+        }
     }
 }
 

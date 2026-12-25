@@ -192,7 +192,7 @@ pub fn ended_month_payload(
             "BUDGET NOTICE FOR AN ENDED MONTH\n\
              The notice is about {notice_month}; it is now {current_month} (UTC billing months).\n\
              Instance {instance_id} was NOT stopped by this notice.\n\
-             The hourly budget check still watches {current_month} and, from the 3rd on,\n\
+             The hourly budget check still watches {current_month} and, from the 4th on,\n\
              stops the server if this month's spend reaches the stop line.\n\
              \n\
              Notice:\n{budget_context}"
@@ -842,19 +842,19 @@ mod tests {
 
     #[test]
     fn test_notice_published_at_and_notice_for_an_ended_month() {
-        let now = utc(2026, 12, 3, 0);
+        let now = utc(2026, 12, 4, 0);
         assert_eq!(
-            notice_published_at(&notice("2026-12-02T23:00:00.000Z"), now),
-            utc(2026, 12, 2, 23)
+            notice_published_at(&notice("2026-12-03T23:00:00.000Z"), now),
+            utc(2026, 12, 3, 23)
         );
         assert_eq!(notice_published_at(&json!({}), now), now);
         assert_eq!(notice_published_at(&notice("garbage"), now), now);
         assert_eq!(
-            notice_published_at(&notice("2026-12-03T01:00:00.000Z"), now),
+            notice_published_at(&notice("2026-12-04T01:00:00.000Z"), now),
             now
         );
-        // The first 48 hours belong to the month that just ended.
-        let last_hour = utc(2026, 12, 2, 23);
+        // The first 72 hours (UTC days 1–3) belong to the month that just ended.
+        let last_hour = utc(2026, 12, 3, 23);
         assert_eq!(
             notice_for_an_ended_month(last_hour, last_hour).as_deref(),
             Some("2026-11")
@@ -869,6 +869,7 @@ mod tests {
         assert!(p.subject.len() <= SNS_SUBJECT_MAX);
         assert!(p.message.contains("about 2026-12; it is now 2027-01"));
         assert!(p.message.contains("Instance i-1 was NOT stopped"));
+        assert!(p.message.contains("from the 4th on"));
         assert!(p.message.ends_with("ctx"));
     }
 }

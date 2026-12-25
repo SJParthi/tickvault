@@ -256,6 +256,7 @@ pub(crate) async fn run_ensure_statements(
         questdb_config.host, questdb_config.http_port
     );
     let client = match reqwest::Client::builder()
+        .no_proxy()
         .timeout(std::time::Duration::from_secs(QUESTDB_DDL_TIMEOUT_SECS))
         .build()
     {

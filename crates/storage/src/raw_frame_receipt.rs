@@ -45,7 +45,7 @@ use std::time::Duration;
 use tickvault_common::config::QuestDbConfig;
 use tickvault_common::constants::IST_UTC_OFFSET_NANOS;
 use tickvault_common::error_code::ErrorCode;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 use crate::partition_archive::{
     ArchiveOutcome, PartitionArchiveAuditRow, PartitionArchiveAuditWriter,
@@ -68,6 +68,10 @@ const RECEIPT_WRITE_INTERVAL_SECS: u64 = 60;
 
 /// Receipts refused because the queue was full. Local `/metrics` only.
 pub const RECEIPT_OVERFLOW_COUNTER: &str = "tv_raw_frame_receipt_overflow_total";
+
+/// Receipts dropped because encoding failed or QuestDB permanently rejected the
+/// individual row (HTTP 4xx). Local `/metrics` only.
+const RECEIPT_POISON_DROPPED_COUNTER: &str = "tv_raw_frame_receipt_poison_dropped_total";
 
 const READ_BUFFER_BYTES: usize = 256 * 1024;
 
@@ -322,27 +326,244 @@ pub(crate) fn take_waiting_for_test(segment_name: &str) -> Vec<ArchiveOutcome> {
     taken
 }
 
-/// Writes one batch; the rows go back to `waiting` when QuestDB does not
-/// acknowledge them. Returns how many landed.
+/// True when an ILP flush error looks like a transient server-side 5xx or 429
+/// outage rather than a permanent per-row 4xx rejection.
+fn is_likely_transient_server_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("500")
+        || lower.contains("502")
+        || lower.contains("503")
+        || lower.contains("504")
+        || lower.contains("429")
+        || lower.contains("internal server error")
+        || lower.contains("service unavailable")
+        || lower.contains("gateway timeout")
+        || lower.contains("too many requests")
+        || lower.contains("disk full")
+        || lower.contains("temporarily unavailable")
+}
+
+/// True when a `ServerFlushError` carries an explicit QuestDB 4xx / row-level
+/// rejection message so even a single-row batch can drop its poison pill
+/// instead of wedging the queue forever.
+fn is_explicit_4xx_row_rejection(msg: &str) -> bool {
+    if is_likely_transient_server_error(msg) {
+        return false;
+    }
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("line:")
+        || lower.contains("code: invalid")
+        || lower.contains("invalid")
+        || lower.contains("could not parse")
+        || lower.contains("malformed")
+        || lower.contains("bad row")
+        || lower.contains("bad line")
+        || lower.contains("cannot cast")
+        || lower.contains("400")
+        || lower.contains("422")
+        || lower.contains("poison")
+}
+
+/// True when `err` wraps a `questdb::Error` with `ErrorCode::ServerFlushError`
+/// and does not look like a transient 5xx / 429 response.
+fn is_candidate_row_rejection(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<questdb::Error>().is_some_and(|e| {
+        e.code() == questdb::ErrorCode::ServerFlushError
+            && !is_likely_transient_server_error(e.msg())
+    })
+}
+
+fn log_and_count_poison_row(
+    row: &PartitionArchiveAuditRow,
+    stage: &'static str,
+    err: &anyhow::Error,
+) {
+    metrics::counter!(RECEIPT_POISON_DROPPED_COUNTER).increment(1);
+    error!(
+        code = ErrorCode::StorageGap04S3ArchiveFailed.code_str(),
+        source = "raw_frame_receipt_poison",
+        stage,
+        partition_name = %row.partition_name,
+        outcome = row.outcome.as_str(),
+        error = %format!("{err:#}"),
+        "raw safe-log receipt row dropped as poison pill so remaining receipts are not blocked; \
+         S3 marker and object remain ground truth"
+    );
+}
+
+/// Writes one batch; rows go back to `waiting` on transient errors or WAL
+/// suspicion, while unencodable or server-rejected poison rows are isolated,
+/// logged, counted, and dropped so they cannot deadlock the queue. Returns how
+/// many rows landed.
 fn write_batch(
     waiting: &Mutex<Waiting>,
     writer: &mut PartitionArchiveAuditWriter,
 ) -> anyhow::Result<usize> {
+    write_batch_with_watermark(
+        waiting,
+        writer,
+        crate::wal_applied_watermark::applied_watermark(),
+    )
+}
+
+fn write_batch_with_watermark(
+    waiting: &Mutex<Waiting>,
+    writer: &mut PartitionArchiveAuditWriter,
+    wm: &crate::wal_applied_watermark::AppliedWatermark,
+) -> anyhow::Result<usize> {
+    if wm.is_sink_suspect() {
+        anyhow::bail!("raw_frame_receipt: QuestDB WAL sink is suspect — keeping receipts queued");
+    }
     let batch = waiting
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .take_batch();
-    let appended: anyhow::Result<()> = batch.iter().try_for_each(|row| writer.append_row(row));
-    match appended.and_then(|()| writer.flush()) {
-        Ok(()) => Ok(batch.len()),
+    if batch.is_empty() {
+        return Ok(0);
+    }
+
+    // Encode rows individually: PartitionArchiveAuditWriter::append_row rewinds
+    // its buffer marker on error, so skipping a single poison row leaves the
+    // rest of the batch intact.
+    let mut accepted = Vec::with_capacity(batch.len());
+    for row in batch {
+        match writer.append_row(&row) {
+            Ok(()) => accepted.push(row),
+            Err(err) => log_and_count_poison_row(&row, "encode", &err),
+        }
+    }
+    if accepted.is_empty() {
+        return Ok(0);
+    }
+
+    let pre_episode = wm.suspect_episode_count();
+    if wm.is_sink_suspect() {
+        writer.discard_pending();
+        waiting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .put_back(accepted);
+        anyhow::bail!(
+            "raw_frame_receipt: QuestDB WAL sink became suspect before flush — requeued receipts"
+        );
+    }
+
+    match writer.flush() {
+        Ok(()) => {
+            if wm.is_sink_suspect() || wm.suspect_episode_count() != pre_episode {
+                waiting
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .put_back(accepted);
+                anyhow::bail!(
+                    "raw_frame_receipt: QuestDB WAL sink became suspect during flush — \
+                     requeued receipts for idempotent retry"
+                );
+            }
+            Ok(accepted.len())
+        }
         Err(err) => {
             writer.discard_pending();
-            waiting
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .put_back(batch);
-            Err(err)
+            if !is_candidate_row_rejection(&err) {
+                waiting
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .put_back(accepted);
+                return Err(err);
+            }
+            isolate_rejected_batch(waiting, writer, wm, accepted, err)
         }
+    }
+}
+
+/// Isolates permanent 4xx poison rows one-by-one after a batch `ServerFlushError`.
+/// A row is only dropped when either (a) another row in the same pass succeeded
+/// on QuestDB (proving QuestDB is healthy and this row is rejected) or (b) the
+/// server error explicitly names a 4xx / parse / invalid-row rejection. If all
+/// rows fail with an ambiguous server error or a transport/WAL fault interrupts
+/// isolation, unconfirmed rows are returned to `waiting`.
+fn isolate_rejected_batch(
+    waiting: &Mutex<Waiting>,
+    writer: &mut PartitionArchiveAuditWriter,
+    wm: &crate::wal_applied_watermark::AppliedWatermark,
+    accepted: Vec<PartitionArchiveAuditRow>,
+    batch_err: anyhow::Error,
+) -> anyhow::Result<usize> {
+    let mut landed = 0usize;
+    let mut rejected: Vec<(PartitionArchiveAuditRow, anyhow::Error)> = Vec::new();
+    let mut requeue: Vec<PartitionArchiveAuditRow> = Vec::new();
+    let mut interrupted_err: Option<anyhow::Error> = None;
+
+    let mut iter = accepted.into_iter();
+    while let Some(row) = iter.next() {
+        if wm.is_sink_suspect() {
+            requeue.push(row);
+            requeue.extend(iter);
+            interrupted_err = Some(anyhow::anyhow!(
+                "raw_frame_receipt: QuestDB WAL sink became suspect during row isolation"
+            ));
+            break;
+        }
+        if let Err(enc_err) = writer.append_row(&row) {
+            log_and_count_poison_row(&row, "encode_retry", &enc_err);
+            continue;
+        }
+        let pre_episode = wm.suspect_episode_count();
+        match writer.flush() {
+            Ok(()) => {
+                if wm.is_sink_suspect() || wm.suspect_episode_count() != pre_episode {
+                    requeue.push(row);
+                    requeue.extend(iter);
+                    interrupted_err = Some(anyhow::anyhow!(
+                        "raw_frame_receipt: QuestDB WAL sink became suspect during single-row flush"
+                    ));
+                    break;
+                }
+                landed += 1;
+            }
+            Err(row_err) => {
+                writer.discard_pending();
+                if is_candidate_row_rejection(&row_err) {
+                    rejected.push((row, row_err));
+                } else {
+                    requeue.push(row);
+                    requeue.extend(iter);
+                    interrupted_err = Some(row_err);
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut dropped_any = false;
+    let mut unconfirmed_requeue = Vec::new();
+    for (row, row_err) in rejected {
+        let explicit = row_err
+            .downcast_ref::<questdb::Error>()
+            .is_some_and(|e| is_explicit_4xx_row_rejection(e.msg()));
+        if landed > 0 || explicit {
+            log_and_count_poison_row(&row, "server_4xx", &row_err);
+            dropped_any = true;
+        } else {
+            unconfirmed_requeue.push(row);
+        }
+    }
+    unconfirmed_requeue.extend(requeue);
+
+    if !unconfirmed_requeue.is_empty() {
+        waiting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .put_back(unconfirmed_requeue);
+    }
+
+    if let Some(err) = interrupted_err {
+        return Err(err);
+    }
+    if landed > 0 || dropped_any {
+        Ok(landed)
+    } else {
+        Err(batch_err)
     }
 }
 
@@ -379,10 +600,12 @@ pub fn spawn_raw_frame_receipt_writer_once(questdb: &QuestDbConfig) -> bool {
         return false;
     }
     metrics::counter!(RECEIPT_OVERFLOW_COUNTER).increment(0);
+    metrics::counter!(RECEIPT_POISON_DROPPED_COUNTER).increment(0);
     let questdb = questdb.clone();
     drop(tokio::spawn(async move {
         let mut ensured = false;
         let mut failing = false;
+        let mut writer = PartitionArchiveAuditWriter::new(&questdb);
         loop {
             tokio::time::sleep(Duration::from_secs(RECEIPT_WRITE_INTERVAL_SECS)).await;
             let idle = WAITING
@@ -397,7 +620,7 @@ pub fn spawn_raw_frame_receipt_writer_once(questdb: &QuestDbConfig) -> bool {
                 ensured = ensure_table(&questdb).await;
             }
             let written = if ensured {
-                write_batch(&WAITING, &mut PartitionArchiveAuditWriter::new(&questdb))
+                write_batch(&WAITING, &mut writer)
             } else {
                 Err(anyhow::anyhow!("the receipt table is not ready"))
             };
@@ -623,5 +846,193 @@ mod tests {
             outcomes,
             [ArchiveOutcome::Verified, ArchiveOutcome::Dropped]
         );
+    }
+
+    #[test]
+    fn test_wave42_raw_frame_receipt_skips_poison_pill_row() {
+        use std::io::{Read as _, Write as _};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::wal_applied_watermark::AppliedWatermark;
+
+        // Stub ILP-HTTP server: rejects any request body containing "poison.wal"
+        // with HTTP 400 (simulating a single server-rejected poison pill in a batch),
+        // returns HTTP 500 when body contains "boom500.wal", and accepts everything
+        // else with HTTP 204.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let landed_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+        let req_srv = Arc::clone(&req_count);
+        let landed_srv = Arc::clone(&landed_bodies);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end: Option<usize> = None;
+                let mut content_len: usize = 0;
+                loop {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&raw[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && raw.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                if raw.is_empty() {
+                    continue;
+                }
+                req_srv.fetch_add(1, Ordering::SeqCst);
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                let boom_body = r#"{"error":"boom"}"#;
+                let bad_body = r#"{"code":"invalid","message":"bad row","line":1}"#;
+                let resp = if text.contains("boom500.wal") {
+                    format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{boom_body}",
+                        boom_body.len()
+                    )
+                } else if text.contains("poison.wal") {
+                    format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_body}",
+                        bad_body.len()
+                    )
+                } else {
+                    landed_srv
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(text);
+                    "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_owned()
+                };
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let cfg = QuestDbConfig {
+            host: "127.0.0.1".to_owned(),
+            http_port: port,
+            pg_port: 1,
+            ilp_port: 1,
+        };
+        let mut writer = PartitionArchiveAuditWriter::new(&cfg);
+        let wm = AppliedWatermark::new_for_tests();
+
+        // 1. Encode poison pill (invalid negative timestamp) is skipped while valid
+        //    neighbors in the same batch succeed.
+        let waiting = Mutex::new(Waiting::new());
+        {
+            let mut q = waiting.lock().expect("lock");
+            assert!(q.push(receipt_row(
+                "good_encode_1.wal",
+                &marker(),
+                ArchiveOutcome::Verified,
+                None,
+                1,
+            )));
+            assert!(q.push(receipt_row(
+                "bad_ts.wal",
+                &marker(),
+                ArchiveOutcome::Verified,
+                None,
+                -1, // TimestampNanos(-1) fails ILP encode
+            )));
+            assert!(q.push(receipt_row(
+                "good_encode_2.wal",
+                &marker(),
+                ArchiveOutcome::Dropped,
+                None,
+                2,
+            )));
+        }
+        let landed = write_batch_with_watermark(&waiting, &mut writer, &wm)
+            .expect("encode poison row skipped, good rows land");
+        assert_eq!(landed, 2);
+        assert!(waiting.lock().expect("lock").rows.is_empty());
+
+        // 2. Server HTTP 400 batch rejection isolates rows individually: drops
+        //    only `poison.wal` while `good_4xx_a.wal` and `good_4xx_b.wal` land!
+        {
+            let mut q = waiting.lock().expect("lock");
+            assert!(q.push(receipt_row(
+                "good_4xx_a.wal",
+                &marker(),
+                ArchiveOutcome::Verified,
+                None,
+                10,
+            )));
+            assert!(q.push(receipt_row(
+                "poison.wal",
+                &marker(),
+                ArchiveOutcome::Verified,
+                None,
+                11,
+            )));
+            assert!(q.push(receipt_row(
+                "good_4xx_b.wal",
+                &marker(),
+                ArchiveOutcome::Dropped,
+                None,
+                12,
+            )));
+        }
+        let landed = write_batch_with_watermark(&waiting, &mut writer, &wm)
+            .expect("4xx poison row isolated and dropped");
+        assert_eq!(landed, 2);
+        assert!(
+            waiting.lock().expect("lock").rows.is_empty(),
+            "queue must drain past the 4xx poison pill instead of deadlocking"
+        );
+        let all_landed = landed_bodies.lock().expect("landed").join("\n");
+        assert!(all_landed.contains("good_4xx_a.wal"));
+        assert!(all_landed.contains("good_4xx_b.wal"));
+        assert!(!all_landed.contains("poison.wal"));
+
+        // 3. Transient HTTP 500 keeps all rows in the queue in order.
+        {
+            let mut q = waiting.lock().expect("lock");
+            assert!(q.push(receipt_row(
+                "boom500.wal",
+                &marker(),
+                ArchiveOutcome::Verified,
+                None,
+                20,
+            )));
+        }
+        assert!(write_batch_with_watermark(&waiting, &mut writer, &wm).is_err());
+        assert_eq!(
+            waiting.lock().expect("lock").rows.len(),
+            1,
+            "HTTP 500 must retain rows for retry"
+        );
+
+        // 4. WAL sink suspect blocks flush before sending any HTTP request.
+        wm.note_questdb_probe(false);
+        let before_reqs = req_count.load(Ordering::SeqCst);
+        assert!(write_batch_with_watermark(&waiting, &mut writer, &wm).is_err());
+        assert_eq!(
+            req_count.load(Ordering::SeqCst),
+            before_reqs,
+            "suspect WAL must skip HTTP POST completely"
+        );
+        assert_eq!(waiting.lock().expect("lock").rows.len(), 1);
     }
 }

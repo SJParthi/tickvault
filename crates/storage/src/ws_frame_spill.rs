@@ -1158,6 +1158,7 @@ impl WsFrameSpill {
 
         let (tx, rx) = bounded::<WalRecord>(SPILL_CHANNEL_CAPACITY);
         let drop_critical = Arc::new(AtomicU64::new(0));
+        let drop_critical_for_thread = Arc::clone(&drop_critical); // APPROVED: Arc clone in the one-shot constructor
         let persisted_total = Arc::new(AtomicU64::new(0));
         let flushed_total = Arc::new(AtomicU64::new(0));
         let flushed_for_thread = Arc::clone(&flushed_total); // APPROVED: Arc clone in the one-shot constructor
@@ -1227,6 +1228,7 @@ impl WsFrameSpill {
                             RecordCounts {
                                 persisted: &persisted_for_thread,
                                 flushed: &flushed_for_thread,
+                                drop_critical: &drop_critical_for_thread,
                             },
                             &stop_for_thread,
                             &queued_bytes_for_thread,
@@ -2063,6 +2065,9 @@ impl Drop for WalSyncer {
             record_sync_result(segment.sync_all(), started, "fsync_on_rotate");
             self.closed_synced.fetch_add(1, Ordering::Relaxed);
         }
+        if let Some(dir) = self.dir_due.swap(None) {
+            full_disk::sync_wal_dir(&dir);
+        }
     }
 }
 
@@ -2556,6 +2561,7 @@ fn count_records_left_at_writer_exit(rx: &Receiver<WalRecord>) -> usize {
 struct RecordCounts<'a> {
     persisted: &'a AtomicU64,
     flushed: &'a AtomicU64,
+    drop_critical: &'a AtomicU64,
 }
 
 fn writer_loop(
@@ -2746,6 +2752,9 @@ fn writer_loop(
 
         // Drain up to N more without blocking so we batch-flush.
         for _ in 0..256 {
+            if current.is_none() && stop.load(Ordering::Acquire) {
+                break;
+            }
             match rx.try_recv() {
                 Ok(r) => {
                     pending.add(&r);
@@ -2776,13 +2785,25 @@ fn writer_loop(
                 // counting the records it still held as lost; the next record
                 // reopens a segment.
                 if let Some(w) = current.take() {
+                    let seg = open_segment_path_under(wal_dir);
                     discard_segment_writer(w, &mut tally, "flush");
                     syncer.current.store(None);
                     clear_open_segment_under(wal_dir);
+                    full_disk::unlink_if_empty_segment(seg.as_deref());
                     // K2: the next segment starts its rotation count at zero.
                     bytes_written = 0;
                 }
+                if stop.load(Ordering::Acquire) && full_disk::is_unwritable_on_stop(&err) {
+                    full_disk::abandon_on_stop(rx, counts.drop_critical, queued_bytes, "flush");
+                    return Ok(());
+                }
                 thread::sleep(WAL_WRITER_IO_RETRY_BACKOFF);
+            }
+            None if stop.load(Ordering::Acquire) && full_disk::take_open_unwritable() => {
+                counts.drop_critical.fetch_add(1, Ordering::Relaxed);
+                full_disk::abandon_on_stop(rx, counts.drop_critical, queued_bytes, "open");
+                clear_open_segment_under(wal_dir);
+                return Ok(());
             }
             None => {}
         }
@@ -2876,6 +2897,7 @@ fn open_segment_resilient(wal_dir: &Path) -> Option<BufWriter<File>> {
     // per frame, and is idempotent when the directory exists.
     // O(1) EXEMPT: segment-rotation path on the dedicated background writer thread, never the per-frame append
     if let Err(err) = std::fs::create_dir_all(wal_dir) {
+        full_disk::note_open_error(Some(&err));
         error!(
             code = ErrorCode::WsSpill01WriterRespawn.code_str(),
             stage = "create_dir",
@@ -2892,7 +2914,10 @@ fn open_segment_resilient(wal_dir: &Path) -> Option<BufWriter<File>> {
         return None;
     }
     match open_new_segment(wal_dir) {
-        Ok(w) => Some(w),
+        Ok(w) => {
+            full_disk::note_open_error(None);
+            Some(w)
+        }
         Err(err) => {
             error!(
                 code = ErrorCode::WsSpill01WriterRespawn.code_str(),
@@ -2922,6 +2947,7 @@ fn open_segment_tracked(wal_dir: &Path, syncer: &WalSyncer) -> Option<BufWriter<
             syncer.track(w.get_ref());
             let dir = Arc::new(wal_dir.to_path_buf()); // APPROVED: one per segment open, never per record
             syncer.dir_due.store(Some(dir));
+            syncer.wake();
         }
         None => syncer.current.store(None),
     }
@@ -2989,6 +3015,7 @@ fn persist_record_resilient(
             size
         }
         Err(err) => {
+            full_disk::note_open_error(Some(&err));
             report_io_error("write_record", &err);
             // Audit M1: this record is not in the tally (it never counted as
             // written), so its fate is reported here.
@@ -2997,9 +3024,11 @@ fn persist_record_resilient(
             // records it still held are counted as lost. Reopen on the next
             // record.
             if let Some(w) = current.take() {
+                let seg = open_segment_path_under(wal_dir);
                 discard_segment_writer(w, tally, "write_record");
                 syncer.current.store(None);
                 clear_open_segment_under(wal_dir);
+                full_disk::unlink_if_empty_segment(seg.as_deref());
             }
             thread::sleep(WAL_WRITER_IO_RETRY_BACKOFF);
             0
@@ -3321,8 +3350,10 @@ pub fn next_frame_seq() -> u64 {
     // Work in BASE units (nanos >> reserved bits) so the returned value always
     // ends in zeroed low bits.
     let now_base = now >> PACKET_INDEX_BITS;
-    // Never let the shift back up overflow u64.
-    let base_ceiling = u64::MAX >> PACKET_INDEX_BITS;
+    // Never let the shift back up exceed i64::MAX (Chaos C4): QuestDB LONG
+    // columns store signed i64, so a forward RTC spike must never poison
+    // WAL_FRAME_SEQ past i64::MAX across restarts.
+    let base_ceiling = (i64::MAX as u64) >> PACKET_INDEX_BITS;
     loop {
         let prev = WAL_FRAME_SEQ.load(Ordering::Relaxed);
         let next_base = mint_base(prev >> PACKET_INDEX_BITS, now_base, base_ceiling);
@@ -4054,7 +4085,7 @@ pub fn seed_frame_seq_from_disk(wal_dir: &Path) -> u64 {
     // against a concurrent minter.
     let target = (disk_high >> PACKET_INDEX_BITS)
         .saturating_add(1)
-        .min(u64::MAX >> PACKET_INDEX_BITS)
+        .min((i64::MAX as u64) >> PACKET_INDEX_BITS)
         << PACKET_INDEX_BITS;
     let prev = WAL_FRAME_SEQ.fetch_max(target, Ordering::SeqCst);
     if prev < target {
@@ -4225,6 +4256,7 @@ fn open_new_segment(wal_dir: &Path) -> anyhow::Result<BufWriter<File>> {
     let open_path = path.clone(); // APPROVED: cold segment rotation on background writer thread, not per-frame append
     set_open_segment(path);
     let f = opts.open(&open_path).map_err(|e| {
+        full_disk::note_open_error(Some(&e));
         clear_open_segment_under(wal_dir);
         anyhow::anyhow!("open WAL segment {:?}: {e}", open_path)
     })?;
@@ -4271,6 +4303,15 @@ fn clear_open_segment_under(wal_dir: &Path) {
     if let Ok(mut open) = OPEN_SEGMENTS.lock() {
         open.retain(|p| !p.starts_with(wal_dir)); // O(1) EXEMPT: bounded by live writers, exit-time only
     }
+}
+
+fn open_segment_path_under(wal_dir: &Path) -> Option<PathBuf> {
+    OPEN_SEGMENTS
+        .lock()
+        .ok()?
+        .iter()
+        .find(|p| p.starts_with(wal_dir))
+        .cloned() // O(1) EXEMPT: bounded by live writers, error path only
 }
 
 impl Drop for WsFrameSpill {
@@ -4471,7 +4512,7 @@ pub const WAL_REPLAY_TRUNCATED_SEGMENTS_COUNTER: &str = "tv_wal_replay_truncated
 /// than no number at all.
 pub const WAL_REPLAY_ABANDONED_BYTES_COUNTER: &str = "tv_wal_replay_abandoned_bytes_total";
 
-mod full_disk;
+pub(crate) mod full_disk;
 mod pressure_prune;
 mod replay_retry;
 mod shutdown_outcome;

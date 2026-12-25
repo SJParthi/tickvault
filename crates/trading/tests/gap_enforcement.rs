@@ -481,7 +481,8 @@ mod oms_reconciliation {
         let dhan = vec![dhan];
 
         let (report, updates) = reconcile_orders(&oms, &dhan);
-        assert_eq!(report.mismatches_found, 0); // status matches
+        assert_eq!(report.mismatches_found, 1); // fill divergence counts as mismatch
+        assert_eq!(report.mismatched_order_ids, vec!["ORD-1"]);
         assert_eq!(updates.len(), 1); // fill data mismatch
         assert_eq!(updates[0].traded_qty, 50);
         assert!((updates[0].avg_traded_price - 102.5).abs() < f64::EPSILON);

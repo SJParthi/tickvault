@@ -36,6 +36,10 @@ pub struct TradingCalendar {
     holidays: HashSet<NaiveDate>,
     /// Years represented by the configured annual NSE holiday lists.
     holiday_years: HashSet<i32>,
+    /// Earliest covered calendar year among configured `nse_holidays`.
+    coverage_start_year: Option<i32>,
+    /// Cached December 31 of the newest covered year among configured `nse_holidays`.
+    coverage_end_date: Option<NaiveDate>,
     /// Holiday name lookup for display/persistence.
     holiday_names: HashMap<NaiveDate, String>,
     /// Muhurat Trading dates (special evening sessions on otherwise closed days).
@@ -127,8 +131,18 @@ impl TradingCalendar {
             mock_trading_names.insert(date, entry.name.clone());
         }
 
+        let holiday_years: HashSet<i32> = holidays.iter().map(Datelike::year).collect();
+        let coverage_start_year = holiday_years.iter().copied().min();
+        let coverage_end_date = holiday_years
+            .iter()
+            .copied()
+            .max()
+            .and_then(|year| NaiveDate::from_ymd_opt(year, 12, 31));
+
         Ok(Self {
-            holiday_years: holidays.iter().map(Datelike::year).collect(),
+            holiday_years,
+            coverage_start_year,
+            coverage_end_date,
             holidays,
             holiday_names,
             muhurat_dates,
@@ -356,11 +370,31 @@ impl TradingCalendar {
     /// treat `None` as maximally stale).
     #[must_use]
     pub fn coverage_end_date(&self) -> Option<NaiveDate> {
-        self.holidays
-            .iter()
-            .map(chrono::Datelike::year)
-            .max()
-            .and_then(|year| NaiveDate::from_ymd_opt(year, 12, 31))
+        self.coverage_end_date
+    }
+
+    /// First calendar date this holiday calendar vouches for: January 1 of
+    /// the EARLIEST year among the configured `nse_holidays` entries. O(1).
+    #[must_use]
+    pub(crate) fn coverage_start_date(&self) -> Option<NaiveDate> {
+        self.coverage_start_year
+            .and_then(|year| NaiveDate::from_ymd_opt(year, 1, 1))
+    }
+
+    /// Whether every calendar year in `start.year()..=end.year()` (inclusive)
+    /// has a configured annual NSE holiday list and `start <= end` within the
+    /// covered date bounds. O(years), avoiding scans over uncovered history.
+    #[must_use]
+    pub(crate) fn covers_year_range(&self, start: NaiveDate, end: NaiveDate) -> bool {
+        let (Some(min_year), Some(max_end)) = (self.coverage_start_year, self.coverage_end_date)
+        else {
+            return false;
+        };
+        let (start_year, end_year) = (start.year(), end.year());
+        if start > end || start_year < min_year || end > max_end {
+            return false;
+        }
+        (start_year..=end_year).all(|y| self.holiday_years.contains(&y))
     }
 
     /// Signed days of holiday-calendar coverage remaining from `today`

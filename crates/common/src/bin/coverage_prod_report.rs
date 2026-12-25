@@ -2123,4 +2123,54 @@ mod tests {
         );
         assert_eq!(app.production, Tally::default());
     }
+
+    #[test]
+    fn test_wave42_meets_exact_floor_and_zero_lines_boundary() {
+        // Kills live mutation run 51750804138 mutant on `meets` line 1144:
+        // replacing `tally.lines > 0` with `tally.lines >= 0` makes 0 lines pass
+        // because `0 * 10_000 >= hundredths * 0` evaluates to `0 >= 0` (true).
+        assert!(!meets(
+            Tally {
+                lines: 0,
+                covered: 0
+            },
+            0
+        ));
+        assert!(!meets(
+            Tally {
+                lines: 0,
+                covered: 0
+            },
+            8_000
+        ));
+        // Exact equality `measured == floor` must pass (also pins `>=` vs `>`).
+        assert!(meets(
+            Tally {
+                lines: 100,
+                covered: 75
+            },
+            7_500
+        ));
+        assert!(!meets(
+            Tally {
+                lines: 100,
+                covered: 74
+            },
+            7_500
+        ));
+        assert!(meets(
+            Tally {
+                lines: 100,
+                covered: 100
+            },
+            10_000
+        ));
+        assert!(meets(
+            Tally {
+                lines: 1,
+                covered: 0
+            },
+            0
+        ));
+    }
 }

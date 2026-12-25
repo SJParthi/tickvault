@@ -13,8 +13,9 @@
 //! about 9 minutes at the 64 MiB a segment's gzip takes. A pass is due every 2
 //! minutes.
 
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use tickvault_common::constants::IST_UTC_OFFSET_SECONDS_I64;
 use tickvault_common::error_code::ErrorCode;
@@ -31,28 +32,50 @@ pub const WATCH_INTERVAL_SECS: u64 = 300;
 
 const SECS_PER_DAY: i64 = 86_400;
 
-/// When a file or a pass last finished, unix seconds; 0 = never.
-static LAST_PROGRESS_UNIX_SECS: AtomicI64 = AtomicI64::new(0);
+/// Process-local monotonic origin for upload stall elapsed measurements.
+static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+/// Monotonic seconds since [`MONO_EPOCH`] (+ 1 so 0 means "never") when a file
+/// or pass last finished.
+static LAST_PROGRESS_MONO_SECS: AtomicU64 = AtomicU64::new(0);
+
+fn mono_secs_since_epoch() -> u64 {
+    MONO_EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_secs()
+        .saturating_add(1)
+}
 
 /// A file or a pass finished, whatever its outcome: failures are counted on
-/// their own. One relaxed store.
+/// their own. One relaxed store on the monotonic clock (immune to NTP steps).
 pub(crate) fn note_upload_progress() {
-    LAST_PROGRESS_UNIX_SECS.store(chrono::Utc::now().timestamp(), Ordering::Relaxed);
+    LAST_PROGRESS_MONO_SECS.store(mono_secs_since_epoch(), Ordering::Relaxed);
 }
 
 /// Seconds the helper has been quiet while it was allowed to copy, `None`
-/// outside the copy hours. Quiet time starts at the latest of the last
-/// finished work, the watch's own start and the opening of the hours. Pure.
-fn quiet_secs(now: i64, watch_start: i64, last_progress: i64) -> Option<i64> {
-    if !upload_window_open(now) {
+/// outside the copy hours. Quiet time is bounded by the smallest of:
+/// - seconds elapsed since the current copy window opened (wall clock IST),
+/// - monotonic seconds elapsed since the watch started,
+/// - monotonic seconds elapsed since the last finished work (if any).
+/// Pure.
+fn quiet_secs(
+    now_unix: i64,
+    since_watch_start_secs: i64,
+    since_last_progress_secs: Option<i64>,
+) -> Option<i64> {
+    if !upload_window_open(now_unix) {
         return None;
     }
-    let ist = now.saturating_add(IST_UTC_OFFSET_SECONDS_I64);
+    let ist = now_unix.saturating_add(IST_UTC_OFFSET_SECONDS_I64);
     let since_open = ist
         .saturating_sub(SESSION_END_SECS_IST)
         .rem_euclid(SECS_PER_DAY);
-    let opened = now.saturating_sub(since_open);
-    Some(now.saturating_sub(opened.max(watch_start).max(last_progress)))
+    let mut quiet = since_open.min(since_watch_start_secs.max(0));
+    if let Some(since_last) = since_last_progress_secs {
+        quiet = quiet.min(since_last.max(0));
+    }
+    Some(quiet)
 }
 
 /// Starts the watch on its own slow task. `required` is
@@ -63,14 +86,18 @@ pub fn spawn_raw_upload_watch(required: bool) {
         return;
     }
     tokio::spawn(async {
-        let watch_start = chrono::Utc::now().timestamp();
+        let watch_start = Instant::now();
         // The counter moves on every check, so the alarm sees it hold; the
         // line is written once per stall.
         let mut reported = false;
         loop {
             tokio::time::sleep(Duration::from_secs(WATCH_INTERVAL_SECS)).await;
-            let last = LAST_PROGRESS_UNIX_SECS.load(Ordering::Relaxed);
-            let quiet = quiet_secs(chrono::Utc::now().timestamp(), watch_start, last);
+            let now_mono = mono_secs_since_epoch();
+            let last_mono = LAST_PROGRESS_MONO_SECS.load(Ordering::Relaxed);
+            let since_watch = i64::try_from(watch_start.elapsed().as_secs()).unwrap_or(i64::MAX);
+            let since_last = (last_mono > 0)
+                .then(|| i64::try_from(now_mono.saturating_sub(last_mono)).unwrap_or(i64::MAX));
+            let quiet = quiet_secs(chrono::Utc::now().timestamp(), since_watch, since_last);
             let Some(quiet_secs) = quiet.filter(|&secs| secs >= STALLED_AFTER_SECS) else {
                 reported = false;
                 continue;
@@ -82,7 +109,7 @@ pub fn spawn_raw_upload_watch(required: bool) {
                     code = ErrorCode::StorageGap04S3ArchiveFailed.code_str(),
                     source = "raw_upload_stalled",
                     quiet_secs,
-                    ever_finished_a_file = last > 0,
+                    ever_finished_a_file = last_mono > 0,
                     "the cold-bucket copy helper has finished nothing for this long, or never \
                      started; every file is kept on the disk until it runs again"
                 );
@@ -103,29 +130,41 @@ mod tests {
     #[test]
     fn test_quiet_secs_starts_at_the_latest_of_work_start_and_opening() {
         let evening = SESSION_END_SECS_IST;
-        let boot = at(30_600); // 08:30
-        // Never finished anything since a morning boot.
-        assert_eq!(quiet_secs(at(31_500), boot, 0), Some(900));
+        // Never finished anything since a morning boot 900 s ago (08:45 IST).
+        assert_eq!(quiet_secs(at(31_500), 900, None), Some(900));
         // The evening counts from 15:45, not from the morning's last file.
-        assert_eq!(quiet_secs(at(evening), boot, at(32_000)), Some(0));
-        assert_eq!(quiet_secs(at(evening + 900), boot, at(32_000)), Some(900));
-        // A file just finished.
         assert_eq!(
-            quiet_secs(at(evening + 900), boot, at(evening + 880)),
+            quiet_secs(at(evening), evening - 30_600, Some(evening - 32_000)),
+            Some(0)
+        );
+        assert_eq!(
+            quiet_secs(
+                at(evening + 900),
+                evening + 900 - 30_600,
+                Some(evening + 900 - 32_000)
+            ),
+            Some(900)
+        );
+        // A file just finished 20 monotonic seconds ago.
+        assert_eq!(
+            quiet_secs(at(evening + 900), evening + 900 - 30_600, Some(20)),
             Some(20)
         );
         // Past midnight the hours that opened yesterday still count.
         assert_eq!(
-            quiet_secs(at(600), at(0) - SECS_PER_DAY, 0),
+            quiet_secs(at(600), SECS_PER_DAY + 600, None),
             Some(600 + SECS_PER_DAY - evening)
         );
+        // Monotonic elapsed time is immune to NTP forward/backward wall jumps:
+        // even if wall clock jumped 2 hours past window open, a progress event
+        // 15 monotonic seconds ago reports 15s (not a false stall).
+        assert_eq!(quiet_secs(at(evening + 7_200), 7_200, Some(15)), Some(15));
     }
 
     #[test]
     fn test_quiet_secs_is_silent_while_copies_are_not_allowed() {
-        let boot = at(30_600);
         for in_session in [32_400, 45_000, SESSION_END_SECS_IST - 1] {
-            assert_eq!(quiet_secs(at(in_session), boot, 0), None);
+            assert_eq!(quiet_secs(at(in_session), 3_600, None), None);
         }
     }
 
@@ -136,9 +175,9 @@ mod tests {
     }
 
     #[test]
-    fn test_note_upload_progress_stamps_now() {
-        let before = chrono::Utc::now().timestamp();
+    fn test_note_upload_progress_stamps_monotonic_now() {
+        let before = mono_secs_since_epoch();
         note_upload_progress();
-        assert!(LAST_PROGRESS_UNIX_SECS.load(Ordering::Relaxed) >= before);
+        assert!(LAST_PROGRESS_MONO_SECS.load(Ordering::Relaxed) >= before);
     }
 }

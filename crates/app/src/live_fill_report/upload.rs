@@ -297,9 +297,15 @@ async fn copy_one<S: ColdObjectStore>(store: &S, markers: &Path, path: &Path, ke
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return "marker_failed:no file name".to_owned();
     };
-    match write_record(markers, name, stored_key.as_bytes()) {
-        Ok(()) => outcome_text(&outcome),
-        Err(e) => format!("marker_failed:{e}"),
+    let markers_buf = markers.to_path_buf();
+    let name_buf = name.to_owned();
+    let key_bytes = stored_key.into_bytes();
+    match tokio::task::spawn_blocking(move || write_record(&markers_buf, &name_buf, &key_bytes))
+        .await
+    {
+        Ok(Ok(())) => outcome_text(&outcome),
+        Ok(Err(e)) => format!("marker_failed:{e}"),
+        Err(e) => format!("marker_failed:blocking task failed: {e}"),
     }
 }
 
@@ -310,15 +316,26 @@ async fn copy_one<S: ColdObjectStore>(store: &S, markers: &Path, path: &Path, ke
 /// can never mix with a copy it does not know about. O(bytes).
 pub async fn upload_day<S: ColdObjectStore>(store: &S, dir: &Path, day: &str) -> UploadSummary {
     let markers = markers_dir(dir);
-    let started = if copy_started(dir) {
-        Ok(())
-    } else {
-        write_record(&markers, COPY_STARTED_RECORD, day.as_bytes())
-    };
+    let dir_buf = dir.to_path_buf();
+    let markers_buf = markers.clone();
+    let day_bytes = day.as_bytes().to_vec();
+    let started = tokio::task::spawn_blocking(move || {
+        if copy_started(&dir_buf) {
+            Ok(())
+        } else {
+            write_record(&markers_buf, COPY_STARTED_RECORD, &day_bytes)
+        }
+    })
+    .await
+    .unwrap_or_else(|e| Err(std::io::Error::other(format!("blocking task failed: {e}"))));
     let mut files = Vec::with_capacity(5);
     for name in report_file_names(day) {
         let path = dir.join(&name);
-        let outcome = if !path.is_file() {
+        let path_check = path.clone();
+        let exists = tokio::task::spawn_blocking(move || path_check.is_file())
+            .await
+            .unwrap_or(false);
+        let outcome = if !exists {
             "missing".to_owned()
         } else if let Err(e) = &started {
             format!("failed:copy_start_record:{e}")

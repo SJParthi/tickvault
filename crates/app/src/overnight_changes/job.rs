@@ -782,6 +782,7 @@ impl Day {
         let mut paths = vec![dir.join(ACTION_FILE), cleared_path(dir, self.date)];
         for d in dates {
             paths.push(contracts_path(&kept, d));
+            paths.push(crate::dhan_universe::completed_note_path(&kept, &text(d)));
             paths.extend(share_paths(&kept, d));
         }
         let seen = (
@@ -1154,6 +1155,13 @@ fn ist_now() -> NaiveDateTime {
     (chrono::Utc::now() + TimeDelta::seconds(IST_UTC_OFFSET_SECONDS_I64)).naive_utc()
 }
 
+/// Sets both overnight-check gauges to `0.0` (used at boot, on non-session
+/// days, and at IST midnight rollover).
+pub(crate) fn reset_gauges() {
+    metrics::gauge!(COMPARED_GAUGE).set(0.0);
+    metrics::gauge!(CHANGED_GAUGE).set(0.0);
+}
+
 async fn run(
     cfg: OvernightCheckConfig,
     exec_url: String,
@@ -1167,12 +1175,14 @@ async fn run(
         let date = now.date();
         if !calendar.is_session_day(date) {
             held = None;
+            reset_gauges();
             tokio::time::sleep(Duration::from_secs(IDLE_POLL_SECS)).await;
             continue;
         }
         let mut day = match held.take().filter(|d| d.date == date) {
             Some(day) => day,
             None => {
+                reset_gauges();
                 let (at, c) = (dir.clone(), cfg.clone());
                 tokio::task::spawn_blocking(move || Day::open(date, &at, &c))
                     .await
@@ -1203,7 +1213,7 @@ pub fn spawn(
 ) -> bool {
     let gate = super::default_gate();
     gate.set_blocking(cfg.block_new_entries);
-    metrics::gauge!(COMPARED_GAUGE).set(0.0);
+    reset_gauges();
     for r in super::OvernightRefusal::ALL {
         metrics::counter!(super::ENTRIES_BLOCKED_COUNTER, "reason" => r.as_str()).increment(0);
     }

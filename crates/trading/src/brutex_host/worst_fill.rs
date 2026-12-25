@@ -322,15 +322,28 @@ const fn extreme(side: Side, bar: &SecondBar) -> i64 {
 }
 
 /// Moves `price` by `amount` paise against us; the result must stay positive.
+/// On a valid exchange Sell price (`price >= tick`), adverse slippage floors
+/// at `tick` (e.g. Rs 0.05 on expiry-day long exits) instead of dropping to 0
+/// and trapping the position unfillable; sub-tick inputs (`price < tick`) are
+/// still refused.
 #[inline]
-fn against(side: Side, price: i64, amount: i64) -> Result<i64, FillRefusal> {
-    let moved = match side {
-        Side::Buy => price.checked_add(amount),
-        Side::Sell => price.checked_sub(amount),
-    };
-    match moved {
-        Some(p) if p > 0 => Ok(p),
-        _ => Err(FillRefusal::AdjustedPriceOutOfRange),
+fn against(side: Side, price: i64, amount: i64, tick: i64) -> Result<i64, FillRefusal> {
+    match side {
+        Side::Buy => price
+            .checked_add(amount)
+            .filter(|&p| p > 0)
+            .ok_or(FillRefusal::AdjustedPriceOutOfRange),
+        Side::Sell => {
+            if price < tick {
+                return Err(FillRefusal::AdjustedPriceOutOfRange);
+            }
+            let floored = price.saturating_sub(amount).max(tick);
+            if floored > 0 {
+                Ok(floored)
+            } else {
+                Err(FillRefusal::AdjustedPriceOutOfRange)
+            }
+        }
     }
 }
 
@@ -362,6 +375,8 @@ struct Depth<'a> {
     deepest: i64,
     /// `(levels.len() + 1) * tick`, the beyond-the-book penalty.
     penalty: i64,
+    /// Exchange minimum tick size in paise.
+    tick: i64,
     exhausted: bool,
 }
 
@@ -405,6 +420,7 @@ impl<'a> Depth<'a> {
             left: book.best_qty,
             deepest: prev,
             penalty,
+            tick,
             exhausted: false,
         })
     }
@@ -416,7 +432,12 @@ impl<'a> Depth<'a> {
         let n = self.levels.len();
         if self.level > n {
             self.exhausted = true;
-            let price = against(self.side, worse(self.side, p, self.deepest), self.penalty)?;
+            let price = against(
+                self.side,
+                worse(self.side, p, self.deepest),
+                self.penalty,
+                self.tick,
+            )?;
             return Ok((take, price));
         }
         let price = if self.level == 0 {
@@ -553,7 +574,7 @@ fn worst_fill_inner(
                 Some(d) => d.next(take, p)?,
                 None => (take, p),
             };
-            let final_price = against(side, price, tick)?;
+            let final_price = against(side, price, tick, tick)?;
             if !out.push(FillSlice {
                 sec: s.sec,
                 qty: chunk,

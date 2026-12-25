@@ -932,9 +932,49 @@ impl OrderRecords {
         }
         let mut sent: u64 = 0;
         for (file, opened) in &ready {
+            let pre_wal = self.archiver.fetch_wal_tables().await.with_context(|| {
+                format!("{}: wal_tables() unreadable before restore", file.table)
+            })?;
+            let pre_verdict = super::wal_apply_verdict(&pre_wal, &file.table);
+            anyhow::ensure!(
+                !matches!(
+                    pre_verdict,
+                    super::WalApplyVerdict::Suspended | super::WalApplyVerdict::TxnUnreadable
+                ),
+                "{}: WAL is not healthy before restore ({})",
+                file.table,
+                pre_verdict.as_str()
+            );
             self.insert_rows(&file.table, opened)
                 .await
                 .with_context(|| file.table.clone())?;
+            let mut applied = false;
+            for poll in 0..APPLY_MAX_POLLS {
+                if poll > 0 {
+                    tokio::time::sleep(Duration::from_secs(APPLY_POLL_SECS)).await;
+                }
+                let post_wal = self.archiver.fetch_wal_tables().await.with_context(|| {
+                    format!("{}: wal_tables() unreadable after restore", file.table)
+                })?;
+                match super::wal_apply_verdict(&post_wal, &file.table) {
+                    super::WalApplyVerdict::Applied => {
+                        applied = true;
+                        break;
+                    }
+                    super::WalApplyVerdict::Lagging { .. } => {}
+                    other => anyhow::bail!(
+                        "{}: WAL did not apply restored rows ({})",
+                        file.table,
+                        other.as_str()
+                    ),
+                }
+            }
+            anyhow::ensure!(
+                applied,
+                "{}: WAL did not finish applying restored rows within {}s",
+                file.table,
+                u64::from(APPLY_MAX_POLLS) * APPLY_POLL_SECS
+            );
             sent = sent.saturating_add(file.rows);
         }
         Ok(sent)

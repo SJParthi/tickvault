@@ -269,13 +269,32 @@ fn write_in(dir: &Path, date: &str, fresh: Vec<ContractRow>) -> anyhow::Result<u
     Ok(rows.len())
 }
 
+/// Zero-allocation `io::Write` sink that counts serialized bytes without
+/// materializing a redundant ~12 MB JSON buffer in memory.
+struct ByteCounter(u64);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .saturating_add(u64::try_from(buf.len()).unwrap_or(u64::MAX));
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn save_note(
     dir: &Path,
     date: &str,
     mut note: CompletedNote,
     rows: &[ContractRow],
 ) -> anyhow::Result<()> {
-    note.bytes = u64::try_from(serde_json::to_vec(rows)?.len())?;
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, rows)?;
+    note.bytes = counter.0;
     std::fs::create_dir_all(dir)?;
     let path = note_path(dir, date);
     let tmp = path.with_extension("json.tmp");
@@ -367,3 +386,38 @@ pub(crate) fn completed_contracts_note(
 #[cfg(test)]
 #[path = "contracts_last_good_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wave42_tests {
+    use super::*;
+
+    #[test]
+    fn test_wave42_contracts_last_good_zero_alloc_byte_counter() {
+        let rows = vec![
+            ContractRow {
+                i: 50_001,
+                x: "NSE".to_owned(),
+                c: "OPTIDX".to_owned(),
+                e: 20261231,
+                s: 2_500_000,
+                l: "CE".to_owned(),
+                u: "NIFTY".to_owned(),
+                z: 75,
+            },
+            ContractRow {
+                i: 50_002,
+                x: "BSE".to_owned(),
+                c: "OPTIDX".to_owned(),
+                e: 20261231,
+                s: 8_000_000,
+                l: "PE".to_owned(),
+                u: "SENSEX".to_owned(),
+                z: 20,
+            },
+        ];
+        let mut counter = ByteCounter(0);
+        serde_json::to_writer(&mut counter, &rows).expect("serialize");
+        let expected = u64::try_from(serde_json::to_vec(&rows).expect("vec").len()).expect("len");
+        assert_eq!(counter.0, expected);
+    }
+}

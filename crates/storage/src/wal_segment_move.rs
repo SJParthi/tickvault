@@ -28,26 +28,71 @@ pub(crate) fn check_replay_names(segments: &[std::path::PathBuf]) -> anyhow::Res
     Ok(())
 }
 
+fn sync_move_dir_best_effort(dir: &Path) {
+    let Err(err) = crate::seal_spill::sync_directory(dir) else {
+        return;
+    };
+    if matches!(
+        err.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+    ) {
+        tracing::debug!(
+            dir = %dir.display(),
+            error = %err,
+            "WAL move directory sync skipped"
+        );
+        return;
+    }
+    metrics::counter!("tv_wal_fsync_errors_total").increment(1);
+    tracing::error!(
+        code = tickvault_common::error_code::ErrorCode::HotPath01SyncFsFailed.code_str(),
+        dir = %dir.display(),
+        error = %err,
+        "WAL directory sync FAILED after moving segment"
+    );
+}
+
+fn sync_move_dirs(from: &Path, to: &Path) {
+    let dst_dir = to.parent().filter(|p| !p.as_os_str().is_empty());
+    let src_dir = from.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(dst) = dst_dir {
+        sync_move_dir_best_effort(dst);
+    }
+    if let Some(src) = src_dir
+        && dst_dir != Some(src)
+    {
+        sync_move_dir_best_effort(src);
+    }
+}
+
 /// Move one segment without overwriting an earlier capture. A collision keeps
 /// both originals where they are so an operator can reconcile their identities.
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 pub(crate) fn move_segment(from: &Path, to: &Path) -> io::Result<()> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
-    let _names = SEGMENT_NAMES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(io::Error::from)
+    {
+        let _names = SEGMENT_NAMES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(io::Error::from)?;
+    }
+    sync_move_dirs(from, to);
+    Ok(())
 }
 
 /// Filesystems without an atomic exclusive rename can still retain both files
 /// across a crash between linking and unlinking. An existing name is always held.
 #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
 pub(crate) fn move_segment(from: &Path, to: &Path) -> io::Result<()> {
-    let _names = SEGMENT_NAMES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    std::fs::hard_link(from, to)?;
-    std::fs::remove_file(from)
+    {
+        let _names = SEGMENT_NAMES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::fs::hard_link(from, to)?;
+        std::fs::remove_file(from)?;
+    }
+    sync_move_dirs(from, to);
+    Ok(())
 }
 
 /// A verified prune pins its file descriptor while it checks the file. Check

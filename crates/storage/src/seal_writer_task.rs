@@ -313,12 +313,18 @@ fn drain_once_reading(
     match writer.flush() {
         Ok(()) => {
             let after = candle_sink();
-            if before.suspect || after.suspect || after.episodes != before.episodes {
+            if before.suspect
+                || after.suspect
+                || after.episodes != before.episodes
+                || after.unsafe_episodes != before.unsafe_episodes
+            {
                 // Wave-27 (DA-13b): QuestDB suspect around the flush — HTTP 204
                 // is not proof of WAL application. Keep the popped seals on
                 // disk too (DEDUP UPSERT makes replay idempotent) and
                 // skip note_clean_flush / note_live_commits.
-                let lag_only = after.lag_only && (before.lag_only || !before.suspect);
+                let lag_only = after.lag_only
+                    && (before.lag_only || !before.suspect)
+                    && after.unsafe_episodes == before.unsafe_episodes;
                 if pipeline.candle_episode.first_log(after.episodes) {
                     warn!(
                         code = ErrorCode::AggregatorSeal01IlpFailed.code_str(),
@@ -792,8 +798,9 @@ fn sort_by_write_time(files: &mut [PathBuf]) {
 }
 
 /// `true` for a regular file named `seals_v4-*` or legacy `seals-*`, ending `.bin` or `.ndjson`.
+/// Uses `symlink_metadata` so symlinks are never followed.
 fn is_seal_file(path: &Path) -> bool {
-    if !path.is_file() {
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
         return false;
     }
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -828,6 +835,11 @@ const FREE_PATH_NUMBERED_COPIES: u32 = 10_000;
 /// Time-tagged overflow names `free_path` probes before it gives up.
 const FREE_PATH_OVERFLOW_ATTEMPTS: u64 = 64;
 
+/// `true` only when no directory entry (including a dangling symlink) occupies `path`.
+fn path_is_free(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// Returns a path in `dir` for `name` that does not exist yet: `dir/name`,
 /// then `.1`, `.2`, … `.9999`, then `.overflow.<unix nanos>`. `None` when
 /// every probe is taken; the caller then leaves the file where it is.
@@ -847,14 +859,14 @@ const FREE_PATH_OVERFLOW_ATTEMPTS: u64 = 64;
 /// per staged or archived file.
 fn free_path(dir: &Path, name: &std::ffi::OsStr) -> Option<PathBuf> {
     let base = dir.join(name);
-    if !base.exists() {
+    if path_is_free(&base) {
         return Some(base);
     }
     let stem = name.to_string_lossy().into_owned();
     // O(1) EXEMPT: bounded probe of a cold directory, once per staged file
     for suffix in 1..FREE_PATH_NUMBERED_COPIES {
         let candidate = dir.join(format!("{stem}.{suffix}"));
-        if !candidate.exists() {
+        if path_is_free(&candidate) {
             return Some(candidate);
         }
     }
@@ -871,7 +883,7 @@ fn free_path(dir: &Path, name: &std::ffi::OsStr) -> Option<PathBuf> {
                 first_tag.wrapping_add(offset)
             ))
         })
-        .find(|candidate| !candidate.exists())
+        .find(|candidate| path_is_free(candidate))
 }
 
 /// What a walk over a staged spill file found besides its good seals.
@@ -2892,6 +2904,9 @@ impl MidSessionReplay {
         {
             self.healthy_since = Some(now_unix_secs);
         }
+        if let Some(last_failure) = self.last_failure_secs.as_mut() {
+            *last_failure = (*last_failure).min(now_unix_secs);
+        }
         if drain.ring_seals_popped > 0 && !drain.flushed_ok {
             self.note_failure(now_unix_secs);
         } else if drain.flushed_ok {
@@ -2909,6 +2924,9 @@ impl MidSessionReplay {
     /// O([`SEAL_REPLAY_HELD_LIMIT`]) on the transition into suspicion, O(1)
     /// otherwise.
     pub fn observe_probe(&mut self, probe: ReplayProbe, now_unix_secs: i64) -> usize {
+        if let Some(last_failure) = self.last_failure_secs.as_mut() {
+            *last_failure = (*last_failure).min(now_unix_secs);
+        }
         let entering = probe.suspect && !self.probe.suspect;
         let episode_changed = probe.suspect_episodes != self.probe.suspect_episodes;
         if probe.suspect != self.probe.suspect || episode_changed {
@@ -3061,6 +3079,9 @@ impl MidSessionReplay {
     ) -> ReplayOutcome {
         let mono_secs = self.mono_secs.max(mono_secs);
         self.mono_secs = mono_secs;
+        if let Some(last_failure) = self.last_failure_secs.as_mut() {
+            *last_failure = (*last_failure).min(now_unix_secs);
+        }
         if std::mem::take(&mut self.distrust_pending) {
             spill.distrust_commits();
         }
@@ -8406,6 +8427,7 @@ mod tests {
                 suspect: true,
                 lag_only,
                 episodes: 1,
+                unsafe_episodes: u64::from(!lag_only),
                 clean_probes: 5,
             };
             for cycle in 0..3u32 {
@@ -8448,6 +8470,7 @@ mod tests {
             suspect: true,
             lag_only: true,
             episodes: 1,
+            unsafe_episodes: 0,
             clean_probes: 5,
         };
         let mut drain = |pipeline: &mut SealAbsorptionPipeline, bucket: u32, ticks: u32, at| {
@@ -8509,6 +8532,7 @@ mod tests {
                 suspect: true,
                 lag_only: false,
                 episodes,
+                unsafe_episodes: episodes,
                 clean_probes: 0,
             };
             let now = jan1_noon_utc() + after_secs;
@@ -8604,6 +8628,69 @@ mod tests {
             };
             assert_eq!(replay.observe_probe(suspect, 10), 1);
             assert_eq!(replay.cursor.as_ref().map(|c| c.offset), Some(want));
+        }
+    }
+
+    #[test]
+    fn test_wave42_chaos_h5_m3_backward_clock_clamp_and_symlink_rejection() {
+        // Chaos H5: backward wall-clock jump clamps last_failure_secs so replay
+        // does not stay unhealthy for the entire duration of the backward jump.
+        let mut replay = MidSessionReplay::default();
+        let failed = DrainOutcome {
+            ring_seals_popped: 1,
+            flushed_ok: false,
+            ..DrainOutcome::default()
+        };
+        replay.observe(&failed, 10_000);
+        assert!(!replay.is_healthy(10_000));
+        // Clock jumps backwards by 5,000 seconds; observe_probe clamps last_failure_secs.
+        let _ = replay.observe_probe(
+            ReplayProbe {
+                clean_probes: 1,
+                ..ReplayProbe::default()
+            },
+            5_000,
+        );
+        assert!(
+            !replay.is_healthy(5_000),
+            "still inside quiet window right after backward step"
+        );
+        assert!(
+            replay.is_healthy(5_000 + SEAL_REPLAY_HEALTHY_SECS),
+            "Chaos H5: replay must recover after quiet window from clamped timestamp"
+        );
+
+        // Chaos M3: is_seal_file rejects symlinks and free_path skips dangling symlinks.
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "tv-wave42-chaos-m3-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create dir");
+            let real = dir.join("real.bin");
+            std::fs::write(&real, b"x").expect("write real");
+            let sym_seal = dir.join("seals_v4-2026-12-25.bin");
+            std::os::unix::fs::symlink(&real, &sym_seal).expect("symlink seal");
+            assert!(
+                !is_seal_file(&sym_seal),
+                "Chaos M3: is_seal_file must reject symlinks"
+            );
+
+            let dangling = dir.join("seals_v4-2026-12-26.bin");
+            std::os::unix::fs::symlink(dir.join("does-not-exist"), &dangling)
+                .expect("dangling symlink");
+            let chosen =
+                free_path(&dir, std::ffi::OsStr::new("seals_v4-2026-12-26.bin")).expect("free");
+            assert_ne!(
+                chosen, dangling,
+                "Chaos M3: free_path must not collide with a dangling symlink"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }

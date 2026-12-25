@@ -308,6 +308,8 @@ pub struct ContractQualityWriter {
     sender: Option<Sender>,
     buffer: Buffer,
     pending: usize,
+    pending_quality: usize,
+    pending_holes: usize,
 }
 
 impl ContractQualityWriter {
@@ -316,6 +318,7 @@ impl ContractQualityWriter {
     // TEST-EXEMPT: production ILP-connect constructor (needs live QuestDB); append and flush covered via for_test()
     pub fn new(config: &QuestDbConfig) -> Self {
         crate::ilp_overflow::register_overflow_baseline(CONTRACT_QUALITY_DAILY_TABLE);
+        crate::ilp_overflow::register_overflow_baseline(CONTRACT_HOLES_TABLE);
         let conf = format!(
             "http::addr={}:{};protocol_version=1;retry_timeout=0;request_timeout={};",
             config.host,
@@ -327,6 +330,8 @@ impl ContractQualityWriter {
                 buffer: s.new_buffer(),
                 sender: Some(s),
                 pending: 0,
+                pending_quality: 0,
+                pending_holes: 0,
             },
             Err(err) => {
                 warn!(
@@ -348,6 +353,8 @@ impl ContractQualityWriter {
             sender: None,
             buffer: Buffer::new(ProtocolVersion::V1),
             pending: 0,
+            pending_quality: 0,
+            pending_holes: 0,
         }
     }
 
@@ -363,7 +370,8 @@ impl ContractQualityWriter {
     /// # Errors
     /// Propagates ILP buffer errors; the buffer is put back as it was.
     pub fn append_quality(&mut self, r: &ContractQualityRow) -> Result<()> {
-        self.append_with(|buffer| {
+        let contract = tickvault_common::sanitize::sanitize_ilp_string(&r.contract);
+        self.append_with(false, |buffer| {
             buffer
                 .table(CONTRACT_QUALITY_DAILY_TABLE)?
                 .symbol("feed", r.feed.as_str())?
@@ -374,7 +382,7 @@ impl ContractQualityWriter {
                     TimestampNanos::new(r.day_start_ist_nanos),
                 )?
                 .column_i64("security_id", r.security_id)?
-                .column_str("contract", &r.contract)?
+                .column_str("contract", &contract)?
                 .column_i64("reason_bits", r.reason_bits)?
                 .column_i64("subscribed_from_secs", r.subscribed_from_secs)?
                 .column_i64("minutes_expected", r.minutes_expected)?
@@ -397,8 +405,9 @@ impl ContractQualityWriter {
     /// # Errors
     /// Propagates ILP buffer errors; the buffer is put back as it was.
     pub fn append_hole(&mut self, r: &ContractHoleRow) -> Result<()> {
-        let secs = r.end_ist_nanos.saturating_sub(r.start_ist_nanos) / 1_000_000_000;
-        self.append_with(|buffer| {
+        let secs = r.end_ist_nanos.saturating_sub(r.start_ist_nanos).max(0) / 1_000_000_000;
+        let contract = tickvault_common::sanitize::sanitize_ilp_string(&r.contract);
+        self.append_with(true, |buffer| {
             buffer
                 .table(CONTRACT_HOLES_TABLE)?
                 .symbol("feed", r.feed.as_str())?
@@ -410,7 +419,7 @@ impl ContractQualityWriter {
                     TimestampNanos::new(r.day_start_ist_nanos),
                 )?
                 .column_i64("security_id", r.security_id)?
-                .column_str("contract", &r.contract)?
+                .column_str("contract", &contract)?
                 .column_i64("connection_index", r.connection_index)?
                 .column_i64("hole_secs", secs)?
                 .column_bool("live_blind", r.live_blind)?
@@ -420,7 +429,11 @@ impl ContractQualityWriter {
         })
     }
 
-    fn append_with(&mut self, row: impl FnOnce(&mut Buffer) -> questdb::Result<()>) -> Result<()> {
+    fn append_with(
+        &mut self,
+        is_hole: bool,
+        row: impl FnOnce(&mut Buffer) -> questdb::Result<()>,
+    ) -> Result<()> {
         self.buffer.set_marker().context("set_marker")?;
         if let Err(err) = row(&mut self.buffer) {
             crate::audit_spill::rewind_ilp_buffer_after_error(
@@ -428,10 +441,62 @@ impl ContractQualityWriter {
                 &mut self.pending,
                 None,
             );
+            if self.pending == 0 {
+                self.pending_quality = 0;
+                self.pending_holes = 0;
+            }
             return Err(anyhow::Error::new(err).context("contract quality row"));
         }
         self.pending = self.pending.saturating_add(1);
+        if is_hole {
+            self.pending_holes = self.pending_holes.saturating_add(1);
+        } else {
+            self.pending_quality = self.pending_quality.saturating_add(1);
+        }
         Ok(())
+    }
+
+    fn discard_if_overflowing_both(&mut self) -> usize {
+        if self.pending < crate::ilp_overflow::MAX_PENDING_ROWS {
+            return 0;
+        }
+        if self.pending_holes == 0 {
+            let dropped = crate::ilp_overflow::discard_if_overflowing(
+                &mut self.buffer,
+                &mut self.pending,
+                CONTRACT_QUALITY_DAILY_TABLE,
+            );
+            if dropped > 0 {
+                self.pending_quality = 0;
+            }
+            return dropped;
+        }
+        if self.pending_quality == 0 {
+            let dropped = crate::ilp_overflow::discard_if_overflowing(
+                &mut self.buffer,
+                &mut self.pending,
+                CONTRACT_HOLES_TABLE,
+            );
+            if dropped > 0 {
+                self.pending_holes = 0;
+            }
+            return dropped;
+        }
+        let quality = std::mem::take(&mut self.pending_quality);
+        let holes = std::mem::take(&mut self.pending_holes);
+        metrics::counter!(
+            crate::ilp_overflow::PENDING_DISCARDED_COUNTER,
+            "table" => CONTRACT_QUALITY_DAILY_TABLE
+        )
+        .increment(quality as u64);
+        metrics::counter!(
+            crate::ilp_overflow::PENDING_DISCARDED_COUNTER,
+            "table" => CONTRACT_HOLES_TABLE
+        )
+        .increment(holes as u64);
+        self.buffer.clear();
+        self.pending = 0;
+        quality.saturating_add(holes)
     }
 
     /// Sends the buffered rows as one request.
@@ -443,27 +508,21 @@ impl ContractQualityWriter {
             return Ok(());
         }
         let Some(sender) = self.sender.as_mut() else {
-            let dropped = crate::ilp_overflow::discard_if_overflowing(
-                &mut self.buffer,
-                &mut self.pending,
-                CONTRACT_QUALITY_DAILY_TABLE,
-            );
+            let dropped = self.discard_if_overflowing_both();
             anyhow::bail!(
                 "contract quality tables: no ILP sender; {}",
                 crate::ilp_overflow::flush_failure_context("contract quality flush", dropped)
             );
         };
         if let Err(err) = sender.flush(&mut self.buffer) {
-            let dropped = crate::ilp_overflow::discard_if_overflowing(
-                &mut self.buffer,
-                &mut self.pending,
-                CONTRACT_QUALITY_DAILY_TABLE,
-            );
+            let dropped = self.discard_if_overflowing_both();
             return Err(anyhow::Error::new(err).context(
                 crate::ilp_overflow::flush_failure_context("contract quality flush", dropped),
             ));
         }
         self.pending = 0;
+        self.pending_quality = 0;
+        self.pending_holes = 0;
         Ok(())
     }
 }

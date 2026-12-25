@@ -953,14 +953,11 @@ async fn body_at(
     Ok((body, false))
 }
 
-/// `GET /api/fno-stocks` — the F&O stocks price movers. Bearer-gated and on
-/// the shared public rate limiter (both in `build_router_with_auth`); the
-/// body is cached for 2 s (`SharedAppState::fno_stocks_cache`), so a cache
-/// hit runs no query and reads no file. On a miss one request reads and the
-/// others wait for its answer; after the close see [`SettledSlot`]. Every
-/// answer is 200 with a status; see the module docs.
-// TEST-EXEMPT: covered by #[tokio::test] test_get_fno_stocks_cache_hit_skips_the_query (the pub-fn-test-guard greps #[test] files only, not #[tokio::test]).
-pub async fn get_fno_stocks(State(state): State<SharedAppState>) -> Response {
+async fn serve_fno_stocks_at(
+    state: &SharedAppState,
+    clock: super::stock_movers::LiveClock,
+    dir: &Path,
+) -> Response {
     if let Some(body) = state.fno_stocks_cache().get() {
         metrics::counter!("tv_api_cache_hits_total", "endpoint" => "fno_stocks").increment(1);
         return cached_json_response(body, "hit");
@@ -971,10 +968,9 @@ pub async fn get_fno_stocks(State(state): State<SharedAppState>) -> Response {
         metrics::counter!("tv_api_cache_hits_total", "endpoint" => "fno_stocks").increment(1);
         return cached_json_response(body, "hit");
     }
-    let clock = super::stock_movers::LiveClock::now();
-    let dir = Path::new(FNO_UNDERLYING_ARTIFACT_DIR);
-    match body_at(&mut held, &state, clock, dir).await {
+    match body_at(&mut held, state, clock, dir).await {
         Ok((body, true)) => {
+            state.fno_stocks_cache().put(body.clone());
             metrics::counter!("tv_api_cache_hits_total", "endpoint" => "fno_stocks").increment(1);
             cached_json_response(body, "hit")
         }
@@ -988,6 +984,19 @@ pub async fn get_fno_stocks(State(state): State<SharedAppState>) -> Response {
         )
             .into_response(),
     }
+}
+
+/// `GET /api/fno-stocks` — the F&O stocks price movers. Bearer-gated and on
+/// the shared public rate limiter (both in `build_router_with_auth`); the
+/// body is cached for 2 s (`SharedAppState::fno_stocks_cache`), so a cache
+/// hit runs no query and reads no file. On a miss one request reads and the
+/// others wait for its answer; after the close see [`SettledSlot`]. Every
+/// answer is 200 with a status; see the module docs.
+// TEST-EXEMPT: covered by #[tokio::test] test_get_fno_stocks_cache_hit_skips_the_query (the pub-fn-test-guard greps #[test] files only, not #[tokio::test]).
+pub async fn get_fno_stocks(State(state): State<SharedAppState>) -> Response {
+    let clock = super::stock_movers::LiveClock::now();
+    let dir = Path::new(FNO_UNDERLYING_ARTIFACT_DIR);
+    serve_fno_stocks_at(&state, clock, dir).await
 }
 
 #[cfg(test)]
@@ -1877,5 +1886,41 @@ pub(super) mod tests {
         assert_eq!(closed.stocks.len(), 1);
         assert_eq!(closed.as_of_ist.as_deref(), Some("15:42:10"));
         assert_eq!(closed.window_secs, 390 * 60);
+    }
+
+    #[tokio::test]
+    async fn test_settled_hit_populates_fno_stocks_cache_for_lock_free_reuse() {
+        let dir = list_dir("settled-cache-warm");
+        let (port, _count) = counting(dataset(&[RELIANCE])).await;
+        let state = mock_state(port);
+        // Seed the settled slot directly while leaving the 2s response cache empty.
+        {
+            let mut held = state.fno_stocks_settled().lock().await;
+            let (_, kept) = body_at(&mut held, &state, clock("2026-10-30 16:00:00", false), &dir)
+                .await
+                .expect("seed settled");
+            assert!(!kept);
+            assert!(held.is_some());
+        }
+        assert!(state.fno_stocks_cache().get().is_none());
+
+        // First request hits the settled slot (`Ok((body, true))`) and warms `fno_stocks_cache`.
+        let r1 = serve_fno_stocks_at(&state, clock("2026-10-30 16:00:05", false), &dir).await;
+        assert_eq!(r1.headers()["x-tv-cache"], "hit");
+        assert!(
+            state.fno_stocks_cache().get().is_some(),
+            "settled hit must warm fno_stocks_cache"
+        );
+
+        // Even while the settled Mutex is held, a subsequent request answers immediately
+        // from the lock-free 2s cache without re-serializing under the Mutex.
+        let _held_lock = state.fno_stocks_settled().lock().await;
+        let r2 = tokio::time::timeout(
+            Duration::from_millis(100),
+            serve_fno_stocks_at(&state, clock("2026-10-30 16:00:06", false), &dir),
+        )
+        .await
+        .expect("must not block on settled Mutex when fno_stocks_cache is warm");
+        assert_eq!(r2.headers()["x-tv-cache"], "hit");
     }
 }

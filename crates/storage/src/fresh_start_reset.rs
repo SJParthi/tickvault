@@ -1376,6 +1376,7 @@ pub async fn run_fresh_start_reset_retrying(
 // TEST-EXEMPT: thin wrapper over run_fresh_start_reset_with (mock-server tested below) plus a client build and the wall clock.
 pub async fn run_fresh_start_reset_at_boot(questdb: &QuestDbConfig) -> ResetDecision {
     let client = match Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(RESET_HTTP_TIMEOUT_SECS))
         .build()
     {
@@ -2381,6 +2382,7 @@ mod tests {
 
     fn client() -> Client {
         Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(2))
             .build()
             .unwrap()

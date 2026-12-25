@@ -234,12 +234,23 @@ impl OptionPcrWriter {
     /// of them). Propagates ILP buffer errors; the row at fault is taken back
     /// out.
     pub fn append_picture(&mut self, picture: &ChainSnapshot) -> Result<()> {
-        anyhow::ensure!(
-            self.pending < MAX_PENDING_ROWS,
-            "{MAX_PENDING_ROWS} rows already wait; this minute is left out"
-        );
+        let next_pending = self
+            .pending
+            .checked_add(picture.groups.len())
+            .filter(|&total| total <= MAX_PENDING_ROWS)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{MAX_PENDING_ROWS} rows bound exceeded ({} pending + {} incoming); \
+                     this minute is left out",
+                    self.pending,
+                    picture.groups.len()
+                )
+            })?;
+        if picture.groups.is_empty() {
+            return Ok(());
+        }
+        self.buffer.set_marker().context("set_marker")?;
         for group in &picture.groups {
-            self.buffer.set_marker().context("set_marker")?;
             if let Err(err) = put_row(&mut self.buffer, picture, group) {
                 crate::audit_spill::rewind_ilp_buffer_after_error(
                     &mut self.buffer,
@@ -248,8 +259,9 @@ impl OptionPcrWriter {
                 );
                 return Err(anyhow::Error::new(err).context("option pcr row"));
             }
-            self.pending = self.pending.saturating_add(1);
         }
+        self.buffer.clear_marker();
+        self.pending = next_pending;
         Ok(())
     }
 
@@ -288,11 +300,17 @@ fn put_row(
     group: &ChainGroup,
 ) -> questdb::Result<()> {
     let p = &group.pcr;
+    let clean_underlying = tickvault_common::sanitize::sanitize_ilp_symbol(&group.underlying);
+    let underlying = if clean_underlying.is_empty() {
+        "n/a"
+    } else {
+        clean_underlying.as_ref()
+    };
     buffer
         .table(OPTION_PCR_1M_TABLE)?
         .symbol("feed", Feed::Dhan.as_str())?
         .symbol("segment", segment_code_to_str(group.option_segment))?
-        .symbol("underlying", &*group.underlying)?;
+        .symbol("underlying", underlying)?;
     if let Some((_, segment)) = group.underlying_key {
         buffer.symbol("underlying_segment", segment_code_to_str(segment))?;
     }
@@ -304,7 +322,7 @@ fn put_row(
         ("pcr_oi_change", p.by_open_interest_change()),
     ];
     for (name, value) in ratios {
-        if let Some(value) = value {
+        if let Some(value) = value.filter(|v| v.is_finite()) {
             buffer.column_f64(name, value)?;
         }
     }

@@ -1403,6 +1403,11 @@ pub struct AppliedWatermark {
     /// a QuestDB suspension episode, the settle recovery, the once-a-second
     /// persist); never by a shed or an ack.
     ranges: Mutex<RangesState>,
+    /// Serializes synchronous sidecar disk I/O (`UnappliedRangesFile::persist`)
+    /// without holding `ranges` across fsyncs (Wave-42 H8). Strict lock order:
+    /// `persist_lock -> ranges_io_lock -> ranges`. Never acquire while holding
+    /// `ranges` or `ack_gate`.
+    ranges_io_lock: Mutex<()>,
     /// `(sidecar, its tmp, the directory)`; set by the first [`Self::bind`].
     ranges_paths: OnceLock<(PathBuf, PathBuf, PathBuf)>,
     /// The slack-adjusted watermark loaded at the first [`Self::bind`]
@@ -1451,6 +1456,9 @@ struct RangesState {
     durable_gen: u16,
     /// The next generation to write; `0` = derive one from the clock.
     next_gen: u16,
+    /// Monotonic RAM mutation counter so an unlocked sidecar fsync never marks
+    /// a concurrently modified `RangesState` as durable (Wave-42 H8).
+    version: u64,
 }
 
 impl RangesState {
@@ -1461,7 +1469,16 @@ impl RangesState {
             parked_confirm: None,
             durable_gen: 0,
             next_gen: 0,
+            version: 0,
         }
+    }
+
+    /// Marks the RAM ranges as not yet durable and advances the mutation
+    /// version so an in-flight unlocked sidecar persist cannot stamp a stale
+    /// `durable_gen`. O(1).
+    fn mark_dirty(&mut self) {
+        self.durable_gen = 0;
+        self.version = self.version.wrapping_add(1);
     }
 
     /// Adds `span` to the migrated span (the union of the two). O(1).
@@ -1720,6 +1737,7 @@ impl AppliedWatermark {
             rescue_floors_ticks: [const { AtomicU64::new(0) }; RESCUE_FLOOR_SLOTS],
             rescue_floors_depth: [const { AtomicU64::new(0) }; RESCUE_FLOOR_SLOTS],
             ranges: Mutex::new(RangesState::new()),
+            ranges_io_lock: Mutex::new(()),
             ranges_paths: OnceLock::new(),
             boot_applied_floor: AtomicU64::new(0),
             boot_own_floor: AtomicU64::new(0),
@@ -1777,6 +1795,7 @@ impl AppliedWatermark {
             rescue_floors_ticks: std::array::from_fn(|_| AtomicU64::new(0)),
             rescue_floors_depth: std::array::from_fn(|_| AtomicU64::new(0)),
             ranges: Mutex::new(RangesState::new()),
+            ranges_io_lock: Mutex::new(()),
             ranges_paths: OnceLock::new(),
             boot_applied_floor: AtomicU64::new(0),
             boot_own_floor: AtomicU64::new(0),
@@ -1924,8 +1943,9 @@ impl AppliedWatermark {
             // Durable as-is only when the RAM set IS the sidecar it came from.
             if before.is_empty() && snap.ranges_gen != 0 && state.ranges == snap.ranges {
                 state.durable_gen = snap.ranges_gen;
+                state.version = state.version.wrapping_add(1);
             } else if state.ranges != before {
-                state.durable_gen = 0;
+                state.mark_dirty();
             }
         }
         // O(1) EXEMPT: fixed UNAPPLIED_BUCKETS iterations, boot-time seed
@@ -2304,7 +2324,7 @@ impl AppliedWatermark {
         }
         state.parked_confirm = pending;
         if changed {
-            state.durable_gen = 0;
+            state.mark_dirty();
         }
     }
 
@@ -2349,39 +2369,48 @@ impl AppliedWatermark {
     /// one persist when it confirms; otherwise a lock and a few compares.
     fn confirm_parked_if_due(&self, now: u64) -> bool {
         let confirmed = crate::off_worker::off_worker(|| {
-            let mut state = self.lock_ranges();
-            let pending = state.parked_confirm?;
-            let outcome = if self.suspect_episodes.load(Ordering::Acquire) != pending.episodes_at {
-                Some("held_episode")
-            } else if pending.contaminated {
-                Some("held_contaminated")
-            } else {
-                None
-            };
-            if let Some(outcome) = outcome {
-                state.parked_confirm = None;
-                metrics::counter!(WAL_PARKED_CONFIRM_COUNTER, "outcome" => outcome).increment(1);
-                return None;
-            }
-            if self.sink_suspect.load(Ordering::Acquire)
-                || now < pending.ready_mono
-                || self.clean_probes.load(Ordering::Acquire) < pending.probes_needed
-            {
-                return None;
-            }
-            match state.ranges.remove_span(pending.lo, pending.hi) {
-                None => {
-                    metrics::counter!(WAL_PARKED_CONFIRM_COUNTER, "outcome" => "held_full")
+            let (pending, need_write) = {
+                let mut state = self.lock_ranges();
+                let pending = state.parked_confirm?;
+                let outcome =
+                    if self.suspect_episodes.load(Ordering::Acquire) != pending.episodes_at {
+                        Some("held_episode")
+                    } else if pending.contaminated {
+                        Some("held_contaminated")
+                    } else {
+                        None
+                    };
+                if let Some(outcome) = outcome {
+                    state.parked_confirm = None;
+                    metrics::counter!(WAL_PARKED_CONFIRM_COUNTER, "outcome" => outcome)
                         .increment(1);
                     return None;
                 }
-                Some(changed) => {
-                    state.parked_confirm = None;
-                    let migrated = state.settle_migrated();
-                    if changed || migrated {
-                        self.write_ranges_locked(&mut state);
+                if self.sink_suspect.load(Ordering::Acquire)
+                    || now < pending.ready_mono
+                    || self.clean_probes.load(Ordering::Acquire) < pending.probes_needed
+                {
+                    return None;
+                }
+                match state.ranges.remove_span(pending.lo, pending.hi) {
+                    None => {
+                        metrics::counter!(WAL_PARKED_CONFIRM_COUNTER, "outcome" => "held_full")
+                            .increment(1);
+                        return None;
+                    }
+                    Some(changed) => {
+                        state.parked_confirm = None;
+                        let migrated = state.settle_migrated();
+                        let need_write = changed || migrated;
+                        if need_write {
+                            state.mark_dirty();
+                        }
+                        (pending, need_write)
                     }
                 }
+            };
+            if need_write {
+                self.persist_ranges_unlocked(true);
             }
             Some(pending)
         });
@@ -2701,8 +2730,13 @@ impl AppliedWatermark {
         } else {
             state.ranges.trim_below(range_ceiling)
         };
-        if state.settle_migrated() || changed {
-            self.write_ranges_locked(&mut state);
+        let need_write = state.settle_migrated() || changed;
+        if need_write {
+            state.mark_dirty();
+        }
+        drop(state);
+        if need_write {
+            self.persist_ranges_unlocked(true);
         }
     }
 
@@ -2765,15 +2799,21 @@ impl AppliedWatermark {
         if lo > hi {
             return false;
         }
-        let mut state = self.lock_ranges();
-        // W4: a range added for any other reason over a waiting parked
-        // confirmation keeps that span for good.
-        if let Some(p) = state.parked_confirm.as_mut() {
-            p.note_add(frame_floor(lo), hi);
-        }
-        let changed = state.ranges.add_range(frame_floor(lo), hi);
+        let changed = {
+            let mut state = self.lock_ranges();
+            // W4: a range added for any other reason over a waiting parked
+            // confirmation keeps that span for good.
+            if let Some(p) = state.parked_confirm.as_mut() {
+                p.note_add(frame_floor(lo), hi);
+            }
+            let changed = state.ranges.add_range(frame_floor(lo), hi);
+            if changed {
+                state.mark_dirty();
+            }
+            changed
+        };
         if changed {
-            self.write_ranges_locked(&mut state);
+            self.persist_ranges_unlocked(true);
         }
         changed
     }
@@ -2791,10 +2831,17 @@ impl AppliedWatermark {
     /// for ever). O(32 × log spans + spans), cold: after the boot refold and
     /// each catch-up round.
     pub fn clip_unapplied_ranges_to(&self, spans: &[(u64, u64)]) -> bool {
-        let mut state = self.lock_ranges();
-        let changed = state.ranges.clip_to(spans);
-        if state.settle_migrated() || changed {
-            self.write_ranges_locked(&mut state);
+        let (changed, need_write) = {
+            let mut state = self.lock_ranges();
+            let changed = state.ranges.clip_to(spans);
+            let need_write = state.settle_migrated() || changed;
+            if need_write {
+                state.mark_dirty();
+            }
+            (changed, need_write)
+        };
+        if need_write {
+            self.persist_ranges_unlocked(true);
         }
         changed
     }
@@ -2805,10 +2852,17 @@ impl AppliedWatermark {
     /// `settling/unreadable/`. Returns whether the ranges changed. O(32) plus
     /// at most one small file write, cold.
     pub(crate) fn trim_unapplied_ranges_below(&self, seq: u64) -> bool {
-        let mut state = self.lock_ranges();
-        let changed = state.ranges.trim_below(seq);
-        if state.settle_migrated() || changed {
-            self.write_ranges_locked(&mut state);
+        let (changed, need_write) = {
+            let mut state = self.lock_ranges();
+            let changed = state.ranges.trim_below(seq);
+            let need_write = state.settle_migrated() || changed;
+            if need_write {
+                state.mark_dirty();
+            }
+            (changed, need_write)
+        };
+        if need_write {
+            self.persist_ranges_unlocked(true);
         }
         changed
     }
@@ -2977,10 +3031,15 @@ impl AppliedWatermark {
             out.tail = Some((tail_lo, own_floor));
         }
         state.settle_migrated();
-        if state.ranges != before || out.migrated_overflow || state.durable_gen == 0 {
-            self.write_ranges_locked(&mut state);
+        let need_write = state.ranges != before || out.migrated_overflow || state.durable_gen == 0;
+        if need_write {
+            state.mark_dirty();
         }
         out.ranges = state.ranges.len();
+        drop(state);
+        if need_write {
+            self.persist_ranges_unlocked(true);
+        }
         Some(out)
     }
 
@@ -2992,13 +3051,21 @@ impl AppliedWatermark {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Writes `state` to the sidecar under the caller's lock and records the
-    /// generation that now holds it durably. Unbound: nothing to write
-    /// (`durable_gen` stays 0, so the file's pad names no sidecar and the
-    /// ranges load only as their bucket encoding, or as an unbounded bit when
-    /// they do not fit). A failure leaves `durable_gen` at 0 and is counted,
-    /// warned once per episode, and retried by the next persist. Cold: one
-    /// small file, two fsyncs.
+    /// Writes the current RAM ranges to the sidecar WITHOUT holding `self.ranges`
+    /// across the synchronous `UnappliedRangesFile::persist` disk fsync (Wave-42
+    /// H8). Disk I/O is serialized under `self.ranges_io_lock` (strict lock order:
+    /// `persist_lock -> ranges_io_lock -> ranges`) so concurrent writers never
+    /// race on the sidecar `.tmp`, while `snapshot()` and suspicion-exit range
+    /// installs never block behind disk fsyncs.
+    ///
+    /// Unbound: nothing to write (`durable_gen` stays 0, so the file's pad names
+    /// no sidecar and the ranges load only as their bucket encoding, or as an
+    /// unbounded bit when they do not fit). A failure leaves `durable_gen` at 0
+    /// and is counted, warned once per episode, and retried by the next persist.
+    /// If a concurrent mutator modifies `self.ranges` during the fsync, its
+    /// `mark_dirty()` bumps `version` and clears `durable_gen`, so the finishing
+    /// persist updates `next_gen` without falsely marking the newer state durable.
+    /// Cold: one small file, two fsyncs.
     ///
     /// **Honest limit (2026-10-20, PR W review round 3, L2), not fixed:** on
     /// a full disk the tmp file cannot be created, so `durable_gen` stays 0,
@@ -3012,27 +3079,53 @@ impl AppliedWatermark {
     /// `applied.tvaw`, so rewriting one file in place while the other cannot
     /// be written turns a trusted pair into an untrusted one. Every
     /// direction stays "replay more"; freeing the disk is the operator's step.
-    fn write_ranges_locked(&self, state: &mut RangesState) {
-        state.durable_gen = 0;
+    fn persist_ranges_unlocked(&self, wait: bool) {
         let Some((path, tmp, dir)) = self.ranges_paths.get() else {
             return;
         };
-        let generation = if state.next_gen == 0 {
-            next_generation(u16::try_from((wall_nanos() >> 20) & 0xFFFF).unwrap_or(1))
+        let _io = if wait {
+            self.ranges_io_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
         } else {
-            state.next_gen
+            match self.ranges_io_lock.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return,
+            }
         };
-        let file = UnappliedRangesFile {
-            ranges: state.ranges,
-            migrated_overflow: state.migrated_span.is_some(),
-            migrated_span: state.migrated_span,
-            generation,
-            dir_tag: self.dir_tag.load(Ordering::Acquire),
+        let (snap_version, file) = {
+            let state = self.lock_ranges();
+            if state.durable_gen != 0 {
+                return;
+            }
+            let generation = if state.next_gen == 0 {
+                next_generation(u16::try_from((wall_nanos() >> 20) & 0xFFFF).unwrap_or(1))
+            } else {
+                state.next_gen
+            };
+            let file = UnappliedRangesFile {
+                ranges: state.ranges,
+                migrated_overflow: state.migrated_span.is_some(),
+                migrated_span: state.migrated_span,
+                generation,
+                dir_tag: self.dir_tag.load(Ordering::Acquire),
+            };
+            (state.version, file)
         };
+        // `self.ranges` is unlocked during synchronous disk I/O + fsync.
         match file.persist(path, tmp, dir) {
             Ok(()) => {
-                state.durable_gen = generation;
-                state.next_gen = next_generation(generation);
+                {
+                    let mut state = self.lock_ranges();
+                    state.next_gen = next_generation(file.generation);
+                    if state.version == snap_version
+                        && state.ranges == file.ranges
+                        && state.migrated_span == file.migrated_span
+                    {
+                        state.durable_gen = file.generation;
+                    }
+                }
                 if self.ranges_failing.swap(false, Ordering::AcqRel) {
                     tracing::info!(
                         path = %path.display(),
@@ -3513,7 +3606,7 @@ impl AppliedWatermark {
                 Err(std::sync::TryLockError::WouldBlock) => return,
             }
         };
-        let bytes = {
+        let need_sidecar = {
             let mut state = if wait {
                 self.ranges
                     .lock()
@@ -3526,9 +3619,26 @@ impl AppliedWatermark {
                 }
             };
             let bounded = self.bound_known_overflow_locked(&mut state);
-            if bounded || (state.durable_gen == 0 && !state.ranges.is_empty()) {
-                self.write_ranges_locked(&mut state);
+            if bounded {
+                state.mark_dirty();
             }
+            bounded || (state.durable_gen == 0 && !state.ranges.is_empty())
+        };
+        if need_sidecar {
+            self.persist_ranges_unlocked(wait);
+        }
+        let bytes = {
+            let state = if wait {
+                self.ranges
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            } else {
+                match self.ranges.try_lock() {
+                    Ok(guard) => guard,
+                    Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => return,
+                }
+            };
             let effective_now = mono_now.unwrap_or_else(mono_nanos);
             let mut snap = self.durable_view(&mut lag, effective_now, &state);
             snap.persisted_at_nanos = wall_nanos();
@@ -7025,5 +7135,119 @@ mod wide_range_tests {
             }
             drop(std::fs::remove_dir_all(&dir));
         }
+    }
+
+    #[test]
+    fn test_wave42_wal_dir_sync_failure_raises_lost_mark_and_watermark_unlocks_fsync() {
+        use std::sync::Arc;
+
+        // 1. H7: WAL directory sync real I/O failure MUST raise both
+        //    `wal_frame_fate::lost_high_seq()` AND `wal_health_totals().sync_errors`,
+        //    while NotFound/Unsupported do not.
+        let flushed_seq = crate::wal_frame_fate::flushed_high_seq()
+            .max(10_000_000)
+            .saturating_add(4_096);
+        crate::wal_frame_fate::note_flushed_through(flushed_seq);
+        let sync_errs_before =
+            crate::host_capacity_minute::wal_health::wal_health_totals().sync_errors;
+        crate::ws_frame_spill::full_disk::report_dir_sync_result(
+            Path::new("/tmp/wave42-missing-wal-dir"),
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+        );
+        assert_eq!(
+            crate::host_capacity_minute::wal_health::wal_health_totals().sync_errors,
+            sync_errs_before,
+            "NotFound must not count as a device sync error"
+        );
+        crate::ws_frame_spill::full_disk::report_dir_sync_result(
+            Path::new("/tmp/wave42-failed-wal-dir"),
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+        );
+        assert!(
+            crate::host_capacity_minute::wal_health::wal_health_totals().sync_errors
+                > sync_errs_before,
+            "real WAL dir sync failure must count sync_errors"
+        );
+        assert!(
+            crate::wal_frame_fate::lost_high_seq() >= flushed_seq,
+            "real WAL dir sync failure must raise lost_high_seq through flushed_high_seq"
+        );
+
+        // 2. H7: wal_segment_move::move_segment across two directories succeeds
+        //    and syncs both source and destination directories cleanly.
+        let move_root = crate::audit_spill::test_support::TestDir::new();
+        let src_dir = move_root.path().join("wal");
+        let dst_dir = move_root.path().join("archive");
+        std::fs::create_dir_all(&src_dir).expect("src dir");
+        std::fs::create_dir_all(&dst_dir).expect("dst dir");
+        let src_seg = src_dir.join("seg-001.wal");
+        let dst_seg = dst_dir.join("seg-001.wal");
+        std::fs::write(&src_seg, b"wal-payload").expect("write seg");
+        crate::wal_segment_move::move_segment(&src_seg, &dst_seg).expect("move segment");
+        assert!(!src_seg.exists() && dst_seg.exists());
+
+        // 3. H8: AppliedWatermark releases `self.ranges` BEFORE synchronous
+        //    sidecar disk fsync (`UnappliedRangesFile::persist`), serializing IO
+        //    under `ranges_io_lock`. Holding `ranges_io_lock` must NOT block
+        //    `snapshot()` or `note_questdb_probe()`!
+        let wm_dir = crate::audit_spill::test_support::TestDir::new();
+        let wm = Arc::new(AppliedWatermark::new_for_tests());
+        wm.bind(wm_dir.path());
+        let lo_a = 10_u64 << UNAPPLIED_BUCKET_SHIFT;
+        let hi_a = (12_u64 << UNAPPLIED_BUCKET_SHIFT) + 123;
+        let lo_b = 20_u64 << UNAPPLIED_BUCKET_SHIFT;
+        let hi_b = (22_u64 << UNAPPLIED_BUCKET_SHIFT) + 456;
+        assert!(wm.add_unapplied_range(lo_a, hi_a));
+        assert_ne!(wm.lock_ranges().durable_gen, 0, "sidecar persisted durably");
+
+        // Hold `ranges_io_lock` to simulate an active slow disk fsync.
+        let io_guard = wm
+            .ranges_io_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let wm_bg = Arc::clone(&wm);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let snap = wm_bg.snapshot();
+            assert!(snap.range_has_unapplied(lo_a, hi_a));
+            // Mutate RAM ranges directly while IO lock is held: must NOT block!
+            {
+                let mut st = wm_bg.lock_ranges();
+                assert!(st.ranges.add_range(frame_floor(lo_b), hi_b));
+                st.mark_dirty();
+                assert_eq!(st.durable_gen, 0);
+            }
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("snapshot() and lock_ranges() must NEVER block while ranges_io_lock is held");
+        handle.join().expect("join bg");
+        drop(io_guard);
+
+        // Once IO lock releases, persist_now() writes the updated sidecar and
+        // reload recovers BOTH ranges.
+        wm.persist_now();
+        assert_ne!(wm.lock_ranges().durable_gen, 0);
+        let reloaded = AppliedWatermark::new_for_tests();
+        reloaded.bind(wm_dir.path());
+        let reloaded_snap = reloaded.snapshot();
+        assert!(reloaded_snap.range_has_unapplied(lo_a, hi_a));
+        assert!(reloaded_snap.range_has_unapplied(lo_b, hi_b));
+
+        // Source-level lock hygiene pin: `file.persist(` runs AFTER `lock_ranges()` drops.
+        let src = include_str!("wal_applied_watermark.rs");
+        let start = src
+            .find("    fn persist_ranges_unlocked(&self, wait: bool) {")
+            .expect("persist_ranges_unlocked present");
+        let body = &src[start..start + src[start..].find("\n    }\n").expect("end")];
+        let snap_lock = body
+            .find("let state = self.lock_ranges();")
+            .expect("snap lock");
+        let persist_call = body.find("match file.persist(").expect("file.persist");
+        let between = &body[snap_lock..persist_call];
+        assert!(
+            between.contains("};"),
+            "self.ranges guard must drop before file.persist runs: {between}"
+        );
     }
 }

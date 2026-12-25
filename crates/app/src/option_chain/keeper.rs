@@ -258,7 +258,7 @@ impl ChainKeeper {
             let input = GreeksInput {
                 now_ist_ns: at.now_ist_ns,
                 ends_ist_secs: ends.and_then(|end| {
-                    if end.saturating_mul(NANOS_PER_SEC) > at.now_ist_ns {
+                    if end > at.minute_ist_secs {
                         Ok(end)
                     } else {
                         Err(Unknown::Expired)
@@ -476,3 +476,88 @@ fn row_of(
 #[cfg(test)]
 #[path = "keeper_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wave42_tests {
+    use super::super::fixture::{NIFTY_IDS, NS, chain, facts, packet, watched};
+    use super::super::layout::build_layout;
+    use super::*;
+
+    #[test]
+    fn test_wave42_final_minute_expiry_greeks_not_wiped() {
+        let exp_ymd = 20_261_229u32;
+        let exp_midnight = ist_midnight_secs(exp_ymd).expect("date");
+        let exp_day = exp_midnight / SECS_PER_DAY;
+        for (class, underlying, spot_p, strike_p, close_sod, opt_ltp) in [
+            ("OPTIDX", "NIFTY", 2_400_000, 2_400_000, 55_800i64, 15.0f32), // 15:30 index close
+            ("OPTSTK", "RELIANCE", 130_000, 130_000, 56_700i64, 1.0f32),   // 15:45 stock close
+        ] {
+            let table = facts(&chain(class, underlying, exp_ymd, &[strike_p], NIFTY_IDS));
+            let mut keeper = ChainKeeper::new(0.06, 5);
+            keeper.roll_to(exp_day);
+            keeper.set_layout(build_layout(&table, &watched(&[NIFTY_IDS]), |_| {
+                Some((13, 0))
+            }));
+
+            // Trade at 15:29:30 (index) or 15:44:30 (stock) — 30 seconds before expiry.
+            let final_minute_start = exp_midnight + close_sod - 60;
+            let trade_at = final_minute_start + 30;
+            let mut pkt = packet(NIFTY_IDS, trade_at, opt_ltp, 650);
+            pkt.received_ist_ns = trade_at * NS;
+            keeper.on_packet(&pkt, Some(spot_p));
+
+            // Snapshot for final minute is taken at `final_minute_start + 62` (= close + 2s).
+            let final_moment = Moment {
+                now_ist_ns: (final_minute_start + 62) * NS,
+                minute_ist_secs: final_minute_start,
+                session: SessionKind::Regular,
+                packets_missed: 0,
+            };
+            let snap = keeper
+                .picture(
+                    &final_moment,
+                    |_| {
+                        Some(Spot {
+                            paise: spot_p,
+                            trade_ist_secs: exp_midnight + 55_790,
+                        })
+                    },
+                    None,
+                    || {},
+                )
+                .expect("snapshot");
+            assert_ne!(
+                snap.rows[0].greeks,
+                Err(Unknown::Expired),
+                "{class} final-minute Greeks must not be wiped to Expired at close+2s"
+            );
+            assert!(
+                snap.rows[0].greeks.is_ok(),
+                "{class} final-minute Greeks expected Ok, got {:?}",
+                snap.rows[0].greeks
+            );
+
+            // Minute starting AT close (`15:30` / `15:45`) IS expired.
+            let after_moment = Moment {
+                now_ist_ns: (exp_midnight + close_sod + 62) * NS,
+                minute_ist_secs: exp_midnight + close_sod,
+                session: SessionKind::Regular,
+                packets_missed: 0,
+            };
+            let after_snap = keeper
+                .picture(
+                    &after_moment,
+                    |_| {
+                        Some(Spot {
+                            paise: spot_p,
+                            trade_ist_secs: exp_midnight + 55_790,
+                        })
+                    },
+                    None,
+                    || {},
+                )
+                .expect("after snapshot");
+            assert_eq!(after_snap.rows[0].greeks, Err(Unknown::Expired));
+        }
+    }
+}

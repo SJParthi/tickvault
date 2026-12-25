@@ -3999,13 +3999,22 @@ mod tests {
         let order_id = place_paper(&mut oms, 13, TransactionType::Buy).await;
         let order = oms.order(&order_id).cloned().expect("tracked"); // APPROVED: test
         assert_eq!(order.exchange_segment, ExchangeSegment::IdxI);
-        // Segment code 1 = NSE_EQ: the fill names another instrument.
+        // Segment code 1 = NSE_EQ: Wave 42 OMS hardening refuses to let a
+        // mismatched wire segment overwrite the order's authoritative segment.
         let synthetic = synthesize_paper_fill(&order, 100.0, 1).expect("fill"); // APPROVED: test
-        let fill = oms
+        let mut fill = oms
             .handle_order_update(&synthetic)
             .ok()
             .flatten()
             .expect("fill event"); // APPROVED: test
+        assert_eq!(
+            fill.segment_code,
+            ExchangeSegment::IdxI.binary_code(),
+            "OMS preserves authoritative order segment against mismatched wire segment"
+        );
+        // Simulate downstream mis-booking to NSE_EQ (code 1) so local_reconcile's
+        // order-fold detector is exercised end-to-end.
+        fill.segment_code = ExchangeSegment::NseEquity.binary_code();
         assert!(apply_fill(&mut risk, &mut book, &fill, None));
         assert_eq!(
             risk.net_lots_for_in_segment(13, ExchangeSegment::NseEquity),

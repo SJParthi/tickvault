@@ -825,6 +825,20 @@ impl OrderRecords {
             exported.rows,
             recount.map(|t| t.rows)
         );
+        // Re-check WAL apply AFTER upload & recount: unapplied WAL arrivals
+        // mid-export would not yet show up in `recount`, and a WAL suspension
+        // mid-export leaves the day incomplete.
+        let post_wal = self
+            .archiver
+            .fetch_wal_tables()
+            .await
+            .context("wal_tables() unreadable after upload")?;
+        let post_verdict = wal_apply_verdict(&post_wal, table);
+        anyhow::ensure!(
+            post_verdict == WalApplyVerdict::Applied,
+            "{table}: its WAL is not applied after upload ({})",
+            post_verdict.as_str()
+        );
         Ok(TableCopy::Placed(SealedTable {
             table: table.to_string(),
             order_by: order_by.to_string(),

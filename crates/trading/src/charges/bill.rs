@@ -100,36 +100,59 @@ impl ChargeBill {
     }
 }
 
-/// `n / d` rounded half up, for `n >= 0`.
-const fn half_up(n: i128, d: i128) -> i128 {
-    (2 * n + d) / (2 * d)
+/// `n / d` rounded half up, for `n >= 0` and `d > 0`. `None` on overflow or
+/// invalid input.
+const fn half_up(n: i128, d: i128) -> Option<i128> {
+    if n < 0 || d <= 0 {
+        return None;
+    }
+    let Some(two_n) = n.checked_mul(2) else {
+        return None;
+    };
+    let Some(num) = two_n.checked_add(d) else {
+        return None;
+    };
+    let Some(den) = d.checked_mul(2) else {
+        return None;
+    };
+    Some(num / den)
 }
 
 /// The whole day's bill for one contract. Exchange and SEBI fees on turnover,
 /// each to the paisa; STT on the premium sold and stamp duty on the premium
 /// bought, each to the paisa and then once to the rupee; GST on brokerage +
-/// exchange + SEBI fee, to the paisa. `None` when a total is negative or a
-/// line does not fit `i64`. O(1).
+/// exchange + SEBI fee, to the paisa. `None` when rates or totals are out of
+/// range, negative, or any intermediate/total sum overflows. O(1).
 #[must_use]
 pub fn day_bill(rates: &OptionRates, t: &DayTotals) -> Option<ChargeBill> {
-    if !t.is_sane() {
+    if !t.is_sane() || !rates.is_sane() {
         return None;
     }
     let buy = i128::from(t.buy_value_paise);
     let sell = i128::from(t.sell_value_paise);
-    let part = |value: i128, ppb: i64| half_up(value * i128::from(ppb), PPB);
-    let to_rupee = |paise: i128| half_up(paise, PAISE_PER_RUPEE) * PAISE_PER_RUPEE;
-    let brokerage = i128::from(rates.brokerage_paise_per_order) * i128::from(t.orders);
-    let exchange = part(buy + sell, rates.exchange_ppb);
-    let sebi = part(buy + sell, rates.sebi_ppb);
-    let stt = to_rupee(part(sell, rates.stt_sell_ppb));
-    let stamp = to_rupee(part(buy, rates.stamp_buy_ppb));
-    let gst = half_up(
-        (brokerage + exchange + sebi) * i128::from(rates.gst_bps),
-        BPS,
-    );
+    let turnover = buy.checked_add(sell)?;
+    let part = |value: i128, ppb: i64| -> Option<i128> {
+        half_up(value.checked_mul(i128::from(ppb))?, PPB)
+    };
+    let to_rupee = |paise: i128| -> Option<i128> {
+        half_up(paise, PAISE_PER_RUPEE)?.checked_mul(PAISE_PER_RUPEE)
+    };
+    let brokerage =
+        i128::from(rates.brokerage_paise_per_order).checked_mul(i128::from(t.orders))?;
+    let exchange = part(turnover, rates.exchange_ppb)?;
+    let sebi = part(turnover, rates.sebi_ppb)?;
+    let stt = to_rupee(part(sell, rates.stt_sell_ppb)?)?;
+    let stamp = to_rupee(part(buy, rates.stamp_buy_ppb)?)?;
+    let gst_base = brokerage.checked_add(exchange)?.checked_add(sebi)?;
+    let gst = half_up(gst_base.checked_mul(i128::from(rates.gst_bps))?, BPS)?;
+    let total = brokerage
+        .checked_add(exchange)?
+        .checked_add(sebi)?
+        .checked_add(stt)?
+        .checked_add(stamp)?
+        .checked_add(gst)?;
     // The whole bill must fit, not only each line.
-    i64::try_from(brokerage + exchange + sebi + stt + stamp + gst).ok()?;
+    i64::try_from(total).ok()?;
     Some(ChargeBill {
         brokerage_paise: i64::try_from(brokerage).ok()?,
         exchange_paise: i64::try_from(exchange).ok()?,
@@ -144,6 +167,9 @@ pub fn day_bill(rates: &OptionRates, t: &DayTotals) -> Option<ChargeBill> {
 /// units, paise), would add to the day's bill. `Some(0)` when flat. O(1).
 #[must_use]
 pub fn exit_estimate_paise(rates: &OptionRates, t: &DayTotals, price: (i64, i64)) -> Option<i64> {
+    if !t.is_sane() || !rates.is_sane() {
+        return None;
+    }
     let open = t.buy_units.checked_sub(t.sell_units)?;
     if open == 0 {
         return Some(0);
@@ -153,7 +179,7 @@ pub fn exit_estimate_paise(rates: &OptionRates, t: &DayTotals, price: (i64, i64)
         return None;
     }
     let n = i128::from(open.checked_abs()?).checked_mul(i128::from(value))?;
-    let exit_value = i64::try_from(half_up(n, i128::from(units))).ok()?.max(1);
+    let exit_value = i64::try_from(half_up(n, i128::from(units))?).ok()?.max(1);
     let closed = t.with_fill(open < 0, open.checked_abs()?, exit_value, true)?;
     let after = day_bill(rates, &closed)?;
     Some(after.since(&day_bill(rates, t)?).total_paise())
@@ -303,5 +329,263 @@ mod tests {
             }
             let _ = exit_estimate_paise(&r, &t, (v, u));
         }
+    }
+
+    #[test]
+    fn test_wave42_option_rates_validation_and_overflow_safety() {
+        use crate::charges::ledger::{ChargeLedger, ChargeSnapshot, ChargeSnapshotRow};
+        use crate::charges::rates::test_support::nse_config;
+        use crate::charges::rates::{ChargeRefusal, MAX_RATE_CARDS, check_cards, resolve};
+        use crate::safety_state::{
+            SAFETY_STATE_SCHEMA_VERSION, TradingSafetyState, validate_state_semantics,
+        };
+        use chrono::NaiveDate;
+        use tickvault_common::charges_config::ChargesConfig;
+        use tickvault_common::types::ExchangeSegment;
+
+        const MAX_BROKERAGE_PAISE: i64 = 100_000;
+        const MAX_RATE_PPB: i64 = 100_000_000;
+        const MAX_GST_BPS: i64 = 10_000;
+
+        // 1. Direct boundary checks on all 6 OptionRates fields in OptionRates::is_sane().
+        let base = OptionRates {
+            version: 2_026_040_101,
+            brokerage_paise_per_order: 0,
+            exchange_ppb: 0,
+            sebi_ppb: 0,
+            stt_sell_ppb: 0,
+            stamp_buy_ppb: 0,
+            gst_bps: 0,
+        };
+        assert!(base.is_sane());
+        let max_valid = OptionRates {
+            version: 2_026_040_101,
+            brokerage_paise_per_order: MAX_BROKERAGE_PAISE,
+            exchange_ppb: MAX_RATE_PPB,
+            sebi_ppb: MAX_RATE_PPB,
+            stt_sell_ppb: MAX_RATE_PPB,
+            stamp_buy_ppb: MAX_RATE_PPB,
+            gst_bps: MAX_GST_BPS,
+        };
+        assert!(max_valid.is_sane());
+
+        let invalid_rates = [
+            OptionRates {
+                brokerage_paise_per_order: -1,
+                ..base
+            },
+            OptionRates {
+                brokerage_paise_per_order: MAX_BROKERAGE_PAISE + 1,
+                ..base
+            },
+            OptionRates {
+                exchange_ppb: -1,
+                ..base
+            },
+            OptionRates {
+                exchange_ppb: MAX_RATE_PPB + 1,
+                ..base
+            },
+            OptionRates {
+                sebi_ppb: -1,
+                ..base
+            },
+            OptionRates {
+                sebi_ppb: MAX_RATE_PPB + 1,
+                ..base
+            },
+            OptionRates {
+                stt_sell_ppb: -1,
+                ..base
+            },
+            OptionRates {
+                stt_sell_ppb: MAX_RATE_PPB + 1,
+                ..base
+            },
+            OptionRates {
+                stamp_buy_ppb: -1,
+                ..base
+            },
+            OptionRates {
+                stamp_buy_ppb: MAX_RATE_PPB + 1,
+                ..base
+            },
+            OptionRates {
+                gst_bps: -1,
+                ..base
+            },
+            OptionRates {
+                gst_bps: MAX_GST_BPS + 1,
+                ..base
+            },
+            OptionRates {
+                version: 1,
+                brokerage_paise_per_order: i64::MAX,
+                exchange_ppb: i64::MAX,
+                sebi_ppb: i64::MAX,
+                stt_sell_ppb: i64::MAX,
+                stamp_buy_ppb: i64::MAX,
+                gst_bps: i64::MAX,
+            },
+        ];
+        let small_totals = DayTotals {
+            buy_units: 75,
+            sell_units: 0,
+            buy_value_paise: 100_000,
+            sell_value_paise: 0,
+            orders: 1,
+        };
+        for bad in &invalid_rates {
+            assert!(!bad.is_sane(), "must reject insane rates: {bad:?}");
+            assert_eq!(day_bill(bad, &small_totals), None);
+            assert_eq!(exit_estimate_paise(bad, &small_totals, (100_000, 75)), None);
+        }
+
+        // 2. Checked arithmetic inside half_up/day_bill never panics on extreme totals.
+        let extreme_totals = DayTotals {
+            buy_units: 2,
+            sell_units: 1,
+            buy_value_paise: i64::MAX - 1,
+            sell_value_paise: i64::MAX - 1,
+            orders: i64::MAX - 1,
+        };
+        assert_eq!(day_bill(&max_valid, &extreme_totals), None);
+        assert_eq!(
+            exit_estimate_paise(&max_valid, &extreme_totals, (i64::MAX - 1, 1)),
+            None
+        );
+
+        // 3. ChargeLedger::restore rejects insane rates AND flat rows with exit_paise > 0.
+        let mut ledger = ChargeLedger::new(vec![nse_card()], true);
+        let bad_rate_snap = ChargeSnapshot {
+            refused: 0,
+            rows: vec![ChargeSnapshotRow {
+                security_id: 5001,
+                segment: ExchangeSegment::NseFno,
+                rates: invalid_rates[0],
+                totals: small_totals,
+                exit_paise: 100,
+            }],
+            unknown: vec![],
+            ledger_unknown: false,
+        };
+        assert!(
+            !ledger.restore(&bad_rate_snap, []),
+            "insane rates row must fail restore"
+        );
+        assert!(ledger.is_unknown(5001, ExchangeSegment::NseFno));
+        assert!(ledger.refused() >= 1);
+
+        let flat_nonzero_exit = ChargeSnapshot {
+            refused: 0,
+            rows: vec![ChargeSnapshotRow {
+                security_id: 5001,
+                segment: ExchangeSegment::NseFno,
+                rates: nse_card().rates,
+                totals: DayTotals {
+                    buy_units: 75,
+                    sell_units: 75,
+                    buy_value_paise: 100_000,
+                    sell_value_paise: 105_000,
+                    orders: 2,
+                },
+                exit_paise: 2_500,
+            }],
+            unknown: vec![],
+            ledger_unknown: false,
+        };
+        assert!(
+            !ledger.restore(&flat_nonzero_exit, []),
+            "flat row with non-zero exit_paise must be rejected on restore"
+        );
+        assert!(ledger.is_unknown(5001, ExchangeSegment::NseFno));
+
+        // 4. validate_state_semantics rejects both corrupt charge snapshots.
+        let risk_base = crate::risk::RiskEngine::new(2.0, 100, 1_000_000.0).snapshot_safety_state();
+        let oms_base = crate::safety_state::OmsSafetySnapshot {
+            order_budget: crate::oms::rate_limiter::OrderBudget::new().snapshot(),
+            paper_order_counter: 0,
+            halt: None,
+            active_orders: vec![],
+            order_no_aliases: vec![],
+            multi_slice_correlations: vec![],
+        };
+        let mut state = TradingSafetyState {
+            schema_version: SAFETY_STATE_SCHEMA_VERSION,
+            ist_day_ordinal: 20_800,
+            reset_epoch: 20_799,
+            saved_at_epoch_secs: 1_796_200_000,
+            risk: risk_base,
+            oms: oms_base,
+        };
+        state.risk.charges = bad_rate_snap;
+        assert!(validate_state_semantics(&state).is_err());
+        state.risk.charges = flat_nonzero_exit;
+        assert!(validate_state_semantics(&state).is_err());
+
+        // 5. check_cards with > MAX_RATE_CARDS inserts refusing stand-in cards covering
+        // dropped segments from earliest effective_from (not silently dropping card #33+).
+        let mut cards = Vec::with_capacity(MAX_RATE_CARDS + 2);
+        for i in 0..MAX_RATE_CARDS {
+            let day = NaiveDate::from_ymd_opt(2025, 1, 1)
+                .expect("date")
+                .checked_add_days(chrono::Days::new(i as u64))
+                .expect("date");
+            let mut c = nse_config();
+            c.effective_from = day.format("%Y-%m-%d").to_string();
+            c.valid_until = "2026-12-31".to_owned();
+            c.revision = 1;
+            cards.push(c);
+        }
+        // Card #33 (dropped) is a newer BSE_FNO card effective 2026-06-01.
+        let mut bse_dropped = nse_config();
+        bse_dropped.segment = "BSE_FNO".to_owned();
+        bse_dropped.effective_from = "2026-06-01".to_owned();
+        bse_dropped.valid_until = "2026-12-31".to_owned();
+        cards.push(bse_dropped);
+        // Card #34 (dropped) is a newer NSE_FNO fee update effective 2026-04-01.
+        let mut nse_dropped = nse_config();
+        nse_dropped.effective_from = "2026-04-01".to_owned();
+        nse_dropped.valid_until = "2026-12-31".to_owned();
+        cards.push(nse_dropped);
+
+        let (resolved_cards, problems) = check_cards(&ChargesConfig {
+            rate_cards: cards,
+            ..ChargesConfig::default()
+        });
+        assert!(
+            problems.iter().any(|p| p.contains("only the first")),
+            "overflow must be reported: {problems:?}"
+        );
+        // BSE_FNO on/after 2026-06-01 must be refused via unverified stand-in card.
+        assert_eq!(
+            resolve(
+                &resolved_cards,
+                ExchangeSegment::BseFno,
+                NaiveDate::from_ymd_opt(2026, 6, 1).expect("date"),
+            ),
+            Err(ChargeRefusal::RateUnverified),
+            "dropped BSE_FNO segment must be refused on/after earliest dropped effective_from"
+        );
+        // NSE_FNO on/after 2026-04-01 must ALSO be refused by the higher-version stand-in card
+        // rather than silently serving stale card #32 from 2025!
+        assert_eq!(
+            resolve(
+                &resolved_cards,
+                ExchangeSegment::NseFno,
+                NaiveDate::from_ymd_opt(2026, 4, 1).expect("date"),
+            ),
+            Err(ChargeRefusal::RateUnverified),
+            "dropped NSE_FNO update must refuse instead of serving stale earlier card"
+        );
+        // Earlier NSE_FNO dates strictly before 2026-04-01 remain covered by kept cards.
+        assert!(
+            resolve(
+                &resolved_cards,
+                ExchangeSegment::NseFno,
+                NaiveDate::from_ymd_opt(2026, 3, 31).expect("date"),
+            )
+            .is_ok()
+        );
     }
 }

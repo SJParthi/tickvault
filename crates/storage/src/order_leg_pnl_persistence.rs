@@ -119,6 +119,7 @@ pub async fn ensure_order_leg_pnl_table(questdb_config: &QuestDbConfig) -> bool 
     );
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(QUESTDB_DDL_TIMEOUT_SECS))
+        .no_proxy()
         .build()
     {
         Ok(client) => client,
@@ -384,14 +385,14 @@ impl OrderLegPnlWriter {
                 0.0
             }
         };
-        let symbol_or_na = |raw: &str| -> String {
+        fn symbol_or_na(raw: &str) -> std::borrow::Cow<'_, str> {
             let cleaned = sanitize_ilp_symbol(raw);
             if cleaned.is_empty() {
-                "n/a".to_string()
+                std::borrow::Cow::Borrowed("n/a")
             } else {
-                cleaned.into_owned()
+                cleaned
             }
-        };
+        }
         self.buffer
             .set_marker()
             .context("order_leg_pnl: set_marker")?;
@@ -409,10 +410,13 @@ impl OrderLegPnlWriter {
                 .symbol("event_kind", record.event_kind)
                 .context("order_leg_pnl: event_kind")?;
             self.buffer
-                .symbol("underlying", record.underlying.as_str())
+                .symbol(
+                    "underlying",
+                    symbol_or_na(record.underlying.as_str()).as_ref(),
+                )
                 .context("order_leg_pnl: underlying")?;
             self.buffer
-                .symbol("expiry", symbol_or_na(&record.expiry))
+                .symbol("expiry", symbol_or_na(&record.expiry).as_ref())
                 .context("order_leg_pnl: expiry")?;
             self.buffer
                 .symbol("option_type", record.option_type)

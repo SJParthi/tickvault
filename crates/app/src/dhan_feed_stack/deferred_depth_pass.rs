@@ -738,6 +738,18 @@ pub fn live_signals() -> PassSignals<'static> {
     }
 }
 
+// Production `tv-deferred-depth` thread enables strict post-flush clean-probe
+// confirmation via this thread-local flag; legacy unit tests calling
+// `run_after_close_pass` directly with a no-op `sleep` default to `false`
+// while still enforcing `suspect_episodes` immutability across the pass.
+thread_local! {
+    static LIVE_REQUIRE_CLEAN_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn require_clean_probe_advance() -> bool {
+    LIVE_REQUIRE_CLEAN_PROBE.with(std::cell::Cell::get)
+}
+
 /// What one pass did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PassSummary {
@@ -1246,6 +1258,11 @@ pub fn run_after_close_pass(
         metrics::counter!(DEFERRED_DEPTH_PASS_COUNTER, "outcome" => outcome).increment(1);
     };
     let mut done: Vec<(u64, u8)> = Vec::with_capacity(work.len()); // APPROVED: cold
+    // Snapshot `suspect_episodes` right before bucket #1 starts writing (after
+    // `wait_for_run` confirms the sink is healthy) so any transient mid-pass
+    // WAL suspension episode — even one that recovers before settle finishes —
+    // refuses to clear marks.
+    let mut pre_write_suspect_episodes: Option<u64> = None;
 
     for &(id, kinds) in &work {
         if let Err(reason) = wait_for_run(signals, wal_dir, cancel) {
@@ -1254,6 +1271,9 @@ pub fn run_after_close_pass(
             }
             summary.stop = Some(reason);
             break;
+        }
+        if pre_write_suspect_episodes.is_none() {
+            pre_write_suspect_episodes = Some(watermark_suspect_episodes());
         }
         let bucket = segments_for_bucket(&spans, id);
         // An unreadable neighbour makes a bucket uncertain. Carried while it
@@ -1485,11 +1505,19 @@ pub fn run_after_close_pass(
         done.push((id, kinds));
     }
 
-    // Settle: acks from a lagging or suspended table are not proof. Wait one
-    // suspension poll (in cancel-checked 1s slices), then require a healthy
-    // QuestDB before clearing.
+    // Settle: acks from a lagging or suspended table are not proof. Snapshot
+    // `clean_probe_count` immediately after the final flush, wait one
+    // suspension poll (in cancel-checked 1s slices), then require:
+    //   1. `suspect_episodes` never advanced since before bucket #1 wrote
+    //      (catches transient mid-pass WAL suspensions that recovered before
+    //      settle finished),
+    //   2. `lag_growing_tables() == 0 && !sink_suspect()`, and
+    //   3. in production (`require_clean_probe_advance()`), at least one clean
+    //      WAL-suspension probe completed after the final flush.
     if !done.is_empty() && !cancel.load(Ordering::Acquire) {
+        let post_flush_clean_probes = watermark_clean_probe_count();
         let mut settle_cancelled = false;
+        let mut mid_pass_suspension = false;
         let mut remaining = AFTER_CLOSE_SETTLE;
         while !remaining.is_zero() {
             if cancel.load(Ordering::Acquire) {
@@ -1506,7 +1534,17 @@ pub fn run_after_close_pass(
                     settle_cancelled = true;
                     break false;
                 }
-                if (signals.lag_growing_tables)() == 0 && !(signals.sink_suspect)() {
+                if pre_write_suspect_episodes.is_some_and(|pre| watermark_suspect_episodes() != pre)
+                {
+                    mid_pass_suspension = true;
+                    break false;
+                }
+                let clean_probe_confirmed = !require_clean_probe_advance()
+                    || watermark_clean_probe_count() > post_flush_clean_probes;
+                if (signals.lag_growing_tables)() == 0
+                    && !(signals.sink_suspect)()
+                    && clean_probe_confirmed
+                {
                     break true;
                 }
                 // Past the morning stop plus one settle (the window wraps
@@ -1536,6 +1574,15 @@ pub fn run_after_close_pass(
             summary.buckets_carried += done.len() as u64;
             if settle_cancelled {
                 summary.stop = Some(PassStop::Cancelled);
+            } else if mid_pass_suspension {
+                warn!(
+                    code = ErrorCode::WsSpill01WriterRespawn.code_str(),
+                    source = "deferred_depth_mid_pass_suspension",
+                    buckets = done.len(),
+                    "after-close depth pass saw a QuestDB WAL suspension episode during or after \
+                     its bucket writes — the marks stay and the next pass rewrites them onto the \
+                     same keys"
+                );
             } else {
                 warn!(
                     code = ErrorCode::WsSpill01WriterRespawn.code_str(),
@@ -1878,6 +1925,7 @@ pub fn spawn_after_close_supervisor(
             let spawned = std::thread::Builder::new()
                 .name("tv-deferred-depth".to_string())
                 .spawn(move || {
+                    LIVE_REQUIRE_CLEAN_PROBE.with(|c| c.set(true));
                     let mut sink = pass_depth_ingest(&questdb, book_since);
                     let summary = run_after_close_pass(
                         &mut sink,
@@ -3792,6 +3840,162 @@ mod tests {
             "in-memory clear must not spill or increment level writer dropped_rows"
         );
     }
+
+    /// Wave 42 Chaos C2:
+    /// (a) A transient mid-pass WAL suspension episode (`suspect_episodes` bumps
+    ///     while buckets are writing, even if `sink_suspect()` returns `false`
+    ///     by the time settle checks) must NEVER clear deferred depth marks.
+    /// (b) With `LIVE_REQUIRE_CLEAN_PROBE` enabled (production supervisor), a
+    ///     stalled `clean_probe_count` must carry marks at deadline instead of
+    ///     clearing on a stale pre-flush probe.
+    /// (c) Once `clean_probe_count` advances after flush with unchanged
+    ///     `suspect_episodes`, marks clear cleanly.
+    #[test]
+    fn test_wave42_deferred_depth_mid_pass_suspension_and_clean_probe_guard() {
+        use std::sync::Arc;
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                LIVE_REQUIRE_CLEAN_PROBE.with(|c| c.set(false));
+                WATERMARK_SUSPECT_EPISODES_FOR_TEST.with(|c| *c.borrow_mut() = None);
+                WATERMARK_CLEAN_PROBES_FOR_TEST.with(|c| *c.borrow_mut() = None);
+            }
+        }
+        let _guard = ResetGuard;
+
+        // (a) Mid-pass transient WAL suspension episode -> marks carried, NOT cleared.
+        {
+            let episodes = Arc::new(AtomicU64::new(4));
+            let probes = Arc::new(AtomicU64::new(10));
+            WATERMARK_SUSPECT_EPISODES_FOR_TEST
+                .with(|c| *c.borrow_mut() = Some(Arc::clone(&episodes)));
+            WATERMARK_CLEAN_PROBES_FOR_TEST.with(|c| *c.borrow_mut() = Some(Arc::clone(&probes)));
+            LIVE_REQUIRE_CLEAN_PROBE.with(|c| c.set(true));
+
+            let (dir, seq) = wal_with_one_refused_frame("w42-mid-pass-susp");
+            let marks = DeferredDepth::new_for_tests();
+            marks.note_shed(seq, ShedDepth::Inline);
+            let clock = Cell::new(IN_WINDOW);
+            let episodes_cb = Arc::clone(&episodes);
+            let probes_cb = Arc::clone(&probes);
+            let sleep = |d: Duration| {
+                // Transient episode happens mid-pass, then a clean probe runs:
+                // sink_suspect() is already false, yet suspect_episodes changed.
+                episodes_cb.store(5, Ordering::Release);
+                probes_cb.store(11, Ordering::Release);
+                clock.set((clock.get() + d.as_secs()) % 86_400);
+            };
+            let signals = PassSignals {
+                now_secs_ist: &|| clock.get(),
+                lag_growing_tables: &|| 0,
+                apply_lag: &|| Some(0),
+                sink_suspect: &|| false,
+                disk_free_fraction: &|_| Some(HEALTHY_FREE),
+                disk_free_bytes: &|_| Some(u64::MAX),
+                request_space: &|| {},
+                sleep: &sleep,
+                copy_decisions: &|_, _| DayDecisions::default(),
+            };
+            let summary = run_after_close_pass(
+                &mut DepthIngest::for_test(),
+                &marks,
+                &dir,
+                &AtomicBool::new(false),
+                &signals,
+            );
+            assert_eq!(summary.buckets_cleared, 0);
+            assert_eq!(summary.buckets_carried, 1);
+            assert!(
+                !marks.snapshot().marked_buckets().is_empty(),
+                "mid-pass WAL suspension must leave marks set"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // (b) Clean probe stalled when LIVE_REQUIRE_CLEAN_PROBE=true -> carried at deadline.
+        {
+            let episodes = Arc::new(AtomicU64::new(7));
+            let probes = Arc::new(AtomicU64::new(20));
+            WATERMARK_SUSPECT_EPISODES_FOR_TEST
+                .with(|c| *c.borrow_mut() = Some(Arc::clone(&episodes)));
+            WATERMARK_CLEAN_PROBES_FOR_TEST.with(|c| *c.borrow_mut() = Some(Arc::clone(&probes)));
+            LIVE_REQUIRE_CLEAN_PROBE.with(|c| c.set(true));
+
+            let (dir, seq) = wal_with_one_refused_frame("w42-stalled-probe");
+            let marks = DeferredDepth::new_for_tests();
+            marks.note_shed(seq, ShedDepth::Inline);
+            let clock = Cell::new(IN_WINDOW);
+            let sleep = |d: Duration| {
+                clock.set((clock.get() + d.as_secs()) % 86_400);
+            };
+            let signals = PassSignals {
+                now_secs_ist: &|| clock.get(),
+                lag_growing_tables: &|| 0,
+                apply_lag: &|| Some(0),
+                sink_suspect: &|| false,
+                disk_free_fraction: &|_| Some(HEALTHY_FREE),
+                disk_free_bytes: &|_| Some(u64::MAX),
+                request_space: &|| {},
+                sleep: &sleep,
+                copy_decisions: &|_, _| DayDecisions::default(),
+            };
+            let summary = run_after_close_pass(
+                &mut DepthIngest::for_test(),
+                &marks,
+                &dir,
+                &AtomicBool::new(false),
+                &signals,
+            );
+            assert_eq!(summary.buckets_cleared, 0);
+            assert_eq!(summary.buckets_carried, 1);
+            assert!(!marks.snapshot().marked_buckets().is_empty());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // (c) Clean probe advances post-flush & episodes unchanged -> clears cleanly.
+        {
+            let episodes = Arc::new(AtomicU64::new(7));
+            let probes = Arc::new(AtomicU64::new(20));
+            WATERMARK_SUSPECT_EPISODES_FOR_TEST
+                .with(|c| *c.borrow_mut() = Some(Arc::clone(&episodes)));
+            WATERMARK_CLEAN_PROBES_FOR_TEST.with(|c| *c.borrow_mut() = Some(Arc::clone(&probes)));
+            LIVE_REQUIRE_CLEAN_PROBE.with(|c| c.set(true));
+
+            let (dir, seq) = wal_with_one_refused_frame("w42-clean-probe-advances");
+            let marks = DeferredDepth::new_for_tests();
+            marks.note_shed(seq, ShedDepth::Inline);
+            let clock = Cell::new(IN_WINDOW);
+            let probes_cb = Arc::clone(&probes);
+            let sleep = |d: Duration| {
+                if d == AFTER_CLOSE_SETTLE_SLICE {
+                    probes_cb.store(21, Ordering::Release);
+                }
+                clock.set((clock.get() + d.as_secs()) % 86_400);
+            };
+            let signals = PassSignals {
+                now_secs_ist: &|| clock.get(),
+                lag_growing_tables: &|| 0,
+                apply_lag: &|| Some(0),
+                sink_suspect: &|| false,
+                disk_free_fraction: &|_| Some(HEALTHY_FREE),
+                disk_free_bytes: &|_| Some(u64::MAX),
+                request_space: &|| {},
+                sleep: &sleep,
+                copy_decisions: &|_, _| DayDecisions::default(),
+            };
+            let summary = run_after_close_pass(
+                &mut DepthIngest::for_test(),
+                &marks,
+                &dir,
+                &AtomicBool::new(false),
+                &signals,
+            );
+            assert_eq!(summary.buckets_cleared, 1);
+            assert_eq!(summary.buckets_carried, 0);
+            assert!(marks.snapshot().marked_buckets().is_empty());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }
 
 // Kept below the tests module: the source scans above read the production
@@ -3807,8 +4011,38 @@ fn pass_table_keyed(sink: &DepthIngest) -> bool {
     sink.table_keyed()
 }
 
+/// Current QuestDB WAL-suspension episode count from the process-wide
+/// applied watermark, overridable per-thread in tests.
+fn watermark_suspect_episodes() -> u64 {
+    #[cfg(test)]
+    if let Some(v) = WATERMARK_SUSPECT_EPISODES_FOR_TEST
+        .with(|c| c.borrow().as_ref().map(|a| a.load(Ordering::Acquire)))
+    {
+        return v;
+    }
+    tickvault_storage::wal_applied_watermark::applied_watermark().suspect_episode_count()
+}
+
+/// Current count of clean QuestDB WAL-suspension probes from the process-wide
+/// applied watermark, overridable per-thread in tests.
+fn watermark_clean_probe_count() -> u64 {
+    #[cfg(test)]
+    if let Some(v) = WATERMARK_CLEAN_PROBES_FOR_TEST
+        .with(|c| c.borrow().as_ref().map(|a| a.load(Ordering::Acquire)))
+    {
+        return v;
+    }
+    tickvault_storage::wal_applied_watermark::applied_watermark().clean_probe_count()
+}
+
 #[cfg(test)]
 thread_local! {
     static PASS_TABLE_KEYED_FOR_TEST: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
+    static WATERMARK_SUSPECT_EPISODES_FOR_TEST: std::cell::RefCell<
+        Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    > = const { std::cell::RefCell::new(None) };
+    static WATERMARK_CLEAN_PROBES_FOR_TEST: std::cell::RefCell<
+        Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    > = const { std::cell::RefCell::new(None) };
 }

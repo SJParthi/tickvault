@@ -520,6 +520,13 @@ fn ist_now() -> NaiveDateTime {
     (chrono::Utc::now() + chrono::TimeDelta::seconds(IST_UTC_OFFSET_SECONDS_I64)).naive_utc()
 }
 
+/// Sets both F&O ban gauges to `0.0` (used at boot, on non-session days, and
+/// at IST midnight rollover).
+pub(crate) fn reset_gauges() {
+    metrics::gauge!(USABLE_GAUGE).set(0.0);
+    metrics::gauge!(STOCKS_GAUGE).set(0.0);
+}
+
 async fn run(cfg: FnoBanConfig, calendar: Arc<TradingCalendar>, gate: &'static BanGate) {
     let dir = PathBuf::from(crate::dhan_universe::MAPPING_DIR);
     let client = if cfg.fetch {
@@ -543,10 +550,12 @@ async fn run(cfg: FnoBanConfig, calendar: Arc<TradingCalendar>, gate: &'static B
         let date = now.date();
         if !calendar.is_session_day(date) {
             day = None;
+            reset_gauges();
             tokio::time::sleep(Duration::from_secs(IDLE_POLL_SECS)).await;
             continue;
         }
         if day.as_ref().is_none_or(|d| d.date != date) {
+            reset_gauges();
             day = Some(off_worker(|| BanDay::open(&dir, date)));
         }
         if let Some(d) = day.as_mut() {
@@ -577,7 +586,7 @@ async fn run(cfg: FnoBanConfig, calendar: Arc<TradingCalendar>, gate: &'static B
 pub fn spawn(cfg: &FnoBanConfig, calendar: Arc<TradingCalendar>) -> bool {
     let gate = super::default_gate();
     gate.set_blocking(cfg.block_new_entries);
-    metrics::gauge!(USABLE_GAUGE).set(0.0);
+    reset_gauges();
     for r in super::BanRefusal::ALL {
         for g in ["chain", "runtime", "resend"] {
             metrics::counter!(super::ENTRIES_BLOCKED_COUNTER, "reason" => r.as_str(), "gate" => g)

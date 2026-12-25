@@ -238,12 +238,10 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          gh label create nightly-regression --force --color B60205 \
-            --description "Nightly full-workspace test failure"
-          # Keep one open issue: skip when an aarch64-musl regression issue is
-          # already open (the sibling job above has no such check).
-          gh issue list --state open --label nightly-regression --search 'in:title "nightly regression: aarch64-musl"' | grep -q . && exit 0
-          gh issue create \
-            --title "nightly regression: aarch64-musl tests failed @ ${COMMIT_SHA:0:7}" \
-            --body "The nightly aarch64-musl test job failed. Run: ${RUN_URL}" \
-            --label nightly-regression
+          gh label create nightly-regression --force --color B60205 --description "Nightly full-workspace test failure"
+          # Keep one open issue: append a concise comment with the new commit &
+          # run URL when an aarch64-musl regression issue is already open (matching x86).
+          body="Nightly aarch64-musl test job failed @ ${COMMIT_SHA:0:7}. Run: ${RUN_URL}"
+          num=$(gh issue list --state open --label nightly-regression --search 'in:title "nightly regression: aarch64-musl"' --limit 1 --json number --template '{{range .}}{{.number}}{{end}}')
+          if [ -n "$num" ]; then gh issue comment "$num" --body "$body"; exit 0; fi
+          gh issue create --title "nightly regression: aarch64-musl tests failing" --body "$body" --label nightly-regression

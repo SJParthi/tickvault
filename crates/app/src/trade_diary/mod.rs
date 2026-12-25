@@ -38,23 +38,26 @@ pub mod journal;
 pub mod store;
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use tickvault_common::config::{ApplicationConfig, QuestDbConfig};
 use tickvault_common::constants::{IST_UTC_OFFSET_SECONDS, TICK_PERSIST_START_SECS_OF_DAY_IST};
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::trading_calendar::TradingCalendar;
 use tickvault_common::types::ExchangeSegment;
+use tickvault_storage::ilp_overflow::{count_given_up_rows, register_given_up_rows};
 use tickvault_storage::live_order_events_persistence::{LiveOrderEvent, LiveOrderSide};
 use tickvault_storage::off_worker::off_worker;
 use tickvault_storage::strategy_diary_persistence::{
-    StrategyDiaryWriter, ensure_strategy_trades_table,
+    STRATEGY_BAR_VALUES_TABLE, STRATEGY_TRADES_TABLE, StrategyDiaryWriter,
+    ensure_strategy_trades_table,
 };
 use tickvault_trading::brutex_host::engine::{BarInput, IntentSink, OrderIntent, StrategyEngine};
 use tickvault_trading::brutex_host::recipe::Recipe;
@@ -69,6 +72,12 @@ use store::{DIARY_FILE_PATH, LoadedFile, load_diary_file, save_diary_file, send_
 
 /// How often the diary looks at its clock.
 const DIARY_TICK_SECS: u64 = 1;
+
+/// Bounded shutdown drain+flush budget for the trade diary and its bar writer.
+pub const TRADE_DIARY_SHUTDOWN_BUDGET_SECS: u64 = 2;
+/// [`TRADE_DIARY_SHUTDOWN_BUDGET_SECS`] as a [`Duration`].
+pub const TRADE_DIARY_SHUTDOWN_BUDGET: Duration =
+    Duration::from_secs(TRADE_DIARY_SHUTDOWN_BUDGET_SECS);
 
 /// Messages waiting for the diary task.
 const QUEUE_CAPACITY: usize = 8_192;
@@ -122,6 +131,22 @@ struct Diary {
 /// and the tests never set it).
 static DIARY: OnceLock<Diary> = OnceLock::new();
 
+/// Shutdown signal and task handles for the running diary and bar writer.
+struct ShutdownHandle {
+    stop_tx: watch::Sender<bool>,
+    diary_task: Option<JoinHandle<()>>,
+    bar_task: Option<JoinHandle<()>>,
+}
+
+static SHUTDOWN: Mutex<Option<ShutdownHandle>> = Mutex::new(None);
+
+/// Pre-registers `tv_daily_rows_given_up_total` at 0 for both trade diary
+/// tables so Prometheus scrapes see both series from boot.
+pub(crate) fn register_given_up_rows_metrics() {
+    register_given_up_rows(STRATEGY_TRADES_TABLE);
+    register_given_up_rows(STRATEGY_BAR_VALUES_TABLE);
+}
+
 impl Diary {
     /// Never waits; O(1).
     fn send(&self, note: Note) {
@@ -134,6 +159,7 @@ impl Diary {
                 .dropped
                 .fetch_add(1, Ordering::AcqRel)
                 .saturating_add(1);
+            count_given_up_rows(STRATEGY_TRADES_TABLE, 1);
             if n.is_power_of_two() {
                 error!(
                     code = ErrorCode::Audit06OrderWriteFailed.code_str(),
@@ -450,6 +476,10 @@ impl DiaryTask {
     async fn save_and_send(&mut self) {
         let lost = self.journal.take_rows_lost();
         if lost > 0 {
+            count_given_up_rows(
+                STRATEGY_TRADES_TABLE,
+                usize::try_from(lost).unwrap_or(usize::MAX),
+            );
             error!(
                 code = ErrorCode::Audit06OrderWriteFailed.code_str(),
                 source = "trade_diary_rows_lost",
@@ -520,6 +550,7 @@ impl DiaryTask {
             self.save_later = true;
         }
         if !sent.refused.is_empty() {
+            count_given_up_rows(STRATEGY_TRADES_TABLE, sent.refused.len());
             error!(
                 code = ErrorCode::Audit06OrderWriteFailed.code_str(),
                 source = "trade_diary_row_refused",
@@ -552,37 +583,108 @@ impl DiaryTask {
         self.failures = self.failures.saturating_add(1);
     }
 
-    async fn run(mut self, diary: &'static Diary, mut rx: mpsc::Receiver<Message>) {
+    async fn run_with_shutdown<F: Fn() -> u64>(
+        mut self,
+        dropped: F,
+        mut rx: mpsc::Receiver<Message>,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) {
         let loaded = off_worker(|| load_diary_file(&self.path));
         self.start(loaded);
         let mut batch: Vec<Message> = Vec::with_capacity(MESSAGES_PER_TURN);
         let mut every_second = tokio::time::interval(Duration::from_secs(DIARY_TICK_SECS));
         every_second.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            tokio::select! {
-                n = rx.recv_many(&mut batch, MESSAGES_PER_TURN) => {
-                    if n == 0 {
-                        // Every sender is gone: the process is ending.
-                        return;
+            let shutting_down = if *shutdown_rx.borrow() {
+                true
+            } else {
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => changed.is_err() || *shutdown_rx.borrow(),
+                    n = rx.recv_many(&mut batch, MESSAGES_PER_TURN) => {
+                        if n == 0 {
+                            true
+                        } else {
+                            for m in batch.drain(..) {
+                                self.take(m);
+                            }
+                            false
+                        }
                     }
-                    for m in batch.drain(..) {
-                        self.take(m);
+                    _ = every_second.tick() => {
+                        if rx.is_empty() {
+                            // A drop with no message after it.
+                            self.dropped(dropped());
+                        }
+                        self.every_second(
+                            crate::live_fill::last_boot_outcome(),
+                            chrono::Utc::now().timestamp(),
+                        );
+                        false
                     }
                 }
-                _ = every_second.tick() => {
-                    if rx.is_empty() {
-                        // A drop with no message after it.
-                        self.dropped(diary.dropped.load(Ordering::Acquire));
-                    }
-                    self.every_second(
-                        crate::live_fill::last_boot_outcome(),
-                        chrono::Utc::now().timestamp(),
-                    );
+            };
+            if shutting_down {
+                while let Ok(m) = rx.try_recv() {
+                    self.take(m);
                 }
+                self.dropped(dropped());
+                self.save_now = true;
+                self.not_before = Instant::now();
+                self.save_and_send().await;
+                if self.save_later {
+                    self.save();
+                }
+                return;
             }
             self.save_and_send().await;
         }
     }
+}
+
+/// Drains and flushes the trade diary and its bar writer within `budget`.
+/// Returns `true` when both tasks stopped cleanly (or were never started),
+/// `false` if the shutdown budget elapsed first.
+pub async fn shutdown_trade_diary(budget: Duration) -> bool {
+    let handle = SHUTDOWN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    shutdown_trade_diary_with(handle, budget).await
+}
+
+async fn shutdown_trade_diary_with(handle: Option<ShutdownHandle>, budget: Duration) -> bool {
+    let Some(mut handle) = handle else {
+        return true;
+    };
+    handle.stop_tx.send(true).ok();
+    let diary_task = handle.diary_task.take();
+    let bar_task = handle.bar_task.take();
+    let mut diary_abort = diary_task.as_ref().map(JoinHandle::abort_handle);
+    let mut bar_abort = bar_task.as_ref().map(JoinHandle::abort_handle);
+    let joined = tokio::time::timeout(budget, async move {
+        if let Some(t) = diary_task {
+            drop(t.await);
+        }
+        if let Some(t) = bar_task {
+            drop(t.await);
+        }
+    })
+    .await;
+    if joined.is_err() {
+        if let Some(a) = diary_abort.take() {
+            a.abort();
+        }
+        if let Some(a) = bar_abort.take() {
+            a.abort();
+        }
+        warn!(
+            budget_ms = budget.as_millis(),
+            "trade diary: shutdown drain exceeded budget; aborting remaining flush tasks"
+        );
+        return false;
+    }
+    true
 }
 
 /// Starts the diary, once, from `live_fill::boot` (inside the tokio runtime).
@@ -590,6 +692,7 @@ impl DiaryTask {
 /// every hook stays a no-op.
 // TEST-EXEMPT: installs the process-wide hooks and spawns the tasks; the off path is test_boot_off_installs_nothing and the task's parts are tested below.
 pub fn boot(config: &ApplicationConfig, setup: Option<&ChainSetup>) {
+    register_given_up_rows_metrics();
     if !config.trade_diary.enabled {
         info!("trade diary: off ([trade_diary] enabled = false)");
         return;
@@ -628,6 +731,7 @@ pub fn boot(config: &ApplicationConfig, setup: Option<&ChainSetup>) {
     let Some(diary) = DIARY.get() else {
         return;
     };
+    let (stop_tx, stop_rx) = watch::channel(false);
     let now = Instant::now();
     let task = DiaryTask {
         journal: Journal::new(0),
@@ -653,16 +757,28 @@ pub fn boot(config: &ApplicationConfig, setup: Option<&ChainSetup>) {
         last_save: now,
         save_failed: false,
     };
-    tokio::spawn(task.run(diary, rx));
-    if let (Some(tap), Some((bar_rx, labels))) = (diary.bars.as_ref(), bars) {
-        tokio::spawn(bars::run_bar_writer(
+    let diary_task = tokio::spawn(task.run_with_shutdown(
+        || diary.dropped.load(Ordering::Acquire),
+        rx,
+        stop_rx.clone(),
+    ));
+    let bar_task = if let (Some(tap), Some((bar_rx, labels))) = (diary.bars.as_ref(), bars) {
+        Some(tokio::spawn(bars::run_bar_writer_with_shutdown(
             tap,
             bar_rx,
             labels,
             config.trade_diary.bar_rows_per_day_max,
             config.questdb.clone(),
-        ));
-    }
+            stop_rx,
+        )))
+    } else {
+        None
+    };
+    *SHUTDOWN.lock().unwrap_or_else(PoisonError::into_inner) = Some(ShutdownHandle {
+        stop_tx,
+        diary_task: Some(diary_task),
+        bar_task,
+    });
     info!(
         strategies = usize::from(setup.is_some()),
         "trade diary: on; every paper trade and every strategy day gets a row"
@@ -672,3 +788,162 @@ pub fn boot(config: &ApplicationConfig, setup: Option<&ChainSetup>) {
 #[cfg(test)]
 #[path = "mod_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wave42_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn test_wave42_trade_diary_shutdown_drain_and_metrics_preregistration() {
+        // 1) Public shutdown_trade_diary is a clean no-op when diary is not booted.
+        assert!(shutdown_trade_diary(TRADE_DIARY_SHUTDOWN_BUDGET).await);
+
+        // 2) Active DiaryTask + bar writer drain queued messages and save to disk on shutdown.
+        let dir = std::env::temp_dir().join(format!("tv-w42-trade-diary-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("trade-diary.json");
+        let app_cfg: ApplicationConfig = {
+            use figment::providers::{Format as _, Toml};
+            figment::Figment::new()
+                .merge(Toml::file(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../config/base.toml"
+                )))
+                .extract()
+                .expect("config/base.toml must parse")
+        };
+        let calendar = TradingCalendar::from_app_config(&app_cfg).expect("calendar");
+        let questdb = || QuestDbConfig {
+            host: "127.0.0.1".to_owned(),
+            http_port: 1,
+            pg_port: 1,
+            ilp_port: 1,
+        };
+        let (tx, rx) = mpsc::channel::<Message>(16);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let now = Instant::now();
+        let task = DiaryTask {
+            journal: Journal::new(0),
+            calendar,
+            strategies: vec![StrategyId {
+                name: "w42_strat".to_owned(),
+                version: 1,
+            }],
+            setup_day: None,
+            counted_day: None,
+            questdb: questdb(),
+            path: path.clone(),
+            writer: StrategyDiaryWriter::for_test(),
+            dropped_seen: 0,
+            table_ready: false,
+            failures: 0,
+            not_before: now,
+            save_now: false,
+            save_later: false,
+            last_save: now,
+            save_failed: false,
+        };
+        tx.send(Message {
+            dropped_before: 0,
+            note: Note::Decision {
+                strategy: StrategyId {
+                    name: "w42_strat".to_owned(),
+                    version: 1,
+                },
+                signal_id: 99_001,
+                intent_id: 7,
+            },
+        })
+        .await
+        .expect("send decision");
+        let dropped_for_task = Arc::clone(&dropped);
+        let diary_task = tokio::spawn(task.run_with_shutdown(
+            move || dropped_for_task.load(Ordering::Acquire),
+            rx,
+            stop_rx.clone(),
+        ));
+        let (tap, bar_rx) = BarTap::new(1, 1);
+        let labels = BarLabels {
+            recipe: "w42_strat".to_owned(),
+            recipe_version: 1,
+            engine_commit: "test".to_owned(),
+            timeframes: vec!["1m".to_owned()],
+        };
+        let bar_questdb = questdb();
+        let bar_task = tokio::spawn(async move {
+            bars::run_bar_writer_with_shutdown(&tap, bar_rx, labels, 100, bar_questdb, stop_rx)
+                .await;
+        });
+
+        let drained = shutdown_trade_diary_with(
+            Some(ShutdownHandle {
+                stop_tx,
+                diary_task: Some(diary_task),
+                bar_task: Some(bar_task),
+            }),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(drained, "diary and bar writer must drain cleanly on stop");
+        match load_diary_file(&path) {
+            LoadedFile::Found(_) => {}
+            other => panic!("expected saved trade-diary.json after shutdown, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 3) Bounded shutdown timeout aborts stuck task and returns false.
+        let (stuck_tx, _stuck_rx) = watch::channel(false);
+        let stuck_task = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        assert!(
+            !shutdown_trade_diary_with(
+                Some(ShutdownHandle {
+                    stop_tx: stuck_tx,
+                    diary_task: Some(stuck_task),
+                    bar_task: None,
+                }),
+                Duration::from_millis(25),
+            )
+            .await
+        );
+
+        // 4) Pre-registration at 0 for Wave 42 boot metrics.
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            register_given_up_rows_metrics();
+            crate::live_fill::register_metrics();
+            crate::coverage_report_boot::pre_register_coverage_report_metrics();
+            crate::overnight_changes::job::reset_gauges();
+            crate::fno_ban::job::reset_gauges();
+        });
+        let page = handle.render();
+        for expected in [
+            "tv_daily_rows_given_up_total{table=\"strategy_trades\"} 0",
+            "tv_daily_rows_given_up_total{table=\"strategy_bar_values\"} 0",
+            "tv_coverage_report_missed_instruments{kind=\"option\"} 0",
+            "tv_coverage_report_missed_instruments{kind=\"spot\"} 0",
+            "tv_overnight_compared 0",
+            "tv_overnight_names_changed 0",
+            "tv_fno_ban_list_usable 0",
+            "tv_fno_ban_stocks 0",
+            "tv_live_fill_exit_watched_positions 0",
+            "tv_live_fill_exits_owed 0",
+            "tv_live_fill_exit_positions_without_stop 0",
+            "tv_live_fill_exit_rules_fired_total 0",
+            "tv_live_fill_exit_sent_again_total 0",
+            "tv_live_fill_exit_waited_seconds_total 0",
+            "tv_live_fill_exit_signals_untrusted_total 0",
+            "tv_live_fill_exit_not_closed_total 0",
+        ] {
+            assert!(
+                page.contains(expected),
+                "missing pre-registered metric `{expected}` in:\n{page}"
+            );
+        }
+    }
+}

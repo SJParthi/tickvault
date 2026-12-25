@@ -511,28 +511,48 @@ fn test_regression_the_halt_keeps_no_copy_of_an_exit_the_watch_repeats() {
         ..PlannedEngine::default()
     };
     let mut c = watched(e, Some(on()));
-    let publish = |c: &LiveFillChain<PlannedEngine>, state, windows| {
-        let day = HaltDay {
-            state,
-            windows,
-            ..HaltDay::new(DAY / 86_400)
-        };
-        c.halt_switch().publish(&day, OPEN + 20_000);
+    let make_day = |state, windows| HaltDay {
+        state,
+        windows,
+        ..HaltDay::new(DAY / 86_400)
+    };
+    let drive_beating = |f: &mut Feed,
+                         c: &mut LiveFillChain<PlannedEngine>,
+                         day: &HaltDay,
+                         (from, to, tail): (i64, i64, i64),
+                         vol: u32| {
+        let mut s = from;
+        let mut now = from * NS;
+        let end = (to + tail) * NS;
+        while now <= end {
+            c.halt_switch().publish(day, now / NS);
+            while s < to && s * NS + 300_000_000 <= now {
+                f.cum += vol;
+                let mut t = tap(s, s * NS + 300_000_000, drops(s), f.cum, f.drop_seq);
+                t.volume_delta = vol;
+                t.first_bucket_volume_delta = vol;
+                c.on_tap(&t);
+                s += 1;
+            }
+            pass(c, now);
+            c.drain_outputs(|o| f.out.push(o));
+            now += 100_000_000;
+        }
     };
     c.halt_switch().set_effects(true, false);
-    publish(&c, HaltState::Open, Vec::new());
+    let open_day = make_day(HaltState::Open, Vec::new());
+    c.halt_switch().publish(&open_day, OPEN);
     let mut f = Feed::new();
-    f.drive(&mut c, (OPEN, OPEN + 80, 0), drops, 1_000);
+    drive_beating(&mut f, &mut c, &open_day, (OPEN, OPEN + 80, 0), 1_000);
     // Open-ended, so whatever the halt keeps stays in its list.
-    publish(
-        &c,
+    let halted_day = make_day(
         HaltState::Halted,
         vec![HaltWindow {
             from: OPEN + 80,
             to: None,
         }],
     );
-    f.drive(&mut c, (OPEN + 80, OPEN + 104, 0), drops, 4);
+    drive_beating(&mut f, &mut c, &halted_day, (OPEN + 80, OPEN + 104, 0), 4);
     let x = exits(&f);
     assert!(
         x.first().is_some_and(|x| x.filled_qty < x.qty),

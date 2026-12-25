@@ -238,8 +238,17 @@ pub(super) struct OrderTracker {
     due: Vec<(Arc<str>, StepKind)>,
 }
 
+/// Pre-registers the three order-tracker counters at 0 at boot so Prometheus
+/// scrapes see all three series before the first resend or give-up.
+fn register_tracker_metrics() {
+    metrics::counter!(RESENT_COUNTER).increment(0);
+    metrics::counter!(GAVE_UP_COUNTER).increment(0);
+    metrics::counter!(NOT_RESENT_COUNTER).increment(0);
+}
+
 impl OrderTracker {
     pub(super) fn new() -> Self {
+        register_tracker_metrics();
         Self {
             entries: Vec::with_capacity(TRACKED_PRESIZE),
             by_id: HashMap::with_capacity_and_hasher(TRACKED_PRESIZE, ahash::RandomState::new()),
@@ -1252,5 +1261,25 @@ mod tests {
             no_orders_cutoff_secs_ist(&cal, regular_utc * MICROS_PER_SEC),
             NO_ORDERS_FROM_SECS_OF_DAY_IST
         );
+    }
+
+    #[test]
+    fn test_wave42_order_tracker_metrics_preregistered() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            let _tracker = OrderTracker::new();
+        });
+        let page = handle.render();
+        for expected in [
+            "tv_order_tracker_resent_total 0",
+            "tv_order_tracker_gave_up_total 0",
+            "tv_order_tracker_not_resent_total 0",
+        ] {
+            assert!(
+                page.contains(expected),
+                "missing pre-registered metric `{expected}` in:\n{page}"
+            );
+        }
     }
 }

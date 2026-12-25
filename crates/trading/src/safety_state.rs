@@ -269,7 +269,7 @@ fn sha256_hex(payload: &[u8]) -> String {
     out
 }
 
-fn validate_state_semantics(state: &TradingSafetyState) -> Result<(), String> {
+pub(crate) fn validate_state_semantics(state: &TradingSafetyState) -> Result<(), String> {
     if state.schema_version != SAFETY_STATE_SCHEMA_VERSION {
         return Err(format!(
             "unsupported schema_version {} (expected {})",
@@ -289,10 +289,42 @@ fn validate_state_semantics(state: &TradingSafetyState) -> Result<(), String> {
                 entry.security_id
             ));
         }
+        if entry.info.net_lots != 0 && entry.info.avg_entry_price <= 0.0 {
+            return Err(format!(
+                "non-flat position has non-positive avg_entry_price for security_id={}",
+                entry.security_id
+            ));
+        }
+        if let Some(mark) = entry.mark_price
+            && (!mark.is_finite() || mark <= 0.0)
+        {
+            return Err(format!(
+                "invalid non-finite or non-positive mark_price for security_id={}",
+                entry.security_id
+            ));
+        }
         if entry.info.net_lots != 0 && entry.info.lot_size == 0 {
             return Err(format!(
                 "non-flat position has zero lot_size for security_id={}",
                 entry.security_id
+            ));
+        }
+    }
+    for row in &state.risk.charges.rows {
+        if !row.rates.is_sane() {
+            return Err(format!(
+                "invalid option rates in charge snapshot for security_id={}",
+                row.security_id
+            ));
+        }
+        if !row.totals.is_sane()
+            || row.exit_paise < 0
+            || (row.totals.buy_units == row.totals.sell_units && row.exit_paise != 0)
+            || crate::charges::bill::day_bill(&row.rates, &row.totals).is_none()
+        {
+            return Err(format!(
+                "invalid charge snapshot row for security_id={}",
+                row.security_id
             ));
         }
     }

@@ -84,12 +84,10 @@ use super::exit_rules::EntryLevels;
 use super::fill_window::{Finished, HeldOrder, MAX_PENDING_ORDERS, PendingBook};
 use super::strategy_books::{OpenOrder, StrategyBooks};
 use super::taint::{
-    FEED_GAP_NS, StreamWatch, TaintRanges, TaintReason, chain_start_taint, session_open_ns,
+    FEED_GAP_NS, StreamWatch, TaintRanges, TaintReason, chain_start_taint_in_window,
+    session_open_ns_at,
 };
-use super::timing::{
-    BookClock, FEED_WATCH_CLOSE_SOD, ReleaseQueue, SESSION_CLOSE_SOD, SESSION_OPEN_SOD,
-    bar_in_session,
-};
+use super::timing::{BookClock, ReleaseQueue, bar_in_window, session_window_for_day};
 use super::warm_gate::WarmGate;
 use crate::contract_clock_book::ContractClockBook;
 use crate::contract_quality::gate::QualityGate;
@@ -570,6 +568,12 @@ pub struct LiveFillChain<E: StrategyEngine> {
     /// Execute.
     pass_floor: usize,
     day: i64,
+    /// Cached active IST day session window `(open, close, feed_watch_close)`
+    /// in seconds of day, refreshed once at construction and once per day roll
+    /// via `own_session_on_ist_day`. Supports Muhurat and special sessions.
+    session_open_sod: i64,
+    session_close_sod: i64,
+    feed_watch_close_sod: i64,
     /// The IST day number the loaded setup (universe, contracts, recipe,
     /// snapshot) was built for (`ChainSetup::trading_day`). While the
     /// chain's own day differs from it the chain decides nothing, until
@@ -714,8 +718,21 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         let outbox_cap = keys.saturating_add(OUTBOX_ORDER_ROOM);
         let owner = crate::owner_trading::default_control();
         let owner_slot = owner.register_strategy(&setup.recipe.name);
+        let day = ist_day_of_ist_nanos(now_ist_ns);
+        let (session_open_sod, session_close_sod, feed_watch_close_sod) =
+            session_window_for_day(day);
+        let clock = if bells.is_some() {
+            bells::book_clock(bells.as_ref(), &frames_secs, &params)
+        } else {
+            BookClock::new_at(
+                &frames_secs,
+                session_open_sod,
+                params.wait_ms,
+                params.open_wait_ms,
+            )
+        };
         let mut chain = Self {
-            clock: bells::book_clock(bells.as_ref(), &frames_secs, &params),
+            clock,
             queue: ReleaseQueue::with_capacity(bar_cap),
             closed: ClosedBars::with_capacity(bar_cap),
             released: Vec::with_capacity(bar_cap),
@@ -737,7 +754,7 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             volume_doubtful: vec![false; keys],
             day_drop_base: 0,
             pre_open_drop_seq: 0,
-            open_reached: now_ist_ns >= session_open_ns(now_ist_ns),
+            open_reached: now_ist_ns >= session_open_ns_at(now_ist_ns, session_open_sod),
             stream_lagging: false,
             taints: TaintRanges::new(),
             watch: StreamWatch::new(),
@@ -748,7 +765,10 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             outbox_cap,
             mark_slot: vec![u32::MAX; keys],
             pass_floor: 0,
-            day: ist_day_of_ist_nanos(now_ist_ns),
+            day,
+            session_open_sod,
+            session_close_sod,
+            feed_watch_close_sod,
             // The day the setup was checked for, not the start clock's (LF-9
             // hardening): a start just past midnight on a setup checked the
             // evening before stays inert until a setup for today is loaded.
@@ -765,19 +785,12 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             contract_clock: None,
             quality: crate::contract_quality::gate::default_gate(),
             exits: ExitLink::default(),
-            halt: halt::HaltGate::new(ist_day_of_ist_nanos(now_ist_ns)),
+            halt: halt::HaltGate::new(day),
             overnight: crate::overnight_changes::default_gate(),
-            price_limits: PaperPriceLimits::new(
-                crate::price_bands::default_gate(),
-                keys,
-                ist_day_of_ist_nanos(now_ist_ns),
-            ),
+            price_limits: PaperPriceLimits::new(crate::price_bands::default_gate(), keys, day),
             restart: RestartLink::default(),
             engine_keys,
-            special_day: super::special_day_gate::gate_for(
-                ist_day_of_ist_nanos(now_ist_ns),
-                &setup.recipe.name,
-            ),
+            special_day: super::special_day_gate::gate_for(day, &setup.recipe.name),
             owner,
             owner_slot,
             owner_close: false,
@@ -901,17 +914,55 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         self.owner
     }
 
-    /// A start after 09:15:00 (a restart): every first bar is partial and the
-    /// volume baseline swallows the first tick, so the stretch up to the end
+    /// Whether a bar lies inside today's cached session window
+    /// (`[session_open_sod, session_close_sod]`). O(1).
+    #[inline]
+    pub(super) fn bar_in_day_session(&self, bucket_open_secs: i64, bucket_end_secs: i64) -> bool {
+        bar_in_window(
+            bucket_open_secs,
+            bucket_end_secs,
+            self.session_open_sod,
+            self.session_close_sod,
+        )
+    }
+
+    /// Overrides the cached session window in unit tests so special/Muhurat
+    /// sessions (e.g. `2026-11-08 14:05–15:40`, evening Muhurat `18:00–19:15`)
+    /// can be exercised deterministically without mutating the process-wide
+    /// calendar `OnceLock`.
+    #[cfg(test)]
+    pub(crate) fn set_session_window_for_test(&mut self, open_sod: u32, close_sod: u32) {
+        let (open, close, feed_close) =
+            super::timing::session_window_from_own(Some((open_sod, close_sod)));
+        self.session_open_sod = open;
+        self.session_close_sod = close;
+        self.feed_watch_close_sod = feed_close;
+        if self.bells.is_none() {
+            self.clock = BookClock::new_at(
+                &self.frames_secs,
+                open,
+                self.params.wait_ms,
+                self.params.open_wait_ms,
+            );
+        }
+        self.open_reached = self.now_ns >= session_open_ns_at(self.now_ns, open);
+        self.taints.clear();
+        self.taint_chain_start(self.now_ns);
+    }
+
+    /// A start after the session open (a restart): every first bar is partial and
+    /// the volume baseline swallows the first tick, so the stretch up to the end
     /// of the longest bucket open now is untrusted (`chain_start`). O(frames).
     fn taint_chain_start(&mut self, now_ist_ns: i64) {
         // The grid `bells::configure_book` cuts the candles on.
-        let grid = if self.bells.is_some() {
-            SESSION_OPEN_SOD
-        } else {
-            0
-        };
-        if let Some((lo, hi)) = chain_start_taint(now_ist_ns, &self.frames_secs, grid) {
+        let grid = self.bells.as_ref().map_or(0, bells::SessionBells::open_sod);
+        if let Some((lo, hi)) = chain_start_taint_in_window(
+            now_ist_ns,
+            &self.frames_secs,
+            grid,
+            self.session_open_sod,
+            self.session_close_sod,
+        ) {
             self.taints.add(lo, hi, TaintReason::ChainStart);
         }
     }
@@ -928,6 +979,11 @@ impl<E: StrategyEngine> LiveFillChain<E> {
     /// The engine or the book refused.
     pub fn new_day(&mut self, now_ist_ns: i64) -> Result<usize, ChainError> {
         let day = ist_day_of_ist_nanos(now_ist_ns);
+        let (session_open_sod, session_close_sod, feed_watch_close_sod) =
+            session_window_for_day(day);
+        self.session_open_sod = session_open_sod;
+        self.session_close_sod = session_close_sod;
+        self.feed_watch_close_sod = feed_watch_close_sod;
         if day == self.setup_day {
             self.engine
                 .configure(
@@ -946,7 +1002,16 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         self.book =
             bells::configure_book(self.bells.as_ref(), &self.setup.universe, &self.frames_secs)
                 .map_err(|e| ChainError::Book(e.to_string()))?;
-        self.clock = bells::book_clock(self.bells.as_ref(), &self.frames_secs, &self.params);
+        self.clock = if self.bells.is_some() {
+            bells::book_clock(self.bells.as_ref(), &self.frames_secs, &self.params)
+        } else {
+            BookClock::new_at(
+                &self.frames_secs,
+                self.session_open_sod,
+                self.params.wait_ms,
+                self.params.open_wait_ms,
+            )
+        };
         let mut drained = Vec::with_capacity(self.released.capacity());
         self.queue.release_due(i64::MAX, &mut drained);
         self.late_bucket
@@ -973,7 +1038,7 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         self.watch.reset();
         self.day_drop_base = self.watch.drop_seq();
         self.pre_open_drop_seq = self.day_drop_base;
-        self.open_reached = now_ist_ns >= session_open_ns(now_ist_ns);
+        self.open_reached = now_ist_ns >= session_open_ns_at(now_ist_ns, self.session_open_sod);
         self.day = day;
         self.price_limits.new_day(day);
         self.special_day = super::special_day_gate::gate_for(day, &self.setup.recipe.name);
@@ -1152,12 +1217,18 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         let secs = i64::from(t.exchange_secs);
         let receipt = t.receipt_ist_ns;
         let sod = receipt.div_euclid(NANOS_PER_SEC).rem_euclid(SECS_PER_DAY);
-        // The feed-gap watch runs to the end of F&O trading
-        // (`MARKET_CLOSE_IST_NANOS`), past the 15:30 strategy close, while
-        // held orders still fill (finding 4).
-        let in_session = (SESSION_OPEN_SOD..FEED_WATCH_CLOSE_SOD).contains(&sod);
-        self.watch
-            .on_tick(t.drop_seq, secs, receipt, in_session, &mut self.taints);
+        // The feed-gap watch runs through the active day's feed-watch close
+        // (15:45 on regular days, close + 15 min on Muhurat/special sessions)
+        // while held orders still fill (finding 4).
+        let in_session = (self.session_open_sod..self.feed_watch_close_sod).contains(&sod);
+        self.watch.on_tick_at(
+            t.drop_seq,
+            secs,
+            receipt,
+            in_session,
+            self.session_open_sod,
+            &mut self.taints,
+        );
         self.apply_fresh_taints();
         // The frame drain's lag behind this thread's last pass (finding 5).
         // O(1): one subtraction and one compare.
@@ -1513,7 +1584,7 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         let open_wait_ns = i64::try_from(self.params.open_wait_ms)
             .unwrap_or(i64::MAX / 2)
             .saturating_mul(1_000_000);
-        let from_open = session_open_ns(receipt_ns)
+        let from_open = session_open_ns_at(receipt_ns, self.session_open_sod)
             .saturating_add(NANOS_PER_SEC)
             .saturating_add(open_wait_ns);
         *slot = if receipt_ns <= from_open {
@@ -1551,32 +1622,32 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             // A lost stretch of today's session reaches the engine through
             // every candle over it (`warm_gate`).
             let midnight = self.day.saturating_mul(SECS_PER_DAY);
-            let open = midnight.saturating_add(SESSION_OPEN_SOD);
+            let open = midnight.saturating_add(self.session_open_sod);
             // A tick lost before the open: only `judge_losses_before_open` may
-            // call the day lost. Its range still reaches past 09:15:00 (the
+            // call the day lost. Its range still reaches past the open (the
             // 60 s margin), so the first candle and a held order stay refused.
-            // A stretch that begins at or after 09:15:00 (a session candle the
+            // A stretch that begins at or after the open (a session candle the
             // release queue lost) is never such a loss.
             let judged_later = !self.open_reached && only_drops && lo < open;
-            if !judged_later && hi >= open && lo < midnight.saturating_add(SESSION_CLOSE_SOD) {
+            if !judged_later && hi >= open && lo < midnight.saturating_add(self.session_close_sod) {
                 self.warm.mark_all_dirty();
             }
         }
     }
 
     /// Which lost ticks count against the whole day (owner, 2026-12-25,
-    /// Quote 69 row 14): only a loss seen at or after 09:15:00. No candle and
-    /// no tapped trade is older than that, so an earlier loss took nothing
-    /// from the day. The loss count is read just after a pass's clock, so a
-    /// loss is proven early only when the pass BEFORE one that is still before
-    /// 09:15:00 had counted it; anything newer counts as a session loss.
-    /// Once a pass; one test after the open. O(1).
+    /// Quote 69 row 14): only a loss seen at or after the session open. No
+    /// candle and no tapped trade is older than that, so an earlier loss took
+    /// nothing from the day. The loss count is read just after a pass's clock,
+    /// so a loss is proven early only when the pass BEFORE one that is still
+    /// before the session open had counted it; anything newer counts as a
+    /// session loss. Once a pass; one test after the open. O(1).
     #[inline]
     fn judge_losses_before_open(&mut self, wall_ist_ns: i64) {
         if self.open_reached {
             return;
         }
-        if wall_ist_ns < session_open_ns(wall_ist_ns) {
+        if wall_ist_ns < session_open_ns_at(wall_ist_ns, self.session_open_sod) {
             self.day_drop_base = self.pre_open_drop_seq;
             self.pre_open_drop_seq = self.watch.drop_seq();
             return;
@@ -1602,7 +1673,8 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             // The strategy got, or will get, this candle without this price.
             // A candle it is never given (not wholly in session) marks nothing.
             if self.engine_tf.get(fi).copied().flatten().is_some()
-                && bar_in_session(open, open.saturating_add(i64::from(self.frames_secs[fi])))
+                && self
+                    .bar_in_day_session(open, open.saturating_add(i64::from(self.frames_secs[fi])))
             {
                 self.warm.mark_dirty(ki as usize);
             }
@@ -1673,7 +1745,13 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         self.pass_floor = self.outbox.len();
         self.now_ns = wall_ist_ns;
         self.owner_close = self.owner.close_pending().is_some();
-        if self.watch.on_pass(wall_ist_ns, mono_ns, &mut self.taints) {
+        if self.watch.on_pass_in_window(
+            wall_ist_ns,
+            mono_ns,
+            self.session_open_sod,
+            self.feed_watch_close_sod,
+            &mut self.taints,
+        ) {
             self.counters.clock_steps = self.counters.clock_steps.saturating_add(1);
         }
         let drain_behind = self.stream_lagging
@@ -1738,7 +1816,7 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         let Some(tf) = self.engine_tf.get(fi).copied().flatten() else {
             return;
         };
-        if !bar_in_session(bar.bucket_open_secs, bar.bucket_end_secs) {
+        if !self.bar_in_day_session(bar.bucket_open_secs, bar.bucket_end_secs) {
             return;
         }
         if self.awaiting_day_setup() {
@@ -1899,11 +1977,12 @@ impl<E: StrategyEngine> LiveFillChain<E> {
     /// A final 1 s bar: the instrument's newest second, the held orders'
     /// fill seconds, and a mark for a paper position. One hash probe.
     fn on_second_bar(&mut self, bar: &ClosedBar) {
-        // Wave-19A (SEBI CAS 2.0): cash equities enter CAS at 15:30:00 IST;
-        // post-15:30 NSE_EQ 1 s bars must not fill or mark paper orders, while
-        // NSE_FNO 15:29 held orders still receive 15:30..15:31 fill bars.
+        // Wave-19A (SEBI CAS 2.0): cash equities enter CAS at the active
+        // session close (15:30:00 IST on regular days, or the special/Muhurat
+        // close); post-close NSE_EQ 1 s bars must not fill or mark paper
+        // orders, while NSE_FNO held orders still receive post-close fill bars.
         if bar.key.exchange_segment == ExchangeSegment::NseEquity.binary_code()
-            && !bar_in_session(bar.bucket_open_secs, bar.bucket_end_secs)
+            && !self.bar_in_day_session(bar.bucket_open_secs, bar.bucket_end_secs)
         {
             return;
         }
@@ -1949,7 +2028,9 @@ impl<E: StrategyEngine> LiveFillChain<E> {
     /// price gets no bar, so nothing is sent for it and it stays open.
     /// O(1) per released 1 s bar, only while a close is pending.
     fn close_for_owner(&mut self, bar: &ClosedBar) {
-        if self.awaiting_day_setup() || !bar_in_session(bar.bucket_open_secs, bar.bucket_end_secs) {
+        if self.awaiting_day_setup()
+            || !self.bar_in_day_session(bar.bucket_open_secs, bar.bucket_end_secs)
+        {
             return;
         }
         let Some(ki) = self.key_index(&bar.key) else {

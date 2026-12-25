@@ -34,7 +34,7 @@
 //! rows are kept in the raw recording only, it says so too. Trails, break-even moves
 //! and time exits are not kept here.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -458,9 +458,7 @@ pub struct DayRecords {
 }
 
 fn segment_from_text(text: &str) -> Option<ExchangeSegment> {
-    (0..=u8::MAX)
-        .filter_map(ExchangeSegment::from_byte)
-        .find(|s| s.as_str() == text)
+    tickvault_common::segment::segment_str_to_code(text).and_then(ExchangeSegment::from_byte)
 }
 
 fn key_of(r: &EventRow) -> Option<InstrumentKey> {
@@ -572,6 +570,7 @@ pub fn read_records(rows: &[EventRow], upto_ns: i64) -> DayRecords {
     let mut decisions: BTreeMap<i64, &EventRow> = BTreeMap::new();
     let mut last_seq: BTreeMap<i64, i64> = BTreeMap::new();
     let mut finished: BTreeSet<i64> = BTreeSet::new();
+    let mut filled_signals: HashSet<i64> = HashSet::new();
     let mut cut: BTreeMap<i64, i64> = BTreeMap::new();
     let mut fills: Vec<&EventRow> = Vec::new();
     for r in rows {
@@ -584,6 +583,7 @@ pub fn read_records(rows: &[EventRow], upto_ns: i64) -> DayRecords {
             "fill" => {
                 finished.insert(r.signal_id);
                 if r.ts_ns <= upto_ns {
+                    filled_signals.insert(r.signal_id);
                     fills.push(r);
                 }
             }
@@ -658,7 +658,7 @@ pub fn read_records(rows: &[EventRow], upto_ns: i64) -> DayRecords {
     }
     let cut_at = |signal: i64| match cut.get(&signal) {
         // Its Fill row came later than its closing row: it did end.
-        Some(_) if fills.iter().any(|f| f.signal_id == signal) => None,
+        Some(_) if filled_signals.contains(&signal) => None,
         Some(at) => Some(*at),
         None => (!finished.contains(&signal)).then_some(i64::MAX),
     };
@@ -1252,6 +1252,7 @@ fn restored_rows(
     matched: bool,
 ) -> Vec<LiveOrderEvent> {
     held.iter()
+        .filter(|h| h.net_shares != 0)
         .zip(levels)
         .zip(0i64..)
         .filter_map(|((h, l), i)| {
@@ -1435,7 +1436,12 @@ async fn finish(job: &RecordsJob, rec: &DayRecords) {
 async fn look_back(job: &RecordsJob, rec: &DayRecords, trades: &mut [TradeLevels]) {
     let started = tokio::time::Instant::now();
     let boot_secs = job.boot_ist_ns.div_euclid(NANOS_PER_SEC);
-    for (h, l) in job.held.iter().zip(trades.iter_mut()) {
+    for (h, l) in job
+        .held
+        .iter()
+        .filter(|h| h.net_shares != 0)
+        .zip(trades.iter_mut())
+    {
         if l.stop_paise.is_none() && l.target_paise.is_none() {
             warn!(
                 code = ErrorCode::OrderReady01GateRefused.code_str(),
@@ -1542,3 +1548,153 @@ async fn look_back(job: &RecordsJob, rec: &DayRecords, trades: &mut [TradeLevels
 #[cfg(test)]
 #[path = "restart_holding_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wave42_tests {
+    use super::*;
+
+    #[test]
+    fn test_wave42_restart_holding_o1_filled_lookup_and_option_chain_minute_boundary() {
+        // 1) O(1) segment_from_text matches every valid ExchangeSegment round-trip and rejects junk.
+        for code in 0..=u8::MAX {
+            if let Some(seg) = ExchangeSegment::from_byte(code) {
+                assert_eq!(segment_from_text(seg.as_str()), Some(seg));
+            }
+        }
+        assert_eq!(segment_from_text("UNKNOWN"), None);
+        assert_eq!(segment_from_text(""), None);
+        assert_eq!(segment_from_text("nse_fno"), None);
+
+        // 2) read_records uses O(1) HashSet<i64> for filled_signals: an exit that was first
+        //    cut by shutdown (Reject/lost_in_restart) AND later filled must NOT be counted as owed!
+        let day_ns = 1_779_321_600_i64 * NANOS_PER_SEC;
+        let upto_ns = day_ns + 40_000 * NANOS_PER_SEC;
+        let mk_row = |sig: i64,
+                      seq: i64,
+                      secs: i64,
+                      ev: &str,
+                      side: &str,
+                      qty: i64,
+                      reason: Option<&str>,
+                      fill_qty: Option<i64>| EventRow {
+            ts_ns: day_ns + secs * NANOS_PER_SEC,
+            event: ev.to_owned(),
+            signal_id: sig,
+            seq,
+            recipe: "w42".to_owned(),
+            recipe_version: 1,
+            security_id: 42_002,
+            segment: "NSE_FNO".to_owned(),
+            symbol: "NIFTY-25Jun2026-25000-CE".to_owned(),
+            side: side.to_owned(),
+            qty,
+            fill_qty,
+            reason: reason.map(str::to_owned),
+            ..EventRow::default()
+        };
+        let rows = vec![
+            // Entry: Buy 150 shares (stop=80, target=150)
+            mk_row(
+                100,
+                0,
+                34_000,
+                "decision",
+                "BUY",
+                150,
+                Some("stop=80;target=150;intent=1"),
+                None,
+            ),
+            mk_row(100, 4, 34_001, "fill", "BUY", 150, None, Some(150)),
+            // Exit 1 (signal 101): Sell 75 cut by shutdown, THEN filled -> filled_signals cancels cut!
+            mk_row(
+                101,
+                0,
+                35_000,
+                "decision",
+                "SELL",
+                75,
+                Some("strategy;intent=2"),
+                None,
+            ),
+            mk_row(
+                101,
+                2,
+                35_005,
+                "reject",
+                "SELL",
+                75,
+                Some(REASON_LOST),
+                None,
+            ),
+            mk_row(101, 4, 35_006, "fill", "SELL", 75, None, Some(75)),
+            // Exit 2 (signal 102): Sell 25 cut by shutdown with NO fill -> still owed (keep 50 of 75)!
+            mk_row(
+                102,
+                0,
+                36_000,
+                "decision",
+                "SELL",
+                25,
+                Some("strategy;intent=3"),
+                None,
+            ),
+            mk_row(
+                102,
+                2,
+                36_005,
+                "reject",
+                "SELL",
+                25,
+                Some(PROCESS_SHUTDOWN),
+                None,
+            ),
+        ];
+        let rec = read_records(&rows, upto_ns);
+        let active_key = InstrumentKey {
+            security_id: 42_002,
+            exchange_segment: ExchangeSegment::NseFno.binary_code(),
+        };
+        assert_eq!(rec.net.get(&active_key), Some(&75));
+        assert_eq!(
+            rec.owed_keep.get(&active_key),
+            Some(&50),
+            "filled exit 101 must not count as lost; only unfilled cut exit 102 reduces keep from 75 to 50"
+        );
+
+        // 3) Consistent net_shares != 0 alignment across levels_for and restored_rows:
+        //    a leading zero-share position must never shift TradeLevels onto the wrong contract!
+        let flat_key = InstrumentKey {
+            security_id: 99_999,
+            exchange_segment: ExchangeSegment::NseFno.binary_code(),
+        };
+        let held = vec![
+            HeldPosition {
+                key: flat_key,
+                net_shares: 0,
+                avg_paise: None,
+            },
+            HeldPosition {
+                key: active_key,
+                net_shares: 75,
+                avg_paise: Some(10_000),
+            },
+        ];
+        let levels = levels_for(&held, &rec);
+        assert_eq!(levels.len(), 1);
+        assert_eq!(levels[0].key, active_key);
+        assert_eq!(levels[0].stop_paise, Some(8_000));
+        assert_eq!(levels[0].target_paise, Some(15_000));
+        let restored = restored_rows(&held, &levels, &rec, upto_ns, true);
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].security_id, 42_002);
+        assert_eq!(restored[0].qty, 75);
+        assert!(
+            restored[0]
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("stop_paise=8000;target_paise=15000;owed=lost_exit")),
+            "restored row must align with active_key's TradeLevels, got {:?}",
+            restored[0].reason
+        );
+    }
+}

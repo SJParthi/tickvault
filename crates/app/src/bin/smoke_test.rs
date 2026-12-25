@@ -197,10 +197,8 @@ fn main() -> Result<(), String> {
         std::fs::create_dir_all(spill_dir)
             .map_err(|e| format!("SMOKE FAIL: cannot create {spill_dir:?}: {e}"))?;
     }
-    let probe = spill_dir.join(".smoke-test-probe");
-    std::fs::write(&probe, b"probe")
+    probe_dir_writable(spill_dir)
         .map_err(|e| format!("SMOKE FAIL: spill dir not writable: {e}"))?;
-    std::fs::remove_file(&probe).ok();
     eprintln!("  [4/5] spill dir is writable: {}", spill_dir.display());
 
     // ------------------------------------------------------------------
@@ -238,6 +236,31 @@ fn main() -> Result<(), String> {
         elapsed.as_millis()
     );
     Ok(())
+}
+
+fn probe_dir_writable(dir: &Path) -> std::io::Result<()> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let probe = dir.join(format!(
+        ".smoke-test-probe-{}-{nanos}-{seq}",
+        std::process::id()
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    let mut file = opts.open(&probe)?;
+    let write_res = std::io::Write::write_all(&mut file, b"probe");
+    drop(file);
+    let _ = std::fs::remove_file(&probe);
+    write_res
 }
 
 fn parse_duration_flag() -> Option<u64> {
@@ -290,5 +313,28 @@ mod tests {
             !doc.contains("chaos tests cover"),
             "the false claim that chaos tests cover the pipeline is back"
         );
+    }
+
+    #[test]
+    fn test_wave42_probe_dir_writable_uses_unique_exclusive_probe_and_cleans_up() {
+        let dir = std::env::temp_dir().join(format!("tv-smoke-probe-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        // Pre-seed a symlink at the legacy predictable name; probe must NOT touch it.
+        let target = dir.join("sensitive");
+        std::fs::write(&target, b"untouched").expect("write target");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, dir.join(".smoke-test-probe")).expect("symlink");
+
+        super::probe_dir_writable(&dir).expect("probe succeeds");
+        assert_eq!(std::fs::read(&target).expect("read"), b"untouched");
+        let leftover: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".smoke-test-probe-"))
+            .collect();
+        assert!(leftover.is_empty(), "unique probe file must be removed");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

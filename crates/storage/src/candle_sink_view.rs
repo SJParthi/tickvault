@@ -26,6 +26,11 @@ pub(crate) struct CandleSinkView {
     lag_only: AtomicBool,
     /// Suspicion episodes so far, one per transition into suspicion.
     episodes: AtomicU64,
+    /// Monotonic count of episodes that entered or escalated to non-lag
+    /// (`Unsafe`: suspended, unreadable, or blind probe). Checked across a
+    /// flush so a mid-flush `Unsafe -> Clean -> LagOnly` sequence cannot look
+    /// lag-only to the seal writer.
+    unsafe_episodes: AtomicU64,
     clean_probes: AtomicU64,
 }
 
@@ -38,6 +43,7 @@ pub(crate) struct CandleSinkReading {
     /// QuestDB accepted are in its own log, not lost.
     pub(crate) lag_only: bool,
     pub(crate) episodes: u64,
+    pub(crate) unsafe_episodes: u64,
     pub(crate) clean_probes: u64,
 }
 
@@ -47,6 +53,7 @@ impl CandleSinkView {
             suspect: AtomicBool::new(false),
             lag_only: AtomicBool::new(false),
             episodes: AtomicU64::new(0),
+            unsafe_episodes: AtomicU64::new(0),
             clean_probes: AtomicU64::new(0),
         }
     }
@@ -60,29 +67,35 @@ impl CandleSinkView {
         }
         let lag = verdict == ProbeVerdict::LagOnly;
         if self.suspect.load(Ordering::Acquire) {
-            if !lag {
-                self.lag_only.store(false, Ordering::Release);
+            if !lag && self.lag_only.swap(false, Ordering::AcqRel) {
+                self.unsafe_episodes.fetch_add(1, Ordering::AcqRel);
             }
             return;
         }
         self.lag_only.store(lag, Ordering::Release);
         self.suspect.store(true, Ordering::Release);
+        if !lag {
+            self.unsafe_episodes.fetch_add(1, Ordering::AcqRel);
+        }
         self.episodes.fetch_add(1, Ordering::AcqRel);
     }
 
     /// The view now. A read that a transition crossed reports suspect. O(1).
     pub(crate) fn read(&self) -> CandleSinkReading {
         let episodes_before = self.episodes.load(Ordering::Acquire);
+        let unsafe_before = self.unsafe_episodes.load(Ordering::Acquire);
         let clean_probes = self.clean_probes.load(Ordering::Acquire);
         let suspect = self.suspect.load(Ordering::Acquire);
         let lag_only = self.lag_only.load(Ordering::Acquire);
+        let unsafe_episodes = self.unsafe_episodes.load(Ordering::Acquire);
         let episodes = self.episodes.load(Ordering::Acquire);
-        let crossed = episodes != episodes_before;
+        let crossed = episodes != episodes_before || unsafe_episodes != unsafe_before;
         CandleSinkReading {
             suspect: suspect || crossed,
             // What was read may belong to the episode before: assume the worse.
             lag_only: lag_only && !crossed,
             episodes,
+            unsafe_episodes,
             clean_probes,
         }
     }
@@ -160,5 +173,126 @@ mod tests {
         assert!(notes.first_log(1));
         assert!(!notes.first_log(1));
         assert!(notes.first_log(2));
+    }
+
+    #[test]
+    fn test_wave42_candle_sink_view_unsafe_episodes_and_copy_decisions_holes() {
+        use crate::copy_decisions::{
+            CopyVerdict, DayDecisions, Hole, list_local_files, write_hole_and_verdict_for_test,
+        };
+
+        // 1. M1: CandleSinkView monotonic `unsafe_episodes` catches BOTH
+        //    (a) LagOnly -> Unsafe escalation within one episode, AND
+        //    (b) Clean -> Unsafe -> Clean -> LagOnly across a flush window!
+        let view = CandleSinkView::new();
+        let before = view.read();
+        assert_eq!((before.episodes, before.unsafe_episodes), (0, 0));
+
+        // Transition: Clean -> Unsafe -> Clean -> LagOnly while a flush is in flight.
+        view.note(ProbeVerdict::Unsafe);
+        let during_unsafe = view.read();
+        assert!(during_unsafe.suspect && !during_unsafe.lag_only);
+        assert_eq!(
+            (during_unsafe.episodes, during_unsafe.unsafe_episodes),
+            (1, 1)
+        );
+        view.note(ProbeVerdict::Clean);
+        view.note(ProbeVerdict::LagOnly);
+        let after = view.read();
+        assert!(after.suspect && after.lag_only);
+        assert_eq!((after.episodes, after.unsafe_episodes), (2, 1));
+
+        // Without unsafe_episodes, `after.lag_only && (before.lag_only || !before.suspect)`
+        // would falsely evaluate to `true` even though an Unsafe episode ran mid-flush!
+        let seal_lag_only = after.lag_only
+            && (before.lag_only || !before.suspect)
+            && after.unsafe_episodes == before.unsafe_episodes;
+        assert!(
+            !seal_lag_only,
+            "mid-flush Unsafe -> Clean -> LagOnly must NOT classify as lag_only"
+        );
+
+        // Escalation within a LagOnly episode bumps unsafe_episodes exactly once.
+        let before_esc = view.read();
+        assert_eq!(before_esc.unsafe_episodes, 1);
+        view.note(ProbeVerdict::Unsafe);
+        assert_eq!(view.read().unsafe_episodes, 2);
+        view.note(ProbeVerdict::Unsafe);
+        assert_eq!(
+            view.read().unsafe_episodes,
+            2,
+            "repeated Unsafe in same episode must not double-count"
+        );
+
+        // Pure LagOnly episode leaves unsafe_episodes unchanged -> lag_only stays true.
+        view.note(ProbeVerdict::Clean);
+        let clean_before = view.read();
+        view.note(ProbeVerdict::LagOnly);
+        let lag_after = view.read();
+        assert_eq!(lag_after.unsafe_episodes, clean_before.unsafe_episodes);
+        assert!(
+            lag_after.lag_only
+                && (clean_before.lag_only || !clean_before.suspect)
+                && lag_after.unsafe_episodes == clean_before.unsafe_episodes
+        );
+
+        // 2. M7: DayDecisions::read_local decodes overlapping KIND_HOLE blocks,
+        //    filters out non-overlapping holes, preserves verdicts, and detects torn files.
+        let dir = crate::audit_spill::test_support::TestDir::new();
+        // 2026-12-28 10:00:00 IST in UTC nanos.
+        let seq0: u64 = 1_798_432_200_000_000_000;
+        let overlapping_hole = Hole {
+            low_seq: seq0 + 10,
+            high_seq: seq0 + 20,
+            words: 11,
+        };
+        let far_hole = Hole {
+            low_seq: seq0 + 500,
+            high_seq: seq0 + 600,
+            words: 101,
+        };
+        // First write creates the day file with a verdict + overlapping hole.
+        write_hole_and_verdict_for_test(dir.path(), &[seq0 + 1], Some(overlapping_hole));
+        // Second write reopens the SAME file via streaming `file_is_intact` and appends a far hole.
+        write_hole_and_verdict_for_test(dir.path(), &[seq0 + 2], Some(far_hole));
+
+        let files = list_local_files(dir.path()).expect("list");
+        assert_eq!(
+            files.len(),
+            1,
+            "second write must reopen the intact file via streaming BufReader check"
+        );
+
+        let local = DayDecisions::read_local(dir.path(), seq0, seq0 + 50).expect("read_local");
+        assert_eq!(local.torn_files, 0);
+        assert_eq!(local.verdict(seq0 + 1), CopyVerdict::Kept);
+        assert_eq!(local.verdict(seq0 + 2), CopyVerdict::Kept);
+        assert_eq!(
+            local.holes,
+            vec![overlapping_hole],
+            "read_local must decode overlapping KIND_HOLE and ignore non-overlapping holes"
+        );
+
+        // Corrupt trailing bytes: open_day's streaming `file_is_intact` detects the
+        // torn tail and rolls to a new part file instead of appending onto garbage.
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&files[0].1)
+                .expect("open");
+            f.write_all(&[0xFF, 0x01, 0x02]).expect("corrupt tail");
+        }
+        write_hole_and_verdict_for_test(dir.path(), &[seq0 + 3], None);
+        let files_after = list_local_files(dir.path()).expect("list after torn");
+        assert_eq!(
+            files_after.len(),
+            2,
+            "streaming file_is_intact must roll to next part name when tail is torn"
+        );
+        let local_after =
+            DayDecisions::read_local(dir.path(), seq0, seq0 + 50).expect("read_local after");
+        assert_eq!(local_after.torn_files, 1);
+        assert_eq!(local_after.verdict(seq0 + 3), CopyVerdict::Kept);
     }
 }

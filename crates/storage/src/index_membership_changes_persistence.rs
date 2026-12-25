@@ -232,6 +232,18 @@ pub async fn ensure_index_membership_changes_table(questdb: &QuestDbConfig) -> b
     true
 }
 
+/// Maximum rows sent in one ILP-over-HTTP batch for `index_membership_changes`.
+const INDEX_MEMBERSHIP_ROWS_PER_FLUSH: usize = 1_000;
+
+fn symbol_or_na(raw: &str) -> std::borrow::Cow<'_, str> {
+    let clean = sanitize_ilp_symbol(raw);
+    if clean.is_empty() {
+        std::borrow::Cow::Borrowed("n/a")
+    } else {
+        clean
+    }
+}
+
 /// Writes one row into `buffer`. Symbols first (ILP needs every symbol before
 /// any column); an empty optional symbol is left out, which QuestDB stores as
 /// NULL.
@@ -240,11 +252,14 @@ fn build_index_membership_change_row(
     row: &IndexMembershipChangeRow,
 ) -> anyhow::Result<()> {
     buffer.table(INDEX_MEMBERSHIP_CHANGES_TABLE)?;
-    buffer.symbol("index_name", sanitize_ilp_symbol(&row.index_name).as_ref())?;
-    buffer.symbol("member_key", sanitize_ilp_symbol(&row.member_key).as_ref())?;
+    buffer.symbol("index_name", symbol_or_na(&row.index_name).as_ref())?;
+    buffer.symbol("member_key", symbol_or_na(&row.member_key).as_ref())?;
     buffer.symbol("change", row.change.as_str())?;
-    buffer.symbol("exchange_segment", row.exchange_segment)?;
-    buffer.symbol("feed", row.feed)?;
+    buffer.symbol(
+        "exchange_segment",
+        symbol_or_na(row.exchange_segment).as_ref(),
+    )?;
+    buffer.symbol("feed", symbol_or_na(row.feed).as_ref())?;
     let isin = sanitize_ilp_symbol(&row.isin);
     if !isin.is_empty() {
         buffer.symbol("isin", isin.as_ref())?;
@@ -275,9 +290,9 @@ fn build_index_membership_change_row(
     Ok(())
 }
 
-/// Writes `rows` in one acknowledged ILP-over-HTTP request, on the blocking
-/// pool. `Ok` means QuestDB accepted them. Writing the same rows again changes
-/// nothing (the DEDUP key).
+/// Writes `rows` in bounded 1,000-row acknowledged ILP-over-HTTP batches, on
+/// the blocking pool. `Ok` means QuestDB accepted every batch. Writing the
+/// same rows again changes nothing (the DEDUP key).
 ///
 /// # Errors
 /// A row that cannot be built, no sender, or a refused or failed flush. The
@@ -290,21 +305,24 @@ pub async fn append_index_membership_changes(
         return Ok(());
     }
     let conf = crate::instrument_lifecycle_persistence::sebi_master_ilp_http_conf(questdb);
-    let mut buffer = Buffer::new(ProtocolVersion::V1);
-    for row in rows {
-        build_index_membership_change_row(&mut buffer, row)
-            .context("building an index_membership_changes row")?;
+    for chunk in rows.chunks(INDEX_MEMBERSHIP_ROWS_PER_FLUSH) {
+        let mut buffer = Buffer::new(ProtocolVersion::V1);
+        for row in chunk {
+            build_index_membership_change_row(&mut buffer, row)
+                .context("building an index_membership_changes row")?;
+        }
+        let batch_conf = conf.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let mut sender = Sender::from_conf(&batch_conf)
+                .context("connect QuestDB ILP (index_membership_changes)")?;
+            sender
+                .flush(&mut buffer)
+                .context("flush index_membership_changes rows")?;
+            Ok(())
+        })
+        .await
+        .context("index_membership_changes flush task")??;
     }
-    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        let mut sender =
-            Sender::from_conf(&conf).context("connect QuestDB ILP (index_membership_changes)")?;
-        sender
-            .flush(&mut buffer)
-            .context("flush index_membership_changes rows")?;
-        Ok(())
-    })
-    .await
-    .context("index_membership_changes flush task")??;
     Ok(())
 }
 

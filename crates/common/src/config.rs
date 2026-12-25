@@ -4001,6 +4001,33 @@ impl ApplicationConfig {
                 "https://",
             )?;
         }
+        if self.fno_ban.fetch {
+            validate_url("fno_ban.base_url", &self.fno_ban.base_url, "https://")?;
+        }
+        let validate_ymd_date = |name: &str, raw: &str| -> Result<()> {
+            let trimmed = raw.trim();
+            if trimmed.len() != 10
+                || chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").is_err()
+            {
+                bail!("{name} must be a valid YYYY-MM-DD date, got '{raw}'");
+            }
+            Ok(())
+        };
+        if !self.raw_only_tables.market_depth_book_from.is_empty() {
+            validate_ymd_date(
+                "raw_only_tables.market_depth_book_from",
+                &self.raw_only_tables.market_depth_book_from,
+            )?;
+        }
+        if !self.raw_only_tables.tick_quotes_from.is_empty() {
+            validate_ymd_date(
+                "raw_only_tables.tick_quotes_from",
+                &self.raw_only_tables.tick_quotes_from,
+            )?;
+        }
+        for day in &self.partition_retention.restore_order_days {
+            validate_ymd_date("partition_retention.restore_order_days", day)?;
+        }
 
         // 2026-07-14 operator pacing directive: the shared Dhan Data-API
         // limiter cap must stay inside the 2..=4 ladder — rejected at boot.
@@ -7251,5 +7278,77 @@ mod tests {
         assert!(!TradingMode::Paper.is_sandbox());
         assert!(TradingMode::Sandbox.is_sandbox());
         assert!(!TradingMode::Live.is_sandbox());
+    }
+
+    #[test]
+    fn test_wave42_m5_validates_fno_ban_url_and_raw_only_and_restore_dates() {
+        use figment::Figment;
+        use figment::providers::{Format, Toml};
+
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config");
+        for overlay in [None, Some("local.toml"), Some("production.toml")] {
+            let mut fig = Figment::new().merge(Toml::file(dir.join("base.toml")));
+            if let Some(file) = overlay {
+                fig = fig.merge(Toml::file(dir.join(file)));
+            }
+            let cfg: ApplicationConfig = fig.extract().expect("shipped config loads");
+            cfg.validate()
+                .unwrap_or_else(|e| panic!("shipped config ({overlay:?}) must validate: {e}"));
+        }
+
+        let base: ApplicationConfig = Figment::new()
+            .merge(Toml::file(dir.join("base.toml")))
+            .extract()
+            .expect("base.toml loads");
+
+        // fno_ban.base_url must be https:// when fetch = true, ignored when fetch = false.
+        let mut bad_url = base.clone();
+        bad_url.fno_ban.fetch = true;
+        bad_url.fno_ban.base_url = "http://nsearchives.nseindia.com/content/fo/".to_owned();
+        assert!(
+            bad_url.validate().is_err(),
+            "http:// must fail when fetch=true"
+        );
+
+        let mut empty_url = base.clone();
+        empty_url.fno_ban.fetch = true;
+        empty_url.fno_ban.base_url = String::new();
+        assert!(
+            empty_url.validate().is_err(),
+            "empty URL must fail when fetch=true"
+        );
+
+        let mut fetch_off = base.clone();
+        fetch_off.fno_ban.fetch = false;
+        fetch_off.fno_ban.base_url = "http://not-https.example".to_owned();
+        assert!(
+            fetch_off.validate().is_ok(),
+            "fetch=false skips base_url validation"
+        );
+
+        // raw_only_tables date validation.
+        for bad in ["2026-13-01", "2026-2-5", "soon", "2026/11/03", "   "] {
+            let mut c1 = base.clone();
+            c1.raw_only_tables.market_depth_book_from = bad.to_owned();
+            assert!(c1.validate().is_err(), "bad market_depth_book_from={bad:?}");
+
+            let mut c2 = base.clone();
+            c2.raw_only_tables.tick_quotes_from = bad.to_owned();
+            assert!(c2.validate().is_err(), "bad tick_quotes_from={bad:?}");
+
+            let mut c3 = base.clone();
+            c3.partition_retention.restore_order_days = vec![bad.to_owned()];
+            assert!(c3.validate().is_err(), "bad restore_order_days={bad:?}");
+        }
+
+        let mut valid_dates = base;
+        valid_dates.raw_only_tables.market_depth_book_from = "2026-11-03".to_owned();
+        valid_dates.raw_only_tables.tick_quotes_from = "2026-11-04".to_owned();
+        valid_dates.partition_retention.restore_order_days =
+            vec!["2026-11-03".to_owned(), "2026-11-05".to_owned()];
+        assert!(
+            valid_dates.validate().is_ok(),
+            "valid YYYY-MM-DD dates pass"
+        );
     }
 }

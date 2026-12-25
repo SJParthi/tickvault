@@ -371,15 +371,27 @@ fn test_own_session_secs_only_for_a_session_away_from_the_ordinary_close() {
     assert_eq!(own(5, 16), Some((9 * H + 15 * M, 12 * H + 30 * M)), "drill");
     assert_eq!(own(6, 6), Some((13 * H + 45 * M, 14 * H + 45 * M)));
     assert_eq!(own(6, 7), Some((18 * H, 19 * H + 15 * M)));
+    assert_eq!(
+        own(6, 13),
+        Some((9 * H + 15 * M, 15 * H + 30 * M)),
+        "closed-day special ending at 15:30"
+    );
+    assert_eq!(
+        own(6, 14),
+        Some((15 * H + 30 * M, 15 * H + 45 * M)),
+        "closed-day special starting at 15:30"
+    );
+    assert_eq!(
+        own(11, 8),
+        Some((14 * H + 5 * M, 15 * H + 40 * M)),
+        "closed-day Muhurat straddling 15:30"
+    );
     assert_eq!(own(6, 19), Some((9 * H + 15 * M, 13 * H)), "short weekday");
     for (m, d) in [
-        (6, 13),
-        (6, 14),
         (6, 17),
         (6, 18),
         (6, 20),
         (2, 1),
-        (11, 8),
         (2, 24),
         (3, 7),
         (5, 21),
@@ -615,9 +627,11 @@ proptest! {
             (i64::from(start)..i64::from(end)).contains(&s)
                 && !(has_break && (i64::from(from_break)..i64::from(to_break)).contains(&s))
         };
-        // `fill_end` is the end of the span, so it is not itself traded.
+        // `fill_end` is the end of the span, so it is not itself traded; a
+        // zero-duration span at an exclusive window end / break boundary is
+        // outside the window (`from < end`).
         let want = if len == 0 {
-            open(from) || open(from - 1)
+            open(from)
         } else {
             (from..from + len).all(open)
         };
@@ -667,4 +681,62 @@ proptest! {
             d = d.succ_opt().unwrap_or(date);
         }
     }
+}
+
+#[test]
+fn test_wave42_own_session_secs_boundary_1530_and_drill_break() {
+    // C2: closed-day special sessions starting at 15:30, ending at 15:30, or
+    // straddling 15:30 all return `Some((start, end))`, while FullDay weekend
+    // sessions return `None`.
+    let mut cfg = trading();
+    cfg.muhurat_trading_dates
+        .push(session("2026-06-13", "09:15", "15:30"));
+    cfg.muhurat_trading_dates
+        .push(session("2026-06-14", "15:30", "16:30"));
+    cfg.muhurat_trading_dates
+        .push(session("2026-06-20", "15:00", "16:00"));
+    let cal = TradingCalendar::from_config(&cfg)
+        .and_then(|c| c.with_special_days(&special()))
+        .expect("calendar");
+    assert_eq!(
+        cal.own_session_secs(day(2026, 6, 13)),
+        Some((9 * H + 15 * M, 15 * H + 30 * M))
+    );
+    assert_eq!(
+        cal.own_session_secs(day(2026, 6, 14)),
+        Some((15 * H + 30 * M, 16 * H + 30 * M))
+    );
+    assert_eq!(
+        cal.own_session_secs(day(2026, 6, 20)),
+        Some((15 * H, 16 * H))
+    );
+    assert_eq!(
+        cal.own_session_secs(day(2026, 11, 8)),
+        Some((14 * H + 5 * M, 15 * H + 40 * M))
+    );
+    assert_eq!(cal.own_session_secs(day(2026, 2, 1)), None, "FullDay");
+
+    // M3: zero-duration `holds(end, end)` at exclusive break/session end is false.
+    let drill_date = day(2026, 5, 16);
+    let windows = cal.special_windows(drill_date).expect("drill windows");
+    let first_end = i64::from(10 * H);
+    let second_end = i64::from(12 * H + 30 * M);
+    assert!(!windows.holds(first_end, first_end));
+    assert!(!windows.holds(second_end, second_end));
+    assert!(windows.holds(i64::from(9 * H + 15 * M), i64::from(9 * H + 15 * M)));
+    assert!(windows.holds(first_end - 1, first_end));
+    assert!(windows.holds(i64::from(11 * H + 30 * M), i64::from(11 * H + 30 * M)));
+
+    // H4: `market_hours::in_muhurat_session_at` returns false during two-part drill breaks.
+    let in_muh = |secs: u32| {
+        crate::market_hours::in_muhurat_session_at(Some(&cal), ist_instant(drill_date, secs))
+    };
+    assert!(in_muh(9 * H + 15 * M));
+    assert!(in_muh(10 * H - 1));
+    assert!(!in_muh(10 * H), "break start must be false");
+    assert!(!in_muh(10 * H + 45 * M), "mid-break must be false");
+    assert!(!in_muh(11 * H + 30 * M - 1), "break end - 1s must be false");
+    assert!(in_muh(11 * H + 30 * M), "part 2 open must be true");
+    assert!(in_muh(12 * H + 30 * M - 1));
+    assert!(!in_muh(12 * H + 30 * M));
 }

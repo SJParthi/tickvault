@@ -64,36 +64,101 @@ const NANOS_PER_SEC: i64 = 1_000_000_000;
 
 const _: () = assert!(FEED_WATCH_CLOSE_SOD > SESSION_CLOSE_SOD);
 
+/// The end (seconds of day) of a frame's bar that opens at `open_sod`, or
+/// `None` when the frame's grid has no boundary at `open_sod` (for example 7 s).
+/// The end is cut at midnight, as the candle book cuts it. O(1).
+#[must_use]
+pub(crate) fn opening_bar_end_sod_at(frame_secs: u32, open_sod: i64) -> Option<i64> {
+    if frame_secs == 0 {
+        return None;
+    }
+    let size = i64::from(frame_secs);
+    if open_sod % size != 0 {
+        return None;
+    }
+    Some((open_sod + size).min(SECS_PER_DAY))
+}
+
 /// The end (seconds of day) of a frame's bar that opens at 09:15:00, or `None`
 /// when the frame's grid has no boundary at 09:15:00 (for example 7 s). The
 /// end is cut at midnight, as the candle book cuts it. O(1).
 #[must_use]
 pub fn opening_bar_end_sod(frame_secs: u32) -> Option<i64> {
-    if frame_secs == 0 {
-        return None;
-    }
-    let size = i64::from(frame_secs);
-    if SESSION_OPEN_SOD % size != 0 {
-        return None;
-    }
-    Some((SESSION_OPEN_SOD + size).min(SECS_PER_DAY))
+    opening_bar_end_sod_at(frame_secs, SESSION_OPEN_SOD)
+}
+
+/// Whether a bar opening at `bucket_open_secs` (IST epoch seconds) is a
+/// first-of-session bar for a session opening at `open_sod`. O(1).
+#[must_use]
+pub(crate) fn is_opening_bar_at(bucket_open_secs: i64, open_sod: i64) -> bool {
+    bucket_open_secs.rem_euclid(SECS_PER_DAY) == open_sod
 }
 
 /// Whether a bar opening at `bucket_open_secs` (IST epoch seconds) is a
 /// first-of-session bar that gets the opening wait. O(1).
 #[must_use]
 pub fn is_opening_bar(bucket_open_secs: i64) -> bool {
-    bucket_open_secs.rem_euclid(SECS_PER_DAY) == SESSION_OPEN_SOD
+    is_opening_bar_at(bucket_open_secs, SESSION_OPEN_SOD)
+}
+
+/// Whether a bar lies inside `[open_sod, close_sod]` of its IST day. O(1).
+#[must_use]
+pub(crate) fn bar_in_window(
+    bucket_open_secs: i64,
+    bucket_end_secs: i64,
+    open_sod: i64,
+    close_sod: i64,
+) -> bool {
+    let day = bucket_open_secs.div_euclid(SECS_PER_DAY);
+    let open_rel = bucket_open_secs - day * SECS_PER_DAY;
+    let end_rel = bucket_end_secs - day * SECS_PER_DAY;
+    open_rel >= open_sod && end_rel <= close_sod && end_rel > open_rel
 }
 
 /// Whether a bar lies inside the trading session: it opens at or after 09:15
 /// and ends at or before 15:30. Only such bars reach the strategy. O(1).
 #[must_use]
 pub fn bar_in_session(bucket_open_secs: i64, bucket_end_secs: i64) -> bool {
-    let day = bucket_open_secs.div_euclid(SECS_PER_DAY);
-    let open_sod = bucket_open_secs - day * SECS_PER_DAY;
-    let end_rel = bucket_end_secs - day * SECS_PER_DAY;
-    open_sod >= SESSION_OPEN_SOD && end_rel <= SESSION_CLOSE_SOD && end_rel > open_sod
+    bar_in_window(
+        bucket_open_secs,
+        bucket_end_secs,
+        SESSION_OPEN_SOD,
+        SESSION_CLOSE_SOD,
+    )
+}
+
+/// Extra seconds the feed-gap watch stays armed after `close_sod` so F&O
+/// fill windows closing after the strategy close still detect feed stalls.
+const FEED_WATCH_TAIL_SECS: i64 = FEED_WATCH_CLOSE_SOD - SESSION_CLOSE_SOD;
+
+/// Resolves `(open_sod, close_sod, feed_watch_close_sod)` from an optional
+/// special-day session `[start, end)`. Defaults to the regular session
+/// `(SESSION_OPEN_SOD, SESSION_CLOSE_SOD, FEED_WATCH_CLOSE_SOD)`. Pure, O(1).
+#[must_use]
+pub(crate) fn session_window_from_own(own_session: Option<(u32, u32)>) -> (i64, i64, i64) {
+    match own_session {
+        Some((start, end)) if start < end => {
+            let open_sod = i64::from(start);
+            let close_sod = i64::from(end).min(SECS_PER_DAY);
+            let feed_close_sod = close_sod
+                .saturating_add(FEED_WATCH_TAIL_SECS)
+                .min(SECS_PER_DAY);
+            (open_sod, close_sod, feed_close_sod)
+        }
+        _ => (SESSION_OPEN_SOD, SESSION_CLOSE_SOD, FEED_WATCH_CLOSE_SOD),
+    }
+}
+
+/// Resolves the active IST day's `(open_sod, close_sod, feed_watch_close_sod)`
+/// from the installed calendar (`own_session_on_ist_day`), defaulting to the
+/// regular 09:15–15:30 session (and 15:45 feed watch). Called once at chain
+/// build and once per IST day roll. O(1).
+#[must_use]
+pub(crate) fn session_window_for_day(ist_day: i64) -> (i64, i64, i64) {
+    let own = u32::try_from(ist_day)
+        .ok()
+        .and_then(tickvault_common::market_hours::own_session_on_ist_day);
+    session_window_from_own(own)
 }
 
 /// The candle book's clock (see the module docs).
@@ -101,7 +166,9 @@ pub fn bar_in_session(bucket_open_secs: i64, bucket_end_secs: i64) -> bool {
 pub struct BookClock {
     wait_ns: i64,
     open_wait_ns: i64,
-    /// Distinct ends (seconds of day) of the frames' 09:15:00 bars.
+    /// Session open (seconds of day) that identifies opening bars.
+    open_sod: i64,
+    /// Distinct ends (seconds of day) of the frames' opening bars.
     opening_ends_sod: Vec<i64>,
     last: i64,
 }
@@ -110,15 +177,27 @@ impl BookClock {
     /// Cold; allocates the opening-end list once.
     #[must_use]
     pub fn new(frames_secs: &[u32], wait_ms: u64, open_wait_ms: u64) -> Self {
+        Self::new_at(frames_secs, SESSION_OPEN_SOD, wait_ms, open_wait_ms)
+    }
+
+    /// [`Self::new`] for a session opening at `open_sod` (e.g. a Muhurat or
+    /// special session). Cold; allocates the opening-end list once.
+    #[must_use]
+    pub(crate) fn new_at(
+        frames_secs: &[u32],
+        open_sod: i64,
+        wait_ms: u64,
+        open_wait_ms: u64,
+    ) -> Self {
         let mut opening_ends_sod: Vec<i64> = Vec::with_capacity(frames_secs.len());
         for &f in frames_secs {
-            if let Some(e) = opening_bar_end_sod(f)
+            if let Some(e) = opening_bar_end_sod_at(f, open_sod)
                 && !opening_ends_sod.contains(&e)
             {
                 opening_ends_sod.push(e);
             }
         }
-        Self::with_opening_ends(opening_ends_sod, wait_ms, open_wait_ms)
+        Self::with_opening_ends_at(opening_ends_sod, open_sod, wait_ms, open_wait_ms)
     }
 
     /// [`Self::new`] for candles cut from the session open, where EVERY size
@@ -126,6 +205,17 @@ impl BookClock {
     /// those candles, seconds of day. Cold.
     #[must_use]
     pub fn with_opening_ends(opening_ends_sod: Vec<i64>, wait_ms: u64, open_wait_ms: u64) -> Self {
+        Self::with_opening_ends_at(opening_ends_sod, SESSION_OPEN_SOD, wait_ms, open_wait_ms)
+    }
+
+    /// [`Self::with_opening_ends`] with an explicit session open `open_sod`. Cold.
+    #[must_use]
+    pub(crate) fn with_opening_ends_at(
+        opening_ends_sod: Vec<i64>,
+        open_sod: i64,
+        wait_ms: u64,
+        open_wait_ms: u64,
+    ) -> Self {
         let wait_ns = i64::try_from(wait_ms)
             .unwrap_or(i64::MAX / 2)
             .saturating_mul(1_000_000);
@@ -136,16 +226,17 @@ impl BookClock {
         Self {
             wait_ns,
             open_wait_ns,
+            open_sod,
             opening_ends_sod,
             last: i64::MIN,
         }
     }
 
-    /// The wait for one bar: `open_wait` for a bar opening at 09:15:00, else
+    /// The wait for one bar: `open_wait` for a bar opening at `open_sod`, else
     /// `wait`. O(1).
     #[must_use]
     pub fn release_wait_ns(&self, bucket_open_secs: i64) -> i64 {
-        if is_opening_bar(bucket_open_secs) {
+        if is_opening_bar_at(bucket_open_secs, self.open_sod) {
             self.open_wait_ns
         } else {
             self.wait_ns

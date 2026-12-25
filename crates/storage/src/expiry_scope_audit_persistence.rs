@@ -216,6 +216,20 @@ impl ExpiryScopeRow {
     }
 }
 
+/// Sanitizes `raw` for ILP string fields and caps it to
+/// [`EXPIRY_SCOPE_SAMPLE_MAX_BYTES`] on a valid UTF-8 boundary.
+fn bounded_sanitized_clock_detail(raw: &str) -> String {
+    let clean = tickvault_common::sanitize::sanitize_ilp_string(raw);
+    if clean.len() <= EXPIRY_SCOPE_SAMPLE_MAX_BYTES {
+        return clean;
+    }
+    let mut cut = EXPIRY_SCOPE_SAMPLE_MAX_BYTES;
+    while cut > 0 && !clean.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    clean[..cut].to_owned()
+}
+
 /// The idempotent `CREATE TABLE` DDL. Pure.
 #[must_use]
 pub fn expiry_scope_audit_create_ddl() -> String {
@@ -408,11 +422,17 @@ impl ExpiryScopeAuditWriter {
                 .context("unresolved")?
                 .column_i64("subscribe_refused", r.subscribe_refused)
                 .context("subscribe_refused")?
-                .column_str("sample_offender", r.bounded_sample())
+                .column_str(
+                    "sample_offender",
+                    tickvault_common::sanitize::sanitize_ilp_string(r.bounded_sample()),
+                )
                 .context("sample_offender")?
                 .column_i64("clock_late_contracts", r.clock.late_contracts)
                 .context("clock_late_contracts")?
-                .column_str("clock_detail", r.clock.detail.as_str())
+                .column_str(
+                    "clock_detail",
+                    bounded_sanitized_clock_detail(r.clock.detail.as_str()),
+                )
                 .context("clock_detail")?
                 .at(TimestampNanos::new(r.checked_at_ist_nanos))
                 .context("designated timestamp")?;

@@ -18,15 +18,18 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use tokio::sync::watch;
 use tokio::time::Instant;
 use tracing::{error, info, warn};
 
 use tickvault_common::config::QuestDbConfig;
 use tickvault_common::error_code::ErrorCode;
 use tickvault_core::websocket::frame_ring::{FrameRingReceiver, FrameRingSender, frame_ring};
+use tickvault_storage::ilp_overflow::count_given_up_rows;
 use tickvault_storage::off_worker::off_worker;
 use tickvault_storage::strategy_diary_persistence::{
-    StrategyBarRow, StrategyDiaryWriter, ensure_strategy_bar_values_table, value_column_names,
+    STRATEGY_BAR_VALUES_TABLE, StrategyBarRow, StrategyDiaryWriter,
+    ensure_strategy_bar_values_table, value_column_names,
 };
 use tickvault_trading::brutex_host::engine::{BarInput, IntentKind, IntentSink, StrategyEngine};
 use tickvault_trading::brutex_host::recipe::Recipe;
@@ -177,6 +180,7 @@ impl BarTap {
                 .dropped
                 .fetch_add(1, Ordering::Relaxed)
                 .saturating_add(1);
+            count_given_up_rows(STRATEGY_BAR_VALUES_TABLE, 1);
             if n.is_power_of_two() {
                 error!(
                     code = ErrorCode::Audit06OrderWriteFailed.code_str(),
@@ -271,44 +275,127 @@ fn append_record(
 
 /// Writes the recorded candles, for the life of the process. Cold: its own
 /// task, at most [`ROWS_PER_SEND`] rows a request.
-// TEST-EXEMPT: endless task loop; the allowance, the row and the sending are tested through DayAllowance, append_record and send_rows.
+// TEST-EXEMPT: endless task loop; the allowance, the row, shutdown drain and sending are tested through DayAllowance, append_record, send_rows and run_bar_writer_with_shutdown.
 pub async fn run_bar_writer(
     tap: &'static BarTap,
-    mut rx: FrameRingReceiver<BarRecord>,
+    rx: FrameRingReceiver<BarRecord>,
     labels: BarLabels,
     rows_per_day_max: u32,
     questdb: QuestDbConfig,
 ) {
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    run_bar_writer_with_shutdown(tap, rx, labels, rows_per_day_max, questdb, stop_rx).await;
+}
+
+/// Drains `rx` and counts any queued candle records that could not be saved
+/// during shutdown.
+fn count_unflushed_on_shutdown(
+    waiting_len: usize,
+    rx: &mut FrameRingReceiver<BarRecord>,
+    allowance: &mut DayAllowance,
+) -> usize {
+    let mut lost = waiting_len;
+    while let Some(r) = rx.try_recv() {
+        let day = ist_day_of_nanos(r.end_ist_secs.saturating_mul(NANOS_PER_SEC));
+        if allowance.take(day) == Allow::Save {
+            lost = lost.saturating_add(1);
+        }
+    }
+    lost
+}
+
+/// [`run_bar_writer`] with graceful shutdown drain + flush via `shutdown_rx`.
+pub(super) async fn run_bar_writer_with_shutdown(
+    tap: &BarTap,
+    mut rx: FrameRingReceiver<BarRecord>,
+    labels: BarLabels,
+    rows_per_day_max: u32,
+    questdb: QuestDbConfig,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
     let mut poll = tokio::time::interval(Duration::from_millis(POLL_MILLIS));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut allowance = DayAllowance::new(rows_per_day_max);
     let columns = loop {
-        poll.tick().await;
-        match tap.columns() {
-            None => {}
-            Some(Ok(c)) => break c,
-            Some(Err(why)) => {
-                error!(
-                    code = ErrorCode::Audit06OrderWriteFailed.code_str(),
-                    source = "trade_diary_candle_columns",
-                    reason = %why,
-                    "AUDIT-06: this strategy's candle values cannot be saved, so none are; its \
-                     orders and trades are saved as usual"
-                );
-                return;
+        if *shutdown_rx.borrow() {
+            let lost = count_unflushed_on_shutdown(0, &mut rx, &mut allowance);
+            if lost > 0 {
+                count_given_up_rows(STRATEGY_BAR_VALUES_TABLE, lost);
+            }
+            return;
+        }
+        tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    let lost = count_unflushed_on_shutdown(0, &mut rx, &mut allowance);
+                    if lost > 0 {
+                        count_given_up_rows(STRATEGY_BAR_VALUES_TABLE, lost);
+                    }
+                    return;
+                }
+            }
+            _ = poll.tick() => {
+                match tap.columns() {
+                    None => {}
+                    Some(Ok(c)) => break c,
+                    Some(Err(why)) => {
+                        error!(
+                            code = ErrorCode::Audit06OrderWriteFailed.code_str(),
+                            source = "trade_diary_candle_columns",
+                            reason = %why,
+                            "AUDIT-06: this strategy's candle values cannot be saved, so none are; its \
+                             orders and trades are saved as usual"
+                        );
+                        return;
+                    }
+                }
             }
         }
     };
     let mut attempt = 0_u32;
     loop {
-        let ensured = tokio::time::timeout(
-            Duration::from_secs(ENSURE_ATTEMPT_TIMEOUT_SECS),
-            ensure_strategy_bar_values_table(&questdb, columns),
-        )
-        .await;
+        if *shutdown_rx.borrow() {
+            let lost = count_unflushed_on_shutdown(0, &mut rx, &mut allowance);
+            if lost > 0 {
+                count_given_up_rows(STRATEGY_BAR_VALUES_TABLE, lost);
+            }
+            return;
+        }
+        let ensured = tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    let lost = count_unflushed_on_shutdown(0, &mut rx, &mut allowance);
+                    if lost > 0 {
+                        count_given_up_rows(STRATEGY_BAR_VALUES_TABLE, lost);
+                    }
+                    return;
+                }
+                continue;
+            }
+            res = tokio::time::timeout(
+                Duration::from_secs(ENSURE_ATTEMPT_TIMEOUT_SECS),
+                ensure_strategy_bar_values_table(&questdb, columns),
+            ) => res,
+        };
         if ensured == Ok(true) {
             break;
         }
-        tokio::time::sleep(Duration::from_secs(ensure_retry_secs(attempt))).await;
+        let retry = tokio::time::sleep(Duration::from_secs(ensure_retry_secs(attempt)));
+        tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    let lost = count_unflushed_on_shutdown(0, &mut rx, &mut allowance);
+                    if lost > 0 {
+                        count_given_up_rows(STRATEGY_BAR_VALUES_TABLE, lost);
+                    }
+                    return;
+                }
+            }
+            () = retry => {}
+        }
         attempt = attempt.saturating_add(1);
     }
     info!(
@@ -317,12 +404,19 @@ pub async fn run_bar_writer(
     );
     let mut writer = StrategyDiaryWriter::new(&questdb);
     let mut waiting: VecDeque<BarRecord> = VecDeque::with_capacity(ROWS_PER_SEND);
-    let mut allowance = DayAllowance::new(rows_per_day_max);
     let mut failures = 0_u32;
     let mut not_before = Instant::now();
     loop {
-        poll.tick().await;
-        if Instant::now() < not_before {
+        let shutting_down = if *shutdown_rx.borrow() {
+            true
+        } else {
+            tokio::select! {
+                biased;
+                changed = shutdown_rx.changed() => changed.is_err() || *shutdown_rx.borrow(),
+                _ = poll.tick() => false,
+            }
+        };
+        if !shutting_down && Instant::now() < not_before {
             continue;
         }
         loop {
@@ -350,6 +444,7 @@ pub async fn run_bar_writer(
                 })
             });
             if !sent.refused.is_empty() {
+                count_given_up_rows(STRATEGY_BAR_VALUES_TABLE, sent.refused.len());
                 error!(
                     code = ErrorCode::Audit06OrderWriteFailed.code_str(),
                     source = "trade_diary_candle_refused",
@@ -363,6 +458,18 @@ pub async fn run_bar_writer(
                 failures = 0;
                 continue;
             }
+            if shutting_down {
+                let lost = count_unflushed_on_shutdown(waiting.len(), &mut rx, &mut allowance);
+                count_given_up_rows(STRATEGY_BAR_VALUES_TABLE, lost);
+                error!(
+                    code = ErrorCode::Audit06OrderWriteFailed.code_str(),
+                    source = "trade_diary_candle_shutdown_lost",
+                    lost,
+                    reason = sent.failure.as_deref().unwrap_or("none"),
+                    "AUDIT-06: candle rows could not be flushed during shutdown"
+                );
+                return;
+            }
             if failures == 0 {
                 error!(
                     code = ErrorCode::Audit06OrderWriteFailed.code_str(),
@@ -375,6 +482,9 @@ pub async fn run_bar_writer(
             not_before = Instant::now() + Duration::from_secs(ensure_retry_secs(failures));
             failures = failures.saturating_add(1);
             break;
+        }
+        if shutting_down {
+            return;
         }
     }
 }

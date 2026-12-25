@@ -2304,6 +2304,7 @@ pub async fn ensure_cas_snapshots_table(questdb_config: &QuestDbConfig) -> bool 
         questdb_config.host, questdb_config.http_port
     );
     let client = match reqwest::Client::builder()
+        .no_proxy()
         .timeout(std::time::Duration::from_secs(CAS_DDL_TIMEOUT_SECS))
         .build()
     {

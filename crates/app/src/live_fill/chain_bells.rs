@@ -229,6 +229,11 @@ impl SessionBells {
             *oldest = (start, 1);
         }
     }
+    /// The recipe's session open (seconds of day IST), matching the grid
+    /// [`configure_book`] cuts candles on. O(1).
+    pub(super) fn open_sod(&self) -> i64 {
+        self.plan.span.open_sod()
+    }
 }
 
 /// The candle book on the recipe's grid: from the session open with bells,
@@ -260,7 +265,12 @@ pub(super) fn book_clock(
         .collect();
     ends.sort_unstable();
     ends.dedup();
-    BookClock::with_opening_ends(ends, params.wait_ms, params.open_wait_ms)
+    BookClock::with_opening_ends_at(
+        ends,
+        b.plan.span.open_sod(),
+        params.wait_ms,
+        params.open_wait_ms,
+    )
 }
 
 /// The coverage of a candle end as the reason text of its orders' rows.

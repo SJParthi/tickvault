@@ -828,6 +828,7 @@ pub const CLOCK_SKEW_RESPAWN_BACKOFF_SECS: u64 = 5;
 /// return as a failure precisely because of that.
 async fn run_clock_skew_loop(interval: Duration) {
     let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // The first tick of a tokio interval fires immediately; the boot gate
     // has just sampled, so skip it rather than probe twice in a second.
     ticker.tick().await;

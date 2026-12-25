@@ -63,6 +63,10 @@ pub(crate) struct OrderBook {
     /// booked notional rather than `old_booked_qty * wire_vwap_over_old_qty`.
     /// Zero allocation on normal lot-aligned fills.
     booked_baselines: HashMap<Arc<str>, (i64, f64), ahash::RandomState>,
+    /// Correlation IDs whose active slices have already been flagged for
+    /// reconciliation by [`Self::flag_reconciliation_for_correlation`], keeping
+    /// repeated unknown multi-slice WS frames O(1) after the first scan.
+    flagged_multi_slice_correlations: HashSet<String, ahash::RandomState>,
 }
 
 impl OrderBook {
@@ -72,6 +76,10 @@ impl OrderBook {
             map: HashMap::with_capacity_and_hasher(capacity, ahash::RandomState::new()),
             active: HashSet::with_capacity_and_hasher(capacity, ahash::RandomState::new()),
             booked_baselines: HashMap::with_capacity_and_hasher(0, ahash::RandomState::new()),
+            flagged_multi_slice_correlations: HashSet::with_capacity_and_hasher(
+                0,
+                ahash::RandomState::new(),
+            ),
         }
     }
 
@@ -147,6 +155,10 @@ impl OrderBook {
         if order.is_terminal() {
             self.active.remove(&key);
         } else {
+            if !self.flagged_multi_slice_correlations.is_empty() {
+                self.flagged_multi_slice_correlations
+                    .remove(order.correlation_id.as_str());
+            }
             self.active.insert(Arc::clone(&key));
         }
         self.map.insert(key, order)
@@ -157,6 +169,13 @@ impl OrderBook {
         self.map.clear();
         self.active.clear();
         self.booked_baselines.clear();
+        self.flagged_multi_slice_correlations.clear();
+    }
+
+    /// Clears the multi-slice correlation flag latch (called after a REST
+    /// reconciliation pass clears `needs_reconciliation` on still-active slices).
+    pub(crate) fn clear_flagged_multi_slice_correlations(&mut self) {
+        self.flagged_multi_slice_correlations.clear();
     }
 
     /// A mutable handle to the order under `key`. The active set is corrected
@@ -166,6 +185,7 @@ impl OrderBook {
             map,
             active,
             booked_baselines,
+            ..
         } = self;
         map.get_mut(key).map(|order| OrderMut {
             was_active: !order.is_terminal(),
@@ -177,9 +197,16 @@ impl OrderBook {
     }
 
     /// Flags every active order carrying `correlation_id` for reconciliation.
-    /// O(active), zero allocation. Does not alter `status`, so the active set
-    /// invariant stays intact.
+    /// O(active) on the first unknown frame for a correlation, then O(1) via
+    /// `flagged_multi_slice_correlations` latch on subsequent repeats. Does not
+    /// alter `status`, so the active set invariant stays intact.
     pub(crate) fn flag_reconciliation_for_correlation(&mut self, correlation_id: &str) -> usize {
+        if self
+            .flagged_multi_slice_correlations
+            .contains(correlation_id)
+        {
+            return 0;
+        }
         let mut flagged = 0usize;
         for key in &self.active {
             if let Some(order) = self.map.get_mut(key)
@@ -189,7 +216,20 @@ impl OrderBook {
                 flagged += 1;
             }
         }
+        if self.flagged_multi_slice_correlations.len()
+            < crate::oms::idempotency::MAX_TRACKED_CORRELATIONS
+        {
+            self.flagged_multi_slice_correlations
+                .insert(correlation_id.to_owned());
+        }
         flagged
+    }
+
+    /// Returns whether `order_id` currently retains a sparse sub-lot booked
+    /// baseline. Test-only inspection helper.
+    #[cfg(test)]
+    pub(crate) fn has_booked_baseline(&self, order_id: &str) -> bool {
+        self.booked_baselines.contains_key(order_id)
     }
 }
 
@@ -279,6 +319,12 @@ impl DerefMut for OrderMut<'_, '_> {
 impl Drop for OrderMut<'_, '_> {
     fn drop(&mut self) {
         let is_active = !self.order.is_terminal();
+        if !is_active {
+            let lot_i64 = i64::from(self.order.lot_size.max(1));
+            if self.order.traded_qty <= 0 || self.order.traded_qty % lot_i64 == 0 {
+                self.booked_baselines.remove(self.key);
+            }
+        }
         match (self.was_active, is_active) {
             (true, false) => {
                 self.active.remove(self.key);
@@ -573,5 +619,99 @@ mod tests {
 
         g.clear_booked_baseline();
         assert_eq!(g.booked_baseline(), (50, 137.5));
+    }
+
+    #[test]
+    fn test_wave42_terminal_drop_clears_booked_baseline_and_correlation_latch() {
+        let mut book = OrderBook::with_capacity(4);
+        let mut o = order("b4", OrderStatus::PartTraded);
+        o.lot_size = 50;
+        o.traded_qty = 50;
+        o.avg_traded_price = 100.0;
+        book.insert("b4", o);
+
+        {
+            let mut g = book.get_mut("b4").expect("order exists");
+            let prev = g.booked_baseline();
+            g.traded_qty = 80;
+            g.avg_traded_price = 137.5;
+            g.record_booked_baseline(None, prev);
+            assert!(
+                book_has_booked_baseline_via_guard(&g),
+                "sub-lot carry must populate booked_baselines"
+            );
+            g.status = OrderStatus::Cancelled;
+        }
+        // Terminal order with unbooked sub-lot remainder (80 % 50 != 0) must RETAIN
+        // its sparse booked_baselines entry so a late REST reconcile prices lot 2 exactly.
+        assert_eq!(
+            book.booked_baselines.get("b4").copied(),
+            Some((50, 100.0)),
+            "terminal OrderMut::drop with unbooked sub-lot remainder must retain booked_baselines"
+        );
+
+        // Once the terminal order becomes lot-aligned (100 % 50 == 0), OrderMut::drop
+        // must evict the key from booked_baselines so terminal orders never leak.
+        {
+            let mut g = book.get_mut("b4").expect("order exists");
+            g.traded_qty = 100;
+            g.avg_traded_price = 150.0;
+        }
+        assert!(
+            !book.booked_baselines.contains_key("b4"),
+            "lot-aligned terminal OrderMut::drop must evict booked_baselines entry"
+        );
+
+        // Multi-slice unknown correlation latch: first call flags siblings and latches;
+        // repeated calls return 0 in O(1) without re-scanning active orders.
+        let mut s1 = order("s1", OrderStatus::Pending);
+        s1.correlation_id = "corr-slice".to_owned();
+        let mut s2 = order("s2", OrderStatus::PartTraded);
+        s2.correlation_id = "corr-slice".to_owned();
+        book.insert("s1", s1);
+        book.insert("s2", s2);
+
+        assert_eq!(book.flag_reconciliation_for_correlation("corr-slice"), 2);
+        assert!(book.get("s1").expect("s1").needs_reconciliation);
+        assert!(book.get("s2").expect("s2").needs_reconciliation);
+        assert_eq!(
+            book.flag_reconciliation_for_correlation("corr-slice"),
+            0,
+            "latched correlation must short-circuit in O(1)"
+        );
+
+        // Inserting a new active slice with the same correlation invalidates the latch.
+        let mut s3 = order("s3", OrderStatus::Pending);
+        s3.correlation_id = "corr-slice".to_owned();
+        book.insert("s3", s3);
+        assert_eq!(book.flag_reconciliation_for_correlation("corr-slice"), 3);
+
+        // Reconcile completion clears the latch so subsequent incidents can flag again.
+        book.clear_flagged_multi_slice_correlations();
+        assert_eq!(book.flag_reconciliation_for_correlation("corr-slice"), 3);
+    }
+
+    fn book_has_booked_baseline_via_guard(g: &OrderMut<'_, '_>) -> bool {
+        g.booked_baseline() == (50, 100.0)
+    }
+
+    #[test]
+    fn test_has_booked_baseline_boundary_empty_and_cleared() {
+        let mut book = OrderBook::with_capacity(4);
+        assert!(!book.has_booked_baseline(""));
+        assert!(!book.has_booked_baseline("missing"));
+
+        let mut ord = order("b-zero", OrderStatus::PartTraded);
+        ord.lot_size = 50;
+        ord.traded_qty = 75;
+        book.insert("b-zero", ord);
+        {
+            let mut g = book.get_mut("b-zero").expect("b-zero");
+            g.record_booked_baseline(None, (50, 100.0));
+        }
+        assert!(book.has_booked_baseline("b-zero"));
+
+        book.clear();
+        assert!(!book.has_booked_baseline("b-zero"));
     }
 }

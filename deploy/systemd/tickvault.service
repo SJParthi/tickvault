@@ -584,14 +584,18 @@ PrivateTmp=true
 # and the timeout stays at 165 = 144 + 21s margin. No drain budget is shrunk.
 # 2026-12-24: SHUTDOWN_LOSS_SAVE_BUDGET_SECS = 1 (what the stop itself lost, saved
 # for the next start; shutdown_loss_carryover.rs) makes it 145s, a 20s margin.
+# 2026-12-25 (Wave 42): TRADE_DIARY_SHUTDOWN_BUDGET_SECS = 2 (bounded flush of
+# pending strategy trade diary bars/rows on exit; crates/app/src/trade_diary/mod.rs)
+# makes the worst-case sequential drain 147s; raising TimeoutStopSec 165 -> 167
+# preserves the 20s margin floor.
 # OpenTelemetry adds nothing while tracing is off in config/base.toml. The longest
-# `systemctl stop` or `restart` can take up to 165s; the 17:30 stop still ends
+# `systemctl stop` or `restart` can take up to 167s; the 17:30 stop still ends
 # long before the 17:45 stop-verify.
 #
 # Pinned by crates/app/tests/shutdown_budget_fits_systemd_guard.rs — the
 # relationship, not the number: raising any app budget past this timeout
 # now fails the build.
-TimeoutStopSec=165
+TimeoutStopSec=167
 KillMode=mixed
 KillSignal=SIGTERM
 
