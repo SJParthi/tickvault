@@ -207,7 +207,7 @@ tickvault-logs-mcp = 92.0
 [files]
 "crates/app/src/main.rs" = 9.0                        # measured 9.73% (run 51750797088)
 "crates/app/src/dhan_feed_stack.rs" = 60.5            # measured 61.46% (run 51750797088)
-"crates/app/src/dhan_live_crossverify_boot.rs" = 67.0 # measured 69.16% (run 51750797088) / 67.94% holiday (run 51822175818)
+"crates/app/src/dhan_live_crossverify_boot.rs" = 63.0 # measured 69.16% (51750797088) / 67.94% holiday (51822175818) / 65.89% weekend-midnight (51830598352)
 "crates/core/src/websocket/pool_supervisor.rs" = 89.5 # measured 90.00% (run 51750797088)
 "crates/storage/src/ws_frame_spill.rs" = 91.5         # measured 91.98% (run 51750797088)
 "crates/trading/src/oms/engine.rs" = 92.0             # measured 92.48% (run 51750797088)
