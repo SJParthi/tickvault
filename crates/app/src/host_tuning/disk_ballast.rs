@@ -18,7 +18,7 @@
 
 use std::path::Path;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", test))]
 use tickvault_storage::disk_health_watcher::{DiskHealthOutcome, probe_disk_free_bytes};
 
 /// Default location on the EC2 root volume (outside `/opt/tickvault/data`).
@@ -53,6 +53,110 @@ fn sync_parent_dirfd(dirfd: &std::fs::File, parent: &Path, emit: &dyn Fn(&str)) 
             parent.display()
         ));
     }
+}
+
+/// Walks every directory component of `path`'s parent via
+/// `openat(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` and creates
+/// missing trailing directories via `mkdirat` so root-owned ballast creation
+/// can never follow an intermediate or leaf directory symlink (Wave 44 H4).
+#[cfg(target_os = "linux")]
+fn ensure_ballast_parent_dir(path: &Path) -> std::io::Result<(std::fs::File, std::ffi::OsString)> {
+    use std::path::Component;
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "ballast path has no parent directory",
+        ));
+    };
+    let Some(leaf) = path.file_name().filter(|n| !n.is_empty()) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "ballast path has no leaf filename",
+        ));
+    };
+    for comp in parent.components() {
+        match comp {
+            Component::ParentDir => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "ballast parent path must not contain '..'",
+                ));
+            }
+            Component::Prefix(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "unsupported path prefix in ballast parent",
+                ));
+            }
+            Component::RootDir | Component::CurDir | Component::Normal(_) => {}
+        }
+    }
+    let flags = rustix::fs::OFlags::RDONLY
+        | rustix::fs::OFlags::DIRECTORY
+        | rustix::fs::OFlags::NOFOLLOW
+        | rustix::fs::OFlags::CLOEXEC;
+    let mut cur: Option<std::fs::File> = None;
+    for comp in parent.components() {
+        match comp {
+            Component::RootDir => {
+                let fd = rustix::fs::openat(rustix::fs::CWD, "/", flags, rustix::fs::Mode::empty())
+                    .map_err(std::io::Error::from)?;
+                cur = Some(std::fs::File::from(fd));
+            }
+            Component::CurDir => {
+                if cur.is_none() {
+                    let fd =
+                        rustix::fs::openat(rustix::fs::CWD, ".", flags, rustix::fs::Mode::empty())
+                            .map_err(std::io::Error::from)?;
+                    cur = Some(std::fs::File::from(fd));
+                }
+            }
+            Component::ParentDir => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "ballast parent path must not contain '..'",
+                ));
+            }
+            Component::Normal(seg) => {
+                let open_next = |parent_fd: Option<&std::fs::File>| match parent_fd {
+                    Some(dirfd) => rustix::fs::openat(dirfd, seg, flags, rustix::fs::Mode::empty()),
+                    None => {
+                        rustix::fs::openat(rustix::fs::CWD, seg, flags, rustix::fs::Mode::empty())
+                    }
+                };
+                let fd = match open_next(cur.as_ref()) {
+                    Ok(fd) => fd,
+                    Err(rustix::io::Errno::NOENT) => {
+                        let mode = rustix::fs::Mode::from_raw_mode(0o755);
+                        let mk = match cur.as_ref() {
+                            Some(dirfd) => rustix::fs::mkdirat(dirfd, seg, mode),
+                            None => rustix::fs::mkdirat(rustix::fs::CWD, seg, mode),
+                        };
+                        match mk {
+                            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                            Err(errno) => return Err(std::io::Error::from(errno)),
+                        }
+                        open_next(cur.as_ref()).map_err(std::io::Error::from)?
+                    }
+                    Err(errno) => return Err(std::io::Error::from(errno)),
+                };
+                cur = Some(std::fs::File::from(fd));
+            }
+            Component::Prefix(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "unsupported path prefix in ballast parent",
+                ));
+            }
+        }
+    }
+    let dirfd = cur.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "ballast path has no resolvable parent directory",
+        )
+    })?;
+    Ok((dirfd, leaf.to_os_string()))
 }
 
 /// Pure decision on whether allocating `additional_bytes` on a volume with
@@ -157,20 +261,12 @@ fn apply_linux_ballast(path: &Path, target_bytes: u64, emit: &dyn Fn(&str)) {
         emit("disk-ballast: skipped (path has no parent directory)");
         return;
     };
-    if let Err(err) = std::fs::symlink_metadata(parent)
-        && err.kind() == std::io::ErrorKind::NotFound
-        && let Err(mk_err) = std::fs::create_dir_all(parent)
-    {
-        emit(&format!(
-            "disk-ballast: skipped (cannot create {}: {mk_err})",
-            parent.display()
-        ));
-        return;
-    }
 
-    // Anchor every subsequent operation to a parent `dirfd` opened with
-    // `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` to eliminate parent/leaf TOCTOU.
-    let (dirfd, leaf) = match crate::disk_pressure_boot::open_ballast_parent_dir(path) {
+    // Anchor every subsequent operation to a parent `dirfd` walked component by
+    // component with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` (and
+    // `mkdirat` for missing trailing segments) to eliminate parent/ancestor/leaf
+    // TOCTOU and symlink traversal (Wave 44 H4).
+    let (dirfd, leaf) = match ensure_ballast_parent_dir(path) {
         Ok(pair) => pair,
         Err(err) => {
             emit(&format!(
@@ -216,14 +312,19 @@ fn apply_linux_ballast(path: &Path, target_bytes: u64, emit: &dyn Fn(&str)) {
             }
         };
 
-    let (free_bytes, total_bytes) = match probe_disk_free_bytes(parent) {
-        DiskHealthOutcome::Ok {
-            free_bytes,
-            total_bytes,
-        } => (free_bytes, total_bytes),
-        DiskHealthOutcome::ProbeFailed { reason } => {
+    // Wave 44 H4: probe volume free/total bytes directly on the verified `dirfd`
+    // (`fstatvfs`) rather than re-resolving `parent` by path.
+    let (free_bytes, total_bytes) = match rustix::fs::fstatvfs(&dirfd) {
+        Ok(stat) => {
+            let block_size = stat.f_frsize;
+            let free_bytes = stat.f_bavail.saturating_mul(block_size);
+            let total_bytes = stat.f_blocks.saturating_mul(block_size);
+            (free_bytes, total_bytes)
+        }
+        Err(errno) => {
             emit(&format!(
-                "disk-ballast: skipped (disk probe failed: {reason})"
+                "disk-ballast: skipped (disk probe fstatvfs failed: {})",
+                std::io::Error::from(errno)
             ));
             return;
         }
@@ -483,5 +584,73 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_disk_ballast_refuses_intermediate_symlink_ancestor_on_apply_and_release() {
+        let dir =
+            std::env::temp_dir().join(format!("tv-ballast-symancestor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let real_root = dir.join("real-root");
+        let real_sub = real_root.join("sub");
+        std::fs::create_dir_all(&real_sub).expect("mkdir real_sub");
+        let victim = real_sub.join("emergency-ballast.bin");
+        std::fs::write(&victim, b"untouched-ancestor-victim").expect("seed victim");
+        let sym_mid = dir.join("sym-mid");
+        std::os::unix::fs::symlink(&real_root, &sym_mid).expect("symlink ancestor");
+        // Final parent `sub` is a real directory, but intermediate component `sym-mid` is a symlink!
+        let target = sym_mid.join("sub").join("emergency-ballast.bin");
+
+        let logs = Mutex::new(Vec::<String>::new());
+        let emit = |msg: &str| logs.lock().expect("log lock").push(msg.to_string());
+
+        apply_disk_ballast_at(&target, 65_536, None, &emit);
+        assert_eq!(
+            std::fs::read(&victim).expect("victim intact after apply"),
+            b"untouched-ancestor-victim"
+        );
+        // Also test when trailing dir does not yet exist under symlink ancestor: must refuse without creating inside real_root.
+        let uncreated_target = sym_mid.join("new-sub").join("emergency-ballast.bin");
+        apply_disk_ballast_at(&uncreated_target, 65_536, None, &emit);
+        assert!(
+            !real_root.join("new-sub").exists(),
+            "apply must not mkdir through an intermediate symlink ancestor"
+        );
+        assert_eq!(
+            release_ballast_at(&target, &emit),
+            1,
+            "release must refuse intermediate symlink ancestor"
+        );
+        assert_eq!(
+            std::fs::read(&victim).expect("victim intact after release"),
+            b"untouched-ancestor-victim"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_ensure_ballast_parent_dir_rejects_parent_dir_without_creating_prefix() {
+        let temp_root =
+            std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        let base = temp_root.join(format!("tv-ballast-dotdot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("mkdir base");
+
+        let uncreated_prefix = base.join("must-not-be-created");
+        let bad_path = uncreated_prefix
+            .join("..")
+            .join("other")
+            .join("emergency-ballast.bin");
+        let err = ensure_ballast_parent_dir(&bad_path).expect_err("must reject '..'");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(
+            !uncreated_prefix.exists(),
+            "pre-scan must reject '..' before mkdirat creates any prefix directory"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

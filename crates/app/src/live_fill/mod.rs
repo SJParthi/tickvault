@@ -71,7 +71,9 @@ use std::time::{Duration, Instant};
 
 use tickvault_common::config::{ApplicationConfig, LiveFillConfig};
 use tickvault_common::error_code::ErrorCode;
-use tickvault_core::websocket::frame_ring::{FrameRingReceiver, FrameRingSender, frame_ring};
+use tickvault_core::websocket::frame_ring::{
+    FrameRingReceiver, FrameRingSender, frame_ring, frame_ring_poll_only,
+};
 use tickvault_storage::live_order_events_persistence::{LiveOrderEvent, LiveOrderEventKind};
 use tickvault_trading::brutex_host::InstrumentKey;
 use tickvault_trading::brutex_host::Refusal;
@@ -634,9 +636,9 @@ fn launch_chain<E: StrategyEngine + Send + 'static>(
     let (cmd_tx, cmd_rx) = frame_ring::<PaperCmd>(config.event_channel_capacity.max(1));
     // Every Execute in flight gets one report: the command channel, the
     // runtime's exit retry queue and one pass of finished orders bound them.
-    let (pos_tx, pos_rx) =
-        frame_ring::<PositionReport>(position_ring_capacity(config.event_channel_capacity));
-    pos_rx.set_busy_polling(true);
+    let (pos_tx, pos_rx) = frame_ring_poll_only::<PositionReport>(position_ring_capacity(
+        config.event_channel_capacity,
+    ));
     let tap_link = TapLink {
         tx: tap_tx,
         loss: Arc::clone(&tap_loss),

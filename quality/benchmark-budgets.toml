@@ -24,6 +24,10 @@ min_regression_delta_ns = 1.0
 # Key must be a substring of (or contain) the criterion bench_function name
 # as lowercased with / replaced by _. See scripts/bench-gate.sh for matching logic.
 dispatch_frame           = 10           # <10ns  — matches dispatch_frame/ticker, dispatch_frame/quote
+# Wave 44 (2026-12-26): O(1) Full-packet (162B code-8), depth-header (12B), and JSON order-update parser gates (crates/core/benches/tick_parser.rs)
+parse_full_packet        = 150          # <150ns — matches parse_full_packet/full_162b (162B code-8 Full packet + 5-level depth decode, zero-alloc O(1); measured median 14.1ns, p99 15.7ns -> ~9.6x margin)
+parse_depth_header       = 25           # <25ns  — matches parse_depth_header/depth_12b (12B depth-20/200 header decode, zero-alloc O(1); measured median 2.0ns, p99 3.4ns -> ~7.4x margin)
+parse_order_update       = 250000       # <250us — matches parse_order_update/traded_json (JSON LiteralJsonValue + field normalization + OrderUpdateMessage decode; measured median 31.3us, p99 79.3us -> >3.1x p99 / 8x median margin)
 pipeline                 = 100          # <100ns per tick — matches pipeline/batch_100_mixed, pipeline/burst_100_ticker
 # 2026-08-08: comment corrected — this guards a plain `std::HashMap` keyed on the
 # I-P1-11 composite `(security_id, exchange_segment)`, NOT `papaya`. `papaya` is a

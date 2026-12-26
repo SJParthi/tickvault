@@ -143,20 +143,43 @@ fn calendar_tail_gate() -> Result<(), String> {
     let weekend = NaiveDate::from_ymd_opt(2026, 3, 7).ok_or("invalid weekend")?;
     let dussehra = NaiveDate::from_ymd_opt(2026, 10, 20).ok_or("invalid dussehra")?;
 
-    let mut gate = batched_tail_gate::BatchedGate::new("calendar", BUDGET_KEY)?;
-    gate.case("is_trading_day", BATCH_CALLS, BATCH_SAMPLES, |_| {
-        black_box(cal.is_trading_day(black_box(weekday)))
-    });
-    gate.case("is_trading_day_holiday", BATCH_CALLS, BATCH_SAMPLES, |_| {
-        !black_box(cal.is_trading_day(black_box(holiday)))
-    });
-    gate.case("is_trading_day_weekend", BATCH_CALLS, BATCH_SAMPLES, |_| {
-        !black_box(cal.is_trading_day(black_box(weekend)))
-    });
-    gate.case("is_holiday", BATCH_CALLS, BATCH_SAMPLES, |_| {
-        black_box(cal.is_holiday(black_box(dussehra)))
-    });
-    gate.finish()
+    let mut failures = Vec::new();
+
+    match batched_tail_gate::BatchedGate::new("calendar", BUDGET_KEY) {
+        Ok(mut gate) => {
+            gate.case("is_trading_day", BATCH_CALLS, BATCH_SAMPLES, |_| {
+                black_box(cal.is_trading_day(black_box(weekday)))
+            });
+            gate.case("is_trading_day_holiday", BATCH_CALLS, BATCH_SAMPLES, |_| {
+                !black_box(cal.is_trading_day(black_box(holiday)))
+            });
+            gate.case("is_trading_day_weekend", BATCH_CALLS, BATCH_SAMPLES, |_| {
+                !black_box(cal.is_trading_day(black_box(weekend)))
+            });
+            if let Err(err) = gate.finish() {
+                failures.push(err);
+            }
+        }
+        Err(err) => failures.push(err),
+    }
+
+    match batched_tail_gate::BatchedGate::new("calendar", "calendar_is_holiday") {
+        Ok(mut holiday_gate) => {
+            holiday_gate.case("is_holiday", BATCH_CALLS, BATCH_SAMPLES, |_| {
+                black_box(cal.is_holiday(black_box(dussehra)))
+            });
+            if let Err(err) = holiday_gate.finish() {
+                failures.push(err);
+            }
+        }
+        Err(err) => failures.push(err),
+    }
+
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
 }
 
 criterion_group!(

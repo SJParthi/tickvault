@@ -1601,17 +1601,16 @@ fn publish_depth_subscriptions(
     sockets: &[RebalanceSocket],
     depth20: &[crate::depth20_track::Depth20LiveSocket],
 ) {
-    view.publish_depth200(
-        sockets
-            .iter()
-            .filter_map(|s| s.held)
-            .map(|i| (i.security_id, i.segment)),
-    );
-    view.publish_depth20(
+    view.publish_both_at(
         depth20
             .iter()
             .flat_map(|s| s.held.iter())
             .map(|i| (i.security_id, i.segment)),
+        sockets
+            .iter()
+            .filter_map(|s| s.held)
+            .map(|i| (i.security_id, i.segment)),
+        chrono::Utc::now().timestamp(),
     );
 }
 

@@ -57,12 +57,21 @@ fn the_saved_stop_is_read_before_the_engine_starts() {
     );
 }
 
-/// The runtime acts on the buttons on its one-second tick, before it
-/// publishes what it wants marked, and the self-test respects a stop.
+/// The runtime acts on the buttons on its one-second tick AND immediately
+/// after the 16:00 IST daily reset (Wave 44: preserves an active owner Stop
+/// across reset without losing the risk halt), before it publishes what it
+/// wants marked, and the self-test respects a stop.
 #[test]
 fn the_runtime_acts_on_its_housekeeping_tick() {
-    let r = flat(RUNTIME);
-    at(&r, "owner_arm::drive_owner(");
+    let prod = RUNTIME.split("\n#[cfg(test)]").next().unwrap_or(RUNTIME);
+    let r = flat(prod);
+    assert_eq!(
+        r.matches("owner_arm::drive_owner(").count(),
+        2,
+        "`owner_arm::drive_owner(` must appear exactly twice in production order_runtime.rs \
+         (housekeeping tick + immediately after owner_sync.on_daily_reset())"
+    );
+    at(&r, "owner_sync.on_daily_reset(); owner_arm::drive_owner(");
     // Before the entry, when a stop calls an open entry off, and in the
     // tracker's own skip.
     assert_eq!(

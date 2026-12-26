@@ -1502,9 +1502,10 @@ async fn post_telegram_body(
     Ok((status, body_text))
 }
 
-async fn send_texts_with_outcomes<T: Clone, F, Fut>(
+async fn send_texts_with_outcomes_by_deadline<T: Clone, F, Fut>(
     texts: &[T],
     records_len: usize,
+    send_deadline: Option<tokio::time::Instant>,
     mut post: F,
 ) -> (Value, Vec<bool>)
 where
@@ -1514,8 +1515,38 @@ where
     let mut sent: u64 = 0;
     let mut failures: Vec<String> = Vec::new();
     let mut outcomes: Vec<bool> = Vec::with_capacity(texts.len());
-    for text in texts {
-        match post(text.clone()).await {
+    for (idx, text) in texts.iter().enumerate() {
+        if let Some(deadline) = send_deadline
+            && deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .is_zero()
+        {
+            let msg = "invocation send deadline exhausted before Telegram POST".to_string();
+            error!(
+                code = "LAMBDA-NOTIFY-01",
+                error = %msg,
+                remaining = texts.len().saturating_sub(idx),
+                "Skipping remaining Telegram deliveries after invocation send deadline"
+            );
+            for _ in idx..texts.len() {
+                failures.push(msg.clone());
+                outcomes.push(false);
+            }
+            break;
+        }
+        let reply = match send_deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                match tokio::time::timeout(remaining, post(text.clone())).await {
+                    Ok(res) => res,
+                    Err(_) => {
+                        Err("invocation send deadline exhausted during Telegram POST".to_string())
+                    }
+                }
+            }
+            None => post(text.clone()).await,
+        };
+        match reply {
             Ok((status, body)) => {
                 if !(200..300).contains(&status) {
                     let head: String = body.chars().take(200).collect();
@@ -1535,13 +1566,38 @@ where
         }
         // Cheap rate-limit cushion. Telegram allows ~30 msg/sec per bot;
         // if 5+ alarms fire in the same SNS batch we don't want to flirt
-        // with their throttle. Legacy parity: `time.sleep(0.05)`.
-        tokio::time::sleep(Duration::from_millis(50)).await; // APPROVED: legacy-parity throttle cushion (time.sleep(0.05)) — cold Lambda path, not the tick hot path
+        // with their throttle. Legacy parity: `time.sleep(0.05)`, skipped
+        // after the final message and clamped to any remaining send deadline.
+        if idx + 1 < texts.len() {
+            const INTER_MESSAGE_THROTTLE_MS: u64 = 50;
+            let cushion = Duration::from_millis(INTER_MESSAGE_THROTTLE_MS);
+            let sleep_for = match send_deadline {
+                Some(deadline) => {
+                    cushion.min(deadline.saturating_duration_since(tokio::time::Instant::now()))
+                }
+                None => cushion,
+            };
+            if !sleep_for.is_zero() {
+                tokio::time::sleep(sleep_for).await; // APPROVED: legacy-parity throttle cushion (time.sleep(0.05)) — cold Lambda path, not the tick hot path
+            }
+        }
     }
     (
         json!({"sent": sent, "failures": failures, "records": records_len}),
         outcomes,
     )
+}
+
+async fn send_texts_with_outcomes<T: Clone, F, Fut>(
+    texts: &[T],
+    records_len: usize,
+    post: F,
+) -> (Value, Vec<bool>)
+where
+    F: FnMut(T) -> Fut,
+    Fut: Future<Output = Result<(u16, String), String>>,
+{
+    send_texts_with_outcomes_by_deadline(texts, records_len, None, post).await
 }
 
 /// Send every folded text into the Telegram POST — the single delivery
@@ -1602,9 +1658,50 @@ where
     result
 }
 
+static HTTP_CLIENT: tokio::sync::OnceCell<reqwest::Client> = tokio::sync::OnceCell::const_new();
+static SSM_CLIENT: tokio::sync::OnceCell<aws_sdk_ssm::Client> = tokio::sync::OnceCell::const_new();
+
+fn build_telegram_http_client() -> Result<reqwest::Client, Error> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(TELEGRAM_TIMEOUT_SECONDS))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|err| Error::from(err.to_string()))
+}
+
+async fn cached_http_client() -> Result<&'static reqwest::Client, Error> {
+    HTTP_CLIENT
+        .get_or_try_init(|| async { build_telegram_http_client() })
+        .await
+}
+
+fn validate_ssm_sdk_config(config: &aws_config::SdkConfig) -> Result<(), Error> {
+    if config.region().is_none() {
+        return Err(Error::from(
+            "AWS SDK config missing region — refusing to cache invalid SSM client",
+        ));
+    }
+    if config.credentials_provider().is_none() {
+        return Err(Error::from(
+            "AWS SDK config missing credentials provider — refusing to cache invalid SSM client",
+        ));
+    }
+    Ok(())
+}
+
+async fn cached_ssm_client() -> Result<&'static aws_sdk_ssm::Client, Error> {
+    SSM_CLIENT
+        .get_or_try_init(|| async {
+            let config = crate::clients::sdk_config().await;
+            validate_ssm_sdk_config(&config)?;
+            Ok(crate::clients::ssm(&config))
+        })
+        .await
+}
+
 async fn fetch_ssm_secret(parameter_name: &str) -> Result<String, Error> {
-    let config = crate::clients::sdk_config().await;
-    let ssm = crate::clients::ssm(&config);
+    let ssm = cached_ssm_client().await?;
     let resp = ssm
         .get_parameter()
         .name(parameter_name)
@@ -1618,18 +1715,11 @@ async fn fetch_ssm_secret(parameter_name: &str) -> Result<String, Error> {
         .ok_or_else(|| Error::from("SSM parameter has no value"))
 }
 
-/// Send every message; when Telegram refuses the token or the chat id, read
-/// both again and send the refused batch's failures once more with the new
-/// ones.
-///
-/// 2026-12-24: a warm container kept the first token it read for its whole
-/// life, so after a rotation every page failed until AWS recycled it. Nothing
-/// is sent twice: only messages Telegram refused are retried, once, and only
-/// when the re-read actually returned something different.
-async fn send_with_credential_reread<T, F, Fut, R, RFut>(
+async fn send_with_credential_reread_by_deadline<T, F, Fut, R, RFut>(
     texts: &[T],
     records_len: usize,
     credentials: Credentials,
+    send_deadline: Option<tokio::time::Instant>,
     mut post: F,
     reread: R,
 ) -> (Value, Vec<bool>)
@@ -1641,18 +1731,46 @@ where
     RFut: Future<Output = Option<Credentials>>,
 {
     let (first, mut outcomes) =
-        send_texts_with_outcomes(texts, records_len, |text| post(text, credentials.clone())).await;
+        send_texts_with_outcomes_by_deadline(texts, records_len, send_deadline, |text| {
+            post(text, credentials.clone())
+        })
+        .await;
     if !credentials_refused(&first) {
         return (first, outcomes);
     }
-    let Some(fresh) = reread().await.filter(|c| *c != credentials) else {
+    let reread_result = if let Some(deadline) = send_deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return (first, outcomes);
+        }
+        match tokio::time::timeout(remaining, reread()).await {
+            Ok(opt) => opt,
+            Err(_) => {
+                warn!("Telegram credential reread timed out at invocation send deadline");
+                return (first, outcomes);
+            }
+        }
+    } else {
+        reread().await
+    };
+    if let Some(deadline) = send_deadline
+        && deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .is_zero()
+    {
+        return (first, outcomes);
+    }
+    let Some(fresh) = reread_result.filter(|c| *c != credentials) else {
         return (first, outcomes);
     };
     info!("Telegram refused the saved credentials; sending again with the ones just read");
     let failed: Vec<usize> = (0..texts.len()).filter(|&i| !outcomes[i]).collect();
     let retry: Vec<T> = failed.iter().map(|&i| texts[i].clone()).collect();
     let (second, resent) =
-        send_texts_with_outcomes(&retry, records_len, |text| post(text, fresh.clone())).await;
+        send_texts_with_outcomes_by_deadline(&retry, records_len, send_deadline, |text| {
+            post(text, fresh.clone())
+        })
+        .await;
     for (&i, ok) in failed.iter().zip(resent) {
         outcomes[i] = ok;
     }
@@ -1670,6 +1788,7 @@ where
 /// the delivery failed and retries per its default policy — the legacy
 /// re-raise semantics (without retry the alert is lost forever).
 pub async fn handle(event: Value) -> Result<Value, Error> {
+    let started_at = tokio::time::Instant::now();
     let records: Vec<Value> = event
         .get("Records")
         .and_then(Value::as_array)
@@ -1691,10 +1810,7 @@ pub async fn handle(event: Value) -> Result<Value, Error> {
         }
     };
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(TELEGRAM_TIMEOUT_SECONDS))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
+    let client = cached_http_client().await?;
 
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1714,16 +1830,18 @@ pub async fn handle(event: Value) -> Result<Value, Error> {
     //  the Rust fold has no panicking path — ledger.)
 
     let configured_url = std::env::var("OPERATOR_PORTAL_URL").ok();
-    let (client, portal) = (&client, configured_url.as_deref());
-    let deadline = resend::resend_deadline();
-    let (result, outcomes) = send_with_credential_reread(
+    let portal = configured_url.as_deref();
+    let retry_deadline = resend::resend_deadline_from(started_at);
+    let send_deadline = resend::invocation_send_deadline_from(started_at);
+    let (result, outcomes) = send_with_credential_reread_by_deadline(
         &deliveries,
         records.len(),
         credentials,
+        Some(send_deadline),
         |delivery, saved| async move {
             let send_url = format!("{TELEGRAM_API_BASE}/bot{}/sendMessage", saved.token);
             let (url, chat_id) = (send_url.as_str(), saved.chat_id.as_str());
-            resend::post_until_accepted(deadline, || {
+            resend::post_until_accepted(retry_deadline, send_deadline, || {
                 delivery.clone().post(client, url, chat_id, portal)
             })
             .await
@@ -1755,6 +1873,33 @@ pub async fn handle(event: Value) -> Result<Value, Error> {
 }
 
 mod resend;
+
+/// Send every message; when Telegram refuses the token or the chat id, read
+/// both again and send the refused batch's failures once more with the new
+/// ones.
+///
+/// 2026-12-24: a warm container kept the first token it read for its whole
+/// life, so after a rotation every page failed until AWS recycled it. Nothing
+/// is sent twice: only messages Telegram refused are retried, once, and only
+/// when the re-read actually returned something different.
+#[cfg(test)]
+async fn send_with_credential_reread<T, F, Fut, R, RFut>(
+    texts: &[T],
+    records_len: usize,
+    credentials: Credentials,
+    post: F,
+    reread: R,
+) -> (Value, Vec<bool>)
+where
+    T: Clone,
+    F: FnMut(T, Credentials) -> Fut,
+    Fut: Future<Output = Result<(u16, String), String>>,
+    R: FnOnce() -> RFut,
+    RFut: Future<Output = Option<Credentials>>,
+{
+    send_with_credential_reread_by_deadline(texts, records_len, credentials, None, post, reread)
+        .await
+}
 
 #[cfg(test)]
 mod relay_tests;
@@ -3275,5 +3420,245 @@ mod tests {
         assert!(!re.is_match("no timestamp here"));
         assert!(regex_lite::Re::matches_clock_only("12:30 PM"));
         assert!(!regex_lite::Re::matches_clock_only("12:30 PM IST"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_wave44_multi_message_outage_stops_at_80s_so_error_and_commit_run() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Total Telegram blackhole with 10-message SNS batch (each POST hangs 8s):
+        //    Without the 80s invocation send deadline, 10 messages would burn past
+        //    the 90s Lambda timeout and SIGKILL before nothing_was_delivered() runs.
+        let started_at = tokio::time::Instant::now();
+        let retry_deadline = resend::resend_deadline_from(started_at);
+        let send_deadline = resend::invocation_send_deadline_from(started_at);
+        let batch: Vec<String> = (0..10).map(|i| format!("alarm-{i}")).collect();
+        let posts = AtomicUsize::new(0);
+        let (result, outcomes) =
+            send_texts_with_outcomes_by_deadline(&batch, batch.len(), Some(send_deadline), |_| {
+                let posts = &posts;
+                async move {
+                    resend::post_until_accepted(retry_deadline, send_deadline, || async {
+                        posts.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_secs(TELEGRAM_TIMEOUT_SECONDS)).await;
+                        Err("timeout".to_string())
+                    })
+                    .await
+                }
+            })
+            .await;
+
+        assert!(
+            started_at.elapsed() <= Duration::from_secs(resend::INVOCATION_SEND_DEADLINE_SECS),
+            "multi-message outage must stop at or before 80s send deadline (elapsed {:?})",
+            started_at.elapsed()
+        );
+        assert!(
+            nothing_was_delivered(&result),
+            "nothing_was_delivered() must see total failure after 80s cutoff: {result}"
+        );
+        assert_eq!(outcomes.len(), 10);
+        assert!(outcomes.iter().all(|ok| !ok));
+        assert!(
+            posts.load(Ordering::SeqCst) < 10,
+            "messages after 80s send deadline must be skipped without issuing post()"
+        );
+
+        // 2. Partial outage: first alarm delivers immediately, remaining 10 blackhole.
+        //    Must finish <= 80s so commit_confirmed_deliveries() commits ONLY alarm-0.
+        let records: Vec<Value> = (0..10)
+            .map(|i| {
+                json!({
+                    "Sns": {
+                        "Message": json!({
+                            "AlarmName": format!("tv-prod-alarm-{i}"),
+                            "NewStateValue": "ALARM",
+                            "StateChangeTime": "2026-12-26T04:00:00.000+0000"
+                        }).to_string()
+                    }
+                })
+            })
+            .collect();
+        let mut cache = AlertCache::new();
+        let deliveries = fold_for_delivery_staged(&records, 1_800_000_000.0, &cache);
+        let t1 = tokio::time::Instant::now();
+        let retry_2 = resend::resend_deadline_from(t1);
+        let send_2 = resend::invocation_send_deadline_from(t1);
+        let idx = AtomicUsize::new(0);
+        let (res2, out2) = send_texts_with_outcomes_by_deadline(
+            &deliveries,
+            records.len(),
+            Some(send_2),
+            |_delivery| {
+                let n = idx.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    resend::post_until_accepted(retry_2, send_2, || async move {
+                        if n == 0 {
+                            Ok((200, r#"{"ok":true,"result":{"message_id":1}}"#.to_string()))
+                        } else {
+                            tokio::time::sleep(Duration::from_secs(TELEGRAM_TIMEOUT_SECONDS)).await;
+                            Err("timeout".to_string())
+                        }
+                    })
+                    .await
+                }
+            },
+        )
+        .await;
+        assert!(t1.elapsed() <= Duration::from_secs(resend::INVOCATION_SEND_DEADLINE_SECS));
+        assert!(!nothing_was_delivered(&res2));
+        commit_confirmed_deliveries(&deliveries, &out2, &mut cache);
+        assert!(cache.contains_key("tv-prod-alarm-0"));
+        assert!(!cache.contains_key("tv-prod-alarm-1"));
+        assert!(!cache.contains_key("tv-prod-alarm-9"));
+    }
+
+    #[tokio::test]
+    async fn test_wave44_http_and_ssm_clients_are_process_cached_with_no_proxy() {
+        let c1 = cached_http_client()
+            .await
+            .expect("cached reqwest client builds");
+        let c2 = cached_http_client()
+            .await
+            .expect("cached reqwest client reuses singleton");
+        assert!(
+            std::ptr::eq(c1, c2),
+            "cached_http_client must return the same OnceCell singleton"
+        );
+        let src = include_str!("telegram_webhook.rs");
+        let prod = src.split(concat!("#[cfg(", "test)]")).next().unwrap_or(src);
+        assert!(prod.contains("static HTTP_CLIENT: tokio::sync::OnceCell<reqwest::Client>"));
+        assert!(prod.contains(".no_proxy()"));
+        assert!(prod.contains("static SSM_CLIENT: tokio::sync::OnceCell<aws_sdk_ssm::Client>"));
+        assert!(
+            prod.matches(".get_or_try_init(").count() >= 2,
+            "both HTTP_CLIENT and SSM_CLIENT must use fallible get_or_try_init so cold-start failures never poison warm containers"
+        );
+
+        // Non-poisoning OnceCell proof: a transient init failure leaves the cell empty so the next call succeeds.
+        let cell: tokio::sync::OnceCell<u32> = tokio::sync::OnceCell::const_new();
+        let failed = cell
+            .get_or_try_init(|| async { Err::<u32, Error>(Error::from("transient init err")) })
+            .await;
+        assert!(failed.is_err());
+        let recovered = cell
+            .get_or_try_init(|| async { Ok::<u32, Error>(42) })
+            .await
+            .expect("subsequent init must succeed after transient failure");
+        assert_eq!(*recovered, 42);
+
+        // SSM SDK config validation rejects missing region or missing credentials_provider.
+        let missing_both = aws_config::SdkConfig::builder().build();
+        assert!(validate_ssm_sdk_config(&missing_both).is_err());
+        let missing_creds = aws_config::SdkConfig::builder()
+            .region(aws_config::Region::new("ap-south-1"))
+            .build();
+        assert!(validate_ssm_sdk_config(&missing_creds).is_err());
+        let valid_cfg = aws_config::SdkConfig::builder()
+            .region(aws_config::Region::new("ap-south-1"))
+            .credentials_provider(aws_sdk_ssm::config::SharedCredentialsProvider::new(
+                aws_sdk_ssm::config::Credentials::new(
+                    concat!("AK", "IA0000000000000001"),
+                    concat!("test-dummy-", "secret-val"),
+                    None,
+                    None,
+                    "unit-test",
+                ),
+            ))
+            .build();
+        assert!(validate_ssm_sdk_config(&valid_cfg).is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_wave44_credential_reread_bounds_hung_reread_and_preserves_401_on_exhaustion() {
+        let initial = Credentials {
+            token: "old-token".to_string(),
+            chat_id: "-1001".to_string(),
+        };
+        let rotated = Credentials {
+            token: "new-token".to_string(),
+            chat_id: "-1001".to_string(),
+        };
+        let batch = vec!["alarm-page".to_string()];
+
+        // 1. Hung reread() after 401 times out strictly at send_deadline and preserves the 401 diagnostic.
+        let t0 = tokio::time::Instant::now();
+        let deadline_hung = t0 + Duration::from_secs(5);
+        let (res_hung, out_hung) = send_with_credential_reread_by_deadline(
+            &batch,
+            1,
+            initial.clone(),
+            Some(deadline_hung),
+            |_, _| async { Ok((401, "Unauthorized".to_string())) },
+            std::future::pending::<Option<Credentials>>,
+        )
+        .await;
+        assert_eq!(t0.elapsed(), Duration::from_secs(5));
+        assert_eq!(out_hung, vec![false]);
+        let hung_fail = res_hung["failures"].to_string();
+        assert!(
+            hung_fail.contains("401"),
+            "hung reread timeout must preserve first 401 failure diagnostic: {hung_fail}"
+        );
+
+        // 2. Slow reread() that returns fresh creds right as deadline expires does NOT overwrite
+        //    first["failures"] with a generic deadline error.
+        let t1 = tokio::time::Instant::now();
+        let deadline_exhausted = t1 + Duration::from_secs(4);
+        let retry_calls = std::sync::atomic::AtomicUsize::new(0);
+        let (res_ex, out_ex) = send_with_credential_reread_by_deadline(
+            &batch,
+            1,
+            initial.clone(),
+            Some(deadline_exhausted),
+            |_, creds| {
+                if creds.token == "new-token" {
+                    retry_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                async { Ok((403, "Forbidden".to_string())) }
+            },
+            || {
+                let rotated = rotated.clone();
+                async move {
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                    Some(rotated)
+                }
+            },
+        )
+        .await;
+        assert_eq!(retry_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(out_ex, vec![false]);
+        let ex_fail = res_ex["failures"].to_string();
+        assert!(
+            ex_fail.contains("403"),
+            "exhausted post-reread budget must preserve first 403 diagnostic: {ex_fail}"
+        );
+
+        // 3. Fast reread() with budget remaining retries with fresh creds and succeeds.
+        let t2 = tokio::time::Instant::now();
+        let deadline_ok = t2 + Duration::from_secs(10);
+        let (res_ok, out_ok) = send_with_credential_reread_by_deadline(
+            &batch,
+            1,
+            initial,
+            Some(deadline_ok),
+            |_, creds| async move {
+                if creds.token == "new-token" {
+                    Ok((200, "ok".to_string()))
+                } else {
+                    Ok((401, "Unauthorized".to_string()))
+                }
+            },
+            || {
+                let rotated = rotated.clone();
+                async move {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    Some(rotated)
+                }
+            },
+        )
+        .await;
+        assert_eq!(res_ok["sent"], json!(1));
+        assert_eq!(out_ok, vec![true]);
     }
 }

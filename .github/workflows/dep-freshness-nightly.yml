@@ -238,7 +238,7 @@ jobs:
         run: |
           set -euo pipefail
           SINCE=$(date -u -d '25 hours ago' +%Y-%m-%dT%H:%M:%SZ); : > /tmp/red.md
-          for lane in mutation bench full-test-nightly chaos-nightly fuzz safety; do
+          for lane in mutation bench full-test-nightly chaos-nightly fuzz safety security-audit secret-scan; do
             events='event=schedule&'; if [ "$lane" = mutation ]; then events=; fi
             gh api "repos/${GH_REPO}/actions/workflows/${lane}.yml/runs?${events}branch=main&status=completed&per_page=30" --template '{{range .workflow_runs}}{{if and (ge .created_at "'"$SINCE"'") (ne .conclusion "success")}}- {{.name}} ended {{.conclusion}}: {{.html_url}}{{"\n"}}{{end}}{{end}}' >> /tmp/red.md || echo "- ${lane}: its runs could not be read" >> /tmp/red.md
           done

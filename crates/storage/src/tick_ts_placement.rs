@@ -129,7 +129,14 @@ impl PlacementTracker {
         let observed = self.newest_ts.load(Ordering::Acquire);
         if ts_ist_nanos < observed {
             let hour_start = self.newest_hour_start.load(Ordering::Relaxed);
-            classify_with_hour_start(ts_ist_nanos, observed, hour_start)
+            if hour_start > observed {
+                // Another writer just published the next hour floor before
+                // committing its `newest_ts`; fall back to exact classification
+                // against `observed` so the observation stays linearizable.
+                classify(ts_ist_nanos, observed)
+            } else {
+                classify_with_hour_start(ts_ist_nanos, observed, hour_start)
+            }
         } else if ts_ist_nanos == observed {
             Placement::InOrder
         } else {
@@ -358,5 +365,42 @@ mod tests {
         assert_eq!(tracker.observe(hour_start), Placement::LateSameHour);
         assert_eq!(tracker.observe(hour_start - 1), Placement::OlderPartition);
         assert_eq!(tracker.observe(newest), Placement::InOrder);
+    }
+
+    #[test]
+    fn test_wave44_placement_tracker_torn_hour_boundary_falls_back_to_exact_classify() {
+        // Simulate the exact cross-thread race window where Writer A published
+        // `newest_hour_start = 11:00` before committing `newest_ts = 11:05`,
+        // while `newest_ts` is still `10:59`.
+        let tracker = PlacementTracker::new();
+        let h10 = 1_798_084_800_000_000_000_i64; // exact hour boundary (rem_euclid(H) == 0)
+        assert_eq!(h10.rem_euclid(H), 0);
+        let ts_10_59 = h10 + H - 60_000_000_000;
+        let h11 = h10 + H;
+        tracker.newest_ts.store(ts_10_59, Ordering::Release);
+        tracker.newest_hour_start.store(h11, Ordering::Release);
+
+        // A tick in hour 10 (`10:30 < 10:59`) MUST classify as `LateSameHour`
+        // against `observed = 10:59`, never `OlderPartition` from torn `h11`.
+        assert_eq!(
+            tracker.observe(h10 + 30 * 60 * 1_000_000_000),
+            Placement::LateSameHour
+        );
+        // Exact floor of hour 10 is still `LateSameHour`.
+        assert_eq!(tracker.observe(h10), Placement::LateSameHour);
+        // One nanosecond before hour 10 is still `OlderPartition`.
+        assert_eq!(tracker.observe(h10 - 1), Placement::OlderPartition);
+        // `i64::MIN` bucket torn boundary: `observed` in lowest bucket while
+        // `newest_hour_start` has moved to the next bucket start.
+        let min_bucket_top = i64::MIN + (H - i64::MIN.rem_euclid(H));
+        let neg_tracker = PlacementTracker::new();
+        neg_tracker
+            .newest_ts
+            .store(i64::MIN + 100, Ordering::Release);
+        neg_tracker
+            .newest_hour_start
+            .store(min_bucket_top, Ordering::Release);
+        assert_eq!(neg_tracker.observe(i64::MIN + 1), Placement::LateSameHour);
+        assert_eq!(neg_tracker.observe(i64::MIN), Placement::LateSameHour);
     }
 }

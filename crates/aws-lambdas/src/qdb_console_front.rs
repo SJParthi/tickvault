@@ -683,7 +683,11 @@ fn authenticated(event: &Value, now_epoch: i128, secret: &str) -> bool {
 fn json_resp(status: i64, body: &Value) -> Value {
     json!({
         "statusCode": status,
-        "headers": {"content-type": "application/json", "cache-control": "no-store"},
+        "headers": {
+            "content-type": "application/json",
+            "cache-control": "no-store",
+            "x-content-type-options": "nosniff",
+        },
         "body": serde_json::to_string(body).unwrap_or_default(),
     })
 }
@@ -774,7 +778,11 @@ fn session_redirect(secret: &str, now_epoch: i128) -> Value {
     );
     json!({
         "statusCode": 302,
-        "headers": {"location": "/", "cache-control": "no-store"},
+        "headers": {
+            "location": "/",
+            "cache-control": "no-store",
+            "referrer-policy": "no-referrer",
+        },
         "cookies": [cookie],
         "body": "",
     })
@@ -944,6 +952,7 @@ async fn relay<D: FrontDeps>(
     resp_headers.insert("cache-control".to_string(), json!("no-store"));
     resp_headers.insert("x-content-type-options".to_string(), json!("nosniff"));
     resp_headers.insert("x-frame-options".to_string(), json!("SAMEORIGIN"));
+    resp_headers.insert("referrer-policy".to_string(), json!("no-referrer"));
     let back_headers = match back.get("headers") {
         Some(Value::Object(o)) => o.clone(),
         _ => Map::new(),
@@ -1176,18 +1185,20 @@ pub async fn handle_core<D: FrontDeps>(event: &Value, now_epoch: i128, deps: &mu
     let now_secs = i64::try_from(now_epoch).unwrap_or(i64::MAX);
     if let AuthGate::Refused { retry_after_secs } = deps.auth_failures().check(&source, now_secs) {
         req.write("denied_rate_limit", 429, "");
-        return json!({
-            "statusCode": 429,
-            "headers": {
-                "content-type": "application/json",
-                "cache-control": "no-store",
-                "retry-after": retry_after_secs.to_string(),
-            },
-            "body": json!({
+        let mut resp = json_resp(
+            429,
+            &json!({
                 "error": "too many wrong keys from this address — try again later",
                 "retry_after_secs": retry_after_secs,
-            }).to_string(),
-        });
+            }),
+        );
+        if let Some(headers) = resp.get_mut("headers").and_then(Value::as_object_mut) {
+            headers.insert(
+                "retry-after".to_string(),
+                Value::String(retry_after_secs.to_string()),
+            );
+        }
+        return resp;
     }
 
     let mut secret = deps.control_secret().await;
@@ -3658,5 +3669,88 @@ mod tests {
             assert!(deps.back_calls.is_empty());
             assert_eq!(deps.newer_secret_calls, 0);
         }
+    }
+
+    #[tokio::test]
+    async fn test_wave44_session_redirect_and_json_resp_emit_defensive_headers() {
+        let now = now_epoch();
+
+        // 1. Direct helper checks.
+        let redir = session_redirect(SECRET, now);
+        assert_eq!(redir["statusCode"], json!(302));
+        assert_eq!(redir["headers"]["location"], json!("/"));
+        assert_eq!(redir["headers"]["cache-control"], json!("no-store"));
+        assert_eq!(redir["headers"]["referrer-policy"], json!("no-referrer"));
+
+        let j = json_resp(400, &json!({"error": "bad query"}));
+        assert_eq!(j["statusCode"], json!(400));
+        assert_eq!(j["headers"]["content-type"], json!("application/json"));
+        assert_eq!(j["headers"]["cache-control"], json!("no-store"));
+        assert_eq!(j["headers"]["x-content-type-options"], json!("nosniff"));
+
+        // 2. End-to-end through handle_core: /open?tok=... (session_redirect) and 405 (json_resp).
+        let tok = mint_signed(SECRET, "qdblink", now + 60);
+        let mut deps = FakeDeps::new();
+        let open_ev = event_full(
+            "GET",
+            "/open",
+            Some(&[("tok", tok.as_str())]),
+            None,
+            None,
+            None,
+            false,
+        );
+        let open_resp = handle_core(&open_ev, now, &mut deps).await;
+        assert_eq!(status_of(&open_resp), 302);
+        assert_eq!(
+            open_resp["headers"]["referrer-policy"],
+            json!("no-referrer")
+        );
+
+        let method_ev = event_full("DELETE", "/exec", None, Some(&bearer()), None, None, false);
+        let method_resp = handle_core(&method_ev, now, &mut deps).await;
+        assert_eq!(status_of(&method_resp), 405);
+        assert_eq!(
+            method_resp["headers"]["x-content-type-options"],
+            json!("nosniff")
+        );
+
+        // 3. Relayed response carries referrer-policy: no-referrer alongside nosniff/SAMEORIGIN.
+        let relay_ev = event_full("GET", "/chk", None, Some(&bearer()), None, None, false);
+        let relay_resp = handle_core(&relay_ev, now, &mut deps).await;
+        assert_eq!(status_of(&relay_resp), 200);
+        assert_eq!(
+            relay_resp["headers"]["referrer-policy"],
+            json!("no-referrer")
+        );
+        assert_eq!(
+            relay_resp["headers"]["x-content-type-options"],
+            json!("nosniff")
+        );
+        assert_eq!(
+            relay_resp["headers"]["x-frame-options"],
+            json!("SAMEORIGIN")
+        );
+
+        // 4. 429 lockout response built via json_resp carries nosniff, no-store, AND retry-after.
+        let mut lock_deps = FakeDeps::new();
+        let bad_ev = json!({
+            "requestContext": {"http": {"method": "GET", "sourceIp": "198.51.100.77"}},
+            "rawPath": "/chk",
+            "headers": {"authorization": "Bearer wrong-key-test"},
+        });
+        for _ in 0..AUTH_FAILURE_LIMIT {
+            let r = handle_core(&bad_ev, now, &mut lock_deps).await;
+            assert_eq!(status_of(&r), 401);
+        }
+        let locked = handle_core(&bad_ev, now, &mut lock_deps).await;
+        assert_eq!(status_of(&locked), 429);
+        assert_eq!(
+            locked["headers"]["x-content-type-options"],
+            json!("nosniff")
+        );
+        assert_eq!(locked["headers"]["cache-control"], json!("no-store"));
+        assert_eq!(locked["headers"]["content-type"], json!("application/json"));
+        assert!(locked["headers"]["retry-after"].as_str().is_some());
     }
 }

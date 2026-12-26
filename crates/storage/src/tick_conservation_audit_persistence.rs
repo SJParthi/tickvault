@@ -493,7 +493,7 @@ impl TickConservationAuditWriter {
     pub fn new(config: &QuestDbConfig) -> Self {
         crate::ilp_overflow::register_overflow_baseline(TICK_CONSERVATION_AUDIT_TABLE);
         let conf = format!(
-            "http::addr={}:{};protocol_version=1;",
+            "http::addr={}:{};protocol_version=1;retry_timeout=0;request_timeout=5000;",
             config.host, config.http_port
         );
         match Sender::from_conf(conf) {

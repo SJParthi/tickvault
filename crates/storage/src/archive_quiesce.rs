@@ -496,18 +496,174 @@ pub(crate) fn process_archive_quiesce() -> &'static ArchiveQuiesce {
     &ARCHIVE_QUIESCE
 }
 
-/// How long a replay writer may wait at `now_secs_of_day_ist`: `None` (try
-/// only) inside the capture window 09:00 to 15:40 IST, else
-/// [`WRITER_QUIESCE_WAIT`]. Pure, O(1).
+#[inline]
+fn is_weekend(date: chrono::NaiveDate) -> bool {
+    use chrono::Datelike as _;
+    matches!(date.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun)
+}
+
+/// Pure calendar-aware quiesce wait decision for IST `(date, now_secs_of_day_ist)`
+/// (Wave 44 H5).
+///
+/// Returns `None` (try-only) when a live capture session is active on `date`
+/// at `now_secs_of_day_ist`, else `Some(WRITER_QUIESCE_WAIT)`:
+/// - `now_secs_of_day_ist >= 86_400` always returns `Some(WRITER_QUIESCE_WAIT)`.
+/// - Inside any published Muhurat or special session (`special_window_in_force`):
+///   `None`.
+/// - On a day whose special session replaces ordinary hours (`own_session_secs`):
+///   `Some(WRITER_QUIESCE_WAIT)` outside that special window.
+/// - On a regular trading day: `None` during `[09:00, 15:45)` IST (plus the
+///   default Muhurat window if the date is an unpublished Muhurat day).
+/// - On a closed NSE holiday or weekend: `Some(WRITER_QUIESCE_WAIT)` unless an
+///   unpublished Muhurat window applies.
+/// - When `calendar` is `None`: falls back to weekdays in `[09:00, 15:45)` IST.
+///
+/// Pure, O(1).
 #[must_use]
-pub fn replay_quiesce_wait(now_secs_of_day_ist: u64) -> Option<Duration> {
-    let start = u64::from(TICK_PERSIST_START_SECS_OF_DAY_IST);
-    let end = u64::from(TICK_PERSIST_END_SECS_OF_DAY_IST);
-    if (start..end).contains(&now_secs_of_day_ist) {
+// WIRING-EXEMPT: explicit-calendar pure counterpart of replay_quiesce_wait; production queries the installed calendar via replay_quiesce_wait.
+pub fn replay_quiesce_wait_on(
+    calendar: Option<&tickvault_common::trading_calendar::TradingCalendar>,
+    date: chrono::NaiveDate,
+    now_secs_of_day_ist: u64,
+) -> Option<Duration> {
+    if now_secs_of_day_ist >= u64::from(tickvault_common::constants::SECONDS_PER_DAY) {
+        return Some(WRITER_QUIESCE_WAIT);
+    }
+    let secs = u32::try_from(now_secs_of_day_ist).unwrap_or(0);
+    let in_regular =
+        (TICK_PERSIST_START_SECS_OF_DAY_IST..TICK_PERSIST_END_SECS_OF_DAY_IST).contains(&secs);
+    let in_default_muhurat = (tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
+        ..tickvault_common::constants::MUHURAT_PERSIST_END_SECS_OF_DAY_IST)
+        .contains(&secs);
+    let in_session = match calendar {
+        None => !is_weekend(date) && in_regular,
+        Some(cal) => {
+            if cal
+                .special_window_in_force(date, secs)
+                .is_some_and(|(start, end)| (start..end).contains(&secs))
+            {
+                true
+            } else if cal.own_session_secs(date).is_some() {
+                false
+            } else {
+                let unpublished_muhurat =
+                    cal.is_muhurat_trading_day(date) && cal.muhurat_session_secs(date).is_none();
+                if cal.is_trading_day(date) {
+                    in_regular || (unpublished_muhurat && in_default_muhurat)
+                } else {
+                    unpublished_muhurat && in_default_muhurat
+                }
+            }
+        }
+    };
+    if in_session {
         None
     } else {
         Some(WRITER_QUIESCE_WAIT)
     }
+}
+
+fn replay_quiesce_wait_for_installed_date(
+    today_ist: chrono::NaiveDate,
+    ist_day: Option<u32>,
+    secs: u32,
+    gate_weekend_without_calendar: bool,
+) -> Option<Duration> {
+    let in_regular =
+        (TICK_PERSIST_START_SECS_OF_DAY_IST..TICK_PERSIST_END_SECS_OF_DAY_IST).contains(&secs);
+    let in_default_muhurat = (tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
+        ..tickvault_common::constants::MUHURAT_PERSIST_END_SECS_OF_DAY_IST)
+        .contains(&secs);
+    if tickvault_common::market_hours::installed_special_window_in_force(today_ist, secs)
+        .is_some_and(|(start, end)| (start..end).contains(&secs))
+    {
+        return None;
+    }
+    if ist_day
+        .and_then(tickvault_common::market_hours::own_session_on_ist_day)
+        .is_some()
+    {
+        return Some(WRITER_QUIESCE_WAIT);
+    }
+    let in_session = if let Some(day) =
+        tickvault_common::market_hours::covered_calendar_session_day(today_ist)
+    {
+        let unpublished_muhurat = day.muhurat_end_secs.is_some()
+            && tickvault_common::market_hours::installed_muhurat_session_secs(today_ist).is_none();
+        if day.trading {
+            in_regular || (unpublished_muhurat && in_default_muhurat)
+        } else {
+            unpublished_muhurat && in_default_muhurat
+        }
+    } else {
+        let calendar_muhurat =
+            tickvault_common::market_hours::installed_calendar_says_muhurat(today_ist);
+        let unpublished_muhurat = calendar_muhurat == Some(true)
+            && tickvault_common::market_hours::installed_muhurat_session_secs(today_ist).is_none();
+        let regular_day = if gate_weekend_without_calendar || calendar_muhurat.is_some() {
+            !is_weekend(today_ist)
+        } else {
+            true
+        };
+        (regular_day && in_regular) || (unpublished_muhurat && in_default_muhurat)
+    };
+    (!in_session).then_some(WRITER_QUIESCE_WAIT)
+}
+
+/// Single-timestamp quiesce wait decision at `utc_secs`.
+///
+/// Derives BOTH the IST calendar date and IST seconds-of-day from `utc_secs`
+/// so midnight IST boundaries never split across two clock reads. In uncovered
+/// years (or without an installed calendar), regular hours apply on weekdays
+/// only (Saturday and Sunday return `Some(WRITER_QUIESCE_WAIT)`). O(1).
+#[must_use]
+// WIRING-EXEMPT: single-timestamp counterpart of replay_quiesce_wait for callers holding a UTC timestamp; existing callers pass secs_of_day_ist via replay_quiesce_wait.
+pub fn replay_quiesce_wait_at_unix(utc_secs: i64) -> Option<Duration> {
+    let Some(ist_secs) =
+        utc_secs.checked_add(tickvault_common::constants::IST_UTC_OFFSET_SECONDS_I64)
+    else {
+        return Some(WRITER_QUIESCE_WAIT);
+    };
+    let day_secs = i64::from(tickvault_common::constants::SECONDS_PER_DAY);
+    let secs = u32::try_from(ist_secs.rem_euclid(day_secs)).unwrap_or(0);
+    let Some(today_ist) = chrono::DateTime::from_timestamp(ist_secs, 0).map(|dt| dt.date_naive())
+    else {
+        let in_regular =
+            (TICK_PERSIST_START_SECS_OF_DAY_IST..TICK_PERSIST_END_SECS_OF_DAY_IST).contains(&secs);
+        return (!in_regular).then_some(WRITER_QUIESCE_WAIT);
+    };
+    let ist_day = u32::try_from(ist_secs.div_euclid(day_secs)).ok();
+    replay_quiesce_wait_for_installed_date(today_ist, ist_day, secs, true)
+}
+
+/// How long a replay writer may wait at `now_secs_of_day_ist`: `None` (try
+/// only) inside the active capture window according to the installed trading
+/// calendar (handling Muhurat/special sessions, shortened `own_session_secs`
+/// days, and NSE holidays/weekends; falling back to weekdays `09:00..15:45` IST
+/// in uncovered years, or when no calendar is installed), else
+/// [`WRITER_QUIESCE_WAIT`]. O(1).
+#[must_use]
+pub fn replay_quiesce_wait(now_secs_of_day_ist: u64) -> Option<Duration> {
+    if now_secs_of_day_ist >= u64::from(tickvault_common::constants::SECONDS_PER_DAY) {
+        return Some(WRITER_QUIESCE_WAIT);
+    }
+    let secs = u32::try_from(now_secs_of_day_ist).unwrap_or(0);
+    let in_regular =
+        (TICK_PERSIST_START_SECS_OF_DAY_IST..TICK_PERSIST_END_SECS_OF_DAY_IST).contains(&secs);
+    let Some(ist_secs) = chrono::Utc::now()
+        .timestamp()
+        .checked_add(tickvault_common::constants::IST_UTC_OFFSET_SECONDS_I64)
+    else {
+        return (!in_regular).then_some(WRITER_QUIESCE_WAIT);
+    };
+    let Some(today_ist) = chrono::DateTime::from_timestamp(ist_secs, 0).map(|dt| dt.date_naive())
+    else {
+        return (!in_regular).then_some(WRITER_QUIESCE_WAIT);
+    };
+    let ist_day =
+        u32::try_from(ist_secs.div_euclid(i64::from(tickvault_common::constants::SECONDS_PER_DAY)))
+            .ok();
+    replay_quiesce_wait_for_installed_date(today_ist, ist_day, secs, false)
 }
 
 /// Counts one deferral on [`QUIESCE_HELD_COUNTER`]. O(1); the label values
@@ -914,5 +1070,59 @@ mod tests {
         assert!(!waiter.is_finished(), "still waiting while held");
         drop(held);
         assert!(waiter.await.expect("join"), "claimed once released");
+    }
+
+    #[test]
+    fn test_replay_quiesce_wait_at_unix_single_clock_and_weekend_fallback() {
+        let utc_for_ist = |y: i32, m: u32, d: u32, secs_ist: u32| -> i64 {
+            chrono::NaiveDate::from_ymd_opt(y, m, d)
+                .expect("date")
+                .and_hms_opt(0, 0, 0)
+                .expect("midnight")
+                .and_utc()
+                .timestamp()
+                .saturating_add(i64::from(secs_ist))
+                .saturating_sub(tickvault_common::constants::IST_UTC_OFFSET_SECONDS_I64)
+        };
+        // Uncovered year (2035): Monday holds during [09:00, 15:45), Saturday/Sunday always allow wait.
+        assert_eq!(
+            replay_quiesce_wait_at_unix(utc_for_ist(
+                2035,
+                1,
+                8,
+                TICK_PERSIST_START_SECS_OF_DAY_IST
+            )),
+            None
+        );
+        assert_eq!(
+            replay_quiesce_wait_at_unix(utc_for_ist(
+                2035,
+                1,
+                8,
+                TICK_PERSIST_START_SECS_OF_DAY_IST - 1
+            )),
+            Some(WRITER_QUIESCE_WAIT)
+        );
+        assert_eq!(
+            replay_quiesce_wait_at_unix(utc_for_ist(2035, 1, 8, TICK_PERSIST_END_SECS_OF_DAY_IST)),
+            Some(WRITER_QUIESCE_WAIT)
+        );
+        // Saturday and Sunday in uncovered year: NOT regular trading days -> Some(WRITER_QUIESCE_WAIT).
+        assert_eq!(
+            replay_quiesce_wait_at_unix(utc_for_ist(2035, 1, 6, 10 * 3600)),
+            Some(WRITER_QUIESCE_WAIT)
+        );
+        assert_eq!(
+            replay_quiesce_wait_at_unix(utc_for_ist(2035, 1, 7, 10 * 3600)),
+            Some(WRITER_QUIESCE_WAIT)
+        );
+        // Explicit-calendar None fallback also respects weekends.
+        let sat = chrono::NaiveDate::from_ymd_opt(2035, 1, 6).expect("sat");
+        let mon = chrono::NaiveDate::from_ymd_opt(2035, 1, 8).expect("mon");
+        assert_eq!(
+            replay_quiesce_wait_on(None, sat, 10 * 3600),
+            Some(WRITER_QUIESCE_WAIT)
+        );
+        assert_eq!(replay_quiesce_wait_on(None, mon, 10 * 3600), None);
     }
 }

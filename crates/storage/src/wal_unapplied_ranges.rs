@@ -861,13 +861,32 @@ impl UnappliedRangesFile {
     }
 
     /// Reads and validates `<wal_dir>/unapplied_ranges.tvur`, refusing a file
-    /// written beside another directory. Quiet: an absent or rejected sidecar
-    /// is reported by its consequence (the overflow bit is honoured
-    /// unbounded and the boot replays more), never as a separate alarm.
+    /// written beside another directory, symlinks, FIFOs, or non-regular files.
+    /// Quiet: an absent or rejected sidecar is reported by its consequence
+    /// (the overflow bit is honoured unbounded and the boot replays more),
+    /// never as a separate alarm.
     #[must_use]
     pub fn load(wal_dir: &Path) -> Option<Self> {
         // APPROVED: boot-time / prune-pass load, cold path
-        let bytes = std::fs::read(wal_dir.join(UNAPPLIED_RANGES_FILE)).ok()?;
+        let path = wal_dir.join(UNAPPLIED_RANGES_FILE);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = opts.open(&path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        let cap = u64::try_from(UNAPPLIED_RANGES_LEN).unwrap_or(0);
+        let mut bytes = Vec::with_capacity(UNAPPLIED_RANGES_LEN);
+        use std::io::Read as _;
+        file.take(cap.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .ok()?;
         let file = Self::from_bytes(&bytes)?;
         (file.dir_tag == crate::wal_applied_watermark::dir_tag_of(wal_dir)).then_some(file)
     }

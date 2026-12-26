@@ -575,10 +575,31 @@ fn decode(bytes: &[u8]) -> Option<StepWindows> {
 }
 
 fn read_file(wal_dir: &Path) -> StepFile {
-    // APPROVED: boot-time bind, one read of at most 144 bytes, cold
-    match std::fs::read(wal_dir.join(CLOCK_STEP_FILE)) {
-        Ok(bytes) => decode(&bytes).map_or(StepFile::Rejected, StepFile::Loaded),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => StepFile::Absent,
+    // APPROVED: boot-time bind, one read of at most FILE_LEN bytes, cold
+    let path = wal_dir.join(CLOCK_STEP_FILE);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match opts.open(&path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return StepFile::Absent,
+        Err(_) => return StepFile::Rejected,
+    };
+    let Ok(meta) = file.metadata() else {
+        return StepFile::Rejected;
+    };
+    if !meta.file_type().is_file() {
+        return StepFile::Rejected;
+    }
+    let cap = u64::try_from(FILE_LEN).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(FILE_LEN);
+    use std::io::Read as _;
+    match file.take(cap.saturating_add(1)).read_to_end(&mut bytes) {
+        Ok(_) => decode(&bytes).map_or(StepFile::Rejected, StepFile::Loaded),
         Err(_) => StepFile::Rejected,
     }
 }

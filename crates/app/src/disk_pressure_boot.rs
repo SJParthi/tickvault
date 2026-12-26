@@ -68,24 +68,41 @@ const MUHURAT_GATE_LEAD_SECS: u32 = 15 * 60;
 /// longer; past it the pass gets no deadline (the calendar cannot say).
 const NEXT_SESSION_LOOKAHEAD_DAYS: i64 = 14;
 
-/// The pressure gate window on `date`, from the calendar (PR DP review L1):
-/// a regular trading day is 08:45 to 15:40 IST; a Muhurat session (weekend
-/// or holiday, Quote 49) runs from 15 minutes before its published start to
-/// its end; a Muhurat date whose times are not published yet is gated all
-/// day (the safe side: one-partition passes, never an unlimited one in a
-/// session we cannot place). `None` on a day with no session. O(1).
+/// The pressure gate window on `date`, from the calendar (PR DP review L1,
+/// Wave 44 H5):
+/// - On a day whose special session replaces ordinary hours (`own_session_secs`,
+///   such as a shortened weekday Muhurat, weekend Muhurat, or drill session),
+///   gates from 15 minutes before its published start to its end.
+/// - On a regular trading day that also has a Muhurat session, covers the
+///   union of `REGULAR_SESSION_GATE` and the Muhurat window (or all day if
+///   Muhurat times are unpublished).
+/// - On an ordinary regular trading day, gates 08:45 to 15:40 IST.
+/// - On a non-trading Muhurat date whose times are not published yet, gates
+///   all day (fail safe).
+/// - `None` on a closed NSE holiday or ordinary weekend. O(1).
 #[must_use]
 pub fn pressure_gate_on(calendar: &TradingCalendar, date: chrono::NaiveDate) -> Option<(u32, u32)> {
+    if let Some((start, end)) = calendar.own_session_secs(date) {
+        return Some((start.saturating_sub(MUHURAT_GATE_LEAD_SECS), end));
+    }
     if calendar.is_trading_day(date) {
+        if calendar.is_muhurat_trading_day(date) {
+            return Some(match calendar.muhurat_session_secs(date) {
+                Some((m_start, m_end)) => (
+                    REGULAR_SESSION_GATE
+                        .0
+                        .min(m_start.saturating_sub(MUHURAT_GATE_LEAD_SECS)),
+                    REGULAR_SESSION_GATE.1.max(m_end),
+                ),
+                None => (0, 86_400),
+            });
+        }
         return Some(REGULAR_SESSION_GATE);
     }
     if !calendar.is_session_day(date) {
         return None;
     }
-    Some(match calendar.muhurat_session_secs(date) {
-        Some((start, end)) => (start.saturating_sub(MUHURAT_GATE_LEAD_SECS), end),
-        None => (0, 86_400),
-    })
+    Some((0, 86_400))
 }
 
 /// What the calendar says about the session around `now_unix_secs` (PR DP
@@ -426,6 +443,7 @@ async fn run_disk_pressure_loop(
     // measure against the old anchor after a 40 GB reclaim would report a
     // burn that already happened as if it were still ahead of us.
     let mut burn_anchor: Option<(u64, u64)> = None;
+    let mut min_free_since_anchor: Option<u64> = None;
     let mut shed_state = ShedSignalState::default();
     let mut ballast = BallastReleaseTracker::new(configured_ballast_path());
 
@@ -587,6 +605,7 @@ async fn run_disk_pressure_loop(
                 free_bytes_seen,
                 retention_at_floor(action, &state),
                 &mut burn_anchor,
+                &mut min_free_since_anchor,
                 now_secs,
                 &cfg,
             );
@@ -761,6 +780,7 @@ async fn run_disk_pressure_loop(
                             Some(free_bytes),
                             at_floor,
                             &mut burn_anchor,
+                            &mut min_free_since_anchor,
                             started.elapsed().as_secs(),
                             &cfg,
                         );
@@ -895,21 +915,37 @@ fn retention_at_floor(action: PressureAction, state: &PressureState) -> bool {
 /// Passing `free_bytes_seen: Option<u64>` directly into
 /// [`decide_shed_level_all_signals_tracked`] ensures an absent byte count NEVER
 /// feeds a synthetic `0` into `runway_sessions` or `seconds_to_disk_full`.
+// APPROVED: cold 1/min disk-pressure helper passing explicit testable state without wrapper boilerplate
+#[allow(clippy::too_many_arguments)]
 fn shed_level_for(
     shed_state: &mut ShedSignalState,
     pct: u8,
     free_bytes_seen: Option<u64>,
     retention_at_floor: bool,
     burn_anchor: &mut Option<(u64, u64)>,
+    min_free_since_anchor: &mut Option<u64>,
     now_secs: u64,
     cfg: &PartitionRetentionConfig,
 ) -> (ShedLevel, Option<u64>, Option<f64>) {
-    // Anchor maintenance, before the decision reads it.
+    // Anchor maintenance, before the decision reads it (Wave 44 H1 + Red-Team
+    // LOW-1: track monotone `min_free_since_anchor`, reset on re-anchor, so
+    // both single-poll and gradual multi-poll reclaims >8 GiB immediately
+    // refresh the burn anchor).
     if let Some(bytes) = free_bytes_seen {
-        let re_anchor = burn_anchor
-            .is_none_or(|(anchored, _)| bytes > anchored.saturating_add(RE_ANCHOR_ON_GAIN_BYTES));
+        let min_free = match *min_free_since_anchor {
+            Some(min_so_far) => min_so_far.min(bytes),
+            None => bytes,
+        };
+        let reclaim_gain = bytes > min_free.saturating_add(RE_ANCHOR_ON_GAIN_BYTES);
+        let re_anchor = reclaim_gain
+            || burn_anchor.is_none_or(|(anchored, _)| {
+                bytes > anchored.saturating_add(RE_ANCHOR_ON_GAIN_BYTES)
+            });
         if re_anchor {
             *burn_anchor = Some((bytes, now_secs));
+            *min_free_since_anchor = Some(bytes);
+        } else {
+            *min_free_since_anchor = Some(min_free);
         }
     }
     decide_shed_level_all_signals_tracked(
@@ -934,12 +970,15 @@ fn shed_level_for(
 /// Decides and sets the shed level for one volume reading, and publishes the
 /// two projections directly from [`shed_level_for`] without recomputing them.
 /// Called on every readable poll, during a pass too. O(1).
+// APPROVED: cold 1/min disk-pressure helper forwarding explicit testable state to shed_level_for
+#[allow(clippy::too_many_arguments)]
 fn shed_for_reading(
     shed_state: &mut ShedSignalState,
     pct: u8,
     free_bytes_seen: Option<u64>,
     retention_at_floor: bool,
     burn_anchor: &mut Option<(u64, u64)>,
+    min_free_since_anchor: &mut Option<u64>,
     now_secs: u64,
     cfg: &PartitionRetentionConfig,
 ) -> ShedLevel {
@@ -949,6 +988,7 @@ fn shed_for_reading(
         free_bytes_seen,
         retention_at_floor,
         burn_anchor,
+        min_free_since_anchor,
         now_secs,
         cfg,
     );
@@ -1096,14 +1136,16 @@ fn configured_ballast_path() -> PathBuf {
     })
 }
 
-/// Opens `path`'s parent directory with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW`
-/// and returns `(dirfd, leaf_name)` so subsequent `openat`/`statat`/`unlinkat`
+/// Walks every component of `path`'s parent directory with
+/// `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` and returns
+/// `(dirfd, leaf_name)` so subsequent `openat`/`statat`/`unlinkat`
 /// operations are anchored to the verified directory descriptor with zero
-/// parent/leaf TOCTOU.
+/// ancestor/parent/leaf symlink TOCTOU (Wave 44 H4).
 #[cfg(unix)]
 pub(crate) fn open_ballast_parent_dir(
     path: &std::path::Path,
 ) -> std::io::Result<(std::fs::File, std::ffi::OsString)> {
+    use std::path::Component;
     let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -1116,17 +1158,74 @@ pub(crate) fn open_ballast_parent_dir(
             "ballast path has no leaf filename",
         ));
     };
-    let fd = rustix::fs::openat(
-        rustix::fs::CWD,
-        parent,
-        rustix::fs::OFlags::RDONLY
-            | rustix::fs::OFlags::DIRECTORY
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    )
-    .map_err(std::io::Error::from)?;
-    Ok((std::fs::File::from(fd), leaf.to_os_string()))
+    for comp in parent.components() {
+        match comp {
+            Component::ParentDir => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "ballast parent path must not contain '..'",
+                ));
+            }
+            Component::Prefix(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "unsupported path prefix in ballast parent",
+                ));
+            }
+            Component::RootDir | Component::CurDir | Component::Normal(_) => {}
+        }
+    }
+    let flags = rustix::fs::OFlags::RDONLY
+        | rustix::fs::OFlags::DIRECTORY
+        | rustix::fs::OFlags::NOFOLLOW
+        | rustix::fs::OFlags::CLOEXEC;
+    let mut cur: Option<std::fs::File> = None;
+    for comp in parent.components() {
+        match comp {
+            Component::RootDir => {
+                let fd = rustix::fs::openat(rustix::fs::CWD, "/", flags, rustix::fs::Mode::empty())
+                    .map_err(std::io::Error::from)?;
+                cur = Some(std::fs::File::from(fd));
+            }
+            Component::CurDir => {
+                if cur.is_none() {
+                    let fd =
+                        rustix::fs::openat(rustix::fs::CWD, ".", flags, rustix::fs::Mode::empty())
+                            .map_err(std::io::Error::from)?;
+                    cur = Some(std::fs::File::from(fd));
+                }
+            }
+            Component::ParentDir => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "ballast parent path must not contain '..'",
+                ));
+            }
+            Component::Normal(seg) => {
+                let fd = match &cur {
+                    Some(dirfd) => rustix::fs::openat(dirfd, seg, flags, rustix::fs::Mode::empty()),
+                    None => {
+                        rustix::fs::openat(rustix::fs::CWD, seg, flags, rustix::fs::Mode::empty())
+                    }
+                }
+                .map_err(std::io::Error::from)?;
+                cur = Some(std::fs::File::from(fd));
+            }
+            Component::Prefix(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "unsupported path prefix in ballast parent",
+                ));
+            }
+        }
+    }
+    let dirfd = cur.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "ballast path has no resolvable parent directory",
+        )
+    })?;
+    Ok((dirfd, leaf.to_os_string()))
 }
 
 #[derive(Debug)]
@@ -1153,10 +1252,11 @@ pub(crate) fn release_ballast_file_anchored(path: &std::path::Path) -> BallastRe
                 return BallastReleaseOutcome::PermissionDenied;
             }
             Err(err)
-                if matches!(
-                    rustix::io::Errno::from_io_error(&err),
-                    Some(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR)
-                ) =>
+                if err.kind() == std::io::ErrorKind::InvalidInput
+                    || matches!(
+                        rustix::io::Errno::from_io_error(&err),
+                        Some(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR)
+                    ) =>
             {
                 return BallastReleaseOutcome::RefusedNonRegular;
             }
@@ -1238,7 +1338,7 @@ struct BallastReleaseTracker {
     path: PathBuf,
     released: std::sync::Arc<std::sync::atomic::AtomicBool>,
     in_flight: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    attempted_in_episode: bool,
+    attempted_in_episode: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl BallastReleaseTracker {
@@ -1247,7 +1347,7 @@ impl BallastReleaseTracker {
             path,
             released: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             in_flight: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            attempted_in_episode: false,
+            attempted_in_episode: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -1268,7 +1368,8 @@ impl BallastReleaseTracker {
             BallastReleaseOutcome::Released => {
                 self.released
                     .store(true, std::sync::atomic::Ordering::Release);
-                self.attempted_in_episode = true;
+                self.attempted_in_episode
+                    .store(true, std::sync::atomic::Ordering::Release);
                 metrics::gauge!(DISK_BALLAST_RELEASED_GAUGE).set(1.0);
                 warn!(
                     code = ErrorCode::StorageGap05DiskPressureUnrelievable.code_str(),
@@ -1279,14 +1380,16 @@ impl BallastReleaseTracker {
                 );
             }
             BallastReleaseOutcome::AlreadyAbsent => {
-                self.attempted_in_episode = true;
+                self.attempted_in_episode
+                    .store(true, std::sync::atomic::Ordering::Release);
                 tracing::debug!(
                     path = %self.path.display(),
                     "disk-ballast auto-release skipped: ballast file already absent"
                 );
             }
             BallastReleaseOutcome::PermissionDenied => {
-                self.attempted_in_episode = true;
+                self.attempted_in_episode
+                    .store(true, std::sync::atomic::Ordering::Release);
                 warn!(
                     code = ErrorCode::StorageGap05DiskPressureUnrelievable.code_str(),
                     source = "disk_ballast_auto_release_eacces",
@@ -1298,7 +1401,8 @@ impl BallastReleaseTracker {
                 );
             }
             BallastReleaseOutcome::RefusedNonRegular => {
-                self.attempted_in_episode = true;
+                self.attempted_in_episode
+                    .store(true, std::sync::atomic::Ordering::Release);
                 warn!(
                     code = ErrorCode::StorageGap05DiskPressureUnrelievable.code_str(),
                     source = "disk_ballast_auto_release_non_regular",
@@ -1307,13 +1411,15 @@ impl BallastReleaseTracker {
                 );
             }
             BallastReleaseOutcome::Failed(err) => {
-                self.attempted_in_episode = true;
+                // Wave 44 H4: transient I/O or timeout errors must NOT latch
+                // `attempted_in_episode`, so the next AllDepth poll can retry
+                // once `in_flight` releases.
                 warn!(
                     code = ErrorCode::StorageGap05DiskPressureUnrelievable.code_str(),
                     source = "disk_ballast_auto_release_failed",
                     path = %self.path.display(),
                     error = %err,
-                    "emergency disk ballast auto-release failed — continuing without crash"
+                    "emergency disk ballast auto-release failed transiently — will retry on next AllDepth poll"
                 );
             }
         }
@@ -1325,15 +1431,19 @@ impl BallastReleaseTracker {
     /// the regular ballast file exists again.
     async fn on_shed_level_async(&mut self, level: ShedLevel) {
         if level != ShedLevel::AllDepth {
-            self.attempted_in_episode = false;
+            self.attempted_in_episode
+                .store(false, std::sync::atomic::Ordering::Release);
             if level == ShedLevel::None
                 && self.released.load(std::sync::atomic::Ordering::Acquire)
-                && let Some(_in_flight_guard) = self.try_acquire_in_flight()
+                && let Some(in_flight_guard) = self.try_acquire_in_flight()
             {
                 let path = self.path.clone();
                 let exists = tokio::time::timeout(
                     MAIN_LOOP_PROBE_TIMEOUT,
-                    tokio::task::spawn_blocking(move || ballast_regular_file_exists_sync(&path)),
+                    tokio::task::spawn_blocking(move || {
+                        let _guard = in_flight_guard;
+                        ballast_regular_file_exists_sync(&path)
+                    }),
                 )
                 .await
                 .ok()
@@ -1351,16 +1461,23 @@ impl BallastReleaseTracker {
             }
             return;
         }
-        if self.released.load(std::sync::atomic::Ordering::Acquire) || self.attempted_in_episode {
+        if self.released.load(std::sync::atomic::Ordering::Acquire)
+            || self
+                .attempted_in_episode
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
             return;
         }
-        let Some(_in_flight_guard) = self.try_acquire_in_flight() else {
+        let Some(in_flight_guard) = self.try_acquire_in_flight() else {
             return;
         };
         let path = self.path.clone();
         let outcome = match tokio::time::timeout(
             MAIN_LOOP_PROBE_TIMEOUT,
-            tokio::task::spawn_blocking(move || release_ballast_file_anchored(&path)),
+            tokio::task::spawn_blocking(move || {
+                let _guard = in_flight_guard;
+                release_ballast_file_anchored(&path)
+            }),
         )
         .await
         {
@@ -1381,7 +1498,8 @@ impl BallastReleaseTracker {
     /// if `None` is reached after the ballast file has been restored).
     fn on_shed_level_in_pass(&mut self, level: ShedLevel) {
         if level != ShedLevel::AllDepth {
-            self.attempted_in_episode = false;
+            self.attempted_in_episode
+                .store(false, std::sync::atomic::Ordering::Release);
             if level == ShedLevel::None
                 && self.released.load(std::sync::atomic::Ordering::Acquire)
                 && let Some(in_flight_guard) = self.try_acquire_in_flight()
@@ -1389,11 +1507,13 @@ impl BallastReleaseTracker {
                 let path = self.path.clone();
                 let released = std::sync::Arc::clone(&self.released);
                 tokio::spawn(async move {
-                    let _guard = in_flight_guard;
                     let p = path.clone();
                     let exists = tokio::time::timeout(
                         MAIN_LOOP_PROBE_TIMEOUT,
-                        tokio::task::spawn_blocking(move || ballast_regular_file_exists_sync(&p)),
+                        tokio::task::spawn_blocking(move || {
+                            let _guard = in_flight_guard;
+                            ballast_regular_file_exists_sync(&p)
+                        }),
                     )
                     .await
                     .ok()
@@ -1411,22 +1531,28 @@ impl BallastReleaseTracker {
             }
             return;
         }
-        if self.released.load(std::sync::atomic::Ordering::Acquire) || self.attempted_in_episode {
+        if self.released.load(std::sync::atomic::Ordering::Acquire)
+            || self
+                .attempted_in_episode
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
             return;
         }
         let Some(in_flight_guard) = self.try_acquire_in_flight() else {
             return;
         };
-        self.attempted_in_episode = true;
         let path = self.path.clone();
         let released = std::sync::Arc::clone(&self.released);
         let in_flight = std::sync::Arc::clone(&self.in_flight);
+        let attempted_in_episode = std::sync::Arc::clone(&self.attempted_in_episode);
         tokio::spawn(async move {
-            let _guard = in_flight_guard;
             let p = path.clone();
             let outcome = match tokio::time::timeout(
                 MAIN_LOOP_PROBE_TIMEOUT,
-                tokio::task::spawn_blocking(move || release_ballast_file_anchored(&p)),
+                tokio::task::spawn_blocking(move || {
+                    let _guard = in_flight_guard;
+                    release_ballast_file_anchored(&p)
+                }),
             )
             .await
             {
@@ -1443,7 +1569,7 @@ impl BallastReleaseTracker {
                 path,
                 released,
                 in_flight,
-                attempted_in_episode: true,
+                attempted_in_episode,
             };
             tmp.apply_outcome(outcome);
         });
@@ -2824,6 +2950,7 @@ mod tests {
         let mut anchor = None;
         // The same poll time throughout, so no burn rate can be measured and
         // only the free-space limits decide.
+        let mut prev_free = None;
         for (used, action, want) in [
             (78, PressureAction::Escalate, ShedLevel::None),
             (87, PressureAction::Hold, ShedLevel::InlineDepth),
@@ -2832,8 +2959,17 @@ mod tests {
             let decided = decide_pressure_action(PressureProbe::used(used), &state, &cfg, 60);
             assert_eq!(decided, action, "used {used}");
             let at_floor = retention_at_floor(decided, &state);
-            let level =
-                shed_level_for(&mut shed_state, used, None, at_floor, &mut anchor, 60, &cfg).0;
+            let level = shed_level_for(
+                &mut shed_state,
+                used,
+                None,
+                at_floor,
+                &mut anchor,
+                &mut prev_free,
+                60,
+                &cfg,
+            )
+            .0;
             assert_eq!(level, want, "used {used}");
             apply_action(&mut state, decided, 60, None);
         }
@@ -2868,6 +3004,7 @@ mod tests {
         let mut shed_state = ShedSignalState::default();
         let mut level = ShedLevel::None;
         let mut anchor = None;
+        let mut prev_free = None;
         let mut readings = 0_u32;
         let done = run_pass_watching_disk(
             async {
@@ -2887,6 +3024,7 @@ mod tests {
                     Some(free),
                     false,
                     &mut anchor,
+                    &mut prev_free,
                     0,
                     &cfg,
                 )
@@ -2972,18 +3110,240 @@ mod tests {
         c.ingest_shed_session_burn_bytes = 148_000_000_000;
         let mut shed_state = ShedSignalState::default();
         let mut anchor = Some((500_000_000_000_u64, 0_u64));
+        let mut prev_free = Some(500_000_000_000_u64);
         let (lvl, secs_to_full, runway) = shed_level_for(
             &mut shed_state,
             45, // 55% free
             None,
             false,
             &mut anchor,
+            &mut prev_free,
             tickvault_common::ingest_shed::MIN_BURN_OBSERVATION_SECS + 120,
             &c,
         );
         assert_eq!(lvl, ShedLevel::None);
         assert_eq!(secs_to_full, None);
         assert_eq!(runway, None);
+    }
+
+    #[test]
+    fn test_wave44_h1_step_gain_reanchors_burn_after_mid_session_reclaim() {
+        let mut c = cfg();
+        c.ingest_shed_session_burn_bytes = 0; // isolate exhaustion/anchor maintenance
+        let mut shed_state = ShedSignalState::default();
+        let gib = 1024 * 1024 * 1024_u64;
+        let mut anchor = None;
+        let mut prev_free = None;
+        // Start at 100 GiB free, burn down to 50 GiB free.
+        let _ = shed_level_for(
+            &mut shed_state,
+            50,
+            Some(100 * gib),
+            false,
+            &mut anchor,
+            &mut prev_free,
+            0,
+            &c,
+        );
+        assert_eq!(anchor, Some((100 * gib, 0)));
+        let _ = shed_level_for(
+            &mut shed_state,
+            75,
+            Some(50 * gib),
+            false,
+            &mut anchor,
+            &mut prev_free,
+            3_600,
+            &c,
+        );
+        assert_eq!(anchor, Some((100 * gib, 0)));
+        // Mid-session reclaim frees +12 GiB -> 62 GiB (still below original 100 GiB anchor,
+        // but > prev_free + 8 GiB): MUST re-anchor immediately to (62 GiB, 3_660).
+        let _ = shed_level_for(
+            &mut shed_state,
+            69,
+            Some(62 * gib),
+            false,
+            &mut anchor,
+            &mut prev_free,
+            3_660,
+            &c,
+        );
+        assert_eq!(
+            anchor,
+            Some((62 * gib, 3_660)),
+            "a >8 GiB step gain over min_free_since_anchor must re-anchor even below initial anchor"
+        );
+        // Now burn down to 40 GiB, then reclaim gradually (+3 GiB/poll across 3 polls = +9 GiB > 8 GiB):
+        // each individual poll is <= 8 GiB, yet cumulative gain over monotone min_free_since_anchor
+        // exceeds 8 GiB and MUST re-anchor!
+        let _ = shed_level_for(
+            &mut shed_state,
+            80,
+            Some(40 * gib),
+            false,
+            &mut anchor,
+            &mut prev_free,
+            4_200,
+            &c,
+        );
+        assert_eq!(anchor, Some((62 * gib, 3_660)));
+        let _ = shed_level_for(
+            &mut shed_state,
+            78,
+            Some(43 * gib),
+            false,
+            &mut anchor,
+            &mut prev_free,
+            4_260,
+            &c,
+        );
+        assert_eq!(anchor, Some((62 * gib, 3_660)));
+        let _ = shed_level_for(
+            &mut shed_state,
+            77,
+            Some(46 * gib),
+            false,
+            &mut anchor,
+            &mut prev_free,
+            4_320,
+            &c,
+        );
+        assert_eq!(anchor, Some((62 * gib, 3_660)));
+        let _ = shed_level_for(
+            &mut shed_state,
+            75,
+            Some(49 * gib),
+            false,
+            &mut anchor,
+            &mut prev_free,
+            4_380,
+            &c,
+        );
+        assert_eq!(
+            anchor,
+            Some((49 * gib, 4_380)),
+            "gradual multi-poll reclaim >8 GiB above min_free_since_anchor must re-anchor"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_wave44_h4_ballast_intermediate_symlink_and_transient_failed_retry() {
+        let temp_root =
+            std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        let base = temp_root.join(format!(
+            "tv-ballast-w44-h4-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&base).expect("mkdir base");
+        let real_root = base.join("real-root");
+        let real_sub = real_root.join("sub");
+        std::fs::create_dir_all(&real_sub).expect("mkdir real_sub");
+        let victim = real_sub.join("emergency-ballast.bin");
+        std::fs::write(&victim, b"precious").expect("seed victim");
+        // Intermediate ancestor is a symlink (`sym-mid -> real-root`), while final parent `sub` is a real dir!
+        let sym_mid = base.join("sym-mid");
+        let _ = rustix::fs::unlink(&sym_mid);
+        std::os::unix::fs::symlink(&real_root, &sym_mid).expect("symlink intermediate");
+        let attack_path = sym_mid.join("sub").join("emergency-ballast.bin");
+        assert!(matches!(
+            release_ballast_file_anchored(&attack_path),
+            BallastReleaseOutcome::RefusedNonRegular
+        ));
+        assert_eq!(
+            std::fs::read(&victim).expect("victim intact"),
+            b"precious",
+            "intermediate symlink ancestor must be rejected without touching victim"
+        );
+
+        // Transient Failed outcome must NOT latch attempted_in_episode, while terminal outcomes DO.
+        let mut tracker = BallastReleaseTracker::new(base.join("missing.bin"));
+        tracker.apply_outcome(BallastReleaseOutcome::Failed(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "simulated wedge",
+        )));
+        assert!(
+            !tracker
+                .attempted_in_episode
+                .load(std::sync::atomic::Ordering::Acquire),
+            "transient Failed outcome must leave attempted_in_episode false for retry"
+        );
+        tracker.apply_outcome(BallastReleaseOutcome::AlreadyAbsent);
+        assert!(
+            tracker
+                .attempted_in_episode
+                .load(std::sync::atomic::Ordering::Acquire),
+            "terminal outcome must latch attempted_in_episode true"
+        );
+
+        let _ = rustix::fs::unlink(&sym_mid);
+        let _ = rustix::fs::unlink(&victim);
+        let _ = rustix::fs::rmdir(&real_sub);
+        let _ = rustix::fs::rmdir(&real_root);
+        let _ = rustix::fs::rmdir(&base);
+    }
+
+    #[test]
+    fn test_wave44_h5_pressure_gate_on_own_session_and_weekday_evening_muhurat() {
+        use tickvault_common::config::{MuhuratTradingEntry, NseHolidayEntry, TradingConfig};
+        let cal_cfg = TradingConfig {
+            market_open_time: "09:00:00".to_owned(),
+            market_close_time: "15:30:00".to_owned(),
+            order_cutoff_time: "15:29:00".to_owned(),
+            data_collection_start: "09:00:00".to_owned(),
+            data_collection_end: "16:00:00".to_owned(),
+            timezone: "Asia/Kolkata".to_owned(),
+            max_orders_per_second: 10,
+            nse_holidays: vec![NseHolidayEntry {
+                date: "2026-01-26".to_owned(),
+                name: "Republic Day".to_owned(),
+            }],
+            muhurat_trading_dates: vec![
+                MuhuratTradingEntry {
+                    date: "2026-10-21".to_owned(),
+                    name: "Shortened Weekday Special".to_owned(),
+                    session_start_ist: "13:45".to_owned(),
+                    session_end_ist: "14:45".to_owned(),
+                },
+                MuhuratTradingEntry {
+                    date: "2026-11-08".to_owned(),
+                    name: "Diwali Muhurat Sun".to_owned(),
+                    session_start_ist: "18:15".to_owned(),
+                    session_end_ist: "19:15".to_owned(),
+                },
+                MuhuratTradingEntry {
+                    date: "2026-11-09".to_owned(),
+                    name: "Weekday Evening Muhurat".to_owned(),
+                    session_start_ist: "18:15".to_owned(),
+                    session_end_ist: "19:15".to_owned(),
+                },
+            ],
+            nse_mock_trading_dates: Vec::new(),
+        };
+        let cal = TradingCalendar::from_config(&cal_cfg).expect("parse calendar");
+        // 1. Holiday -> None.
+        let holiday = chrono::NaiveDate::from_ymd_opt(2026, 1, 26).unwrap();
+        assert_eq!(pressure_gate_on(&cal, holiday), None);
+        // 2. Shortened weekday session (2026-10-21 Wed 13:45-14:45) -> own_session_secs: 13:30..14:45.
+        let shortened = chrono::NaiveDate::from_ymd_opt(2026, 10, 21).unwrap();
+        assert_eq!(
+            pressure_gate_on(&cal, shortened),
+            Some((13 * 3600 + 30 * 60, 14 * 3600 + 45 * 60))
+        );
+        // 3. Weekend Muhurat (2026-11-08 Sun 18:15-19:15) -> 18:00..19:15.
+        let sun_muhurat = chrono::NaiveDate::from_ymd_opt(2026, 11, 8).unwrap();
+        assert_eq!(
+            pressure_gate_on(&cal, sun_muhurat),
+            Some((18 * 3600, 19 * 3600 + 15 * 60))
+        );
+        // 4. Weekday trading day + evening Muhurat (2026-11-09 Mon 18:15-19:15) -> union 08:45..19:15.
+        let mon_muhurat = chrono::NaiveDate::from_ymd_opt(2026, 11, 9).unwrap();
+        assert_eq!(
+            pressure_gate_on(&cal, mon_muhurat),
+            Some((REGULAR_SESSION_GATE.0, 19 * 3600 + 15 * 60))
+        );
     }
 
     #[tokio::test]
@@ -3140,7 +3500,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn test_ballast_tracker_in_flight_guard_rearms_on_none_and_rejects_symlink_parent() {
-        let base = std::env::temp_dir().join(format!(
+        let temp_root =
+            std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        let base = temp_root.join(format!(
             "tv-ballast-rearm-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -3395,7 +3757,9 @@ mod probe_health_wiring_tests {
         assert!(validate_ballast_path("/var/lib/../etc/passwd").is_err());
         assert!(validate_ballast_path("/opt/tickvault/data/ballast.bin").is_err());
 
-        let tmp = std::env::temp_dir().join(format!(
+        let temp_root =
+            std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        let tmp = temp_root.join(format!(
             "tv_ballast_test_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -3411,6 +3775,13 @@ mod probe_health_wiring_tests {
         {
             let (_dirfd, leaf) = open_ballast_parent_dir(&file_path).expect("open parent dirfd");
             assert_eq!(leaf, "ballast.bin");
+            assert!(
+                matches!(
+                    release_ballast_file_anchored(&tmp.join("..").join("ballast.bin")),
+                    BallastReleaseOutcome::RefusedNonRegular
+                ),
+                "InvalidInput from open_ballast_parent_dir must map to RefusedNonRegular"
+            );
         }
 
         assert!(matches!(

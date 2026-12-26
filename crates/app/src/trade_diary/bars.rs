@@ -24,7 +24,9 @@ use tracing::{error, info, warn};
 
 use tickvault_common::config::QuestDbConfig;
 use tickvault_common::error_code::ErrorCode;
-use tickvault_core::websocket::frame_ring::{FrameRingReceiver, FrameRingSender, frame_ring};
+use tickvault_core::websocket::frame_ring::{
+    FrameRingReceiver, FrameRingSender, frame_ring_poll_only,
+};
 use tickvault_storage::ilp_overflow::count_given_up_rows;
 use tickvault_storage::off_worker::off_worker;
 use tickvault_storage::strategy_diary_persistence::{
@@ -113,9 +115,9 @@ impl BarTap {
             .saturating_mul(frames)
             .saturating_mul(2)
             .clamp(RING_MIN, RING_MAX);
-        let (tx, rx) = frame_ring::<BarRecord>(capacity);
-        // The writer polls, so a push never wakes anyone.
-        rx.set_busy_polling(true);
+        // The writer polls via `try_recv`, so a poll-only ring skips the
+        // `SeqCst` fence and wake path on every push.
+        let (tx, rx) = frame_ring_poll_only::<BarRecord>(capacity);
         (
             Self {
                 tx,

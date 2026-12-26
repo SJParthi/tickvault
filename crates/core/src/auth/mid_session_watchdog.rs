@@ -218,7 +218,7 @@ async fn run_watchdog_loop(
         // REST-degraded warn!/counter side effects) from that single verdict
         // instead of re-classifying the same check result.
         let (outcome, rendered_reason) = classify_cycle(&check_result);
-        let (is_real_auth_failing, reason) = report_cycle(outcome, rendered_reason);
+        let (_is_real_auth_failing, reason) = report_cycle(outcome, rendered_reason);
 
         // AUTH-GAP-05: counter + episode latch + shared profile-truth flag.
         apply_cycle_outcome(&mut state, outcome, &profile_valid);
@@ -228,7 +228,10 @@ async fn run_watchdog_loop(
         // Dhan noise lock; the coded error! + counter remain). M1 (fix
         // round): the outcome rides along so the rising-edge wording is
         // class-accurate (a REST-surface degrade never engages a re-mint).
-        let transition = evaluate_transition(&state, is_real_auth_failing);
+        // Wave 44: pass `outcome` directly so `CycleOutcome::Transient` always
+        // returns `Transition::NoOp` and never triggers `Transition::Recovery`
+        // during an active failing episode.
+        let transition = evaluate_transition(&state, outcome);
         apply_transition(transition, &mut state, reason, outcome);
 
         // H1b (2026-07-14 fix round): the attempt-cap page — the episode
@@ -443,11 +446,12 @@ async fn run_watchdog_loop(
 ///   drive the rising edge AND count toward the forced re-mint
 ///   threshold (the self-heal path).
 ///
-/// Returns `(is_real_auth_failing, reason)`. The boolean drives the
-/// state machine; transient failures return `false` so they never
-/// touch `state.currently_failing`. This means a transient blip
-/// followed by a real auth failure on the NEXT cycle still fires the
-/// rising edge — which is the property we want.
+/// Returns `(is_real_auth_failing, reason)`. Transient failures return
+/// `false` here (not a rising-edge failure), and [`evaluate_transition`]
+/// inspects [`CycleOutcome`] directly so `CycleOutcome::Transient` always
+/// yields `Transition::NoOp` and never touches `state.currently_failing` in
+/// either direction (neither entering a failing episode nor falsely
+/// recovering out of an active one).
 #[cfg(test)]
 fn classify_check_result(
     result: &Result<(), tickvault_common::error::ApplicationError>,
@@ -484,7 +488,9 @@ fn classify_cycle(
 /// R6-CPLX-1: derives the rising-edge boolean from an ALREADY-classified
 /// cycle and fires the transient / REST-degraded warn!/counter side effects
 /// exactly once. Consumes the [`classify_cycle`] output — the classifier is
-/// never re-run here.
+/// never re-run here. State-machine transitions consume [`CycleOutcome`]
+/// directly via [`evaluate_transition`] so `Transient` never triggers
+/// `Transition::Recovery`.
 fn report_cycle(outcome: CycleOutcome, reason: Option<String>) -> (bool, Option<String>) {
     match outcome {
         CycleOutcome::Ok => (false, reason),
@@ -979,10 +985,13 @@ enum Transition {
     Recovery,
 }
 
-fn evaluate_transition(state: &WatchdogState, is_failing_now: bool) -> Transition {
-    match (state.currently_failing, is_failing_now) {
-        (false, true) => Transition::FirstFailure,
-        (true, false) => Transition::Recovery,
+fn evaluate_transition(state: &WatchdogState, outcome: CycleOutcome) -> Transition {
+    match (state.currently_failing, outcome) {
+        (_, CycleOutcome::Transient) => Transition::NoOp,
+        (false, CycleOutcome::RealAuthFail | CycleOutcome::RestSurfaceDegraded) => {
+            Transition::FirstFailure
+        }
+        (true, CycleOutcome::Ok) => Transition::Recovery,
         _ => Transition::NoOp,
     }
 }
@@ -1022,6 +1031,9 @@ fn apply_transition(
             state.currently_failing = true;
         }
         Transition::Recovery => {
+            if outcome != CycleOutcome::Ok {
+                return;
+            }
             let reason_context = reason.unwrap_or_default();
             info!(
                 last_failure_reason = %reason_context,
@@ -1040,8 +1052,14 @@ mod tests {
     #[test]
     fn evaluate_transition_first_failure() {
         let state = WatchdogState::default();
-        let t = evaluate_transition(&state, true);
-        assert_eq!(t, Transition::FirstFailure);
+        assert_eq!(
+            evaluate_transition(&state, CycleOutcome::RealAuthFail),
+            Transition::FirstFailure
+        );
+        assert_eq!(
+            evaluate_transition(&state, CycleOutcome::RestSurfaceDegraded),
+            Transition::FirstFailure
+        );
     }
 
     #[test]
@@ -1050,7 +1068,7 @@ mod tests {
             currently_failing: true,
             ..WatchdogState::default()
         };
-        let t = evaluate_transition(&state, false);
+        let t = evaluate_transition(&state, CycleOutcome::Ok);
         assert_eq!(t, Transition::Recovery);
     }
 
@@ -1060,15 +1078,107 @@ mod tests {
             currently_failing: true,
             ..WatchdogState::default()
         };
-        let t = evaluate_transition(&state, true);
-        assert_eq!(t, Transition::NoOp);
+        assert_eq!(
+            evaluate_transition(&state, CycleOutcome::RealAuthFail),
+            Transition::NoOp
+        );
+        assert_eq!(
+            evaluate_transition(&state, CycleOutcome::RestSurfaceDegraded),
+            Transition::NoOp
+        );
     }
 
     #[test]
     fn evaluate_transition_steady_ok_no_op() {
         let state = WatchdogState::default();
-        let t = evaluate_transition(&state, false);
+        let t = evaluate_transition(&state, CycleOutcome::Ok);
         assert_eq!(t, Transition::NoOp);
+    }
+
+    /// Wave 44 HIGH #1: a transient network blip while already in a failing
+    /// episode MUST return `Transition::NoOp` and leave `currently_failing`,
+    /// episode state, and `tv_mid_session_profile_recovery_total` untouched.
+    #[test]
+    fn evaluate_transition_transient_while_failing_is_noop_and_never_recovers() {
+        let totals = crate::test_support::metric_totals::MetricTotals::default();
+        metrics::with_local_recorder(&totals, || {
+            let mut state = WatchdogState {
+                currently_failing: true,
+                consecutive_invalid: 2,
+                remint_attempted_this_episode: true,
+                remint_attempts_this_episode: 1,
+                terminal_paged_this_episode: false,
+            };
+            let before = state.clone();
+
+            let t = evaluate_transition(&state, CycleOutcome::Transient);
+            assert_eq!(
+                t,
+                Transition::NoOp,
+                "Transient during an active failing episode must never trigger Recovery"
+            );
+            apply_transition(
+                t,
+                &mut state,
+                Some("profile request failed: dns error".to_string()),
+                CycleOutcome::Transient,
+            );
+            assert!(state.currently_failing);
+            assert_eq!(state, before);
+            assert_eq!(
+                totals
+                    .counter("tv_mid_session_profile_recovery_total")
+                    .unwrap_or(0),
+                0,
+                "Transient must never increment tv_mid_session_profile_recovery_total"
+            );
+
+            // Defense-in-depth: even a direct apply_transition(Recovery, non-Ok) must no-op.
+            for non_ok in [
+                CycleOutcome::Transient,
+                CycleOutcome::RestSurfaceDegraded,
+                CycleOutcome::RealAuthFail,
+            ] {
+                apply_transition(
+                    Transition::Recovery,
+                    &mut state,
+                    Some("non-ok cycle outcome".to_string()),
+                    non_ok,
+                );
+                assert!(
+                    state.currently_failing,
+                    "apply_transition(Recovery, {non_ok:?}) must not clear currently_failing"
+                );
+                assert_eq!(
+                    totals
+                        .counter("tv_mid_session_profile_recovery_total")
+                        .unwrap_or(0),
+                    0,
+                    "apply_transition(Recovery, {non_ok:?}) must not increment recovery counter"
+                );
+            }
+
+            // Only a genuine CycleOutcome::Ok recovers the failing episode.
+            let ok_t = evaluate_transition(&state, CycleOutcome::Ok);
+            assert_eq!(ok_t, Transition::Recovery);
+            apply_transition(ok_t, &mut state, None, CycleOutcome::Ok);
+            assert!(!state.currently_failing);
+            assert_eq!(
+                totals.counter("tv_mid_session_profile_recovery_total"),
+                Some(1)
+            );
+        });
+    }
+
+    /// Wave 44 Fix-4 HIGH #1: a profile `dhanClientId` mismatch returned by
+    /// `TokenManager::pre_market_check()` MUST classify as `CycleOutcome::RealAuthFail`
+    /// so the mid-session watchdog engages forced re-mint even after boot `adopted_unverified`.
+    #[test]
+    fn profile_client_id_mismatch_classifies_as_real_auth_fail() {
+        let err = tickvault_common::error::ApplicationError::AuthenticationFailed {
+            reason: "profile dhanClientId does not match configured credentials".to_string(),
+        };
+        assert_eq!(cycle_outcome(&Err(err)), CycleOutcome::RealAuthFail);
     }
 
     /// Rising-edge followed by falling-edge in the same test — proves
@@ -1266,13 +1376,15 @@ mod tests {
                 .to_string(),
         });
         let (failing_1, _) = classify_check_result(&r1);
-        let t1 = evaluate_transition(&state, failing_1);
+        assert!(!failing_1);
+        let (outcome_1, _) = classify_cycle(&r1);
+        let t1 = evaluate_transition(&state, outcome_1);
         assert_eq!(
             t1,
             Transition::NoOp,
             "transient must NOT trigger the FirstFailure transition"
         );
-        apply_transition(t1, &mut state, None, CycleOutcome::Transient);
+        apply_transition(t1, &mut state, None, outcome_1);
         assert!(
             !state.currently_failing,
             "state must stay clean after a transient"
@@ -1285,13 +1397,24 @@ mod tests {
                      access"
                 .to_string(),
         });
-        let (failing_2, _) = classify_check_result(&r2);
-        let t2 = evaluate_transition(&state, failing_2);
+        let (failing_2, reason_2) = classify_check_result(&r2);
+        assert!(failing_2);
+        let (outcome_2, _) = classify_cycle(&r2);
+        let t2 = evaluate_transition(&state, outcome_2);
         assert_eq!(
             t2,
             Transition::FirstFailure,
             "real auth failure after transient must fire the rising edge"
         );
+        apply_transition(t2, &mut state, reason_2, outcome_2);
+        assert!(state.currently_failing);
+
+        // Cycle 3: another transient while failing — MUST stay failing (NoOp, never Recovery).
+        let (outcome_3, reason_3) = classify_cycle(&r1);
+        let t3 = evaluate_transition(&state, outcome_3);
+        assert_eq!(t3, Transition::NoOp);
+        apply_transition(t3, &mut state, reason_3, outcome_3);
+        assert!(state.currently_failing);
     }
 
     // ---------------------------------------------------------------

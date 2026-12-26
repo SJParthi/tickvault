@@ -185,10 +185,22 @@ mod cases {
 
     #[test]
     fn test_handle_order_update_boundary_extreme_price_and_first_fill() {
-        // BUG-4b regression: resolve_fill_delta_price short-circuits old_qty == 0
-        // so an extreme 1e308 first fill does not overflow `new_qty * wire_avg`.
-        let extreme = validation::resolve_fill_delta_price(0, 0.0, 50, 1e308, 50);
-        assert_eq!(extreme, Some((1e308, false)));
+        let cap = crate::risk::engine::RiskEngine::MAX_PLAUSIBLE_MARK_PRICE;
+        // Wave-44 parity: OMS fill pricing shares `RiskEngine::MAX_PLAUSIBLE_MARK_PRICE`.
+        // Exact ceiling on first fill is accepted without multiplication overflow, while
+        // implausibly high values (`1e308` or `cap + 1.0`) are rejected like `0.0` / `NaN`.
+        assert_eq!(
+            validation::resolve_fill_delta_price(0, 0.0, 50, cap, 50),
+            Some((cap, false))
+        );
+        assert_eq!(
+            validation::resolve_fill_delta_price(0, 0.0, 50, 1e308, 50),
+            None
+        );
+        assert_eq!(
+            validation::resolve_fill_delta_price(0, 0.0, 50, cap + 1.0, 50),
+            None
+        );
         assert_eq!(
             validation::resolve_fill_delta_price(0, 0.0, 50, 0.0, 50),
             None
@@ -199,16 +211,30 @@ mod cases {
         );
 
         let mut oms = make_oms_with_order("ORD-EXT", OrderStatus::Confirmed);
-        let mut u = make_order_update("ORD-EXT", "TRADED");
-        u.traded_qty = 50;
-        u.avg_traded_price = 1e308;
-        u.exchange = "NSE".to_owned();
-        u.segment = "D".to_owned();
+        let mut u_bad = make_order_update("ORD-EXT", "TRADED");
+        u_bad.traded_qty = 50;
+        u_bad.avg_traded_price = 1e308;
+        u_bad.exchange = "NSE".to_owned();
+        u_bad.segment = "D".to_owned();
+        let rejected = oms
+            .handle_order_update(&u_bad)
+            .expect("implausible price handled gracefully without Err");
+        assert!(rejected.is_none(), "1e308 fill must be rejected");
+        let tracked = oms.order("ORD-EXT").expect("tracked");
+        assert_eq!(tracked.status, OrderStatus::Confirmed);
+        assert_eq!(tracked.traded_qty, 0);
+        assert!(tracked.needs_reconciliation);
+
+        let mut u_ok = make_order_update("ORD-EXT", "TRADED");
+        u_ok.traded_qty = 50;
+        u_ok.avg_traded_price = cap;
+        u_ok.exchange = "NSE".to_owned();
+        u_ok.segment = "D".to_owned();
         let fill = oms
-            .handle_order_update(&u)
+            .handle_order_update(&u_ok)
             .expect("valid transition")
-            .expect("first fill at 1e308 must not be dropped by multiplication overflow");
-        assert_eq!(fill.avg_price, 1e308);
+            .expect("first fill at exact MAX_PLAUSIBLE_MARK_PRICE must succeed");
+        assert_eq!(fill.avg_price, cap);
         assert_eq!(fill.fill_lots, 2);
     }
 

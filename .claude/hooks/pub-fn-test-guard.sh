@@ -131,7 +131,7 @@ count_untested() {
       # Cache verdicts, not declarations: duplicate untested fns still count.
       # Space-delimited ASCII names work on Bash 3; no associative arrays needed.
       if [ "$test_crate" != "$crate_dir" ]; then
-        test_files=$(grep -r "#\[test\]" "$crate_dir" --include='*.rs' -l 2>/dev/null || true)
+        test_files=$(grep -r -E "#\[(tokio::)?test(\]|[(])" "$crate_dir" --include='*.rs' -l 2>/dev/null || true)
         test_crate="$crate_dir"
         matched_names=" " unmatched_names=" "
         # Preserve legacy xargs quirks for unusual names, including tokens that

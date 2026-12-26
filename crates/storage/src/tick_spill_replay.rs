@@ -473,6 +473,9 @@ pub(crate) fn quarantine_spill_file(
     // first bytes, or read as already drained while it is shorter than the
     // stale offset.
     forget_resume_offset(path);
+    if is_depth_spill_dir(dir) {
+        crate::depth_persistence::invalidate_depth_spill_held_cache(dir);
+    }
     Ok(target)
 }
 
@@ -506,36 +509,16 @@ fn free_quarantine_path(
     ))
 }
 
-/// Start of the daily window in which the DEPTH spill is not replayed: 08:00
-/// IST, before the box's 08:30 start, so a boot never replays depth spill
-/// ahead of the open.
-pub const DEPTH_REPLAY_HOLD_START_SECS_OF_DAY_IST: u32 = 8 * 3600;
+mod hold_window;
 
-/// End of that window: the session close (15:45 IST since 2026-12-08). From
-/// here the depth spill drains as before, while the sockets are quiet.
-pub const DEPTH_REPLAY_HOLD_END_SECS_OF_DAY_IST: u32 =
-    tickvault_common::constants::TICK_PERSIST_END_SECS_OF_DAY_IST;
-
-/// Whether the depth spill replay waits at this IST second of the day.
-///
-/// # Why (2026-10-05, operator: "go woith your recomemndation dude")
-///
-/// The box's disk is capped at its 156 MB/s baseline once its burst balance
-/// runs out, which on 2026-10-05 happened at about 10:00 IST: the balance fell
-/// from 90% at 08:30 to 0% at 10:00 with writes peaking near 500 MB/s, and
-/// `market_depth` then fell 54,093 WAL transactions behind, with no row of the
-/// day visible. Replaying a 7 to 14 GB depth spill from 08:30 spent that burst
-/// before the open and kept competing with live depth all session.
-///
-/// Holding the replay to after the close is a deferral, never a drop: the
-/// files stay on disk (the depth spill keeps accepting past its soft cap while
-/// the volume has room), and the raw frames are in the WAL. Ticks are not held;
-/// only the depth directory is. O(1).
-#[must_use]
-pub fn depth_replay_held_at(secs_of_day_ist: u32) -> bool {
-    (DEPTH_REPLAY_HOLD_START_SECS_OF_DAY_IST..DEPTH_REPLAY_HOLD_END_SECS_OF_DAY_IST)
-        .contains(&secs_of_day_ist)
-}
+pub use hold_window::{
+    DEPTH_REPLAY_HOLD_END_SECS_OF_DAY_IST, DEPTH_REPLAY_HOLD_START_SECS_OF_DAY_IST,
+    DEPTH_REPLAY_MUHURAT_LEAD_SECS, ReplayHold, TICK_REPLAY_HOLD_END_SECS_OF_DAY_IST,
+    TICK_REPLAY_HOLD_START_SECS_OF_DAY_IST, TICK_REPLAY_IN_SESSION_FREE_FLOOR_BYTES,
+    depth_replay_held_at, depth_replay_held_at_unix, depth_replay_held_on, replay_held,
+    tick_replay_held_at, tick_replay_window_at, tick_replay_window_on,
+};
+use hold_window::{replay_held_at_unix, tick_replay_window_at_unix};
 
 /// Whether `dir` is the depth spill directory (as opposed to the tick one).
 #[must_use]
@@ -558,25 +541,6 @@ pub enum ReplayWindow {
     /// exchange gate would delete, for example, a Muhurat-evening board
     /// replayed the next day (`muhurat::current()` is per process).
     None,
-}
-
-/// When a spill directory's replay waits instead of posting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReplayHold {
-    /// Never held (an unknown folder).
-    ///
-    /// ⚠ CHANGED 2026-10-26 (plan item M1): this was the ticks policy too,
-    /// "the rescue tier must drain as soon as it can". Ticks now use
-    /// [`ReplayHold::InSessionUnlessLowDisk`].
-    Never,
-    /// Held from 08:00 IST to the session close ([`depth_replay_held_at`]); depth.
-    InSession,
-    /// Held from 09:00 IST to the session close ([`tick_replay_held_at`]) unless the spill
-    /// volume's free space is below [`TICK_REPLAY_IN_SESSION_FREE_FLOOR_BYTES`]
-    /// or cannot be read; ticks (plan item M1, 2026-10-26).
-    InSessionUnlessLowDisk,
-    // `KeyedThenInSession` (the top_volume folder's hold) REMOVED 2026-10-22
-    // (plan item 62, operator Quote 34) with the top_volume writer and replay.
 }
 
 /// How one spill directory is replayed: chosen from the directory by
@@ -620,42 +584,17 @@ pub fn replay_policy_for_dir(dir: &Path) -> ReplayPolicy {
     }
 }
 
-/// Whether a round of `hold` waits at `secs_of_day_ist`. Pure. O(1).
-///
-/// ⚠ CHANGED 2026-10-22 (plan item 62): the `top_volume_keyed` argument went
-/// with the top_volume replay, the only policy that read it.
-///
-/// ⚠ CHANGED 2026-10-26 (plan item M1): `free_bytes` is called only for
-/// [`ReplayHold::InSessionUnlessLowDisk`] inside its window, so the other
-/// policies pay no disk probe.
-#[must_use]
-pub fn replay_held(
-    hold: ReplayHold,
-    secs_of_day_ist: u32,
-    free_bytes: impl FnOnce() -> Option<u64>,
-) -> bool {
-    match hold {
-        ReplayHold::Never => false,
-        ReplayHold::InSession => depth_replay_held_at(secs_of_day_ist),
-        ReplayHold::InSessionUnlessLowDisk => {
-            tick_replay_window_at(secs_of_day_ist) && tick_replay_held_at(free_bytes())
-        }
-    }
-}
-
 /// Whether `hold` has begun by now, asked again before each chunk of a round
 /// already running (2026-12-24). The drain loop asks once, before the round: a
 /// round started before 09:00 with a big backlog kept posting old rows through
 /// the open, the load the hold exists to keep away. One clock read per chunk
 /// of up to 8 MiB, plus one `statvfs` inside the tick window. A view a test
 /// built (`live = false`) is never held by the wall clock.
-fn hold_has_begun(hold: ReplayHold, dir: &Path, view: &SpillSinkView) -> bool {
+pub(crate) fn hold_has_begun(hold: ReplayHold, dir: &Path, view: &SpillSinkView) -> bool {
     view.live
-        && replay_held(
-            hold,
-            tickvault_common::market_hours::now_ist_secs_of_day(),
-            || spill_volume_free_bytes(dir),
-        )
+        && replay_held_at_unix(hold, chrono::Utc::now().timestamp(), || {
+            spill_volume_free_bytes(dir)
+        })
 }
 
 /// PR12 bounded inter-chunk pacing interval (milliseconds) between consecutive
@@ -675,151 +614,6 @@ pub(crate) const fn inter_chunk_pace_duration(
     } else {
         None
     }
-}
-
-/// Start of the daily window in which the TICK spill is not replayed: 09:00
-/// IST, when tick capture starts. A boot at 08:30 still drains yesterday's
-/// leftover spill before the first live row.
-pub const TICK_REPLAY_HOLD_START_SECS_OF_DAY_IST: u32 =
-    tickvault_common::constants::TICK_PERSIST_START_SECS_OF_DAY_IST;
-
-/// End of that window: the session close, the same instant the depth hold ends.
-pub const TICK_REPLAY_HOLD_END_SECS_OF_DAY_IST: u32 =
-    tickvault_common::constants::TICK_PERSIST_END_SECS_OF_DAY_IST;
-
-/// Free bytes below which the tick spill replays in session anyway.
-///
-/// Twice [`crate::tick_persistence::SPILL_SOFT_CEILING_FREE_RESERVE_BYTES`]
-/// (16 GiB), so a held spill can never be what pushes the volume to the
-/// reserve at which a rescue is refused: replaying moves the rows into the
-/// database and empties the files, which frees space. A worst-case session
-/// spills about 16 GiB (`TICK_SPILL_SESSION_WORST_CASE_BYTES`); on 2026-10-26
-/// it spilled 9.2M rows, 3.06 GB, with 175 GB free.
-pub const TICK_REPLAY_IN_SESSION_FREE_FLOOR_BYTES: u64 =
-    2 * crate::tick_persistence::SPILL_SOFT_CEILING_FREE_RESERVE_BYTES;
-
-/// Pure calendar-aware tick replay hold window predicate for IST `(date, secs_of_day_ist)`.
-///
-/// - On a published Muhurat / special session window in force at `secs_of_day_ist`,
-///   holds tick replay for the duration of that window.
-/// - On a day whose special session replaces ordinary hours (`own_session_secs`),
-///   does not hold outside that special session.
-/// - On a regular trading day, holds during `[09:00, 15:45)` IST (plus the
-///   evening Muhurat persist window if the calendar lists unpublished Muhurat times).
-/// - On a closed NSE holiday or regular weekend, returns `false` so spill files
-///   can drain freely with zero live traffic competing.
-/// - When `calendar` is `None`, falls back to `[09:00, 15:45)` IST.
-///
-/// Pure, O(1).
-#[must_use]
-// WIRING-EXEMPT: explicit-calendar pure counterpart of tick_replay_window_at; production queries the installed calendar via tick_replay_window_at.
-pub fn tick_replay_window_on(
-    calendar: Option<&tickvault_common::trading_calendar::TradingCalendar>,
-    date: chrono::NaiveDate,
-    secs_of_day_ist: u32,
-) -> bool {
-    let in_regular = (TICK_REPLAY_HOLD_START_SECS_OF_DAY_IST..TICK_REPLAY_HOLD_END_SECS_OF_DAY_IST)
-        .contains(&secs_of_day_ist);
-    let in_default_muhurat = (tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
-        ..tickvault_common::constants::MUHURAT_PERSIST_END_SECS_OF_DAY_IST)
-        .contains(&secs_of_day_ist);
-    let Some(cal) = calendar else {
-        return in_regular;
-    };
-    if cal
-        .special_window_in_force(date, secs_of_day_ist)
-        .is_some_and(|(start, end)| (start..end).contains(&secs_of_day_ist))
-    {
-        return true;
-    }
-    if cal.own_session_secs(date).is_some() {
-        return false;
-    }
-    if cal.is_trading_day(date) {
-        return in_regular
-            || (cal.is_muhurat_trading_day(date)
-                && cal.muhurat_session_secs(date).is_none()
-                && in_default_muhurat);
-    }
-    cal.is_muhurat_trading_day(date)
-        && cal.muhurat_session_secs(date).is_none()
-        && in_default_muhurat
-}
-
-/// Whether `secs_of_day_ist` is inside the tick replay hold window, consulting
-/// the installed trading calendar for Muhurat sessions and NSE holidays/weekends
-/// (falling back safely to `[09:00, 15:45)` IST when no covering calendar is
-/// installed). O(1).
-#[must_use]
-pub fn tick_replay_window_at(secs_of_day_ist: u32) -> bool {
-    let in_regular = (TICK_REPLAY_HOLD_START_SECS_OF_DAY_IST..TICK_REPLAY_HOLD_END_SECS_OF_DAY_IST)
-        .contains(&secs_of_day_ist);
-    let in_default_muhurat = (tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
-        ..tickvault_common::constants::MUHURAT_PERSIST_END_SECS_OF_DAY_IST)
-        .contains(&secs_of_day_ist);
-    let Some(ist_secs) = chrono::Utc::now()
-        .timestamp()
-        .checked_add(tickvault_common::constants::IST_UTC_OFFSET_SECONDS_I64)
-    else {
-        return in_regular;
-    };
-    let Some(today_ist) = chrono::DateTime::from_timestamp(ist_secs, 0).map(|dt| dt.date_naive())
-    else {
-        return in_regular;
-    };
-    if tickvault_common::market_hours::installed_special_window_in_force(today_ist, secs_of_day_ist)
-        .is_some_and(|(start, end)| (start..end).contains(&secs_of_day_ist))
-    {
-        return true;
-    }
-    let ist_day =
-        u32::try_from(ist_secs.div_euclid(i64::from(tickvault_common::constants::SECONDS_PER_DAY)))
-            .ok();
-    if ist_day
-        .and_then(tickvault_common::market_hours::own_session_on_ist_day)
-        .is_some()
-    {
-        return false;
-    }
-    if let Some(day) = tickvault_common::market_hours::covered_calendar_session_day(today_ist) {
-        let unpublished_muhurat = day.muhurat_end_secs.is_some()
-            && tickvault_common::market_hours::installed_muhurat_session_secs(today_ist).is_none();
-        if day.trading {
-            return in_regular || (unpublished_muhurat && in_default_muhurat);
-        }
-        return unpublished_muhurat && in_default_muhurat;
-    }
-    let unpublished_muhurat =
-        tickvault_common::market_hours::installed_calendar_says_muhurat(today_ist) == Some(true)
-            && tickvault_common::market_hours::installed_muhurat_session_secs(today_ist).is_none();
-    in_regular || (unpublished_muhurat && in_default_muhurat)
-}
-
-/// Whether a tick replay round inside the window waits, given the spill
-/// volume's free bytes. Pure. O(1).
-///
-/// # Why (plan item M1, 2026-10-26, measured on the live box)
-///
-/// The root disk sat at its 125 MiB/s ceiling from 09:30 to 13:30 IST on
-/// 2026-10-22, 10-23 and 10-26 while the app wrote about 1 MB/s of tick rows.
-/// `ticks` is partitioned by HOUR on the exchange trade time, so a row older
-/// than the newest one already applied is an out-of-order insert that makes
-/// QuestDB rewrite the partition from that point. A replayed spill row is
-/// minutes to hours old by construction. On 2026-10-26 this loop re-posted
-/// 2.8 GB of such rows in session (50 to 420 MiB per half hour, every
-/// 5-minute round from 09:46 to 15:41), on its own connection, interleaved
-/// with the live writer's commits, while the live writer itself fell behind
-/// and spilled 9.2M rows: a loop where the replay adds rewrite work to the
-/// disk whose slowness made the spill.
-///
-/// Holding to the close is a deferral, never a drop, exactly as for depth:
-/// the files stay on disk, the spill keeps accepting past its soft cap while
-/// the volume has room, the raw frames are in the WAL, and the evening drain
-/// hold keeps the box up until the spill is empty. Free space unknown (probe
-/// failed) or below the floor replays as before.
-#[must_use]
-pub fn tick_replay_held_at(free_bytes: Option<u64>) -> bool {
-    free_bytes.is_some_and(|free| free >= TICK_REPLAY_IN_SESSION_FREE_FLOOR_BYTES)
 }
 
 /// Free bytes of the volume holding `dir`, or `None` when the probe fails.
@@ -1818,6 +1612,7 @@ pub(crate) fn empty_drained_closed_file(
     path: &Path,
     view: &SpillSinkView,
     dir_label: &'static str,
+    expected_len: u64,
 ) -> EmptyOutcome {
     let fresh = fresh_sink_view(view);
     if let Err(reason) = drained_file_empty_verdict(path, &fresh) {
@@ -1829,7 +1624,11 @@ pub(crate) fn empty_drained_closed_file(
         .increment(1);
         return EmptyOutcome::Deferred;
     }
-    let truncate_result = (|| -> std::io::Result<()> {
+    enum TruncateStep {
+        Emptied,
+        SizeChanged { len_now: u64 },
+    }
+    let truncate_result = (|| -> std::io::Result<TruncateStep> {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true);
         #[cfg(unix)]
@@ -1838,18 +1637,41 @@ pub(crate) fn empty_drained_closed_file(
             opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
         let file = opts.open(path)?;
-        if !file.metadata()?.file_type().is_file() {
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
             return Err(std::io::Error::other(
                 "refusing to truncate non-regular spill file",
             ));
         }
+        let len_now = meta.len();
+        if len_now != expected_len {
+            return Ok(TruncateStep::SizeChanged { len_now });
+        }
         file.set_len(0)?;
-        file.sync_all()
+        file.sync_all()?;
+        Ok(TruncateStep::Emptied)
     })();
     match truncate_result {
-        Ok(()) => {
+        Ok(TruncateStep::Emptied) => {
             forget_resume_offset(path);
+            if dir_label == "depth"
+                && let Some(dir) = path.parent()
+            {
+                crate::depth_persistence::invalidate_depth_spill_held_cache(dir);
+            }
             EmptyOutcome::Emptied
+        }
+        Ok(TruncateStep::SizeChanged { len_now }) => {
+            if len_now < expected_len {
+                forget_resume_offset(path);
+            }
+            warn!(
+                path = %path.display(),
+                expected_len,
+                len_now,
+                "spill file size changed before truncate on opened fd — skipping set_len(0)"
+            );
+            EmptyOutcome::Deferred
         }
         Err(err) => {
             // The rows ARE in QuestDB; only the bookkeeping failed. The offset
@@ -2418,66 +2240,134 @@ fn preflight_held_targets(
 }
 
 /// Rolls back earlier side-file appends in a multi-target chunk commit to their
-/// pre-append lengths so a later `ENOSPC`/I/O error cannot amplify duplicates
-/// across retries (Chaos H2).
-fn rollback_side_file_appends(written: &[(PathBuf, u64)]) {
-    for (path, prev_len) in written.iter().rev() {
-        if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
+/// pre-append lengths (and unlinks newly created files that were empty before
+/// this commit) so a later `ENOSPC`/I/O error cannot amplify duplicates or
+/// leave empty clutter across retries (Chaos H2 + Wave-44 H3).
+fn rollback_side_file_appends(written: &[(PathBuf, u64, bool)]) {
+    for (path, prev_len, newly_created) in written.iter().rev() {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        if let Ok(file) = opts.open(path)
+            && file.metadata().is_ok_and(|m| m.file_type().is_file())
+        {
             drop(file.set_len(*prev_len));
             drop(file.sync_data());
+        }
+        if *newly_created && *prev_len == 0 {
+            drop(std::fs::remove_file(path));
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                drop(crate::seal_spill::sync_directory(parent));
+            }
+        }
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if is_depth_spill_dir(parent) {
+                crate::depth_persistence::invalidate_depth_spill_held_cache(parent);
+            } else if parent.file_name().and_then(|n| n.to_str()) == Some(QUARANTINE_DIR)
+                && let Some(grandparent) = parent.parent().filter(|p| !p.as_os_str().is_empty())
+                && is_depth_spill_dir(grandparent)
+            {
+                crate::depth_persistence::invalidate_depth_spill_held_cache(grandparent);
+            }
         }
     }
 }
 
+/// Checks via `symlink_metadata` whether `target` does not exist yet (returning
+/// `Ok(true)`), exists as a regular file (`Ok(false)`), or is a non-regular
+/// node/symlink (`Err`).
+fn side_file_newly_created(target: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(target) {
+        Ok(meta) if !meta.file_type().is_file() => Err(std::io::Error::other(format!(
+            "side-file target {} is not a regular file",
+            target.display()
+        ))),
+        Ok(_) => Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(err) => Err(err),
+    }
+}
+
 /// Commits deferred held-file appends after the chunk has been accepted (or
-/// emptied), recording each target's pre-append length and rolling back earlier
-/// targets on any error so `ENOSPC` mid-chunk cannot duplicate rows across
-/// retries. Returns the list of `(path, pre_len)` written so callers can also
-/// roll back if a subsequent side-file commit fails. Cold: O(moved).
+/// emptied), opening each side-file with `O_NOFOLLOW | O_NONBLOCK`, recording
+/// each target's `(path, pre_len, newly_created)`, and rolling back (unlinking
+/// newly created files) on any error so `ENOSPC` mid-chunk cannot duplicate
+/// rows across retries. Cold: O(moved).
 fn commit_unensured_split_tracked(
     dir: &Path,
     rest: &str,
     moved: &[(crate::ilp_table_gate::GatedTable, Vec<u8>)],
-) -> std::io::Result<Vec<(PathBuf, u64)>> {
+) -> std::io::Result<Vec<(PathBuf, u64, bool)>> {
     use std::io::Write as _;
-    let mut committed: Vec<(PathBuf, u64)> = Vec::with_capacity(moved.len());
+    let mut committed: Vec<(PathBuf, u64, bool)> = Vec::with_capacity(moved.len());
     for (table, bytes) in moved {
         let target = dir.join(format!(
             "{}-replay-{rest}",
             crate::tick_persistence::held_spill_prefix(*table)
         ));
-        let appended = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .open(&target)
-            .and_then(|mut file| {
-                let pre_len = file.metadata()?.len();
-                #[cfg(unix)]
-                if pre_len > 0 {
-                    use std::os::unix::fs::FileExt;
-                    let mut last = [0u8; 1];
-                    if file.read_exact_at(&mut last, pre_len - 1).is_ok()
-                        && last[0] != b'\n'
-                        && let Err(err) =
-                            file.write_all(crate::tick_persistence::TORN_SPILL_LINE_END)
-                    {
-                        drop(file.set_len(pre_len));
-                        return Err(err);
+        let newly_created = match side_file_newly_created(&target) {
+            Ok(nc) => nc,
+            Err(err) => {
+                rollback_side_file_appends(&committed);
+                return Err(err);
+            }
+        };
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).read(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let appended = opts.open(&target).and_then(|mut file| {
+            let meta = file.metadata()?;
+            if !meta.file_type().is_file() {
+                return Err(std::io::Error::other(format!(
+                    "held target descriptor {} is not a regular file",
+                    target.display()
+                )));
+            }
+            let pre_len = meta.len();
+            #[cfg(unix)]
+            if pre_len > 0 {
+                use std::os::unix::fs::FileExt;
+                let mut last = [0u8; 1];
+                if file.read_exact_at(&mut last, pre_len - 1).is_ok()
+                    && last[0] != b'\n'
+                    && let Err(err) = file.write_all(crate::tick_persistence::TORN_SPILL_LINE_END)
+                {
+                    drop(file.set_len(pre_len));
+                    drop(file);
+                    if newly_created && pre_len == 0 {
+                        drop(std::fs::remove_file(&target));
                     }
-                }
-                if let Err(err) = file.write_all(bytes) {
-                    drop(file.set_len(pre_len));
                     return Err(err);
                 }
-                if let Err(err) = file.sync_data() {
-                    drop(file.set_len(pre_len));
-                    return Err(err);
+            }
+            if let Err(err) = file.write_all(bytes) {
+                drop(file.set_len(pre_len));
+                drop(file);
+                if newly_created && pre_len == 0 {
+                    drop(std::fs::remove_file(&target));
                 }
-                Ok(pre_len)
-            });
+                return Err(err);
+            }
+            if let Err(err) = file.sync_data() {
+                drop(file.set_len(pre_len));
+                drop(file);
+                if newly_created && pre_len == 0 {
+                    drop(std::fs::remove_file(&target));
+                }
+                return Err(err);
+            }
+            Ok(pre_len)
+        });
         match appended {
-            Ok(pre_len) => committed.push((target, pre_len)),
+            Ok(pre_len) => committed.push((target, pre_len, newly_created)),
             Err(err) => {
                 rollback_side_file_appends(&committed);
                 return Err(err);
@@ -2509,6 +2399,21 @@ pub(crate) fn set_aside_lines_with_suffix(
     rejected: &[std::ops::Range<usize>],
     suffix: &str,
 ) -> std::io::Result<u64> {
+    set_aside_lines_with_suffix_tracked(dir, spill_path, chunk, rejected, suffix)
+        .map(|(bytes, _, _, _)| bytes)
+}
+
+/// Tracked variant of [`set_aside_lines_with_suffix`] returning
+/// `(written_bytes, target_path, pre_len, newly_created)` so multi-side-file
+/// callers can roll back `.below-floor-lines` too if a subsequent
+/// `set_aside_rejected_lines` fails with `ENOSPC`.
+fn set_aside_lines_with_suffix_tracked(
+    dir: &Path,
+    spill_path: &Path,
+    chunk: &[u8],
+    rejected: &[std::ops::Range<usize>],
+    suffix: &str,
+) -> std::io::Result<(u64, PathBuf, u64, bool)> {
     use std::io::Write as _;
     let quarantine = dir.join(QUARANTINE_DIR);
     std::fs::create_dir_all(&quarantine)?;
@@ -2517,6 +2422,7 @@ pub(crate) fn set_aside_lines_with_suffix(
         .and_then(|n| n.to_str())
         .unwrap_or("spill");
     let target = quarantine.join(format!("{name}{suffix}"));
+    let newly_created = side_file_newly_created(&target)?;
     let mut out: Vec<u8> = Vec::new(); // APPROVED: cold path, after a refusal or a below-floor line
     // O(1) EXEMPT: begin — cold, bounded by the lines of one chunk
     // (REPLAY_MAX_REJECTED_LINES_PER_CHUNK for a refusal, one chunk for the floor).
@@ -2532,25 +2438,50 @@ pub(crate) fn set_aside_lines_with_suffix(
         }
     }
     // O(1) EXEMPT: end
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&target)?;
-    let pre_len = file.metadata()?.len();
-    if let Err(err) = file.write_all(&out) {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = opts.open(&target)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::other(format!(
+            "quarantine descriptor {} is not a regular file",
+            target.display()
+        )));
+    }
+    let pre_len = meta.len();
+    let rollback = |file: std::fs::File| {
         drop(file.set_len(pre_len));
+        drop(file.sync_data());
+        drop(file);
+        if newly_created && pre_len == 0 {
+            drop(std::fs::remove_file(&target));
+            drop(crate::seal_spill::sync_directory(&quarantine));
+        }
+        if is_depth_spill_dir(dir) {
+            crate::depth_persistence::invalidate_depth_spill_held_cache(dir);
+        }
+    };
+    if let Err(err) = file.write_all(&out) {
+        rollback(file);
         return Err(err);
     }
     if let Err(err) = file.sync_data() {
-        drop(file.set_len(pre_len));
+        rollback(file);
         return Err(err);
     }
     if let Err(err) = crate::seal_spill::sync_directory(&quarantine) {
-        drop(file.set_len(pre_len));
-        drop(file.sync_data());
+        rollback(file);
         return Err(err);
     }
-    Ok(out.len() as u64)
+    if is_depth_spill_dir(dir) {
+        crate::depth_persistence::invalidate_depth_spill_held_cache(dir);
+    }
+    Ok((out.len() as u64, target, pre_len, newly_created))
 }
 
 /// O(1): two integer compares against const bounds, no allocation.
@@ -2976,8 +2907,16 @@ pub(crate) async fn replay_spill_dir_quiesced(
         }
         // Start where the last round finished, not at 0. See RESUME_OFFSETS:
         // this is what makes a growing file converge WITHOUT moving bytes or
-        // truncating a file the writer still holds open.
-        let resume_from = resume_offset_for(&path).min(file_len);
+        // truncating a file the writer still holds open. If the file shrank
+        // (replaced or truncated externally), forget the stale offset and
+        // restart at 0 rather than clamping to `file_len` and silently wiping it.
+        let raw = resume_offset_for(&path);
+        let resume_from = if raw > file_len {
+            forget_resume_offset(&path);
+            0
+        } else {
+            raw
+        };
         // Below this offset a rewound re-send sets nothing aside and counts
         // no refusal again: those were dealt with on the first pass.
         let resend_through = resend_through_for(&path);
@@ -2990,7 +2929,7 @@ pub(crate) async fn replay_spill_dir_quiesced(
                 match std::fs::symlink_metadata(&path).map(|m| (m.file_type().is_file(), m.len())) {
                     Ok((true, len_now)) if len_now == file_len => {
                         let empty_view = fresh_sink_view(view);
-                        match empty_drained_closed_file(&path, &empty_view, label) {
+                        match empty_drained_closed_file(&path, &empty_view, label, file_len) {
                             EmptyOutcome::Emptied => {
                                 info!(
                                     path = %path.display(),
@@ -3398,15 +3337,17 @@ pub(crate) async fn replay_spill_dir_quiesced(
                     Held(crate::ilp_table_gate::GatedTable),
                     BelowFloor,
                 }
+                type SideFileCommit = (Vec<(PathBuf, u64, bool)>, u64, u64);
                 let mut commit_deferred_side_files =
-                    |outcome: &mut SpillReplayOutcome,
-                     below_floor_lines: &mut u64|
-                     -> Result<(), SideFileCommitErr> {
-                        let mut committed_held: Option<(Vec<(PathBuf, u64)>, u64)> = None;
+                    || -> Result<SideFileCommit, SideFileCommitErr> {
+                        let mut committed: Vec<(PathBuf, u64, bool)> = Vec::new();
+                        let mut held_lines = 0u64;
+                        let mut bf_lines = 0u64;
                         if let Some((table, rest, moved, lines)) = pending_held.take() {
                             match commit_unensured_split_tracked(dir, &rest, &moved) {
-                                Ok(committed) => {
-                                    committed_held = Some((committed, lines));
+                                Ok(targets) => {
+                                    committed.extend(targets);
+                                    held_lines = lines;
                                 }
                                 Err(err) => {
                                     warn!(
@@ -3425,29 +3366,19 @@ pub(crate) async fn replay_spill_dir_quiesced(
                             }
                         }
                         if !below_floor.is_empty() {
-                            match set_aside_lines_with_suffix(
+                            match set_aside_lines_with_suffix_tracked(
                                 dir,
                                 &path,
                                 raw_for_floor,
                                 &below_floor,
                                 BELOW_FLOOR_LINES_SUFFIX,
                             ) {
-                                Ok(_) => {
-                                    let lines = below_floor.len() as u64;
-                                    metrics::counter!(
-                                        crate::market_data_floor::SPILL_REPLAY_BELOW_FLOOR_COUNTER,
-                                        "dir" => dir_label(dir),
-                                        "unit" => "line"
-                                    )
-                                    .increment(lines);
-                                    *below_floor_lines = below_floor_lines.saturating_add(lines);
-                                    outcome.lines_below_floor =
-                                        outcome.lines_below_floor.saturating_add(lines);
+                                Ok((_, bf_path, bf_pre_len, bf_created)) => {
+                                    committed.push((bf_path, bf_pre_len, bf_created));
+                                    bf_lines = below_floor.len() as u64;
                                 }
                                 Err(err) => {
-                                    if let Some((ref committed, _)) = committed_held {
-                                        rollback_side_file_appends(committed);
-                                    }
+                                    rollback_side_file_appends(&committed);
                                     warn!(
                                         code = ErrorCode::TickSpill01FileQuarantined.code_str(),
                                         source = "spill_below_floor_set_aside_failed",
@@ -3461,13 +3392,30 @@ pub(crate) async fn replay_spill_dir_quiesced(
                                 }
                             }
                         }
-                        if let Some((_, lines)) = committed_held {
-                            metrics::counter!(SPILL_LINES_MOVED_TO_HELD_FILE_COUNTER)
-                                .increment(lines);
-                            outcome.lines_moved_to_held_file =
-                                outcome.lines_moved_to_held_file.saturating_add(lines);
+                        Ok((committed, held_lines, bf_lines))
+                    };
+                let record_side_file_counts =
+                    |held_lines: u64,
+                     bf_lines: u64,
+                     outcome: &mut SpillReplayOutcome,
+                     below_floor_lines: &mut u64| {
+                        if bf_lines > 0 {
+                            metrics::counter!(
+                                crate::market_data_floor::SPILL_REPLAY_BELOW_FLOOR_COUNTER,
+                                "dir" => dir_label(dir),
+                                "unit" => "line"
+                            )
+                            .increment(bf_lines);
+                            *below_floor_lines = below_floor_lines.saturating_add(bf_lines);
+                            outcome.lines_below_floor =
+                                outcome.lines_below_floor.saturating_add(bf_lines);
                         }
-                        Ok(())
+                        if held_lines > 0 {
+                            metrics::counter!(SPILL_LINES_MOVED_TO_HELD_FILE_COUNTER)
+                                .increment(held_lines);
+                            outcome.lines_moved_to_held_file =
+                                outcome.lines_moved_to_held_file.saturating_add(held_lines);
+                        }
                     };
                 // Counted on a re-send too (2026-10-13 (DA-13b review)): a
                 // re-send must never drop a line without a count, whatever
@@ -3500,14 +3448,22 @@ pub(crate) async fn replay_spill_dir_quiesced(
                     );
                 }
                 if chunk.is_empty() {
-                    if let Err(err) =
-                        commit_deferred_side_files(&mut outcome, &mut below_floor_lines)
-                    {
-                        match err {
-                            SideFileCommitErr::Held(table) => held_table = Some(table),
-                            SideFileCommitErr::BelowFloor => failed = true,
+                    match commit_deferred_side_files() {
+                        Ok((_, held_lines, bf_lines)) => {
+                            record_side_file_counts(
+                                held_lines,
+                                bf_lines,
+                                &mut outcome,
+                                &mut below_floor_lines,
+                            );
                         }
-                        break 'file;
+                        Err(err) => {
+                            match err {
+                                SideFileCommitErr::Held(table) => held_table = Some(table),
+                                SideFileCommitErr::BelowFloor => failed = true,
+                            }
+                            break 'file;
+                        }
                     }
                     // Every line in this chunk was held, below floor, or out of window.
                     // Nothing to POST, and the bytes are consumed: count them accepted so
@@ -3548,14 +3504,22 @@ pub(crate) async fn replay_spill_dir_quiesced(
                 let pre_ep = fresh_sink_view(view).suspect_episodes;
                 match client.post(url).body(chunk).send().await {
                     Ok(resp) if resp.status().is_success() => {
-                        if let Err(err) =
-                            commit_deferred_side_files(&mut outcome, &mut below_floor_lines)
-                        {
-                            match err {
-                                SideFileCommitErr::Held(table) => held_table = Some(table),
-                                SideFileCommitErr::BelowFloor => failed = true,
+                        match commit_deferred_side_files() {
+                            Ok((_, held_lines, bf_lines)) => {
+                                record_side_file_counts(
+                                    held_lines,
+                                    bf_lines,
+                                    &mut outcome,
+                                    &mut below_floor_lines,
+                                );
                             }
-                            break 'file;
+                            Err(err) => {
+                                match err {
+                                    SideFileCommitErr::Held(table) => held_table = Some(table),
+                                    SideFileCommitErr::BelowFloor => failed = true,
+                                }
+                                break 'file;
+                            }
                         }
                         refused_bytes = refused_bytes.saturating_add(chunk_refused);
                         accepted = accepted.saturating_add(len);
@@ -3590,24 +3554,31 @@ pub(crate) async fn replay_spill_dir_quiesced(
                                 LineIsolation::Isolated(rejected) => {
                                     let rejected_bytes: u64 =
                                         rejected.iter().map(|r| r.len() as u64).sum();
-                                    if let Err(err) = commit_deferred_side_files(
-                                        &mut outcome,
-                                        &mut below_floor_lines,
-                                    ) {
-                                        match err {
-                                            SideFileCommitErr::Held(table) => {
-                                                held_table = Some(table);
+                                    let (committed, held_lines, bf_lines) =
+                                        match commit_deferred_side_files() {
+                                            Ok(v) => v,
+                                            Err(err) => {
+                                                match err {
+                                                    SideFileCommitErr::Held(table) => {
+                                                        held_table = Some(table);
+                                                    }
+                                                    SideFileCommitErr::BelowFloor => failed = true,
+                                                }
+                                                break 'file;
                                             }
-                                            SideFileCommitErr::BelowFloor => failed = true,
-                                        }
-                                        break 'file;
-                                    }
+                                        };
                                     // Kept and counted on a re-send too (see
                                     // `repeat` above): a duplicate line in
                                     // quarantine is harmless, a dropped row
                                     // is not.
                                     match set_aside_rejected_lines(dir, &path, &sent, &rejected) {
                                         Ok(_) => {
+                                            record_side_file_counts(
+                                                held_lines,
+                                                bf_lines,
+                                                &mut outcome,
+                                                &mut below_floor_lines,
+                                            );
                                             let lines = rejected.len() as u64;
                                             outcome.lines_set_aside =
                                                 outcome.lines_set_aside.saturating_add(lines);
@@ -3665,6 +3636,10 @@ pub(crate) async fn replay_spill_dir_quiesced(
                                             continue;
                                         }
                                         Err(err) => {
+                                            // Wave 44 H3: roll back every earlier side-file append
+                                            // (`held-*` AND `.below-floor-lines`) before failing
+                                            // the chunk so the next retry never duplicates rows.
+                                            rollback_side_file_appends(&committed);
                                             warn!(
                                                 path = %path.display(),
                                                 status,
@@ -4358,7 +4333,7 @@ pub(crate) async fn replay_spill_dir_quiesced(
             outcome.files_replayed = outcome.files_replayed.saturating_add(1);
         }
         let empty_view = fresh_sink_view(view);
-        match empty_drained_closed_file(&path, &empty_view, label) {
+        match empty_drained_closed_file(&path, &empty_view, label, file_len) {
             EmptyOutcome::Emptied if landed > 0 => {
                 info!(
                     path = %path.display(),
@@ -4546,9 +4521,9 @@ async fn run_replay_loop(dir: PathBuf, url: String, require_upload: bool, policy
         // `tick_replay_held_at`). The quarantine trim below still runs every
         // round. The free-space probe is one `statvfs`, on the blocking pool,
         // and only for the tick policy inside its window.
-        let secs_of_day_ist = tickvault_common::market_hours::now_ist_secs_of_day();
+        let now_utc = chrono::Utc::now().timestamp();
         let free_bytes = if policy.hold == ReplayHold::InSessionUnlessLowDisk
-            && tick_replay_window_at(secs_of_day_ist)
+            && tick_replay_window_at_unix(now_utc)
         {
             let probe_dir = dir.clone();
             tokio::task::spawn_blocking(move || spill_volume_free_bytes(&probe_dir))
@@ -4558,7 +4533,7 @@ async fn run_replay_loop(dir: PathBuf, url: String, require_upload: bool, policy
         } else {
             None
         };
-        let held = replay_held(policy.hold, secs_of_day_ist, || free_bytes);
+        let held = replay_held_at_unix(policy.hold, now_utc, || free_bytes);
         if held && holds_in_session {
             metrics::counter!("tv_depth_spill_replay_held_total").increment(1);
         }
@@ -4687,6 +4662,9 @@ async fn run_replay_loop(dir: PathBuf, url: String, require_upload: bool, policy
                 spill_max_bytes_for_dir(&round_dir),
                 require_upload,
             );
+            if pruned > 0 && is_depth_spill_dir(&round_dir) {
+                crate::depth_persistence::invalidate_depth_spill_held_cache(&round_dir);
+            }
             (outcome, pruned)
         })
         .await;
@@ -5563,24 +5541,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_depth_replay_held_at_covers_08_00_to_the_close_only() {
-        // 2026-10-05: the depth spill replay waits from 08:00 to the close so
-        // it cannot spend the disk burst before the open or compete with live
-        // depth during the session.
-        assert!(!depth_replay_held_at(8 * 3600 - 1), "07:59:59 drains");
-        assert!(depth_replay_held_at(8 * 3600), "08:00 holds");
-        assert!(depth_replay_held_at(8 * 3600 + 30 * 60), "08:30 boot holds");
-        assert!(depth_replay_held_at(12 * 3600), "midday holds");
-        assert!(depth_replay_held_at(56_700 - 1), "15:44:59 holds");
-        assert!(!depth_replay_held_at(56_700), "15:45 drains");
-        assert!(!depth_replay_held_at(17 * 3600), "17:00 drains");
-        assert_eq!(
-            DEPTH_REPLAY_HOLD_END_SECS_OF_DAY_IST,
-            tickvault_common::constants::TICK_PERSIST_END_SECS_OF_DAY_IST
-        );
-    }
-
-    #[test]
     fn test_replay_policy_for_dir_holds_only_the_depth_directory() {
         assert!(is_depth_spill_dir(Path::new(
             crate::depth_persistence::DEPTH_SPILL_DIR
@@ -5606,8 +5566,8 @@ pub(crate) mod tests {
             ReplayHold::InSessionUnlessLowDisk,
         );
         assert!(
-            body.contains("let held = replay_held(policy.hold, secs_of_day_ist, || free_bytes);"),
-            "a held round must consult the policy and the IST window"
+            body.contains("let held = replay_held_at_unix(policy.hold, now_utc, || free_bytes);"),
+            "a held round must consult the policy and the single-timestamp IST window"
         );
         assert!(
             body.contains("tv_depth_spill_replay_held_total"),
@@ -8367,7 +8327,7 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
         note_spill_ack(&path, &view, 0, GOOD_LINE.len() as u64);
         record_resume_offset(&path, GOOD_LINE.len() as u64);
         assert!(matches!(
-            empty_drained_closed_file(&path, &view, "ticks"),
+            empty_drained_closed_file(&path, &view, "ticks", GOOD_LINE.len() as u64),
             EmptyOutcome::Deferred
         ));
         assert_eq!(
@@ -8376,7 +8336,12 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
             "a deferred file keeps its bytes"
         );
         assert!(matches!(
-            empty_drained_closed_file(&path, &confirmed_spill_view(&view), "ticks"),
+            empty_drained_closed_file(
+                &path,
+                &confirmed_spill_view(&view),
+                "ticks",
+                GOOD_LINE.len() as u64
+            ),
             EmptyOutcome::Emptied
         ));
         assert_eq!(std::fs::metadata(&path).expect("meta").len(), 0); // APPROVED: test
@@ -8431,122 +8396,7 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
         );
     }
 
-    #[test]
-    fn test_replay_held_truth_table() {
-        let noon = 12 * 3600;
-        let evening = 17 * 3600;
-        let roomy = || Some(u64::MAX);
-        assert!(
-            !replay_held(ReplayHold::Never, noon, roomy),
-            "an unknown folder is never held"
-        );
-        assert!(!replay_held(ReplayHold::Never, evening, roomy));
-        assert!(replay_held(ReplayHold::InSession, noon, roomy));
-        assert!(!replay_held(ReplayHold::InSession, evening, roomy));
-        assert!(replay_held(ReplayHold::InSessionUnlessLowDisk, noon, roomy));
-        assert!(!replay_held(
-            ReplayHold::InSessionUnlessLowDisk,
-            evening,
-            roomy
-        ));
-    }
-
-    /// Regression (2026-10-26, plan item M1): on 2026-10-26 the tick spill was
-    /// re-posted every 5 minutes from 09:46 to 15:41 IST (2.8 GB of
-    /// minutes-old rows, each an out-of-order rewrite of an hour partition)
-    /// while the disk sat at its 125 MiB/s ceiling. A tick round inside the
-    /// session now waits for the close while the volume has room. Bites: on
-    /// the old policy (`ReplayHold::Never` for ticks) the first assert fails.
-    #[test]
-    fn test_regression_tick_spill_replay_waits_for_the_close_in_session() {
-        let ticks = replay_policy_for_dir(Path::new(crate::tick_persistence::TICK_SPILL_DIR));
-        let noon = 12 * 3600;
-        let free = || Some(175 * 1024 * 1024 * 1024_u64); // 10-26 free space
-        assert!(
-            replay_held(ticks.hold, noon, free),
-            "a tick replay round at noon must wait for the close"
-        );
-        // Window edges: 09:00 held, 08:59:59 and the close replay.
-        assert!(replay_held(
-            ticks.hold,
-            TICK_REPLAY_HOLD_START_SECS_OF_DAY_IST,
-            free
-        ));
-        assert!(!replay_held(
-            ticks.hold,
-            TICK_REPLAY_HOLD_START_SECS_OF_DAY_IST - 1,
-            free
-        ));
-        assert!(!replay_held(
-            ticks.hold,
-            TICK_REPLAY_HOLD_END_SECS_OF_DAY_IST,
-            free
-        ));
-        assert!(replay_held(
-            ticks.hold,
-            TICK_REPLAY_HOLD_END_SECS_OF_DAY_IST - 1,
-            free
-        ));
-    }
-
-    /// The hold never stands between a rescue and a full disk: below the floor
-    /// or with the free space unreadable, the tick round replays in session.
-    #[test]
-    fn test_regression_tick_replay_held_at_replays_when_the_volume_runs_low() {
-        let noon = 12 * 3600;
-        let ticks = ReplayHold::InSessionUnlessLowDisk;
-        assert!(tick_replay_held_at(Some(
-            TICK_REPLAY_IN_SESSION_FREE_FLOOR_BYTES
-        )));
-        assert!(!tick_replay_held_at(Some(
-            TICK_REPLAY_IN_SESSION_FREE_FLOOR_BYTES - 1
-        )));
-        assert!(!tick_replay_held_at(None), "a blind probe replays");
-        assert!(!replay_held(ticks, noon, || Some(1024)));
-        assert!(!replay_held(ticks, noon, || None));
-        // The floor sits above the reserve at which a rescue is refused.
-        assert!(
-            TICK_REPLAY_IN_SESSION_FREE_FLOOR_BYTES
-                > crate::tick_persistence::SPILL_SOFT_CEILING_FREE_RESERVE_BYTES
-        );
-        assert!(tick_replay_window_at(noon));
-        assert!(!tick_replay_window_at(17 * 3600));
-    }
-
-    #[test]
-    fn test_tick_replay_window_at_edges() {
-        assert!(tick_replay_window_at(
-            TICK_REPLAY_HOLD_START_SECS_OF_DAY_IST
-        ));
-        assert!(!tick_replay_window_at(
-            TICK_REPLAY_HOLD_START_SECS_OF_DAY_IST - 1
-        ));
-        assert!(tick_replay_window_at(
-            TICK_REPLAY_HOLD_END_SECS_OF_DAY_IST - 1
-        ));
-        assert!(!tick_replay_window_at(TICK_REPLAY_HOLD_END_SECS_OF_DAY_IST));
-    }
-
-    /// Outside the window the free-space probe is not run at all.
-    #[test]
-    fn test_replay_held_probes_free_space_only_inside_the_tick_window() {
-        let probed = std::cell::Cell::new(false);
-        let probe = || {
-            probed.set(true);
-            Some(u64::MAX)
-        };
-        assert!(!replay_held(
-            ReplayHold::InSessionUnlessLowDisk,
-            17 * 3600,
-            probe
-        ));
-        assert!(!probed.get());
-        assert!(replay_held(ReplayHold::InSession, 12 * 3600, || {
-            probed.set(true);
-            None
-        }));
-        assert!(!probed.get(), "the depth hold never probes the disk");
-    }
+    // Hold-window unit tests moved to `tick_spill_replay/hold_window.rs`.
 
     #[test]
     fn test_top_volume_replay_applies_no_window_filter() {
@@ -9505,14 +9355,7 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
     }
 
     #[test]
-    fn test_tick_replay_window_on_and_inter_chunk_pace_duration() {
-        use chrono::NaiveDate;
-        use tickvault_common::config::{MuhuratTradingEntry, NseHolidayEntry, TradingConfig};
-        use tickvault_common::constants::{
-            MUHURAT_PERSIST_END_SECS_OF_DAY_IST, MUHURAT_PERSIST_START_SECS_OF_DAY_IST,
-        };
-        use tickvault_common::trading_calendar::TradingCalendar;
-
+    fn test_inter_chunk_pace_duration() {
         // inter_chunk_pace_duration: live=true with chunks_posted > 0 paces; 0 or !live does not.
         assert_eq!(inter_chunk_pace_duration(false, 0), None);
         assert_eq!(inter_chunk_pace_duration(false, 1), None);
@@ -9525,98 +9368,6 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
             inter_chunk_pace_duration(true, 5),
             Some(std::time::Duration::from_millis(REPLAY_INTER_CHUNK_PACE_MS))
         );
-
-        let cfg = TradingConfig {
-            market_open_time: "09:00:00".to_owned(),
-            market_close_time: "15:30:00".to_owned(),
-            order_cutoff_time: "15:29:00".to_owned(),
-            data_collection_start: "09:00:00".to_owned(),
-            data_collection_end: "16:00:00".to_owned(),
-            timezone: "Asia/Kolkata".to_owned(),
-            max_orders_per_second: 10,
-            nse_holidays: vec![NseHolidayEntry {
-                date: "2026-10-02".to_owned(),
-                name: "Gandhi Jayanti".to_owned(),
-            }],
-            muhurat_trading_dates: vec![
-                MuhuratTradingEntry {
-                    date: "2026-11-08".to_owned(),
-                    name: "Published Muhurat".to_owned(),
-                    session_start_ist: "18:00".to_owned(),
-                    session_end_ist: "19:15".to_owned(),
-                },
-                MuhuratTradingEntry {
-                    date: "2026-11-15".to_owned(),
-                    name: "Unpublished Muhurat Weekend".to_owned(),
-                    session_start_ist: String::new(),
-                    session_end_ist: String::new(),
-                },
-                MuhuratTradingEntry {
-                    date: "2026-11-10".to_owned(),
-                    name: "Unpublished Muhurat Weekday".to_owned(),
-                    session_start_ist: String::new(),
-                    session_end_ist: String::new(),
-                },
-            ],
-            nse_mock_trading_dates: Vec::new(),
-        };
-        let cal = TradingCalendar::from_config(&cfg).expect("calendar");
-
-        let tuesday = NaiveDate::from_ymd_opt(2026, 10, 6).expect("date");
-        assert!(tick_replay_window_on(None, tuesday, 10 * 3600));
-        assert!(!tick_replay_window_on(None, tuesday, 18 * 3600));
-
-        assert!(tick_replay_window_on(Some(&cal), tuesday, 10 * 3600));
-        assert!(!tick_replay_window_on(Some(&cal), tuesday, 8 * 3600));
-        assert!(!tick_replay_window_on(Some(&cal), tuesday, 16 * 3600));
-
-        let holiday = NaiveDate::from_ymd_opt(2026, 10, 2).expect("date");
-        assert!(!tick_replay_window_on(Some(&cal), holiday, 11 * 3600));
-
-        let saturday = NaiveDate::from_ymd_opt(2026, 10, 3).expect("date");
-        assert!(!tick_replay_window_on(Some(&cal), saturday, 11 * 3600));
-
-        let muhurat_pub = NaiveDate::from_ymd_opt(2026, 11, 8).expect("date");
-        assert!(tick_replay_window_on(
-            Some(&cal),
-            muhurat_pub,
-            18 * 3600 + 30 * 60
-        ));
-        assert!(!tick_replay_window_on(Some(&cal), muhurat_pub, 11 * 3600));
-        assert!(!tick_replay_window_on(Some(&cal), muhurat_pub, 20 * 3600));
-
-        let muhurat_unpub_wknd = NaiveDate::from_ymd_opt(2026, 11, 15).expect("date");
-        assert!(!tick_replay_window_on(
-            Some(&cal),
-            muhurat_unpub_wknd,
-            11 * 3600
-        ));
-        assert!(tick_replay_window_on(
-            Some(&cal),
-            muhurat_unpub_wknd,
-            MUHURAT_PERSIST_START_SECS_OF_DAY_IST + 60,
-        ));
-        assert!(!tick_replay_window_on(
-            Some(&cal),
-            muhurat_unpub_wknd,
-            MUHURAT_PERSIST_END_SECS_OF_DAY_IST + 60,
-        ));
-
-        let muhurat_unpub_wkdy = NaiveDate::from_ymd_opt(2026, 11, 10).expect("date");
-        assert!(tick_replay_window_on(
-            Some(&cal),
-            muhurat_unpub_wkdy,
-            10 * 3600
-        ));
-        assert!(tick_replay_window_on(
-            Some(&cal),
-            muhurat_unpub_wkdy,
-            MUHURAT_PERSIST_START_SECS_OF_DAY_IST + 60,
-        ));
-
-        // Exercise live clock wrapper as well.
-        let _ = tick_replay_window_at(10 * 3600);
-        let _ = tick_replay_window_at(20 * 3600);
     }
 
     #[tokio::test]
@@ -9661,7 +9412,7 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
         // Clean view for empty_drained_closed_file regular vs non-regular checks.
         let clean = test_spill_view();
         assert!(matches!(
-            empty_drained_closed_file(&path, &clean, "ticks"),
+            empty_drained_closed_file(&path, &clean, "ticks", payload.len() as u64),
             EmptyOutcome::Emptied
         ));
         assert_eq!(std::fs::metadata(&path).expect("meta").len(), 0);
@@ -9672,7 +9423,7 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
             // without truncating and is refused by the `is_file()` descriptor check.
             let dev_null = Path::new("/dev/null");
             assert!(matches!(
-                empty_drained_closed_file(dev_null, &clean, "ticks"),
+                empty_drained_closed_file(dev_null, &clean, "ticks", 0),
                 EmptyOutcome::Failed
             ));
 
@@ -9682,7 +9433,7 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
             let link = dir.join("ticks-dhan-2.ilp");
             std::os::unix::fs::symlink(&victim, &link).expect("symlink");
             assert!(matches!(
-                empty_drained_closed_file(&link, &clean, "ticks"),
+                empty_drained_closed_file(&link, &clean, "ticks", 14),
                 EmptyOutcome::Failed
             ));
             assert_eq!(

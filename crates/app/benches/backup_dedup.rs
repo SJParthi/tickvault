@@ -175,6 +175,10 @@ fn bench_backup_dedup(c: &mut Criterion) {
 fn tail_gate() -> Result<(), String> {
     let mut gate = tail_gate::Gate::new("backup_dedup", BUDGET_KEY)?;
     let mut packet = [0u8; FULL_PACKET_BYTES];
+    let mut inactive = BackupDedup::new();
+    gate.case("admit_tick_inactive", |n| {
+        black_box(accept(&mut inactive, &mut packet, n)) == BackupVerdict::NotBackup
+    });
     let mut d = full_dedup();
     gate.case("admit_tick_not_backup", |n| {
         black_box(not_backup(&mut d, &mut packet, n)) == BackupVerdict::NotBackup
@@ -183,11 +187,62 @@ fn tail_gate() -> Result<(), String> {
     gate.case("admit_tick_accept", |n| {
         black_box(accept(&mut d, &mut packet, n)) == BackupVerdict::Accept
     });
+    let mut d = full_dedup();
+    let (pair_samples, pair_off_path) = tail_gate::samples(|n| {
+        let t = tick_for(n, backup_sid((n as usize) % BACKUP_RANK_MAX));
+        let first = admit(&mut d, &mut packet, &t, 0);
+        let second = d.admit_tick(black_box(&t), black_box(&packet[..]), 1, 1_000);
+        black_box(first) == BackupVerdict::Accept
+            && black_box(second) == BackupVerdict::DropIdentical
+    });
     let (mut d, mut seeded_packet) = seeded_dedup(2);
     gate.case("admit_tick_older", |n| {
         black_box(older(&mut d, &mut seeded_packet, n)) == BackupVerdict::DropOlder
     });
-    gate.finish()
+    let ceiling = tail_gate::ceiling_ns(BUDGET_KEY)?;
+    let pair_ceiling = ceiling * 2.0;
+    let pair_p99 = tail_gate::quantile(&pair_samples, 99, 100);
+    let pair_within = tail_gate::within(&pair_samples, pair_ceiling);
+    println!(
+        "backup_dedup/admit_tick_pair: p50 = {:.1} ns/pkt, p99 = {:.1} ns/pkt, \
+         p99.9 = {:.1} ns/pkt, max = {:.1} ns/pkt over {} pairs (2 packets/sample, \
+         one Instant pair per pair); p99 ceiling {ceiling:.0} ns/pkt: {}",
+        tail_gate::quantile(&pair_samples, 1, 2) as f64 / 2.0,
+        pair_p99 as f64 / 2.0,
+        tail_gate::quantile(&pair_samples, 999, 1_000) as f64 / 2.0,
+        pair_samples.last().copied().unwrap_or(0) as f64 / 2.0,
+        pair_samples.len(),
+        if pair_off_path == 0 && pair_within {
+            "PASS"
+        } else {
+            "FAIL"
+        },
+    );
+    let mut pair_failures = Vec::new();
+    if pair_off_path > 0 {
+        pair_failures.push(format!(
+            "admit_tick_pair: {pair_off_path} pairs took another path"
+        ));
+    }
+    if !pair_within {
+        pair_failures.push(format!(
+            "admit_tick_pair p99 {:.1} ns/pkt",
+            pair_p99 as f64 / 2.0
+        ));
+    }
+    let pair_res = if pair_failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "backup_dedup over {ceiling:.0} ns/pkt: {}",
+            pair_failures.join(", ")
+        ))
+    };
+    match (gate.finish(), pair_res) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(a), Ok(())) | (Ok(()), Err(a)) => Err(a),
+        (Err(a), Err(b)) => Err(format!("{a}; {b}")),
+    }
 }
 
 criterion_group!(benches, bench_backup_dedup);

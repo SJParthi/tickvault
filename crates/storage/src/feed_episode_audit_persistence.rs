@@ -190,10 +190,11 @@ pub async fn ensure_feed_episode_audit_table_with(
 /// Builds the ILP-over-HTTP conf string. HTTP (NOT ILP TCP) so every flush
 /// gets a per-request server ACK — a server-side reject (schema drift, DEDUP
 /// violation) surfaces as `Err` instead of a silently empty table (the
-/// 2026-07-05 ws_event_audit lesson).
+/// 2026-07-05 ws_event_audit lesson). PR39: `retry_timeout=0;request_timeout=5000;`
+/// bounds failed flushes to a single bounded request.
 fn episode_ilp_http_conf(config: &QuestDbConfig) -> String {
     format!(
-        "http::addr={}:{};protocol_version=1;",
+        "http::addr={}:{};protocol_version=1;retry_timeout=0;request_timeout=5000;",
         config.host, config.http_port
     )
 }
@@ -549,7 +550,10 @@ mod tests {
             ilp_port: 9009,
         };
         let conf = episode_ilp_http_conf(&cfg);
-        assert_eq!(conf, "http::addr=tv-questdb:9000;protocol_version=1;");
+        assert_eq!(
+            conf,
+            "http::addr=tv-questdb:9000;protocol_version=1;retry_timeout=0;request_timeout=5000;"
+        );
         assert!(
             !conf.contains("9009"),
             "must target the HTTP port, not ILP TCP: {conf}"

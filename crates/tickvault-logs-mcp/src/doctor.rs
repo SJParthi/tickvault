@@ -226,22 +226,77 @@ impl Report {
     }
 }
 
-/// True when `dir` holds a file whose name passes `matches`.
+/// Maximum directory entries inspected by [`dir_has`] so a runaway directory
+/// cannot stall `run_doctor`.
+const MAX_DOCTOR_DIR_ENTRIES: usize = 4_096;
+
+/// Hours of direct `lstat` probes performed before falling back to bounded
+/// `read_dir`, matching `tools::iter_errors_jsonl_files`.
+const DIRECT_PROBE_HOURS: i64 = 48;
+
+/// True when `path` is a regular file (without following symlinks).
+fn is_regular_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+}
+
+/// True when `dir` holds a file whose name passes `matches` (bounded to
+/// [`MAX_DOCTOR_DIR_ENTRIES`] raw `read_dir` entries, including I/O errors).
 fn dir_has(dir: &Path, matches: impl Fn(&str) -> bool) -> bool {
     std::fs::read_dir(dir).is_ok_and(|entries| {
         entries
+            .take(MAX_DOCTOR_DIR_ENTRIES)
             .flatten()
             .any(|e| e.file_name().to_str().is_some_and(&matches))
     })
 }
 
 /// True when the app has written an app log here, so it has run.
-fn app_has_run(logs: &Path) -> bool {
+///
+/// Performs O(1) direct `symlink_metadata` probes for today/yesterday daily
+/// `app.YYYY-MM-DD.log` (and tomorrow UTC for IST ahead of UTC) plus the last
+/// 48 UTC hours of `machine/app.YYYY-MM-DD-HH` before falling back to bounded
+/// `read_dir`, so active logs are never missed in directories exceeding
+/// [`MAX_DOCTOR_DIR_ENTRIES`] files.
+fn app_has_run(logs: &Path, now_utc: chrono::DateTime<chrono::Utc>) -> bool {
+    let machine = logs.join("machine");
+    for days_offset in [0i64, -1, 1] {
+        let day = (now_utc + chrono::Duration::days(days_offset)).format("%Y-%m-%d");
+        let name = format!("app.{day}.log");
+        if is_regular_file(&logs.join(&name)) || is_regular_file(&machine.join(&name)) {
+            return true;
+        }
+    }
+    for hours_ago in 0..DIRECT_PROBE_HOURS {
+        let ts = now_utc - chrono::Duration::hours(hours_ago);
+        let name = format!("app.{}", ts.format("%Y-%m-%d-%H"));
+        if is_regular_file(&machine.join(&name)) {
+            return true;
+        }
+    }
     let daily = |n: &str| n.starts_with("app.") && n.ends_with(".log");
-    dir_has(logs, daily)
-        || dir_has(&logs.join("machine"), |n| {
-            daily(n) || n.starts_with("app.2")
-        })
+    dir_has(logs, daily) || dir_has(&machine, |n| daily(n) || n.starts_with("app.2"))
+}
+
+/// True when the `errors.jsonl` appender has written at least once under
+/// `logs`. Probes bare `errors.jsonl` and the last 48 UTC hours of hourly
+/// `errors.jsonl.YYYY-MM-DD-HH` directly via O(1) `symlink_metadata` before
+/// falling back to bounded `read_dir`.
+fn errors_jsonl_has_written(logs: &Path, now_utc: chrono::DateTime<chrono::Utc>) -> bool {
+    let machine = logs.join("machine");
+    for dir in [&machine, logs] {
+        if is_regular_file(&dir.join("errors.jsonl")) {
+            return true;
+        }
+        for hours_ago in 0..DIRECT_PROBE_HOURS {
+            let ts = now_utc - chrono::Duration::hours(hours_ago);
+            let name = format!("errors.jsonl.{}", ts.format("%Y-%m-%d-%H"));
+            if is_regular_file(&dir.join(&name)) {
+                return true;
+            }
+        }
+    }
+    let is_error_log = |n: &str| n.starts_with("errors.jsonl");
+    dir_has(&machine, is_error_log) || dir_has(logs, is_error_log)
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -306,7 +361,8 @@ fn examine(
         runtime_only: opts.runtime_only,
     };
     let root = &ctx.repo_root;
-    let ran = app_has_run(logs);
+    let now_utc = chrono::DateTime::<chrono::Utc>::from(now);
+    let ran = app_has_run(logs, now_utc);
     // A check made only when its precondition holds.
     let when = |r: &mut Report, met: bool, section, name: &str, ok: &dyn Fn() -> bool| {
         if met {
@@ -400,10 +456,7 @@ fn examine(
         ran,
         "logs",
         "errors.jsonl appender wrote at least once",
-        &|| {
-            let is_error_log = |n: &str| n.starts_with("errors.jsonl");
-            dir_has(&logs.join("machine"), is_error_log) || dir_has(logs, is_error_log)
-        },
+        &|| errors_jsonl_has_written(logs, now_utc),
     );
     when(&mut r, ran, "logs", "errors.summary.md exists", &|| {
         summary.is_some()
@@ -994,6 +1047,84 @@ mod tests {
             read_summary_capped(&fifo).is_err(),
             "FIFO summary must fail immediately via O_NONBLOCK + fstat regular-file check"
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_wave44_dir_has_is_bounded_and_matches_filenames() {
+        assert_eq!(MAX_DOCTOR_DIR_ENTRIES, 4_096);
+        let base =
+            std::env::temp_dir().join(format!("tv-doctor-w44-dirhas-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        assert!(!dir_has(&base, |n| n.starts_with("app.")));
+        std::fs::write(base.join("app.2026-12-26.log"), b"ok\n").unwrap();
+        assert!(dir_has(&base, |n| n.starts_with("app.") && n.ends_with(".log")));
+        assert!(!dir_has(&base, |n| n.starts_with("other.")));
+        assert!(!dir_has(&base.join("nonexistent"), |_| true));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_wave44_doctor_direct_probes_find_active_logs_past_dir_cap_and_reject_symlinks() {
+        use chrono::TimeZone as _;
+
+        let base =
+            std::env::temp_dir().join(format!("tv-doctor-w44-direct-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let machine = base.join("machine");
+        std::fs::create_dir_all(&machine).unwrap();
+
+        // Populate more than MAX_DOCTOR_DIR_ENTRIES unrelated files so bounded
+        // read_dir alone cannot be relied upon to reach active logs.
+        for i in 0..(MAX_DOCTOR_DIR_ENTRIES + 256) {
+            std::fs::write(machine.join(format!("noise-{i:05}.tmp")), b"").unwrap();
+        }
+
+        let now_utc = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 26, 15, 30, 0)
+            .single()
+            .unwrap();
+        assert!(!app_has_run(&base, now_utc));
+        assert!(!errors_jsonl_has_written(&base, now_utc));
+
+        // 1) Hourly app log 47h ago inside flooded `machine/` is found in O(1).
+        let hourly_app = machine.join("app.2026-12-24-16");
+        std::fs::write(&hourly_app, b"ok\n").unwrap();
+        assert!(app_has_run(&base, now_utc));
+        std::fs::remove_file(&hourly_app).unwrap();
+
+        // 2) Yesterday daily app log in top-level `logs/` is found in O(1).
+        let daily_app = base.join("app.2026-12-25.log");
+        std::fs::write(&daily_app, b"ok\n").unwrap();
+        assert!(app_has_run(&base, now_utc));
+        std::fs::remove_file(&daily_app).unwrap();
+
+        // 3) Hourly errors.jsonl inside flooded `machine/` and bare errors.jsonl are found in O(1).
+        let hourly_err = machine.join("errors.jsonl.2026-12-26-15");
+        std::fs::write(&hourly_err, b"{}\n").unwrap();
+        assert!(errors_jsonl_has_written(&base, now_utc));
+        std::fs::remove_file(&hourly_err).unwrap();
+
+        let bare_err = machine.join("errors.jsonl");
+        std::fs::write(&bare_err, b"{}\n").unwrap();
+        assert!(errors_jsonl_has_written(&base, now_utc));
+        std::fs::remove_file(&bare_err).unwrap();
+
+        // 4) Direct probe rejects symlinks and directories (is_regular_file == false).
+        #[cfg(unix)]
+        {
+            let real_file = base.join("real.txt");
+            std::fs::write(&real_file, b"ok\n").unwrap();
+            let sym = base.join("sym.txt");
+            std::os::unix::fs::symlink(&real_file, &sym).unwrap();
+            assert!(is_regular_file(&real_file));
+            assert!(!is_regular_file(&sym));
+            assert!(!is_regular_file(&machine));
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

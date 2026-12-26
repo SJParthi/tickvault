@@ -552,8 +552,14 @@ impl PartitionArchiver {
     ) -> Result<ExportedCsv> {
         crate::off_worker::off_worker(|| std::fs::create_dir_all(&self.temp_dir))
             .context("create archive temp dir")?;
-        let file = crate::off_worker::off_worker(|| std::fs::File::create(&path))
+        let file = crate::off_worker::off_worker(|| create_export_temp_file(&path))
             .context("create archive temp file")?;
+        // Wave 44 H2: armed ONLY after `create_export_temp_file` created a
+        // fresh regular file (never unlinking a refused symlink), and declared
+        // BEFORE `encoder` so drop order closes the fd before unlinking on
+        // ENOSPC in `encoder.finish()`, `writer.flush()`, `metadata()`, empty
+        // body bail, or future cancellation.
+        let mut temp_guard = TempFileGuard::new(path);
         // Review round 2: the compressed stream is SHA-256-hashed as it is
         // written — the digest is the content identity for the S3
         // reuse/conflict decision and travels on the conditional PutObject.
@@ -561,22 +567,27 @@ impl PartitionArchiver {
             Sha256Writer::new(std::io::BufWriter::new(file)),
             Compression::default(),
         );
-        let streamed = self.stream_slices(sqls, deadline, &mut encoder).await;
-        let (counter, csv_bytes) = match streamed {
-            Ok(v) => v,
+        let (counter, csv_bytes) = match self.stream_slices(sqls, deadline, &mut encoder).await {
+            Ok(res) => res,
             Err(err) => {
                 drop(encoder);
-                remove_temp_file(&path);
+                temp_guard.cleanup_off_worker();
                 return Err(err);
             }
         };
-        let digest = crate::off_worker::off_worker(|| {
+        let digest = match crate::off_worker::off_worker(|| {
             let hashing_writer = encoder.finish().context("gzip finish failed")?;
             let (mut writer, digest) = hashing_writer.finish();
             writer.flush().context("temp file flush failed")?;
             drop(writer);
             anyhow::Ok(digest)
-        })?;
+        }) {
+            Ok(digest) => digest,
+            Err(err) => {
+                temp_guard.cleanup_off_worker();
+                return Err(err);
+            }
+        };
         let gzip_sha256_b64 = base64_encode(&digest);
         let gzip_sha256_hex = hex_encode(&digest);
 
@@ -584,12 +595,21 @@ impl PartitionArchiver {
         if records == 0 {
             // Not even the CSV header arrived — an empty body is an export
             // failure, never "0 rows" (audit Rule 11: no false-OK).
-            remove_temp_file(&path);
+            temp_guard.cleanup_off_worker();
             anyhow::bail!("/exp export returned an empty body (no CSV header)");
         }
-        let gzip_bytes = crate::off_worker::off_worker(|| std::fs::metadata(&path))
-            .context("stat archive temp file")?
-            .len();
+        let stat_path = temp_guard.path().to_path_buf();
+        let gzip_bytes =
+            match crate::off_worker::off_worker(|| std::fs::symlink_metadata(&stat_path))
+                .context("stat archive temp file")
+            {
+                Ok(meta) => meta.len(),
+                Err(err) => {
+                    temp_guard.cleanup_off_worker();
+                    return Err(err);
+                }
+            };
+        let path = temp_guard.disarm();
         Ok(ExportedCsv {
             // records − 1 header record = data rows (QuestDB /exp always
             // emits the header record first).
@@ -751,6 +771,85 @@ impl PartitionArchiver {
         *csv_bytes = csv_bytes.saturating_add(bytes.len() as u64);
         crate::off_worker::off_worker(|| encoder.write_all(bytes)).context("gzip write failed")
     }
+}
+
+/// RAII guard that unlinks the temporary `.csv.gz` export file on drop unless
+/// explicitly disarmed right before returning `Ok(ExportedCsv)`. Guarantees
+/// partial files are removed on ENOSPC in `encoder.finish()`, `writer.flush()`,
+/// `symlink_metadata()`, empty-body bail, or async future cancellation without
+/// blocking a Tokio worker thread.
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> &std::path::Path {
+        self.path.as_deref().unwrap_or(std::path::Path::new(""))
+    }
+
+    fn cleanup_off_worker(&mut self) {
+        if let Some(path) = self.path.take() {
+            crate::off_worker::off_worker(|| remove_temp_file(&path));
+        }
+    }
+
+    fn disarm(&mut self) -> PathBuf {
+        self.path.take().unwrap_or_default()
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || remove_temp_file(&path));
+            } else {
+                remove_temp_file(&path);
+            }
+        }
+    }
+}
+
+/// Creates a fresh regular archive export temp file using
+/// `O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK`. Refuses pre-existing symlinks
+/// or non-regular files (never following or unlinking them); unlinks a stale
+/// regular temp file from a prior crash before exclusive creation.
+fn create_export_temp_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => {
+            std::fs::remove_file(path)?;
+        }
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to overwrite non-regular archive temp path {}",
+                    path.display()
+                ),
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("archive temp path {} is not a regular file", path.display()),
+        ));
+    }
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -993,5 +1092,64 @@ mod tests {
         assert!(!order_key_leads_with_ts("TS"));
         assert!(!order_key_leads_with_ts(" ts"));
         assert!(!order_key_leads_with_ts("security_id, ts"));
+    }
+
+    #[test]
+    fn test_temp_file_guard_unlinks_on_drop_and_keeps_on_disarm() {
+        let dir = std::env::temp_dir().join(format!(
+            "tv-sliced-temp-guard-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let dropped = dir.join("dropped.csv.gz");
+        let _f = create_export_temp_file(&dropped).expect("create");
+        {
+            let _guard = TempFileGuard::new(dropped.clone());
+        }
+        assert!(
+            !dropped.exists(),
+            "undisarmed TempFileGuard must unlink partial export temp file on drop"
+        );
+
+        let kept = dir.join("kept.csv.gz");
+        let _f2 = create_export_temp_file(&kept).expect("create kept");
+        let returned = {
+            let mut guard = TempFileGuard::new(kept.clone());
+            guard.disarm()
+        };
+        assert_eq!(returned, kept);
+        assert!(kept.exists(), "disarmed TempFileGuard keeps temp file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_create_export_temp_file_refuses_symlink_without_touching_target() {
+        let dir = std::env::temp_dir().join(format!(
+            "tv-sliced-symlink-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let victim = dir.join("victim.csv");
+        std::fs::write(&victim, b"precious").expect("write victim");
+        let link = dir.join("export.csv.gz");
+        std::os::unix::fs::symlink(&victim, &link).expect("symlink");
+        let err = create_export_temp_file(&link).expect_err("must refuse symlink");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            std::fs::read(&victim).expect("victim intact"),
+            b"precious",
+            "symlink target must remain untouched"
+        );
+        // Stale regular temp file is replaced cleanly.
+        let stale = dir.join("stale.csv.gz");
+        std::fs::write(&stale, b"old-partial").expect("write stale");
+        let mut f = create_export_temp_file(&stale).expect("replace stale regular");
+        f.write_all(b"fresh").expect("write fresh");
+        drop(f);
+        assert_eq!(std::fs::read(&stale).expect("read fresh"), b"fresh");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

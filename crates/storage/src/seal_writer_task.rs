@@ -721,29 +721,17 @@ fn stage_pending_files(dir: &Path) -> Vec<PathBuf> {
             let Some(name) = path.file_name() else {
                 continue;
             };
-            let target = replaying.join(name);
-            if target.exists() {
-                // A same-named leftover is already staged (prior crashed
-                // boot). Keep BOTH: park the live one under a free name
-                // rather than clobbering un-recovered records.
-                let Some(target) = free_path(&replaying, name) else {
+            match rename_to_free_path(&path, &replaying, name) {
+                Ok(_) => any_moved = true,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                     warn!(
                         ?path,
                         "no free staging name for seal file — retried next boot"
                     );
-                    continue;
-                };
-                if let Err(err) = std::fs::rename(&path, &target) {
-                    warn!(?path, ?err, "cannot stage seal file — retried next boot");
-                } else {
-                    any_moved = true;
                 }
-                continue;
-            }
-            if let Err(err) = std::fs::rename(&path, &target) {
-                warn!(?path, ?err, "cannot stage seal file — retried next boot");
-            } else {
-                any_moved = true;
+                Err(err) => {
+                    warn!(?path, ?err, "cannot stage seal file — retried next boot");
+                }
             }
         }
     }
@@ -857,6 +845,7 @@ fn path_is_free(path: &Path) -> bool {
 /// # Complexity
 /// O(copies already present), at most 10,000 + 64 `stat` calls. Cold: once
 /// per staged or archived file.
+#[cfg(test)]
 fn free_path(dir: &Path, name: &std::ffi::OsStr) -> Option<PathBuf> {
     let base = dir.join(name);
     if path_is_free(&base) {
@@ -884,6 +873,58 @@ fn free_path(dir: &Path, name: &std::ffi::OsStr) -> Option<PathBuf> {
             ))
         })
         .find(|candidate| path_is_free(candidate))
+}
+
+/// Atomically renames `src` into `dir` under `name`, or `<name>.<1..9999>`, or
+/// `<name>.overflow.<nanos>`, using `RENAME_NOREPLACE` so concurrent staging
+/// or archiving can never clobber an existing file or dangling symlink
+/// (Wave 44 M2).
+fn rename_to_free_path(src: &Path, dir: &Path, name: &std::ffi::OsStr) -> std::io::Result<PathBuf> {
+    let base = dir.join(name);
+    if path_is_free(&base) {
+        match crate::seal_spill::rename_noreplace(src, &base) {
+            Ok(()) => return Ok(base),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    let stem = name.to_string_lossy().into_owned();
+    // O(1) EXEMPT: bounded probe of a cold directory, once per staged file
+    for suffix in 1..FREE_PATH_NUMBERED_COPIES {
+        let candidate = dir.join(format!("{stem}.{suffix}"));
+        if !path_is_free(&candidate) {
+            continue;
+        }
+        match crate::seal_spill::rename_noreplace(src, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    let first_tag = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
+        });
+    // O(1) EXEMPT: bounded probe of a cold directory, once per staged file
+    for offset in 0..FREE_PATH_OVERFLOW_ATTEMPTS {
+        let candidate = dir.join(format!(
+            "{stem}.overflow.{}",
+            first_tag.wrapping_add(offset)
+        ));
+        if !path_is_free(&candidate) {
+            continue;
+        }
+        match crate::seal_spill::rename_noreplace(src, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("no free path in {dir:?} for {src:?}"),
+    ))
 }
 
 /// What a walk over a staged spill file found besides its good seals.
@@ -1218,15 +1259,9 @@ fn archive_staged(path: &Path, refused: bool) -> std::io::Result<()> {
     let Some(name) = path.file_name() else {
         return Ok(());
     };
-    let Some(target) = free_path(&archive, name) else {
-        // Left in `replaying/`: the caller keeps it staged and retries, so
-        // its seals are never lost to an overwrite.
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            format!("no free archive name for {path:?}"),
-        ));
-    };
-    std::fs::rename(path, &target)?;
+    // Left in `replaying/` on error: the caller keeps it staged and retries, so
+    // its seals are never lost to an overwrite.
+    let target = rename_to_free_path(path, &archive, name)?;
     note_torn_tail(&target);
     crate::seal_spill::sync_directory(&archive)?;
     crate::seal_spill::sync_directory(replaying_dir)?;
@@ -3724,13 +3759,12 @@ fn stage_live_spill_files(spill: &crate::seal_spill::SealSpillWriter, spill_dir:
                 every_rename_ok = false;
                 continue;
             };
-            let Some(target) = free_path(&replaying, name) else {
-                every_rename_ok = false;
-                warn!(?path, "seal replay: no free staging name for a spill file");
-                continue;
-            };
-            match std::fs::rename(path, &target) {
-                Ok(()) => moved += 1,
+            match rename_to_free_path(path, &replaying, name) {
+                Ok(_) => moved += 1,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    every_rename_ok = false;
+                    warn!(?path, "seal replay: no free staging name for a spill file");
+                }
                 Err(err) => {
                     every_rename_ok = false;
                     warn!(?path, ?err, "seal replay: cannot stage a spill file");

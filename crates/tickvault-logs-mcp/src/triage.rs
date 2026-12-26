@@ -74,15 +74,141 @@ pub fn action_for<'a>(rules: &'a str, code: &str) -> Option<&'a str> {
     None
 }
 
-fn append(path: &Path, text: &str) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+#[cfg(unix)]
+fn open_parent_dir_nofollow(path: &Path) -> std::io::Result<(std::fs::File, std::ffi::OsString)> {
+    use std::path::Component;
+
+    let Some(leaf) = path.file_name().filter(|n| !n.is_empty()) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "append path has no leaf filename",
+        ));
+    };
+    let flags = rustix::fs::OFlags::RDONLY
+        | rustix::fs::OFlags::DIRECTORY
+        | rustix::fs::OFlags::NOFOLLOW
+        | rustix::fs::OFlags::CLOEXEC;
+    let dir_mode = rustix::fs::Mode::RWXU
+        | rustix::fs::Mode::RGRP
+        | rustix::fs::Mode::XGRP
+        | rustix::fs::Mode::ROTH
+        | rustix::fs::Mode::XOTH;
+    let mut cur: Option<std::fs::File> = None;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        for comp in parent.components() {
+            match comp {
+                Component::RootDir => {
+                    let fd =
+                        rustix::fs::openat(rustix::fs::CWD, "/", flags, rustix::fs::Mode::empty())
+                            .map_err(std::io::Error::from)?;
+                    cur = Some(std::fs::File::from(fd));
+                }
+                Component::CurDir => {
+                    if cur.is_none() {
+                        let fd = rustix::fs::openat(
+                            rustix::fs::CWD,
+                            ".",
+                            flags,
+                            rustix::fs::Mode::empty(),
+                        )
+                        .map_err(std::io::Error::from)?;
+                        cur = Some(std::fs::File::from(fd));
+                    }
+                }
+                Component::ParentDir => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "append parent path must not contain '..'",
+                    ));
+                }
+                Component::Normal(seg) => {
+                    let open_next = |parent_fd: Option<&std::fs::File>| match parent_fd {
+                        Some(dirfd) => {
+                            rustix::fs::openat(dirfd, seg, flags, rustix::fs::Mode::empty())
+                        }
+                        None => rustix::fs::openat(
+                            rustix::fs::CWD,
+                            seg,
+                            flags,
+                            rustix::fs::Mode::empty(),
+                        ),
+                    };
+                    let fd = match open_next(cur.as_ref()) {
+                        Ok(fd) => fd,
+                        Err(rustix::io::Errno::NOENT) => {
+                            let mk = match cur.as_ref() {
+                                Some(dirfd) => rustix::fs::mkdirat(dirfd, seg, dir_mode),
+                                None => rustix::fs::mkdirat(rustix::fs::CWD, seg, dir_mode),
+                            };
+                            match mk {
+                                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                                Err(errno) => return Err(std::io::Error::from(errno)),
+                            }
+                            open_next(cur.as_ref()).map_err(std::io::Error::from)?
+                        }
+                        Err(errno) => return Err(std::io::Error::from(errno)),
+                    };
+                    cur = Some(std::fs::File::from(fd));
+                }
+                Component::Prefix(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "unsupported path prefix in append parent",
+                    ));
+                }
+            }
+        }
     }
-    std::fs::File::options()
-        .create(true)
-        .append(true)
-        .open(path)?
-        .write_all(text.as_bytes())
+    let dirfd = match cur {
+        Some(fd) => fd,
+        None => {
+            let fd = rustix::fs::openat(rustix::fs::CWD, ".", flags, rustix::fs::Mode::empty())
+                .map_err(std::io::Error::from)?;
+            std::fs::File::from(fd)
+        }
+    };
+    Ok((dirfd, leaf.to_os_string()))
+}
+
+fn append(path: &Path, text: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let mut file = {
+        let (parent_dir, leaf) = open_parent_dir_nofollow(path)?;
+        let file_mode = rustix::fs::Mode::RUSR
+            | rustix::fs::Mode::WUSR
+            | rustix::fs::Mode::RGRP
+            | rustix::fs::Mode::ROTH;
+        let fd = rustix::fs::openat(
+            &parent_dir,
+            &leaf,
+            rustix::fs::OFlags::CREATE
+                | rustix::fs::OFlags::WRONLY
+                | rustix::fs::OFlags::APPEND
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            file_mode,
+        )
+        .map_err(std::io::Error::from)?;
+        std::fs::File::from(fd)
+    };
+    #[cfg(not(unix))]
+    let mut file = {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(path)?
+    };
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to append to non-regular file",
+        ));
+    }
+    file.write_all(text.as_bytes())
 }
 
 /// Maximum bytes read from triage rules or `errors.summary.md` (4 MiB).
@@ -447,6 +573,107 @@ mod tests {
         assert_eq!(code, 1);
         assert!(lines[0].contains("error=summary_unreadable"), "{lines:?}");
         assert!(lines[0].contains("file exceeds cap"), "{lines:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_wave44_triage_append_refuses_symlinks_and_fifos() {
+        let root =
+            std::env::temp_dir().join(format!("tv-triage-w44-append-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1) Regular file append succeeds.
+        let target = root.join("regular.log");
+        append(&target, "first\n").expect("append regular file");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "first\n");
+
+        // 2) Symlink append is refused by O_NOFOLLOW and target stays untouched.
+        let link = root.join("auto-fix.log");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(
+            append(&link, "poison\n").is_err(),
+            "O_NOFOLLOW must refuse appending through a symlink"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "first\n",
+            "symlink target must not be modified"
+        );
+
+        // 3) FIFO append fails immediately via O_NONBLOCK without blocking.
+        let fifo = root.join("auto-fix.fifo");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RWXU,
+            0,
+        )
+        .unwrap();
+        assert!(
+            append(&fifo, "line\n").is_err(),
+            "FIFO append must fail immediately via O_NONBLOCK"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_wave44_triage_append_rejects_reader_present_fifo_and_symlinked_parent() {
+        use std::io::Read as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let root =
+            std::env::temp_dir().join(format!("tv-triage-w44-fifo-reader-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1) Reader-present FIFO: openat(WRONLY|NONBLOCK) succeeds, fstat rejects
+        //    with InvalidInput BEFORE writing any byte.
+        let fifo = root.join("reader-present.fifo");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RWXU,
+            0,
+        )
+        .unwrap();
+        let mut reader = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+            .open(&fifo)
+            .expect("open non-blocking FIFO reader");
+
+        let err = append(&fifo, "must-never-be-written\n")
+            .expect_err("reader-present FIFO must be rejected before write");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let mut buf = [0u8; 64];
+        match reader.read(&mut buf) {
+            Ok(0) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            other => panic!("expected zero bytes written to FIFO, got {other:?}"),
+        }
+
+        // 2) Symlinked parent directory is refused by component-by-component
+        //    openat(DIRECTORY | NOFOLLOW | CLOEXEC) without creating target.
+        let real_dir = root.join("real_dir");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let sym_parent = root.join("sym_parent");
+        std::os::unix::fs::symlink(&real_dir, &sym_parent).unwrap();
+        assert!(
+            append(&sym_parent.join("nested/auto-fix.log"), "poison\n").is_err(),
+            "symlinked parent directory must be refused"
+        );
+        assert!(
+            !real_dir.join("nested").exists(),
+            "symlinked parent traversal must not create directories or files in target"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

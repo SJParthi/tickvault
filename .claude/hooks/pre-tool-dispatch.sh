@@ -15,10 +15,26 @@ fi
 
 HOOKS_DIR="$(dirname "$0")"
 
+# Shared prefixes matching command wrappers (env, command, exec, VAR=val, /path/, \, {)
+# and git global options (-C <dir>, -C<dir>, -c <k=v>, --git-dir=..., etc.) before subcommands.
+WRAP_PREFIX='((([^[:space:]]*/)|\\)?(env|command|exec)([[:space:]]+(-[uCa][[:space:]]*("[^"]*"|'\''[^'\'']*'\''|[^[:space:]]+)|--[a-z-]+(=("[^"]*"|'\''[^'\'']*'\''|[^[:space:]]+))?|-[A-Za-z]+|--))*[[:space:]]+|[A-Za-z_][A-Za-z0-9_]*=("[^"]*"|'\''[^'\'']*'\''|[^[:space:]"'\'']+)*[[:space:]]+)*(([^[:space:]]*/)|\\)?'
+CMD_PREFIX="(^|[;&|({])[[:space:]]*${WRAP_PREFIX}"
+GIT_GLOBAL_OPTS='([[:space:]]+(-[Cc][[:space:]]*("[^"]*"|'\''[^'\'']*'\''|[^[:space:]"'\'']+)+|--(git-dir|work-tree|namespace|super-prefix)(=|[[:space:]]+)("[^"]*"|'\''[^'\'']*'\''|[^[:space:]"'\'']+)+|--[a-z-]+(=("[^"]*"|'\''[^'\'']*'\''|[^[:space:]"'\'']+)+)?|-[pP]))*'
+GH_API_MERGE_RE='(pulls/[0-9]+/merge|([^A-Za-z0-9_]|^)mergePullRequest([^A-Za-z0-9_]|$))'
+GH_API_PR_URL_RE='repos/[^[:space:]"'\''?]+/pulls([[:space:]"'\''?]|$)'
+GH_API_PR_GQL_RE='([^A-Za-z0-9_]|^)createPullRequest([^A-Za-z0-9_]|$)'
+GH_API_WRITE_RE='(-X[[:space:]]*['"'"'"]?POST['"'"'"]?|--method[[:space:]=]+['"'"'"]?POST['"'"'"]?|(^|[[:space:]])(-[fF]|--field|--raw-field|--input)([[:space:]=]|$))'
+
 # SAFETY: Block compound commands that chain gated operations.
 # e.g., "git commit -m msg && git push" would only gate the first operation.
 # Each gated command must be a separate tool call.
-if echo "$COMMAND" | grep -qE '(&&|\|\||;)\s*(git (commit|push)|gh pr (create|merge))'; then
+COMPOUND_GATED_RE="(&&|\\|\\||;)[[:space:]]*([({][[:space:]]*)*${WRAP_PREFIX}(git${GIT_GLOBAL_OPTS}[[:space:]]+(commit|push)([[:space:];&|)}]|\$)|gh[[:space:]]+pr[[:space:]]+(create|merge)([[:space:];&|)}]|\$))"
+COMPOUND_GH_API_RE="(&&|\\|\\||;)[[:space:]]*([({][[:space:]]*)*${WRAP_PREFIX}gh[[:space:]]+api([[:space:];&|)}]|\$)"
+if echo "$COMMAND" | grep -qE "$COMPOUND_GATED_RE" \
+   || (echo "$COMMAND" | grep -qE "$COMPOUND_GH_API_RE" \
+       && (echo "$COMMAND" | grep -qE "$GH_API_MERGE_RE" \
+           || echo "$COMMAND" | grep -qE "$GH_API_PR_GQL_RE" \
+           || (echo "$COMMAND" | grep -qE "$GH_API_PR_URL_RE" && echo "$COMMAND" | grep -qE "$GH_API_WRITE_RE"))); then
   echo "BLOCKED: Compound command detected with gated operations." >&2
   echo "Each git commit, git push, gh pr create, gh pr merge must be a separate command." >&2
   exit 2
@@ -65,22 +81,32 @@ fi
 # commands), so such a commit pays one extra gate run. That is wasted time, never
 # a wrong answer, and it fails in the safe direction — a redundant check rather
 # than a skipped one.
-if echo "$COMMAND" | grep -q 'git commit' && echo "$COMMAND" | grep -q 'git push'; then
+GIT_COMMIT_RE="${CMD_PREFIX}git${GIT_GLOBAL_OPTS}[[:space:]]+commit([[:space:];&|)}]|\$)"
+GIT_PUSH_RE="${CMD_PREFIX}git${GIT_GLOBAL_OPTS}[[:space:]]+push([[:space:];&|)}]|\$)"
+GH_PR_MERGE_RE="${CMD_PREFIX}gh[[:space:]]+pr[[:space:]]+merge([[:space:];&|)}]|\$)"
+GH_PR_CREATE_RE="${CMD_PREFIX}gh[[:space:]]+pr[[:space:]]+create([[:space:];&|)}]|\$)"
+GH_API_RE="${CMD_PREFIX}gh[[:space:]]+api([[:space:];&|)}]|\$)"
+
+if echo "$COMMAND" | grep -qE "$GIT_COMMIT_RE" && echo "$COMMAND" | grep -qE "$GIT_PUSH_RE"; then
   echo "$INPUT" | "$HOOKS_DIR/pre-commit-gate.sh" || exit 2
   echo "$INPUT" | "$HOOKS_DIR/pre-push-gate.sh" || exit 2
   exit 0
 fi
 
-if echo "$COMMAND" | grep -qE '^\s*gh\s+pr\s+merge'; then
+if echo "$COMMAND" | grep -qE "$GH_PR_MERGE_RE" \
+   || (echo "$COMMAND" | grep -qE "$GH_API_RE" && echo "$COMMAND" | grep -qE "$GH_API_MERGE_RE"); then
   echo "$INPUT" | "$HOOKS_DIR/pre-merge-gate.sh"
   exit $?
-elif echo "$COMMAND" | grep -qE '^\s*gh\s+pr\s+create'; then
+elif echo "$COMMAND" | grep -qE "$GH_PR_CREATE_RE" \
+   || (echo "$COMMAND" | grep -qE "$GH_API_RE" \
+       && (echo "$COMMAND" | grep -qE "$GH_API_PR_GQL_RE" \
+           || (echo "$COMMAND" | grep -qE "$GH_API_PR_URL_RE" && echo "$COMMAND" | grep -qE "$GH_API_WRITE_RE"))); then
   echo "$INPUT" | "$HOOKS_DIR/pre-pr-gate.sh"
   exit $?
-elif echo "$COMMAND" | grep -q 'git push'; then
+elif echo "$COMMAND" | grep -qE "$GIT_PUSH_RE"; then
   echo "$INPUT" | "$HOOKS_DIR/pre-push-gate.sh"
   exit $?
-elif echo "$COMMAND" | grep -q 'git commit'; then
+elif echo "$COMMAND" | grep -qE "$GIT_COMMIT_RE"; then
   echo "$INPUT" | "$HOOKS_DIR/pre-commit-gate.sh"
   exit $?
 fi

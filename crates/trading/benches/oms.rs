@@ -235,13 +235,29 @@ fn oms_tail_gate() -> Result<(), String> {
                 let (from, to) = VALID_TRANSITIONS[(n as usize) % VALID_TRANSITIONS.len()];
                 black_box(is_valid_transition(black_box(from), black_box(to)))
             });
-            gate.case("invalid_transition", |_| {
+            if let Err(err) = gate.finish() {
+                failures.push(err);
+            }
+        }
+        Err(err) => failures.push(err),
+    }
+
+    match tail_gate::Gate::new("oms_invalid_transition", "oms_invalid_transition") {
+        Ok(mut invalid_gate) => {
+            const TERMINAL_STATES: [OrderStatus; 4] = [
+                OrderStatus::Traded,
+                OrderStatus::Rejected,
+                OrderStatus::Cancelled,
+                OrderStatus::Expired,
+            ];
+            invalid_gate.case("invalid_transition", |n| {
+                let from = TERMINAL_STATES[(n as usize) & 3];
                 !black_box(is_valid_transition(
-                    black_box(OrderStatus::Traded),
+                    black_box(from),
                     black_box(OrderStatus::Pending),
                 ))
             });
-            if let Err(err) = gate.finish() {
+            if let Err(err) = invalid_gate.finish() {
                 failures.push(err);
             }
         }

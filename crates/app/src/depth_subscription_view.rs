@@ -79,13 +79,12 @@
 //! reader auditing "did the heaviest contract get a socket?" is therefore
 //! never told yes when the answer was no.
 
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use tickvault_core::parser::depth::DepthFeedKind;
 
+use ahash::{AHashMap, AHashSet};
 use arc_swap::ArcSwap;
 use tickvault_common::types::ExchangeSegment;
+use tickvault_core::parser::depth::DepthFeedKind;
 
 /// The I-P1-11 composite key. `security_id` ALONE is not unique — Dhan reuses
 /// the same numeric id across segments — so the set is keyed on the pair, and
@@ -157,36 +156,46 @@ pub const MAX_DEPTH_HELD_TODAY: usize = 4096;
 /// Counts keys refused by [`MAX_DEPTH_HELD_TODAY`]. Local `/metrics` only.
 pub const HELD_TODAY_REFUSED_COUNTER: &str = "tv_depth_view_held_today_refused_total";
 
-/// One pool's published set, plus the two-slot view over both pools.
+/// Single atomic snapshot of all hot-path depth subscription state.
 ///
-/// Cloned by `Arc` at the boot site: the two steering loops each hold a handle
-/// and write their own slot, the drain holds a handle and only reads.
+/// Published as a single [`ArcSwap`] pointer swap under `publish_lock` so
+/// [`DepthSubscriptionView::classify_raw`], [`DepthSubscriptionView::is_subscribed`],
+/// [`DepthSubscriptionView::may_already_be_streaming`], and
+/// [`DepthSubscriptionView::published_counts`] each perform ONE lock-free
+/// `ArcSwap::load()` with zero cross-field tears and `ahash` probes.
+#[derive(Debug, Default)]
+struct DepthViewSnapshot {
+    /// What the five depth-20 sockets hold.
+    depth20: AHashSet<Key>,
+    /// What the five depth-200 sockets hold.
+    depth200: AHashSet<Key>,
+    /// Instruments that LEFT either slot at a publish, stamped with the epoch
+    /// seconds of that publish. Bounded by [`MAX_DROPPED_TRACKED`] and evicted
+    /// after [`DROPPED_RETENTION_SECS`].
+    dropped: AHashMap<Key, i64>,
+    /// Set by the first publish. Before it, every classification is `Unknown`.
+    published_once: bool,
+    /// Epoch seconds of the LAST publish by either pool.
+    last_publish_secs: i64,
+}
+
+/// Tear-free snapshot view over both depth pools.
+///
+/// Cloned by `Arc` at the boot site: the steering loop publishes atomic
+/// snapshots once a minute, and the frame drain reads via one lock-free
+/// `ArcSwap::load()` per depth packet.
 #[derive(Debug, Default)]
 pub struct DepthSubscriptionView {
-    /// What the five depth-20 sockets hold. Written ONLY by the depth-20
-    /// tracking loop.
-    depth20: ArcSwap<HashSet<Key>>,
-    /// What the five depth-200 sockets hold. Written ONLY by the depth-200
-    /// rebalance loop.
-    depth200: ArcSwap<HashSet<Key>>,
-    /// Instruments that LEFT either slot at a publish, stamped with the epoch
-    /// seconds of that publish. The drain's ghost detector reads it; only the
-    /// two publishers write it. Bounded by [`MAX_DROPPED_TRACKED`] and evicted
-    /// after [`DROPPED_RETENTION_SECS`].
-    dropped: ArcSwap<HashMap<Key, i64>>,
-    /// Set by the first publish. Before it, every classification is `Unknown`:
-    /// the boot dial fills sockets before either loop has published, and a
-    /// detector that read that window as "ghost" would send repeat unsubscribes on healthy sockets.
-    published_once: AtomicBool,
-    /// Epoch seconds of the LAST publish by either pool. A ghost verdict is
-    /// refused when the frame's clock has run more than
-    /// [`GHOST_VERDICT_MAX_PUBLISH_AGE_SECS`] past it — see that constant.
-    last_publish_secs: std::sync::atomic::AtomicI64,
+    /// Single tear-free snapshot read on the hot path.
+    snapshot: ArcSwap<DepthViewSnapshot>,
+    /// Serialises cold per-minute publishes so read-modify-swap on `snapshot`
+    /// never races or loses drops even across concurrent publishers.
+    publish_lock: std::sync::Mutex<()>,
     /// Every contract either pool held at ANY publish during the current IST
     /// day. Read once, after close, by the option cross-verification pass
     /// (`no-rest-except-live-feed-2026-06-27.md` §12.15.6). Written only on
-    /// the two once-a-minute publishes, so a `Mutex` costs nothing on a hot
-    /// path; bounded by [`MAX_DEPTH_HELD_TODAY`].
+    /// the once-a-minute publish, so a `Mutex` costs nothing on a hot path;
+    /// bounded by [`MAX_DEPTH_HELD_TODAY`].
     held_today: std::sync::Mutex<HeldToday>,
     /// Where the held-today set is persisted, once
     /// [`Self::enable_held_today_persistence`] has run. Unset (the default,
@@ -199,12 +208,71 @@ pub struct DepthSubscriptionView {
 struct HeldToday {
     /// IST day number (days since the epoch, IST) the set belongs to.
     ist_day: i64,
-    keys: HashSet<Key>,
+    keys: AHashSet<Key>,
     /// Latched once a refusal has been logged this IST day, so a full set
     /// logs once per day rather than on every per-minute publish.
     refusal_logged: bool,
     /// Latched once a persist failure has been logged this IST day.
     persist_failure_logged: bool,
+}
+
+/// Builds the next retained/dropped map from `current_dropped`, evicting aged
+/// entries and keys now held (`is_reheld`), then stamping every key in
+/// `departures` with `now_secs` (newer-drop-wins, fail-closed at
+/// [`MAX_DROPPED_TRACKED`]). Pure; returns `(next_dropped, refused_count)`.
+// O(1) EXEMPT: cold per-minute steering path, bounded by the pool budgets
+// (<= 250 + <= 5 held) and MAX_DROPPED_TRACKED; the hot-path reader is O(1).
+fn build_dropped_map(
+    current_dropped: &AHashMap<Key, i64>,
+    departures: impl Iterator<Item = Key>,
+    is_reheld: impl Fn(&Key) -> bool,
+    now_secs: i64,
+) -> (AHashMap<Key, i64>, u64) {
+    let mut map: AHashMap<Key, i64> = AHashMap::with_capacity(
+        current_dropped
+            .len()
+            .saturating_add(32)
+            .min(MAX_DROPPED_TRACKED),
+    );
+    for (key, dropped_at) in current_dropped {
+        // Evict what has aged out, and forget a drop that a later publish
+        // re-held: `classify_raw` checks held first, so this is hygiene rather
+        // than correctness, keeping the map's size honest.
+        if now_secs.saturating_sub(*dropped_at) < DROPPED_RETENTION_SECS && !is_reheld(key) {
+            map.insert(*key, *dropped_at);
+        }
+    }
+    let mut refused: u64 = 0;
+    for key in departures {
+        // The NEWER drop wins. Refreshing an existing stamp never grows the
+        // map, so the cap below is only consulted for a NEW key.
+        if let Some(stamp) = map.get_mut(&key) {
+            *stamp = now_secs;
+            continue;
+        }
+        if map.len() >= MAX_DROPPED_TRACKED {
+            refused = refused.saturating_add(1);
+            continue;
+        }
+        map.insert(key, now_secs);
+    }
+    (map, refused)
+}
+
+/// Emits the refusal counter and one warning when `build_dropped_map` hit
+/// [`MAX_DROPPED_TRACKED`]. Called OUTSIDE `publish_lock`.
+fn report_dropped_refused(refused: u64, tracked: usize) {
+    if refused > 0 {
+        metrics::counter!(DROPPED_REFUSED_COUNTER).increment(refused);
+        tracing::warn!(
+            code = tickvault_common::error_code::ErrorCode::WsGapSubscriptionBatching.code_str(),
+            source = "dropped_map_full",
+            refused,
+            tracked,
+            cap = MAX_DROPPED_TRACKED,
+            "depth view dropped map is full; these instruments are not remembered and can never read as ghost (fail-closed: nothing sent on a guess)"
+        );
+    }
 }
 
 impl DepthSubscriptionView {
@@ -213,6 +281,52 @@ impl DepthSubscriptionView {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Atomically publishes BOTH depth-20 and depth-200 held sets in a single
+    /// [`DepthViewSnapshot`] swap stamped at `now_secs`.
+    ///
+    /// Preferred by `depth_rebalance::publish_depth_subscriptions`: updates
+    /// both pools, the `dropped` map, `published_once`, and `last_publish_secs`
+    /// in ONE `ArcSwap::store` with zero intermediate cross-pool tear and zero
+    /// cloning of either held set.
+    pub fn publish_both_at<I20, I200>(&self, depth20: I20, depth200: I200, now_secs: i64)
+    where
+        I20: IntoIterator<Item = (u64, ExchangeSegment)>,
+        I200: IntoIterator<Item = (u64, ExchangeSegment)>,
+    {
+        let next20 = Self::collect(depth20);
+        let next200 = Self::collect(depth200);
+        self.accumulate_held_today_iter(next20.iter().chain(next200.iter()).copied(), now_secs);
+        let (refused, tracked) = {
+            let _guard = self
+                .publish_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current = self.snapshot.load();
+            let departures = current
+                .depth20
+                .iter()
+                .filter(|k| !next20.contains(*k))
+                .chain(current.depth200.iter().filter(|k| !next200.contains(*k)))
+                .copied();
+            let (dropped, refused) = build_dropped_map(
+                &current.dropped,
+                departures,
+                |k| next20.contains(k) || next200.contains(k),
+                now_secs,
+            );
+            let tracked = dropped.len();
+            self.snapshot.store(Arc::new(DepthViewSnapshot {
+                depth20: next20,
+                depth200: next200,
+                dropped,
+                published_once: true,
+                last_publish_secs: now_secs,
+            }));
+            (refused, tracked)
+        };
+        report_dropped_refused(refused, tracked);
     }
 
     /// Replaces the depth-20 slot with what that pool now holds.
@@ -234,10 +348,31 @@ impl DepthSubscriptionView {
         I: IntoIterator<Item = (u64, ExchangeSegment)>,
     {
         let next = Self::collect(held);
-        let previous = self.depth20.load_full();
-        self.accumulate_held_today(&next, now_secs);
-        let _refused = self.record_dropped(&previous, &next, now_secs);
-        self.depth20.store(Arc::new(next));
+        self.accumulate_held_today_iter(next.iter().copied(), now_secs);
+        let (refused, tracked) = {
+            let _guard = self
+                .publish_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current = self.snapshot.load();
+            let departures = current
+                .depth20
+                .iter()
+                .filter(|k| !next.contains(*k))
+                .copied();
+            let (dropped, refused) =
+                build_dropped_map(&current.dropped, departures, |k| next.contains(k), now_secs);
+            let tracked = dropped.len();
+            self.snapshot.store(Arc::new(DepthViewSnapshot {
+                depth20: next,
+                depth200: current.depth200.clone(),
+                dropped,
+                published_once: true,
+                last_publish_secs: now_secs,
+            }));
+            (refused, tracked)
+        };
+        report_dropped_refused(refused, tracked);
     }
 
     /// Replaces the depth-200 slot with what that pool now holds.
@@ -254,10 +389,31 @@ impl DepthSubscriptionView {
         I: IntoIterator<Item = (u64, ExchangeSegment)>,
     {
         let next = Self::collect(held);
-        let previous = self.depth200.load_full();
-        self.accumulate_held_today(&next, now_secs);
-        let _refused = self.record_dropped(&previous, &next, now_secs);
-        self.depth200.store(Arc::new(next));
+        self.accumulate_held_today_iter(next.iter().copied(), now_secs);
+        let (refused, tracked) = {
+            let _guard = self
+                .publish_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current = self.snapshot.load();
+            let departures = current
+                .depth200
+                .iter()
+                .filter(|k| !next.contains(*k))
+                .copied();
+            let (dropped, refused) =
+                build_dropped_map(&current.dropped, departures, |k| next.contains(k), now_secs);
+            let tracked = dropped.len();
+            self.snapshot.store(Arc::new(DepthViewSnapshot {
+                depth20: current.depth20.clone(),
+                depth200: next,
+                dropped,
+                published_once: true,
+                last_publish_secs: now_secs,
+            }));
+            (refused, tracked)
+        };
+        report_dropped_refused(refused, tracked);
     }
 
     /// IST day number for an epoch-seconds instant.
@@ -268,8 +424,8 @@ impl DepthSubscriptionView {
     }
 
     /// Unions one publish into the day-scoped held-today set, resetting it
-    /// when the IST day changes. O(|next|), once a minute per pool.
-    fn accumulate_held_today(&self, next: &HashSet<Key>, now_secs: i64) {
+    /// when the IST day changes. O(|next|), once a minute.
+    fn accumulate_held_today_iter(&self, keys: impl Iterator<Item = Key>, now_secs: i64) {
         let day = Self::ist_day_of(now_secs);
         let mut guard = self
             .held_today
@@ -283,15 +439,15 @@ impl DepthSubscriptionView {
         }
         let mut refused: u64 = 0;
         let mut inserted = false;
-        for key in next {
-            if guard.keys.contains(key) {
+        for key in keys {
+            if guard.keys.contains(&key) {
                 continue;
             }
             if guard.keys.len() >= MAX_DEPTH_HELD_TODAY {
                 refused = refused.saturating_add(1);
                 continue;
             }
-            guard.keys.insert(*key);
+            guard.keys.insert(key);
             inserted = true;
         }
         let first_refusal_today = refused > 0 && !guard.refusal_logged;
@@ -427,7 +583,7 @@ impl DepthSubscriptionView {
         out
     }
 
-    fn collect<I>(held: I) -> HashSet<Key>
+    fn collect<I>(held: I) -> AHashSet<Key>
     where
         I: IntoIterator<Item = (u64, ExchangeSegment)>,
     {
@@ -438,18 +594,18 @@ impl DepthSubscriptionView {
 
     /// Whether this instrument holds a depth subscription on EITHER pool.
     ///
-    /// O(1): two lock-free loads and at most two hash probes. This is the call
-    /// that sits on the snapshot path.
+    /// O(1): one lock-free `ArcSwap::load()` and at most two `ahash` probes.
     // WIRING-EXEMPT: the READER lands with the drain's snapshot arm, which is
     // the next change. It is written and tested here rather than there because
     // the PUBLISH half has to exist first -- a snapshot arm that reads an
     // unpublished view would record `subscribed = false` for every row, which
-    // is the exact lie this module was built to prevent. The two publishers
-    // above ARE wired, so the dormant surface is one accessor, not a subsystem.
+    // is the exact lie this module was built to prevent. The publishers above
+    // ARE wired, so the dormant surface is one accessor, not a subsystem.
     #[must_use]
     pub fn is_subscribed(&self, security_id: u64, segment: ExchangeSegment) -> bool {
+        let snap = self.snapshot.load();
         let key = (security_id, segment.binary_code());
-        self.depth20.load().contains(&key) || self.depth200.load().contains(&key)
+        snap.depth20.contains(&key) || snap.depth200.contains(&key)
     }
 
     /// How many instruments each pool last published, as `(depth20, depth200)`.
@@ -460,12 +616,15 @@ impl DepthSubscriptionView {
     /// the state an operator needs to see.
     #[must_use]
     pub fn published_counts(&self) -> (usize, usize) {
-        (self.depth20.load().len(), self.depth200.load().len())
+        let snap = self.snapshot.load();
+        (snap.depth20.len(), snap.depth200.len())
     }
+
     /// Classifies one depth packet's instrument against what the pools hold,
     /// for the ghost-instrument detector on the drain.
     ///
-    /// O(1): two lock-free loads, at most three hash probes, no allocation.
+    /// O(1): ONE lock-free `ArcSwap::load()`, at most three `ahash` probes,
+    /// tear-free across all fields, and zero allocation.
     /// Reads the segment as its wire byte so the drain never has to map it to
     /// an enum first. `now_secs` is the frame's receipt clock in epoch seconds.
     #[must_use]
@@ -475,17 +634,15 @@ impl DepthSubscriptionView {
         segment_code: u8,
         now_secs: i64,
     ) -> DepthFrameClass {
-        if !self
-            .published_once
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+        let snap = self.snapshot.load();
+        if !snap.published_once {
             return DepthFrameClass::Unknown;
         }
         let key = (security_id, segment_code);
-        if self.depth20.load().contains(&key) || self.depth200.load().contains(&key) {
+        if snap.depth20.contains(&key) || snap.depth200.contains(&key) {
             return DepthFrameClass::Held;
         }
-        match self.dropped.load().get(&key) {
+        match snap.dropped.get(&key) {
             Some(dropped_at) if now_secs.saturating_sub(*dropped_at) < GHOST_GRACE_SECS => {
                 DepthFrameClass::RecentlyDropped
             }
@@ -499,10 +656,8 @@ impl DepthSubscriptionView {
             // clock nobody has confirmed. Found by the 2026-09-08 hostile
             // sweep (finding #21).
             Some(_)
-                if now_secs.saturating_sub(
-                    self.last_publish_secs
-                        .load(std::sync::atomic::Ordering::Acquire),
-                ) > GHOST_VERDICT_MAX_PUBLISH_AGE_SECS =>
+                if now_secs.saturating_sub(snap.last_publish_secs)
+                    > GHOST_VERDICT_MAX_PUBLISH_AGE_SECS =>
             {
                 DepthFrameClass::Unknown
             }
@@ -518,36 +673,8 @@ impl DepthSubscriptionView {
     /// from answers the stamp of a fresh subscribe on a DIFFERENT socket, at a
     /// fabricated ~0 ms.
     ///
-    /// ⚠ This exists because using [`Self::classify_raw`] for the same job was
-    /// MEASURED to disable one pool outright (2026-09-11, two independent
-    /// agents, from different directions). `classify_raw` answers `Held` from
-    /// the UNION of both pools — and both boards are cut from ONE
-    /// volume-ordered slice, so depth-200's entry set (top 5 distinct
-    /// underlyings) is by construction almost always inside depth-20's top
-    /// 250. Roughly **19 of every 20 depth-200 stamps** were refused as
-    /// "already held" while `arrived` and `silent_window` read healthy: the
-    /// same false-OK shape as the fabricated zero it replaced, one level up.
-    /// The docblock calling that over-refusal "harmless" was wrong — it was
-    /// TOTAL for one pool.
-    ///
-    /// So the held check is PER POOL. The dropped check deliberately is not:
-    /// a drop is recorded without the pool that made it, and a contract still
-    /// streaming after an ignored unsubscribe is unsafe to measure whichever
-    /// pool dropped it.
-    ///
-    /// **HONEST LIMIT — the ghost tail outlives this answer.** The dropped map
-    /// evicts at [`DROPPED_RETENTION_SECS`], and a socket that reaches its
-    /// ghost-resend session ceiling (a redial ceiling until 2026-10-01) stands
-    /// down and lets the contract stream
-    /// for the REST OF THE SESSION (measured 2026-09-10 and 2026-09-11:
-    /// redials exhausted ~10:21–10:46 IST, ghosts continuing ~5 h). Past that
-    /// retention this returns `false` and the fabricated zero is reachable
-    /// again. Closing it needs state this process does not keep — the socket
-    /// index in the stamp key, or a longer-lived "known ghosting" set — and is
-    /// RECORDED rather than guessed at a third time.
-    ///
-    /// O(1): one `Acquire` load, one `ArcSwap` load per side, one set probe
-    /// and one map probe. No allocation. Steering task only, never the drain.
+    /// O(1): ONE lock-free `ArcSwap::load()`, one `ahash` set probe, and one
+    /// `ahash` map probe. Tear-free, zero allocation.
     #[must_use]
     pub fn may_already_be_streaming(
         &self,
@@ -556,22 +683,20 @@ impl DepthSubscriptionView {
         pool: DepthFeedKind,
         now_secs: i64,
     ) -> bool {
-        if !self
-            .published_once
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+        let snap = self.snapshot.load();
+        if !snap.published_once {
             return false;
         }
         let key = (security_id, segment_code);
         let held_here = match pool {
-            DepthFeedKind::Twenty => self.depth20.load().contains(&key),
-            DepthFeedKind::TwoHundred => self.depth200.load().contains(&key),
+            DepthFeedKind::Twenty => snap.depth20.contains(&key),
+            DepthFeedKind::TwoHundred => snap.depth200.contains(&key),
         };
         if held_here {
             return true;
         }
         matches!(
-            self.dropped.load().get(&key),
+            snap.dropped.get(&key),
             Some(dropped_at) if now_secs.saturating_sub(*dropped_at) < DROPPED_RETENTION_SECS
         )
     }
@@ -580,106 +705,33 @@ impl DepthSubscriptionView {
     /// and the boot log; bounded by [`MAX_DROPPED_TRACKED`].
     #[must_use]
     pub fn dropped_count(&self) -> usize {
-        self.dropped.load().len()
+        self.snapshot.load().dropped.len()
     }
 
-    /// Records every instrument that LEFT a slot at this publish, stamped with
-    /// `now_secs`, and evicts entries older than [`DROPPED_RETENTION_SECS`].
-    ///
-    /// O(old + dropped) per publish — the previous set and the retained map are
-    /// both walked once. Cold: once a minute per pool on the steering task,
-    /// bounded by the pool budgets and [`MAX_DROPPED_TRACKED`]. The READ side
-    /// (`classify_raw`) stays O(1).
-    ///
-    /// Returns the number of keys REFUSED by the cap. That count is what the
-    /// counter reports and what the tests assert on: a `metrics::counter!` is
-    /// process-global and cannot be read back, so a return value is the only
-    /// way to pin "one increment per KEY" rather than one per publish.
-    // O(1) EXEMPT: cold per-minute steering path, bounded by the pool budgets
-    // (≤ 250 + ≤ 5 held) and MAX_DROPPED_TRACKED; the hot-path reader is O(1).
-    fn record_dropped(&self, previous: &HashSet<Key>, next: &HashSet<Key>, now_secs: i64) -> u64 {
-        let current = self.dropped.load();
-        let mut map: HashMap<Key, i64> = HashMap::with_capacity(
-            current
-                .len()
-                .saturating_add(previous.len())
-                .min(MAX_DROPPED_TRACKED),
-        );
-        for (key, dropped_at) in current.iter() {
-            // Evict what has aged out, and forget a drop that a later publish
-            // re-held (it is in `next`): `classify_raw` checks held first, so
-            // this is hygiene rather than correctness, but it keeps the map's
-            // size honest.
-            if now_secs.saturating_sub(*dropped_at) < DROPPED_RETENTION_SECS && !next.contains(key)
-            {
-                map.insert(*key, *dropped_at);
-            }
-        }
-        let mut refused: u64 = 0;
-        for key in previous.iter() {
-            if next.contains(key) {
-                continue;
-            }
-            // The NEWER drop wins. A contract can sit in BOTH pools (the top
-            // five are normally inside the top 250): depth-20 drops it at T,
-            // depth-200 drops it at T+300. Keeping the T stamp made the first
-            // frames after the SECOND unsubscribe read as ghosts — the grace
-            // had long elapsed against a drop that was not the one the socket
-            // was still honouring — and redialled a healthy socket. Found by
-            // the 2026-09-08 hostile sweep. Overwriting never grows the map,
-            // so the cap below is only consulted for a NEW key.
-            if let Some(stamp) = map.get_mut(key) {
-                *stamp = now_secs;
-                continue;
-            }
-            if map.len() >= MAX_DROPPED_TRACKED {
-                // Fail-closed: refuse to remember more rather than grow
-                // without bound. A refused entry can never read as Ghost,
-                // which is the safe direction (nothing sent on a guess).
-                //
-                // CORRECTED 2026-09-09, two defects in these four lines:
-                //
-                // (1) It counted the PUBLISH, not the KEYS -- one increment
-                //     however many instruments were forgotten. The depth-20
-                //     budget is DEPTH20_ENTRY_RANKS (250), and the retained
-                //     map can already be AT the cap when the loop starts, so
-                //     a single publish could forget 250 instruments and tell
-                //     the operator `1`. The counter's own doc says "inserts
-                //     refused", i.e. per-key was always the intended reading;
-                //     the code was what disagreed.
-                //
-                // (2) It `break`ed. That abandoned the `get_mut` stamp
-                //     refresh ABOVE for every remaining key -- silently
-                //     defeating the newer-drop-wins rule documented there,
-                //     and reviving the healthy-socket redial that rule was
-                //     written to stop (2026-09-08 hostile sweep). Refreshing
-                //     an existing stamp never grows the map, so the cap is no
-                //     reason to stop walking.
-                //
-                // Count per key, keep walking, and report once at the end so
-                // one publish still costs one log line.
-                refused = refused.saturating_add(1);
-                continue;
-            }
-            map.insert(*key, now_secs);
-        }
-        if refused > 0 {
-            metrics::counter!(DROPPED_REFUSED_COUNTER).increment(refused);
-            tracing::warn!(
-                code =
-                    tickvault_common::error_code::ErrorCode::WsGapSubscriptionBatching.code_str(),
-                source = "dropped_map_full",
-                refused,
-                tracked = map.len(),
-                cap = MAX_DROPPED_TRACKED,
-                "depth view dropped map is full; these instruments are not remembered and can never read as ghost (fail-closed: nothing sent on a guess)"
-            );
-        }
-        self.dropped.store(Arc::new(map));
-        self.last_publish_secs
-            .store(now_secs, std::sync::atomic::Ordering::Release);
-        self.published_once
-            .store(true, std::sync::atomic::Ordering::Release);
+    /// Test helper exercising [`build_dropped_map`] + refusal reporting directly
+    /// against `self.snapshot` under `publish_lock`.
+    #[cfg(test)]
+    fn record_dropped(&self, previous: &AHashSet<Key>, next: &AHashSet<Key>, now_secs: i64) -> u64 {
+        let (refused, tracked) = {
+            let _guard = self
+                .publish_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current = self.snapshot.load();
+            let departures = previous.iter().filter(|k| !next.contains(*k)).copied();
+            let (dropped, refused) =
+                build_dropped_map(&current.dropped, departures, |k| next.contains(k), now_secs);
+            let tracked = dropped.len();
+            self.snapshot.store(Arc::new(DepthViewSnapshot {
+                depth20: current.depth20.clone(),
+                depth200: current.depth200.clone(),
+                dropped,
+                published_once: true,
+                last_publish_secs: now_secs,
+            }));
+            (refused, tracked)
+        };
+        report_dropped_refused(refused, tracked);
         refused
     }
 }
@@ -1062,8 +1114,8 @@ mod tests {
         // once per publish and then `break`ed, so an operator was told `1`
         // for up to a depth-20 budget's worth of forgotten instruments.
         let view = DepthSubscriptionView::new();
-        let full: HashSet<Key> = (0..MAX_DROPPED_TRACKED as u64).map(|i| (i, FNO)).collect();
-        let none: HashSet<Key> = HashSet::new();
+        let full: AHashSet<Key> = (0..MAX_DROPPED_TRACKED as u64).map(|i| (i, FNO)).collect();
+        let none: AHashSet<Key> = AHashSet::new();
         assert_eq!(
             view.record_dropped(&full, &none, T0),
             0,
@@ -1072,7 +1124,7 @@ mod tests {
         assert_eq!(view.dropped_count(), MAX_DROPPED_TRACKED);
 
         // The map is now AT the cap, so every one of these NEW keys is refused.
-        let overflow: HashSet<Key> = (900_000..900_137).map(|i| (i, FNO)).collect();
+        let overflow: AHashSet<Key> = (900_000..900_137).map(|i| (i, FNO)).collect();
         assert_eq!(
             view.record_dropped(&overflow, &none, T0 + 1),
             overflow.len() as u64,
@@ -1086,12 +1138,12 @@ mod tests {
         // refresh ABOVE it for every remaining key. That silently defeated
         // newer-drop-wins and redialled healthy sockets (2026-09-08 sweep).
         // Here EVERY already-tracked key must still be refreshed even though
-        // the same publish refuses new ones -- and because a `HashSet` has no
+        // the same publish refuses new ones -- and because an `AHashSet` has no
         // iteration order, asserting on ALL of them is what makes the old
         // `break` fail deterministically wherever it landed.
         let view = DepthSubscriptionView::new();
-        let tracked: HashSet<Key> = (0..MAX_DROPPED_TRACKED as u64).map(|i| (i, FNO)).collect();
-        let none: HashSet<Key> = HashSet::new();
+        let tracked: AHashSet<Key> = (0..MAX_DROPPED_TRACKED as u64).map(|i| (i, FNO)).collect();
+        let none: AHashSet<Key> = AHashSet::new();
         view.record_dropped(&tracked, &none, T0);
         assert_eq!(view.dropped_count(), MAX_DROPPED_TRACKED);
 
@@ -1119,32 +1171,6 @@ mod tests {
     }
 
     /// The view has exactly ONE publishing task.
-    ///
-    /// The module header's safety argument is "all publishing happens on the
-    /// single `run_depth_rebalance` task". That is only true while there is
-    /// ONE production caller: every write here is a non-atomic
-    /// load-rebuild-store across three `ArcSwap`s, so a second concurrent
-    /// publisher silently loses drops. Splitting the pools onto two tasks
-    /// needs `rcu` FIRST — see the header.
-    ///
-    /// ⚠ WIDENED 2026-09-13. Until today this test counted only
-    /// `publish_depth_subscriptions(` and only inside `depth_rebalance.rs`.
-    /// It never looked for `publish_depth20` / `publish_depth200` ANYWHERE —
-    /// so adding `global_depth_subscription_view().publish_depth20(...)` to
-    /// `dhan_feed_stack.rs`, i.e. on the FRAME DRAIN, a different task, left
-    /// the count at 2 and the test green while creating exactly the second
-    /// concurrent writer the header forbids. `dhan_feed_stack.rs` was even
-    /// loaded here, and searched only for `run_depth_rebalance(`.
-    ///
-    /// That is the tenth guard in this repository found satisfiable by
-    /// something other than the property it names.
-    ///
-    /// HONEST LIMIT, stated rather than implied: `include_str!` takes a
-    /// literal path, so this can only read the files named below. It covers
-    /// the steering loop and the frame drain — the two production tasks that
-    /// could plausibly publish, and the only pairing that is actually
-    /// concurrent. A third task in a third file would still pass. Closing
-    /// that needs a directory walk, which is a different kind of test.
     #[test]
     fn the_view_has_exactly_one_publishing_call_site() {
         let rebalance = include_str!("depth_rebalance.rs");
@@ -1166,25 +1192,52 @@ mod tests {
              invariant the view relies on would no longer hold"
         );
 
-        // The half that was missing: the pool publishers themselves.
-        for method in ["publish_depth20", "publish_depth200"] {
-            let in_rebalance = rebalance.matches(method).count();
-            assert!(
-                in_rebalance > 0,
-                "`{method}` has no call site in depth_rebalance.rs — either the \
-                 publisher moved (and this guard is now pointed at nothing) or \
-                 the pool stopped being published at all"
-            );
+        assert!(
+            rebalance.matches("publish_both_at(").count() > 0,
+            "`publish_both_at` has no call site in depth_rebalance.rs — either the \
+             atomic publisher moved or both pools stopped being published together"
+        );
+
+        for method in ["publish_depth20", "publish_depth200", "publish_both"] {
             assert_eq!(
                 stack.matches(method).count(),
                 0,
                 "`{method}` is called from dhan_feed_stack.rs — that is the FRAME \
-                 DRAIN, a different task from the steering loop. Two concurrent \
-                 publishers race the load-rebuild-store on this view's ArcSwaps \
-                 and silently lose drops. Move it onto the steering loop, or \
-                 convert the view to `rcu` FIRST (module header, concurrency)."
+                 DRAIN, a different task from the steering loop."
             );
         }
+    }
+
+    #[test]
+    fn test_publish_both_at_updates_both_pools_and_dropped_atomically() {
+        let view = DepthSubscriptionView::new();
+        view.publish_both_at([(1, NSE_FNO), (2, NSE_FNO)], [(2, NSE_FNO), (3, IDX)], T0);
+        assert_eq!(view.published_counts(), (2, 2));
+        assert!(view.is_subscribed(1, NSE_FNO));
+        assert!(view.is_subscribed(2, NSE_FNO));
+        assert!(view.is_subscribed(3, IDX));
+        assert_eq!(view.classify_raw(1, FNO, T0), DepthFrameClass::Held);
+        assert_eq!(
+            view.classify_raw(3, IDX.binary_code(), T0),
+            DepthFrameClass::Held
+        );
+
+        // Next minute: depth-20 drops 1 & 2, depth-200 keeps 2 and drops 3.
+        view.publish_both_at([(4, NSE_FNO)], [(2, NSE_FNO)], T0 + 60);
+        assert_eq!(view.published_counts(), (1, 1));
+        assert_eq!(view.classify_raw(4, FNO, T0 + 61), DepthFrameClass::Held);
+        assert_eq!(view.classify_raw(2, FNO, T0 + 61), DepthFrameClass::Held);
+        assert_eq!(
+            view.classify_raw(1, FNO, T0 + 61),
+            DepthFrameClass::RecentlyDropped
+        );
+        assert_eq!(
+            view.classify_raw(3, IDX.binary_code(), T0 + 60 + GHOST_GRACE_SECS),
+            DepthFrameClass::Ghost
+        );
+        // 2 left depth-20 so depth-20 still treats it as may_already_be_streaming.
+        assert!(view.may_already_be_streaming(2, FNO, DepthFeedKind::Twenty, T0 + 61));
+        assert!(view.may_already_be_streaming(2, FNO, DepthFeedKind::TwoHundred, T0 + 61));
     }
 
     #[test]

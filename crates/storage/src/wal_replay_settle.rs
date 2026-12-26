@@ -304,25 +304,26 @@ impl SettleState {
         start: SettleBatchStart,
         names: Option<&[&OsStr]>,
     ) -> u64 {
-        let settling_dir = wal_dir.join(SETTLING_SUBDIR);
-        if !self.settled_any && !self.held {
-            // K2 (2026-10-26): a `settling/` that cannot be listed may hold an
-            // earlier process's leftovers, so it holds the set, as leftovers do.
-            match try_wal_segments_in(&settling_dir) {
-                Ok(leftovers) if !leftovers.is_empty() => {
-                    self.hold(leftovers.len() as u64, "leftovers_not_recovered");
-                }
-                Ok(_) => {}
-                Err(_) => self.hold(0, "settling_unlistable"),
-            }
+        let need_leftover_check = !self.settled_any && !self.held;
+        let io = settle_disk_io(wal_dir, need_leftover_check, names);
+        self.apply_settle_io(wal_dir, wm, now, start, io)
+    }
+
+    fn apply_settle_io(
+        &mut self,
+        wal_dir: &Path,
+        wm: &AppliedWatermark,
+        now: Instant,
+        start: SettleBatchStart,
+        io: SettleDiskIo,
+    ) -> u64 {
+        if !self.settled_any
+            && !self.held
+            && let Some((count, reason)) = io.leftover_hold
+        {
+            self.hold(count, reason);
         }
-        let mut staged = wal_segments_in(&wal_dir.join(REPLAYING_SUBDIR));
-        if let Some(names) = names {
-            // O(1) EXEMPT: cold settle step, staged × names (one round's segments)
-            staged.retain(|seg| seg.file_name().is_some_and(|n| names.contains(&n)));
-        }
-        let moved_names = rename_each(&staged, &settling_dir, "replay_settle_rename", move_segment);
-        let moved = moved_names.len() as u64;
+        let moved = io.moved_names.len() as u64;
         self.settled_any = true;
         self.dir = Some(wal_dir.to_path_buf());
         if self.held {
@@ -330,7 +331,7 @@ impl SettleState {
             if moved > 0 {
                 metrics::counter!(WAL_REPLAY_SETTLE_HELD_COUNTER).increment(moved);
             }
-        } else if !moved_names.is_empty() {
+        } else if !io.moved_names.is_empty() {
             if self.batches.capacity() == 0 {
                 self.batches.reserve_exact(SETTLE_BATCH_CAPACITY); // O(1) EXEMPT: once per process, cold
             }
@@ -344,14 +345,14 @@ impl SettleState {
                         clean_probes_at: wm.clean_probe_count(),
                         episodes_at: start.episodes,
                     },
-                    names: moved_names,
+                    names: io.moved_names,
                 });
             }
         }
         info!(
             wal_dir = ?wal_dir,
             settled_segments = moved,
-            staged = staged.len(),
+            staged = io.staged_len,
             held = self.held,
             "WAL replay acked: staged segments moved to settling/ until the acked rows are durable"
         );
@@ -364,18 +365,25 @@ impl SettleState {
     /// boot; every other batch is judged on its own. Only a batch's own
     /// named segments move, never a listing of `settling/`.
     pub fn promote(&mut self, wm: &AppliedWatermark, now: Instant) -> SettleVerdict {
+        match self.plan_promote(wm, now) {
+            PromotePlan::Done(verdict) => verdict,
+            PromotePlan::Execute(work) => execute_promote(work),
+        }
+    }
+
+    fn plan_promote(&mut self, wm: &AppliedWatermark, now: Instant) -> PromotePlan {
         if self.held {
-            return if self.dir.is_some() {
+            return PromotePlan::Done(if self.dir.is_some() {
                 SettleVerdict::Held
             } else {
                 SettleVerdict::Idle
-            };
+            });
         }
         let Some(dir) = self.dir.clone() else {
-            return SettleVerdict::Idle;
+            return PromotePlan::Done(SettleVerdict::Idle);
         };
         if self.batches.is_empty() {
-            return SettleVerdict::Idle;
+            return PromotePlan::Done(SettleVerdict::Idle);
         }
         let settling_dir = dir.join(SETTLING_SUBDIR);
         let archive_dir = dir.join(ARCHIVE_SUBDIR);
@@ -385,7 +393,7 @@ impl SettleState {
         let suspect_now = wm.is_sink_suspect();
         let clean_now = wm.clean_probe_count();
         let lag = Duration::from_secs(WATERMARK_DURABILITY_LAG_SECS);
-        let mut promoted = 0u64;
+        let mut to_archive: Vec<PathBuf> = Vec::new();
         let mut held_now = 0u64;
         let mut waiting = 0usize;
         // O(1) EXEMPT: cold, O(tracked batches ≤ SETTLE_BATCH_CAPACITY) per probe
@@ -407,38 +415,19 @@ impl SettleState {
                 waiting = waiting.saturating_add(1);
                 return true;
             }
-            let paths: Vec<PathBuf> = batch.names.iter().map(|n| settling_dir.join(n)).collect(); // APPROVED: cold settle step
-            // A failed rename leaves the segment in settling/, untracked:
-            // the next boot recovers and re-reads it.
-            promoted = promoted.saturating_add(
-                rename_each(&paths, &archive_dir, "replay_settle_archive", |from, to| {
-                    archive_segment(from, to, ArchiveDecision::SettledAfterAck)
-                })
-                .len() as u64,
-            );
+            // Extract paths now while holding state so concurrent promotes can
+            // never attempt to archive the same batch twice. A failed rename
+            // off-lock leaves the segment in settling/, untracked: the next
+            // boot recovers and re-reads it.
+            to_archive.extend(batch.names.iter().map(|n| settling_dir.join(n)));
             false
         });
-        if held_now > 0 {
-            hold_batches(held_now, "questdb_suspect_after_batch_start");
-        }
-        if promoted > 0 {
-            metrics::counter!(CONFIRMED_COUNTER).increment(promoted);
-            info!(
-                promoted_segments = promoted,
-                held_segments = held_now,
-                waiting_batches = waiting,
-                "WAL replay settled: the acked rows are past the durability lag and two clean \
-                 QuestDB probes, so their segments are archived"
-            );
-            return SettleVerdict::Promoted(promoted);
-        }
-        if held_now > 0 {
-            return SettleVerdict::Held;
-        }
-        if waiting > 0 {
-            return SettleVerdict::Waiting;
-        }
-        SettleVerdict::Promoted(0)
+        PromotePlan::Execute(PromoteWork {
+            archive_dir,
+            to_archive,
+            held_now,
+            waiting,
+        })
     }
 
     /// Boot step, before the first replay pass loads the watermark: every
@@ -455,119 +444,19 @@ impl SettleState {
         if self.settled_any || self.held {
             return 0;
         }
-        let settling_dir = wal_dir.join(SETTLING_SUBDIR);
-        // K2 (2026-10-26): fail closed. Unlisted leftovers would never be
-        // marked unapplied, and a later promote (once the folder lists again)
-        // would archive them unread, so this process settles nothing.
-        let Ok(mut leftovers) = try_wal_segments_in(&settling_dir) else {
-            self.hold(0, "settling_unlistable");
-            return 0;
-        };
-        // Segments an earlier boot could not read are tried again, once per
-        // process.
-        if !self.unreadable_checked {
-            self.unreadable_checked = true;
-            leftovers.extend(wal_segments_in(
-                &settling_dir.join(SETTLING_UNREADABLE_SUBDIR),
-            ));
-        }
-        if leftovers.is_empty() {
-            return 0;
-        }
-        // O(1) EXEMPT: begin — boot-time recovery, one read per leftover segment
-        let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(leftovers.len()); // APPROVED: boot-time, cold path
-        let mut readable: Vec<PathBuf> = Vec::with_capacity(leftovers.len()); // APPROVED: boot-time, cold path
-        let mut unreadable: Vec<PathBuf> = Vec::new(); // APPROVED: boot-time, cold path
-        for seg in &leftovers {
-            match intact_frame_seq_range(seg) {
-                Ok(Some(range)) => {
-                    ranges.push(range);
-                    readable.push(seg.clone());
-                }
-                // No record carries a sequence: the replay's applied filter
-                // cannot drop any frame of it, so it needs no mark.
-                Ok(None) => readable.push(seg.clone()),
-                // DA-13c review: no range can be derived, so it must never go
-                // back unmarked. Set apart, retried at every boot.
-                Err(err) => {
-                    warn!(
-                        code = ErrorCode::WsSpill01WriterRespawn.code_str(),
-                        source = "replay_settle_unreadable",
-                        segment = ?seg,
-                        error = %err,
-                        "WAL replay: a segment an earlier process acked could not be read, so \
-                         its sequence range cannot be marked unapplied. It is kept in \
-                         settling/unreadable/ and tried again at the next boot; never archived."
-                    );
-                    unreadable.push(seg.clone());
-                }
+        let check_unreadable = !self.unreadable_checked;
+        self.unreadable_checked = true;
+        match recover_prepare_disk(wal_dir, wm, check_unreadable) {
+            RecoverDiskPlan::Nothing => 0,
+            RecoverDiskPlan::Hold { segments, reason } => {
+                self.hold(segments, reason);
+                0
             }
+            RecoverDiskPlan::MoveToReplaying {
+                readable,
+                marked_ranges,
+            } => execute_recover_move(wal_dir, &readable, marked_ranges),
         }
-        // O(1) EXEMPT: end
-        if !unreadable.is_empty() {
-            let apart_dir = settling_dir.join(SETTLING_UNREADABLE_SUBDIR);
-            // One an earlier boot set apart is already where it belongs. A
-            // rename onto itself is refused, and that used to hold every
-            // readable leftover, this boot and each later one.
-            let (already_apart, to_move): (Vec<PathBuf>, Vec<PathBuf>) = unreadable
-                .into_iter()
-                .partition(|seg| seg.parent() == Some(apart_dir.as_path()));
-            let set_apart = rename_all(&to_move, &apart_dir, "replay_settle_unreadable");
-            metrics::counter!(WAL_REPLAY_SETTLE_HELD_COUNTER)
-                .increment(set_apart.saturating_add(already_apart.len() as u64));
-            metrics::gauge!(WAL_REPLAY_SETTLE_UNREADABLE_BYTES_GAUGE)
-                .set(segment_bytes(&apart_dir) as f64);
-            if set_apart < to_move.len() as u64 {
-                // One stayed in settling/: the next settle must not archive it.
-                self.hold(to_move.len() as u64 - set_apart, "unreadable_not_set_apart");
-                return 0;
-            }
-        }
-        let leftovers = readable;
-        if leftovers.is_empty() {
-            return 0;
-        }
-        wm.bind(wal_dir);
-        // 2026-10-20 (PR W review): bounded ranges, never the bucket table. A
-        // range here spans whole segments (possibly days of them), which the
-        // 128-slot table overflowed into an unbounded bit.
-        // O(1) EXEMPT: one O(32) range insert per leftover segment, boot-time
-        for &(lo, hi) in &ranges {
-            wm.add_unapplied_range(lo, hi);
-        }
-        wm.persist_now();
-        let marked_on_disk = match AppliedSnapshot::load_quiet(wal_dir) {
-            // ENOENT: no watermark file on disk, so replay reads every segment in full.
-            Ok(None) => true,
-            // Watermark file exists: EVERY recovered segment's FULL sequence range
-            // must be durably covered as unapplied on disk (never mere overlap).
-            Ok(Some(snap)) => ranges
-                .iter()
-                .all(|&(lo, hi)| snap.range_is_fully_unapplied(lo, hi)),
-            // EIO / unreadable / corrupt watermark read: fail closed and keep
-            // segments in settling/ so a later readable boot cannot skip them.
-            Err(_) => false,
-        };
-        if !marked_on_disk {
-            self.hold(leftovers.len() as u64, "recovery_marks_not_persisted");
-            return 0;
-        }
-        let recovered = rename_all(
-            &leftovers,
-            &wal_dir.join(REPLAYING_SUBDIR),
-            "replay_settle_recover",
-        );
-        if recovered > 0 {
-            metrics::counter!(WAL_REPLAY_SETTLE_RECOVERED_COUNTER).increment(recovered);
-        }
-        info!(
-            wal_dir = ?wal_dir,
-            recovered_segments = recovered,
-            marked_ranges = ranges.len(),
-            "WAL replay: segments an earlier process acked but had not yet archived are \
-             marked unapplied and read again (their rows may not have reached disk)"
-        );
-        recovered
     }
 
     fn hold(&mut self, segments: u64, reason: &'static str) {
@@ -584,6 +473,235 @@ impl SettleState {
         self.held = true;
         metrics::counter!(WAL_REPLAY_SETTLE_HELD_COUNTER).increment(segments);
     }
+}
+
+struct SettleDiskIo {
+    leftover_hold: Option<(u64, &'static str)>,
+    staged_len: usize,
+    moved_names: Vec<OsString>,
+}
+
+fn settle_disk_io(
+    wal_dir: &Path,
+    need_leftover_check: bool,
+    names: Option<&[&OsStr]>,
+) -> SettleDiskIo {
+    let settling_dir = wal_dir.join(SETTLING_SUBDIR);
+    let leftover_hold = if need_leftover_check {
+        // K2 (2026-10-26): a `settling/` that cannot be listed may hold an
+        // earlier process's leftovers, so it holds the set, as leftovers do.
+        match try_wal_segments_in(&settling_dir) {
+            Ok(leftovers) if !leftovers.is_empty() => {
+                Some((leftovers.len() as u64, "leftovers_not_recovered"))
+            }
+            Ok(_) => None,
+            Err(_) => Some((0, "settling_unlistable")),
+        }
+    } else {
+        None
+    };
+    let mut staged = wal_segments_in(&wal_dir.join(REPLAYING_SUBDIR));
+    if let Some(names) = names {
+        // O(1) EXEMPT: cold settle step, staged × names (one round's segments)
+        staged.retain(|seg| seg.file_name().is_some_and(|n| names.contains(&n)));
+    }
+    let staged_len = staged.len();
+    let moved_names = rename_each(&staged, &settling_dir, "replay_settle_rename", move_segment);
+    SettleDiskIo {
+        leftover_hold,
+        staged_len,
+        moved_names,
+    }
+}
+
+enum PromotePlan {
+    Done(SettleVerdict),
+    Execute(PromoteWork),
+}
+
+struct PromoteWork {
+    archive_dir: PathBuf,
+    to_archive: Vec<PathBuf>,
+    held_now: u64,
+    waiting: usize,
+}
+
+fn execute_promote(work: PromoteWork) -> SettleVerdict {
+    let promoted = if work.to_archive.is_empty() {
+        0
+    } else {
+        rename_each(
+            &work.to_archive,
+            &work.archive_dir,
+            "replay_settle_archive",
+            |from, to| archive_segment(from, to, ArchiveDecision::SettledAfterAck),
+        )
+        .len() as u64
+    };
+    if work.held_now > 0 {
+        hold_batches(work.held_now, "questdb_suspect_after_batch_start");
+    }
+    if promoted > 0 {
+        metrics::counter!(CONFIRMED_COUNTER).increment(promoted);
+        info!(
+            promoted_segments = promoted,
+            held_segments = work.held_now,
+            waiting_batches = work.waiting,
+            "WAL replay settled: the acked rows are past the durability lag and two clean \
+             QuestDB probes, so their segments are archived"
+        );
+        return SettleVerdict::Promoted(promoted);
+    }
+    if work.held_now > 0 {
+        return SettleVerdict::Held;
+    }
+    if work.waiting > 0 {
+        return SettleVerdict::Waiting;
+    }
+    SettleVerdict::Promoted(0)
+}
+
+enum RecoverDiskPlan {
+    Nothing,
+    Hold {
+        segments: u64,
+        reason: &'static str,
+    },
+    MoveToReplaying {
+        readable: Vec<PathBuf>,
+        marked_ranges: usize,
+    },
+}
+
+fn recover_prepare_disk(
+    wal_dir: &Path,
+    wm: &AppliedWatermark,
+    check_unreadable: bool,
+) -> RecoverDiskPlan {
+    let settling_dir = wal_dir.join(SETTLING_SUBDIR);
+    // K2 (2026-10-26): fail closed. Unlisted leftovers would never be
+    // marked unapplied, and a later promote (once the folder lists again)
+    // would archive them unread, so this process settles nothing.
+    let Ok(mut leftovers) = try_wal_segments_in(&settling_dir) else {
+        return RecoverDiskPlan::Hold {
+            segments: 0,
+            reason: "settling_unlistable",
+        };
+    };
+    // Segments an earlier boot could not read are tried again, once per
+    // process.
+    if check_unreadable {
+        leftovers.extend(wal_segments_in(
+            &settling_dir.join(SETTLING_UNREADABLE_SUBDIR),
+        ));
+    }
+    if leftovers.is_empty() {
+        return RecoverDiskPlan::Nothing;
+    }
+    // O(1) EXEMPT: begin — boot-time recovery, one read per leftover segment
+    let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(leftovers.len()); // APPROVED: boot-time, cold path
+    let mut readable: Vec<PathBuf> = Vec::with_capacity(leftovers.len()); // APPROVED: boot-time, cold path
+    let mut unreadable: Vec<PathBuf> = Vec::new(); // APPROVED: boot-time, cold path
+    for seg in &leftovers {
+        match intact_frame_seq_range(seg) {
+            Ok(Some(range)) => {
+                ranges.push(range);
+                readable.push(seg.clone());
+            }
+            // No record carries a sequence: the replay's applied filter
+            // cannot drop any frame of it, so it needs no mark.
+            Ok(None) => readable.push(seg.clone()),
+            // DA-13c review: no range can be derived, so it must never go
+            // back unmarked. Set apart, retried at every boot.
+            Err(err) => {
+                warn!(
+                    code = ErrorCode::WsSpill01WriterRespawn.code_str(),
+                    source = "replay_settle_unreadable",
+                    segment = ?seg,
+                    error = %err,
+                    "WAL replay: a segment an earlier process acked could not be read, so \
+                     its sequence range cannot be marked unapplied. It is kept in \
+                     settling/unreadable/ and tried again at the next boot; never archived."
+                );
+                unreadable.push(seg.clone());
+            }
+        }
+    }
+    // O(1) EXEMPT: end
+    if !unreadable.is_empty() {
+        let apart_dir = settling_dir.join(SETTLING_UNREADABLE_SUBDIR);
+        // One an earlier boot set apart is already where it belongs. A
+        // rename onto itself is refused, and that used to hold every
+        // readable leftover, this boot and each later one.
+        let (already_apart, to_move): (Vec<PathBuf>, Vec<PathBuf>) = unreadable
+            .into_iter()
+            .partition(|seg| seg.parent() == Some(apart_dir.as_path()));
+        let set_apart = rename_all(&to_move, &apart_dir, "replay_settle_unreadable");
+        metrics::counter!(WAL_REPLAY_SETTLE_HELD_COUNTER)
+            .increment(set_apart.saturating_add(already_apart.len() as u64));
+        metrics::gauge!(WAL_REPLAY_SETTLE_UNREADABLE_BYTES_GAUGE)
+            .set(segment_bytes(&apart_dir) as f64);
+        if set_apart < to_move.len() as u64 {
+            // One stayed in settling/: the next settle must not archive it.
+            return RecoverDiskPlan::Hold {
+                segments: to_move.len() as u64 - set_apart,
+                reason: "unreadable_not_set_apart",
+            };
+        }
+    }
+    if readable.is_empty() {
+        return RecoverDiskPlan::Nothing;
+    }
+    wm.bind(wal_dir);
+    // 2026-10-20 (PR W review): bounded ranges, never the bucket table. A
+    // range here spans whole segments (possibly days of them), which the
+    // 128-slot table overflowed into an unbounded bit.
+    // O(1) EXEMPT: one O(32) range insert per leftover segment, boot-time
+    for &(lo, hi) in &ranges {
+        wm.add_unapplied_range(lo, hi);
+    }
+    wm.persist_now();
+    let marked_on_disk = match AppliedSnapshot::load_quiet(wal_dir) {
+        // ENOENT: no watermark file on disk, so replay reads every segment in full.
+        Ok(None) => true,
+        // Watermark file exists: EVERY recovered segment's FULL sequence range
+        // must be durably covered as unapplied on disk (never mere overlap).
+        Ok(Some(snap)) => ranges
+            .iter()
+            .all(|&(lo, hi)| snap.range_is_fully_unapplied(lo, hi)),
+        // EIO / unreadable / corrupt watermark read: fail closed and keep
+        // segments in settling/ so a later readable boot cannot skip them.
+        Err(_) => false,
+    };
+    if !marked_on_disk {
+        return RecoverDiskPlan::Hold {
+            segments: readable.len() as u64,
+            reason: "recovery_marks_not_persisted",
+        };
+    }
+    RecoverDiskPlan::MoveToReplaying {
+        readable,
+        marked_ranges: ranges.len(),
+    }
+}
+
+fn execute_recover_move(wal_dir: &Path, readable: &[PathBuf], marked_ranges: usize) -> u64 {
+    let recovered = rename_all(
+        readable,
+        &wal_dir.join(REPLAYING_SUBDIR),
+        "replay_settle_recover",
+    );
+    if recovered > 0 {
+        metrics::counter!(WAL_REPLAY_SETTLE_RECOVERED_COUNTER).increment(recovered);
+    }
+    info!(
+        wal_dir = ?wal_dir,
+        recovered_segments = recovered,
+        marked_ranges,
+        "WAL replay: segments an earlier process acked but had not yet archived are \
+         marked unapplied and read again (their rows may not have reached disk)"
+    );
+    recovered
 }
 
 /// Total size of the entries directly in `dir` (a directory entry counts its
@@ -664,13 +782,25 @@ fn state() -> std::sync::MutexGuard<'static, SettleState> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Runs the global settle path without holding `STATE` across directory scans,
+/// segment renames, or directory fsyncs (Wave 44 M1).
+fn settle_global(wal_dir: &Path, names: Option<&[&OsStr]>, start: SettleBatchStart) -> u64 {
+    let need_leftover_check = {
+        let s = state();
+        !s.settled_any && !s.held
+    };
+    let io = settle_disk_io(wal_dir, need_leftover_check, names);
+    let now = Instant::now();
+    state().apply_settle_io(wal_dir, applied_watermark(), now, start, io)
+}
+
 /// Production replacement for `ws_frame_spill::confirm_replayed` at the two
 /// places a batch's rows were ACKED (the boot refold and each catch-up
 /// round): moves the staged segments to `settling/`. The watcher's
 /// [`promote_settled_now`] archives them later.
 // TEST-EXEMPT: thin global wrapper; SettleState::settle is covered by the module tests.
 pub fn settle_confirm_replayed<P: AsRef<Path>>(wal_dir: P, start: SettleBatchStart) -> u64 {
-    let moved = state().settle(wal_dir.as_ref(), applied_watermark(), Instant::now(), start);
+    let moved = settle_global(wal_dir.as_ref(), None, start);
     // 2026-10-20 (plan item PR W): after the boot refold and after each
     // catch-up round, drop the unapplied ranges below the oldest segment still
     // waiting (settled ones included), so the record shrinks as the backlog
@@ -690,13 +820,7 @@ pub fn settle_confirm_segments<P: AsRef<Path>>(
     names: &[&OsStr],
     start: SettleBatchStart,
 ) -> u64 {
-    state().settle_named(
-        wal_dir.as_ref(),
-        applied_watermark(),
-        Instant::now(),
-        start,
-        names,
-    )
+    settle_global(wal_dir.as_ref(), Some(names), start)
 }
 
 /// The trim [`settle_confirm_replayed`] runs, once, after a round that
@@ -707,17 +831,51 @@ pub fn trim_after_round<P: AsRef<Path>>(wal_dir: P) {
         crate::wal_unapplied_ranges::trim_to_waiting(applied_watermark(), wal_dir.as_ref());
 }
 
-/// Called by the WAL-suspension watcher after each probe.
+/// Called by the WAL-suspension watcher after each probe. Releases `STATE`
+/// before disk renames and directory fsyncs (Wave 44 M1).
 // TEST-EXEMPT: thin global wrapper; SettleState::promote is covered by the module tests.
 pub fn promote_settled_now() -> SettleVerdict {
-    state().promote(applied_watermark(), Instant::now())
+    let plan = state().plan_promote(applied_watermark(), Instant::now());
+    match plan {
+        PromotePlan::Done(verdict) => verdict,
+        PromotePlan::Execute(work) => execute_promote(work),
+    }
 }
 
 /// Called at the top of every replay pass; does work only at boot, when an
-/// earlier process left segments in `settling/`.
+/// earlier process left segments in `settling/`. Releases `STATE` across
+/// segment reads, watermark persistence, and renames (Wave 44 M1).
 // TEST-EXEMPT: thin global wrapper; SettleState::recover is covered by the module tests.
 pub(crate) fn recover_settling_leftovers(wal_dir: &Path) -> u64 {
-    state().recover(wal_dir, applied_watermark())
+    let check_unreadable = {
+        let mut s = state();
+        if s.settled_any || s.held {
+            return 0;
+        }
+        let check = !s.unreadable_checked;
+        s.unreadable_checked = true;
+        check
+    };
+    match recover_prepare_disk(wal_dir, applied_watermark(), check_unreadable) {
+        RecoverDiskPlan::Nothing => 0,
+        RecoverDiskPlan::Hold { segments, reason } => {
+            state().hold(segments, reason);
+            0
+        }
+        RecoverDiskPlan::MoveToReplaying {
+            readable,
+            marked_ranges,
+        } => {
+            let can_move = {
+                let s = state();
+                !s.settled_any && !s.held
+            };
+            if !can_move {
+                return 0;
+            }
+            execute_recover_move(wal_dir, &readable, marked_ranges)
+        }
+    }
 }
 
 #[cfg(test)]

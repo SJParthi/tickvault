@@ -123,8 +123,8 @@
 //! carries no lever, so it carries no CloudWatch cost. It is the number an
 //! operator reads after an existing page, never a new page.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use papaya::HashMap as PapayaHashMap;
 use tickvault_common::types::ExchangeSegment;
@@ -165,6 +165,24 @@ const NANOS_PER_MILLI: i64 = 1_000_000;
 /// depth packet. See the module header for what the interval composes — it is
 /// NOT a network round-trip.
 pub const FIRST_PACKET_LATENCY_MS: &str = "tv_depth_first_packet_latency_ms";
+
+/// Upper bounds, in milliseconds, of [`FIRST_PACKET_LATENCY_MS`] buckets,
+/// matching the production `_ms` histogram buckets (`API_MS_HISTOGRAM_BUCKETS`).
+pub const FIRST_PACKET_BUCKET_BOUNDS_MS: [u64; 14] = [
+    1, 5, 10, 25, 50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000, 30_000, 60_000,
+];
+
+/// Number of atomic bucket slots: one per upper bound plus the `+Inf` overflow slot.
+pub const FIRST_PACKET_BUCKET_SLOTS: usize = FIRST_PACKET_BUCKET_BOUNDS_MS.len() + 1;
+
+const FIRST_PACKET_BUCKET_LE: [&str; FIRST_PACKET_BUCKET_SLOTS] = [
+    "1", "5", "10", "25", "50", "100", "250", "500", "1000", "2500", "5000", "10000", "30000",
+    "60000", "+Inf",
+];
+
+const FIRST_PACKET_LATENCY_BUCKET_SERIES: &str = "tv_depth_first_packet_latency_ms_bucket";
+const FIRST_PACKET_LATENCY_COUNT_SERIES: &str = "tv_depth_first_packet_latency_ms_count";
+const FIRST_PACKET_LATENCY_SUM_SERIES: &str = "tv_depth_first_packet_latency_ms_sum";
 
 /// Counter, labelled `outcome`: how each awaited subscribe resolved.
 pub const FIRST_PACKET_OUTCOME: &str = "tv_depth_first_packet_total";
@@ -227,39 +245,158 @@ pub const FIRST_PACKET_WINDOW_SECS: i64 = 120;
 /// counted `refused`, and the swap itself proceeds untouched.
 pub const MAX_PENDING: usize = 1_024;
 
-/// Awaited subscribes, keyed on the I-P1-11 composite.
-#[derive(Debug, Default)]
-pub struct DepthFirstPacketTracker {
-    /// Contract -> the epoch-nanosecond instant its swap was queued.
-    pending: PapayaHashMap<Key, i64>,
-    /// A hot-path gate, so a session with nothing outstanding pays ONE relaxed
-    /// load per depth packet and never touches the map. Kept as a separate
-    /// counter rather than reading `pending.len()`, which pins the map.
-    ///
-    /// It is advisory, not authoritative: it can briefly disagree with the map
-    /// under a concurrent insert and removal. Both directions are harmless —
-    /// too high costs one wasted probe, too low costs one unmeasured arrival —
-    /// and neither can produce a wrong latency, because a latency is only ever
-    /// emitted from an entry the map actually returned.
-    pending_count: AtomicUsize,
+/// Point-in-time snapshot of the fixed-size first-packet latency buckets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FirstPacketLatencySnapshot {
+    /// Total resolved samples recorded so far.
+    pub count: u64,
+    /// Sum of resolved latencies in nanoseconds (saturating on readout).
+    pub sum_nanos: u64,
+    /// Peak resolved latency in nanoseconds.
+    pub max_nanos: u64,
+    /// Cumulative bucket counts aligned with [`FIRST_PACKET_BUCKET_BOUNDS_MS`]
+    /// plus the `+Inf` slot (the last entry equals `count`).
+    pub buckets: [u64; FIRST_PACKET_BUCKET_SLOTS],
 }
 
-/// Nanoseconds to milliseconds as a FLOAT.
-///
-/// `(elapsed / NANOS_PER_MILLI) as f64` — the form this replaced — divides as
-/// INTEGERS and only then widens, so every arrival under one millisecond
-/// records as `0.0`. The fast end is the end this instrument exists to see,
-/// so the truncation destroyed exactly the resolution that matters. Pinned by
-/// `elapsed_nanos_to_millis_keeps_sub_millisecond_resolution`.
-fn elapsed_nanos_to_millis(elapsed_nanos: i64) -> f64 {
-    elapsed_nanos as f64 / NANOS_PER_MILLI as f64
+#[derive(Debug)]
+struct FirstPacketLatencyCounters {
+    buckets: [metrics::Counter; FIRST_PACKET_BUCKET_SLOTS],
+    count: metrics::Counter,
+    sum: metrics::Counter,
+}
+
+/// Fixed-size zero-allocation atomic latency buckets matching `WsLagSlot` and
+/// `PlacementLatency`. Recording on the hot `observe_at` path never touches
+/// `metrics_util::storage::AtomicBucket` (which allocates a 64-slot block every
+/// 64 samples when `PrometheusBuilder` is installed); cold `publish()` flushes
+/// the cumulative Prometheus `_bucket`/`_count`/`_sum` series on demand and on
+/// each per-minute `sweep_expired_at`.
+#[derive(Debug)]
+struct FirstPacketLatencyBuckets {
+    buckets: [AtomicU64; FIRST_PACKET_BUCKET_SLOTS],
+    sum_nanos: AtomicU64,
+    max_nanos: AtomicU64,
+    published: AtomicU64,
+    counters: OnceLock<FirstPacketLatencyCounters>,
+}
+
+impl Default for FirstPacketLatencyBuckets {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FirstPacketLatencyBuckets {
+    fn new() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            sum_nanos: AtomicU64::new(0),
+            max_nanos: AtomicU64::new(0),
+            published: AtomicU64::new(0),
+            counters: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    fn record_nanos(&self, elapsed_nanos: i64) {
+        let ns = u64::try_from(elapsed_nanos).unwrap_or(0);
+        let index = FIRST_PACKET_BUCKET_BOUNDS_MS
+            .iter()
+            .position(|&bound_ms| ns <= bound_ms.saturating_mul(NANOS_PER_MILLI as u64))
+            .unwrap_or(FIRST_PACKET_BUCKET_BOUNDS_MS.len());
+        // Order `sum_nanos` (and `max_nanos`) BEFORE the Release bucket
+        // increment so Acquire bucket loads in `cumulative()` synchronize-with
+        // this increment and never observe bucket counts ahead of `sum_nanos`
+        // on weak-memory (ARM64) CPUs.
+        self.sum_nanos.fetch_add(ns, Ordering::Relaxed);
+        if ns > self.max_nanos.load(Ordering::Relaxed) {
+            self.max_nanos.fetch_max(ns, Ordering::Relaxed);
+        }
+        if let Some(bucket) = self.buckets.get(index) {
+            bucket.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    fn cumulative(&self) -> [u64; FIRST_PACKET_BUCKET_SLOTS] {
+        let mut out = [0_u64; FIRST_PACKET_BUCKET_SLOTS];
+        let mut running = 0_u64;
+        for (slot, bucket) in out.iter_mut().zip(&self.buckets) {
+            running = running.saturating_add(bucket.load(Ordering::Acquire));
+            *slot = running;
+        }
+        out
+    }
+
+    fn snapshot(&self) -> FirstPacketLatencySnapshot {
+        let buckets = self.cumulative();
+        FirstPacketLatencySnapshot {
+            count: buckets[FIRST_PACKET_BUCKET_SLOTS - 1],
+            sum_nanos: self.sum_nanos.load(Ordering::Relaxed),
+            max_nanos: self.max_nanos.load(Ordering::Relaxed),
+            buckets,
+        }
+    }
+
+    fn publish(&self) {
+        let cumulative = self.cumulative();
+        let total = cumulative[FIRST_PACKET_BUCKET_SLOTS - 1];
+        if total == self.published.load(Ordering::Relaxed) {
+            return;
+        }
+        let counters = self.counters.get_or_init(|| FirstPacketLatencyCounters {
+            buckets: std::array::from_fn(|i| {
+                metrics::counter!(
+                    FIRST_PACKET_LATENCY_BUCKET_SERIES,
+                    "le" => FIRST_PACKET_BUCKET_LE[i]
+                )
+            }),
+            count: metrics::counter!(FIRST_PACKET_LATENCY_COUNT_SERIES),
+            sum: metrics::counter!(FIRST_PACKET_LATENCY_SUM_SERIES),
+        });
+        for (counter, value) in counters.buckets.iter().zip(cumulative) {
+            counter.absolute(value);
+        }
+        counters.count.absolute(total);
+        counters
+            .sum
+            .absolute(self.sum_nanos.load(Ordering::Relaxed) / (NANOS_PER_MILLI as u64));
+        self.published.store(total, Ordering::Relaxed);
+    }
+}
+
+/// Awaited subscribes, keyed on the I-P1-11 composite.
+#[derive(Debug)]
+pub struct DepthFirstPacketTracker {
+    /// Contract -> the epoch-nanosecond instant its swap was queued, pre-sized
+    /// to [`MAX_PENDING`] with `ahash`.
+    pending: PapayaHashMap<Key, i64, ahash::RandomState>,
+    /// Reserved-before-insert counter: `pending_count == map_len + inflight_inserts + inflight_removals`.
+    /// Reserved via a bounded `AcqRel` CAS (`cur < MAX_PENDING`) BEFORE inserting
+    /// into `pending`, so concurrent removals can never decrement `0 -> usize::MAX`.
+    pending_count: AtomicUsize,
+    /// Fixed-size zero-alloc atomic latency buckets flushed on cold publish.
+    latency: FirstPacketLatencyBuckets,
+}
+
+impl Default for DepthFirstPacketTracker {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DepthFirstPacketTracker {
-    /// An empty tracker.
+    /// An empty tracker, pre-sized to [`MAX_PENDING`] with `ahash`.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            pending: PapayaHashMap::with_capacity_and_hasher(
+                MAX_PENDING,
+                ahash::RandomState::new(),
+            ),
+            pending_count: AtomicUsize::new(0),
+            latency: FirstPacketLatencyBuckets::new(),
+        }
     }
 
     /// Starts the clock for a contract whose swap has just been QUEUED.
@@ -325,12 +462,38 @@ impl DepthFirstPacketTracker {
         let pinned = self.pending.pin();
         // `binary_code()`, NOT `segment as u8` — see the `Key` docblock.
         let key = (security_id, segment.binary_code(), pool_code(pool));
-        if pinned.get(&key).is_none() && self.pending_count.load(Ordering::Relaxed) >= MAX_PENDING {
+        // Reserve a slot via bounded CAS BEFORE inserting so a concurrent
+        // `observe_at`/`forget`/`sweep_expired_at` can never decrement
+        // `pending_count` from 0 -> usize::MAX.
+        let mut reserved = false;
+        let mut cur = self.pending_count.load(Ordering::Acquire);
+        while cur < MAX_PENDING {
+            match self.pending_count.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    reserved = true;
+                    break;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+        if !reserved {
+            // Map is at capacity: still allow in-place restamping of an
+            // already-tracked key without growing `pending` or altering
+            // `pending_count`.
+            if pinned.update(key, |_| at_nanos).is_some() {
+                return true;
+            }
             metrics::counter!(FIRST_PACKET_OUTCOME, "outcome" => "refused").increment(1);
             return false;
         }
-        if pinned.insert(key, at_nanos).is_none() {
-            self.pending_count.fetch_add(1, Ordering::Relaxed);
+        if pinned.insert(key, at_nanos).is_some() {
+            // Existing key restamped in place: release our extra reservation.
+            self.pending_count.fetch_sub(1, Ordering::Release);
         }
         true
     }
@@ -357,7 +520,7 @@ impl DepthFirstPacketTracker {
             .remove(&(security_id, segment.binary_code(), pool_code(pool)))
             .is_some()
         {
-            self.pending_count.fetch_sub(1, Ordering::Relaxed);
+            self.pending_count.fetch_sub(1, Ordering::Release);
             return true;
         }
         false
@@ -367,8 +530,9 @@ impl DepthFirstPacketTracker {
     ///
     /// Returns the measured interval in NANOSECONDS on the one packet that
     /// resolves it, and `None` on every other packet — which is almost all of
-    /// them. The caller does not have to do anything with the value; the
-    /// histogram is emitted here so no call site can forget it.
+    /// them. Latency is folded into fixed-size zero-alloc atomic buckets
+    /// (flushed on the cold steering beat by [`Self::sweep_expired_at`] or on
+    /// demand via [`Self::publish_latency_metrics`]).
     pub fn observe_at(
         &self,
         security_id: u64,
@@ -378,7 +542,7 @@ impl DepthFirstPacketTracker {
     ) -> Option<i64> {
         // The whole point of this load: a session with no swap outstanding
         // pays exactly this and returns.
-        if self.pending_count.load(Ordering::Relaxed) == 0 {
+        if self.pending_count.load(Ordering::Acquire) == 0 {
             return None;
         }
         let pinned = self.pending.pin();
@@ -390,12 +554,7 @@ impl DepthFirstPacketTracker {
         // would let both threads read the stamp and then have one lose the
         // claim, which costs a probe and buys nothing.
         let subscribed_at = *pinned.remove(&(security_id, segment_code, pool_code(pool)))?;
-        self.pending_count.fetch_sub(1, Ordering::Relaxed);
-        // Saturating, and a backward clock step yields zero rather than a
-        // negative latency. A negative sample in a histogram is not a small
-        // error — it is an unbounded one, because the bucket it lands in is
-        // whatever the exporter does with a value it was never given a bucket
-        // for.
+        self.pending_count.fetch_sub(1, Ordering::Release);
         // A packet whose receipt instant PRECEDES the subscribe is not a fast
         // arrival, it is an out-of-order one, and counting it as a 0 ms
         // `arrived` is the second fabricated-zero class this module had (found
@@ -419,11 +578,22 @@ impl DepthFirstPacketTracker {
         let elapsed = at_nanos.saturating_sub(subscribed_at);
         metrics::counter!(FIRST_PACKET_OUTCOME, "outcome" => "arrived").increment(1);
         metrics::counter!(FIRST_PACKET_ARRIVED_TOTAL).increment(1);
-        // FLOAT division. `(elapsed / NANOS_PER_MILLI) as f64` divides as
-        // INTEGERS first, so every sub-millisecond arrival records as 0.0 —
-        // and the fast end is the end this instrument exists to see.
-        metrics::histogram!(FIRST_PACKET_LATENCY_MS).record(elapsed_nanos_to_millis(elapsed));
+        self.latency.record_nanos(elapsed);
         Some(elapsed)
+    }
+
+    /// Flushes the fixed-size atomic latency buckets to the Prometheus
+    /// `_bucket` / `_count` / `_sum` exposition counters. Cold path: called
+    /// automatically on every per-minute [`Self::sweep_expired_at`] and on
+    /// demand in tests.
+    pub fn publish_latency_metrics(&self) {
+        self.latency.publish();
+    }
+
+    /// Point-in-time snapshot of the atomic latency buckets. Cold/test use.
+    #[must_use]
+    pub fn latency_snapshot(&self) -> FirstPacketLatencySnapshot {
+        self.latency.snapshot()
     }
 
     /// Gives up on contracts dark for longer than [`FIRST_PACKET_WINDOW_SECS`]
@@ -434,7 +604,10 @@ impl DepthFirstPacketTracker {
     /// drain: this is O(pending) and the drain is the task that must not stop
     /// reading the socket.
     pub fn sweep_expired_at(&self, now_nanos: i64) -> usize {
-        if self.pending_count.load(Ordering::Relaxed) == 0 {
+        // Flush any latency buckets accumulated on the drain before returning,
+        // even if every subscribe resolved and `pending_count == 0`.
+        self.publish_latency_metrics();
+        if self.pending_count.load(Ordering::Acquire) == 0 {
             return 0;
         }
         let cutoff = now_nanos.saturating_sub(FIRST_PACKET_WINDOW_SECS * NANOS_PER_SEC);
@@ -452,7 +625,7 @@ impl DepthFirstPacketTracker {
             .collect();
         for key in doomed {
             if pinned.remove(&key).is_some() {
-                self.pending_count.fetch_sub(1, Ordering::Relaxed);
+                self.pending_count.fetch_sub(1, Ordering::Release);
                 expired = expired.saturating_add(1);
             }
         }
@@ -495,6 +668,17 @@ pub fn global_depth_first_packet_tracker() -> &'static Arc<DepthFirstPacketTrack
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Nanoseconds to milliseconds as a FLOAT.
+    ///
+    /// `(elapsed / NANOS_PER_MILLI) as f64` — the form this replaced — divides as
+    /// INTEGERS and only then widens, so every arrival under one millisecond
+    /// records as `0.0`. The fast end is the end this instrument exists to see,
+    /// so the truncation destroyed exactly the resolution that matters. Pinned by
+    /// `elapsed_nanos_to_millis_keeps_sub_millisecond_resolution`.
+    fn elapsed_nanos_to_millis(elapsed_nanos: i64) -> f64 {
+        elapsed_nanos as f64 / NANOS_PER_MILLI as f64
+    }
 
     const T0: i64 = 1_700_000_000 * NANOS_PER_SEC;
 
@@ -926,13 +1110,18 @@ mod tests {
     }
 
     /// Scope lock 2026-10-13: the per-socket depth-200 first-packet samples
-    /// land on THIS histogram (label `basis = "depth200_socket"`), so the
-    /// two names must never drift apart.
+    /// land on THIS histogram's fixed-bucket counter families (label
+    /// `basis = "depth200_socket"`), so both the metric name and bucket bounds
+    /// must never drift apart.
     #[test]
     fn the_silent_swap_latency_samples_share_this_histogram_name() {
         assert_eq!(
             tickvault_core::websocket::silent_swap::FIRST_PACKET_LATENCY_METRIC,
             FIRST_PACKET_LATENCY_MS
+        );
+        assert_eq!(
+            tickvault_core::websocket::silent_swap::FIRST_PACKET_BUCKET_BOUNDS_MS,
+            FIRST_PACKET_BUCKET_BOUNDS_MS
         );
     }
 
@@ -948,5 +1137,80 @@ mod tests {
         // and the ordinary range is unchanged
         assert!((elapsed_nanos_to_millis(350 * NANOS_PER_MILLI) - 350.0).abs() < 1e-9);
         assert_eq!(elapsed_nanos_to_millis(0), 0.0);
+    }
+
+    #[test]
+    fn test_publish_latency_metrics_and_latency_snapshot_render_prometheus_series() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let tracker = DepthFirstPacketTracker::new();
+        metrics::with_local_recorder(&recorder, || {
+            tracker.record_subscribe_at(
+                10,
+                ExchangeSegment::NseFno,
+                DepthFeedKind::Twenty,
+                T0,
+                false,
+            );
+            tracker.record_subscribe_at(
+                11,
+                ExchangeSegment::NseFno,
+                DepthFeedKind::Twenty,
+                T0,
+                false,
+            );
+            // Sub-millisecond (0.5 ms -> le="1") and 150 ms (-> le="250").
+            assert_eq!(
+                tracker.observe_at(
+                    10,
+                    ExchangeSegment::NseFno.binary_code(),
+                    DepthFeedKind::Twenty,
+                    T0 + 500_000
+                ),
+                Some(500_000)
+            );
+            assert_eq!(
+                tracker.observe_at(
+                    11,
+                    ExchangeSegment::NseFno.binary_code(),
+                    DepthFeedKind::Twenty,
+                    T0 + 150 * NANOS_PER_MILLI
+                ),
+                Some(150 * NANOS_PER_MILLI)
+            );
+
+            let snap = tracker.latency_snapshot();
+            assert_eq!(snap.count, 2);
+            assert_eq!(snap.sum_nanos, 150 * NANOS_PER_MILLI as u64 + 500_000);
+            assert_eq!(snap.max_nanos, 150 * NANOS_PER_MILLI as u64);
+            assert_eq!(snap.buckets[0], 1, "0.5 ms lands in le=1");
+            assert_eq!(snap.buckets[5], 1, "150 ms is above le=100");
+            assert_eq!(snap.buckets[6], 2, "150 ms lands in le=250");
+            assert_eq!(snap.buckets[FIRST_PACKET_BUCKET_SLOTS - 1], 2);
+            assert_eq!(tracker.pending_count.load(Ordering::Acquire), 0);
+
+            tracker.publish_latency_metrics();
+            let rendered = handle.render();
+            assert!(
+                rendered.contains("tv_depth_first_packet_latency_ms_bucket{le=\"1\"} 1"),
+                "rendered={rendered}"
+            );
+            assert!(
+                rendered.contains("tv_depth_first_packet_latency_ms_bucket{le=\"250\"} 2"),
+                "rendered={rendered}"
+            );
+            assert!(
+                rendered.contains("tv_depth_first_packet_latency_ms_bucket{le=\"+Inf\"} 2"),
+                "rendered={rendered}"
+            );
+            assert!(
+                rendered.contains("tv_depth_first_packet_latency_ms_count 2"),
+                "rendered={rendered}"
+            );
+            assert!(
+                rendered.contains("tv_depth_first_packet_latency_ms_sum 150"),
+                "rendered={rendered}"
+            );
+        });
     }
 }

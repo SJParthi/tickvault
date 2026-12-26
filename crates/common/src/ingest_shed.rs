@@ -956,14 +956,15 @@ pub fn decide_shed_level_all_signals_tracked(
         (None, Some(_)) => {
             // Inside an active capture window with no measurable burn rate:
             // hold on a blind byte reading (`free_bytes == None`), backward
-            // clock, or implausible spike; clear on verified non-burning or
-            // re-anchored readings without cross-signal gating on `free_fraction`
-            // (fractional headroom is tracked independently in `state.by_fraction`).
+            // clock, immature anchor (`elapsed < MIN_BURN_OBSERVATION_SECS`),
+            // or implausible spike; clear ONLY on verified non-burning once
+            // the observation window has matured without cross-signal gating
+            // on `free_fraction` (fractional headroom is tracked independently
+            // in `state.by_fraction`).
             if let (Some(bytes), Some((af, asec))) = (free_bytes, anchor)
                 && let Some(elapsed) = secs_now.checked_sub(asec)
-                && (bytes >= af
-                    || elapsed < MIN_BURN_OBSERVATION_SECS
-                    || af.saturating_sub(bytes) < elapsed)
+                && elapsed >= MIN_BURN_OBSERVATION_SECS
+                && (bytes >= af || af.saturating_sub(bytes) < elapsed)
             {
                 state.by_exhaustion = ShedLevel::None;
             }
@@ -2323,9 +2324,11 @@ mod tests {
         assert_eq!(lvl_non_burning, ShedLevel::None);
         assert_eq!(state.by_exhaustion, ShedLevel::None);
 
-        // Re-anchored (elapsed < MIN_BURN_OBSERVATION_SECS) also clears without gating on 0.28.
+        // Re-anchored with immature observation window (`elapsed < MIN_BURN_OBSERVATION_SECS`)
+        // must HOLD `by_exhaustion` unchanged (both when burning and when flat/higher)
+        // until `MIN_BURN_OBSERVATION_SECS` elapses to verify burn actually stopped.
         state.by_exhaustion = ShedLevel::AllDepth;
-        let (lvl_reanchored, _, _) = decide_shed_level_all_signals_tracked(
+        let (lvl_reanchored_burning, _, _) = decide_shed_level_all_signals_tracked(
             &mut state,
             0.22,
             Some(219_000_000_000),
@@ -2336,7 +2339,37 @@ mod tests {
             mid_session_ist,
             0,
         );
-        assert_eq!(lvl_reanchored, ShedLevel::None);
+        assert_eq!(lvl_reanchored_burning, ShedLevel::AllDepth);
+        assert_eq!(state.by_exhaustion, ShedLevel::AllDepth);
+
+        let (lvl_reanchored_flat, _, _) = decide_shed_level_all_signals_tracked(
+            &mut state,
+            0.22,
+            Some(225_000_000_000),
+            0,
+            false,
+            Some((220_000_000_000, 1_000)),
+            1_000 + MIN_BURN_OBSERVATION_SECS - 1,
+            mid_session_ist,
+            0,
+        );
+        assert_eq!(lvl_reanchored_flat, ShedLevel::AllDepth);
+        assert_eq!(state.by_exhaustion, ShedLevel::AllDepth);
+
+        // Once the observation window reaches MIN_BURN_OBSERVATION_SECS with non-burning
+        // readings, `by_exhaustion` clears cleanly.
+        let (lvl_matured_clear, _, _) = decide_shed_level_all_signals_tracked(
+            &mut state,
+            0.22,
+            Some(225_000_000_000),
+            0,
+            false,
+            Some((220_000_000_000, 1_000)),
+            1_000 + MIN_BURN_OBSERVATION_SECS,
+            mid_session_ist,
+            0,
+        );
+        assert_eq!(lvl_matured_clear, ShedLevel::None);
         assert_eq!(state.by_exhaustion, ShedLevel::None);
 
         // Sub-1-byte/sec burn (af - bytes < elapsed) also clears without gating on 0.28.

@@ -504,7 +504,8 @@ pub fn tool_tail_errors(ctx: &Ctx, limit: i64, code: Option<&str>) -> Value {
     let mut unreadable_files: Vec<String> = Vec::new();
     let mut scanned_bytes: u64 = 0;
     for (name, f) in &files {
-        if scanned_bytes >= LOG_SCAN_MAX_TOTAL_BYTES {
+        let remaining_budget = LOG_SCAN_MAX_TOTAL_BYTES.saturating_sub(scanned_bytes);
+        if remaining_budget == 0 {
             skipped_files.push(name.clone());
             continue;
         }
@@ -515,12 +516,13 @@ pub fn tool_tail_errors(ctx: &Ctx, limit: i64, code: Option<&str>) -> Value {
         // per-line JSON parse and is skipped by the existing per-line
         // semantics. Wave-26: genuinely unreadable files are surfaced in
         // `unreadable_files` rather than vanishing silently.
-        let Ok((bytes, start, cut)) = read_tail_capped(f, LOG_READ_MAX_BYTES) else {
+        let per_file_cap = LOG_READ_MAX_BYTES.min(remaining_budget);
+        let Ok((bytes, start, cut)) = read_tail_capped(f, per_file_cap) else {
             unreadable_files.push(name.clone());
             continue;
         };
         let tail = &bytes[start..];
-        scanned_bytes = scanned_bytes.saturating_add(tail.len() as u64);
+        scanned_bytes = scanned_bytes.saturating_add(bytes.len() as u64);
         if cut {
             truncated_files.push(name.clone());
         }
@@ -669,7 +671,8 @@ pub fn tool_list_novel_signatures(ctx: &Ctx, since_minutes: i64) -> Result<Value
     let mut signatures_dropped: usize = 0;
     let mut scanned_bytes: u64 = 0;
     for (name, f) in &files {
-        if scanned_bytes >= LOG_SCAN_MAX_TOTAL_BYTES {
+        let remaining_budget = LOG_SCAN_MAX_TOTAL_BYTES.saturating_sub(scanned_bytes);
+        if remaining_budget == 0 {
             skipped_files.push(name.clone());
             continue;
         }
@@ -680,12 +683,13 @@ pub fn tool_list_novel_signatures(ctx: &Ctx, since_minutes: i64) -> Result<Value
         // per-line JSON parse and is skipped by the existing per-line
         // semantics. Wave-26: genuinely unreadable files are surfaced in
         // `unreadable_files` rather than vanishing silently.
-        let Ok((bytes, start, cut)) = read_tail_capped(f, LOG_READ_MAX_BYTES) else {
+        let per_file_cap = LOG_READ_MAX_BYTES.min(remaining_budget);
+        let Ok((bytes, start, cut)) = read_tail_capped(f, per_file_cap) else {
             unreadable_files.push(name.clone());
             continue;
         };
         let tail = &bytes[start..];
-        scanned_bytes = scanned_bytes.saturating_add(tail.len() as u64);
+        scanned_bytes = scanned_bytes.saturating_add(bytes.len() as u64);
         if cut {
             truncated_files.push(name.clone());
         }
@@ -879,7 +883,8 @@ pub fn tool_signature_history(ctx: &Ctx, signature: &Value, limit: i64) -> Value
     let mut unreadable_files: Vec<String> = Vec::new();
     let mut scanned_bytes: u64 = 0;
     for (name, f) in &files {
-        if scanned_bytes >= LOG_SCAN_MAX_TOTAL_BYTES {
+        let remaining_budget = LOG_SCAN_MAX_TOTAL_BYTES.saturating_sub(scanned_bytes);
+        if remaining_budget == 0 {
             skipped_files.push(name.clone());
             continue;
         }
@@ -890,12 +895,13 @@ pub fn tool_signature_history(ctx: &Ctx, signature: &Value, limit: i64) -> Value
         // per-line JSON parse and is skipped by the existing per-line
         // semantics. Wave-26: genuinely unreadable files are surfaced in
         // `unreadable_files` rather than vanishing silently.
-        let Ok((bytes, start, cut)) = read_tail_capped(f, LOG_READ_MAX_BYTES) else {
+        let per_file_cap = LOG_READ_MAX_BYTES.min(remaining_budget);
+        let Ok((bytes, start, cut)) = read_tail_capped(f, per_file_cap) else {
             unreadable_files.push(name.clone());
             continue;
         };
         let tail = &bytes[start..];
-        scanned_bytes = scanned_bytes.saturating_add(tail.len() as u64);
+        scanned_bytes = scanned_bytes.saturating_add(bytes.len() as u64);
         if cut {
             truncated_files.push(name.clone());
         }
@@ -1970,7 +1976,7 @@ pub fn tool_app_log_tail(ctx: &Ctx, limit: i64, date: Option<&str>) -> Value {
     let limit = clamp_tail_limit(limit);
     let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
     let tail_bytes = &bytes[read_start..];
-    let mut total_bytes_read = tail_bytes.len() as u64;
+    let mut total_bytes_read = bytes.len() as u64;
     let (lines_start, lines_read) = keep_last_lines(tail_bytes, limit);
     let text = legacy_textmode(&decode_utf8_replace(&tail_bytes[lines_start..]));
     let parsed_lines = legacy_file_lines(&text);
@@ -2038,7 +2044,7 @@ pub fn tool_app_log_tail(ctx: &Ctx, limit: i64, date: Option<&str>) -> Value {
                 break;
             };
             let prev_slice = &prev_bytes[prev_read_start..];
-            total_bytes_read = total_bytes_read.saturating_add(prev_slice.len() as u64);
+            total_bytes_read = total_bytes_read.saturating_add(prev_bytes.len() as u64);
             if prev_cut {
                 truncated = true;
             }
@@ -6195,5 +6201,152 @@ mod failure_arm_tests {
             );
             let _ = std::fs::remove_dir_all(&base);
         }
+    }
+
+    #[test]
+    fn test_wave44_scan_budget_charges_disk_bytes_on_newline_free_files_and_clamps_last_file() {
+        use std::io::Write as _;
+
+        // 1. Five newline-free sparse files of size LOG_READ_MAX_BYTES + 1 (32 MiB + 1 byte).
+        //    Each file has ZERO '\n' bytes, so `tail.len() == 0` while `bytes.len() == 32 MiB`.
+        //    Charging `bytes.len()` exhausts the 128 MiB budget after 4 files and skips the 5th.
+        let root1 =
+            std::env::temp_dir().join(format!("tv-mcp-w44-scan-budget-1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root1);
+        let machine1 = root1.join("data/logs/machine");
+        std::fs::create_dir_all(&machine1).unwrap();
+        let ctx1 = Ctx {
+            repo_root: root1.clone(),
+            cfg: config::EndpointsConfig::default(),
+        };
+
+        for hour in 10u8..=14 {
+            let p = machine1.join(format!("errors.jsonl.2026-12-26-{hour:02}"));
+            let f = std::fs::File::create(&p).unwrap();
+            f.set_len(LOG_READ_MAX_BYTES + 1).unwrap();
+        }
+
+        let tail_res = tool_tail_errors(&ctx1, 50, None);
+        assert_eq!(
+            tail_res["truncated_files"].as_array().unwrap().len(),
+            4,
+            "first 4 newline-free 32 MiB+ files should be read and truncated: {tail_res}"
+        );
+        assert_eq!(
+            tail_res["skipped_files"].as_array().unwrap().len(),
+            1,
+            "5th file must be skipped once 4 * 32 MiB = 128 MiB disk bytes are charged: {tail_res}"
+        );
+
+        let novel_res = tool_list_novel_signatures(&ctx1, 60).unwrap();
+        assert_eq!(
+            novel_res["truncated_files"].as_array().unwrap().len(),
+            4,
+            "{novel_res}"
+        );
+        assert_eq!(
+            novel_res["skipped_files"].as_array().unwrap().len(),
+            1,
+            "{novel_res}"
+        );
+
+        let hist_res = tool_signature_history(&ctx1, &json!("deadbeef"), 50);
+        assert_eq!(
+            hist_res["truncated_files"].as_array().unwrap().len(),
+            4,
+            "{hist_res}"
+        );
+        assert_eq!(
+            hist_res["skipped_files"].as_array().unwrap().len(),
+            1,
+            "{hist_res}"
+        );
+        let _ = std::fs::remove_dir_all(&root1);
+
+        // 2. Partial remaining budget clamping:
+        //    Create oldest files first so both mtime and filename order place:
+        //    - hours 14, 13, 12, 11 first: 4 * 30 MiB = 120 MiB (none individually > 32 MiB)
+        //    - hour 10 next: 10 MiB (> remaining 8 MiB -> per-file cap clamps to 8 MiB, truncated!)
+        //    - hour 09 last: 1 KiB (remaining budget 0 -> skipped!)
+        let root2 =
+            std::env::temp_dir().join(format!("tv-mcp-w44-scan-budget-2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root2);
+        let machine2 = root2.join("data/logs/machine");
+        std::fs::create_dir_all(&machine2).unwrap();
+        let ctx2 = Ctx {
+            repo_root: root2.clone(),
+            cfg: config::EndpointsConfig::default(),
+        };
+
+        let mib = 1024 * 1024u64;
+        // hour 09 (oldest): small valid file that must be skipped once budget hits 128 MiB.
+        std::fs::write(
+            machine2.join("errors.jsonl.2026-12-26-09"),
+            "{\"timestamp\":\"2026-12-26T09:00:00Z\",\"code\":\"TEST-09\",\"message\":\"skipped\"}\n",
+        )
+        .unwrap();
+        // hour 10: 10 MiB sparse file with a valid trailing JSON line (must be clamped to 8 MiB!).
+        {
+            let p10 = machine2.join("errors.jsonl.2026-12-26-10");
+            let f = std::fs::File::create(&p10).unwrap();
+            f.set_len(10 * mib).unwrap();
+            let mut f = std::fs::OpenOptions::new().append(true).open(&p10).unwrap();
+            writeln!(
+                f,
+                "\n{{\"timestamp\":\"2026-12-26T10:00:00Z\",\"code\":\"TEST-10\",\"message\":\"kept-tail\"}}"
+            )
+            .unwrap();
+        }
+        // hours 11..=14 (newest): 4 * 30 MiB = 120 MiB.
+        for hour in 11u8..=14 {
+            let p = machine2.join(format!("errors.jsonl.2026-12-26-{hour:02}"));
+            let f = std::fs::File::create(&p).unwrap();
+            f.set_len(30 * mib).unwrap();
+        }
+
+        let res2 = tool_tail_errors(&ctx2, 50, None);
+        assert_eq!(
+            res2["truncated_files"],
+            json!(["errors.jsonl.2026-12-26-10"]),
+            "10 MiB file with 8 MiB remaining budget must be clamped and reported truncated: {res2}"
+        );
+        assert_eq!(
+            res2["skipped_files"],
+            json!(["errors.jsonl.2026-12-26-09"]),
+            "6th file after 128 MiB budget exhaustion must be skipped: {res2}"
+        );
+        assert_eq!(
+            res2["count"],
+            json!(1),
+            "trailing valid JSON event inside the clamped 8 MiB tail should still be returned: {res2}"
+        );
+        let _ = std::fs::remove_dir_all(&root2);
+
+        // 3. tool_app_log_tail hourly rollover respects LOG_READ_MAX_BYTES using actual bytes.len().
+        let root3 =
+            std::env::temp_dir().join(format!("tv-mcp-w44-app-log-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root3);
+        let machine3 = root3.join("data/logs/machine");
+        std::fs::create_dir_all(&machine3).unwrap();
+        let ctx3 = Ctx {
+            repo_root: root3.clone(),
+            cfg: config::EndpointsConfig::default(),
+        };
+        // Hour 10: 20 MiB sparse + 1 line. Hour 11: 20 MiB sparse + 1 line (total > 32 MiB).
+        for hour in [10u8, 11u8] {
+            let p = machine3.join(format!("app.2026-12-26-{hour:02}"));
+            let f = std::fs::File::create(&p).unwrap();
+            f.set_len(20 * mib).unwrap();
+            let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+            writeln!(f, "\nhour-{hour}-line").unwrap();
+        }
+        let app_res = tool_app_log_tail(&ctx3, 50, Some("2026-12-26"));
+        assert_eq!(app_res["ok"], json!(true), "{app_res}");
+        assert_eq!(
+            app_res["truncated"],
+            json!(true),
+            "hourly rollover exceeding 32 MiB actual bytes read must clamp and report truncated=true: {app_res}"
+        );
+        let _ = std::fs::remove_dir_all(&root3);
     }
 }

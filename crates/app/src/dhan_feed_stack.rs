@@ -97,7 +97,7 @@ mod unbacked_depth;
 // Plan item J2 (2026-10-26): what the drain and its writer threads still
 // held at shutdown, counted rather than dropped silently.
 mod offload_spawn;
-mod shutdown_residue;
+pub mod shutdown_residue;
 mod watchdog_liveness;
 // Live audit LH-05 (2026-10-29): the worst delivery delay split by segment
 // class (index/cash vs contracts), local /metrics only.
@@ -324,7 +324,7 @@ static RING_DWELL_MAX_NANOS: std::sync::atomic::AtomicI64 = std::sync::atomic::A
 /// unit conversion and the ordering choice live in ONE place with their
 /// reasoning, instead of as a bare atomic call a later reader has to re-derive.
 pub fn record_ring_dwell(nanos: i64) {
-    RING_DWELL_MAX_NANOS.fetch_max(nanos, Ordering::Relaxed);
+    fetch_max_if_above(&RING_DWELL_MAX_NANOS, nanos);
 }
 
 /// Takes the maximum dwell and RESETS it, returning milliseconds.
@@ -1718,10 +1718,8 @@ pub struct LiveIngest {
     writer_done: Option<std::sync::mpsc::Receiver<()>>,
     /// The tick writer and rescue threads' queues, shared so an abandoned
     /// thread's batches are counted in ROWS (plan item J2).
-    writer_queue:
-        Option<shutdown_residue::OffloadQueue<tickvault_storage::tick_persistence::FlushBatch>>,
-    rescue_queue:
-        Option<shutdown_residue::OffloadQueue<tickvault_storage::tick_persistence::RescueBatch>>,
+    writer_queue: Option<shutdown_residue::TickFlushResidue>,
+    rescue_queue: Option<shutdown_residue::TickRescueResidue>,
     /// Previous closes, one per instrument, fed from the response-code-6
     /// packets this drain used to decode and discard.
     ///
@@ -2611,7 +2609,7 @@ impl LiveIngest {
         let queue = shutdown_residue::OffloadQueue::new(rx, |b| {
             (b.non_cas_rows() as u64, b.has_unbacked_rows())
         });
-        self.writer_queue = Some(queue.clone());
+        self.writer_queue = Some(queue.residue_handle());
         let (handed_off, handle) = rollback.handoff((sink, queue));
         if !handed_off {
             // Unreachable: the thread parks on this receive as its first act
@@ -2635,7 +2633,7 @@ impl LiveIngest {
         // somehow vanished before `recv()`, close rescue offload immediately
         // so the producer falls back inline instead of queueing rows nobody
         // will read.
-        let rescue_queue_handle = rescue_queue.clone();
+        let rescue_queue_handle = rescue_queue.residue_handle();
         if rescue_start_tx.send((rescue_sink, rescue_queue)).is_err() {
             error!(
                 code = ErrorCode::HotPath02WriterQueueDrop.code_str(),
@@ -9465,12 +9463,8 @@ pub struct DepthIngest {
     /// The depth writer and rescue threads' queues, shared so an abandoned
     /// thread's batches are counted in ROWS, the tick path's J2 accounting
     /// (2026-11-07). `None` until [`Self::spawn_offload_writer`].
-    writer_queue: Option<
-        shutdown_residue::OffloadQueue<tickvault_storage::depth_persistence::DepthFlushBatch>,
-    >,
-    rescue_queue: Option<
-        shutdown_residue::OffloadQueue<tickvault_storage::depth_persistence::DepthRescueBatch>,
-    >,
+    writer_queue: Option<shutdown_residue::DepthFlushResidue>,
+    rescue_queue: Option<shutdown_residue::DepthRescueResidue>,
 }
 
 impl DepthIngest {
@@ -9813,7 +9807,7 @@ impl DepthIngest {
         let (producer, sink, rx) = live.split_for_offload();
         self.writer = producer;
         let queue = shutdown_residue::OffloadQueue::new(rx, shutdown_residue::measure_depth_flush);
-        self.writer_queue = Some(queue.clone());
+        self.writer_queue = Some(queue.residue_handle());
         let (handed_off, handle) = rollback.handoff((sink, queue));
         if !handed_off {
             error!(
@@ -9830,7 +9824,7 @@ impl DepthIngest {
         // somehow vanished before `recv()`, close rescue offload immediately
         // so the producer falls back inline instead of queueing rows nobody
         // will read.
-        let rescue_queue_handle = rescue_queue.clone();
+        let rescue_queue_handle = rescue_queue.residue_handle();
         if rescue_start_tx.send((rescue_sink, rescue_queue)).is_err() {
             error!(
                 code = ErrorCode::HotPath02WriterQueueDrop.code_str(),
@@ -22746,7 +22740,7 @@ mod tests {
         let (producer, _sink, rx) = live.split_for_offload();
         depth.writer = producer;
         let queue = shutdown_residue::OffloadQueue::new(rx, shutdown_residue::measure_depth_flush);
-        depth.writer_queue = Some(queue.clone());
+        depth.writer_queue = Some(queue.residue_handle());
         // One batch from a frame the WAL refused, then one backed batch.
         depth.mark_all_pending_unbacked();
         drain_one_book_side(&mut depth);
@@ -22779,7 +22773,7 @@ mod tests {
         let (_rescue_sink, rescue_rx) = depth.writer.split_rescue_offload();
         let queue =
             shutdown_residue::OffloadQueue::new(rescue_rx, shutdown_residue::measure_depth_rescue);
-        depth.rescue_queue = Some(queue);
+        depth.rescue_queue = Some(queue.residue_handle());
         depth.mark_all_pending_unbacked();
         drain_one_book_side(&mut depth);
         assert_eq!(

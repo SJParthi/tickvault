@@ -63,7 +63,7 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 /// How many of the largest files are printed with their coverage.
-const LARGEST_FILES: usize = 15;
+const LARGEST_FILES: usize = 25;
 
 // ---------------------------------------------------------------------------
 // A small JSON reader for the llvm-cov export. It decodes only the fields

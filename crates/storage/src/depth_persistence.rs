@@ -875,14 +875,6 @@ pub fn book_self_heal_rename_target(now_unix_secs: i64) -> String {
     format!("{MARKET_DEPTH_BOOK_TABLE}_lh01_{}", date.format("%Y%m%d"))
 }
 
-/// IST second of day of `now_unix_secs`. Pure, O(1).
-fn ist_secs_of_day(now_unix_secs: i64) -> u32 {
-    let ist = now_unix_secs.saturating_add(i64::from(
-        tickvault_common::constants::IST_UTC_OFFSET_SECONDS,
-    ));
-    u32::try_from(ist.rem_euclid(86_400)).unwrap_or(0)
-}
-
 /// One `wal_tables()` read: `(applied, sequencer)` for `market_depth_book`.
 async fn book_wal_reading(client: &reqwest::Client, exec_url: &str) -> (Option<bool>, Option<i64>) {
     match crate::wal_suspension_watcher::fetch_wal_tables(client, exec_url).await {
@@ -901,8 +893,7 @@ async fn self_heal_empty_market_depth_book(
     questdb_config: &QuestDbConfig,
     now_unix_secs: i64,
 ) -> BookSelfHeal {
-    let replay_held =
-        crate::tick_spill_replay::depth_replay_held_at(ist_secs_of_day(now_unix_secs));
+    let replay_held = crate::tick_spill_replay::depth_replay_held_at_unix(now_unix_secs);
     if !replay_held {
         warn!(
             table = MARKET_DEPTH_BOOK_TABLE,
@@ -1760,10 +1751,140 @@ pub fn depth_spill_max_bytes() -> u64 {
     })
 }
 
-/// The depth drain's spill-folder byte total (see
-/// [`crate::tick_persistence::SpillHeldBytesCache`]).
-static DEPTH_DRAIN_SPILL_HELD: crate::tick_persistence::SpillHeldBytesCache =
-    crate::tick_persistence::SpillHeldBytesCache::new();
+/// TTL for [`DepthSpillHeldBytesCache`] (5 s, matching
+/// `SPILL_HELD_BYTES_CACHE_MAX_AGE`).
+const DEPTH_SPILL_HELD_CACHE_TTL_SECS: u64 = 5;
+const DEPTH_SPILL_HELD_CACHE_TTL: std::time::Duration =
+    std::time::Duration::from_secs(DEPTH_SPILL_HELD_CACHE_TTL_SECS);
+/// Maximum distinct directories tracked in [`DepthSpillHeldBytesCache`] (bounds
+/// parallel test tempdirs).
+const DEPTH_SPILL_HELD_CACHE_MAX_DIRS: usize = 32;
+
+#[derive(Debug, Clone, Copy)]
+struct DepthSpillHeldEntry {
+    bytes: u64,
+    refreshed_at: std::time::Instant,
+    fps: [Option<(std::time::SystemTime, u64)>; 2],
+}
+
+#[derive(Default)]
+struct DepthSpillHeldCacheState {
+    epoch: u64,
+    entries: std::collections::HashMap<PathBuf, DepthSpillHeldEntry>,
+}
+
+fn depth_spill_dir_fingerprint(dir: &Path) -> Option<(std::time::SystemTime, u64)> {
+    // O(1) EXEMPT: spill-fallback directory stat (replaces O(files) read_dir scan; runs only on disk spill path, never on the tick hot path)
+    let meta = std::fs::metadata(dir).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+fn depth_spill_tree_fingerprints(dir: &Path) -> [Option<(std::time::SystemTime, u64)>; 2] {
+    [
+        depth_spill_dir_fingerprint(dir),
+        depth_spill_dir_fingerprint(&dir.join(crate::tick_spill_replay::QUARANTINE_DIR)),
+    ]
+}
+
+/// Bounded TTL + directory-fingerprint `(mtime, len)` cache of depth spill +
+/// quarantine directory byte totals shared across drain, writer, and rescue
+/// paths. Scanning runs outside the mutex so concurrent spillers never block
+/// behind `read_dir`/`stat` I/O.
+struct DepthSpillHeldBytesCache {
+    state: std::sync::LazyLock<std::sync::Mutex<DepthSpillHeldCacheState>>,
+}
+
+impl DepthSpillHeldBytesCache {
+    const fn new() -> Self {
+        Self {
+            state: std::sync::LazyLock::new(|| {
+                std::sync::Mutex::new(DepthSpillHeldCacheState::default())
+            }),
+        }
+    }
+
+    fn held(&self, dir: &Path, now: std::time::Instant, scan: impl FnOnce(&Path) -> u64) -> u64 {
+        let cur_fps = depth_spill_tree_fingerprints(dir);
+        let epoch_before = {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = guard.entries.get(dir)
+                && entry.fps == cur_fps
+                && now
+                    .checked_duration_since(entry.refreshed_at)
+                    .is_some_and(|age| age < DEPTH_SPILL_HELD_CACHE_TTL)
+            {
+                return entry.bytes;
+            }
+            guard.epoch
+        };
+        let bytes = scan(dir);
+        let fresh_fps = depth_spill_tree_fingerprints(dir);
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.epoch == epoch_before {
+            if guard.entries.len() >= DEPTH_SPILL_HELD_CACHE_MAX_DIRS
+                && !guard.entries.contains_key(dir)
+            {
+                guard.entries.clear();
+                guard.epoch = guard.epoch.wrapping_add(1);
+            }
+            guard.entries.insert(
+                dir.to_path_buf(),
+                DepthSpillHeldEntry {
+                    bytes,
+                    refreshed_at: now,
+                    fps: fresh_fps,
+                },
+            );
+        }
+        bytes
+    }
+
+    fn note_written(&self, dir: &Path, written: u64) {
+        let fps = depth_spill_tree_fingerprints(dir);
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.epoch = guard.epoch.wrapping_add(1);
+        if guard
+            .entries
+            .get(dir)
+            .is_some_and(|entry| entry.fps[1] != fps[1])
+        {
+            // Quarantine subdirectory changed behind the cache's back (e.g.
+            // quarantine move/prune): evict instead of stamping fresh
+            // quarantine fingerprint onto stale cached bytes.
+            guard.entries.remove(dir);
+        } else if let Some(entry) = guard.entries.get_mut(dir) {
+            entry.bytes = entry.bytes.saturating_add(written);
+            entry.fps = fps;
+        }
+    }
+
+    fn invalidate(&self, dir: &Path) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.entries.remove(dir);
+        guard.epoch = guard.epoch.wrapping_add(1);
+    }
+}
+
+/// Depth spill-folder byte total cache used on drain, writer, and rescue paths.
+static DEPTH_DRAIN_SPILL_HELD: DepthSpillHeldBytesCache = DepthSpillHeldBytesCache::new();
+
+/// Invalidates the cached byte total for depth spill directory `dir` after a
+/// truncate, quarantine move/append, or prune. O(1).
+pub(crate) fn invalidate_depth_spill_held_cache(dir: &Path) {
+    DEPTH_DRAIN_SPILL_HELD.invalidate(dir);
+}
 
 /// Total bytes currently held in the depth spill directory.
 ///
@@ -1870,19 +1991,16 @@ fn spill_failed_depth_ilp(
     // under-cap case, which needs no free-space answer at all. Combined with
     // the per-write floor below that was TWO forks per depth rescue, on a path
     // that can run on the frame-drain task.
-    // The drain's inline fallback (no sync) reuses a fresh listing; the writer
-    // and rescue threads list every time (deep audit DA-12, NT-1).
-    let on_drain = sync.is_none();
-    let held = if on_drain {
-        DEPTH_DRAIN_SPILL_HELD.held(dir, std::time::Instant::now(), depth_spill_dir_bytes)
-    } else {
-        depth_spill_dir_bytes(dir)
-    };
+    // All depth spill callers (drain, writer, rescue) reuse the TTL +
+    // mtime-validated directory-bytes cache so repeated rescues stay O(1)
+    // instead of rescanning `dir` and `quarantine/` on every batch.
+    let held = DEPTH_DRAIN_SPILL_HELD.held(dir, std::time::Instant::now(), depth_spill_dir_bytes);
+    let mut cached_free_now: Option<Option<u64>> = None;
     if held >= cap_bytes {
         match crate::tick_persistence::classify_spill_ceiling(
             held,
             cap_bytes,
-            crate::tick_persistence::spill_free_bytes(dir),
+            *cached_free_now.get_or_insert_with(|| crate::tick_persistence::spill_free_bytes(dir)),
             // DEPTH reserve, NOT the tick reserve — depth must refuse first.
             // See `DEPTH_SPILL_FREE_RESERVE_BYTES` for the derivation and for
             // why sharing one reserve let record-only depth starve
@@ -1942,9 +2060,10 @@ fn spill_failed_depth_ilp(
     // falling into once already. `cap_bytes` was injected for that reason from
     // the start; the floor simply had not caught up.
     //
-    // Not memoised, deliberately: free space is a moving quantity and a
-    // cached answer describes a disk that no longer exists. One probe per
-    // rescue is free -- a rescue only happens when a flush already failed.
+    // Not memoised across calls, deliberately: free space is a moving quantity
+    // and a cached answer describes a disk that no longer exists. Within one
+    // rescue call, reuse the ceiling's probe if it already ran so we pay one
+    // `statvfs` instead of two.
     // FAIL CLOSED when the probe fails -- deliberately NOT the tick twin's
     // fail-open (2026-09-01, second adversarial round, hours after the reserve
     // split this defeats was shipped).
@@ -1972,7 +2091,8 @@ fn spill_failed_depth_ilp(
     // `df` now costs depth rows and never tick rows. That is the ordering the
     // operator set. The refusal is counted by the same blind counter, so the
     // event stays visible either way.
-    let free_now = crate::tick_persistence::spill_free_bytes(dir);
+    let free_now =
+        cached_free_now.unwrap_or_else(|| crate::tick_persistence::spill_free_bytes(dir));
     match crate::tick_persistence::classify_spill_floor(
         free_now,
         payload.len() as u64,
@@ -2030,7 +2150,16 @@ fn spill_failed_depth_ilp(
         .open(&path)?;
     let len_before = file.metadata().map_or(0, |m| m.len());
     let newly_created = len_before == 0;
-    crate::depth_spill_frame::append_framed_records(&mut file, payload, version)?;
+    let written_res =
+        crate::depth_spill_frame::append_framed_records_synced(&mut file, payload, version, false);
+    let written = match written_res {
+        Ok(written) => written,
+        Err(err) => {
+            invalidate_depth_spill_held_cache(dir);
+            return Err(err);
+        }
+    };
+    DEPTH_DRAIN_SPILL_HELD.note_written(dir, written);
     if let Some(sync) = sync {
         sync(&file)?;
         if newly_created && let Err(err) = crate::seal_spill::sync_directory(dir) {
@@ -2052,12 +2181,6 @@ fn spill_failed_depth_ilp(
                 );
             }
         }
-    }
-    if on_drain {
-        let grown = file
-            .metadata()
-            .map_or(payload.len() as u64, |m| m.len().saturating_sub(len_before));
-        DEPTH_DRAIN_SPILL_HELD.note_written(dir, grown);
     }
     Ok(path)
     // O(1) EXEMPT: end
@@ -8788,11 +8911,11 @@ mod tests {
             book_self_heal_rename_target(DP5_IN_HOLD_UNIX),
             "market_depth_book_lh01_20261106"
         );
-        assert!(crate::tick_spill_replay::depth_replay_held_at(
-            ist_secs_of_day(DP5_IN_HOLD_UNIX)
+        assert!(crate::tick_spill_replay::depth_replay_held_at_unix(
+            DP5_IN_HOLD_UNIX
         ));
-        assert!(!crate::tick_spill_replay::depth_replay_held_at(
-            ist_secs_of_day(DP5_OUT_OF_HOLD_UNIX)
+        assert!(!crate::tick_spill_replay::depth_replay_held_at_unix(
+            DP5_OUT_OF_HOLD_UNIX
         ));
         for o in BookSelfHeal::ALL {
             assert!(!o.as_str().is_empty());
@@ -9497,3 +9620,72 @@ mod depth_stage_oracle_tests;
 #[cfg(test)]
 #[path = "depth_questdb_down_chaos_tests.rs"]
 mod depth_questdb_down_chaos_tests;
+
+#[cfg(test)]
+mod wave44_cache_tests {
+    use super::*;
+
+    #[test]
+    fn test_invalidate_depth_spill_held_cache_tracks_append_and_truncate() {
+        let dir = std::env::temp_dir().join(format!(
+            "tv-depth-held-cache-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let f = dir.join("depth-dhan-1.dspl");
+        std::fs::write(&f, vec![b'a'; 128]).expect("seed");
+        let now = std::time::Instant::now();
+        assert_eq!(
+            DEPTH_DRAIN_SPILL_HELD.held(&dir, now, depth_spill_dir_bytes),
+            128
+        );
+        DEPTH_DRAIN_SPILL_HELD.note_written(&dir, 64);
+        assert_eq!(
+            DEPTH_DRAIN_SPILL_HELD.held(&dir, now, depth_spill_dir_bytes),
+            192
+        );
+        // External truncation + invalidation forces fresh scan returning 0.
+        std::fs::File::create(&f).expect("truncate");
+        invalidate_depth_spill_held_cache(&dir);
+        assert_eq!(
+            DEPTH_DRAIN_SPILL_HELD.held(&dir, now, depth_spill_dir_bytes),
+            0
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_note_written_evicts_when_quarantine_dir_fingerprint_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "tv-depth-held-cache-qfp-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let f = dir.join("depth-dhan-1.dspl");
+        std::fs::write(&f, vec![b'a'; 100]).expect("seed");
+        let now = std::time::Instant::now();
+        // Prime cache when `quarantine/` does not yet exist (`fps[1] == None`).
+        assert_eq!(
+            DEPTH_DRAIN_SPILL_HELD.held(&dir, now, depth_spill_dir_bytes),
+            100
+        );
+        // External quarantine creation + file write changes `fps[1]` from None -> Some(...).
+        let q = dir.join(crate::tick_spill_replay::QUARANTINE_DIR);
+        std::fs::create_dir_all(&q).expect("mkdir quarantine");
+        std::fs::write(q.join("q1.dspl"), vec![b'b'; 500]).expect("write quarantine file");
+        // `note_written` must detect `entry.fps[1] != fps[1]` and EVICT rather than
+        // stamping the new quarantine fingerprint onto stale 100 + 25 = 125 bytes!
+        DEPTH_DRAIN_SPILL_HELD.note_written(&dir, 25);
+        assert_eq!(
+            DEPTH_DRAIN_SPILL_HELD.held(&dir, now, depth_spill_dir_bytes),
+            600,
+            "cache must evict and rescan full 100 + 500 = 600 bytes when quarantine dir changed"
+        );
+        invalidate_depth_spill_held_cache(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -124,6 +124,13 @@ fn tail_gate() -> Result<(), String> {
     gate.case("observe_refused_full", |n| {
         black_box(detector.observe(black_box(observation(UNTRACKED, n)))).refused
     });
+    gate.case("observe_tracked_hit", |n| {
+        let k = keys[(n as usize) % CAPACITY];
+        black_box(detector.observe_tracked(black_box(observation(k, n)))).is_some()
+    });
+    gate.case("observe_tracked_miss", |n| {
+        black_box(detector.observe_tracked(black_box(observation(UNTRACKED, n)))).is_none()
+    });
     gate.finish()
 }
 

@@ -554,10 +554,12 @@ pub async fn ensure_feed_scoreboard_tables_with(
 }
 
 /// Builds the ILP-over-HTTP conf string (per-flush server ACK — the
-/// 2026-07-05 fire-and-forget lesson; cold path, once/day).
+/// 2026-07-05 fire-and-forget lesson; PR39: `retry_timeout=0;request_timeout=5000;`
+/// so a dead QuestDB never stalls the writer inside questdb-rs's default
+/// retry loop; cold path, once/day).
 fn scoreboard_ilp_http_conf(config: &QuestDbConfig) -> String {
     format!(
-        "http::addr={}:{};protocol_version=1;",
+        "http::addr={}:{};protocol_version=1;retry_timeout=0;request_timeout=5000;",
         config.host, config.http_port
     )
 }
@@ -1215,7 +1217,10 @@ mod tests {
             ilp_port: 9009,
         };
         let conf = scoreboard_ilp_http_conf(&cfg);
-        assert_eq!(conf, "http::addr=tv-questdb:9000;protocol_version=1;");
+        assert_eq!(
+            conf,
+            "http::addr=tv-questdb:9000;protocol_version=1;retry_timeout=0;request_timeout=5000;"
+        );
         assert!(!conf.contains("9009"), "must not target ILP TCP: {conf}");
     }
 

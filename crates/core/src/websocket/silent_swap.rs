@@ -53,10 +53,12 @@
 //!   one compare-and-swap, plus one clock-anchor load on the one frame that
 //!   clears it. O(1), no allocation, no lock, no metric.
 //! * [`SilentSwapWatch::arm`] / [`SilentSwapWatch::poll`]: the connection
-//!   task, once per swap and once per idle tick. O(1). The poll records one
-//!   histogram sample per cleared swap; the production recorder can allocate
-//!   a bucket block about once every 64 samples (the same as
-//!   `depth_first_packet`), never per frame.
+//!   task, once per swap and once per idle tick. O(1). The poll folds one
+//!   sample per cleared swap into fixed-size atomic latency buckets and
+//!   publishes cumulative Prometheus `_bucket`/`_count`/`_sum` counters
+//!   labelled `basis = "depth200_socket"` (same counter families as
+//!   `depth_first_packet`, zero `AtomicBucket` histogram allocations, never
+//!   per frame).
 //!
 //! # Honest limits
 //!
@@ -118,13 +120,33 @@ pub fn resubscribe_after() -> Duration {
 /// Local `/metrics` only: no EMF name, no alarm (scope lock 2026-10-13).
 pub const SILENT_SWAP_RESUBSCRIBE_METRIC: &str = "tv_depth200_silent_swap_resubscribe_total";
 
-/// The first-packet latency histogram the app's `depth_first_packet` module
-/// already publishes (same name, pinned equal by an app test). This module
-/// adds samples labelled `basis = "depth200_socket"`: milliseconds from a
+/// Base name of the first-packet latency counter families (`*_bucket`,
+/// `*_count`, `*_sum`) that the app's `depth_first_packet` module publishes
+/// (same name and bucket boundaries, pinned equal by an app test). This module
+/// publishes samples labelled `basis = "depth200_socket"`: milliseconds from a
 /// depth-200 swap's subscribe to the new contract's first packet ON THAT
 /// SOCKET, for every swap (the contract-keyed tracker refuses many depth-200
 /// swaps). Local `/metrics` only; the name is not EMF-selected.
 pub const FIRST_PACKET_LATENCY_METRIC: &str = "tv_depth_first_packet_latency_ms";
+
+/// Upper bounds, in milliseconds, of [`FIRST_PACKET_LATENCY_METRIC`] buckets,
+/// matching `depth_first_packet::FIRST_PACKET_BUCKET_BOUNDS_MS` and
+/// `API_MS_HISTOGRAM_BUCKETS`.
+pub const FIRST_PACKET_BUCKET_BOUNDS_MS: [u64; 14] = [
+    1, 5, 10, 25, 50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000, 30_000, 60_000,
+];
+
+/// Number of atomic bucket slots: one per upper bound plus the `+Inf` overflow slot.
+pub const FIRST_PACKET_BUCKET_SLOTS: usize = FIRST_PACKET_BUCKET_BOUNDS_MS.len() + 1;
+
+const FIRST_PACKET_BUCKET_LE: [&str; FIRST_PACKET_BUCKET_SLOTS] = [
+    "1", "5", "10", "25", "50", "100", "250", "500", "1000", "2500", "5000", "10000", "30000",
+    "60000", "+Inf",
+];
+
+const FIRST_PACKET_LATENCY_BUCKET_SERIES: &str = "tv_depth_first_packet_latency_ms_bucket";
+const FIRST_PACKET_LATENCY_COUNT_SERIES: &str = "tv_depth_first_packet_latency_ms_count";
+const FIRST_PACKET_LATENCY_SUM_SERIES: &str = "tv_depth_first_packet_latency_ms_sum";
 
 /// Every `outcome` label of [`SILENT_SWAP_RESUBSCRIBE_METRIC`], so each series
 /// exists at zero from boot.
@@ -444,8 +466,80 @@ loom::lazy_static! {
     static ref REGISTER: SilentSwapRegister = SilentSwapRegister::new();
 }
 
-/// Nanoseconds in a millisecond, as the float the histogram takes.
-const NANOS_PER_MILLI_F64: f64 = 1_000_000.0;
+/// Nanoseconds in a millisecond.
+const NANOS_PER_MILLI: u64 = 1_000_000;
+
+/// Fixed-size zero-allocation atomic latency buckets matching
+/// `depth_first_packet::FirstPacketLatencyBuckets`, publishing cumulative
+/// Prometheus `_bucket` / `_count` / `_sum` counter series labelled
+/// `basis = "depth200_socket"` so both producers share the exact same
+/// `# TYPE ... counter` metric families with zero histogram `# TYPE` collision.
+struct SilentSwapLatencyBuckets {
+    buckets: [StdAtomicU64; FIRST_PACKET_BUCKET_SLOTS],
+    sum_nanos: StdAtomicU64,
+}
+
+impl SilentSwapLatencyBuckets {
+    const fn new() -> Self {
+        Self {
+            buckets: [const { StdAtomicU64::new(0) }; FIRST_PACKET_BUCKET_SLOTS],
+            sum_nanos: StdAtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn record_nanos(&self, elapsed_nanos: i64) {
+        let ns = u64::try_from(elapsed_nanos).unwrap_or(0);
+        let index = FIRST_PACKET_BUCKET_BOUNDS_MS
+            .iter()
+            .position(|&bound_ms| ns <= bound_ms.saturating_mul(NANOS_PER_MILLI))
+            .unwrap_or(FIRST_PACKET_BUCKET_BOUNDS_MS.len());
+        // Order `sum_nanos` BEFORE the Release bucket increment so Acquire
+        // bucket loads in `cumulative()` never observe a bucket count ahead of
+        // `sum_nanos` on weak-memory (ARM64) CPUs.
+        self.sum_nanos.fetch_add(ns, Ordering::Relaxed);
+        if let Some(bucket) = self.buckets.get(index) {
+            bucket.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    fn cumulative(&self) -> [u64; FIRST_PACKET_BUCKET_SLOTS] {
+        let mut out = [0_u64; FIRST_PACKET_BUCKET_SLOTS];
+        let mut running = 0_u64;
+        for (slot, bucket) in out.iter_mut().zip(&self.buckets) {
+            running = running.saturating_add(bucket.load(Ordering::Acquire));
+            *slot = running;
+        }
+        out
+    }
+
+    fn publish(&self) {
+        let cumulative = self.cumulative();
+        let total = cumulative[FIRST_PACKET_BUCKET_SLOTS - 1];
+        let sum_ms = self.sum_nanos.load(Ordering::Relaxed) / NANOS_PER_MILLI;
+        for (le, value) in FIRST_PACKET_BUCKET_LE.iter().zip(cumulative) {
+            metrics::counter!(
+                FIRST_PACKET_LATENCY_BUCKET_SERIES,
+                "basis" => "depth200_socket",
+                "le" => *le
+            )
+            .absolute(value);
+        }
+        metrics::counter!(
+            FIRST_PACKET_LATENCY_COUNT_SERIES,
+            "basis" => "depth200_socket"
+        )
+        .absolute(total);
+        metrics::counter!(
+            FIRST_PACKET_LATENCY_SUM_SERIES,
+            "basis" => "depth200_socket"
+        )
+        .absolute(sum_ms);
+    }
+}
+
+/// Process-wide depth-200 socket first-packet latency buckets.
+static DEPTH200_FIRST_PACKET_LATENCY: SilentSwapLatencyBuckets = SilentSwapLatencyBuckets::new();
 
 /// The socket read task's half: called for EVERY frame read on every socket,
 /// before the frame is handed to the sink, so a frame the drain later sheds
@@ -462,11 +556,12 @@ pub fn note_depth200_frame(slot: ConnectionSlot, frame: &[u8], received: Instant
     }
 }
 
-/// Records one cleared swap's first-packet time. Called from the connection
-/// task's poll, once per cleared swap, never per frame.
+/// Records one cleared swap's first-packet time into fixed atomic buckets and
+/// updates the `basis = "depth200_socket"` Prometheus counter series. Called
+/// from the connection task's poll, once per cleared swap, never per frame.
 fn record_first_packet(elapsed_nanos: i64) {
-    metrics::histogram!(FIRST_PACKET_LATENCY_METRIC, "basis" => "depth200_socket")
-        .record(elapsed_nanos as f64 / NANOS_PER_MILLI_F64);
+    DEPTH200_FIRST_PACKET_LATENCY.record_nanos(elapsed_nanos);
+    DEPTH200_FIRST_PACKET_LATENCY.publish();
 }
 
 /// Registers every outcome of [`SILENT_SWAP_RESUBSCRIBE_METRIC`] at zero.
@@ -1084,5 +1179,142 @@ mod tests {
         reg.store(SLOT, word, 500_000);
         assert_eq!(reg.note_packet(SLOT, 70_002, 2, 500_250), Some(250));
         assert_eq!(reg.take_elapsed(SLOT), Some(250));
+    }
+
+    #[test]
+    fn test_silent_swap_first_packet_latency_uses_fixed_bucket_counters_no_histogram() {
+        use std::sync::{Arc, Mutex};
+
+        struct CaptureCounter {
+            key: String,
+            sink: Arc<Mutex<Vec<(String, u64)>>>,
+        }
+
+        impl metrics::CounterFn for CaptureCounter {
+            fn increment(&self, _value: u64) {}
+
+            fn absolute(&self, value: u64) {
+                self.sink
+                    .lock()
+                    .expect("sink")
+                    .push((self.key.clone(), value));
+            }
+        }
+
+        struct NoHistogramRecorder {
+            counters: Arc<Mutex<Vec<(String, u64)>>>,
+            histograms: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl metrics::Recorder for NoHistogramRecorder {
+            fn describe_counter(
+                &self,
+                _key: metrics::KeyName,
+                _unit: Option<metrics::Unit>,
+                _description: metrics::SharedString,
+            ) {
+            }
+
+            fn describe_gauge(
+                &self,
+                _key: metrics::KeyName,
+                _unit: Option<metrics::Unit>,
+                _description: metrics::SharedString,
+            ) {
+            }
+
+            fn describe_histogram(
+                &self,
+                _key: metrics::KeyName,
+                _unit: Option<metrics::Unit>,
+                _description: metrics::SharedString,
+            ) {
+            }
+
+            fn register_counter(
+                &self,
+                key: &metrics::Key,
+                _metadata: &metrics::Metadata<'_>,
+            ) -> metrics::Counter {
+                let labels: Vec<String> = key
+                    .labels()
+                    .map(|l| format!("{}={}", l.key(), l.value()))
+                    .collect();
+                let formatted = format!("{}{{{}}}", key.name(), labels.join(","));
+                metrics::Counter::from_arc(Arc::new(CaptureCounter {
+                    key: formatted,
+                    sink: Arc::clone(&self.counters),
+                }))
+            }
+
+            fn register_gauge(
+                &self,
+                _key: &metrics::Key,
+                _metadata: &metrics::Metadata<'_>,
+            ) -> metrics::Gauge {
+                metrics::Gauge::noop()
+            }
+
+            fn register_histogram(
+                &self,
+                key: &metrics::Key,
+                _metadata: &metrics::Metadata<'_>,
+            ) -> metrics::Histogram {
+                self.histograms
+                    .lock()
+                    .expect("histograms")
+                    .push(key.name().to_owned());
+                metrics::Histogram::noop()
+            }
+        }
+
+        // Isolated bucket accounting check.
+        let local = SilentSwapLatencyBuckets::new();
+        local.record_nanos(500_000); // 0.5 ms -> le="1"
+        local.record_nanos(150 * NANOS_PER_MILLI as i64); // 150 ms -> le="250"
+        local.record_nanos(90_000 * NANOS_PER_MILLI as i64); // 90 s -> le="+Inf"
+        let cum = local.cumulative();
+        assert_eq!(cum[0], 1, "0.5 ms lands in le=1");
+        assert_eq!(cum[5], 1, "150 ms is above le=100");
+        assert_eq!(cum[6], 2, "150 ms lands in le=250");
+        assert_eq!(
+            cum[FIRST_PACKET_BUCKET_SLOTS - 2],
+            2,
+            "90 s is above le=60000"
+        );
+        assert_eq!(cum[FIRST_PACKET_BUCKET_SLOTS - 1], 3, "+Inf holds all 3");
+
+        // Recorder check: publishing emits ONLY counter families with
+        // `basis=depth200_socket` and ZERO histogram registrations.
+        let counters = Arc::new(Mutex::new(Vec::new()));
+        let histograms = Arc::new(Mutex::new(Vec::new()));
+        let recorder = NoHistogramRecorder {
+            counters: Arc::clone(&counters),
+            histograms: Arc::clone(&histograms),
+        };
+        metrics::with_local_recorder(&recorder, || {
+            local.publish();
+            record_first_packet(25 * NANOS_PER_MILLI as i64);
+        });
+        assert!(
+            histograms.lock().expect("histograms").is_empty(),
+            "silent_swap must never register a metrics::histogram! (would collide with # TYPE counter)"
+        );
+        let recorded = counters.lock().expect("counters");
+        assert!(recorded.iter().any(|(k, v)| {
+            k == "tv_depth_first_packet_latency_ms_bucket{basis=depth200_socket,le=1}" && *v == 1
+        }));
+        assert!(recorded.iter().any(|(k, v)| {
+            k == "tv_depth_first_packet_latency_ms_bucket{basis=depth200_socket,le=250}" && *v == 2
+        }));
+        assert!(recorded.iter().any(|(k, v)| {
+            k == "tv_depth_first_packet_latency_ms_bucket{basis=depth200_socket,le=+Inf}" && *v == 3
+        }));
+        assert!(recorded.iter().any(|(k, v)| {
+            k == "tv_depth_first_packet_latency_ms_count{basis=depth200_socket}" && *v == 3
+        }));
+        assert!(recorded.iter().any(|(k, v)| {
+            k == "tv_depth_first_packet_latency_ms_sum{basis=depth200_socket}" && *v == 90_150
+        }));
     }
 }

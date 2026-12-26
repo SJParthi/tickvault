@@ -678,6 +678,8 @@ fn test_regression_scheduled_lanes_that_end_red_open_an_issue() {
         "chaos-nightly",
         "fuzz",
         "safety",
+        "security-audit",
+        "secret-scan",
     ] {
         assert_contains(job, &format!(" {lane}"), "every scheduled lane is read");
         let file = read(&format!(".github/workflows/{lane}.yml"));
@@ -1951,5 +1953,86 @@ fn deploy_aws_after_close_absorbs_cron_lag_without_weakening_safety_guards() {
     assert!(
         inflight < dispatch,
         "in-flight deploy-aws dedup must run before dispatching a duplicate deploy"
+    );
+}
+
+/// Extracts `(package, test_target)` pairs from `run_loom <pkg> <count> --test <t>...`
+/// lines in `ci.yml`'s `loom-concurrency` job or `cargo test -p <pkg> --features loom --test <t>...`
+/// lines in `full-test-nightly.yml`'s `Loom models (native aarch64)` step.
+fn extract_loom_targets(text: &str, mode: &str) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        let pkg = match mode {
+            "ci" if tokens.first() == Some(&"run_loom") => {
+                // Skip function definition `run_loom() {` (handled because first token is `run_loom()`).
+                tokens.get(1).copied()
+            }
+            "nightly"
+                if tokens.len() >= 5
+                    && tokens[0] == "cargo"
+                    && tokens[1] == "test"
+                    && tokens[2] == "-p"
+                    && tokens.contains(&"loom") =>
+            {
+                tokens.get(3).copied()
+            }
+            _ => None,
+        };
+        let Some(pkg) = pkg else {
+            continue;
+        };
+        let mut idx = 0;
+        while idx + 1 < tokens.len() {
+            if tokens[idx] == "--test" {
+                pairs.push((pkg.to_owned(), tokens[idx + 1].to_owned()));
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+        }
+    }
+    pairs.sort();
+    pairs
+}
+
+// Regression (Wave 44): `ci.yml` already checks `crates/*/tests/loom_*.rs` on
+// disk against its `run_loom` invocations, but `full-test-nightly.yml`'s native
+// aarch64 `Loom models` step had no lockstep check and could silently drift when
+// new Loom models are added.
+#[test]
+fn aarch64_nightly_loom_models_stay_in_lockstep_with_ci_yml() {
+    let ci = read(CI_WORKFLOW);
+    let nightly = read(".github/workflows/full-test-nightly.yml");
+    let (_, arm_loom) = nightly
+        .split_once("- name: Loom models (native aarch64)")
+        .expect("full-test-nightly.yml must carry `Loom models (native aarch64)` step");
+    let arm_step = arm_loom
+        .split_once("\n      - name:")
+        .map_or(arm_loom, |(step, _)| step);
+
+    let ci_targets = extract_loom_targets(&ci, "ci");
+    let nightly_targets = extract_loom_targets(arm_step, "nightly");
+
+    assert!(
+        ci_targets.len() >= 10,
+        "expected >= 10 Loom targets in ci.yml, parsed {ci_targets:?}"
+    );
+    assert_eq!(
+        nightly_targets, ci_targets,
+        "full-test-nightly.yml native aarch64 `Loom models` drifted from ci.yml `loom-concurrency`!\n  ci.yml:                {ci_targets:?}\n  full-test-nightly.yml: {nightly_targets:?}"
+    );
+
+    // Self-test: dropping one model from nightly breaks lockstep.
+    let dropped = arm_step.replacen(" --test loom_circuit_breaker", "", 1);
+    assert_ne!(dropped, arm_step);
+    assert_ne!(
+        extract_loom_targets(&dropped, "nightly"),
+        ci_targets,
+        "lockstep guard must catch a dropped aarch64 Loom target"
     );
 }

@@ -123,6 +123,17 @@ mod loom_tests {
             })
         }
 
+        fn new_poll_only() -> Arc<Self> {
+            Arc::new(Self {
+                gate: WakeGate::new_poll_only(),
+                queue: Queue(Mutex::new((VecDeque::new(), false))),
+                notify: Notify {
+                    state: Mutex::new((false, Waiter::Away)),
+                    wake: Condvar::new(),
+                },
+            })
+        }
+
         fn send(&self, item: u32) {
             self.queue.push(item);
             self.gate.after_push(|| self.notify.notify_one());
@@ -371,5 +382,77 @@ mod loom_tests {
             },
             real_sleep
         ));
+    }
+
+    /// Wave 44 F5 proof: a poll-only [`WakeGate`] (`new_poll_only`) skips
+    /// `fence(SeqCst)` and invokes `wake()` ZERO times across pushes and close,
+    /// while a polling consumer still receives every item and observes close.
+    #[test]
+    fn poll_only_gate_delivers_all_items_and_close_with_zero_wakes() {
+        model(|| {
+            let ring = Ring::new_poll_only();
+            assert!(ring.gate.is_poll_only());
+            ring.gate.add_sender();
+            let wakes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let producers = [11_u32, 22_u32].map(|item| {
+                let sender = Arc::clone(&ring);
+                let w = std::sync::Arc::clone(&wakes);
+                thread::spawn(move || {
+                    sender.queue.push(item);
+                    sender.gate.after_push(|| {
+                        w.fetch_add(1, Ordering::Relaxed);
+                        sender.notify.notify_one();
+                    });
+                    sender.gate.drop_sender(
+                        || sender.queue.close(),
+                        || {
+                            w.fetch_add(1, Ordering::Relaxed);
+                            sender.notify.notify_one();
+                        },
+                    );
+                })
+            });
+            let mut got = Vec::new();
+            loop {
+                match ring.queue.pop() {
+                    Ok(item) => got.push(item),
+                    Err(PopError::Closed) => break,
+                    Err(PopError::Empty) => thread::yield_now(),
+                }
+            }
+            for producer in producers {
+                producer.join().expect("producer");
+            }
+            got.sort_unstable();
+            assert_eq!(got, vec![11, 22]);
+            assert!(ring.gate.senders_gone());
+            assert_eq!(
+                wakes.load(Ordering::Relaxed),
+                0,
+                "poll-only gate must never invoke wake on push or drop"
+            );
+        });
+    }
+
+    /// Wave 44 F5 proof: downgrading observer-only `busy_polling` stores to
+    /// `Ordering::Relaxed` preserves wake-capable Dekker safety across every
+    /// interleaving of `set_busy_polling`, `before_sleep`, `after_push`, and close.
+    #[test]
+    fn relaxed_busy_polling_toggle_racing_sleep_and_push_never_strands() {
+        model(|| {
+            let ring = Ring::new();
+            assert!(!ring.gate.is_poll_only());
+            let sender = Arc::clone(&ring);
+            let producer = thread::spawn(move || {
+                sender.send(77);
+                sender.drop_sender();
+            });
+            ring.gate.set_busy_polling(true);
+            ring.gate.set_busy_polling(false);
+            ring.gate.set_busy_polling(true);
+            assert_eq!(ring.recv(), Some(77));
+            assert_eq!(ring.recv(), None);
+            producer.join().expect("producer");
+        });
     }
 }
