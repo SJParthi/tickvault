@@ -59,11 +59,12 @@ use tracing::{error, info, warn};
 
 use crate::tick_spill_replay::{
     EmptyOutcome, LineIsolation, QUARANTINE_DIR, REPLAY_LINES_REJECTED_COUNTER,
-    REPLAY_MAX_CHUNK_BYTES, SpillReplayOutcome, SpillSinkView, describe_send_error,
-    empty_drained_closed_file, forget_resume_offset, ilp_chunk_ranges, is_permanent_refusal,
-    isolate_refused_lines, note_spill_ack, note_spill_file_unreadable, quarantine_spill_file,
-    record_resume_offset, resend_through_for, resume_offset_for, rewind_after_suspicion,
-    set_aside_rejected_lines, spill_file_may_still_be_appended,
+    REPLAY_MAX_CHUNK_BYTES, SPILL_REPLAY_HELD_COUNTER, SpillReplayOutcome, SpillSinkView,
+    describe_send_error, empty_drained_closed_file, forget_resume_offset, fresh_sink_view,
+    hold_has_begun, ilp_chunk_ranges, is_permanent_refusal, isolate_refused_lines, note_spill_ack,
+    note_spill_file_unreadable, quarantine_spill_file, record_resume_offset, replay_policy_for_dir,
+    resend_through_for, resume_offset_for, rewind_after_suspicion, set_aside_rejected_lines,
+    spill_file_may_still_be_appended,
 };
 
 /// File extension of the framed depth spill. Deliberately not `ilp`, so the
@@ -184,55 +185,85 @@ pub fn encode_header(version: u8, payload: &[u8]) -> std::io::Result<[u8; FRAME_
     Ok(header)
 }
 
-/// Appends `payload` to `file` as one or more framed records and returns how
-/// many records were written.
+/// Appends `payload` to `file` as one or more framed records, syncing to stable
+/// storage (`sync_data()`) outside [`FRAMED_APPEND_LOCK`], and returns how many
+/// records were written.
 ///
-/// A v1 payload is cut at line boundaries into records of about
-/// [`REPLAY_MAX_CHUNK_BYTES`], the size replay POSTs; a v2 payload is binary
-/// and is written as one record. All records of one call are written under
-/// one hold of [`FRAMED_APPEND_LOCK`], so no other spill can land between
-/// them. The caller syncs.
+/// Compatibility wrapper around [`append_framed_records_synced`] with
+/// `sync = true`. Callers that control sync durability themselves (such as
+/// `depth_persistence::spill_failed_depth_ilp`, which passes
+/// `SPILL_UNSYNCED_ON_DRAIN` on the frame drain and a single `fdatasync` on
+/// writer/rescue threads) call [`append_framed_records_synced`] directly with
+/// `sync = false`.
 ///
 /// # Errors
-/// Any write error, or `InvalidInput` from [`encode_header`]. A failed write
-/// can leave a torn record at the end of the file; replay sets it aside.
+/// Any write or sync error, or `InvalidInput` from [`encode_header`].
 pub fn append_framed_records(
     file: &mut File,
     payload: &[u8],
     version: u8,
 ) -> std::io::Result<usize> {
+    let _bytes_written = append_framed_records_synced(file, payload, version, true)?;
+    Ok(if version == ILP_VERSION_1 {
+        ilp_chunk_ranges(payload, REPLAY_MAX_CHUNK_BYTES).len()
+    } else {
+        1
+    })
+}
+
+/// Appends `payload` to `file` as one or more framed records with
+/// caller-controlled durability (`sync`), returning exact bytes written by this
+/// call (header + payload across every record written).
+///
+/// A v1 payload is cut at line boundaries into records of about
+/// [`REPLAY_MAX_CHUNK_BYTES`], the size replay POSTs; a v2 payload is binary
+/// and is written as one record. All records of one call are written under
+/// one hold of [`FRAMED_APPEND_LOCK`], so no other spill can land between
+/// them. When `sync` is `true`, calls `file.sync_data()?` outside the lock;
+/// when `sync` is `false`, the caller owns sync scheduling (e.g. unsynced on
+/// the frame drain, or a single caller-issued `fdatasync` off-drain).
+///
+/// # Errors
+/// Any write or sync error, or `InvalidInput` from [`encode_header`]. A failed
+/// write truncates the partial tail back to the last complete record boundary.
+pub fn append_framed_records_synced(
+    file: &mut File,
+    payload: &[u8],
+    version: u8,
+    sync: bool,
+) -> std::io::Result<u64> {
     // O(1) EXEMPT: begin — cold path, runs only after a flush already failed.
     let guard = FRAMED_APPEND_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut last_good_len = file.metadata().map(|m| m.len()).ok();
-    let write_res: std::io::Result<usize> = (|| {
-        let mut records = 0_usize;
+    let write_res: std::io::Result<u64> = (|| {
+        let mut bytes_written = 0_u64;
         if version == ILP_VERSION_1 {
             for range in ilp_chunk_ranges(payload, REPLAY_MAX_CHUNK_BYTES) {
                 let part = &payload[range];
                 let header = encode_header(version, part)?;
                 file.write_all(&header)?;
                 file.write_all(part)?;
+                let rec_bytes = u64::try_from(FRAME_HEADER_BYTES.saturating_add(part.len()))
+                    .unwrap_or(u64::MAX);
                 if let Some(len) = last_good_len.as_mut() {
-                    let rec_bytes = u64::try_from(FRAME_HEADER_BYTES.saturating_add(part.len()))
-                        .unwrap_or(u64::MAX);
                     *len = len.saturating_add(rec_bytes);
                 }
-                records = records.saturating_add(1);
+                bytes_written = bytes_written.saturating_add(rec_bytes);
             }
         } else {
             let header = encode_header(version, payload)?;
             file.write_all(&header)?;
             file.write_all(payload)?;
+            let rec_bytes =
+                u64::try_from(FRAME_HEADER_BYTES.saturating_add(payload.len())).unwrap_or(u64::MAX);
             if let Some(len) = last_good_len.as_mut() {
-                let rec_bytes = u64::try_from(FRAME_HEADER_BYTES.saturating_add(payload.len()))
-                    .unwrap_or(u64::MAX);
                 *len = len.saturating_add(rec_bytes);
             }
-            records = 1;
+            bytes_written = rec_bytes;
         }
-        Ok(records)
+        Ok(bytes_written)
     })();
     if write_res.is_err()
         && let Some(good_len) = last_good_len
@@ -250,11 +281,13 @@ pub fn append_framed_records(
         }
     }
     drop(guard);
-    let records = write_res?;
-    // `File::flush()` is a no-op on unbuffered `std::fs::File`; `sync_data()`
-    // flushes framed depth records to stable storage outside `FRAMED_APPEND_LOCK`.
-    file.sync_data()?;
-    Ok(records)
+    let bytes_written = write_res?;
+    if sync {
+        // `File::flush()` is a no-op on unbuffered `std::fs::File`; `sync_data()`
+        // flushes framed depth records to stable storage outside `FRAMED_APPEND_LOCK`.
+        file.sync_data()?;
+    }
+    Ok(bytes_written)
     // O(1) EXEMPT: end
 }
 
@@ -421,6 +454,7 @@ pub fn find_next_record(
 }
 
 /// Lists framed depth spill files, oldest first (the name carries the hour).
+/// Uses `symlink_metadata` so symlinks are never returned as spill files.
 #[must_use]
 pub fn list_framed_spill_files(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -430,7 +464,7 @@ pub fn list_framed_spill_files(dir: &Path) -> Vec<PathBuf> {
         .filter_map(std::result::Result::ok)
         .map(|e| e.path())
         .filter(|p| {
-            p.is_file()
+            std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file())
                 && p.extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case(DEPTH_FRAMED_SPILL_EXTENSION))
         })
@@ -474,7 +508,61 @@ fn framed_file_below_floor(
     hour_ended_by_floor && written_by_floor
 }
 
-/// Appends `bytes` to `<dir>/quarantine/<file name><suffix>` and syncs it.
+/// Opens a regular quarantine side-file for append with `O_NOFOLLOW | O_NONBLOCK`,
+/// returning `(file, pre_len, newly_created)`.
+fn open_quarantine_append_file(target: &Path) -> std::io::Result<(File, u64, bool)> {
+    let newly_created = match std::fs::symlink_metadata(target) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(std::io::Error::other(format!(
+                "quarantine target {} is not a regular file",
+                target.display()
+            )));
+        }
+        Ok(_) => false,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(err) => return Err(err),
+    };
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let out = opts.open(target)?;
+    let meta = out.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::other(format!(
+            "quarantine descriptor {} is not a regular file",
+            target.display()
+        )));
+    }
+    let pre_len = meta.len();
+    Ok((out, pre_len, newly_created))
+}
+
+/// Rolls back a failed quarantine append to `pre_len` (and unlinks `target`
+/// when newly created and empty) so ENOSPC mid-write cannot leave corrupt
+/// partial records or empty clutter in quarantine.
+fn rollback_quarantine_append(
+    out: File,
+    target: &Path,
+    quarantine: &Path,
+    pre_len: u64,
+    newly_created: bool,
+) {
+    drop(out.set_len(pre_len));
+    drop(out.sync_data());
+    drop(out);
+    if newly_created && pre_len == 0 {
+        drop(std::fs::remove_file(target));
+        drop(crate::seal_spill::sync_directory(quarantine));
+    }
+}
+
+/// Appends `bytes` to `<dir>/quarantine/<file name><suffix>`, syncs the file
+/// and quarantine directory, and rolls back to `pre_len` (unlinking if newly
+/// created) on any error.
 fn set_aside(dir: &Path, spill_path: &Path, suffix: &str, bytes: &[u8]) -> std::io::Result<()> {
     let quarantine = dir.join(QUARANTINE_DIR);
     std::fs::create_dir_all(&quarantine)?;
@@ -483,16 +571,23 @@ fn set_aside(dir: &Path, spill_path: &Path, suffix: &str, bytes: &[u8]) -> std::
         .and_then(|n| n.to_str())
         .unwrap_or("depth-spill");
     let target = quarantine.join(format!("{name}{suffix}"));
-    let mut out = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&target)?;
-    out.write_all(bytes)?;
-    out.sync_data()
+    let (mut out, pre_len, newly_created) = open_quarantine_append_file(&target)?;
+    if let Err(err) = out
+        .write_all(bytes)
+        .and_then(|()| out.sync_data())
+        .and_then(|()| crate::seal_spill::sync_directory(&quarantine))
+    {
+        rollback_quarantine_append(out, &target, &quarantine, pre_len, newly_created);
+        crate::depth_persistence::invalidate_depth_spill_held_cache(dir);
+        return Err(err);
+    }
+    crate::depth_persistence::invalidate_depth_spill_held_cache(dir);
+    Ok(())
 }
 
 /// Copies `[from, to)` of `file` to the corrupt-bytes quarantine file in fixed
-/// 64 KiB chunks so a large corrupt span never triggers an unbounded allocation.
+/// 64 KiB chunks so a large corrupt span never triggers an unbounded allocation,
+/// rolling back to `pre_len` (and unlinking if newly created) on any error.
 fn set_aside_region(
     dir: &Path,
     spill_path: &Path,
@@ -510,21 +605,28 @@ fn set_aside_region(
         .and_then(|n| n.to_str())
         .unwrap_or("depth-spill");
     let target = quarantine.join(format!("{name}{CORRUPT_BYTES_SUFFIX}"));
-    let mut out = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&target)?;
-    let mut buf = vec![0_u8; CHUNK_BYTES]; // APPROVED: cold path, fixed 64 KiB buffer
-    let mut pos = from;
-    while pos < to {
-        let want = usize::try_from(to - pos)
-            .unwrap_or(CHUNK_BYTES)
-            .min(CHUNK_BYTES);
-        file.read_exact_at(&mut buf[..want], pos)?;
-        out.write_all(&buf[..want])?;
-        pos = pos.saturating_add(want as u64);
+    let (mut out, pre_len, newly_created) = open_quarantine_append_file(&target)?;
+    let copy_res: std::io::Result<()> = (|| {
+        let mut buf = vec![0_u8; CHUNK_BYTES]; // APPROVED: cold path, fixed 64 KiB buffer
+        let mut pos = from;
+        while pos < to {
+            let want = usize::try_from(to - pos)
+                .unwrap_or(CHUNK_BYTES)
+                .min(CHUNK_BYTES);
+            file.read_exact_at(&mut buf[..want], pos)?;
+            out.write_all(&buf[..want])?;
+            pos = pos.saturating_add(want as u64);
+        }
+        out.sync_data()?;
+        crate::seal_spill::sync_directory(&quarantine)?;
+        Ok(())
+    })();
+    if let Err(err) = copy_res {
+        rollback_quarantine_append(out, &target, &quarantine, pre_len, newly_created);
+        crate::depth_persistence::invalidate_depth_spill_held_cache(dir);
+        return Err(err);
     }
-    out.sync_data()?;
+    crate::depth_persistence::invalidate_depth_spill_held_cache(dir);
     Ok(total)
     // O(1) EXEMPT: end
 }
@@ -546,6 +648,12 @@ enum Walk {
     /// The partition archiver claimed the quiesce lock while this replay paused
     /// for inter-chunk pacing: progress so far is kept and the round ends cleanly.
     HeldArchiveQuiesce,
+    /// The in-session hold window began mid-file: progress so far is kept and
+    /// the round ends cleanly without posting further records.
+    HeldInSession,
+    /// The WAL sink turned suspect mid-file: progress so far is kept and the
+    /// round ends cleanly under `reason = "sink_suspect"`.
+    HeldSinkSuspect,
 }
 
 /// Replays every framed depth spill file in `dir` into QuestDB.
@@ -566,6 +674,7 @@ pub async fn replay_framed_spill_dir(
     client: &Client,
     view: &SpillSinkView,
 ) -> SpillReplayOutcome {
+    let hold = replay_policy_for_dir(dir).hold;
     replay_framed_spill_dir_quiesced(
         dir,
         url,
@@ -573,13 +682,15 @@ pub async fn replay_framed_spill_dir(
         view,
         crate::archive_quiesce::process_archive_quiesce(),
         crate::archive_quiesce::WRITER_QUIESCE_WAIT,
+        || hold_has_begun(hold, dir, view),
     )
     .await
 }
 
-/// [`replay_framed_spill_dir`] under a given archive quiesce lock and wait:
-/// the process lock and `WRITER_QUIESCE_WAIT` in production, a private lock
-/// and a short wait in tests (PR AA).
+/// [`replay_framed_spill_dir`] under a given archive quiesce lock, wait, and
+/// `hold_began` predicate: the process lock, `WRITER_QUIESCE_WAIT`, and
+/// `hold_has_begun` in production; a private lock and deterministic closures
+/// in tests (PR AA + Wave-44 C3).
 // TEST-EXEMPT: covered by test_framed_spill_round_ends_when_quiesce_busy_files_kept
 pub(crate) async fn replay_framed_spill_dir_quiesced(
     dir: &Path,
@@ -588,6 +699,7 @@ pub(crate) async fn replay_framed_spill_dir_quiesced(
     view: &SpillSinkView,
     quiesce: &crate::archive_quiesce::ArchiveQuiesce,
     quiesce_wait: std::time::Duration,
+    hold_began: impl Fn() -> bool,
 ) -> SpillReplayOutcome {
     let mut outcome = SpillReplayOutcome::default();
     for reason in ["refused", "corrupt", "torn_tail"] {
@@ -598,7 +710,9 @@ pub(crate) async fn replay_framed_spill_dir_quiesced(
     let mut scratch: Vec<u8> = Vec::new();
     let mut bytes_since_pace: u64 = 0;
     for (file_index, path) in files.into_iter().enumerate() {
-        let meta = match std::fs::metadata(&path) {
+        let file_view_owned = fresh_sink_view(view);
+        let view = &file_view_owned;
+        let meta = match std::fs::symlink_metadata(&path) {
             Ok(meta) => meta,
             Err(err) => {
                 note_spill_file_unreadable(&path, "spill_stat_failed", &err);
@@ -606,6 +720,9 @@ pub(crate) async fn replay_framed_spill_dir_quiesced(
                 return outcome;
             }
         };
+        if !meta.file_type().is_file() {
+            continue;
+        }
         let file_len = meta.len();
         if file_len == 0 {
             forget_resume_offset(&path);
@@ -650,7 +767,13 @@ pub(crate) async fn replay_framed_spill_dir_quiesced(
         let writer_may_still_append =
             spill_file_may_still_be_appended(&path, &meta, file_index == last_index, view, "depth");
         rewind_after_suspicion(&path, view, "depth");
-        let resume_from = resume_offset_for(&path).min(file_len);
+        let raw = resume_offset_for(&path);
+        let resume_from = if raw > file_len {
+            forget_resume_offset(&path);
+            0
+        } else {
+            raw
+        };
         // Below this offset a rewound re-send does not set a damaged stretch
         // or a torn tail aside again (judged on the bytes on disk); a record
         // QuestDB refuses is still set aside (2026-10-13 (DA-13b review)).
@@ -660,7 +783,8 @@ pub(crate) async fn replay_framed_spill_dir_quiesced(
             // are confirmed (audit DA-13b; before, a file drained while live
             // was never emptied).
             if !writer_may_still_append {
-                match empty_drained_closed_file(&path, view, "depth") {
+                let empty_view = fresh_sink_view(view);
+                match empty_drained_closed_file(&path, &empty_view, "depth", file_len) {
                     EmptyOutcome::Emptied => {
                         info!(
                             path = %path.display(),
@@ -696,7 +820,14 @@ pub(crate) async fn replay_framed_spill_dir_quiesced(
             return outcome;
         };
         let mut quiesce_guard = Some(quiesce_guard);
-        let file = match File::open(&path) {
+        let mut open_opts = std::fs::OpenOptions::new();
+        open_opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            open_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = match open_opts.open(&path) {
             Ok(f) => f,
             Err(err) => {
                 note_spill_file_unreadable(&path, "spill_open_failed", &err);
@@ -704,13 +835,29 @@ pub(crate) async fn replay_framed_spill_dir_quiesced(
                 return outcome;
             }
         };
+        let opened_meta = match file.metadata() {
+            Ok(m) => m,
+            Err(err) => {
+                note_spill_file_unreadable(&path, "spill_stat_failed", &err);
+                outcome.files_failed = outcome.files_failed.saturating_add(1);
+                return outcome;
+            }
+        };
+        if !opened_meta.file_type().is_file() {
+            continue;
+        }
+        if opened_meta.len() < file_len {
+            forget_resume_offset(&path);
+            continue;
+        }
+        let walk_len = opened_meta.len().min(file_len);
         let mut offset = resume_from;
         let mut sent_bytes: u64 = 0;
         let walk = walk_file(
             dir,
             &path,
             &file,
-            file_len,
+            walk_len,
             writer_may_still_append,
             resend_through,
             client,
@@ -719,6 +866,7 @@ pub(crate) async fn replay_framed_spill_dir_quiesced(
             quiesce,
             quiesce_wait,
             &mut quiesce_guard,
+            &hold_began,
             &mut bytes_since_pace,
             &mut offset,
             &mut sent_bytes,
@@ -754,6 +902,26 @@ pub(crate) async fn replay_framed_spill_dir_quiesced(
                     outcome.files_held_archive_quiesce.saturating_add(1);
                 return outcome;
             }
+            Walk::HeldSinkSuspect => {
+                metrics::counter!(
+                    SPILL_REPLAY_HELD_COUNTER,
+                    "dir" => "depth",
+                    "reason" => "sink_suspect"
+                )
+                .increment(1);
+                outcome.files_held_sink_suspect = outcome.files_held_sink_suspect.saturating_add(1);
+                return outcome;
+            }
+            Walk::HeldInSession => {
+                metrics::counter!(
+                    SPILL_REPLAY_HELD_COUNTER,
+                    "dir" => "depth",
+                    "reason" => "in_session"
+                )
+                .increment(1);
+                outcome.files_held_in_session = outcome.files_held_in_session.saturating_add(1);
+                return outcome;
+            }
             // A file is counted as replayed only when rows reached QuestDB
             // this round (`sent_bytes`, which includes the good lines of an
             // isolated record), never for a round that only set bytes aside
@@ -780,9 +948,23 @@ pub(crate) async fn replay_framed_spill_dir_quiesced(
             }
             Walk::Done => {}
         }
-        // Grown while read: the next round resumes at `offset`.
-        match std::fs::metadata(&path).map(|m| m.len()) {
+        // Grown or shrank while read: never truncate on size mismatch.
+        match std::fs::symlink_metadata(&path).map(|m| m.len()) {
             Ok(len_now) if len_now > file_len => {
+                if sent_bytes > 0 {
+                    outcome.files_replayed = outcome.files_replayed.saturating_add(1);
+                }
+                continue;
+            }
+            Ok(len_now) if len_now < file_len => {
+                forget_resume_offset(&path);
+                warn!(
+                    path = %path.display(),
+                    len_before = file_len,
+                    len_now,
+                    "framed depth spill file shrank while draining; skipping truncate and \
+                     resetting resume offset"
+                );
                 if sent_bytes > 0 {
                     outcome.files_replayed = outcome.files_replayed.saturating_add(1);
                 }
@@ -814,7 +996,8 @@ pub(crate) async fn replay_framed_spill_dir_quiesced(
             );
             continue;
         }
-        match empty_drained_closed_file(&path, view, "depth") {
+        let empty_view = fresh_sink_view(view);
+        match empty_drained_closed_file(&path, &empty_view, "depth", file_len) {
             EmptyOutcome::Emptied if sent_bytes > 0 => {
                 info!(
                     path = %path.display(),
@@ -864,6 +1047,7 @@ async fn walk_file<'q>(
     quiesce: &'q crate::archive_quiesce::ArchiveQuiesce,
     quiesce_wait: std::time::Duration,
     quiesce_guard: &mut Option<tokio::sync::RwLockReadGuard<'q, ()>>,
+    hold_began: &impl Fn() -> bool,
     bytes_since_pace: &mut u64,
     offset: &mut u64,
     sent_bytes: &mut u64,
@@ -967,6 +1151,14 @@ async fn walk_file<'q>(
         {
             return Walk::HeldTableNotEnsured(table);
         }
+        // Wave-44 C3: check BOTH fresh sink suspicion AND in-session hold
+        // before each POST (parity with `tick_spill_replay::replay_spill_dir`).
+        if fresh_sink_view(view).suspect {
+            return Walk::HeldSinkSuspect;
+        }
+        if hold_began() {
+            return Walk::HeldInSession;
+        }
         // Pace once per cumulative `REPLAY_MAX_CHUNK_BYTES` posted (not per
         // small framed record), releasing the archive quiesce shared guard
         // across the sleep so a waiting archiver is never stalled behind it.
@@ -981,16 +1173,22 @@ async fn walk_file<'q>(
                 Some(g) => *quiesce_guard = Some(g),
                 None => return Walk::HeldArchiveQuiesce,
             }
+            if fresh_sink_view(view).suspect {
+                return Walk::HeldSinkSuspect;
+            }
+            if hold_began() {
+                return Walk::HeldInSession;
+            }
         }
         let body = bytes::Bytes::copy_from_slice(scratch);
         *bytes_since_pace = bytes_since_pace.saturating_add(body.len() as u64);
-        let pre_ep = crate::tick_spill_replay::fresh_sink_view(view).suspect_episodes;
+        let pre_ep = fresh_sink_view(view).suspect_episodes;
         match client.post(url).body(body.clone()).send().await {
             Ok(resp) if resp.status().is_success() => {
                 *sent_bytes = sent_bytes.saturating_add(body.len() as u64);
                 accepted_in_file = true;
                 *offset = next;
-                let post = crate::tick_spill_replay::fresh_sink_view(view);
+                let post = fresh_sink_view(view);
                 if !post.suspect && post.suspect_episodes == pre_ep {
                     depth_framed_reset_quarantine_streak();
                 }
@@ -1029,7 +1227,7 @@ async fn walk_file<'q>(
                     RefusalOutcome::LinesIsolated { accepted_any: true } => {
                         accepted_in_file = true;
                         *offset = next;
-                        let post = crate::tick_spill_replay::fresh_sink_view(view);
+                        let post = fresh_sink_view(view);
                         if !post.suspect && post.suspect_episodes == pre_ep {
                             depth_framed_reset_quarantine_streak();
                         }
@@ -1512,7 +1710,10 @@ mod tests {
         let archiver = quiesce.hold_writers(wait).await;
         assert!(archiver.is_some(), "the private lock starts free");
         let held =
-            replay_framed_spill_dir_quiesced(&dir, &url, &client(), &view, &quiesce, wait).await;
+            replay_framed_spill_dir_quiesced(&dir, &url, &client(), &view, &quiesce, wait, || {
+                false
+            })
+            .await;
         assert_eq!(held.files_held_archive_quiesce, 1);
         assert_eq!(held.files_failed, 0, "a held file is deferred, not failed");
         assert_eq!(held.bytes_replayed, 0);
@@ -1524,7 +1725,10 @@ mod tests {
 
         drop(archiver);
         let released =
-            replay_framed_spill_dir_quiesced(&dir, &url, &client(), &view, &quiesce, wait).await;
+            replay_framed_spill_dir_quiesced(&dir, &url, &client(), &view, &quiesce, wait, || {
+                false
+            })
+            .await;
         server.abort();
         assert_eq!(released.files_held_archive_quiesce, 0);
         assert_eq!(
@@ -1536,6 +1740,38 @@ mod tests {
             vec![b"market_depth,a=1 b=1i 1\n".to_vec()]
         );
         forget_resume_offset(&closed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_append_framed_records_synced_respects_sync_flag() {
+        let dir = temp_dir("synced-flag");
+        let path = dir.join("depth-dhan-1.dspl");
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .expect("open");
+        let rec1 = b"market_depth,x=1 y=1i 1\n";
+        let rec2 = b"market_depth,x=2 y=2i 2\n";
+        assert_eq!(
+            append_framed_records_synced(&mut f, rec1, ILP_VERSION_1, false)
+                .expect("unsynced append"),
+            (FRAME_HEADER_BYTES + rec1.len()) as u64
+        );
+        assert_eq!(
+            append_framed_records_synced(&mut f, rec2, ILP_VERSION_1, true).expect("synced append"),
+            (FRAME_HEADER_BYTES + rec2.len()) as u64
+        );
+        drop(f);
+        let records = read_all_records(&path);
+        assert_eq!(
+            records,
+            vec![
+                (ILP_VERSION_1, rec1.to_vec()),
+                (ILP_VERSION_1, rec2.to_vec()),
+            ]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2492,5 +2728,70 @@ mod tests {
 
         forget_resume_offset(&fb);
         let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[tokio::test]
+    async fn test_hold_has_begun_and_suspect_stop_framed_replay_mid_file() {
+        let _streak_guard = lock_depth_streak().await;
+        let dir = temp_dir("w44-c3-hold-suspect");
+        let f = dir.join("depth-dhan-1.dspl");
+        write_records(
+            &f,
+            &[
+                (b"market_depth,a=1 b=1i 1\n", 1),
+                (b"market_depth,a=2 b=2i 2\n", 1),
+            ],
+        );
+        let (url, posts, srv) = spawn_recording_server().await;
+        let quiesce = crate::archive_quiesce::ArchiveQuiesce::new();
+
+        // 1. hold_began returning true stops BEFORE the first POST (0 posts, files_failed == 0).
+        let view = crate::tick_spill_replay::tests::test_spill_view();
+        let out_held = replay_framed_spill_dir_quiesced(
+            &dir,
+            &url,
+            &client(),
+            &view,
+            &quiesce,
+            std::time::Duration::from_secs(1),
+            || true,
+        )
+        .await;
+        assert_eq!(out_held.files_failed, 0);
+        assert_eq!(out_held.bytes_replayed, 0);
+        assert!(
+            posts.lock().expect("lock").is_empty(),
+            "hold_began must stop framed replay before POST"
+        );
+
+        // 2. Suspect sink view stops before POST and increments files_held_sink_suspect.
+        let suspect_view = SpillSinkView {
+            suspect: true,
+            ..view
+        };
+        let out_suspect = replay_framed_spill_dir_quiesced(
+            &dir,
+            &url,
+            &client(),
+            &suspect_view,
+            &quiesce,
+            std::time::Duration::from_secs(1),
+            || false,
+        )
+        .await;
+        assert_eq!(out_suspect.files_held_sink_suspect, 1);
+        assert_eq!(out_suspect.files_failed, 0);
+        assert!(posts.lock().expect("lock").is_empty());
+
+        // 3. Direct smoke check of hold_has_begun with ReplayHold::Never returns false.
+        assert!(!hold_has_begun(
+            crate::tick_spill_replay::ReplayHold::Never,
+            &dir,
+            &view
+        ));
+
+        srv.abort();
+        forget_resume_offset(&f);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

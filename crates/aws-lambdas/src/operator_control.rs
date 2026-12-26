@@ -313,8 +313,9 @@ use wave42_helpers::{ALARMS_TRUNCATED_SENTINEL, firing_alarms_from_client, store
 #[cfg(test)]
 use wave42_helpers::{MAX_ALARM_PAGES, MAX_PARAM_CACHE_ENTRIES, paginate_firing_alarms};
 use wave43_helpers::{
-    capture_window_with_muhurat_tail, has_supplied_auth_header, is_valid_command_id,
-    scrub_command_output, ssm_shell_sync_bounded,
+    MainShaCache, capture_window_with_muhurat_tail, fetch_aws_status_concurrent,
+    has_supplied_auth_header, is_valid_command_id, parse_github_ref_sha, scrub_command_output,
+    ssm_shell_sync_bounded,
 };
 
 /// True while a [`DESTRUCTIVE`] action needs force: 08:55 ≤ t < 15:52 IST,
@@ -1145,7 +1146,7 @@ pub fn sum_counts(vals: &[&str]) -> String {
 /// stdout into the structured view dict.
 pub fn parse_view(stdout: &str) -> Value {
     let mut fields: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut errors: Vec<Value> = Vec::new();
+    let mut raw_errors: Vec<&str> = Vec::new();
     let mut in_errors = false;
     for line in stdout.lines() {
         if line == "ERRORS_BEGIN" {
@@ -1158,7 +1159,7 @@ pub fn parse_view(stdout: &str) -> Value {
         }
         if in_errors {
             if !line.trim().is_empty() {
-                errors.push(Value::String(line.trim_end().to_string()));
+                raw_errors.push(line.trim_end());
             }
             continue;
         }
@@ -1166,6 +1167,15 @@ pub fn parse_view(stdout: &str) -> Value {
             fields.insert(key.trim().to_string(), val.trim().to_string());
         }
     }
+    let errors: Vec<Value> = if raw_errors.is_empty() {
+        Vec::new()
+    } else {
+        scrub_command_output(&raw_errors.join("\n"))
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| Value::String(line.to_string()))
+            .collect()
+    };
     let get = |k: &str| fields.get(k).cloned().unwrap_or_default();
     let (ticks, depth) = (get("TICKS_TODAY"), get("DEPTH_TODAY"));
     let dedup_keys = get("DEDUP_KEYS");
@@ -2717,7 +2727,7 @@ async fn answer_request<S: OpsShell>(
                 .iter()
                 .map(|c| (*c).to_string())
                 .collect();
-            let out = shell.ssm_shell_sync(&cmds, VIEW_TIMEOUT_SECS).await;
+            let out = scrub_command_output(&shell.ssm_shell_sync(&cmds, VIEW_TIMEOUT_SECS).await);
             resp(200, &json!({"ok": true, "action": "logs", "raw": out}))
         }
         "latency" => {
@@ -2806,9 +2816,21 @@ async fn answer_request<S: OpsShell>(
         }
         // ---- aws ----
         "aws_status" => {
-            // Each read is independently fail-soft so a throttle on one
-            // doesn't 500 the whole tab.
-            let (firing, alarms_truncated) = match shell.firing_alarms_paged().await {
+            // Concurrent fail-soft reads bounded <= 8s inside 30s Lambda timeout.
+            // `quick` skips the `du` walk so `db_size_gb` stays "" on live boxes.
+            let quick = payload.get("quick").and_then(Value::as_bool) == Some(true);
+            let cmds: Vec<String> = crate::operator_control_commands::STORAGE_COMMANDS
+                .iter()
+                .filter(|c| !quick || !c.contains("DB_SIZE="))
+                .map(|c| (*c).to_string())
+                .collect();
+            let (alarms_res, ssm_out, cost_mtd_usd) = fetch_aws_status_concurrent(
+                shell.firing_alarms_paged(),
+                shell.ssm_shell_sync(&cmds, VIEW_TIMEOUT_SECS),
+                shell.month_to_date_cost(),
+            )
+            .await;
+            let (firing, alarms_truncated) = match alarms_res {
                 Some((mut names, truncated)) => {
                     if truncated {
                         names.push(ALARMS_TRUNCATED_SENTINEL.to_string());
@@ -2817,16 +2839,7 @@ async fn answer_request<S: OpsShell>(
                 }
                 None => (Value::Null, false),
             };
-            // `quick` is the page's once-a-minute re-read: it leaves out the
-            // `du` over every database file, so an open page adds no disk walk
-            // to a capturing box. `db_size_gb` is then "" (not read).
-            let quick = payload.get("quick").and_then(Value::as_bool) == Some(true);
-            let cmds: Vec<String> = crate::operator_control_commands::STORAGE_COMMANDS
-                .iter()
-                .filter(|c| !quick || !c.contains("DB_SIZE="))
-                .map(|c| (*c).to_string())
-                .collect();
-            let storage = parse_storage(&shell.ssm_shell_sync(&cmds, VIEW_TIMEOUT_SECS).await);
+            let storage = parse_storage(&ssm_out);
             resp(
                 200,
                 &merged(
@@ -2835,7 +2848,7 @@ async fn answer_request<S: OpsShell>(
                         "action": action,
                         "alarms_firing": firing,
                         "alarms_firing_truncated": alarms_truncated,
-                        "cost_mtd_usd": shell.month_to_date_cost().await,
+                        "cost_mtd_usd": cost_mtd_usd,
                     }),
                     &storage,
                 ),
@@ -2882,8 +2895,8 @@ pub struct AwsShell {
     gh_token_param: String,
     /// legacy `_cache` — 60s-TTL SSM param cache.
     param_cache: std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>,
-    /// legacy `_main_sha_cache` — (value, fetched_at).
-    main_sha_cache: std::sync::Mutex<(String, Option<std::time::Instant>)>,
+    /// legacy `_main_sha_cache` — positive cache + 15s negative-cache cooldown.
+    main_sha_cache: std::sync::Mutex<MainShaCache>,
     /// Audit M4: failed key attempts per source, this container only.
     auth_failures: AuthFailureGuard,
 }
@@ -2951,6 +2964,7 @@ impl AwsShell {
     pub async fn new() -> Self {
         let config = crate::clients::sdk_config().await;
         let http = reqwest::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(3)) // APPROVED: legacy parity — urllib timeout=3 on the provenance GitHub read.
             .build()
@@ -2982,7 +2996,7 @@ impl AwsShell {
             gh_repo: std::env::var("GH_REPO").unwrap_or_else(|_| "SJParthi/tickvault".to_string()),
             gh_token_param: std::env::var("OPERATOR_GITHUB_TOKEN_PARAM").unwrap_or_default(),
             param_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
-            main_sha_cache: std::sync::Mutex::new((String::new(), None)),
+            main_sha_cache: std::sync::Mutex::new(MainShaCache::default()),
             auth_failures: AuthFailureGuard::new(),
         }
     }
@@ -3032,12 +3046,12 @@ impl AwsShell {
         value
     }
 
-    /// One bounded GitHub main-HEAD read (legacy `_main_sha` fetch leg).
+    /// One bounded GitHub main-HEAD read (lightweight ref endpoint, not full commit diff).
     async fn fetch_main_sha(&self) -> Option<String> {
-        const MAX_GITHUB_COMMIT_BODY_BYTES: usize = 256 * 1024;
+        const MAX_GITHUB_REF_BODY_BYTES: usize = 64 * 1024;
         let http = self.http.as_ref()?;
         let url = format!(
-            "https://api.github.com/repos/{}/commits/main", // APPROVED: fixed infrastructure host — legacy parity (handler.py:911), token-free URL.
+            "https://api.github.com/repos/{}/git/ref/heads/main", // APPROVED: fixed infrastructure host — lightweight branch-ref read, token-free URL.
             self.gh_repo
         );
         let mut req = http
@@ -3054,18 +3068,13 @@ impl AwsShell {
         }
         let mut raw = Vec::new();
         while let Some(chunk) = resp.chunk().await.ok()? {
-            if raw.len().saturating_add(chunk.len()) > MAX_GITHUB_COMMIT_BODY_BYTES {
+            if raw.len().saturating_add(chunk.len()) > MAX_GITHUB_REF_BODY_BYTES {
                 return None;
             }
             raw.extend_from_slice(&chunk);
         }
         let body: Value = serde_json::from_slice(&raw).ok()?;
-        let sha = body.get("sha").and_then(Value::as_str).unwrap_or("").trim();
-        if sha.is_empty() {
-            None
-        } else {
-            Some(sha.to_string())
-        }
+        parse_github_ref_sha(&body)
     }
 }
 
@@ -3365,24 +3374,19 @@ impl OpsShell for AwsShell {
 
     async fn main_sha(&self) -> String {
         let now = std::time::Instant::now();
-        {
-            let cache = lock_unpoisoned(&self.main_sha_cache);
-            let age = cache
-                .1
-                .map_or(f64::INFINITY, |ts| now.duration_since(ts).as_secs_f64());
-            if main_sha_cache_fresh(&cache.0, age) {
-                return cache.0.clone();
+        if let Some(hit) = lock_unpoisoned(&self.main_sha_cache).lookup(now) {
+            return hit;
+        }
+        let fetched = self.fetch_main_sha().await;
+        let finished = std::time::Instant::now();
+        let mut cache = lock_unpoisoned(&self.main_sha_cache);
+        match fetched {
+            Some(sha) => {
+                cache.record_success(sha.clone(), finished);
+                sha
             }
+            None => cache.record_failure(finished),
         }
-        if let Some(sha) = self.fetch_main_sha().await {
-            *lock_unpoisoned(&self.main_sha_cache) = (sha.clone(), Some(now));
-            return sha;
-        }
-        let cache = lock_unpoisoned(&self.main_sha_cache);
-        let age = cache
-            .1
-            .map_or(f64::INFINITY, |ts| now.duration_since(ts).as_secs_f64());
-        resolve_main_sha_after_failed_fetch(&cache.0, age)
     }
 }
 
@@ -3598,7 +3602,7 @@ mod tests {
     // ---------------------------------------------------- class Authorization
     // legacy monkeypatched `handler._control_secret`; the Rust core takes the
     // secret as a parameter, so the fixture secret is passed directly.
-    const AUTH_SECRET: &str = "s3cret-token"; // test fixture, not a credential
+    pub(super) const AUTH_SECRET: &str = "s3cret-token"; // test fixture, not a credential
 
     #[test]
     fn test_correct_bearer_is_authorized() {
@@ -3843,7 +3847,7 @@ mod tests {
     // Rust router is generic over [`OpsShell`], so ONE mock mirrors every
     // seam. Defaults mirror the legacy fixtures: secret "s3cret-token",
     // market CLOSED (WipeGate pins the clock off-hours), instance running.
-    struct MockShell {
+    pub(super) struct MockShell {
         stock_movers_cache: crate::operator_stock_movers::MoversCache,
         movers_cache: crate::operator_movers::MoversCache,
         movers_gate: Option<std::sync::Arc<tokio::sync::Semaphore>>,
@@ -3929,6 +3933,22 @@ mod tests {
     }
 
     impl MockShell {
+        pub(super) fn with_invocation(
+            invocation: Result<(String, String, String), String>,
+        ) -> Self {
+            Self {
+                invocation,
+                ..Self::default()
+            }
+        }
+
+        pub(super) fn forbidding_ssm(msg: &'static str) -> Self {
+            Self {
+                forbid_ssm: Some(msg),
+                ..Self::default()
+            }
+        }
+
         fn captured_joined(&self) -> String {
             self.captured
                 .lock()
@@ -4114,7 +4134,7 @@ mod tests {
         })
     }
 
-    async fn post(shell: &MockShell, body: Value) -> Value {
+    pub(super) async fn post(shell: &MockShell, body: Value) -> Value {
         route(&post_event(&body, Some(AUTH_SECRET)), shell).await
     }
 
@@ -4852,11 +4872,11 @@ mod tests {
         }
     }
 
-    fn status_of(resp: &Value) -> i64 {
+    pub(super) fn status_of(resp: &Value) -> i64 {
         resp["statusCode"].as_i64().unwrap()
     }
 
-    fn body_of(resp: &Value) -> Value {
+    pub(super) fn body_of(resp: &Value) -> Value {
         serde_json::from_str(resp["body"].as_str().unwrap()).unwrap()
     }
 
@@ -9174,782 +9194,6 @@ data-pull phase, so the system is never blinded mid-trade";
         }
     }
 
-    #[test]
-    fn test_parse_sql_csv_keeps_quoted_commas_quotes_and_newlines() {
-        for (text, expected) in [
-            ("event,detail\nfilled,\"ACME, LTD\"\n", "ACME, LTD"),
-            ("event,detail\nfilled,\"said \"\"ok\"\"\"\n", "said \"ok\""),
-            (
-                "event,detail\r\nfilled,\"line 1\nline 2\"\r\n",
-                "line 1\nline 2",
-            ),
-            (
-                "event,detail\r\nfilled,\"line 1\r\nline 2\"\r\n",
-                "line 1\r\nline 2",
-            ),
-            ("\u{feff}event,detail\nfilled,\"₹ café\"\n", "₹ café"),
-            ("event,detail\nfilled,", ""),
-            ("event,detail\nfilled,\"\"", ""),
-        ] {
-            let data = parse_sql_csv(text).unwrap();
-            assert_eq!(data.columns, ["event", "detail"]);
-            assert_eq!(data.rows.len(), 1);
-            assert_eq!(data.rows[0], ["filled", expected]);
-        }
-    }
-
-    #[test]
-    fn test_sql_csv_syntax_valid_refuses_ambiguous_quotes() {
-        for text in [
-            "event,detail\nfilled,\"cut",
-            "event,detail\nfilled,bad\"quote",
-            "event,detail\nfilled,\"ok\"extra",
-        ] {
-            assert!(!sql_csv_syntax_valid(text));
-            assert_eq!(parse_sql_csv(text), Err(SqlQueryError::InvalidCsv));
-        }
-        assert!(sql_csv_syntax_valid(
-            "event,detail\nfilled,\"said \"\"ok\"\"\"\n"
-        ));
-    }
-
-    #[test]
-    fn test_parse_sql_csv_distinguishes_header_only_missing_and_wrong_width() {
-        assert_eq!(
-            parse_sql_csv("event,detail\r\n").unwrap(),
-            SqlQueryData {
-                columns: vec!["event".to_string(), "detail".to_string()],
-                rows: Vec::new(),
-            }
-        );
-        for text in [
-            "",
-            "\r\n",
-            "event,detail\nfilled\n",
-            "event,detail\nfilled,ok,extra\n",
-        ] {
-            assert_eq!(parse_sql_csv(text), Err(SqlQueryError::InvalidCsv));
-        }
-    }
-
-    #[test]
-    fn test_parse_sql_csv_keeps_row_and_byte_bounds() {
-        let at_limit = format!("value\n{}", "x\n".repeat(1000));
-        assert_eq!(parse_sql_csv(&at_limit).unwrap().rows.len(), 1000);
-        assert_eq!(
-            parse_sql_csv(&format!("{at_limit}x\n")),
-            Err(SqlQueryError::TooLarge)
-        );
-        assert_eq!(
-            parse_sql_csv(&"x".repeat(SQL_MAX_BYTES + 1)),
-            Err(SqlQueryError::TooLarge)
-        );
-    }
-
-    #[tokio::test]
-    async fn test_sql_route_returns_structured_cells_and_original_download() {
-        let csv = "event,detail\r\nfilled,\"comma, quote \"\"ok\"\" and\nnewline\"\r\n";
-        let shell = MockShell {
-            invocation: Ok((
-                "Success".to_string(),
-                format!("{csv}{SQL_HTTP_OK}{SQL_COMPLETE}"),
-                String::new(),
-            )),
-            ..MockShell::default()
-        };
-        let response = post(
-            &shell,
-            json!({"action": "sql", "query": "SELECT * FROM order_audit LIMIT 1"}),
-        )
-        .await;
-        assert_eq!(status_of(&response), 200);
-        let body = body_of(&response);
-        assert_eq!(body["columns"], json!(["event", "detail"]));
-        assert_eq!(
-            body["rows"],
-            json!([["filled", "comma, quote \"ok\" and\nnewline"]])
-        );
-        assert_eq!(body["csv"], csv);
-    }
-
-    #[tokio::test]
-    async fn test_sql_route_refuses_malformed_completed_csv() {
-        let shell = MockShell {
-            invocation: Ok((
-                "Success".to_string(),
-                format!("a,b\n1\n{SQL_HTTP_OK}{SQL_COMPLETE}"),
-                String::new(),
-            )),
-            ..MockShell::default()
-        };
-        let response = post(&shell, json!({"action": "sql", "query": "SELECT 1"})).await;
-        assert_eq!(status_of(&response), 502);
-        assert_eq!(body_of(&response)["ok"], false);
-        assert!(body_of(&response).get("rows").is_none());
-    }
-
-    #[test]
-    fn test_parse_sql_csv_never_drops_ambiguous_blank_records() {
-        for text in ["value\n\n", "value\r\n\r\n", "value\r\r", "\nvalue\n"] {
-            assert_eq!(parse_sql_csv(text), Err(SqlQueryError::InvalidCsv));
-        }
-        let empty = parse_sql_csv("value\r\n\"\"\r\n").unwrap();
-        assert_eq!(empty.rows, vec![vec![String::new()]]);
-        assert!(parse_sql_csv("value\r\n").unwrap().rows.is_empty());
-        assert_eq!(
-            parse_sql_csv("value\r\n\"line 1\r\n\r\nline 2\"\r\n")
-                .unwrap()
-                .rows[0][0],
-            "line 1\r\n\r\nline 2"
-        );
-    }
-
-    #[test]
-    fn test_completed_sql_csv_requires_exact_http_200_without_leaking_body() {
-        for status in [
-            "201", "204", "206", "301", "302", "307", "308", "400", "500",
-        ] {
-            let response = format!("private upstream body\nTV_SQL_HTTP_{status}\n{SQL_COMPLETE}");
-            assert_eq!(
-                completed_sql_csv(response, ""),
-                Err(SqlQueryError::Failed),
-                "{status}"
-            );
-        }
-        let csv = "value\n1\n";
-        assert_eq!(
-            completed_sql_csv(format!("{csv}{SQL_HTTP_OK}{SQL_COMPLETE}"), ""),
-            Ok(csv.to_string())
-        );
-    }
-
-    #[test]
-    fn test_completed_sql_csv_preserves_embedded_markers_and_refuses_forged_boundary() {
-        let csv = format!("value\n\"{SQL_HTTP_OK}{SQL_COMPLETE}\"\n");
-        assert_eq!(
-            completed_sql_csv(format!("{csv}{SQL_HTTP_OK}{SQL_COMPLETE}"), ""),
-            Ok(csv)
-        );
-        // The capped stream can coincidentally end with an in-body HTTP200
-        // marker, but its body portion is then MAX+1 and cannot be accepted.
-        let captured = format!("{}{SQL_HTTP_OK}", "x".repeat(SQL_MAX_BYTES + 1));
-        assert_eq!(captured.len(), SQL_MAX_BYTES + SQL_HTTP_OK.len() + 1);
-        assert_eq!(
-            completed_sql_csv(format!("{captured}{SQL_COMPLETE}"), ""),
-            Err(SqlQueryError::TooLarge)
-        );
-    }
-
-    #[tokio::test]
-    async fn test_sql_route_refuses_redirect_with_csv_shaped_body() {
-        let shell = MockShell {
-            invocation: Ok((
-                "Success".to_string(),
-                format!("private_header\nprivate_row\nTV_SQL_HTTP_302\n{SQL_COMPLETE}"),
-                String::new(),
-            )),
-            ..MockShell::default()
-        };
-        let response = post(&shell, json!({"action": "sql", "query": "SELECT 1"})).await;
-        assert_eq!(status_of(&response), 502);
-        let body = body_of(&response);
-        assert_eq!(body["ok"], false);
-        assert!(body.get("csv").is_none());
-        assert!(body.get("rows").is_none());
-        assert!(!body.to_string().contains("private_"));
-    }
-
-    #[test]
-    fn test_auth_failure_guard_fifo_expiry_staggered_restart_and_bounded_queue() {
-        let g = AuthFailureGuard::new();
-        // Stagger 100 entries at t=0 and the rest at t=100 to fill the table.
-        for i in 0..100 {
-            assert_eq!(
-                g.record_failure(&format!("early-{i}"), 0),
-                AuthFailureRecord::Counted(1)
-            );
-        }
-        for i in 100..AUTH_FAILURE_MAX_SOURCES {
-            assert_eq!(
-                g.record_failure(&format!("late-{i}"), 100),
-                AuthFailureRecord::Counted(1)
-            );
-        }
-        assert_eq!(g.tracked_sources(), AUTH_FAILURE_MAX_SOURCES);
-
-        // All windows are live at t=150: new sources return Untracked in O(1).
-        assert_eq!(
-            g.record_failure("overflow-a", 150),
-            AuthFailureRecord::Untracked { untracked_total: 1 }
-        );
-        assert_eq!(
-            g.record_failure("overflow-b", 150),
-            AuthFailureRecord::Untracked { untracked_total: 2 }
-        );
-        assert_eq!(g.tracked_sources(), AUTH_FAILURE_MAX_SOURCES);
-
-        // Restart early-0 at t=AUTH_FAILURE_WINDOW_SECS so its old queue slot
-        // is now stale while its table entry is live until 2*window.
-        assert_eq!(
-            g.record_failure("early-0", AUTH_FAILURE_WINDOW_SECS),
-            AuthFailureRecord::Counted(1)
-        );
-
-        // New source at t=AUTH_FAILURE_WINDOW_SECS prunes early-1..early-99
-        // (99 expired), preserves restarted early-0, stops at live late-100,
-        // and inserts itself.
-        assert_eq!(
-            g.record_failure("fresh", AUTH_FAILURE_WINDOW_SECS),
-            AuthFailureRecord::Counted(1)
-        );
-        assert_eq!(g.tracked_sources(), AUTH_FAILURE_MAX_SOURCES - 98);
-        // early-0 must still be live with count incrementing to 2.
-        assert_eq!(
-            g.record_failure("early-0", AUTH_FAILURE_WINDOW_SECS + 1),
-            AuthFailureRecord::Counted(2)
-        );
-
-        // Clock step-back when full evicts stepped-back front entries.
-        let g_back = AuthFailureGuard::new();
-        for i in 0..AUTH_FAILURE_MAX_SOURCES {
-            g_back.record_failure(&format!("t-{i}"), 1_000);
-        }
-        assert_eq!(
-            g_back.record_failure("after-stepback", 500),
-            AuthFailureRecord::Counted(1)
-        );
-        assert_eq!(g_back.tracked_sources(), 1);
-
-        // Repeated failure+success churn behind a live anchor stays bounded.
-        let g_churn = AuthFailureGuard::new();
-        assert_eq!(
-            g_churn.record_failure("anchor", 0),
-            AuthFailureRecord::Counted(1)
-        );
-        for _ in 0..(AUTH_FAILURE_MAX_SOURCES * 3) {
-            assert_eq!(
-                g_churn.record_failure("flaky", 0),
-                AuthFailureRecord::Counted(1)
-            );
-            g_churn.record_success("flaky");
-        }
-        assert_eq!(g_churn.tracked_sources(), 1);
-        assert!(
-            g_churn.state().expiry_queue.len() <= AUTH_FAILURE_MAX_SOURCES * 2,
-            "expiry_queue must remain memory-bounded under success/failure churn"
-        );
-    }
-
-    /// Wave-30 hostile review fix: a backward clock jump must never leave
-    /// earlier-expiring sources head-of-line blocked behind a later-expiring
-    /// source at the front of `expiry_queue`.
-    #[test]
-    fn test_auth_failure_guard_min_heap_avoids_head_of_line_blocking_after_backward_clock_step() {
-        let g = AuthFailureGuard::new();
-        // src_A fails at t=1000 (window_end = 1300).
-        assert_eq!(
-            g.record_failure("src_A", 1_000),
-            AuthFailureRecord::Counted(1)
-        );
-
-        // Clock steps back to t=800; 4,095 B_i sources fail (window_end = 1100).
-        for i in 0..(AUTH_FAILURE_MAX_SOURCES - 1) {
-            assert_eq!(
-                g.record_failure(&format!("B_{i}"), 800),
-                AuthFailureRecord::Counted(1)
-            );
-        }
-        assert_eq!(g.tracked_sources(), AUTH_FAILURE_MAX_SOURCES);
-
-        // Clock advances to t=1100: all 4,095 B_i are expired while src_A is
-        // still live (1000 <= 1100 < 1300). A new source must evict all expired
-        // B_i via the min-heap and be tracked instead of returning Untracked.
-        assert_eq!(
-            g.record_failure("src_new", 1_100),
-            AuthFailureRecord::Counted(1)
-        );
-        assert_eq!(
-            g.tracked_sources(),
-            2,
-            "all 4,095 expired B_i must be evicted, leaving only live src_A and src_new"
-        );
-        assert_eq!(
-            g.record_failure("src_A", 1_100),
-            AuthFailureRecord::Counted(2),
-            "live src_A must remain tracked"
-        );
-    }
-
-    #[test]
-    fn test_sql_query_command_and_too_large_boundaries() {
-        let cmd = sql_query_command("SELECT 1");
-        assert!(
-            cmd.contains("mktemp"),
-            "command must stage body in temp file: {cmd}"
-        );
-        assert!(
-            cmd.contains("trap 'rm -f \"$f\"' EXIT INT TERM"),
-            "command must clean up temp file on EXIT, INT, and TERM: {cmd}"
-        );
-        assert!(cmd.contains(&format!(
-            "curl -sS --max-time 5 -o \"$f\" --max-filesize {SQL_MAX_DOWNLOAD_BYTES}"
-        )));
-        assert!(cmd.contains("wc -c < \"$f\""));
-        assert!(cmd.contains(&SQL_MAX_BYTES.to_string()));
-        assert!(cmd.contains("TV_SQL_TOO_LARGE"));
-        assert!(cmd.contains("TV_SQL_HTTP_200"));
-        assert!(cmd.contains("TV_SQL_OK"));
-        assert!(cmd.contains("query=SELECT%201&limit=1000"));
-        assert!(
-            !cmd.contains("head -c") && !cmd.contains("pipefail"),
-            "must not pipe into head -c under pipefail (causes SIGPIPE > 64 KiB): {cmd}"
-        );
-
-        // Exact cap succeeds.
-        assert_eq!(
-            completed_sql_csv(
-                format!("{}{SQL_HTTP_OK}{SQL_COMPLETE}", "x".repeat(SQL_MAX_BYTES)),
-                ""
-            )
-            .unwrap()
-            .len(),
-            SQL_MAX_BYTES
-        );
-        // SQL_MAX_BYTES + 1, SQL_MAX_BYTES + 2, and > 64 KiB all return TooLarge.
-        for size in [SQL_MAX_BYTES + 1, SQL_MAX_BYTES + 2, 70_000] {
-            assert_eq!(
-                completed_sql_csv(
-                    format!("{}{SQL_HTTP_OK}{SQL_COMPLETE}", "x".repeat(size)),
-                    ""
-                ),
-                Err(SqlQueryError::TooLarge),
-                "size={size}"
-            );
-        }
-        // On-box TV_SQL_TOO_LARGE sentinel returns TooLarge cleanly.
-        assert_eq!(
-            completed_sql_csv(format!("{SQL_TOO_LARGE}{SQL_COMPLETE}"), ""),
-            Err(SqlQueryError::TooLarge)
-        );
-        // Embedded TV_SQL_TOO_LARGE inside a valid CSV is preserved, not confused with sentinel.
-        let embedded = format!("col\n\"{SQL_TOO_LARGE}\"\n");
-        assert_eq!(
-            completed_sql_csv(format!("{embedded}{SQL_HTTP_OK}{SQL_COMPLETE}"), ""),
-            Ok(embedded)
-        );
-        // Non-200 status marker emitted without body still maps to Failed.
-        assert_eq!(
-            completed_sql_csv(format!("\nTV_SQL_HTTP_500\n{SQL_COMPLETE}"), ""),
-            Err(SqlQueryError::Failed)
-        );
-    }
-
-    #[tokio::test]
-    async fn test_sql_route_too_large_sentinel_oversized_query_and_body_cap() {
-        // 1) On-box TV_SQL_TOO_LARGE sentinel surfaces the dedicated TooLarge message.
-        let shell_big = MockShell {
-            invocation: Ok((
-                "Success".to_string(),
-                format!("{SQL_TOO_LARGE}{SQL_COMPLETE}"),
-                String::new(),
-            )),
-            ..MockShell::default()
-        };
-        let resp_big = post(&shell_big, json!({"action": "sql", "query": "SELECT 1"})).await;
-        assert_eq!(status_of(&resp_big), 502);
-        let body_big = body_of(&resp_big);
-        assert_eq!(body_big["ok"], false);
-        assert!(
-            body_big["error"]
-                .as_str()
-                .is_some_and(|e| e.contains("too large")),
-            "expected too-large message, got {body_big}"
-        );
-
-        // 2) SQL query exceeding MAX_SQL_LEN is rejected with 400 before SSM/url_quote.
-        let shell_forbid = MockShell {
-            forbid_ssm: Some("oversized query or body must not reach SSM"),
-            ..MockShell::default()
-        };
-        let too_long_sql = format!("SELECT '{}'", "a".repeat(MAX_SQL_LEN));
-        assert!(too_long_sql.chars().count() > MAX_SQL_LEN);
-        let resp_long = post(
-            &shell_forbid,
-            json!({"action": "sql", "query": too_long_sql}),
-        )
-        .await;
-        assert_eq!(status_of(&resp_long), 400);
-        assert!(
-            body_of(&resp_long)["error"]
-                .as_str()
-                .is_some_and(|e| e.contains("query too long"))
-        );
-
-        // 3) Query at exact MAX_SQL_LEN is accepted and reaches SSM.
-        let prefix = "SELECT '";
-        let suffix = "'";
-        let exact_sql = format!(
-            "{prefix}{}{suffix}",
-            "a".repeat(MAX_SQL_LEN - prefix.len() - suffix.len())
-        );
-        assert_eq!(exact_sql.chars().count(), MAX_SQL_LEN);
-        let shell_ok = MockShell {
-            invocation: Ok((
-                "Success".to_string(),
-                format!("v\n1\n{SQL_HTTP_OK}{SQL_COMPLETE}"),
-                String::new(),
-            )),
-            ..MockShell::default()
-        };
-        let resp_exact = post(&shell_ok, json!({"action": "sql", "query": exact_sql})).await;
-        assert_eq!(status_of(&resp_exact), 200);
-
-        // 4) Oversized plain string event["body"] rejected with 413 pre-JSON-decode.
-        let huge_plain = json!({
-            "requestContext": {"http": {"method": "POST"}},
-            "headers": {"authorization": format!("Bearer {AUTH_SECRET}")},
-            "body": "x".repeat(MAX_REQUEST_BODY_BYTES + 1),
-        });
-        let resp_plain = route(&huge_plain, &shell_forbid).await;
-        assert_eq!(status_of(&resp_plain), 413);
-        assert_eq!(body_of(&resp_plain)["error"], "request body too large");
-
-        // 5) Oversized base64 event["body"] rejected with 413 pre-base64-decode.
-        use base64::Engine as _;
-        let encoded_over =
-            base64::engine::general_purpose::STANDARD
-                .encode(vec![b' '; MAX_REQUEST_BODY_BYTES + 1]);
-        let huge_b64 = json!({
-            "requestContext": {"http": {"method": "POST"}},
-            "headers": {"authorization": format!("Bearer {AUTH_SECRET}")},
-            "isBase64Encoded": true,
-            "body": encoded_over,
-        });
-        let resp_b64 = route(&huge_b64, &shell_forbid).await;
-        assert_eq!(status_of(&resp_b64), 413);
-        assert_eq!(body_of(&resp_b64)["error"], "request body too large");
-    }
-
-    #[test]
-    fn test_non_finite_prometheus_values_rejected_in_avg_ns_and_ws_lag_rows() {
-        // avg_ns must reject NaN, +/-Inf operands, and overflowing ratios.
-        for (sum_v, count_v) in [
-            ("NaN", "1.0"),
-            ("1.0", "NaN"),
-            ("inf", "inf"),
-            ("inf", "1.0"),
-            ("-inf", "1.0"),
-            ("+Inf", "1.0"),
-            ("1.0", "inf"),
-            ("1e308", "1e-308"),
-            ("100", "-5"),
-        ] {
-            assert_eq!(
-                avg_ns(sum_v, count_v),
-                None,
-                "avg_ns({sum_v:?}, {count_v:?}) must return None"
-            );
-        }
-        assert_eq!(avg_ns("250.0", "2.0"), Some(125.0));
-
-        // prom_value rejects NaN and +/-Inf samples.
-        assert_eq!(prom_value("metric{a=\"1\"} 42.5"), Some(42.5));
-        assert_eq!(prom_value("metric{a=\"1\"} NaN"), None);
-        assert_eq!(prom_value("metric{a=\"1\"} +Inf"), None);
-        assert_eq!(prom_value("metric{a=\"1\"} -Inf"), None);
-        assert_eq!(prom_value("metric{a=\"1\"} inf"), None);
-
-        // parse_ws_lag_rows drops le="NaN", le="-Inf", le="garbage", and non-finite
-        // sample values without panicking during sort or corrupting quantiles.
-        let raw: Vec<String> = [
-            r#"tv_dhan_ws_lag_ms_bucket{connection="0",le="NaN"} 100"#,
-            r#"tv_dhan_ws_lag_ms_bucket{connection="0",le="-Inf"} 100"#,
-            r#"tv_dhan_ws_lag_ms_bucket{connection="0",le="garbage"} 100"#,
-            r#"tv_dhan_ws_lag_ms_bucket{connection="0",le="250"} 100"#,
-            r#"tv_dhan_ws_lag_ms_bucket{connection="0",le="100"} 60"#,
-            r#"tv_dhan_ws_lag_ms_bucket{connection="0",le="+Inf"} 100"#,
-            r#"tv_dhan_ws_lag_ms_bucket{connection="0",le="50"} NaN"#,
-            r#"tv_dhan_ws_lag_ms_count{connection="0"} 100"#,
-            r#"tv_dhan_ws_conn_instruments{connection="0"} +Inf"#,
-            // A connection with only non-finite / NaN entries must not emit a row.
-            r#"tv_dhan_ws_lag_ms_count{connection="9"} NaN"#,
-            r#"tv_dhan_ws_lag_ms_bucket{connection="9",le="NaN"} 10"#,
-        ]
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
-
-        let rows = parse_ws_lag_rows(&raw);
-        assert_eq!(
-            rows.len(),
-            1,
-            "only valid connection 0 should appear: {rows:?}"
-        );
-        assert_eq!(rows[0]["connection"], "0");
-        assert_eq!(rows[0]["p50_ms"], 100.0);
-        assert_eq!(rows[0]["p99_ms"], 250.0);
-        assert!(rows[0]["instruments"].is_null());
-    }
-
-    #[test]
-    fn test_cap_sql_rows_with_comprehensive() {
-        // LIMIT injection for SELECT and WITH with custom caps.
-        assert_eq!(
-            cap_sql_rows_with("SELECT * FROM ticks", 25),
-            "SELECT * FROM ticks LIMIT 25"
-        );
-        assert_eq!(
-            cap_sql_rows_with("WITH c AS (SELECT 1) SELECT * FROM c", 15),
-            "WITH c AS (SELECT 1) SELECT * FROM c LIMIT 15"
-        );
-        // Non-positive caps clamp to 1.
-        assert_eq!(cap_sql_rows_with("SELECT 1", 0), "SELECT 1 LIMIT 1");
-        assert_eq!(
-            cap_sql_rows_with("SELECT 1 LIMIT 5", -10),
-            "SELECT 1 LIMIT 1"
-        );
-
-        // Trailing semicolon and whitespace stripping.
-        assert_eq!(
-            cap_sql_rows_with("  SELECT * FROM ticks ;  ", 10),
-            "SELECT * FROM ticks LIMIT 10"
-        );
-        assert_eq!(
-            cap_sql_rows_with("SELECT * FROM ticks LIMIT 50;", 10),
-            "SELECT * FROM ticks LIMIT 10"
-        );
-
-        // Existing positive LIMIT: below, equal, above, and overflowing i64.
-        assert_eq!(
-            cap_sql_rows_with("SELECT * FROM t LIMIT 5", 10),
-            "SELECT * FROM t LIMIT 5"
-        );
-        assert_eq!(
-            cap_sql_rows_with("SELECT * FROM t LIMIT 10", 10),
-            "SELECT * FROM t LIMIT 10"
-        );
-        assert_eq!(
-            cap_sql_rows_with("SELECT * FROM t LIMIT 11", 10),
-            "SELECT * FROM t LIMIT 10"
-        );
-        assert_eq!(
-            cap_sql_rows_with("SELECT * FROM t LIMIT 99999999999999999999999", 10),
-            "SELECT * FROM t LIMIT 10"
-        );
-
-        // Negative tail LIMIT: within cap, at cap, exceeding cap, overflow.
-        assert_eq!(
-            cap_sql_rows_with("SELECT * FROM t LIMIT -5", 10),
-            "SELECT * FROM t LIMIT -5"
-        );
-        assert_eq!(
-            cap_sql_rows_with("SELECT * FROM t LIMIT -10", 10),
-            "SELECT * FROM t LIMIT -10"
-        );
-        assert_eq!(
-            cap_sql_rows_with("SELECT * FROM t LIMIT -25", 10),
-            "SELECT * FROM t LIMIT -10"
-        );
-        assert_eq!(
-            cap_sql_rows_with("SELECT * FROM t LIMIT -99999999999999999999999", 10),
-            "SELECT * FROM t LIMIT -10"
-        );
-
-        // Range LIMIT lo, hi: same-sign within/over cap, mixed-sign, overflow.
-        assert_eq!(
-            cap_sql_rows_with("SELECT * FROM t LIMIT 10, 15", 10),
-            "SELECT * FROM t LIMIT 10, 15"
-        );
-        assert_eq!(
-            cap_sql_rows_with("SELECT * FROM t LIMIT 10, 50", 10),
-            "SELECT * FROM t LIMIT 10, 20"
-        );
-        assert_eq!(
-            cap_sql_rows_with("SELECT * FROM t LIMIT -20, -15", 10),
-            "SELECT * FROM t LIMIT -20, -15"
-        );
-        assert_eq!(
-            cap_sql_rows_with("SELECT * FROM t LIMIT -50, -5", 10),
-            "SELECT * FROM t LIMIT -50, -40"
-        );
-        assert_eq!(
-            cap_sql_rows_with("SELECT * FROM t LIMIT 5, -1", 10),
-            "SELECT * FROM t LIMIT 10"
-        );
-        assert_eq!(
-            cap_sql_rows_with("SELECT * FROM t LIMIT -5, 10", 10),
-            "SELECT * FROM t LIMIT 10"
-        );
-        assert_eq!(
-            cap_sql_rows_with(
-                "SELECT * FROM t LIMIT 99999999999999999999, 999999999999999999999",
-                10
-            ),
-            "SELECT * FROM t LIMIT 10"
-        );
-
-        // Non-SELECT/WITH statements left untouched (save trailing semicolon).
-        assert_eq!(cap_sql_rows_with("SHOW TABLES;", 10), "SHOW TABLES");
-        assert_eq!(
-            cap_sql_rows_with("EXPLAIN SELECT * FROM ticks", 10),
-            "EXPLAIN SELECT * FROM ticks"
-        );
-
-        // Subquery inner LIMIT or trailing comment does not suppress outer LIMIT injection.
-        assert_eq!(
-            cap_sql_rows_with("SELECT * FROM (SELECT 1 LIMIT 5)", 10),
-            "SELECT * FROM (SELECT 1 LIMIT 5) LIMIT 10"
-        );
-        assert_eq!(
-            cap_sql_rows_with("SELECT 1 LIMIT 5 -- trailing comment", 10),
-            "SELECT 1 LIMIT 5 -- trailing comment LIMIT 10"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_wave31_paginate_firing_alarms_paginates_caps_and_fails_soft() {
-        // 1) Multi-page pagination gathers all pages and sets truncated = false.
-        let mut seen_tokens: Vec<Option<String>> = Vec::new();
-        let mut page = 0usize;
-        let (names, truncated) = paginate_firing_alarms(|tok| {
-            seen_tokens.push(tok);
-            page += 1;
-            let p = page;
-            async move {
-                match p {
-                    1 => Ok((
-                        vec!["a1".to_string(), "a2".to_string()],
-                        Some("t2".to_string()),
-                    )),
-                    2 => Ok((vec!["a3".to_string()], None)),
-                    _ => unreachable!("stops when next_token is None"),
-                }
-            }
-        })
-        .await
-        .expect("pagination succeeds");
-        assert_eq!(seen_tokens, vec![None, Some("t2".to_string())]);
-        assert_eq!(names, vec!["a1", "a2", "a3"]);
-        assert!(!truncated);
-
-        // 2) Hits MAX_ALARM_PAGES = 10 cap and surfaces truncated = true.
-        let mut calls = 0usize;
-        let (capped, is_truncated) = paginate_firing_alarms(|_| {
-            calls += 1;
-            let c = calls;
-            async move { Ok((vec![format!("alarm-{c}")], Some(format!("next-{c}")))) }
-        })
-        .await
-        .expect("capped pagination succeeds");
-        assert_eq!(calls, MAX_ALARM_PAGES);
-        assert_eq!(capped.len(), MAX_ALARM_PAGES);
-        assert!(is_truncated);
-
-        // 3) Error on page 2 fails soft to None.
-        let failed = paginate_firing_alarms(|tok| async move {
-            if tok.is_none() {
-                Ok((vec!["a1".to_string()], Some("t2".to_string())))
-            } else {
-                Err("throttled".to_string())
-            }
-        })
-        .await;
-        assert!(failed.is_none());
-    }
-
-    #[test]
-    fn test_http_method_extracts_v2_and_v1_uppercase() {
-        assert_eq!(
-            http_method(&json!({"requestContext": {"http": {"method": "post"}}})),
-            "POST"
-        );
-        assert_eq!(http_method(&json!({"httpMethod": "get"})), "GET");
-        // Fail closed: missing/malformed method defaults to POST (auth required).
-        assert_eq!(http_method(&json!({})), "POST");
-    }
-
-    #[test]
-    fn test_is_safe_sql_allows_select_and_blocks_mutations() {
-        assert!(is_safe_sql("SELECT count() FROM ticks"));
-        assert!(!is_safe_sql("DELETE FROM ticks"));
-        assert!(!is_safe_sql("SELECT 1; DROP TABLE ticks"));
-    }
-
-    #[test]
-    fn test_mint_qdb_link_token_default_ttl_verifies_within_ttl() {
-        let now = 1_700_000_000i64;
-        let tok = mint_qdb_link_token_default_ttl("secret-key", now);
-        let (exp_s, sig) = tok.split_once('.').expect("dotted token");
-        let exp: i64 = exp_s.parse().expect("numeric exp");
-        assert_eq!(exp, now + QDB_LINK_TTL_SECS);
-        assert_eq!(sig.len(), 64);
-    }
-
-    #[test]
-    fn test_sum_counts_sums_numeric_values_and_handles_empty() {
-        assert_eq!(sum_counts(&["10", " 25 ", "bad", "5"]), "40");
-        assert_eq!(sum_counts(&["bad", ""]), "");
-    }
-
-    #[test]
-    fn test_parse_storage_extracts_key_values() {
-        let out = parse_storage("DISK_PCT=42%\nDISK_USED=10G\nDISK_FREE=40G\nDB_SIZE=2G\n");
-        assert_eq!(out["disk_pct"], json!("42%"));
-        assert_eq!(out["disk_used_gb"], json!("10"));
-        assert_eq!(out["disk_free_gb"], json!("40"));
-        assert_eq!(out["db_size_gb"], json!("2"));
-    }
-
-    #[test]
-    fn test_extract_marked_json_parses_between_markers() {
-        let (val, err) = extract_marked_json(
-            "prefix\nBEGIN_M\n{\"ok\":true}\nEND_M\nsuffix",
-            "BEGIN_M",
-            "END_M",
-        );
-        assert_eq!(val["ok"], json!(true));
-        assert!(err.is_empty(), "valid JSON must return empty error: {err}");
-        let (empty, missing_err) = extract_marked_json("no markers", "BEGIN_M", "END_M");
-        assert!(empty.is_null());
-        assert_eq!(missing_err, FEED_API_UNREACHABLE);
-        let (bad_val, bad_err) =
-            extract_marked_json("BEGIN_M\n{not json}\nEND_M", "BEGIN_M", "END_M");
-        assert!(bad_val.is_null());
-        assert_eq!(bad_err, "app API returned invalid JSON");
-    }
-
-    #[test]
-    fn test_main_sha_cache_fresh_and_resolve_main_sha_after_failed_fetch() {
-        assert!(main_sha_cache_fresh("abc1234", 10.0));
-        assert!(!main_sha_cache_fresh("", 10.0));
-        assert!(!main_sha_cache_fresh("abc1234", MAIN_SHA_TTL_SECS + 1.0));
-        assert_eq!(
-            resolve_main_sha_after_failed_fetch("abc1234", 100.0),
-            "abc1234"
-        );
-        assert_eq!(
-            resolve_main_sha_after_failed_fetch("abc1234", MAIN_SHA_MAX_AGE_SECS + 1.0),
-            "unknown"
-        );
-        assert_eq!(resolve_main_sha_after_failed_fetch("", 10.0), "unknown");
-    }
-
-    #[test]
-    fn test_html_resp_embeds_footer_and_sets_html_content_type() {
-        let r = html_resp("<footer>v-test</footer>");
-        assert_eq!(r["statusCode"], json!(200));
-        assert_eq!(
-            r["headers"]["content-type"],
-            json!("text/html; charset=utf-8")
-        );
-        assert!(
-            r["body"]
-                .as_str()
-                .unwrap_or("")
-                .contains("<footer>v-test</footer>")
-        );
-    }
-
     pub(super) async fn docker_reset_off_hours_no_force() -> (i64, Value) {
         let shell = MockShell {
             market_hours: false,
@@ -9968,3 +9212,7 @@ mod wave42_tests;
 #[cfg(test)]
 #[path = "operator_control_wave43_tests.rs"]
 mod wave43_tests;
+
+#[cfg(test)]
+#[path = "operator_control_wave44_tests.rs"]
+mod wave44_tests;

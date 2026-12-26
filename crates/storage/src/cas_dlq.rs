@@ -1003,29 +1003,46 @@ fn cas_dlq_usage_outside_lock(
     cas_dlq_usage_rescan_if_unmodified(dir, epoch_before)
 }
 
-fn cas_dlq_usage_record_append(dir: &Path, existed: bool, added_bytes: u64) -> CasDlqUsageSnapshot {
+enum CasDlqAppendCacheUpdate {
+    Updated(CasDlqUsageSnapshot),
+    Missed { epoch_after_bump: u64 },
+}
+
+fn cas_dlq_usage_record_append_locked(
+    dir: &Path,
+    existed: bool,
+    added_bytes: u64,
+) -> CasDlqAppendCacheUpdate {
     let fps = cas_tree_fingerprints(dir);
-    let epoch_after_bump = {
-        let mut cache = CAS_DLQ_USAGE_CACHE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.epoch = cache.epoch.wrapping_add(1);
-        if let Some(entry) = cache.entries.get_mut(dir) {
-            entry.total_bytes = entry.total_bytes.saturating_add(added_bytes);
-            entry.cur_active_bytes = entry.cur_active_bytes.saturating_add(added_bytes);
-            entry.cur_files = if existed {
-                entry.cur_files.max(1)
-            } else {
-                entry.cur_files.saturating_add(1)
-            };
-            entry.fps = fps;
-            return *entry;
+    let mut cache = CAS_DLQ_USAGE_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.epoch = cache.epoch.wrapping_add(1);
+    if cache
+        .entries
+        .get(dir)
+        .is_some_and(|entry| entry.fps[1] != fps[1] || entry.fps[2] != fps[2])
+    {
+        cache.entries.remove(dir);
+        return CasDlqAppendCacheUpdate::Missed {
+            epoch_after_bump: cache.epoch,
+        };
+    }
+    if let Some(entry) = cache.entries.get_mut(dir) {
+        entry.total_bytes = entry.total_bytes.saturating_add(added_bytes);
+        entry.cur_active_bytes = entry.cur_active_bytes.saturating_add(added_bytes);
+        entry.cur_files = if existed {
+            entry.cur_files.max(1)
+        } else {
+            entry.cur_files.saturating_add(1)
+        };
+        entry.fps = fps;
+        CasDlqAppendCacheUpdate::Updated(*entry)
+    } else {
+        CasDlqAppendCacheUpdate::Missed {
+            epoch_after_bump: cache.epoch,
         }
-        cache.epoch
-    };
-    // Cache entry was concurrently invalidated or evicted: rescan instead of
-    // reinserting a stale fallback snapshot.
-    cas_dlq_usage_rescan_if_unmodified(dir, epoch_after_bump)
+    }
 }
 
 fn invalidate_cas_dlq_usage_cache(dir: &Path) {
@@ -1088,23 +1105,35 @@ fn append_ndjson_block_with_limits(
         ));
     }
 
-    let _io_guard = CAS_DLQ_IO_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // O(1) in-memory re-check under `CAS_DLQ_IO_LOCK` when cached; if the entry
-    // was invalidated or evicted since the pre-lock check, rescan instead of
-    // reusing a stale snapshot.
-    let (cached, epoch_before) = {
+    let lookup_cached = |target: &Path| {
         let cache = CAS_DLQ_USAGE_CACHE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (cache.entries.get(&dir).copied(), cache.epoch)
+        (cache.entries.get(target).copied(), cache.epoch)
     };
-    let usage = match cached {
-        Some(latest) => latest,
-        None => cas_dlq_usage_rescan_if_unmodified(&dir, epoch_before),
+    let mut io_guard = CAS_DLQ_IO_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // O(1) in-memory re-check under `CAS_DLQ_IO_LOCK` when cached; if the entry
+    // was invalidated or evicted since the pre-lock check, drop `CAS_DLQ_IO_LOCK`,
+    // rescan off-lock, and re-acquire once so directory rescans never run under
+    // `CAS_DLQ_IO_LOCK`.
+    let usage = match lookup_cached(&dir) {
+        (Some(latest), _) => latest,
+        (None, epoch_before) => {
+            drop(io_guard);
+            let rescanned = cas_dlq_usage_rescan_if_unmodified(&dir, epoch_before);
+            io_guard = CAS_DLQ_IO_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match lookup_cached(&dir) {
+                (Some(latest), _) => latest,
+                (None, _) => rescanned,
+            }
+        }
     };
     if usage.total_bytes.saturating_add(payload_len) > max_dir_bytes {
+        drop(io_guard);
         error!(
             code = ErrorCode::CasCapture01Anomaly.code_str(),
             severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
@@ -1121,13 +1150,23 @@ fn append_ndjson_block_with_limits(
     }
 
     let path = cas_dlq_path_for_date(dlq_root, ist_date);
-    let existed = path.exists();
-    let mut file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .append(true)
-        .open(&path)?;
-    let pre_len = file.metadata()?.len();
+    let existed = fs::symlink_metadata(&path).is_ok();
+    let mut open_opts = OpenOptions::new();
+    open_opts.create(true).read(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = open_opts.open(&path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("cas dlq path {} is not a regular file", path.display()),
+        ));
+    }
+    let pre_len = meta.len();
     // Crash-safe torn-tail repair: if a prior crash left a partial NDJSON line
     // without a trailing '\n', isolate it with one newline so the new record
     // starts cleanly on its own line.
@@ -1148,11 +1187,19 @@ fn append_ndjson_block_with_limits(
         }
         return Err(err);
     }
-    // Bytes are already committed to the file on disk/page cache: update the
-    // usage cache BEFORE `sync_data()?` so a sync error can never leave the
-    // cache undercounting written bytes.
-    let updated =
-        cas_dlq_usage_record_append(&dir, existed, repair_bytes.saturating_add(payload_len));
+    // Bytes are already committed to the file on disk/page cache: apply ONLY
+    // the O(1) in-memory cache update under `CAS_DLQ_IO_LOCK`, then drop the
+    // lock before any fallback directory rescan, gauge update, or `fdatasync` /
+    // directory fsync.
+    let cache_update =
+        cas_dlq_usage_record_append_locked(&dir, existed, repair_bytes.saturating_add(payload_len));
+    drop(io_guard);
+    let updated = match cache_update {
+        CasDlqAppendCacheUpdate::Updated(snap) => snap,
+        CasDlqAppendCacheUpdate::Missed { epoch_after_bump } => {
+            cas_dlq_usage_rescan_if_unmodified(&dir, epoch_after_bump)
+        }
+    };
     set_cas_dlq_disk_stats(
         updated.cur_files.saturating_add(updated.replaying_files),
         updated
@@ -1320,36 +1367,30 @@ pub(crate) fn rescue_staged_cas_to_dlq(
 
 /// Atomically rotates active `cas_v1-*.ndjson` files into `replaying/` under
 /// `CAS_DLQ_IO_LOCK` so concurrent rescues open a fresh daily file and can
-/// never race replay unlinking. Drops `CAS_DLQ_IO_LOCK` before post-rename
-/// directory syncs and `replaying/` directory scan.
+/// never race replay unlinking. Runs directory scans, `create_dir_all`,
+/// post-rename `sync_data`, and directory syncs outside `CAS_DLQ_IO_LOCK`.
 fn rotate_active_cas_dlq_to_replaying(cas_dlq_dir: &Path) -> Vec<PathBuf> {
     let replaying_dir = cas_dlq_dir.join(CAS_DLQ_REPLAYING_SUBDIR);
-    let rotated = {
+    // Wave 44 M1: scan active directory and ensure `replaying/` exists BEFORE
+    // acquiring `CAS_DLQ_IO_LOCK`.
+    let (_, _, active_paths) = scan_dir_predicate(cas_dlq_dir, is_active_cas_dlq_name);
+    let rotated_dsts = if !active_paths.is_empty() && fs::create_dir_all(&replaying_dir).is_ok() {
+        let now_nanos = Utc::now().timestamp_nanos_opt().unwrap_or(0).max(0);
+        let mut rotated_dsts: Vec<PathBuf> = Vec::with_capacity(active_paths.len());
         let _io_guard = CAS_DLQ_IO_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (_, _, active_paths) = scan_dir_predicate(cas_dlq_dir, is_active_cas_dlq_name);
-        let mut rotated = false;
-        if !active_paths.is_empty() && fs::create_dir_all(&replaying_dir).is_ok() {
-            let now_nanos = Utc::now().timestamp_nanos_opt().unwrap_or(0).max(0);
-            for src in active_paths {
-                let Some(stem) = src.file_stem().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if let Err(err) = fs::File::open(&src).and_then(|f| f.sync_data()) {
-                    error!(
-                        code = ErrorCode::CasCapture01Anomaly.code_str(),
-                        severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
-                        stage = "cas_dlq_replay_failed",
-                        ?err,
-                        src = %src.display(),
-                        "CAS-CAPTURE-01: failed syncing active Tier-3 CAS DLQ file before rotation"
-                    );
-                }
-                let seq = CAS_DLQ_ROTATE_SEQ.fetch_add(1, Ordering::Relaxed);
-                // APPROVED: cold-path atomic rename target inside replaying/
-                let dst = replaying_dir.join(format!("{stem}-{now_nanos}-{seq}.ndjson"));
-                if let Err(err) = fs::rename(&src, &dst) {
+        for src in active_paths {
+            let Some(stem) = src.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let seq = CAS_DLQ_ROTATE_SEQ.fetch_add(1, Ordering::Relaxed);
+            // APPROVED: cold-path atomic rename target inside replaying/
+            let dst = replaying_dir.join(format!("{stem}-{now_nanos}-{seq}.ndjson"));
+            match fs::rename(&src, &dst) {
+                Ok(()) => rotated_dsts.push(dst),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
                     error!(
                         code = ErrorCode::CasCapture01Anomaly.code_str(),
                         severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
@@ -1359,15 +1400,33 @@ fn rotate_active_cas_dlq_to_replaying(cas_dlq_dir: &Path) -> Vec<PathBuf> {
                         dst = %dst.display(),
                         "CAS-CAPTURE-01: failed rotating active Tier-3 CAS DLQ file into replaying/"
                     );
-                } else {
-                    rotated = true;
                 }
             }
         }
-        rotated
+        if !rotated_dsts.is_empty() {
+            // Invalidate while still holding `CAS_DLQ_IO_LOCK` (preserving
+            // `CAS_DLQ_IO_LOCK -> CAS_DLQ_USAGE_CACHE` order) so no concurrent
+            // writer can observe stale active-file counts between rename and
+            // cache invalidation.
+            invalidate_cas_dlq_usage_cache(cas_dlq_dir);
+        }
+        rotated_dsts
+    } else {
+        Vec::new()
     };
-    if rotated {
-        invalidate_cas_dlq_usage_cache(cas_dlq_dir);
+    if !rotated_dsts.is_empty() {
+        for dst in &rotated_dsts {
+            if let Err(err) = fs::File::open(dst).and_then(|f| f.sync_data()) {
+                error!(
+                    code = ErrorCode::CasCapture01Anomaly.code_str(),
+                    severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                    stage = "cas_dlq_replay_failed",
+                    ?err,
+                    dst = %dst.display(),
+                    "CAS-CAPTURE-01: failed syncing rotated Tier-3 CAS DLQ file in replaying/"
+                );
+            }
+        }
         if let Err(err) = crate::seal_spill::sync_directory(&replaying_dir) {
             error!(
                 code = ErrorCode::CasCapture01Anomaly.code_str(),
@@ -1447,14 +1506,37 @@ fn append_below_floor_cas_dlq_block(
         .and_then(|s| s.to_str())
         .unwrap_or("cas_v1-unknown.ndjson");
     let dst = q_dir.join(format!("{base}.below-floor-lines"));
-    let mut file = OpenOptions::new().create(true).append(true).open(&dst)?;
-    let pre_len = file.metadata()?.len();
-    if let Err(err) = file.write_all(payload) {
+    let mut open_opts = OpenOptions::new();
+    open_opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = open_opts.open(&dst)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "below-floor cas dlq path {} is not a regular file",
+                dst.display()
+            ),
+        ));
+    }
+    let pre_len = meta.len();
+    let write_and_sync = (|| -> std::io::Result<()> {
+        file.write_all(payload)?;
+        file.sync_data()?;
+        crate::seal_spill::sync_directory(&q_dir)?;
+        Ok(())
+    })();
+    if let Err(err) = write_and_sync {
         drop(file.set_len(pre_len));
+        invalidate_cas_dlq_usage_cache(cas_dlq_dir);
         return Err(err);
     }
-    file.sync_data()?;
-    crate::seal_spill::sync_directory(&q_dir)?;
+    invalidate_cas_dlq_usage_cache(cas_dlq_dir);
     Ok(())
 }
 
@@ -1655,6 +1737,7 @@ async fn flush_cas_dlq_chunk(
                         );
                         return ChunkFlushStatus::TransientFailure;
                     }
+                    invalidate_cas_dlq_usage_cache(cas_dlq_dir);
                     let rejected_count = rejected.len() as u64;
                     let mut rej_stock = 0u64;
                     let mut rej_idx_id = 0u64;

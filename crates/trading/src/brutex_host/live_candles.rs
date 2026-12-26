@@ -319,6 +319,10 @@ struct Slot {
     tick_count: u32,
     last_exchange_secs: i64,
     last_receipt_ns: i64,
+    /// True while `close` came only from stale (lower-cumulative) ticks so the
+    /// first non-stale trade in this bucket always supersedes `close` without
+    /// seeding `i64::MIN` into `last_exchange_secs`.
+    close_is_stale: bool,
     /// A counter restart was seen since this frame last opened a bar: the
     /// next bar it opens starts at the live cumulative, so the tick that
     /// opens it adds nothing (the candle fold's `chain_broken`, LF-9).
@@ -338,6 +342,7 @@ impl Slot {
         tick_count: 0,
         last_exchange_secs: 0,
         last_receipt_ns: 0,
+        close_is_stale: false,
         chain_broken: false,
     };
 }
@@ -761,8 +766,15 @@ impl LiveCandleBook {
                 s.volume = s.volume.saturating_add(delta);
                 s.tick_count = s.tick_count.saturating_add(1);
                 // An older packet (older exchange second, or a cumulative
-                // below the high mark) never overwrites the close.
-                if !volume.stale && secs >= s.last_exchange_secs {
+                // below the high mark) never overwrites a non-stale close; a
+                // bar opened only on stale packets lets the first non-stale
+                // trade supersede `close` regardless of exchange second.
+                if !volume.stale && (s.close_is_stale || secs >= s.last_exchange_secs) {
+                    s.close = ltp;
+                    s.last_exchange_secs = secs;
+                    s.last_receipt_ns = receipt_ns;
+                    s.close_is_stale = false;
+                } else if s.close_is_stale && secs >= s.last_exchange_secs {
                     s.close = ltp;
                     s.last_exchange_secs = secs;
                     s.last_receipt_ns = receipt_ns;
@@ -794,11 +806,9 @@ impl LiveCandleBook {
                 // bucket on the live cumulative: its opening tick adds 0.
                 volume: if slot.chain_broken { 0 } else { delta },
                 tick_count: 1,
-                // When opening on a stale packet, seed `last_exchange_secs` to
-                // `i64::MIN` so the first non-stale trade in this bucket always
-                // supersedes the stale close regardless of exchange second.
-                last_exchange_secs: if volume.stale { i64::MIN } else { secs },
+                last_exchange_secs: secs,
                 last_receipt_ns: receipt_ns,
+                close_is_stale: volume.stale,
                 chain_broken: false,
             };
             self.push_open(fi, si, ki as u32, end_ns);

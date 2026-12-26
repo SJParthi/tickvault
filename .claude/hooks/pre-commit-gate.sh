@@ -20,10 +20,15 @@
 set -uo pipefail
 
 INPUT=$(cat)
+HOOKS_DIR="$(cd "$(dirname "$0")" && pwd)"
 COMMAND=$(echo "$INPUT" | jq -r '.tool_input.command // empty')
 
-# Only gate git commit commands
-if ! echo "$COMMAND" | grep -q 'git commit'; then
+# Only gate git commit commands (including env/path/backslash/group wrappers and global git flags like -C/-c)
+WRAP_PREFIX='((([^[:space:]]*/)|\\)?(env|command|exec)([[:space:]]+(-[uCa][[:space:]]*("[^"]*"|'\''[^'\'']*'\''|[^[:space:]]+)|--[a-z-]+(=("[^"]*"|'\''[^'\'']*'\''|[^[:space:]]+))?|-[A-Za-z]+|--))*[[:space:]]+|[A-Za-z_][A-Za-z0-9_]*=("[^"]*"|'\''[^'\'']*'\''|[^[:space:]"'\'']+)*[[:space:]]+)*(([^[:space:]]*/)|\\)?'
+CMD_PREFIX="(^|[;&|({])[[:space:]]*${WRAP_PREFIX}"
+GIT_GLOBAL_OPTS='([[:space:]]+(-[Cc][[:space:]]*("[^"]*"|'\''[^'\'']*'\''|[^[:space:]"'\'']+)+|--(git-dir|work-tree|namespace|super-prefix)(=|[[:space:]]+)("[^"]*"|'\''[^'\'']*'\''|[^[:space:]"'\'']+)+|--[a-z-]+(=("[^"]*"|'\''[^'\'']*'\''|[^[:space:]"'\'']+)+)?|-[pP]))*'
+GIT_COMMIT_RE="${CMD_PREFIX}git${GIT_GLOBAL_OPTS}[[:space:]]+commit([[:space:];&|)}]|\$)"
+if ! echo "$COMMAND" | grep -qE "$GIT_COMMIT_RE"; then
   exit 0
 fi
 
@@ -34,6 +39,41 @@ fi
 
 cd "$CWD" || { echo "  FAIL: Cannot cd to $CWD" >&2; exit 2; }
 
+# Apply any `git -C <dir>` / `git -C<dir>` targets before rev-parse (fail-closed if invalid/missing)
+_git_line=$(echo "$COMMAND" | grep -oE "$GIT_COMMIT_RE" | head -1 || true)
+_git_prefix_re="^${CMD_PREFIX}git"
+_git_opts=""
+if [[ "$_git_line" =~ $_git_prefix_re ]]; then
+  _git_opts="${_git_line#"${BASH_REMATCH[0]}"}"
+  _git_opts="${_git_opts%commit*}"
+fi
+_re_c='^-C[[:space:]]*("([^"]*)"|'\''([^'\'']*)'\''|([^[:space:]"'\'']+))'
+_re_other='^(-c[[:space:]]*("[^"]*"|'\''[^'\'']*'\''|[^[:space:]"'\'']+)+|--(git-dir|work-tree|namespace|super-prefix)(=|[[:space:]]+)("[^"]*"|'\''[^'\'']*'\''|[^[:space:]"'\'']+)+|--[a-z-]+(=("[^"]*"|'\''[^'\'']*'\''|[^[:space:]"'\'']+)+)?|-[pP]|[^[:space:]]+)'
+while true; do
+  _git_opts="${_git_opts#"${_git_opts%%[![:space:]]*}"}"
+  [ -z "$_git_opts" ] && break
+  if [[ "$_git_opts" =~ $_re_c ]]; then
+    _git_c_dir="${BASH_REMATCH[2]}${BASH_REMATCH[3]}${BASH_REMATCH[4]}"
+    if [ -n "$_git_c_dir" ]; then
+      cd -- "$_git_c_dir" || { echo "  FAIL: Cannot cd to git -C target '$_git_c_dir' (from cwd=$CWD)" >&2; exit 2; }
+      CWD="$(pwd)"
+    fi
+    _git_opts="${_git_opts#"${BASH_REMATCH[0]}"}"
+  elif [[ "$_git_opts" =~ $_re_other ]]; then
+    _git_opts="${_git_opts#"${BASH_REMATCH[0]}"}"
+  else
+    break
+  fi
+done
+
+REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || true)
+if [ -z "$REPO_ROOT" ]; then
+  echo "  FAIL: pre-commit gate: not inside a git repository (cwd=$CWD) — refusing to pass silently" >&2
+  exit 2
+fi
+cd "$REPO_ROOT" || { echo "  FAIL: pre-commit gate: cannot cd to repo root $REPO_ROOT" >&2; exit 2; }
+CWD="$REPO_ROOT"
+
 # Check if any .rs files are staged
 RS_STAGED=$(git diff --cached --name-only --diff-filter=ACMR 2>/dev/null | grep '\.rs$' || true)
 ALL_STAGED=$(git diff --cached --name-only --diff-filter=ACMR 2>/dev/null || true)
@@ -43,7 +83,6 @@ if [ -z "$ALL_STAGED" ]; then
   exit 0
 fi
 
-HOOKS_DIR="$(dirname "$0")"
 FAILED=0
 
 echo "╔══════════════════════════════════════════════╗" >&2

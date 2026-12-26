@@ -74,6 +74,69 @@ const fn is_terminal_status(status: OrderStatus) -> bool {
     )
 }
 
+/// Returns `true` when `price` is finite, strictly positive, and at or below
+/// [`crate::risk::engine::RiskEngine::MAX_PLAUSIBLE_MARK_PRICE`] — matching
+/// `RiskEngine::record_fill_in_segment`, `RiskEngine::restore_safety_state`,
+/// and `safety_state::validate_state_semantics`.
+pub(super) fn is_plausible_fill_price(price: f64) -> bool {
+    price.is_finite()
+        && price > 0.0
+        && price <= crate::risk::engine::RiskEngine::MAX_PLAUSIBLE_MARK_PRICE
+}
+
+/// Returns `true` when an upward `traded_qty` update failed fill extraction
+/// because either `wire_avg_price` or the computed incremental `delta_price`
+/// was invalid (`NaN`, `<= 0.0`, or `> RiskEngine::MAX_PLAUSIBLE_MARK_PRICE`).
+pub(super) fn fill_delta_rejected_for_price(
+    order: &super::ManagedOrder,
+    new_traded_qty: i64,
+    wire_avg_price: f64,
+    emitted_fill_is_none: bool,
+) -> bool {
+    if new_traded_qty <= order.traded_qty || !emitted_fill_is_none {
+        return false;
+    }
+    if !is_plausible_fill_price(wire_avg_price) {
+        return true;
+    }
+    let lot_i64 = i64::from(order.lot_size.max(1));
+    (new_traded_qty / lot_i64) > (order.traded_qty.max(0) / lot_i64)
+}
+
+/// Compact WebSocket wrapper around [`fill_delta_rejected_for_price`].
+pub(super) fn ws_fill_delta_rejected_for_price(
+    order: &super::ManagedOrder,
+    update: &tickvault_common::order_types::OrderUpdate,
+    emitted_fill_is_none: bool,
+) -> bool {
+    fill_delta_rejected_for_price(
+        order,
+        update.traded_qty,
+        update.avg_traded_price,
+        emitted_fill_is_none,
+    )
+}
+
+/// Flags `order.needs_reconciliation` and emits a coded `OMS-GAP-01` error
+/// when a WebSocket update seals a terminal order with an unbooked sub-lot
+/// `traded_qty` remainder, matching the REST reconcile and verify-probe paths.
+pub(super) fn flag_ws_terminal_sublot_remainder(order: &mut super::order_book::OrderMut<'_, '_>) {
+    let lot_i64 = i64::from(order.lot_size.max(1));
+    if order.is_terminal() && order.traded_qty > 0 && order.traded_qty % lot_i64 != 0 {
+        order.needs_reconciliation = true;
+        error!(
+            code = ErrorCode::OmsGapStateMachine.code_str(),
+            order_id = %order.order_id,
+            status = %order.status.as_str(),
+            traded_qty = order.traded_qty,
+            lot_size = lot_i64,
+            unbooked_remainder = order.traded_qty % lot_i64,
+            "OMS-GAP-01: WS sealed terminal order with unbooked sub-lot remainder — \
+             flagging needs_reconciliation=true"
+        );
+    }
+}
+
 /// Applies one REST reconciliation update to `order`, validating
 /// `avg_traded_price` BEFORE mutating `order.status` or `order.traded_qty` so
 /// an invalid broker fill price never swallows fills, latches terminal state
@@ -94,9 +157,8 @@ pub(super) fn apply_reconcile_update(
     pending_fills: &mut Vec<super::FillEvent>,
 ) -> bool {
     let has_positive_fill_delta = update.traded_qty > order.traded_qty;
-    let price_valid = update.avg_traded_price.is_finite()
-        && (update.avg_traded_price > 0.0
-            || (update.traded_qty == 0 && update.avg_traded_price == 0.0));
+    let price_valid = is_plausible_fill_price(update.avg_traded_price)
+        || (update.traded_qty == 0 && update.avg_traded_price == 0.0);
 
     let lot_i64 = i64::from(order.lot_size.max(1));
 
@@ -111,36 +173,55 @@ pub(super) fn apply_reconcile_update(
                     update.traded_qty,
                     update.avg_traded_price,
                 );
-                let prev_qty = order.traded_qty;
-                order.traded_qty = update.traded_qty;
-                order.avg_traded_price = update.avg_traded_price;
-                order.record_booked_baseline(emitted.as_ref(), prev_booked);
-                let emitted_lots = emitted.as_ref().map_or(0, |f| f.fill_lots);
-                if let Some(fill) = emitted {
-                    pending_fills.push(fill);
-                }
-                warn!(
-                    code = ErrorCode::OmsGapReconciliation.code_str(),
-                    order_id = %update.order_id,
-                    local_qty = prev_qty,
-                    broker_qty = update.traded_qty,
-                    emitted_lots,
-                    "OMS-GAP-02: reconcile corrected traded_qty UPWARD on terminal order — \
-                     recovered missed fill delta into pending_fills"
-                );
-                if update.traded_qty % lot_i64 != 0 {
-                    error!(
+                if fill_delta_rejected_for_price(
+                    order,
+                    update.traded_qty,
+                    update.avg_traded_price,
+                    emitted.is_none(),
+                ) {
+                    warn!(
                         code = ErrorCode::OmsGapReconciliation.code_str(),
                         order_id = %update.order_id,
                         broker_qty = update.traded_qty,
-                        lot_size = lot_i64,
-                        unbooked_remainder = update.traded_qty % lot_i64,
-                        "OMS-GAP-02: reconcile upward fill on terminal order left unbooked \
-                         sub-lot remainder — keeping needs_reconciliation=true"
+                        broker_avg_price = update.avg_traded_price,
+                        local_avg_price = order.avg_traded_price,
+                        "OMS-GAP-02: broker reconcile computed delta fill price exceeded \
+                         MAX_PLAUSIBLE_MARK_PRICE on terminal order — refusing traded_qty \
+                         advance and keeping needs_reconciliation=true"
                     );
                     true
                 } else {
-                    false
+                    let prev_qty = order.traded_qty;
+                    order.traded_qty = update.traded_qty;
+                    order.avg_traded_price = update.avg_traded_price;
+                    order.record_booked_baseline(emitted.as_ref(), prev_booked);
+                    let emitted_lots = emitted.as_ref().map_or(0, |f| f.fill_lots);
+                    if let Some(fill) = emitted {
+                        pending_fills.push(fill);
+                    }
+                    warn!(
+                        code = ErrorCode::OmsGapReconciliation.code_str(),
+                        order_id = %update.order_id,
+                        local_qty = prev_qty,
+                        broker_qty = update.traded_qty,
+                        emitted_lots,
+                        "OMS-GAP-02: reconcile corrected traded_qty UPWARD on terminal order — \
+                         recovered missed fill delta into pending_fills"
+                    );
+                    if update.traded_qty % lot_i64 != 0 {
+                        error!(
+                            code = ErrorCode::OmsGapReconciliation.code_str(),
+                            order_id = %update.order_id,
+                            broker_qty = update.traded_qty,
+                            lot_size = lot_i64,
+                            unbooked_remainder = update.traded_qty % lot_i64,
+                            "OMS-GAP-02: reconcile upward fill on terminal order left unbooked \
+                             sub-lot remainder — keeping needs_reconciliation=true"
+                        );
+                        true
+                    } else {
+                        false
+                    }
                 }
             } else {
                 warn!(
@@ -159,8 +240,7 @@ pub(super) fn apply_reconcile_update(
             // Stale downward qty on terminal order: never regress traded_qty.
             true
         } else if update.traded_qty == order.traded_qty
-            && update.avg_traded_price.is_finite()
-            && update.avg_traded_price > 0.0
+            && is_plausible_fill_price(update.avg_traded_price)
         {
             order.avg_traded_price = update.avg_traded_price;
             if update.traded_qty <= 0 || update.traded_qty % lot_i64 == 0 {
@@ -238,6 +318,43 @@ pub(super) fn apply_reconcile_update(
         return false;
     }
 
+    // Compute fill delta BEFORE mutating `order.status` so an implausible
+    // computed incremental `delta_price > MAX_PLAUSIBLE_MARK_PRICE` also
+    // refuses advancing `traded_qty` and latching terminal status.
+    let prev_booked = order.booked_baseline();
+    let emitted = if has_positive_fill_delta {
+        extract_verify_fill_event(
+            order,
+            prev_booked,
+            update.traded_qty,
+            update.avg_traded_price,
+        )
+    } else {
+        None
+    };
+    if fill_delta_rejected_for_price(
+        order,
+        update.traded_qty,
+        update.avg_traded_price,
+        emitted.is_none(),
+    ) {
+        warn!(
+            code = ErrorCode::OmsGapReconciliation.code_str(),
+            order_id = %update.order_id,
+            local_qty = order.traded_qty,
+            broker_qty = update.traded_qty,
+            broker_avg_price = update.avg_traded_price,
+            local_avg_price = order.avg_traded_price,
+            broker_status = ?update.status,
+            "OMS-GAP-02: broker reconcile computed delta fill price exceeded \
+             MAX_PLAUSIBLE_MARK_PRICE — refusing traded_qty advance and \
+             terminal latch; keeping needs_reconciliation=true"
+        );
+        order.needs_reconciliation = true;
+        order.updated_at_us = now_us;
+        return false;
+    }
+
     let status_valid =
         order.status == update.status || is_valid_transition(order.status, update.status);
     if status_valid {
@@ -254,13 +371,6 @@ pub(super) fn apply_reconcile_update(
         );
     }
     let terminal_unbooked_remainder = if has_positive_fill_delta {
-        let prev_booked = order.booked_baseline();
-        let emitted = extract_verify_fill_event(
-            order,
-            prev_booked,
-            update.traded_qty,
-            update.avg_traded_price,
-        );
         let prev_qty = order.traded_qty;
         order.traded_qty = update.traded_qty;
         order.avg_traded_price = update.avg_traded_price;
@@ -417,8 +527,10 @@ pub(super) fn validate_live_response_order_id(order_id: &str) -> Result<(), OmsE
 }
 
 /// Returns `true` when verify-probe fill numbers are monotone, non-negative,
-/// and finite; malformed broker values (including `0.0` avg price on a real
-/// fill) trigger `needs_reconciliation` instead of corrupting tracked state.
+/// finite, and within [`crate::risk::engine::RiskEngine::MAX_PLAUSIBLE_MARK_PRICE`];
+/// malformed broker values (including `0.0` avg price on a real fill or
+/// `> MAX_PLAUSIBLE_MARK_PRICE`) trigger `needs_reconciliation` instead of
+/// corrupting tracked state.
 pub(super) fn verify_fill_is_sane(
     current_traded_qty: i64,
     new_traded_qty: i64,
@@ -426,7 +538,7 @@ pub(super) fn verify_fill_is_sane(
 ) -> bool {
     new_traded_qty >= 0
         && new_traded_qty >= current_traded_qty
-        && avg_price.is_none_or(|p| p.is_finite() && (p > 0.0 || (new_traded_qty == 0 && p >= 0.0)))
+        && avg_price.is_none_or(|p| is_plausible_fill_price(p) || (new_traded_qty == 0 && p == 0.0))
 }
 
 /// Computes a conservative positive placeholder quantity (`>= 1`) for sliced
@@ -531,7 +643,8 @@ pub(super) fn apply_verify_fill_mutation(
                 order.needs_reconciliation = true;
                 return (false, true);
             }
-            if *traded_qty > order.traded_qty {
+            let lot_i64 = i64::from(order.lot_size.max(1));
+            let mutated = if *traded_qty > order.traded_qty {
                 let prev_booked = order.booked_baseline();
                 let Some(fill) =
                     extract_verify_fill_event(order, prev_booked, *traded_qty, *avg_price)
@@ -550,28 +663,40 @@ pub(super) fn apply_verify_fill_mutation(
                 order.avg_traded_price = *avg_price;
                 order.record_booked_baseline(Some(&fill), prev_booked);
                 pending_fills.push(fill);
-                (true, false)
-            } else if avg_price.is_finite()
-                && *avg_price > 0.0
+                true
+            } else if is_plausible_fill_price(*avg_price)
                 && !crate::oms::reconciliation::prices_equal_within_paise(
                     order.avg_traded_price,
                     *avg_price,
                 )
             {
                 order.avg_traded_price = *avg_price;
-                let lot_i64 = i64::from(order.lot_size.max(1));
                 if order.traded_qty <= 0 || order.traded_qty % lot_i64 == 0 {
                     order.clear_booked_baseline();
                 }
-                (true, false)
+                true
             } else {
-                (false, false)
+                false
+            };
+            if order.traded_qty > 0 && order.traded_qty % lot_i64 != 0 {
+                error!(
+                    code = ErrorCode::OmsGapReconciliation.code_str(),
+                    order_id = %order.order_id,
+                    traded_qty = order.traded_qty,
+                    lot_size = lot_i64,
+                    unbooked_remainder = order.traded_qty % lot_i64,
+                    "OMS-GAP-02: verify probe Filled carries unbooked sub-lot remainder — \
+                     refusing terminal latch and flagging reconciliation"
+                );
+                order.needs_reconciliation = true;
+                return (mutated, true);
             }
+            (mutated, false)
         }
         super::ExecutionVerdict::PartiallyFilled { traded_qty, .. } => {
             if *traded_qty > order.traded_qty {
                 let prev_booked = order.booked_baseline();
-                let valid_price = probe_avg_price.filter(|p| p.is_finite() && *p > 0.0);
+                let valid_price = probe_avg_price.filter(|p| is_plausible_fill_price(*p));
                 if let Some(p) = valid_price
                     && verify_fill_is_sane(order.traded_qty, *traded_qty, Some(p))
                     && let Some(fill) =
@@ -628,7 +753,7 @@ pub(super) fn apply_verify_fill_mutation(
             }
             if new_qty > order.traded_qty {
                 let prev_booked = order.booked_baseline();
-                let valid_price = probe_avg_price.filter(|p| p.is_finite() && *p > 0.0);
+                let valid_price = probe_avg_price.filter(|p| is_plausible_fill_price(*p));
                 if let Some(p) = valid_price
                     && verify_fill_is_sane(order.traded_qty, new_qty, Some(p))
                     && let Some(fill) = extract_verify_fill_event(order, prev_booked, new_qty, p)
@@ -707,17 +832,20 @@ pub(super) fn sync_booked_baseline(
 
 /// Computes the incremental slice fill price from cumulative broker VWAPs.
 ///
-/// Rejects non-finite or non-positive `wire_avg_price` outright (`None`).
-/// Short-circuits first fills (`old_qty <= 0`) directly to `wire_avg_price`
-/// so extreme prices (e.g. `1e308`) never overflow `new_qty * wire_avg_price`.
+/// Rejects non-finite, non-positive, or implausibly high
+/// (`> RiskEngine::MAX_PLAUSIBLE_MARK_PRICE`) `wire_avg_price` outright (`None`).
+/// Short-circuits first fills (`old_qty <= 0`) directly to `wire_avg_price`.
 /// When prior fills exist (`old_qty > 0`) but `old_avg` is missing, `<= 0.0`,
-/// or non-finite (e.g. after safety-snapshot restore), falls back directly to
-/// `wire_avg_price` (`used_fallback = true`) instead of substituting `0.0`
-/// (which would fabricate an inflated `(new_qty / qty_delta)x` slice price).
+/// non-finite, or `> RiskEngine::MAX_PLAUSIBLE_MARK_PRICE` (e.g. after
+/// safety-snapshot restore), falls back directly to `wire_avg_price`
+/// (`used_fallback = true`) instead of substituting `0.0` (which would
+/// fabricate an inflated `(new_qty / qty_delta)x` slice price).
 /// When 2-decimal-place broker VWAP rounding makes
 /// `(new_qty * wire_avg - old_qty * old_avg) <= 0.0` on a subsequent partial
-/// slice despite a positive finite `wire_avg_price`, falls back to
-/// `wire_avg_price` so valid partial fills are never silently dropped.
+/// slice despite a valid `wire_avg_price`, falls back to `wire_avg_price` so
+/// valid partial fills are never silently dropped. When the computed
+/// `delta_price` itself is non-finite or exceeds
+/// `RiskEngine::MAX_PLAUSIBLE_MARK_PRICE`, rejects outright (`None`).
 pub(super) fn resolve_fill_delta_price(
     old_qty: i64,
     old_avg: f64,
@@ -725,31 +853,34 @@ pub(super) fn resolve_fill_delta_price(
     wire_avg_price: f64,
     qty_delta: i64,
 ) -> Option<(f64, bool)> {
-    if !wire_avg_price.is_finite() || wire_avg_price <= 0.0 || qty_delta <= 0 {
+    if !is_plausible_fill_price(wire_avg_price) || qty_delta <= 0 {
         return None;
     }
     if old_qty <= 0 {
         return Some((wire_avg_price, false));
     }
-    if !old_avg.is_finite() || old_avg <= 0.0 {
+    if !is_plausible_fill_price(old_avg) {
         return Some((wire_avg_price, true));
     }
     let delta_value = (new_qty as f64) * wire_avg_price - (old_qty as f64) * old_avg;
     let delta_price = delta_value / (qty_delta as f64);
-    if delta_price.is_finite() && delta_price > 0.0 {
+    if is_plausible_fill_price(delta_price) {
         Some((delta_price, false))
-    } else {
+    } else if delta_price.is_finite() && delta_price <= 0.0 {
         Some((wire_avg_price, true))
+    } else {
+        None
     }
 }
 
 /// Resolves the effective average fill price from a Dhan REST order payload,
-/// falling back to finite positive `traded_price` when `average_traded_price`
-/// is non-finite or `<= 0.0`.
+/// falling back to a plausible positive `traded_price` when
+/// `average_traded_price` is non-finite, `<= 0.0`, or
+/// `> RiskEngine::MAX_PLAUSIBLE_MARK_PRICE`.
 pub(super) fn resolve_dhan_avg_price(average_traded_price: f64, traded_price: f64) -> f64 {
-    if average_traded_price.is_finite() && average_traded_price > 0.0 {
+    if is_plausible_fill_price(average_traded_price) {
         average_traded_price
-    } else if traded_price.is_finite() && traded_price > 0.0 {
+    } else if is_plausible_fill_price(traded_price) {
         traded_price
     } else {
         average_traded_price
@@ -1718,7 +1849,9 @@ mod tests {
             g.record_booked_baseline(None, prev);
             assert_eq!(g.booked_baseline(), (50, 100.0));
 
-            // Sub-half-paise price drift (120.001 vs 120.0) on same qty must NOT mutate.
+            // Sub-half-paise price drift (120.001 vs 120.0) on same qty must NOT mutate,
+            // while carrying a sub-lot remainder (80 % 50 != 0) flags reconciliation so
+            // the caller refuses latching terminal Traded and preserves booked_baseline.
             let verdict = ExecutionVerdict::Filled {
                 traded_qty: 80,
                 avg_price: 120.001,
@@ -1726,12 +1859,15 @@ mod tests {
             let (mutated, flagged) =
                 apply_verify_fill_mutation(&mut g, &verdict, Some(80), Some(120.001), &mut fills);
             assert!(!mutated);
-            assert!(!flagged);
+            assert!(flagged);
+            assert!(g.needs_reconciliation);
             assert_eq!(g.booked_baseline(), (50, 100.0));
 
             // Half-paise+ price revision (120.05) on a sub-lot remainder (80 % 50 != 0)
-            // mutates avg_traded_price while PRESERVING booked_baseline (50, 100.0) so
-            // subsequent lot completion still prices the carried 30-share sub-lot cleanly.
+            // mutates avg_traded_price while PRESERVING booked_baseline (50, 100.0) and
+            // flagging reconciliation so subsequent lot completion still prices the
+            // carried 30-share sub-lot cleanly.
+            g.needs_reconciliation = false;
             let verdict2 = ExecutionVerdict::Filled {
                 traded_qty: 80,
                 avg_price: 120.05,
@@ -1739,11 +1875,14 @@ mod tests {
             let (mutated2, flagged2) =
                 apply_verify_fill_mutation(&mut g, &verdict2, Some(80), Some(120.05), &mut fills);
             assert!(mutated2);
-            assert!(!flagged2);
+            assert!(flagged2);
+            assert!(g.needs_reconciliation);
             assert!((g.avg_traded_price - 120.05).abs() < 1e-9);
             assert_eq!(g.booked_baseline(), (50, 100.0));
 
-            // Once lot-aligned (100 % 50 == 0), a half-paise+ revision DOES clear booked_baseline.
+            // Once lot-aligned (100 % 50 == 0), a half-paise+ revision DOES clear booked_baseline
+            // and does not flag reconciliation.
+            g.needs_reconciliation = false;
             g.traded_qty = 100;
             g.avg_traded_price = 120.05;
             let verdict3 = ExecutionVerdict::Filled {
@@ -1754,6 +1893,7 @@ mod tests {
                 apply_verify_fill_mutation(&mut g, &verdict3, Some(100), Some(120.20), &mut fills);
             assert!(mutated3);
             assert!(!flagged3);
+            assert!(!g.needs_reconciliation);
             assert!((g.avg_traded_price - 120.20).abs() < 1e-9);
             assert_eq!(g.booked_baseline(), (100, 120.20));
         }
@@ -2656,5 +2796,329 @@ mod tests {
                 Err(OmsError::RiskRejected { .. })
             ));
         }
+    }
+
+    #[test]
+    fn wave44_price_cap_parity_rejects_above_max_plausible_across_validation_helpers() {
+        let cap = crate::risk::engine::RiskEngine::MAX_PLAUSIBLE_MARK_PRICE;
+
+        // 1. is_plausible_fill_price exact boundary checks
+        assert!(is_plausible_fill_price(cap));
+        assert!(is_plausible_fill_price(0.05));
+        assert!(!is_plausible_fill_price(cap + 0.01));
+        assert!(!is_plausible_fill_price(1e308));
+        assert!(!is_plausible_fill_price(0.0));
+        assert!(!is_plausible_fill_price(-1.0));
+        assert!(!is_plausible_fill_price(f64::NAN));
+        assert!(!is_plausible_fill_price(f64::INFINITY));
+
+        // 2. verify_fill_is_sane enforces <= MAX_PLAUSIBLE_MARK_PRICE
+        assert!(verify_fill_is_sane(0, 25, Some(cap)));
+        assert!(!verify_fill_is_sane(0, 25, Some(cap + 1.0)));
+        assert!(!verify_fill_is_sane(0, 0, Some(cap + 1.0)));
+        assert!(verify_fill_is_sane(0, 0, Some(0.0)));
+
+        // 3. resolve_dhan_avg_price falls back when average_traded_price > MAX_PLAUSIBLE_MARK_PRICE
+        assert_eq!(resolve_dhan_avg_price(cap + 1.0, 105.0), 105.0);
+        assert_eq!(resolve_dhan_avg_price(cap, 105.0), cap);
+        assert_eq!(resolve_dhan_avg_price(cap + 1.0, cap + 2.0), cap + 1.0);
+
+        // 4. resolve_fill_delta_price rejects BOTH wire_avg_price > cap AND computed delta_price > cap
+        assert_eq!(
+            resolve_fill_delta_price(0, 0.0, 25, cap, 25),
+            Some((cap, false))
+        );
+        assert_eq!(resolve_fill_delta_price(0, 0.0, 25, cap + 1.0, 25), None);
+        // Plausible wire_avg_price (0.9 * cap), prior booked 1000 @ 100.0, delta 25 ->
+        // computed delta_price = (1025 * 0.9 * cap - 1000 * 100) / 25 >> cap -> MUST reject (None)!
+        assert_eq!(
+            resolve_fill_delta_price(1_000, 100.0, 1_025, cap * 0.9, 25),
+            None
+        );
+
+        // 5. apply_reconcile_update refuses BOTH wire > cap AND computed delta > cap
+        // on non-terminal AND terminal orders without advancing traded_qty or latching terminal.
+        let mut book = super::super::order_book::OrderBook::with_capacity(4);
+        let mut ord = make_test_order("REC-CAP", OrderStatus::PartTraded, 25);
+        ord.traded_qty = 1_000;
+        ord.avg_traded_price = 100.0;
+        book.insert("REC-CAP", ord);
+
+        // 5a: wire price > cap on non-terminal
+        let wire_bad = ReconciliationUpdate {
+            order_id: "REC-CAP".to_owned(),
+            status: OrderStatus::Traded,
+            traded_qty: 1_025,
+            avg_traded_price: cap + 1.0,
+        };
+        {
+            let mut g = book.get_mut("REC-CAP").expect("tracked");
+            let mut fills = Vec::new();
+            assert!(!apply_reconcile_update(
+                &mut g, &wire_bad, 100, false, &mut fills
+            ));
+            assert!(fills.is_empty());
+            assert_eq!(g.status, OrderStatus::PartTraded);
+            assert_eq!(g.traded_qty, 1_000);
+            assert!(g.needs_reconciliation);
+        }
+
+        // 5b: plausible wire price but computed delta > cap on non-terminal
+        let delta_bad = ReconciliationUpdate {
+            order_id: "REC-CAP".to_owned(),
+            status: OrderStatus::Traded,
+            traded_qty: 1_025,
+            avg_traded_price: cap * 0.9,
+        };
+        {
+            let mut g = book.get_mut("REC-CAP").expect("tracked");
+            g.needs_reconciliation = false;
+            let mut fills = Vec::new();
+            assert!(!apply_reconcile_update(
+                &mut g, &delta_bad, 200, false, &mut fills
+            ));
+            assert!(fills.is_empty());
+            assert_eq!(g.status, OrderStatus::PartTraded);
+            assert_eq!(g.traded_qty, 1_000);
+            assert!(g.needs_reconciliation);
+        }
+
+        // 5c: terminal order with wire > cap AND computed delta > cap
+        let mut term = make_test_order("REC-TERM", OrderStatus::Traded, 25);
+        term.traded_qty = 1_000;
+        term.avg_traded_price = 100.0;
+        book.insert("REC-TERM", term);
+        for bad_price in [cap + 1.0, cap * 0.9] {
+            let upd = ReconciliationUpdate {
+                order_id: "REC-TERM".to_owned(),
+                status: OrderStatus::Traded,
+                traded_qty: 1_025,
+                avg_traded_price: bad_price,
+            };
+            let mut g = book.get_mut("REC-TERM").expect("tracked");
+            g.needs_reconciliation = false;
+            let mut fills = Vec::new();
+            assert!(!apply_reconcile_update(
+                &mut g, &upd, 300, false, &mut fills
+            ));
+            assert!(fills.is_empty());
+            assert_eq!(g.traded_qty, 1_000);
+            assert!((g.avg_traded_price - 100.0).abs() < 1e-9);
+            assert!(g.needs_reconciliation);
+        }
+
+        // 6. apply_verify_fill_mutation rejects > cap across Filled, PartiallyFilled, and Terminal
+        for (id, verdict, probe_qty, probe_price) in [
+            (
+                "V-FILLED",
+                crate::oms::types::ExecutionVerdict::Filled {
+                    traded_qty: 1_025,
+                    avg_price: cap + 1.0,
+                },
+                Some(1_025),
+                Some(cap + 1.0),
+            ),
+            (
+                "V-FILLED-DELTA",
+                crate::oms::types::ExecutionVerdict::Filled {
+                    traded_qty: 1_025,
+                    avg_price: cap * 0.9,
+                },
+                Some(1_025),
+                Some(cap * 0.9),
+            ),
+            (
+                "V-PART",
+                crate::oms::types::ExecutionVerdict::PartiallyFilled {
+                    traded_qty: 1_025,
+                    remaining: 25,
+                },
+                Some(1_025),
+                Some(cap + 1.0),
+            ),
+            (
+                "V-TERM",
+                crate::oms::types::ExecutionVerdict::Terminal {
+                    status: OrderStatus::Cancelled,
+                },
+                Some(1_025),
+                Some(cap + 1.0),
+            ),
+        ] {
+            let mut b = super::super::order_book::OrderBook::with_capacity(2);
+            let mut o = make_test_order(id, OrderStatus::PartTraded, 25);
+            o.traded_qty = 1_000;
+            o.avg_traded_price = 100.0;
+            b.insert(id, o);
+            let mut g = b.get_mut(id).expect("tracked");
+            let mut fills = Vec::new();
+            let (mutated, flagged) =
+                apply_verify_fill_mutation(&mut g, &verdict, probe_qty, probe_price, &mut fills);
+            assert!(!mutated, "{id} must not mutate traded_qty");
+            assert!(
+                flagged,
+                "{id} must flag reconcile and refuse terminal latch"
+            );
+            assert!(fills.is_empty(), "{id} must not emit FillEvent");
+            assert_eq!(g.traded_qty, 1_000);
+            assert!(g.needs_reconciliation);
+        }
+
+        // 7. flag_ws_terminal_sublot_remainder flags terminal sub-lot only
+        let mut b = super::super::order_book::OrderBook::with_capacity(3);
+        let mut o_sub = make_test_order("WS-SUB", OrderStatus::Traded, 25);
+        o_sub.traded_qty = 35;
+        b.insert("WS-SUB", o_sub);
+        {
+            let mut g = b.get_mut("WS-SUB").expect("tracked");
+            flag_ws_terminal_sublot_remainder(&mut g);
+            assert!(g.needs_reconciliation);
+        }
+        let mut o_exact = make_test_order("WS-EXACT", OrderStatus::Traded, 25);
+        o_exact.traded_qty = 50;
+        b.insert("WS-EXACT", o_exact);
+        {
+            let mut g = b.get_mut("WS-EXACT").expect("tracked");
+            flag_ws_terminal_sublot_remainder(&mut g);
+            assert!(!g.needs_reconciliation);
+        }
+        let mut o_active = make_test_order("WS-ACTIVE", OrderStatus::PartTraded, 25);
+        o_active.traded_qty = 35;
+        b.insert("WS-ACTIVE", o_active);
+        {
+            let mut g = b.get_mut("WS-ACTIVE").expect("tracked");
+            flag_ws_terminal_sublot_remainder(&mut g);
+            assert!(!g.needs_reconciliation);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_wave44_fix3_verify_filled_sublot_and_partially_filled_flagged_gate() {
+        use crate::oms::types::ExecutionVerdict;
+        use tickvault_common::order_types::{
+            OrderType, OrderValidity, ProductType, TransactionType,
+        };
+        use tickvault_common::types::ExchangeSegment;
+
+        let mut oms = make_wave42_dry_oms(50);
+
+        // Finding #3: ExecutionVerdict::Filled with sub-lot remainder (35 % 25 != 0)
+        // books the 1 whole lot, flags needs_reconciliation, refuses latching terminal
+        // OrderStatus::Traded, and preserves booked_baselines for REST reconcile.
+        let id_sub = oms
+            .place_order(crate::oms::types::PlaceOrderRequest {
+                security_id: 49_081,
+                exchange_segment: ExchangeSegment::NseFno,
+                transaction_type: TransactionType::Buy,
+                order_type: OrderType::Limit,
+                product_type: ProductType::Intraday,
+                validity: OrderValidity::Day,
+                quantity: 50,
+                price: 120.0,
+                trigger_price: 0.0,
+                lot_size: 25,
+                expiry_date: None,
+            })
+            .await
+            .expect("place");
+        oms.apply_verify_verdict(
+            &id_sub,
+            &ExecutionVerdict::Filled {
+                traded_qty: 35,
+                avg_price: 110.0,
+            },
+            Some(35),
+            Some(110.0),
+            2,
+            30,
+        );
+        let fills = oms.drain_verify_fills();
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].fill_lots, 1);
+        let ord_sub = oms.order(&id_sub).expect("tracked");
+        assert_eq!(ord_sub.traded_qty, 35);
+        assert!(ord_sub.needs_reconciliation);
+        assert_ne!(
+            ord_sub.status,
+            OrderStatus::Traded,
+            "sub-lot Filled verdict must refuse latching terminal Traded"
+        );
+        assert!(
+            oms.snapshot_safety_state()
+                .booked_baselines
+                .iter()
+                .any(|(oid, qty, _)| oid == &id_sub && *qty == 25),
+            "non-terminal sub-lot Filled order must retain its booked_baseline"
+        );
+
+        // Negative control: lot-aligned Filled (50 % 25 == 0) latches Traded cleanly.
+        let id_ok = oms
+            .place_order(crate::oms::types::PlaceOrderRequest {
+                security_id: 49_081,
+                exchange_segment: ExchangeSegment::NseFno,
+                transaction_type: TransactionType::Buy,
+                order_type: OrderType::Limit,
+                product_type: ProductType::Intraday,
+                validity: OrderValidity::Day,
+                quantity: 50,
+                price: 120.0,
+                trigger_price: 0.0,
+                lot_size: 25,
+                expiry_date: None,
+            })
+            .await
+            .expect("place");
+        oms.apply_verify_verdict(
+            &id_ok,
+            &ExecutionVerdict::Filled {
+                traded_qty: 50,
+                avg_price: 110.0,
+            },
+            Some(50),
+            Some(110.0),
+            2,
+            30,
+        );
+        let ord_ok = oms.order(&id_ok).expect("tracked");
+        assert_eq!(ord_ok.status, OrderStatus::Traded);
+        assert!(!ord_ok.needs_reconciliation);
+
+        // Finding #7: PartiallyFilled with invalid/missing avg_price flags reconcile
+        // and MUST NOT transition Pending -> PartTraded.
+        let id_part_bad = oms
+            .place_order(crate::oms::types::PlaceOrderRequest {
+                security_id: 49_081,
+                exchange_segment: ExchangeSegment::NseFno,
+                transaction_type: TransactionType::Buy,
+                order_type: OrderType::Limit,
+                product_type: ProductType::Intraday,
+                validity: OrderValidity::Day,
+                quantity: 50,
+                price: 120.0,
+                trigger_price: 0.0,
+                lot_size: 25,
+                expiry_date: None,
+            })
+            .await
+            .expect("place");
+        let initial_status = oms.order(&id_part_bad).expect("tracked").status;
+        oms.apply_verify_verdict(
+            &id_part_bad,
+            &ExecutionVerdict::PartiallyFilled {
+                traded_qty: 25,
+                remaining: 25,
+            },
+            Some(25),
+            Some(crate::risk::engine::RiskEngine::MAX_PLAUSIBLE_MARK_PRICE + 1.0),
+            2,
+            30,
+        );
+        let ord_part_bad = oms.order(&id_part_bad).expect("tracked");
+        assert!(ord_part_bad.needs_reconciliation);
+        assert_eq!(ord_part_bad.traded_qty, 0);
+        assert_eq!(
+            ord_part_bad.status, initial_status,
+            "flagged PartiallyFilled must refuse transitioning to PartTraded"
+        );
     }
 }

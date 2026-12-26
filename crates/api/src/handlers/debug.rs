@@ -251,13 +251,124 @@ fn read_tail(path: &Path, cap: u64) -> std::io::Result<FileTail> {
     read_tail_inner(path, cap, false)
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "m68k",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x8000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "m68k",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x20000;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x100;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0;
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "mips",
+        target_arch = "mips32r6",
+        target_arch = "mips64",
+        target_arch = "mips64r6"
+    )
+))]
+const UNIX_O_NONBLOCK: i32 = 0x80;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "sparc", target_arch = "sparc64")
+))]
+const UNIX_O_NONBLOCK: i32 = 0x4000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips32r6",
+        target_arch = "mips64",
+        target_arch = "mips64r6",
+        target_arch = "sparc",
+        target_arch = "sparc64"
+    ))
+))]
+const UNIX_O_NONBLOCK: i32 = 0x800;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NONBLOCK: i32 = 0x4;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const UNIX_O_NONBLOCK: i32 = 0;
+
+/// Opens a regular file read-only without following symlinks or blocking on
+/// FIFOs (`O_NOFOLLOW | O_NONBLOCK` + FD `fstat` regular-file verification).
+fn open_regular_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(UNIX_O_NOFOLLOW | UNIX_O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to read non-regular file",
+        ));
+    }
+    Ok(file)
+}
+
 fn read_tail_inner(
     path: &Path,
     cap: u64,
     include_truncation_header: bool,
 ) -> std::io::Result<FileTail> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path)?;
+    let mut file = open_regular_nofollow(path)?;
     let file_bytes = file.metadata()?.len();
     let start = file_bytes.saturating_sub(cap);
     if start > 0 {
@@ -918,7 +1029,7 @@ const MAX_TEXT_FILE_BYTES: u64 = 10 * 1024 * 1024;
 /// multi-MiB debug artifact reads and parsing never run on runtime workers.
 fn read_to_string_capped_sync(path: &Path, max_bytes: u64) -> Result<String, CappedReadError> {
     use std::io::Read as _;
-    let file = std::fs::File::open(path).map_err(|err| {
+    let file = open_regular_nofollow(path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             CappedReadError::NotFound
         } else {
@@ -2081,5 +2192,112 @@ mod tests {
         let (dir_status, _, dir_body) = read_text_file(tmp.path(), "text/csv").await;
         assert_eq!(dir_status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(dir_body.contains("file read failed"), "body={dir_body}");
+    }
+
+    #[test]
+    fn test_wave44_debug_open_regular_nofollow_rejects_symlinks_and_directories() {
+        let tmp = mktemp("nofollow-dir-symlink");
+        let regular = tmp.path().join("errors.jsonl");
+        fs::write(&regular, "{\"ok\":true}\n").expect("write regular file");
+
+        // Regular file opens and reads cleanly across all three entry points.
+        assert!(open_regular_nofollow(&regular).is_ok());
+        assert_eq!(
+            read_tail_inner(&regular, 1024, false)
+                .expect("tail regular")
+                .body,
+            "{\"ok\":true}\n"
+        );
+        assert_eq!(
+            read_to_string_capped_sync(&regular, 1024).expect("capped regular"),
+            "{\"ok\":true}\n"
+        );
+
+        // Directory is refused via fstat regular-file verification.
+        let dir_err = open_regular_nofollow(tmp.path()).expect_err("directory must be refused");
+        assert_eq!(dir_err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(read_tail_inner(tmp.path(), 1024, false).is_err());
+        assert!(matches!(
+            read_to_string_capped_sync(tmp.path(), 1024),
+            Err(CappedReadError::Io(_))
+        ));
+
+        // Symlink to regular file is refused via O_NOFOLLOW.
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("errors.jsonl.link");
+            std::os::unix::fs::symlink(&regular, &link).expect("create symlink");
+            assert!(
+                open_regular_nofollow(&link).is_err(),
+                "O_NOFOLLOW must refuse symlinks"
+            );
+            assert!(
+                read_tail_inner(&link, 1024, false).is_err(),
+                "read_tail_inner must refuse symlinks"
+            );
+            assert!(
+                matches!(
+                    read_to_string_capped_sync(&link, 1024),
+                    Err(CappedReadError::Io(_))
+                ),
+                "read_to_string_capped_sync must refuse symlinks"
+            );
+
+            // FIFO is refused immediately via O_NONBLOCK + fstat regular-file check
+            // without hanging for a writer (created via POSIX mkfifo directly so
+            // no external binary is spawned outside SPAWN_ALLOWLIST).
+            let fifo = tmp.path().join("errors.jsonl.fifo");
+            {
+                use std::os::unix::ffi::OsStrExt as _;
+                #[cfg(any(
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "freebsd",
+                    target_os = "openbsd",
+                    target_os = "netbsd"
+                ))]
+                type PosixModeT = u16;
+                #[cfg(not(any(
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "freebsd",
+                    target_os = "openbsd",
+                    target_os = "netbsd"
+                )))]
+                type PosixModeT = u32;
+                unsafe extern "C" {
+                    fn mkfifo(path: *const std::ffi::c_char, mode: PosixModeT) -> std::ffi::c_int;
+                }
+                let c_path =
+                    std::ffi::CString::new(fifo.as_os_str().as_bytes()).expect("valid fifo path");
+                // SAFETY: `c_path` is a valid NUL-terminated path passed to POSIX `mkfifo`.
+                let rc = unsafe { mkfifo(c_path.as_ptr(), 0o600) };
+                assert_eq!(
+                    rc,
+                    0,
+                    "mkfifo must succeed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            let started = std::time::Instant::now();
+            let fifo_err = open_regular_nofollow(&fifo)
+                .expect_err("O_NONBLOCK + fstat must refuse FIFOs without blocking");
+            assert_eq!(fifo_err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(1),
+                "FIFO rejection must be non-blocking"
+            );
+            assert!(
+                read_tail_inner(&fifo, 1024, false).is_err(),
+                "read_tail_inner must refuse FIFOs"
+            );
+            assert!(
+                matches!(
+                    read_to_string_capped_sync(&fifo, 1024),
+                    Err(CappedReadError::Io(_))
+                ),
+                "read_to_string_capped_sync must refuse FIFOs"
+            );
+        }
     }
 }

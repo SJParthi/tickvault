@@ -254,16 +254,133 @@ fn unchanged_file(before: &Metadata, after: &Metadata) -> bool {
     }
 }
 
+#[cfg(unix)]
+fn open_state_parent_dir(parent: &Path, create_missing: bool) -> std::io::Result<File> {
+    use std::path::Component;
+    for comp in parent.components() {
+        match comp {
+            Component::ParentDir => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "evening state parent path must not contain '..'",
+                ));
+            }
+            Component::Prefix(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "unsupported path prefix in evening state parent",
+                ));
+            }
+            Component::RootDir | Component::CurDir | Component::Normal(_) => {}
+        }
+    }
+    let flags = rustix::fs::OFlags::RDONLY
+        | rustix::fs::OFlags::DIRECTORY
+        | rustix::fs::OFlags::NOFOLLOW
+        | rustix::fs::OFlags::CLOEXEC;
+    let mut cur: Option<File> = None;
+    for comp in parent.components() {
+        match comp {
+            Component::RootDir => {
+                let fd = rustix::fs::openat(rustix::fs::CWD, "/", flags, rustix::fs::Mode::empty())
+                    .map_err(std::io::Error::from)?;
+                cur = Some(File::from(fd));
+            }
+            Component::CurDir => {
+                if cur.is_none() {
+                    let fd =
+                        rustix::fs::openat(rustix::fs::CWD, ".", flags, rustix::fs::Mode::empty())
+                            .map_err(std::io::Error::from)?;
+                    cur = Some(File::from(fd));
+                }
+            }
+            Component::Normal(seg) => {
+                let open_next = |dir: Option<&File>| match dir {
+                    Some(dirfd) => rustix::fs::openat(dirfd, seg, flags, rustix::fs::Mode::empty()),
+                    None => {
+                        rustix::fs::openat(rustix::fs::CWD, seg, flags, rustix::fs::Mode::empty())
+                    }
+                };
+                let fd = match open_next(cur.as_ref()) {
+                    Ok(fd) => fd,
+                    Err(rustix::io::Errno::NOENT) if create_missing => {
+                        let mode = rustix::fs::Mode::from_raw_mode(0o755);
+                        let mk = match cur.as_ref() {
+                            Some(dirfd) => rustix::fs::mkdirat(dirfd, seg, mode),
+                            None => rustix::fs::mkdirat(rustix::fs::CWD, seg, mode),
+                        };
+                        match mk {
+                            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                            Err(errno) => return Err(std::io::Error::from(errno)),
+                        }
+                        open_next(cur.as_ref()).map_err(std::io::Error::from)?
+                    }
+                    Err(errno) => return Err(std::io::Error::from(errno)),
+                };
+                cur = Some(File::from(fd));
+            }
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid evening state parent path component",
+                ));
+            }
+        }
+    }
+    match cur {
+        Some(dir) => Ok(dir),
+        None => {
+            let fd = rustix::fs::openat(rustix::fs::CWD, ".", flags, rustix::fs::Mode::empty())
+                .map_err(std::io::Error::from)?;
+            Ok(File::from(fd))
+        }
+    }
+}
+
 fn read_state(path: &Path) -> std::io::Result<StateRead> {
-    let before = match regular_metadata(path) {
-        Ok(metadata) => metadata,
+    #[cfg(unix)]
+    let mut file = {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let Some(leaf) = path.file_name().filter(|n| !n.is_empty()) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "evening state path has no filename",
+            ));
+        };
+        let parent_fd = match open_state_parent_dir(parent, false) {
+            Ok(dir) => dir,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(StateRead::Missing);
+            }
+            Err(err) => return Err(err),
+        };
+        let leaf_fd = match rustix::fs::openat(
+            &parent_fd,
+            leaf,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(StateRead::Missing),
+            Err(errno) => return Err(std::io::Error::from(errno)),
+        };
+        File::from(leaf_fd)
+    };
+    #[cfg(not(unix))]
+    let mut file = match File::open(path) {
+        Ok(f) => f,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(StateRead::Missing),
         Err(err) => return Err(err),
     };
-    let mut file = File::open(path)?;
     let opened = file.metadata()?;
-    if !unchanged_file(&before, &opened) {
-        return Err(std::io::Error::other("evening state changed while opening"));
+    if !opened.file_type().is_file() {
+        return Err(std::io::Error::other("evening state is not a regular file"));
     }
     let mut bytes = Vec::with_capacity(STATE_MAX_BYTES + 1);
     (&mut file)
@@ -389,41 +506,130 @@ pub fn store_state(path: &Path, state: &EveningState) -> std::io::Result<()> {
 }
 
 fn store_state_locked(path: &Path, state: &EveningState) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension("tmp");
-    match std::fs::symlink_metadata(&tmp) {
-        Ok(metadata) if !metadata.file_type().is_file() => {
-            return Err(std::io::Error::other("evening temp is not a regular file"));
-        }
-        Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
-        _ => {}
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        #[allow(clippy::cast_possible_wrap)]
-        // APPROVED: Linux O_NOFOLLOW | O_NONBLOCK bits fit in i32.
-        let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
-        opts.custom_flags(flags);
-    }
-    let mut file = opts.open(&tmp)?;
-    if !file.metadata()?.file_type().is_file() {
-        return Err(std::io::Error::other(
-            "evening temp descriptor is not a regular file",
-        ));
-    }
-    file.write_all(state.to_line().as_bytes())?;
-    file.sync_all()?;
-    std::fs::rename(&tmp, path)?;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    File::open(parent)?.sync_all()
+    let Some(leaf) = path.file_name().filter(|n| !n.is_empty()) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "evening state path has no filename",
+        ));
+    };
+    let tmp = path.with_extension("tmp");
+    let Some(tmp_leaf) = tmp.file_name().filter(|n| !n.is_empty()) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "evening temp path has no filename",
+        ));
+    };
+    #[cfg(unix)]
+    {
+        let parent_dir = open_state_parent_dir(parent, true)?;
+        match rustix::fs::statat(&parent_dir, tmp_leaf, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st)
+                if rustix::fs::FileType::from_raw_mode(st.st_mode)
+                    != rustix::fs::FileType::RegularFile =>
+            {
+                return Err(std::io::Error::other("evening temp is not a regular file"));
+            }
+            Ok(_) => {
+                match rustix::fs::unlinkat(&parent_dir, tmp_leaf, rustix::fs::AtFlags::empty()) {
+                    Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+                    Err(errno) => return Err(std::io::Error::from(errno)),
+                }
+            }
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(errno) => return Err(std::io::Error::from(errno)),
+        }
+        let tmp_fd = rustix::fs::openat(
+            &parent_dir,
+            tmp_leaf,
+            rustix::fs::OFlags::WRONLY
+                | rustix::fs::OFlags::CREATE
+                | rustix::fs::OFlags::EXCL
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::from_raw_mode(0o666),
+        )
+        .map_err(std::io::Error::from)?;
+        let mut file = File::from(tmp_fd);
+        let write_and_rename = (|| -> std::io::Result<()> {
+            if !file.metadata()?.file_type().is_file() {
+                return Err(std::io::Error::other(
+                    "evening temp descriptor is not a regular file",
+                ));
+            }
+            file.write_all(state.to_line().as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            rustix::fs::renameat(&parent_dir, tmp_leaf, &parent_dir, leaf)
+                .map_err(std::io::Error::from)?;
+            Ok(())
+        })();
+        if let Err(err) = write_and_rename {
+            if let Err(rm_err) =
+                rustix::fs::unlinkat(&parent_dir, tmp_leaf, rustix::fs::AtFlags::empty())
+                && rm_err != rustix::io::Errno::NOENT
+            {
+                tracing::debug!(
+                    tmp = ?tmp_leaf,
+                    error = %std::io::Error::from(rm_err),
+                    "best-effort cleanup of temporary evening state file failed"
+                );
+            }
+            return Err(err);
+        }
+        parent_dir.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (leaf, tmp_leaf);
+        if parent != Path::new(".") {
+            match std::fs::symlink_metadata(parent) {
+                Ok(meta) if meta.file_type().is_dir() => {}
+                Ok(_) => {
+                    return Err(std::io::Error::other(
+                        "evening state parent is not a real directory",
+                    ));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::create_dir_all(parent)?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        match std::fs::symlink_metadata(&tmp) {
+            Ok(metadata) if !metadata.file_type().is_file() => {
+                return Err(std::io::Error::other("evening temp is not a regular file"));
+            }
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
+            _ => {}
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        let write_and_rename = (|| -> std::io::Result<()> {
+            if !file.metadata()?.file_type().is_file() {
+                return Err(std::io::Error::other(
+                    "evening temp descriptor is not a regular file",
+                ));
+            }
+            file.write_all(state.to_line().as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if let Err(err) = write_and_rename {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        File::open(parent)?.sync_all()
+    }
 }
 
 /// Whether a restart may be requested at `secs_ist` (15:50 to 05:00, wrapping
@@ -563,6 +769,12 @@ pub fn evening_step(
     };
     if catching_up {
         return EveningStep::Wait;
+    }
+    // Wave 44 H6: a backward NTP jump larger than the 60s tolerance after a
+    // restart must fail closed to GaveUp instead of firing an immediate
+    // back-to-back restart even when backlog shrunk.
+    if restarts > 0 && since_last < -EVENING_DRAIN_BACKWARD_CLOCK_TOLERANCE_SECS {
+        return EveningStep::GaveUp;
     }
     if restarts > 0 && backlog >= state.backlog_before {
         return EveningStep::GaveUp;
@@ -1329,8 +1541,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn test_store_state_refuses_symlink_tmp_and_preserves_target() {
-        let dir =
-            std::env::temp_dir().join(format!("tv-evening-drain-symlink-{}", std::process::id()));
+        let temp_root =
+            std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        let dir = temp_root.join(format!("tv-evening-drain-symlink-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
         let victim = dir.join("victim.txt");
@@ -1343,6 +1556,94 @@ mod tests {
             .expect_err("symlink tmp must be refused");
         assert_eq!(err.kind(), std::io::ErrorKind::Other);
         assert_eq!(std::fs::read(&victim).expect("victim intact"), b"untouched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_wave44_h6_backward_ntp_over_60s_with_shrinking_backlog_gives_up() {
+        let state = EveningState {
+            day: 20_000,
+            restarts: 1,
+            last_unix: 10_000,
+            backlog_before: 10,
+            gave_up: false,
+            pending_unix: 0,
+        };
+        // Within 60s backward tolerance: still Wait (catching up).
+        assert_eq!(
+            evening_step(&state, 20_000, true, true, Some(5), 10_000 - 60, 17 * 3600),
+            EveningStep::Wait
+        );
+        // Past 60s backward jump EVEN WHEN backlog shrunk (5 < 10): MUST fail closed to GaveUp,
+        // never dispatching an immediate back-to-back Restart!
+        assert_eq!(
+            evening_step(&state, 20_000, true, true, Some(5), 10_000 - 61, 17 * 3600),
+            EveningStep::GaveUp
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_wave44_h6_read_state_and_store_state_refuse_symlink_leaf_and_parent() {
+        let temp_root =
+            std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        let dir = temp_root.join(format!(
+            "tv-evening-drain-w44-h6-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let real_dir = dir.join("real");
+        let real_sub = real_dir.join("sub");
+        std::fs::create_dir_all(&real_sub).expect("mkdir real_sub");
+        let real_state = real_dir.join("evening.state");
+        store_state(
+            &real_state,
+            &EveningState {
+                day: 20_001,
+                restarts: 1,
+                last_unix: 12_345,
+                backlog_before: 7,
+                gave_up: false,
+                pending_unix: 0,
+            },
+        )
+        .expect("store real state");
+        assert_eq!(load_state(&real_state).map(|s| s.restarts), Some(1));
+
+        // 1. Symlink leaf refused by O_NOFOLLOW in read_state -> load_state returns None.
+        let sym_leaf = real_dir.join("sym.state");
+        std::os::unix::fs::symlink(&real_state, &sym_leaf).expect("symlink leaf");
+        assert!(
+            load_state(&sym_leaf).is_none(),
+            "read_state must refuse symlink leaf"
+        );
+
+        // 2. Symlink parent refused by O_DIRECTORY | O_NOFOLLOW in both read_state and store_state.
+        let sym_parent = dir.join("sym-parent");
+        std::os::unix::fs::symlink(&real_dir, &sym_parent).expect("symlink parent");
+        let via_sym_parent = sym_parent.join("evening.state");
+        assert!(
+            load_state(&via_sym_parent).is_none(),
+            "read_state must refuse symlink parent directory"
+        );
+        assert!(
+            store_state(&via_sym_parent, &EveningState::default()).is_err(),
+            "store_state must refuse symlink parent directory"
+        );
+
+        // 3. Intermediate symlink ancestor (`sym-parent/sub/evening.state`) refused too.
+        let nested_real = real_sub.join("evening.state");
+        store_state(&nested_real, &EveningState::default()).expect("store nested");
+        let via_sym_ancestor = sym_parent.join("sub").join("evening.state");
+        assert!(
+            load_state(&via_sym_ancestor).is_none(),
+            "read_state must refuse intermediate symlink ancestor"
+        );
+        assert!(
+            store_state(&via_sym_ancestor, &EveningState::default()).is_err(),
+            "store_state must refuse intermediate symlink ancestor"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

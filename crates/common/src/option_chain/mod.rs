@@ -30,13 +30,14 @@ pub mod greeks;
 pub mod pcr;
 
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use arc_swap::ArcSwapOption;
 
 use crate::contract_clock::DerivativeKind;
 use crate::moneyness::{Moneyness, OptionLeg};
 use flow::FlowMinute;
+use flow::day::FlowDay;
 use greeks::Greeks;
 use pcr::{DayPoint, Pcr};
 
@@ -326,13 +327,22 @@ impl ChainSnapshot {
     }
 }
 
-static LATEST: ArcSwapOption<ChainSnapshot> = ArcSwapOption::const_empty();
+type PublishedChain = (Arc<ChainSnapshot>, Arc<FlowDay>, u64);
+
+static PUBLISH_SEQ: Mutex<u64> = Mutex::new(0);
+static LATEST: ArcSwapOption<PublishedChain> = ArcSwapOption::const_empty();
 
 /// Makes `snapshot` the picture every reader sees (one pointer swap), after
 /// adding its minute to the day's order flow ([`flow::day`], O(rows)).
+///
+/// Publishes `(snapshot, day, publish_seq)` atomically into one slot so
+/// readers calling [`latest_option_chain_with_day`] never observe a torn pair.
 pub fn publish_option_chain(snapshot: Arc<ChainSnapshot>) {
+    let mut seq = PUBLISH_SEQ.lock().unwrap_or_else(PoisonError::into_inner);
     flow::day::keep_minute(&snapshot);
-    LATEST.store(Some(snapshot));
+    let day = flow::day::latest_flow_day().unwrap_or_default();
+    *seq = seq.saturating_add(1);
+    LATEST.store(Some(Arc::new((snapshot, day, *seq))));
 }
 
 /// The newest picture, `None` until the first one of this process. After the
@@ -340,7 +350,21 @@ pub fn publish_option_chain(snapshot: Arc<ChainSnapshot>) {
 /// One lock-free load, O(1).
 #[must_use]
 pub fn latest_option_chain() -> Option<Arc<ChainSnapshot>> {
-    LATEST.load_full()
+    LATEST
+        .load()
+        .as_deref()
+        .map(|(snapshot, _, _)| Arc::clone(snapshot))
+}
+
+/// The newest picture paired atomically with its matching [`FlowDay`] and
+/// strictly monotonic publish sequence, `None` until the first publication of
+/// this process. One lock-free load, O(1).
+#[must_use]
+pub fn latest_option_chain_with_day() -> Option<(Arc<ChainSnapshot>, Arc<FlowDay>, u64)> {
+    LATEST
+        .load()
+        .as_deref()
+        .map(|(snapshot, day, seq)| (Arc::clone(snapshot), Arc::clone(day), *seq))
 }
 
 /// A row with nothing known, for tests here and in the crates that read rows
@@ -470,9 +494,13 @@ mod tests {
         assert!(s.rows_of(&s.groups[2]).is_empty());
     }
 
+    static TEST_PUBLISH_SERIALIZE: Mutex<()> = Mutex::new(());
+
     #[test]
     fn test_publish_option_chain_reaches_latest_option_chain_keep_minute_and_latest_flow_day() {
-        // The one test that publishes: both are shared by the whole process.
+        let _guard = TEST_PUBLISH_SERIALIZE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut s = snapshot();
         s.rows[0].flow = Ok(FlowMinute {
             buyer: 65,
@@ -484,5 +512,49 @@ mod tests {
         assert!(latest_option_chain().is_some_and(|held| Arc::ptr_eq(&held, &s)));
         let day = flow::day::latest_flow_day().expect("just published");
         assert_eq!(day.line_of(1, 2).len(), 1);
+    }
+
+    #[test]
+    fn test_latest_option_chain_with_day_publishes_atomic_pair_and_monotonic_seq() {
+        let _guard = TEST_PUBLISH_SERIALIZE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut s1 = snapshot();
+        s1.built_ist_ns = 1_000;
+        s1.rows[0].flow = Ok(FlowMinute {
+            buyer: 65,
+            seller: 0,
+            not_known: 0,
+        });
+        let s1 = Arc::new(s1);
+        publish_option_chain(Arc::clone(&s1));
+        let (got_s1, got_d1, seq1) = latest_option_chain_with_day().expect("published pair 1");
+        assert!(Arc::ptr_eq(&got_s1, &s1));
+        assert!(Arc::ptr_eq(
+            &got_d1,
+            &flow::day::latest_flow_day().expect("flow day 1")
+        ));
+        assert!(seq1 >= 1);
+        assert_eq!(got_d1.line_of(1, 2).len(), 1);
+
+        let mut s2 = snapshot();
+        s2.built_ist_ns = 2_000;
+        s2.rows[0].flow = Ok(FlowMinute {
+            buyer: 65,
+            seller: 0,
+            not_known: 0,
+        });
+        let s2 = Arc::new(s2);
+        publish_option_chain(Arc::clone(&s2));
+        let (got_s2, got_d2, seq2) = latest_option_chain_with_day().expect("published pair 2");
+        assert!(Arc::ptr_eq(&got_s2, &s2));
+        assert!(Arc::ptr_eq(
+            &got_d2,
+            &flow::day::latest_flow_day().expect("flow day 2")
+        ));
+        assert_eq!(seq2, seq1 + 1);
+        assert!(!Arc::ptr_eq(&got_s1, &got_s2));
+        assert!(!Arc::ptr_eq(&got_d1, &got_d2));
+        assert!(latest_option_chain().is_some_and(|held| Arc::ptr_eq(&held, &s2)));
     }
 }

@@ -81,7 +81,7 @@ use std::thread::Thread;
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::tick_types::{MarketDepthLevel, ParsedTick};
 use tickvault_core::websocket::frame_ring::{
-    FrameRingReceiver, FrameRingSender, FrameRingTrySendError, frame_ring,
+    FrameRingReceiver, FrameRingSender, FrameRingTrySendError, frame_ring_poll_only,
 };
 use tickvault_core::websocket::pool_supervisor::live_shed::{
     main_feed_live_shed_total, main_feed_socket_loss_state,
@@ -671,15 +671,13 @@ impl LiveFillTap {
     }
 }
 
-/// Builds the ring with the receiver in busy-poll mode BEFORE any sender
-/// exists, so no `try_send` ever takes the wake path. Cold.
+/// Builds a poll-only ring BEFORE any sender exists, so no `try_send` ever
+/// pays the `SeqCst` fence or takes the wake path. Cold.
 #[must_use]
 pub fn live_fill_tap_ring(
     capacity: usize,
 ) -> (FrameRingSender<TapTick>, FrameRingReceiver<TapTick>) {
-    let (tx, rx) = frame_ring::<TapTick>(capacity);
-    rx.set_busy_polling(true);
-    (tx, rx)
+    frame_ring_poll_only::<TapTick>(capacity)
 }
 
 #[cfg(test)]

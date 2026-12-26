@@ -281,4 +281,5 @@ jobs:
           path: |
             mutation-results.txt
             mutants.out/missed.txt
+            mutants.out/timeout.txt
           retention-days: 30

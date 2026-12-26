@@ -63,22 +63,41 @@ pub(super) const MAX_RESENDS: u8 = 2;
 /// Pre-size of the tracked map (orders open at once; grows past it if ever
 /// needed, bounded by the OMS order book ceiling).
 const TRACKED_PRESIZE: usize = 64;
+/// Regular continuous trading opens at 09:15 IST (market-hours rule).
+const ORDERS_FROM_SECS_OF_DAY_IST: u32 = 9 * 3600 + 15 * 60;
 /// No order is sent at or after 15:30 IST (market-hours rule).
 const NO_ORDERS_FROM_SECS_OF_DAY_IST: u32 = 15 * 3600 + 30 * 60;
 
-/// Session-aware order-resend cutoff (seconds of IST day): returns the
-/// configured Diwali Muhurat close on Muhurat dates so afternoon/evening
-/// Muhurat re-sends are not suppressed at 15:30 IST, else 15:30 IST. O(1).
-fn no_orders_cutoff_secs_ist(
+/// Session-aware order-resend window check: mirrors
+/// `TradingCalendar::own_session_secs`.
+///
+/// When `own_session_secs(date)` is `Some` (holiday/weekend Muhurat, drill, or
+/// cut-short day replacing ordinary hours), allows re-sending solely inside
+/// `special_window_in_force(date, secs_of_day)` (respecting drill breaks and
+/// special close). Otherwise (ordinary trading day, closed day, or dual-session
+/// weekday carrying an extra pre-09:15 or evening Muhurat window), allows
+/// re-sending when `(is_trading_day(date) && [09:15, 15:30) IST)` OR
+/// inside `special_window_in_force(date, secs_of_day)`. O(1).
+fn resend_window_open(
     calendar: &tickvault_common::trading_calendar::TradingCalendar,
     now_us: i64,
-) -> u32 {
+    secs_of_day: u32,
+) -> bool {
     let ist_secs = now_us.div_euclid(MICROS_PER_SEC).saturating_add(i64::from(
         tickvault_common::constants::IST_UTC_OFFSET_SECONDS,
     ));
-    chrono::DateTime::from_timestamp(ist_secs, 0)
-        .and_then(|dt| calendar.muhurat_session_secs(dt.date_naive()))
-        .map_or(NO_ORDERS_FROM_SECS_OF_DAY_IST, |(_start, end)| end)
+    let Some(date) = chrono::DateTime::from_timestamp(ist_secs, 0).map(|dt| dt.date_naive()) else {
+        return false;
+    };
+    let in_special = calendar
+        .special_window_in_force(date, secs_of_day)
+        .is_some_and(|(start, end)| (start..end).contains(&secs_of_day));
+    if calendar.own_session_secs(date).is_some() {
+        return in_special;
+    }
+    let in_regular = calendar.is_trading_day(date)
+        && (ORDERS_FROM_SECS_OF_DAY_IST..NO_ORDERS_FROM_SECS_OF_DAY_IST).contains(&secs_of_day);
+    in_regular || in_special
 }
 /// Wait before retrying a cancel or a re-send a passing gate refused (rate,
 /// budget, order book, circuit), in microseconds.
@@ -845,11 +864,15 @@ async fn resend(
         );
         return (false, Vec::new());
     }
-    let cutoff = no_orders_cutoff_secs_ist(&ctx.calendar, now_us);
-    if secs_of_day >= cutoff {
-        // Never sent at or after session close (15:30 regular, Muhurat end on Muhurat days).
+    if !resend_window_open(&ctx.calendar, now_us, secs_of_day) {
+        // Never sent outside an active trading session (regular < 15:30 IST,
+        // or the active Muhurat / special session window).
         stop_watch(tracker, id);
-        info!(order_id = %id, cutoff_secs_ist = cutoff, "order tracker: open order not re-sent after session cutoff");
+        info!(
+            order_id = %id,
+            secs_of_day_ist = secs_of_day,
+            "order tracker: open order not re-sent outside active session window"
+        );
         return (false, Vec::new());
     }
     match oms.cancel_order(id).await {
@@ -946,8 +969,7 @@ async fn place_pending(
         report_not_resent(id, qty, "self_test_ended");
         return Vec::new();
     }
-    let cutoff = no_orders_cutoff_secs_ist(&ctx.calendar, now_us);
-    if secs_of_day >= cutoff {
+    if !resend_window_open(&ctx.calendar, now_us, secs_of_day) {
         tracker.remove_watch(id);
         metrics::counter!(NOT_RESENT_COUNTER).increment(1);
         error!(
@@ -955,8 +977,8 @@ async fn place_pending(
             source = "order_resend_too_late",
             order_id = %id,
             qty,
-            cutoff_secs_ist = cutoff,
-            "OMS-GAP-01: cancelled remainder not sent again before session cutoff"
+            secs_of_day_ist = secs_of_day,
+            "OMS-GAP-01: cancelled remainder not sent again inside active session window"
         );
         return Vec::new();
     }
@@ -1219,6 +1241,9 @@ mod tests {
 
     #[test]
     fn test_wave27_muhurat_no_orders_cutoff_uses_session_end() {
+        use tickvault_common::special_days::{
+            SpecialDayEntry, SpecialDayKind, SpecialSessionsConfig,
+        };
         let cal = tickvault_common::trading_calendar::TradingCalendar::from_config(
             &tickvault_common::config::TradingConfig {
                 market_open_time: "09:15:00".to_owned(),
@@ -1228,39 +1253,149 @@ mod tests {
                 data_collection_end: "16:00:00".to_owned(),
                 timezone: "Asia/Kolkata".to_owned(),
                 max_orders_per_second: 10,
-                nse_holidays: Vec::new(),
-                muhurat_trading_dates: vec![tickvault_common::config::MuhuratTradingEntry {
-                    date: "2026-11-08".to_owned(),
-                    name: "Diwali Muhurat".to_owned(),
-                    session_start_ist: "18:15".to_owned(),
-                    session_end_ist: "19:15".to_owned(),
+                nse_holidays: vec![tickvault_common::config::NseHolidayEntry {
+                    date: "2026-12-25".to_owned(),
+                    name: "Christmas".to_owned(),
                 }],
+                muhurat_trading_dates: vec![
+                    // Sunday Muhurat 18:15-19:15 (replaces ordinary hours).
+                    tickvault_common::config::MuhuratTradingEntry {
+                        date: "2026-11-08".to_owned(),
+                        name: "Diwali Muhurat".to_owned(),
+                        session_start_ist: "18:15".to_owned(),
+                        session_end_ist: "19:15".to_owned(),
+                    },
+                    // Dual-session regular Wednesday + pre-09:15 special 07:45-08:30.
+                    tickvault_common::config::MuhuratTradingEntry {
+                        date: "2026-11-18".to_owned(),
+                        name: "Early Weekday Special".to_owned(),
+                        session_start_ist: "07:45".to_owned(),
+                        session_end_ist: "08:30".to_owned(),
+                    },
+                    // Dual-session regular Thursday + evening Muhurat 18:15-19:15.
+                    tickvault_common::config::MuhuratTradingEntry {
+                        date: "2026-11-19".to_owned(),
+                        name: "Evening Weekday Muhurat".to_owned(),
+                        session_start_ist: "18:15".to_owned(),
+                        session_end_ist: "19:15".to_owned(),
+                    },
+                    // Cut-short weekday 09:15-12:30 (replaces ordinary hours).
+                    tickvault_common::config::MuhuratTradingEntry {
+                        date: "2026-11-20".to_owned(),
+                        name: "Shortened Friday".to_owned(),
+                        session_start_ist: "09:15".to_owned(),
+                        session_end_ist: "12:30".to_owned(),
+                    },
+                    // Saturday Drill 09:15-12:30 with break 10:00-11:30.
+                    tickvault_common::config::MuhuratTradingEntry {
+                        date: "2026-05-16".to_owned(),
+                        name: "Saturday Drill".to_owned(),
+                        session_start_ist: "09:15".to_owned(),
+                        session_end_ist: "12:30".to_owned(),
+                    },
+                ],
                 nse_mock_trading_dates: Vec::new(),
             },
         )
+        .and_then(|c| {
+            c.with_special_days(&SpecialSessionsConfig {
+                days: vec![SpecialDayEntry {
+                    date: "2026-05-16".to_owned(),
+                    kind: SpecialDayKind::Drill,
+                    circular: "NSE/DRILL".to_owned(),
+                    break_start_ist: "10:00".to_owned(),
+                    break_end_ist: "11:30".to_owned(),
+                }],
+                ..SpecialSessionsConfig::default()
+            })
+        })
         .expect("calendar");
-        let muhurat_utc = chrono::NaiveDate::from_ymd_opt(2026, 11, 8)
-            .unwrap()
-            .and_hms_opt(18, 30, 0)
-            .unwrap()
-            .and_utc()
-            .timestamp()
-            - i64::from(tickvault_common::constants::IST_UTC_OFFSET_SECONDS);
-        assert_eq!(
-            no_orders_cutoff_secs_ist(&cal, muhurat_utc * MICROS_PER_SEC),
-            19 * 3600 + 15 * 60
-        );
-        let regular_utc = chrono::NaiveDate::from_ymd_opt(2026, 11, 9)
-            .unwrap()
-            .and_hms_opt(10, 0, 0)
-            .unwrap()
-            .and_utc()
-            .timestamp()
-            - i64::from(tickvault_common::constants::IST_UTC_OFFSET_SECONDS);
-        assert_eq!(
-            no_orders_cutoff_secs_ist(&cal, regular_utc * MICROS_PER_SEC),
-            NO_ORDERS_FROM_SECS_OF_DAY_IST
-        );
+        let ist_us = |y: i32, mo: u32, d: u32, h: u32, mi: u32| -> (i64, u32) {
+            let utc = chrono::NaiveDate::from_ymd_opt(y, mo, d)
+                .unwrap()
+                .and_hms_opt(h, mi, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp()
+                - i64::from(tickvault_common::constants::IST_UTC_OFFSET_SECONDS);
+            (utc * MICROS_PER_SEC, h * 3600 + mi * 60)
+        };
+
+        // Sunday Muhurat 18:15-19:15: open only inside [18:15, 19:15).
+        let (u, s) = ist_us(2026, 11, 8, 10, 0);
+        assert!(!resend_window_open(&cal, u, s));
+        let (u, s) = ist_us(2026, 11, 8, 18, 14);
+        assert!(!resend_window_open(&cal, u, s));
+        let (u, s) = ist_us(2026, 11, 8, 18, 30);
+        assert!(resend_window_open(&cal, u, s));
+        let (u, s) = ist_us(2026, 11, 8, 19, 15);
+        assert!(!resend_window_open(&cal, u, s));
+
+        // Ordinary trading Monday: closed before 09:15, open in [09:15, 15:30), closed from 15:30.
+        let (u, s) = ist_us(2026, 11, 9, 8, 45);
+        assert!(!resend_window_open(&cal, u, s));
+        let (u, s) = ist_us(2026, 11, 9, 9, 14);
+        assert!(!resend_window_open(&cal, u, s));
+        let (u, s) = ist_us(2026, 11, 9, 9, 15);
+        assert!(resend_window_open(&cal, u, s));
+        let (u, s) = ist_us(2026, 11, 9, 10, 0);
+        assert!(resend_window_open(&cal, u, s));
+        let (u, s) = ist_us(2026, 11, 9, 15, 30);
+        assert!(!resend_window_open(&cal, u, s));
+
+        // Dual-session regular Wednesday + pre-09:15 special 07:45-08:30:
+        // open in [07:45, 08:30) and [09:15, 15:30), CLOSED in pre-09:15 gap [08:30, 09:15)!
+        let (u, s) = ist_us(2026, 11, 18, 7, 30);
+        assert!(!resend_window_open(&cal, u, s));
+        let (u, s) = ist_us(2026, 11, 18, 8, 0);
+        assert!(resend_window_open(&cal, u, s));
+        let (u, s) = ist_us(2026, 11, 18, 8, 30);
+        assert!(!resend_window_open(&cal, u, s));
+        let (u, s) = ist_us(2026, 11, 18, 8, 45);
+        assert!(!resend_window_open(&cal, u, s));
+        let (u, s) = ist_us(2026, 11, 18, 9, 14);
+        assert!(!resend_window_open(&cal, u, s));
+        let (u, s) = ist_us(2026, 11, 18, 9, 15);
+        assert!(resend_window_open(&cal, u, s));
+
+        // Dual-session regular Thursday + evening Muhurat: open during regular
+        // [09:15, 15:30) AND evening [18:15, 19:15), closed pre-09:15, in gap [15:30, 18:15), and >= 19:15.
+        let (u, s) = ist_us(2026, 11, 19, 9, 0);
+        assert!(!resend_window_open(&cal, u, s));
+        let (u, s) = ist_us(2026, 11, 19, 10, 0);
+        assert!(resend_window_open(&cal, u, s));
+        let (u, s) = ist_us(2026, 11, 19, 15, 30);
+        assert!(!resend_window_open(&cal, u, s));
+        let (u, s) = ist_us(2026, 11, 19, 16, 30);
+        assert!(!resend_window_open(&cal, u, s));
+        let (u, s) = ist_us(2026, 11, 19, 18, 30);
+        assert!(resend_window_open(&cal, u, s));
+        let (u, s) = ist_us(2026, 11, 19, 19, 15);
+        assert!(!resend_window_open(&cal, u, s));
+
+        // Cut-short Friday 09:15-12:30: open inside [09:15, 12:30), closed at 14:00.
+        let (u, s) = ist_us(2026, 11, 20, 10, 0);
+        assert!(resend_window_open(&cal, u, s));
+        let (u, s) = ist_us(2026, 11, 20, 12, 30);
+        assert!(!resend_window_open(&cal, u, s));
+        let (u, s) = ist_us(2026, 11, 20, 14, 0);
+        assert!(!resend_window_open(&cal, u, s));
+
+        // Saturday Drill 09:15-12:30 with break 10:00-11:30.
+        let (u, s) = ist_us(2026, 5, 16, 9, 30);
+        assert!(resend_window_open(&cal, u, s));
+        let (u, s) = ist_us(2026, 5, 16, 10, 30);
+        assert!(!resend_window_open(&cal, u, s));
+        let (u, s) = ist_us(2026, 5, 16, 11, 45);
+        assert!(resend_window_open(&cal, u, s));
+        let (u, s) = ist_us(2026, 5, 16, 12, 30);
+        assert!(!resend_window_open(&cal, u, s));
+
+        // Closed holiday and weekend: never open.
+        let (u, s) = ist_us(2026, 12, 25, 10, 0);
+        assert!(!resend_window_open(&cal, u, s));
+        let (u, s) = ist_us(2026, 11, 7, 10, 0);
+        assert!(!resend_window_open(&cal, u, s));
     }
 
     #[test]

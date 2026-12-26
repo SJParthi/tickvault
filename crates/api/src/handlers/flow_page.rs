@@ -28,8 +28,8 @@ use axum::response::Response;
 use tickvault_common::contract_clock::DerivativeKind;
 use tickvault_common::moneyness::OptionLeg;
 use tickvault_common::option_chain::flow::FlowTotal;
-use tickvault_common::option_chain::flow::day::{FlowDay, FlowPoint, latest_flow_day};
-use tickvault_common::option_chain::{ChainRow, ChainSnapshot, latest_option_chain};
+use tickvault_common::option_chain::flow::day::{FlowDay, FlowPoint};
+use tickvault_common::option_chain::{ChainRow, ChainSnapshot, latest_option_chain_with_day};
 
 use super::plain_page::{
     PICTURE_OLD_AFTER_SECS, age, escape_html, grouped, ist_clock, ist_date, now_ist_ns, path_part,
@@ -526,50 +526,73 @@ const FLOW_PAGES_KEPT: usize = 32;
 struct FlowDrawnPage {
     /// `""` for `/flow` (list), or the exact contract name for `/flow/{contract}`.
     key: Arc<str>,
-    built_ist_ns: i64,
-    day_until: Option<i64>,
     drawn: Instant,
     body: Arc<str>,
 }
 
+struct FlowSnapshotEntry {
+    /// Exact snapshot allocation identity (`Weak::upgrade` + `Arc::ptr_eq`),
+    /// immune to ABA reuse and equal `built_ist_ns`.
+    snapshot: Weak<ChainSnapshot>,
+    /// Exact flow-day allocation identity (`Weak::upgrade` + `Arc::ptr_eq`),
+    /// immune to equal `day.until()` across distinct publications.
+    day: Weak<FlowDay>,
+    /// Publisher-owned monotonic sequence (`publish_seq` from
+    /// [`latest_option_chain_with_day`]), independent of wall-clock
+    /// `built_ist_ns` and reader arrival order.
+    seq: u64,
+}
+
 struct FlowDrawnPagesInner {
     shed_seen: u64,
+    latest_snapshot: Weak<ChainSnapshot>,
+    latest_day: Weak<FlowDay>,
+    latest_seq: u64,
     pages: Vec<FlowDrawnPage>,
+    /// Snapshot + flow-day identity and publisher sequence paired 1:1 with `pages[i]`.
+    snapshots: Vec<FlowSnapshotEntry>,
 }
 
 /// Bounded TTL cache for drawn `/flow` and `/flow/{contract}` pages. Only
 /// listed contracts are cached so made-up paths take zero slots. Clears and
-/// shrinks immediately when `memory_watchdog::shed_generation()` moves.
+/// shrinks immediately when `memory_watchdog::shed_generation()` moves, and
+/// evicts superseded snapshot entries on insert so stale renders never occupy
+/// the 32-slot cap.
 struct FlowDrawnPages {
     inner: Mutex<FlowDrawnPagesInner>,
     shed_seen: AtomicU64,
 }
 
-static FLOW_DRAWN: FlowDrawnPages = FlowDrawnPages {
-    inner: Mutex::new(FlowDrawnPagesInner {
-        shed_seen: 0,
-        pages: Vec::new(),
-    }),
-    shed_seen: AtomicU64::new(0),
-};
+static FLOW_DRAWN: FlowDrawnPages = FlowDrawnPages::new_at(0);
 
 impl FlowDrawnPages {
-    #[cfg(test)]
-    fn new() -> Self {
-        let generation = tickvault_storage::memory_watchdog::shed_generation();
+    const fn new_at(generation: u64) -> Self {
         Self {
             inner: Mutex::new(FlowDrawnPagesInner {
                 shed_seen: generation,
+                latest_snapshot: Weak::new(),
+                latest_day: Weak::new(),
+                latest_seq: 0,
                 pages: Vec::new(),
+                snapshots: Vec::new(),
             }),
             shed_seen: AtomicU64::new(generation),
         }
+    }
+
+    #[cfg(test)]
+    fn new() -> Self {
+        Self::new_at(tickvault_storage::memory_watchdog::shed_generation())
     }
 
     fn shed_locked(&self, inner: &mut FlowDrawnPagesInner, generation: u64) {
         if generation > inner.shed_seen {
             inner.pages.clear();
             inner.pages.shrink_to_fit();
+            inner.snapshots.clear();
+            inner.snapshots.shrink_to_fit();
+            inner.latest_snapshot = Weak::new();
+            inner.latest_day = Weak::new();
             inner.shed_seen = generation;
             self.shed_seen.store(generation, Ordering::Release);
         }
@@ -582,39 +605,122 @@ impl FlowDrawnPages {
         }
     }
 
-    fn get_at(
+    fn same_pair(
+        snap_weak: &Weak<ChainSnapshot>,
+        day_weak: &Weak<FlowDay>,
+        snapshot: &Arc<ChainSnapshot>,
+        day: &Arc<FlowDay>,
+    ) -> bool {
+        snap_weak
+            .upgrade()
+            .is_some_and(|alive| Arc::ptr_eq(&alive, snapshot))
+            && day_weak
+                .upgrade()
+                .is_some_and(|alive| Arc::ptr_eq(&alive, day))
+    }
+
+    fn get_for_snapshot(
         &self,
         key: &str,
-        built_ist_ns: i64,
-        day_until: Option<i64>,
+        snapshot: &Arc<ChainSnapshot>,
+        day: &Arc<FlowDay>,
+        publish_seq: u64,
         now: Instant,
         generation: u64,
     ) -> Option<Arc<str>> {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         self.shed_locked(&mut inner, generation);
+        // Reject unsequenced or stale snapshots cleanly without mutating
+        // `latest_seq` so delayed older requests can never lock out newer ones.
+        if publish_seq == 0 || publish_seq < inner.latest_seq {
+            return None;
+        }
+        if publish_seq > inner.latest_seq {
+            inner.latest_seq = publish_seq;
+            inner.latest_snapshot = Arc::downgrade(snapshot);
+            inner.latest_day = Arc::downgrade(day);
+            return None;
+        }
         inner
             .pages
             .iter()
-            .find(|p| p.built_ist_ns == built_ist_ns && p.day_until == day_until && *p.key == *key)
-            .filter(|p| now.saturating_duration_since(p.drawn) < FLOW_PAGE_KEPT_FOR)
-            .map(|p| Arc::clone(&p.body))
+            .zip(inner.snapshots.iter())
+            .find(|(p, s)| {
+                *p.key == *key
+                    && s.seq == publish_seq
+                    && Self::same_pair(&s.snapshot, &s.day, snapshot, day)
+            })
+            .filter(|(p, _)| now.saturating_duration_since(p.drawn) < FLOW_PAGE_KEPT_FOR)
+            .map(|(p, _)| Arc::clone(&p.body))
     }
 
-    fn put_at(&self, page: FlowDrawnPage, generation: u64) {
+    fn put_locked(
+        inner: &mut FlowDrawnPagesInner,
+        page: FlowDrawnPage,
+        snapshot: &Arc<ChainSnapshot>,
+        day: &Arc<FlowDay>,
+        publish_seq: u64,
+    ) {
+        // Never allow an unsequenced or out-of-order late render from an older
+        // publisher sequence to replace, co-exist behind, or mutate `latest_seq`.
+        if publish_seq == 0 || publish_seq < inner.latest_seq {
+            return;
+        }
+        if publish_seq > inner.latest_seq {
+            inner.latest_seq = publish_seq;
+            inner.latest_snapshot = Arc::downgrade(snapshot);
+            inner.latest_day = Arc::downgrade(day);
+        } else {
+            let has_live_latest =
+                inner.latest_snapshot.upgrade().is_some() && inner.latest_day.upgrade().is_some();
+            if has_live_latest
+                && !Self::same_pair(&inner.latest_snapshot, &inner.latest_day, snapshot, day)
+            {
+                return;
+            }
+            inner.latest_snapshot = Arc::downgrade(snapshot);
+            inner.latest_day = Arc::downgrade(day);
+        }
+        let mut idx = 0usize;
+        while idx < inner.pages.len() {
+            let fresh =
+                page.drawn.saturating_duration_since(inner.pages[idx].drawn) < FLOW_PAGE_KEPT_FOR;
+            let alive = inner.snapshots[idx].snapshot.upgrade().is_some()
+                && inner.snapshots[idx].day.upgrade().is_some();
+            let same_key_and_older_or_eq =
+                inner.pages[idx].key == page.key && inner.snapshots[idx].seq <= publish_seq;
+            let superseded_snapshot = inner.snapshots[idx].seq < publish_seq;
+            if fresh && alive && !same_key_and_older_or_eq && !superseded_snapshot {
+                idx += 1;
+            } else {
+                inner.pages.swap_remove(idx);
+                inner.snapshots.swap_remove(idx);
+            }
+        }
+        if inner.pages.len() < FLOW_PAGES_KEPT {
+            inner.pages.push(page);
+            inner.snapshots.push(FlowSnapshotEntry {
+                snapshot: Arc::downgrade(snapshot),
+                day: Arc::downgrade(day),
+                seq: publish_seq,
+            });
+        }
+    }
+
+    fn put_for_snapshot(
+        &self,
+        page: FlowDrawnPage,
+        snapshot: &Arc<ChainSnapshot>,
+        day: &Arc<FlowDay>,
+        publish_seq: u64,
+        generation: u64,
+    ) {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         self.shed_locked(&mut inner, generation);
         if generation < inner.shed_seen {
             return;
         }
-        inner.pages.retain(|p| {
-            page.drawn.saturating_duration_since(p.drawn) < FLOW_PAGE_KEPT_FOR
-                && !(p.built_ist_ns == page.built_ist_ns
-                    && p.day_until == page.day_until
-                    && p.key == page.key)
-        });
-        if inner.pages.len() < FLOW_PAGES_KEPT {
-            inner.pages.push(page);
-        }
+        Self::put_locked(&mut inner, page, snapshot, day, publish_seq);
     }
 }
 
@@ -653,34 +759,31 @@ struct CachedContractIndex {
 
 struct ContractNameIndexInner {
     shed_seen: u64,
+    latest_snapshot: Weak<ChainSnapshot>,
+    latest_seq: u64,
     cached: Option<CachedContractIndex>,
 }
 
 /// Pre-built `HashMap<Arc<str>, RowIndices>` keyed by published snapshot
 /// identity so `GET /flow/{contract}` resolves in O(1) instead of scanning all
-/// ~22,000 rows per request. Cleared immediately on memory pressure.
+/// ~22,000 rows per request. Cleared immediately on memory pressure, and
+/// guarded by publisher-owned monotonic `publish_seq` so late stale-snapshot
+/// workers never overwrite a newer snapshot's ~22k index.
 struct ContractNameIndex {
     inner: Mutex<ContractNameIndexInner>,
     shed_seen: AtomicU64,
     builds: AtomicU64,
 }
 
-static CONTRACT_INDEX: ContractNameIndex = ContractNameIndex {
-    inner: Mutex::new(ContractNameIndexInner {
-        shed_seen: 0,
-        cached: None,
-    }),
-    shed_seen: AtomicU64::new(0),
-    builds: AtomicU64::new(0),
-};
+static CONTRACT_INDEX: ContractNameIndex = ContractNameIndex::new_at(0);
 
 impl ContractNameIndex {
-    #[cfg(test)]
-    fn new() -> Self {
-        let generation = tickvault_storage::memory_watchdog::shed_generation();
+    const fn new_at(generation: u64) -> Self {
         Self {
             inner: Mutex::new(ContractNameIndexInner {
                 shed_seen: generation,
+                latest_snapshot: Weak::new(),
+                latest_seq: 0,
                 cached: None,
             }),
             shed_seen: AtomicU64::new(generation),
@@ -688,9 +791,15 @@ impl ContractNameIndex {
         }
     }
 
+    #[cfg(test)]
+    fn new() -> Self {
+        Self::new_at(tickvault_storage::memory_watchdog::shed_generation())
+    }
+
     fn shed_locked(&self, inner: &mut ContractNameIndexInner, generation: u64) {
         if generation > inner.shed_seen {
             inner.cached = None;
+            inner.latest_snapshot = Weak::new();
             inner.shed_seen = generation;
             self.shed_seen.store(generation, Ordering::Release);
         }
@@ -703,10 +812,24 @@ impl ContractNameIndex {
         }
     }
 
-    fn lookup_at(
+    fn linear_lookup(snapshot: &ChainSnapshot, name: &str) -> Option<RowIndices> {
+        let mut found: Option<RowIndices> = None;
+        for (i, row) in snapshot.rows.iter().enumerate() {
+            if *row.contract == *name {
+                match &mut found {
+                    Some(indices) => indices.push(i),
+                    None => found = Some(RowIndices::single(i)),
+                }
+            }
+        }
+        found
+    }
+
+    fn lookup_for_snapshot(
         &self,
         snapshot: &Arc<ChainSnapshot>,
         name: &str,
+        publish_seq: Option<u64>,
         generation: u64,
     ) -> Option<RowIndices> {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -725,19 +848,21 @@ impl ContractNameIndex {
                 .as_ref()
                 .and_then(|idx| idx.map.get(name).cloned());
         }
-        // Never repopulate a freshly shed index from a stale pre-shed generation.
-        if generation < inner.shed_seen {
+        // Never repopulate a freshly shed index from a stale pre-shed generation,
+        // and never allow a superseded/out-of-order snapshot to overwrite a newer
+        // snapshot's ~22k contract index or mutate `latest_seq`.
+        let Some(req_seq) = publish_seq.filter(|&seq| seq > 0) else {
             drop(inner);
-            let mut found: Option<RowIndices> = None;
-            for (i, row) in snapshot.rows.iter().enumerate() {
-                if *row.contract == *name {
-                    match &mut found {
-                        Some(indices) => indices.push(i),
-                        None => found = Some(RowIndices::single(i)),
-                    }
-                }
-            }
-            return found;
+            return Self::linear_lookup(snapshot, name);
+        };
+        let mismatched_same_seq = req_seq == inner.latest_seq
+            && inner
+                .latest_snapshot
+                .upgrade()
+                .is_some_and(|alive| !Arc::ptr_eq(&alive, snapshot));
+        if generation < inner.shed_seen || req_seq < inner.latest_seq || mismatched_same_seq {
+            drop(inner);
+            return Self::linear_lookup(snapshot, name);
         }
         let mut map: HashMap<Arc<str>, RowIndices> = HashMap::with_capacity(snapshot.rows.len());
         for (i, row) in snapshot.rows.iter().enumerate() {
@@ -746,6 +871,8 @@ impl ContractNameIndex {
                 .or_insert_with(|| RowIndices::single(i));
         }
         self.builds.fetch_add(1, Ordering::Relaxed);
+        inner.latest_seq = req_seq;
+        inner.latest_snapshot = Arc::downgrade(snapshot);
         inner.cached = Some(CachedContractIndex {
             snapshot: Arc::downgrade(snapshot),
             built_ist_ns: snapshot.built_ist_ns,
@@ -765,9 +892,10 @@ fn contracts_html_indexed(
     name: &str,
     day: &FlowDay,
     now_ist_ns: i64,
+    publish_seq: Option<u64>,
     generation: u64,
 ) -> Option<String> {
-    let indices = index.lookup_at(s, name, generation)?;
+    let indices = index.lookup_for_snapshot(s, name, publish_seq, generation)?;
     let body: String = indices
         .iter()
         .filter_map(|i| s.rows.get(i))
@@ -779,13 +907,13 @@ fn contracts_html_indexed(
 /// The index options at the money and the busiest contracts.
 // TEST-EXEMPT: covered by test_flow_pages_answer_before_the_first_picture (tests/route_coverage.rs).
 pub async fn flow_list() -> Response {
-    let (Some(s), Some(day)) = (latest_option_chain(), latest_flow_day()) else {
+    let Some((s, day, publish_seq)) = latest_option_chain_with_day() else {
         return plain_page(StatusCode::OK, TITLE, REFRESH_SECS, NONE_YET);
     };
-    let built_ist_ns = s.built_ist_ns;
-    let day_until = day.until();
     let generation = tickvault_storage::memory_watchdog::shed_generation();
-    if let Some(body) = FLOW_DRAWN.get_at("", built_ist_ns, day_until, Instant::now(), generation) {
+    if let Some(body) =
+        FLOW_DRAWN.get_for_snapshot("", &s, &day, publish_seq, Instant::now(), generation)
+    {
         return plain_page(StatusCode::OK, TITLE, REFRESH_SECS, &body);
     }
     let rendered = tokio::task::spawn_blocking(move || {
@@ -794,15 +922,18 @@ pub async fn flow_list() -> Response {
         let put_gen = tickvault_storage::memory_watchdog::shed_generation();
         if put_gen > gen_now {
             FLOW_DRAWN.shed_if_signalled_at(put_gen);
-        } else {
-            FLOW_DRAWN.put_at(
+        } else if latest_option_chain_with_day()
+            .is_some_and(|(_, _, latest_seq)| latest_seq == publish_seq)
+        {
+            FLOW_DRAWN.put_for_snapshot(
                 FlowDrawnPage {
                     key: Arc::from(""),
-                    built_ist_ns,
-                    day_until,
                     drawn: Instant::now(),
                     body: Arc::clone(&body),
                 },
+                &s,
+                &day,
+                publish_seq,
                 put_gen,
             );
         }
@@ -823,7 +954,7 @@ pub async fn flow_list() -> Response {
 /// One contract, by tickvault's own name. 404 for a name that is not listed.
 // TEST-EXEMPT: covered by test_flow_pages_answer_before_the_first_picture (tests/route_coverage.rs).
 pub async fn flow_of(Path(contract): Path<String>) -> Response {
-    let (Some(s), Some(day)) = (latest_option_chain(), latest_flow_day()) else {
+    let Some((s, day, publish_seq)) = latest_option_chain_with_day() else {
         return plain_page(
             StatusCode::NOT_FOUND,
             TITLE,
@@ -831,27 +962,25 @@ pub async fn flow_of(Path(contract): Path<String>) -> Response {
             "<p>There is no option under that name now. <a href=\"/flow\">All options</a></p>",
         );
     };
-    let built_ist_ns = s.built_ist_ns;
-    let day_until = day.until();
     let generation = tickvault_storage::memory_watchdog::shed_generation();
-    if let Some(body) = FLOW_DRAWN.get_at(
-        &contract,
-        built_ist_ns,
-        day_until,
-        Instant::now(),
-        generation,
-    ) {
+    if let Some(body) =
+        FLOW_DRAWN.get_for_snapshot(&contract, &s, &day, publish_seq, Instant::now(), generation)
+    {
         return plain_page(StatusCode::OK, &contract, REFRESH_SECS, &body);
     }
     let lookup_name = contract.clone();
     let rendered = tokio::task::spawn_blocking(move || {
         let gen_now = tickvault_storage::memory_watchdog::shed_generation();
+        let index_seq = latest_option_chain_with_day()
+            .is_some_and(|(_, _, latest_seq)| latest_seq == publish_seq)
+            .then_some(publish_seq);
         let body = contracts_html_indexed(
             &CONTRACT_INDEX,
             &s,
             &lookup_name,
             &day,
             now_ist_ns(),
+            index_seq,
             gen_now,
         )?;
         let body: Arc<str> = Arc::from(body);
@@ -859,15 +988,18 @@ pub async fn flow_of(Path(contract): Path<String>) -> Response {
         if put_gen > gen_now {
             FLOW_DRAWN.shed_if_signalled_at(put_gen);
             CONTRACT_INDEX.shed_if_signalled_at(put_gen);
-        } else {
-            FLOW_DRAWN.put_at(
+        } else if latest_option_chain_with_day()
+            .is_some_and(|(_, _, latest_seq)| latest_seq == publish_seq)
+        {
+            FLOW_DRAWN.put_for_snapshot(
                 FlowDrawnPage {
                     key: Arc::from(lookup_name.as_str()),
-                    built_ist_ns,
-                    day_until,
                     drawn: Instant::now(),
                     body: Arc::clone(&body),
                 },
+                &s,
+                &day,
+                publish_seq,
                 put_gen,
             );
         }
@@ -951,49 +1083,82 @@ mod wave42_tests {
         let cache = FlowDrawnPages::new();
         let start = Instant::now();
         let gen0 = cache.shed_seen.load(Ordering::Relaxed);
+        let snap_1 = big_snapshot(100, 1);
+        let snap_other = big_snapshot(101, 1);
+        let day_1 = Arc::new(FlowDay::default().with(&snap_1, MAX_KEPT));
+        let day_other = Arc::new(FlowDay::default().with(&snap_other, MAX_KEPT));
         let mk = |key: &str, drawn: Instant, body: &str| FlowDrawnPage {
             key: Arc::from(key),
-            built_ist_ns: 100,
-            day_until: Some(200),
             drawn,
             body: Arc::from(body),
         };
 
-        cache.put_at(mk("NIFTY-A", start, "body-a"), gen0);
+        let seq1 = 1u64;
+        assert!(
+            cache
+                .get_for_snapshot("NIFTY-A", &snap_1, &day_1, seq1, start, gen0)
+                .is_none()
+        );
+        cache.put_for_snapshot(mk("NIFTY-A", start, "body-a"), &snap_1, &day_1, seq1, gen0);
         assert_eq!(
             cache
-                .get_at("NIFTY-A", 100, Some(200), start, gen0)
+                .get_for_snapshot("NIFTY-A", &snap_1, &day_1, seq1, start, gen0)
                 .as_deref(),
             Some("body-a")
         );
-        // Different snapshot built_ist_ns or day_until misses immediately.
+        // Different snapshot or FlowDay misses immediately.
         assert!(
             cache
-                .get_at("NIFTY-A", 101, Some(200), start, gen0)
+                .get_for_snapshot("NIFTY-A", &snap_other, &day_1, seq1, start, gen0)
                 .is_none()
         );
         assert!(
             cache
-                .get_at("NIFTY-A", 100, Some(201), start, gen0)
+                .get_for_snapshot("NIFTY-A", &snap_1, &day_other, seq1, start, gen0)
                 .is_none()
         );
         // Expired at TTL boundary (3s) misses.
         assert!(
             cache
-                .get_at("NIFTY-A", 100, Some(200), start + FLOW_PAGE_KEPT_FOR, gen0)
+                .get_for_snapshot(
+                    "NIFTY-A",
+                    &snap_1,
+                    &day_1,
+                    seq1,
+                    start + FLOW_PAGE_KEPT_FOR,
+                    gen0
+                )
                 .is_none()
         );
         // Overwriting same key replaces in place without growing count.
-        cache.put_at(mk("NIFTY-A", start, "body-a2"), gen0);
+        let seq_cur = 2u64;
+        assert!(
+            cache
+                .get_for_snapshot("NIFTY-A", &snap_other, &day_other, seq_cur, start, gen0)
+                .is_none()
+        );
+        cache.put_for_snapshot(
+            mk("NIFTY-A", start, "body-a2"),
+            &snap_other,
+            &day_other,
+            seq_cur,
+            gen0,
+        );
         assert_eq!(
             cache
-                .get_at("NIFTY-A", 100, Some(200), start, gen0)
+                .get_for_snapshot("NIFTY-A", &snap_other, &day_other, seq_cur, start, gen0)
                 .as_deref(),
             Some("body-a2")
         );
         // Cap strictly enforced at FLOW_PAGES_KEPT (32).
         for i in 0..200 {
-            cache.put_at(mk(&format!("K-{i}"), start, "x"), gen0);
+            cache.put_for_snapshot(
+                mk(&format!("K-{i}"), start, "x"),
+                &snap_other,
+                &day_other,
+                seq_cur,
+                gen0,
+            );
         }
         assert_eq!(
             cache
@@ -1006,11 +1171,9 @@ mod wave42_tests {
         );
         // Advancing memory_watchdog shed_generation clears and shrinks immediately.
         let gen1 = gen0.wrapping_add(1);
-        assert!(
-            cache
-                .get_at("NIFTY-A", 100, Some(200), start, gen1)
-                .is_none()
-        );
+        let after_shed =
+            cache.get_for_snapshot("NIFTY-A", &snap_other, &day_other, seq_cur, start, gen1);
+        assert!(after_shed.is_none());
         assert_eq!(
             cache
                 .inner
@@ -1020,11 +1183,17 @@ mod wave42_tests {
                 .len(),
             0
         );
-        // Subsequent insert under gen1 works normally.
-        cache.put_at(mk("NIFTY-B", start, "body-b"), gen1);
+        // Subsequent insert under gen1 works normally with the same publish_seq.
+        cache.put_for_snapshot(
+            mk("NIFTY-B", start, "body-b"),
+            &snap_other,
+            &day_other,
+            seq_cur,
+            gen1,
+        );
         assert_eq!(
             cache
-                .get_at("NIFTY-B", 100, Some(200), start, gen1)
+                .get_for_snapshot("NIFTY-B", &snap_other, &day_other, seq_cur, start, gen1)
                 .as_deref(),
             Some("body-b")
         );
@@ -1044,7 +1213,7 @@ mod wave42_tests {
             "OPT-21999-CE",
             "MISSING-OPT",
         ] {
-            let res = index.lookup_at(&snap_a, probe, idx_gen0);
+            let res = index.lookup_for_snapshot(&snap_a, probe, Some(1), idx_gen0);
             if probe == "MISSING-OPT" {
                 assert!(res.is_none());
             } else {
@@ -1059,7 +1228,7 @@ mod wave42_tests {
 
         // Duplicate contract name returns BOTH row indices and matches linear contracts_html.
         let dup_indices = index
-            .lookup_at(&snap_a, "NIFTY-DUP-CE", idx_gen0)
+            .lookup_for_snapshot(&snap_a, "NIFTY-DUP-CE", Some(1), idx_gen0)
             .expect("duplicate contract indexed");
         let collected: Vec<usize> = dup_indices.iter().collect();
         assert_eq!(collected, vec![22_000, 22_001]);
@@ -1069,6 +1238,7 @@ mod wave42_tests {
             "NIFTY-DUP-CE",
             &day_a,
             snap_a.built_ist_ns,
+            Some(1),
             idx_gen0,
         )
         .expect("indexed html");
@@ -1079,8 +1249,16 @@ mod wave42_tests {
 
         // New snapshot identity triggers exactly one rebuild.
         let snap_b = big_snapshot(1_798_103_822_000_000_000, 100);
-        assert!(index.lookup_at(&snap_b, "OPT-00050-CE", idx_gen0).is_some());
-        assert!(index.lookup_at(&snap_b, "OPT-21999-CE", idx_gen0).is_none());
+        assert!(
+            index
+                .lookup_for_snapshot(&snap_b, "OPT-00050-CE", Some(2), idx_gen0)
+                .is_some()
+        );
+        assert!(
+            index
+                .lookup_for_snapshot(&snap_b, "OPT-21999-CE", Some(2), idx_gen0)
+                .is_none()
+        );
         assert_eq!(index.builds.load(Ordering::Relaxed), 2);
 
         // Shed generation signal immediately drops the cached HashMap and rebuilds lazily.
@@ -1094,7 +1272,11 @@ mod wave42_tests {
                 .cached
                 .is_none()
         );
-        assert!(index.lookup_at(&snap_b, "OPT-00050-CE", idx_gen1).is_some());
+        assert!(
+            index
+                .lookup_for_snapshot(&snap_b, "OPT-00050-CE", Some(2), idx_gen1)
+                .is_some()
+        );
         assert_eq!(index.builds.load(Ordering::Relaxed), 3);
     }
 
@@ -1105,16 +1287,22 @@ mod wave42_tests {
         let gen0 = cache.shed_seen.load(Ordering::Acquire);
         let gen2 = gen0.saturating_add(2);
         let gen1 = gen0.saturating_add(1);
+        let snap = big_snapshot(100, 1);
+        let day = Arc::new(FlowDay::default().with(&snap, MAX_KEPT));
         let mk = |key: &str, body: &str| FlowDrawnPage {
             key: Arc::from(key),
-            built_ist_ns: 100,
-            day_until: Some(200),
             drawn: now,
             body: Arc::from(body),
         };
 
         // Advance cache to gen2 and store a post-shed entry.
-        cache.put_at(mk("FRESH", "fresh-html"), gen2);
+        let seq = 1u64;
+        assert!(
+            cache
+                .get_for_snapshot("FRESH", &snap, &day, seq, now, gen2)
+                .is_none()
+        );
+        cache.put_for_snapshot(mk("FRESH", "fresh-html"), &snap, &day, seq, gen2);
         assert_eq!(cache.shed_seen.load(Ordering::Acquire), gen2);
         assert_eq!(
             cache
@@ -1130,13 +1318,17 @@ mod wave42_tests {
         cache.shed_if_signalled_at(gen1);
         assert_eq!(cache.shed_seen.load(Ordering::Acquire), gen2);
         assert_eq!(
-            cache.get_at("FRESH", 100, Some(200), now, gen1).as_deref(),
+            cache
+                .get_for_snapshot("FRESH", &snap, &day, seq, now, gen1)
+                .as_deref(),
             Some("fresh-html")
         );
-        cache.put_at(mk("STALE", "stale-pre-shed-html"), gen1);
+        cache.put_for_snapshot(mk("STALE", "stale-pre-shed-html"), &snap, &day, seq, gen1);
         assert!(
-            cache.get_at("STALE", 100, Some(200), now, gen2).is_none(),
-            "stale pre-shed put_at must never insert HTML after a newer shed generation"
+            cache
+                .get_for_snapshot("STALE", &snap, &day, seq, now, gen2)
+                .is_none(),
+            "stale pre-shed put_for_snapshot must never insert HTML after a newer shed generation"
         );
         assert_eq!(cache.shed_seen.load(Ordering::Acquire), gen2);
         assert_eq!(
@@ -1148,10 +1340,10 @@ mod wave42_tests {
             gen2
         );
 
-        // After a gen3 shed clears the cache, a stale gen2 put_at leaves the cache empty.
+        // After a gen3 shed clears the cache, a stale gen2 put leaves the cache empty.
         let gen3 = gen2.saturating_add(1);
         cache.shed_if_signalled_at(gen3);
-        cache.put_at(mk("PRE-SHED", "must-drop"), gen2);
+        cache.put_for_snapshot(mk("PRE-SHED", "must-drop"), &snap, &day, seq, gen2);
         assert_eq!(
             cache
                 .inner
@@ -1182,7 +1374,7 @@ mod wave42_tests {
             idx_gen2
         );
         let found = index
-            .lookup_at(&snap, "NIFTY-DUP-CE", idx_gen1)
+            .lookup_for_snapshot(&snap, "NIFTY-DUP-CE", Some(1), idx_gen1)
             .expect("stale-generation lookup still serves accurate rows");
         assert_eq!(found.iter().collect::<Vec<_>>(), vec![10, 11]);
         assert!(
@@ -1195,5 +1387,324 @@ mod wave42_tests {
             "stale pre-shed lookup must not repopulate cleared HashMap cache"
         );
         assert_eq!(index.builds.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_wave44_flow_page_snapshot_identity_eviction_and_contract_index_monotonic_guard() {
+        let cache = FlowDrawnPages::new_at(0);
+        let now = Instant::now();
+        let snap1 = big_snapshot(2_000, 4);
+        let snap2 = big_snapshot(3_000, 4);
+        let day1 = Arc::new(FlowDay::default().with(&snap1, MAX_KEPT));
+        let day2 = Arc::new(FlowDay::default().with(&snap2, MAX_KEPT));
+
+        // 1. Fill all 32 slots with snap1/day1 renders (publish_seq = 1).
+        let seq1 = 1u64;
+        assert!(
+            cache
+                .get_for_snapshot("K-0", &snap1, &day1, seq1, now, 0)
+                .is_none()
+        );
+        for i in 0..FLOW_PAGES_KEPT {
+            cache.put_for_snapshot(
+                FlowDrawnPage {
+                    key: Arc::from(format!("K-{i}")),
+                    drawn: now,
+                    body: Arc::from(format!("snap1-{i}")),
+                },
+                &snap1,
+                &day1,
+                seq1,
+                0,
+            );
+        }
+        assert_eq!(
+            cache
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pages
+                .len(),
+            FLOW_PAGES_KEPT
+        );
+
+        // 2. Newer snapshot (snap2/day2, publish_seq = 2) misses immediately AND evicts
+        //    all 32 superseded snap1 entries on insert so stale renders never block the cap.
+        let seq2 = 2u64;
+        assert!(
+            cache
+                .get_for_snapshot("FRESH-SNAP2", &snap2, &day2, seq2, now, 0)
+                .is_none()
+        );
+        cache.put_for_snapshot(
+            FlowDrawnPage {
+                key: Arc::from("FRESH-SNAP2"),
+                drawn: now,
+                body: Arc::from("snap2-body"),
+            },
+            &snap2,
+            &day2,
+            seq2,
+            0,
+        );
+        assert_eq!(
+            cache
+                .get_for_snapshot("FRESH-SNAP2", &snap2, &day2, seq2, now, 0)
+                .as_deref(),
+            Some("snap2-body")
+        );
+        {
+            let inner = cache.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(inner.pages.len(), 1);
+            assert_eq!(inner.snapshots.len(), 1);
+        }
+
+        // 3. Out-of-order late write from older snap1/day1 (seq1 < seq2) is ignored
+        //    and cannot clobber or co-exist with snap2/day2.
+        cache.put_for_snapshot(
+            FlowDrawnPage {
+                key: Arc::from("FRESH-SNAP2"),
+                drawn: now,
+                body: Arc::from("late-stale"),
+            },
+            &snap1,
+            &day1,
+            seq1,
+            0,
+        );
+        assert_eq!(
+            cache
+                .get_for_snapshot("FRESH-SNAP2", &snap2, &day2, seq2, now, 0)
+                .as_deref(),
+            Some("snap2-body")
+        );
+
+        // 4. Backward NTP step (`built_ist_ns` drops 3_000 -> 500) still caches cleanly
+        //    because ordering uses publisher-owned monotonic `publish_seq`.
+        let snap_ntp_back = big_snapshot(500, 4);
+        let day_ntp_back = Arc::new(FlowDay::default().with(&snap_ntp_back, MAX_KEPT));
+        let seq_ntp = 3u64;
+        assert!(
+            cache
+                .get_for_snapshot(
+                    "FRESH-SNAP2",
+                    &snap_ntp_back,
+                    &day_ntp_back,
+                    seq_ntp,
+                    now,
+                    0
+                )
+                .is_none()
+        );
+        cache.put_for_snapshot(
+            FlowDrawnPage {
+                key: Arc::from("FRESH-SNAP2"),
+                drawn: now,
+                body: Arc::from("ntp-back-body"),
+            },
+            &snap_ntp_back,
+            &day_ntp_back,
+            seq_ntp,
+            0,
+        );
+        assert_eq!(
+            cache
+                .get_for_snapshot(
+                    "FRESH-SNAP2",
+                    &snap_ntp_back,
+                    &day_ntp_back,
+                    seq_ntp,
+                    now,
+                    0
+                )
+                .as_deref(),
+            Some("ntp-back-body")
+        );
+
+        // 5. Distinct snapshots or FlowDays with equal `built_ist_ns == 0` / equal `until()`
+        //    never collide.
+        let snap_zero_a = big_snapshot(0, 4);
+        let snap_zero_b = big_snapshot(0, 4);
+        let day_zero_a = Arc::new(FlowDay::default());
+        let day_zero_b = Arc::new(FlowDay::default());
+        let seq_za = 4u64;
+        assert!(
+            cache
+                .get_for_snapshot("Z", &snap_zero_a, &day_zero_a, seq_za, now, 0)
+                .is_none()
+        );
+        cache.put_for_snapshot(
+            FlowDrawnPage {
+                key: Arc::from("Z"),
+                drawn: now,
+                body: Arc::from("za"),
+            },
+            &snap_zero_a,
+            &day_zero_a,
+            seq_za,
+            0,
+        );
+        assert!(
+            cache
+                .get_for_snapshot("Z", &snap_zero_b, &day_zero_a, seq_za, now, 0)
+                .is_none(),
+            "distinct ChainSnapshot with equal built_ist_ns==0 must miss"
+        );
+        assert!(
+            cache
+                .get_for_snapshot("Z", &snap_zero_a, &day_zero_b, seq_za, now, 0)
+                .is_none(),
+            "distinct FlowDay with equal until()==None must miss"
+        );
+
+        // 6. ContractNameIndex: late stale snapshot (lower seq OR seq=None) must NEVER
+        //    overwrite a newer snapshot's ~22k index, yet still returns accurate rows.
+        let index = ContractNameIndex::new_at(0);
+        let idx_snap_old = big_snapshot(2_000, 10);
+        let idx_snap_new = big_snapshot(3_000, 15);
+        assert!(
+            index
+                .lookup_for_snapshot(&idx_snap_new, "OPT-00014-CE", Some(2), 0)
+                .is_some()
+        );
+        assert_eq!(index.builds.load(Ordering::Relaxed), 1);
+
+        // Stale lower-seq lookup falls back to linear scan without overwriting idx_snap_new.
+        let old_res = index
+            .lookup_for_snapshot(&idx_snap_old, "OPT-00009-CE", Some(1), 0)
+            .expect("stale lower-seq lookup still serves accurate rows");
+        assert_eq!(old_res.iter().collect::<Vec<_>>(), vec![9]);
+        assert_eq!(
+            index.builds.load(Ordering::Relaxed),
+            1,
+            "stale lower-seq snapshot must not rebuild/overwrite newer index"
+        );
+
+        // Stale seq=None lookup (failed publish_seq re-check) also never overwrites idx_snap_new.
+        let none_seq_res = index
+            .lookup_for_snapshot(&idx_snap_old, "NIFTY-DUP-CE", None, 0)
+            .expect("seq=None lookup still serves accurate rows");
+        assert_eq!(none_seq_res.iter().collect::<Vec<_>>(), vec![10, 11]);
+        assert_eq!(index.builds.load(Ordering::Relaxed), 1);
+
+        // Same-seq mismatched snapshot also refuses to overwrite newer index.
+        let older_ts_res = index
+            .lookup_for_snapshot(&idx_snap_old, "OPT-00000-CE", Some(2), 0)
+            .expect("mismatched same-seq lookup still resolves");
+        assert_eq!(older_ts_res.iter().collect::<Vec<_>>(), vec![0]);
+        assert_eq!(index.builds.load(Ordering::Relaxed), 1);
+
+        // Confirm idx_snap_new is STILL cached in O(1) with zero extra rebuilds.
+        assert!(
+            index
+                .lookup_for_snapshot(&idx_snap_new, "OPT-00014-CE", Some(2), 0)
+                .is_some()
+        );
+        assert_eq!(index.builds.load(Ordering::Relaxed), 1);
+
+        // Backward NTP step with higher monotonic seq cleanly installs the newer snapshot.
+        assert!(
+            index
+                .lookup_for_snapshot(&snap_ntp_back, "OPT-00003-CE", Some(3), 0)
+                .is_some()
+        );
+        assert_eq!(index.builds.load(Ordering::Relaxed), 2);
+        assert!(
+            index
+                .lookup_for_snapshot(&snap_ntp_back, "OPT-00003-CE", Some(3), 0)
+                .is_some()
+        );
+        assert_eq!(index.builds.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn test_wave44_out_of_order_delayed_request_never_locks_out_flow_drawn() {
+        let now = Instant::now();
+        let s1 = big_snapshot(1_000, 4);
+        let s2 = big_snapshot(2_000, 4);
+        let d1 = Arc::new(FlowDay::default().with(&s1, MAX_KEPT));
+        let d2 = Arc::new(FlowDay::default().with(&s2, MAX_KEPT));
+        let mk = |key: &str, body: &str| FlowDrawnPage {
+            key: Arc::from(key),
+            drawn: now,
+            body: Arc::from(body),
+        };
+
+        // Scenario A: (S2, D2, seq=2) arrives and caches first; then a delayed
+        // request carrying (S1, D1, seq=1) calls BOTH get_for_snapshot and
+        // put_for_snapshot. `latest_seq` MUST stay 2 and (S2, D2, seq=2) MUST
+        // continue hitting and inserting without ever being locked out.
+        let cache = FlowDrawnPages::new_at(0);
+        assert!(cache.get_for_snapshot("K1", &s2, &d2, 2, now, 0).is_none());
+        cache.put_for_snapshot(mk("K1", "s2-k1"), &s2, &d2, 2, 0);
+        assert_eq!(
+            cache.get_for_snapshot("K1", &s2, &d2, 2, now, 0).as_deref(),
+            Some("s2-k1")
+        );
+
+        // Delayed request for (S1, D1, seq=1) arrives AFTER (S2, D2, seq=2).
+        assert!(cache.get_for_snapshot("K1", &s1, &d1, 1, now, 0).is_none());
+        assert_eq!(
+            cache
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .latest_seq,
+            2,
+            "delayed seq=1 get_for_snapshot must never advance or mutate latest_seq"
+        );
+        cache.put_for_snapshot(mk("K1", "stale-s1-k1"), &s1, &d1, 1, 0);
+        assert_eq!(
+            cache
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .latest_seq,
+            2,
+            "delayed seq=1 put_for_snapshot must never mutate latest_seq"
+        );
+
+        // (S2, D2, seq=2) MUST NOT be locked out: existing key still hits and
+        // new keys for (S2, D2, seq=2) cache cleanly.
+        assert_eq!(
+            cache.get_for_snapshot("K1", &s2, &d2, 2, now, 0).as_deref(),
+            Some("s2-k1")
+        );
+        cache.put_for_snapshot(mk("K2", "s2-k2"), &s2, &d2, 2, 0);
+        assert_eq!(
+            cache.get_for_snapshot("K2", &s2, &d2, 2, now, 0).as_deref(),
+            Some("s2-k2")
+        );
+
+        // Scenario B: (S2, D2, seq=2) calls get_for_snapshot before finishing
+        // its render; delayed (S1, D1, seq=1) attempts get + put while S2 is in
+        // flight. Stale S1 is rejected and S2's subsequent put succeeds.
+        let cache_b = FlowDrawnPages::new_at(0);
+        assert!(
+            cache_b
+                .get_for_snapshot("K1", &s2, &d2, 2, now, 0)
+                .is_none()
+        );
+        assert!(
+            cache_b
+                .get_for_snapshot("K1", &s1, &d1, 1, now, 0)
+                .is_none()
+        );
+        cache_b.put_for_snapshot(mk("K1", "stale-s1"), &s1, &d1, 1, 0);
+        {
+            let inner = cache_b.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(inner.latest_seq, 2);
+            assert!(
+                inner.pages.is_empty(),
+                "stale seq=1 must not populate cache"
+            );
+        }
+        cache_b.put_for_snapshot(mk("K1", "fresh-s2"), &s2, &d2, 2, 0);
+        assert_eq!(
+            cache_b
+                .get_for_snapshot("K1", &s2, &d2, 2, now, 0)
+                .as_deref(),
+            Some("fresh-s2")
+        );
     }
 }

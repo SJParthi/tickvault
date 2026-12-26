@@ -175,15 +175,20 @@ fn test_wave43_expiry_days_sessions_left_exact_span_cap_boundary() {
                 d = d.succ_opt().expect("next day");
             }
         } else {
-            // At least one holiday per even year so every year is covered.
+            // At least MIN_FULL_YEAR_HOLIDAYS (10) weekday holidays per even year
+            // so every year meets full-year calendar coverage (Wave 44).
             let mut d = NaiveDate::from_ymd_opt(year, 1, 26).expect("jan 26");
-            while matches!(d.weekday(), Weekday::Sat | Weekday::Sun) {
+            let mut added = 0u8;
+            while added < 10 {
+                if !matches!(d.weekday(), Weekday::Sat | Weekday::Sun) {
+                    holidays.push(NseHolidayEntry {
+                        date: d.format("%Y-%m-%d").to_string(),
+                        name: format!("Holiday {added}"),
+                    });
+                    added += 1;
+                }
                 d = d.succ_opt().expect("weekday");
             }
-            holidays.push(NseHolidayEntry {
-                date: d.format("%Y-%m-%d").to_string(),
-                name: "Republic Day".to_owned(),
-            });
         }
     }
     let cal = calendar_with_holidays(holidays);

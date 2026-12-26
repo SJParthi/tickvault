@@ -216,11 +216,26 @@ fn stored_matches(meta: &S3ObjectMeta, len: u64, sha256_b64: &str) -> bool {
     meta.len == len && meta.checksum_sha256_b64.as_deref() == Some(sha256_b64)
 }
 
-/// SHA-256 and length of a local file, read in chunks. O(file bytes).
+/// SHA-256 and length of a local regular file, read in chunks. Refuses
+/// symlinks, FIFOs, sockets, devices, and directories via `O_NOFOLLOW |
+/// O_NONBLOCK` + post-open `fstat` regular-file check. O(file bytes).
 fn file_sha256_and_len(path: &Path) -> std::io::Result<([u8; 32], u64)> {
     use sha2::Digest as _;
     use std::io::Read as _;
-    let mut file = std::fs::File::open(path)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = opts.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to hash non-regular file {}", path.display()),
+        ));
+    }
     let mut hasher = sha2::Sha256::new();
     let mut buf = vec![0u8; FILE_HASH_CHUNK_BYTES];
     let mut len: u64 = 0;
@@ -1100,6 +1115,19 @@ mod tests {
         assert_eq!(digest, want);
         assert_eq!(len, u64::try_from(body.len()).unwrap_or(0));
         assert!(file_sha256_and_len(&dir.join("missing")).is_err());
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.bin");
+            std::os::unix::fs::symlink(&path, &link).expect("symlink");
+            assert!(
+                file_sha256_and_len(&link).is_err(),
+                "O_NOFOLLOW must refuse symlinks"
+            );
+            assert!(
+                file_sha256_and_len(Path::new("/dev/null")).is_err(),
+                "non-regular files must be refused"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

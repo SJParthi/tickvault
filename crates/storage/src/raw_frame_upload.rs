@@ -626,15 +626,41 @@ async fn retry_held_markers() {
     }
 }
 
+/// Hard upper bound for a serialized upload marker JSON file (real markers
+/// are ~350 bytes). Prevents unbounded memory allocation on corrupt/crafted
+/// marker files.
+const MAX_UPLOAD_MARKER_BYTES: u64 = 64 * 1024;
+
 /// Reads the marker for `segment_name`, `None` when absent or unreadable.
-/// Falls back to a verified upload this process holds in memory because its
-/// marker could not be written (S2).
+/// Refuses symlinks and non-regular files via `O_NOFOLLOW | O_NONBLOCK` +
+/// post-open `fstat` regular-file check. Falls back to a verified upload this
+/// process holds in memory because its marker could not be written (S2).
 fn read_marker(markers_dir: &Path, segment_name: &str) -> Option<UploadMarker> {
     let path = markers_dir.join(segment_name);
-    std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<UploadMarker>(&bytes).ok())
-        .or_else(|| unmarked_verified().get(&path).cloned())
+    let read_disk = || -> Option<UploadMarker> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = opts.open(&path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.file_type().is_file() || meta.len() > MAX_UPLOAD_MARKER_BYTES {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+        use std::io::Read as _;
+        file.take(MAX_UPLOAD_MARKER_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_UPLOAD_MARKER_BYTES {
+            return None;
+        }
+        serde_json::from_slice::<UploadMarker>(&bytes).ok()
+    };
+    read_disk().or_else(|| unmarked_verified().get(&path).cloned())
 }
 
 /// Whether `segment` has a marker whose recorded raw length equals `len`.
@@ -815,20 +841,74 @@ pub fn remove_marker(markers_dir: &Path, segment: &Path) {
     }
 }
 
-/// Writes the marker durably: tmp file, fsync, rename, directory fsync.
+/// Writes the marker durably: `O_CREAT | O_EXCL | O_NOFOLLOW` tmp file,
+/// fsync, rename, directory fsync. Unlinks the `.tmp` file on any write,
+/// fsync, or rename failure so partial markers never linger.
 fn write_marker(markers_dir: &Path, segment_name: &str, marker: &UploadMarker) -> Result<()> {
     std::fs::create_dir_all(markers_dir).context("create the upload marker directory")?;
+    let mut dir_opts = std::fs::OpenOptions::new();
+    dir_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        dir_opts.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+    }
+    let dir_handle = dir_opts
+        .open(markers_dir)
+        .context("open the marker directory")?;
     let body = serde_json::to_vec(marker).context("serialise the upload marker")?;
     let tmp = markers_dir.join(format!("{segment_name}.tmp"));
     let dst = markers_dir.join(segment_name);
+    match std::fs::symlink_metadata(&tmp) {
+        Ok(meta) if meta.file_type().is_file() => {
+            std::fs::remove_file(&tmp).context("remove stale marker tmp file")?;
+        }
+        Ok(_) => {
+            anyhow::bail!(
+                "refusing to overwrite non-regular marker tmp path {}",
+                tmp.display()
+            );
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err).context("stat marker tmp file"),
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
     {
-        let mut f = std::fs::File::create(&tmp).context("create the marker tmp file")?;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut f = opts.open(&tmp).context("create the marker tmp file")?;
+    let write_and_rename = (|| -> Result<()> {
+        if !f
+            .metadata()
+            .context("stat opened marker tmp file")?
+            .file_type()
+            .is_file()
+        {
+            anyhow::bail!("marker tmp path {} is not a regular file", tmp.display());
+        }
         f.write_all(&body).context("write the marker tmp file")?;
         f.sync_all().context("fsync the marker tmp file")?;
+        drop(f);
+        std::fs::rename(&tmp, &dst).context("rename the marker into place")?;
+        Ok(())
+    })();
+    if let Err(err) = write_and_rename {
+        if let Err(rm_err) = std::fs::remove_file(&tmp)
+            && rm_err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::debug!(
+                path = %tmp.display(),
+                error = %rm_err,
+                "best-effort cleanup of temporary marker file failed"
+            );
+        }
+        return Err(err);
     }
-    std::fs::rename(&tmp, &dst).context("rename the marker into place")?;
-    std::fs::File::open(markers_dir)
-        .and_then(|d| d.sync_all())
+    dir_handle
+        .sync_all()
         .context("fsync the marker directory")?;
     Ok(())
 }
@@ -914,13 +994,105 @@ fn sidecar_key(canonical: &str, gzip_sha256_hex: &str) -> String {
     format!("{stem}.sha-{gzip_sha256_hex}.gz")
 }
 
-/// Whether the scheduled pass may run: outside 09:00–15:45 IST.
+/// Calendar-aware upload window check at `utc_secs` against an explicit
+/// `calendar` (Wave 44 H5).
+///
+/// Returns `true` when the scheduled raw-frame upload pass may run (outside
+/// any live market session):
+/// - Closed during any published Muhurat or special session window
+///   (`special_window_in_force`).
+/// - On a day whose special session replaces ordinary hours (`own_session_secs`),
+///   open outside that special window.
+/// - On a regular trading day, closed during `[09:00, 15:45)` IST (plus the
+///   fallback Muhurat window if the date is an unpublished Muhurat day).
+/// - On a closed NSE holiday or weekend, open all day unless an unpublished
+///   Muhurat window applies.
+/// - When `calendar` is `None`, falls back to outside `[09:00, 15:45)` IST.
+///
+/// Pure, O(1).
+#[must_use]
+// WIRING-EXEMPT: explicit-calendar pure counterpart of upload_window_open; production queries the installed calendar via upload_window_open.
+pub fn upload_window_open_on(
+    calendar: Option<&tickvault_common::trading_calendar::TradingCalendar>,
+    utc_secs: i64,
+) -> bool {
+    use chrono::Datelike as _;
+    let ist_secs = utc_secs.saturating_add(IST_UTC_OFFSET_SECONDS_I64);
+    let ist_secs_of_day = ist_secs.rem_euclid(86_400);
+    let secs_u32 = u32::try_from(ist_secs_of_day).unwrap_or(0);
+    let in_regular = (SESSION_START_SECS_IST..SESSION_END_SECS_IST).contains(&ist_secs_of_day);
+    let in_default_muhurat = (tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
+        ..tickvault_common::constants::MUHURAT_PERSIST_END_SECS_OF_DAY_IST)
+        .contains(&secs_u32);
+    let Some(date) = chrono::DateTime::from_timestamp(ist_secs, 0).map(|dt| dt.date_naive()) else {
+        return !in_regular;
+    };
+    let Some(cal) = calendar else {
+        let is_weekday = !matches!(date.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun);
+        return !(is_weekday && in_regular);
+    };
+    if cal
+        .special_window_in_force(date, secs_u32)
+        .is_some_and(|(start, end)| (start..end).contains(&secs_u32))
+    {
+        return false;
+    }
+    if cal.own_session_secs(date).is_some() {
+        return true;
+    }
+    let unpublished_muhurat =
+        cal.is_muhurat_trading_day(date) && cal.muhurat_session_secs(date).is_none();
+    if cal.is_trading_day(date) {
+        return !(in_regular || (unpublished_muhurat && in_default_muhurat));
+    }
+    !(unpublished_muhurat && in_default_muhurat)
+}
+
+/// Whether the scheduled pass may run at `utc_secs`: outside the active
+/// market session according to the installed trading calendar (handling
+/// Muhurat/special sessions, shortened `own_session_secs` days, and NSE
+/// holidays/weekends; falling back to outside `09:00–15:45` IST on weekdays
+/// when no covering calendar is installed).
 #[must_use]
 pub fn upload_window_open(utc_secs: i64) -> bool {
-    let ist_secs_of_day = utc_secs
-        .saturating_add(IST_UTC_OFFSET_SECONDS_I64)
-        .rem_euclid(86_400);
-    !(SESSION_START_SECS_IST..SESSION_END_SECS_IST).contains(&ist_secs_of_day)
+    use chrono::Datelike as _;
+    let ist_secs = utc_secs.saturating_add(IST_UTC_OFFSET_SECONDS_I64);
+    let ist_secs_of_day = ist_secs.rem_euclid(86_400);
+    let secs_u32 = u32::try_from(ist_secs_of_day).unwrap_or(0);
+    let in_regular = (SESSION_START_SECS_IST..SESSION_END_SECS_IST).contains(&ist_secs_of_day);
+    let in_default_muhurat = (tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
+        ..tickvault_common::constants::MUHURAT_PERSIST_END_SECS_OF_DAY_IST)
+        .contains(&secs_u32);
+    let Some(date) = chrono::DateTime::from_timestamp(ist_secs, 0).map(|dt| dt.date_naive()) else {
+        return !in_regular;
+    };
+    if tickvault_common::market_hours::installed_special_window_in_force(date, secs_u32)
+        .is_some_and(|(start, end)| (start..end).contains(&secs_u32))
+    {
+        return false;
+    }
+    let ist_day =
+        u32::try_from(ist_secs.div_euclid(i64::from(tickvault_common::constants::SECONDS_PER_DAY)))
+            .ok();
+    if ist_day
+        .and_then(tickvault_common::market_hours::own_session_on_ist_day)
+        .is_some()
+    {
+        return true;
+    }
+    if let Some(day) = tickvault_common::market_hours::covered_calendar_session_day(date) {
+        let unpublished_muhurat = day.muhurat_end_secs.is_some()
+            && tickvault_common::market_hours::installed_muhurat_session_secs(date).is_none();
+        if day.trading {
+            return !(in_regular || (unpublished_muhurat && in_default_muhurat));
+        }
+        return !(unpublished_muhurat && in_default_muhurat);
+    }
+    let is_weekday = !matches!(date.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun);
+    let unpublished_muhurat = tickvault_common::market_hours::installed_calendar_says_muhurat(date)
+        == Some(true)
+        && tickvault_common::market_hours::installed_muhurat_session_secs(date).is_none();
+    !((is_weekday && in_regular) || (unpublished_muhurat && in_default_muhurat))
 }
 
 /// Whether a running pass may take its next file.

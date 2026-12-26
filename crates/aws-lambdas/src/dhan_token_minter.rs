@@ -92,6 +92,24 @@ pub const DHAN_TOTP_SECRET: &str = "totp-secret";
 /// second; a hang must not burn the Lambda's whole timeout.
 pub const MINT_TIMEOUT_SECS: u64 = 20;
 
+/// Invocation-wide deadline (seconds) from `handle()` start, leaving 10s of
+/// headroom inside the 120s Lambda timeout (`dhan-token-minter-lambda.tf`) so
+/// failure logging and clean `Err` propagation always complete before SIGKILL.
+pub const INVOCATION_DEADLINE_SECS: u64 = 110;
+
+/// Upper bound (seconds) on the concurrent 3-parameter SSM credential fetch.
+pub const CREDENTIAL_FETCH_TIMEOUT_SECS: u64 = 10;
+
+/// Minimum wall-clock headroom (seconds) reserved for post-mint SSM
+/// `PutParameter` publish inside [`INVOCATION_DEADLINE_SECS`], so a slow mint
+/// can never starve publish after invalidating the previous Dhan token.
+pub const MIN_PUBLISH_HEADROOM_SECS: u64 = 10;
+
+/// Minimum remaining mint budget (seconds) required before firing destructive
+/// `POST /app/generateAccessToken`, preventing sub-second attempts that could
+/// invalidate the existing token right before local cancellation.
+pub const MIN_POST_ATTEMPT_BUDGET_SECS: u64 = 5;
+
 /// What went wrong, in terms an operator can act on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MintError {
@@ -987,6 +1005,7 @@ impl SecretStore for SsmSecretStore<'_> {
 pub struct DhanHttpMinter<'a> {
     http: &'a reqwest::Client,
     auth_base_url: &'a str,
+    deadline: Option<tokio::time::Instant>,
 }
 
 impl<'a> DhanHttpMinter<'a> {
@@ -995,26 +1014,43 @@ impl<'a> DhanHttpMinter<'a> {
         Self {
             http,
             auth_base_url,
+            deadline: None,
         }
+    }
+
+    #[must_use]
+    fn with_deadline(mut self, deadline: tokio::time::Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
     }
 }
 
 impl TokenMinter for DhanHttpMinter<'_> {
-    // TEST-EXEMPT: thin live-HTTP shell — delegates to mint_token, whose decision points (URL building, response classification) are covered by build_mint_url + parse_mint_response tests.
+    // TEST-EXEMPT: thin live-HTTP shell — delegates to mint_token / mint_token_with_sleeper_and_deadline, whose decision points (URL building, response classification, deadline enforcement) are covered by unit tests.
     async fn mint(&self, credentials: &DhanCredentials) -> Result<SecretString, MintError> {
-        mint_token(self.http, self.auth_base_url, credentials).await
+        match self.deadline {
+            Some(deadline) => {
+                mint_token_with_sleeper_and_deadline(
+                    self.http,
+                    self.auth_base_url,
+                    credentials,
+                    deadline,
+                    |secs| async move {
+                        tokio::time::sleep(Duration::from_secs(secs)).await;
+                    },
+                )
+                .await
+            }
+            None => mint_token(self.http, self.auth_base_url, credentials).await,
+        }
     }
 }
 
-/// Reads all three Dhan credentials concurrently, through the store seam.
-///
-/// # Errors
-///
-/// Returns [`MintError::CredentialRead`] if any parameter is missing or empty.
-pub async fn fetch_credentials_from<S: SecretStore>(
+async fn fetch_credentials_from_by_deadline<S: SecretStore>(
     store: &S,
     environment: &str,
     service: &str,
+    invocation_deadline: tokio::time::Instant,
 ) -> Result<DhanCredentials, MintError> {
     let client_id_path = build_ssm_path(environment, service, DHAN_CLIENT_ID_SECRET);
     let pin_path = build_ssm_path(environment, service, DHAN_CLIENT_SECRET_SECRET);
@@ -1028,17 +1064,50 @@ pub async fn fetch_credentials_from<S: SecretStore>(
         "reading Dhan credentials from SSM"
     );
 
-    let (client_id, pin, totp_secret) = tokio::try_join!(
-        store.read(client_id_path),
-        store.read(pin_path),
-        store.read(totp_path),
-    )?;
+    let remaining = invocation_deadline.saturating_duration_since(tokio::time::Instant::now());
+    let budget = Duration::from_secs(CREDENTIAL_FETCH_TIMEOUT_SECS).min(remaining);
+    if budget.is_zero() {
+        return Err(MintError::CredentialRead(format!(
+            "invocation deadline ({INVOCATION_DEADLINE_SECS}s) exhausted before credential fetch"
+        )));
+    }
+
+    let (client_id, pin, totp_secret) = tokio::time::timeout(budget, async {
+        tokio::try_join!(
+            store.read(client_id_path),
+            store.read(pin_path),
+            store.read(totp_path),
+        )
+    })
+    .await
+    .map_err(|_| {
+        MintError::CredentialRead(format!(
+            "reading Dhan credentials from SSM timed out after {}s",
+            budget.as_secs()
+        ))
+    })??;
 
     Ok(DhanCredentials {
         client_id,
         pin,
         totp_secret,
     })
+}
+
+/// Reads all three Dhan credentials concurrently, through the store seam,
+/// capped at [`CREDENTIAL_FETCH_TIMEOUT_SECS`] (10s).
+///
+/// # Errors
+///
+/// Returns [`MintError::CredentialRead`] if any parameter is missing, empty, or
+/// the read exceeds [`CREDENTIAL_FETCH_TIMEOUT_SECS`].
+pub async fn fetch_credentials_from<S: SecretStore>(
+    store: &S,
+    environment: &str,
+    service: &str,
+) -> Result<DhanCredentials, MintError> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(CREDENTIAL_FETCH_TIMEOUT_SECS);
+    fetch_credentials_from_by_deadline(store, environment, service, deadline).await
 }
 
 /// The vendor's own rejection text, whichever envelope carried it.
@@ -1149,18 +1218,26 @@ pub async fn mint_token(
 /// Returns the [`MintError`] describing which stage failed. A TOTP rejection
 /// on the LAST permitted attempt is returned as-is (`dhan_rejected`), so the
 /// operator alarm still keys on it.
-pub async fn mint_token_with_sleeper<F, Fut>(
+async fn mint_token_with_sleeper_and_deadline<F, Fut>(
     http: &reqwest::Client,
     auth_base_url: &str,
     credentials: &DhanCredentials,
+    mint_deadline: tokio::time::Instant,
     sleep: F,
 ) -> Result<SecretString, MintError>
 where
     F: Fn(u64) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
+    let min_post_budget = Duration::from_secs(MIN_POST_ATTEMPT_BUDGET_SECS);
     let mut attempt: u8 = 1;
     loop {
+        let remaining = mint_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining < min_post_budget {
+            return Err(MintError::Transport(format!(
+                "mint deadline leaves less than {MIN_POST_ATTEMPT_BUDGET_SECS}s budget before mint attempt {attempt}"
+            )));
+        }
         // Never spend a TOTP code that is about to expire. Without this the
         // mint POST went out with 200–540 ms of code life on every invocation,
         // which failed as "Invalid TOTP" whenever Dhan's round-trip or clock
@@ -1168,19 +1245,66 @@ where
         // `secs_to_sleep_for_fresh_totp` for the measured evidence.
         let fresh_wait = now_unix_secs().map_or(0, secs_to_sleep_for_fresh_totp);
         if fresh_wait > 0 {
+            let required = Duration::from_secs(fresh_wait).saturating_add(min_post_budget);
+            if remaining < required {
+                return Err(MintError::Transport(format!(
+                    "mint deadline leaves insufficient budget for {fresh_wait}s TOTP freshness wait plus {MIN_POST_ATTEMPT_BUDGET_SECS}s POST budget"
+                )));
+            }
             info!(
                 sleep_secs = fresh_wait,
                 "waiting for the next TOTP step so the mint uses a code with a full 30s of life"
             );
-            sleep(fresh_wait).await;
+            if tokio::time::timeout(remaining, sleep(fresh_wait))
+                .await
+                .is_err()
+            {
+                return Err(MintError::Transport(format!(
+                    "invocation deadline ({INVOCATION_DEADLINE_SECS}s) exhausted during TOTP freshness wait"
+                )));
+            }
         }
-        match mint_token_once(http, auth_base_url, credentials).await {
+        let remaining_for_post =
+            mint_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining_for_post < min_post_budget {
+            return Err(MintError::Transport(format!(
+                "mint deadline leaves less than {MIN_POST_ATTEMPT_BUDGET_SECS}s budget before mint POST attempt {attempt}"
+            )));
+        }
+        let outcome = match tokio::time::timeout(
+            remaining_for_post,
+            mint_token_once(http, auth_base_url, credentials),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                return Err(MintError::Transport(format!(
+                    "invocation deadline ({INVOCATION_DEADLINE_SECS}s) exhausted during mint attempt {attempt}"
+                )));
+            }
+        };
+        match outcome {
             Err(err)
                 if attempt < MAX_TOTP_ATTEMPTS
                     && totp_rejection_message(&err).is_some_and(is_totp_rejection) =>
             {
                 let next_step =
                     now_unix_secs().map_or(TOTP_STEP_SECS, secs_to_sleep_for_next_totp_step);
+                let remaining_before_retry =
+                    mint_deadline.saturating_duration_since(tokio::time::Instant::now());
+                let required_for_retry =
+                    Duration::from_secs(next_step).saturating_add(min_post_budget);
+                if remaining_before_retry < required_for_retry {
+                    warn!(
+                        attempt,
+                        wait_secs = next_step,
+                        remaining_secs = remaining_before_retry.as_secs(),
+                        min_post_budget_secs = MIN_POST_ATTEMPT_BUDGET_SECS,
+                        "Dhan rejected TOTP code but mint deadline leaves insufficient room for next-step wait + POST budget"
+                    );
+                    return Err(err);
+                }
                 // The vendor rejection text — never the code, the PIN or the
                 // token. Read from EITHER envelope: a non-2xx carrying the same
                 // wording must retry too, or the fix misses its own incident.
@@ -1191,12 +1315,37 @@ where
                     "Dhan rejected the TOTP code; waiting for the next step and \
                      retrying ONCE with a code generated from it"
                 );
-                sleep(next_step).await;
+                if tokio::time::timeout(remaining_before_retry, sleep(next_step))
+                    .await
+                    .is_err()
+                {
+                    return Err(err);
+                }
+                if mint_deadline.saturating_duration_since(tokio::time::Instant::now())
+                    < min_post_budget
+                {
+                    return Err(err);
+                }
                 attempt = attempt.saturating_add(1);
             }
             outcome => return outcome,
         }
     }
+}
+
+pub async fn mint_token_with_sleeper<F, Fut>(
+    http: &reqwest::Client,
+    auth_base_url: &str,
+    credentials: &DhanCredentials,
+    sleep: F,
+) -> Result<SecretString, MintError>
+where
+    F: Fn(u64) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let deadline = tokio::time::Instant::now()
+        + Duration::from_secs(INVOCATION_DEADLINE_SECS.saturating_sub(MIN_PUBLISH_HEADROOM_SECS));
+    mint_token_with_sleeper_and_deadline(http, auth_base_url, credentials, deadline, sleep).await
 }
 
 /// Hard byte ceiling on `generateAccessToken` HTTP response bodies (64 KiB).
@@ -1304,9 +1453,10 @@ pub const MAX_PUBLISH_ATTEMPTS: u32 = 3;
 pub const PUBLISH_RETRY_BASE_MS: u64 = 500;
 
 /// Total wall-clock budget (seconds) for post-mint SSM `PutParameter` publish
-/// retries. Caps retry stacking (`MAX_PUBLISH_ATTEMPTS` × SSM SDK timeout) so
-/// worst-case TOTP retry + publish stays strictly under the 120s Lambda timeout.
-pub const PUBLISH_TOTAL_BUDGET_SECS: u64 = 30;
+/// retries, further clamped by the remaining [`INVOCATION_DEADLINE_SECS`] (110s)
+/// budget so worst-case cred-fetch + TOTP retry + publish stays strictly under
+/// the 120s Lambda timeout with 10s headroom.
+pub const PUBLISH_TOTAL_BUDGET_SECS: u64 = 20;
 
 /// Returns `true` when an SSM publish error is plausibly transient (throttling,
 /// 5xx, timeout, connection drop) and safe to retry with the same already-minted
@@ -1329,19 +1479,12 @@ pub fn is_retryable_publish_error(err: &MintError) -> bool {
     !NON_RETRYABLE.iter().any(|needle| lower.contains(needle))
 }
 
-/// Publishes the already-minted token to the shared SSM parameter with bounded
-/// idempotent retry/backoff on transient failures (injected sleeper for
-/// deterministic unit tests), capped by [`PUBLISH_TOTAL_BUDGET_SECS`].
-///
-/// # Errors
-///
-/// Returns [`MintError::Publish`] on a permanent refusal, when the total
-/// publish budget is exhausted, or once all [`MAX_PUBLISH_ATTEMPTS`] attempts fail.
-pub async fn publish_token_to_with_sleeper<S, F, Fut>(
+async fn publish_token_to_with_sleeper_and_deadline<S, F, Fut>(
     store: &S,
     environment: &str,
     service: &str,
     token: &SecretString,
+    invocation_deadline: tokio::time::Instant,
     sleep_ms: F,
 ) -> Result<String, MintError>
 where
@@ -1350,14 +1493,17 @@ where
     Fut: std::future::Future<Output = ()>,
 {
     let path = build_ssm_path(environment, service, DHAN_ACCESS_TOKEN_SECRET);
-    let budget = Duration::from_secs(PUBLISH_TOTAL_BUDGET_SECS);
-    let deadline = tokio::time::Instant::now() + budget;
+    let now = tokio::time::Instant::now();
+    let remaining_deadline = invocation_deadline.saturating_duration_since(now);
+    let budget = Duration::from_secs(PUBLISH_TOTAL_BUDGET_SECS).min(remaining_deadline);
+    let budget_secs = budget.as_secs();
+    let deadline = now + budget;
     let mut attempt: u32 = 1;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             return Err(MintError::Publish(format!(
-                "{path}: publish budget ({PUBLISH_TOTAL_BUDGET_SECS}s) exhausted before attempt {attempt}"
+                "{path}: publish budget ({budget_secs}s) exhausted before attempt {attempt}"
             )));
         }
         let write_result = match tokio::time::timeout(
@@ -1369,7 +1515,7 @@ where
             Ok(res) => res,
             Err(_) => {
                 return Err(MintError::Publish(format!(
-                    "{path}: publish timed out after {PUBLISH_TOTAL_BUDGET_SECS}s total budget on attempt {attempt}"
+                    "{path}: publish timed out after {budget_secs}s total budget on attempt {attempt}"
                 )));
             }
         };
@@ -1383,7 +1529,7 @@ where
                     warn!(
                         attempt,
                         max_attempts = MAX_PUBLISH_ATTEMPTS,
-                        budget_secs = PUBLISH_TOTAL_BUDGET_SECS,
+                        budget_secs,
                         parameter = %path,
                         reason = %err,
                         "post-mint SSM PutParameter publish budget exhausted — stopping retries"
@@ -1411,6 +1557,38 @@ where
     }
 }
 
+/// Publishes the already-minted token to the shared SSM parameter with bounded
+/// idempotent retry/backoff on transient failures (injected sleeper for
+/// deterministic unit tests), capped by [`PUBLISH_TOTAL_BUDGET_SECS`].
+///
+/// # Errors
+///
+/// Returns [`MintError::Publish`] on a permanent refusal, when the total
+/// publish budget is exhausted, or once all [`MAX_PUBLISH_ATTEMPTS`] attempts fail.
+pub async fn publish_token_to_with_sleeper<S, F, Fut>(
+    store: &S,
+    environment: &str,
+    service: &str,
+    token: &SecretString,
+    sleep_ms: F,
+) -> Result<String, MintError>
+where
+    S: SecretStore,
+    F: Fn(u64) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(PUBLISH_TOTAL_BUDGET_SECS);
+    publish_token_to_with_sleeper_and_deadline(
+        store,
+        environment,
+        service,
+        token,
+        deadline,
+        sleep_ms,
+    )
+    .await
+}
+
 /// Publishes the token to the shared SSM parameter consumers read, with bounded
 /// idempotent retry/backoff on transient SSM errors (without re-minting).
 ///
@@ -1431,22 +1609,33 @@ pub async fn publish_token_to<S: SecretStore>(
     .await
 }
 
-/// The full daily job: read credentials → mint → publish.
-///
-/// Returns the parameter path written, for the invocation log.
-///
-/// # Errors
-///
-/// Returns the [`MintError`] describing which stage failed. Every failure is
-/// loud: the Lambda invocation fails, which is what the operator alarm keys on.
-pub async fn run_mint_and_publish_with<S: SecretStore, M: TokenMinter>(
+async fn run_mint_and_publish_with_deadline<S: SecretStore, M: TokenMinter>(
     store: &S,
     minter: &M,
     environment: &str,
     service: &str,
+    invocation_deadline: tokio::time::Instant,
 ) -> Result<String, MintError> {
-    let credentials = fetch_credentials_from(store, environment, service).await?;
-    let raw_token = minter.mint(&credentials).await?;
+    let credentials =
+        fetch_credentials_from_by_deadline(store, environment, service, invocation_deadline)
+            .await?;
+    let now = tokio::time::Instant::now();
+    let mint_deadline = invocation_deadline
+        .checked_sub(Duration::from_secs(MIN_PUBLISH_HEADROOM_SECS))
+        .unwrap_or(now);
+    let remaining_for_mint = mint_deadline.saturating_duration_since(now);
+    if remaining_for_mint < Duration::from_secs(MIN_POST_ATTEMPT_BUDGET_SECS) {
+        return Err(MintError::Transport(format!(
+            "invocation deadline ({INVOCATION_DEADLINE_SECS}s) leaves less than {MIN_POST_ATTEMPT_BUDGET_SECS}s for mint while preserving {MIN_PUBLISH_HEADROOM_SECS}s publish headroom"
+        )));
+    }
+    let raw_token = tokio::time::timeout(remaining_for_mint, minter.mint(&credentials))
+        .await
+        .map_err(|_| {
+            MintError::Transport(format!(
+                "invocation deadline ({INVOCATION_DEADLINE_SECS}s) exhausted during mint (preserving {MIN_PUBLISH_HEADROOM_SECS}s publish headroom)"
+            ))
+        })??;
     let trimmed = raw_token.expose_secret().trim();
 
     // THE GATE. A non-JWT value never reaches the write, so an error body or a
@@ -1472,7 +1661,17 @@ pub async fn run_mint_and_publish_with<S: SecretStore, M: TokenMinter>(
         "mint succeeded; publishing to SSM"
     );
 
-    let path = publish_token_to(store, environment, service, &token).await?;
+    let path = publish_token_to_with_sleeper_and_deadline(
+        store,
+        environment,
+        service,
+        &token,
+        invocation_deadline,
+        |ms| async move {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        },
+    )
+    .await?;
 
     info!(
         parameter = %path,
@@ -1480,6 +1679,24 @@ pub async fn run_mint_and_publish_with<S: SecretStore, M: TokenMinter>(
     );
 
     Ok(path)
+}
+
+/// The full daily job: read credentials → mint → publish.
+///
+/// Returns the parameter path written, for the invocation log.
+///
+/// # Errors
+///
+/// Returns the [`MintError`] describing which stage failed. Every failure is
+/// loud: the Lambda invocation fails, which is what the operator alarm keys on.
+pub async fn run_mint_and_publish_with<S: SecretStore, M: TokenMinter>(
+    store: &S,
+    minter: &M,
+    environment: &str,
+    service: &str,
+) -> Result<String, MintError> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(INVOCATION_DEADLINE_SECS);
+    run_mint_and_publish_with_deadline(store, minter, environment, service, deadline).await
 }
 
 /// The full daily job against live AWS + Dhan.
@@ -1494,25 +1711,33 @@ pub async fn run_mint_and_publish(
     service: &str,
     auth_base_url: &str,
 ) -> Result<String, MintError> {
-    run_mint_and_publish_with(
+    let now = tokio::time::Instant::now();
+    let deadline = now + Duration::from_secs(INVOCATION_DEADLINE_SECS);
+    let mint_deadline = deadline
+        .checked_sub(Duration::from_secs(MIN_PUBLISH_HEADROOM_SECS))
+        .unwrap_or(now);
+    run_mint_and_publish_with_deadline(
         &SsmSecretStore::new(ssm),
-        &DhanHttpMinter::new(http, auth_base_url),
+        &DhanHttpMinter::new(http, auth_base_url).with_deadline(mint_deadline),
         environment,
         service,
+        deadline,
     )
     .await
 }
 
 /// Builds the HTTP client used for the mint.
 ///
-/// Disables HTTP redirects (`Policy::none()`) so credentials carried in the
-/// mint URL query string can never be forwarded to an unexpected host.
+/// Disables HTTP proxies (`.no_proxy()`) and HTTP redirects (`Policy::none()`)
+/// so credentials carried in the mint URL query string can never be routed
+/// through an environment proxy or forwarded to an unexpected host.
 ///
 /// # Errors
 ///
 /// Returns [`MintError::Transport`] if the client cannot be constructed.
 pub fn build_http_client() -> Result<reqwest::Client, MintError> {
     reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(MINT_TIMEOUT_SECS))
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -1692,15 +1917,47 @@ pub fn resolve_ssm_service() -> Result<&'static str, MintError> {
 /// Returns the boxed [`MintError`] from whichever stage failed.
 // TEST-EXEMPT: Lambda entry point — builds live AWS clients; the logic it delegates to is unit-tested and the failure mapping is covered by the stage-label test.
 pub async fn handle(_event: serde_json::Value) -> Result<serde_json::Value, lambda_runtime::Error> {
+    let started_at = tokio::time::Instant::now();
+    let invocation_deadline = started_at + Duration::from_secs(INVOCATION_DEADLINE_SECS);
     let environment = resolve_environment();
     let service = resolve_ssm_service()?;
     let auth_base_url = resolve_auth_base_url()?;
 
-    let config = crate::clients::sdk_config().await;
+    let sdk_budget = invocation_deadline.saturating_duration_since(tokio::time::Instant::now());
+    let config = tokio::time::timeout(sdk_budget, crate::clients::sdk_config())
+        .await
+        .map_err(|_| {
+            let err = MintError::CredentialRead(format!(
+                "AWS SDK config initialization timed out after invocation deadline ({INVOCATION_DEADLINE_SECS}s)"
+            ));
+            tracing::error!(
+                code = "LAMBDA-MINT-01",
+                service,
+                stage = err.stage(),
+                reason = %err,
+                "Dhan token mint FAILED — consumers will keep serving a stale token \
+                 until this succeeds"
+            );
+            lambda_runtime::Error::from(err.to_string())
+        })?;
     let ssm = crate::clients::ssm(&config);
     let http = build_http_client()?;
 
-    match run_mint_and_publish(&ssm, &http, &environment, service, &auth_base_url).await {
+    let store = SsmSecretStore::new(&ssm);
+    let mint_deadline = invocation_deadline
+        .checked_sub(Duration::from_secs(MIN_PUBLISH_HEADROOM_SECS))
+        .unwrap_or(started_at);
+    let minter = DhanHttpMinter::new(&http, &auth_base_url).with_deadline(mint_deadline);
+    let job: std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<String, MintError>> + Send + '_>,
+    > = Box::pin(run_mint_and_publish_with_deadline(
+        &store,
+        &minter,
+        &environment,
+        service,
+        invocation_deadline,
+    ));
+    match job.await {
         Ok(path) => Ok(serde_json::json!({
             "status": "ok",
             "environment": environment,
@@ -4309,10 +4566,10 @@ mod tests {
 
         let token = SecretString::from(sample_jwt());
 
-        // 1. Three 20s attempts would stack to 61.5s without a total budget;
-        //    PUBLISH_TOTAL_BUDGET_SECS (30s) caps total elapsed time strictly at 30s.
+        // 1. Three 12s attempts would stack to 37.5s without a total budget;
+        //    PUBLISH_TOTAL_BUDGET_SECS (20s) caps total elapsed time strictly at 20s.
         let slow_store = SlowTransientStore {
-            delay_secs: 20,
+            delay_secs: 12,
             writes: AtomicU32::new(0),
         };
         let t0 = tokio::time::Instant::now();
@@ -4328,12 +4585,12 @@ mod tests {
         assert_eq!(
             slow_store.writes.load(Ordering::SeqCst),
             2,
-            "attempt 2 must abort at the 30s ceiling before attempt 3 can start"
+            "attempt 2 must abort at the 20s ceiling before attempt 3 can start"
         );
 
-        // 2. Single attempt consuming 29.7s leaves <= 500ms backoff -> returns immediately without sleeping.
+        // 2. Single attempt consuming 20s leaves 0ms -> returns immediately without sleeping.
         let nearly_exhausted = SlowTransientStore {
-            delay_secs: 30,
+            delay_secs: 20,
             writes: AtomicU32::new(0),
         };
         let t1 = tokio::time::Instant::now();
@@ -4343,5 +4600,305 @@ mod tests {
         assert!(matches!(err2, MintError::Publish(_)));
         assert_eq!(t1.elapsed(), Duration::from_secs(PUBLISH_TOTAL_BUDGET_SECS));
         assert_eq!(nearly_exhausted.writes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_wave44_fetch_credentials_from_caps_hung_ssm_at_10s() {
+        struct HungCredStore;
+        impl SecretStore for HungCredStore {
+            async fn read(&self, _path: String) -> Result<SecretString, MintError> {
+                std::future::pending().await
+            }
+            async fn write_secure(
+                &self,
+                _path: String,
+                _value: SecretString,
+            ) -> Result<(), MintError> {
+                Ok(())
+            }
+        }
+
+        let t0 = tokio::time::Instant::now();
+        let err = fetch_credentials_from(&HungCredStore, "prod", SSM_DHAN_SERVICE)
+            .await
+            .err()
+            .expect("hung SSM credential read must fail at 10s cap");
+        assert_eq!(err.stage(), "credential_read");
+        assert_eq!(
+            t0.elapsed(),
+            Duration::from_secs(CREDENTIAL_FETCH_TIMEOUT_SECS),
+            "fetch_credentials_from must cap hung reads at CREDENTIAL_FETCH_TIMEOUT_SECS (10s)"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_wave44_publish_budget_clamps_to_min_of_20s_and_remaining_deadline() {
+        struct HungPublishStore;
+        impl SecretStore for HungPublishStore {
+            async fn read(&self, _path: String) -> Result<SecretString, MintError> {
+                Ok(SecretString::from("test_fake_cred".to_string()))
+            }
+            async fn write_secure(
+                &self,
+                _path: String,
+                _value: SecretString,
+            ) -> Result<(), MintError> {
+                std::future::pending().await
+            }
+        }
+
+        let token = SecretString::from(sample_jwt());
+
+        // 1. Only 7s left on invocation deadline -> publish clamps strictly to 7s (< 20s).
+        let t0 = tokio::time::Instant::now();
+        let short_deadline = t0 + Duration::from_secs(7);
+        let err = publish_token_to_with_sleeper_and_deadline(
+            &HungPublishStore,
+            "prod",
+            SSM_DHAN_SERVICE,
+            &token,
+            short_deadline,
+            |ms| async move { tokio::time::sleep(Duration::from_millis(ms)).await },
+        )
+        .await
+        .expect_err("hung publish must clamp to remaining invocation deadline");
+        assert_eq!(err.stage(), "publish");
+        assert_eq!(t0.elapsed(), Duration::from_secs(7));
+
+        // 2. 50s left on invocation deadline -> publish clamps strictly to 20s (PUBLISH_TOTAL_BUDGET_SECS).
+        let t1 = tokio::time::Instant::now();
+        let long_deadline = t1 + Duration::from_secs(50);
+        let err2 = publish_token_to_with_sleeper_and_deadline(
+            &HungPublishStore,
+            "prod",
+            SSM_DHAN_SERVICE,
+            &token,
+            long_deadline,
+            |ms| async move { tokio::time::sleep(Duration::from_millis(ms)).await },
+        )
+        .await
+        .expect_err("hung publish must still clamp to 20s max publish budget");
+        assert_eq!(err2.stage(), "publish");
+        assert_eq!(t1.elapsed(), Duration::from_secs(PUBLISH_TOTAL_BUDGET_SECS));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_wave44_invocation_wide_deadline_caps_full_mint_and_publish_at_110s() {
+        struct SlowReadHungPublishStore;
+        impl SecretStore for SlowReadHungPublishStore {
+            async fn read(&self, _path: String) -> Result<SecretString, MintError> {
+                tokio::time::sleep(Duration::from_secs(8)).await;
+                Ok(SecretString::from("test_fake_cred".to_string()))
+            }
+            async fn write_secure(
+                &self,
+                _path: String,
+                _value: SecretString,
+            ) -> Result<(), MintError> {
+                std::future::pending().await
+            }
+        }
+        struct SlowMinter(Duration, String);
+        impl TokenMinter for SlowMinter {
+            async fn mint(
+                &self,
+                _credentials: &DhanCredentials,
+            ) -> Result<SecretString, MintError> {
+                tokio::time::sleep(self.0).await;
+                Ok(SecretString::from(self.1.clone()))
+            }
+        }
+
+        // 1. 8s cred fetch + 85s slow mint = 93s spent (inside 100s mint_deadline) ->
+        //    publish gets 17s left (< 20s max publish budget), so full invocation finishes
+        //    cleanly at 110s (leaving 10s before 120s Lambda SIGKILL).
+        let t0 = tokio::time::Instant::now();
+        let deadline = t0 + Duration::from_secs(INVOCATION_DEADLINE_SECS);
+        let minter = SlowMinter(Duration::from_secs(85), sample_jwt());
+        let err = run_mint_and_publish_with_deadline(
+            &SlowReadHungPublishStore,
+            &minter,
+            "prod",
+            SSM_DHAN_SERVICE,
+            deadline,
+        )
+        .await
+        .expect_err("hung publish after slow mint must abort at 110s invocation deadline");
+        assert_eq!(err.stage(), "publish");
+        assert_eq!(t0.elapsed(), Duration::from_secs(INVOCATION_DEADLINE_SECS));
+
+        // 2. Mint headroom reservation: 8s cred fetch + 95s slow mint would leave only 7s
+        //    for publish (< MIN_PUBLISH_HEADROOM_SECS = 10s), so mint aborts at 100s
+        //    (preserving 10s publish headroom) with stage == "transport".
+        let t1 = tokio::time::Instant::now();
+        let deadline2 = t1 + Duration::from_secs(INVOCATION_DEADLINE_SECS);
+        let over_mint = SlowMinter(Duration::from_secs(95), sample_jwt());
+        let err2 = run_mint_and_publish_with_deadline(
+            &SlowReadHungPublishStore,
+            &over_mint,
+            "prod",
+            SSM_DHAN_SERVICE,
+            deadline2,
+        )
+        .await
+        .expect_err("slow mint exceeding mint_deadline must abort before starving publish");
+        assert_eq!(err2.stage(), "transport");
+        assert_eq!(
+            t1.elapsed(),
+            Duration::from_secs(INVOCATION_DEADLINE_SECS - MIN_PUBLISH_HEADROOM_SECS)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_wave44_min_post_attempt_budget_refuses_sub_5s_destructive_post_and_pins_no_proxy()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Sub-5s remaining before mint_deadline refuses BEFORE calling mint_token_once
+        //    so destructive POST /app/generateAccessToken is never fired on a dying budget.
+        let http = build_http_client().expect("build_http_client succeeds");
+        let creds = DhanCredentials {
+            client_id: SecretString::from("1100000001".to_string()),
+            pin: SecretString::from("123456".to_string()),
+            totp_secret: SecretString::from("JBSWY3DPEHPK3PXP".to_string()),
+        };
+        let sleep_calls = AtomicUsize::new(0);
+        let t0 = tokio::time::Instant::now();
+        let tiny_deadline = t0 + Duration::from_secs(MIN_POST_ATTEMPT_BUDGET_SECS - 1);
+        let err = mint_token_with_sleeper_and_deadline(
+            &http,
+            "http://127.0.0.1:1",
+            &creds,
+            tiny_deadline,
+            |_| {
+                sleep_calls.fetch_add(1, Ordering::SeqCst);
+                async {}
+            },
+        )
+        .await
+        .expect_err("sub-5s mint deadline must fail before firing POST");
+        assert_eq!(err.stage(), "transport");
+        assert_eq!(
+            sleep_calls.load(Ordering::SeqCst),
+            0,
+            "sub-5s mint deadline must fail immediately without sleeping or firing POST"
+        );
+        assert_eq!(t0.elapsed(), Duration::ZERO);
+
+        // 2. run_mint_and_publish_with_deadline also refuses to invoke minter.mint when
+        //    remaining budget after cred fetch minus 10s publish headroom is < 5s.
+        struct InstantCredStore;
+        impl SecretStore for InstantCredStore {
+            async fn read(&self, _path: String) -> Result<SecretString, MintError> {
+                Ok(SecretString::from("test_fake_cred".to_string()))
+            }
+            async fn write_secure(
+                &self,
+                _path: String,
+                _value: SecretString,
+            ) -> Result<(), MintError> {
+                Ok(())
+            }
+        }
+        struct CountingRejectMinter(AtomicUsize);
+        impl TokenMinter for CountingRejectMinter {
+            async fn mint(
+                &self,
+                _credentials: &DhanCredentials,
+            ) -> Result<SecretString, MintError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(SecretString::from(sample_jwt()))
+            }
+        }
+        let minter = CountingRejectMinter(AtomicUsize::new(0));
+        let tight_invocation_deadline = tokio::time::Instant::now()
+            + Duration::from_secs(MIN_PUBLISH_HEADROOM_SECS + MIN_POST_ATTEMPT_BUDGET_SECS - 1);
+        let tight_err = run_mint_and_publish_with_deadline(
+            &InstantCredStore,
+            &minter,
+            "prod",
+            SSM_DHAN_SERVICE,
+            tight_invocation_deadline,
+        )
+        .await
+        .expect_err("invocation deadline leaving <5s beyond 10s publish headroom must refuse mint");
+        assert_eq!(tight_err.stage(), "transport");
+        assert_eq!(
+            minter.0.load(Ordering::SeqCst),
+            0,
+            "minter.mint must not be called when < MIN_POST_ATTEMPT_BUDGET_SECS remains"
+        );
+
+        // 3. Production source ratchets: build_http_client uses .no_proxy() and handle()
+        //    bounds crate::clients::sdk_config() with tokio::time::timeout.
+        let src = include_str!("dhan_token_minter.rs");
+        let prod = src.split("\nmod tests {").next().unwrap_or(src);
+        let build_idx = prod
+            .find("pub fn build_http_client()")
+            .expect("build_http_client exists");
+        let build_block = &prod[build_idx..build_idx + 300];
+        assert!(
+            build_block.contains(".no_proxy()"),
+            "build_http_client must disable proxy env overrides via .no_proxy()"
+        );
+        let handle_idx = prod.find("pub async fn handle(").expect("handle exists");
+        let handle_block = &prod[handle_idx..handle_idx + 1000];
+        assert!(
+            handle_block.contains("tokio::time::timeout(sdk_budget, crate::clients::sdk_config())"),
+            "handle() must wrap crate::clients::sdk_config() in tokio::time::timeout bounded by invocation_deadline"
+        );
+    }
+
+    /// Wave 44 HIGH #5 Terraform lockstep ratchet: verifies the invocation-wide
+    /// deadline (`INVOCATION_DEADLINE_SECS = 110s`) fits strictly within
+    /// `timeout - 10` for both Dhan token minter Lambdas, and that worst-case
+    /// credential fetch + double-attempt TOTP mint still leaves positive publish
+    /// headroom before the invocation deadline.
+    #[test]
+    fn test_wave44_terraform_lockstep_budget_fits_within_timeout_minus_10s() {
+        for (name, tf) in [
+            (
+                "dhan-token-minter-lambda.tf",
+                include_str!("../../../deploy/aws/terraform/dhan-token-minter-lambda.tf"),
+            ),
+            (
+                "dhan-depth-token-minter-lambda.tf",
+                include_str!("../../../deploy/aws/terraform/dhan-depth-token-minter-lambda.tf"),
+            ),
+        ] {
+            let timeout: u64 = tf
+                .lines()
+                .map(|line| match line.find('#') {
+                    Some(idx) => &line[..idx],
+                    None => line,
+                })
+                .find_map(|line| {
+                    let trimmed = line.trim();
+                    let rest = trimmed.strip_prefix("timeout")?;
+                    let rhs = rest.trim_start().strip_prefix('=')?;
+                    rhs.trim().parse::<u64>().ok()
+                })
+                .unwrap_or_else(|| panic!("{name} must set an explicit Lambda timeout"));
+
+            assert!(
+                INVOCATION_DEADLINE_SECS <= timeout.saturating_sub(10),
+                "{name}: INVOCATION_DEADLINE_SECS ({INVOCATION_DEADLINE_SECS}s) must be <= timeout - 10 ({}s)",
+                timeout.saturating_sub(10)
+            );
+            let worst_case_pre_publish = CREDENTIAL_FETCH_TIMEOUT_SECS
+                + (MIN_CODE_LIFE_SECS - 1)
+                + MINT_TIMEOUT_SECS * u64::from(MAX_TOTP_ATTEMPTS)
+                + TOTP_STEP_SECS * u64::from(MAX_TOTP_ATTEMPTS - 1);
+            assert!(
+                worst_case_pre_publish <= INVOCATION_DEADLINE_SECS - MIN_PUBLISH_HEADROOM_SECS,
+                "{name}: worst-case pre-publish ({worst_case_pre_publish}s) must leave >= {MIN_PUBLISH_HEADROOM_SECS}s publish headroom inside {INVOCATION_DEADLINE_SECS}s"
+            );
+            const {
+                assert!(
+                    PUBLISH_TOTAL_BUDGET_SECS <= 20,
+                    "PUBLISH_TOTAL_BUDGET_SECS must stay <= 20s"
+                );
+            }
+        }
     }
 }

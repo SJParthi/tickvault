@@ -66,6 +66,14 @@ pub(super) struct OwnerSync {
     save_in_flight: Arc<AtomicBool>,
 }
 
+impl OwnerSync {
+    /// Clears the per-day halt latch after the 16:00 IST daily reset wipes
+    /// `RiskEngine` so an active owner `Stop` immediately re-applies on Day 2.
+    pub(crate) fn on_daily_reset(&mut self) {
+        self.halted_for = None;
+    }
+}
+
 /// How a pending close ended, `None` while it has not. `day_over`: the daily
 /// reset passed since the press. `book_known`: the paper book was not lost
 /// to an unreadable safety file, so an empty book really is flat. O(1).
@@ -188,16 +196,6 @@ pub(super) async fn drive_owner(
     }
     let seq = owner.seq();
     if owner.is_stopped() {
-        if sync.halted_for != Some(seq) {
-            if owner.stop_told() {
-                risk.reapply_manual_halt();
-            } else {
-                risk.manual_halt();
-                // Under a halt with another reason no message named the stop.
-                sync.told_stop = risk.owner_stop_in_force().then_some(seq);
-            }
-            sync.halted_for = Some(seq);
-        }
         if sync
             .told_stop
             .is_some_and(|told| owner.note_stop_told(told))
@@ -206,6 +204,24 @@ pub(super) async fn drive_owner(
             // Saved on this tick: the wait is for a write that failed.
             sync.last_save = None;
         }
+        if sync.halted_for != Some(seq) || !risk.is_halted() {
+            if owner.stop_told() || sync.told_stop == Some(seq) {
+                risk.reapply_manual_halt();
+            } else {
+                risk.manual_halt();
+                // Under a halt with another reason no message named the stop.
+                sync.told_stop = risk.owner_stop_in_force().then_some(seq);
+                if sync
+                    .told_stop
+                    .is_some_and(|told| owner.note_stop_told(told))
+                {
+                    sync.told_stop = None;
+                    // Saved on this tick: the wait is for a write that failed.
+                    sync.last_save = None;
+                }
+            }
+            sync.halted_for = Some(seq);
+        }
         for id in open_entry_ids(oms, risk) {
             // Tried again next tick if a rate or budget gate refuses it.
             if let Err(err) = oms.cancel_order(&id).await {
@@ -213,13 +229,16 @@ pub(super) async fn drive_owner(
             }
             book.sync_pending_paper_order(oms, &id, None);
         }
-    } else if (sync.halted_for.take().is_some() || (!sync.started && seq > 0))
-        && risk.release_manual_halt()
-    {
-        // The first tick also covers a restart just after a resume, with the
-        // owner's halt still in the safety file. A loss breach the stop was
-        // covering halts again at once.
-        risk.evaluate_daily_loss_halt();
+    } else {
+        sync.told_stop = None;
+        if (sync.halted_for.take().is_some() || (!sync.started && seq > 0))
+            && risk.release_manual_halt()
+        {
+            // The first tick also covers a restart just after a resume, with the
+            // owner's halt still in the safety file. A loss breach the stop was
+            // covering halts again at once.
+            risk.evaluate_daily_loss_halt();
+        }
     }
     sync.started = true;
 
@@ -333,3 +352,99 @@ fn drive_close(
 #[cfg(test)]
 #[path = "order_runtime_owner_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wave44_fix3_tests {
+    use super::*;
+    use secrecy::SecretString;
+    use std::sync::atomic::AtomicUsize;
+    use tickvault_common::owner_control::Action;
+    use tickvault_trading::oms::{OmsError, OrderApiClient, OrderRateLimiter, TokenProvider};
+
+    struct DummyToken;
+    impl TokenProvider for DummyToken {
+        fn get_access_token(&self) -> Result<SecretString, OmsError> {
+            Ok(SecretString::from("paper"))
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct AlertCounter(Arc<AtomicUsize>);
+    impl tickvault_trading::risk::engine::RiskAlertSink for AlertCounter {
+        fn fire_risk_halt(&self, _reason: &'static str) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_wave44_fix3_pending_told_stop_never_fires_duplicate_alert_across_daily_reset() {
+        let ctx = super::super::tests::make_ctx();
+        let dir =
+            std::env::temp_dir().join(format!("tv-wave44-fix3-told-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let now_utc = chrono::Utc::now().timestamp();
+        let now_ist = (now_utc + IST_UTC_OFFSET_SECONDS_I64) * NANOS_PER_SEC;
+        ctx.owner.load(&dir.join("s.json"), now_ist);
+
+        let alerts = AlertCounter::default();
+        let mut oms = OrderManagementSystem::new(
+            OrderApiClient::new(
+                reqwest::Client::new(),
+                "http://127.0.0.1:9".to_owned(),
+                "100".to_owned(),
+            ),
+            OrderRateLimiter::new(10),
+            Box::new(DummyToken),
+            "100".to_owned(),
+        );
+        let mut risk = RiskEngine::new(2.0, 100, 1_000_000.0);
+        risk.set_alert_sink(Box::new(alerts.clone()));
+        let mut book = BookState::new();
+        let mut sync = OwnerSync::default();
+
+        // Owner presses Stop -> seq = 1.
+        assert!(ctx.owner.apply(&Action::Stop, "stop-1", now_ist).is_ok());
+        let seq = ctx.owner.seq();
+        assert!(!ctx.owner.stop_told());
+
+        // Simulate Tick 1 having fired manual_halt() (alert #1) while
+        // owner.note_stop_told(seq) returned WouldBlock, leaving
+        // sync.told_stop = Some(seq) and owner.stop_told() == false.
+        risk.manual_halt();
+        assert_eq!(alerts.0.load(Ordering::SeqCst), 1);
+        sync.halted_for = Some(seq);
+        sync.told_stop = Some(seq);
+
+        // 16:00 IST daily reset wipes RiskEngine and calls on_daily_reset().
+        risk.reset_daily();
+        sync.on_daily_reset();
+        assert!(!risk.is_halted());
+        assert!(!ctx.owner.stop_told());
+
+        // Next drive_owner tick MUST flush told_stop first and call
+        // reapply_manual_halt() (NO duplicate Critical Alert #2!).
+        drive_owner(&mut sync, &mut oms, &mut risk, &mut book, &ctx, now_utc).await;
+        assert!(risk.is_halted());
+        assert!(risk.owner_stop_in_force());
+        assert!(ctx.owner.stop_told());
+        assert_eq!(sync.told_stop, None);
+        assert_eq!(
+            alerts.0.load(Ordering::SeqCst),
+            1,
+            "pending told_stop across daily reset must NOT fire duplicate alert"
+        );
+
+        // Resume clears stale sync.told_stop cleanly even if set beforehand.
+        sync.told_stop = Some(seq);
+        assert!(
+            ctx.owner
+                .apply(&Action::Resume { seq }, "res-1", now_ist)
+                .is_ok()
+        );
+        drive_owner(&mut sync, &mut oms, &mut risk, &mut book, &ctx, now_utc).await;
+        assert!(!risk.is_halted());
+        assert_eq!(sync.told_stop, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

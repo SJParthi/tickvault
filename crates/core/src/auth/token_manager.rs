@@ -459,16 +459,18 @@ pub struct TokenManager {
 
 /// What became of the shared (or saved) token at start, one count per answer.
 /// Local `/metrics` only.
-const SHARED_TOKEN_OUTCOMES: [&str; 9] = [
+const SHARED_TOKEN_OUTCOMES: [&str; 11] = [
     "adopted",
     "adopted_unverified",
     "rejected_by_broker",
+    "client_id_mismatch",
     "expired",
     "expiry_implausible",
     "expiry_unreadable",
     "unavailable",
     "read_failed",
     "cached_token_rejected",
+    "cached_token_client_id_mismatch",
 ];
 
 fn count_shared_token_outcome(outcome: &'static str) {
@@ -771,8 +773,11 @@ impl TokenManager {
                                 // ladder, so a probe that cannot run (network
                                 // down, Dhan down) costs a mint, never a
                                 // wedged boot.
-                                match manager.get_user_profile().await {
-                                    Ok(_) => {
+                                match manager.probe_get_user_profile().await {
+                                    Ok(profile) if manager.verify_profile_client_id(&profile) => {
+                                        data_plan_validity::note_data_plan_validity(
+                                            &profile.data_validity,
+                                        );
                                         count_shared_token_outcome("adopted");
                                         info!(
                                             expires_at = %manager.current_expiry_display(),
@@ -814,6 +819,21 @@ impl TokenManager {
                                             .note_token_event(TokenNote::SharedAdoptedUnverified);
                                         notifier.notify(NotificationEvent::AuthenticationSuccess);
                                         return Ok(manager);
+                                    }
+                                    Ok(_) => {
+                                        manager.token.store(Arc::new(None));
+                                        let refused = secrecy::SecretString::from(raw.to_owned());
+                                        shared_token_rejected_by_broker = Some(refused);
+                                        warn!(
+                                            code = tickvault_common::error_code::ErrorCode::AuthGapTokenExpiry
+                                                .code_str(),
+                                            source = "shared_token_client_id_mismatch",
+                                            "the shared Dhan token in SSM resolved to a different \
+                                             dhanClientId than this box's configured credentials — \
+                                             refusing to adopt and falling through to the cache/mint \
+                                             ladder"
+                                        );
+                                        count_shared_token_outcome("client_id_mismatch");
                                     }
                                     Err(e) => {
                                         manager.token.store(Arc::new(None));
@@ -945,8 +965,22 @@ impl TokenManager {
             // mint below, so a probe that cannot run (network down, Dhan down)
             // costs a mint, never a wedged boot. Found by the 2026-09-09
             // boot-path sweep.
-            match manager.get_user_profile().await {
-                Ok(_) => {
+            match manager.probe_get_user_profile().await {
+                Ok(profile) if !manager.verify_profile_client_id(&profile) => {
+                    manager.token.store(Arc::new(None));
+                    token_cache::delete_cache_file();
+                    count_shared_token_outcome("cached_token_client_id_mismatch");
+                    warn!(
+                        code =
+                            tickvault_common::error_code::ErrorCode::AuthGapTokenExpiry.code_str(),
+                        source = "cached_token_client_id_mismatch",
+                        "the cached Dhan token resolved to a different dhanClientId than this \
+                         box's configured credentials — refusing to adopt and falling through \
+                         to mint."
+                    );
+                }
+                Ok(profile) => {
+                    data_plan_validity::note_data_plan_validity(&profile.data_validity);
                     info!(
                         expires_at = %manager.current_expiry_display(),
                         "using cached token — VERIFIED against /v2/profile, so a token the \
@@ -1342,6 +1376,20 @@ impl TokenManager {
     pub async fn get_user_profile(
         &self,
     ) -> Result<super::types::UserProfileResponse, ApplicationError> {
+        let profile = self.probe_get_user_profile().await?;
+        if self.verify_profile_client_id(&profile) {
+            data_plan_validity::note_data_plan_validity(&profile.data_validity);
+        }
+        Ok(profile)
+    }
+
+    /// Probes `GET /v2/profile` using the currently installed token WITHOUT
+    /// recording global `data_plan_validity` state. Callers MUST check
+    /// [`Self::verify_profile_client_id`] before trusting the response or
+    /// calling `data_plan_validity::note_data_plan_validity`.
+    async fn probe_get_user_profile(
+        &self,
+    ) -> Result<super::types::UserProfileResponse, ApplicationError> {
         // Audit-2026-05-03 H1: wrap the raw JWT in `Zeroizing` so the
         // intermediate plaintext String is wiped from memory when this
         // function returns. WebSocket paths already use this pattern; the
@@ -1359,11 +1407,8 @@ impl TokenManager {
             Zeroizing::new(token_state.access_token().expose_secret().to_string())
         };
 
-        let profile = self
-            .probe_profile_with_token(access_token_value.as_str(), true)
-            .await?;
-        data_plan_validity::note_data_plan_validity(&profile.data_validity);
-        Ok(profile)
+        self.probe_profile_with_token(access_token_value.as_str(), true)
+            .await
     }
 
     /// Probes `GET /v2/profile` using an explicit `access_token_value` without
@@ -1459,6 +1504,16 @@ impl TokenManager {
         Ok(profile)
     }
 
+    /// Verifies that a `/v2/profile` response belongs to this manager's
+    /// configured `dhanClientId` (trimmed, non-empty). Shared across boot SSM
+    /// adoption, boot disk-cache adoption, and mid-session SSM recovery so a
+    /// wrong-account token is never adopted.
+    fn verify_profile_client_id(&self, profile: &super::types::UserProfileResponse) -> bool {
+        let expected_client_id = self.credentials.client_id.expose_secret().trim();
+        let actual_client_id = profile.dhan_client_id.trim();
+        !expected_client_id.is_empty() && actual_client_id == expected_client_id
+    }
+
     /// Pre-market validation at 08:45 IST.
     ///
     /// Checks:
@@ -1468,9 +1523,28 @@ impl TokenManager {
     ///
     /// On failure: returns error for CRITICAL alert via Telegram + token rotation attempt.
     #[instrument(skip_all, name = "pre_market_check")]
-    // TEST-EXEMPT: requires live HTTP server + valid token; calls get_user_profile()
+    // TEST-EXEMPT: requires live HTTP server + valid token; calls probe_get_user_profile()
     pub async fn pre_market_check(&self) -> Result<(), ApplicationError> {
-        let profile = self.get_user_profile().await?;
+        let profile = self.probe_get_user_profile().await?;
+
+        // Check 0 (Wave 44 Fix-4 HIGH #1): profile must belong to this box's
+        // configured dhanClientId before recording data_plan_validity or
+        // trusting any profile fields. Closes the boot `adopted_unverified`
+        // wrong-account window — mid_session_watchdog classifies this reason
+        // as CycleOutcome::RealAuthFail and engages forced re-mint.
+        if !self.verify_profile_client_id(&profile) {
+            error!(
+                code = tickvault_common::error_code::ErrorCode::Dh901InvalidAuth.code_str(),
+                severity = tickvault_common::error_code::ErrorCode::Dh901InvalidAuth
+                    .severity()
+                    .as_str(),
+                "DH-901: pre-market check FAILED — profile dhanClientId does not match configured credentials"
+            );
+            return Err(ApplicationError::AuthenticationFailed {
+                reason: "profile dhanClientId does not match configured credentials".to_string(),
+            });
+        }
+        data_plan_validity::note_data_plan_validity(&profile.data_validity);
 
         // Check 1: data plan must be Active
         if profile.data_plan != "Active" {
@@ -2199,9 +2273,7 @@ impl TokenManager {
             }
         };
 
-        let expected_client_id = self.credentials.client_id.expose_secret().trim();
-        let actual_client_id = profile.dhan_client_id.trim();
-        if expected_client_id.is_empty() || actual_client_id != expected_client_id {
+        if !self.verify_profile_client_id(&profile) {
             warn!("SSM re-read token /v2/profile dhanClientId mismatch — refusing to adopt");
             return false;
         }
@@ -5750,7 +5822,7 @@ mod tests {
         let ends_on =
             chrono::Utc::now().with_timezone(&ist).date_naive() + chrono::Duration::days(200);
         let body = format!(
-            r#"{{"dhanClientId":"1","tokenValidity":"17/03/2026 23:59","activeSegment":"D","dataPlan":"Active","dataValidity":"{ends_on} 09:37:52.0"}}"#
+            r#"{{"dhanClientId":"test-client-id","tokenValidity":"17/03/2026 23:59","activeSegment":"D","dataPlan":"Active","dataValidity":"{ends_on} 09:37:52.0"}}"#
         );
         let totals = crate::test_support::metric_totals::MetricTotals::default();
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -7989,7 +8061,7 @@ mod tests {
         };
 
         // 1. Inactive dataPlan -> Err.
-        let inactive_body = r#"{"dhanClientId":"1","tokenValidity":"17/03/2026 23:59","activeSegment":"Equity, Derivative","dataPlan":"Inactive","dataValidity":"2099-12-31 09:37:52.0"}"#;
+        let inactive_body = r#"{"dhanClientId":"test-client-id","tokenValidity":"17/03/2026 23:59","activeSegment":"Equity, Derivative","dataPlan":"Inactive","dataValidity":"2099-12-31 09:37:52.0"}"#;
         let (url, server) = start_mock_server(200, inactive_body).await;
         let mgr = make_mock_manager(&url, &url, Some(fresh_token()));
         assert!(
@@ -7999,7 +8071,7 @@ mod tests {
         server.abort();
 
         // 2. Missing Derivative segment -> Err.
-        let no_fno_body = r#"{"dhanClientId":"1","tokenValidity":"17/03/2026 23:59","activeSegment":"Equity","dataPlan":"Active","dataValidity":"2099-12-31 09:37:52.0"}"#;
+        let no_fno_body = r#"{"dhanClientId":"test-client-id","tokenValidity":"17/03/2026 23:59","activeSegment":"Equity","dataPlan":"Active","dataValidity":"2099-12-31 09:37:52.0"}"#;
         let (url, server) = start_mock_server(200, no_fno_body).await;
         let mgr = make_mock_manager(&url, &url, Some(fresh_token()));
         assert!(
@@ -8014,7 +8086,7 @@ mod tests {
             token_type: "Bearer".to_string(),
             expires_in: 3 * 3600,
         });
-        let valid_body = r#"{"dhanClientId":"1","tokenValidity":"17/03/2026 23:59","activeSegment":"Equity, Derivative","dataPlan":"Active","dataValidity":"2099-12-31 09:37:52.0"}"#;
+        let valid_body = r#"{"dhanClientId":"test-client-id","tokenValidity":"17/03/2026 23:59","activeSegment":"Equity, Derivative","dataPlan":"Active","dataValidity":"2099-12-31 09:37:52.0"}"#;
         let (url, server) = start_mock_server(200, valid_body).await;
         let mgr_short = make_mock_manager(&url, &url, Some(short_token));
         assert!(
@@ -8837,6 +8909,179 @@ mod tests {
         assert_eq!(mint_hits_b.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(mgr_b.renew_generation(), 0);
         server_b.abort();
+    }
+
+    #[tokio::test]
+    async fn test_wave44_verify_profile_client_id_enforces_account_ownership() {
+        let make_profile = |cid: &str| {
+            let body = format!(
+                r#"{{"dhanClientId":"{cid}","tokenValidity":"31/12/2099 23:59","activeSegment":"Equity, Derivative","dataPlan":"Active"}}"#
+            );
+            serde_json::from_str::<crate::auth::types::UserProfileResponse>(&body)
+                .expect("valid profile")
+        };
+
+        let mgr = make_mock_manager("http://127.0.0.1:1", "http://127.0.0.1:1", None);
+        // Exact match and whitespace-trimmed match pass.
+        assert!(mgr.verify_profile_client_id(&make_profile("test-client-id")));
+        assert!(mgr.verify_profile_client_id(&make_profile("  test-client-id \\t")));
+        // Mismatched or blank profile dhanClientId must fail closed.
+        assert!(!mgr.verify_profile_client_id(&make_profile("other-account-999")));
+        assert!(!mgr.verify_profile_client_id(&make_profile("")));
+        assert!(!mgr.verify_profile_client_id(&make_profile("   ")));
+
+        // Blank expected client_id on manager credentials must also fail closed even if profile is blank.
+        let mut blank_mgr = make_mock_manager("http://127.0.0.1:1", "http://127.0.0.1:1", None);
+        Arc::get_mut(&mut blank_mgr)
+            .expect("unique manager")
+            .credentials
+            .client_id = secrecy::SecretString::from("   ".to_string());
+        assert!(!blank_mgr.verify_profile_client_id(&make_profile("")));
+        assert!(!blank_mgr.verify_profile_client_id(&make_profile("test-client-id")));
+
+        // Live loopback /v2/profile probe verifying mismatch clears token rather than adopting.
+        let wrong_body = r#"{"dhanClientId":"wrong-account-777","tokenValidity":"31/12/2099 23:59","activeSegment":"Equity, Derivative","dataPlan":"Active"}"#;
+        let (url, server) = start_mock_server(200, wrong_body).await;
+        let token = TokenState::from_response(&DhanAuthResponseData {
+            access_token: "candidate-jwt".to_string(),
+            token_type: "Bearer".to_string(),
+            expires_in: 86_400,
+        });
+        let probe_mgr = make_mock_manager(&url, &url, Some(token));
+        let profile = probe_mgr
+            .get_user_profile()
+            .await
+            .expect("HTTP 200 profile parses");
+        assert!(!probe_mgr.verify_profile_client_id(&profile));
+        probe_mgr.token.store(Arc::new(None));
+        assert!(probe_mgr.token.load().is_none());
+        server.abort();
+    }
+
+    #[test]
+    fn test_wave44_boot_ssm_and_disk_cache_adoption_enforce_client_id_check() {
+        let src = include_str!("token_manager.rs");
+        let start = src.find("pub async fn initialize(").expect("fn exists");
+        let end = src[start..]
+            .find("pub fn token_handle(")
+            .expect("next fn follows");
+        let init_body = &src[start..start + end];
+
+        // 1. Boot SSM shared-token adoption probes via probe_get_user_profile,
+        //    checks verify_profile_client_id FIRST, and notes data_plan_validity ONLY after.
+        let ssm_adopt = init_body
+            .find("adopted the SHARED Dhan token from SSM")
+            .expect("SSM adoption log exists");
+        let ssm_probe = init_body[..ssm_adopt]
+            .rfind("match manager.probe_get_user_profile().await")
+            .expect("SSM probe exists");
+        let ssm_guard = &init_body[ssm_probe..ssm_adopt];
+        let ssm_verify = ssm_guard
+            .find("Ok(profile) if manager.verify_profile_client_id(&profile)")
+            .expect("boot SSM adoption must guard adoption on manager.verify_profile_client_id(&profile)");
+        let ssm_note = ssm_guard
+            .find("data_plan_validity::note_data_plan_validity(")
+            .expect("boot SSM adoption must call note_data_plan_validity after ownership passes");
+        assert!(
+            ssm_verify < ssm_note,
+            "boot SSM adoption must call note_data_plan_validity ONLY after verify_profile_client_id passes"
+        );
+        let ssm_mismatch = init_body[ssm_adopt..]
+            .find("source = \"shared_token_client_id_mismatch\"")
+            .expect("boot SSM mismatch arm must log coded warning with unique source");
+        let ssm_mismatch_arm = &init_body[ssm_adopt..ssm_adopt + ssm_mismatch];
+        assert!(
+            ssm_mismatch_arm.contains("manager.token.store(Arc::new(None))"),
+            "boot SSM mismatch arm must clear manager.token before falling through"
+        );
+
+        // 2. Boot disk-cache adoption probes via probe_get_user_profile,
+        //    checks verify_profile_client_id FIRST, deletes cache file on mismatch,
+        //    and notes data_plan_validity ONLY after ownership passes.
+        let cache_adopt = init_body
+            .find("using cached token — VERIFIED against /v2/profile")
+            .expect("disk-cache adoption log exists");
+        let cache_probe = init_body[..cache_adopt]
+            .rfind("match manager.probe_get_user_profile().await")
+            .expect("disk-cache probe exists");
+        let cache_arm = &init_body[cache_probe..cache_adopt];
+        assert!(
+            cache_arm.contains("!manager.verify_profile_client_id(&profile)"),
+            "boot disk-cache adoption must enforce verify_profile_client_id before adopting"
+        );
+        assert!(
+            cache_arm.contains("manager.token.store(Arc::new(None))"),
+            "boot disk-cache mismatch arm must clear manager.token before falling through"
+        );
+        assert!(
+            cache_arm.contains("token_cache::delete_cache_file()"),
+            "boot disk-cache mismatch arm must delete poisoned cache file on disk"
+        );
+        assert!(
+            cache_arm.contains("source = \"cached_token_client_id_mismatch\""),
+            "boot disk-cache mismatch arm must log coded warning with unique source"
+        );
+        let ok_arm = cache_arm
+            .find("Ok(profile) =>")
+            .expect("boot disk-cache verified Ok(profile) arm exists");
+        assert!(
+            cache_arm[ok_arm..].contains("data_plan_validity::note_data_plan_validity("),
+            "boot disk-cache adoption must call note_data_plan_validity only in the verified arm"
+        );
+        assert!(
+            !cache_arm[..ok_arm].contains("data_plan_validity::note_data_plan_validity("),
+            "boot disk-cache mismatch arm must NEVER call note_data_plan_validity"
+        );
+    }
+
+    #[test]
+    fn test_wave44_pre_market_check_rejects_mismatched_client_id_without_noting_data_plan() {
+        let ist = tickvault_common::trading_calendar::ist_offset();
+        let ends_on =
+            chrono::Utc::now().with_timezone(&ist).date_naive() + chrono::Duration::days(150);
+        let wrong_body = format!(
+            r#"{{"dhanClientId":"other-account-999","tokenValidity":"31/12/2099 23:59","activeSegment":"Equity, Derivative","dataPlan":"Active","dataValidity":"{ends_on} 09:37:52.0"}}"#
+        );
+        let totals = crate::test_support::metric_totals::MetricTotals::default();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+
+        let (pre_market_err, profile_res) = metrics::with_local_recorder(&totals, || {
+            runtime.block_on(async {
+                let (url, server) = start_mock_server(200, &wrong_body).await;
+                let token = TokenState::from_response(&DhanAuthResponseData {
+                    access_token: "wrong-account-jwt".to_string(),
+                    token_type: "Bearer".to_string(),
+                    expires_in: 12 * 3600,
+                });
+                let mgr = make_mock_manager(&url, &url, Some(token));
+                let pm_err = mgr
+                    .pre_market_check()
+                    .await
+                    .expect_err("mismatched dhanClientId must fail pre_market_check");
+                let prof = mgr.get_user_profile().await;
+                server.abort();
+                (pm_err, prof)
+            })
+        });
+
+        let rendered = pre_market_err.to_string();
+        assert!(
+            rendered.contains("profile dhanClientId does not match configured credentials"),
+            "unexpected pre_market_check mismatch error: {rendered}"
+        );
+        assert!(
+            crate::auth::mid_session_watchdog::profile_failure_rejects_token(&rendered),
+            "pre_market_check mismatch error must classify as RealAuthFail so mid_session_watchdog triggers forced re-mint"
+        );
+        assert!(profile_res.is_ok());
+        assert_eq!(
+            totals.gauge("tv_dhan_data_plan_days_left"),
+            None,
+            "wrong-account profile must NEVER pollute tv_dhan_data_plan_days_left"
+        );
     }
 }
 

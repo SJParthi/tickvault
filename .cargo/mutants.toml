@@ -41,4 +41,28 @@ exclude_re = [
     # also be excluded by this line — prefer named `const fn`s for such
     # logic so its mutants stay visible.
     '^crates/common/src/constants\.rs:\d+:\d+: replace && with \|\|$',
+
+    # market_halt.rs HaltSwitch::publish (lines 1229, 1230, 1235; plus sibling
+    # word fields 1236-1237) — disjoint-bitfield packing into `windows[i]` and
+    # `word`. Every `|` joins operands whose possible 1-bits are strictly
+    # disjoint (`(a & b) == 0`), so `a | b == a ^ b` for every possible input:
+    #   * `SOD_BITS = 17` (`2^17 = 131_072`), and `rel_sod_bits(day, secs)`
+    #     clamps every relative second-of-day to `0..=86_400 < 2^17` (strictly
+    #     bits 0..17, mask `(1 << 17) - 1`).
+    #   * Line 1229 (`windows[i]`): `day_bits(day.day) << (SOD_BITS * 2)` uses
+    #     bits 34..64; `rel_sod_bits(day.day, w.from) << SOD_BITS` uses bits
+    #     17..34 -> strictly disjoint masks.
+    #   * Line 1230 (`windows[i]`): bits 17..64 above vs `to` (`0` or
+    #     `rel_sod_bits(day.day, t).max(1)` in `0..=86_400 < 2^17`) in bits
+    #     0..17 -> strictly disjoint masks.
+    #   * Line 1235 (`word`): `day_bits(day.day) << 32` uses bits 32..64;
+    #     `day.trading_from.map_or(0, |t| rel_sod_bits(day.day, t)) << 8` uses
+    #     bits 8..25 (`8 + 17 = 25 <= 32`) -> strictly disjoint masks.
+    #   * Lines 1236-1237 (`word`): `TRADES_BACK_BIT = 1 << 25` (bit 25) and
+    #     `u64::from(day.state.code())` (bits 0..8) are likewise strictly
+    #     disjoint from every higher field.
+    # Note: `replace | with &` is NOT excluded (killable, produces 0).
+    # CAVEAT: if `SOD_BITS`, `SECS_PER_DAY`, or the `word`/`windows` bit layout
+    # changes so any two packed fields can overlap, DELETE this entry.
+    '^crates/common/src/market_halt\.rs:\d+:\d+: replace \| with \^ in HaltSwitch::publish$',
 ]

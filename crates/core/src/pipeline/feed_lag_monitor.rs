@@ -61,10 +61,11 @@ const LAG_HIST_MAX_MS: u64 = 3_600_000;
 
 /// Day-scoped lag histogram: 96 quarter-octave log2 buckets over
 /// 1 ms…[`LAG_HIST_MAX_MS`] + a true `fetch_max`. Fixed-size atomic arrays
-/// — the record path is one relaxed `fetch_add` + one relaxed `fetch_max`,
+/// — the record path is one relaxed `fetch_add` + a load-before-`fetch_max`,
 /// zero-alloc, O(1). Drain/reset are cold (O(96)). Reads during a drain are
 /// relaxed snapshots: a racing tick can shift a bucketed percentile by one
 /// sample out of ≥50 — statistically negligible, documented.
+#[repr(C, align(64))]
 struct DailyLagHistogram {
     buckets: [AtomicU64; LAG_HIST_BUCKETS],
     max_ms: AtomicU64,
@@ -117,8 +118,8 @@ impl DailyLagHistogram {
         }
     }
 
-    /// Hot-path fold: O(1), zero-alloc (one relaxed `fetch_add` + one
-    /// relaxed `fetch_max`).
+    /// Hot-path fold: O(1), zero-alloc (one relaxed `fetch_add` + load-before-
+    /// `fetch_max`).
     ///
     /// LIVE since 2026-09-05 via [`record_day_lag_ms`]. Between 2026-07-17
     /// (when both live-feed folds were deleted) and that date this fold had
@@ -127,7 +128,9 @@ impl DailyLagHistogram {
     /// scoreboard's four lag columns persisted the `-1` sentinel throughout.
     fn record_ms(&self, lag_ms: u64) {
         self.buckets[lag_hist_bucket_index(lag_ms)].fetch_add(1, Ordering::Relaxed);
-        self.max_ms.fetch_max(lag_ms, Ordering::Relaxed);
+        if lag_ms > self.max_ms.load(Ordering::Relaxed) {
+            self.max_ms.fetch_max(lag_ms, Ordering::Relaxed);
+        }
     }
 
     /// Nanosecond-input wrapper over [`Self::record_ms`].
@@ -425,5 +428,50 @@ mod tests {
             s.p50_ms
         );
         reset_day_lag_histogram(Feed::Dhan);
+    }
+
+    #[test]
+    fn test_wave44_daily_lag_histogram_cache_aligned_and_load_before_fetch_max() {
+        assert!(
+            std::mem::align_of::<DailyLagHistogram>() >= 64,
+            "DailyLagHistogram must be 64-byte cache-line aligned"
+        );
+        assert_eq!(
+            std::mem::offset_of!(DailyLagHistogram, buckets),
+            0,
+            "buckets must sit at offset 0 under #[repr(C, align(64))]"
+        );
+        let max_ms_offset = std::mem::offset_of!(DailyLagHistogram, max_ms);
+        assert_eq!(
+            max_ms_offset,
+            LAG_HIST_BUCKETS * std::mem::size_of::<AtomicU64>(),
+            "max_ms must follow the 96-element buckets array on its own cache line"
+        );
+        assert_eq!(
+            max_ms_offset % 64,
+            0,
+            "max_ms must start on a 64-byte cache-line boundary"
+        );
+        let hist = std::sync::Arc::new(DailyLagHistogram::new());
+        // Record descending / equal / ascending values across 4 threads.
+        let threads: Vec<_> = (0..4_u64)
+            .map(|tid| {
+                let h = std::sync::Arc::clone(&hist);
+                std::thread::spawn(move || {
+                    for i in 0..200_u64 {
+                        h.record_ms(500);
+                        h.record_ms(100 + (i % 50));
+                        h.record_ms(1_000 + tid * 250 + i);
+                    }
+                })
+            })
+            .collect();
+        for handle in threads {
+            handle.join().expect("worker");
+        }
+        let summary = hist.summary().expect("enough samples");
+        assert_eq!(summary.samples, 4 * 200 * 3);
+        // True max is tid=3, i=199 -> 1000 + 750 + 199 = 1949.
+        assert_eq!(summary.max_ms, 1_949);
     }
 }

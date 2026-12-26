@@ -286,11 +286,11 @@ fn all_mode_duplicates_count_individually_and_async_crate_forms_are_kept() {
 }
 
 #[test]
-fn test_presence_is_file_wide_but_crate_local_and_tokio_only_does_not_qualify() {
+fn test_presence_is_file_wide_and_crate_local_including_tokio_test() {
     let case = CaseDir::new();
     case.write(
         "crates/a/src/lib.rs",
-        "pub fn alpha() {}\npub fn beta() {}\npub fn gamma() {}\n",
+        "pub fn alpha() {}\npub fn beta() {}\npub fn delta() {}\npub fn gamma() {}\n",
     );
     case.write(
         "crates/a/tests/one.rs",
@@ -298,10 +298,10 @@ fn test_presence_is_file_wide_but_crate_local_and_tokio_only_does_not_qualify() 
     );
     case.write(
         "crates/a/tests/tokio.rs",
-        "#[tokio::test]\nasync fn test_beta() {}\n",
+        "#[tokio::test]\nasync fn test_beta() {}\n#[tokio::test(flavor = \"multi_thread\")]\nasync fn test_delta() {}\n",
     );
     case.write("crates/b/tests/other.rs", "#[test]\nfn test_gamma() {}\n");
-    case.assert_outcome("all", Some(2), true, 0, "stable (2)");
+    case.assert_outcome("all", Some(1), true, 0, "stable (1)");
 }
 
 #[test]

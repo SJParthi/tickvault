@@ -299,16 +299,15 @@ pub(crate) async fn compute_speed_health(state: &SharedAppState) -> SpeedHealthR
     let quotes_sql = ticks_per_minute_sql(TickTable::RepeatQuotes, ist_now);
     let conservation = conservation_sql(ist_now);
     let gaps = feed_gaps_sql(ist_now);
-    let (ticks, quotes, conservation, gaps, minute_table, exporter_text, daily) = tokio::join!(
+    let (ticks, quotes, conservation, gaps, minute_table, exporter, daily) = tokio::join!(
         query_rows(client, &base_url, &ticks_sql),
         query_rows(client, &base_url, &quotes_sql),
         query_rows(client, &base_url, &conservation),
         query_rows(client, &base_url, &gaps),
         read_minute_table(client, &base_url, ist_now),
-        fetch_metrics_text(client, state.metrics_scrape_url()),
+        fetch_exporter_readings(client, state.metrics_scrape_url()),
         daily_checks::read_daily_checks(client, &base_url, ist_now),
     );
-    let exporter = exporter_text.as_deref().map(parse_metrics_text);
     let stages = ALL_STAGES.map(|stage| {
         let snap = stage_snapshot(stage);
         StageFigures {
@@ -1913,7 +1912,16 @@ pub(crate) fn classify_exec_body(body: &Value) -> QueryOutcome {
     }
 }
 
+/// Bounded cap for QuestDB HTTP 400 error JSON bodies (64 KiB, well below the
+/// 4 MiB dataset cap).
+const QUESTDB_ERROR_BODY_MAX_BYTES: usize = 64 * 1024;
+
 /// Runs one read-only query with its own timeout.
+///
+/// Only HTTP `200 OK` (up to 4 MiB dataset cap) and HTTP `400 Bad Request`
+/// (up to 64 KiB error JSON cap for missing-table vs refused classification)
+/// are buffered; unexpected statuses (5xx, 401, 403, 429, 3xx, etc.) fail
+/// closed immediately as [`QueryOutcome::Unreachable`] without reading body.
 pub(crate) async fn query_rows(
     client: &reqwest::Client,
     base_url: &str,
@@ -1938,6 +1946,33 @@ pub(crate) async fn query_rows(
             return QueryOutcome::Unreachable;
         }
     };
+    let status = resp.status();
+    if status == reqwest::StatusCode::BAD_REQUEST {
+        return match crate::response_cache::read_json_capped(resp, QUESTDB_ERROR_BODY_MAX_BYTES)
+            .await
+        {
+            Some(body) => match body.get("error").and_then(Value::as_str) {
+                Some(error) if error.contains("does not exist") => QueryOutcome::Missing,
+                Some(_) => QueryOutcome::Refused,
+                None => QueryOutcome::Unreachable,
+            },
+            None => {
+                tracing::warn!(
+                    base_url,
+                    "speed_health QuestDB /exec 400 error JSON decode failed or exceeded 64 KiB cap; degrading tile to grey"
+                );
+                QueryOutcome::Unreachable
+            }
+        };
+    }
+    if status != reqwest::StatusCode::OK {
+        tracing::warn!(
+            base_url,
+            %status,
+            "speed_health QuestDB /exec returned unexpected HTTP status; degrading tile to grey"
+        );
+        return QueryOutcome::Unreachable;
+    }
     match crate::response_cache::read_json_capped(
         resp,
         crate::response_cache::MAX_QUESTDB_EXEC_JSON_BYTES,
@@ -1987,6 +2022,10 @@ async fn read_minute_table(client: &reqwest::Client, base_url: &str, ist_now: i6
 // The app's own metrics page
 // ---------------------------------------------------------------------------
 
+/// Payload threshold above which UTF-8 validation and Prometheus text parsing
+/// offload from Tokio async workers onto `tokio::task::spawn_blocking` (16 KiB).
+const METRICS_SPAWN_BLOCKING_THRESHOLD_BYTES: usize = 16 * 1024;
+
 /// The metrics-page address for `[observability] metrics_bind_addr` and
 /// `metrics_port`. A wildcard bind address is read on the matching loopback
 /// address; an IPv6 address is bracketed.
@@ -2003,9 +2042,10 @@ pub fn metrics_scrape_url_for(bind: IpAddr, port: u16) -> String {
     }
 }
 
-/// Reads the metrics page, or `None` when no address is set, it does not
-/// answer, or it is larger than [`METRICS_SCRAPE_MAX_BYTES`].
-async fn fetch_metrics_text(client: &reqwest::Client, url: Option<&str>) -> Option<String> {
+/// Reads the raw metrics page bytes, or `None` when no address is set, it does
+/// not answer, its `Content-Length` header exceeds [`METRICS_SCRAPE_MAX_BYTES`],
+/// or the streamed body exceeds [`METRICS_SCRAPE_MAX_BYTES`].
+async fn fetch_metrics_bytes(client: &reqwest::Client, url: Option<&str>) -> Option<Vec<u8>> {
     let url = url?;
     let mut resp = match client
         .get(url)
@@ -2028,6 +2068,18 @@ async fn fetch_metrics_text(client: &reqwest::Client, url: Option<&str>) -> Opti
             url,
             status = %resp.status(),
             "speed_health metrics scrape returned non-2xx; degrading exporter tiles to grey"
+        );
+        return None;
+    }
+    if resp
+        .content_length()
+        .is_some_and(|n| n > METRICS_SCRAPE_MAX_BYTES as u64)
+    {
+        tracing::warn!(
+            url,
+            content_length = resp.content_length(),
+            max_bytes = METRICS_SCRAPE_MAX_BYTES,
+            "speed_health metrics scrape Content-Length exceeded byte cap; degrading exporter tiles to grey"
         );
         return None;
     }
@@ -2056,15 +2108,118 @@ async fn fetch_metrics_text(client: &reqwest::Client, url: Option<&str>) -> Opti
             }
         }
     }
-    match String::from_utf8(body) {
-        Ok(text) => Some(text),
-        Err(err) => {
+    Some(body)
+}
+
+/// Runs a blocking metrics parse task bounded by `timeout`, logging a warning
+/// on either timeout or `JoinError` before degrading to `None`.
+async fn run_blocking_metrics_task<T, F>(
+    url_label: &str,
+    timeout: std::time::Duration,
+    task: F,
+) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Option<T> + Send + 'static,
+{
+    match tokio::time::timeout(timeout, tokio::task::spawn_blocking(task)).await {
+        Ok(Ok(value)) => value,
+        Ok(Err(err)) => {
             tracing::warn!(
-                url,
+                url = %url_label,
                 ?err,
-                "speed_health metrics scrape body was not valid UTF-8; degrading exporter tiles to grey"
+                "speed_health metrics scrape parse task failed; degrading exporter tiles to grey"
             );
             None
+        }
+        Err(_) => {
+            tracing::warn!(
+                url = %url_label,
+                timeout_secs = METRICS_SCRAPE_TIMEOUT_SECS,
+                "speed_health metrics scrape parse task timed out; degrading exporter tiles to grey"
+            );
+            None
+        }
+    }
+}
+
+/// Fetches the metrics page and parses it into [`ExporterReadings`], offloading
+/// UTF-8 validation and Prometheus text parsing onto `spawn_blocking` whenever
+/// the body exceeds [`METRICS_SPAWN_BLOCKING_THRESHOLD_BYTES`] (16 KiB).
+async fn fetch_exporter_readings(
+    client: &reqwest::Client,
+    url: Option<&str>,
+) -> Option<ExporterReadings> {
+    let body = fetch_metrics_bytes(client, url).await?;
+    let url_label = url.unwrap_or("").to_owned();
+    if body.len() > METRICS_SPAWN_BLOCKING_THRESHOLD_BYTES {
+        let task_url = url_label.clone();
+        run_blocking_metrics_task(
+            &url_label,
+            std::time::Duration::from_secs(METRICS_SCRAPE_TIMEOUT_SECS),
+            move || match String::from_utf8(body) {
+                Ok(text) => Some(parse_metrics_text(&text)),
+                Err(err) => {
+                    tracing::warn!(
+                        url = %task_url,
+                        ?err,
+                        "speed_health metrics scrape body was not valid UTF-8; degrading exporter tiles to grey"
+                    );
+                    None
+                }
+            },
+        )
+        .await
+    } else {
+        match String::from_utf8(body) {
+            Ok(text) => Some(parse_metrics_text(&text)),
+            Err(err) => {
+                tracing::warn!(
+                    url = %url_label,
+                    ?err,
+                    "speed_health metrics scrape body was not valid UTF-8; degrading exporter tiles to grey"
+                );
+                None
+            }
+        }
+    }
+}
+
+/// Reads the metrics page as UTF-8 text, or `None` when no address is set, it
+/// does not answer, or it is larger than [`METRICS_SCRAPE_MAX_BYTES`].
+#[cfg(test)]
+async fn fetch_metrics_text(client: &reqwest::Client, url: Option<&str>) -> Option<String> {
+    let body = fetch_metrics_bytes(client, url).await?;
+    let url_label = url.unwrap_or("").to_owned();
+    if body.len() > METRICS_SPAWN_BLOCKING_THRESHOLD_BYTES {
+        let task_url = url_label.clone();
+        run_blocking_metrics_task(
+            &url_label,
+            std::time::Duration::from_secs(METRICS_SCRAPE_TIMEOUT_SECS),
+            move || match String::from_utf8(body) {
+                Ok(text) => Some(text),
+                Err(err) => {
+                    tracing::warn!(
+                        url = %task_url,
+                        ?err,
+                        "speed_health metrics scrape body was not valid UTF-8; degrading exporter tiles to grey"
+                    );
+                    None
+                }
+            },
+        )
+        .await
+    } else {
+        match String::from_utf8(body) {
+            Ok(text) => Some(text),
+            Err(err) => {
+                tracing::warn!(
+                    url = %url_label,
+                    ?err,
+                    "speed_health metrics scrape body was not valid UTF-8; degrading exporter tiles to grey"
+                );
+                None
+            }
         }
     }
 }
@@ -4986,5 +5141,209 @@ garbage line without a number x
                 .detail
                 .contains("2 non-finite book/ref fields")
         );
+    }
+
+    #[tokio::test]
+    async fn test_wave44_metrics_scrape_rejects_oversized_content_length_before_reading_body_and_offloads_large_parse()
+     {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Headers-only server declares Content-Length = METRICS_SCRAPE_MAX_BYTES + 1
+        //    and NEVER sends body bytes; client must reject immediately before reading body.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind headers-only server");
+        let addr = listener.local_addr().expect("addr");
+        let hold_server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n",
+                    METRICS_SCRAPE_MAX_BYTES + 1
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                // Keep socket open longer than METRICS_SCRAPE_TIMEOUT_SECS so any attempt
+                // to stream the body would block/timeout instead of returning immediately.
+                tokio::time::sleep(std::time::Duration::from_secs(
+                    METRICS_SCRAPE_TIMEOUT_SECS + 5,
+                ))
+                .await;
+            }
+        });
+
+        let client = fixture_client();
+        let url = format!("http://{addr}/metrics");
+        let started = tokio::time::Instant::now();
+        assert!(
+            fetch_exporter_readings(&client, Some(&url)).await.is_none(),
+            "oversized Content-Length must fail closed"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "must reject via Content-Length header immediately before reading body, elapsed={:?}",
+            started.elapsed()
+        );
+        hold_server.abort();
+
+        // 2. Small (<= 16 KiB) inline parse and large (> 16 KiB) spawn_blocking parse both work,
+        //    and large invalid UTF-8 degrades cleanly to None.
+        let small = b"tv_seal_spill_bytes 17\n".to_vec();
+        assert!(small.len() <= METRICS_SPAWN_BLOCKING_THRESHOLD_BYTES);
+        let large = metrics_body_of_length(METRICS_SPAWN_BLOCKING_THRESHOLD_BYTES + 4096);
+        assert!(large.len() > METRICS_SPAWN_BLOCKING_THRESHOLD_BYTES);
+        let mut large_bad_utf8 = vec![b'#'; METRICS_SPAWN_BLOCKING_THRESHOLD_BYTES + 128];
+        large_bad_utf8[100] = 0xff;
+
+        let mut fixture = HttpFixture::start(vec![
+            HttpFixtureReply {
+                status: 200,
+                body: small,
+                chunked: false,
+            },
+            HttpFixtureReply {
+                status: 200,
+                body: large,
+                chunked: false,
+            },
+            HttpFixtureReply {
+                status: 200,
+                body: large_bad_utf8,
+                chunked: false,
+            },
+        ])
+        .await;
+        let metrics_url = format!("{}/metrics", fixture.base_url);
+
+        let r_small = fetch_exporter_readings(&client, Some(&metrics_url))
+            .await
+            .expect("small inline parse");
+        assert_eq!(r_small.seal_spill_bytes, Some(17.0));
+
+        let r_large = fetch_exporter_readings(&client, Some(&metrics_url))
+            .await
+            .expect("large off-worker parse");
+        assert_eq!(r_large.seal_spill_bytes, Some(42.0));
+
+        assert!(
+            fetch_exporter_readings(&client, Some(&metrics_url))
+                .await
+                .is_none(),
+            "large invalid UTF-8 must degrade to None"
+        );
+        fixture.assert_replies_written(3).await;
+    }
+
+    #[tokio::test]
+    async fn test_wave44_query_rows_fails_closed_on_non_200_400_without_buffering_and_classifies_400()
+     {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let client = fixture_client();
+
+        // 1. Unexpected non-200/non-400 statuses must fail closed immediately as Unreachable
+        //    even if a hostile proxy returns `"does not exist"` or stalls after headers.
+        for status in [401u16, 403, 429, 500, 502, 503] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind status mock");
+            let addr = listener.local_addr().expect("addr");
+            let srv = tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let hdr = format!(
+                        "HTTP/1.1 {status} Err\r\nContent-Type: application/json\r\nContent-Length: 4194304\r\n\r\n{{\"error\":\"table does not exist\"}}"
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    // Stall remaining bytes so buffering would hang until timeout.
+                    tokio::time::sleep(std::time::Duration::from_secs(
+                        SPEED_HEALTH_QUERY_TIMEOUT_SECS + 5,
+                    ))
+                    .await;
+                }
+            });
+            let started = tokio::time::Instant::now();
+            let outcome = query_rows(&client, &format!("http://{addr}"), "SELECT 1").await;
+            assert_eq!(
+                outcome,
+                QueryOutcome::Unreachable,
+                "status {status} must fail closed as Unreachable, never Missing/Refused"
+            );
+            assert!(
+                started.elapsed() < std::time::Duration::from_millis(500),
+                "status {status} must reject without buffering body"
+            );
+            srv.abort();
+        }
+
+        // 2. HTTP 400 classifies `"does not exist"` -> Missing, other error -> Refused,
+        //    and non-error JSON -> Unreachable (never Rows).
+        let mut fixture = HttpFixture::start(vec![
+            HttpFixtureReply {
+                status: 400,
+                body: br#"{"error":"table does not exist [table=ticks]"}"#.to_vec(),
+                chunked: false,
+            },
+            HttpFixtureReply {
+                status: 400,
+                body: br#"{"error":"syntax error near SELECT"}"#.to_vec(),
+                chunked: false,
+            },
+            HttpFixtureReply {
+                status: 400,
+                body: br#"{"columns":[{"name":"x"}],"dataset":[[1]]}"#.to_vec(),
+                chunked: false,
+            },
+        ])
+        .await;
+        assert_eq!(
+            query_rows(&client, &fixture.base_url, "SELECT 1").await,
+            QueryOutcome::Missing
+        );
+        assert_eq!(
+            query_rows(&client, &fixture.base_url, "SELECT 1").await,
+            QueryOutcome::Refused
+        );
+        assert_eq!(
+            query_rows(&client, &fixture.base_url, "SELECT 1").await,
+            QueryOutcome::Unreachable
+        );
+        fixture.assert_replies_written(3).await;
+    }
+
+    #[tokio::test]
+    async fn test_wave44_run_blocking_metrics_task_bounds_timeout_and_join_error() {
+        // 1. Normal completion returns Some(value).
+        let ok = run_blocking_metrics_task(
+            "http://127.0.0.1:9090/metrics",
+            std::time::Duration::from_secs(1),
+            || Some(42usize),
+        )
+        .await;
+        assert_eq!(ok, Some(42));
+
+        // 2. Timeout degrades cleanly to None within the configured budget.
+        let started = tokio::time::Instant::now();
+        let timed_out: Option<usize> = run_blocking_metrics_task(
+            "http://127.0.0.1:9090/metrics",
+            std::time::Duration::from_millis(25),
+            || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                Some(99)
+            },
+        )
+        .await;
+        assert!(timed_out.is_none());
+        assert!(started.elapsed() < std::time::Duration::from_millis(150));
+
+        // 3. JoinError (panic on blocking pool) degrades cleanly to None.
+        let panicked: Option<usize> = run_blocking_metrics_task(
+            "http://127.0.0.1:9090/metrics",
+            std::time::Duration::from_secs(1),
+            || panic!("simulated blocking parse panic"),
+        )
+        .await;
+        assert!(panicked.is_none());
     }
 }

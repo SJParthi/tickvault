@@ -15,11 +15,22 @@ set -uo pipefail
 INPUT=$(cat)
 COMMAND=$(echo "$INPUT" | jq -r '.tool_input.command // empty')
 
-# Gate: gh pr create OR gh api calls that create PRs
-# Hardened against env/var/path prefixes, shell separators, quotes, and end-of-line.
-CMD_PREFIX='(^|[;&|(])[[:space:]]*((env|command|exec)([[:space:]]+(-[uC][[:space:]]+[^[:space:]]+|-[A-Za-z]+))*[[:space:]]+|[A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*([^[:space:]]*/)?'
-IS_GH_PR_CREATE=$(echo "$COMMAND" | grep -cE "${CMD_PREFIX}gh[[:space:]]+pr[[:space:]]+create([[:space:]]|\$)" || true)
-IS_GH_API_PR=$(echo "$COMMAND" | grep -cE "${CMD_PREFIX}gh[[:space:]]+api([[:space:]]+.*)?repos/[^[:space:]]+/pulls([[:space:]\"']|\$)" || true)
+# Gate: gh pr create OR gh api calls that create PRs (REST POST/write or GraphQL createPullRequest)
+# Hardened against env/var/path/backslash/group prefixes, shell separators, quotes, query strings, and EOL.
+WRAP_PREFIX='((([^[:space:]]*/)|\\)?(env|command|exec)([[:space:]]+(-[uCa][[:space:]]*("[^"]*"|'\''[^'\'']*'\''|[^[:space:]]+)|--[a-z-]+(=("[^"]*"|'\''[^'\'']*'\''|[^[:space:]]+))?|-[A-Za-z]+|--))*[[:space:]]+|[A-Za-z_][A-Za-z0-9_]*=("[^"]*"|'\''[^'\'']*'\''|[^[:space:]"'\'']+)*[[:space:]]+)*(([^[:space:]]*/)|\\)?'
+CMD_PREFIX="(^|[;&|({])[[:space:]]*${WRAP_PREFIX}"
+GH_API_PR_URL_RE='repos/[^[:space:]"'\''?]+/pulls([[:space:]"'\''?]|$)'
+GH_API_PR_GQL_RE='([^A-Za-z0-9_]|^)createPullRequest([^A-Za-z0-9_]|$)'
+GH_API_WRITE_RE='(-X[[:space:]]*['"'"'"]?POST['"'"'"]?|--method[[:space:]=]+['"'"'"]?POST['"'"'"]?|(^|[[:space:]])(-[fF]|--field|--raw-field|--input)([[:space:]=]|$))'
+IS_GH_PR_CREATE=$(echo "$COMMAND" | grep -cE "${CMD_PREFIX}gh[[:space:]]+pr[[:space:]]+create([[:space:];&|)}]|\$)" || true)
+IS_GH_API_CMD=$(echo "$COMMAND" | grep -cE "${CMD_PREFIX}gh[[:space:]]+api([[:space:];&|)}]|\$)" || true)
+IS_GH_API_PR=0
+if [ "$IS_GH_API_CMD" -gt 0 ]; then
+  if echo "$COMMAND" | grep -qE "$GH_API_PR_GQL_RE" \
+     || (echo "$COMMAND" | grep -qE "$GH_API_PR_URL_RE" && echo "$COMMAND" | grep -qE "$GH_API_WRITE_RE"); then
+    IS_GH_API_PR=1
+  fi
+fi
 
 if [ "$IS_GH_PR_CREATE" -eq 0 ] && [ "$IS_GH_API_PR" -eq 0 ]; then
   exit 0

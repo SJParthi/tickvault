@@ -704,7 +704,7 @@ impl HotPathLatencyMinuteWriter {
         // The disconnected buffer and every rebuilt sender must use the
         // same protocol, so reconnect never replaces or rejects retained rows.
         let conf = format!(
-            "http::addr={}:{};protocol_version=1;",
+            "http::addr={}:{};protocol_version=1;retry_timeout=0;request_timeout=5000;",
             config.host, config.http_port
         );
         let sender = match build(&conf) {

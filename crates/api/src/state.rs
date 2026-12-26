@@ -398,6 +398,11 @@ struct AppStateInner {
     /// hard entry cap; the handler caches ONLY 200 responses so garbage
     /// attacker-chosen security_ids can never grow the map.
     quote_cache: crate::response_cache::BoundedTtlCache,
+    /// Fixed 16-stripe O(1) single-flight locks for `/api/quote/{security_id}`
+    /// cache misses, keyed by hash of `(security_id, segment)`. Coalesces
+    /// concurrent cache-miss stampedes for the same instrument without
+    /// serializing unrelated instruments globally.
+    quote_refresh_stripes: [tokio::sync::Mutex<()>; QUOTE_REFRESH_STRIPES],
     /// TTL cache for the `/api/board/data` response body (2026-07-09
     /// follow-up). Single slot, 2s TTL — see [`BOARD_CACHE_TTL_SECS`].
     board_cache: crate::response_cache::SingleSlotTtlCache,
@@ -418,6 +423,81 @@ struct AppStateInner {
     fno_stocks_cache: crate::response_cache::SingleSlotTtlCache,
     fno_stocks_settled: crate::handlers::fno_stocks::SettledSlot,
     stock_movers_cache: crate::handlers::stock_movers::MoversCache,
+}
+
+/// Number of fixed O(1) single-flight stripes for `/api/quote/{security_id}`
+/// cache-miss coalescing (power of two for bitmask indexing).
+const QUOTE_REFRESH_STRIPES: usize = 16;
+
+/// O(1) deterministic stripe selector for `(security_id, segment_code)` into
+/// `[0, QUOTE_REFRESH_STRIPES)`. Mixes both fields via SplitMix64 finalizer so
+/// sequential IDs and cross-segment IDs distribute across all 16 stripes.
+#[inline]
+fn quote_refresh_stripe_index(security_id: u64, segment_code: u8) -> usize {
+    let mut x = security_id ^ (u64::from(segment_code).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    (x as usize) & (QUOTE_REFRESH_STRIPES - 1)
+}
+
+/// Builds the hardened shared HTTP client for internal QuestDB and loopback
+/// metrics requests: disables system proxy resolution (`no_proxy`), refuses
+/// HTTP redirects (`Policy::none()`), and pins a bounded timeout. On primary
+/// builder error, logs a coded `HTTP-CLIENT-01` error and constructs a minimal
+/// bounded-timeout client instead of silently falling back to timeout-less
+/// `reqwest::Client::default()`.
+fn build_questdb_http_client() -> reqwest::Client {
+    let timeout = std::time::Duration::from_secs(QUESTDB_HTTP_CLIENT_TIMEOUT_SECS);
+    build_questdb_http_client_with(
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(timeout)
+            .pool_max_idle_per_host(4)
+            .build(),
+        timeout,
+    )
+}
+
+fn build_questdb_http_client_with(
+    primary: Result<reqwest::Client, reqwest::Error>,
+    timeout: std::time::Duration,
+) -> reqwest::Client {
+    match primary {
+        Ok(client) => client,
+        Err(err) => {
+            tracing::error!(
+                code = tickvault_common::error_code::ErrorCode::HttpClient01BuildFailed.code_str(),
+                site = "api_questdb_http_client",
+                error = %err,
+                "HTTP-CLIENT-01 primary QuestDB HTTP client build failed; building minimal bounded-timeout fallback client"
+            );
+            match reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(timeout)
+                .build()
+            {
+                Ok(client) => client,
+                Err(fallback_err) => {
+                    tracing::error!(
+                        code = tickvault_common::error_code::ErrorCode::HttpClient01BuildFailed
+                            .code_str(),
+                        site = "api_questdb_http_client_fallback",
+                        error = %fallback_err,
+                        "HTTP-CLIENT-01 minimal QuestDB HTTP client build failed; building bare timeout fallback client"
+                    );
+                    reqwest::Client::builder()
+                        .timeout(timeout)
+                        .build()
+                        .unwrap_or_default()
+                }
+            }
+        }
+    }
 }
 
 impl SharedAppState {
@@ -472,13 +552,7 @@ impl SharedAppState {
         feed_health: Arc<FeedHealthRegistry>,
     ) -> Self {
         // Single shared HTTP client for all QuestDB queries (connection pooling).
-        let questdb_http_client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(
-                QUESTDB_HTTP_CLIENT_TIMEOUT_SECS,
-            ))
-            .pool_max_idle_per_host(4)
-            .build()
-            .unwrap_or_default();
+        let questdb_http_client = build_questdb_http_client();
 
         Self {
             inner: Arc::new(AppStateInner {
@@ -498,6 +572,7 @@ impl SharedAppState {
                     std::time::Duration::from_secs(QUOTE_CACHE_TTL_SECS),
                     crate::response_cache::QUOTE_CACHE_MAX_ENTRIES,
                 ),
+                quote_refresh_stripes: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
                 board_cache: crate::response_cache::SingleSlotTtlCache::new(
                     std::time::Duration::from_secs(BOARD_CACHE_TTL_SECS),
                 ),
@@ -576,6 +651,16 @@ impl SharedAppState {
     // TEST-EXEMPT: trivial accessor; exercised by quote-handler cache tests.
     pub fn quote_cache(&self) -> &crate::response_cache::BoundedTtlCache {
         &self.inner.quote_cache
+    }
+
+    /// O(1) striped single-flight lock held during an `/api/quote/{security_id}`
+    /// cache miss refresh for `(security_id, segment_code)`.
+    pub fn quote_refresh_stripe(
+        &self,
+        security_id: u64,
+        segment_code: u8,
+    ) -> &tokio::sync::Mutex<()> {
+        &self.inner.quote_refresh_stripes[quote_refresh_stripe_index(security_id, segment_code)]
     }
 
     /// Returns the `/api/board/data` TTL response cache (2026-07-09
@@ -1402,5 +1487,119 @@ mod tests {
         let _guard_a_board = state_a.board_refresh().try_lock().expect("lock state_a");
         assert!(state_a_clone.board_refresh().try_lock().is_err());
         assert!(state_b.board_refresh().try_lock().is_ok());
+    }
+
+    #[test]
+    fn test_quote_refresh_stripe_maps_deterministically_spreads_keys_and_shares_across_clones() {
+        let mk = || {
+            SharedAppState::new(
+                QuestDbConfig {
+                    host: "127.0.0.1".to_string(),
+                    http_port: 9000,
+                    pg_port: 8812,
+                    ilp_port: 9009,
+                },
+                test_dhan_config(),
+                test_instrument_config(),
+                test_health_status(),
+            )
+        };
+        let state_a = mk();
+        let state_a_clone = state_a.clone();
+        let state_b = mk();
+
+        // Same key maps to the exact same Mutex across clones, isolated across distinct states.
+        assert!(std::ptr::eq(
+            state_a.quote_refresh_stripe(13_330, 1),
+            state_a_clone.quote_refresh_stripe(13_330, 1)
+        ));
+        assert!(!std::ptr::eq(
+            state_a.quote_refresh_stripe(13_330, 1),
+            state_b.quote_refresh_stripe(13_330, 1)
+        ));
+
+        let _lock = state_a
+            .quote_refresh_stripe(13_330, 1)
+            .try_lock()
+            .expect("lock stripe");
+        assert!(
+            state_a_clone
+                .quote_refresh_stripe(13_330, 1)
+                .try_lock()
+                .is_err()
+        );
+        assert!(state_b.quote_refresh_stripe(13_330, 1).try_lock().is_ok());
+
+        // Across a range of (security_id, segment) pairs, all 16 stripes are exercised.
+        let mut seen = [false; QUOTE_REFRESH_STRIPES];
+        for sid in 1u64..=256 {
+            for seg in 0u8..=4 {
+                let idx = quote_refresh_stripe_index(sid, seg);
+                assert!(idx < QUOTE_REFRESH_STRIPES);
+                seen[idx] = true;
+            }
+        }
+        assert!(
+            seen.iter().all(|&hit| hit),
+            "hash must distribute keys across all {QUOTE_REFRESH_STRIPES} stripes: {seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_wave44_questdb_http_client_refuses_redirects_and_fallback_is_bounded() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/evil\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let state = SharedAppState::new(
+            QuestDbConfig {
+                host: "127.0.0.1".to_string(),
+                http_port: addr.port(),
+                pg_port: 8812,
+                ilp_port: 9009,
+            },
+            test_dhan_config(),
+            test_instrument_config(),
+            test_health_status(),
+        );
+        let url = format!("http://{addr}/exec");
+        let resp = state
+            .questdb_http_client()
+            .get(&url)
+            .send()
+            .await
+            .expect("302 response should return directly without following redirect");
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::FOUND,
+            "Policy::none() must not follow HTTP redirects"
+        );
+
+        // Exercise the fallback path via a genuine reqwest builder Err (invalid header value).
+        let primary_err = reqwest::Client::builder().user_agent("\r\n").build();
+        assert!(primary_err.is_err());
+        let fallback_client =
+            build_questdb_http_client_with(primary_err, std::time::Duration::from_secs(2));
+        let resp2 = fallback_client
+            .get(&url)
+            .send()
+            .await
+            .expect("fallback bounded client must also refuse redirects");
+        assert_eq!(resp2.status(), reqwest::StatusCode::FOUND);
+
+        server.abort();
     }
 }

@@ -353,7 +353,22 @@ pub(crate) fn validate_state_semantics(state: &TradingSafetyState) -> Result<(),
     if !state.risk.total_realized_pnl.is_finite() {
         return Err("non-finite risk.total_realized_pnl".to_owned());
     }
-    if state.risk.positions.len() > RiskEngine::MAX_TRACKED_POSITIONS {
+    // Mirror `RiskEngine::restore_safety_state`: when `on_fill` tripped
+    // `PositionCapacityExhausted` on the (MAX+1)th distinct instrument, it kept
+    // that real filled position in the book and halted with a non-resumable
+    // breach (replacing any prior `ManualHalt`). Grant the 2x cap ONLY for
+    // non-resumable halts so resuming `ManualHalt` can never produce an
+    // unsaveable > MAX_TRACKED_POSITIONS book.
+    let max_positions = if state
+        .risk
+        .halt_reason
+        .is_some_and(|r| r != RiskBreach::ManualHalt)
+    {
+        RiskEngine::MAX_TRACKED_POSITIONS.saturating_mul(2)
+    } else {
+        RiskEngine::MAX_TRACKED_POSITIONS
+    };
+    if state.risk.positions.len() > max_positions {
         return Err("risk.positions exceeds MAX_TRACKED_POSITIONS".to_owned());
     }
     let mut seen_positions: HashSet<(u64, ExchangeSegment)> =

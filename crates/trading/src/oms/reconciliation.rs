@@ -142,9 +142,16 @@ const fn status_progress_rank(status: OrderStatus) -> u8 {
 }
 
 fn resolve_broker_avg_price(dhan_order: &DhanOrderResponse) -> f64 {
-    if dhan_order.average_traded_price.is_finite() && dhan_order.average_traded_price > 0.0 {
+    let max_price = crate::risk::engine::RiskEngine::MAX_PLAUSIBLE_MARK_PRICE;
+    if dhan_order.average_traded_price.is_finite()
+        && dhan_order.average_traded_price > 0.0
+        && dhan_order.average_traded_price <= max_price
+    {
         dhan_order.average_traded_price
-    } else if dhan_order.traded_price.is_finite() && dhan_order.traded_price > 0.0 {
+    } else if dhan_order.traded_price.is_finite()
+        && dhan_order.traded_price > 0.0
+        && dhan_order.traded_price <= max_price
+    {
         dhan_order.traded_price
     } else {
         dhan_order.average_traded_price
@@ -235,9 +242,12 @@ where
             );
             let existing_rank = status_progress_rank(existing.status);
             let incoming_rank = status_progress_rank(dhan_status);
+            let max_price = crate::risk::engine::RiskEngine::MAX_PLAUSIBLE_MARK_PRICE;
             let incoming_price_ok = dhan_avg_price.is_finite()
+                && dhan_avg_price <= max_price
                 && (dhan_avg_price > 0.0 || (dhan_traded_qty == 0 && dhan_avg_price == 0.0));
             let existing_price_ok = existing.avg_price.is_finite()
+                && existing.avg_price <= max_price
                 && (existing.avg_price > 0.0
                     || (existing.traded_qty == 0 && existing.avg_price == 0.0));
             // Total preorder: a valid filled row (`qty > 0 && price_ok`) is

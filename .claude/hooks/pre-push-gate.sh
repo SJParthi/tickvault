@@ -42,8 +42,12 @@ HOOKS_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 COMMAND=$(echo "$INPUT" | jq -r '.tool_input.command // empty')
 
-# Only gate git push commands
-if ! echo "$COMMAND" | grep -q 'git push'; then
+# Only gate git push commands (including env/path/backslash/group wrappers and global git flags like -C/-c)
+WRAP_PREFIX='((([^[:space:]]*/)|\\)?(env|command|exec)([[:space:]]+(-[uCa][[:space:]]*("[^"]*"|'\''[^'\'']*'\''|[^[:space:]]+)|--[a-z-]+(=("[^"]*"|'\''[^'\'']*'\''|[^[:space:]]+))?|-[A-Za-z]+|--))*[[:space:]]+|[A-Za-z_][A-Za-z0-9_]*=("[^"]*"|'\''[^'\'']*'\''|[^[:space:]"'\'']+)*[[:space:]]+)*(([^[:space:]]*/)|\\)?'
+CMD_PREFIX="(^|[;&|({])[[:space:]]*${WRAP_PREFIX}"
+GIT_GLOBAL_OPTS='([[:space:]]+(-[Cc][[:space:]]*("[^"]*"|'\''[^'\'']*'\''|[^[:space:]"'\'']+)+|--(git-dir|work-tree|namespace|super-prefix)(=|[[:space:]]+)("[^"]*"|'\''[^'\'']*'\''|[^[:space:]"'\'']+)+|--[a-z-]+(=("[^"]*"|'\''[^'\'']*'\''|[^[:space:]"'\'']+)+)?|-[pP]))*'
+GIT_PUSH_RE="${CMD_PREFIX}git${GIT_GLOBAL_OPTS}[[:space:]]+push([[:space:];&|)}]|\$)"
+if ! echo "$COMMAND" | grep -qE "$GIT_PUSH_RE"; then
   exit 0
 fi
 
@@ -53,6 +57,33 @@ if [ -z "$CWD" ]; then
 fi
 
 cd "$CWD" || { echo "  FAIL: Cannot cd to $CWD" >&2; exit 2; }
+
+# Apply any `git -C <dir>` / `git -C<dir>` targets before rev-parse (fail-closed if invalid/missing)
+_git_line=$(echo "$COMMAND" | grep -oE "$GIT_PUSH_RE" | head -1 || true)
+_git_prefix_re="^${CMD_PREFIX}git"
+_git_opts=""
+if [[ "$_git_line" =~ $_git_prefix_re ]]; then
+  _git_opts="${_git_line#"${BASH_REMATCH[0]}"}"
+  _git_opts="${_git_opts%push*}"
+fi
+_re_c='^-C[[:space:]]*("([^"]*)"|'\''([^'\'']*)'\''|([^[:space:]"'\'']+))'
+_re_other='^(-c[[:space:]]*("[^"]*"|'\''[^'\'']*'\''|[^[:space:]"'\'']+)+|--(git-dir|work-tree|namespace|super-prefix)(=|[[:space:]]+)("[^"]*"|'\''[^'\'']*'\''|[^[:space:]"'\'']+)+|--[a-z-]+(=("[^"]*"|'\''[^'\'']*'\''|[^[:space:]"'\'']+)+)?|-[pP]|[^[:space:]]+)'
+while true; do
+  _git_opts="${_git_opts#"${_git_opts%%[![:space:]]*}"}"
+  [ -z "$_git_opts" ] && break
+  if [[ "$_git_opts" =~ $_re_c ]]; then
+    _git_c_dir="${BASH_REMATCH[2]}${BASH_REMATCH[3]}${BASH_REMATCH[4]}"
+    if [ -n "$_git_c_dir" ]; then
+      cd -- "$_git_c_dir" || { echo "  FAIL: Cannot cd to git -C target '$_git_c_dir' (from cwd=$CWD)" >&2; exit 2; }
+      CWD="$(pwd)"
+    fi
+    _git_opts="${_git_opts#"${BASH_REMATCH[0]}"}"
+  elif [[ "$_git_opts" =~ $_re_other ]]; then
+    _git_opts="${_git_opts#"${BASH_REMATCH[0]}"}"
+  else
+    break
+  fi
+done
 
 # 2026-07-13 hardening: anchor to the repo root, never trust the caller's cwd.
 # Before this, a `git push` issued from any directory lacking crates/ (a temp
@@ -242,7 +273,7 @@ if [ -x "$HOOKS_DIR/pub-fn-test-guard.sh" ]; then
   PUBFN_OUT=$(timeout 300 "$HOOKS_DIR/pub-fn-test-guard.sh" "$CWD" "all" 2>&1)
   PUBFN_EXIT=$?
   if [ "$PUBFN_EXIT" -eq 124 ]; then
-    echo "  FAIL: Pub fn test guard timed out (120s) — blocking push" >&2
+    echo "  FAIL: Pub fn test guard timed out (300s) — blocking push" >&2
     FAILED=1
   elif [ "$PUBFN_EXIT" -ne 0 ]; then
     echo "$PUBFN_OUT" >&2
@@ -261,7 +292,8 @@ if [ -x "$HOOKS_DIR/boot-symmetry-guard.sh" ]; then
   SYM_OUT=$(timeout 60 "$HOOKS_DIR/boot-symmetry-guard.sh" 2>&1)
   SYM_EXIT=$?
   if [ "$SYM_EXIT" -eq 124 ]; then
-    echo "  WARN: boot symmetry guard timed out (60s) — not blocking" >&2
+    echo "  FAIL: boot symmetry guard timed out (60s) — blocking push" >&2
+    FAILED=1
   elif [ "$SYM_EXIT" -ne 0 ]; then
     echo "$SYM_OUT" >&2
     FAILED=1
@@ -280,7 +312,8 @@ if [ -x "$HOOKS_DIR/pub-fn-wiring-guard.sh" ]; then
   WIRING_OUT=$(timeout 60 "$HOOKS_DIR/pub-fn-wiring-guard.sh" 2>&1)
   WIRING_EXIT=$?
   if [ "$WIRING_EXIT" -eq 124 ]; then
-    echo "  WARN: wiring guard timed out (60s) — not blocking" >&2
+    echo "  FAIL: wiring guard timed out (60s) — blocking push" >&2
+    FAILED=1
   elif [ "$WIRING_EXIT" -ne 0 ]; then
     echo "$WIRING_OUT" >&2
     FAILED=1
@@ -355,11 +388,14 @@ if [ "$AUDIT_AVAILABLE" -eq 0 ] && [ "$DENY_AVAILABLE" -eq 0 ]; then
   echo "  CI will still enforce both — this is a local convenience gate." >&2
 else
   if [ "$AUDIT_AVAILABLE" -eq 1 ]; then
-    AUDIT_OUT=$(timeout 120 cargo audit --deny yanked 2>&1 || true)
-    AUDIT_EXIT=$?
-    if [ "$AUDIT_EXIT" -ne 0 ] && echo "$AUDIT_OUT" | grep -qE 'error: [1-9]|vulnerabilities found: [1-9]'; then
+    AUDIT_EXIT=0
+    AUDIT_OUT=$(timeout 120 cargo audit --deny yanked 2>&1) || AUDIT_EXIT=$?
+    if [ "$AUDIT_EXIT" -eq 124 ]; then
+      echo "  FAIL: cargo audit timed out (120s) — blocking push" >&2
+      FAILED=1
+    elif [ "$AUDIT_EXIT" -ne 0 ]; then
       echo "$AUDIT_OUT" >&2
-      echo "  FAIL: cargo audit reported vulnerabilities. Fix or pin pre-push." >&2
+      echo "  FAIL: cargo audit reported vulnerabilities/errors (exit $AUDIT_EXIT). Fix or pin pre-push." >&2
       FAILED=1
     else
       echo "  PASS: cargo audit clean" >&2
@@ -368,11 +404,14 @@ else
     echo "  SKIP: cargo-audit not installed" >&2
   fi
   if [ "$DENY_AVAILABLE" -eq 1 ]; then
-    DENY_OUT=$(timeout 120 cargo deny check 2>&1 || true)
-    DENY_EXIT=$?
-    if [ "$DENY_EXIT" -ne 0 ] && echo "$DENY_OUT" | grep -qE 'error\[|: [1-9]+ errors'; then
+    DENY_EXIT=0
+    DENY_OUT=$(timeout 120 cargo deny check 2>&1) || DENY_EXIT=$?
+    if [ "$DENY_EXIT" -eq 124 ]; then
+      echo "  FAIL: cargo deny timed out (120s) — blocking push" >&2
+      FAILED=1
+    elif [ "$DENY_EXIT" -ne 0 ]; then
       echo "$DENY_OUT" >&2
-      echo "  FAIL: cargo deny reported violations." >&2
+      echo "  FAIL: cargo deny reported violations/errors (exit $DENY_EXIT)." >&2
       FAILED=1
     else
       echo "  PASS: cargo deny clean" >&2

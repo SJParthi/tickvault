@@ -69,7 +69,14 @@ pub(super) fn register_metrics() {
 }
 
 /// Whether prices are expected now: continuous trading on a trading day, or
-/// the published Muhurat session (on a drill day not its break). O(1).
+/// the published Muhurat / special session (on a drill day not its break).
+///
+/// Mirrors `TradingCalendar::own_session_secs`: when a special session replaces
+/// ordinary trading hours (holiday/weekend Muhurat, drill, or cut-short day),
+/// gate solely on `special_window_in_force`; otherwise (ordinary day or
+/// dual-session weekday with an extra pre-09:15 or evening Muhurat window)
+/// evaluate regular `[09:15, 15:30)` OR `special_window_in_force` symmetrically.
+/// O(1).
 pub(super) fn prices_expected(
     calendar: &TradingCalendar,
     now_utc_secs: i64,
@@ -79,14 +86,15 @@ pub(super) fn prices_expected(
     let Some(date) = chrono::DateTime::from_timestamp(ist_secs, 0).map(|dt| dt.date_naive()) else {
         return false;
     };
-    match calendar.special_window_in_force(date, secs_of_day) {
-        Some((start, end)) => (start..end).contains(&secs_of_day),
-        None => {
-            calendar.is_trading_day(date)
-                && (PRICED_FROM_SECS_OF_DAY_IST..PRICED_UNTIL_SECS_OF_DAY_IST)
-                    .contains(&secs_of_day)
-        }
+    let in_special = calendar
+        .special_window_in_force(date, secs_of_day)
+        .is_some_and(|(start, end)| (start..end).contains(&secs_of_day));
+    if calendar.own_session_secs(date).is_some() {
+        return in_special;
     }
+    let in_regular = calendar.is_trading_day(date)
+        && (PRICED_FROM_SECS_OF_DAY_IST..PRICED_UNTIL_SECS_OF_DAY_IST).contains(&secs_of_day);
+    in_regular || in_special
 }
 
 #[derive(Debug, Clone, Copy)]

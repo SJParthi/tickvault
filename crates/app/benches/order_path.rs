@@ -425,16 +425,44 @@ fn order_path_tail_gate() -> Result<(), String> {
     gate.case("rate_limiter_admit", |_| limiter.check().is_ok());
     let breaker = OrderCircuitBreaker::new();
     gate.case("circuit_breaker_check_closed", |_| breaker.check().is_ok());
+    gate.case("circuit_breaker_record_success", |_| {
+        breaker.record_success();
+        breaker.check().is_ok()
+    });
     let fresh = OrderBudget::new();
     gate.case("order_budget_admit", |_| {
         let mut budget = black_box(fresh);
         budget.try_consume(1_000).is_ok()
+    });
+    let mut full_minute = OrderBudget::new();
+    for _ in 0..OrderBudget::MAX_PER_MINUTE {
+        let _ = full_minute.try_consume(1_000);
+    }
+    gate.case("order_budget_refused", |_| {
+        let mut budget = black_box(full_minute);
+        budget.try_consume(1_000).is_err()
     });
     gate.case("transition_valid", |_| {
         is_valid_transition(
             black_box(OrderStatus::Pending),
             black_box(OrderStatus::Traded),
         )
+    });
+    gate.case("parse_status_part_traded", |_| {
+        black_box(parse_order_status(black_box("PART_TRADED"))) == Some(OrderStatus::PartTraded)
+    });
+
+    let mut tracker = CorrelationTracker::new();
+    let corr_ids: Vec<String> = (0..1_000).map(|i| format!("{i:030}")).collect();
+    for id in &corr_ids {
+        tracker.track(id.clone(), format!("PAPER-{id}"));
+    }
+    gate.case("correlation_get_hit", |n| {
+        let idx = ((n as usize).wrapping_mul(7)) % corr_ids.len();
+        black_box(tracker.get_order_id(black_box(&corr_ids[idx]))).is_some()
+    });
+    gate.case("correlation_get_miss", |_| {
+        black_box(tracker.get_order_id(black_box("not-a-tracked-correlation-id"))).is_none()
     });
 
     let mut risk = RiskEngine::new(2.0, 1_000_000, 1_000_000_000.0);
@@ -456,7 +484,22 @@ fn order_path_tail_gate() -> Result<(), String> {
         risk.update_market_price_in_segment(500, ExchangeSegment::NseFno, price);
         true
     });
+    gate.case("risk_unrealized_total", |_| {
+        black_box(risk.total_unrealized_pnl()).is_finite()
+    });
     gate.case("risk_daily_loss_eval", |_| !risk.evaluate_daily_loss_halt());
+    gate.case("risk_net_lots_probe", |_| {
+        black_box(risk.net_lots_for_in_segment(black_box(500), ExchangeSegment::NseFno)) >= 1
+    });
+
+    let mut unknown_oms = make_oms_with(reqwest::Client::new());
+    let unknown_upd = traded_update("UNKNOWN-1", 1);
+    gate.case("oms_order_update_unknown", |_| {
+        matches!(
+            black_box(unknown_oms.handle_order_update(black_box(&unknown_upd))),
+            Ok(None)
+        )
+    });
 
     // Paper placement and its fill update, one book at a time. Each book is
     // built before its timing, takes PLACEMENTS_PER_BOOK - 1 timed
@@ -497,7 +540,31 @@ fn order_path_tail_gate() -> Result<(), String> {
         drop(oms);
         tickvault_trading::oms::placement_telemetry::flush_paper_trade_log();
     }
+    // Refusal arm: fresh spent `OrderRateLimiter::new(1)` every 5,000 samples
+    // outside timing so a 1-second wall-clock preemption on a busy CI runner
+    // cannot expire the 1s refusal window mid-loop.
+    const RATE_LIMITER_REFUSED_CHUNK: usize = 5_000;
+    let mut rl_refused = Vec::with_capacity(tail_gate::PERCENTILE_SAMPLES);
+    let mut rl_off_path = 0_u64;
+    while rl_refused.len() < tail_gate::PERCENTILE_SAMPLES {
+        let chunk =
+            (tail_gate::PERCENTILE_SAMPLES - rl_refused.len()).min(RATE_LIMITER_REFUSED_CHUNK);
+        let spent = OrderRateLimiter::new(1);
+        rl_off_path += u64::from(spent.check().is_err());
+        for _ in 0..chunk {
+            let start = Instant::now();
+            let refused = black_box(spent.check().is_err());
+            rl_refused.push(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            rl_off_path += u64::from(!refused);
+        }
+    }
+
     let mut failures = Vec::new();
+    if rl_off_path > 0 {
+        failures.push(format!(
+            "rate_limiter_refused: {rl_off_path} calls took another path"
+        ));
+    }
     if off_path > 0 {
         failures.push(format!(
             "{off_path} placement or fill calls took another path"
@@ -505,6 +572,7 @@ fn order_path_tail_gate() -> Result<(), String> {
     }
     let ceiling = tail_gate::ceiling_ns("order_path")?;
     for (name, mut samples) in [
+        ("rate_limiter_refused", rl_refused),
         ("oms_place_paper_warm_book", place),
         ("oms_order_update_fill", fill),
     ] {

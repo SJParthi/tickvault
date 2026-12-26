@@ -89,6 +89,7 @@ fn obi_tail_gate() -> Result<(), String> {
         orders: 1,
     };
 
+    let empty: Vec<DeepDepthLevel> = Vec::new();
     let mut gate = tail_gate::Gate::new("obi_compute", "obi_compute")?;
     gate.case("20_levels", |_| {
         let snap = compute_obi(
@@ -98,6 +99,15 @@ fn obi_tail_gate() -> Result<(), String> {
             black_box(&asks),
         );
         black_box(snap.total_bid_qty) > 0
+    });
+    gate.case("empty_book", |_| {
+        let snap = compute_obi(
+            black_box(49081),
+            black_box(2),
+            black_box(&empty),
+            black_box(&empty),
+        );
+        black_box(snap.total_bid_qty) == 0 && black_box(snap.total_ask_qty) == 0
     });
     gate.case("with_wall", |_| {
         let snap = compute_obi(

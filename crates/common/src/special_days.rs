@@ -230,6 +230,16 @@ impl SessionWindows {
         };
         inside(self.first) || self.second.is_some_and(inside)
     }
+
+    /// Whether `secs` lies inside any window or within `tail_secs` after its
+    /// close (`[start, end + tail_secs)`). Keeps a post-close tail open after
+    /// Part 1 of a two-part drill day as well as after Part 2. O(1).
+    #[must_use]
+    pub fn contains_with_tail(&self, secs: u32, tail_secs: u32) -> bool {
+        let inside =
+            |(start, end): (u32, u32)| secs >= start && secs < end.saturating_add(tail_secs);
+        inside(self.first) || self.second.is_some_and(inside)
+    }
 }
 
 /// A day as the order rule sees it.
@@ -596,3 +606,39 @@ impl EntryGate {
 #[cfg(test)]
 #[path = "special_days_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod contains_with_tail_tests {
+    use super::SessionWindows;
+
+    const fn hhmm(h: u32, m: u32) -> u32 {
+        h * 3_600 + m * 60
+    }
+
+    #[test]
+    fn test_session_windows_contains_with_tail_covers_drill_part_one_tail() {
+        // Two-part Drill day: 09:15-12:30 with break 10:00-11:30.
+        let drill = SessionWindows::new(
+            (hhmm(9, 15), hhmm(12, 30)),
+            Some((hhmm(10, 0), hhmm(11, 30))),
+        );
+        let tail = 300; // 5-minute reconcile tail
+        assert!(!drill.contains_with_tail(hhmm(9, 14), tail));
+        assert!(drill.contains_with_tail(hhmm(9, 15), tail));
+        assert!(drill.contains_with_tail(hhmm(10, 0), tail));
+        assert!(drill.contains_with_tail(hhmm(10, 2), tail));
+        assert!(!drill.contains_with_tail(hhmm(10, 5), tail));
+        assert!(!drill.contains_with_tail(hhmm(10, 30), tail));
+        assert!(!drill.contains_with_tail(hhmm(11, 29), tail));
+        assert!(drill.contains_with_tail(hhmm(11, 30), tail));
+        assert!(drill.contains_with_tail(hhmm(12, 32), tail));
+        assert!(!drill.contains_with_tail(hhmm(12, 35), tail));
+
+        // Single-window Muhurat session: 18:15-19:15.
+        let muhurat = SessionWindows::new((hhmm(18, 15), hhmm(19, 15)), None);
+        assert!(!muhurat.contains_with_tail(hhmm(18, 14), tail));
+        assert!(muhurat.contains_with_tail(hhmm(18, 15), tail));
+        assert!(muhurat.contains_with_tail(hhmm(19, 17), tail));
+        assert!(!muhurat.contains_with_tail(hhmm(19, 20), tail));
+    }
+}

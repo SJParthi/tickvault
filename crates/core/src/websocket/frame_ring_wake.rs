@@ -44,19 +44,30 @@ const CONSUMER_AWAKE: u8 = 0;
 /// and invokes `wake()`.
 const CONSUMER_SLEEPING: u8 = 1;
 
-/// Cache-line-isolated consumer sleep state so high-rate reader loads never
-/// false-share a 64-byte line with sender counts, the queue, or `Notify`.
-#[repr(align(64))]
+/// Cache-line-isolated producer hot state (`consumer_parked` + immutable
+/// `poll_only`) so `after_push` touches ONE isolated 64-byte cache line with
+/// zero false sharing against `busy_polling`, `senders`, the queue, or `Notify`.
+#[repr(C, align(64))]
 #[derive(Debug)]
-struct CachePaddedAtomicU8(AtomicU8);
+struct HotWakeState {
+    /// Consumer sleep state (`CONSUMER_AWAKE` / `CONSUMER_SLEEPING`).
+    /// Read on every wake-capable `after_push`; mutated only when the consumer
+    /// parks or wakes.
+    consumer_parked: AtomicU8,
+    /// Immutable after construction: when `true`, the consumer only polls via
+    /// `try_recv` and never sleeps in `before_sleep`, so `after_push` returns
+    /// immediately before `fence(Ordering::SeqCst)`.
+    poll_only: bool,
+}
 
 /// The parked-consumer wake state, busy-poll flag, and count of live strong
 /// senders that keep the ring open.
+#[repr(C)]
 #[derive(Debug)]
 pub struct WakeGate {
-    /// Cache-line-aligned consumer state (`CONSUMER_AWAKE` / `CONSUMER_SLEEPING`).
-    /// Read on every `try_send`; mutated only when the consumer parks or wakes.
-    consumer_parked: CachePaddedAtomicU8,
+    /// Cache-line-aligned hot producer state (`consumer_parked` + `poll_only`).
+    /// `after_push` touches only this single 64-byte line.
+    hot: HotWakeState,
     /// Set while the consumer declares it polls and never sleeps; retained for
     /// spin/busy-poll observers. See `FrameRingReceiver::set_busy_polling`.
     busy_polling: AtomicBool,
@@ -85,28 +96,60 @@ impl WakeGate {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            consumer_parked: CachePaddedAtomicU8(AtomicU8::new(CONSUMER_AWAKE)),
+            hot: HotWakeState {
+                consumer_parked: AtomicU8::new(CONSUMER_AWAKE),
+                poll_only: false,
+            },
             busy_polling: AtomicBool::new(false),
             senders: AtomicUsize::new(1),
         }
     }
 
+    /// One sender, and a consumer that polls strictly via `try_recv` and never
+    /// sleeps in [`Self::before_sleep`]. `after_push` skips the `SeqCst` fence
+    /// and wake check completely.
+    #[must_use]
+    pub fn new_poll_only() -> Self {
+        Self {
+            hot: HotWakeState {
+                consumer_parked: AtomicU8::new(CONSUMER_AWAKE),
+                poll_only: true,
+            },
+            busy_polling: AtomicBool::new(true),
+            senders: AtomicUsize::new(1),
+        }
+    }
+
+    /// Whether this gate was constructed as poll-only (never sleeps).
+    #[inline]
+    #[must_use]
+    pub fn is_poll_only(&self) -> bool {
+        self.hot.poll_only
+    }
+
     /// Producer side, called AFTER the push: wakes the consumer ONLY if it has
     /// published `CONSUMER_SLEEPING` in [`Self::before_sleep`].
     ///
-    /// Dekker ordering: paired with `consumer_parked.store(SLEEPING, SeqCst)` +
-    /// `fence(SeqCst)` in [`Self::before_sleep`]. While the consumer is awake
-    /// (steady-state hot path, including `DrainThreadPlan::Own` with
-    /// `spin_before_park = 0`), this performs ZERO read-modify-writes and never
-    /// touches `Notify`. When parked, a single `SLEEPING -> AWAKE` CAS coalesces
-    /// bursts from concurrent readers into one wake.
+    /// Poll-only rings return immediately before the `SeqCst` fence (zero
+    /// memory barrier and zero `Notify` traffic per push).
+    ///
+    /// Dekker ordering (wake-capable rings): paired with
+    /// `consumer_parked.store(SLEEPING, SeqCst)` + `fence(SeqCst)` in
+    /// [`Self::before_sleep`]. While the consumer is awake (steady-state hot
+    /// path, including `DrainThreadPlan::Own` with `spin_before_park = 0`),
+    /// this performs ZERO read-modify-writes and never touches `Notify`. When
+    /// parked, a single `SLEEPING -> AWAKE` CAS coalesces bursts from
+    /// concurrent readers into one wake.
     #[inline]
     pub fn after_push(&self, wake: impl FnOnce()) {
+        if self.hot.poll_only {
+            return;
+        }
         fence(Ordering::SeqCst);
-        if self.consumer_parked.0.load(Ordering::Relaxed) == CONSUMER_SLEEPING
+        if self.hot.consumer_parked.load(Ordering::Relaxed) == CONSUMER_SLEEPING
             && self
+                .hot
                 .consumer_parked
-                .0
                 .compare_exchange(
                     CONSUMER_SLEEPING,
                     CONSUMER_AWAKE,
@@ -144,12 +187,15 @@ impl WakeGate {
         }
     }
 
-    /// Drops one strong sender. The last one closes the queue and then wakes
-    /// the consumer unconditionally so it can see the close.
+    /// Drops one strong sender. The last one closes the queue and, on a
+    /// wake-capable gate, wakes the consumer unconditionally so it can see
+    /// the close.
     pub fn drop_sender(&self, close: impl FnOnce(), wake: impl FnOnce()) {
         if self.senders.fetch_sub(1, Ordering::AcqRel) == 1 {
             close();
-            wake();
+            if !self.hot.poll_only {
+                wake();
+            }
         }
     }
 
@@ -159,14 +205,14 @@ impl WakeGate {
         self.senders.load(Ordering::Acquire) == 0
     }
 
-    /// Sets or clears the busy-poll flag. Setting `true` also marks the
-    /// consumer awake so producers skip wakes.
+    /// Sets or clears the observer-only busy-poll flag. Setting `true` also
+    /// marks the consumer awake so producers skip wakes.
     #[inline]
     pub fn set_busy_polling(&self, on: bool) {
         if on {
             self.after_wake();
         }
-        self.busy_polling.store(on, Ordering::SeqCst);
+        self.busy_polling.store(on, Ordering::Relaxed);
     }
 
     /// Whether the consumer has declared that it polls. One load.
@@ -181,7 +227,7 @@ impl WakeGate {
     #[inline]
     #[must_use]
     pub fn is_parked(&self) -> bool {
-        self.consumer_parked.0.load(Ordering::Relaxed) == CONSUMER_SLEEPING
+        self.hot.consumer_parked.load(Ordering::Relaxed) == CONSUMER_SLEEPING
     }
 
     /// Consumer side, called after waking from sleep or cancelling a pending
@@ -190,8 +236,8 @@ impl WakeGate {
     #[inline]
     pub fn after_wake(&self) {
         if self.is_parked() {
-            self.consumer_parked
-                .0
+            self.hot
+                .consumer_parked
                 .store(CONSUMER_AWAKE, Ordering::Release);
         }
     }
@@ -204,6 +250,10 @@ impl WakeGate {
         register: impl FnOnce(),
         mut pop: impl FnMut() -> Result<T, PopError>,
     ) -> BeforeSleep<T> {
+        assert!(
+            !self.hot.poll_only,
+            "before_sleep called on a poll-only WakeGate"
+        );
         if self.is_busy_polling() {
             self.set_busy_polling(false);
         }
@@ -213,8 +263,8 @@ impl WakeGate {
         // Dekker step 1 (consumer): publish `CONSUMER_SLEEPING` with `SeqCst`
         // and a `SeqCst` fence BEFORE checking the queue and sender count,
         // paired with `after_push`'s `SeqCst` fence + load after `push`.
-        self.consumer_parked
-            .0
+        self.hot
+            .consumer_parked
             .store(CONSUMER_SLEEPING, Ordering::SeqCst);
         fence(Ordering::SeqCst);
         match pop() {
@@ -383,11 +433,56 @@ mod tests {
     fn test_consumer_parked_is_cache_line_aligned() {
         assert!(
             std::mem::align_of::<WakeGate>() >= 64,
-            "WakeGate must be 64-byte aligned to isolate consumer_parked"
+            "WakeGate must be 64-byte aligned to isolate HotWakeState"
         );
         assert!(
-            std::mem::size_of::<CachePaddedAtomicU8>() >= 64,
-            "consumer_parked occupies its own 64-byte cache line"
+            std::mem::size_of::<HotWakeState>() >= 64,
+            "HotWakeState occupies its own 64-byte cache line"
         );
+        assert_eq!(
+            std::mem::offset_of!(WakeGate, hot),
+            0,
+            "HotWakeState must start at offset 0 of WakeGate"
+        );
+        assert!(
+            std::mem::offset_of!(HotWakeState, poll_only) < 64,
+            "poll_only must share HotWakeState's first 64-byte cache line with consumer_parked"
+        );
+        assert!(
+            std::mem::offset_of!(WakeGate, busy_polling) >= 64,
+            "busy_polling must be isolated onto a separate cache line from HotWakeState"
+        );
+        assert!(
+            std::mem::offset_of!(WakeGate, senders) >= 64,
+            "senders must be isolated onto a separate cache line from HotWakeState"
+        );
+    }
+
+    #[test]
+    fn test_new_poll_only_and_is_poll_only_skip_wakes_on_push_and_drop() {
+        let wake_gate = WakeGate::new();
+        assert!(!wake_gate.is_poll_only());
+
+        let poll_gate = WakeGate::new_poll_only();
+        assert!(poll_gate.is_poll_only());
+        assert!(poll_gate.is_busy_polling());
+        assert!(!poll_gate.is_parked());
+
+        let wakes = Cell::new(0);
+        poll_gate.after_push(|| wakes.set(wakes.get() + 1));
+        assert_eq!(wakes.get(), 0, "poll-only after_push never wakes");
+
+        let closed = Cell::new(false);
+        poll_gate.drop_sender(|| closed.set(true), || wakes.set(wakes.get() + 1));
+        assert!(closed.get(), "last sender drop still closes the queue");
+        assert_eq!(wakes.get(), 0, "poll-only drop_sender skips Notify wake");
+        assert!(poll_gate.senders_gone());
+    }
+
+    #[test]
+    #[should_panic(expected = "before_sleep called on a poll-only WakeGate")]
+    fn test_poll_only_before_sleep_panics_unconditionally() {
+        let poll_gate = WakeGate::new_poll_only();
+        let _ = poll_gate.before_sleep(|| {}, || Err::<u8, _>(PopError::Empty));
     }
 }

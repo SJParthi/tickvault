@@ -259,12 +259,35 @@ fn tail_gate() -> Result<(), String> {
     gate.case("record_hit_stored", |n| {
         black_box(record_stored(&store, n)) == RecordOutcome::Stored
     });
+    let fixed = full_store();
+    gate.case("record_hit_same_word", |n| {
+        black_box(record_same_word(&fixed, n)) == RecordOutcome::Stored
+    });
     gate.case("record_hit_older", |n| {
-        black_box(record_older(&store, n)) == RecordOutcome::OlderThanHeld
+        black_box(record_older(&fixed, n)) == RecordOutcome::OlderThanHeld
     });
     gate.case("record_refused_full", |n| {
         black_box(record_new_at_cap(&store, n)) == RecordOutcome::RefusedAtCapacity
     });
+    gate.case("record_stale_day", |n| {
+        black_box(record_stale_day(&store, n)) == RecordOutcome::StaleTradingDay
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader = {
+        let (store, stop) = (Arc::clone(&store), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            let mut i = 0usize;
+            while !stop.load(Ordering::Relaxed) {
+                black_box(store.latest_paise(sid(i % MAX_TRACKED_INSTRUMENTS), SEG));
+                i = i.wrapping_add(7);
+            }
+        })
+    };
+    gate.case("record_hit_with_reader", |n| {
+        black_box(record_stored(&store, n)) == RecordOutcome::Stored
+    });
+    stop.store(true, Ordering::Relaxed);
+    let _ = reader.join();
     gate.finish()
 }
 

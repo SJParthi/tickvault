@@ -707,24 +707,37 @@ fn test_wave43_cas_dlq_cached_usage_burst_and_invalidation() {
 fn test_wave43_storage_source_invariants() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
 
-    // 1. depth_spill_frame uses sync_data() (not no-op flush()) in append_framed_records
-    //    and applies inter-chunk pacing in walk_file.
+    // 1. depth_spill_frame uses caller-controlled sync_data() (not no-op flush())
+    //    in append_framed_records_synced, append_framed_records defaults to sync=true,
+    //    depth_persistence passes sync=false so drain skips fdatasync and off-drain
+    //    executes a single fdatasync, and walk_file applies inter-chunk pacing.
     let depth_src =
         fs::read_to_string(manifest_dir.join("src/depth_spill_frame.rs")).expect("read depth");
     let append_start = depth_src
-        .find("pub fn append_framed_records(")
-        .expect("append_framed_records exists");
+        .find("pub fn append_framed_records_synced(")
+        .expect("append_framed_records_synced exists");
     let append_end = depth_src[append_start..]
         .find("\n/// ")
         .map_or(depth_src.len(), |n| append_start + n);
     let append_body = &depth_src[append_start..append_end];
     assert!(
-        append_body.contains("file.sync_data()?"),
-        "append_framed_records must call file.sync_data()? for power-cut durability"
+        append_body.contains("if sync {") && append_body.contains("file.sync_data()?"),
+        "append_framed_records_synced must gate file.sync_data()? on caller-controlled sync"
     );
     assert!(
         !append_body.contains("file.flush()?"),
-        "append_framed_records must not use no-op file.flush()?"
+        "append_framed_records_synced must not use no-op file.flush()?"
+    );
+    assert!(
+        depth_src.contains("append_framed_records_synced(file, payload, version, true)"),
+        "append_framed_records must delegate to append_framed_records_synced(..., true)"
+    );
+    let depth_persist_src = fs::read_to_string(manifest_dir.join("src/depth_persistence.rs"))
+        .expect("read depth_persistence");
+    assert!(
+        depth_persist_src
+            .contains("append_framed_records_synced(&mut file, payload, version, false)"),
+        "depth_persistence must pass sync=false to append_framed_records_synced so drain skips fdatasync and writer/rescue execute one fdatasync"
     );
     assert!(
         depth_src.contains("inter_chunk_pace_duration"),

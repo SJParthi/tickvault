@@ -263,26 +263,29 @@ fn guard_never_drop_delivery_boundary_and_fail_open_render() {
     // POST (single choke point — no filtering between fold and POST).
     let send = region(
         prod,
-        "async fn send_texts_with_outcomes",
+        "async fn send_texts_with_outcomes_by_deadline",
         "pub async fn send_texts",
     );
     assert!(
-        send.contains("for text in texts") && send.contains("post(text.clone()).await"),
-        "send_texts_with_outcomes must POST every folded text — no filtering between \
+        send.contains("for (idx, text) in texts.iter().enumerate()")
+            && send.contains("post(text.clone())"),
+        "send_texts_with_outcomes_by_deadline must POST every folded text — no filtering between \
          fold_records and the Telegram POST"
     );
     assert!(
         prod.contains("send_texts_with_outcomes(&deliveries, records.len()"),
-        "handle must deliver through the send_texts_with_outcomes choke point"
+        "deliver must deliver through the send_texts_with_outcomes choke point"
     );
-    // 2026-12-24: `handle` reaches that choke point through the wrapper that
-    // re-reads refused credentials, so pin both hops.
+    // 2026-12-24 / Wave 44: `handle` reaches that choke point through the
+    // deadline-bounded wrapper that re-reads refused credentials, so pin both hops.
     let flat = prod.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        flat.contains("send_with_credential_reread( &deliveries, records.len(),")
-            && flat.contains("send_texts_with_outcomes(texts, records_len, |text| post("),
-        "handle must send every delivery through send_with_credential_reread, which must \
-         POST through send_texts_with_outcomes"
+        flat.contains("send_with_credential_reread_by_deadline( &deliveries, records.len(),")
+            && flat.contains(
+                "send_texts_with_outcomes_by_deadline(texts, records_len, send_deadline, |text| { post("
+            ),
+        "handle must send every delivery through send_with_credential_reread_by_deadline, which \
+         must POST through send_texts_with_outcomes_by_deadline"
     );
 }
 

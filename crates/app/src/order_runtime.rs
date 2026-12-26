@@ -809,19 +809,36 @@ fn reconcile_window_ok(secs_of_day: u32) -> bool {
         .contains(&secs_of_day)
 }
 
-/// Calendar- and Muhurat-aware reconcile-window gate. O(1).
+/// Calendar- and Muhurat-aware reconcile-window gate.
+///
+/// Mirrors `TradingCalendar::own_session_secs`: a replacing special session
+/// (holiday/weekend Muhurat, drill, or cut-short day) gates solely on
+/// `SessionWindows::contains_with_tail(_, 300)` (preserving Part 1's 5-min
+/// post-close tail on a two-part drill day), while a regular weekday carrying
+/// an extra pre-09:15 or evening Muhurat window opens for BOTH `[09:00, 15:35)`
+/// and the special window (+ 5 min tail). O(1).
 fn reconcile_window_ok_for_session(
     calendar: &TradingCalendar,
     now_utc_secs: i64,
     secs_of_day: u32,
 ) -> bool {
     let ist_secs = now_utc_secs.saturating_add(i64::from(IST_UTC_OFFSET_SECONDS));
-    let today_date = chrono::DateTime::from_timestamp(ist_secs, 0).map(|dt| dt.date_naive());
-    if let Some((start, end)) = today_date.and_then(|d| calendar.muhurat_session_secs(d)) {
-        return (start..end.saturating_add(300)).contains(&secs_of_day);
+    let Some(date) = chrono::DateTime::from_timestamp(ist_secs, 0).map(|dt| dt.date_naive()) else {
+        return false;
+    };
+    let in_special = calendar
+        .special_windows(date)
+        .is_some_and(|w| w.contains_with_tail(secs_of_day, 300));
+    if calendar.own_session_secs(date).is_some() {
+        return in_special;
     }
-    reconcile_window_ok(secs_of_day) && today_date.is_some_and(|d| calendar.is_trading_day(d))
+    let in_regular = calendar.is_trading_day(date) && reconcile_window_ok(secs_of_day);
+    in_regular || in_special
 }
+
+/// 09:15:00 IST — regular continuous trading open, used to bound a pre-09:15
+/// special session's close-sweep window so it cannot leak into regular hours.
+const REGULAR_OPEN_SECS_OF_DAY_IST: u32 = 9 * 3600 + 15 * 60;
 
 /// 15:30:00 IST — continuous equity/expiring-index close where the daily
 /// close-sweep gate opens (Wave-19A: pinned to 15:30:00 rather than
@@ -843,31 +860,88 @@ fn close_sweep_due(
         && last_sweep_day != today
 }
 
-/// Calendar- and Muhurat-aware close-sweep gate: fires once in
-/// `[muhurat_end - 10m, daily_reset)` on Diwali Muhurat dates, and falls back
-/// to [`close_sweep_due`] on ordinary trading days. O(1).
+/// Active close-sweep window key (`sweep_start_secs`) for `now_utc_secs` /
+/// `secs_of_day`, mirroring `TradingCalendar::own_session_secs`.
+///
+/// - When `own_session_secs(date)` is `Some((_, end))` (holiday/weekend
+///   Muhurat, drill, or cut-short day replacing ordinary hours): fires in
+///   `[break_start, break_end)` after Part 1 of a two-part drill day and in
+///   `[end - 10m, daily_reset)` at the final session close.
+/// - Otherwise (ordinary trading day, closed day, or dual-session weekday with
+///   an extra pre-09:15 or evening Muhurat window): evaluates BOTH the extra
+///   special session's close window (capped at 09:15 IST for pre-09:15
+///   sessions) AND the regular `[15:30, min(16:00, evening_start))` window on
+///   trading days. O(1).
+fn active_close_sweep_window(
+    calendar: &TradingCalendar,
+    now_utc_secs: i64,
+    secs_of_day: u32,
+) -> Option<u32> {
+    let ist_secs = now_utc_secs.saturating_add(i64::from(IST_UTC_OFFSET_SECONDS));
+    let date = chrono::DateTime::from_timestamp(ist_secs, 0).map(|dt| dt.date_naive())?;
+    let reset_secs = daily_reset_secs_for_date(calendar, date);
+
+    if let Some((start, end)) = calendar.own_session_secs(date) {
+        let mut final_window_start = start;
+        if let Some((break_start, break_end)) =
+            calendar.special_windows(date).and_then(|w| w.pause())
+        {
+            if (break_start..break_end).contains(&secs_of_day) {
+                return Some(break_start);
+            }
+            final_window_start = break_end;
+        }
+        let sweep_start = end.saturating_sub(600).max(final_window_start);
+        return (sweep_start..reset_secs)
+            .contains(&secs_of_day)
+            .then_some(sweep_start);
+    }
+
+    if let Some((spec_start, spec_end)) = calendar.muhurat_session_secs(date) {
+        let spec_sweep_start = spec_end.saturating_sub(600).max(spec_start);
+        let spec_sweep_end = if spec_end <= REGULAR_OPEN_SECS_OF_DAY_IST {
+            spec_end
+                .saturating_add(MUHURAT_DAILY_RESET_MARGIN_SECS)
+                .min(REGULAR_OPEN_SECS_OF_DAY_IST)
+        } else {
+            reset_secs
+        };
+        if (spec_sweep_start..spec_sweep_end).contains(&secs_of_day) {
+            return Some(spec_sweep_start);
+        }
+        if calendar.is_trading_day(date) {
+            let regular_end = if spec_start >= CLOSE_SWEEP_START_SECS_OF_DAY_IST {
+                DAILY_RESET_SECS_OF_DAY_IST.min(spec_start)
+            } else {
+                DAILY_RESET_SECS_OF_DAY_IST
+            };
+            if (CLOSE_SWEEP_START_SECS_OF_DAY_IST..regular_end).contains(&secs_of_day) {
+                return Some(CLOSE_SWEEP_START_SECS_OF_DAY_IST);
+            }
+        }
+        return None;
+    }
+
+    if close_sweep_due(secs_of_day, 0, -1, calendar.is_trading_day(date)) {
+        return Some(CLOSE_SWEEP_START_SECS_OF_DAY_IST);
+    }
+    None
+}
+
+/// Calendar- and session-aware close-sweep gate: returns
+/// `Some((today, window_start_secs))` when a session close sweep is due and
+/// not yet latched by `last_sweep_window`, so dual-session weekdays and
+/// two-part drill days sweep once at each session close. O(1).
 fn close_sweep_due_for_session(
     calendar: &TradingCalendar,
     now_utc_secs: i64,
     secs_of_day: u32,
     today: i64,
-    last_sweep_day: i64,
-) -> bool {
-    let ist_secs = now_utc_secs.saturating_add(i64::from(IST_UTC_OFFSET_SECONDS));
-    let today_date = chrono::DateTime::from_timestamp(ist_secs, 0).map(|dt| dt.date_naive());
-    if let Some(date) = today_date
-        && let Some((_start, end)) = calendar.muhurat_session_secs(date)
-    {
-        let sweep_start = end.saturating_sub(600);
-        let reset_secs = daily_reset_secs_for_date(calendar, date);
-        return (sweep_start..reset_secs).contains(&secs_of_day) && last_sweep_day != today;
-    }
-    close_sweep_due(
-        secs_of_day,
-        today,
-        last_sweep_day,
-        today_date.is_some_and(|d| calendar.is_trading_day(d)),
-    )
+    last_sweep_window: Option<(i64, u32)>,
+) -> Option<(i64, u32)> {
+    let window_key = active_close_sweep_window(calendar, now_utc_secs, secs_of_day)?;
+    let key = (today, window_key);
+    (last_sweep_window != Some(key)).then_some(key)
 }
 
 /// Self-test window gate: [09:20, 15:00) IST (F17).
@@ -1898,15 +1972,22 @@ fn apply_safety_boot_outcome(
                     *entry = entry.saturating_add(signed);
                 }
                 // Compute baseline over `risk.position_keys() ∪ active_fold.keys()`
-                // so a flat position (absent from `risk.position_keys()`) with an
-                // active partially-filled order gets `baseline = -active_lots`
-                // instead of a permanent false `BooksDisagree`.
-                let mut baseline_keys: Vec<(u64, ExchangeSegment)> = risk.position_keys().collect();
-                for &key in active_fold.keys() {
-                    if !baseline_keys.contains(&key) {
-                        baseline_keys.push(key);
-                    }
-                }
+                // in O(N + M) via a pre-sized hash set so a flat position (absent
+                // from `risk.position_keys()`) with an active partially-filled order
+                // gets `baseline = -active_lots` instead of a permanent false
+                // `BooksDisagree`.
+                let mut baseline_keys: std::collections::HashSet<
+                    (u64, ExchangeSegment),
+                    ahash::RandomState,
+                > = std::collections::HashSet::with_capacity_and_hasher(
+                    risk.position_keys()
+                        .size_hint()
+                        .0
+                        .saturating_add(active_fold.len()),
+                    ahash::RandomState::new(),
+                );
+                baseline_keys.extend(risk.position_keys());
+                baseline_keys.extend(active_fold.keys().copied());
                 for key in baseline_keys {
                     let net = i64::from(risk.net_lots_for_in_segment(key.0, key.1));
                     if risk.position_in_segment(key.0, key.1).is_some() {
@@ -2167,7 +2248,7 @@ async fn run_order_runtime(
     let mut next_reconcile =
         std::time::Instant::now() + Duration::from_secs(ORDER_RUNTIME_BOOT_RECONCILE_DELAY_SECS);
     let mut last_reset_epoch: i64 = boot_reset_epoch;
-    let mut last_close_sweep_day: i64 = i64::MIN;
+    let mut last_close_sweep_window: Option<(i64, u32)> = None;
     // High-water mark of reported mark drops, so each heartbeat reports the
     // DELTA rather than re-reporting a cumulative total forever.
     let mut marks_dropped_reported: u64 = 0;
@@ -2531,15 +2612,16 @@ async fn run_order_runtime(
                 oms.publish_placement_latency();
 
                 // Close sweep: cancel pending paper orders (15:30 IST regular,
-                // muhurat_end - 10m on configured Diwali Muhurat sessions).
-                if close_sweep_due_for_session(
+                // muhurat_end - 10m on configured Diwali Muhurat sessions, and
+                // each session close on dual-session or two-part drill days).
+                if let Some(sweep_key) = close_sweep_due_for_session(
                     &ctx.calendar,
                     now_utc,
                     secs_of_day,
                     today,
-                    last_close_sweep_day,
+                    last_close_sweep_window,
                 ) {
-                    last_close_sweep_day = today;
+                    last_close_sweep_window = Some(sweep_key);
                     market_close_sweep(&mut oms, &mut book).await;
                     republish_marks_wanted(&ctx.marks_wanted, &oms, &risk, &self_test);
                 }
@@ -2564,6 +2646,11 @@ async fn run_order_runtime(
                     book_watch::reset_day(
                         &mut risk, &mut oms, &mut book, &mut self_test, &ctx,
                     );
+                    owner_sync.on_daily_reset();
+                    owner_arm::drive_owner(
+                        &mut owner_sync, &mut oms, &mut risk, &mut book, &ctx, now_utc,
+                    )
+                    .await;
                     halt_watch.observe(&risk, oms.is_dry_run(), &ctx);
                     order_tracker.clear();
                 }
@@ -5719,6 +5806,64 @@ mod tests {
     /// 10:00 IST, inside the order window.
     const TRK_SECS_OF_DAY: u32 = 10 * 3600;
 
+    /// Builds a `RuntimeCtx` whose calendar guarantees today's (and tomorrow's)
+    /// IST date is an ordinary trading day even when tests run on weekends or
+    /// NSE holidays, because `OrderManagementSystem::place_order` stamps
+    /// `created_at_us` from wall-clock `Utc::now()`.
+    fn make_tracker_ctx() -> RuntimeCtx {
+        use chrono::{Datelike, Weekday};
+        use tickvault_common::config::{MuhuratTradingEntry, TradingConfig};
+        use tickvault_common::special_days::{
+            SpecialDayEntry, SpecialDayKind, SpecialSessionsConfig,
+        };
+        let mut ctx = make_ctx();
+        let today_ist = (chrono::Utc::now()
+            + chrono::Duration::seconds(i64::from(IST_UTC_OFFSET_SECONDS)))
+        .date_naive();
+        let mut muhurat = Vec::new();
+        let mut special_days = Vec::new();
+        for d in [today_ist, today_ist.succ_opt().unwrap_or(today_ist)] {
+            if matches!(d.weekday(), Weekday::Sat | Weekday::Sun) {
+                let date_str = d.format("%Y-%m-%d").to_string();
+                muhurat.push(MuhuratTradingEntry {
+                    date: date_str.clone(),
+                    name: "Test Weekend Full Session".to_owned(),
+                    session_start_ist: "09:15".to_owned(),
+                    session_end_ist: "15:30".to_owned(),
+                });
+                special_days.push(SpecialDayEntry {
+                    date: date_str,
+                    kind: SpecialDayKind::FullDay,
+                    circular: "NSE/TEST".to_owned(),
+                    break_start_ist: String::new(),
+                    break_end_ist: String::new(),
+                });
+            }
+        }
+        let trading = TradingConfig {
+            market_open_time: "09:15:00".to_owned(),
+            market_close_time: "15:30:00".to_owned(),
+            order_cutoff_time: "15:29:00".to_owned(),
+            data_collection_start: "09:00:00".to_owned(),
+            data_collection_end: "16:00:00".to_owned(),
+            timezone: "Asia/Kolkata".to_owned(),
+            max_orders_per_second: 10,
+            nse_holidays: Vec::new(),
+            muhurat_trading_dates: muhurat,
+            nse_mock_trading_dates: Vec::new(),
+        };
+        let special = SpecialSessionsConfig {
+            days: special_days,
+            ..SpecialSessionsConfig::default()
+        };
+        ctx.calendar = Arc::new(
+            TradingCalendar::from_config(&trading)
+                .and_then(|c| c.with_special_days(&special))
+                .expect("tracker test calendar builds"), // APPROVED: test
+        );
+        ctx
+    }
+
     async fn drive_tracker_at(
         t: &mut tracker::OrderTracker,
         oms: &mut OrderManagementSystem,
@@ -5741,7 +5886,7 @@ mod tests {
     /// nothing is sent.
     #[tokio::test]
     async fn test_tracker_resends_an_open_order_at_30_s_as_market() {
-        let ctx = make_ctx();
+        let ctx = make_tracker_ctx();
         let mut oms = make_oms();
         let mut risk = make_risk();
         let mut book = BookState::new();
@@ -5796,7 +5941,7 @@ mod tests {
     /// A part-filled order re-sends only what is left.
     #[tokio::test]
     async fn test_tracker_resends_only_the_unfilled_quantity() {
-        let ctx = make_ctx();
+        let ctx = make_tracker_ctx();
         let mut oms = make_oms();
         let mut risk = make_risk();
         let mut book = BookState::new();
@@ -5844,7 +5989,7 @@ mod tests {
     #[tokio::test]
     async fn test_tracker_puts_every_piece_of_a_cut_resend_on_the_pending_book() {
         use tickvault_trading::oms::freeze::{ContractRef, FreezeBook, FreezeRow, FreezeTable};
-        let ctx = make_ctx();
+        let ctx = make_tracker_ctx();
         let mut oms = make_oms();
         let mut risk = make_risk();
         let mut book = BookState::new();
@@ -5908,7 +6053,7 @@ mod tests {
     /// At most two re-sends; the third 30 s mark leaves the order open.
     #[tokio::test]
     async fn test_tracker_gives_up_after_two_resends() {
-        let ctx = make_ctx();
+        let ctx = make_tracker_ctx();
         let mut oms = make_oms();
         let mut risk = make_risk();
         let mut book = BookState::new();
@@ -5937,7 +6082,7 @@ mod tests {
     /// The self-test waits on the re-sent order, not the cancelled one.
     #[tokio::test]
     async fn test_tracker_follows_the_self_test_order() {
-        let ctx = make_ctx();
+        let ctx = make_tracker_ctx();
         let mut oms = make_oms();
         let mut risk = make_risk();
         let mut book = BookState::new();
@@ -5974,7 +6119,7 @@ mod tests {
     /// Nothing is sent at or after 15:30 IST; the close sweep cancels it.
     #[tokio::test]
     async fn test_tracker_sends_nothing_from_1530() {
-        let ctx = make_ctx();
+        let ctx = make_tracker_ctx();
         let mut oms = make_oms();
         let mut risk = make_risk();
         let mut book = BookState::new();
@@ -6004,7 +6149,7 @@ mod tests {
     /// cancelled and not sent again.
     #[tokio::test]
     async fn test_tracker_cancels_an_entry_without_resend_while_safety_is_on() {
-        let ctx = make_ctx();
+        let ctx = make_tracker_ctx();
         let mut oms = make_oms();
         let mut risk = make_risk();
         let mut book = BookState::new();
@@ -6037,7 +6182,7 @@ mod tests {
     /// A filled order stops being tracked and is never sent again.
     #[tokio::test]
     async fn test_tracker_drops_a_filled_order() {
-        let ctx = make_ctx();
+        let ctx = make_tracker_ctx();
         let mut oms = make_oms();
         let mut risk = make_risk();
         let mut book = BookState::new();
@@ -6100,7 +6245,7 @@ mod tests {
     /// re-send never flips the position.
     #[tokio::test]
     async fn test_tracker_caps_an_exit_resend_at_the_position_held() {
-        let ctx = make_ctx();
+        let ctx = make_tracker_ctx();
         let mut oms = make_oms();
         let mut risk = make_risk();
         let mut book = BookState::new();
@@ -6133,7 +6278,7 @@ mod tests {
     /// an exit still is.
     #[tokio::test]
     async fn test_tracker_resends_no_entry_after_a_halt_but_still_an_exit() {
-        let ctx = make_ctx();
+        let ctx = make_tracker_ctx();
         let mut oms = make_oms();
         let mut risk = make_risk();
         let mut book = BookState::new();
@@ -6172,7 +6317,7 @@ mod tests {
     /// on is a skip for the day, not a failure at the 180 s timeout.
     #[tokio::test]
     async fn test_tracker_self_test_entry_blocked_is_a_skip() {
-        let ctx = make_ctx();
+        let ctx = make_tracker_ctx();
         let mut oms = make_oms();
         let mut risk = make_risk();
         let mut book = BookState::new();
@@ -6206,7 +6351,7 @@ mod tests {
     /// feed-time alarm.
     #[tokio::test]
     async fn test_regression_tracker_self_test_skip_names_the_owners_stop() {
-        let ctx = make_ctx();
+        let ctx = make_tracker_ctx();
         let dir = std::env::temp_dir().join(format!("tv-tracker-stop-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let now = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
@@ -6458,15 +6603,13 @@ mod tests {
             &cal, utc_during, sod_during
         ));
         assert!(!reconcile_window_ok_for_session(&cal, utc_after, sod_after));
-        assert!(!close_sweep_due_for_session(
-            &cal, utc_during, sod_during, today, -1
-        ));
-        assert!(close_sweep_due_for_session(
-            &cal, utc_sweep, sod_sweep, today, -1
-        ));
-        assert!(!close_sweep_due_for_session(
-            &cal, utc_sweep, sod_sweep, today, today
-        ));
+        assert!(close_sweep_due_for_session(&cal, utc_during, sod_during, today, None).is_none());
+        let sweep_key = close_sweep_due_for_session(&cal, utc_sweep, sod_sweep, today, None)
+            .expect("muhurat close sweep due");
+        assert!(
+            close_sweep_due_for_session(&cal, utc_sweep, sod_sweep, today, Some(sweep_key))
+                .is_none()
+        );
     }
 
     #[test]
@@ -6503,13 +6646,16 @@ mod tests {
             wd_utc,
             wd_reconcile_sod
         ));
-        assert!(close_sweep_due_for_session(
-            &cal,
-            wd_sweep_utc,
-            wd_sweep_sod,
-            ist_day_number(wd_sweep_utc),
-            -1
-        ));
+        assert!(
+            close_sweep_due_for_session(
+                &cal,
+                wd_sweep_utc,
+                wd_sweep_sod,
+                ist_day_number(wd_sweep_utc),
+                None,
+            )
+            .is_some()
+        );
 
         // 2026-12-25 is a configured NSE holiday -> must be false regardless of wall clock.
         let (hol_utc, hol_reconcile_sod) = ist_ts(2026, 12, 25, 10, 0);
@@ -6519,13 +6665,16 @@ mod tests {
             hol_utc,
             hol_reconcile_sod
         ));
-        assert!(!close_sweep_due_for_session(
-            &cal,
-            hol_sweep_utc,
-            hol_sweep_sod,
-            ist_day_number(hol_sweep_utc),
-            -1
-        ));
+        assert!(
+            close_sweep_due_for_session(
+                &cal,
+                hol_sweep_utc,
+                hol_sweep_sod,
+                ist_day_number(hol_sweep_utc),
+                None,
+            )
+            .is_none()
+        );
 
         // 2026-12-19 is a Saturday -> must be false regardless of wall clock.
         let (sat_utc, sat_reconcile_sod) = ist_ts(2026, 12, 19, 10, 0);
@@ -6535,13 +6684,16 @@ mod tests {
             sat_utc,
             sat_reconcile_sod
         ));
-        assert!(!close_sweep_due_for_session(
-            &cal,
-            sat_sweep_utc,
-            sat_sweep_sod,
-            ist_day_number(sat_sweep_utc),
-            -1
-        ));
+        assert!(
+            close_sweep_due_for_session(
+                &cal,
+                sat_sweep_utc,
+                sat_sweep_sod,
+                ist_day_number(sat_sweep_utc),
+                None,
+            )
+            .is_none()
+        );
     }
 
     /// Wave-29 [O(1) & Log-Storm]: >25k tripwire saturation MUST throttle
@@ -6953,5 +7105,554 @@ mod tests {
             "Err(InvalidTransition) must skip rebuild_pending_paper in O(1)"
         );
         assert!(book.has_pending_paper(14, ExchangeSegment::IdxI));
+    }
+
+    #[tokio::test]
+    async fn test_wave44_owner_stop_survives_1600_ist_daily_reset() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tickvault_common::owner_control::{Action, RuntimeHalt};
+        use tickvault_trading::risk::engine::RiskAlertSink;
+
+        #[derive(Clone, Default)]
+        struct CountSink(Arc<AtomicUsize>);
+        impl RiskAlertSink for CountSink {
+            fn fire_risk_halt(&self, _reason: &'static str) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let ctx = make_ctx();
+        let dir = std::env::temp_dir().join(format!(
+            "tv-wave44-owner-reset-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let now_utc = chrono::Utc::now().timestamp();
+        let now_ist_ns = (now_utc + i64::from(IST_UTC_OFFSET_SECONDS)) * 1_000_000_000;
+        ctx.owner.load(&dir.join("owner.json"), now_ist_ns);
+
+        let sink = CountSink::default();
+        let mut oms = make_oms();
+        let mut risk = make_risk();
+        risk.set_alert_sink(Box::new(sink.clone()));
+        let mut book = BookState::new();
+        let mut self_test = SelfTestState::new();
+        let mut owner_sync = owner_arm::OwnerSync::default();
+
+        // Day 1: owner presses Stop; risk halts and emits 1 alert.
+        assert!(
+            ctx.owner
+                .apply(&Action::Stop, "w44-stop-1", now_ist_ns)
+                .is_ok()
+        );
+        for _ in 0..200 {
+            owner_arm::drive_owner(
+                &mut owner_sync,
+                &mut oms,
+                &mut risk,
+                &mut book,
+                &ctx,
+                now_utc,
+            )
+            .await;
+            if ctx.owner.stop_told() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(risk.is_halted());
+        assert!(risk.owner_stop_in_force());
+        assert_eq!(sink.0.load(Ordering::SeqCst), 1);
+
+        // 16:00 IST daily reset wipes RiskEngine halt, then owner_sync.on_daily_reset()
+        // + drive_owner immediately re-applies ManualHalt WITHOUT a duplicate alert!
+        book_watch::reset_day(&mut risk, &mut oms, &mut book, &mut self_test, &ctx);
+        assert!(
+            !risk.is_halted(),
+            "reset_day clears risk halt before re-application"
+        );
+        owner_sync.on_daily_reset();
+        owner_arm::drive_owner(
+            &mut owner_sync,
+            &mut oms,
+            &mut risk,
+            &mut book,
+            &ctx,
+            now_utc,
+        )
+        .await;
+        assert!(
+            risk.is_halted() && risk.owner_stop_in_force(),
+            "owner Stop must immediately re-apply after 16:00 IST daily reset"
+        );
+        assert_eq!(
+            sink.0.load(Ordering::SeqCst),
+            1,
+            "re-applying an already-told stop on Day 2 must NOT send a second Critical page"
+        );
+        let report = ctx.owner.runtime(now_ist_ns).expect("runtime reported"); // APPROVED: test
+        assert_eq!(report.halt, RuntimeHalt::Owner);
+
+        // Defense-in-depth: even if risk.reset_daily() runs WITHOUT on_daily_reset(),
+        // drive_owner's `!risk.is_halted()` check still re-applies ManualHalt immediately.
+        risk.reset_daily();
+        assert!(!risk.is_halted());
+        owner_arm::drive_owner(
+            &mut owner_sync,
+            &mut oms,
+            &mut risk,
+            &mut book,
+            &ctx,
+            now_utc,
+        )
+        .await;
+        assert!(risk.is_halted() && risk.owner_stop_in_force());
+        assert_eq!(sink.0.load(Ordering::SeqCst), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_wave44_owner_sync_on_daily_reset_clears_latch() {
+        let mut sync = owner_arm::OwnerSync::default();
+        sync.on_daily_reset();
+        // Calling on_daily_reset() repeatedly on a fresh or active OwnerSync is idempotent.
+        let ctx = make_ctx();
+        let mut oms = make_oms();
+        let mut risk = make_risk();
+        let mut book = BookState::new();
+        let now_utc = chrono::Utc::now().timestamp();
+        owner_arm::drive_owner(&mut sync, &mut oms, &mut risk, &mut book, &ctx, now_utc).await;
+        sync.on_daily_reset();
+        assert!(!risk.is_halted());
+    }
+
+    #[tokio::test]
+    async fn test_wave44_dual_session_muhurat_book_watch_reconcile_and_tracker() {
+        use tickvault_common::config::{MuhuratTradingEntry, NseHolidayEntry, TradingConfig};
+        use tickvault_common::special_days::{
+            SpecialDayEntry, SpecialDayKind, SpecialSessionsConfig,
+        };
+
+        let trading = TradingConfig {
+            market_open_time: "09:15:00".to_owned(),
+            market_close_time: "15:30:00".to_owned(),
+            order_cutoff_time: "15:29:00".to_owned(),
+            data_collection_start: "09:00:00".to_owned(),
+            data_collection_end: "16:00:00".to_owned(),
+            timezone: "Asia/Kolkata".to_owned(),
+            max_orders_per_second: 10,
+            nse_holidays: vec![NseHolidayEntry {
+                date: "2026-12-25".to_owned(),
+                name: "Christmas".to_owned(),
+            }],
+            muhurat_trading_dates: vec![
+                // Dual-session regular Thursday 2026-11-19 + evening Muhurat 18:15-19:15.
+                MuhuratTradingEntry {
+                    date: "2026-11-19".to_owned(),
+                    name: "Dual Evening Muhurat".to_owned(),
+                    session_start_ist: "18:15".to_owned(),
+                    session_end_ist: "19:15".to_owned(),
+                },
+                // Dual-session regular Wednesday 2026-11-18 + pre-09:15 session 07:30-08:30.
+                MuhuratTradingEntry {
+                    date: "2026-11-18".to_owned(),
+                    name: "Dual Morning Special".to_owned(),
+                    session_start_ist: "07:30".to_owned(),
+                    session_end_ist: "08:30".to_owned(),
+                },
+                // Cut-short Friday 2026-11-20 09:15-12:30 (replaces ordinary hours).
+                MuhuratTradingEntry {
+                    date: "2026-11-20".to_owned(),
+                    name: "Shortened Friday".to_owned(),
+                    session_start_ist: "09:15".to_owned(),
+                    session_end_ist: "12:30".to_owned(),
+                },
+                // Sunday Muhurat 2026-11-08 18:15-19:15 (replaces ordinary hours).
+                MuhuratTradingEntry {
+                    date: "2026-11-08".to_owned(),
+                    name: "Diwali Muhurat".to_owned(),
+                    session_start_ist: "18:15".to_owned(),
+                    session_end_ist: "19:15".to_owned(),
+                },
+                // Saturday Drill 2026-05-16 09:15-12:30 with break 10:00-11:30.
+                MuhuratTradingEntry {
+                    date: "2026-05-16".to_owned(),
+                    name: "Saturday Drill".to_owned(),
+                    session_start_ist: "09:15".to_owned(),
+                    session_end_ist: "12:30".to_owned(),
+                },
+            ],
+            nse_mock_trading_dates: Vec::new(),
+        };
+        let special = SpecialSessionsConfig {
+            days: vec![SpecialDayEntry {
+                date: "2026-05-16".to_owned(),
+                kind: SpecialDayKind::Drill,
+                circular: "NSE/DRILL".to_owned(),
+                break_start_ist: "10:00".to_owned(),
+                break_end_ist: "11:30".to_owned(),
+            }],
+            ..SpecialSessionsConfig::default()
+        };
+        let cal = TradingCalendar::from_config(&trading)
+            .and_then(|c| c.with_special_days(&special))
+            .expect("calendar builds"); // APPROVED: test
+
+        let at = |y: i32, mo: u32, d: u32, h: u32, mi: u32| -> (i64, u32) {
+            let utc = chrono::NaiveDate::from_ymd_opt(y, mo, d)
+                .unwrap()
+                .and_hms_opt(h, mi, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp()
+                - i64::from(IST_UTC_OFFSET_SECONDS);
+            (utc, h * 3600 + mi * 60)
+        };
+
+        // 1. Dual-session Thursday (regular + evening Muhurat): BOTH sessions active!
+        for (h, mi, expect_price, expect_rec) in [
+            (10, 0, true, true),    // regular session morning
+            (15, 29, true, true),   // regular session just before close
+            (15, 32, false, true),  // regular 5-min reconcile tail
+            (16, 30, false, false), // gap between regular & evening Muhurat
+            (18, 30, true, true),   // inside evening Muhurat
+            (19, 17, false, true),  // evening Muhurat 5-min reconcile tail
+            (19, 25, false, false), // after evening Muhurat tail
+        ] {
+            let (utc, sod) = at(2026, 11, 19, h, mi);
+            assert_eq!(
+                book_watch::prices_expected(&cal, utc, sod),
+                expect_price,
+                "dual Thu {h:02}:{mi:02} prices_expected"
+            );
+            assert_eq!(
+                reconcile_window_ok_for_session(&cal, utc, sod),
+                expect_rec,
+                "dual Thu {h:02}:{mi:02} reconcile_window"
+            );
+        }
+
+        // 2. Dual-session Wednesday (pre-09:15 special + regular): BOTH sessions active!
+        let (utc_early, sod_early) = at(2026, 11, 18, 8, 0);
+        let (utc_gap, sod_gap) = at(2026, 11, 18, 8, 45);
+        let (utc_reg, sod_reg) = at(2026, 11, 18, 11, 0);
+        assert!(book_watch::prices_expected(&cal, utc_early, sod_early));
+        assert!(reconcile_window_ok_for_session(&cal, utc_early, sod_early));
+        assert!(!book_watch::prices_expected(&cal, utc_gap, sod_gap));
+        assert!(!reconcile_window_ok_for_session(&cal, utc_gap, sod_gap));
+        assert!(book_watch::prices_expected(&cal, utc_reg, sod_reg));
+        assert!(reconcile_window_ok_for_session(&cal, utc_reg, sod_reg));
+
+        // 3. Cut-short Friday (09:15-12:30): afternoon 14:00 is CLOSED!
+        let (utc_am, sod_am) = at(2026, 11, 20, 10, 0);
+        let (utc_pm, sod_pm) = at(2026, 11, 20, 14, 0);
+        assert!(book_watch::prices_expected(&cal, utc_am, sod_am));
+        assert!(reconcile_window_ok_for_session(&cal, utc_am, sod_am));
+        assert!(!book_watch::prices_expected(&cal, utc_pm, sod_pm));
+        assert!(!reconcile_window_ok_for_session(&cal, utc_pm, sod_pm));
+
+        // 4. Saturday Drill break 10:00-11:30: Part 1 keeps its 5-min reconcile tail
+        // [10:00, 10:05), quiet in mid-break, active before & after.
+        let (utc_p1, sod_p1) = at(2026, 5, 16, 9, 30);
+        let (utc_p1_tail, sod_p1_tail) = at(2026, 5, 16, 10, 2);
+        let (utc_p1_after_tail, sod_p1_after_tail) = at(2026, 5, 16, 10, 5);
+        let (utc_brk, sod_brk) = at(2026, 5, 16, 10, 30);
+        let (utc_p2, sod_p2) = at(2026, 5, 16, 11, 45);
+        let (utc_p2_tail, sod_p2_tail) = at(2026, 5, 16, 12, 32);
+        let (utc_p2_after, sod_p2_after) = at(2026, 5, 16, 12, 35);
+        assert!(book_watch::prices_expected(&cal, utc_p1, sod_p1));
+        assert!(reconcile_window_ok_for_session(&cal, utc_p1, sod_p1));
+        assert!(!book_watch::prices_expected(&cal, utc_p1_tail, sod_p1_tail));
+        assert!(reconcile_window_ok_for_session(
+            &cal,
+            utc_p1_tail,
+            sod_p1_tail
+        ));
+        assert!(!reconcile_window_ok_for_session(
+            &cal,
+            utc_p1_after_tail,
+            sod_p1_after_tail
+        ));
+        assert!(!book_watch::prices_expected(&cal, utc_brk, sod_brk));
+        assert!(!reconcile_window_ok_for_session(&cal, utc_brk, sod_brk));
+        assert!(book_watch::prices_expected(&cal, utc_p2, sod_p2));
+        assert!(reconcile_window_ok_for_session(&cal, utc_p2, sod_p2));
+        assert!(reconcile_window_ok_for_session(
+            &cal,
+            utc_p2_tail,
+            sod_p2_tail
+        ));
+        assert!(!reconcile_window_ok_for_session(
+            &cal,
+            utc_p2_after,
+            sod_p2_after
+        ));
+
+        // 4b. Finding #9: close_sweep_due_for_session mirrors own_session_secs and
+        // latches per session close window so dual-session weekdays & 2-part drills
+        // sweep once at EACH session close without leaking across regular hours.
+        // Dual-session Thu (regular 09:15-15:30 + evening Muhurat 18:15-19:15):
+        let (thu_reg_u, thu_reg_s) = at(2026, 11, 19, 15, 35);
+        let (thu_gap_u, thu_gap_s) = at(2026, 11, 19, 16, 30);
+        let (thu_eve_u, thu_eve_s) = at(2026, 11, 19, 19, 10);
+        let thu_day = ist_day_number(thu_reg_u);
+        let k_thu_reg = close_sweep_due_for_session(&cal, thu_reg_u, thu_reg_s, thu_day, None)
+            .expect("dual Thu regular close sweep due");
+        assert!(
+            close_sweep_due_for_session(&cal, thu_reg_u, thu_reg_s, thu_day, Some(k_thu_reg))
+                .is_none()
+        );
+        assert!(
+            close_sweep_due_for_session(&cal, thu_gap_u, thu_gap_s, thu_day, Some(k_thu_reg))
+                .is_none()
+        );
+        let k_thu_eve =
+            close_sweep_due_for_session(&cal, thu_eve_u, thu_eve_s, thu_day, Some(k_thu_reg))
+                .expect("dual Thu evening Muhurat close sweep due after regular sweep");
+        assert_ne!(k_thu_reg, k_thu_eve);
+        assert!(
+            close_sweep_due_for_session(&cal, thu_eve_u, thu_eve_s, thu_day, Some(k_thu_eve))
+                .is_none()
+        );
+
+        // Dual-session Wed (pre-09:15 special 07:45-08:30 + regular 09:15-15:30):
+        let (wed_early_u, wed_early_s) = at(2026, 11, 18, 8, 25);
+        let (wed_mid_u, wed_mid_s) = at(2026, 11, 18, 10, 0);
+        let (wed_reg_u, wed_reg_s) = at(2026, 11, 18, 15, 35);
+        let wed_day = ist_day_number(wed_early_u);
+        let k_wed_early =
+            close_sweep_due_for_session(&cal, wed_early_u, wed_early_s, wed_day, None)
+                .expect("dual Wed pre-09:15 special close sweep due");
+        // Must NOT leak into regular trading hours at 10:00 even if unlatched!
+        assert!(close_sweep_due_for_session(&cal, wed_mid_u, wed_mid_s, wed_day, None).is_none());
+        let k_wed_reg =
+            close_sweep_due_for_session(&cal, wed_reg_u, wed_reg_s, wed_day, Some(k_wed_early))
+                .expect("dual Wed regular 15:30 close sweep due after pre-09:15 sweep");
+        assert_ne!(k_wed_early, k_wed_reg);
+
+        // Cut-short Fri (09:15-12:30): sweeps at 12:25, same window key at 15:35 does not re-sweep.
+        let (fri_close_u, fri_close_s) = at(2026, 11, 20, 12, 25);
+        let (fri_late_u, fri_late_s) = at(2026, 11, 20, 15, 35);
+        let fri_day = ist_day_number(fri_close_u);
+        let k_fri = close_sweep_due_for_session(&cal, fri_close_u, fri_close_s, fri_day, None)
+            .expect("cut-short Fri close sweep due at 12:25");
+        assert!(
+            close_sweep_due_for_session(&cal, fri_late_u, fri_late_s, fri_day, Some(k_fri))
+                .is_none()
+        );
+
+        // Two-part Saturday Drill (09:15-10:00, break 10:00-11:30, 11:30-12:30):
+        let (dr_p1_u, dr_p1_s) = at(2026, 5, 16, 10, 1);
+        let (dr_p2_u, dr_p2_s) = at(2026, 5, 16, 12, 25);
+        let dr_day = ist_day_number(dr_p1_u);
+        let k_dr_p1 = close_sweep_due_for_session(&cal, dr_p1_u, dr_p1_s, dr_day, None)
+            .expect("drill Part 1 close sweep due during break");
+        let k_dr_p2 = close_sweep_due_for_session(&cal, dr_p2_u, dr_p2_s, dr_day, Some(k_dr_p1))
+            .expect("drill Part 2 close sweep due after Part 1 sweep");
+        assert_ne!(k_dr_p1, k_dr_p2);
+
+        // 5. End-to-end tracker behavior on dual-session Thursday (2026-11-19):
+        // orders aged 35s resend at 10:00 IST (regular), are blocked at 16:30 IST (gap),
+        // and resend at 18:30 IST (evening Muhurat).
+        let mut ctx = make_ctx();
+        ctx.calendar = Arc::new(cal);
+        for (h, mi, expect_resent) in [(10, 0, true), (16, 30, false), (18, 30, true)] {
+            let (ts_utc, ts_sod) = at(2026, 11, 19, h, mi);
+            let now_us = ts_utc * 1_000_000;
+            let mut oms = make_oms();
+            let mut snap = oms.snapshot_safety_state();
+            snap.active_orders.push(ManagedOrder {
+                order_id: format!("DUAL-{h:02}{mi:02}"),
+                correlation_id: format!("corr-dual-{h:02}{mi:02}"),
+                security_id: 13,
+                exchange_segment: ExchangeSegment::IdxI,
+                transaction_type: TransactionType::Buy,
+                order_type: OrderType::Limit,
+                product_type: ProductType::Intraday,
+                validity: OrderValidity::Day,
+                quantity: 1,
+                price: 100.0,
+                trigger_price: 0.0,
+                status: tickvault_common::order_types::OrderStatus::Pending,
+                traded_qty: 0,
+                avg_traded_price: 0.0,
+                lot_size: 1,
+                created_at_us: now_us - 35_000_000,
+                updated_at_us: now_us - 35_000_000,
+                needs_reconciliation: false,
+                modification_count: 0,
+            });
+            oms.restore_safety_state(&snap, u64::try_from(ts_utc).unwrap_or(0), true)
+                .expect("restore active order"); // APPROVED: test
+            let mut risk = make_risk();
+            let mut book = BookState::new();
+            let mut self_test = SelfTestState::new();
+            let mut t = tracker::OrderTracker::new();
+            drive_tracker_at(
+                &mut t,
+                &mut oms,
+                &mut risk,
+                &mut book,
+                &mut self_test,
+                &ctx,
+                now_us,
+                ts_sod,
+            )
+            .await;
+            let expected_orders = if expect_resent { 2 } else { 1 };
+            assert_eq!(
+                oms.all_orders().len(),
+                expected_orders,
+                "dual Thu {h:02}:{mi:02} expected_resent={expect_resent}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_wave44_ws_terminal_sublot_flags_needs_reconciliation_and_o_n_plus_m_boot() {
+        use tickvault_common::order_types::OrderStatus;
+        use tickvault_trading::safety_state::{
+            OmsSafetySnapshot, PositionSnapshotEntry, RiskSafetySnapshot,
+            SAFETY_STATE_SCHEMA_VERSION, SafetyLoadOutcome, TradingSafetyState,
+        };
+
+        // Part 1: WS terminal sub-lot remainder flags needs_reconciliation.
+        let mut oms = make_oms();
+        let id = oms
+            .place_order(PlaceOrderRequest {
+                security_id: 49_081,
+                exchange_segment: ExchangeSegment::NseFno,
+                transaction_type: TransactionType::Buy,
+                order_type: OrderType::Limit,
+                product_type: ProductType::Intraday,
+                validity: OrderValidity::Day,
+                quantity: 50,
+                price: 120.0,
+                trigger_price: 0.0,
+                lot_size: 25,
+                expiry_date: None,
+            })
+            .await
+            .expect("place order"); // APPROVED: test
+        let mut u: OrderUpdate = serde_json::from_str("{}").expect("default update"); // APPROVED: test
+        u.order_no = id.clone();
+        u.status = "CANCELLED".to_owned();
+        u.traded_qty = 35;
+        u.avg_traded_price = 120.0;
+        u.exchange = "NSE".to_owned();
+        u.segment = "D".to_owned();
+        let fill = oms.handle_order_update(&u).expect("valid").expect("1 lot");
+        assert_eq!(fill.fill_lots, 1);
+        assert!(
+            oms.order(&id).expect("tracked").needs_reconciliation,
+            "WS terminal sub-lot remainder must flag needs_reconciliation"
+        );
+
+        // Part 2: O(N + M) boot restore union over 500 disjoint risk positions
+        // and 500 disjoint active partially-filled orders (1,000 total keys).
+        let mut positions = Vec::with_capacity(500);
+        for sid in 1..=500u64 {
+            positions.push(PositionSnapshotEntry {
+                security_id: sid,
+                exchange_segment: ExchangeSegment::NseFno,
+                info: tickvault_trading::risk::PositionInfo {
+                    net_lots: 2,
+                    avg_entry_price: 100.0,
+                    realized_pnl: 0.0,
+                    lot_size: 25,
+                },
+                mark_price: Some(105.0),
+            });
+        }
+        let mut active_orders = Vec::with_capacity(500);
+        for sid in 501..=1_000u64 {
+            active_orders.push(ManagedOrder {
+                order_id: format!("BOOT-ORD-{sid}"),
+                correlation_id: format!("corr-{sid}"),
+                security_id: sid,
+                exchange_segment: ExchangeSegment::NseFno,
+                transaction_type: TransactionType::Buy,
+                order_type: OrderType::Limit,
+                product_type: ProductType::Intraday,
+                validity: OrderValidity::Day,
+                quantity: 50,
+                price: 100.0,
+                trigger_price: 0.0,
+                status: OrderStatus::PartTraded,
+                traded_qty: 25,
+                avg_traded_price: 100.0,
+                lot_size: 25,
+                created_at_us: 1_000,
+                updated_at_us: 1_000,
+                needs_reconciliation: false,
+                modification_count: 0,
+            });
+        }
+        let now_utc = chrono::Utc::now().timestamp();
+        let cal = make_ctx().calendar;
+        let epoch = reset_epoch_at(&cal, now_utc);
+        let state = TradingSafetyState {
+            schema_version: SAFETY_STATE_SCHEMA_VERSION,
+            ist_day_ordinal: ist_day_number(now_utc),
+            reset_epoch: epoch,
+            saved_at_epoch_secs: u64::try_from(now_utc).unwrap_or(0),
+            risk: RiskSafetySnapshot {
+                total_realized_pnl: 0.0,
+                halted: false,
+                halt_reason: None,
+                positions,
+                charges: Default::default(),
+            },
+            oms: OmsSafetySnapshot {
+                order_budget: make_oms().snapshot_safety_state().order_budget,
+                paper_order_counter: 1_001,
+                halt: None,
+                active_orders,
+                order_no_aliases: vec![],
+                multi_slice_correlations: vec![],
+                booked_baselines: vec![],
+            },
+        };
+
+        let mut boot_risk = make_risk();
+        let mut boot_oms = make_oms();
+        let mut boot_book = BookState::new();
+        let (ok, _) = apply_safety_boot_outcome(
+            SafetyLoadOutcome::Loaded(Box::new(state)),
+            &mut boot_risk,
+            &mut boot_oms,
+            &mut boot_book,
+            &cal,
+            now_utc,
+        );
+        assert!(ok, "boot restore must succeed");
+        assert_eq!(boot_book.mirror.len(), 500);
+        // 500 risk-only keys get baseline = +2; 500 active-order-only keys get baseline = -1.
+        assert_eq!(boot_book.restored_order_fold_baseline.len(), 1_000);
+        assert_eq!(
+            boot_book
+                .restored_order_fold_baseline
+                .get(&(1, ExchangeSegment::NseFno)),
+            Some(&2)
+        );
+        assert_eq!(
+            boot_book
+                .restored_order_fold_baseline
+                .get(&(501, ExchangeSegment::NseFno)),
+            Some(&-1)
+        );
+        let recon = local_reconcile_with_baseline(
+            &boot_oms,
+            &boot_risk,
+            &boot_book.mirror,
+            Some(&boot_book.restored_order_fold_baseline),
+            &mut ReconcileScratch::default(),
+        );
+        assert_eq!(
+            recon.divergences, 0,
+            "O(N+M) restored union baseline must reconcile cleanly with zero false divergences"
+        );
     }
 }

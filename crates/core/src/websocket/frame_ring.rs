@@ -181,19 +181,16 @@ pub struct FrameRingSpinStats {
     pub spin_nanos: u64,
 }
 
-/// Builds a ring holding at most `capacity` items, every slot allocated now.
-///
-/// # Panics
-///
-/// A capacity of zero is raised to one, preserving a non-rendezvous ring.
-#[must_use]
-pub fn frame_ring<T>(capacity: usize) -> (FrameRingSender<T>, FrameRingReceiver<T>) {
+fn build_frame_ring<T>(
+    capacity: usize,
+    gate: WakeGate,
+) -> (FrameRingSender<T>, FrameRingReceiver<T>) {
     let shared = Arc::new(Shared {
         queue: ConcurrentQueue::bounded(capacity.max(1)),
         // APPROVED: ring construction only. An empty Vec allocates nothing on rings without a discard handler.
         discard: Mutex::new(Vec::new()),
         notify: Notify::new(),
-        gate: WakeGate::new(),
+        gate,
         #[cfg(test)]
         notifies: AtomicUsize::new(0),
         #[cfg(test)]
@@ -212,6 +209,28 @@ pub fn frame_ring<T>(capacity: usize) -> (FrameRingSender<T>, FrameRingReceiver<
             spin_hit_streak: 0,
         },
     )
+}
+
+/// Builds a ring holding at most `capacity` items, every slot allocated now.
+///
+/// # Panics
+///
+/// A capacity of zero is raised to one, preserving a non-rendezvous ring.
+#[must_use]
+pub fn frame_ring<T>(capacity: usize) -> (FrameRingSender<T>, FrameRingReceiver<T>) {
+    build_frame_ring(capacity, WakeGate::new())
+}
+
+/// Builds a poll-only ring whose consumer polls exclusively with
+/// [`FrameRingReceiver::try_recv`] and never awaits [`FrameRingReceiver::recv`].
+///
+/// Because the consumer never parks on `Notify`, [`FrameRingSender::try_send`]
+/// short-circuits [`WakeGate::after_push`] before the `SeqCst` fence, saving a
+/// full memory barrier on every push. Calling [`FrameRingReceiver::recv`] on an
+/// empty poll-only ring trips a `debug_assert!` in debug/test builds.
+#[must_use]
+pub fn frame_ring_poll_only<T>(capacity: usize) -> (FrameRingSender<T>, FrameRingReceiver<T>) {
+    build_frame_ring(capacity, WakeGate::new_poll_only())
 }
 
 impl<T> FrameRingSender<T> {
@@ -547,6 +566,12 @@ impl<T> FrameRingReceiver<T> {
     #[must_use]
     pub fn is_busy_polling(&self) -> bool {
         self.shared.gate.is_busy_polling()
+    }
+
+    /// Whether this ring was constructed via [`frame_ring_poll_only`].
+    #[must_use]
+    pub fn is_poll_only(&self) -> bool {
+        self.shared.gate.is_poll_only()
     }
 
     /// The next item if one is queued now. O(1).
@@ -1565,5 +1590,43 @@ mod tests {
             budget
         ));
         assert!(!should_rearm_spin(true, Duration::ZERO, budget));
+    }
+
+    #[test]
+    fn test_frame_ring_poll_only_and_is_poll_only_deliver_with_zero_notifies() {
+        let (_wake_tx, wake_rx) = frame_ring::<u32>(4);
+        assert!(!wake_rx.is_poll_only());
+
+        let (tx, mut rx) = frame_ring_poll_only::<u32>(4);
+        assert!(rx.is_poll_only());
+        assert!(rx.is_busy_polling());
+        for i in 0..4 {
+            tx.try_send(i).expect("room");
+        }
+        assert_eq!(tx.try_send(4), Err(FrameRingTrySendError::Full(4)));
+        assert_eq!(
+            rx.shared.notifies.load(Ordering::Relaxed),
+            0,
+            "poll-only try_send must never touch Notify"
+        );
+        for i in 0..4 {
+            assert_eq!(rx.try_recv(), Some(i));
+        }
+        assert_eq!(rx.try_recv(), None);
+        drop(tx);
+        assert!(rx.shared.gate.senders_gone());
+        assert_eq!(rx.shared.notifies.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "before_sleep called on a poll-only WakeGate")]
+    fn test_frame_ring_poll_only_empty_recv_trips_debug_assert() {
+        let (_tx, mut rx) = frame_ring_poll_only::<u32>(4);
+        let counter = Arc::new(CountingWaker(std::sync::atomic::AtomicUsize::new(0)));
+        let waker = std::task::Waker::from(counter);
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut fut = std::pin::pin!(rx.recv());
+        let _ = fut.as_mut().poll(&mut cx);
     }
 }

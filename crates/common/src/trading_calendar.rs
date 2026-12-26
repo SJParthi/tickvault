@@ -131,7 +131,28 @@ impl TradingCalendar {
             mock_trading_names.insert(date, entry.name.clone());
         }
 
-        let holiday_years: HashSet<i32> = holidays.iter().map(Datelike::year).collect();
+        // NSE publishes ~14-15 annual holidays per calendar year (matching
+        // `nse_holiday_calendar_guard::MIN_CURRENT_YEAR_HOLIDAYS = 10`). When
+        // at least one configured year carries a full annual circular (>= 10
+        // entries), require a year to reach that floor before counting it as
+        // covered — so a single stray/preview holiday in a future year cannot
+        // falsely extend `coverage_end_date` past a fully-populated year and
+        // silence the staleness watchdog. Small synthetic test calendars where
+        // no year has >= 10 entries keep every listed year.
+        const MIN_FULL_YEAR_HOLIDAYS: usize = 10;
+        let mut year_counts: HashMap<i32, usize> = HashMap::new();
+        for d in &holidays {
+            *year_counts.entry(d.year()).or_insert(0) += 1;
+        }
+        let has_full_year = year_counts
+            .values()
+            .any(|&count| count >= MIN_FULL_YEAR_HOLIDAYS);
+        let holiday_years: HashSet<i32> = year_counts
+            .into_iter()
+            .filter_map(|(year, count)| {
+                (!has_full_year || count >= MIN_FULL_YEAR_HOLIDAYS).then_some(year)
+            })
+            .collect();
         let coverage_start_year = holiday_years.iter().copied().min();
         let coverage_end_date = holiday_years
             .iter()
@@ -356,14 +377,20 @@ impl TradingCalendar {
     }
 
     /// Last calendar date this holiday calendar vouches for: December 31 of
-    /// the NEWEST year among the configured `nse_holidays` entries.
+    /// the NEWEST covered year among the configured `nse_holidays` entries.
     ///
-    /// NSE publishes its trading-holiday circular per CALENDAR YEAR, so a
-    /// calendar whose newest listed holiday is in year Y is authoritative
-    /// through Y-12-31 — after that, `is_holiday()` (a bare set lookup with
-    /// no year bound) silently treats every un-listed weekday holiday as a
-    /// trading day. Muhurat + mock dates are deliberately EXCLUDED: only
-    /// `nse_holidays` drives the safety-critical `is_trading_day()` gate.
+    /// NSE publishes its trading-holiday circular per CALENDAR YEAR (~14–15
+    /// holidays), so once at least one configured year has a full annual list
+    /// (`>= 10` holidays, matching `MIN_FULL_YEAR_HOLIDAYS`), a year only
+    /// counts as covered once it reaches that `>= 10`-holiday floor — a stray
+    /// or preview holiday in a newer year cannot falsely extend
+    /// `coverage_end_date` past a fully-populated year and silence the
+    /// staleness watchdog (small synthetic calendars with `< 10` holidays in
+    /// every year keep every listed year). After `Y-12-31`, `is_holiday()` (a
+    /// bare set lookup with no year bound) would silently treat every
+    /// un-listed weekday holiday as a trading day. Muhurat + mock dates are
+    /// deliberately EXCLUDED: only `nse_holidays` drives the safety-critical
+    /// `is_trading_day()` gate.
     ///
     /// Returns `None` when the holiday list is empty (pathological — the
     /// config guards in `crates/common/tests/` prevent it in prod; callers
@@ -2024,5 +2051,77 @@ mod tests {
         });
         let full_cal = TradingCalendar::from_config(&gap_cfg).unwrap();
         assert!(full_cal.covers_year_range(ymd(2025, 1, 1), ymd(2027, 12, 31)));
+    }
+
+    #[test]
+    fn test_wave44_stray_future_holiday_does_not_extend_coverage_end_date() {
+        let mut cfg = make_test_config();
+        // Populate a full 2026 annual circular (>= 10 weekday holidays).
+        cfg.nse_holidays = [
+            "2026-01-26",
+            "2026-03-03",
+            "2026-03-26",
+            "2026-03-31",
+            "2026-04-03",
+            "2026-04-14",
+            "2026-05-01",
+            "2026-05-28",
+            "2026-06-26",
+            "2026-09-14",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, d)| NseHolidayEntry {
+            date: d.to_string(),
+            name: format!("2026 Holiday {i}"),
+        })
+        .collect();
+
+        // Adding a single stray holiday in 2027 must NOT extend coverage_end_date
+        // past 2026-12-31, while still marking 2027-01-26 itself as a holiday.
+        cfg.nse_holidays.push(NseHolidayEntry {
+            date: "2027-01-26".to_string(),
+            name: "Stray Republic Day 2027".to_string(),
+        });
+        let cal_stray = TradingCalendar::from_config(&cfg).unwrap();
+        assert_eq!(cal_stray.coverage_end_date(), Some(ymd(2026, 12, 31)));
+        assert!(cal_stray.covers_year(ymd(2026, 6, 1)));
+        assert!(!cal_stray.covers_year(ymd(2027, 6, 1)));
+        assert!(cal_stray.is_holiday(ymd(2027, 1, 26)));
+
+        // At 9 holidays in 2027 (one below the >= 10 full-year floor), coverage
+        // MUST STILL remain at 2026-12-31.
+        for (i, d) in [
+            "2027-03-10",
+            "2027-03-22",
+            "2027-03-26",
+            "2027-04-14",
+            "2027-04-15",
+            "2027-04-19",
+            "2027-05-17",
+            "2027-06-16",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            cfg.nse_holidays.push(NseHolidayEntry {
+                date: d.to_string(),
+                name: format!("2027 Holiday {i}"),
+            });
+        }
+        let cal_nine = TradingCalendar::from_config(&cfg).unwrap();
+        assert_eq!(cal_nine.coverage_end_date(), Some(ymd(2026, 12, 31)));
+        assert!(!cal_nine.covers_year(ymd(2027, 6, 1)));
+
+        // Adding the 10th holiday reaches the >= 10 full-year floor and extends
+        // coverage to 2027-12-31.
+        cfg.nse_holidays.push(NseHolidayEntry {
+            date: "2027-10-29".to_string(),
+            name: "2027 Holiday 9".to_string(),
+        });
+        let cal_full = TradingCalendar::from_config(&cfg).unwrap();
+        assert_eq!(cal_full.coverage_end_date(), Some(ymd(2027, 12, 31)));
+        assert!(cal_full.covers_year(ymd(2027, 6, 1)));
+        assert!(cal_full.covers_year_range(ymd(2026, 1, 1), ymd(2027, 12, 31)));
     }
 }

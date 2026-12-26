@@ -164,6 +164,26 @@ pub async fn get_quote(
         return cached_json_response(body, "hit");
     }
 
+    // O(1) striped single-flight: coalesce concurrent cache-miss stampedes for
+    // the same (security_id, segment) key so only one QuestDB query runs while
+    // unrelated instruments proceed across the remaining stripes. Bound stripe
+    // lock acquisition so saturated stripes fall back to direct queries rather
+    // than cascading past the router timeout.
+    let flight = tokio::time::timeout(
+        Duration::from_secs(QUESTDB_QUOTE_TIMEOUT_SECS),
+        state.quote_refresh_stripe(cache_key.0, cache_key.1).lock(),
+    )
+    .await
+    .ok();
+    if let Some(body) = state.quote_cache().get(cache_key) {
+        drop(flight);
+        metrics::counter!("tv_api_cache_hits_total", "endpoint" => "quote").increment(1);
+        if body == QUOTE_MISS_CACHED_BODY {
+            return not_found();
+        }
+        return cached_json_response(body, "hit");
+    }
+
     let cfg = state.questdb_config();
     let base_url = format!("http://{}:{}", cfg.host, cfg.http_port);
     let client = state.questdb_http_client();
@@ -171,18 +191,24 @@ pub async fn get_quote(
     match query_latest_ticks(client, &base_url, security_id, segment_code).await {
         Ok(mut rows) if rows.len() == 1 => {
             let Some(quote) = rows.pop() else {
+                drop(flight);
                 return internal_error();
             };
             match serde_json::to_string(&quote) {
                 Ok(body) => {
                     // Cache ONLY the 200 body (see handler docs).
                     state.quote_cache().put(cache_key, body.clone());
+                    drop(flight);
                     cached_json_response(body, "miss")
                 }
-                Err(_) => internal_error(),
+                Err(_) => {
+                    drop(flight);
+                    internal_error()
+                }
             }
         }
         Ok(rows) if rows.len() > 1 => {
+            drop(flight);
             // Only reachable without `?segment=`: with one, the query returns
             // at most one row per (security_id, segment).
             let segments: Vec<&str> = rows.iter().map(|q| q.segment.as_str()).collect();
@@ -202,9 +228,13 @@ pub async fn get_quote(
             state
                 .quote_cache()
                 .put(cache_key, QUOTE_MISS_CACHED_BODY.to_string());
+            drop(flight);
             not_found()
         }
         Err(failure) => {
+            // Release the stripe BEFORE the reachability probe so a slow
+            // QuestDB query never holds the stripe across two sequential 3s calls.
+            drop(flight);
             // The query failed. Only a missing table means "no ticks"; a slow
             // or failing database is not evidence that the id has none
             // (2026-12-24: a timeout was answered 404 until then).
@@ -1574,5 +1604,184 @@ mod tests {
                 "{status_line} missing table must still map to NoTable"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_wave44_get_quote_striped_single_flight_coalesces_concurrent_misses() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn start_counting_delayed_server(
+            body: &'static str,
+        ) -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind counting mock");
+            let port = listener.local_addr().expect("addr").port();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_bg = Arc::clone(&hits);
+            let handle = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let hits_conn = Arc::clone(&hits_bg);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let _ = stream.read(&mut buf).await;
+                        hits_conn.fetch_add(1, Ordering::SeqCst);
+                        // Hold the first flight open long enough for all concurrent
+                        // callers to queue behind the stripe mutex.
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            (port, hits, handle)
+        }
+
+        // 1. Concurrent 200 stampede: 8 callers -> exactly 1 QuestDB round-trip, 1 miss + 7 hits.
+        let body_200 = r#"{"dataset":[[55555,"dhan","NSE_EQ",245.5,10,1000,0,240.0,250.0,239.0,244.0,"2026-12-26T09:15:00.000000Z"]]}"#;
+        let (port_200, hits_200, srv_200) = start_counting_delayed_server(body_200).await;
+        let state_200 = mock_state(port_200);
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let st = state_200.clone();
+            tasks.push(tokio::spawn(async move {
+                get_quote(
+                    State(st),
+                    Path(55555),
+                    Query(QuoteParams {
+                        segment: Some("NSE_EQ".to_string()),
+                    }),
+                )
+                .await
+                .into_response()
+            }));
+        }
+        let mut miss_count = 0usize;
+        let mut hit_count = 0usize;
+        for t in tasks {
+            let resp = t.await.expect("task join");
+            assert_eq!(resp.status(), StatusCode::OK);
+            match resp
+                .headers()
+                .get(crate::response_cache::CACHE_MARKER_HEADER)
+                .and_then(|v| v.to_str().ok())
+            {
+                Some("miss") => miss_count += 1,
+                Some("hit") => hit_count += 1,
+                other => panic!("unexpected cache marker: {other:?}"),
+            }
+        }
+        assert_eq!(
+            hits_200.load(Ordering::SeqCst),
+            1,
+            "striped single-flight must coalesce 8 concurrent 200 misses into 1 QuestDB query"
+        );
+        assert_eq!(miss_count, 1);
+        assert_eq!(hit_count, 7);
+        srv_200.abort();
+
+        // 2. Concurrent 404 miss stampede: 8 callers -> exactly 1 QuestDB round-trip, all 404.
+        let (port_404, hits_404, srv_404) =
+            start_counting_delayed_server(r#"{"dataset":[]}"#).await;
+        let state_404 = mock_state(port_404);
+        let mut tasks_404 = Vec::new();
+        for _ in 0..8 {
+            let st = state_404.clone();
+            tasks_404.push(tokio::spawn(async move {
+                get_quote(State(st), Path(88888), no_segment())
+                    .await
+                    .into_response()
+            }));
+        }
+        for t in tasks_404 {
+            let resp = t.await.expect("task join");
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        }
+        assert_eq!(
+            hits_404.load(Ordering::SeqCst),
+            1,
+            "striped single-flight must coalesce 8 concurrent 404 misses into 1 QuestDB query"
+        );
+        srv_404.abort();
+    }
+
+    #[tokio::test]
+    async fn test_wave44_get_quote_drops_stripe_before_reachability_and_bounds_lock_wait() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. When query_latest_ticks fails (e.g. 500) and check_questdb_reachable
+        //    stalls, the stripe mutex MUST already be released BEFORE
+        //    check_questdb_reachable runs.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (probe_entered_tx, probe_entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (probe_release_tx, probe_release_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            // Request 1: query_latest_ticks -> immediate 500 failure.
+            let (mut s1, _) = listener.accept().await.expect("accept query");
+            let mut buf = [0u8; 2048];
+            let _ = s1.read(&mut buf).await;
+            let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+            let _ = s1.write_all(resp.as_bytes()).await;
+            let _ = s1.shutdown().await;
+
+            // Request 2: check_questdb_reachable -> signal test, wait for release.
+            let (mut s2, _) = listener.accept().await.expect("accept probe");
+            let _ = s2.read(&mut buf).await;
+            let _ = probe_entered_tx.send(());
+            let _ = probe_release_rx.await;
+            let ok = "HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"dataset\":[]}";
+            let _ = s2.write_all(ok.as_bytes()).await;
+            let _ = s2.shutdown().await;
+        });
+
+        let state = mock_state(port);
+        let state_bg = state.clone();
+        let req = tokio::spawn(async move {
+            get_quote(State(state_bg), Path(77777), no_segment())
+                .await
+                .into_response()
+        });
+        probe_entered_rx
+            .await
+            .expect("handler should enter check_questdb_reachable");
+        assert!(
+            state
+                .quote_refresh_stripe(77777, QUOTE_SEGMENT_UNSPECIFIED)
+                .try_lock()
+                .is_ok(),
+            "stripe must be dropped BEFORE check_questdb_reachable runs"
+        );
+        let _ = probe_release_tx.send(());
+        let resp = req.await.expect("join");
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        srv.abort();
+
+        // 2. When a stripe is held past QUESTDB_QUOTE_TIMEOUT_SECS, get_quote
+        //    bounds lock acquisition and falls back to direct query_latest_ticks.
+        let body = r#"{"dataset":[[99991,"dhan","NSE_EQ",123.5,10,100,0,120.0,125.0,119.0,122.0,"2026-12-26T09:15:00.000000Z"]]}"#;
+        let base_url = start_mock_server(body).await;
+        let state_sat = mock_state(port_of(&base_url));
+        let _held = state_sat
+            .quote_refresh_stripe(99991, QUOTE_SEGMENT_UNSPECIFIED)
+            .lock()
+            .await;
+        let started = tokio::time::Instant::now();
+        let fallback_resp = get_quote(State(state_sat.clone()), Path(99991), no_segment())
+            .await
+            .into_response();
+        assert_eq!(fallback_resp.status(), StatusCode::OK);
+        assert!(
+            started.elapsed() < Duration::from_secs(QUESTDB_QUOTE_TIMEOUT_SECS + 3),
+            "stripe timeout fallback must complete promptly without cascading"
+        );
     }
 }

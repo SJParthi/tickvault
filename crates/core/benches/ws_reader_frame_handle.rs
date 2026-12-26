@@ -62,10 +62,22 @@ use tickvault_storage::ws_frame_spill::{
     AppendOutcome, WalEndpoint, WsFrameSpill, WsType, next_frame_seq, receipt_nanos_from,
 };
 
+#[allow(dead_code)] // APPROVED: shared tail-gate helper — only BatchedGate is used here
+#[path = "support/batched_tail_gate.rs"]
+mod batched_tail_gate;
 #[path = "support/tail_gate.rs"]
 mod tail_gate;
 
 const BUDGET_KEY: &str = "ws_reader_frame_handle";
+const CLASSIFY_BATCH_CALLS: usize = 128;
+const CLASSIFY_BATCH_SAMPLES: usize = 20_000;
+/// Sub-stage batched tail-gate shape for `wal_append` and `ring_push`:
+/// 64 calls per sample × 4,096 samples = 262,144 calls, draining once every
+/// `SUBSTAGE_DRAIN_EVERY` (32,768 < `RING_SLOTS` 65,536 < `SPILL_CHANNEL_CAPACITY` 524,288)
+/// so only 0.195% of samples pay the drain (strictly above p99).
+const SUBSTAGE_BATCH_CALLS: usize = 64;
+const SUBSTAGE_BATCH_SAMPLES: usize = 4_096;
+const SUBSTAGE_DRAIN_EVERY: u64 = 32_768;
 
 /// Ring slots, same order as `FRAME_RING_CAPACITY`.
 const RING_SLOTS: usize = 65_536;
@@ -255,107 +267,178 @@ fn bench_full_frame_handle(c: &mut Criterion) {
 }
 
 fn ws_reader_tail_gate() -> Result<(), String> {
-    let mut gate = tail_gate::Gate::new("ws_reader", BUDGET_KEY)?;
     let frame = quote_frame();
+    let mut failures = Vec::new();
 
-    gate.case("classify_frame", |_| {
-        matches!(
-            black_box(classify_frame(
-                black_box(DhanEndpointType::MainFeed),
-                black_box(&frame),
-            )),
-            FrameClass::Data
-        )
-    });
+    match batched_tail_gate::BatchedGate::new("ws_reader", "ws_reader_classify_frame") {
+        Ok(mut classify_gate) => {
+            classify_gate.case(
+                "classify_frame",
+                CLASSIFY_BATCH_CALLS,
+                CLASSIFY_BATCH_SAMPLES,
+                |_| {
+                    matches!(
+                        black_box(classify_frame(
+                            black_box(DhanEndpointType::MainFeed),
+                            black_box(&frame),
+                        )),
+                        FrameClass::Data
+                    )
+                },
+            );
+            if let Err(err) = classify_gate.finish() {
+                failures.push(err);
+            }
+        }
+        Err(err) => failures.push(err),
+    }
 
-    gate.case("receipt_stamp", |_| {
-        black_box(receipt_nanos_from(Instant::now())) > 0
-    });
+    match batched_tail_gate::BatchedGate::new("ws_reader", "ws_reader_receipt_stamp") {
+        Ok(mut receipt_gate) => {
+            receipt_gate.case(
+                "receipt_stamp",
+                CLASSIFY_BATCH_CALLS,
+                CLASSIFY_BATCH_SAMPLES,
+                |_| black_box(receipt_nanos_from(Instant::now())) > 0,
+            );
+            if let Err(err) = receipt_gate.finish() {
+                failures.push(err);
+            }
+        }
+        Err(err) => failures.push(err),
+    }
 
-    gate.case("next_frame_seq", |_| black_box(next_frame_seq()) > 0);
+    match batched_tail_gate::BatchedGate::new("ws_reader", "ws_reader_next_frame_seq") {
+        Ok(mut seq_gate) => {
+            seq_gate.case(
+                "next_frame_seq",
+                CLASSIFY_BATCH_CALLS,
+                CLASSIFY_BATCH_SAMPLES,
+                |_| black_box(next_frame_seq()) > 0,
+            );
+            if let Err(err) = seq_gate.finish() {
+                failures.push(err);
+            }
+        }
+        Err(err) => failures.push(err),
+    }
 
-    {
-        let tmp = TempDirGuard::new("tail_append");
-        let spill = WsFrameSpill::new(&tmp.path).map_err(|e| format!("WsFrameSpill::new: {e}"))?;
-        let mut seq = 1_u64 << 40;
-        // Drain WAL once every BATCH (512) frames (0.2% of samples, strictly
-        // above p99 rank 198,000 of 200,000) so the bounded channel never fills.
-        gate.case("wal_append", |n| {
-            seq += 1 << 16;
-            let outcome = black_box(spill.append_with_seq_at(
+    match batched_tail_gate::BatchedGate::new("ws_reader", "ws_reader_wal_append") {
+        Ok(mut wal_gate) => {
+            let tmp = TempDirGuard::new("tail_append");
+            let spill =
+                WsFrameSpill::new(&tmp.path).map_err(|e| format!("WsFrameSpill::new: {e}"))?;
+            let mut seq = 1_u64 << 40;
+            // Drain WAL once every SUBSTAGE_DRAIN_EVERY (32,768) frames (0.195% of
+            // samples, strictly above p99) so the bounded channel (524,288) never fills.
+            wal_gate.case(
+                "wal_append",
+                SUBSTAGE_BATCH_CALLS,
+                SUBSTAGE_BATCH_SAMPLES,
+                |n| {
+                    seq += 1 << 16;
+                    let outcome = black_box(spill.append_with_seq_at(
+                        WsType::LiveFeed,
+                        frame.clone(),
+                        seq,
+                        1_700_000_000_000_000_000,
+                        WalEndpoint::MainFeed,
+                    ));
+                    if (n + 1) % SUBSTAGE_DRAIN_EVERY == 0 {
+                        wait_wal_empty(&spill);
+                    }
+                    matches!(outcome, AppendOutcome::Spilled)
+                },
+            );
+            wait_wal_empty(&spill);
+            if let Err(err) = wal_gate.finish() {
+                failures.push(err);
+            }
+        }
+        Err(err) => failures.push(err),
+    }
+
+    match batched_tail_gate::BatchedGate::new("ws_reader", "ws_reader_ring_push") {
+        Ok(mut ring_gate) => {
+            let (tx, mut rx) = frame_ring::<CapturedFrame>(RING_SLOTS);
+            let budget = RingByteBudget::with_slot_cap(1 << 30, RING_SLOTS);
+            let base = Instant::now();
+            ring_gate.case(
+                "ring_push",
+                SUBSTAGE_BATCH_CALLS,
+                SUBSTAGE_BATCH_SAMPLES,
+                |n| {
+                    let pushed = tx.try_send(CapturedFrame {
+                        seq: n,
+                        endpoint: DhanEndpointType::MainFeed,
+                        connection_index: 0,
+                        received_at: base,
+                        received_at_nanos: 0,
+                        wal_backed: true,
+                        bytes: frame.clone(),
+                    });
+                    let ok = black_box(pushed.is_ok());
+                    if (n + 1) % SUBSTAGE_DRAIN_EVERY == 0 {
+                        drain_ring(&mut rx, &budget);
+                    }
+                    ok
+                },
+            );
+            drain_ring(&mut rx, &budget);
+            if let Err(err) = ring_gate.finish() {
+                failures.push(err);
+            }
+        }
+        Err(err) => failures.push(err),
+    }
+
+    match tail_gate::Gate::new("ws_reader", BUDGET_KEY) {
+        Ok(mut full_gate) => {
+            let tmp = TempDirGuard::new("tail_full");
+            let spill = Arc::new(
+                WsFrameSpill::new(&tmp.path).map_err(|e| format!("WsFrameSpill::new: {e}"))?,
+            );
+            let (tx, mut rx) = frame_ring::<CapturedFrame>(RING_SLOTS);
+            let budget = Arc::new(RingByteBudget::with_slot_cap(1 << 30, RING_SLOTS));
+            let sink = WalRingSink::new(
+                Arc::clone(&spill),
+                tx,
+                Arc::clone(&budget),
                 WsType::LiveFeed,
-                frame.clone(),
-                seq,
-                1_700_000_000_000_000_000,
-                WalEndpoint::MainFeed,
-            ));
-            if (n + 1) % BATCH == 0 {
-                wait_wal_empty(&spill);
-            }
-            matches!(outcome, AppendOutcome::Spilled)
-        });
-        wait_wal_empty(&spill);
-    }
-
-    {
-        let (tx, mut rx) = frame_ring::<CapturedFrame>(RING_SLOTS);
-        let budget = RingByteBudget::with_slot_cap(1 << 30, RING_SLOTS);
-        let base = Instant::now();
-        gate.case("ring_push", |n| {
-            let pushed = tx.try_send(CapturedFrame {
-                seq: n,
+                DhanEndpointType::MainFeed,
+                0,
+            );
+            let slot = ConnectionSlot {
+                account: DhanAccount::Primary,
                 endpoint: DhanEndpointType::MainFeed,
-                connection_index: 0,
-                received_at: base,
-                received_at_nanos: 0,
-                wal_backed: true,
-                bytes: frame.clone(),
+                pool_index: 0,
+                global_index: 0,
+            };
+            let base = Instant::now();
+            full_gate.case("frame_handle_ns", |n| {
+                let class = classify_frame(DhanEndpointType::MainFeed, black_box(&frame));
+                note_depth200_frame(slot, &frame, base);
+                let outcome = black_box(sink.accept(frame.clone()));
+                if (n + 1) % BATCH == 0 {
+                    drain_ring(&mut rx, &budget);
+                    wait_wal_empty(&spill);
+                }
+                matches!(class, FrameClass::Data) && matches!(outcome, FrameSinkOutcome::Captured)
             });
-            let ok = black_box(pushed.is_ok());
-            if (n + 1) % BATCH == 0 {
-                drain_ring(&mut rx, &budget);
+            drain_ring(&mut rx, &budget);
+            wait_wal_empty(&spill);
+            if let Err(err) = full_gate.finish() {
+                failures.push(err);
             }
-            ok
-        });
-        drain_ring(&mut rx, &budget);
+        }
+        Err(err) => failures.push(err),
     }
 
-    {
-        let tmp = TempDirGuard::new("tail_full");
-        let spill =
-            Arc::new(WsFrameSpill::new(&tmp.path).map_err(|e| format!("WsFrameSpill::new: {e}"))?);
-        let (tx, mut rx) = frame_ring::<CapturedFrame>(RING_SLOTS);
-        let budget = Arc::new(RingByteBudget::with_slot_cap(1 << 30, RING_SLOTS));
-        let sink = WalRingSink::new(
-            Arc::clone(&spill),
-            tx,
-            Arc::clone(&budget),
-            WsType::LiveFeed,
-            DhanEndpointType::MainFeed,
-            0,
-        );
-        let slot = ConnectionSlot {
-            account: DhanAccount::Primary,
-            endpoint: DhanEndpointType::MainFeed,
-            pool_index: 0,
-            global_index: 0,
-        };
-        let base = Instant::now();
-        gate.case("frame_handle_ns", |n| {
-            let class = classify_frame(DhanEndpointType::MainFeed, black_box(&frame));
-            note_depth200_frame(slot, &frame, base);
-            let outcome = black_box(sink.accept(frame.clone()));
-            if (n + 1) % BATCH == 0 {
-                drain_ring(&mut rx, &budget);
-                wait_wal_empty(&spill);
-            }
-            matches!(class, FrameClass::Data) && matches!(outcome, FrameSinkOutcome::Captured)
-        });
-        drain_ring(&mut rx, &budget);
-        wait_wal_empty(&spill);
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
     }
-
-    gate.finish()
 }
 
 criterion_group!(

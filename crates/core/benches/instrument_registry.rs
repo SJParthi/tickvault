@@ -72,17 +72,42 @@ fn bench_registry_contains(c: &mut Criterion) {
 
 fn instrument_registry_tail_gate() -> Result<(), String> {
     let registry = build_registry(5000);
-    let mut gate = batched_tail_gate::BatchedGate::new("registry", BUDGET_KEY)?;
-    gate.case("get_hit", BATCH_CALLS, BATCH_SAMPLES, |_| {
-        black_box(registry.get_with_segment(black_box(10050), ExchangeSegment::IdxI)).is_some()
-    });
-    gate.case("get_miss", BATCH_CALLS, BATCH_SAMPLES, |_| {
-        black_box(registry.get_with_segment(black_box(99999), ExchangeSegment::IdxI)).is_none()
-    });
-    gate.case("contains_hit", BATCH_CALLS, BATCH_SAMPLES, |_| {
-        black_box(registry.contains_with_segment(black_box(10050), ExchangeSegment::IdxI))
-    });
-    gate.finish()
+    let mut failures = Vec::new();
+
+    match batched_tail_gate::BatchedGate::new("registry", BUDGET_KEY) {
+        Ok(mut gate) => {
+            gate.case("get_hit", BATCH_CALLS, BATCH_SAMPLES, |_| {
+                black_box(registry.get_with_segment(black_box(10050), ExchangeSegment::IdxI))
+                    .is_some()
+            });
+            gate.case("get_miss", BATCH_CALLS, BATCH_SAMPLES, |_| {
+                black_box(registry.get_with_segment(black_box(99999), ExchangeSegment::IdxI))
+                    .is_none()
+            });
+            if let Err(err) = gate.finish() {
+                failures.push(err);
+            }
+        }
+        Err(err) => failures.push(err),
+    }
+
+    match batched_tail_gate::BatchedGate::new("registry", "registry_contains_hit") {
+        Ok(mut contains_gate) => {
+            contains_gate.case("contains_hit", BATCH_CALLS, BATCH_SAMPLES, |_| {
+                black_box(registry.contains_with_segment(black_box(10050), ExchangeSegment::IdxI))
+            });
+            if let Err(err) = contains_gate.finish() {
+                failures.push(err);
+            }
+        }
+        Err(err) => failures.push(err),
+    }
+
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
 }
 
 criterion_group!(

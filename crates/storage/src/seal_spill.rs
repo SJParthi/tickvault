@@ -2413,10 +2413,34 @@ fn same_file(a: &File, b: &File) -> bool {
     }
 }
 
+/// Atomically renames `from` to `to` without overwriting an existing entry
+/// (`RENAME_NOREPLACE` via `rustix::fs::renameat_with`, falling back to
+/// `hard_link` + `remove_file` on filesystems/platforms without `NOREPLACE`).
+/// Returns `ErrorKind::AlreadyExists` if `to` already exists (including as a
+/// dangling symlink). Wave 44 M2.
+pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            Err(
+                rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::INVAL,
+            ) => {}
+            Err(err) => return Err(std::io::Error::from(err)),
+        }
+    }
+    std::fs::hard_link(from, to)?;
+    std::fs::remove_file(from)?;
+    Ok(())
+}
+
 /// Move a spill file whose tail is torn to `<name>.<n>` in the same
 /// directory, the collision-suffix form the boot drain and the mid-session
 /// replay both read as a spill file (audit PR15).
 ///
+/// Uses atomic `RENAME_NOREPLACE` + `sync_directory` so a concurrent rename
+/// can never clobber an existing set-aside file or symlink (Wave 44 M2).
 /// Returns the new path, or the rename error. Bounded at 10,000 probes, the
 /// same bound as the drain's own collision naming.
 fn set_aside_torn_file(path: &Path) -> std::io::Result<PathBuf> {
@@ -2427,9 +2451,16 @@ fn set_aside_torn_file(path: &Path) -> std::io::Result<PathBuf> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     for suffix in 1..10_000u32 {
         let candidate = dir.join(format!("{name}.{suffix}"));
-        if !candidate.exists() {
-            std::fs::rename(path, &candidate)?;
-            return Ok(candidate);
+        if std::fs::symlink_metadata(&candidate).is_ok() {
+            continue;
+        }
+        match rename_noreplace(path, &candidate) {
+            Ok(()) => {
+                sync_directory(dir)?;
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
         }
     }
     Err(std::io::Error::other(
@@ -6604,5 +6635,30 @@ mod pr41c_tests {
             "next append must fstat (nlink == 0) and reopen a fresh linked file for s4"
         );
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn test_rename_noreplace_preserves_existing_destination() {
+        let dir = std::env::temp_dir().join(format!(
+            "tv-seal-noreplace-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let src = dir.join("src.bin");
+        let dst = dir.join("dst.bin");
+        std::fs::write(&src, b"new-data").expect("write src");
+        std::fs::write(&dst, b"existing-data").expect("write dst");
+        let err = rename_noreplace(&src, &dst).expect_err("must not overwrite existing dst");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&dst).expect("dst intact"), b"existing-data");
+        assert_eq!(std::fs::read(&src).expect("src intact"), b"new-data");
+
+        let free = dir.join("free.bin");
+        rename_noreplace(&src, &free).expect("move to free path");
+        assert!(!src.exists());
+        assert_eq!(std::fs::read(&free).expect("moved"), b"new-data");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

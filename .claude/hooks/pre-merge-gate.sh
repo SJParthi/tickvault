@@ -13,9 +13,15 @@ set -uo pipefail
 INPUT=$(cat)
 COMMAND=$(echo "$INPUT" | jq -r '.tool_input.command // empty')
 
-# Gate: gh pr merge OR gh api calls that hit /pulls/*/merge endpoint
-IS_GH_PR_MERGE=$(echo "$COMMAND" | grep -cE '^\s*gh\s+pr\s+merge' || true)
-IS_GH_API_MERGE=$(echo "$COMMAND" | grep -cE 'gh\s+api.*pulls/[0-9]+/merge' || true)
+# Gate: gh pr merge OR gh api calls that hit /pulls/*/merge or GraphQL mergePullRequest
+WRAP_PREFIX='((([^[:space:]]*/)|\\)?(env|command|exec)([[:space:]]+(-[uCa][[:space:]]*("[^"]*"|'\''[^'\'']*'\''|[^[:space:]]+)|--[a-z-]+(=("[^"]*"|'\''[^'\'']*'\''|[^[:space:]]+))?|-[A-Za-z]+|--))*[[:space:]]+|[A-Za-z_][A-Za-z0-9_]*=("[^"]*"|'\''[^'\'']*'\''|[^[:space:]"'\'']+)*[[:space:]]+)*(([^[:space:]]*/)|\\)?'
+CMD_PREFIX="(^|[;&|({])[[:space:]]*${WRAP_PREFIX}"
+IS_GH_PR_MERGE=$(echo "$COMMAND" | grep -cE "${CMD_PREFIX}gh[[:space:]]+pr[[:space:]]+merge([[:space:];&|)}]|\$)" || true)
+IS_GH_API_CMD=$(echo "$COMMAND" | grep -cE "${CMD_PREFIX}gh[[:space:]]+api([[:space:];&|)}]|\$)" || true)
+IS_GH_API_MERGE=0
+if [ "$IS_GH_API_CMD" -gt 0 ] && echo "$COMMAND" | grep -qE '(pulls/[0-9]+/merge|([^A-Za-z0-9_]|^)mergePullRequest([^A-Za-z0-9_]|$))'; then
+  IS_GH_API_MERGE=1
+fi
 
 if [ "$IS_GH_PR_MERGE" -eq 0 ] && [ "$IS_GH_API_MERGE" -eq 0 ]; then
   exit 0
@@ -51,8 +57,41 @@ fi
 
 # ─────────────────────────────────────────────
 # EARLY EXIT: Allow --auto (GitHub enforces CI)
+# Strip heredoc bodies, quoted strings, and --body/-b/--subject/-t values so
+# `--auto` inside a PR subject or body never bypasses Gate 3.
 # ─────────────────────────────────────────────
-if echo "$COMMAND" | grep -q '\-\-auto'; then
+STRIPPED_CMD=""
+HEREDOC_DELIM=""
+HEREDOC_STRIP_TABS=0
+_tab=$'\t'
+_hd_re='<<(-?)[[:space:]]*(\\?|['"'"'"])([A-Za-z0-9_.-]+)['"'"'"]?'
+while IFS= read -r _line; do
+  if [ -n "$HEREDOC_DELIM" ]; then
+    if [ "$_line" = "$HEREDOC_DELIM" ] || { [ "$HEREDOC_STRIP_TABS" -eq 1 ] && [ "${_line#"${_line%%[!$_tab]*}"}" = "$HEREDOC_DELIM" ]; }; then
+      HEREDOC_DELIM=""
+      HEREDOC_STRIP_TABS=0
+    fi
+    continue
+  fi
+  # Strip complete quoted strings before checking for heredoc openers so `<<`
+  # inside a quoted subject/body (e.g. `1 << SOD_BITS`) never truncates `--auto`.
+  _hd_probe=$(printf '%s\n' "$_line" | sed -E \
+    's/("\$\([^)"]*<<-?[[:space:]]*"[A-Za-z0-9_.-]+"|<<-?[[:space:]]*(\\[A-Za-z0-9_.-]+|"[A-Za-z0-9_.-]+"|'\''[A-Za-z0-9_.-]+'\''))|"([^"\\]|\\.)*"|'\''[^'\'']*'\''/\1 _Q_/g')
+  if [[ "$_hd_probe" =~ $_hd_re ]]; then
+    if [ "${BASH_REMATCH[1]}" = "-" ]; then
+      HEREDOC_STRIP_TABS=1
+    else
+      HEREDOC_STRIP_TABS=0
+    fi
+    HEREDOC_DELIM="${BASH_REMATCH[3]}"
+    _line="${_hd_probe%%<<*}"
+  fi
+  STRIPPED_CMD="${STRIPPED_CMD} ${_line}"
+done <<< "$COMMAND"
+STRIPPED_FLAGS=$(printf '%s\n' "$STRIPPED_CMD" | sed -E \
+  -e 's/("([^"\\]|\\.)*"|'\''[^'\'']*'\'')/_Q_/g' \
+  -e 's/(^|[[:space:]])(--body|--subject)(=([^[:space:]\\]|\\.)*|[[:space:]]+([^[:space:]\\]|\\.)+)|(^|[[:space:]])(-b|-t)([[:space:]]*([^[:space:]\\]|\\.)+)/ /g')
+if printf '%s\n' "$STRIPPED_FLAGS" | grep -qE '(^|[[:space:]])--auto([[:space:];&|)}]|$)'; then
   if [ "$FAILED" -ne 0 ]; then
     echo "  BLOCKED: --admin + --auto is not allowed." >&2
     exit 2

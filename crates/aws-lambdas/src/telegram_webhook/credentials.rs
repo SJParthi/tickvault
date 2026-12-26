@@ -115,16 +115,38 @@ fn lock(saved: &Saved) -> std::sync::MutexGuard<'_, Option<(Credentials, Instant
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Both values from SSM. Secret VALUES are never logged.
+/// Upper bound (seconds) on a cold-start SSM credential pair fetch.
+const COLD_READ_LIMIT_SECS: u64 = 10;
+
+/// Both values from SSM, fetched concurrently via `tokio::try_join!` and
+/// bounded by [`COLD_READ_LIMIT_SECS`] (10s). Secret VALUES are never logged.
 async fn read_from_ssm() -> Result<Credentials, Error> {
     let token_param = std::env::var("TELEGRAM_BOT_TOKEN_SSM_PARAM")
         .unwrap_or_else(|_| "/tickvault/prod/telegram/bot-token".to_string());
     let chat_param = std::env::var("TELEGRAM_CHAT_ID_SSM_PARAM")
         .unwrap_or_else(|_| "/tickvault/prod/telegram/chat-id".to_string());
-    Ok(Credentials {
-        token: super::fetch_ssm_secret(&token_param).await?,
-        chat_id: super::fetch_ssm_secret(&chat_param).await?,
-    })
+    read_pair_bounded(&token_param, &chat_param, super::fetch_ssm_secret).await
+}
+
+async fn read_pair_bounded<'a, F, Fut>(
+    token_param: &'a str,
+    chat_param: &'a str,
+    fetch: F,
+) -> Result<Credentials, Error>
+where
+    F: Fn(&'a str) -> Fut,
+    Fut: Future<Output = Result<String, Error>>,
+{
+    let pair = async {
+        let (token, chat_id) = tokio::try_join!(fetch(token_param), fetch(chat_param))?;
+        Ok::<Credentials, Error>(Credentials { token, chat_id })
+    };
+    match tokio::time::timeout(Duration::from_secs(COLD_READ_LIMIT_SECS), pair).await {
+        Ok(outcome) => outcome,
+        Err(_) => Err(Error::from(
+            "reading the Telegram credentials from SSM timed out",
+        )),
+    }
 }
 
 /// True when at least one failure of this send result is Telegram refusing
@@ -226,5 +248,30 @@ mod tests {
             assert_eq!(credentials_refused(&result), refused, "{failure}");
         }
         assert!(!credentials_refused(&json!({"sent": 1, "failures": []})));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_wave44_read_pair_bounded_runs_concurrently_and_caps_at_10s() {
+        // 1. Two 6s SSM reads run concurrently via tokio::try_join! -> 6s total, not 12s.
+        let t0 = tokio::time::Instant::now();
+        let got = read_pair_bounded("/bot", "/chat", |param| async move {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            Ok(format!("val:{param}"))
+        })
+        .await
+        .expect("concurrent reads inside 10s must succeed");
+        assert_eq!(t0.elapsed(), Duration::from_secs(6));
+        assert!(got == creds("val:/bot", "val:/chat"));
+
+        // 2. A hung SSM parameter read aborts cleanly at COLD_READ_LIMIT_SECS (10s).
+        let t1 = tokio::time::Instant::now();
+        let err = read_pair_bounded("/bot", "/chat", |_param| {
+            std::future::pending::<Result<String, Error>>()
+        })
+        .await
+        .err()
+        .expect("hung SSM read must time out");
+        assert_eq!(t1.elapsed(), Duration::from_secs(COLD_READ_LIMIT_SECS));
+        assert!(err.to_string().contains("timed out"), "{err}");
     }
 }

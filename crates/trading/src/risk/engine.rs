@@ -1191,6 +1191,74 @@ impl RiskEngine {
         self.entry_block = block;
     }
 
+    /// Optional D4 stale-price freshness check for new entries: refuses orders
+    /// that open, grow, or reverse a position when `price_age_secs` is `None`
+    /// ("no price is a stale price") or exceeds `max_age_secs`.
+    ///
+    /// Risk-reducing orders (partial or full exits toward flat) are NEVER gated
+    /// by price staleness. Pure O(1) lookup, zero allocation on approval.
+    #[must_use]
+    pub fn check_entry_price_freshness(
+        &self,
+        security_id: u64,
+        segment: ExchangeSegment,
+        order_lots: i32,
+        price_age_secs: Option<u64>,
+        max_age_secs: u64,
+    ) -> RiskCheck {
+        let held = i64::from(
+            self.positions
+                .get(&(security_id, segment))
+                .map_or(0, |p| p.net_lots),
+        );
+        let new_net = held.saturating_add(i64::from(order_lots));
+        let shrinks = order_lots != 0
+            && (new_net == 0
+                || (new_net.signum() == held.signum()
+                    && new_net.unsigned_abs() < held.unsigned_abs()));
+        if shrinks {
+            return RiskCheck::Approved;
+        }
+        match price_age_secs {
+            Some(age) if age <= max_age_secs => RiskCheck::Approved,
+            Some(age) => RiskCheck::Rejected {
+                breach: RiskBreach::HeldPriceStale,
+                // O(1) EXEMPT: rejection path, not normal execution
+                reason: format!(
+                    "entry refused: price age {age}s exceeds max {max_age_secs}s for security \
+                     {security_id} in {}",
+                    segment.as_str()
+                ),
+            },
+            None => RiskCheck::Rejected {
+                breach: RiskBreach::HeldPriceStale,
+                // O(1) EXEMPT: rejection path, not normal execution
+                reason: format!(
+                    "entry refused: no live price available for security {security_id} in {}",
+                    segment.as_str()
+                ),
+            },
+        }
+    }
+
+    /// Counts open positions (`net_lots != 0`) that currently lack a valid
+    /// finite positive plausible mark price in `market_prices` (and therefore
+    /// contribute `0.0` to `total_unrealized_pnl`).
+    ///
+    /// # Complexity
+    /// O(open) — walks only `self.non_flat` (O(1) when flat), no allocation.
+    #[must_use]
+    pub fn unpriced_open_position_count(&self) -> usize {
+        self.non_flat
+            .iter()
+            .filter(|key| {
+                self.market_prices.get(*key).is_none_or(|p| {
+                    !p.is_finite() || *p <= 0.0 || *p > Self::MAX_PLAUSIBLE_MARK_PRICE
+                })
+            })
+            .count()
+    }
+
     /// Returns the total realized P&L for today.
     pub fn total_realized_pnl(&self) -> f64 {
         self.total_realized_pnl
@@ -1409,9 +1477,13 @@ impl RiskEngine {
     ) -> Result<(), &'static str> {
         // When `on_fill` tripped `PositionCapacityExhausted` on the (MAX+1)th
         // distinct instrument, it kept that real filled position in the book
-        // and halted; allow restoring such a halted snapshot (still bounded at
-        // 2x cap against untrusted oversized payloads).
-        let max_allowed = if snap.halted || snap.halt_reason.is_some() {
+        // and halted with a non-resumable breach (replacing any prior
+        // `ManualHalt`). Grant the 2x cap ONLY for non-resumable halts so
+        // resuming `ManualHalt` can never create an unsaveable book.
+        let max_allowed = if snap
+            .halt_reason
+            .is_some_and(|r| r != RiskBreach::ManualHalt)
+        {
             Self::MAX_TRACKED_POSITIONS.saturating_mul(2)
         } else {
             Self::MAX_TRACKED_POSITIONS

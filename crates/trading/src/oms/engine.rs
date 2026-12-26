@@ -1604,13 +1604,9 @@ impl OrderManagementSystem {
             // Same status — update fields (e.g., partial fill qty or sync TRADED first fill).
             let prev_booked = order.booked_baseline();
             let fill = Self::extract_fill_delta(&order, prev_booked, update);
-            if update.traded_qty > order.traded_qty
-                && fill.is_none()
-                && (!update.avg_traded_price.is_finite() || update.avg_traded_price <= 0.0)
-            {
-                // Wave-28 (OMS-C1): fill was rejected due to invalid wire price.
-                // Do NOT advance order.traded_qty (would permanently drop this fill
-                // slice and corrupt subsequent VWAP delta pricing). Flag reconcile.
+            if validation::ws_fill_delta_rejected_for_price(&order, update, fill.is_none()) {
+                // Wave-28 (OMS-C1) + Wave-44: fill rejected due to implausible wire/delta price.
+                // Do NOT advance order.traded_qty (would drop fill & corrupt VWAP). Flag reconcile.
                 order.needs_reconciliation = true;
                 order.updated_at_us = now_epoch_us();
                 return Ok(None);
@@ -1618,6 +1614,7 @@ impl OrderManagementSystem {
             Self::apply_fill_fields(&mut order, update);
             order.record_booked_baseline(fill.as_ref(), prev_booked);
             validation::sync_booked_baseline(&mut self.booked_baselines, &order);
+            validation::flag_ws_terminal_sublot_remainder(&mut order);
             return Ok(fill);
         }
 
@@ -1644,14 +1641,10 @@ impl OrderManagementSystem {
         // Fill delta BEFORE the copy overwrites the previous traded_qty.
         let prev_booked = order.booked_baseline();
         let fill = Self::extract_fill_delta(&order, prev_booked, update);
-        if update.traded_qty > order.traded_qty
-            && fill.is_none()
-            && (!update.avg_traded_price.is_finite() || update.avg_traded_price <= 0.0)
-        {
-            // Wave-28 (OMS-C1): fill was rejected due to invalid wire price.
-            // Refuse advancing traded_qty AND refuse latching terminal Traded
-            // status so a subsequent valid update or REST reconcile recovers the
-            // real fill into RiskEngine without silent position loss or 2x VWAP.
+        if validation::ws_fill_delta_rejected_for_price(&order, update, fill.is_none()) {
+            // Wave-28 (OMS-C1) + Wave-44: fill rejected due to implausible wire/delta price.
+            // Refuse advancing traded_qty AND refuse latching terminal status so a
+            // subsequent valid update or REST reconcile recovers the fill cleanly.
             order.needs_reconciliation = true;
             order.updated_at_us = now_epoch_us();
             return Ok(None);
@@ -1662,6 +1655,7 @@ impl OrderManagementSystem {
         Self::apply_fill_fields(&mut order, update);
         order.record_booked_baseline(fill.as_ref(), prev_booked);
         validation::sync_booked_baseline(&mut self.booked_baselines, &order);
+        validation::flag_ws_terminal_sublot_remainder(&mut order);
 
         // Emit metrics for terminal states
         match new_status {
@@ -1718,7 +1712,7 @@ impl OrderManagementSystem {
     fn apply_fill_fields(order: &mut ManagedOrder, update: &OrderUpdate) {
         if update.traded_qty >= order.traded_qty {
             order.traded_qty = update.traded_qty;
-            if update.avg_traded_price.is_finite() && update.avg_traded_price > 0.0 {
+            if validation::is_plausible_fill_price(update.avg_traded_price) {
                 order.avg_traded_price = update.avg_traded_price;
             }
         } else {
@@ -1808,7 +1802,7 @@ impl OrderManagementSystem {
                 order_id = %order.order_id,
                 qty_delta,
                 wire_avg_price = update.avg_traded_price,
-                "OMS-GAP-01: fill wire avg price is non-finite or non-positive — REJECTING fill"
+                "OMS-GAP-01: fill wire/delta price is non-finite, non-positive, or exceeds MAX_PLAUSIBLE_MARK_PRICE — REJECTING fill"
             );
             counter!("tv_oms_fill_price_rejected_total").increment(1);
             return None;
@@ -3970,7 +3964,7 @@ impl OrderManagementSystem {
             }
             ExecutionVerdict::PartiallyFilled { .. } => {
                 if let Some(mut order) = self.orders.get_mut(order_id) {
-                    let (mutated, _) = validation::apply_verify_fill_mutation(
+                    let (mutated, flagged_reconcile) = validation::apply_verify_fill_mutation(
                         &mut order,
                         verdict,
                         probe_traded_qty,
@@ -3978,7 +3972,8 @@ impl OrderManagementSystem {
                         &mut self.pending_verify_fills,
                     );
                     state_changed |= mutated;
-                    if order.status != OrderStatus::PartTraded
+                    if !flagged_reconcile
+                        && order.status != OrderStatus::PartTraded
                         && is_valid_transition(order.status, OrderStatus::PartTraded)
                     {
                         order.status = OrderStatus::PartTraded;
@@ -9629,7 +9624,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_verify_order_execution_live_partial_fill_at_budget_flags_reconciliation() {
-        let body = r#"{"orderId":"D-1","orderStatus":"PART_TRADED","filledQty":20}"#;
+        let body = r#"{"orderId":"D-1","orderStatus":"PART_TRADED","filledQty":25,"averageTradedPrice":246.0}"#;
         let (base_url, handle) = start_oms_mock(200, body).await;
 
         let mut oms = make_live_oms(&base_url);
@@ -9640,8 +9635,8 @@ mod tests {
         assert_eq!(
             verdict,
             ExecutionVerdict::PartiallyFilled {
-                traded_qty: 20,
-                remaining: 30
+                traded_qty: 25,
+                remaining: 25
             }
         );
         // Partial at budget: the remainder is never silently forgotten.

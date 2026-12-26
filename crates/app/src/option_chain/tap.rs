@@ -29,7 +29,9 @@ use tickvault_common::constants::{
     RESPONSE_CODE_QUOTE, RESPONSE_CODE_TICKER,
 };
 use tickvault_common::tick_types::ParsedTick;
-use tickvault_core::websocket::frame_ring::{FrameRingReceiver, FrameRingSender, frame_ring};
+use tickvault_core::websocket::frame_ring::{
+    FrameRingReceiver, FrameRingSender, frame_ring_poll_only,
+};
 use tickvault_core::websocket::pool_supervisor::live_shed::main_feed_live_shed_total;
 
 /// Which packet it was, so an absent field is never read as 0.
@@ -160,10 +162,9 @@ impl ChainTap {
     /// is on already. Allocates the whole ring now.
     #[must_use]
     pub fn arm(&self, capacity: usize) -> Option<FrameRingReceiver<ChainPacket>> {
-        let (tx, rx) = frame_ring(capacity);
-        // The reader polls, so a packet never pays to wake it. Set before the
-        // sender is handed out.
-        rx.set_busy_polling(true);
+        // The reader polls via `try_recv`, so a poll-only ring skips the
+        // `SeqCst` fence and wake path on every push.
+        let (tx, rx) = frame_ring_poll_only(capacity);
         self.tx.set(tx).is_ok().then_some(rx)
     }
 

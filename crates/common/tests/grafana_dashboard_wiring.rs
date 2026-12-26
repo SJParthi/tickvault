@@ -1133,15 +1133,56 @@ fn test_wave43_grafana_covers_all_52_active_live_questdb_tables_read_only() {
 
     let all_panels = collect_all_panels(panels);
     let hot_bounded_panels: HashSet<i64> = HashSet::from([41, 42, 43, 44, 45]);
-    let sparse_30d_bounded_panels: HashSet<i64> =
-        HashSet::from([49, 60, 61, 62, 64, 66, 67, 68, 72]);
+    let sparse_30d_bounded_panels: HashSet<i64> = HashSet::from([
+        26, 34, 36, 38, 39, 49, 50, 51, 52, 53, 55, 56, 57, 58, 59, 60, 61, 62, 64, 65, 66, 67, 68,
+        71, 72, 73,
+    ]);
+    let sparse_90d_bounded_panels: HashSet<i64> = HashSet::from([21, 37, 47, 48, 70, 75]);
     let mut covered_tables: HashSet<String> = HashSet::new();
     let mut wave43_tables_verified: HashSet<String> = HashSet::new();
-    let mut concat_candle_panels_checked: HashSet<i64> = HashSet::new();
+    let mut merge_candle_panels_checked: HashSet<i64> = HashSet::new();
+    let mut panel16_checked = false;
+    let mut panel29_checked = false;
 
     for panel in &all_panels {
         let id = panel["id"].as_i64().expect("panel id");
         let panel_type = panel["type"].as_str().unwrap_or("");
+        if id == 16 {
+            assert_eq!(
+                panel
+                    .pointer("/fieldConfig/defaults/noValue")
+                    .and_then(serde_json::Value::as_str),
+                Some("0"),
+                "Panel 16 must set fieldConfig.defaults.noValue = \"0\""
+            );
+            assert_eq!(
+                panel
+                    .pointer("/options/reduceOptions/calcs")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .collect::<Vec<_>>()
+                    }),
+                Some(vec!["lastNotNull"]),
+                "Panel 16 must set options.reduceOptions.calcs = [\"lastNotNull\"]"
+            );
+            assert_eq!(
+                panel
+                    .pointer("/options/reduceOptions/fields")
+                    .and_then(serde_json::Value::as_str),
+                Some(""),
+                "Panel 16 must set options.reduceOptions.fields = \"\""
+            );
+            assert_eq!(
+                panel
+                    .pointer("/options/reduceOptions/values")
+                    .and_then(serde_json::Value::as_bool),
+                Some(false),
+                "Panel 16 must set options.reduceOptions.values = false"
+            );
+            panel16_checked = true;
+        }
         if id >= 40 && panel_type != "row" {
             assert_eq!(
                 panel
@@ -1159,20 +1200,20 @@ fn test_wave43_grafana_covers_all_52_active_live_questdb_tables_read_only() {
             );
         }
         if matches!(id, 44 | 45) {
-            let has_concat = panel
+            let has_merge = panel
                 .get("transformations")
                 .and_then(serde_json::Value::as_array)
                 .is_some_and(|txs| {
                     txs.iter().any(|t| {
-                        t.get("id").and_then(serde_json::Value::as_str) == Some("concatenate")
+                        t.get("id").and_then(serde_json::Value::as_str) == Some("merge")
                             && t.get("options").is_some_and(serde_json::Value::is_object)
                     })
                 });
             assert!(
-                has_concat,
-                "multi-target candle Table panel {id} must carry concatenate transformation so all 4 timeframes display together"
+                has_merge,
+                "multi-target candle Table panel {id} must carry merge transformation so all 4 timeframes stack into one 14-column table"
             );
-            concat_candle_panels_checked.insert(id);
+            merge_candle_panels_checked.insert(id);
         }
         let Some(targets) = panel.get("targets").and_then(serde_json::Value::as_array) else {
             continue;
@@ -1195,6 +1236,14 @@ fn test_wave43_grafana_covers_all_52_active_live_questdb_tables_read_only() {
                 Some("grafana-postgresql-datasource"),
                 "SQL panel {id} must use grafana-postgresql-datasource"
             );
+            if id == 29 {
+                assert!(
+                    sql.starts_with("SELECT * FROM (SELECT ")
+                        && sql.contains("LATEST ON ts PARTITION BY security_id, segment) ORDER BY net_pnl LIMIT 500"),
+                    "Panel 29 must wrap LATEST ON in a subquery before ORDER BY net_pnl LIMIT 500: {sql}"
+                );
+                panel29_checked = true;
+            }
             if id >= 40 {
                 assert!(
                     sql.to_ascii_uppercase().contains(" LIMIT "),
@@ -1211,31 +1260,55 @@ fn test_wave43_grafana_covers_all_52_active_live_questdb_tables_read_only() {
             if sparse_30d_bounded_panels.contains(&id) {
                 assert!(
                     sql.contains("WHERE ts >= dateadd('d', -30, dateadd('m', 330, now()))"),
-                    "Wave-43 panel {id} must bound designated `ts` to 30 days to avoid full-table sort/scan: {sql}"
+                    "panel {id} must bound designated `ts` to 30 days to avoid full-table sort/scan: {sql}"
                 );
             }
-            if let Some(table) = extract_from_table_name(sql) {
-                covered_tables.insert(table.to_owned());
-                if table == "index_constituency" {
-                    assert!(
-                        !sql.to_ascii_lowercase().contains("where ts"),
-                        "index_constituency has pinned epoch-0 ts and must NOT filter `WHERE ts`: {sql}"
-                    );
-                }
-                if let Some((_, schema_name, schema_cols)) =
-                    wave43_schemas.iter().find(|(t, _, _)| *t == table)
-                {
-                    verify_table_sql_columns(sql, table, schema_name, schema_cols);
-                    wave43_tables_verified.insert(table.to_owned());
-                }
+            if sparse_90d_bounded_panels.contains(&id) {
+                assert!(
+                    sql.contains("WHERE ts >= dateadd('d', -90, dateadd('m', 330, now()))"),
+                    "sparse audit panel {id} must bound designated `ts` to 90 days to avoid full-table sort/scan: {sql}"
+                );
+            }
+            let table = extract_from_table_name(sql).unwrap_or_else(|| {
+                panic!("QuestDB SQL panel {id} must reference a table via FROM: {sql}")
+            });
+            covered_tables.insert(table.to_owned());
+            if table == "index_constituency" {
+                assert!(
+                    !sql.to_ascii_lowercase().contains("where ts"),
+                    "index_constituency has pinned epoch-0 ts and must NOT filter `WHERE ts`: {sql}"
+                );
+            } else {
+                let has_ts_bound = sql
+                    .contains("WHERE ts >= date_trunc('day', dateadd('m', 330, now()))")
+                    || (sql.contains(" WHERE ")
+                        && sql.contains(" AND ts >= date_trunc('day', dateadd('m', 330, now()))"))
+                    || sql.contains("WHERE ts >= dateadd('d', -2, dateadd('m', 330, now()))")
+                    || sql.contains("WHERE ts >= dateadd('d', -30, dateadd('m', 330, now()))")
+                    || sql.contains("WHERE ts >= dateadd('d', -90, dateadd('m', 330, now()))");
+                assert!(
+                    has_ts_bound,
+                    "QuestDB panel {id} (`{table}`) must carry a `WHERE ts >=` partition bound to prevent full-table scans: {sql}"
+                );
+            }
+            if let Some((_, schema_name, schema_cols)) =
+                wave43_schemas.iter().find(|(t, _, _)| *t == table)
+            {
+                verify_table_sql_columns(sql, table, schema_name, schema_cols);
+                wave43_tables_verified.insert(table.to_owned());
             }
         }
     }
 
+    assert!(panel16_checked, "Panel 16 stat polish check must run");
+    assert!(
+        panel29_checked,
+        "Panel 29 LATEST ON subquery check must run"
+    );
     assert_eq!(
-        concat_candle_panels_checked,
+        merge_candle_panels_checked,
         HashSet::from([44, 45]),
-        "both multi-target candle panels (44 and 45) must be verified for concatenate transformation"
+        "both multi-target candle panels (44 and 45) must be verified for merge transformation"
     );
 
     let missing: Vec<&str> = ACTIVE_LIVE_TABLES_52

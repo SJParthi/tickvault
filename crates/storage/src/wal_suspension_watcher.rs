@@ -114,6 +114,43 @@ use tickvault_common::sanitize::capture_rest_error_body;
 /// counted.
 const WAL_PROBE_REQUEST_TIMEOUT_SECS: u64 = 10;
 
+/// Hard bound on blocking disk I/O steps (`promote_settled_now`,
+/// `probe_disk_free_bytes`) inside the 60 s WAL-suspension watcher so a wedged
+/// filesystem never stalls watcher heartbeats or subsequent probes.
+const WAL_WATCHER_BLOCKING_IO_TIMEOUT_SECS: u64 = 10;
+
+/// Single-flight gate for `promote_settled_now` blocking tasks so a wedged
+/// filesystem cannot leak unbounded Tokio blocking threads across 60 s ticks.
+static PROMOTE_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Single-flight gate for `attempt_auto_resume`'s `statvfs` blocking probe so a
+/// wedged disk never accumulates duplicate blocking threads across polls.
+static RESUME_PROBE_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// RAII drop guard moved into a `spawn_blocking` closure; clears the
+/// single-flight flag when the blocking task finishes or unwinds.
+struct BlockingInFlightGuard(&'static std::sync::atomic::AtomicBool);
+
+impl BlockingInFlightGuard {
+    fn try_acquire(flag: &'static std::sync::atomic::AtomicBool) -> Option<Self> {
+        flag.compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .ok()
+        .map(|_| Self(flag))
+    }
+}
+
+impl Drop for BlockingInFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 pub const WAL_SUSPENSION_POLL_INTERVAL_SECS: u64 = 60;
 
 /// Backoff between a watcher death and its respawn (mirrors
@@ -821,19 +858,20 @@ impl WalLagTracker {
     }
 
     /// True when a 2xx poll came back with ZERO rows while at least one table
-    /// is latched as stuck.
+    /// is latched as stuck OR still holds `watermark_hold` (`untrusted_count() > 0`).
     ///
     /// The lag-tracker twin of [`WalSuspensionTracker::is_suspicious_empty`],
     /// and it was missing until 2026-09-08: an empty dataset is a legitimate
     /// answer before any table exists, but a server that is mid-restart also
     /// answers 2xx with nothing — and with eviction on a complete view, that
-    /// one poll would evict every latch, publish zero stuck tables, hand the
-    /// shed back, and re-arm five polls later. A sawtooth on a database that
-    /// never recovered. The caller skips the poll instead, so the latch
-    /// survives until a poll that actually names the tables.
+    /// one poll would evict every latch (and every `watermark_hold`), publish
+    /// zero stuck tables, hand the shed back, and let the applied watermark
+    /// trust acks prematurely. The caller skips the poll instead, so both
+    /// `reported` and `watermark_hold` survive until a poll that actually names
+    /// the tables.
     #[must_use]
     pub fn is_suspicious_empty(&self, rows: &[WalTableRow]) -> bool {
-        rows.is_empty() && self.reported_count() > 0
+        rows.is_empty() && self.untrusted_count() > 0
     }
 
     fn observe_inner(&mut self, rows: &[WalTableRow]) -> Vec<(String, i64)> {
@@ -1439,9 +1477,10 @@ pub fn spawn_wal_suspension_watcher(questdb: QuestDbConfig) -> tokio::task::Join
                             );
                         debug!(
                             latched = lag_tracker.reported_count(),
+                            untrusted = lag_tracker.untrusted_count(),
                             "wal_tables() returned zero rows while tables are latched \
-                             as lagging — treating as a suspicious transient, latch \
-                             preserved"
+                             as lagging or untrusted — treating as a suspicious transient, \
+                             latch preserved"
                         );
                         continue;
                     }
@@ -1510,16 +1549,42 @@ pub fn spawn_wal_suspension_watcher(questdb: QuestDbConfig) -> tokio::task::Join
                     );
                     // DA-13c: archive acked replay segments once they are past
                     // the durability lag and two clean probes. A few renames at
-                    // most, off the runtime worker; a join error only defers.
-                    // Never settle on an empty `wal_tables()` poll (QuestDB
-                    // mid-restart): no table was observed healthy.
-                    if !rows.is_empty()
-                        && let Err(err) = tokio::task::spawn_blocking(
-                            crate::wal_replay_settle::promote_settled_now,
-                        )
-                        .await
-                    {
-                        warn!(error = %err, "WAL replay settle step did not run this probe");
+                    // most, off the runtime worker and bounded by a hard timeout
+                    // so wedged disk I/O never stalls watcher heartbeats; a join
+                    // or timeout error only defers. Never settle on an empty
+                    // `wal_tables()` poll (QuestDB mid-restart): no table was
+                    // observed healthy.
+                    if !rows.is_empty() {
+                        if let Some(guard) = BlockingInFlightGuard::try_acquire(&PROMOTE_IN_FLIGHT)
+                        {
+                            match tokio::time::timeout(
+                                Duration::from_secs(WAL_WATCHER_BLOCKING_IO_TIMEOUT_SECS),
+                                tokio::task::spawn_blocking(move || {
+                                    let _guard = guard;
+                                    crate::wal_replay_settle::promote_settled_now()
+                                }),
+                            )
+                            .await
+                            {
+                                Ok(Ok(_)) => {}
+                                Ok(Err(err)) => {
+                                    warn!(
+                                        error = %err,
+                                        "WAL replay settle step did not run this probe"
+                                    );
+                                }
+                                Err(_) => {
+                                    warn!(
+                                        timeout_secs = WAL_WATCHER_BLOCKING_IO_TIMEOUT_SECS,
+                                        "WAL replay settle step timed out on slow/wedged disk — deferring to next probe"
+                                    );
+                                }
+                            }
+                        } else {
+                            warn!(
+                                "WAL replay settle step still in flight from a prior probe — skipping duplicate blocking task"
+                            );
+                        }
                     }
                     // Attempt recovery, CONDITIONALLY. The module header
                     // above says a resume is an operator decision because it
@@ -1666,17 +1731,43 @@ async fn attempt_auto_resume(
 
     // Measured ONCE per poll, not per table: the answer cannot differ between
     // two tables on the same volume.
-    // On the blocking pool: a `statvfs` call can hang on the very volume whose
-    // fullness suspended the table (O(1) sweep, 2026-10-03).
-    let probe = tokio::task::spawn_blocking(|| {
-        crate::disk_health_watcher::probe_disk_free_bytes(std::path::Path::new(
-            RESUME_DISK_PROBE_PATH,
-        ))
-    })
-    .await
-    .unwrap_or(crate::disk_health_watcher::DiskHealthOutcome::ProbeFailed {
-        reason: "probe_task_failed",
-    });
+    // On the blocking pool with a hard timeout: a `statvfs` call can hang on
+    // the very volume whose fullness suspended the table (O(1) sweep,
+    // 2026-10-03; bounded timeout matches `disk_pressure_boot.rs`).
+    let probe = if let Some(guard) = BlockingInFlightGuard::try_acquire(&RESUME_PROBE_IN_FLIGHT) {
+        match tokio::time::timeout(
+            Duration::from_secs(WAL_WATCHER_BLOCKING_IO_TIMEOUT_SECS),
+            tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                crate::disk_health_watcher::probe_disk_free_bytes(std::path::Path::new(
+                    RESUME_DISK_PROBE_PATH,
+                ))
+            }),
+        )
+        .await
+        {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(_)) => crate::disk_health_watcher::DiskHealthOutcome::ProbeFailed {
+                reason: "probe_task_failed",
+            },
+            Err(_) => {
+                warn!(
+                    timeout_secs = WAL_WATCHER_BLOCKING_IO_TIMEOUT_SECS,
+                    "WAL auto-resume disk probe timed out on wedged filesystem — treating as unknown"
+                );
+                crate::disk_health_watcher::DiskHealthOutcome::ProbeFailed {
+                    reason: "probe_timed_out",
+                }
+            }
+        }
+    } else {
+        warn!(
+            "WAL auto-resume disk probe still in flight from a prior poll — skipping duplicate blocking task"
+        );
+        crate::disk_health_watcher::DiskHealthOutcome::ProbeFailed {
+            reason: "probe_in_flight",
+        }
+    };
     let disk = resume_disk_evidence(&probe, APP_FOLDER_SHARES_THE_DB_DISK);
     resume_suspended_tables(questdb, &suspended, disk, ledger).await;
 }
@@ -3657,5 +3748,28 @@ mod tests {
         )
         .await;
         assert!(seen.lock().expect("log").is_empty());
+    }
+
+    #[test]
+    fn test_blocking_in_flight_guard_single_flight_and_drop_release() {
+        static TEST_FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let first = BlockingInFlightGuard::try_acquire(&TEST_FLAG);
+        assert!(first.is_some(), "first acquire succeeds");
+        assert!(
+            BlockingInFlightGuard::try_acquire(&TEST_FLAG).is_none(),
+            "second acquire must fail while first guard is held"
+        );
+        drop(first);
+        // Also verify release on unwind/panic inside a moved closure.
+        let second = BlockingInFlightGuard::try_acquire(&TEST_FLAG).expect("re-acquire after drop");
+        let panicked = std::panic::catch_unwind(move || {
+            let _guard = second;
+            panic!("simulated blocking task panic");
+        });
+        assert!(panicked.is_err());
+        assert!(
+            BlockingInFlightGuard::try_acquire(&TEST_FLAG).is_some(),
+            "RAII drop guard must release flag even after panic"
+        );
     }
 }

@@ -53,8 +53,11 @@ if [ -z "$COMMAND" ]; then
     exit 0
 fi
 
-# --no-verify on git commit / push
-if echo "$COMMAND" | grep -qE 'git\s+(commit|push|merge|rebase|cherry-pick).*--no-verify'; then
+GIT_GLOBAL_OPTS='([[:space:]]+(-[Cc][[:space:]]*("[^"]*"|'\''[^'\'']*'\''|[^[:space:]"'\'']+)+|--(git-dir|work-tree|namespace|super-prefix)(=|[[:space:]]+)("[^"]*"|'\''[^'\'']*'\''|[^[:space:]"'\'']+)+|--[a-z-]+(=("[^"]*"|'\''[^'\'']*'\''|[^[:space:]"'\'']+)+)?|-[pP]))*'
+
+# --no-verify on git commit / push (separate grep checks handle multiline `\\\n` continuations)
+if echo "$COMMAND" | grep -qE "git${GIT_GLOBAL_OPTS}[[:space:]]+(commit|push|merge|rebase|cherry-pick)([[:space:];&|)}]|\$)" \
+   && echo "$COMMAND" | grep -qE '(^|[[:space:]])--no-verify([[:space:];&|)}]|$)'; then
     echo "BLOCKED: --no-verify is forbidden." >&2
     echo "The pre-commit-gate.sh and pre-push-gate.sh enforce 9 + 8 checks" >&2
     echo "respectively that exist to protect SEBI-regulated production code." >&2
@@ -71,8 +74,9 @@ if echo "$COMMAND" | grep -q -- '--dangerously-skip-permissions'; then
     exit 2
 fi
 
-# --no-gpg-sign on git commit / rebase
-if echo "$COMMAND" | grep -qE 'git\s+(commit|rebase|cherry-pick|merge).*--no-gpg-sign'; then
+# --no-gpg-sign on git commit / rebase (separate grep checks handle multiline `\\\n` continuations)
+if echo "$COMMAND" | grep -qE "git${GIT_GLOBAL_OPTS}[[:space:]]+(commit|rebase|cherry-pick|merge)([[:space:];&|)}]|\$)" \
+   && echo "$COMMAND" | grep -qE '(^|[[:space:]])--no-gpg-sign([[:space:];&|)}]|$)'; then
     echo "BLOCKED: --no-gpg-sign is forbidden by operator-charter §A bullet 'pre-commit fast gate'." >&2
     echo "If signing is broken, fix the underlying GPG config — do not skip." >&2
     exit 2
@@ -81,8 +85,8 @@ fi
 # General `git stash` push/pop/apply/save (allows `git stash list/show/branch`
 # which are read-only). Already partially blocked at deny-list level, but
 # only for `drop` and `clear` (see settings.json permissions.deny).
-if echo "$COMMAND" | grep -qE 'git\s+stash(\s+(push|pop|apply|save))?(\s|$)' \
-   && ! echo "$COMMAND" | grep -qE 'git\s+stash\s+(list|show|branch)(\s|$)'; then
+if echo "$COMMAND" | grep -qE "git${GIT_GLOBAL_OPTS}[[:space:]]+stash([[:space:]]+(push|pop|apply|save))?([[:space:];&|)}]|\$)" \
+   && ! echo "$COMMAND" | grep -qE "git${GIT_GLOBAL_OPTS}[[:space:]]+stash[[:space:]]+(list|show|branch)([[:space:];&|)}]|\$)"; then
     echo "BLOCKED: git stash push/pop/apply/save is forbidden." >&2
     echo "Stashing sidesteps the pre-commit gate on the staged tree." >&2
     echo "If you need to switch branches with WIP, commit to a WIP branch instead." >&2
@@ -90,9 +94,13 @@ if echo "$COMMAND" | grep -qE 'git\s+stash(\s+(push|pop|apply|save))?(\s|$)' \
     exit 2
 fi
 
-# `git push --force` to main/master — destructive, never authorized
-if echo "$COMMAND" | grep -qE 'git\s+push.*(--force|-f)\b' \
-   && echo "$COMMAND" | grep -qE '\b(main|master)\b'; then
+# `git push --force` / `-f` / `--force-with-lease[=...]` / `+refspec` to main/master — destructive, never authorized
+if echo "$COMMAND" | grep -qE "git${GIT_GLOBAL_OPTS}[[:space:]]+push([[:space:];&|)}]|\$)" \
+   && (
+        (echo "$COMMAND" | grep -qE '(^|[[:space:]])(--force|--force-with-lease(=[^[:space:];&|)}]+)?|-[A-Za-z]*f[A-Za-z]*)([[:space:];&|)}]|$)' \
+         && echo "$COMMAND" | grep -qE '(^|[^A-Za-z0-9_/-])(refs/heads/)?(main|master)($|[^A-Za-z0-9_/-])') \
+     || echo "$COMMAND" | grep -qE '(^|[[:space:]])['"'"'"]?\+([^[:space:]'"'"'"]*:)?(refs/heads/)?(main|master)['"'"'"]?([[:space:];&|)}]|$)'
+   ); then
     echo "BLOCKED: force-push to main/master is forbidden — operator never authorized this." >&2
     echo "If you genuinely need a force-push to a feature branch, use --force-with-lease." >&2
     exit 2
@@ -102,15 +110,16 @@ fi
 # Match `-i` ONLY when it's a flag (whitespace before, word-boundary
 # after) so we don't false-positive on `-m "fix -i bug"` etc.
 # Also accept long-form `--interactive`.
-if echo "$COMMAND" | grep -qE 'git\s+(rebase|add)(\s+\S+)*\s+(-i\b|--interactive\b)' \
+if echo "$COMMAND" | grep -qE "git${GIT_GLOBAL_OPTS}[[:space:]]+(rebase|add)([[:space:]]+[^[:space:]]+)*[[:space:]]+(-i|--interactive)([[:space:];&|)}]|\$)" \
    && ! echo "$COMMAND" | grep -qE '\-\-no-edit'; then
     echo "BLOCKED: interactive git flag (-i / --interactive) is unsupported in this environment." >&2
     echo "Use non-interactive: 'git rebase' without -i, 'git add <files>' instead of '-i'." >&2
     exit 2
 fi
 
-# `gh pr merge --admin` — bypasses branch protection
-if echo "$COMMAND" | grep -qE 'gh\s+pr\s+merge.*--admin'; then
+# `gh pr merge --admin` — bypasses branch protection (separate grep checks handle multiline `\\\n` continuations)
+if echo "$COMMAND" | grep -qE '(([^[:space:]]*/)|\\)?gh[[:space:]]+pr[[:space:]]+merge([[:space:];&|)}]|$)' \
+   && echo "$COMMAND" | grep -qE '(^|[[:space:]])--admin([[:space:];&|)}]|$)'; then
     echo "BLOCKED: 'gh pr merge --admin' bypasses branch protection." >&2
     echo "The PR-completion 10-step loop requires CI gating; --admin skips it." >&2
     echo "See: .claude/rules/project/pr-completion-protocol.md" >&2
