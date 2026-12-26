@@ -789,16 +789,19 @@ pub fn seconds_left_in_capture_window_on(
         return end.checked_sub(secs_of_day_ist);
     }
     if cal.is_muhurat_trading_day(date) {
-        let end = cal.muhurat_session_secs(date).map_or(
-            crate::constants::MUHURAT_PERSIST_END_SECS_OF_DAY_IST,
-            |(_, end)| end,
-        );
-        return end.checked_sub(secs_of_day_ist);
-    }
-    if let Some((_start, special_end)) = cal.special_window_in_force(date, secs_of_day_ist) {
-        return special_end.checked_sub(secs_of_day_ist);
+        return crate::constants::MUHURAT_PERSIST_END_SECS_OF_DAY_IST.checked_sub(secs_of_day_ist);
     }
     None
+}
+
+fn calendar_covers_capture_date(
+    cal: &crate::trading_calendar::TradingCalendar,
+    date: chrono::NaiveDate,
+    secs_of_day_ist: u32,
+) -> bool {
+    cal.covers_year(date)
+        || cal.is_muhurat_trading_day(date)
+        || cal.special_window_in_force(date, secs_of_day_ist).is_some()
 }
 
 /// Seconds left in the capture window, or `None` once it has closed (or on a
@@ -818,11 +821,8 @@ pub fn seconds_left_in_capture_window(secs_of_day_ist: u32) -> Option<u32> {
     let Some(date) = today_ist else {
         return crate::constants::TICK_PERSIST_END_SECS_OF_DAY_IST.checked_sub(secs_of_day_ist);
     };
-    let cal = crate::market_hours::installed_session_calendar().filter(|c| {
-        c.covers_year(date)
-            || c.is_muhurat_trading_day(date)
-            || c.special_window_in_force(date, secs_of_day_ist).is_some()
-    });
+    let cal = crate::market_hours::installed_session_calendar()
+        .filter(|c| calendar_covers_capture_date(c, date, secs_of_day_ist));
     seconds_left_in_capture_window_on(cal, date, secs_of_day_ist)
 }
 
@@ -2355,6 +2355,24 @@ mod tests {
         );
         assert_eq!(lvl_sub_bps, ShedLevel::None);
         assert_eq!(state.by_exhaustion, ShedLevel::None);
+
+        // Active burn inside capture window drives state.by_exhaustion through
+        // `decide_shed_level_by_exhaustion` (`(Some(stf), Some(left))` arm).
+        let mut active_state = ShedSignalState::default();
+        let (lvl_burn, stf_burn, _) = decide_shed_level_all_signals_tracked(
+            &mut active_state,
+            0.35,
+            Some(40_000_000_000),
+            0,
+            false,
+            Some((160_000_000_000, 100)),
+            100 + MIN_BURN_OBSERVATION_SECS + 60,
+            mid_session_ist,
+            0,
+        );
+        assert!(stf_burn.is_some());
+        assert_eq!(active_state.by_exhaustion, ShedLevel::AllDepth);
+        assert_eq!(lvl_burn, ShedLevel::AllDepth);
     }
 
     #[test]
@@ -2382,8 +2400,20 @@ mod tests {
                     session_end_ist: "19:15".to_string(),
                 },
                 MuhuratTradingEntry {
-                    date: "2026-11-09".to_string(), // Holiday/Muhurat with unpublished times
-                    name: "Diwali Unpublished".to_string(),
+                    date: "2026-11-09".to_string(), // Weekday Muhurat with unpublished times
+                    name: "Diwali Unpublished Weekday".to_string(),
+                    session_start_ist: String::new(),
+                    session_end_ist: String::new(),
+                },
+                MuhuratTradingEntry {
+                    date: "2026-11-10".to_string(), // Weekday Muhurat with published evening times
+                    name: "Diwali Published Weekday".to_string(),
+                    session_start_ist: "18:00".to_string(),
+                    session_end_ist: "19:15".to_string(),
+                },
+                MuhuratTradingEntry {
+                    date: "2026-11-15".to_string(), // Sunday Muhurat with unpublished times
+                    name: "Diwali Unpublished Sunday".to_string(),
                     session_start_ist: String::new(),
                     session_end_ist: String::new(),
                 },
@@ -2437,7 +2467,7 @@ mod tests {
             None
         );
 
-        // Muhurat without published times falls back to MUHURAT_PERSIST_END_SECS_OF_DAY_IST.
+        // Weekday Muhurat without published times extends to MUHURAT_PERSIST_END_SECS_OF_DAY_IST.
         let unpub = chrono::NaiveDate::from_ymd_opt(2026, 11, 9).expect("date");
         assert_eq!(
             seconds_left_in_capture_window_on(
@@ -2446,6 +2476,24 @@ mod tests {
                 crate::constants::MUHURAT_PERSIST_END_SECS_OF_DAY_IST - 300
             ),
             Some(300)
+        );
+
+        // Weekday Muhurat WITH published evening times (18:00-19:15) extends past 15:40.
+        let pub_weekday = chrono::NaiveDate::from_ymd_opt(2026, 11, 10).expect("date");
+        assert_eq!(
+            seconds_left_in_capture_window_on(Some(&cal), pub_weekday, 18 * 3_600 + 45 * 60),
+            Some(30 * 60)
+        );
+
+        // Non-trading Sunday Muhurat without published times falls back to MUHURAT_PERSIST_END_SECS_OF_DAY_IST.
+        let unpub_sun = chrono::NaiveDate::from_ymd_opt(2026, 11, 15).expect("date");
+        assert_eq!(
+            seconds_left_in_capture_window_on(
+                Some(&cal),
+                unpub_sun,
+                crate::constants::MUHURAT_PERSIST_END_SECS_OF_DAY_IST - 180
+            ),
+            Some(180)
         );
 
         // Without calendar, falls back safely to regular TICK_PERSIST_END_SECS_OF_DAY_IST.
@@ -2457,6 +2505,12 @@ mod tests {
             ),
             Some(120)
         );
+
+        // Calendar date coverage helper covers 2026 holidays, Muhurat dates, and rejects uncovered years.
+        assert!(calendar_covers_capture_date(&cal, regular, 11 * 3_600));
+        assert!(calendar_covers_capture_date(&cal, muhurat, 18 * 3_600));
+        let uncovered = chrono::NaiveDate::from_ymd_opt(2035, 1, 10).expect("date");
+        assert!(!calendar_covers_capture_date(&cal, uncovered, 11 * 3_600));
     }
 
     #[test]

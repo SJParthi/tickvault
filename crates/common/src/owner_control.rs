@@ -1056,24 +1056,23 @@ pub fn write_doc(path: &Path, doc: &ControlDoc) -> io::Result<()> {
     })();
     drop(f);
     if let Err(e) = write_res {
-        if let Err(cleanup_err) = std::fs::remove_file(&tmp) {
-            tracing::debug!(
-                ?cleanup_err,
-                "failed to remove stray owner-control tmp file"
-            );
-        }
+        remove_stray_tmp(&tmp);
         return Err(e);
     }
     if let Err(e) = std::fs::rename(&tmp, path) {
-        if let Err(cleanup_err) = std::fs::remove_file(&tmp) {
-            tracing::debug!(
-                ?cleanup_err,
-                "failed to remove stray owner-control tmp file"
-            );
-        }
+        remove_stray_tmp(&tmp);
         return Err(e);
     }
     std::fs::File::open(parent)?.sync_all()
+}
+
+fn remove_stray_tmp(tmp: &Path) {
+    if let Err(cleanup_err) = std::fs::remove_file(tmp) {
+        tracing::debug!(
+            ?cleanup_err,
+            "failed to remove stray owner-control tmp file"
+        );
+    }
 }
 
 #[cfg(test)]

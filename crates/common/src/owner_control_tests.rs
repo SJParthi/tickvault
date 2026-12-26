@@ -1151,5 +1151,52 @@ fn test_wave43_read_doc_rejects_symlink_and_write_doc_sets_0600_unique_tmp() {
         matches!(read_doc(&link), LoadedDoc::Unreadable(_)),
         "read_doc must reject symlink targets via O_NOFOLLOW"
     );
+
+    // Non-regular target (directory) must be rejected cleanly.
+    let subdir = d.join("subdir");
+    std::fs::create_dir_all(&subdir).unwrap();
+    assert!(matches!(read_doc(&subdir), LoadedDoc::Unreadable(_)));
+
+    // Invalid UTF-8 bytes must return Unreadable.
+    let bad_utf8 = d.join("bad_utf8.json");
+    std::fs::write(&bad_utf8, [0xffu8, 0xfe, 0xfd]).unwrap();
+    assert!(matches!(read_doc(&bad_utf8), LoadedDoc::Unreadable(_)));
+
+    // Oversized file (> MAX_FILE_BYTES) must return Unreadable without reading unbounded data.
+    let huge = d.join("huge.json");
+    std::fs::write(&huge, vec![b'a'; (MAX_FILE_BYTES + 16) as usize]).unwrap();
+    assert!(matches!(read_doc(&huge), LoadedDoc::Unreadable(_)));
+
+    // write_doc must fail with InvalidInput for a path with no parent ("/").
+    let no_parent_err = write_doc(Path::new("/"), &doc).unwrap_err();
+    assert_eq!(no_parent_err.kind(), std::io::ErrorKind::InvalidInput);
+
+    // write_doc rename failure (destination is a non-empty directory) must return Err
+    // and clean up its temporary file cleanly.
+    let occupied_dir = d.join("occupied_dest");
+    std::fs::create_dir_all(&occupied_dir).unwrap();
+    std::fs::write(occupied_dir.join("sentinel"), b"x").unwrap();
+    assert!(write_doc(&occupied_dir, &doc).is_err());
+    let leftover_tmps = std::fs::read_dir(&d)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .count();
+    assert_eq!(leftover_tmps, 0, "rename error must remove tmp file");
+    remove_stray_tmp(&d.join("nonexistent-stray.tmp"));
+
+    // Non-ready apply, try_lock WouldBlock on note_stop_told/finish_close, and retry_save no-op.
+    let unready = OwnerControl::new();
+    unready.enabled.store(true, Ordering::Release);
+    assert_eq!(
+        unready.apply(&Action::Stop, "not-ready-1", at(1)),
+        Err(Refusal::NotReady)
+    );
+    assert!(unready.retry_save());
+    let held = unready.lock();
+    assert!(!unready.note_stop_told(1));
+    assert!(!unready.finish_close(at(1), CloseOutcome::Flat, at(2)));
+    drop(held);
+
     let _ = std::fs::remove_dir_all(&d);
 }
