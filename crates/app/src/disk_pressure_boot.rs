@@ -35,8 +35,8 @@ use std::time::Duration;
 use tickvault_common::config::{PartitionRetentionConfig, QuestDbConfig};
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::ingest_shed::{
-    INGEST_SHED, ShedLevel, decide_shed_level_all_signals, free_fraction_from_used_pct,
-    runway_sessions, seconds_to_disk_full, wal_apply_lag_growing,
+    INGEST_SHED, ShedLevel, ShedSignalState, decide_shed_level_all_signals_tracked,
+    free_fraction_from_used_pct, wal_apply_lag_growing,
 };
 use tickvault_common::trading_calendar::TradingCalendar;
 use tickvault_storage::disk_health_watcher::{
@@ -128,6 +128,17 @@ pub const PASS_GATED_DEADLINE_STOPPED: &str = "deadline_stopped";
 /// newly eligible depth hour (PR DP-3/DP-10). Local `/metrics` only,
 /// registered at 0 when the loop starts.
 pub const REARM_RESET_COUNTER: &str = "tv_disk_pressure_rearm_reset_total";
+
+/// PR11 local `/metrics` gauge: `1.0` once the emergency disk ballast file has
+/// been automatically released at `ShedLevel::AllDepth`, `0.0` at boot.
+/// Local `/metrics` only (never exported to CloudWatch EMF).
+pub const DISK_BALLAST_RELEASED_GAUGE: &str = "tv_disk_ballast_released";
+
+/// Default emergency ballast file path (shared with `host-tuning apply`).
+const DEFAULT_DISK_BALLAST_PATH: &str = "/var/lib/tickvault/emergency-ballast.bin";
+/// Optional override environment variable (`TV_DISK_BALLAST_PATH`) for an
+/// app-writable ballast path.
+const DISK_BALLAST_PATH_ENV: &str = "TV_DISK_BALLAST_PATH";
 use tracing::{error, info, warn};
 
 /// Poll cadence. 60s matches the disk-health watcher: fast enough that a
@@ -377,6 +388,7 @@ async fn run_disk_pressure_loop(
     }
     metrics::counter!(PASS_GATED_COUNTER, "reason" => PASS_GATED_DEADLINE_STOPPED).increment(0);
     metrics::counter!(REARM_RESET_COUNTER).increment(0);
+    metrics::gauge!(DISK_BALLAST_RELEASED_GAUGE).set(0.0);
     let mut state = PressureState::default();
     // DA-13d: the last pass stood aside for the after-close depth pass.
     let mut last_stood_aside = false;
@@ -414,6 +426,8 @@ async fn run_disk_pressure_loop(
     // measure against the old anchor after a 40 GB reclaim would report a
     // burn that already happened as if it were still ahead of us.
     let mut burn_anchor: Option<(u64, u64)> = None;
+    let mut shed_state = ShedSignalState::default();
+    let mut ballast = BallastReleaseTracker::new(configured_ballast_path());
 
     loop {
         ticker.tick().await;
@@ -426,13 +440,10 @@ async fn run_disk_pressure_loop(
         // decisions that must be able to disagree.
         let mut free_bytes_seen: Option<u64> = None;
         // `statvfs` can block on a wedged disk (the case this loop exists
-        // for): run it on the blocking pool so it cannot hold a runtime worker.
+        // for): run it on the blocking pool with a bounded timeout so a wedged
+        // mount never freezes the shed/archival loop indefinitely.
         let probe_dir = data_dir.clone();
-        let outcome = tokio::task::spawn_blocking(move || probe_disk_free_bytes(&probe_dir))
-            .await
-            .unwrap_or(DiskHealthOutcome::ProbeFailed {
-                reason: "probe task did not complete",
-            });
+        let outcome = probe_disk_bounded(move || probe_disk_free_bytes(&probe_dir)).await;
         let probe = match outcome {
             DiskHealthOutcome::Ok {
                 free_bytes,
@@ -570,7 +581,8 @@ async fn run_disk_pressure_loop(
         // blind poll skips the decision entirely and holds, matching the
         // surrounding loop's rule that a blind probe never triggers an action.
         if let Some(pct) = probe.used_pct {
-            shed_for_reading(
+            let level = shed_for_reading(
+                &mut shed_state,
                 pct,
                 free_bytes_seen,
                 retention_at_floor(action, &state),
@@ -578,6 +590,7 @@ async fn run_disk_pressure_loop(
                 now_secs,
                 &cfg,
             );
+            ballast.on_shed_level_async(level).await;
         }
 
         match action {
@@ -742,7 +755,8 @@ async fn run_disk_pressure_loop(
                     move || probe_disk_free_bytes(&watch_dir),
                     |pct, free_bytes| {
                         used_gauge.set(f64::from(pct));
-                        shed_for_reading(
+                        let level = shed_for_reading(
+                            &mut shed_state,
                             pct,
                             Some(free_bytes),
                             at_floor,
@@ -750,6 +764,7 @@ async fn run_disk_pressure_loop(
                             started.elapsed().as_secs(),
                             &cfg,
                         );
+                        ballast.on_shed_level_in_pass(level);
                     },
                 )
                 .await;
@@ -873,23 +888,22 @@ fn retention_at_floor(action: PressureAction, state: &PressureState) -> bool {
         || state.episode.is_some_and(|ep| ep.reclaim_exhausted())
 }
 
-/// The shed level for one volume reading, with the free bytes and the session
-/// burn it was decided on. Keeps `burn_anchor`. O(1).
+/// The shed level and projections `(level, secs_to_disk_full, runway_sessions)`
+/// for one volume reading. Keeps `shed_state` (independent per-signal
+/// hysteresis) and `burn_anchor`. O(1).
 ///
-/// The runway half, and the fallback is the load-bearing part. A byte count we
-/// did not get is an UNKNOWN runway, never a zero one: `runway_sessions` is
-/// inert on a zero BURN, so standing the burn down leaves the fractional half
-/// deciding alone. Passing a 0-byte fallback with a real burn would read as no
-/// runway at all and shed everything on a poll that saw nothing.
+/// Passing `free_bytes_seen: Option<u64>` directly into
+/// [`decide_shed_level_all_signals_tracked`] ensures an absent byte count NEVER
+/// feeds a synthetic `0` into `runway_sessions` or `seconds_to_disk_full`.
 fn shed_level_for(
-    current: ShedLevel,
+    shed_state: &mut ShedSignalState,
     pct: u8,
     free_bytes_seen: Option<u64>,
     retention_at_floor: bool,
     burn_anchor: &mut Option<(u64, u64)>,
     now_secs: u64,
     cfg: &PartitionRetentionConfig,
-) -> (ShedLevel, u64, u64) {
+) -> (ShedLevel, Option<u64>, Option<f64>) {
     // Anchor maintenance, before the decision reads it.
     if let Some(bytes) = free_bytes_seen {
         let re_anchor = burn_anchor
@@ -898,15 +912,11 @@ fn shed_level_for(
             *burn_anchor = Some((bytes, now_secs));
         }
     }
-    let (runway_free_bytes, runway_burn) = match free_bytes_seen {
-        Some(bytes) => (bytes, cfg.ingest_shed_session_burn_bytes),
-        None => (0, 0),
-    };
-    let next = decide_shed_level_all_signals(
-        current,
+    decide_shed_level_all_signals_tracked(
+        shed_state,
         free_fraction_from_used_pct(pct),
-        runway_free_bytes,
-        runway_burn,
+        free_bytes_seen,
+        cfg.ingest_shed_session_burn_bytes,
         retention_at_floor,
         *burn_anchor,
         now_secs,
@@ -918,22 +928,23 @@ fn shed_level_for(
         // backlog is a shed signal at all — briefly, it is the failure that
         // PRECEDES a full disk, and every other trigger here measures the disk.
         wal_apply_lag_growing(),
-    );
-    (next, runway_free_bytes, runway_burn)
+    )
 }
 
 /// Decides and sets the shed level for one volume reading, and publishes the
-/// two projections. Called on every readable poll, during a pass too. O(1).
+/// two projections directly from [`shed_level_for`] without recomputing them.
+/// Called on every readable poll, during a pass too. O(1).
 fn shed_for_reading(
+    shed_state: &mut ShedSignalState,
     pct: u8,
     free_bytes_seen: Option<u64>,
     retention_at_floor: bool,
     burn_anchor: &mut Option<(u64, u64)>,
     now_secs: u64,
     cfg: &PartitionRetentionConfig,
-) {
-    let (next, runway_free_bytes, runway_burn) = shed_level_for(
-        INGEST_SHED.level(),
+) -> ShedLevel {
+    let (next, secs_to_full, runway) = shed_level_for(
+        shed_state,
         pct,
         free_bytes_seen,
         retention_at_floor,
@@ -946,8 +957,6 @@ fn shed_for_reading(
     // gate arms, and a gauge that only moved at transitions could never show
     // the approach. The box's own measurement, published so the operator can
     // see the burn it is acting on rather than only its verdict.
-    let secs_to_full = burn_anchor
-        .and_then(|(af, asec)| seconds_to_disk_full(af, asec, runway_free_bytes, now_secs));
     if let Some(secs) = secs_to_full {
         // The gauge is f64 and the value is at most ~86,400 seconds.
         // APPROVED: seconds within a day, far below 2^53.
@@ -955,7 +964,6 @@ fn shed_for_reading(
         metrics::gauge!("tv_disk_seconds_to_full").set(secs as f64);
     }
 
-    let runway = runway_sessions(runway_free_bytes, runway_burn);
     if let Some(sessions) = runway {
         metrics::gauge!("tv_disk_runway_sessions").set(sessions);
     }
@@ -974,12 +982,473 @@ fn shed_for_reading(
              once free space recovers"
         );
     }
+    next
 }
 
 /// Longest one volume reading may take while a pass runs; a later one is
 /// skipped, as a failed one is.
 const IN_PASS_PROBE_TIMEOUT: Duration = Duration::from_secs(IN_PASS_PROBE_TIMEOUT_SECS);
 const IN_PASS_PROBE_TIMEOUT_SECS: u64 = 10;
+
+/// Longest the main-loop `statvfs` probe may block before returning
+/// `ProbeFailed`, so a wedged mount never freezes the shed/archival loop.
+const MAIN_LOOP_PROBE_TIMEOUT_SECS: u64 = IN_PASS_PROBE_TIMEOUT_SECS;
+const MAIN_LOOP_PROBE_TIMEOUT: Duration = Duration::from_secs(MAIN_LOOP_PROBE_TIMEOUT_SECS);
+
+/// Runs `probe` on Tokio's blocking pool with a hard [`MAIN_LOOP_PROBE_TIMEOUT`].
+async fn probe_disk_bounded(
+    probe: impl FnOnce() -> DiskHealthOutcome + Send + 'static,
+) -> DiskHealthOutcome {
+    probe_disk_bounded_with_timeout(probe, MAIN_LOOP_PROBE_TIMEOUT).await
+}
+
+async fn probe_disk_bounded_with_timeout(
+    probe: impl FnOnce() -> DiskHealthOutcome + Send + 'static,
+    timeout: Duration,
+) -> DiskHealthOutcome {
+    match tokio::time::timeout(timeout, tokio::task::spawn_blocking(probe)).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(_)) => DiskHealthOutcome::ProbeFailed {
+            reason: "probe task did not complete",
+        },
+        Err(_) => DiskHealthOutcome::ProbeFailed {
+            reason: "probe timed out on wedged filesystem",
+        },
+    }
+}
+
+/// Forbidden prefix for `TV_DISK_BALLAST_PATH`: ballast must never live inside
+/// the QuestDB / WAL / spill data tree.
+const FORBIDDEN_BALLAST_PREFIX: &str = "/opt/tickvault/data";
+
+/// Validates a candidate `TV_DISK_BALLAST_PATH` override.
+///
+/// Requires an absolute path with zero `..` (`Component::ParentDir`) segments,
+/// a valid normal leaf filename, and a location outside `/opt/tickvault/data`.
+pub(crate) fn validate_ballast_path(raw: &str) -> Result<PathBuf, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty path");
+    }
+    let path = std::path::Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err("path must be absolute");
+    }
+    let Some(raw_leaf) = trimmed.rsplit('/').next() else {
+        return Err("path must have a valid leaf filename");
+    };
+    if raw_leaf.is_empty() || raw_leaf == "." || raw_leaf == ".." {
+        return Err("path must have a valid leaf filename");
+    }
+    if !matches!(
+        path.components().next_back(),
+        Some(std::path::Component::Normal(_))
+    ) {
+        return Err("path must have a valid leaf filename");
+    }
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::ParentDir => return Err("path must not contain '..'"),
+            std::path::Component::CurDir => continue,
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if normalized.file_name().is_none()
+        || normalized.parent().is_none_or(|p| p.as_os_str().is_empty())
+    {
+        return Err("path must have a valid leaf filename");
+    }
+    if normalized.starts_with(FORBIDDEN_BALLAST_PREFIX) {
+        return Err("path must not be inside /opt/tickvault/data");
+    }
+    Ok(normalized)
+}
+
+/// Resolves `TV_DISK_BALLAST_PATH` from an optional environment value, falling
+/// back to [`DEFAULT_DISK_BALLAST_PATH`] and invoking `on_invalid(raw, reason)`
+/// when validation rejects the configured value.
+pub(crate) fn resolve_ballast_path(
+    env_val: Option<&str>,
+    on_invalid: &dyn Fn(&str, &str),
+) -> PathBuf {
+    let Some(raw) = env_val.map(str::trim).filter(|s| !s.is_empty()) else {
+        return PathBuf::from(DEFAULT_DISK_BALLAST_PATH);
+    };
+    match validate_ballast_path(raw) {
+        Ok(valid) => valid,
+        Err(reason) => {
+            on_invalid(raw, reason);
+            PathBuf::from(DEFAULT_DISK_BALLAST_PATH)
+        }
+    }
+}
+
+fn configured_ballast_path() -> PathBuf {
+    let raw = std::env::var(DISK_BALLAST_PATH_ENV).ok();
+    resolve_ballast_path(raw.as_deref(), &|value, reason| {
+        warn!(
+            path = value,
+            reason,
+            fallback = DEFAULT_DISK_BALLAST_PATH,
+            "ignoring invalid TV_DISK_BALLAST_PATH — falling back to default ballast path"
+        );
+    })
+}
+
+/// Opens `path`'s parent directory with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW`
+/// and returns `(dirfd, leaf_name)` so subsequent `openat`/`statat`/`unlinkat`
+/// operations are anchored to the verified directory descriptor with zero
+/// parent/leaf TOCTOU.
+#[cfg(unix)]
+pub(crate) fn open_ballast_parent_dir(
+    path: &std::path::Path,
+) -> std::io::Result<(std::fs::File, std::ffi::OsString)> {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "ballast path has no parent directory",
+        ));
+    };
+    let Some(leaf) = path.file_name().filter(|n| !n.is_empty()) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "ballast path has no leaf filename",
+        ));
+    };
+    let fd = rustix::fs::openat(
+        rustix::fs::CWD,
+        parent,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(std::io::Error::from)?;
+    Ok((std::fs::File::from(fd), leaf.to_os_string()))
+}
+
+#[derive(Debug)]
+pub(crate) enum BallastReleaseOutcome {
+    Released,
+    AlreadyAbsent,
+    PermissionDenied,
+    RefusedNonRegular,
+    Failed(std::io::Error),
+}
+
+/// Unlinks the emergency ballast file using a parent `dirfd` opened with
+/// `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` plus anchored `statat(AT_SYMLINK_NOFOLLOW)`
+/// and `unlinkat`, then calls `dirfd.sync_all()` so the reclaim is durable.
+pub(crate) fn release_ballast_file_anchored(path: &std::path::Path) -> BallastReleaseOutcome {
+    #[cfg(unix)]
+    {
+        let (dirfd, leaf) = match open_ballast_parent_dir(path) {
+            Ok(pair) => pair,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return BallastReleaseOutcome::AlreadyAbsent;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                return BallastReleaseOutcome::PermissionDenied;
+            }
+            Err(err)
+                if matches!(
+                    rustix::io::Errno::from_io_error(&err),
+                    Some(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR)
+                ) =>
+            {
+                return BallastReleaseOutcome::RefusedNonRegular;
+            }
+            Err(err) => return BallastReleaseOutcome::Failed(err),
+        };
+        let stat = match rustix::fs::statat(&dirfd, &leaf, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
+            Err(errno) => {
+                let err = std::io::Error::from(errno);
+                return match err.kind() {
+                    std::io::ErrorKind::NotFound => BallastReleaseOutcome::AlreadyAbsent,
+                    std::io::ErrorKind::PermissionDenied => BallastReleaseOutcome::PermissionDenied,
+                    _ => BallastReleaseOutcome::Failed(err),
+                };
+            }
+        };
+        if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile {
+            return BallastReleaseOutcome::RefusedNonRegular;
+        }
+        match rustix::fs::unlinkat(&dirfd, &leaf, rustix::fs::AtFlags::empty()) {
+            Ok(()) => {
+                if let Err(err) = dirfd.sync_all() {
+                    tracing::debug!(
+                        path = %path.display(),
+                        error = %err,
+                        "ballast parent directory fsync failed after unlink"
+                    );
+                }
+                BallastReleaseOutcome::Released
+            }
+            Err(errno) => {
+                let err = std::io::Error::from(errno);
+                match err.kind() {
+                    std::io::ErrorKind::NotFound => BallastReleaseOutcome::AlreadyAbsent,
+                    std::io::ErrorKind::PermissionDenied => BallastReleaseOutcome::PermissionDenied,
+                    _ => BallastReleaseOutcome::Failed(err),
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        BallastReleaseOutcome::AlreadyAbsent
+    }
+}
+
+/// Checks via anchored `dirfd` + `statat(AT_SYMLINK_NOFOLLOW)` whether a regular
+/// ballast file currently exists at `path`.
+fn ballast_regular_file_exists_sync(path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok((dirfd, leaf)) = open_ballast_parent_dir(path) else {
+            return false;
+        };
+        rustix::fs::statat(&dirfd, &leaf, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|st| {
+            rustix::fs::FileType::from_raw_mode(st.st_mode) == rustix::fs::FileType::RegularFile
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// RAII guard that always clears `BallastReleaseTracker::in_flight` on drop,
+/// even if a release/re-arm future is cancelled or panics.
+struct BallastInFlightGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for BallastInFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// PR11 automatic ballast release tracker triggered only at `ShedLevel::AllDepth`.
+struct BallastReleaseTracker {
+    path: PathBuf,
+    released: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    in_flight: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    attempted_in_episode: bool,
+}
+
+impl BallastReleaseTracker {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            released: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            in_flight: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            attempted_in_episode: false,
+        }
+    }
+
+    fn try_acquire_in_flight(&self) -> Option<BallastInFlightGuard> {
+        self.in_flight
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .ok()
+            .map(|_| BallastInFlightGuard(std::sync::Arc::clone(&self.in_flight)))
+    }
+
+    fn apply_outcome(&mut self, outcome: BallastReleaseOutcome) {
+        match outcome {
+            BallastReleaseOutcome::Released => {
+                self.released
+                    .store(true, std::sync::atomic::Ordering::Release);
+                self.attempted_in_episode = true;
+                metrics::gauge!(DISK_BALLAST_RELEASED_GAUGE).set(1.0);
+                warn!(
+                    code = ErrorCode::StorageGap05DiskPressureUnrelievable.code_str(),
+                    source = "disk_ballast_auto_released",
+                    path = %self.path.display(),
+                    "disk pressure reached AllDepth — automatically released emergency \
+                     disk ballast file to reclaim emergency headroom"
+                );
+            }
+            BallastReleaseOutcome::AlreadyAbsent => {
+                self.attempted_in_episode = true;
+                tracing::debug!(
+                    path = %self.path.display(),
+                    "disk-ballast auto-release skipped: ballast file already absent"
+                );
+            }
+            BallastReleaseOutcome::PermissionDenied => {
+                self.attempted_in_episode = true;
+                warn!(
+                    code = ErrorCode::StorageGap05DiskPressureUnrelievable.code_str(),
+                    source = "disk_ballast_auto_release_eacces",
+                    path = %self.path.display(),
+                    "disk pressure reached AllDepth but automatic emergency ballast \
+                     release received EACCES — continuing without crash; release manually \
+                     via `tickvault-host host-tuning release-ballast` or configure \
+                     TV_DISK_BALLAST_PATH on an app-writable path"
+                );
+            }
+            BallastReleaseOutcome::RefusedNonRegular => {
+                self.attempted_in_episode = true;
+                warn!(
+                    code = ErrorCode::StorageGap05DiskPressureUnrelievable.code_str(),
+                    source = "disk_ballast_auto_release_non_regular",
+                    path = %self.path.display(),
+                    "refused to auto-release emergency disk ballast: path is not a regular file"
+                );
+            }
+            BallastReleaseOutcome::Failed(err) => {
+                self.attempted_in_episode = true;
+                warn!(
+                    code = ErrorCode::StorageGap05DiskPressureUnrelievable.code_str(),
+                    source = "disk_ballast_auto_release_failed",
+                    path = %self.path.display(),
+                    error = %err,
+                    "emergency disk ballast auto-release failed — continuing without crash"
+                );
+            }
+        }
+    }
+
+    /// Main-loop entry point: executes ballast release off Tokio worker threads
+    /// with a bounded timeout when `level == ShedLevel::AllDepth`, and re-arms
+    /// (`released = false`, gauge `0.0`) when `level == ShedLevel::None` and
+    /// the regular ballast file exists again.
+    async fn on_shed_level_async(&mut self, level: ShedLevel) {
+        if level != ShedLevel::AllDepth {
+            self.attempted_in_episode = false;
+            if level == ShedLevel::None
+                && self.released.load(std::sync::atomic::Ordering::Acquire)
+                && let Some(_in_flight_guard) = self.try_acquire_in_flight()
+            {
+                let path = self.path.clone();
+                let exists = tokio::time::timeout(
+                    MAIN_LOOP_PROBE_TIMEOUT,
+                    tokio::task::spawn_blocking(move || ballast_regular_file_exists_sync(&path)),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or(false);
+                if exists {
+                    self.released
+                        .store(false, std::sync::atomic::Ordering::Release);
+                    metrics::gauge!(DISK_BALLAST_RELEASED_GAUGE).set(0.0);
+                    info!(
+                        path = %self.path.display(),
+                        "emergency disk ballast file restored on disk — re-armed auto-release"
+                    );
+                }
+            }
+            return;
+        }
+        if self.released.load(std::sync::atomic::Ordering::Acquire) || self.attempted_in_episode {
+            return;
+        }
+        let Some(_in_flight_guard) = self.try_acquire_in_flight() else {
+            return;
+        };
+        let path = self.path.clone();
+        let outcome = match tokio::time::timeout(
+            MAIN_LOOP_PROBE_TIMEOUT,
+            tokio::task::spawn_blocking(move || release_ballast_file_anchored(&path)),
+        )
+        .await
+        {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(_)) => {
+                BallastReleaseOutcome::Failed(std::io::Error::other("ballast task aborted"))
+            }
+            Err(_) => BallastReleaseOutcome::Failed(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "ballast release timed out on wedged filesystem",
+            )),
+        };
+        self.apply_outcome(outcome);
+    }
+
+    /// In-pass entry point (called from sync `on_reading`): fires a bounded
+    /// background release task if `AllDepth` is entered mid-pass (or re-arms
+    /// if `None` is reached after the ballast file has been restored).
+    fn on_shed_level_in_pass(&mut self, level: ShedLevel) {
+        if level != ShedLevel::AllDepth {
+            self.attempted_in_episode = false;
+            if level == ShedLevel::None
+                && self.released.load(std::sync::atomic::Ordering::Acquire)
+                && let Some(in_flight_guard) = self.try_acquire_in_flight()
+            {
+                let path = self.path.clone();
+                let released = std::sync::Arc::clone(&self.released);
+                tokio::spawn(async move {
+                    let _guard = in_flight_guard;
+                    let p = path.clone();
+                    let exists = tokio::time::timeout(
+                        MAIN_LOOP_PROBE_TIMEOUT,
+                        tokio::task::spawn_blocking(move || ballast_regular_file_exists_sync(&p)),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or(false);
+                    if exists {
+                        released.store(false, std::sync::atomic::Ordering::Release);
+                        metrics::gauge!(DISK_BALLAST_RELEASED_GAUGE).set(0.0);
+                        info!(
+                            path = %path.display(),
+                            "emergency disk ballast file restored on disk — re-armed auto-release"
+                        );
+                    }
+                });
+            }
+            return;
+        }
+        if self.released.load(std::sync::atomic::Ordering::Acquire) || self.attempted_in_episode {
+            return;
+        }
+        let Some(in_flight_guard) = self.try_acquire_in_flight() else {
+            return;
+        };
+        self.attempted_in_episode = true;
+        let path = self.path.clone();
+        let released = std::sync::Arc::clone(&self.released);
+        let in_flight = std::sync::Arc::clone(&self.in_flight);
+        tokio::spawn(async move {
+            let _guard = in_flight_guard;
+            let p = path.clone();
+            let outcome = match tokio::time::timeout(
+                MAIN_LOOP_PROBE_TIMEOUT,
+                tokio::task::spawn_blocking(move || release_ballast_file_anchored(&p)),
+            )
+            .await
+            {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(_)) => {
+                    BallastReleaseOutcome::Failed(std::io::Error::other("ballast task aborted"))
+                }
+                Err(_) => BallastReleaseOutcome::Failed(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "ballast release timed out on wedged filesystem",
+                )),
+            };
+            let mut tmp = Self {
+                path,
+                released,
+                in_flight,
+                attempted_in_episode: true,
+            };
+            tmp.apply_outcome(outcome);
+        });
+    }
+}
 
 /// Drives `pass` to its end and, at every tick of `ticker` meanwhile, reads
 /// the volume with `probe` on the blocking pool and hands a usable reading
@@ -2351,7 +2820,7 @@ mod tests {
         let cfg = cfg();
         let mut state = PressureState::default();
         apply_action(&mut state, PressureAction::StartEpisode, 0, Some(0));
-        let mut level = ShedLevel::None;
+        let mut shed_state = ShedSignalState::default();
         let mut anchor = None;
         // The same poll time throughout, so no burn rate can be measured and
         // only the free-space limits decide.
@@ -2363,7 +2832,8 @@ mod tests {
             let decided = decide_pressure_action(PressureProbe::used(used), &state, &cfg, 60);
             assert_eq!(decided, action, "used {used}");
             let at_floor = retention_at_floor(decided, &state);
-            level = shed_level_for(level, used, None, at_floor, &mut anchor, 60, &cfg).0;
+            let level =
+                shed_level_for(&mut shed_state, used, None, at_floor, &mut anchor, 60, &cfg).0;
             assert_eq!(level, want, "used {used}");
             apply_action(&mut state, decided, 60, None);
         }
@@ -2395,6 +2865,7 @@ mod tests {
             tokio::time::interval(Duration::from_secs(DISK_PRESSURE_POLL_INTERVAL_SECS));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticker.tick().await;
+        let mut shed_state = ShedSignalState::default();
         let mut level = ShedLevel::None;
         let mut anchor = None;
         let mut readings = 0_u32;
@@ -2410,7 +2881,16 @@ mod tests {
             },
             |pct, free| {
                 readings += 1;
-                level = shed_level_for(level, pct, Some(free), false, &mut anchor, 0, &cfg).0;
+                level = shed_level_for(
+                    &mut shed_state,
+                    pct,
+                    Some(free),
+                    false,
+                    &mut anchor,
+                    0,
+                    &cfg,
+                )
+                .0;
             },
         )
         .await;
@@ -2452,11 +2932,8 @@ mod tests {
         let production = src.split(test_marker).next().unwrap_or(src);
 
         assert!(
-            production.contains("decide_shed_level_all_signals("),
-            "the loop must use the runway-aware decision; the percentage-only \
-             gate never armed on the day this trigger was written for. \
-             Superseded 2026-08-28: the call is now all_signals, which \
-             SUBSUMES the configured runway and adds the box.s own measurement"
+            production.contains("decide_shed_level_all_signals_tracked("),
+            "the loop must use the stateful tracked all-signals decision"
         );
         assert!(
             production.contains("cfg.ingest_shed_session_burn_bytes"),
@@ -2472,51 +2949,260 @@ mod tests {
 
     #[test]
     fn a_byte_count_the_probe_never_returned_stands_the_runway_down() {
-        // The blind-reading bug, in its runway form. `free_bytes_seen` is set
-        // in the SAME match arm as `used_pct`, so today they are `Some`
-        // together — but that coupling is implicit, and a future edit that
-        // moved either one would leave `0` bytes flowing into a live burn.
-        // Zero free bytes against a real burn reads as ZERO runway, which
-        // sheds every order-book row on a poll that saw nothing at all.
+        // The blind-reading bug, in both its runway and exhaustion forms:
+        // passing `None` directly into `decide_shed_level_all_signals_tracked`
+        // prevents a synthetic `0` byte count from flowing into EITHER
+        // `runway_sessions` OR `seconds_to_disk_full`.
         let src = include_str!("disk_pressure_boot.rs");
         let test_marker = concat!("#[cfg(", "test)]");
         let production = src.split(test_marker).next().unwrap_or(src);
 
         assert!(
-            production.contains("None => (0, 0)"),
-            "an absent byte count must stand the BURN down too — passing 0 \
-             bytes with a live burn is the blind-probe restore bug inverted"
+            !production.contains("None => (0, 0)"),
+            "converting None free_bytes to 0 previously triggered false exhaustion AllDepth"
         );
         assert!(
             !production.contains("free_bytes_seen.unwrap_or(0)"),
             "a bare 0-byte fallback is exactly the shape this guard forbids"
         );
 
-        // And the arithmetic behind it, so the scan above is pinned to a real
-        // failure rather than to a spelling.
-        assert_eq!(
-            tickvault_common::ingest_shed::decide_shed_level_with_runway(
-                tickvault_common::ingest_shed::ShedLevel::None,
-                0.55,            // a healthy-looking disk
-                0,               // the byte count we did NOT get
-                148_000_000_000, // a real measured burn
-                false,
-            ),
-            tickvault_common::ingest_shed::ShedLevel::AllDepth,
-            "0 bytes with a live burn sheds everything — which is precisely \
-             why the burn is stood down when the byte count is missing"
+        // Behavioral regression proof: anchored at 500 GiB, 2h later a poll with
+        // `free_bytes_seen = None` and a live session burn must NOT trigger AllDepth.
+        let mut c = cfg();
+        c.ingest_shed_session_burn_bytes = 148_000_000_000;
+        let mut shed_state = ShedSignalState::default();
+        let mut anchor = Some((500_000_000_000_u64, 0_u64));
+        let (lvl, secs_to_full, runway) = shed_level_for(
+            &mut shed_state,
+            45, // 55% free
+            None,
+            false,
+            &mut anchor,
+            tickvault_common::ingest_shed::MIN_BURN_OBSERVATION_SECS + 120,
+            &c,
         );
-        assert_eq!(
-            tickvault_common::ingest_shed::decide_shed_level_with_runway(
-                tickvault_common::ingest_shed::ShedLevel::None,
-                0.55,
-                0, // same blind reading …
-                0, // … with the burn stood down, as production does
-                false,
-            ),
-            tickvault_common::ingest_shed::ShedLevel::None,
-            "with the burn stood down a blind byte count changes nothing"
+        assert_eq!(lvl, ShedLevel::None);
+        assert_eq!(secs_to_full, None);
+        assert_eq!(runway, None);
+    }
+
+    #[tokio::test]
+    async fn test_main_loop_probe_disk_bounded_times_out_on_wedged_disk() {
+        const TEST_PROBE_TIMEOUT_MS: u64 = 50;
+        const TEST_WEDGED_WAIT_SECS: u64 = 5;
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let outcome = probe_disk_bounded_with_timeout(
+            move || {
+                // Simulate a wedged kernel statvfs call that blocks past the probe timeout.
+                let _ = rx.recv_timeout(Duration::from_secs(TEST_WEDGED_WAIT_SECS));
+                DiskHealthOutcome::Ok {
+                    free_bytes: 100,
+                    total_bytes: 100,
+                }
+            },
+            Duration::from_millis(TEST_PROBE_TIMEOUT_MS),
+        )
+        .await;
+        drop(tx);
+        assert!(
+            matches!(outcome, DiskHealthOutcome::ProbeFailed { .. }),
+            "wedged probe must time out and return ProbeFailed instead of hanging the loop"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_pr11_ballast_auto_releases_only_at_all_depth_and_handles_symlink_and_eacces() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let base =
+            std::env::temp_dir().join(format!("tv-ballast-auto-release-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&base);
+
+        // 1. Regular ballast file: untouched at None / InlineDepth, released at AllDepth.
+        let ballast_file = base.join("emergency-ballast.bin");
+        std::fs::write(&ballast_file, vec![0u8; 4096]).expect("seed ballast");
+        let mut tracker = BallastReleaseTracker::new(ballast_file.clone());
+        tracker.on_shed_level_async(ShedLevel::None).await;
+        assert!(ballast_file.exists(), "must not release at ShedLevel::None");
+        tracker.on_shed_level_async(ShedLevel::InlineDepth).await;
+        assert!(
+            ballast_file.exists(),
+            "must not release at ShedLevel::InlineDepth"
+        );
+        tracker.on_shed_level_async(ShedLevel::AllDepth).await;
+        assert!(
+            !ballast_file.exists(),
+            "must auto-release regular ballast file at ShedLevel::AllDepth"
+        );
+        assert!(
+            tracker.released.load(std::sync::atomic::Ordering::Acquire),
+            "released flag must flip to true"
+        );
+
+        // 2. Symlink at ballast path: refused without touching target or unlinking symlink.
+        let victim = base.join("victim.bin");
+        std::fs::write(&victim, b"keep-me").expect("seed victim");
+        let link = base.join("symlink-ballast.bin");
+        let _ = rustix::fs::unlink(&link);
+        std::os::unix::fs::symlink(&victim, &link).expect("symlink");
+        let mut link_tracker = BallastReleaseTracker::new(link.clone());
+        link_tracker.on_shed_level_async(ShedLevel::AllDepth).await;
+        assert!(
+            link.symlink_metadata().is_ok(),
+            "symlink ballast must be refused"
+        );
+        assert_eq!(std::fs::read(&victim).expect("victim intact"), b"keep-me");
+        assert!(
+            !link_tracker
+                .released
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
+        let _ = rustix::fs::unlink(&link);
+        let _ = rustix::fs::unlink(&victim);
+
+        // 3. EACCES directory: graceful coded warning, zero crash, released stays false.
+        let ro_dir = base.join("ro-dir");
+        let _ = std::fs::create_dir_all(&ro_dir);
+        let ro_ballast = ro_dir.join("emergency-ballast.bin");
+        std::fs::write(&ro_ballast, vec![0u8; 64]).expect("seed ro ballast");
+        let _ = std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555));
+        let mut ro_tracker = BallastReleaseTracker::new(ro_ballast.clone());
+        ro_tracker.on_shed_level_async(ShedLevel::AllDepth).await;
+        // Restore write bit for cleanup.
+        let _ = std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755));
+        if rustix::process::getuid().is_root() {
+            // Root bypasses DAC 0555; test still verifies no panic.
+        } else {
+            assert!(
+                ro_ballast.exists(),
+                "unprivileged EACCES leaves ballast intact without crashing"
+            );
+            assert!(
+                !ro_tracker
+                    .released
+                    .load(std::sync::atomic::Ordering::Acquire)
+            );
+        }
+        let _ = rustix::fs::unlink(&ro_ballast);
+        let _ = rustix::fs::rmdir(&ro_dir);
+        let _ = rustix::fs::rmdir(&base);
+    }
+
+    #[test]
+    fn test_validate_and_resolve_ballast_path_rejects_unsafe_paths() {
+        // Valid absolute path outside /opt/tickvault/data.
+        assert_eq!(
+            validate_ballast_path("/var/lib/tickvault/custom-ballast.bin"),
+            Ok(PathBuf::from("/var/lib/tickvault/custom-ballast.bin"))
+        );
+
+        // Relative, parent traversal, missing leaf, and /opt/tickvault/data paths are rejected.
+        for bad in [
+            "",
+            "   ",
+            "relative/ballast.bin",
+            "/var/lib/tickvault/../etc/passwd",
+            "/",
+            "/var/lib/tickvault/",
+            "/var/lib/tickvault/.",
+            "/opt/tickvault/data",
+            "/opt/tickvault/data/ballast.bin",
+            "/opt/tickvault/data/./sub/ballast.bin",
+            "/opt/tickvault//data/questdb/ballast.bin",
+        ] {
+            assert!(
+                validate_ballast_path(bad).is_err(),
+                "expected invalid ballast path to be rejected: {bad:?}"
+            );
+        }
+
+        // resolve_ballast_path falls back to default and invokes warning callback.
+        let warned = std::cell::RefCell::new(Vec::<String>::new());
+        let resolved =
+            resolve_ballast_path(Some("/opt/tickvault/data/evil.bin"), &|raw, reason| {
+                warned.borrow_mut().push(format!("{raw}:{reason}"))
+            });
+        assert_eq!(resolved, PathBuf::from(DEFAULT_DISK_BALLAST_PATH));
+        assert_eq!(warned.borrow().len(), 1);
+
+        // Empty / unset env silently returns default without warning.
+        let warned_unset = std::cell::RefCell::new(Vec::<String>::new());
+        assert_eq!(
+            resolve_ballast_path(None, &|r, msg| warned_unset
+                .borrow_mut()
+                .push(format!("{r}:{msg}"))),
+            PathBuf::from(DEFAULT_DISK_BALLAST_PATH)
+        );
+        assert!(warned_unset.borrow().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_ballast_tracker_in_flight_guard_rearms_on_none_and_rejects_symlink_parent() {
+        let base = std::env::temp_dir().join(format!(
+            "tv-ballast-rearm-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&base).expect("mkdir");
+
+        // 1. Parent directory symlink must be refused by O_DIRECTORY | O_NOFOLLOW.
+        let real_dir = base.join("real-parent");
+        std::fs::create_dir_all(&real_dir).expect("mkdir real");
+        let victim = real_dir.join("emergency-ballast.bin");
+        std::fs::write(&victim, b"untouched").expect("seed victim");
+        let sym_parent = base.join("sym-parent");
+        std::os::unix::fs::symlink(&real_dir, &sym_parent).expect("symlink parent");
+        assert!(matches!(
+            release_ballast_file_anchored(&sym_parent.join("emergency-ballast.bin")),
+            BallastReleaseOutcome::RefusedNonRegular
+        ));
+        assert_eq!(std::fs::read(&victim).expect("victim intact"), b"untouched");
+
+        // 2. in_flight CAS guard blocks duplicate concurrent release attempts.
+        let ballast = base.join("emergency-ballast.bin");
+        std::fs::write(&ballast, vec![0u8; 4096]).expect("seed ballast");
+        let mut tracker = BallastReleaseTracker::new(ballast.clone());
+        let held = tracker.try_acquire_in_flight().expect("acquire in_flight");
+        tracker.on_shed_level_async(ShedLevel::AllDepth).await;
+        assert!(
+            ballast.exists(),
+            "while in_flight is true, on_shed_level_async must not run a concurrent unlink"
+        );
+        drop(held);
+
+        // 3. Once in_flight clears, AllDepth releases ballast; recreating ballast
+        //    and transitioning to ShedLevel::None resets `released` so a second
+        //    AllDepth episode releases it again!
+        tracker.on_shed_level_async(ShedLevel::AllDepth).await;
+        assert!(!ballast.exists());
+        assert!(tracker.released.load(std::sync::atomic::Ordering::Acquire));
+
+        // Transition to None while file is still absent keeps `released = true`.
+        tracker.on_shed_level_async(ShedLevel::None).await;
+        assert!(tracker.released.load(std::sync::atomic::Ordering::Acquire));
+
+        // Recreate ballast file and observe ShedLevel::None -> resets `released = false`.
+        std::fs::write(&ballast, vec![0u8; 4096]).expect("recreate ballast");
+        tracker.on_shed_level_async(ShedLevel::None).await;
+        assert!(
+            !tracker.released.load(std::sync::atomic::Ordering::Acquire),
+            "ShedLevel::None with restored ballast file must re-arm tracker"
+        );
+
+        // Second AllDepth episode releases the restored ballast file.
+        tracker.on_shed_level_async(ShedLevel::AllDepth).await;
+        assert!(!ballast.exists());
+        assert!(tracker.released.load(std::sync::atomic::Ordering::Acquire));
+
+        let _ = rustix::fs::unlink(&sym_parent);
+        let _ = rustix::fs::unlink(&victim);
+        let _ = rustix::fs::rmdir(&real_dir);
+        let _ = rustix::fs::rmdir(&base);
     }
 }
 
@@ -2535,8 +3221,8 @@ mod self_measured_burn_tests {
         let production = src.split(marker).next().unwrap_or(src);
 
         assert!(
-            production.contains("decide_shed_level_all_signals("),
-            "the loop must consult the self-measured signal, not only config"
+            production.contains("decide_shed_level_all_signals_tracked("),
+            "the loop must consult the self-measured signal via tracked state, not only config"
         );
         assert!(
             production.contains("let mut burn_anchor: Option<(u64, u64)> = None;"),
@@ -2694,5 +3380,48 @@ mod probe_health_wiring_tests {
             prod[fold..].contains("note_episode_level(&mut state, action, probe.used_pct, &cfg);"),
             "a just-opened episode is marked after the fold"
         );
+    }
+
+    #[test]
+    fn test_validate_ballast_path_open_ballast_parent_dir_and_release_ballast_file_anchored() {
+        #[cfg(unix)]
+        use crate::disk_pressure_boot::open_ballast_parent_dir;
+        use crate::disk_pressure_boot::{
+            BallastReleaseOutcome, release_ballast_file_anchored, validate_ballast_path,
+        };
+
+        assert!(validate_ballast_path("/var/lib/tickvault/ballast.bin").is_ok());
+        assert!(validate_ballast_path("relative.bin").is_err());
+        assert!(validate_ballast_path("/var/lib/../etc/passwd").is_err());
+        assert!(validate_ballast_path("/opt/tickvault/data/ballast.bin").is_err());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "tv_ballast_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&tmp).expect("create tempdir");
+        let file_path = tmp.join("ballast.bin");
+        std::fs::write(&file_path, b"x").expect("write ballast");
+
+        #[cfg(unix)]
+        {
+            let (_dirfd, leaf) = open_ballast_parent_dir(&file_path).expect("open parent dirfd");
+            assert_eq!(leaf, "ballast.bin");
+        }
+
+        assert!(matches!(
+            release_ballast_file_anchored(&file_path),
+            BallastReleaseOutcome::Released
+        ));
+        assert!(matches!(
+            release_ballast_file_anchored(&file_path),
+            BallastReleaseOutcome::AlreadyAbsent
+        ));
+        #[cfg(unix)]
+        let _ = rustix::fs::rmdir(&tmp);
     }
 }

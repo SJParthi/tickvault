@@ -225,7 +225,7 @@ fn test_get_trade_history_boundary_zero_page_empty_and_error() {
 
         let (url, h) = start_boundary_mock(400, r#"{"errorCode":"DH-905"}"#).await;
         let err = boundary_client(&url)
-            .get_trade_history("jwt", "", "", u32::MAX)
+            .get_trade_history("jwt", "2026-01-01", "2026-01-01", u32::MAX)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -236,6 +236,12 @@ fn test_get_trade_history_boundary_zero_page_empty_and_error() {
             }
         ));
         h.abort();
+
+        let err = boundary_client(&url)
+            .get_trade_history("jwt", "", "", 0)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OmsError::RiskRejected { .. }));
     });
 }
 
@@ -307,7 +313,7 @@ fn test_delete_forever_order_boundary_empty_id_and_error() {
     block_on_test(async {
         let (url, h) = start_boundary_mock(404, r#"{"errorCode":"DH-905"}"#).await;
         let err = boundary_client(&url)
-            .delete_forever_order("jwt", "")
+            .delete_forever_order("jwt", "FO-MISSING")
             .await
             .unwrap_err();
         assert!(matches!(
@@ -318,6 +324,12 @@ fn test_delete_forever_order_boundary_empty_id_and_error() {
             }
         ));
         h.abort();
+
+        let err = boundary_client(&url)
+            .delete_forever_order("jwt", "")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OmsError::RiskRejected { .. }));
 
         let (url, h) = start_boundary_mock(200, "not-json").await;
         let err = boundary_client(&url)
@@ -383,7 +395,7 @@ fn test_get_order_by_correlation_id_boundary_empty_and_error() {
     block_on_test(async {
         let (url, h) = start_boundary_mock(404, r#"{"errorCode":"DH-905"}"#).await;
         let err = boundary_client(&url)
-            .get_order_by_correlation_id("jwt", "")
+            .get_order_by_correlation_id("jwt", "corr-missing")
             .await
             .unwrap_err();
         assert!(matches!(
@@ -394,6 +406,12 @@ fn test_get_order_by_correlation_id_boundary_empty_and_error() {
             }
         ));
         h.abort();
+
+        let err = boundary_client(&url)
+            .get_order_by_correlation_id("jwt", "")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OmsError::RiskRejected { .. }));
 
         let (url, h) = start_boundary_mock(200, "not-json").await;
         let err = boundary_client(&url)
@@ -425,11 +443,17 @@ fn test_get_trades_for_order_boundary_empty_and_error() {
     block_on_test(async {
         let (url, h) = start_boundary_mock(200, "[]").await;
         let trades = boundary_client(&url)
-            .get_trades_for_order("jwt", "")
+            .get_trades_for_order("jwt", "ORD-EMPTY")
             .await
             .unwrap();
         assert!(trades.is_empty());
         h.abort();
+
+        let err = boundary_client(&url)
+            .get_trades_for_order("jwt", "")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OmsError::RiskRejected { .. }));
 
         let (url, h) = start_boundary_mock(500, r#"{"errorCode":"DH-908"}"#).await;
         let err = boundary_client(&url)

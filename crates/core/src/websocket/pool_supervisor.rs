@@ -8141,31 +8141,20 @@ pub enum RingReserve {
 /// `crates/core/tests/loom_ws_decoupling.rs` drives these exact
 /// `try_reserve_detailed` / `release` methods through every interleaving of
 /// several socket readers and the drain.
+/// Packed `RingByteBudget` layout: upper 24 bits = slots (max 16,777,215),
+/// lower 40 bits = resident bytes (max 1 TiB - 1 B).
+const RING_BUDGET_BYTES_BITS: u32 = 40;
+const RING_BUDGET_BYTES_MASK: u64 = (1_u64 << RING_BUDGET_BYTES_BITS) - 1;
+const RING_BUDGET_SLOTS_MAX: u64 = (1_u64 << (64 - RING_BUDGET_BYTES_BITS)) - 1;
+
+#[repr(align(64))]
 #[derive(Debug)]
 pub struct RingByteBudget {
-    resident: crate::sync::AtomicUsize,
+    /// Packed `(slots << 40) | (bytes & RING_BUDGET_BYTES_MASK)` on its own
+    /// cache line: atomic slot+byte reserve/release in 1 CAS, zero skew, zero
+    /// rollback CAS, zero false sharing.
+    packed: crate::sync::AtomicU64,
     cap: usize,
-    /// Frames currently reserved by this class. See `slot_cap`.
-    slots: crate::sync::AtomicUsize,
-    /// Per-class ceiling on the NUMBER of frames resident in the shared ring.
-    ///
-    /// ADDED 2026-08-29, and it closes a real hole rather than adding belt to
-    /// a brace. The ring is ONE `mpsc::channel(FRAME_RING_CAPACITY)` whose
-    /// sender is cloned into all sixteen sockets. The BYTE budget was split
-    /// per class; the SLOT count was not, so the only dimension with no
-    /// isolation was the one every socket competed on.
-    ///
-    /// The 2026-08-28 session is the proof, not a hypothesis:
-    /// `tv_dhan_ws_ring_full_total` = 508,598 while
-    /// `tv_dhan_ws_ring_bytes_full_total` = **0**. Every one of those half a
-    /// million sheds came from the shared slot pool and not one from the
-    /// per-class byte budget — the isolation that existed never engaged, and
-    /// the bound that bit had none. A depth burst could therefore evict
-    /// main-feed frames from the ring, which is tick loss on the lane that
-    /// carries the prices.
-    ///
-    /// `usize::MAX` means "unbounded", which is exactly the pre-2026-08-29
-    /// behaviour, so `new` is unchanged for every existing caller.
     slot_cap: usize,
 }
 
@@ -8177,8 +8166,7 @@ impl RingByteBudget {
         Self::with_slot_cap(cap, usize::MAX)
     }
 
-    /// A budget capped at `cap` resident bytes (loom build: loom atomics have
-    /// no `const` constructor).
+    /// A budget capped at `cap` resident bytes (loom build).
     #[cfg(feature = "loom")]
     #[must_use]
     pub fn new(cap: usize) -> Self {
@@ -8186,32 +8174,23 @@ impl RingByteBudget {
     }
 
     /// A budget capped at `cap` resident bytes AND `slot_cap` resident frames.
-    ///
-    /// The two production budgets must be built with this, and their
-    /// `slot_cap`s must SUM to the ring's channel capacity. That sum is what
-    /// makes the shared-pool refusal unreachable: if every admitted frame
-    /// held a per-class slot and the class caps add up to the channel size,
-    /// the channel can never be full when a reservation succeeded.
     #[cfg(not(feature = "loom"))]
     #[must_use]
     pub const fn with_slot_cap(cap: usize, slot_cap: usize) -> Self {
         Self {
-            resident: crate::sync::AtomicUsize::new(0),
+            packed: crate::sync::AtomicU64::new(0),
             cap,
-            slots: crate::sync::AtomicUsize::new(0),
             slot_cap,
         }
     }
 
-    /// [`Self::with_slot_cap`] for the loom build (loom atomics have no
-    /// `const` constructor).
+    /// [`Self::with_slot_cap`] for the loom build.
     #[cfg(feature = "loom")]
     #[must_use]
     pub fn with_slot_cap(cap: usize, slot_cap: usize) -> Self {
         Self {
-            resident: crate::sync::AtomicUsize::new(0),
+            packed: crate::sync::AtomicU64::new(0),
             cap,
-            slots: crate::sync::AtomicUsize::new(0),
             slot_cap,
         }
     }
@@ -8225,7 +8204,8 @@ impl RingByteBudget {
     /// Frames currently reserved by this class.
     #[must_use]
     pub fn slots_resident(&self) -> usize {
-        self.slots.load(std::sync::atomic::Ordering::Relaxed)
+        let word = self.packed.load(std::sync::atomic::Ordering::Relaxed);
+        usize::try_from(word >> RING_BUDGET_BYTES_BITS).unwrap_or(usize::MAX)
     }
 
     /// The configured ceiling.
@@ -8237,113 +8217,74 @@ impl RingByteBudget {
     /// Bytes currently reserved by frames sitting in the ring.
     #[must_use]
     pub fn resident(&self) -> usize {
-        self.resident.load(std::sync::atomic::Ordering::Relaxed)
+        let word = self.packed.load(std::sync::atomic::Ordering::Relaxed);
+        usize::try_from(word & RING_BUDGET_BYTES_MASK).unwrap_or(usize::MAX)
     }
 
-    /// Reserves `len` bytes, or refuses.
-    ///
-    /// CAS loop rather than a `fetch_add`-then-check: `fetch_add` would
-    /// momentarily push `resident` past the cap, and with N reader tasks all
-    /// adding at once the overshoot is unbounded — the very thing being
-    /// bounded. This way `resident` never exceeds `cap`, even transiently.
-    ///
-    /// A frame LARGER than the whole cap can never be admitted. That is
-    /// deliberate: the per-endpoint frame caps are two to three orders of
-    /// magnitude above real traffic, so such a frame is already outside the
-    /// envelope, and admitting it would mean the budget does not bound.
+    /// Reserves `len` bytes and one slot atomically, or refuses.
     pub fn try_reserve(&self, len: usize) -> bool {
         matches!(self.try_reserve_detailed(len), RingReserve::Granted)
     }
 
-    /// `try_reserve`, reporting WHICH ceiling refused.
-    ///
-    /// The caller needs the distinction because the two refusals mean
-    /// different things to an operator and are counted separately: bytes-full
-    /// says the class is carrying too much VOLUME, slots-full says it is
-    /// carrying too many FRAMES. Collapsing them was survivable while slots
-    /// were unbounded; it is not now that both can bind.
-    ///
-    /// Order is slot-first, then bytes, and the slot is given back if the byte
-    /// reservation fails. Either order works; what matters is that no path
-    /// leaves one dimension reserved and the other not, because the release
-    /// side returns both together.
+    /// Atomically reserves one slot and `len` bytes in a single CAS, reporting
+    /// which ceiling refused (slot-first, then bytes) with zero rollback window.
     pub fn try_reserve_detailed(&self, len: usize) -> RingReserve {
-        if self
-            .slots
-            .fetch_update(
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Relaxed,
-                |cur| {
-                    let next = cur.checked_add(1)?;
-                    (next <= self.slot_cap).then_some(next)
-                },
-            )
-            .is_err()
-        {
-            return RingReserve::SlotsFull;
-        }
-        if self
-            .resident
-            .fetch_update(
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Relaxed,
-                |cur| {
-                    let next = cur.checked_add(len)?;
-                    (next <= self.cap).then_some(next)
-                },
-            )
-            .is_err()
-        {
-            // Hand the slot back. Leaking it here would ratchet the class's
-            // slot budget down on every oversized frame until it refused
-            // everything — the same slow strangulation the byte-side release
-            // below exists to prevent.
-            self.release_slot();
-            return RingReserve::BytesFull;
-        }
-        RingReserve::Granted
-    }
-
-    /// Returns one slot without touching the byte budget. Saturating, for the
-    /// same reason `release` is.
-    fn release_slot(&self) {
-        let mut cur = self.slots.load(std::sync::atomic::Ordering::Relaxed);
+        let eff_slot_cap = u64::try_from(self.slot_cap)
+            .unwrap_or(u64::MAX)
+            .min(RING_BUDGET_SLOTS_MAX);
+        let eff_byte_cap = u64::try_from(self.cap)
+            .unwrap_or(u64::MAX)
+            .min(RING_BUDGET_BYTES_MASK);
+        let len_u64 = u64::try_from(len).unwrap_or(u64::MAX);
+        let mut cur = self.packed.load(std::sync::atomic::Ordering::Relaxed);
         loop {
-            let next = cur.saturating_sub(1);
-            match self.slots.compare_exchange_weak(
+            let Some(next_slots) = (cur >> RING_BUDGET_BYTES_BITS)
+                .checked_add(1)
+                .filter(|&s| s <= eff_slot_cap)
+            else {
+                return RingReserve::SlotsFull;
+            };
+            let Some(next_bytes) = (cur & RING_BUDGET_BYTES_MASK)
+                .checked_add(len_u64)
+                .filter(|&b| b <= eff_byte_cap)
+            else {
+                return RingReserve::BytesFull;
+            };
+            let next = (next_slots << RING_BUDGET_BYTES_BITS) | next_bytes;
+            match self.packed.compare_exchange_weak(
                 cur,
                 next,
                 std::sync::atomic::Ordering::AcqRel,
                 std::sync::atomic::Ordering::Relaxed,
             ) {
-                Ok(_) => return,
+                Ok(_) => return RingReserve::Granted,
                 Err(observed) => cur = observed,
             }
         }
     }
 
-    /// Returns `len` bytes to the budget as a frame leaves the ring.
-    ///
-    /// Saturating, never wrapping. An underflow here would be a bookkeeping
-    /// bug, and the wrong response to one is to wrap to `usize::MAX` and refuse
-    /// every frame forever — that converts a counting error into a total feed
-    /// outage. Saturating at zero degrades to "the budget stops bounding",
-    /// which is the same state as not having it, and stays visible through
-    /// `resident()`.
+    /// Atomically returns one slot and `len` bytes to the budget (saturating
+    /// each field independently at zero so neither can underflow into the other).
     pub fn release(&self, len: usize) {
-        // Both dimensions, always together — a frame leaving the ring frees
-        // its bytes AND its slot. Splitting these into two public calls would
-        // create a shape where a caller can return one and forget the other.
-        self.release_slot();
-        // An explicit CAS loop rather than `fetch_update`, because the closure
-        // form can only ever return `Some` here and its `Result` would then have
-        // to be discarded — and `let _ =` on a `#[must_use]` value is exactly
-        // what this crate's `let_underscore_must_use` deny exists to stop. The
-        // loop has no result to throw away.
-        let mut cur = self.resident.load(std::sync::atomic::Ordering::Relaxed);
+        let len_u64 = u64::try_from(len).unwrap_or(u64::MAX);
+        // Fast path for the common single-resident-frame steady state: one RMW
+        // transitions `(1, len) -> (0, 0)` directly without a prior load (also
+        // ensures Loom's DPOR sees the RMW conflict against a racing reader load).
+        let single = (1_u64 << RING_BUDGET_BYTES_BITS) | len_u64.min(RING_BUDGET_BYTES_MASK);
+        let mut cur = match self.packed.compare_exchange_weak(
+            single,
+            0,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Relaxed,
+        ) {
+            Ok(_) => return,
+            Err(observed) => observed,
+        };
         loop {
-            let next = cur.saturating_sub(len);
-            match self.resident.compare_exchange_weak(
+            let next_slots = (cur >> RING_BUDGET_BYTES_BITS).saturating_sub(1);
+            let next_bytes = (cur & RING_BUDGET_BYTES_MASK).saturating_sub(len_u64);
+            let next = (next_slots << RING_BUDGET_BYTES_BITS) | next_bytes;
+            match self.packed.compare_exchange_weak(
                 cur,
                 next,
                 std::sync::atomic::Ordering::AcqRel,
@@ -8353,6 +8294,22 @@ impl RingByteBudget {
                 Err(observed) => cur = observed,
             }
         }
+    }
+}
+
+thread_local! {
+    /// Carries `drain`'s pre-`accept` monotonic `Instant` into `WalRingSink::accept`
+    /// without altering the `FrameSink::accept` trait signature.
+    static ACCEPT_STARTED: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Zero-cost stack RAII guard clearing [`ACCEPT_STARTED`] on normal return or unwind.
+struct ClearAcceptStartedGuard;
+
+impl Drop for ClearAcceptStartedGuard {
+    #[inline]
+    fn drop(&mut self) {
+        ACCEPT_STARTED.set(None);
     }
 }
 
@@ -8606,10 +8563,10 @@ impl FrameSink for WalRingSink {
 
     fn accept(&self, frame: Bytes) -> FrameSinkOutcome {
         // Stamped FIRST, before the WAL append and before the budget check.
-        // This is the frame's arrival instant; every microsecond of our own
-        // work after this line must NOT be charged to the vendor.
-        // Monotonic, never wall-clock — see `CapturedFrame::received_at`.
-        let received_at = Instant::now();
+        // Reuses `drain`'s `accept_started` when invoked from the live socket
+        // read loop (drops duplicate vDSO `Instant::now()`), falling back to
+        // `Instant::now()` for direct callers/tests.
+        let received_at = ACCEPT_STARTED.take().unwrap_or_else(Instant::now);
         // The WAL record's receipt, derived ONCE so the frame and its record
         // carry the same value — see `CapturedFrame::received_at_nanos`.
         let received_at_nanos = tickvault_storage::ws_frame_spill::receipt_nanos_from(received_at);
@@ -12153,7 +12110,10 @@ where
             let accept_started = Instant::now();
             // Before the sink: a shed or ring-refused frame counts (2026-10-13).
             super::silent_swap::note_depth200_frame(supervisor.slot(), &frame, accept_started);
+            ACCEPT_STARTED.set(Some(accept_started));
+            let _clear_accept_started = ClearAcceptStartedGuard;
             let outcome = sink.accept(frame);
+            drop(_clear_accept_started);
             let accepted = Instant::now();
             // Live proof the reader never waits (2026-10-02): the accept's
             // own duration, and a heartbeat. Five relaxed atomics, no
@@ -25957,6 +25917,32 @@ mod tests {
         let arm = &prod[parked..parked + 300];
         assert!(arm.contains("Some(ParkReason::PoolOverflow)"));
         assert!(arm.contains("OverflowEpisodeKind::for_endpoint(self.slot.endpoint).is_some()"));
+    }
+
+    #[test]
+    fn test_wave43_accept_started_cleared_on_sink_panic_unwind() {
+        struct PanickingSink;
+        impl FrameSink for PanickingSink {
+            fn accept(&self, _frame: Bytes) -> FrameSinkOutcome {
+                assert!(ACCEPT_STARTED.get().is_some());
+                panic!("simulated sink panic");
+            }
+        }
+        let mut s = sup(DhanEndpointType::MainFeed, 0, Instant::now());
+        let mut throttle = DrainThrottle::default();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = handle_socket_event(
+                SocketEvent::Frame(Bytes::from_static(&[1, 2, 3])),
+                &mut s,
+                &PanickingSink,
+                &mut throttle,
+            );
+        }));
+        assert!(caught.is_err());
+        assert!(
+            ACCEPT_STARTED.get().is_none(),
+            "ClearAcceptStartedGuard must clear ACCEPT_STARTED on panic unwind"
+        );
     }
 
     #[path = "owed_close_tests.rs"]

@@ -177,15 +177,23 @@ impl ChargeLedger {
 
     fn try_add(&mut self, fill: &ChargedFill) -> Result<FillCharge, ChargeRefusal> {
         let key = (fill.security_id, fill.segment);
+        // The price list first: a share's reason is its segment. Always re-check
+        // `known_option` and `fill.day` against the cards even when a row already
+        // exists so a fill on an expired/unverified/out-of-range day or with
+        // `known_option == false` can never silently reuse an earlier day's rates.
+        let resolved_rates = resolve(&self.cards, fill.segment, fill.day);
+        if resolved_rates != Err(ChargeRefusal::UnsupportedSegment) && !fill.known_option {
+            return Err(ChargeRefusal::NotAKnownOption);
+        }
+        let rates = resolved_rates?;
         let before = match self.rows.get(&key) {
-            Some(row) => *row,
-            None => {
-                // The price list first: a share's reason is its segment.
-                let rates = resolve(&self.cards, fill.segment, fill.day);
-                if rates != Err(ChargeRefusal::UnsupportedSegment) && !fill.known_option {
-                    return Err(ChargeRefusal::NotAKnownOption);
+            Some(row) => {
+                if row.rates != rates {
+                    return Err(ChargeRefusal::NoRate);
                 }
-                let rates = rates?;
+                *row
+            }
+            None => {
                 if self.rows.len() >= MAX_TRACKED_CONTRACTS {
                     return Err(ChargeRefusal::Overflow);
                 }
@@ -360,19 +368,25 @@ impl ChargeLedger {
         for &key in &snap.unknown {
             self.mark_unknown(key);
         }
-        let mut whole = !self.ledger_unknown && (snap.unknown.is_empty() || snap.refused > 0);
+        let overflowed_unknown = !snap.ledger_unknown && self.ledger_unknown;
+        let had_uncounted_unknown =
+            (self.ledger_unknown || !snap.unknown.is_empty()) && snap.refused == 0;
+        let mut newly_degraded = overflowed_unknown || had_uncounted_unknown;
+        let mut whole = !self.ledger_unknown && !had_uncounted_unknown;
         for r in &snap.rows {
             if self.restore_row(r).is_none() {
                 self.mark_unknown((r.security_id, r.segment));
                 whole = false;
+                newly_degraded = true;
             }
         }
         for key in traded {
             if !self.rows.contains_key(&key) && self.mark_unknown(key) {
                 whole = false;
+                newly_degraded = true;
             }
         }
-        if !whole {
+        if newly_degraded {
             self.refused = self.refused.saturating_add(1);
         }
         whole
@@ -381,8 +395,6 @@ impl ChargeLedger {
     fn restore_row(&mut self, r: &ChargeSnapshotRow) -> Option<()> {
         let key = (r.security_id, r.segment);
         if self.rows.len() >= MAX_TRACKED_CONTRACTS
-            || !r.rates.is_sane()
-            || !r.totals.is_sane()
             || r.exit_paise < 0
             || (r.totals.buy_units == r.totals.sell_units && r.exit_paise != 0)
             || self.rows.contains_key(&key)

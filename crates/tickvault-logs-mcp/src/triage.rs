@@ -85,23 +85,71 @@ fn append(path: &Path, text: &str) -> std::io::Result<()> {
         .write_all(text.as_bytes())
 }
 
+/// Maximum bytes read from triage rules or `errors.summary.md` (4 MiB).
+const TRIAGE_FILE_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Reads at most `max_bytes` from a regular file without following symlinks or
+/// blocking on FIFOs (`O_NOFOLLOW | O_NONBLOCK` + FD `fstat`). Returns
+/// `Err(ErrorKind::InvalidData, "file exceeds cap")` if the file exceeds
+/// `max_bytes` so callers never silently triage truncated input.
+fn read_regular_capped(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    use std::io::Read;
+    let file = crate::tools::open_regular_nofollow(path)?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds cap",
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
+}
+
 /// The log lines (without their time), the codes seen with the action
 /// recorded for each, and the exit code.
 fn judge(ctx: &Ctx) -> (Vec<String>, Vec<(String, String)>, i32) {
-    let Ok(rules) = std::fs::read_to_string(ctx.repo_root.join(RULES_FILE)) else {
-        return (
-            vec![format!("error=rules_file_missing path={RULES_FILE}")],
-            Vec::new(),
-            1,
-        );
+    let rules = match read_regular_capped(&ctx.repo_root.join(RULES_FILE), TRIAGE_FILE_MAX_BYTES) {
+        Ok(rules) => rules,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (
+                vec![format!("error=rules_file_missing path={RULES_FILE}")],
+                Vec::new(),
+                1,
+            );
+        }
+        Err(e) => {
+            return (
+                vec![format!(
+                    "error=rules_file_unreadable path={RULES_FILE} cause={e}"
+                )],
+                Vec::new(),
+                1,
+            );
+        }
     };
     let path = ctx.machine_logs_dir().join("errors.summary.md");
-    let Ok(summary) = std::fs::read_to_string(&path) else {
-        return (
-            vec![format!("noop=no_summary path={}", path.display())],
-            Vec::new(),
-            0,
-        );
+    let summary = match read_regular_capped(&path, TRIAGE_FILE_MAX_BYTES) {
+        Ok(summary) => summary,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (
+                vec![format!("noop=no_summary path={}", path.display())],
+                Vec::new(),
+                0,
+            );
+        }
+        Err(e) => {
+            return (
+                vec![format!(
+                    "error=summary_unreadable path={} cause={e}",
+                    path.display()
+                )],
+                Vec::new(),
+                1,
+            );
+        }
     };
     if summary.contains("Zero ERROR-level events") {
         return (vec!["status=all_green".to_string()], Vec::new(), 0);
@@ -132,8 +180,8 @@ fn judge(ctx: &Ctx) -> (Vec<String>, Vec<(String, String)>, i32) {
 }
 
 /// Judges the active errors, prints and records the result, and returns the
-/// exit code: 0, or 1 when the rules file is missing or a record could not be
-/// written.
+/// exit code: 0, or 1 when the rules file is missing/unreadable, the summary is
+/// oversized/corrupt/unreadable, or a record could not be written.
 pub fn run_cli(ctx: &Ctx) -> i32 {
     let now = chrono::Utc::now();
     let (lines, seen, mut code) = judge(ctx);
@@ -284,5 +332,122 @@ mod tests {
             ]
         );
         let _ignored = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_wave43_triage_judge_rejects_symlinks_and_fifos_without_blocking() {
+        let root = std::env::temp_dir().join(format!("tv-triage-w43-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".claude/triage")).unwrap();
+        std::fs::create_dir_all(root.join("data/logs/machine")).unwrap();
+        let ctx = Ctx {
+            repo_root: root.clone(),
+            cfg: EndpointsConfig::default(),
+        };
+
+        // 1) Symlink at rules file -> refused (exit 1, rules_file_unreadable).
+        let real_rules = root.join("real-rules.yaml");
+        std::fs::write(&real_rules, RULES).unwrap();
+        let rules_path = root.join(RULES_FILE);
+        std::os::unix::fs::symlink(&real_rules, &rules_path).unwrap();
+        let (lines, _, code) = judge(&ctx);
+        assert_eq!(code, 1);
+        assert!(
+            lines[0].contains("error=rules_file_unreadable"),
+            "{lines:?}"
+        );
+
+        // 2) FIFO at rules file -> fails immediately without hanging (exit 1).
+        std::fs::remove_file(&rules_path).unwrap();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &rules_path,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RWXU,
+            0,
+        )
+        .unwrap();
+        let (lines, _, code) = judge(&ctx);
+        assert_eq!(code, 1);
+        assert!(
+            lines[0].contains("error=rules_file_unreadable"),
+            "{lines:?}"
+        );
+
+        // 3) Regular rules file + symlink / FIFO at errors.summary.md -> fails non-zero without hanging.
+        std::fs::remove_file(&rules_path).unwrap();
+        std::fs::write(&rules_path, RULES).unwrap();
+        let real_summary = root.join("real-summary.md");
+        std::fs::write(&real_summary, SUMMARY).unwrap();
+        let summary_path = root.join("data/logs/machine/errors.summary.md");
+        std::os::unix::fs::symlink(&real_summary, &summary_path).unwrap();
+        let (lines, _, code) = judge(&ctx);
+        assert_eq!(code, 1);
+        assert!(lines[0].contains("error=summary_unreadable"), "{lines:?}");
+
+        std::fs::remove_file(&summary_path).unwrap();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &summary_path,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RWXU,
+            0,
+        )
+        .unwrap();
+        let (lines, _, code) = judge(&ctx);
+        assert_eq!(code, 1);
+        assert!(lines[0].contains("error=summary_unreadable"), "{lines:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_read_regular_capped_rejects_oversize_and_judge_fails_nonzero_on_corrupt_or_oversize_summary()
+     {
+        let root = std::env::temp_dir().join(format!("tv-triage-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".claude/triage")).unwrap();
+        std::fs::create_dir_all(root.join("data/logs/machine")).unwrap();
+
+        // Exact cap succeeds; cap + 1 fails with InvalidData ("file exceeds cap").
+        let probe = root.join("probe.txt");
+        std::fs::write(&probe, "12345678").unwrap();
+        assert_eq!(read_regular_capped(&probe, 8).unwrap(), "12345678");
+        let err = read_regular_capped(&probe, 7).expect_err("cap + 1 must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("file exceeds cap"),
+            "unexpected error: {err}"
+        );
+
+        let ctx = Ctx {
+            repo_root: root.clone(),
+            cfg: EndpointsConfig::default(),
+        };
+        let rules_path = root.join(RULES_FILE);
+        std::fs::write(&rules_path, RULES).unwrap();
+        let summary_path = root.join("data/logs/machine/errors.summary.md");
+
+        // Missing summary (NotFound) -> noop exit 0.
+        let (lines, _, code) = judge(&ctx);
+        assert_eq!(code, 0);
+        assert!(lines[0].contains("noop=no_summary"), "{lines:?}");
+
+        // Invalid UTF-8 corrupt summary -> non-zero exit 1.
+        std::fs::write(&summary_path, [0xff_u8, 0xfe, 0xfd]).unwrap();
+        let (lines, _, code) = judge(&ctx);
+        assert_eq!(code, 1);
+        assert!(lines[0].contains("error=summary_unreadable"), "{lines:?}");
+
+        // Oversized summary (> TRIAGE_FILE_MAX_BYTES) -> non-zero exit 1 ("file exceeds cap").
+        let oversized = vec![b'a'; (TRIAGE_FILE_MAX_BYTES as usize) + 1];
+        std::fs::write(&summary_path, &oversized).unwrap();
+        let (lines, _, code) = judge(&ctx);
+        assert_eq!(code, 1);
+        assert!(lines[0].contains("error=summary_unreadable"), "{lines:?}");
+        assert!(lines[0].contains("file exceeds cap"), "{lines:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

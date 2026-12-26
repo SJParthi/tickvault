@@ -51,16 +51,41 @@ struct SecurityFeedState {
 /// (`record_tick`) before coalescing the remainder into ONE summary `error!`.
 const MAX_INDIVIDUAL_ERROR_LOGS: u32 = 5;
 
+/// Maximum seconds an exchange timestamp may sit ahead of wall-clock IST
+/// before being rejected as a corrupt/far-future frame (prevents a single
+/// bad packet or `u32::MAX` from permanently poisoning monotonic baselines).
+const MAX_FUTURE_TIMESTAMP_SKEW_SECS: u64 = 300;
+
+/// Returns `true` when `exchange_timestamp` is either past the global year-2050
+/// ceiling (`MAX_PLAUSIBLE_EXCHANGE_TS_SECS`) or farther ahead of `now_ist_secs`
+/// than [`MAX_FUTURE_TIMESTAMP_SKEW_SECS`]. O(1).
+#[inline]
+fn is_implausible_future_timestamp(exchange_timestamp: u32, now_ist_secs: u64) -> bool {
+    exchange_timestamp > crate::candles::multi_tf_aggregator::MAX_PLAUSIBLE_EXCHANGE_TS_SECS
+        || u64::from(exchange_timestamp)
+            > now_ist_secs.saturating_add(MAX_FUTURE_TIMESTAMP_SKEW_SECS)
+}
+
+#[inline]
+fn current_now_ist_secs() -> u64 {
+    #[allow(clippy::cast_sign_loss)] // APPROVED: Utc::now().timestamp() > 0 forever after 1970
+    let secs = chrono::Utc::now()
+        .timestamp()
+        .saturating_add(i64::from(IST_UTC_OFFSET_SECONDS))
+        .max(0) as u64;
+    secs
+}
+
 /// Fixed-size, `Copy`, O(1) incremental aggregator tracking count, min/max gap,
-/// and the worst 3 `(security_id, gap_secs)` entries with zero heap allocation
-/// and zero sorting.
+/// and the worst 3 `((security_id, exchange_segment_code), gap_secs)` entries
+/// with zero heap allocation and zero sorting (I-P1-11 composite key).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Top3GapSummary {
     count: u64,
     min_gap: u32,
     max_gap: u32,
     /// Descending by `gap_secs`; only `..usize::from(top3_len)` are valid.
-    top3: [(u64, u32); 3],
+    top3: [((u64, u8), u32); 3],
     top3_len: u8,
 }
 
@@ -76,7 +101,7 @@ impl Top3GapSummary {
     }
 
     #[inline]
-    fn record(&mut self, security_id: u64, gap_secs: u32) {
+    fn record(&mut self, key: (u64, u8), gap_secs: u32) {
         if self.count == 0 {
             self.min_gap = gap_secs;
             self.max_gap = gap_secs;
@@ -87,9 +112,9 @@ impl Top3GapSummary {
         self.count = self.count.saturating_add(1);
 
         let len = usize::from(self.top3_len);
-        // Update existing SID in place if already in top3 and new gap is worse.
+        // Update existing composite (security_id, exchange_segment) in place if already in top3.
         for i in 0..len {
-            if self.top3[i].0 == security_id {
+            if self.top3[i].0 == key {
                 if gap_secs > self.top3[i].1 {
                     self.top3[i].1 = gap_secs;
                     let mut j = i;
@@ -118,20 +143,20 @@ impl Top3GapSummary {
             self.top3[idx] = self.top3[idx - 1];
             idx -= 1;
         }
-        self.top3[insert_pos] = (security_id, gap_secs);
+        self.top3[insert_pos] = (key, gap_secs);
         self.top3_len = new_len as u8;
     }
 
     fn format_worst_3(&self) -> String {
         use std::fmt::Write as _;
         let len = usize::from(self.top3_len);
-        let mut out = String::with_capacity(len * 24);
+        let mut out = String::with_capacity(len * 32);
         for i in 0..len {
             if i > 0 {
                 out.push_str(", ");
             }
-            let (sid, gap) = self.top3[i];
-            if write!(out, "SID {sid}={gap}s").is_err() {
+            let ((sid, seg), gap) = self.top3[i];
+            if write!(out, "SID {sid}[seg={seg}]={gap}s").is_err() {
                 break;
             }
         }
@@ -146,9 +171,10 @@ impl Top3GapSummary {
 ///
 /// # Log Noise Reduction
 /// WARN-level gaps are aggregated in O(1) space/time (`Top3GapSummary`) into a
-/// periodic summary (every 30 seconds). ERROR-level gaps and stale LTP alerts
-/// emit up to [`MAX_INDIVIDUAL_ERROR_LOGS`] individual lines per window/scan and
-/// coalesce any excess into ONE summary `error!` with total count and worst 3 SIDs.
+/// periodic summary (every 30 seconds). ERROR-level gaps, RISK-GAP-03 backwards
+/// errors, and stale LTP alerts emit up to [`MAX_INDIVIDUAL_ERROR_LOGS`]
+/// individual lines per window/scan and coalesce any excess into ONE summary
+/// `error!` with total count and worst 3 `(security_id, segment)` keys.
 pub struct TickGapTracker {
     /// Per-instrument feed state, keyed on the I-P1-11 COMPOSITE
     /// `(security_id, exchange_segment_code)`.
@@ -177,6 +203,12 @@ pub struct TickGapTracker {
     suppressed_error_gaps: Top3GapSummary,
     /// Window start for `instrument_gap` ERROR storm capping.
     error_log_window_start: Instant,
+    /// Individual `RISK-GAP-03` backwards ERROR lines emitted in the current 30s window.
+    backwards_error_logs_in_window: u32,
+    /// O(1) coalesced summary for excess `RISK-GAP-03` backwards ERRORs in the current window.
+    suppressed_backwards_errors: Top3GapSummary,
+    /// Window start for `RISK-GAP-03` backwards ERROR storm capping.
+    backwards_error_window_start: Instant,
 }
 
 /// Interval between aggregated warning summary log emissions.
@@ -216,6 +248,9 @@ impl TickGapTracker {
             error_logs_in_window: 0,
             suppressed_error_gaps: Top3GapSummary::default(),
             error_log_window_start: now,
+            backwards_error_logs_in_window: 0,
+            suppressed_backwards_errors: Top3GapSummary::default(),
+            backwards_error_window_start: now,
         }
     }
 
@@ -233,20 +268,11 @@ impl TickGapTracker {
         exchange_segment_code: u8,
         exchange_timestamp: u32,
     ) -> TickGapResult {
-        // Compute current IST epoch seconds for the backlog-tick age check
-        // inside `record_tick_with_now_ist`. The `#[cfg(test)]` twin
-        // `record_tick_with_now_ist` below allows tests to inject a
-        // deterministic clock.
-        #[allow(clippy::cast_sign_loss)] // APPROVED: Utc::now().timestamp() > 0 forever after 1970
-        let now_ist_secs = chrono::Utc::now()
-            .timestamp()
-            .saturating_add(i64::from(IST_UTC_OFFSET_SECONDS))
-            .max(0) as u64;
         self.record_tick_with_now_ist(
             security_id,
             exchange_segment_code,
             exchange_timestamp,
-            now_ist_secs,
+            current_now_ist_secs(),
         )
     }
 
@@ -262,6 +288,12 @@ impl TickGapTracker {
     ) -> TickGapResult {
         // I-P1-11: the composite is the only unique instrument key.
         let key = (security_id, exchange_segment_code);
+        // Far-future / `u32::MAX` guard — MUST run BEFORE any state mutation so
+        // a single corrupt frame can never poison `last_exchange_timestamp`.
+        if is_implausible_future_timestamp(exchange_timestamp, now_ist_secs) {
+            metrics::counter!("tv_tick_gap_future_timestamp_rejected_total").increment(1);
+            return TickGapResult::Ok;
+        }
         // Backlog-tick filter — MUST run BEFORE any state mutation.
         #[allow(clippy::cast_possible_truncation)] // APPROVED: u32 suffices for ~136 years
         let tick_age_secs: u32 = {
@@ -297,11 +329,16 @@ impl TickGapTracker {
             return TickGapResult::Ok;
         }
 
-        // Roll the error-storm capping window before mutating per-instrument state.
+        // Roll the error-storm capping windows before mutating per-instrument state.
         if now.duration_since(self.error_log_window_start)
             >= std::time::Duration::from_secs(LOG_SUMMARY_INTERVAL_SECS)
         {
             self.flush_suppressed_error_summary(now);
+        }
+        if now.duration_since(self.backwards_error_window_start)
+            >= std::time::Duration::from_secs(LOG_SUMMARY_INTERVAL_SECS)
+        {
+            self.flush_suppressed_backwards_summary(now);
         }
 
         let state = self.states.entry(key).or_insert(SecurityFeedState {
@@ -356,13 +393,13 @@ impl TickGapTracker {
                         "tick feed gap — possible disconnection"
                     );
                 } else {
-                    self.suppressed_error_gaps.record(security_id, gap_secs);
+                    self.suppressed_error_gaps.record(key, gap_secs);
                 }
             }
             TickGapResult::Error { gap_secs }
         } else if gap_secs >= TICK_GAP_ALERT_THRESHOLD_SECS {
             // WARN: normal illiquidity gap — aggregate in O(1) space/time.
-            self.pending_warn_summary.record(security_id, gap_secs);
+            self.pending_warn_summary.record(key, gap_secs);
             self.total_warnings = self.total_warnings.saturating_add(1);
             TickGapResult::Warning { gap_secs }
         } else {
@@ -408,6 +445,32 @@ impl TickGapTracker {
         }
         self.error_logs_in_window = 0;
         self.error_log_window_start = now;
+    }
+
+    /// Emits ONE coalesced `error!` line for any excess `RISK-GAP-03` backwards
+    /// alerts suppressed during the last window, then resets the window counter. O(1).
+    fn flush_suppressed_backwards_summary(&mut self, now: Instant) {
+        if !self.suppressed_backwards_errors.is_empty() {
+            let suppressed = self.suppressed_backwards_errors.count;
+            let total_in_window =
+                suppressed.saturating_add(u64::from(self.backwards_error_logs_in_window));
+            let min_delta = self.suppressed_backwards_errors.min_gap;
+            let max_delta = self.suppressed_backwards_errors.max_gap;
+            let worst = self.suppressed_backwards_errors.format_worst_3();
+            error!(
+                code = "RISK-GAP-03",
+                source = "backwards_jump_summary",
+                total_backwards_errors = total_in_window,
+                suppressed_count = suppressed,
+                min_delta_secs = min_delta,
+                max_delta_secs = max_delta,
+                worst = %worst,
+                "backwards-timestamp error storm coalesced: {suppressed} additional jumps ({min_delta}-{max_delta}s)"
+            );
+            self.suppressed_backwards_errors.clear();
+        }
+        self.backwards_error_logs_in_window = 0;
+        self.backwards_error_window_start = now;
     }
 
     /// Flushes accumulated warning gaps into a single summary log line.
@@ -497,7 +560,7 @@ impl TickGapTracker {
             if elapsed >= threshold && !state.stale_alerted {
                 let frozen_secs = elapsed.as_secs();
                 let frozen_u32 = u32::try_from(frozen_secs).unwrap_or(u32::MAX);
-                stale_summary.record(security_id.0, frozen_u32);
+                stale_summary.record(security_id, frozen_u32);
                 if newly_stale < MAX_INDIVIDUAL_ERROR_LOGS {
                     error!(
                         code =
@@ -545,8 +608,10 @@ impl TickGapTracker {
     /// Resets all tracking state (call at daily reset).
     pub fn reset(&mut self) {
         // Flush any pending summaries before clearing state.
+        let now = Instant::now();
         self.flush_warning_summary();
-        self.flush_suppressed_error_summary(Instant::now());
+        self.flush_suppressed_error_summary(now);
+        self.flush_suppressed_backwards_summary(now);
         self.states.clear();
         self.total_warnings = 0;
         self.total_errors = 0;
@@ -557,6 +622,8 @@ impl TickGapTracker {
         self.pending_warn_summary.clear();
         self.suppressed_error_gaps.clear();
         self.error_logs_in_window = 0;
+        self.suppressed_backwards_errors.clear();
+        self.backwards_error_logs_in_window = 0;
     }
 
     /// Drops per-SID state for a set of securities. Intended caller:
@@ -737,19 +804,47 @@ impl TickGapTracker {
     /// # Side effects
     /// * Emits `tv_tick_backwards_jump_total` on every `Backwards` result
     ///   with label `security_id_bucket` (id / 1000).
-    /// * Emits a tracing `error!` with `code = "RISK-GAP-03"` when the
-    ///   delta is at or above `TICK_GAP_ERROR_THRESHOLD_SECS` — Loki then
-    ///   routes to Telegram.
+    /// * Emits a storm-capped tracing `error!` with `code = "RISK-GAP-03"`
+    ///   when the delta is at or above `TICK_GAP_ERROR_THRESHOLD_SECS`.
     pub fn detect_timestamp_backwards_jump(
         &mut self,
         security_id: u64,
         exchange_segment_code: u8,
         exchange_timestamp: u32,
     ) -> BackwardsJumpResult {
+        self.detect_timestamp_backwards_jump_with_now_ist(
+            security_id,
+            exchange_segment_code,
+            exchange_timestamp,
+            current_now_ist_secs(),
+        )
+    }
+
+    /// Deterministic inner form of [`Self::detect_timestamp_backwards_jump`]
+    /// accepting an injected `now_ist_secs` wall-clock. O(1), zero heap alloc.
+    pub(crate) fn detect_timestamp_backwards_jump_with_now_ist(
+        &mut self,
+        security_id: u64,
+        exchange_segment_code: u8,
+        exchange_timestamp: u32,
+        now_ist_secs: u64,
+    ) -> BackwardsJumpResult {
         use std::collections::hash_map::Entry;
 
+        let key = (security_id, exchange_segment_code);
+        // Far-future / `u32::MAX` guard — MUST run BEFORE any state mutation so
+        // a single corrupt frame can never poison `last_backwards_check_ts`.
+        if is_implausible_future_timestamp(exchange_timestamp, now_ist_secs) {
+            metrics::counter!("tv_tick_gap_future_timestamp_rejected_total").increment(1);
+            return if self.states.contains_key(&key) {
+                BackwardsJumpResult::Normal
+            } else {
+                BackwardsJumpResult::FirstSeen
+            };
+        }
+
         let at_capacity = self.states.len() >= Self::MAX_TRACKED_INSTRUMENTS;
-        match self.states.entry((security_id, exchange_segment_code)) {
+        let outcome = match self.states.entry(key) {
             Entry::Vacant(v) => {
                 if at_capacity {
                     self.refused_instruments = self.refused_instruments.saturating_add(1);
@@ -776,7 +871,7 @@ impl TickGapTracker {
                     stale_alerted: false,
                     error_gap_alerted: false,
                 });
-                BackwardsJumpResult::FirstSeen
+                return BackwardsJumpResult::FirstSeen;
             }
             Entry::Occupied(mut o) => {
                 let last_seen = o
@@ -785,61 +880,76 @@ impl TickGapTracker {
                     .unwrap_or(o.get().last_exchange_timestamp);
                 if exchange_timestamp >= last_seen {
                     o.get_mut().last_backwards_check_ts = Some(exchange_timestamp);
-                    BackwardsJumpResult::Normal
-                } else {
-                    if o.get().last_backwards_check_ts.is_none() {
-                        o.get_mut().last_backwards_check_ts = Some(last_seen);
-                    }
-                    let delta_secs = last_seen.saturating_sub(exchange_timestamp);
-
-                    // RISK-GAP-03: 4 static-literal arms keep label cardinality
-                    // at 4 and hit the zero-allocation &'static [Label]
-                    // expansion of `metrics::counter!` on the backwards path.
-                    if security_id < 10_000 {
-                        metrics::counter!(
-                            "tv_tick_backwards_jump_total",
-                            "security_id_bucket" => "0-9999",
-                        )
-                        .increment(1);
-                    } else if security_id < 100_000 {
-                        metrics::counter!(
-                            "tv_tick_backwards_jump_total",
-                            "security_id_bucket" => "10000-99999",
-                        )
-                        .increment(1);
-                    } else if security_id < 1_000_000 {
-                        metrics::counter!(
-                            "tv_tick_backwards_jump_total",
-                            "security_id_bucket" => "100000-999999",
-                        )
-                        .increment(1);
-                    } else {
-                        metrics::counter!(
-                            "tv_tick_backwards_jump_total",
-                            "security_id_bucket" => "1000000+",
-                        )
-                        .increment(1);
-                    }
-
-                    if delta_secs >= TICK_GAP_ERROR_THRESHOLD_SECS {
-                        // RISK-GAP-03: Telegram-routed ERROR on large backward jump.
-                        error!(
-                            code = "RISK-GAP-03",
-                            security_id = security_id,
-                            delta_secs = delta_secs,
-                            last_seen = last_seen,
-                            current_ts = exchange_timestamp,
-                            "tick exchange_timestamp moved backward — out-of-order delivery"
-                        );
-                        self.total_errors = self.total_errors.saturating_add(1);
-                    }
-
-                    BackwardsJumpResult::Backwards {
-                        delta_secs,
-                        last_seen,
-                    }
+                    return BackwardsJumpResult::Normal;
                 }
+                if o.get().last_backwards_check_ts.is_none() {
+                    o.get_mut().last_backwards_check_ts = Some(last_seen);
+                }
+                let delta_secs = last_seen.saturating_sub(exchange_timestamp);
+                (delta_secs, last_seen)
             }
+        };
+
+        let (delta_secs, last_seen) = outcome;
+
+        // RISK-GAP-03: 4 static-literal arms keep label cardinality
+        // at 4 and hit the zero-allocation &'static [Label]
+        // expansion of `metrics::counter!` on the backwards path.
+        if security_id < 10_000 {
+            metrics::counter!(
+                "tv_tick_backwards_jump_total",
+                "security_id_bucket" => "0-9999",
+            )
+            .increment(1);
+        } else if security_id < 100_000 {
+            metrics::counter!(
+                "tv_tick_backwards_jump_total",
+                "security_id_bucket" => "10000-99999",
+            )
+            .increment(1);
+        } else if security_id < 1_000_000 {
+            metrics::counter!(
+                "tv_tick_backwards_jump_total",
+                "security_id_bucket" => "100000-999999",
+            )
+            .increment(1);
+        } else {
+            metrics::counter!(
+                "tv_tick_backwards_jump_total",
+                "security_id_bucket" => "1000000+",
+            )
+            .increment(1);
+        }
+
+        if delta_secs >= TICK_GAP_ERROR_THRESHOLD_SECS {
+            let now = Instant::now();
+            if now.duration_since(self.backwards_error_window_start)
+                >= std::time::Duration::from_secs(LOG_SUMMARY_INTERVAL_SECS)
+            {
+                self.flush_suppressed_backwards_summary(now);
+            }
+            if self.backwards_error_logs_in_window < MAX_INDIVIDUAL_ERROR_LOGS {
+                self.backwards_error_logs_in_window =
+                    self.backwards_error_logs_in_window.saturating_add(1);
+                // RISK-GAP-03: Telegram-routed ERROR on large backward jump (storm-capped).
+                error!(
+                    code = "RISK-GAP-03",
+                    security_id = security_id,
+                    exchange_segment_code = exchange_segment_code,
+                    delta_secs = delta_secs,
+                    last_seen = last_seen,
+                    current_ts = exchange_timestamp,
+                    "tick exchange_timestamp moved backward — out-of-order delivery"
+                );
+            } else {
+                self.suppressed_backwards_errors.record(key, delta_secs);
+            }
+            self.total_errors = self.total_errors.saturating_add(1);
+        }
+
+        BackwardsJumpResult::Backwards {
+            delta_secs,
+            last_seen,
         }
     }
 }
@@ -1884,17 +1994,27 @@ mod tests {
     #[test]
     fn test_backwards_jump_saturating_sub_never_panics_on_zero_timestamp() {
         let mut tracker = TickGapTracker::new(10);
-        // Seed with a large timestamp, then send 0 — delta must saturate
-        // (last - 0 = last) without panic.
-        let _ = tracker.detect_timestamp_backwards_jump(9004, 0, u32::MAX);
+        // Seed with a large plausible timestamp, then send 0 — delta must saturate
+        // (last - 0 = last) without panic, while far-future u32::MAX must be ignored.
+        let plausible = 1_750_000_000_u32;
+        assert_eq!(
+            tracker.detect_timestamp_backwards_jump(9004, 0, u32::MAX),
+            BackwardsJumpResult::FirstSeen
+        );
+        assert_eq!(tracker.tracked_securities(), 0);
+        let _ = tracker.detect_timestamp_backwards_jump(9004, 0, plausible);
+        assert_eq!(
+            tracker.detect_timestamp_backwards_jump(9004, 0, u32::MAX),
+            BackwardsJumpResult::Normal
+        );
         let result = tracker.detect_timestamp_backwards_jump(9004, 0, 0);
         match result {
             BackwardsJumpResult::Backwards {
                 delta_secs,
                 last_seen,
             } => {
-                assert_eq!(delta_secs, u32::MAX);
-                assert_eq!(last_seen, u32::MAX);
+                assert_eq!(delta_secs, plausible);
+                assert_eq!(last_seen, plausible);
             }
             other => panic!("expected Backwards, got {other:?}"),
         }
@@ -1936,7 +2056,7 @@ mod tests {
 
     proptest::proptest! {
         #[test]
-        fn test_backwards_jump_delta_is_saturating_sub(a in 0u32..=u32::MAX, b in 0u32..=u32::MAX) {
+        fn test_backwards_jump_delta_is_saturating_sub(a in 0u32..=1_750_000_000, b in 0u32..=1_750_000_000) {
             let mut tracker = TickGapTracker::new(2);
             // Seed with the larger value so the second call is either Normal
             // (a >= b case becomes Normal for a-then-b when b >= a) or Backwards.
@@ -2196,8 +2316,8 @@ mod tests {
     #[test]
     fn the_capacity_check_keys_on_the_composite_not_the_bare_security_id() {
         let mut tracker = TickGapTracker::new(4);
-        tracker.record_tick(13, 0, 1_800_000_000);
-        tracker.record_tick(13, 1, 1_800_000_000);
+        tracker.record_tick(13, 0, 1_700_000_000);
+        tracker.record_tick(13, 1, 1_700_000_000);
         assert_eq!(
             tracker.tracked_securities(),
             2,
@@ -2211,20 +2331,25 @@ mod tests {
         assert!(s.is_empty());
         assert_eq!(s.format_worst_3(), "");
 
-        s.record(101, 40);
-        s.record(102, 85);
-        s.record(103, 55);
-        s.record(104, 70);
-        s.record(105, 30);
-        // Same SID 103 with a worse gap updates in place without duplicate top3 entries.
-        s.record(103, 95);
+        s.record((101, 1), 40);
+        s.record((102, 1), 85);
+        s.record((103, 1), 55);
+        s.record((104, 1), 70);
+        s.record((105, 1), 30);
+        // Same (SID 103, seg 1) with a worse gap updates in place without duplicate top3 entries.
+        s.record((103, 1), 95);
+        // Same SID 103 on a DIFFERENT segment (seg 2) is distinct under I-P1-11!
+        s.record((103, 2), 90);
 
-        assert_eq!(s.count, 6);
+        assert_eq!(s.count, 7);
         assert_eq!(s.min_gap, 30);
         assert_eq!(s.max_gap, 95);
         assert_eq!(s.top3_len, 3);
-        assert_eq!(s.top3, [(103, 95), (102, 85), (104, 70)]);
-        assert_eq!(s.format_worst_3(), "SID 103=95s, SID 102=85s, SID 104=70s");
+        assert_eq!(s.top3, [((103, 1), 95), ((103, 2), 90), ((102, 1), 85)]);
+        assert_eq!(
+            s.format_worst_3(),
+            "SID 103[seg=1]=95s, SID 103[seg=2]=90s, SID 102[seg=1]=85s"
+        );
 
         s.clear();
         assert!(s.is_empty());
@@ -2692,5 +2817,74 @@ mod tests {
         assert_eq!(tracker.active_stale_instruments(), 3);
         tracker.reset();
         assert_eq!(tracker.active_stale_instruments(), 0);
+    }
+
+    #[test]
+    fn test_detect_timestamp_backwards_jump_with_now_ist_rejects_future_and_caps_storm() {
+        let mut tracker = TickGapTracker::new(8);
+        let now_ist: u64 = 1_750_000_000;
+        let base: u32 = now_ist as u32;
+
+        // Untracked instrument with far-future timestamp (> now + 300s) is rejected without tracking.
+        assert_eq!(
+            tracker.detect_timestamp_backwards_jump_with_now_ist(888, 2, base + 600, now_ist),
+            BackwardsJumpResult::FirstSeen
+        );
+        assert_eq!(tracker.tracked_securities(), 0);
+
+        // Seed at plausible `base`, then send far-future frame: must not poison last_backwards_check_ts.
+        assert_eq!(
+            tracker.detect_timestamp_backwards_jump_with_now_ist(888, 2, base, now_ist),
+            BackwardsJumpResult::FirstSeen
+        );
+        assert_eq!(
+            tracker.detect_timestamp_backwards_jump_with_now_ist(888, 2, base + 3_600, now_ist),
+            BackwardsJumpResult::Normal
+        );
+        assert_eq!(
+            tracker.detect_timestamp_backwards_jump_with_now_ist(888, 2, base + 5, now_ist + 5),
+            BackwardsJumpResult::Normal
+        );
+        assert_eq!(
+            tracker.detect_timestamp_backwards_jump_with_now_ist(888, 2, base - 200, now_ist + 6),
+            BackwardsJumpResult::Backwards {
+                delta_secs: 205,
+                last_seen: base + 5,
+            }
+        );
+    }
+
+    #[test]
+    fn test_record_tick_flushes_suppressed_backwards_summary_after_window_rollover() {
+        let mut tracker = TickGapTracker::new(16);
+        let now_ist: u64 = 1_750_000_000;
+        let base: u32 = now_ist as u32;
+
+        // Seed and exceed MAX_INDIVIDUAL_ERROR_LOGS backwards jumps so suppressed summary populates.
+        let _ = tracker.detect_timestamp_backwards_jump_with_now_ist(901, 2, base, now_ist);
+        for i in 0..(MAX_INDIVIDUAL_ERROR_LOGS + 3) {
+            let _ = tracker.detect_timestamp_backwards_jump_with_now_ist(
+                901,
+                2,
+                base - TICK_GAP_ERROR_THRESHOLD_SECS - 10 - i,
+                now_ist + u64::from(i),
+            );
+        }
+        assert!(!tracker.suppressed_backwards_errors.is_empty());
+        assert_eq!(
+            tracker.backwards_error_logs_in_window,
+            MAX_INDIVIDUAL_ERROR_LOGS
+        );
+
+        // Age the backwards error window past LOG_SUMMARY_INTERVAL_SECS and deliver a normal forward tick.
+        tracker.backwards_error_window_start =
+            Instant::now() - std::time::Duration::from_secs(LOG_SUMMARY_INTERVAL_SECS + 1);
+        let _ = tracker.record_tick_with_now_ist(901, 2, base + 1, now_ist + 1);
+
+        assert!(
+            tracker.suppressed_backwards_errors.is_empty(),
+            "normal forward tick after window expiry must flush suppressed backwards summary"
+        );
+        assert_eq!(tracker.backwards_error_logs_in_window, 0);
     }
 }

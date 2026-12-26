@@ -23,6 +23,8 @@ use tickvault_storage::disk_health_watcher::{DiskHealthOutcome, probe_disk_free_
 
 /// Default location on the EC2 root volume (outside `/opt/tickvault/data`).
 pub(super) const DEFAULT_BALLAST_PATH: &str = "/var/lib/tickvault/emergency-ballast.bin";
+/// Optional path override (`TV_DISK_BALLAST_PATH`) for app-writable or test paths.
+pub(super) const BALLAST_PATH_ENV: &str = "TV_DISK_BALLAST_PATH";
 /// Rollback environment switch (`TV_DISK_BALLAST=off` deletes & disables ballast).
 pub(super) const BALLAST_SWITCH_ENV: &str = "TV_DISK_BALLAST";
 /// 3 GiB real allocated extents (2.0% of the 150 GB gp3 volume).
@@ -33,6 +35,25 @@ pub(super) const BALLAST_MIN_FREE_BYTES: u64 = 25 * 1024 * 1024 * 1024;
 /// Maximum allowed projected disk-used percentage AFTER allocating (strictly below 75% pressure).
 #[cfg(any(target_os = "linux", test))]
 pub(super) const BALLAST_MAX_POST_ALLOC_USED_PCT: u64 = 70;
+
+fn configured_ballast_path(emit: &dyn Fn(&str)) -> std::path::PathBuf {
+    let raw = std::env::var(BALLAST_PATH_ENV).ok();
+    crate::disk_pressure_boot::resolve_ballast_path(raw.as_deref(), &|value, reason| {
+        emit(&format!(
+            "<4>disk-ballast: ignoring invalid {BALLAST_PATH_ENV}={value:?} ({reason}) — falling back to {DEFAULT_BALLAST_PATH}"
+        ));
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn sync_parent_dirfd(dirfd: &std::fs::File, parent: &Path, emit: &dyn Fn(&str)) {
+    if let Err(err) = dirfd.sync_all() {
+        emit(&format!(
+            "disk-ballast: warning (parent dir fsync failed on {}: {err})",
+            parent.display()
+        ));
+    }
+}
 
 /// Pure decision on whether allocating `additional_bytes` on a volume with
 /// `(free_bytes, total_bytes)` is safe.
@@ -52,36 +73,49 @@ pub(super) fn allocation_is_safe(free_bytes: u64, total_bytes: u64, additional_b
 /// Always fail-soft.
 pub(super) fn apply_disk_ballast(emit: &dyn Fn(&str)) {
     let switch = std::env::var(BALLAST_SWITCH_ENV).ok();
-    apply_disk_ballast_at(
-        Path::new(DEFAULT_BALLAST_PATH),
-        BALLAST_BYTES,
-        switch.as_deref(),
-        emit,
-    );
+    let path = configured_ballast_path(emit);
+    apply_disk_ballast_at(&path, BALLAST_BYTES, switch.as_deref(), emit);
 }
 
 /// Unlinks the emergency disk ballast file (`host-tuning release-ballast`).
 pub(super) fn release_disk_ballast(emit: &dyn Fn(&str)) -> i32 {
-    release_ballast_at(Path::new(DEFAULT_BALLAST_PATH), emit)
+    let path = configured_ballast_path(emit);
+    release_ballast_at(&path, emit)
 }
 
 fn release_ballast_at(path: &Path, emit: &dyn Fn(&str)) -> i32 {
-    match std::fs::remove_file(path) {
-        Ok(()) => {
+    use crate::disk_pressure_boot::BallastReleaseOutcome;
+
+    match crate::disk_pressure_boot::release_ballast_file_anchored(path) {
+        BallastReleaseOutcome::Released => {
             emit(&format!(
                 "disk-ballast: released {} (emergency disk headroom reclaimed)",
                 path.display()
             ));
             0
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+        BallastReleaseOutcome::AlreadyAbsent => {
             emit(&format!(
                 "disk-ballast: {} already absent (nothing to release)",
                 path.display()
             ));
             0
         }
-        Err(err) => {
+        BallastReleaseOutcome::RefusedNonRegular => {
+            emit(&format!(
+                "<3>disk-ballast: refusing to unlink non-regular path {}",
+                path.display()
+            ));
+            1
+        }
+        BallastReleaseOutcome::PermissionDenied => {
+            emit(&format!(
+                "<3>disk-ballast: permission denied removing {}",
+                path.display()
+            ));
+            1
+        }
+        BallastReleaseOutcome::Failed(err) => {
             emit(&format!(
                 "<3>disk-ballast: failed to remove {}: {err}",
                 path.display()
@@ -117,39 +151,70 @@ fn apply_disk_ballast_at(
 
 #[cfg(target_os = "linux")]
 fn apply_linux_ballast(path: &Path, target_bytes: u64, emit: &dyn Fn(&str)) {
-    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use std::os::unix::fs::MetadataExt as _;
 
-    // Fast path: already allocated with real non-sparse blocks.
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if !meta.file_type().is_file() {
-            emit(&format!(
-                "<3>disk-ballast: refusing non-regular path {}",
-                path.display()
-            ));
-            return;
-        }
-        let allocated_bytes = meta.blocks().saturating_mul(512);
-        if meta.len() >= target_bytes && allocated_bytes >= target_bytes {
-            emit(&format!(
-                "disk-ballast: ok ({} bytes real extents at {})",
-                allocated_bytes,
-                path.display()
-            ));
-            return;
-        }
-    }
-
-    let Some(parent) = path.parent() else {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
         emit("disk-ballast: skipped (path has no parent directory)");
         return;
     };
-    if let Err(err) = std::fs::create_dir_all(parent) {
+    if let Err(err) = std::fs::symlink_metadata(parent)
+        && err.kind() == std::io::ErrorKind::NotFound
+        && let Err(mk_err) = std::fs::create_dir_all(parent)
+    {
         emit(&format!(
-            "disk-ballast: skipped (cannot create {}: {err})",
+            "disk-ballast: skipped (cannot create {}: {mk_err})",
             parent.display()
         ));
         return;
     }
+
+    // Anchor every subsequent operation to a parent `dirfd` opened with
+    // `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` to eliminate parent/leaf TOCTOU.
+    let (dirfd, leaf) = match crate::disk_pressure_boot::open_ballast_parent_dir(path) {
+        Ok(pair) => pair,
+        Err(err) => {
+            emit(&format!(
+                "<3>disk-ballast: refusing parent directory for {} ({err})",
+                path.display()
+            ));
+            return;
+        }
+    };
+
+    // Fast path + existing-allocation inspection via anchored `statat(AT_SYMLINK_NOFOLLOW)`.
+    let existing_alloc =
+        match rustix::fs::statat(&dirfd, &leaf, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => {
+                if rustix::fs::FileType::from_raw_mode(st.st_mode)
+                    != rustix::fs::FileType::RegularFile
+                {
+                    emit(&format!(
+                        "<3>disk-ballast: refusing non-regular path {}",
+                        path.display()
+                    ));
+                    return;
+                }
+                let allocated_bytes = u64::try_from(st.st_blocks).unwrap_or(0).saturating_mul(512);
+                let file_len = u64::try_from(st.st_size).unwrap_or(0);
+                if file_len >= target_bytes && allocated_bytes >= target_bytes {
+                    emit(&format!(
+                        "disk-ballast: ok ({allocated_bytes} bytes real extents at {})",
+                        path.display()
+                    ));
+                    return;
+                }
+                allocated_bytes
+            }
+            Err(errno) if errno == rustix::io::Errno::NOENT => 0,
+            Err(errno) => {
+                emit(&format!(
+                    "disk-ballast: skipped (cannot stat {}: {})",
+                    path.display(),
+                    std::io::Error::from(errno)
+                ));
+                return;
+            }
+        };
 
     let (free_bytes, total_bytes) = match probe_disk_free_bytes(parent) {
         DiskHealthOutcome::Ok {
@@ -164,10 +229,6 @@ fn apply_linux_ballast(path: &Path, target_bytes: u64, emit: &dyn Fn(&str)) {
         }
     };
 
-    let existing_alloc = std::fs::symlink_metadata(path)
-        .ok()
-        .filter(|m| m.file_type().is_file())
-        .map_or(0, |m| m.blocks().saturating_mul(512));
     let additional_needed = target_bytes.saturating_sub(existing_alloc);
     if !allocation_is_safe(free_bytes, total_bytes, additional_needed) {
         emit(&format!(
@@ -176,22 +237,47 @@ fn apply_linux_ballast(path: &Path, target_bytes: u64, emit: &dyn Fn(&str)) {
         return;
     }
 
-    let file = match std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(path)
-    {
-        Ok(f) => f,
-        Err(err) => {
+    // Anchored `openat` with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` eliminates
+    // parent and leaf symlink/FIFO TOCTOU races when running as root.
+    let file_fd = match rustix::fs::openat(
+        &dirfd,
+        &leaf,
+        rustix::fs::OFlags::CREATE
+            | rustix::fs::OFlags::WRONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::from_raw_mode(0o600),
+    ) {
+        Ok(fd) => fd,
+        Err(errno) => {
             emit(&format!(
-                "disk-ballast: skipped (cannot open {}: {err})",
-                path.display()
+                "disk-ballast: skipped (cannot open {}: {})",
+                path.display(),
+                std::io::Error::from(errno)
             ));
             return;
         }
     };
+    let file = std::fs::File::from(file_fd);
+    // Verify the opened descriptor itself (`fstat`) is a regular file.
+    match file.metadata() {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => {
+            emit(&format!(
+                "<3>disk-ballast: refusing non-regular opened descriptor at {}",
+                path.display()
+            ));
+            return;
+        }
+        Err(err) => {
+            emit(&format!(
+                "disk-ballast: skipped (cannot fstat {}: {err})",
+                path.display()
+            ));
+            return;
+        }
+    }
 
     if let Err(err) =
         rustix::fs::fallocate(&file, rustix::fs::FallocateFlags::empty(), 0, target_bytes)
@@ -200,11 +286,15 @@ fn apply_linux_ballast(path: &Path, target_bytes: u64, emit: &dyn Fn(&str)) {
             "disk-ballast: skipped (fallocate failed on {}: {err})",
             path.display()
         ));
-        if let Err(rm_err) = std::fs::remove_file(path) {
+        drop(file);
+        if let Err(rm_err) = rustix::fs::unlinkat(&dirfd, &leaf, rustix::fs::AtFlags::empty()) {
             emit(&format!(
-                "disk-ballast: cleanup failed for {}: {rm_err}",
-                path.display()
+                "disk-ballast: cleanup failed for {}: {}",
+                path.display(),
+                std::io::Error::from(rm_err)
             ));
+        } else {
+            sync_parent_dirfd(&dirfd, parent, emit);
         }
         return;
     }
@@ -214,6 +304,7 @@ fn apply_linux_ballast(path: &Path, target_bytes: u64, emit: &dyn Fn(&str)) {
             path.display()
         ));
     }
+    sync_parent_dirfd(&dirfd, parent, emit);
 
     let real_bytes = file
         .metadata()
@@ -223,11 +314,14 @@ fn apply_linux_ballast(path: &Path, target_bytes: u64, emit: &dyn Fn(&str)) {
             "<3>disk-ballast: filesystem returned sparse allocation ({real_bytes}B < {target_bytes}B) — removing"
         ));
         drop(file);
-        if let Err(rm_err) = std::fs::remove_file(path) {
+        if let Err(rm_err) = rustix::fs::unlinkat(&dirfd, &leaf, rustix::fs::AtFlags::empty()) {
             emit(&format!(
-                "disk-ballast: cleanup failed for {}: {rm_err}",
-                path.display()
+                "disk-ballast: cleanup failed for {}: {}",
+                path.display(),
+                std::io::Error::from(rm_err)
             ));
+        } else {
+            sync_parent_dirfd(&dirfd, parent, emit);
         }
         return;
     }
@@ -317,6 +411,77 @@ mod tests {
         } else {
             assert!(!file.exists(), "must skip when volume lacks headroom");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_disk_ballast_refuses_symlink_on_apply_and_release() {
+        let dir = std::env::temp_dir().join(format!("tv-ballast-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"precious-data").expect("write victim");
+        let link = dir.join("emergency-ballast.bin");
+        std::os::unix::fs::symlink(&victim, &link).expect("create symlink");
+
+        let logs = Mutex::new(Vec::<String>::new());
+        let emit = |msg: &str| logs.lock().expect("log lock").push(msg.to_string());
+
+        apply_disk_ballast_at(&link, 65_536, None, &emit);
+        assert_eq!(
+            std::fs::read(&victim).expect("victim intact"),
+            b"precious-data",
+            "apply must never follow or overwrite symlink target"
+        );
+        assert_eq!(
+            release_ballast_at(&link, &emit),
+            1,
+            "release must refuse non-regular symlink path"
+        );
+        assert!(
+            link.symlink_metadata().is_ok(),
+            "symlink itself left untouched on refusal"
+        );
+        assert_eq!(
+            std::fs::read(&victim).expect("victim still intact"),
+            b"precious-data"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_disk_ballast_refuses_symlink_parent_dir_on_apply_and_release() {
+        let dir = std::env::temp_dir().join(format!("tv-ballast-symparent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let real_parent = dir.join("real");
+        std::fs::create_dir_all(&real_parent).expect("mkdir real");
+        let victim = real_parent.join("emergency-ballast.bin");
+        std::fs::write(&victim, b"untouched-parent-victim").expect("seed victim");
+        let sym_parent = dir.join("sym-parent");
+        std::os::unix::fs::symlink(&real_parent, &sym_parent).expect("symlink parent");
+        let target = sym_parent.join("emergency-ballast.bin");
+
+        let logs = Mutex::new(Vec::<String>::new());
+        let emit = |msg: &str| logs.lock().expect("log lock").push(msg.to_string());
+
+        apply_disk_ballast_at(&target, 65_536, None, &emit);
+        assert_eq!(
+            std::fs::read(&victim).expect("victim intact after apply"),
+            b"untouched-parent-victim"
+        );
+        assert_eq!(
+            release_ballast_at(&target, &emit),
+            1,
+            "release must refuse symlink parent dir"
+        );
+        assert_eq!(
+            std::fs::read(&victim).expect("victim intact after release"),
+            b"untouched-parent-victim"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

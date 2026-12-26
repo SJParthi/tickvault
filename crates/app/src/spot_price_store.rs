@@ -372,14 +372,11 @@ impl Default for SpotPriceStore {
 }
 
 impl SpotPriceStore {
-    /// An empty store whose trading day is today (IST).
-    ///
-    /// Deliberately NOT pre-sized to the cap: `papaya` grows by resizing, and
-    /// reserving 25,000 slots for a set that is ~870 in practice would commit
-    /// memory the universe never uses. The bound is the explicit check in
-    /// [`Self::record`], never an allocation figure — a distinction this
-    /// repository has had to correct in its own rule files more than once,
-    /// because `with_capacity` reads like a limit and is not one.
+    /// An empty store whose trading day is today (IST), pre-sized to
+    /// [`tickvault_common::constants::MAX_DAILY_UNIVERSE_SIZE`] (PR10) so
+    /// mid-session universe growth never triggers a concurrent map rehash on
+    /// the frame drain. The hard bound remains the explicit cap check in
+    /// [`Self::record`].
     #[must_use]
     pub fn new() -> Self {
         Self::for_trading_day(ist_day_now())
@@ -392,7 +389,10 @@ impl SpotPriceStore {
     #[must_use]
     pub fn for_trading_day(ist_day: i64) -> Self {
         Self {
-            prices: PapayaHashMap::with_hasher(ahash::RandomState::new()),
+            prices: PapayaHashMap::with_capacity_and_hasher(
+                tickvault_common::constants::MAX_DAILY_UNIVERSE_SIZE,
+                ahash::RandomState::new(),
+            ),
             trading_day: AtomicI64::new(ist_day),
             rejected_value: AtomicU64::new(0),
             stale_day: AtomicU64::new(0),

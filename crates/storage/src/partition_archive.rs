@@ -2791,7 +2791,7 @@ impl PartitionArchiver {
         // The wedge detector would have been inert in exactly the situation it
         // exists for, since a full volume is also where `create_dir_all` is
         // most likely to have failed.
-        let temp_dir = std::path::Path::new(ARCHIVE_TEMP_DIR);
+        let temp_dir = self.temp_dir.as_path();
         // Sweep S5: the mkdir and the `statvfs` probe below run off the
         // shared tokio worker; this pass can run mid-session under disk pressure.
         let probe_path =

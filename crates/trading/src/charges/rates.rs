@@ -1,7 +1,7 @@
 //! The dated price list: raw config cards checked into [`RateCard`]s, and the
 //! one that covers a day. Unknown always refuses, never guesses.
 
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use tickvault_common::charges_config::{ChargeRateCardConfig, ChargesConfig};
 use tickvault_common::types::ExchangeSegment;
@@ -16,6 +16,10 @@ const MAX_RATE_PAISE_PER_CRORE: i64 = 100_000_000;
 const MAX_BROKERAGE_PAISE: i64 = 100_000;
 /// 100% in basis points.
 const MAX_GST_BPS: i64 = 10_000;
+/// Earliest legal rate-card year (Unix epoch start; avoids negative/ancient dates).
+const MIN_RATE_CARD_YEAR: i32 = 1970;
+/// Latest legal 4-digit YYYY rate-card year (keeps YYYYMMDD*100+rev lossless).
+const MAX_RATE_CARD_YEAR: i32 = 9999;
 
 /// Why a fill has no charge. Always counted, never read as zero cost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,7 +106,15 @@ pub struct RateCard {
 }
 
 fn date(name: &str, s: &str) -> Result<NaiveDate, String> {
-    NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|_| format!("{name} `{s}` is not YYYY-MM-DD"))
+    let parsed = NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        .map_err(|_| format!("{name} `{s}` is not YYYY-MM-DD"))?;
+    let year = parsed.year();
+    if !(MIN_RATE_CARD_YEAR..=MAX_RATE_CARD_YEAR).contains(&year) {
+        return Err(format!(
+            "{name} `{s}` year ({year}) must be in [{MIN_RATE_CARD_YEAR}, {MAX_RATE_CARD_YEAR}]"
+        ));
+    }
+    Ok(parsed)
 }
 
 fn within(name: &str, v: i64, max: i64) -> Result<i64, String> {
@@ -135,7 +147,14 @@ fn segments_a_bad_card_covers(name: &str) -> &'static [ExchangeSegment] {
 
 /// [`OptionRates::version`] of a card.
 fn version_of(effective_from: NaiveDate, revision: u32) -> Option<i64> {
-    let day: i64 = effective_from.format("%Y%m%d").to_string().parse().ok()?;
+    let year = effective_from.year();
+    if !(MIN_RATE_CARD_YEAR..=MAX_RATE_CARD_YEAR).contains(&year) || revision > 99 {
+        return None;
+    }
+    let day = i64::from(year)
+        .checked_mul(10_000)?
+        .checked_add(i64::from(effective_from.month()) * 100)?
+        .checked_add(i64::from(effective_from.day()))?;
     day.checked_mul(100)?.checked_add(i64::from(revision))
 }
 

@@ -751,14 +751,79 @@ pub fn seconds_to_disk_full(
     Some(free_bytes_now / rate)
 }
 
-/// Seconds left in the capture window, or `None` once it has closed.
+/// Pure calendar-aware capture-window countdown for IST `(date, secs_of_day_ist)`.
 ///
-/// The window is the one the writers actually use — `TICK_PERSIST_*` — not the
-/// box's uptime. Burn happens while the feed is up; after 15:40 the volume
-/// stops filling and there is nothing to protect against.
+/// Uses the exchange calendar when present:
+/// - On a day whose special/Muhurat session replaces ordinary hours
+///   ([`TradingCalendar::own_session_secs`]), counts down to that session's end.
+/// - On a regular trading day, counts down to `TICK_PERSIST_END_SECS_OF_DAY_IST`
+///   (extended if the calendar also schedules a later evening Muhurat session).
+/// - On a non-regular Muhurat trading day (weekend/holiday Diwali session),
+///   counts down to the published Muhurat end, or
+///   `MUHURAT_PERSIST_END_SECS_OF_DAY_IST` if times are not yet published.
+/// - On a closed NSE holiday or regular weekend, returns `None` (no capture
+///   session is active, so exhaustion projection is inert).
+/// - When `calendar` is `None`, falls back to `TICK_PERSIST_END_SECS_OF_DAY_IST`.
+///
+/// Pure, O(1).
+#[must_use]
+pub fn seconds_left_in_capture_window_on(
+    calendar: Option<&crate::trading_calendar::TradingCalendar>,
+    date: chrono::NaiveDate,
+    secs_of_day_ist: u32,
+) -> Option<u32> {
+    let regular_end = crate::constants::TICK_PERSIST_END_SECS_OF_DAY_IST;
+    let Some(cal) = calendar else {
+        return regular_end.checked_sub(secs_of_day_ist);
+    };
+    if let Some((_start, own_end)) = cal.own_session_secs(date) {
+        return own_end.checked_sub(secs_of_day_ist);
+    }
+    if cal.is_trading_day(date) {
+        let mut end = regular_end;
+        if let Some((_start, special_end)) = cal.muhurat_session_secs(date) {
+            end = end.max(special_end);
+        } else if cal.is_muhurat_trading_day(date) {
+            end = end.max(crate::constants::MUHURAT_PERSIST_END_SECS_OF_DAY_IST);
+        }
+        return end.checked_sub(secs_of_day_ist);
+    }
+    if cal.is_muhurat_trading_day(date) {
+        return crate::constants::MUHURAT_PERSIST_END_SECS_OF_DAY_IST.checked_sub(secs_of_day_ist);
+    }
+    None
+}
+
+fn calendar_covers_capture_date(
+    cal: &crate::trading_calendar::TradingCalendar,
+    date: chrono::NaiveDate,
+    secs_of_day_ist: u32,
+) -> bool {
+    cal.covers_year(date)
+        || cal.is_muhurat_trading_day(date)
+        || cal.special_window_in_force(date, secs_of_day_ist).is_some()
+}
+
+/// Seconds left in the capture window, or `None` once it has closed (or on a
+/// closed holiday/weekend when a calendar covering the current year is installed).
+///
+/// The window is the one the writers actually use — `TICK_PERSIST_*` on regular
+/// trading days, or the calendar's Muhurat/special session window on special
+/// days. Burn happens while the feed is up; once the session closes there is
+/// nothing left to protect against.
 #[must_use]
 pub fn seconds_left_in_capture_window(secs_of_day_ist: u32) -> Option<u32> {
-    crate::constants::TICK_PERSIST_END_SECS_OF_DAY_IST.checked_sub(secs_of_day_ist)
+    let today_ist = chrono::Utc::now()
+        .timestamp()
+        .checked_add(crate::constants::IST_UTC_OFFSET_SECONDS_I64)
+        .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+        .map(|dt| dt.date_naive());
+    let Some(date) = today_ist else {
+        return crate::constants::TICK_PERSIST_END_SECS_OF_DAY_IST.checked_sub(secs_of_day_ist);
+    };
+    let cal = crate::market_hours::installed_session_calendar()
+        .filter(|c| calendar_covers_capture_date(c, date, secs_of_day_ist));
+    seconds_left_in_capture_window_on(cal, date, secs_of_day_ist)
 }
 
 /// Will the disk outlast the session? The whole decision, in one comparison.
@@ -803,6 +868,113 @@ pub fn decide_shed_level_by_exhaustion(
     current
 }
 
+/// Per-signal hysteresis state for [`decide_shed_level_all_signals_tracked`].
+///
+/// Tracking each signal's hysteresis level independently prevents a transient
+/// trigger on one signal (for instance WAL apply lag climbing to `InlineDepth`
+/// while free space sits in the `[15%, 28%)` hysteresis band) from permanently
+/// latching another signal after the triggering condition has cleared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShedSignalState {
+    /// Level currently held by the free-fraction hysteresis gate.
+    pub by_fraction: ShedLevel,
+    /// Level currently held by the configured session-runway hysteresis gate.
+    pub by_runway: ShedLevel,
+    /// Level currently held by the self-measured exhaustion hysteresis gate.
+    pub by_exhaustion: ShedLevel,
+    /// Level currently requested by the WAL apply-lag signal.
+    pub by_apply_lag: ShedLevel,
+}
+
+impl Default for ShedSignalState {
+    fn default() -> Self {
+        Self {
+            by_fraction: ShedLevel::None,
+            by_runway: ShedLevel::None,
+            by_exhaustion: ShedLevel::None,
+            by_apply_lag: ShedLevel::None,
+        }
+    }
+}
+
+impl ShedSignalState {
+    /// Combined effective shed level across all four independent signals. O(1).
+    #[must_use]
+    pub fn effective(self) -> ShedLevel {
+        self.by_fraction
+            .max(self.by_runway)
+            .max(self.by_exhaustion)
+            .max(self.by_apply_lag)
+    }
+}
+
+/// Stateful, cross-signal-latch-free version of [`decide_shed_level_all_signals`].
+///
+/// Updates each of the four signals' hysteresis levels independently inside
+/// `state` and returns `(effective_level, secs_to_disk_full, runway_sessions)`
+/// so callers publish the exact diagnostics that drove the decision without
+/// duplicating the arithmetic.
+///
+/// Passing `free_bytes: None` (a reading without raw byte counts) never feeds a
+/// synthetic `0` into `runway_sessions` or `seconds_to_disk_full`: both
+/// byte-based signals hold their current state rather than false-shedding.
+#[must_use]
+#[allow(clippy::too_many_arguments)] // APPROVED: stateful counterpart of decide_shed_level_all_signals
+pub fn decide_shed_level_all_signals_tracked(
+    state: &mut ShedSignalState,
+    free_fraction: f64,
+    free_bytes: Option<u64>,
+    session_burn_bytes: u64,
+    retention_at_floor: bool,
+    anchor: Option<(u64, u64)>,
+    secs_now: u64,
+    secs_of_day_ist: u32,
+    wal_lag_growing_tables: u32,
+) -> (ShedLevel, Option<u64>, Option<f64>) {
+    state.by_fraction = decide_shed_level(state.by_fraction, free_fraction, retention_at_floor);
+
+    let runway = free_bytes.and_then(|bytes| runway_sessions(bytes, session_burn_bytes));
+    if let Some(r) = runway {
+        state.by_runway = decide_shed_level_by_runway(state.by_runway, r);
+    } else if session_burn_bytes == 0 {
+        state.by_runway = ShedLevel::None;
+    }
+
+    let secs_to_full = free_bytes.and_then(|bytes| {
+        anchor.and_then(|(af, asec)| seconds_to_disk_full(af, asec, bytes, secs_now))
+    });
+    let left_in_window = seconds_left_in_capture_window(secs_of_day_ist);
+    match (secs_to_full, left_in_window) {
+        (_, None) | (_, Some(0)) => {
+            // Capture window closed (or non-session holiday/weekend): clear
+            // exhaustion so a prior session's burn rate cannot latch across close.
+            state.by_exhaustion = ShedLevel::None;
+        }
+        (Some(stf), Some(left)) => {
+            state.by_exhaustion = decide_shed_level_by_exhaustion(state.by_exhaustion, stf, left);
+        }
+        (None, Some(_)) => {
+            // Inside an active capture window with no measurable burn rate:
+            // hold on a blind byte reading (`free_bytes == None`), backward
+            // clock, or implausible spike; clear on verified non-burning or
+            // re-anchored readings without cross-signal gating on `free_fraction`
+            // (fractional headroom is tracked independently in `state.by_fraction`).
+            if let (Some(bytes), Some((af, asec))) = (free_bytes, anchor)
+                && let Some(elapsed) = secs_now.checked_sub(asec)
+                && (bytes >= af
+                    || elapsed < MIN_BURN_OBSERVATION_SECS
+                    || af.saturating_sub(bytes) < elapsed)
+            {
+                state.by_exhaustion = ShedLevel::None;
+            }
+        }
+    }
+
+    state.by_apply_lag = decide_shed_level_by_apply_lag(wal_lag_growing_tables);
+
+    (state.effective(), secs_to_full, runway)
+}
+
 /// The full decision: fractional gate, configured runway, and the box's own
 /// measurement, combined as the MOST protective of the three.
 ///
@@ -823,6 +995,7 @@ pub fn decide_shed_level_by_exhaustion(
 /// this errs toward shedding.
 #[must_use]
 #[allow(clippy::too_many_arguments)] // APPROVED: four independent measurements
+// WIRING-EXEMPT: stateless compatibility wrapper; production loop calls decide_shed_level_all_signals_tracked.
 pub fn decide_shed_level_all_signals(
     current: ShedLevel,
     free_fraction: f64,
@@ -1959,5 +2132,396 @@ mod tests {
             ),
             ShedLevel::AllDepth
         );
+    }
+
+    #[test]
+    fn test_decide_shed_level_all_signals_tracked_unlatches_wal_lag_in_hysteresis_band() {
+        // Free fraction 0.22 sits inside the fractional hysteresis band [0.15, 0.28).
+        // Previously, passing the shared `current = InlineDepth` into `decide_shed_level`
+        // latched `InlineDepth` forever even after WAL apply lag cleared to 0.
+        let mid_session_ist = 11 * 3_600;
+        let mut state = ShedSignalState::default();
+
+        // Poll 1: WAL lag rises -> InlineDepth via by_apply_lag only.
+        let (lvl1, _, _) = decide_shed_level_all_signals_tracked(
+            &mut state,
+            0.22,
+            Some(220_000_000_000),
+            0,
+            false,
+            None,
+            1_000,
+            mid_session_ist,
+            2,
+        );
+        assert_eq!(lvl1, ShedLevel::InlineDepth);
+        assert_eq!(state.by_apply_lag, ShedLevel::InlineDepth);
+        assert_eq!(state.by_fraction, ShedLevel::None);
+        assert_eq!(state.effective(), ShedLevel::InlineDepth);
+
+        // Poll 2: WAL lag clears while free_fraction stays at 0.22 -> cleanly restores to None!
+        let (lvl2, _, _) = decide_shed_level_all_signals_tracked(
+            &mut state,
+            0.22,
+            Some(220_000_000_000),
+            0,
+            false,
+            None,
+            1_060,
+            mid_session_ist,
+            0,
+        );
+        assert_eq!(
+            lvl2,
+            ShedLevel::None,
+            "clearing WAL lag must un-latch InlineDepth when free_fraction never shed"
+        );
+        assert_eq!(state.effective(), ShedLevel::None);
+
+        // Same test with runway in its [1.5, 2.0) hysteresis band (1.7 sessions):
+        let burn = 100_000_000_000_u64;
+        let (lvl3, _, runway) = decide_shed_level_all_signals_tracked(
+            &mut state,
+            0.22,
+            Some(170_000_000_000),
+            burn,
+            false,
+            None,
+            1_120,
+            mid_session_ist,
+            1,
+        );
+        assert_eq!(lvl3, ShedLevel::InlineDepth);
+        assert!(runway.is_some_and(|r| (r - 1.7).abs() < 1e-6));
+        assert_eq!(state.by_runway, ShedLevel::None);
+
+        let (lvl4, _, _) = decide_shed_level_all_signals_tracked(
+            &mut state,
+            0.22,
+            Some(170_000_000_000),
+            burn,
+            false,
+            None,
+            1_180,
+            mid_session_ist,
+            0,
+        );
+        assert_eq!(
+            lvl4,
+            ShedLevel::None,
+            "clearing WAL lag must also not latch runway in [1.5, 2.0)"
+        );
+
+        // Meanwhile, genuine fractional shed still keeps its own hysteresis band!
+        let (lvl5, _, _) = decide_shed_level_all_signals_tracked(
+            &mut state,
+            0.12,
+            Some(120_000_000_000),
+            0,
+            true,
+            None,
+            1_240,
+            mid_session_ist,
+            0,
+        );
+        assert_eq!(lvl5, ShedLevel::InlineDepth);
+        assert_eq!(state.by_fraction, ShedLevel::InlineDepth);
+        let (lvl6, _, _) = decide_shed_level_all_signals_tracked(
+            &mut state,
+            0.22,
+            Some(220_000_000_000),
+            0,
+            true,
+            None,
+            1_300,
+            mid_session_ist,
+            0,
+        );
+        assert_eq!(
+            lvl6,
+            ShedLevel::InlineDepth,
+            "genuine fractional shed must still hold inside [0.15, 0.28)"
+        );
+    }
+
+    #[test]
+    fn test_decide_shed_level_all_signals_tracked_none_free_bytes_never_triggers_exhaustion() {
+        let mid_session_ist = 11 * 3_600;
+        let mut state = ShedSignalState::default();
+        let anchor = Some((500_000_000_000_u64, 0_u64));
+
+        // Previously passing `0` when free_bytes was `None` made seconds_to_disk_full
+        // see a 100% burn to 0 bytes -> Some(0) -> false AllDepth!
+        let (lvl, secs_to_full, runway) = decide_shed_level_all_signals_tracked(
+            &mut state,
+            0.60,
+            None,
+            300_000_000_000,
+            false,
+            anchor,
+            MIN_BURN_OBSERVATION_SECS + 60,
+            mid_session_ist,
+            0,
+        );
+        assert_eq!(lvl, ShedLevel::None);
+        assert_eq!(secs_to_full, None);
+        assert_eq!(runway, None);
+        assert_eq!(state.by_exhaustion, ShedLevel::None);
+        assert_eq!(state.by_runway, ShedLevel::None);
+    }
+
+    #[test]
+    fn test_decide_shed_level_all_signals_tracked_unlatches_exhaustion_below_restore_fraction() {
+        let mid_session_ist = 11 * 3_600;
+        let mut state = ShedSignalState {
+            by_exhaustion: ShedLevel::AllDepth,
+            ..ShedSignalState::default()
+        };
+        // Free fraction 0.22 sits below RESTORE_INLINE_DEPTH_ABOVE_FREE (0.28)
+        // while by_fraction is None. A blind reading (free_bytes = None) or a
+        // backward clock must hold by_exhaustion.
+        let (lvl_blind, _, _) = decide_shed_level_all_signals_tracked(
+            &mut state,
+            0.22,
+            None,
+            0,
+            false,
+            Some((220_000_000_000, 100)),
+            100 + MIN_BURN_OBSERVATION_SECS + 60,
+            mid_session_ist,
+            0,
+        );
+        assert_eq!(lvl_blind, ShedLevel::AllDepth);
+        assert_eq!(state.by_exhaustion, ShedLevel::AllDepth);
+
+        let (lvl_back, _, _) = decide_shed_level_all_signals_tracked(
+            &mut state,
+            0.22,
+            Some(230_000_000_000),
+            0,
+            false,
+            Some((220_000_000_000, 500)),
+            400,
+            mid_session_ist,
+            0,
+        );
+        assert_eq!(lvl_back, ShedLevel::AllDepth);
+        assert_eq!(state.by_exhaustion, ShedLevel::AllDepth);
+
+        // Verified non-burning (bytes >= af) clears by_exhaustion even at 0.22 free.
+        let (lvl_non_burning, _, _) = decide_shed_level_all_signals_tracked(
+            &mut state,
+            0.22,
+            Some(220_000_000_000),
+            0,
+            false,
+            Some((220_000_000_000, 100)),
+            100 + MIN_BURN_OBSERVATION_SECS + 60,
+            mid_session_ist,
+            0,
+        );
+        assert_eq!(lvl_non_burning, ShedLevel::None);
+        assert_eq!(state.by_exhaustion, ShedLevel::None);
+
+        // Re-anchored (elapsed < MIN_BURN_OBSERVATION_SECS) also clears without gating on 0.28.
+        state.by_exhaustion = ShedLevel::AllDepth;
+        let (lvl_reanchored, _, _) = decide_shed_level_all_signals_tracked(
+            &mut state,
+            0.22,
+            Some(219_000_000_000),
+            0,
+            false,
+            Some((220_000_000_000, 1_000)),
+            1_000 + MIN_BURN_OBSERVATION_SECS - 1,
+            mid_session_ist,
+            0,
+        );
+        assert_eq!(lvl_reanchored, ShedLevel::None);
+        assert_eq!(state.by_exhaustion, ShedLevel::None);
+
+        // Sub-1-byte/sec burn (af - bytes < elapsed) also clears without gating on 0.28.
+        state.by_exhaustion = ShedLevel::AllDepth;
+        let elapsed = MIN_BURN_OBSERVATION_SECS + 120;
+        let (lvl_sub_bps, _, _) = decide_shed_level_all_signals_tracked(
+            &mut state,
+            0.22,
+            Some(220_000_000_000 - (elapsed - 1)),
+            0,
+            false,
+            Some((220_000_000_000, 1_000)),
+            1_000 + elapsed,
+            mid_session_ist,
+            0,
+        );
+        assert_eq!(lvl_sub_bps, ShedLevel::None);
+        assert_eq!(state.by_exhaustion, ShedLevel::None);
+
+        // Active burn inside capture window drives state.by_exhaustion through
+        // `decide_shed_level_by_exhaustion` (`(Some(stf), Some(left))` arm).
+        let mut active_state = ShedSignalState::default();
+        let (lvl_burn, stf_burn, _) = decide_shed_level_all_signals_tracked(
+            &mut active_state,
+            0.35,
+            Some(40_000_000_000),
+            0,
+            false,
+            Some((160_000_000_000, 100)),
+            100 + MIN_BURN_OBSERVATION_SECS + 60,
+            mid_session_ist,
+            0,
+        );
+        assert!(stf_burn.is_some());
+        assert_eq!(active_state.by_exhaustion, ShedLevel::AllDepth);
+        assert_eq!(lvl_burn, ShedLevel::AllDepth);
+    }
+
+    #[test]
+    fn test_seconds_left_in_capture_window_on_muhurat_and_holidays() {
+        use crate::config::{MuhuratTradingEntry, NseHolidayEntry, TradingConfig};
+        use crate::trading_calendar::TradingCalendar;
+
+        let cfg = TradingConfig {
+            market_open_time: "09:00:00".to_string(),
+            market_close_time: "15:30:00".to_string(),
+            order_cutoff_time: "15:29:00".to_string(),
+            data_collection_start: "09:00:00".to_string(),
+            data_collection_end: "15:30:00".to_string(),
+            timezone: "Asia/Kolkata".to_string(),
+            max_orders_per_second: 10,
+            nse_holidays: vec![NseHolidayEntry {
+                date: "2026-01-26".to_string(),
+                name: "Republic Day".to_string(),
+            }],
+            muhurat_trading_dates: vec![
+                MuhuratTradingEntry {
+                    date: "2026-11-08".to_string(), // Sunday Diwali Muhurat with published times
+                    name: "Diwali 2026".to_string(),
+                    session_start_ist: "18:00".to_string(),
+                    session_end_ist: "19:15".to_string(),
+                },
+                MuhuratTradingEntry {
+                    date: "2026-11-09".to_string(), // Weekday Muhurat with unpublished times
+                    name: "Diwali Unpublished Weekday".to_string(),
+                    session_start_ist: String::new(),
+                    session_end_ist: String::new(),
+                },
+                MuhuratTradingEntry {
+                    date: "2026-11-10".to_string(), // Weekday Muhurat with published evening times
+                    name: "Diwali Published Weekday".to_string(),
+                    session_start_ist: "18:00".to_string(),
+                    session_end_ist: "19:15".to_string(),
+                },
+                MuhuratTradingEntry {
+                    date: "2026-11-15".to_string(), // Sunday Muhurat with unpublished times
+                    name: "Diwali Unpublished Sunday".to_string(),
+                    session_start_ist: String::new(),
+                    session_end_ist: String::new(),
+                },
+            ],
+            nse_mock_trading_dates: vec![],
+        };
+        let cal = TradingCalendar::from_config(&cfg).expect("valid calendar");
+
+        // Regular weekday trading day (Tue 2026-01-27): closes at TICK_PERSIST_END_SECS_OF_DAY_IST.
+        let regular = chrono::NaiveDate::from_ymd_opt(2026, 1, 27).expect("date");
+        assert_eq!(
+            seconds_left_in_capture_window_on(
+                Some(&cal),
+                regular,
+                crate::constants::TICK_PERSIST_END_SECS_OF_DAY_IST - 600
+            ),
+            Some(600)
+        );
+        assert_eq!(
+            seconds_left_in_capture_window_on(
+                Some(&cal),
+                regular,
+                crate::constants::TICK_PERSIST_END_SECS_OF_DAY_IST + 1
+            ),
+            None
+        );
+
+        // NSE weekday holiday (Mon 2026-01-26): no capture window.
+        let holiday = chrono::NaiveDate::from_ymd_opt(2026, 1, 26).expect("date");
+        assert_eq!(
+            seconds_left_in_capture_window_on(Some(&cal), holiday, 11 * 3_600),
+            None
+        );
+
+        // Regular Saturday (2026-01-24): no capture window.
+        let saturday = chrono::NaiveDate::from_ymd_opt(2026, 1, 24).expect("date");
+        assert_eq!(
+            seconds_left_in_capture_window_on(Some(&cal), saturday, 11 * 3_600),
+            None
+        );
+
+        // Diwali Sunday Muhurat (2026-11-08, 18:00-19:15 IST = 64_800..69_300):
+        // At 18:30 (66_600) there are 2_700s left; past 19:15 returns None.
+        let muhurat = chrono::NaiveDate::from_ymd_opt(2026, 11, 8).expect("date");
+        assert_eq!(
+            seconds_left_in_capture_window_on(Some(&cal), muhurat, 18 * 3_600 + 30 * 60),
+            Some(45 * 60)
+        );
+        assert_eq!(
+            seconds_left_in_capture_window_on(Some(&cal), muhurat, 19 * 3_600 + 15 * 60 + 1),
+            None
+        );
+
+        // Weekday Muhurat without published times extends to MUHURAT_PERSIST_END_SECS_OF_DAY_IST.
+        let unpub = chrono::NaiveDate::from_ymd_opt(2026, 11, 9).expect("date");
+        assert_eq!(
+            seconds_left_in_capture_window_on(
+                Some(&cal),
+                unpub,
+                crate::constants::MUHURAT_PERSIST_END_SECS_OF_DAY_IST - 300
+            ),
+            Some(300)
+        );
+
+        // Weekday Muhurat WITH published evening times (18:00-19:15) extends past 15:40.
+        let pub_weekday = chrono::NaiveDate::from_ymd_opt(2026, 11, 10).expect("date");
+        assert_eq!(
+            seconds_left_in_capture_window_on(Some(&cal), pub_weekday, 18 * 3_600 + 45 * 60),
+            Some(30 * 60)
+        );
+
+        // Non-trading Sunday Muhurat without published times falls back to MUHURAT_PERSIST_END_SECS_OF_DAY_IST.
+        let unpub_sun = chrono::NaiveDate::from_ymd_opt(2026, 11, 15).expect("date");
+        assert_eq!(
+            seconds_left_in_capture_window_on(
+                Some(&cal),
+                unpub_sun,
+                crate::constants::MUHURAT_PERSIST_END_SECS_OF_DAY_IST - 180
+            ),
+            Some(180)
+        );
+
+        // Without calendar, falls back safely to regular TICK_PERSIST_END_SECS_OF_DAY_IST.
+        assert_eq!(
+            seconds_left_in_capture_window_on(
+                None,
+                saturday,
+                crate::constants::TICK_PERSIST_END_SECS_OF_DAY_IST - 120
+            ),
+            Some(120)
+        );
+
+        // Calendar date coverage helper covers 2026 holidays, Muhurat dates, and rejects uncovered years.
+        assert!(calendar_covers_capture_date(&cal, regular, 11 * 3_600));
+        assert!(calendar_covers_capture_date(&cal, muhurat, 18 * 3_600));
+        let uncovered = chrono::NaiveDate::from_ymd_opt(2035, 1, 10).expect("date");
+        assert!(!calendar_covers_capture_date(&cal, uncovered, 11 * 3_600));
+    }
+
+    #[test]
+    fn test_effective_returns_max_across_four_shed_signals() {
+        let mut s = ShedSignalState::default();
+        assert_eq!(s.effective(), ShedLevel::None);
+        s.by_apply_lag = ShedLevel::InlineDepth;
+        assert_eq!(s.effective(), ShedLevel::InlineDepth);
+        s.by_exhaustion = ShedLevel::AllDepth;
+        assert_eq!(s.effective(), ShedLevel::AllDepth);
+        s.by_exhaustion = ShedLevel::None;
+        assert_eq!(s.effective(), ShedLevel::InlineDepth);
     }
 }

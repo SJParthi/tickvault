@@ -961,12 +961,19 @@ pub fn raw_request_timeout(len: usize) -> Duration {
     )
 }
 
-/// One POST handed to the sender thread: the bytes, and where to put the
-/// outcome and the bytes back.
-type RawJob = (
-    Vec<u8>,
-    mpsc::SyncSender<(Vec<u8>, Result<(), RawSendError>)>,
-);
+/// One POST handed to the sender thread: the raw ILP bytes.
+type RawJob = Vec<u8>;
+
+/// Reply from the sender thread: the recycled (or intact-on-error) buffer and outcome.
+type RawReply = (Vec<u8>, Result<(), RawSendError>);
+
+/// Persistent request/reply channel pair shared with the sender thread, avoiding
+/// a fresh `sync_channel(1)` heap allocation on every flush.
+#[derive(Debug)]
+struct RawChannel {
+    jobs: mpsc::SyncSender<RawJob>,
+    replies: mpsc::Receiver<RawReply>,
+}
 
 /// POSTs raw ILP to QuestDB's `/write` endpoint from a thread of its own.
 ///
@@ -991,7 +998,7 @@ type RawJob = (
 /// any panic, so this is reachable only in debug and test builds.
 #[derive(Debug)]
 pub struct RawIlpSender {
-    jobs: mpsc::SyncSender<RawJob>,
+    channel: std::sync::Mutex<RawChannel>,
     url: String,
     request_timeout: Duration,
     min_throughput_bytes_per_sec: u64,
@@ -1035,6 +1042,7 @@ impl RawIlpSender {
         // APPROVED: the URL, once per writer
         let url = format!("http://{host}:{port}/write");
         let (jobs, rx) = mpsc::sync_channel::<RawJob>(1);
+        let (reply_tx, replies) = mpsc::sync_channel::<RawReply>(1);
         // QuestDB is always reached directly: no proxy from the environment.
         let client = reqwest::Client::builder()
             .no_proxy()
@@ -1051,7 +1059,7 @@ impl RawIlpSender {
         std::thread::Builder::new()
             .name("tv-tick-ilp-http".to_owned())
             .spawn(move || {
-                while let Ok((body, reply)) = rx.recv() {
+                while let Ok(body) = rx.recv() {
                     let outcome = runtime.block_on(post_once(
                         &client,
                         &thread_url,
@@ -1060,12 +1068,14 @@ impl RawIlpSender {
                         min_throughput_bytes_per_sec,
                     ));
                     // The caller waits for this; gone means it shut down.
-                    let _receiver_gone = reply.send(outcome);
+                    if reply_tx.send(outcome).is_err() {
+                        break;
+                    }
                 }
             })
             .map_err(|err| env_err(format!("ILP HTTP thread: {err}")))?;
         Ok(Self {
-            jobs,
+            channel: std::sync::Mutex::new(RawChannel { jobs, replies }),
             url,
             request_timeout,
             min_throughput_bytes_per_sec,
@@ -1114,13 +1124,16 @@ impl RawIlpSender {
         if buffer.is_empty() {
             return Ok(());
         }
+        let channel = self
+            .channel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let body = std::mem::take(&mut buffer.bytes);
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        if let Err(mpsc::SendError((body, _))) = self.jobs.send((body, reply_tx)) {
+        if let Err(mpsc::SendError(body)) = channel.jobs.send(body) {
             buffer.bytes = body;
             return Err(gone(&self.url));
         }
-        match reply_rx.recv() {
+        match channel.replies.recv() {
             Ok((body, Ok(()))) => {
                 buffer.bytes = body;
                 buffer.clear();
@@ -1148,7 +1161,8 @@ fn gone(url: &str) -> RawSendError {
 }
 
 /// One POST, the library's request with the configured timeout settings.
-/// Returns the bytes whatever the outcome.
+/// Returns the recycled buffer on success (avoiding a full-buffer memmove) or
+/// the intact payload bytes on failure for retry/rescue parity.
 async fn post_once(
     client: &reqwest::Client,
     url: &str,
@@ -1158,7 +1172,7 @@ async fn post_once(
 ) -> (Vec<u8>, Result<(), RawSendError>) {
     let timeout =
         raw_request_timeout_with(body.len(), request_timeout, min_throughput_bytes_per_sec);
-    let payload = bytes::Bytes::from(body);
+    let mut payload = bytes::Bytes::from(body);
     let sent = client
         .post(url)
         .query(&[("precision", "n")])
@@ -1179,8 +1193,22 @@ async fn post_once(
         }),
         Ok(response) => classify_response(response).await,
     };
-    // The request is done and dropped, so this is the only handle: no copy.
-    (Vec::from(payload), outcome)
+    // On success `send()` immediately clears the buffer: truncating `payload`
+    // to 1 byte (non-zero so `Bytes::truncate` keeps the `SHARED_VTABLE` buffer
+    // alive) lets `Vec::from(payload)` recover the original heap allocation and
+    // capacity while copying 1 byte instead of the entire multi-megabyte body.
+    // On failure, every byte stays intact for retry/rescue.
+    let returned = if outcome.is_ok() {
+        if payload.len() > 1 {
+            payload.truncate(1);
+        }
+        let mut recycled = Vec::from(payload);
+        recycled.clear();
+        recycled
+    } else {
+        Vec::from(payload)
+    };
+    (returned, outcome)
 }
 
 /// Bytes of an error answer's body read into the message. The library reads
@@ -1473,5 +1501,83 @@ mod wave42_tests {
         assert!(!err.retryable, "400 charset is permanent: {err}");
         assert_eq!(err.status, Some(400));
         assert!(err.message.contains(json_body), "{}", err.message);
+    }
+
+    #[test]
+    fn test_wave43_raw_ilp_sender_reuses_persistent_reply_channel() {
+        // Multi-request server: first 20 requests return 204 No Content, 21st returns 500.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            for i in 0..21_usize {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req = [0u8; 4096];
+                    let _ = stream.read(&mut req);
+                    let resp: &[u8] = if i < 20 {
+                        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else {
+                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy"
+                    };
+                    let _ = stream.write_all(resp);
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        let sender = std::sync::Arc::new(RawIlpSender::new("127.0.0.1", port).expect("sender"));
+        let mut buf = OwnIlpBuffer::new();
+        buf.bytes.reserve(64 * 1024);
+        let initial_cap = buf.bytes.capacity();
+
+        // 16 sequential flushes on one pre-sized buffer: every flush succeeds,
+        // clears the buffer, and recycles its full capacity without reallocating.
+        for seq in 0..16_u64 {
+            buf.bytes.extend_from_slice(
+                format!("tick_quotes,feed=dhan security_id={seq}i 1798087500000000000\n")
+                    .as_bytes(),
+            );
+            sender.send(&mut buf).expect("204 flush succeeds");
+            assert!(buf.is_empty(), "buffer cleared on Ok");
+            assert!(
+                buf.bytes.capacity() >= initial_cap,
+                "buffer capacity must be recycled across persistent-channel flushes"
+            );
+        }
+
+        // 4 concurrent flushes across 2 threads sharing &RawIlpSender serialize cleanly.
+        let mut workers = Vec::new();
+        for tid in 0..2_u64 {
+            let s = std::sync::Arc::clone(&sender);
+            workers.push(std::thread::spawn(move || {
+                let mut local = OwnIlpBuffer::new();
+                for k in 0..2_u64 {
+                    local.bytes.extend_from_slice(
+                        format!(
+                            "tick_quotes,feed=dhan security_id={}i 1798087500000000000\n",
+                            100 + tid * 10 + k
+                        )
+                        .as_bytes(),
+                    );
+                    s.send(&mut local).expect("concurrent 204 succeeds");
+                    assert!(local.is_empty());
+                }
+            }));
+        }
+        for w in workers {
+            w.join().expect("worker");
+        }
+
+        // 21st request fails with HTTP 500: exact payload bytes MUST remain intact for rescue.
+        let payload = b"tick_quotes,feed=dhan security_id=999i 1798087500000000000\n";
+        buf.bytes.extend_from_slice(payload);
+        let err = sender.send(&mut buf).expect_err("500 must error");
+        assert_eq!(err.status, Some(500));
+        assert_eq!(
+            buf.as_bytes(),
+            payload.as_slice(),
+            "error path must keep full intact bytes for rescue"
+        );
+
+        server.join().expect("server");
     }
 }

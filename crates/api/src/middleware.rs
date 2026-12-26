@@ -907,6 +907,24 @@ pub async fn request_tracing(request: Request, next: Next) -> Response {
             axum::http::HeaderValue::from_static("no-store"),
         );
     }
+    if !response
+        .headers()
+        .contains_key(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+    {
+        response.headers_mut().insert(
+            axum::http::header::X_CONTENT_TYPE_OPTIONS,
+            axum::http::HeaderValue::from_static("nosniff"),
+        );
+    }
+    if !response
+        .headers()
+        .contains_key(axum::http::header::REFERRER_POLICY)
+    {
+        response.headers_mut().insert(
+            axum::http::header::REFERRER_POLICY,
+            axum::http::HeaderValue::from_static("no-referrer"),
+        );
+    }
 
     let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
     let status = response.status().as_u16();
@@ -3029,6 +3047,59 @@ mod metric_label_cardinality_tests {
                 .await
                 .expect("oneshot");
             assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_wave43_request_tracing_sets_defense_in_depth_security_headers() {
+        use axum::Router;
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode, header};
+        use axum::response::Html;
+        use axum::routing::get;
+        use tower::ServiceExt;
+
+        let app = Router::new()
+            .route(
+                "/api/ping",
+                get(|| async { axum::Json(serde_json::json!({"ok": true})) }),
+            )
+            .route("/page", get(|| async { Html("<p>ok</p>") }))
+            .layer(axum::middleware::from_fn(super::request_tracing));
+
+        for uri in ["/api/ping", "/page"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .body(Body::empty())
+                        .expect("build request"),
+                )
+                .await
+                .expect("oneshot");
+            assert_eq!(resp.status(), StatusCode::OK, "uri={uri}");
+            assert_eq!(
+                resp.headers()
+                    .get(header::X_CONTENT_TYPE_OPTIONS)
+                    .and_then(|v| v.to_str().ok()),
+                Some("nosniff"),
+                "uri={uri} must carry X-Content-Type-Options: nosniff"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::REFERRER_POLICY)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-referrer"),
+                "uri={uri} must carry Referrer-Policy: no-referrer"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store"),
+                "uri={uri} must carry Cache-Control: no-store"
+            );
         }
     }
 }

@@ -159,13 +159,14 @@ fn test_record_fill_in_segment_boundary_saturation_denominator_and_pnl_overflow_
         asym_pos.avg_entry_price
     );
 
-    // BUG-5b part 2: realized P&L overflow must fail CLOSED by latching a halt
-    // while keeping total_realized_pnl finite. Seed the extreme entry via
-    // restore_safety_state since record_fill_in_segment rejects implausible
-    // fill prices (> MAX_PLAUSIBLE_MARK_PRICE) up front.
+    // BUG-5b part 2 (strengthened in Wave 43): implausible entry prices
+    // (> MAX_PLAUSIBLE_MARK_PRICE) are now rejected fail-closed at restore time
+    // too (not only on live record_fill_in_segment), and extreme realized losses
+    // with plausible prices still fail closed by latching MaxDailyLossExceeded
+    // while keeping total_realized_pnl finite.
     let mut halt_engine = RiskEngine::new(2.0, 100, 1_000_000.0);
     assert!(!halt_engine.is_halted());
-    let snap = tickvault_trading::safety_state::RiskSafetySnapshot {
+    let implausible_snap = tickvault_trading::safety_state::RiskSafetySnapshot {
         total_realized_pnl: 0.0,
         halted: false,
         halt_reason: None,
@@ -182,17 +183,40 @@ fn test_record_fill_in_segment_boundary_saturation_denominator_and_pnl_overflow_
         }],
         charges: Default::default(),
     };
+    assert_eq!(
+        halt_engine.restore_safety_state(&implausible_snap),
+        Err("risk_invalid_position_float"),
+        "Wave 43: implausible avg_entry_price must fail closed at restore time"
+    );
+
+    let extreme_loss_snap = tickvault_trading::safety_state::RiskSafetySnapshot {
+        total_realized_pnl: -1e12,
+        halted: false,
+        halt_reason: None,
+        positions: vec![tickvault_trading::safety_state::PositionSnapshotEntry {
+            security_id: 601,
+            exchange_segment: ExchangeSegment::NseFno,
+            info: tickvault_trading::risk::PositionInfo {
+                net_lots: 1,
+                avg_entry_price: 50_000.0,
+                realized_pnl: 0.0,
+                lot_size: 25,
+            },
+            mark_price: None,
+        }],
+        charges: Default::default(),
+    };
     halt_engine
-        .restore_safety_state(&snap)
-        .expect("finite snapshot restores");
+        .restore_safety_state(&extreme_loss_snap)
+        .expect("plausible snapshot restores");
     halt_engine.record_fill_in_segment(601, ExchangeSegment::NseFno, -1, 1.0, 25);
     assert!(
         halt_engine.total_realized_pnl().is_finite(),
-        "realized P&L accumulator must remain finite on overflow"
+        "realized P&L accumulator must remain finite on extreme loss"
     );
     assert!(
         halt_engine.is_halted(),
-        "realized P&L overflow must fail closed and latch a halt"
+        "extreme realized loss must fail closed and latch a halt"
     );
     assert_eq!(
         halt_engine.halt_reason(),
@@ -202,7 +226,7 @@ fn test_record_fill_in_segment_boundary_saturation_denominator_and_pnl_overflow_
         !halt_engine
             .check_order_in_segment(602, ExchangeSegment::NseFno, 1)
             .is_approved(),
-        "orders after realized P&L overflow halt must be rejected"
+        "orders after daily-loss halt must be rejected"
     );
 }
 

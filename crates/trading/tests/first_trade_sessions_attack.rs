@@ -482,16 +482,19 @@ fn u32_and_receipt_extremes() {
     t.received_at_nanos = i64::MAX;
     let _ = a.consume_tick(Feed::Dhan, &t, None, |_, _, _, _, _| {});
     assert!(a.lookup(Feed::Dhan, 50, FNO).is_none());
+    // Wave 43: out-of-band year-2106 receipt (u32::MAX - 100 > MAX_PLAUSIBLE_EXCHANGE_TS_SECS)
+    // is refused cleanly instead of poisoning slot 51's untraded proof.
     let t = tk(51, FNO, 0, 0.0, 0, 0, u32::MAX - 100);
     let _ = a.consume_tick(Feed::Dhan, &t, None, |_, _, _, _, _| {});
+    assert!(a.lookup(Feed::Dhan, 51, FNO).is_none());
     let mut b = Bars::default();
     b.push(&mut a, &stale(51, FNO, 1, at(1, 9, 0, 0)));
     b.push(&mut a, &trade(51, FNO, at(1, 9, 15, 3), 20, 20));
     b.close(&mut a);
     assert_eq!(
         b.vol(51, FNO, TfIndex::S1, at(1, 9, 15, 3)),
-        Some(0),
-        "pinned future proof: seeds"
+        Some(20),
+        "Wave 43: corrupt year-2106 receipt refused; valid 09:00 untraded proof lets 09:15:03 keep 20"
     );
     assert_eq!(
         b.vol(51, FNO, TfIndex::M1, at(1, 9, 15, 3)),

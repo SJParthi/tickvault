@@ -468,7 +468,8 @@ pub(crate) fn hour_in_flight_verdict(
     if !inputs.wal_bound {
         return InFlightVerdict::WalNotBound;
     }
-    if let Some(verdict) = frame_hold(span, inputs) {
+    // Deferred depth for `span` was already evaluated above; avoid scanning it twice.
+    if let Some(verdict) = frame_hold_checks(span, inputs, false, true) {
         return verdict;
     }
     if inputs.last_frame_seq > inputs.wall_nanos.saturating_add(CLOCK_AHEAD_LIMIT_NANOS) {
@@ -485,7 +486,7 @@ pub(crate) fn hour_in_flight_verdict(
             lo: span.lo.min(window.0),
             hi: span.hi.max(window.1),
         };
-        if frame_hold(widened, inputs).is_some() {
+        if frame_hold_checks(widened, inputs, true, true).is_some() {
             return InFlightVerdict::ClockStepped;
         }
     }
@@ -496,13 +497,19 @@ pub(crate) fn hour_in_flight_verdict(
 /// depth marks, unapplied frames, a rescue floor, and an acknowledgement
 /// that has not passed `span`. The first hit, or `None`. Pure, O(1) plus
 /// the snapshot lookups.
-fn frame_hold(span: HourFrameSpan, inputs: &InFlightInputs<'_>) -> Option<InFlightVerdict> {
-    if let Some(deferred) = inputs.deferred
+fn frame_hold_checks(
+    span: HourFrameSpan,
+    inputs: &InFlightInputs<'_>,
+    check_deferred: bool,
+    check_unapplied: bool,
+) -> Option<InFlightVerdict> {
+    if check_deferred
+        && let Some(deferred) = inputs.deferred
         && deferred.segment_is_deferred(span.lo, Some(span.hi))
     {
         return Some(InFlightVerdict::DeferredDepth);
     }
-    if inputs.applied.range_has_unapplied(span.lo, span.hi) {
+    if check_unapplied && inputs.applied.range_has_unapplied(span.lo, span.hi) {
         return Some(InFlightVerdict::Unapplied);
     }
     if inputs.rescue_floor_lowest <= span.hi {
@@ -518,9 +525,9 @@ fn frame_hold(span: HourFrameSpan, inputs: &InFlightInputs<'_>) -> Option<InFlig
 }
 
 /// Whether nothing the step window `window` can have displaced is still on
-/// its way, for BOTH sinks: every frame check of [`frame_hold`] reads clear
-/// over the window for the tick inputs and for the depth inputs (which carry
-/// the after-close marks). Then the window protects nothing and may be
+/// its way, for BOTH sinks: every frame check of [`frame_hold_checks`] reads
+/// clear over the window for the tick inputs and for the depth inputs (which
+/// carry the after-close marks). Then the window protects nothing and may be
 /// dropped. Pure, O(1) plus the snapshot lookups.
 #[must_use]
 pub(crate) fn clock_step_window_settled(
@@ -532,7 +539,10 @@ pub(crate) fn clock_step_window_settled(
         lo: window.0,
         hi: window.1,
     };
-    ticks.wal_bound && frame_hold(span, ticks).is_none() && frame_hold(span, depth).is_none()
+    let same_applied = std::ptr::eq(ticks.applied, depth.applied);
+    ticks.wal_bound
+        && frame_hold_checks(span, ticks, true, true).is_none()
+        && frame_hold_checks(span, depth, true, !same_applied).is_none()
 }
 
 /// The process state [`process_in_flight_verdict`] reads, borrowed so a test
@@ -609,15 +619,18 @@ pub(crate) fn process_in_flight_verdict_on(
     let watermark = state.watermark;
     let applied = watermark.snapshot();
     let sink = sink_for_table(table);
-    let deferred = DEPTH_TABLES
-        .contains(&table)
-        .then(|| state.deferred.snapshot());
+    let is_depth_table = DEPTH_TABLES.contains(&table);
     let acked_high = match sink {
         AppliedSink::Depth => applied.hwm_depth,
         AppliedSink::Ticks => applied.hwm_ticks,
     }
     .min(wall);
     let mut clock_step = (state.clock_window)();
+    // Take ONE `DeferredDepth` snapshot and share it between clock-step window
+    // settlement and the table verdict (halves RAM & lock/scan cost when both
+    // paths need deferred-depth marks).
+    let deferred_snap =
+        (is_depth_table || clock_step.is_recorded()).then(|| state.deferred.snapshot());
     // PR AA finding 2 recheck: a step window that holds nothing on its way
     // for either sink is dropped (and the drop persisted), so a window from
     // a step long ago does not keep judging later hours against all of it.
@@ -625,7 +638,6 @@ pub(crate) fn process_in_flight_verdict_on(
     // (at most `MAX_STEP_WINDOWS`), so a new step never keeps an old,
     // settled one alive.
     if clock_step.is_recorded() {
-        let depth_marks = state.deferred.snapshot();
         let sink_inputs = |sink: AppliedSink, deferred| InFlightInputs {
             wal_bound: watermark.is_bound(),
             applied: &applied,
@@ -641,7 +653,7 @@ pub(crate) fn process_in_flight_verdict_on(
             clock_step: crate::wal_clock_step::StepWindows::EMPTY,
         };
         let ticks_inputs = sink_inputs(AppliedSink::Ticks, None);
-        let depth_inputs = sink_inputs(AppliedSink::Depth, Some(&depth_marks));
+        let depth_inputs = sink_inputs(AppliedSink::Depth, deferred_snap.as_ref());
         let mut retired = false;
         for window in clock_step.iter() {
             let settled = clock_step_window_settled(window, &ticks_inputs, &depth_inputs);
@@ -654,7 +666,7 @@ pub(crate) fn process_in_flight_verdict_on(
     let inputs = InFlightInputs {
         wal_bound: watermark.is_bound(),
         applied: &applied,
-        deferred: deferred.as_ref(),
+        deferred: is_depth_table.then_some(deferred_snap.as_ref()).flatten(),
         rescue_floor_lowest: watermark.rescue_floor_lowest(sink),
         acked_high,
         last_frame_seq,

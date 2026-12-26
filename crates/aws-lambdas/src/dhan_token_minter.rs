@@ -1293,7 +1293,126 @@ pub fn describe_transport_error(err: &reqwest::Error) -> String {
     }
 }
 
-/// Publishes the token to the shared SSM parameter consumers read.
+/// Maximum attempts for post-mint SSM `PutParameter` publish (`PR26`).
+/// `PutParameter(..., overwrite=true)` with the already-minted JWT is
+/// idempotent; retrying transient failures in-invocation avoids leaving
+/// consumers on a dead token or re-minting into Dhan's 2-minute rate limit.
+pub const MAX_PUBLISH_ATTEMPTS: u32 = 3;
+
+/// Linear backoff step (milliseconds) between transient post-mint SSM publish
+/// retries (attempt 1 -> 500ms, attempt 2 -> 1000ms).
+pub const PUBLISH_RETRY_BASE_MS: u64 = 500;
+
+/// Total wall-clock budget (seconds) for post-mint SSM `PutParameter` publish
+/// retries. Caps retry stacking (`MAX_PUBLISH_ATTEMPTS` × SSM SDK timeout) so
+/// worst-case TOTP retry + publish stays strictly under the 120s Lambda timeout.
+pub const PUBLISH_TOTAL_BUDGET_SECS: u64 = 30;
+
+/// Returns `true` when an SSM publish error is plausibly transient (throttling,
+/// 5xx, timeout, connection drop) and safe to retry with the same already-minted
+/// JWT, and `false` for permanent IAM/validation refusals.
+#[must_use]
+pub fn is_retryable_publish_error(err: &MintError) -> bool {
+    let MintError::Publish(reason) = err else {
+        return false;
+    };
+    let lower = reason.to_ascii_lowercase();
+    const NON_RETRYABLE: &[&str] = &[
+        "accessdenied",
+        "unauthorized",
+        "validationexception",
+        "parameterlimitexceeded",
+        "invalidkeyid",
+        "notfound",
+        "hierarchytypemismatch",
+    ];
+    !NON_RETRYABLE.iter().any(|needle| lower.contains(needle))
+}
+
+/// Publishes the already-minted token to the shared SSM parameter with bounded
+/// idempotent retry/backoff on transient failures (injected sleeper for
+/// deterministic unit tests), capped by [`PUBLISH_TOTAL_BUDGET_SECS`].
+///
+/// # Errors
+///
+/// Returns [`MintError::Publish`] on a permanent refusal, when the total
+/// publish budget is exhausted, or once all [`MAX_PUBLISH_ATTEMPTS`] attempts fail.
+pub async fn publish_token_to_with_sleeper<S, F, Fut>(
+    store: &S,
+    environment: &str,
+    service: &str,
+    token: &SecretString,
+    sleep_ms: F,
+) -> Result<String, MintError>
+where
+    S: SecretStore,
+    F: Fn(u64) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let path = build_ssm_path(environment, service, DHAN_ACCESS_TOKEN_SECRET);
+    let budget = Duration::from_secs(PUBLISH_TOTAL_BUDGET_SECS);
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut attempt: u32 = 1;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(MintError::Publish(format!(
+                "{path}: publish budget ({PUBLISH_TOTAL_BUDGET_SECS}s) exhausted before attempt {attempt}"
+            )));
+        }
+        let write_result = match tokio::time::timeout(
+            remaining,
+            store.write_secure(path.clone(), token.clone()),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                return Err(MintError::Publish(format!(
+                    "{path}: publish timed out after {PUBLISH_TOTAL_BUDGET_SECS}s total budget on attempt {attempt}"
+                )));
+            }
+        };
+        match write_result {
+            Ok(()) => return Ok(path),
+            Err(err) if attempt < MAX_PUBLISH_ATTEMPTS && is_retryable_publish_error(&err) => {
+                let wait_ms = PUBLISH_RETRY_BASE_MS.saturating_mul(u64::from(attempt));
+                let remaining_after =
+                    deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining_after <= Duration::from_millis(wait_ms) {
+                    warn!(
+                        attempt,
+                        max_attempts = MAX_PUBLISH_ATTEMPTS,
+                        budget_secs = PUBLISH_TOTAL_BUDGET_SECS,
+                        parameter = %path,
+                        reason = %err,
+                        "post-mint SSM PutParameter publish budget exhausted — stopping retries"
+                    );
+                    return Err(err);
+                }
+                warn!(
+                    attempt,
+                    max_attempts = MAX_PUBLISH_ATTEMPTS,
+                    wait_ms,
+                    parameter = %path,
+                    reason = %err,
+                    "post-mint SSM PutParameter failed transiently — retrying idempotent publish without re-minting"
+                );
+                if tokio::time::timeout(remaining_after, sleep_ms(wait_ms))
+                    .await
+                    .is_err()
+                {
+                    return Err(err);
+                }
+                attempt = attempt.saturating_add(1);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Publishes the token to the shared SSM parameter consumers read, with bounded
+/// idempotent retry/backoff on transient SSM errors (without re-minting).
 ///
 /// # Errors
 ///
@@ -1306,9 +1425,10 @@ pub async fn publish_token_to<S: SecretStore>(
     service: &str,
     token: &SecretString,
 ) -> Result<String, MintError> {
-    let path = build_ssm_path(environment, service, DHAN_ACCESS_TOKEN_SECRET);
-    store.write_secure(path.clone(), token.clone()).await?;
-    Ok(path)
+    publish_token_to_with_sleeper(store, environment, service, token, |ms| async move {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+    })
+    .await
 }
 
 /// The full daily job: read credentials → mint → publish.
@@ -1416,23 +1536,112 @@ pub fn resolve_environment() -> String {
     }
 }
 
-/// Resolves the Dhan auth base URL from the environment.
-///
-/// There is no in-code default (see [`DHAN_AUTH_BASE_URL_ENV`]). Terraform
-/// injects the value; an absent or empty one is a deployment error, and failing
-/// here is strictly better than minting against a guessed host.
+/// Validates a Dhan auth base URL (`PR26`): must be non-empty, use lowercase
+/// `https://`, contain no whitespace/control bytes/`@`/`\`, and parse cleanly
+/// via `reqwest::Url::parse` with `scheme == "https"`, empty userinfo,
+/// non-empty host, and no query or fragment so `dhanClientId`, `pin`, and
+/// `totp` can never be redirected or sent over plaintext HTTP.
 ///
 /// # Errors
 ///
-/// Returns [`MintError::Configuration`] if the variable is unset or empty.
-pub fn resolve_auth_base_url() -> Result<String, MintError> {
-    match std::env::var(DHAN_AUTH_BASE_URL_ENV) {
-        Ok(value) if !value.trim().is_empty() => Ok(value.trim().to_string()),
-        _ => Err(MintError::Configuration(format!(
+/// Returns [`MintError::Configuration`] when empty, non-HTTPS, or malformed.
+pub fn validate_auth_base_url(raw: &str) -> Result<String, MintError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(MintError::Configuration(format!(
             "{DHAN_AUTH_BASE_URL_ENV} is unset or empty — terraform must inject \
              the Dhan auth host; refusing to guess it"
-        ))),
+        )));
     }
+    let Some(after_scheme) = trimmed.strip_prefix("https://") else {
+        return Err(MintError::Configuration(format!(
+            "{DHAN_AUTH_BASE_URL_ENV} must use https:// — refusing plaintext or \
+             unsupported scheme so dhanClientId/pin/totp never travel unencrypted"
+        )));
+    };
+    if after_scheme.is_empty()
+        || after_scheme.starts_with('/')
+        || after_scheme.contains(char::is_whitespace)
+        || trimmed
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f || b == b'@' || b == b'\\')
+    {
+        return Err(MintError::Configuration(format!(
+            "{DHAN_AUTH_BASE_URL_ENV} must specify a valid host after https://"
+        )));
+    }
+    let url = reqwest::Url::parse(trimmed).map_err(|err| {
+        MintError::Configuration(format!(
+            "{DHAN_AUTH_BASE_URL_ENV} is not a valid https URL: {err}"
+        ))
+    })?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.host_str().is_none_or(str::is_empty)
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(MintError::Configuration(format!(
+            "{DHAN_AUTH_BASE_URL_ENV} must be a clean https:// host URL without userinfo, query, or fragment"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+#[cfg(test)]
+mod test_loopback_seam {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static ALLOW_LOOPBACK_HTTP: AtomicBool = AtomicBool::new(false);
+
+    pub(super) struct AllowLoopbackHttpGuard;
+
+    impl AllowLoopbackHttpGuard {
+        pub(super) fn enable() -> Self {
+            ALLOW_LOOPBACK_HTTP.store(true, Ordering::SeqCst);
+            Self
+        }
+    }
+
+    impl Drop for AllowLoopbackHttpGuard {
+        fn drop(&mut self) {
+            ALLOW_LOOPBACK_HTTP.store(false, Ordering::SeqCst);
+        }
+    }
+
+    pub(super) fn permits_loopback_http(trimmed: &str) -> bool {
+        ALLOW_LOOPBACK_HTTP.load(Ordering::SeqCst)
+            && trimmed.starts_with("http://127.0.0.1:")
+            && !trimmed.contains(char::is_whitespace)
+    }
+}
+
+/// Resolves the Dhan auth base URL from the environment, enforcing `https://`
+/// fail-closed in production.
+///
+/// There is no in-code default (see [`DHAN_AUTH_BASE_URL_ENV`]). Terraform
+/// injects the value; an absent, empty, or non-HTTPS one is a deployment error,
+/// and failing here is strictly better than minting over plaintext or against a
+/// guessed host.
+///
+/// # Errors
+///
+/// Returns [`MintError::Configuration`] if the variable is unset, empty, or
+/// does not use `https://`.
+pub fn resolve_auth_base_url() -> Result<String, MintError> {
+    let raw = std::env::var(DHAN_AUTH_BASE_URL_ENV).map_err(|_| {
+        MintError::Configuration(format!(
+            "{DHAN_AUTH_BASE_URL_ENV} is unset or empty — terraform must inject \
+             the Dhan auth host; refusing to guess it"
+        ))
+    })?;
+    let trimmed = raw.trim();
+    #[cfg(test)]
+    if test_loopback_seam::permits_loopback_http(trimmed) {
+        return Ok(trimmed.to_string());
+    }
+    validate_auth_base_url(trimmed)
 }
 
 /// Maps the raw [`SSM_SERVICE_ENV`] value to the service segment to mint for.
@@ -3604,6 +3813,7 @@ mod tests {
                     let _env = EnvGuard::set("TV_ENVIRONMENT", Some("prod"));
                     let _service = EnvGuard::set(SSM_SERVICE_ENV, Some("dhan-depth"));
                     let _host = EnvGuard::set(DHAN_AUTH_BASE_URL_ENV, Some(&dhan_url));
+                    let _loopback = test_loopback_seam::AllowLoopbackHttpGuard::enable();
 
                     let reply = handle(serde_json::json!({}))
                         .await
@@ -3644,6 +3854,7 @@ mod tests {
                     let _env = EnvGuard::set("TV_ENVIRONMENT", Some("prod"));
                     let _service = EnvGuard::set(SSM_SERVICE_ENV, None);
                     let _host = EnvGuard::set(DHAN_AUTH_BASE_URL_ENV, Some(&dhan_url));
+                    let _loopback = test_loopback_seam::AllowLoopbackHttpGuard::enable();
 
                     let err = handle(serde_json::json!({}))
                         .await
@@ -3878,5 +4089,259 @@ mod tests {
                 "expected 64 KiB cap error, got {big_err:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_validate_auth_base_url_enforces_https_fail_closed() {
+        assert_eq!(
+            validate_auth_base_url("  https://auth.example.test  ").expect("https accepted"),
+            "https://auth.example.test"
+        );
+        assert_eq!(
+            validate_auth_base_url("https://auth.example.test:8443/prefix/")
+                .expect("https with port and path accepted"),
+            "https://auth.example.test:8443/prefix/"
+        );
+        for bad in [
+            "",
+            "   ",
+            "http://auth.example.test",
+            "http://127.0.0.1:8080",
+            "HTTPS://auth.example.test",
+            "ftp://auth.example.test",
+            "https://",
+            "https:///path",
+            "https://auth.example.test bad",
+            "https://user@auth.example.test",
+            "https://user:pass@auth.example.test",
+            "https://auth.example.test\\@evil.example",
+            "https://auth.example.test\\path",
+            "https://auth.example.test\x00",
+            "https://auth.example.test\x7f",
+            "https://auth.example.test\r\nX-Injected: 1",
+            "https://auth.example.test?foo=bar",
+            "https://auth.example.test#frag",
+            "https://:443",
+            "https://auth.example.test:99999",
+        ] {
+            assert!(
+                matches!(
+                    validate_auth_base_url(bad),
+                    Err(MintError::Configuration(_))
+                ),
+                "must reject non-https or malformed URL: {bad:?}"
+            );
+        }
+
+        // Without AllowLoopbackHttpGuard, resolve_auth_base_url rejects http:// too.
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvGuard::set(DHAN_AUTH_BASE_URL_ENV, Some("http://127.0.0.1:8080"));
+        assert!(
+            matches!(resolve_auth_base_url(), Err(MintError::Configuration(_))),
+            "resolve_auth_base_url must fail closed on http:// without explicit test loopback seam"
+        );
+    }
+
+    #[test]
+    fn test_is_retryable_publish_error_classifies_transient_vs_permanent() {
+        assert!(is_retryable_publish_error(&MintError::Publish(
+            "/p: service error: ThrottlingException".into()
+        )));
+        assert!(is_retryable_publish_error(&MintError::Publish(
+            "/p: dispatch failure: timed out".into()
+        )));
+        assert!(is_retryable_publish_error(&MintError::Publish(
+            "/p: service error: InternalServerError".into()
+        )));
+        for perm in [
+            "/p: service error: AccessDeniedException",
+            "/p: Unauthorized",
+            "/p: ValidationException",
+            "/p: InvalidKeyId",
+            "/p: ParameterLimitExceeded",
+        ] {
+            assert!(
+                !is_retryable_publish_error(&MintError::Publish(perm.into())),
+                "permanent refusal must not be retried: {perm}"
+            );
+        }
+        assert!(!is_retryable_publish_error(&MintError::DhanError(
+            "Invalid Pin".into()
+        )));
+    }
+
+    #[tokio::test]
+    async fn test_publish_token_to_with_sleeper_retries_transient_without_reminting() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        struct FlakyStore {
+            fail_count: AtomicU32,
+            writes: AtomicU32,
+            error_text: String,
+        }
+        impl SecretStore for FlakyStore {
+            async fn read(&self, _path: String) -> Result<SecretString, MintError> {
+                Ok(SecretString::from("test_fake_cred".to_string()))
+            }
+            async fn write_secure(
+                &self,
+                path: String,
+                _value: SecretString,
+            ) -> Result<(), MintError> {
+                let n = self.writes.fetch_add(1, Ordering::SeqCst);
+                if n < self.fail_count.load(Ordering::SeqCst) {
+                    Err(MintError::Publish(format!("{path}: {}", self.error_text)))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        struct CountingMinter {
+            mints: AtomicU32,
+            token: String,
+        }
+        impl TokenMinter for CountingMinter {
+            async fn mint(&self, _creds: &DhanCredentials) -> Result<SecretString, MintError> {
+                self.mints.fetch_add(1, Ordering::SeqCst);
+                Ok(SecretString::from(self.token.clone()))
+            }
+        }
+
+        // 1. Two transient ThrottlingException failures then success on attempt 3.
+        let store = FlakyStore {
+            fail_count: AtomicU32::new(2),
+            writes: AtomicU32::new(0),
+            error_text: "service error: ThrottlingException".into(),
+        };
+        let sleeps: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+        let sleeps_c = Arc::clone(&sleeps);
+        let token = SecretString::from(sample_jwt());
+        let path =
+            publish_token_to_with_sleeper(&store, "prod", SSM_DHAN_SERVICE, &token, move |ms| {
+                let s = Arc::clone(&sleeps_c);
+                async move {
+                    s.lock().unwrap().push(ms);
+                }
+            })
+            .await
+            .expect("transient publish failure must recover within MAX_PUBLISH_ATTEMPTS");
+        assert_eq!(path, "/tickvault/prod/dhan/access-token");
+        assert_eq!(store.writes.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            *sleeps.lock().unwrap(),
+            vec![PUBLISH_RETRY_BASE_MS, PUBLISH_RETRY_BASE_MS * 2]
+        );
+
+        // 2. Permanent AccessDeniedException fails immediately with zero retries.
+        let perm_store = FlakyStore {
+            fail_count: AtomicU32::new(5),
+            writes: AtomicU32::new(0),
+            error_text: "service error: AccessDeniedException".into(),
+        };
+        let perm_sleeps: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+        let perm_sleeps_c = Arc::clone(&perm_sleeps);
+        let err = publish_token_to_with_sleeper(
+            &perm_store,
+            "prod",
+            SSM_DHAN_SERVICE,
+            &token,
+            move |ms| {
+                let s = Arc::clone(&perm_sleeps_c);
+                async move {
+                    s.lock().unwrap().push(ms);
+                }
+            },
+        )
+        .await
+        .expect_err("AccessDeniedException must fail fast");
+        assert!(matches!(err, MintError::Publish(_)));
+        assert_eq!(perm_store.writes.load(Ordering::SeqCst), 1);
+        assert!(perm_sleeps.lock().unwrap().is_empty());
+
+        // 3. Full run_mint_and_publish_with mints ONCE even when PutParameter fails transiently once.
+        let flaky = FlakyStore {
+            fail_count: AtomicU32::new(1),
+            writes: AtomicU32::new(0),
+            error_text: "dispatch failure: timed out".into(),
+        };
+        let minter = CountingMinter {
+            mints: AtomicU32::new(0),
+            token: sample_jwt(),
+        };
+        let published = run_mint_and_publish_with(&flaky, &minter, "prod", SSM_DHAN_SERVICE)
+            .await
+            .expect("publish retry must succeed without re-minting");
+        assert_eq!(published, "/tickvault/prod/dhan/access-token");
+        assert_eq!(
+            minter.mints.load(Ordering::SeqCst),
+            1,
+            "minter must be called strictly ONCE during transient SSM publish retry"
+        );
+        assert_eq!(flaky.writes.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_publish_token_to_enforces_total_budget_preventing_retry_stacking() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        struct SlowTransientStore {
+            delay_secs: u64,
+            writes: AtomicU32,
+        }
+        impl SecretStore for SlowTransientStore {
+            async fn read(&self, _path: String) -> Result<SecretString, MintError> {
+                Ok(SecretString::from("test_fake_cred".to_string()))
+            }
+            async fn write_secure(
+                &self,
+                path: String,
+                _value: SecretString,
+            ) -> Result<(), MintError> {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_secs(self.delay_secs)).await;
+                Err(MintError::Publish(format!(
+                    "{path}: dispatch failure: timed out"
+                )))
+            }
+        }
+
+        let token = SecretString::from(sample_jwt());
+
+        // 1. Three 20s attempts would stack to 61.5s without a total budget;
+        //    PUBLISH_TOTAL_BUDGET_SECS (30s) caps total elapsed time strictly at 30s.
+        let slow_store = SlowTransientStore {
+            delay_secs: 20,
+            writes: AtomicU32::new(0),
+        };
+        let t0 = tokio::time::Instant::now();
+        let err = publish_token_to(&slow_store, "prod", SSM_DHAN_SERVICE, &token)
+            .await
+            .expect_err("slow stacked retries must fail at total budget");
+        assert!(matches!(err, MintError::Publish(_)));
+        assert_eq!(
+            t0.elapsed(),
+            Duration::from_secs(PUBLISH_TOTAL_BUDGET_SECS),
+            "publish retries must never exceed PUBLISH_TOTAL_BUDGET_SECS"
+        );
+        assert_eq!(
+            slow_store.writes.load(Ordering::SeqCst),
+            2,
+            "attempt 2 must abort at the 30s ceiling before attempt 3 can start"
+        );
+
+        // 2. Single attempt consuming 29.7s leaves <= 500ms backoff -> returns immediately without sleeping.
+        let nearly_exhausted = SlowTransientStore {
+            delay_secs: 30,
+            writes: AtomicU32::new(0),
+        };
+        let t1 = tokio::time::Instant::now();
+        let err2 = publish_token_to(&nearly_exhausted, "prod", SSM_DHAN_SERVICE, &token)
+            .await
+            .expect_err("exhausted budget must stop retries immediately");
+        assert!(matches!(err2, MintError::Publish(_)));
+        assert_eq!(t1.elapsed(), Duration::from_secs(PUBLISH_TOTAL_BUDGET_SECS));
+        assert_eq!(nearly_exhausted.writes.load(Ordering::SeqCst), 1);
     }
 }

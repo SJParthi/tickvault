@@ -216,8 +216,9 @@ where
 
         // Dhan's `GET /v2/orders` REST payload populates `filledQty`
         // (`filled_qty`), whereas `tradedQuantity` (`traded_quantity`) may
-        // default to 0; mirror `oms/engine.rs` by taking the max.
-        let dhan_traded_qty = dhan_order.filled_qty.max(dhan_order.traded_quantity);
+        // default to 0; mirror `oms/engine.rs` by taking the max and clamping
+        // malformed negative quantities to 0.
+        let dhan_traded_qty = dhan_order.filled_qty.max(dhan_order.traded_quantity).max(0);
         let dhan_avg_price = resolve_broker_avg_price(dhan_order);
 
         if let Some(&idx) = index_by_canonical.get(canonical_id) {
@@ -239,15 +240,24 @@ where
             let existing_price_ok = existing.avg_price.is_finite()
                 && (existing.avg_price > 0.0
                     || (existing.traded_qty == 0 && existing.avg_price == 0.0));
-            let take_incoming = if dhan_traded_qty != existing.traded_qty {
-                dhan_traded_qty > existing.traded_qty
-            } else if incoming_rank != existing_rank {
-                incoming_rank > existing_rank
-            } else if incoming_price_ok != existing_price_ok {
-                incoming_price_ok
-            } else {
-                true
-            };
+            // Total preorder: a valid filled row (`qty > 0 && price_ok`) is
+            // never overwritten by a higher-qty invalid-price duplicate, while
+            // an invalid-price filled row still surfaces over an unfilled row.
+            let incoming_valid_fill = dhan_traded_qty > 0 && incoming_price_ok;
+            let existing_valid_fill = existing.traded_qty > 0 && existing_price_ok;
+            let incoming_key = (
+                incoming_valid_fill,
+                dhan_traded_qty,
+                incoming_rank,
+                incoming_price_ok,
+            );
+            let existing_key = (
+                existing_valid_fill,
+                existing.traded_qty,
+                existing_rank,
+                existing_price_ok,
+            );
+            let take_incoming = incoming_key >= existing_key;
             if take_incoming {
                 existing.raw_order_id = dhan_order.order_id.as_str();
                 existing.status = dhan_status;

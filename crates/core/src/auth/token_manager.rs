@@ -53,6 +53,51 @@ use crate::notification::service::NotificationService;
 /// cost (one O(1) arc-swap load + one gauge set per tick — cold path).
 const TOKEN_GAUGE_INTERVAL_SECS: u64 = 30;
 
+/// Hard bound on the single-shot SSM re-read executed inside `renew_or_mint`
+/// (`PR27`) and breaker recovery (`PR11`) so `renew_gate` is never held long on
+/// an IMDS/SSM stall.
+const SSM_REREAD_TIMEOUT_SECS: u64 = 10;
+
+/// Poll cadence for the read-only SSM recovery loop entered after
+/// `TOKEN_RENEWAL_MAX_CIRCUIT_BREAKER_CYCLES` consecutive failures (`PR11`).
+const TOKEN_BREAKER_SSM_POLL_SECS: u64 = 60;
+
+/// Injectable single-shot SSM reader seam (always `None` in production; tests
+/// inject deterministic responses or stalls without live AWS calls).
+type SharedTokenReaderFn = Arc<
+    dyn Fn() -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<secrecy::SecretString, ApplicationError>>
+                    + Send,
+            >,
+        > + Send
+        + Sync,
+>;
+
+/// Injectable IST calendar date seam (always `None` in production; tests inject
+/// deterministic IST day rollover for circuit-breaker auto-reset).
+type IstDateProviderFn = Arc<dyn Fn() -> chrono::NaiveDate + Send + Sync>;
+
+/// Verifies compact JWS/JWT 3-segment base64url shape (`header.payload.sig`)
+/// with zero whitespace or punctuation before attempting `exp` decode or a
+/// `/v2/profile` probe.
+#[must_use]
+fn is_valid_jwt_shape(token: &str) -> bool {
+    let mut parts = token.split('.');
+    let (Some(header), Some(payload), Some(sig), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let is_b64url = |seg: &str| {
+        !seg.is_empty()
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    is_b64url(header) && is_b64url(payload) && is_b64url(sig)
+}
+
 // ---------------------------------------------------------------------------
 // Token Handle (shared with downstream consumers)
 // ---------------------------------------------------------------------------
@@ -404,6 +449,12 @@ pub struct TokenManager {
     resilience03_lock_loss_paged: std::sync::atomic::AtomicBool,
     /// Who the token now being obtained is for (log line and count only).
     current_trigger: CurrentTrigger,
+    /// Optional injectable single-shot SSM token reader (`None` in production ->
+    /// calls `secret_manager::fetch_dhan_access_token_once()`).
+    shared_token_reader: Option<SharedTokenReaderFn>,
+    /// Optional injectable IST calendar date provider (`None` in production ->
+    /// `Utc::now().with_timezone(&ist_offset()).date_naive()`).
+    ist_date_provider: Option<IstDateProviderFn>,
 }
 
 /// What became of the shared (or saved) token at start, one count per answer.
@@ -566,6 +617,8 @@ impl TokenManager {
             recent_stale_failure: std::sync::Mutex::new(None),
             resilience03_lock_loss_paged: std::sync::atomic::AtomicBool::new(false),
             current_trigger: CurrentTrigger::default(),
+            shared_token_reader: None,
+            ist_date_provider: None,
         });
 
         // The token SSM held when it was well formed and unexpired and Dhan
@@ -1306,6 +1359,22 @@ impl TokenManager {
             Zeroizing::new(token_state.access_token().expose_secret().to_string())
         };
 
+        let profile = self
+            .probe_profile_with_token(access_token_value.as_str(), true)
+            .await?;
+        data_plan_validity::note_data_plan_validity(&profile.data_validity);
+        Ok(profile)
+    }
+
+    /// Probes `GET /v2/profile` using an explicit `access_token_value` without
+    /// mutating `self.token` — used by `get_user_profile` (with `error!` logs)
+    /// and mid-session SSM token recovery (`PR27`/`PR11`, with `warn!` logs so
+    /// a rejected candidate never pages before fallback).
+    async fn probe_profile_with_token(
+        &self,
+        access_token_value: &str,
+        log_non_2xx_as_error: bool,
+    ) -> Result<super::types::UserProfileResponse, ApplicationError> {
         // DHAN-REST-400 item 1b (2026-06-10): join via join_api_url so a
         // trailing-slash base-URL override can never produce `/v2//profile`.
         let url = join_api_url(
@@ -1316,7 +1385,7 @@ impl TokenManager {
         let response = self
             .http_client
             .get(&url)
-            .header("access-token", access_token_value.as_str())
+            .header("access-token", access_token_value)
             .send()
             .await
             .map_err(|err| ApplicationError::AuthenticationFailed {
@@ -1350,16 +1419,25 @@ impl TokenManager {
             // audit-findings-2026-04-17.md Rule 5.
             let captured_body = capture_rest_error_body(&body_text);
             let redacted_url = redact_url_params(&url);
-            error!(
-                code = tickvault_common::error_code::ErrorCode::Dh901InvalidAuth.code_str(),
-                severity = tickvault_common::error_code::ErrorCode::Dh901InvalidAuth
-                    .severity()
-                    .as_str(),
-                status = %status,
-                url = %redacted_url,
-                body = %captured_body,
-                "DH-901: profile request failed"
-            );
+            if log_non_2xx_as_error {
+                error!(
+                    code = tickvault_common::error_code::ErrorCode::Dh901InvalidAuth.code_str(),
+                    severity = tickvault_common::error_code::ErrorCode::Dh901InvalidAuth
+                        .severity()
+                        .as_str(),
+                    status = %status,
+                    url = %redacted_url,
+                    body = %captured_body,
+                    "DH-901: profile request failed"
+                );
+            } else {
+                warn!(
+                    status = %status,
+                    url = %redacted_url,
+                    body = %captured_body,
+                    "candidate shared token /v2/profile probe failed"
+                );
+            }
             return Err(ApplicationError::AuthenticationFailed {
                 // AG5-R2-1: shared wrapper constant (see the constant block
                 // near the top of this file) — the watchdog's status-aware
@@ -1378,7 +1456,6 @@ impl TokenManager {
                     reason: format!("{PROFILE_PARSE_ERROR_WRAPPER}: {err}"),
                 }
             })?;
-        data_plan_validity::note_data_plan_validity(&profile.data_validity);
         Ok(profile)
     }
 
@@ -1965,9 +2042,208 @@ impl TokenManager {
         }
     }
 
-    /// `renewToken`, falling back to `generateAccessToken` unless the mint
-    /// cooldown or a lost dual-instance lock holds it back. Runs under
-    /// [`Self::renew_gate`], taken by the caller.
+    /// Single-shot read-only SSM token fetch (uses injectable test seam when set).
+    async fn read_shared_token_once(&self) -> Result<secrecy::SecretString, ApplicationError> {
+        if let Some(reader) = &self.shared_token_reader {
+            return reader().await;
+        }
+        secret_manager::fetch_dhan_access_token_once().await
+    }
+
+    /// Current calendar date in IST (uses injectable test seam when set).
+    fn current_ist_date(&self) -> chrono::NaiveDate {
+        if let Some(provider) = &self.ist_date_provider {
+            return provider();
+        }
+        chrono::Utc::now()
+            .with_timezone(&tickvault_common::trading_calendar::ist_offset())
+            .date_naive()
+    }
+
+    /// Persists an SSM-adopted token to the local crash cache without
+    /// republishing back to SSM (the token already lives in SSM).
+    fn persist_adopted_token_to_cache(&self) {
+        let handle = Arc::clone(&self.token);
+        let client_id = self.credentials.client_id.clone();
+        offload_blocking(move || write_current_token_cache(&handle, &client_id));
+    }
+
+    /// `PR27` / `PR11` read-only SSM token recovery. Runs under
+    /// [`Self::renew_gate`].
+    ///
+    /// Performs a single-shot SSM read bounded by [`SSM_REREAD_TIMEOUT_SECS`]
+    /// (10s), rejects the just-failed/current token, verifies compact JWT shape
+    /// and `now < exp <= now + 48h` (plus strictly newer expiry when
+    /// `require_strictly_newer_expiry` is set), and probes `GET /v2/profile`
+    /// BEFORE adopting. On success: atomically installs the token, bumps
+    /// `renew_generation`, saves the local cache, and deliberately does NOT
+    /// republish to SSM.
+    async fn try_adopt_fresher_ssm_token(&self, require_strictly_newer_expiry: bool) -> bool {
+        if mint_refused_by_instance_lock(self.instance_lock_held.as_deref()) {
+            warn!(
+                code = tickvault_common::error_code::ErrorCode::Resilience03MintRefusedLockNotHeld
+                    .code_str(),
+                "RESILIENCE-03: dual-instance lock not held — refusing SSM token adoption"
+            );
+            return false;
+        }
+
+        let fetched = match tokio::time::timeout(
+            Duration::from_secs(SSM_REREAD_TIMEOUT_SECS),
+            self.read_shared_token_once(),
+        )
+        .await
+        {
+            Ok(Ok(secret)) => secret,
+            Ok(Err(err)) => {
+                warn!(
+                    error = %err,
+                    "SSM re-read during token recovery failed — cannot adopt shared token"
+                );
+                return false;
+            }
+            Err(_elapsed) => {
+                warn!(
+                    timeout_secs = SSM_REREAD_TIMEOUT_SECS,
+                    "SSM re-read during token recovery timed out — releasing renew_gate promptly"
+                );
+                return false;
+            }
+        };
+
+        let candidate = Zeroizing::new(fetched.expose_secret().trim().to_owned());
+        if candidate.is_empty() {
+            warn!("SSM re-read during token recovery returned empty value — refusing to adopt");
+            return false;
+        }
+
+        let (current_raw, current_expires_at) = {
+            let guard = self.token.load();
+            match guard.as_ref().as_ref() {
+                Some(state) => (
+                    Some(Zeroizing::new(
+                        state.access_token().expose_secret().to_owned(),
+                    )),
+                    Some(state.expires_at()),
+                ),
+                None => (None, None),
+            }
+        };
+
+        if let Some(ref failed) = current_raw
+            && candidate.as_str() == failed.as_str()
+        {
+            tracing::debug!(
+                "SSM re-read returned the same token currently held — skipping adoption"
+            );
+            return false;
+        }
+
+        if !is_valid_jwt_shape(candidate.as_str()) {
+            warn!(
+                token_len = candidate.len(),
+                "SSM re-read returned a non-JWT value — refusing to adopt"
+            );
+            return false;
+        }
+
+        let Some(exp_secs) = crate::auth::types::jwt_exp_epoch_seconds(candidate.as_str()) else {
+            warn!("SSM re-read token has unreadable exp claim — refusing to adopt");
+            return false;
+        };
+
+        let now_ist =
+            chrono::Utc::now().with_timezone(&tickvault_common::trading_calendar::ist_offset());
+        let Some(parsed_expiry) = chrono::DateTime::from_timestamp(exp_secs, 0)
+            .map(|dt| dt.with_timezone(&tickvault_common::trading_calendar::ist_offset()))
+        else {
+            warn!(
+                exp_secs,
+                "SSM re-read token has unrepresentable exp claim — refusing to adopt"
+            );
+            return false;
+        };
+
+        let Some(expires_at) = TokenState::validate_expiry_time(parsed_expiry, now_ist) else {
+            warn!(
+                %parsed_expiry,
+                %now_ist,
+                "SSM re-read token exp outside (now, now + 48h] — refusing to adopt"
+            );
+            return false;
+        };
+
+        if require_strictly_newer_expiry
+            && let Some(cur_exp) = current_expires_at
+            && expires_at <= cur_exp
+        {
+            tracing::debug!(
+                %expires_at,
+                %cur_exp,
+                "SSM re-read token is not strictly newer than held token — skipping adoption"
+            );
+            return false;
+        }
+
+        let profile = match self
+            .probe_profile_with_token(candidate.as_str(), false)
+            .await
+        {
+            Ok(profile) => profile,
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "SSM re-read token failed /v2/profile verification — refusing to adopt"
+                );
+                return false;
+            }
+        };
+
+        let expected_client_id = self.credentials.client_id.expose_secret().trim();
+        let actual_client_id = profile.dhan_client_id.trim();
+        if expected_client_id.is_empty() || actual_client_id != expected_client_id {
+            warn!("SSM re-read token /v2/profile dhanClientId mismatch — refusing to adopt");
+            return false;
+        }
+
+        // Re-check instance lock immediately before updating global state and
+        // installing the token — the lock may have been lost while SSM or
+        // /v2/profile was in flight.
+        if mint_refused_by_instance_lock(self.instance_lock_held.as_deref()) {
+            warn!(
+                code = tickvault_common::error_code::ErrorCode::Resilience03MintRefusedLockNotHeld
+                    .code_str(),
+                "RESILIENCE-03: dual-instance lock lost during SSM token recovery — refusing to install token"
+            );
+            return false;
+        }
+
+        data_plan_validity::note_data_plan_validity(&profile.data_validity);
+
+        let state = TokenState::from_cached(
+            secrecy::SecretString::from(candidate.as_str().to_owned()),
+            expires_at,
+            now_ist,
+        );
+        self.token.store(Arc::new(Some(state)));
+        self.renew_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        let _emitted = self.emit_token_remaining_gauge();
+        count_shared_token_outcome("adopted");
+        self.note_token_event(TokenNote::SharedAdopted);
+        self.persist_adopted_token_to_cache();
+
+        info!(
+            expires_at = %self.current_expiry_display(),
+            "adopted fresher verified shared Dhan token from SSM during recovery — skipped generateAccessToken mint and SSM republish"
+        );
+        true
+    }
+
+    /// `renewToken`, then a bounded read-only SSM re-read (`PR27`), falling
+    /// back to `generateAccessToken` only if SSM has no valid fresher token and
+    /// neither the mint cooldown nor a lost dual-instance lock holds it back.
+    /// Runs under [`Self::renew_gate`], taken by the caller.
     async fn renew_or_mint(&self) -> Result<(), ApplicationError> {
         match self.try_renew_token().await {
             Ok(()) => Ok(()),
@@ -1982,6 +2258,35 @@ impl TokenManager {
                 {
                     return Err(self.handle_resilience03_renewal_refusal(
                         reason,
+                        &renew_err,
+                        crate::instance_lock::lock_released_at_shutdown(),
+                    ));
+                }
+                // Re-check instance lock immediately before SSM adoption in case
+                // lock loss occurred concurrently with a failed renewToken call.
+                if mint_refused_by_instance_lock(self.instance_lock_held.as_deref()) {
+                    let reason = format!(
+                        "{RESILIENCE03_MINT_REFUSAL_REASON_PREFIX} — dual-instance lock lost before SSM recovery"
+                    );
+                    return Err(self.handle_resilience03_renewal_refusal(
+                        &reason,
+                        &renew_err,
+                        crate::instance_lock::lock_released_at_shutdown(),
+                    ));
+                }
+                // PR27: before falling back to a destructive generateAccessToken
+                // mint (e.g. after 06:05 IST Lambda rotation invalidated our
+                // previous JWT), run a bounded 10s read-only SSM re-read and
+                // adopt any verified fresher token without republishing to SSM.
+                if self.try_adopt_fresher_ssm_token(false).await {
+                    return Ok(());
+                }
+                if mint_refused_by_instance_lock(self.instance_lock_held.as_deref()) {
+                    let reason = format!(
+                        "{RESILIENCE03_MINT_REFUSAL_REASON_PREFIX} — dual-instance lock lost during SSM recovery"
+                    );
+                    return Err(self.handle_resilience03_renewal_refusal(
+                        &reason,
                         &renew_err,
                         crate::instance_lock::lock_released_at_shutdown(),
                     ));
@@ -2045,11 +2350,15 @@ impl TokenManager {
     // Private — Renewal Loop
     // -----------------------------------------------------------------------
 
-    /// Background renewal loop with retry, backoff, and circuit-breaker halt.
+    /// Background renewal loop with retry, backoff, and self-healing circuit
+    /// breaker (`PR11`).
     ///
     /// If renewal fails repeatedly, the circuit breaker sleeps 60s and retries.
     /// After `TOKEN_RENEWAL_MAX_CIRCUIT_BREAKER_CYCLES` consecutive failures,
-    /// the loop halts with a critical alert — operator must intervene.
+    /// the loop emits a critical alert and enters a read-only SSM poll recovery
+    /// loop (every [`TOKEN_BREAKER_SSM_POLL_SECS`]) that adopts any strictly
+    /// newer verified SSM token or resets cleanly on IST day rollover and
+    /// re-arms normal renewal without requiring a manual restart.
     async fn renewal_loop(self: Arc<Self>) {
         let mut consecutive_circuit_breaker_cycles: u32 = 0;
 
@@ -2225,14 +2534,22 @@ impl TokenManager {
                     error!(
                         code =
                             tickvault_common::error_code::ErrorCode::AuthGapTokenExpiry.code_str(),
-                        "token renewal halted after {} consecutive failures — operator must intervene",
-                        consecutive_circuit_breaker_cycles
+                        cycles = consecutive_circuit_breaker_cycles,
+                        poll_secs = TOKEN_BREAKER_SSM_POLL_SECS,
+                        "token renewal circuit breaker opened after {} consecutive failures — \
+                         entering read-only SSM recovery poll every {}s (auto-resets on strictly \
+                         newer SSM token or IST day rollover)",
+                        consecutive_circuit_breaker_cycles,
+                        TOKEN_BREAKER_SSM_POLL_SECS
                     );
                     self.notifier.notify(NotificationEvent::TokenRenewalFailed {
                         attempts: consecutive_circuit_breaker_cycles,
-                        reason:
-                            "HALTED: token renewal permanently failed — manual restart required"
-                                .to_string(),
+                        reason: format!(
+                            "CIRCUIT BREAKER OPEN after {consecutive_circuit_breaker_cycles} \
+                             consecutive failures — polling SSM every \
+                             {TOKEN_BREAKER_SSM_POLL_SECS}s for recovery (auto-resets on \
+                             fresher SSM token or IST day rollover)"
+                        ),
                     });
                     metrics::counter!(
                         "tv_token_renewals_total",
@@ -2240,7 +2557,89 @@ impl TokenManager {
                         "trigger" => "scheduled",
                     )
                     .increment(1);
-                    return;
+
+                    // Lost dual-instance lock remains terminal for this process.
+                    if mint_refused_by_instance_lock(self.instance_lock_held.as_deref()) {
+                        return;
+                    }
+
+                    // PR11: slow read-only SSM recovery poll instead of a
+                    // permanent halt so a subsequent 06:05 IST Lambda mint or
+                    // IST day rollover re-arms normal renewal automatically.
+                    let breaker_opened_ist_date = self.current_ist_date();
+                    let breaker_generation = self.renew_generation();
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(TOKEN_BREAKER_SSM_POLL_SECS)).await;
+
+                        if mint_refused_by_instance_lock(self.instance_lock_held.as_deref()) {
+                            return;
+                        }
+
+                        if self.renew_generation() != breaker_generation {
+                            consecutive_circuit_breaker_cycles = 0;
+                            let _emitted = self.emit_token_remaining_gauge();
+                            info!(
+                                expires_at = %self.current_expiry_display(),
+                                "token renewal circuit breaker cleared — token already rotated by another caller"
+                            );
+                            metrics::counter!(
+                                "tv_token_renewals_total",
+                                "result" => "circuit_breaker_recovered",
+                                "trigger" => "scheduled",
+                            )
+                            .increment(1);
+                            break;
+                        }
+
+                        let today_ist = self.current_ist_date();
+                        if today_ist != breaker_opened_ist_date {
+                            consecutive_circuit_breaker_cycles = 0;
+                            info!(
+                                %breaker_opened_ist_date,
+                                %today_ist,
+                                "token renewal circuit breaker auto-reset on IST day rollover — re-arming normal renewal"
+                            );
+                            metrics::counter!(
+                                "tv_token_renewals_total",
+                                "result" => "circuit_breaker_day_rollover_reset",
+                                "trigger" => "scheduled",
+                            )
+                            .increment(1);
+                            break;
+                        }
+
+                        let adopted = {
+                            let _flight = self.renew_gate.lock().await;
+                            if mint_refused_by_instance_lock(self.instance_lock_held.as_deref()) {
+                                return;
+                            }
+                            if self.renew_generation() != breaker_generation {
+                                true
+                            } else {
+                                self.try_adopt_fresher_ssm_token(true).await
+                            }
+                        };
+                        if mint_refused_by_instance_lock(self.instance_lock_held.as_deref()) {
+                            return;
+                        }
+                        if adopted {
+                            consecutive_circuit_breaker_cycles = 0;
+                            let _emitted = self.emit_token_remaining_gauge();
+                            info!(
+                                expires_at = %self.current_expiry_display(),
+                                "token renewal circuit breaker recovered via strictly newer SSM token — re-arming normal renewal"
+                            );
+                            metrics::counter!(
+                                "tv_token_renewals_total",
+                                "result" => "circuit_breaker_recovered",
+                                "trigger" => "scheduled",
+                            )
+                            .increment(1);
+                            self.notifier.notify(NotificationEvent::TokenRenewed);
+                            break;
+                        }
+                    }
+                    continue;
                 }
 
                 tokio::time::sleep(Duration::from_secs(
@@ -2686,6 +3085,8 @@ impl TokenManager {
             recent_stale_failure: std::sync::Mutex::new(None),
             resilience03_lock_loss_paged: std::sync::atomic::AtomicBool::new(false),
             current_trigger: CurrentTrigger::default(),
+            shared_token_reader: None,
+            ist_date_provider: None,
         })
     }
 }
@@ -4784,6 +5185,8 @@ mod tests {
             recent_stale_failure: std::sync::Mutex::new(None),
             resilience03_lock_loss_paged: std::sync::atomic::AtomicBool::new(false),
             current_trigger: CurrentTrigger::default(),
+            shared_token_reader: None,
+            ist_date_provider: None,
         })
     }
 
@@ -5185,6 +5588,8 @@ mod tests {
             recent_stale_failure: std::sync::Mutex::new(None),
             resilience03_lock_loss_paged: std::sync::atomic::AtomicBool::new(false),
             current_trigger: CurrentTrigger::default(),
+            shared_token_reader: None,
+            ist_date_provider: None,
         })
     }
 
@@ -5597,8 +6002,8 @@ mod tests {
             }
         }
         assert_eq!(
-            installs, 4,
-            "expected the mint, renewal, SSM and cache installs"
+            installs, 5,
+            "expected the mint, renewal, boot SSM, cache, and runtime SSM recovery installs"
         );
     }
 
@@ -5687,6 +6092,8 @@ mod tests {
             recent_stale_failure: std::sync::Mutex::new(None),
             resilience03_lock_loss_paged: std::sync::atomic::AtomicBool::new(false),
             current_trigger: CurrentTrigger::default(),
+            shared_token_reader: None,
+            ist_date_provider: None,
         });
 
         let handle = manager.spawn_renewal_task();
@@ -5869,6 +6276,8 @@ mod tests {
             recent_stale_failure: std::sync::Mutex::new(None),
             resilience03_lock_loss_paged: std::sync::atomic::AtomicBool::new(false),
             current_trigger: CurrentTrigger::default(),
+            shared_token_reader: None,
+            ist_date_provider: None,
         });
 
         let handle = tokio::spawn(Arc::clone(&manager).renewal_loop());
@@ -5940,6 +6349,8 @@ mod tests {
             recent_stale_failure: std::sync::Mutex::new(None),
             resilience03_lock_loss_paged: std::sync::atomic::AtomicBool::new(false),
             current_trigger: CurrentTrigger::default(),
+            shared_token_reader: None,
+            ist_date_provider: None,
         });
 
         let handle = tokio::spawn(Arc::clone(&manager).renewal_loop());
@@ -7142,16 +7553,40 @@ mod tests {
             "test precondition: last_mint_attempt starts as None"
         );
 
-        let recorder = RenewalMetricsRecorder::default();
-        let fut = WithRecorder {
-            recorder: &recorder,
-            fut: Box::pin(Arc::clone(&manager).renewal_loop()),
-        };
-        tokio::time::timeout(Duration::from_secs(3600), fut)
-            .await
-            .expect(
-                "renewal_loop must exhaust retries and halt via circuit breaker, not spin forever",
-            );
+        let recorder = Arc::new(RenewalMetricsRecorder::default());
+        let recorder_bg = Arc::clone(&recorder);
+        let handle = tokio::spawn(async move {
+            let fut = WithRecorder {
+                recorder: recorder_bg.as_ref(),
+                fut: Box::pin(Arc::clone(&manager).renewal_loop()),
+            };
+            fut.await;
+        });
+
+        // Advance virtual time in steps until the circuit breaker opens.
+        for _ in 0..200 {
+            if recorder
+                .count("tv_token_renewals_total[result=circuit_breaker_halt,trigger=scheduled]")
+                >= 1
+            {
+                break;
+            }
+            tokio::time::advance(Duration::from_secs(10)).await;
+            tokio::task::yield_now().await;
+        }
+
+        // PR11: stay alive across multiple slow SSM recovery poll intervals
+        // without permanently exiting or spamming TokenRenewalFailed alerts.
+        for _ in 0..3 {
+            tokio::time::advance(Duration::from_secs(TOKEN_BREAKER_SSM_POLL_SECS)).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !handle.is_finished(),
+            "PR11: renewal_loop must stay alive in slow SSM recovery poll instead of permanently halting"
+        );
+        handle.abort();
+        let _ = handle.await;
 
         let max_cycles =
             u64::from(tickvault_common::constants::TOKEN_RENEWAL_MAX_CIRCUIT_BREAKER_CYCLES);
@@ -7164,12 +7599,12 @@ mod tests {
             recorder
                 .count("tv_token_renewals_total[result=circuit_breaker_halt,trigger=scheduled]"),
             1,
-            "circuit breaker must halt after max consecutive failure cycles"
+            "circuit breaker must open once after max consecutive failure cycles"
         );
         assert_eq!(
             recorder.count("tv_telegram_dropped_total[reason=noop_mode]"),
             max_cycles + 1,
-            "notifier.notify(TokenRenewalFailed) must fire on every failed cycle plus circuit breaker halt"
+            "notifier.notify(TokenRenewalFailed) must fire on every failed cycle plus circuit breaker open (no poll storm)"
         );
         assert!(
             recorder.count("tv_token_mint_cooldown_skipped_total") >= max_cycles,
@@ -7681,6 +8116,727 @@ mod tests {
         assert!(mgr_big.get_user_profile().await.is_err());
         assert!(mgr_big.try_renew_token().await.is_err());
         server.abort();
+    }
+
+    fn encode_test_b64url(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        let mut i = 0;
+        while i < input.len() {
+            let b0 = input[i];
+            let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+            let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+            let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+            out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+            if i + 1 < input.len() {
+                out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+            }
+            if i + 2 < input.len() {
+                out.push(TABLE[(n & 0x3F) as usize] as char);
+            }
+            i += 3;
+        }
+        out
+    }
+
+    fn make_test_jwt_with_exp(exp_secs: i64, tag: &str) -> String {
+        let header = encode_test_b64url(br#"{"alg":"HS256","typ":"JWT"}"#);
+        let payload =
+            encode_test_b64url(format!(r#"{{"exp":{exp_secs},"tag":"{tag}"}}"#).as_bytes());
+        format!("{header}.{payload}.fake_test_sig_{tag}")
+    }
+
+    async fn start_recovery_mock_dhan_server(
+        valid_profile_token: Arc<std::sync::Mutex<Option<String>>>,
+        renew_ok_token: Arc<std::sync::Mutex<Option<String>>>,
+        mint_token_val: Arc<std::sync::Mutex<Option<String>>>,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock dhan");
+        let port = listener.local_addr().expect("addr").port();
+        let profile_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mint_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let profile_bg = Arc::clone(&profile_hits);
+        let mint_bg = Arc::clone(&mint_hits);
+
+        let handle = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let presented_tok = req
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("access-token")
+                            .then(|| v.trim().to_string())
+                    })
+                    .unwrap_or_default();
+
+                let (status, body) = if first_line.contains("/RenewToken") {
+                    if let Some(tok) = renew_ok_token.lock().unwrap().clone() {
+                        (
+                            "200 OK",
+                            format!(
+                                r#"{{"dhanClientId":"test-client-id","accessToken":"{tok}","expiryTime":""}}"#
+                            ),
+                        )
+                    } else {
+                        ("401 Unauthorized", r#"{"errorCode":"807"}"#.to_string())
+                    }
+                } else if first_line.contains("/profile") {
+                    profile_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let expected = valid_profile_token.lock().unwrap().clone();
+                    if expected.as_deref() == Some(presented_tok.as_str()) {
+                        (
+                            "200 OK",
+                            r#"{"dhanClientId":"test-client-id","tokenValidity":"31/12/2099 23:59","activeSegment":"Equity, Derivative","dataPlan":"Active"}"#.to_string(),
+                        )
+                    } else {
+                        ("401 Unauthorized", r#"{"errorCode":"808"}"#.to_string())
+                    }
+                } else if first_line.contains("/app/generateAccessToken") {
+                    mint_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if let Some(tok) = mint_token_val.lock().unwrap().clone() {
+                        (
+                            "200 OK",
+                            format!(
+                                r#"{{"dhanClientId":"test-client-id","accessToken":"{tok}","expiryTime":""}}"#
+                            ),
+                        )
+                    } else {
+                        (
+                            "500 Internal Server Error",
+                            r#"{"error":"down"}"#.to_string(),
+                        )
+                    }
+                } else {
+                    ("404 Not Found", "{}".to_string())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        (
+            format!("http://127.0.0.1:{port}"),
+            profile_hits,
+            mint_hits,
+            handle,
+        )
+    }
+
+    #[tokio::test]
+    async fn test_wave43_pr27_renew_or_mint_adopts_verified_fresher_ssm_token_without_minting() {
+        let now_epoch = chrono::Utc::now().timestamp();
+        let old_jwt = make_test_jwt_with_exp(now_epoch + 1800, "old");
+        let fresh_ssm_jwt = make_test_jwt_with_exp(now_epoch + 72_000, "fresh");
+        let valid_profile = Arc::new(std::sync::Mutex::new(Some(fresh_ssm_jwt.clone())));
+        let renew_ok = Arc::new(std::sync::Mutex::new(None));
+        let mint_val = Arc::new(std::sync::Mutex::new(Some(make_test_jwt_with_exp(
+            now_epoch + 80_000,
+            "minted",
+        ))));
+
+        let (url, profile_hits, mint_hits, server) =
+            start_recovery_mock_dhan_server(valid_profile, renew_ok, mint_val).await;
+
+        let ist = tickvault_common::trading_calendar::ist_offset();
+        let now_ist = chrono::Utc::now().with_timezone(&ist);
+        let initial = TokenState::from_cached(
+            secrecy::SecretString::from(old_jwt),
+            now_ist + chrono::Duration::seconds(1800),
+            now_ist - chrono::Duration::hours(23),
+        );
+        let mut mgr = make_mock_manager(&url, &url, Some(initial));
+        let fresh_for_hook = fresh_ssm_jwt.clone();
+        Arc::get_mut(&mut mgr).expect("unique").shared_token_reader = Some(Arc::new(move || {
+            let tok = fresh_for_hook.clone();
+            Box::pin(async move { Ok(secrecy::SecretString::from(tok)) })
+        }));
+
+        assert_eq!(mgr.renew_generation(), 0);
+        mgr.renew_or_mint()
+            .await
+            .expect("PR27: verified fresher SSM token must succeed without minting");
+
+        assert_eq!(
+            mgr.renew_generation(),
+            1,
+            "adopting fresher SSM token must bump renew_generation"
+        );
+        assert_eq!(
+            profile_hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "must probe /v2/profile once before adopting"
+        );
+        assert_eq!(
+            mint_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "must NOT fall back to generateAccessToken when SSM has a verified fresher token"
+        );
+        assert!(
+            mgr.last_mint_attempt
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none(),
+            "must NOT stamp last_mint_attempt when adopting from SSM"
+        );
+        let installed = mgr.token.load();
+        assert_eq!(
+            installed
+                .as_ref()
+                .as_ref()
+                .expect("token installed")
+                .access_token()
+                .expose_secret(),
+            fresh_ssm_jwt.as_str()
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_wave43_pr27_rejects_invalid_same_expired_implausible_unverified_and_falls_back() {
+        let now_epoch = chrono::Utc::now().timestamp();
+        let old_jwt = make_test_jwt_with_exp(now_epoch + 1800, "old");
+        let minted_jwt = make_test_jwt_with_exp(now_epoch + 86_400, "minted");
+        let rejected_cases = vec![
+            ("same_as_failed", old_jwt.clone()),
+            ("malformed_non_jwt", "test_not_a_jwt_at_all".to_string()),
+            (
+                "expired_jwt",
+                make_test_jwt_with_exp(now_epoch - 60, "expired"),
+            ),
+            (
+                "implausible_gt_48h",
+                make_test_jwt_with_exp(now_epoch + 49 * 3600, "too_far"),
+            ),
+            (
+                "profile_rejected",
+                make_test_jwt_with_exp(now_epoch + 72_000, "dead_on_broker"),
+            ),
+        ];
+
+        for (label, ssm_val) in rejected_cases {
+            let valid_profile = Arc::new(std::sync::Mutex::new(Some(make_test_jwt_with_exp(
+                now_epoch + 72_000,
+                "other_live",
+            ))));
+            let renew_ok = Arc::new(std::sync::Mutex::new(None));
+            let mint_val = Arc::new(std::sync::Mutex::new(Some(minted_jwt.clone())));
+            let (url, _profile_hits, mint_hits, server) =
+                start_recovery_mock_dhan_server(valid_profile, renew_ok, mint_val).await;
+
+            let ist = tickvault_common::trading_calendar::ist_offset();
+            let now_ist = chrono::Utc::now().with_timezone(&ist);
+            let initial = TokenState::from_cached(
+                secrecy::SecretString::from(old_jwt.clone()),
+                now_ist + chrono::Duration::seconds(1800),
+                now_ist - chrono::Duration::hours(23),
+            );
+            let mut mgr = make_mock_manager(&url, &url, Some(initial));
+            Arc::get_mut(&mut mgr).expect("unique").shared_token_reader =
+                Some(Arc::new(move || {
+                    let tok = ssm_val.clone();
+                    Box::pin(async move { Ok(secrecy::SecretString::from(tok)) })
+                }));
+
+            mgr.renew_or_mint()
+                .await
+                .unwrap_or_else(|e| panic!("case {label} should fall back to mint: {e}"));
+            assert_eq!(
+                mint_hits.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "case {label} must reject SSM candidate and fall back to acquire_token()"
+            );
+            assert_eq!(
+                mgr.token
+                    .load()
+                    .as_ref()
+                    .as_ref()
+                    .expect("minted token")
+                    .access_token()
+                    .expose_secret(),
+                minted_jwt.as_str(),
+                "case {label} must install the minted fallback token"
+            );
+            server.abort();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_wave43_pr27_ssm_reread_timeout_bounds_renew_gate() {
+        let mut mgr = make_mock_manager("http://127.0.0.1:1", "http://127.0.0.1:1", None);
+        Arc::get_mut(&mut mgr).expect("unique").shared_token_reader = Some(Arc::new(|| {
+            Box::pin(async {
+                std::future::pending::<Result<secrecy::SecretString, ApplicationError>>().await
+            })
+        }));
+
+        let start = tokio::time::Instant::now();
+        let adopted = mgr.try_adopt_fresher_ssm_token(false).await;
+        let elapsed = start.elapsed();
+        assert!(!adopted, "stalled SSM read must time out and return false");
+        assert_eq!(
+            elapsed,
+            Duration::from_secs(SSM_REREAD_TIMEOUT_SECS),
+            "SSM re-read must be bounded to SSM_REREAD_TIMEOUT_SECS"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_wave43_pr11_breaker_recovers_on_strictly_newer_ssm_token_and_day_rollover() {
+        async fn drain_loopback_io() {
+            for _ in 0..25 {
+                tokio::task::yield_now().await;
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        let now_epoch = chrono::Utc::now().timestamp();
+        let ist = tickvault_common::trading_calendar::ist_offset();
+        let now_ist = chrono::Utc::now().with_timezone(&ist);
+
+        // --- Part A: Breaker opens, ignores non-newer SSM token, adopts strictly newer SSM token ---
+        let ssm_slot: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+        let ssm_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let valid_profile: Arc<std::sync::Mutex<Option<String>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let renew_ok = Arc::new(std::sync::Mutex::new(None));
+        let mint_val = Arc::new(std::sync::Mutex::new(None));
+
+        let (url, _profile_hits, _mint_hits, server) = start_recovery_mock_dhan_server(
+            Arc::clone(&valid_profile),
+            Arc::clone(&renew_ok),
+            Arc::clone(&mint_val),
+        )
+        .await;
+
+        let initial_expired = TokenState::from_cached(
+            secrecy::SecretString::from(make_test_jwt_with_exp(now_epoch - 60, "expired")),
+            now_ist - chrono::Duration::seconds(60),
+            now_ist - chrono::Duration::hours(24),
+        );
+        let mut mgr = make_mock_manager(&url, &url, Some(initial_expired));
+        let ssm_slot_hook = Arc::clone(&ssm_slot);
+        let ssm_reads_hook = Arc::clone(&ssm_reads);
+        let fake_date = Arc::new(std::sync::Mutex::new(now_ist.date_naive()));
+        let fake_date_hook = Arc::clone(&fake_date);
+        {
+            let inner = Arc::get_mut(&mut mgr).expect("unique");
+            inner.network_config.retry_max_attempts = 1;
+            inner.network_config.retry_initial_delay_ms = 5;
+            inner.network_config.retry_max_delay_ms = 5;
+            inner.shared_token_reader = Some(Arc::new(move || {
+                ssm_reads_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let val = ssm_slot_hook.lock().unwrap().clone();
+                Box::pin(async move {
+                    match val {
+                        Some(v) => Ok(secrecy::SecretString::from(v)),
+                        None => Err(ApplicationError::AuthenticationFailed {
+                            reason: "test_ssm_empty".to_string(),
+                        }),
+                    }
+                })
+            }));
+            inner.ist_date_provider = Some(Arc::new(move || *fake_date_hook.lock().unwrap()));
+        }
+
+        let handle = tokio::spawn(Arc::clone(&mgr).renewal_loop());
+
+        // Exhaust all TOKEN_RENEWAL_MAX_CIRCUIT_BREAKER_CYCLES and observe at least one
+        // breaker-loop SSM poll (cycles + 1 reads) with real loopback I/O drained per step.
+        let target_reads =
+            tickvault_common::constants::TOKEN_RENEWAL_MAX_CIRCUIT_BREAKER_CYCLES as usize + 1;
+        for _ in 0..30 {
+            drain_loopback_io().await;
+            if ssm_reads.load(std::sync::atomic::Ordering::SeqCst) >= target_reads {
+                break;
+            }
+            tokio::time::advance(Duration::from_secs(TOKEN_BREAKER_SSM_POLL_SECS)).await;
+        }
+        assert!(
+            ssm_reads.load(std::sync::atomic::Ordering::SeqCst) >= target_reads,
+            "PR11: expected breaker recovery loop to poll SSM (reads={})",
+            ssm_reads.load(std::sync::atomic::Ordering::SeqCst)
+        );
+        assert!(
+            !handle.is_finished(),
+            "PR11: renewal_loop must stay alive in breaker recovery loop"
+        );
+        assert_eq!(mgr.renew_generation(), 0);
+
+        // Publish a fresh, strictly newer JWT into SSM & enable /profile acceptance.
+        let fresh_ssm = make_test_jwt_with_exp(now_epoch + 72_000, "pr11_fresh");
+        *valid_profile.lock().unwrap() = Some(fresh_ssm.clone());
+        *ssm_slot.lock().unwrap() = Some(fresh_ssm.clone());
+
+        for _ in 0..5 {
+            tokio::time::advance(Duration::from_secs(TOKEN_BREAKER_SSM_POLL_SECS)).await;
+            drain_loopback_io().await;
+            if mgr.renew_generation() >= 1 {
+                break;
+            }
+        }
+        assert_eq!(
+            mgr.renew_generation(),
+            1,
+            "PR11: breaker recovery poll must adopt the strictly newer SSM token"
+        );
+        assert_eq!(
+            mgr.token
+                .load()
+                .as_ref()
+                .as_ref()
+                .expect("recovered token")
+                .access_token()
+                .expose_secret(),
+            fresh_ssm.as_str()
+        );
+        handle.abort();
+        let _ = handle.await;
+
+        // --- Part B: Breaker auto-resets cleanly on IST day rollover and re-arms normal renewal ---
+        *ssm_slot.lock().unwrap() = None;
+        *valid_profile.lock().unwrap() = None;
+        let ssm_reads_b = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ssm_reads_b_hook = Arc::clone(&ssm_reads_b);
+        let initial_expired_b = TokenState::from_cached(
+            secrecy::SecretString::from(make_test_jwt_with_exp(now_epoch - 60, "expired_b")),
+            now_ist - chrono::Duration::seconds(60),
+            now_ist - chrono::Duration::hours(24),
+        );
+        let mut mgr_b = make_mock_manager(&url, &url, Some(initial_expired_b));
+        let fake_date_b = Arc::new(std::sync::Mutex::new(now_ist.date_naive()));
+        let fake_date_b_hook = Arc::clone(&fake_date_b);
+        {
+            let inner = Arc::get_mut(&mut mgr_b).expect("unique");
+            inner.network_config.retry_max_attempts = 1;
+            inner.network_config.retry_initial_delay_ms = 5;
+            inner.network_config.retry_max_delay_ms = 5;
+            inner.shared_token_reader = Some(Arc::new(move || {
+                ssm_reads_b_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async {
+                    Err(ApplicationError::AuthenticationFailed {
+                        reason: "test_ssm_unavailable".to_string(),
+                    })
+                })
+            }));
+            inner.ist_date_provider = Some(Arc::new(move || *fake_date_b_hook.lock().unwrap()));
+        }
+
+        let handle_b = tokio::spawn(Arc::clone(&mgr_b).renewal_loop());
+        for _ in 0..30 {
+            drain_loopback_io().await;
+            if ssm_reads_b.load(std::sync::atomic::Ordering::SeqCst) >= target_reads {
+                break;
+            }
+            tokio::time::advance(Duration::from_secs(TOKEN_BREAKER_SSM_POLL_SECS)).await;
+        }
+        assert!(
+            ssm_reads_b.load(std::sync::atomic::Ordering::SeqCst) >= target_reads,
+            "PR11 Part B: expected breaker recovery loop to open"
+        );
+        assert!(!handle_b.is_finished());
+        assert_eq!(mgr_b.renew_generation(), 0);
+
+        // Now Dhan RenewToken recovers and IST date rolls over to next day.
+        let renewed_next_day = make_test_jwt_with_exp(now_epoch + 86_400, "next_day_renewed");
+        *renew_ok.lock().unwrap() = Some(renewed_next_day.clone());
+        *fake_date_b.lock().unwrap() = now_ist.date_naive().succ_opt().expect("next calendar day");
+
+        for _ in 0..5 {
+            tokio::time::advance(Duration::from_secs(TOKEN_BREAKER_SSM_POLL_SECS)).await;
+            drain_loopback_io().await;
+            if mgr_b.renew_generation() >= 1 {
+                break;
+            }
+        }
+        assert_eq!(
+            mgr_b.renew_generation(),
+            1,
+            "PR11: IST day rollover must reset breaker and re-arm normal renewal"
+        );
+        assert_eq!(
+            mgr_b
+                .token
+                .load()
+                .as_ref()
+                .as_ref()
+                .expect("next-day renewed token")
+                .access_token()
+                .expose_secret(),
+            renewed_next_day.as_str()
+        );
+        handle_b.abort();
+        let _ = handle_b.await;
+        server.abort();
+    }
+
+    #[test]
+    fn test_wave43_pr27_rejects_wrong_client_id_without_overwriting_data_plan_validity() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+
+        let now_epoch = chrono::Utc::now().timestamp();
+        let old_jwt = make_test_jwt_with_exp(now_epoch + 1800, "old_cid");
+        let ssm_jwt = make_test_jwt_with_exp(now_epoch + 72_000, "ssm_cid");
+        let ist = tickvault_common::trading_calendar::ist_offset();
+        let now_ist = chrono::Utc::now().with_timezone(&ist);
+        let wrong_validity_end = now_ist.date_naive() + chrono::Duration::days(150);
+        let right_validity_end = now_ist.date_naive() + chrono::Duration::days(210);
+
+        let profile_body = Arc::new(std::sync::Mutex::new(format!(
+            r#"{{"dhanClientId":"wrong-account-999","tokenValidity":"31/12/2099 23:59","activeSegment":"Equity, Derivative","dataPlan":"Active","dataValidity":"{wrong_validity_end} 09:37:52.0"}}"#
+        )));
+        let profile_body_bg = Arc::clone(&profile_body);
+
+        let (url, server) = runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock profile");
+            let port = listener.local_addr().expect("addr").port();
+            let handle = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let body = profile_body_bg.lock().unwrap().clone();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+            (format!("http://127.0.0.1:{port}"), handle)
+        });
+
+        let initial = TokenState::from_cached(
+            secrecy::SecretString::from(old_jwt.clone()),
+            now_ist + chrono::Duration::seconds(1800),
+            now_ist - chrono::Duration::hours(23),
+        );
+        let mut mgr = make_mock_manager(&url, &url, Some(initial));
+        let ssm_for_hook = ssm_jwt.clone();
+        Arc::get_mut(&mut mgr).expect("unique").shared_token_reader = Some(Arc::new(move || {
+            let tok = ssm_for_hook.clone();
+            Box::pin(async move { Ok(secrecy::SecretString::from(tok)) })
+        }));
+
+        // 1. Wrong dhanClientId: must refuse adoption AND must NOT record data_plan_validity.
+        let wrong_totals = crate::test_support::metric_totals::MetricTotals::default();
+        let adopted_wrong = metrics::with_local_recorder(&wrong_totals, || {
+            runtime.block_on(mgr.try_adopt_fresher_ssm_token(false))
+        });
+        assert!(
+            !adopted_wrong,
+            "mismatched dhanClientId from /v2/profile must refuse adoption"
+        );
+        assert_eq!(mgr.renew_generation(), 0);
+        assert_eq!(
+            mgr.token
+                .load()
+                .as_ref()
+                .as_ref()
+                .expect("old token kept")
+                .access_token()
+                .expose_secret(),
+            old_jwt.as_str()
+        );
+        assert!(
+            wrong_totals.gauge("tv_dhan_data_plan_days_left").is_none(),
+            "wrong-account candidate probe must NOT overwrite global data_plan_validity"
+        );
+
+        // 2. Matching dhanClientId (with surrounding whitespace): must adopt AND record data_plan_validity.
+        *profile_body.lock().unwrap() = format!(
+            r#"{{"dhanClientId":"  test-client-id  ","tokenValidity":"31/12/2099 23:59","activeSegment":"Equity, Derivative","dataPlan":"Active","dataValidity":"{right_validity_end} 09:37:52.0"}}"#
+        );
+        let right_totals = crate::test_support::metric_totals::MetricTotals::default();
+        let adopted_right = metrics::with_local_recorder(&right_totals, || {
+            runtime.block_on(mgr.try_adopt_fresher_ssm_token(false))
+        });
+        assert!(
+            adopted_right,
+            "matching dhanClientId must allow SSM adoption"
+        );
+        assert_eq!(mgr.renew_generation(), 1);
+        assert_eq!(
+            mgr.token
+                .load()
+                .as_ref()
+                .as_ref()
+                .expect("adopted token")
+                .access_token()
+                .expose_secret(),
+            ssm_jwt.as_str()
+        );
+        let days_left = right_totals
+            .gauge("tv_dhan_data_plan_days_left")
+            .expect("matching adoption must publish data_plan_validity gauge");
+        assert!((209.0..=210.0).contains(&days_left), "{days_left}");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_wave43_pr27_rechecks_instance_lock_before_and_during_ssm_adoption() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let now_epoch = chrono::Utc::now().timestamp();
+        let old_jwt = make_test_jwt_with_exp(now_epoch + 1800, "old_lock");
+        let fresh_jwt = make_test_jwt_with_exp(now_epoch + 72_000, "fresh_lock");
+        let ist = tickvault_common::trading_calendar::ist_offset();
+        let now_ist = chrono::Utc::now().with_timezone(&ist);
+
+        // Part A: Lock flips to false DURING /v2/profile inside try_adopt_fresher_ssm_token.
+        // The re-check immediately before self.token.store() must refuse installation.
+        let lock_a = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let lock_a_srv = Arc::clone(&lock_a);
+        let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port_a = listener_a.local_addr().expect("addr").port();
+        let server_a = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener_a.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                // Simulate peer taking over lock while /v2/profile is in flight.
+                lock_a_srv.store(false, std::sync::atomic::Ordering::SeqCst);
+                let body = r#"{"dhanClientId":"test-client-id","tokenValidity":"31/12/2099 23:59","activeSegment":"Equity, Derivative","dataPlan":"Active"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let url_a = format!("http://127.0.0.1:{port_a}");
+        let initial_a = TokenState::from_cached(
+            secrecy::SecretString::from(old_jwt.clone()),
+            now_ist + chrono::Duration::seconds(1800),
+            now_ist - chrono::Duration::hours(23),
+        );
+        let mut mgr_a = make_mock_manager(&url_a, &url_a, Some(initial_a));
+        {
+            let inner = Arc::get_mut(&mut mgr_a).expect("unique");
+            inner.instance_lock_held = Some(Arc::clone(&lock_a));
+            let tok = fresh_jwt.clone();
+            inner.shared_token_reader = Some(Arc::new(move || {
+                let t = tok.clone();
+                Box::pin(async move { Ok(secrecy::SecretString::from(t)) })
+            }));
+        }
+
+        assert!(
+            !mgr_a.try_adopt_fresher_ssm_token(false).await,
+            "lock loss in flight during /v2/profile must abort token.store()"
+        );
+        assert_eq!(mgr_a.renew_generation(), 0);
+        assert_eq!(
+            mgr_a
+                .token
+                .load()
+                .as_ref()
+                .as_ref()
+                .expect("old token preserved")
+                .access_token()
+                .expose_secret(),
+            old_jwt.as_str()
+        );
+        server_a.abort();
+
+        // Part B: Lock flips to false DURING failed /RenewToken inside renew_or_mint.
+        // The re-check immediately before try_adopt_fresher_ssm_token must refuse
+        // with RESILIENCE-03 without calling shared_token_reader or minting.
+        let lock_b = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let lock_b_srv = Arc::clone(&lock_b);
+        let mint_hits_b = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mint_hits_b_srv = Arc::clone(&mint_hits_b);
+        let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port_b = listener_b.local_addr().expect("addr").port();
+        let server_b = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener_b.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.contains("/app/generateAccessToken") {
+                    mint_hits_b_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                // Flip lock during RenewToken failure.
+                lock_b_srv.store(false, std::sync::atomic::Ordering::SeqCst);
+                let body = r#"{"errorCode":"807"}"#;
+                let resp = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let url_b = format!("http://127.0.0.1:{port_b}");
+        let initial_b = TokenState::from_cached(
+            secrecy::SecretString::from(old_jwt.clone()),
+            now_ist + chrono::Duration::seconds(1800),
+            now_ist - chrono::Duration::hours(23),
+        );
+        let ssm_reads_b = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ssm_reads_b_hook = Arc::clone(&ssm_reads_b);
+        let mut mgr_b = make_mock_manager(&url_b, &url_b, Some(initial_b));
+        {
+            let inner = Arc::get_mut(&mut mgr_b).expect("unique");
+            inner.instance_lock_held = Some(Arc::clone(&lock_b));
+            let tok = fresh_jwt.clone();
+            inner.shared_token_reader = Some(Arc::new(move || {
+                ssm_reads_b_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let t = tok.clone();
+                Box::pin(async move { Ok(secrecy::SecretString::from(t)) })
+            }));
+        }
+
+        let err = mgr_b
+            .renew_or_mint()
+            .await
+            .expect_err("lost lock before SSM adoption must fail with RESILIENCE-03");
+        assert!(
+            err.to_string()
+                .contains(RESILIENCE03_MINT_REFUSAL_REASON_PREFIX),
+            "expected RESILIENCE-03 refusal, got: {err}"
+        );
+        assert_eq!(
+            ssm_reads_b.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "renew_or_mint must not call try_adopt_fresher_ssm_token once lock is lost"
+        );
+        assert_eq!(mint_hits_b.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(mgr_b.renew_generation(), 0);
+        server_b.abort();
     }
 }
 

@@ -674,7 +674,21 @@ pub fn spawn_dhan_rest_stack(params: DhanRestStackParams) -> Option<tokio::task:
     }))
 }
 
-/// The bring-up body: lock → token → renewal/watchdog/sweep/gauge → spot/chain.
+/// Syncs the latest `TokenState` snapshot from `src` into `dst` if the inner
+/// `Arc` pointer changed. O(1), lock-free.
+fn sync_token_handle(
+    src: &tickvault_core::auth::TokenHandle,
+    dst: &tickvault_core::auth::TokenHandle,
+) {
+    let latest = src.load_full();
+    let current = dst.load_full();
+    if !Arc::ptr_eq(&current, &latest) {
+        dst.store(latest);
+    }
+}
+
+/// The bring-up body: dry-run order runtime (local/paper, no SSM lock
+/// required) → lock → token → renewal/watchdog/sweep/gauge → order push.
 /// Every phase is a retry-forever loop with bounded exponential backoff —
 /// this task never halts the process and never blocks boot (it runs
 /// entirely in the background off the cold path).
@@ -688,6 +702,117 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
         "Dhan REST-only stack bring-up starting (operator directive 2026-07-13 — Dhan live \
          WS lane retired; REST retained surface: spot_1m_rest + option_chain_1m)"
     );
+
+    // Shared once-guard (2026-07-13 hostile-review MEDIUM; sole claimant
+    // post-C2): claim the task family BEFORE spawning the order runtime or
+    // any Dhan REST subsystem so a broken mutual-exclusion invariant can
+    // never produce a second runtime or duplicate scheduled tasks.
+    if !claim_post_market_task_family_once() {
+        error!(
+            code = ErrorCode::FeedSupervisor01Respawned.code_str(),
+            source = "double_claim",
+            "Dhan REST-only stack: the Dhan-REST scheduled task family is ALREADY \
+             claimed this process — refusing to double-spawn \
+             order_runtime/dhan_order_push; the sole-claimant invariant is broken, \
+             investigate (the stack stays DOWN: gauge remains 0)"
+        );
+        return;
+    }
+
+    let config = &params.config;
+    // D5 (local/paper decoupling): dry-run `order_runtime` needs NO AWS SSM
+    // instance lock and NO Dhan TOTP mint to run paper fills, risk limits,
+    // charges, owner controls, and safety-state checkpoints. It receives this
+    // shared `TokenHandle` immediately (`None` initially), which Phase 2
+    // populates once `TokenManager::initialize` succeeds and Phase 3 keeps
+    // synced across renewals. All Dhan REST/WS/token-minting legs remain
+    // strictly behind Phase 1 (SSM lock) < Phase 2 (TOTP mint).
+    let order_runtime_token_handle: tickvault_core::auth::TokenHandle =
+        Arc::new(arc_swap::ArcSwap::from_pointee(None));
+
+    // Phase 0b (D5 decoupled dry-run order runtime — SOCKET-FREE shape):
+    // the config-gated DRY-RUN ORDER RUNTIME. Under the noise lock this
+    // stack opens NO Dhan WebSocket and performs NO order-update frame
+    // capture or boot drain — the runtime's order-update broadcast channel
+    // is created locally with ZERO producers (paper fills are synthesized
+    // INSIDE the runtime via `oms.handle_order_update`, never through this
+    // channel), and its auth-notify seam never fires (the timer-driven
+    // reconcile scheduler covers the boot reconcile). Placed AFTER the
+    // family claim above so a broken lane/stack mutual-exclusion invariant
+    // can never produce a SECOND runtime (dual-OMS split-brain, design F8;
+    // the spawn-site guard pins this as the sole call site). DISABLED
+    // (default): nothing spawns.
+    if config.order_runtime.enabled {
+        // Stack-local broadcast channel, sized by
+        // `ORDER_UPDATE_BROADCAST_CAPACITY` (4,096 since 2026-10-11, audit
+        // PR14; it was a literal 256, about 25 s of order events).
+        // The construction receiver IS the runtime's first receiver — there
+        // is no earlier producer to order against (no socket, no drain).
+        let (order_update_sender, first_order_update_rx) =
+            tokio::sync::broadcast::channel::<tickvault_common::order_types::OrderUpdate>(
+                tickvault_common::constants::ORDER_UPDATE_BROADCAST_CAPACITY,
+            );
+        // The auth seam: never notified today (no socket) — the runtime's
+        // one-shot reconcile-on-auth arm idles by construction; kept so the
+        // gated live re-arm wires the socket's auth signal into the SAME
+        // params field instead of growing a second seam.
+        let auth_signal = Arc::new(tokio::sync::Notify::new());
+        // Take the mark receiver ONCE from the boot slot (poisoning-safe
+        // — the slot is written once by main.rs before this task spawns).
+        let mark_rx = params
+            .mark_rx_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let mark_rx = match mark_rx {
+            Some(rx) => rx,
+            None => {
+                // Structurally unreachable (once-guarded spawn + the slot
+                // is filled on every enabled boot): degrade to a mark-less
+                // runtime — the leaked sender keeps the dummy channel open
+                // so the mark arm just idles.
+                error!(
+                    code = ErrorCode::OrderReady01GateRefused.code_str(),
+                    source = "mark_receiver_missing",
+                    "order runtime: mark receiver slot was EMPTY at spawn — running \
+                     mark-less (paper fills defer until marks return; investigate the \
+                     boot wiring)"
+                );
+                let (dummy_tx, rx) = tokio::sync::mpsc::channel(1);
+                std::mem::forget(dummy_tx);
+                rx
+            }
+        };
+        let order_runtime_supervisor =
+            crate::order_runtime::spawn_order_runtime(crate::order_runtime::OrderRuntimeParams {
+                config: Arc::clone(&params.config),
+                notifier: params.notifier.clone(),
+                calendar: Arc::clone(&params.calendar),
+                order_update_sender,
+                first_order_update_rx,
+                mark_rx,
+                marks_wanted: Arc::clone(&params.marks_wanted),
+                marks_dropped: Arc::clone(&params.marks_dropped),
+                token_handle: Arc::clone(&order_runtime_token_handle),
+                client_id: String::new(),
+                auth_notify: auth_signal,
+                leg_pnl_tx: params.leg_pnl_tx.clone(),
+                // LF-6b: the live paper fill chain's link; `None` unless the
+                // boot built the chain (an approved strategy engine; never
+                // today).
+                live_fill: crate::live_fill::take_paper_link(),
+                safety_state_path: Some(std::path::PathBuf::from(
+                    tickvault_trading::safety_state::DEFAULT_SAFETY_STATE_PATH,
+                )),
+            });
+        crate::order_runtime::register_order_runtime_handle(order_runtime_supervisor);
+        info!(
+            "Dhan REST-only stack: DRY-RUN order runtime spawned pre-SSM (socket-free — \
+             paper fills + daily-loss halt + reconcile heartbeat; shared TokenHandle \
+             populates once Phase 2 mints; NO Dhan WebSocket and NO order-event frame \
+             capture, per the 2026-07-14 operator Dhan noise lock)"
+        );
+    }
 
     // -----------------------------------------------------------------------
     // Phase 1: dual-instance SSM lock — LOCK BEFORE MINT
@@ -783,6 +908,18 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
                     "Dhan REST-only stack parked — no further SSM lock polling this \
                      process (restart to re-attempt once the peer is stopped)"
                 );
+                if config.order_runtime.enabled {
+                    let clean = crate::order_runtime::shutdown_order_runtime(
+                        crate::order_runtime::ORDER_RUNTIME_SHUTDOWN_BUDGET,
+                    )
+                    .await;
+                    if !clean {
+                        warn!(
+                            "Dhan REST-only stack parked: Phase 0b order runtime did not finish \
+                             shutdown within budget"
+                        );
+                    }
+                }
                 return;
             }
             match instance_lock::try_acquire_instance_lock(&ssm_client, &env, &host_id).await {
@@ -1027,6 +1164,9 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
     params
         .feed_runtime
         .set_live_token_manager(token_manager.clone());
+    // D5: populate the dry-run order runtime's shared TokenHandle immediately
+    // once Phase 2 mints a token; Phase 3 keeps it synced across renewals.
+    sync_token_handle(&token_manager.token_handle(), &order_runtime_token_handle);
 
     // -----------------------------------------------------------------------
     // Phase 3: renewal loop + mid-session profile watchdog + (2026-07-14,
@@ -1123,24 +1263,37 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
     // keeps an honest token verdict on every boot. The Prometheus-side
     // twin (tv_token_valid / tv_token_remaining_seconds) is the GAP-06
     // supervised gauge poller above; this writer feeds the /health JSON.
-    let _token_health_writer_handle = {
+    let _token_health_writer_supervisor = {
         let writer_manager = Arc::clone(&token_manager);
         let writer_profile = Arc::clone(&token_profile_valid);
         let writer_health = params.health.clone();
-        tokio::spawn(async move {
-            let mut interval =
-                tokio::time::interval(Duration::from_secs(TOKEN_HEALTH_WRITER_INTERVAL_SECS));
-            loop {
-                interval.tick().await;
-                let secs = writer_manager.seconds_until_expiry();
-                let profile_ok = writer_profile.load(Ordering::Acquire);
-                writer_health.set_token_remaining_secs(secs);
-                // F15 derivation: locally-valid (> 0, fail-closed at the
-                // expiry instant) AND the profile-truth flag — a Dhan-killed
-                // but locally-unexpired token can never read valid.
-                writer_health.set_token_valid(secs > 0 && profile_ok);
-            }
-        })
+        let writer_runtime_token = Arc::clone(&order_runtime_token_handle);
+        spawn_supervised_stack_task(
+            "token_health_writer",
+            STACK_TASK_RESPAWN_BACKOFF_SECS,
+            move || {
+                let writer_manager = Arc::clone(&writer_manager);
+                let writer_profile = Arc::clone(&writer_profile);
+                let writer_health = writer_health.clone();
+                let writer_runtime_token = Arc::clone(&writer_runtime_token);
+                tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(Duration::from_secs(
+                        TOKEN_HEALTH_WRITER_INTERVAL_SECS,
+                    ));
+                    loop {
+                        interval.tick().await;
+                        sync_token_handle(&writer_manager.token_handle(), &writer_runtime_token);
+                        let secs = writer_manager.seconds_until_expiry();
+                        let profile_ok = writer_profile.load(Ordering::Acquire);
+                        writer_health.set_token_remaining_secs(secs);
+                        // F15 derivation: locally-valid (> 0, fail-closed at the
+                        // expiry instant) AND the profile-truth flag — a Dhan-killed
+                        // but locally-unexpired token can never read valid.
+                        writer_health.set_token_valid(secs > 0 && profile_ok);
+                    }
+                })
+            },
+        )
     };
     info!("Dhan REST-only stack: /health token-block writer spawned (10s cadence)");
 
@@ -1174,33 +1327,10 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
     };
 
     // -----------------------------------------------------------------------
-    // Phase 5: the retained REST subsystems — spot / chain arms (spawn
-    // shapes inherited verbatim from the deleted
-    // main.rs::spawn_post_market_tasks), PLUS the orphan-position watchdog
-    // RE-HOMED here in PR-C2 (below). The EOD digest and the 15:31 1m
-    // cross-verify SPAWNS died with the lane (their retained-dormant
-    // modules delete in C3); the REST canary + the order-update WS spawn
-    // are RETIRED 2026-07-14 (operator Dhan noise lock — see the dated
-    // blocks below).
+    // Phase 5: the retained authenticated Dhan subsystems (the task-family
+    // once-guard was claimed up front before Phase 0b / Phase 1).
     // -----------------------------------------------------------------------
-    // Shared once-guard (2026-07-13 hostile-review MEDIUM; sole claimant
-    // post-C2): claim the Dhan-REST task family BEFORE spawning it — so any
-    // FUTURE second spawn path can never run spot/chain TWICE in one
-    // process. Unreachable today (sole claimant by construction); if it
-    // ever fires, the invariant is broken — stay down loudly.
-    if !claim_post_market_task_family_once() {
-        error!(
-            code = ErrorCode::FeedSupervisor01Respawned.code_str(),
-            source = "double_claim",
-            "Dhan REST-only stack: the Dhan-REST scheduled task family is ALREADY \
-             claimed this process — refusing to double-spawn \
-             spot_1m_rest/option_chain_1m; the sole-claimant invariant is broken, \
-             investigate (the stack stays DOWN: gauge remains 0)"
-        );
-        return;
-    }
     let token_handle = token_manager.token_handle();
-    let config = &params.config;
 
     // -----------------------------------------------------------------------
     // Phase 5a — the PAPER-MODE order-update push channel (operator
@@ -1403,95 +1533,9 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
     } else {
         info!("dhan order push disabled (config)");
     }
-    // Phase 5b (order-runtime dry-run PR, 2026-07-14 — SOCKET-FREE shape):
-    // the config-gated DRY-RUN ORDER RUNTIME. Under the noise lock this
-    // stack opens NO Dhan WebSocket and performs NO order-update frame
-    // capture or boot drain — the runtime's order-update broadcast channel
-    // is created locally with ZERO producers (paper fills are synthesized
-    // INSIDE the runtime via `oms.handle_order_update`, never through this
-    // channel), and its auth-notify seam never fires (the timer-driven
-    // reconcile scheduler covers the boot reconcile). The live re-arm
-    // follow-up — the socket spawn + durable frame capture/drain + the two
-    // CloudWatch order-update alarms #1532 deleted — re-attaches producers
-    // to EXACTLY this seam, and requires the operator's fresh dated quote
-    // in dhan-rest-only-noise-lock-2026-07-14 §3 / scope-lock §A.1 FIRST.
-    // Placed AFTER the family claim above so a broken lane/stack
-    // mutual-exclusion invariant can never produce a SECOND runtime
-    // (dual-OMS split-brain, design F8; the spawn-site guard pins this as
-    // the sole call site). DISABLED (default): nothing spawns — the stack
-    // is byte-identical to the post-#1532 noise-lock shape.
-    // -----------------------------------------------------------------------
-    if config.order_runtime.enabled {
-        // Stack-local broadcast channel, sized by
-        // `ORDER_UPDATE_BROADCAST_CAPACITY` (4,096 since 2026-10-11, audit
-        // PR14; it was a literal 256, about 25 s of order events).
-        // The construction receiver IS the runtime's first receiver — there
-        // is no earlier producer to order against (no socket, no drain).
-        let (order_update_sender, first_order_update_rx) =
-            tokio::sync::broadcast::channel::<tickvault_common::order_types::OrderUpdate>(
-                tickvault_common::constants::ORDER_UPDATE_BROADCAST_CAPACITY,
-            );
-        // The auth seam: never notified today (no socket) — the runtime's
-        // one-shot reconcile-on-auth arm idles by construction; kept so the
-        // gated live re-arm wires the socket's auth signal into the SAME
-        // params field instead of growing a second seam.
-        let auth_signal = Arc::new(tokio::sync::Notify::new());
-        // Take the mark receiver ONCE from the boot slot (poisoning-safe
-        // — the slot is written once by main.rs before this task spawns).
-        let mark_rx = params
-            .mark_rx_slot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        let mark_rx = match mark_rx {
-            Some(rx) => rx,
-            None => {
-                // Structurally unreachable (once-guarded spawn + the slot
-                // is filled on every enabled boot): degrade to a mark-less
-                // runtime — the leaked sender keeps the dummy channel open
-                // so the mark arm just idles.
-                error!(
-                    code = ErrorCode::OrderReady01GateRefused.code_str(),
-                    source = "mark_receiver_missing",
-                    "order runtime: mark receiver slot was EMPTY at spawn — running \
-                     mark-less (paper fills defer until marks return; investigate the \
-                     boot wiring)"
-                );
-                let (dummy_tx, rx) = tokio::sync::mpsc::channel(1);
-                std::mem::forget(dummy_tx);
-                rx
-            }
-        };
-        let order_runtime_supervisor =
-            crate::order_runtime::spawn_order_runtime(crate::order_runtime::OrderRuntimeParams {
-                config: Arc::clone(&params.config),
-                notifier: params.notifier.clone(),
-                calendar: Arc::clone(&params.calendar),
-                order_update_sender,
-                first_order_update_rx,
-                mark_rx,
-                marks_wanted: Arc::clone(&params.marks_wanted),
-                marks_dropped: Arc::clone(&params.marks_dropped),
-                token_handle: Arc::clone(&token_handle),
-                client_id: client_id.clone(),
-                auth_notify: auth_signal,
-                leg_pnl_tx: params.leg_pnl_tx.clone(),
-                // LF-6b: the live paper fill chain's link; `None` unless the
-                // boot built the chain (an approved strategy engine; never
-                // today).
-                live_fill: crate::live_fill::take_paper_link(),
-                safety_state_path: Some(std::path::PathBuf::from(
-                    tickvault_trading::safety_state::DEFAULT_SAFETY_STATE_PATH,
-                )),
-            });
-        crate::order_runtime::register_order_runtime_handle(order_runtime_supervisor);
-        info!(
-            "Dhan REST-only stack: DRY-RUN order runtime spawned (socket-free — \
-             paper fills + daily-loss halt + reconcile heartbeat; no price source marks it; \
-             NO Dhan WebSocket and NO order-event frame capture, per the \
-             2026-07-14 operator Dhan noise lock)"
-        );
-    }
+    // Phase 5b note (D5): the dry-run order runtime is now spawned in Phase 0b
+    // (before Phase 1 SSM lock) with the shared `order_runtime_token_handle`
+    // synced in Phase 2/3 so local/paper runs never block on AWS SSM.
 
     // ---- the two per-minute market-data REST legs: REMOVED 2026-09-16 ----
     //
@@ -2471,6 +2515,7 @@ mod tests {
         for needle in [
             "spawn_supervised_stack_task(\"token_sweep\"",
             "spawn_supervised_stack_task(\"token_health_gauge\"",
+            "spawn_supervised_stack_task(\"token_health_writer\"",
             "run_token_sweep_loop(tm)",
             "crate::data_plan_message::spawn_data_plan_message(Arc::clone(&notifier))",
         ] {
@@ -2493,5 +2538,95 @@ mod tests {
                  silent death re-opens the audited coverage gap)"
             );
         }
+    }
+
+    /// D5 (local/paper decoupling): dry-run `order_runtime` boots BEFORE
+    /// Phase 1 SSM lock and Phase 2 TOTP mint with a shared `TokenHandle`
+    /// that syncs once Phase 2 mints and across renewals, while all Dhan
+    /// REST/WS/token legs stay gated behind `try_acquire_instance_lock < TokenManager::initialize`.
+    #[test]
+    fn test_d5_order_runtime_spawns_before_ssm_lock_and_syncs_token_handle() {
+        let prod = own_production_source();
+        let claim = prod
+            .find("if !claim_post_market_task_family_once()")
+            .expect("family claim");
+        let gate = prod
+            .find("if config.order_runtime.enabled {")
+            .expect("order_runtime gate");
+        let runtime_spawn = prod
+            .find("crate::order_runtime::spawn_order_runtime(")
+            .expect("order_runtime spawn");
+        let park_check = prod
+            .find("if dhan_rest_lock_park_due(held_wait_secs)")
+            .expect("park check");
+        let park_shutdown = prod
+            .find("crate::order_runtime::shutdown_order_runtime(")
+            .expect("park-time order_runtime shutdown");
+        let lock_acquire = prod
+            .find("try_acquire_instance_lock(")
+            .expect("ssm lock acquire");
+        let token_init = prod.find("TokenManager::initialize(").expect("token init");
+        let push_gate = prod
+            .find("if config.dhan_order_push.enabled {")
+            .expect("dhan order push gate");
+        assert!(
+            claim < gate
+                && gate < runtime_spawn
+                && runtime_spawn < park_check
+                && park_check < park_shutdown
+                && park_shutdown < lock_acquire
+                && lock_acquire < token_init
+                && token_init < push_gate,
+            "D5 ordering broken: claim@{claim} < gate@{gate} < runtime@{runtime_spawn} < \
+             park@{park_check} < park_shutdown@{park_shutdown} < lock@{lock_acquire} < \
+             mint@{token_init} < push@{push_gate}"
+        );
+
+        // `sync_token_handle` starts None, populates on mint, ignores same Arc,
+        // and advances on renewal.
+        use secrecy::ExposeSecret as _;
+        use tickvault_core::auth::TokenState;
+        use tickvault_core::auth::types::DhanAuthResponseData;
+        let src: tickvault_core::auth::TokenHandle =
+            Arc::new(arc_swap::ArcSwap::from_pointee(None));
+        let dst: tickvault_core::auth::TokenHandle =
+            Arc::new(arc_swap::ArcSwap::from_pointee(None));
+        sync_token_handle(&src, &dst);
+        assert!(dst.load().is_none());
+
+        let t1 = TokenState::from_response(&DhanAuthResponseData {
+            access_token: "jwt-v1".to_owned(),
+            token_type: "Bearer".to_owned(),
+            expires_in: 86_400,
+        });
+        src.store(Arc::new(Some(t1)));
+        sync_token_handle(&src, &dst);
+        assert_eq!(
+            dst.load()
+                .as_ref()
+                .as_ref()
+                .map(|s| s.access_token().expose_secret()),
+            Some("jwt-v1")
+        );
+        // Same Arc is an idempotent no-op.
+        let before_ptr = dst.load_full();
+        sync_token_handle(&src, &dst);
+        assert!(Arc::ptr_eq(&before_ptr, &dst.load_full()));
+
+        // Renewal propagates to dst.
+        let t2 = TokenState::from_response(&DhanAuthResponseData {
+            access_token: "jwt-v2".to_owned(),
+            token_type: "Bearer".to_owned(),
+            expires_in: 86_400,
+        });
+        src.store(Arc::new(Some(t2)));
+        sync_token_handle(&src, &dst);
+        assert_eq!(
+            dst.load()
+                .as_ref()
+                .as_ref()
+                .map(|s| s.access_token().expose_secret()),
+            Some("jwt-v2")
+        );
     }
 }

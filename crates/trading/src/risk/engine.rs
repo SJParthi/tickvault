@@ -1428,6 +1428,7 @@ impl RiskEngine {
             if !entry.info.avg_entry_price.is_finite()
                 || !entry.info.realized_pnl.is_finite()
                 || entry.info.avg_entry_price < 0.0
+                || entry.info.avg_entry_price > Self::MAX_PLAUSIBLE_MARK_PRICE
             {
                 return Err("risk_invalid_position_float");
             }
@@ -1435,7 +1436,7 @@ impl RiskEngine {
                 return Err("risk_non_flat_non_positive_avg_entry_price");
             }
             if let Some(mark) = entry.mark_price
-                && (!mark.is_finite() || mark <= 0.0)
+                && (!mark.is_finite() || mark <= 0.0 || mark > Self::MAX_PLAUSIBLE_MARK_PRICE)
             {
                 return Err("risk_invalid_mark_price");
             }
@@ -1473,9 +1474,8 @@ impl RiskEngine {
             None
         };
         // Last, so a loss past the limit (or an overflow halt) found here is
-        // not overwritten by the saved halt above. Implausible-high marks still
-        // leave the position unpriced (finite non-positive / NaN marks already
-        // failed closed above).
+        // not overwritten by the saved halt above. Corrupt marks (non-finite,
+        // non-positive, or > MAX_PLAUSIBLE_MARK_PRICE) already failed closed above.
         for entry in &snap.positions {
             let Some(mark) = entry.mark_price else {
                 continue;
@@ -3623,8 +3623,9 @@ mod tests {
         assert!(after.evaluate_daily_loss_halt());
         assert_eq!(after.halt_reason(), Some(RiskBreach::MaxDailyLossExceeded));
 
-        // Non-finite or non-positive mark prices fail closed.
-        for bad in [Some(f64::NAN), Some(0.0), Some(-1.0)] {
+        // Non-finite, non-positive, or implausibly high (> MAX_PLAUSIBLE_MARK_PRICE)
+        // mark prices fail closed as corrupt safety state.
+        for bad in [Some(f64::NAN), Some(0.0), Some(-1.0), Some(1e25)] {
             let mut s = snap.clone();
             s.positions[0].mark_price = bad;
             let mut e = make_engine();
@@ -3635,13 +3636,13 @@ mod tests {
             );
         }
 
-        // Missing or implausibly high finite marks leave the position unpriced.
-        for unpriced in [None, Some(1e25)] {
+        // Missing mark leaves the position unpriced.
+        {
             let mut s = snap.clone();
-            s.positions[0].mark_price = unpriced;
+            s.positions[0].mark_price = None;
             let mut e = make_engine();
             e.restore_safety_state(&s).expect("still restores");
-            assert_eq!(e.last_mark_in_segment(49_081, seg), None, "{unpriced:?}");
+            assert_eq!(e.last_mark_in_segment(49_081, seg), None);
             assert_eq!(e.net_lots_for_in_segment(49_081, seg), 10);
         }
     }
@@ -4002,6 +4003,7 @@ mod tests {
                 active_orders: vec![],
                 order_no_aliases: vec![],
                 multi_slice_correlations: vec![],
+                booked_baselines: Vec::new(),
             },
         };
 

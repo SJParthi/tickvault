@@ -533,14 +533,17 @@ impl StageStats {
     fn record(&self, stage: Stage, nanos: u64) {
         self.buckets[raw_bucket_index(nanos)].fetch_add(1, Ordering::Relaxed);
         self.sum_nanos.fetch_add(nanos, Ordering::Relaxed);
-        self.max_nanos.fetch_max(nanos, Ordering::Relaxed);
+        if nanos > self.max_nanos.load(Ordering::Relaxed) {
+            self.max_nanos.fetch_max(nanos, Ordering::Relaxed);
+        }
         if nanos > stage.stall_budget_nanos() {
             self.over_budget.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    /// `weight` samples of `nanos` each, in one go (PR DP-6). Four relaxed
-    /// atomics, the same as [`Self::record`]; `weight == 0` records nothing.
+    /// `weight` samples of `nanos` each, in one go (PR DP-6). Load-before-
+    /// `fetch_max` avoids an atomic RMW on non-record samples; `weight == 0`
+    /// records nothing.
     #[inline]
     fn record_weighted(&self, stage: Stage, nanos: u64, weight: u64) {
         if weight == 0 {
@@ -549,7 +552,9 @@ impl StageStats {
         self.buckets[raw_bucket_index(nanos)].fetch_add(weight, Ordering::Relaxed);
         self.sum_nanos
             .fetch_add(nanos.saturating_mul(weight), Ordering::Relaxed);
-        self.max_nanos.fetch_max(nanos, Ordering::Relaxed);
+        if nanos > self.max_nanos.load(Ordering::Relaxed) {
+            self.max_nanos.fetch_max(nanos, Ordering::Relaxed);
+        }
         if nanos > stage.stall_budget_nanos() {
             self.over_budget.fetch_add(weight, Ordering::Relaxed);
         }
@@ -589,26 +594,141 @@ impl TaskBeat {
     }
 }
 
+/// Gauge name published off-drain by `tv-telemetry` while a live frame drain is
+/// armed so a stalled drain cannot freeze the CloudWatch no-ticks alarm at its
+/// last healthy value (PR34). Matches `dhan_feed_stack::LAST_TICK_AGE_GAUGE`.
+pub const OFF_DRAIN_LAST_TICK_AGE_GAUGE: &str = "tv_dhan_feed_last_tick_age_secs";
+
+/// Cache-line-isolated PR34 drain watchdog atomic.
+/// Lives on its own 64-byte cache line so `tv-watchdog-ping` and `tv-telemetry`
+/// never false-share with `STAGES` or `TASKS`.
+#[repr(align(64))]
+struct DrainWatchdogState {
+    /// Count of active live frame drains (> 0 means armed; ref-counted so an
+    /// old drain teardown cannot disarm a newly started drain or parallel test).
+    active_drains: std::sync::atomic::AtomicUsize,
+}
+
+static DRAIN_WATCHDOG: DrainWatchdogState = DrainWatchdogState {
+    active_drains: std::sync::atomic::AtomicUsize::new(0),
+};
+
+/// Active lane's `FeedHealthRegistry` paired with its monotonic
+/// `stamp(drain_started)` (ns since [`anchor`] + 1).
+type OffDrainFeedHealthSlot = Option<(
+    std::sync::Arc<tickvault_common::feed_health::FeedHealthRegistry>,
+    u64,
+)>;
+
+/// Cold handle to the active lane's `(FeedHealthRegistry, drain_started_stamp)`.
+/// Serializes `arm_drain_liveness` / `disarm_drain_liveness` transitions with
+/// `active_drains` so an overlapping teardown can never clear a newly armed
+/// drain's registry or start stamp; read once/sec on `tv-telemetry` (never per
+/// tick).
+static OFF_DRAIN_FEED_HEALTH: std::sync::Mutex<OffDrainFeedHealthSlot> =
+    std::sync::Mutex::new(None);
+
 static STAGES: [StageStats; STAGE_COUNT] = [const { StageStats::new() }; STAGE_COUNT];
 static TASKS: [TaskBeat; TASK_COUNT] = [const { TaskBeat::new() }; TASK_COUNT];
 static ANCHOR: OnceLock<Instant> = OnceLock::new();
 
 /// Set once the process starts its shutdown. A planned stop inside the
 /// session window winds the hot tasks down on purpose, so their heartbeats
-/// age; the stall alarm treats the rest of the process as out of session
-/// rather than paging that wind-down as a stall.
+/// age; the stall alarm and drain watchdog treat the rest of the process as
+/// shutting down rather than paging or tripping on that wind-down.
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
-/// Marks the process as shutting down: the stall alarm stays silent from
-/// here on. Idempotent; call it as soon as a stop signal is classified.
+/// Marks the process as shutting down: the stall alarm stays silent and the
+/// PR34 drain watchdog disarms from here on. Idempotent; call it as soon as a
+/// stop signal is classified.
 pub fn begin_shutdown() {
-    SHUTTING_DOWN.store(true, Ordering::Relaxed);
+    SHUTTING_DOWN.store(true, Ordering::Release);
+    DRAIN_WATCHDOG.active_drains.store(0, Ordering::Release);
 }
 
 /// True once [`begin_shutdown`] has been called.
 #[must_use]
 pub fn is_shutting_down() -> bool {
-    SHUTTING_DOWN.load(Ordering::Relaxed)
+    SHUTTING_DOWN.load(Ordering::Acquire)
+}
+
+/// Arms the PR34 drain watchdog and registers `feed_health` for off-drain
+/// tick-age publishing on `tv-telemetry`. Called once when `run_frame_drain`
+/// starts; records an initial `HotTask::FrameDrain` heartbeat before arming.
+pub fn arm_drain_liveness(
+    feed_health: std::sync::Arc<tickvault_common::feed_health::FeedHealthRegistry>,
+    started_at: Instant,
+) {
+    beat_at(HotTask::FrameDrain, started_at);
+    let started_stamp = stamp(started_at);
+    let mut slot = OFF_DRAIN_FEED_HEALTH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *slot = Some((feed_health, started_stamp));
+    DRAIN_WATCHDOG.active_drains.fetch_add(1, Ordering::Release);
+}
+
+/// Disarms one PR34 drain liveness guard; detaches the off-drain health handle
+/// once the last active drain exits so graceful teardown never false-trips.
+pub fn disarm_drain_liveness() {
+    let mut slot = OFF_DRAIN_FEED_HEALTH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut cur = DRAIN_WATCHDOG.active_drains.load(Ordering::Acquire);
+    let remaining = loop {
+        if cur == 0 {
+            break 0;
+        }
+        match DRAIN_WATCHDOG.active_drains.compare_exchange_weak(
+            cur,
+            cur - 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(prev) => break prev - 1,
+            Err(observed) => cur = observed,
+        }
+    };
+    if remaining == 0 {
+        *slot = None;
+    }
+}
+
+/// True while a live frame drain is armed and the process is not shutting down.
+#[must_use]
+pub fn is_drain_watchdog_armed() -> bool {
+    DRAIN_WATCHDOG.active_drains.load(Ordering::Acquire) > 0 && !is_shutting_down()
+}
+
+/// Publishes `tv_dhan_feed_last_tick_age_secs` off-drain from the dedicated
+/// `tv-telemetry` OS thread while a drain is armed, so a stalled drain cannot
+/// freeze the gauge at its last healthy value (PR34). O(1), zero allocation.
+pub fn publish_off_drain_tick_age(
+    gauge: &metrics::Gauge,
+    now: Instant,
+    now_ist_nanos: i64,
+) -> Option<f64> {
+    if DRAIN_WATCHDOG.active_drains.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let (age_secs, started) = {
+        let slot = OFF_DRAIN_FEED_HEALTH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (reg, started) = slot.as_ref()?;
+        (
+            reg.last_tick_age_secs(tickvault_common::feed::Feed::Dhan, now_ist_nanos),
+            *started,
+        )
+    };
+    let secs = match age_secs {
+        Some(s) => s,
+        None => stamp(now).saturating_sub(started) / 1_000_000_000,
+    };
+    // APPROVED: DATA-INTEGRITY-EXEMPT: whole-second elapsed uptime/tick-age duration (u32), not an f32 price
+    let value = f64::from(u32::try_from(secs).unwrap_or(u32::MAX));
+    gauge.set(value);
+    Some(value)
 }
 
 fn anchor() -> Instant {
@@ -1456,6 +1576,10 @@ pub fn spawn_publisher(
             let mut sched = crate::hot_thread_sched::SchedPublisher::new();
             let mut minute = crate::hot_path_latency_minute::MinuteAccumulator::new();
             let mut host = crate::host_capacity_minute::HostSampler::new();
+            // PR34: resolved lazily once a live frame drain arms so Dhan-OFF /
+            // REST-only runs never emit a synthetic 0.0 gauge; thereafter O(1)
+            // zero-alloc once per second even if the drain stalls completely.
+            let mut off_drain_tick_age: Option<metrics::Gauge> = None;
             // APPROVED: Arc::clone once at thread spawn, cold path
             let session_calendar = std::sync::Arc::clone(&calendar);
             let mut day = crate::host_capacity_minute::DayVerdict::with_calendar(calendar);
@@ -1468,6 +1592,11 @@ pub fn spawn_publisher(
                 // minute) and, after 15:40 IST, the day's verdict go to the
                 // writer thread without waiting.
                 let wall = crate::hot_path_latency_minute::wall_ist_nanos_now();
+                if is_drain_watchdog_armed() {
+                    let gauge = off_drain_tick_age
+                        .get_or_insert_with(|| metrics::gauge!(OFF_DRAIN_LAST_TICK_AGE_GAUGE));
+                    let _published_age = publish_off_drain_tick_age(gauge, now, wall);
+                }
                 if let Some(rows) = minute.absorb(wall, handles.last_second()) {
                     let host_row = host.close_minute(rows[0].minute_ist_nanos, wall);
                     if let Some(verdict) = day.observe(&rows, &host_row) {
@@ -2989,5 +3118,130 @@ mod tests {
         let third = windows.advance(Stage::DrainMainTick, &stats.snapshot());
         assert_eq!(third.window.iter().sum::<u64>(), 0);
         assert_eq!(third.sum_nanos, 0);
+    }
+
+    #[test]
+    fn test_stage_stats_load_before_fetch_max_tracks_true_maximum() {
+        let stats = StageStats::new();
+        stats.record(Stage::SocketToWal, 0);
+        assert_eq!(stats.max_nanos.load(Ordering::Relaxed), 0);
+        stats.record(Stage::SocketToWal, 500);
+        stats.record(Stage::SocketToWal, 250);
+        stats.record(Stage::SocketToWal, 500);
+        assert_eq!(stats.max_nanos.load(Ordering::Relaxed), 500);
+        stats.record_weighted(Stage::DrainMainTick, 120, 4);
+        assert_eq!(stats.max_nanos.load(Ordering::Relaxed), 500);
+        stats.record_weighted(Stage::DrainMainTick, 900, 2);
+        assert_eq!(stats.max_nanos.load(Ordering::Relaxed), 900);
+        // Zero weight must not move max_nanos even when nanos > current max.
+        stats.record_weighted(Stage::DrainMainTick, 50_000, 0);
+        assert_eq!(stats.max_nanos.load(Ordering::Relaxed), 900);
+    }
+
+    #[test]
+    fn test_pr34_arm_drain_liveness_disarm_drain_liveness_is_drain_watchdog_armed_publish_off_drain_tick_age()
+     {
+        assert!(
+            std::mem::align_of::<DrainWatchdogState>() >= 64,
+            "DrainWatchdogState must sit on its own 64-byte cache line"
+        );
+        // Serialized inside one test to avoid racy static toggles with other tests.
+        disarm_drain_liveness();
+        let bits = std::sync::Arc::new(AtomicU64::new(f64::NAN.to_bits()));
+        let gauge = metrics::Gauge::from_arc(std::sync::Arc::new(OneGauge {
+            bits: std::sync::Arc::clone(&bits),
+        }));
+        let started = Instant::now();
+        let now_ist = 1_798_087_500_000_000_000_i64;
+        assert_eq!(publish_off_drain_tick_age(&gauge, started, now_ist), None);
+
+        let reg = std::sync::Arc::new(tickvault_common::feed_health::FeedHealthRegistry::new());
+        arm_drain_liveness(std::sync::Arc::clone(&reg), started);
+        // Note: `test_regression_begin_shutdown...` may have set `SHUTTING_DOWN`
+        // in this test binary; assert the exact relation with `is_shutting_down()`.
+        assert_eq!(is_drain_watchdog_armed(), !is_shutting_down());
+
+        // Never ticked yet: reports drain uptime (42 s).
+        let now = Instant::now() + Duration::from_secs(42);
+        let uptime_val = publish_off_drain_tick_age(&gauge, now, now_ist)
+            .expect("armed drain publishes uptime before first tick");
+        assert!(
+            (42.0..=43.0).contains(&uptime_val),
+            "expected uptime near 42s, got {uptime_val}"
+        );
+        let written_uptime = f64::from_bits(bits.load(Ordering::Relaxed));
+        assert!(
+            (written_uptime - uptime_val).abs() < f64::EPSILON,
+            "gauge must receive uptime {uptime_val}, got {written_uptime}"
+        );
+
+        // Once ticks land in FeedHealthRegistry, off-drain publisher reports
+        // exact last-tick age even without run_frame_drain ticking.
+        reg.record_ticks(
+            tickvault_common::feed::Feed::Dhan,
+            10,
+            now_ist - 3_000_000_000,
+        );
+        let age_val = publish_off_drain_tick_age(&gauge, now, now_ist)
+            .expect("armed drain publishes tick age");
+        assert!((age_val - 3.0).abs() < f64::EPSILON, "got {age_val}");
+        let written_age = f64::from_bits(bits.load(Ordering::Relaxed));
+        assert!(
+            (written_age - 3.0).abs() < f64::EPSILON,
+            "gauge must render updated value 3.0, got {written_age}"
+        );
+
+        disarm_drain_liveness();
+        assert!(!is_drain_watchdog_armed());
+        assert_eq!(publish_off_drain_tick_age(&gauge, now, now_ist), None);
+        assert!(
+            OFF_DRAIN_FEED_HEALTH
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none(),
+            "slot must be cleared when active_drains reaches 0"
+        );
+
+        // Overlapping drain restart: drain 1 arms, drain 2 arms with its own
+        // registry + start instant, then drain 1 disarms. Drain 1's teardown
+        // must NOT clear drain 2's `(FeedHealthRegistry, started_stamp)`.
+        let reg1 = std::sync::Arc::new(tickvault_common::feed_health::FeedHealthRegistry::new());
+        let reg2 = std::sync::Arc::new(tickvault_common::feed_health::FeedHealthRegistry::new());
+        let started1 = Instant::now();
+        let started2 = started1 + Duration::from_secs(10);
+        arm_drain_liveness(std::sync::Arc::clone(&reg1), started1);
+        arm_drain_liveness(std::sync::Arc::clone(&reg2), started2);
+        // Drain 1 exits while drain 2 stays active (2 -> 1).
+        disarm_drain_liveness();
+        assert_eq!(DRAIN_WATCHDOG.active_drains.load(Ordering::Acquire), 1);
+        assert_eq!(is_drain_watchdog_armed(), !is_shutting_down());
+        let later = started2 + Duration::from_secs(17);
+        let reg2_uptime = publish_off_drain_tick_age(&gauge, later, now_ist)
+            .expect("drain 2 must remain published after drain 1 disarms");
+        assert!(
+            (17.0..=18.0).contains(&reg2_uptime),
+            "expected drain 2's own start stamp (~17s), got {reg2_uptime}"
+        );
+        reg2.record_ticks(
+            tickvault_common::feed::Feed::Dhan,
+            1,
+            now_ist - 7_000_000_000,
+        );
+        let reg2_age = publish_off_drain_tick_age(&gauge, later, now_ist)
+            .expect("drain 2 registry must remain intact");
+        assert!((reg2_age - 7.0).abs() < f64::EPSILON, "got {reg2_age}");
+
+        // Final disarm (1 -> 0) clears both counter and slot; extra disarm is a no-op.
+        disarm_drain_liveness();
+        disarm_drain_liveness();
+        assert_eq!(DRAIN_WATCHDOG.active_drains.load(Ordering::Acquire), 0);
+        assert!(!is_drain_watchdog_armed());
+        assert_eq!(publish_off_drain_tick_age(&gauge, later, now_ist), None);
+        assert!(
+            OFF_DRAIN_FEED_HEALTH
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none()
+        );
     }
 }

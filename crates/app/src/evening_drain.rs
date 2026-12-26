@@ -400,7 +400,22 @@ fn store_state_locked(path: &Path, state: &EveningState) -> std::io::Result<()> 
         Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
         _ => {}
     }
-    let mut file = File::create(&tmp)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        #[allow(clippy::cast_possible_wrap)]
+        // APPROVED: Linux O_NOFOLLOW | O_NONBLOCK bits fit in i32.
+        let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+        opts.custom_flags(flags);
+    }
+    let mut file = opts.open(&tmp)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::other(
+            "evening temp descriptor is not a regular file",
+        ));
+    }
     file.write_all(state.to_line().as_bytes())?;
     file.sync_all()?;
     std::fs::rename(&tmp, path)?;
@@ -1309,5 +1324,25 @@ mod tests {
             ),
             "the claim records its verdict"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_store_state_refuses_symlink_tmp_and_preserves_target() {
+        let dir =
+            std::env::temp_dir().join(format!("tv-evening-drain-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"untouched").expect("seed victim");
+        let state_path = dir.join("evening.state");
+        let tmp_path = state_path.with_extension("tmp");
+        std::os::unix::fs::symlink(&victim, &tmp_path).expect("symlink tmp");
+
+        let err = store_state(&state_path, &EveningState::default())
+            .expect_err("symlink tmp must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
+        assert_eq!(std::fs::read(&victim).expect("victim intact"), b"untouched");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

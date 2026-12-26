@@ -910,3 +910,293 @@ fn test_wave42_adversarial_unknown_pauses_survive_load_and_cap_at_max_paused_rec
 
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn test_wave43_entry_block_i64_max_bypass_and_disabled_negative_ts() {
+    // Disabled control must NEVER block any timestamp, including negative & extreme values.
+    let disabled = OwnerControl::new();
+    assert!(!disabled.is_enabled());
+    for ts in [i64::MIN, -1, 0, 1, i64::MAX] {
+        assert_eq!(disabled.entry_block(Some(0), ts), None, "ts={ts}");
+        assert_eq!(disabled.entry_block(None, ts), None, "ts={ts}");
+    }
+
+    // StoppedAll & Paused must block even `decided_ist_ns == i64::MAX` (no BLOCKED bypass).
+    let d = dir();
+    let c = started(&d);
+    let slot = c.strategy_slot("alpha");
+    c.apply(&Action::Stop, "s-max", at(1)).unwrap();
+    assert_eq!(
+        c.entry_block(slot, i64::MAX),
+        Some(EntryBlock::StoppedAll),
+        "i64::MAX decision timestamp must not bypass StoppedAll"
+    );
+    healthy(&c, at(2));
+    c.apply(&Action::Resume { seq: c.seq() }, "r-max", at(2))
+        .unwrap();
+    c.apply(
+        &Action::Pause {
+            recipe: "alpha".into(),
+        },
+        "p-max",
+        at(3),
+    )
+    .unwrap();
+    assert_eq!(
+        c.entry_block(slot, i64::MAX),
+        Some(EntryBlock::Paused),
+        "i64::MAX decision timestamp must not bypass Paused"
+    );
+    // Resuming/unpausing at i64::MAX must not alias `BLOCKED` and falsely re-lock.
+    c.apply(&Action::Stop, "s-edge", at(4)).unwrap();
+    healthy(&c, i64::MAX);
+    c.apply(&Action::Resume { seq: c.seq() }, "r-edge", i64::MAX)
+        .unwrap();
+    assert!(
+        !c.is_stopped(),
+        "Resume at i64::MAX must not leave is_stopped()==true"
+    );
+    c.apply(
+        &Action::Unpause {
+            recipe: "alpha".into(),
+            seq: c.seq(),
+        },
+        "u-edge",
+        i64::MAX,
+    )
+    .unwrap();
+    assert_eq!(c.entry_block(slot, i64::MAX), None);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn test_wave43_close_all_at_i64_min_and_load_seq_zero_guard() {
+    let d = dir();
+    let c = started(&d);
+    c.apply(&Action::CloseAll, "close-min", i64::MIN).unwrap();
+    assert_eq!(
+        c.close_pending(),
+        Some(i64::MIN),
+        "CloseAll at i64::MIN must remain visible in close_pending (no deadlock)"
+    );
+    assert!(c.finish_close(i64::MIN, CloseOutcome::Flat, i64::MIN.saturating_add(1)));
+    assert_eq!(c.close_pending(), None);
+
+    // Unreadable file loaded at `now_ist_ns in 0..NANOS_PER_SEC` must produce `seq >= 1`.
+    let d2 = dir();
+    std::fs::create_dir_all(&d2).unwrap();
+    let p2 = d2.join("corrupt.json");
+    std::fs::write(&p2, "corrupt").unwrap();
+    for ts in [0, 1, NANOS_PER_SEC - 1, -1, i64::MIN] {
+        let ctrl = OwnerControl::new();
+        assert!(matches!(ctrl.load(&p2, ts), LoadedDoc::Unreadable(_)));
+        assert!(
+            ctrl.seq() >= 1,
+            "unreadable load at ts={ts} must never yield seq==0 (got {})",
+            ctrl.seq()
+        );
+    }
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&d2);
+}
+
+#[test]
+fn test_wave43_dedup_paused_on_load_and_unpause_clears_all_copies() {
+    let d = dir();
+    let p = d.join("s.json");
+    let doc = ControlDoc {
+        version: DOC_VERSION,
+        seq: 3,
+        paused: vec![
+            PauseRecord {
+                recipe: "dup".into(),
+                since_ist_ns: at(1),
+            },
+            PauseRecord {
+                recipe: "dup".into(),
+                since_ist_ns: at(2),
+            },
+            PauseRecord {
+                recipe: "other".into(),
+                since_ist_ns: at(3),
+            },
+        ],
+        ..ControlDoc::default()
+    };
+    write_doc(&p, &doc).unwrap();
+    let c = OwnerControl::new();
+    assert!(matches!(c.load(&p, at(5)), LoadedDoc::Doc(_)));
+    assert_eq!(
+        c.snapshot().doc.paused.len(),
+        2,
+        "duplicate paused records on disk must be deduplicated on load"
+    );
+    let slot = c.register_strategy("dup");
+    assert_eq!(c.entry_block(slot, at(6)), Some(EntryBlock::Paused));
+    c.apply(
+        &Action::Unpause {
+            recipe: "dup".into(),
+            seq: c.seq(),
+        },
+        "u-dup",
+        at(7),
+    )
+    .unwrap();
+    assert_eq!(
+        c.entry_block(slot, at(8)),
+        None,
+        "Unpause must not leave a shadow duplicate pause"
+    );
+    assert!(
+        !c.snapshot().doc.paused.iter().any(|r| r.recipe == "dup"),
+        "all copies of unpaused recipe must be gone"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn test_wave43_duplicate_stop_request_id_does_not_slam_gate_pre_lock() {
+    let d = dir();
+    let c = started(&d);
+    let slot = c.register_strategy("alpha");
+    let stop_seq = c.apply(&Action::Stop, "dup-stop-1", at(1)).unwrap().seq;
+    healthy(&c, at(2));
+    c.apply(&Action::Resume { seq: stop_seq }, "res-1", at(2))
+        .unwrap();
+    assert!(!c.is_stopped());
+
+    // Hold `inner` to simulate a slow disk write while a replayed duplicate
+    // `Stop` with `"dup-stop-1"` enters `apply()`. It must NOT slam `all_gate`
+    // to BLOCKED before acquiring `inner`.
+    let held = c.lock();
+    std::thread::scope(|s| {
+        let handle = s.spawn(|| c.apply(&Action::Stop, "dup-stop-1", at(3)));
+        // Yield briefly so the worker reaches `self.lock()` after the pre-lock check.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        assert!(
+            !c.is_stopped(),
+            "replayed duplicate Stop request_id must not slam all_gate before acquiring inner"
+        );
+        assert_eq!(c.entry_block(slot, at(3)), None);
+        drop(held);
+        let res = handle.join().unwrap().unwrap();
+        assert!(res.repeated);
+    });
+    assert!(!c.is_stopped());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn test_wave43_runtime_report_concurrent_reads_never_tear() {
+    let c = std::sync::Arc::new(OwnerControl::new());
+    let done = std::sync::Arc::new(AtomicBool::new(false));
+    let report_a = RuntimeReport {
+        at_ist_ns: at(10),
+        seq: 11,
+        halt: RuntimeHalt::Owner,
+        loss_limit_broken: true,
+        open_positions: 7,
+    };
+    let report_b = RuntimeReport {
+        at_ist_ns: at(11),
+        seq: 99,
+        halt: RuntimeHalt::None,
+        loss_limit_broken: false,
+        open_positions: 0,
+    };
+    c.note_runtime(report_a);
+
+    let c_w = std::sync::Arc::clone(&c);
+    let done_w = std::sync::Arc::clone(&done);
+    let writer = std::thread::spawn(move || {
+        for i in 0..20_000u32 {
+            c_w.note_runtime(if i % 2 == 0 { report_a } else { report_b });
+        }
+        done_w.store(true, Ordering::Release);
+    });
+
+    while !done.load(Ordering::Acquire) {
+        if let Some(r) = c.runtime(at(11)) {
+            assert!(
+                r == report_a || r == report_b,
+                "torn RuntimeReport observed: {r:?}"
+            );
+        }
+    }
+    writer.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn test_wave43_read_doc_rejects_symlink_and_write_doc_sets_0600_unique_tmp() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    let d = dir();
+    std::fs::create_dir_all(&d).unwrap();
+    let real = d.join("real.json");
+    let link = d.join("link.json");
+    let doc = ControlDoc {
+        version: DOC_VERSION,
+        seq: 42,
+        ..ControlDoc::default()
+    };
+    write_doc(&real, &doc).unwrap();
+    let mode = std::fs::metadata(&real).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "owner-control state file must have 0o600 mode");
+    // No leftover fixed `.json.tmp` file.
+    assert!(!real.with_extension("json.tmp").exists());
+
+    // Symlink must be rejected by O_NOFOLLOW as Unreadable (never followed).
+    symlink(&real, &link).unwrap();
+    assert!(
+        matches!(read_doc(&link), LoadedDoc::Unreadable(_)),
+        "read_doc must reject symlink targets via O_NOFOLLOW"
+    );
+
+    // Non-regular target (directory) must be rejected cleanly.
+    let subdir = d.join("subdir");
+    std::fs::create_dir_all(&subdir).unwrap();
+    assert!(matches!(read_doc(&subdir), LoadedDoc::Unreadable(_)));
+
+    // Invalid UTF-8 bytes must return Unreadable.
+    let bad_utf8 = d.join("bad_utf8.json");
+    std::fs::write(&bad_utf8, [0xffu8, 0xfe, 0xfd]).unwrap();
+    assert!(matches!(read_doc(&bad_utf8), LoadedDoc::Unreadable(_)));
+
+    // Oversized file (> MAX_FILE_BYTES) must return Unreadable without reading unbounded data.
+    let huge = d.join("huge.json");
+    std::fs::write(&huge, vec![b'a'; (MAX_FILE_BYTES + 16) as usize]).unwrap();
+    assert!(matches!(read_doc(&huge), LoadedDoc::Unreadable(_)));
+
+    // write_doc must fail with InvalidInput for a path with no parent ("/").
+    let no_parent_err = write_doc(Path::new("/"), &doc).unwrap_err();
+    assert_eq!(no_parent_err.kind(), std::io::ErrorKind::InvalidInput);
+
+    // write_doc rename failure (destination is a non-empty directory) must return Err
+    // and clean up its temporary file cleanly.
+    let occupied_dir = d.join("occupied_dest");
+    std::fs::create_dir_all(&occupied_dir).unwrap();
+    std::fs::write(occupied_dir.join("sentinel"), b"x").unwrap();
+    assert!(write_doc(&occupied_dir, &doc).is_err());
+    let leftover_tmps = std::fs::read_dir(&d)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .count();
+    assert_eq!(leftover_tmps, 0, "rename error must remove tmp file");
+    remove_stray_tmp(&d.join("nonexistent-stray.tmp"));
+
+    // Non-ready apply, try_lock WouldBlock on note_stop_told/finish_close, and retry_save no-op.
+    let unready = OwnerControl::new();
+    unready.enabled.store(true, Ordering::Release);
+    assert_eq!(
+        unready.apply(&Action::Stop, "not-ready-1", at(1)),
+        Err(Refusal::NotReady)
+    );
+    assert!(unready.retry_save());
+    let held = unready.lock();
+    assert!(!unready.note_stop_told(1));
+    assert!(!unready.finish_close(at(1), CloseOutcome::Flat, at(2)));
+    drop(held);
+
+    let _ = std::fs::remove_dir_all(&d);
+}

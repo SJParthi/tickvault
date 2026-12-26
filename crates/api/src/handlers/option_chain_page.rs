@@ -20,7 +20,7 @@
 
 use std::path::Path as FilePath;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use axum::extract::{Path, Query};
@@ -783,9 +783,22 @@ struct DrawnPage {
     body: Arc<str>,
 }
 
+struct SnapshotEntry {
+    /// Exact snapshot allocation identity (`Weak::upgrade` + `Arc::ptr_eq`,
+    /// matching `flow_page.rs`), immune to ABA reuse and equal `built_ist_ns`.
+    snapshot: Weak<ChainSnapshot>,
+    /// Monotonic observation sequence (independent of wall-clock `built_ist_ns`,
+    /// so backward NTP steps never break caching).
+    seq: u64,
+}
+
 struct DrawnPagesInner {
     shed_seen: u64,
+    latest_snapshot: Weak<ChainSnapshot>,
+    latest_seq: u64,
     pages: Vec<DrawnPage>,
+    /// Snapshot identity and monotonic sequence paired 1:1 with `pages[i]`.
+    snapshots: Vec<SnapshotEntry>,
 }
 
 /// The pages drawn in the last few seconds. Only names that exist are kept, so
@@ -802,7 +815,10 @@ impl DrawnPages {
         Self {
             inner: Mutex::new(DrawnPagesInner {
                 shed_seen: generation,
+                latest_snapshot: Weak::new(),
+                latest_seq: 0,
                 pages: Vec::new(),
+                snapshots: Vec::new(),
             }),
             shed_seen: AtomicU64::new(generation),
         }
@@ -812,6 +828,9 @@ impl DrawnPages {
         if generation > inner.shed_seen {
             inner.pages.clear();
             inner.pages.shrink_to_fit();
+            inner.snapshots.clear();
+            inner.snapshots.shrink_to_fit();
+            inner.latest_snapshot = Weak::new();
             inner.shed_seen = generation;
             self.shed_seen.store(generation, Ordering::Release);
         }
@@ -826,6 +845,135 @@ impl DrawnPages {
         }
     }
 
+    fn assign_seq_locked(inner: &mut DrawnPagesInner, snapshot: &Arc<ChainSnapshot>) -> u64 {
+        if inner
+            .latest_snapshot
+            .upgrade()
+            .is_some_and(|alive| Arc::ptr_eq(&alive, snapshot))
+        {
+            return inner.latest_seq;
+        }
+        if let Some(entry) = inner.snapshots.iter().find(|s| {
+            s.snapshot
+                .upgrade()
+                .is_some_and(|alive| Arc::ptr_eq(&alive, snapshot))
+        }) {
+            return entry.seq;
+        }
+        inner.latest_seq = inner.latest_seq.saturating_add(1);
+        inner.latest_snapshot = Arc::downgrade(snapshot);
+        inner.latest_seq
+    }
+
+    fn get_for_snapshot(
+        &self,
+        name: &str,
+        expiry_ymd: u32,
+        snapshot: &Arc<ChainSnapshot>,
+        now: Instant,
+        generation: u64,
+    ) -> (Option<Arc<str>>, u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        self.shed_locked(&mut inner, generation);
+        let seq = Self::assign_seq_locked(&mut inner, snapshot);
+        let body = inner
+            .pages
+            .iter()
+            .zip(inner.snapshots.iter())
+            .find(|(p, s)| {
+                p.expiry_ymd == expiry_ymd
+                    && *p.name == *name
+                    && s.snapshot
+                        .upgrade()
+                        .is_some_and(|alive| Arc::ptr_eq(&alive, snapshot))
+            })
+            .filter(|(p, _)| now.saturating_duration_since(p.drawn) < PAGE_KEPT_FOR)
+            .map(|(p, _)| Arc::clone(&p.body));
+        (body, seq)
+    }
+
+    fn put_locked(
+        inner: &mut DrawnPagesInner,
+        page: DrawnPage,
+        snapshot: &Arc<ChainSnapshot>,
+        seq: u64,
+    ) {
+        // Never allow an out-of-order late render from an older snapshot
+        // sequence to replace or co-exist behind a newer snapshot.
+        if seq < inner.latest_seq {
+            return;
+        }
+        if seq > inner.latest_seq {
+            inner.latest_seq = seq;
+            inner.latest_snapshot = Arc::downgrade(snapshot);
+        } else if !inner
+            .latest_snapshot
+            .upgrade()
+            .is_some_and(|alive| Arc::ptr_eq(&alive, snapshot))
+        {
+            inner.latest_seq = inner.latest_seq.saturating_add(1);
+            inner.latest_snapshot = Arc::downgrade(snapshot);
+        }
+        let effective_seq = inner.latest_seq;
+        let mut idx = 0usize;
+        while idx < inner.pages.len() {
+            let fresh =
+                page.drawn.saturating_duration_since(inner.pages[idx].drawn) < PAGE_KEPT_FOR;
+            let alive = inner.snapshots[idx].snapshot.upgrade().is_some();
+            let same_key_and_older_or_eq = inner.pages[idx].expiry_ymd == page.expiry_ymd
+                && inner.pages[idx].name == page.name
+                && inner.snapshots[idx].seq <= effective_seq;
+            let superseded_snapshot = inner.snapshots[idx].seq < effective_seq;
+            if fresh && alive && !same_key_and_older_or_eq && !superseded_snapshot {
+                idx += 1;
+            } else {
+                inner.pages.swap_remove(idx);
+                inner.snapshots.swap_remove(idx);
+            }
+        }
+        if inner.pages.len() < PAGES_KEPT {
+            inner.pages.push(page);
+            inner.snapshots.push(SnapshotEntry {
+                snapshot: Arc::downgrade(snapshot),
+                seq: effective_seq,
+            });
+        }
+    }
+
+    fn put_for_snapshot(
+        &self,
+        page: DrawnPage,
+        snapshot: &Arc<ChainSnapshot>,
+        seq: u64,
+        generation: u64,
+    ) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        self.shed_locked(&mut inner, generation);
+        if generation < inner.shed_seen {
+            return;
+        }
+        Self::put_locked(&mut inner, page, snapshot, seq);
+    }
+
+    #[cfg(test)]
+    fn test_sentinel_snapshot() -> &'static Arc<ChainSnapshot> {
+        static TEST_SNAPSHOT: std::sync::LazyLock<Arc<ChainSnapshot>> =
+            std::sync::LazyLock::new(|| {
+                Arc::new(ChainSnapshot {
+                    minute_ist_secs: 0,
+                    built_ist_ns: 0,
+                    since_ist_ns: None,
+                    packets_missed: 0,
+                    unplaced: 0,
+                    old_after_secs: 5,
+                    groups: Vec::new(),
+                    rows: Vec::new(),
+                })
+            });
+        &TEST_SNAPSHOT
+    }
+
+    #[cfg(test)]
     fn get_at(
         &self,
         name: &str,
@@ -833,42 +981,48 @@ impl DrawnPages {
         now: Instant,
         generation: u64,
     ) -> Option<Arc<str>> {
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        self.shed_locked(&mut inner, generation);
-        inner
-            .pages
-            .iter()
-            .find(|p| p.expiry_ymd == expiry_ymd && *p.name == *name)
-            .filter(|p| now.saturating_duration_since(p.drawn) < PAGE_KEPT_FOR)
-            .map(|p| Arc::clone(&p.body))
+        self.get_for_snapshot(
+            name,
+            expiry_ymd,
+            Self::test_sentinel_snapshot(),
+            now,
+            generation,
+        )
+        .0
     }
 
+    #[cfg(test)]
     fn put_at(&self, page: DrawnPage, generation: u64) {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         self.shed_locked(&mut inner, generation);
         if generation < inner.shed_seen {
             return;
         }
-        inner.pages.retain(|p| {
-            page.drawn.saturating_duration_since(p.drawn) < PAGE_KEPT_FOR
-                && !(p.expiry_ymd == page.expiry_ymd && p.name == page.name)
-        });
-        if inner.pages.len() < PAGES_KEPT {
-            inner.pages.push(page);
-        }
+        let snap = Self::test_sentinel_snapshot();
+        let seq = Self::assign_seq_locked(&mut inner, snap);
+        Self::put_locked(&mut inner, page, snap, seq);
     }
 }
 
-/// The kept page of `name` and expiry, or a new one from `draw`, which gets
-/// today's ban list and the time now.
+/// The kept page of `name`, expiry and exact `snapshot` identity, or a new one
+/// from `draw`, which gets today's ban list and the time now.
 async fn page_of(
     title: &str,
     name: Arc<str>,
     expiry_ymd: u32,
-    draw: impl FnOnce(&FnoBanView, i64) -> String + Send + 'static,
+    snapshot: Arc<ChainSnapshot>,
+    draw: impl FnOnce(&ChainSnapshot, &FnoBanView, i64) -> String + Send + 'static,
 ) -> Response {
     let generation = tickvault_storage::memory_watchdog::shed_generation();
-    let body = match DRAWN.get_at(&name, expiry_ymd, Instant::now(), generation) {
+    let is_current = latest_option_chain().is_some_and(|latest| Arc::ptr_eq(&latest, &snapshot));
+    let (cached, maybe_seq) = if is_current {
+        let (body, seq) =
+            DRAWN.get_for_snapshot(&name, expiry_ymd, &snapshot, Instant::now(), generation);
+        (body, Some(seq))
+    } else {
+        (None, None)
+    };
+    let body = match cached {
         Some(body) => Ok(body),
         None => {
             tokio::task::spawn_blocking(move || {
@@ -878,18 +1032,22 @@ async fn page_of(
                     .unwrap_or_default()
                     .date_naive();
                 let ban = load_ban_view(FilePath::new(FNO_UNDERLYING_ARTIFACT_DIR), today);
-                let body: Arc<str> = Arc::from(draw(&ban, now));
+                let body: Arc<str> = Arc::from(draw(&snapshot, &ban, now));
                 let put_gen = tickvault_storage::memory_watchdog::shed_generation();
                 if put_gen > gen_now {
                     DRAWN.shed_if_signalled(put_gen);
-                } else {
-                    DRAWN.put_at(
+                } else if let Some(seq) = maybe_seq
+                    && latest_option_chain().is_some_and(|latest| Arc::ptr_eq(&latest, &snapshot))
+                {
+                    DRAWN.put_for_snapshot(
                         DrawnPage {
                             name,
                             expiry_ymd,
                             drawn: Instant::now(),
                             body: Arc::clone(&body),
                         },
+                        &snapshot,
+                        seq,
                         put_gen,
                     );
                 }
@@ -915,12 +1073,7 @@ pub async fn chain_list() -> Response {
     const TITLE: &str = "Option chain";
     match latest_option_chain() {
         // No underlying has an empty name or expiry 0.
-        Some(s) => {
-            page_of(TITLE, Arc::from(""), 0, move |ban, now| {
-                list_html(&s, ban, now)
-            })
-            .await
-        }
+        Some(s) => page_of(TITLE, Arc::from(""), 0, s, list_html).await,
         None => plain_page(StatusCode::OK, TITLE, REFRESH_SECS, NONE_YET),
     }
 }
@@ -945,9 +1098,9 @@ pub async fn chain_of(Path(name): Path<String>, Query(asked): Query<ChainQuery>)
         Some((s, name, expiry_ymd)) => {
             let title = format!("{name} {}", expiry_text(expiry_ymd));
             let key = Arc::clone(&name);
-            page_of(&title, key, expiry_ymd, move |ban, now| {
+            page_of(&title, key, expiry_ymd, s, move |s, ban, now| {
                 s.group_named(&name, Some(expiry_ymd))
-                    .map_or_else(String::new, |g| group_html(&s, g, ban, now))
+                    .map_or_else(String::new, |g| group_html(s, g, ban, now))
             })
             .await
         }
@@ -968,6 +1121,19 @@ mod tests;
 #[cfg(test)]
 mod wave42_tests {
     use super::*;
+
+    fn empty_snapshot(built_ist_ns: i64) -> Arc<ChainSnapshot> {
+        Arc::new(ChainSnapshot {
+            minute_ist_secs: 0,
+            built_ist_ns,
+            since_ist_ns: None,
+            packets_missed: 0,
+            unplaced: 0,
+            old_after_secs: 5,
+            groups: Vec::new(),
+            rows: Vec::new(),
+        })
+    }
 
     #[test]
     fn test_wave42_option_chain_drawn_cache_clears_on_shed_generation() {
@@ -1064,5 +1230,154 @@ mod wave42_tests {
             0
         );
         assert_eq!(pages.shed_seen.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn test_wave43_option_chain_drawn_cache_uses_snapshot_identity_and_monotonic_seq() {
+        let pages = DrawnPages::new_at(0);
+        let now = Instant::now();
+        let snap1 = empty_snapshot(2_000);
+        let snap2 = empty_snapshot(3_000);
+
+        let (miss1, seq1) = pages.get_for_snapshot("NIFTY", 20_261_229, &snap1, now, 0);
+        assert!(miss1.is_none());
+        pages.put_for_snapshot(
+            DrawnPage {
+                name: Arc::from("NIFTY"),
+                expiry_ymd: 20_261_229,
+                drawn: now,
+                body: Arc::from("<p>snap-1</p>"),
+            },
+            &snap1,
+            seq1,
+            0,
+        );
+        // Same Arc<ChainSnapshot> hits cache within TTL.
+        assert_eq!(
+            pages
+                .get_for_snapshot("NIFTY", 20_261_229, &snap1, now, 0)
+                .0
+                .as_deref(),
+            Some("<p>snap-1</p>")
+        );
+
+        // Fresh snapshot misses IMMEDIATELY (0ms elapsed, no 3s stale HTML).
+        let (miss2, seq2) = pages.get_for_snapshot("NIFTY", 20_261_229, &snap2, now, 0);
+        assert!(miss2.is_none());
+        assert!(seq2 > seq1);
+        pages.put_for_snapshot(
+            DrawnPage {
+                name: Arc::from("NIFTY"),
+                expiry_ymd: 20_261_229,
+                drawn: now,
+                body: Arc::from("<p>snap-2</p>"),
+            },
+            &snap2,
+            seq2,
+            0,
+        );
+        assert_eq!(
+            pages
+                .get_for_snapshot("NIFTY", 20_261_229, &snap2, now, 0)
+                .0
+                .as_deref(),
+            Some("<p>snap-2</p>")
+        );
+        // Out-of-order late write from older snapshot must NOT clobber newer snapshot HTML.
+        pages.put_for_snapshot(
+            DrawnPage {
+                name: Arc::from("NIFTY"),
+                expiry_ymd: 20_261_229,
+                drawn: now,
+                body: Arc::from("<p>late-stale</p>"),
+            },
+            &snap1,
+            seq1,
+            0,
+        );
+        assert_eq!(
+            pages
+                .get_for_snapshot("NIFTY", 20_261_229, &snap2, now, 0)
+                .0
+                .as_deref(),
+            Some("<p>snap-2</p>")
+        );
+
+        // Backward NTP wall-clock step (`built_ist_ns` drops 3_000 -> 500) must still
+        // invalidate stale HTML AND cache the newer snapshot cleanly.
+        let snap_ntp_back = empty_snapshot(500);
+        let (miss_ntp, seq_ntp) =
+            pages.get_for_snapshot("NIFTY", 20_261_229, &snap_ntp_back, now, 0);
+        assert!(miss_ntp.is_none());
+        assert!(seq_ntp > seq2);
+        pages.put_for_snapshot(
+            DrawnPage {
+                name: Arc::from("NIFTY"),
+                expiry_ymd: 20_261_229,
+                drawn: now,
+                body: Arc::from("<p>ntp-back</p>"),
+            },
+            &snap_ntp_back,
+            seq_ntp,
+            0,
+        );
+        assert_eq!(
+            pages
+                .get_for_snapshot("NIFTY", 20_261_229, &snap_ntp_back, now, 0)
+                .0
+                .as_deref(),
+            Some("<p>ntp-back</p>")
+        );
+
+        // Two distinct snapshots with equal `built_ist_ns == 0` must never collide.
+        let snap_zero_a = empty_snapshot(0);
+        let snap_zero_b = empty_snapshot(0);
+        let (_, seq_za) = pages.get_for_snapshot("NIFTY", 20_261_229, &snap_zero_a, now, 0);
+        pages.put_for_snapshot(
+            DrawnPage {
+                name: Arc::from("NIFTY"),
+                expiry_ymd: 20_261_229,
+                drawn: now,
+                body: Arc::from("<p>zero-a</p>"),
+            },
+            &snap_zero_a,
+            seq_za,
+            0,
+        );
+        assert_eq!(
+            pages
+                .get_for_snapshot("NIFTY", 20_261_229, &snap_zero_a, now, 0)
+                .0
+                .as_deref(),
+            Some("<p>zero-a</p>")
+        );
+        let (miss_zb, seq_zb) = pages.get_for_snapshot("NIFTY", 20_261_229, &snap_zero_b, now, 0);
+        assert!(
+            miss_zb.is_none(),
+            "distinct snapshot with equal built_ist_ns==0 must miss immediately"
+        );
+        assert!(seq_zb > seq_za);
+        pages.put_for_snapshot(
+            DrawnPage {
+                name: Arc::from("NIFTY"),
+                expiry_ymd: 20_261_229,
+                drawn: now,
+                body: Arc::from("<p>zero-b</p>"),
+            },
+            &snap_zero_b,
+            seq_zb,
+            0,
+        );
+        assert_eq!(
+            pages
+                .get_for_snapshot("NIFTY", 20_261_229, &snap_zero_b, now, 0)
+                .0
+                .as_deref(),
+            Some("<p>zero-b</p>")
+        );
+
+        let inner = pages.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(inner.pages.len(), 1);
+        assert_eq!(inner.snapshots.len(), 1);
     }
 }

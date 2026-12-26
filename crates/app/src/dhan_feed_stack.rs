@@ -98,6 +98,7 @@ mod unbacked_depth;
 // held at shutdown, counted rather than dropped silently.
 mod offload_spawn;
 mod shutdown_residue;
+mod watchdog_liveness;
 // Live audit LH-05 (2026-10-29): the worst delivery delay split by segment
 // class (index/cash vs contracts), local /metrics only.
 mod ws_lag_class;
@@ -7368,6 +7369,7 @@ async fn run_frame_drain(
     // the drain is the thing that would be reporting ticks, and dialing time
     // before it exists is not silence anyone can act on.
     let drain_started = std::time::Instant::now();
+    let _drain_liveness = watchdog_liveness::DrainLivenessGuard::enter(&feed_health, drain_started);
     let mut seen: u64 = 0;
     let mut folded: u64 = 0;
     let mut depth_unconsumed: u64 = 0;

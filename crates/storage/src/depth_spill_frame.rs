@@ -232,7 +232,6 @@ pub fn append_framed_records(
             }
             records = 1;
         }
-        file.flush()?;
         Ok(records)
     })();
     if write_res.is_err()
@@ -251,7 +250,11 @@ pub fn append_framed_records(
         }
     }
     drop(guard);
-    write_res
+    let records = write_res?;
+    // `File::flush()` is a no-op on unbuffered `std::fs::File`; `sync_data()`
+    // flushes framed depth records to stable storage outside `FRAMED_APPEND_LOCK`.
+    file.sync_data()?;
+    Ok(records)
     // O(1) EXEMPT: end
 }
 
@@ -540,6 +543,9 @@ enum Walk {
     /// (2026-11-07, `ilp_table_gate`): nothing of it is posted, the file is
     /// kept from this record on, and the round moves to the next file.
     HeldTableNotEnsured(crate::ilp_table_gate::GatedTable),
+    /// The partition archiver claimed the quiesce lock while this replay paused
+    /// for inter-chunk pacing: progress so far is kept and the round ends cleanly.
+    HeldArchiveQuiesce,
 }
 
 /// Replays every framed depth spill file in `dir` into QuestDB.
@@ -590,6 +596,7 @@ pub(crate) async fn replay_framed_spill_dir_quiesced(
     let files = list_framed_spill_files(dir);
     let last_index = files.len().saturating_sub(1);
     let mut scratch: Vec<u8> = Vec::new();
+    let mut bytes_since_pace: u64 = 0;
     for (file_index, path) in files.into_iter().enumerate() {
         let meta = match std::fs::metadata(&path) {
             Ok(meta) => meta,
@@ -677,9 +684,10 @@ pub(crate) async fn replay_framed_spill_dir_quiesced(
         // PR AA (owner Quote 51): the same per-file hold as the text spill
         // replay. A framed file holds depth rows of OLD hours, so it is
         // posted only while no archiver is copying and dropping one of them;
-        // held to the end of this iteration (its last acknowledgement). A
-        // bounded-wait miss ends the round with the file kept as it is.
-        let Some(_quiesce) = quiesce.shared(quiesce_wait).await else {
+        // dropped around inter-chunk pacing sleeps so a waiting archiver is
+        // never blocked during sleep. A bounded-wait miss ends the round with
+        // the file kept as it is.
+        let Some(quiesce_guard) = quiesce.shared(quiesce_wait).await else {
             crate::archive_quiesce::note_quiesce_held(
                 crate::archive_quiesce::QuiesceWriter::FramedSpillReplay,
             );
@@ -687,6 +695,7 @@ pub(crate) async fn replay_framed_spill_dir_quiesced(
                 outcome.files_held_archive_quiesce.saturating_add(1);
             return outcome;
         };
+        let mut quiesce_guard = Some(quiesce_guard);
         let file = match File::open(&path) {
             Ok(f) => f,
             Err(err) => {
@@ -707,6 +716,10 @@ pub(crate) async fn replay_framed_spill_dir_quiesced(
             client,
             url,
             view,
+            quiesce,
+            quiesce_wait,
+            &mut quiesce_guard,
+            &mut bytes_since_pace,
             &mut offset,
             &mut sent_bytes,
             &mut outcome,
@@ -731,6 +744,14 @@ pub(crate) async fn replay_framed_spill_dir_quiesced(
             Walk::Failed => {
                 outcome.files_failed = outcome.files_failed.saturating_add(1);
                 metrics::counter!("tv_tick_spill_replay_failed_total").increment(1);
+                return outcome;
+            }
+            Walk::HeldArchiveQuiesce => {
+                crate::archive_quiesce::note_quiesce_held(
+                    crate::archive_quiesce::QuiesceWriter::FramedSpillReplay,
+                );
+                outcome.files_held_archive_quiesce =
+                    outcome.files_held_archive_quiesce.saturating_add(1);
                 return outcome;
             }
             // A file is counted as replayed only when rows reached QuestDB
@@ -830,7 +851,7 @@ pub(crate) async fn replay_framed_spill_dir_quiesced(
 }
 /// Walks one file from `*offset`, POSTing each whole record.
 #[allow(clippy::too_many_arguments)] // APPROVED: private helper of one caller; the state is the caller's
-async fn walk_file(
+async fn walk_file<'q>(
     dir: &Path,
     path: &Path,
     file: &File,
@@ -840,6 +861,10 @@ async fn walk_file(
     client: &Client,
     url: &str,
     view: &SpillSinkView,
+    quiesce: &'q crate::archive_quiesce::ArchiveQuiesce,
+    quiesce_wait: std::time::Duration,
+    quiesce_guard: &mut Option<tokio::sync::RwLockReadGuard<'q, ()>>,
+    bytes_since_pace: &mut u64,
     offset: &mut u64,
     sent_bytes: &mut u64,
     outcome: &mut SpillReplayOutcome,
@@ -942,7 +967,23 @@ async fn walk_file(
         {
             return Walk::HeldTableNotEnsured(table);
         }
+        // Pace once per cumulative `REPLAY_MAX_CHUNK_BYTES` posted (not per
+        // small framed record), releasing the archive quiesce shared guard
+        // across the sleep so a waiting archiver is never stalled behind it.
+        if let Some(pace) = crate::tick_spill_replay::inter_chunk_pace_duration(
+            view.live,
+            *bytes_since_pace / (REPLAY_MAX_CHUNK_BYTES as u64),
+        ) {
+            *quiesce_guard = None;
+            tokio::time::sleep(pace).await;
+            *bytes_since_pace = 0;
+            match quiesce.shared(quiesce_wait).await {
+                Some(g) => *quiesce_guard = Some(g),
+                None => return Walk::HeldArchiveQuiesce,
+            }
+        }
         let body = bytes::Bytes::copy_from_slice(scratch);
+        *bytes_since_pace = bytes_since_pace.saturating_add(body.len() as u64);
         let pre_ep = crate::tick_spill_replay::fresh_sink_view(view).suspect_episodes;
         match client.post(url).body(body.clone()).send().await {
             Ok(resp) if resp.status().is_success() => {

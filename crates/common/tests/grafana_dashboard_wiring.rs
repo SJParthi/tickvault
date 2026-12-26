@@ -219,6 +219,52 @@ fn verify_table_sql_columns(
     );
 }
 
+fn collect_all_panels(panels: &[serde_json::Value]) -> Vec<&serde_json::Value> {
+    let mut out = Vec::new();
+    for panel in panels {
+        out.push(panel);
+        if let Some(children) = panel.get("panels").and_then(serde_json::Value::as_array) {
+            out.extend(collect_all_panels(children));
+        }
+    }
+    out
+}
+
+fn assert_unique_ids_and_non_overlapping_containers(
+    panels: &[serde_json::Value],
+    seen_ids: &mut HashSet<i64>,
+    container: &str,
+) {
+    let mut boxes: Vec<(i64, [i64; 4])> = Vec::new();
+    for panel in panels {
+        let id = panel["id"].as_i64().expect("panel id");
+        assert!(seen_ids.insert(id), "two panels share id {id}");
+        let [x, y, w, h] =
+            ["x", "y", "w", "h"].map(|k| panel["gridPos"][k].as_i64().expect("panel position"));
+        for (other, [ox, oy, ow, oh]) in &boxes {
+            assert!(
+                x >= ox + ow || *ox >= x + w || y >= oy + oh || *oy >= y + h,
+                "panel {id} covers panel {other} inside {container}"
+            );
+        }
+        boxes.push((id, [x, y, w, h]));
+        if let Some(children) = panel.get("panels").and_then(serde_json::Value::as_array)
+            && !children.is_empty()
+        {
+            assert_eq!(
+                panel.get("collapsed").and_then(serde_json::Value::as_bool),
+                Some(true),
+                "row panel {id} with nested child panels must have collapsed=true"
+            );
+            assert_unique_ids_and_non_overlapping_containers(
+                children,
+                seen_ids,
+                &format!("row {id}"),
+            );
+        }
+    }
+}
+
 #[test]
 fn grafana_operator_dashboard_json_is_valid_and_uses_only_shipped_metrics() {
     let root = workspace_root();
@@ -267,6 +313,7 @@ fn grafana_operator_dashboard_json_is_valid_and_uses_only_shipped_metrics() {
         !panels.is_empty(),
         "dashboard must contain at least one panel"
     );
+    let all_panels = collect_all_panels(panels);
 
     let mut cw_metrics_checked = 0usize;
     let mut sql_panels_checked = 0usize;
@@ -276,7 +323,7 @@ fn grafana_operator_dashboard_json_is_valid_and_uses_only_shipped_metrics() {
     let mut wal_panel_checked = false;
     let mut drop_stat_panel_checked = false;
 
-    for panel in panels {
+    for panel in &all_panels {
         if panel.get("id").and_then(serde_json::Value::as_i64) == Some(6) {
             let steps = panel
                 .pointer("/fieldConfig/defaults/thresholds/steps")
@@ -360,11 +407,7 @@ fn grafana_operator_dashboard_json_is_valid_and_uses_only_shipped_metrics() {
                 cw_metrics_checked += 1;
             }
             if let Some(sql) = target.get("rawSql").and_then(serde_json::Value::as_str) {
-                let upper = sql.trim_start().to_ascii_uppercase();
-                assert!(
-                    upper.starts_with("SELECT "),
-                    "Grafana QuestDB SQL target must be strictly read-only SELECT, got: {sql}"
-                );
+                assert_strictly_read_only_sql(sql);
                 assert!(
                     !sql.to_ascii_lowercase().contains("exchange_timestamp"),
                     "Grafana QuestDB SQL target references removed column `exchange_timestamp` \
@@ -450,25 +493,812 @@ fn grafana_operator_dashboard_json_is_valid_and_uses_only_shipped_metrics() {
         "the practice-trades row shows orders, fills, refusals and the daily report"
     );
     // Grafana drops one of two panels with the same id, and draws two panels
-    // on the same squares over each other.
+    // on the same squares over each other. Check uniqueness globally across
+    // top-level AND nested collapsed rows, and non-overlap within each container.
     let mut ids = HashSet::new();
-    let mut boxes: Vec<(i64, [i64; 4])> = Vec::new();
-    for panel in panels {
-        let id = panel["id"].as_i64().expect("panel id");
-        assert!(ids.insert(id), "two panels share id {id}");
-        let [x, y, w, h] =
-            ["x", "y", "w", "h"].map(|k| panel["gridPos"][k].as_i64().expect("panel position"));
-        for (other, [ox, oy, ow, oh]) in &boxes {
-            assert!(
-                x >= ox + ow || *ox >= x + w || y >= oy + oh || *oy >= y + h,
-                "panel {id} covers panel {other}"
-            );
-        }
-        boxes.push((id, [x, y, w, h]));
-    }
+    assert_unique_ids_and_non_overlapping_containers(panels, &mut ids, "root");
     assert_eq!(
         price_row_tables,
         HashSet::from([(Some(16), "ticks"), (Some(16), "tick_quotes")]),
         "the stored-today tile must count both price tables"
+    );
+}
+
+fn parse_str_slice_columns(
+    root: &Path,
+    rel_path: &str,
+    const_name: &str,
+    min_cols: usize,
+) -> HashSet<String> {
+    let src = std::fs::read_to_string(root.join(rel_path))
+        .unwrap_or_else(|e| panic!("{rel_path} must exist: {e}")); // APPROVED: test
+    let start = src
+        .find(const_name)
+        .unwrap_or_else(|| panic!("{const_name} must exist in {rel_path}"));
+    let slice = &src[start..];
+    let end = slice
+        .find("];")
+        .unwrap_or_else(|| panic!("{const_name} closing ]; in {rel_path}"));
+    let body = &slice[..end];
+    let mut cols = HashSet::new();
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix('"')
+            && let Some((name, _)) = rest.split_once('"')
+            && !name.is_empty()
+        {
+            cols.insert(name.to_owned());
+        }
+    }
+    assert!(
+        cols.len() >= min_cols,
+        "expected >= {min_cols} columns in {const_name}, parsed {}",
+        cols.len()
+    );
+    cols
+}
+
+fn parse_create_ddl_columns(
+    root: &Path,
+    rel_path: &str,
+    fn_marker: &str,
+    min_cols: usize,
+) -> HashSet<String> {
+    let src = std::fs::read_to_string(root.join(rel_path))
+        .unwrap_or_else(|e| panic!("{rel_path} must exist: {e}")); // APPROVED: test
+    let start = src
+        .find(fn_marker)
+        .unwrap_or_else(|| panic!("{fn_marker} must exist in {rel_path}"));
+    let slice = &src[start..];
+    let create_at = slice
+        .find("CREATE TABLE IF NOT EXISTS")
+        .unwrap_or_else(|| panic!("CREATE TABLE not found inside {fn_marker} in {rel_path}"));
+    let after_create = &slice[create_at..];
+    let open = after_create
+        .find('(')
+        .unwrap_or_else(|| panic!("opening ( not found in {fn_marker} in {rel_path}"));
+    let after_open = &after_create[open + 1..];
+    let close = after_open
+        .find(')')
+        .unwrap_or_else(|| panic!("closing ) not found in {fn_marker} in {rel_path}"));
+    let body = &after_open[..close];
+    let mut cols = HashSet::new();
+    for raw_entry in body.split(',') {
+        let cleaned = raw_entry.replace('\\', " ");
+        if let Some(name) = cleaned.split_whitespace().next()
+            && !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            cols.insert(name.to_owned());
+        }
+    }
+    assert!(
+        cols.len() >= min_cols,
+        "expected >= {min_cols} columns in {fn_marker}, parsed {} ({cols:?})",
+        cols.len()
+    );
+    cols
+}
+
+fn extract_from_table_name(sql: &str) -> Option<&str> {
+    let lower = sql.to_ascii_lowercase();
+    let idx = lower.rfind(" from ")?;
+    let rest = sql[idx + " from ".len()..].trim_start();
+    let table = rest
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .next()?;
+    (!table.is_empty()).then_some(table)
+}
+
+/// Mirror of `crates/tickvault-logs-mcp/src/sql_gate.rs::SQL_BANNED` (31
+/// mutating/filesystem keywords), verified byte-for-byte by
+/// `test_grafana_sql_guard_synced_with_sql_gate_and_rejects_banned_and_files`.
+const SQL_BANNED: [&str; 31] = [
+    "insert",
+    "update",
+    "delete",
+    "drop",
+    "alter",
+    "truncate",
+    "create",
+    "copy",
+    "rename",
+    "reindex",
+    "vacuum",
+    "grant",
+    "revoke",
+    "backup",
+    "checkpoint",
+    "snapshot",
+    "cancel",
+    "cancel_query",
+    "set",
+    "refresh",
+    "detach",
+    "attach",
+    "dedup",
+    "squash",
+    "resume",
+    "suspend",
+    "flush_query_cache",
+    "touch",
+    "long_sequence",
+    "read_parquet",
+    "parquet_metadata",
+];
+
+fn strip_single_quoted_literals(input: &str) -> Option<String> {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' => {
+                out.push(' ');
+                let mut closed = false;
+                while let Some(inner) = chars.next() {
+                    if inner == '\'' {
+                        if matches!(chars.peek(), Some('\'')) {
+                            chars.next();
+                        } else {
+                            closed = true;
+                            break;
+                        }
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+                out.push(' ');
+            }
+            '"' => {
+                out.push(' ');
+                let mut closed = false;
+                while let Some(inner) = chars.next() {
+                    if inner == '"' {
+                        if matches!(chars.peek(), Some('"')) {
+                            chars.next();
+                            out.push(' ');
+                        } else {
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        out.push(inner);
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+                out.push(' ');
+            }
+            '`' | '$' => return None,
+            _ => out.push(ch),
+        }
+    }
+    Some(out)
+}
+
+fn calls_files_table_fn(unquoted: &str) -> bool {
+    let mut start = 0;
+    while let Some(rel) = unquoted[start..].find("files") {
+        let at = start + rel;
+        let end = at + "files".len();
+        let before_ok = unquoted[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+        if before_ok
+            && unquoted[end..]
+                .chars()
+                .find(|c| !(c.is_whitespace() || c.is_control()))
+                .is_some_and(|c| c == '(')
+        {
+            return true;
+        }
+        start = end;
+    }
+    false
+}
+
+fn check_strictly_read_only_sql(sql: &str) -> Result<(), String> {
+    if sql
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+    {
+        return Err(format!("Grafana QuestDB SQL contains control chars: {sql}"));
+    }
+    let trimmed = sql.trim();
+    let lower = trimmed.to_lowercase();
+    if !lower.starts_with("select ") {
+        return Err(format!("Grafana QuestDB SQL must start with SELECT: {sql}"));
+    }
+    if lower.contains("--") || lower.contains("/*") {
+        return Err(format!(
+            "Grafana QuestDB SQL must not contain SQL comments: {sql}"
+        ));
+    }
+    let without_trailing_semi = lower.strip_suffix(';').unwrap_or(&lower).trim_end();
+    if without_trailing_semi.contains(';') {
+        return Err(format!(
+            "Grafana QuestDB SQL must be a single statement (no internal semicolons): {sql}"
+        ));
+    }
+    let Some(unquoted) = strip_single_quoted_literals(without_trailing_semi) else {
+        return Err(format!(
+            "Grafana QuestDB SQL contains unterminated quotes, backticks, or dollar quotes: {sql}"
+        ));
+    };
+    if calls_files_table_fn(&unquoted) {
+        return Err(format!(
+            "Grafana QuestDB SQL must not invoke QuestDB files(...) table function: {sql}"
+        ));
+    }
+    // Core SQL DML/DDL mutators (`SQL_BANNED[..16]`) are fail-closed even inside
+    // single-quoted literals; operational QuestDB keywords (`SQL_BANNED[16..]`)
+    // are scanned outside single-quoted literals (exact parity with `sql_gate.rs`).
+    for word in without_trailing_semi
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty())
+    {
+        if SQL_BANNED[..16].contains(&word) {
+            return Err(format!(
+                "Grafana QuestDB SQL contains forbidden core mutator keyword `{word}`: {sql}"
+            ));
+        }
+    }
+    for word in unquoted
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty())
+    {
+        if SQL_BANNED.contains(&word) {
+            return Err(format!(
+                "Grafana QuestDB SQL contains forbidden non-read-only keyword `{word}`: {sql}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn assert_strictly_read_only_sql(sql: &str) {
+    if let Err(msg) = check_strictly_read_only_sql(sql) {
+        panic!("{msg}");
+    }
+}
+
+#[test]
+fn test_wave43_grafana_covers_all_52_active_live_questdb_tables_read_only() {
+    let root = workspace_root();
+    let dash_path = root.join("deploy/grafana-cloud/tickvault-operator-dashboard.json");
+    let raw = std::fs::read_to_string(&dash_path)
+        .unwrap_or_else(|e| panic!("missing {}: {e}", dash_path.display()));
+    let dash: serde_json::Value =
+        serde_json::from_str(&raw).expect("tickvault-operator-dashboard.json must be valid JSON");
+    let panels = dash["panels"]
+        .as_array()
+        .expect("dashboard must contain panels array");
+
+    // All 52 active LIVE QuestDB tables (15 pre-Wave-43 + 37 Wave-43 expansion).
+    const ACTIVE_LIVE_TABLES_52: [&str; 52] = [
+        // 15 previously monitored tables
+        "ticks",
+        "tick_quotes",
+        "cas_snapshots",
+        "cas_session_audit",
+        "live_order_events",
+        "live_fill_report_daily",
+        "order_leg_pnl",
+        "hot_path_latency_minute",
+        "host_capacity_minute",
+        "premarket_checks",
+        "option_pcr_1m",
+        "contract_quality_daily",
+        "market_halt_events",
+        "strategy_trades",
+        "token_event_audit",
+        // Group A (11)
+        "market_depth_book",
+        "option_greeks_1m",
+        "feed_aux_packets",
+        "candles_1s",
+        "candles_1m",
+        "candles_3m",
+        "candles_5m",
+        "candles_10m",
+        "candles_15m",
+        "candles_30m",
+        "candles_60m",
+        // Group B (7)
+        "tick_conservation_audit",
+        "dhan_live_crossverify_daily",
+        "dhan_live_crossverify_cell_audit",
+        "dhan_rest_1m_tape",
+        "tf_consistency_audit",
+        "expiry_scope_audit",
+        "instrument_coverage_daily",
+        // Group C (8)
+        "feed_scoreboard_daily",
+        "feed_coverage_daily",
+        "feed_episode_audit",
+        "ws_connection_daily",
+        "ws_event_audit",
+        "feed_gap_audit",
+        "feed_unreadable_frames",
+        "contract_holes",
+        // Group D (5)
+        "order_audit",
+        "pnl_audit",
+        "order_update_events",
+        "position_update_events",
+        "strategy_bar_values",
+        // Group E (6)
+        "capacity_verdict_daily",
+        "network_rtt_session",
+        "table_storage_daily",
+        "partition_archive_audit",
+        "index_constituency",
+        "index_membership_changes",
+    ];
+
+    let unique_expected: HashSet<&str> = ACTIVE_LIVE_TABLES_52.iter().copied().collect();
+    assert_eq!(
+        unique_expected.len(),
+        52,
+        "ACTIVE_LIVE_TABLES_52 must list 52 distinct active live tables"
+    );
+
+    // Real storage schemas for all 37 newly added tables (parsed directly from crates/storage/src).
+    let mut wave43_schemas: Vec<(&str, &str, HashSet<String>)> = Vec::new();
+    for (table, path, const_name, min_cols) in [
+        (
+            "market_depth_book",
+            "crates/storage/src/depth_persistence.rs",
+            "const MARKET_DEPTH_BOOK_COLUMNS",
+            10,
+        ),
+        (
+            "option_greeks_1m",
+            "crates/storage/src/option_greeks_persistence.rs",
+            "const OPTION_GREEKS_COLUMNS",
+            18,
+        ),
+        (
+            "feed_aux_packets",
+            "crates/storage/src/feed_aux_persistence.rs",
+            "const FEED_AUX_COLUMNS",
+            18,
+        ),
+        (
+            "candles_1s",
+            "crates/storage/src/shadow_persistence.rs",
+            "const CANDLE_SELF_HEAL_COLUMNS",
+            18,
+        ),
+        (
+            "candles_1m",
+            "crates/storage/src/shadow_persistence.rs",
+            "const CANDLE_SELF_HEAL_COLUMNS",
+            18,
+        ),
+        (
+            "candles_3m",
+            "crates/storage/src/shadow_persistence.rs",
+            "const CANDLE_SELF_HEAL_COLUMNS",
+            18,
+        ),
+        (
+            "candles_5m",
+            "crates/storage/src/shadow_persistence.rs",
+            "const CANDLE_SELF_HEAL_COLUMNS",
+            18,
+        ),
+        (
+            "candles_10m",
+            "crates/storage/src/shadow_persistence.rs",
+            "const CANDLE_SELF_HEAL_COLUMNS",
+            18,
+        ),
+        (
+            "candles_15m",
+            "crates/storage/src/shadow_persistence.rs",
+            "const CANDLE_SELF_HEAL_COLUMNS",
+            18,
+        ),
+        (
+            "candles_30m",
+            "crates/storage/src/shadow_persistence.rs",
+            "const CANDLE_SELF_HEAL_COLUMNS",
+            18,
+        ),
+        (
+            "candles_60m",
+            "crates/storage/src/shadow_persistence.rs",
+            "const CANDLE_SELF_HEAL_COLUMNS",
+            18,
+        ),
+        (
+            "tick_conservation_audit",
+            "crates/storage/src/tick_conservation_audit_persistence.rs",
+            "const TICK_CONSERVATION_AUDIT_COLUMNS",
+            18,
+        ),
+        (
+            "dhan_live_crossverify_daily",
+            "crates/storage/src/dhan_live_crossverify_persistence.rs",
+            "const DAILY_COLUMNS",
+            30,
+        ),
+        (
+            "dhan_live_crossverify_cell_audit",
+            "crates/storage/src/dhan_live_crossverify_persistence.rs",
+            "const CELL_AUDIT_COLUMNS",
+            12,
+        ),
+        (
+            "dhan_rest_1m_tape",
+            "crates/storage/src/dhan_live_crossverify_persistence.rs",
+            "const REST_1M_TAPE_COLUMNS",
+            11,
+        ),
+        (
+            "expiry_scope_audit",
+            "crates/storage/src/expiry_scope_audit_persistence.rs",
+            "const EXPIRY_SCOPE_AUDIT_COLUMNS",
+            15,
+        ),
+        (
+            "instrument_coverage_daily",
+            "crates/storage/src/instrument_coverage_persistence.rs",
+            "const INSTRUMENT_COVERAGE_COLUMNS",
+            16,
+        ),
+        (
+            "ws_connection_daily",
+            "crates/storage/src/ws_connection_daily_persistence.rs",
+            "const WS_CONNECTION_DAILY_COLUMNS",
+            20,
+        ),
+        (
+            "feed_gap_audit",
+            "crates/storage/src/feed_gap_audit_persistence.rs",
+            "const FEED_GAP_AUDIT_COLUMNS",
+            12,
+        ),
+        (
+            "feed_unreadable_frames",
+            "crates/storage/src/feed_unreadable_frames_persistence.rs",
+            "const FEED_UNREADABLE_FRAMES_COLUMNS",
+            9,
+        ),
+        (
+            "contract_holes",
+            "crates/storage/src/contract_quality_persistence.rs",
+            "const CONTRACT_HOLES_COLUMNS",
+            12,
+        ),
+        (
+            "order_update_events",
+            "crates/storage/src/order_update_events_persistence.rs",
+            "const ORDER_UPDATE_EVENTS_COLUMNS",
+            40,
+        ),
+        (
+            "position_update_events",
+            "crates/storage/src/position_update_events_persistence.rs",
+            "const POSITION_UPDATE_EVENTS_COLUMNS",
+            25,
+        ),
+        (
+            "strategy_bar_values",
+            "crates/storage/src/strategy_diary_persistence.rs",
+            "const STRATEGY_BAR_VALUES_COLUMNS",
+            10,
+        ),
+        (
+            "capacity_verdict_daily",
+            "crates/storage/src/host_capacity_minute.rs",
+            "const CAPACITY_VERDICT_DAILY_COLUMNS",
+            18,
+        ),
+        (
+            "network_rtt_session",
+            "crates/storage/src/network_rtt_session_persistence.rs",
+            "const NETWORK_RTT_SESSION_COLUMNS",
+            9,
+        ),
+        (
+            "table_storage_daily",
+            "crates/storage/src/table_storage_probe.rs",
+            "const TABLE_STORAGE_DAILY_COLUMNS",
+            6,
+        ),
+        (
+            "index_membership_changes",
+            "crates/storage/src/index_membership_changes_persistence.rs",
+            "const INDEX_MEMBERSHIP_CHANGES_COLUMNS",
+            12,
+        ),
+    ] {
+        let mut cols = parse_schema_columns(&root, path, const_name, min_cols);
+        cols.insert("ts".to_owned());
+        wave43_schemas.push((table, const_name, cols));
+    }
+
+    wave43_schemas.push((
+        "index_constituency",
+        "INDEX_CONSTITUENCY_COLUMNS",
+        parse_str_slice_columns(
+            &root,
+            "crates/storage/src/index_constituency_persistence.rs",
+            "const INDEX_CONSTITUENCY_COLUMNS",
+            12,
+        ),
+    ));
+
+    for (table, path, fn_marker, min_cols) in [
+        (
+            "tf_consistency_audit",
+            "crates/storage/src/tf_consistency_audit_persistence.rs",
+            "fn tf_consistency_audit_create_ddl",
+            16,
+        ),
+        (
+            "feed_scoreboard_daily",
+            "crates/storage/src/feed_scoreboard_persistence.rs",
+            "fn feed_scoreboard_daily_create_ddl",
+            25,
+        ),
+        (
+            "feed_coverage_daily",
+            "crates/storage/src/feed_scoreboard_persistence.rs",
+            "fn feed_coverage_daily_create_ddl",
+            12,
+        ),
+        (
+            "feed_episode_audit",
+            "crates/storage/src/feed_episode_audit_persistence.rs",
+            "fn feed_episode_audit_create_ddl",
+            14,
+        ),
+        (
+            "ws_event_audit",
+            "crates/storage/src/ws_event_audit_persistence.rs",
+            "fn ws_event_audit_create_ddl",
+            18,
+        ),
+        (
+            "order_audit",
+            "crates/storage/src/order_audit_persistence.rs",
+            "fn order_audit_create_ddl",
+            15,
+        ),
+        (
+            "pnl_audit",
+            "crates/storage/src/pnl_audit_persistence.rs",
+            "fn pnl_audit_create_ddl",
+            12,
+        ),
+        (
+            "partition_archive_audit",
+            "crates/storage/src/partition_archive.rs",
+            "fn partition_archive_audit_create_ddl",
+            10,
+        ),
+    ] {
+        let cols = parse_create_ddl_columns(&root, path, fn_marker, min_cols);
+        wave43_schemas.push((table, fn_marker, cols));
+    }
+    assert_eq!(
+        wave43_schemas.len(),
+        37,
+        "must verify schemas for all 37 newly added tables"
+    );
+
+    // Wave-43 rows must stay collapsed with child panels nested inside `row.panels`
+    // so Grafana defers executing all 37 Wave-43 queries until expanded (protecting
+    // 2-vCPU QuestDB from 57 concurrent queries every 30s).
+    let expected_collapsed_rows: HashSet<i64> = HashSet::from([40, 46, 54, 63, 69]);
+    let mut observed_collapsed_rows: HashSet<i64> = HashSet::new();
+    for top in panels {
+        let id = top["id"].as_i64().expect("panel id");
+        if id >= 40 {
+            assert!(
+                expected_collapsed_rows.contains(&id),
+                "Wave-43 panel {id} must be nested inside a collapsed Wave-43 row, not top-level"
+            );
+            assert_eq!(
+                top.get("type").and_then(serde_json::Value::as_str),
+                Some("row"),
+                "top-level Wave-43 panel {id} must be a row"
+            );
+            assert_eq!(
+                top.get("collapsed").and_then(serde_json::Value::as_bool),
+                Some(true),
+                "Wave-43 row {id} must have collapsed=true"
+            );
+            let nested = top
+                .get("panels")
+                .and_then(serde_json::Value::as_array)
+                .expect("collapsed Wave-43 row must contain nested panels array");
+            assert!(
+                !nested.is_empty(),
+                "collapsed Wave-43 row {id} must nest its child panels inside `panels`"
+            );
+            observed_collapsed_rows.insert(id);
+        }
+    }
+    assert_eq!(
+        observed_collapsed_rows, expected_collapsed_rows,
+        "all 5 Wave-43 rows (40, 46, 54, 63, 69) must exist at top level with collapsed=true"
+    );
+
+    let all_panels = collect_all_panels(panels);
+    let hot_bounded_panels: HashSet<i64> = HashSet::from([41, 42, 43, 44, 45]);
+    let sparse_30d_bounded_panels: HashSet<i64> =
+        HashSet::from([49, 60, 61, 62, 64, 66, 67, 68, 72]);
+    let mut covered_tables: HashSet<String> = HashSet::new();
+    let mut wave43_tables_verified: HashSet<String> = HashSet::new();
+    let mut concat_candle_panels_checked: HashSet<i64> = HashSet::new();
+
+    for panel in &all_panels {
+        let id = panel["id"].as_i64().expect("panel id");
+        let panel_type = panel["type"].as_str().unwrap_or("");
+        if id >= 40 && panel_type != "row" {
+            assert_eq!(
+                panel
+                    .pointer("/datasource/type")
+                    .and_then(serde_json::Value::as_str),
+                Some("grafana-postgresql-datasource"),
+                "Wave-43 panel {id} must use $0 QuestDB PDC datasource"
+            );
+            assert_eq!(
+                panel
+                    .pointer("/datasource/uid")
+                    .and_then(serde_json::Value::as_str),
+                Some("${DS_QUESTDB}"),
+                "Wave-43 panel {id} must use ${{DS_QUESTDB}}"
+            );
+        }
+        if matches!(id, 44 | 45) {
+            let has_concat = panel
+                .get("transformations")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|txs| {
+                    txs.iter().any(|t| {
+                        t.get("id").and_then(serde_json::Value::as_str) == Some("concatenate")
+                            && t.get("options").is_some_and(serde_json::Value::is_object)
+                    })
+                });
+            assert!(
+                has_concat,
+                "multi-target candle Table panel {id} must carry concatenate transformation so all 4 timeframes display together"
+            );
+            concat_candle_panels_checked.insert(id);
+        }
+        let Some(targets) = panel.get("targets").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        for target in targets {
+            if id >= 40 {
+                assert!(
+                    target.get("metricName").is_none(),
+                    "Wave-43 panel {id} must NOT add any CloudWatch metric target ($0 PDC only)"
+                );
+            }
+            let Some(sql) = target.get("rawSql").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            assert_strictly_read_only_sql(sql);
+            assert_eq!(
+                panel
+                    .pointer("/datasource/type")
+                    .and_then(serde_json::Value::as_str),
+                Some("grafana-postgresql-datasource"),
+                "SQL panel {id} must use grafana-postgresql-datasource"
+            );
+            if id >= 40 {
+                assert!(
+                    sql.to_ascii_uppercase().contains(" LIMIT "),
+                    "Wave-43 panel {id} SQL must carry an explicit LIMIT cap: {sql}"
+                );
+            }
+            if hot_bounded_panels.contains(&id) {
+                assert!(
+                    sql.contains("WHERE ts >= date_trunc('day', dateadd('m', 330, now()))")
+                        || sql.contains("WHERE ts >= dateadd('d', -2, dateadd('m', 330, now()))"),
+                    "hot Wave-43 panel {id} must bound designated `ts` scan: {sql}"
+                );
+            }
+            if sparse_30d_bounded_panels.contains(&id) {
+                assert!(
+                    sql.contains("WHERE ts >= dateadd('d', -30, dateadd('m', 330, now()))"),
+                    "Wave-43 panel {id} must bound designated `ts` to 30 days to avoid full-table sort/scan: {sql}"
+                );
+            }
+            if let Some(table) = extract_from_table_name(sql) {
+                covered_tables.insert(table.to_owned());
+                if table == "index_constituency" {
+                    assert!(
+                        !sql.to_ascii_lowercase().contains("where ts"),
+                        "index_constituency has pinned epoch-0 ts and must NOT filter `WHERE ts`: {sql}"
+                    );
+                }
+                if let Some((_, schema_name, schema_cols)) =
+                    wave43_schemas.iter().find(|(t, _, _)| *t == table)
+                {
+                    verify_table_sql_columns(sql, table, schema_name, schema_cols);
+                    wave43_tables_verified.insert(table.to_owned());
+                }
+            }
+        }
+    }
+
+    assert_eq!(
+        concat_candle_panels_checked,
+        HashSet::from([44, 45]),
+        "both multi-target candle panels (44 and 45) must be verified for concatenate transformation"
+    );
+
+    let missing: Vec<&str> = ACTIVE_LIVE_TABLES_52
+        .iter()
+        .copied()
+        .filter(|t| !covered_tables.contains(*t))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "Grafana operator dashboard is missing active LIVE QuestDB tables ({}/52 covered): {missing:?}",
+        52 - missing.len()
+    );
+    assert_eq!(
+        wave43_tables_verified.len(),
+        37,
+        "all 37 newly added Wave-43 tables must pass storage-schema column verification (verified {})",
+        wave43_tables_verified.len()
+    );
+}
+
+#[test]
+fn test_grafana_sql_guard_synced_with_sql_gate_and_rejects_banned_and_files() {
+    let root = workspace_root();
+    let gate_banned = parse_str_slice_columns(
+        &root,
+        "crates/tickvault-logs-mcp/src/sql_gate.rs",
+        "pub const SQL_BANNED",
+        31,
+    );
+    let local_banned: HashSet<String> = SQL_BANNED.iter().map(|s| (*s).to_owned()).collect();
+    assert_eq!(
+        local_banned, gate_banned,
+        "grafana_dashboard_wiring::SQL_BANNED drifted from crates/tickvault-logs-mcp/src/sql_gate.rs::SQL_BANNED"
+    );
+
+    for kw in SQL_BANNED {
+        let probe = format!("SELECT {kw} FROM ticks LIMIT 1;");
+        assert!(
+            check_strictly_read_only_sql(&probe).is_err(),
+            "check_strictly_read_only_sql must reject SQL_BANNED keyword `{kw}`"
+        );
+    }
+    for files_probe in [
+        "SELECT * FROM files('/') LIMIT 1;",
+        "SELECT * FROM FILES ('/etc') LIMIT 1;",
+        "SELECT * FROM \"files\"('/') LIMIT 1;",
+        "SELECT 1; DROP TABLE ticks;",
+        "SELECT 1 -- comment",
+        "SELECT 1 /* comment */",
+        "SELECT 1 FROM ticks WHERE x = `y`",
+        "SELECT $$drop$$ FROM ticks",
+        "SHOW TABLES",
+    ] {
+        assert!(
+            check_strictly_read_only_sql(files_probe).is_err(),
+            "check_strictly_read_only_sql must reject `{files_probe}`"
+        );
+    }
+    assert!(
+        check_strictly_read_only_sql(
+            "SELECT ts, state FROM market_halt_events WHERE state = 'resume' LIMIT 10;"
+        )
+        .is_ok(),
+        "valid read-only SELECT with quoted operational literal must be accepted"
     );
 }

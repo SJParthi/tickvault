@@ -1753,7 +1753,7 @@ impl MultiTfAggregator {
         // APPROVED: explicit comparison avoids `.contains()` O(1) scanner false positive.
         #[allow(clippy::manual_range_contains)]
         let price_is_corrupt = !p.is_finite() || p < 0.0 || p > MAX_PLAUSIBLE_LTP;
-        if tick.exchange_timestamp == 0 && tick.received_at_nanos != 0 {
+        if tick.exchange_timestamp == 0 && receipt_ist_secs(tick.received_at_nanos).is_some() {
             if price_is_corrupt {
                 crate::candles::fold_counters::fold_counters()
                     .tick_refused_price
@@ -1824,7 +1824,7 @@ impl MultiTfAggregator {
             //
             // So the 2026-08-25 garbage-partition regression stays closed: the
             // fold keeps the row precisely when the writer can stamp it safely.
-            if tick.received_at_nanos != 0 {
+            if receipt_ist_secs(tick.received_at_nanos).is_some() {
                 if price_is_corrupt {
                     crate::candles::fold_counters::fold_counters()
                         .tick_refused_price
@@ -3278,6 +3278,7 @@ impl MultiTfAggregator {
             // unseeded; clearing the trade time too means a stale value can
             // never be what makes a new day's first packet read as a repeat.
             slot.last_trade_ts = 0;
+            slot.widen_memo = WidenMemo::new();
             // MERGE RESOLUTION 2026-08-25 — both branches found this same
             // day-boundary defect and reset the baseline; main's version is
             // kept and this branch's duplicate assignment is removed.
@@ -3757,12 +3758,18 @@ pub const DEFAULT_CATCH_UP_MARGIN_SECS: u32 = 240;
 
 /// The receipt time of a tick in IST fold seconds, or `None` when the tick
 /// carries no plausible receipt (legacy WAL records). O(1).
+// APPROVED: explicit comparison avoids `.contains()` O(1) scanner false positive.
+#[allow(clippy::manual_range_contains)]
 fn receipt_ist_secs(received_at_nanos: i64) -> Option<u32> {
     received_at_nanos
         .checked_div(1_000_000_000)
         .and_then(|secs| secs.checked_add(crate::candles::tf_index::IST_UTC_OFFSET_SECS))
         .and_then(|secs| u32::try_from(secs).ok())
-        .filter(|_| received_at_nanos > 0)
+        .filter(|&secs| {
+            received_at_nanos > 0
+                && secs >= MIN_PLAUSIBLE_EXCHANGE_TS_SECS
+                && secs <= MAX_PLAUSIBLE_EXCHANGE_TS_SECS
+        })
 }
 
 impl InstrumentSlot {

@@ -1791,10 +1791,11 @@ fn apply_fill(
     // ceiling, which stops the inflow. `can_admit_sid` still bounds the
     // tripwire, whose growth axis is different (every cadence-fetched contract
     // id, fill or no fill).
-    *book
+    let mirror_entry = book
         .mirror
         .entry((fill.security_id, fill_segment))
-        .or_insert(0) += i64::from(fill.fill_lots);
+        .or_insert(0);
+    *mirror_entry = mirror_entry.saturating_add(i64::from(fill.fill_lots));
     // Literal labels on both arms: a non-literal label value sends the macro
     // down its allocating arm (a label `Vec` per fill, 2026-10-30). Same
     // metric name and labels as before.
@@ -1896,9 +1897,21 @@ fn apply_safety_boot_outcome(
                         .or_insert(0);
                     *entry = entry.saturating_add(signed);
                 }
-                for key in risk.position_keys() {
+                // Compute baseline over `risk.position_keys() ∪ active_fold.keys()`
+                // so a flat position (absent from `risk.position_keys()`) with an
+                // active partially-filled order gets `baseline = -active_lots`
+                // instead of a permanent false `BooksDisagree`.
+                let mut baseline_keys: Vec<(u64, ExchangeSegment)> = risk.position_keys().collect();
+                for &key in active_fold.keys() {
+                    if !baseline_keys.contains(&key) {
+                        baseline_keys.push(key);
+                    }
+                }
+                for key in baseline_keys {
                     let net = i64::from(risk.net_lots_for_in_segment(key.0, key.1));
-                    book.mirror.insert(key, net);
+                    if risk.position_in_segment(key.0, key.1).is_some() {
+                        book.mirror.insert(key, net);
+                    }
                     if net != 0 {
                         book.held.note_restored(key);
                     }
@@ -2472,13 +2485,17 @@ async fn run_order_runtime(
 
                 // New risk waits while a held position has no fresh price or
                 // the books disagree; what shrinks a position passes.
+                let now_mono = std::time::Instant::now();
                 book.held.refresh(
                     &risk,
-                    now_utc,
+                    now_mono,
                     book_watch::prices_expected(&ctx.calendar, now_utc, secs_of_day),
                 );
                 risk.set_entry_block(book.held.entry_block());
-                if book.held.checkpoint_due(risk.open_position_count() > 0, now_utc) {
+                if book
+                    .held
+                    .checkpoint_due(risk.open_position_count() > 0, now_mono)
+                {
                     // Prices do not move the revision: ask for a write, so a
                     // restart reads back a price at most a minute old.
                     last_persisted_rev.0 = u64::MAX;
@@ -2505,7 +2522,9 @@ async fn run_order_runtime(
                 // LF-6b: paper exits a rate or budget gate refused, sent
                 // again (O(1) when none wait).
                 live_fill_arm::retry_live_fill_exits(&mut oms, &mut risk, &mut book, &ctx).await;
-                square_off.tick(&mut oms, &mut risk, &mut book, &ctx, now_utc).await;
+                square_off
+                    .tick_at(&mut oms, &mut risk, &mut book, &ctx, now_utc, now_mono)
+                    .await;
 
                 // Placement-duration buckets to `/metrics` (cold, O(14) loads, a
                 // no-op when nothing was placed this second).
@@ -2730,20 +2749,24 @@ async fn process_mark(
         return;
     }
     risk.update_market_price_in_segment(mark.security_id, mark_segment, price);
-    if has_position && risk.last_mark_in_segment(mark.security_id, mark_segment) == Some(price) {
+    let mark_accepted = risk.last_mark_in_segment(mark.security_id, mark_segment) == Some(price);
+    if has_position && mark_accepted {
         book.held.note_price(
             (mark.security_id, mark_segment),
             chrono::Utc::now().timestamp(),
+            std::time::Instant::now(),
         );
     }
-    emit_leg_pnl(
-        leg_pnl_tx,
-        risk,
-        mark.security_id,
-        mark.segment_code,
-        LegPnlKind::Mark,
-        price,
-    );
+    if mark_accepted {
+        emit_leg_pnl(
+            leg_pnl_tx,
+            risk,
+            mark.security_id,
+            mark.segment_code,
+            LegPnlKind::Mark,
+            price,
+        );
+    }
 
     // Next-mark paper filler (F12 fill-once: the pending index holds
     // non-terminal PAPER orders only, and a filled order goes terminal
@@ -5529,6 +5552,25 @@ mod tests {
         assert!(
             rx.try_recv().is_err(),
             "non-FNO mark must not emit a leg P&L row"
+        );
+        process_mark(
+            &mut oms,
+            &mut risk,
+            &mut book,
+            &mut self_test,
+            &ctx,
+            MarkUpdate {
+                security_id: 901,
+                segment_code: 2,
+                price: RiskEngine::MAX_PLAUSIBLE_MARK_PRICE + 1.0,
+            },
+            false,
+            Some(&tx),
+        )
+        .await;
+        assert!(
+            rx.try_recv().is_err(),
+            "implausible mark price rejected by RiskEngine must not emit a leg P&L row"
         );
     }
 

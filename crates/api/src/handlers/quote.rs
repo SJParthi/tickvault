@@ -287,12 +287,18 @@ enum QueryFailure {
     NoAnswer,
 }
 
+/// Bounded cap for QuestDB HTTP 400 error JSON bodies when checking for
+/// `"table does not exist"` (64 KiB, well below the 4 MiB dataset cap).
+const QUESTDB_ERROR_BODY_MAX_BYTES: usize = 64 * 1024;
+
 /// Queries QuestDB for the latest tick of `security_id`, one row per segment
 /// (or only `segment_code`'s row when given).
 ///
 /// An error when the request failed or the answer was not a well-formed
 /// dataset (any malformed row fails the whole answer, as one bad row is not
 /// evidence about the others). `Ok(empty)` when QuestDB answered with no row.
+/// Non-200/non-400 HTTP statuses (5xx, 401, 403, 429, etc.) fail closed
+/// immediately with [`QueryFailure::NoAnswer`] without buffering the body.
 async fn query_latest_ticks(
     client: &reqwest::Client,
     base_url: &str,
@@ -308,6 +314,24 @@ async fn query_latest_ticks(
         .send()
         .await
         .map_err(|_| QueryFailure::NoAnswer)?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::BAD_REQUEST {
+        let body = crate::response_cache::read_json_capped(resp, QUESTDB_ERROR_BODY_MAX_BYTES)
+            .await
+            .ok_or(QueryFailure::NoAnswer)?;
+        return if body
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|error| error.contains("table does not exist"))
+        {
+            Err(QueryFailure::NoTable)
+        } else {
+            Err(QueryFailure::NoAnswer)
+        };
+    }
+    if status != reqwest::StatusCode::OK {
+        return Err(QueryFailure::NoAnswer);
+    }
     let body = crate::response_cache::read_json_capped(
         resp,
         crate::response_cache::MAX_QUESTDB_EXEC_JSON_BYTES,
@@ -317,7 +341,7 @@ async fn query_latest_ticks(
     if body
         .get("error")
         .and_then(serde_json::Value::as_str)
-        .is_some_and(|error| error.contains("does not exist"))
+        .is_some_and(|error| error.contains("table does not exist"))
     {
         return Err(QueryFailure::NoTable);
     }
@@ -1485,5 +1509,70 @@ mod tests {
             .await
             .into_response();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_wave43_query_latest_ticks_fails_closed_on_5xx_401_403_429() {
+        let client = reqwest::Client::new();
+        for status_line in [
+            "401 Unauthorized",
+            "403 Forbidden",
+            "429 Too Many Requests",
+            "500 Internal Server Error",
+            "502 Bad Gateway",
+            "503 Service Unavailable",
+        ] {
+            // Even when a hostile/misconfigured proxy returns a "does not exist"
+            // string on a non-400 status, query_latest_ticks MUST fail closed with
+            // NoAnswer immediately without buffering the body or returning NoTable.
+            let base_url = start_status_mock_server(
+                status_line,
+                r#"{"error":"table does not exist [table=ticks]"}"#,
+            )
+            .await;
+            let err = query_latest_ticks(&client, &base_url, 27, None)
+                .await
+                .expect_err("non-200/non-400 status must fail closed");
+            assert_eq!(
+                err,
+                QueryFailure::NoAnswer,
+                "status `{status_line}` must map to NoAnswer, never NoTable"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_query_latest_ticks_only_treats_table_does_not_exist_as_no_table() {
+        let client = reqwest::Client::new();
+        for status_line in ["400 Bad Request", "200 OK"] {
+            for non_table_err in [
+                r#"{"error":"column does not exist [column=ltp]"}"#,
+                r#"{"error":"partition does not exist [partition=2026-12-26]"}"#,
+                r#"{"error":"function does not exist [name=dateadd]"}"#,
+            ] {
+                let base_url = start_status_mock_server(status_line, non_table_err).await;
+                let err = query_latest_ticks(&client, &base_url, 27, None)
+                    .await
+                    .expect_err("non-table error must fail");
+                assert_eq!(
+                    err,
+                    QueryFailure::NoAnswer,
+                    "{status_line} `{non_table_err}` must map to NoAnswer, not NoTable"
+                );
+            }
+            let base_url = start_status_mock_server(
+                status_line,
+                r#"{"error":"table does not exist [table=ticks]"}"#,
+            )
+            .await;
+            let err = query_latest_ticks(&client, &base_url, 27, None)
+                .await
+                .expect_err("missing table error must fail");
+            assert_eq!(
+                err,
+                QueryFailure::NoTable,
+                "{status_line} missing table must still map to NoTable"
+            );
+        }
     }
 }

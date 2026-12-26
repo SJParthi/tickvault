@@ -13,10 +13,15 @@ use std::path::PathBuf;
 
 /// `(file under the workspace root, wrapped call that must be present)`.
 const WRAPPED: &[(&str, &str)] = &[
-    // Every 60 s: `statvfs` can hang on a wedged disk.
+    // Every 60 s: `statvfs` can hang on a wedged disk — wrapped in a bounded
+    // `spawn_blocking` timeout via `probe_disk_bounded`.
     (
         "crates/app/src/disk_pressure_boot.rs",
-        "tokio::task::spawn_blocking(move || probe_disk_free_bytes(&probe_dir))",
+        "probe_disk_bounded(move || probe_disk_free_bytes(&probe_dir))",
+    ),
+    (
+        "crates/app/src/disk_pressure_boot.rs",
+        "tokio::time::timeout(timeout, tokio::task::spawn_blocking(probe))",
     ),
     // Attach retry loop (15 s / 60 s) while the main feed is live.
     (
@@ -88,11 +93,11 @@ const WRAPPED: &[(&str, &str)] = &[
     // partition export under disk pressure.
     (
         "crates/storage/src/audit_spill.rs",
-        "crate::off_worker::off_worker(|| list_spill_files(&dir))",
+        "crate::off_worker::off_worker(move || { quarantine_stale_tmp_files(&dir_for_scan, table); list_spill_files(&dir_for_scan) })",
     ),
     (
         "crates/storage/src/audit_spill.rs",
-        "crate::off_worker::off_worker(|| oldest_spill_age_secs(&dir, now_nanos))",
+        "crate::off_worker::off_worker(|| { let oldest_nanos =",
     ),
     (
         "crates/storage/src/oom_monitor.rs",

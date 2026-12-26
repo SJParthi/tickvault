@@ -1443,6 +1443,837 @@
           "refId": "A"
         }
       ]
+    },
+    {
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 103
+      },
+      "id": 40,
+      "title": "Live Market Data \u2014 Depth, Greeks, Aux & Candles 1s\u201360m (QuestDB Read-Only SELECT via PDC)",
+      "type": "row",
+      "panels": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_QUESTDB}"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 104
+          },
+          "id": 41,
+          "title": "Order Book Depth Snapshots (market_depth_book, Read-Only)",
+          "type": "table",
+          "targets": [
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT dateadd('m', -330, ts) AS snap_at, feed, segment, security_id, contract, depth_kind, side, levels, capture_seq FROM market_depth_book WHERE ts >= dateadd('d', -2, dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 50;",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_QUESTDB}"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 104
+          },
+          "id": 42,
+          "title": "Option Greeks & IV per Minute (option_greeks_1m, Read-Only)",
+          "type": "table",
+          "targets": [
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT dateadd('m', -330, ts) AS minute_at, feed, segment, security_id, contract, steps_from_money, price_from, why_none, price_paise, spot_paise, implied_volatility, delta, gamma, theta_per_day, vega_per_vol_point, rho_per_rate_point FROM option_greeks_1m WHERE ts >= dateadd('d', -2, dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 100;",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_QUESTDB}"
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 24,
+            "x": 0,
+            "y": 111
+          },
+          "id": 43,
+          "title": "Auxiliary Feed Packets \u2014 OI, Prev Close, Status & Disconnects (feed_aux_packets, Read-Only)",
+          "type": "table",
+          "targets": [
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT dateadd('m', -330, ts) AS packet_at, feed, segment, kind, security_id, contract, oi, prev_close, prev_oi, ltp, volume, reason_code, capture_seq FROM feed_aux_packets WHERE ts >= dateadd('d', -2, dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 100;",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_QUESTDB}"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 117
+          },
+          "id": 44,
+          "title": "Live Candles \u2014 1s, 1m, 3m, 5m Latest Sealed Bars (Read-Only)",
+          "type": "table",
+          "transformations": [
+            {
+              "id": "concatenate",
+              "options": {}
+            }
+          ],
+          "targets": [
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT '1s' AS tf, dateadd('m', -330, ts) AS bar_at, feed, segment, security_id, contract, open, high, low, close, volume, oi, tick_count, close_latency_ns FROM candles_1s WHERE ts >= dateadd('d', -2, dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 25;",
+              "refId": "A"
+            },
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT '1m' AS tf, dateadd('m', -330, ts) AS bar_at, feed, segment, security_id, contract, open, high, low, close, volume, oi, tick_count, close_latency_ns FROM candles_1m WHERE ts >= dateadd('d', -2, dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 25;",
+              "refId": "B"
+            },
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT '3m' AS tf, dateadd('m', -330, ts) AS bar_at, feed, segment, security_id, contract, open, high, low, close, volume, oi, tick_count, close_latency_ns FROM candles_3m WHERE ts >= dateadd('d', -2, dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 25;",
+              "refId": "C"
+            },
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT '5m' AS tf, dateadd('m', -330, ts) AS bar_at, feed, segment, security_id, contract, open, high, low, close, volume, oi, tick_count, close_latency_ns FROM candles_5m WHERE ts >= dateadd('d', -2, dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 25;",
+              "refId": "D"
+            }
+          ]
+        },
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_QUESTDB}"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 117
+          },
+          "id": 45,
+          "title": "Live Candles \u2014 10m, 15m, 30m, 60m Latest Sealed Bars (Read-Only)",
+          "type": "table",
+          "transformations": [
+            {
+              "id": "concatenate",
+              "options": {}
+            }
+          ],
+          "targets": [
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT '10m' AS tf, dateadd('m', -330, ts) AS bar_at, feed, segment, security_id, contract, open, high, low, close, volume, oi, tick_count, close_latency_ns FROM candles_10m WHERE ts >= dateadd('d', -2, dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 25;",
+              "refId": "A"
+            },
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT '15m' AS tf, dateadd('m', -330, ts) AS bar_at, feed, segment, security_id, contract, open, high, low, close, volume, oi, tick_count, close_latency_ns FROM candles_15m WHERE ts >= dateadd('d', -2, dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 25;",
+              "refId": "B"
+            },
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT '30m' AS tf, dateadd('m', -330, ts) AS bar_at, feed, segment, security_id, contract, open, high, low, close, volume, oi, tick_count, close_latency_ns FROM candles_30m WHERE ts >= dateadd('d', -2, dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 25;",
+              "refId": "C"
+            },
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT '60m' AS tf, dateadd('m', -330, ts) AS bar_at, feed, segment, security_id, contract, open, high, low, close, volume, oi, tick_count, close_latency_ns FROM candles_60m WHERE ts >= dateadd('d', -2, dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 25;",
+              "refId": "D"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 104
+      },
+      "id": 46,
+      "title": "Data Integrity \u2014 Conservation, Cross-Verify, TF Consistency & Coverage (QuestDB Read-Only SELECT via PDC)",
+      "type": "row",
+      "panels": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_QUESTDB}"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 105
+          },
+          "id": 47,
+          "title": "Daily Tick Conservation Audit (tick_conservation_audit, Read-Only)",
+          "type": "table",
+          "targets": [
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT to_str(trading_date_ist, 'yyyy-MM-dd') AS trading_date_ist, dateadd('m', -330, ts) AS checked_at, feed, verdict, reason, accepted_rows, db_tick_rows, not_landed_rows, shortfall, decode_messages, decode_unreadable, decode_bytes_lost FROM tick_conservation_audit ORDER BY ts DESC LIMIT 60;",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_QUESTDB}"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 105
+          },
+          "id": 48,
+          "title": "Dhan Live vs REST Daily Cross-Verify (dhan_live_crossverify_daily, Read-Only)",
+          "type": "table",
+          "targets": [
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT to_str(trading_date_ist, 'yyyy-MM-dd') AS trading_date_ist, feed, outcome, run_complete, instruments, minutes_compared, cells_diverged, cells_unexplained, missing_live, missing_live_traded, missing_rest, noise_p95_paise, volume_capture_p50_pct, missing_minutes_would_page FROM dhan_live_crossverify_daily ORDER BY ts DESC LIMIT 30;",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_QUESTDB}"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 112
+          },
+          "id": 49,
+          "title": "Dhan Cross-Verify Divergent Cells (dhan_live_crossverify_cell_audit, Read-Only)",
+          "type": "table",
+          "targets": [
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT to_str(trading_date_ist, 'yyyy-MM-dd') AS trading_date_ist, dateadd('m', -330, minute_ts_ist) AS minute_at, feed, segment, security_id, kind, field, live_value, rest_value, live_volume, rest_volume, diff_paise FROM dhan_live_crossverify_cell_audit WHERE ts >= dateadd('d', -30, dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 100;",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_QUESTDB}"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 112
+          },
+          "id": 50,
+          "title": "Dhan REST 1m Reference Tape (dhan_rest_1m_tape, Read-Only)",
+          "type": "table",
+          "targets": [
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT to_str(trading_date_ist, 'yyyy-MM-dd') AS trading_date_ist, dateadd('m', -330, ts) AS bar_at, feed, source, segment, security_id, instrument, open, high, low, close, volume FROM dhan_rest_1m_tape WHERE ts >= dateadd('d', -30, dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 100;",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_QUESTDB}"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 119
+          },
+          "id": 51,
+          "title": "Timeframe Consistency Audit (tf_consistency_audit, Read-Only)",
+          "type": "table",
+          "targets": [
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT to_str(trading_date_ist, 'yyyy-MM-dd') AS trading_date_ist, feed, category, run_status, tf, segment, security_id, field, stored_value, recomputed_value, stored_volume, recomputed_volume, instruments, buckets_compared, findings FROM tf_consistency_audit WHERE ts >= dateadd('d', -30, dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 100;",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_QUESTDB}"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 119
+          },
+          "id": 52,
+          "title": "Daily Expiry Scope & Closing Clock Audit (expiry_scope_audit, Read-Only)",
+          "type": "table",
+          "targets": [
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT to_str(trading_date_ist, 'yyyy-MM-dd') AS trading_date_ist, feed, verdict, reason, rows_read, contracts_checked, off_expiry, expired, unlabelled, unresolved, subscribe_refused, clock_verdict, clock_late_contracts, sample_offender FROM expiry_scope_audit ORDER BY ts DESC LIMIT 60;",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_QUESTDB}"
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 24,
+            "x": 0,
+            "y": 126
+          },
+          "id": 53,
+          "title": "Daily Instrument Coverage Report (instrument_coverage_daily, Read-Only)",
+          "type": "table",
+          "targets": [
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT to_str(trading_date_ist, 'yyyy-MM-dd') AS trading_date_ist, feed, scope, kind, underlying, segment, state, security_id, chosen, subscribed, not_subscribed, dropped, nothing_received, late, no_trade, unknown, detail FROM instrument_coverage_daily ORDER BY ts DESC LIMIT 100;",
+              "refId": "A"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 105
+      },
+      "id": 54,
+      "title": "Feed Scoreboard, WebSocket Lifecycle, Gaps & Holes (QuestDB Read-Only SELECT via PDC)",
+      "type": "row",
+      "panels": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_QUESTDB}"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 106
+          },
+          "id": 55,
+          "title": "Daily Feed Scoreboard (feed_scoreboard_daily, Read-Only)",
+          "type": "table",
+          "targets": [
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT to_str(trading_date_ist, 'yyyy-MM-dd') AS trading_date_ist, feed, outcome, ticks_captured, instruments_seen, covered_instrument_minutes, lag_p50_ms, lag_p99_ms, disconnects_market, reconnects, stalls, blame_broker, blame_ours, uptime_pct, partial_coverage FROM feed_scoreboard_daily ORDER BY ts DESC LIMIT 30;",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_QUESTDB}"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 106
+          },
+          "id": 56,
+          "title": "Per-Instrument Feed Coverage Daily (feed_coverage_daily, Read-Only)",
+          "type": "table",
+          "targets": [
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT to_str(trading_date_ist, 'yyyy-MM-dd') AS trading_date_ist, feed, exchange_segment, security_id, symbol_name, dhan_minutes, groww_minutes, dhan_only_minutes, both_minutes, mapped, partial_coverage FROM feed_coverage_daily ORDER BY ts DESC LIMIT 100;",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_QUESTDB}"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 113
+          },
+          "id": 57,
+          "title": "Feed Outage & Blame Episodes (feed_episode_audit, Read-Only)",
+          "type": "table",
+          "targets": [
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT dateadd('m', -330, ts) AS episode_at, to_str(trading_date_ist, 'yyyy-MM-dd') AS trading_date_ist, feed, ws_type, connection_index, episode_kind, blame, blame_reason, dhan_code, detector, down_secs, market_hours, evidence FROM feed_episode_audit WHERE ts >= dateadd('d', -30, dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 100;",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_QUESTDB}"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 113
+          },
+          "id": 58,
+          "title": "Per-Socket Daily WebSocket Health (ws_connection_daily, Read-Only)",
+          "type": "table",
+          "targets": [
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT to_str(trading_date_ist, 'yyyy-MM-dd') AS trading_date_ist, feed, ws_type, connection_index, pool_size, connects, reconnects, disconnects_market, stalls, restarts, blame_broker, blame_ours, total_down_secs, still_down, clean_day FROM ws_connection_daily ORDER BY ts DESC LIMIT 100;",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_QUESTDB}"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 120
+          },
+          "id": 59,
+          "title": "WebSocket Lifecycle Events (ws_event_audit, Read-Only)",
+          "type": "table",
+          "targets": [
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT dateadd('m', -330, ts) AS event_at, feed, ws_type, connection_index, event_kind, source, dhan_code, down_secs, attempts, market_hours, instruments_held, reason FROM ws_event_audit WHERE ts >= dateadd('d', -30, dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 100;",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_QUESTDB}"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 120
+          },
+          "id": 60,
+          "title": "Live Feed Reconnect & Silence Gaps (feed_gap_audit, Read-Only)",
+          "type": "table",
+          "targets": [
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT dateadd('m', -330, ts) AS gap_start, dateadd('m', -330, gap_end) AS gap_end, feed, ws_type, connection_index, reason, dhan_code, instruments_held, down_secs, silent_secs, attempts, open_at_shutdown FROM feed_gap_audit WHERE ts >= dateadd('d', -30, dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 100;",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_QUESTDB}"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 127
+          },
+          "id": 61,
+          "title": "Unreadable Wire Frames (feed_unreadable_frames, Read-Only)",
+          "type": "table",
+          "targets": [
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT dateadd('m', -330, ts) AS received_at, feed, connection_index, capture_seq, unreadable, cut_short, skipped, bytes_lost, message_bytes, in_log FROM feed_unreadable_frames WHERE ts >= dateadd('d', -30, dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 100;",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_QUESTDB}"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 127
+          },
+          "id": 62,
+          "title": "Per-Contract Blind Stretches (contract_holes, Read-Only)",
+          "type": "table",
+          "targets": [
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT dateadd('m', -330, ts) AS hole_start, dateadd('m', -330, hole_end) AS hole_end, to_str(trading_date_ist, 'yyyy-MM-dd') AS trading_date_ist, feed, segment, security_id, contract, source, connection_index, hole_secs, live_blind, stored_minutes FROM contract_holes WHERE ts >= dateadd('d', -30, dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 100;",
+              "refId": "A"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 106
+      },
+      "id": 63,
+      "title": "Order Forensics, Push Events, P&L Audit & Strategy Bars (QuestDB Read-Only SELECT via PDC)",
+      "type": "row",
+      "panels": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_QUESTDB}"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 107
+          },
+          "id": 64,
+          "title": "SEBI 5-Year Order Lifecycle Audit (order_audit, Read-Only)",
+          "type": "table",
+          "targets": [
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT dateadd('m', -330, ts) AS event_at, to_str(trading_date_ist, 'yyyy-MM-dd') AS trading_date_ist, order_id, leg, event, feed, mode, exchange_segment, security_id, transaction_type, quantity, price, order_status, outcome, detail FROM order_audit WHERE ts >= dateadd('d', -30, dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 100;",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_QUESTDB}"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 107
+          },
+          "id": 65,
+          "title": "Daily P&L Snapshot Audit (pnl_audit, Read-Only)",
+          "type": "table",
+          "targets": [
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT dateadd('m', -330, ts) AS snap_at, to_str(trading_date_ist, 'yyyy-MM-dd') AS trading_date_ist, feed, mode, snapshot_kind, exchange_segment, security_id, net_position_qty, avg_entry_price, mark_price, realized_pnl, unrealized_pnl, open_positions FROM pnl_audit ORDER BY ts DESC LIMIT 60;",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_QUESTDB}"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 114
+          },
+          "id": 66,
+          "title": "Broker Order Push Events (order_update_events, Read-Only)",
+          "type": "table",
+          "targets": [
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT dateadd('m', -330, ts) AS event_at, feed, event_seq, order_id, status, raw_status, product, order_type, transaction_type, exchange_segment, security_id, symbol, quantity, traded_qty, remaining_qty, avg_traded_price, reject_reason FROM order_update_events WHERE ts >= dateadd('d', -30, dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 100;",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_QUESTDB}"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 114
+          },
+          "id": 67,
+          "title": "Broker Position Push Events (position_update_events, Read-Only)",
+          "type": "table",
+          "targets": [
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT dateadd('m', -330, ts) AS event_at, feed, event_seq, exchange_segment, security_id, symbol, product, display_name, nse_credit_qty, nse_credit_price, nse_debit_qty, nse_debit_price, freeze_qty FROM position_update_events WHERE ts >= dateadd('d', -30, dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 100;",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_QUESTDB}"
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 24,
+            "x": 0,
+            "y": 121
+          },
+          "id": 68,
+          "title": "Strategy Bar Values & Decisions (strategy_bar_values, Read-Only)",
+          "type": "table",
+          "targets": [
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT dateadd('m', -330, ts) AS logged_at, dateadd('m', -330, bar_open) AS bar_open, feed, segment, security_id, timeframe, recipe, recipe_version, engine_commit, ready, decision, intents FROM strategy_bar_values WHERE ts >= dateadd('d', -30, dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 100;",
+              "refId": "A"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 107
+      },
+      "id": 69,
+      "title": "Capacity Verdicts, Network RTT, Storage, Archive & Index Masters (QuestDB Read-Only SELECT via PDC)",
+      "type": "row",
+      "panels": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_QUESTDB}"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 108
+          },
+          "id": 70,
+          "title": "Daily Host Capacity Verdict (capacity_verdict_daily, Read-Only)",
+          "type": "table",
+          "targets": [
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT to_str(trading_date_ist, 'yyyy-MM-dd') AS trading_date_ist, feed, verdict, session_minutes, tick_step_p99_result, worst_tick_step, worst_tick_step_p99_ns, ticks_over_1ms_result, cpu_wait_result, disk_result, backlog_result, backlog_txns_at_close, worst_host_cpu_busy_pct, reasons FROM capacity_verdict_daily ORDER BY ts DESC LIMIT 30;",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_QUESTDB}"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 108
+          },
+          "id": 71,
+          "title": "Session Network TCP/TLS RTT to Dhan Hosts (network_rtt_session, Read-Only)",
+          "type": "table",
+          "targets": [
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT dateadd('m', -330, ts) AS probed_at, to_str(trading_date_ist, 'yyyy-MM-dd') AS trading_date_ist, feed, host, sample_idx, tcp_connect_us, tls_handshake_us, total_us, ok, error FROM network_rtt_session ORDER BY ts DESC LIMIT 100;",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_QUESTDB}"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 115
+          },
+          "id": 72,
+          "title": "Per-Table Disk Footprint Daily (table_storage_daily, Read-Only)",
+          "type": "table",
+          "targets": [
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT to_str(trading_date_ist, 'yyyy-MM-dd') AS trading_date_ist, table_name, disk_bytes, partition_count, row_count, measured FROM table_storage_daily WHERE ts >= dateadd('d', -30, dateadd('m', 330, now())) ORDER BY ts DESC, disk_bytes DESC LIMIT 120;",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_QUESTDB}"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 115
+          },
+          "id": 73,
+          "title": "S3 Partition Archive Forensic Chain (partition_archive_audit, Read-Only)",
+          "type": "table",
+          "targets": [
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT dateadd('m', -330, ts) AS archived_at, table_name, partition_name, outcome, feed, rows_archived, csv_bytes, gzip_bytes, s3_key, detail FROM partition_archive_audit ORDER BY ts DESC LIMIT 100;",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_QUESTDB}"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 122
+          },
+          "id": 74,
+          "title": "Index Constituency Current-State Master (index_constituency, Read-Only)",
+          "type": "table",
+          "targets": [
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT index_name, status, feed, source, count() AS members, to_str(max(last_seen_date), 'yyyy-MM-dd') AS last_seen FROM index_constituency GROUP BY index_name, status, feed, source ORDER BY index_name LIMIT 100;",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_QUESTDB}"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 122
+          },
+          "id": 75,
+          "title": "Index Membership Rebalance History (index_membership_changes, Read-Only)",
+          "type": "table",
+          "targets": [
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT to_str(ts, 'yyyy-MM-dd') AS effective_date, index_name, change, exchange_segment, feed, symbol, isin, security_id, other_symbol, other_isin, compared_with FROM index_membership_changes ORDER BY ts DESC LIMIT 100;",
+              "refId": "A"
+            }
+          ]
+        }
+      ]
     }
   ],
   "refresh": "30s",

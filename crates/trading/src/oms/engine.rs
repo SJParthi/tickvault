@@ -202,6 +202,7 @@ pub struct OrderManagementSystem {
     /// new key — would break every caller holding the id `place_order`
     /// returned, cancellation included.
     order_no_aliases: HashMap<String, String, ahash::RandomState>,
+    booked_baselines: HashMap<String, (i64, f64), ahash::RandomState>,
     /// Correlation ID tracker for idempotency.
     correlations: CorrelationTracker,
     /// Dhan REST API client.
@@ -444,6 +445,7 @@ impl OrderManagementSystem {
         let mut oms = Self {
             orders: OrderBook::with_capacity(ORDER_BOOK_PREFAULT_ORDERS),
             order_no_aliases: HashMap::with_capacity_and_hasher(64, ahash::RandomState::new()),
+            booked_baselines: HashMap::with_capacity_and_hasher(0, ahash::RandomState::new()),
             correlations: CorrelationTracker::new(),
             api_client,
             rate_limiter,
@@ -723,10 +725,11 @@ impl OrderManagementSystem {
         if !matches!(action, EngineAction::Retry) {
             let counted = error_taxonomy::classify_oms_error(err)
                 .is_none_or(error_taxonomy::trips_circuit_breaker);
-            if !counted {
-                self.circuit_breaker.release_probe();
+            if counted {
+                probe.disarm();
+            } else {
+                probe.release_probe();
             }
-            probe.disarm();
         }
         action
     }
@@ -1424,8 +1427,6 @@ impl OrderManagementSystem {
         &mut self,
         update: &OrderUpdate,
     ) -> Result<Option<FillEvent>, OmsError> {
-        self.total_updates = self.total_updates.saturating_add(1);
-
         let order_id = &update.order_no;
 
         // Resolve the update to the ONE record that represents this order.
@@ -1471,6 +1472,7 @@ impl OrderManagementSystem {
                 return Ok(None);
             }
         };
+        self.total_updates = self.total_updates.saturating_add(1);
 
         // Record the broker's `order_no` as an ALIAS to the record we already
         // hold, so a later update carrying only that number (WebSocket updates
@@ -1615,6 +1617,7 @@ impl OrderManagementSystem {
             }
             Self::apply_fill_fields(&mut order, update);
             order.record_booked_baseline(fill.as_ref(), prev_booked);
+            validation::sync_booked_baseline(&mut self.booked_baselines, &order);
             return Ok(fill);
         }
 
@@ -1658,6 +1661,7 @@ impl OrderManagementSystem {
         order.status = new_status;
         Self::apply_fill_fields(&mut order, update);
         order.record_booked_baseline(fill.as_ref(), prev_booked);
+        validation::sync_booked_baseline(&mut self.booked_baselines, &order);
 
         // Emit metrics for terminal states
         match new_status {
@@ -1891,6 +1895,7 @@ impl OrderManagementSystem {
                 ) {
                     skipped_local_terminal = skipped_local_terminal.saturating_add(1);
                 }
+                validation::sync_booked_baseline(&mut self.booked_baselines, &order);
             }
         }
         // Keep `needs_reconciliation` sticky for any tracked order that carried
@@ -2016,6 +2021,7 @@ impl OrderManagementSystem {
     pub fn reset_daily(&mut self) {
         self.orders.clear();
         self.order_no_aliases.clear();
+        self.booked_baselines.clear();
         self.correlations.clear();
         self.super_orders.clear();
         self.verify_states.clear();
@@ -3533,7 +3539,6 @@ impl OrderManagementSystem {
     /// the hour tier and, once the halt was cleared, every place, modify and
     /// cancel was refused until the hour rolled. O(1).
     fn release_unsent_order(&mut self) {
-        self.circuit_breaker.release_probe();
         self.order_budget.give_back();
     }
 
@@ -3649,10 +3654,10 @@ impl OrderManagementSystem {
         };
         if error_taxonomy::trips_circuit_breaker(class) {
             self.circuit_breaker.record_failure();
+            probe.disarm();
         } else {
-            self.circuit_breaker.release_probe();
+            probe.release_probe();
         }
-        probe.disarm();
         if class != DhanErrorClass::Data805 {
             self.stop_all_alert_latched = false;
         }
@@ -3728,11 +3733,8 @@ impl OrderManagementSystem {
         token: Result<SecretString, OmsError>,
         nothing_sent: bool,
     ) -> Result<SecretString, OmsError> {
-        if token.is_err() {
-            self.circuit_breaker.release_probe();
-            if nothing_sent {
-                self.order_budget.give_back();
-            }
+        if token.is_err() && nothing_sent {
+            self.order_budget.give_back();
         }
         token
     }
@@ -3842,6 +3844,7 @@ impl OrderManagementSystem {
     /// Applies a leg cancel to the tracked super order (dry-run simulation).
     fn apply_super_cancel(&mut self, order_id: &str, leg: OrderLeg) {
         let now_us = now_epoch_us();
+        let mut mutated = false;
         if let Some(so) = self.super_orders.get_mut(order_id) {
             match leg {
                 OrderLeg::EntryLeg => {
@@ -3859,12 +3862,17 @@ impl OrderManagementSystem {
                 }
             }
             so.updated_at_us = now_us;
+            mutated = true;
         }
         if leg == OrderLeg::EntryLeg
             && let Some(mut order) = self.orders.get_mut(order_id)
         {
             order.status = OrderStatus::Cancelled;
             order.updated_at_us = now_us;
+            mutated = true;
+        }
+        if mutated {
+            self.state_revision = self.state_revision.wrapping_add(1);
         }
     }
 
@@ -3957,6 +3965,7 @@ impl OrderManagementSystem {
                         }
                     }
                     order.updated_at_us = now_us;
+                    validation::sync_booked_baseline(&mut self.booked_baselines, &order);
                 }
             }
             ExecutionVerdict::PartiallyFilled { .. } => {
@@ -3976,6 +3985,7 @@ impl OrderManagementSystem {
                         state_changed = true;
                     }
                     order.updated_at_us = now_us;
+                    validation::sync_booked_baseline(&mut self.booked_baselines, &order);
                 }
                 if elapsed_secs >= deadline_secs {
                     if let Some(mut order) = self.orders.get_mut(order_id) {
@@ -4055,6 +4065,7 @@ impl OrderManagementSystem {
                         }
                     }
                     order.updated_at_us = now_us;
+                    validation::sync_booked_baseline(&mut self.booked_baselines, &order);
                 }
             }
             ExecutionVerdict::Pending { .. } | ExecutionVerdict::SimulatedFilled => {}

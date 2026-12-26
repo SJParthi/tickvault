@@ -53,6 +53,58 @@ use super::types::{
 
 /// HTTP 429 Too Many Requests (SEBI rate limit at broker).
 const HTTP_TOO_MANY_REQUESTS: u16 = 429;
+/// Maximum HTTP response body size accepted from Dhan REST endpoints (4 MiB).
+const MAX_RESPONSE_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum byte length of a single URL path/query identifier segment.
+const MAX_PATH_SEGMENT_BYTES: usize = 128;
+
+/// Validates a single URL path or query identifier segment strictly against
+/// `[A-Za-z0-9_-]{1,128}` to block path traversal (`../positions`), query/fragment
+/// injection (`?`, `#`, `%`), and whitespace/control characters.
+fn validate_path_segment(value: &str, field: &'static str) -> Result<(), OmsError> {
+    let valid = !value.is_empty()
+        && value.len() <= MAX_PATH_SEGMENT_BYTES
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    if !valid {
+        return Err(OmsError::RiskRejected {
+            reason: format!("invalid {field} path segment (must match [A-Za-z0-9_-]{{1,128}})"),
+        });
+    }
+    Ok(())
+}
+
+/// Reads an HTTP response body into a UTF-8 `String` capped strictly at
+/// [`MAX_RESPONSE_BODY_BYTES`] (4 MiB) using streaming chunks so a hostile or
+/// runaway upstream payload can never cause unbounded memory allocation.
+async fn read_body_bounded(
+    mut response: reqwest::Response,
+    operation: &str,
+) -> Result<String, OmsError> {
+    if let Some(len) = response.content_length()
+        && len > MAX_RESPONSE_BODY_BYTES as u64
+    {
+        return Err(OmsError::HttpError(format!(
+            "{operation}: response content-length {len} exceeds {MAX_RESPONSE_BODY_BYTES} byte limit"
+        )));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| OmsError::HttpError(err.to_string()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > MAX_RESPONSE_BODY_BYTES {
+            return Err(OmsError::HttpError(format!(
+                "{operation}: response body exceeds {MAX_RESPONSE_BODY_BYTES} byte limit"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf)
+        .map_err(|err| OmsError::HttpError(format!("{operation}: invalid utf-8 body: {err}")))
+}
 
 // ---------------------------------------------------------------------------
 // DH error code metric helper
@@ -260,6 +312,7 @@ impl OrderApiClient {
         order_id: &str,
         request: &DhanModifyOrderRequest,
     ) -> Result<(), OmsError> {
+        validate_path_segment(order_id, "order_id")?;
         let url = format!("{}/orders/{}", self.base_url, order_id);
 
         debug!(order_id = %order_id, "modifying order");
@@ -279,6 +332,7 @@ impl OrderApiClient {
     /// # Errors
     /// Same as `place_order`.
     pub async fn cancel_order(&self, access_token: &str, order_id: &str) -> Result<(), OmsError> {
+        validate_path_segment(order_id, "order_id")?;
         let url = format!("{}/orders/{}", self.base_url, order_id);
 
         debug!(order_id = %order_id, "cancelling order");
@@ -301,6 +355,7 @@ impl OrderApiClient {
         access_token: &str,
         order_id: &str,
     ) -> Result<DhanOrderResponse, OmsError> {
+        validate_path_segment(order_id, "order_id")?;
         let url = format!("{}/orders/{}", self.base_url, order_id);
 
         let response = self
@@ -642,6 +697,7 @@ impl OrderApiClient {
         request: &DhanConditionalTriggerRequest,
     ) -> Result<DhanConditionalTriggerResponse, OmsError> {
         self.require_alerts_gate("modify_conditional_trigger")?;
+        validate_path_segment(alert_id, "alert_id")?;
         let url = format!("{}/alerts/orders/{}", self.base_url, alert_id);
         let response = self
             .auth_headers(self.http.put(&url), access_token)
@@ -670,6 +726,7 @@ impl OrderApiClient {
         alert_id: &str,
     ) -> Result<DhanConditionalTriggerResponse, OmsError> {
         self.require_alerts_gate("delete_conditional_trigger")?;
+        validate_path_segment(alert_id, "alert_id")?;
         let url = format!("{}/alerts/orders/{}", self.base_url, alert_id);
         let response = self
             .auth_headers(self.http.delete(&url), access_token)
@@ -697,6 +754,7 @@ impl OrderApiClient {
         alert_id: &str,
     ) -> Result<DhanConditionalTriggerResponse, OmsError> {
         self.require_alerts_gate("get_conditional_trigger")?;
+        validate_path_segment(alert_id, "alert_id")?;
         let url = format!("{}/alerts/orders/{}", self.base_url, alert_id);
         let response = self
             .auth_headers(self.http.get(&url), access_token)
@@ -851,6 +909,7 @@ impl OrderApiClient {
         access_token: &str,
         isin: &str,
     ) -> Result<EdisInquiryResponse, OmsError> {
+        validate_path_segment(isin, "isin")?;
         let url = format!("{}/edis/inquire/{}", self.base_url, isin);
         let response = self
             .auth_headers(self.http.get(&url), access_token)
@@ -883,6 +942,8 @@ impl OrderApiClient {
         from_date: &str,
         to_date: &str,
     ) -> Result<Vec<DhanLedgerEntry>, OmsError> {
+        validate_path_segment(from_date, "from_date")?;
+        validate_path_segment(to_date, "to_date")?;
         let url = format!(
             "{}/ledger?from-date={}&to-date={}",
             self.base_url, from_date, to_date
@@ -913,6 +974,8 @@ impl OrderApiClient {
         to_date: &str,
         page: u32,
     ) -> Result<Vec<DhanHistoricalTradeEntry>, OmsError> {
+        validate_path_segment(from_date, "from_date")?;
+        validate_path_segment(to_date, "to_date")?;
         let url = format!(
             "{}/trades/{}/{}/{}",
             self.base_url, from_date, to_date, page
@@ -992,6 +1055,7 @@ impl OrderApiClient {
         order_id: &str,
         request: &DhanModifySuperOrderRequest,
     ) -> Result<DhanSuperOrderResponse, OmsError> {
+        validate_path_segment(order_id, "order_id")?;
         let url = format!("{}/super/orders/{}", self.base_url, order_id);
 
         let response = self
@@ -1035,6 +1099,7 @@ impl OrderApiClient {
         order_id: &str,
         leg: OrderLeg,
     ) -> Result<DhanSuperOrderResponse, OmsError> {
+        validate_path_segment(order_id, "order_id")?;
         let url = format!(
             "{}/super/orders/{}/{}",
             self.base_url,
@@ -1141,6 +1206,7 @@ impl OrderApiClient {
         order_id: &str,
         request: &DhanForeverOrderRequest,
     ) -> Result<DhanForeverOrderResponse, OmsError> {
+        validate_path_segment(order_id, "order_id")?;
         let url = format!("{}/forever/orders/{}", self.base_url, order_id);
 
         let response = self
@@ -1174,6 +1240,7 @@ impl OrderApiClient {
         access_token: &str,
         order_id: &str,
     ) -> Result<DhanForeverOrderResponse, OmsError> {
+        validate_path_segment(order_id, "order_id")?;
         let url = format!("{}/forever/orders/{}", self.base_url, order_id);
 
         let response = self
@@ -1286,6 +1353,7 @@ impl OrderApiClient {
         access_token: &str,
         correlation_id: &str,
     ) -> Result<DhanOrderResponse, OmsError> {
+        validate_path_segment(correlation_id, "correlation_id")?;
         let url = format!("{}/orders/external/{}", self.base_url, correlation_id);
 
         let response = self
@@ -1344,6 +1412,7 @@ impl OrderApiClient {
         access_token: &str,
         order_id: &str,
     ) -> Result<Vec<DhanTradeEntry>, OmsError> {
+        validate_path_segment(order_id, "order_id")?;
         let url = format!("{}/trades/{}", self.base_url, order_id);
 
         let response = self
@@ -1639,11 +1708,10 @@ impl OrderApiClient {
         Ok(())
     }
 
-    /// Reads the response body and runs body-aware HTTP 429 checking
-    /// (Wave-28 OMS-C2 + Reviewer 2): if HTTP 429 headers arrived and the
-    /// peer drops the connection mid-body, falls back to an empty body so
-    /// `check_rate_limit_with_body` returns `DhanRateLimited` rather than
-    /// misclassifying a 429 as an ambiguous `HttpError`.
+    /// Reads the response body bounded to [`MAX_RESPONSE_BODY_BYTES`] and runs
+    /// body-aware HTTP 429 checking (Wave-28 OMS-C2 + Reviewer 2): if HTTP 429
+    /// headers arrived and the peer drops or exceeds cap mid-body, falls back to
+    /// an empty body so `check_rate_limit_with_body` returns `DhanRateLimited`.
     async fn read_body_checked(
         &self,
         response: reqwest::Response,
@@ -1651,21 +1719,20 @@ impl OrderApiClient {
     ) -> Result<(u16, String), OmsError> {
         let status = response.status().as_u16();
         let body = if status == HTTP_TOO_MANY_REQUESTS {
-            response.text().await.unwrap_or_default()
-        } else {
-            response
-                .text()
+            read_body_bounded(response, operation)
                 .await
-                .map_err(|err| OmsError::HttpError(err.to_string()))?
+                .unwrap_or_default()
+        } else {
+            read_body_bounded(response, operation).await?
         };
         self.check_rate_limit_with_body(status, operation, &body)?;
         Ok((status, body))
     }
 
     /// Checks a no-body success response (`modify`, `cancel`, `convert_position`):
-    /// returns `Ok(())` on `2xx`, otherwise reads the error body (falling back
-    /// to empty on truncated HTTP 429) and runs `check_rate_limit_with_body`
-    /// before surfacing `DhanApiError`.
+    /// returns `Ok(())` on `2xx`, otherwise reads the bounded error body
+    /// (falling back to empty on truncated HTTP 429) and runs
+    /// `check_rate_limit_with_body` before surfacing `DhanApiError`.
     async fn check_empty_success_response(
         &self,
         response: reqwest::Response,
@@ -1674,12 +1741,11 @@ impl OrderApiClient {
         let status = response.status().as_u16();
         if !(200..300).contains(&status) {
             let body = if status == HTTP_TOO_MANY_REQUESTS {
-                response.text().await.unwrap_or_default()
-            } else {
-                response
-                    .text()
+                read_body_bounded(response, operation)
                     .await
-                    .map_err(|err| OmsError::HttpError(err.to_string()))?
+                    .unwrap_or_default()
+            } else {
+                read_body_bounded(response, operation).await?
             };
             self.check_rate_limit_with_body(status, operation, &body)?;
             record_dh_error_metric(status, &body);

@@ -413,8 +413,21 @@ pub fn mint_signed(secret: &str, prefix: &str, exp_epoch: i128) -> String {
     )
 }
 
+/// Strictly parses a canonical unsigned ASCII-digit epoch timestamp (rejects
+/// whitespace, `+`/`-` signs, underscores, leading zeros such as `00123`, and
+/// non-ASCII digits) so signed tokens have a single canonical representation.
+fn parse_strict_exp(exp_s: &str) -> Option<i128> {
+    if exp_s.is_empty() || !exp_s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if exp_s.len() > 1 && exp_s.starts_with('0') {
+        return None;
+    }
+    exp_s.parse::<i128>().ok()
+}
+
 /// Constant-time verify of an `<exp>.<hexhmac>` value. Fail-closed on any
-/// malformation or expiry. Never raises.
+/// malformation, non-canonical `exp`, or expiry. Never raises.
 pub fn verify_signed(secret: &str, prefix: &str, value: &str, now_epoch: i128) -> bool {
     if secret.is_empty() || value.is_empty() || !value.contains('.') {
         return false;
@@ -423,7 +436,7 @@ pub fn verify_signed(secret: &str, prefix: &str, value: &str, now_epoch: i128) -
         Some(parts) => parts,
         None => return false,
     };
-    let exp = match legacy_int(exp_s) {
+    let exp = match parse_strict_exp(exp_s) {
         Some(e) => e,
         None => return false,
     };
@@ -482,17 +495,98 @@ fn cookie_get(event: &Value, name: &str) -> String {
     out
 }
 
+/// Expected lowercase hex length of an HMAC-SHA256 signature (`32 * 2`).
+const HMAC_SHA256_HEX_LEN: usize = 64;
+
+/// True iff `value` has the exact syntactic `<strict_exp>.<hex>` shape emitted
+/// by [`mint_signed`]: canonical unsigned ASCII-digit epoch + `.` + 64
+/// lowercase ASCII hex characters.
+fn has_signed_token_shape(value: &str) -> bool {
+    let Some((exp_s, sig)) = value.split_once('.') else {
+        return false;
+    };
+    parse_strict_exp(exp_s).is_some()
+        && sig.len() == HMAC_SHA256_HEX_LEN
+        && sig
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// True when `event.headers` or `event.multiValueHeaders` contains duplicate,
+/// malformed, or conflicting `Authorization` headers (e.g. >=2 case-variant
+/// keys, a `multiValueHeaders` `"authorization"` array with `len() > 1` or
+/// non-array non-null value, or conflicting values between `headers` and
+/// `multiValueHeaders`), which must fail closed to prevent HTTP header
+/// smuggling across proxies.
+fn has_duplicate_authorization_header(event: &Value) -> bool {
+    let mut header_auth: Option<&Value> = None;
+    if let Some(Value::Object(o)) = event.get("headers") {
+        for (k, v) in o {
+            if k.eq_ignore_ascii_case("authorization") {
+                if header_auth.is_some() {
+                    return true;
+                }
+                header_auth = Some(v);
+            }
+        }
+    }
+
+    if let Some(Value::Object(mvh)) = event.get("multiValueHeaders") {
+        let mut mvh_entry: Option<&Value> = None;
+        for (k, v) in mvh {
+            if k.eq_ignore_ascii_case("authorization") {
+                if mvh_entry.is_some() {
+                    return true;
+                }
+                mvh_entry = Some(v);
+            }
+        }
+        if let Some(v) = mvh_entry {
+            match v {
+                Value::Null => {}
+                Value::Array(items) => {
+                    if items.len() > 1 {
+                        return true;
+                    }
+                    match items.first() {
+                        Some(mvh_val) => {
+                            if header_auth != Some(mvh_val) {
+                                return true;
+                            }
+                        }
+                        None => {
+                            if header_auth.is_some_and(|hv| !hv.is_null()) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                _ => return true,
+            }
+        }
+    }
+
+    false
+}
+
 /// The event's `headers` object with ASCII-lowercased keys so direct Lambda
 /// invokes or proxies sending mixed-case headers (`Authorization`,
-/// `Content-Type`) resolve identically to API Gateway v2.
+/// `Content-Type`) resolve identically to API Gateway v2. Duplicate
+/// case-variant `Authorization` headers fail closed to `Value::Null`.
 fn headers_of(event: &Value) -> Map<String, Value> {
-    match event.get("headers") {
-        Some(Value::Object(o)) => o
-            .iter()
-            .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
-            .collect(),
-        _ => Map::new(),
+    let Some(Value::Object(o)) = event.get("headers") else {
+        return Map::new();
+    };
+    let mut out = Map::new();
+    for (k, v) in o {
+        let lower = k.to_ascii_lowercase();
+        if lower == "authorization" && out.contains_key("authorization") {
+            out.insert(lower, Value::Null);
+        } else {
+            out.insert(lower, v.clone());
+        }
     }
+    out
 }
 
 /// True when `value` carries a valid HMAC signature for `(secret, prefix)`
@@ -505,27 +599,53 @@ fn has_valid_signature(secret: &str, prefix: &str, value: &str) -> bool {
     let Some((exp_s, sig)) = value.split_once('.') else {
         return false;
     };
-    let Some(exp) = legacy_int(exp_s) else {
+    let Some(exp) = parse_strict_exp(exp_s) else {
         return false;
     };
     let expected = hmac_hex(secret, &format!("{prefix}|{exp}"));
     ct_eq(sig, &expected)
 }
 
+/// True only when `event` presents a syntactically valid credential that could
+/// succeed after a secret rotation: either a single strict `"Bearer <non-blank>"`
+/// string `Authorization` header (via `Value::as_str`, never `Value::Null` ->
+/// `"None"`) OR a `qdb_sess` cookie matching `<strict_exp>.<hex>`. Fails closed
+/// on duplicate/conflicting `Authorization` headers across `headers` and
+/// `multiValueHeaders`.
+fn has_rotatable_credential(event: &Value) -> bool {
+    if has_duplicate_authorization_header(event) {
+        return false;
+    }
+    let headers = headers_of(event);
+    if headers
+        .get("authorization")
+        .and_then(Value::as_str)
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .is_some_and(|tok| !tok.trim().is_empty())
+    {
+        return true;
+    }
+    let sess = cookie_get(event, "qdb_sess");
+    has_signed_token_shape(&sess)
+}
+
 /// True only when an unauthenticated request actually presented a credential
-/// attempt (a non-empty `Authorization` header or a forged/malformed `qdb_sess`
-/// cookie). Plain unauthenticated `GET /` / favicon visits and legitimately
-/// expired browser cookies return `false` so operators never self-lockout. A
-/// cookie signed with a key that was since rotated cannot be told from a
-/// forgery, so it does count; the 401 then deletes it
+/// attempt (a non-empty string `Authorization` header or a forged/malformed
+/// `qdb_sess` cookie). Plain unauthenticated `GET /` / favicon visits and
+/// legitimately expired browser cookies return `false` so operators never
+/// self-lockout. A cookie signed with a key that was since rotated cannot be
+/// told from a forgery, so it does count; the 401 then deletes it
 /// ([`login_page_deleting_stale_cookie`]) so the tab stops sending it.
 fn presented_invalid_credential(event: &Value, secret: &str) -> bool {
+    if has_duplicate_authorization_header(event) {
+        return true;
+    }
     let headers = headers_of(event);
-    let auth = headers
+    if headers
         .get("authorization")
-        .map(legacy_str)
-        .unwrap_or_default();
-    if !auth.trim().is_empty() {
+        .and_then(Value::as_str)
+        .is_some_and(|auth| !auth.trim().is_empty())
+    {
         return true;
     }
     let sess = cookie_get(event, "qdb_sess");
@@ -536,17 +656,17 @@ fn presented_invalid_credential(event: &Value, secret: &str) -> bool {
 /// `qdb_sess` cookie. Structural deviation, documented: the legacy version
 /// re-read `_control_secret()` itself; here the caller passes the secret it
 /// already fetched (same cached value — the cache TTL is 60s and both reads
-/// happen inside one invoke).
+/// happen inside one invoke). Fails closed on duplicate case-variant
+/// `Authorization` headers across `headers` and `multiValueHeaders`.
 fn authenticated(event: &Value, now_epoch: i128, secret: &str) -> bool {
-    if secret.is_empty() {
-        return false; // fail closed — no secret => nobody gets in
+    if secret.is_empty() || has_duplicate_authorization_header(event) {
+        return false; // fail closed — no secret or smuggled duplicate header => nobody gets in
     }
     let headers = headers_of(event);
-    let auth = headers
+    if let Some(rest) = headers
         .get("authorization")
-        .map(legacy_str)
-        .unwrap_or_default();
-    if let Some(rest) = auth.strip_prefix("Bearer ")
+        .and_then(Value::as_str)
+        .and_then(|auth| auth.strip_prefix("Bearer "))
         && ct_eq(rest, secret)
     {
         return true;
@@ -573,6 +693,11 @@ fn json_resp(status: i64, body: &Value) -> Value {
 fn sql_reject_resp(query: &str, msg: &str) -> Value {
     json_resp(400, &json!({"query": query, "error": msg, "position": 0}))
 }
+
+/// Strict Content-Security-Policy for the standalone login page (inline CSS
+/// only, zero scripts, same-origin form submission, same-origin framing).
+pub const LOGIN_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; \
+     form-action 'self'; frame-ancestors 'self'; base-uri 'none'";
 
 /// The legacy `_LOGIN_HTML` template, byte-identical (oracle sha256
 /// `0277780b…` pinned in the tests).
@@ -615,6 +740,7 @@ fn login_page(status: i64, err: &str) -> Value {
             "content-type": "text/html; charset=utf-8",
             "cache-control": "no-store",
             "referrer-policy": "no-referrer",
+            "content-security-policy": LOGIN_CSP,
             "x-content-type-options": "nosniff",
             "x-frame-options": "SAMEORIGIN",
         },
@@ -750,6 +876,15 @@ pub trait FrontDeps {
     fn auth_failures(&self) -> &AuthFailureGuard;
 }
 
+/// Returns `true` only for safe relative-origin redirect paths (single leading
+/// `/`, not protocol-relative `//`, no backslashes, no ASCII control bytes).
+fn is_safe_relative_location(loc: &str) -> bool {
+    loc.starts_with('/')
+        && !loc.starts_with("//")
+        && !loc.contains('\\')
+        && !loc.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
 /// Legacy `_relay` — forward to the back, translate its typed errors,
 /// pass the base64 body through. Returns the response and the back's (or the
 /// invoke's) error code, `""` when there was none, for the request log.
@@ -807,6 +942,8 @@ async fn relay<D: FrontDeps>(
     }
     let mut resp_headers = Map::new();
     resp_headers.insert("cache-control".to_string(), json!("no-store"));
+    resp_headers.insert("x-content-type-options".to_string(), json!("nosniff"));
+    resp_headers.insert("x-frame-options".to_string(), json!("SAMEORIGIN"));
     let back_headers = match back.get("headers") {
         Some(Value::Object(o)) => o.clone(),
         _ => Map::new(),
@@ -829,7 +966,15 @@ async fn relay<D: FrontDeps>(
         if let Some(v) = back_headers.get(k)
             && truthy(v)
         {
-            resp_headers.insert(k.to_string(), v.clone());
+            if k == "location" {
+                if let Some(loc) = v.as_str()
+                    && is_safe_relative_location(loc)
+                {
+                    resp_headers.insert(k.to_string(), v.clone());
+                }
+            } else {
+                resp_headers.insert(k.to_string(), v.clone());
+            }
         }
     }
     let body_b64 = match back.get("body_b64") {
@@ -1084,7 +1229,10 @@ pub async fn handle_core<D: FrontDeps>(event: &Value, now_epoch: i128, deps: &mu
             _ => String::new(),
         };
         let mut linked = verify_signed(&secret, "qdblink", &tok, now_epoch);
-        if !linked && let Some(newer) = deps.newer_control_secret(&secret).await {
+        if !linked
+            && has_signed_token_shape(&tok)
+            && let Some(newer) = deps.newer_control_secret(&secret).await
+        {
             linked = verify_signed(&newer, "qdblink", &tok, now_epoch);
             secret = newer;
         }
@@ -1147,6 +1295,7 @@ pub async fn handle_core<D: FrontDeps>(event: &Value, now_epoch: i128, deps: &mu
     // key for a minute; look again before a good cookie is deleted.
     if !authenticated(event, now_epoch, &secret)
         && presented_invalid_credential(event, &secret)
+        && has_rotatable_credential(event)
         && let Some(newer) = deps.newer_control_secret(&secret).await
     {
         secret = newer;
@@ -1405,6 +1554,7 @@ mod tests {
         secret: String,
         /// The key after a rotation, returned by the second look.
         newer_secret: Option<String>,
+        newer_secret_calls: usize,
         back_calls: Vec<Value>,
         back: Box<dyn FnMut(&Value) -> Value + Send>,
         auth_failures: AuthFailureGuard,
@@ -1415,6 +1565,7 @@ mod tests {
             Self {
                 secret: SECRET.to_string(),
                 newer_secret: None,
+                newer_secret_calls: 0,
                 back_calls: Vec::new(),
                 back: Box::new(|_payload| {
                     json!({
@@ -1440,6 +1591,7 @@ mod tests {
         }
 
         async fn newer_control_secret(&mut self, used: &str) -> Option<String> {
+            self.newer_secret_calls += 1;
             self.newer_secret.clone().filter(|s| s != used)
         }
 
@@ -3135,6 +3287,376 @@ mod tests {
                     .expect_err(&format!("bypass {bypass:?} on {path} must be rejected"));
                 assert_eq!(err["statusCode"], json!(400), "{bypass}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_wave43_open_empty_tok_skips_newer_control_secret_ssm_reread() {
+        let now = now_epoch();
+        for ev in [
+            event("GET", "/open", None),
+            event("GET", "/open", Some(&[("tok", "")])),
+            event("GET", "/open", Some(&[("tok", "   \t  ")])),
+        ] {
+            let mut deps = FakeDeps::new();
+            deps.newer_secret = Some("test_rotated_secret_value".to_string());
+            let r = handle_core(&ev, now, &mut deps).await;
+            assert_eq!(status_of(&r), 401);
+            assert_eq!(
+                deps.newer_secret_calls, 0,
+                "unauthenticated /open with empty tok must not trigger SSM reread"
+            );
+        }
+
+        // Non-empty rotated token still triggers exactly one reread and authenticates.
+        let mut deps = FakeDeps::new();
+        let rotated = "test_rotated_secret_value";
+        deps.newer_secret = Some(rotated.to_string());
+        let tok = mint_signed(rotated, "qdblink", now + 60);
+        let r = handle_core(
+            &event("GET", "/open", Some(&[("tok", tok.as_str())])),
+            now,
+            &mut deps,
+        )
+        .await;
+        assert_eq!(status_of(&r), 302);
+        assert_eq!(deps.newer_secret_calls, 1);
+    }
+
+    #[tokio::test]
+    async fn test_wave43_duplicate_authorization_headers_fail_closed() {
+        let now = now_epoch();
+        let valid_bearer = format!("Bearer {SECRET}");
+        let valid_sess = format!("qdb_sess={}", mint_signed(SECRET, "qdbsess", now + 3600));
+
+        // 1) Mixed-case duplicate Authorization headers (valid + invalid) must fail closed.
+        let ev_mixed = event_full(
+            "GET",
+            "/chk",
+            None,
+            Some(&[
+                ("authorization", valid_bearer.as_str()),
+                ("Authorization", "Bearer test_wrong_key"),
+            ]),
+            None,
+            None,
+            false,
+        );
+        let mut deps = FakeDeps::new();
+        deps.newer_secret = Some("test_rotated_secret_value".to_string());
+        let r = handle_core(&ev_mixed, now, &mut deps).await;
+        assert_eq!(status_of(&r), 401);
+        assert!(deps.back_calls.is_empty());
+        assert_eq!(
+            deps.newer_secret_calls, 0,
+            "duplicate Authorization headers must not trigger SSM reread"
+        );
+
+        // 2) Even two identical valid case-variant Authorization headers + a valid cookie fail closed.
+        let ev_both_valid = event_full(
+            "GET",
+            "/chk",
+            None,
+            Some(&[
+                ("authorization", valid_bearer.as_str()),
+                ("AUTHORIZATION", valid_bearer.as_str()),
+            ]),
+            Some(&[valid_sess.as_str()]),
+            None,
+            false,
+        );
+        let mut deps2 = FakeDeps::new();
+        let r2 = handle_core(&ev_both_valid, now, &mut deps2).await;
+        assert_eq!(status_of(&r2), 401);
+        assert!(deps2.back_calls.is_empty());
+        assert_eq!(deps2.newer_secret_calls, 0);
+    }
+
+    #[test]
+    fn test_wave43_verify_signed_enforces_strict_ascii_digit_exp() {
+        let now: i128 = 1_780_000_000;
+        let exp: i128 = now + 300;
+        let canonical = mint_signed(SECRET, "qdblink", exp);
+        assert!(verify_signed(SECRET, "qdblink", &canonical, now));
+        assert!(has_valid_signature(SECRET, "qdblink", &canonical));
+
+        let canonical_sig = canonical.split_once('.').map(|(_, s)| s).unwrap_or("");
+        for non_canonical in [
+            format!("+{exp}"),
+            format!("0{exp}"),
+            format!("00{exp}"),
+            format!(" {exp}"),
+            format!("{exp} "),
+            format!("-{exp}"),
+            "1_780_000_300".to_string(),
+            "١٧٨٠٠٠٠٣٠٠".to_string(), // Arabic-Indic Unicode digits
+        ] {
+            let with_canonical_sig = format!("{non_canonical}.{canonical_sig}");
+            let with_raw_sig = format!(
+                "{non_canonical}.{}",
+                hmac_hex(SECRET, &format!("qdblink|{non_canonical}"))
+            );
+            for candidate in [with_canonical_sig, with_raw_sig] {
+                assert!(
+                    !verify_signed(SECRET, "qdblink", &candidate, now),
+                    "non-canonical exp must be rejected: {candidate:?}"
+                );
+                assert!(
+                    !has_valid_signature(SECRET, "qdblink", &candidate),
+                    "has_valid_signature must also reject non-canonical exp: {candidate:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_wave43_login_page_emits_csp_and_security_headers() {
+        let mut deps = FakeDeps::new();
+        let r = handle_core(&event("GET", "/", None), now_epoch(), &mut deps).await;
+        assert_eq!(status_of(&r), 401);
+        assert_eq!(r["headers"]["content-security-policy"], json!(LOGIN_CSP));
+        assert_eq!(r["headers"]["x-content-type-options"], json!("nosniff"));
+        assert_eq!(r["headers"]["x-frame-options"], json!("SAMEORIGIN"));
+        assert_eq!(r["headers"]["referrer-policy"], json!("no-referrer"));
+        assert_eq!(deps.newer_secret_calls, 0);
+    }
+
+    #[tokio::test]
+    async fn test_wave43_relay_security_headers_and_relative_only_location() {
+        // 1) Safe relative Location is preserved alongside hardening headers.
+        let mut deps = FakeDeps::with_back(|_p| {
+            json!({
+                "status": 302,
+                "headers": {"location": "/index.html?tab=tables"},
+                "body_b64": "",
+            })
+        });
+        let ev = event_full("GET", "/", None, Some(&bearer()), None, None, false);
+        let r = run(&ev, &mut deps).await;
+        assert_eq!(status_of(&r), 302);
+        assert_eq!(r["headers"]["location"], json!("/index.html?tab=tables"));
+        assert_eq!(r["headers"]["x-content-type-options"], json!("nosniff"));
+        assert_eq!(r["headers"]["x-frame-options"], json!("SAMEORIGIN"));
+
+        // 2) Absolute, protocol-relative, backslash, whitespace-prefixed, and CRLF Locations are dropped.
+        for bad_loc in [
+            "https://evil.example/phish",
+            "http://evil.example/phish",
+            "//evil.example/phish",
+            "/\\evil.example/phish",
+            " //evil.example",
+            "/index.html\r\nSet-Cookie: evil=1",
+            "/index.html\nX-Injected: 1",
+            concat!("java", "script:alert(1)"),
+        ] {
+            let loc_owned = bad_loc.to_string();
+            let mut deps_bad = FakeDeps::with_back(move |_p| {
+                json!({
+                    "status": 302,
+                    "headers": {"location": loc_owned},
+                    "body_b64": "",
+                })
+            });
+            let r_bad = run(&ev, &mut deps_bad).await;
+            assert_eq!(status_of(&r_bad), 302, "{bad_loc:?}");
+            assert!(
+                r_bad["headers"].get("location").is_none(),
+                "unsafe Location {bad_loc:?} must not be forwarded"
+            );
+            assert_eq!(r_bad["headers"]["x-content-type-options"], json!("nosniff"));
+            assert_eq!(r_bad["headers"]["x-frame-options"], json!("SAMEORIGIN"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_wave43_rotatable_credential_gating_prevents_unauth_ssm_amplification() {
+        let now = now_epoch();
+        let rotated = "test_rotated_secret_value";
+
+        // 1) Garbage / non-canonical /open?tok=... skips SSM reread.
+        let valid_sig = mint_signed(rotated, "qdblink", now + 60)
+            .split_once('.')
+            .map(|(_, s)| s.to_string())
+            .unwrap();
+        for bad_tok in [
+            "garbage",
+            "12345.short",
+            &format!("+{}.{valid_sig}", now + 60),
+            &format!("0{}.{valid_sig}", now + 60),
+            &format!("{}.{}", now + 60, valid_sig.to_ascii_uppercase()),
+            &format!("{}.{valid_sig}.extra", now + 60),
+        ] {
+            let mut deps = FakeDeps::new();
+            deps.newer_secret = Some(rotated.to_string());
+            let r = handle_core(
+                &event("GET", "/open", Some(&[("tok", bad_tok)])),
+                now,
+                &mut deps,
+            )
+            .await;
+            assert_eq!(status_of(&r), 401, "bad /open tok {bad_tok:?}");
+            assert_eq!(
+                deps.newer_secret_calls, 0,
+                "malformed /open tok {bad_tok:?} must not trigger SSM reread"
+            );
+        }
+
+        // 2) Null/non-Bearer/blank-Bearer headers and garbage qdb_sess cookies skip SSM reread.
+        let non_rotatable_events = [
+            json!({
+                "requestContext": {"http": {"method": "GET", "sourceIp": "198.51.100.31"}},
+                "rawPath": "/chk",
+                "headers": {"authorization": Value::Null},
+            }),
+            json!({
+                "requestContext": {"http": {"method": "GET", "sourceIp": "198.51.100.32"}},
+                "rawPath": "/chk",
+                "headers": {"authorization": "Basic dGVzdDp0ZXN0"},
+            }),
+            json!({
+                "requestContext": {"http": {"method": "GET", "sourceIp": "198.51.100.33"}},
+                "rawPath": "/chk",
+                "headers": {"authorization": "Bearer   "},
+            }),
+            json!({
+                "requestContext": {"http": {"method": "GET", "sourceIp": "198.51.100.34"}},
+                "rawPath": "/chk",
+                "headers": {},
+                "cookies": ["qdb_sess=not_a_valid_cookie"],
+            }),
+            json!({
+                "requestContext": {"http": {"method": "GET", "sourceIp": "198.51.100.35"}},
+                "rawPath": "/chk",
+                "headers": {},
+                "cookies": [format!("qdb_sess=+{}.{valid_sig}", now + 3600)],
+            }),
+        ];
+        for ev in &non_rotatable_events {
+            assert!(!has_rotatable_credential(ev), "must not be rotatable: {ev}");
+            let mut deps = FakeDeps::new();
+            deps.newer_secret = Some(rotated.to_string());
+            let r = handle_core(ev, now, &mut deps).await;
+            assert_eq!(status_of(&r), 401);
+            assert_eq!(
+                deps.newer_secret_calls, 0,
+                "non-rotatable credential must not trigger SSM reread: {ev}"
+            );
+        }
+
+        // 3) Valid rotated Bearer header triggers SSM reread ONCE and succeeds.
+        let rotated_bearer_ev = json!({
+            "requestContext": {"http": {"method": "GET", "sourceIp": "198.51.100.36"}},
+            "rawPath": "/chk",
+            "headers": {"Authorization": format!("Bearer {rotated}")},
+        });
+        assert!(has_rotatable_credential(&rotated_bearer_ev));
+        let mut deps_b = FakeDeps::new();
+        deps_b.newer_secret = Some(rotated.to_string());
+        let rb = handle_core(&rotated_bearer_ev, now, &mut deps_b).await;
+        assert_eq!(status_of(&rb), 200);
+        assert_eq!(deps_b.newer_secret_calls, 1);
+
+        // 4) Valid rotated <strict_exp>.<hex> qdb_sess cookie triggers SSM reread ONCE and succeeds.
+        let rotated_sess = format!("qdb_sess={}", mint_signed(rotated, "qdbsess", now + 3600));
+        let rotated_cookie_ev = json!({
+            "requestContext": {"http": {"method": "GET", "sourceIp": "198.51.100.37"}},
+            "rawPath": "/chk",
+            "headers": {},
+            "cookies": [rotated_sess],
+        });
+        assert!(has_rotatable_credential(&rotated_cookie_ev));
+        let mut deps_c = FakeDeps::new();
+        deps_c.newer_secret = Some(rotated.to_string());
+        let rc = handle_core(&rotated_cookie_ev, now, &mut deps_c).await;
+        assert_eq!(status_of(&rc), 200);
+        assert_eq!(deps_c.newer_secret_calls, 1);
+    }
+
+    #[tokio::test]
+    async fn test_wave43_multivalue_authorization_headers_fail_closed() {
+        let now = now_epoch();
+        let valid_bearer = format!("Bearer {SECRET}");
+        let valid_sess = format!("qdb_sess={}", mint_signed(SECRET, "qdbsess", now + 3600));
+
+        // 1) Matching single-element multiValueHeaders + headers succeeds (API-GW v1 / ALB parity).
+        let consistent = json!({
+            "requestContext": {"http": {"method": "GET", "sourceIp": "198.51.100.40"}},
+            "rawPath": "/chk",
+            "headers": {"Authorization": valid_bearer},
+            "multiValueHeaders": {"authorization": [valid_bearer]},
+        });
+        assert!(!has_duplicate_authorization_header(&consistent));
+        let mut deps_ok = FakeDeps::new();
+        assert_eq!(
+            status_of(&handle_core(&consistent, now, &mut deps_ok).await),
+            200
+        );
+
+        // 2) Smuggled / malformed / conflicting multiValueHeaders all fail closed (401, 0 SSM rereads).
+        let smuggled_cases = [
+            // >= 2 case-variant keys in multiValueHeaders
+            json!({
+                "requestContext": {"http": {"method": "GET", "sourceIp": "198.51.100.41"}},
+                "rawPath": "/chk",
+                "headers": {"authorization": valid_bearer},
+                "multiValueHeaders": {
+                    "authorization": [valid_bearer],
+                    "Authorization": [valid_bearer],
+                },
+                "cookies": [valid_sess],
+            }),
+            // array len() > 1 in multiValueHeaders
+            json!({
+                "requestContext": {"http": {"method": "GET", "sourceIp": "198.51.100.42"}},
+                "rawPath": "/chk",
+                "headers": {"authorization": valid_bearer},
+                "multiValueHeaders": {
+                    "Authorization": ["Bearer test_wrong", valid_bearer],
+                },
+                "cookies": [valid_sess],
+            }),
+            // non-array non-null value in multiValueHeaders
+            json!({
+                "requestContext": {"http": {"method": "GET", "sourceIp": "198.51.100.43"}},
+                "rawPath": "/chk",
+                "headers": {"authorization": valid_bearer},
+                "multiValueHeaders": {"Authorization": valid_bearer},
+            }),
+            // conflicting value between headers and multiValueHeaders
+            json!({
+                "requestContext": {"http": {"method": "GET", "sourceIp": "198.51.100.44"}},
+                "rawPath": "/chk",
+                "headers": {"authorization": valid_bearer},
+                "multiValueHeaders": {"Authorization": ["Bearer test_other"]},
+            }),
+            // multiValueHeaders has auth while headers omits it
+            json!({
+                "requestContext": {"http": {"method": "GET", "sourceIp": "198.51.100.45"}},
+                "rawPath": "/chk",
+                "headers": {},
+                "multiValueHeaders": {"Authorization": [valid_bearer]},
+                "cookies": [valid_sess],
+            }),
+            // headers has auth while multiValueHeaders has empty array
+            json!({
+                "requestContext": {"http": {"method": "GET", "sourceIp": "198.51.100.46"}},
+                "rawPath": "/chk",
+                "headers": {"authorization": valid_bearer},
+                "multiValueHeaders": {"Authorization": []},
+            }),
+        ];
+        for ev in &smuggled_cases {
+            assert!(
+                has_duplicate_authorization_header(ev),
+                "must detect smuggled/conflicting multiValueHeaders: {ev}"
+            );
+            assert!(!has_rotatable_credential(ev));
+            let mut deps = FakeDeps::new();
+            deps.newer_secret = Some("test_rotated_secret_value".to_string());
+            let r = handle_core(ev, now, &mut deps).await;
+            assert_eq!(status_of(&r), 401, "must reject {ev}");
+            assert!(deps.back_calls.is_empty());
+            assert_eq!(deps.newer_secret_calls, 0);
         }
     }
 }

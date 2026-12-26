@@ -33,9 +33,10 @@
 //! - Closing the frame ring rejects subsequent admissions. Previously
 //!   accepted frames still depend on WAL write/flush or their live fold.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, TryLockError};
 use std::time::Duration;
 
 use tickvault_common::error_code::ErrorCode;
@@ -199,18 +200,53 @@ struct InFlight {
     unbacked: AtomicU64,
 }
 
+/// Bounded staging capacity inside [`OffloadQueue`]. Kept at 1 so upstream
+/// `sync_channel` backpressure and spare-buffer ceilings remain tight while
+/// [`Condvar::wait`] releases the mutex whenever the worker parks.
+const OFFLOAD_QUEUE_BUFFER_CAP: usize = 1;
+
+/// Bounded wait in [`OffloadQueue::abandoned_residue`] for an active relay
+/// thread parked on `not_full` to complete its non-blocking `rx.try_recv()`
+/// sweep into the staging buffer.
+const ABANDONED_RELAY_DRAIN_WAIT_MS: u64 = 50;
+const ABANDONED_RELAY_DRAIN_WAIT: Duration = Duration::from_millis(ABANDONED_RELAY_DRAIN_WAIT_MS);
+
+/// Bounded `try_lock` spin retries in [`OffloadQueue::abandoned_residue`] so a
+/// shutdown call never reports false `None` (`-1, -1, -1`) if a worker or relay
+/// is momentarily inside its ~50 ns push/pop critical section.
+const ABANDONED_LOCK_SPIN_ATTEMPTS: u32 = 64;
+
+/// State guarded by `OffloadQueue::queue`.
+struct QueueInner<T> {
+    /// Bounded staging queue + closed flag (`(VecDeque<T>, bool)`).
+    buf: (VecDeque<T>, bool),
+    /// Upstream `mpsc::Receiver`, held inline until `next()` first parks on an
+    /// empty channel (or if relay spawning is refused).
+    rx: Option<Receiver<T>>,
+    /// True while a blocking relay thread owns `rx`.
+    relay_active: bool,
+    /// True while the relay thread is parked in blocking `rx.recv()`.
+    relay_in_recv: bool,
+    /// Set by `abandoned_residue()` to wake a relay parked on `not_full` so it
+    /// sweeps remaining non-blocking `rx.try_recv()` items into `buf.0`.
+    abandoned: bool,
+}
+
 /// A writer thread's queue, shared with the shutdown join so an abandoned
 /// thread's batches can be counted in rows.
 ///
 /// The thread takes each batch with [`OffloadQueue::next`], which records it as
 /// in flight before the lock is released, and clears it with
-/// [`OffloadQueue::finished`]. The join reads both only after the producer
-/// closed the queue, when the thread holds the lock only for an instant, so
-/// `try_lock` succeeds unless that instant is now (then the residue is
-/// unknown, and said so). One uncontended lock per batch, on the writer
-/// thread, never on the frame drain.
+/// [`OffloadQueue::finished`]. When the channel is empty, `next` parks on a
+/// [`Condvar`] (releasing the queue mutex while idle: 0 Hz idle wakeups,
+/// microsecond wake latency, and uncontended [`OffloadQueue::abandoned_residue`]).
+/// One uncontended lock per batch, on the writer thread, never on the frame
+/// drain.
 pub(super) struct OffloadQueue<T> {
-    queue: Arc<Mutex<Receiver<T>>>,
+    queue: Arc<Mutex<QueueInner<T>>>,
+    not_empty: Arc<Condvar>,
+    not_full: Arc<Condvar>,
+    relay_done: Arc<Condvar>,
     in_flight: Arc<InFlight>,
     measure: fn(&T) -> (u64, bool),
 }
@@ -219,39 +255,174 @@ impl<T> Clone for OffloadQueue<T> {
     fn clone(&self) -> Self {
         Self {
             queue: Arc::clone(&self.queue),
+            not_empty: Arc::clone(&self.not_empty),
+            not_full: Arc::clone(&self.not_full),
+            relay_done: Arc::clone(&self.relay_done),
             in_flight: Arc::clone(&self.in_flight),
             measure: self.measure,
         }
     }
 }
 
-impl<T> OffloadQueue<T> {
+fn relay_loop<T>(
+    queue: Arc<Mutex<QueueInner<T>>>,
+    not_empty: Arc<Condvar>,
+    not_full: Arc<Condvar>,
+    relay_done: Arc<Condvar>,
+) {
+    let mut guard = match queue.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let Some(rx) = guard.rx.take() else {
+        guard.relay_active = false;
+        relay_done.notify_all();
+        return;
+    };
+    loop {
+        // Wait until the bounded VecDeque has room (or abandonment requests a
+        // non-blocking sweep) BEFORE calling `rx.recv()`, so no batch is ever
+        // hidden on this thread's stack while the worker is stalled.
+        while guard.buf.0.len() >= OFFLOAD_QUEUE_BUFFER_CAP && !guard.abandoned {
+            guard = match not_full.wait(guard) {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
+        if guard.abandoned {
+            while let Ok(batch) = rx.try_recv() {
+                guard.buf.0.push_back(batch);
+            }
+            guard.buf.1 = true;
+            guard.relay_active = false;
+            not_empty.notify_all();
+            relay_done.notify_all();
+            return;
+        }
+        guard.relay_in_recv = true;
+        drop(guard);
+
+        let received = rx.recv();
+
+        guard = match queue.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.relay_in_recv = false;
+        match received {
+            Ok(batch) => {
+                guard.buf.0.push_back(batch);
+                not_empty.notify_one();
+            }
+            Err(_) => {
+                guard.buf.1 = true;
+                guard.relay_active = false;
+                not_empty.notify_all();
+                relay_done.notify_all();
+                return;
+            }
+        }
+    }
+}
+
+impl<T: Send + 'static> OffloadQueue<T> {
     /// Wraps a receiver. `measure` returns a batch's rows and whether any of
     /// them has no WAL record.
     pub(super) fn new(rx: Receiver<T>, measure: fn(&T) -> (u64, bool)) -> Self {
         Self {
-            queue: Arc::new(Mutex::new(rx)),
+            queue: Arc::new(Mutex::new(QueueInner {
+                buf: (VecDeque::with_capacity(OFFLOAD_QUEUE_BUFFER_CAP), false),
+                rx: Some(rx),
+                relay_active: false,
+                relay_in_recv: false,
+                abandoned: false,
+            })),
+            not_empty: Arc::new(Condvar::new()),
+            not_full: Arc::new(Condvar::new()),
+            relay_done: Arc::new(Condvar::new()),
             in_flight: Arc::new(InFlight::default()),
             measure,
         }
     }
 
-    /// Blocks for the next batch; `None` once the producer closed the queue
-    /// and it is empty. The batch is recorded as in flight before the lock is
-    /// released, so the join never sees it in neither place.
-    pub(super) fn next(&self) -> Option<T> {
-        let guard = match self.queue.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let batch = guard.recv().ok()?;
-        let (rows, unbacked) = (self.measure)(&batch);
+    fn record_in_flight(&self, batch: &T) {
+        let (rows, unbacked) = (self.measure)(batch);
         self.in_flight.rows.store(rows, Ordering::Release);
         self.in_flight
             .unbacked
             .store(u64::from(unbacked), Ordering::Release);
-        drop(guard);
-        Some(batch)
+    }
+
+    fn spawn_relay(&self) -> bool {
+        let queue = Arc::clone(&self.queue);
+        let not_empty = Arc::clone(&self.not_empty);
+        let not_full = Arc::clone(&self.not_full);
+        let relay_done = Arc::clone(&self.relay_done);
+        std::thread::Builder::new()
+            // APPROVED: one relay thread name per offload queue on first park (cold), never per frame
+            .name(String::from("tv-offload-relay"))
+            .spawn(move || relay_loop(queue, not_empty, not_full, relay_done))
+            .is_ok()
+    }
+
+    /// Waits for the next batch; `None` once the producer closed the queue and
+    /// it is empty. The batch is recorded as in flight before the lock is
+    /// released, so the join never sees it in neither place.
+    ///
+    /// Parks on `Condvar::wait` when idle, releasing `self.queue` so idle
+    /// workers incur 0 Hz wakeups, wake in microseconds on arrival, and never
+    /// contend with shutdown's [`Self::abandoned_residue`].
+    pub(super) fn next(&self) -> Option<T> {
+        let mut guard = match self.queue.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        loop {
+            if let Some(batch) = guard.buf.0.pop_front() {
+                self.not_full.notify_one();
+                self.record_in_flight(&batch);
+                return Some(batch);
+            }
+            if let Some(ref rx) = guard.rx {
+                match rx.try_recv() {
+                    Ok(batch) => {
+                        self.record_in_flight(&batch);
+                        return Some(batch);
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        guard.buf.1 = true;
+                        guard.rx = None;
+                        return None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        if !guard.relay_active {
+                            if self.spawn_relay() {
+                                guard.relay_active = true;
+                            } else if let Some(ref rx_fallback) = guard.rx {
+                                return match rx_fallback.recv() {
+                                    Ok(batch) => {
+                                        self.record_in_flight(&batch);
+                                        Some(batch)
+                                    }
+                                    Err(_) => {
+                                        guard.buf.1 = true;
+                                        guard.rx = None;
+                                        None
+                                    }
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+            if guard.buf.1 {
+                return None;
+            }
+            guard = match self.not_empty.wait(guard) {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
     }
 
     /// The batch from the last [`Self::next`] is done (landed or rescued).
@@ -263,14 +434,24 @@ impl<T> OffloadQueue<T> {
     /// What the thread still holds: the batch in flight plus every batch
     /// still queued, which this call takes (and drops: the process is
     /// exiting, and a dropped rescue batch keeps its watermark floor, so its
-    /// backed rows stay replayable). `None` when the thread holds the lock at
-    /// this instant, so the queue cannot be read.
+    /// backed rows stay replayable). `None` when the lock stays contended for
+    /// the entire bounded spin window, so the queue cannot be read.
     pub(super) fn abandoned_residue(&self) -> Option<BatchResidue> {
-        let guard = match self.queue.try_lock() {
-            Ok(guard) => guard,
-            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => return None,
-        };
+        let mut acquired = None;
+        for _ in 0..ABANDONED_LOCK_SPIN_ATTEMPTS {
+            match self.queue.try_lock() {
+                Ok(guard) => {
+                    acquired = Some(guard);
+                    break;
+                }
+                Err(TryLockError::Poisoned(poisoned)) => {
+                    acquired = Some(poisoned.into_inner());
+                    break;
+                }
+                Err(TryLockError::WouldBlock) => std::hint::spin_loop(),
+            }
+        }
+        let mut guard = acquired?;
         let mut residue = BatchResidue::default();
         let in_flight_rows = self.in_flight.rows.load(Ordering::Acquire);
         if in_flight_rows > 0 {
@@ -279,9 +460,44 @@ impl<T> OffloadQueue<T> {
                 self.in_flight.unbacked.load(Ordering::Acquire) != 0,
             );
         }
-        while let Ok(batch) = guard.try_recv() {
+        while let Some(batch) = guard.buf.0.pop_front() {
             let (rows, unbacked) = (self.measure)(&batch);
             residue.note(rows, unbacked);
+        }
+        if let Some(ref rx) = guard.rx {
+            while let Ok(batch) = rx.try_recv() {
+                let (rows, unbacked) = (self.measure)(&batch);
+                residue.note(rows, unbacked);
+            }
+            return Some(residue);
+        }
+        // If the relay thread is parked on `not_full` (stalled worker with a
+        // full queue), wake it to sweep remaining `rx.try_recv()` items into
+        // `buf.0` within a bounded wait so every queued batch is counted.
+        if guard.relay_active && !guard.relay_in_recv {
+            guard.abandoned = true;
+            self.not_full.notify_all();
+            let deadline = std::time::Instant::now() + ABANDONED_RELAY_DRAIN_WAIT;
+            while guard.relay_active && !guard.relay_in_recv {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    break;
+                };
+                if rem.is_zero() {
+                    break;
+                }
+                let (next_guard, wait_res) = match self.relay_done.wait_timeout(guard, rem) {
+                    Ok(pair) => pair,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                guard = next_guard;
+                if wait_res.timed_out() {
+                    break;
+                }
+            }
+            while let Some(batch) = guard.buf.0.pop_front() {
+                let (rows, unbacked) = (self.measure)(&batch);
+                residue.note(rows, unbacked);
+            }
         }
         Some(residue)
     }
@@ -554,10 +770,11 @@ mod tests {
         seed_shutdown_loss_baselines();
     }
 
-    /// The ring tail spends part of `main`'s lane budget, so offload grace +
-    /// pre-join margin + tail must still fit. `main.rs`'s constants are
-    /// private, so they are read from source (one scan of `main.rs` through
-    /// `std::fs`, not `include_str!`, matching the house budget rule).
+    /// The ring tail and drain thread teardown spend part of `main`'s lane
+    /// budget, so offload grace + pre-join margin + tail + drain teardown must
+    /// still fit. `main.rs`'s constants are private, so they are read from
+    /// source (one scan of `main.rs` through `std::fs`, not `include_str!`,
+    /// matching the house budget rule).
     #[test]
     fn the_ring_tail_budget_fits_the_lane_budget() {
         let main_rs = std::fs::read_to_string(
@@ -571,9 +788,131 @@ mod tests {
             .expect("main.rs must declare the lane shutdown flush budget");
         let margin = 2 * tickvault_storage::depth_persistence::ILP_REQUEST_TIMEOUT_SECS;
         assert!(
-            super::super::OFFLOAD_SHUTDOWN_GRACE_SECS + margin + SHUTDOWN_RING_TAIL_BUDGET_SECS
+            super::super::OFFLOAD_SHUTDOWN_GRACE_SECS
+                + margin
+                + SHUTDOWN_RING_TAIL_BUDGET_SECS
+                + crate::drain_thread::DRAIN_THREAD_TEARDOWN_BUDGET_SECS
                 <= budget,
-            "the ring tail no longer fits main's lane budget ({budget} s)"
+            "the ring tail + drain teardown no longer fits main's lane budget ({budget} s)"
         );
+    }
+
+    #[test]
+    fn test_wave43_offload_queue_abandoned_residue_never_starved_by_idle_worker() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, bool)>(4);
+        let queue = OffloadQueue::new(rx, measure_pair);
+        let worker_q = queue.clone();
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered_w = Arc::clone(&entered);
+        let seen = Arc::new(Mutex::new(Vec::<(u64, bool)>::new()));
+        let seen_w = Arc::clone(&seen);
+
+        let worker = std::thread::spawn(move || {
+            entered_w.store(true, Ordering::Release);
+            while let Some(batch) = worker_q.next() {
+                seen_w.lock().expect("seen").push(batch);
+                worker_q.finished();
+            }
+        });
+
+        while !entered.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        // Let the worker park on Condvar::wait on an empty open channel.
+        // Because Condvar::wait releases the mutex while parked,
+        // `abandoned_residue()` never contends and never returns `(-1, -1, -1)`.
+        std::thread::sleep(Duration::from_millis(15));
+        for _ in 0..10 {
+            let residue = queue
+                .abandoned_residue()
+                .expect("idle worker in next() must never starve abandoned_residue() into None");
+            assert_eq!(residue, BatchResidue::default());
+            assert_eq!(residue_fields(Some(residue)), (0, 0, 0));
+        }
+
+        // Worker wakes immediately via Condvar on new batches, finishes them,
+        // and exits cleanly on channel close.
+        let wake_start = std::time::Instant::now();
+        tx.send((12, true)).expect("send 1");
+        tx.send((8, false)).expect("send 2");
+        drop(tx);
+        worker.join().expect("worker exits on channel close");
+        assert!(
+            wake_start.elapsed() < Duration::from_secs(1),
+            "condvar wake + exit should complete promptly"
+        );
+        assert_eq!(*seen.lock().expect("seen"), vec![(12, true), (8, false)]);
+        assert_eq!(
+            queue.abandoned_residue().expect("drained"),
+            BatchResidue::default()
+        );
+    }
+
+    #[test]
+    fn test_wave43_offload_queue_condvar_stalled_worker_sweeps_full_channel_residue() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, bool)>(4);
+        let queue = OffloadQueue::new(rx, measure_pair);
+        let worker_q = queue.clone();
+        let (got_first_tx, got_first_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
+        // Worker parks idle first (activating the Condvar relay), takes batch 1,
+        // then stalls as if wedged on QuestDB.
+        let worker = std::thread::spawn(move || {
+            let first = worker_q.next().expect("batch 1");
+            assert_eq!(first, (10, true));
+            let _ = got_first_tx.send(());
+            let _ = release_rx.recv();
+            worker_q.finished();
+        });
+
+        // Let worker park on Condvar::wait first so the relay thread owns `rx`.
+        std::thread::sleep(Duration::from_millis(15));
+        tx.send((10, true)).expect("send 1");
+        got_first_rx
+            .recv()
+            .expect("worker holding batch 1 in flight");
+
+        // Now queue 3 more batches behind the stalled worker (1 staged in the
+        // bounded VecDeque + 2 buffered in sync_channel) and close the producer.
+        tx.send((20, false)).expect("send 2");
+        tx.send((5, true)).expect("send 3");
+        tx.send((7, true)).expect("send 4");
+        drop(tx);
+
+        // Wait briefly for relay to stage batch 2 into bounded VecDeque and park on `not_full`.
+        let deadline = std::time::Instant::now() + Duration::from_millis(200);
+        while std::time::Instant::now() < deadline {
+            let g = queue.queue.lock().expect("lock");
+            if g.buf.0.len() == OFFLOAD_QUEUE_BUFFER_CAP && !g.relay_in_recv {
+                break;
+            }
+            drop(g);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        {
+            let g = queue.queue.lock().expect("lock");
+            assert!(
+                g.buf.0.len() <= OFFLOAD_QUEUE_BUFFER_CAP,
+                "staging VecDeque must stay bounded at {OFFLOAD_QUEUE_BUFFER_CAP}"
+            );
+        }
+
+        // Shutdown abandonment must count batch 1 (in flight) + batch 2 (VecDeque)
+        // + batches 3 & 4 (swept from sync_channel by the relay).
+        let residue = queue
+            .abandoned_residue()
+            .expect("abandoned_residue must succeed uncontended");
+        assert_eq!(
+            residue,
+            BatchResidue {
+                batches: 4,
+                rows: 42,
+                unbacked_rows: 22,
+            }
+        );
+
+        let _ = release_tx.send(());
+        worker.join().expect("worker exits");
     }
 }

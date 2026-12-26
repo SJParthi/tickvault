@@ -965,6 +965,9 @@ pub struct SealSpillWriter {
     /// The spill directory itself was created: its parent's entry too.
     parent_unsynced: AtomicBool,
     superseded: SupersededCounters,
+    /// PR11 row 189: minimum filesystem free headroom required before accepting
+    /// a seal spill write (defaults to `SPILL_MIN_FREE_HEADROOM_BYTES`).
+    min_free_bytes: u64,
     /// Test-only counts taken at the disk call and at the append lock
     /// (audit PR40c-f). Compiled out of production builds.
     #[cfg(test)]
@@ -1076,6 +1079,7 @@ impl SealSpillWriter {
             dir_unsynced: AtomicBool::new(false),
             parent_unsynced: AtomicBool::new(false),
             superseded: SupersededCounters::resolve(),
+            min_free_bytes: crate::tick_persistence::SPILL_MIN_FREE_HEADROOM_BYTES,
             #[cfg(test)]
             probes: SpillTestProbes::default(),
         }
@@ -1098,6 +1102,16 @@ impl SealSpillWriter {
     // TEST-EXEMPT: test-only helper used as construction source by every test in this module (test_append_seal_then_read_all_roundtrip, test_seal_spill_writer_clear_*, test_seal_spill_writer_truncated_tail_*, etc.). Separate name-matched test would be redundant.
     pub fn with_spill_dir_for_test(dir: PathBuf) -> Self {
         Self::in_dir(dir)
+    }
+
+    /// Test helper: overrides the free-space headroom floor for deterministic
+    /// PR11 low-disk refusal tests without filling a real volume.
+    #[must_use]
+    // WIRING-EXEMPT: test-only builder override exercised by Wave-43 storage extreme tests.
+    // TEST-EXEMPT: exercised by wave43_storage_extreme_tests::test_wave43_seal_spill_and_dlq_free_space_floor.
+    pub fn with_min_free_bytes_for_test(mut self, min_free_bytes: u64) -> Self {
+        self.min_free_bytes = min_free_bytes;
+        self
     }
 
     /// `write(2)` calls the two append paths have made, counted at the call
@@ -1392,12 +1406,49 @@ impl SealSpillWriter {
     /// is tier 2 of the ring → spill → DLQ chain and runs off the socket read
     /// path.
     ///
+    /// PR11 row 189: refuses a spill write when filesystem free space is below
+    /// `self.min_free_bytes + write_bytes` so seal spilling can never exhaust
+    /// the volume's emergency headroom. Runs outside `self.state`.
+    fn ensure_free_space_headroom(&self, write_bytes: u64) -> Result<()> {
+        if self.min_free_bytes == 0 {
+            return Ok(());
+        }
+        let probe_path = if self.spill_dir.exists() {
+            self.spill_dir.as_path()
+        } else {
+            self.spill_dir
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+        };
+        if let Some(free) = crate::tick_persistence::spill_free_bytes(probe_path)
+            && free < self.min_free_bytes.saturating_add(write_bytes)
+        {
+            self.err_write.increment(1);
+            error!(
+                code = tickvault_common::error_code::ErrorCode::AggregatorSeal01IlpFailed.code_str(),
+                source = "seal_spill_free_space_floor",
+                free_bytes = free,
+                min_free_bytes = self.min_free_bytes,
+                write_bytes,
+                spill_dir = ?self.spill_dir,
+                "seal spill refused: filesystem free headroom below SPILL_MIN_FREE_HEADROOM_BYTES"
+            );
+            return Err(anyhow::anyhow!(
+                "seal spill refused: free space headroom ({free}B) below floor ({}B)",
+                self.min_free_bytes
+            ));
+        }
+        Ok(())
+    }
+
     /// Per locked decision L-C1, this is the SECOND tier of the
     /// ring → spill → DLQ chain. Failures bubble up to the caller
     /// (writer task) which then escalates to the DLQ tier (next
     /// slice) and on triple failure logs
     /// `error!(code = AGGREGATOR-DROP-01)`.
     pub fn append_seal(&self, seal: &SerializedSeal, now_unix_secs: i64) -> Result<()> {
+        self.ensure_free_space_headroom(SEAL_SPILL_RECORD_SIZE as u64)?;
         let bytes = seal.to_bytes();
         let mut state = self.lock_state();
         let SpillState {
@@ -1774,6 +1825,12 @@ impl SealSpillWriter {
         I::IntoIter: Clone,
     {
         let seals = seals.into_iter();
+        let max_write_bytes = seals.clone().count().saturating_mul(SEAL_SPILL_RECORD_SIZE);
+        if max_write_bytes == 0 {
+            return Ok(());
+        }
+        self.ensure_free_space_headroom(u64::try_from(max_write_bytes).unwrap_or(u64::MAX))
+            .map_err(BatchSpillFailure::nothing_kept)?;
         let mut state = self.lock_state();
         let SpillState {
             open,

@@ -19,6 +19,7 @@
 //! second walk is O(open positions), O(1) while nothing is held.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::trading_calendar::TradingCalendar;
@@ -42,10 +43,10 @@ use super::{
 
 /// Seconds without a price, in the session, after which a held position's
 /// last price no longer counts as its price.
-pub(super) const HELD_PRICE_STALE_SECS: i64 = 300;
+pub(super) const HELD_PRICE_STALE_SECS: u64 = 300;
 /// How often the safety file is written while something is held, so the price
 /// a restart reads back is at most this old.
-const CHECKPOINT_WHILE_HELD_SECS: i64 = 60;
+const CHECKPOINT_WHILE_HELD_SECS: u64 = 60;
 const SECS_PER_MINUTE: i64 = 60;
 /// Continuous trading, [09:15, 15:30) IST: outside it silence is normal.
 const PRICED_FROM_SECS_OF_DAY_IST: u32 = 9 * 3600 + 15 * 60;
@@ -90,9 +91,9 @@ pub(super) fn prices_expected(
 
 #[derive(Debug, Clone, Copy)]
 struct Priced {
-    /// UTC second of the newest price; `None` for a position restored after a
-    /// restart and not priced since.
-    at_secs: Option<i64>,
+    /// Monotonic instant of the newest price (immune to NTP wall-clock jumps);
+    /// `None` for a position restored after a restart and not priced since.
+    at_mono: Option<Instant>,
     /// The minute whose profit line was already written.
     pnl_minute: i64,
 }
@@ -105,7 +106,7 @@ pub(super) struct HeldWatch {
     /// The count last logged and published ([`Self::refresh`]).
     shown: usize,
     books_disagree: bool,
-    next_checkpoint_secs: i64,
+    next_checkpoint: Option<Instant>,
 }
 
 impl HeldWatch {
@@ -121,7 +122,7 @@ impl HeldWatch {
         self.priced.insert(
             key,
             Priced {
-                at_secs: None,
+                at_mono: None,
                 pnl_minute: i64::MIN,
             },
         );
@@ -131,13 +132,18 @@ impl HeldWatch {
     /// A price the risk engine accepted for a held position. Returns `true`
     /// for the first one of a minute (its profit line is due). One probe,
     /// O(1).
-    pub(super) fn note_price(&mut self, key: (u64, ExchangeSegment), now_secs: i64) -> bool {
+    pub(super) fn note_price(
+        &mut self,
+        key: (u64, ExchangeSegment),
+        now_secs: i64,
+        now_mono: Instant,
+    ) -> bool {
         let minute = now_secs.div_euclid(SECS_PER_MINUTE);
         let p = self.priced.entry(key).or_insert(Priced {
-            at_secs: None,
+            at_mono: None,
             pnl_minute: i64::MIN,
         });
-        p.at_secs = Some(now_secs);
+        p.at_mono = Some(now_mono);
         let first = p.pnl_minute != minute;
         p.pnl_minute = minute;
         first
@@ -165,27 +171,28 @@ impl HeldWatch {
     /// Counts the held positions with no fresh price. Outside the session
     /// silence is normal, so each clock restarts there; a restored position
     /// stays unpriced until a price comes. O(open), O(1) while flat.
-    pub(super) fn refresh(&mut self, risk: &RiskEngine, now_secs: i64, in_session: bool) {
+    pub(super) fn refresh(&mut self, risk: &RiskEngine, now_mono: Instant, in_session: bool) {
         if risk.open_position_count() == 0 {
             self.priced.clear();
             self.stale = 0;
         } else {
             self.priced
                 .retain(|&(sid, seg), _| risk.net_lots_for_in_segment(sid, seg) != 0);
+            let stale_limit = Duration::from_secs(HELD_PRICE_STALE_SECS);
             let mut stale = 0;
             for key in risk.open_position_keys() {
                 let p = self.priced.entry(key).or_insert(Priced {
-                    at_secs: Some(now_secs),
+                    at_mono: Some(now_mono),
                     pnl_minute: i64::MIN,
                 });
-                match p.at_secs {
+                match p.at_mono {
                     None => stale += 1,
                     Some(at) if in_session => {
-                        if now_secs.saturating_sub(at) >= HELD_PRICE_STALE_SECS {
+                        if now_mono.saturating_duration_since(at) >= stale_limit {
                             stale += 1;
                         }
                     }
-                    Some(_) => p.at_secs = Some(now_secs),
+                    Some(_) => p.at_mono = Some(now_mono),
                 }
             }
             self.stale = stale;
@@ -212,12 +219,13 @@ impl HeldWatch {
     }
 
     /// Whether the safety file is due a write for its prices: once a minute
-    /// while something is held. O(1).
-    pub(super) fn checkpoint_due(&mut self, holding: bool, now_secs: i64) -> bool {
-        if !holding || now_secs < self.next_checkpoint_secs {
+    /// while something is held. Monotonic, immune to NTP jumps. O(1).
+    pub(super) fn checkpoint_due(&mut self, holding: bool, now_mono: Instant) -> bool {
+        if !holding || self.next_checkpoint.is_some_and(|next| now_mono < next) {
             return false;
         }
-        self.next_checkpoint_secs = now_secs.saturating_add(CHECKPOINT_WHILE_HELD_SECS);
+        self.next_checkpoint =
+            now_mono.checked_add(Duration::from_secs(CHECKPOINT_WHILE_HELD_SECS));
         true
     }
 }
@@ -441,26 +449,27 @@ mod tests {
     fn test_refresh_blocks_new_risk_after_the_price_goes_quiet_and_clears_on_a_price() {
         let mut r = risk();
         let mut w = HeldWatch::default();
-        w.refresh(&r, 1_000, true);
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        w.refresh(&r, at(0), true);
         assert_eq!(w.entry_block(), None, "nothing held");
         r.record_fill_in_segment(7, SEG, 1, 100.0, 75);
-        w.refresh(&r, 1_000, true);
+        w.refresh(&r, at(0), true);
         assert_eq!(w.entry_block(), None, "just bought");
-        w.refresh(&r, 1_000 + HELD_PRICE_STALE_SECS - 1, true);
+        w.refresh(&r, at(HELD_PRICE_STALE_SECS - 1), true);
         assert_eq!(w.entry_block(), None);
-        w.refresh(&r, 1_000 + HELD_PRICE_STALE_SECS, true);
+        w.refresh(&r, at(HELD_PRICE_STALE_SECS), true);
         assert_eq!(w.entry_block(), Some(RiskBreach::HeldPriceStale));
-        let now = 1_000 + HELD_PRICE_STALE_SECS;
-        w.note_price((7, SEG), now);
-        w.refresh(&r, now + 1, true);
+        w.note_price((7, SEG), 1_000, at(HELD_PRICE_STALE_SECS));
+        w.refresh(&r, at(HELD_PRICE_STALE_SECS + 1), true);
         assert_eq!(w.entry_block(), None);
         // Outside the session silence is normal and the clock restarts.
-        w.refresh(&r, now + 10_000, false);
-        w.refresh(&r, now + 10_001, true);
+        w.refresh(&r, at(HELD_PRICE_STALE_SECS + 10_000), false);
+        w.refresh(&r, at(HELD_PRICE_STALE_SECS + 10_001), true);
         assert_eq!(w.entry_block(), None);
         // Sold: nothing is watched any more.
         r.record_fill_in_segment(7, SEG, -1, 100.0, 75);
-        w.refresh(&r, now + 99_999, true);
+        w.refresh(&r, at(HELD_PRICE_STALE_SECS + 99_999), true);
         assert_eq!(w.entry_block(), None);
         assert!(w.priced.is_empty());
     }
@@ -470,29 +479,33 @@ mod tests {
         let mut r = risk();
         r.record_fill_in_segment(7, SEG, 1, 100.0, 75);
         let mut w = HeldWatch::default();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
         w.note_restored((7, SEG));
         assert_eq!(w.entry_block(), Some(RiskBreach::HeldPriceStale));
         assert_eq!(w.shown, 0, "not logged yet");
-        w.refresh(&r, 1_000, false);
+        w.refresh(&r, at(0), false);
         assert_eq!(w.shown, 1, "the first look logs and publishes it");
-        w.refresh(&r, 1_001, true);
+        w.refresh(&r, at(1), true);
         assert_eq!(w.entry_block(), Some(RiskBreach::HeldPriceStale));
-        w.note_price((7, SEG), 1_002);
-        w.refresh(&r, 1_003, true);
+        w.note_price((7, SEG), 1_002, at(2));
+        w.refresh(&r, at(3), true);
         assert_eq!(w.entry_block(), None);
     }
 
     #[test]
     fn test_note_price_is_due_once_a_minute_and_checkpoint_due_once_a_minute_while_holding() {
         let mut w = HeldWatch::default();
-        assert!(w.note_price((7, SEG), 120));
-        assert!(!w.note_price((7, SEG), 179));
-        assert!(w.note_price((8, SEG), 179), "per instrument");
-        assert!(w.note_price((7, SEG), 180));
-        assert!(!w.checkpoint_due(false, 1_000));
-        assert!(w.checkpoint_due(true, 1_000));
-        assert!(!w.checkpoint_due(true, 1_059));
-        assert!(w.checkpoint_due(true, 1_060));
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        assert!(w.note_price((7, SEG), 120, at(0)));
+        assert!(!w.note_price((7, SEG), 179, at(59)));
+        assert!(w.note_price((8, SEG), 179, at(59)), "per instrument");
+        assert!(w.note_price((7, SEG), 180, at(60)));
+        assert!(!w.checkpoint_due(false, at(0)));
+        assert!(w.checkpoint_due(true, at(0)));
+        assert!(!w.checkpoint_due(true, at(CHECKPOINT_WHILE_HELD_SECS - 1)));
+        assert!(w.checkpoint_due(true, at(CHECKPOINT_WHILE_HELD_SECS)));
     }
 
     #[test]

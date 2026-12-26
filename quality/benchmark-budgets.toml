@@ -79,6 +79,9 @@ moneyness = 50                           # <50ns — matches moneyness/classify 
 # Trading crate — OMS
 oms_state_transition     = 100          # <100ns — matches oms/state_transition
 oms_invalid_transition   = 100          # <100ns — matches oms/invalid_transition (Wave 42, measured 2ns in run 51750800124; closes [elements] entry)
+oms_freeze_gate_check    = 250          # <250ns — matches oms/freeze_gate_check (Wave 43: FreezeBook O(1) limit + entry_refusal, Criterion median + per-call p99 tail gate; matches spot_price_store/hot_path_telemetry at 250ns local / 625ns CI)
+oms_order_book_lookup    = 200          # <200ns — matches oms/order_book_lookup (Wave 43: OrderManagementSystem::order O(1) active-book lookup, Criterion median + per-call p99 tail gate)
+oms_halt_switch_check    = 150          # <150ns — matches oms/halt_switch_check (Wave 43: HaltSwitch::state_at O(1) Acquire atomic check, Criterion median + per-call p99 tail gate)
 
 
 # Trading crate — Wave 7-A4 BarCache budget key RETIRED (dead live-WS sweep

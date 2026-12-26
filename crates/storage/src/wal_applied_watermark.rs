@@ -350,6 +350,9 @@ pub struct DurabilityLag {
     newest: usize,
     filled: usize,
     newest_opened_at: u64,
+    total_slots: u64,
+    cursor_slot: u64,
+    monotone: bool,
     durable_ticks: u64,
     durable_depth: u64,
 }
@@ -373,6 +376,9 @@ impl DurabilityLag {
             newest: 0,
             filled: 0,
             newest_opened_at: 0,
+            total_slots: 0,
+            cursor_slot: 0,
+            monotone: true,
             durable_ticks: 0,
             durable_depth: 0,
         }
@@ -392,15 +398,33 @@ impl DurabilityLag {
             self.newest = 0;
             self.filled = 1;
             self.newest_opened_at = now;
-        } else if now < self.newest_opened_at
-            || now
-                >= self
-                    .newest_opened_at
-                    .saturating_add(DURABILITY_SAMPLE_SPACING_NANOS)
-        {
-            self.newest = (self.newest + 1) % DURABILITY_SAMPLE_SLOTS;
-            self.filled = (self.filled + 1).min(DURABILITY_SAMPLE_SLOTS);
-            self.newest_opened_at = now;
+            self.total_slots = 1;
+            self.cursor_slot = 0;
+            self.monotone = true;
+        } else {
+            let prev = self.samples[self.newest];
+            if now < prev.taken_at || hwm_ticks < prev.hwm_ticks || hwm_depth < prev.hwm_depth {
+                self.monotone = false;
+            }
+            if now < self.newest_opened_at
+                || now
+                    >= self
+                        .newest_opened_at
+                        .saturating_add(DURABILITY_SAMPLE_SPACING_NANOS)
+            {
+                if now < self.newest_opened_at {
+                    self.monotone = false;
+                }
+                self.newest = (self.newest + 1) % DURABILITY_SAMPLE_SLOTS;
+                self.filled = (self.filled + 1).min(DURABILITY_SAMPLE_SLOTS);
+                self.total_slots = self.total_slots.saturating_add(1);
+                self.newest_opened_at = now;
+            } else {
+                // In-place refresh of the newest slot: if the monotone cursor
+                // already advanced past it (e.g. `lag_nanos == 0`), step back
+                // one slot so the refreshed value is re-evaluated.
+                self.cursor_slot = self.cursor_slot.min(self.total_slots.saturating_sub(1));
+            }
         }
         // Inside the spacing window the newest slot is refreshed: its time
         // moves forward with its values, so a slot never claims an older read
@@ -416,9 +440,39 @@ impl DurabilityLag {
     /// before `now`: the newest sample old enough, folded into the durable
     /// floor (monotone). No sample old enough leaves the floor where it is —
     /// the direction is always "replay more".
+    ///
+    /// Amortized O(1) when timestamps and watermarks are monotonic (the normal
+    /// case): a forward cursor visits each ring slot at most once instead of
+    /// scanning ~61 slots on every call. Falls back to the bounded newest-first
+    /// scan if a backward clock step or non-monotone sequence was recorded.
     #[must_use]
     pub fn durable_at(&mut self, now: u64, lag_nanos: u64) -> (u64, u64) {
-        // O(1) EXEMPT: bounded by DURABILITY_SAMPLE_SLOTS, once-a-second persist, off the drain
+        if self.filled == 0 {
+            return (self.durable_ticks, self.durable_depth);
+        }
+        if self.monotone {
+            let oldest_slot = self.total_slots.saturating_sub(self.filled as u64);
+            if self.cursor_slot < oldest_slot {
+                self.cursor_slot = oldest_slot;
+            }
+            // Amortized O(1): each slot in the ring is advanced across at most once.
+            while self.cursor_slot < self.total_slots {
+                let dist_from_newest =
+                    usize::try_from(self.total_slots - 1 - self.cursor_slot).unwrap_or(0);
+                let at = (self.newest + DURABILITY_SAMPLE_SLOTS - dist_from_newest)
+                    % DURABILITY_SAMPLE_SLOTS;
+                let sample = self.samples[at];
+                if sample.taken_at <= now && now - sample.taken_at >= lag_nanos {
+                    self.durable_ticks = self.durable_ticks.max(sample.hwm_ticks);
+                    self.durable_depth = self.durable_depth.max(sample.hwm_depth);
+                    self.cursor_slot = self.cursor_slot.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+            return (self.durable_ticks, self.durable_depth);
+        }
+        // O(1) EXEMPT: bounded by DURABILITY_SAMPLE_SLOTS, fallback after backward clock step
         for back in 0..self.filled {
             let at = (self.newest + DURABILITY_SAMPLE_SLOTS - back) % DURABILITY_SAMPLE_SLOTS;
             let sample = self.samples[at];
@@ -843,8 +897,12 @@ impl AppliedSnapshot {
     ///   (the one ending within a slack below `skip_below`).
     #[must_use]
     pub fn segment_is_applied(&self, first: u64, hi: u64) -> bool {
-        self.range_is_applied(AppliedSink::Ticks, first, hi)
-            && self.range_is_applied(AppliedSink::Depth, first, hi)
+        // `below_watermarks_by_a_slack(hi)` strictly implies `skip_below > 0`
+        // and `hi < skip_below` for both sinks, and `[reorder_reach_lo(first),
+        // reorder_reach_hi(hi)]` is a superset of `[first, hi]`, so a single
+        // `unapplied_in` pass is mathematically equivalent to the former 3× scan.
+        first != 0
+            && first <= hi
             && self.below_watermarks_by_a_slack(hi)
             && !self.unapplied_in(first, hi, reorder_reach_lo(first), reorder_reach_hi(hi))
     }
@@ -1459,6 +1517,11 @@ struct RangesState {
     /// Monotonic RAM mutation counter so an unlocked sidecar fsync never marks
     /// a concurrently modified `RangesState` as durable (Wave-42 H8).
     version: u64,
+    /// `true` whenever `ranges` or `migrated_span` has an unpersisted mutation
+    /// (including transitions to empty), so `persist_at_locked` retries writing
+    /// an empty sidecar after a transient ENOSPC instead of leaving a stale
+    /// non-empty `unapplied_ranges.tvur` on disk.
+    ranges_dirty: bool,
 }
 
 impl RangesState {
@@ -1470,6 +1533,7 @@ impl RangesState {
             durable_gen: 0,
             next_gen: 0,
             version: 0,
+            ranges_dirty: false,
         }
     }
 
@@ -1478,6 +1542,7 @@ impl RangesState {
     /// `durable_gen`. O(1).
     fn mark_dirty(&mut self) {
         self.durable_gen = 0;
+        self.ranges_dirty = true;
         self.version = self.version.wrapping_add(1);
     }
 
@@ -1943,6 +2008,7 @@ impl AppliedWatermark {
             // Durable as-is only when the RAM set IS the sidecar it came from.
             if before.is_empty() && snap.ranges_gen != 0 && state.ranges == snap.ranges {
                 state.durable_gen = snap.ranges_gen;
+                state.ranges_dirty = false;
                 state.version = state.version.wrapping_add(1);
             } else if state.ranges != before {
                 state.mark_dirty();
@@ -3096,7 +3162,7 @@ impl AppliedWatermark {
         };
         let (snap_version, file) = {
             let state = self.lock_ranges();
-            if state.durable_gen != 0 {
+            if state.durable_gen != 0 && !state.ranges_dirty {
                 return;
             }
             let generation = if state.next_gen == 0 {
@@ -3124,6 +3190,7 @@ impl AppliedWatermark {
                         && state.migrated_span == file.migrated_span
                     {
                         state.durable_gen = file.generation;
+                        state.ranges_dirty = false;
                     }
                 }
                 if self.ranges_failing.swap(false, Ordering::AcqRel) {
@@ -3622,7 +3689,7 @@ impl AppliedWatermark {
             if bounded {
                 state.mark_dirty();
             }
-            bounded || (state.durable_gen == 0 && !state.ranges.is_empty())
+            bounded || state.ranges_dirty || (state.durable_gen == 0 && !state.ranges.is_empty())
         };
         if need_sidecar {
             self.persist_ranges_unlocked(wait);
@@ -7249,5 +7316,88 @@ mod wide_range_tests {
             between.contains("};"),
             "self.ranges guard must drop before file.persist runs: {between}"
         );
+    }
+
+    #[test]
+    fn test_wave43_empty_sidecar_retries_after_transient_persist_failure() {
+        let dir = scratch_dir();
+        let wm = AppliedWatermark::new_for_tests();
+        wm.bind(&dir);
+        wm.note_ticks_acked(10_000_000_000);
+        wm.note_depth_acked(10_000_000_000);
+        wm.add_unapplied_range(100, 500);
+        wm.persist_now();
+        assert_ne!(wm.lock_ranges().durable_gen, 0);
+        assert!(!wm.lock_ranges().ranges_dirty);
+
+        // Simulate transient ENOSPC / write failure on sidecar tmp file by
+        // placing a directory at the tmp path.
+        let tmp_blocker = dir.join(crate::wal_unapplied_ranges::UNAPPLIED_RANGES_TMP);
+        std::fs::create_dir(&tmp_blocker).expect("block tmp");
+
+        // Clearing ranges sets `ranges_dirty = true`; initial persist fails.
+        assert!(wm.trim_unapplied_ranges_below(1_000));
+        assert!(wm.lock_ranges().ranges.is_empty());
+        assert_eq!(wm.lock_ranges().durable_gen, 0);
+        assert!(
+            wm.lock_ranges().ranges_dirty,
+            "emptying ranges with failed persist must keep ranges_dirty set"
+        );
+
+        // Remove the blocker (disk space recovered) and call persist_now().
+        std::fs::remove_dir(&tmp_blocker).expect("unblock tmp");
+        wm.persist_now();
+
+        assert_ne!(
+            wm.lock_ranges().durable_gen,
+            0,
+            "persist_at_locked must retry empty sidecar write when ranges_dirty is true"
+        );
+        assert!(!wm.lock_ranges().ranges_dirty);
+
+        // Reloading from disk must see EMPTY ranges (no stale non-empty sidecar).
+        let reloaded = AppliedWatermark::new_for_tests();
+        reloaded.bind(&dir);
+        assert!(
+            reloaded.snapshot().ranges.is_empty(),
+            "reloaded sidecar must be empty, not stale [(100, 500)]"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_wave43_durability_lag_monotone_cursor_and_backward_fallback() {
+        const SEC: u64 = 1_000_000_000;
+        const LAG: u64 = 60 * SEC;
+
+        let mut lag = DurabilityLag::new();
+        // Record 300 seconds (> 2x DURABILITY_SAMPLE_SLOTS) with in-place
+        // refreshes inside each 1-second slot.
+        for s in 0..300_u64 {
+            lag.record(s * SEC, (s + 1) * 10, (s + 1) * 5);
+            lag.record(s * SEC + 250_000_000, (s + 1) * 10 + 3, (s + 1) * 5 + 1);
+            let (t, d) = lag.durable_at(s * SEC + 250_000_000, LAG);
+            if s < 60 {
+                assert_eq!((t, d), (0, 0));
+            } else {
+                let want_s = s - 60;
+                assert_eq!((t, d), ((want_s + 1) * 10 + 3, (want_s + 1) * 5 + 1));
+            }
+        }
+        assert!(lag.monotone);
+
+        // Zero-lag refresh edge case: consume newest slot, then refresh it in-place.
+        let mut zero_lag = DurabilityLag::new();
+        zero_lag.record(10 * SEC, 100, 50);
+        assert_eq!(zero_lag.durable_at(10 * SEC, 0), (100, 50));
+        zero_lag.record(10 * SEC + 100_000_000, 200, 80);
+        assert_eq!(zero_lag.durable_at(10 * SEC + 100_000_000, 0), (200, 80));
+
+        // Backward clock step flips monotone=false and falls back cleanly.
+        let mut back = DurabilityLag::new();
+        back.record(100 * SEC, 1000, 500);
+        back.record(50 * SEC, 1200, 600);
+        assert!(!back.monotone);
+        assert_eq!(back.durable_at(120 * SEC, LAG), (1200, 600));
     }
 }

@@ -4835,6 +4835,9 @@ pub fn replay_all_with_report_guarded<P: AsRef<Path>, R: Fn() -> Option<u64>>(
     // between kept segment i-1 and kept segment i — its frames were never
     // replayed, so kept segment i's first frame follows a gap.
     let mut gap_before_segment: Vec<bool> = vec![false; segments.len()]; // APPROVED: boot-time WAL replay, cold path
+    let mut has_successor_by_seg: Vec<bool> = (0..segments.len())
+        .map(|i| i + 1 < segments.len())
+        .collect(); // APPROVED: boot-time WAL replay, cold path
     // Segments decided SKIPPED, with the index of the kept segment that
     // follows each. They are archived only AFTER the read below, and only
     // when that kept segment was reached: one past a budget or memory stop
@@ -4845,29 +4848,22 @@ pub fn replay_all_with_report_guarded<P: AsRef<Path>, R: Fn() -> Option<u64>>(
     if let Some(applied) = applied.as_ref() {
         // A segment's range is `[its first seq, next segment's first seq − 1]`.
         // The LAST segment has no upper bound and is always read.
-        // O(1) EXEMPT: boot replay, one header read per segment, cold path
-        let firsts: Vec<u64> = segments
-            .iter()
-            .map(|p| first_frame_seq_in_segment(p))
-            .collect(); // APPROVED: boot-time WAL replay, cold path
-        let mut keep: Vec<PathBuf> = Vec::with_capacity(segments.len()); // APPROVED: boot-time WAL replay, cold path
-        let mut keep_gap: Vec<bool> = Vec::with_capacity(segments.len()); // APPROVED: boot-time WAL replay, cold path
+        let pre_skip_len = segments.len();
+        let bounds = full_disk::segment_bounds(&segments, first_frame_seq_in_segment);
+        let mut keep: Vec<PathBuf> = Vec::with_capacity(pre_skip_len); // APPROVED: boot-time WAL replay, cold path
+        let mut keep_gap: Vec<bool> = Vec::with_capacity(pre_skip_len); // APPROVED: boot-time WAL replay, cold path
+        let mut keep_has_succ: Vec<bool> = Vec::with_capacity(pre_skip_len); // APPROVED: boot-time WAL replay, cold path
         let mut skipped_since_kept = false;
         for (idx, path) in segments.iter().enumerate() {
-            let lo = firsts[idx];
-            let hi = firsts.get(idx + 1).copied().and_then(|n| n.checked_sub(1));
+            let (lo, hi) = bounds[idx];
             let skip = match hi {
                 Some(hi) if hi > 0 => segment_range_is_applied(applied, lo, hi),
                 _ => false,
             };
-            if !skip {
+            if !skip || path.file_name().is_none() {
                 keep.push(path.clone()); // APPROVED: boot-time WAL replay, cold path
                 keep_gap.push(std::mem::replace(&mut skipped_since_kept, false));
-                continue;
-            }
-            if path.file_name().is_none() {
-                keep.push(path.clone()); // APPROVED: boot-time WAL replay, cold path
-                keep_gap.push(std::mem::replace(&mut skipped_since_kept, false));
+                keep_has_succ.push(idx + 1 < pre_skip_len);
                 continue;
             }
             pending_skips.push((path.clone(), keep.len())); // APPROVED: boot-time WAL replay, cold path
@@ -4875,6 +4871,7 @@ pub fn replay_all_with_report_guarded<P: AsRef<Path>, R: Fn() -> Option<u64>>(
         }
         segments = keep;
         gap_before_segment = keep_gap;
+        has_successor_by_seg = keep_has_succ;
     }
     let mut skipped_frames = 0u64;
 
@@ -4898,6 +4895,9 @@ pub fn replay_all_with_report_guarded<P: AsRef<Path>, R: Fn() -> Option<u64>>(
     let mut gap_pending = true;
     // The same, without the pass-start assumption: set only by a real skip.
     let mut real_gap = false;
+    // Torn non-newest tail: stamps `after_gap` on the next segment's first
+    // frame without setting `batch.trailing_gap` if the newest segment is empty.
+    let mut next_seg_gap = false;
     let mut leading_gap: Option<bool> = None;
     let read_failures = ReadFailurePass::begin(wal_dir);
     for (seg_idx, path) in segments.iter().enumerate() {
@@ -4927,8 +4927,9 @@ pub fn replay_all_with_report_guarded<P: AsRef<Path>, R: Fn() -> Option<u64>>(
             stopped_for_memory = true;
             break;
         }
-        match replay_segment_core(path, applied.as_ref(), &|_, _| true, true) {
-            Ok(read) => {
+        let has_successor = has_successor_by_seg.get(seg_idx).copied().unwrap_or(false);
+        match replay_segment_walk(path, applied.as_ref(), &|_, _| true, true, has_successor) {
+            Ok((read, torn_tail)) => {
                 read_failures.forget(path);
                 let SegmentRead {
                     frames: mut batch,
@@ -4945,13 +4946,14 @@ pub fn replay_all_with_report_guarded<P: AsRef<Path>, R: Fn() -> Option<u64>>(
                     // `first.after_gap` here is the segment walk's own verdict:
                     // frames dropped in front of it inside this segment.
                     if leading_gap.is_none() {
-                        leading_gap = Some(real_gap || first.after_gap);
+                        leading_gap = Some(real_gap || next_seg_gap || first.after_gap);
                     }
-                    if gap_pending {
+                    if gap_pending || next_seg_gap {
                         first.after_gap = true;
                     }
                     gap_pending = false;
                     real_gap = false;
+                    next_seg_gap = false;
                 }
                 frames.append(&mut batch);
                 segment_ends.push((path.file_name().map(ToOwned::to_owned), frames.len()));
@@ -4962,6 +4964,10 @@ pub fn replay_all_with_report_guarded<P: AsRef<Path>, R: Fn() -> Option<u64>>(
                 if damaged || trailing_gap {
                     gap_pending = true;
                     real_gap = true;
+                }
+                if torn_tail {
+                    gap_pending = true;
+                    next_seg_gap = true;
                 }
             }
             Err(err) => {
@@ -5241,7 +5247,7 @@ pub fn replay_all_with_report_guarded<P: AsRef<Path>, R: Fn() -> Option<u64>>(
         stopped_for_disk: false,
         stopped_for_frame_cap: false,
         leading_gap: leading_gap.unwrap_or(real_gap),
-        trailing_gap: real_gap,
+        trailing_gap: real_gap || (next_seg_gap && deferred > 0),
         segment_ends,
         read_failed_segments: read_retried,
     })
@@ -6118,68 +6124,28 @@ fn segment_applied_states(
     sorted: &[PathBuf],
     view: PruneAppliedView<'_>,
 ) -> Vec<(SegmentAppliedState, u64, Option<u64>)> {
+    let bounds = full_disk::segment_bounds(sorted, first_frame_seq_in_segment);
     // O(1) EXEMPT: periodic cold prune, one entry per segment
-    match view {
-        // `archive/` segments are applied by construction, but their RANGES
-        // are still read (2026-09-29, item 45a): a boot archives a segment the
-        // watermark has passed WITHOUT reading it, and a segment holding shed
-        // depth is exactly that, so the deferred-depth check needs its range.
-        PruneAppliedView::AllApplied => {
-            let firsts: Vec<u64> = sorted
-                .iter()
-                .map(|p| first_frame_seq_in_segment(p))
-                .collect(); // APPROVED: cold prune pass
-            firsts
-                .iter()
-                .enumerate()
-                .map(|(idx, &lo)| {
-                    let hi = firsts.get(idx + 1).and_then(|n| n.checked_sub(1));
-                    (SegmentAppliedState::Applied, lo, hi)
-                })
-                .collect() // APPROVED: cold prune pass
-        }
-        // No usable watermark: every segment is `Unknown`, but the ranges are
-        // still read (item 45a) so a deferred-depth mark keeps only the
-        // segments it covers, not the whole directory.
-        PruneAppliedView::Watermark(None) => {
-            let firsts: Vec<u64> = sorted
-                .iter()
-                .map(|p| first_frame_seq_in_segment(p))
-                .collect(); // APPROVED: cold prune pass
-            firsts
-                .iter()
-                .enumerate()
-                .map(|(idx, &lo)| {
-                    let hi = firsts.get(idx + 1).and_then(|n| n.checked_sub(1));
-                    (SegmentAppliedState::Unknown, lo, hi)
-                })
-                .collect() // APPROVED: cold prune pass
-        }
-        PruneAppliedView::Watermark(Some(snap)) => {
-            let firsts: Vec<u64> = sorted
-                .iter()
-                .map(|p| first_frame_seq_in_segment(p))
-                .collect(); // APPROVED: cold prune pass
-            firsts
-                .iter()
-                .enumerate()
-                .map(|(idx, &lo)| {
-                    let hi = firsts.get(idx + 1).and_then(|n| n.checked_sub(1));
-                    let state = match hi {
-                        Some(hi) if lo > 0 && hi >= lo => {
-                            if segment_range_is_applied(snap, lo, hi) {
-                                SegmentAppliedState::Applied
-                            } else {
-                                SegmentAppliedState::Unapplied
-                            }
+    bounds
+        .into_iter()
+        .map(|(lo, hi)| {
+            let state = match view {
+                PruneAppliedView::AllApplied => SegmentAppliedState::Applied,
+                PruneAppliedView::Watermark(None) => SegmentAppliedState::Unknown,
+                PruneAppliedView::Watermark(Some(snap)) => match hi {
+                    Some(hi) if lo > 0 && hi >= lo => {
+                        if segment_range_is_applied(snap, lo, hi) {
+                            SegmentAppliedState::Applied
+                        } else {
+                            SegmentAppliedState::Unapplied
                         }
-                        _ => SegmentAppliedState::Unknown,
-                    };
-                    (state, lo, hi)
-                })
-                .collect() // APPROVED: cold prune pass
-        }
-    }
+                    }
+                    _ => SegmentAppliedState::Unknown,
+                },
+            };
+            (state, lo, hi)
+        })
+        .collect() // APPROVED: cold prune pass
 }
 
 /// The shared age-then-bytes prune, over ONE directory of `*.wal` segments.
@@ -7060,20 +7026,11 @@ pub fn deferred_segment_spans(wal_dir: &Path) -> std::io::Result<Vec<SegmentSpan
     }
     // O(1) EXEMPT: end
     paths.sort_by(|a, b| a.file_name().cmp(&b.file_name())); // O(1) EXEMPT: cold listing
-    let firsts: Vec<u64> = paths
-        .iter()
-        .map(|p| first_frame_seq_in_segment(p))
-        .collect(); // APPROVED: cold listing
-    let nexts = firsts
-        .iter()
-        .skip(1)
-        .map(|&n| n.checked_sub(1))
-        .chain(std::iter::once(None));
+    let bounds = full_disk::segment_bounds(&paths, first_frame_seq_in_segment);
     Ok(paths
         .into_iter()
-        .zip(firsts.iter().copied())
-        .zip(nexts)
-        .map(|((path, lo), hi)| SegmentSpan {
+        .zip(bounds)
+        .map(|(path, (lo, hi))| SegmentSpan {
             is_open: is_open_segment(&path),
             path,
             lo,
@@ -7179,6 +7136,29 @@ fn replay_segment_core<F: Fn(u64, WalEndpoint) -> bool>(
     keep: &F,
     report_corruption: bool,
 ) -> anyhow::Result<SegmentRead> {
+    replay_segment_core_with_successor(path, applied, keep, report_corruption, false)
+}
+
+fn replay_segment_core_with_successor<F: Fn(u64, WalEndpoint) -> bool>(
+    path: &Path,
+    applied: Option<&crate::wal_applied_watermark::AppliedSnapshot>,
+    keep: &F,
+    report_corruption: bool,
+    has_successor: bool,
+) -> anyhow::Result<SegmentRead> {
+    let (mut read, torn_tail) =
+        replay_segment_walk(path, applied, keep, report_corruption, has_successor)?;
+    read.trailing_gap |= torn_tail;
+    Ok(read)
+}
+
+fn replay_segment_walk<F: Fn(u64, WalEndpoint) -> bool>(
+    path: &Path,
+    applied: Option<&crate::wal_applied_watermark::AppliedSnapshot>,
+    keep: &F,
+    report_corruption: bool,
+    has_successor: bool,
+) -> anyhow::Result<(SegmentRead, bool)> {
     let mut unreadable = false;
     let mut dropped_as_applied = 0u64;
     // Plan ITEM 47: a frame dropped as applied leaves a gap before the next
@@ -7201,6 +7181,7 @@ fn replay_segment_core<F: Fn(u64, WalEndpoint) -> bool>(
     // segment, one flipped bit could cost ~700,000 frames that were sitting
     // intact on disk.
     let mut resync = ResyncTally::default();
+    let mut resync_budget = full_disk::RESYNC_MAX_VERIFY_BUDGET_BYTES;
     // TVW4 records whose endpoint byte this binary does not recognise. They
     // replay as `MainFeed` (total decode, never a drop) and are COUNTED here so
     // the mapping is reported once per segment rather than silently applied.
@@ -7209,7 +7190,7 @@ fn replay_segment_core<F: Fn(u64, WalEndpoint) -> bool>(
     // record, so a shorter remainder is a torn tail by construction (and a
     // resync scan could not find a record in it either).
     while i + WAL_MIN_RECORD_V1 <= buf.len() {
-        let rec = match decode_record_at(&buf, i, usize::MAX) {
+        let rec = match decode_record_at(&buf, i, usize::MAX, None) {
             RecordDecode::Record(rec) => rec,
             RecordDecode::PastEnd { declared_len } => {
                 // The record runs past EOF. A genuine torn tail — what an
@@ -7219,7 +7200,7 @@ fn replay_segment_core<F: Fn(u64, WalEndpoint) -> bool>(
                 // (Z11a): a corrupt length that merely points past EOF while
                 // valid records follow (resync finds them), and a length no
                 // writer could have produced (above every transport cap).
-                if let Some(next) = resync_from(&buf, i + 1) {
+                if let Some(next) = resync_from_budgeted(&buf, i + 1, &mut resync_budget) {
                     resync.record_gap("length_past_eof", i, next, out.len());
                     gap_pending = true;
                     i = next;
@@ -7240,7 +7221,7 @@ fn replay_segment_core<F: Fn(u64, WalEndpoint) -> bool>(
                 break;
             }
             RecordDecode::Bad(reason) => {
-                if let Some(next) = resync_from(&buf, i + 1) {
+                if let Some(next) = resync_from_budgeted(&buf, i + 1, &mut resync_budget) {
                     resync.record_gap(reason, i, next, out.len());
                     gap_pending = true;
                     i = next;
@@ -7402,13 +7383,16 @@ fn replay_segment_core<F: Fn(u64, WalEndpoint) -> bool>(
              directory, so the bytes survive for manual inspection."
         );
     }
-    Ok(SegmentRead {
-        frames: out,
-        dropped_as_applied,
-        damaged,
-        trailing_gap: gap_pending,
-        stopped_early: unreadable || corrupted_at.is_some(),
-    })
+    Ok((
+        SegmentRead {
+            frames: out,
+            dropped_as_applied,
+            damaged,
+            trailing_gap: gap_pending,
+            stopped_early: unreadable || corrupted_at.is_some(),
+        },
+        has_successor && i < buf.len(),
+    ))
 }
 
 /// Damage the segment walk resynced past (Z11a). Cold path.
@@ -7473,7 +7457,12 @@ enum RecordDecode<'a> {
 /// borrowed slice and nothing is copied. A declared frame length above
 /// `max_frame_len` is refused before the CRC runs (the resync scan's bound on
 /// how much work one false candidate can cost). Cold path: O(frame length).
-fn decode_record_at(buf: &[u8], i: usize, max_frame_len: usize) -> RecordDecode<'_> {
+fn decode_record_at<'a>(
+    buf: &'a [u8],
+    i: usize,
+    max_frame_len: usize,
+    crc_budget: Option<&mut usize>,
+) -> RecordDecode<'a> {
     let Some(magic) = buf.get(i..i.saturating_add(4)) else {
         return RecordDecode::PastEnd { declared_len: None };
     };
@@ -7566,6 +7555,11 @@ fn decode_record_at(buf: &[u8], i: usize, max_frame_len: usize) -> RecordDecode<
             declared_len: Some(frame_len),
         };
     }
+    if let Some(rem) = crc_budget
+        && !full_disk::consume_resync_budget(rem, record_end - i)
+    {
+        return RecordDecode::Bad("resync_budget_exhausted");
+    }
     let frame = &buf[frame_off..frame_off + frame_len];
     let Ok(crc_bytes) = <[u8; 4]>::try_from(&buf[frame_off + frame_len..record_end]) else {
         return RecordDecode::Bad("slice_crc");
@@ -7613,32 +7607,32 @@ fn decode_record_at(buf: &[u8], i: usize, max_frame_len: usize) -> RecordDecode<
     })
 }
 
-/// The offset of the first COMPLETE, CRC-verified record at or after `start`,
-/// or `None` (Z11a). A candidate must carry a `TVW1`..`TVW4` magic, a known
-/// `WsType`, a frame length no larger than [`WAL_RESYNC_MAX_FRAME_BYTES`], and
-/// a matching CRC-32 over its header and frame, so a false resync needs a
-/// 32-bit CRC collision on top of the magic and type bytes.
-///
-/// Cold path (boot replay / after-close pass), never on the frame drain:
-/// O(remaining bytes) to scan, plus O(declared length) of CRC per candidate,
-/// at most `WAL_RESYNC_MAX_FRAME_BYTES` each. A crafted file dense with
-/// plausible candidates could make this O(bytes × ceiling); a file this
-/// writer produced cannot.
-fn resync_from(buf: &[u8], start: usize) -> Option<usize> {
+/// Budgeted resync scan (bounded by `RESYNC_MAX_VERIFY_BUDGET_BYTES` total CRC
+/// bytes across a segment so dense false-magic payloads cannot trigger
+/// quadratic CPU DoS).
+fn resync_from_budgeted(buf: &[u8], start: usize, budget: &mut usize) -> Option<usize> {
     let mut j = start;
-    // O(1) EXEMPT: begin — cold resync scan over one segment buffer
-    while j.saturating_add(WAL_MIN_RECORD_V1) <= buf.len() {
+    // O(1) EXEMPT: begin — cold resync scan bounded by RESYNC_MAX_VERIFY_BUDGET_BYTES
+    while *budget > 0 && j.saturating_add(WAL_MIN_RECORD_V1) <= buf.len() {
         let rel = buf.get(j..)?.windows(4).position(|w| {
             w[0] == b'T' && w[1] == b'V' && w[2] == b'W' && (b'1'..=b'4').contains(&w[3])
         })?;
         let at = j + rel;
-        if let RecordDecode::Record(_) = decode_record_at(buf, at, WAL_RESYNC_MAX_FRAME_BYTES) {
+        if let RecordDecode::Record(_) =
+            decode_record_at(buf, at, WAL_RESYNC_MAX_FRAME_BYTES, Some(&mut *budget))
+        {
             return Some(at);
         }
         j = at + 1;
     }
     // O(1) EXEMPT: end
     None
+}
+
+#[cfg(test)]
+fn resync_from(buf: &[u8], start: usize) -> Option<usize> {
+    let mut budget = full_disk::RESYNC_MAX_VERIFY_BUDGET_BYTES;
+    resync_from_budgeted(buf, start, &mut budget)
 }
 
 // ---------------------------------------------------------------------------
@@ -13499,6 +13493,7 @@ mod tests {
     mod power_cut_tests;
     mod pressure_prune_tests;
     mod rd3_tests;
+    mod wave43_wal_chaos_tests;
     mod z11a_tests;
 
     // --- Z11d: records left at writer exit are counted (2026-10-02) ---------

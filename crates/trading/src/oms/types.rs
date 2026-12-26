@@ -129,8 +129,8 @@ pub struct FillEvent {
 
 /// Maps the order-update wire `(Exchange, Segment)` character pair to a
 /// typed [`ExchangeSegment`] (live-order-update.md rule 6: `Segment` is a
-/// single char — `E`=Equity, `D`=Derivatives, `I`=Index). Unknown pairs
-/// return `None` — never panic (annexure rule 15).
+/// single char — `E`=Equity, `D`=Derivatives, `I`=Index, `M`=Commodity,
+/// `C`=Currency). Unknown pairs return `None` — never panic (annexure rule 15).
 #[must_use]
 pub fn parse_segment_chars(exchange: &str, segment: &str) -> Option<ExchangeSegment> {
     match (exchange, segment) {
@@ -138,7 +138,10 @@ pub fn parse_segment_chars(exchange: &str, segment: &str) -> Option<ExchangeSegm
         ("BSE", "D") => Some(ExchangeSegment::BseFno),
         ("NSE", "E") => Some(ExchangeSegment::NseEquity),
         ("BSE", "E") => Some(ExchangeSegment::BseEquity),
-        (_, "I") => Some(ExchangeSegment::IdxI),
+        ("NSE", "I") | ("BSE", "I") => Some(ExchangeSegment::IdxI),
+        ("MCX", "M") => Some(ExchangeSegment::McxComm),
+        ("NSE", "C") => Some(ExchangeSegment::NseCurrency),
+        ("BSE", "C") => Some(ExchangeSegment::BseCurrency),
         _ => None,
     }
 }
@@ -1298,26 +1301,31 @@ pub enum DhanNumeric {
 }
 
 impl DhanNumeric {
-    /// Best-effort f64 view; `None` for unparsable text.
+    /// Best-effort finite f64 view; `None` for unparsable or non-finite (`NaN`/`inf`) values.
     pub fn as_f64(&self) -> Option<f64> {
-        match self {
-            Self::Num(value) => Some(*value),
-            Self::Text(text) => text.trim().parse().ok(),
-        }
+        let value = match self {
+            Self::Num(v) => *v,
+            Self::Text(text) => text.trim().parse::<f64>().ok()?,
+        };
+        value.is_finite().then_some(value)
     }
 
-    /// Best-effort i64 view; `None` for unparsable text. A fractional value
-    /// truncates toward zero and an out-of-range value saturates (Rust `as`
-    /// casts never panic) — response-echo use only, never a request input.
+    /// Best-effort i64 view; `None` for unparsable or non-finite (`NaN`/`inf`) values.
+    /// A finite fractional value truncates toward zero and an out-of-range
+    /// finite value saturates (Rust `as` casts never panic) — response-echo
+    /// use only, never a request input.
     pub fn as_i64(&self) -> Option<i64> {
         match self {
-            Self::Num(value) => Some(*value as i64),
+            Self::Num(value) => value.is_finite().then_some(*value as i64),
             Self::Text(text) => {
                 let trimmed = text.trim();
-                trimmed
-                    .parse::<i64>()
-                    .ok()
-                    .or_else(|| trimmed.parse::<f64>().ok().map(|value| value as i64))
+                trimmed.parse::<i64>().ok().or_else(|| {
+                    trimmed
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .map(|value| value as i64)
+                })
             }
         }
     }
@@ -4023,7 +4031,11 @@ mod tests {
         assert_eq!(DhanNumeric::Num(5.7).as_i64(), Some(5)); // truncates
         assert_eq!(DhanNumeric::Num(-3.9).as_i64(), Some(-3));
         assert_eq!(DhanNumeric::Num(f64::MAX).as_i64(), Some(i64::MAX)); // saturates
-        assert_eq!(DhanNumeric::Num(f64::NAN).as_i64(), Some(0)); // saturating cast
+        assert_eq!(DhanNumeric::Num(f64::NAN).as_i64(), None); // rejects non-finite
+        assert_eq!(DhanNumeric::Num(f64::INFINITY).as_i64(), None);
+        assert_eq!(DhanNumeric::Num(f64::NEG_INFINITY).as_i64(), None);
+        assert_eq!(DhanNumeric::Text("NaN".to_string()).as_i64(), None);
+        assert_eq!(DhanNumeric::Text("inf".to_string()).as_i64(), None);
         assert_eq!(DhanNumeric::Text("5".to_string()).as_i64(), Some(5));
         assert_eq!(DhanNumeric::Text("5.0".to_string()).as_i64(), Some(5));
         assert_eq!(DhanNumeric::Text(" 42 ".to_string()).as_i64(), Some(42));
@@ -4240,14 +4252,27 @@ mod tests {
             parse_segment_chars("BSE", "E"),
             Some(ExchangeSegment::BseEquity)
         );
-        // Indices: any exchange with segment "I" maps to IDX_I (both NSE and
-        // BSE indices live in the IDX_I segment per annexure rule 2).
+        // Indices: explicit NSE/BSE with segment "I" map to IDX_I (wildcard unknown exchange rejected).
         assert_eq!(parse_segment_chars("NSE", "I"), Some(ExchangeSegment::IdxI));
         assert_eq!(parse_segment_chars("BSE", "I"), Some(ExchangeSegment::IdxI));
-        // Unknown / empty / currency / commodity → None, never panic.
+        assert_eq!(parse_segment_chars("UNKNOWN", "I"), None);
+        assert_eq!(parse_segment_chars("", "I"), None);
+        // Commodity and currency segments map explicitly.
+        assert_eq!(
+            parse_segment_chars("MCX", "M"),
+            Some(ExchangeSegment::McxComm)
+        );
+        assert_eq!(
+            parse_segment_chars("NSE", "C"),
+            Some(ExchangeSegment::NseCurrency)
+        );
+        assert_eq!(
+            parse_segment_chars("BSE", "C"),
+            Some(ExchangeSegment::BseCurrency)
+        );
+        // Unknown / empty → None, never panic.
         assert_eq!(parse_segment_chars("", ""), None);
-        assert_eq!(parse_segment_chars("NSE", "C"), None);
-        assert_eq!(parse_segment_chars("MCX", "M"), None);
+        assert_eq!(parse_segment_chars("MCX", "C"), None);
         assert_eq!(parse_segment_chars("NSE", "X"), None);
     }
 

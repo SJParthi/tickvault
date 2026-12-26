@@ -202,6 +202,10 @@ tickvault-logs-mcp = 92.0
 # POPULATED 2026-12-25 (Wave 42) from green main CI run 51750797088 using the
 # standing formula (measured rounded down to 1 decimal, minus 0.3; extra 0.5
 # safety margin on volatile main.rs / dhan_feed_stack.rs so PR CI never flakes).
+# EXPANDED 2026-12-26 (Wave 43): 13 -> 16 per-file production floors (adding
+# tick_spill_replay.rs, feed_scoreboard_boot.rs, live_fill/chain.rs) and
+# ratcheted oms/engine.rs (92.0 -> 92.5) and operator_control.rs (76.0 -> 77.0)
+# with >=0.7% headroom under measured CI values.
 # Floors may only move up.
 # ----------------------------------------------------------------------
 [files]
@@ -210,14 +214,17 @@ tickvault-logs-mcp = 92.0
 "crates/app/src/dhan_live_crossverify_boot.rs" = 63.0 # measured 69.16% (51750797088) / 67.94% holiday (51822175818) / 65.89% weekend-midnight (51830598352)
 "crates/core/src/websocket/pool_supervisor.rs" = 89.5 # measured 90.00% (run 51750797088)
 "crates/storage/src/ws_frame_spill.rs" = 91.5         # measured 91.98% (run 51750797088)
-"crates/trading/src/oms/engine.rs" = 92.0             # measured 92.48% (run 51750797088)
+"crates/trading/src/oms/engine.rs" = 92.5             # Wave 43: 92.0 -> 92.5 (measured 93.29%)
 "crates/storage/src/tick_persistence.rs" = 85.2       # measured 85.82% (run 51750797088)
 "crates/storage/src/depth_persistence.rs" = 87.0      # measured 87.51% (run 51750797088)
 "crates/storage/src/partition_archive.rs" = 86.8      # measured 87.40% (run 51750797088)
 "crates/storage/src/seal_writer_task.rs" = 90.0       # measured 90.62% (run 51750797088)
 "crates/app/src/order_runtime.rs" = 78.6              # measured 79.22% (run 51750797088)
-"crates/aws-lambdas/src/operator_control.rs" = 76.0   # measured 76.53% (run 51750797088)
+"crates/aws-lambdas/src/operator_control.rs" = 77.0   # Wave 43: 76.0 -> 77.0 (measured 77.92%)
 "crates/tickvault-logs-mcp/src/tools.rs" = 87.5       # measured 88.06% (run 51750797088)
+"crates/storage/src/tick_spill_replay.rs" = 76.5      # Wave 43: measured 78.31%
+"crates/app/src/feed_scoreboard_boot.rs" = 94.8       # Wave 43: measured 95.62%
+"crates/app/src/live_fill/chain.rs" = 94.2            # Wave 43: measured 94.97%
 
 # ----------------------------------------------------------------------
 # Per-crate PRODUCTION-ONLY floors (B3, 2026-11-13). Read by the std-only
@@ -239,14 +246,17 @@ tickvault-logs-mcp = 92.0
 # 51750797088 (api 97.88, app 78.81, aws-lambdas 84.26, core 90.10,
 # storage 89.67, tickvault-logs-mcp 91.16, trading 95.82) leaving ~0.6-2.8%
 # headroom so PR CI never flakes.
+# 2026-12-26 (Wave 43): conservatively ratcheted UP on 6 crates with >=0.75% headroom
+# (api 97.85 -> 97.1, app 78.66 -> 77.5, aws-lambdas 84.73 -> 83.5,
+# core 90.12 -> 89.2, storage 89.61 -> 88.7, tickvault-logs-mcp 91.34 -> 90.0).
 # These floors may only move UP, like [crates]. 100% stays the target.
 # ----------------------------------------------------------------------
 [production]
-api = 97.0
-app = 76.0
-aws-lambdas = 82.0
+api = 97.1
+app = 77.5
+aws-lambdas = 83.5
 common = 99.2
-core = 89.0
-storage = 88.5
-tickvault-logs-mcp = 89.5
+core = 89.2
+storage = 88.7
+tickvault-logs-mcp = 90.0
 trading = 95.2

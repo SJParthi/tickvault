@@ -993,13 +993,10 @@ fn gaps_and_firsts(batch: &WalReplayBatch) -> (Vec<u64>, Vec<u64>) {
 /// the last record a process wrote, so the next segment belongs to a new
 /// process. Pinned behaviour: the torn record is dropped and is NOT counted
 /// as damage (no resync, no damaged segment, no abandoned bytes), exactly as
-/// for a torn newest tail, and the replay does NOT set `after_gap` on the next
-/// segment's first frame. The missing frame is left to the CONSUMER's
-/// process-boundary rule (`process_boundary_is_gap`, applied by the app's
-/// replay fold to a `first_in_segment` frame): the receipts carried here make
-/// it fire for a restart 60 s later. Honest limit, pinned in the second half:
-/// with receipts the WAL does not know (legacy records) the rule cannot fire,
-/// so the torn frame is missing with no flag anywhere.
+/// for a torn newest tail, AND the replay stamps `after_gap = true` on the
+/// successor segment's first frame so the missing record is flagged even when
+/// receipts are legacy/unknown and the consumer's process-boundary rule
+/// (`process_boundary_is_gap`) cannot fire.
 #[test]
 fn oob_torn_tail_in_a_non_newest_segment_is_a_process_boundary_gap() {
     let _g = serial();
@@ -1047,8 +1044,8 @@ fn oob_torn_tail_in_a_non_newest_segment_is_a_process_boundary_gap() {
         assert_eq!(firsts, vec![seq(101), seq(501)], "{label}");
         assert_eq!(
             gaps,
-            vec![seq(101)],
-            "{label}: pinned, the replay itself flags no gap after a torn older tail"
+            vec![seq(101), seq(501)],
+            "{label}: torn tail in non-newest segment stamps after_gap on successor's first frame"
         );
         let last_a = &batch.frames[8];
         let first_b = &batch.frames[9];
@@ -1151,5 +1148,26 @@ fn oob_first_record_damage_and_tiny_segments() {
         counter(WAL_REPLAY_ABANDONED_BYTES_COUNTER) - abandoned,
         RECORD_LEN as u64,
         "exactly the first record's bytes"
+    );
+}
+
+#[test]
+fn oob_torn_tail_before_empty_newest_segment_has_no_trailing_gap() {
+    let _g = serial();
+    let dir = chaos_dir("oob-torn-before-empty-newest");
+    let _cleanup = Cleanup(dir.clone());
+    let a_seqs: Vec<u64> = (101..=110).map(seq).collect();
+    let a = write_segment(&dir, 1, &a_seqs);
+    let bytes = read(&a);
+    std::fs::write(&a, &bytes[..bytes.len() - (RECORD_LEN - 20)]).unwrap();
+    // Newest segment is 0-byte empty.
+    std::fs::write(segment_path(&dir, 2), b"").unwrap();
+
+    let batch = replay(&dir);
+    let got: Vec<u64> = batch.frames.iter().map(|f| f.frame_seq).collect();
+    assert_eq!(got, a_seqs[..9]);
+    assert!(
+        !batch.trailing_gap,
+        "torn tail before a 0-byte empty newest segment must not set batch.trailing_gap"
     );
 }

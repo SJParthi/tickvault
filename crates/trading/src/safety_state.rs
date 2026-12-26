@@ -219,6 +219,11 @@ pub struct OmsSafetySnapshot {
     /// finished slice never alias onto the remaining active slice.
     #[serde(default)]
     pub multi_slice_correlations: Vec<String>,
+    /// Sparse booked-fill baselines `(order_id, booked_qty, booked_avg_price)`
+    /// for active orders carrying an unbooked sub-lot remainder across restarts
+    /// so post-restart VWAP slice pricing stays exact. Backward-compatible.
+    #[serde(default)]
+    pub booked_baselines: Vec<(String, i64, f64)>,
 }
 
 /// Complete crash-safe trading safety checkpoint written atomically to disk.
@@ -254,6 +259,70 @@ enum WriteError {
     Failed(String),
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x8000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x20000;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x100;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0;
+
+#[cfg(target_os = "linux")]
+const UNIX_O_NONBLOCK: i32 = 0x800;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NONBLOCK: i32 = 0x4;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const UNIX_O_NONBLOCK: i32 = 0;
+
 // ---------------------------------------------------------------------------
 // Pure SHA-256 framing
 // ---------------------------------------------------------------------------
@@ -271,6 +340,10 @@ fn sha256_hex(payload: &[u8]) -> String {
 
 // TEST-EXEMPT: tested by test_wave42_restore_safety_state_evaluates_loss_halt_and_rejects_zero_avg_entry
 pub(crate) fn validate_state_semantics(state: &TradingSafetyState) -> Result<(), String> {
+    use crate::oms::engine::OrderManagementSystem;
+    use crate::risk::engine::RiskEngine;
+    use std::collections::{HashMap, HashSet};
+
     if state.schema_version != SAFETY_STATE_SCHEMA_VERSION {
         return Err(format!(
             "unsupported schema_version {} (expected {})",
@@ -280,10 +353,22 @@ pub(crate) fn validate_state_semantics(state: &TradingSafetyState) -> Result<(),
     if !state.risk.total_realized_pnl.is_finite() {
         return Err("non-finite risk.total_realized_pnl".to_owned());
     }
+    if state.risk.positions.len() > RiskEngine::MAX_TRACKED_POSITIONS {
+        return Err("risk.positions exceeds MAX_TRACKED_POSITIONS".to_owned());
+    }
+    let mut seen_positions: HashSet<(u64, ExchangeSegment)> =
+        HashSet::with_capacity(state.risk.positions.len());
     for entry in &state.risk.positions {
+        if !seen_positions.insert((entry.security_id, entry.exchange_segment)) {
+            return Err(format!(
+                "duplicate position key ({}, {:?}) in risk.positions",
+                entry.security_id, entry.exchange_segment
+            ));
+        }
         if !entry.info.avg_entry_price.is_finite()
             || !entry.info.realized_pnl.is_finite()
             || entry.info.avg_entry_price < 0.0
+            || entry.info.avg_entry_price > RiskEngine::MAX_PLAUSIBLE_MARK_PRICE
         {
             return Err(format!(
                 "invalid position floats for security_id={}",
@@ -297,10 +382,10 @@ pub(crate) fn validate_state_semantics(state: &TradingSafetyState) -> Result<(),
             ));
         }
         if let Some(mark) = entry.mark_price
-            && (!mark.is_finite() || mark <= 0.0)
+            && (!mark.is_finite() || mark <= 0.0 || mark > RiskEngine::MAX_PLAUSIBLE_MARK_PRICE)
         {
             return Err(format!(
-                "invalid non-finite or non-positive mark_price for security_id={}",
+                "invalid non-finite, non-positive, or implausible mark_price for security_id={}",
                 entry.security_id
             ));
         }
@@ -311,7 +396,15 @@ pub(crate) fn validate_state_semantics(state: &TradingSafetyState) -> Result<(),
             ));
         }
     }
+    let mut seen_charge_keys: HashSet<(u64, ExchangeSegment)> =
+        HashSet::with_capacity(state.risk.charges.rows.len());
     for row in &state.risk.charges.rows {
+        if !seen_charge_keys.insert((row.security_id, row.segment)) {
+            return Err(format!(
+                "duplicate charge snapshot row ({}, {:?})",
+                row.security_id, row.segment
+            ));
+        }
         if !row.rates.is_sane() {
             return Err(format!(
                 "invalid option rates in charge snapshot for security_id={}",
@@ -329,9 +422,32 @@ pub(crate) fn validate_state_semantics(state: &TradingSafetyState) -> Result<(),
             ));
         }
     }
+    if state.oms.paper_order_counter == u64::MAX {
+        return Err("oms.paper_order_counter exhausted at u64::MAX".to_owned());
+    }
+    if state.oms.active_orders.len() > OrderManagementSystem::MAX_TRACKED_ORDERS {
+        return Err("oms.active_orders exceeds MAX_TRACKED_ORDERS".to_owned());
+    }
+    if state.oms.order_no_aliases.len() > OrderManagementSystem::MAX_TRACKED_ORDER_ALIASES {
+        return Err("oms.order_no_aliases exceeds MAX_TRACKED_ORDER_ALIASES".to_owned());
+    }
+    if state.oms.booked_baselines.len() > OrderManagementSystem::MAX_TRACKED_ORDERS {
+        return Err("oms.booked_baselines exceeds MAX_TRACKED_ORDERS".to_owned());
+    }
+    let mut seen_orders: HashMap<&str, (i64, u32)> =
+        HashMap::with_capacity(state.oms.active_orders.len());
     for order in &state.oms.active_orders {
         if order.order_id.is_empty() || order.is_terminal() {
             return Err("invalid or terminal order in oms.active_orders".to_owned());
+        }
+        if seen_orders
+            .insert(order.order_id.as_str(), (order.traded_qty, order.lot_size))
+            .is_some()
+        {
+            return Err(format!(
+                "duplicate order_id {} in oms.active_orders",
+                order.order_id
+            ));
         }
         // Tolerate broker overfills (`traded_qty > quantity`) so an exchange
         // fill anomaly cannot permanently block checkpoint persistence; only
@@ -355,9 +471,51 @@ pub(crate) fn validate_state_semantics(state: &TradingSafetyState) -> Result<(),
             ));
         }
     }
+    let mut seen_aliases: HashSet<&str> = HashSet::with_capacity(state.oms.order_no_aliases.len());
     for (alias, canonical) in &state.oms.order_no_aliases {
         if alias.is_empty() || canonical.is_empty() {
             return Err("empty alias or canonical order_id in oms.order_no_aliases".to_owned());
+        }
+        if alias == canonical {
+            return Err(format!("self-loop alias {alias} in oms.order_no_aliases"));
+        }
+        if !seen_aliases.insert(alias.as_str()) {
+            return Err(format!("duplicate alias {alias} in oms.order_no_aliases"));
+        }
+        if seen_orders.contains_key(alias.as_str()) {
+            return Err(format!(
+                "alias {alias} collides with active order_id in oms.order_no_aliases"
+            ));
+        }
+        if !seen_orders.contains_key(canonical.as_str()) {
+            return Err(format!(
+                "dangling alias {alias} -> {canonical} in oms.order_no_aliases"
+            ));
+        }
+    }
+    let mut seen_baselines: HashSet<&str> =
+        HashSet::with_capacity(state.oms.booked_baselines.len());
+    for (order_id, booked_qty, booked_avg) in &state.oms.booked_baselines {
+        if order_id.is_empty() || !seen_baselines.insert(order_id.as_str()) {
+            return Err("empty or duplicate order_id in oms.booked_baselines".to_owned());
+        }
+        let Some(&(traded_qty, lot_size)) = seen_orders.get(order_id.as_str()) else {
+            return Err(format!(
+                "dangling order_id {order_id} in oms.booked_baselines"
+            ));
+        };
+        let lot = i64::from(lot_size.max(1));
+        if traded_qty <= 0
+            || traded_qty % lot == 0
+            || *booked_qty != (traded_qty / lot).saturating_mul(lot)
+            || !booked_avg.is_finite()
+            || *booked_avg < 0.0
+            || *booked_avg > RiskEngine::MAX_PLAUSIBLE_MARK_PRICE
+            || (*booked_qty > 0 && *booked_avg <= 0.0)
+        {
+            return Err(format!(
+                "invalid booked baseline ({booked_qty}, {booked_avg}) for order_id={order_id}"
+            ));
         }
     }
     if state.oms.multi_slice_correlations.len() > crate::oms::idempotency::MAX_TRACKED_CORRELATIONS
@@ -438,18 +596,37 @@ fn decode_framed_safety_state(bytes: &[u8]) -> Result<TradingSafetyState, String
 
 /// Loads and verifies a [`TradingSafetyState`] checkpoint from `path`.
 ///
+/// Hardened against symlink/TOCTOU attacks via Unix `O_NOFOLLOW | O_NONBLOCK`
+/// followed by FD `fstat` (`file.metadata()`) regular-file check and bounded
+/// `.take(MAX_STATE_FILE_BYTES + 1)` read.
+///
 /// Never returns `Err`; classifies cleanly into `Absent`, `Loaded`, or `Corrupt`
 /// so callers handle missing vs corrupted files deterministically.
 #[must_use]
 pub fn load_safety_state(path: &Path) -> SafetyLoadOutcome {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(UNIX_O_NOFOLLOW | UNIX_O_NONBLOCK);
+    }
+    let file = match opts.open(path) {
+        Ok(f) => f,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return SafetyLoadOutcome::Absent;
         }
         Err(err) => {
             return SafetyLoadOutcome::Corrupt {
-                reason: format!("symlink_metadata failed: {err}"),
+                reason: format!("open failed (symlink/non-regular/io): {err}"),
+            };
+        }
+    };
+    let meta = match file.metadata() {
+        Ok(m) => m,
+        Err(err) => {
+            return SafetyLoadOutcome::Corrupt {
+                reason: format!("fstat failed: {err}"),
             };
         }
     };
@@ -467,14 +644,6 @@ pub fn load_safety_state(path: &Path) -> SafetyLoadOutcome {
             ),
         };
     }
-    let file = match File::open(path) {
-        Ok(f) => f,
-        Err(err) => {
-            return SafetyLoadOutcome::Corrupt {
-                reason: format!("open failed: {err}"),
-            };
-        }
-    };
     let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(4096));
     let mut limited = file.take(MAX_STATE_FILE_BYTES.saturating_add(1));
     if let Err(err) = limited.read_to_end(&mut buf) {
@@ -855,65 +1024,90 @@ fn writer_loop_with_retry(
         };
 
         let write_result = write_safety_state_atomic_fenced(path, &state, Some(epoch));
-        let mut slot = match lock.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        slot.in_flight = false;
-        let should_exit = match write_result {
-            Ok(()) => {
-                good_since.get_or_insert_with(Instant::now);
-                backoff = retry_interval;
-                retry_at = None;
-                // Safe again only once nothing newer is waiting: `publish`
-                // stores its snapshot under this same lock.
-                if slot.latest.is_none() {
-                    write_failed_latch.store(false, std::sync::atomic::Ordering::Release);
-                }
-                slot.write_ok_count = slot.write_ok_count.saturating_add(1);
-                metrics::counter!("tv_safety_state_writes_total", "outcome" => "ok").increment(1);
-                false
-            }
-            Err(WriteError::Superseded) => {
-                warn!(
-                    path = %path.display(),
-                    epoch,
-                    "tv-safety-state writer superseded by newer writer epoch — exiting without overwrite"
-                );
-                true
-            }
-            Err(WriteError::Failed(reason)) => {
-                slot.write_err_count = slot.write_err_count.saturating_add(1);
-                write_failed_latch.store(true, std::sync::atomic::Ordering::Release);
-                metrics::counter!("tv_safety_state_writes_total", "outcome" => "err").increment(1);
-                retry_at = Some(Instant::now() + backoff);
-                backoff = backoff.saturating_mul(2).min(max_backoff);
-                error!(
-                    code = ErrorCode::RiskGapPreTrade.code_str(),
-                    path = %path.display(),
-                    reason = %reason,
-                    "RISK-GAP-01: trading safety state checkpoint write FAILED — trading stays \
-                     halted and the snapshot is kept and retried with backoff until a write succeeds"
-                );
-                let new_event = good_since
-                    .take()
-                    .is_some_and(|since| since.elapsed() >= alert_rearm_after);
-                if new_event || !alerted_degraded {
-                    alerted_degraded = true;
-                    if let Some(sink) = alert_sink {
-                        sink.fire_risk_halt("SafetyStateWriteFailed");
+        let mut fire_alert = false;
+        let should_exit = {
+            let mut slot = match lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let exit = match write_result {
+                Ok(()) => {
+                    good_since.get_or_insert_with(Instant::now);
+                    backoff = retry_interval;
+                    retry_at = None;
+                    // Safe again only once nothing newer is waiting: `publish`
+                    // stores its snapshot under this same lock.
+                    if slot.latest.is_none() {
+                        write_failed_latch.store(false, std::sync::atomic::Ordering::Release);
                     }
+                    slot.write_ok_count = slot.write_ok_count.saturating_add(1);
+                    metrics::counter!("tv_safety_state_writes_total", "outcome" => "ok")
+                        .increment(1);
+                    false
                 }
-                // Retain the failed snapshot for retry unless shutting down or
-                // a newer snapshot has already been queued.
-                if !slot.shutdown && slot.latest.is_none() {
-                    pending_retry = Some(state);
-                    slot.has_pending_retry = true;
+                Err(WriteError::Superseded) => {
+                    warn!(
+                        path = %path.display(),
+                        epoch,
+                        "tv-safety-state writer superseded by newer writer epoch — exiting without overwrite"
+                    );
+                    true
                 }
-                false
+                Err(WriteError::Failed(reason)) => {
+                    slot.write_err_count = slot.write_err_count.saturating_add(1);
+                    write_failed_latch.store(true, std::sync::atomic::Ordering::Release);
+                    metrics::counter!("tv_safety_state_writes_total", "outcome" => "err")
+                        .increment(1);
+                    retry_at = Some(Instant::now() + backoff);
+                    backoff = backoff.saturating_mul(2).min(max_backoff);
+                    error!(
+                        code = ErrorCode::RiskGapPreTrade.code_str(),
+                        path = %path.display(),
+                        reason = %reason,
+                        "RISK-GAP-01: trading safety state checkpoint write FAILED — trading stays \
+                         halted and the snapshot is kept and retried with backoff until a write succeeds"
+                    );
+                    let new_event = good_since
+                        .take()
+                        .is_some_and(|since| since.elapsed() >= alert_rearm_after);
+                    if new_event || !alerted_degraded {
+                        alerted_degraded = true;
+                        fire_alert = true;
+                    }
+                    // Retain the failed snapshot for retry unless shutting down or
+                    // a newer snapshot has already been queued.
+                    if !slot.shutdown && slot.latest.is_none() {
+                        pending_retry = Some(state);
+                        slot.has_pending_retry = true;
+                    }
+                    false
+                }
+            };
+            if !(fire_alert && alert_sink.is_some()) {
+                slot.in_flight = false;
+                cv.notify_all();
             }
+            exit
         };
-        cv.notify_all();
+        // Invoke external alert callback AFTER dropping `Mutex<WriterSlot>` so a
+        // slow or re-entrant sink can never stall `publish()` or deadlock the slot,
+        // while keeping `slot.in_flight = true` across the callback so `Drop`
+        // honors `DROP_FLUSH_TIMEOUT` instead of blocking indefinitely in `join()`.
+        if fire_alert && let Some(sink) = alert_sink {
+            struct ClearInFlight<'a>(&'a Mutex<WriterSlot>, &'a Condvar);
+            impl Drop for ClearInFlight<'_> {
+                fn drop(&mut self) {
+                    let mut slot = match self.0.lock() {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    slot.in_flight = false;
+                    self.1.notify_all();
+                }
+            }
+            let _clear_in_flight = ClearInFlight(lock, cv);
+            sink.fire_risk_halt("SafetyStateWriteFailed");
+        }
         if should_exit {
             break;
         }
@@ -1002,6 +1196,7 @@ mod tests {
                 }],
                 order_no_aliases: vec![("DHAN-ALIAS-19".to_owned(), "PAPER-19".to_owned())],
                 multi_slice_correlations: vec!["corr-slice-shared".to_owned()],
+                booked_baselines: Vec::new(),
             },
         }
     }
@@ -1623,5 +1818,74 @@ mod tests {
             plain_rel,
             canon_cwd.join("nonexistent_w33_dir/sub/state.json")
         );
+    }
+
+    #[test]
+    fn test_booked_baselines_validation_and_in_flight_across_alert_sink() {
+        let mut base = sample_state();
+        base.oms.active_orders[0].lot_size = 50;
+        base.oms.active_orders[0].quantity = 150;
+        base.oms.active_orders[0].traded_qty = 80;
+        base.oms.booked_baselines = vec![(base.oms.active_orders[0].order_id.clone(), 50, 100.0)];
+        assert!(encode_framed_safety_state(&base).is_ok());
+
+        // Lot-aligned order (traded_qty % lot == 0) must not carry a booked_baseline.
+        let mut aligned = base.clone();
+        aligned.oms.active_orders[0].traded_qty = 100;
+        aligned.oms.booked_baselines =
+            vec![(aligned.oms.active_orders[0].order_id.clone(), 100, 100.0)];
+        assert!(encode_framed_safety_state(&aligned).is_err());
+
+        // Mismatched booked_qty (!= (traded_qty / lot) * lot) rejected.
+        let mut wrong_qty = base.clone();
+        wrong_qty.oms.booked_baselines =
+            vec![(wrong_qty.oms.active_orders[0].order_id.clone(), 0, 0.0)];
+        assert!(encode_framed_safety_state(&wrong_qty).is_err());
+
+        // Implausible booked_avg (> MAX_PLAUSIBLE_MARK_PRICE) rejected.
+        let mut huge_avg = base.clone();
+        huge_avg.oms.booked_baselines = vec![(
+            huge_avg.oms.active_orders[0].order_id.clone(),
+            50,
+            crate::risk::engine::RiskEngine::MAX_PLAUSIBLE_MARK_PRICE + 1.0,
+        )];
+        assert!(encode_framed_safety_state(&huge_avg).is_err());
+
+        // `slot.in_flight` stays true across unlocked `alert_sink.fire_risk_halt` so
+        // `flush_blocking` (and `Drop`) honors the timeout instead of returning early.
+        struct BlockingSink {
+            entered: Arc<std::sync::Barrier>,
+            release: Arc<std::sync::Barrier>,
+        }
+        impl RiskAlertSink for BlockingSink {
+            fn fire_risk_halt(&self, _reason: &'static str) {
+                self.entered.wait();
+                self.release.wait();
+            }
+        }
+        let dir = temp_dir("alert-inflight");
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let sink: Arc<dyn RiskAlertSink> = Arc::new(BlockingSink {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+        // Writing to a directory target fails deterministically and triggers `fire_alert`.
+        let writer = SafetyStateWriter::spawn_inner(
+            dir.clone(),
+            Some(sink),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        )
+        .expect("spawn writer");
+        writer.publish(sample_state());
+        entered.wait();
+        assert!(
+            !writer.flush_blocking(Duration::from_millis(30)),
+            "flush_blocking must wait while alert_sink is still executing"
+        );
+        release.wait();
+        drop(writer);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -209,33 +209,37 @@ impl OrderCircuitBreaker {
 
     /// Records a successful API call — resets the failure counter.
     pub fn record_success(&self) {
-        let prev = self.consecutive_failures.swap(0, Ordering::Relaxed);
+        let prev = self.consecutive_failures.swap(0, Ordering::AcqRel);
+        self.opened_at_ms.store(0, Ordering::Release);
         if prev >= self.failure_threshold {
             info!("circuit breaker CLOSED — Dhan API recovered");
         }
-        self.opened_at_ms.store(0, Ordering::Relaxed);
-        self.half_open_probe_sent.store(false, Ordering::Relaxed);
+        self.half_open_probe_sent.store(false, Ordering::Release);
         self.state_gauge().set(0.0_f64);
     }
 
-    /// Records a failed API call — increments the failure counter.
+    /// Records a failed API call — saturating-increments the failure counter
+    /// (never wraps `u32::MAX -> 0` to silently close an open circuit).
     ///
     /// If the threshold is reached, opens the circuit.
     pub fn record_failure(&self) {
-        let new_count = self
+        let prev = self
             .consecutive_failures
-            .fetch_add(1, Ordering::Relaxed)
-            .saturating_add(1);
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                Some(c.saturating_add(1))
+            })
+            .unwrap_or(u32::MAX);
+        let new_count = prev.saturating_add(1);
 
         if new_count >= self.failure_threshold {
             let now_ms = self.now_mono_ms();
             // Atomically set opened_at only if not already set (avoids TOCTOU race).
             if self
                 .opened_at_ms
-                .compare_exchange(0, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                .compare_exchange(0, now_ms, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                self.half_open_probe_sent.store(false, Ordering::Relaxed);
+                self.half_open_probe_sent.store(false, Ordering::Release);
                 self.state_gauge().set(1.0_f64);
                 // OMS-GAP-03: circuit breaker opened; critical severity.
                 error!(
@@ -271,12 +275,12 @@ impl OrderCircuitBreaker {
 
     /// Returns the current circuit state.
     pub fn state(&self) -> CircuitState {
-        let failures = self.consecutive_failures.load(Ordering::Relaxed);
+        let failures = self.consecutive_failures.load(Ordering::Acquire);
         if failures < self.failure_threshold {
             return CircuitState::Closed;
         }
 
-        let opened_at = self.opened_at_ms.load(Ordering::Relaxed);
+        let opened_at = self.opened_at_ms.load(Ordering::Acquire);
         if opened_at == 0 {
             return CircuitState::Closed;
         }
@@ -293,7 +297,7 @@ impl OrderCircuitBreaker {
     /// Returns the current consecutive failure count.
     // TEST-EXEMPT: trivial atomic load getter, tested indirectly by circuit breaker state tests
     pub fn failure_count(&self) -> u32 {
-        self.consecutive_failures.load(Ordering::Relaxed)
+        self.consecutive_failures.load(Ordering::Acquire)
     }
 
     /// Returns true if the circuit breaker transitioned from open/half-open
@@ -321,16 +325,16 @@ impl OrderCircuitBreaker {
     #[cfg(test)]
     pub(crate) fn force_half_open_for_test(&self) {
         self.consecutive_failures
-            .store(self.failure_threshold, Ordering::Relaxed);
-        self.opened_at_ms.store(1, Ordering::Relaxed);
-        self.half_open_probe_sent.store(false, Ordering::Relaxed);
+            .store(self.failure_threshold, Ordering::Release);
+        self.opened_at_ms.store(1, Ordering::Release);
+        self.half_open_probe_sent.store(false, Ordering::Release);
     }
 
     /// Resets the circuit breaker to closed state (operator override).
     pub fn reset(&self) {
-        self.consecutive_failures.store(0, Ordering::Relaxed);
-        self.opened_at_ms.store(0, Ordering::Relaxed);
-        self.half_open_probe_sent.store(false, Ordering::Relaxed);
+        self.consecutive_failures.store(0, Ordering::Release);
+        self.opened_at_ms.store(0, Ordering::Release);
+        self.half_open_probe_sent.store(false, Ordering::Release);
         self.state_gauge().set(0.0_f64);
         info!("circuit breaker manually reset to CLOSED");
     }
@@ -406,6 +410,16 @@ impl OwnedHalfOpenProbeGuard {
     /// (`record_success`, `record_failure`, or `release_probe`).
     pub(crate) fn disarm(&mut self) {
         self.armed = false;
+    }
+
+    /// Explicitly releases the `HalfOpen` probe (if armed) and disarms the
+    /// guard so it never double-releases on drop or clears another caller's probe.
+    // TEST-EXEMPT: trivial wrapper delegating to OrderCircuitBreaker::release_probe, exercised by OMS error policy tests
+    pub(crate) fn release_probe(&mut self) {
+        if self.armed {
+            self.armed = false;
+            self.breaker.release_probe();
+        }
     }
 }
 
@@ -1132,5 +1146,36 @@ mod tests {
         assert!(matches!(cb.check(), Err(OmsError::CircuitBreakerOpen)));
         cb.record_success();
         assert_eq!(cb.state(), CircuitState::Closed);
+    }
+
+    #[test]
+    fn test_wave43_failure_count_saturates_at_u32_max_and_guard_release_probe() {
+        let cb = std::sync::Arc::new(OrderCircuitBreaker::new());
+        for _ in 0..OMS_CIRCUIT_BREAKER_FAILURE_THRESHOLD {
+            cb.record_failure();
+        }
+        assert_eq!(cb.state(), CircuitState::Open);
+        cb.consecutive_failures.store(u32::MAX, Ordering::Release);
+        // Recording another failure at u32::MAX must saturate at u32::MAX (never wrap to 0/Closed!).
+        cb.record_failure();
+        assert_eq!(cb.failure_count(), u32::MAX);
+        assert_eq!(cb.state(), CircuitState::Open);
+
+        // OwnedHalfOpenProbeGuard::release_probe releases once and disarms so drop is a no-op.
+        cb.force_half_open_for_test();
+        let mut g1 = cb.check_owned_guard().expect("probe 1");
+        assert!(matches!(
+            cb.check_owned_guard(),
+            Err(OmsError::CircuitBreakerOpen)
+        ));
+        g1.release_probe();
+        // Second caller can now acquire the probe; dropping g1 must NOT stomp g2's probe!
+        let g2 = cb.check_owned_guard().expect("probe 2");
+        drop(g1);
+        assert!(
+            matches!(cb.check_owned_guard(), Err(OmsError::CircuitBreakerOpen)),
+            "dropping an already-released guard must not release another caller's probe"
+        );
+        drop(g2);
     }
 }
