@@ -178,12 +178,59 @@ pub(super) fn flush_waiting_for_space<W: Write>(
                     );
                 }
                 attempts = attempts.saturating_add(1);
+                // Keep the WAL writer watchdog heartbeat fresh during controlled
+                // full-disk waits so ENOSPC recovery never false-trips WAL_WRITER_STUCK_SECS.
+                crate::wal_worker_watch::writer_beat();
                 waiting();
                 std::thread::sleep(pause);
             }
             done => return done,
         }
     }
+}
+
+/// Hard per-segment CPU DoS ceiling on total bytes CRC32-verified by
+/// `resync_from` across a single WAL segment (128 MiB).
+pub(super) const RESYNC_MAX_VERIFY_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+
+/// Deducts `bytes` from the remaining resync CRC32 verification budget.
+/// Returns `false` (and zeroes the budget) when `bytes` would exceed remaining
+/// budget so `resync_from` stops in bounded time rather than hashing quadratically.
+pub(super) fn consume_resync_budget(budget: &mut usize, bytes: usize) -> bool {
+    if *budget < bytes {
+        *budget = 0;
+        return false;
+    }
+    *budget -= bytes;
+    true
+}
+
+/// Computes `(lo, hi)` sequence bounds for capture-ordered WAL segments in a
+/// single O(N) backward pass.
+///
+/// Each segment's upper bound `hi` is the next **non-zero** successor's first
+/// sequence minus one (skipping empty / unreadable `0`-seq segments in between
+/// so an empty successor never blinds its predecessor). Segments with `lo == 0`
+/// themselves remain un-skippable and un-prunable because callers require
+/// `lo > 0`.
+pub(super) fn segment_bounds(
+    paths: &[std::path::PathBuf],
+    read_first: fn(&Path) -> u64,
+) -> Vec<(u64, Option<u64>)> {
+    // O(1) EXEMPT: begin — cold boot replay / prune pass, one header read per segment
+    let firsts: Vec<u64> = paths.iter().map(|p| read_first(p)).collect(); // APPROVED: cold boot/prune
+    let mut bounds: Vec<(u64, Option<u64>)> = vec![(0, None); firsts.len()]; // APPROVED: cold boot/prune
+    let mut next_nonzero: Option<u64> = None;
+    for idx in (0..firsts.len()).rev() {
+        let lo = firsts[idx];
+        let hi = next_nonzero.and_then(|n| n.checked_sub(1));
+        bounds[idx] = (lo, hi);
+        if lo > 0 {
+            next_nonzero = Some(lo);
+        }
+    }
+    // O(1) EXEMPT: end
+    bounds
 }
 
 /// Syncs the WAL folder so a new segment's name survives a power cut. Runs on

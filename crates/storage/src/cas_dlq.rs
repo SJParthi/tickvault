@@ -891,6 +891,151 @@ fn scan_cas_dlq_dir_combined(dir: &Path) -> (u64, u64, u64) {
     (total_bytes, active_files, active_bytes)
 }
 
+/// Cache TTL for CAS DLQ usage scans when under the 64 MiB ceiling.
+const CAS_DLQ_USAGE_CACHE_TTL_SECS: u64 = 5;
+/// Shorter cache TTL once at/near the ceiling so manual space recovery is noticed promptly.
+const CAS_DLQ_CEILING_CACHE_TTL_SECS: u64 = 1;
+const CAS_DLQ_USAGE_CACHE_TTL: std::time::Duration =
+    std::time::Duration::from_secs(CAS_DLQ_USAGE_CACHE_TTL_SECS);
+const CAS_DLQ_CEILING_CACHE_TTL: std::time::Duration =
+    std::time::Duration::from_secs(CAS_DLQ_CEILING_CACHE_TTL_SECS);
+/// Maximum distinct CAS DLQ root directories tracked in memory (bounds test tempdirs).
+const CAS_DLQ_USAGE_CACHE_MAX_DIRS: usize = 32;
+
+#[derive(Debug, Clone, Copy)]
+struct CasDlqUsageSnapshot {
+    total_bytes: u64,
+    cur_files: u64,
+    cur_active_bytes: u64,
+    replaying_files: u64,
+    replaying_bytes: u64,
+    refreshed_at: std::time::Instant,
+    fps: [Option<(std::time::SystemTime, u64)>; 3],
+}
+
+#[derive(Default)]
+struct CasDlqUsageCacheState {
+    epoch: u64,
+    entries: std::collections::HashMap<PathBuf, CasDlqUsageSnapshot>,
+}
+
+static CAS_DLQ_USAGE_CACHE: LazyLock<Mutex<CasDlqUsageCacheState>> =
+    LazyLock::new(|| Mutex::new(CasDlqUsageCacheState::default()));
+
+fn cas_dir_fingerprint(dir: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let meta = fs::metadata(dir).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+fn cas_tree_fingerprints(dir: &Path) -> [Option<(std::time::SystemTime, u64)>; 3] {
+    [
+        cas_dir_fingerprint(dir),
+        cas_dir_fingerprint(&dir.join(CAS_DLQ_REPLAYING_SUBDIR)),
+        cas_dir_fingerprint(&dir.join(CAS_DLQ_QUARANTINE_SUBDIR)),
+    ]
+}
+
+fn scan_cas_dlq_usage_uncached(dir: &Path) -> CasDlqUsageSnapshot {
+    let now = std::time::Instant::now();
+    let (active_tree_bytes, cur_files, cur_active_bytes) = scan_cas_dlq_dir_combined(dir);
+    let (replaying_tree_bytes, replaying_files, replaying_bytes) =
+        scan_cas_dlq_dir_combined(&dir.join(CAS_DLQ_REPLAYING_SUBDIR));
+    let (_, quarantine_bytes) = scan_dir_stats(&dir.join(CAS_DLQ_QUARANTINE_SUBDIR), 0, |_| true);
+    let total_bytes = active_tree_bytes
+        .saturating_add(replaying_tree_bytes)
+        .saturating_add(quarantine_bytes);
+    CasDlqUsageSnapshot {
+        total_bytes,
+        cur_files,
+        cur_active_bytes,
+        replaying_files,
+        replaying_bytes,
+        refreshed_at: now,
+        fps: cas_tree_fingerprints(dir),
+    }
+}
+
+fn cas_dlq_usage_rescan_if_unmodified(dir: &Path, epoch_before: u64) -> CasDlqUsageSnapshot {
+    let fresh = scan_cas_dlq_usage_uncached(dir);
+    let mut cache = CAS_DLQ_USAGE_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.epoch == epoch_before {
+        if cache.entries.len() >= CAS_DLQ_USAGE_CACHE_MAX_DIRS && !cache.entries.contains_key(dir) {
+            cache.entries.clear();
+            cache.epoch = cache.epoch.wrapping_add(1);
+        }
+        cache.entries.insert(dir.to_path_buf(), fresh);
+    }
+    fresh
+}
+
+/// Returns O(1) amortized CAS DLQ usage for `dir`, scanning the filesystem
+/// OUTSIDE `CAS_DLQ_IO_LOCK` only on cache miss, TTL expiry (5s under ceiling,
+/// 1s at ceiling), or directory `(mtime, len)` fingerprint change.
+fn cas_dlq_usage_outside_lock(
+    dir: &Path,
+    payload_len: u64,
+    max_dir_bytes: u64,
+) -> CasDlqUsageSnapshot {
+    let now = std::time::Instant::now();
+    let cur_fps = cas_tree_fingerprints(dir);
+    let epoch_before = {
+        let cache = CAS_DLQ_USAGE_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(snap) = cache.entries.get(dir)
+            && snap.fps == cur_fps
+        {
+            let under_ceiling = snap.total_bytes.saturating_add(payload_len) <= max_dir_bytes;
+            let ttl = if under_ceiling {
+                CAS_DLQ_USAGE_CACHE_TTL
+            } else {
+                CAS_DLQ_CEILING_CACHE_TTL
+            };
+            if now.saturating_duration_since(snap.refreshed_at) < ttl {
+                return *snap;
+            }
+        }
+        cache.epoch
+    };
+    // Slow path: scan directories OUTSIDE both `CAS_DLQ_USAGE_CACHE` and `CAS_DLQ_IO_LOCK`.
+    cas_dlq_usage_rescan_if_unmodified(dir, epoch_before)
+}
+
+fn cas_dlq_usage_record_append(dir: &Path, existed: bool, added_bytes: u64) -> CasDlqUsageSnapshot {
+    let fps = cas_tree_fingerprints(dir);
+    let epoch_after_bump = {
+        let mut cache = CAS_DLQ_USAGE_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.epoch = cache.epoch.wrapping_add(1);
+        if let Some(entry) = cache.entries.get_mut(dir) {
+            entry.total_bytes = entry.total_bytes.saturating_add(added_bytes);
+            entry.cur_active_bytes = entry.cur_active_bytes.saturating_add(added_bytes);
+            entry.cur_files = if existed {
+                entry.cur_files.max(1)
+            } else {
+                entry.cur_files.saturating_add(1)
+            };
+            entry.fps = fps;
+            return *entry;
+        }
+        cache.epoch
+    };
+    // Cache entry was concurrently invalidated or evicted: rescan instead of
+    // reinserting a stale fallback snapshot.
+    cas_dlq_usage_rescan_if_unmodified(dir, epoch_after_bump)
+}
+
+fn invalidate_cas_dlq_usage_cache(dir: &Path) {
+    let mut cache = CAS_DLQ_USAGE_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.entries.remove(dir);
+    cache.epoch = cache.epoch.wrapping_add(1);
+}
+
 fn append_ndjson_block_with_limits(
     dlq_root: &Path,
     ist_date: &str,
@@ -924,23 +1069,48 @@ fn append_ndjson_block_with_limits(
         ));
     }
 
-    let _io_guard = CAS_DLQ_IO_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (active_tree_bytes, cur_files, cur_active_bytes) = scan_cas_dlq_dir_combined(&dir);
-    let (replaying_tree_bytes, replaying_files, replaying_bytes) =
-        scan_cas_dlq_dir_combined(&dir.join(CAS_DLQ_REPLAYING_SUBDIR));
-    let (_, quarantine_bytes) = scan_dir_stats(&dir.join(CAS_DLQ_QUARANTINE_SUBDIR), 0, |_| true);
-    let cur_total_bytes = active_tree_bytes
-        .saturating_add(replaying_tree_bytes)
-        .saturating_add(quarantine_bytes);
-    if cur_total_bytes.saturating_add(payload_len) > max_dir_bytes {
+    // Amortized O(1) usage check OUTSIDE `CAS_DLQ_IO_LOCK`: avoids up to 6,144
+    // `stat(2)` syscalls per append while serializing writers.
+    let outside_usage = cas_dlq_usage_outside_lock(&dir, payload_len, max_dir_bytes);
+    if outside_usage.total_bytes.saturating_add(payload_len) > max_dir_bytes {
         error!(
             code = ErrorCode::CasCapture01Anomaly.code_str(),
             severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
             stage = "cas_dlq_cap_exceeded",
             reason = "dir_byte_cap",
-            current_bytes = cur_total_bytes,
+            current_bytes = outside_usage.total_bytes,
+            max_dir_bytes,
+            payload_bytes = payload_len,
+            "CAS-CAPTURE-01: refusing Tier-3 CAS DLQ write — 64 MiB CAS DLQ ceiling reached"
+        );
+        return Err(std::io::Error::other(
+            "cas dlq refused: directory byte ceiling reached",
+        ));
+    }
+
+    let _io_guard = CAS_DLQ_IO_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // O(1) in-memory re-check under `CAS_DLQ_IO_LOCK` when cached; if the entry
+    // was invalidated or evicted since the pre-lock check, rescan instead of
+    // reusing a stale snapshot.
+    let (cached, epoch_before) = {
+        let cache = CAS_DLQ_USAGE_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (cache.entries.get(&dir).copied(), cache.epoch)
+    };
+    let usage = match cached {
+        Some(latest) => latest,
+        None => cas_dlq_usage_rescan_if_unmodified(&dir, epoch_before),
+    };
+    if usage.total_bytes.saturating_add(payload_len) > max_dir_bytes {
+        error!(
+            code = ErrorCode::CasCapture01Anomaly.code_str(),
+            severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+            stage = "cas_dlq_cap_exceeded",
+            reason = "dir_byte_cap",
+            current_bytes = usage.total_bytes,
             max_dir_bytes,
             payload_bytes = payload_len,
             "CAS-CAPTURE-01: refusing Tier-3 CAS DLQ write — 64 MiB CAS DLQ ceiling reached"
@@ -963,7 +1133,9 @@ fn append_ndjson_block_with_limits(
     // starts cleanly on its own line.
     let repair_bytes = if file_ends_mid_line(&file) {
         if let Err(err) = file.write_all(b"\n") {
-            drop(file.set_len(pre_len));
+            if file.set_len(pre_len).is_err() || !existed {
+                invalidate_cas_dlq_usage_cache(&dir);
+            }
             return Err(err);
         }
         1_u64
@@ -971,27 +1143,28 @@ fn append_ndjson_block_with_limits(
         0_u64
     };
     if let Err(err) = file.write_all(payload) {
-        drop(file.set_len(pre_len));
+        if file.set_len(pre_len).is_err() || !existed {
+            invalidate_cas_dlq_usage_cache(&dir);
+        }
         return Err(err);
     }
+    // Bytes are already committed to the file on disk/page cache: update the
+    // usage cache BEFORE `sync_data()?` so a sync error can never leave the
+    // cache undercounting written bytes.
+    let updated =
+        cas_dlq_usage_record_append(&dir, existed, repair_bytes.saturating_add(payload_len));
+    set_cas_dlq_disk_stats(
+        updated.cur_files.saturating_add(updated.replaying_files),
+        updated
+            .cur_active_bytes
+            .saturating_add(updated.replaying_bytes),
+    );
     if sync {
         file.sync_data()?;
         if !existed {
             crate::seal_spill::sync_directory(&dir)?;
         }
     }
-    let next_active_files = if existed {
-        cur_files.max(1)
-    } else {
-        cur_files.saturating_add(1)
-    };
-    set_cas_dlq_disk_stats(
-        next_active_files.saturating_add(replaying_files),
-        cur_active_bytes
-            .saturating_add(replaying_bytes)
-            .saturating_add(repair_bytes)
-            .saturating_add(payload_len),
-    );
     Ok(path)
 }
 
@@ -1194,6 +1367,7 @@ fn rotate_active_cas_dlq_to_replaying(cas_dlq_dir: &Path) -> Vec<PathBuf> {
         rotated
     };
     if rotated {
+        invalidate_cas_dlq_usage_cache(cas_dlq_dir);
         if let Err(err) = crate::seal_spill::sync_directory(&replaying_dir) {
             error!(
                 code = ErrorCode::CasCapture01Anomaly.code_str(),
@@ -1242,6 +1416,7 @@ fn quarantine_cas_dlq_file(cas_dlq_dir: &Path, path: &Path, tag: &str) -> std::i
         );
         return Err(err);
     }
+    invalidate_cas_dlq_usage_cache(cas_dlq_dir);
     crate::seal_spill::sync_directory(&q_dir)?;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -1644,6 +1819,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                         );
                         continue;
                     } else {
+                        invalidate_cas_dlq_usage_cache(&cas_dlq_dir);
                         forget_cas_dlq_resume_offset(&path);
                         record_cas_dlq_rows_replayed(
                             prev_state.pending_stock,
@@ -2243,6 +2419,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                     "CAS-CAPTURE-01: empty Tier-3 CAS DLQ file could not be unlinked"
                 );
             } else {
+                invalidate_cas_dlq_usage_cache(&cas_dlq_dir);
                 forget_cas_dlq_resume_offset(&path);
             }
             continue;

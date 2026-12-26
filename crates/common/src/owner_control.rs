@@ -31,9 +31,10 @@
 //! Off by default (`[trading_control] enabled = false`): every gate reads
 //! `0`, nothing is blocked and every command is refused.
 
-use std::io::{self, Write as _};
+use std::collections::HashSet;
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 
 use serde::{Deserialize, Serialize};
@@ -59,8 +60,72 @@ const DOC_VERSION: u32 = 1;
 const NANOS_PER_SEC: i64 = 1_000_000_000;
 /// A gate value no decision time can reach.
 const BLOCKED: i64 = i64::MAX;
-/// Empty sentinel for `close_from`, avoiding aliasing with timestamp `0`.
-const NO_CLOSE_PENDING: i64 = i64::MIN;
+/// Monotonic per-process counter for unique atomic temp filenames.
+static WRITE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x8000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x20000;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x100;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0;
+
+#[cfg(target_os = "linux")]
+const UNIX_O_NONBLOCK: i32 = 0x800;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NONBLOCK: i32 = 0x4;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const UNIX_O_NONBLOCK: i32 = 0;
 
 /// Why an entry is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,24 +306,6 @@ pub enum RuntimeHalt {
     Other,
 }
 
-impl RuntimeHalt {
-    const fn code(self) -> u8 {
-        match self {
-            Self::None => 0,
-            Self::Owner => 1,
-            Self::Other => 2,
-        }
-    }
-
-    const fn of_code(code: u8) -> Self {
-        match code {
-            0 => Self::None,
-            1 => Self::Owner,
-            _ => Self::Other,
-        }
-    }
-}
-
 /// The order runtime's once-a-second report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimeReport {
@@ -308,17 +355,23 @@ pub struct OwnerControl {
     slot_names: [OnceLock<String>; MAX_STRATEGY_SLOTS],
     /// Slots whose strategy a chain in this process runs.
     slot_running: [AtomicBool; MAX_STRATEGY_SLOTS],
-    /// The instant of an unfinished close-everything, [`NO_CLOSE_PENDING`] for none.
+    /// Whether a close-everything is currently unfinished (separate from
+    /// `close_from` so even `i64::MIN` is representable without deadlock).
+    close_active: AtomicBool,
+    /// The instant of an unfinished close-everything (valid while `close_active`).
     close_from: AtomicI64,
     seq: AtomicU64,
     /// A stop is in force and its halt message has gone out.
     stop_told: AtomicBool,
     unsaved: AtomicBool,
-    rt_at: AtomicI64,
-    rt_seq: AtomicU64,
-    rt_halt: AtomicU8,
-    rt_loss: AtomicBool,
-    rt_open: AtomicU32,
+    /// Latest runtime report; locked briefly (never across disk I/O) so reads
+    /// are strictly tear-free. Lock order: `inner -> rt`.
+    rt: Mutex<Option<RuntimeReport>>,
+    /// Mirror of `inner.doc.recent`, updated on every `publish` (never held
+    /// across disk I/O), so duplicate `Stop`/`CloseAll` request ids do not
+    /// transiently slam `all_gate = BLOCKED` before acquiring `inner`.
+    /// Lock order: `inner -> recent_ids`.
+    recent_ids: Mutex<Vec<String>>,
     inner: Mutex<Inner>,
 }
 
@@ -342,15 +395,13 @@ impl OwnerControl {
             slot_gates: [const { AtomicI64::new(0) }; MAX_STRATEGY_SLOTS],
             slot_names: [const { OnceLock::new() }; MAX_STRATEGY_SLOTS],
             slot_running: [const { AtomicBool::new(false) }; MAX_STRATEGY_SLOTS],
-            close_from: AtomicI64::new(NO_CLOSE_PENDING),
+            close_active: AtomicBool::new(false),
+            close_from: AtomicI64::new(0),
             seq: AtomicU64::new(0),
             stop_told: AtomicBool::new(false),
             unsaved: AtomicBool::new(false),
-            rt_at: AtomicI64::new(0),
-            rt_seq: AtomicU64::new(0),
-            rt_halt: AtomicU8::new(0),
-            rt_loss: AtomicBool::new(false),
-            rt_open: AtomicU32::new(0),
+            rt: Mutex::new(None),
+            recent_ids: Mutex::new(Vec::new()),
             inner: Mutex::new(Inner {
                 doc: ControlDoc {
                     version: DOC_VERSION,
@@ -381,10 +432,17 @@ impl OwnerControl {
         inner.path = Some(path.to_path_buf());
         match &loaded {
             LoadedDoc::Absent => {}
-            LoadedDoc::Doc(doc) => inner.doc = (**doc).clone(),
+            LoadedDoc::Doc(doc) => {
+                let mut clean = (**doc).clone();
+                dedup_paused(&mut clean.paused);
+                inner.doc = clean;
+            }
             LoadedDoc::Unreadable(_) => {
-                // Above any sequence an open page can be holding.
-                let seq = u64::try_from(now_ist_ns.div_euclid(NANOS_PER_SEC)).unwrap_or(1);
+                // Above any sequence an open page can be holding, and never 0
+                // (even when `now_ist_ns` is in `0..NANOS_PER_SEC`).
+                let seq = u64::try_from(now_ist_ns.div_euclid(NANOS_PER_SEC))
+                    .unwrap_or(1)
+                    .max(1);
                 inner.doc = ControlDoc {
                     version: DOC_VERSION,
                     seq,
@@ -483,18 +541,23 @@ impl OwnerControl {
     /// Why an ENTRY of the strategy in `slot`, decided at `decided_ist_ns`,
     /// may not go out; `None` lets it go. `slot` is `None` when the strategy
     /// has no slot, which is refused while the buttons are on. Never ask it
-    /// for an exit. Two loads and two compares, O(1), no allocation.
+    /// for an exit. O(1), no lock, no allocation.
     #[inline]
     #[must_use]
     pub fn entry_block(&self, slot: Option<usize>, decided_ist_ns: i64) -> Option<EntryBlock> {
-        if decided_ist_ns < self.all_gate.load(Ordering::Acquire) {
+        if !self.is_enabled() {
+            return None;
+        }
+        let all_gate = self.all_gate.load(Ordering::Acquire);
+        if all_gate == BLOCKED || decided_ist_ns < all_gate {
             return Some(EntryBlock::StoppedAll);
         }
         match slot.and_then(|s| self.slot_gates.get(s)) {
             Some(gate) => {
-                (decided_ist_ns < gate.load(Ordering::Acquire)).then_some(EntryBlock::Paused)
+                let slot_gate = gate.load(Ordering::Acquire);
+                (slot_gate == BLOCKED || decided_ist_ns < slot_gate).then_some(EntryBlock::Paused)
             }
-            None => self.is_enabled().then_some(EntryBlock::Paused),
+            None => Some(EntryBlock::Paused),
         }
     }
 
@@ -541,11 +604,14 @@ impl OwnerControl {
         true
     }
 
-    /// When an unfinished close-everything was pressed. One load.
+    /// When an unfinished close-everything was pressed. Lock-free, O(1).
     #[inline]
     #[must_use]
     pub fn close_pending(&self) -> Option<i64> {
-        Some(self.close_from.load(Ordering::Acquire)).filter(|at| *at != NO_CLOSE_PENDING)
+        if !self.close_active.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(self.close_from.load(Ordering::Acquire))
     }
 
     /// Whether a change still has to reach the disk. One load.
@@ -565,31 +631,24 @@ impl OwnerControl {
         !inner.unsaved
     }
 
-    /// Records the order runtime's report. A few stores, once a second.
+    /// Records the order runtime's report atomically (tear-free). Once a second.
     pub fn note_runtime(&self, r: RuntimeReport) {
-        self.rt_halt.store(r.halt.code(), Ordering::Relaxed);
-        self.rt_loss.store(r.loss_limit_broken, Ordering::Relaxed);
-        self.rt_open.store(r.open_positions, Ordering::Relaxed);
-        self.rt_seq.store(r.seq, Ordering::Release);
-        self.rt_at.store(r.at_ist_ns, Ordering::Release);
+        let mut slot = self.rt.lock().unwrap_or_else(PoisonError::into_inner);
+        *slot = Some(r);
     }
 
     /// The runtime's last report, or `None` when it is older than
     /// [`RUNTIME_SILENT_SECS`] (or stamped ahead of the clock by more).
     #[must_use]
     pub fn runtime(&self, now_ist_ns: i64) -> Option<RuntimeReport> {
-        let at_ist_ns = self.rt_at.load(Ordering::Acquire);
+        let report = (*self.rt.lock().unwrap_or_else(PoisonError::into_inner))?;
         let limit = RUNTIME_SILENT_SECS.saturating_mul(NANOS_PER_SEC);
-        if at_ist_ns == 0 || now_ist_ns.saturating_sub(at_ist_ns).saturating_abs() > limit {
+        if report.at_ist_ns == 0
+            || now_ist_ns.saturating_sub(report.at_ist_ns).saturating_abs() > limit
+        {
             return None;
         }
-        Some(RuntimeReport {
-            at_ist_ns,
-            seq: self.rt_seq.load(Ordering::Acquire),
-            halt: RuntimeHalt::of_code(self.rt_halt.load(Ordering::Relaxed)),
-            loss_limit_broken: self.rt_loss.load(Ordering::Relaxed),
-            open_positions: self.rt_open.load(Ordering::Relaxed),
-        })
+        Some(report)
     }
 
     /// The runtime's word on an unfinished close-everything pressed at
@@ -655,14 +714,27 @@ impl OwnerControl {
         if !valid_token(request_id, MAX_REQUEST_ID_BYTES) {
             return Err(Refusal::BadRequestId);
         }
-        // A stop must not wait for a save another press is stuck in: close
-        // the gate first. The lock below settles it either way.
+        // A new stop must not wait for a save another press is stuck in: close
+        // the gate first. Skip the pre-lock slam for already-seen duplicate
+        // `request_id`s so replayed requests never transiently block entries.
+        let mut slammed_gate = false;
         if matches!(action, Action::Stop | Action::CloseAll) {
-            self.all_gate.store(BLOCKED, Ordering::Release);
+            let already_seen = self
+                .recent_ids
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .any(|r| r == request_id);
+            if !already_seen {
+                self.all_gate.store(BLOCKED, Ordering::Release);
+                slammed_gate = true;
+            }
         }
         let mut inner = self.lock();
         if inner.doc.recent.iter().any(|r| r == request_id) {
-            self.publish(&inner);
+            if slammed_gate {
+                self.publish(&inner);
+            }
             return Ok(Applied {
                 repeated: true,
                 seq: inner.doc.seq,
@@ -728,8 +800,9 @@ impl OwnerControl {
                 let close_dropped = next.close.as_ref().is_some_and(|c| c.outcome.is_none());
                 next.stop = None;
                 next.close = None;
+                let open_from = now_ist_ns.min(BLOCKED - 1);
                 self.commit_release(&mut inner, next, |i| {
-                    i.all_open_from = i.all_open_from.max(now_ist_ns);
+                    i.all_open_from = i.all_open_from.max(open_from);
                 })
                 .map(|a| Applied { close_dropped, ..a })
             }
@@ -740,14 +813,15 @@ impl OwnerControl {
                 if *seq != inner.doc.seq {
                     return Err(Refusal::StaleView);
                 }
-                let Some(at) = next.paused.iter().position(|p| p.recipe == *recipe) else {
+                if !next.paused.iter().any(|p| p.recipe == *recipe) {
                     return Err(Refusal::NotStopped);
-                };
-                next.paused.remove(at);
+                }
+                next.paused.retain(|p| p.recipe != *recipe);
                 let slot = self.find_slot(recipe);
+                let open_from = now_ist_ns.min(BLOCKED - 1);
                 self.commit_release(&mut inner, next, |i| {
                     if let Some(from) = slot.and_then(|s| i.slot_open_from.get_mut(s)) {
-                        *from = (*from).max(now_ist_ns);
+                        *from = (*from).max(open_from);
                     }
                 })
             }
@@ -834,18 +908,35 @@ impl OwnerControl {
             inner.all_open_from
         };
         self.all_gate.store(all, Ordering::Release);
-        let close = doc
-            .close
-            .as_ref()
-            .filter(|c| c.outcome.is_none())
-            .map_or(NO_CLOSE_PENDING, |c| c.requested_ist_ns);
-        self.close_from.store(close, Ordering::Release);
+        match doc.close.as_ref().filter(|c| c.outcome.is_none()) {
+            Some(c) => {
+                // Store timestamp BEFORE raising active flag so any reader
+                // observing `close_active == true` sees the matching instant.
+                self.close_from.store(c.requested_ist_ns, Ordering::Release);
+                self.close_active.store(true, Ordering::Release);
+            }
+            None => {
+                self.close_active.store(false, Ordering::Release);
+            }
+        }
         self.unsaved.store(inner.unsaved, Ordering::Release);
         let told = doc.stop.as_ref().is_some_and(|s| s.untold_seq.is_none());
         // Before the sequence: see `stop_told`.
         self.stop_told.store(told, Ordering::Release);
         self.seq.store(doc.seq, Ordering::Release);
+        let mut recent = self
+            .recent_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        recent.clear();
+        recent.extend(doc.recent.iter().cloned());
     }
+}
+
+/// Deduplicates paused records by recipe name, keeping the earliest entry.
+fn dedup_paused(paused: &mut Vec<PauseRecord>) {
+    let mut seen: HashSet<String> = HashSet::with_capacity(paused.len());
+    paused.retain(|p| seen.insert(p.recipe.clone()));
 }
 
 fn save_inner(inner: &mut Inner) {
@@ -873,16 +964,44 @@ fn checksum(bytes: &[u8]) -> u64 {
 }
 
 /// Reads the state file: one JSON line, then its checksum in hex.
+///
+/// Hardened against symlink traversal (`O_NOFOLLOW`), FIFO/special-file hangs
+/// (`O_NONBLOCK` + FD `fstat` regular-file check), and TOCTOU growth (bounded
+/// `.take(MAX_FILE_BYTES + 1)` read).
 #[must_use]
 pub fn read_doc(path: &Path) -> LoadedDoc {
     let unreadable = LoadedDoc::Unreadable;
-    match std::fs::metadata(path) {
-        Ok(m) if m.len() > MAX_FILE_BYTES => return unreadable("file too large".to_owned()),
-        Ok(_) => {}
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(UNIX_O_NOFOLLOW | UNIX_O_NONBLOCK);
+    }
+    let file = match opts.open(path) {
+        Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return LoadedDoc::Absent,
         Err(e) => return unreadable(e.to_string()),
+    };
+    let meta = match file.metadata() {
+        Ok(m) => m,
+        Err(e) => return unreadable(e.to_string()),
+    };
+    if !meta.file_type().is_file() {
+        return unreadable("not a regular file".to_owned());
     }
-    let text = match std::fs::read_to_string(path) {
+    if meta.len() > MAX_FILE_BYTES {
+        return unreadable("file too large".to_owned());
+    }
+    let mut raw = Vec::new();
+    let cap = MAX_FILE_BYTES.saturating_add(1);
+    if let Err(e) = file.take(cap).read_to_end(&mut raw) {
+        return unreadable(e.to_string());
+    }
+    if raw.len() as u64 > MAX_FILE_BYTES {
+        return unreadable("file too large".to_owned());
+    }
+    let text = match String::from_utf8(raw) {
         Ok(t) => t,
         Err(e) => return unreadable(e.to_string()),
     };
@@ -899,7 +1018,8 @@ pub fn read_doc(path: &Path) -> LoadedDoc {
     }
 }
 
-/// Writes the state file: a temp file, synced, renamed, folder synced.
+/// Writes the state file: a unique `0o600` temp file (`create_new`), synced,
+/// renamed, folder synced.
 ///
 /// # Errors
 /// Any step failed; the old file may or may not still be there.
@@ -916,12 +1036,43 @@ pub fn write_doc(path: &Path, doc: &ControlDoc) -> io::Result<()> {
         }
     };
     std::fs::create_dir_all(parent)?;
-    let tmp = path.with_extension("json.tmp");
-    let mut f = std::fs::File::create(&tmp)?;
-    writeln!(f, "{json}\n{:016x}", checksum(json.as_bytes()))?;
-    f.sync_all()?;
+    let base = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("owner-control.json");
+    let seq = WRITE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{base}.{}.{seq}.tmp", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600).custom_flags(UNIX_O_NOFOLLOW);
+    }
+    let mut f = opts.open(&tmp)?;
+    let write_res = (|| -> io::Result<()> {
+        writeln!(f, "{json}\n{:016x}", checksum(json.as_bytes()))?;
+        f.sync_all()
+    })();
     drop(f);
-    std::fs::rename(&tmp, path)?;
+    if let Err(e) = write_res {
+        if let Err(cleanup_err) = std::fs::remove_file(&tmp) {
+            tracing::debug!(
+                ?cleanup_err,
+                "failed to remove stray owner-control tmp file"
+            );
+        }
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        if let Err(cleanup_err) = std::fs::remove_file(&tmp) {
+            tracing::debug!(
+                ?cleanup_err,
+                "failed to remove stray owner-control tmp file"
+            );
+        }
+        return Err(e);
+    }
     std::fs::File::open(parent)?.sync_all()
 }
 

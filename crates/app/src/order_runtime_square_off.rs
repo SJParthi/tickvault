@@ -36,6 +36,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::types::ExchangeSegment;
@@ -49,7 +50,7 @@ use tickvault_trading::oms::OrderManagementSystem;
 use tickvault_trading::risk::engine::RiskEngine;
 use tracing::error;
 
-use super::live_fill_arm::{POSITION_REPORTS_DROPPED, Placed, execute};
+use super::live_fill_arm::{POSITION_REPORTS_DROPPED, Placed, execute_with_lead};
 use super::{BookState, RuntimeCtx, ist_day_number, ist_secs_of_day};
 use crate::live_fill::chain::{
     ContractSpec, PaperCmd, PaperExecution, PositionReport, paise_to_rupees,
@@ -59,7 +60,7 @@ use crate::live_fill::session_bells::SquareOffPlan;
 
 /// Seconds between two rounds, so an order that is refused every time writes a
 /// few rows a minute, not one a second.
-const ROUND_SECS: i64 = 15;
+const ROUND_SECS: u64 = 15;
 
 type Key = (u64, ExchangeSegment);
 
@@ -98,10 +99,15 @@ pub(super) struct SquareOffArm {
     /// Only instruments the chain marks: bounded by its instrument list.
     seen: HashMap<Key, Seen>,
     reported: bool,
-    /// No round before this second (UTC).
-    next_round: i64,
+    /// Monotonic earliest instant for the next square-off round (immune to NTP
+    /// wall-clock jumps).
+    next_round: Option<Instant>,
     /// The left-open line was written for the plan's day.
     logged: bool,
+    /// Test-only synthetic monotonic clock anchor for `tick(..., now_utc)`
+    /// callers in unit tests.
+    #[cfg(test)]
+    test_clock_base: Option<(Instant, i64)>,
 }
 
 impl SquareOffArm {
@@ -110,8 +116,10 @@ impl SquareOffArm {
             plan,
             seen: HashMap::new(),
             reported: false,
-            next_round: i64::MIN,
+            next_round: None,
             logged: false,
+            #[cfg(test)]
+            test_clock_base: None,
         }
     }
 
@@ -131,7 +139,10 @@ impl SquareOffArm {
         if !(price.is_finite() && *price > 0.0) {
             return;
         }
-        let since = i64::from(ist_secs_of_day(now_utc)) >= plan.square_off_sod;
+        // Only marks from the plan's trading day at/after `square_off_sod`
+        // populate `since`; marks from another day never poison today's window.
+        let since = ist_day_number(now_utc) == plan.trading_day
+            && i64::from(ist_secs_of_day(now_utc)) >= plan.square_off_sod;
         let s = self.seen.entry((*security_id, *segment)).or_insert(Seen {
             last: *price,
             since: None,
@@ -143,7 +154,9 @@ impl SquareOffArm {
         }
     }
 
-    /// The 1 s housekeeping step (points 1 to 3 of the module docs).
+    /// Test helper bridging synthetic wall-clock `now_utc` steps into monotonic
+    /// `Instant` for existing tests.
+    #[cfg(test)]
     pub(super) async fn tick(
         &mut self,
         oms: &mut OrderManagementSystem,
@@ -152,32 +165,61 @@ impl SquareOffArm {
         ctx: &RuntimeCtx,
         now_utc: i64,
     ) {
+        let (base_mono, base_utc) = *self
+            .test_clock_base
+            .get_or_insert_with(|| (Instant::now(), now_utc));
+        let delta_secs = u64::try_from(now_utc.saturating_sub(base_utc)).unwrap_or(0);
+        let now_mono = base_mono
+            .checked_add(Duration::from_secs(delta_secs))
+            .unwrap_or(base_mono);
+        self.tick_at(oms, risk, book, ctx, now_utc, now_mono).await;
+    }
+
+    /// The 1 s housekeeping step (points 1 to 3 of the module docs) with
+    /// explicit monotonic `now_mono` for interval/backoff checks.
+    // TEST-EXEMPT: exercised by order_runtime_square_off_tests.rs via `SquareOff::tick`
+    pub(super) async fn tick_at(
+        &mut self,
+        oms: &mut OrderManagementSystem,
+        risk: &mut RiskEngine,
+        book: &mut BookState,
+        ctx: &RuntimeCtx,
+        now_utc: i64,
+        now_mono: Instant,
+    ) {
         let Some(plan) = self.plan.clone() else {
             return;
         };
         if !self.reported {
-            self.reported = true;
+            let mut all_sent = true;
             for (key, net) in open_positions(risk) {
                 if let Some(spec) = contract(&plan, key) {
-                    report_to_chain(ctx, key, net, spec);
+                    if !report_to_chain(ctx, key, net, spec) {
+                        all_sent = false;
+                    }
                     // A start after the square-off: the chain gets the same
-                    // time to close on live prices first.
-                    if ist_day_number(now_utc) == plan.trading_day
+                    // time to close on live prices first (anchored once so a
+                    // persistently full channel cannot postpone indefinitely).
+                    if self.next_round.is_none()
+                        && ist_day_number(now_utc) == plan.trading_day
                         && i64::from(ist_secs_of_day(now_utc)) >= plan.square_off_sod
                     {
-                        self.next_round = now_utc
-                            .saturating_add(plan.backstop_sod.saturating_sub(plan.square_off_sod));
+                        let wait_secs =
+                            u64::try_from(plan.backstop_sod.saturating_sub(plan.square_off_sod))
+                                .unwrap_or(0);
+                        self.next_round = now_mono.checked_add(Duration::from_secs(wait_secs));
                     }
                 }
             }
+            self.reported = all_sent;
         }
         if ist_day_number(now_utc) != plan.trading_day
             || i64::from(ist_secs_of_day(now_utc)) < plan.backstop_sod
-            || now_utc < self.next_round
+            || self.next_round.is_some_and(|next| now_mono < next)
         {
             return;
         }
-        self.next_round = now_utc.saturating_add(ROUND_SECS);
+        self.next_round = now_mono.checked_add(Duration::from_secs(ROUND_SECS));
         let mut unpriced = 0u32;
         for (key, net) in open_positions(risk) {
             let Some(spec) = contract(&plan, key) else {
@@ -198,14 +240,17 @@ impl SquareOffArm {
                 unpriced = unpriced.saturating_add(1);
                 continue;
             };
-            push_row(ctx, x.base.clone());
-            if let Placed::RetryExit(_) = execute(oms, risk, book, ctx, &x).await {
-                // A shared order gate is closed: the rest would only be
-                // refused too. The positions are still open, so the next round
-                // finds them again.
+            if let Placed::RetryExit(_) = execute_with_lead(oms, risk, book, ctx, &x, || {
+                push_row(ctx, x.base.clone());
+            })
+            .await
+            {
+                // A shared order gate is closed: do not emit a duplicate
+                // SquareOff audit row for a round that did not execute; the
+                // next round retries.
                 return;
             }
-            report_to_chain(ctx, key, risk.net_lots_for_in_segment(key.0, key.1), spec);
+            let _ = report_to_chain(ctx, key, risk.net_lots_for_in_segment(key.0, key.1), spec);
         }
         if unpriced > 0 && !self.logged {
             self.logged = true;
@@ -253,7 +298,7 @@ impl SquareOffArm {
         }
         self.seen.clear();
         self.logged = false;
-        self.next_round = i64::MIN;
+        self.next_round = None;
     }
 }
 
@@ -286,10 +331,11 @@ fn contract(plan: &SquareOffPlan, key: Key) -> Option<&ContractSpec> {
 }
 
 /// What the runtime holds for `key`, for the chain; nothing the chain counted
-/// itself. Never waits.
-fn report_to_chain(ctx: &RuntimeCtx, key: Key, net_lots: i32, spec: &ContractSpec) {
+/// itself. Never waits. Returns `true` if delivered (or no channel wired),
+/// `false` if dropped on a full channel.
+fn report_to_chain(ctx: &RuntimeCtx, key: Key, net_lots: i32, spec: &ContractSpec) -> bool {
     let Some(tx) = ctx.live_fill_positions.as_ref() else {
-        return;
+        return true;
     };
     let r = PositionReport {
         signal_id: None,
@@ -302,7 +348,9 @@ fn report_to_chain(ctx: &RuntimeCtx, key: Key, net_lots: i32, spec: &ContractSpe
     };
     if tx.try_send(r).is_err() {
         metrics::counter!(POSITION_REPORTS_DROPPED).increment(1);
+        return false;
     }
+    true
 }
 
 fn push_row(ctx: &RuntimeCtx, row: LiveOrderEvent) {

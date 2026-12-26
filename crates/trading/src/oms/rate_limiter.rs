@@ -420,8 +420,13 @@ impl TierWindow {
         self.used.saturating_add(orders.min(self.limit)) <= self.limit
     }
 
-    fn consume(&mut self, orders: u32) {
+    /// Consumes `orders` from the window and returns the exact delta added
+    /// (`<= orders`), so a subsequent `give_back` never subtracts more than
+    /// was actually added even if `used` saturated at `u32::MAX`.
+    fn consume(&mut self, orders: u32) -> u32 {
+        let before = self.used;
         self.used = self.used.saturating_add(orders);
+        self.used.saturating_sub(before)
     }
 
     /// Orders left in the window as [`Self::would_admit`] last rolled it.
@@ -462,8 +467,10 @@ pub struct OrderBudget {
     /// the first monotonic call or restore so [`Self::new`] stays `const fn`
     /// and [`OrderBudget`] stays `Copy`.
     mono_anchor: Option<(Instant, u64)>,
-    /// Orders the last admission counted, what [`Self::give_back`] returns.
-    last_units: u32,
+    /// Exact deltas added to `(minute, hour, day)` by the last successful
+    /// admission; zeroed on [`Self::give_back`] so repeated calls are idempotent
+    /// and `u32::MAX` saturation can never wipe previously consumed units.
+    last_added: (u32, u32, u32),
 }
 
 impl Default for OrderBudget {
@@ -486,7 +493,7 @@ impl OrderBudget {
             hour: TierWindow::new(Self::MAX_PER_HOUR, 3_600),
             day: TierWindow::ist_day(Self::MAX_PER_DAY),
             mono_anchor: None,
-            last_units: 1,
+            last_added: (0, 0, 0),
         }
     }
 
@@ -607,10 +614,10 @@ impl OrderBudget {
                 });
             }
         }
-        self.minute.consume(orders);
-        self.hour.consume(orders);
-        self.day.consume(orders);
-        self.last_units = orders;
+        let m = self.minute.consume(orders);
+        let h = self.hour.consume(orders);
+        let d = self.day.consume(orders);
+        self.last_added = (m, h, d);
         Ok(())
     }
 
@@ -632,12 +639,14 @@ impl OrderBudget {
     /// could spend the hour tier, and after the halt was cleared every place,
     /// modify and cancel was refused until the hour rolled.
     ///
-    /// Call it only for an order this process admitted and did not send, and
-    /// only before any other `try_consume` on this budget. O(1), saturating.
+    /// Idempotent: zeroes `last_added` after returning so repeated calls are
+    /// safe no-ops. O(1), saturating.
     pub const fn give_back(&mut self) {
-        self.minute.give_back(self.last_units);
-        self.hour.give_back(self.last_units);
-        self.day.give_back(self.last_units);
+        let (m, h, d) = self.last_added;
+        self.last_added = (0, 0, 0);
+        self.minute.give_back(m);
+        self.hour.give_back(h);
+        self.day.give_back(d);
     }
 
     /// Orders consumed in the current day window — for the operator surface.
@@ -707,6 +716,7 @@ impl OrderBudget {
     ///   `now_secs`, preserving elapsed offsets without letting backward clock
     ///   skew extend a lockout past 1 window.
     pub fn restore_from(&mut self, snap: OrderBudgetSnapshot, now_secs: u64) {
+        self.last_added = (0, 0, 0);
         let today_start = ist_day_start_secs(now_secs);
         let max_sane_day_start = today_start.saturating_add(self.day.window_secs);
         if snap.day.window_start_secs >= today_start
@@ -741,6 +751,7 @@ impl OrderBudget {
     /// saturates the current IST calendar day's order budget so zero orders
     /// can be admitted even if any other gate were bypassed.
     pub const fn exhaust_day_for_corrupt_state(&mut self, now_secs: u64) {
+        self.last_added = (0, 0, 0);
         self.day.window_start_secs = ist_day_start_secs(now_secs);
         self.day.used = self.day.limit;
     }
@@ -1683,5 +1694,51 @@ mod tests {
         limiter
             .check_many(0)
             .expect("check_many(0) must still succeed when limiter is saturated");
+    }
+
+    #[test]
+    fn test_wave43_tier_window_u32_max_saturation_preserves_count_on_give_back() {
+        let mut w = TierWindow::new(u32::MAX, 60);
+        w.used = u32::MAX - 2;
+        // Requesting 10 units at u32::MAX - 2 saturates to u32::MAX and reports exact delta = 2.
+        let added = w.consume(10);
+        assert_eq!(added, 2);
+        assert_eq!(w.used, u32::MAX);
+        // Returning the exact added delta leaves u32::MAX - 2 (not u32::MAX - 10!).
+        w.give_back(added);
+        assert_eq!(w.used, u32::MAX - 2);
+
+        // OrderBudget::give_back is strictly idempotent across fresh, multi-spend, restored, and corrupt states.
+        let mut b = OrderBudget::new();
+        b.give_back();
+        assert_eq!(b.used_today(), 0);
+        b.try_consume_many_now(2).expect("consume 2");
+        b.try_consume_many_now(1).expect("consume 1");
+        assert_eq!(b.used_today(), 3);
+        b.give_back();
+        assert_eq!(b.used_today(), 2);
+        b.give_back();
+        assert_eq!(
+            b.used_today(),
+            2,
+            "second give_back must be an idempotent no-op"
+        );
+
+        let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+        let snap = b.snapshot();
+        let mut restored = OrderBudget::new();
+        restored.try_consume_many_now(5).expect("pre-restore");
+        restored.restore_from(snap, now);
+        restored.give_back();
+        assert_eq!(
+            restored.used_today(),
+            2,
+            "restore_from must clear last_added so give_back cannot subtract pre-restore spend"
+        );
+
+        restored.exhaust_day_for_corrupt_state(now);
+        let corrupt_used = restored.used_today();
+        restored.give_back();
+        assert_eq!(restored.used_today(), corrupt_used);
     }
 }

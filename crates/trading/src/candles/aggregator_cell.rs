@@ -2236,6 +2236,9 @@ pub(crate) fn close_field_is_todays_with(tick: &ParsedTick, muhurat_active: bool
         return false;
     }
     let receipt = receipt_ist_nanos(tick.received_at_nanos) / 1_000_000_000;
+    if receipt <= 0 {
+        return false;
+    }
     let own = u32::try_from(receipt / 86_400)
         .ok()
         .and_then(tickvault_common::market_hours::own_session_on_ist_day);
@@ -2252,20 +2255,40 @@ pub(crate) fn close_field_is_todays_with(tick: &ParsedTick, muhurat_active: bool
 pub(crate) const PRE_OPEN_DIAL_WINDOW_SECS: u32 = 300;
 
 /// Packed per-IST-day cache for [`effective_candle_session_open_secs_of_day`]:
-/// `(ist_day + 1)` in top 28 bits, `own_session_start` (`0` = None, else
-/// `start + 1`) in middle 18 bits, `installed_muhurat_start` (`0` = None, else
-/// `start + 1`) in low 18 bits. Eliminates per-tick `DateTime::from_timestamp`
-/// and calendar `HashMap` lookups on every seeding and sealed bar.
+/// `gen` (calendar-invalidation epoch) in top 10 bits, `(ist_day + 1)` in next
+/// 18 bits, `own_session_start` (`0` = None, else `start + 1`) in next 18 bits,
+/// `installed_muhurat_start` (`0` = None, else `start + 1`) in low 18 bits.
+/// Eliminates per-tick `DateTime::from_timestamp` and calendar `HashMap` lookups
+/// on every seeding and sealed bar while remaining invalidatable across calendar
+/// installs via [`invalidate_candle_session_open_cache`].
 static CANDLE_SESSION_OPEN_CACHE: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+static CANDLE_SESSION_OPEN_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+const SESSION_OPEN_GEN_BITS: u32 = 10;
+const SESSION_OPEN_GEN_MASK: u64 = (1u64 << SESSION_OPEN_GEN_BITS) - 1;
+const SESSION_OPEN_DAY_BITS: u32 = 18;
+const SESSION_OPEN_DAY_MASK: u64 = (1u64 << SESSION_OPEN_DAY_BITS) - 1;
 const SESSION_OPEN_FIELD_BITS: u32 = 18;
 const SESSION_OPEN_FIELD_MASK: u64 = (1u64 << SESSION_OPEN_FIELD_BITS) - 1;
+const SESSION_OPEN_DAY_SHIFT: u32 = 2 * SESSION_OPEN_FIELD_BITS;
+const SESSION_OPEN_GEN_SHIFT: u32 = SESSION_OPEN_DAY_SHIFT + SESSION_OPEN_DAY_BITS;
+
+/// Invalidates [`CANDLE_SESSION_OPEN_CACHE`] by bumping its calendar-generation
+/// epoch and clearing the cached slot so any subsequent lookup reloads fresh
+/// session hours from the installed market calendar. O(1).
+pub fn invalidate_candle_session_open_cache() {
+    CANDLE_SESSION_OPEN_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    CANDLE_SESSION_OPEN_CACHE.store(0, std::sync::atomic::Ordering::SeqCst);
+}
 
 pub(crate) const fn pack_session_open(
+    generation: u64,
     ist_day: u32,
     own_start: Option<u32>,
     muhurat_start: Option<u32>,
 ) -> Option<u64> {
+    let gen_tag = generation & SESSION_OPEN_GEN_MASK;
     let day = ist_day as u64 + 1;
     let own_enc = match own_start {
         Some(s) => s as u64 + 1,
@@ -2275,17 +2298,25 @@ pub(crate) const fn pack_session_open(
         Some(s) => s as u64 + 1,
         None => 0,
     };
-    if day >> 28 != 0 || (own_enc | muh_enc) >> SESSION_OPEN_FIELD_BITS != 0 {
+    if day >> SESSION_OPEN_DAY_BITS != 0 || (own_enc | muh_enc) >> SESSION_OPEN_FIELD_BITS != 0 {
         return None;
     }
-    Some((day << (2 * SESSION_OPEN_FIELD_BITS)) | (own_enc << SESSION_OPEN_FIELD_BITS) | muh_enc)
+    Some(
+        (gen_tag << SESSION_OPEN_GEN_SHIFT)
+            | (day << SESSION_OPEN_DAY_SHIFT)
+            | (own_enc << SESSION_OPEN_FIELD_BITS)
+            | muh_enc,
+    )
 }
 
 pub(crate) const fn unpack_session_open(
     held: u64,
+    generation: u64,
     ist_day: u32,
 ) -> Option<(Option<u32>, Option<u32>)> {
-    if held >> (2 * SESSION_OPEN_FIELD_BITS) != ist_day as u64 + 1 {
+    let day = (held >> SESSION_OPEN_DAY_SHIFT) & SESSION_OPEN_DAY_MASK;
+    let gen_tag = (held >> SESSION_OPEN_GEN_SHIFT) & SESSION_OPEN_GEN_MASK;
+    if day != ist_day as u64 + 1 || gen_tag != (generation & SESSION_OPEN_GEN_MASK) {
         return None;
     }
     let own_enc = (held >> SESSION_OPEN_FIELD_BITS) & SESSION_OPEN_FIELD_MASK;
@@ -2309,6 +2340,7 @@ pub(crate) const fn unpack_session_open(
 
 #[cold]
 fn load_candle_session_open_for_day(ist_day: u32) -> (Option<u32>, Option<u32>) {
+    let generation = CANDLE_SESSION_OPEN_GENERATION.load(std::sync::atomic::Ordering::Acquire);
     let day_start_secs = i64::from(ist_day) * 86_400;
     let Some(date) = chrono::DateTime::from_timestamp(day_start_secs, 0).map(|dt| dt.date_naive())
     else {
@@ -2319,8 +2351,18 @@ fn load_candle_session_open_for_day(ist_day: u32) -> (Option<u32>, Option<u32>) 
     }
     let own = tickvault_common::market_hours::own_session_on_ist_day(ist_day).map(|(s, _)| s);
     let muh = tickvault_common::market_hours::installed_muhurat_session_secs(date).map(|(s, _)| s);
-    if let Some(packed) = pack_session_open(ist_day, own, muh) {
-        CANDLE_SESSION_OPEN_CACHE.store(packed, std::sync::atomic::Ordering::Relaxed);
+    if CANDLE_SESSION_OPEN_GENERATION.load(std::sync::atomic::Ordering::Acquire) == generation
+        && let Some(packed) = pack_session_open(generation, ist_day, own, muh)
+    {
+        CANDLE_SESSION_OPEN_CACHE.store(packed, std::sync::atomic::Ordering::SeqCst);
+        if CANDLE_SESSION_OPEN_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != generation {
+            let _scrubbed = CANDLE_SESSION_OPEN_CACHE.compare_exchange(
+                packed,
+                0,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            );
+        }
     }
     (own, muh)
 }
@@ -2360,8 +2402,9 @@ pub(crate) fn effective_candle_session_open_secs_with(
 #[inline]
 pub(crate) fn effective_candle_session_open_secs_of_day(ist_secs: u32) -> u32 {
     let ist_day = ist_secs / 86_400;
-    let held = CANDLE_SESSION_OPEN_CACHE.load(std::sync::atomic::Ordering::Relaxed);
-    let (own, muh) = unpack_session_open(held, ist_day)
+    let generation = CANDLE_SESSION_OPEN_GENERATION.load(std::sync::atomic::Ordering::Acquire);
+    let held = CANDLE_SESSION_OPEN_CACHE.load(std::sync::atomic::Ordering::Acquire);
+    let (own, muh) = unpack_session_open(held, generation, ist_day)
         .unwrap_or_else(|| load_candle_session_open_for_day(ist_day));
     effective_candle_session_open_secs_with(
         ist_secs,
@@ -6880,21 +6923,59 @@ mod open_bucket_ordering_tests {
         };
         const IST_OFFSET_SECS: i64 = 19_800;
 
-        // 1. Packed AtomicU64 cache codec round-trip + mismatch + overflow guards.
-        for (day, own, muh) in [
-            (0_u32, None, None),
-            (20_500, Some(0), Some(0)),
-            (20_500, Some(33_300), Some(64_800)),
-            (20_500, None, Some(65_700)),
-            ((1_u32 << 28) - 2, Some(86_399), Some(86_399)),
+        // 1. Packed AtomicU64 cache codec round-trip + generation mismatch + overflow guards.
+        for (epoch, day, own, muh) in [
+            (0_u64, 0_u32, None, None),
+            (1, 20_500, Some(0), Some(0)),
+            (42, 20_500, Some(33_300), Some(64_800)),
+            (1023, 20_500, None, Some(65_700)),
+            (1024, (1_u32 << 18) - 2, Some(86_399), Some(86_399)),
         ] {
-            let packed = pack_session_open(day, own, muh).expect("valid inputs must pack");
-            assert_eq!(unpack_session_open(packed, day), Some((own, muh)));
-            assert_eq!(unpack_session_open(packed, day.wrapping_add(1)), None);
+            let packed = pack_session_open(epoch, day, own, muh).expect("valid inputs must pack");
+            assert_eq!(unpack_session_open(packed, epoch, day), Some((own, muh)));
+            assert_eq!(
+                unpack_session_open(packed, epoch, day.wrapping_add(1)),
+                None
+            );
+            assert_eq!(
+                unpack_session_open(packed, epoch.wrapping_add(1), day),
+                None
+            );
         }
-        assert_eq!(pack_session_open(1 << 28, None, None), None);
-        assert_eq!(pack_session_open(20_500, Some(1 << 18), None), None);
-        assert_eq!(pack_session_open(20_500, None, Some(1 << 18)), None);
+        assert_eq!(pack_session_open(0, 1 << 18, None, None), None);
+        assert_eq!(pack_session_open(0, 20_500, Some(1 << 18), None), None);
+        assert_eq!(pack_session_open(0, 20_500, None, Some(1 << 18)), None);
+
+        // Invalidation bumps generation epoch and clears cached slot.
+        let gen_before = CANDLE_SESSION_OPEN_GENERATION.load(std::sync::atomic::Ordering::Acquire);
+        CANDLE_SESSION_OPEN_CACHE.store(
+            pack_session_open(gen_before, 20_500, Some(33_300), None).expect("pack"),
+            std::sync::atomic::Ordering::Release,
+        );
+        invalidate_candle_session_open_cache();
+        assert_eq!(
+            CANDLE_SESSION_OPEN_GENERATION.load(std::sync::atomic::Ordering::Acquire),
+            gen_before.wrapping_add(1)
+        );
+        assert_eq!(
+            CANDLE_SESSION_OPEN_CACHE.load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+
+        // Zero / negative receipt never treats day_close as today's close.
+        let zero_receipt = ParsedTick {
+            last_traded_price: 100.0,
+            day_close: 100.0,
+            received_at_nanos: 0,
+            ..Default::default()
+        };
+        let neg_receipt = ParsedTick {
+            received_at_nanos: -1_000_000_000,
+            ..zero_receipt
+        };
+        assert!(!close_field_is_todays_with(&zero_receipt, false));
+        assert!(!close_field_is_todays_with(&zero_receipt, true));
+        assert!(!close_field_is_todays_with(&neg_receipt, false));
 
         // 2. Mid-session suppression on a regular trading day that also has an evening Muhurat:
         // must stay on 09:15 during regular hours and switch only at 18:00 - PRE_OPEN_DIAL_WINDOW_SECS.
@@ -7029,5 +7110,21 @@ mod open_bucket_ordering_tests {
                 "open {open} must be within a day for {ist_secs}"
             );
         }
+    }
+
+    #[test]
+    fn test_invalidate_candle_session_open_cache_bumps_generation_and_clears_cache() {
+        let before = CANDLE_SESSION_OPEN_GENERATION.load(std::sync::atomic::Ordering::Acquire);
+        let packed = pack_session_open(before, 20_500, Some(33_300), None).expect("pack");
+        CANDLE_SESSION_OPEN_CACHE.store(packed, std::sync::atomic::Ordering::Release);
+        invalidate_candle_session_open_cache();
+        assert_eq!(
+            CANDLE_SESSION_OPEN_GENERATION.load(std::sync::atomic::Ordering::Acquire),
+            before.wrapping_add(1)
+        );
+        assert_eq!(
+            CANDLE_SESSION_OPEN_CACHE.load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
     }
 }

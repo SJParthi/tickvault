@@ -54,13 +54,23 @@ pub struct StatsResponse {
 ///
 /// 2026-07-09 audit hardening: the computed 200 body is TTL-cached (5s,
 /// single slot in [`SharedAppState`]) so an internet client hammering this
-/// public endpoint costs QuestDB at most one 5-query pass per TTL window.
+/// public endpoint costs QuestDB at most one query pass per TTL window.
+/// Wave-43 hardening: cache misses are single-flighted via
+/// [`SharedAppState::stats_refresh`] so concurrent burst requests execute O(1)
+/// QuestDB queries instead of O(burst) without cross-instance lock contention.
 /// The rate limiter in `crate::public_guard` runs BEFORE this handler
-/// (route_layer); cache is the second line. A cache HIT touches QuestDB
-/// zero times. The always-200 contract is unchanged — a QuestDB-down
-/// zeroed body is deliberately cached too (bounded negative caching: the
-/// uncached down-path costs 5 failed HTTP attempts x 3s timeout per hit).
+/// (route_layer); cache + single-flight are the second line. A cache HIT touches
+/// QuestDB zero times. The always-200 contract is unchanged — a QuestDB-down
+/// zeroed body is deliberately cached too.
 pub async fn get_stats(State(state): State<SharedAppState>) -> Response {
+    if let Some(body) = state.stats_cache().get() {
+        metrics::counter!("tv_api_cache_hits_total", "endpoint" => "stats").increment(1);
+        return cached_json_response(body, "hit");
+    }
+
+    // Single flight: one pass at a time per SharedAppState; a request that
+    // waited here finds the body the pass before it stored.
+    let _flight = state.stats_refresh().lock().await;
     if let Some(body) = state.stats_cache().get() {
         metrics::counter!("tv_api_cache_hits_total", "endpoint" => "stats").increment(1);
         return cached_json_response(body, "hit");
@@ -79,17 +89,9 @@ pub async fn get_stats(State(state): State<SharedAppState>) -> Response {
     }
 }
 
-/// Runs the 5 QuestDB count queries and assembles the stats payload.
-/// Extracted from the handler so the cache wrapper stays thin and the
-/// existing field-level tests exercise the computation directly.
-///
-/// HONEST BOUND (adversarial review 2026-07-09): there is no single-flight
-/// on a cache miss, so with QuestDB black-holed (5 x 3s timeouts) the
-/// limiter still admits up to 5 computes/s (~75 concurrent worst case),
-/// each sending on the shared pooled client (until 2026-10-02 each built its
-/// own short-lived client). That is BOUNDED by the limiter (pre-change it was
-/// unbounded per internet client) and cold-path only; miss single-flighting
-/// is a flagged follow-up, not a regression.
+/// Runs the QuestDB table-count probe and assembles the stats payload.
+/// Extracted from the handler so the cache + single-flight wrapper stays thin
+/// and the existing field-level tests exercise the computation directly.
 pub(crate) async fn compute_stats(state: &SharedAppState) -> StatsResponse {
     let cfg = state.questdb_config();
     let base_url = format!("http://{}:{}", cfg.host, cfg.http_port);
@@ -106,7 +108,8 @@ pub(crate) async fn compute_stats(state: &SharedAppState) -> StatsResponse {
     }
 }
 
-/// Runs a count query against QuestDB's HTTP endpoint. Returns None on failure.
+/// Runs a count query against QuestDB's HTTP endpoint. Returns None on failure
+/// or any non-2xx HTTP status (fail closed before reading the response body).
 /// The request carries its own [`QUESTDB_STATS_TIMEOUT_SECS`] timeout, which
 /// overrides the shared client's longer default.
 /// `pub(crate)`: reused by the Live Board aggregator (`handlers::board`).
@@ -123,6 +126,9 @@ pub(crate) async fn query_count(
         .send()
         .await
         .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
     let body = crate::response_cache::read_json_capped(
         resp,
         crate::response_cache::MAX_QUESTDB_EXEC_JSON_BYTES,
@@ -767,5 +773,183 @@ mod tests {
         };
         assert!(!resp.questdb_reachable);
         assert_eq!(resp.tables, 0);
+    }
+
+    #[tokio::test]
+    async fn test_wave43_query_count_fails_closed_on_non_2xx_status() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let client = build_stats_client(2);
+        for status_line in [
+            "400 Bad Request",
+            "401 Unauthorized",
+            "403 Forbidden",
+            "429 Too Many Requests",
+            "500 Internal Server Error",
+            "503 Service Unavailable",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"dataset":[[42]]}"#;
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+            let base_url = format!("http://127.0.0.1:{port}");
+            assert_eq!(
+                query_count(&client, &base_url, "SHOW TABLES").await,
+                None,
+                "non-2xx `{status_line}` must fail closed even if body contains valid JSON dataset"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_wave43_get_stats_single_flight_deduplicates_concurrent_misses() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                let body = r#"{"dataset":[["ticks"],["candles_1m"],["order_audit"]]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let state = SharedAppState::new(
+            tickvault_common::config::QuestDbConfig {
+                host: "127.0.0.1".to_string(),
+                http_port: port,
+                pg_port: 1,
+                ilp_port: 1,
+            },
+            tickvault_common::config::DhanConfig {
+                websocket_url: "wss://test".to_string(),
+                order_update_websocket_url: "wss://test".to_string(),
+                rest_api_base_url: "https://test".to_string(),
+                auth_base_url: "https://test".to_string(),
+                instrument_csv_url: "https://test".to_string(),
+                instrument_csv_fallback_url: "https://test".to_string(),
+                max_instruments_per_connection: 5000,
+                max_websocket_connections: 5,
+                sandbox_base_url: String::new(),
+            },
+            tickvault_common::config::InstrumentConfig {
+                daily_download_time: "08:55:00".to_string(),
+                csv_cache_directory: "/tmp/tv-cache".to_string(),
+                csv_cache_filename: "instruments.csv".to_string(),
+                csv_download_timeout_secs: 120,
+                build_window_start: "08:25:00".to_string(),
+                build_window_end: "08:55:00".to_string(),
+            },
+            Arc::new(crate::state::SystemHealthStatus::new()),
+        );
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let st = state.clone();
+            tasks.spawn(async move { get_stats(State(st)).await });
+        }
+        let mut misses = 0usize;
+        let mut cache_hits = 0usize;
+        while let Some(res) = tasks.join_next().await {
+            let resp = res.expect("task join");
+            assert_eq!(resp.status(), axum::http::StatusCode::OK);
+            match resp
+                .headers()
+                .get(CACHE_MARKER_HEADER)
+                .and_then(|v| v.to_str().ok())
+            {
+                Some("miss") => misses += 1,
+                Some("hit") => cache_hits += 1,
+                other => panic!("unexpected cache header: {other:?}"),
+            }
+            let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .expect("body");
+            assert!(String::from_utf8_lossy(&bytes).contains("\"tables\":3"));
+        }
+        assert_eq!(misses, 1, "exactly one caller must populate the cache");
+        assert_eq!(
+            cache_hits, 7,
+            "all waiting callers must observe the warm cache"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "single-flight must collapse an 8-request burst into 1 QuestDB query"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_stats_refresh_is_isolated_per_app_state() {
+        let base_url = start_mock_server(r#"{"dataset":[["ticks"]]}"#).await;
+        let port: u16 = base_url.rsplit(':').next().unwrap().parse().unwrap();
+
+        let mk_state = |http_port| {
+            SharedAppState::new(
+                tickvault_common::config::QuestDbConfig {
+                    host: "127.0.0.1".to_string(),
+                    http_port,
+                    pg_port: 1,
+                    ilp_port: 1,
+                },
+                tickvault_common::config::DhanConfig {
+                    websocket_url: "wss://test".to_string(),
+                    order_update_websocket_url: "wss://test".to_string(),
+                    rest_api_base_url: "https://test".to_string(),
+                    auth_base_url: "https://test".to_string(),
+                    instrument_csv_url: "https://test".to_string(),
+                    instrument_csv_fallback_url: "https://test".to_string(),
+                    max_instruments_per_connection: 5000,
+                    max_websocket_connections: 5,
+                    sandbox_base_url: String::new(),
+                },
+                tickvault_common::config::InstrumentConfig {
+                    daily_download_time: "08:55:00".to_string(),
+                    csv_cache_directory: "/tmp/tv-cache".to_string(),
+                    csv_cache_filename: "instruments.csv".to_string(),
+                    csv_download_timeout_secs: 120,
+                    build_window_start: "08:25:00".to_string(),
+                    build_window_end: "08:55:00".to_string(),
+                },
+                std::sync::Arc::new(crate::state::SystemHealthStatus::new()),
+            )
+        };
+
+        let state_a = mk_state(1);
+        let state_b = mk_state(port);
+        // Holding state_a's single-flight lock must NOT block state_b.
+        let _held = state_a.stats_refresh().lock().await;
+        let resp =
+            tokio::time::timeout(std::time::Duration::from_secs(2), get_stats(State(state_b)))
+                .await
+                .expect(
+                    "distinct SharedAppState must not block on another instance's stats_refresh",
+                );
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
     }
 }

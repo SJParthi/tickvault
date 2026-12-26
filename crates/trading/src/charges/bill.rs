@@ -509,6 +509,7 @@ mod tests {
             active_orders: vec![],
             order_no_aliases: vec![],
             multi_slice_correlations: vec![],
+            booked_baselines: Vec::new(),
         };
         let mut state = TradingSafetyState {
             schema_version: SAFETY_STATE_SCHEMA_VERSION,

@@ -1260,21 +1260,43 @@ pub fn classify_frame(endpoint: DhanEndpointType, frame: &[u8]) -> FrameClass {
         // called full, and never set the process-wide 805 breaker. The walk
         // uses the depth parser's own splitter (`split_depth_frame`), which
         // sizes each packet from its header, so no boundary is guessed here.
+        // PF-3 O(1) single-packet fast-path: if the frame holds at most one
+        // packet (or an unwalkable first header), no stacked disconnect can
+        // exist behind it — `frame.len() != expected_len` already rules out a
+        // lone disconnect packet (10 B main-feed, 14 B depth). Only genuine
+        // multi-packet stacked frames (`first_len < frame.len()`) walk.
         let stacked = match endpoint {
             DhanEndpointType::MainFeed => {
-                crate::parser::dispatcher::stacked_disconnect_reason(frame, MAX_PACKETS_PER_FRAME)
+                match crate::parser::dispatcher::main_feed_packet_len(frame) {
+                    Some(first_len) if first_len < frame.len() => {
+                        crate::parser::dispatcher::stacked_disconnect_reason(
+                            frame,
+                            MAX_PACKETS_PER_FRAME,
+                        )
+                    }
+                    _ => return FrameClass::Data,
+                }
             }
-            DhanEndpointType::Depth20 => crate::parser::depth::stacked_depth_disconnect_reason(
-                frame,
-                crate::parser::depth::DepthFeedKind::Twenty,
-                MAX_PACKETS_PER_FRAME,
-            ),
-            DhanEndpointType::Depth200 => crate::parser::depth::stacked_depth_disconnect_reason(
-                frame,
-                crate::parser::depth::DepthFeedKind::TwoHundred,
-                MAX_PACKETS_PER_FRAME,
-            ),
-            DhanEndpointType::OrderUpdate => None,
+            DhanEndpointType::Depth20 | DhanEndpointType::Depth200 => {
+                let kind = if matches!(endpoint, DhanEndpointType::Depth20) {
+                    crate::parser::depth::DepthFeedKind::Twenty
+                } else {
+                    crate::parser::depth::DepthFeedKind::TwoHundred
+                };
+                match crate::parser::depth::parse_depth_header(frame)
+                    .and_then(|h| crate::parser::depth::depth_packet_len(&h, kind))
+                {
+                    Ok(first_len) if first_len < frame.len() => {
+                        crate::parser::depth::stacked_depth_disconnect_reason(
+                            frame,
+                            kind,
+                            MAX_PACKETS_PER_FRAME,
+                        )
+                    }
+                    _ => return FrameClass::Data,
+                }
+            }
+            DhanEndpointType::OrderUpdate => return FrameClass::Data,
         };
         if let Some(reason) = stacked {
             return FrameClass::Disconnect(DisconnectCode::from_u16(reason));

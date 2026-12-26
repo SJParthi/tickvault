@@ -50,7 +50,14 @@ pub fn one_lot_cost(rates: &OptionRates, units: i64, price_paise: i64) -> Option
     for _ in 0..MAX_COVER_STEPS {
         // The fees never fall as the price rises, so the first price that
         // covers the fees of the one before it is the smallest.
-        let need = owed.checked_add(units - 1)?.div_euclid(units);
+        if units <= 0 || owed < 0 {
+            return None;
+        }
+        let units_128 = i128::from(units);
+        let need_128 = i128::from(owed)
+            .checked_add(units_128 - 1)?
+            .div_euclid(units_128);
+        let need = i64::try_from(need_128).ok()?;
         if need <= step {
             cover = Some(step);
             break;

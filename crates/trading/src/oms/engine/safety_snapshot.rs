@@ -83,6 +83,17 @@ impl OrderManagementSystem {
             detail: h.detail.clone(),
             at_epoch_us: h.at_epoch_us,
         });
+        let mut booked_baselines: Vec<(String, i64, f64)> = self
+            .booked_baselines
+            .iter()
+            .filter(|(id, _)| {
+                self.orders
+                    .get(id.as_str())
+                    .is_some_and(|order| !order.is_terminal())
+            })
+            .map(|(id, &(qty, avg))| (id.clone(), qty, avg))
+            .collect();
+        booked_baselines.sort_by(|a, b| a.0.cmp(&b.0));
         OmsSafetySnapshot {
             order_budget: self.order_budget.snapshot(),
             paper_order_counter: self.paper_order_counter,
@@ -90,24 +101,26 @@ impl OrderManagementSystem {
             active_orders,
             order_no_aliases,
             multi_slice_correlations,
+            booked_baselines,
         }
     }
 
     /// Restores persisted OMS safety state at boot.
     ///
-    /// Validates ALL orders, aliases, and multi-slice correlation IDs BEFORE
-    /// mutating `self` (atomic fail-closed): rejects cap overflow, duplicate/empty
-    /// `order_id`s, terminal orders inside `active_orders`, `lot_size == 0`,
-    /// `quantity <= 0`, negative `traded_qty`, non-finite or negative floats,
-    /// dangling or empty `order_no_aliases`, and invalid/over-cap
-    /// `multi_slice_correlations`.
+    /// Validates ALL orders, aliases, booked baselines, and multi-slice
+    /// correlation IDs BEFORE mutating `self` (atomic fail-closed): rejects cap
+    /// overflow, duplicate/empty `order_id`s, terminal orders inside
+    /// `active_orders`, `lot_size == 0`, `quantity <= 0`, negative `traded_qty`,
+    /// non-finite or negative floats, duplicate/self-loop/colliding/dangling
+    /// `order_no_aliases`, invalid `booked_baselines`, `paper_order_counter == u64::MAX`,
+    /// and invalid/over-cap `multi_slice_correlations`.
     ///
     /// - `order_budget` is ALWAYS restored for the current IST calendar day
     ///   (survives 16:00 IST evening restarts; rolls cleanly at 00:00 IST).
     /// - An active OMS `halt` latch is ALWAYS restored (Cluster F R8: persists
     ///   across daily resets until explicit `clear_order_halt()`).
-    /// - `active_orders`, `order_no_aliases`, `correlations`, and
-    ///   `paper_order_counter` are restored ONLY when `restore_intraday_orders`
+    /// - `active_orders`, `order_no_aliases`, `booked_baselines`, `correlations`,
+    ///   and `paper_order_counter` are restored ONLY when `restore_intraday_orders`
     ///   is `true` (same trading reset epoch).
     ///
     /// # Errors
@@ -119,11 +132,17 @@ impl OrderManagementSystem {
         now_epoch_secs: u64,
         restore_intraday_orders: bool,
     ) -> Result<(), &'static str> {
+        if snap.paper_order_counter == u64::MAX {
+            return Err("oms_paper_order_counter_exhausted");
+        }
         if snap.active_orders.len() > Self::MAX_TRACKED_ORDERS {
             return Err("oms_active_orders_exceed_cap");
         }
         if snap.order_no_aliases.len() > Self::MAX_TRACKED_ORDER_ALIASES {
             return Err("oms_order_no_aliases_exceed_cap");
+        }
+        if snap.booked_baselines.len() > Self::MAX_TRACKED_ORDERS {
+            return Err("oms_booked_baselines_exceed_cap");
         }
         if snap.multi_slice_correlations.len() > crate::oms::idempotency::MAX_TRACKED_CORRELATIONS {
             return Err("oms_multi_slice_correlations_exceed_cap");
@@ -135,7 +154,7 @@ impl OrderManagementSystem {
                 return Err("oms_invalid_multi_slice_correlation");
             }
         }
-        let mut seen_ids = HashSet::with_capacity(snap.active_orders.len());
+        let mut seen_orders = std::collections::HashMap::with_capacity(snap.active_orders.len());
         for order in &snap.active_orders {
             if order.order_id.is_empty() {
                 return Err("oms_empty_order_id");
@@ -143,7 +162,10 @@ impl OrderManagementSystem {
             if order.is_terminal() {
                 return Err("oms_terminal_order_in_active_snapshot");
             }
-            if !seen_ids.insert(order.order_id.as_str()) {
+            if seen_orders
+                .insert(order.order_id.as_str(), (order.traded_qty, order.lot_size))
+                .is_some()
+            {
                 return Err("oms_duplicate_order_id");
             }
             // Note: broker overfills (`traded_qty > quantity`) are tolerated so
@@ -162,9 +184,42 @@ impl OrderManagementSystem {
                 return Err("oms_order_invalid_float");
             }
         }
+        let mut seen_aliases = HashSet::with_capacity(snap.order_no_aliases.len());
         for (alias, canonical) in &snap.order_no_aliases {
-            if alias.is_empty() || canonical.is_empty() || !seen_ids.contains(canonical.as_str()) {
+            if alias.is_empty() || canonical.is_empty() {
                 return Err("oms_invalid_order_no_alias");
+            }
+            if alias == canonical {
+                return Err("oms_self_loop_order_no_alias");
+            }
+            if !seen_aliases.insert(alias.as_str()) {
+                return Err("oms_duplicate_order_no_alias");
+            }
+            if seen_orders.contains_key(alias.as_str()) {
+                return Err("oms_order_no_alias_collides_with_active_order");
+            }
+            if !seen_orders.contains_key(canonical.as_str()) {
+                return Err("oms_invalid_order_no_alias");
+            }
+        }
+        let mut seen_baselines = HashSet::with_capacity(snap.booked_baselines.len());
+        for (order_id, booked_qty, booked_avg) in &snap.booked_baselines {
+            if order_id.is_empty() || !seen_baselines.insert(order_id.as_str()) {
+                return Err("oms_invalid_booked_baseline");
+            }
+            let Some(&(traded_qty, lot_size)) = seen_orders.get(order_id.as_str()) else {
+                return Err("oms_invalid_booked_baseline");
+            };
+            let lot = i64::from(lot_size.max(1));
+            if traded_qty <= 0
+                || traded_qty % lot == 0
+                || *booked_qty != (traded_qty / lot).saturating_mul(lot)
+                || !booked_avg.is_finite()
+                || *booked_avg < 0.0
+                || *booked_avg > crate::risk::engine::RiskEngine::MAX_PLAUSIBLE_MARK_PRICE
+                || (*booked_qty > 0 && *booked_avg <= 0.0)
+            {
+                return Err("oms_invalid_booked_baseline");
             }
         }
 
@@ -213,9 +268,16 @@ impl OrderManagementSystem {
                 self.order_no_aliases
                     .insert(alias.clone(), canonical.clone());
             }
+            for &(ref order_id, booked_qty, booked_avg) in &snap.booked_baselines {
+                if let Some(mut order) = self.orders.get_mut(order_id) {
+                    order.record_booked_baseline(None, (booked_qty, booked_avg));
+                    validation::sync_booked_baseline(&mut self.booked_baselines, &order);
+                }
+            }
             info!(
                 restored_active,
                 restored_aliases = snap.order_no_aliases.len(),
+                restored_booked_baselines = self.booked_baselines.len(),
                 restored_multi_slice_correlations = snap.multi_slice_correlations.len(),
                 paper_order_counter = self.paper_order_counter,
                 used_today = self.order_budget.used_today(),
@@ -240,6 +302,7 @@ impl OrderManagementSystem {
     /// `OrderBudget`.
     pub fn force_halt_corrupt_state(&mut self, now_epoch_secs: u64) {
         self.orders.clear();
+        self.booked_baselines.clear();
         self.order_no_aliases.clear();
         self.correlations.clear();
         self.write_failure_halt = None;
@@ -781,5 +844,65 @@ mod tests {
         assert!(!corrupt.halt_safety_state_write_failed());
         assert!(!corrupt.clear_safety_state_write_failed());
         assert!(corrupt.is_order_halted());
+    }
+
+    #[test]
+    fn test_restore_safety_state_rejects_inconsistent_or_implausible_booked_baselines() {
+        let now_secs = 1_796_200_000_u64;
+        let mut base = test_oms().snapshot_safety_state();
+        base.active_orders.push(crate::oms::ManagedOrder {
+            order_id: "SUB-1".to_owned(),
+            correlation_id: "CORR-SUB-1".to_owned(),
+            security_id: 50001,
+            exchange_segment: ExchangeSegment::NseFno,
+            transaction_type: TransactionType::Buy,
+            order_type: OrderType::Limit,
+            product_type: ProductType::Intraday,
+            validity: OrderValidity::Day,
+            quantity: 150,
+            price: 100.0,
+            trigger_price: 0.0,
+            status: OrderStatus::PartTraded,
+            traded_qty: 80,
+            avg_traded_price: 110.0,
+            lot_size: 50,
+            created_at_us: 1,
+            updated_at_us: 1,
+            needs_reconciliation: false,
+            modification_count: 0,
+        });
+        base.booked_baselines = vec![("SUB-1".to_owned(), 50, 100.0)];
+        test_oms()
+            .restore_safety_state(&base, now_secs, true)
+            .expect("valid sub-lot baseline must restore");
+
+        // Lot-aligned order must not carry a booked_baseline.
+        let mut aligned = base.clone();
+        aligned.active_orders[0].traded_qty = 100;
+        aligned.booked_baselines = vec![("SUB-1".to_owned(), 100, 100.0)];
+        assert_eq!(
+            test_oms().restore_safety_state(&aligned, now_secs, true),
+            Err("oms_invalid_booked_baseline")
+        );
+
+        // Wrong booked_qty (0 != (80/50)*50 = 50) rejected.
+        let mut wrong_qty = base.clone();
+        wrong_qty.booked_baselines = vec![("SUB-1".to_owned(), 0, 0.0)];
+        assert_eq!(
+            test_oms().restore_safety_state(&wrong_qty, now_secs, true),
+            Err("oms_invalid_booked_baseline")
+        );
+
+        // Implausible booked_avg (> MAX_PLAUSIBLE_MARK_PRICE) rejected.
+        let mut huge_avg = base.clone();
+        huge_avg.booked_baselines = vec![(
+            "SUB-1".to_owned(),
+            50,
+            crate::risk::engine::RiskEngine::MAX_PLAUSIBLE_MARK_PRICE + 1.0,
+        )];
+        assert_eq!(
+            test_oms().restore_safety_state(&huge_avg, now_secs, true),
+            Err("oms_invalid_booked_baseline")
+        );
     }
 }

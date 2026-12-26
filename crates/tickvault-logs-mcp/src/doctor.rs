@@ -126,16 +126,11 @@ fn app_health_body_is_ok(body: &str) -> bool {
         .is_some_and(|s| matches!(s.as_str(), "healthy" | "ok"))
 }
 
-/// Reads at most [`SUMMARY_MAX_BYTES`] from a regular summary file.
+/// Reads at most [`SUMMARY_MAX_BYTES`] from a regular summary file without
+/// following symlinks or blocking on FIFOs (`O_NOFOLLOW | O_NONBLOCK` + FD `fstat`).
 fn read_summary_capped(path: &Path) -> std::io::Result<String> {
     use std::io::Read;
-    let file = std::fs::File::open(path)?;
-    if !file.metadata()?.file_type().is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "summary path is not a regular file",
-        ));
-    }
+    let file = crate::tools::open_regular_nofollow(path)?;
     let mut bytes = Vec::new();
     file.take(SUMMARY_MAX_BYTES).read_to_end(&mut bytes)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
@@ -963,5 +958,43 @@ mod tests {
             tail_desc.contains("today IST") && !tail_desc.contains("today UTC"),
             "app_log_tail date description must say IST: {tail_desc:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_wave43_doctor_read_summary_capped_rejects_symlinks_and_fifos_without_blocking() {
+        let base = std::env::temp_dir().join(format!("tv-doctor-w43-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let target = base.join("real_summary.md");
+        std::fs::write(&target, "Zero ERROR-level events\n").unwrap();
+        assert_eq!(
+            read_summary_capped(&target).unwrap(),
+            "Zero ERROR-level events\n"
+        );
+
+        let link = base.join("errors.summary.md.link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(
+            read_summary_capped(&link).is_err(),
+            "symlink summary must be refused via O_NOFOLLOW"
+        );
+
+        let fifo = base.join("errors.summary.md.fifo");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RWXU,
+            0,
+        )
+        .unwrap();
+        assert!(
+            read_summary_capped(&fifo).is_err(),
+            "FIFO summary must fail immediately via O_NONBLOCK + fstat regular-file check"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

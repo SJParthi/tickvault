@@ -320,6 +320,7 @@ fn test_wave33_post_restore_missing_old_avg_never_fabricates_20x_fill_price() {
         active_orders: vec![partial],
         order_no_aliases: vec![],
         multi_slice_correlations: vec![],
+        booked_baselines: Vec::new(),
     };
     oms.restore_safety_state(&snap, 1_750_000_010, true)
         .expect("restore active partial order");
@@ -714,6 +715,7 @@ fn make_safety_state(counter: u64) -> TradingSafetyState {
             active_orders: vec![],
             order_no_aliases: vec![],
             multi_slice_correlations: vec![],
+            booked_baselines: Vec::new(),
         },
     }
 }

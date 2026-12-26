@@ -1121,6 +1121,69 @@ pub fn check_tokio_watchdog_fresh(
     }
 }
 
+/// Maximum elapsed seconds without a frame-drain heartbeat while the PR34 drain
+/// watchdog is armed before suppressing `WATCHDOG=1`.
+pub const WATCHDOG_DRAIN_STALL_SECS: u64 = 60;
+
+/// [`WATCHDOG_DRAIN_STALL_SECS`] as `f64` for heartbeat-age comparisons.
+const WATCHDOG_DRAIN_STALL_SECS_F64: f64 = 60.0;
+
+/// `source` of the BOOT-02 line when the frame drain stalls past
+/// [`WATCHDOG_DRAIN_STALL_SECS`] while armed (PR34).
+pub const BOOT_02_SOURCE_DRAIN_STALLED: &str = "frame_drain_stalled";
+
+/// Pure PR34 drain-watchdog predicate: returns `true` unless the drain watchdog
+/// is armed, the process is not shutting down, and the recorded
+/// `HotTask::FrameDrain` heartbeat age exceeds [`WATCHDOG_DRAIN_STALL_SECS`]
+/// (or is non-finite).
+#[must_use]
+pub fn drain_watchdog_is_fresh(
+    armed: bool,
+    shutting_down: bool,
+    heartbeat_age_secs: Option<f64>,
+) -> bool {
+    if !armed || shutting_down {
+        return true;
+    }
+    match heartbeat_age_secs {
+        Some(age) => age.is_finite() && age <= WATCHDOG_DRAIN_STALL_SECS_F64,
+        None => true,
+    }
+}
+
+/// Checks whether the armed frame drain heartbeat (`HotTask::FrameDrain`) is
+/// still within [`WATCHDOG_DRAIN_STALL_SECS`]. Disarmed before drain startup,
+/// on non-feed boots, and during graceful shutdown so planned stops never
+/// false-trip. Emits coded `BOOT-02` and withholds `WATCHDOG=1` on a real stall.
+#[must_use]
+pub fn check_drain_watchdog_fresh() -> bool {
+    check_drain_watchdog_fresh_at(std::time::Instant::now())
+}
+
+#[must_use]
+fn check_drain_watchdog_fresh_at(now: std::time::Instant) -> bool {
+    let armed = tickvault_storage::hot_path_telemetry::is_drain_watchdog_armed();
+    let shutting_down = tickvault_storage::hot_path_telemetry::is_shutting_down();
+    let age_secs = tickvault_storage::hot_path_telemetry::heartbeat_age_at(
+        tickvault_storage::hot_path_telemetry::HotTask::FrameDrain,
+        now,
+    );
+    if drain_watchdog_is_fresh(armed, shutting_down, age_secs) {
+        true
+    } else {
+        error!(
+            code = tickvault_common::error_code::ErrorCode::Boot02DeadlineExceeded.code_str(),
+            source = BOOT_02_SOURCE_DRAIN_STALLED,
+            stalled_secs = age_secs.unwrap_or(f64::NAN),
+            threshold_secs = WATCHDOG_DRAIN_STALL_SECS,
+            "the frame drain has FROZEN, not QuestDB: HotTask::FrameDrain heartbeat stalled \
+             >{WATCHDOG_DRAIN_STALL_SECS}s while armed, so the systemd watchdog ping is withheld \
+             and systemd will restart the app"
+        );
+        false
+    }
+}
+
 /// Emits the coded split-brain self-halt log when SSM instance lock ownership is lost.
 ///
 /// Never an outage since 2026-12-24: the heartbeat ends only when Parameter
@@ -3610,5 +3673,66 @@ Leap status     : Not synchronised\n";
     async fn test_wait_for_ctrl_c_or_lock_loss_returns_lock_lost() {
         let reason = wait_for_ctrl_c_or_lock_loss(std::future::ready(())).await;
         assert_eq!(reason, "instance_lock_lost");
+    }
+
+    #[test]
+    fn test_wave43_pr34_watchdog_detects_armed_drain_stall_and_disarms_on_shutdown() {
+        // 1. Threshold constant parity.
+        assert_eq!(WATCHDOG_DRAIN_STALL_SECS, 60);
+        assert!((WATCHDOG_DRAIN_STALL_SECS_F64 - 60.0).abs() < f64::EPSILON);
+
+        // 2. Unarmed watchdog never trips (boot, Dhan-OFF, REST-only, poolless holiday).
+        assert!(drain_watchdog_is_fresh(false, false, None));
+        assert!(drain_watchdog_is_fresh(false, false, Some(600.0)));
+        assert!(drain_watchdog_is_fresh(false, false, Some(f64::NAN)));
+
+        // 3. Armed + not shutting down: fresh up to 60s inclusive, trips past 60s or non-finite.
+        assert!(drain_watchdog_is_fresh(true, false, None));
+        assert!(drain_watchdog_is_fresh(true, false, Some(0.0)));
+        assert!(drain_watchdog_is_fresh(true, false, Some(59.9)));
+        assert!(drain_watchdog_is_fresh(true, false, Some(60.0)));
+        assert!(!drain_watchdog_is_fresh(true, false, Some(60.001)));
+        assert!(!drain_watchdog_is_fresh(true, false, Some(120.0)));
+        assert!(!drain_watchdog_is_fresh(true, false, Some(f64::NAN)));
+        assert!(!drain_watchdog_is_fresh(true, false, Some(f64::INFINITY)));
+
+        // 4. Armed + shutting_down: disarms cleanly so graceful teardown never false-trips.
+        assert!(drain_watchdog_is_fresh(true, true, Some(120.0)));
+        assert!(drain_watchdog_is_fresh(true, true, Some(f64::NAN)));
+
+        // 5. Live `check_drain_watchdog_fresh()` against armed fresh, stalled, and disarmed states.
+        // Always balance `arm_drain_liveness` / `disarm_drain_liveness` 1-for-1 and advance a
+        // synthetic `now` so parallel `run_frame_drain` tests in this binary cannot race us.
+        let reg = std::sync::Arc::new(tickvault_common::feed_health::FeedHealthRegistry::new());
+        let now = std::time::Instant::now();
+        tickvault_storage::hot_path_telemetry::arm_drain_liveness(std::sync::Arc::clone(&reg), now);
+        assert!(
+            check_drain_watchdog_fresh_at(now),
+            "freshly armed drain is fresh"
+        );
+
+        let stalled_now =
+            std::time::Instant::now() + Duration::from_secs(WATCHDOG_DRAIN_STALL_SECS + 5);
+        assert!(
+            !check_drain_watchdog_fresh_at(stalled_now),
+            "armed drain stalled >60s must withhold WATCHDOG=1"
+        );
+
+        // Disarming cleanly restores fresh status (no false-trip during graceful stop).
+        tickvault_storage::hot_path_telemetry::disarm_drain_liveness();
+        assert!(check_drain_watchdog_fresh(), "disarmed drain is fresh");
+    }
+
+    #[test]
+    fn test_drain_watchdog_is_fresh_boundaries() {
+        assert!(drain_watchdog_is_fresh(true, false, Some(60.0)));
+        assert!(!drain_watchdog_is_fresh(true, false, Some(60.1)));
+        assert!(drain_watchdog_is_fresh(true, true, Some(999.0)));
+        assert!(drain_watchdog_is_fresh(false, false, Some(999.0)));
+    }
+
+    #[test]
+    fn test_check_drain_watchdog_fresh_when_unarmed() {
+        assert!(check_drain_watchdog_fresh());
     }
 }

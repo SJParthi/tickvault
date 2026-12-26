@@ -91,7 +91,10 @@ pub(super) async fn firing_alarms_from_client(
         if let Some(tok) = token {
             req = req.next_token(tok);
         }
-        let out = req.send().await.map_err(|exc| format!("{exc:?}"))?;
+        let out = req
+            .send()
+            .await
+            .map_err(|exc| crate::clients::aws_error_text(&exc))?;
         let mut page_names: Vec<String> = out
             .metric_alarms()
             .iter()

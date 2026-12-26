@@ -45,8 +45,9 @@ fn test_wave42_dedup_scanner_braceless_cfg_test_and_workflow_guards() {
         "report_red_lanes must not filter on .updated_at (Issue #2404)"
     );
 
-    // 2. mutation.yml: changed_lines_only / push sharded across 8 shards with 90m cap
-    //    and partial-shard mutants.out/missed.txt surfacing.
+    // 2. mutation.yml: changed_lines_only / push sharded across 16 shards (Wave 43,
+    //    raised from 8 after run 51837892681) with 90m cap and partial-shard
+    //    mutants.out/missed.txt surfacing.
     let mut_wf = read(".github/workflows/mutation.yml");
     assert!(
         mut_wf.contains(
@@ -56,15 +57,15 @@ fn test_wave42_dedup_scanner_braceless_cfg_test_and_workflow_guards() {
     );
     assert!(
         mut_wf.contains(
-            "shard: ${{ (github.event_name == 'push' || inputs.changed_lines_only) && fromJSON('[0, 1, 2, 3, 4, 5, 6, 7]') ||"
+            "shard: ${{ (github.event_name == 'push' || inputs.changed_lines_only) && fromJSON('[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]') ||"
         ),
-        "mutation.yml changed_lines_only/push matrix must fan out across 8 shards [0..7]"
+        "mutation.yml changed_lines_only/push matrix must fan out across 16 shards [0..15]"
     );
     assert!(
         mut_wf.contains(
-            "MUTATION_SHARDS: ${{ (github.event_name == 'push' || inputs.changed_lines_only) && 8 || 96 }}"
+            "MUTATION_SHARDS: ${{ (github.event_name == 'push' || inputs.changed_lines_only) && 16 || 96 }}"
         ),
-        "mutation.yml MUTATION_SHARDS must be 8 for changed_lines_only/push"
+        "mutation.yml MUTATION_SHARDS must be 16 for changed_lines_only/push"
     );
     assert!(
         mut_wf.contains("mutants.out/missed.txt"),
@@ -115,18 +116,32 @@ fn test_wave42_dedup_scanner_braceless_cfg_test_and_workflow_guards() {
             "[files] entry {rel} does not exist on disk"
         );
     }
-    for expected in [
-        "api = 97.0",
-        "app = 76.0",
-        "aws-lambdas = 82.0",
-        "core = 89.0",
-        "storage = 88.5",
-        "tickvault-logs-mcp = 89.5",
-        "trading = 95.2",
+    let prod_floors: std::collections::HashMap<String, f64> = prod_sec
+        .lines()
+        .take_while(|l| !l.trim_start().starts_with('['))
+        .filter_map(|raw| {
+            let line = raw.split('#').next()?.trim();
+            let (k, v) = line.split_once('=')?;
+            let val: f64 = v.trim().parse().ok()?;
+            Some((k.trim().trim_matches('"').to_owned(), val))
+        })
+        .collect();
+    for (crate_name, min_floor) in [
+        ("api", 97.0_f64),
+        ("app", 76.0_f64),
+        ("aws-lambdas", 82.0_f64),
+        ("core", 89.0_f64),
+        ("storage", 88.5_f64),
+        ("tickvault-logs-mcp", 89.5_f64),
+        ("trading", 95.2_f64),
     ] {
+        let actual = prod_floors
+            .get(crate_name)
+            .copied()
+            .unwrap_or_else(|| panic!("[production] missing floor for `{crate_name}`"));
         assert!(
-            prod_sec.contains(expected),
-            "[production] missing ratcheted floor `{expected}`"
+            actual >= min_floor,
+            "[production] `{crate_name}` = {actual} regressed below Wave 42 minimum {min_floor}"
         );
     }
 

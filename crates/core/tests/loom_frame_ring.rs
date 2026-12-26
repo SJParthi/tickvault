@@ -149,7 +149,10 @@ mod loom_tests {
                         self.notify.leave();
                         return item;
                     }
-                    BeforeSleep::Sleep => self.notify.wait(),
+                    BeforeSleep::Sleep => {
+                        self.notify.wait();
+                        self.gate.after_wake();
+                    }
                 }
             }
         }
@@ -202,6 +205,94 @@ mod loom_tests {
             for producer in producers {
                 producer.join().expect("producer");
             }
+        });
+    }
+
+    /// DT1 parked-consumer Loom proof: 2 producers + 1 consumer + spurious
+    /// wake (stale permit) + close. Every interleaving delivers both items and
+    /// observes close without stranding a frame or deadlocking.
+    #[test]
+    fn two_producers_one_consumer_with_spurious_wake_and_close_never_deadlocks() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(2);
+        builder.check(|| {
+            let ring = Ring::new();
+            ring.gate.add_sender();
+            // Plant a stale permit so the consumer's first park can wake
+            // spuriously with an empty queue and re-park via `after_wake()`.
+            ring.notify.notify_one();
+            let producers = [100, 200].map(|item| {
+                let sender = Arc::clone(&ring);
+                thread::spawn(move || {
+                    sender.send(item);
+                    sender.drop_sender();
+                })
+            });
+            let got = [ring.recv(), ring.recv()];
+            assert!(
+                got == [Some(100), Some(200)] || got == [Some(200), Some(100)],
+                "{got:?}"
+            );
+            assert_eq!(ring.recv(), None);
+            for producer in producers {
+                producer.join().expect("producer");
+            }
+        });
+    }
+
+    /// DT1 cancellation proof (`tokio::select!` cancelling a parked `recv`):
+    /// consumer enters `before_sleep`, abandons the wait (`leave` + `after_wake`),
+    /// then resumes `recv()` while a producer pushes and closes. No frame is
+    /// ever stranded across the cancel/re-park boundary.
+    #[test]
+    fn cancelled_park_restores_awake_and_next_sleep_never_strands() {
+        model(|| {
+            let ring = Ring::new();
+            let sender = Arc::clone(&ring);
+            let producer = thread::spawn(move || {
+                sender.send(42);
+                sender.drop_sender();
+            });
+            let step = ring
+                .gate
+                .before_sleep(|| ring.notify.enable(), || ring.queue.pop());
+            let first = match step {
+                BeforeSleep::Return(item) => {
+                    ring.notify.leave();
+                    item
+                }
+                BeforeSleep::Sleep => {
+                    // Simulate `tokio::select!` dropping the parked `recv` future:
+                    // `ParkGuard::drop` (`after_wake`) runs BEFORE `Notified::drop` (`leave`).
+                    ring.gate.after_wake();
+                    ring.notify.leave();
+                    ring.recv()
+                }
+            };
+            assert_eq!(first, Some(42));
+            assert_eq!(ring.recv(), None);
+            producer.join().expect("producer");
+        });
+    }
+
+    /// DT1 hot-path invariant: while the consumer is awake (never called
+    /// `before_sleep`, even with `busy_polling == false`), `after_push` invokes
+    /// `wake()` ZERO times.
+    #[test]
+    fn awake_consumer_skips_notify_even_with_busy_polling_false() {
+        model(|| {
+            let ring = Ring::new();
+            assert!(!ring.gate.is_busy_polling());
+            assert!(!ring.gate.is_parked());
+            let wakes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let w = std::sync::Arc::clone(&wakes);
+            ring.queue.push(7);
+            ring.gate.after_push(|| {
+                w.fetch_add(1, Ordering::Relaxed);
+                ring.notify.notify_one();
+            });
+            assert_eq!(wakes.load(Ordering::Relaxed), 0);
+            assert_eq!(ring.recv(), Some(7));
         });
     }
 
@@ -261,8 +352,8 @@ mod loom_tests {
         };
         assert!(!strands_a_frame(real_push, real_sleep));
 
-        // The busy-poll flag cleared after the check: a push in between is
-        // neither seen nor announced.
+        // Sleeping without publishing `consumer_parked` before the queue check:
+        // a push in between sees AWAKE and skips the wake, stranding the frame.
         assert!(strands_a_frame(real_push, |ring| {
             ring.notify.enable();
             if ring.queue.pop().is_ok() {

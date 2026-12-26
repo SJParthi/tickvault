@@ -21,12 +21,16 @@
 //!
 //! Switched off: one load.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tickvault_common::constants::{IST_UTC_OFFSET_NANOS, IST_UTC_OFFSET_SECONDS_I64};
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::order_types::TransactionType;
 use tickvault_common::owner_control::{CloseOutcome, RuntimeHalt, RuntimeReport};
+use tickvault_common::types::ExchangeSegment;
 use tickvault_storage::order_audit_persistence::OrderAuditEvent;
 use tickvault_storage::owner_action_audit::{OwnerActionNote, record_owner_action};
 use tickvault_trading::oms::OrderManagementSystem;
@@ -57,6 +61,9 @@ pub(super) struct OwnerSync {
     /// The close whose overdue line was written.
     overdue_for: Option<i64>,
     last_save: Option<Instant>,
+    /// Prevents stacking concurrent `spawn_blocking(retry_save)` tasks while a
+    /// slow disk write is still in progress.
+    save_in_flight: Arc<AtomicBool>,
 }
 
 /// How a pending close ended, `None` while it has not. `day_over`: the daily
@@ -89,20 +96,49 @@ fn halt_of(risk: &RiskEngine, oms: &OrderManagementSystem) -> RuntimeHalt {
     }
 }
 
-/// Ids of the open orders that would open or grow a position. O(active
-/// orders), usually none.
+/// Ids of the open orders that would open, grow, or flip a position.
+///
+/// An order only counts as a pure reduce if it is on the reducing side of a
+/// non-zero net position AND its remaining lots fit inside the remaining
+/// unallocated `|net_lots|` budget for `(security_id, exchange_segment)` (so
+/// both an oversized single order like Sell 10 against +1 net lot AND excess
+/// stacked opposite-side orders are cancelled on `Stop`). O(active orders log n).
 fn open_entry_ids(oms: &OrderManagementSystem, risk: &RiskEngine) -> Vec<String> {
-    oms.active_orders_iter()
-        .filter(|o| {
-            let net = risk.net_lots_for_in_segment(o.security_id, o.exchange_segment);
-            let reduces = match o.transaction_type {
-                TransactionType::Sell => net > 0,
-                TransactionType::Buy => net < 0,
-            };
-            !reduces
-        })
-        .map(|o| o.order_id.clone())
-        .collect()
+    let mut active: Vec<_> = oms.active_orders_iter().collect();
+    active.sort_unstable_by(|a, b| {
+        a.created_at_us
+            .cmp(&b.created_at_us)
+            .then_with(|| a.order_id.cmp(&b.order_id))
+    });
+    let mut reduce_budget: HashMap<(u64, ExchangeSegment), (i32, i64)> = HashMap::new();
+    let mut cancel = Vec::new();
+    for o in active {
+        let key = (o.security_id, o.exchange_segment);
+        let (net, budget) = *reduce_budget.entry(key).or_insert_with(|| {
+            let n = risk.net_lots_for_in_segment(o.security_id, o.exchange_segment);
+            (n, i64::from(n).abs())
+        });
+        let right_side = match o.transaction_type {
+            TransactionType::Sell => net > 0,
+            TransactionType::Buy => net < 0,
+        };
+        let remaining_qty = o.quantity.saturating_sub(o.traded_qty);
+        let lot = i64::from(o.lot_size.max(1));
+        let remaining_lots = if remaining_qty > 0 {
+            (remaining_qty - 1) / lot + 1
+        } else {
+            0
+        };
+        let pure_reduce = right_side && remaining_lots > 0 && remaining_lots <= budget;
+        if pure_reduce {
+            if let Some(entry) = reduce_budget.get_mut(&key) {
+                entry.1 = entry.1.saturating_sub(remaining_lots);
+            }
+        } else {
+            cancel.push(o.order_id.clone());
+        }
+    }
+    cancel
 }
 
 /// Tells the chain every open position of the paper book, so the
@@ -200,9 +236,23 @@ pub(super) async fn drive_owner(
     let save_due = sync
         .last_save
         .is_none_or(|t| t.elapsed() >= Duration::from_secs(SAVE_RETRY_SECS));
-    if owner.needs_save() && save_due {
+    if owner.needs_save()
+        && save_due
+        && sync
+            .save_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    {
+        struct ClearInFlight(Arc<AtomicBool>);
+        impl Drop for ClearInFlight {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
         sync.last_save = Some(Instant::now());
+        let guard = ClearInFlight(Arc::clone(&sync.save_in_flight));
         let _save = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
             if !owner.retry_save() {
                 error!(
                     code = ErrorCode::OrderReady01GateRefused.code_str(),
@@ -237,8 +287,10 @@ fn drive_close(
     let asked_utc_secs = asked_ist_ns
         .saturating_sub(IST_UTC_OFFSET_NANOS)
         .div_euclid(NANOS_PER_SEC);
-    let day_over = reset_epoch_at(&ctx.calendar, asked_utc_secs)
-        != reset_epoch_at(&ctx.calendar, now_utc_secs);
+    // Strict `>` (not `!=`) so a backward NTP clock step across a reset
+    // boundary never falsely aborts an active `CloseAll` as `ClearedByDailyReset`.
+    let day_over =
+        reset_epoch_at(&ctx.calendar, now_utc_secs) > reset_epoch_at(&ctx.calendar, asked_utc_secs);
     let open = risk.open_position_count();
     let book_known = risk.halt_reason() != Some(RiskBreach::CorruptSafetyState);
     let ended = close_outcome(day_over, book_known, open, open_entry_ids(oms, risk).len());

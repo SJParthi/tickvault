@@ -803,12 +803,12 @@ fn mutation_weekly_sweep_is_sharded_with_a_timeout_it_can_finish_in() {
     );
     assert_contains(
         &wf,
-        "fromJSON('[0, 1, 2, 3, 4, 5, 6, 7]')",
-        "mutation push/changed-lines 8-shard matrix",
+        "fromJSON('[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]')",
+        "mutation push/changed-lines 16-shard matrix",
     );
     assert_contains(
         &wf,
-        "MUTATION_SHARDS: ${{ (github.event_name == 'push' || inputs.changed_lines_only) && 8 || 96 }}",
+        "MUTATION_SHARDS: ${{ (github.event_name == 'push' || inputs.changed_lines_only) && 16 || 96 }}",
         "mutation shard count matches the matrix",
     );
     assert_contains(

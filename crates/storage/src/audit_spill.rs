@@ -745,19 +745,30 @@ fn dir_usage(dir: &Path) -> (u64, usize) {
     (bytes, files)
 }
 
-/// Age in seconds, at `now_nanos`, of the oldest waiting spill file in `dir`,
-/// read from its name. `None` when nothing waits. O(files).
-fn oldest_spill_age_secs(dir: &Path, now_nanos: i64) -> Option<u64> {
-    let oldest = list_spill_files(dir).into_iter().find_map(|path| {
-        path.file_name()?
-            .to_str()?
-            .split('-')
-            .next()?
-            .parse::<i64>()
-            .ok()
-    })?;
+fn parse_spill_file_nanos(path: &Path) -> Option<i64> {
+    path.file_name()?
+        .to_str()?
+        .split('-')
+        .next()?
+        .parse::<i64>()
+        .ok()
+}
+
+/// Age in seconds, at `now_nanos`, of the oldest waiting spill file in an
+/// already-sorted `files` list (`list_spill_files` returns oldest first).
+/// O(1) on well-formed spill filenames — avoids re-listing the directory.
+fn oldest_spill_age_secs_from_files(files: &[PathBuf], now_nanos: i64) -> Option<u64> {
+    let oldest = files.iter().find_map(|path| parse_spill_file_nanos(path))?;
     let age_nanos = now_nanos.saturating_sub(oldest).max(0);
     Some(u64::try_from(age_nanos / 1_000_000_000).unwrap_or(0))
+}
+
+/// Age in seconds, at `now_nanos`, of the oldest waiting spill file in `dir`,
+/// read from its name. `None` when nothing waits.
+#[cfg(test)]
+fn oldest_spill_age_secs(dir: &Path, now_nanos: i64) -> Option<u64> {
+    let files = list_spill_files(dir);
+    oldest_spill_age_secs_from_files(&files, now_nanos)
 }
 
 /// `<unix_nanos:020>-<pid>-<seq:010>-<rows>.ilp`: sorts oldest first, unique
@@ -816,6 +827,8 @@ pub struct AuditDrainOutcome {
     pub rows_replayed: u64,
     /// Files QuestDB permanently refused, moved to quarantine.
     pub files_quarantined: u64,
+    /// Empty (0-byte) spill files removed without POSTing.
+    pub files_empty_deleted: u64,
     /// Rows QuestDB refused one by one (line isolation) and set aside in
     /// `quarantine/<file>.rejected-lines`; the rest of their file landed.
     pub rows_isolated: u64,
@@ -1208,17 +1221,31 @@ async fn drain_with_streak_and_view(
     client: &Client,
     streak: &mut QuarantineStreak,
     view: Option<&SpillSinkView>,
+    confirm: Option<&mut AuditSpillConfirmMap>,
+) -> AuditDrainOutcome {
+    let dir_tmp = dir.to_path_buf();
+    crate::off_worker::off_worker(move || quarantine_stale_tmp_files(&dir_tmp, table));
+    let files = crate::off_worker::off_worker(|| list_spill_files(dir));
+    drain_listed_with_streak_and_view(dir, &files, table, url, client, streak, view, confirm).await
+}
+
+#[allow(clippy::too_many_arguments)] // APPROVED: internal drain worker over pre-listed files
+async fn drain_listed_with_streak_and_view(
+    dir: &Path,
+    files: &[PathBuf],
+    table: AuditSpillTable,
+    url: &str,
+    client: &Client,
+    streak: &mut QuarantineStreak,
+    view: Option<&SpillSinkView>,
     mut confirm: Option<&mut AuditSpillConfirmMap>,
 ) -> AuditDrainOutcome {
     let name = table.table_name();
     let code = table.error_code().code_str();
     let mut outcome = AuditDrainOutcome::default();
-    let dir_tmp = dir.to_path_buf();
-    crate::off_worker::off_worker(move || quarantine_stale_tmp_files(&dir_tmp, table));
-    let files = crate::off_worker::off_worker(|| list_spill_files(dir));
-    prune_audit_rejected_high_water(dir, &files);
+    prune_audit_rejected_high_water(dir, files);
     if let Some(map) = confirm.as_deref_mut() {
-        map.prune_absent(&files);
+        map.prune_absent(files);
     }
     // Wave-25 (DA-13b): never POST or delete audit spill files while QuestDB's
     // WAL sink is suspect — wait until the table recovers so 2xx ACKs cannot
@@ -1251,7 +1278,7 @@ async fn drain_with_streak_and_view(
             None
         };
         if let (Some(v), Some(map)) = (view, confirm.as_deref_mut())
-            && let Some(ack) = map.get(&path)
+            && let Some(ack) = map.get(path)
         {
             match ack.confirm_status(v) {
                 Ok(true) => {
@@ -1264,13 +1291,13 @@ async fn drain_with_streak_and_view(
                         // staged without quarantining and probes 1 file past head; once
                         // QuestDB recovers, 204 resets the streak and drains the backlog.
                         if streak_already_stopped_for(*streak, status) {
-                            map.remove(&path);
-                            forget_audit_rejected_high_water(&path);
+                            map.remove(path);
+                            forget_audit_rejected_high_water(path);
                         } else {
-                            match crate::off_worker::off_worker(|| quarantine(dir, &path, table)) {
+                            match crate::off_worker::off_worker(|| quarantine(dir, path, table)) {
                                 Ok(target) => {
-                                    map.remove(&path);
-                                    forget_audit_rejected_high_water(&path);
+                                    map.remove(path);
+                                    forget_audit_rejected_high_water(path);
                                     let landed = ack.accepted_rows.min(ack.rows_in_file);
                                     if landed > 0 {
                                         outcome.rows_replayed =
@@ -1334,7 +1361,7 @@ async fn drain_with_streak_and_view(
                         }
                     } else {
                         if finalize_accepted_file(
-                            &path,
+                            path,
                             table,
                             ack.rows_in_file,
                             ack.rejected_rows,
@@ -1345,7 +1372,7 @@ async fn drain_with_streak_and_view(
                         {
                             break;
                         }
-                        map.remove(&path);
+                        map.remove(path);
                         continue;
                     }
                 }
@@ -1360,10 +1387,10 @@ async fn drain_with_streak_and_view(
                         path = %path.display(),
                         "QuestDB suspicion episode began before audit spill ACK was confirmed; re-POSTing file (DEDUP UPSERT idempotent)"
                     );
-                    map.remove(&path);
+                    map.remove(path);
                     // Wave-32 F06: clear rejected high-water on suspicion rewind so
                     // rows returning 400 after rewind are never silently dropped.
-                    forget_audit_rejected_high_water(&path);
+                    forget_audit_rejected_high_water(path);
                 }
             }
         }
@@ -1381,13 +1408,13 @@ async fn drain_with_streak_and_view(
         }
         if probed_past_head && !probe_sent {
             // Skip the files earlier rounds already probed (sorted by name).
-            if last_probed.as_ref().is_some_and(|last| path <= *last) {
+            if last_probed.as_ref().is_some_and(|last| path <= last) {
                 continue;
             }
             probe_sent = true;
             set_probed_past_head_cursor(dir, Some(path.clone()));
         }
-        let payload = match tokio::fs::read(&path).await {
+        let payload = match tokio::fs::read(path).await {
             Ok(payload) => payload,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => {
@@ -1403,12 +1430,20 @@ async fn drain_with_streak_and_view(
             }
         };
         if payload.is_empty() {
-            if let Err(err) = tokio::fs::remove_file(&path).await {
-                tracing::debug!(%err, "could not remove an empty audit spill file");
+            match tokio::fs::remove_file(path).await {
+                Ok(()) => {
+                    outcome.files_empty_deleted = outcome.files_empty_deleted.saturating_add(1);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    outcome.files_empty_deleted = outcome.files_empty_deleted.saturating_add(1);
+                }
+                Err(err) => {
+                    tracing::debug!(%err, "could not remove an empty audit spill file");
+                }
             }
             continue;
         }
-        let rows = rows_in_spill_file_name(&path).unwrap_or_else(|| count_rows(&payload));
+        let rows = rows_in_spill_file_name(path).unwrap_or_else(|| count_rows(&payload));
         // A database restore can replace the schema during a long-lived backlog.
         // Each conservation file contains exactly one daily receipt.
         if table == AuditSpillTable::TickConservationAudit
@@ -1427,8 +1462,8 @@ async fn drain_with_streak_and_view(
             break;
         }
         let pre_ep = pre_post.map_or(0, |p| p.suspect_episodes);
-        let mut chunk_hw = audit_rejected_high_water(&path, pre_ep);
-        let verdict = post_file(&payload, url, client, dir, &path, &mut chunk_hw).await;
+        let mut chunk_hw = audit_rejected_high_water(path, pre_ep);
+        let verdict = post_file(&payload, url, client, dir, path, &mut chunk_hw).await;
         match verdict {
             PostVerdict::Accepted { rejected_rows } => {
                 // Wave-33 H2 + H4: check post-POST suspicion BEFORE advancing
@@ -1439,11 +1474,11 @@ async fn drain_with_streak_and_view(
                 if let Some(post) = post_view
                     && (post.suspect || post.suspect_episodes != pre_ep)
                 {
-                    forget_audit_rejected_high_water(&path);
+                    forget_audit_rejected_high_water(path);
                     outcome.failed = true;
                     break;
                 }
-                advance_audit_rejected_high_water(&path, pre_ep, chunk_hw);
+                advance_audit_rejected_high_water(path, pre_ep, chunk_hw);
                 let prev_streak = *streak;
                 streak.reset();
                 if let Some(map) = confirm.as_deref_mut() {
@@ -1468,7 +1503,7 @@ async fn drain_with_streak_and_view(
                     if !map.insert_bounded(path.clone(), ack) {
                         break;
                     }
-                } else if finalize_accepted_file(&path, table, rows, rejected_rows, &mut outcome)
+                } else if finalize_accepted_file(path, table, rows, rejected_rows, &mut outcome)
                     .await
                     .is_err()
                 {
@@ -1481,9 +1516,9 @@ async fn drain_with_streak_and_view(
                 // it is (re-probed once a round) instead of setting it aside.
                 let post_view = view.map(fresh_sink_view);
                 if post_view.is_some_and(|p| p.suspect || p.suspect_episodes != pre_ep) {
-                    forget_audit_rejected_high_water(&path);
+                    forget_audit_rejected_high_water(path);
                 } else {
-                    advance_audit_rejected_high_water(&path, pre_ep, chunk_hw);
+                    advance_audit_rejected_high_water(path, pre_ep, chunk_hw);
                 }
                 outcome.stopped_on_refusal_streak = true;
                 outcome.failed = true;
@@ -1523,11 +1558,11 @@ async fn drain_with_streak_and_view(
                             "QuestDB turned suspect before audit spill refusal on partially-accepted file; keeping file staged instead of quarantining"
                         );
                         // Wave-32 F06 / Wave-33 H4: clear rejected high-water on suspicion rewind.
-                        forget_audit_rejected_high_water(&path);
+                        forget_audit_rejected_high_water(path);
                         outcome.failed = true;
                         break;
                     }
-                    advance_audit_rejected_high_water(&path, pre_ep, chunk_hw);
+                    advance_audit_rejected_high_water(path, pre_ep, chunk_hw);
                     if let Some(map) = confirm.as_deref_mut() {
                         let ack = AuditSpillAckState {
                             first_episode: pre_ep,
@@ -1544,9 +1579,9 @@ async fn drain_with_streak_and_view(
                         continue;
                     }
                 }
-                match crate::off_worker::off_worker(|| quarantine(dir, &path, table)) {
+                match crate::off_worker::off_worker(|| quarantine(dir, path, table)) {
                     Ok(target) => {
-                        forget_audit_rejected_high_water(&path);
+                        forget_audit_rejected_high_water(path);
                         // Rows of earlier chunks of the same file already landed;
                         // credit them as replayed and count only the rest as lost.
                         let landed = accepted_rows.min(rows);
@@ -1608,9 +1643,9 @@ async fn drain_with_streak_and_view(
                 // same suspicion episode.
                 let post_view = view.map(fresh_sink_view);
                 if post_view.is_some_and(|p| p.suspect || p.suspect_episodes != pre_ep) {
-                    forget_audit_rejected_high_water(&path);
+                    forget_audit_rejected_high_water(path);
                 } else {
-                    advance_audit_rejected_high_water(&path, pre_ep, chunk_hw);
+                    advance_audit_rejected_high_water(path, pre_ep, chunk_hw);
                 }
                 outcome.failed = true;
                 break;
@@ -1618,9 +1653,9 @@ async fn drain_with_streak_and_view(
             PostVerdict::SetAsideFailed(err) => {
                 let post_view = view.map(fresh_sink_view);
                 if post_view.is_some_and(|p| p.suspect || p.suspect_episodes != pre_ep) {
-                    forget_audit_rejected_high_water(&path);
+                    forget_audit_rejected_high_water(path);
                 } else {
-                    advance_audit_rejected_high_water(&path, pre_ep, chunk_hw);
+                    advance_audit_rejected_high_water(path, pre_ep, chunk_hw);
                 }
                 error!(
                     code = code,
@@ -2019,14 +2054,16 @@ async fn run_drain_loop(dir: PathBuf, table: AuditSpillTable, url: String, quest
     loop {
         // Directory scans run off the shared worker (sweep S5): a slow disk
         // must not hold the worker the frame drain and the readers use.
-        let listed = crate::off_worker::off_worker(|| list_spill_files(&dir));
-        if listed.is_empty() {
+        let dir_for_scan = dir.clone();
+        let listed = crate::off_worker::off_worker(move || {
+            quarantine_stale_tmp_files(&dir_for_scan, table);
+            list_spill_files(&dir_for_scan)
+        });
+        let removed_count = if listed.is_empty() {
             ensured = false;
             confirm.entries.clear();
             record_audit_spill_awaiting_confirm(table, 0);
-            // A crash between write and rename leaves only a `.tmp`; it is
-            // still set aside and counted when nothing else waits.
-            crate::off_worker::off_worker(|| quarantine_stale_tmp_files(&dir, table));
+            0u64
         } else {
             if !ensured {
                 ensured = ensure_table(table, &questdb).await;
@@ -2038,8 +2075,9 @@ async fn run_drain_loop(dir: PathBuf, table: AuditSpillTable, url: String, quest
             // the backlog page still fires if it never clears.
             let view = SpillSinkView::current();
             let outcome = if ensured {
-                drain_with_streak_and_view(
+                drain_listed_with_streak_and_view(
                     &dir,
+                    &listed,
                     table,
                     &url,
                     &client,
@@ -2086,9 +2124,30 @@ async fn run_drain_loop(dir: PathBuf, table: AuditSpillTable, url: String, quest
                     "replayed {name} rows from the disk tier into QuestDB"
                 );
             }
-        }
+            outcome
+                .files_replayed
+                .saturating_add(outcome.files_quarantined)
+                .saturating_add(outcome.files_empty_deleted)
+        };
         let now_nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
-        let oldest = crate::off_worker::off_worker(|| oldest_spill_age_secs(&dir, now_nanos));
+        // O(1) oldest spill age directly from the already-sorted `listed` vec:
+        // zero extra `read_dir` calls when idle, when nothing was removed, or
+        // when all listed files were cleared.
+        let oldest = if listed.is_empty()
+            || usize::try_from(removed_count).is_ok_and(|n| n >= listed.len())
+        {
+            None
+        } else if removed_count == 0 {
+            oldest_spill_age_secs_from_files(&listed, now_nanos)
+        } else {
+            crate::off_worker::off_worker(|| {
+                let oldest_nanos = listed
+                    .iter()
+                    .find_map(|p| p.exists().then(|| parse_spill_file_nanos(p)).flatten())?;
+                let age_nanos = now_nanos.saturating_sub(oldest_nanos).max(0);
+                Some(u64::try_from(age_nanos / 1_000_000_000).unwrap_or(0))
+            })
+        };
         if let Some(effective_age_secs) = pager.observe_at(
             oldest,
             started.elapsed().as_secs(),
@@ -3943,6 +4002,27 @@ mod tests {
                 "fresh backlog after reset does not immediately page"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_drain_counts_deleted_empty_spill_files() {
+        let tmp = TestDir::new();
+        let empty = tmp.path().join("00000000000000000001-0-0.ilp");
+        std::fs::write(&empty, b"").expect("write 0-byte file");
+        let client = crate::http_client::build_probe_client(5).expect("client");
+        let mut streak = QuarantineStreak::default();
+        let outcome = drain_with_streak(
+            tmp.path(),
+            AuditSpillTable::OrderAudit,
+            "http://127.0.0.1:9/write",
+            &client,
+            &mut streak,
+        )
+        .await;
+        assert_eq!(outcome.files_empty_deleted, 1);
+        assert_eq!(outcome.files_replayed, 0);
+        assert!(!outcome.failed);
+        assert!(!empty.exists(), "0-byte empty spill file must be deleted");
     }
 }
 

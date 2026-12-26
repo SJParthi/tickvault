@@ -300,6 +300,7 @@ fn test_wave42_recent_trades_extreme_inputs_and_safety_state_file_roundtrip() {
             active_orders: vec![],
             order_no_aliases: vec![],
             multi_slice_correlations: vec![],
+            booked_baselines: Vec::new(),
         },
     };
     // 1. SafetyStateWriter itself refuses to persist a semantically invalid checkpoint.

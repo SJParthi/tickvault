@@ -633,7 +633,13 @@ async fn test_update_counter_increments_correctly() {
     let _ = oms.handle_order_update(&make_order_update(&order_id, "TRADED"));
     assert_eq!(oms.total_updates(), 1);
 
-    // Even unknown order updates increment the counter
+    // Wave 43: unknown order updates must NOT increment total_updates (prevents
+    // disk checkpoint fsync amplification from untracked broker WS frames).
     let _ = oms.handle_order_update(&make_order_update("UNKNOWN-999", "PENDING"));
+    assert_eq!(oms.total_updates(), 1);
+
+    // A second tracked order update still increments the counter.
+    let order_id2 = oms.place_order(make_limit_order_request()).await.unwrap();
+    let _ = oms.handle_order_update(&make_order_update(&order_id2, "TRADED"));
     assert_eq!(oms.total_updates(), 2);
 }

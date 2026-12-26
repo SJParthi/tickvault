@@ -305,11 +305,17 @@ pub fn is_data_destructive_locked(now_utc: DateTime<Utc>) -> bool {
 
 #[path = "operator_control_wave42_helpers.rs"]
 mod wave42_helpers;
+#[path = "operator_control_wave43_helpers.rs"]
+mod wave43_helpers;
 
 pub use wave42_helpers::is_data_destructive_locked_with_muhurat;
 use wave42_helpers::{ALARMS_TRUNCATED_SENTINEL, firing_alarms_from_client, store_cached_param};
 #[cfg(test)]
 use wave42_helpers::{MAX_ALARM_PAGES, MAX_PARAM_CACHE_ENTRIES, paginate_firing_alarms};
+use wave43_helpers::{
+    capture_window_with_muhurat_tail, has_supplied_auth_header, is_valid_command_id,
+    scrub_command_output, ssm_shell_sync_bounded,
+};
 
 /// True while a [`DESTRUCTIVE`] action needs force: 08:55 ≤ t < 15:52 IST,
 /// Mon-Fri, the capture window `aws-control.yml` guards. The live shell adds
@@ -2166,6 +2172,7 @@ async fn answer_request<S: OpsShell>(
     // signing a Telegram session with the old one).
     if !admin
         && session_expiry.is_none()
+        && has_supplied_auth_header(&headers)
         && let Some(newer) = shell.newer_control_secret(&secret).await
     {
         secret = newer;
@@ -2437,6 +2444,12 @@ async fn answer_request<S: OpsShell>(
                     &json!({"error": "command-status requires command_id", "action": action}),
                 );
             }
+            if !is_valid_command_id(&cid) {
+                return resp(
+                    400,
+                    &json!({"error": "invalid command_id format", "action": action}),
+                );
+            }
             match shell.command_invocation(&cid).await {
                 // Not an error: the command may not have propagated to SSM yet.
                 Err(_) => resp(
@@ -2444,7 +2457,7 @@ async fn answer_request<S: OpsShell>(
                     &json!({"ok": true, "action": action, "status": "Pending", "stdout_tail": ""}),
                 ),
                 Ok((status, stdout, stderr)) => {
-                    let out = format!("{stdout}{stderr}");
+                    let out = scrub_command_output(&format!("{stdout}{stderr}"));
                     resp(
                         200,
                         &json!({
@@ -3153,7 +3166,9 @@ impl OpsShell for AwsShell {
         let now = Utc::now();
         let muhurat =
             std::env::var(crate::muhurat_window::MUHURAT_SESSIONS_ENV).unwrap_or_default();
-        is_capture_window(now) || crate::muhurat_window::is_muhurat_date_raw(now, &muhurat)
+        let in_day =
+            is_capture_window(now) || crate::muhurat_window::is_muhurat_date_raw(now, &muhurat);
+        capture_window_with_muhurat_tail(in_day, now, &muhurat)
     }
 
     fn data_destructive_locked_now(&self) -> bool {
@@ -3182,7 +3197,7 @@ impl OpsShell for AwsShell {
             .send()
             .await
             .map(|_| ())
-            .map_err(|e| format!("{e:?}"))
+            .map_err(|e| crate::clients::aws_error_text(&e))
     }
 
     async fn ec2_stop(&self) -> Result<(), String> {
@@ -3192,7 +3207,7 @@ impl OpsShell for AwsShell {
             .send()
             .await
             .map(|_| ())
-            .map_err(|e| format!("{e:?}"))
+            .map_err(|e| crate::clients::aws_error_text(&e))
     }
 
     async fn write_owner_stop(&self, value: &str) -> Result<(), String> {
@@ -3217,7 +3232,7 @@ impl OpsShell for AwsShell {
             .send()
             .await
             .map(|_| ())
-            .map_err(|e| format!("{e:?}"))
+            .map_err(|e| crate::clients::aws_error_text(&e))
     }
 
     async fn instance_state(&self) -> Result<String, String> {
@@ -3227,7 +3242,7 @@ impl OpsShell for AwsShell {
             .instance_ids(&self.instance_id)
             .send()
             .await
-            .map_err(|e| format!("{e:?}"))?;
+            .map_err(|e| crate::clients::aws_error_text(&e))?;
         // legacy `["Reservations"][0]["Instances"][0]["State"]["Name"]` —
         // a missing element raised (→ 500); Err mirrors that.
         out.reservations()
@@ -3249,7 +3264,7 @@ impl OpsShell for AwsShell {
             .timeout_seconds(SSM_DELIVERY_TIMEOUT_SECS)
             .send()
             .await
-            .map_err(|e| format!("{e:?}"))?;
+            .map_err(|e| crate::clients::aws_error_text(&e))?;
         out.command()
             .and_then(|c| c.command_id())
             .map(ToString::to_string)
@@ -3259,31 +3274,13 @@ impl OpsShell for AwsShell {
     async fn ssm_shell_sync(&self, commands: &[String], timeout_secs: f64) -> String {
         // legacy `_ssm_shell_sync` (handler.py:301-321): "" on any failure —
         // callers degrade to an empty snapshot, never a 500.
-        let cid = match self.ssm_shell(commands).await {
-            Ok(cid) => cid,
-            Err(exc) => {
-                tracing::warn!(
-                    exc,
-                    "operator-portal ssm send_command failed (box offline?)"
-                );
-                return String::new();
-            }
-        };
-        let deadline =
-            std::time::Instant::now() + std::time::Duration::from_secs_f64(timeout_secs.max(0.0));
-        while std::time::Instant::now() < deadline {
-            tokio::time::sleep(std::time::Duration::from_secs_f64(VIEW_POLL_SECS)).await;
-            let Ok((status, stdout, stderr)) = self.command_invocation(&cid).await else {
-                continue; // not registered yet
-            };
-            if matches!(
-                status.as_str(),
-                "Success" | "Failed" | "Cancelled" | "TimedOut" | "DeliveryTimedOut"
-            ) {
-                return format!("{stdout}{stderr}");
-            }
-        }
-        String::new()
+        ssm_shell_sync_bounded(
+            timeout_secs,
+            VIEW_POLL_SECS,
+            || self.ssm_shell(commands),
+            |cid| async move { self.command_invocation(&cid).await },
+        )
+        .await
     }
 
     async fn command_invocation(
@@ -3297,7 +3294,7 @@ impl OpsShell for AwsShell {
             .instance_id(&self.instance_id)
             .send()
             .await
-            .map_err(|e| format!("{e:?}"))?;
+            .map_err(|e| crate::clients::aws_error_text(&e))?;
         Ok((
             inv.status()
                 .map(|s| s.as_str().to_string())
@@ -9967,3 +9964,7 @@ data-pull phase, so the system is never blinded mid-trade";
 #[cfg(test)]
 #[path = "operator_control_wave42_tests.rs"]
 mod wave42_tests;
+
+#[cfg(test)]
+#[path = "operator_control_wave43_tests.rs"]
+mod wave43_tests;

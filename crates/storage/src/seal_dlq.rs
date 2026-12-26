@@ -72,6 +72,14 @@ use crate::seal_spill::{
 /// other (`logs/`, `spill/`, `dlq/`).
 const SEAL_DLQ_DIR: &str = "data/dlq";
 
+/// Maximum total byte ceiling for a single seal DLQ file (64 MiB), bounding
+/// both append growth and recovery `read_all` memory usage (PR11).
+pub const SEAL_DLQ_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Local `/metrics` counter for corrupt / oversized / invalid-UTF-8 NDJSON
+/// lines dropped during `SealDlqWriter::read_all` (always paired with coded `warn!`).
+pub const SEAL_DLQ_CORRUPT_LINES_DROPPED_COUNTER: &str = "tv_seal_dlq_corrupt_lines_dropped_total";
+
 /// JSON-serialisable mirror of [`SerializedSeal`]. Field names are
 /// stable wire format for `jq` operability — every new field MUST
 /// be added with `#[serde(default)]` so older replay code that
@@ -375,6 +383,11 @@ pub struct SealDlqWriter {
     /// the last tier of a failure path, so it is uncontended in the steady
     /// state (nothing is written to it at all).
     append_lock: Mutex<()>,
+    /// PR11 total byte ceiling per daily DLQ file (defaults to `SEAL_DLQ_MAX_BYTES`).
+    max_bytes: u64,
+    /// PR11 row 189 minimum filesystem free headroom required before appending
+    /// (defaults to `SPILL_MIN_FREE_HEADROOM_BYTES`).
+    min_free_bytes: u64,
     /// Test-only one-shot failure: the next line write lands this many bytes,
     /// waits, then fails as a full disk does (deep audit DA-14 review).
     #[cfg(test)]
@@ -433,11 +446,24 @@ impl SealDlqWriter {
             unsynced: Mutex::new(DlqUnsynced::default()),
             sync_failing: AtomicBool::new(false),
             append_lock: Mutex::new(()),
+            max_bytes: SEAL_DLQ_MAX_BYTES,
+            min_free_bytes: crate::tick_persistence::SPILL_MIN_FREE_HEADROOM_BYTES,
             #[cfg(test)]
             fail_next_write_after: Mutex::new(None),
             #[cfg(test)]
             failing_write_started: AtomicBool::new(false),
         }
+    }
+
+    /// Test helper: overrides `max_bytes` ceiling and `min_free_bytes` floor
+    /// for deterministic PR11 cap/headroom tests without filling a real disk.
+    #[must_use]
+    // WIRING-EXEMPT: test-only builder override exercised by Wave-43 storage extreme tests.
+    // TEST-EXEMPT: exercised by wave43_storage_extreme_tests::test_wave43_seal_spill_and_dlq_free_space_floor.
+    pub fn with_limits_for_test(mut self, max_bytes: u64, min_free_bytes: u64) -> Self {
+        self.max_bytes = max_bytes;
+        self.min_free_bytes = min_free_bytes;
+        self
     }
 
     fn lock_unsynced(&self) -> std::sync::MutexGuard<'_, DlqUnsynced> {
@@ -479,7 +505,7 @@ impl SealDlqWriter {
         for (day, now_unix_secs) in pending.days.into_iter().flatten() {
             let path = self.dlq_path(now_unix_secs);
             let outcome = match std::fs::OpenOptions::new().append(true).open(&path) {
-                Ok(file) => file.sync_data(),
+                Ok(file) => file.sync_all(),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(err) => Err(err),
             };
@@ -544,6 +570,41 @@ impl SealDlqWriter {
     /// `error!(code = ErrorCode::AggregatorDrop01.code_str())` per
     /// the AGGREGATOR-DROP-01 runbook.
     pub fn append_record(&self, record: &SealDlqRecord, now_unix_secs: i64) -> Result<()> {
+        let mut line = serde_json::to_string(record)
+            .with_context(|| "failed to serialise SealDlqRecord to JSON")?;
+        line.push('\n');
+        let line_len = u64::try_from(line.len()).unwrap_or(u64::MAX);
+
+        // PR11 row 189: enforce filesystem free-space headroom OUTSIDE
+        // `append_lock` so a slow `statvfs` never stalls concurrent callers.
+        if self.min_free_bytes > 0 {
+            let probe_path = if self.dlq_dir.exists() {
+                self.dlq_dir.as_path()
+            } else {
+                self.dlq_dir
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+            };
+            if let Some(free) = crate::tick_persistence::spill_free_bytes(probe_path)
+                && free < self.min_free_bytes.saturating_add(line_len)
+            {
+                error!(
+                    code = ErrorCode::AggregatorSeal01IlpFailed.code_str(),
+                    source = "seal_dlq_free_space_floor",
+                    free_bytes = free,
+                    min_free_bytes = self.min_free_bytes,
+                    line_bytes = line_len,
+                    dlq_dir = ?self.dlq_dir,
+                    "seal DLQ refused: filesystem free headroom below SPILL_MIN_FREE_HEADROOM_BYTES"
+                );
+                anyhow::bail!(
+                    "seal dlq refused: free space headroom ({free}B) below floor ({}B)",
+                    self.min_free_bytes
+                );
+            }
+        }
+
         // Serialised end to end (deep audit DA-14 review): see `append_lock`.
         let _append = self
             .append_lock
@@ -565,6 +626,26 @@ impl SealDlqWriter {
             .metadata()
             .with_context(|| format!("failed to stat dlq file {path:?}"))?
             .len();
+        // Inspect the last line BEFORE checking the byte ceiling so a +1 repair
+        // newline is accounted for in the ceiling check before any bytes land.
+        let last_line = read_unterminated_last_line(&mut file, before)?;
+        let repair_bytes = u64::from(last_line != LastLine::Terminated);
+        if before.saturating_add(repair_bytes).saturating_add(line_len) > self.max_bytes {
+            error!(
+                code = ErrorCode::AggregatorSeal01IlpFailed.code_str(),
+                source = "seal_dlq_byte_ceiling",
+                current_bytes = before,
+                repair_bytes,
+                max_bytes = self.max_bytes,
+                line_bytes = line_len,
+                ?path,
+                "seal DLQ refused: daily DLQ file byte ceiling reached"
+            );
+            anyhow::bail!(
+                "seal dlq refused: file size ({before}B + {repair_bytes}B + {line_len}B) exceeds ceiling ({}B)",
+                self.max_bytes
+            );
+        }
         // An empty file was (almost always) just created: its directory entry
         // must reach the device too. A false positive costs one extra
         // directory sync. Recorded before the write so a write that fails
@@ -586,7 +667,6 @@ impl SealDlqWriter {
         // counted as a refused candle only when it does not parse: a complete
         // record that only lacks its newline is closed and replays.
         let mut base = before;
-        let last_line = read_unterminated_last_line(&mut file, before)?;
         if last_line != LastLine::Terminated {
             file.write_all(b"\n")
                 .with_context(|| format!("failed to close a torn dlq line in {path:?}"))?;
@@ -611,9 +691,6 @@ impl SealDlqWriter {
                 );
             }
         }
-        let mut line = serde_json::to_string(record)
-            .with_context(|| "failed to serialise SealDlqRecord to JSON")?;
-        line.push('\n');
         // One write of the whole line. On failure the file is cut back to
         // `base`, its length before this record (after the newline that
         // closed a torn line, which is never removed again, so a fragment is
@@ -683,6 +760,10 @@ impl SealDlqWriter {
     pub fn read_all(&self, now_unix_secs: i64) -> Result<Vec<SealDlqRecord>> {
         use std::io::BufRead;
         const MAX_DLQ_LINE_BYTES: usize = 64 * 1024;
+        let _append = self
+            .append_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let path = self.dlq_path(now_unix_secs);
         if !path.exists() {
             return Ok(Vec::new());
@@ -693,11 +774,55 @@ impl SealDlqWriter {
         let mut all = Vec::new();
         let mut stale_refused = 0usize;
         let mut line_no = 0usize;
+        let mut bytes_read: u64 = 0;
         let mut raw = Vec::new();
+        let probe_at_eof =
+            |reader: &mut BufReader<std::fs::File>, line_no: usize| -> Result<bool> {
+                loop {
+                    match reader.fill_buf() {
+                        Ok([]) => return Ok(true),
+                        Ok(_) => return Ok(false),
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(err) => {
+                            return Err(err).with_context(|| {
+                                format!("dlq read error at line {line_no} in {path:?}")
+                            });
+                        }
+                    }
+                }
+            };
         loop {
+            // Probe for EOF BEFORE checking `bytes_read >= self.max_bytes` so a
+            // file whose exact size equals `self.max_bytes` drains cleanly with
+            // zero false-positive ceiling alerts.
+            if probe_at_eof(&mut reader, line_no)? {
+                break;
+            }
+            if bytes_read >= self.max_bytes {
+                metrics::counter!(
+                    SEAL_DLQ_CORRUPT_LINES_DROPPED_COUNTER,
+                    "reason" => "file_byte_ceiling"
+                )
+                .increment(1);
+                error!(
+                    code = ErrorCode::AggregatorDrop01.code_str(),
+                    source = "seal_dlq_read_byte_ceiling",
+                    ?path,
+                    bytes_read,
+                    max_bytes = self.max_bytes,
+                    "seal DLQ read_all reached byte ceiling with unread bytes remaining — \
+                     stopping read to bound recovery memory; unread tail will be lost on clear"
+                );
+                break;
+            }
             raw.clear();
             let mut overflowed = false;
+            let mut hit_file_ceiling = false;
             loop {
+                if bytes_read >= self.max_bytes {
+                    hit_file_ceiling = true;
+                    break;
+                }
                 let buf = match reader.fill_buf() {
                     Ok([]) => break,
                     Ok(b) => b,
@@ -708,11 +833,15 @@ impl SealDlqWriter {
                         });
                     }
                 };
-                if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                let remaining = usize::try_from(self.max_bytes.saturating_sub(bytes_read))
+                    .unwrap_or(usize::MAX);
+                let slice = &buf[..buf.len().min(remaining)];
+                if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
                     let take = pos + 1;
+                    bytes_read = bytes_read.saturating_add(take as u64);
                     if !overflowed {
                         if raw.len().saturating_add(take) <= MAX_DLQ_LINE_BYTES {
-                            raw.extend_from_slice(&buf[..take]);
+                            raw.extend_from_slice(&slice[..take]);
                         } else {
                             overflowed = true;
                         }
@@ -720,15 +849,37 @@ impl SealDlqWriter {
                     reader.consume(take);
                     break;
                 }
-                let len = buf.len();
+                let len = slice.len();
+                bytes_read = bytes_read.saturating_add(len as u64);
                 if !overflowed {
                     if raw.len().saturating_add(len) <= MAX_DLQ_LINE_BYTES {
-                        raw.extend_from_slice(buf);
+                        raw.extend_from_slice(slice);
                     } else {
                         overflowed = true;
                     }
                 }
                 reader.consume(len);
+                if bytes_read >= self.max_bytes {
+                    hit_file_ceiling = true;
+                    break;
+                }
+            }
+            if hit_file_ceiling && !probe_at_eof(&mut reader, line_no)? {
+                metrics::counter!(
+                    SEAL_DLQ_CORRUPT_LINES_DROPPED_COUNTER,
+                    "reason" => "file_byte_ceiling"
+                )
+                .increment(1);
+                error!(
+                    code = ErrorCode::AggregatorDrop01.code_str(),
+                    source = "seal_dlq_read_byte_ceiling",
+                    ?path,
+                    bytes_read,
+                    max_bytes = self.max_bytes,
+                    "seal DLQ read_all reached byte ceiling mid-line with unread bytes remaining — \
+                     stopping read to bound recovery memory; unread tail will be lost on clear"
+                );
+                break;
             }
             if raw.is_empty() && !overflowed {
                 break;
@@ -736,7 +887,14 @@ impl SealDlqWriter {
             let current_line = line_no;
             line_no += 1;
             if overflowed {
+                metrics::counter!(
+                    SEAL_DLQ_CORRUPT_LINES_DROPPED_COUNTER,
+                    "reason" => "oversized_line"
+                )
+                .increment(1);
                 warn!(
+                    code = ErrorCode::AggregatorSeal01IlpFailed.code_str(),
+                    source = "seal_dlq_corrupt_line",
                     ?path,
                     line_no = current_line,
                     max_bytes = MAX_DLQ_LINE_BYTES,
@@ -747,7 +905,14 @@ impl SealDlqWriter {
             let line = match std::str::from_utf8(&raw) {
                 Ok(l) => l,
                 Err(err) => {
+                    metrics::counter!(
+                        SEAL_DLQ_CORRUPT_LINES_DROPPED_COUNTER,
+                        "reason" => "invalid_utf8"
+                    )
+                    .increment(1);
                     warn!(
+                        code = ErrorCode::AggregatorSeal01IlpFailed.code_str(),
+                        source = "seal_dlq_corrupt_line",
                         ?path,
                         line_no = current_line,
                         ?err,
@@ -773,7 +938,14 @@ impl SealDlqWriter {
                 }
                 Ok(rec) => all.push(rec),
                 Err(err) => {
+                    metrics::counter!(
+                        SEAL_DLQ_CORRUPT_LINES_DROPPED_COUNTER,
+                        "reason" => "json_parse"
+                    )
+                    .increment(1);
                     warn!(
+                        code = ErrorCode::AggregatorSeal01IlpFailed.code_str(),
+                        source = "seal_dlq_corrupt_line",
                         ?path,
                         line_no,
                         ?err,
@@ -800,12 +972,23 @@ impl SealDlqWriter {
     /// writer task after `read_all` is fully replayed via the
     /// binary path. Idempotent: missing file returns Ok.
     pub fn clear_dlq_for_date(&self, now_unix_secs: i64) -> Result<()> {
+        let _append = self
+            .append_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let path = self.dlq_path(now_unix_secs);
         if !path.exists() {
             return Ok(());
         }
         std::fs::remove_file(&path)
             .with_context(|| format!("failed to remove dlq file {path:?}"))?;
+        if let Err(err) = sync_directory(&self.dlq_dir) {
+            tracing::debug!(
+                dlq_dir = ?self.dlq_dir,
+                ?err,
+                "seal DLQ directory sync after clear unsupported"
+            );
+        }
         info!(?path, "dlq file cleared after successful drain");
         Ok(())
     }
@@ -1332,10 +1515,10 @@ mod tests {
             sync[taken..].starts_with("std::mem::take(&mut *self.lock_unsynced());"),
             "the lock must live only for the take"
         );
-        assert!(!sync[..taken].contains("sync_data"));
+        assert!(!sync[..taken].contains("sync_data") && !sync[..taken].contains("sync_all"));
         let first_sync = sync
-            .find("sync_data")
-            .unwrap_or_else(|| panic!("the day files must be synced"));
+            .find("sync_all")
+            .unwrap_or_else(|| panic!("the day files must be synced with sync_all"));
         let after_take = taken + "std::mem::take(&mut *self.lock_unsynced());".len();
         assert!(
             sync[after_take..first_sync]
@@ -1935,6 +2118,52 @@ mod tests {
         assert_eq!(parsed.security_id, 88);
         assert_eq!(parsed.open, 0.0);
         assert_eq!(parsed.open_gap_pct, 0.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_seal_dlq_exact_ceiling_eof_repair_newline_and_unterminated_blob_bound() {
+        let dir = temp_dlq_dir("ceiling-bounds");
+        let now = da14_now();
+        let rec1 = SealDlqRecord::from(&mk_serialized_seal(91, 1, 0, 1_716_000_900, 100.0));
+        let rec2 = SealDlqRecord::from(&mk_serialized_seal(92, 1, 0, 1_716_000_960, 101.0));
+        let line1 = format!("{}\n", serde_json::to_string(&rec1).expect("ser1"));
+        let line2 = format!("{}\n", serde_json::to_string(&rec2).expect("ser2"));
+
+        // 1. Exact fit == max_bytes drains cleanly at EOF with all records intact.
+        let exact_writer = SealDlqWriter::with_dlq_dir_for_test(dir.clone())
+            .with_limits_for_test(line1.len() as u64, 0);
+        exact_writer
+            .append_record(&rec1, now)
+            .expect("exact fit append");
+        let got = exact_writer.read_all(now).expect("exact fit read_all");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].security_id, 91);
+
+        // 2. File missing trailing newline: +1 repair byte pushes before + 1 + line2 > ceiling.
+        let path = exact_writer.dlq_path(now);
+        let unterminated = line1.trim_end_matches('\n');
+        std::fs::write(&path, unterminated).expect("write unterminated");
+        let tight_ceiling = unterminated.len() as u64 + line2.len() as u64;
+        let tight_writer = SealDlqWriter::with_dlq_dir_for_test(dir.clone())
+            .with_limits_for_test(tight_ceiling, 0);
+        assert!(
+            tight_writer.append_record(&rec2, now).is_err(),
+            "+1 repair newline must be accounted for in append_record byte ceiling"
+        );
+        assert_eq!(
+            std::fs::metadata(&path).expect("meta").len(),
+            unterminated.len() as u64,
+            "refused append must not write repair newline"
+        );
+
+        // 3. Newline-less blob larger than max_bytes: inner loop stops at max_bytes.
+        std::fs::write(&path, vec![b'a'; 128 * 1024]).expect("write blob");
+        let bounded =
+            SealDlqWriter::with_dlq_dir_for_test(dir.clone()).with_limits_for_test(512, 0);
+        let blob_res = bounded.read_all(now).expect("bounded read_all succeeds");
+        assert!(blob_res.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

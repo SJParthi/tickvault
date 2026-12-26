@@ -170,9 +170,11 @@ pub(super) async fn handle_live_fill_cmd(
                 // One profit line a minute per held option, so the day's
                 // deepest loss can be read back later.
                 if risk.last_mark_in_segment(security_id, segment) == Some(price)
-                    && book
-                        .held
-                        .note_price((security_id, segment), chrono::Utc::now().timestamp())
+                    && book.held.note_price(
+                        (security_id, segment),
+                        chrono::Utc::now().timestamp(),
+                        std::time::Instant::now(),
+                    )
                 {
                     emit_leg_pnl(
                         ctx.leg_pnl_tx.as_ref(),
@@ -678,6 +680,32 @@ pub(super) async fn execute(
     ctx: &RuntimeCtx,
     x: &PaperExecution,
 ) -> Placed {
+    execute_inner(oms, risk, book, ctx, x, None::<fn()>).await
+}
+
+/// Like [`execute`], but invokes `lead` once immediately before the first
+/// emitted row (`Sent`/`Ack`/`Fill` or `Reject`) on any non-`RetryExit`
+/// outcome, preserving chronological `seq = 0, 1, 2, 3` ordering while
+/// emitting nothing on [`Placed::RetryExit`].
+pub(super) async fn execute_with_lead<F: FnOnce()>(
+    oms: &mut OrderManagementSystem,
+    risk: &mut RiskEngine,
+    book: &mut BookState,
+    ctx: &RuntimeCtx,
+    x: &PaperExecution,
+    lead: F,
+) -> Placed {
+    execute_inner(oms, risk, book, ctx, x, Some(lead)).await
+}
+
+async fn execute_inner<F: FnOnce()>(
+    oms: &mut OrderManagementSystem,
+    risk: &mut RiskEngine,
+    book: &mut BookState,
+    ctx: &RuntimeCtx,
+    x: &PaperExecution,
+    mut lead: Option<F>,
+) -> Placed {
     let mut seq = x.next_seq;
     // An exit is reduce-only against the paper position the risk engine
     // actually holds (LF-6b review finding 6): the chain cannot see a
@@ -685,6 +713,9 @@ pub(super) async fn execute(
     let clamped;
     let x = if x.exit {
         let Some(c) = clamp_exit(risk.net_lots_for_in_segment(x.security_id, x.segment), x) else {
+            if let Some(emit_lead) = lead.take() {
+                emit_lead();
+            }
             emit(ctx, &x.base, LiveOrderEventKind::Reject, &mut seq, |r| {
                 paper_rows::fill_reject(r, x, "exit_without_position".to_owned());
             });
@@ -695,7 +726,10 @@ pub(super) async fn execute(
     } else {
         x
     };
-    let reject = |seq: &mut i32, reason: String| {
+    let reject = |lead: &mut Option<F>, seq: &mut i32, reason: String| {
+        if let Some(emit_lead) = lead.take() {
+            emit_lead();
+        }
         emit(ctx, &x.base, LiveOrderEventKind::Reject, seq, |r| {
             paper_rows::fill_reject(r, x, reason);
         });
@@ -715,7 +749,7 @@ pub(super) async fn execute(
             why = %why,
             "live paper fill: a new paper entry was refused by the exchange freeze limit gate"
         );
-        reject(&mut seq, why);
+        reject(&mut lead, &mut seq, why);
         return Placed::Done;
     }
     if !oms.is_dry_run() {
@@ -726,7 +760,7 @@ pub(super) async fn execute(
             "OMS-GAP-06: the live paper fill chain reached an OMS that is NOT dry-run — \
              refused; the chain only ever places paper orders"
         );
-        reject(&mut seq, "refused:not_dry_run".to_owned());
+        reject(&mut lead, &mut seq, "refused:not_dry_run".to_owned());
         return Placed::Done;
     }
     // `[contract_facts] entry_checks` (off by default): a new entry must match
@@ -735,12 +769,19 @@ pub(super) async fn execute(
     {
         Ok(expiry) => expiry,
         Err(reason) => {
-            reject(&mut seq, format!("refused:{reason}"));
+            reject(&mut lead, &mut seq, format!("refused:{reason}"));
             return Placed::Done;
         }
     };
+    if x.qty <= 0 {
+        reject(&mut lead, &mut seq, "refused:non_positive_qty".to_owned());
+        return Placed::Done;
+    }
     let lot = i64::from(x.lot_size.max(1));
-    let lots = i32::try_from(x.qty / lot).unwrap_or(i32::MAX);
+    // Overflow-safe ceil division for positive `x.qty`: sub-lot positive qty
+    // counts as 1 lot instead of truncating to 0 and bypassing risk checks.
+    let lots_i64 = (x.qty - 1) / lot + 1;
+    let lots = i32::try_from(lots_i64).unwrap_or(i32::MAX);
     let signed = match x.side {
         Side::Buy => lots,
         Side::Sell => lots.saturating_neg(),
@@ -754,7 +795,7 @@ pub(super) async fn execute(
         && let RiskCheck::Rejected { breach, .. } =
             risk.check_order_in_segment(x.security_id, x.segment, signed)
     {
-        reject(&mut seq, format!("risk:{breach:?}"));
+        reject(&mut lead, &mut seq, format!("risk:{breach:?}"));
         return Placed::Done;
     }
     let request = PlaceOrderRequest {
@@ -784,7 +825,7 @@ pub(super) async fn execute(
             if x.exit && place_refusal_rolls_over(&err) {
                 return Placed::RetryExit(format!("place_refused:{err}"));
             }
-            reject(&mut seq, format!("place_refused:{err}"));
+            reject(&mut lead, &mut seq, format!("place_refused:{err}"));
             return Placed::Done;
         }
     };
@@ -796,8 +837,11 @@ pub(super) async fn execute(
             "OMS-GAP-06: the live paper fill chain's order came back with a NON-PAPER id — \
              no fill is applied"
         );
-        reject(&mut seq, "refused:non_paper_id".to_owned());
+        reject(&mut lead, &mut seq, "refused:non_paper_id".to_owned());
         return Placed::Done;
+    }
+    if let Some(emit_lead) = lead.take() {
+        emit_lead();
     }
     if let [order_id] = order_ids.as_slice() {
         book_paper_order(
@@ -874,6 +918,7 @@ async fn book_paper_order(
     });
     let segment_code = x.segment.binary_code();
     let mut filled = 0i64;
+    let mut oms_filled = 0i64;
     if x.filled_qty > 0
         && let Some(order) = oms.order(order_id).cloned()
         && let Some(update) =
@@ -881,31 +926,31 @@ async fn book_paper_order(
     {
         match oms.handle_order_update(&update) {
             Ok(Some(fill)) => {
+                oms_filled = update.traded_qty;
                 let booked = apply_fill(risk, book, &fill, ctx.leg_pnl_tx.as_ref());
-                filled = update.traded_qty;
-                // A fill `apply_fill` refused never reached the fee books: the
-                // last fee there is another order's.
-                let charge = risk
-                    .charge_ledger()
-                    .filter(|_| booked)
-                    .and_then(|l| l.last_fill_paise());
-                // What the paper book holds after this fill, in shares.
-                let held = i64::from(risk.net_lots_for_in_segment(x.security_id, x.segment))
-                    .saturating_mul(i64::from(x.lot_size.max(1)));
-                emit(ctx, &x.base, LiveOrderEventKind::Fill, seq, |r| {
-                    paper_rows::fill_fill(r, order_id, x, filled);
-                    r.charges_paise = charge;
-                    crate::trade_diary::note_fill(r, x.exit, held);
-                });
+                if booked {
+                    filled = update.traded_qty;
+                    let charge = risk.charge_ledger().and_then(|l| l.last_fill_paise());
+                    // What the paper book holds after this fill, in shares.
+                    let held = i64::from(risk.net_lots_for_in_segment(x.security_id, x.segment))
+                        .saturating_mul(i64::from(x.lot_size.max(1)));
+                    emit(ctx, &x.base, LiveOrderEventKind::Fill, seq, |r| {
+                        paper_rows::fill_fill(r, order_id, x, filled);
+                        r.charges_paise = charge;
+                        crate::trade_diary::note_fill(r, x.exit, held);
+                    });
+                } else {
+                    reject(seq, "fill_not_booked".to_owned());
+                }
             }
             Ok(None) | Err(_) => {
                 reject(seq, "fill_not_applied".to_owned());
             }
         }
     }
-    if filled < x.qty {
-        let remainder = x.qty.saturating_sub(filled);
-        let why = paper_rows::remainder_reason(filled);
+    if oms_filled < x.qty {
+        let remainder = x.qty.saturating_sub(oms_filled);
+        let why = paper_rows::remainder_reason(oms_filled);
         // The OMS cancel runs the order book, budget, rate and circuit gates
         // before its dry-run arm, so several paper orders finishing together
         // can have the cancel refused. The remainder must never stay open (a
@@ -2747,5 +2792,62 @@ mod tests {
         ));
         drop(tx);
         assert!(recv_live_fill(&mut g).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_execute_with_lead_preserves_seq_order_and_emits_nothing_on_retry_exit() {
+        let (tx, mut rx) = mpsc::channel(32);
+        let ctx = ctx(tx.clone());
+        let mut oms = oms_with_rate(1);
+        let mut risk = RiskEngine::new(50.0, 100, 1_000_000.0);
+        let mut book = BookState::new();
+        risk.record_fill_in_segment(1, ExchangeSegment::NseEquity, 25, 100.0, 1);
+
+        let mut x = execution(25, 25);
+        x.security_id = 1;
+        x.segment = ExchangeSegment::NseEquity;
+        x.side = Side::Sell;
+        x.exit = true;
+        x.lot_size = 1;
+        x.base.event = LiveOrderEventKind::SquareOff;
+        x.base.seq = 0;
+        x.next_seq = 1;
+
+        // First call succeeds: lead (seq=0) emitted immediately before Sent(1), Ack(2), Fill(3).
+        let lead_row = x.base.clone();
+        let lead_tx = tx.clone();
+        let outcome = execute_with_lead(&mut oms, &mut risk, &mut book, &ctx, &x, move || {
+            let _ = lead_tx.try_send(lead_row);
+        })
+        .await;
+        assert_eq!(outcome, Placed::Done);
+        let mut events = Vec::new();
+        while let Ok(r) = rx.try_recv() {
+            events.push((r.seq, r.event));
+        }
+        assert_eq!(
+            events,
+            vec![
+                (0, LiveOrderEventKind::SquareOff),
+                (1, LiveOrderEventKind::Sent),
+                (2, LiveOrderEventKind::Ack),
+                (3, LiveOrderEventKind::Fill),
+            ]
+        );
+
+        // Second call within the 1/sec rate window hits RetryExit: emits NOTHING.
+        risk.record_fill_in_segment(1, ExchangeSegment::NseEquity, 25, 100.0, 1);
+        let lead_row2 = x.base.clone();
+        let lead_tx2 = tx.clone();
+        let retry_outcome =
+            execute_with_lead(&mut oms, &mut risk, &mut book, &ctx, &x, move || {
+                let _ = lead_tx2.try_send(lead_row2);
+            })
+            .await;
+        assert!(matches!(retry_outcome, Placed::RetryExit(_)));
+        assert!(
+            rx.try_recv().is_err(),
+            "RetryExit must emit neither lead SquareOff nor any order row"
+        );
     }
 }

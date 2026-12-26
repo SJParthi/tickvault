@@ -154,6 +154,9 @@ pub struct SpillReplayOutcome {
     /// The file a round stopped in because its in-session hold began while it
     /// ran (2026-12-24). What the round finished is kept; the rest waits.
     pub files_held_in_session: usize,
+    /// The file a round stopped in because QuestDB's WAL sink turned suspect
+    /// while it ran (DA-13b). What the round finished is kept; the rest waits.
+    pub files_held_sink_suspect: usize,
 }
 
 impl SpillReplayOutcome {
@@ -194,6 +197,9 @@ impl SpillReplayOutcome {
         self.files_held_in_session = self
             .files_held_in_session
             .saturating_add(other.files_held_in_session);
+        self.files_held_sink_suspect = self
+            .files_held_sink_suspect
+            .saturating_add(other.files_held_sink_suspect);
     }
 }
 
@@ -652,6 +658,25 @@ fn hold_has_begun(hold: ReplayHold, dir: &Path, view: &SpillSinkView) -> bool {
         )
 }
 
+/// PR12 bounded inter-chunk pacing interval (milliseconds) between consecutive
+/// HTTP POST chunks in live spill replay rounds so bulk backlog drains cannot
+/// saturate QuestDB's WAL/disk bandwidth.
+pub const REPLAY_INTER_CHUNK_PACE_MS: u64 = 100;
+
+/// Returns the inter-chunk sleep duration for chunk index `chunks_posted` in a
+/// replay round (`None` for the first chunk or non-live unit-test views). O(1).
+#[must_use]
+pub(crate) const fn inter_chunk_pace_duration(
+    live: bool,
+    chunks_posted: u64,
+) -> Option<std::time::Duration> {
+    if live && chunks_posted > 0 {
+        Some(std::time::Duration::from_millis(REPLAY_INTER_CHUNK_PACE_MS))
+    } else {
+        None
+    }
+}
+
 /// Start of the daily window in which the TICK spill is not replayed: 09:00
 /// IST, when tick capture starts. A boot at 08:30 still drains yesterday's
 /// leftover spill before the first live row.
@@ -673,11 +698,101 @@ pub const TICK_REPLAY_HOLD_END_SECS_OF_DAY_IST: u32 =
 pub const TICK_REPLAY_IN_SESSION_FREE_FLOOR_BYTES: u64 =
     2 * crate::tick_persistence::SPILL_SOFT_CEILING_FREE_RESERVE_BYTES;
 
-/// Whether `secs_of_day_ist` is inside the tick replay hold window. Pure. O(1).
+/// Pure calendar-aware tick replay hold window predicate for IST `(date, secs_of_day_ist)`.
+///
+/// - On a published Muhurat / special session window in force at `secs_of_day_ist`,
+///   holds tick replay for the duration of that window.
+/// - On a day whose special session replaces ordinary hours (`own_session_secs`),
+///   does not hold outside that special session.
+/// - On a regular trading day, holds during `[09:00, 15:45)` IST (plus the
+///   evening Muhurat persist window if the calendar lists unpublished Muhurat times).
+/// - On a closed NSE holiday or regular weekend, returns `false` so spill files
+///   can drain freely with zero live traffic competing.
+/// - When `calendar` is `None`, falls back to `[09:00, 15:45)` IST.
+///
+/// Pure, O(1).
+#[must_use]
+// WIRING-EXEMPT: explicit-calendar pure counterpart of tick_replay_window_at; production queries the installed calendar via tick_replay_window_at.
+pub fn tick_replay_window_on(
+    calendar: Option<&tickvault_common::trading_calendar::TradingCalendar>,
+    date: chrono::NaiveDate,
+    secs_of_day_ist: u32,
+) -> bool {
+    let in_regular = (TICK_REPLAY_HOLD_START_SECS_OF_DAY_IST..TICK_REPLAY_HOLD_END_SECS_OF_DAY_IST)
+        .contains(&secs_of_day_ist);
+    let in_default_muhurat = (tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
+        ..tickvault_common::constants::MUHURAT_PERSIST_END_SECS_OF_DAY_IST)
+        .contains(&secs_of_day_ist);
+    let Some(cal) = calendar else {
+        return in_regular;
+    };
+    if cal
+        .special_window_in_force(date, secs_of_day_ist)
+        .is_some_and(|(start, end)| (start..end).contains(&secs_of_day_ist))
+    {
+        return true;
+    }
+    if cal.own_session_secs(date).is_some() {
+        return false;
+    }
+    if cal.is_trading_day(date) {
+        return in_regular
+            || (cal.is_muhurat_trading_day(date)
+                && cal.muhurat_session_secs(date).is_none()
+                && in_default_muhurat);
+    }
+    cal.is_muhurat_trading_day(date)
+        && cal.muhurat_session_secs(date).is_none()
+        && in_default_muhurat
+}
+
+/// Whether `secs_of_day_ist` is inside the tick replay hold window, consulting
+/// the installed trading calendar for Muhurat sessions and NSE holidays/weekends
+/// (falling back safely to `[09:00, 15:45)` IST when no covering calendar is
+/// installed). O(1).
 #[must_use]
 pub fn tick_replay_window_at(secs_of_day_ist: u32) -> bool {
-    (TICK_REPLAY_HOLD_START_SECS_OF_DAY_IST..TICK_REPLAY_HOLD_END_SECS_OF_DAY_IST)
-        .contains(&secs_of_day_ist)
+    let in_regular = (TICK_REPLAY_HOLD_START_SECS_OF_DAY_IST..TICK_REPLAY_HOLD_END_SECS_OF_DAY_IST)
+        .contains(&secs_of_day_ist);
+    let in_default_muhurat = (tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
+        ..tickvault_common::constants::MUHURAT_PERSIST_END_SECS_OF_DAY_IST)
+        .contains(&secs_of_day_ist);
+    let Some(ist_secs) = chrono::Utc::now()
+        .timestamp()
+        .checked_add(tickvault_common::constants::IST_UTC_OFFSET_SECONDS_I64)
+    else {
+        return in_regular;
+    };
+    let Some(today_ist) = chrono::DateTime::from_timestamp(ist_secs, 0).map(|dt| dt.date_naive())
+    else {
+        return in_regular;
+    };
+    if tickvault_common::market_hours::installed_special_window_in_force(today_ist, secs_of_day_ist)
+        .is_some_and(|(start, end)| (start..end).contains(&secs_of_day_ist))
+    {
+        return true;
+    }
+    let ist_day =
+        u32::try_from(ist_secs.div_euclid(i64::from(tickvault_common::constants::SECONDS_PER_DAY)))
+            .ok();
+    if ist_day
+        .and_then(tickvault_common::market_hours::own_session_on_ist_day)
+        .is_some()
+    {
+        return false;
+    }
+    if let Some(day) = tickvault_common::market_hours::covered_calendar_session_day(today_ist) {
+        let unpublished_muhurat = day.muhurat_end_secs.is_some()
+            && tickvault_common::market_hours::installed_muhurat_session_secs(today_ist).is_none();
+        if day.trading {
+            return in_regular || (unpublished_muhurat && in_default_muhurat);
+        }
+        return unpublished_muhurat && in_default_muhurat;
+    }
+    let unpublished_muhurat =
+        tickvault_common::market_hours::installed_calendar_says_muhurat(today_ist) == Some(true)
+            && tickvault_common::market_hours::installed_muhurat_session_secs(today_ist).is_none();
+    in_regular || (unpublished_muhurat && in_default_muhurat)
 }
 
 /// Whether a tick replay round inside the window waits, given the spill
@@ -1714,8 +1829,25 @@ pub(crate) fn empty_drained_closed_file(
         .increment(1);
         return EmptyOutcome::Deferred;
     }
-    match std::fs::File::create(path) {
-        Ok(_) => {
+    let truncate_result = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = opts.open(path)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(std::io::Error::other(
+                "refusing to truncate non-regular spill file",
+            ));
+        }
+        file.set_len(0)?;
+        file.sync_all()
+    })();
+    match truncate_result {
+        Ok(()) => {
             forget_resume_offset(path);
             EmptyOutcome::Emptied
         }
@@ -2565,10 +2697,11 @@ pub(crate) async fn replay_spill_dir_quiesced(
     let floor_ist_nanos = floor_on_row_clock(view.market_data_floor_unix_nanos);
     // Ranges of below-floor lines in the current chunk; reused across chunks.
     let mut below_floor: Vec<std::ops::Range<usize>> = Vec::new();
-    // ONE buffer for the whole round, reused across files: a fixed cost per
-    // round rather than per file, and the thing that makes the peak resident
-    // size independent of how large any spill file has grown.
-    let mut buf = vec![0_u8; REPLAY_STREAM_BUFFER_BYTES];
+    // ONE buffer for the whole round, lazily allocated only when at least one
+    // non-empty spill file actually needs streaming (saves 64 MiB/5m of
+    // zero-fill when spill directories are empty or already drained).
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunks_posted: u64 = 0;
     // The writer appends to the file for the CURRENT hour, and `list_spill_files`
     // sorts by name (hour). Every entry, the LAST one included (PR DP-8,
     // 2026-11-06; before, the last was always live), is closed only when its
@@ -2578,6 +2711,9 @@ pub(crate) async fn replay_spill_dir_quiesced(
     // has no appender, so emptying it cannot destroy anything.
     let label = dir_label(dir);
     let files = list_spill_files(dir);
+    if files.is_empty() {
+        return outcome;
+    }
     let last_index = files.len().saturating_sub(1);
     // Audit K1: the streak of whole-file quarantines with the same status is
     // process-wide (`refusal_streak`); this only paces its probes.
@@ -2891,16 +3027,17 @@ pub(crate) async fn replay_spill_dir_quiesced(
         }
         // PR AA (owner Quote 51): a spill file holds rows of OLD hours, so
         // it is posted only while no archiver is copying and dropping one of
-        // them. Held from this file's first POST to its last acknowledgement
-        // (the end of this iteration). An archiver that does not finish
-        // within the bounded wait ends the round; the file is kept as it is
-        // and offered again next round.
-        let Some(_quiesce) = quiesce.shared(quiesce_wait).await else {
+        // them. Held across each POST and released across inter-chunk pacing
+        // sleeps so a waiting archiver is never blocked behind a sleep. An
+        // archiver that does not finish within the bounded wait ends the round;
+        // the file is kept as it is and offered again next round.
+        let Some(quiesce_guard) = quiesce.shared(quiesce_wait).await else {
             crate::archive_quiesce::note_quiesce_held(QuiesceWriter::SpillReplay);
             outcome.files_held_archive_quiesce =
                 outcome.files_held_archive_quiesce.saturating_add(1);
             return outcome;
         };
+        let mut quiesce_guard = Some(quiesce_guard);
         let mut handle = match std::fs::File::open(&path) {
             Ok(f) => f,
             Err(err) => {
@@ -2940,6 +3077,10 @@ pub(crate) async fn replay_spill_dir_quiesced(
         let mut kept_refused = false;
         // The in-session hold began while this round was running.
         let mut held_in_session = false;
+        // QuestDB's WAL sink turned suspect while this round was running (DA-13b).
+        let mut held_sink_suspect = false;
+        // The partition archiver claimed the quiesce lock during a pacing sleep.
+        let mut held_archive_quiesce = false;
         let mut deferred_quarantine: Option<DeferredQuarantineReason> = None;
         let mut over_long_line = false;
         // The gated table that held this file (2026-11-07, `ilp_table_gate`).
@@ -2955,6 +3096,9 @@ pub(crate) async fn replay_spill_dir_quiesced(
         // whole across a read boundary: a chunk boundary landing mid-line
         // hands QuestDB half a row and starts the next body with the other
         // half, corrupting TWO rows rather than splitting one.
+        if buf.is_empty() {
+            buf.resize(REPLAY_STREAM_BUFFER_BYTES, 0);
+        }
         let mut carry: usize = 0;
         let mut eof = false;
         'file: while !eof || carry > 0 {
@@ -3138,6 +3282,10 @@ pub(crate) async fn replay_spill_dir_quiesced(
             }
             let carried = filled.saturating_sub(cut);
             for range in ilp_chunk_ranges(&buf[..cut], REPLAY_MAX_CHUNK_BYTES) {
+                if fresh_sink_view(view).suspect {
+                    held_sink_suspect = true;
+                    break 'file;
+                }
                 if hold_began() {
                     held_in_session = true;
                     break 'file;
@@ -3368,6 +3516,31 @@ pub(crate) async fn replay_spill_dir_quiesced(
                     accepted = accepted.saturating_add(len);
                     continue;
                 }
+                // PR12 rate cap: space consecutive chunks in live replay rounds
+                // so draining a multi-GB backlog cannot saturate QuestDB disk I/O.
+                // Release the archive quiesce shared guard across the sleep so a
+                // waiting archiver can proceed immediately without waiting out
+                // the pace timer.
+                if let Some(pace) = inter_chunk_pace_duration(view.live, chunks_posted) {
+                    quiesce_guard = None;
+                    tokio::time::sleep(pace).await;
+                    match quiesce.shared(quiesce_wait).await {
+                        Some(g) => quiesce_guard = Some(g),
+                        None => {
+                            held_archive_quiesce = true;
+                            break 'file;
+                        }
+                    }
+                    if fresh_sink_view(view).suspect {
+                        held_sink_suspect = true;
+                        break 'file;
+                    }
+                    if hold_began() {
+                        held_in_session = true;
+                        break 'file;
+                    }
+                }
+                chunks_posted = chunks_posted.saturating_add(1);
                 // `Bytes` so line isolation below can re-POST slices of the
                 // same chunk without copying it (a refcount clone, O(1)).
                 let chunk = bytes::Bytes::from(chunk);
@@ -3884,6 +4057,7 @@ pub(crate) async fn replay_spill_dir_quiesced(
             // file is usually intact and just needs to be attempted.
             continue;
         }
+        drop(quiesce_guard);
         let post = fresh_sink_view(view);
         if !post.suspect && post.suspect_episodes == file_pre_ep {
             if is_held_cas_file {
@@ -3925,6 +4099,35 @@ pub(crate) async fn replay_spill_dir_quiesced(
         // then no recovery and is not reported as one (2026-10-13 (DA-13b
         // review)).
         let landed = accepted.saturating_sub(refused_bytes);
+        if held_archive_quiesce {
+            if accepted > 0 {
+                record_resume_offset(&path, drained_to);
+                outcome.bytes_replayed = outcome.bytes_replayed.saturating_add(landed);
+                metrics::counter!("tv_tick_spill_replayed_bytes_total").increment(landed);
+            }
+            crate::archive_quiesce::note_quiesce_held(QuiesceWriter::SpillReplay);
+            outcome.files_held_archive_quiesce =
+                outcome.files_held_archive_quiesce.saturating_add(1);
+            return outcome;
+        }
+        if held_sink_suspect {
+            // DA-13b: WAL sink turned suspect mid-file — keep what this round
+            // finished and end the round under `reason = "sink_suspect"`, never
+            // mislabeling it `reason = "in_session"`.
+            if accepted > 0 {
+                record_resume_offset(&path, drained_to);
+                outcome.bytes_replayed = outcome.bytes_replayed.saturating_add(landed);
+                metrics::counter!("tv_tick_spill_replayed_bytes_total").increment(landed);
+            }
+            metrics::counter!(
+                SPILL_REPLAY_HELD_COUNTER,
+                "dir" => label,
+                "reason" => "sink_suspect"
+            )
+            .increment(1);
+            outcome.files_held_sink_suspect = outcome.files_held_sink_suspect.saturating_add(1);
+            return outcome;
+        }
         if held_in_session {
             // Held, not failed: keep what this round finished, exactly as the
             // held-table arm below does, and end the round.
@@ -4423,6 +4626,7 @@ async fn run_replay_loop(dir: PathBuf, url: String, require_upload: bool, policy
                     && outcome.files_failed == 0
                     && outcome.files_held_archive_quiesce == 0
                     && outcome.files_held_in_session == 0
+                    && outcome.files_held_sink_suspect == 0
                 {
                     let framed_view = SpillSinkView::current();
                     if !framed_view.suspect {
@@ -4440,7 +4644,10 @@ async fn run_replay_loop(dir: PathBuf, url: String, require_upload: bool, policy
                 // on the tick spill loop (zero new threads, zero edits to main.rs)
                 // with a fresh `SpillSinkView::current()` so a long `replay_spill_dir`
                 // pass never feeds a stale suspicion view or episode count into CAS DLQ.
-                if !framed_depth && outcome.files_held_in_session == 0 {
+                if !framed_depth
+                    && outcome.files_held_in_session == 0
+                    && outcome.files_held_sink_suspect == 0
+                {
                     let cas_view = SpillSinkView::current();
                     let cas_replayed = runtime.block_on(crate::cas_dlq::replay_cas_dlq_dir(
                         &round_dir,
@@ -4493,6 +4700,7 @@ async fn run_replay_loop(dir: PathBuf, url: String, require_upload: bool, policy
             || outcome.files_held_archive_quiesce > 0
             || outcome.files_kept_refused > 0
             || outcome.files_held_in_session > 0
+            || outcome.files_held_sink_suspect > 0
         {
             info!(
                 files_replayed = outcome.files_replayed,
@@ -4500,6 +4708,7 @@ async fn run_replay_loop(dir: PathBuf, url: String, require_upload: bool, policy
                 files_held_archive_quiesce = outcome.files_held_archive_quiesce,
                 files_kept_refused = outcome.files_kept_refused,
                 files_held_in_session = outcome.files_held_in_session,
+                files_held_sink_suspect = outcome.files_held_sink_suspect,
                 bytes_replayed = outcome.bytes_replayed,
                 "tick spill drain round complete"
             );
@@ -9291,6 +9500,197 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
             b"existing-line\n",
             "earlier side-file target must be rolled back to its pre-append length"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_tick_replay_window_on_and_inter_chunk_pace_duration() {
+        use chrono::NaiveDate;
+        use tickvault_common::config::{MuhuratTradingEntry, NseHolidayEntry, TradingConfig};
+        use tickvault_common::constants::{
+            MUHURAT_PERSIST_END_SECS_OF_DAY_IST, MUHURAT_PERSIST_START_SECS_OF_DAY_IST,
+        };
+        use tickvault_common::trading_calendar::TradingCalendar;
+
+        // inter_chunk_pace_duration: live=true with chunks_posted > 0 paces; 0 or !live does not.
+        assert_eq!(inter_chunk_pace_duration(false, 0), None);
+        assert_eq!(inter_chunk_pace_duration(false, 1), None);
+        assert_eq!(inter_chunk_pace_duration(true, 0), None);
+        assert_eq!(
+            inter_chunk_pace_duration(true, 1),
+            Some(std::time::Duration::from_millis(REPLAY_INTER_CHUNK_PACE_MS))
+        );
+        assert_eq!(
+            inter_chunk_pace_duration(true, 5),
+            Some(std::time::Duration::from_millis(REPLAY_INTER_CHUNK_PACE_MS))
+        );
+
+        let cfg = TradingConfig {
+            market_open_time: "09:00:00".to_owned(),
+            market_close_time: "15:30:00".to_owned(),
+            order_cutoff_time: "15:29:00".to_owned(),
+            data_collection_start: "09:00:00".to_owned(),
+            data_collection_end: "16:00:00".to_owned(),
+            timezone: "Asia/Kolkata".to_owned(),
+            max_orders_per_second: 10,
+            nse_holidays: vec![NseHolidayEntry {
+                date: "2026-10-02".to_owned(),
+                name: "Gandhi Jayanti".to_owned(),
+            }],
+            muhurat_trading_dates: vec![
+                MuhuratTradingEntry {
+                    date: "2026-11-08".to_owned(),
+                    name: "Published Muhurat".to_owned(),
+                    session_start_ist: "18:00".to_owned(),
+                    session_end_ist: "19:15".to_owned(),
+                },
+                MuhuratTradingEntry {
+                    date: "2026-11-15".to_owned(),
+                    name: "Unpublished Muhurat Weekend".to_owned(),
+                    session_start_ist: String::new(),
+                    session_end_ist: String::new(),
+                },
+                MuhuratTradingEntry {
+                    date: "2026-11-10".to_owned(),
+                    name: "Unpublished Muhurat Weekday".to_owned(),
+                    session_start_ist: String::new(),
+                    session_end_ist: String::new(),
+                },
+            ],
+            nse_mock_trading_dates: Vec::new(),
+        };
+        let cal = TradingCalendar::from_config(&cfg).expect("calendar");
+
+        let tuesday = NaiveDate::from_ymd_opt(2026, 10, 6).expect("date");
+        assert!(tick_replay_window_on(None, tuesday, 10 * 3600));
+        assert!(!tick_replay_window_on(None, tuesday, 18 * 3600));
+
+        assert!(tick_replay_window_on(Some(&cal), tuesday, 10 * 3600));
+        assert!(!tick_replay_window_on(Some(&cal), tuesday, 8 * 3600));
+        assert!(!tick_replay_window_on(Some(&cal), tuesday, 16 * 3600));
+
+        let holiday = NaiveDate::from_ymd_opt(2026, 10, 2).expect("date");
+        assert!(!tick_replay_window_on(Some(&cal), holiday, 11 * 3600));
+
+        let saturday = NaiveDate::from_ymd_opt(2026, 10, 3).expect("date");
+        assert!(!tick_replay_window_on(Some(&cal), saturday, 11 * 3600));
+
+        let muhurat_pub = NaiveDate::from_ymd_opt(2026, 11, 8).expect("date");
+        assert!(tick_replay_window_on(
+            Some(&cal),
+            muhurat_pub,
+            18 * 3600 + 30 * 60
+        ));
+        assert!(!tick_replay_window_on(Some(&cal), muhurat_pub, 11 * 3600));
+        assert!(!tick_replay_window_on(Some(&cal), muhurat_pub, 20 * 3600));
+
+        let muhurat_unpub_wknd = NaiveDate::from_ymd_opt(2026, 11, 15).expect("date");
+        assert!(!tick_replay_window_on(
+            Some(&cal),
+            muhurat_unpub_wknd,
+            11 * 3600
+        ));
+        assert!(tick_replay_window_on(
+            Some(&cal),
+            muhurat_unpub_wknd,
+            MUHURAT_PERSIST_START_SECS_OF_DAY_IST + 60,
+        ));
+        assert!(!tick_replay_window_on(
+            Some(&cal),
+            muhurat_unpub_wknd,
+            MUHURAT_PERSIST_END_SECS_OF_DAY_IST + 60,
+        ));
+
+        let muhurat_unpub_wkdy = NaiveDate::from_ymd_opt(2026, 11, 10).expect("date");
+        assert!(tick_replay_window_on(
+            Some(&cal),
+            muhurat_unpub_wkdy,
+            10 * 3600
+        ));
+        assert!(tick_replay_window_on(
+            Some(&cal),
+            muhurat_unpub_wkdy,
+            MUHURAT_PERSIST_START_SECS_OF_DAY_IST + 60,
+        ));
+
+        // Exercise live clock wrapper as well.
+        let _ = tick_replay_window_at(10 * 3600);
+        let _ = tick_replay_window_at(20 * 3600);
+    }
+
+    #[tokio::test]
+    async fn test_suspect_pause_distinct_from_in_session_and_non_regular_empty_refused() {
+        let dir = temp_dir("suspect-and-nonreg");
+        let path = dir.join("ticks-dhan-1.ilp");
+        let payload = "ticks,sym=A p=1i 1\n";
+        std::fs::write(&path, payload).expect("write spill");
+
+        let client = crate::http_client::build_probe_client(5).expect("client");
+        let quiesce = ArchiveQuiesce::new();
+        let wait = std::time::Duration::from_millis(50);
+        let mut view = test_spill_view();
+        view.suspect = true;
+
+        let out = replay_spill_dir_quiesced(
+            &dir,
+            "http://127.0.0.1:9/write",
+            &client,
+            &view,
+            &quiesce,
+            wait,
+            || false,
+        )
+        .await;
+        assert_eq!(out.files_held_sink_suspect, 1);
+        assert_eq!(
+            out.files_held_in_session, 0,
+            "WAL-suspect pause must not be mislabeled as in_session"
+        );
+        assert_eq!(out.files_failed, 0);
+        assert_eq!(out.bytes_replayed, 0);
+        assert_eq!(std::fs::read_to_string(&path).expect("intact"), payload);
+
+        let mut merged = SpillReplayOutcome {
+            files_held_sink_suspect: 2,
+            ..SpillReplayOutcome::default()
+        };
+        merged.absorb(out);
+        assert_eq!(merged.files_held_sink_suspect, 3);
+
+        // Clean view for empty_drained_closed_file regular vs non-regular checks.
+        let clean = test_spill_view();
+        assert!(matches!(
+            empty_drained_closed_file(&path, &clean, "ticks"),
+            EmptyOutcome::Emptied
+        ));
+        assert_eq!(std::fs::metadata(&path).expect("meta").len(), 0);
+
+        #[cfg(unix)]
+        {
+            // Character device (/dev/null) opens with O_WRONLY | O_NOFOLLOW | O_NONBLOCK
+            // without truncating and is refused by the `is_file()` descriptor check.
+            let dev_null = Path::new("/dev/null");
+            assert!(matches!(
+                empty_drained_closed_file(dev_null, &clean, "ticks"),
+                EmptyOutcome::Failed
+            ));
+
+            // Symlink to a regular file is refused by O_NOFOLLOW without truncating target.
+            let victim = dir.join("victim.ilp");
+            std::fs::write(&victim, b"precious-rows\n").expect("seed victim");
+            let link = dir.join("ticks-dhan-2.ilp");
+            std::os::unix::fs::symlink(&victim, &link).expect("symlink");
+            assert!(matches!(
+                empty_drained_closed_file(&link, &clean, "ticks"),
+                EmptyOutcome::Failed
+            ));
+            assert_eq!(
+                std::fs::read(&victim).expect("victim intact"),
+                b"precious-rows\n",
+                "symlink target must never be truncated"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

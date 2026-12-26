@@ -551,14 +551,18 @@ pub(super) fn apply_verify_fill_mutation(
                 order.record_booked_baseline(Some(&fill), prev_booked);
                 pending_fills.push(fill);
                 (true, false)
-            } else if *avg_price > 0.0
+            } else if avg_price.is_finite()
+                && *avg_price > 0.0
                 && !crate::oms::reconciliation::prices_equal_within_paise(
                     order.avg_traded_price,
                     *avg_price,
                 )
             {
                 order.avg_traded_price = *avg_price;
-                order.clear_booked_baseline();
+                let lot_i64 = i64::from(order.lot_size.max(1));
+                if order.traded_qty <= 0 || order.traded_qty % lot_i64 == 0 {
+                    order.clear_booked_baseline();
+                }
                 (true, false)
             } else {
                 (false, false)
@@ -682,6 +686,25 @@ pub(super) fn apply_verify_fill_mutation(
     }
 }
 
+/// Keeps the OMS snapshot mirror `booked_baselines` aligned with `OrderBook`'s
+/// sparse booked-fill baseline. Zero heap allocations on lot-aligned fills.
+pub(super) fn sync_booked_baseline(
+    mirror: &mut std::collections::HashMap<String, (i64, f64), ahash::RandomState>,
+    order: &super::order_book::OrderMut<'_, '_>,
+) {
+    let lot_i64 = i64::from(order.lot_size.max(1));
+    if order.is_terminal() || order.traded_qty <= 0 || order.traded_qty % lot_i64 == 0 {
+        mirror.remove(order.order_id.as_str());
+    } else {
+        let baseline = order.booked_baseline();
+        if let Some(entry) = mirror.get_mut(order.order_id.as_str()) {
+            *entry = baseline;
+        } else {
+            mirror.insert(order.order_id.clone(), baseline);
+        }
+    }
+}
+
 /// Computes the incremental slice fill price from cumulative broker VWAPs.
 ///
 /// Rejects non-finite or non-positive `wire_avg_price` outright (`None`).
@@ -786,9 +809,9 @@ pub(super) fn validate_modify_qty_against_order(
 }
 
 /// Validates a super-order leg modify against the stored super-order and
-/// tracked entry state: `quantity > traded_qty`, lot-size multiple,
-/// `trailing_jump < trail_span`, and cross-leg target/SL price ordering vs
-/// stored `entry_price` and sibling leg price.
+/// tracked entry state: `quantity > traded_qty`, lot-size multiple, finite
+/// prices/spans (rejecting `NaN`/`±Inf`), `trailing_jump < trail_span`, and
+/// cross-leg target/SL price ordering vs stored `entry_price` and sibling leg price.
 // APPROVED: explicit scalar arguments avoid allocating a wrapper struct on validation path.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn validate_super_leg_modify_against_state(
@@ -802,7 +825,22 @@ pub(super) fn validate_super_leg_modify_against_state(
     tracked_lot_size: u32,
 ) -> Result<(), OmsError> {
     use tickvault_common::order_types::{OrderType, TransactionType};
+    let require_positive_finite = |label: &str, v: f64| -> Result<(), OmsError> {
+        if !v.is_finite() || v <= 0.0 {
+            return Err(OmsError::RiskRejected {
+                reason: format!("super order {label} must be finite and positive, got {v}"),
+            });
+        }
+        Ok(())
+    };
     let check_trail = |trailing_jump: f64, span: f64| -> Result<(), OmsError> {
+        if !trailing_jump.is_finite() || trailing_jump < 0.0 || !span.is_finite() {
+            return Err(OmsError::RiskRejected {
+                reason: format!(
+                    "super order modify trailingJump ({trailing_jump}) and span ({span}) must be finite"
+                ),
+            });
+        }
         if trailing_jump != 0.0 && trailing_jump >= span {
             return Err(OmsError::RiskRejected {
                 reason: format!(
@@ -812,6 +850,13 @@ pub(super) fn validate_super_leg_modify_against_state(
         }
         Ok(())
     };
+    if !stored_entry_price.is_finite() || stored_entry_price < 0.0 {
+        return Err(OmsError::RiskRejected {
+            reason: format!(
+                "stored super order entry price must be finite and non-negative, got {stored_entry_price}"
+            ),
+        });
+    }
     match modify {
         super::ModifySuperOrderLeg::Entry {
             order_type,
@@ -821,6 +866,13 @@ pub(super) fn validate_super_leg_modify_against_state(
             stop_loss_price,
             trailing_jump,
         } => {
+            if !price.is_finite() || *price < 0.0 {
+                return Err(OmsError::RiskRejected {
+                    reason: format!("super order entry price must be finite, got {price}"),
+                });
+            }
+            require_positive_finite("targetPrice", *target_price)?;
+            require_positive_finite("stopLossPrice", *stop_loss_price)?;
             validate_modify_qty_against_order(*quantity, tracked_traded_qty, tracked_lot_size)?;
             match order_type {
                 OrderType::Limit => {
@@ -858,6 +910,8 @@ pub(super) fn validate_super_leg_modify_against_state(
             check_trail(*trailing_jump, trail_span)
         }
         super::ModifySuperOrderLeg::Target { target_price } => {
+            require_positive_finite("targetPrice", *target_price)?;
+            require_positive_finite("storedStopLossPrice", stored_stop_loss_price)?;
             if stored_entry_price > 0.0 {
                 super::validate_super_order_prices(
                     transaction_type.as_str(),
@@ -894,6 +948,8 @@ pub(super) fn validate_super_leg_modify_against_state(
             stop_loss_price,
             trailing_jump,
         } => {
+            require_positive_finite("stopLossPrice", *stop_loss_price)?;
+            require_positive_finite("storedTargetPrice", stored_target_price)?;
             if stored_entry_price > 0.0 {
                 super::validate_super_order_prices(
                     transaction_type.as_str(),
@@ -1673,7 +1729,9 @@ mod tests {
             assert!(!flagged);
             assert_eq!(g.booked_baseline(), (50, 100.0));
 
-            // Half-paise+ price revision (120.05) mutates avg_traded_price AND clears booked baseline.
+            // Half-paise+ price revision (120.05) on a sub-lot remainder (80 % 50 != 0)
+            // mutates avg_traded_price while PRESERVING booked_baseline (50, 100.0) so
+            // subsequent lot completion still prices the carried 30-share sub-lot cleanly.
             let verdict2 = ExecutionVerdict::Filled {
                 traded_qty: 80,
                 avg_price: 120.05,
@@ -1683,7 +1741,21 @@ mod tests {
             assert!(mutated2);
             assert!(!flagged2);
             assert!((g.avg_traded_price - 120.05).abs() < 1e-9);
-            assert_eq!(g.booked_baseline(), (50, 120.05));
+            assert_eq!(g.booked_baseline(), (50, 100.0));
+
+            // Once lot-aligned (100 % 50 == 0), a half-paise+ revision DOES clear booked_baseline.
+            g.traded_qty = 100;
+            g.avg_traded_price = 120.05;
+            let verdict3 = ExecutionVerdict::Filled {
+                traded_qty: 100,
+                avg_price: 120.20,
+            };
+            let (mutated3, flagged3) =
+                apply_verify_fill_mutation(&mut g, &verdict3, Some(100), Some(120.20), &mut fills);
+            assert!(mutated3);
+            assert!(!flagged3);
+            assert!((g.avg_traded_price - 120.20).abs() < 1e-9);
+            assert_eq!(g.booked_baseline(), (100, 120.20));
         }
     }
 
@@ -2218,5 +2290,371 @@ mod tests {
             "duplicate broker orderId must be deduplicated"
         );
         server.abort();
+    }
+
+    #[test]
+    fn test_sync_booked_baseline_tracks_sublot_and_clears_aligned_or_terminal() {
+        use super::super::order_book::OrderBook;
+        use crate::oms::types::ManagedOrder;
+        use std::collections::HashMap;
+        use tickvault_common::order_types::{
+            OrderType, OrderValidity, ProductType, TransactionType,
+        };
+        use tickvault_common::types::ExchangeSegment;
+
+        let mut book = OrderBook::with_capacity(4);
+        let mut mirror: HashMap<String, (i64, f64), ahash::RandomState> =
+            HashMap::with_capacity_and_hasher(0, ahash::RandomState::new());
+        let ord = ManagedOrder {
+            order_id: "SYNC-1".to_owned(),
+            correlation_id: "c-sync-1".to_owned(),
+            security_id: 50001,
+            exchange_segment: ExchangeSegment::NseFno,
+            transaction_type: TransactionType::Buy,
+            order_type: OrderType::Limit,
+            product_type: ProductType::Intraday,
+            validity: OrderValidity::Day,
+            quantity: 150,
+            price: 100.0,
+            trigger_price: 0.0,
+            status: OrderStatus::PartTraded,
+            traded_qty: 0,
+            avg_traded_price: 0.0,
+            lot_size: 75,
+            created_at_us: 1,
+            updated_at_us: 1,
+            needs_reconciliation: false,
+            modification_count: 0,
+        };
+        book.insert("SYNC-1".to_owned(), ord);
+        {
+            let mut g = book.get_mut("SYNC-1").expect("present");
+            g.traded_qty = 100; // 75 booked + 25 sub-lot carry
+            g.avg_traded_price = 120.0;
+            g.record_booked_baseline(None, (75, 100.0));
+            sync_booked_baseline(&mut mirror, &g);
+            assert_eq!(mirror.get("SYNC-1").copied(), Some((75, 100.0)));
+
+            // Lot-aligned removes mirror entry.
+            g.traded_qty = 150;
+            g.clear_booked_baseline();
+            sync_booked_baseline(&mut mirror, &g);
+            assert!(!mirror.contains_key("SYNC-1"));
+        }
+    }
+
+    #[test]
+    fn test_validate_super_leg_modify_entry_market_and_limit_boundaries() {
+        use crate::oms::types::ModifySuperOrderLeg;
+        use tickvault_common::order_types::{OrderType, TransactionType};
+
+        let check = |tx: TransactionType,
+                     order_type: OrderType,
+                     price: f64,
+                     target_price: f64,
+                     stop_loss_price: f64,
+                     trailing_jump: f64| {
+            validate_super_leg_modify_against_state(
+                &ModifySuperOrderLeg::Entry {
+                    order_type,
+                    quantity: 150,
+                    price,
+                    target_price,
+                    stop_loss_price,
+                    trailing_jump,
+                },
+                tx,
+                0.0,
+                130.0,
+                80.0,
+                0.0,
+                75,
+                75,
+            )
+        };
+
+        // BUY Market: price=0.0 allowed; target > sl required; trail span = |target - sl| = 30.0
+        // (distinct from |price - sl| = 90.0 and target + sl = 210.0).
+        assert!(
+            check(
+                TransactionType::Buy,
+                OrderType::Market,
+                0.0,
+                120.0,
+                90.0,
+                0.0
+            )
+            .is_ok()
+        );
+        assert!(
+            check(
+                TransactionType::Buy,
+                OrderType::Market,
+                0.0,
+                120.0,
+                90.0,
+                29.99
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            check(
+                TransactionType::Buy,
+                OrderType::Market,
+                0.0,
+                120.0,
+                90.0,
+                30.0
+            ),
+            Err(OmsError::RiskRejected { .. })
+        ));
+        assert!(matches!(
+            check(
+                TransactionType::Buy,
+                OrderType::Market,
+                0.0,
+                90.0,
+                90.0,
+                0.0
+            ),
+            Err(OmsError::RiskRejected { .. })
+        ));
+        assert!(matches!(
+            check(
+                TransactionType::Buy,
+                OrderType::Market,
+                0.0,
+                80.0,
+                90.0,
+                0.0
+            ),
+            Err(OmsError::RiskRejected { .. })
+        ));
+
+        // SELL Market: target < sl required; trail span = |target - sl| = 30.0
+        // (negative target - sl = -30.0 kills missing .abs(), |price - sl| = 110.0 kills wrong branch).
+        assert!(
+            check(
+                TransactionType::Sell,
+                OrderType::Market,
+                0.0,
+                80.0,
+                110.0,
+                0.0
+            )
+            .is_ok()
+        );
+        assert!(
+            check(
+                TransactionType::Sell,
+                OrderType::Market,
+                0.0,
+                80.0,
+                110.0,
+                29.99
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            check(
+                TransactionType::Sell,
+                OrderType::Market,
+                0.0,
+                80.0,
+                110.0,
+                30.0
+            ),
+            Err(OmsError::RiskRejected { .. })
+        ));
+        assert!(matches!(
+            check(
+                TransactionType::Sell,
+                OrderType::Market,
+                0.0,
+                110.0,
+                110.0,
+                0.0
+            ),
+            Err(OmsError::RiskRejected { .. })
+        ));
+        assert!(matches!(
+            check(
+                TransactionType::Sell,
+                OrderType::Market,
+                0.0,
+                120.0,
+                110.0,
+                0.0
+            ),
+            Err(OmsError::RiskRejected { .. })
+        ));
+
+        // BUY Limit: target > price > sl; trail span = |price - sl| = 20.0
+        // (distinct from |target - sl| = 70.0 and price + sl = 180.0).
+        assert!(
+            check(
+                TransactionType::Buy,
+                OrderType::Limit,
+                100.0,
+                150.0,
+                80.0,
+                0.0
+            )
+            .is_ok()
+        );
+        assert!(
+            check(
+                TransactionType::Buy,
+                OrderType::Limit,
+                100.0,
+                150.0,
+                80.0,
+                19.99
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            check(
+                TransactionType::Buy,
+                OrderType::Limit,
+                100.0,
+                150.0,
+                80.0,
+                20.0
+            ),
+            Err(OmsError::RiskRejected { .. })
+        ));
+        assert!(matches!(
+            check(
+                TransactionType::Buy,
+                OrderType::Limit,
+                100.0,
+                100.0,
+                80.0,
+                5.0
+            ),
+            Err(OmsError::RiskRejected { .. })
+        ));
+        assert!(matches!(
+            check(
+                TransactionType::Buy,
+                OrderType::Limit,
+                100.0,
+                150.0,
+                100.0,
+                5.0
+            ),
+            Err(OmsError::RiskRejected { .. })
+        ));
+
+        // SELL Limit: target < price < sl; trail span = |price - sl| = 20.0
+        // (negative price - sl = -20.0 kills missing .abs(), |target - sl| = 70.0 kills wrong branch).
+        assert!(
+            check(
+                TransactionType::Sell,
+                OrderType::Limit,
+                100.0,
+                50.0,
+                120.0,
+                0.0
+            )
+            .is_ok()
+        );
+        assert!(
+            check(
+                TransactionType::Sell,
+                OrderType::Limit,
+                100.0,
+                50.0,
+                120.0,
+                19.99
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            check(
+                TransactionType::Sell,
+                OrderType::Limit,
+                100.0,
+                50.0,
+                120.0,
+                20.0
+            ),
+            Err(OmsError::RiskRejected { .. })
+        ));
+        assert!(matches!(
+            check(
+                TransactionType::Sell,
+                OrderType::Limit,
+                100.0,
+                100.0,
+                120.0,
+                5.0
+            ),
+            Err(OmsError::RiskRejected { .. })
+        ));
+        assert!(matches!(
+            check(
+                TransactionType::Sell,
+                OrderType::Limit,
+                100.0,
+                50.0,
+                100.0,
+                5.0
+            ),
+            Err(OmsError::RiskRejected { .. })
+        ));
+
+        // Non-finite / negative entry price, target, SL, and trailing_jump rejected.
+        for bad_price in [-0.01, f64::NAN, f64::INFINITY] {
+            assert!(matches!(
+                check(
+                    TransactionType::Buy,
+                    OrderType::Market,
+                    bad_price,
+                    120.0,
+                    90.0,
+                    0.0
+                ),
+                Err(OmsError::RiskRejected { .. })
+            ));
+        }
+        for bad_leg in [0.0, -1.0, f64::NAN] {
+            assert!(matches!(
+                check(
+                    TransactionType::Buy,
+                    OrderType::Market,
+                    0.0,
+                    bad_leg,
+                    90.0,
+                    0.0
+                ),
+                Err(OmsError::RiskRejected { .. })
+            ));
+            assert!(matches!(
+                check(
+                    TransactionType::Buy,
+                    OrderType::Market,
+                    0.0,
+                    120.0,
+                    bad_leg,
+                    0.0
+                ),
+                Err(OmsError::RiskRejected { .. })
+            ));
+        }
+        for bad_trail in [-0.01, f64::NAN, f64::INFINITY] {
+            assert!(matches!(
+                check(
+                    TransactionType::Buy,
+                    OrderType::Market,
+                    0.0,
+                    120.0,
+                    90.0,
+                    bad_trail
+                ),
+                Err(OmsError::RiskRejected { .. })
+            ));
+        }
     }
 }

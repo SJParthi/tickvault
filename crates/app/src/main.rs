@@ -2871,7 +2871,9 @@ async fn async_main() -> Result<()> {
             // Skip the immediate first tick, matching the previous behaviour.
             std::thread::sleep(period);
             loop {
-                if infra::check_tokio_watchdog_fresh(watchdog_epoch, &tokio_beat) {
+                if infra::check_tokio_watchdog_fresh(watchdog_epoch, &tokio_beat)
+                    && infra::check_drain_watchdog_fresh()
+                {
                     infra::notify_systemd_watchdog();
                 }
                 std::thread::sleep(period);
@@ -5386,6 +5388,7 @@ const _: () = assert!(
 const fn tickvault_app_shutdown_grace() -> u64 {
     tickvault_app::dhan_feed_stack::OFFLOAD_SHUTDOWN_GRACE_SECS
         + tickvault_app::dhan_feed_stack::SHUTDOWN_RING_TAIL_BUDGET_SECS
+        + tickvault_app::drain_thread::DRAIN_THREAD_TEARDOWN_BUDGET_SECS
 }
 
 async fn run_process_runloop(

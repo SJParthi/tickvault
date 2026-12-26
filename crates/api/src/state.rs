@@ -391,6 +391,9 @@ struct AppStateInner {
     /// TTL cache for the `/api/stats` response body (2026-07-09 audit
     /// hardening — public-funnel DoS/DB-load surface). Single slot, 5s TTL.
     stats_cache: crate::response_cache::SingleSlotTtlCache,
+    /// Single-flight lock for `/api/stats` cache misses, so concurrent misses
+    /// run one pass per `SharedAppState` instead of contending globally.
+    stats_refresh: tokio::sync::Mutex<()>,
     /// TTL cache for `/api/quote/{security_id}` 200 bodies. Per-(SID, segment), 1s TTL,
     /// hard entry cap; the handler caches ONLY 200 responses so garbage
     /// attacker-chosen security_ids can never grow the map.
@@ -398,6 +401,9 @@ struct AppStateInner {
     /// TTL cache for the `/api/board/data` response body (2026-07-09
     /// follow-up). Single slot, 2s TTL — see [`BOARD_CACHE_TTL_SECS`].
     board_cache: crate::response_cache::SingleSlotTtlCache,
+    /// Single-flight lock for `/api/board/data` cache misses, so concurrent misses
+    /// run one pass per `SharedAppState` instead of contending globally.
+    board_refresh: tokio::sync::Mutex<()>,
     /// TTL cache for the `/api/debug/speed-health` body. Single slot, 5 s TTL.
     speed_health_cache: crate::response_cache::SingleSlotTtlCache,
     /// Single-flight lock for a speed-health cache miss, so concurrent misses
@@ -487,6 +493,7 @@ impl SharedAppState {
                 stats_cache: crate::response_cache::SingleSlotTtlCache::new(
                     std::time::Duration::from_secs(STATS_CACHE_TTL_SECS),
                 ),
+                stats_refresh: tokio::sync::Mutex::new(()),
                 quote_cache: crate::response_cache::BoundedTtlCache::new(
                     std::time::Duration::from_secs(QUOTE_CACHE_TTL_SECS),
                     crate::response_cache::QUOTE_CACHE_MAX_ENTRIES,
@@ -494,6 +501,7 @@ impl SharedAppState {
                 board_cache: crate::response_cache::SingleSlotTtlCache::new(
                     std::time::Duration::from_secs(BOARD_CACHE_TTL_SECS),
                 ),
+                board_refresh: tokio::sync::Mutex::new(()),
                 speed_health_cache: crate::response_cache::SingleSlotTtlCache::new(
                     std::time::Duration::from_secs(SPEED_HEALTH_CACHE_TTL_SECS),
                 ),
@@ -558,6 +566,11 @@ impl SharedAppState {
         &self.inner.stats_cache
     }
 
+    /// Single-flight lock held during an `/api/stats` cache miss refresh.
+    pub fn stats_refresh(&self) -> &tokio::sync::Mutex<()> {
+        &self.inner.stats_refresh
+    }
+
     /// Returns the `/api/quote/{security_id}` TTL response cache
     /// (2026-07-09 hardening; only-200 bodies, bounded).
     // TEST-EXEMPT: trivial accessor; exercised by quote-handler cache tests.
@@ -570,6 +583,11 @@ impl SharedAppState {
     // TEST-EXEMPT: trivial accessor; exercised by the board-handler cache test.
     pub fn board_cache(&self) -> &crate::response_cache::SingleSlotTtlCache {
         &self.inner.board_cache
+    }
+
+    /// Single-flight lock held during a `/api/board/data` cache miss refresh.
+    pub fn board_refresh(&self) -> &tokio::sync::Mutex<()> {
+        &self.inner.board_refresh
     }
 
     /// Returns the `/api/debug/speed-health` TTL response cache (5 s).
@@ -1339,5 +1357,50 @@ mod tests {
             .build()
             .expect("shared questdb http client must build valid GET requests");
         assert_eq!(req.url().as_str(), "http://127.0.0.1:9000/exec");
+    }
+
+    #[test]
+    fn test_stats_refresh_and_board_refresh_are_per_state_and_shared_across_clones() {
+        let mk = || {
+            SharedAppState::new(
+                QuestDbConfig {
+                    host: "127.0.0.1".to_string(),
+                    http_port: 9000,
+                    pg_port: 8812,
+                    ilp_port: 9009,
+                },
+                test_dhan_config(),
+                test_instrument_config(),
+                test_health_status(),
+            )
+        };
+        let state_a = mk();
+        let state_a_clone = state_a.clone();
+        let state_b = mk();
+
+        assert!(std::ptr::eq(
+            state_a.stats_refresh(),
+            state_a_clone.stats_refresh()
+        ));
+        assert!(std::ptr::eq(
+            state_a.board_refresh(),
+            state_a_clone.board_refresh()
+        ));
+        assert!(!std::ptr::eq(
+            state_a.stats_refresh(),
+            state_b.stats_refresh()
+        ));
+        assert!(!std::ptr::eq(
+            state_a.board_refresh(),
+            state_b.board_refresh()
+        ));
+
+        let _guard_a_stats = state_a.stats_refresh().try_lock().expect("lock state_a");
+        assert!(state_a_clone.stats_refresh().try_lock().is_err());
+        assert!(state_b.stats_refresh().try_lock().is_ok());
+
+        let _guard_a_board = state_a.board_refresh().try_lock().expect("lock state_a");
+        assert!(state_a_clone.board_refresh().try_lock().is_err());
+        assert!(state_b.board_refresh().try_lock().is_ok());
     }
 }

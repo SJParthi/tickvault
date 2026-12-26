@@ -199,13 +199,12 @@
 //!   bucket marks from the first record, as it always has, so it can still
 //!   skip such a segment; the file cannot carry the fix to code that does
 //!   not read it (recorded in check O of the property test).
-//! * **WAL growth can also continue through the deferred-depth table.**
-//!   `wal_deferred_depth` has the same sticky-overflow shape this module
-//!   removed from the unapplied table: while that table is overflowed,
-//!   every segment reads deferred and both prunes keep it, whatever its
-//!   height. A collision there needs a mark about 13 days old still in the
-//!   table (see that module's header). Not changed here: plan item W2.
-//!   Watch `tv_wal_deferred_depth_kept_segments` beside the pinned gauges.
+//! * **WAL growth via the deferred-depth table (plan item W2 — landed
+//!   2026-10-27).** `wal_deferred_depth` formerly shared the sticky-overflow
+//!   shape this module removed from the unapplied table; W2 replaced that
+//!   sticky overflow with bounded ranges so deferred-depth marks no longer
+//!   pin unrelated segments indefinitely. Keep watching
+//!   `tv_wal_deferred_depth_kept_segments` beside the pinned gauges.
 //! * **Time spent suspect is now visible.** `tv_wal_suspect_episodes_total`
 //!   and `tv_wal_suspect_seconds_total` (local `/metrics` only, registered
 //!   at 0 at boot) count the QuestDB suspicion episodes the watermark
@@ -391,27 +390,20 @@
 //!   report; [`log_boot_fold_summary`] writes it once, from `main.rs`, right
 //!   after the subscriber's `init`, with one coded warning when either the
 //!   watermark file or the ranges sidecar was failing.
-//! * **The migrated backlog shrinks only on a boot whose catch-up batches
-//!   are PROMOTED to `archive/`.** Any suspicion episode between the drain's
-//!   first acked batch and that promotion holds the WHOLE process's settled
-//!   output for the next boot to read again (`wal_replay_settle`: one mark
-//!   covers every settled segment, and once held, every later batch of the
-//!   process is held too). That includes the drain's own apply-lag pause
-//!   (the drain pauses on reported tables, which are a subset of the
-//!   untrusted ones that start an episode) and a failed probe. So a boot
-//!   that pauses even once makes ZERO net progress on the backlog: the next
-//!   boot recovers those segments, reads them first (oldest first), causes
-//!   lag again, and holds again. The trim keeps the migrated range, because
-//!   `settling/` counts as waiting, so the prune frees nothing. **Flat
-//!   pinned bytes do not mean growth stopped:** read per boot
-//!   `tv_wal_replay_confirmed_segments_total` (must be above 0 for the
-//!   backlog to shrink), `tv_wal_replay_settle_held_segments_total` and
+//! * **The migrated backlog shrinks incrementally as settled batches are
+//!   PROMOTED to `archive/` (plan item W3 — landed 2026-10-27).**
+//!   `wal_replay_settle` formerly used a single process-wide hold mark, so
+//!   one suspicion episode held every batch of the process all-or-nothing.
+//!   W3 replaced that with per-batch settlement marks so only batches acked
+//!   before an episode began are held while clean batches promote
+//!   incrementally. **Flat pinned bytes still do not by themselves prove
+//!   growth stopped:** read per boot `tv_wal_replay_confirmed_segments_total`
+//!   (must be above 0 for the backlog to shrink),
+//!   `tv_wal_replay_settle_held_segments_total` and
 //!   `tv_wal_replay_settle_recovered_segments_total`, with the catch-up
 //!   summary's `stop_reason=apply_lag` and `tv_wal_catchup_lag_pause_total`.
-//!   Held above 0 with confirmed at 0 means the backlog is NOT draining. Not
-//!   fixed here (plan item W3): a mark per settled batch, and holding only
-//!   the batches acked before an episode began, would turn all-or-nothing
-//!   per boot into incremental progress.
+//!   Held above 0 with confirmed at 0 means ZERO net progress (the backlog is
+//!   NOT draining).
 
 use std::path::{Path, PathBuf};
 
@@ -1085,38 +1077,9 @@ fn segments_in_strict(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// Scans the live WAL directory and every folder that holds segments a
-/// replay may still read (`replaying/`, and when `include_settling`,
-/// `settling/` and `settling/unreadable/`). O(waiting segments) header reads,
-/// cold.
-fn scan_waiting(wal_dir: &Path, include_settling: bool) -> WaitingScan {
-    let settling = wal_dir.join(crate::wal_replay_settle::SETTLING_SUBDIR);
-    // Listed in the order a segment moves (live -> replaying/ -> settling/ ->
-    // settling/unreadable/), so one moved between two listings is seen in
-    // the later folder rather than missed. The trims run on the catch-up
-    // task, which makes those moves itself, so no move races them there.
-    let unreadable = settling.join(crate::wal_replay_settle::SETTLING_UNREADABLE_SUBDIR);
-    // `(folder, listed, is settling/unreadable/)`.
-    let dirs: [(PathBuf, bool, bool); 4] = [
-        (wal_dir.to_path_buf(), true, false),
-        (
-            wal_dir.join(crate::ws_frame_spill::REPLAYING_SUBDIR),
-            true,
-            false,
-        ),
-        (settling, include_settling, false),
-        (unreadable, include_settling, true),
-    ];
-    let mut out = WaitingScan {
-        firsts: Vec::new(),     // APPROVED: cold boot / catch-up scan
-        unreadable: Vec::new(), // APPROVED: cold boot / catch-up scan
-        listing_failed: false,
-    };
+fn scan_waiting_append_dirs(out: &mut WaitingScan, dirs: &[(PathBuf, bool)]) {
     // O(1) EXEMPT: begin — cold boot / catch-up scan, one header read per waiting segment
-    for (dir, wanted, set_apart) in &dirs {
-        if !*wanted {
-            continue;
-        }
+    for (dir, set_apart) in dirs {
         let Ok(segments) = segments_in_strict(dir) else {
             out.listing_failed = true;
             continue;
@@ -1134,7 +1097,48 @@ fn scan_waiting(wal_dir: &Path, include_settling: bool) -> WaitingScan {
         }
     }
     // O(1) EXEMPT: end
+}
+
+fn append_settling_dirs(wal_dir: &Path, out: &mut WaitingScan) {
+    let settling = wal_dir.join(crate::wal_replay_settle::SETTLING_SUBDIR);
+    let unreadable = settling.join(crate::wal_replay_settle::SETTLING_UNREADABLE_SUBDIR);
+    scan_waiting_append_dirs(out, &[(settling, false), (unreadable, true)]);
+}
+
+/// Scans the live WAL directory and every folder that holds segments a
+/// replay may still read (`replaying/`, and when `include_settling`,
+/// `settling/` and `settling/unreadable/`). O(waiting segments) header reads,
+/// cold.
+fn scan_waiting(wal_dir: &Path, include_settling: bool) -> WaitingScan {
+    // Listed in the order a segment moves (live -> replaying/ -> settling/ ->
+    // settling/unreadable/), so one moved between two listings is seen in
+    // the later folder rather than missed. The trims run on the catch-up
+    // task, which makes those moves itself, so no move races them there.
+    let mut out = WaitingScan {
+        firsts: Vec::new(),     // APPROVED: cold boot / catch-up scan
+        unreadable: Vec::new(), // APPROVED: cold boot / catch-up scan
+        listing_failed: false,
+    };
+    scan_waiting_append_dirs(
+        &mut out,
+        &[
+            (wal_dir.to_path_buf(), false),
+            (wal_dir.join(crate::ws_frame_spill::REPLAYING_SUBDIR), false),
+        ],
+    );
+    if include_settling {
+        append_settling_dirs(wal_dir, &mut out);
+    }
     out
+}
+
+fn lowest_first_seq(scan: &WaitingScan) -> Option<u64> {
+    let mut lowest: Option<u64> = None;
+    // O(1) EXEMPT: bounded by the waiting segments, cold scan
+    for &(seq, _) in &scan.firsts {
+        lowest = Some(lowest.map_or(seq, |l| l.min(seq)));
+    }
+    lowest
 }
 
 /// Scans the live WAL directory and every folder that holds segments a
@@ -1145,20 +1149,72 @@ fn scan_waiting(wal_dir: &Path, include_settling: bool) -> WaitingScan {
 #[must_use]
 pub fn waiting_segments(wal_dir: &Path, include_settling: bool) -> WaitingSegments {
     let scan = scan_waiting(wal_dir, include_settling);
-    let mut lowest: Option<u64> = None;
-    // O(1) EXEMPT: bounded by the waiting segments, cold scan
-    for &(seq, _) in &scan.firsts {
-        lowest = Some(lowest.map_or(seq, |l| l.min(seq)));
-    }
     // Round 4: a segment bounded by its neighbours starts no lower than
     // the readable one before it less the slack, so it never lowers
     // `lowest` below what the callers already take the slack off; only an
     // unbounded one makes the oldest unknown.
     WaitingSegments {
-        lowest,
+        lowest: lowest_first_seq(&scan),
         unknown: bound_unreadable(&scan).unbounded,
         listing_failed: scan.listing_failed,
     }
+}
+
+/// Decodes and CRC32-verifies a `TVW2`/`TVW3`/`TVW4` record starting at the
+/// beginning of an in-memory tail buffer `slice` without issuing any disk
+/// `seek`/`read` or heap allocation. Returns `Some(frame_seq)` when intact and
+/// `frame_seq > 0`.
+fn decode_intact_frame_seq_from_slice(slice: &[u8], max_frame_bytes: usize) -> Option<u64> {
+    if slice.len() < 4 {
+        return None;
+    }
+    let (min_rec, len_off, version) = match &slice[0..4] {
+        b"TVW4" => (30usize, 22usize, 4u8),
+        b"TVW3" => (29usize, 21usize, 3u8),
+        b"TVW2" => (21usize, 13usize, 2u8),
+        _ => return None,
+    };
+    if slice.len() < min_rec {
+        return None;
+    }
+    let len_le = slice.get(len_off..len_off + 4)?;
+    let frame_len = u32::from_le_bytes(len_le.try_into().ok()?) as usize;
+    if frame_len > max_frame_bytes {
+        return None;
+    }
+    let record_len = len_off
+        .checked_add(4)?
+        .checked_add(frame_len)?
+        .checked_add(4)?;
+    if record_len > slice.len() {
+        return None;
+    }
+    let frame_seq = u64::from_le_bytes(slice.get(5..13)?.try_into().ok()?);
+    if frame_seq == 0 {
+        return None;
+    }
+    let frame = &slice[len_off + 4..len_off + 4 + frame_len];
+    let ws_byte = [slice[4]];
+    let actual = match version {
+        4 => crate::ws_frame_spill::crc32_ieee_of(&[
+            &ws_byte,
+            &slice[5..13],
+            &slice[13..21],
+            &slice[21..22],
+            len_le,
+            frame,
+        ]),
+        3 => crate::ws_frame_spill::crc32_ieee_of(&[
+            &ws_byte,
+            &slice[5..13],
+            &slice[13..21],
+            len_le,
+            frame,
+        ]),
+        _ => crate::ws_frame_spill::crc32_ieee_of(&[&ws_byte, &slice[5..13], len_le, frame]),
+    };
+    let expected = u32::from_le_bytes(slice.get(record_len - 4..record_len)?.try_into().ok()?);
+    (actual == expected).then_some(frame_seq)
 }
 
 /// The sequence of the LAST intact record in `seg`, found by searching
@@ -1171,7 +1227,8 @@ pub fn waiting_segments(wal_dir: &Path, include_settling: bool) -> WaitingSegmen
 /// which [`holds_no_intact_record`] took for "no frame in it", so one failed
 /// read on a degraded volume skipped a whole segment and dropped its
 /// protection. Every caller now treats `Err` as unknown (keep more). Cold,
-/// allocates the window once.
+/// allocates the window once and decodes candidates directly from `buf`
+/// without redundant disk `seek`/`read` syscalls.
 fn last_intact_frame_seq(seg: &Path) -> std::io::Result<Option<u64>> {
     use std::io::{Read as _, Seek as _};
     let mut file = std::fs::File::open(seg)?; // APPROVED: cold trim probe
@@ -1192,24 +1249,16 @@ fn last_intact_frame_seq(seg: &Path) -> std::io::Result<Option<u64>> {
         let mut pos = buf.len() - 4;
         // O(1) EXEMPT: bounded by the window, cold trim probe
         loop {
-            // `TVW2`..`TVW4` carry a sequence; `record_at` checks the magic,
-            // the length and the CRC.
-            if buf[pos..pos + 3] == *b"TVW" && (b'2'..=b'4').contains(&buf[pos + 3]) {
-                let at = base + pos as u64;
-                // 2026-10-20 (PR W review round 3, L9): a stray magic inside
-                // a payload must not allocate past the largest frame the
-                // writer produces, nor past the end of the file.
-                let left = usize::try_from(len - at).unwrap_or(usize::MAX);
-                let cap = crate::ws_frame_spill::WAL_RESYNC_MAX_FRAME_BYTES.min(left);
-                if let crate::ws_frame_spill::RecordProbe::Intact {
-                    frame_seq,
-                    record_len,
-                } = crate::ws_frame_spill::record_at_capped(&mut file, at, cap)
-                    && at.saturating_add(record_len) <= len
-                    && frame_seq > 0
-                {
-                    return Ok(Some(frame_seq));
-                }
+            // `TVW2`..`TVW4` carry a sequence; decode and CRC-verify directly
+            // from the in-memory `buf` slice (zero extra seeks or reads).
+            if buf[pos..pos + 3] == *b"TVW"
+                && (b'2'..=b'4').contains(&buf[pos + 3])
+                && let Some(frame_seq) = decode_intact_frame_seq_from_slice(
+                    &buf[pos..],
+                    crate::ws_frame_spill::WAL_RESYNC_MAX_FRAME_BYTES,
+                )
+            {
+                return Ok(Some(frame_seq));
             }
             if pos == 0 {
                 break;
@@ -1304,16 +1353,27 @@ enum SpanScan {
 /// still refuses (or, in `settling/unreadable/`, limits the trim to a cut
 /// below the lowest span).
 fn scan_spans(wal_dir: &Path) -> SpanScan {
-    let mut scan = scan_waiting(wal_dir, true);
-    if scan.listing_failed {
-        return SpanScan::Refused("listing_failed");
-    }
+    scan_spans_from_waiting(scan_waiting(wal_dir, true)).1
+}
+
+/// Computes both [`WaitingSegments`] and [`SpanScan`] from a single
+/// [`WaitingScan`] so callers like [`fold_at_boot`] and [`guard_pending_backlog`]
+/// do not list directories or read segment headers twice. Cold.
+fn scan_spans_from_waiting(mut scan: WaitingScan) -> (WaitingSegments, SpanScan) {
     let bounds = bound_unreadable(&scan);
+    let waiting = WaitingSegments {
+        lowest: lowest_first_seq(&scan),
+        unknown: bounds.unbounded,
+        listing_failed: scan.listing_failed,
+    };
+    if scan.listing_failed {
+        return (waiting, SpanScan::Refused("listing_failed"));
+    }
     if bounds.unbounded_outside_set_apart {
-        return SpanScan::Refused("unreadable_first_record");
+        return (waiting, SpanScan::Refused("unreadable_first_record"));
     }
     if scan.firsts.is_empty() {
-        return SpanScan::Refused(NOTHING_WAITING);
+        return (waiting, SpanScan::Refused(NOTHING_WAITING));
     }
     // Round 4, pass 2: WRITE order (the name), not first-sequence order.
     // Each segment's top comes from the segment written after it. Sorted by
@@ -1377,11 +1437,12 @@ fn scan_spans(wal_dir: &Path) -> SpanScan {
     }
     // O(1) EXEMPT: end
     let spans = Spans { merged, segments };
-    if bounds.unbounded {
+    let span_scan = if bounds.unbounded {
         SpanScan::ReadableOnly(spans)
     } else {
         SpanScan::Full(spans)
-    }
+    };
+    (waiting, span_scan)
 }
 
 /// Sorts `firsts` into WRITE order (by segment name, which rises strictly in
@@ -1546,13 +1607,12 @@ pub fn fold_at_boot(wm: &AppliedWatermark, wal_dir: &Path) -> Option<BootFold> {
     );
     // M1: from here on every mint is above `own_floor`.
     let _counter = crate::ws_frame_spill::ratchet_frame_seq_to(own_floor);
-    let waiting = waiting_segments(wal_dir, true);
+    let (waiting, scan) = scan_spans_from_waiting(scan_waiting(wal_dir, true));
     let oldest = if waiting.unknown {
         None
     } else {
         waiting.lowest
     };
-    let scan = scan_spans(wal_dir);
     let spans: &[(u64, u64)] = match &scan {
         SpanScan::Full(spans) => &spans.merged,
         SpanScan::ReadableOnly(_) | SpanScan::Refused(_) => &[],
@@ -1707,19 +1767,20 @@ pub fn guard_pending_backlog(
     wal_dir: &Path,
     ceiling_seq: u64,
 ) -> Option<(u64, u64)> {
+    // `settling/` holds batches this process already acked; the settle step
+    // protects them across a crash itself, so they are not "waiting" for the
+    // guard range, though pinned gauges below include them. Scanning live +
+    // `replaying/` once and extending with `settling/` avoids a full second
+    // pass over the waiting backlog.
+    let mut waiting_scan = scan_waiting(wal_dir, false);
     let guarded = (|| {
-        // `settling/` holds batches this process already acked; the settle
-        // step protects them across a crash itself, so they are not
-        // "waiting" here.
-        let waiting = waiting_segments(wal_dir, false);
         // Round 6: one slack below `boot_applied_floor + 1`, as the boot
         // tail (`AppliedWatermark::boot_range_floor`).
         let floor_lo = wm.boot_range_floor();
-        let lo = if waiting.listing_failed {
+        let lo = if waiting_scan.listing_failed {
             floor_lo
         } else {
-            waiting
-                .lowest?
+            lowest_first_seq(&waiting_scan)?
                 .saturating_sub(REPLAY_REORDER_SLACK_SEQ)
                 .max(floor_lo)
         };
@@ -1735,9 +1796,12 @@ pub fn guard_pending_backlog(
     })();
     // Round 4, pass 2: the pinned set after the catch-up, whether or not it
     // acknowledged a batch (a drain refused at the replay disk floor runs
-    // no trim). One more O(waiting segments) scan, once per boot.
+    // no trim). Reuses the live + `replaying/` scan above and appends only
+    // `settling/` + `settling/unreadable/`.
     if wm.is_bound_to(wal_dir) {
-        let _pinned = publish_pinned_scan(wm, &scan_spans(wal_dir));
+        append_settling_dirs(wal_dir, &mut waiting_scan);
+        let (_waiting, spans) = scan_spans_from_waiting(waiting_scan);
+        let _pinned = publish_pinned_scan(wm, &spans);
     }
     guarded
 }

@@ -321,7 +321,7 @@ pub const RUNBOOK_FILE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Open a regular file without following symlinks or blocking on FIFOs
 /// (`O_NOFOLLOW | O_NONBLOCK` + `fstat` regular-file verification).
-fn open_regular_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_regular_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -1138,19 +1138,26 @@ pub const QUESTDB_READ_ONLY_REFUSAL: &str = "refused: this tool is read-only. Se
      data-changing keyword (insert, update, delete, drop, alter, truncate, create, copy and the \
      rest of the operator console's list). SELECT and WITH are capped at 1000 rows.";
 
-/// Read a reply body up to `cap` bytes. `Ok((bytes, true))` when the body
-/// was LONGER than `cap` — the caller refuses it rather than parse a cut.
-fn read_body_capped<R: std::io::Read>(body: R, cap: u64) -> Result<(Vec<u8>, bool), String> {
+/// Read a reply body up to `cap` bytes, preserving `std::io::Error` so callers
+/// can distinguish read timeouts from other transport failures.
+fn read_body_capped_io<R: std::io::Read>(
+    body: R,
+    cap: u64,
+) -> Result<(Vec<u8>, bool), std::io::Error> {
     use std::io::Read;
     let mut out = Vec::new();
-    body.take(cap.saturating_add(1))
-        .read_to_end(&mut out)
-        .map_err(|e| e.to_string())?;
+    body.take(cap.saturating_add(1)).read_to_end(&mut out)?;
     let over = out.len() as u64 > cap;
     if over {
         out.truncate(usize::try_from(cap).unwrap_or(usize::MAX));
     }
     Ok((out, over))
+}
+
+/// Read a reply body up to `cap` bytes. `Ok((bytes, true))` when the body
+/// was LONGER than `cap` — the caller refuses it rather than parse a cut.
+fn read_body_capped<R: std::io::Read>(body: R, cap: u64) -> Result<(Vec<u8>, bool), String> {
+    read_body_capped_io(body, cap).map_err(|e| e.to_string())
 }
 
 fn reply_too_large_error() -> String {
@@ -2473,6 +2480,14 @@ fn aws_region(env: &dyn Env) -> String {
 
 const MAX_CW_PAGES: usize = 10;
 const CW_API_PAGE_LIMIT: i64 = 10_000;
+/// Cumulative wall-clock budget across all CloudWatch pagination calls so a
+/// slow CloudWatch API cannot stall the single-threaded MCP stdio loop for
+/// `MAX_CW_PAGES` × per-request timeout.
+pub const CLOUDWATCH_PAGINATION_DEADLINE_SECS: u64 = 45;
+const CLOUDWATCH_PAGINATION_DEADLINE: Duration =
+    Duration::from_secs(CLOUDWATCH_PAGINATION_DEADLINE_SECS);
+const MIN_CW_PAGE_TIMEOUT_SECS: u64 = 1;
+const MIN_CW_PAGE_TIMEOUT: Duration = Duration::from_secs(MIN_CW_PAGE_TIMEOUT_SECS);
 
 fn aws_credentials(env: &dyn Env) -> (String, String, Option<String>) {
     (
@@ -2494,6 +2509,16 @@ fn is_valid_aws_region(region: &str) -> bool {
         && !region.contains("--")
 }
 
+enum CloudWatchPageError {
+    /// Request timed out because its per-page timeout was clamped to the
+    /// remaining cumulative pagination budget (`remaining < HTTP_DEFAULT_TIMEOUT`).
+    /// On `page > 0`, treated as graceful truncation (`Ok((buffer, true))`) so
+    /// already-buffered events are preserved instead of discarded.
+    BudgetClampedTimeout(Value),
+    /// Hard transport, HTTP, or payload error (or any failure on `page == 0`).
+    Fatal(Value),
+}
+
 pub fn paginate_cloudwatch_pages<F>(
     limit: i64,
     mut fetch_page: F,
@@ -2501,11 +2526,41 @@ pub fn paginate_cloudwatch_pages<F>(
 where
     F: FnMut(Option<&str>) -> Result<Value, Value>,
 {
+    paginate_cloudwatch_pages_with_deadline(
+        limit,
+        CLOUDWATCH_PAGINATION_DEADLINE,
+        |tok, _remaining| fetch_page(tok).map_err(CloudWatchPageError::Fatal),
+    )
+}
+
+fn paginate_cloudwatch_pages_with_deadline<F>(
+    limit: i64,
+    deadline: Duration,
+    mut fetch_page: F,
+) -> Result<(Vec<Value>, bool), Value>
+where
+    F: FnMut(Option<&str>, Duration) -> Result<Value, CloudWatchPageError>,
+{
+    let started = std::time::Instant::now();
     let mut buffer: Vec<Value> = Vec::new();
     let mut next_token: Option<String> = None;
     let mut seen_tokens: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for _page in 0..MAX_CW_PAGES {
-        let parsed = fetch_page(next_token.as_deref())?;
+    for page in 0..MAX_CW_PAGES {
+        let remaining = deadline.saturating_sub(started.elapsed());
+        if page > 0 && remaining < MIN_CW_PAGE_TIMEOUT {
+            break;
+        }
+        let parsed = match fetch_page(next_token.as_deref(), remaining) {
+            Ok(parsed) => parsed,
+            Err(CloudWatchPageError::BudgetClampedTimeout(_)) if page > 0 => {
+                return Ok((buffer, true));
+            }
+            Err(
+                CloudWatchPageError::BudgetClampedTimeout(err) | CloudWatchPageError::Fatal(err),
+            ) => {
+                return Err(err);
+            }
+        };
         let page_next_token = parsed
             .get("nextToken")
             .and_then(Value::as_str)
@@ -2569,23 +2624,103 @@ pub fn scrub_aws_credentials(text: &str) -> String {
     }) {
         out = re.replace_all(&out, "[REDACTED_AWS_KEY]").into_owned();
     }
-    if let Some(re) = RE_AUTH
-        .get_or_init(|| regex::Regex::new(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}").ok())
-    {
+    if let Some(re) = RE_AUTH.get_or_init(|| {
+        regex::Regex::new(r"(?i)\b(Bearer|Basic)(?:\s+|%20)[A-Za-z0-9._~+/=%-]{8,}").ok()
+    }) {
         out = re.replace_all(&out, "${1} [REDACTED]").into_owned();
     }
     out
+}
+
+fn percent_encode_secret(secret: &str, uppercase: bool, keep_slash: bool) -> String {
+    let hex = if uppercase {
+        b"0123456789ABCDEF"
+    } else {
+        b"0123456789abcdef"
+    };
+    let mut out = String::with_capacity(secret.len());
+    for &b in secret.as_bytes() {
+        let unreserved = b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'~')
+            || (keep_slash && b == b'/');
+        if unreserved {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(hex[(b >> 4) as usize] as char);
+            out.push(hex[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn json_escape_secret(secret: &str) -> Option<String> {
+    serde_json::to_string(secret).ok().and_then(|s| {
+        s.strip_prefix('"')
+            .and_then(|t| t.strip_suffix('"'))
+            .map(str::to_owned)
+    })
 }
 
 fn scrub_known_secrets(text: &str, secrets: &[&str]) -> String {
     let mut out = text.to_string();
     for secret in secrets {
         let s = secret.trim();
-        if s.len() >= 4 {
-            out = out.replace(s, "[REDACTED]");
+        if s.len() < 4 {
+            continue;
+        }
+        let mut variants: Vec<String> = Vec::with_capacity(7);
+        variants.push(s.to_string());
+        if let Some(escaped) = json_escape_secret(s) {
+            if !variants.contains(&escaped) {
+                variants.push(escaped.clone());
+            }
+            if escaped.contains('/') {
+                let slash_escaped = escaped.replace('/', r"\/");
+                if !variants.contains(&slash_escaped) {
+                    variants.push(slash_escaped);
+                }
+            }
+        }
+        for (upper, keep_slash) in [(true, false), (false, false), (true, true), (false, true)] {
+            let encoded = percent_encode_secret(s, upper, keep_slash);
+            if !variants.contains(&encoded) {
+                variants.push(encoded);
+            }
+        }
+        // Redact longer escaped/percent-encoded representations before raw `s`
+        // so partial replacements never leave escaped suffixes behind.
+        variants.sort_by_key(|v| std::cmp::Reverse(v.len()));
+        for variant in &variants {
+            if !variant.is_empty() {
+                out = out.replace(variant.as_str(), "[REDACTED]");
+            }
         }
     }
     scrub_aws_credentials(&out)
+}
+
+fn scrub_json_value_secrets(value: &Value, secrets: &[&str]) -> Value {
+    match value {
+        Value::String(s) => Value::String(scrub_known_secrets(s, secrets)),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| scrub_json_value_secrets(item, secrets))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| {
+                    (
+                        scrub_known_secrets(k, secrets),
+                        scrub_json_value_secrets(v, secrets),
+                    )
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 fn portal_url(env: &dyn Env) -> String {
@@ -2596,6 +2731,14 @@ fn portal_url(env: &dyn Env) -> String {
 
 fn portal_token(env: &dyn Env) -> String {
     env_resolved(env, "TICKVAULT_PORTAL_TOKEN").unwrap_or_default()
+}
+
+fn is_io_timeout(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::TimedOut
+        || err
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<reqwest::Error>())
+            .is_some_and(reqwest::Error::is_timeout)
 }
 
 fn cloudwatch_via_sigv4(
@@ -2640,82 +2783,110 @@ fn cloudwatch_via_sigv4(
             });
         }
     };
-    let (events, truncated) = match paginate_cloudwatch_pages(limit, |page_token| {
-        let amz = AmzNow::from_utc(chrono::Utc::now());
-        let (url, body, headers) = build_cloudwatch_sigv4_request_paged(
-            &region,
-            &group,
-            start_ms,
-            CW_API_PAGE_LIMIT,
-            filter_pattern,
-            page_token,
-            &access_key,
-            &secret_key,
-            session_token.as_deref(),
-            &amz,
-        );
-        let mut req = client.post(&url).timeout(HTTP_DEFAULT_TIMEOUT).body(body);
-        for (name, value) in &headers {
-            req = req.header(name, value);
-        }
-        let resp = match req.send() {
-            Ok(r) => r,
-            Err(e) => {
-                // Exception TYPE name differs from the legacy runtime — bounded + masked;
-                // strip URL via without_url() and scrub any echoed credentials/tokens.
-                let text = scrub_known_secrets(&e.without_url().to_string(), &known_secrets);
-                return Err(json!({
-                    "ok": false,
-                    "source": "cloudwatch_sigv4",
-                    "log_group": group,
-                    "region": region,
-                    "error": format!(
-                        "CloudWatch FilterLogEvents failed: reqwest::Error: {}",
-                        legacy_slice_chars(&text, 300)
-                    ),
-                }));
+    let (events, truncated) = match paginate_cloudwatch_pages_with_deadline(
+        limit,
+        CLOUDWATCH_PAGINATION_DEADLINE,
+        |page_token, remaining| {
+            let budget_clamped = remaining < HTTP_DEFAULT_TIMEOUT;
+            let page_timeout = HTTP_DEFAULT_TIMEOUT.min(remaining);
+            let amz = AmzNow::from_utc(chrono::Utc::now());
+            let (url, body, headers) = build_cloudwatch_sigv4_request_paged(
+                &region,
+                &group,
+                start_ms,
+                CW_API_PAGE_LIMIT,
+                filter_pattern,
+                page_token,
+                &access_key,
+                &secret_key,
+                session_token.as_deref(),
+                &amz,
+            );
+            let mut req = client.post(&url).timeout(page_timeout).body(body);
+            for (name, value) in &headers {
+                req = req.header(name, value);
             }
-        };
-        let status = resp.status();
-        if !status.is_success() {
-            let reason = status.canonical_reason().unwrap_or("").to_string();
-            let err_body = read_body_capped(resp, HTTP_REPLY_MAX_BYTES)
-                .map(|(b, _)| {
-                    let scrubbed = scrub_known_secrets(&decode_utf8_replace(&b), &known_secrets);
-                    legacy_slice_chars(&scrubbed, 400).to_string()
-                })
-                .unwrap_or_default();
-            let detail = if err_body.is_empty() {
-                reason
-            } else {
-                err_body
-            };
-            return Err(json!({
-                "ok": false,
-                "source": "cloudwatch_sigv4",
-                "log_group": group,
-                "region": region,
-                "error": format!("CloudWatch FilterLogEvents HTTP {}: {}", status.as_u16(), detail),
-            }));
-        }
-        let payload =
-            match decode_capped_reply(read_body_capped(resp, HTTP_REPLY_MAX_BYTES), "cloudwatch") {
-                Ok(text) => text,
-                Err(error) => {
-                    return Err(json!({
+            let resp = match req.send() {
+                Ok(r) => r,
+                Err(e) => {
+                    // Exception TYPE name differs from the legacy runtime — bounded + masked;
+                    // strip URL via without_url() and scrub any echoed credentials/tokens.
+                    let timed_out = e.is_timeout();
+                    let text = scrub_known_secrets(&e.without_url().to_string(), &known_secrets);
+                    let err_json = json!({
                         "ok": false,
                         "source": "cloudwatch_sigv4",
                         "log_group": group,
                         "region": region,
-                        "error": error,
-                    }));
+                        "error": format!(
+                            "CloudWatch FilterLogEvents failed: reqwest::Error: {}",
+                            legacy_slice_chars(&text, 300)
+                        ),
+                    });
+                    return if timed_out && budget_clamped {
+                        Err(CloudWatchPageError::BudgetClampedTimeout(err_json))
+                    } else {
+                        Err(CloudWatchPageError::Fatal(err_json))
+                    };
                 }
             };
-        // Wave-27: validate JSON object shape before extracting events so HTML
-        // proxy pages or corrupt bodies never report ok: true with 0 events.
-        // Wave-30 [O(1) F13]: reuse the parsed Value to eliminate the double 8 MiB JSON parse.
-        validate_cloudwatch_sigv4_payload(&payload, &group, &region)
-    }) {
+            let status = resp.status();
+            if !status.is_success() {
+                let reason = status.canonical_reason().unwrap_or("").to_string();
+                let err_body = read_body_capped(resp, HTTP_REPLY_MAX_BYTES)
+                    .map(|(b, _)| {
+                        let scrubbed =
+                            scrub_known_secrets(&decode_utf8_replace(&b), &known_secrets);
+                        legacy_slice_chars(&scrubbed, 400).to_string()
+                    })
+                    .unwrap_or_default();
+                let detail = if err_body.is_empty() {
+                    reason
+                } else {
+                    err_body
+                };
+                return Err(CloudWatchPageError::Fatal(json!({
+                    "ok": false,
+                    "source": "cloudwatch_sigv4",
+                    "log_group": group,
+                    "region": region,
+                    "error": format!("CloudWatch FilterLogEvents HTTP {}: {}", status.as_u16(), detail),
+                })));
+            }
+            let payload = match read_body_capped_io(resp, HTTP_REPLY_MAX_BYTES) {
+                Ok((b, false)) => decode_utf8_replace(&b),
+                Ok((_, true)) => {
+                    return Err(CloudWatchPageError::Fatal(json!({
+                        "ok": false,
+                        "source": "cloudwatch_sigv4",
+                        "log_group": group,
+                        "region": region,
+                        "error": "cloudwatch response exceeded HTTP_REPLY_MAX_BYTES cap",
+                    })));
+                }
+                Err(io_err) => {
+                    let timed_out = is_io_timeout(&io_err);
+                    let err_json = json!({
+                        "ok": false,
+                        "source": "cloudwatch_sigv4",
+                        "log_group": group,
+                        "region": region,
+                        "error": format!("cloudwatch response read failed: {io_err}"),
+                    });
+                    return if timed_out && budget_clamped {
+                        Err(CloudWatchPageError::BudgetClampedTimeout(err_json))
+                    } else {
+                        Err(CloudWatchPageError::Fatal(err_json))
+                    };
+                }
+            };
+            // Wave-27: validate JSON object shape before extracting events so HTML
+            // proxy pages or corrupt bodies never report ok: true with 0 events.
+            // Wave-30 [O(1) F13]: reuse the parsed Value to eliminate the double 8 MiB JSON parse.
+            validate_cloudwatch_sigv4_payload(&payload, &group, &region)
+                .map_err(CloudWatchPageError::Fatal)
+        },
+    ) {
         Ok(res) => res,
         Err(err_reply) => return err_reply,
     };
@@ -2802,11 +2973,12 @@ fn cloudwatch_via_portal(env: &dyn Env, filter_pattern: Option<&str>, limit: i64
         .send();
     let parsed: Value = match resp {
         Err(e) => {
+            let scrubbed = scrub_known_secrets(&e.without_url().to_string(), &[token.as_str()]);
             return json!({
                 "ok": false,
                 "source": "portal",
                 "portal_url": safe_url,
-                "error": format!("portal logs call failed: reqwest::Error: {}", e.without_url()),
+                "error": format!("portal logs call failed: reqwest::Error: {scrubbed}"),
             });
         }
         Ok(r) => {
@@ -2833,7 +3005,7 @@ fn cloudwatch_via_portal(env: &dyn Env, filter_pattern: Option<&str>, limit: i64
                             "ok": false,
                             "source": "portal",
                             "portal_url": safe_url,
-                            "error": error,
+                            "error": scrub_known_secrets(&error, &[token.as_str()]),
                         });
                     }
                 };
@@ -2848,7 +3020,10 @@ fn cloudwatch_via_portal(env: &dyn Env, filter_pattern: Option<&str>, limit: i64
                             "ok": false,
                             "source": "portal",
                             "portal_url": safe_url,
-                            "error": format!("portal logs call failed: JSONDecodeError: {e}"),
+                            "error": format!(
+                                "portal logs call failed: JSONDecodeError: {}",
+                                scrub_known_secrets(&e.to_string(), &[token.as_str()])
+                            ),
                         });
                     }
                 }
@@ -2862,7 +3037,7 @@ fn cloudwatch_via_portal(env: &dyn Env, filter_pattern: Option<&str>, limit: i64
             "source": "portal",
             "portal_url": safe_url,
             "error": "portal returned ok=false (check the bearer token / box state)",
-            "portal_response": legacy_slice_chars(&parsed.to_string(), 400),
+            "portal_response": scrub_portal_error_response(&parsed, &token),
         });
     }
     let raw = parsed.get("raw").and_then(Value::as_str).unwrap_or("");
@@ -2876,6 +3051,12 @@ fn cloudwatch_via_portal(env: &dyn Env, filter_pattern: Option<&str>, limit: i64
         "events": events,
         "note": "live journalctl err+app tail via the operator portal (no aws CLI / no AWS key needed)",
     })
+}
+
+fn scrub_portal_error_response(parsed: &Value, token: &str) -> String {
+    let cleaned = scrub_json_value_secrets(parsed, &[token]);
+    let scrubbed = scrub_known_secrets(&cleaned.to_string(), &[token]);
+    legacy_slice_chars(&scrubbed, 400).to_string()
 }
 
 fn legacy_truthy(v: &Value) -> bool {
@@ -2952,7 +3133,7 @@ const DESC_SUMMARY: &str = "Return the current errors.summary.md markdown. Regen
 const DESC_TRIAGE: &str = "Last N lines of data/logs/auto-fix.log — audit trail of `make triage-dry-run` and the auto-fix scripts. Reads at most the last 32 MiB and returns at most 5000 lines; `truncated` says when the file was longer.";
 const DESC_SIG_HISTORY: &str = "All events whose computed signature hash equals `signature`. Newest first; `limit_reached` says when older ones may be missing. Use after list_novel_signatures to drill into a specific signature's history.";
 const DESC_RUNBOOK: &str = "Given an ErrorCode string (e.g. 'DH-904', 'I-P1-11'), search every file under docs/runbooks/, docs/error-runbooks/, .claude/rules/ AND docs/claude-rules-full/ for the code and return matching file paths + a preview of the relevant section. Lets Claude jump from a Telegram alert to the operator runbook in one tool call.";
-const DESC_QUESTDB: &str = "Run READ-ONLY SQL against the local QuestDB (HTTP /exec). Exactly one SELECT, SHOW, EXPLAIN or WITH statement, no comments, no data-changing keyword or files(...) table function outside single-quoted literals (the operator console's gate); anything else is refused before it is sent. SELECT and WITH are capped at 1000 rows and a reply at 8 MiB. Returns columnar JSON. Lets Claude query the trading data plane — ticks, tick_quotes, cas_snapshots, cas_session_audit, orders, candles_1m, hot_path_latency_minute, host_capacity_minute, premarket_checks, option_pcr_1m, contract_quality_daily, contract_holes, market_halt_events, strategy_trades, strategy_bar_values, order_leg_pnl, live_order_events, live_fill_report_daily, token_event_audit — without pg CLI.";
+const DESC_QUESTDB: &str = "Run READ-ONLY SQL against the local QuestDB (HTTP /exec). Exactly one SELECT, SHOW, EXPLAIN or WITH statement, no comments, no data-changing keyword or files(...) table function outside single-quoted literals (the operator console's gate); anything else is refused before it is sent. SELECT and WITH are capped at 1000 rows and a reply at 8 MiB. Returns columnar JSON. Lets Claude query all 52 active live QuestDB tables — ticks, tick_quotes, market_depth_book, option_greeks_1m, option_pcr_1m, feed_aux_packets, candles_1s, candles_1m, candles_3m, candles_5m, candles_10m, candles_15m, candles_30m, candles_60m, cas_snapshots, cas_session_audit, tick_conservation_audit, dhan_live_crossverify_daily, dhan_live_crossverify_cell_audit, dhan_rest_1m_tape, tf_consistency_audit, expiry_scope_audit, instrument_coverage_daily, contract_quality_daily, contract_holes, feed_scoreboard_daily, feed_coverage_daily, feed_episode_audit, ws_connection_daily, ws_event_audit, feed_gap_audit, feed_unreadable_frames, market_halt_events, premarket_checks, token_event_audit, live_order_events, live_fill_report_daily, order_leg_pnl, order_audit, pnl_audit, order_update_events, position_update_events, strategy_trades, strategy_bar_values, hot_path_latency_minute, host_capacity_minute, capacity_verdict_daily, network_rtt_session, table_storage_daily, partition_archive_audit, index_constituency, index_membership_changes — without pg CLI.";
 const DESC_GREP: &str = "Regex-search the repo for a pattern. Skips target/, .git/, node_modules/, data/, .terraform/. Returns up to 200 matches of {file, line, text}. Lets Claude find any function, error string, config key, test name across the workspace in one call.";
 const DESC_DOCTOR: &str = "Run the health check (services, app health, logs; NOT the compile and guard checks, and NOT CloudWatch alarms) and return it as {pass_count, fail_count, warn_count, skip_count, rows[{status, detail}]}. One-call runtime health check for Claude.";
 const DESC_GIT: &str = "Return the last N commits on the current branch with sha/author/date/subject. Lets Claude investigate 'what changed recently' without leaving the MCP surface.";
@@ -5775,5 +5956,244 @@ mod failure_arm_tests {
         assert_eq!(portal_token(&ws_env), "");
         assert_eq!(env_resolved(&ws_env, "TICKVAULT_API_BEARER_TOKEN"), None);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_wave43_cloudwatch_pagination_deadline_portal_scrub_and_52_tables() {
+        // 1) Cumulative wall-clock pagination deadline is 45s and stops before starting
+        //    `page > 0` whenever `remaining < MIN_CW_PAGE_TIMEOUT`.
+        assert_eq!(CLOUDWATCH_PAGINATION_DEADLINE_SECS, 45);
+        let mut pages_called = 0usize;
+        let mut observed_remaining: Vec<Duration> = Vec::new();
+        let (events, truncated) = paginate_cloudwatch_pages_with_deadline(
+            10,
+            MIN_CW_PAGE_TIMEOUT + Duration::from_millis(30),
+            |_, remaining| {
+                pages_called += 1;
+                observed_remaining.push(remaining);
+                std::thread::sleep(Duration::from_millis(50));
+                Ok(json!({
+                    "events": [{
+                        "timestamp": (pages_called * 100) as i64,
+                        "logStreamName": "s",
+                        "message": format!("slow-page-{pages_called}")
+                    }],
+                    "nextToken": format!("tok-{}", pages_called + 1)
+                }))
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            pages_called, 1,
+            "pagination must stop before page > 0 once remaining < MIN_CW_PAGE_TIMEOUT"
+        );
+        assert!(
+            truncated,
+            "deadline stop with pending nextToken must report truncated=true"
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["message"], json!("slow-page-1"));
+        assert!(
+            observed_remaining[0] <= MIN_CW_PAGE_TIMEOUT + Duration::from_millis(30),
+            "remaining budget passed into fetch_page must reflect deadline: {observed_remaining:?}"
+        );
+
+        // 1b) On `page > 0`, a budget-clamped timeout preserves already-buffered events
+        //     as graceful truncation `Ok((buffer, true))` instead of discarding them.
+        let mut page_idx = 0usize;
+        let (clamped_events, clamped_truncated) = paginate_cloudwatch_pages_with_deadline(
+            10,
+            CLOUDWATCH_PAGINATION_DEADLINE,
+            |_, remaining| {
+                page_idx += 1;
+                assert!(remaining <= CLOUDWATCH_PAGINATION_DEADLINE);
+                if page_idx == 1 {
+                    Ok(json!({
+                        "events": [{
+                            "timestamp": 100,
+                            "logStreamName": "s",
+                            "message": "buffered-page-1"
+                        }],
+                        "nextToken": "tok-2"
+                    }))
+                } else {
+                    Err(CloudWatchPageError::BudgetClampedTimeout(
+                        json!({"ok": false, "error": "clamped timeout"}),
+                    ))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(page_idx, 2);
+        assert!(clamped_truncated);
+        assert_eq!(clamped_events.len(), 1);
+        assert_eq!(clamped_events[0]["message"], json!("buffered-page-1"));
+
+        // 1c) On `page == 0`, even a budget-clamped timeout still propagates Err (never empty ok=true).
+        let page0_err =
+            paginate_cloudwatch_pages_with_deadline(10, CLOUDWATCH_PAGINATION_DEADLINE, |_, _| {
+                Err(CloudWatchPageError::BudgetClampedTimeout(
+                    json!({"ok": false, "error": "page0 timeout"}),
+                ))
+            })
+            .unwrap_err();
+        assert_eq!(page0_err["ok"], json!(false));
+
+        // 1d) A hard (non-clamped) failure on `page > 0` still propagates Err.
+        let mut hard_idx = 0usize;
+        let hard_err =
+            paginate_cloudwatch_pages_with_deadline(10, CLOUDWATCH_PAGINATION_DEADLINE, |_, _| {
+                hard_idx += 1;
+                if hard_idx == 1 {
+                    Ok(json!({"events": [], "nextToken": "tok-2"}))
+                } else {
+                    Err(CloudWatchPageError::Fatal(
+                        json!({"ok": false, "error": "http 500"}),
+                    ))
+                }
+            })
+            .unwrap_err();
+        assert_eq!(hard_err["error"], json!("http 500"));
+
+        // 2) portal_response scrubs portal_token (raw, JSON-escaped, percent-encoded upper/lower)
+        //    recursively across Value::String leaves BEFORE serialization, plus Bearer/Basic tokens
+        //    with whitespace or `%20` and `%` escapes.
+        let secret_token = "tv-portal-tok-super-secret-998877";
+        let synthetic_header = concat!("Bea", "rer ", "test_fake_portal_secret_token_999");
+        let echoed = json!({
+            "ok": false,
+            "error": format!("unauthorized token={secret_token} header={synthetic_header}")
+        });
+        let scrubbed = scrub_portal_error_response(&echoed, secret_token);
+        assert!(
+            !scrubbed.contains(secret_token),
+            "portal_response must never leak portal_token: {scrubbed}"
+        );
+        assert!(
+            !scrubbed.contains("test_fake_portal_secret_token_999"),
+            "portal_response must redact auth header tokens: {scrubbed}"
+        );
+        assert!(scrubbed.contains("[REDACTED]"), "{scrubbed}");
+
+        // 2b) Special characters (`"`, `\`, `/`, `+`, `=`) in known secret + nested JSON leaves +
+        //     uppercase/lowercase percent-encoding + `%20`-delimited Bearer/Basic auth headers.
+        let tricky_secret = "tok\"quote\\slash/plus+eq=99";
+        let encoded_upper = "tok%22quote%5Cslash%2Fplus%2Beq%3D99";
+        let encoded_lower = "tok%22quote%5cslash%2fplus%2beq%3d99";
+        let json_escaped = r#"tok\"quote\\slash/plus+eq=99"#;
+        let pct_bearer = concat!("Bea", "rer%20test_fake_pct%2Ftok%2B123%3D");
+        let pct_basic = concat!("Ba", "sic%20dGVzdF9mYWtlX3VzZXI%3D");
+        let nested = json!({
+            "ok": false,
+            "leaf": format!("raw={tricky_secret}"),
+            "escaped_leaf": format!("esc={json_escaped}"),
+            "arr": [
+                format!("up={encoded_upper}"),
+                format!("lo={encoded_lower}"),
+                { "auth": format!("{pct_bearer} and {pct_basic}") }
+            ]
+        });
+        let nested_scrubbed = scrub_portal_error_response(&nested, tricky_secret);
+        for forbidden in [
+            tricky_secret,
+            json_escaped,
+            encoded_upper,
+            encoded_lower,
+            "quote\\slash",
+            "test_fake_pct",
+            "dGVzdF9mYWtlX3VzZXI",
+        ] {
+            assert!(
+                !nested_scrubbed.contains(forbidden),
+                "scrub_portal_error_response leaked `{forbidden}` in: {nested_scrubbed}"
+            );
+        }
+        assert!(nested_scrubbed.contains("[REDACTED]"), "{nested_scrubbed}");
+
+        // 3) DESC_QUESTDB advertises all 52 active live QuestDB tables.
+        let expected_52 = [
+            "ticks",
+            "tick_quotes",
+            "market_depth_book",
+            "option_greeks_1m",
+            "option_pcr_1m",
+            "feed_aux_packets",
+            "candles_1s",
+            "candles_1m",
+            "candles_3m",
+            "candles_5m",
+            "candles_10m",
+            "candles_15m",
+            "candles_30m",
+            "candles_60m",
+            "cas_snapshots",
+            "cas_session_audit",
+            "tick_conservation_audit",
+            "dhan_live_crossverify_daily",
+            "dhan_live_crossverify_cell_audit",
+            "dhan_rest_1m_tape",
+            "tf_consistency_audit",
+            "expiry_scope_audit",
+            "instrument_coverage_daily",
+            "contract_quality_daily",
+            "contract_holes",
+            "feed_scoreboard_daily",
+            "feed_coverage_daily",
+            "feed_episode_audit",
+            "ws_connection_daily",
+            "ws_event_audit",
+            "feed_gap_audit",
+            "feed_unreadable_frames",
+            "market_halt_events",
+            "premarket_checks",
+            "token_event_audit",
+            "live_order_events",
+            "live_fill_report_daily",
+            "order_leg_pnl",
+            "order_audit",
+            "pnl_audit",
+            "order_update_events",
+            "position_update_events",
+            "strategy_trades",
+            "strategy_bar_values",
+            "hot_path_latency_minute",
+            "host_capacity_minute",
+            "capacity_verdict_daily",
+            "network_rtt_session",
+            "table_storage_daily",
+            "partition_archive_audit",
+            "index_constituency",
+            "index_membership_changes",
+        ];
+        assert_eq!(expected_52.len(), 52);
+        for table in expected_52 {
+            assert!(
+                DESC_QUESTDB.contains(table),
+                "DESC_QUESTDB missing active live table `{table}`"
+            );
+        }
+
+        // 4) open_regular_nofollow rejects FIFOs immediately without blocking.
+        #[cfg(unix)]
+        {
+            let base =
+                std::env::temp_dir().join(format!("tv-tools-w43-fifo-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(&base).unwrap();
+            let fifo = base.join("pipe.fifo");
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                &fifo,
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::RWXU,
+                0,
+            )
+            .unwrap();
+            assert!(
+                open_regular_nofollow(&fifo).is_err(),
+                "FIFO must be rejected immediately via O_NONBLOCK + fstat"
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 }

@@ -392,6 +392,38 @@ pub async fn fetch_dhan_access_token() -> Result<SecretString, ApplicationError>
     Ok(token)
 }
 
+/// Fetches the shared Dhan access token from SSM in a single bounded attempt
+/// without the multi-attempt boot retry/backoff loop.
+///
+/// Used on mid-session token recovery (`PR27`) and circuit-breaker SSM polling
+/// (`PR11`) so callers holding `TokenManager::renew_gate` never block for the
+/// boot-time 3-attempt retry budget. In production this uses
+/// [`create_ssm_client`] with [`ssm_timeout_config`]; in unit tests it uses the
+/// scoped synthetic SSM fixture (or detached rejecting client when unscoped).
+///
+/// # Errors
+/// Returns `Err` when the environment cannot be resolved or the single SSM
+/// `GetParameter` read fails / returns an empty value.
+#[instrument(fields(environment))]
+pub async fn fetch_dhan_access_token_once() -> Result<SecretString, ApplicationError> {
+    let environment = resolve_environment()?;
+    tracing::Span::current().record("environment", environment.as_str());
+
+    let ssm_client = create_ssm_client_public().await;
+    let token_path = build_ssm_path(&environment, SSM_DHAN_SERVICE, DHAN_ACCESS_TOKEN_SECRET);
+
+    info!(
+        token_path = %token_path,
+        "fetching the shared Dhan access token from SSM (single-shot, read-only)"
+    );
+
+    let token = fetch_secret(&ssm_client, &token_path).await?;
+
+    info!("shared Dhan access token fetched successfully from SSM (single-shot)");
+
+    Ok(token)
+}
+
 /// Fetches Dhan Sandbox credentials from AWS SSM Parameter Store.
 ///
 /// Sandbox uses a separate client ID and pre-generated token (30-day validity).
@@ -1291,6 +1323,23 @@ mod tests {
             fixture.requests().len(),
             SHARED_TOKEN_READ_ATTEMPTS as usize
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_fetch_dhan_access_token_once_makes_single_attempt_without_retry() {
+        let fixture = crate::test_support::ssm::FailureFixture::new();
+        let started = tokio::time::Instant::now();
+        let err = fixture
+            .scope(fetch_dhan_access_token_once())
+            .await
+            .expect_err("single-shot read is refused by synthetic fixture");
+        assert!(!is_parameter_not_found(&err));
+        assert_eq!(
+            started.elapsed(),
+            std::time::Duration::ZERO,
+            "single-shot fetch must not sleep for retry backoff"
+        );
+        fixture.assert_requests(1, 1, &["/dhan/access-token"]);
     }
 
     // -----------------------------------------------------------------------

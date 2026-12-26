@@ -272,14 +272,15 @@ fn coverage_lockdown_pinned_floors_are_sane() {
 /// production-only figure, rounded down to one decimal, minus 0.3.
 /// Wave 42 (2026-12-25): conservatively ratcheted UP from green main CI run
 /// 51750797088 leaving ~0.6-2.8% headroom so PR CI never flakes.
+/// Wave 43 (2026-12-26): conservatively ratcheted UP on 6 crates with >=0.75% headroom.
 const PINNED_PRODUCTION_FLOORS: &[(&str, f64)] = &[
-    ("api", 97.0),
-    ("app", 76.0),
-    ("aws-lambdas", 82.0),
+    ("api", 97.1),
+    ("app", 77.5),
+    ("aws-lambdas", 83.5),
     ("common", 99.2),
-    ("core", 89.0),
-    ("storage", 88.5),
-    ("tickvault-logs-mcp", 89.5),
+    ("core", 89.2),
+    ("storage", 88.7),
+    ("tickvault-logs-mcp", 90.0),
     ("trading", 95.2),
 ];
 
@@ -365,7 +366,7 @@ fn production_floor_checker_refuses_duplicates_unpinned_and_lowered_floors() {
     assert!(production_floor_violations(&real).is_empty());
 
     let insert_after_app =
-        |extra: &str| real.replacen("app = 76.0\n", &format!("app = 76.0\n{extra}\n"), 1);
+        |extra: &str| real.replacen("app = 77.5\n", &format!("app = 77.5\n{extra}\n"), 1);
     for planted in ["app = 1.0", "\"app\" = 1.0", "app = 99.0"] {
         let text = insert_after_app(planted);
         assert_ne!(text, real, "the plant must land in the real file");
@@ -387,7 +388,7 @@ fn production_floor_checker_refuses_duplicates_unpinned_and_lowered_floors() {
             .iter()
             .any(|p| p.contains("no pin"))
     );
-    let lowered = real.replacen("app = 76.0\n", "app = 75.9\n", 1);
+    let lowered = real.replacen("app = 77.5\n", "app = 77.4\n", 1);
     assert!(
         production_floor_violations(&lowered)
             .iter()
@@ -500,20 +501,25 @@ fn production_pin_sanity_bites_on_a_dropped_or_mistyped_pin() {
 /// Wave 42 (2026-12-25): per-file production-only floors (the `[files]` table,
 /// enforced by `coverage_prod_report`). Same up-only ratchet rule as
 /// `PINNED_PRODUCTION_FLOORS`: measured on green main CI run 51750797088.
+/// Wave 43 (2026-12-26): expanded 13 -> 16 files and ratcheted oms/engine.rs +
+/// operator_control.rs.
 const PINNED_FILE_FLOORS: &[(&str, f64)] = &[
     ("crates/app/src/main.rs", 9.0),
     ("crates/app/src/dhan_feed_stack.rs", 60.5),
     ("crates/app/src/dhan_live_crossverify_boot.rs", 63.0),
     ("crates/core/src/websocket/pool_supervisor.rs", 89.5),
     ("crates/storage/src/ws_frame_spill.rs", 91.5),
-    ("crates/trading/src/oms/engine.rs", 92.0),
+    ("crates/trading/src/oms/engine.rs", 92.5),
     ("crates/storage/src/tick_persistence.rs", 85.2),
     ("crates/storage/src/depth_persistence.rs", 87.0),
     ("crates/storage/src/partition_archive.rs", 86.8),
     ("crates/storage/src/seal_writer_task.rs", 90.0),
     ("crates/app/src/order_runtime.rs", 78.6),
-    ("crates/aws-lambdas/src/operator_control.rs", 76.0),
+    ("crates/aws-lambdas/src/operator_control.rs", 77.0),
     ("crates/tickvault-logs-mcp/src/tools.rs", 87.5),
+    ("crates/storage/src/tick_spill_replay.rs", 76.5),
+    ("crates/app/src/feed_scoreboard_boot.rs", 94.8),
+    ("crates/app/src/live_fill/chain.rs", 94.2),
 ];
 
 #[test]

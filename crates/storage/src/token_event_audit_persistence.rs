@@ -144,12 +144,19 @@ pub fn encode_token_event_ilp(row: &TokenEventRow) -> Result<Vec<u8>> {
 /// the caller then writes nothing to the table, so QuestDB can never create
 /// it without the key.
 pub async fn ensure_token_event_audit_table(questdb: &QuestDbConfig) -> bool {
-    let Ok(client) = crate::http_client::build_probe_client(QUESTDB_TIMEOUT_SECS) else {
+    let Ok(client) = crate::http_client::shared_probe_client() else {
         return false;
     };
+    let timeout = std::time::Duration::from_secs(QUESTDB_TIMEOUT_SECS);
     let url = format!("http://{}:{}/exec", questdb.host, questdb.http_port);
     for stmt in token_event_audit_ddl_statements() {
-        match client.get(&url).query(&[("query", &stmt)]).send().await {
+        match client
+            .get(&url)
+            .timeout(timeout)
+            .query(&[("query", &stmt)])
+            .send()
+            .await
+        {
             Ok(r) if r.status().is_success() => {}
             Ok(r) => {
                 warn!(
@@ -175,14 +182,15 @@ pub async fn ensure_token_event_audit_table(questdb: &QuestDbConfig) -> bool {
 
 /// Posts one encoded row. `true` when QuestDB answered 2xx.
 async fn post_row(questdb: &QuestDbConfig, body: Vec<u8>) -> bool {
-    let Ok(client) = crate::http_client::build_probe_client(QUESTDB_TIMEOUT_SECS) else {
+    let Ok(client) = crate::http_client::shared_probe_client() else {
         return false;
     };
+    let timeout = std::time::Duration::from_secs(QUESTDB_TIMEOUT_SECS);
     let url = format!(
         "http://{}:{}/write?precision=n",
         questdb.host, questdb.http_port
     );
-    match client.post(&url).body(body).send().await {
+    match client.post(&url).timeout(timeout).body(body).send().await {
         Ok(resp) if resp.status().is_success() => true,
         Ok(resp) => {
             error!(

@@ -85,24 +85,25 @@ pub struct BoardDataResponse {
 /// 2026-07-09 follow-up (closes the #1458 HIGH residual): the computed 200
 /// body is TTL-cached (2s, single slot in [`SharedAppState`]) and the route
 /// rides the shared `crate::public_guard` rate limiter (route_layer, before
-/// this handler). A cache HIT performs zero QuestDB round-trips and zero
-/// file I/O; the always-200 honest-nulls contract is unchanged (a DB-down
-/// null body is deliberately cached too). The /board page polls every
-/// ~3s > the 2s TTL, so a single legit tab still sees fresh data on every
-/// poll.
-///
-/// HONEST BOUND (adversarial review 2026-07-09): there is no single-flight
-/// on a miss, and with QuestDB BLACK-HOLED a compute can take ~3s (> the 2s
-/// TTL) — so in that regime concurrent misses each run their own 3-probe
-/// pass. The true attack bound is the LIMITER: ≤5 admitted requests/s →
-/// ≤5 concurrent computes/s (unbounded before this change). With QuestDB
-/// UP a compute is ~ms, so the "one pass per TTL window" behavior holds in
-/// the healthy regime only. Miss single-flighting = same flagged follow-up
-/// as the stats handler.
+/// this handler). Wave-43 hardening: cache misses are single-flighted via
+/// [`SharedAppState::board_refresh`] so concurrent burst requests execute O(1)
+/// QuestDB passes instead of O(burst) without cross-instance lock contention.
+/// A cache HIT performs zero QuestDB round-trips and zero file I/O; the
+/// always-200 honest-nulls contract is unchanged (a DB-down null body is
+/// deliberately cached too). The /board page polls every ~3s > the 2s TTL, so
+/// a single legit tab still sees fresh data on every poll.
 // TEST-EXEMPT: covered by #[tokio::test] test_board_data_cache_hit_skips_recompute (the pub-fn-test-guard greps #[test] files only, not #[tokio::test]).
 pub async fn board_data(State(state): State<SharedAppState>) -> axum::response::Response {
     use axum::response::IntoResponse;
 
+    if let Some(body) = state.board_cache().get() {
+        metrics::counter!("tv_api_cache_hits_total", "endpoint" => "board").increment(1);
+        return crate::response_cache::cached_json_response(body, "hit");
+    }
+
+    // Single flight: one pass at a time per SharedAppState; a request that
+    // waited here finds the body the pass before it stored.
+    let _flight = state.board_refresh().lock().await;
     if let Some(body) = state.board_cache().get() {
         metrics::counter!("tv_api_cache_hits_total", "endpoint" => "board").increment(1);
         return crate::response_cache::cached_json_response(body, "hit");
@@ -511,5 +512,94 @@ mod tests {
             (delta - offset).abs() < 2_000_000_000,
             "IST nanos ~offset ahead of UTC (delta={delta})"
         );
+    }
+
+    #[tokio::test]
+    async fn test_wave43_board_data_single_flight_deduplicates_concurrent_misses() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let queries = Arc::new(AtomicUsize::new(0));
+        let queries_srv = Arc::clone(&queries);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                queries_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                let body = if req.contains("cross_fill_audit") {
+                    r#"{"dataset":[[5]]}"#
+                } else if req.contains("candles_1m") {
+                    r#"{"dataset":[[99]]}"#
+                } else {
+                    r#"{"dataset":[["ticks"],["candles_1m"]]}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let state = test_state_with_port(port);
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let st = state.clone();
+            tasks.spawn(async move { board_data(State(st)).await });
+        }
+        let mut misses = 0usize;
+        let mut cache_hits = 0usize;
+        while let Some(res) = tasks.join_next().await {
+            let resp = res.expect("task join");
+            assert_eq!(resp.status(), axum::http::StatusCode::OK);
+            match resp
+                .headers()
+                .get(crate::response_cache::CACHE_MARKER_HEADER)
+                .and_then(|v| v.to_str().ok())
+            {
+                Some("miss") => misses += 1,
+                Some("hit") => cache_hits += 1,
+                other => panic!("unexpected cache header: {other:?}"),
+            }
+            let bytes = axum::body::to_bytes(resp.into_body(), 256 * 1024)
+                .await
+                .expect("body");
+            assert!(String::from_utf8_lossy(&bytes).contains("\"candles_1m_today\":99"));
+        }
+        assert_eq!(misses, 1, "exactly one caller must run the QuestDB pass");
+        assert_eq!(cache_hits, 7, "all waiting callers must hit the warm cache");
+        assert_eq!(
+            queries.load(Ordering::SeqCst),
+            3,
+            "single-flight must issue exactly 1 pass (3 queries) for an 8-request burst"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_board_refresh_is_isolated_per_app_state() {
+        let port = start_multi_mock_server(vec![
+            r#"{"dataset":[["ticks"],["candles_1m"]]}"#,
+            r#"{"dataset":[[7]]}"#,
+            r#"{"dataset":[[1]]}"#,
+        ])
+        .await;
+        let state_a = test_state();
+        let state_b = test_state_with_port(port);
+
+        // Holding state_a's single-flight lock must NOT block state_b.
+        let _held = state_a.board_refresh().lock().await;
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            board_data(State(state_b)),
+        )
+        .await
+        .expect("distinct SharedAppState must not block on another instance's board_refresh");
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
     }
 }

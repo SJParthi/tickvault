@@ -416,6 +416,10 @@ impl<T> FrameRingReceiver<T> {
             if let BeforeSleep::Return(item) = step {
                 return item;
             }
+            // DT1: clear `CONSUMER_SLEEPING` on normal wake, spurious wake, OR
+            // cancellation when a sibling `tokio::select!` arm wins, so
+            // subsequent pushes while the drain is running skip `Notify`.
+            let _park_guard = ParkGuard(&self.shared.gate);
             if self.spin_before_park.is_zero() {
                 notified.await;
             } else {
@@ -560,6 +564,17 @@ impl<T> FrameRingReceiver<T> {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.shared.queue.is_empty()
+    }
+}
+
+/// RAII guard restoring [`WakeGate`] to awake when `recv` finishes awaiting
+/// `Notify` or is cancelled inside `tokio::select!`.
+struct ParkGuard<'a>(&'a WakeGate);
+
+impl Drop for ParkGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.after_wake();
     }
 }
 
@@ -942,11 +957,17 @@ mod tests {
             "the drain registered on the Notify although frames were queued"
         );
         assert_eq!(
+            rx.shared.notifies.load(Ordering::Relaxed),
+            0,
+            "DT1: producers must skip Notify::notify_one() completely while the drain is awake"
+        );
+        assert_eq!(
             counter.0.load(Ordering::SeqCst),
             0,
             "a producer woke a drain that had frames queued"
         );
-        // Drain the rest, then the drain parks: the next push wakes it once.
+        // Drain the rest, then the drain parks: the next push wakes it once,
+        // and subsequent burst pushes while it is waking skip Notify too.
         while rx.try_recv().is_some() {}
         let mut fut = std::pin::pin!(rx.recv());
         assert!(
@@ -955,11 +976,21 @@ mod tests {
         );
         tx.try_send(7).expect("room");
         assert_eq!(
+            tx.shared.notifies.load(Ordering::Relaxed),
+            1,
+            "a parked drain receives exactly one notify_one"
+        );
+        assert_eq!(
             counter.0.load(Ordering::SeqCst),
             1,
             "a parked drain is woken"
         );
         tx.try_send(8).expect("room");
+        assert_eq!(
+            tx.shared.notifies.load(Ordering::Relaxed),
+            1,
+            "DT1: second push in the same burst skips Notify after SLEEPING -> AWAKE"
+        );
         assert_eq!(counter.0.load(Ordering::SeqCst), 1, "wakes coalesce");
         assert_eq!(fut.as_mut().poll(&mut cx), std::task::Poll::Ready(Some(7)));
     }
@@ -1025,18 +1056,35 @@ mod tests {
         }
     }
 
-    /// Busy-poll flag (owner 2026-10-30): default off, so every push notifies
-    /// as before; while set, pushes skip the `Notify`; cleared, they notify
-    /// again. Nothing is lost either way.
+    /// Parked-consumer WakeGate (DT1) + busy-poll flag: an awake consumer is
+    /// never notified even when `busy_polling` is off (fixing `DrainThreadPlan::Own`
+    /// where `spin_before_park = 0`); a parked consumer is woken once; and
+    /// setting `busy_polling(true)` clears the parked flag so pushes skip wakes.
     #[test]
     fn test_set_busy_polling_skips_the_wake_only_while_set() {
         let (tx, mut rx) = frame_ring::<u32>(16);
-        assert!(!rx.is_busy_polling(), "default off: today's behaviour");
+        assert!(!rx.is_busy_polling(), "default off");
+        // Consumer is awake (not parked): push skips Notify.
         tx.try_send(1).expect("room");
-        assert_eq!(rx.shared.notifies.load(Ordering::Relaxed), 1);
+        assert_eq!(rx.shared.notifies.load(Ordering::Relaxed), 0);
+        assert_eq!(rx.try_recv(), Some(1));
+
+        // Consumer parks in recv(): next push notifies once.
+        let counter = Arc::new(CountingWaker(std::sync::atomic::AtomicUsize::new(0)));
+        let waker = std::task::Waker::from(Arc::clone(&counter));
+        let mut cx = std::task::Context::from_waker(&waker);
+        {
+            let mut fut = std::pin::pin!(rx.recv());
+            assert!(fut.as_mut().poll(&mut cx).is_pending(), "empty: parks");
+            tx.try_send(2).expect("room");
+            assert_eq!(tx.shared.notifies.load(Ordering::Relaxed), 1);
+            assert_eq!(fut.as_mut().poll(&mut cx), std::task::Poll::Ready(Some(2)));
+        }
+
+        // Busy-poll mode keeps wakes skipped.
         rx.set_busy_polling(true);
         assert!(rx.is_busy_polling());
-        for i in 2..=4 {
+        for i in 3..=4 {
             tx.try_send(i).expect("room");
         }
         assert_eq!(
@@ -1046,9 +1094,13 @@ mod tests {
         );
         rx.set_busy_polling(false);
         tx.try_send(5).expect("room");
-        assert_eq!(rx.shared.notifies.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            rx.shared.notifies.load(Ordering::Relaxed),
+            1,
+            "still awake until recv parks"
+        );
         let got: Vec<u32> = std::iter::from_fn(|| rx.try_recv()).collect();
-        assert_eq!(got, vec![1, 2, 3, 4, 5], "every frame, in order");
+        assert_eq!(got, vec![3, 4, 5], "every frame, in order");
     }
 
     /// `recv` left with the flag set cannot hang: it clears the flag before
@@ -1454,8 +1506,10 @@ mod tests {
         let (tx, mut rx) = frame_ring::<u32>(4);
         rx.set_spin_before_park(FRAME_RING_SPIN_MAX);
         rx.spin_armed = false;
-        // Flag clear, nobody registered: this push stores a permit.
+        // Plant a genuine stale permit (e.g. from a racing wake right before a
+        // cancel/drain) so this test stays non-vacuous under DT1.
         tx.try_send(1).expect("room");
+        rx.shared.notify.notify_one();
         assert_eq!(rx.try_recv(), Some(1), "taken without registering");
         {
             let mut fut = std::pin::pin!(rx.recv());
