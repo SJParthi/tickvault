@@ -915,6 +915,7 @@ fn retention_at_floor(action: PressureAction, state: &PressureState) -> bool {
 /// Passing `free_bytes_seen: Option<u64>` directly into
 /// [`decide_shed_level_all_signals_tracked`] ensures an absent byte count NEVER
 /// feeds a synthetic `0` into `runway_sessions` or `seconds_to_disk_full`.
+// APPROVED: cold 1/min disk-pressure helper passing explicit testable state without wrapper boilerplate
 #[allow(clippy::too_many_arguments)]
 fn shed_level_for(
     shed_state: &mut ShedSignalState,
@@ -969,6 +970,7 @@ fn shed_level_for(
 /// Decides and sets the shed level for one volume reading, and publishes the
 /// two projections directly from [`shed_level_for`] without recomputing them.
 /// Called on every readable poll, during a pass too. O(1).
+// APPROVED: cold 1/min disk-pressure helper forwarding explicit testable state to shed_level_for
 #[allow(clippy::too_many_arguments)]
 fn shed_for_reading(
     shed_state: &mut ShedSignalState,

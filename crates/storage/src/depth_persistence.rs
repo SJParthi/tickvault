@@ -1753,7 +1753,9 @@ pub fn depth_spill_max_bytes() -> u64 {
 
 /// TTL for [`DepthSpillHeldBytesCache`] (5 s, matching
 /// `SPILL_HELD_BYTES_CACHE_MAX_AGE`).
-const DEPTH_SPILL_HELD_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+const DEPTH_SPILL_HELD_CACHE_TTL_SECS: u64 = 5;
+const DEPTH_SPILL_HELD_CACHE_TTL: std::time::Duration =
+    std::time::Duration::from_secs(DEPTH_SPILL_HELD_CACHE_TTL_SECS);
 /// Maximum distinct directories tracked in [`DepthSpillHeldBytesCache`] (bounds
 /// parallel test tempdirs).
 const DEPTH_SPILL_HELD_CACHE_MAX_DIRS: usize = 32;
@@ -1772,6 +1774,7 @@ struct DepthSpillHeldCacheState {
 }
 
 fn depth_spill_dir_fingerprint(dir: &Path) -> Option<(std::time::SystemTime, u64)> {
+    // O(1) EXEMPT: spill-fallback directory stat (replaces O(files) read_dir scan; runs only on disk spill path, never on the tick hot path)
     let meta = std::fs::metadata(dir).ok()?;
     Some((meta.modified().ok()?, meta.len()))
 }
