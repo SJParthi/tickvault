@@ -892,7 +892,22 @@ fn write_marker(markers_dir: &Path, segment_name: &str, marker: &UploadMarker) -
         f.write_all(&body).context("write the marker tmp file")?;
         f.sync_all().context("fsync the marker tmp file")?;
         drop(f);
-        std::fs::rename(&tmp, &dst).context("rename the marker into place")?;
+        match std::fs::symlink_metadata(&dst) {
+            Ok(meta) if !meta.file_type().is_file() => {
+                anyhow::bail!(
+                    "refusing to overwrite non-regular marker path {}",
+                    dst.display()
+                );
+            }
+            Ok(_) => {
+                std::fs::rename(&tmp, &dst).context("rename the marker into place")?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                crate::seal_spill::rename_noreplace(&tmp, &dst)
+                    .context("rename the marker into place")?;
+            }
+            Err(err) => return Err(err).context("stat marker destination"),
+        }
         Ok(())
     })();
     if let Err(err) = write_and_rename {
@@ -1157,12 +1172,18 @@ fn file_read_error(err: std::io::Error) -> anyhow::Error {
     }
 }
 
+/// Upper bound on a single raw WAL or sidecar upload segment (2 GiB).
+/// Segments roll at ~128 MiB; capping reads protects upload workers from a
+/// corrupt sparse/multi-GiB file causing OOM when building the gzip buffer.
+const MAX_RAW_UPLOAD_SEGMENT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 /// Reads `file` to its end into `sink`, hashing it on the way. Returns the
-/// bytes read. O(bytes).
+/// bytes read. O(bytes). Fails closed if the file exceeds `max_bytes`.
 fn copy_hashed<W: Write>(
     file: &mut std::fs::File,
     hasher: &mut sha2::Sha256,
     sink: &mut W,
+    max_bytes: u64,
 ) -> Result<u64> {
     use sha2::Digest as _;
     let mut chunk = vec![0u8; READ_CHUNK_BYTES];
@@ -1175,9 +1196,12 @@ fn copy_hashed<W: Write>(
         if n == 0 {
             return Ok(len);
         }
+        len = len.saturating_add(n as u64);
+        if len > max_bytes {
+            anyhow::bail!("segment exceeds {max_bytes}-byte upload cap ({len} bytes read)");
+        }
         hasher.update(&chunk[..n]);
         sink.write_all(&chunk[..n]).context("gzip the segment")?;
-        len = len.saturating_add(n as u64);
     }
 }
 
@@ -1214,13 +1238,35 @@ fn digest_of<R: Read>(mut reader: R, max_len: u64) -> Result<(u64, [u8; 32])> {
 /// Runs inside `spawn_blocking`.
 fn prepare_segment(path: &Path, stored_as: StoredAs) -> Result<PreparedSegment> {
     use sha2::Digest as _;
-    let mut file = std::fs::File::open(path)
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = opts
+        .open(path)
         .map_err(file_read_error)
         .context("open the segment")?;
     let meta = file
         .metadata()
         .map_err(file_read_error)
         .context("stat the segment")?;
+    if !meta.file_type().is_file() {
+        return Err(file_read_error(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to upload non-regular segment {}", path.display()),
+        ))
+        .context("open the segment"));
+    }
+    if meta.len() > MAX_RAW_UPLOAD_SEGMENT_BYTES {
+        anyhow::bail!(
+            "segment {} exceeds {MAX_RAW_UPLOAD_SEGMENT_BYTES}-byte upload cap ({} bytes)",
+            path.display(),
+            meta.len()
+        );
+    }
     let raw_mtime_secs = meta
         .modified()
         .ok()
@@ -1239,7 +1285,12 @@ fn prepare_segment(path: &Path, stored_as: StoredAs) -> Result<PreparedSegment> 
     let packed = stored_as == StoredAs::Recording(Packing::Packed);
     let raw_len = if packed {
         let mut packer = Packer::new(encoder);
-        let len = copy_hashed(&mut file, &mut raw_hasher, &mut packer)?;
+        let len = copy_hashed(
+            &mut file,
+            &mut raw_hasher,
+            &mut packer,
+            MAX_RAW_UPLOAD_SEGMENT_BYTES,
+        )?;
         let (inner, summary) = packer.finish().context("finish the packing")?;
         encoder = inner;
         debug!(
@@ -1250,7 +1301,12 @@ fn prepare_segment(path: &Path, stored_as: StoredAs) -> Result<PreparedSegment> 
         );
         len
     } else {
-        copy_hashed(&mut file, &mut raw_hasher, &mut encoder)?
+        copy_hashed(
+            &mut file,
+            &mut raw_hasher,
+            &mut encoder,
+            MAX_RAW_UPLOAD_SEGMENT_BYTES,
+        )?
     };
     let (gzip, gzip_digest) = encoder.finish().context("finish the gzip")?.finish();
     let raw_digest: [u8; 32] = raw_hasher.finalize().into();
@@ -1267,9 +1323,12 @@ fn prepare_segment(path: &Path, stored_as: StoredAs) -> Result<PreparedSegment> 
             "gzip round trip does not reproduce the segment ({check_len} bytes back, {raw_len} read)"
         );
     }
-    let meta_now = std::fs::metadata(path)
+    let meta_now = std::fs::symlink_metadata(path)
         .map_err(file_read_error)
         .context("re-stat the segment")?;
+    if !meta_now.file_type().is_file() {
+        anyhow::bail!("segment {} is no longer a regular file", path.display());
+    }
     let len_now = meta_now.len();
     if len_now != raw_len {
         anyhow::bail!("segment changed length while it was read ({raw_len} -> {len_now})");
@@ -1411,7 +1470,10 @@ pub async fn upload_segment<S: ColdObjectStore>(
     };
     let path = segment.to_path_buf();
     let probed = tokio::task::spawn_blocking(move || {
-        let mtime = std::fs::metadata(&path).map_or(0, |m| mtime_secs_of(&m));
+        let mtime = std::fs::symlink_metadata(&path)
+            .ok()
+            .filter(|m| m.file_type().is_file())
+            .map_or(0, |m| mtime_secs_of(&m));
         (
             mtime,
             crate::ws_frame_spill::first_frame_seq_in_segment(&path),
@@ -2111,13 +2173,13 @@ fn segments_without_copy_with(
             if !is_wal_segment_path(&path) {
                 continue;
             }
-            let meta = match std::fs::metadata(&path) {
+            let meta = match std::fs::symlink_metadata(&path) {
                 Ok(meta) => meta,
                 // Moved to a folder still to be listed, or pruned.
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(err) => return Err(err),
             };
-            if !meta.is_file() {
+            if !meta.file_type().is_file() {
                 continue;
             }
             let open = is_open(&path);
@@ -2346,7 +2408,10 @@ async fn upload_candidate<S: ColdObjectStore>(
                 });
             };
             let mtime = crate::off_worker::off_worker(|| {
-                std::fs::metadata(&cand.path).map_or(0, |m| mtime_secs_of(&m))
+                std::fs::symlink_metadata(&cand.path)
+                    .ok()
+                    .filter(|m| m.file_type().is_file())
+                    .map_or(0, |m| mtime_secs_of(&m))
             });
             let key = cold_file_key(set.prefix, name, mtime);
             let outcome = upload_file(store, &cand.markers, &cand.path, &key).await;

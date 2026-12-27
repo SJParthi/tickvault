@@ -74,12 +74,170 @@ fi
 cd "$REPO_ROOT" || { echo "  FAIL: pre-commit gate: cannot cd to repo root $REPO_ROOT" >&2; exit 2; }
 CWD="$REPO_ROOT"
 
-# Check if any .rs files are staged
-RS_STAGED=$(git diff --cached --name-only --diff-filter=ACMR 2>/dev/null | grep '\.rs$' || true)
-ALL_STAGED=$(git diff --cached --name-only --diff-filter=ACMR 2>/dev/null || true)
+# Parse commit subcommand flags/pathspecs after stripping heredoc bodies and quoted values
+# so `-a`/`-am`/`--all`, `--amend`, and explicit `<pathspec>` commits cannot bypass the gate
+# when the git index (`git diff --cached`) is empty or only partially staged.
+_nl=$'\n'
+_commit_flat=""
+_hd_delim=""
+_hd_tabs=0
+_tab=$'\t'
+_cont=""
+_hd_re='(^|[^<])<<(-?)[[:space:]]*(\\?|['"'"'"])([A-Za-z0-9_.-]+)['"'"'"]?'
+while IFS= read -r _cline || [ -n "$_cline" ]; do
+  if [ -n "$_hd_delim" ]; then
+    if [ "$_cline" = "$_hd_delim" ] || { [ "$_hd_tabs" -eq 1 ] && [ "${_cline#"${_cline%%[!$_tab]*}"}" = "$_hd_delim" ]; }; then
+      _hd_delim=""
+      _hd_tabs=0
+    fi
+    continue
+  fi
+  if [ -n "$_cont" ]; then
+    _cline="${_cont} ${_cline}"
+    _cont=""
+  fi
+  if [[ "$_cline" =~ (^|[^\\])(\\\\)*\\$ ]]; then
+    _cont="${_cline%\\}"
+    continue
+  fi
+  _hd_probe=$(printf '%s\n' "$_cline" | sed -E \
+    's/("\$\([^)"]*<<-?[[:space:]]*(\\[A-Za-z0-9_.-]+|"[A-Za-z0-9_.-]+"|'\''[A-Za-z0-9_.-]+'\''|[A-Za-z0-9_.-]+)|<<-?[[:space:]]*(\\[A-Za-z0-9_.-]+|"[A-Za-z0-9_.-]+"|'\''[A-Za-z0-9_.-]+'\''))|"([^"\\]|\\.)*"|'\''[^'\'']*'\''/\1 _Q_/g')
+  if [[ "$_hd_probe" =~ $_hd_re ]]; then
+    [ "${BASH_REMATCH[2]}" = "-" ] && _hd_tabs=1 || _hd_tabs=0
+    _hd_delim="${BASH_REMATCH[4]}"
+    _cline=$(printf '%s\n' "$_cline" | sed -E 's/(^|[^<])<<-?[[:space:]]*(\\[A-Za-z0-9_.-]+|"[A-Za-z0-9_.-]+"|'\''[A-Za-z0-9_.-]+'\''|[A-Za-z0-9_.-]+)/\1 /')
+  fi
+  _commit_flat="${_commit_flat:+${_commit_flat}${_nl}}${_cline}"
+done <<< "$COMMAND"
+if [ -n "$_cont" ]; then
+  _commit_flat="${_commit_flat:+${_commit_flat}${_nl}}${_cont}"
+fi
 
-# If no files staged, allow commit (might be a docs-only commit)
-if [ -z "$ALL_STAGED" ]; then
+_commit_tail=""
+if [[ "$_commit_flat" =~ git${GIT_GLOBAL_OPTS}[[:space:]]+commit([[:space:]]|$) ]]; then
+  _commit_tail="${_commit_flat#*"${BASH_REMATCH[0]}"}"
+fi
+
+# Truncate _commit_tail before the first unquoted shell separator (&&, ||, ;, |, &, >, <, ), }, or newline)
+# so chained commands / redirections never leak into COMMIT_ALL or PATHSPEC_ARGS.
+_trunc=""
+_q=""
+_esc=0
+_i=0
+_len=${#_commit_tail}
+while [ "$_i" -lt "$_len" ]; do
+  _ch="${_commit_tail:_i:1}"
+  if [ "$_esc" -eq 1 ]; then
+    _trunc="${_trunc}${_ch}"
+    _esc=0
+  elif [ "$_q" = "'" ]; then
+    _trunc="${_trunc}${_ch}"
+    if [ "$_ch" = "'" ]; then _q=""; fi
+  elif [ "$_q" = '"' ]; then
+    _trunc="${_trunc}${_ch}"
+    if [ "$_ch" = '\' ]; then _esc=1; elif [ "$_ch" = '"' ]; then _q=""; fi
+  else
+    if [ "$_ch" = '\' ]; then
+      _trunc="${_trunc}${_ch}"
+      _esc=1
+    elif [ "$_ch" = "'" ] || [ "$_ch" = '"' ]; then
+      _trunc="${_trunc}${_ch}"
+      _q="$_ch"
+    elif [ "$_ch" = ';' ] || [ "$_ch" = '|' ] || [ "$_ch" = '&' ] || [ "$_ch" = ')' ] || [ "$_ch" = '}' ] || [ "$_ch" = "$_nl" ]; then
+      break
+    elif [ "$_ch" = '>' ] || [ "$_ch" = '<' ]; then
+      if [[ "$_trunc" =~ ^(.*[[:space:]])[0-9]+$ ]]; then
+        _trunc="${BASH_REMATCH[1]}"
+      elif [[ "$_trunc" =~ ^[0-9]+$ ]]; then
+        _trunc=""
+      fi
+      break
+    else
+      _trunc="${_trunc}${_ch}"
+    fi
+  fi
+  _i=$((_i + 1))
+done
+_commit_tail="$_trunc"
+
+_commit_unquoted=$(printf '%s\n' "$_commit_tail" | sed -E 'H;1h;$!d;x; s/"([^"\\]|\\.)*"/ _Q_ /g; s/'\''[^'\'']*'\''/ _Q_ /g')
+_commit_flags_only=$(printf '%s\n' "$_commit_unquoted" | sed -E 's/[[:space:]]+--([[:space:]].*|$)/ /')
+
+COMMIT_ALL=0
+if printf '%s\n' "$_commit_flags_only" | grep -qE '(^|[[:space:]])(--all|-[pqvsoiezn]*a[A-Za-z]*)([[:space:];&|)}]|$)'; then
+  COMMIT_ALL=1
+fi
+COMMIT_AMEND=0
+if printf '%s\n' "$_commit_flags_only" | grep -qE '(^|[[:space:]])--amend([[:space:];&|)}]|$)'; then
+  COMMIT_AMEND=1
+fi
+
+# Strip option+value pairs (marking removed slots with `-_` so optional-arg `-u`/`-S`
+# never become adjacent to a following pathspec).
+_pathspec_scan=$(printf '%s\n' "$_commit_tail" | sed -E 'H;1h;$!d;x;
+  s/(^|[[:space:]])(--message|--file|--reuse-message|--reedit-message|--fixup|--squash|--template|--author|--date|--cleanup|--trailer|--pathspec-from-file)(=([^[:space:]"'\''\\]|"([^"\\]|\\.)*"|'\''[^'\'']*'\''|\\.)*|[[:space:]]+("([^"\\]|\\.)*"|'\''[^'\'']*'\''|([^[:space:]"'\''\\]|\\.)+))/ -_ /g;
+  s/(^|[[:space:]])(--untracked-files|--gpg-sign)(=([^[:space:]"'\''\\]|"([^"\\]|\\.)*"|'\''[^'\'']*'\''|\\.)*)/ -_ /g;
+  s/(^|[[:space:]])(-[A-Za-z]*[mFCct])([[:space:]]*("([^"\\]|\\.)*"|'\''[^'\'']*'\''|([^[:space:]"'\''\\]|\\.)+))/ -_ /g;
+  s/(^|[[:space:]])-u([[:space:]]+(no|normal|all)([[:space:]]|$)|=[^[:space:]]+|[^[:space:]]+)/ -_ \4/g')
+PATHSPEC_ARGS=()
+_after_dd=0
+_prev_was_S=0
+for _tok in $_pathspec_scan; do
+  if [ "$_after_dd" -eq 0 ] && [ "$_tok" = "--" ]; then
+    _after_dd=1
+    _prev_was_S=0
+    continue
+  fi
+  _tok="${_tok%;}"
+  _tok="${_tok%\}}"
+  _tok="${_tok%)}"
+  _tok="${_tok#\"}"
+  _tok="${_tok%\"}"
+  _tok="${_tok#\'}"
+  _tok="${_tok%\'}"
+  [ -z "$_tok" ] && continue
+  if [ "$_after_dd" -eq 0 ]; then
+    if [ "$_prev_was_S" -eq 1 ]; then
+      _prev_was_S=0
+      if [[ "$_tok" != -* ]] && [ ! -e "$_tok" ] && ! git ls-files --error-unmatch -- "$_tok" >/dev/null 2>&1; then
+        continue
+      fi
+    fi
+    if [ "$_tok" = "-S" ]; then
+      _prev_was_S=1
+      continue
+    fi
+    case "$_tok" in
+      -*) continue ;;
+    esac
+  fi
+  PATHSPEC_ARGS+=("$_tok")
+done
+
+# Collect every file this commit will actually record (index + -a/-am + --amend + pathspecs).
+ALL_STAGED=$(git diff --cached --name-only --diff-filter=ACMR 2>/dev/null || true)
+if [ "$COMMIT_ALL" -eq 1 ]; then
+  _wt_mod=$(git diff --name-only --diff-filter=ACMR 2>/dev/null || true)
+  [ -n "$_wt_mod" ] && ALL_STAGED=$(printf '%s\n%s\n' "$ALL_STAGED" "$_wt_mod")
+fi
+if [ "$COMMIT_AMEND" -eq 1 ]; then
+  _head_files=$(git diff-tree --root --no-commit-id --name-only -r --diff-filter=ACMR HEAD 2>/dev/null || true)
+  [ -n "$_head_files" ] && ALL_STAGED=$(printf '%s\n%s\n' "$ALL_STAGED" "$_head_files")
+fi
+if [ "${#PATHSPEC_ARGS[@]}" -gt 0 ]; then
+  _ps_files=$(git diff --name-only --diff-filter=ACMR -- "${PATHSPEC_ARGS[@]}" 2>/dev/null || true)
+  _ps_cached=$(git diff --cached --name-only --diff-filter=ACMR -- "${PATHSPEC_ARGS[@]}" 2>/dev/null || true)
+  if [ -z "$_ps_files" ] && [ -z "$_ps_cached" ]; then
+    # Fail-closed if a pathspec used shell quoting/globs we could not expand directly.
+    _ps_files=$(git diff --name-only --diff-filter=ACMR 2>/dev/null || true)
+  fi
+  [ -n "$_ps_files" ] && ALL_STAGED=$(printf '%s\n%s\n' "$ALL_STAGED" "$_ps_files")
+fi
+ALL_STAGED=$(printf '%s\n' "$ALL_STAGED" | sed '/^$/d' | LC_ALL=C sort -u || true)
+RS_STAGED=$(printf '%s\n' "$ALL_STAGED" | grep '\.rs$' || true)
+
+# If no files staged/modified/amended, allow commit (might be a docs-only or empty commit)
+if [ -z "$ALL_STAGED" ] && [ "$COMMIT_AMEND" -eq 0 ]; then
   exit 0
 fi
 
@@ -269,9 +427,13 @@ if [ -z "$COMMIT_MSG" ] && echo "$COMMAND" | grep -q '<<'; then
   COMMIT_MSG=$(echo "$COMMAND" | awk '/<</ {found=1; next} found {print; exit}' || true)
 fi
 
-# Form 3: plain -m "subject" / -m 'subject'
+# Form 3: plain -m / -am / --message "subject" or 'subject' (first subject, non-greedy)
 if [ -z "$COMMIT_MSG" ]; then
-  COMMIT_MSG=$(echo "$COMMAND" | sed -n "s/.*-m [\"'][^\"']*[\"'].*/&/p" 2>/dev/null | sed "s/.*-m [\"']//" | sed "s/[\"'].*//" | head -1 || true)
+  _m_src=$(printf '%s\n' " $_commit_tail" | sed -E 'H;1h;$!d;x; s/(^|[[:space:]])(--author|--date|--trailer|--template|--file|--reuse-message|--reedit-message|--fixup|--squash|--cleanup|--pathspec-from-file)(=([^[:space:]"'\''\\]|"([^"\\]|\\.)*"|'\''[^'\'']*'\''|\\.)*|[[:space:]]+("([^"\\]|\\.)*"|'\''[^'\'']*'\''|([^[:space:]"'\''\\]|\\.)+))/ /g')
+  _first_m=$(printf '%s\n' "$_m_src" | tr '\n' ' ' | grep -oE '[[:space:]](-[A-Za-z]*m[[:space:]]*|--message(=|[[:space:]]+))("([^"\\]|\\.)*"|'\''[^'\'']*'\'')' 2>/dev/null | head -1 || true)
+  if [ -n "$_first_m" ]; then
+    COMMIT_MSG=$(printf '%s\n' "$_first_m" | sed -E 's/^[[:space:]]*(-[A-Za-z]*m|--message)(=|[[:space:]]*)//; s/^"//; s/"$//; s/^'\''//; s/'\''$//')
+  fi
 fi
 if [ -n "$COMMIT_MSG" ]; then
   # Extract first line only
@@ -347,8 +509,8 @@ fi
 # ─────────────────────────────────────────────
 echo "  [8/8] Typos check..." >&2
 if command -v typos > /dev/null 2>&1; then
-  # Check only staged files to keep it fast
-  TYPO_FILES=$(git diff --cached --name-only --diff-filter=ACMR 2>/dev/null | grep -E '\.(rs|toml|md|yml|yaml|sh)$' || true)
+  # Check all files being committed (staged + -am + --amend + pathspecs)
+  TYPO_FILES=$(printf '%s\n' "$ALL_STAGED" | grep -E '\.(rs|toml|md|yml|yaml|sh)$' || true)
   if [ -n "$TYPO_FILES" ]; then
     TYPOS_OUT=""
     TYPOS_FAIL=0

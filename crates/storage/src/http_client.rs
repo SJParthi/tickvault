@@ -145,6 +145,7 @@ pub fn build_probe_client(timeout_secs: u64) -> Result<Client, HttpClientBuildEr
         Client::builder()
             .timeout(Duration::from_secs(timeout_secs))
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .build(),
     )
 }
@@ -678,5 +679,33 @@ mod tests {
             violations.is_empty(),
             "QuestDB reqwest::Client::builder() missing .no_proxy(): {violations:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod wave45_http_client_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_wave45_probe_client_disables_http_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req = [0u8; 1024];
+                let _ = stream.read(&mut req).await;
+                let resp = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        let client = build_probe_client(2).expect("probe client");
+        let resp = client
+            .get(format!("http://{addr}/exec"))
+            .send()
+            .await
+            .expect("302 response must be returned without following redirect");
+        assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
     }
 }

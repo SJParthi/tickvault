@@ -143,7 +143,7 @@ static RE_KV_SECRET: LazyLock<Option<Regex>> = LazyLock::new(|| {
 /// before returning output to the browser portal.
 #[must_use]
 pub(super) fn scrub_command_output(raw: &str) -> String {
-    let mut out = raw.to_string();
+    let mut out = crate::dhan_token_minter::scrub_multiline_secrets(raw);
     let rules: [(&LazyLock<Option<Regex>>, &str); 12] = [
         (&RE_PEM_PRIVATE_KEY, "[REDACTED-PRIVATE-KEY]"),
         (&RE_PEM_PRIVATE_KEY_TRUNCATED, "[REDACTED-PRIVATE-KEY]"),

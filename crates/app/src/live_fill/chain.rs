@@ -87,7 +87,7 @@ use super::taint::{
     FEED_GAP_NS, StreamWatch, TaintRanges, TaintReason, chain_start_taint_in_window,
     session_open_ns_at,
 };
-use super::timing::{BookClock, ReleaseQueue, bar_in_window, session_window_for_day};
+use super::timing::{BookClock, DaySessionSchedule, ReleaseQueue};
 use super::warm_gate::WarmGate;
 use crate::contract_clock_book::ContractClockBook;
 use crate::contract_quality::gate::QualityGate;
@@ -568,12 +568,9 @@ pub struct LiveFillChain<E: StrategyEngine> {
     /// Execute.
     pass_floor: usize,
     day: i64,
-    /// Cached active IST day session window `(open, close, feed_watch_close)`
-    /// in seconds of day, refreshed once at construction and once per day roll
-    /// via `own_session_on_ist_day`. Supports Muhurat and special sessions.
-    session_open_sod: i64,
-    session_close_sod: i64,
-    feed_watch_close_sod: i64,
+    /// Cached active IST day session schedule (1 or 2 legs for 2-part drills
+    /// and dual-session Muhurat days), refreshed at construction and day roll.
+    session: DaySessionSchedule,
     /// The IST day number the loaded setup (universe, contracts, recipe,
     /// snapshot) was built for (`ChainSetup::trading_day`). While the
     /// chain's own day differs from it the chain decides nothing, until
@@ -719,17 +716,11 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         let owner = crate::owner_trading::default_control();
         let owner_slot = owner.register_strategy(&setup.recipe.name);
         let day = ist_day_of_ist_nanos(now_ist_ns);
-        let (session_open_sod, session_close_sod, feed_watch_close_sod) =
-            session_window_for_day(day);
+        let session = DaySessionSchedule::for_day(day);
         let clock = if bells.is_some() {
             bells::book_clock(bells.as_ref(), &frames_secs, &params)
         } else {
-            BookClock::new_at(
-                &frames_secs,
-                session_open_sod,
-                params.wait_ms,
-                params.open_wait_ms,
-            )
+            BookClock::new_for_schedule(&frames_secs, session, params.wait_ms, params.open_wait_ms)
         };
         let mut chain = Self {
             clock,
@@ -754,7 +745,7 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             volume_doubtful: vec![false; keys],
             day_drop_base: 0,
             pre_open_drop_seq: 0,
-            open_reached: now_ist_ns >= session_open_ns_at(now_ist_ns, session_open_sod),
+            open_reached: now_ist_ns >= session_open_ns_at(now_ist_ns, session.first_open_sod()),
             stream_lagging: false,
             taints: TaintRanges::new(),
             watch: StreamWatch::new(),
@@ -766,9 +757,7 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             mark_slot: vec![u32::MAX; keys],
             pass_floor: 0,
             day,
-            session_open_sod,
-            session_close_sod,
-            feed_watch_close_sod,
+            session,
             // The day the setup was checked for, not the start clock's (LF-9
             // hardening): a start just past midnight on a setup checked the
             // evening before stays inert until a setup for today is loaded.
@@ -914,16 +903,12 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         self.owner
     }
 
-    /// Whether a bar lies inside today's cached session window
-    /// (`[session_open_sod, session_close_sod]`). O(1).
+    /// Whether a bar lies inside any active leg of today's cached session
+    /// schedule. O(1).
     #[inline]
     pub(super) fn bar_in_day_session(&self, bucket_open_secs: i64, bucket_end_secs: i64) -> bool {
-        bar_in_window(
-            bucket_open_secs,
-            bucket_end_secs,
-            self.session_open_sod,
-            self.session_close_sod,
-        )
+        self.session
+            .bar_in_session(bucket_open_secs, bucket_end_secs)
     }
 
     /// Overrides the cached session window in unit tests so special/Muhurat
@@ -933,20 +918,28 @@ impl<E: StrategyEngine> LiveFillChain<E> {
     #[cfg(test)]
     // TEST-EXEMPT: Wave 42 test helper exercised by test_wave42_live_fill_special_and_muhurat_session_windows
     pub(crate) fn set_session_window_for_test(&mut self, open_sod: u32, close_sod: u32) {
-        let (open, close, feed_close) =
-            super::timing::session_window_from_own(Some((open_sod, close_sod)));
-        self.session_open_sod = open;
-        self.session_close_sod = close;
-        self.feed_watch_close_sod = feed_close;
+        self.set_session_schedule_for_test(DaySessionSchedule::from_calendar_parts(
+            Some((open_sod, close_sod)),
+            None,
+            None,
+        ));
+    }
+
+    /// Overrides the full 1-leg or 2-leg [`DaySessionSchedule`] in unit tests
+    /// (for 2-part drill breaks and dual-session Muhurat days).
+    #[cfg(test)]
+    fn set_session_schedule_for_test(&mut self, schedule: DaySessionSchedule) {
+        self.session = schedule;
         if self.bells.is_none() {
-            self.clock = BookClock::new_at(
+            self.clock = BookClock::new_for_schedule(
                 &self.frames_secs,
-                open,
+                schedule,
                 self.params.wait_ms,
                 self.params.open_wait_ms,
             );
         }
-        self.open_reached = self.now_ns >= session_open_ns_at(self.now_ns, open);
+        self.open_reached =
+            self.now_ns >= session_open_ns_at(self.now_ns, schedule.first_open_sod());
         self.taints.clear();
         self.taint_chain_start(self.now_ns);
     }
@@ -957,13 +950,18 @@ impl<E: StrategyEngine> LiveFillChain<E> {
     fn taint_chain_start(&mut self, now_ist_ns: i64) {
         // The grid `bells::configure_book` cuts the candles on.
         let grid = self.bells.as_ref().map_or(0, bells::SessionBells::open_sod);
-        if let Some((lo, hi)) = chain_start_taint_in_window(
-            now_ist_ns,
-            &self.frames_secs,
-            grid,
-            self.session_open_sod,
-            self.session_close_sod,
-        ) {
+        let sod = now_ist_ns
+            .div_euclid(NANOS_PER_SEC)
+            .rem_euclid(SECS_PER_DAY);
+        if let Some((open_sod, close_sod)) = self.session.session_window_at(sod)
+            && let Some((lo, hi)) = chain_start_taint_in_window(
+                now_ist_ns,
+                &self.frames_secs,
+                grid,
+                open_sod,
+                close_sod,
+            )
+        {
             self.taints.add(lo, hi, TaintReason::ChainStart);
         }
     }
@@ -980,11 +978,7 @@ impl<E: StrategyEngine> LiveFillChain<E> {
     /// The engine or the book refused.
     pub fn new_day(&mut self, now_ist_ns: i64) -> Result<usize, ChainError> {
         let day = ist_day_of_ist_nanos(now_ist_ns);
-        let (session_open_sod, session_close_sod, feed_watch_close_sod) =
-            session_window_for_day(day);
-        self.session_open_sod = session_open_sod;
-        self.session_close_sod = session_close_sod;
-        self.feed_watch_close_sod = feed_watch_close_sod;
+        self.session = DaySessionSchedule::for_day(day);
         if day == self.setup_day {
             self.engine
                 .configure(
@@ -1006,9 +1000,9 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         self.clock = if self.bells.is_some() {
             bells::book_clock(self.bells.as_ref(), &self.frames_secs, &self.params)
         } else {
-            BookClock::new_at(
+            BookClock::new_for_schedule(
                 &self.frames_secs,
-                self.session_open_sod,
+                self.session,
                 self.params.wait_ms,
                 self.params.open_wait_ms,
             )
@@ -1039,7 +1033,8 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         self.watch.reset();
         self.day_drop_base = self.watch.drop_seq();
         self.pre_open_drop_seq = self.day_drop_base;
-        self.open_reached = now_ist_ns >= session_open_ns_at(now_ist_ns, self.session_open_sod);
+        self.open_reached =
+            now_ist_ns >= session_open_ns_at(now_ist_ns, self.session.first_open_sod());
         self.day = day;
         self.price_limits.new_day(day);
         self.special_day = super::special_day_gate::gate_for(day, &self.setup.recipe.name);
@@ -1218,16 +1213,18 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         let secs = i64::from(t.exchange_secs);
         let receipt = t.receipt_ist_ns;
         let sod = receipt.div_euclid(NANOS_PER_SEC).rem_euclid(SECS_PER_DAY);
-        // The feed-gap watch runs through the active day's feed-watch close
-        // (15:45 on regular days, close + 15 min on Muhurat/special sessions)
-        // while held orders still fill (finding 4).
-        let in_session = (self.session_open_sod..self.feed_watch_close_sod).contains(&sod);
+        // The feed-gap watch runs only inside active trading legs (and their
+        // post-close fill-window tail, never across a 2-part drill break).
+        let watch_window = self.session.feed_watch_window_at(sod);
+        let in_session = watch_window.is_some();
+        let open_sod =
+            watch_window.map_or_else(|| self.session.active_open_sod_at(sod), |(open, _)| open);
         self.watch.on_tick_at(
             t.drop_seq,
             secs,
             receipt,
             in_session,
-            self.session_open_sod,
+            open_sod,
             &mut self.taints,
         );
         self.apply_fresh_taints();
@@ -1585,7 +1582,10 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         let open_wait_ns = i64::try_from(self.params.open_wait_ms)
             .unwrap_or(i64::MAX / 2)
             .saturating_mul(1_000_000);
-        let from_open = session_open_ns_at(receipt_ns, self.session_open_sod)
+        let sod = receipt_ns
+            .div_euclid(NANOS_PER_SEC)
+            .rem_euclid(SECS_PER_DAY);
+        let from_open = session_open_ns_at(receipt_ns, self.session.active_open_sod_at(sod))
             .saturating_add(NANOS_PER_SEC)
             .saturating_add(open_wait_ns);
         *slot = if receipt_ns <= from_open {
@@ -1623,14 +1623,14 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             // A lost stretch of today's session reaches the engine through
             // every candle over it (`warm_gate`).
             let midnight = self.day.saturating_mul(SECS_PER_DAY);
-            let open = midnight.saturating_add(self.session_open_sod);
+            let open = midnight.saturating_add(self.session.first_open_sod());
             // A tick lost before the open: only `judge_losses_before_open` may
             // call the day lost. Its range still reaches past the open (the
             // 60 s margin), so the first candle and a held order stay refused.
             // A stretch that begins at or after the open (a session candle the
             // release queue lost) is never such a loss.
             let judged_later = !self.open_reached && only_drops && lo < open;
-            if !judged_later && hi >= open && lo < midnight.saturating_add(self.session_close_sod) {
+            if !judged_later && self.session.overlaps_session(lo, hi, midnight) {
                 self.warm.mark_all_dirty();
             }
         }
@@ -1648,7 +1648,7 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         if self.open_reached {
             return;
         }
-        if wall_ist_ns < session_open_ns_at(wall_ist_ns, self.session_open_sod) {
+        if wall_ist_ns < session_open_ns_at(wall_ist_ns, self.session.first_open_sod()) {
             self.day_drop_base = self.pre_open_drop_seq;
             self.pre_open_drop_seq = self.watch.drop_seq();
             return;
@@ -1746,11 +1746,18 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         self.pass_floor = self.outbox.len();
         self.now_ns = wall_ist_ns;
         self.owner_close = self.owner.close_pending().is_some();
+        let wall_sod = wall_ist_ns
+            .div_euclid(NANOS_PER_SEC)
+            .rem_euclid(SECS_PER_DAY);
+        let (watch_open, watch_close) = self
+            .session
+            .feed_watch_window_at(wall_sod)
+            .unwrap_or((0, 0));
         if self.watch.on_pass_in_window(
             wall_ist_ns,
             mono_ns,
-            self.session_open_sod,
-            self.feed_watch_close_sod,
+            watch_open,
+            watch_close,
             &mut self.taints,
         ) {
             self.counters.clock_steps = self.counters.clock_steps.saturating_add(1);
@@ -2849,6 +2856,12 @@ impl<E: StrategyEngine> LiveFillChain<E> {
                     return;
                 }
                 let Some(segment) = ExchangeSegment::from_byte(order.key.exchange_segment) else {
+                    self.restart_owe_unbooked_exit(
+                        order.key_index,
+                        order.side,
+                        order.qty,
+                        order.reduce_only,
+                    );
                     self.order_ended_unbooked(signal_id);
                     return;
                 };
@@ -2859,6 +2872,12 @@ impl<E: StrategyEngine> LiveFillChain<E> {
                 if self.outbox.len() >= self.outbox_cap {
                     self.counters.outbox_overflow = self.counters.outbox_overflow.saturating_add(1);
                     self.counters.executions_lost = self.counters.executions_lost.saturating_add(1);
+                    self.restart_owe_unbooked_exit(
+                        order.key_index,
+                        order.side,
+                        order.qty,
+                        order.reduce_only,
+                    );
                     self.order_ended_unbooked(signal_id);
                     return;
                 }
@@ -3072,3 +3091,499 @@ pub fn paise_to_rupees(paise: i64) -> f64 {
 #[cfg(test)]
 #[path = "chain_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wave45_tests {
+    use std::sync::Arc;
+
+    use super::super::exit_watch::{ExitWatch, ExitWhy, PositionNow, Step};
+    use super::super::strategy_books::{
+        BookMember, OpenOrder, REASON_SAME_SIDE_HELD, StrategyBooks,
+    };
+    use super::super::strategy_books_state::{SavedBooks, SavedHolding};
+    use super::*;
+    use crate::restart_holding::{Handback, HeldPosition};
+    use tickvault_common::config::LiveFillExitWatchConfig;
+    use tickvault_trading::brutex_host::Refusal;
+    use tickvault_trading::brutex_host::engine::{BarInput, IntentSink, TickInput};
+    use tickvault_trading::brutex_host::worst_fill::{FillSummary, SecondBar};
+
+    const DAY: i64 = 1_779_321_600;
+    const NS: i64 = NANOS_PER_SEC;
+    const OPEN: i64 = DAY + 33_300;
+
+    #[derive(Debug, Default)]
+    struct NoopEngine {
+        cols: Vec<String>,
+    }
+
+    impl StrategyEngine for NoopEngine {
+        fn configure(
+            &mut self,
+            _recipe: &Recipe,
+            _params: Option<&ParamSnapshot>,
+            _universe: &[InstrumentKey],
+        ) -> Result<(), Refusal> {
+            Ok(())
+        }
+        fn on_tick(&mut self, _tick: &TickInput, _out: &mut IntentSink) {}
+        fn on_bar(&mut self, _bar: &BarInput, _out: &mut IntentSink) {}
+        fn value_columns(&self) -> &[String] {
+            &self.cols
+        }
+        fn bar_values(&self, _key: InstrumentKey, _tf: u8, _out: &mut [f64]) -> bool {
+            false
+        }
+    }
+
+    fn key_fno(id: u64) -> InstrumentKey {
+        InstrumentKey {
+            security_id: id,
+            exchange_segment: ExchangeSegment::NseFno.binary_code(),
+        }
+    }
+
+    fn make_setup(lot_size: u32, with_session: bool) -> ChainSetup {
+        let session_part = if with_session {
+            r#","session":{"open":"09:15:00","close":"15:30:00","last_own_order":"15:08:00","square_off":"15:10:00","last_candle":"keep_short","min_coverage_bps":1}"#
+        } else {
+            ""
+        };
+        let recipe: Recipe = serde_json::from_str(&format!(
+            r#"{{"schema":"tickvault-strategy-recipe/1","name":"w45_toy","version":1,"status":"approved","approved_by":"test","approved_at_ist":"2026-05-21T08:00:00+05:30","brutex_commit":"0000000000000000000000000000000000000000","timeframes":["1m"],"settings":{{}},"backtest":{{}}{session_part}}}"#
+        ))
+        .expect("recipe json");
+        let k = key_fno(50_001);
+        let mut contracts = HashMap::new();
+        contracts.insert(
+            k,
+            ContractSpec {
+                tick_paise: 5,
+                lot_size,
+                symbol: "NIFTY-TEST".to_owned(),
+            },
+        );
+        ChainSetup {
+            recipe,
+            snapshot: None,
+            engine_frames_secs: vec![60],
+            universe: vec![k],
+            contracts,
+            trading_day: DAY / SECS_PER_DAY,
+        }
+    }
+
+    fn make_params() -> ChainParams {
+        ChainParams {
+            wait_ms: 1_000,
+            open_wait_ms: 2_500,
+            band_bps: 1_000,
+            participation_bps: 2_500,
+            max_fill_seconds: 60,
+            option_updates: None,
+        }
+    }
+
+    fn make_tap(id: u64, secs: i64, receipt_ns: i64, ltp: f32, cum: u32) -> TapTick {
+        TapTick {
+            security_id: id,
+            receipt_ist_ns: receipt_ns,
+            ltp,
+            exchange_secs: u32::try_from(secs).expect("fits"),
+            cum_volume: cum,
+            best_bid: ltp - 0.05,
+            best_ask: ltp + 0.05,
+            best_bid_qty: 100,
+            best_ask_qty: 100,
+            drop_seq: 0,
+            segment: ExchangeSegment::NseFno.binary_code(),
+            new_trade: true,
+            older_trade: false,
+            volume_delta: 0,
+            first_bucket_volume_delta: 0,
+            cumulative_restarted: false,
+            stale_packet: false,
+            fold_seed: false,
+            fold_gap_reseed: false,
+            fold_untrusted_delta: false,
+        }
+    }
+
+    fn make_exit_order(
+        chain: &mut LiveFillChain<NoopEngine>,
+        qty: u64,
+        lot_size: u32,
+        sec: i64,
+    ) -> HeldOrder<OrderMeta> {
+        let k = key_fno(50_001);
+        let intent = OrderIntent {
+            key: k,
+            timeframe: 0,
+            kind: IntentKind::Exit,
+            side: Side::Sell,
+            qty_lots: u32::try_from(qty / u64::from(lot_size.max(1))).unwrap_or(1),
+            entry_price: 100.0,
+            stop_loss: 0.0,
+            target: 0.0,
+            intent_id: 7,
+            at_ist_secs: sec,
+        };
+        let base = chain
+            .base_event(&intent, None, i64::try_from(qty).unwrap_or(i64::MAX))
+            .expect("base_event");
+        HeldOrder {
+            key_index: 0,
+            key: k,
+            frame_index: 0,
+            candle_open_secs: sec - 60,
+            candle_end_secs: sec,
+            side: Side::Sell,
+            qty,
+            tick_paise: 5,
+            participation_bps: 2_500,
+            decision_bar: SecondBar {
+                sec,
+                high_paise: 10_000,
+                low_paise: 10_000,
+                volume: 1_000,
+            },
+            book: Some((10_000, 1_000)),
+            limit_paise: 9_500,
+            reduce_only: true,
+            meta: OrderMeta {
+                base,
+                lot_size,
+                limit_paise: 9_500,
+                exit: true,
+                levels: EntryLevels::default(),
+                watched: false,
+                intent,
+            },
+        }
+    }
+
+    #[test]
+    fn test_wave45_exit_watch_fires_during_chain_start_and_restart_reowes_partial_exits() {
+        // 1. P0: ExitWatch MUST fire when the ONLY active taint is ChainStart,
+        //    and MUST remain fail-closed when a real FeedGap taint overlaps.
+        let start_sec = OPEN + 600; // 09:25:00 IST (mid-session start -> ChainStart taint)
+        let mut c = LiveFillChain::new(
+            NoopEngine::default(),
+            make_setup(75, false),
+            make_params(),
+            start_sec * NS,
+        )
+        .expect("chain");
+        assert_eq!(
+            c.taints.taint_of(start_sec, start_sec + 10),
+            Some(TaintReason::ChainStart),
+            "mid-session start must carry ChainStart taint"
+        );
+        assert!(
+            c.trusts_second(0, start_sec),
+            "ExitWatch must trust seconds tainted ONLY by ChainStart"
+        );
+        c.taints
+            .add(start_sec + 5, start_sec + 6, TaintReason::FeedGap);
+        assert!(
+            !c.trusts_second(0, start_sec),
+            "ExitWatch must remain fail-closed when a real FeedGap taint is present"
+        );
+
+        // 2. P1: Handed-over restart exit finishing with partial or zero Filled
+        //    quantity re-owes the remaining open shares (keep = 0).
+        let mut r = LiveFillChain::new(
+            NoopEngine::default(),
+            make_setup(75, false),
+            make_params(),
+            (OPEN - 60) * NS,
+        )
+        .expect("chain");
+        let handback = Arc::new(Handback::default());
+        r.enable_restart(Arc::clone(&handback));
+        handback.begin_run(vec![HeldPosition {
+            key: key_fno(50_001),
+            net_shares: 150,
+            avg_paise: Some(10_000),
+        }]);
+        r.apply_handback();
+        assert_eq!(r.net_shares[0], 150);
+        assert_eq!(r.restart.owed_keep(0), None);
+
+        // Partial fill: asked 150 (2 lots), filled 75 (1 lot) -> must re-owe keep=0.
+        let order_partial = make_exit_order(&mut r, 150, 75, OPEN + 120);
+        r.on_finished(Finished::Filled {
+            order: order_partial,
+            summary: FillSummary {
+                filled_qty: 75,
+                vwap_paise: Some(10_000),
+                unfilled_qty: 75,
+                seconds_used: 60,
+                depth_exhausted: false,
+            },
+            late_fill_ticks: 0,
+            beyond_limit_qty: 0,
+            beyond_limit_seconds: false,
+        });
+        assert_eq!(r.net_shares[0], 75);
+        assert_eq!(
+            r.restart.owed_keep(0),
+            Some(0),
+            "partial Finished::Filled restart exit must re-owe remaining open shares"
+        );
+
+        // 3. P1: Full fill that hits outbox overflow before booking must ALSO re-owe!
+        let mut ov = LiveFillChain::new(
+            NoopEngine::default(),
+            make_setup(75, false),
+            make_params(),
+            (OPEN - 60) * NS,
+        )
+        .expect("chain");
+        let hb2 = Arc::new(Handback::default());
+        ov.enable_restart(Arc::clone(&hb2));
+        hb2.begin_run(vec![HeldPosition {
+            key: key_fno(50_001),
+            net_shares: 75,
+            avg_paise: Some(10_000),
+        }]);
+        ov.apply_handback();
+        assert_eq!(ov.restart.owed_keep(0), None);
+        // Saturate outbox capacity so on_finished hits the outbox_overflow branch.
+        ov.outbox_cap = 0;
+        let order_overflow = make_exit_order(&mut ov, 75, 75, OPEN + 120);
+        ov.on_finished(Finished::Filled {
+            order: order_overflow,
+            summary: FillSummary {
+                filled_qty: 75,
+                vwap_paise: Some(10_000),
+                unfilled_qty: 0,
+                seconds_used: 1,
+                depth_exhausted: false,
+            },
+            late_fill_ticks: 0,
+            beyond_limit_qty: 0,
+            beyond_limit_seconds: false,
+        });
+        assert_eq!(
+            ov.net_shares[0], 75,
+            "unbooked overflow exit leaves shares open"
+        );
+        assert_eq!(ov.counters.outbox_overflow, 1);
+        assert_eq!(
+            ov.restart.owed_keep(0),
+            Some(0),
+            "outbox-overflow restart exit must re-owe its shares instead of silently dropping them"
+        );
+    }
+
+    #[test]
+    fn test_wave45_live_fill_backward_ntp_two_part_drill_and_strategy_books_owner() {
+        // 1. P1 Backward NTP jump #1: StreamWatch re-anchors last_receipt_ns so
+        //    FeedGap still fires 2s after a 60s backward wall-clock step.
+        let mut sw = StreamWatch::new();
+        let mut tr = TaintRanges::new();
+        let t10 = DAY + 36_000; // 10:00:00 IST
+        sw.on_tick(0, t10, t10 * NS, true, &mut tr);
+        assert!(!sw.on_pass(t10 * NS, 100 * NS, &mut tr));
+        // Backward NTP step of 60s while monotonic advances 1s.
+        assert!(sw.on_pass((t10 - 60) * NS, 101 * NS, &mut tr));
+        assert_eq!(sw.newest_receipt_ns(), Some((t10 - 60) * NS));
+        // 2 seconds later with no ticks -> FeedGap MUST fire immediately (not blind for 60s).
+        assert!(!sw.on_pass((t10 - 58) * NS, 103 * NS, &mut tr));
+        assert_eq!(
+            tr.taint_of_except(t10 - 60, t10 - 58, Some(TaintReason::ClockStep)),
+            Some(TaintReason::FeedGap),
+            "StreamWatch must detect FeedGap immediately after backward NTP re-anchor"
+        );
+
+        // 2. P1 Backward NTP jump #2: SessionBells shifts square_off_next back.
+        let s_bells = make_setup(75, true);
+        let mut sb = bells::SessionBells::from_setup(&s_bells, 1_000, (OPEN - 60) * NS)
+            .expect("bells")
+            .expect("some bells");
+        assert_eq!(sb.take_clock_for_test((t10 + 1) * NS), Some(t10));
+        sb.set_square_off_next_for_test(0, t10 + 15);
+        // Step wall clock back 60s -> take_clock rings and shifts square_off_next back 60s.
+        assert_eq!(sb.take_clock_for_test((t10 - 59) * NS), Some(t10 - 60));
+        assert_eq!(
+            sb.square_off_next_for_test(0),
+            Some(t10 + 15 - 60),
+            "SessionBells square_off_next must shift back with backward NTP step"
+        );
+
+        // 3. P1 Backward NTP jump #3: ExitWatch::begin_round recovers on >= 5s step-back
+        //    and shifts owed retry/stuck timers backward without breaking T0 - 1 jitter check.
+        let mut ew = ExitWatch::new(LiveFillExitWatchConfig::default(), Vec::new(), 2, 60);
+        ew.entry_held(0, 1, 100.0, t10 - 1, (t10 - 1) * NS);
+        ew.entry_done(0);
+        ew.entry_filled(0, (75, 75), 10_000, t10, EntryLevels::default());
+        assert!(ew.begin_round(t10));
+        assert!(!ew.begin_round(t10 - 1), "1s jitter must still be rejected");
+        ew.owe(0, ExitWhy::SquareOff, 0, t10 + 10);
+        // 60s backward NTP jump -> begin_round recovers and shifts next_sec from t10+10 to t10-50.
+        assert!(
+            ew.begin_round(t10 - 60),
+            "ExitWatch::begin_round must recover on >= 5s backward NTP step"
+        );
+        let pos = PositionNow {
+            net: 75,
+            any_held: false,
+            exit_held: false,
+        };
+        assert_eq!(
+            ew.plan(0, t10 - 50, pos),
+            Step::Send {
+                side: Side::Sell,
+                shares: 75,
+            },
+            "re-anchored ExitWatch must send owed exit after backward NTP jump"
+        );
+
+        // 4. P1 2-part drill break + dual-session Muhurat in DaySessionSchedule & LiveFillChain.
+        //    Part 1: 09:15..10:00 (33_300..36_000), Break: 10:00..11:30, Part 2: 11:30..12:30.
+        let drill = DaySessionSchedule::from_calendar_parts(
+            Some((33_300, 45_000)),
+            Some((36_000, 41_400)),
+            None,
+        );
+        assert_eq!(drill.first, (33_300, 36_000, 36_000));
+        assert_eq!(drill.second, Some((41_400, 45_000, 45_900)));
+        let mut dc = LiveFillChain::new(
+            NoopEngine::default(),
+            make_setup(75, false),
+            make_params(),
+            (OPEN - 10) * NS,
+        )
+        .expect("drill chain");
+        dc.warm = WarmGate::new(1, 1, 1, false, true);
+        dc.set_session_schedule_for_test(drill);
+        assert!(dc.bar_in_day_session(DAY + 33_300, DAY + 33_360));
+        assert!(
+            !dc.bar_in_day_session(DAY + 36_600, DAY + 36_660),
+            "break bar rejected"
+        );
+        assert!(
+            dc.bar_in_day_session(DAY + 41_400, DAY + 41_460),
+            "Part 2 bar admitted"
+        );
+
+        // Feed a complete gap-free Part 1 session (09:15:00..=09:59:59) with periodic
+        // passes to drain closed bars, run silent passes across the 90m break, then
+        // resume cleanly at Part 2 open (11:30:00..=11:30:01).
+        let boot_sec = OPEN - 10;
+        let mut cum_vol: u32 = 1;
+        for s in 33_300..=35_999_i64 {
+            let ts = DAY + s;
+            dc.on_tap(&make_tap(50_001, ts, ts * NS, 100.0, cum_vol));
+            cum_vol += 1;
+            dc.on_pass_bounded(ts * NS, (ts - boot_sec) * NS, false)
+                .expect("p1 pass");
+        }
+        let mid_break = DAY + 38_000;
+        dc.on_pass_bounded(mid_break * NS, (mid_break - boot_sec) * NS, false)
+            .expect("break pass");
+        let p2_open = DAY + 41_400;
+        dc.on_tap(&make_tap(50_001, p2_open, p2_open * NS, 101.0, cum_vol));
+        cum_vol += 1;
+        let p2 = DAY + 41_401;
+        dc.on_tap(&make_tap(50_001, p2, p2 * NS, 101.0, cum_vol));
+        dc.on_pass_bounded(p2 * NS, (p2 - boot_sec) * NS, false)
+            .expect("p2 pass");
+        assert_eq!(
+            dc.taints.taint_of(DAY + 33_300, p2),
+            None,
+            "2-part drill break must not fire FeedGap or taint Part 2"
+        );
+        assert_eq!(
+            dc.warm.entry_refusal(0),
+            None,
+            "2-part drill break must not poison WarmGate for Part 2"
+        );
+
+        // Dual-session weekday + evening Muhurat (18:00..19:00): both legs active & opening waits.
+        let dual = DaySessionSchedule::from_calendar_parts(None, None, Some((64_800, 68_400)));
+        assert!(dual.bar_in_session(DAY + 33_300, DAY + 33_360));
+        assert!(!dual.bar_in_session(DAY + 60_000, DAY + 60_060));
+        assert!(dual.bar_in_session(DAY + 64_800, DAY + 64_860));
+        let dual_clock = BookClock::new_for_schedule(&[60], dual, 1_000, 2_500);
+        assert_eq!(dual_clock.release_wait_ns(DAY + 33_300), 2_500_000_000);
+        assert_eq!(dual_clock.release_wait_ns(DAY + 64_800), 2_500_000_000);
+        assert_eq!(dual_clock.release_wait_ns(DAY + 64_860), 1_000_000_000);
+
+        // 5. P2 StrategyBooks NO_OWNER group recovery when mixed group drops back to one strategy.
+        let ce1 = key_fno(61_001);
+        let ce2 = key_fno(61_002);
+        let ce3 = key_fno(61_003);
+        let member = |name: &str| BookMember {
+            name: name.to_owned(),
+            version: 1,
+            daily_loss_limit_rupees: 50_000,
+            entries_off: false,
+        };
+        let mut books = StrategyBooks::new(
+            &[member("alpha"), member("beta")],
+            &[ce1, ce2, ce3],
+            |k| match k.security_id {
+                61_001 => Some("NIFTY-25Jun2026-25000-CE"),
+                61_002 => Some("NIFTY-25Jun2026-25050-CE"),
+                61_003 => Some("NIFTY-25Jun2026-25100-CE"),
+                _ => None,
+            },
+            20_500,
+        );
+        books.restore(&SavedBooks {
+            day: 20_500,
+            strategies: vec![],
+            holdings: vec![
+                SavedHolding {
+                    security_id: ce1.security_id,
+                    segment: ce1.exchange_segment,
+                    owner: Some("alpha".to_owned()),
+                    shares: 75,
+                    cost_paise: 75 * 10_000,
+                    lot_size: 75,
+                    mark_paise: 10_000,
+                },
+                SavedHolding {
+                    security_id: ce2.security_id,
+                    segment: ce2.exchange_segment,
+                    owner: Some("beta".to_owned()),
+                    shares: 75,
+                    cost_paise: 75 * 10_000,
+                    lot_size: 75,
+                    mark_paise: 10_000,
+                },
+            ],
+        });
+        // Mixed-owner group blocks both alpha (0) and beta (1) from entering ce3 (ki=2).
+        assert_eq!(books.judge_entry(0, 2), Err(REASON_SAME_SIDE_HELD));
+        assert_eq!(books.judge_entry(1, 2), Err(REASON_SAME_SIDE_HELD));
+        // Close alpha's ce1 -> group recovers sole remaining owner beta (1)!
+        books.on_held(
+            901,
+            OpenOrder {
+                owner: 0,
+                ki: 0,
+                key: ce1,
+                intent_id: 1,
+                exit: true,
+                side: Side::Sell,
+                asked_lots: 1,
+                lot_size: 75,
+            },
+        );
+        books.on_sent(901, -75, Some(10_500));
+        books.on_report(Some(901), 0, 0, 1_000);
+        assert_eq!(
+            books.judge_entry(1, 2),
+            Ok(()),
+            "sole remaining strategy beta must recover group ownership after alpha exits"
+        );
+        assert_eq!(
+            books.judge_entry(0, 2),
+            Err(REASON_SAME_SIDE_HELD),
+            "alpha must remain blocked while beta owns the group"
+        );
+    }
+}

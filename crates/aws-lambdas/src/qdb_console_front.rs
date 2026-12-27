@@ -884,15 +884,6 @@ pub trait FrontDeps {
     fn auth_failures(&self) -> &AuthFailureGuard;
 }
 
-/// Returns `true` only for safe relative-origin redirect paths (single leading
-/// `/`, not protocol-relative `//`, no backslashes, no ASCII control bytes).
-fn is_safe_relative_location(loc: &str) -> bool {
-    loc.starts_with('/')
-        && !loc.starts_with("//")
-        && !loc.contains('\\')
-        && !loc.bytes().any(|b| b < 0x20 || b == 0x7f)
-}
-
 /// Legacy `_relay` — forward to the back, translate its typed errors,
 /// pass the base64 body through. Returns the response and the back's (or the
 /// invoke's) error code, `""` when there was none, for the request log.
@@ -905,11 +896,16 @@ async fn relay<D: FrontDeps>(
 ) -> (Value, String) {
     let mut fwd_headers = Map::new();
     for (k, v) in headers {
-        if matches!(
-            k.to_lowercase().as_str(),
-            "accept" | "accept-encoding" | "content-type"
-        ) {
-            fwd_headers.insert(k.clone(), v.clone());
+        let lower = k.to_ascii_lowercase();
+        if !back_gate::is_forbidden_relay_header(&lower)
+            && matches!(
+                lower.as_str(),
+                "accept" | "accept-encoding" | "content-type"
+            )
+            && let Some(s) = v.as_str()
+            && back_gate::is_safe_header_value(s)
+        {
+            fwd_headers.insert(lower, Value::String(s.to_string()));
         }
     }
     let back = deps
@@ -953,8 +949,11 @@ async fn relay<D: FrontDeps>(
     resp_headers.insert("x-content-type-options".to_string(), json!("nosniff"));
     resp_headers.insert("x-frame-options".to_string(), json!("SAMEORIGIN"));
     resp_headers.insert("referrer-policy".to_string(), json!("no-referrer"));
-    let back_headers = match back.get("headers") {
-        Some(Value::Object(o)) => o.clone(),
+    let back_headers: Map<String, Value> = match back.get("headers") {
+        Some(Value::Object(o)) => o
+            .iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+            .collect(),
         _ => Map::new(),
     };
     let is_html = back_headers
@@ -969,20 +968,22 @@ async fn relay<D: FrontDeps>(
         "cache-control",
         "location",
     ] {
+        if back_gate::is_forbidden_relay_header(k) {
+            continue;
+        }
         if k == "cache-control" && force_no_store {
             continue;
         }
         if let Some(v) = back_headers.get(k)
-            && truthy(v)
+            && let Some(s) = v.as_str()
+            && back_gate::is_safe_header_value(s)
         {
             if k == "location" {
-                if let Some(loc) = v.as_str()
-                    && is_safe_relative_location(loc)
-                {
-                    resp_headers.insert(k.to_string(), v.clone());
+                if back_gate::is_safe_relative_location(s) {
+                    resp_headers.insert(k.to_string(), Value::String(s.to_string()));
                 }
             } else {
-                resp_headers.insert(k.to_string(), v.clone());
+                resp_headers.insert(k.to_string(), Value::String(s.to_string()));
             }
         }
     }

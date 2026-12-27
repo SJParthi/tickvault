@@ -3949,7 +3949,7 @@ impl OrderManagementSystem {
                         probe_avg_price,
                         &mut self.pending_verify_fills,
                     );
-                    state_changed |= mutated;
+                    state_changed = mutated;
                     if !flagged_reconcile && order.status != OrderStatus::Traded {
                         if is_valid_transition(order.status, OrderStatus::Traded) {
                             order.status = OrderStatus::Traded;
@@ -3971,7 +3971,7 @@ impl OrderManagementSystem {
                         probe_avg_price,
                         &mut self.pending_verify_fills,
                     );
-                    state_changed |= mutated;
+                    state_changed = mutated;
                     if !flagged_reconcile
                         && order.status != OrderStatus::PartTraded
                         && is_valid_transition(order.status, OrderStatus::PartTraded)
@@ -4046,7 +4046,7 @@ impl OrderManagementSystem {
                         probe_avg_price,
                         &mut self.pending_verify_fills,
                     );
-                    state_changed |= mutated;
+                    state_changed = mutated;
                     if !flagged_reconcile && order.status != *status {
                         if is_valid_transition(order.status, *status) {
                             order.status = *status;
@@ -4134,23 +4134,26 @@ fn verdict_label(verdict: &ExecutionVerdict) -> &'static str {
 /// every price is finite; ENTRY quantity positive; trailing >= 0 finite.
 fn validate_modify_super_fields(modify: &ModifySuperOrderLeg) -> Result<(), OmsError> {
     fn positive_finite(label: &str, value: f64) -> Result<(), OmsError> {
-        if value.is_finite() && value > 0.0 {
+        if validation::is_plausible_fill_price(value) {
             Ok(())
         } else {
             Err(OmsError::RiskRejected {
                 reason: format!(
-                    "super order modify {label} must be positive and finite, got {value}"
+                    "super order modify {label} must be finite, positive, and <= MAX_PLAUSIBLE_MARK_PRICE, got {value}"
                 ),
             })
         }
     }
     fn trailing_ok(value: f64) -> Result<(), OmsError> {
-        if value.is_finite() && value >= 0.0 && value.to_bits() != (-0.0_f64).to_bits() {
+        if value.is_finite()
+            && !value.is_sign_negative()
+            && value <= crate::risk::engine::RiskEngine::MAX_PLAUSIBLE_MARK_PRICE
+        {
             Ok(())
         } else {
             Err(OmsError::RiskRejected {
                 reason: format!(
-                    "super order modify trailingJump must be >= 0.0 and finite, got {value}"
+                    "super order modify trailingJump must be >= 0.0, finite, and <= MAX_PLAUSIBLE_MARK_PRICE, got {value}"
                 ),
             })
         }
@@ -4316,8 +4319,9 @@ fn build_forever_request(
 /// - Cluster H2b: STOP_LOSS_MARKET and IOC are refused
 ///   ([`refuse_retail_algo_disallowed`]); MARKET is allowed (H4a, Dhan converts it)
 /// - MARKET price must be 0.0 (Dhan rejects non-zero, DH-905)
-/// - LIMIT / STOP_LOSS price must be finite and > 0
-/// - STOP_LOSS triggerPrice must be finite and > 0
+/// - LIMIT / STOP_LOSS price must be finite, > 0, and <= `MAX_PLAUSIBLE_MARK_PRICE`
+/// - STOP_LOSS triggerPrice must be finite, > 0, and <= `MAX_PLAUSIBLE_MARK_PRICE`
+/// - Non-SL triggerPrice must be finite, non-negative (rejecting `-0.0`), and <= `MAX_PLAUSIBLE_MARK_PRICE`
 fn validate_order_fields(request: &PlaceOrderRequest) -> Result<(), OmsError> {
     refuse_retail_algo_disallowed(request.order_type, Some(request.validity))?;
     if request.quantity <= 0 {
@@ -4325,10 +4329,13 @@ fn validate_order_fields(request: &PlaceOrderRequest) -> Result<(), OmsError> {
             reason: format!("order quantity must be positive, got {}", request.quantity),
         });
     }
-    if !request.trigger_price.is_finite() || request.trigger_price < 0.0 {
+    if !request.trigger_price.is_finite()
+        || request.trigger_price.is_sign_negative()
+        || request.trigger_price > crate::risk::engine::RiskEngine::MAX_PLAUSIBLE_MARK_PRICE
+    {
         return Err(OmsError::RiskRejected {
             reason: format!(
-                "order triggerPrice must be finite and non-negative, got {}",
+                "order triggerPrice must be finite, non-negative, and <= MAX_PLAUSIBLE_MARK_PRICE, got {}",
                 request.trigger_price
             ),
         });
@@ -4336,6 +4343,7 @@ fn validate_order_fields(request: &PlaceOrderRequest) -> Result<(), OmsError> {
     validate_priced_order(request.order_type, request.price, request.trigger_price)?;
     validation::validate_place_lot_size_and_expiry(
         request.security_id,
+        request.quantity,
         request.lot_size,
         request.expiry_date,
     )
@@ -4344,8 +4352,9 @@ fn validate_order_fields(request: &PlaceOrderRequest) -> Result<(), OmsError> {
 /// Validates modify-order fields before submission to avoid wasting Dhan rate limits.
 ///
 /// Same rules as place: STOP_LOSS_MARKET / IOC refused (Cluster H2b), MARKET
-/// price 0.0, LIMIT / STOP_LOSS price finite and > 0, STOP_LOSS trigger
-/// finite and > 0, positive quantity, finite non-negative trigger_price.
+/// price 0.0, LIMIT / STOP_LOSS price finite, > 0 and <= `MAX_PLAUSIBLE_MARK_PRICE`,
+/// STOP_LOSS trigger finite, > 0 and <= `MAX_PLAUSIBLE_MARK_PRICE`, positive quantity,
+/// finite non-negative (rejecting `-0.0`) trigger_price.
 fn validate_modify_fields(request: &ModifyOrderRequest) -> Result<(), OmsError> {
     refuse_retail_algo_disallowed(request.order_type, Some(request.validity))?;
     if request.quantity <= 0 {
@@ -4356,10 +4365,13 @@ fn validate_modify_fields(request: &ModifyOrderRequest) -> Result<(), OmsError> 
             ),
         });
     }
-    if !request.trigger_price.is_finite() || request.trigger_price < 0.0 {
+    if !request.trigger_price.is_finite()
+        || request.trigger_price.is_sign_negative()
+        || request.trigger_price > crate::risk::engine::RiskEngine::MAX_PLAUSIBLE_MARK_PRICE
+    {
         return Err(OmsError::RiskRejected {
             reason: format!(
-                "modify order triggerPrice must be finite and non-negative, got {}",
+                "modify order triggerPrice must be finite, non-negative, and <= MAX_PLAUSIBLE_MARK_PRICE, got {}",
                 request.trigger_price
             ),
         });
@@ -4370,9 +4382,8 @@ fn validate_modify_fields(request: &ModifyOrderRequest) -> Result<(), OmsError> 
 /// Cluster H2b / H4a: the price rules of an order that passed
 /// [`refuse_retail_algo_disallowed`] (a MARKET, LIMIT or STOP_LOSS): a MARKET
 /// carries price 0.0 (Dhan prices it with market protection); a LIMIT or
-/// STOP_LOSS price must be finite and > 0, and a STOP_LOSS trigger finite and
-/// > 0. Before H2b a LIMIT priced 0 or NaN reached the wire; each caller
-/// checked it.
+/// STOP_LOSS price must be finite, > 0, and <= `MAX_PLAUSIBLE_MARK_PRICE`, and
+/// a STOP_LOSS trigger finite, > 0, and <= `MAX_PLAUSIBLE_MARK_PRICE`.
 fn validate_priced_order(
     order_type: OrderType,
     price: f64,
@@ -4386,18 +4397,18 @@ fn validate_priced_order(
         }
         return Ok(());
     }
-    if !(price.is_finite() && price > 0.0) {
+    if !validation::is_plausible_fill_price(price) {
         return Err(OmsError::RiskRejected {
             reason: format!(
-                "{} order price must be positive and finite, got {price}",
+                "{} order price must be positive, finite, and <= MAX_PLAUSIBLE_MARK_PRICE, got {price}",
                 order_type.as_str()
             ),
         });
     }
-    if order_type == OrderType::StopLoss && !(trigger_price.is_finite() && trigger_price > 0.0) {
+    if order_type == OrderType::StopLoss && !validation::is_plausible_fill_price(trigger_price) {
         return Err(OmsError::RiskRejected {
             reason: format!(
-                "STOP_LOSS orders require a positive, finite triggerPrice, got {trigger_price}"
+                "STOP_LOSS orders require a positive, finite triggerPrice <= MAX_PLAUSIBLE_MARK_PRICE, got {trigger_price}"
             ),
         });
     }
@@ -4408,7 +4419,7 @@ fn validate_priced_order(
 ///
 /// For BUY orders: target must exceed entry, SL must be below entry.
 /// For SELL orders: target must be below entry, SL must exceed entry.
-/// All prices must be finite and positive. Pure function — no I/O.
+/// All prices must be finite, positive, and <= `MAX_PLAUSIBLE_MARK_PRICE`. Pure function — no I/O.
 ///
 /// Wired by `place_super_order` Step 0b (Cluster B, 2026-07-14) for the
 /// relative-ordering check on LIMIT entries.
@@ -4419,22 +4430,24 @@ pub(crate) fn validate_super_order_prices(
     target_price: f64,
     stop_loss_price: f64,
 ) -> Result<(), OmsError> {
-    if !price.is_finite() || price <= 0.0 {
-        return Err(OmsError::RiskRejected {
-            reason: format!("super order entry price must be finite and positive, got {price}"),
-        });
-    }
-    if !target_price.is_finite() || target_price <= 0.0 {
+    if !validation::is_plausible_fill_price(price) {
         return Err(OmsError::RiskRejected {
             reason: format!(
-                "super order target price must be finite and positive, got {target_price}"
+                "super order entry price must be finite, positive, and <= MAX_PLAUSIBLE_MARK_PRICE, got {price}"
             ),
         });
     }
-    if !stop_loss_price.is_finite() || stop_loss_price <= 0.0 {
+    if !validation::is_plausible_fill_price(target_price) {
         return Err(OmsError::RiskRejected {
             reason: format!(
-                "super order stop loss price must be finite and positive, got {stop_loss_price}"
+                "super order target price must be finite, positive, and <= MAX_PLAUSIBLE_MARK_PRICE, got {target_price}"
+            ),
+        });
+    }
+    if !validation::is_plausible_fill_price(stop_loss_price) {
+        return Err(OmsError::RiskRejected {
+            reason: format!(
+                "super order stop loss price must be finite, positive, and <= MAX_PLAUSIBLE_MARK_PRICE, got {stop_loss_price}"
             ),
         });
     }
@@ -7901,11 +7914,11 @@ mod tests {
         ];
         prop_oneof![
             (0_u64..4, any::<bool>(), any::<bool>(), 1_i64..6).prop_map(
-                |(security_id, buy, limit, quantity)| PaperOp::Place {
+                |(security_id, buy, limit, lots)| PaperOp::Place {
                     security_id,
                     buy,
                     limit,
-                    quantity
+                    quantity: lots * 25,
                 }
             ),
             (
@@ -8057,6 +8070,9 @@ mod tests {
                 let a = run_paper_op(&mut pooled, &mut placed_a, op);
                 let b = run_paper_op(&mut on_demand, &mut placed_b, op);
                 proptest::prop_assert_eq!(&a, &b, "op {:?}", op);
+            }
+            if ops.iter().any(|op| matches!(op, PaperOp::Place { .. })) {
+                proptest::prop_assert!(pooled.total_placed() > 0);
             }
             proptest::prop_assert_eq!(comparable_book(&pooled), comparable_book(&on_demand));
             proptest::prop_assert_eq!(pooled.total_placed(), on_demand.total_placed());
@@ -8286,150 +8302,6 @@ mod tests {
         oms.orders.insert(order_id.to_owned(), order);
     }
 
-    /// DRY-RUN must be byte-identical: the readiness gate is NEVER consulted and
-    /// NO token is fetched — a paper order succeeds with no readiness installed.
-    #[tokio::test]
-    async fn test_place_order_dry_run_ignores_readiness_gate_byte_identical() {
-        // Default OMS is dry-run; NO readiness installed.
-        let (mut oms, calls, _rot) = make_live_oms_counting("http://127.0.0.1:1");
-        oms.dry_run = true;
-        let result = oms.place_order(make_place_request()).await;
-        assert!(result.is_ok());
-        assert!(result.unwrap().starts_with("PAPER-"));
-        assert_eq!(
-            calls.load(AtomicOrdering::SeqCst),
-            0,
-            "dry-run fetches no token"
-        );
-    }
-
-    /// LIVE place with NO readiness installed is fail-closed refused BEFORE any
-    /// HTTP call or token fetch.
-    #[tokio::test]
-    async fn test_place_order_live_refused_when_no_readiness_installed_zero_http_zero_token_fetch()
-    {
-        let (mut oms, calls, _rot) = make_live_oms_counting("http://127.0.0.1:1");
-        let result = oms.place_order(make_place_request()).await;
-        assert!(matches!(
-            result.unwrap_err(),
-            OmsError::OrderReadinessRefused { reason: "no_probe" }
-        ));
-        assert_eq!(
-            calls.load(AtomicOrdering::SeqCst),
-            0,
-            "gate refuses before token fetch"
-        );
-    }
-
-    /// LIVE modify with NO readiness installed is fail-closed refused (Modify is
-    /// NOT exempt).
-    #[tokio::test]
-    async fn test_modify_order_live_refused_when_no_readiness() {
-        let (mut oms, calls, _rot) = make_live_oms_counting("http://127.0.0.1:1");
-        insert_open_order(&mut oms, "1");
-        let request = ModifyOrderRequest {
-            order_type: OrderType::Limit,
-            quantity: 75,
-            price: 250.0,
-            trigger_price: 0.0,
-            validity: OrderValidity::Day,
-            disclosed_quantity: 0,
-        };
-        let result = oms.modify_order("1", request).await;
-        assert!(matches!(
-            result.unwrap_err(),
-            OmsError::OrderReadinessRefused { .. }
-        ));
-        assert_eq!(calls.load(AtomicOrdering::SeqCst), 0);
-    }
-
-    /// LIVE place while HALTED is refused BEFORE any token fetch.
-    #[tokio::test]
-    async fn test_place_order_refused_when_halted() {
-        let (mut oms, calls, _rot) = make_live_oms_counting("http://127.0.0.1:1");
-        install_ready(&mut oms);
-        oms.engage_halt("DH-903", "account issue".to_owned());
-        let result = oms.place_order(make_place_request()).await;
-        assert!(matches!(
-            result.unwrap_err(),
-            OmsError::OrderPathHalted { cause: "DH-903" }
-        ));
-        assert_eq!(calls.load(AtomicOrdering::SeqCst), 0);
-    }
-
-    /// R8: `reset_daily` does NOT clear the halt latch.
-    #[test]
-    fn test_reset_daily_does_not_clear_halt() {
-        let mut oms = make_oms_with_order("1", OrderStatus::Confirmed);
-        oms.engage_halt("DH-902", "no api access".to_owned());
-        assert!(oms.is_order_halted());
-        oms.reset_daily();
-        assert!(oms.is_order_halted(), "halt must survive the daily reset");
-    }
-
-    /// Operator-driven `clear_order_halt` re-enables the live place path.
-    #[tokio::test]
-    async fn test_clear_order_halt_reenables_live_place() {
-        let body = r#"{"orderId":"DHAN-9","orderStatus":"TRANSIT"}"#;
-        let (base_url, handle) = start_oms_mock(200, body).await;
-        let mut oms = make_live_oms(&base_url);
-        install_ready(&mut oms);
-        oms.engage_halt("DH-902", "no api access".to_owned());
-        assert!(oms.place_order(make_place_request()).await.is_err());
-        oms.clear_order_halt();
-        assert!(!oms.is_order_halted());
-        let result = oms.place_order(make_place_request()).await;
-        assert!(result.is_ok());
-        handle.abort();
-    }
-
-    /// R4: cancel is EXEMPT from the halt gate — it must still reach the broker so
-    /// the operator can flatten during a halt.
-    #[tokio::test]
-    async fn test_cancel_order_exempt_from_halt_gate() {
-        let body = r#"{"orderId":"1","orderStatus":"CANCELLED"}"#;
-        let (base_url, handle) = start_oms_mock(200, body).await;
-        let (mut oms, calls, _rot) = make_live_oms_counting(&base_url);
-        insert_open_order(&mut oms, "1");
-        oms.engage_halt("DH-903", "account issue".to_owned());
-        // No readiness installed either — cancel is exempt from BOTH gates.
-        let result = oms.cancel_order("1").await;
-        assert!(result.is_ok(), "cancel must proceed despite the halt");
-        assert!(
-            calls.load(AtomicOrdering::SeqCst) >= 1,
-            "cancel reached the token fetch"
-        );
-        handle.abort();
-    }
-
-    /// DH-901 rotates the token exactly once, then HALTS (R19: never trips the
-    /// circuit breaker). Paused clock collapses the 5s rotate delay.
-    #[tokio::test(start_paused = true)]
-    async fn test_dh901_rotates_once_then_halts() {
-        let body = r#"{"errorType":"INVALID_AUTHENTICATION","errorCode":"DH-901","errorMessage":"invalid"}"#;
-        let responses = vec![(401u16, body.to_owned()); 2];
-        let (base_url, handle) = start_multi_mock(responses).await;
-        let (mut oms, _calls, rotations) = make_live_oms_counting(&base_url);
-        install_ready(&mut oms);
-        let result = oms.place_order(make_place_request()).await;
-        assert!(matches!(
-            result.unwrap_err(),
-            OmsError::OrderPathHalted { cause: "DH-901" }
-        ));
-        assert_eq!(
-            rotations.load(AtomicOrdering::SeqCst),
-            1,
-            "exactly one rotate"
-        );
-        assert!(oms.is_order_halted());
-        assert_eq!(
-            oms.circuit_breaker.failure_count(),
-            0,
-            "R19: DH-901 is circuit-breaker-exempt"
-        );
-        handle.abort();
-    }
-
     /// Recording alert sink for the engine-policy dispatch tests.
     #[derive(Clone, Default)]
     struct RecordingSink {
@@ -8448,314 +8320,6 @@ mod tests {
                 .iter()
                 .filter(|a| pred(a))
                 .count()
-        }
-    }
-
-    /// F-A/R14: DATA-807 refreshes the token ONCE then returns TokenExpired with
-    /// NO halt (the renewal loop + AUTH-GAP-05 own the self-heal); CB-exempt.
-    #[tokio::test(start_paused = true)]
-    async fn test_data807_retry_once_no_halt_returns_token_expired() {
-        let body = r#"{"errorType":"x","errorCode":807,"errorMessage":"expired"}"#;
-        let responses = vec![(401u16, body.to_owned()); 2];
-        let (base_url, handle) = start_multi_mock(responses).await;
-        let (mut oms, _calls, rotations) = make_live_oms_counting(&base_url);
-        install_ready(&mut oms);
-        let err = oms.place_order(make_place_request()).await.unwrap_err();
-        assert!(matches!(err, OmsError::TokenExpired), "got {err:?}");
-        assert!(!oms.is_order_halted(), "807 must NOT halt (R14)");
-        assert_eq!(
-            rotations.load(AtomicOrdering::SeqCst),
-            1,
-            "exactly one refresh"
-        );
-        assert_eq!(
-            oms.circuit_breaker.failure_count(),
-            0,
-            "807 is circuit-breaker-exempt"
-        );
-        handle.abort();
-    }
-
-    /// F-A/R16: DATA-806 on the order surface poisons readiness (self-heals on
-    /// the next OK probe) and does NOT halt. The second place refuses at the gate.
-    #[tokio::test]
-    async fn test_data806_on_order_surface_poisons_readiness() {
-        let body = r#"{"errorType":"x","errorCode":806,"errorMessage":"not subscribed"}"#;
-        let (base_url, handle) = start_oms_mock(403, body).await;
-        let mut oms = make_live_oms(&base_url);
-        install_ready(&mut oms);
-        let first = oms.place_order(make_place_request()).await.unwrap_err();
-        assert!(
-            matches!(first, OmsError::DhanApiError { .. }),
-            "got {first:?}"
-        );
-        assert!(!oms.is_order_halted(), "806 must NOT halt (R16)");
-        // Second place: readiness now poisoned → refused pre-HTTP.
-        let second = oms.place_order(make_place_request()).await.unwrap_err();
-        assert!(
-            matches!(
-                second,
-                OmsError::OrderReadinessRefused {
-                    reason: "profile_invalid"
-                }
-            ),
-            "got {second:?}"
-        );
-        handle.abort();
-    }
-
-    /// F-A/R19: DH-902/903 and DATA-810 halt VIA an error RESPONSE (through the
-    /// classifier dispatch, not a direct engage_halt), and are CB-exempt.
-    #[tokio::test]
-    async fn test_dh902_903_data810_halt_via_error_response() {
-        let cases: [(u16, &str, &str); 3] = [
-            (
-                403,
-                r#"{"errorType":"x","errorCode":"DH-902","errorMessage":"no access"}"#,
-                "DH-902",
-            ),
-            (
-                403,
-                r#"{"errorType":"x","errorCode":"DH-903","errorMessage":"account"}"#,
-                "DH-903",
-            ),
-            (
-                400,
-                r#"{"errorType":"x","errorCode":810,"errorMessage":"client id"}"#,
-                "DATA-810",
-            ),
-        ];
-        for (status, body, cause) in cases {
-            let (base_url, handle) = start_oms_mock(status, body).await;
-            let mut oms = make_live_oms(&base_url);
-            install_ready(&mut oms);
-            let err = oms.place_order(make_place_request()).await.unwrap_err();
-            assert!(
-                matches!(err, OmsError::OrderPathHalted { cause: c } if c == cause),
-                "expected halt {cause}, got {err:?}"
-            );
-            assert!(oms.is_order_halted());
-            assert_eq!(
-                oms.circuit_breaker.failure_count(),
-                0,
-                "halt class {cause} must be circuit-breaker-exempt"
-            );
-            handle.abort();
-        }
-    }
-
-    /// F-A/R19: a transient/input class (DH-908, NeverRetry on Place) DOES trip
-    /// the circuit breaker and does NOT halt.
-    #[tokio::test]
-    async fn test_transient_error_trips_circuit_breaker_and_does_not_halt() {
-        let body = r#"{"errorType":"x","errorCode":"DH-908","errorMessage":"server"}"#;
-        let (base_url, handle) = start_oms_mock(500, body).await;
-        let mut oms = make_live_oms(&base_url);
-        install_ready(&mut oms);
-        let err = oms.place_order(make_place_request()).await.unwrap_err();
-        assert!(matches!(err, OmsError::DhanApiError { .. }), "got {err:?}");
-        assert!(!oms.is_order_halted(), "transient class must not halt");
-        assert_eq!(
-            oms.circuit_breaker.failure_count(),
-            1,
-            "R19: a transient class trips the circuit breaker"
-        );
-        handle.abort();
-    }
-
-    /// F-A + F-E: the exhausted DH-904 ladder fires EXACTLY ONE operator alert
-    /// (Dh904LadderExhausted) — NOT a trailing OrderRejected too.
-    #[tokio::test(start_paused = true)]
-    async fn test_dh904_ladder_exhausted_fires_single_alert() {
-        let body = r#"{"errorType":"x","errorCode":"DH-904","errorMessage":"throttled"}"#;
-        let responses = vec![(429u16, body.to_owned()); 5];
-        let (base_url, handle) = start_multi_mock(responses).await;
-        let mut oms = make_live_oms_no_timeout(&base_url);
-        install_ready(&mut oms);
-        let sink = RecordingSink::default();
-        oms.set_alert_sink(Box::new(sink.clone()));
-        let err = oms.place_order(make_place_request()).await.unwrap_err();
-        assert!(matches!(err, OmsError::DhanRateLimited), "got {err:?}");
-        assert_eq!(
-            sink.count(|a| matches!(a, OmsAlert::Dh904LadderExhausted { .. })),
-            1,
-            "exactly one ladder-exhausted alert"
-        );
-        assert_eq!(
-            sink.count(|a| matches!(a, OmsAlert::OrderRejected { .. })),
-            0,
-            "F-E: no trailing OrderRejected on ladder exhaustion"
-        );
-        handle.abort();
-    }
-
-    /// C2: during ONE 60s DATA-805 stop-all episode the operator alert fires
-    /// exactly ONCE, not per throttled call (audit-findings Rule 4).
-    #[tokio::test]
-    async fn test_stop_all_alert_fires_once_per_episode() {
-        let body = r#"{"errorType":"x","errorCode":805,"errorMessage":"too many"}"#;
-        let (base_url, handle) = start_oms_mock(400, body).await;
-        let mut oms = make_live_oms(&base_url);
-        install_ready(&mut oms);
-        let sink = RecordingSink::default();
-        oms.set_alert_sink(Box::new(sink.clone()));
-        // First place: HTTP 805 engages the cooldown latch + fires ONE alert.
-        let first = oms.place_order(make_place_request()).await.unwrap_err();
-        assert!(
-            matches!(first, OmsError::DhanApiError { .. }),
-            "got {first:?}"
-        );
-        // Second place: latch engaged → refused pre-HTTP; alert NOT re-fired.
-        let second = oms.place_order(make_place_request()).await.unwrap_err();
-        assert!(
-            matches!(second, OmsError::StopAllCooldown { .. }),
-            "got {second:?}"
-        );
-        assert_eq!(
-            sink.count(|a| matches!(a, OmsAlert::OrderApiStopAll { .. })),
-            1,
-            "C2: exactly one stop-all alert per 60s episode"
-        );
-        handle.abort();
-    }
-
-    /// C1: clearing the halt also resets the circuit breaker (it can be left
-    /// stuck HalfOpen when a halt-class error lands after a CB HalfOpen probe).
-    #[test]
-    fn test_clear_order_halt_resets_circuit_breaker() {
-        let mut oms = make_oms_with_order("1", OrderStatus::Confirmed);
-        // Force the CB open, then halt.
-        for _ in 0..10 {
-            oms.circuit_breaker.record_failure();
-        }
-        assert!(oms.circuit_breaker.failure_count() >= 1);
-        oms.engage_halt("DH-902", "no api access".to_owned());
-        oms.clear_order_halt();
-        assert!(!oms.is_order_halted());
-        assert_eq!(
-            oms.circuit_breaker.failure_count(),
-            0,
-            "C1: clear_order_halt resets the circuit breaker"
-        );
-        assert_eq!(
-            oms.circuit_breaker.state(),
-            super::super::circuit_breaker::CircuitState::Closed
-        );
-    }
-
-    /// Security fix: the OMS-halt detail (which embeds the raw broker body) is
-    /// routed through the secret-redacting REST-body capture — a JWT-shaped
-    /// token in the body never survives into the OmsHalted alert detail.
-    #[tokio::test]
-    async fn test_halt_detail_is_sanitized() {
-        let body = r#"{"errorType":"x","errorCode":"DH-902","accessToken":"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.abcdefghijklmnopqrstuvwx"}"#; // secret-scan-ignore: made-up token in a test
-        let (base_url, handle) = start_oms_mock(403, body).await;
-        let mut oms = make_live_oms(&base_url);
-        install_ready(&mut oms);
-        let sink = RecordingSink::default();
-        oms.set_alert_sink(Box::new(sink.clone()));
-        let _ = oms.place_order(make_place_request()).await.unwrap_err();
-        let alerts = sink.alerts.lock().expect("sink lock");
-        let detail = alerts
-            .iter()
-            .find_map(|a| match a {
-                OmsAlert::OmsHalted { detail, .. } => Some(detail.clone()),
-                _ => None,
-            })
-            .expect("OmsHalted alert fired");
-        assert!(
-            !detail.contains("eyJhbGci"),
-            "raw JWT leaked into halt detail: {detail}"
-        );
-        assert!(
-            detail.contains("REDACTED"),
-            "detail must be redacted: {detail}"
-        );
-        handle.abort();
-    }
-
-    /// Security fix: the OrderRejected reason (raw broker body) is redacted.
-    #[tokio::test]
-    async fn test_order_rejected_reason_is_sanitized() {
-        let body = r#"{"errorType":"x","errorCode":"DH-905","accessToken":"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.abcdefghijklmnopqrstuvwx"}"#; // secret-scan-ignore: made-up token in a test
-        let (base_url, handle) = start_oms_mock(400, body).await;
-        let mut oms = make_live_oms(&base_url);
-        install_ready(&mut oms);
-        let sink = RecordingSink::default();
-        oms.set_alert_sink(Box::new(sink.clone()));
-        let _ = oms.place_order(make_place_request()).await.unwrap_err();
-        let alerts = sink.alerts.lock().expect("sink lock");
-        let reason = alerts
-            .iter()
-            .find_map(|a| match a {
-                OmsAlert::OrderRejected { reason, .. } => Some(reason.clone()),
-                _ => None,
-            })
-            .expect("OrderRejected alert fired");
-        assert!(
-            !reason.contains("eyJhbGci"),
-            "raw JWT leaked into reject reason: {reason}"
-        );
-        handle.abort();
-    }
-
-    /// C3/F-D: on a live boot with NO readiness installed, the no_probe refusal
-    /// alert is edge-latched (loud once), not fired on every call.
-    #[tokio::test]
-    async fn test_no_probe_refusal_alert_is_edge_latched() {
-        let (mut oms, _calls, _rot) = make_live_oms_counting("http://127.0.0.1:1");
-        let sink = RecordingSink::default();
-        oms.set_alert_sink(Box::new(sink.clone()));
-        for _ in 0..5 {
-            let err = oms.place_order(make_place_request()).await.unwrap_err();
-            assert!(matches!(
-                err,
-                OmsError::OrderReadinessRefused { reason: "no_probe" }
-            ));
-        }
-        assert_eq!(
-            sink.count(|a| matches!(a, OmsAlert::OrderReadinessRefused { .. })),
-            1,
-            "C3/F-D: no_probe refusal alerts once per episode, not per call"
-        );
-    }
-
-    /// Every `OmsAlert` operator message carries the 🔷 DHAN broker badge so any
-    /// future sink inherits broker attribution (noise-lock strategy).
-    #[test]
-    fn test_all_oms_alert_operator_messages_start_with_dhan_badge() {
-        let alerts = vec![
-            OmsAlert::CircuitBreakerOpened {
-                consecutive_failures: 3,
-            },
-            OmsAlert::CircuitBreakerClosed,
-            OmsAlert::RateLimitExhausted {
-                limit_type: "per_second".to_owned(),
-            },
-            OmsAlert::OrderRejected {
-                correlation_id: "c".to_owned(),
-                reason: "r".to_owned(),
-            },
-            OmsAlert::OrderReadinessRefused {
-                reason: "no_probe",
-                correlation_id: "c".to_owned(),
-            },
-            OmsAlert::OmsHalted {
-                cause: "DH-902",
-                detail: "d".to_owned(),
-            },
-            OmsAlert::Dh904LadderExhausted {
-                operation: "place",
-                attempts: 4,
-            },
-            OmsAlert::OrderApiStopAll { cooldown_secs: 60 },
-        ];
-        for alert in alerts {
-            let msg = alert.operator_message();
-            assert!(
-                msg.starts_with("🔷 DHAN"),
-                "operator message must carry the DHAN badge: {msg}"
-            );
         }
     }
 
@@ -8871,1114 +8435,156 @@ mod tests {
         oms.super_orders.insert(entry_order_id.to_owned(), managed);
     }
 
-    // --- place_super_order ---
-
-    #[tokio::test]
-    async fn test_place_super_order_dry_run_three_leg_registry() {
-        let mut oms = make_dry_oms();
-
-        let placement = oms
-            .place_super_order(make_super_request(), 1_800)
-            .await
-            .unwrap();
-
-        assert_eq!(placement.entry_order_id, "PAPER-SO-1");
-        assert_eq!(placement.legs.len(), 3);
-
-        // Entry leg tracked as a normal ManagedOrder (Confirmed).
-        let entry = oms.order("PAPER-SO-1").unwrap();
-        assert_eq!(entry.status, OrderStatus::Confirmed);
-        assert_eq!(entry.quantity, 75);
-
-        // Registry carries the 3-leg shape with PENDING exit legs.
-        let so = oms.super_order("PAPER-SO-1").unwrap();
-        assert_eq!(so.entry_status_raw, "CONFIRMED");
-        assert_eq!(so.target.order_id, "PAPER-SO-1-TGT");
-        assert_eq!(so.target.status_raw, "PENDING");
-        assert!((so.target.price - 110.0).abs() < f64::EPSILON);
-        assert_eq!(so.stop_loss.order_id, "PAPER-SO-1-SL");
-        assert_eq!(so.stop_loss.status_raw, "PENDING");
-        assert!((so.stop_loss.price - 95.0).abs() < f64::EPSILON);
-        assert_eq!(oms.total_placed(), 1);
-    }
-
-    #[tokio::test]
-    async fn test_place_super_order_wires_price_ordering_validation() {
-        // BUY with target BELOW entry — must be refused by the wired
-        // validate_super_order_prices (Step 0b), pre-HTTP, zero placed.
-        let mut oms = make_dry_oms();
-        let mut request = make_super_request();
-        request.target_price = 90.0;
-
-        let result = oms.place_super_order(request, 1_800).await;
-        assert!(matches!(result, Err(OmsError::RiskRejected { .. })));
-        assert_eq!(oms.total_placed(), 0);
-    }
-
-    #[tokio::test]
-    async fn test_place_super_order_boundary_oversize_freeze_refused() {
-        // quantity > freeze_limit ⇒ typed refusal (no sliced-super endpoint).
-        let mut oms = make_dry_oms();
-        let mut request = make_super_request();
-        request.quantity = 150;
-
-        let result = oms.place_super_order(request, 100).await;
-        let err = result.unwrap_err();
-        assert!(matches!(err, OmsError::RiskRejected { .. }));
-        assert!(err.to_string().contains("freeze"));
-        assert_eq!(oms.total_placed(), 0);
-        // Boundary: exactly AT the freeze limit is accepted.
-        let mut at_freeze = make_super_request();
-        at_freeze.quantity = 150;
-        at_freeze.lot_size = 75;
-        assert!(oms.place_super_order(at_freeze, 150).await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_place_super_order_rate_limited_zero_placed() {
-        let api_client = OrderApiClient::new(
-            reqwest::Client::new(),
-            "https://api.dhan.co/v2".to_owned(),
-            "100".to_owned(),
-        );
-        let mut oms = OrderManagementSystem::new(
-            api_client,
-            OrderRateLimiter::new(1),
-            Box::new(TestTokenProvider),
-            "100".to_owned(),
-        );
-
-        assert!(
-            oms.place_super_order(make_super_request(), 1_800)
-                .await
-                .is_ok()
-        );
-        let second = oms.place_super_order(make_super_request(), 1_800).await;
-        assert!(matches!(second, Err(OmsError::RateLimited)));
-        assert_eq!(oms.total_placed(), 1);
-    }
-
-    #[tokio::test]
-    async fn test_place_super_order_circuit_breaker_open_rejected() {
-        let mut oms = make_dry_oms();
-        // Trip the breaker (bounded walk to open).
-        for _ in 0..100 {
-            oms.circuit_breaker.record_failure();
-            if oms.circuit_breaker.check().is_err() {
-                break;
-            }
-        }
-        let result = oms.place_super_order(make_super_request(), 1_800).await;
-        assert!(matches!(result, Err(OmsError::CircuitBreakerOpen)));
-    }
-
-    #[tokio::test]
-    async fn test_place_super_order_live_mock_parses_leg_details() {
-        let body = r#"{"orderId":"SO-100","orderStatus":"PENDING","legDetails":[{"orderId":"SO-100-T","legName":"TARGET_LEG","orderStatus":"PENDING","price":110.0},{"orderId":"SO-100-S","legName":"STOP_LOSS_LEG","orderStatus":"PENDING","price":95.0}]}"#;
-        let (base_url, handle) = start_oms_mock(200, body).await;
-
-        let mut oms = make_live_oms(&base_url);
-        install_ready(&mut oms);
-        let placement = oms
-            .place_super_order(make_super_request(), 1_800)
-            .await
-            .unwrap();
-
-        assert_eq!(placement.entry_order_id, "SO-100");
-        // Entry synthesized from the top level + the 2 response legs.
-        assert_eq!(placement.legs.len(), 3);
-
-        let so = oms.super_order("SO-100").unwrap();
-        assert_eq!(so.target.order_id, "SO-100-T");
-        assert_eq!(so.stop_loss.order_id, "SO-100-S");
-        assert_eq!(so.entry_status_raw, "PENDING");
-
-        let entry = oms.order("SO-100").unwrap();
-        assert_eq!(entry.status, OrderStatus::Pending);
-        assert_eq!(oms.total_placed(), 1);
-        handle.abort();
-    }
-
-    #[tokio::test]
-    async fn test_place_super_order_live_400_records_cb_failure() {
-        let body = r#"{"errorType":"INPUT_EXCEPTION","errorCode":"DH-905","errorMessage":"bad"}"#;
-        let (base_url, handle) = start_oms_mock(400, body).await;
-
-        let mut oms = make_live_oms(&base_url);
-        install_ready(&mut oms);
-        let result = oms.place_super_order(make_super_request(), 1_800).await;
-        assert!(result.is_err());
-        assert_eq!(oms.circuit_breaker.failure_count(), 1);
-        handle.abort();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn test_place_super_order_live_429_no_cb_trip() {
-        let body = r#"{"errorType":"RATE_LIMIT","errorCode":"DH-904","errorMessage":"throttled"}"#;
-        let responses = vec![(429u16, body.to_owned()); 5];
-        let (base_url, handle) = start_multi_mock(responses).await;
-
-        let mut oms = make_live_oms_no_timeout(&base_url);
-        install_ready(&mut oms);
-        let result = oms.place_super_order(make_super_request(), 1_800).await;
-        assert!(matches!(result.unwrap_err(), OmsError::DhanRateLimited));
-        assert_eq!(oms.circuit_breaker.failure_count(), 0);
-        handle.abort();
-    }
-
-    // --- modify_super_order_leg ---
-
-    #[tokio::test]
-    async fn test_modify_super_order_leg_dry_run_target_price() {
-        let mut oms = make_dry_oms();
-        oms.place_super_order(make_super_request(), 1_800)
-            .await
-            .unwrap();
-
-        let result = oms
-            .modify_super_order_leg(
-                "PAPER-SO-1",
-                ModifySuperOrderLeg::Target {
-                    target_price: 112.5,
-                },
-            )
-            .await;
-        assert!(result.is_ok());
-
-        let so = oms.super_order("PAPER-SO-1").unwrap();
-        assert!((so.target.price - 112.5).abs() < f64::EPSILON);
-        assert_eq!(so.modification_count, 1);
-    }
-
-    #[tokio::test]
-    async fn test_modify_super_order_leg_dry_run_stop_loss_trailing() {
-        let mut oms = make_dry_oms();
-        oms.place_super_order(make_super_request(), 1_800)
-            .await
-            .unwrap();
-
-        let result = oms
-            .modify_super_order_leg(
-                "PAPER-SO-1",
-                ModifySuperOrderLeg::StopLoss {
-                    stop_loss_price: 96.0,
-                    trailing_jump: 0.5,
-                },
-            )
-            .await;
-        assert!(result.is_ok());
-
-        let so = oms.super_order("PAPER-SO-1").unwrap();
-        assert!((so.stop_loss.price - 96.0).abs() < f64::EPSILON);
-        assert!((so.trailing_jump - 0.5).abs() < f64::EPSILON);
-        assert_eq!(so.modification_count, 1);
-    }
-
-    #[tokio::test]
-    async fn test_modify_super_order_leg_unknown_id_not_found() {
-        let mut oms = make_dry_oms();
-        let result = oms
-            .modify_super_order_leg(
-                "SO-NOPE",
-                ModifySuperOrderLeg::Target {
-                    target_price: 112.5,
-                },
-            )
-            .await;
-        assert!(matches!(result, Err(OmsError::OrderNotFound { .. })));
-    }
-
-    #[tokio::test]
-    async fn test_modify_super_order_leg_boundary_25_mod_cap() {
-        let mut oms = make_dry_oms();
-        oms.place_super_order(make_super_request(), 1_800)
-            .await
-            .unwrap();
-        oms.super_orders
-            .get_mut("PAPER-SO-1")
-            .unwrap()
-            .modification_count = MAX_MODIFICATIONS_PER_ORDER;
-
-        let result = oms
-            .modify_super_order_leg(
-                "PAPER-SO-1",
-                ModifySuperOrderLeg::Target {
-                    target_price: 112.5,
-                },
-            )
-            .await;
-        let err = result.unwrap_err();
-        assert!(matches!(err, OmsError::RiskRejected { .. }));
-        assert!(err.to_string().contains("modifications"));
-    }
-
-    #[tokio::test]
-    async fn test_modify_super_order_leg_entry_gate_confirmed_refused_pending_allowed() {
-        let mut oms = make_dry_oms();
-        oms.place_super_order(make_super_request(), 1_800)
-            .await
-            .unwrap();
-
-        let entry_modify = ModifySuperOrderLeg::Entry {
-            order_type: OrderType::Limit,
-            quantity: 75,
-            price: 101.0,
-            target_price: 111.0,
-            stop_loss_price: 96.0,
-            trailing_jump: 0.0,
-        };
-
-        // Paper entry is CONFIRMED — not in the 07a §3 modifiable set.
-        let refused = oms
-            .modify_super_order_leg("PAPER-SO-1", entry_modify.clone())
-            .await;
-        assert!(matches!(refused, Err(OmsError::RiskRejected { .. })));
-
-        // Flip the raw entry status to PENDING — now allowed, and both the
-        // registry AND the tracked entry ManagedOrder update.
-        oms.super_orders
-            .get_mut("PAPER-SO-1")
-            .unwrap()
-            .entry_status_raw = "PENDING".to_owned();
-        assert!(
-            oms.modify_super_order_leg("PAPER-SO-1", entry_modify)
-                .await
-                .is_ok()
-        );
-        let so = oms.super_order("PAPER-SO-1").unwrap();
-        assert!((so.entry_price - 101.0).abs() < f64::EPSILON);
-        assert_eq!(so.modification_count, 1);
-        let entry = oms.order("PAPER-SO-1").unwrap();
-        assert!((entry.price - 101.0).abs() < f64::EPSILON);
-        assert_eq!(entry.modification_count, 1);
-    }
-
-    #[tokio::test]
-    async fn test_modify_super_order_leg_live_mock_success() {
-        let place_body =
-            r#"{"orderId":"SO-100","orderStatus":"PENDING","legDetails":[]}"#.to_owned();
-        let modify_body = r#"{"orderId":"SO-100","orderStatus":"PENDING"}"#.to_owned();
-        let (base_url, handle) =
-            start_multi_mock(vec![(200, place_body), (200, modify_body)]).await;
-
-        let mut oms = make_live_oms(&base_url);
-        install_ready(&mut oms);
-        oms.place_super_order(make_super_request(), 1_800)
-            .await
-            .unwrap();
-
-        let result = oms
-            .modify_super_order_leg(
-                "SO-100",
-                ModifySuperOrderLeg::Target {
-                    target_price: 112.5,
-                },
-            )
-            .await;
-        assert!(result.is_ok());
-
-        let so = oms.super_order("SO-100").unwrap();
-        assert!((so.target.price - 112.5).abs() < f64::EPSILON);
-        assert_eq!(so.modification_count, 1);
-        handle.abort();
-    }
-
     #[test]
-    fn test_build_super_modify_request_wire_body_order_id_and_trailing() {
-        // The modify BODY always carries orderId (Ruling 2 fix 1); StopLoss
-        // + Entry arms ALWAYS serialize trailingJump (fix 2 — omission
-        // cancels the trail); TARGET_LEG bodies stay minimal (U8).
-        let stop_loss = build_super_modify_request(
-            "100",
-            "SO-1",
-            &ModifySuperOrderLeg::StopLoss {
-                stop_loss_price: 96.0,
-                trailing_jump: 0.0,
-            },
-        );
-        let json = serde_json::to_value(&stop_loss).unwrap();
-        assert_eq!(json["orderId"], "SO-1");
-        assert_eq!(json["legName"], "STOP_LOSS_LEG");
-        assert!(
-            json.get("trailingJump").is_some(),
-            "trailingJump must ALWAYS be sent on STOP_LOSS_LEG (even 0.0)"
-        );
-
-        let entry = build_super_modify_request(
-            "100",
-            "SO-1",
-            &ModifySuperOrderLeg::Entry {
-                order_type: OrderType::Limit,
-                quantity: 75,
-                price: 101.0,
-                target_price: 111.0,
-                stop_loss_price: 96.0,
-                trailing_jump: 0.25,
-            },
-        );
-        let json = serde_json::to_value(&entry).unwrap();
-        assert_eq!(json["orderId"], "SO-1");
-        assert_eq!(json["legName"], "ENTRY_LEG");
-        assert!(json.get("trailingJump").is_some());
-        assert!(json.get("quantity").is_some());
-
-        let target = build_super_modify_request(
-            "100",
-            "SO-1",
-            &ModifySuperOrderLeg::Target {
-                target_price: 111.0,
-            },
-        );
-        let json = serde_json::to_value(&target).unwrap();
-        assert_eq!(json["orderId"], "SO-1");
-        assert_eq!(json["legName"], "TARGET_LEG");
-        assert!(
-            json.get("trailingJump").is_none(),
-            "TARGET_LEG modify body must stay minimal (no trailingJump — U8)"
-        );
-        assert!(json.get("quantity").is_none());
-    }
-
-    // --- cancel_super_order_leg ---
-
-    #[tokio::test]
-    async fn test_cancel_super_order_leg_dry_run_entry_cancels_bracket() {
+    fn test_wave45_oms_verify_partially_filled_mutant_l3974_and_validation_hardening() {
+        // Kill mutant at oms/engine.rs:3974 (`state_changed |= mutated` -> `&=`).
+        // The tracked order is ALREADY in PartTraded so lines 3979-3980 do NOT run;
+        // state_revision increments ONLY if `state_changed |= mutated` evaluates to true.
         let mut oms = make_dry_oms();
-        oms.place_super_order(make_super_request(), 1_800)
-            .await
-            .unwrap();
-
-        let result = oms
-            .cancel_super_order_leg("PAPER-SO-1", OrderLeg::EntryLeg)
-            .await;
-        assert!(result.is_ok());
-
-        let so = oms.super_order("PAPER-SO-1").unwrap();
-        assert_eq!(so.entry_status_raw, "CANCELLED");
-        assert_eq!(so.target.status_raw, "CANCELLED");
-        assert_eq!(so.stop_loss.status_raw, "CANCELLED");
-        assert_eq!(so.status, OrderStatus::Cancelled);
-        assert_eq!(
-            oms.order("PAPER-SO-1").unwrap().status,
-            OrderStatus::Cancelled
-        );
-    }
-
-    #[tokio::test]
-    async fn test_cancel_super_order_leg_dry_run_target_keeps_entry() {
-        let mut oms = make_dry_oms();
-        oms.place_super_order(make_super_request(), 1_800)
-            .await
-            .unwrap();
-
-        let result = oms
-            .cancel_super_order_leg("PAPER-SO-1", OrderLeg::TargetLeg)
-            .await;
-        assert!(result.is_ok());
-
-        let so = oms.super_order("PAPER-SO-1").unwrap();
-        assert_eq!(so.target.status_raw, "CANCELLED");
-        assert_eq!(so.entry_status_raw, "CONFIRMED");
-        assert_eq!(so.stop_loss.status_raw, "PENDING");
-        assert_eq!(
-            oms.order("PAPER-SO-1").unwrap().status,
-            OrderStatus::Confirmed
-        );
-    }
-
-    #[tokio::test]
-    async fn test_cancel_super_order_leg_refused_on_part_traded_and_traded_entry() {
-        // The naked-position race (U4): post-fill ENTRY_LEG cancel is NEVER
-        // exercised; leg-level cancels stay allowed.
-        let mut oms = make_dry_oms();
-        for (id, raw) in [("SO-PT", "PART_TRADED"), ("SO-TR", "TRADED")] {
-            insert_tracked_super(&mut oms, id, raw, 75);
-            let refused = oms.cancel_super_order_leg(id, OrderLeg::EntryLeg).await;
-            let err = refused.unwrap_err();
-            assert!(matches!(err, OmsError::RiskRejected { .. }), "{raw}");
-            assert!(err.to_string().contains("ENTRY_LEG cancel refused"));
-            // TARGET_LEG cancel on the same order is still allowed.
-            assert!(
-                oms.cancel_super_order_leg(id, OrderLeg::TargetLeg)
-                    .await
-                    .is_ok()
-            );
+        insert_tracked_order(&mut oms, "ORD-PART-MUT", OrderStatus::PartTraded, 100);
+        {
+            let mut g = oms.orders.get_mut("ORD-PART-MUT").expect("tracked");
+            g.traded_qty = 25;
+            g.avg_traded_price = 100.0;
         }
-    }
-
-    #[tokio::test]
-    async fn test_cancel_super_order_leg_unknown_id_not_found() {
-        let mut oms = make_dry_oms();
-        let result = oms
-            .cancel_super_order_leg("SO-NOPE", OrderLeg::TargetLeg)
-            .await;
-        assert!(matches!(result, Err(OmsError::OrderNotFound { .. })));
-    }
-
-    #[tokio::test]
-    async fn test_cancel_super_order_leg_live_mock_success() {
-        let place_body =
-            r#"{"orderId":"SO-100","orderStatus":"PENDING","legDetails":[]}"#.to_owned();
-        let cancel_body = r#"{"orderId":"SO-100","orderStatus":"CANCELLED"}"#.to_owned();
-        let (base_url, handle) =
-            start_multi_mock(vec![(200, place_body), (200, cancel_body)]).await;
-
-        let mut oms = make_live_oms(&base_url);
-        install_ready(&mut oms);
-        oms.place_super_order(make_super_request(), 1_800)
-            .await
-            .unwrap();
-
-        let result = oms
-            .cancel_super_order_leg("SO-100", OrderLeg::EntryLeg)
-            .await;
-        assert!(result.is_ok());
-        // Cancel is async server-side — the tracked entry is flagged for
-        // reconciliation, never optimistically terminal.
-        assert!(oms.order("SO-100").unwrap().needs_reconciliation);
-        handle.abort();
-    }
-
-    // --- place_forever_oco ---
-
-    #[tokio::test]
-    async fn test_place_forever_oco_dry_run_starts_triggered() {
-        let mut oms = make_dry_oms();
-        let order_id = oms.place_forever_oco(make_forever_request()).await.unwrap();
-
-        assert_eq!(order_id, "PAPER-FO-1");
-        let order = oms.order("PAPER-FO-1").unwrap();
-        assert_eq!(order.status, OrderStatus::Triggered);
-        assert_eq!(order.quantity, 5);
-        assert_eq!(oms.total_placed(), 1);
-    }
-
-    #[tokio::test]
-    async fn test_place_forever_oco_rejects_intraday_product() {
-        // 07b §1 hard gate: CNC/MTF only — the reason Forever/OCO is NOT
-        // the intraday F&O exit vehicle. Refused pre-HTTP, zero placed.
-        let mut oms = make_dry_oms();
-        let mut request = make_forever_request();
-        request.product_type = ProductType::Intraday;
-
-        let result = oms.place_forever_oco(request).await;
-        assert!(matches!(result, Err(OmsError::RiskRejected { .. })));
-        assert_eq!(oms.total_placed(), 0);
-    }
-
-    #[tokio::test]
-    async fn test_place_forever_oco_live_confirm_maps_triggered() {
-        let body = r#"{"orderId":"FO-1","orderStatus":"CONFIRM"}"#;
-        let (base_url, handle) = start_oms_mock(200, body).await;
-
-        let mut oms = make_live_oms(&base_url);
-        install_ready(&mut oms);
-        let order_id = oms.place_forever_oco(make_forever_request()).await.unwrap();
-
-        assert_eq!(order_id, "FO-1");
-        // Forever-specific CONFIRM parses to Triggered (state_machine.rs).
-        assert_eq!(oms.order("FO-1").unwrap().status, OrderStatus::Triggered);
-        handle.abort();
-    }
-
-    #[test]
-    fn test_build_forever_request_single_omits_second_leg_oco_includes() {
-        let single = build_forever_request("100", "corr-1", &make_forever_request());
-        let json = serde_json::to_value(&single).unwrap();
-        assert_eq!(json["orderFlag"], "SINGLE");
-        assert!(json.get("price1").is_none());
-        assert!(json.get("triggerPrice1").is_none());
-        assert!(json.get("quantity1").is_none());
-
-        let mut oco_request = make_forever_request();
-        oco_request.oco_leg = Some(OcoSecondLeg {
-            price: 1_420.0,
-            trigger_price: 1_419.0,
-            quantity: 5,
-        });
-        let oco = build_forever_request("100", "corr-2", &oco_request);
-        let json = serde_json::to_value(&oco).unwrap();
-        assert_eq!(json["orderFlag"], "OCO");
-        assert!(json.get("price1").is_some());
-        assert!(json.get("triggerPrice1").is_some());
-        assert!(json.get("quantity1").is_some());
-    }
-
-    // --- place_order_sliced ---
-
-    #[tokio::test]
-    async fn test_place_order_sliced_below_freeze_delegates_to_single_place() {
-        // qty <= freeze ⇒ the plain place flow — /orders/slicing is NEVER
-        // called under-freeze (U5); paper id proves the delegation.
-        let mut oms = make_dry_oms();
-        let ids = oms
-            .place_order_sliced(make_place_request(), 100)
-            .await
-            .unwrap();
-        assert_eq!(ids, vec!["PAPER-1".to_owned()]);
-        assert_eq!(oms.order("PAPER-1").unwrap().quantity, 50);
-        assert_eq!(oms.total_placed(), 1);
-    }
-
-    #[tokio::test]
-    async fn test_place_order_sliced_dry_run_creates_n_paper_slices() {
-        let mut oms = make_dry_oms();
-        let mut request = make_place_request();
-        request.quantity = 250;
-
-        let ids = oms.place_order_sliced(request, 100).await.unwrap();
-        assert_eq!(ids.len(), 3);
-        let quantities: Vec<i64> = ids
-            .iter()
-            .map(|id| oms.order(id).unwrap().quantity)
-            .collect();
-        assert_eq!(quantities, vec![100, 100, 50]);
-        // One correlation id shared by every slice.
-        let correlations: std::collections::HashSet<String> = ids
-            .iter()
-            .map(|id| oms.order(id).unwrap().correlation_id.clone())
-            .collect();
-        assert_eq!(correlations.len(), 1);
-        assert_eq!(oms.total_placed(), 3);
-    }
-
-    #[tokio::test]
-    async fn test_place_order_sliced_boundary_nonpositive_freeze_refused() {
-        let mut oms = make_dry_oms();
-        for freeze in [0_i64, -1] {
-            let mut request = make_place_request();
-            request.quantity = 250;
-            let result = oms.place_order_sliced(request, freeze).await;
-            assert!(
-                matches!(result, Err(OmsError::RiskRejected { .. })),
-                "freeze {freeze} must be refused"
-            );
-        }
-        assert_eq!(oms.total_placed(), 0);
-    }
-
-    #[tokio::test]
-    async fn test_place_order_sliced_live_array_response_tracks_all_ids() {
-        let body = r#"[{"orderId":"S-1","orderStatus":"TRANSIT"},{"orderId":"S-2","orderStatus":"TRANSIT"},{"orderId":"S-3","orderStatus":"TRANSIT"}]"#;
-        let (base_url, handle) = start_oms_mock(200, body).await;
-
-        let mut oms = make_live_oms(&base_url);
-        install_ready(&mut oms);
-        let mut request = make_place_request();
-        request.quantity = 250;
-
-        let ids = oms.place_order_sliced(request, 100).await.unwrap();
-        assert_eq!(
-            ids,
-            vec!["S-1".to_owned(), "S-2".to_owned(), "S-3".to_owned()]
-        );
-        // Per-slice quantities attributed from the computed plan.
-        assert_eq!(oms.order("S-1").unwrap().quantity, 100);
-        assert_eq!(oms.order("S-3").unwrap().quantity, 50);
-        // Every slice shares ONE correlation id.
-        assert_eq!(
-            oms.order("S-1").unwrap().correlation_id,
-            oms.order("S-3").unwrap().correlation_id
-        );
-        // M3: the server split is never echoed — every live sliced order
-        // is reconciliation-flagged, even on a count match.
-        for id in ["S-1", "S-2", "S-3"] {
-            assert!(oms.order(id).unwrap().needs_reconciliation, "{id}");
-        }
-        assert_eq!(oms.total_placed(), 3);
-        handle.abort();
-    }
-
-    #[tokio::test]
-    async fn test_place_order_sliced_live_single_object_response_tracked() {
-        // The portal-documented single-object shape: one tracked order
-        // carrying the TOTAL quantity.
-        let body = r#"{"orderId":"S-9","orderStatus":"TRANSIT"}"#;
-        let (base_url, handle) = start_oms_mock(200, body).await;
-
-        let mut oms = make_live_oms(&base_url);
-        install_ready(&mut oms);
-        let mut request = make_place_request();
-        request.quantity = 250;
-
-        let ids = oms.place_order_sliced(request, 100).await.unwrap();
-        assert_eq!(ids, vec!["S-9".to_owned()]);
-        let order = oms.order("S-9").unwrap();
-        assert_eq!(order.quantity, 250);
-        // M3: single-object arm is reconciliation-flagged too — the true
-        // server-side split is only knowable from the REST order book.
-        assert!(order.needs_reconciliation);
-        handle.abort();
-    }
-
-    // --- verify_order_execution ---
-
-    #[tokio::test]
-    async fn test_verify_order_execution_dry_run_simulated_filled() {
-        let mut oms = make_dry_oms();
-        let order_id = oms.place_order(make_place_request()).await.unwrap();
-
-        let verdict = oms.verify_order_execution(&order_id, 1, 30).await.unwrap();
-        assert_eq!(verdict, ExecutionVerdict::SimulatedFilled);
-
-        let state = oms.verify_states.get(&order_id).unwrap();
-        assert_eq!(state.attempts, 1);
-        assert_eq!(state.last_verdict_label, "simulated_filled");
-    }
-
-    #[tokio::test]
-    async fn test_verify_order_execution_unknown_order_not_found() {
-        let mut oms = make_dry_oms();
-        let result = oms.verify_order_execution("NOPE", 1, 30).await;
-        assert!(matches!(result, Err(OmsError::OrderNotFound { .. })));
-    }
-
-    #[tokio::test]
-    async fn test_verify_order_execution_consumes_gcra_in_dry_run() {
-        // Ruling 5: probes consume the SHARED order GCRA — dry-run included.
-        let api_client = OrderApiClient::new(
-            reqwest::Client::new(),
-            "https://api.dhan.co/v2".to_owned(),
-            "100".to_owned(),
-        );
-        let mut oms = OrderManagementSystem::new(
-            api_client,
-            OrderRateLimiter::new(2),
-            Box::new(TestTokenProvider),
-            "100".to_owned(),
-        );
-        let order_id = oms.place_order(make_place_request()).await.unwrap(); // cell 1
-        assert!(oms.verify_order_execution(&order_id, 1, 30).await.is_ok()); // cell 2
-        let third = oms.verify_order_execution(&order_id, 2, 30).await;
-        assert!(matches!(third, Err(OmsError::RateLimited)));
-    }
-
-    #[tokio::test]
-    async fn test_verify_order_execution_live_pending_then_traded_multi_mock() {
-        let pending = r#"{"orderId":"D-1","orderStatus":"PENDING"}"#.to_owned();
-        let traded =
-            r#"{"orderId":"D-1","orderStatus":"TRADED","filledQty":50,"averageTradedPrice":246.0}"#
-                .to_owned();
-        let (base_url, handle) = start_multi_mock(vec![(200, pending), (200, traded)]).await;
-
-        let mut oms = make_live_oms(&base_url);
-        install_ready(&mut oms);
-        insert_tracked_order(&mut oms, "D-1", OrderStatus::Pending, 50);
-
-        let first = oms.verify_order_execution("D-1", 1, 30).await.unwrap();
-        assert_eq!(first, ExecutionVerdict::Pending { elapsed_secs: 1 });
-
-        let second = oms.verify_order_execution("D-1", 3, 30).await.unwrap();
-        assert_eq!(
-            second,
-            ExecutionVerdict::Filled {
+        let rev_before = oms.state_revision;
+        oms.apply_verify_verdict(
+            "ORD-PART-MUT",
+            &ExecutionVerdict::PartiallyFilled {
                 traded_qty: 50,
-                avg_price: 246.0
-            }
+                remaining: 50,
+            },
+            Some(50),
+            Some(105.0),
+            1,
+            30,
         );
-        let order = oms.order("D-1").unwrap();
-        assert_eq!(order.status, OrderStatus::Traded);
-        assert_eq!(order.traded_qty, 50);
-        assert_eq!(oms.verify_states.get("D-1").unwrap().attempts, 2);
-        handle.abort();
-    }
-
-    #[tokio::test]
-    async fn test_verify_order_execution_live_pending_at_budget_limit() {
-        // The MPP never-fills case: MARKET→LIMIT resting past the deadline
-        // is NEVER assumed filled.
-        let body = r#"{"orderId":"D-1","orderStatus":"PENDING"}"#;
-        let (base_url, handle) = start_oms_mock(200, body).await;
-
-        let mut oms = make_live_oms(&base_url);
-        install_ready(&mut oms);
-        insert_tracked_order(&mut oms, "D-1", OrderStatus::Pending, 50);
-
-        let verdict = oms.verify_order_execution("D-1", 30, 30).await.unwrap();
         assert_eq!(
-            verdict,
-            ExecutionVerdict::PendingAtLimit { elapsed_secs: 30 }
+            oms.state_revision,
+            rev_before.wrapping_add(1),
+            "PartiallyFilled advancing traded_qty on an already-PartTraded order must bump state_revision"
         );
-        handle.abort();
-    }
+        assert_eq!(oms.order("ORD-PART-MUT").expect("tracked").traded_qty, 50);
+        assert_eq!(oms.pending_verify_fills.len(), 1);
+        assert_eq!(oms.pending_verify_fills[0].fill_lots, 1);
 
-    #[tokio::test]
-    async fn test_verify_order_execution_live_rejected_terminal() {
-        let body = r#"{"orderId":"D-1","orderStatus":"REJECTED","omsErrorCode":"DH-905","omsErrorDescription":"input exception"}"#;
-        let (base_url, handle) = start_oms_mock(200, body).await;
+        // Pre-submission validation hardening: <= MAX_PLAUSIBLE_MARK_PRICE, reject -0.0 trigger/price,
+        // and lot_size multiple parity on place_order.
+        let max_price = crate::risk::engine::RiskEngine::MAX_PLAUSIBLE_MARK_PRICE;
+        let base = PlaceOrderRequest {
+            security_id: 49_081,
+            exchange_segment: ExchangeSegment::NseFno,
+            transaction_type: TransactionType::Buy,
+            order_type: OrderType::Limit,
+            product_type: ProductType::Intraday,
+            validity: OrderValidity::Day,
+            quantity: 50,
+            price: 100.0,
+            trigger_price: 0.0,
+            lot_size: 25,
+            expiry_date: None,
+        };
+        assert!(validate_order_fields(&base).is_ok());
 
-        let mut oms = make_live_oms(&base_url);
-        install_ready(&mut oms);
-        insert_tracked_order(&mut oms, "D-1", OrderStatus::Pending, 50);
+        let mut at_max = base.clone();
+        at_max.price = max_price;
+        assert!(validate_order_fields(&at_max).is_ok());
 
-        let verdict = oms.verify_order_execution("D-1", 5, 30).await.unwrap();
-        assert_eq!(
-            verdict,
-            ExecutionVerdict::Terminal {
-                status: OrderStatus::Rejected
-            }
-        );
-        assert_eq!(oms.order("D-1").unwrap().status, OrderStatus::Rejected);
-        handle.abort();
-    }
+        let mut astronomical = base.clone();
+        astronomical.price = 1e300;
+        assert!(matches!(
+            validate_order_fields(&astronomical),
+            Err(OmsError::RiskRejected { .. })
+        ));
 
-    #[tokio::test]
-    async fn test_verify_order_execution_live_partial_fill_at_budget_flags_reconciliation() {
-        let body = r#"{"orderId":"D-1","orderStatus":"PART_TRADED","filledQty":25,"averageTradedPrice":246.0}"#;
-        let (base_url, handle) = start_oms_mock(200, body).await;
+        let mut above_max = base.clone();
+        above_max.price = max_price + 1.0;
+        assert!(matches!(
+            validate_order_fields(&above_max),
+            Err(OmsError::RiskRejected { .. })
+        ));
 
-        let mut oms = make_live_oms(&base_url);
-        install_ready(&mut oms);
-        insert_tracked_order(&mut oms, "D-1", OrderStatus::Pending, 50);
+        let mut neg_zero_trigger = base.clone();
+        neg_zero_trigger.trigger_price = -0.0;
+        assert!(matches!(
+            validate_order_fields(&neg_zero_trigger),
+            Err(OmsError::RiskRejected { .. })
+        ));
 
-        let verdict = oms.verify_order_execution("D-1", 30, 30).await.unwrap();
-        assert_eq!(
-            verdict,
-            ExecutionVerdict::PartiallyFilled {
-                traded_qty: 25,
-                remaining: 25
-            }
-        );
-        // Partial at budget: the remainder is never silently forgotten.
-        let order = oms.order("D-1").unwrap();
-        assert!(order.needs_reconciliation);
-        assert_eq!(order.status, OrderStatus::PartTraded);
-        handle.abort();
-    }
+        let mut huge_trigger = base.clone();
+        huge_trigger.trigger_price = 1e300;
+        assert!(matches!(
+            validate_order_fields(&huge_trigger),
+            Err(OmsError::RiskRejected { .. })
+        ));
 
-    #[tokio::test]
-    async fn test_verify_order_execution_live_garbage_body_unknown_fail_closed() {
-        // A 2xx with an unparsable body is NEVER treated as filled.
-        let body = "definitely not json";
-        let (base_url, handle) = start_oms_mock(200, body).await;
+        let mut market_neg_zero = base.clone();
+        market_neg_zero.order_type = OrderType::Market;
+        market_neg_zero.price = -0.0;
+        assert!(matches!(
+            validate_order_fields(&market_neg_zero),
+            Err(OmsError::RiskRejected { .. })
+        ));
 
-        let mut oms = make_live_oms(&base_url);
-        install_ready(&mut oms);
-        insert_tracked_order(&mut oms, "D-1", OrderStatus::Pending, 50);
+        let mut bad_lot_multiple = base.clone();
+        bad_lot_multiple.quantity = 30;
+        bad_lot_multiple.lot_size = 25;
+        assert!(matches!(
+            validate_order_fields(&bad_lot_multiple),
+            Err(OmsError::RiskRejected { .. })
+        ));
 
-        let verdict = oms.verify_order_execution("D-1", 5, 30).await.unwrap();
-        assert_eq!(
-            verdict,
-            ExecutionVerdict::Unknown {
-                raw_status: "UNPARSABLE_RESPONSE_BODY".to_owned()
-            }
-        );
-        handle.abort();
-    }
+        let modify_neg_zero = ModifyOrderRequest {
+            order_type: OrderType::Limit,
+            quantity: 50,
+            price: 100.0,
+            trigger_price: -0.0,
+            disclosed_quantity: 0,
+            validity: OrderValidity::Day,
+        };
+        assert!(matches!(
+            validate_modify_fields(&modify_neg_zero),
+            Err(OmsError::RiskRejected { .. })
+        ));
 
-    #[tokio::test]
-    async fn test_verify_order_execution_live_429_no_cb_trip() {
-        let body = r#"{"errorType":"RATE_LIMIT","errorCode":"DH-904","errorMessage":"throttled"}"#;
-        let (base_url, handle) = start_oms_mock(429, body).await;
+        let modify_huge = ModifyOrderRequest {
+            order_type: OrderType::Limit,
+            quantity: 50,
+            price: 1e300,
+            trigger_price: 0.0,
+            disclosed_quantity: 0,
+            validity: OrderValidity::Day,
+        };
+        assert!(matches!(
+            validate_modify_fields(&modify_huge),
+            Err(OmsError::RiskRejected { .. })
+        ));
 
-        let mut oms = make_live_oms(&base_url);
-        install_ready(&mut oms);
-        insert_tracked_order(&mut oms, "D-1", OrderStatus::Pending, 50);
-
-        let result = oms.verify_order_execution("D-1", 5, 30).await;
-        assert!(matches!(result.unwrap_err(), OmsError::DhanRateLimited));
-        // Probe failures never touch the breaker (inconclusive — retry).
-        assert_eq!(oms.circuit_breaker.failure_count(), 0);
-        handle.abort();
-    }
-
-    #[tokio::test]
-    async fn test_verify_order_execution_live_super_batched_list_filled() {
-        let body = r#"[{"orderId":"SO-9","orderStatus":"TRADED","filledQty":75,"averageTradedPrice":101.5,"legDetails":[]}]"#;
-        let (base_url, handle) = start_oms_mock(200, body).await;
-
-        let mut oms = make_live_oms(&base_url);
-        install_ready(&mut oms);
-        insert_tracked_super(&mut oms, "SO-9", "PENDING", 75);
-        insert_tracked_order(&mut oms, "SO-9", OrderStatus::Pending, 75);
-
-        let verdict = oms.verify_order_execution("SO-9", 5, 30).await.unwrap();
-        assert_eq!(
-            verdict,
-            ExecutionVerdict::Filled {
-                traded_qty: 75,
-                avg_price: 101.5
-            }
-        );
-        // The batched list refreshed the registry raw statuses.
-        assert_eq!(oms.super_order("SO-9").unwrap().entry_status_raw, "TRADED");
-        assert_eq!(oms.order("SO-9").unwrap().status, OrderStatus::Traded);
-        handle.abort();
-    }
-
-    #[tokio::test]
-    async fn test_verify_order_execution_live_super_closed_applies_transition() {
-        // Super CLOSED → Terminal{Closed} verdict + the Ruling-4 transition
-        // on the tracked entry + leg reconcile from legDetails.
-        let body = r#"[{"orderId":"SO-9","orderStatus":"CLOSED","legDetails":[{"orderId":"SO-9-T","legName":"TARGET_LEG","orderStatus":"TRADED","price":110.0}]}]"#;
-        let (base_url, handle) = start_oms_mock(200, body).await;
-
-        let mut oms = make_live_oms(&base_url);
-        install_ready(&mut oms);
-        insert_tracked_super(&mut oms, "SO-9", "TRADED", 75);
-        insert_tracked_order(&mut oms, "SO-9", OrderStatus::PartTraded, 75);
-
-        let verdict = oms.verify_order_execution("SO-9", 5, 30).await.unwrap();
-        assert_eq!(
-            verdict,
-            ExecutionVerdict::Terminal {
-                status: OrderStatus::Closed
-            }
-        );
-        assert_eq!(oms.order("SO-9").unwrap().status, OrderStatus::Closed);
-        let so = oms.super_order("SO-9").unwrap();
-        assert_eq!(so.target.status_raw, "TRADED");
-        handle.abort();
-    }
-
-    #[tokio::test]
-    async fn test_verify_order_execution_live_super_missing_from_list_unknown() {
-        // A successful list WITHOUT our id is fail-closed Unknown — a
-        // failed probe ≠ absence (never dropped, never assumed filled).
-        // M2 refined (refuter round 1, 2026-07-14): IN-BUDGET
-        // (elapsed 5 < deadline 30) the sentinel is potential list lag —
-        // NO reconciliation flag and NO EXIT-VERIFY-01 yet; the ladder's
-        // remaining rungs re-probe.
-        let body = r#"[{"orderId":"SO-OTHER","orderStatus":"PENDING","legDetails":[]}]"#;
-        let (base_url, handle) = start_oms_mock(200, body).await;
-
-        let mut oms = make_live_oms(&base_url);
-        install_ready(&mut oms);
-        insert_tracked_super(&mut oms, "SO-9", "PENDING", 75);
-        insert_tracked_order(&mut oms, "SO-9", OrderStatus::Pending, 75);
-
-        let verdict = oms.verify_order_execution("SO-9", 5, 30).await.unwrap();
-        assert_eq!(
-            verdict,
-            ExecutionVerdict::Unknown {
-                raw_status: "NOT_IN_SUPER_LIST".to_owned()
-            }
-        );
-        assert!(
-            !oms.order("SO-9").unwrap().needs_reconciliation,
-            "M2 refined: an in-budget NOT_IN_SUPER_LIST is list lag — never flagged yet"
-        );
-        handle.abort();
-    }
-
-    /// M2 refined (refuter round 1, 2026-07-14): NOT_IN_SUPER_LIST at/past
-    /// the budget (the ladder's FINAL floored probe) IS flagged —
-    /// `needs_reconciliation = true` + the EXIT-VERIFY-01 arm fires.
-    #[tokio::test]
-    async fn test_verify_live_super_missing_at_budget_flags_reconciliation() {
-        let body = r#"[{"orderId":"SO-OTHER","orderStatus":"PENDING","legDetails":[]}]"#;
-        let (base_url, handle) = start_oms_mock(200, body).await;
-
-        let mut oms = make_live_oms(&base_url);
-        install_ready(&mut oms);
-        insert_tracked_super(&mut oms, "SO-9", "PENDING", 75);
-        insert_tracked_order(&mut oms, "SO-9", OrderStatus::Pending, 75);
-
-        let verdict = oms.verify_order_execution("SO-9", 30, 30).await.unwrap();
-        assert_eq!(
-            verdict,
-            ExecutionVerdict::Unknown {
-                raw_status: "NOT_IN_SUPER_LIST".to_owned()
-            }
-        );
-        assert!(
-            oms.order("SO-9").unwrap().needs_reconciliation,
-            "M2 refined: NOT_IN_SUPER_LIST at the budget must flag reconciliation"
-        );
-        handle.abort();
-    }
-
-    // --- 2026-07-14 hostile-review fixes (H1/H2/M2/M4 + L-series) ---
-
-    /// H1: a still-resting order probed AT the deadline classifies
-    /// PendingAtLimit AND is reconciliation-flagged — verify-ladder
-    /// exhaustion is never a silent Pending.
-    #[tokio::test]
-    async fn test_verify_live_pending_at_limit_flags_needs_reconciliation() {
-        let body = r#"{"orderId":"D-1","orderStatus":"PENDING"}"#;
-        let (base_url, handle) = start_oms_mock(200, body).await;
-
-        let mut oms = make_live_oms(&base_url);
-        install_ready(&mut oms);
-        insert_tracked_order(&mut oms, "D-1", OrderStatus::Pending, 50);
-
-        let verdict = oms.verify_order_execution("D-1", 30, 30).await.unwrap();
-        assert_eq!(
-            verdict,
-            ExecutionVerdict::PendingAtLimit { elapsed_secs: 30 }
-        );
-        assert!(
-            oms.order("D-1").unwrap().needs_reconciliation,
-            "H1: at-limit resting order must be reconciliation-flagged"
-        );
-        handle.abort();
-    }
-
-    /// M2: a fail-closed Unknown verdict (unparsable body) flags the
-    /// tracked order for reconciliation.
-    #[tokio::test]
-    async fn test_verify_live_unknown_body_flags_needs_reconciliation() {
-        let body = "definitely not json";
-        let (base_url, handle) = start_oms_mock(200, body).await;
-
-        let mut oms = make_live_oms(&base_url);
-        install_ready(&mut oms);
-        insert_tracked_order(&mut oms, "D-1", OrderStatus::Pending, 50);
-
-        let verdict = oms.verify_order_execution("D-1", 5, 30).await.unwrap();
-        assert!(matches!(verdict, ExecutionVerdict::Unknown { .. }));
-        assert!(
-            oms.order("D-1").unwrap().needs_reconciliation,
-            "M2: Unknown verdict must be reconciliation-flagged"
-        );
-        handle.abort();
-    }
-
-    /// H2 (cancel): a fill recorded on the tracked ManagedOrder refuses
-    /// the ENTRY_LEG cancel even when the super registry still reads
-    /// pre-fill (PENDING) — the stale-registry defense at the gate.
-    #[tokio::test]
-    async fn test_cancel_entry_refused_when_tracked_order_filled_registry_stale() {
-        let mut oms = make_dry_oms();
-        for (id, tracked_status) in [
-            ("SO-H2-T", OrderStatus::Traded),
-            ("SO-H2-P", OrderStatus::PartTraded),
-        ] {
-            insert_tracked_super(&mut oms, id, "PENDING", 75);
-            insert_tracked_order(&mut oms, id, tracked_status, 75);
-
-            let refused = oms.cancel_super_order_leg(id, OrderLeg::EntryLeg).await;
-            let err = refused.unwrap_err();
-            assert!(
-                matches!(err, OmsError::RiskRejected { .. }),
-                "{tracked_status:?}"
-            );
-            assert!(
-                err.to_string().contains("registry stale"),
-                "refusal must name the stale registry, got: {err}"
-            );
-        }
-    }
-
-    /// H2 (modify): a terminal tracked entry refuses the ENTRY_LEG modify
-    /// even when the registry's entry_status_raw still reads PENDING.
-    #[tokio::test]
-    async fn test_modify_entry_refused_when_tracked_order_terminal_registry_stale() {
-        let mut oms = make_dry_oms();
-        insert_tracked_super(&mut oms, "SO-H2-M", "PENDING", 75);
-        insert_tracked_order(&mut oms, "SO-H2-M", OrderStatus::Traded, 75);
-
-        let refused = oms
-            .modify_super_order_leg(
-                "SO-H2-M",
-                ModifySuperOrderLeg::Entry {
-                    order_type: OrderType::Limit,
-                    quantity: 75,
-                    price: 101.0,
-                    target_price: 111.0,
-                    stop_loss_price: 96.0,
-                    trailing_jump: 0.0,
-                },
-            )
-            .await;
-        let err = refused.unwrap_err();
-        assert!(matches!(err, OmsError::RiskRejected { .. }));
-        assert!(err.to_string().contains("registry stale"));
-    }
-
-    /// M4: a Target/StopLoss modify on a DEAD leg is refused; an
-    /// empty/unknown leg status stays fail-open (Dhan re-validates).
-    #[tokio::test]
-    async fn test_modify_dead_target_and_stop_legs_refused() {
-        let mut oms = make_dry_oms();
-        oms.place_super_order(make_super_request(), 1_800)
-            .await
-            .unwrap();
-
-        oms.super_orders
-            .get_mut("PAPER-SO-1")
-            .unwrap()
-            .target
-            .status_raw = "TRADED".to_owned();
-        let refused = oms
-            .modify_super_order_leg(
-                "PAPER-SO-1",
-                ModifySuperOrderLeg::Target {
-                    target_price: 112.5,
-                },
-            )
-            .await;
-        let err = refused.unwrap_err();
-        assert!(matches!(err, OmsError::RiskRejected { .. }));
-        assert!(err.to_string().contains("TARGET_LEG modify refused"));
-
-        oms.super_orders
-            .get_mut("PAPER-SO-1")
-            .unwrap()
-            .stop_loss
-            .status_raw = "CANCELLED".to_owned();
-        let refused = oms
-            .modify_super_order_leg(
-                "PAPER-SO-1",
-                ModifySuperOrderLeg::StopLoss {
-                    stop_loss_price: 96.0,
-                    trailing_jump: 0.0,
-                },
-            )
-            .await;
-        assert!(matches!(refused, Err(OmsError::RiskRejected { .. })));
-
-        // Fail-open: an EMPTY leg status allows the modify.
-        oms.super_orders
-            .get_mut("PAPER-SO-1")
-            .unwrap()
-            .target
-            .status_raw = String::new();
-        assert!(
-            oms.modify_super_order_leg(
-                "PAPER-SO-1",
-                ModifySuperOrderLeg::Target {
-                    target_price: 113.0,
-                },
-            )
-            .await
-            .is_ok()
-        );
-    }
-
-    /// L3: malformed caller-supplied ids are refused typed (never
-    /// URL-embedded, never echoed raw).
-    #[tokio::test]
-    async fn test_exit_methods_refuse_malformed_order_id_inputs() {
-        let mut oms = make_dry_oms();
-        let bad = "SO/../100";
-
-        let modify = oms
-            .modify_super_order_leg(
-                bad,
-                ModifySuperOrderLeg::Target {
-                    target_price: 111.0,
-                },
-            )
-            .await;
-        assert!(matches!(modify, Err(OmsError::RiskRejected { .. })));
-
-        let cancel = oms.cancel_super_order_leg(bad, OrderLeg::TargetLeg).await;
-        assert!(matches!(cancel, Err(OmsError::RiskRejected { .. })));
-
-        let verify = oms.verify_order_execution(bad, 1, 30).await;
-        match verify {
-            Err(OmsError::OrderNotFound { order_id }) => {
-                assert_eq!(order_id, "<malformed-order-id>", "raw id must not echo");
-            }
-            other => panic!("expected OrderNotFound, got {other:?}"),
-        }
+        assert!(matches!(
+            validate_super_order_prices("BUY", 100.0, 1e300, 95.0),
+            Err(OmsError::RiskRejected { .. })
+        ));
+        assert!(matches!(
+            validate_modify_super_fields(&ModifySuperOrderLeg::StopLoss {
+                stop_loss_price: 95.0,
+                trailing_jump: -0.0,
+            }),
+            Err(OmsError::RiskRejected { .. })
+        ));
+        assert!(matches!(
+            validate_modify_super_fields(&ModifySuperOrderLeg::Target {
+                target_price: 1e300,
+            }),
+            Err(OmsError::RiskRejected { .. })
+        ));
     }
 
     // Audit B2 (2026-11-13) and Wave-27 capacity/exit tests live in sibling
     // `engine/tests/*.rs` submodules to keep `engine.rs` under its size pin.
     mod b2_tests;
     mod capacity_and_exit_tests;
+    mod exit_execution_tests;
     mod extreme_permutations_tests;
     mod freeze_gate_tests;
+    mod readiness_and_halt_tests;
 }

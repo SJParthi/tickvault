@@ -723,6 +723,97 @@ fn event_raw_query(event: &Value) -> String {
     }
 }
 
+/// Maximum allowed byte length of any single relayed HTTP header value.
+pub const MAX_RELAY_HEADER_VALUE_BYTES: usize = 1_024;
+
+/// True for hop-by-hop headers (RFC 7230 §6.1) or credential/auth headers that
+/// must NEVER be forwarded across the front ↔ back ↔ QuestDB boundary.
+#[must_use]
+pub fn is_forbidden_relay_header(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailers"
+            | "transfer-encoding"
+            | "upgrade"
+            | "authorization"
+            | "cookie"
+            | "set-cookie"
+            | "x-control-key"
+            | "x-api-key"
+            | "x-amz-security-token"
+    )
+}
+
+/// True iff `value` is a safe single-line HTTP header value (non-empty,
+/// bounded length, zero CR/LF/NUL/control bytes other than HTAB).
+#[must_use]
+pub fn is_safe_header_value(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_RELAY_HEADER_VALUE_BYTES
+        && !value
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || b == 0 || (b < 0x20 && b != b'\t') || b == 0x7f)
+}
+
+/// True iff `loc` is a safe relative-origin redirect target (single leading
+/// `/`, not protocol-relative `//`, no backslashes, safe header value).
+#[must_use]
+pub fn is_safe_relative_location(loc: &str) -> bool {
+    loc.starts_with('/')
+        && !loc.starts_with("//")
+        && !loc.contains('\\')
+        && is_safe_header_value(loc)
+}
+
+/// Defense-in-depth SQL row-cap enforcement matching `qdb_console_front`:
+/// - Caps the `query` SQL `LIMIT` clause via `qdb_console_front::cap_sql_rows`
+/// - Drops non-whitelisted query params and deduplicates repeated keys
+/// - Clamps `limit` via `qdb_console_front::clamp_limit_param`
+/// - Appends `limit=<SQL_MAX_ROWS>` when omitted on `/exec` or `/exp`
+#[must_use]
+pub fn enforce_sql_row_cap(path: &str, raw_query: &str) -> String {
+    let mut query_val: Option<String> = None;
+    let mut passthrough: Vec<(String, String)> = Vec::new();
+    let mut seen_keys: Vec<String> = Vec::new();
+
+    for (k, v) in form_urlencoded::parse(raw_query.as_bytes()) {
+        if k == "query" && !v.is_empty() && query_val.is_none() {
+            query_val = Some(crate::qdb_console_front::cap_sql_rows(&v));
+            continue;
+        }
+        if crate::qdb_console_front::PASSTHROUGH_PARAMS.contains(&k.as_ref())
+            && !seen_keys.iter().any(|existing| existing == k.as_ref())
+        {
+            let value = if k == "limit" {
+                crate::qdb_console_front::clamp_limit_param(&v)
+            } else {
+                v.into_owned()
+            };
+            seen_keys.push(k.to_string());
+            passthrough.push((k.into_owned(), value));
+        }
+    }
+
+    let mut serializer = form_urlencoded::Serializer::new(String::new());
+    if let Some(capped_q) = query_val {
+        serializer.append_pair("query", &capped_q);
+    }
+    let has_limit = passthrough.iter().any(|(k, _)| k == "limit");
+    for (k, v) in &passthrough {
+        serializer.append_pair(k, v);
+    }
+    let trimmed_path = path.trim_end();
+    if (trimmed_path == "/exec" || trimmed_path == "/exp") && !has_limit {
+        serializer.append_pair("limit", &crate::qdb_console_front::SQL_MAX_ROWS.to_string());
+    }
+    serializer.finish()
+}
+
 fn relay_out_headers(resp: &UpstreamResponse) -> Map<String, Value> {
     let mut out = Map::new();
     for k in [
@@ -731,9 +822,15 @@ fn relay_out_headers(resp: &UpstreamResponse) -> Map<String, Value> {
         "cache-control",
         "location",
     ] {
+        if is_forbidden_relay_header(k) {
+            continue;
+        }
         if let Some(v) = resp.header(k)
-            && !v.is_empty()
+            && is_safe_header_value(v)
         {
+            if k == "location" && !is_safe_relative_location(v) {
+                continue;
+            }
             out.insert(k.to_string(), Value::String(v.to_string()));
         }
     }
@@ -779,6 +876,12 @@ pub fn handle_core(event: &Value, qdb_base: &str, upstream: &mut dyn Upstream) -
         return err_json(denied);
     }
 
+    let effective_query = if classify_path(&method, &path) == PathKind::Sql {
+        enforce_sql_row_cap(&path, &raw_query)
+    } else {
+        raw_query
+    };
+
     // B4 r3 shell-load fix: QuestDB 9.3.5 does NOT serve the console shell
     // at "/" — it answers an UNFRAMED keep-alive 301 -> /index.html and
     // never closes the socket, so any read-until-EOF relay hangs until its
@@ -792,12 +895,13 @@ pub fn handle_core(event: &Value, qdb_base: &str, upstream: &mut dyn Upstream) -
     }
 
     let mut url = format!("{}{}", qdb_base.trim_end_matches('/'), path);
-    if !raw_query.is_empty() {
+    if !effective_query.is_empty() {
         url.push('?');
-        url.push_str(&raw_query);
+        url.push_str(&effective_query);
     }
 
-    // Forward only `accept` + `content-type` from the browser.
+    // Forward only clean, allowlisted `accept` + `content-type` from the
+    // browser (never hop-by-hop, auth/cookie, or CRLF-tainted values).
     // `accept-encoding` is deliberately NOT forwarded: the retained-hygiene
     // pair below keeps the OBSERVED static paths Content-Length'd /
     // uncompressed (repro-evidence.md §6b); /exec stays chunked (§1)
@@ -806,15 +910,22 @@ pub fn handle_core(event: &Value, qdb_base: &str, upstream: &mut dyn Upstream) -
     // / 301 (repro-evidence.md §3/§10); the actual fixes are the rewrite
     // above + the never-follow body-less 3xx relay below.
     let mut headers: Vec<(String, String)> = Vec::new();
-    for k in ["accept", "content-type"] {
-        if let Some(v) = in_headers.get(k) {
+    for allowed in ["accept", "content-type"] {
+        if is_forbidden_relay_header(allowed) {
+            continue;
+        }
+        let found = in_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(allowed))
+            .map(|(_, v)| v);
+        if let Some(v) = found {
             let s = match v {
                 Value::String(s) => s.clone(),
                 Value::Null | Value::Bool(false) => String::new(),
                 other => other.to_string(),
             };
-            if !s.is_empty() {
-                headers.push((k.to_string(), s));
+            if is_safe_header_value(&s) {
+                headers.push((allowed.to_string(), s));
             }
         }
     }
@@ -2199,5 +2310,222 @@ mod tests {
             );
             assert!(up.calls.borrow().is_empty());
         }
+    }
+
+    #[test]
+    fn test_wave45_lambda_market_hours_gate_muhurat_single_sos_and_qdb_headers() {
+        // 1. market_hours_gate: 3s SetAlarmState timeout and single enable_alarm_actions site.
+        assert_eq!(crate::market_hours_gate::SET_ALARM_STATE_TIMEOUT_SECS, 3);
+        let mhg_src = include_str!("market_hours_gate.rs");
+        assert_eq!(
+            mhg_src.matches(".enable_alarm_actions()").count(),
+            1,
+            "market_hours_gate.rs must keep exactly one .enable_alarm_actions() call site"
+        );
+        assert!(
+            mhg_src.contains("SET_ALARM_STATE_TIMEOUT_SECS")
+                && mhg_src.contains("tokio::time::timeout("),
+            "market_hours_gate.rs must bound set_alarm_state calls with a 3s timeout"
+        );
+
+        // 2. start_watchdog: 14-minute single-slot Muhurat SOS window (< 15m cron cadence).
+        assert_eq!(
+            crate::start_watchdog::MUHURAT_FIRST_FAILURE_PAGE_WINDOW_MINUTES,
+            14,
+            "Muhurat SOS window must be strictly under the 15-minute cron slot"
+        );
+
+        // 3. owner_stop::daily_start_is_off_with_config reuses caller SdkConfig cleanly.
+        {
+            let _lock = crate::test_support::env_lock();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime");
+            rt.block_on(async {
+                let (endpoint, requests) = crate::test_support::start_loopback_aws(|_| {
+                    crate::test_support::LoopbackResponse::json(
+                        200,
+                        r#"{"Name":"tv-daily-start","State":"DISABLED"}"#,
+                    )
+                })
+                .await;
+                let config = crate::test_support::loopback_sdk_config(&endpoint).await;
+                let _rule = crate::test_support::EnvVarGuard::set(
+                    crate::owner_stop::DAILY_START_RULE_ENV,
+                    Some("tv-daily-start"),
+                );
+                assert!(crate::owner_stop::daily_start_is_off_with_config(&config).await);
+                assert_eq!(
+                    crate::test_support::operations(&requests),
+                    vec!["AWSEvents.DescribeRule"]
+                );
+            });
+        }
+
+        // 4. qdb_console_proxy & front header hygiene: strip hop-by-hop, auth/cookie, and CRLF.
+        for forbidden in [
+            "Connection",
+            "Keep-Alive",
+            "Proxy-Authorization",
+            "Transfer-Encoding",
+            "Upgrade",
+            "Authorization",
+            "Cookie",
+            "Set-Cookie",
+            "X-Control-Key",
+            "X-Api-Key",
+        ] {
+            assert!(
+                is_forbidden_relay_header(forbidden),
+                "{forbidden} must be classified as forbidden"
+            );
+        }
+        assert!(!is_safe_header_value("text/html\r\nSet-Cookie: evil=1"));
+        assert!(!is_safe_header_value("text/plain\nX-Injected: 1"));
+        assert!(!is_safe_header_value("bad\0nul"));
+        assert!(is_safe_header_value("application/json; charset=utf-8"));
+        assert!(is_safe_relative_location("/index.html?v=1"));
+        assert!(!is_safe_relative_location("https://evil.example/"));
+        assert!(!is_safe_relative_location("//evil.example/"));
+
+        let mut up = FakeUpstream::new(vec![ok_resp(
+            vec![b"{\"dataset\":[]}"],
+            200,
+            vec![
+                ("content-type", "application/json\r\nSet-Cookie: leaked=1"),
+                ("cache-control", "public"),
+                ("set-cookie", "session=hijack"),
+                ("authorization", "Bearer leak"),
+                ("location", "https://evil.example/phish"),
+            ],
+        )]);
+        let ev = json!({
+            "method": "GET",
+            "path": "/exec",
+            "rawQuery": "query=SELECT+*+FROM+ticks+LIMIT+999999&limit=500000&extra=dropme",
+            "headers": {
+                "Accept": "application/json",
+                "Content-Type": "text/plain\r\nX-Evil: 1",
+                "Authorization": "Bearer secret_front_tok",
+                "Proxy-Authorization": "Basic c2VjcmV0",
+                "Cookie": "qdb_sess=secret",
+                "Transfer-Encoding": "chunked",
+                "X-Control-Key": "secret_key",
+            }
+        });
+        let resp = handle_core(&ev, FAKE_BASE, &mut up);
+        assert_eq!(resp["status"], 200);
+        // Response header hygiene: CRLF content-type, set-cookie, authorization, and absolute location stripped.
+        assert!(resp["headers"].get("content-type").is_none());
+        assert!(resp["headers"].get("set-cookie").is_none());
+        assert!(resp["headers"].get("authorization").is_none());
+        assert!(resp["headers"].get("location").is_none());
+        assert_eq!(resp["headers"]["cache-control"], "public");
+
+        // Request header hygiene + proxy SQL row-cap parity with front.
+        let calls = up.calls.borrow();
+        let req = &calls[0];
+        assert_eq!(req.header("accept"), Some("application/json"));
+        assert_eq!(
+            req.header("content-type"),
+            None,
+            "CRLF-tainted content-type must be dropped"
+        );
+        assert_eq!(req.header("authorization"), None);
+        assert_eq!(req.header("proxy-authorization"), None);
+        assert_eq!(req.header("cookie"), None);
+        assert_eq!(req.header("transfer-encoding"), None);
+        assert_eq!(req.header("x-control-key"), None);
+        assert!(
+            req.url.contains("LIMIT+1000") && req.url.contains("limit=1000"),
+            "proxy must enforce front-parity 1000-row SQL cap and limit clamp: {}",
+            req.url
+        );
+        assert!(
+            !req.url.contains("999999")
+                && !req.url.contains("500000")
+                && !req.url.contains("extra="),
+            "uncapped limits and unwhitelisted params must not reach QuestDB: {}",
+            req.url
+        );
+
+        // Omitted limit param on /exp gets default SQL_MAX_ROWS cap.
+        let capped_exp = enforce_sql_row_cap("/exp", "query=SELECT+*+FROM+ticks");
+        assert!(capped_exp.contains("LIMIT+1000"), "{capped_exp}");
+        assert!(capped_exp.contains("limit=1000"), "{capped_exp}");
+
+        // 5. clients::aws_error_text and waste_check::sdk_err scrub secrets while keeping AWS codes.
+        let leaked = std::io::Error::other(
+            "UnauthorizedOperation Authorization: Bearer tok_999 Proxy-Authorization: Basic abc123 https://api.telegram.org/bot123456:SECRET_BOT/sendMessage AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261227/ap-south-1/ec2/aws4_request, SignedHeaders=host, Signature=deadbeef0123", // secret-scan-ignore: synthetic Wave 45 test fixture
+        );
+        let scrubbed_clients = crate::clients::aws_error_text(&leaked);
+        let scrubbed_sdk = crate::waste_check::sdk_err(&leaked);
+        for text in [&scrubbed_clients, &scrubbed_sdk] {
+            assert!(text.contains("UnauthorizedOperation"), "{text}");
+            assert!(!text.contains("tok_999"), "{text}");
+            assert!(!text.contains("abc123"), "{text}");
+            assert!(!text.contains("SECRET_BOT"), "{text}");
+            assert!(!text.contains("AKIAIOSFODNN7EXAMPLE"), "{text}"); // secret-scan-ignore: synthetic Wave 45 test fixture
+            assert!(!text.contains("deadbeef0123"), "{text}");
+        }
+    }
+
+    #[test]
+    fn test_is_forbidden_relay_header_wave45() {
+        for forbidden in [
+            "Connection",
+            "Transfer-Encoding",
+            "Authorization",
+            "Proxy-Authorization",
+            "Cookie",
+            "Set-Cookie",
+            "X-Control-Key",
+            "X-Amz-Security-Token",
+        ] {
+            assert!(is_forbidden_relay_header(forbidden), "{forbidden}");
+        }
+        for allowed in ["accept", "content-type", "cache-control", "location"] {
+            assert!(!is_forbidden_relay_header(allowed), "{allowed}");
+        }
+    }
+
+    #[test]
+    fn test_is_safe_header_value_wave45() {
+        assert!(is_safe_header_value("application/json; charset=utf-8"));
+        assert!(is_safe_header_value("a\tb"));
+        assert!(!is_safe_header_value(""));
+        assert!(!is_safe_header_value("text/html\r\nSet-Cookie: a=1"));
+        assert!(!is_safe_header_value("text/plain\nX-Evil: 1"));
+        assert!(!is_safe_header_value("bad\0nul"));
+        assert!(!is_safe_header_value(
+            &"a".repeat(MAX_RELAY_HEADER_VALUE_BYTES + 1)
+        ));
+    }
+
+    #[test]
+    fn test_is_safe_relative_location_wave45() {
+        assert!(is_safe_relative_location("/index.html?v=1"));
+        assert!(!is_safe_relative_location(""));
+        assert!(!is_safe_relative_location("https://evil.example/"));
+        assert!(!is_safe_relative_location("//evil.example/"));
+        assert!(!is_safe_relative_location("/\\evil.example"));
+        assert!(!is_safe_relative_location("/ok\r\nSet-Cookie: a=1"));
+    }
+
+    #[test]
+    fn test_enforce_sql_row_cap_wave45() {
+        let capped = enforce_sql_row_cap(
+            "/exec",
+            "query=SELECT+*+FROM+ticks+LIMIT+999999&limit=500000&extra=dropme",
+        );
+        assert!(capped.contains("LIMIT+1000"), "{capped}");
+        assert!(capped.contains("limit=1000"), "{capped}");
+        assert!(!capped.contains("999999"), "{capped}");
+        assert!(!capped.contains("extra="), "{capped}");
+
+        let defaulted = enforce_sql_row_cap("/exp", "query=SELECT+1");
+        assert!(defaulted.contains("LIMIT+1000"), "{defaulted}");
+        assert!(defaulted.contains("limit=1000"), "{defaulted}");
     }
 }

@@ -47,8 +47,8 @@ use tickvault_common::error_code::ErrorCode;
 use super::episode::{EpisodeKey, EpisodeRegistry, format_ist_12h};
 use super::events::Severity;
 use super::service::{
-    SHUTDOWN_FLUSH_TIMEOUT_SECS, TelegramSendOutcome, epoch_ms_now, monotonic_ms_now,
-    send_telegram_message_capture,
+    EpisodeKeyLocks, SHUTDOWN_FLUSH_TIMEOUT_SECS, TelegramSendOutcome, epoch_ms_now,
+    monotonic_ms_now, send_telegram_message_capture,
 };
 
 /// Most pages that can wait for a re-send at once.
@@ -192,11 +192,19 @@ enum Attempt {
 pub(crate) struct UrgentRedelivery {
     /// `None` in no-op mode: every offer is refused.
     transport: Option<RedeliveryTransport>,
+    /// Sharded per-`EpisodeKey` async locks shared with `NotificationService`
+    /// so redelivering one episode never blocks unrelated episodes or shutdown
+    /// alerts. When `None` (standalone unit fixtures), falls back to
+    /// `transport.episode_lock`.
+    episode_locks: Option<Arc<EpisodeKeyLocks>>,
     timings: RedeliveryTimings,
     state: Mutex<QueueState>,
     /// One attempt at a time: the task and the shutdown flush never send the
     /// same part twice. Lock order: this, then the episode lock, then `state`.
     attempt_lock: tokio::sync::Mutex<()>,
+    /// Wakes the background sleep immediately on shutdown so the task exits
+    /// instead of sleeping out a backoff interval.
+    wake_shutdown: tokio::sync::Notify,
 }
 
 impl UrgentRedelivery {
@@ -214,10 +222,20 @@ impl UrgentRedelivery {
         }
         Self {
             transport,
+            episode_locks: None,
             timings: RedeliveryTimings::default(),
             state: Mutex::new(QueueState::default()),
             attempt_lock: tokio::sync::Mutex::new(()),
+            wake_shutdown: tokio::sync::Notify::new(),
         }
+    }
+
+    /// Attaches the service's sharded per-`EpisodeKey` async locks so episode
+    /// redeliveries serialize strictly on their own `EpisodeKey` shard.
+    #[must_use]
+    pub(super) fn with_episode_locks(mut self, episode_locks: Arc<EpisodeKeyLocks>) -> Self {
+        self.episode_locks = Some(episode_locks);
+        self
     }
 
     fn lock_state(&self) -> MutexGuard<'_, QueueState> {
@@ -318,7 +336,22 @@ impl UrgentRedelivery {
         let mut backoff = self.timings.initial;
         let mut wait = backoff;
         loop {
-            tokio::time::sleep(wait).await;
+            let notified = self.wake_shutdown.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.lock_state().closed {
+                let _stopped = self.stop_if_idle();
+                return;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = notified => {
+                    if self.lock_state().closed {
+                        let _stopped = self.stop_if_idle();
+                        return;
+                    }
+                }
+            }
             match self.attempt_head().await {
                 Attempt::Empty => {
                     if self.stop_if_idle() {
@@ -363,14 +396,19 @@ impl UrgentRedelivery {
             .lock_state()
             .pages
             .front()
-            .map(|waiting| (waiting.id, waiting.page.episode.is_some()));
-        let Some((id, is_episode)) = head else {
+            .map(|waiting| (waiting.id, waiting.page.episode.map(|link| link.key)));
+        let Some((id, episode_key)) = head else {
             return Attempt::Empty;
         };
-        let _episode_guard = if is_episode {
-            Some(transport.episode_lock.lock().await)
-        } else {
-            None
+        let _episode_guard = match episode_key {
+            Some(key) => {
+                if let Some(locks) = self.episode_locks.as_ref() {
+                    Some(locks.lock_for(key).lock().await)
+                } else {
+                    Some(transport.episode_lock.lock().await)
+                }
+            }
+            None => None,
         };
         // Read again: a live message may have replaced the page while this
         // attempt waited for the episode lock.
@@ -514,6 +552,7 @@ impl UrgentRedelivery {
             state.closed = true;
             std::mem::take(&mut state.pages)
         };
+        self.wake_shutdown.notify_waiters();
         let reason = if timed_out {
             "shutdown_timeout"
         } else {
@@ -567,3 +606,20 @@ fn render_late(body: &str, first_failed_ms: u64, cleared: bool) -> String {
 #[cfg(test)]
 #[path = "urgent_redelivery_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wave45_locks_tests {
+    use super::*;
+
+    #[test]
+    fn test_with_episode_locks_wave45() {
+        let locks = Arc::new(EpisodeKeyLocks::new());
+        let redelivery = UrgentRedelivery::new(None).with_episode_locks(Arc::clone(&locks));
+        assert!(
+            redelivery
+                .episode_locks
+                .as_ref()
+                .is_some_and(|attached| Arc::ptr_eq(attached, &locks))
+        );
+    }
+}

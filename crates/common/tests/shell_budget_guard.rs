@@ -179,7 +179,7 @@ const SHELL_OPS_FILES: &[(&str, usize)] = &[
 /// the pin in the same PR. Raising a pin needs a dated operator quote in the
 /// rust-only lock first, as for `SHELL_OPS_FILES`.
 const WORKFLOW_RUN_HOOK_LINES: &[(&str, usize)] = &[
-    (".claude/hooks/banned-pattern-scanner.sh", 926),
+    (".claude/hooks/banned-pattern-scanner.sh", 901),
     (".claude/hooks/boot-symmetry-guard.sh", 64),
     (".claude/hooks/data-integrity-guard.sh", 263),
     (".claude/hooks/dedup-latency-scanner.sh", 230),
@@ -192,7 +192,7 @@ const WORKFLOW_RUN_HOOK_LINES: &[(&str, usize)] = &[
     (".claude/hooks/plan-verify.sh", 244),
     (".claude/hooks/pub-fn-test-guard.sh", 269),
     (".claude/hooks/pub-fn-wiring-guard.sh", 177),
-    (".claude/hooks/secret-scanner.sh", 153),
+    (".claude/hooks/secret-scanner.sh", 150),
     (".claude/hooks/test-count-guard.sh", 101),
 ];
 

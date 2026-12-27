@@ -16,6 +16,10 @@
 //!   task's latency sample.
 //! - **Single winner**: two concurrent `note_packet` calls on the same armed
 //!   slot produce at most one clearing winner.
+//! - **Exact-once `try_take_elapsed` across `PHASE_CLEARING`**: retrying
+//!   `try_take_elapsed()` on `TakeElapsed::Clearing` concurrently with a
+//!   first-packet `note_packet` never loses a published elapsed value and
+//!   never double-delivers it.
 //!
 //! Run with:
 //!   cargo test -p tickvault-core --features loom --test loom_silent_swap
@@ -26,7 +30,7 @@ mod loom_tests {
 
     use loom::sync::Arc;
     use loom::thread;
-    use tickvault_core::websocket::silent_swap::{SilentSwapRegister, pack};
+    use tickvault_core::websocket::silent_swap::{SilentSwapRegister, TakeElapsed, pack};
 
     const SLOT: u8 = 2;
     const CONTRACT_ID: u64 = 42_001;
@@ -215,5 +219,104 @@ mod loom_tests {
             READER2_WON.load(Ordering::Relaxed) > 0,
             "anti-vacuity: reader 2 never won"
         );
+    }
+
+    fn take_elapsed_retrying_clearing(
+        reg: &SilentSwapRegister,
+        slot: u8,
+        clearing_hits: &AtomicUsize,
+    ) -> Option<i64> {
+        loop {
+            match reg.try_take_elapsed(slot) {
+                TakeElapsed::Clearing => {
+                    clearing_hits.fetch_add(1, Ordering::Relaxed);
+                    thread::yield_now();
+                }
+                TakeElapsed::Ready(elapsed) => return Some(elapsed),
+                TakeElapsed::None => return None,
+            }
+        }
+    }
+
+    #[test]
+    fn loom_try_take_elapsed_retries_clearing_without_losing_elapsed() {
+        static SAW_READY_CONCURRENT: AtomicUsize = AtomicUsize::new(0);
+        static SAW_NONE_THEN_READY: AtomicUsize = AtomicUsize::new(0);
+        static SAW_CLEARING_RETRY: AtomicUsize = AtomicUsize::new(0);
+
+        let word = pack(CONTRACT_ID, FNO_SEG).expect("packable contract");
+
+        run_bounded_model(move || {
+            let reg = Arc::new(SilentSwapRegister::new());
+            reg.store(SLOT, word, 1_000);
+
+            let reader_reg = Arc::clone(&reg);
+            let poller_reg = Arc::clone(&reg);
+
+            // Thread 1 (socket read task): records the first packet, transitioning
+            // PHASE_ARMED -> PHASE_CLEARING -> elapsed_nanos=250 -> PHASE_EMPTY.
+            let reader = thread::spawn(move || {
+                assert_eq!(
+                    reader_reg.note_packet(SLOT, CONTRACT_ID, FNO_SEG, 1_250),
+                    Some(250)
+                );
+            });
+
+            // Thread 2 (connection task): polls `try_take_elapsed()` concurrently
+            // with `note_packet`, retrying whenever `TakeElapsed::Clearing` is
+            // observed so a published sample is never dropped or double-delivered.
+            let poller = thread::spawn(move || {
+                let first = take_elapsed_retrying_clearing(&poller_reg, SLOT, &SAW_CLEARING_RETRY);
+                if first.is_some() {
+                    assert_eq!(
+                        take_elapsed_retrying_clearing(&poller_reg, SLOT, &SAW_CLEARING_RETRY),
+                        None,
+                        "try_take_elapsed must never double-deliver a claimed sample"
+                    );
+                }
+                first
+            });
+
+            reader.join().expect("reader thread");
+            let first = poller.join().expect("poller thread");
+
+            let delivered = match first {
+                Some(elapsed) => {
+                    SAW_READY_CONCURRENT.fetch_add(1, Ordering::Relaxed);
+                    elapsed
+                }
+                None => {
+                    SAW_NONE_THEN_READY.fetch_add(1, Ordering::Relaxed);
+                    take_elapsed_retrying_clearing(&reg, SLOT, &SAW_CLEARING_RETRY)
+                        .expect("published elapsed value must never be lost after concurrent poll")
+                }
+            };
+
+            assert_eq!(
+                delivered, 250,
+                "published elapsed must match exact 250 ns sample"
+            );
+            assert_eq!(
+                take_elapsed_retrying_clearing(&reg, SLOT, &SAW_CLEARING_RETRY),
+                None,
+                "post-join try_take_elapsed must never double-deliver"
+            );
+            assert!(!reg.holds(SLOT, word));
+        });
+
+        assert!(
+            SAW_READY_CONCURRENT.load(Ordering::Relaxed) > 0,
+            "anti-vacuity: Loom never explored concurrent Ready delivery"
+        );
+        assert!(
+            SAW_NONE_THEN_READY.load(Ordering::Relaxed) > 0,
+            "anti-vacuity: Loom never explored None-before-publish followed by Ready"
+        );
+        // Under Loom 0.7, `try_take_elapsed`'s internal `loom::thread::yield_now()`
+        // switches directly to the runnable reader within its 2-op clearing section
+        // (< MAX_TAKE_ELAPSED_ATTEMPTS = 16), so `SAW_CLEARING_RETRY` may remain 0
+        // here; the `TakeElapsed::Clearing` return path is pinned directly by
+        // `silent_swap::tests::test_wave45_try_take_elapsed_clearing_preserves_sample_across_preemption`.
+        let _ = SAW_CLEARING_RETRY.load(Ordering::Relaxed);
     }
 }

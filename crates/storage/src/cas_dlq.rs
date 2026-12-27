@@ -923,7 +923,7 @@ static CAS_DLQ_USAGE_CACHE: LazyLock<Mutex<CasDlqUsageCacheState>> =
     LazyLock::new(|| Mutex::new(CasDlqUsageCacheState::default()));
 
 fn cas_dir_fingerprint(dir: &Path) -> Option<(std::time::SystemTime, u64)> {
-    let meta = fs::metadata(dir).ok()?;
+    let meta = fs::symlink_metadata(dir).ok()?;
     Some((meta.modified().ok()?, meta.len()))
 }
 
@@ -1187,13 +1187,48 @@ fn append_ndjson_block_with_limits(
         }
         return Err(err);
     }
-    // Bytes are already committed to the file on disk/page cache: apply ONLY
-    // the O(1) in-memory cache update under `CAS_DLQ_IO_LOCK`, then drop the
-    // lock before any fallback directory rescan, gauge update, or `fdatasync` /
-    // directory fsync.
+    // Wave 44 M1: record the appended bytes in the usage cache while still
+    // holding `CAS_DLQ_IO_LOCK` (preserving `CAS_DLQ_IO_LOCK -> CAS_DLQ_USAGE_CACHE`
+    // order so concurrent writers immediately see the updated byte ceiling),
+    // then drop `io_guard` BEFORE `file.sync_data()` / `sync_directory(&dir)` so
+    // frame drain's inline `spill_on_drain` never blocks behind disk fsync.
     let cache_update =
         cas_dlq_usage_record_append_locked(&dir, existed, repair_bytes.saturating_add(payload_len));
     drop(io_guard);
+    if sync {
+        let sync_res = file.sync_data().and_then(|()| {
+            if !existed {
+                match crate::seal_spill::sync_directory(&dir) {
+                    Ok(()) => Ok(()),
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput
+                        ) =>
+                    {
+                        tracing::debug!(
+                            dir = %dir.display(),
+                            ?err,
+                            "cas dlq parent directory sync unsupported"
+                        );
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                }
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(err) = sync_res {
+            // Never truncate or unlink after dropping `CAS_DLQ_IO_LOCK`:
+            // another writer or replay rotation may already have appended to or
+            // moved this daily file. The NDJSON record written under lock is
+            // newline-terminated; invalidate the usage cache so disk accounting
+            // re-scans accurately.
+            invalidate_cas_dlq_usage_cache(&dir);
+            return Err(err);
+        }
+    }
     let updated = match cache_update {
         CasDlqAppendCacheUpdate::Updated(snap) => snap,
         CasDlqAppendCacheUpdate::Missed { epoch_after_bump } => {
@@ -1206,12 +1241,6 @@ fn append_ndjson_block_with_limits(
             .cur_active_bytes
             .saturating_add(updated.replaying_bytes),
     );
-    if sync {
-        file.sync_data()?;
-        if !existed {
-            crate::seal_spill::sync_directory(&dir)?;
-        }
-    }
     Ok(path)
 }
 
@@ -1387,7 +1416,7 @@ fn rotate_active_cas_dlq_to_replaying(cas_dlq_dir: &Path) -> Vec<PathBuf> {
             let seq = CAS_DLQ_ROTATE_SEQ.fetch_add(1, Ordering::Relaxed);
             // APPROVED: cold-path atomic rename target inside replaying/
             let dst = replaying_dir.join(format!("{stem}-{now_nanos}-{seq}.ndjson"));
-            match fs::rename(&src, &dst) {
+            match crate::seal_spill::rename_noreplace(&src, &dst) {
                 Ok(()) => rotated_dsts.push(dst),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => {
@@ -1416,7 +1445,7 @@ fn rotate_active_cas_dlq_to_replaying(cas_dlq_dir: &Path) -> Vec<PathBuf> {
     };
     if !rotated_dsts.is_empty() {
         for dst in &rotated_dsts {
-            if let Err(err) = fs::File::open(dst).and_then(|f| f.sync_data()) {
+            if let Err(err) = open_regular_cas_dlq_read(dst).and_then(|f| f.sync_data()) {
                 error!(
                     code = ErrorCode::CasCapture01Anomaly.code_str(),
                     severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
@@ -1452,6 +1481,45 @@ fn rotate_active_cas_dlq_to_replaying(cas_dlq_dir: &Path) -> Vec<PathBuf> {
     replaying_paths
 }
 
+/// Hard byte cap on a single CAS DLQ file opened for replay so a corrupt
+/// multi-GiB sparse file cannot keep replay spinning indefinitely.
+const CAS_DLQ_REPLAY_MAX_FILE_BYTES: u64 = CAS_DLQ_MAX_BYTES * 2;
+
+/// Opens a regular CAS DLQ file read-only with `O_NOFOLLOW | O_NONBLOCK`,
+/// rejecting symlinks, FIFOs, directories, and files above the replay byte cap.
+fn open_regular_cas_dlq_read(path: &Path) -> std::io::Result<fs::File> {
+    let mut open_opts = OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = open_opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to open non-regular cas dlq file: {}",
+                path.display()
+            ),
+        ));
+    }
+    if meta.len() > CAS_DLQ_REPLAY_MAX_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "cas dlq file {} size {} exceeds replay cap {}",
+                path.display(),
+                meta.len(),
+                CAS_DLQ_REPLAY_MAX_FILE_BYTES
+            ),
+        ));
+    }
+    Ok(file)
+}
+
 fn quarantine_cas_dlq_file(cas_dlq_dir: &Path, path: &Path, tag: &str) -> std::io::Result<()> {
     let q_dir = cas_dlq_dir.join(CAS_DLQ_QUARANTINE_SUBDIR);
     fs::create_dir_all(&q_dir)?;
@@ -1463,7 +1531,7 @@ fn quarantine_cas_dlq_file(cas_dlq_dir: &Path, path: &Path, tag: &str) -> std::i
     let seq = CAS_DLQ_ROTATE_SEQ.fetch_add(1, Ordering::Relaxed);
     // APPROVED: cold-path non-overwriting quarantine filename
     let dst = q_dir.join(format!("{base}.{tag}.{now_nanos}.{seq}"));
-    if let Err(err) = fs::rename(path, &dst) {
+    if let Err(err) = crate::seal_spill::rename_noreplace(path, &dst) {
         error!(
             code = ErrorCode::CasCapture01Anomaly.code_str(),
             severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
@@ -1506,6 +1574,7 @@ fn append_below_floor_cas_dlq_block(
         .and_then(|s| s.to_str())
         .unwrap_or("cas_v1-unknown.ndjson");
     let dst = q_dir.join(format!("{base}.below-floor-lines"));
+    let existed = fs::symlink_metadata(&dst).is_ok();
     let mut open_opts = OpenOptions::new();
     open_opts.create(true).append(true);
     #[cfg(unix)]
@@ -1532,7 +1601,15 @@ fn append_below_floor_cas_dlq_block(
         Ok(())
     })();
     if let Err(err) = write_and_sync {
-        drop(file.set_len(pre_len));
+        if let Err(t_err) = file.set_len(pre_len) {
+            tracing::debug!(path = %dst.display(), ?t_err, "below-floor cas dlq rollback set_len failed");
+        }
+        if !existed && pre_len == 0 {
+            drop(file);
+            if let Err(rm_err) = fs::remove_file(&dst) {
+                tracing::debug!(path = %dst.display(), ?rm_err, "below-floor cas dlq rollback remove_file failed");
+            }
+        }
         invalidate_cas_dlq_usage_cache(cas_dlq_dir);
         return Err(err);
     }
@@ -1969,7 +2046,7 @@ pub(crate) async fn replay_cas_dlq_dir(
         if start_view.suspect {
             break;
         }
-        let mut file = match fs::File::open(&path) {
+        let mut file = match open_regular_cas_dlq_read(&path) {
             Ok(f) => f,
             Err(err) => {
                 C_CAS_DLQ_REPLAY_OPEN_SEEK_FAILED
@@ -1988,7 +2065,11 @@ pub(crate) async fn replay_cas_dlq_dir(
         };
         let file_len = file.metadata().map_or(0, |m| m.len());
         let start_offset = prev_state.offset.min(file_len);
-        let earliest_episode = if start_offset > 0 {
+        let has_prior_accepted = start_offset > 0
+            && (prev_state.pending_stock > 0
+                || prev_state.pending_idx_id > 0
+                || prev_state.pending_idx_name > 0);
+        let earliest_episode = if has_prior_accepted {
             prev_state.first_episode
         } else {
             start_view.suspect_episodes
@@ -2113,10 +2194,13 @@ pub(crate) async fn replay_cas_dlq_dir(
                 continue;
             };
 
-            // Wave-25: enforce `market_data_floor_unix_nanos` so a fresh-start
-            // wipe can never be undone by older Tier-3 CAS DLQ files.
-            // Buffer per chunk/file so below-floor files do a single fsync per
-            // batch instead of per line.
+            // Wave-25 + Wave-45: enforce `market_data_floor_unix_nanos` so a
+            // fresh-start wipe can never be undone by older Tier-3 CAS DLQ files.
+            // When `below_floor_buf` hits 256 KiB (`CAS_DLQ_REPLAY_CHUNK_BYTES`),
+            // advance `CasDlqResumeState.offset` atomically (flushing any pending
+            // `chunk` first if non-empty) so a later transient error never replays
+            // and re-appends the same 256 KiB into `.below-floor-lines`.
+            let mut force_flush_for_below_floor = false;
             if let Some(floor) = floor_ist_nanos {
                 let row_ts = match &row {
                     DecodedDlqRow::Stock(s) => s.ts_ist_nanos,
@@ -2127,61 +2211,90 @@ pub(crate) async fn replay_cas_dlq_dir(
                     if !raw_line.ends_with(b"\n") {
                         below_floor_buf.push(b'\n');
                     }
-                    if below_floor_buf.len() >= CAS_DLQ_REPLAY_CHUNK_BYTES
-                        && !flush_below_floor_cas_dlq_buf(&cas_dlq_dir, &path, &mut below_floor_buf)
-                    {
-                        transient_failed = true;
-                        break;
+                    if below_floor_buf.len() >= CAS_DLQ_REPLAY_CHUNK_BYTES {
+                        if chunk.as_bytes().is_empty() {
+                            if !flush_below_floor_cas_dlq_buf(
+                                &cas_dlq_dir,
+                                &path,
+                                &mut below_floor_buf,
+                            ) {
+                                transient_failed = true;
+                                break;
+                            }
+                            let post = fresh_sink_view(view);
+                            set_cas_dlq_resume_state(
+                                &path,
+                                CasDlqResumeState {
+                                    offset: cursor_offset,
+                                    had_malformed,
+                                    acked_eof: false,
+                                    refused_status: None,
+                                    first_episode: earliest_episode,
+                                    mono_secs: post.mono_secs,
+                                    last_ack_probes: post.clean_probes,
+                                    pending_stock,
+                                    pending_idx_id,
+                                    pending_idx_name,
+                                },
+                            );
+                            continue;
+                        }
+                        force_flush_for_below_floor = true;
+                    } else {
+                        continue;
                     }
+                }
+            }
+
+            if !force_flush_for_below_floor {
+                // Wave-25: bracket every row encode with `set_marker` / `rewind_to_marker`
+                // so a single unencodable record never leaves `OwnIlpBuffer` in a non-Idle
+                // state and poisons every remaining valid row in the file.
+                if chunk.set_marker().is_err() {
+                    chunk.clear();
+                }
+                let encoded = match &row {
+                    DecodedDlqRow::Stock(s) => {
+                        let ok = write_cas_stock_row_ilp(&mut chunk, &feed, s, &labels).is_ok();
+                        if ok {
+                            chunk.clear_marker();
+                            chunk_stock = chunk_stock.saturating_add(1);
+                        } else if chunk.rewind_to_marker().is_err() {
+                            chunk.clear();
+                        }
+                        ok
+                    }
+                    DecodedDlqRow::Index(ix) => {
+                        let ok = write_cas_index_row_ilp(&mut chunk, &feed, ix, &labels).is_ok();
+                        if ok {
+                            chunk.clear_marker();
+                            match ix.kind {
+                                CasRowKind::IndexCasId => {
+                                    chunk_idx_id = chunk_idx_id.saturating_add(1);
+                                }
+                                CasRowKind::IndexCasName => {
+                                    chunk_idx_name = chunk_idx_name.saturating_add(1);
+                                }
+                                CasRowKind::StockCas => {
+                                    chunk_stock = chunk_stock.saturating_add(1);
+                                }
+                            }
+                        } else if chunk.rewind_to_marker().is_err() {
+                            chunk.clear();
+                        }
+                        ok
+                    }
+                };
+                if !encoded {
+                    malformed_lines = malformed_lines.saturating_add(1);
+                    had_malformed = true;
                     continue;
                 }
             }
 
-            // Wave-25: bracket every row encode with `set_marker` / `rewind_to_marker`
-            // so a single unencodable record never leaves `OwnIlpBuffer` in a non-Idle
-            // state and poisons every remaining valid row in the file.
-            if chunk.set_marker().is_err() {
-                chunk.clear();
-            }
-            let encoded = match &row {
-                DecodedDlqRow::Stock(s) => {
-                    let ok = write_cas_stock_row_ilp(&mut chunk, &feed, s, &labels).is_ok();
-                    if ok {
-                        chunk.clear_marker();
-                        chunk_stock = chunk_stock.saturating_add(1);
-                    } else if chunk.rewind_to_marker().is_err() {
-                        chunk.clear();
-                    }
-                    ok
-                }
-                DecodedDlqRow::Index(ix) => {
-                    let ok = write_cas_index_row_ilp(&mut chunk, &feed, ix, &labels).is_ok();
-                    if ok {
-                        chunk.clear_marker();
-                        match ix.kind {
-                            CasRowKind::IndexCasId => {
-                                chunk_idx_id = chunk_idx_id.saturating_add(1);
-                            }
-                            CasRowKind::IndexCasName => {
-                                chunk_idx_name = chunk_idx_name.saturating_add(1);
-                            }
-                            CasRowKind::StockCas => {
-                                chunk_stock = chunk_stock.saturating_add(1);
-                            }
-                        }
-                    } else if chunk.rewind_to_marker().is_err() {
-                        chunk.clear();
-                    }
-                    ok
-                }
-            };
-            if !encoded {
-                malformed_lines = malformed_lines.saturating_add(1);
-                had_malformed = true;
-                continue;
-            }
-
-            if chunk.as_bytes().len() >= CAS_DLQ_REPLAY_CHUNK_BYTES {
+            if chunk.as_bytes().len() >= CAS_DLQ_REPLAY_CHUNK_BYTES
+                || (force_flush_for_below_floor && !chunk.as_bytes().is_empty())
+            {
                 let pre = fresh_sink_view(view);
                 if pre.suspect || pre.suspect_episodes != earliest_episode {
                     warn!(
@@ -2193,6 +2306,10 @@ pub(crate) async fn replay_cas_dlq_dir(
                     suspect_aborted = true;
                     break;
                 }
+                let any_accepted = pending_stock > 0
+                    || pending_idx_id > 0
+                    || pending_idx_name > 0
+                    || file_replayed > 0;
                 match flush_cas_dlq_chunk(
                     &cas_dlq_dir,
                     &path,
@@ -2202,7 +2319,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                     chunk_stock,
                     chunk_idx_id,
                     chunk_idx_name,
-                    start_offset > 0 || file_replayed > 0,
+                    any_accepted,
                 )
                 .await
                 {
@@ -2275,7 +2392,8 @@ pub(crate) async fn replay_cas_dlq_dir(
         }
 
         if transient_failed {
-            if file_replayed > 0 || start_offset > 0 {
+            if pending_stock > 0 || pending_idx_id > 0 || pending_idx_name > 0 || file_replayed > 0
+            {
                 let post = fresh_sink_view(view);
                 if post.suspect || post.suspect_episodes != earliest_episode {
                     warn!(
@@ -2302,6 +2420,10 @@ pub(crate) async fn replay_cas_dlq_dir(
                 total_replayed = total_replayed.saturating_add(file_replayed);
                 break;
             }
+            let any_accepted = pending_stock > 0
+                || pending_idx_id > 0
+                || pending_idx_name > 0
+                || file_replayed > 0;
             match flush_cas_dlq_chunk(
                 &cas_dlq_dir,
                 &path,
@@ -2311,7 +2433,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                 chunk_stock,
                 chunk_idx_id,
                 chunk_idx_name,
-                start_offset > 0 || file_replayed > 0,
+                any_accepted,
             )
             .await
             {
@@ -2366,7 +2488,11 @@ pub(crate) async fn replay_cas_dlq_dir(
                     whole_file_refused = Some(status);
                 }
                 ChunkFlushStatus::TransientFailure => {
-                    if file_replayed > 0 || start_offset > 0 {
+                    if pending_stock > 0
+                        || pending_idx_id > 0
+                        || pending_idx_name > 0
+                        || file_replayed > 0
+                    {
                         let post = fresh_sink_view(view);
                         if post.suspect || post.suspect_episodes != earliest_episode {
                             warn!(
@@ -2396,12 +2522,15 @@ pub(crate) async fn replay_cas_dlq_dir(
             break;
         }
 
+        let any_accepted =
+            pending_stock > 0 || pending_idx_id > 0 || pending_idx_name > 0 || file_replayed > 0;
+
         if let Some(status) = whole_file_refused {
             // Wave-25: status-aware streak check + one-file lookahead probe
             // (`probed_past_head`, matching `audit_spill.rs`) so 4 consecutive
             // poison files never permanently wedge valid CAS files behind them.
             if cas_dlq_quarantine_streak_stopped_for(status) {
-                if file_replayed > 0 || start_offset > 0 {
+                if any_accepted {
                     let post = fresh_sink_view(view);
                     if post.suspect || post.suspect_episodes != earliest_episode {
                         rewind_cas_dlq_resume_state(&path, had_malformed, post);
@@ -2432,7 +2561,7 @@ pub(crate) async fn replay_cas_dlq_dir(
             // WATERMARK_DURABILITY_LAG_SECS with zero intervening episodes) so
             // a silent mid-round WAL suspension rewinds to byte 0 instead of
             // losing the accepted chunks.
-            if file_replayed > 0 || start_offset > 0 {
+            if any_accepted {
                 let post = fresh_sink_view(view);
                 if post.suspect || post.suspect_episodes != earliest_episode {
                     warn!(
@@ -2487,7 +2616,7 @@ pub(crate) async fn replay_cas_dlq_dir(
 
         // If the file contained zero valid rows (empty, below-floor, or all-malformed),
         // finalize immediately without waiting on QuestDB WAL durability.
-        if file_replayed == 0 && start_offset == 0 {
+        if !any_accepted {
             if had_malformed {
                 if quarantine_cas_dlq_file(&cas_dlq_dir, &path, "corrupt").is_err() {
                     break;
@@ -4066,6 +4195,121 @@ mod tests {
             }
             other => panic!("expected ChunkFlushStatus::Advanced, got {other:?}"),
         }
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_wave45_cas_dlq_below_floor_256k_no_retry_amplification_and_nofollow() {
+        let _streak_guard = CAS_DLQ_STREAK_TEST_LOCK.lock().await;
+        cas_dlq_reset_quarantine_streak();
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tv-cas-dlq-w45-bf256k-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let spill_ticks = tmp_dir.join("spill").join("ticks");
+        let cas_dir = dlq_root_from_spill_dir(&spill_ticks).join(CAS_DLQ_SUBDIR);
+        let replaying_dir = cas_dir.join(CAS_DLQ_REPLAYING_SUBDIR);
+        fs::create_dir_all(&spill_ticks).expect("spill ticks");
+        fs::create_dir_all(&replaying_dir).expect("replaying dir");
+
+        let floor_unix_nanos = 1_790_000_000_000_000_000_i64;
+        let mut stock = CasStockRow::from_wire(
+            1333,
+            1,
+            1_700_000_000_000_000_000,
+            101,
+            817.80,
+            100,
+            200,
+            -100,
+            817.60,
+            true,
+            [MarketDepthLevel::default(); 5],
+        )
+        .expect("stock");
+        let below_line = {
+            let record = stock_record("dhan", &stock, "wave45_bf_256k");
+            let mut v = serde_json::to_vec(&record).expect("json");
+            v.push(b'\n');
+            v
+        };
+        stock.ts_ist_nanos = 1_795_447_800_000_000_000;
+        let above_line = {
+            let record = stock_record("dhan", &stock, "wave45_bf_256k");
+            let mut v = serde_json::to_vec(&record).expect("json");
+            v.push(b'\n');
+            v
+        };
+
+        // Build > 256 KiB of below-floor rows followed by one above-floor row
+        // whose POST hits 503 transient failure.
+        let mut payload = Vec::new();
+        while payload.len() < CAS_DLQ_REPLAY_CHUNK_BYTES + 4096 {
+            payload.extend_from_slice(&below_line);
+        }
+        payload.extend_from_slice(&above_line);
+
+        let path = replaying_dir.join("cas_v1-20261219-bf256k.ndjson");
+        fs::write(&path, &payload).expect("seed");
+
+        let url_503 = spawn_mock_write_server("HTTP/1.1 503 Service Unavailable").await;
+        let client = crate::http_client::build_probe_client(10).expect("client");
+        let view = SpillSinkView {
+            market_data_floor_unix_nanos: Some(floor_unix_nanos),
+            ..test_view(EnsuredTables::ALL, false)
+        };
+
+        let _ = replay_cas_dlq_dir(&spill_ticks, &url_503, &client, &view).await;
+        let bf_path = cas_dir
+            .join(CAS_DLQ_QUARANTINE_SUBDIR)
+            .join("cas_v1-20261219-bf256k.ndjson.below-floor-lines");
+        let len_after_round_1 = fs::metadata(&bf_path)
+            .expect("first 256 KiB below-floor block persisted")
+            .len();
+        assert!(
+            len_after_round_1 >= CAS_DLQ_REPLAY_CHUNK_BYTES as u64,
+            "first round must flush >= 256 KiB below-floor block (got {len_after_round_1})"
+        );
+
+        // Round 2 hits 503 again on the trailing above-floor row: resume offset
+        // must prevent re-appending the already-flushed 256 KiB below-floor block!
+        let _ = replay_cas_dlq_dir(&spill_ticks, &url_503, &client, &view).await;
+        let len_after_round_2 = fs::metadata(&bf_path)
+            .expect("below-floor file still exists")
+            .len();
+        assert_eq!(
+            len_after_round_2, len_after_round_1,
+            "Wave 45: retry round must NOT amplify .below-floor-lines"
+        );
+
+        #[cfg(unix)]
+        {
+            let target = tmp_dir.join("secret.txt");
+            fs::write(&target, b"do not follow").expect("write target");
+            let sym = tmp_dir.join("dlq_sym.ndjson");
+            std::os::unix::fs::symlink(&target, &sym).expect("symlink");
+            assert!(
+                open_regular_cas_dlq_read(&sym).is_err(),
+                "O_NOFOLLOW must reject symlink CAS DLQ files"
+            );
+
+            let fifo = tmp_dir.join("dlq_fifo.ndjson");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo");
+            assert!(status.success(), "mkfifo should succeed");
+            assert!(
+                open_regular_cas_dlq_read(&fifo).is_err(),
+                "O_NONBLOCK + is_file must reject FIFO CAS DLQ files without hanging"
+            );
+        }
+
+        forget_cas_dlq_resume_offset(&path);
+        cas_dlq_reset_quarantine_streak();
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

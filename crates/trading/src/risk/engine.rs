@@ -1212,10 +1212,8 @@ impl RiskEngine {
                 .map_or(0, |p| p.net_lots),
         );
         let new_net = held.saturating_add(i64::from(order_lots));
-        let shrinks = order_lots != 0
-            && (new_net == 0
-                || (new_net.signum() == held.signum()
-                    && new_net.unsigned_abs() < held.unsigned_abs()));
+        let shrinks = new_net.unsigned_abs() < held.unsigned_abs()
+            && (new_net == 0 || new_net.signum() == held.signum());
         if shrinks {
             return RiskCheck::Approved;
         }
@@ -4237,5 +4235,114 @@ mod tests {
             engine.check_order_in_segment(50010, ExchangeSegment::NseFno, 0),
             RiskCheck::Rejected { .. }
         ));
+    }
+
+    #[test]
+    fn test_wave45_risk_mutants_l1218_and_l1256() {
+        // --- Kill mutant at risk/engine.rs:1218 (`check_entry_price_freshness`) ---
+        // With `price_age_secs = None`, ONLY strictly exposure-shrinking orders (same sign or flat)
+        // are approved; flat/zero/grow/reversal-even-with-smaller-abs are rejected.
+        let mut engine = RiskEngine::new(2.0, 100, 1_000_000.0);
+        let seg = ExchangeSegment::NseFno;
+        let sec = 50_045;
+
+        // Flat book: 0, +1, -1 must ALL be rejected when price_age_secs is None.
+        for lots in [0, 1, -1] {
+            assert!(
+                matches!(
+                    engine.check_entry_price_freshness(sec, seg, lots, None, 5),
+                    RiskCheck::Rejected {
+                        breach: RiskBreach::HeldPriceStale,
+                        ..
+                    }
+                ),
+                "flat book lots={lots} must reject on missing price"
+            );
+        }
+
+        // Long 2 lots:
+        // -1 (partial exit to +1) & -2 (full exit to 0) Approved;
+        // 0 (no-op, kills `<` -> `<=`), +1 (grow to +3), -3 (reversal to -1, |-1| < |2|!) Rejected.
+        engine.record_fill_in_segment(sec, seg, 2, 100.0, 75);
+        assert_eq!(
+            engine.check_entry_price_freshness(sec, seg, -1, None, 5),
+            RiskCheck::Approved
+        );
+        assert_eq!(
+            engine.check_entry_price_freshness(sec, seg, -2, None, 5),
+            RiskCheck::Approved
+        );
+        for lots in [0, 1, -3] {
+            assert!(
+                matches!(
+                    engine.check_entry_price_freshness(sec, seg, lots, None, 5),
+                    RiskCheck::Rejected {
+                        breach: RiskBreach::HeldPriceStale,
+                        ..
+                    }
+                ),
+                "long +2 with lots={lots} must reject on missing price"
+            );
+        }
+
+        // Short -2 lots:
+        // +1 (partial exit to -1) & +2 (full exit to 0) Approved;
+        // 0 (no-op), -1 (grow to -3), +3 (reversal to +1) Rejected.
+        let sec_short = 50_046;
+        engine.record_fill_in_segment(sec_short, seg, -2, 100.0, 75);
+        assert_eq!(
+            engine.check_entry_price_freshness(sec_short, seg, 1, None, 5),
+            RiskCheck::Approved
+        );
+        assert_eq!(
+            engine.check_entry_price_freshness(sec_short, seg, 2, None, 5),
+            RiskCheck::Approved
+        );
+        for lots in [0, -1, 3] {
+            assert!(
+                matches!(
+                    engine.check_entry_price_freshness(sec_short, seg, lots, None, 5),
+                    RiskCheck::Rejected {
+                        breach: RiskBreach::HeldPriceStale,
+                        ..
+                    }
+                ),
+                "short -2 with lots={lots} must reject on missing price"
+            );
+        }
+
+        // --- Kill BOTH `||` -> `&&` mutants at risk/engine.rs:1256 (`unpriced_open_position_count`) ---
+        // Inject invalid prices directly into `market_prices` (bypassing `update_market_price`
+        // filtering) so each disjunct (`!is_finite()`, `<= 0.0`, `> MAX_PLAUSIBLE_MARK_PRICE`)
+        // is independently asserted to count as unpriced (1), while valid boundaries count as 0.
+        let mut mp_engine = RiskEngine::new(2.0, 100, 1_000_000.0);
+        mp_engine.record_fill_in_segment(sec, seg, 1, 100.0, 75);
+        assert_eq!(mp_engine.unpriced_open_position_count(), 1);
+
+        for invalid in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0.0,
+            -0.0,
+            -1.0,
+            RiskEngine::MAX_PLAUSIBLE_MARK_PRICE + 1.0,
+        ] {
+            mp_engine.market_prices.insert((sec, seg), invalid);
+            assert_eq!(
+                mp_engine.unpriced_open_position_count(),
+                1,
+                "invalid market price {invalid:?} must count as unpriced"
+            );
+        }
+
+        for valid in [0.05, 100.0, RiskEngine::MAX_PLAUSIBLE_MARK_PRICE] {
+            mp_engine.market_prices.insert((sec, seg), valid);
+            assert_eq!(
+                mp_engine.unpriced_open_position_count(),
+                0,
+                "valid market price {valid} must count as priced"
+            );
+        }
     }
 }

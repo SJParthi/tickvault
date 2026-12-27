@@ -55,6 +55,102 @@ use super::episode::{
 use super::events::{NotificationEvent, Severity};
 use super::urgent_redelivery::{EpisodeLink, RedeliveryTransport, UrgentPage, UrgentRedelivery};
 
+/// Fixed shard count for bounded per-[`EpisodeKey`] async locking (power of 2).
+/// 64 stripes map all 4 [`EpisodeFamily`] variants × 16 connection/slot indices
+/// to disjoint mutexes with O(1) lookup and O(1) fixed memory (zero map growth).
+pub(crate) const EPISODE_LOCK_SHARDS: usize = 64;
+const EPISODE_LOCK_SHARD_MASK: usize = EPISODE_LOCK_SHARDS - 1;
+
+/// Bounded per-[`EpisodeKey`] async lock table replacing the single global
+/// episode mutex so a slow Telegram edit on one incident never stalls unrelated
+/// episodes or shutdown alerts.
+pub(crate) struct EpisodeKeyLocks {
+    shards: [Arc<tokio::sync::Mutex<()>>; EPISODE_LOCK_SHARDS],
+}
+
+impl EpisodeKeyLocks {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Arc::new(tokio::sync::Mutex::new(()))),
+        }
+    }
+
+    /// Maps an [`EpisodeKey`] to its deterministic shard index in
+    /// `0..EPISODE_LOCK_SHARDS` (collision-free across all 4 families × 16 slots).
+    #[must_use]
+    pub(crate) const fn shard_index(key: EpisodeKey) -> usize {
+        let family_idx: usize = match key.family {
+            EpisodeFamily::MainFeedWs => 0,
+            EpisodeFamily::OrderUpdateWs => 1,
+            EpisodeFamily::Boot => 2,
+            EpisodeFamily::DhanRest => 3,
+        };
+        let slot = key.conn as usize;
+        (((family_idx << 4) | (slot & 0x0f)) ^ (slot >> 4)) & EPISODE_LOCK_SHARD_MASK
+    }
+
+    /// Returns the shard mutex governing `key`.
+    #[must_use]
+    pub(super) fn lock_for(&self, key: EpisodeKey) -> &Arc<tokio::sync::Mutex<()>> {
+        &self.shards[Self::shard_index(key)]
+    }
+
+    /// Returns the shard mutex at `shard_idx` (used for ascending-order multi-shard locking).
+    #[must_use]
+    fn shard_at(&self, shard_idx: usize) -> &Arc<tokio::sync::Mutex<()>> {
+        &self.shards[shard_idx & EPISODE_LOCK_SHARD_MASK]
+    }
+}
+
+/// Resolves once the service's shutdown watch channel flips to `true` or drops.
+async fn wait_for_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
+
+/// Calendar-aware market-session predicate for digest routing and close-boundary
+/// force-draining (respects NSE holidays, weekends, Muhurat, and shortened days
+/// via the installed `TradingCalendar`).
+#[must_use]
+fn digest_in_market_session_now() -> bool {
+    tickvault_common::market_hours::is_trading_session_now()
+}
+
+/// Calendar-aware effective coalescer drain window.
+///
+/// Outside a trading session this uses `config.window` (legacy 60s). Inside a
+/// regular session it uses `config.market_hours_window` (default 15 min). On a
+/// special or shortened session (Muhurat / drill window), caps the digest window
+/// to at most half the active special window (never below `config.window`) so
+/// shortened sessions emit timely digests before session-end force-drain.
+#[must_use]
+fn calendar_effective_drain_window(
+    in_market: bool,
+    special_window: Option<(u32, u32)>,
+    config: &CoalescerConfig,
+) -> Duration {
+    if !in_market {
+        return effective_drain_window(false, config);
+    }
+    let base = effective_drain_window(true, config);
+    match special_window {
+        Some((start, end)) if end > start => {
+            let half_session = u64::from(end.saturating_sub(start)) >> 1;
+            let floor = config.window.as_secs().max(1);
+            let cap = Duration::from_secs(half_session.max(floor));
+            base.min(cap)
+        }
+        _ => base,
+    }
+}
+
 /// Renders the fallback bubble body when an episode has no live `message_id`
 /// to edit: preserves the `Recovering` state instead of falsely rendering `Down`.
 fn render_episode_fallback_body(
@@ -123,6 +219,9 @@ pub struct NotificationService {
     /// Best-effort snapshot writer channel (advisory episodes file).
     /// `None` in NoOp mode / when episode_mode is off.
     episode_store_tx: Option<tokio::sync::mpsc::Sender<String>>,
+    /// Background handle for the debounced snapshot writer task so
+    /// `shutdown_flush()` awaits writer exit before performing the final write.
+    episode_store_writer: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Boot bubble (2026-07-09) kill switch — `false` routes the boot
     /// milestones back through their UNCHANGED legacy immediate lanes
     /// (today's per-event spray, byte-identical) WITHOUT touching the
@@ -135,12 +234,11 @@ pub struct NotificationService {
     /// (message id still unknown) would otherwise open duplicate bubbles.
     /// Cold path — once per milestone / per 10s tick.
     boot_dispatch_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Serializes non-boot episode fold→render→send/edit/close bodies (shared
-    /// with `run_episode_tick`'s close/expire edits) so concurrent
-    /// disconnect/reconnect flaps can never race an in-flight first send into
-    /// duplicate bubbles or overwrite newer state out-of-order (Wave-32 RT1-04).
-    /// Cold path — once per episode event / per 10s tick.
-    episode_dispatch_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Bounded sharded per-`EpisodeKey` async locks (shared with
+    /// `run_episode_tick` and `UrgentRedelivery`) so concurrent flaps on the
+    /// SAME episode never race into duplicate bubbles while distinct episodes
+    /// and shutdown alerts proceed without head-of-line blocking (Wave 45).
+    episode_locks: Arc<EpisodeKeyLocks>,
     /// Bounded concurrency semaphore for fire-and-forget SNS SMS spawns so a
     /// stalled or flooded SNS endpoint cannot grow spawned tasks unboundedly.
     sns_permits: Arc<tokio::sync::Semaphore>,
@@ -150,6 +248,10 @@ pub struct NotificationService {
     /// SMS copies are switched on in config but there is no number to send to
     /// (the lookup failed at boot), so every High/Critical copy is skipped.
     sms_unavailable: bool,
+    /// Broadcast shutdown signal for background coalescer, episode ticker, and
+    /// episode store writer tasks; flips `true` at `shutdown_flush()` and
+    /// closes automatically when the service drops.
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
 }
 
 /// Hard cap on concurrent fire-and-forget SNS SMS publish tasks (Wave-12).
@@ -185,7 +287,8 @@ impl NotificationService {
     /// requires updating only this method.
     fn build(mode: NotificationMode) -> Self {
         let episodes = Arc::new(EpisodeRegistry::new());
-        let episode_dispatch_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let episode_locks = Arc::new(EpisodeKeyLocks::new());
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
         let transport = match &mode {
             NotificationMode::Active {
                 bot_token,
@@ -199,7 +302,7 @@ impl NotificationService {
                 bot_token: bot_token.clone(),
                 chat_id: chat_id.clone(),
                 episodes: Arc::clone(&episodes),
-                episode_lock: Arc::clone(&episode_dispatch_lock),
+                episode_lock: Arc::new(tokio::sync::Mutex::new(())),
             }),
             NotificationMode::NoOp => None,
         };
@@ -209,12 +312,14 @@ impl NotificationService {
             episode_mode: true,
             episodes,
             episode_store_tx: None,
+            episode_store_writer: tokio::sync::Mutex::new(None),
             boot_bubble: true,
             boot_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
-            episode_dispatch_lock,
+            episode_locks: Arc::clone(&episode_locks),
             sns_permits: Arc::new(tokio::sync::Semaphore::new(SNS_SMS_MAX_INFLIGHT)),
-            urgent: Arc::new(UrgentRedelivery::new(transport)),
+            urgent: Arc::new(UrgentRedelivery::new(transport).with_episode_locks(episode_locks)),
             sms_unavailable: false,
+            shutdown_tx,
         }
     }
 
@@ -363,7 +468,10 @@ impl NotificationService {
         if config.episode_mode {
             let store_path = std::path::PathBuf::from(EPISODE_STORE_PATH);
             rehydrate_episodes(&service.episodes, &store_path).await;
-            service.episode_store_tx = Some(spawn_episode_store_writer(store_path));
+            let (store_tx, store_handle) =
+                spawn_episode_store_writer(store_path, service.shutdown_tx.subscribe());
+            service.episode_store_tx = Some(store_tx);
+            service.episode_store_writer = tokio::sync::Mutex::new(Some(store_handle));
         }
         // Boot bubble (2026-07-09): kill switch + best-effort deploy-flavor
         // detection (previous boot's sha vs the built-in sha). Fail-open —
@@ -526,7 +634,7 @@ impl NotificationService {
                     severity,
                     event.dispatch_policy(),
                     None,
-                    tickvault_common::market_hours::is_within_market_hours_ist(),
+                    digest_in_market_session_now(),
                 );
                 if matches!(lane, DispatchLane::Digest | DispatchLane::Coalesce60)
                     && let Some(coalescer) = self.coalescer.as_ref()
@@ -706,23 +814,31 @@ impl NotificationService {
                     let store_tx = owned.episode_store_tx.clone();
                     let episode_mode = owned.episode_mode;
                     let boot_lock = Arc::clone(&owned.boot_dispatch_lock);
-                    let episode_lock = Arc::clone(&owned.episode_dispatch_lock);
+                    let episode_locks = Arc::clone(&owned.episode_locks);
+                    let mut shutdown_rx = owned.shutdown_tx.subscribe();
 
                     tokio::spawn(async move {
                         let mut ticker = tokio::time::interval(interval);
                         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         // Skip the immediate first tick so we don't try to drain
                         // an empty coalescer right after spawn.
-                        ticker.tick().await;
-                        let mut prev_in_market =
-                            tickvault_common::market_hours::is_within_market_hours_ist();
+                        tokio::select! {
+                            biased;
+                            _ = wait_for_shutdown(&mut shutdown_rx) => return,
+                            _ = ticker.tick() => {}
+                        }
+                        let mut prev_in_market = digest_in_market_session_now();
                         loop {
-                            ticker.tick().await;
+                            tokio::select! {
+                                biased;
+                                _ = wait_for_shutdown(&mut shutdown_rx) => break,
+                                _ = ticker.tick() => {}
+                            }
                             if episode_mode {
                                 run_episode_tick(
                                     &episodes,
                                     &boot_lock,
-                                    &episode_lock,
+                                    &episode_locks,
                                     &client,
                                     &base_url,
                                     &token,
@@ -731,14 +847,25 @@ impl NotificationService {
                                 )
                                 .await;
                             }
-                            let now_in_market =
-                                tickvault_common::market_hours::is_within_market_hours_ist();
+                            let now_in_market = digest_in_market_session_now();
                             let force = should_force_drain(prev_in_market, now_in_market);
-                            let window = effective_drain_window(now_in_market, &config);
+                            let special_window = if now_in_market {
+                                tickvault_common::market_hours::installed_special_window_in_force(
+                                    today_ist_date(),
+                                    tickvault_common::market_hours::now_ist_secs_of_day(),
+                                )
+                            } else {
+                                None
+                            };
+                            let window = calendar_effective_drain_window(
+                                now_in_market,
+                                special_window,
+                                &config,
+                            );
                             prev_in_market = now_in_market;
                             let summaries = if force {
-                                // Market-close boundary — no digest straddles
-                                // overnight (robustness graft).
+                                // Session-close boundary (regular, shortened, or Muhurat)
+                                // — no digest straddles overnight (robustness graft).
                                 drain_coalescer.drain_all()
                             } else {
                                 drain_coalescer.drain_mature_with_window(window)
@@ -813,24 +940,33 @@ impl NotificationService {
         };
         let episodes = Arc::clone(&service.episodes);
         let boot_lock = Arc::clone(&service.boot_dispatch_lock);
-        let episode_lock = Arc::clone(&service.episode_dispatch_lock);
+        let episode_locks = Arc::clone(&service.episode_locks);
         let store_tx = service.episode_store_tx.clone();
         let token = bot_token.clone();
         let chat_id = chat_id.clone();
         let client = http_client.clone();
         let base_url = telegram_api_base_url.clone();
+        let mut shutdown_rx = service.shutdown_tx.subscribe();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(
                 super::coalescer::DEFAULT_FLUSH_INTERVAL_SECS,
             ));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            ticker.tick().await;
+            tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut shutdown_rx) => return,
+                _ = ticker.tick() => {}
+            }
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut shutdown_rx) => break,
+                    _ = ticker.tick() => {}
+                }
                 run_episode_tick(
                     &episodes,
                     &boot_lock,
-                    &episode_lock,
+                    &episode_locks,
                     &client,
                     &base_url,
                     &token,
@@ -842,13 +978,14 @@ impl NotificationService {
         });
     }
 
-    /// Graceful-shutdown flush (robustness graft, bounded 10s): waits for
-    /// sends already running (since 2026-12-24: a page sent just before the
-    /// process ended was cut off), drains every pending coalescer bucket,
-    /// delivers the summaries, then writes
-    /// a final synchronous episode snapshot. Wired into the main.rs
-    /// shutdown teardown.
+    /// Graceful-shutdown flush (robustness graft, bounded 10s): cancels
+    /// background coalescer/ticker/store tasks, waits for sends already
+    /// running (since 2026-12-24: a page sent just before the process ended
+    /// was cut off), drains every pending coalescer bucket, delivers the
+    /// summaries, then writes a final synchronous episode snapshot. Wired into
+    /// the main.rs shutdown teardown.
     pub async fn shutdown_flush(&self) {
+        let _was_shutdown: bool = self.shutdown_tx.send_replace(true);
         let flush = async {
             // Sends started by `notify` first: one that fails still reaches
             // the re-send queue below, and is counted there if it is lost.
@@ -889,8 +1026,19 @@ impl NotificationService {
                 }
                 // Final synchronous snapshot — only when the persistence
                 // writer was wired at initialize (keeps tests + ad-hoc
-                // services from writing files).
+                // services from writing files). Await the background writer's
+                // exit first so a stale in-flight write can never overwrite
+                // the final shutdown snapshot.
                 if self.episode_mode && self.episode_store_tx.is_some() {
+                    let writer_handle = self.episode_store_writer.lock().await.take();
+                    if let Some(handle) = writer_handle
+                        && let Err(err) = handle.await
+                    {
+                        tracing::debug!(
+                            error = %err,
+                            "episode store writer join error during shutdown flush"
+                        );
+                    }
                     let json = episode_snapshot::encode(&self.episodes.snapshot());
                     write_episode_store(std::path::Path::new(EPISODE_STORE_PATH), &json).await;
                 }
@@ -950,11 +1098,11 @@ impl NotificationService {
         if key.family == EpisodeFamily::Boot {
             return self.dispatch_boot_episode_event(event).await;
         }
-        // Serialize non-boot episode fold → render → send/edit end-to-end so
-        // concurrent disconnect/reconnect flaps can never race an in-flight
-        // first send into duplicate bubbles or overwrite newer state edits
-        // out-of-order (Wave-32 RT1-04).
-        let _serialized = self.episode_dispatch_lock.lock().await;
+        // Serialize non-boot episode fold → render → send/edit per EpisodeKey
+        // shard so concurrent flaps on the SAME incident never race into
+        // duplicate bubbles, while unrelated episodes and shutdown alerts
+        // never stall behind a slow Telegram edit (Wave 45).
+        let _serialized = self.episode_locks.lock_for(key).lock().await;
         let role = event.episode_role();
         let severity = event.severity();
         let attempts_hint = episode_attempts_hint(&event);
@@ -1039,10 +1187,9 @@ impl NotificationService {
                     );
                 }
                 self.persist_episodes();
-                // Wave-32 Hostile Review #5: release `episode_dispatch_lock`
-                // once Telegram delivery + episode state persistence finish so
-                // a slow SNS publish (up to 10s) never head-of-line blocks
-                // unrelated episode alerts or `run_episode_tick`.
+                // Release the per-key episode lock once Telegram delivery +
+                // episode state persistence finish so a slow SNS publish (up
+                // to 10s) never head-of-line blocks follow-up edits or ticks.
                 drop(_serialized);
                 self.count_skipped_sms(severity);
                 // SNS-SMS leg rides the FIRST page exactly once per episode
@@ -1177,11 +1324,14 @@ impl NotificationService {
             }
             EpisodeAction::SendNewFallback => {
                 // The first page never landed (send failed or the id was
-                // unparseable) — send fresh; the explanation paragraph is
-                // re-sent ONLY if it never went out.
+                // unparseable) — send fresh; preserve the episode's peak
+                // severity (never downgrade an incident's prefix or urgent
+                // redelivery priority on a lower-severity follow-up) and record
+                // the rendered hash so an identical follow-up edit is skipped.
+                let peak_severity = decision.state.severity_peak.max(severity);
                 metrics::counter!(
                     "tv_telegram_dispatched_total",
-                    "severity" => severity.as_label(),
+                    "severity" => peak_severity.as_label(),
                     "coalesced" => "false",
                 )
                 .increment(1);
@@ -1189,7 +1339,7 @@ impl NotificationService {
                     .increment(1);
                 let ctx = EpisodeRenderCtx { now_ms };
                 let body = render_episode_fallback_body(&decision.state, &event, &ctx);
-                let message = format!("{} {}", telegram_message_prefix(severity), body);
+                let message = format!("{} {}", telegram_message_prefix(peak_severity), body);
                 let (outcome, msg_id) = send_telegram_chunk_capture_ladder(
                     http_client,
                     telegram_api_base_url,
@@ -1201,11 +1351,17 @@ impl NotificationService {
                 if outcome == TelegramSendOutcome::Success {
                     self.episodes
                         .record_sent_with_mono(key, msg_id, now_ms, mono_ms);
+                    self.episodes.record_edit_applied_with_mono(
+                        key,
+                        now_ms,
+                        mono_ms,
+                        fnv1a_hash(&message),
+                    );
                     self.urgent.forget_episode(key);
                 } else if !self.urgent.keep_failed(
                     outcome,
                     UrgentPage::single(
-                        severity,
+                        peak_severity,
                         event.topic(),
                         &message,
                         Some(EpisodeLink {
@@ -1223,7 +1379,7 @@ impl NotificationService {
                         target: "notification",
                         code = tickvault_common::error_code::ErrorCode::Telegram01Dropped.code_str(),
                         topic = event.topic(),
-                        severity = severity.as_label(),
+                        severity = peak_severity.as_label(),
                         "TELEGRAM-01: episode fallback send failed — operator alerts MAY be missed"
                     );
                 }
@@ -1320,6 +1476,8 @@ impl NotificationService {
         if outcome == TelegramSendOutcome::Success {
             self.episodes
                 .replace_message_id_with_mono(key, msg_id, now_ms, mono_ms);
+            self.episodes
+                .record_edit_applied_with_mono(key, now_ms, mono_ms, fnv1a_hash(text));
             self.urgent.forget_episode(key);
         } else if !self.urgent.keep_failed(
             outcome,
@@ -1738,47 +1896,153 @@ fn episode_attempts_hint(event: &NotificationEvent) -> u32 {
     }
 }
 
+/// Monotonic counter for unique atomic temp filenames in [`write_episode_store`].
+static EPISODE_STORE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Spawns the debounced snapshot writer task (prev-close writer pattern:
 /// dedicated task owns the file I/O; the dispatch path only enqueues).
-fn spawn_episode_store_writer(path: std::path::PathBuf) -> tokio::sync::mpsc::Sender<String> {
+/// Exits promptly on shutdown signal after flushing the newest queued snapshot.
+fn spawn_episode_store_writer(
+    path: std::path::PathBuf,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> (
+    tokio::sync::mpsc::Sender<String>,
+    tokio::task::JoinHandle<()>,
+) {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(EPISODE_STORE_CHANNEL_CAPACITY);
-    tokio::spawn(async move {
-        while let Some(mut json) = rx.recv().await {
+    let handle = tokio::spawn(async move {
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut shutdown_rx) => None,
+                msg = rx.recv() => msg,
+            };
+            let Some(mut json) = next else {
+                // Drain any final queued snapshot on shutdown so the latest
+                // state still lands atomically before exiting.
+                let mut latest = None;
+                while let Ok(newer) = rx.try_recv() {
+                    latest = Some(newer);
+                }
+                if let Some(final_json) = latest {
+                    write_episode_store(&path, &final_json).await;
+                }
+                break;
+            };
             // Coalesce any queued newer snapshots — write the latest only.
             while let Ok(newer) = rx.try_recv() {
                 json = newer;
             }
             write_episode_store(&path, &json).await;
-            tokio::time::sleep(Duration::from_millis(EPISODE_STORE_DEBOUNCE_MS)).await;
+            // On shutdown during debounce, loop back to the biased top select
+            // so any snapshot queued during debounce is drained consistently
+            // before exiting.
+            tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut shutdown_rx) => {}
+                _ = tokio::time::sleep(Duration::from_millis(EPISODE_STORE_DEBOUNCE_MS)) => {}
+            }
         }
     });
-    tx
+    (tx, handle)
 }
 
-/// Writes the snapshot file. Failure → error! TELEGRAM-03
-/// (`store_write_failed`) — in-memory episodes keep working; only the
-/// cross-restart bubble linkage degrades.
-async fn write_episode_store(path: &std::path::Path, json: &str) {
-    if let Some(parent) = path.parent()
-        && let Err(err) = tokio::fs::create_dir_all(parent).await
+/// Atomically writes `json` to `path` via an explicit sibling `tmp_path`:
+/// opens `tmp_path` with `create_new(true)` (`0o600` on Unix) BEFORE entering
+/// the cleanup-on-error block so `AlreadyExists` never unlinks a pre-existing
+/// file or symlink, then `write_all` → `sync_all` → `rename` → parent dir
+/// `sync_all`.
+fn write_episode_store_atomic_to_tmp(
+    path: &std::path::Path,
+    parent: &std::path::Path,
+    tmp_path: &std::path::Path,
+    json: &str,
+) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
     {
-        error!(
-            target: "notification",
-            code = tickvault_common::error_code::ErrorCode::Telegram03EpisodeDegraded.code_str(),
-            reason = "store_write_failed",
-            error = %err,
-            "TELEGRAM-03: episode snapshot directory create failed — cross-restart bubble linkage degraded"
-        );
-        return;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
-    if let Err(err) = tokio::fs::write(path, json).await {
-        error!(
-            target: "notification",
-            code = tickvault_common::error_code::ErrorCode::Telegram03EpisodeDegraded.code_str(),
-            reason = "store_write_failed",
-            error = %err,
-            "TELEGRAM-03: episode snapshot write failed — cross-restart bubble linkage degraded"
-        );
+    let mut file = opts.open(tmp_path)?;
+
+    let write_result: std::io::Result<()> = (|| {
+        file.write_all(json.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(tmp_path, path)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        if let Err(cleanup_err) = std::fs::remove_file(tmp_path) {
+            tracing::debug!(
+                error = %cleanup_err,
+                "episode snapshot temp cleanup failed"
+            );
+        }
+        return Err(err);
+    }
+
+    let dir = std::fs::File::open(parent)?;
+    dir.sync_all()?;
+    Ok(())
+}
+
+/// Atomically writes `json` to `path`: sibling temp file (`create_new`,
+/// `0o600` on Unix) → `write_all` → `sync_all` → `rename` → parent dir
+/// `sync_all`. Cleans up the temp file on any write/sync/rename error.
+fn write_episode_store_atomic_sync(path: &std::path::Path, json: &str) -> std::io::Result<()> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    if parent != std::path::Path::new(".") {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("episodes.json");
+    let seq = EPISODE_STORE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
+    write_episode_store_atomic_to_tmp(path, parent, &tmp_path, json)
+}
+
+/// Atomically writes the snapshot file (`tmp` + `sync_all` + `rename` + parent
+/// dir `sync_all`). Failure → error! TELEGRAM-03 (`store_write_failed`) —
+/// in-memory episodes keep working; only cross-restart bubble linkage degrades.
+async fn write_episode_store(path: &std::path::Path, json: &str) {
+    let path_owned = path.to_path_buf();
+    let json_owned = json.to_owned();
+    let result = tokio::task::spawn_blocking(move || {
+        write_episode_store_atomic_sync(&path_owned, &json_owned)
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            error!(
+                target: "notification",
+                code = tickvault_common::error_code::ErrorCode::Telegram03EpisodeDegraded.code_str(),
+                reason = "store_write_failed",
+                error = %err,
+                "TELEGRAM-03: episode snapshot atomic write failed — cross-restart bubble linkage degraded"
+            );
+        }
+        Err(join_err) => {
+            error!(
+                target: "notification",
+                code = tickvault_common::error_code::ErrorCode::Telegram03EpisodeDegraded.code_str(),
+                reason = "store_write_failed",
+                error = %join_err,
+                "TELEGRAM-03: episode snapshot writer task aborted — cross-restart bubble linkage degraded"
+            );
+        }
     }
 }
 
@@ -1873,11 +2137,11 @@ async fn rehydrate_episodes(episodes: &EpisodeRegistry, path: &std::path::Path) 
 /// on each closed bubble. Close-edit failures fall back to a fresh green
 /// line (duplicate-over-drop) and terminal failures keep TELEGRAM-01
 /// loudness.
-#[allow(clippy::too_many_arguments)] // APPROVED: explicit boot + episode serialization locks matching run_boot_tick
+#[allow(clippy::too_many_arguments)] // APPROVED: explicit boot + per-key episode locks matching run_boot_tick
 pub(crate) async fn run_episode_tick(
     episodes: &EpisodeRegistry,
     boot_lock: &tokio::sync::Mutex<()>,
-    episode_lock: &tokio::sync::Mutex<()>,
+    episode_locks: &EpisodeKeyLocks,
     client: &reqwest::Client,
     base_url: &str,
     token: &SecretString,
@@ -1900,29 +2164,63 @@ pub(crate) async fn run_episode_tick(
         boot_mono_ms,
     )
     .await;
-    // Wave-32 RT1-04: acquire `episode_lock` AFTER `boot_lock` is released so
-    // close/expire promotion + Telegram edits never race concurrent non-boot
-    // `dispatch_episode_event` sends/edits (and the two locks never nest).
-    let _episode_serialized = episode_lock.lock().await;
-    let now_ms = epoch_ms_now();
-    let mono_ms = monotonic_ms_now();
-    let cfg = EpisodeConfig::default();
-    let outcome = episodes.tick_with_mono(now_ms, mono_ms, &cfg);
+    // Acquire live non-boot shards in strict ascending order ONLY around the
+    // fast in-memory `tick_with_mono` promotion, then release all multi-shard
+    // guards immediately before any slow network edit (deadlock-free, zero
+    // cross-shard head-of-line blocking — Wave 45).
+    let candidate_shards: std::collections::BTreeSet<usize> = episodes
+        .snapshot()
+        .into_iter()
+        .filter(|st| st.key.family != EpisodeFamily::Boot)
+        .map(|st| EpisodeKeyLocks::shard_index(st.key))
+        .collect();
+    let now_ms;
+    let outcome = {
+        let mut tick_guards = Vec::with_capacity(candidate_shards.len());
+        for shard_idx in candidate_shards {
+            tick_guards.push(episode_locks.shard_at(shard_idx).lock().await);
+        }
+        now_ms = epoch_ms_now();
+        let mono_ms = monotonic_ms_now();
+        let cfg = EpisodeConfig::default();
+        let outcome = episodes.tick_with_mono(now_ms, mono_ms, &cfg);
+        drop(tick_guards);
+        outcome
+    };
     if outcome.closed.is_empty() && outcome.expired.is_empty() {
         return;
     }
+    let pending: Vec<(EpisodeState, bool)> = outcome
+        .closed
+        .into_iter()
+        .map(|st| (st, false))
+        .chain(outcome.expired.into_iter().map(|st| (st, true)))
+        .collect();
+
     // One loop, ONE edit call site (wiring-guard pinned): green close for
     // recovered episodes; a neutral stale-close for expired Down episodes
     // (hostile-review fix 2026-07-07 — a rehydrated Down bubble whose
     // recovery event never arrives must not show DOWN forever).
-    let closed_iter = outcome.closed.iter().map(|st| (st, false));
-    let expired_iter = outcome.expired.iter().map(|st| (st, true));
-    for (st, stale) in closed_iter.chain(expired_iter) {
+    // Each iteration holds ONLY its own per-key shard lock and releases it
+    // before the next iteration so slow network edits never stall unrelated
+    // shards and lock-order inversion is structurally impossible.
+    for (st, stale) in &pending {
         let Some(message_id) = st.message_id else {
             continue;
         };
+        let _shard_guard = episode_locks.lock_for(st.key).lock().await;
+        // If a concurrent `dispatch_episode_event` already reopened this exact
+        // bubble between `tick_with_mono` and acquiring `_shard_guard`, skip
+        // the stale close edit so we never overwrite a live DOWN bubble.
+        if episodes
+            .snapshot()
+            .iter()
+            .any(|live| live.key == st.key && live.message_id == Some(message_id))
+        {
+            continue;
+        }
         let ctx = EpisodeRenderCtx { now_ms };
-        let (rendered, action_label): (String, &'static str) = if stale {
+        let (rendered, action_label): (String, &'static str) = if *stale {
             (render_episode_stale_closed(st), "expired")
         } else {
             (render_episode_recovered(st, &ctx), "close")
@@ -1934,7 +2232,7 @@ pub(crate) async fn run_episode_tick(
             .await
         {
             EditOutcome::Applied | EditOutcome::NotModifiedNoop => {}
-            EditOutcome::Fallback | EditOutcome::Transient if stale => {
+            EditOutcome::Fallback | EditOutcome::Transient if *stale => {
                 // The stale close is cosmetic (no event content) — a fresh
                 // message would be noise; loud + counted, never silent.
                 metrics::counter!(
@@ -3088,6 +3386,84 @@ fn publish_inflight_alert_tasks(count: u64) {
 // Internal SNS Send
 // ---------------------------------------------------------------------------
 
+/// Redacts E.164 destination numbers (`+[1-9]` followed by 7–15 digits,
+/// optionally separated by single ASCII spaces or hyphens) so upstream AWS
+/// SNS diagnostics never echo recipient identifiers into logs. O(N) scan.
+fn redact_e164_numbers(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut copy_from = 0usize;
+    let mut i = 0usize;
+
+    while i < len {
+        if bytes[i] == b'+' {
+            let preceded_by_alnum = i > 0 && bytes[i.saturating_sub(1)].is_ascii_alphanumeric();
+            let next = i.saturating_add(1);
+            if !preceded_by_alnum && next < len && (b'1'..=b'9').contains(&bytes[next]) {
+                let mut cursor = next;
+                let mut digits = 0usize;
+                let mut last_digit_end = next;
+                let mut prev_sep = false;
+                let mut last_sep: Option<u8> = None;
+                let mut last_valid_boundary: Option<usize> = None;
+                while cursor < len && digits < 15 {
+                    let b = bytes[cursor];
+                    if b.is_ascii_digit() {
+                        digits = digits.saturating_add(1);
+                        cursor = cursor.saturating_add(1);
+                        last_digit_end = cursor;
+                        prev_sep = false;
+                    } else if (b == b' ' || b == b'-') && !prev_sep {
+                        if digits >= 7 {
+                            // Never cross a separator into trailing numeric tokens
+                            // (timestamps, HTTP codes) once an unseparated >=7-digit
+                            // E.164 run is parsed, or when the separator style changes.
+                            if last_sep != Some(b) {
+                                break;
+                            }
+                            last_valid_boundary = Some(last_digit_end);
+                        }
+                        prev_sep = true;
+                        last_sep = Some(b);
+                        cursor = cursor.saturating_add(1);
+                    } else {
+                        break;
+                    }
+                }
+                let followed_by_digit =
+                    last_digit_end < len && bytes[last_digit_end].is_ascii_digit();
+                let redact_end = if digits >= 7 && !followed_by_digit {
+                    Some(last_digit_end)
+                } else {
+                    last_valid_boundary
+                };
+                if let Some(end) = redact_end {
+                    out.push_str(&input[copy_from..i]);
+                    out.push_str("[REDACTED-E164]");
+                    copy_from = end;
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        i = i.saturating_add(1);
+    }
+
+    if copy_from == 0 {
+        return input.to_string();
+    }
+    out.push_str(&input[copy_from..]);
+    out
+}
+
+/// Scrubs credentials, query secrets, and E.164 destination numbers from
+/// upstream SNS transport errors before logging.
+fn sanitize_sns_error_text(raw: &str) -> String {
+    let no_secrets = tickvault_common::sanitize::redact_url_params(raw);
+    redact_e164_numbers(&no_secrets)
+}
+
 /// Sends an SMS via AWS SNS direct publish to a phone number.
 ///
 /// Uses `Transactional` SMS type for highest delivery priority (not promotional).
@@ -3109,7 +3485,8 @@ async fn send_sns_sms(client: &aws_sdk_sns::Client, phone_number: &str, message:
     {
         Ok(v) => v,
         Err(err) => {
-            record_sns_sms_failure(SNS_SMS_FAILED_ATTRIBUTE_BUILD, &err.to_string());
+            let sanitized = sanitize_sns_error_text(&err.to_string());
+            record_sns_sms_failure(SNS_SMS_FAILED_ATTRIBUTE_BUILD, &sanitized);
             return;
         }
     };
@@ -3141,7 +3518,8 @@ async fn send_sns_sms(client: &aws_sdk_sns::Client, phone_number: &str, message:
             );
         }
         Err(err_text) => {
-            record_sns_sms_failure(SNS_SMS_FAILED_PUBLISH, &err_text);
+            let sanitized = sanitize_sns_error_text(&err_text);
+            record_sns_sms_failure(SNS_SMS_FAILED_PUBLISH, &sanitized);
         }
     }
 }
@@ -3157,13 +3535,14 @@ const SNS_SMS_FAILED_UNAVAILABLE: &str = "unavailable";
 /// Counts and logs one lost SMS copy of a High/Critical page. The phone
 /// number is never logged.
 fn record_sns_sms_failure(reason: &'static str, error_text: &str) {
+    let scrubbed = sanitize_sns_error_text(error_text);
     metrics::counter!("tv_sns_sms_failed_total", "reason" => reason).increment(1);
     error!(
         target: "notification",
         code = tickvault_common::error_code::ErrorCode::Telegram01Dropped.code_str(),
         source = "sns_sms_failed",
         reason,
-        error = %error_text,
+        error = %scrubbed,
         "TELEGRAM-01: SNS SMS copy of a High/Critical page was not sent"
     );
 }
@@ -5600,7 +5979,7 @@ mod tests {
         run_episode_tick(
             &service.episodes,
             &service.boot_dispatch_lock,
-            &service.episode_dispatch_lock,
+            &service.episode_locks,
             &client,
             &base_url,
             &token,
@@ -5647,7 +6026,7 @@ mod tests {
         run_episode_tick(
             &service.episodes,
             &service.boot_dispatch_lock,
-            &service.episode_dispatch_lock,
+            &service.episode_locks,
             &client,
             &base_url,
             &token,
@@ -7201,7 +7580,7 @@ mod tests {
         run_episode_tick(
             &service.episodes,
             &service.boot_dispatch_lock,
-            &service.episode_dispatch_lock,
+            &service.episode_locks,
             &client,
             &base_url,
             &token,
@@ -7225,7 +7604,7 @@ mod tests {
         run_episode_tick(
             &service.episodes,
             &service.boot_dispatch_lock,
-            &service.episode_dispatch_lock,
+            &service.episode_locks,
             &client,
             &base_url,
             &token,
@@ -7481,7 +7860,7 @@ mod tests {
             run_episode_tick(
                 &svc_tick.episodes,
                 &svc_tick.boot_dispatch_lock,
-                &svc_tick.episode_dispatch_lock,
+                &svc_tick.episode_locks,
                 &client,
                 &base_tick,
                 &token,
@@ -7491,7 +7870,7 @@ mod tests {
             .await;
         });
 
-        // Let the tick acquire `episode_dispatch_lock` and start its 60ms close edit.
+        // Let the tick acquire the episode shard lock and start its 60ms close edit.
         tokio::time::sleep(Duration::from_millis(15)).await;
         let svc_reopen = Arc::clone(&service);
         let reopen_handle = tokio::spawn(async move {
@@ -7534,6 +7913,10 @@ mod tests {
     fn test_episode_dispatch_lock_wiring_in_dispatch_and_tick() {
         let src = include_str!("service.rs");
         let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(
+            !prod.contains("episode_dispatch_lock"),
+            "global episode_dispatch_lock must be replaced by bounded per-key EpisodeKeyLocks"
+        );
         let dispatch_start = prod
             .find("async fn dispatch_episode_event")
             .expect("dispatch_episode_event");
@@ -7542,8 +7925,8 @@ mod tests {
             .map(|i| dispatch_start + i)
             .expect("episode_fallback_send");
         assert!(
-            prod[dispatch_start..dispatch_end].contains("episode_dispatch_lock.lock().await"),
-            "dispatch_episode_event must acquire episode_dispatch_lock"
+            prod[dispatch_start..dispatch_end].contains("episode_locks.lock_for(key).lock().await"),
+            "dispatch_episode_event must acquire the per-key episode lock"
         );
         let tick_start = prod
             .find("pub(crate) async fn run_episode_tick")
@@ -7553,8 +7936,799 @@ mod tests {
             .map(|i| tick_start + i)
             .expect("run_boot_tick");
         assert!(
-            prod[tick_start..tick_end].contains("episode_lock.lock().await"),
-            "run_episode_tick must acquire episode_lock around close/expire edits"
+            prod[tick_start..tick_end].contains("episode_locks.shard_at(")
+                && prod[tick_start..tick_end].contains("episode_locks.lock_for("),
+            "run_episode_tick must acquire per-key episode shard locks around close/expire edits"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave 45 — per-key locks, atomic store, E.164 scrub, calendar digest,
+    //           SendNewFallback peak/hash, and coverage lift
+    // -----------------------------------------------------------------------
+
+    /// Local HTTP server with independent send/edit status codes and full
+    /// request body capture for deterministic transport-branch testing.
+    async fn start_custom_telegram_server(
+        send_status: u16,
+        edit_status: u16,
+        edit_body: &'static str,
+    ) -> (String, Arc<std::sync::Mutex<Vec<(String, String)>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+        let log = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let log_task = Arc::clone(&log);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let log_conn = Arc::clone(&log_task);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16_384];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let (kind, status, body) = if request.contains("/editMessageText") {
+                        ("edit", edit_status, edit_body)
+                    } else if send_status == 200 {
+                        ("send", 200, r#"{"ok":true,"result":{"message_id":909}}"#)
+                    } else {
+                        (
+                            "send",
+                            send_status,
+                            r#"{"ok":false,"description":"failed"}"#,
+                        )
+                    };
+                    log_conn.lock().unwrap().push((kind.to_string(), request));
+                    let status_line = match status {
+                        200 => "HTTP/1.1 200 OK",
+                        429 => "HTTP/1.1 429 Too Many Requests",
+                        500 => "HTTP/1.1 500 Internal Server Error",
+                        _ => "HTTP/1.1 400 Bad Request",
+                    };
+                    let response = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len(),
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        (base_url, log)
+    }
+
+    async fn start_mock_sns_server(status: u16, body: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let endpoint = format!("http://127.0.0.1:{}", addr.port());
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = stream.read(&mut buf).await;
+                    let status_line = if status == 200 {
+                        "HTTP/1.1 200 OK"
+                    } else {
+                        "HTTP/1.1 400 Bad Request"
+                    };
+                    let response = format!(
+                        "{status_line}\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len(),
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        endpoint
+    }
+
+    fn make_mock_sns_client(endpoint: &str) -> aws_sdk_sns::Client {
+        let cfg = aws_sdk_sns::Config::builder()
+            .endpoint_url(endpoint)
+            .region(aws_sdk_sns::config::Region::new("ap-south-1"))
+            .behavior_version_latest()
+            .credentials_provider(aws_sdk_sns::config::Credentials::new(
+                "test-key",
+                "test-secret",
+                None,
+                None,
+                "wave45-test",
+            ))
+            .build();
+        aws_sdk_sns::Client::from_conf(cfg)
+    }
+
+    #[tokio::test]
+    async fn test_wave45_notification_per_key_locks_atomic_store_phone_scrub_and_coverage() {
+        // 1. EpisodeKeyLocks: collision-free across all 4 families × 16 slots.
+        let mut seen_shards = std::collections::HashSet::new();
+        for family in [
+            EpisodeFamily::MainFeedWs,
+            EpisodeFamily::OrderUpdateWs,
+            EpisodeFamily::Boot,
+            EpisodeFamily::DhanRest,
+        ] {
+            for conn in 0u8..16 {
+                let idx = EpisodeKeyLocks::shard_index(EpisodeKey { family, conn });
+                assert!(idx < EPISODE_LOCK_SHARDS);
+                assert!(
+                    seen_shards.insert(idx),
+                    "expected disjoint shard for {family:?}:{conn}"
+                );
+            }
+        }
+        assert_eq!(seen_shards.len(), EPISODE_LOCK_SHARDS);
+
+        // 2. Per-key concurrency: two DISTINCT episode keys execute in parallel
+        //    (max_inflight == 2) without stalling behind each other.
+        let (delay_url, delay_log, max_inflight) =
+            start_delayed_concurrency_telegram_server(Duration::from_millis(80)).await;
+        let parallel_svc = make_scripted_service(delay_url);
+        let svc_a = Arc::clone(&parallel_svc);
+        let svc_b = Arc::clone(&parallel_svc);
+        let h_a = tokio::spawn(async move {
+            svc_a
+                .dispatch_episode_event(NotificationEvent::WebSocketDisconnected {
+                    connection_index: 0,
+                    reason: "main-feed-slow".to_string(),
+                })
+                .await;
+        });
+        let h_b = tokio::spawn(async move {
+            svc_b
+                .dispatch_episode_event(NotificationEvent::OrderUpdateDisconnected {
+                    reason: "order-update-independent".to_string(),
+                })
+                .await;
+        });
+        h_a.await.unwrap();
+        h_b.await.unwrap();
+        assert_eq!(
+            max_inflight.load(Ordering::SeqCst),
+            2,
+            "distinct EpisodeKeys must dispatch concurrently across per-key shards"
+        );
+        assert_eq!(delay_log.lock().unwrap().len(), 2);
+
+        // 3. Atomic episodes.json store write + shutdown flush + error handling + rehydrate.
+        let tmp_dir =
+            std::env::temp_dir().join(format!("tickvault-wave45-notif-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let nested_store = tmp_dir.join("nested").join("episodes.json");
+        let valid_json = episode_snapshot::encode(&parallel_svc.episodes.snapshot());
+        write_episode_store(&nested_store, &valid_json).await;
+        assert_eq!(std::fs::read_to_string(&nested_store).unwrap(), valid_json);
+        let leftover_tmps: Vec<_> = std::fs::read_dir(nested_store.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "atomic write must leave no .tmp files"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&nested_store)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "atomic episode store must have 0600 permissions"
+            );
+        }
+
+        // Write failure path (parent path is a regular file, not a directory).
+        let blocker_file = tmp_dir.join("blocker");
+        std::fs::write(&blocker_file, "x").unwrap();
+        let bad_store = blocker_file.join("episodes.json");
+        write_episode_store(&bad_store, "{}").await;
+        assert!(!bad_store.exists());
+
+        // P2-8: AlreadyExists on tmp_path must never delete a pre-existing file.
+        let existing_tmp = tmp_dir.join(".episodes.json.tmp.preexisting");
+        std::fs::write(&existing_tmp, "keep-me").unwrap();
+        let collision_err = write_episode_store_atomic_to_tmp(
+            &tmp_dir.join("collision_target.json"),
+            &tmp_dir,
+            &existing_tmp,
+            r#"{"v":99}"#,
+        )
+        .expect_err("create_new(true) must fail with AlreadyExists");
+        assert_eq!(collision_err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read_to_string(&existing_tmp).unwrap(),
+            "keep-me",
+            "AlreadyExists must leave pre-existing file untouched"
+        );
+
+        // P2-9: Store writer task coalesces and flushes final snapshot cleanly
+        // even when shutdown arrives during the debounce window (bounded <= 2s poll).
+        let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+        let writer_path = tmp_dir.join("writer_episodes.json");
+        let (tx, writer_handle) = spawn_episode_store_writer(writer_path.clone(), shut_rx);
+        tx.send(r#"{"v":1}"#.to_string()).await.unwrap();
+        let poll_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !writer_path.exists() && tokio::time::Instant::now() < poll_deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            writer_path.exists(),
+            "writer must flush initial snapshot within 2s"
+        );
+        tx.send(r#"{"v":2}"#.to_string()).await.unwrap();
+        let _prev = shut_tx.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(2), writer_handle)
+            .await
+            .expect("store writer task must exit within 2s on shutdown")
+            .expect("store writer task must not panic");
+        assert_eq!(
+            std::fs::read_to_string(&writer_path).unwrap(),
+            r#"{"v":2}"#,
+            "snapshot queued during debounce must flush before writer exit"
+        );
+
+        // Rehydrate: missing file, empty file, corrupt JSON, valid JSON.
+        let reg = EpisodeRegistry::new();
+        rehydrate_episodes(&reg, &tmp_dir.join("missing.json")).await;
+        assert_eq!(reg.live_count(), 0);
+        let corrupt_path = tmp_dir.join("corrupt.json");
+        std::fs::write(&corrupt_path, "{not-json").unwrap();
+        rehydrate_episodes(&reg, &corrupt_path).await;
+        assert_eq!(reg.live_count(), 0);
+        rehydrate_episodes(&reg, &nested_store).await;
+        assert_eq!(reg.live_count(), 2);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // 4. SendNewFallback preserves severity_peak and updates last_render_hash.
+        let (ok_url, ok_log) =
+            start_custom_telegram_server(200, 200, r#"{"ok":true,"result":{"message_id":909}}"#)
+                .await;
+        let fallback_svc = make_scripted_service(ok_url);
+        let key = main_feed_key();
+        let cfg = EpisodeConfig::default();
+        let now_ms = epoch_ms_now();
+        // High Open failed its first send (message_id remains None).
+        let _ = fallback_svc.episodes.apply_event(
+            key,
+            EpisodeRole::Open,
+            Severity::High,
+            0,
+            now_ms,
+            &cfg,
+        );
+        // Low-severity Resolve arrives → SendNewFallback must keep [HIGH] prefix & set hash.
+        Arc::clone(&fallback_svc)
+            .dispatch_episode_event(NotificationEvent::WebSocketReconnected {
+                connection_index: 0,
+                reason: None,
+                down_secs: 5,
+                attempts: 2,
+            })
+            .await;
+        {
+            let entries = ok_log.lock().unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].0, "send");
+            assert!(
+                entries[0].1.contains("[HIGH]"),
+                "SendNewFallback must preserve High severity_peak prefix, got: {}",
+                entries[0].1
+            );
+        }
+        assert_ne!(
+            fallback_svc.episodes.last_render_hash(key),
+            0,
+            "SendNewFallback success must record last_render_hash"
+        );
+
+        // 5. E.164 redaction + SNS error scrubbing + mock HTTP 200 & 400 + permit cap.
+        assert_eq!(
+            redact_e164_numbers("Opted out: +919876543210 and +1-415-555-2671 (+44 7700 900123)"),
+            "Opted out: [REDACTED-E164] and [REDACTED-E164] ([REDACTED-E164])"
+        );
+        assert_eq!(
+            redact_e164_numbers("2026-10-11T09:15:00+05:30 delta +12345 id+1234567890"),
+            "2026-10-11T09:15:00+05:30 delta +12345 id+1234567890"
+        );
+        // P1-4: trailing numeric tokens (dates, HTTP status codes) never cause
+        // E.164 redaction to overflow/leak or eat diagnostic status codes.
+        assert_eq!(
+            redact_e164_numbers("+919876543210 2026-12-27"),
+            "[REDACTED-E164] 2026-12-27"
+        );
+        assert_eq!(
+            redact_e164_numbers("+919876543210 503 error"),
+            "[REDACTED-E164] 503 error"
+        );
+        assert_eq!(
+            redact_e164_numbers("+1-415-555-2671 2026-12-27"),
+            "[REDACTED-E164] 2026-12-27"
+        );
+        assert_eq!(
+            redact_e164_numbers("+91 98765 43210 2026-12-27"),
+            "[REDACTED-E164] 2026-12-27"
+        );
+        let scrubbed_sns = sanitize_sns_error_text(
+            "Publish failed for +919876543210 with Authorization: Bearer secret_tok_99",
+        );
+        assert!(!scrubbed_sns.contains("+919876543210"));
+        assert!(!scrubbed_sns.contains("secret_tok_99"));
+        assert!(scrubbed_sns.contains("[REDACTED-E164]"));
+        assert!(scrubbed_sns.contains("[REDACTED]"));
+
+        let sns_ok_ep = start_mock_sns_server(
+            200,
+            "<PublishResponse><PublishResult><MessageId>m-1</MessageId></PublishResult></PublishResponse>",
+        )
+        .await;
+        let sns_ok = make_mock_sns_client(&sns_ok_ep);
+        send_sns_sms(&sns_ok, "+919876543210", "hello").await;
+
+        let sns_err_ep = start_mock_sns_server(
+            400,
+            "<ErrorResponse><Error><Code>InvalidParameter</Code><Message>Bad +919876543210</Message></Error></ErrorResponse>",
+        )
+        .await;
+        let sns_err = make_mock_sns_client(&sns_err_ep);
+        send_sns_sms(&sns_err, "+919876543210", "hello").await;
+
+        // 6. Calendar-aware digest window + shutdown cancellation helpers.
+        let cc = CoalescerConfig {
+            window: Duration::from_secs(60),
+            flush_interval: Duration::from_secs(10),
+            market_hours_window: Duration::from_secs(3600),
+        };
+        assert_eq!(
+            calendar_effective_drain_window(false, Some((64_800, 68_400)), &cc),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            calendar_effective_drain_window(true, None, &cc),
+            Duration::from_secs(3600)
+        );
+        // 60-min Muhurat (18:00–19:00 IST) caps a 60-min digest window to 30 min (half session).
+        assert_eq!(
+            calendar_effective_drain_window(true, Some((64_800, 68_400)), &cc),
+            Duration::from_secs(1800)
+        );
+        // Very short 90s drill window floors at config.window (60s).
+        assert_eq!(
+            calendar_effective_drain_window(true, Some((36_000, 36_090)), &cc),
+            Duration::from_secs(60)
+        );
+        let digest_in_market_session_at = |calendar, utc_secs| {
+            tickvault_common::market_hours::is_trading_session_with_calendar(
+                calendar, utc_secs, false,
+            )
+        };
+        // Invalid timestamp fails closed.
+        assert!(!digest_in_market_session_at(None, i64::MAX));
+        // Sunday 2026-07-12 10:00 IST = 2026-07-12 04:30 UTC -> closed.
+        assert!(!digest_in_market_session_at(None, 1_783_830_600));
+        // Monday 2026-07-13 10:00 IST = 2026-07-13 04:30 UTC -> open.
+        assert!(digest_in_market_session_at(None, 1_783_917_000));
+
+        // wait_for_shutdown resolves on already-true, flip, and dropped sender.
+        let (tx1, mut rx1) = tokio::sync::watch::channel(true);
+        wait_for_shutdown(&mut rx1).await;
+        drop(tx1);
+        let (tx2, mut rx2) = tokio::sync::watch::channel(false);
+        drop(tx2);
+        wait_for_shutdown(&mut rx2).await;
+        parallel_svc.shutdown_flush().await;
+        assert!(*parallel_svc.shutdown_tx.borrow());
+    }
+
+    #[tokio::test]
+    async fn test_wave45_coverage_episode_edit_fallback_tick_and_boot_branches() {
+        // 1. Permanent 400 on both send and edit exercises drop & fallback error branches.
+        let (fail_url, _fail_log) = start_custom_telegram_server(
+            400,
+            400,
+            r#"{"ok":false,"description":"Bad Request: message to edit not found"}"#,
+        )
+        .await;
+        let fail_svc = make_scripted_service(fail_url.clone());
+        let key = main_feed_key();
+        let cfg = EpisodeConfig::default();
+        let now_ms = epoch_ms_now();
+
+        // SendFirstPage permanent failure → dropped counter.
+        Arc::clone(&fail_svc)
+            .dispatch_episode_event(NotificationEvent::WebSocketDisconnectedOffHours {
+                connection_index: 0,
+                reason: "first-page-400".to_string(),
+            })
+            .await;
+        // SendNewFallback permanent failure (message_id still None).
+        Arc::clone(&fail_svc)
+            .dispatch_episode_event(NotificationEvent::WebSocketReconnected {
+                connection_index: 0,
+                reason: None,
+                down_secs: 2,
+                attempts: 1,
+            })
+            .await;
+        // SendLegacy permanent failure (unknown conn 3 recovery).
+        Arc::clone(&fail_svc)
+            .dispatch_episode_event(NotificationEvent::WebSocketReconnected {
+                connection_index: 3,
+                reason: None,
+                down_secs: 1,
+                attempts: 1,
+            })
+            .await;
+        // episode_fallback_send permanent failure.
+        fail_svc
+            .episode_fallback_send(
+                key,
+                "fallback text",
+                "not_found",
+                Severity::Low,
+                (now_ms, now_ms),
+            )
+            .await;
+
+        // 2. Edit byte-identical hash skip + EditThrottled + Ignore tombstone + close fallback failure.
+        let (ok_url, ok_log) =
+            start_custom_telegram_server(200, 200, r#"{"ok":true,"result":{"message_id":909}}"#)
+                .await;
+        let ok_svc = make_scripted_service(ok_url.clone());
+        Arc::clone(&ok_svc)
+            .dispatch_episode_event(NotificationEvent::WebSocketDisconnected {
+                connection_index: 0,
+                reason: "drop-1".to_string(),
+            })
+            .await;
+        // Immediate second disconnect within throttle window → EditThrottled.
+        Arc::clone(&ok_svc)
+            .dispatch_episode_event(NotificationEvent::WebSocketDisconnected {
+                connection_index: 0,
+                reason: "drop-2".to_string(),
+            })
+            .await;
+        // Resolve then immediate identical Resolve → hits Edit then hash-skip.
+        Arc::clone(&ok_svc)
+            .dispatch_episode_event(NotificationEvent::WebSocketReconnected {
+                connection_index: 0,
+                reason: None,
+                down_secs: 1,
+                attempts: 1,
+            })
+            .await;
+        Arc::clone(&ok_svc)
+            .dispatch_episode_event(NotificationEvent::WebSocketReconnected {
+                connection_index: 0,
+                reason: None,
+                down_secs: 1,
+                attempts: 1,
+            })
+            .await;
+        // episode_fallback_send success updates last_render_hash.
+        ok_svc
+            .episode_fallback_send(
+                key,
+                "[HIGH] fresh fallback body",
+                "not_found",
+                Severity::High,
+                (now_ms, now_ms),
+            )
+            .await;
+        assert_eq!(
+            ok_svc.episodes.last_render_hash(key),
+            fnv1a_hash("[HIGH] fresh fallback body")
+        );
+        assert!(ok_log.lock().unwrap().len() >= 3);
+
+        // 3. run_episode_tick with both close-fallback-send-failed (400/400) + store_tx enqueue.
+        let tick_svc = make_scripted_service(fail_url.clone());
+        let long_ago = now_ms.saturating_sub(15 * 60_000);
+        let _ = tick_svc.episodes.apply_event(
+            key,
+            EpisodeRole::Open,
+            Severity::High,
+            0,
+            long_ago,
+            &cfg,
+        );
+        tick_svc.episodes.record_sent(key, Some(501), long_ago);
+        let _ = tick_svc.episodes.apply_event(
+            key,
+            EpisodeRole::Resolve,
+            Severity::Low,
+            1,
+            long_ago.saturating_add(1000),
+            &cfg,
+        );
+        let (store_tx, mut store_rx) = tokio::sync::mpsc::channel(4);
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let token = SecretString::from("test-bot-token".to_string());
+        run_episode_tick(
+            &tick_svc.episodes,
+            &tick_svc.boot_dispatch_lock,
+            &tick_svc.episode_locks,
+            &client,
+            &fail_url,
+            &token,
+            "123",
+            Some(&store_tx),
+        )
+        .await;
+        assert_eq!(tick_svc.episodes.live_count(), 0);
+        assert!(
+            store_rx.try_recv().is_ok(),
+            "tick must enqueue snapshot when store_tx present"
+        );
+        // Resolve against fresh tombstone → Ignore branch.
+        Arc::clone(&tick_svc)
+            .dispatch_episode_event(NotificationEvent::WebSocketReconnected {
+                connection_index: 0,
+                reason: None,
+                down_secs: 1,
+                attempts: 1,
+            })
+            .await;
+
+        // 4. Boot bubble error/fallback/redrive branches:
+        //    - dispatch_boot_episode_event: SendFirstPage failure, Edit not_found fallback (ok & fail),
+        //      and run_boot_tick not_found fallback + hash-skip.
+        let (boot_nf_url, boot_nf_log) = start_custom_telegram_server(
+            200,
+            400,
+            r#"{"ok":false,"description":"Bad Request: message to edit not found"}"#,
+        )
+        .await;
+        let boot_svc = make_scripted_service(boot_nf_url.clone());
+        Arc::clone(&boot_svc)
+            .dispatch_boot_episode_event(NotificationEvent::AuthenticationSuccess)
+            .await;
+        // Second milestone triggers Edit → 400 not_found → fresh fallback send succeeds.
+        Arc::clone(&boot_svc)
+            .dispatch_boot_episode_event(NotificationEvent::OrderUpdateConnected)
+            .await;
+        assert!(
+            boot_nf_log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(k, _)| k == "send")
+                .count()
+                >= 2,
+            "boot edit not_found must fall back to a fresh checklist bubble"
+        );
+        // Dirty checklist with existing id → run_boot_tick hits edit 400 not_found → fresh send.
+        let boot_cfg = episode_config_for(EpisodeFamily::Boot);
+        let _ = boot_svc.episodes.apply_boot_milestone(
+            super::super::episode::BootMilestone::OrderUpdateAuthenticated,
+            epoch_ms_now(),
+            &boot_cfg,
+        );
+        run_boot_tick(
+            &boot_svc.episodes,
+            &boot_svc.boot_dispatch_lock,
+            &client,
+            &boot_nf_url,
+            &token,
+            "123",
+            epoch_ms_now(),
+            monotonic_ms_now(),
+        )
+        .await;
+        assert!(boot_svc.episodes.boot_redrive_candidate().is_none());
+
+        // Boot first page failed (400/400) + run_boot_tick first-page retry failure + edit fallback failure.
+        let boot_fail_svc = make_scripted_service(fail_url.clone());
+        Arc::clone(&boot_fail_svc)
+            .dispatch_boot_episode_event(NotificationEvent::AuthenticationSuccess)
+            .await;
+        run_boot_tick(
+            &boot_fail_svc.episodes,
+            &boot_fail_svc.boot_dispatch_lock,
+            &client,
+            &fail_url,
+            &token,
+            "123",
+            epoch_ms_now(),
+            monotonic_ms_now(),
+        )
+        .await;
+        assert!(boot_fail_svc.episodes.boot_redrive_candidate().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_wave45_coverage_deliver_drained_summaries_and_transport_helpers() {
+        let (ok_url, ok_log) =
+            start_custom_telegram_server(200, 200, r#"{"ok":true,"result":{"message_id":909}}"#)
+                .await;
+        let (fail_url, _fail_log) =
+            start_custom_telegram_server(400, 400, r#"{"ok":false,"description":"bad"}"#).await;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let token = SecretString::from("test-bot-token".to_string());
+
+        let mk_summary = |topic: &'static str, count: u64, sample: String| DrainedSummary {
+            topic,
+            severity: Severity::Low,
+            count,
+            first_ts_ms: 1_700_000_000_000,
+            last_ts_ms: 1_700_000_900_000,
+            samples: vec![sample],
+            samples_capped: false,
+        };
+
+        // 1. deliver_drained digest mode (success + failure) and non-digest multi-chunk summary.
+        let pair = vec![
+            mk_summary("TopicA", 3, "a".to_string()),
+            mk_summary("TopicB", 2, "b".to_string()),
+        ];
+        deliver_drained(&client, &ok_url, &token, "123", pair.clone(), true).await;
+        deliver_drained(&client, &fail_url, &token, "123", pair, true).await;
+        assert_eq!(
+            ok_log.lock().unwrap().len(),
+            1,
+            "digest mode must emit one bubble"
+        );
+
+        // Multi-chunk summary (>4096 bytes) exercises chunked deliver_summaries success + failure.
+        let huge = "line\n".repeat(1200);
+        deliver_summaries(
+            &client,
+            &ok_url,
+            &token,
+            "123",
+            vec![mk_summary("HugeTopic", 5, huge.clone())],
+        )
+        .await;
+        deliver_summaries(
+            &client,
+            &fail_url,
+            &token,
+            "123",
+            vec![mk_summary("HugeTopic", 5, huge)],
+        )
+        .await;
+        assert!(ok_log.lock().unwrap().len() >= 3);
+
+        // 2. send_chunked_page with permanent failure returns failed count without panicking.
+        let chunks = vec!["part1".to_string(), "part2".to_string()];
+        let failed = send_chunked_page(&client, &fail_url, &token, "123", &chunks, None).await;
+        assert_eq!(failed, 2);
+
+        // 3. enforce_strict_with_override & noop_override_value_allows.
+        let active = make_scripted_service(ok_url.clone());
+        assert!(NotificationService::enforce_strict_with_override(active, None).is_ok());
+        assert!(
+            NotificationService::enforce_strict_with_override(
+                NotificationService::disabled(),
+                Some("1")
+            )
+            .is_ok()
+        );
+        assert!(
+            NotificationService::enforce_strict_with_override(
+                NotificationService::disabled(),
+                Some("0")
+            )
+            .is_err()
+        );
+        assert!(
+            NotificationService::enforce_strict_with_override(
+                NotificationService::disabled(),
+                Some("false")
+            )
+            .is_err()
+        );
+        assert!(
+            NotificationService::enforce_strict_with_override(
+                NotificationService::disabled(),
+                None
+            )
+            .is_err()
+        );
+        assert!(noop_override_value_allows(Some("1")));
+        assert!(!noop_override_value_allows(Some("true")));
+
+        // 4. classify_telegram_status + read_telegram_response_bounded + sanitize_telegram_reqwest_error.
+        assert_eq!(
+            classify_telegram_status(reqwest::StatusCode::OK),
+            TelegramSendOutcome::Success
+        );
+        assert!(matches!(
+            classify_telegram_status(reqwest::StatusCode::TOO_MANY_REQUESTS),
+            TelegramSendOutcome::Transient { .. }
+        ));
+        assert!(matches!(
+            classify_telegram_status(reqwest::StatusCode::BAD_GATEWAY),
+            TelegramSendOutcome::Transient { .. }
+        ));
+        assert_eq!(
+            classify_telegram_status(reqwest::StatusCode::BAD_REQUEST),
+            TelegramSendOutcome::Permanent
+        );
+        let resp = client
+            .get(format!("{ok_url}/sendMessage"))
+            .send()
+            .await
+            .unwrap();
+        let bounded = read_telegram_response_bounded(resp).await.unwrap();
+        assert!(bounded.contains("909"));
+        let req_err = client
+            .get("http://127.0.0.1:1/bot123456:SECRET_TOK/sendMessage")
+            .send()
+            .await
+            .unwrap_err();
+        let scrubbed_err = sanitize_telegram_reqwest_error(req_err);
+        assert!(!scrubbed_err.contains("SECRET_TOK"));
+
+        // 5. split_message_for_telegram with <pre> spanning chunks + episode_attempts_hint.
+        let pre_body = format!("<pre>{}</pre>", "0123456789abcdef\n".repeat(400));
+        let pre_chunks = split_message_for_telegram(&pre_body);
+        assert!(pre_chunks.len() >= 2);
+        assert!(pre_chunks[0].ends_with("</pre>"));
+        assert!(pre_chunks[1].starts_with("<pre>"));
+        assert_eq!(trim_partial_pre_tag("hello <pr"), "hello ".len());
+        assert_eq!(trim_partial_pre_tag("hello </pre"), "hello ".len());
+        assert_eq!(trim_partial_pre_tag("hello world"), "hello world".len());
+
+        assert_eq!(
+            episode_attempts_hint(&NotificationEvent::WebSocketReconnected {
+                connection_index: 0,
+                reason: None,
+                down_secs: 1,
+                attempts: 7,
+            }),
+            7
+        );
+        assert_eq!(
+            episode_attempts_hint(&NotificationEvent::OrderUpdateReconnected {
+                consecutive_failures: 4,
+            }),
+            4
+        );
+        assert_eq!(episode_attempts_hint(&NotificationEvent::TokenRenewed), 0);
+    }
+
+    #[test]
+    fn test_lock_for_wave45() {
+        let locks = EpisodeKeyLocks::new();
+        let k_a = EpisodeKey {
+            family: EpisodeFamily::MainFeedWs,
+            conn: 0,
+        };
+        let k_b = EpisodeKey {
+            family: EpisodeFamily::OrderUpdateWs,
+            conn: 0,
+        };
+        assert!(Arc::ptr_eq(locks.lock_for(k_a), locks.lock_for(k_a)));
+        assert!(!Arc::ptr_eq(locks.lock_for(k_a), locks.lock_for(k_b)));
+        assert!(Arc::ptr_eq(
+            locks.lock_for(k_a),
+            locks.shard_at(EpisodeKeyLocks::shard_index(k_a))
+        ));
     }
 }

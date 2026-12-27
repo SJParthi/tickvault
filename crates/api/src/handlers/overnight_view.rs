@@ -28,24 +28,20 @@ const NOTE_MAX_BYTES: usize = 256;
 pub(super) async fn not_comparable(dir: &Path, date_ist: &str) -> HashSet<(u64, u8)> {
     let path = dir.join(overnight_record_file_name(date_ist));
     let date = date_ist.to_owned();
-    tokio::task::spawn_blocking(move || read(&path, &date))
+    crate::response_cache::run_blocking_bounded(move || read(&path, &date))
         .await
         .unwrap_or_default()
 }
 
 fn read(path: &Path, date_ist: &str) -> HashSet<(u64, u8)> {
-    use std::io::Read;
-    let Ok(file) = std::fs::File::open(path) else {
+    let Ok(mut file) = super::debug::open_regular_nofollow(path) else {
         return HashSet::new();
     };
-    let mut bytes = Vec::new();
-    if file
-        .take(MAX_OVERNIGHT_RECORD_BYTES)
-        .read_to_end(&mut bytes)
-        .is_err()
-    {
+    let Ok(bytes) =
+        super::debug::read_regular_file_capped(&mut file, MAX_OVERNIGHT_RECORD_BYTES as usize)
+    else {
         return HashSet::new();
-    }
+    };
     parse_overnight_record(&bytes, date_ist)
         .map(|r| r.not_comparable.into_iter().collect())
         .unwrap_or_default()

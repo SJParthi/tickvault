@@ -42,6 +42,8 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[path = "../../core/benches/support/batched_tail_gate.rs"]
+mod batched_tail_gate;
 #[path = "../../core/benches/support/tail_gate.rs"]
 mod tail_gate;
 
@@ -55,9 +57,12 @@ use tickvault_storage::depth_persistence::{
     DEPTH_KIND_5, DEPTH_KIND_20, DEPTH_SIDE_ASK, DEPTH_SIDE_BID, DepthBookRow, DepthRow,
     DepthWriter,
 };
+use tickvault_storage::depth_spill_frame::{FRAME_HEADER_BYTES, ILP_VERSION_1, encode_header};
 
 /// Budget key in `quality/benchmark-budgets.toml`.
 const BUDGET_KEY: &str = "depth_row_append";
+/// Budget key in `quality/benchmark-budgets.toml` for framed depth spill header encoding.
+const DEPTH_SPILL_FRAME_BUDGET_KEY: &str = "depth_spill_frame";
 
 /// Rows appended per timed iteration; the `[elements]` divisor.
 const ROWS_PER_ITER: usize = 1_000;
@@ -285,7 +290,45 @@ fn tail_gate() -> Result<(), String> {
     gate.finish()
 }
 
-criterion_group!(benches, depth_row_append);
+fn depth_spill_payload_256b() -> [u8; 256] {
+    let mut payload = [b'0'; 256];
+    let prefix = b"market_depth,segment=NSE_FNO,contract=NIFTY-25Nov2026-24500-CE security_id=52000i,depth_kind=20i,side=1i,level=1i,price=245.35,quantity=75i,orders=1i,capture_seq=1000001i 1793268000000000000\n";
+    let copy_len = prefix.len().min(payload.len());
+    payload[..copy_len].copy_from_slice(&prefix[..copy_len]);
+    payload[255] = b'\n';
+    payload
+}
+
+fn bench_depth_spill_frame(c: &mut Criterion) {
+    let payload = depth_spill_payload_256b();
+    let header = encode_header(ILP_VERSION_1, &payload).expect("256-byte v1 depth spill header");
+    assert_eq!(header.len(), FRAME_HEADER_BYTES);
+    assert_eq!(&header[0..4], b"TVDS");
+
+    let mut group = c.benchmark_group("depth_spill_frame");
+    group.bench_function("encode_header_256b", |b| {
+        b.iter(|| {
+            black_box(
+                encode_header(black_box(ILP_VERSION_1), black_box(&payload))
+                    .expect("encode_header"),
+            )
+        });
+    });
+    group.finish();
+}
+
+fn depth_spill_frame_tail_gate() -> Result<(), String> {
+    let payload = depth_spill_payload_256b();
+    let mut gate =
+        batched_tail_gate::BatchedGate::new("depth_spill_frame", DEPTH_SPILL_FRAME_BUDGET_KEY)?;
+    gate.case("encode_header_256b", 64, 5_000, |_| {
+        black_box(encode_header(black_box(ILP_VERSION_1), black_box(&payload)))
+            .is_ok_and(|hdr| hdr.len() == FRAME_HEADER_BYTES && hdr[4] == ILP_VERSION_1)
+    });
+    gate.finish()
+}
+
+criterion_group!(benches, depth_row_append, bench_depth_spill_frame);
 
 fn main() {
     benches();
@@ -293,4 +336,5 @@ fn main() {
         .configure_from_args()
         .final_summary();
     tail_gate::run_under_bench("depth_row_append", tail_gate);
+    batched_tail_gate::run_under_bench("depth_spill_frame", depth_spill_frame_tail_gate);
 }

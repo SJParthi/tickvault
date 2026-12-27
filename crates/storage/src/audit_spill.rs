@@ -353,7 +353,7 @@ const AUDIT_SPILL_CEILING_CACHE_TTL: Duration =
 const AUDIT_SPILL_CACHE_MIN_FILES: usize = 64;
 
 fn dir_fingerprint(dir: &Path) -> Option<(std::time::SystemTime, u64)> {
-    let meta = std::fs::metadata(dir).ok()?;
+    let meta = std::fs::symlink_metadata(dir).ok()?;
     let modified = meta.modified().ok()?;
     Some((modified, meta.len()))
 }
@@ -525,7 +525,7 @@ impl AuditSpill {
         let final_path = self.dir.join(&name);
         let tmp_path = self.dir.join(format!("{name}.{TMP_EXTENSION}"));
         let written = write_and_sync(&tmp_path, payload)
-            .and_then(|()| std::fs::rename(&tmp_path, &final_path));
+            .and_then(|()| crate::seal_spill::rename_noreplace(&tmp_path, &final_path));
         if let Err(err) = written {
             // A tmp file left behind would be quarantined as stale later;
             // remove it now so the failed spill leaves nothing half-done.
@@ -807,15 +807,66 @@ fn write_and_sync(path: &Path, payload: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(AUDIT_SPILL_FILE_MODE);
+        opts.mode(AUDIT_SPILL_FILE_MODE)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let mut file = opts.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "audit spill temp path is not a regular file",
+        ));
+    }
     file.write_all(payload)?;
     file.sync_all()
 }
 
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::File::open(dir)?.sync_all()
+    crate::seal_spill::sync_directory(dir)
+}
+
+/// Reads an audit spill file without following symlinks or blocking on FIFOs,
+/// enforcing [`AUDIT_SPILL_MAX_BYTES_PER_TABLE`] as a hard upper bound on RAM.
+fn read_audit_spill_file_capped(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("audit spill path {} is not a regular file", path.display()),
+        ));
+    }
+    if meta.len() > AUDIT_SPILL_MAX_BYTES_PER_TABLE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "audit spill file {} exceeds {AUDIT_SPILL_MAX_BYTES_PER_TABLE}-byte cap ({} bytes)",
+                path.display(),
+                meta.len()
+            ),
+        ));
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(AUDIT_SPILL_MAX_BYTES_PER_TABLE.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > AUDIT_SPILL_MAX_BYTES_PER_TABLE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "audit spill file {} grew past {AUDIT_SPILL_MAX_BYTES_PER_TABLE}-byte cap",
+                path.display()
+            ),
+        ));
+    }
+    Ok(buf)
 }
 
 /// What one drain round did.
@@ -1414,7 +1465,16 @@ async fn drain_listed_with_streak_and_view(
             probe_sent = true;
             set_probed_past_head_cursor(dir, Some(path.clone()));
         }
-        let payload = match tokio::fs::read(path).await {
+        let read_path = path.clone();
+        let read_res =
+            tokio::task::spawn_blocking(move || read_audit_spill_file_capped(&read_path))
+                .await
+                .unwrap_or_else(|err| {
+                    Err(std::io::Error::other(format!(
+                        "audit spill read task failed: {err}"
+                    )))
+                });
+        let payload = match read_res {
             Ok(payload) => payload,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => {
@@ -1796,8 +1856,7 @@ fn quarantine_synced_by(
     let file_name = path
         .file_name()
         .unwrap_or_else(|| std::ffi::OsStr::new("unnamed.ilp")); // APPROVED: infallible fallback, no panic on a pathological path
-    let target = target_dir.join(file_name);
-    std::fs::rename(path, &target)?;
+    let target = rename_into_free_quarantine_slot(path, &target_dir, file_name)?;
     if let Err(err) = sync_directory(&target_dir).and_then(|()| sync_directory(dir)) {
         let code = table.error_code().code_str();
         error!(
@@ -1810,6 +1869,45 @@ fn quarantine_synced_by(
         );
     }
     Ok(target)
+}
+
+/// Atomically moves `src` into `target_dir/file_name` (or numbered suffix on
+/// collision) using `RENAME_NOREPLACE` so an existing quarantined audit file or
+/// symlink is never silently clobbered. Fails closed on probe errors other than
+/// `NotFound`.
+fn rename_into_free_quarantine_slot(
+    src: &Path,
+    target_dir: &Path,
+    file_name: &std::ffi::OsStr,
+) -> std::io::Result<PathBuf> {
+    const MAX_SUFFIX: u32 = 1000;
+    let first = target_dir.join(file_name);
+    match crate::seal_spill::rename_noreplace(src, &first) {
+        Ok(()) => return Ok(first),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+    let stem = file_name.to_string_lossy();
+    for suffix in 1..=MAX_SUFFIX {
+        let candidate = target_dir.join(format!("{stem}.{suffix}"));
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(_) => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        match crate::seal_spill::rename_noreplace(src, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "quarantine slot exhausted for {stem} in {}",
+            target_dir.display()
+        ),
+    ))
 }
 
 /// Extracts the PID encoded in `<unix_nanos>-<pid>-<seq>-<rows>.ilp[.tmp]`.
@@ -1844,12 +1942,13 @@ fn quarantine_stale_tmp_files(dir: &Path, table: AuditSpillTable) {
         if pid_in_spill_file_name(&path) == Some(own_pid) {
             continue;
         }
-        let old_enough = std::fs::metadata(&path)
-            .and_then(|m| m.modified())
-            .ok()
+        let meta = std::fs::symlink_metadata(&path).ok();
+        let is_regular = meta.as_ref().is_some_and(|m| m.file_type().is_file());
+        let old_enough = meta
+            .and_then(|m| m.modified().ok())
             .and_then(|t| t.elapsed().ok())
             .is_some_and(|age| age >= stale);
-        if old_enough && path.is_file() {
+        if is_regular && old_enough {
             let moved = quarantine(dir, &path, table);
             // The process crashed before `spill` returned, so these rows were
             // never counted anywhere; they are not replayed, so they are lost.
@@ -4023,6 +4122,58 @@ mod tests {
         assert_eq!(outcome.files_replayed, 0);
         assert!(!outcome.failed);
         assert!(!empty.exists(), "0-byte empty spill file must be deleted");
+    }
+
+    #[test]
+    fn test_wave45_audit_spill_nofollow_fifo_and_noreplace_quarantine() {
+        let tmp = TestDir::new();
+        let q_dir = tmp.path().join(QUARANTINE_DIR);
+        std::fs::create_dir_all(&q_dir).expect("mkdir quarantine");
+
+        // Pre-populate an existing quarantined file with the same name so
+        // RENAME_NOREPLACE must preserve it and choose a numbered slot.
+        let existing_q = q_dir.join("00000000000000000042-1-1.ilp");
+        std::fs::write(&existing_q, b"original-quarantine\n").expect("seed existing");
+
+        let src = tmp.path().join("00000000000000000042-1-1.ilp");
+        std::fs::write(&src, b"new-refused-audit\n").expect("seed src");
+        let moved = quarantine(tmp.path(), &src, AuditSpillTable::OrderAudit)
+            .expect("quarantine must fall back to numbered slot on collision");
+        assert_ne!(
+            moved, existing_q,
+            "RENAME_NOREPLACE must not clobber an existing quarantined audit file"
+        );
+        assert_eq!(
+            std::fs::read(&existing_q).expect("read original"),
+            b"original-quarantine\n"
+        );
+        assert_eq!(
+            std::fs::read(&moved).expect("read moved"),
+            b"new-refused-audit\n"
+        );
+
+        #[cfg(unix)]
+        {
+            let target = tmp.path().join("outside.txt");
+            std::fs::write(&target, b"secret").expect("write target");
+            let sym = tmp.path().join("sym.ilp");
+            std::os::unix::fs::symlink(&target, &sym).expect("symlink");
+            assert!(
+                read_audit_spill_file_capped(&sym).is_err(),
+                "O_NOFOLLOW must reject symlink audit spill file"
+            );
+
+            let fifo = tmp.path().join("fifo.ilp");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo");
+            assert!(status.success(), "mkfifo should succeed");
+            assert!(
+                read_audit_spill_file_capped(&fifo).is_err(),
+                "O_NONBLOCK + is_file must reject FIFO audit spill file without hanging"
+            );
+        }
     }
 }
 

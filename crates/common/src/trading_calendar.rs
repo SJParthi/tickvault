@@ -480,11 +480,14 @@ impl TradingCalendar {
                 .ok()?,
         )?;
 
-        // Wave-12 + Wave-33: evaluate regular [09:00, 16:00) and configured
+        // Wave-12 + Wave-33 + Wave-45: evaluate regular [09:00, 16:00) and configured
         // Muhurat [m_start, m_end) symmetrically on today_ist so a regular
         // weekday with a pre-09:00 or post-close Muhurat wakes at whichever
-        // session opens earliest (or returns 0 if already inside either).
-        let is_regular_today = self.is_trading_day(today_ist);
+        // session opens earliest (or returns 0 if already inside either). A
+        // trading day with `own_session_secs` (e.g. shortened weekday ending
+        // before 15:30) replaces ordinary hours instead of keeping 09:00-16:00.
+        let is_regular_today =
+            self.is_trading_day(today_ist) && self.own_session_secs(today_ist).is_none();
         // On a drill day with a break this is the part still to come, so a
         // wait that starts in the break ends when trading resumes.
         let muhurat_today = u32::try_from(ist_secs_of_day)
@@ -514,9 +517,9 @@ impl TradingCalendar {
         let mut candidate = today_ist.succ_opt()?;
         let mut chosen: Option<(NaiveDate, i64)> = None;
         for _ in 0..MAX_LOOKAHEAD_DAYS {
-            let regular_open = self
-                .is_trading_day(candidate)
-                .then_some(MARKET_OPEN_SEC_OF_DAY_IST);
+            let regular_open = (self.is_trading_day(candidate)
+                && self.own_session_secs(candidate).is_none())
+            .then_some(MARKET_OPEN_SEC_OF_DAY_IST);
             let muhurat_open = self
                 .muhurat_session_secs(candidate)
                 .map(|(m_start, _)| i64::from(m_start));
@@ -2123,5 +2126,72 @@ mod tests {
         assert_eq!(cal_full.coverage_end_date(), Some(ymd(2027, 12, 31)));
         assert!(cal_full.covers_year(ymd(2027, 6, 1)));
         assert!(cal_full.covers_year_range(ymd(2026, 1, 1), ymd(2027, 12, 31)));
+    }
+
+    #[test]
+    fn test_wave45_secs_until_next_market_open_shortened_weekday_parity() {
+        let mut cfg = make_test_config();
+        cfg.muhurat_trading_dates = vec![
+            // Shortened Friday: 10:00-13:00 IST replaces ordinary 09:00-16:00.
+            MuhuratTradingEntry {
+                date: "2026-06-19".to_string(),
+                name: "Shortened Friday".to_string(),
+                session_start_ist: "10:00".to_string(),
+                session_end_ist: "13:00".to_string(),
+            },
+            // Dual-session Wednesday: keeps ordinary 09:00-16:00 PLUS 18:00-19:00.
+            MuhuratTradingEntry {
+                date: "2026-06-17".to_string(),
+                name: "Dual-Session Wednesday".to_string(),
+                session_start_ist: "18:00".to_string(),
+                session_end_ist: "19:00".to_string(),
+            },
+        ];
+        let cal = TradingCalendar::from_config(&cfg).unwrap();
+        let ist_unix = |y, m, d, h, min, s| {
+            NaiveDate::from_ymd_opt(y, m, d)
+                .unwrap()
+                .and_hms_opt(h, min, s)
+                .unwrap()
+                .and_utc()
+                .timestamp()
+                - i64::from(IST_UTC_OFFSET_SECONDS)
+        };
+
+        // Thursday 17:00 IST lookahead wakes at Friday 10:00 IST (NOT 09:00 IST).
+        let thu_1700 = ist_unix(2026, 6, 18, 17, 0, 0);
+        let fri_1000 = ist_unix(2026, 6, 19, 10, 0, 0);
+        assert_eq!(
+            cal.secs_until_next_market_open(thu_1700),
+            Some(u64::try_from(fri_1000 - thu_1700).unwrap())
+        );
+
+        // Friday 09:15 IST (before shortened 10:00 open): sleeps 45 min, NOT 0.
+        assert_eq!(
+            cal.secs_until_next_market_open(ist_unix(2026, 6, 19, 9, 15, 0)),
+            Some(45 * 60)
+        );
+        // Friday 11:00 IST (inside shortened 10:00-13:00): open now (0).
+        assert_eq!(
+            cal.secs_until_next_market_open(ist_unix(2026, 6, 19, 11, 0, 0)),
+            Some(0)
+        );
+        // Friday 14:00 IST (past 13:00 close, inside old 09:00-16:00): sleeps until Monday 09:00.
+        let fri_1400 = ist_unix(2026, 6, 19, 14, 0, 0);
+        let mon_0900 = ist_unix(2026, 6, 22, 9, 0, 0);
+        assert_eq!(
+            cal.secs_until_next_market_open(fri_1400),
+            Some(u64::try_from(mon_0900 - fri_1400).unwrap())
+        );
+
+        // Dual-session Wednesday still treats 14:00 as open and 17:00 as waking at 18:00.
+        assert_eq!(
+            cal.secs_until_next_market_open(ist_unix(2026, 6, 17, 14, 0, 0)),
+            Some(0)
+        );
+        assert_eq!(
+            cal.secs_until_next_market_open(ist_unix(2026, 6, 17, 17, 0, 0)),
+            Some(3600)
+        );
     }
 }

@@ -160,15 +160,18 @@ pub fn validate_super_order_request(r: &PlaceSuperOrderRequest) -> Result<(), Om
     // Cluster H2b: MARKET / STOP_LOSS_MARKET refused first (super orders
     // carry no validity field).
     refuse_retail_algo_disallowed(r.order_type, None)?;
+    let max_price = crate::risk::engine::RiskEngine::MAX_PLAUSIBLE_MARK_PRICE;
     for (label, value) in [
         ("price", r.price),
         ("targetPrice", r.target_price),
         ("stopLossPrice", r.stop_loss_price),
         ("trailingJump", r.trailing_jump),
     ] {
-        if !value.is_finite() {
+        if !value.is_finite() || value > max_price {
             return Err(OmsError::RiskRejected {
-                reason: format!("super order {label} must be finite, got {value}"),
+                reason: format!(
+                    "super order {label} must be finite and <= MAX_PLAUSIBLE_MARK_PRICE, got {value}"
+                ),
             });
         }
     }
@@ -290,10 +293,11 @@ pub fn validate_super_order_request(r: &PlaceSuperOrderRequest) -> Result<(), Om
 ///
 /// Rules (07b §1): `product_type` ∈ {CNC, MTF} ONLY (Forever orders are
 /// structurally NOT the intraday F&O exit vehicle — wired for completeness);
-/// `order_type` ∈ {LIMIT, MARKET} (IOC refused, Cluster H2b); trigger positive AND finite
-/// (price positive/finite for LIMIT, non-negative/finite for MARKET);
-/// `quantity > 0`; when the OCO leg is present, all three of its fields
-/// positive/finite; I-P0-03 expiry gate.
+/// `order_type` ∈ {LIMIT, MARKET} (IOC refused, Cluster H2b); trigger positive,
+/// finite, and <= `MAX_PLAUSIBLE_MARK_PRICE` (price positive/finite/plausible
+/// for LIMIT, exact `+0.0` for MARKET); `quantity > 0`; when the OCO leg is
+/// present, all three of its fields positive/finite/plausible; I-P0-03 expiry
+/// gate.
 pub fn validate_forever_oco(r: &PlaceForeverOcoRequest) -> Result<(), OmsError> {
     // Cluster H2b: STOP_LOSS_MARKET / IOC refused first (before
     // H2b forever/OCO never checked validity, so IOC got through).
@@ -316,28 +320,28 @@ pub fn validate_forever_oco(r: &PlaceForeverOcoRequest) -> Result<(), OmsError> 
         });
     }
 
-    let price_ok = if r.order_type == OrderType::Market {
-        r.price.is_finite() && r.price >= 0.0
-    } else {
-        r.price.is_finite() && r.price > 0.0
-    };
-    if !price_ok {
+    let max_price = crate::risk::engine::RiskEngine::MAX_PLAUSIBLE_MARK_PRICE;
+    if r.order_type == OrderType::Market {
+        if r.price.to_bits() != 0.0_f64.to_bits() {
+            return Err(OmsError::RiskRejected {
+                reason: format!(
+                    "MARKET forever/OCO order must have price=0.0, got {}",
+                    r.price
+                ),
+            });
+        }
+    } else if !(r.price.is_finite() && r.price > 0.0 && r.price <= max_price) {
         return Err(OmsError::RiskRejected {
             reason: format!(
-                "forever/OCO price must be {} and finite, got {}",
-                if r.order_type == OrderType::Market {
-                    "non-negative"
-                } else {
-                    "positive"
-                },
+                "LIMIT forever/OCO price must be positive, finite, and <= MAX_PLAUSIBLE_MARK_PRICE, got {}",
                 r.price
             ),
         });
     }
-    if !(r.trigger_price.is_finite() && r.trigger_price > 0.0) {
+    if !(r.trigger_price.is_finite() && r.trigger_price > 0.0 && r.trigger_price <= max_price) {
         return Err(OmsError::RiskRejected {
             reason: format!(
-                "forever/OCO triggerPrice must be positive and finite, got {}",
+                "forever/OCO triggerPrice must be positive, finite, and <= MAX_PLAUSIBLE_MARK_PRICE, got {}",
                 r.trigger_price
             ),
         });
@@ -350,14 +354,33 @@ pub fn validate_forever_oco(r: &PlaceForeverOcoRequest) -> Result<(), OmsError> 
     }
 
     if let Some(leg) = &r.oco_leg {
-        for (label, value) in [("price1", leg.price), ("triggerPrice1", leg.trigger_price)] {
-            if !(value.is_finite() && value > 0.0) {
+        if r.order_type == OrderType::Market {
+            if leg.price.to_bits() != 0.0_f64.to_bits() {
                 return Err(OmsError::RiskRejected {
                     reason: format!(
-                        "OCO second leg {label} must be positive and finite, got {value}"
+                        "MARKET OCO second leg price1 must be 0.0, got {}",
+                        leg.price
                     ),
                 });
             }
+        } else if !(leg.price.is_finite() && leg.price > 0.0 && leg.price <= max_price) {
+            return Err(OmsError::RiskRejected {
+                reason: format!(
+                    "OCO second leg price1 must be positive, finite, and <= MAX_PLAUSIBLE_MARK_PRICE, got {}",
+                    leg.price
+                ),
+            });
+        }
+        if !(leg.trigger_price.is_finite()
+            && leg.trigger_price > 0.0
+            && leg.trigger_price <= max_price)
+        {
+            return Err(OmsError::RiskRejected {
+                reason: format!(
+                    "OCO second leg triggerPrice1 must be positive, finite, and <= MAX_PLAUSIBLE_MARK_PRICE, got {}",
+                    leg.trigger_price
+                ),
+            });
         }
         if leg.quantity <= 0 {
             return Err(OmsError::RiskRejected {
@@ -1470,9 +1493,10 @@ mod tests {
     fn test_validate_forever_oco_refuses_slm_and_ioc_accepts_market() {
         let mut market = forever_req();
         market.order_type = OrderType::Market;
+        market.price = 0.0;
         assert!(
             validate_forever_oco(&market).is_ok(),
-            "MARKET allowed (H4a)"
+            "MARKET with price=0.0 allowed (H4a)"
         );
         {
             let mut r = forever_req();
@@ -1517,5 +1541,117 @@ mod tests {
         assert!(entry_leg_modify_allowed(" pending "));
         assert!(!exit_leg_modify_allowed("triggered"));
         assert!(!exit_leg_modify_allowed(" Closed "));
+    }
+
+    #[test]
+    fn test_wave45_exit_rules_max_plausible_and_market_forever_zero_price() {
+        let max_price = crate::risk::engine::RiskEngine::MAX_PLAUSIBLE_MARK_PRICE;
+
+        // MARKET forever/OCO requires exact +0.0 price (rejects nonzero and -0.0).
+        let mut mkt = forever_req();
+        mkt.order_type = OrderType::Market;
+        mkt.price = 0.0;
+        assert!(validate_forever_oco(&mkt).is_ok());
+
+        for bad in [-0.0_f64, 0.01, 1428.0, f64::NAN, 1e300] {
+            let mut r = mkt.clone();
+            r.price = bad;
+            assert!(
+                matches!(validate_forever_oco(&r), Err(OmsError::RiskRejected { .. })),
+                "MARKET forever/OCO with price={bad:?} must be rejected"
+            );
+        }
+
+        // MARKET OCO second leg also enforces price1 == +0.0 while keeping triggerPrice1 positive.
+        let mut mkt_oco = mkt.clone();
+        mkt_oco.oco_leg = Some(OcoSecondLeg {
+            price: 0.0,
+            trigger_price: 1419.0,
+            quantity: 5,
+        });
+        assert!(validate_forever_oco(&mkt_oco).is_ok());
+
+        mkt_oco.oco_leg = Some(OcoSecondLeg {
+            price: 1420.0,
+            trigger_price: 1419.0,
+            quantity: 5,
+        });
+        assert!(matches!(
+            validate_forever_oco(&mkt_oco),
+            Err(OmsError::RiskRejected { .. })
+        ));
+
+        mkt_oco.oco_leg = Some(OcoSecondLeg {
+            price: -0.0,
+            trigger_price: 1419.0,
+            quantity: 5,
+        });
+        assert!(matches!(
+            validate_forever_oco(&mkt_oco),
+            Err(OmsError::RiskRejected { .. })
+        ));
+
+        // Astronomical prices (> MAX_PLAUSIBLE_MARK_PRICE) rejected in forever/OCO & super orders.
+        let mut huge_limit = forever_req();
+        huge_limit.price = max_price;
+        huge_limit.trigger_price = max_price;
+        assert!(validate_forever_oco(&huge_limit).is_ok());
+
+        huge_limit.price = 1e300;
+        assert!(matches!(
+            validate_forever_oco(&huge_limit),
+            Err(OmsError::RiskRejected { .. })
+        ));
+
+        let mut huge_trig = forever_req();
+        huge_trig.trigger_price = max_price + 1.0;
+        assert!(matches!(
+            validate_forever_oco(&huge_trig),
+            Err(OmsError::RiskRejected { .. })
+        ));
+
+        let mut huge_leg = forever_req();
+        huge_leg.oco_leg = Some(OcoSecondLeg {
+            price: 1e300,
+            trigger_price: 1419.0,
+            quantity: 5,
+        });
+        assert!(matches!(
+            validate_forever_oco(&huge_leg),
+            Err(OmsError::RiskRejected { .. })
+        ));
+
+        let mut huge_leg_trig = forever_req();
+        huge_leg_trig.oco_leg = Some(OcoSecondLeg {
+            price: 1420.0,
+            trigger_price: max_price + 1.0,
+            quantity: 5,
+        });
+        assert!(matches!(
+            validate_forever_oco(&huge_leg_trig),
+            Err(OmsError::RiskRejected { .. })
+        ));
+
+        // Super order astronomical prices and -0.0 trailing jump rejected.
+        let mut huge_super = super_req();
+        huge_super.target_price = 1e300;
+        assert!(matches!(
+            validate_super_order_request(&huge_super),
+            Err(OmsError::RiskRejected { .. })
+        ));
+
+        let mut huge_super_entry = super_req();
+        huge_super_entry.price = max_price + 1.0;
+        assert!(matches!(
+            validate_super_order_request(&huge_super_entry),
+            Err(OmsError::RiskRejected { .. })
+        ));
+
+        let mut neg_zero_trail = super_req();
+        neg_zero_trail.trailing_jump = -0.0;
+        assert!(matches!(
+            validate_super_order_request(&neg_zero_trail),
+            Err(OmsError::RiskRejected { .. })
+        ));
     }
 }

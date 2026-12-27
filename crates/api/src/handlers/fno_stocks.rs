@@ -54,7 +54,6 @@
 //! reader at a time runs the query ([`SettledSlot`], 2026-12-24).
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -345,20 +344,16 @@ static FNO_LIST_CACHE: FileCache<FnoUnderlyings> = FileCache::new();
 /// changes. Missing or invalid replacement files never reuse a cached list. `None` when the file is missing,
 /// unreadable, malformed or empty.
 pub(super) fn load_fno_underlyings(path: &Path) -> Option<Arc<FnoUnderlyings>> {
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = super::debug::open_regular_nofollow(path).ok()?;
     let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > FNO_ARTIFACT_MAX_BYTES as u64 {
+    if metadata.len() > FNO_ARTIFACT_MAX_BYTES as u64 {
         return None;
     }
     let modified = metadata.modified().ok()?;
     if let Some(list) = FNO_LIST_CACHE.get(path, metadata.len(), modified) {
         return Some(list);
     }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    (&mut file)
-        .take((FNO_ARTIFACT_MAX_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .ok()?;
+    let bytes = super::debug::read_regular_file_capped(&mut file, FNO_ARTIFACT_MAX_BYTES).ok()?;
     let list = parse_fno_underlyings(&bytes)?;
     if list.is_empty() {
         return None;
@@ -581,9 +576,11 @@ pub(super) async fn query_rows<T: Send + 'static>(
     }
     // Parsing up to two lists' worth of JSON is CPU work: it runs on the
     // blocking pool, never on a runtime worker (plan PR MV review).
-    tokio::task::spawn_blocking(move || parse_query_body(&bytes, max_rows, parse_row))
-        .await
-        .map_err(|_| QueryFailure::Refused)?
+    crate::response_cache::run_blocking_bounded(move || {
+        parse_query_body(&bytes, max_rows, parse_row)
+    })
+    .await
+    .ok_or(QueryFailure::Refused)?
 }
 
 /// Parses a QuestDB `/exec` body into rows. Malformed rows are skipped, a
@@ -698,9 +695,9 @@ async fn compute_fno_stocks(inputs: FnoStocksInputs<'_>) -> FnoStocksResponse {
     let path = fno_underlying_artifact_path(inputs.artifact_dir, &date);
     // File reads and JSON parsing are blocking work: run on the blocking pool,
     // never on a shared Tokio runtime worker (matches `stock_movers.rs`).
-    let list = tokio::task::spawn_blocking(move || load_fno_underlyings(&path))
+    let list = crate::response_cache::run_blocking_bounded(move || load_fno_underlyings(&path))
         .await
-        .unwrap_or(None);
+        .flatten();
     compute_for_list(inputs, list).await
 }
 
@@ -928,10 +925,10 @@ async fn body_at(
     .await;
     let date = clock.now_ist.date();
     let ban_dir = dir.to_path_buf();
-    let fno_ban =
-        tokio::task::spawn_blocking(move || super::fno_ban::load_ban_view(&ban_dir, date))
-            .await
-            .ok();
+    let fno_ban = crate::response_cache::run_blocking_bounded(move || {
+        super::fno_ban::load_ban_view(&ban_dir, date)
+    })
+    .await;
     let priced = !prices.stocks.is_empty();
     let muhurat = tickvault_common::market_hours::installed_muhurat_session_secs(date);
     let why = if prices.status == "closed" && !priced {

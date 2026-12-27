@@ -11,7 +11,7 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::io::Write;
+use std::io::{Read, Write};
 
 use chrono::DateTime;
 use secrecy::{ExposeSecret, SecretString};
@@ -21,6 +21,11 @@ use zeroize::Zeroizing;
 use super::types::TokenState;
 use tickvault_common::constants::{TOKEN_CACHE_FILE_PATH, TOKEN_CACHE_MIN_REMAINING_HOURS};
 use tickvault_common::trading_calendar::ist_offset;
+
+/// Hard upper bound on token cache file size (16 KiB) to prevent memory
+/// exhaustion on tampered or corrupt cache files.
+const TOKEN_CACHE_MAX_BYTES_USIZE: usize = 16 * 1024;
+pub(crate) const TOKEN_CACHE_MAX_BYTES: u64 = TOKEN_CACHE_MAX_BYTES_USIZE as u64;
 
 // ---------------------------------------------------------------------------
 // Cache File Format
@@ -73,7 +78,8 @@ impl Drop for TokenCacheEntry {
 /// Saves the current token to the cache file for fast restart.
 ///
 /// Called after every successful `acquire_token()` and `try_renew_token()`.
-/// Writes atomically (temp file + rename) with 0600 permissions.
+/// Writes atomically (temp file + rename + parent dir fsync) with 0600
+/// permissions inside a 0700 cache directory.
 pub fn save_token_cache(token: &TokenState, client_id: &SecretString) {
     save_token_cache_to_path(
         std::path::Path::new(TOKEN_CACHE_FILE_PATH),
@@ -103,14 +109,23 @@ fn save_token_cache_to_path(
         }
     };
 
+    if (json.len() as u64) > TOKEN_CACHE_MAX_BYTES {
+        warn!(
+            bytes = json.len(),
+            max_bytes = TOKEN_CACHE_MAX_BYTES,
+            "token cache payload exceeds maximum size cap — skipping"
+        );
+        return;
+    }
+
     let mut tmp_os = cache_path.as_os_str().to_os_string();
     tmp_os.push(".tmp");
     let tmp_path = std::path::PathBuf::from(tmp_os);
 
-    // Ensure parent directory exists (data/cache/ may not exist on first run).
+    // Ensure parent directory exists with owner-only 0700 permissions when created.
     if let Some(parent) = cache_path.parent()
         && !parent.as_os_str().is_empty()
-        && let Err(err) = std::fs::create_dir_all(parent)
+        && let Err(err) = create_cache_dir_owner_only(parent)
     {
         warn!(?err, "failed to create token cache directory");
         return;
@@ -138,11 +153,52 @@ fn save_token_cache_to_path(
         return;
     }
 
+    // Fsync parent directory so the atomic rename is crash-durable.
+    let parent_dir = match cache_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    if let Err(err) = sync_parent_dir(parent_dir) {
+        debug!(?err, "token cache parent directory fsync returned error");
+    }
+
     debug!("token cache saved for fast restart");
 }
 
+/// Creates the cache parent directory with `0o700` permissions when it does not
+/// already exist (pre-existing shared directories like `/tmp` are left intact).
+fn create_cache_dir_owner_only(parent: &std::path::Path) -> std::io::Result<()> {
+    let existed = parent.exists();
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(parent)?;
+    #[cfg(unix)]
+    if !existed {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Opens `parent` without following symlinks and calls `sync_all()` so an
+/// atomic rename into `parent` is durable across power loss.
+fn sync_parent_dir(parent: &std::path::Path) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    );
+    let dir = options.open(parent)?;
+    dir.sync_all()
+}
+
 /// Replaces a stale temp entry without writing through its symlink or hard link.
-/// On Unix the new inode is owner-only from creation, before any token is written.
+/// On Unix the new inode is opened with `O_NOFOLLOW | O_NONBLOCK` and `0o600`
+/// permissions from creation, verified via `fstat` before any token is written.
 /// `create_new` also refuses a final entry inserted after removal. Production
 /// callers hold the token-manager write lock; this is not a cross-process lock
 /// or protection against changes to ancestor directories.
@@ -155,14 +211,135 @@ fn create_owner_only(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(path)
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "token cache temp path is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 || mode != 0o600 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("token cache temp file mode {mode:04o} is not 0600"),
+            ));
+        }
+    }
+    Ok(file)
+}
+
+/// Opens and reads `cache_path` defensively:
+/// - `O_NOFOLLOW | O_NONBLOCK` prevents symlink traversal and FIFO stalls
+/// - `fstat` verifies regular file, owner-only mode (`mode & 0o077 == 0`, non-exec),
+///   and size `<= TOKEN_CACHE_MAX_BYTES` (16 KiB)
+/// - bounded `Read::take(16 KiB + 1)` guards against concurrent growth
+fn read_token_cache_bounded(cache_path: &std::path::Path) -> Option<Zeroizing<String>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    );
+    let file = match options.open(cache_path) {
+        Ok(f) => f,
+        Err(err) => {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                debug!("no token cache file found — will do full auth");
+            } else {
+                warn!(
+                    kind = ?err.kind(),
+                    "token cache open refused (symlink, permission, or device) — ignoring"
+                );
+            }
+            return None;
+        }
+    };
+
+    let meta = match file.metadata() {
+        Ok(m) => m,
+        Err(err) => {
+            warn!(kind = ?err.kind(), "token cache fstat error — ignoring");
+            return None;
+        }
+    };
+    if !meta.is_file() {
+        warn!("token cache path is not a regular file — ignoring");
+        return None;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 || (mode & 0o100) != 0 {
+            warn!(
+                mode = format_args!("{mode:04o}"),
+                "token cache permissions are too permissive (expected 0600) — rejecting"
+            );
+            delete_cache_file_at(cache_path);
+            return None;
+        }
+    }
+
+    if meta.len() > TOKEN_CACHE_MAX_BYTES {
+        warn!(
+            bytes = meta.len(),
+            max_bytes = TOKEN_CACHE_MAX_BYTES,
+            "token cache exceeds 16 KiB size cap — rejecting"
+        );
+        delete_cache_file_at(cache_path);
+        return None;
+    }
+
+    let mut raw = Zeroizing::new(Vec::with_capacity(
+        usize::try_from(meta.len())
+            .unwrap_or(0)
+            .min(TOKEN_CACHE_MAX_BYTES_USIZE),
+    ));
+    if let Err(err) = file
+        .take(TOKEN_CACHE_MAX_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+    {
+        warn!(kind = ?err.kind(), "token cache read error — ignoring");
+        return None;
+    }
+    if (raw.len() as u64) > TOKEN_CACHE_MAX_BYTES {
+        warn!(
+            bytes = raw.len(),
+            max_bytes = TOKEN_CACHE_MAX_BYTES,
+            "token cache grew past 16 KiB size cap during read — rejecting"
+        );
+        delete_cache_file_at(cache_path);
+        return None;
+    }
+
+    match String::from_utf8(std::mem::take(&mut *raw)) {
+        Ok(content) => Some(Zeroizing::new(content)),
+        Err(_) => {
+            warn!("token cache contains non-UTF-8 bytes — ignoring");
+            delete_cache_file_at(cache_path);
+            None
+        }
+    }
 }
 
 /// Loads a cached token from disk, validating expiry and client_id.
 ///
-/// Returns `None` if the cache file doesn't exist, is corrupt, belongs to
-/// a different client_id, or the token has insufficient remaining validity.
+/// Returns `None` if the cache file doesn't exist, is a symlink/non-regular
+/// file, has group/world permissions (`mode & 0o077 != 0`), exceeds 16 KiB,
+/// is corrupt, belongs to a different client_id, or has insufficient remaining
+/// validity.
 pub fn load_token_cache(client_id: &SecretString) -> Option<TokenState> {
     load_token_cache_from_path(std::path::Path::new(TOKEN_CACHE_FILE_PATH), client_id)
 }
@@ -171,13 +348,7 @@ fn load_token_cache_from_path(
     cache_path: &std::path::Path,
     client_id: &SecretString,
 ) -> Option<TokenState> {
-    let content = match std::fs::read_to_string(cache_path) {
-        Ok(c) => Zeroizing::new(c),
-        Err(_) => {
-            debug!("no token cache file found — will do full auth");
-            return None;
-        }
-    };
+    let content = read_token_cache_bounded(cache_path)?;
 
     let mut entry: TokenCacheEntry = match serde_json::from_str(&content) {
         Ok(e) => e,
@@ -503,7 +674,20 @@ mod tests {
         let _guard = acquire_cache_lock();
         delete_cache_file();
 
+        let _ = std::fs::create_dir_all(
+            std::path::Path::new(TOKEN_CACHE_FILE_PATH)
+                .parent()
+                .unwrap_or(std::path::Path::new(".")),
+        );
         std::fs::write(TOKEN_CACHE_FILE_PATH, "not valid json {{{").ok();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(
+                TOKEN_CACHE_FILE_PATH,
+                std::fs::Permissions::from_mode(0o600),
+            );
+        }
 
         let client_id = SecretString::from("corrupt-test".to_string());
         let loaded = load_token_cache(&client_id);
@@ -559,6 +743,12 @@ mod tests {
             "client_id": "test-invalid-ts",
         });
         std::fs::write(&cache_path, entry.to_string()).expect("write cache fixture");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cache_path, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600 fixture");
+        }
 
         let result = load_token_cache_from_path(&cache_path, &client_id);
         assert!(
@@ -703,7 +893,20 @@ mod tests {
             "client_id_hash": hash_client_id(&client_id),
             "client_id": "test-invalid-issued-at",
         });
+        let _ = std::fs::create_dir_all(
+            std::path::Path::new(TOKEN_CACHE_FILE_PATH)
+                .parent()
+                .unwrap_or(std::path::Path::new(".")),
+        );
         std::fs::write(TOKEN_CACHE_FILE_PATH, entry.to_string()).ok();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(
+                TOKEN_CACHE_FILE_PATH,
+                std::fs::Permissions::from_mode(0o600),
+            );
+        }
 
         let result = load_token_cache(&client_id);
         assert!(
@@ -861,5 +1064,218 @@ mod owner_only_tests {
             std::io::ErrorKind::NotFound
         );
         assert!(!path.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn test_wave45_token_cache_nofollow_mode_auth_validation_and_watchdog_cooldown() {
+        use super::{TOKEN_CACHE_MAX_BYTES, load_token_cache_from_path, save_token_cache_to_path};
+        use crate::auth::types::{DhanGenerateTokenResponse, TokenState};
+        use secrecy::{ExposeSecret, SecretString};
+        use tickvault_common::trading_calendar::ist_offset;
+
+        let fixture = Fixture::new();
+        let nested_dir = fixture.0.join("private_cache_dir");
+        let cache_path = nested_dir.join("tv-token-cache");
+        let ist = ist_offset();
+        let now_ist = chrono::Utc::now().with_timezone(&ist);
+        let client_id = SecretString::from("1106656882".to_string()); // secret-scan-ignore: synthetic Wave 45 test fixture
+        let token = TokenState::from_cached(
+            SecretString::from("eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjE5OTk5OTk5OTl9.sig".to_string()),
+            now_ist + chrono::Duration::hours(20),
+            now_ist,
+        );
+
+        // 1. Save creates 0o700 dir and 0o600 file and roundtrips cleanly.
+        save_token_cache_to_path(&cache_path, &token, &client_id);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(&nested_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "new cache directory must be 0o700");
+            let file_mode = fs::metadata(&cache_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600, "saved cache file must be 0o600");
+        }
+        let loaded = load_token_cache_from_path(&cache_path, &client_id)
+            .expect("valid 0o600 token cache must load");
+        assert_eq!(
+            loaded.access_token().expose_secret(),
+            token.access_token().expose_secret()
+        );
+
+        // 2. O_NOFOLLOW rejects symlink read without touching target.
+        #[cfg(unix)]
+        {
+            let link_path = nested_dir.join("symlink-cache");
+            std::os::unix::fs::symlink(&cache_path, &link_path).unwrap();
+            assert!(
+                load_token_cache_from_path(&link_path, &client_id).is_none(),
+                "O_NOFOLLOW must reject reading through a symlink"
+            );
+            assert!(
+                cache_path.exists(),
+                "symlink rejection must not delete target"
+            );
+        }
+
+        // 3. Mode check rejects group/world-readable (0o644) and executable (0o700) files.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for bad_mode in [0o644u32, 0o640, 0o604, 0o700] {
+                save_token_cache_to_path(&cache_path, &token, &client_id);
+                fs::set_permissions(&cache_path, fs::Permissions::from_mode(bad_mode)).unwrap();
+                assert!(
+                    load_token_cache_from_path(&cache_path, &client_id).is_none(),
+                    "mode {bad_mode:04o} must be rejected"
+                );
+                assert!(
+                    !cache_path.exists(),
+                    "rejected mode {bad_mode:04o} file must be removed"
+                );
+            }
+        }
+
+        // 4. 16 KiB size cap rejects oversized 0o600 cache files.
+        let oversized_path = nested_dir.join("oversized-cache");
+        {
+            let mut file = create_owner_only(&oversized_path).unwrap();
+            let big = vec![b'a'; (TOKEN_CACHE_MAX_BYTES as usize) + 64];
+            file.write_all(&big).unwrap();
+        }
+        assert!(
+            load_token_cache_from_path(&oversized_path, &client_id).is_none(),
+            "cache file > 16 KiB must be rejected"
+        );
+        assert!(!oversized_path.exists());
+
+        // 5. token_manager::validate_dhan_token_response validates dhanClientId + JWT claims.
+        fn b64url(data: &[u8]) -> String {
+            const A: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            let mut out = String::new();
+            let mut i = 0;
+            while i < data.len() {
+                let b0 = data[i];
+                let b1 = if i + 1 < data.len() { data[i + 1] } else { 0 };
+                let b2 = if i + 2 < data.len() { data[i + 2] } else { 0 };
+                out.push(A[(b0 >> 2) as usize] as char);
+                out.push(A[(((b0 & 3) << 4) | (b1 >> 4)) as usize] as char);
+                if i + 1 < data.len() {
+                    out.push(A[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+                }
+                if i + 2 < data.len() {
+                    out.push(A[(b2 & 0x3f) as usize] as char);
+                }
+                i += 3;
+            }
+            out
+        }
+        let mk_jwt = |payload: &str| {
+            format!(
+                "{}.{}.sig123",
+                b64url(br#"{"alg":"HS256","typ":"JWT"}"#),
+                b64url(payload.as_bytes())
+            )
+        };
+        let now_epoch = chrono::Utc::now().timestamp();
+        let good_jwt = mk_jwt(&format!(
+            r#"{{"exp":{},"dhanClientId":"1106656882"}}"#,
+            now_epoch + 72_000
+        ));
+        let good_resp = DhanGenerateTokenResponse {
+            dhan_client_id: "1106656882".to_string(),
+            access_token: good_jwt.clone(),
+            expiry_time: serde_json::json!(""),
+        };
+        assert!(
+            crate::auth::token_manager::validate_dhan_token_response(
+                &good_resp,
+                "1106656882",
+                now_ist,
+                "generateAccessToken",
+            )
+            .is_ok()
+        );
+        // Mismatched response dhanClientId rejected.
+        let wrong_cid = DhanGenerateTokenResponse {
+            dhan_client_id: "9999999999".to_string(),
+            access_token: good_jwt,
+            expiry_time: serde_json::json!(""),
+        };
+        assert!(
+            crate::auth::token_manager::validate_dhan_token_response(
+                &wrong_cid,
+                "1106656882",
+                now_ist,
+                "generateAccessToken",
+            )
+            .is_err()
+        );
+        // Non-JWT accessToken rejected.
+        let bad_shape = DhanGenerateTokenResponse {
+            dhan_client_id: "1106656882".to_string(),
+            access_token: "not-a-jwt".to_string(),
+            expiry_time: serde_json::json!(""),
+        };
+        assert!(
+            crate::auth::token_manager::validate_dhan_token_response(
+                &bad_shape,
+                "1106656882",
+                now_ist,
+                "RenewToken",
+            )
+            .is_err()
+        );
+        // Expired JWT claim rejected.
+        let expired_jwt = mk_jwt(&format!(r#"{{"exp":{}}}"#, now_epoch - 60));
+        let expired_resp = DhanGenerateTokenResponse {
+            dhan_client_id: "1106656882".to_string(),
+            access_token: expired_jwt,
+            expiry_time: serde_json::json!(""),
+        };
+        assert!(
+            crate::auth::token_manager::validate_dhan_token_response(
+                &expired_resp,
+                "1106656882",
+                now_ist,
+                "generateAccessToken",
+            )
+            .is_err()
+        );
+        // Mismatched JWT payload dhanClientId claim rejected.
+        let cross_account_jwt = mk_jwt(&format!(
+            r#"{{"exp":{},"dhanClientId":"other-acct"}}"#,
+            now_epoch + 72_000
+        ));
+        let cross_resp = DhanGenerateTokenResponse {
+            dhan_client_id: "1106656882".to_string(),
+            access_token: cross_account_jwt,
+            expiry_time: serde_json::json!(""),
+        };
+        assert!(
+            crate::auth::token_manager::validate_dhan_token_response(
+                &cross_resp,
+                "1106656882",
+                now_ist,
+                "generateAccessToken",
+            )
+            .is_err()
+        );
+
+        // 6. Boot disk-cache classifier + secret_manager error scrubbing.
+        assert!(
+            !crate::auth::mid_session_watchdog::profile_failure_rejects_token(
+                "Dhan authentication failed: profile request HTTP 503 Service Unavailable"
+            )
+        );
+        assert!(
+            crate::auth::mid_session_watchdog::profile_failure_rejects_token(
+                "Dhan authentication failed: profile request HTTP 401 Unauthorized"
+            )
+        );
+        let scrubbed = crate::auth::secret_manager::sanitize_ssm_error_text(
+            "failed Authorization: Bearer ssm_secret_123",
+        );
+        assert!(!scrubbed.contains("ssm_secret_123"));
     }
 }

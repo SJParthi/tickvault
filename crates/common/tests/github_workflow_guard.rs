@@ -12,7 +12,7 @@
 //!   2. triggers on push to main with `deploy/aws/terraform/**` path filter
 //!   3. has both terraform-plan and terraform-apply jobs
 //!   4. uses pinned `hashicorp/setup-terraform` v4 action
-//!   5. uses pinned `aws-actions/configure-aws-credentials` v6.3.2 action
+//!   5. uses pinned `aws-actions/configure-aws-credentials` v6 action
 //!      (2026-10-09: both are pinned to a 40-character commit SHA with the
 //!      tag as a trailing comment, not to the movable tag itself)
 //!   6. has the market-hours guard job
@@ -131,7 +131,9 @@ fn r4_uses_pinned_setup_terraform_action() {
 fn r5_uses_pinned_configure_aws_credentials_action() {
     let body = read(WORKFLOW);
     // 2026-10-09: SHA form, same reason as r4.
-    assert_pinned_to_sha_with_tag(&body, "aws-actions/configure-aws-credentials", "v6.3.2");
+    // 2026-12-27 (Wave 45): match major tag prefix `v6` (mirrors r4's `v4`)
+    // so patch bumps on SHA-pinned v6.x.y never trip a stale patch string.
+    assert_pinned_to_sha_with_tag(&body, "aws-actions/configure-aws-credentials", "v6");
 }
 
 /// Every `uses: <action>@…` line in `body` names a 40-character commit SHA
@@ -2034,5 +2036,116 @@ fn aarch64_nightly_loom_models_stay_in_lockstep_with_ci_yml() {
         extract_loom_targets(&dropped, "nightly"),
         ci_targets,
         "lockstep guard must catch a dropped aarch64 Loom target"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Wave 45 workflow hardening (2026-12-27):
+//   - chaos-nightly.yml: Issue #2411 — Ubuntu 24.04 `sudo -E` strips
+//     `GITHUB_ACTIONS=true` under env_reset; pass `sudo env GITHUB_ACTIONS=true`.
+//   - secret-scan.yml: move `${{ github.base_ref }}` and
+//     `${{ github.event.before }}` out of `run:` into step `env:` to eliminate
+//     script injection risk, and declare top-level `concurrency:`.
+//   - ci.yml: install `cargo-llvm-cov@0.9.1` via SHA-pinned
+//     `taiki-e/install-action` instead of compiling from source.
+//   - claude-code-review.yml, fuzz.yml, safety.yml, security-audit.yml: declare
+//     top-level `concurrency:` blocks (and top-level `permissions: {}` on
+//     `claude-code-review.yml`).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wave45_chaos_nightly_passes_github_actions_through_sudo_env() {
+    let wf = read(".github/workflows/chaos-nightly.yml");
+    assert_contains(
+        &wf,
+        "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo env GITHUB_ACTIONS=true",
+        "chaos-nightly.yml must pass GITHUB_ACTIONS=true explicitly through sudo env (Issue #2411)",
+    );
+    assert!(
+        !wf.contains("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E"),
+        "chaos-nightly.yml must NOT use `sudo -E` — Ubuntu 24.04 sudo strips GITHUB_ACTIONS=true under env_reset"
+    );
+}
+
+#[test]
+fn wave45_secret_scan_uses_env_base_ref_and_top_level_concurrency() {
+    let wf = read(".github/workflows/secret-scan.yml");
+    assert_contains(
+        &wf,
+        "\nconcurrency:\n",
+        "secret-scan.yml must declare top-level concurrency",
+    );
+    assert_contains(
+        &wf,
+        "BASE_REF: ${{ github.base_ref }}",
+        "secret-scan.yml must bind github.base_ref through step env",
+    );
+    assert_contains(
+        &wf,
+        "BEFORE_SHA: ${{ github.event.before }}",
+        "secret-scan.yml must bind github.event.before through step env",
+    );
+    let (_, run_part) = wf
+        .split_once("run: |")
+        .expect("secret-scan.yml must have a run: | block");
+    assert!(
+        !run_part.contains("${{ github.base_ref }}")
+            && !run_part.contains("${{ github.event.pull_request.base.ref }}")
+            && !run_part.contains("${{ github.event.before }}"),
+        "secret-scan.yml run: block must NOT interpolate GitHub event expressions directly"
+    );
+}
+
+#[test]
+fn wave45_ci_installs_cargo_llvm_cov_via_sha_pinned_taiki_e_install_action() {
+    let ci = read(CI_WORKFLOW);
+    let (_, cov_step) = ci
+        .split_once("- name: Install cargo-llvm-cov")
+        .expect("ci.yml must have Install cargo-llvm-cov step");
+    let step = cov_step
+        .split_once("\n      - name:")
+        .map_or(cov_step, |(s, _)| s);
+    assert_pinned_to_sha_with_tag(step, "taiki-e/install-action", "v2");
+    assert_contains(
+        step,
+        "tool: cargo-llvm-cov@0.9.1",
+        "ci.yml must install pinned cargo-llvm-cov@0.9.1 via taiki-e/install-action",
+    );
+    assert!(
+        !step.contains("cargo install"),
+        "ci.yml must not compile cargo-llvm-cov from source via cargo install"
+    );
+}
+
+#[test]
+fn wave45_workflows_declare_top_level_concurrency_and_claude_review_minimal_permissions() {
+    for rel in [
+        ".github/workflows/secret-scan.yml",
+        ".github/workflows/claude-code-review.yml",
+        ".github/workflows/fuzz.yml",
+        ".github/workflows/safety.yml",
+        ".github/workflows/security-audit.yml",
+    ] {
+        let wf = read(rel);
+        let (before_jobs, _) = wf
+            .split_once("\njobs:\n")
+            .unwrap_or_else(|| panic!("{rel}: missing top-level jobs:"));
+        assert!(
+            before_jobs.contains("\nconcurrency:\n"),
+            "{rel}: must declare top-level `concurrency:` before `jobs:`"
+        );
+        assert!(
+            before_jobs.contains("  group:") && before_jobs.contains("  cancel-in-progress:"),
+            "{rel}: top-level concurrency must specify both `group:` and `cancel-in-progress:`"
+        );
+    }
+
+    let review = read(".github/workflows/claude-code-review.yml");
+    let (before_jobs, _) = review
+        .split_once("\njobs:\n")
+        .expect("claude-code-review.yml jobs:");
+    assert!(
+        before_jobs.contains("\npermissions: {}\n"),
+        "claude-code-review.yml must declare top-level `permissions: {{}}` before `jobs:`"
     );
 }

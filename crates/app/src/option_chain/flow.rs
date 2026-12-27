@@ -154,16 +154,20 @@ impl FlowState {
         if traded_secs > arrived_secs.saturating_add(FUTURE_TRADE_SKEW_SECS) {
             return;
         }
+        let traded_on = traded_secs.div_euclid(SECS_PER_DAY);
+        let arrived_on = arrived_secs.div_euclid(SECS_PER_DAY);
+        // Reject future-day midnight skew (e.g. arrived 23:59:58, trade 00:00:01
+        // next day inside the +5 s skew) BEFORE promoting `covers` to `Covers::All`,
+        // so a rejected future-day print never fabricates an empty zero-volume minute.
+        if traded_on > arrived_on {
+            return;
+        }
         if self.covers == Covers::Nothing {
             self.covers = Covers::All;
         }
-        let traded_on = traded_secs.div_euclid(SECS_PER_DAY);
-        let arrived_on = arrived_secs.div_euclid(SECS_PER_DAY);
         // Its newest trade is of an earlier day: it has not traded today.
-        if traded_on != arrived_on {
-            if traded_on < arrived_on {
-                self.saw_zero_volume = true;
-            }
+        if traded_on < arrived_on {
+            self.saw_zero_volume = true;
             return;
         }
         if p.day_volume == 0 {
@@ -271,5 +275,26 @@ mod wave42_tests {
         flow.note(&reading_after_bad_ticker, &next_quote);
         let m = flow.close_minute(ten()).expect("delta counted cleanly");
         assert_eq!(m.total(), 65);
+    }
+
+    #[test]
+    fn test_wave45_future_day_midnight_skew_does_not_promote_covers_all() {
+        let mut flow = FlowState::default();
+        let next_midnight = (ten().div_euclid(SECS_PER_DAY) + 1) * SECS_PER_DAY;
+        let arrived_secs = next_midnight - 2; // 23:59:58 IST
+        // Trade stamped 00:00:01 next day (+3 s <= +5 s skew, but traded_on > arrived_on).
+        let mut skewed = packet(1, next_midnight + 1, 100.0, 500);
+        skewed.received_ist_ns = arrived_secs * NS;
+        flow.note(&Reading::default(), &skewed);
+
+        // Must remain Covers::Nothing (NotWorkedOut), never fabricated 0-volume Covers::All.
+        assert_eq!(
+            flow.close_minute(next_midnight - 60),
+            Err(Unknown::NotWorkedOut)
+        );
+        assert!(
+            !flow.saw_zero_volume,
+            "future-day skew must never set saw_zero_volume"
+        );
     }
 }

@@ -344,7 +344,7 @@ const UNIX_O_NONBLOCK: i32 = 0;
 
 /// Opens a regular file read-only without following symlinks or blocking on
 /// FIFOs (`O_NOFOLLOW | O_NONBLOCK` + FD `fstat` regular-file verification).
-fn open_regular_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+pub(super) fn open_regular_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -360,6 +360,25 @@ fn open_regular_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
         ));
     }
     Ok(file)
+}
+
+/// Reads at most `max_bytes` from an already-opened regular file, failing
+/// closed if the stream grows past `max_bytes` between `fstat` and `read`.
+pub(super) fn read_regular_file_capped(
+    file: &mut std::fs::File,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds size cap",
+        ));
+    }
+    Ok(bytes)
 }
 
 fn read_tail_inner(
@@ -1137,13 +1156,13 @@ fn newest_jsonl(dir: &Path) -> Option<PathBuf> {
         .max()
 }
 
-/// Runs a blocking directory scan on the blocking pool so it never holds a
-/// runtime worker. `None` only when the task panicked or the runtime is
-/// shutting down; callers answer as if nothing were found.
+/// Runs a blocking directory scan on the blocking pool with a 5 s deadline so
+/// it never holds a runtime worker or hangs indefinitely. `None` on timeout,
+/// task panic, or runtime shutdown; callers return 503 Service Unavailable.
 async fn on_blocking_pool<T: Send + 'static>(
     scan: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
-    tokio::task::spawn_blocking(scan).await.ok()
+    crate::response_cache::run_blocking_bounded(scan).await
 }
 
 pub(super) async fn read_text_file(

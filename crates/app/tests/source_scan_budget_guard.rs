@@ -115,7 +115,9 @@ const BUDGET: &[(&str, usize)] = &[
     // moved with `FrameTally` to `frame_tally_tests.rs` (2 there, one fewer).
     // 2026-12-24: lowered 81 -> 80; the refused top-up's cause is now a
     // behaviour test, `top_up_unplaced_error_separates_wiring_from_capacity`.
-    ("dhan_feed_stack.rs", 80),
+    // 2026-12-27 (Wave 45 W45-1): lowered 80 -> 78; `frame_walk_accounting_tests`
+    // (2 scans) extracted to `dhan_feed_stack/frame_walk_accounting_tests.rs` (net 0).
+    ("dhan_feed_stack.rs", 78),
     // 2026-11-07 (PR AA step 1, owner Quote 51): 1 wiring scan of the lane,
     // read by two tests: each catch-up chunk takes the archive quiesce lock
     // before its refold, and the boot refold takes it and lets go before the
@@ -187,6 +189,11 @@ const BUDGET: &[(&str, usize)] = &[
     // `test_fix4_counts_equal_the_per_tick_oracle_on_every_class` and
     // `proptest_fix4_counts_equal_the_per_tick_oracle`.
     ("dhan_feed_stack/frame_tally_tests.rs", 2),
+    // 2026-12-27 (Wave 45 W45-1): 2 scans moved from `dhan_feed_stack.rs` with
+    // `frame_walk_accounting_tests` (net 0 change); paired behaviour tests:
+    // `a_derivative_tick_never_prices_an_underlying`,
+    // `stacked_disconnect_packets_are_counted_per_packet_but_logged_once`.
+    ("dhan_feed_stack/frame_walk_accounting_tests.rs", 2),
     // 2026-10-26 (audit PR M / M4): 1 wiring scan, every dial batch republishes
     // the reserved-connections gauge (the widen dials long after bring-up and
     // cannot be staged in a unit test). Paired behaviour test:

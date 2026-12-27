@@ -2331,22 +2331,46 @@ pub async fn ensure_cas_snapshots_table(questdb_config: &QuestDbConfig) -> bool 
             .send()
             .await
         {
-            Ok(resp) if resp.status().is_success() => {}
             Ok(resp) => {
                 let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                error!(
-                    code = ErrorCode::CasCapture01Anomaly.code_str(),
-                    severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
-                    stage = "cas_ensure_ddl",
-                    %status,
-                    ddl = ddl.as_str(),
-                    body = %body.chars().take(200).collect::<String>(),
-                    "CAS-CAPTURE-01: cas_snapshots DDL returned non-2xx"
-                );
-                every_statement_accepted = false;
-                key_statements_accepted &= !crate::ilp_table_gate::ddl_is_key_bearing(ddl);
-                key_refused_by_server |= crate::ilp_table_gate::ddl_is_key_bearing(ddl);
+                match resp.text().await {
+                    Ok(body) => {
+                        let error_envelope = status.is_success()
+                            && crate::depth_persistence::questdb_http_200_error_envelope(&body)
+                                .is_some();
+                        if !status.is_success() || error_envelope {
+                            let snippet = body.get(..body.floor_char_boundary(200)).unwrap_or("");
+                            error!(
+                                code = ErrorCode::CasCapture01Anomaly.code_str(),
+                                severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                                stage = "cas_ensure_ddl",
+                                %status,
+                                error_envelope,
+                                ddl = ddl.as_str(),
+                                body = %snippet,
+                                "CAS-CAPTURE-01: cas_snapshots DDL returned non-2xx or error envelope"
+                            );
+                            every_statement_accepted = false;
+                            key_statements_accepted &=
+                                !crate::ilp_table_gate::ddl_is_key_bearing(ddl);
+                            key_refused_by_server |= crate::ilp_table_gate::ddl_is_key_bearing(ddl);
+                        }
+                    }
+                    Err(err) => {
+                        error!(
+                            code = ErrorCode::CasCapture01Anomaly.code_str(),
+                            severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                            stage = "cas_ensure_ddl",
+                            %status,
+                            ?err,
+                            ddl = ddl.as_str(),
+                            "CAS-CAPTURE-01: cas_snapshots DDL response body unreadable; failing closed"
+                        );
+                        every_statement_accepted = false;
+                        key_statements_accepted = false;
+                        break;
+                    }
+                }
             }
             Err(err) => {
                 error!(

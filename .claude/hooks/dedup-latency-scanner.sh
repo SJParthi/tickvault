@@ -5,14 +5,14 @@
 
 set -euo pipefail
 
-PROJECT_DIR="${1:-.}"
-STAGED_FILES="${2:-}"
-
-if [ -z "$STAGED_FILES" ]; then
+if [ "${1:-}" = "--all" ]; then PROJECT_DIR="${2:-.}"; STAGED_FILES="--all"; else PROJECT_DIR="${1:-.}"; STAGED_FILES="${2:-}"; fi
+if [ "$STAGED_FILES" = "--all" ]; then
+  STAGED_FILES=$(cd "$PROJECT_DIR" && find crates -name '*.rs' -not -path '*/target/*' 2>/dev/null | LC_ALL=C sort || true)
+elif [ -z "$STAGED_FILES" ]; then
   STAGED_FILES=$(cd "$PROJECT_DIR" && git diff --cached --name-only --diff-filter=ACMR 2>/dev/null | grep '\.rs$' || true)
 fi
-
 if [ -z "$STAGED_FILES" ]; then
+  echo "  O(1) latency & dedup scan: WARN — 0 staged .rs files (pass --all to scan crates/)" >&2
   exit 0
 fi
 
@@ -95,7 +95,7 @@ scan_pattern() {
     local matches
     matches=$(extract_prod_code "$full_path" \
       | grep "$pattern" \
-      | grep -v '// test' \
+      | grep -vE '^[0-9]+:[[:space:]]*// test' \
       | grep -v '/// ' \
       | grep -v '// SAFETY:' \
       | grep -v '// O(1):' \

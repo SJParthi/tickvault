@@ -105,18 +105,45 @@ if printf '%s\n' "$STRIPPED_FLAGS" | grep -qE '(^|[[:space:]])--auto([[:space:];
 fi
 
 # ─────────────────────────────────────────────
-# GATE 2: Extract PR number
+# GATE 2: Extract PR number and -R/--repo context (even with flags before PR number)
 # ─────────────────────────────────────────────
+REPO_CLEAN=$(printf '%s\n' "$STRIPPED_CMD" | sed -E \
+  -e 's/(^|[[:space:]])(--body|--subject)(=([^[:space:]"'\''\\]|"([^"\\]|\\.)*"|'\''[^'\'']*'\''|\\.)*|[[:space:]]+("([^"\\]|\\.)*"|'\''[^'\'']*'\''|([^[:space:]"'\''\\]|\\.)+))|(^|[[:space:]])(-b|-t)([[:space:]]*("([^"\\]|\\.)*"|'\''[^'\'']*'\''|([^[:space:]"'\''\\]|\\.)+))/ /g')
+
+REPO_FLAG=$(printf '%s\n' "$REPO_CLEAN" | grep -oE '(^|[[:space:]])(--repo(=|[[:space:]]+)|-R[[:space:]]*)["'\'']?([A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+["'\'']?' | head -1 | sed -E 's/^[[:space:]]*(--repo(=|[[:space:]]+)|-R[[:space:]]*)//; s/^["'\'']//; s/["'\'']$//' || true)
+
+AFTER_MERGE=$(printf '%s\n' "$REPO_CLEAN" | sed -E 's/^.*gh[[:space:]]+pr[[:space:]]+merge([[:space:]]+|$)//')
+AFTER_MERGE=$(printf '%s\n' "$AFTER_MERGE" | sed -E \
+  -e 's/(^|[[:space:]])(--repo|--body-file|--match-head-commit|--author-email)(=([^[:space:]"'\''\\]|"([^"\\]|\\.)*"|'\''[^'\'']*'\''|\\.)*|[[:space:]]+("([^"\\]|\\.)*"|'\''[^'\'']*'\''|([^[:space:]"'\''\\]|\\.)+))|(^|[[:space:]])(-R|-F)([[:space:]]*("([^"\\]|\\.)*"|'\''[^'\'']*'\''|([^[:space:]"'\''\\]|\\.)+))/ /g')
+
 PR_NUM=""
-
-# Try to extract PR number from command (e.g., "gh pr merge 123")
-PR_NUM=$(echo "$COMMAND" | grep -oE 'merge[[:space:]]+([0-9]+)' | awk '{print $2}')
-
-# Try --repo flag extraction for repo context
-REPO_FLAG=""
-if echo "$COMMAND" | grep -q '\-\-repo'; then
-  REPO_FLAG=$(echo "$COMMAND" | grep -oE '\-\-repo[[:space:]]+[^ ]+' | awk '{print $2}')
-fi
+for _tok in $AFTER_MERGE; do
+  _tok="${_tok%;}"
+  _tok="${_tok%\}}"
+  _tok="${_tok%)}"
+  _tok="${_tok#\"}"
+  _tok="${_tok%\"}"
+  _tok="${_tok#\'}"
+  _tok="${_tok%\'}"
+  case "$_tok" in
+    ""|--|-*) continue ;;
+    \#[0-9]*|[0-9]*)
+      _cand="${_tok#\#}"
+      if [[ "$_cand" =~ ^[0-9]+$ ]]; then
+        PR_NUM="$_cand"
+        break
+      fi
+      ;;
+    */pull/[0-9]*)
+      _cand="${_tok##*/pull/}"
+      _cand="${_cand%%[/?#]*}"
+      if [[ "$_cand" =~ ^[0-9]+$ ]]; then
+        PR_NUM="$_cand"
+        break
+      fi
+      ;;
+  esac
+done
 
 if [ -z "$PR_NUM" ]; then
   echo "  INFO: No PR number in command — gh will use current branch's PR" >&2
@@ -127,16 +154,16 @@ fi
 # ─────────────────────────────────────────────
 echo "  Checking CI status..." >&2
 
-GH_ARGS=""
+GH_ARGS=()
 if [ -n "$PR_NUM" ]; then
-  GH_ARGS="$PR_NUM"
+  GH_ARGS+=("$PR_NUM")
 fi
 if [ -n "$REPO_FLAG" ]; then
-  GH_ARGS="$GH_ARGS --repo $REPO_FLAG"
+  GH_ARGS+=(--repo "$REPO_FLAG")
 fi
 
 # Get check results (timeout 30s — API call should be fast)
-CHECKS_OUTPUT=$(timeout 30 gh pr checks $GH_ARGS 2>&1)
+CHECKS_OUTPUT=$(timeout 30 gh pr checks "${GH_ARGS[@]}" 2>&1)
 CHECKS_EXIT=$?
 
 if [ "$CHECKS_EXIT" -eq 124 ]; then

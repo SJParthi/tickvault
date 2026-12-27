@@ -2540,17 +2540,47 @@ pub async fn read_live_side(
     if !status.is_success() {
         return Err(format!("live read http {status}"));
     }
-    let body = tokio::time::timeout(timeout, resp.text())
-        .await
-        .map_err(|_| "live read body timed out".to_string())?
-        .map_err(|e| format!("live read body: {e}"))?;
+    let body = read_live_body_capped(resp, timeout, XVERIFY_LIVE_MAX_BODY_BYTES).await?;
+    let text = decode_vendor_body(&body);
     // The SQL narrows on `security_id` ALONE, which is not an identity: Dhan
     // reuses numeric ids across segments (I-P1-11). Rows for a DIFFERENT
     // instrument that merely shares a number therefore survive this read —
     // and are skipped one layer later by `compare_day_in_scope`, which
     // filters on the full `(security_id, segment)` pair before an instrument
     // is even counted. One check, at the layer that produces findings.
-    parse_live_dataset(&body, LIVE_ROW_LIMIT)
+    parse_live_dataset(&text, LIVE_ROW_LIMIT)
+}
+
+/// Hard cap on the live-side QuestDB `/exec` HTTP response body (32 MiB).
+/// A larger body is refused whole ([`LIVE_BODY_OVER_CAP_MSG`]) rather than
+/// buffering unbounded memory on a malformed or runaway query response.
+pub const XVERIFY_LIVE_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Failure message for a live-side QuestDB body over [`XVERIFY_LIVE_MAX_BODY_BYTES`].
+const LIVE_BODY_OVER_CAP_MSG: &str = "live read body over cap";
+
+async fn read_live_body_capped(
+    mut resp: reqwest::Response,
+    timeout: std::time::Duration,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
+        return Err(LIVE_BODY_OVER_CAP_MSG.to_string());
+    }
+    let read_capped = async {
+        let mut body: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            if !crate::rest_candle_fold::accumulate_capped(&mut body, &chunk, max_bytes) {
+                return Ok::<Option<Vec<u8>>, reqwest::Error>(None);
+            }
+        }
+        Ok(Some(body))
+    };
+    tokio::time::timeout(timeout, read_capped)
+        .await
+        .map_err(|_| "live read body timed out".to_string())?
+        .map_err(|e| format!("live read body: {e}"))?
+        .ok_or_else(|| LIVE_BODY_OVER_CAP_MSG.to_string())
 }
 
 /// Maps a non-success HTTP status to a bounded failure kind. Pure.
@@ -7302,5 +7332,69 @@ mod tests {
             );
             proptest::prop_assert_eq!(cmp.outcome, expected_outcome);
         }
+    }
+
+    #[tokio::test]
+    async fn test_wave45_read_live_side_enforces_32mib_streaming_cap() {
+        assert_eq!(XVERIFY_LIVE_MAX_BODY_BYTES, 32 * 1024 * 1024);
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("test client");
+        for content_length in [true, false] {
+            let port = spawn_fixed_body_http(vec![b'x'; 257], content_length).await;
+            let resp = client
+                .get(format!("http://127.0.0.1:{port}/exec"))
+                .send()
+                .await
+                .expect("response");
+            let err = read_live_body_capped(resp, std::time::Duration::from_secs(5), 256)
+                .await
+                .expect_err("body over cap must be refused");
+            assert_eq!(
+                err, LIVE_BODY_OVER_CAP_MSG,
+                "content_length={content_length}"
+            );
+
+            let ok_port = spawn_fixed_body_http(vec![b'y'; 256], content_length).await;
+            let ok_resp = client
+                .get(format!("http://127.0.0.1:{ok_port}/exec"))
+                .send()
+                .await
+                .expect("ok response");
+            let got = read_live_body_capped(ok_resp, std::time::Duration::from_secs(5), 256)
+                .await
+                .expect("body at exact cap must succeed");
+            assert_eq!(got.len(), 256);
+        }
+
+        // Also test read_live_side directly rejecting a response whose Content-Length
+        // advertises 32 MiB + 1 without streaming 32 MiB over the wire.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req = [0u8; 1024];
+                let _ = sock.read(&mut req).await;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    XVERIFY_LIVE_MAX_BODY_BYTES + 1
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+            }
+        });
+        let err = read_live_side(
+            &client,
+            &format!("http://127.0.0.1:{port}/exec"),
+            DAY_START_NANOS,
+            std::time::Duration::from_secs(5),
+            &[inp_target()],
+        )
+        .await
+        .expect_err("read_live_side must reject Content-Length > 32 MiB");
+        assert_eq!(err, LIVE_BODY_OVER_CAP_MSG);
     }
 }

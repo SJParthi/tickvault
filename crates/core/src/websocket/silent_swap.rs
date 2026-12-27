@@ -216,7 +216,11 @@ fn backoff_step(attempt: u32) {
     }
 }
 
-struct SlotState {
+/// Per-socket silent-swap slot, aligned to a 64-byte cache line so concurrent
+/// socket read tasks never false-share adjacent slots.
+#[doc(hidden)]
+#[repr(align(64))]
+pub struct SlotState {
     /// Packed `(generation << 2) | phase`.
     state: AtomicU64,
     /// Packed `(security_id, segment_code)` word while `PHASE_ARMED`.
@@ -225,6 +229,20 @@ struct SlotState {
     armed_at_nanos: AtomicI64,
     /// Measured first-packet elapsed nanoseconds (`-1` = none).
     elapsed_nanos: AtomicI64,
+}
+
+/// Outcome of polling a cleared slot for its measured first-packet latency.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TakeElapsed {
+    /// A valid latency sample (`>= 0` ns) was published and claimed.
+    Ready(i64),
+    /// The slot is not clearing and holds no latency sample.
+    None,
+    /// The read task is still inside `PHASE_CLEARING` (preempted between its
+    /// CAS and its `elapsed_nanos` store) after the bounded wait; keep the
+    /// watch armed and retry on the next idle tick so the sample is never lost.
+    Clearing,
 }
 
 impl SlotState {
@@ -374,20 +392,59 @@ impl SilentSwapRegister {
         );
     }
 
-    /// Takes the first-packet time the read task left for this slot.
+    /// Bounded attempt to claim the first-packet time the read task left for
+    /// this slot, distinguishing a ready sample ([`TakeElapsed::Ready`]), an
+    /// absent sample ([`TakeElapsed::None`]), and a read task still preempted
+    /// inside `PHASE_CLEARING` ([`TakeElapsed::Clearing`]).
     #[doc(hidden)]
     #[must_use]
-    pub fn take_elapsed(&self, connection_index: u8) -> Option<i64> {
-        let slot = self.slots.get(usize::from(connection_index))?;
+    pub fn try_take_elapsed(&self, connection_index: u8) -> TakeElapsed {
+        let Some(slot) = self.slots.get(usize::from(connection_index)) else {
+            return TakeElapsed::None;
+        };
+        let mut phase = PHASE_CLEARING;
         for attempt in 0..MAX_TAKE_ELAPSED_ATTEMPTS {
-            let state = slot.state.load(Ordering::Acquire);
-            if (state & PHASE_MASK) != PHASE_CLEARING {
+            phase = slot.state.load(Ordering::Acquire) & PHASE_MASK;
+            if phase != PHASE_CLEARING {
                 break;
             }
             backoff_step(attempt);
         }
-        let v = slot.elapsed_nanos.swap(-1, Ordering::Acquire);
-        (v >= 0).then_some(v)
+        if phase == PHASE_CLEARING {
+            phase = slot.state.load(Ordering::Acquire) & PHASE_MASK;
+            if phase == PHASE_CLEARING {
+                return TakeElapsed::Clearing;
+            }
+        }
+        // Only claim `elapsed_nanos` after observing `PHASE_EMPTY`, whose
+        // Release store in `note_packet_with` synchronizes with the Acquire
+        // load above. While `PHASE_ARMED` or `PHASE_WRITING`, there is no
+        // published sample and touching `elapsed_nanos` would race with an
+        // in-flight clear or dirty the cache line unnecessarily.
+        if phase != PHASE_EMPTY {
+            return TakeElapsed::None;
+        }
+        let v = slot.elapsed_nanos.load(Ordering::Acquire);
+        if v < 0 {
+            return TakeElapsed::None;
+        }
+        match slot
+            .elapsed_nanos
+            .compare_exchange(v, -1, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => TakeElapsed::Ready(v),
+            Err(_) => TakeElapsed::None,
+        }
+    }
+
+    /// Takes the first-packet time the read task left for this slot.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn take_elapsed(&self, connection_index: u8) -> Option<i64> {
+        match self.try_take_elapsed(connection_index) {
+            TakeElapsed::Ready(v) => Some(v),
+            TakeElapsed::None | TakeElapsed::Clearing => None,
+        }
     }
 
     /// Arms (`word != 0`) or clears (`word == 0`) `connection_index` under a
@@ -715,8 +772,18 @@ impl SilentSwapWatch {
         let armed = self.armed.as_mut()?;
         if !register.holds(self.connection_index, armed.word) {
             // The read task saw the contract: it is streaming.
-            if let Some(elapsed) = register.take_elapsed(self.connection_index) {
-                record_first_packet(elapsed);
+            match register.try_take_elapsed(self.connection_index) {
+                TakeElapsed::Clearing => {
+                    // Read task is still inside `PHASE_CLEARING` (preempted
+                    // between its CAS and its `elapsed_nanos` store). Keep
+                    // `self.armed` so the next idle tick collects the sample
+                    // and counts `recovered` if `armed.resent`; never resend.
+                    return None;
+                }
+                TakeElapsed::Ready(elapsed) => {
+                    record_first_packet(elapsed);
+                }
+                TakeElapsed::None => {}
             }
             if armed.resent {
                 count_outcome("recovered");
@@ -1316,5 +1383,269 @@ mod tests {
         assert!(recorded.iter().any(|(k, v)| {
             k == "tv_depth_first_packet_latency_ms_sum{basis=depth200_socket}" && *v == 90_150
         }));
+    }
+
+    #[test]
+    fn test_wave45_slot_state_is_64_byte_aligned() {
+        assert_eq!(std::mem::align_of::<SlotState>(), 64);
+        assert_eq!(std::mem::align_of::<SilentSwapRegister>(), 64);
+        #[cfg(not(feature = "loom"))]
+        {
+            assert_eq!(std::mem::size_of::<SlotState>(), 64);
+            assert_eq!(
+                std::mem::size_of::<SilentSwapRegister>(),
+                GHOST_REDIAL_SLOTS * 64
+            );
+        }
+    }
+
+    #[test]
+    fn test_wave45_try_take_elapsed_clearing_preserves_sample_across_preemption() {
+        let reg = SilentSwapRegister::new();
+        assert_eq!(reg.try_take_elapsed(u8::MAX), TakeElapsed::None);
+        assert_eq!(reg.try_take_elapsed(SLOT), TakeElapsed::None);
+
+        let mut watch = SilentSwapWatch::new_in(&reg, SLOT);
+        let t0 = Instant::now();
+        let new = inst(61_234, ExchangeSegment::NseFno);
+        let word = pack(61_234, ExchangeSegment::NseFno.binary_code()).expect("packable");
+        watch.arm_in(&reg, new, t0, ARM_NANOS, AFTER);
+
+        // Simulate the socket read task claiming PHASE_CLEARING and getting
+        // preempted BEFORE storing `elapsed_nanos` and releasing to PHASE_EMPTY.
+        let slot = &reg.slots[usize::from(SLOT)];
+        let armed_state = slot.state.load(Ordering::Acquire);
+        assert_eq!(armed_state & PHASE_MASK, PHASE_ARMED);
+        let epoch = armed_state & !PHASE_MASK;
+        slot.state.store(epoch | PHASE_CLEARING, Ordering::Release);
+
+        assert!(!reg.holds(SLOT, word));
+        assert_eq!(reg.try_take_elapsed(SLOT), TakeElapsed::Clearing);
+        assert_eq!(reg.take_elapsed(SLOT), None);
+
+        // Even past the 90 s resend window, `poll_in` must NOT resend and must
+        // keep `watch` armed so the sample is collected on the next tick.
+        assert_eq!(watch.poll_in(&reg, at(t0, 200)), None);
+        assert!(
+            watch.is_armed(),
+            "watch must remain armed while reader is preempted in PHASE_CLEARING"
+        );
+
+        // Reader resumes, publishes `elapsed_nanos`, and transitions to PHASE_EMPTY.
+        let sample_ns = 42 * NANOS_PER_MILLI as i64;
+        let before_count =
+            DEPTH200_FIRST_PACKET_LATENCY.cumulative()[FIRST_PACKET_BUCKET_SLOTS - 1];
+        let before_sum = DEPTH200_FIRST_PACKET_LATENCY
+            .sum_nanos
+            .load(Ordering::Relaxed);
+        slot.elapsed_nanos.store(sample_ns, Ordering::Release);
+        slot.state.store(epoch | PHASE_EMPTY, Ordering::Release);
+
+        assert_eq!(watch.poll_in(&reg, at(t0, 201)), None);
+        assert!(
+            !watch.is_armed(),
+            "watch disarms once the cleared sample is collected"
+        );
+        assert_eq!(reg.try_take_elapsed(SLOT), TakeElapsed::None);
+        assert!(
+            DEPTH200_FIRST_PACKET_LATENCY.cumulative()[FIRST_PACKET_BUCKET_SLOTS - 1]
+                > before_count
+        );
+        assert!(
+            DEPTH200_FIRST_PACKET_LATENCY
+                .sum_nanos
+                .load(Ordering::Relaxed)
+                >= before_sum + sample_ns as u64
+        );
+
+        // Direct `Ready` return from `try_take_elapsed` on a normal clear.
+        watch.arm_in(&reg, new, t0, ARM_NANOS, AFTER);
+        assert_eq!(
+            reg.note_packet(
+                SLOT,
+                61_234,
+                ExchangeSegment::NseFno.binary_code(),
+                ARM_NANOS + 250,
+            ),
+            Some(250)
+        );
+        assert_eq!(reg.try_take_elapsed(SLOT), TakeElapsed::Ready(250));
+        assert_eq!(reg.try_take_elapsed(SLOT), TakeElapsed::None);
+    }
+
+    #[test]
+    fn test_wave45_record_first_packet_publishes_depth200_socket_latency_mutant_kill() {
+        use std::sync::{Arc, Mutex};
+
+        struct CaptureCounter {
+            key: String,
+            sink: Arc<Mutex<Vec<(String, u64)>>>,
+        }
+
+        impl metrics::CounterFn for CaptureCounter {
+            fn increment(&self, _value: u64) {}
+
+            fn absolute(&self, value: u64) {
+                self.sink
+                    .lock()
+                    .expect("sink")
+                    .push((self.key.clone(), value));
+            }
+        }
+
+        struct CaptureRecorder {
+            counters: Arc<Mutex<Vec<(String, u64)>>>,
+        }
+
+        impl metrics::Recorder for CaptureRecorder {
+            fn describe_counter(
+                &self,
+                _key: metrics::KeyName,
+                _unit: Option<metrics::Unit>,
+                _description: metrics::SharedString,
+            ) {
+            }
+
+            fn describe_gauge(
+                &self,
+                _key: metrics::KeyName,
+                _unit: Option<metrics::Unit>,
+                _description: metrics::SharedString,
+            ) {
+            }
+
+            fn describe_histogram(
+                &self,
+                _key: metrics::KeyName,
+                _unit: Option<metrics::Unit>,
+                _description: metrics::SharedString,
+            ) {
+            }
+
+            fn register_counter(
+                &self,
+                key: &metrics::Key,
+                _metadata: &metrics::Metadata<'_>,
+            ) -> metrics::Counter {
+                let labels: Vec<String> = key
+                    .labels()
+                    .map(|l| format!("{}={}", l.key(), l.value()))
+                    .collect();
+                let formatted = format!("{}{{{}}}", key.name(), labels.join(","));
+                metrics::Counter::from_arc(Arc::new(CaptureCounter {
+                    key: formatted,
+                    sink: Arc::clone(&self.counters),
+                }))
+            }
+
+            fn register_gauge(
+                &self,
+                _key: &metrics::Key,
+                _metadata: &metrics::Metadata<'_>,
+            ) -> metrics::Gauge {
+                metrics::Gauge::noop()
+            }
+
+            fn register_histogram(
+                &self,
+                _key: &metrics::Key,
+                _metadata: &metrics::Metadata<'_>,
+            ) -> metrics::Histogram {
+                metrics::Histogram::noop()
+            }
+        }
+
+        let counters = Arc::new(Mutex::new(Vec::new()));
+        let recorder = CaptureRecorder {
+            counters: Arc::clone(&counters),
+        };
+
+        // 1. Direct call to `record_first_packet` MUST fold into
+        //    `DEPTH200_FIRST_PACKET_LATENCY` and emit all Prometheus series to
+        //    this thread's recorder. Replacing `record_first_packet` with `()`
+        //    leaves `counters` completely empty and fails deterministically.
+        let before_cum = DEPTH200_FIRST_PACKET_LATENCY.cumulative();
+        let before_sum_nanos = DEPTH200_FIRST_PACKET_LATENCY
+            .sum_nanos
+            .load(Ordering::Relaxed);
+        let sample_ms = 37_u64; // lands in le="50" (index 4)
+        metrics::with_local_recorder(&recorder, || {
+            record_first_packet((sample_ms * NANOS_PER_MILLI) as i64);
+        });
+
+        let after_cum = DEPTH200_FIRST_PACKET_LATENCY.cumulative();
+        let after_sum_nanos = DEPTH200_FIRST_PACKET_LATENCY
+            .sum_nanos
+            .load(Ordering::Relaxed);
+        assert!(after_cum[4] > before_cum[4], "le=50 bucket must advance");
+        assert!(
+            after_cum[FIRST_PACKET_BUCKET_SLOTS - 1] > before_cum[FIRST_PACKET_BUCKET_SLOTS - 1],
+            "+Inf bucket must advance"
+        );
+        assert!(
+            after_sum_nanos >= before_sum_nanos + sample_ms * NANOS_PER_MILLI,
+            "sum_nanos must advance by at least 37 ms"
+        );
+        {
+            let recorded = counters.lock().expect("counters");
+            assert!(
+                !recorded.is_empty(),
+                "record_first_packet must emit Prometheus counters on the active recorder"
+            );
+            assert!(recorded.iter().any(|(k, v)| {
+                k == "tv_depth_first_packet_latency_ms_bucket{basis=depth200_socket,le=50}"
+                    && *v > before_cum[4]
+            }));
+            assert!(recorded.iter().any(|(k, v)| {
+                k == "tv_depth_first_packet_latency_ms_count{basis=depth200_socket}"
+                    && *v > before_cum[FIRST_PACKET_BUCKET_SLOTS - 1]
+            }));
+            assert!(recorded.iter().any(|(k, v)| {
+                k == "tv_depth_first_packet_latency_ms_sum{basis=depth200_socket}"
+                    && *v >= (before_sum_nanos + sample_ms * NANOS_PER_MILLI) / NANOS_PER_MILLI
+            }));
+        }
+
+        // 2. End-to-end via `SilentSwapWatch::poll_in` after a cleared packet.
+        counters.lock().expect("counters").clear();
+        let reg = SilentSwapRegister::new();
+        let mut watch = SilentSwapWatch::new_in(&reg, SLOT);
+        let t0 = Instant::now();
+        watch.arm_in(
+            &reg,
+            inst(88_001, ExchangeSegment::NseFno),
+            t0,
+            ARM_NANOS,
+            AFTER,
+        );
+        let poll_sample_ms = 123_u64;
+        assert_eq!(
+            reg.note_packet(
+                SLOT,
+                88_001,
+                ExchangeSegment::NseFno.binary_code(),
+                ARM_NANOS + (poll_sample_ms * NANOS_PER_MILLI) as i64,
+            ),
+            Some((poll_sample_ms * NANOS_PER_MILLI) as i64)
+        );
+        metrics::with_local_recorder(&recorder, || {
+            assert_eq!(watch.poll_in(&reg, at(t0, 1)), None);
+        });
+        assert!(!watch.is_armed());
+        let recorded = counters.lock().expect("counters");
+        assert!(
+            recorded.iter().any(|(k, v)| {
+                k == "tv_depth_first_packet_latency_ms_count{basis=depth200_socket}"
+                    && *v > after_cum[FIRST_PACKET_BUCKET_SLOTS - 1]
+            }),
+            "poll_in must invoke record_first_packet and publish count"
+        );
+        assert!(
+            recorded.iter().any(|(k, v)| {
+                k == "tv_depth_first_packet_latency_ms_sum{basis=depth200_socket}"
+                    && *v >= (after_sum_nanos + poll_sample_ms * NANOS_PER_MILLI) / NANOS_PER_MILLI
+            }),
+            "poll_in must invoke record_first_packet and publish sum"
+        );
     }
 }

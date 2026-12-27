@@ -427,6 +427,9 @@ fn reset_cas_held_quarantine_streak() {
                 && let DeferredQuarantineReason::Refused { status } = pq.reason
                 && prev.stopped_for(status)
             {
+                state.uncredited_landed_bytes = state
+                    .uncredited_landed_bytes
+                    .saturating_add(pq.landed_this_round);
                 state.pending_quarantine = None;
             }
         }
@@ -438,6 +441,30 @@ fn cas_held_quarantine_streak_stopped_for(status: u16) -> bool {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .stopped_for(status)
+}
+
+/// Opens a spill file read-only with `O_NOFOLLOW | O_NONBLOCK` and verifies it
+/// is a regular file so symlinks, FIFOs, and directories are rejected without
+/// following links or blocking the replay worker.
+fn open_regular_spill_for_read(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to replay non-regular spill file: {}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(file)
 }
 
 /// Moves a permanently-refused spill file into the quarantine directory.
@@ -454,9 +481,9 @@ fn cas_held_quarantine_streak_stopped_for(status: u16) -> bool {
 ///
 /// NEVER OVERWRITES (2026-10-02): spill files are named per feed and hour, so
 /// the same name recurs; a plain `rename` onto an already-quarantined file of
-/// that name destroyed it. The target is now the first free name of
-/// `<name>`, `<name>.1`, `<name>.2`, … The check-then-rename is not atomic,
-/// which is safe here because one drain task owns each spill directory.
+/// that name destroyed it. The target is now chosen atomically via
+/// `RENAME_NOREPLACE` across `<name>`, `<name>.1`, `<name>.2`, …, and both
+/// `quarantine/` and the source directory are fsynced after the rename.
 pub(crate) fn quarantine_spill_file(
     dir: &Path,
     path: &Path,
@@ -466,15 +493,20 @@ pub(crate) fn quarantine_spill_file(
     let name = path
         .file_name()
         .unwrap_or_else(|| std::ffi::OsStr::new("unnamed.ilp")); // APPROVED: infallible fallback, no panic on a pathological path
-    let target = free_quarantine_path(&quarantine, name)?;
-    std::fs::rename(path, &target)?;
+    let target = rename_to_free_quarantine_path(&quarantine, path, name)?;
     // The name recurs (one file per feed and hour), so an offset left behind
     // would make the NEXT file of this name start part-way in and skip its
     // first bytes, or read as already drained while it is shorter than the
-    // stale offset.
+    // stale offset. Forget the offset and invalidate the depth held-bytes cache
+    // immediately after the rename succeeds so a directory-fsync error can
+    // never leave a stale resume offset behind for the recurring filename.
     forget_resume_offset(path);
     if is_depth_spill_dir(dir) {
         crate::depth_persistence::invalidate_depth_spill_held_cache(dir);
+    }
+    crate::seal_spill::sync_directory(&quarantine)?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        crate::seal_spill::sync_directory(parent)?;
     }
     Ok(target)
 }
@@ -483,23 +515,43 @@ pub(crate) fn quarantine_spill_file(
 /// then stays where it is and the round treats it as a transient failure).
 const QUARANTINE_NAME_ATTEMPTS: u32 = 10_000;
 
-/// The first path in `quarantine` named `name` or `name.<n>` that nothing
-/// occupies. `symlink_metadata`, so a dangling link also counts as occupied.
-/// Cold path: bounded by [`QUARANTINE_NAME_ATTEMPTS`].
-fn free_quarantine_path(
+/// Checks whether `candidate` is genuinely absent (`ErrorKind::NotFound`).
+/// Any other error (`PermissionDenied`, `NotADirectory`, I/O error) fails closed.
+fn quarantine_slot_is_free(candidate: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(candidate) {
+        Ok(_) => Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(err) => Err(err),
+    }
+}
+
+/// Atomically renames `src` into `quarantine` under the first unoccupied slot
+/// (`name`, then `name.1` .. `name.9999`) using `RENAME_NOREPLACE`, failing
+/// closed on any non-`NotFound` probe error or non-`AlreadyExists` rename error.
+fn rename_to_free_quarantine_path(
     quarantine: &Path,
+    src: &Path,
     name: &std::ffi::OsStr,
 ) -> std::io::Result<std::path::PathBuf> {
     let base = quarantine.join(name);
-    if std::fs::symlink_metadata(&base).is_err() {
-        return Ok(base);
+    if quarantine_slot_is_free(&base)? {
+        match crate::seal_spill::rename_noreplace(src, &base) {
+            Ok(()) => return Ok(base),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
     }
     let stem = name.to_string_lossy();
     // O(1) EXEMPT: begin — cold quarantine path, bounded by QUARANTINE_NAME_ATTEMPTS
     for n in 1..QUARANTINE_NAME_ATTEMPTS {
         let candidate = quarantine.join(format!("{stem}.{n}"));
-        if std::fs::symlink_metadata(&candidate).is_err() {
-            return Ok(candidate);
+        if !quarantine_slot_is_free(&candidate)? {
+            continue;
+        }
+        match crate::seal_spill::rename_noreplace(src, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
         }
     }
     // O(1) EXEMPT: end
@@ -693,9 +745,12 @@ pub fn set_aside_aged_spill_files(dir: &Path, max_age_secs: u64, view: &SpillSin
         if !spill_file_older_than(hour, max_age_secs, view.now_unix_secs) {
             continue;
         }
-        let Ok(meta) = std::fs::metadata(&path) else {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
+        if !meta.file_type().is_file() {
+            continue;
+        }
         if !spill_file_pending(&path, meta.len())
             || !spill_file_closed_and_quiet(&path, &meta, view)
         {
@@ -735,10 +790,10 @@ pub const SPILL_REPLAY_UNDATED_SET_ASIDE_COUNTER: &str = "tv_spill_replay_undate
 /// A file whose size cannot be read, or that vanished since the listing, is
 /// left for the next round. Cold: one `stat` and at most one rename.
 fn set_aside_undated_spill_file(dir: &Path, path: &Path, label: &'static str) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
     };
-    if meta.len() == 0 {
+    if !meta.file_type().is_file() || meta.len() == 0 {
         return false;
     }
     match quarantine_spill_file(dir, path) {
@@ -1140,6 +1195,10 @@ struct FileAckState {
     /// Wave-32 F07: deferred whole-file quarantine waiting for prior acks to
     /// settle across 2 clean probes + durability lag.
     pending_quarantine: Option<PendingQuarantine>,
+    /// Wave 45: bytes already accepted by QuestDB from a cleared `PendingQuarantine`
+    /// (for example when `reset_cas_held_quarantine_streak` strips a stale entry)
+    /// awaiting DA-13b confirmation so `bytes_replayed` accounting never drifts.
+    uncredited_landed_bytes: u64,
 }
 
 impl FileAckState {
@@ -1174,10 +1233,15 @@ fn ack_stamps()
     ACK_STAMPS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-/// Records a deferred whole-file quarantine for `path` (Wave-32 F07).
-fn set_pending_quarantine(path: &Path, pq: PendingQuarantine) {
+/// Records a deferred whole-file quarantine for `path` (Wave-32 F07),
+/// preserving any prior `landed_this_round` byte credit on `path`.
+fn set_pending_quarantine(path: &Path, mut pq: PendingQuarantine) {
     if let Ok(mut m) = ack_stamps().lock() {
-        m.entry(path.to_path_buf()).or_default().pending_quarantine = Some(pq);
+        let state = m.entry(path.to_path_buf()).or_default();
+        if let Some(prev) = state.pending_quarantine {
+            pq.landed_this_round = pq.landed_this_round.saturating_add(prev.landed_this_round);
+        }
+        state.pending_quarantine = Some(pq);
     }
 }
 
@@ -1200,6 +1264,29 @@ fn clear_pending_quarantine(path: &Path) {
     }
 }
 
+/// Drains any confirmed `uncredited_landed_bytes` carried over from a cleared
+/// `PendingQuarantine` once `path` has no unconfirmed acks at `view`.
+fn take_confirmed_uncredited_landed_bytes(path: &Path, view: &SpillSinkView) -> u64 {
+    if view.suspect {
+        return 0;
+    }
+    ack_stamps()
+        .lock()
+        .ok()
+        .and_then(|mut m| {
+            let state = m.get_mut(path)?;
+            if state.uncredited_landed_bytes == 0 {
+                return Some(0);
+            }
+            if state.settle_if_confirmed(view).is_ok() {
+                Some(std::mem::take(&mut state.uncredited_landed_bytes))
+            } else {
+                Some(0)
+            }
+        })
+        .unwrap_or(0)
+}
+
 /// Rewinds `path` back to `confirmed_through` and clears any pending acks /
 /// deferred quarantine when QuestDB turns suspect mid-round (Wave-32 F07).
 fn rewind_unconfirmed_to(
@@ -1214,6 +1301,7 @@ fn rewind_unconfirmed_to(
     {
         state.pending = None;
         state.pending_quarantine = None;
+        state.uncredited_landed_bytes = 0;
         state.resend_through = state.resend_through.max(drained_to);
     }
     metrics::counter!(SPILL_REPLAY_REWOUND_COUNTER, "dir" => dir_label).increment(1);
@@ -1309,6 +1397,7 @@ pub(crate) fn rewind_after_suspicion(
     {
         state.pending = None;
         state.pending_quarantine = None;
+        state.uncredited_landed_bytes = 0;
         state.resend_through = state.resend_through.max(drained_to);
     }
     metrics::counter!(SPILL_REPLAY_REWOUND_COUNTER, "dir" => dir_label).increment(1);
@@ -1395,7 +1484,7 @@ fn quarantine_report(
     file_len_at_start: u64,
 ) -> QuarantineReport {
     let acked_through = resume_from.saturating_add(accepted_this_round);
-    let len_now = std::fs::metadata(path)
+    let len_now = std::fs::symlink_metadata(path)
         .map_or(file_len_at_start, |m| m.len())
         .max(file_len_at_start)
         .max(acked_through);
@@ -2714,6 +2803,13 @@ pub(crate) async fn replay_spill_dir_quiesced(
         // A suspicion episode before this file's latest acks were confirmed:
         // they may be lies, so send their bytes again (audit DA-13b).
         rewind_after_suspicion(&path, view, label);
+        // Wave 45: credit any confirmed landed bytes carried over when a stale
+        // `PendingQuarantine` was cleared by CAS recovery reset.
+        let uncredited = take_confirmed_uncredited_landed_bytes(&path, view);
+        if uncredited > 0 {
+            outcome.bytes_replayed = outcome.bytes_replayed.saturating_add(uncredited);
+            metrics::counter!("tv_tick_spill_replayed_bytes_total").increment(uncredited);
+        }
         // Wave-32 F07: if an earlier round deferred whole-file quarantine while
         // prior chunks awaited DA-13b confirmation, either wait until 2 clean
         // probes + durability lag settle them, or execute the quarantine now
@@ -2738,10 +2834,16 @@ pub(crate) async fn replay_spill_dir_quiesced(
                     if still_refused {
                         // Wave-32 Hostile Review #2: earlier chunks are DA-13b confirmed
                         // (resume_offset already sits at `drained`, the start of the refused
-                        // chunk). Clear pending_quarantine and fall through to re-POST the
-                        // refused chunk as a live recovery canary; downstream line 3316 keeps
-                        // it staged without quarantining if QuestDB still refuses, and 204
-                        // resets the streak and drains the remaining CAS backlog.
+                        // chunk). Credit `pq.landed_this_round` (Wave 45) before clearing
+                        // pending_quarantine and falling through to re-POST the refused chunk
+                        // as a live recovery canary; downstream keeps it staged without
+                        // quarantining if QuestDB still refuses, and 204 resets the streak.
+                        if pq.landed_this_round > 0 {
+                            outcome.bytes_replayed =
+                                outcome.bytes_replayed.saturating_add(pq.landed_this_round);
+                            metrics::counter!("tv_tick_spill_replayed_bytes_total")
+                                .increment(pq.landed_this_round);
+                        }
                         clear_pending_quarantine(&path);
                     } else {
                         let report = quarantine_report(
@@ -2977,7 +3079,7 @@ pub(crate) async fn replay_spill_dir_quiesced(
             return outcome;
         };
         let mut quiesce_guard = Some(quiesce_guard);
-        let mut handle = match std::fs::File::open(&path) {
+        let mut handle = match open_regular_spill_for_read(&path) {
             Ok(f) => f,
             Err(err) => {
                 note_spill_file_unreadable(&path, "spill_open_failed", &err);
@@ -3621,16 +3723,22 @@ pub(crate) async fn replay_spill_dir_quiesced(
                                                      twice."
                                                 );
                                             }
+                                            let chunk_accepted_bytes = u64::try_from(sent.len())
+                                                .unwrap_or(u64::MAX)
+                                                .saturating_sub(rejected_bytes);
                                             refused_bytes = refused_bytes
                                                 .saturating_add(chunk_refused)
                                                 .saturating_add(rejected_bytes);
                                             accepted = accepted.saturating_add(len);
-                                            acked = true;
-                                            if is_held_cas_file && len > rejected_bytes {
-                                                let post = fresh_sink_view(view);
-                                                if !post.suspect && post.suspect_episodes == pre_ep
-                                                {
-                                                    reset_cas_held_quarantine_streak();
+                                            if chunk_accepted_bytes > 0 {
+                                                acked = true;
+                                                if is_held_cas_file {
+                                                    let post = fresh_sink_view(view);
+                                                    if !post.suspect
+                                                        && post.suspect_episodes == pre_ep
+                                                    {
+                                                        reset_cas_held_quarantine_streak();
+                                                    }
                                                 }
                                             }
                                             continue;
@@ -4036,7 +4144,7 @@ pub(crate) async fn replay_spill_dir_quiesced(
         let post = fresh_sink_view(view);
         if !post.suspect && post.suspect_episodes == file_pre_ep {
             if is_held_cas_file {
-                if acked {
+                if acked && accepted > refused_bytes {
                     reset_cas_held_quarantine_streak();
                 }
             } else if acked && accepted > refused_bytes {
@@ -9127,6 +9235,7 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
 
     #[test]
     fn test_wave32_cas_held_quarantine_streak_and_recovery_clears_stale_pending() {
+        let _guard = CAS_STREAK_TEST_LOCK.blocking_lock();
         reset_cas_held_quarantine_streak();
         assert!(!cas_held_quarantine_streak_stopped_for(400));
 
@@ -9164,6 +9273,7 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
                         landed_this_round: 0,
                         file_len_at_start: 128,
                     }),
+                    uncredited_landed_bytes: 0,
                 },
             );
             m.insert(
@@ -9178,6 +9288,7 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
                         landed_this_round: 0,
                         file_len_at_start: 128,
                     }),
+                    uncredited_landed_bytes: 0,
                 },
             );
             m.insert(
@@ -9192,6 +9303,7 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
                         landed_this_round: 0,
                         file_len_at_start: 128,
                     }),
+                    uncredited_landed_bytes: 0,
                 },
             );
         }
@@ -9446,3 +9558,38 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// The first path in `quarantine` named `name` or `name.<n>` that nothing
+/// occupies. `symlink_metadata`, so a dangling link also counts as occupied,
+/// and only `ErrorKind::NotFound` is treated as free (fail closed on
+/// `PermissionDenied` or other metadata errors).
+/// Cold path: bounded by [`QUARANTINE_NAME_ATTEMPTS`].
+#[cfg(test)]
+fn free_quarantine_path(
+    quarantine: &Path,
+    name: &std::ffi::OsStr,
+) -> std::io::Result<std::path::PathBuf> {
+    let base = quarantine.join(name);
+    if quarantine_slot_is_free(&base)? {
+        return Ok(base);
+    }
+    let stem = name.to_string_lossy();
+    // O(1) EXEMPT: begin — cold quarantine path, bounded by QUARANTINE_NAME_ATTEMPTS
+    for n in 1..QUARANTINE_NAME_ATTEMPTS {
+        let candidate = quarantine.join(format!("{stem}.{n}"));
+        if quarantine_slot_is_free(&candidate)? {
+            return Ok(candidate);
+        }
+    }
+    // O(1) EXEMPT: end
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "no free quarantine name left for this spill file",
+    ))
+}
+
+#[cfg(test)]
+static CAS_STREAK_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
+mod wave45_tests;

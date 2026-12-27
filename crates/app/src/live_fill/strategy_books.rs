@@ -1048,7 +1048,9 @@ impl StrategyBooks {
         );
     }
 
-    /// Moves contract `k` in or out of the held set after a change. O(1).
+    /// Moves contract `k` in or out of the held set after a change. O(1) on
+    /// the common paths; O(active) on the `NO_OWNER` recovery branch when a
+    /// mixed-owner group loses a member and re-checks remaining active slots.
     fn refresh_busy(&mut self, k: usize) {
         let Some(h) = self.held.get_mut(k) else {
             return;
@@ -1058,9 +1060,8 @@ impl StrategyBooks {
             return;
         }
         h.busy = busy;
-        let (owner, group) = (h.owner, h.group);
+        let (owner, group_id) = (h.owner, h.group);
         let ki = u32::try_from(k).unwrap_or(u32::MAX);
-        let group = self.groups.get_mut(group as usize);
         if busy {
             if let Some(slot) = self.active_pos.get_mut(k)
                 && *slot == NO_POS
@@ -1068,7 +1069,7 @@ impl StrategyBooks {
                 *slot = u32::try_from(self.active.len()).unwrap_or(NO_POS);
                 self.active.push(ki);
             }
-            if let Some(g) = group {
+            if let Some(g) = self.groups.get_mut(group_id as usize) {
                 if g.busy == 0 {
                     g.owner = owner;
                 } else if g.owner != owner {
@@ -1091,10 +1092,34 @@ impl StrategyBooks {
                     }
                 }
             }
-            if let Some(g) = group {
+            if let Some(g) = self.groups.get_mut(group_id as usize) {
                 g.busy = g.busy.saturating_sub(1);
                 if g.busy == 0 {
                     g.owner = NO_OWNER;
+                } else if g.owner == NO_OWNER {
+                    let mut sole: Option<u8> = None;
+                    let mut mixed = false;
+                    for &active_ki in &self.active {
+                        if let Some(ah) = self.held.get(active_ki as usize)
+                            && ah.group == group_id
+                        {
+                            if ah.owner == NO_OWNER {
+                                mixed = true;
+                                break;
+                            }
+                            match sole {
+                                None => sole = Some(ah.owner),
+                                Some(prev) if prev != ah.owner => {
+                                    mixed = true;
+                                    break;
+                                }
+                                Some(_) => {}
+                            }
+                        }
+                    }
+                    if !mixed && let Some(recovered) = sole {
+                        g.owner = recovered;
+                    }
                 }
             }
         }

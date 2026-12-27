@@ -503,6 +503,26 @@ impl HotTask {
     }
 }
 
+/// Rarely-mutated per-stage extremes (`max_nanos`, `over_budget`), isolated on
+/// their own 64-byte cache line so per-frame `sum_nanos.fetch_add` writes never
+/// invalidate `max_nanos` in MESI Shared state across multi-core
+/// `Stage::SocketToWal` readers.
+#[doc(hidden)]
+#[repr(align(64))]
+pub struct StageExtremes {
+    max_nanos: AtomicU64,
+    over_budget: AtomicU64,
+}
+
+impl StageExtremes {
+    const fn new() -> Self {
+        Self {
+            max_nanos: AtomicU64::new(0),
+            over_budget: AtomicU64::new(0),
+        }
+    }
+}
+
 /// One cache line per stage, and per task below (plan item J1, 2026-10-26).
 /// The socket readers and the frame drain write their own entries on every
 /// frame; packed side by side, two entries shared one 64-byte line, so each
@@ -515,8 +535,7 @@ impl HotTask {
 struct StageStats {
     buckets: [AtomicU64; RAW_STAGE_BUCKETS],
     sum_nanos: AtomicU64,
-    max_nanos: AtomicU64,
-    over_budget: AtomicU64,
+    extremes: StageExtremes,
 }
 
 impl StageStats {
@@ -524,8 +543,7 @@ impl StageStats {
         Self {
             buckets: [const { AtomicU64::new(0) }; RAW_STAGE_BUCKETS],
             sum_nanos: AtomicU64::new(0),
-            max_nanos: AtomicU64::new(0),
-            over_budget: AtomicU64::new(0),
+            extremes: StageExtremes::new(),
         }
     }
 
@@ -533,11 +551,11 @@ impl StageStats {
     fn record(&self, stage: Stage, nanos: u64) {
         self.buckets[raw_bucket_index(nanos)].fetch_add(1, Ordering::Relaxed);
         self.sum_nanos.fetch_add(nanos, Ordering::Relaxed);
-        if nanos > self.max_nanos.load(Ordering::Relaxed) {
-            self.max_nanos.fetch_max(nanos, Ordering::Relaxed);
+        if nanos > self.extremes.max_nanos.load(Ordering::Relaxed) {
+            self.extremes.max_nanos.fetch_max(nanos, Ordering::Relaxed);
         }
         if nanos > stage.stall_budget_nanos() {
-            self.over_budget.fetch_add(1, Ordering::Relaxed);
+            self.extremes.over_budget.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -552,11 +570,13 @@ impl StageStats {
         self.buckets[raw_bucket_index(nanos)].fetch_add(weight, Ordering::Relaxed);
         self.sum_nanos
             .fetch_add(nanos.saturating_mul(weight), Ordering::Relaxed);
-        if nanos > self.max_nanos.load(Ordering::Relaxed) {
-            self.max_nanos.fetch_max(nanos, Ordering::Relaxed);
+        if nanos > self.extremes.max_nanos.load(Ordering::Relaxed) {
+            self.extremes.max_nanos.fetch_max(nanos, Ordering::Relaxed);
         }
         if nanos > stage.stall_budget_nanos() {
-            self.over_budget.fetch_add(weight, Ordering::Relaxed);
+            self.extremes
+                .over_budget
+                .fetch_add(weight, Ordering::Relaxed);
         }
     }
 
@@ -570,7 +590,7 @@ impl StageStats {
             buckets,
             count: buckets.iter().fold(0u64, |sum, n| sum.saturating_add(*n)),
             sum_nanos: self.sum_nanos.load(Ordering::Relaxed),
-            over_budget: self.over_budget.load(Ordering::Relaxed),
+            over_budget: self.extremes.over_budget.load(Ordering::Relaxed),
         }
     }
 }
@@ -1513,7 +1533,10 @@ pub fn publish_once(handles: &mut TelemetryHandles, now: Instant) -> StallReadin
         h.count.absolute(snap.count);
         h.sum.absolute(snap.sum_nanos);
         h.over_budget.absolute(snap.over_budget);
-        let max = STAGES[*stage as usize].max_nanos.swap(0, Ordering::Relaxed);
+        let max = STAGES[*stage as usize]
+            .extremes
+            .max_nanos
+            .swap(0, Ordering::Relaxed);
         h.max.set(nanos_to_f64(max));
         let max_rolling = handles.rolling[*stage as usize].push(max);
         h.max_rolling.set(nanos_to_f64(max_rolling));
@@ -2301,6 +2324,7 @@ mod tests {
         publish_once(&mut handles, Instant::now());
         assert_eq!(
             STAGES[Stage::RingDwell as usize]
+                .extremes
                 .max_nanos
                 .load(Ordering::Relaxed),
             0
@@ -3124,18 +3148,32 @@ mod tests {
     fn test_stage_stats_load_before_fetch_max_tracks_true_maximum() {
         let stats = StageStats::new();
         stats.record(Stage::SocketToWal, 0);
-        assert_eq!(stats.max_nanos.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.extremes.max_nanos.load(Ordering::Relaxed), 0);
         stats.record(Stage::SocketToWal, 500);
         stats.record(Stage::SocketToWal, 250);
         stats.record(Stage::SocketToWal, 500);
-        assert_eq!(stats.max_nanos.load(Ordering::Relaxed), 500);
+        assert_eq!(stats.extremes.max_nanos.load(Ordering::Relaxed), 500);
         stats.record_weighted(Stage::DrainMainTick, 120, 4);
-        assert_eq!(stats.max_nanos.load(Ordering::Relaxed), 500);
+        assert_eq!(stats.extremes.max_nanos.load(Ordering::Relaxed), 500);
         stats.record_weighted(Stage::DrainMainTick, 900, 2);
-        assert_eq!(stats.max_nanos.load(Ordering::Relaxed), 900);
+        assert_eq!(stats.extremes.max_nanos.load(Ordering::Relaxed), 900);
         // Zero weight must not move max_nanos even when nanos > current max.
         stats.record_weighted(Stage::DrainMainTick, 50_000, 0);
-        assert_eq!(stats.max_nanos.load(Ordering::Relaxed), 900);
+        assert_eq!(stats.extremes.max_nanos.load(Ordering::Relaxed), 900);
+    }
+
+    #[test]
+    fn test_wave45_stage_extremes_is_isolated_on_own_64_byte_cache_line() {
+        assert_eq!(std::mem::align_of::<StageExtremes>(), 64);
+        assert_eq!(std::mem::size_of::<StageExtremes>(), 64);
+        assert_eq!(std::mem::align_of::<StageStats>(), 64);
+        assert!(std::mem::size_of::<StageStats>().is_multiple_of(64));
+        let sum_line = std::mem::offset_of!(StageStats, sum_nanos) / 64;
+        let extremes_line = std::mem::offset_of!(StageStats, extremes) / 64;
+        assert_ne!(
+            sum_line, extremes_line,
+            "sum_nanos (line {sum_line}) and extremes (line {extremes_line}) must sit on disjoint 64-byte cache lines"
+        );
     }
 
     #[test]

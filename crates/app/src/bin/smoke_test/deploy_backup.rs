@@ -255,10 +255,47 @@ fn clean_head(repo: &Path, user: Option<&str>) -> Result<Option<String>> {
     Ok(Some(sha.to_string()))
 }
 
+/// Removes `path` only when `checked_metadata` confirms every path component
+/// is symlink-free and the leaf itself is a regular file (never a symlink,
+/// FIFO, or directory). Prevents root `finish_cut_off_reset` from unlinking
+/// outside an `ec2-user`-owned `.git` directory.
+fn remove_regular_git_file(path: &Path) {
+    if matches!(checked_metadata(path), Ok(Some(m)) if m.is_file()) {
+        let _ignored = fs::remove_file(path);
+    }
+}
+
+fn read_small_regular_nofollow(path: &Path, max_bytes: u64) -> Option<String> {
+    let meta = checked_metadata(path).ok()??;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(path)
+        .ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file()
+        || opened.len() > max_bytes
+        || (opened.dev(), opened.ino()) != (meta.dev(), meta.ino())
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
 /// Put back the revision a cut-off deploy was moving the clone away from. Any
 /// step that fails changes nothing for the caller: the clean check decides.
 fn finish_cut_off_reset(root: &Path, repo: &Path, user: Option<&str>) {
-    let Ok(sha) = fs::read_to_string(root.join(BACKUPS).join(SOURCE_RESET)) else {
+    let Some(sha) = read_small_regular_nofollow(&root.join(BACKUPS).join(SOURCE_RESET), 64) else {
         return;
     };
     if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -269,7 +306,7 @@ fn finish_cut_off_reset(root: &Path, repo: &Path, user: Option<&str>) {
     }
     // Deploys never overlap, so no other git process holds these.
     for lock in GIT_LOCKS {
-        let _ = fs::remove_file(repo.join(".git").join(lock));
+        remove_regular_git_file(&repo.join(".git").join(lock));
     }
     if clean_head(repo, user).is_ok() {
         return;
@@ -277,7 +314,7 @@ fn finish_cut_off_reset(root: &Path, repo: &Path, user: Option<&str>) {
     // git does not sync its index, so a power cut can leave it empty, and then
     // every git command that reads it fails. The resets below build a new one.
     if git(repo, user, &["ls-files", "--unmerged"]).is_err() {
-        let _ = fs::remove_file(repo.join(".git/index"));
+        remove_regular_git_file(&repo.join(".git/index"));
     }
     // The fetched revision first: files only it has are otherwise left over
     // as untracked. Nothing was fetched yet when this fails.
@@ -291,6 +328,28 @@ fn sync_folder(path: &Path) -> Result<()> {
     File::open(path)
         .and_then(|folder| folder.sync_all())
         .map_err(|_| failure("cannot persist backup record"))
+}
+
+/// Atomically writes `body` into a `0o600` temp file beside `path`, syncs the
+/// temp file, renames it over `path`, and syncs the parent folder.
+fn write_private_atomic(path: &Path, body: &[u8]) -> Result<()> {
+    let Some(parent) = path.parent() else {
+        return Err(failure("cannot persist backup record"));
+    };
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Err(failure("cannot persist backup record"));
+    };
+    let temp = parent.join(format!(".{name}.{}.tmp", std::process::id()));
+    let _ignored = fs::remove_file(&temp);
+    if let Err(err) = write_private(&temp, body) {
+        let _ignored = fs::remove_file(&temp);
+        return Err(err);
+    }
+    if fs::rename(&temp, path).is_err() {
+        let _ignored = fs::remove_file(&temp);
+        return Err(failure("cannot persist backup record"));
+    }
+    sync_folder(parent)
 }
 
 /// The deploy script is past its source reset (it stops at a failed one).
@@ -497,9 +556,7 @@ fn preserve(root: &Path, owner: u32, git_user: Option<&str>, nonce: &str) -> Res
         return Err(failure("snapshot directory sync failed"));
     }
     if let Some(sha) = &old_head {
-        let _ = fs::remove_file(parent.join(SOURCE_RESET));
-        write_private(&parent.join(SOURCE_RESET), sha.as_bytes())?;
-        sync_folder(&parent)?;
+        write_private_atomic(&parent.join(SOURCE_RESET), sha.as_bytes())?;
     }
     Ok(destination)
 }
@@ -943,6 +1000,62 @@ mod tests {
                 .0
                 .join("var/lib/tickvault-deploy-backups/fixture/COMPLETE")
                 .exists()
+        );
+    }
+
+    #[test]
+    fn test_wave45_git_lock_checked_metadata_and_atomic_source_reset() {
+        let fixture = Fixture::new();
+        let outside_dir = fixture.0.join("outside-dir");
+        fs::create_dir(&outside_dir).unwrap();
+        let victim = outside_dir.join("main.lock");
+        fs::write(&victim, b"precious").unwrap();
+
+        // Symlinked lock leaf is refused by remove_regular_git_file.
+        let dot_git = fixture.0.join("opt/tickvault/repo/.git");
+        fs::create_dir_all(&dot_git).unwrap();
+        let sym_lock = dot_git.join("index.lock");
+        std::os::unix::fs::symlink(&victim, &sym_lock).unwrap();
+        remove_regular_git_file(&sym_lock);
+        assert!(
+            sym_lock.symlink_metadata().is_ok(),
+            "symlink must not be unlinked"
+        );
+        assert_eq!(fs::read(&victim).unwrap(), b"precious");
+
+        // Symlinked parent directory (.git/refs/heads -> outside-dir) cannot unlink victim.
+        fs::create_dir_all(dot_git.join("refs")).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, dot_git.join("refs/heads")).unwrap();
+        remove_regular_git_file(&dot_git.join("refs/heads/main.lock"));
+        assert!(
+            victim.is_file(),
+            "victim behind symlinked parent must survive"
+        );
+
+        // Genuine regular lock file IS removed cleanly.
+        let regular_lock = dot_git.join("HEAD.lock");
+        fs::write(&regular_lock, b"").unwrap();
+        remove_regular_git_file(&regular_lock);
+        assert!(!regular_lock.exists());
+
+        // Atomic SOURCE_RESET write creates 0o600 file and replaces existing content cleanly.
+        let backups = fixture.0.join(BACKUPS);
+        fs::create_dir_all(&backups).unwrap();
+        let record = backups.join(SOURCE_RESET);
+        let sha1 = "a".repeat(40);
+        let sha2 = "b".repeat(40);
+        write_private_atomic(&record, sha1.as_bytes()).unwrap();
+        assert_eq!(fs::read_to_string(&record).unwrap(), sha1);
+        assert_eq!(fs::metadata(&record).unwrap().mode() & 0o777, 0o600);
+        write_private_atomic(&record, sha2.as_bytes()).unwrap();
+        assert_eq!(fs::read_to_string(&record).unwrap(), sha2);
+        assert!(
+            fs::read_dir(&backups).unwrap().all(|e| !e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")),
+            "no leftover temp files after atomic SOURCE_RESET"
         );
     }
 }

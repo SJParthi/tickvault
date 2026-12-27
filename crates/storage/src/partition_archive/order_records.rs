@@ -428,7 +428,7 @@ impl OrderRecords {
             .cold
             .get_to_path_capped(key, &path, cap)
             .await?;
-        let body = off_worker(|| std::fs::read(&path));
+        let body = off_worker(|| read_regular_file_capped(&path, cap));
         remove_temp_file(&path);
         body.with_context(|| format!("read the downloaded {key}"))
     }
@@ -757,7 +757,7 @@ impl OrderRecords {
         path: &Path,
     ) -> Result<QuarantinedFile> {
         let (bytes, (sha256_hex, sha_b64)) = off_worker(|| {
-            std::fs::read(path).map(|body| {
+            read_regular_file_capped(path, MAX_QUARANTINED_ORDER_FILE_BYTES).map(|body| {
                 let len = u64::try_from(body.len()).unwrap_or(u64::MAX);
                 (len, sha256_pair(&body))
             })
@@ -953,12 +953,55 @@ impl OrderRecords {
         let status = response.status();
         let body = super::read_body_capped(response).await?;
         anyhow::ensure!(
-            status.is_success(),
+            status.is_success()
+                && crate::depth_persistence::questdb_http_200_error_envelope(&body).is_none(),
             "QuestDB returned {status}: {}",
             capture_rest_error_body(&body)
         );
         Ok(body)
     }
+}
+
+/// Maximum quarantined order-record file size read whole into memory (64 MiB).
+const MAX_QUARANTINED_ORDER_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Reads a regular file safely (`O_NOFOLLOW | O_NONBLOCK`, `is_file()`, bounded byte cap).
+fn read_regular_file_capped(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to read non-regular file {}", path.display()),
+        ));
+    }
+    if meta.len() > cap {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "file {} size {} exceeds cap {cap}",
+                path.display(),
+                meta.len()
+            ),
+        ));
+    }
+    let mut body = Vec::new();
+    file.take(cap.saturating_add(1)).read_to_end(&mut body)?;
+    if u64::try_from(body.len()).unwrap_or(u64::MAX) > cap {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file {} grew past read cap {cap}", path.display()),
+        ));
+    }
+    Ok(body)
 }
 
 #[cfg(test)]

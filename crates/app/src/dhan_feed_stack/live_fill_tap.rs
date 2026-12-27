@@ -324,6 +324,7 @@ pub struct TapLink {
 /// walk ([`LiveFillTap::flush_wake`]), never per tick, so the drain makes at
 /// most one futex wake per frame while the tap is armed; see the module docs
 /// and the `live_fill/wake_edge` bench.
+#[repr(align(64))]
 #[derive(Debug, Default)]
 pub struct ChainWake {
     parked: AtomicBool,
@@ -375,11 +376,16 @@ impl ChainWake {
         }
     }
 
-    /// The thread's half: declares itself parked, re-checks `empty`, and
-    /// parks for at most `bound` while it is still true. Returns `true` when
-    /// the tap ended the wait (it cleared the flag), `false` when the bound
-    /// ran out or nothing was empty. O(1).
+    /// The thread's half: checks `empty` read-first before declaring itself
+    /// parked, re-checks `empty`, and parks for at most `bound` while it is
+    /// still true. Returns `true` when the tap ended the wait (it cleared the
+    /// flag), `false` when the bound ran out or nothing was empty. O(1).
     pub fn park_unless(&self, empty: impl Fn() -> bool, bound: std::time::Duration) -> bool {
+        // Read-first before publishing `parked = true`: if work is already
+        // queued, return without dirtying the cache line against `wake()`.
+        if !empty() {
+            return false;
+        }
         self.parked.store(true, Ordering::SeqCst);
         #[cfg(test)]
         std::thread::sleep(std::time::Duration::from_nanos(
@@ -390,8 +396,13 @@ impl ChainWake {
             self.parks_entered.fetch_add(1, Ordering::SeqCst);
             std::thread::park_timeout(bound);
         }
-        // Already `false` means the tap cleared it: it saw the thread parked.
-        !self.parked.swap(false, Ordering::Relaxed)
+        // Read-first before swapping: when the tap ended the park it already
+        // swapped `parked` to `false`, so a plain Acquire load avoids an
+        // unnecessary atomic RMW that steals the cache line back into Modified.
+        if !self.parked.load(Ordering::Acquire) {
+            return true;
+        }
+        !self.parked.swap(false, Ordering::AcqRel)
     }
 
     /// Whether the thread has declared itself parked (the next queued tick
@@ -1233,5 +1244,18 @@ mod tests {
             );
             proptest::prop_assert!(woken > 0, "the tap, not a timeout, woke the consumer");
         }
+    }
+
+    #[test]
+    fn test_wave45_chain_wake_align64_and_read_first_park_unless() {
+        assert_eq!(std::mem::align_of::<ChainWake>(), 64);
+        assert!(std::mem::size_of::<ChainWake>().is_multiple_of(64));
+
+        // Read-first entry: non-empty ring returns false without setting `parked`.
+        let wake = ChainWake::new();
+        wake.register_current_thread();
+        assert!(!wake.park_unless(|| false, std::time::Duration::from_secs(10)));
+        assert!(!wake.is_parked());
+        assert_eq!(wake.parks_entered(), 0);
     }
 }

@@ -1204,12 +1204,23 @@ fn redact_url_userinfo(url: &str) -> String {
     out
 }
 
+/// Hard byte ceiling on QuestDB SQL queries accepted by [`tool_questdb_sql`]
+/// before `sql_gate` scanning or GET URL encoding.
+pub const MAX_SQL_LEN: usize = 20_000;
+
 /// the retired reference implementation `tool_questdb_sql`, behind the
 /// operator console's read-only gate (2026-09-27): the text is refused
 /// before any connection unless `sql_gate::is_safe_sql` passes it, and
 /// SELECT/WITH carry a 1000-row cap. `query` in the reply is what the
 /// caller sent; `sent_query` is what reached the database.
 pub fn tool_questdb_sql(ctx: &Ctx, query: &str) -> Value {
+    if query.len() > MAX_SQL_LEN {
+        return json!({
+            "ok": false,
+            "query": legacy_slice_chars(query, 200),
+            "error": format!("query exceeds maximum length of {MAX_SQL_LEN} bytes"),
+        });
+    }
     if !crate::sql_gate::is_safe_sql(query) {
         return json!({"ok": false, "query": query, "error": QUESTDB_READ_ONLY_REFUSAL});
     }
@@ -1897,7 +1908,7 @@ fn resolve_app_log_source(
     default_date_used: bool,
 ) -> Option<AppLogSource> {
     let direct_file = config::pathlib_lexical(&log_dir.join(format!("app.{date}.log")));
-    if std::fs::symlink_metadata(&direct_file).is_ok() {
+    if std::fs::symlink_metadata(&direct_file).is_ok_and(|m| m.file_type().is_file()) {
         return Some(AppLogSource::Direct(direct_file));
     }
     if let Some((path, hour)) = latest_machine_app_log_with_hour(log_dir, date) {
@@ -1916,7 +1927,7 @@ fn resolve_app_log_source(
             });
         }
         let utc_direct_file = config::pathlib_lexical(&log_dir.join(format!("app.{utc_date}.log")));
-        if std::fs::symlink_metadata(&utc_direct_file).is_ok() {
+        if std::fs::symlink_metadata(&utc_direct_file).is_ok_and(|m| m.file_type().is_file()) {
             return Some(AppLogSource::Direct(utc_direct_file));
         }
     }
@@ -2516,11 +2527,10 @@ fn is_valid_aws_region(region: &str) -> bool {
 }
 
 enum CloudWatchPageError {
-    /// Request timed out because its per-page timeout was clamped to the
-    /// remaining cumulative pagination budget (`remaining < HTTP_DEFAULT_TIMEOUT`).
-    /// On `page > 0`, treated as graceful truncation (`Ok((buffer, true))`) so
-    /// already-buffered events are preserved instead of discarded.
-    BudgetClampedTimeout(Value),
+    /// Any CloudWatch page request or body-read timeout. On `page > 0`, treated
+    /// as graceful truncation (`Ok((buffer, true))`) so already-collected pages
+    /// are returned with `truncated = true` instead of discarded.
+    PageTimeout(Value),
     /// Hard transport, HTTP, or payload error (or any failure on `page == 0`).
     Fatal(Value),
 }
@@ -2558,12 +2568,10 @@ where
         }
         let parsed = match fetch_page(next_token.as_deref(), remaining) {
             Ok(parsed) => parsed,
-            Err(CloudWatchPageError::BudgetClampedTimeout(_)) if page > 0 => {
+            Err(CloudWatchPageError::PageTimeout(_)) if page > 0 => {
                 return Ok((buffer, true));
             }
-            Err(
-                CloudWatchPageError::BudgetClampedTimeout(err) | CloudWatchPageError::Fatal(err),
-            ) => {
+            Err(CloudWatchPageError::PageTimeout(err) | CloudWatchPageError::Fatal(err)) => {
                 return Err(err);
             }
         };
@@ -2793,7 +2801,6 @@ fn cloudwatch_via_sigv4(
         limit,
         CLOUDWATCH_PAGINATION_DEADLINE,
         |page_token, remaining| {
-            let budget_clamped = remaining < HTTP_DEFAULT_TIMEOUT;
             let page_timeout = HTTP_DEFAULT_TIMEOUT.min(remaining);
             let amz = AmzNow::from_utc(chrono::Utc::now());
             let (url, body, headers) = build_cloudwatch_sigv4_request_paged(
@@ -2829,8 +2836,8 @@ fn cloudwatch_via_sigv4(
                             legacy_slice_chars(&text, 300)
                         ),
                     });
-                    return if timed_out && budget_clamped {
-                        Err(CloudWatchPageError::BudgetClampedTimeout(err_json))
+                    return if timed_out {
+                        Err(CloudWatchPageError::PageTimeout(err_json))
                     } else {
                         Err(CloudWatchPageError::Fatal(err_json))
                     };
@@ -2877,10 +2884,10 @@ fn cloudwatch_via_sigv4(
                         "source": "cloudwatch_sigv4",
                         "log_group": group,
                         "region": region,
-                        "error": format!("cloudwatch response read failed: {io_err}"),
+                        "error": format_cloudwatch_io_error(&io_err, &known_secrets),
                     });
-                    return if timed_out && budget_clamped {
-                        Err(CloudWatchPageError::BudgetClampedTimeout(err_json))
+                    return if timed_out {
+                        Err(CloudWatchPageError::PageTimeout(err_json))
                     } else {
                         Err(CloudWatchPageError::Fatal(err_json))
                     };
@@ -2907,6 +2914,14 @@ fn cloudwatch_via_sigv4(
         "truncated": truncated,
         "events": events,
     })
+}
+
+fn format_cloudwatch_io_error(io_err: &std::io::Error, known_secrets: &[&str]) -> String {
+    let scrubbed = scrub_known_secrets(&io_err.to_string(), known_secrets);
+    format!(
+        "cloudwatch response read failed: {}",
+        legacy_slice_chars(&scrubbed, 300)
+    )
 }
 
 fn validate_cloudwatch_sigv4_payload(
@@ -6023,7 +6038,7 @@ mod failure_arm_tests {
                         "nextToken": "tok-2"
                     }))
                 } else {
-                    Err(CloudWatchPageError::BudgetClampedTimeout(
+                    Err(CloudWatchPageError::PageTimeout(
                         json!({"ok": false, "error": "clamped timeout"}),
                     ))
                 }
@@ -6038,7 +6053,7 @@ mod failure_arm_tests {
         // 1c) On `page == 0`, even a budget-clamped timeout still propagates Err (never empty ok=true).
         let page0_err =
             paginate_cloudwatch_pages_with_deadline(10, CLOUDWATCH_PAGINATION_DEADLINE, |_, _| {
-                Err(CloudWatchPageError::BudgetClampedTimeout(
+                Err(CloudWatchPageError::PageTimeout(
                     json!({"ok": false, "error": "page0 timeout"}),
                 ))
             })
@@ -6348,5 +6363,148 @@ mod failure_arm_tests {
             "hourly rollover exceeding 32 MiB actual bytes read must clamp and report truncated=true: {app_res}"
         );
         let _ = std::fs::remove_dir_all(&root3);
+    }
+
+    #[test]
+    fn test_wave45_mcp_nofollow_config_doctor_and_cloudwatch_partial_page_timeout() {
+        // 1. config::load_endpoints_config uses capped O_NOFOLLOW read (refuses symlinks and > cap).
+        let dir = std::env::temp_dir().join(format!("tv-mcp-w45-hardening-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let valid_cfg = dir.join("endpoints.toml");
+        std::fs::write(&valid_cfg, "active = \"aws-prod\"\n").unwrap();
+        assert_eq!(config::load_endpoints_config(&valid_cfg).active, "aws-prod");
+
+        let oversized_cfg = dir.join("oversized.toml");
+        let mut oversized = String::from("active = \"aws-prod\"\n# ");
+        oversized.push_str(&"x".repeat(config::ENDPOINTS_CONFIG_MAX_BYTES as usize + 16));
+        std::fs::write(&oversized_cfg, oversized).unwrap();
+        assert_eq!(
+            config::load_endpoints_config(&oversized_cfg).active,
+            "local",
+            "oversized endpoints config must fail closed to default"
+        );
+
+        #[cfg(unix)]
+        {
+            let link_cfg = dir.join("link-endpoints.toml");
+            std::os::unix::fs::symlink(&valid_cfg, &link_cfg).unwrap();
+            assert_eq!(
+                config::load_endpoints_config(&link_cfg).active,
+                "local",
+                "symlinked endpoints config must be refused via O_NOFOLLOW"
+            );
+
+            // Consistent symlink_metadata().is_file() in resolve_app_log_source.
+            let target_log = dir.join("real.log");
+            std::fs::write(&target_log, "line\n").unwrap();
+            let direct_link = dir.join("app.2026-12-27.log");
+            std::os::unix::fs::symlink(&target_log, &direct_link).unwrap();
+            assert!(
+                resolve_app_log_source(&dir, "2026-12-27", "2026-12-27", true).is_none(),
+                "symlinked app.YYYY-MM-DD.log must be ignored by symlink_metadata().is_file()"
+            );
+        }
+
+        // 2. doctor: fail-closed HEALTH_BODY_MAX_BYTES + 1 body cap & QuestDB SELECT 1 JSON check.
+        let at_cap = vec![b'a'; crate::doctor::HEALTH_BODY_MAX_BYTES as usize];
+        assert!(
+            crate::doctor::read_health_body_capped(
+                std::io::Cursor::new(at_cap),
+                crate::doctor::HEALTH_BODY_MAX_BYTES,
+            )
+            .is_some()
+        );
+        let over_cap = vec![b'a'; crate::doctor::HEALTH_BODY_MAX_BYTES as usize + 1];
+        assert!(
+            crate::doctor::read_health_body_capped(
+                std::io::Cursor::new(over_cap),
+                crate::doctor::HEALTH_BODY_MAX_BYTES,
+            )
+            .is_none(),
+            "health body exceeding HEALTH_BODY_MAX_BYTES must fail closed"
+        );
+        assert!(crate::doctor::questdb_select_one_body_is_ok(
+            r#"{"query":"SELECT 1","dataset":[[1]],"count":1}"#
+        ));
+        for bad in [
+            "<html>502 Bad Gateway</html>",
+            r#"{"error":"syntax error"}"#,
+            r#"{"dataset":[]}"#,
+            r#"{"dataset":[[0]]}"#,
+            "",
+        ] {
+            assert!(
+                !crate::doctor::questdb_select_one_body_is_ok(bad),
+                "QuestDB SELECT 1 validator must reject `{bad}`"
+            );
+        }
+
+        // 3. CloudWatch pagination: page > 0 PageTimeout preserves collected pages + truncated=true
+        //    instead of discarding everything; page == 0 still propagates Err.
+        let mut idx = 0usize;
+        let (partial_events, partial_truncated) =
+            paginate_cloudwatch_pages_with_deadline(10, CLOUDWATCH_PAGINATION_DEADLINE, |_, _| {
+                idx += 1;
+                if idx == 1 {
+                    Ok(json!({
+                        "events": [
+                            {"timestamp": 100, "logStreamName": "s", "message": "page0-a"},
+                            {"timestamp": 200, "logStreamName": "s", "message": "page0-b"}
+                        ],
+                        "nextToken": "tok-page-2"
+                    }))
+                } else {
+                    Err(CloudWatchPageError::PageTimeout(
+                        json!({"ok": false, "error": "page 1 timed out"}),
+                    ))
+                }
+            })
+            .expect("page > 0 timeout must preserve collected pages");
+        assert_eq!(idx, 2);
+        assert!(partial_truncated);
+        assert_eq!(partial_events.len(), 2);
+        assert_eq!(partial_events[0]["message"], json!("page0-a"));
+        assert_eq!(partial_events[1]["message"], json!("page0-b"));
+
+        let p0_err =
+            paginate_cloudwatch_pages_with_deadline(10, CLOUDWATCH_PAGINATION_DEADLINE, |_, _| {
+                Err(CloudWatchPageError::PageTimeout(
+                    json!({"ok": false, "error": "page 0 timed out"}),
+                ))
+            })
+            .unwrap_err();
+        assert_eq!(p0_err["ok"], json!(false));
+
+        // 4. CloudWatch io_err scrubbing before surfacing.
+        let secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+        let io_err = std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("read failed AKIAIOSFODNN7EXAMPLE secret={secret}"), // secret-scan-ignore: synthetic Wave 45 test fixture
+        );
+        let msg = format_cloudwatch_io_error(&io_err, &[secret]);
+        assert!(
+            !msg.contains(secret) && !msg.contains("AKIAIOSFODNN7EXAMPLE"), // secret-scan-ignore: synthetic Wave 45 test fixture
+            "io_err message must be scrubbed before surfacing: {msg}"
+        );
+
+        // 5. MAX_SQL_LEN = 20_000 enforced before scanning or connecting.
+        assert_eq!(MAX_SQL_LEN, 20_000);
+        let ctx = Ctx {
+            repo_root: dir.clone(),
+            cfg: config::EndpointsConfig::default(),
+        };
+        let huge_sql = format!("SELECT 1 -- {}", "a".repeat(MAX_SQL_LEN));
+        let sql_res = tool_questdb_sql(&ctx, &huge_sql);
+        assert_eq!(sql_res["ok"], json!(false));
+        assert!(
+            sql_res["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("20000")),
+            "oversized SQL must report MAX_SQL_LEN refusal: {sql_res}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

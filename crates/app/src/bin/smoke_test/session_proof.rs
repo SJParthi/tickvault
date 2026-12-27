@@ -11,10 +11,11 @@
 //! deploy, O(bytes of the files read): normally one day of hourly files, never
 //! more than [`MAX_FILES`], and nothing is opened after [`BUDGET`].
 use super::super::deploy_backup::checked_metadata;
-use super::super::restore_log::{APP_LOG, LOGS};
+use super::super::restore_log::{LOGS, is_app_log_name};
 use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike, Weekday};
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Read};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use tickvault_common::constants::{IST_UTC_OFFSET_SECONDS_I64, TICK_PERSIST_END_SECS_OF_DAY_IST};
@@ -30,6 +31,8 @@ const NEXT_START_MARGIN_SECS: i64 = 300;
 const MAX_FILES: usize = 48;
 /// Far above a real hour (5 to 10 MB).
 const MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
+/// Upper bound on an installed app binary scanned by [`is_build`].
+const MAX_BUILD_BYTES: u64 = 256 * 1024 * 1024;
 /// The caller kills the whole snapshot step at 120 s.
 const BUDGET: Duration = Duration::from_secs(20);
 
@@ -60,10 +63,31 @@ fn read_hour(path: &Path) -> Option<Hour> {
     if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
         return None;
     }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(path)
+        .ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file()
+        || opened.len() > MAX_FILE_BYTES
+        || (opened.dev(), opened.ino()) != (metadata.dev(), metadata.ino())
+    {
+        return None;
+    }
+    let mut reader = BufReader::new(file.take(MAX_FILE_BYTES.saturating_add(1)));
+    let mut buf = Vec::new();
     let mut hour = Hour::default();
-    for line in BufReader::new(File::open(path).ok()?).split(b'\n') {
-        let line = line.ok()?;
-        let line = String::from_utf8_lossy(&line);
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        if buf.last() == Some(&b'\n') {
+            buf.pop();
+        }
+        let line = String::from_utf8_lossy(&buf);
         let Some(at) = app_line_time(&line) else {
             continue;
         };
@@ -81,6 +105,9 @@ fn read_hour(path: &Path) -> Option<Hour> {
         } else if secs >= OPEN_SECS_OF_DAY && !matches!(at.weekday(), Weekday::Sat | Weekday::Sun) {
             hour.session = Some(at.date());
         }
+    }
+    if reader.into_inner().limit() == 0 {
+        return None;
     }
     Some(hour)
 }
@@ -103,7 +130,7 @@ fn full_session(root: &Path, skip_newest: bool) -> Option<(String, i64)> {
     let mut names: Vec<String> = fs::read_dir(&logs)
         .ok()?
         .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-        .filter(|name| name.starts_with(APP_LOG))
+        .filter(|name| is_app_log_name(name))
         .collect();
     names.sort_unstable_by(|a, b| b.cmp(a));
     let began = Instant::now();
@@ -151,17 +178,61 @@ fn full_session(root: &Path, skip_newest: bool) -> Option<(String, i64)> {
 
 /// The file is that exact build: the app carries its own 40-character name.
 pub(super) fn is_build(app: &Path, build: &str) -> bool {
-    build.len() == 40
-        && build
-            .bytes()
+    let needle = build.as_bytes();
+    if needle.len() != 40
+        || !needle
+            .iter()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        && fs::read(app)
-            .is_ok_and(|bytes| bytes.windows(build.len()).any(|w| w == build.as_bytes()))
+    {
+        return false;
+    }
+    let Ok(Some(meta)) = checked_metadata(app) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > MAX_BUILD_BYTES {
+        return false;
+    }
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(app)
+    else {
+        return false;
+    };
+    if !file
+        .metadata()
+        .is_ok_and(|now| now.is_file() && (now.dev(), now.ino()) == (meta.dev(), meta.ino()))
+    {
+        return false;
+    }
+    let mut reader = file.take(MAX_BUILD_BYTES);
+    let overlap = needle.len() - 1;
+    let mut window = vec![0_u8; 64 * 1024 + overlap];
+    let mut carry = 0_usize;
+    loop {
+        let Ok(n) = reader.read(&mut window[carry..]) else {
+            return false;
+        };
+        if n == 0 {
+            return false;
+        }
+        let filled = carry + n;
+        if window[..filled].windows(needle.len()).any(|w| w == needle) {
+            return true;
+        }
+        if filled > overlap {
+            window.copy_within(filled - overlap..filled, 0);
+            carry = overlap;
+        } else {
+            carry = filled;
+        }
+    }
 }
 
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use std::fs::File;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -367,5 +438,35 @@ pub(super) mod tests {
         }
         fs::remove_file(path).unwrap();
         assert!(!is_build(Path::new("/nonexistent"), A));
+    }
+
+    #[test]
+    fn test_wave45_session_proof_streaming_is_build_and_nofollow() {
+        let dir =
+            std::env::temp_dir().join(format!("tickvault-session-w45-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // SHA straddling the 64 KiB chunk boundary (bytes 65520..65560) must be found.
+        let mut blob = vec![0_u8; 65_520];
+        blob.extend_from_slice(A.as_bytes());
+        blob.extend_from_slice(&[0_u8; 1024]);
+        let bin = dir.join("tickvault");
+        fs::write(&bin, &blob).unwrap();
+        assert!(is_build(&bin, A));
+        assert!(!is_build(&bin, B));
+
+        // Symlinked binary and symlinked log file must both be refused.
+        let link_bin = dir.join("tickvault-link");
+        std::os::unix::fs::symlink(&bin, &link_bin).unwrap();
+        assert!(!is_build(&link_bin, A));
+
+        let real_log = dir.join("app.2026-12-28-10");
+        fs::write(&real_log, "").unwrap();
+        let link_log = dir.join("app.2026-12-28-11");
+        std::os::unix::fs::symlink(&real_log, &link_log).unwrap();
+        assert!(read_hour(&link_log).is_none());
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

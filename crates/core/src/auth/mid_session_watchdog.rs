@@ -336,6 +336,11 @@ async fn run_watchdog_loop(
                         // window retries after the cooldown; it must never
                         // page or burn the episode's single page.
                         let cooldown_skip = is_mint_cooldown_refusal(&rendered);
+                        // Wave 45: a TokenManager cooldown skip means NO mint
+                        // actually ran — preserve the per-episode attempt
+                        // counter and latch so the next cycle can retry once
+                        // the cooldown expires.
+                        rollback_cooldown_skip(&mut state, cooldown_skip);
                         error!(
                             code = ErrorCode::AuthGap05ForcedRemintTriggered.code_str(),
                             permanent,
@@ -841,6 +846,18 @@ fn apply_remint_decision(
     }
 }
 
+/// Wave 45: restores the per-episode mint attempt counter and retry-once latch
+/// when `force_renewal_since` returns a TokenManager-level mint-cooldown skip.
+/// Because no mint was actually issued, the episode's `REMINT_MAX_ATTEMPTS_PER_EPISODE`
+/// budget must not be decremented and the next cycle remains eligible once the
+/// cooldown expires.
+fn rollback_cooldown_skip(state: &mut WatchdogState, cooldown_skip: bool) {
+    if cooldown_skip {
+        state.remint_attempts_this_episode = state.remint_attempts_this_episode.saturating_sub(1);
+        state.remint_attempted_this_episode = false;
+    }
+}
+
 /// Returns true if the failure reason is a transient network error
 /// (laptop offline / DNS flap / Dhan socket reset) rather than a
 /// real Dhan-side auth or data-plan invalidation.
@@ -987,11 +1004,11 @@ enum Transition {
 
 fn evaluate_transition(state: &WatchdogState, outcome: CycleOutcome) -> Transition {
     match (state.currently_failing, outcome) {
-        (_, CycleOutcome::Transient) => Transition::NoOp,
         (false, CycleOutcome::RealAuthFail | CycleOutcome::RestSurfaceDegraded) => {
             Transition::FirstFailure
         }
         (true, CycleOutcome::Ok) => Transition::Recovery,
+        // Steady Ok, steady failure, and all Transient blips leave episode state unchanged.
         _ => Transition::NoOp,
     }
 }
@@ -2495,5 +2512,49 @@ mod tests {
             REMINT_MAX_ATTEMPTS_PER_EPISODE.saturating_add(1)
         ));
         assert!(remint_cap_reached(u32::MAX));
+    }
+
+    #[test]
+    fn test_wave45_watchdog_cooldown_skip_preserves_attempt_counters() {
+        let mut state = WatchdogState {
+            currently_failing: true,
+            consecutive_invalid: CONSECUTIVE_INVALID_REMINT_THRESHOLD,
+            remint_attempted_this_episode: false,
+            remint_attempts_this_episode: 1,
+            terminal_paged_this_episode: false,
+        };
+        let mut last_remint_at = None;
+        apply_remint_decision(&mut state, &mut last_remint_at, RemintDecision::Trigger);
+        assert_eq!(state.remint_attempts_this_episode, 2);
+        assert!(state.remint_attempted_this_episode);
+        assert!(last_remint_at.is_some());
+
+        // Non-cooldown failure must keep the incremented counter and latch.
+        rollback_cooldown_skip(&mut state, false);
+        assert_eq!(state.remint_attempts_this_episode, 2);
+        assert!(state.remint_attempted_this_episode);
+
+        // Cooldown skip means NO mint ran: restore counter and clear latch so
+        // the episode budget is preserved for the next post-cooldown cycle.
+        rollback_cooldown_skip(&mut state, true);
+        assert_eq!(state.remint_attempts_this_episode, 1);
+        assert!(!state.remint_attempted_this_episode);
+        assert!(last_remint_at.is_some());
+
+        // Saturating underflow safety when attempts == 0.
+        let mut zero_state = WatchdogState::default();
+        rollback_cooldown_skip(&mut zero_state, true);
+        assert_eq!(zero_state.remint_attempts_this_episode, 0);
+        assert!(!zero_state.remint_attempted_this_episode);
+
+        // Transient stays NoOp both when healthy and when failing (live mutant #16 killed).
+        assert_eq!(
+            evaluate_transition(&WatchdogState::default(), CycleOutcome::Transient),
+            Transition::NoOp
+        );
+        assert_eq!(
+            evaluate_transition(&state, CycleOutcome::Transient),
+            Transition::NoOp
+        );
     }
 }

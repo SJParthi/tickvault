@@ -29,10 +29,10 @@ fn shares(p: &PositionInfo) -> i64 {
     i64::from(p.net_lots).saturating_mul(i64::from(p.lot_size.max(1)))
 }
 
-/// The open positions of the book. O(positions touched today).
+/// The open positions of the book. O(open).
 pub(super) fn held_positions(risk: &RiskEngine) -> Vec<HeldPosition> {
     let mut held: Vec<HeldPosition> = risk
-        .position_keys()
+        .open_position_keys()
         .filter_map(|(security_id, segment)| {
             let p = risk.position_in_segment(security_id, segment)?;
             (p.net_lots != 0).then(|| HeldPosition {
@@ -127,9 +127,9 @@ fn write_forgotten(ctx: &RuntimeCtx, open: &[Forgotten], reason: &'static str) {
     send_rows(ctx.live_fill_events.as_ref(), rows);
 }
 
-/// The open positions of the book with their last mark.
+/// The open positions of the book with their last mark. O(open).
 pub(super) fn open_with_marks(risk: &RiskEngine) -> Vec<Forgotten> {
-    risk.position_keys()
+    risk.open_position_keys()
         .filter_map(|(id, segment)| {
             let p = *risk.position_in_segment(id, segment)?;
             (p.net_lots != 0).then(|| ((id, segment), p, risk.last_mark_in_segment(id, segment)))

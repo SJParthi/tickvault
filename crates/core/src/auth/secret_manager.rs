@@ -56,9 +56,9 @@ pub fn build_ssm_path(environment: &str, service: &str, secret_name: &str) -> St
 /// Validates an environment string. Only alphanumeric + hyphens allowed.
 fn validate_environment(env: &str) -> Result<String, ApplicationError> {
     if env.is_empty() || !env.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        let safe_env = sanitize_ssm_error_text(env);
         return Err(ApplicationError::Configuration(format!(
-            "ENVIRONMENT '{}' contains invalid characters (only alphanumeric and hyphen allowed)",
-            env
+            "ENVIRONMENT '{safe_env}' contains invalid characters (only alphanumeric and hyphen allowed)"
         )));
     }
 
@@ -181,19 +181,31 @@ pub async fn create_ssm_client_public() -> SsmClient {
 /// The AWS error code SSM answers for a parameter that does not exist.
 const SSM_PARAMETER_NOT_FOUND: &str = "ParameterNotFound";
 
+/// Scrubs credentials, query secrets, bare JWTs, SigV4/proxy headers, and
+/// control characters from SSM transport error details before logging or
+/// returning (without SQL-escaping normal punctuation).
+pub(crate) fn sanitize_ssm_error_text(raw: &str) -> String {
+    let redacted = tickvault_common::sanitize::redact_jwt_like(
+        &tickvault_common::sanitize::redact_url_params(raw),
+    );
+    tickvault_common::sanitize::sanitize_ilp_string(&redacted)
+}
+
 /// An SSM failure with its cause: the AWS error code when AWS answered
 /// (`AccessDeniedException`, `ThrottlingException`), else the chain of causes
 /// (timeout, DNS, TLS). `SdkError`'s own `Display` is only "service error".
 ///
 /// AWS's message and the raw response are left out on purpose: a refused
 /// write can quote the value it was given, and this path carries the token.
+/// Cause chains are additionally scrubbed through [`sanitize_ssm_error_text`]
+/// so transport/proxy/SigV4 errors never leak tokens or control sequences.
 pub(crate) fn ssm_failure_text<E, R>(err: &SdkError<E, R>) -> String
 where
     E: ProvideErrorMetadata + std::error::Error + 'static,
     R: std::fmt::Debug,
 {
     if let Some(aws_code) = err.code() {
-        return format!("{err}: {aws_code}");
+        return sanitize_ssm_error_text(&format!("{err}: {aws_code}"));
     }
     let mut text = err.to_string();
     let mut cause = std::error::Error::source(err);
@@ -202,7 +214,7 @@ where
         text.push_str(&inner.to_string());
         cause = inner.source();
     }
-    text
+    sanitize_ssm_error_text(&text)
 }
 
 /// Why one SSM read failed, kept typed so a caller can tell "there is no such
@@ -379,7 +391,8 @@ pub async fn fetch_dhan_access_token() -> Result<SecretString, ApplicationError>
                 return Err(err);
             }
             Err(err) => {
-                warn!(attempt, error = %err, "shared Dhan token read failed, retrying");
+                let safe_err = sanitize_ssm_error_text(&err.to_string());
+                warn!(attempt, error = %safe_err, "shared Dhan token read failed, retrying");
                 let wait_secs = SHARED_TOKEN_READ_RETRY_STEP_SECS.saturating_mul(attempt.into());
                 tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
                 attempt = attempt.saturating_add(1);
@@ -2044,5 +2057,72 @@ mod tests {
         assert!(
             SSM_OPERATION_TIMEOUT_SECS < crate::instance_lock::INSTANCE_LOCK_RENEW_TIMEOUT_SECS
         );
+    }
+
+    #[test]
+    fn test_wave45_ssm_failure_text_scrubs_secrets_and_sigv4() {
+        let bare_jwt =
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig_secret_99"; // secret-scan-ignore: synthetic Wave 45 test fixture
+        let leak_err: SdkError<aws_sdk_ssm::error::ErrorMetadata, &str> =
+            SdkError::timeout_error(std::io::Error::other(format!(
+                "can't reach proxy; retry --fast {bare_jwt} access_token=\"tok_secret_99\" Proxy-Authorization: Basic c2VjcmV0 AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261227/ap-south-1/ssm/aws4_request, SignedHeaders=host, Signature=deadbeef01234567" // secret-scan-ignore: synthetic Wave 45 test fixture
+            )));
+        let text = ssm_failure_text(&leak_err);
+        assert!(
+            !text.contains("c2VjcmV0"),
+            "proxy auth must be scrubbed: {text}"
+        );
+        assert!(
+            !text.contains("AKIAIOSFODNN7EXAMPLE"), // secret-scan-ignore: synthetic Wave 45 test fixture
+            "SigV4 credential must be scrubbed: {text}"
+        );
+        assert!(
+            !text.contains("deadbeef01234567"),
+            "SigV4 signature must be scrubbed: {text}"
+        );
+        assert!(
+            !text.contains("tok_secret_99"),
+            "access_token must be scrubbed: {text}"
+        );
+        assert!(
+            !text.contains("sig_secret_99") && text.contains("[REDACTED-JWT]"),
+            "bare JWT must be scrubbed: {text}"
+        );
+        assert!(
+            text.contains("can't reach proxy; retry --fast"),
+            "normal diagnostic punctuation must not be SQL-mangled: {text}"
+        );
+
+        let env_err = validate_environment("prod?access_token=env_secret_77")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !env_err.contains("env_secret_77"),
+            "invalid env error must scrub secrets: {env_err}"
+        );
+        assert!(env_err.contains("invalid characters"));
+    }
+
+    #[test]
+    fn test_sanitize_ssm_error_text_wave45() {
+        let bare_jwt =
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.ssm_jwt_tail_45"; // secret-scan-ignore: synthetic Wave 45 test fixture
+        let raw = format!("can't read param; code --retry\r\n\u{202e}token=ssm_tok_45 {bare_jwt}");
+        let scrubbed = sanitize_ssm_error_text(&raw);
+        assert!(
+            scrubbed.contains("can't read param; code --retry"),
+            "quotes, semicolons, and dashes must be preserved: {scrubbed}"
+        );
+        assert!(
+            !scrubbed.contains("can''t"),
+            "must not SQL-double quotes: {scrubbed}"
+        );
+        assert!(
+            !scrubbed.contains('\r') && !scrubbed.contains('\n') && !scrubbed.contains('\u{202e}')
+        );
+        assert!(!scrubbed.contains("ssm_tok_45"), "{scrubbed}");
+        assert!(!scrubbed.contains("ssm_jwt_tail_45"), "{scrubbed}");
+        assert!(scrubbed.contains("[REDACTED]"), "{scrubbed}");
+        assert!(scrubbed.contains("[REDACTED-JWT]"), "{scrubbed}");
     }
 }

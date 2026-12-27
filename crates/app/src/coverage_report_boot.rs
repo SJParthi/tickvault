@@ -290,6 +290,31 @@ async fn read_packets(questdb: &QuestDbConfig, day: NaiveDate) -> Option<HashSet
     Some(all)
 }
 
+/// Hard cap on a single QuestDB `/exec` HTTP response body for coverage reads (32 MiB).
+pub const COVERAGE_QUERY_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Hard cap on a local spot-universe mapping artifact read by `read_spot_list` (32 MiB).
+pub const SPOT_LIST_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+async fn read_response_body_capped(
+    mut answer: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, String> {
+    if answer
+        .content_length()
+        .is_some_and(|n| n > max_bytes as u64)
+    {
+        return Err(format!("body exceeds {max_bytes}-byte cap"));
+    }
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = answer.chunk().await.map_err(|e| format!("body: {e}"))? {
+        if !crate::rest_candle_fold::accumulate_capped(&mut body, &chunk, max_bytes) {
+            return Err(format!("body exceeds {max_bytes}-byte cap"));
+        }
+    }
+    String::from_utf8(body).map_err(|e| format!("body utf-8: {e}"))
+}
+
 async fn query(questdb: &QuestDbConfig, sql: &str) -> Result<String, String> {
     let client = tickvault_storage::http_client::build_probe_client(QUERY_TIMEOUT_SECS)
         .map_err(|e| format!("client: {e}"))?;
@@ -304,7 +329,7 @@ async fn query(questdb: &QuestDbConfig, sql: &str) -> Result<String, String> {
         if !answer.status().is_success() {
             return Err(format!("status {}", answer.status()));
         }
-        answer.text().await.map_err(|e| format!("body: {e}"))
+        read_response_body_capped(answer, COVERAGE_QUERY_MAX_BODY_BYTES).await
     };
     tokio::time::timeout(Duration::from_secs(QUERY_TIMEOUT_SECS), read)
         .await
@@ -352,10 +377,42 @@ fn spot_list_paths(cfg: &DhanUniverseConfig, date: &str) -> Vec<PathBuf> {
     paths
 }
 
+/// Reads a regular file without following symlinks or blocking on FIFOs,
+/// failing closed when the file exceeds `max_bytes`.
+fn read_regular_file_nofollow_capped(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(
+            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+        );
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds size cap",
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 /// The first of `paths` that reads as a list with something in it. Blocking.
 fn read_spot_list(paths: &[PathBuf]) -> Option<Vec<SpotName>> {
     paths.iter().find_map(|path| {
-        let body = std::fs::read_to_string(path).ok()?;
+        let body = read_regular_file_nofollow_capped(path, SPOT_LIST_MAX_BYTES).ok()?;
         let rows = crate::dhan_live_universe::parse_mapping_artifact(&body).ok()?;
         (!rows.is_empty()).then(|| {
             rows.into_iter()
@@ -474,6 +531,14 @@ pub fn spawn_coverage_report(config: &ApplicationConfig, calendar: &Arc<TradingC
     );
 }
 
+/// Whether `day` is a regular full NSE trading day eligible for the coverage
+/// report: excludes weekends, holidays, and any Muhurat session (including a
+/// weekday Muhurat date even if not listed in `nse_holidays`). Pure, O(1).
+#[must_use]
+pub fn should_run_coverage_report_on_day(calendar: &TradingCalendar, day: NaiveDate) -> bool {
+    calendar.is_trading_day(day) && !calendar.is_muhurat_trading_day(day)
+}
+
 /// [`spawn_coverage_report`] with the clock passed in, so a test can fix the
 /// day.
 // TEST-EXEMPT: tokio::spawn wrapper; driven on a fixed clock by tests/cov_coverage_report_spawn.rs.
@@ -492,7 +557,7 @@ where
             let now_ist = now_utc_nanos().saturating_add(IST_UTC_OFFSET_NANOS);
             let day = chrono::DateTime::from_timestamp(now_ist.div_euclid(NANOS_PER_SEC), 0)
                 .map(|at| at.date_naive())
-                .filter(|day| calendar.is_trading_day(*day));
+                .filter(|day| should_run_coverage_report_on_day(&calendar, *day));
             if let Some(day) = day {
                 let marker_done = tokio::task::spawn_blocking(move || {
                     crate::daily_task_marker::daily_marker_exists(MARKER_TASK, day)
@@ -731,3 +796,206 @@ async fn save_rows(
 #[cfg(test)]
 #[path = "coverage_report_boot_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wave45_tests {
+    use super::*;
+    use tickvault_common::config::{MuhuratTradingEntry, NseHolidayEntry, TradingConfig};
+
+    #[test]
+    fn test_wave45_coverage_report_weekday_muhurat_skip_parity() {
+        let regular_wed = NaiveDate::from_ymd_opt(2026, 11, 11).expect("wed");
+        let weekday_muhurat = NaiveDate::from_ymd_opt(2026, 11, 12).expect("thu");
+        let holiday_fri = NaiveDate::from_ymd_opt(2026, 11, 13).expect("fri");
+        let sunday = NaiveDate::from_ymd_opt(2026, 11, 8).expect("sun");
+        let calendar = TradingCalendar::from_config(&TradingConfig {
+            market_open_time: "09:15:00".to_owned(),
+            market_close_time: "15:30:00".to_owned(),
+            order_cutoff_time: "15:29:00".to_owned(),
+            data_collection_start: "09:00:00".to_owned(),
+            data_collection_end: "16:00:00".to_owned(),
+            timezone: "Asia/Kolkata".to_owned(),
+            max_orders_per_second: 10,
+            nse_holidays: vec![NseHolidayEntry {
+                date: holiday_fri.to_string(),
+                name: "Holiday".to_owned(),
+            }],
+            muhurat_trading_dates: vec![MuhuratTradingEntry {
+                date: weekday_muhurat.to_string(),
+                name: "Weekday Muhurat".to_owned(),
+                ..Default::default()
+            }],
+            nse_mock_trading_dates: Vec::new(),
+        })
+        .expect("calendar");
+
+        // Weekday Muhurat is NOT in nse_holidays, so is_trading_day is true,
+        // yet coverage report MUST skip it for Muhurat parity.
+        assert!(calendar.is_trading_day(weekday_muhurat));
+        assert!(calendar.is_muhurat_trading_day(weekday_muhurat));
+        assert!(!should_run_coverage_report_on_day(
+            &calendar,
+            weekday_muhurat
+        ));
+        assert!(should_run_coverage_report_on_day(&calendar, regular_wed));
+        assert!(!should_run_coverage_report_on_day(&calendar, holiday_fri));
+        assert!(!should_run_coverage_report_on_day(&calendar, sunday));
+    }
+
+    #[test]
+    fn test_should_run_coverage_report_on_day_handles_weekends_and_muhurat() {
+        let saturday = NaiveDate::from_ymd_opt(2026, 11, 7).expect("sat");
+        let sunday = NaiveDate::from_ymd_opt(2026, 11, 8).expect("sun");
+        let regular_mon = NaiveDate::from_ymd_opt(2026, 11, 9).expect("mon");
+        let holiday_tue = NaiveDate::from_ymd_opt(2026, 11, 10).expect("tue");
+        let muhurat_wed = NaiveDate::from_ymd_opt(2026, 11, 11).expect("wed");
+        let calendar = TradingCalendar::from_config(&TradingConfig {
+            market_open_time: "09:15:00".to_owned(),
+            market_close_time: "15:30:00".to_owned(),
+            order_cutoff_time: "15:29:00".to_owned(),
+            data_collection_start: "09:00:00".to_owned(),
+            data_collection_end: "16:00:00".to_owned(),
+            timezone: "Asia/Kolkata".to_owned(),
+            max_orders_per_second: 10,
+            nse_holidays: vec![NseHolidayEntry {
+                date: holiday_tue.to_string(),
+                name: "Holiday".to_owned(),
+            }],
+            muhurat_trading_dates: vec![MuhuratTradingEntry {
+                date: muhurat_wed.to_string(),
+                name: "Muhurat".to_owned(),
+                ..Default::default()
+            }],
+            nse_mock_trading_dates: Vec::new(),
+        })
+        .expect("calendar");
+
+        assert!(!should_run_coverage_report_on_day(&calendar, saturday));
+        assert!(!should_run_coverage_report_on_day(&calendar, sunday));
+        assert!(should_run_coverage_report_on_day(&calendar, regular_mon));
+        assert!(!should_run_coverage_report_on_day(&calendar, holiday_tue));
+        assert!(!should_run_coverage_report_on_day(&calendar, muhurat_wed));
+    }
+
+    #[test]
+    fn test_wave45_read_spot_list_enforces_nofollow_and_cap() {
+        assert_eq!(SPOT_LIST_MAX_BYTES, 32 * 1024 * 1024);
+        let dir = std::env::temp_dir().join(format!(
+            "tv-w45-cov-spot-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+
+        let real = dir.join("real.json");
+        let payload =
+            r#"{"mappings":[{"security_id":2885,"exchange_segment":1,"symbol":"RELIANCE"}]}"#;
+        std::fs::write(&real, payload).expect("write real");
+
+        // Capped reader accepts exact cap and rejects cap - 1.
+        let ok = read_regular_file_nofollow_capped(&real, payload.len()).expect("exact cap");
+        assert_eq!(ok, payload);
+        let too_big = read_regular_file_nofollow_capped(&real, payload.len() - 1);
+        assert!(too_big.is_err(), "file over cap must fail closed");
+
+        // Rejects directory (not a regular file).
+        assert!(read_regular_file_nofollow_capped(&dir, 1024).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.json");
+            std::os::unix::fs::symlink(&real, &link).expect("symlink");
+            assert!(
+                read_regular_file_nofollow_capped(&link, SPOT_LIST_MAX_BYTES).is_err(),
+                "O_NOFOLLOW must refuse symlinks"
+            );
+            assert!(
+                read_spot_list(std::slice::from_ref(&link)).is_none(),
+                "read_spot_list must ignore symlinked spot list"
+            );
+            let fallback = read_spot_list(&[link, real.clone()]).expect("falls back to real");
+            assert_eq!(fallback.len(), 1);
+            assert_eq!(fallback[0].key, (2_885, 1));
+        }
+
+        let _cleanup = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_wave45_coverage_query_enforces_32mib_streaming_cap() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        assert_eq!(COVERAGE_QUERY_MAX_BODY_BYTES, 32 * 1024 * 1024);
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client");
+
+        for send_content_length in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut req = [0u8; 1024];
+                    if sock.read(&mut req).await.is_ok() {
+                        let body = vec![b'a'; 129];
+                        let hdr = if send_content_length {
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            )
+                        } else {
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_owned()
+                        };
+                        if sock.write_all(hdr.as_bytes()).await.is_ok() {
+                            let _ignored = sock.write_all(&body).await;
+                        }
+                    }
+                }
+            });
+            let resp = client
+                .get(format!("http://127.0.0.1:{port}/exec"))
+                .send()
+                .await
+                .expect("response");
+            let err = read_response_body_capped(resp, 128)
+                .await
+                .expect_err("body over cap must fail closed");
+            assert!(
+                err.contains("exceeds 128-byte cap"),
+                "send_content_length={send_content_length}: {err}"
+            );
+        }
+
+        // Exact-cap body succeeds.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req = [0u8; 1024];
+                if sock.read(&mut req).await.is_ok() {
+                    let body = br#"{"dataset":[]}"#;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    if sock.write_all(hdr.as_bytes()).await.is_ok() {
+                        let _ignored = sock.write_all(body).await;
+                    }
+                }
+            }
+        });
+        let resp = client
+            .get(format!("http://127.0.0.1:{port}/exec"))
+            .send()
+            .await
+            .expect("response");
+        let body = read_response_body_capped(resp, 14)
+            .await
+            .expect("exact-cap body must succeed");
+        assert_eq!(body, r#"{"dataset":[]}"#);
+    }
+}

@@ -778,7 +778,14 @@ fn ist_date_filename(now_unix_secs: i64) -> String {
 /// sub-directory) survive a power cut. Cold: once per created file, off any
 /// append lock.
 pub(crate) fn sync_directory(dir: &Path) -> std::io::Result<()> {
-    File::open(dir)?.sync_all()
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_NONBLOCK);
+    }
+    opts.open(dir)?.sync_all()
 }
 
 pub(crate) fn ist_day_number(now_unix_secs: i64) -> i64 {
@@ -1350,15 +1357,27 @@ impl SealSpillWriter {
         }
         std::fs::create_dir_all(&self.spill_dir)
             .with_context(|| format!("failed to create spill dir {:?}", self.spill_dir))?;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = opts
             .open(path)
             .with_context(|| format!("failed to open spill file {path:?}"))?;
+        let meta = file
+            .metadata()
+            .with_context(|| format!("failed to stat spill file {path:?}"))?;
+        anyhow::ensure!(
+            meta.file_type().is_file(),
+            "refusing to append seal spill to non-regular file {path:?}"
+        );
         // An empty file was (almost always) just created, so its directory
         // entry must reach the device too. A false positive costs one extra
         // directory sync. Once per open (once per IST day), never per seal.
-        if file.metadata().map_or(true, |meta| meta.len() == 0) {
+        if meta.len() == 0 {
             self.dir_unsynced.store(true, Ordering::Relaxed);
         }
         Ok(file)
@@ -2278,20 +2297,56 @@ impl SealSpillWriter {
     /// Returns an empty `Vec` if the spill file does not exist
     /// (the happy path on a fresh boot).
     pub fn read_all(&self, now_unix_secs: i64) -> Result<Vec<SerializedSeal>> {
+        const MAX_SEAL_SPILL_READ_ALL_BYTES: u64 = 256 * 1024 * 1024;
         let path = self.spill_path(now_unix_secs);
-        if !path.exists() {
-            return Ok(Vec::new());
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
-        let file = std::fs::File::open(&path)
-            .with_context(|| format!("failed to open spill file {path:?}"))?;
+        let file = match opts.open(&path) {
+            Ok(file) => file,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(Vec::new());
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to open spill file {path:?}"));
+            }
+        };
+        let meta = file
+            .metadata()
+            .with_context(|| format!("failed to stat spill file {path:?}"))?;
+        anyhow::ensure!(
+            meta.file_type().is_file(),
+            "refusing to read non-regular seal spill file {path:?}"
+        );
+        anyhow::ensure!(
+            meta.len() <= MAX_SEAL_SPILL_READ_ALL_BYTES,
+            "seal spill file {path:?} size {} exceeds bounded read_all cap {MAX_SEAL_SPILL_READ_ALL_BYTES}",
+            meta.len()
+        );
         let mut reader = BufReader::new(file);
         let mut all = Vec::new();
         let mut legacy_refused: usize = 0;
         let mut checksum_refused: usize = 0;
+        let mut bytes_read: u64 = 0;
+        let record_bytes = u64::try_from(SEAL_SPILL_RECORD_SIZE).unwrap_or(u64::MAX);
         let mut buf = [0u8; SEAL_SPILL_RECORD_SIZE];
         loop {
             match read_full_record(&mut reader, &mut buf) {
                 Ok(true) => {
+                    bytes_read = bytes_read.saturating_add(record_bytes);
+                    anyhow::ensure!(
+                        bytes_read <= MAX_SEAL_SPILL_READ_ALL_BYTES,
+                        "seal spill file {path:?} grew past bounded read_all cap {MAX_SEAL_SPILL_READ_ALL_BYTES}"
+                    );
                     // Format-version gate. Byte 7 is the record's
                     // `SEAL_SPILL_FORMAT_VERSION`, and ANY value other than the live
                     // constant is refused — never partially recovered. `!=`, not `<` (2026-09-22):

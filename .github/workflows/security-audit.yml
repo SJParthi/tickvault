@@ -15,6 +15,10 @@ on:
     - cron: "0 6 * * 1"
   workflow_dispatch: # Allow manual trigger
 
+concurrency:
+  group: security-audit
+  cancel-in-progress: false
+
 permissions:
   contents: read
 

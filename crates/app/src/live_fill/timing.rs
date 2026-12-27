@@ -134,36 +134,182 @@ pub fn bar_in_session(bucket_open_secs: i64, bucket_end_secs: i64) -> bool {
 /// fill windows closing after the strategy close still detect feed stalls.
 const FEED_WATCH_TAIL_SECS: i64 = FEED_WATCH_CLOSE_SOD - SESSION_CLOSE_SOD;
 
-/// Resolves `(open_sod, close_sod, feed_watch_close_sod)` from an optional
-/// special-day session `[start, end)`. Defaults to the regular session
-/// `(SESSION_OPEN_SOD, SESSION_CLOSE_SOD, FEED_WATCH_CLOSE_SOD)`. Pure, O(1).
-#[must_use]
-// TEST-EXEMPT: Wave 42 internal helper exercised by test_wave42_live_fill_special_and_muhurat_session_windows
-pub(crate) fn session_window_from_own(own_session: Option<(u32, u32)>) -> (i64, i64, i64) {
-    match own_session {
-        Some((start, end)) if start < end => {
-            let open_sod = i64::from(start);
-            let close_sod = i64::from(end).min(SECS_PER_DAY);
-            let feed_close_sod = close_sod
-                .saturating_add(FEED_WATCH_TAIL_SECS)
-                .min(SECS_PER_DAY);
-            (open_sod, close_sod, feed_close_sod)
-        }
-        _ => (SESSION_OPEN_SOD, SESSION_CLOSE_SOD, FEED_WATCH_CLOSE_SOD),
-    }
+/// Active trading session windows for one IST day: up to two disjoint
+/// `(open_sod, close_sod, feed_watch_close_sod)` legs.
+///
+/// - Ordinary day: `first = (09:15, 15:30, 15:45)`, `second = None`.
+/// - Single special/Muhurat day: `first = (start, end, min(end + 15m, 86_400))`, `second = None`.
+/// - 2-part drill day (`own = Some((s, e))`, `pause = Some((from, to))`):
+///   `first = (s, from, from)` (no feed-watch tail into the break) and
+///   `second = Some((to, e, min(e + 15m, 86_400)))`.
+/// - Dual-session weekday + Muhurat (`own = None`, `extra_muhurat = Some((ms, me))`):
+///   both the regular session and the Muhurat session are active with no gap watch
+///   bleeding across the dead inter-session break.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DaySessionSchedule {
+    pub(crate) first: (i64, i64, i64),
+    pub(crate) second: Option<(i64, i64, i64)>,
 }
 
-/// Resolves the active IST day's `(open_sod, close_sod, feed_watch_close_sod)`
-/// from the installed calendar (`own_session_on_ist_day`), defaulting to the
-/// regular 09:15–15:30 session (and 15:45 feed watch). Called once at chain
-/// build and once per IST day roll. O(1).
-#[must_use]
-// TEST-EXEMPT: Wave 42 internal helper exercised by test_wave42_live_fill_special_and_muhurat_session_windows
-pub(crate) fn session_window_for_day(ist_day: i64) -> (i64, i64, i64) {
-    let own = u32::try_from(ist_day)
-        .ok()
-        .and_then(tickvault_common::market_hours::own_session_on_ist_day);
-    session_window_from_own(own)
+impl DaySessionSchedule {
+    /// Builds a schedule from explicit calendar components. Pure, O(1).
+    #[must_use]
+    pub(super) fn from_calendar_parts(
+        own: Option<(u32, u32)>,
+        pause: Option<(u32, u32)>,
+        extra_muhurat: Option<(u32, u32)>,
+    ) -> Self {
+        if let Some((start, end)) = own
+            && start < end
+        {
+            let s = i64::from(start);
+            let e = i64::from(end).min(SECS_PER_DAY);
+            let e_feed = e.saturating_add(FEED_WATCH_TAIL_SECS).min(SECS_PER_DAY);
+            if let Some((pf, pt)) = pause
+                && s < i64::from(pf)
+                && pf < pt
+                && i64::from(pt) < e
+            {
+                return Self {
+                    first: (s, i64::from(pf), i64::from(pf)),
+                    second: Some((i64::from(pt), e, e_feed)),
+                };
+            }
+            return Self {
+                first: (s, e, e_feed),
+                second: None,
+            };
+        }
+        if let Some((ms, me)) = extra_muhurat
+            && ms < me
+        {
+            let ms = i64::from(ms);
+            let me = i64::from(me).min(SECS_PER_DAY);
+            let me_feed = me.saturating_add(FEED_WATCH_TAIL_SECS).min(SECS_PER_DAY);
+            if me <= SESSION_OPEN_SOD {
+                return Self {
+                    first: (ms, me, me),
+                    second: Some((SESSION_OPEN_SOD, SESSION_CLOSE_SOD, FEED_WATCH_CLOSE_SOD)),
+                };
+            }
+            if ms >= SESSION_CLOSE_SOD {
+                return Self {
+                    first: (
+                        SESSION_OPEN_SOD,
+                        SESSION_CLOSE_SOD,
+                        FEED_WATCH_CLOSE_SOD.min(ms),
+                    ),
+                    second: Some((ms, me, me_feed)),
+                };
+            }
+            let open = SESSION_OPEN_SOD.min(ms);
+            let close = SESSION_CLOSE_SOD.max(me);
+            let feed_close = close.saturating_add(FEED_WATCH_TAIL_SECS).min(SECS_PER_DAY);
+            return Self {
+                first: (open, close, feed_close),
+                second: None,
+            };
+        }
+        Self {
+            first: (SESSION_OPEN_SOD, SESSION_CLOSE_SOD, FEED_WATCH_CLOSE_SOD),
+            second: None,
+        }
+    }
+
+    /// Resolves today's schedule from the installed calendar. Cold: once per
+    /// chain build and once per IST day roll. O(1).
+    #[must_use]
+    pub(crate) fn for_day(ist_day: i64) -> Self {
+        let day_u32 = u32::try_from(ist_day).ok();
+        let own = day_u32.and_then(tickvault_common::market_hours::own_session_on_ist_day);
+        let pause = day_u32.and_then(tickvault_common::market_hours::own_session_break_on_ist_day);
+        let extra_muhurat = if own.is_none() {
+            tickvault_storage::ltt_correction::ist_day_date(ist_day)
+                .and_then(tickvault_common::market_hours::installed_muhurat_session_secs)
+        } else {
+            None
+        };
+        Self::from_calendar_parts(own, pause, extra_muhurat)
+    }
+
+    /// Primary session open (seconds of day). O(1).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn first_open_sod(&self) -> i64 {
+        self.first.0
+    }
+
+    /// Whether a bar lies wholly inside any active trading leg of the day. O(1).
+    #[inline]
+    #[must_use]
+    pub(crate) fn bar_in_session(&self, bucket_open_secs: i64, bucket_end_secs: i64) -> bool {
+        bar_in_window(
+            bucket_open_secs,
+            bucket_end_secs,
+            self.first.0,
+            self.first.1,
+        ) || self
+            .second
+            .is_some_and(|(o, c, _)| bar_in_window(bucket_open_secs, bucket_end_secs, o, c))
+    }
+
+    /// The active `[open_sod, feed_watch_close_sod)` window containing `sod`,
+    /// or `None` outside trading hours (including inside a 2-part drill break
+    /// or inter-session Muhurat pause). O(1).
+    #[inline]
+    #[must_use]
+    pub(super) fn feed_watch_window_at(&self, sod: i64) -> Option<(i64, i64)> {
+        if (self.first.0..self.first.2).contains(&sod) {
+            return Some((self.first.0, self.first.2));
+        }
+        if let Some((o, _, fc)) = self.second
+            && (o..fc).contains(&sod)
+        {
+            return Some((o, fc));
+        }
+        None
+    }
+
+    /// The active `[open_sod, close_sod)` strategy session leg containing `sod`,
+    /// or `None` outside active legs. O(1).
+    #[inline]
+    #[must_use]
+    pub(super) fn session_window_at(&self, sod: i64) -> Option<(i64, i64)> {
+        if (self.first.0..self.first.1).contains(&sod) {
+            return Some((self.first.0, self.first.1));
+        }
+        if let Some((o, c, _)) = self.second
+            && (o..c).contains(&sod)
+        {
+            return Some((o, c));
+        }
+        None
+    }
+
+    /// Active leg open (seconds of day) for a tick at `sod`. O(1).
+    #[inline]
+    #[must_use]
+    pub(super) fn active_open_sod_at(&self, sod: i64) -> i64 {
+        if let Some((o, _, _)) = self.second
+            && sod >= o
+        {
+            return o;
+        }
+        self.first.0
+    }
+
+    /// Whether `[lo, hi]` (IST epoch seconds) overlaps any active strategy leg
+    /// on the day starting at `midnight`. O(1).
+    #[inline]
+    #[must_use]
+    pub(crate) fn overlaps_session(&self, lo: i64, hi: i64, midnight: i64) -> bool {
+        let overlaps_first = hi >= midnight.saturating_add(self.first.0)
+            && lo < midnight.saturating_add(self.first.1);
+        overlaps_first
+            || self.second.is_some_and(|(o, c, _)| {
+                hi >= midnight.saturating_add(o) && lo < midnight.saturating_add(c)
+            })
+    }
 }
 
 /// The candle book's clock (see the module docs).
@@ -173,6 +319,8 @@ pub struct BookClock {
     open_wait_ns: i64,
     /// Session open (seconds of day) that identifies opening bars.
     open_sod: i64,
+    /// Optional second leg open (2-part drill Part 2 or dual-session Muhurat).
+    second_open_sod: Option<i64>,
     /// Distinct ends (seconds of day) of the frames' opening bars.
     opening_ends_sod: Vec<i64>,
     last: i64,
@@ -183,6 +331,32 @@ impl BookClock {
     #[must_use]
     pub fn new(frames_secs: &[u32], wait_ms: u64, open_wait_ms: u64) -> Self {
         Self::new_at(frames_secs, SESSION_OPEN_SOD, wait_ms, open_wait_ms)
+    }
+
+    /// [`Self::new`] for a full [`DaySessionSchedule`] (handles 1-leg and
+    /// 2-leg drill/Muhurat schedules). Cold; allocates the opening-end list once.
+    #[must_use]
+    pub(super) fn new_for_schedule(
+        frames_secs: &[u32],
+        schedule: DaySessionSchedule,
+        wait_ms: u64,
+        open_wait_ms: u64,
+    ) -> Self {
+        let mut opening_ends_sod: Vec<i64> = Vec::with_capacity(frames_secs.len() * 2);
+        let opens = [Some(schedule.first.0), schedule.second.map(|s| s.0)];
+        for open_sod in opens.into_iter().flatten() {
+            for &f in frames_secs {
+                if let Some(e) = opening_bar_end_sod_at(f, open_sod)
+                    && !opening_ends_sod.contains(&e)
+                {
+                    opening_ends_sod.push(e);
+                }
+            }
+        }
+        let mut clock =
+            Self::with_opening_ends_at(opening_ends_sod, schedule.first.0, wait_ms, open_wait_ms);
+        clock.second_open_sod = schedule.second.map(|s| s.0);
+        clock
     }
 
     /// [`Self::new`] for a session opening at `open_sod` (e.g. a Muhurat or
@@ -234,16 +408,21 @@ impl BookClock {
             wait_ns,
             open_wait_ns,
             open_sod,
+            second_open_sod: None,
             opening_ends_sod,
             last: i64::MIN,
         }
     }
 
-    /// The wait for one bar: `open_wait` for a bar opening at `open_sod`, else
-    /// `wait`. O(1).
+    /// The wait for one bar: `open_wait` for a bar opening at an active
+    /// session open (`open_sod` or `second_open_sod`), else `wait`. O(1).
     #[must_use]
     pub fn release_wait_ns(&self, bucket_open_secs: i64) -> i64 {
-        if is_opening_bar_at(bucket_open_secs, self.open_sod) {
+        if is_opening_bar_at(bucket_open_secs, self.open_sod)
+            || self
+                .second_open_sod
+                .is_some_and(|open2| is_opening_bar_at(bucket_open_secs, open2))
+        {
             self.open_wait_ns
         } else {
             self.wait_ns
