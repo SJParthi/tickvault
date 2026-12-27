@@ -25,7 +25,6 @@
 //! O(those ticks) inside QuestDB, then O(contracts) here off the runtime
 //! worker. Once a day.
 
-use std::collections::HashMap;
 use std::time::Duration;
 
 use chrono::NaiveDate;
@@ -40,10 +39,14 @@ use tickvault_common::segment::segment_str_to_code;
 use tickvault_common::types::ExchangeSegment;
 use tickvault_storage::expiry_scope_audit_persistence::ExpiryScopeClock;
 
-use crate::contract_clock_book::{clock_of_row, session_kind_of};
+#[cfg(test)]
+use crate::contract_clock_book::clock_of_row;
+use crate::contract_clock_book::{build_clock_map, session_kind_of};
 use crate::contract_underlying_map::ContractKey;
 use crate::dhan_contract_universe::ContractRow;
-use crate::expiry_scope_check::{artifact_option_segment, preferred_option_rows, ymd_of};
+#[cfg(test)]
+use crate::expiry_scope_check::preferred_derivative_rows;
+use crate::expiry_scope_check::ymd_of;
 
 const MICROS_PER_SEC: i64 = 1_000_000;
 
@@ -151,7 +154,10 @@ pub struct ClockReport {
 }
 
 /// Compares each contract's last trade with its closing time on `day_ymd`.
-/// `option_rows` holds one row per contract. Pure, O(rows + trades).
+/// `option_rows` may contain raw derivative rows; duplicate keys resolve via
+/// [`build_clock_map`] so live rows strictly supersede expired/zero-expiry rows
+/// and disagreeing live rows count as `unknown_contracts` (`NotJudged`),
+/// independent of file order. Pure, O(rows + trades).
 #[must_use]
 pub fn judge_last_trades(
     option_rows: &[&ContractRow],
@@ -159,12 +165,7 @@ pub fn judge_last_trades(
     day_ymd: u32,
     session: SessionKind,
 ) -> ClockReport {
-    let mut rows: HashMap<ContractKey, &ContractRow> = HashMap::with_capacity(option_rows.len());
-    for row in option_rows {
-        if let Some(segment) = artifact_option_segment(&row.x) {
-            rows.insert((row.i, segment), row);
-        }
-    }
+    let clocks = build_clock_map(option_rows.iter().copied(), day_ymd, session);
     let mut report = ClockReport {
         verdict: ClockVerdict::NotJudged,
         late_contracts: 0,
@@ -174,10 +175,7 @@ pub fn judge_last_trades(
     };
     let mut worst_by = 0_i64;
     for &(key, last_secs) in trades {
-        let clock = rows
-            .get(&key)
-            .and_then(|row| clock_of_row(row, day_ymd, session).ok());
-        let Some(clock) = clock else {
+        let Some(clock) = clocks.get(&key).and_then(|res| res.ok()) else {
             report.unknown_contracts += 1;
             continue;
         };
@@ -371,12 +369,8 @@ pub async fn check_closing_times(
     };
     let ymd = ymd_of(day);
     let report = tickvault_storage::off_worker::off_worker(|| {
-        judge_last_trades(
-            &preferred_option_rows(contracts, ymd),
-            &trades,
-            ymd,
-            session,
-        )
+        let row_refs: Vec<&ContractRow> = contracts.iter().collect();
+        judge_last_trades(&row_refs, &trades, ymd, session)
     });
     let why = if session == SessionKind::Unknown {
         "calendar_unknown"
@@ -389,7 +383,7 @@ pub async fn check_closing_times(
     match report.verdict {
         ClockVerdict::Clean => info!(
             detail = columns.detail.as_str(),
-            "contract closing times: every option group traded to its close and none after it"
+            "contract closing times: every derivative group traded to its close and none after it"
         ),
         ClockVerdict::LateTrades | ClockVerdict::QuietEarly | ClockVerdict::NotJudged => warn!(
             code = ErrorCode::ExpiryScope01OffExpiry.code_str(),
@@ -408,3 +402,294 @@ pub async fn check_closing_times(
 #[cfg(test)]
 #[path = "contract_clock_check_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wave46_tests {
+    use super::*;
+    use tickvault_common::contract_clock::{CloseRefusal, ist_midnight_secs};
+
+    const TODAY: u32 = 20261229;
+    const LATER: u32 = 20270128;
+    const EXPIRED: u32 = 20261222;
+    const H15_30: i64 = 55_800;
+    const H15_45: i64 = 56_700;
+
+    fn midnight(ymd: u32) -> i64 {
+        ist_midnight_secs(ymd).expect("valid date")
+    }
+
+    fn fut_row(id: u64, exch: &str, class: &str, underlying: &str, expiry: u32) -> ContractRow {
+        ContractRow {
+            i: id,
+            x: exch.to_owned(),
+            c: class.to_owned(),
+            e: expiry,
+            s: 0,
+            l: String::new(),
+            u: underlying.to_owned(),
+            z: 20,
+        }
+    }
+
+    fn opt_row(id: u64, exch: &str, class: &str, underlying: &str, expiry: u32) -> ContractRow {
+        ContractRow {
+            i: id,
+            x: exch.to_owned(),
+            c: class.to_owned(),
+            e: expiry,
+            s: 2_400_000,
+            l: "CE".to_owned(),
+            u: underlying.to_owned(),
+            z: 75,
+        }
+    }
+
+    #[test]
+    fn test_wave46_bse_sensex_and_nse_futures_pass_judge_last_trades_as_clean() {
+        let day_midnight = midnight(TODAY);
+        let rows = vec![
+            fut_row(60_001, "BSE", "FUTIDX", "SENSEX", TODAY),
+            fut_row(60_002, "BSE", "FUTIDX", "SENSEX", LATER),
+            fut_row(50_001, "NSE", "FUTIDX", "NIFTY", TODAY),
+            fut_row(50_002, "NSE", "FUTIDX", "NIFTY", LATER),
+            fut_row(50_003, "NSE", "FUTSTK", "SBIN", TODAY),
+            fut_row(50_004, "NSE", "FUTSTK", "SBIN", LATER),
+        ];
+        let preferred = preferred_derivative_rows(&rows, TODAY);
+        assert_eq!(preferred.len(), 6);
+
+        let trades: Vec<LastTrade> = vec![
+            ((60_001, ExchangeSegment::BseFno), day_midnight + H15_30 - 1),
+            ((60_002, ExchangeSegment::BseFno), day_midnight + H15_45 - 2),
+            ((50_001, ExchangeSegment::NseFno), day_midnight + H15_30 - 2),
+            ((50_002, ExchangeSegment::NseFno), day_midnight + H15_45 - 1),
+            ((50_003, ExchangeSegment::NseFno), day_midnight + H15_45 - 1),
+            ((50_004, ExchangeSegment::NseFno), day_midnight + H15_45 - 3),
+        ];
+        let report = judge_last_trades(&preferred, &trades, TODAY, SessionKind::Regular);
+        assert_eq!(report.verdict, ClockVerdict::Clean);
+        assert_eq!(report.late_contracts, 0);
+        assert_eq!(report.unknown_contracts, 0);
+    }
+
+    #[test]
+    fn test_wave46_bse_sensex_futidx_only_passes_clean_on_expiry_and_normal_days() {
+        let day_midnight = midnight(TODAY);
+        // Expiry day (15:30 IST close)
+        let expiry_rows = vec![fut_row(60_001, "BSE", "FUTIDX", "SENSEX", TODAY)];
+        let expiry_report = judge_last_trades(
+            &preferred_derivative_rows(&expiry_rows, TODAY),
+            &[((60_001, ExchangeSegment::BseFno), day_midnight + H15_30 - 1)],
+            TODAY,
+            SessionKind::Regular,
+        );
+        assert_eq!(expiry_report.verdict, ClockVerdict::Clean);
+        assert_eq!(expiry_report.unknown_contracts, 0);
+
+        // Normal day (non-expiry future; pre-CAS 15:30 IST row)
+        let pre_cas = 20260715_u32;
+        let pre_cas_later = 20260730_u32;
+        let pre_rows = vec![fut_row(60_002, "BSE", "FUTIDX", "SENSEX", pre_cas_later)];
+        let pre_report = judge_last_trades(
+            &preferred_derivative_rows(&pre_rows, pre_cas),
+            &[(
+                (60_002, ExchangeSegment::BseFno),
+                midnight(pre_cas) + H15_30 - 1,
+            )],
+            pre_cas,
+            SessionKind::Regular,
+        );
+        assert_eq!(pre_report.verdict, ClockVerdict::Clean);
+        assert_eq!(pre_report.unknown_contracts, 0);
+    }
+
+    #[test]
+    fn test_wave46_unauthorized_bse_contracts_stay_not_judged() {
+        let day_midnight = midnight(TODAY);
+        let bankex = fut_row(70_001, "BSE", "FUTIDX", "BANKEX", TODAY);
+        let sensex_opt = opt_row(70_002, "BSE", "OPTIDX", "SENSEX", TODAY);
+        let bse_futstk = fut_row(70_003, "BSE", "FUTSTK", "SBIN", TODAY);
+
+        for row in [&bankex, &sensex_opt, &bse_futstk] {
+            assert_eq!(
+                clock_of_row(row, TODAY, SessionKind::Regular),
+                Err(CloseRefusal::VenueNotCovered)
+            );
+        }
+
+        let rows = vec![bankex, sensex_opt, bse_futstk];
+        let trades: Vec<LastTrade> = vec![
+            ((70_001, ExchangeSegment::BseFno), day_midnight + H15_30 - 1),
+            ((70_002, ExchangeSegment::BseFno), day_midnight + H15_30 - 1),
+            ((70_003, ExchangeSegment::BseFno), day_midnight + H15_30 - 1),
+        ];
+        let report = judge_last_trades(
+            &preferred_derivative_rows(&rows, TODAY),
+            &trades,
+            TODAY,
+            SessionKind::Regular,
+        );
+        assert_eq!(report.verdict, ClockVerdict::NotJudged);
+        assert_eq!(report.unknown_contracts, 3);
+    }
+
+    #[test]
+    fn test_wave46_preferred_derivative_rows_cross_class_reused_id_judges_clean() {
+        let day_midnight = midnight(TODAY);
+        let expired_nse_opt = opt_row(80_001, "NSE", "OPTIDX", "NIFTY", EXPIRED);
+        let live_nse_fut = fut_row(80_001, "NSE", "FUTIDX", "NIFTY", TODAY);
+        let expired_bse_opt = opt_row(80_002, "BSE", "OPTIDX", "SENSEX", EXPIRED);
+        let live_bse_fut = fut_row(80_002, "BSE", "FUTIDX", "SENSEX", TODAY);
+
+        for rows in [
+            vec![
+                expired_nse_opt.clone(),
+                live_nse_fut.clone(),
+                expired_bse_opt.clone(),
+                live_bse_fut.clone(),
+            ],
+            vec![live_nse_fut, expired_nse_opt, live_bse_fut, expired_bse_opt],
+        ] {
+            let trades: Vec<LastTrade> = vec![
+                ((80_001, ExchangeSegment::NseFno), day_midnight + H15_30 - 1),
+                ((80_002, ExchangeSegment::BseFno), day_midnight + H15_30 - 1),
+            ];
+            let report = judge_last_trades(
+                &preferred_derivative_rows(&rows, TODAY),
+                &trades,
+                TODAY,
+                SessionKind::Regular,
+            );
+            assert_eq!(report.verdict, ClockVerdict::Clean);
+            assert_eq!(report.unknown_contracts, 0);
+            assert_eq!(report.late_contracts, 0);
+        }
+    }
+
+    #[test]
+    fn test_wave46_judge_last_trades_order_independent_live_ambiguity_and_expired_precedence() {
+        let day_midnight = midnight(TODAY);
+
+        // 1. Live NSE OPTIDX expiring today (15:30) + live NSE FUTSTK later (15:45)
+        //    in BOTH orders -> Ambiguous -> NotJudged (unknown_contracts = 1).
+        let live_opt_today = opt_row(42_001, "NSE", "OPTIDX", "NIFTY", TODAY);
+        let live_fut_later = fut_row(42_001, "NSE", "FUTSTK", "SBIN", LATER);
+        let trade_nse: Vec<LastTrade> =
+            vec![((42_001, ExchangeSegment::NseFno), day_midnight + H15_30 - 1)];
+        for rows in [
+            vec![live_opt_today.clone(), live_fut_later.clone()],
+            vec![live_fut_later, live_opt_today],
+        ] {
+            let refs: Vec<&ContractRow> = rows.iter().collect();
+            let report = judge_last_trades(&refs, &trade_nse, TODAY, SessionKind::Regular);
+            assert_eq!(report.verdict, ClockVerdict::NotJudged);
+            assert_eq!(report.unknown_contracts, 1);
+            assert_eq!(report.late_contracts, 0);
+        }
+
+        // 2. Expired BSE OPTIDX id=20 + live BSE SENSEX FUTIDX id=20 in BOTH orders
+        //    -> live SENSEX 15:30 close wins (Clean before 15:30, LateTrades after 15:30+grace).
+        let exp_bse_opt = opt_row(20, "BSE", "OPTIDX", "SENSEX", EXPIRED);
+        let live_sensex = fut_row(20, "BSE", "FUTIDX", "SENSEX", TODAY);
+        let sensex_on_time: Vec<LastTrade> =
+            vec![((20, ExchangeSegment::BseFno), day_midnight + H15_30 - 1)];
+        let sensex_late: Vec<LastTrade> = vec![(
+            (20, ExchangeSegment::BseFno),
+            day_midnight + H15_30 + LATE_TRADE_GRACE_SECS + 1,
+        )];
+        for rows in [
+            vec![exp_bse_opt.clone(), live_sensex.clone()],
+            vec![live_sensex.clone(), exp_bse_opt],
+        ] {
+            let refs: Vec<&ContractRow> = rows.iter().collect();
+            let clean = judge_last_trades(&refs, &sensex_on_time, TODAY, SessionKind::Regular);
+            assert_eq!(clean.verdict, ClockVerdict::Clean);
+            assert_eq!(clean.unknown_contracts, 0);
+            assert_eq!(clean.late_contracts, 0);
+            let late = judge_last_trades(&refs, &sensex_late, TODAY, SessionKind::Regular);
+            assert_eq!(late.verdict, ClockVerdict::LateTrades);
+            assert_eq!(late.late_contracts, 1);
+        }
+
+        // 3. Live BSE BANKEX FUTIDX id=20 + live BSE SENSEX FUTIDX id=20 in BOTH orders
+        //    -> Ambiguous -> NotJudged (unknown_contracts = 1).
+        let live_bankex = fut_row(20, "BSE", "FUTIDX", "BANKEX", TODAY);
+        for rows in [
+            vec![live_bankex.clone(), live_sensex.clone()],
+            vec![live_sensex, live_bankex],
+        ] {
+            let refs: Vec<&ContractRow> = rows.iter().collect();
+            let report = judge_last_trades(&refs, &sensex_on_time, TODAY, SessionKind::Regular);
+            assert_eq!(report.verdict, ClockVerdict::NotJudged);
+            assert_eq!(report.unknown_contracts, 1);
+        }
+
+        // 4. Live NSE FUTSTK + trailing expired NSE FUTSTK (and reversed) in raw
+        //    `judge_last_trades` -> live row wins, NOT overwritten by trailing expired row.
+        let live_stk_fut = fut_row(55_001, "NSE", "FUTSTK", "SBIN", LATER);
+        let exp_stk_fut = fut_row(55_001, "NSE", "FUTSTK", "SBIN", EXPIRED);
+        let stk_trade: Vec<LastTrade> =
+            vec![((55_001, ExchangeSegment::NseFno), day_midnight + H15_45 - 1)];
+        for rows in [
+            vec![live_stk_fut.clone(), exp_stk_fut.clone()],
+            vec![exp_stk_fut, live_stk_fut],
+        ] {
+            let refs: Vec<&ContractRow> = rows.iter().collect();
+            let report = judge_last_trades(&refs, &stk_trade, TODAY, SessionKind::Regular);
+            assert_eq!(report.verdict, ClockVerdict::Clean);
+            assert_eq!(report.unknown_contracts, 0);
+            assert_eq!(report.late_contracts, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_wave46_check_closing_times_live_collision_is_not_judged_in_both_orders() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let day = NaiveDate::from_ymd_opt(2026, 12, 29).expect("valid date");
+        let ts_micros = (midnight(TODAY) + H15_30 - 1) * MICROS_PER_SEC;
+        let body = format!(r#"{{"dataset":[[42001,"NSE_FNO",{ts_micros}]]}}"#);
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut buf = [0_u8; 1024];
+                drop(stream.read(&mut buf).await);
+                stream
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("write response");
+                drop(stream.shutdown().await);
+            }
+        });
+
+        let cfg = QuestDbConfig {
+            host: "127.0.0.1".to_owned(),
+            http_port: port,
+            pg_port: 1,
+            ilp_port: 1,
+        };
+        let live_opt_today = opt_row(42_001, "NSE", "OPTIDX", "NIFTY", TODAY);
+        let live_fut_later = fut_row(42_001, "NSE", "FUTSTK", "SBIN", LATER);
+        for rows in [
+            vec![live_opt_today.clone(), live_fut_later.clone()],
+            vec![live_fut_later, live_opt_today],
+        ] {
+            let columns = check_closing_times(&cfg, day, Some(&rows)).await;
+            assert_eq!(columns.verdict, ClockVerdict::NotJudged.as_str());
+            assert_eq!(columns.late_contracts, -1);
+            assert!(
+                columns.detail.contains("unknown_contracts=1"),
+                "expected ambiguous contract to be unjudged: {}",
+                columns.detail
+            );
+        }
+        server.abort();
+    }
+}

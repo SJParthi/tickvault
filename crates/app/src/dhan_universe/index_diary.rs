@@ -35,7 +35,9 @@ const MAX_NET_LOSS_DIVISOR: usize = 10;
 /// Version of the saved state's shape.
 const STATE_VERSION: u32 = 1;
 
-/// `index_name` the mapping file gives the indices themselves; not a list.
+use super::BSE_INDEX_ROW_NAME;
+
+/// `index_name` the mapping file gives the NSE indices themselves; not a list.
 const INDEX_ROW_NAME: &str = "NSE_INDEX";
 
 /// One company on one list.
@@ -224,7 +226,13 @@ pub(super) fn parse_mapping_file(
     let mut names: BTreeSet<&str> = known.iter().copied().collect();
     let mut lists = Lists::new();
     for row in &file.mappings {
-        if row.index_name == INDEX_ROW_NAME {
+        if row.index_name == INDEX_ROW_NAME || row.index_name == BSE_INDEX_ROW_NAME {
+            if row.exchange_segment != ExchangeSegment::IdxI.binary_code() {
+                return Err(format!(
+                    "{} on {} is in segment {}, not IDX_I",
+                    row.symbol, row.index_name, row.exchange_segment
+                ));
+            }
             continue;
         }
         if row.exchange_segment != ExchangeSegment::NseEquity.binary_code() {

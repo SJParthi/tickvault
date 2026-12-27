@@ -51,7 +51,7 @@ fn key(i: &SubscribeInstrument) -> (u64, u8) {
 fn entry() -> impl Strategy<Value = MasterEntry> {
     // 0 is a refusable id; 13/25/51/21 collide with the seeds on purpose.
     (
-        prop_oneof![Just(0_u64), Just(13), Just(25), 1_u64..40],
+        prop_oneof![Just(0_u64), Just(13), Just(25), Just(51), 1_u64..40],
         prop_oneof![
             Just(0_u8),
             Just(1),
@@ -165,12 +165,18 @@ proptest! {
                 inst.security_id
             );
         }
-        // A kept seed is never one the master listed, and the BSE seed
-        // (SENSEX, 51) is never kept: the spot path is NSE-only by lock.
+        // A kept seed is never one the master listed. Since Wave 46
+        // (2026-12-27), BSE SENSEX (51) is operator-authorized and retained
+        // under D8 on the same terms as NSE seeds: kept and reported when
+        // absent from the master, and matched cleanly when present.
         for id in &got.seeds_missing_from_master {
             prop_assert!(!master_index_ids.contains(id), "seed {id} was listed yet kept");
-            prop_assert!(*id != 51, "the BSE seed SENSEX was kept");
         }
+        prop_assert_eq!(
+            got.seeds_missing_from_master.contains(&51),
+            !master_index_ids.contains(&51),
+            "SENSEX (51) must be reported missing iff absent from master indices"
+        );
     }
 
     /// A MASTER WITH NO INDICES LEAVES THE SEEDS IN PLACE.

@@ -4225,3 +4225,32 @@ Owner, 2026-12-25 IST, verbatim: "Yes to all". He was asked to approve a numbere
 | 14 | "A connection hiccup just before 9:15 that loses nothing no longer blocks the day's practice trades" | Only a loss seen at or after 09:15:00 IST makes the day's volume unknown |
 
 **REJECT:** row 8 deleting an unapplied segment, one with no verified copy, or anything in S3; row 10 stopping the scheduled 08:30 start of a later trading day; row 11 pinning on any deploy that is not a tag install; row 13 booking a better price than the first one; row 14 ignoring a loss at or after 09:15:00; a real order, `dry_run`, `[live_fill] enabled`, the exit lockout, or any instance, disk, IOPS or stop-line change under Quote 69.
+
+#### Quote 70 (2026-12-27) — ALL NSE INDEX & STOCK FUTURES (ALL ACTIVE EXPIRIES, OPTION 2) + BSE SENSEX SPOT (51) & SENSEX FUTURES (BSE_FNO) (preserve EXACTLY)
+
+Owner wrote (2026-12-27), verbatim, typos preserved:
+- **Quote A:** `"then subscribe all the indices and all the stocks entire futures expirires dude okay? even include sensex spot and futures also separately dude okay? see when the futures expiry gets expired on that aprticular day then that expired shodu lbe excldued unsusncribed and the vaia;bel futures expiru shdou leb contineud and subscirbed righgt dude am i right bro tell me dude okay?"`
+- **Quote B (confirming Option 2 `expiry_ymd >= today_ymd` — keep expiring future live through 15:30 IST close alongside next + far expiries, then auto-drop the expired future on T+1 morning and subscribe newly listed far-month expiry via 08:00 IST Dhan master rebuild):** `"2 dude"`
+
+**Scope & Supersession.** Companion to `docs/claude-rules-full/project/websocket-connection-scope-lock.md` §`2026-12-27`. Supersedes **ONLY** the `2026-09-18 (THIRD)` futures removal and the `2026-08-20` / `2026-08-22` BSE SENSEX spot/futures exclusion.
+
+| Item | Authorized scope (Wave 46 / Quote 70) |
+|---|---|
+| NSE Index Futures (`NSE_FNO`, `FUTIDX`) | **ALL** NSE index futures across **ALL active expiries** (`expiry_ymd >= today_ymd`) |
+| NSE Stock Futures (`NSE_FNO`, `FUTSTK`) | **ALL** NSE stock futures across **ALL active expiries** (`expiry_ymd >= today_ymd`), **excluding vendor dummy `NSETEST` symbols** |
+| BSE SENSEX Spot (`IDX_I`, `51`) | Subscribed separately with `index_name = "BSE_INDEX"`; **all other BSE indices and all BSE equities remain REFUSED** |
+| BSE SENSEX Index Futures (`BSE_FNO`, wire code `8`, `FUTIDX`) | **`underlying == "SENSEX"` ONLY**, across **ALL active expiries** (`expiry_ymd >= today_ymd`); `BANKEX`, `SENSEX50`, BSE `FUTSTK`, and all BSE options remain REFUSED |
+| Option 2 rollover (`expiry_ymd >= today_ymd`) | Expiring future (`expiry_ymd == today_ymd`) stays live through `15:30 IST` close alongside next + far expiries; T+1 morning (`expiry_ymd < today_ymd`) auto-excludes/unsubscribes expired futures and subscribes newly listed far-month expiries at the `08:00 IST` Dhan master rebuild |
+| Priority order before `split_at(20_000)` | Tier 0 Index Futures (NSE + BSE SENSEX) → Tier 1 Stock Futures (NSE) → Tier 2 Index Options (NIFTY/BANKNIFTY full chain) → Tier 3 Stock Options (NSE ATM ± window) |
+| Safety & isolation | SENSEX (`51`) excluded from Socket-0 NSE CAS `RequestCode 23` (`BSE_ONLY_INDEX_IDS`); futures excluded from `option_chain` (`layout.rs` ignores known non-option contracts instead of counting `unplaced`; `ChainKeeper::held` excludes futures); `derivative_segment` remains NSE-only for options; `TickGapDetector` applies the 60 s cadence floor and 600 s attach warmup to both `NseFno` and `BseFno` while `IdxI` (incl. SENSEX `51`) and `NseEquity` stay immediate |
+| AWS cost & infrastructure delta | **`$0` AWS delta.** Fits inside the existing `5 × 5,000 = 25,000` MainFeed socket envelope (`0` extra sockets); `r8g.large` (multi-AZ), `150 GB gp3` (3,000 IOPS / 125 MiB/s), `depth_sockets_enabled = false`, `$54` standing stop (Quote 66) / `$66` Dec 2026 stop (Quote 67), and zero new CloudWatch alarms, metric filters, EMF names, or phone pages |
+
+##### What violates Quote 70 (REJECT)
+- Opening a 6th MainFeed WebSocket, exceeding `5 × 5,000 = 25,000` MainFeed instruments, or turning `depth_sockets_enabled = true` under Quote 70.
+- Subscribing BSE options (`OPTIDX` / `OPTSTK`), `BANKEX`, `SENSEX50`, BSE `FUTSTK`, any BSE index other than SENSEX (`51`), any BSE equity, MCX, or currency; or letting `derivative_segment` map `"BSE"` for options.
+- Subscribing expired futures (`expiry_ymd < today_ymd`), dropping expiring futures on `expiry_ymd == today_ymd` (violating Option 2 `"2 dude"`), or subscribing `NSETEST` dummy futures.
+- Including SENSEX (`51`) in Socket-0 NSE CAS `RequestCode 23`, or counting futures as `unplaced` / holding futures in `option_chain`.
+- Applying tick-gap attach warmup or cadence floor to `IdxI` / `NseEquity`, or omitting `BseFno` from the F&O warmup/floor.
+- Placing options ahead of Tier 0/1 futures before `split_at(20_000)`.
+- Any AWS spend, instance, disk, IOPS, throughput, budget stop-line, CloudWatch alarm, metric filter, EMF name, phone page, `dry_run`, `[live_fill] enabled`, or frozen §28 `crates/trading/src/{indicator,strategy}/` change under Quote 70.
+

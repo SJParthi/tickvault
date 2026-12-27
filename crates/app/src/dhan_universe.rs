@@ -77,6 +77,11 @@ const CONSTITUENCY_SOURCE: &str = "niftyindices";
 /// artifact field exists; only the value is new.
 const FNO_UNDERLYING_TAG: &str = "FNO_UNDERLYING";
 
+/// `index_name` tag stamped on the operator-authorized BSE `SENSEX` spot index
+/// row (`IDX_I`, segment code `0`) so `index_diary` and artifact consumers can
+/// separate it from NSE equity constituent lists alongside `"NSE_INDEX"`.
+pub(crate) const BSE_INDEX_ROW_NAME: &str = "BSE_INDEX";
+
 /// The niftyindices DISPLAY NAME of the Nifty Total Market list.
 ///
 /// This string is a JOIN KEY, not a label: `join_constituents` stamps
@@ -722,6 +727,100 @@ fn nse_index_mappings(
             security_id: row.security_id,
             exchange_segment: tickvault_common::types::ExchangeSegment::IdxI.binary_code(),
         });
+    }
+    out
+}
+
+/// Canonical BSE flagship `SENSEX` spot index aliases accepted by
+/// [`bse_sensex_index_mappings`] after trimming, collapsing internal ASCII
+/// whitespace to single spaces, and ASCII uppercasing.
+const BSE_SENSEX_FLAGSHIP_ALIASES: [&str; 3] = ["SENSEX", "BSE SENSEX", "S&P BSE SENSEX"];
+
+/// Returns `true` when `symbol_name` (trimmed, internal ASCII whitespace
+/// collapsed to single spaces, ASCII case-insensitive) matches one of the
+/// exact BSE flagship `SENSEX` aliases in [`BSE_SENSEX_FLAGSHIP_ALIASES`].
+/// Pure, cold path.
+fn is_bse_sensex_flagship_name(symbol_name: &str) -> bool {
+    let trimmed = symbol_name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut normalized = String::with_capacity(trimmed.len());
+    let mut in_ws = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_whitespace() {
+            if !in_ws {
+                normalized.push(' ');
+                in_ws = true;
+            }
+        } else {
+            normalized.push(ch.to_ascii_uppercase());
+            in_ws = false;
+        }
+    }
+    BSE_SENSEX_FLAGSHIP_ALIASES.contains(&normalized.as_str())
+}
+
+/// Selects the operator-authorized BSE `SENSEX` cash index spot row (`IDX_I`,
+/// segment code `0`, security ID `51` on Dhan) from the daily instrument master.
+///
+/// Requires `class == Index`, `exch_id == "BSE"`, and `segment == "I"`.
+/// Strictly matches `symbol_name` against [`BSE_SENSEX_FLAGSHIP_ALIASES`]
+/// (falling back to `underlying_symbol == "SENSEX"` only when `symbol_name` is
+/// blank) so BSE sub-indices (`BANKEX`, `SENSEX50`, `SNSX50`, `SENSEX 50`,
+/// `SENSEX NEXT 50`, `SENSEX TRI`, `BSE100`, etc.) are rejected even when they
+/// carry `underlying_symbol == "SENSEX"`. Always emits canonical symbol
+/// `"SENSEX"`. Deduped on `security_id` alone because every row emitted here
+/// is `IDX_I`. Cold path, O(master), once per daily build.
+fn bse_sensex_index_mappings(
+    master: &[tickvault_core::instrument::master_csv::MasterRow],
+) -> Vec<MappingEntry> {
+    use tickvault_core::instrument::master_csv::InstrumentClass;
+
+    // APPROVED: single-segment context — IDX_I only
+    let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for row in master {
+        if row.class != InstrumentClass::Index || row.exch_id != "BSE" || row.segment != "I" {
+            continue;
+        }
+        let trimmed_symbol = row.symbol_name.trim();
+        let is_sensex = if trimmed_symbol.is_empty() {
+            row.underlying_symbol.trim().eq_ignore_ascii_case("SENSEX")
+        } else {
+            is_bse_sensex_flagship_name(trimmed_symbol)
+        };
+        if !is_sensex {
+            continue;
+        }
+        if row.security_id == 0 || !seen.insert(row.security_id) {
+            continue;
+        }
+        out.push(MappingEntry {
+            index_name: BSE_INDEX_ROW_NAME.to_owned(),
+            symbol: "SENSEX".to_owned(),
+            isin: String::new(),
+            security_id: row.security_id,
+            exchange_segment: tickvault_common::types::ExchangeSegment::IdxI.binary_code(),
+        });
+    }
+    out
+}
+
+/// Combined spot index anchor set: all NSE `IDX_I` indices from
+/// [`nse_index_mappings`] followed by any operator-authorized BSE `SENSEX` row
+/// from [`bse_sensex_index_mappings`] whose `security_id` is not already
+/// present in `IDX_I`. Cold path, O(master), once per daily build.
+fn spot_index_mappings(
+    master: &[tickvault_core::instrument::master_csv::MasterRow],
+) -> Vec<MappingEntry> {
+    let mut out = nse_index_mappings(master);
+    // APPROVED: single-segment context — IDX_I only
+    let mut seen: std::collections::HashSet<u64> = out.iter().map(|e| e.security_id).collect();
+    for entry in bse_sensex_index_mappings(master) {
+        if seen.insert(entry.security_id) {
+            out.push(entry);
+        }
     }
     out
 }
@@ -1770,8 +1869,15 @@ fn write_broad_mapping(
     // never reordered by this addition — a diff between two days stays a diff
     // about the market, not about where a block was spliced.
     let mut artifact = artifact;
-    let indices = nse_index_mappings(master);
-    let index_count = indices.len();
+    let indices = spot_index_mappings(master);
+    let nse_index_count = indices
+        .iter()
+        .filter(|e| e.index_name == "NSE_INDEX")
+        .count();
+    let bse_index_count = indices
+        .iter()
+        .filter(|e| e.index_name == BSE_INDEX_ROW_NAME)
+        .count();
     artifact.mappings.extend(indices);
     artifact.option_stocks = option_stocks_not_in(&artifact.mappings, master);
     artifact.distinct_instruments =
@@ -1786,7 +1892,8 @@ fn write_broad_mapping(
         path = %path.display(),
         resolved = artifact.resolved,
         unresolved = artifact.unresolved,
-        nse_indices = index_count,
+        nse_indices = nse_index_count,
+        bse_indices = bse_index_count,
         mappings = artifact.mappings.len(),
         option_stocks_added = artifact.option_stocks.len(),
         distinct_instruments = artifact.distinct_instruments,
@@ -1840,7 +1947,11 @@ fn write_narrowed_spot_artifacts(
         .iter()
         .filter(|e| e.index_name == NTM_INDEX_NAME)
         .count();
-    let ntm_indices = ntm.len() - ntm_constituents;
+    let ntm_nse_indices = ntm.iter().filter(|e| e.index_name == "NSE_INDEX").count();
+    let ntm_bse_indices = ntm
+        .iter()
+        .filter(|e| e.index_name == BSE_INDEX_ROW_NAME)
+        .count();
     if ntm_constituents == 0 {
         // Counted as an ERROR, not a warning, and deliberately not fatal.
         // Writing the file anyway would hand the reader an indices-only set
@@ -1876,7 +1987,8 @@ fn write_narrowed_spot_artifacts(
                 path = %p.display(),
                 ntm_constituents,
                 option_stocks_added,
-                nse_indices = ntm_indices,
+                nse_indices = ntm_nse_indices,
+                bse_indices = ntm_bse_indices,
                 "NTM spot set written"
             ),
             Err(e) => error!(
@@ -1904,12 +2016,20 @@ pub(crate) fn write_fno_underlying_set(
         .iter()
         .filter(|e| e.index_name == FNO_UNDERLYING_TAG)
         .count();
-    let index_count_narrowed = narrowed.len() - fno_count;
+    let nse_index_count_narrowed = narrowed
+        .iter()
+        .filter(|e| e.index_name == "NSE_INDEX")
+        .count();
+    let bse_index_count_narrowed = narrowed
+        .iter()
+        .filter(|e| e.index_name == BSE_INDEX_ROW_NAME)
+        .count();
     match write_fno_underlying_artifact(date, narrowed) {
         Ok(fno_path) => info!(
             path = %fno_path.display(),
             fno_underlyings = fno_count,
-            nse_indices = index_count_narrowed,
+            nse_indices = nse_index_count_narrowed,
+            bse_indices = bse_index_count_narrowed,
             "F&O underlying set written"
         ),
         Err(e) => error!(
@@ -1953,10 +2073,9 @@ pub(crate) fn write_fno_underlying_set(
 ///   it; `resolve_live_universe` falls THROUGH to the full master.
 /// - It does not re-filter by exchange. Every resolved constituent is NSE
 ///   cash equity by construction (`build_isin_index` indexes only that
-///   subset), and every index row comes from `nse_index_mappings`, which
-///   filters `exch_id == "NSE"` itself. Stated here rather than assumed,
-///   because "skip BSE" is an operator lock and a reader must be able to see
-///   where it holds.
+///   subset), and every index row comes from `spot_index_mappings`, which
+///   combines NSE indices with the operator-authorized BSE `SENSEX` index and
+///   rejects all other BSE instruments.
 ///
 /// # Complexity
 ///
@@ -1967,7 +2086,7 @@ fn ntm_spot_mappings(
     master: &[tickvault_core::instrument::master_csv::MasterRow],
     outcome: &JoinOutcome,
 ) -> Vec<MappingEntry> {
-    let mut out = nse_index_mappings(master);
+    let mut out = spot_index_mappings(master);
     for r in &outcome.resolved {
         if r.index_name != NTM_INDEX_NAME {
             continue;
@@ -2022,7 +2141,8 @@ fn option_stocks_not_in(
         .collect()
 }
 
-/// The NARROWED spot universe: NSE indices PLUS the F&O stock underlyings.
+/// The NARROWED spot universe: spot indices (NSE indices + authorized BSE
+/// `SENSEX`) PLUS the F&O stock underlyings.
 ///
 /// The indices half is not optional and is the reason this function exists
 /// rather than the write site calling `fno_underlying_mappings` directly.
@@ -2038,7 +2158,7 @@ fn option_stocks_not_in(
 fn narrowed_spot_mappings(
     master: &[tickvault_core::instrument::master_csv::MasterRow],
 ) -> Vec<MappingEntry> {
-    let mut out = nse_index_mappings(master);
+    let mut out = spot_index_mappings(master);
     out.extend(fno_underlying_mappings(master));
     out
 }
@@ -3909,8 +4029,12 @@ mod tests {
         let master = vec![
             master_row(13, "NIFTY 50", "NSE", InstrumentClass::Index),
             master_row(25, "NIFTY BANK", "NSE", InstrumentClass::Index),
-            // BSE stays out — the operator lock, asserted where it holds.
+            // Wave 46: BSE SENSEX (51) is operator-authorized and included;
+            // all other BSE indices and BSE equities remain excluded.
             master_row(51, "SENSEX", "BSE", InstrumentClass::Index),
+            master_row(69, "BANKEX", "BSE", InstrumentClass::Index),
+            master_row(61, "SENSEX50", "BSE", InstrumentClass::Index),
+            master_row(500_325, "RELIANCE", "BSE", InstrumentClass::Equity),
         ];
         let outcome = JoinOutcome {
             resolved: vec![resolved(NTM_INDEX_NAME, "RELIANCE", 2885)],
@@ -3926,10 +4050,24 @@ mod tests {
             .collect();
         assert_eq!(
             idx,
-            vec![13, 25],
-            "index anchor set wrong (BSE must not appear)"
+            vec![13, 25, 51],
+            "index anchor set must include NSE indices + BSE SENSEX (51) and exclude BANKEX/SENSEX50/BSE equity"
         );
-        assert_eq!(out.len(), 3, "expected 2 indices + 1 NTM constituent");
+        let sensex = out
+            .iter()
+            .find(|e| e.security_id == 51)
+            .expect("BSE SENSEX must be present");
+        assert_eq!(sensex.index_name, BSE_INDEX_ROW_NAME);
+        assert_eq!(
+            sensex.exchange_segment,
+            tickvault_common::types::ExchangeSegment::IdxI.binary_code()
+        );
+        assert!(
+            !out.iter()
+                .any(|e| matches!(e.security_id, 69 | 61 | 500_325)),
+            "BANKEX, SENSEX50, and BSE equities must remain excluded"
+        );
+        assert_eq!(out.len(), 4, "expected 3 indices + 1 NTM constituent");
     }
 
     /// An NTM half that resolves to nothing must NOT be written. Writing it
@@ -4008,6 +4146,238 @@ mod tests {
         use tickvault_core::instrument::master_csv::InstrumentClass;
         let master = vec![master_row(500, "RELIANCE", "NSE", InstrumentClass::Equity)];
         assert!(nse_index_mappings(&master).is_empty());
+    }
+
+    #[test]
+    fn test_bse_sensex_index_mappings_selects_only_sensex_and_rejects_other_bse_rows() {
+        use tickvault_core::instrument::master_csv::InstrumentClass;
+
+        let mut bse_sensex_alias = master_row(52, "BSE SENSEX", "BSE", InstrumentClass::Index);
+        bse_sensex_alias.underlying_symbol = " sensex ".to_owned();
+
+        let sp_bse_sensex_alias =
+            master_row(53, "  s&p   bse\t sensex  ", "BSE", InstrumentClass::Index);
+
+        let master = vec![
+            master_row(0, "SENSEX", "BSE", InstrumentClass::Index),
+            master_row(51, "SENSEX", "BSE", InstrumentClass::Index),
+            master_row(51, " sensex ", "BSE", InstrumentClass::Index),
+            bse_sensex_alias,
+            sp_bse_sensex_alias,
+            // Strictly rejected BSE indices and non-index rows:
+            master_row(69, "BANKEX", "BSE", InstrumentClass::Index),
+            master_row(61, "SENSEX50", "BSE", InstrumentClass::Index),
+            master_row(62, "SNSX50", "BSE", InstrumentClass::Index),
+            master_row(63, "SENSEX NEXT 50", "BSE", InstrumentClass::Index),
+            master_row(64, "BSE100", "BSE", InstrumentClass::Index),
+            master_row(65, "SENSEX TRI", "BSE", InstrumentClass::Index),
+            master_row(66, "SENSEX 50", "BSE", InstrumentClass::Index),
+            master_row(500_001, "SENSEX", "BSE", InstrumentClass::Equity),
+            master_row(800_001, "SENSEX", "BSE", InstrumentClass::IndexFuture),
+            master_row(13, "SENSEX", "NSE", InstrumentClass::Index),
+        ];
+
+        let out = bse_sensex_index_mappings(&master);
+        assert_eq!(out.len(), 3, "only valid unique BSE SENSEX index rows");
+        let idx_code = tickvault_common::types::ExchangeSegment::IdxI.binary_code();
+        for (entry, expected_id) in out.iter().zip([51_u64, 52, 53]) {
+            assert_eq!(entry.security_id, expected_id);
+            assert_eq!(entry.index_name, BSE_INDEX_ROW_NAME);
+            assert_eq!(
+                entry.symbol, "SENSEX",
+                "every BSE flagship SENSEX alias must emit canonical symbol SENSEX"
+            );
+            assert!(entry.isin.is_empty());
+            assert_eq!(entry.exchange_segment, idx_code);
+        }
+    }
+
+    #[test]
+    fn test_bse_sensex_index_mappings_rejects_sub_indices_even_with_sensex_underlying() {
+        use tickvault_core::instrument::master_csv::InstrumentClass;
+
+        let sub_index = |id: u64, name: &str| {
+            let mut row = master_row(id, name, "BSE", InstrumentClass::Index);
+            row.underlying_symbol = "SENSEX".to_owned();
+            row
+        };
+
+        let master = vec![
+            sub_index(61, "SENSEX50"),
+            sub_index(62, "SENSEX NEXT 50"),
+            sub_index(63, "SENSEX TRI"),
+            sub_index(64, "SENSEX 50"),
+            sub_index(65, "S&P BSE SENSEX 50"),
+            sub_index(66, "BANKEX"),
+        ];
+
+        assert!(
+            bse_sensex_index_mappings(&master).is_empty(),
+            "BSE sub-indices with underlying_symbol=SENSEX must be rejected"
+        );
+    }
+
+    #[test]
+    fn test_bse_sensex_index_mappings_rejects_non_index_segment_and_supports_blank_symbol_fallback()
+    {
+        use tickvault_core::instrument::master_csv::InstrumentClass;
+
+        let mut seg_e = master_row(71, "SENSEX", "BSE", InstrumentClass::Index);
+        seg_e.segment = "E".to_owned();
+
+        let mut seg_d = master_row(72, "SENSEX", "BSE", InstrumentClass::Index);
+        seg_d.segment = "D".to_owned();
+
+        let mut seg_empty = master_row(73, "SENSEX", "BSE", InstrumentClass::Index);
+        seg_empty.segment = String::new();
+
+        let mut blank_sensex = master_row(74, "   ", "BSE", InstrumentClass::Index);
+        blank_sensex.underlying_symbol = " sensex ".to_owned();
+
+        let mut blank_other = master_row(75, "", "BSE", InstrumentClass::Index);
+        blank_other.underlying_symbol = "SENSEX50".to_owned();
+
+        let mut blank_wrong_seg = master_row(76, "", "BSE", InstrumentClass::Index);
+        blank_wrong_seg.segment = "E".to_owned();
+        blank_wrong_seg.underlying_symbol = "SENSEX".to_owned();
+
+        let master = vec![
+            seg_e,
+            seg_d,
+            seg_empty,
+            blank_sensex,
+            blank_other,
+            blank_wrong_seg,
+        ];
+
+        let out = bse_sensex_index_mappings(&master);
+        assert_eq!(
+            out.len(),
+            1,
+            "only blank symbol_name with segment==I and underlying_symbol==SENSEX may match"
+        );
+        assert_eq!(out[0].security_id, 74);
+        assert_eq!(out[0].index_name, BSE_INDEX_ROW_NAME);
+        assert_eq!(out[0].symbol, "SENSEX");
+        assert_eq!(
+            out[0].exchange_segment,
+            tickvault_common::types::ExchangeSegment::IdxI.binary_code()
+        );
+    }
+
+    #[test]
+    fn test_spot_index_mappings_merges_nse_and_bse_sensex_and_dedupes_idx_i() {
+        use tickvault_core::instrument::master_csv::InstrumentClass;
+
+        let master = vec![
+            master_row(13, "NIFTY 50", "NSE", InstrumentClass::Index),
+            master_row(25, "NIFTY BANK", "NSE", InstrumentClass::Index),
+            master_row(51, "SENSEX", "BSE", InstrumentClass::Index),
+            master_row(69, "BANKEX", "BSE", InstrumentClass::Index),
+            master_row(61, "SENSEX50", "BSE", InstrumentClass::Index),
+            master_row(500_325, "RELIANCE", "BSE", InstrumentClass::Equity),
+        ];
+        let out = spot_index_mappings(&master);
+        let pairs: Vec<(u64, &str, u8)> = out
+            .iter()
+            .map(|e| (e.security_id, e.index_name.as_str(), e.exchange_segment))
+            .collect();
+        let idx_code = tickvault_common::types::ExchangeSegment::IdxI.binary_code();
+        assert_eq!(
+            pairs,
+            vec![
+                (13, "NSE_INDEX", idx_code),
+                (25, "NSE_INDEX", idx_code),
+                (51, BSE_INDEX_ROW_NAME, idx_code),
+            ]
+        );
+
+        // If an NSE index row already carries security_id 51 in IDX_I, BSE SENSEX
+        // with the same id must not produce a duplicate IDX_I row.
+        let colliding = vec![
+            master_row(51, "NSE COLLISION", "NSE", InstrumentClass::Index),
+            master_row(51, "SENSEX", "BSE", InstrumentClass::Index),
+        ];
+        let deduped = spot_index_mappings(&colliding);
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].index_name, "NSE_INDEX");
+    }
+
+    #[test]
+    fn test_narrowed_and_broad_spot_writers_include_bse_sensex_and_keep_resolved_nse_only() {
+        use tickvault_core::instrument::master_csv::{InstrumentClass, JoinOutcome};
+
+        let master = vec![
+            master_row(13, "NIFTY 50", "NSE", InstrumentClass::Index),
+            master_row(51, "SENSEX", "BSE", InstrumentClass::Index),
+            master_row(69, "BANKEX", "BSE", InstrumentClass::Index),
+            master_row(61, "SENSEX50", "BSE", InstrumentClass::Index),
+            mrow(2885, "RELIANCE", InstrumentClass::Equity, "", "EQ", "NSE"),
+            mrow(
+                9001,
+                "RELIANCE28DEC",
+                InstrumentClass::StockFuture,
+                "RELIANCE",
+                "",
+                "NSE",
+            ),
+            mrow(
+                500_325,
+                "RELIANCE",
+                InstrumentClass::Equity,
+                "",
+                "EQ",
+                "BSE",
+            ),
+        ];
+
+        // 1) narrowed_spot_mappings carries NSE index + BSE SENSEX + NSE F&O underlying.
+        let narrowed = narrowed_spot_mappings(&master);
+        let narrowed_ids: Vec<u64> = narrowed.iter().map(|e| e.security_id).collect();
+        assert_eq!(narrowed_ids, vec![13, 51, 2885]);
+        assert_eq!(narrowed[1].index_name, BSE_INDEX_ROW_NAME);
+
+        // 2) write_broad_mapping writes BSE SENSEX ("BSE_INDEX", 51, IDX_I) while
+        //    preserving `artifact.resolved == outcome.resolved.len()` (NSE equities only).
+        let dir =
+            std::env::temp_dir().join(format!("tv-w46-broad-sensex-spot-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        let date = "2026-12-27";
+        let index = build_isin_index(&master);
+        let outcome = JoinOutcome {
+            resolved: vec![resolved(NTM_INDEX_NAME, "RELIANCE", 2885)],
+            unresolved: Vec::new(),
+        };
+        let lock = write_broad_mapping(
+            &dir,
+            date,
+            &master,
+            &index,
+            &outcome,
+            chrono::Utc::now(),
+            None,
+        )
+        .expect("broad mapping written");
+        drop(lock);
+        let body = std::fs::read_to_string(mapping_artifact_in(&dir, date)).expect("read");
+        drop(std::fs::remove_dir_all(&dir));
+        let json: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(
+            json["resolved"].as_u64(),
+            Some(1),
+            "artifact.resolved must stay NSE equities only for stock_movers.rs"
+        );
+        let rows = json["mappings"].as_array().expect("mappings array");
+        assert!(rows.iter().any(|r| {
+            r["index_name"].as_str() == Some(BSE_INDEX_ROW_NAME)
+                && r["security_id"].as_u64() == Some(51)
+                && r["exchange_segment"].as_u64() == Some(0)
+        }));
+        assert!(
+            !rows
+                .iter()
+                .any(|r| { matches!(r["security_id"].as_u64(), Some(69 | 61 | 500_325)) })
+        );
     }
 
     #[test]

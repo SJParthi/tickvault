@@ -32,6 +32,7 @@ use tickvault_common::option_chain::{
     ChainGroup, ChainRow, ChainSnapshot, Known, OpenInterest, Unknown,
 };
 use tickvault_common::price_precision::f32_to_f64_clean;
+use tickvault_trading::brutex_host::contract_sheet::ContractLookup;
 use tickvault_trading::brutex_host::strike_rule::RuleRefusal;
 
 use super::ContractKey;
@@ -41,6 +42,7 @@ use super::history::DayHistory;
 use super::layout::{Layout, LayoutGroup, LayoutRow};
 use super::tap::{ChainPacket, PacketKind};
 use super::yesterday::YesterdayOpenInterest;
+use crate::contract_facts::ContractFactsDay;
 use crate::expiry_scope_check::ymd_of;
 
 const NANOS_PER_SEC: i64 = 1_000_000_000;
@@ -197,6 +199,37 @@ impl ChainKeeper {
     /// The shape the next picture takes.
     pub fn set_layout(&mut self, layout: Layout) {
         self.layout = Some(layout);
+    }
+
+    /// Whether the installed layout already equals `other`. O(layout).
+    #[must_use]
+    pub fn layout_eq(&self, other: &Layout) -> bool {
+        self.layout.as_ref() == Some(other)
+    }
+
+    /// Drops any early-boot reading whose contract is now known to be a
+    /// non-option (such as an NSE or BSE future), reclaiming slots under
+    /// [`MAX_DAILY_UNIVERSE_SIZE`] and repairing `since_ist_ns` so an
+    /// early-boot future's timestamp never pollutes it. Unknown or ambiguous
+    /// keys stay untouched. O(held), called when today's contract facts are
+    /// installed.
+    pub fn prune_known_non_options(&mut self, facts: &ContractFactsDay) {
+        let before = self.held.len();
+        self.held.retain(|k, _| {
+            !matches!(
+                facts.lookup(k.0, k.1),
+                ContractLookup::Known(f) if f.option.is_none()
+            )
+        });
+        if self.held.is_empty() {
+            self.since_ist_ns = None;
+        } else if self.held.len() < before {
+            self.since_ist_ns = self
+                .held
+                .values()
+                .filter_map(|h| h.reading.updated_ist_ns)
+                .min();
+        }
     }
 
     /// What is held for one contract.
@@ -559,5 +592,163 @@ mod wave42_tests {
                 .expect("after snapshot");
             assert_eq!(after_snap.rows[0].greeks, Err(Unknown::Expired));
         }
+    }
+}
+
+#[cfg(test)]
+mod wave46_tests {
+    use tickvault_common::constants::EXCHANGE_SEGMENT_BSE_FNO;
+
+    use super::super::fixture::{NIFTY_IDS, chain, facts, packet, ten};
+    use super::*;
+    use crate::dhan_contract_universe::ContractRow;
+
+    fn future_row(id: u64, exchange: &str, class: &str, underlying: &str, lot: u32) -> ContractRow {
+        ContractRow {
+            i: id,
+            x: exchange.into(),
+            c: class.into(),
+            e: 20_261_229,
+            s: 0,
+            l: String::new(),
+            u: underlying.into(),
+            z: lot,
+        }
+    }
+
+    #[test]
+    fn test_wave46_prune_known_non_options_evicts_futures_and_keeps_options() {
+        let mut rows = chain("OPTIDX", "NIFTY", 20_261_229, &[2_400_000], NIFTY_IDS);
+        rows.push(future_row(50_001, "NSE", "FUTIDX", "NIFTY", 75));
+        rows.push(future_row(50_002, "NSE", "FUTSTK", "RELIANCE", 500));
+        rows.push(future_row(60_001, "BSE", "FUTIDX", "SENSEX", 20));
+        let table = facts(&rows);
+
+        let day = ten().div_euclid(SECS_PER_DAY);
+        let mut keeper = ChainKeeper::new(0.06, 5);
+        keeper.roll_to(day);
+
+        // Early-boot packets arrive before `facts` is loaded: option, NSE
+        // index/stock futures, BSE SENSEX future, and an unlisted derivative.
+        let opt_pkt = packet(NIFTY_IDS, ten(), 100.0, 650);
+        let nse_idx_fut = packet(50_001, ten(), 24_050.0, 150);
+        let nse_stk_fut = packet(50_002, ten(), 1_305.0, 500);
+        let mut bse_idx_fut = packet(60_001, ten(), 79_500.0, 40);
+        bse_idx_fut.segment = EXCHANGE_SEGMENT_BSE_FNO;
+        let unknown_pkt = packet(99_999, ten(), 50.0, 100);
+
+        for pkt in [
+            &opt_pkt,
+            &nse_idx_fut,
+            &nse_stk_fut,
+            &bse_idx_fut,
+            &unknown_pkt,
+        ] {
+            keeper.on_packet(pkt, Some(2_400_000));
+        }
+        assert_eq!(keeper.held.len(), 5);
+
+        keeper.prune_known_non_options(&table);
+
+        assert_eq!(keeper.held.len(), 2);
+        assert!(
+            keeper
+                .reading((NIFTY_IDS, EXCHANGE_SEGMENT_NSE_FNO))
+                .is_some()
+        );
+        assert!(keeper.reading((99_999, EXCHANGE_SEGMENT_NSE_FNO)).is_some());
+        assert!(keeper.reading((50_001, EXCHANGE_SEGMENT_NSE_FNO)).is_none());
+        assert!(keeper.reading((50_002, EXCHANGE_SEGMENT_NSE_FNO)).is_none());
+        assert!(keeper.reading((60_001, EXCHANGE_SEGMENT_BSE_FNO)).is_none());
+    }
+
+    #[test]
+    fn test_wave46_prune_known_non_options_resets_and_recomputes_since_ist_ns() {
+        use super::super::fixture::NS;
+
+        let mut rows = chain(
+            "OPTIDX",
+            "NIFTY",
+            20_261_229,
+            &[2_400_000, 2_405_000],
+            NIFTY_IDS,
+        );
+        rows.push(future_row(50_001, "NSE", "FUTIDX", "NIFTY", 75));
+        rows.push(future_row(60_001, "BSE", "FUTIDX", "SENSEX", 20));
+        let table = facts(&rows);
+        let day = ten().div_euclid(SECS_PER_DAY);
+
+        // Case 1: Only futures ticked early-boot -> pruning empties `held` and resets
+        // `since_ist_ns` back to `None` so future timestamps never pollute it.
+        let mut only_futures = ChainKeeper::new(0.06, 5);
+        only_futures.roll_to(day);
+        let nse_fut = packet(50_001, ten() - 30, 24_050.0, 150);
+        let mut bse_fut = packet(60_001, ten() - 25, 79_500.0, 40);
+        bse_fut.segment = EXCHANGE_SEGMENT_BSE_FNO;
+        only_futures.on_packet(&nse_fut, Some(2_400_000));
+        only_futures.on_packet(&bse_fut, Some(79_400_000));
+        assert_eq!(only_futures.since_ist_ns, Some((ten() - 30) * NS));
+        only_futures.prune_known_non_options(&table);
+        assert!(only_futures.held.is_empty());
+        assert_eq!(only_futures.since_ist_ns, None);
+
+        // Case 2: Future ticked first at T-30, then options ticked at T-10 and T-5 ->
+        // pruning removes the future and recomputes `since_ist_ns` as min over remaining
+        // options (T-10, NOT the evicted future's T-30).
+        let mut mixed = ChainKeeper::new(0.06, 5);
+        mixed.roll_to(day);
+        let opt_early = packet(NIFTY_IDS, ten() - 10, 100.0, 650);
+        let opt_late = packet(NIFTY_IDS + 1, ten() - 5, 95.0, 650);
+        mixed.on_packet(&nse_fut, Some(2_400_000));
+        mixed.on_packet(&opt_early, Some(2_400_000));
+        mixed.on_packet(&opt_late, Some(2_400_000));
+        assert_eq!(mixed.since_ist_ns, Some((ten() - 30) * NS));
+        mixed.prune_known_non_options(&table);
+        assert_eq!(mixed.held.len(), 2);
+        assert_eq!(mixed.since_ist_ns, Some((ten() - 10) * NS));
+    }
+
+    #[test]
+    fn test_wave46_layout_eq_matches_installed_layout() {
+        use super::super::layout::build_layout;
+
+        let mut rows = chain(
+            "OPTIDX",
+            "NIFTY",
+            20_261_229,
+            &[2_400_000, 2_405_000],
+            NIFTY_IDS,
+        );
+        rows.push(future_row(50_001, "NSE", "FUTIDX", "NIFTY", 75));
+        rows.push(future_row(60_001, "BSE", "FUTIDX", "SENSEX", 20));
+        let table = facts(&rows);
+
+        let base = build_layout(&table, &[(NIFTY_IDS, EXCHANGE_SEGMENT_NSE_FNO)], |_| {
+            Some((13, 0))
+        });
+        let with_futures = build_layout(
+            &table,
+            &[
+                (NIFTY_IDS, EXCHANGE_SEGMENT_NSE_FNO),
+                (50_001, EXCHANGE_SEGMENT_NSE_FNO),
+                (60_001, EXCHANGE_SEGMENT_BSE_FNO),
+            ],
+            |_| Some((13, 0)),
+        );
+        let with_more_options = build_layout(
+            &table,
+            &[
+                (NIFTY_IDS, EXCHANGE_SEGMENT_NSE_FNO),
+                (NIFTY_IDS + 1, EXCHANGE_SEGMENT_NSE_FNO),
+            ],
+            |_| Some((13, 0)),
+        );
+
+        let mut keeper = ChainKeeper::new(0.06, 5);
+        assert!(!keeper.layout_eq(&base));
+        keeper.set_layout(base.clone());
+        assert!(keeper.layout_eq(&base));
+        assert!(keeper.layout_eq(&with_futures));
+        assert!(!keeper.layout_eq(&with_more_options));
     }
 }

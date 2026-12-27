@@ -448,6 +448,18 @@ fn store_artifact(
 /// tracked; this one is what the lane actually subscribes.
 pub const FULL_CHAIN_INDEX_UNDERLYINGS: [&str; 2] = ["NIFTY", "BANKNIFTY"];
 
+/// BSE index underlyings whose futures are authorized on `BSE_FNO`
+/// (Wave 46: SENSEX `FUTIDX` joins NSE index and stock futures; BSE options
+/// remain excluded via [`derivative_segment`]).
+pub const BSE_FUTURE_INDEX_UNDERLYINGS: [&str; 1] = ["SENSEX"];
+
+/// Maximum distinct future expiries admitted per `(segment, underlying)`.
+///
+/// NSE and BSE list three monthly expiries under normal conditions; capping at
+/// six preserves all near/next/far and quarterly contracts while bounding
+/// runaway vendor master rows.
+pub const MAX_EXPIRIES_PER_FUTURE_UNDERLYING: usize = 6;
+
 /// Percentage of stock-option underlyings that must be PRICED before a
 /// contract selection is treated as final.
 ///
@@ -630,6 +642,10 @@ fn record_contract_spot_coverage(selection: &ContractSelection) {
     // APPROVED: cast — bounded by the contract file.
     metrics::gauge!("tv_dhan_contracts_left_out_for_room")
         .set(selection.dropped_for_capacity as f64);
+    // APPROVED: cast — bounded by the contract file.
+    metrics::gauge!("tv_dhan_contract_index_futures").set(selection.index_futures as f64);
+    // APPROVED: cast — bounded by the contract file.
+    metrics::gauge!("tv_dhan_contract_stock_futures").set(selection.stock_futures as f64);
 }
 
 /// Record the terminal verdict. One increment per reason, once per session;
@@ -696,12 +712,12 @@ pub struct ContractSelection {
     /// The contracts to subscribe, deduped on the I-P1-11 composite key and
     /// sorted deterministically.
     pub instruments: Vec<SubscribeInstrument>,
-    // Futures are NOT selected. The operator removed the entire futures
-    // subscription on 2026-09-18 (equity underlying spots and options only —
-    // `websocket-connection-scope-lock.md`, "2026-09-18 (THIRD)"), so there is
-    // no `index_futures` / `stock_futures` count here. A counter with nothing
-    // feeding it reads as "none selected today" when the truth is "never
-    // selected", which is the dead-monitor class the house rules forbid.
+    /// Index futures selected (NSE index futures + BSE SENSEX futures, all live
+    /// expiries up to [`MAX_EXPIRIES_PER_FUTURE_UNDERLYING`] per underlying).
+    pub index_futures: usize,
+    /// Stock futures selected (NSE stock futures, all live expiries up to
+    /// [`MAX_EXPIRIES_PER_FUTURE_UNDERLYING`] per underlying).
+    pub stock_futures: usize,
     /// Index options selected (current expiry, full chain, 2 underlyings).
     pub index_options: usize,
     /// The full-chain indices the contract file lists no live option for.
@@ -794,6 +810,8 @@ pub struct ContractSelection {
     /// exactly how one liquid stock printing at 09:15:30 used to close the
     /// selection for every other stock in the master.
     pub stock_option_underlyings: usize,
+    /// Rows refused for carrying a zero `security_id` (absent-field sentinel).
+    pub refused_zero_id: usize,
     /// Rows refused for carrying no usable expiry at all.
     pub refused_no_expiry: usize,
     /// Rows refused for having ALREADY expired.
@@ -818,6 +836,11 @@ pub struct ContractSelection {
     pub refused_unknown_segment: usize,
     /// Contracts dropped as duplicates of an already-selected composite key.
     pub deduped: usize,
+    /// Conflicting active duplicate future rows sharing a `(security_id, segment)`
+    /// composite key with a differing `(class, underlying, expiry_ymd)`. Counted
+    /// here rather than logged per row so selection stays pure and log-bounded;
+    /// `select_and_publish_contracts` emits ONE summary warning when non-zero.
+    pub conflicting_future_duplicates: usize,
     /// Contracts the envelope could not fit even at an ATM window of zero.
     pub dropped_for_capacity: usize,
     /// The selected option legs, NEAREST THE MONEY FIRST, capped at
@@ -866,6 +889,58 @@ pub fn derivative_segment(exch_id: &str) -> Option<ExchangeSegment> {
     }
 }
 
+/// Allocation-free ASCII case-insensitive substring check for NSE vendor
+/// `NSETEST` dummy futures (e.g. `"NSETEST"`, `"nsetest"`, `"011NseTest"`).
+fn contains_nsetest_ascii_ci(s: &str) -> bool {
+    s.as_bytes()
+        .windows(7)
+        .any(|w| w.eq_ignore_ascii_case(b"NSETEST"))
+}
+
+/// Returns `true` when `s` contains any ASCII or Unicode control character
+/// (`\x00`, `\n`, `\r`, `\t`, etc.), which must never enter a symbol or label.
+fn has_control_char(s: &str) -> bool {
+    s.chars().any(char::is_control)
+}
+
+/// Maps a futures master row's `(class, exch_id, underlying)` to the
+/// derivative segment we subscribe, or `None` when out of scope.
+///
+/// Kept strictly separate from [`derivative_segment`] (which stays NSE-only
+/// for options) so option-only callers continue refusing all BSE options while
+/// BSE SENSEX `FUTIDX` contracts resolve to `BSE_FNO`.
+#[must_use]
+pub fn future_segment(
+    class: InstrumentClass,
+    exch_id: &str,
+    underlying: &str,
+) -> Option<ExchangeSegment> {
+    if has_control_char(underlying) {
+        return None;
+    }
+    match (class, exch_id, underlying.trim()) {
+        (InstrumentClass::IndexFuture | InstrumentClass::StockFuture, "NSE", u)
+            if !u.is_empty() && !contains_nsetest_ascii_ci(u) =>
+        {
+            Some(ExchangeSegment::NseFno)
+        }
+        (InstrumentClass::IndexFuture, "BSE", u) if BSE_FUTURE_INDEX_UNDERLYINGS.contains(&u) => {
+            Some(ExchangeSegment::BseFno)
+        }
+        _ => None,
+    }
+}
+
+/// Subscription-plan sort tiers for [`select_contract_universe`].
+///
+/// Tiering guarantees all futures (including `BSE_FNO` SENSEX) sit at the head
+/// of `ContractSelection::instruments` on Sockets 1..4 rather than sorting
+/// `BseFno` past index 20,000 into Socket 0 overflow.
+const TIER_INDEX_FUTURE: u8 = 0;
+const TIER_STOCK_FUTURE: u8 = 1;
+const TIER_INDEX_OPTION: u8 = 2;
+const TIER_STOCK_OPTION: u8 = 3;
+
 /// One contract, reduced to what selection needs.
 ///
 /// Borrowed from the master rather than cloned: the master is ~150,000 rows
@@ -876,7 +951,6 @@ struct Contract<'a> {
     segment: ExchangeSegment,
     expiry_ymd: u32,
     strike_paise: i64,
-    leg: OptionLeg,
     underlying: &'a str,
 }
 
@@ -884,6 +958,131 @@ struct Contract<'a> {
 #[derive(Debug, Default)]
 struct UnderlyingBucket<'a> {
     options: Vec<Contract<'a>>,
+}
+
+/// Validates and buckets one futures row in pass 1 of
+/// [`select_contract_universe`].
+///
+/// NSE vendor `NSETEST` dummies (ASCII case-insensitive) are skipped cleanly
+/// without polluting `refused_unknown_segment`; every other out-of-scope
+/// exchange/underlying increments `refused_unknown_segment`. Conflicting active
+/// duplicates sharing `(security_id, segment)` with a different
+/// `(class, underlying, expiry_ymd)` increment
+/// `out.conflicting_future_duplicates` (logged once as a bounded summary at
+/// attach) while deterministic tier/bucket sorting resolves order and counts
+/// `out.deduped`.
+fn admit_future_row<'a>(
+    row: &'a MasterRow,
+    underlying: &'a str,
+    seen_future_keys: &mut HashMap<(SecurityId, ExchangeSegment), (InstrumentClass, &'a str, u32)>,
+    index_fut: &mut HashMap<(ExchangeSegment, &'a str), Vec<Contract<'a>>>,
+    stock_fut: &mut HashMap<(ExchangeSegment, &'a str), Vec<Contract<'a>>>,
+    out: &mut ContractSelection,
+) {
+    if has_control_char(underlying) {
+        out.refused_no_underlying += 1;
+        return;
+    }
+    if row.exch_id == "NSE" && contains_nsetest_ascii_ci(underlying) {
+        return;
+    }
+    let Some(segment) = future_segment(row.class, &row.exch_id, underlying) else {
+        out.refused_unknown_segment += 1;
+        return;
+    };
+    let key = (row.security_id, segment);
+    let ident = (row.class, underlying, row.expiry_ymd);
+    match seen_future_keys.entry(key) {
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            slot.insert(ident);
+        }
+        std::collections::hash_map::Entry::Occupied(slot) => {
+            let prev = *slot.get();
+            if prev != ident {
+                out.conflicting_future_duplicates += 1;
+            }
+        }
+    }
+    let c = Contract {
+        security_id: row.security_id,
+        segment,
+        expiry_ymd: row.expiry_ymd,
+        strike_paise: 0,
+        underlying,
+    };
+    let target = if row.class == InstrumentClass::IndexFuture {
+        index_fut
+    } else {
+        stock_fut
+    };
+    target.entry((segment, underlying)).or_default().push(c);
+}
+
+/// Pushes one futures tier (`index_fut` or `stock_fut`) across underlyings in
+/// deterministic `(expiry_ymd, segment.binary_code(), underlying, security_id)`
+/// order so front-month contracts across every underlying (e.g. `NIFTY` and
+/// `SENSEX`) survive ahead of far-month expiries when capacity binds.
+///
+/// Each `(segment, underlying)` is capped at
+/// [`MAX_EXPIRIES_PER_FUTURE_UNDERLYING`] distinct expiries. Duplicate
+/// `(security_id, segment)` keys are checked FIRST (against both `chosen` and
+/// already-dropped excess/over-capacity keys) so duplicates never burn expiry
+/// slots and never inflate `out.dropped_for_capacity`.
+fn push_futures_tier<'a>(
+    buckets: &mut HashMap<(ExchangeSegment, &'a str), Vec<Contract<'a>>>,
+    tier: u8,
+    capacity: usize,
+    chosen: &mut HashSet<(SecurityId, ExchangeSegment)>,
+    picked: &mut Vec<(u8, SubscribeInstrument)>,
+    out: &mut ContractSelection,
+) -> usize {
+    let total: usize = buckets.values().map(Vec::len).sum();
+    let mut all: Vec<Contract<'a>> = Vec::with_capacity(total);
+    for contracts in buckets.values_mut() {
+        all.append(contracts);
+    }
+    all.sort_unstable_by_key(|c| {
+        (
+            c.expiry_ymd,
+            c.segment.binary_code(),
+            c.underlying,
+            c.security_id,
+        )
+    });
+
+    let mut expiry_state: HashMap<(ExchangeSegment, &'a str), (usize, Option<u32>)> =
+        HashMap::with_capacity(buckets.len());
+    let mut seen_dropped: HashSet<(SecurityId, ExchangeSegment)> = HashSet::new();
+    let mut added = 0usize;
+
+    for c in &all {
+        let key = (c.security_id, c.segment);
+        if chosen.contains(&key) || seen_dropped.contains(&key) {
+            out.deduped += 1;
+            continue;
+        }
+        let (distinct_expiries, last_expiry) = expiry_state
+            .entry((c.segment, c.underlying))
+            .or_insert((0, None));
+        if *last_expiry != Some(c.expiry_ymd) {
+            *distinct_expiries += 1;
+            *last_expiry = Some(c.expiry_ymd);
+        }
+        if *distinct_expiries > MAX_EXPIRIES_PER_FUTURE_UNDERLYING {
+            seen_dropped.insert(key);
+            out.dropped_for_capacity += 1;
+            continue;
+        }
+        match push_contract(c, tier, capacity, chosen, picked) {
+            PushOutcome::Added => added += 1,
+            PushOutcome::Duplicate => out.deduped += 1,
+            PushOutcome::NoRoom => {
+                seen_dropped.insert(key);
+                out.dropped_for_capacity += 1;
+            }
+        }
+    }
+    added
 }
 
 /// Selects the contract universe from today's master.
@@ -921,23 +1120,28 @@ pub fn select_contract_universe(
 
     // ---- pass 1: bucket by underlying, O(rows) ----
     //
-    // Two buckets, not one flat list, because every downstream decision is
-    // per-underlying: which expiry is nearest, where ATM sits, whether a full
-    // chain is authorized. A flat list would need a scan per underlying.
-    //
-    // No future bucket: futures are refused above, before this point.
+    // Separate buckets per class so every downstream decision is per-underlying:
+    // which expiry is nearest, where ATM sits, whether a full chain is
+    // authorized, and composite `(segment, underlying)` for futures so NSE and
+    // BSE futures can never collide.
+    let mut index_fut: HashMap<(ExchangeSegment, &str), Vec<Contract<'_>>> = HashMap::new();
+    let mut stock_fut: HashMap<(ExchangeSegment, &str), Vec<Contract<'_>>> = HashMap::new();
+    let mut seen_future_keys: HashMap<(SecurityId, ExchangeSegment), (InstrumentClass, &str, u32)> =
+        HashMap::new();
     let mut index_opt: HashMap<&str, UnderlyingBucket<'_>> = HashMap::new();
     let mut stock_opt: HashMap<&str, UnderlyingBucket<'_>> = HashMap::new();
 
     for row in rows {
         let class = row.class;
-        if !class.is_option() {
+        if !(class.is_future() || class.is_option()) {
             continue;
         }
-        let Some(segment) = derivative_segment(&row.exch_id) else {
-            out.refused_unknown_segment += 1;
+        // A zero security_id is the parser's absent-field sentinel; subscribing
+        // it would send a corrupt id to Dhan.
+        if row.security_id == 0 {
+            out.refused_zero_id += 1;
             continue;
-        };
+        }
         // An expiry of 0 is the parser's "absent or unusable" answer. A
         // contract with no expiry cannot be placed on a ladder, and guessing
         // one would let a garbled row win the nearest-expiry slot.
@@ -949,15 +1153,44 @@ pub fn select_contract_universe(
         // read after IST midnight — is ALL expired rows, and without this
         // counter it would select nothing while reporting zero refusals,
         // which reads identically to a market with no derivatives.
+        // Option 2: `expiry_ymd >= today_ymd` stays LIVE through close, dropped
+        // on T+1.
         if row.expiry_ymd < today_ymd {
             out.refused_expired += 1;
             continue;
         }
         // Its own counter, not the expiry one. A row with a good expiry and no
-        // underlying is a different defect, and filing it under
-        // `refused_no_expiry` sends triage at the wrong column.
-        if row.underlying_symbol.is_empty() {
+        // underlying (or control characters in the symbol) is a different
+        // defect, and filing it under `refused_no_expiry` sends triage at the
+        // wrong column.
+        if has_control_char(&row.underlying_symbol) {
             out.refused_no_underlying += 1;
+            continue;
+        }
+        let underlying = row.underlying_symbol.trim();
+        if underlying.is_empty() {
+            out.refused_no_underlying += 1;
+            continue;
+        }
+        if class.is_future() {
+            admit_future_row(
+                row,
+                underlying,
+                &mut seen_future_keys,
+                &mut index_fut,
+                &mut stock_fut,
+                &mut out,
+            );
+            continue;
+        }
+        let Some(segment) = derivative_segment(&row.exch_id) else {
+            out.refused_unknown_segment += 1;
+            continue;
+        };
+        // An option with no positive strike or no leg cannot be placed on a
+        // ladder either.
+        if row.strike_paise <= 0 || row.option_leg == OptionLeg::None {
+            out.refused_no_strike += 1;
             continue;
         }
         let c = Contract {
@@ -965,43 +1198,49 @@ pub fn select_contract_universe(
             segment,
             expiry_ymd: row.expiry_ymd,
             strike_paise: row.strike_paise,
-            leg: row.option_leg,
             underlying: row.underlying_symbol.as_str(),
         };
-        match class {
-            InstrumentClass::IndexOption | InstrumentClass::StockOption => {
-                // An option with no strike or no leg cannot be placed on a
-                // ladder either.
-                if c.strike_paise == 0 {
-                    out.refused_no_strike += 1;
-                    continue;
-                }
-                if c.leg == OptionLeg::None {
-                    out.refused_no_strike += 1;
-                    continue;
-                }
-                let target = if class == InstrumentClass::IndexOption {
-                    &mut index_opt
-                } else {
-                    &mut stock_opt
-                };
-                target.entry(c.underlying).or_default().options.push(c);
-            }
-            _ => {}
-        }
+        let target = if class == InstrumentClass::IndexOption {
+            &mut index_opt
+        } else {
+            &mut stock_opt
+        };
+        target.entry(c.underlying).or_default().options.push(c);
     }
-    // ---- assemble in priority order ----
+    // ---- assemble in strict priority order ----
     //
     // Priority is what makes the capacity bound principled: when the envelope
     // binds, what gives way is the far-from-the-money tail of stock options,
-    // never an index chain.
+    // never a future and never an index chain.
     let mut chosen: HashSet<(SecurityId, ExchangeSegment)> = HashSet::new();
-    let mut picked: Vec<SubscribeInstrument> = Vec::new();
-    // Every pushed leg with its distance from the money, for the backup
+    let mut picked: Vec<(u8, SubscribeInstrument)> = Vec::new();
+    // Every pushed option leg with its distance from the money, for the backup
     // ranking (scope lock 2026-10-02). See `ContractSelection::backup_rank`.
     let mut ranked: Vec<BackupRankEntry<'_>> = Vec::new();
 
-    // 1. Index options — FULL chain, current expiry, exactly the two
+    // Tier 0: Index futures (NSE + BSE SENSEX), all live expiries up to
+    // `MAX_EXPIRIES_PER_FUTURE_UNDERLYING` per `(segment, underlying)`.
+    out.index_futures += push_futures_tier(
+        &mut index_fut,
+        TIER_INDEX_FUTURE,
+        capacity,
+        &mut chosen,
+        &mut picked,
+        &mut out,
+    );
+
+    // Tier 1: Stock futures (NSE), all live expiries up to
+    // `MAX_EXPIRIES_PER_FUTURE_UNDERLYING` per `(segment, underlying)`.
+    out.stock_futures += push_futures_tier(
+        &mut stock_fut,
+        TIER_STOCK_FUTURE,
+        capacity,
+        &mut chosen,
+        &mut picked,
+        &mut out,
+    );
+
+    // Tier 2: Index options — FULL chain, current expiry, exactly the two
     // authorized underlyings. No spot price needed: taking every strike is
     // what "entire options contracts" means.
     for underlying in FULL_CHAIN_INDEX_UNDERLYINGS {
@@ -1062,7 +1301,7 @@ pub fn select_contract_universe(
             )
         });
         for c in chain {
-            match push_contract(c, capacity, &mut chosen, &mut picked) {
+            match push_contract(c, TIER_INDEX_OPTION, capacity, &mut chosen, &mut picked) {
                 PushOutcome::Added => {
                     out.index_options += 1;
                     ranked.push(BackupRankEntry::new(c, centre, 0));
@@ -1073,7 +1312,7 @@ pub fn select_contract_universe(
         }
     }
 
-    // 2. Stock options — current expiry, ATM ± window, both legs. The only
+    // Tier 3: Stock options — current expiry, ATM ± window, both legs. The only
     // class that needs a live price, and the only one that shrinks.
     //
     // The window is chosen BEFORE anything is pushed so the result is the
@@ -1089,7 +1328,7 @@ pub fn select_contract_universe(
             for ladder in &ladders {
                 let reference = ladder.strikes.get(ladder.atm).copied().unwrap_or(0);
                 for c in ladder.within(window) {
-                    match push_contract(c, capacity, &mut chosen, &mut picked) {
+                    match push_contract(c, TIER_STOCK_OPTION, capacity, &mut chosen, &mut picked) {
                         PushOutcome::Added => {
                             out.stock_options += 1;
                             ranked.push(BackupRankEntry::new(c, reference, 1));
@@ -1127,10 +1366,14 @@ pub fn select_contract_universe(
         }
     }
 
-    // Deterministic order so two runs over the same master produce the same
-    // subscribe batches, which is what makes a diff between days meaningful.
-    picked.sort_unstable_by_key(|i| (i.segment as u8, i.security_id));
-    out.instruments = picked;
+    // Deterministic tiered order: Tier 0 (index futures, NSE + BSE SENSEX) ->
+    // Tier 1 (stock futures) -> Tier 2 (index options) -> Tier 3 (stock
+    // options), ordered by `(tier, segment.binary_code(), security_id)`.
+    // Sorting by segment alone would push `BseFno` past index 20,000 into
+    // Socket 0 overflow; tiering keeps every future at the head of the plan.
+    picked
+        .sort_unstable_by_key(|&(tier, inst)| (tier, inst.segment.binary_code(), inst.security_id));
+    out.instruments = picked.into_iter().map(|(_, inst)| inst).collect();
     out.backup_rank = backup_rank_from(ranked);
     out
 }
@@ -1188,7 +1431,7 @@ fn backup_rank_from(mut ranked: Vec<BackupRankEntry<'_>>) -> Vec<SubscribeInstru
             a.underlying,
             a.strike_paise,
             a.instrument.security_id,
-            a.instrument.segment as u8,
+            a.instrument.segment.binary_code(),
         )
             .cmp(&(
                 b.distance_ppm,
@@ -1196,7 +1439,7 @@ fn backup_rank_from(mut ranked: Vec<BackupRankEntry<'_>>) -> Vec<SubscribeInstru
                 b.underlying,
                 b.strike_paise,
                 b.instrument.security_id,
-                b.instrument.segment as u8,
+                b.instrument.segment.binary_code(),
             ))
     });
     ranked
@@ -1295,25 +1538,29 @@ enum PushOutcome {
 /// selection that never existed, which is worse than the truncation itself.
 fn push_contract(
     c: &Contract<'_>,
+    tier: u8,
     capacity: usize,
     chosen: &mut HashSet<(SecurityId, ExchangeSegment)>,
-    picked: &mut Vec<SubscribeInstrument>,
+    picked: &mut Vec<(u8, SubscribeInstrument)>,
 ) -> PushOutcome {
-    if picked.len() >= capacity {
-        return PushOutcome::NoRoom;
-    }
     // The I-P1-11 composite, never the id alone: two instruments can share a
     // numeric id across segments, and deduping on the id would silently drop
     // one of two real contracts.
-    if chosen.insert((c.security_id, c.segment)) {
-        picked.push(SubscribeInstrument {
+    if chosen.contains(&(c.security_id, c.segment)) {
+        return PushOutcome::Duplicate;
+    }
+    if picked.len() >= capacity {
+        return PushOutcome::NoRoom;
+    }
+    chosen.insert((c.security_id, c.segment));
+    picked.push((
+        tier,
+        SubscribeInstrument {
             security_id: c.security_id,
             segment: c.segment,
-        });
-        PushOutcome::Added
-    } else {
-        PushOutcome::Duplicate
-    }
+        },
+    ));
+    PushOutcome::Added
 }
 
 /// Legs an expiry must carry before it is treated as a real chain: two
@@ -2126,7 +2373,7 @@ pub fn spot_labels_from(
 ///
 /// [`contract_label`]: crate::contract_underlying_map::contract_label
 #[must_use]
-pub(crate) fn option_labels_from(
+pub fn option_labels_from(
     contracts: &[ContractRow],
     today_ymd: u32,
 ) -> tickvault_storage::candle_contract_labels::CandleContractLabels {
@@ -2153,6 +2400,123 @@ pub(crate) fn option_labels_from(
                     .as_str(),
             ),
         );
+    }
+    out
+}
+
+/// Futures names for EVERY authorized futures row of the day's contract file,
+/// keyed as the candle writer probes them (`(security_id as i64, segment string)`).
+///
+/// Mirrors [`option_labels_from`]: uncapped, zero-id refused, duplicate
+/// composite keys reduced via `expiry_scope_check::preferred_future_rows` so a
+/// reused derivative id is named from the active contract the selector would
+/// admit rather than an expired twin.
+#[must_use]
+pub fn future_labels_from(
+    contracts: &[ContractRow],
+    today_ymd: u32,
+) -> tickvault_storage::candle_contract_labels::CandleContractLabels {
+    let preferred = crate::expiry_scope_check::preferred_future_rows(contracts, today_ymd);
+    let mut out: tickvault_storage::candle_contract_labels::CandleContractLabels =
+        tickvault_storage::candle_contract_labels::CandleContractLabels::with_capacity_and_hasher(
+            preferred.len(),
+            ahash::RandomState::default(),
+        );
+    for row in preferred {
+        let class = match row.c.as_str() {
+            "FUTIDX" => InstrumentClass::IndexFuture,
+            "FUTSTK" => InstrumentClass::StockFuture,
+            _ => continue,
+        };
+        if row.i == 0 || row.e == 0 || has_control_char(&row.u) || row.u.trim().is_empty() {
+            continue;
+        }
+        let Some(segment) = future_segment(class, &row.x, &row.u) else {
+            continue;
+        };
+        let Ok(id) = i64::try_from(row.i) else {
+            continue;
+        };
+        let seg = tickvault_common::segment::segment_code_to_str(segment.binary_code());
+        out.insert(
+            (id, seg),
+            std::sync::Arc::from(
+                crate::contract_underlying_map::future_label(row.u.trim(), row.e).as_str(),
+            ),
+        );
+    }
+    out
+}
+
+/// Unified derivative names (options AND authorized futures) for EVERY row of
+/// the day's contract file, keyed as the candle writer probes them
+/// (`(security_id as i64, segment string)`).
+///
+/// Uses `expiry_scope_check::preferred_derivative_rows` so cross-class ID reuse
+/// (e.g. an expired future sharing `(id, NSE_FNO)` with a live option, or an
+/// expired option sharing `(id, NSE_FNO)` with a live future) resolves in favor
+/// of the live authorized contract instead of letting a second `.extend(...)`
+/// overwrite a live option label with an expired future label.
+#[must_use]
+pub(crate) fn derivative_labels_from(
+    contracts: &[ContractRow],
+    today_ymd: u32,
+) -> tickvault_storage::candle_contract_labels::CandleContractLabels {
+    let preferred = crate::expiry_scope_check::preferred_derivative_rows(contracts, today_ymd);
+    let mut out: tickvault_storage::candle_contract_labels::CandleContractLabels =
+        tickvault_storage::candle_contract_labels::CandleContractLabels::with_capacity_and_hasher(
+            preferred.len(),
+            ahash::RandomState::default(),
+        );
+    for row in preferred {
+        if row.i == 0 {
+            continue;
+        }
+        let Ok(id) = i64::try_from(row.i) else {
+            continue;
+        };
+        match row.c.as_str() {
+            "OPTIDX" | "OPTSTK" => {
+                if has_control_char(&row.u) {
+                    continue;
+                }
+                let Some(segment) = derivative_segment(&row.x) else {
+                    continue;
+                };
+                let seg = tickvault_common::segment::segment_code_to_str(segment.binary_code());
+                out.insert(
+                    (id, seg),
+                    std::sync::Arc::from(
+                        crate::contract_underlying_map::contract_label(
+                            &row.u, row.e, row.s, &row.l,
+                        )
+                        .as_str(),
+                    ),
+                );
+            }
+            "FUTIDX" | "FUTSTK" => {
+                let class = if row.c == "FUTIDX" {
+                    InstrumentClass::IndexFuture
+                } else {
+                    InstrumentClass::StockFuture
+                };
+                let underlying = row.u.trim();
+                if row.e == 0 || has_control_char(&row.u) || underlying.is_empty() {
+                    continue;
+                }
+                let Some(segment) = future_segment(class, &row.x, &row.u) else {
+                    continue;
+                };
+                let seg = tickvault_common::segment::segment_code_to_str(segment.binary_code());
+                out.insert(
+                    (id, seg),
+                    std::sync::Arc::from(
+                        crate::contract_underlying_map::future_label(underlying, row.e).as_str(),
+                    ),
+                );
+            }
+            _ => {}
+        }
     }
     out
 }
@@ -2247,10 +2611,11 @@ fn boot_labels(
         .as_ref()
         .map(|(_, map)| spot_labels_from(map))
         .unwrap_or_default();
-    // Spot segments and option segments never share a key, so the order
+    // Spot segments and derivative segments never share a key, so the order
     // only matters for readability.
     if let Some((day, rows)) = &contracts {
-        labels.extend(option_labels_from(rows, day_key(day)));
+        let ymd = day_key(day);
+        labels.extend(derivative_labels_from(rows, ymd));
     }
     let day = contracts
         .map(|(day, _)| day)
@@ -2344,9 +2709,10 @@ pub fn contract_names_for_day(date_ist: &str) -> DayContractNames {
         Err(err) => out.symbol_map_error = Some(err),
     }
     match read_contract_artifact(date_ist) {
-        Ok(contracts) => out
-            .labels
-            .extend(option_labels_from(&contracts, day_key(date_ist))),
+        Ok(contracts) => {
+            let ymd = day_key(date_ist);
+            out.labels.extend(derivative_labels_from(&contracts, ymd));
+        }
         Err(err) => out.contract_file_error = Some(err.to_string()),
     }
     out
@@ -2366,7 +2732,8 @@ pub fn contract_names_for_day_strict(
     let contracts = read_contract_artifact(date_ist)
         .map_err(|e| anyhow::anyhow!("contract file for {date_ist}: {e}"))?;
     let mut labels = spot_labels_from(&symbols);
-    labels.extend(option_labels_from(&contracts, day_key(date_ist)));
+    let ymd = day_key(date_ist);
+    labels.extend(derivative_labels_from(&contracts, ymd));
     Ok(labels)
 }
 
@@ -2568,6 +2935,59 @@ struct PricedAttach<'a> {
     dialed_spots: &'a HashMap<String, i64>,
 }
 
+/// Derives the option-only view for `ContractUnderlyingMap`, its labels, and
+/// `leg_identity` from cross-class `preferred_derivative_rows`:
+/// - `named_rows`: every option row winning cross-class preference (so a live
+///   authorized future on `(id, NseFno)` strictly evicts any expired option
+///   sharing that key), plus zero-id option rows so `legs_from_artifact` still
+///   flags broken-artifact sentinels.
+/// - `option_selected`: the `ExchangeSegment::NseFno` subset of `selected`
+///   excluding every composite key owned by a live authorized future.
+fn attach_option_view_from_preferred(
+    contracts: &[ContractRow],
+    preferred: &[&ContractRow],
+    selected: &[SubscribeInstrument],
+    today_ymd: u32,
+) -> (Vec<ContractRow>, Vec<SubscribeInstrument>) {
+    let mut live_future_keys: HashSet<(u64, ExchangeSegment)> = HashSet::new();
+    let mut named_rows: Vec<ContractRow> = Vec::with_capacity(preferred.len());
+    for &row in preferred {
+        match row.c.as_str() {
+            "OPTIDX" | "OPTSTK" => named_rows.push(row.clone()),
+            "FUTIDX" | "FUTSTK" => {
+                let class = if row.c == "FUTIDX" {
+                    InstrumentClass::IndexFuture
+                } else {
+                    InstrumentClass::StockFuture
+                };
+                if row.i != 0
+                    && row.e != 0
+                    && row.e >= today_ymd
+                    && let Some(segment) = future_segment(class, &row.x, &row.u)
+                {
+                    live_future_keys.insert((row.i, segment));
+                }
+            }
+            _ => {}
+        }
+    }
+    named_rows.extend(
+        contracts
+            .iter()
+            .filter(|row| matches!(row.c.as_str(), "OPTIDX" | "OPTSTK") && row.i == 0)
+            .cloned(),
+    );
+    let option_selected: Vec<SubscribeInstrument> = selected
+        .iter()
+        .copied()
+        .filter(|inst| {
+            inst.segment == ExchangeSegment::NseFno
+                && !live_future_keys.contains(&(inst.security_id, inst.segment))
+        })
+        .collect();
+    (named_rows, option_selected)
+}
+
 /// The blocking half of [`load_contract_universe`]: selects the contracts and
 /// publishes the names and the contract-to-underlying map. Never call it on a
 /// tokio worker without `off_worker` (`off_worker_sweep_guard`).
@@ -2590,6 +3010,15 @@ fn select_and_publish_contracts(attach: PricedAttach<'_>) -> ContractSelection {
 
     let rows: Vec<MasterRow> = contracts.iter().map(ContractRow::to_master_row).collect();
     let mut selection = select_contract_universe(&rows, &spot, today_ymd, capacity);
+    if selection.conflicting_future_duplicates > 0 {
+        tracing::warn!(
+            code = tickvault_common::error_code::ErrorCode::WsGapConnectionState.code_str(),
+            source = "conflicting_future_duplicates",
+            conflicting_future_duplicates = selection.conflicting_future_duplicates,
+            "contract universe: conflicting active duplicate future rows shared a \
+             (security_id, segment) key — resolved deterministically"
+        );
+    }
     // The expiry-scope guarantee, layer 1 (owner 2026-10-28): every selected
     // contract must sit on its underlying's current expiry, recomputed from the
     // same file by a separate pass. A contract that does not is REFUSED here,
@@ -2628,21 +3057,25 @@ fn select_and_publish_contracts(attach: PricedAttach<'_>) -> ContractSelection {
     // of it.
     {
         crate::contract_underlying_map::pre_register_contract_underlying_counters();
-        // One row per composite key, the row the selector would admit
-        // (2026-10-28 review): the owner map and its labels are last-wins per
-        // id, so a reused id whose expired twin sits later in the file would
-        // otherwise be mapped to the expired contract's underlying and family.
-        // The option rows are cloned once per attach attempt (about 120,000
-        // rows, cold, off the runtime worker), so the two builders below keep
-        // their slice inputs.
-        let named_rows: Vec<ContractRow> = tickvault_storage::off_worker::off_worker(|| {
-            crate::expiry_scope_check::preferred_option_rows(&contracts, today_ymd)
-                .into_iter()
-                .cloned()
-                .collect()
+        // One row per composite key across BOTH options and futures, taking the
+        // row the selector would admit: whenever a live authorized future owns
+        // `(id, NseFno)`, any expired option sharing that key is strictly
+        // evicted from `named_rows` so it never enters `ContractUnderlyingMap`,
+        // `ContractUnderlyingMap.labels`, or `leg_identity`. `option_selected`
+        // excludes all live futures and non-`NseFno` segments so option-only
+        // ranking/refusal tables never match futures or BSE IDs.
+        let (named_rows, option_selected) = tickvault_storage::off_worker::off_worker(|| {
+            let preferred =
+                crate::expiry_scope_check::preferred_derivative_rows(&contracts, today_ymd);
+            attach_option_view_from_preferred(
+                &contracts,
+                &preferred,
+                &selection.instruments,
+                today_ymd,
+            )
         });
         crate::contract_clock_book::publish_for_attach(
-            &named_rows,
+            &contracts,
             &selection.instruments,
             today_ymd,
         );
@@ -2654,26 +3087,26 @@ fn select_and_publish_contracts(attach: PricedAttach<'_>) -> ContractSelection {
         // artifact -- while saying nothing about why, so the top-volume board
         // ranked nothing for two sessions and the cause had to be found by
         // reading source. See `count_artifact_refusals` for the full record.
-        // Only SUBSCRIBED contracts' refusals are counted (PR M / M4): the
-        // rest are other expiries and BSE, refused on every attach attempt.
+        // Only SUBSCRIBED option contracts' refusals are counted (PR M / M4):
+        // the rest are other expiries, BSE, and futures.
         let artifact_refusals = crate::contract_underlying_map::subscribed_refusals(
             &artifact_refusals,
-            &selection.instruments,
+            &option_selected,
         );
         let artifact_refusal_reasons =
             crate::contract_underlying_map::count_artifact_refusals(&artifact_refusals);
         let (legs, selected_first) =
-            crate::contract_underlying_map::order_selected_first(legs, &selection.instruments);
-        if selected_first == 0 && !selection.instruments.is_empty() {
-            // A non-empty selection that shares ZERO legs with the artifact means
-            // the two were built from different contract sets (a stale artifact
-            // after an expiry rollover, or an id-space mismatch). Every subscribed
-            // option is then unrankable, and the info line below would read as
-            // success on `mapped_contracts` alone.
+            crate::contract_underlying_map::order_selected_first(legs, &option_selected);
+        if selected_first == 0 && !option_selected.is_empty() {
+            // A non-empty option selection that shares ZERO legs with the artifact
+            // means the two were built from different contract sets (a stale
+            // artifact after an expiry rollover, or an id-space mismatch). Every
+            // subscribed option is then unrankable, and the info line below would
+            // read as success on `mapped_contracts` alone.
             tracing::warn!(
                 code = tickvault_common::error_code::ErrorCode::WsGapConnectionState.code_str(),
                 source = "contract_map_selection_disjoint",
-                subscribed_instruments = selection.instruments.len(),
+                subscribed_instruments = option_selected.len(),
                 option_legs_in_artifact = legs.len(),
                 "contract-to-underlying map shares no option leg with the subscribed \
                  set — the ranking cannot see any subscribed contract"
@@ -2692,15 +3125,15 @@ fn select_and_publish_contracts(attach: PricedAttach<'_>) -> ContractSelection {
         // leaderboard already tracks.
         let labels = crate::contract_underlying_map::labels_from_artifact_selected_first(
             &named_rows,
-            &selection.instruments,
+            &option_selected,
         );
         // The candle writer fills `candles_<tf>.contract` from this table,
         // keyed in the row's own `(security_id, segment-string)` shape
         // (storage cannot see this crate's map). The whole table is REPLACED,
         // so the spot names the boot published are included again here.
         //
-        // EVERY option row of the day's file is named, uncapped, exactly as
-        // the boot publish names them (`option_labels_from`), never the
+        // EVERY derivative row (options AND authorized futures) of the day's
+        // file is named, uncapped, via `derivative_labels_from`, never the
         // 25,000-capped ranking table above. CORRECTED 2026-10-28: this was
         // built from that capped table, so the attach NARROWED the boot's full
         // table to the current selection plus whatever fitted in file order.
@@ -2709,14 +3142,14 @@ fn select_and_publish_contracts(attach: PricedAttach<'_>) -> ContractSelection {
         // longer selects (the at-the-money window moves as stocks price) lost
         // its name, and its candles were written with a NULL `contract` (seen
         // live: HAVELLS-23Nov2026-1260-CE, security_id 114816, on 2026-10-28).
-        // Same names, same renderer (`contract_label`) as the ranking table.
+        // Same names, same renderers (`contract_label` / `future_label`).
         // About 120,000 `Arc<str>` entries, the size the boot already
         // publishes; once per attach attempt, never on the tick path, built
         // off the runtime worker (`off_worker`).
         let mut candle_labels = symbol_map_fallback::carried_spot_labels(&symbol_map_source);
         candle_labels.extend(spot_labels_from(&mapped_symbols));
         candle_labels.extend(tickvault_storage::off_worker::off_worker(|| {
-            option_labels_from(&contracts, today_ymd)
+            derivative_labels_from(&contracts, today_ymd)
         }));
         // Set BEFORE the publish: from here on a boot publish never replaces
         // the attach's table (2026-10-10).
@@ -2769,6 +3202,8 @@ fn select_and_publish_contracts(attach: PricedAttach<'_>) -> ContractSelection {
         spot_from_questdb = from_questdb,
         symbol_map_entries = symbols.len(),
         selected = selection.instruments.len(),
+        index_futures = selection.index_futures,
+        stock_futures = selection.stock_futures,
         index_options = selection.index_options,
         stock_options = selection.stock_options,
         atm_window = selection.atm_window_used,
@@ -2996,9 +3431,9 @@ mod tests {
             .and_then(|rest| rest.split("\n}\n").next())
             .unwrap_or("");
         assert!(
-            body.contains("option_labels_from(&contracts, today_ymd)")
+            body.contains("derivative_labels_from(&contracts, today_ymd)")
                 && body.contains("candle_labels.extend(tickvault_storage::off_worker::off_worker("),
-            "the attach must name every option row of the day's file"
+            "the attach must name every derivative row of the day's file via derivative_labels_from"
         );
         assert!(
             !body.contains("candle_labels.extend(candle_labels_from("),
@@ -3055,7 +3490,6 @@ mod tests {
             segment: ExchangeSegment::NseFno,
             expiry_ymd: 20_261_029,
             strike_paise: strike_rupees * 100,
-            leg: super::OptionLeg::Call,
             underlying,
         };
         let nifty_atm = leg(1, "NIFTY", 25_000);
@@ -3448,12 +3882,10 @@ mod tests {
     }
 
     #[test]
-    fn a_future_is_never_selected_whatever_its_expiry() {
-        // The operator removed the entire futures subscription on 2026-09-18
-        // (equity underlying spots and options only). This test replaces the
-        // two that used to prove futures WERE selected at every live expiry —
-        // it is the same fixture, asserting the opposite, so a revival of the
-        // selection path fails here rather than shipping silently.
+    fn futures_select_all_live_expiries_including_expiry_day_and_bse_sensex() {
+        // Wave 46 Option 2: NSE index/stock futures and BSE SENSEX index futures
+        // stay live through expiry day (`expiry_ymd >= today_ymd`) and drop on
+        // T+1 (`expiry_ymd < today_ymd`).
         let rows = vec![
             contract(
                 1,
@@ -3473,8 +3905,36 @@ mod tests {
                 0,
                 OptionLeg::None,
             ),
+            // Expired yesterday — dropped on T+1.
             contract(
                 3,
+                InstrumentClass::IndexFuture,
+                "NSE",
+                "NIFTY",
+                TODAY - 1,
+                0,
+                OptionLeg::None,
+            ),
+            contract(
+                4,
+                InstrumentClass::IndexFuture,
+                "BSE",
+                "SENSEX",
+                TODAY,
+                0,
+                OptionLeg::None,
+            ),
+            contract(
+                5,
+                InstrumentClass::IndexFuture,
+                "BSE",
+                "SENSEX",
+                20260924,
+                0,
+                OptionLeg::None,
+            ),
+            contract(
+                6,
                 InstrumentClass::StockFuture,
                 "NSE",
                 "RELIANCE",
@@ -3484,18 +3944,38 @@ mod tests {
             ),
         ];
         let sel = select_contract_universe(&rows, &no_spot(), TODAY, 25_000);
-        assert!(
-            sel.instruments.is_empty(),
-            "futures are out of scope — got {:?}",
-            sel.instruments
-        );
-        // And refused SILENTLY rather than counted as a capacity drop: a
-        // future is not a contract we wanted and could not fit, it is a class
-        // we no longer subscribe. Counting it would make every healthy day
-        // report ~680 drops.
+        assert_eq!(sel.index_futures, 4);
+        assert_eq!(sel.stock_futures, 1);
+        assert_eq!(sel.instruments.len(), 5);
+        assert_eq!(sel.refused_expired, 1);
         assert_eq!(sel.dropped_for_capacity, 0);
         assert_eq!(sel.refused_no_expiry, 0);
         assert_eq!(sel.refused_no_strike, 0);
+        assert_eq!(
+            sel.instruments,
+            vec![
+                SubscribeInstrument {
+                    security_id: 1,
+                    segment: ExchangeSegment::NseFno,
+                },
+                SubscribeInstrument {
+                    security_id: 2,
+                    segment: ExchangeSegment::NseFno,
+                },
+                SubscribeInstrument {
+                    security_id: 4,
+                    segment: ExchangeSegment::BseFno,
+                },
+                SubscribeInstrument {
+                    security_id: 5,
+                    segment: ExchangeSegment::BseFno,
+                },
+                SubscribeInstrument {
+                    security_id: 6,
+                    segment: ExchangeSegment::NseFno,
+                },
+            ]
+        );
     }
 
     #[test]
@@ -3705,7 +4185,6 @@ mod tests {
                 segment: ExchangeSegment::NseFno,
                 expiry_ymd: r.expiry_ymd,
                 strike_paise: r.strike_paise,
-                leg: r.option_leg,
                 underlying: r.underlying_symbol.as_str(),
             });
         }
@@ -3950,6 +4429,8 @@ mod tests {
                     ("tv_dhan_contract_underlyings_without_spot", missing),
                     ("tv_dhan_contract_stock_option_underlyings", total),
                     ("tv_dhan_contracts_left_out_for_room", 0),
+                    ("tv_dhan_contract_index_futures", 0),
+                    ("tv_dhan_contract_stock_futures", 0),
                 ] {
                     let sample = format!("{metric} {count}");
                     assert!(output.lines().any(|line| line == sample), "{sample}");
@@ -3957,11 +4438,18 @@ mod tests {
             }
             super::record_contract_spot_coverage(&ContractSelection {
                 dropped_for_capacity: 44,
+                index_futures: 12,
+                stock_futures: 205,
                 ..ContractSelection::default()
             });
             let output = handle.render();
-            let sample = "tv_dhan_contracts_left_out_for_room 44";
-            assert!(output.lines().any(|line| line == sample), "{sample}");
+            for sample in [
+                "tv_dhan_contracts_left_out_for_room 44",
+                "tv_dhan_contract_index_futures 12",
+                "tv_dhan_contract_stock_futures 205",
+            ] {
+                assert!(output.lines().any(|line| line == sample), "{sample}");
+            }
         });
     }
 
@@ -4707,7 +5195,8 @@ mod tests {
         assert_eq!(a, b, "hash iteration order must not reach the output");
         assert!(
             a.instruments.windows(2).all(|w| {
-                (w[0].segment as u8, w[0].security_id) < (w[1].segment as u8, w[1].security_id)
+                (w[0].segment.binary_code(), w[0].security_id)
+                    < (w[1].segment.binary_code(), w[1].security_id)
             }),
             "sorted, so a day-over-day diff of subscribe batches is meaningful"
         );
@@ -5455,8 +5944,7 @@ mod tests {
                     next += 1;
                 }
             }
-            // and one future per stock, which the master really carries and
-            // the selection must now ignore entirely (2026-09-18).
+            // Wave 46: one future per stock is admitted alongside its options.
             rows.push(contract(
                 next,
                 InstrumentClass::StockFuture,
@@ -5469,15 +5957,968 @@ mod tests {
             next += 1;
         }
         let sel = select_contract_universe(&rows, &prices, TODAY, 25_000);
+        assert_eq!(sel.stock_futures, 220);
+        assert_eq!(sel.stock_options, 220 * 102);
         assert_eq!(
             sel.instruments.len(),
-            220 * 102,
-            "options only — the 220 futures in the fixture reach nothing"
+            220 * 102 + 220,
+            "220 stock futures plus 220 x 102 stock options"
         );
-        assert_eq!(sel.stock_options, 220 * 102);
         assert_eq!(sel.atm_window_used, 25, "no shrink needed at this scale");
         assert_eq!(sel.dropped_for_capacity, 0);
         assert!(sel.instruments.len() <= 25_000, "never over the envelope");
+    }
+
+    #[test]
+    fn future_segment_maps_nse_futures_and_bse_sensex_index_futures_only() {
+        assert_eq!(BSE_FUTURE_INDEX_UNDERLYINGS, ["SENSEX"]);
+        assert_eq!(MAX_EXPIRIES_PER_FUTURE_UNDERLYING, 6);
+
+        assert_eq!(
+            future_segment(InstrumentClass::IndexFuture, "NSE", "NIFTY"),
+            Some(ExchangeSegment::NseFno)
+        );
+        assert_eq!(
+            future_segment(InstrumentClass::StockFuture, "NSE", "RELIANCE"),
+            Some(ExchangeSegment::NseFno)
+        );
+        assert_eq!(
+            future_segment(InstrumentClass::IndexFuture, "BSE", "SENSEX"),
+            Some(ExchangeSegment::BseFno)
+        );
+        assert_eq!(
+            future_segment(InstrumentClass::IndexFuture, "BSE", "  SENSEX  "),
+            Some(ExchangeSegment::BseFno)
+        );
+
+        // Unauthorized BSE underlyings / stock futures / MCX / NSETEST / blank / options.
+        assert_eq!(
+            future_segment(InstrumentClass::IndexFuture, "BSE", "BANKEX"),
+            None
+        );
+        assert_eq!(
+            future_segment(InstrumentClass::StockFuture, "BSE", "SENSEX"),
+            None
+        );
+        assert_eq!(
+            future_segment(InstrumentClass::StockFuture, "BSE", "RELIANCE"),
+            None
+        );
+        assert_eq!(
+            future_segment(InstrumentClass::IndexFuture, "MCX", "GOLD"),
+            None
+        );
+        assert_eq!(
+            future_segment(InstrumentClass::IndexFuture, "NSE", "NSETEST"),
+            None
+        );
+        assert_eq!(
+            future_segment(InstrumentClass::StockFuture, "NSE", "01NSETEST"),
+            None
+        );
+        assert_eq!(
+            future_segment(InstrumentClass::IndexFuture, "NSE", "   "),
+            None
+        );
+        assert_eq!(
+            future_segment(InstrumentClass::IndexOption, "NSE", "NIFTY"),
+            None
+        );
+        assert_eq!(
+            future_segment(InstrumentClass::IndexOption, "BSE", "SENSEX"),
+            None
+        );
+    }
+
+    #[test]
+    fn futures_cap_distinct_expiries_per_underlying_and_dedup_identical_rows() {
+        let mut rows = Vec::new();
+        // 8 distinct expiries (> MAX_EXPIRIES_PER_FUTURE_UNDERLYING = 6), listed
+        // in reverse order to verify deterministic earliest-6 selection.
+        for offset in (0_u32..8).rev() {
+            rows.push(contract(
+                100 + u64::from(offset),
+                InstrumentClass::IndexFuture,
+                "NSE",
+                "NIFTY",
+                TODAY + offset,
+                0,
+                OptionLeg::None,
+            ));
+        }
+        // Identical duplicate of the earliest expiry (must dedup without
+        // consuming a second distinct-expiry slot).
+        rows.push(contract(
+            100,
+            InstrumentClass::IndexFuture,
+            "NSE",
+            "NIFTY",
+            TODAY,
+            0,
+            OptionLeg::None,
+        ));
+        let sel = select_contract_universe(&rows, &no_spot(), TODAY, 25_000);
+        assert_eq!(sel.index_futures, MAX_EXPIRIES_PER_FUTURE_UNDERLYING);
+        assert_eq!(sel.deduped, 1);
+        assert_eq!(sel.dropped_for_capacity, 2);
+        let ids: Vec<u64> = sel.instruments.iter().map(|i| i.security_id).collect();
+        assert_eq!(ids, vec![100, 101, 102, 103, 104, 105]);
+    }
+
+    #[test]
+    fn tiered_sort_places_all_futures_including_bse_sensex_ahead_of_options() {
+        let mut rows = stock_ladder("RELIANCE");
+        // Index options (4 legs >= MIN_LEGS_FOR_A_REAL_EXPIRY).
+        for (k, strike) in [24_000_i64, 24_100].into_iter().enumerate() {
+            let base = 50_000 + (k as u64) * 2;
+            rows.push(contract(
+                base,
+                InstrumentClass::IndexOption,
+                "NSE",
+                "NIFTY",
+                20260828,
+                strike,
+                OptionLeg::Call,
+            ));
+            rows.push(contract(
+                base + 1,
+                InstrumentClass::IndexOption,
+                "NSE",
+                "NIFTY",
+                20260828,
+                strike,
+                OptionLeg::Put,
+            ));
+        }
+        // Stock future (Tier 1).
+        rows.push(contract(
+            80_000,
+            InstrumentClass::StockFuture,
+            "NSE",
+            "RELIANCE",
+            20260828,
+            0,
+            OptionLeg::None,
+        ));
+        // BSE SENSEX index future (Tier 0, BseFno binary_code = 8) and NSE NIFTY
+        // index future (Tier 0, NseFno binary_code = 2).
+        rows.push(contract(
+            90_000,
+            InstrumentClass::IndexFuture,
+            "BSE",
+            "SENSEX",
+            20260828,
+            0,
+            OptionLeg::None,
+        ));
+        rows.push(contract(
+            70_000,
+            InstrumentClass::IndexFuture,
+            "NSE",
+            "NIFTY",
+            20260828,
+            0,
+            OptionLeg::None,
+        ));
+
+        let sel = select_contract_universe(&rows, &spot("RELIANCE", 1000), TODAY, 25_000);
+        assert_eq!(sel.index_futures, 2);
+        assert_eq!(sel.stock_futures, 1);
+        assert_eq!(sel.index_options, 4);
+        assert_eq!(sel.stock_options, 102);
+
+        // Tier 0 (NSE NIFTY fut, then BSE SENSEX fut) -> Tier 1 (RELIANCE fut) ->
+        // Tier 2 (NIFTY 4 options) -> Tier 3 (RELIANCE 102 options).
+        assert_eq!(
+            sel.instruments[0],
+            SubscribeInstrument {
+                security_id: 70_000,
+                segment: ExchangeSegment::NseFno,
+            }
+        );
+        assert_eq!(
+            sel.instruments[1],
+            SubscribeInstrument {
+                security_id: 90_000,
+                segment: ExchangeSegment::BseFno,
+            },
+            "BSE SENSEX future must sit in Tier 0 ahead of stock futures and all options"
+        );
+        assert_eq!(
+            sel.instruments[2],
+            SubscribeInstrument {
+                security_id: 80_000,
+                segment: ExchangeSegment::NseFno,
+            }
+        );
+        assert!(
+            sel.instruments[3..7]
+                .iter()
+                .all(|i| (50_000..=50_003).contains(&i.security_id))
+        );
+        assert!(
+            sel.instruments[7..]
+                .iter()
+                .all(|i| (1000..=1201).contains(&i.security_id))
+        );
+    }
+
+    #[test]
+    fn futures_outrank_index_options_and_stock_options_under_capacity_pressure() {
+        let mut rows = stock_ladder("RELIANCE");
+        for (k, strike) in [24_000_i64, 24_100].into_iter().enumerate() {
+            let base = 10 + (k as u64) * 2;
+            rows.push(contract(
+                base,
+                InstrumentClass::IndexOption,
+                "NSE",
+                "NIFTY",
+                20260828,
+                strike,
+                OptionLeg::Call,
+            ));
+            rows.push(contract(
+                base + 1,
+                InstrumentClass::IndexOption,
+                "NSE",
+                "NIFTY",
+                20260828,
+                strike,
+                OptionLeg::Put,
+            ));
+        }
+        rows.push(contract(
+            2,
+            InstrumentClass::StockFuture,
+            "NSE",
+            "RELIANCE",
+            20260828,
+            0,
+            OptionLeg::None,
+        ));
+        rows.push(contract(
+            1,
+            InstrumentClass::IndexFuture,
+            "BSE",
+            "SENSEX",
+            20260828,
+            0,
+            OptionLeg::None,
+        ));
+
+        let cap1 = select_contract_universe(&rows, &spot("RELIANCE", 1000), TODAY, 1);
+        assert_eq!(cap1.index_futures, 1);
+        assert_eq!(cap1.stock_futures, 0);
+        assert_eq!(cap1.index_options, 0);
+        assert_eq!(cap1.stock_options, 0);
+
+        let cap2 = select_contract_universe(&rows, &spot("RELIANCE", 1000), TODAY, 2);
+        assert_eq!(cap2.index_futures, 1);
+        assert_eq!(cap2.stock_futures, 1);
+        assert_eq!(cap2.index_options, 0);
+        assert_eq!(cap2.stock_options, 0);
+
+        let cap4 = select_contract_universe(&rows, &spot("RELIANCE", 1000), TODAY, 4);
+        assert_eq!(cap4.index_futures, 1);
+        assert_eq!(cap4.stock_futures, 1);
+        assert_eq!(cap4.index_options, 2);
+        assert_eq!(cap4.stock_options, 0);
+    }
+
+    #[test]
+    fn futures_skip_nsetest_refuse_zero_id_and_keep_deterministic_duplicate_order() {
+        let rows = vec![
+            // Zero security_id refused for both future and option.
+            contract(
+                0,
+                InstrumentClass::IndexFuture,
+                "NSE",
+                "NIFTY",
+                20260828,
+                0,
+                OptionLeg::None,
+            ),
+            contract(
+                0,
+                InstrumentClass::StockOption,
+                "NSE",
+                "RELIANCE",
+                20260828,
+                1000,
+                OptionLeg::Call,
+            ),
+            // Vendor NSE test dummies skipped cleanly (not counted as unknown segment).
+            contract(
+                10,
+                InstrumentClass::IndexFuture,
+                "NSE",
+                "NSETEST",
+                20260828,
+                0,
+                OptionLeg::None,
+            ),
+            contract(
+                11,
+                InstrumentClass::StockFuture,
+                "NSE",
+                "01NSETEST",
+                20260828,
+                0,
+                OptionLeg::None,
+            ),
+            // Unauthorized futures counted in refused_unknown_segment.
+            contract(
+                20,
+                InstrumentClass::IndexFuture,
+                "BSE",
+                "BANKEX",
+                20260828,
+                0,
+                OptionLeg::None,
+            ),
+            contract(
+                21,
+                InstrumentClass::StockFuture,
+                "BSE",
+                "SENSEX",
+                20260828,
+                0,
+                OptionLeg::None,
+            ),
+            contract(
+                22,
+                InstrumentClass::IndexFuture,
+                "MCX",
+                "GOLD",
+                20260828,
+                0,
+                OptionLeg::None,
+            ),
+            // Conflicting active duplicate `(50, NseFno)` across two underlyings.
+            contract(
+                50,
+                InstrumentClass::IndexFuture,
+                "NSE",
+                "NIFTY",
+                20260828,
+                0,
+                OptionLeg::None,
+            ),
+            contract(
+                50,
+                InstrumentClass::IndexFuture,
+                "NSE",
+                "BANKNIFTY",
+                20260924,
+                0,
+                OptionLeg::None,
+            ),
+        ];
+        let forward = select_contract_universe(&rows, &no_spot(), TODAY, 25_000);
+        let reversed: Vec<MasterRow> = rows.iter().rev().cloned().collect();
+        let backward = select_contract_universe(&reversed, &no_spot(), TODAY, 25_000);
+
+        assert_eq!(forward.refused_zero_id, 2);
+        assert_eq!(forward.refused_unknown_segment, 3);
+        assert_eq!(forward.index_futures, 1);
+        assert_eq!(forward.deduped, 1);
+        assert_eq!(forward.instruments, backward.instruments);
+        assert_eq!(forward.deduped, backward.deduped);
+    }
+
+    #[test]
+    fn future_labels_from_names_nse_and_bse_sensex_futures_and_prefers_active_row() {
+        let frow = |id: u64, exch: &str, class: &str, expiry: u32, underlying: &str| ContractRow {
+            i: id,
+            x: exch.to_owned(),
+            c: class.to_owned(),
+            e: expiry,
+            s: 0,
+            l: String::new(),
+            u: underlying.to_owned(),
+            z: 75,
+        };
+        let rows = vec![
+            frow(101, "NSE", "FUTIDX", 20260129, "NIFTY"),
+            frow(202, "BSE", "FUTIDX", 20260129, "SENSEX"),
+            frow(303, "NSE", "FUTSTK", 20260129, "BAJAJ-AUTO"),
+            // Excluded rows: options, unauthorized BSE/MCX, NSETEST, zero id, zero expiry, blank underlying.
+            ContractRow {
+                s: 2_450_000,
+                l: "CE".to_owned(),
+                ..frow(401, "NSE", "OPTIDX", 20260129, "NIFTY")
+            },
+            frow(402, "BSE", "FUTIDX", 20260129, "BANKEX"),
+            frow(403, "BSE", "FUTSTK", 20260129, "SENSEX"),
+            frow(404, "MCX", "FUTIDX", 20260129, "GOLD"),
+            frow(405, "NSE", "FUTIDX", 20260129, "NSETEST"),
+            frow(0, "NSE", "FUTIDX", 20260129, "NIFTY"),
+            frow(406, "NSE", "FUTIDX", 0, "NIFTY"),
+            frow(407, "NSE", "FUTIDX", 20260129, "   "),
+            // Reused derivative id: expired before active AND active before expired.
+            frow(50, "NSE", "FUTIDX", 20260101, "OLDNAME"),
+            frow(50, "NSE", "FUTIDX", 20260129, "NIFTY"),
+            frow(51, "NSE", "FUTIDX", 20260129, "NIFTY"),
+            frow(51, "NSE", "FUTIDX", 20260101, "OLDNAME"),
+        ];
+        let labels = future_labels_from(&rows, 20260115);
+        assert_eq!(labels.len(), 5);
+        assert_eq!(
+            labels.get(&(101, "NSE_FNO")).map(|s| &**s),
+            Some("NIFTY-29Jan2026-FUT")
+        );
+        assert_eq!(
+            labels.get(&(202, "BSE_FNO")).map(|s| &**s),
+            Some("SENSEX-29Jan2026-FUT")
+        );
+        assert_eq!(
+            labels.get(&(303, "NSE_FNO")).map(|s| &**s),
+            Some("BAJAJ-AUTO-29Jan2026-FUT")
+        );
+        assert_eq!(
+            labels.get(&(50, "NSE_FNO")).map(|s| &**s),
+            Some("NIFTY-29Jan2026-FUT")
+        );
+        assert_eq!(
+            labels.get(&(51, "NSE_FNO")).map(|s| &**s),
+            Some("NIFTY-29Jan2026-FUT")
+        );
+    }
+
+    #[test]
+    fn test_derivative_labels_from_resolves_cross_class_reused_ids_both_directions() {
+        let opt =
+            |id: u64, exch: &str, class: &str, expiry: u32, strike: i64, leg: &str, u: &str| {
+                ContractRow {
+                    i: id,
+                    x: exch.to_owned(),
+                    c: class.to_owned(),
+                    e: expiry,
+                    s: strike,
+                    l: leg.to_owned(),
+                    u: u.to_owned(),
+                    z: 75,
+                }
+            };
+        let fut = |id: u64, exch: &str, class: &str, expiry: u32, u: &str| ContractRow {
+            i: id,
+            x: exch.to_owned(),
+            c: class.to_owned(),
+            e: expiry,
+            s: 0,
+            l: String::new(),
+            u: u.to_owned(),
+            z: 75,
+        };
+        let today = 20260115;
+        let rows = vec![
+            // Direction 1 (expired future + live option): both file orders -> live option wins.
+            fut(100, "NSE", "FUTIDX", 20260101, "OLDNAME"),
+            opt(100, "NSE", "OPTIDX", 20260129, 2_450_000, "CE", "NIFTY"),
+            opt(101, "NSE", "OPTIDX", 20260129, 2_450_000, "PE", "NIFTY"),
+            fut(101, "NSE", "FUTIDX", 20260101, "OLDNAME"),
+            // Direction 2 (expired option + live future): both file orders -> live future wins.
+            opt(200, "NSE", "OPTSTK", 20260101, 100_000, "CE", "OLDSTK"),
+            fut(200, "NSE", "FUTSTK", 20260129, "RELIANCE"),
+            fut(201, "NSE", "FUTIDX", 20260129, "NIFTY"),
+            opt(201, "NSE", "OPTIDX", 20260101, 2_450_000, "CE", "OLDOPT"),
+            // Live authorized BSE SENSEX future strictly beats unauthorized BSE option on shared key.
+            opt(300, "BSE", "OPTIDX", 20260129, 8_000_000, "CE", "SENSEX"),
+            fut(300, "BSE", "FUTIDX", 20260129, "SENSEX"),
+            // Case-insensitive NSETEST and control-char underlyings must be rejected.
+            fut(400, "NSE", "FUTIDX", 20260129, "nsetest"),
+            fut(401, "NSE", "FUTSTK", 20260129, "011NseTest"),
+            fut(402, "NSE", "FUTIDX", 20260129, "\x00"),
+            fut(403, "NSE", "FUTIDX", 20260129, "NIFTY\nX"),
+            opt(404, "NSE", "OPTIDX", 20260129, 2_450_000, "CE", "NIFTY\nX"),
+        ];
+        let labels = derivative_labels_from(&rows, today);
+        assert_eq!(labels.len(), 5);
+        assert_eq!(
+            labels.get(&(100, "NSE_FNO")).map(|s| &**s),
+            Some("NIFTY-29Jan2026-24500-CE")
+        );
+        assert_eq!(
+            labels.get(&(101, "NSE_FNO")).map(|s| &**s),
+            Some("NIFTY-29Jan2026-24500-PE")
+        );
+        assert_eq!(
+            labels.get(&(200, "NSE_FNO")).map(|s| &**s),
+            Some("RELIANCE-29Jan2026-FUT")
+        );
+        assert_eq!(
+            labels.get(&(201, "NSE_FNO")).map(|s| &**s),
+            Some("NIFTY-29Jan2026-FUT")
+        );
+        assert_eq!(
+            labels.get(&(300, "BSE_FNO")).map(|s| &**s),
+            Some("SENSEX-29Jan2026-FUT")
+        );
+
+        let fut_only = future_labels_from(&rows, today);
+        for rejected in [400_i64, 401, 402, 403] {
+            assert!(!fut_only.contains_key(&(rejected, "NSE_FNO")));
+        }
+    }
+
+    #[test]
+    fn test_attach_option_view_evicts_expired_option_shadowed_by_live_future() {
+        let today = 20260115;
+        let rows = vec![
+            // Expired NSE option sharing (50, NseFno) with a live NSE future -> must be evicted.
+            ContractRow {
+                i: 50,
+                x: "NSE".to_owned(),
+                c: "OPTIDX".to_owned(),
+                e: 20260101,
+                s: 2_450_000,
+                l: "CE".to_owned(),
+                u: "NIFTY".to_owned(),
+                z: 75,
+            },
+            ContractRow {
+                i: 50,
+                x: "NSE".to_owned(),
+                c: "FUTIDX".to_owned(),
+                e: 20260129,
+                s: 0,
+                l: String::new(),
+                u: "NIFTY".to_owned(),
+                z: 75,
+            },
+            // Live NSE option (60, NseFno) alongside an unsubscribed BSE option sharing bare id 60.
+            ContractRow {
+                i: 60,
+                x: "NSE".to_owned(),
+                c: "OPTIDX".to_owned(),
+                e: 20260129,
+                s: 2_450_000,
+                l: "CE".to_owned(),
+                u: "NIFTY".to_owned(),
+                z: 75,
+            },
+            ContractRow {
+                i: 60,
+                x: "BSE".to_owned(),
+                c: "OPTIDX".to_owned(),
+                e: 20260129,
+                s: 8_000_000,
+                l: "CE".to_owned(),
+                u: "SENSEX".to_owned(),
+                z: 10,
+            },
+            // Live BSE SENSEX future (70, BseFno) alongside an unsubscribed BSE option sharing key.
+            ContractRow {
+                i: 70,
+                x: "BSE".to_owned(),
+                c: "FUTIDX".to_owned(),
+                e: 20260129,
+                s: 0,
+                l: String::new(),
+                u: "SENSEX".to_owned(),
+                z: 10,
+            },
+            ContractRow {
+                i: 70,
+                x: "BSE".to_owned(),
+                c: "OPTIDX".to_owned(),
+                e: 20260129,
+                s: 8_000_000,
+                l: "PE".to_owned(),
+                u: "SENSEX".to_owned(),
+                z: 10,
+            },
+        ];
+        let selected = vec![
+            SubscribeInstrument {
+                security_id: 50,
+                segment: ExchangeSegment::NseFno,
+            },
+            SubscribeInstrument {
+                security_id: 70,
+                segment: ExchangeSegment::BseFno,
+            },
+            SubscribeInstrument {
+                security_id: 60,
+                segment: ExchangeSegment::NseFno,
+            },
+        ];
+        let preferred = crate::expiry_scope_check::preferred_derivative_rows(&rows, today);
+        let (named_rows, option_selected) =
+            attach_option_view_from_preferred(&rows, &preferred, &selected, today);
+
+        assert!(
+            named_rows.iter().all(|r| r.i != 50),
+            "expired option shadowed by live future must be strictly evicted from named_rows"
+        );
+        assert_eq!(
+            option_selected,
+            vec![SubscribeInstrument {
+                security_id: 60,
+                segment: ExchangeSegment::NseFno,
+            }],
+            "option_selected must exclude live NSE and BSE futures"
+        );
+
+        let mut symbols: HashMap<String, (u64, u8)> = HashMap::new();
+        symbols.insert(
+            "NIFTY".to_owned(),
+            (13, ExchangeSegment::IdxI.binary_code()),
+        );
+        let (legs, raw_refusals) =
+            crate::contract_underlying_map::legs_from_artifact(&named_rows, &symbols);
+        let sub_refusals =
+            crate::contract_underlying_map::subscribed_refusals(&raw_refusals, &option_selected);
+        assert!(
+            sub_refusals.is_empty(),
+            "unsubscribed BSE option 60 must not collide with subscribed NSE option 60: {sub_refusals:?}"
+        );
+        let (ordered, selected_first) =
+            crate::contract_underlying_map::order_selected_first(legs, &option_selected);
+        assert_eq!(selected_first, 1);
+        let (owner_map, _) = crate::contract_underlying_map::build_snapshot(&ordered);
+        assert!(owner_map.contains_key(&(60, ExchangeSegment::NseFno)));
+        assert!(!owner_map.contains_key(&(50, ExchangeSegment::NseFno)));
+
+        let labels = crate::contract_underlying_map::labels_from_artifact_selected_first(
+            &named_rows,
+            &option_selected,
+        );
+        assert!(labels.contains_key(&(60, ExchangeSegment::NseFno)));
+        assert!(!labels.contains_key(&(50, ExchangeSegment::NseFno)));
+    }
+
+    #[test]
+    fn test_push_futures_tier_dedups_before_expiry_cap_and_in_excess_branch() {
+        let rows = vec![
+            contract(
+                100,
+                InstrumentClass::IndexFuture,
+                "NSE",
+                "NIFTY",
+                TODAY,
+                0,
+                OptionLeg::None,
+            ),
+            // Duplicate (100, NseFno) on a different expiry: must dedup BEFORE burning expiry slot #2.
+            contract(
+                100,
+                InstrumentClass::IndexFuture,
+                "NSE",
+                "NIFTY",
+                TODAY + 1,
+                0,
+                OptionLeg::None,
+            ),
+            contract(
+                101,
+                InstrumentClass::IndexFuture,
+                "NSE",
+                "NIFTY",
+                TODAY + 2,
+                0,
+                OptionLeg::None,
+            ),
+            contract(
+                102,
+                InstrumentClass::IndexFuture,
+                "NSE",
+                "NIFTY",
+                TODAY + 3,
+                0,
+                OptionLeg::None,
+            ),
+            contract(
+                103,
+                InstrumentClass::IndexFuture,
+                "NSE",
+                "NIFTY",
+                TODAY + 4,
+                0,
+                OptionLeg::None,
+            ),
+            contract(
+                104,
+                InstrumentClass::IndexFuture,
+                "NSE",
+                "NIFTY",
+                TODAY + 5,
+                0,
+                OptionLeg::None,
+            ),
+            contract(
+                105,
+                InstrumentClass::IndexFuture,
+                "NSE",
+                "NIFTY",
+                TODAY + 6,
+                0,
+                OptionLeg::None,
+            ),
+            // Excess 7th distinct expiry repeated 3x: 1 dropped_for_capacity + 2 deduped.
+            contract(
+                106,
+                InstrumentClass::IndexFuture,
+                "NSE",
+                "NIFTY",
+                TODAY + 7,
+                0,
+                OptionLeg::None,
+            ),
+            contract(
+                106,
+                InstrumentClass::IndexFuture,
+                "NSE",
+                "NIFTY",
+                TODAY + 7,
+                0,
+                OptionLeg::None,
+            ),
+            contract(
+                106,
+                InstrumentClass::IndexFuture,
+                "NSE",
+                "NIFTY",
+                TODAY + 7,
+                0,
+                OptionLeg::None,
+            ),
+        ];
+        let sel = select_contract_universe(&rows, &no_spot(), TODAY, 25_000);
+        assert_eq!(sel.index_futures, MAX_EXPIRIES_PER_FUTURE_UNDERLYING);
+        assert_eq!(sel.deduped, 3);
+        assert_eq!(sel.dropped_for_capacity, 1);
+        assert_eq!(sel.conflicting_future_duplicates, 1);
+        let ids: Vec<u64> = sel.instruments.iter().map(|i| i.security_id).collect();
+        assert_eq!(ids, vec![100, 101, 102, 103, 104, 105]);
+    }
+
+    #[test]
+    fn test_futures_tight_capacity_preserves_front_month_nifty_and_sensex() {
+        let rows = vec![
+            contract(
+                101,
+                InstrumentClass::IndexFuture,
+                "NSE",
+                "NIFTY",
+                20260827,
+                0,
+                OptionLeg::None,
+            ),
+            contract(
+                102,
+                InstrumentClass::IndexFuture,
+                "NSE",
+                "NIFTY",
+                20260924,
+                0,
+                OptionLeg::None,
+            ),
+            contract(
+                103,
+                InstrumentClass::IndexFuture,
+                "NSE",
+                "NIFTY",
+                20261029,
+                0,
+                OptionLeg::None,
+            ),
+            contract(
+                201,
+                InstrumentClass::IndexFuture,
+                "BSE",
+                "SENSEX",
+                20260827,
+                0,
+                OptionLeg::None,
+            ),
+            contract(
+                202,
+                InstrumentClass::IndexFuture,
+                "BSE",
+                "SENSEX",
+                20260924,
+                0,
+                OptionLeg::None,
+            ),
+            contract(
+                203,
+                InstrumentClass::IndexFuture,
+                "BSE",
+                "SENSEX",
+                20261029,
+                0,
+                OptionLeg::None,
+            ),
+        ];
+        let sel = select_contract_universe(&rows, &no_spot(), TODAY, 2);
+        assert_eq!(sel.index_futures, 2);
+        assert_eq!(sel.dropped_for_capacity, 4);
+        assert_eq!(
+            sel.instruments,
+            vec![
+                SubscribeInstrument {
+                    security_id: 101,
+                    segment: ExchangeSegment::NseFno,
+                },
+                SubscribeInstrument {
+                    security_id: 201,
+                    segment: ExchangeSegment::BseFno,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_case_insensitive_nsetest_and_control_char_underlyings_rejected_and_options_trimmed() {
+        assert_eq!(
+            future_segment(InstrumentClass::IndexFuture, "NSE", "nsetest"),
+            None
+        );
+        assert_eq!(
+            future_segment(InstrumentClass::StockFuture, "NSE", "011NseTest"),
+            None
+        );
+        assert_eq!(
+            future_segment(InstrumentClass::IndexFuture, "NSE", "\x00"),
+            None
+        );
+        assert_eq!(
+            future_segment(InstrumentClass::IndexFuture, "NSE", "NIFTY\nX"),
+            None
+        );
+        assert_eq!(
+            future_segment(InstrumentClass::IndexFuture, "BSE", "SENSEX\r"),
+            None
+        );
+
+        let rows = vec![
+            contract(
+                10,
+                InstrumentClass::IndexFuture,
+                "NSE",
+                "nsetest",
+                20260827,
+                0,
+                OptionLeg::None,
+            ),
+            contract(
+                11,
+                InstrumentClass::StockFuture,
+                "NSE",
+                "011NseTest",
+                20260827,
+                0,
+                OptionLeg::None,
+            ),
+            contract(
+                12,
+                InstrumentClass::IndexFuture,
+                "NSE",
+                "\x00",
+                20260827,
+                0,
+                OptionLeg::None,
+            ),
+            contract(
+                13,
+                InstrumentClass::IndexFuture,
+                "NSE",
+                "NIFTY\nX",
+                20260827,
+                0,
+                OptionLeg::None,
+            ),
+            contract(
+                14,
+                InstrumentClass::IndexOption,
+                "NSE",
+                "NIFTY\nX",
+                20260827,
+                24_000,
+                OptionLeg::Call,
+            ),
+            contract(
+                15,
+                InstrumentClass::StockOption,
+                "NSE",
+                "\x00",
+                20260827,
+                1_000,
+                OptionLeg::Put,
+            ),
+            contract(
+                50,
+                InstrumentClass::IndexFuture,
+                "NSE",
+                "NIFTY",
+                20260827,
+                0,
+                OptionLeg::None,
+            ),
+            contract(
+                50,
+                InstrumentClass::IndexFuture,
+                "NSE",
+                "BANKNIFTY",
+                20260924,
+                0,
+                OptionLeg::None,
+            ),
+            contract(
+                55,
+                InstrumentClass::IndexFuture,
+                "BSE",
+                "  SENSEX  ",
+                20260827,
+                0,
+                OptionLeg::None,
+            ),
+            contract(
+                60,
+                InstrumentClass::IndexOption,
+                "NSE",
+                "NIFTY",
+                20260827,
+                24_000,
+                OptionLeg::Call,
+            ),
+            contract(
+                61,
+                InstrumentClass::IndexOption,
+                "NSE",
+                "NIFTY",
+                20260827,
+                24_000,
+                OptionLeg::Put,
+            ),
+            contract(
+                62,
+                InstrumentClass::IndexOption,
+                "NSE",
+                "NIFTY",
+                20260827,
+                24_100,
+                OptionLeg::Call,
+            ),
+            contract(
+                63,
+                InstrumentClass::IndexOption,
+                "NSE",
+                "NIFTY",
+                20260827,
+                24_100,
+                OptionLeg::Put,
+            ),
+        ];
+        let sel = select_contract_universe(&rows, &no_spot(), TODAY, 25_000);
+        assert_eq!(sel.refused_no_underlying, 4);
+        assert_eq!(sel.refused_unknown_segment, 0);
+        assert_eq!(sel.index_futures, 2);
+        assert_eq!(sel.stock_futures, 0);
+        assert_eq!(sel.index_options, 4);
+        assert_eq!(sel.deduped, 1);
+        assert_eq!(sel.conflicting_future_duplicates, 1);
     }
 }
 

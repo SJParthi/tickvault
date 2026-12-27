@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use tickvault_common::constants::{
-    DATA_API_EXCEEDED_ACTIVE_CONNECTIONS, DATA_API_INSTRUMENTS_EXCEED_LIMIT,
+    BSE_ONLY_INDEX_IDS, DATA_API_EXCEEDED_ACTIVE_CONNECTIONS, DATA_API_INSTRUMENTS_EXCEED_LIMIT,
     DATA_API_INVALID_DATE_FORMAT, DATA_API_INVALID_EXPIRY_DATE, DATA_API_INVALID_REQUEST,
     DATA_API_INVALID_SECURITY_ID, DATA_API_NOT_SUBSCRIBED, SUBSCRIPTION_BATCH_SIZE,
 };
@@ -447,6 +447,23 @@ fn dedup_cas_instruments(
         match inst.segment {
             ExchangeSegment::NseEquity | ExchangeSegment::IdxI => {}
             _ => return Err(CasOutcome::REASON_INVALID_SEGMENT),
+        }
+        if inst.security_id == 0 {
+            warn!(
+                segment = inst.segment.as_str(),
+                "CAS-CAPTURE-01: stripping zero security_id before CAS RequestCode 23 wire write"
+            );
+            continue;
+        }
+        if inst.segment == ExchangeSegment::IdxI
+            && BSE_ONLY_INDEX_IDS.binary_search(&inst.security_id).is_ok()
+        {
+            warn!(
+                security_id = inst.security_id,
+                segment = inst.segment.as_str(),
+                "CAS-CAPTURE-01: stripping BSE-only IDX_I security_id before NSE CAS RequestCode 23 wire write"
+            );
+            continue;
         }
         if seen.insert((inst.segment, inst.security_id)) {
             out.push(inst);
@@ -1347,6 +1364,40 @@ mod tests {
             dedup_cas_instruments(vec![eq, fno]),
             Err(CasOutcome::REASON_INVALID_SEGMENT)
         );
+    }
+
+    #[test]
+    fn test_wave46_dedup_cas_strips_bse_sensex_and_zero_id_while_passing_nifty() {
+        let sensex_idx = SubscribeInstrument {
+            security_id: 51,
+            segment: ExchangeSegment::IdxI,
+        };
+        let zero_idx = SubscribeInstrument {
+            security_id: 0,
+            segment: ExchangeSegment::IdxI,
+        };
+        let zero_eq = SubscribeInstrument {
+            security_id: 0,
+            segment: ExchangeSegment::NseEquity,
+        };
+        let nifty_idx = SubscribeInstrument {
+            security_id: 13,
+            segment: ExchangeSegment::IdxI,
+        };
+        let eq_51 = SubscribeInstrument {
+            security_id: 51,
+            segment: ExchangeSegment::NseEquity,
+        };
+
+        let out = dedup_cas_instruments(vec![
+            sensex_idx, zero_idx, zero_eq, nifty_idx, eq_51, nifty_idx,
+        ])
+        .expect("wire gate strips zero and BSE-only IDX_I without failing NSE batch");
+        assert_eq!(out, vec![nifty_idx, eq_51]);
+
+        let only_blocked =
+            dedup_cas_instruments(vec![sensex_idx, zero_idx, zero_eq]).expect("empty clean batch");
+        assert!(only_blocked.is_empty());
     }
 
     #[test]

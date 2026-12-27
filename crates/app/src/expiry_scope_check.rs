@@ -123,15 +123,19 @@ use tickvault_common::error_code::ErrorCode;
 use tickvault_common::feed::Feed;
 use tickvault_common::trading_calendar::TradingCalendar;
 use tickvault_common::types::ExchangeSegment;
+use tickvault_core::instrument::master_csv::InstrumentClass;
 use tickvault_core::websocket::pool_supervisor::SubscribeInstrument;
 use tickvault_storage::dhan_live_crossverify_persistence::DhanLiveXverifyNotReady;
 use tickvault_storage::expiry_scope_audit_persistence::ExpiryScopeRow;
 use tickvault_trading::candles::tf_index::TfIndex;
 
-use crate::contract_underlying_map::{ContractKey, contract_label};
+use crate::contract_underlying_map::{
+    ContractKey, contract_label, future_label, row_contract_label,
+};
 use crate::dhan_contract_universe::{
-    ContractRow, ContractSelection, FULL_CHAIN_INDEX_UNDERLYINGS, MIN_LEGS_FOR_A_REAL_EXPIRY,
-    derivative_segment,
+    ContractRow, ContractSelection, FULL_CHAIN_INDEX_UNDERLYINGS,
+    MAX_EXPIRIES_PER_FUTURE_UNDERLYING, MIN_LEGS_FOR_A_REAL_EXPIRY, derivative_segment,
+    future_segment,
 };
 use crate::dhan_live_crossverify_boot::{Completeness, Durability, LiveReadiness};
 
@@ -258,13 +262,19 @@ const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
+fn is_valid_label_underlying(underlying: &str) -> bool {
+    !underlying.is_empty()
+        && underlying.trim() == underlying
+        && !underlying.chars().any(char::is_control)
+}
+
 /// Splits a name rendered by `contract_underlying_map::contract_label`
 /// (`SBIN-23Nov2026-1040-PE`), reading from the RIGHT: leg, strike, expiry,
 /// and everything left of them is the underlying, so a hyphenated underlying
 /// (`BAJAJ-AUTO-23Nov2026-...`) survives. `None` for anything else: a missing
 /// leg, a truncated (capped) name, a strike that is not `rupees[.paise]`, an
-/// expiry that is not a real `DDMonYYYY` date, or an empty underlying. Pure,
-/// O(name length), no allocation.
+/// expiry that is not a real `DDMonYYYY` date, or an empty/padded/control
+/// underlying. Pure, O(name length), no allocation.
 #[must_use]
 pub fn parse_contract_label(label: &str) -> Option<ParsedContractLabel<'_>> {
     let mut parts = label.rsplitn(4, '-');
@@ -275,7 +285,7 @@ pub fn parse_contract_label(label: &str) -> Option<ParsedContractLabel<'_>> {
     if leg != "CE" && leg != "PE" {
         return None;
     }
-    if underlying.trim().is_empty() {
+    if !is_valid_label_underlying(underlying) {
         return None;
     }
     Some(ParsedContractLabel {
@@ -286,14 +296,56 @@ pub fn parse_contract_label(label: &str) -> Option<ParsedContractLabel<'_>> {
     })
 }
 
-/// `DDMonYYYY` → `YYYYMMDD`, only for a real calendar date.
+/// One stored future contract name, split. Borrowed from the name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParsedFutureLabel<'a> {
+    /// Underlying symbol (may itself contain `-`, e.g. `BAJAJ-AUTO`).
+    pub underlying: &'a str,
+    /// Expiry as `YYYYMMDD`.
+    pub expiry_ymd: u32,
+}
+
+/// Splits a future name rendered by `contract_underlying_map::future_label`
+/// (`NIFTY-29Jan2026-FUT`, `BAJAJ-AUTO-29Jan2026-FUT`,
+/// `SENSEX-29Jan2026-FUT`), reading from the RIGHT: `-FUT` suffix, expiry,
+/// and everything left of them is the underlying. `None` for anything else:
+/// an option label (`-CE`/`-PE`), an empty/padded/control underlying, an
+/// invalid `DDMonYYYY` date, or a truncated name. Pure, O(name length), no
+/// allocation.
+#[must_use]
+pub fn parse_future_label(label: &str) -> Option<ParsedFutureLabel<'_>> {
+    let mut parts = label.rsplitn(3, '-');
+    let suffix = parts.next()?;
+    let expiry = parts.next()?;
+    let underlying = parts.next()?;
+    if suffix != "FUT" {
+        return None;
+    }
+    if !is_valid_label_underlying(underlying) {
+        return None;
+    }
+    Some(ParsedFutureLabel {
+        underlying,
+        expiry_ymd: parse_label_expiry(expiry)?,
+    })
+}
+
+/// `DDMonYYYY` → `YYYYMMDD`, only for a real calendar date on or after 1970.
 fn parse_label_expiry(s: &str) -> Option<u32> {
     if s.len() != 9 || !s.is_ascii() {
         return None;
     }
-    let day: u32 = s.get(0..2)?.parse().ok()?;
+    let day_s = s.get(0..2)?;
     let month_name = s.get(2..5)?;
-    let year: i32 = s.get(5..9)?.parse().ok()?;
+    let year_s = s.get(5..9)?;
+    if !day_s.bytes().all(|b| b.is_ascii_digit()) || !year_s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let day: u32 = day_s.parse().ok()?;
+    let year: i32 = year_s.parse().ok()?;
+    if year < 1_970 {
+        return None;
+    }
     let month = u32::try_from(MONTHS.iter().position(|m| *m == month_name)?).ok()? + 1;
     NaiveDate::from_ymd_opt(year, month, day)?;
     u32::try_from(year)
@@ -344,6 +396,36 @@ fn is_option_row(row: &ContractRow) -> bool {
     matches!(row.c.as_str(), "OPTIDX" | "OPTSTK")
 }
 
+fn future_class_of(row: &ContractRow) -> Option<InstrumentClass> {
+    match row.c.as_str() {
+        "FUTIDX" => Some(InstrumentClass::IndexFuture),
+        "FUTSTK" => Some(InstrumentClass::StockFuture),
+        _ => None,
+    }
+}
+
+fn is_future_row(row: &ContractRow) -> bool {
+    future_class_of(row).is_some()
+}
+
+/// Resolves the authorized segment of a future row via the selector's own
+/// `future_segment` rule, rejecting blank underlyings, control characters, and
+/// ASCII case-insensitive NSE dummy symbols (`*NSETEST*`). Pure, O(n).
+fn authorized_future_segment(row: &ContractRow) -> Option<ExchangeSegment> {
+    let class = future_class_of(row)?;
+    let trimmed = row.u.trim();
+    if trimmed.is_empty()
+        || row.u.chars().any(char::is_control)
+        || trimmed
+            .as_bytes()
+            .windows(7)
+            .any(|w| w.eq_ignore_ascii_case(b"NSETEST"))
+    {
+        return None;
+    }
+    future_segment(class, &row.x, &row.u)
+}
+
 /// One bucket of the selector: `(segment, index option?, underlying exactly
 /// as the file spells it)`. The selector buckets index and stock options
 /// separately and never trims the underlying, so this key does the same: a
@@ -351,8 +433,8 @@ fn is_option_row(row: &ContractRow) -> bool {
 /// refuse a contract the selector rightly picked.
 pub type ExpiryBucket<'a> = (ExchangeSegment, bool, &'a str);
 
-/// Per selector bucket the current expiry, plus a composite-key index of the
-/// option rows. Borrowed from the contract rows.
+/// Per selector bucket the current expiry, plus composite-key indexes of
+/// option rows and authorized future rows. Borrowed from the contract rows.
 #[derive(Debug, Default)]
 pub struct ExpiryIndex<'a> {
     /// Selector bucket → nearest real expiry `YYYYMMDD`.
@@ -376,6 +458,29 @@ pub struct ExpiryIndex<'a> {
     pub ambiguous: HashSet<ContractKey>,
     /// Earlier expiries skipped for carrying fewer than the minimum legs.
     pub thin_expiries_skipped: usize,
+    /// `(security_id, segment)` → its authorized future row (every expiry,
+    /// expired and `e == 0` included). A duplicate composite key keeps its
+    /// first admissible live future, else its first non-zero expiry, else its
+    /// first row; see `futures_ambiguous`.
+    pub(crate) futures_by_key: HashMap<(u64, ExchangeSegment), &'a ContractRow>,
+    /// Composite keys the file lists on two differing authorized future rows
+    /// (or on both a live option and a live future, or a live authorized
+    /// future colliding with a live unauthorized future). Fail-closed: every
+    /// caller checks `futures_ambiguous` before reading `futures_by_key`,
+    /// while `futures_by_key` retains the first row for Layer 1 sample labels.
+    pub(crate) futures_ambiguous: HashSet<(u64, ExchangeSegment)>,
+    /// Authorized active future underlyings `(segment, trimmed underlying)`
+    /// with at least one row having `e >= today_ymd`.
+    pub(crate) future_underlyings: HashSet<(ExchangeSegment, &'a str)>,
+    /// Composite keys the file lists on an unauthorized future row
+    /// (`FUTIDX`/`FUTSTK` on `NSE`/`BSE` where `authorized_future_segment` is
+    /// `None`). Layer 2 fails closed on these keys unless resolved to an
+    /// unambiguous live authorized contract.
+    pub(crate) unauthorized_futures: HashSet<ContractKey>,
+    /// Subset of `unauthorized_futures` with `e >= today_ymd` (`e != 0`).
+    /// Colliding with a live authorized future on the same key marks
+    /// `futures_ambiguous`.
+    pub(crate) live_unauthorized_futures: HashSet<ContractKey>,
 }
 
 impl<'a> ExpiryIndex<'a> {
@@ -399,6 +504,26 @@ impl<'a> ExpiryIndex<'a> {
             .copied()
             .flatten()
     }
+
+    /// Resolves `(security_id, segment)` to its unambiguous contract row
+    /// (checking `by_key` first if not in `ambiguous`, then `futures_by_key`
+    /// if not in `futures_ambiguous`), or `None` when missing or ambiguous.
+    /// O(1).
+    #[must_use]
+    pub(crate) fn resolve_contract(
+        &self,
+        security_id: u64,
+        segment: ExchangeSegment,
+    ) -> Option<&'a ContractRow> {
+        let key = (security_id, segment);
+        if self.ambiguous.contains(&key) || self.futures_ambiguous.contains(&key) {
+            return None;
+        }
+        if let Some(&row) = self.by_key.get(&key) {
+            return Some(row);
+        }
+        self.futures_by_key.get(&key).copied()
+    }
 }
 
 fn is_index_option_row(row: &ContractRow) -> bool {
@@ -406,14 +531,22 @@ fn is_index_option_row(row: &ContractRow) -> bool {
 }
 
 /// The selector's own admission rule for a leg that counts toward an
-/// expiry (`select_contract_universe` pass 1): a real expiry on or after
-/// today, a non-empty underlying, a strike and a `CE`/`PE` leg.
+/// expiry (`select_contract_universe` pass 1): a non-zero id, a real expiry
+/// on or after today, a non-blank underlying, a positive strike and a
+/// `CE`/`PE` leg.
 fn counts_as_a_leg(row: &ContractRow, today_ymd: u32) -> bool {
-    row.e != 0
+    row.i != 0
+        && row.e != 0
         && row.e >= today_ymd
-        && !row.u.is_empty()
-        && row.s != 0
+        && !row.u.trim().is_empty()
+        && row.s > 0
         && matches!(row.l.as_str(), "CE" | "PE")
+}
+
+/// Whether `row` is an admissible live authorized future on `today_ymd`:
+/// non-zero id, real expiry on or after today, authorized segment/underlying.
+fn counts_as_a_future(row: &ContractRow, today_ymd: u32) -> bool {
+    row.i != 0 && row.e != 0 && row.e >= today_ymd && authorized_future_segment(row).is_some()
 }
 
 /// Whether `row` takes over from `held` as the one row kept for their shared
@@ -423,6 +556,20 @@ fn counts_as_a_leg(row: &ContractRow, today_ymd: u32) -> bool {
 /// ([`preferred_option_rows`]). Pure, O(1).
 fn replaces_held_row(held: &ContractRow, row: &ContractRow, today_ymd: u32) -> bool {
     !counts_as_a_leg(held, today_ymd) && counts_as_a_leg(row, today_ymd)
+}
+
+/// Whether authorized future `row` replaces `held` for their shared composite
+/// key: an admissible live future strictly beats an expired/unusable twin, and
+/// a non-zero expiry beats `e == 0`; otherwise the first row stays. Pure, O(1).
+fn replaces_held_future(held: &ContractRow, row: &ContractRow, today_ymd: u32) -> bool {
+    (!counts_as_a_future(held, today_ymd) && counts_as_a_future(row, today_ymd))
+        || (held.e == 0 && row.e != 0)
+}
+
+/// Two authorized future rows under one composite key name different contracts
+/// when their trimmed underlying, future class or expiry differ. Pure, O(1).
+fn differs_as_a_future(a: &ContractRow, b: &ContractRow) -> bool {
+    a.e != b.e || a.u.trim() != b.u.trim() || a.c != b.c
 }
 
 /// The option rows of the day's file with every duplicate composite key
@@ -480,12 +627,121 @@ pub fn preferred_option_rows(contracts: &[ContractRow], today_ymd: u32) -> Vec<&
         .collect()
 }
 
-/// Builds the [`ExpiryIndex`]. `only`, when given, limits `by_key` and
-/// `ambiguous` to those composite keys (the subscribe-time check needs only
-/// the selection); the nearest-expiry table always covers the whole file.
-/// Legs are counted exactly as the selector counts them, a row with id 0
-/// included (the selector does not filter on the id); only the key index
-/// skips id 0. Two passes over the rows, O(rows), cold.
+/// The authorized future rows (`FUTIDX` / `FUTSTK`) of the day's file with
+/// every duplicate composite key `(row.i, segment)` reduced to the ONE row
+/// preferred on `today_ymd` (the first admissible live future with
+/// `e >= today_ymd`, non-empty underlying, and `i != 0` strictly beats an
+/// expired/unusable twin), in deterministic file order. Segment authorization
+/// uses `dhan_contract_universe::future_segment`. Two passes, O(rows), cold.
+#[must_use]
+pub(crate) fn preferred_future_rows(rows: &[ContractRow], today_ymd: u32) -> Vec<&ContractRow> {
+    let future_key = |row: &ContractRow| -> Option<ContractKey> {
+        if row.i == 0 {
+            return None;
+        }
+        authorized_future_segment(row).map(|segment| (row.i, segment))
+    };
+    let mut kept: HashMap<ContractKey, usize> = HashMap::new();
+    for (at, row) in rows.iter().enumerate() {
+        let Some(key) = future_key(row) else {
+            continue;
+        };
+        match kept.entry(key) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(at);
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                if rows
+                    .get(*slot.get())
+                    .is_some_and(|held| replaces_held_future(held, row, today_ymd))
+                {
+                    slot.insert(at);
+                }
+            }
+        }
+    }
+    rows.iter()
+        .enumerate()
+        .filter(|&(at, row)| future_key(row).is_some_and(|key| kept.get(&key).copied() == Some(at)))
+        .map(|(_, row)| row)
+        .collect()
+}
+
+fn derivative_key(row: &ContractRow) -> Option<ContractKey> {
+    if row.i == 0 {
+        return None;
+    }
+    if is_option_row(row) || is_future_row(row) {
+        artifact_option_segment(&row.x).map(|segment| (row.i, segment))
+    } else {
+        None
+    }
+}
+
+/// Cross-class preference rank for a derivative row sharing a composite key:
+/// 3 authorized live contract (NSE option or authorized future),
+/// 2 other live derivative (e.g. BSE option or unauthorized BSE future),
+/// 1 expired/unusable derivative with a non-zero expiry,
+/// 0 derivative with expiry 0.
+fn derivative_row_rank(row: &ContractRow, today_ymd: u32) -> u8 {
+    if (is_option_row(row)
+        && derivative_segment(&row.x).is_some()
+        && counts_as_a_leg(row, today_ymd))
+        || counts_as_a_future(row, today_ymd)
+    {
+        3
+    } else if (is_option_row(row) && counts_as_a_leg(row, today_ymd))
+        || (is_future_row(row) && row.e != 0 && row.e >= today_ymd && !row.u.trim().is_empty())
+    {
+        2
+    } else if row.e != 0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Combines option and future rows with cross-class preference on
+/// `(row.i, segment)`: an admissible live contract (`e >= today_ymd`) of
+/// either class strictly beats an expired/unusable twin even when Dhan reused
+/// an expired option's id for a new future (or vice versa), in deterministic
+/// file order. Two passes, O(rows), cold.
+#[must_use]
+pub fn preferred_derivative_rows(rows: &[ContractRow], today_ymd: u32) -> Vec<&ContractRow> {
+    let mut kept: HashMap<ContractKey, usize> = HashMap::with_capacity(rows.len());
+    for (at, row) in rows.iter().enumerate() {
+        let Some(key) = derivative_key(row) else {
+            continue;
+        };
+        match kept.entry(key) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(at);
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                if rows.get(*slot.get()).is_some_and(|held| {
+                    derivative_row_rank(row, today_ymd) > derivative_row_rank(held, today_ymd)
+                }) {
+                    slot.insert(at);
+                }
+            }
+        }
+    }
+    rows.iter()
+        .enumerate()
+        .filter(|&(at, row)| {
+            derivative_key(row).is_some_and(|key| kept.get(&key).copied() == Some(at))
+        })
+        .map(|(_, row)| row)
+        .collect()
+}
+
+/// Builds the [`ExpiryIndex`]. `only`, when given, limits `by_key`,
+/// `ambiguous`, `futures_by_key`, `futures_ambiguous`, `unauthorized_futures`,
+/// and `live_unauthorized_futures` to those composite keys (the subscribe-time
+/// check needs only the selection); the nearest-expiry and
+/// `future_underlyings` tables always cover the whole file. Legs are counted
+/// exactly as the selector counts them (`counts_as_a_leg`, skipping rows with
+/// id 0 just as `select_contract_universe` pass 1 does). Cold, O(rows).
 #[must_use]
 pub fn build_expiry_index<'a>(
     contracts: &'a [ContractRow],
@@ -590,7 +846,114 @@ pub fn build_expiry_index<'a>(
             }
         }
     }
+    index_futures(contracts, today_ymd, only, &mut index);
+    reconcile_option_future_keys(today_ymd, &mut index);
     index
+}
+
+/// Indexes authorized futures (`authorized_future_segment` returns `Some(seg)`,
+/// `i != 0`, including expired and `e == 0` rows) using a symmetric
+/// live > expired > zero-expiry rule, records every active future underlying
+/// `(seg, trimmed underlying)` with `e >= today_ymd`, and records unauthorized
+/// file-listed future keys in `unauthorized_futures` /
+/// `live_unauthorized_futures`.
+fn index_futures<'a>(
+    contracts: &'a [ContractRow],
+    today_ymd: u32,
+    only: Option<&HashSet<ContractKey>>,
+    index: &mut ExpiryIndex<'a>,
+) {
+    for row in contracts {
+        if row.i == 0 || !is_future_row(row) {
+            continue;
+        }
+        let Some(segment) = authorized_future_segment(row) else {
+            if let Some(seg) = artifact_option_segment(&row.x) {
+                let key = (row.i, seg);
+                if only.is_none_or(|keys| keys.contains(&key)) {
+                    index.unauthorized_futures.insert(key);
+                    if row.e != 0 && row.e >= today_ymd {
+                        index.live_unauthorized_futures.insert(key);
+                    }
+                }
+            }
+            continue;
+        };
+        if row.e != 0 && row.e >= today_ymd {
+            index.future_underlyings.insert((segment, row.u.trim()));
+        }
+        let key = (row.i, segment);
+        if !only.is_none_or(|keys| keys.contains(&key)) {
+            continue;
+        }
+        match index.futures_by_key.entry(key) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(row);
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let held = *slot.get();
+                if replaces_held_future(held, row, today_ymd) {
+                    slot.insert(row);
+                    index.futures_ambiguous.remove(&key);
+                } else if !replaces_held_future(row, held, today_ymd)
+                    && differs_as_a_future(held, row)
+                {
+                    index.futures_ambiguous.insert(key);
+                }
+            }
+        }
+    }
+}
+
+/// Reconciles composite keys shared across `by_key` (options),
+/// `futures_by_key` (authorized futures), and `live_unauthorized_futures`
+/// (live unauthorized futures). Keeps the first row in `futures_by_key` even
+/// when inserting into `futures_ambiguous` (mirroring `by_key` / `ambiguous`)
+/// so Layer 1 refusal logs retain the `-FUT` sample label while every reader
+/// checks `futures_ambiguous` first (fail-closed).
+fn reconcile_option_future_keys(today_ymd: u32, index: &mut ExpiryIndex<'_>) {
+    let shared: Vec<ContractKey> = index
+        .futures_by_key
+        .keys()
+        .filter(|k| index.by_key.contains_key(*k))
+        .copied()
+        .collect();
+    for key in shared {
+        let opt_live = index
+            .by_key
+            .get(&key)
+            .is_some_and(|r| counts_as_a_leg(r, today_ymd));
+        let fut_live = index
+            .futures_by_key
+            .get(&key)
+            .is_some_and(|r| counts_as_a_future(r, today_ymd));
+        match (opt_live, fut_live) {
+            // Live option strictly beats expired/zero-expiry future.
+            (true, false) => {
+                index.futures_by_key.remove(&key);
+                index.futures_ambiguous.remove(&key);
+            }
+            // Live future strictly beats expired/unusable option.
+            (false, true) => {
+                index.by_key.remove(&key);
+                index.ambiguous.remove(&key);
+            }
+            // Both live (or both expired/unusable across classes): ambiguous, fail-closed.
+            (true, true) | (false, false) => {
+                index.ambiguous.insert(key);
+                index.futures_ambiguous.insert(key);
+            }
+        }
+    }
+    for &key in &index.live_unauthorized_futures {
+        if index
+            .futures_by_key
+            .get(&key)
+            .is_some_and(|r| counts_as_a_future(r, today_ymd))
+        {
+            index.futures_ambiguous.insert(key);
+        }
+    }
 }
 
 /// Orders a bucket's expiries: the smallest is the current one.
@@ -666,43 +1029,56 @@ pub fn check_selected_expiries(
         if !judged.insert(key) {
             continue;
         }
-        let row = index.by_key.get(&key).copied();
-        let ambiguous = index.ambiguous.contains(&key);
-        let refuse = match row {
-            None => {
+        let option_row = index.by_key.get(&key).copied();
+        let future_row = index.futures_by_key.get(&key).copied();
+        let ambiguous = index.ambiguous.contains(&key) || index.futures_ambiguous.contains(&key);
+        let (refuse, sample_row) = if ambiguous {
+            report.unknown += 1;
+            (true, option_row.or(future_row))
+        } else if let Some(r) = option_row {
+            let refuse = if derivative_segment(&r.x).is_none() {
                 report.unknown += 1;
                 true
-            }
-            Some(_) if ambiguous => {
-                report.unknown += 1;
-                true
-            }
-            Some(r) if r.e < today_ymd => {
+            } else if r.e < today_ymd {
                 report.checked += 1;
                 report.expired += 1;
                 true
-            }
-            Some(r) => match index.current_expiry_of(r, instrument.segment) {
-                None => {
-                    report.unknown += 1;
-                    true
-                }
-                Some(nearest) => {
-                    report.checked += 1;
-                    let off = nearest != r.e;
-                    if off {
-                        report.off_expiry += 1;
+            } else {
+                match index.current_expiry_of(r, instrument.segment) {
+                    None => {
+                        report.unknown += 1;
+                        true
                     }
-                    off
+                    Some(nearest) => {
+                        report.checked += 1;
+                        let off = nearest != r.e;
+                        if off {
+                            report.off_expiry += 1;
+                        }
+                        off
+                    }
                 }
-            },
+            };
+            (refuse, Some(r))
+        } else if let Some(r) = future_row {
+            report.checked += 1;
+            if r.e < today_ymd {
+                report.expired += 1;
+                (true, Some(r))
+            } else {
+                // Option 2: all active expiries (`e >= today_ymd`) are allowed.
+                (false, Some(r))
+            }
+        } else {
+            report.unknown += 1;
+            (true, None)
         };
         if !refuse {
             continue;
         }
         if report.sample.is_none() {
-            report.sample = Some(match row {
-                Some(r) => contract_label(&r.u, r.e, r.s, &r.l),
+            report.sample = Some(match sample_row {
+                Some(r) => row_contract_label(r),
                 None => format!(
                     "security_id {} segment {}",
                     instrument.security_id,
@@ -720,24 +1096,53 @@ pub fn check_selected_expiries(
 /// The per-class count the selector raised for a picked contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SelectorClass {
-    /// Pushed by the index pass (`index_options`).
+    /// Pushed by the index-futures pass (`index_futures`).
+    IndexFuture,
+    /// Pushed by the stock-futures pass (`stock_futures`).
+    StockFuture,
+    /// Pushed by the index-options pass (`index_options`).
     IndexOption,
-    /// Pushed by the stock pass (`stock_options`).
+    /// Pushed by the stock-options pass (`stock_options`).
     StockOption,
 }
 
+/// Precomputes the earliest [`MAX_EXPIRIES_PER_FUTURE_UNDERLYING`] distinct
+/// live expiries per `(is_index_future, segment, trimmed underlying)`,
+/// mirroring `dhan_contract_universe::push_futures_tier`. Pure, O(rows log rows).
+fn admitted_future_expiries(
+    contracts: &[ContractRow],
+    today_ymd: u32,
+) -> HashMap<(bool, ExchangeSegment, &str), Vec<u32>> {
+    let mut expiries: HashMap<(bool, ExchangeSegment, &str), Vec<u32>> = HashMap::new();
+    for row in contracts {
+        if counts_as_a_future(row, today_ymd)
+            && let Some(segment) = authorized_future_segment(row)
+        {
+            expiries
+                .entry((row.c == "FUTIDX", segment, row.u.trim()))
+                .or_default()
+                .push(row.e);
+        }
+    }
+    for dates in expiries.values_mut() {
+        dates.sort_unstable();
+        dates.dedup();
+        dates.truncate(MAX_EXPIRIES_PER_FUTURE_UNDERLYING);
+    }
+    expiries
+}
+
 /// For each key in `keys`, the class the selector counted it under, by the
-/// selector's own order (`select_contract_universe`): the index pass runs
-/// first and pushes every admissible `OPTIDX` row of an underlying in
-/// [`FULL_CHAIN_INDEX_UNDERLYINGS`] on that underlying's nearest real expiry
-/// (legs counted over the rows the selector admits, NSE only, bucketed by the
-/// underlying name alone); a key it pushed counts as an index option even when
-/// the file also lists a stock row under it. Any other key with an
-/// admissible `OPTSTK` row counts as a stock option; any other key with an
-/// admissible `OPTIDX` row as an index option (a pick the selector and this
-/// check disagree on). A key with no admissible option row (a future, only
-/// expired or leg-less rows, a BSE row) is absent: the selector counted it
-/// under no option class. Two passes, O(rows), cold.
+/// selector's own priority order (`select_contract_universe`): Tier 0 index
+/// futures (`FUTIDX` NSE + BSE SENSEX, earliest
+/// [`MAX_EXPIRIES_PER_FUTURE_UNDERLYING`] distinct live expiries per
+/// underlying), Tier 1 stock futures (`FUTSTK` NSE, same cap), Tier 2 index
+/// options (`OPTIDX` of [`FULL_CHAIN_INDEX_UNDERLYINGS`] on nearest real
+/// expiry), Tier 3 stock options (`OPTSTK` NSE), and any other admissible
+/// `OPTIDX`. A key with no admissible derivative row (expired, leg-less,
+/// unauthorized BSE `BANKEX`/`FUTSTK`/`OPTIDX`, `NSETEST`, or excess future
+/// expiry past the cap) is absent: the selector counted it under no class.
+/// Two passes, O(rows), cold.
 fn selector_classes(
     keys: &HashSet<ContractKey>,
     contracts: &[ContractRow],
@@ -753,6 +1158,7 @@ fn selector_classes(
             && derivative_segment(&row.x).is_some()
             && counts_as_a_leg(row, today_ymd)
     };
+    let future_expiries = admitted_future_expiries(contracts, today_ymd);
     let mut legs: HashMap<(usize, u32), usize> = HashMap::new();
     for row in contracts {
         if admitted(row)
@@ -771,13 +1177,26 @@ fn selector_classes(
         }
     }
     // Highest rank wins, so the answer does not depend on the row order:
-    // 3 a row the index pass pushes, 2 an admissible stock option (the stock
-    // pass), 1 any other admissible index option. Rank 1 is not a pick the
-    // selector makes; it covers a selection the selector and this check
-    // disagree on (the case the check exists to catch), where the contract
-    // could only have been counted by the index pass.
+    // 5 admissible index future (Tier 0), 4 admissible stock future (Tier 1),
+    // 3 a row the index-option pass pushes (Tier 2), 2 an admissible stock
+    // option (Tier 3), 1 any other admissible index option.
     let mut ranks: HashMap<ContractKey, u8> = HashMap::with_capacity(keys.len());
     for row in contracts {
+        if counts_as_a_future(row, today_ymd)
+            && let Some(segment) = authorized_future_segment(row)
+        {
+            let is_idx = row.c == "FUTIDX";
+            let expiry_admitted = future_expiries
+                .get(&(is_idx, segment, row.u.trim()))
+                .is_some_and(|dates| dates.contains(&row.e));
+            let key = (row.i, segment);
+            if expiry_admitted && keys.contains(&key) {
+                let rank = if is_idx { 5 } else { 4 };
+                let held = ranks.entry(key).or_insert(rank);
+                *held = (*held).max(rank);
+            }
+            continue;
+        }
         if !admitted(row) {
             continue;
         }
@@ -804,10 +1223,11 @@ fn selector_classes(
     ranks
         .into_iter()
         .map(|(key, rank)| {
-            let class = if rank == 2 {
-                SelectorClass::StockOption
-            } else {
-                SelectorClass::IndexOption
+            let class = match rank {
+                5 => SelectorClass::IndexFuture,
+                4 => SelectorClass::StockFuture,
+                2 => SelectorClass::StockOption,
+                _ => SelectorClass::IndexOption,
             };
             (key, class)
         })
@@ -836,6 +1256,12 @@ pub fn enforce_subscribe_expiry_scope(
     let classes = selector_classes(&refused, contracts, today_ymd);
     for key in &refused {
         match classes.get(key) {
+            Some(SelectorClass::IndexFuture) => {
+                selection.index_futures = selection.index_futures.saturating_sub(1);
+            }
+            Some(SelectorClass::StockFuture) => {
+                selection.stock_futures = selection.stock_futures.saturating_sub(1);
+            }
             Some(SelectorClass::IndexOption) => {
                 selection.index_options = selection.index_options.saturating_sub(1);
             }
@@ -1121,8 +1547,34 @@ impl ExpiryScopeCounts {
     }
 }
 
-/// `(underlying, expiry, strike in paise, leg)` of a stored name that parses.
-type ParsedName<'a> = (&'a str, u32, i64, &'a str);
+/// One stored contract name that parsed as either an option or a future.
+/// Derives `Ord` so the per-key worst-name choice is a maximum under a total
+/// order and therefore never depends on SQL row order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ParsedStoredName<'a> {
+    /// Option label: `(trimmed underlying, expiry_ymd, strike in paise, leg)`.
+    Option(&'a str, u32, i64, &'a str),
+    /// Future label: `(trimmed underlying, expiry_ymd)`.
+    Future(&'a str, u32),
+}
+
+fn parse_stored_name(name: &str) -> Option<ParsedStoredName<'_>> {
+    if let Some(p) = parse_contract_label(name) {
+        return Some(ParsedStoredName::Option(
+            p.underlying.trim(),
+            p.expiry_ymd,
+            p.strike_paise,
+            p.leg,
+        ));
+    }
+    parse_future_label(name).map(|p| ParsedStoredName::Future(p.underlying.trim(), p.expiry_ymd))
+}
+
+#[derive(Clone, Copy)]
+enum ArtifactRow<'a> {
+    Option(&'a ContractRow),
+    Future(&'a ContractRow),
+}
 
 #[derive(Default)]
 struct KeyState<'a> {
@@ -1132,9 +1584,9 @@ struct KeyState<'a> {
     /// stored name it came from: the MAXIMUM of `(severity, parsed, name)`
     /// over the key's rows. A maximum under a total order does not depend on
     /// the row order (`select distinct` has none), so a contract the file
-    /// does not list, stored under one current and one off-expiry name, is
-    /// judged by the off-expiry one whichever row comes first.
-    parsed: Option<(u8, ParsedName<'a>, &'a str)>,
+    /// does not list, stored under one current and one off-expiry/expired
+    /// name, is judged by the offending one whichever row comes first.
+    parsed: Option<(u8, ParsedStoredName<'a>, &'a str)>,
     /// At least two distinct parsed names were seen. Order-independent: the
     /// kept name is one of the seen ones, so a second distinct name always
     /// differs from it when it arrives.
@@ -1146,22 +1598,62 @@ struct KeyState<'a> {
 
 /// How bad a stored name is as the evidence for a contract the file does not
 /// list: 3 expired, 2 off its underlying's current expiry, 1 underlying with
-/// no judged expiry, 0 current. Any name off the current expiry therefore
-/// wins over a current one. Pure, O(1).
+/// no judged expiry / unauthorized future underlying, 0 current. Any offending
+/// name therefore wins over a current one. Pure, O(1).
 fn name_severity(
     index: &ExpiryIndex<'_>,
     segment: ExchangeSegment,
-    parsed: ParsedName<'_>,
+    parsed: ParsedStoredName<'_>,
     today_ymd: u32,
 ) -> u8 {
-    let (underlying, expiry, _, _) = parsed;
-    if expiry < today_ymd {
-        return 3;
+    match parsed {
+        ParsedStoredName::Option(underlying, expiry, _, _) => {
+            if expiry < today_ymd {
+                return 3;
+            }
+            match index.current_expiry_by_name(segment, underlying) {
+                Some(nearest) if nearest != expiry => 2,
+                Some(_) => 0,
+                None => 1,
+            }
+        }
+        ParsedStoredName::Future(underlying, expiry) => {
+            if expiry < today_ymd {
+                3
+            } else if index.future_underlyings.contains(&(segment, underlying)) {
+                0
+            } else {
+                1
+            }
+        }
     }
-    match index.current_expiry_by_name(segment, underlying) {
-        Some(nearest) if nearest != expiry => 2,
-        Some(_) => 0,
-        None => 1,
+}
+
+fn judge_option_expiry(
+    expiry: u32,
+    nearest: Option<u32>,
+    today_ymd: u32,
+    counts: &mut ExpiryScopeCounts,
+) -> bool {
+    if expiry < today_ymd {
+        counts.contracts_checked += 1;
+        counts.expired += 1;
+        true
+    } else {
+        match nearest {
+            None => {
+                counts.unknown_underlying += 1;
+                false
+            }
+            Some(nearest) => {
+                counts.contracts_checked += 1;
+                let off = nearest != expiry;
+                if off {
+                    counts.off_expiry += 1;
+                }
+                off
+            }
+        }
     }
 }
 
@@ -1196,10 +1688,9 @@ pub fn classify_candle_contracts(
         if state.min_name.is_none_or(|held| name < held) {
             state.min_name = Some(name);
         }
-        match parse_contract_label(name) {
+        match parse_stored_name(name) {
             None => state.malformed = true,
-            Some(p) => {
-                let seen = (p.underlying.trim(), p.expiry_ymd, p.strike_paise, p.leg);
+            Some(seen) => {
                 let ranked = (name_severity(index, segment, seen, today_ymd), seen, name);
                 match state.parsed {
                     None => state.parsed = Some(ranked),
@@ -1220,60 +1711,108 @@ pub fn classify_candle_contracts(
         if state.any_unlabelled {
             counts.unlabelled += 1;
         }
-        // An id the file lists on two different contracts: which one the
-        // vendor streamed is unknown, so it is never judged (unresolved).
-        let artifact = index
-            .by_key
-            .get(key)
-            .filter(|_| !index.ambiguous.contains(key));
-        // The file is the truth when it lists the contract; a stored name is
-        // used only for a contract the file does not list. The whole name is
-        // compared (underlying, expiry, strike and leg), so a name carried by
-        // the wrong contract is a mismatch even when the expiry agrees.
-        let parsed = state.parsed.map(|(_, p, _)| p);
-        let resolved: Option<(u32, Option<u32>)> = match (artifact, parsed) {
-            _ if index.ambiguous.contains(key) => None,
-            (Some(row), parsed) => {
-                let truth = (row.u.trim(), row.e, row.s, row.l.as_str());
-                if state.conflicting || parsed.is_some_and(|p| p != truth) {
-                    counts.label_mismatch += 1;
-                }
-                Some((row.e, index.current_expiry_of(row, key.1)))
-            }
-            // Judged by the worst of its names (see `KeyState::parsed`).
-            (None, Some((underlying, expiry, _, _))) => {
-                if state.conflicting {
-                    counts.label_mismatch += 1;
-                }
-                Some((expiry, index.current_expiry_by_name(key.1, underlying)))
-            }
-            (None, None) => None,
-        };
         if state.malformed {
             counts.malformed_labels += 1;
         }
-        let Some((expiry, nearest)) = resolved else {
+        // An id the file lists on two different contracts (or both a live
+        // option and a live future): which one the vendor streamed is unknown,
+        // so it is never judged (unresolved).
+        if index.ambiguous.contains(key) || index.futures_ambiguous.contains(key) {
             counts.unresolved += 1;
             continue;
+        }
+        let artifact = index
+            .by_key
+            .get(key)
+            .copied()
+            .map(ArtifactRow::Option)
+            .or_else(|| {
+                index
+                    .futures_by_key
+                    .get(key)
+                    .copied()
+                    .map(ArtifactRow::Future)
+            });
+        // A file-listed unauthorized future (`BSE BANKEX`, `BSE FUTSTK`,
+        // `*NSETEST*`, blank/control underlying) must fail closed unless the
+        // key resolved to an unambiguous live authorized contract; otherwise a
+        // forged/mismatched `-FUT` label carrying an active underlying (e.g.
+        // `SENSEX-...-FUT` on a `BSE FUTSTK` id) would fall through to the
+        // unlisted-name path and read Clean.
+        let resolved_live_authorized = match artifact {
+            Some(ArtifactRow::Option(row)) => {
+                derivative_segment(&row.x).is_some() && counts_as_a_leg(row, today_ymd)
+            }
+            Some(ArtifactRow::Future(row)) => counts_as_a_future(row, today_ymd),
+            None => false,
         };
-        let offends = if expiry < today_ymd {
-            counts.contracts_checked += 1;
-            counts.expired += 1;
-            true
-        } else {
-            match nearest {
-                None => {
-                    counts.unknown_underlying += 1;
+        if index.unauthorized_futures.contains(key) && !resolved_live_authorized {
+            counts.unresolved += 1;
+            continue;
+        }
+        // The file is the truth when it lists the contract; a stored name is
+        // used only for a contract the file does not list. The whole name (and
+        // its option vs future class) is compared, so an option key carrying a
+        // `-FUT` label or a future key carrying a `-CE`/`-PE` label is a
+        // mismatch even when the expiry agrees.
+        let parsed = state.parsed.map(|(_, p, _)| p);
+        let offends = match (artifact, parsed) {
+            (Some(ArtifactRow::Option(row)), parsed) => {
+                let truth = ParsedStoredName::Option(row.u.trim(), row.e, row.s, row.l.as_str());
+                if state.conflicting || parsed.is_some_and(|p| p != truth) {
+                    counts.label_mismatch += 1;
+                }
+                judge_option_expiry(
+                    row.e,
+                    index.current_expiry_of(row, key.1),
+                    today_ymd,
+                    &mut counts,
+                )
+            }
+            (Some(ArtifactRow::Future(row)), parsed) => {
+                let truth = ParsedStoredName::Future(row.u.trim(), row.e);
+                if state.conflicting || parsed.is_some_and(|p| p != truth) {
+                    counts.label_mismatch += 1;
+                }
+                counts.contracts_checked += 1;
+                if row.e < today_ymd {
+                    counts.expired += 1;
+                    true
+                } else {
                     false
                 }
-                Some(nearest) => {
-                    counts.contracts_checked += 1;
-                    let off = nearest != expiry;
-                    if off {
-                        counts.off_expiry += 1;
-                    }
-                    off
+            }
+            // Judged by the worst of its names (see `KeyState::parsed`).
+            (None, Some(ParsedStoredName::Option(underlying, expiry, _, _))) => {
+                if state.conflicting {
+                    counts.label_mismatch += 1;
                 }
+                judge_option_expiry(
+                    expiry,
+                    index.current_expiry_by_name(key.1, underlying),
+                    today_ymd,
+                    &mut counts,
+                )
+            }
+            (None, Some(ParsedStoredName::Future(underlying, expiry))) => {
+                if state.conflicting {
+                    counts.label_mismatch += 1;
+                }
+                if expiry < today_ymd {
+                    counts.contracts_checked += 1;
+                    counts.expired += 1;
+                    true
+                } else if index.future_underlyings.contains(&(key.1, underlying)) {
+                    counts.contracts_checked += 1;
+                    false
+                } else {
+                    counts.unresolved += 1;
+                    false
+                }
+            }
+            (None, None) => {
+                counts.unresolved += 1;
+                false
             }
         };
         if offends
@@ -1290,7 +1829,10 @@ pub fn classify_candle_contracts(
                 .map(|(_, _, n)| n);
             let name = match (judged_by.or(state.min_name), artifact) {
                 (Some(n), _) => n.to_owned(),
-                (None, Some(row)) => contract_label(&row.u, row.e, row.s, &row.l),
+                (None, Some(ArtifactRow::Option(row))) => {
+                    contract_label(&row.u, row.e, row.s, &row.l)
+                }
+                (None, Some(ArtifactRow::Future(row))) => future_label(&row.u, row.e),
                 (None, None) => format!("security_id {}", key.0),
             };
             worst = Some((*key, name));

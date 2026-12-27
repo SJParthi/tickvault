@@ -165,32 +165,33 @@ pub const DEFAULT_SPARSE_BASELINE_MILLIS: u64 = 30_000;
 /// conflated, so large deltas are normal.
 pub const DEFAULT_VOLUME_JUMP_MULTIPLIER: u64 = 20;
 
-/// Live lane (plan PR AL-5, 2026-11-06): an `NSE_FNO` contract seeded or
-/// first seen (whichever came first) in the last this-many milliseconds does
-/// not count toward `RISK-GAP-03` ([`SilenceReport::warming_up`]); its
-/// verdict is still reported raw. Indices and cash stocks never warm up, so
-/// the dead-class rollup is not delayed after a mid-session restart.
-/// Measured 5 and 6 Nov: the ~09:08 IST late attach of ~22,000 stock options
-/// paged `RISK-GAP-03` at ~09:17 for 97 sparse contracts whose cadence had
-/// been learned from the first few post-subscribe packets.
+/// Live lane (plan PR AL-5, 2026-11-06; extended to `BSE_FNO` in Wave 46,
+/// 2026-12-27): an `NSE_FNO` or `BSE_FNO` contract seeded or first seen
+/// (whichever came first) in the last this-many milliseconds does not count
+/// toward `RISK-GAP-03` ([`SilenceReport::warming_up`]); its verdict is still
+/// reported raw. Indices (`IDX_I`, including BSE SENSEX `51`) and cash stocks
+/// (`NSE_EQ`) never warm up, so the dead-class rollup is not delayed after a
+/// mid-session restart. Measured 5 and 6 Nov: the ~09:08 IST late attach of
+/// ~22,000 stock options paged `RISK-GAP-03` at ~09:17 for 97 sparse contracts
+/// whose cadence had been learned from the first few post-subscribe packets.
 pub const LIVE_ATTACH_WARMUP_MILLIS: u64 = 600_000;
 
-/// Live lane (plan PR AL-5): the learned cadence of an `NSE_FNO` contract is
-/// floored at this many milliseconds when its silence is judged, so its
-/// silence ceiling is at least 10 × 60 s = 600 s, and a contract that has
-/// ticked is judged sparse on the floored cadence
-/// ([`SilenceReport::alarm_sparse`]).
+/// Live lane (plan PR AL-5; extended to `BSE_FNO` in Wave 46, 2026-12-27):
+/// the learned cadence of an `NSE_FNO` or `BSE_FNO` contract is floored at
+/// this many milliseconds when its silence is judged, so its silence ceiling
+/// is at least 10 × 60 s = 600 s, and a contract that has ticked is judged
+/// sparse on the floored cadence ([`SilenceReport::alarm_sparse`]).
 ///
 /// MEASURED live 2026-11-06 (10:00 to 11:00 IST, about 10,329 stock option
 /// contracts, ticks plus repeat quotes): median 207 packets an hour (about
 /// 17 s apart), p10 107 an hour (about 34 s), and the quietest contracts sent
 /// 2 packets in the whole hour. A silence ceiling cannot be set below those
 /// gaps, and the learned cadence only learns a long gap when the packet
-/// ending it arrives. So in the live lane a stock option that has ticked
-/// NEVER counts toward `RISK-GAP-03` through silence; only a seeded option
-/// that sends nothing at all (not even its subscribe snapshot) past the
-/// warmup still counts. The raw `sparse` flag keeps the learned cadence for
-/// the class rollup.
+/// ending it arrives. So in the live lane a derivative contract (`NSE_FNO` or
+/// `BSE_FNO`) that has ticked NEVER counts toward `RISK-GAP-03` through
+/// silence; only a seeded contract that sends nothing at all (not even its
+/// subscribe snapshot) past the warmup still counts. The raw `sparse` flag
+/// keeps the learned cadence for the class rollup.
 pub const LIVE_FNO_CADENCE_FLOOR_MILLIS: u64 = 60_000;
 
 // ---------------------------------------------------------------------------
@@ -210,11 +211,11 @@ pub struct DetectorConfig {
     pub sparse_baseline_millis: u64,
     /// Multiple of the learned volume delta that raises a suspected gap.
     pub volume_jump_multiplier: u64,
-    /// An `NSE_FNO` contract seeded within this many milliseconds of a scan
-    /// is reported `Warming`, whatever its other state. `0` = off.
+    /// An `NSE_FNO` or `BSE_FNO` contract seeded within this many milliseconds
+    /// of a scan is reported `Warming`, whatever its other state. `0` = off.
     pub attach_warmup_millis: u64,
-    /// Floor applied to an `NSE_FNO` contract's learned cadence when its
-    /// silence ceiling is computed. `0` = off.
+    /// Floor applied to an `NSE_FNO` or `BSE_FNO` contract's learned cadence
+    /// when its silence ceiling is computed. `0` = off.
     pub fno_cadence_floor_millis: u64,
 }
 
@@ -233,11 +234,12 @@ impl Default for DetectorConfig {
 }
 
 impl DetectorConfig {
-    /// The live Dhan lane's tunables (plan PR AL-5, 2026-11-06): the defaults
-    /// plus a [`LIVE_ATTACH_WARMUP_MILLIS`] warmup after each seed and a
-    /// [`LIVE_FNO_CADENCE_FLOOR_MILLIS`] cadence floor, both for `NSE_FNO`
-    /// contracts only. Index (`IDX_I`) and cash (`NSE_EQ`) instruments are
-    /// judged exactly as by [`Default`], from their first scan.
+    /// The live Dhan lane's tunables (plan PR AL-5, 2026-11-06; Wave 46,
+    /// 2026-12-27): the defaults plus a [`LIVE_ATTACH_WARMUP_MILLIS`] warmup
+    /// after each seed and a [`LIVE_FNO_CADENCE_FLOOR_MILLIS`] cadence floor,
+    /// both for `NSE_FNO` and `BSE_FNO` derivative contracts only. Index
+    /// (`IDX_I`, including BSE SENSEX `51`) and cash (`NSE_EQ`) instruments
+    /// are judged exactly as by [`Default`], from their first scan.
     #[must_use]
     pub fn live_lane() -> Self {
         Self {
@@ -248,22 +250,26 @@ impl DetectorConfig {
     }
 
     /// The learned cadence used to judge `segment`'s silence: the raw
-    /// cadence, floored at [`Self::fno_cadence_floor_millis`] for `NSE_FNO`.
-    /// O(1), pure.
+    /// cadence, floored at [`Self::fno_cadence_floor_millis`] for `NSE_FNO`
+    /// and `BSE_FNO` derivative contracts. Index (`IDX_I`) and cash (`NSE_EQ`)
+    /// instruments remain un-floored. O(1), pure.
     #[must_use]
     pub fn judged_cadence_millis(&self, segment: ExchangeSegment, learned_millis: u64) -> u64 {
-        if segment == ExchangeSegment::NseFno {
+        if matches!(segment, ExchangeSegment::NseFno | ExchangeSegment::BseFno) {
             learned_millis.max(self.fno_cadence_floor_millis)
         } else {
             learned_millis
         }
     }
 
-    /// `true` while an `NSE_FNO` contract seeded at `attached_millis` is still
-    /// inside its warmup at `now_millis`. Only `NSE_FNO` warms up: the
-    /// 2026-11-06 pages were late-attached stock options, while an index or a
-    /// cash stock left unjudged for 10 minutes would delay the dead-class
-    /// rollup after a mid-session restart. O(1), pure.
+    /// `true` while an `NSE_FNO` or `BSE_FNO` contract seeded at
+    /// `attached_millis` is still inside its warmup at `now_millis`. Only
+    /// `NSE_FNO` and `BSE_FNO` warm up: the 2026-11-06 pages were late-attached
+    /// stock options (and Wave 46 `BSE_FNO` SENSEX futures follow the same
+    /// late-attach / far-month sparsity contract), while an index (`IDX_I`,
+    /// including BSE SENSEX `51`) or a cash stock (`NSE_EQ`) left unjudged for
+    /// 10 minutes would delay the dead-class rollup after a mid-session
+    /// restart. O(1), pure.
     #[must_use]
     pub fn in_attach_warmup(
         &self,
@@ -271,7 +277,7 @@ impl DetectorConfig {
         attached_millis: Option<u64>,
         now_millis: u64,
     ) -> bool {
-        segment == ExchangeSegment::NseFno
+        matches!(segment, ExchangeSegment::NseFno | ExchangeSegment::BseFno)
             && attached_millis
                 .is_some_and(|at| now_millis.saturating_sub(at) < self.attach_warmup_millis)
     }
@@ -628,14 +634,15 @@ pub struct SilenceReport {
     /// Excluded from alarm counting; visibility retained (§36.4 precedent).
     /// Read from the RAW learned cadence.
     pub sparse: bool,
-    /// Inside the live lane's attach warmup (an `NSE_FNO` contract seeded or
-    /// first seen in the last [`LIVE_ATTACH_WARMUP_MILLIS`]; plan PR AL-5).
-    /// Gates only [`Self::counts_toward_alarm`]; `verdict` is not rewritten.
+    /// Inside the live lane's attach warmup (an `NSE_FNO` or `BSE_FNO`
+    /// contract seeded or first seen in the last [`LIVE_ATTACH_WARMUP_MILLIS`];
+    /// plan PR AL-5, Wave 46). Gates only [`Self::counts_toward_alarm`];
+    /// `verdict` is not rewritten.
     pub warming_up: bool,
     /// [`Self::sparse`] judged on the cadence the silence ceiling uses (the
-    /// `NSE_FNO` floor in the live lane) for an instrument that has ticked.
-    /// Gates only [`Self::counts_toward_alarm`]. Equal to `sparse` under the
-    /// default config.
+    /// `NSE_FNO` / `BSE_FNO` floor in the live lane) for an instrument that
+    /// has ticked. Gates only [`Self::counts_toward_alarm`]. Equal to `sparse`
+    /// under the default config.
     pub alarm_sparse: bool,
 }
 
@@ -964,9 +971,10 @@ impl TickGapDetector {
             // always fits; the saturating fallback can never be reached.
             let slot = from.saturating_add(u32::try_from(offset).unwrap_or(u32::MAX));
             let silent_millis = now_millis.saturating_sub(state.last_seen_millis);
-            // Plan PR AL-5: an NSE_FNO cadence is floored before it is
-            // judged, and a freshly seeded instrument is not judged at all.
-            // Two compares, no allocation; the scan stays O(n).
+            // Plan PR AL-5 / Wave 46: an NSE_FNO or BSE_FNO cadence is floored
+            // before it is judged, and a freshly seeded derivative is not
+            // counted toward RISK-GAP-03 during attach warmup. Two compares, no
+            // allocation; the scan stays O(n).
             let judged_cadence = self
                 .config
                 .judged_cadence_millis(state.key.1, state.interval_ewma_millis);
@@ -2942,5 +2950,151 @@ mod tests {
         seen.clear();
         d.scan_silence_slots(u64::MAX, |slot, report| seen.push((slot, report)));
         assert!(seen.is_empty());
+    }
+
+    #[test]
+    fn test_wave46_bse_fno_cadence_floor_and_attach_warmup_while_idx_and_eq_stay_immediate() {
+        let live = DetectorConfig::live_lane();
+        let default = DetectorConfig::default();
+
+        // Both NSE_FNO and BSE_FNO receive the live cadence floor and attach warmup.
+        for fno_seg in [ExchangeSegment::NseFno, ExchangeSegment::BseFno] {
+            assert_eq!(
+                live.judged_cadence_millis(fno_seg, 25_000),
+                LIVE_FNO_CADENCE_FLOOR_MILLIS,
+                "{fno_seg:?} below-floor cadence must be floored at LIVE_FNO_CADENCE_FLOOR_MILLIS"
+            );
+            assert_eq!(
+                live.judged_cadence_millis(fno_seg, 90_000),
+                90_000,
+                "{fno_seg:?} above-floor cadence must keep its learned value"
+            );
+            assert_eq!(
+                default.judged_cadence_millis(fno_seg, 25_000),
+                25_000,
+                "{fno_seg:?} must stay un-floored under DetectorConfig::default()"
+            );
+
+            assert!(
+                live.in_attach_warmup(fno_seg, Some(1_000), 1_000),
+                "{fno_seg:?} must be warming at attach instant"
+            );
+            assert!(
+                live.in_attach_warmup(fno_seg, Some(1_000), 1_000 + LIVE_ATTACH_WARMUP_MILLIS - 1),
+                "{fno_seg:?} must stay warming until LIVE_ATTACH_WARMUP_MILLIS elapses"
+            );
+            assert!(
+                !live.in_attach_warmup(fno_seg, Some(1_000), 1_000 + LIVE_ATTACH_WARMUP_MILLIS),
+                "{fno_seg:?} warmup must end at exact boundary LIVE_ATTACH_WARMUP_MILLIS"
+            );
+            assert!(
+                !live.in_attach_warmup(fno_seg, None, 1_000),
+                "{fno_seg:?} without an attach stamp must not warm up"
+            );
+            assert!(
+                !default.in_attach_warmup(fno_seg, Some(1_000), 1_000),
+                "{fno_seg:?} warmup must be off under DetectorConfig::default()"
+            );
+        }
+
+        // Index (IDX_I, including BSE SENSEX 51), NSE cash equity, and all other
+        // non-F&O segments remain immediate (no cadence floor, no attach warmup).
+        for non_fno in [
+            ExchangeSegment::IdxI,
+            ExchangeSegment::NseEquity,
+            ExchangeSegment::BseEquity,
+            ExchangeSegment::McxComm,
+            ExchangeSegment::NseCurrency,
+            ExchangeSegment::BseCurrency,
+        ] {
+            assert_eq!(
+                live.judged_cadence_millis(non_fno, 200),
+                200,
+                "{non_fno:?} must never receive fno_cadence_floor_millis"
+            );
+            assert!(
+                !live.in_attach_warmup(non_fno, Some(1_000), 1_000),
+                "{non_fno:?} must never receive attach_warmup_millis"
+            );
+        }
+    }
+
+    #[test]
+    fn test_wave46_bse_fno_sensex_future_end_to_end_warmup_and_floor_vs_sensex_spot_immediate() {
+        const SENSEX_SPOT: InstrumentKey = (51, ExchangeSegment::IdxI);
+        const SENSEX_FUTURE: InstrumentKey = (850_001, ExchangeSegment::BseFno);
+
+        let mut d = TickGapDetector::with_capacity(4, DetectorConfig::live_lane());
+        let attach = 1_000_000;
+        assert!(d.seed(SENSEX_SPOT, attach));
+        assert!(d.seed(SENSEX_FUTURE, attach));
+        assert!(d.seed(CASH_STOCK, attach));
+
+        // 60 s after seed, before any tick: SENSEX spot (51, IDX_I) and NSE cash stock
+        // count immediately (dead-class rollup), while BSE_FNO SENSEX future is warming.
+        let spot_never = verdict_of(&d, SENSEX_SPOT, attach + 60_000).expect("sensex spot tracked");
+        assert_eq!(spot_never.verdict, SilenceVerdict::NeverTicked);
+        assert!(!spot_never.warming_up);
+        assert!(spot_never.counts_toward_alarm());
+
+        let eq_never = verdict_of(&d, CASH_STOCK, attach + 60_000).expect("cash stock tracked");
+        assert_eq!(eq_never.verdict, SilenceVerdict::NeverTicked);
+        assert!(!eq_never.warming_up);
+        assert!(eq_never.counts_toward_alarm());
+
+        let fut_never =
+            verdict_of(&d, SENSEX_FUTURE, attach + 60_000).expect("sensex future tracked");
+        assert_eq!(fut_never.verdict, SilenceVerdict::NeverTicked);
+        assert!(fut_never.warming_up);
+        assert!(!fut_never.counts_toward_alarm());
+
+        // Past the 10 min warmup, a still-never-ticked BSE_FNO future DOES count
+        // toward RISK-GAP-03 so a dead subscription is never masked forever.
+        let fut_dead = verdict_of(&d, SENSEX_FUTURE, attach + LIVE_ATTACH_WARMUP_MILLIS + 1)
+            .expect("sensex future tracked");
+        assert_eq!(fut_dead.verdict, SilenceVerdict::NeverTicked);
+        assert!(!fut_dead.warming_up);
+        assert!(!fut_dead.alarm_sparse);
+        assert!(fut_dead.counts_toward_alarm());
+
+        // Now exercise a burst-then-quiet stream on all three keys.
+        let mut live = TickGapDetector::with_capacity(4, DetectorConfig::live_lane());
+        assert!(live.seed(SENSEX_SPOT, attach));
+        assert!(live.seed(SENSEX_FUTURE, attach));
+        assert!(live.seed(CASH_STOCK, attach));
+        for i in 1..=9_u32 {
+            let t = attach + u64::from(i) * 3_000;
+            live.observe(obs(SENSEX_SPOT, 1_000 + i, 0, 0, t));
+            live.observe(obs(SENSEX_FUTURE, 1_000 + i, i * 10, 500, t));
+            live.observe(obs(CASH_STOCK, 1_000 + i, i * 100, 0, t));
+        }
+        let last = attach + 27_000;
+
+        // Past warmup (attach + 610 s, 583 s quiet): SENSEX future uses the 60 s
+        // floor (10 * 60 s = 600 s ceiling) so it is Live & alarm_sparse, never paging;
+        // SENSEX spot (51) and cash stock keep the un-floored 30 s ceiling and page.
+        let fut_quiet =
+            verdict_of(&live, SENSEX_FUTURE, attach + 610_000).expect("sensex future tracked");
+        assert!(!fut_quiet.warming_up);
+        assert_eq!(fut_quiet.expected_millis, 600_000);
+        assert_eq!(fut_quiet.verdict, SilenceVerdict::Live);
+        assert!(fut_quiet.alarm_sparse);
+        assert!(!fut_quiet.counts_toward_alarm());
+
+        let fut_stale =
+            verdict_of(&live, SENSEX_FUTURE, last + 600_001).expect("sensex future tracked");
+        assert_eq!(fut_stale.verdict, SilenceVerdict::Exceeded);
+        assert!(!fut_stale.sparse);
+        assert!(fut_stale.alarm_sparse);
+        assert!(!fut_stale.counts_toward_alarm());
+
+        for immediate_key in [SENSEX_SPOT, CASH_STOCK] {
+            let r = verdict_of(&live, immediate_key, attach + 610_000).expect("immediate tracked");
+            assert!(!r.warming_up);
+            assert_eq!(r.expected_millis, DEFAULT_SILENCE_FLOOR_MILLIS);
+            assert_eq!(r.verdict, SilenceVerdict::Exceeded);
+            assert!(!r.alarm_sparse);
+            assert!(r.counts_toward_alarm());
+        }
     }
 }

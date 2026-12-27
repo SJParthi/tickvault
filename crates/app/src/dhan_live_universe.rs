@@ -101,11 +101,17 @@ pub struct LiveUniverseSelection {
     /// authorized envelope. Non-zero only with
     /// [`UniverseSource::TruncatedToCapacity`].
     pub refused_over_capacity: usize,
-    /// Hardcoded NSE index seeds kept because the master's index rows held
-    /// no counterpart for them, by id or by symbol (audit D8). Empty when the
+    /// Hardcoded index seeds kept because the master's index rows held no
+    /// counterpart for them, by id or by symbol (audit D8). Empty when the
     /// master supplied no index rows at all (the seeds then stand whole and
-    /// that is the fallback, not a gap) or when every NSE seed was matched.
+    /// that is the fallback, not a gap) or when every authorized seed was
+    /// matched.
     pub seeds_missing_from_master: Vec<SecurityId>,
+    /// Sorted, deduplicated BSE-only `IDX_I` security IDs observed from
+    /// `"BSE_INDEX"` mapping rows (or BSE index seeds/symbols such as
+    /// `"SENSEX"`) so NSE Closing Auction Session (`RequestCode 23`) excludes
+    /// them even if Dhan renumbers SENSEX from its static `51` ID.
+    pub bse_index_ids: Vec<u64>,
 }
 
 /// One resolved constituent, as the daily rider wrote it.
@@ -120,12 +126,16 @@ pub struct MasterEntry {
     pub symbol: String,
 }
 
-/// Hardcoded index seeds the master's index rows never carry, because the
-/// spot path is NSE-only by the operator's 2026-08-22 "skip BSE" lock
-/// (`dhan_universe::nse_index_mappings` filters `exch_id == "NSE"`). Such a
-/// seed is dropped by the swap on purpose, so its absence is not a gap and
-/// raises nothing. SENSEX is the BSE index among `SPOT_1M_REST_INDICES`.
-pub const BSE_INDEX_SEED_NAMES: [&str; 1] = ["SENSEX"];
+/// Hardcoded index seeds the master's index rows intentionally omit.
+///
+/// Updated 2026-12-27 (Wave 46): BSE `SENSEX` (`51`, `IDX_I`) is now
+/// operator-authorized and included in all daily spot mapping artifacts by
+/// `dhan_universe::spot_index_mappings`, so it is retained alongside NSE seeds
+/// rather than dropped on swap. When the master carries SENSEX (`51` or
+/// `"SENSEX"`), it matches cleanly with empty `seeds_missing_from_master`; when
+/// a stale or pre-Wave-46 artifact lacks SENSEX, audit D8 keeps seed `51` alive
+/// and reports it in `seeds_missing_from_master`.
+pub const BSE_INDEX_SEED_NAMES: [&str; 0] = [];
 
 /// Normalise an index name for the seed match: uppercase, spaces dropped,
 /// so `India VIX`, `INDIA VIX` and `INDIAVIX` compare equal. Cold path.
@@ -151,18 +161,21 @@ pub fn seed_names_for(ids: &[SecurityId]) -> Vec<&'static str> {
     ids.iter().map(|id| seed_name(*id).unwrap_or("?")).collect()
 }
 
-/// Parse the daily mapping artifact.
-///
-/// Fail-LOUD on a malformed body or a missing `mappings` key; fail-soft per
-/// entry. The distinction is the same one `parse_lifecycle_dataset` draws, and
-/// it matters more here: an empty `Vec` returned for garbage is
-/// indistinguishable from "the master legitimately resolved nothing", and those
-/// two must produce different behaviour — one is a parse bug, the other is a
-/// vendor problem.
-///
-/// # Errors
-/// Returns `Err` when the body is not JSON or carries no `mappings` array.
-pub fn parse_mapping_artifact(body: &str) -> Result<Vec<MasterEntry>, String> {
+/// Parsed daily mapping artifact: constituent rows plus sorted, deduplicated
+/// `IDX_I` security IDs from `"BSE_INDEX"` rows so NSE CAS excludes them even
+/// if Dhan renumbers SENSEX from its static `51` ID.
+struct ParsedMappingArtifact {
+    entries: Vec<MasterEntry>,
+    bse_index_ids: Vec<u64>,
+}
+
+fn merge_bse_index_ids(target: &mut Vec<u64>, extra: &[u64]) {
+    target.extend(extra.iter().copied().filter(|&id| id != 0));
+    target.sort_unstable();
+    target.dedup();
+}
+
+fn parse_mapping_artifact_with_bse_indices(body: &str) -> Result<ParsedMappingArtifact, String> {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
         return Err("mapping artifact is not valid JSON".to_owned());
     };
@@ -173,6 +186,7 @@ pub fn parse_mapping_artifact(body: &str) -> Result<Vec<MasterEntry>, String> {
     // the list rows (`dhan_universe::MappingArtifact::option_stocks`).
     let option_stocks = v.get("option_stocks").and_then(|m| m.as_array());
     let mut out = Vec::with_capacity(rows.len());
+    let mut bse_index_ids: Vec<u64> = Vec::new();
     for row in rows.iter().chain(option_stocks.into_iter().flatten()) {
         let Some(security_id) = row.get("security_id").and_then(serde_json::Value::as_u64) else {
             continue;
@@ -191,13 +205,42 @@ pub fn parse_mapping_artifact(body: &str) -> Result<Vec<MasterEntry>, String> {
             .and_then(serde_json::Value::as_str)
             .map(|s| s.trim().to_uppercase())
             .unwrap_or_default();
+        if security_id != 0
+            && ExchangeSegment::from_byte(exchange_segment_code) == Some(ExchangeSegment::IdxI)
+            && row
+                .get("index_name")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|name| name.trim() == crate::dhan_universe::BSE_INDEX_ROW_NAME)
+        {
+            bse_index_ids.push(security_id);
+        }
         out.push(MasterEntry {
             security_id,
             exchange_segment_code,
             symbol,
         });
     }
-    Ok(out)
+    bse_index_ids.sort_unstable();
+    bse_index_ids.dedup();
+    Ok(ParsedMappingArtifact {
+        entries: out,
+        bse_index_ids,
+    })
+}
+
+/// Parse the daily mapping artifact.
+///
+/// Fail-LOUD on a malformed body or a missing `mappings` key; fail-soft per
+/// entry. The distinction is the same one `parse_lifecycle_dataset` draws, and
+/// it matters more here: an empty `Vec` returned for garbage is
+/// indistinguishable from "the master legitimately resolved nothing", and those
+/// two must produce different behaviour — one is a parse bug, the other is a
+/// vendor problem.
+///
+/// # Errors
+/// Returns `Err` when the body is not JSON or carries no `mappings` array.
+pub fn parse_mapping_artifact(body: &str) -> Result<Vec<MasterEntry>, String> {
+    parse_mapping_artifact_with_bse_indices(body).map(|parsed| parsed.entries)
 }
 
 /// Build the session's subscription set.
@@ -224,6 +267,16 @@ pub fn select_live_universe(
     capacity: usize,
 ) -> LiveUniverseSelection {
     let Some(master) = master else {
+        let mut bse_index_ids: Vec<u64> = index_universe
+            .iter()
+            .filter(|i| {
+                i.segment == ExchangeSegment::IdxI
+                    && tickvault_common::constants::BSE_ONLY_INDEX_IDS.contains(&i.security_id)
+            })
+            .map(|i| i.security_id)
+            .collect();
+        bse_index_ids.sort_unstable();
+        bse_index_ids.dedup();
         return LiveUniverseSelection {
             instruments: index_universe.to_vec(),
             source: UniverseSource::HardcodedIndices,
@@ -232,6 +285,7 @@ pub fn select_live_universe(
             deduped: 0,
             refused_over_capacity: 0,
             seeds_missing_from_master: Vec::new(),
+            bse_index_ids,
         };
     };
 
@@ -338,6 +392,7 @@ pub fn select_live_universe(
         std::collections::HashSet::new();
     let mut master_index_names: std::collections::HashSet<String> =
         std::collections::HashSet::new();
+    let mut bse_index_ids: Vec<u64> = Vec::new();
     for entry in master {
         if entry.security_id == 0 {
             continue;
@@ -350,15 +405,26 @@ pub fn select_live_universe(
             master_index_ids.push(id);
         }
         if !entry.symbol.is_empty() {
-            master_index_names.insert(index_name_key(&entry.symbol));
+            let key = index_name_key(&entry.symbol);
+            if key == "SENSEX" {
+                bse_index_ids.push(id);
+            }
+            master_index_names.insert(key);
+        }
+        if tickvault_common::constants::BSE_ONLY_INDEX_IDS.contains(&id) {
+            bse_index_ids.push(id);
         }
     }
     let mut seeds_missing_from_master: Vec<SecurityId> = Vec::new();
     if !master_index_ids.is_empty() {
-        // Audit D8: the swap stays, but a fixed NSE index the master's index
-        // rows do not carry (by id or by symbol) must not vanish silently. It
-        // is kept and named, so the caller raises one coded error. A BSE seed
-        // is absent by the "skip BSE" lock and is dropped quietly.
+        // Audit D8: the swap stays, but any authorized fixed index the master's
+        // index rows do not carry (by id or by symbol) must not vanish
+        // silently. It is kept and named, so the caller raises one coded error.
+        // Since Wave 46 (2026-12-27), BSE SENSEX (51) is authorized and kept on
+        // the same terms as NSE seeds (`BSE_INDEX_SEED_NAMES` is empty).
+        // APPROVED: single-segment context — only IDX_I seeds reach this set.
+        let mut kept_seed_seen: std::collections::HashSet<SecurityId> =
+            std::collections::HashSet::with_capacity(index_universe.len());
         let kept_seeds: Vec<SubscribeInstrument> = index_universe
             .iter()
             .filter(|seed| seed.segment == ExchangeSegment::IdxI)
@@ -369,7 +435,7 @@ pub fn select_live_universe(
                 }
                 let by_id = master_index_seen.contains(&seed.security_id);
                 let by_name = name.is_some_and(|n| master_index_names.contains(&index_name_key(n)));
-                !by_id && !by_name
+                !by_id && !by_name && kept_seed_seen.insert(seed.security_id)
             })
             .copied()
             .collect();
@@ -385,6 +451,15 @@ pub fn select_live_universe(
             });
         }
     }
+    for inst in &instruments {
+        if inst.segment == ExchangeSegment::IdxI
+            && tickvault_common::constants::BSE_ONLY_INDEX_IDS.contains(&inst.security_id)
+        {
+            bse_index_ids.push(inst.security_id);
+        }
+    }
+    bse_index_ids.sort_unstable();
+    bse_index_ids.dedup();
 
     if instruments.len() > capacity {
         // Fill by priority, never fall back to the index set (owner, audit D3).
@@ -412,6 +487,7 @@ pub fn select_live_universe(
             deduped,
             refused_over_capacity,
             seeds_missing_from_master,
+            bse_index_ids,
         };
     }
 
@@ -432,6 +508,7 @@ pub fn select_live_universe(
         deduped,
         refused_over_capacity: 0,
         seeds_missing_from_master,
+        bse_index_ids,
     }
 }
 
@@ -615,12 +692,14 @@ impl ArtifactFailure {
     }
 }
 
-/// Read one daily artifact and parse it, keeping the read failure and the
-/// parse failure distinguishable all the way to the log line.
-fn read_master_artifact(path: &std::path::Path) -> Result<Vec<MasterEntry>, ArtifactFailure> {
+/// Read one daily artifact and parse both constituent rows and `"BSE_INDEX"`
+/// `IDX_I` security IDs, keeping read and parse failures distinguishable.
+fn read_master_artifact_with_bse(
+    path: &std::path::Path,
+) -> Result<ParsedMappingArtifact, ArtifactFailure> {
     let body = std::fs::read_to_string(path)
         .map_err(|err| ArtifactFailure::Unreadable(err.to_string()))?;
-    parse_mapping_artifact(&body).map_err(ArtifactFailure::Unparseable)
+    parse_mapping_artifact_with_bse_indices(&body).map_err(ArtifactFailure::Unparseable)
 }
 
 /// The `days` IST dates before `date_ist`, newest first.
@@ -672,28 +751,28 @@ pub const EARLIER_ARTIFACT_SOURCE: &str = "earlier_day_artifact";
 /// report a collapse under a different name.
 ///
 /// O(days × kinds) file probes (at most 7 × 3), once per boot, cold path.
-fn newest_earlier_master_with(
+fn newest_earlier_master_with_bse(
     cfg: &tickvault_common::config::DhanUniverseConfig,
     date_ist: &str,
     days: i64,
-    mut read: impl FnMut(&std::path::Path) -> Result<Vec<MasterEntry>, ArtifactFailure>,
-) -> Option<EarlierMaster> {
+    mut read: impl FnMut(&std::path::Path) -> Result<ParsedMappingArtifact, ArtifactFailure>,
+) -> Option<(EarlierMaster, Vec<u64>)> {
     earlier_ist_dates(date_ist, days)
         .into_iter()
-        .find_map(|date| master_for_date_with(cfg, date, &mut read))
+        .find_map(|date| master_for_date_with_bse(cfg, date, &mut read))
 }
 
 /// The spot list for ONE date, in the resolve's precedence: NTM, then F&O
 /// underlyings (each only when its flag is on), then the full mapping. The
 /// first non-empty readable one wins; an empty list is skipped for the reason
-/// `newest_earlier_master_with` gives.
+/// `newest_earlier_master_with_bse` gives.
 ///
 /// O(kinds) file probes, at most 3.
-fn master_for_date_with(
+fn master_for_date_with_bse(
     cfg: &tickvault_common::config::DhanUniverseConfig,
     date: String,
-    read: &mut impl FnMut(&std::path::Path) -> Result<Vec<MasterEntry>, ArtifactFailure>,
-) -> Option<EarlierMaster> {
+    read: &mut impl FnMut(&std::path::Path) -> Result<ParsedMappingArtifact, ArtifactFailure>,
+) -> Option<(EarlierMaster, Vec<u64>)> {
     let kinds: [(bool, std::path::PathBuf, &'static str); 3] = [
         (
             cfg.spot_universe_ntm_only,
@@ -715,14 +794,17 @@ fn master_for_date_with(
         if !enabled {
             continue;
         }
-        if let Ok(entries) = read(&path)
-            && !entries.is_empty()
+        if let Ok(parsed) = read(&path)
+            && !parsed.entries.is_empty()
         {
-            return Some(EarlierMaster {
-                entries,
-                date_ist: date,
-                kind,
-            });
+            return Some((
+                EarlierMaster {
+                    entries: parsed.entries,
+                    date_ist: date,
+                    kind,
+                },
+                parsed.bse_index_ids,
+            ));
         }
     }
     None
@@ -1050,12 +1132,14 @@ pub fn read_todays_live_universe(
     source: &TodaysUniverseSource,
     date_ist: &str,
 ) -> Option<(LiveUniverseSelection, &'static str)> {
-    let master = todays_master_with(&source.cfg, date_ist, read_master_artifact)?;
-    let selection = select_live_universe(
+    let (master, bse_ids) =
+        todays_master_with_bse(&source.cfg, date_ist, read_master_artifact_with_bse)?;
+    let mut selection = select_live_universe(
         &source.index_universe,
         Some(&master.entries),
         source.capacity,
     );
+    merge_bse_index_ids(&mut selection.bse_index_ids, &bse_ids);
     match selection.source {
         UniverseSource::MasterSourced | UniverseSource::TruncatedToCapacity => {
             // Plan item 51e: kept for the cross-check's day record, which the
@@ -1073,12 +1157,12 @@ pub fn read_todays_live_universe(
 
 /// Today's list only — never an earlier day's. See
 /// [`read_todays_live_universe`].
-fn todays_master_with(
+fn todays_master_with_bse(
     cfg: &tickvault_common::config::DhanUniverseConfig,
     date_ist: &str,
-    mut read: impl FnMut(&std::path::Path) -> Result<Vec<MasterEntry>, ArtifactFailure>,
-) -> Option<EarlierMaster> {
-    master_for_date_with(cfg, date_ist.to_owned(), &mut read)
+    mut read: impl FnMut(&std::path::Path) -> Result<ParsedMappingArtifact, ArtifactFailure>,
+) -> Option<(EarlierMaster, Vec<u64>)> {
+    master_for_date_with_bse(cfg, date_ist.to_owned(), &mut read)
 }
 
 /// How often a degraded session re-counts its fallback.
@@ -1326,7 +1410,7 @@ pub fn resolve_live_universe(
     // and if it does not fit the authorized envelope the capacity refusal below
     // reports it. The reverse — quietly narrowing when a file is missing —
     // would drop roughly 4,200 instruments with nothing anywhere to say so.
-    let mut master: Option<Vec<MasterEntry>> = None;
+    let mut master: Option<ParsedMappingArtifact> = None;
 
     // NTM is tried FIRST and, when it succeeds, the F&O branch below never
     // runs. That ordering IS the precedence rule (operator 2026-08-22 is later
@@ -1336,7 +1420,7 @@ pub fn resolve_live_universe(
     let mut ntm_used = false;
     if cfg.spot_universe_ntm_only {
         let ntm_path = crate::dhan_universe::ntm_spot_artifact_path(date_ist);
-        match read_master_artifact(&ntm_path) {
+        match read_master_artifact_with_bse(&ntm_path) {
             Ok(m) => {
                 master = Some(m);
                 ntm_used = true;
@@ -1386,7 +1470,7 @@ pub fn resolve_live_universe(
 
     if master.is_none() && cfg.spot_universe_fno_underlyings_only {
         let fno_path = crate::dhan_universe::fno_underlying_artifact_path(date_ist);
-        match read_master_artifact(&fno_path) {
+        match read_master_artifact_with_bse(&fno_path) {
             Ok(m) => master = Some(m),
             Err(failure) => {
                 // Counted but NOT gauged: this is not the final subscribed size,
@@ -1455,23 +1539,33 @@ pub fn resolve_live_universe(
 
     // Which day's list the session actually runs on. Today's in every normal
     // boot; an earlier day's when today's cannot be read (audit D3, below).
-    let (master, artifact_date, spot_universe_label) = match master {
-        Some(m) => (m, date_ist.to_owned(), spot_universe_label),
+    let (master, bse_ids, artifact_date, spot_universe_label) = match master {
+        Some(m) => (
+            m.entries,
+            m.bse_index_ids,
+            date_ist.to_owned(),
+            spot_universe_label,
+        ),
         None => {
             let path = crate::dhan_universe::mapping_artifact_path(date_ist);
-            match read_master_artifact(&path) {
-                Ok(m) => (m, date_ist.to_owned(), spot_universe_label),
+            match read_master_artifact_with_bse(&path) {
+                Ok(m) => (
+                    m.entries,
+                    m.bse_index_ids,
+                    date_ist.to_owned(),
+                    spot_universe_label,
+                ),
                 Err(failure) => {
                     // Audit D3 (owner, 2026-09-26: "no 4-index fallback").
                     // Before falling to the 4 index SIDs, take the newest
                     // earlier day's list the rider left on disk (it keeps 7
                     // days). That turns a 99.98% collapse into, at worst, a
                     // day-old list of stocks whose ids do not change.
-                    if let Some(earlier) = newest_earlier_master_with(
+                    if let Some((earlier, earlier_bse_ids)) = newest_earlier_master_with_bse(
                         cfg,
                         date_ist,
                         crate::dhan_universe::ARTIFACT_RETENTION_DAYS,
-                        read_master_artifact,
+                        read_master_artifact_with_bse,
                     ) {
                         if collapse_expected {
                             // Expected (pre-rider or non-trading-day boot):
@@ -1519,7 +1613,12 @@ pub fn resolve_live_universe(
                         }
                         // Audit D3b: the running session adds today's list when it lands.
                         LIVE_UNIVERSE_WIDEN_PENDING.store(true, Ordering::Relaxed);
-                        (earlier.entries, earlier.date_ist, earlier.kind)
+                        (
+                            earlier.entries,
+                            earlier_bse_ids,
+                            earlier.date_ist,
+                            earlier.kind,
+                        )
                     } else if collapse_expected {
                         // EXPECTED fallback: a non-trading day, or a trading
                         // day before the rider's build hour — today's artifact
@@ -1601,7 +1700,9 @@ pub fn resolve_live_universe(
         }
     };
 
-    let selection = select_live_universe(&index_universe, Some(&master), capacity);
+    let mut selection = select_live_universe(&index_universe, Some(&master), capacity);
+    merge_bse_index_ids(&mut selection.bse_index_ids, &bse_ids);
+    crate::dhan_feed_stack::cas::set_bse_only_index_ids(&selection.bse_index_ids);
     match selection.source {
         UniverseSource::MasterSourced => {
             // Publish the size on the SUCCESS path too, so the gauge is a live
@@ -1669,7 +1770,7 @@ pub fn resolve_live_universe(
     selection.instruments
 }
 
-/// Audit D8: one coded error naming every hardcoded NSE index the master's
+/// Audit D8: one coded error naming every hardcoded index the master's
 /// index rows left out, so it is kept by its fixed id instead of vanishing.
 /// Log-sink only: its `source` matches no CloudWatch filter. Silent when
 /// nothing is missing. Cold path, once per boot resolve.
@@ -2228,6 +2329,39 @@ pub async fn await_mapping_artifact(
 #[cfg(test)]
 mod tests {
 
+    fn read_master_artifact(path: &std::path::Path) -> Result<Vec<MasterEntry>, ArtifactFailure> {
+        read_master_artifact_with_bse(path).map(|parsed| parsed.entries)
+    }
+
+    fn newest_earlier_master_with(
+        cfg: &tickvault_common::config::DhanUniverseConfig,
+        date_ist: &str,
+        days: i64,
+        mut read: impl FnMut(&std::path::Path) -> Result<Vec<MasterEntry>, ArtifactFailure>,
+    ) -> Option<EarlierMaster> {
+        newest_earlier_master_with_bse(cfg, date_ist, days, |p| {
+            read(p).map(|entries| ParsedMappingArtifact {
+                entries,
+                bse_index_ids: Vec::new(),
+            })
+        })
+        .map(|(earlier, _)| earlier)
+    }
+
+    fn todays_master_with(
+        cfg: &tickvault_common::config::DhanUniverseConfig,
+        date_ist: &str,
+        mut read: impl FnMut(&std::path::Path) -> Result<Vec<MasterEntry>, ArtifactFailure>,
+    ) -> Option<EarlierMaster> {
+        todays_master_with_bse(cfg, date_ist, |p| {
+            read(p).map(|entries| ParsedMappingArtifact {
+                entries,
+                bse_index_ids: Vec::new(),
+            })
+        })
+        .map(|(earlier, _)| earlier)
+    }
+
     /// The live rider target, 08:00 IST (`config/base.toml`
     /// `[dhan_universe] target_secs_of_day_ist = 28800`).
     const RIDER_TARGET: u32 = 8 * 3_600;
@@ -2549,8 +2683,8 @@ mod tests {
     /// property test as the duplicate above, in the same counterexample.
     ///
     /// Since audit D8 a seed is dropped only when the master carries it by id
-    /// OR by symbol; here 13 matches by id and BANKNIFTY and INDIA VIX by
-    /// symbol under new ids, and SENSEX is BSE, so every seed id goes.
+    /// OR by symbol; here 13 matches by id and BANKNIFTY, INDIA VIX, and
+    /// SENSEX match by symbol under new ids, so every seed id goes.
     #[test]
     fn a_master_naming_only_a_seed_index_still_drops_the_other_seeds() {
         let seeds = [13_u64, 25, 51, 21].map(|security_id| SubscribeInstrument {
@@ -2561,11 +2695,12 @@ mod tests {
             index_row(13, ""),
             index_row(777, "BANKNIFTY"),
             index_row(888, "India VIX"),
+            index_row(999, "SENSEX"),
         ];
         let got = select_live_universe(&seeds, Some(&master), 50);
         assert_eq!(
             got.instruments,
-            [13_u64, 777, 888]
+            [13_u64, 777, 888, 999]
                 .map(|security_id| SubscribeInstrument {
                     security_id,
                     segment: ExchangeSegment::IdxI,
@@ -2589,9 +2724,12 @@ mod tests {
     }
 
     // Regression: 2026-10-11 (audit D8) — a fixed index the master's index
-    // rows leave out vanished silently with the swap.
+    // rows leave out vanished silently with the swap. Since Wave 46
+    // (2026-12-27), SENSEX (51) is retained under D8 alongside NSE seeds.
     #[test]
     fn test_regression_d8_india_vix_missing_from_the_master_is_kept_and_reported() {
+        // Stale/pre-Wave-46 master omitting both SENSEX (51) and INDIA VIX (21):
+        // both seeds stay alive and are named in `seeds_missing_from_master`.
         let master = [
             index_row(13, "NIFTY"),
             index_row(25, "BANKNIFTY"),
@@ -2602,15 +2740,40 @@ mod tests {
         let ids: Vec<u64> = got.instruments.iter().map(|i| i.security_id).collect();
         assert!(ids.contains(&21), "INDIA VIX vanished: {ids:?}");
         assert!(
-            !ids.contains(&51),
-            "SENSEX is BSE and must not be kept: {ids:?}"
+            ids.contains(&51),
+            "SENSEX must be kept when omitted from a stale master: {ids:?}"
         );
-        assert_eq!(got.seeds_missing_from_master, vec![21]);
+        assert_eq!(got.seeds_missing_from_master, vec![51, 21]);
         assert_eq!(
             seed_names_for(&got.seeds_missing_from_master),
-            vec!["INDIA VIX"]
+            vec!["SENSEX", "INDIA VIX"]
         );
         assert_eq!(got.source, UniverseSource::MasterSourced);
+
+        // Wave-46 master carrying SENSEX (51) while omitting INDIA VIX (21):
+        // only INDIA VIX is flagged missing; SENSEX matches cleanly.
+        let master_with_sensex = [
+            index_row(13, "NIFTY"),
+            index_row(25, "BANKNIFTY"),
+            index_row(51, "SENSEX"),
+            index_row(442, "NIFTY IT"),
+            entry(2885, 1),
+        ];
+        let got_with_sensex =
+            select_live_universe(&the_four_seeds(), Some(&master_with_sensex), 50);
+        let ids_with_sensex: Vec<u64> = got_with_sensex
+            .instruments
+            .iter()
+            .map(|i| i.security_id)
+            .collect();
+        assert!(ids_with_sensex.contains(&21));
+        assert!(ids_with_sensex.contains(&51));
+        assert_eq!(got_with_sensex.seeds_missing_from_master, vec![21]);
+        assert_eq!(
+            seed_names_for(&got_with_sensex.seeds_missing_from_master),
+            vec!["INDIA VIX"]
+        );
+        assert_eq!(got_with_sensex.source, UniverseSource::MasterSourced);
     }
 
     #[test]
@@ -2618,27 +2781,65 @@ mod tests {
         let master = [
             index_row(13, "NIFTY"),
             index_row(25, "BANKNIFTY"),
+            index_row(9_051, " sensex "),
             index_row(9_021, " india  vix "),
         ];
         let got = select_live_universe(&the_four_seeds(), Some(&master), 50);
         let ids: Vec<u64> = got.instruments.iter().map(|i| i.security_id).collect();
-        assert_eq!(ids, vec![13, 25, 9_021]);
+        assert_eq!(ids, vec![13, 25, 9_051, 9_021]);
         assert!(got.seeds_missing_from_master.is_empty());
     }
 
     #[test]
-    fn test_d8_sensex_is_dropped_quietly_every_other_seed_named_by_id() {
-        let master = [index_row(13, ""), index_row(25, ""), index_row(21, "")];
-        let got = select_live_universe(&the_four_seeds(), Some(&master), 50);
-        let ids: Vec<u64> = got.instruments.iter().map(|i| i.security_id).collect();
-        assert_eq!(ids, vec![13, 25, 21]);
-        assert!(got.seeds_missing_from_master.is_empty());
-        assert_eq!(BSE_INDEX_SEED_NAMES, ["SENSEX"]);
+    fn test_d8_sensex_is_kept_when_missing_and_matched_when_present() {
+        // Stale/pre-Wave-46 master without SENSEX: D8 keeps seed 51 alive and flags it.
+        let without_sensex = [index_row(13, ""), index_row(25, ""), index_row(21, "")];
+        let got_missing = select_live_universe(&the_four_seeds(), Some(&without_sensex), 50);
+        let ids_missing: Vec<u64> = got_missing
+            .instruments
+            .iter()
+            .map(|i| i.security_id)
+            .collect();
+        assert_eq!(ids_missing, vec![51, 13, 25, 21]);
+        assert_eq!(got_missing.seeds_missing_from_master, vec![51]);
+        assert_eq!(
+            seed_names_for(&got_missing.seeds_missing_from_master),
+            vec!["SENSEX"]
+        );
+
+        // Wave-46 master with SENSEX by id: matched cleanly, zero missing seeds.
+        let by_id = [
+            index_row(13, ""),
+            index_row(25, ""),
+            index_row(51, ""),
+            index_row(21, ""),
+        ];
+        let got_by_id = select_live_universe(&the_four_seeds(), Some(&by_id), 50);
+        let ids_by_id: Vec<u64> = got_by_id
+            .instruments
+            .iter()
+            .map(|i| i.security_id)
+            .collect();
+        assert_eq!(ids_by_id, vec![13, 25, 51, 21]);
+        assert!(got_by_id.seeds_missing_from_master.is_empty());
+
+        // Wave-46 master with SENSEX by symbol: matched cleanly, zero missing seeds.
+        let by_symbol = [
+            index_row(13, "NIFTY"),
+            index_row(25, "BANKNIFTY"),
+            index_row(51, "SENSEX"),
+            index_row(21, "INDIA VIX"),
+        ];
+        let got_by_symbol = select_live_universe(&the_four_seeds(), Some(&by_symbol), 50);
+        assert!(got_by_symbol.seeds_missing_from_master.is_empty());
+
+        let expected_empty: [&str; 0] = [];
+        assert_eq!(BSE_INDEX_SEED_NAMES, expected_empty);
         assert!(
             tickvault_common::constants::SPOT_1M_REST_INDICES
                 .iter()
                 .any(|(id, name)| *id == 51 && *name == "SENSEX"),
-            "the BSE seed name must match the fixed list"
+            "SENSEX (51) must remain in the fixed seed list"
         );
     }
 
@@ -2942,7 +3143,7 @@ mod tests {
             MasterEntry {
                 security_id: 901,
                 exchange_segment_code: 0,
-                symbol: String::new(),
+                symbol: "SENSEX".to_owned(),
             },
             MasterEntry {
                 security_id: 500,
@@ -2962,6 +3163,7 @@ mod tests {
             vec![900, 901],
             "the seeds are gone, the master ids remain"
         );
+        assert!(out.seeds_missing_from_master.is_empty());
         assert!(
             out.instruments.iter().any(|i| i.security_id == 500),
             "the equity is untouched by the index swap"
@@ -4129,5 +4331,65 @@ mod tests {
             earlier - armed < 1_200,
             "the heartbeat arming must sit in the earlier-day-list arm itself"
         );
+    }
+
+    #[test]
+    fn test_wave46_bse_index_ids_extraction_and_kept_seeds_dedup() {
+        // 1) Mapping artifact parser extracts sorted, deduped `"BSE_INDEX"` IDX_I IDs
+        //    (including renumbered IDs) while ignoring zero IDs, NSE_INDEX, and NSE_EQ.
+        let body = r#"{
+            "mappings": [
+                {"index_name":"NSE_INDEX","symbol":"NIFTY","security_id":13,"exchange_segment":0},
+                {"index_name":"BSE_INDEX","symbol":"SENSEX","security_id":9051,"exchange_segment":0},
+                {"index_name":"BSE_INDEX","symbol":"SENSEX","security_id":51,"exchange_segment":0},
+                {"index_name":"BSE_INDEX","symbol":"SENSEX","security_id":9051,"exchange_segment":0},
+                {"index_name":"BSE_INDEX","symbol":"ZERO","security_id":0,"exchange_segment":0},
+                {"index_name":"BSE_INDEX","symbol":"NOT_IDX","security_id":7777,"exchange_segment":1},
+                {"index_name":"Nifty Total Market","symbol":"RELIANCE","security_id":2885,"exchange_segment":1}
+            ]
+        }"#;
+        let parsed = parse_mapping_artifact_with_bse_indices(body).expect("valid artifact");
+        assert_eq!(parsed.bse_index_ids, vec![51, 9_051]);
+
+        // 2) select_live_universe tracks bse_index_ids for renumbered SENSEX, static 51,
+        //    and None master, and merges cleanly with parsed BSE_INDEX IDs.
+        let master_renumbered = [
+            index_row(13, "NIFTY"),
+            index_row(25, "BANKNIFTY"),
+            index_row(21, "INDIA VIX"),
+            index_row(9_051, " sensex "),
+            entry(2_885, 1),
+        ];
+        let mut sel_renumbered =
+            select_live_universe(&the_four_seeds(), Some(&master_renumbered), 50);
+        assert_eq!(sel_renumbered.bse_index_ids, vec![9_051]);
+        merge_bse_index_ids(&mut sel_renumbered.bse_index_ids, &[9_052, 9_051, 0]);
+        assert_eq!(sel_renumbered.bse_index_ids, vec![9_051, 9_052]);
+
+        let sel_none = select_live_universe(&the_four_seeds(), None, 50);
+        assert_eq!(sel_none.bse_index_ids, vec![51]);
+
+        // 3) Duplicate seeds in `index_universe` are deduplicated in `kept_seeds` so
+        //    neither `instruments` nor `seeds_missing_from_master` gets duplicate entries.
+        let mut dup_seeds = the_four_seeds();
+        dup_seeds.push(SubscribeInstrument {
+            security_id: 51,
+            segment: ExchangeSegment::IdxI,
+        });
+        dup_seeds.push(SubscribeInstrument {
+            security_id: 21,
+            segment: ExchangeSegment::IdxI,
+        });
+        let master_missing_both = [index_row(13, "NIFTY"), index_row(25, "BANKNIFTY")];
+        let sel_dedup = select_live_universe(&dup_seeds, Some(&master_missing_both), 50);
+        assert_eq!(sel_dedup.seeds_missing_from_master, vec![51, 21]);
+        assert_eq!(sel_dedup.bse_index_ids, vec![51]);
+        let idx_ids: Vec<u64> = sel_dedup
+            .instruments
+            .iter()
+            .filter(|i| i.segment == ExchangeSegment::IdxI)
+            .map(|i| i.security_id)
+            .collect();
+        assert_eq!(idx_ids, vec![51, 21, 13, 25]);
     }
 }

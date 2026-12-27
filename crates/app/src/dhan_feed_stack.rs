@@ -13106,6 +13106,7 @@ fn widen_running_session(
         return false;
     };
     let truncated = today.source == crate::dhan_live_universe::UniverseSource::TruncatedToCapacity;
+    cas::set_bse_only_index_ids(&today.bse_index_ids);
     cas::publish_live_cas_universe(&today.instruments);
     let delta = widen_delta(&today.instruments, &widen.on_wire);
     let mut offered: Vec<SubscribeInstrument> = Vec::new();

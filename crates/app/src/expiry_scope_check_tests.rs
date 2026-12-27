@@ -406,8 +406,9 @@ fn test_enforce_subscribe_expiry_scope_agrees_with_the_real_selector() {
 }
 
 proptest! {
-    /// For any file the selector accepts, the independent check refuses
-    /// nothing the selector picked, and every picked contract is judged.
+    /// For any file the selector accepts (options + NSE/BSE-SENSEX futures +
+    /// expired/unauthorized decoys), the independent check refuses nothing the
+    /// selector picked, and every picked contract is judged.
     #[test]
     fn proptest_selector_output_always_passes_the_expiry_scope_check(
         expiries in proptest::collection::vec(
@@ -417,6 +418,20 @@ proptest! {
         stock_legs in proptest::collection::vec(
             (prop_oneof![Just(TODAY), Just(20261030), Just(CURRENT), Just(NEXT)], 1_usize..5),
             1..5,
+        ),
+        fut_expiries in proptest::collection::vec(
+            (
+                prop_oneof![
+                    Just(("NSE", "FUTIDX", "NIFTY")),
+                    Just(("NSE", "FUTSTK", "HAVELLS")),
+                    Just(("BSE", "FUTIDX", "SENSEX")),
+                    Just(("BSE", "FUTIDX", "BANKEX")),
+                    Just(("BSE", "FUTSTK", "HAVELLS")),
+                    Just(("NSE", "FUTSTK", "011NSETEST")),
+                ],
+                prop_oneof![Just(20261027_u32), Just(TODAY), Just(CURRENT), Just(NEXT), Just(20270128_u32)],
+            ),
+            0..12,
         ),
     ) {
         let mut rows = Vec::new();
@@ -432,6 +447,19 @@ proptest! {
             let c = chain(id, "OPTSTK", "HAVELLS", *e, &ks);
             id += c.len() as u64;
             rows.extend(c);
+        }
+        for ((exch, class, u), e) in &fut_expiries {
+            rows.push(ContractRow {
+                i: id,
+                x: (*exch).to_owned(),
+                c: (*class).to_owned(),
+                e: *e,
+                s: 0,
+                l: String::new(),
+                u: (*u).to_owned(),
+                z: 25,
+            });
+            id += 1;
         }
         let master: Vec<_> = rows.iter().map(ContractRow::to_master_row).collect();
         let spot: HashMap<String, i64> = [("HAVELLS".to_owned(), 126_000_i64)].into_iter().collect();
@@ -935,10 +963,10 @@ fn test_build_expiry_index_a_duplicate_key_on_one_contract_is_not_ambiguous() {
 
 #[test]
 fn test_build_expiry_index_counts_an_id_zero_leg_like_the_selector() {
-    // Regression (2026-10-28 review): the selector counts a leg whose id is 0
-    // toward an expiry; the check skipped it, so an expiry with exactly four
-    // legs, one of them id 0, was a stub here and real to the selector, and
-    // every contract the selector picked on it was refused.
+    // Wave 46: `select_contract_universe` refuses `security_id == 0` in pass 1
+    // (`refused_zero_id`), so an expiry with three non-zero legs plus one id-0
+    // row is a stub (< 4 legs) in both the selector and the expiry index, and
+    // the next real expiry (`NEXT`) wins.
     let mut rows = vec![
         opt(0, "OPTSTK", "SBIN", CURRENT, 1000, "CE"),
         opt(2, "OPTSTK", "SBIN", CURRENT, 1000, "PE"),
@@ -949,11 +977,11 @@ fn test_build_expiry_index_counts_an_id_zero_leg_like_the_selector() {
     let index = build_expiry_index(&rows, TODAY, None);
     assert_eq!(
         index.nearest.get(&(ExchangeSegment::NseFno, false, "SBIN")),
-        Some(&CURRENT)
+        Some(&NEXT)
     );
     // The id-0 row is never a key.
     assert!(!index.by_key.contains_key(&(0, ExchangeSegment::NseFno)));
-    let report = check_selected_expiries(&[inst(2), inst(3)], &rows, TODAY);
+    let report = check_selected_expiries(&[inst(50), inst(51)], &rows, TODAY);
     assert!(report.refused.is_empty(), "{report:?}");
 }
 
@@ -1509,7 +1537,9 @@ fn test_preferred_option_rows_maps_a_reused_id_to_the_admissible_underlying() {
 #[test]
 fn test_preferred_option_rows_feeds_every_per_id_table_the_attach_builds() {
     let universe = production(include_str!("dhan_contract_universe.rs"));
-    assert!(universe.contains("expiry_scope_check::preferred_option_rows(&contracts, today_ymd)"));
+    assert!(
+        universe.contains("expiry_scope_check::preferred_derivative_rows(&contracts, today_ymd)")
+    );
     assert!(universe.contains("legs_from_artifact(&named_rows, &symbols)"));
     let labels = universe
         .find("labels_from_artifact_selected_first(")
@@ -2192,19 +2222,14 @@ fn test_build_expiry_index_thin_expiries_skipped_counts_only_thin_dates_before_n
     assert!(!selection.instruments.is_empty());
     let report = enforce_subscribe_expiry_scope(&mut selection, &rows, TODAY);
     assert!(report.refused.is_empty(), "{report:?}");
-    // Four legs on a whitespace underlying form their own bucket ' ' (the
-    // selector admits any non-empty underlying, and so does the check).
+    // Four legs on a whitespace underlying are refused (`u.trim().is_empty()`),
+    // matching `select_contract_universe` pass 1.
     let rows = chain(1, "OPTSTK", " ", CURRENT, &[1_000, 1_020]);
     let index = build_expiry_index(&rows, TODAY, None);
-    assert_eq!(
-        index.nearest.get(&(ExchangeSegment::NseFno, false, " ")),
-        Some(&CURRENT)
-    );
-    // Its trimmed name is empty, and a stored name never has an empty
-    // underlying, so it is reachable only through the file row.
+    assert!(index.nearest.is_empty());
     assert_eq!(
         index.current_expiry_by_name(ExchangeSegment::NseFno, ""),
-        Some(CURRENT)
+        None
     );
 }
 
@@ -2566,7 +2591,7 @@ fn test_enforce_subscribe_expiry_scope_count_shapes() {
             unknown: 0,
         },
         Shape {
-            name: "id 0 is never a key: refused as unknown, counted under its file class",
+            name: "id 0 is never admitted by the selector: refused as unknown, lowers no class count",
             instruments: vec![inst(0), inst(100)],
             backup: vec![inst(0)],
             index: 0,
@@ -2575,7 +2600,7 @@ fn test_enforce_subscribe_expiry_scope_count_shapes() {
             left: vec![inst(100)],
             backup_left: vec![],
             index_after: 0,
-            stock_after: 1,
+            stock_after: 2,
             unknown: 1,
         },
     ];
@@ -2624,17 +2649,31 @@ fn test_enforce_subscribe_expiry_scope_counts_a_contract_selected_twice_once() {
 fn test_enforce_subscribe_expiry_scope_a_future_only_key_lowers_no_option_count() {
     let mut rows = havells_file();
     rows.push(opt(888, "FUTIDX", "NIFTY", CURRENT, 0, ""));
+    rows.push(opt(889, "FUTIDX", "NIFTY", YESTERDAY, 0, ""));
+    let mut bankex = opt(890, "FUTIDX", "BANKEX", CURRENT, 0, "");
+    bankex.x = "BSE".into();
+    rows.push(bankex);
+    let bse_890 = SubscribeInstrument {
+        security_id: 890,
+        segment: ExchangeSegment::BseFno,
+    };
     let mut selection = ContractSelection {
-        instruments: vec![inst(100), inst(888)],
+        instruments: vec![inst(100), inst(888), inst(889), bse_890],
         index_options: 3,
         stock_options: 1,
+        index_futures: 1,
         ..ContractSelection::default()
     };
     let report = enforce_subscribe_expiry_scope(&mut selection, &rows, TODAY);
-    assert_eq!(report.refused, vec![inst(888)]);
+    // Active NSE FUTIDX (888) passes; expired (889) and unauthorized BSE BANKEX
+    // (890) are refused without touching option counts.
+    assert_eq!(report.refused, vec![inst(889), bse_890]);
+    assert_eq!(report.expired, 1);
     assert_eq!(report.unknown, 1);
+    assert_eq!(selection.instruments, vec![inst(100), inst(888)]);
     assert_eq!(selection.index_options, 3);
     assert_eq!(selection.stock_options, 1);
+    assert_eq!(selection.index_futures, 1);
 }
 
 // ------------------------------------------------- the refusal sample name
@@ -3012,5 +3051,1069 @@ fn test_spawn_expiry_scope_check_with_clock_gets_the_wall_clock_in_production() 
     assert!(
         !run_body.contains("dhan_live_crossverify_boot::live_side_readiness("),
         "the wall-clock readiness wait must not be called from the clocked task"
+    );
+}
+
+// ======================================================================
+// Wave 46: NSE futures + BSE SENSEX futures (Option 2: all active expiries)
+// ======================================================================
+
+const FAR: u32 = 20270128;
+
+fn fut(id: u64, exch: &str, class: &str, u: &str, e: u32) -> ContractRow {
+    ContractRow {
+        i: id,
+        x: exch.into(),
+        c: class.into(),
+        e,
+        s: 0,
+        l: String::new(),
+        u: u.into(),
+        z: 25,
+    }
+}
+
+fn bse_inst(id: u64) -> SubscribeInstrument {
+    SubscribeInstrument {
+        security_id: id,
+        segment: ExchangeSegment::BseFno,
+    }
+}
+
+#[test]
+fn test_wave46_parse_future_label_and_option_only_pin() {
+    // Valid future labels, including hyphenated and ampersand underlyings + leap day.
+    assert_eq!(
+        parse_future_label("NIFTY-29Jan2026-FUT"),
+        Some(ParsedFutureLabel {
+            underlying: "NIFTY",
+            expiry_ymd: 20260129,
+        })
+    );
+    assert_eq!(
+        parse_future_label("BAJAJ-AUTO-29Jan2026-FUT"),
+        Some(ParsedFutureLabel {
+            underlying: "BAJAJ-AUTO",
+            expiry_ymd: 20260129,
+        })
+    );
+    assert_eq!(
+        parse_future_label("M&M-29Jan2026-FUT"),
+        Some(ParsedFutureLabel {
+            underlying: "M&M",
+            expiry_ymd: 20260129,
+        })
+    );
+    assert_eq!(
+        parse_future_label("M&M-FIN-X-03Nov2026-FUT"),
+        Some(ParsedFutureLabel {
+            underlying: "M&M-FIN-X",
+            expiry_ymd: 20261103,
+        })
+    );
+    assert_eq!(
+        parse_future_label("SENSEX-29Jan2026-FUT"),
+        Some(ParsedFutureLabel {
+            underlying: "SENSEX",
+            expiry_ymd: 20260129,
+        })
+    );
+    assert_eq!(
+        parse_future_label("NIFTY-29Feb2028-FUT"),
+        Some(ParsedFutureLabel {
+            underlying: "NIFTY",
+            expiry_ymd: 20280229,
+        })
+    );
+
+    // Critical option-only pin: `parse_contract_label` MUST return `None` for `-FUT`.
+    for fut_name in [
+        "NIFTY-29Jan2026-FUT",
+        "BAJAJ-AUTO-29Jan2026-FUT",
+        "SENSEX-29Jan2026-FUT",
+        "M&M-29Jan2026-FUT",
+    ] {
+        assert_eq!(
+            parse_contract_label(fut_name),
+            None,
+            "parse_contract_label must stay strictly option-only for {fut_name:?}"
+        );
+    }
+
+    // Invalid future labels: options, empty/blank underlying, bad dates, wrong suffix, garbage.
+    for bad in [
+        "",
+        "NIFTY",
+        "NIFTY-FUT",
+        "-29Jan2026-FUT",
+        " -29Jan2026-FUT",
+        "NIFTY-29Jan2026-CE",
+        "NIFTY-29Jan2026-PE",
+        "NIFTY-29Jan2026-24000-CE",
+        "NIFTY-29Jan2026-24000-PE",
+        "NIFTY-29Jan2026-24000-FUT",
+        "NIFTY-29Jan2026-fut",
+        "NIFTY-29Jan2026-FUT ",
+        "NIFTY-29Feb2027-FUT",
+        "NIFTY-31Nov2026-FUT",
+        "NIFTY-9Jan2026-FUT",
+        "NIFTY-20260129-FUT",
+        "VERYLONG-29Jan2026-FU…",
+    ] {
+        assert_eq!(parse_future_label(bad), None, "{bad:?} must not parse");
+    }
+}
+
+proptest! {
+    #[test]
+    fn proptest_wave46_parse_future_label_round_trips_the_renderer(
+        underlying in "[A-Z][A-Z0-9&]{0,9}(-[A-Z]{1,5}){0,2}",
+        year in 2000_i32..2100,
+        month in 1_u32..=12,
+        day in 1_u32..=28,
+    ) {
+        let ymd = u32::try_from(year).unwrap_or(0) * 10_000 + month * 100 + day;
+        let label = future_label(&underlying, ymd);
+        prop_assume!(label.len() < crate::contract_underlying_map::MAX_CONTRACT_LABEL_BYTES);
+        let parsed = parse_future_label(&label).expect("rendered future label parses");
+        prop_assert_eq!(parsed.underlying, underlying.as_str());
+        prop_assert_eq!(parsed.expiry_ymd, ymd);
+        prop_assert_eq!(parse_contract_label(&label), None);
+    }
+
+    #[test]
+    fn proptest_wave46_parse_future_label_never_panics(s in ".{0,80}") {
+        let _ = parse_future_label(&s);
+    }
+}
+
+#[test]
+fn test_wave46_preferred_future_rows_and_preferred_derivative_rows_cross_class_dedup() {
+    let expired_nse_fut = fut(101, "NSE", "FUTIDX", "NIFTY", YESTERDAY);
+    let live_nse_fut = fut(101, "NSE", "FUTIDX", "NIFTY", CURRENT);
+    let zero_exp_fut = fut(102, "NSE", "FUTSTK", "SBIN", 0);
+    let live_stk_fut = fut(102, "NSE", "FUTSTK", "SBIN", NEXT);
+    let bse_sensex = fut(201, "BSE", "FUTIDX", "SENSEX", CURRENT);
+    let bse_bankex = fut(202, "BSE", "FUTIDX", "BANKEX", CURRENT);
+    let bse_futstk = fut(203, "BSE", "FUTSTK", "SBIN", CURRENT);
+    let nsetest_fut = fut(103, "NSE", "FUTSTK", "011NSETEST", CURRENT);
+    let zero_id_fut = fut(0, "NSE", "FUTIDX", "NIFTY", CURRENT);
+    let nse_opt = opt(301, "OPTIDX", "NIFTY", CURRENT, 24_000, "CE");
+
+    // Both orders of [expired, live] keep the live authorized future; unauthorized & options drop.
+    for rows in [
+        vec![
+            expired_nse_fut.clone(),
+            live_nse_fut.clone(),
+            zero_exp_fut.clone(),
+            live_stk_fut.clone(),
+            bse_sensex.clone(),
+            bse_bankex.clone(),
+            bse_futstk.clone(),
+            nsetest_fut.clone(),
+            zero_id_fut.clone(),
+            nse_opt.clone(),
+        ],
+        vec![
+            live_nse_fut.clone(),
+            expired_nse_fut.clone(),
+            live_stk_fut.clone(),
+            zero_exp_fut.clone(),
+            bse_sensex.clone(),
+            bse_bankex,
+            bse_futstk,
+            nsetest_fut,
+            zero_id_fut,
+            nse_opt,
+        ],
+    ] {
+        let futs = preferred_future_rows(&rows, TODAY);
+        let ids: Vec<(u64, u32, &str)> = futs.iter().map(|r| (r.i, r.e, r.u.as_str())).collect();
+        assert_eq!(
+            ids,
+            vec![
+                (101, CURRENT, "NIFTY"),
+                (102, NEXT, "SBIN"),
+                (201, CURRENT, "SENSEX")
+            ]
+        );
+        // `preferred_option_rows` stays strictly option-only.
+        let opts = preferred_option_rows(&rows, TODAY);
+        assert_eq!(opts.len(), 1);
+        assert_eq!(opts[0].i, 301);
+        assert_eq!(opts[0].c, "OPTIDX");
+    }
+
+    // Cross-class reuse in `preferred_derivative_rows`: live future beats expired option,
+    // and live option beats expired future, in either file order.
+    let exp_opt = opt(500, "OPTIDX", "NIFTY", YESTERDAY, 24_000, "CE");
+    let live_fut = fut(500, "NSE", "FUTIDX", "NIFTY", CURRENT);
+    let exp_fut = fut(501, "NSE", "FUTSTK", "SBIN", YESTERDAY);
+    let live_opt = opt(501, "OPTSTK", "SBIN", CURRENT, 1_000, "CE");
+    for rows in [
+        vec![
+            exp_opt.clone(),
+            live_fut.clone(),
+            exp_fut.clone(),
+            live_opt.clone(),
+        ],
+        vec![live_fut, exp_opt, live_opt, exp_fut],
+    ] {
+        let kept = preferred_derivative_rows(&rows, TODAY);
+        let summary: Vec<(u64, &str, u32)> =
+            kept.iter().map(|r| (r.i, r.c.as_str(), r.e)).collect();
+        assert_eq!(
+            summary,
+            vec![(500, "FUTIDX", CURRENT), (501, "OPTSTK", CURRENT)]
+        );
+    }
+}
+
+#[test]
+fn test_wave46_expiry_index_futures_ambiguity_cross_class_and_resolve_contract() {
+    let mut rows = chain(10, "OPTSTK", "SBIN", CURRENT, &[1_000, 1_020]);
+    // 1. Clean live authorized futures (NSE FUTIDX, NSE FUTSTK, BSE SENSEX FUTIDX)
+    //    plus an identical duplicate (not ambiguous) and an expired twin (live wins).
+    rows.push(fut(1001, "NSE", "FUTIDX", "NIFTY", CURRENT));
+    rows.push(fut(1001, "NSE", "FUTIDX", "NIFTY", CURRENT));
+    rows.push(fut(1002, "NSE", "FUTSTK", "SBIN", YESTERDAY));
+    rows.push(fut(1002, "NSE", "FUTSTK", "SBIN", NEXT));
+    rows.push(fut(2001, "BSE", "FUTIDX", "SENSEX", FAR));
+    // 2. Two differing live futures sharing id 1003 -> futures_ambiguous, excluded from futures_by_key.
+    rows.push(fut(1003, "NSE", "FUTIDX", "NIFTY", CURRENT));
+    rows.push(fut(1003, "NSE", "FUTIDX", "NIFTY", NEXT));
+    // 3. Live option + live future sharing id 1004 -> both ambiguous, excluded from futures_by_key.
+    rows.push(opt(1004, "OPTSTK", "SBIN", CURRENT, 1_040, "CE"));
+    rows.push(fut(1004, "NSE", "FUTSTK", "SBIN", CURRENT));
+    // 4. Expired option + live future sharing id 1005 -> live future wins!
+    rows.push(opt(1005, "OPTSTK", "SBIN", YESTERDAY, 1_040, "CE"));
+    rows.push(fut(1005, "NSE", "FUTSTK", "SBIN", CURRENT));
+    // 5. Live option + expired future sharing id 1006 -> live option wins!
+    rows.push(fut(1006, "NSE", "FUTSTK", "SBIN", YESTERDAY));
+    rows.push(opt(1006, "OPTSTK", "SBIN", CURRENT, 1_060, "CE"));
+    // 6. Unauthorized decoys (must never enter futures_by_key or future_underlyings).
+    rows.push(fut(2002, "BSE", "FUTIDX", "BANKEX", CURRENT));
+    rows.push(fut(2003, "BSE", "FUTSTK", "SBIN", CURRENT));
+    rows.push(fut(1007, "NSE", "FUTSTK", "011NSETEST", CURRENT));
+    // 7. Expired-only authorized future: in futures_by_key (so Layer 1/2 catches expired!),
+    //    NOT in future_underlyings.
+    rows.push(fut(1008, "NSE", "FUTSTK", "EXPONLY", YESTERDAY));
+
+    let index = build_expiry_index(&rows, TODAY, None);
+
+    assert_eq!(
+        index
+            .resolve_contract(1001, ExchangeSegment::NseFno)
+            .map(|r| (r.c.as_str(), r.e)),
+        Some(("FUTIDX", CURRENT))
+    );
+    assert_eq!(
+        index
+            .resolve_contract(1002, ExchangeSegment::NseFno)
+            .map(|r| (r.c.as_str(), r.e)),
+        Some(("FUTSTK", NEXT))
+    );
+    assert_eq!(
+        index
+            .resolve_contract(2001, ExchangeSegment::BseFno)
+            .map(|r| (r.u.as_str(), r.e)),
+        Some(("SENSEX", FAR))
+    );
+    // Ambiguous duplicate live futures: marked in futures_ambiguous, first row
+    // retained in futures_by_key for Layer 1 `-FUT` sample labels, resolve_contract returns None.
+    assert!(
+        index
+            .futures_ambiguous
+            .contains(&(1003, ExchangeSegment::NseFno))
+    );
+    assert!(
+        index
+            .futures_by_key
+            .contains_key(&(1003, ExchangeSegment::NseFno))
+    );
+    assert_eq!(index.resolve_contract(1003, ExchangeSegment::NseFno), None);
+    // Live option + live future collision: ambiguous fail-closed.
+    assert!(index.ambiguous.contains(&(1004, ExchangeSegment::NseFno)));
+    assert!(
+        index
+            .futures_ambiguous
+            .contains(&(1004, ExchangeSegment::NseFno))
+    );
+    assert!(
+        index
+            .futures_by_key
+            .contains_key(&(1004, ExchangeSegment::NseFno))
+    );
+    assert_eq!(index.resolve_contract(1004, ExchangeSegment::NseFno), None);
+    // Expired option + live future: live future wins cleanly.
+    assert_eq!(
+        index
+            .resolve_contract(1005, ExchangeSegment::NseFno)
+            .map(|r| (r.c.as_str(), r.e)),
+        Some(("FUTSTK", CURRENT))
+    );
+    assert!(!index.by_key.contains_key(&(1005, ExchangeSegment::NseFno)));
+    // Live option + expired future: live option wins cleanly.
+    assert_eq!(
+        index
+            .resolve_contract(1006, ExchangeSegment::NseFno)
+            .map(|r| (r.c.as_str(), r.e)),
+        Some(("OPTSTK", CURRENT))
+    );
+    assert!(
+        !index
+            .futures_by_key
+            .contains_key(&(1006, ExchangeSegment::NseFno))
+    );
+    // Unauthorized rows excluded from resolve_contract and tracked in unauthorized_futures.
+    assert_eq!(index.resolve_contract(2002, ExchangeSegment::BseFno), None);
+    assert_eq!(index.resolve_contract(2003, ExchangeSegment::BseFno), None);
+    assert_eq!(index.resolve_contract(1007, ExchangeSegment::NseFno), None);
+    assert!(
+        index
+            .unauthorized_futures
+            .contains(&(2002, ExchangeSegment::BseFno))
+    );
+    assert!(
+        index
+            .unauthorized_futures
+            .contains(&(2003, ExchangeSegment::BseFno))
+    );
+    assert!(
+        index
+            .unauthorized_futures
+            .contains(&(1007, ExchangeSegment::NseFno))
+    );
+    assert!(
+        index
+            .live_unauthorized_futures
+            .contains(&(2002, ExchangeSegment::BseFno))
+    );
+    // Expired-only authorized future resolves so Layer 1/2 marks it expired, not in active underlyings.
+    assert_eq!(
+        index
+            .resolve_contract(1008, ExchangeSegment::NseFno)
+            .map(|r| r.e),
+        Some(YESTERDAY)
+    );
+    assert!(
+        index
+            .future_underlyings
+            .contains(&(ExchangeSegment::NseFno, "NIFTY"))
+    );
+    assert!(
+        index
+            .future_underlyings
+            .contains(&(ExchangeSegment::NseFno, "SBIN"))
+    );
+    assert!(
+        index
+            .future_underlyings
+            .contains(&(ExchangeSegment::BseFno, "SENSEX"))
+    );
+    assert!(
+        !index
+            .future_underlyings
+            .contains(&(ExchangeSegment::BseFno, "BANKEX"))
+    );
+    assert!(
+        !index
+            .future_underlyings
+            .contains(&(ExchangeSegment::NseFno, "011NSETEST"))
+    );
+    assert!(
+        !index
+            .future_underlyings
+            .contains(&(ExchangeSegment::NseFno, "EXPONLY"))
+    );
+}
+
+#[test]
+fn test_wave46_layer1_option2_futures_accepts_all_active_and_refuses_bad() {
+    let rows = vec![
+        // Active NSE FUTIDX across T==TODAY, CURRENT, FAR
+        fut(101, "NSE", "FUTIDX", "NIFTY", TODAY),
+        fut(102, "NSE", "FUTIDX", "NIFTY", CURRENT),
+        fut(103, "NSE", "FUTIDX", "NIFTY", FAR),
+        // Active NSE FUTSTK across T==TODAY, CURRENT, FAR
+        fut(201, "NSE", "FUTSTK", "BAJAJ-AUTO", TODAY),
+        fut(202, "NSE", "FUTSTK", "BAJAJ-AUTO", CURRENT),
+        fut(203, "NSE", "FUTSTK", "BAJAJ-AUTO", FAR),
+        // Active BSE SENSEX FUTIDX across T==TODAY, CURRENT, FAR
+        fut(301, "BSE", "FUTIDX", "SENSEX", TODAY),
+        fut(302, "BSE", "FUTIDX", "SENSEX", CURRENT),
+        fut(303, "BSE", "FUTIDX", "SENSEX", FAR),
+        // Expired futures (must be refused as expired)
+        fut(401, "NSE", "FUTIDX", "NIFTY", YESTERDAY),
+        fut(402, "NSE", "FUTSTK", "SBIN", YESTERDAY),
+        fut(403, "BSE", "FUTIDX", "SENSEX", YESTERDAY),
+        // Unauthorized futures (must be refused as unknown)
+        fut(501, "BSE", "FUTIDX", "BANKEX", CURRENT),
+        fut(502, "BSE", "FUTIDX", "SENSEX50", CURRENT),
+        fut(503, "BSE", "FUTSTK", "SBIN", CURRENT),
+        fut(504, "NSE", "FUTSTK", "011NSETEST", CURRENT),
+        // Ambiguous duplicate live futures (must be refused as unknown)
+        fut(601, "NSE", "FUTIDX", "NIFTY", CURRENT),
+        fut(601, "NSE", "FUTIDX", "NIFTY", NEXT),
+    ];
+
+    // All 9 active futures across T==TODAY, next, and far PASS!
+    let good = vec![
+        inst(101),
+        inst(102),
+        inst(103),
+        inst(201),
+        inst(202),
+        inst(203),
+        bse_inst(301),
+        bse_inst(302),
+        bse_inst(303),
+    ];
+    let pass_report = check_selected_expiries(&good, &rows, TODAY);
+    assert!(pass_report.refused.is_empty(), "{pass_report:?}");
+    assert_eq!(pass_report.checked, 9);
+
+    // Expired futures refused as `expired` with `-FUT` sample.
+    let exp_report = check_selected_expiries(&[inst(401), inst(402), bse_inst(403)], &rows, TODAY);
+    assert_eq!(exp_report.expired, 3);
+    assert_eq!(exp_report.checked, 3);
+    assert_eq!(exp_report.unknown, 0);
+    assert_eq!(exp_report.refused.len(), 3);
+    assert_eq!(exp_report.sample.as_deref(), Some("NIFTY-27Oct2026-FUT"));
+
+    // Unauthorized and ambiguous futures refused as `unknown`, and enforce decrements index_futures.
+    let bad = vec![
+        bse_inst(501),
+        bse_inst(502),
+        bse_inst(503),
+        inst(504),
+        inst(601),
+        inst(999),
+    ];
+    let mut selection = ContractSelection {
+        instruments: [good.clone(), bad.clone()].concat(),
+        index_futures: 7,
+        stock_futures: 3,
+        ..ContractSelection::default()
+    };
+    let report = enforce_subscribe_expiry_scope(&mut selection, &rows, TODAY);
+    assert_eq!(report.refused, bad);
+    assert_eq!(report.unknown, 6);
+    assert_eq!(report.expired, 0);
+    assert_eq!(report.off_expiry, 0);
+    assert_eq!(selection.instruments, good);
+    // Only id 601 was an admissible live FUTIDX, so index_futures drops by 1.
+    assert_eq!(selection.index_futures, 6);
+    assert_eq!(selection.stock_futures, 3);
+    assert_eq!(selection.refused_off_expiry, 6);
+}
+
+#[test]
+fn test_wave46_layer2_futures_clean_violation_mismatch_and_fail_closed() {
+    let mut file = havells_file();
+    file.extend([
+        fut(1001, "NSE", "FUTIDX", "NIFTY", TODAY),
+        fut(1002, "NSE", "FUTIDX", "NIFTY", CURRENT),
+        fut(1003, "NSE", "FUTIDX", "NIFTY", FAR),
+        fut(1004, "NSE", "FUTSTK", "BAJAJ-AUTO", NEXT),
+        fut(2001, "BSE", "FUTIDX", "SENSEX", CURRENT),
+        fut(1005, "NSE", "FUTIDX", "NIFTY", YESTERDAY),
+        fut(1006, "NSE", "FUTSTK", "011NSETEST", CURRENT),
+        fut(2002, "BSE", "FUTIDX", "BANKEX", CURRENT),
+    ]);
+    let index = build_expiry_index(&file, TODAY, None);
+
+    // 1. Active futures across T==TODAY, CURRENT, NEXT, FAR (NSE + BSE SENSEX) +
+    //    active option + absent-from-file future on an active future underlying -> Clean.
+    let clean_rows = [
+        candle(100, "NSE_FNO", Some("HAVELLS-23Nov2026-1240-CE")),
+        candle(1001, "NSE_FNO", Some("NIFTY-28Oct2026-FUT")),
+        candle(1002, "NSE_FNO", Some("NIFTY-23Nov2026-FUT")),
+        candle(1003, "NSE_FNO", Some("NIFTY-28Jan2027-FUT")),
+        candle(1004, "NSE_FNO", Some("BAJAJ-AUTO-29Dec2026-FUT")),
+        candle(2001, "BSE_FNO", Some("SENSEX-23Nov2026-FUT")),
+        candle(9001, "BSE_FNO", Some("SENSEX-29Dec2026-FUT")),
+    ];
+    let (counts, sample) = classify_candle_contracts(&clean_rows, &index, TODAY);
+    assert_eq!(counts.contracts_checked, 7);
+    assert_eq!(counts.violations(), 0);
+    assert_eq!(counts.unverifiable(), 0);
+    assert_eq!(counts.label_mismatch, 0);
+    assert_eq!(sample, None);
+    assert_eq!(
+        verdict_of(counts),
+        (ExpiryScopeVerdict::Clean, "all_current_expiry")
+    );
+
+    // 2. Expired future (in file, unlabelled) -> Violation ("expired"), sample renders `-FUT`.
+    let (counts, sample) =
+        classify_candle_contracts(&[candle(1005, "NSE_FNO", None)], &index, TODAY);
+    assert_eq!(counts.expired, 1);
+    assert_eq!(counts.unlabelled, 1);
+    assert_eq!(sample.as_deref(), Some("NIFTY-27Oct2026-FUT"));
+    assert_eq!(
+        verdict_of(counts),
+        (ExpiryScopeVerdict::Violation, "expired")
+    );
+
+    // 3. Expired future absent from file -> Violation ("expired").
+    let (counts, sample) = classify_candle_contracts(
+        &[candle(9002, "BSE_FNO", Some("SENSEX-27Oct2026-FUT"))],
+        &index,
+        TODAY,
+    );
+    assert_eq!(counts.expired, 1);
+    assert_eq!(sample.as_deref(), Some("SENSEX-27Oct2026-FUT"));
+    assert_eq!(
+        verdict_of(counts),
+        (ExpiryScopeVerdict::Violation, "expired")
+    );
+
+    // 4. Label mismatches: wrong expiry, wrong underlying, future key with option label,
+    //    and option key with `-FUT` label.
+    for row in [
+        candle(1002, "NSE_FNO", Some("NIFTY-29Dec2026-FUT")),
+        candle(1002, "NSE_FNO", Some("BANKNIFTY-23Nov2026-FUT")),
+        candle(1002, "NSE_FNO", Some("NIFTY-23Nov2026-24000-CE")),
+        candle(100, "NSE_FNO", Some("HAVELLS-23Nov2026-FUT")),
+    ] {
+        let (counts, _) = classify_candle_contracts(std::slice::from_ref(&row), &index, TODAY);
+        assert_eq!(counts.label_mismatch, 1, "{row:?}");
+        assert_eq!(counts.contracts_checked, 1, "{row:?}");
+        assert_eq!(
+            verdict_of(counts),
+            (ExpiryScopeVerdict::Partial, "label_mismatch"),
+            "{row:?}"
+        );
+    }
+
+    // 5. Malformed label on file-listed future: judged from file, counted malformed.
+    let (counts, _) = classify_candle_contracts(
+        &[candle(1002, "NSE_FNO", Some("NIFTY-23Nov2026-FU…"))],
+        &index,
+        TODAY,
+    );
+    assert_eq!(counts.malformed_labels, 1);
+    assert_eq!(counts.contracts_checked, 1);
+    assert_eq!(
+        verdict_of(counts),
+        (ExpiryScopeVerdict::Partial, "malformed_labels")
+    );
+
+    // 6. Fail-closed on NSETEST, unauthorized BSE BANKEX, and unlisted futures.
+    for bad in [
+        candle(1006, "NSE_FNO", Some("011NSETEST-23Nov2026-FUT")),
+        candle(2002, "BSE_FNO", Some("BANKEX-23Nov2026-FUT")),
+        candle(9003, "NSE_FNO", Some("NEWCO-23Nov2026-FUT")),
+        // SENSEX is authorized only on BSE_FNO, never NSE_FNO.
+        candle(9004, "NSE_FNO", Some("SENSEX-23Nov2026-FUT")),
+    ] {
+        let rows = [
+            candle(1002, "NSE_FNO", Some("NIFTY-23Nov2026-FUT")),
+            bad.clone(),
+        ];
+        let (counts, _) = classify_candle_contracts(&rows, &index, TODAY);
+        assert_eq!(counts.unresolved, 1, "{bad:?}");
+        assert_eq!(
+            verdict_of(counts),
+            (ExpiryScopeVerdict::Partial, "unverifiable_rows"),
+            "{bad:?}"
+        );
+    }
+
+    // 7. Conflicting labels on absent future key are row-order independent: expired wins.
+    let active = candle(9099, "NSE_FNO", Some("NIFTY-23Nov2026-FUT"));
+    let expired = candle(9099, "NSE_FNO", Some("NIFTY-27Oct2026-FUT"));
+    let (c1, s1) = classify_candle_contracts(&[active.clone(), expired.clone()], &index, TODAY);
+    let (c2, s2) = classify_candle_contracts(&[expired, active], &index, TODAY);
+    assert_eq!(c1, c2);
+    assert_eq!(s1, s2);
+    assert_eq!(c1.expired, 1);
+    assert_eq!(c1.label_mismatch, 1);
+    assert_eq!(s1.as_deref(), Some("NIFTY-27Oct2026-FUT"));
+}
+
+#[test]
+fn test_wave46_layer1_refuses_unauthorized_bse_options_even_on_real_chain() {
+    // >= 4-leg BSE SENSEX OPTIDX chain and >= 4-leg BSE OPTSTK chain alongside
+    // an authorized BSE SENSEX FUTIDX.
+    let mut rows = chain(7001, "OPTIDX", "SENSEX", CURRENT, &[80_000, 80_100, 80_200]);
+    rows.extend(chain(7010, "OPTSTK", "SBIN", CURRENT, &[1_000, 1_020]));
+    for r in &mut rows {
+        r.x = "BSE".into();
+    }
+    rows.push(fut(7100, "BSE", "FUTIDX", "SENSEX", CURRENT));
+
+    // Layer 2 auditing keeps `artifact_option_segment` in `build_expiry_index`.
+    let index = build_expiry_index(&rows, TODAY, None);
+    assert_eq!(
+        index
+            .nearest
+            .get(&(ExchangeSegment::BseFno, true, "SENSEX")),
+        Some(&CURRENT)
+    );
+    assert_eq!(
+        index.nearest.get(&(ExchangeSegment::BseFno, false, "SBIN")),
+        Some(&CURRENT)
+    );
+
+    // Layer 1 MUST refuse both injected BSE options as `unknown` while keeping
+    // the authorized BSE SENSEX FUTIDX.
+    let selected = [bse_inst(7001), bse_inst(7010), bse_inst(7100)];
+    let report = check_selected_expiries(&selected, &rows, TODAY);
+    assert_eq!(report.unknown, 2, "{report:?}");
+    assert_eq!(report.checked, 1, "{report:?}");
+    assert_eq!(report.expired, 0);
+    assert_eq!(report.off_expiry, 0);
+    assert_eq!(report.refused, vec![bse_inst(7001), bse_inst(7010)]);
+    assert_eq!(report.sample.as_deref(), Some("SENSEX-23Nov2026-80000-CE"));
+
+    let mut selection = ContractSelection {
+        instruments: selected.to_vec(),
+        index_futures: 1,
+        ..ContractSelection::default()
+    };
+    let enforced = enforce_subscribe_expiry_scope(&mut selection, &rows, TODAY);
+    assert_eq!(enforced.refused, vec![bse_inst(7001), bse_inst(7010)]);
+    assert_eq!(selection.instruments, vec![bse_inst(7100)]);
+    assert_eq!(selection.index_futures, 1);
+}
+
+#[test]
+fn test_wave46_layer2_fail_closed_for_unauthorized_and_zero_expiry_file_listed_futures() {
+    let base_file = vec![
+        fut(1001, "NSE", "FUTIDX", "NIFTY", CURRENT),
+        fut(2001, "BSE", "FUTIDX", "SENSEX", CURRENT),
+        // (a) Unauthorized BSE FUTSTK with u = "SENSEX" (forged label attack vector).
+        fut(2050, "BSE", "FUTSTK", "SENSEX", CURRENT),
+        // (b) Authorized NSE FUTIDX with corrupt e == 0.
+        fut(1050, "NSE", "FUTIDX", "NIFTY", 0),
+        // (c) Unauthorized BSE BANKEX, uppercase/lowercase NSETEST, and control-char underlying.
+        fut(2002, "BSE", "FUTIDX", "BANKEX", CURRENT),
+        fut(1006, "NSE", "FUTSTK", "011NSETEST", CURRENT),
+        fut(1007, "NSE", "FUTSTK", "011nsetest", CURRENT),
+        fut(1008, "NSE", "FUTIDX", "NIFTY\n", CURRENT),
+    ];
+    let index = build_expiry_index(&base_file, TODAY, None);
+
+    // (a) BSE FUTSTK u="SENSEX" carrying "SENSEX-23Nov2026-FUT" MUST NOT be Clean.
+    let (counts_a, _) = classify_candle_contracts(
+        &[
+            candle(2001, "BSE_FNO", Some("SENSEX-23Nov2026-FUT")),
+            candle(2050, "BSE_FNO", Some("SENSEX-23Nov2026-FUT")),
+        ],
+        &index,
+        TODAY,
+    );
+    assert_eq!(counts_a.contracts_checked, 1);
+    assert_eq!(counts_a.unresolved, 1);
+    assert_eq!(
+        verdict_of(counts_a),
+        (ExpiryScopeVerdict::Partial, "unverifiable_rows")
+    );
+
+    // (b) e == 0 NSE FUTIDX carrying "NIFTY-23Nov2026-FUT": label_mismatch + expired (Violation),
+    //     and Layer 1 refuses e == 0 as expired.
+    let (counts_b, sample_b) = classify_candle_contracts(
+        &[candle(1050, "NSE_FNO", Some("NIFTY-23Nov2026-FUT"))],
+        &index,
+        TODAY,
+    );
+    assert_eq!(counts_b.label_mismatch, 1);
+    assert_eq!(counts_b.expired, 1);
+    assert_eq!(counts_b.contracts_checked, 1);
+    assert_eq!(sample_b.as_deref(), Some("NIFTY-23Nov2026-FUT"));
+    assert_eq!(
+        verdict_of(counts_b),
+        (ExpiryScopeVerdict::Violation, "expired")
+    );
+    let l1_zero = check_selected_expiries(&[inst(1050)], &base_file, TODAY);
+    assert_eq!(l1_zero.expired, 1);
+    assert_eq!(l1_zero.refused, vec![inst(1050)]);
+
+    // (c) BSE BANKEX / 011NSETEST / 011nsetest / control-char carrying active labels MUST NOT be Clean.
+    for bad in [
+        candle(2002, "BSE_FNO", Some("SENSEX-23Nov2026-FUT")),
+        candle(1006, "NSE_FNO", Some("NIFTY-23Nov2026-FUT")),
+        candle(1007, "NSE_FNO", Some("NIFTY-23Nov2026-FUT")),
+        candle(1008, "NSE_FNO", Some("NIFTY-23Nov2026-FUT")),
+    ] {
+        let (counts, _) = classify_candle_contracts(
+            &[
+                candle(1001, "NSE_FNO", Some("NIFTY-23Nov2026-FUT")),
+                bad.clone(),
+            ],
+            &index,
+            TODAY,
+        );
+        assert_eq!(counts.unresolved, 1, "{bad:?}");
+        assert_eq!(
+            verdict_of(counts),
+            (ExpiryScopeVerdict::Partial, "unverifiable_rows"),
+            "{bad:?}"
+        );
+    }
+    let l1_unauth = check_selected_expiries(
+        &[
+            bse_inst(2050),
+            bse_inst(2002),
+            inst(1006),
+            inst(1007),
+            inst(1008),
+        ],
+        &base_file,
+        TODAY,
+    );
+    assert_eq!(l1_unauth.unknown, 5);
+    assert_eq!(l1_unauth.refused.len(), 5);
+
+    // (d) Live BSE BANKEX colliding with live BSE SENSEX on same ID -> futures_ambiguous
+    //     in BOTH file orders; Layer 1 refuses with `-FUT` sample; Layer 2 fails closed.
+    let live_bankex = fut(2060, "BSE", "FUTIDX", "BANKEX", CURRENT);
+    let live_sensex = fut(2060, "BSE", "FUTIDX", "SENSEX", CURRENT);
+    for pair in [
+        vec![live_bankex.clone(), live_sensex.clone()],
+        vec![live_sensex, live_bankex],
+    ] {
+        let idx = build_expiry_index(&pair, TODAY, None);
+        assert!(
+            idx.futures_ambiguous
+                .contains(&(2060, ExchangeSegment::BseFno))
+        );
+        assert_eq!(idx.resolve_contract(2060, ExchangeSegment::BseFno), None);
+        let l1 = check_selected_expiries(&[bse_inst(2060)], &pair, TODAY);
+        assert_eq!(l1.unknown, 1);
+        assert_eq!(l1.refused, vec![bse_inst(2060)]);
+        assert_eq!(l1.sample.as_deref(), Some("SENSEX-23Nov2026-FUT"));
+        let (counts, _) = classify_candle_contracts(
+            &[candle(2060, "BSE_FNO", Some("SENSEX-23Nov2026-FUT"))],
+            &idx,
+            TODAY,
+        );
+        assert_eq!(counts.unresolved, 1);
+        assert_ne!(verdict_of(counts).0, ExpiryScopeVerdict::Clean);
+    }
+
+    // (e) Expired BSE BANKEX + live BSE SENSEX on same ID in BOTH orders -> live SENSEX wins Clean.
+    let exp_bankex = fut(2061, "BSE", "FUTIDX", "BANKEX", YESTERDAY);
+    let live_sensex_ok = fut(2061, "BSE", "FUTIDX", "SENSEX", CURRENT);
+    for pair in [
+        vec![exp_bankex.clone(), live_sensex_ok.clone()],
+        vec![live_sensex_ok, exp_bankex],
+    ] {
+        let idx = build_expiry_index(&pair, TODAY, None);
+        assert!(
+            !idx.futures_ambiguous
+                .contains(&(2061, ExchangeSegment::BseFno))
+        );
+        assert!(
+            check_selected_expiries(&[bse_inst(2061)], &pair, TODAY)
+                .refused
+                .is_empty()
+        );
+        let (counts, _) = classify_candle_contracts(
+            &[candle(2061, "BSE_FNO", Some("SENSEX-23Nov2026-FUT"))],
+            &idx,
+            TODAY,
+        );
+        assert_eq!(
+            verdict_of(counts),
+            (ExpiryScopeVerdict::Clean, "all_current_expiry")
+        );
+    }
+
+    // (f) Symmetric `replaces_held_future`: [e == 0, expired] vs [expired, e == 0] both keep
+    //     the expired row without false ambiguity.
+    let zero_fut = fut(1060, "NSE", "FUTIDX", "NIFTY", 0);
+    let exp_fut = fut(1060, "NSE", "FUTIDX", "NIFTY", YESTERDAY);
+    for pair in [
+        vec![zero_fut.clone(), exp_fut.clone()],
+        vec![exp_fut, zero_fut],
+    ] {
+        let idx = build_expiry_index(&pair, TODAY, None);
+        assert!(
+            !idx.futures_ambiguous
+                .contains(&(1060, ExchangeSegment::NseFno))
+        );
+        assert_eq!(
+            idx.resolve_contract(1060, ExchangeSegment::NseFno)
+                .map(|r| r.e),
+            Some(YESTERDAY)
+        );
+    }
+}
+
+#[test]
+fn test_wave46_label_parsers_reject_signed_dates_pre_1970_and_padded_or_control_underlying() {
+    for bad_fut in [
+        "NIFTY-+5Jan2026-FUT",
+        "NIFTY-+5Jan+999-FUT",
+        "NIFTY-05Jan0001-FUT",
+        "NIFTY-05Jan1969-FUT",
+        " NIFTY-29Jan2026-FUT",
+        "NIFTY -29Jan2026-FUT",
+        "NIFTY\n-29Jan2026-FUT",
+        "NIF\x00TY-29Jan2026-FUT",
+    ] {
+        assert_eq!(
+            parse_future_label(bad_fut),
+            None,
+            "{bad_fut:?} must be rejected by parse_future_label"
+        );
+    }
+    for bad_opt in [
+        "NIFTY-+5Jan2026-24000-CE",
+        "NIFTY-+5Jan+999-24000-CE",
+        "NIFTY-05Jan0001-24000-CE",
+        "NIFTY-05Jan1969-24000-CE",
+        " NIFTY-29Jan2026-24000-CE",
+        "NIFTY -29Jan2026-24000-CE",
+        "NIFTY\t-29Jan2026-24000-CE",
+        "NIF\x00TY-29Jan2026-24000-CE",
+    ] {
+        assert_eq!(
+            parse_contract_label(bad_opt),
+            None,
+            "{bad_opt:?} must be rejected by parse_contract_label"
+        );
+    }
+    assert_eq!(
+        parse_future_label("NIFTY-01Jan1970-FUT"),
+        Some(ParsedFutureLabel {
+            underlying: "NIFTY",
+            expiry_ymd: 19700101,
+        })
+    );
+    assert_eq!(
+        parse_contract_label("NIFTY-01Jan1970-24000-CE").map(|p| p.expiry_ymd),
+        Some(19700101)
+    );
+}
+
+#[test]
+fn test_wave46_selector_classes_respects_max_expiries_per_future_underlying() {
+    assert_eq!(MAX_EXPIRIES_PER_FUTURE_UNDERLYING, 6);
+    let expiries = [
+        TODAY,
+        CURRENT,
+        NEXT,
+        FAR,
+        20270225_u32,
+        20270325_u32,
+        20270429_u32, // 7th distinct expiry -> dropped by selector's cap
+    ];
+    let mut rows: Vec<ContractRow> = expiries
+        .iter()
+        .enumerate()
+        .map(|(k, &e)| fut(701 + k as u64, "NSE", "FUTIDX", "NIFTY", e))
+        .collect();
+    rows.extend(chain(100, "OPTSTK", "HAVELLS", CURRENT, &[1_240, 1_260]));
+    // Share id 707 (the 7th future expiry, NOT picked by Tier 0) with a live
+    // stock option that Tier 3 would have counted under `stock_options`.
+    rows.push(opt(707, "OPTSTK", "HAVELLS", NEXT, 1_240, "CE"));
+
+    let mut selection = ContractSelection {
+        instruments: vec![
+            inst(701),
+            inst(702),
+            inst(703),
+            inst(704),
+            inst(705),
+            inst(706),
+            inst(100),
+            inst(707),
+        ],
+        index_futures: 6,
+        stock_options: 2,
+        ..ContractSelection::default()
+    };
+    let report = enforce_subscribe_expiry_scope(&mut selection, &rows, TODAY);
+    assert_eq!(report.refused, vec![inst(707)]);
+    assert_eq!(report.unknown, 1);
+    assert_eq!(
+        selection.index_futures, 6,
+        "7th future expiry past MAX_EXPIRIES_PER_FUTURE_UNDERLYING must not decrement index_futures"
+    );
+    assert_eq!(
+        selection.stock_options, 1,
+        "shared id 707 must decrement stock_options"
+    );
+}
+
+#[test]
+fn test_wave46_ambiguous_future_only_refusal_preserves_fut_sample_label() {
+    let rows = vec![
+        fut(601, "NSE", "FUTIDX", "NIFTY", CURRENT),
+        fut(601, "NSE", "FUTIDX", "NIFTY", NEXT),
+    ];
+    let report = check_selected_expiries(&[inst(601)], &rows, TODAY);
+    assert_eq!(report.unknown, 1);
+    assert_eq!(report.checked, 0);
+    assert_eq!(report.refused, vec![inst(601)]);
+    assert_eq!(
+        report.sample.as_deref(),
+        Some("NIFTY-23Nov2026-FUT"),
+        "ambiguous future-only refusal must preserve `-FUT` sample label"
+    );
+}
+
+/// Dirty mixed contract block generating options AND futures across NSE/BSE
+/// (including unauthorized decoys, zero-expiry rows, expired twins, and 7+
+/// live expiries) on a small shared id pool so future and cross-class
+/// collisions occur frequently.
+fn dirty_mixed_block() -> impl Strategy<Value = Vec<ContractRow>> {
+    let opt_block = dirty_block();
+    let fut_block = (
+        prop_oneof![
+            3 => Just(("NSE", "FUTIDX", "NIFTY")),
+            2 => Just(("NSE", "FUTIDX", "BANKNIFTY")),
+            3 => Just(("NSE", "FUTSTK", "SBIN")),
+            2 => Just(("NSE", "FUTSTK", "BAJAJ-AUTO")),
+            3 => Just(("BSE", "FUTIDX", "SENSEX")),
+            2 => Just(("BSE", "FUTIDX", "BANKEX")),
+            1 => Just(("BSE", "FUTSTK", "SENSEX")),
+            1 => Just(("NSE", "FUTSTK", "011NSETEST")),
+            1 => Just(("NSE", "FUTIDX", " ")),
+        ],
+        prop_oneof![
+            1 => Just(0_u32),
+            2 => Just(YESTERDAY),
+            2 => Just(TODAY),
+            3 => Just(CURRENT),
+            2 => Just(NEXT),
+            2 => Just(FAR),
+            1 => Just(20270225_u32),
+            1 => Just(20270325_u32),
+            1 => Just(20270429_u32),
+            1 => Just(20270527_u32),
+        ],
+        0_u64..25,
+    )
+        .prop_map(|((x, c, u), e, id)| vec![fut(id, x, c, u, e)]);
+    prop_oneof![opt_block, fut_block]
+}
+
+fn dirty_mixed_file() -> impl Strategy<Value = Vec<ContractRow>> {
+    proptest::collection::vec(dirty_mixed_block(), 1..28)
+        .prop_map(|blocks| blocks.into_iter().flatten().collect::<Vec<_>>())
+}
+
+#[test]
+fn proptest_wave46_dirty_mixed_file_futures_and_cross_class_collisions() {
+    let cases_with_a_refusal = std::cell::Cell::new(0_usize);
+    let cases_with_futures = std::cell::Cell::new(0_usize);
+    let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig::with_cases(256));
+    let outcome = runner.run(&(dirty_mixed_file(), any::<u64>()), |(rows, mask)| {
+        let master: Vec<_> = rows.iter().map(ContractRow::to_master_row).collect();
+        let mut selection = select_contract_universe(&master, &dirty_spot(), TODAY, 25_000);
+        if selection.index_futures > 0 || selection.stock_futures > 0 {
+            cases_with_futures.set(cases_with_futures.get() + 1);
+        }
+        let picked = keys_of(&selection.instruments);
+        let backup_before = keys_of(&selection.backup_rank);
+        let every = build_expiry_index(&rows, TODAY, None);
+        let report = enforce_subscribe_expiry_scope(&mut selection, &rows, TODAY);
+        if !report.refused.is_empty() {
+            cases_with_a_refusal.set(cases_with_a_refusal.get() + 1);
+        }
+        let refused: HashSet<ContractKey> = keys_of(&report.refused).into_iter().collect();
+        for key in &refused {
+            prop_assert!(
+                key.0 == 0
+                    || every.ambiguous.contains(key)
+                    || every.futures_ambiguous.contains(key),
+                "refused non-ambiguous pick {:?}: {:?}",
+                key,
+                report
+            );
+        }
+        prop_assert_eq!(report.off_expiry, 0, "{:?}", report);
+        prop_assert_eq!(report.expired, 0, "{:?}", report);
+        prop_assert_eq!(report.unknown, report.refused.len());
+        prop_assert_eq!(report.checked + report.refused.len(), picked.len());
+        prop_assert_eq!(
+            selection.index_futures
+                + selection.stock_futures
+                + selection.index_options
+                + selection.stock_options,
+            selection.instruments.len(),
+            "per-class counts must sum to remaining instruments"
+        );
+        let backup_kept: Vec<ContractKey> = backup_before
+            .into_iter()
+            .filter(|k| !refused.contains(k))
+            .collect();
+        prop_assert_eq!(keys_of(&selection.backup_rank), backup_kept);
+
+        // `only` filter equivalence across option, future, and unauthorized tables.
+        let k: HashSet<ContractKey> = every
+            .by_key
+            .keys()
+            .chain(every.futures_by_key.keys())
+            .chain(every.unauthorized_futures.iter())
+            .copied()
+            .filter(|&(id, seg)| (mask >> ((id + u64::from(seg.binary_code())) % 64)) & 1 == 1)
+            .collect();
+        let only = build_expiry_index(&rows, TODAY, Some(&k));
+        prop_assert_eq!(&only.nearest, &every.nearest);
+        prop_assert_eq!(&only.nearest_by_name, &every.nearest_by_name);
+        prop_assert_eq!(&only.future_underlyings, &every.future_underlyings);
+        prop_assert!(only.by_key.keys().all(|key| k.contains(key)));
+        prop_assert!(only.futures_by_key.keys().all(|key| k.contains(key)));
+        prop_assert!(only.ambiguous.iter().all(|key| k.contains(key)));
+        prop_assert!(only.futures_ambiguous.iter().all(|key| k.contains(key)));
+        prop_assert!(only.unauthorized_futures.iter().all(|key| k.contains(key)));
+        prop_assert!(
+            only.live_unauthorized_futures
+                .iter()
+                .all(|key| k.contains(key))
+        );
+        let same_row = |a: Option<&ContractRow>, b: Option<&ContractRow>| match (a, b) {
+            (Some(a), Some(b)) => std::ptr::eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        for key in &k {
+            prop_assert!(
+                same_row(
+                    only.by_key.get(key).copied(),
+                    every.by_key.get(key).copied()
+                ),
+                "by_key mismatch for {:?}",
+                key
+            );
+            prop_assert!(
+                same_row(
+                    only.futures_by_key.get(key).copied(),
+                    every.futures_by_key.get(key).copied(),
+                ),
+                "futures_by_key mismatch for {:?}",
+                key
+            );
+            prop_assert_eq!(only.ambiguous.contains(key), every.ambiguous.contains(key));
+            prop_assert_eq!(
+                only.futures_ambiguous.contains(key),
+                every.futures_ambiguous.contains(key)
+            );
+            prop_assert_eq!(
+                only.unauthorized_futures.contains(key),
+                every.unauthorized_futures.contains(key)
+            );
+            prop_assert_eq!(
+                only.live_unauthorized_futures.contains(key),
+                every.live_unauthorized_futures.contains(key)
+            );
+        }
+        Ok(())
+    });
+    let failure = outcome.err().map(|f| f.to_string());
+    assert!(failure.is_none(), "{}", failure.unwrap_or_default());
+    assert!(
+        cases_with_a_refusal.get() > 0,
+        "no mixed-file case refused an ambiguous pick"
+    );
+    assert!(
+        cases_with_futures.get() > 0,
+        "no mixed-file case selected a future"
     );
 }
