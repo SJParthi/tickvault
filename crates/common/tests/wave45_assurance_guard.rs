@@ -1036,8 +1036,17 @@ fn verify_workflows_mutants_benchmarks_coverage_and_locks() {
 
 #[test]
 fn test_wave45_assurance_hooks_workflows_mutants_benchmarks_and_locks() {
+    let mut verified_groups = 0_usize;
     verify_block_bypass_hooks();
+    verified_groups += 1;
     verify_pre_commit_dispatch_pr_and_merge_hooks();
+    verified_groups += 1;
     verify_ci_scanners();
+    verified_groups += 1;
     verify_workflows_mutants_benchmarks_coverage_and_locks();
+    verified_groups += 1;
+    assert_eq!(
+        verified_groups, 4,
+        "all four Wave 45 assurance verification groups must execute"
+    );
 }

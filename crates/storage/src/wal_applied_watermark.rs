@@ -7487,11 +7487,14 @@ mod wide_range_tests {
             let fifo_dir = base.join("fifo");
             std::fs::create_dir_all(&fifo_dir).expect("mkdir fifo");
             let fifo = fifo_dir.join(APPLIED_WATERMARK_FILE);
-            let status = std::process::Command::new("mkfifo")
-                .arg(&fifo)
-                .status()
-                .expect("mkfifo");
-            assert!(status.success());
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                &fifo,
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+                0,
+            )
+            .expect("create fifo");
             assert_eq!(AppliedSnapshot::load_quiet(&fifo_dir), Err(0));
         }
 

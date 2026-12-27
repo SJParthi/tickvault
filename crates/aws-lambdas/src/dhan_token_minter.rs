@@ -5401,7 +5401,7 @@ mod tests {
             "Proxy-Authorization: Basic cHJveHk6c2Vj\r\n cont_proxy_45\r\n",
             "Authorization: Bearer tok_a\r\n tok_b\r\n",
             "Cookie: a=1;\r\n sid=cookie_45\r\n",
-            "https://api.telegram.org/bot123456789:AAFakeMinterBot_45/sendMessage?chat_id=1\n", // secret-scan-ignore: synthetic Wave 45 test fixture
+            "https://api.telegram.org/bot123456789:AAFakeMinterBot_45/sendMessage?chat_id=1 \n", // secret-scan-ignore: synthetic Wave 45 test fixture
             "Authorization: AWS4-HMAC-SHA256 Credential=AKIAW45/20261227/ap-south-1/ssm/aws4_request,\r\n ",
             "Signature=0123456789abcdef45\r\nHost: ssm"
         );

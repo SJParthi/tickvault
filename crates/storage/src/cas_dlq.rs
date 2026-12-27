@@ -4297,11 +4297,14 @@ mod tests {
             );
 
             let fifo = tmp_dir.join("dlq_fifo.ndjson");
-            let status = std::process::Command::new("mkfifo")
-                .arg(&fifo)
-                .status()
-                .expect("mkfifo");
-            assert!(status.success(), "mkfifo should succeed");
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                &fifo,
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+                0,
+            )
+            .expect("create fifo");
             assert!(
                 open_regular_cas_dlq_read(&fifo).is_err(),
                 "O_NONBLOCK + is_file must reject FIFO CAS DLQ files without hanging"

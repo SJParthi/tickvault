@@ -193,13 +193,16 @@ where
 
 #[cfg(unix)]
 fn create_fifo(path: &std::path::Path) {
-    let status = std::process::Command::new("mkfifo")
-        .arg(path)
-        .status()
-        .expect("invoke mkfifo");
+    let res = rustix::fs::mknodat(
+        rustix::fs::CWD,
+        path,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        0,
+    );
     assert!(
-        status.success(),
-        "mkfifo should succeed for {}",
+        res.is_ok(),
+        "mknodat FIFO should succeed for {}: {res:?}",
         path.display()
     );
 }

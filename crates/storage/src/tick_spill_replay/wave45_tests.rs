@@ -155,11 +155,14 @@ fn test_wave45_open_regular_spill_for_read_and_quarantine_fail_closed() {
 
         // FIFO rejected non-blockingly by O_NONBLOCK + is_file().
         let fifo = dir.join("ticks-dhan-2026122711.ilp");
-        let status = std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .expect("mkfifo");
-        assert!(status.success());
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            0,
+        )
+        .expect("create fifo");
         let fifo_err = open_regular_spill_for_read(&fifo).expect_err("FIFO must fail");
         assert_eq!(fifo_err.kind(), std::io::ErrorKind::InvalidInput);
 

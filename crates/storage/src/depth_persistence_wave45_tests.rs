@@ -1831,13 +1831,15 @@ fn test_a_v2_batch_spills_as_one_whole_record_and_reads_back_byte_for_byte() {
     let file = std::fs::File::open(&path).expect("open");
     let len = file.metadata().expect("meta").len();
     let mut scratch = Vec::new();
-    match crate::depth_spill_frame::read_record_at(&file, 0, len, &mut scratch).expect("read") {
-        crate::depth_spill_frame::RecordAt::Whole { version, next } => {
-            assert_eq!(version, crate::depth_spill_frame::ILP_VERSION_2);
-            assert_eq!(next, len, "the whole batch is one record");
-        }
-        other => panic!("expected one whole record, got {other:?}"),
-    }
+    let rec = crate::depth_spill_frame::read_record_at(&file, 0, len, &mut scratch).expect("read");
+    assert!(
+        matches!(
+            rec,
+            crate::depth_spill_frame::RecordAt::Whole { version, next }
+                if version == crate::depth_spill_frame::ILP_VERSION_2 && next == len
+        ),
+        "expected one whole v2 record ending at {len}, got {rec:?}"
+    );
     assert_eq!(scratch, payload, "replayed byte for byte");
     let mut all = Vec::new();
     std::fs::File::open(&path)
@@ -2453,13 +2455,14 @@ fn test_wave45_depth_spill_nofollow_nonblock_sync_preserves_prior_frames_and_hel
         let _ = std::fs::remove_file(&target);
 
         // 4. FIFO at depth spill path fails non-blockingly without hanging.
-        assert!(
-            std::process::Command::new("mkfifo")
-                .arg(&target)
-                .status()
-                .expect("mkfifo")
-                .success()
-        );
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &target,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            0,
+        )
+        .expect("create fifo");
         assert!(
             spill_failed_depth_ilp(
                 &dir,

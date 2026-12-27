@@ -917,19 +917,21 @@ fn test_hand_off_before_sends_gives_back_on_gone_and_times_out_on_full() {
     // Full, receiver alive, never drained: the deadline gives it back.
     let started = std::time::Instant::now();
     let soon = started + std::time::Duration::from_millis(50);
-    match hand_off_before(&tx, 2, soon) {
-        ShutdownHandOff::TimedOut(back) => assert_eq!(back, 2),
-        other => panic!("expected a timeout, got {other:?}"), // APPROVED: test
-    }
+    let timed = hand_off_before(&tx, 2, soon);
+    assert!(
+        matches!(timed, ShutdownHandOff::TimedOut(2)),
+        "expected a timeout with payload 2, got {timed:?}"
+    );
     assert!(
         started.elapsed() < std::time::Duration::from_secs(2),
         "bounded by the deadline plus one poll"
     );
     drop(rx);
-    match hand_off_before(&tx, 3, far) {
-        ShutdownHandOff::Gone(back) => assert_eq!(back, 3),
-        other => panic!("expected gone, got {other:?}"), // APPROVED: test
-    }
+    let gone = hand_off_before(&tx, 3, far);
+    assert!(
+        matches!(gone, ShutdownHandOff::Gone(3)),
+        "expected gone with payload 3, got {gone:?}"
+    );
 }
 
 /// Audit K1: a rescue thread that is alive but never takes a batch (a
@@ -2255,13 +2257,14 @@ fn test_wave45_tick_spill_nofollow_nonblock_and_sync_fail_rollback() {
         let _ = std::fs::remove_file(&target);
 
         // 4. FIFO at spill target fails non-blockingly without hanging.
-        assert!(
-            std::process::Command::new("mkfifo")
-                .arg(&target)
-                .status()
-                .expect("mkfifo")
-                .success()
-        );
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &target,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            0,
+        )
+        .expect("create fifo");
         assert!(
             spill_failed_ilp_to(
                 &spec,
