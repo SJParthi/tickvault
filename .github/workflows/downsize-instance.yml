@@ -228,7 +228,7 @@ jobs:
 
       - name: Configure AWS credentials (bootstrap keys)
         if: github.event.inputs.credential_mode != 'oidc-role'
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2 (commit)
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.2 (commit)
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
@@ -236,7 +236,7 @@ jobs:
 
       - name: Configure AWS credentials (OIDC role — has ZERO EC2 mutation grants today)
         if: github.event.inputs.credential_mode == 'oidc-role'
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2 (commit)
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.2 (commit)
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION || 'ap-south-1' }}
