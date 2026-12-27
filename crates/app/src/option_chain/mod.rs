@@ -60,6 +60,7 @@ use tickvault_common::trading_calendar::TradingCalendar;
 use tickvault_common::types::ExchangeSegment;
 use tickvault_core::websocket::frame_ring::FrameRingReceiver;
 use tickvault_storage::ltt_correction::ist_day_date;
+use tickvault_trading::brutex_host::contract_sheet::ContractLookup;
 use tracing::{info, warn};
 
 use self::keeper::{ChainKeeper, Moment, Spot};
@@ -169,6 +170,11 @@ struct Worker {
     watched: Vec<ContractKey>,
     /// The file the present layout was built from.
     facts: Option<Arc<ContractFactsDay>>,
+    /// Today's contract file loaded eagerly on the first pass (before `:02`
+    /// builds a layout) so known futures are filtered at the top of `rx` drain
+    /// and never enter `carry` or `keeper.held`. Kept separate from `facts` so
+    /// `same_file` in `refresh_layout` never skips building the initial layout.
+    filter_facts: Option<Arc<ContractFactsDay>>,
     /// The IST day of the most recent pass (`None` before the first).
     day: Option<i64>,
     /// Set when a pass rolls over IST midnight so `run` publishes a cleared
@@ -215,6 +221,7 @@ impl Worker {
             rx,
             watched: Vec::new(),
             facts: None,
+            filter_facts: None,
             day: None,
             rolled_cleared: None,
             old_after_secs: config.option_chain.old_after_secs,
@@ -228,8 +235,23 @@ impl Worker {
         }
     }
 
+    fn is_known_non_option(&self, security_id: u64, segment: u8) -> bool {
+        self.filter_facts
+            .as_deref()
+            .or(self.facts.as_deref())
+            .is_some_and(|f| {
+                matches!(
+                    f.lookup(security_id, segment),
+                    ContractLookup::Known(cf) if cf.option.is_none()
+                )
+            })
+    }
+
     fn apply_packet(&mut self, p: &ChainPacket, spot_paise: Option<i64>, loss_at_ns: i64) {
         self.keeper.note_loss(p.loss_seq, loss_at_ns);
+        if self.is_known_non_option(p.security_id, p.segment) {
+            return;
+        }
         self.keeper.on_packet(p, spot_paise);
         self.changed = true;
         self.newest_ist_ns = self.newest_ist_ns.max(p.received_ist_ns);
@@ -284,11 +306,36 @@ impl Worker {
             self.carry_scratch.shrink_to_fit();
             self.carry_boundary_ns = 0;
             self.facts = None;
+            self.filter_facts = None;
             self.changed = false;
             self.rolled_cleared = Some(day);
         }
         self.day = Some(day);
         self.keeper.roll_to(day);
+        if self.filter_facts.is_none()
+            && let Some(date) = ist_day_date(day)
+            && let Some(f) = sources.facts(date)
+        {
+            self.keeper.prune_known_non_options(&f);
+            if !self.carry.is_empty() {
+                let keeper = &mut self.keeper;
+                self.carry.retain(|(p, _, at_ns)| {
+                    if matches!(
+                        f.lookup(p.security_id, p.segment),
+                        ContractLookup::Known(cf) if cf.option.is_none()
+                    ) {
+                        keeper.note_loss(p.loss_seq, *at_ns);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if self.carry.is_empty() {
+                    self.carry_boundary_ns = 0;
+                }
+            }
+            self.filter_facts = Some(f);
+        }
         let into = now.rem_euclid(60);
         let minute = now - into - 60;
         let awaiting_picture = self.minute != Some(minute);
@@ -305,6 +352,10 @@ impl Worker {
             self.carry_boundary_ns = 0;
             let mut carried = std::mem::take(&mut self.carry_scratch);
             for (p, spot_paise, at_ns) in carried.drain(..) {
+                if self.is_known_non_option(p.security_id, p.segment) {
+                    self.keeper.note_loss(p.loss_seq, at_ns);
+                    continue;
+                }
                 if awaiting_picture && p.received_ist_ns > boundary_ns {
                     if self.carry.len() < MAX_CARRY_PACKETS {
                         if self.carry.is_empty() {
@@ -325,6 +376,10 @@ impl Worker {
         // No more than the ring holds, so a pass always ends.
         for _ in 0..RING_CAPACITY {
             let Some(p) = self.rx.try_recv() else { break };
+            if self.is_known_non_option(p.security_id, p.segment) {
+                self.keeper.note_loss(p.loss_seq, loss_at_ns);
+                continue;
+            }
             let spot = sources
                 .owner((p.security_id, p.segment))
                 .and_then(|key| sources.spot(key))
@@ -417,12 +472,28 @@ impl Worker {
             return;
         }
         if let Some(list) = moved {
-            self.watched = list;
+            let mut option_capable: Vec<ContractKey> = list
+                .into_iter()
+                .filter(|k| tap::holds_options(k.1))
+                .collect();
+            option_capable.sort_unstable();
+            option_capable.dedup();
+            if same_file && option_capable == self.watched {
+                return;
+            }
+            self.watched = option_capable;
         }
         self.facts = facts;
         // Without today's file the last layout of today stays.
         let Some(facts) = &self.facts else { return };
+        if !same_file {
+            self.filter_facts = Some(Arc::clone(facts));
+            self.keeper.prune_known_non_options(facts);
+        }
         let layout = build_layout(facts, &self.watched, |k| sources.owner(k));
+        if same_file && self.keeper.layout_eq(&layout) {
+            return;
+        }
         info!(
             day = %layout.day,
             underlyings = layout.groups.len(),
@@ -758,5 +829,513 @@ mod wave42_tests {
         assert_eq!(w.carry.capacity(), 0);
         assert_eq!(w.carry_scratch.capacity(), 0);
         assert_eq!(w.carry_boundary_ns, 0);
+    }
+}
+
+#[cfg(test)]
+mod wave46_tests {
+    use tickvault_common::constants::{EXCHANGE_SEGMENT_BSE_FNO, EXCHANGE_SEGMENT_NSE_FNO};
+    use tickvault_core::websocket::frame_ring::frame_ring;
+
+    use super::fixture::{NIFTY_IDS, NS, chain, facts, packet, ten};
+    use super::*;
+    use crate::dhan_contract_universe::ContractRow;
+
+    #[derive(Default)]
+    struct TestSources {
+        facts: Option<Arc<ContractFactsDay>>,
+        moved: Option<Vec<ContractKey>>,
+        spot: Option<i64>,
+    }
+
+    impl Sources for TestSources {
+        fn facts(&self, day: NaiveDate) -> Option<Arc<ContractFactsDay>> {
+            self.facts.clone().filter(|f| f.day == day)
+        }
+        fn moved_watch_list(&mut self) -> Option<Vec<ContractKey>> {
+            self.moved.take()
+        }
+        fn owner(&self, _option: ContractKey) -> Option<ContractKey> {
+            Some((13, 0))
+        }
+        fn spot(&self, _key: ContractKey) -> Option<Spot> {
+            self.spot.map(|paise| Spot {
+                paise,
+                trade_ist_secs: ten(),
+            })
+        }
+        fn yesterday(&self, _day: NaiveDate) -> Option<Arc<YesterdayOpenInterest>> {
+            None
+        }
+    }
+
+    fn test_app_config() -> ApplicationConfig {
+        use figment::Figment;
+        use figment::providers::{Format, Toml};
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/base.toml");
+        Figment::new()
+            .merge(Toml::file(path))
+            .extract()
+            .expect("config/base.toml must parse")
+    }
+
+    fn future_row(id: u64, exchange: &str, class: &str, underlying: &str, lot: u32) -> ContractRow {
+        ContractRow {
+            i: id,
+            x: exchange.into(),
+            c: class.into(),
+            e: 20_261_229,
+            s: 0,
+            l: String::new(),
+            u: underlying.into(),
+            z: lot,
+        }
+    }
+
+    fn mixed_facts() -> Arc<ContractFactsDay> {
+        let mut rows = chain(
+            "OPTIDX",
+            "NIFTY",
+            20_261_229,
+            &[2_400_000, 2_405_000],
+            NIFTY_IDS,
+        );
+        rows.push(future_row(50_001, "NSE", "FUTIDX", "NIFTY", 75));
+        rows.push(future_row(50_002, "NSE", "FUTSTK", "RELIANCE", 500));
+        rows.push(future_row(60_001, "BSE", "FUTIDX", "SENSEX", 20));
+        Arc::new(facts(&rows))
+    }
+
+    #[test]
+    fn test_wave46_apply_packet_ignores_known_futures_once_facts_loaded() {
+        let table = mixed_facts();
+        let watched = vec![
+            (NIFTY_IDS, EXCHANGE_SEGMENT_NSE_FNO),
+            (50_001, EXCHANGE_SEGMENT_NSE_FNO),
+            (50_002, EXCHANGE_SEGMENT_NSE_FNO),
+            (60_001, EXCHANGE_SEGMENT_BSE_FNO),
+        ];
+        let mut sources = TestSources {
+            facts: Some(table),
+            moved: Some(watched),
+            spot: Some(2_400_000),
+        };
+        let (tx, rx) = frame_ring(64);
+        let mut w = Worker::new(rx, &test_app_config());
+
+        // Establish facts and initial snapshot at M-1.
+        tx.try_send(packet(NIFTY_IDS, ten() - 70, 99.0, 100))
+            .expect("send");
+        let initial = w
+            .pass((ten() - 58) * NS, 0, &mut sources, || {})
+            .expect("initial snapshot");
+        assert_eq!(initial.unplaced, 0);
+        assert_eq!(initial.groups.len(), 1);
+        assert!(!w.changed);
+
+        // Once facts are loaded, NSE and BSE future packets are ignored by
+        // `apply_packet` without touching `keeper` or setting `changed = true`.
+        let nse_idx_fut = packet(50_001, ten() - 20, 24_050.0, 150);
+        let nse_stk_fut = packet(50_002, ten() - 19, 1_305.0, 500);
+        let mut bse_idx_fut = packet(60_001, ten() - 18, 79_500.0, 40);
+        bse_idx_fut.segment = EXCHANGE_SEGMENT_BSE_FNO;
+        for pkt in [nse_idx_fut, nse_stk_fut, bse_idx_fut] {
+            tx.try_send(pkt).expect("send");
+        }
+        assert!(w.pass((ten() - 10) * NS, 0, &mut sources, || {}).is_none());
+        assert!(!w.changed);
+        assert!(
+            w.keeper
+                .reading((50_001, EXCHANGE_SEGMENT_NSE_FNO))
+                .is_none()
+        );
+        assert!(
+            w.keeper
+                .reading((50_002, EXCHANGE_SEGMENT_NSE_FNO))
+                .is_none()
+        );
+        assert!(
+            w.keeper
+                .reading((60_001, EXCHANGE_SEGMENT_BSE_FNO))
+                .is_none()
+        );
+        // No new snapshot at M+2s because only ignored future packets arrived.
+        assert!(w.pass((ten() + 2) * NS, 0, &mut sources, || {}).is_none());
+
+        // An option packet still updates keeper and produces the next snapshot.
+        tx.try_send(packet(NIFTY_IDS, ten() + 10, 102.0, 200))
+            .expect("send");
+        let next = w
+            .pass((ten() + 62) * NS, 0, &mut sources, || {})
+            .expect("option update snapshot");
+        assert_eq!(next.rows[0].last_paise, Some(10_200));
+    }
+
+    #[test]
+    fn test_wave46_early_boot_futures_are_pruned_when_facts_load() {
+        let watched = vec![
+            (NIFTY_IDS, EXCHANGE_SEGMENT_NSE_FNO),
+            (50_001, EXCHANGE_SEGMENT_NSE_FNO),
+            (60_001, EXCHANGE_SEGMENT_BSE_FNO),
+        ];
+        let mut sources = TestSources {
+            facts: None,
+            moved: Some(watched),
+            spot: Some(2_400_000),
+        };
+        let (tx, rx) = frame_ring(64);
+        let mut w = Worker::new(rx, &test_app_config());
+
+        // Early-boot packets arrive before `facts` is loaded.
+        let opt_pkt = packet(NIFTY_IDS, ten() - 70, 100.0, 100);
+        let nse_fut = packet(50_001, ten() - 69, 24_050.0, 150);
+        let mut bse_fut = packet(60_001, ten() - 68, 79_500.0, 40);
+        bse_fut.segment = EXCHANGE_SEGMENT_BSE_FNO;
+        for pkt in [opt_pkt, nse_fut, bse_fut] {
+            tx.try_send(pkt).expect("send");
+        }
+        assert!(w.pass((ten() - 58) * NS, 0, &mut sources, || {}).is_none());
+        assert!(
+            w.keeper
+                .reading((NIFTY_IDS, EXCHANGE_SEGMENT_NSE_FNO))
+                .is_some()
+        );
+        assert!(
+            w.keeper
+                .reading((50_001, EXCHANGE_SEGMENT_NSE_FNO))
+                .is_some()
+        );
+        assert!(
+            w.keeper
+                .reading((60_001, EXCHANGE_SEGMENT_BSE_FNO))
+                .is_some()
+        );
+
+        // Installing `facts` evicts early-boot futures while keeping the option
+        // reading intact for the snapshot.
+        sources.facts = Some(mixed_facts());
+        let snap = w
+            .pass((ten() + 2) * NS, 0, &mut sources, || {})
+            .expect("snapshot once facts load");
+        assert_eq!(snap.unplaced, 0);
+        assert_eq!(snap.groups.len(), 1);
+        assert_eq!(snap.rows[0].last_paise, Some(10_000));
+        assert!(
+            w.keeper
+                .reading((NIFTY_IDS, EXCHANGE_SEGMENT_NSE_FNO))
+                .is_some()
+        );
+        assert!(
+            w.keeper
+                .reading((50_001, EXCHANGE_SEGMENT_NSE_FNO))
+                .is_none()
+        );
+        assert!(
+            w.keeper
+                .reading((60_001, EXCHANGE_SEGMENT_BSE_FNO))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_wave46_settle_window_futures_never_enter_carry_or_poison_loss() {
+        use std::cell::Cell;
+
+        struct CountingSources {
+            inner: TestSources,
+            owner_calls: Cell<usize>,
+            spot_calls: Cell<usize>,
+        }
+
+        impl Sources for CountingSources {
+            fn facts(&self, day: NaiveDate) -> Option<Arc<ContractFactsDay>> {
+                self.inner.facts(day)
+            }
+            fn moved_watch_list(&mut self) -> Option<Vec<ContractKey>> {
+                self.inner.moved_watch_list()
+            }
+            fn owner(&self, option: ContractKey) -> Option<ContractKey> {
+                self.owner_calls.set(self.owner_calls.get() + 1);
+                self.inner.owner(option)
+            }
+            fn spot(&self, key: ContractKey) -> Option<Spot> {
+                self.spot_calls.set(self.spot_calls.get() + 1);
+                self.inner.spot(key)
+            }
+            fn yesterday(&self, day: NaiveDate) -> Option<Arc<YesterdayOpenInterest>> {
+                self.inner.yesterday(day)
+            }
+        }
+
+        let watched = vec![
+            (NIFTY_IDS, EXCHANGE_SEGMENT_NSE_FNO),
+            (50_001, EXCHANGE_SEGMENT_NSE_FNO),
+            (60_001, EXCHANGE_SEGMENT_BSE_FNO),
+        ];
+        let mut sources = CountingSources {
+            inner: TestSources {
+                facts: Some(mixed_facts()),
+                moved: Some(watched),
+                spot: Some(2_400_000),
+            },
+            owner_calls: Cell::new(0),
+            spot_calls: Cell::new(0),
+        };
+        let (tx, rx) = frame_ring(2_048);
+        let mut w = Worker::new(rx, &test_app_config());
+
+        // Seed minute M-1 so `w.minute` and initial option layout are active.
+        tx.try_send(packet(NIFTY_IDS, ten() - 70, 100.0, 650))
+            .expect("send");
+        assert!(w.pass((ten() - 58) * NS, 0, &mut sources, || {}).is_some());
+
+        // Seed minute M with an option reading (bid 99.5, ask 100.5, vol 650)
+        // at `ten() - 1` so the next-minute ask trade at `ten() + 1` is within
+        // `BOOK_NEAR_TRADE_SECS` (2s) and classifies as buyer flow.
+        tx.try_send(packet(NIFTY_IDS, ten() - 1, 100.0, 650))
+            .expect("send");
+        assert!(
+            w.pass(ten() * NS - 500_000_000, 0, &mut sources, || {})
+                .is_none()
+        );
+
+        // Reset counters before blasting > MAX_CARRY_PACKETS future packets
+        // during the `:00..:02` settle window (`received_ist_ns > boundary_ns`).
+        sources.owner_calls.set(0);
+        sources.spot_calls.set(0);
+        let mut nse_fut = packet(50_001, ten() + 1, 24_050.0, 150);
+        nse_fut.received_ist_ns = ten() * NS + 200_000_000;
+        let mut bse_fut = packet(60_001, ten() + 1, 79_500.0, 40);
+        bse_fut.segment = EXCHANGE_SEGMENT_BSE_FNO;
+        bse_fut.received_ist_ns = ten() * NS + 250_000_000;
+
+        let total_futures = MAX_CARRY_PACKETS + 1_024;
+        let batch = 1_024;
+        let mut sent = 0usize;
+        while sent < total_futures {
+            let chunk = (total_futures - sent).min(batch);
+            for i in 0..chunk {
+                let pkt = if (sent + i).is_multiple_of(2) {
+                    nse_fut
+                } else {
+                    bse_fut
+                };
+                tx.try_send(pkt).expect("ring room");
+            }
+            assert!(
+                w.pass(ten() * NS + 600_000_000, 0, &mut sources, || {})
+                    .is_none()
+            );
+            sent += chunk;
+        }
+        assert!(
+            w.carry.is_empty(),
+            "known futures during settle window must never enter carry"
+        );
+        assert_eq!(
+            w.carry_dropped, 0,
+            "known futures must never trigger carry overflow drops"
+        );
+        assert_eq!(
+            sources.owner_calls.get(),
+            0,
+            "known futures must bypass sources.owner completely"
+        );
+        assert_eq!(
+            sources.spot_calls.get(),
+            0,
+            "known futures must bypass sources.spot completely"
+        );
+
+        // Next-minute option trade at ask (100.5, +65 shares) during settle window
+        // must enter carry cleanly and classify as buyer flow (proving note_loss was
+        // never poisoned by >MAX_CARRY_PACKETS futures).
+        let mut opt_next = packet(NIFTY_IDS, ten() + 1, 100.5, 715);
+        opt_next.received_ist_ns = ten() * NS + 800_000_000;
+        tx.try_send(opt_next).expect("send");
+        assert!(
+            w.pass(ten() * NS + 900_000_000, 0, &mut sources, || {})
+                .is_none()
+        );
+        assert_eq!(w.carry.len(), 1);
+
+        let pic_m = w
+            .pass((ten() + 2) * NS, 0, &mut sources, || {})
+            .expect("minute M snapshot");
+        assert_eq!(pic_m.packets_missed, 0);
+        assert!(w.carry.is_empty());
+
+        let pic_m1 = w
+            .pass((ten() + 62) * NS, 0, &mut sources, || {})
+            .expect("minute M+1 snapshot from carried option");
+        let flow = pic_m1.rows[0].flow.expect("whole minute flow");
+        assert_eq!(
+            (flow.buyer, flow.seller, flow.not_known),
+            (65, 0, 0),
+            "note_loss must not be poisoned by filtered future traffic"
+        );
+
+        // Real ring-loss bump arriving on a filtered future packet at +79s IS observed
+        // by `note_loss` (pinning `lost_by_ist_ns` to +80s) so clean option trades arriving
+        // later at +85s..+86s with the same `loss_seq = 1` are NOT falsely tainted.
+        // (Without calling `note_loss` on the filtered future, `opt_pre_gap` at +85s would
+        // first observe `loss_seq = 1`, set `lost_by_ist_ns` to +87s, and misclassify
+        // `opt_post_gap` at +86s as `(0, 0, 65)` instead of `(65, 0, 0)`.)
+        let mut fut_with_loss = packet(50_001, ten() + 79, 24_060.0, 200);
+        fut_with_loss.loss_seq = 1;
+        tx.try_send(fut_with_loss).expect("send");
+        assert!(w.pass((ten() + 79) * NS, 0, &mut sources, || {}).is_none());
+
+        let mut opt_pre_gap = packet(NIFTY_IDS, ten() + 85, 100.0, 715);
+        opt_pre_gap.loss_seq = 1;
+        tx.try_send(opt_pre_gap).expect("send");
+        let mut opt_post_gap = packet(NIFTY_IDS, ten() + 86, 100.5, 780);
+        opt_post_gap.loss_seq = 1;
+        tx.try_send(opt_post_gap).expect("send");
+        assert!(w.pass((ten() + 86) * NS, 0, &mut sources, || {}).is_none());
+
+        let pic_m2 = w
+            .pass((ten() + 122) * NS, 0, &mut sources, || {})
+            .expect("minute M+2 snapshot");
+        let flow_m2 = pic_m2.rows[0].flow.expect("whole minute flow");
+        assert_eq!(
+            (flow_m2.buyer, flow_m2.seller, flow_m2.not_known),
+            (65, 0, 0),
+            "filtered future at +79s must advance note_loss so +85s..+86s option pair is not falsely tainted"
+        );
+    }
+
+    #[test]
+    fn test_wave46_eager_filter_facts_drops_futures_on_first_pass_and_builds_layout_at_02() {
+        let watched = vec![
+            (NIFTY_IDS, EXCHANGE_SEGMENT_NSE_FNO),
+            (50_001, EXCHANGE_SEGMENT_NSE_FNO),
+            (60_001, EXCHANGE_SEGMENT_BSE_FNO),
+        ];
+        let mut sources = TestSources {
+            facts: Some(mixed_facts()),
+            moved: Some(watched),
+            spot: Some(2_400_000),
+        };
+        let (tx, rx) = frame_ring(64);
+        let mut w = Worker::new(rx, &test_app_config());
+
+        // On the VERY FIRST pass (before `:02` layout build), eager `filter_facts`
+        // loads today's contract facts and drops NSE + BSE futures immediately,
+        // leaving `w.facts` as `None` so `:02` still runs `build_layout`.
+        let nse_fut = packet(50_001, ten() - 1, 24_050.0, 150);
+        let mut bse_fut = packet(60_001, ten() - 1, 79_500.0, 40);
+        bse_fut.segment = EXCHANGE_SEGMENT_BSE_FNO;
+        tx.try_send(nse_fut).expect("send");
+        tx.try_send(bse_fut).expect("send");
+        assert!(
+            w.pass(ten() * NS + 500_000_000, 0, &mut sources, || {})
+                .is_none()
+        );
+        assert!(w.filter_facts.is_some());
+        assert!(
+            w.facts.is_none(),
+            "layout facts must stay None until refresh_layout runs at :02"
+        );
+        assert!(w.carry.is_empty());
+        assert!(!w.changed);
+        assert!(
+            w.keeper
+                .reading((50_001, EXCHANGE_SEGMENT_NSE_FNO))
+                .is_none()
+        );
+        assert!(
+            w.keeper
+                .reading((60_001, EXCHANGE_SEGMENT_BSE_FNO))
+                .is_none()
+        );
+
+        // At `:02`, `refresh_layout` still builds the real option layout and emits
+        // the initial snapshot even though `filter_facts` was loaded earlier.
+        tx.try_send(packet(NIFTY_IDS, ten() - 1, 100.0, 650))
+            .expect("send");
+        let snap = w
+            .pass((ten() + 2) * NS, 0, &mut sources, || {})
+            .expect("real option layout must build at :02");
+        assert!(w.facts.is_some());
+        assert_eq!(snap.unplaced, 0);
+        assert_eq!(snap.groups.len(), 1);
+        assert_eq!(snap.rows[0].last_paise, Some(10_000));
+
+        // IST midnight rollover clears both `facts` and `filter_facts`.
+        let next_day_secs = (ten().div_euclid(SECS_PER_DAY) + 1) * SECS_PER_DAY;
+        assert!(
+            w.pass((next_day_secs + 2) * NS, 0, &mut sources, || {})
+                .is_none()
+        );
+        assert!(w.facts.is_none());
+        assert!(w.filter_facts.is_none());
+    }
+
+    #[test]
+    fn test_wave46_spot_and_future_only_watched_churn_skips_layout_rebuild_and_snapshot() {
+        let mut sources = TestSources {
+            facts: Some(mixed_facts()),
+            moved: Some(vec![(NIFTY_IDS, EXCHANGE_SEGMENT_NSE_FNO)]),
+            spot: Some(2_400_000),
+        };
+        let (_tx, rx) = frame_ring(16);
+        let mut w = Worker::new(rx, &test_app_config());
+
+        // Initial layout build at M-1.
+        let initial = w
+            .pass((ten() - 58) * NS, 0, &mut sources, || {})
+            .expect("initial layout snapshot");
+        assert_eq!(initial.groups[0].contracts_watched, 1);
+        assert!(!w.changed);
+
+        // 1) Spot-only watched_book churn (adding SENSEX 51 IDX_I + NSE_EQ):
+        //    must NOT set `changed = true` or emit a spurious snapshot.
+        sources.moved = Some(vec![
+            (NIFTY_IDS, EXCHANGE_SEGMENT_NSE_FNO),
+            (51, 0),
+            (13, 0),
+            (2_885, 1),
+        ]);
+        assert!(
+            w.pass((ten() + 2) * NS, 0, &mut sources, || {}).is_none(),
+            "spot-only watched churn must not emit a spurious snapshot"
+        );
+        assert!(!w.changed);
+
+        // 2) Future-only watched_book churn (adding NSE + BSE futures, then dropping one):
+        //    must NOT set `changed = true` or emit a spurious snapshot.
+        sources.moved = Some(vec![
+            (NIFTY_IDS, EXCHANGE_SEGMENT_NSE_FNO),
+            (50_001, EXCHANGE_SEGMENT_NSE_FNO),
+            (50_002, EXCHANGE_SEGMENT_NSE_FNO),
+            (60_001, EXCHANGE_SEGMENT_BSE_FNO),
+        ]);
+        assert!(
+            w.pass((ten() + 62) * NS, 0, &mut sources, || {}).is_none(),
+            "adding futures to watched_book must not emit a spurious snapshot"
+        );
+        assert!(!w.changed);
+
+        sources.moved = Some(vec![
+            (NIFTY_IDS, EXCHANGE_SEGMENT_NSE_FNO),
+            (60_001, EXCHANGE_SEGMENT_BSE_FNO),
+        ]);
+        assert!(
+            w.pass((ten() + 122) * NS, 0, &mut sources, || {}).is_none(),
+            "removing expired futures from watched_book must not emit a spurious snapshot"
+        );
+        assert!(!w.changed);
+
+        // 3) Genuine option watch-list change STILL updates layout and emits snapshot.
+        sources.moved = Some(vec![
+            (NIFTY_IDS, EXCHANGE_SEGMENT_NSE_FNO),
+            (NIFTY_IDS + 1, EXCHANGE_SEGMENT_NSE_FNO),
+            (60_001, EXCHANGE_SEGMENT_BSE_FNO),
+        ]);
+        let updated = w
+            .pass((ten() + 182) * NS, 0, &mut sources, || {})
+            .expect("adding a real option must update layout and emit snapshot");
+        assert_eq!(updated.groups[0].contracts_watched, 2);
     }
 }

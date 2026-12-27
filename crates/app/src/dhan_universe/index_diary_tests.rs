@@ -401,6 +401,109 @@ fn test_parse_mapping_file_refuses_what_it_cannot_read() {
 }
 
 #[test]
+fn test_parse_mapping_file_skips_bse_index_sensex_and_rejects_bse_equity() {
+    let valid_with_sensex = r#"{
+        "trading_date_ist": "2026-11-06",
+        "unresolved": 0,
+        "unresolved_detail": [],
+        "mappings": [
+            {"index_name": "Nifty 50", "symbol": "RELIANCE", "isin": "INE002A01018", "security_id": 2885, "exchange_segment": 1},
+            {"index_name": "NSE_INDEX", "symbol": "NIFTY", "isin": "", "security_id": 13, "exchange_segment": 0},
+            {"index_name": "BSE_INDEX", "symbol": "SENSEX", "isin": "", "security_id": 51, "exchange_segment": 0}
+        ]
+    }"#;
+    let parsed = parse_mapping_file(valid_with_sensex.as_bytes(), "2026-11-06", &[FIFTY])
+        .expect("BSE_INDEX SENSEX row must be skipped cleanly");
+    assert_eq!(
+        parsed.len(),
+        1,
+        "neither NSE_INDEX nor BSE_INDEX may pollute constituent lists"
+    );
+    assert!(!parsed.contains_key("BSE_INDEX"));
+    assert!(!parsed.contains_key("NSE_INDEX"));
+    assert_eq!(parsed[FIFTY].len(), 1);
+    assert!(parsed[FIFTY].contains_key("INE002A01018"));
+
+    // Non-index BSE equity row (exchange_segment = 4) must still fail closed.
+    let invalid_bse_equity = r#"{
+        "trading_date_ist": "2026-11-06",
+        "unresolved": 0,
+        "unresolved_detail": [],
+        "mappings": [
+            {"index_name": "Nifty 50", "symbol": "RELIANCE", "isin": "INE002A01018", "security_id": 2885, "exchange_segment": 1},
+            {"index_name": "BSE Sensex", "symbol": "RELIANCE", "isin": "INE002A01018", "security_id": 500325, "exchange_segment": 4}
+        ]
+    }"#;
+    assert!(
+        parse_mapping_file(invalid_bse_equity.as_bytes(), "2026-11-06", &[FIFTY]).is_err(),
+        "a non-index BSE equity row must fail segment validation"
+    );
+}
+
+#[test]
+fn test_parse_mapping_file_rejects_index_rows_with_non_idx_i_segment() {
+    let make_body = |index_name: &str, symbol: &str, segment: u8| {
+        format!(
+            r#"{{
+                "trading_date_ist": "2026-11-06",
+                "unresolved": 0,
+                "unresolved_detail": [],
+                "mappings": [
+                    {{"index_name": "Nifty 50", "symbol": "RELIANCE", "isin": "INE002A01018", "security_id": 2885, "exchange_segment": 1}},
+                    {{"index_name": "{index_name}", "symbol": "{symbol}", "isin": "", "security_id": 51, "exchange_segment": {segment}}}
+                ]
+            }}"#
+        )
+    };
+
+    // Valid IDX_I (0) BSE_INDEX row is cleanly skipped.
+    let ok = parse_mapping_file(
+        make_body("BSE_INDEX", "SENSEX", ExchangeSegment::IdxI.binary_code()).as_bytes(),
+        "2026-11-06",
+        &[FIFTY],
+    )
+    .expect("BSE_INDEX with exchange_segment == 0 (IDX_I) must be skipped cleanly");
+    assert_eq!(ok.len(), 1);
+    assert!(!ok.contains_key("BSE_INDEX"));
+
+    // Corrupted BSE_INDEX rows tagged with BSE equity (4), BSE F&O (8),
+    // NSE equity (1), or NSE F&O (2) must fail closed.
+    for bad_seg in [
+        ExchangeSegment::NseEquity.binary_code(),
+        ExchangeSegment::NseFno.binary_code(),
+        ExchangeSegment::BseEquity.binary_code(),
+        ExchangeSegment::BseFno.binary_code(),
+    ] {
+        assert!(
+            parse_mapping_file(
+                make_body("BSE_INDEX", "SENSEX", bad_seg).as_bytes(),
+                "2026-11-06",
+                &[FIFTY],
+            )
+            .is_err(),
+            "BSE_INDEX with exchange_segment == {bad_seg} must fail closed"
+        );
+    }
+
+    // Corrupted NSE_INDEX rows with non-IDX_I segments must also fail closed.
+    for bad_seg in [
+        ExchangeSegment::NseEquity.binary_code(),
+        ExchangeSegment::NseFno.binary_code(),
+        ExchangeSegment::BseEquity.binary_code(),
+    ] {
+        assert!(
+            parse_mapping_file(
+                make_body("NSE_INDEX", "NIFTY", bad_seg).as_bytes(),
+                "2026-11-06",
+                &[FIFTY],
+            )
+            .is_err(),
+            "NSE_INDEX with exchange_segment == {bad_seg} must fail closed"
+        );
+    }
+}
+
+#[test]
 fn test_diary_state_parse_round_trips_and_refuses_another_version() {
     let s = started(BANK, "2026-11-05", numbered(3, 0));
     let bytes = serde_json::to_vec(&s).expect("json");

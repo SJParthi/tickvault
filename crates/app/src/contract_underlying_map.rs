@@ -522,19 +522,24 @@ pub fn subscribed_refusals(
     refusals
         .iter()
         .copied()
-        .filter(|(id, _)| refusal_is_subscribed(*id, &picked))
+        .filter(|&(id, reason)| refusal_is_subscribed(id, reason, &picked))
         .collect()
 }
 
-/// Whether a refused leg's contract is in `picked`. A refusal carries the bare
-/// id, so both derivative segments are probed on the I-P1-11 composite key; an
-/// unusable id is kept (unattributable, see [`subscribed_refusals`]).
-fn refusal_is_subscribed(id: i64, picked: &HashSet<ContractKey>) -> bool {
+/// Whether a refused leg's contract is in `picked`. An unusable id (`<= 0`) is
+/// kept (unattributable, see [`subscribed_refusals`]). `UnsupportedSegment`
+/// never comes from `NseFno` (since `derivative_segment("NSE")` always accepts
+/// it), so an unsubscribed BSE/MCX option sharing a bare numeric id with a
+/// subscribed `NseFno` contract is never falsely attributed to it.
+fn refusal_is_subscribed(id: i64, reason: LegRefusal, picked: &HashSet<ContractKey>) -> bool {
     match u64::try_from(id) {
         Ok(0) | Err(_) => true,
-        Ok(id) => [ExchangeSegment::NseFno, ExchangeSegment::BseFno]
-            .iter()
-            .any(|segment| picked.contains(&(id, *segment))),
+        Ok(id) => match reason {
+            LegRefusal::UnsupportedSegment => picked.contains(&(id, ExchangeSegment::BseFno)),
+            _ => [ExchangeSegment::NseFno, ExchangeSegment::BseFno]
+                .iter()
+                .any(|segment| picked.contains(&(id, *segment))),
+        },
     }
 }
 
@@ -649,7 +654,7 @@ impl ContractUnderlyingMap {
     /// Refusals are counted here rather than in `build_snapshot`, which stays
     /// pure so the decision rule is testable without a metrics recorder.
     pub fn publish_from_legs(&self, legs: &[LegIds]) -> SnapshotBuild {
-        self.publish_counting(legs, &|_| true).0
+        self.publish_counting(legs, &|_, _| true).0
     }
 
     /// [`Self::publish_from_legs`] for legs ordered by [`order_selected_first`]:
@@ -675,7 +680,9 @@ impl ContractUnderlyingMap {
                     .map(|id| (id, l.contract_segment))
             })
             .collect();
-        self.publish_counting(legs, &|id| refusal_is_subscribed(id, &picked))
+        self.publish_counting(legs, &|id, reason| {
+            refusal_is_subscribed(id, reason, &picked)
+        })
     }
 
     /// Builds, publishes, and counts the refusals `counts` keeps. O(legs),
@@ -683,14 +690,14 @@ impl ContractUnderlyingMap {
     fn publish_counting(
         &self,
         legs: &[LegIds],
-        counts: &dyn Fn(i64) -> bool,
+        counts: &dyn Fn(i64, LegRefusal) -> bool,
     ) -> (SnapshotBuild, usize) {
         let (map, build) = build_snapshot(legs);
         let counted: Vec<(i64, LegRefusal)> = build
             .refusals
             .iter()
             .copied()
-            .filter(|(id, _)| counts(*id))
+            .filter(|&(id, reason)| counts(id, reason))
             .collect();
         // A refusal means a contract cannot be RANKED at all — the ranking is
         // narrower than the subscription, silently, and a counter alone would
@@ -1857,6 +1864,27 @@ const MONTH_ABBREV: [&str; 13] = [
     "???", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
+/// Formats a packed `YYYYMMDD` expiry as `DDMonYYYY` (e.g. `20260129` ->
+/// `"29Jan2026"`), falling back to verbatim decimal digits for implausible
+/// dates so a malformed expiry stays visible rather than silently disappearing.
+fn format_expiry_label(expiry_ymd: u32) -> String {
+    let year = expiry_ymd / 10_000;
+    let month = (expiry_ymd / 100) % 100;
+    let day = expiry_ymd % 100;
+    if let Ok(m) = usize::try_from(month)
+        && (1970..=9999).contains(&year)
+        && let Ok(y) = i32::try_from(year)
+        && chrono::NaiveDate::from_ymd_opt(y, month, day).is_some()
+        && let Some(abbrev) = MONTH_ABBREV.get(m)
+    {
+        // `{day:02}` so 5 Sep sorts and reads beside 25 Sep.
+        format!("{day:02}{abbrev}{year}")
+    } else {
+        // Verbatim rather than dropped — see `contract_label`.
+        expiry_ymd.to_string()
+    }
+}
+
 /// Renders one contract's full human label: `NIFTY-25Sep2026-24500-CE`.
 ///
 /// The format is the one `CLAUDE.md`'s DHAN SUPPORT COMMUNICATIONS section
@@ -1884,21 +1912,12 @@ const MONTH_ABBREV: [&str; 13] = [
 /// not close.
 #[must_use]
 pub fn contract_label(underlying: &str, expiry_ymd: u32, strike_paise: i64, leg: &str) -> String {
-    let year = expiry_ymd / 10_000;
-    let month = (expiry_ymd / 100) % 100;
-    let day = expiry_ymd % 100;
     let rupees = strike_paise / 100;
     let paise = (strike_paise % 100).abs();
     let mut out = String::with_capacity(40);
     out.push_str(underlying.trim());
     out.push('-');
-    if (1..=12).contains(&month) && (1..=31).contains(&day) && year >= 1970 {
-        // `{day:02}` so 5 Sep sorts and reads beside 25 Sep.
-        out.push_str(&format!("{day:02}{}{year}", MONTH_ABBREV[month as usize]));
-    } else {
-        // Verbatim rather than dropped — see the fn doc.
-        out.push_str(&expiry_ymd.to_string());
-    }
+    out.push_str(&format_expiry_label(expiry_ymd));
     out.push('-');
     if paise == 0 {
         out.push_str(&rupees.to_string());
@@ -1916,6 +1935,29 @@ pub fn contract_label(underlying: &str, expiry_ymd: u32, strike_paise: i64, leg:
     // all widen the same row, and one choke point is the only shape that
     // bounds their sum.
     cap_label(out)
+}
+
+/// Renders one futures contract's full human label: `NIFTY-29Jan2026-FUT`,
+/// `SENSEX-29Jan2026-FUT`, `BAJAJ-AUTO-29Jan2026-FUT`.
+///
+/// Uses the same `DDMonYYYY` date formatting (with verbatim decimal fallback
+/// for invalid dates) and [`MAX_CONTRACT_LABEL_BYTES`] UTF-8 char-boundary cap
+/// as [`contract_label`].
+#[must_use]
+pub fn future_label(underlying: &str, expiry_ymd: u32) -> String {
+    let date = format_expiry_label(expiry_ymd);
+    cap_label(format!("{}-{date}-FUT", underlying.trim()))
+}
+
+/// Renders one artifact row's human label: futures (`FUTIDX` / `FUTSTK`) via
+/// [`future_label`], and options (or any other class) via [`contract_label`].
+#[must_use]
+pub fn row_contract_label(row: &ContractRow) -> String {
+    if matches!(row.c.as_str(), "FUTIDX" | "FUTSTK") {
+        future_label(&row.u, row.e)
+    } else {
+        contract_label(&row.u, row.e, row.s, &row.l)
+    }
 }
 
 /// Builds the contract-id -> label table from the day's artifact rows.
@@ -2262,6 +2304,133 @@ mod subscribed_refusal_tests {
         assert_eq!(
             subscribed_refusals(&refusals, &[]),
             vec![(-1, LegRefusal::MissingLotSize)]
+        );
+    }
+
+    #[test]
+    fn test_subscribed_refusals_unsupported_segment_never_collides_with_nse_fno_bare_id() {
+        // An unsubscribed BSE/MCX option refused with `UnsupportedSegment`
+        // shares bare numeric id 500 with a subscribed NSE_FNO option (or
+        // future). Because `derivative_segment("NSE")` always accepts NseFno,
+        // `UnsupportedSegment` must never falsely attach to NseFno.
+        let refusals = vec![
+            (500, LegRefusal::UnsupportedSegment),
+            (501, LegRefusal::MissingLotSize),
+        ];
+        let selected = vec![picked(500, FNO), picked(501, FNO)];
+        assert_eq!(
+            subscribed_refusals(&refusals, &selected),
+            vec![(501, LegRefusal::MissingLotSize)]
+        );
+    }
+}
+
+#[cfg(test)]
+mod future_label_tests {
+    use super::{
+        LABEL_TRUNCATION_MARKER, MAX_CONTRACT_LABEL_BYTES, contract_label, future_label,
+        row_contract_label,
+    };
+    use crate::dhan_contract_universe::ContractRow;
+
+    fn make_row(
+        class: &str,
+        exch: &str,
+        underlying: &str,
+        expiry: u32,
+        strike: i64,
+        leg: &str,
+    ) -> ContractRow {
+        ContractRow {
+            i: 42,
+            x: exch.to_owned(),
+            c: class.to_owned(),
+            e: expiry,
+            s: strike,
+            l: leg.to_owned(),
+            u: underlying.to_owned(),
+            z: 75,
+        }
+    }
+
+    #[test]
+    fn future_label_renders_standard_hyphenated_and_sensex_symbols() {
+        assert_eq!(future_label("NIFTY", 20260129), "NIFTY-29Jan2026-FUT");
+        assert_eq!(future_label("  SENSEX  ", 20260129), "SENSEX-29Jan2026-FUT");
+        assert_eq!(
+            future_label("BAJAJ-AUTO", 20260129),
+            "BAJAJ-AUTO-29Jan2026-FUT"
+        );
+        // Zero-padded single-digit day matches `contract_label`.
+        assert_eq!(future_label("TCS", 20260905), "TCS-05Sep2026-FUT");
+        assert_eq!(future_label("INFY", 20261231), "INFY-31Dec2026-FUT");
+    }
+
+    #[test]
+    fn future_label_renders_implausible_expiry_verbatim() {
+        assert_eq!(future_label("NIFTY", 0), "NIFTY-0-FUT");
+        assert_eq!(future_label("NIFTY", 20261345), "NIFTY-20261345-FUT");
+        assert_eq!(future_label("SENSEX", 19691231), "SENSEX-19691231-FUT");
+    }
+
+    #[test]
+    fn test_format_expiry_label_rejects_invalid_calendar_dates_and_five_digit_years() {
+        // Impossible calendar dates must render verbatim rather than "30Feb2026".
+        assert_eq!(future_label("NIFTY", 20260230), "NIFTY-20260230-FUT");
+        assert_eq!(
+            contract_label("NIFTY", 20260230, 2_450_000, "CE"),
+            "NIFTY-20260230-24500-CE"
+        );
+        assert_eq!(future_label("NIFTY", 20260229), "NIFTY-20260229-FUT");
+        assert_eq!(future_label("NIFTY", 20260431), "NIFTY-20260431-FUT");
+        // Valid leap day still renders normally.
+        assert_eq!(future_label("NIFTY", 20240229), "NIFTY-29Feb2024-FUT");
+        // Five-digit year (> 9999) falls back to verbatim digits.
+        assert_eq!(future_label("NIFTY", 100_000_101), "NIFTY-100000101-FUT");
+    }
+
+    #[test]
+    fn future_label_caps_long_ascii_and_utf8_on_char_boundary() {
+        let long_ascii = "A".repeat(200);
+        let capped = future_label(&long_ascii, 20260129);
+        assert!(capped.len() <= MAX_CONTRACT_LABEL_BYTES);
+        assert!(capped.ends_with(LABEL_TRUNCATION_MARKER));
+        assert_eq!(capped, future_label(&long_ascii, 20260129));
+
+        for pad in 0..6_usize {
+            let underlying = format!("{}{}", "x".repeat(pad), "\u{20b9}".repeat(120));
+            let label = future_label(&underlying, 20260129);
+            assert!(
+                label.len() <= MAX_CONTRACT_LABEL_BYTES,
+                "pad {pad}: measured {} B",
+                label.len()
+            );
+            assert!(label.ends_with(LABEL_TRUNCATION_MARKER), "pad {pad}");
+            let kept = &label[..label.len() - LABEL_TRUNCATION_MARKER.len()];
+            let uncapped = format!("{underlying}-29Jan2026-FUT");
+            assert!(uncapped.starts_with(kept), "pad {pad}");
+            assert!(uncapped.is_char_boundary(kept.len()), "pad {pad}");
+        }
+    }
+
+    #[test]
+    fn row_contract_label_dispatches_futures_and_options() {
+        let fut_idx_nse = make_row("FUTIDX", "NSE", "NIFTY", 20260129, 0, "");
+        let fut_idx_bse = make_row("FUTIDX", "BSE", "SENSEX", 20260129, 0, "");
+        let fut_stk = make_row("FUTSTK", "NSE", "BAJAJ-AUTO", 20260129, 0, "");
+        let opt_idx = make_row("OPTIDX", "NSE", "NIFTY", 20260925, 2_450_000, "CE");
+        let opt_stk = make_row("OPTSTK", "NSE", "RELIANCE", 20260625, 2_800_000, "PE");
+
+        assert_eq!(row_contract_label(&fut_idx_nse), "NIFTY-29Jan2026-FUT");
+        assert_eq!(row_contract_label(&fut_idx_bse), "SENSEX-29Jan2026-FUT");
+        assert_eq!(row_contract_label(&fut_stk), "BAJAJ-AUTO-29Jan2026-FUT");
+        assert_eq!(
+            row_contract_label(&opt_idx),
+            contract_label("NIFTY", 20260925, 2_450_000, "CE")
+        );
+        assert_eq!(
+            row_contract_label(&opt_stk),
+            contract_label("RELIANCE", 20260625, 2_800_000, "PE")
         );
     }
 }

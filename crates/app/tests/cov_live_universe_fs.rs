@@ -525,8 +525,10 @@ async fn test_live_universe_resolve_index_rows_missing_a_seed_are_named() {
     let _serial = SERIAL.lock().await;
     let sb = Sandbox::new("seed-missing");
     reset_widen_state();
-    // The master carries NIFTY and an extra index but not BANKNIFTY or
-    // INDIA VIX (by id or name). SENSEX is BSE and dropped quietly.
+    // The master carries NIFTY and an extra index but not BANKNIFTY, SENSEX, or
+    // INDIA VIX (by id or name). Since Wave 46 (2026-12-27), SENSEX (51) is
+    // kept under D8 alongside NSE seeds when omitted from a stale/pre-Wave-46
+    // artifact.
     let mut rows = vec![(13u64, 0u8, "NIFTY"), (999, 0, "NIFTY NEXT 50")];
     rows.extend(stocks(2));
     sb.write(&mapping_artifact_path(TODAY), &artifact(&rows));
@@ -535,13 +537,43 @@ async fn test_live_universe_resolve_index_rows_missing_a_seed_are_named() {
     let ids: Vec<u64> = out.iter().map(|i| i.security_id).collect();
     assert!(ids.contains(&25), "BANKNIFTY kept on its fixed id: {ids:?}");
     assert!(ids.contains(&999), "the master's own index is subscribed");
-    assert!(!ids.contains(&51), "the BSE seed is dropped by the swap");
+    assert!(
+        ids.contains(&51),
+        "SENSEX kept on its fixed id when missing from master: {ids:?}"
+    );
     let logs = cap.text();
     assert!(
         logs.contains("source=\"index_seed_missing_from_master\""),
         "{logs}"
     );
     assert!(logs.contains("BANKNIFTY"), "{logs}");
+    assert!(logs.contains("SENSEX"), "{logs}");
+
+    // When the master carries all 4 seeds including SENSEX (51 / "SENSEX"),
+    // every seed matches cleanly with no missing-seed error logged.
+    let mut complete_rows = vec![
+        (13u64, 0u8, "NIFTY"),
+        (25, 0, "BANKNIFTY"),
+        (51, 0, "SENSEX"),
+        (21, 0, "INDIA VIX"),
+        (999, 0, "NIFTY NEXT 50"),
+    ];
+    complete_rows.extend(stocks(2));
+    sb.write(&mapping_artifact_path(TODAY), &artifact(&complete_rows));
+    let (cap2, _g2) = capture_logs();
+    let out2 = resolve_live_universe(&master_cfg(), index_universe(), TODAY, 25_000, false);
+    let ids2: Vec<u64> = out2.iter().map(|i| i.security_id).collect();
+    assert!(
+        ids2.contains(&51),
+        "SENSEX subscribed from master: {ids2:?}"
+    );
+    assert!(
+        !cap2
+            .text()
+            .contains("source=\"index_seed_missing_from_master\""),
+        "no missing-seed error when SENSEX and NSE seeds are all in master: {}",
+        cap2.text()
+    );
 }
 
 #[tokio::test]

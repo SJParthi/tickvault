@@ -94,6 +94,71 @@ pub const CAS_RESERVED_SLOTS: usize = 400;
 /// NIFTY 50 (13), INDIA VIX (21), BANKNIFTY (25), FINNIFTY (27), MIDCPNIFTY (442).
 const CORE_NSE_INDEX_IDS: [u64; 5] = [13, 21, 25, 27, 442];
 
+/// BSE-only `IDX_I` security IDs that MUST NEVER be sent in an NSE Closing
+/// Auction Session (`RequestCode 23`) subscribe payload: SENSEX (`51`, matching
+/// `tickvault_common::constants::SPOT_1M_REST_INDICES`).
+///
+/// SEBI CAS 2.0 is an NSE-only session (`15:30:00`–`15:40:00 IST`). Sending a
+/// BSE `IDX_I` security ID in NSE CAS `RequestCode 23` risks a Dhan `813`
+/// (`Invalid SecurityId`) or `814` (`Invalid Request`) disconnect, which trips
+/// the day's NSE CAS circuit breaker for all NSE instruments.
+pub const BSE_ONLY_INDEX_IDS: [u64; 1] =
+    [tickvault_common::constants::BSE_SENSEX_INDEX_SECURITY_ID];
+
+const _: () = assert!(
+    BSE_ONLY_INDEX_IDS[0] == tickvault_common::constants::BSE_ONLY_INDEX_IDS[0],
+    "app BSE_ONLY_INDEX_IDS must match tickvault_common::constants::BSE_ONLY_INDEX_IDS"
+);
+
+/// Lock-free set of dynamically discovered BSE-only `IDX_I` security IDs
+/// parsed from `"BSE_INDEX"` rows in today's mapping artifact (protects NSE
+/// CAS even if Dhan renumbers SENSEX from `51`). Keyed by composite
+/// `(ExchangeSegment, u64)` (I-P1-11). O(1) lookup, pre-sized.
+static DYNAMIC_BSE_ONLY_INDEX_IDS: LazyLock<ArcSwap<HashSet<(ExchangeSegment, u64)>>> =
+    LazyLock::new(|| ArcSwap::from_pointee(HashSet::new()));
+
+/// Publishes dynamic BSE-only `IDX_I` security IDs from `dhan_live_universe`
+/// so NSE CAS `RequestCode 23` excludes them alongside static
+/// [`BSE_ONLY_INDEX_IDS`]. Filters out zero IDs. Cold path, O(ids).
+pub(crate) fn set_bse_only_index_ids(ids: &[u64]) {
+    let mut set = HashSet::with_capacity(ids.len());
+    for &id in ids {
+        if id != 0 {
+            set.insert((ExchangeSegment::IdxI, id));
+        }
+    }
+    DYNAMIC_BSE_ONLY_INDEX_IDS.store(Arc::new(set));
+}
+
+/// True iff `inst` is an NSE-eligible `IDX_I` index for CAS `RequestCode 23`
+/// (i.e. `ExchangeSegment::IdxI`, non-zero ID, not in static
+/// [`BSE_ONLY_INDEX_IDS`], and not in `dynamic_bse`). O(1).
+#[must_use]
+fn is_nse_cas_eligible_index_with(
+    inst: SubscribeInstrument,
+    dynamic_bse: &HashSet<(ExchangeSegment, u64)>,
+) -> bool {
+    if !matches!(inst.segment, ExchangeSegment::IdxI) || inst.security_id == 0 {
+        return false;
+    }
+    if BSE_ONLY_INDEX_IDS.contains(&inst.security_id) {
+        return false;
+    }
+    // O(1) EXEMPT: HashSet::contains on cold CAS universe publish / 15:30 cohort build
+    !dynamic_bse.contains(&(inst.segment, inst.security_id))
+}
+
+/// True iff `inst` is eligible for NSE CAS `RequestCode 23`: an NSE-eligible
+/// `IDX_I` index or a non-zero `NSE_EQ` cash equity. O(1).
+#[must_use]
+fn is_nse_cas_eligible_with(
+    inst: SubscribeInstrument,
+    dynamic_bse: &HashSet<(ExchangeSegment, u64)>,
+) -> bool {
+    is_nse_cas_eligible_index_with(inst, dynamic_bse)
+        || (matches!(inst.segment, ExchangeSegment::NseEquity) && inst.security_id != 0)
+}
+
 /// Regular-day CAS subscribe time: `15:30:00 IST` (strictly after `15:29:59`
 /// cash continuous trading closes, 60 s before NSE CAS order entry opens at `15:31:00`).
 pub const CAS_SUBSCRIBE_SOD_IST: u32 = CAS_WINDOW_OPEN_SECS_OF_DAY_IST;
@@ -338,13 +403,12 @@ pub(crate) fn publish_live_cas_universe(instruments: &[SubscribeInstrument]) {
     if instruments.is_empty() {
         return;
     }
+    let dynamic_bse = DYNAMIC_BSE_ONLY_INDEX_IDS.load();
     let mut seen: HashSet<(ExchangeSegment, u64)> = HashSet::with_capacity(instruments.len());
     let mut eligible = Vec::with_capacity(instruments.len());
     for &inst in instruments {
-        if matches!(
-            inst.segment,
-            ExchangeSegment::IdxI | ExchangeSegment::NseEquity
-        ) && seen.insert((inst.segment, inst.security_id))
+        if is_nse_cas_eligible_with(inst, &dynamic_bse)
+            && seen.insert((inst.segment, inst.security_id))
         {
             eligible.push(inst);
         }
@@ -428,7 +492,8 @@ pub struct CasCohortSelection {
 /// 1. Core NSE `IDX_I` indices (`CORE_NSE_INDEX_IDS`).
 /// 2. All `NSE_EQ` F&O underlyings (100% of SEBI CAS 2.0 Phase-1 equities —
 ///    never truncated by alphabetical NTM ordering).
-/// 3. Remaining `IDX_I` indices.
+/// 3. Remaining NSE-eligible `IDX_I` indices (excluding static
+///    [`BSE_ONLY_INDEX_IDS`] and dynamically published `"BSE_INDEX"` IDs).
 /// 4. Remaining `NSE_EQ` equities from `main_feed_instruments`.
 ///
 /// Deduplicates by composite `(ExchangeSegment, u64)` (I-P1-11). O(N).
@@ -438,10 +503,11 @@ pub fn build_cas_cohort_prioritized(
     fno_underlyings: &[SubscribeInstrument],
     max_slots: usize,
 ) -> CasCohortSelection {
+    let dynamic_bse = DYNAMIC_BSE_ONLY_INDEX_IDS.load();
     let mut fno_set: HashSet<(ExchangeSegment, u64)> =
         HashSet::with_capacity(fno_underlyings.len());
     for &inst in fno_underlyings {
-        if inst.segment == ExchangeSegment::NseEquity {
+        if inst.segment == ExchangeSegment::NseEquity && inst.security_id != 0 {
             fno_set.insert((inst.segment, inst.security_id));
         }
     }
@@ -449,10 +515,7 @@ pub fn build_cas_cohort_prioritized(
     let mut all_eligible_seen: HashSet<(ExchangeSegment, u64)> =
         HashSet::with_capacity(main_feed_instruments.len().saturating_add(fno_set.len()));
     for &inst in main_feed_instruments {
-        if matches!(
-            inst.segment,
-            ExchangeSegment::IdxI | ExchangeSegment::NseEquity
-        ) {
+        if is_nse_cas_eligible_with(inst, &dynamic_bse) {
             all_eligible_seen.insert((inst.segment, inst.security_id));
         }
     }
@@ -471,7 +534,7 @@ pub fn build_cas_cohort_prioritized(
         if out.len() >= max_slots {
             break;
         }
-        if inst.segment == ExchangeSegment::IdxI
+        if is_nse_cas_eligible_index_with(inst, &dynamic_bse)
             && CORE_NSE_INDEX_IDS.contains(&inst.security_id)
             && seen.insert((inst.segment, inst.security_id))
         {
@@ -487,7 +550,10 @@ pub fn build_cas_cohort_prioritized(
         }
         let key = (inst.segment, inst.security_id);
         // O(1) EXEMPT: HashSet::contains is O(1) on cold 15:30:00 cohort build
-        if inst.segment == ExchangeSegment::NseEquity && fno_set.contains(&key) && seen.insert(key)
+        if inst.segment == ExchangeSegment::NseEquity
+            && inst.security_id != 0
+            && fno_set.contains(&key)
+            && seen.insert(key)
         {
             out.push(inst);
             fno_included = fno_included.saturating_add(1);
@@ -498,6 +564,7 @@ pub fn build_cas_cohort_prioritized(
             break;
         }
         if inst.segment == ExchangeSegment::NseEquity
+            && inst.security_id != 0
             && seen.insert((inst.segment, inst.security_id))
         {
             out.push(inst);
@@ -505,12 +572,14 @@ pub fn build_cas_cohort_prioritized(
         }
     }
 
-    // Tier 3: Remaining IDX_I indices.
+    // Tier 3: Remaining NSE-eligible IDX_I indices (excludes static + dynamic BSE-only IDX_I).
     for &inst in main_feed_instruments {
         if out.len() >= max_slots {
             break;
         }
-        if inst.segment == ExchangeSegment::IdxI && seen.insert((inst.segment, inst.security_id)) {
+        if is_nse_cas_eligible_index_with(inst, &dynamic_bse)
+            && seen.insert((inst.segment, inst.security_id))
+        {
             out.push(inst);
         }
     }
@@ -521,6 +590,7 @@ pub fn build_cas_cohort_prioritized(
             break;
         }
         if inst.segment == ExchangeSegment::NseEquity
+            && inst.security_id != 0
             && seen.insert((inst.segment, inst.security_id))
         {
             out.push(inst);
@@ -2760,6 +2830,200 @@ mod tests {
             i.segment,
             ExchangeSegment::IdxI | ExchangeSegment::NseEquity
         )));
+    }
+
+    fn is_nse_cas_eligible_index(inst: SubscribeInstrument) -> bool {
+        let dynamic_bse = DYNAMIC_BSE_ONLY_INDEX_IDS.load();
+        is_nse_cas_eligible_index_with(inst, &dynamic_bse)
+    }
+
+    fn is_nse_cas_eligible(inst: SubscribeInstrument) -> bool {
+        let dynamic_bse = DYNAMIC_BSE_ONLY_INDEX_IDS.load();
+        is_nse_cas_eligible_with(inst, &dynamic_bse)
+    }
+
+    #[test]
+    fn test_bse_sensex_idx_i_excluded_from_cas_universe_and_cohorts() {
+        let sensex = inst(ExchangeSegment::IdxI, 51);
+        assert_eq!(BSE_ONLY_INDEX_IDS, [51]);
+        assert!(!is_nse_cas_eligible_index(sensex));
+        assert!(!is_nse_cas_eligible(sensex));
+        for id in CORE_NSE_INDEX_IDS {
+            assert!(is_nse_cas_eligible_index(inst(ExchangeSegment::IdxI, id)));
+        }
+        assert!(is_nse_cas_eligible_index(inst(ExchangeSegment::IdxI, 500)));
+        // Composite identity: security_id 51 on NSE_EQ is NOT a BSE index.
+        assert!(is_nse_cas_eligible(inst(ExchangeSegment::NseEquity, 51)));
+
+        let mut universe = vec![
+            sensex,
+            inst(ExchangeSegment::IdxI, 500),
+            inst(ExchangeSegment::NseEquity, 1333),
+            inst(ExchangeSegment::NseEquity, 2885),
+            inst(ExchangeSegment::NseFno, 99_999),
+            inst(ExchangeSegment::BseFno, 88_888),
+        ];
+        for id in CORE_NSE_INDEX_IDS {
+            universe.push(inst(ExchangeSegment::IdxI, id));
+        }
+        let fno = vec![inst(ExchangeSegment::NseEquity, 2885)];
+
+        // 1) publish_live_cas_universe excludes (51, IdxI) from stored universe and stats.
+        {
+            let _lock = CAS_APP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_universe = live_cas_universe();
+            let prev_snap = cas_live_snapshot();
+            publish_live_cas_universe(&universe);
+            let live = live_cas_universe();
+            assert!(
+                !live.contains(&sensex),
+                "BSE SENSEX (51, IDX_I) must never enter LIVE_CAS_UNIVERSE"
+            );
+            assert_eq!(
+                live.len(),
+                8,
+                "5 core NSE indices + 1 other NSE IDX_I + 2 NSE_EQ = 8"
+            );
+            assert_eq!(cas_live_snapshot().cohort_universe_len, 8);
+            for id in CORE_NSE_INDEX_IDS {
+                assert!(live.contains(&inst(ExchangeSegment::IdxI, id)));
+            }
+            assert!(live.contains(&inst(ExchangeSegment::IdxI, 500)));
+            assert!(live.contains(&inst(ExchangeSegment::NseEquity, 1333)));
+            assert!(live.contains(&inst(ExchangeSegment::NseEquity, 2885)));
+            LIVE_CAS_UNIVERSE.store(prev_universe);
+            set_cas_cohort_stats(
+                prev_snap.cohort_universe_len,
+                prev_snap.cohort_fno_count,
+                prev_snap.cohort_truncated_count,
+            );
+        }
+
+        // 2) build_cas_cohort_prioritized never counts or selects (51, IdxI).
+        let sel = build_cas_cohort_prioritized(&universe, &fno, CAS_RESERVED_SLOTS);
+        assert!(
+            !sel.instruments.contains(&sensex),
+            "BSE SENSEX (51, IDX_I) must never be selected in prioritized CAS cohort"
+        );
+        assert_eq!(sel.universe_eligible, 8);
+        assert_eq!(sel.instruments.len(), 8);
+        assert_eq!(sel.fno_included, 1);
+        assert_eq!(sel.truncated, 0);
+        for id in CORE_NSE_INDEX_IDS {
+            assert!(sel.instruments.contains(&inst(ExchangeSegment::IdxI, id)));
+        }
+        assert!(sel.instruments.contains(&inst(ExchangeSegment::IdxI, 500)));
+        assert!(
+            sel.instruments
+                .contains(&inst(ExchangeSegment::NseEquity, 1333))
+        );
+        assert!(
+            sel.instruments
+                .contains(&inst(ExchangeSegment::NseEquity, 2885))
+        );
+
+        // Tight slot budget: truncation math still ignores (51, IdxI).
+        let tight = build_cas_cohort_prioritized(&universe, &fno, 6);
+        assert!(!tight.instruments.contains(&sensex));
+        assert_eq!(tight.universe_eligible, 8);
+        assert_eq!(tight.instruments.len(), 6);
+        assert_eq!(tight.truncated, 2);
+
+        // 3) build_cas_cohort delegates cleanly and excludes (51, IdxI).
+        let basic = build_cas_cohort(&universe);
+        assert!(
+            !basic.contains(&sensex),
+            "BSE SENSEX (51, IDX_I) must never enter build_cas_cohort output"
+        );
+        assert_eq!(basic.len(), 8);
+        for id in CORE_NSE_INDEX_IDS {
+            assert!(basic.contains(&inst(ExchangeSegment::IdxI, id)));
+        }
+        assert!(basic.contains(&inst(ExchangeSegment::IdxI, 500)));
+        assert!(basic.contains(&inst(ExchangeSegment::NseEquity, 1333)));
+        assert!(basic.contains(&inst(ExchangeSegment::NseEquity, 2885)));
+    }
+
+    #[test]
+    fn test_set_bse_only_index_ids_excludes_renumbered_sensex() {
+        let _lock = CAS_APP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_bse = DYNAMIC_BSE_ONLY_INDEX_IDS.load_full();
+        let prev_universe = live_cas_universe();
+        let prev_snap = cas_live_snapshot();
+
+        struct RestoreGuard {
+            prev_bse: Arc<HashSet<(ExchangeSegment, u64)>>,
+            prev_universe: Arc<Vec<SubscribeInstrument>>,
+            prev_snap: CasLiveSnapshot,
+        }
+        impl Drop for RestoreGuard {
+            fn drop(&mut self) {
+                DYNAMIC_BSE_ONLY_INDEX_IDS.store(Arc::clone(&self.prev_bse));
+                LIVE_CAS_UNIVERSE.store(Arc::clone(&self.prev_universe));
+                set_cas_cohort_stats(
+                    self.prev_snap.cohort_universe_len,
+                    self.prev_snap.cohort_fno_count,
+                    self.prev_snap.cohort_truncated_count,
+                );
+            }
+        }
+        let _restore = RestoreGuard {
+            prev_bse,
+            prev_universe,
+            prev_snap,
+        };
+
+        let renumbered_sensex = inst(ExchangeSegment::IdxI, 9_051);
+        let static_sensex = inst(ExchangeSegment::IdxI, 51);
+        let nifty = inst(ExchangeSegment::IdxI, 13);
+        let eq_9051 = inst(ExchangeSegment::NseEquity, 9_051);
+        let reliance = inst(ExchangeSegment::NseEquity, 2_885);
+
+        // Publish a dynamically renumbered BSE SENSEX ID (9_051) plus a zero sentinel.
+        set_bse_only_index_ids(&[9_051, 0]);
+        assert!(!is_nse_cas_eligible_index(renumbered_sensex));
+        assert!(!is_nse_cas_eligible(renumbered_sensex));
+        assert!(!is_nse_cas_eligible_index(static_sensex));
+        assert!(is_nse_cas_eligible_index(nifty));
+        // Composite identity: (9_051, NSE_EQ) is NOT a BSE index.
+        assert!(is_nse_cas_eligible(eq_9051));
+
+        let universe = vec![
+            renumbered_sensex,
+            static_sensex,
+            inst(ExchangeSegment::IdxI, 0),
+            nifty,
+            eq_9051,
+            reliance,
+        ];
+        let fno = vec![reliance];
+
+        publish_live_cas_universe(&universe);
+        let live = live_cas_universe();
+        assert!(!live.contains(&renumbered_sensex));
+        assert!(!live.contains(&static_sensex));
+        assert!(!live.contains(&inst(ExchangeSegment::IdxI, 0)));
+        assert_eq!(live.len(), 3);
+        assert!(live.contains(&nifty));
+        assert!(live.contains(&eq_9051));
+        assert!(live.contains(&reliance));
+        assert_eq!(cas_live_snapshot().cohort_universe_len, 3);
+
+        let sel = build_cas_cohort_prioritized(&universe, &fno, CAS_RESERVED_SLOTS);
+        assert!(!sel.instruments.contains(&renumbered_sensex));
+        assert!(!sel.instruments.contains(&static_sensex));
+        assert_eq!(sel.universe_eligible, 3);
+        assert_eq!(sel.instruments.len(), 3);
+        assert_eq!(sel.fno_included, 1);
+        assert_eq!(sel.truncated, 0);
+        assert!(sel.instruments.contains(&nifty));
+        assert!(sel.instruments.contains(&eq_9051));
+        assert!(sel.instruments.contains(&reliance));
+
+        // Clearing the dynamic set re-enables 9_051 while static 51 stays excluded.
+        set_bse_only_index_ids(&[]);
+        assert!(is_nse_cas_eligible_index(renumbered_sensex));
+        assert!(!is_nse_cas_eligible_index(static_sensex));
     }
 
     #[test]

@@ -118,10 +118,64 @@ fn is_chain_row(row: &ContractRow, index: &str) -> bool {
     row.c == "OPTIDX" && row.x == "NSE" && row.u == index
 }
 
+/// Returns `true` when `s` contains `"NSETEST"` (ASCII case-insensitive).
+fn contains_nsetest(s: &str) -> bool {
+    const NEEDLE: &[u8] = b"NSETEST";
+    s.as_bytes()
+        .windows(NEEDLE.len())
+        .any(|w| w.eq_ignore_ascii_case(NEEDLE))
+}
+
+/// Whether `r` is an authorized BSE `SENSEX` index future row.
+fn is_sensex_future_row(r: &ContractRow) -> bool {
+    r.i != 0 && r.x == "BSE" && r.c == "FUTIDX" && r.u.trim() == "SENSEX"
+}
+
+/// Whether `r` is an authorized NSE index future (`FUTIDX`) row
+/// (non-zero id, non-blank underlying, excluding vendor `NSETEST` rows).
+fn is_nse_index_future_row(r: &ContractRow) -> bool {
+    let u = r.u.trim();
+    r.i != 0 && r.x == "NSE" && r.c == "FUTIDX" && !u.is_empty() && !contains_nsetest(u)
+}
+
+/// Whether `r` is an operator-authorized futures contract row: NSE index/stock
+/// futures (non-zero id, non-blank underlying, excluding vendor `NSETEST` rows)
+/// or BSE `SENSEX` index futures.
+fn is_authorized_future_row(r: &ContractRow) -> bool {
+    let u = r.u.trim();
+    (r.i != 0
+        && r.x == "NSE"
+        && (r.c == "FUTIDX" || r.c == "FUTSTK")
+        && !u.is_empty()
+        && !contains_nsetest(u))
+        || is_sensex_future_row(r)
+}
+
 /// Live contracts in the full option chain of `index`.
 fn chain_len(rows: &[ContractRow], index: &str, today_ymd: u32) -> usize {
     rows.iter()
         .filter(|r| r.e >= today_ymd && is_chain_row(r, index))
+        .count()
+}
+
+/// Live authorized futures contracts in `rows`.
+fn live_future_count(rows: &[ContractRow], today_ymd: u32) -> usize {
+    rows.iter()
+        .filter(|r| r.e >= today_ymd && is_authorized_future_row(r))
+        .count()
+}
+
+/// Live authorized NSE index futures (`FUTIDX`) contracts in `rows`.
+fn live_nse_index_future_count(rows: &[ContractRow], today_ymd: u32) -> usize {
+    rows.iter()
+        .filter(|r| r.e >= today_ymd && is_nse_index_future_row(r))
+        .count()
+}
+
+/// Live BSE `SENSEX` index futures contracts in `rows`.
+fn live_sensex_future_count(rows: &[ContractRow], today_ymd: u32) -> usize {
+    rows.iter()
+        .filter(|r| r.e >= today_ymd && is_sensex_future_row(r))
         .count()
 }
 
@@ -134,50 +188,122 @@ fn read_live(dir: &Path, day: &str, today_ymd: u32) -> Option<Vec<ContractRow>> 
     (!rows.is_empty()).then_some(rows)
 }
 
-/// The newest earlier day holding both index chains, else the newest that
-/// reads. Normally one file read; at most [`ARTIFACT_RETENTION_DAYS`].
+/// The newest earlier day selected by completeness preference (normally one
+/// file read on a healthy day; at most [`ARTIFACT_RETENTION_DAYS`]):
+/// 1. Both index option chains (`NIFTY` & `BANKNIFTY`) + live NSE index futures
+///    + live BSE `SENSEX` futures (returned immediately).
+/// 2. Both index option chains + live futures + live BSE `SENSEX` futures.
+/// 3. Both index option chains + live futures.
+/// 4. Both index option chains (backward compatibility with pre-Wave-46
+///    options-only files).
+/// 5. Newest readable live file.
 fn last_good(dir: &Path, date: &str, today_ymd: u32) -> Option<(String, Vec<ContractRow>)> {
+    let mut with_chains_and_sensex_futures = None;
+    let mut with_chains_and_futures = None;
+    let mut with_chains = None;
     let mut newest = None;
     for day in earlier_ist_dates(date, ARTIFACT_RETENTION_DAYS) {
         let Some(rows) = read_live(dir, &day, today_ymd) else {
             continue;
         };
-        if FULL_CHAIN_INDEX_UNDERLYINGS
+        let has_chains = FULL_CHAIN_INDEX_UNDERLYINGS
             .iter()
-            .all(|index| chain_len(&rows, index, today_ymd) > 0)
-        {
-            return Some((day, rows));
+            .all(|index| chain_len(&rows, index, today_ymd) > 0);
+        if has_chains {
+            let has_futures = live_future_count(&rows, today_ymd) > 0;
+            let has_nse_idx_futures = live_nse_index_future_count(&rows, today_ymd) > 0;
+            let has_sensex_futures = live_sensex_future_count(&rows, today_ymd) > 0;
+            if has_futures && has_nse_idx_futures && has_sensex_futures {
+                return Some((day, rows));
+            }
+            if has_futures && has_sensex_futures {
+                with_chains_and_sensex_futures.get_or_insert((day, rows));
+            } else if has_futures {
+                with_chains_and_futures.get_or_insert((day, rows));
+            } else {
+                with_chains.get_or_insert((day, rows));
+            }
+        } else {
+            newest.get_or_insert((day, rows));
         }
-        newest.get_or_insert((day, rows));
     }
-    newest
+    with_chains_and_sensex_futures
+        .or(with_chains_and_futures)
+        .or(with_chains)
+        .or(newest)
 }
 
 /// What a contract is, without its id and lot.
 fn terms(r: &ContractRow) -> (&str, &str, &str, u32, i64, &str) {
-    (&r.x, &r.c, &r.u, r.e, r.s, &r.l)
+    (&r.x, &r.c, r.u.trim(), r.e, r.s, &r.l)
+}
+
+/// Which missing subsets of an earlier day's live rows should be backfilled
+/// into today's contract file.
+#[derive(Clone, Copy)]
+struct CompletionScope<'a> {
+    cut: bool,
+    lost_chains: &'a [&'a str],
+    futures_cut: bool,
+    nse_index_futures_cut: bool,
+    sensex_futures_cut: bool,
+}
+
+impl CompletionScope<'_> {
+    fn matches(self, row: &ContractRow) -> bool {
+        self.cut
+            || self
+                .lost_chains
+                .iter()
+                .any(|index| is_chain_row(row, index))
+            || (self.futures_cut && is_authorized_future_row(row))
+            || (self.nse_index_futures_cut && is_nse_index_future_row(row))
+            || (self.sensex_futures_cut && is_sensex_future_row(row))
+    }
 }
 
 /// The rows of `earlier` to add to `fresh`: all of them when the file is
-/// `cut`, else those of the `lost` chains, and never one whose id (with its
-/// exchange) or terms today's file already holds. O(rows of both).
+/// `cut`, else those matching lost index option chains and/or cut futures sets,
+/// and never one whose id (with its exchange) or terms today's file already
+/// holds. Cold path, O(rows of both).
+fn rows_to_add_for(
+    fresh: &[ContractRow],
+    earlier: Vec<ContractRow>,
+    scope: CompletionScope<'_>,
+) -> Vec<ContractRow> {
+    let ids: HashSet<(u64, &str)> = fresh.iter().map(|r| (r.i, r.x.as_str())).collect();
+    let held: HashSet<_> = fresh.iter().map(terms).collect();
+    earlier
+        .into_iter()
+        .filter(|r| scope.matches(r))
+        .filter(|r| !ids.contains(&(r.i, r.x.as_str())) && !held.contains(&terms(r)))
+        .collect()
+}
+
+/// Test-facing 4-arg wrapper preserved for `contracts_last_good_tests.rs`.
+#[cfg(test)]
 fn rows_to_add(
     fresh: &[ContractRow],
     earlier: Vec<ContractRow>,
     cut: bool,
     lost: &[&str],
 ) -> Vec<ContractRow> {
-    let ids: HashSet<(u64, &str)> = fresh.iter().map(|r| (r.i, r.x.as_str())).collect();
-    let held: HashSet<_> = fresh.iter().map(terms).collect();
-    earlier
-        .into_iter()
-        .filter(|r| cut || lost.iter().any(|index| is_chain_row(r, index)))
-        .filter(|r| !ids.contains(&(r.i, r.x.as_str())) && !held.contains(&terms(r)))
-        .collect()
+    rows_to_add_for(
+        fresh,
+        earlier,
+        CompletionScope {
+            cut,
+            lost_chains: lost,
+            futures_cut: false,
+            nse_index_futures_cut: false,
+            sensex_futures_cut: false,
+        },
+    )
 }
 
 /// Today's contracts, completed from the last good day in `dir` when `fresh`
-/// is badly cut or lacks an index chain; the note says what was done.
+/// is badly cut, lacks an index chain, or loses live futures / NSE index
+/// futures / BSE SENSEX futures; the note says what was done.
 fn complete_from_last_good(
     dir: &Path,
     date: &str,
@@ -199,16 +325,32 @@ fn complete_from_last_good(
             )
         })
         .collect();
-    if !cut && lost.is_empty() {
+    let fresh_futures = live_future_count(&fresh, today);
+    let earlier_futures = live_future_count(&earlier, today);
+    let futures_cut = is_cut(fresh_futures, earlier_futures);
+    let fresh_nse_idx_futures = live_nse_index_future_count(&fresh, today);
+    let earlier_nse_idx_futures = live_nse_index_future_count(&earlier, today);
+    let nse_index_futures_cut = is_cut(fresh_nse_idx_futures, earlier_nse_idx_futures);
+    let fresh_sensex_futures = live_sensex_future_count(&fresh, today);
+    let earlier_sensex_futures = live_sensex_future_count(&earlier, today);
+    let sensex_futures_cut = is_cut(fresh_sensex_futures, earlier_sensex_futures);
+    if !cut && lost.is_empty() && !futures_cut && !nse_index_futures_cut && !sensex_futures_cut {
         return (fresh, None);
     }
+    let scope = CompletionScope {
+        cut,
+        lost_chains: &lost,
+        futures_cut,
+        nse_index_futures_cut,
+        sensex_futures_cut,
+    };
     // What an earlier build wrote today goes in first: only that file holds
     // the contracts listed today. The last good day fills what is left.
     let came = fresh.len();
     let own = read_live(dir, date, today).unwrap_or_default();
-    let from_today = rows_to_add(&fresh, own, cut, &lost);
+    let from_today = rows_to_add_for(&fresh, own, scope);
     fresh.extend(from_today);
-    let from_earlier = rows_to_add(&fresh, earlier, cut, &lost);
+    let from_earlier = rows_to_add_for(&fresh, earlier, scope);
     fresh.extend(from_earlier);
     let added = fresh.len() - came;
     if added == 0 {
@@ -219,7 +361,29 @@ fn complete_from_last_good(
     } else if cut {
         format!("today's file holds {received} live contracts, the last good one {before}")
     } else {
-        format!("the option chain of {} is missing or cut", lost.join(", "))
+        let mut parts: Vec<String> = Vec::new();
+        if !lost.is_empty() {
+            parts.push(format!(
+                "the option chain of {} is missing or cut",
+                lost.join(", ")
+            ));
+        }
+        if futures_cut {
+            parts.push(format!(
+                "live futures cut ({fresh_futures} vs {earlier_futures} last good)"
+            ));
+        }
+        if nse_index_futures_cut {
+            parts.push(format!(
+                "NSE index futures cut ({fresh_nse_idx_futures} vs {earlier_nse_idx_futures} last good)"
+            ));
+        }
+        if sensex_futures_cut {
+            parts.push(format!(
+                "BSE SENSEX futures missing or cut ({fresh_sensex_futures} vs {earlier_sensex_futures} last good)"
+            ));
+        }
+        parts.join("; ")
     };
     let note = CompletedNote {
         bytes: 0,
@@ -419,5 +583,512 @@ mod wave42_tests {
         serde_json::to_writer(&mut counter, &rows).expect("serialize");
         let expected = u64::try_from(serde_json::to_vec(&rows).expect("vec").len()).expect("len");
         assert_eq!(counter.0, expected);
+    }
+}
+
+#[cfg(test)]
+mod wave46_tests {
+    use super::*;
+
+    const TODAY: &str = "2026-12-24";
+    const YESTERDAY: &str = "2026-12-23";
+    const LIVE: u32 = 20_261_231;
+    const EXPIRED: u32 = 20_261_223;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "tv-contracts-last-good-w46-{tag}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            Self(dir)
+        }
+
+        fn put(&self, day: &str, rows: &[ContractRow]) {
+            write_contract_artifact_in(&self.0, day, rows).expect("written");
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn option_chain(name: &str, first: u64, n: u64, expiry: u32) -> Vec<ContractRow> {
+        (0..n)
+            .map(|k| ContractRow {
+                i: first + k,
+                x: "NSE".to_owned(),
+                c: "OPTIDX".to_owned(),
+                e: expiry,
+                s: 2_000_000 + i64::try_from(k).expect("small") * 5_000,
+                l: "CE".to_owned(),
+                u: name.to_owned(),
+                z: 75,
+            })
+            .collect()
+    }
+
+    fn future_row(id: u64, exch: &str, class: &str, underlying: &str, expiry: u32) -> ContractRow {
+        ContractRow {
+            i: id,
+            x: exch.to_owned(),
+            c: class.to_owned(),
+            e: expiry,
+            s: 0,
+            l: String::new(),
+            u: underlying.to_owned(),
+            z: 20,
+        }
+    }
+
+    fn base_chains() -> Vec<ContractRow> {
+        [
+            option_chain("NIFTY", 1_000, 40, LIVE),
+            option_chain("BANKNIFTY", 2_000, 40, LIVE),
+        ]
+        .concat()
+    }
+
+    fn nse_live_futures() -> Vec<ContractRow> {
+        let specs = [
+            ("FUTIDX", "NIFTY", 20_261_231),
+            ("FUTIDX", "BANKNIFTY", 20_261_231),
+            ("FUTSTK", "RELIANCE", 20_261_231),
+            ("FUTSTK", "TCS", 20_261_231),
+            ("FUTSTK", "INFY", 20_261_231),
+            ("FUTSTK", "HDFCBANK", 20_261_231),
+            ("FUTSTK", "ICICIBANK", 20_261_231),
+            ("FUTSTK", "SBIN", 20_261_231),
+            ("FUTSTK", "LT", 20_261_231),
+            ("FUTSTK", "ITC", 20_261_231),
+        ];
+        specs
+            .into_iter()
+            .enumerate()
+            .map(|(k, (class, underlying, expiry))| {
+                future_row(
+                    30_000 + u64::try_from(k).expect("small"),
+                    "NSE",
+                    class,
+                    underlying,
+                    expiry,
+                )
+            })
+            .collect()
+    }
+
+    fn sensex_live_futures() -> Vec<ContractRow> {
+        [20_261_231_u32, 20_270_128, 20_270_225]
+            .into_iter()
+            .enumerate()
+            .map(|(k, expiry)| {
+                future_row(
+                    40_000 + u64::try_from(k).expect("small"),
+                    "BSE",
+                    "FUTIDX",
+                    "SENSEX",
+                    expiry,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_wave46_future_row_predicates_enforce_authorized_scope() {
+        assert!(is_authorized_future_row(&future_row(
+            1, "NSE", "FUTIDX", "NIFTY", LIVE
+        )));
+        assert!(is_nse_index_future_row(&future_row(
+            1, "NSE", "FUTIDX", "NIFTY", LIVE
+        )));
+        assert!(is_authorized_future_row(&future_row(
+            2, "NSE", "FUTSTK", "RELIANCE", LIVE
+        )));
+        assert!(!is_nse_index_future_row(&future_row(
+            2, "NSE", "FUTSTK", "RELIANCE", LIVE
+        )));
+        assert!(!is_authorized_future_row(&future_row(
+            3,
+            "NSE",
+            "FUTSTK",
+            "011NSETEST",
+            LIVE
+        )));
+        assert!(!is_authorized_future_row(&future_row(
+            3,
+            "NSE",
+            "FUTSTK",
+            "011nsetest",
+            LIVE
+        )));
+        assert!(!is_nse_index_future_row(&future_row(
+            3, "NSE", "FUTIDX", "NseTest", LIVE
+        )));
+        assert!(is_sensex_future_row(&future_row(
+            4, "BSE", "FUTIDX", " SENSEX ", LIVE
+        )));
+        assert!(!is_nse_index_future_row(&future_row(
+            4, "BSE", "FUTIDX", "SENSEX", LIVE
+        )));
+        assert!(is_authorized_future_row(&future_row(
+            4, "BSE", "FUTIDX", "SENSEX", LIVE
+        )));
+        assert!(!is_sensex_future_row(&future_row(
+            5, "BSE", "FUTIDX", "BANKEX", LIVE
+        )));
+        assert!(!is_authorized_future_row(&future_row(
+            5, "BSE", "FUTIDX", "BANKEX", LIVE
+        )));
+        assert!(!is_authorized_future_row(&future_row(
+            6, "BSE", "FUTSTK", "RELIANCE", LIVE
+        )));
+        assert!(!is_authorized_future_row(&future_row(
+            7, "NSE", "OPTIDX", "NIFTY", LIVE
+        )));
+        // Zero security_id and blank underlyings must be rejected.
+        assert!(!is_authorized_future_row(&future_row(
+            0, "NSE", "FUTIDX", "NIFTY", LIVE
+        )));
+        assert!(!is_nse_index_future_row(&future_row(
+            0, "NSE", "FUTIDX", "NIFTY", LIVE
+        )));
+        assert!(!is_sensex_future_row(&future_row(
+            0, "BSE", "FUTIDX", "SENSEX", LIVE
+        )));
+        assert!(!is_authorized_future_row(&future_row(
+            0, "BSE", "FUTIDX", "SENSEX", LIVE
+        )));
+        assert!(!is_authorized_future_row(&future_row(
+            8, "NSE", "FUTIDX", "   ", LIVE
+        )));
+        assert!(!is_nse_index_future_row(&future_row(
+            8, "NSE", "FUTIDX", "", LIVE
+        )));
+        assert!(!is_authorized_future_row(&future_row(
+            9, "NSE", "FUTSTK", " \t ", LIVE
+        )));
+    }
+
+    #[test]
+    fn test_wave46_dropped_nse_futures_restored_without_reviving_expired() {
+        let dir = TempDir::new("nse-fut");
+        let mut yesterday = base_chains();
+        yesterday.extend(nse_live_futures());
+        yesterday.push(future_row(39_001, "NSE", "FUTIDX", "NIFTY", EXPIRED));
+        yesterday.push(future_row(39_002, "NSE", "FUTSTK", "RELIANCE", EXPIRED));
+        yesterday.push(future_row(39_003, "NSE", "FUTSTK", "011NSETEST", LIVE));
+        dir.put(YESTERDAY, &yesterday);
+
+        // Today keeps both full option chains intact (not a whole-file cut),
+        // but drops 8 of 10 live NSE futures -> futures_cut triggers.
+        let mut fresh = base_chains();
+        fresh.extend(nse_live_futures().into_iter().take(2));
+
+        let (rows, note) = complete_from_last_good(&dir.0, TODAY, fresh);
+        let note = note.expect("dropped NSE futures must trigger last-good completion");
+        assert_eq!(note.from_day, YESTERDAY);
+        assert_eq!(note.added, 8);
+        assert!(note.why.contains("live futures cut"), "{}", note.why);
+        assert_eq!(live_future_count(&rows, day_key(TODAY)), 10);
+        assert!(
+            !rows.iter().any(|r| r.e < day_key(TODAY)),
+            "expired futures must never be resurrected"
+        );
+        assert!(
+            !rows.iter().any(|r| r.u.contains("NSETEST")),
+            "unauthorized NSETEST futures must never be backfilled"
+        );
+    }
+
+    #[test]
+    fn test_wave46_dropped_bse_sensex_futures_restored_when_nse_chains_intact() {
+        let dir = TempDir::new("sensex-fut");
+        let mut yesterday = base_chains();
+        yesterday.extend(nse_live_futures());
+        yesterday.extend(sensex_live_futures());
+        yesterday.push(future_row(49_001, "BSE", "FUTIDX", "SENSEX", EXPIRED));
+        yesterday.push(future_row(49_002, "BSE", "FUTIDX", "BANKEX", LIVE));
+        dir.put(YESTERDAY, &yesterday);
+
+        // Today keeps ALL NSE option chains AND ALL 10 NSE futures intact
+        // (10 * 2 >= 13 so overall `futures_cut` is false), but loses all 3
+        // BSE SENSEX futures -> `sensex_futures_cut` must still trigger.
+        let mut fresh = base_chains();
+        fresh.extend(nse_live_futures());
+
+        let (rows, note) = complete_from_last_good(&dir.0, TODAY, fresh);
+        let note = note.expect("dropped BSE SENSEX futures must trigger completion");
+        assert_eq!(note.from_day, YESTERDAY);
+        assert_eq!(note.added, 3);
+        assert!(
+            note.why.contains("BSE SENSEX futures missing"),
+            "{}",
+            note.why
+        );
+        assert_eq!(live_sensex_future_count(&rows, day_key(TODAY)), 3);
+        assert!(
+            !rows.iter().any(|r| r.e < day_key(TODAY)),
+            "expired SENSEX futures must never be resurrected"
+        );
+        assert!(
+            !rows.iter().any(|r| r.u == "BANKEX"),
+            "non-SENSEX BSE futures must never be backfilled"
+        );
+    }
+
+    #[test]
+    fn test_wave46_healthy_futures_produce_no_note() {
+        let dir = TempDir::new("healthy-fut");
+        let mut yesterday = base_chains();
+        yesterday.extend(nse_live_futures());
+        yesterday.extend(sensex_live_futures());
+        dir.put(YESTERDAY, &yesterday);
+
+        let (rows, note) = complete_from_last_good(&dir.0, TODAY, yesterday.clone());
+        assert_eq!(note, None, "healthy futures must produce None note");
+        assert_eq!(rows, yesterday);
+    }
+
+    #[test]
+    fn test_wave46_last_good_skips_futures_less_d1_and_falls_back_to_d2() {
+        const D_MINUS_2: &str = "2026-12-22";
+
+        // Case A: D-1 lost ALL futures (options-only), D-2 has chains + NSE + SENSEX futures.
+        let dir = TempDir::new("d1-no-futs");
+        let mut full_d2 = base_chains();
+        full_d2.extend(nse_live_futures());
+        full_d2.extend(sensex_live_futures());
+        dir.put(D_MINUS_2, &full_d2);
+        dir.put(YESTERDAY, &base_chains());
+
+        let (rows, note) = complete_from_last_good(&dir.0, TODAY, base_chains());
+        let note = note.expect("consecutive-day futures outage must fall back to D-2");
+        assert_eq!(note.from_day, D_MINUS_2);
+        assert_eq!(note.added, 13);
+        assert_eq!(live_future_count(&rows, day_key(TODAY)), 13);
+        assert_eq!(live_sensex_future_count(&rows, day_key(TODAY)), 3);
+
+        // Case B: D-1 has chains + NSE futures only (missing SENSEX); D-2 has SENSEX too.
+        let dir_sensex = TempDir::new("d1-no-sensex");
+        dir_sensex.put(D_MINUS_2, &full_d2);
+        let mut d1_no_sensex = base_chains();
+        d1_no_sensex.extend(nse_live_futures());
+        dir_sensex.put(YESTERDAY, &d1_no_sensex);
+
+        let (rows_b, note_b) = complete_from_last_good(&dir_sensex.0, TODAY, d1_no_sensex);
+        let note_b = note_b.expect("D-1 missing SENSEX must fall back to D-2");
+        assert_eq!(note_b.from_day, D_MINUS_2);
+        assert_eq!(note_b.added, 3);
+        assert_eq!(live_sensex_future_count(&rows_b, day_key(TODAY)), 3);
+
+        // Case C: Pre-Wave-46 options-only files remain backward compatible (newest wins).
+        let dir_compat = TempDir::new("d1-options-only-compat");
+        dir_compat.put(D_MINUS_2, &base_chains());
+        dir_compat.put(YESTERDAY, &base_chains());
+        let (picked_day, _) =
+            last_good(&dir_compat.0, TODAY, day_key(TODAY)).expect("last good options-only day");
+        assert_eq!(picked_day, YESTERDAY);
+    }
+
+    #[test]
+    fn test_wave46_partial_bse_sensex_drop_one_of_three_triggers_completion() {
+        let dir = TempDir::new("sensex-partial-1-of-3");
+        let mut yesterday = base_chains();
+        yesterday.extend(nse_live_futures());
+        yesterday.extend(sensex_live_futures());
+        dir.put(YESTERDAY, &yesterday);
+
+        // Today keeps both option chains, all 10 NSE futures, and only 1 of 3
+        // BSE SENSEX futures -> is_cut(1, 3) must trigger completion.
+        let mut fresh = base_chains();
+        fresh.extend(nse_live_futures());
+        fresh.extend(sensex_live_futures().into_iter().take(1));
+
+        let (rows, note) = complete_from_last_good(&dir.0, TODAY, fresh);
+        let note = note.expect("1/3 partial BSE SENSEX futures drop must trigger completion");
+        assert_eq!(note.from_day, YESTERDAY);
+        assert_eq!(note.added, 2);
+        assert_eq!(live_sensex_future_count(&rows, day_key(TODAY)), 3);
+        assert!(
+            note.why.contains("1 vs 3 last good"),
+            "reason must report actual fresh count (1), not hardcoded 0: {}",
+            note.why
+        );
+    }
+
+    #[test]
+    fn test_wave46_dropped_nse_index_futures_not_masked_by_stock_futures() {
+        let dir = TempDir::new("nse-futidx-masked");
+        let expiries = [20_261_231_u32, 20_270_128, 20_270_225];
+        let mut nse_idx_futs = Vec::new();
+        let mut id = 30_000_u64;
+        for underlying in ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50"] {
+            for expiry in expiries {
+                nse_idx_futs.push(future_row(id, "NSE", "FUTIDX", underlying, expiry));
+                id += 1;
+            }
+        }
+        let mut nse_stk_futs = Vec::new();
+        id = 50_000;
+        for stk in 0..200_u32 {
+            let sym = format!("STK{stk:03}");
+            for expiry in expiries {
+                nse_stk_futs.push(future_row(id, "NSE", "FUTSTK", &sym, expiry));
+                id += 1;
+            }
+        }
+        assert_eq!(nse_idx_futs.len(), 15);
+        assert_eq!(nse_stk_futs.len(), 600);
+
+        let mut yesterday = base_chains();
+        yesterday.extend(nse_idx_futs);
+        yesterday.extend(nse_stk_futs.clone());
+        yesterday.extend(sensex_live_futures());
+        dir.put(YESTERDAY, &yesterday);
+
+        // Today keeps all 600 FUTSTK and all 3 BSE SENSEX futures, but loses
+        // all 15 NSE FUTIDX (603 * 2 >= 618 so overall `futures_cut` is false).
+        let mut fresh = base_chains();
+        fresh.extend(nse_stk_futs);
+        fresh.extend(sensex_live_futures());
+
+        let (rows, note) = complete_from_last_good(&dir.0, TODAY, fresh);
+        let note = note.expect("100% NSE FUTIDX drop must not be masked by FUTSTK");
+        assert_eq!(note.from_day, YESTERDAY);
+        assert_eq!(note.added, 15);
+        assert_eq!(live_nse_index_future_count(&rows, day_key(TODAY)), 15);
+        assert_eq!(live_future_count(&rows, day_key(TODAY)), 618);
+        assert!(
+            note.why
+                .contains("NSE index futures cut (0 vs 15 last good)"),
+            "{}",
+            note.why
+        );
+        assert!(
+            !note.why.contains("live futures cut"),
+            "overall futures_cut should remain false when 600 FUTSTK mask 15 FUTIDX: {}",
+            note.why
+        );
+    }
+
+    #[test]
+    fn test_wave46_corrupt_zero_id_blank_underlying_and_nsetest_do_not_inflate_or_backfill() {
+        let dir = TempDir::new("corrupt-fut-rows");
+        let mut yesterday = base_chains();
+        yesterday.extend(nse_live_futures());
+        yesterday.extend(sensex_live_futures());
+        // Corrupt live futures in yesterday's file must not inflate counts or get backfilled.
+        yesterday.push(future_row(0, "NSE", "FUTIDX", "NIFTY", LIVE));
+        yesterday.push(future_row(0, "BSE", "FUTIDX", "SENSEX", LIVE));
+        yesterday.push(future_row(39_101, "NSE", "FUTIDX", "   ", LIVE));
+        yesterday.push(future_row(39_102, "NSE", "FUTSTK", "", LIVE));
+        yesterday.push(future_row(39_103, "NSE", "FUTSTK", "011nsetest", LIVE));
+        yesterday.push(future_row(39_104, "NSE", "FUTIDX", "NseTest", LIVE));
+        dir.put(YESTERDAY, &yesterday);
+
+        // Today keeps 1 valid NSE FUTIDX + 1 valid SENSEX FUTIDX (padded with
+        // whitespace under a new id to verify `terms` trims `r.u`) plus 12
+        // corrupt future rows that must NOT inflate live counts.
+        let mut fresh = base_chains();
+        fresh.extend(nse_live_futures().into_iter().take(1));
+        fresh.push(future_row(49_999, "BSE", "FUTIDX", " SENSEX ", 20_261_231));
+        for k in 0..6_u64 {
+            fresh.push(future_row(0, "NSE", "FUTSTK", &format!("ZERO{k}"), LIVE));
+        }
+        for k in 0..4_u64 {
+            fresh.push(future_row(60_000 + k, "NSE", "FUTSTK", "   ", LIVE));
+        }
+        fresh.push(future_row(60_100, "NSE", "FUTSTK", "011nsetest", LIVE));
+        fresh.push(future_row(60_101, "NSE", "FUTIDX", "NseTest", LIVE));
+
+        let today = day_key(TODAY);
+        assert_eq!(live_future_count(&fresh, today), 2);
+        assert_eq!(live_nse_index_future_count(&fresh, today), 1);
+        assert_eq!(live_sensex_future_count(&fresh, today), 1);
+
+        let (rows, note) = complete_from_last_good(&dir.0, TODAY, fresh);
+        let note = note.expect("corrupt rows must not mask missing valid futures");
+        assert_eq!(note.from_day, YESTERDAY);
+        assert_eq!(
+            note.added, 11,
+            "1 NSE FUTIDX + 8 NSE FUTSTK + 2 missing SENSEX expiries (trimmed SENSEX deduped)"
+        );
+        assert_eq!(live_future_count(&rows, today), 13);
+        assert_eq!(live_nse_index_future_count(&rows, today), 2);
+        assert_eq!(live_sensex_future_count(&rows, today), 3);
+        assert_eq!(
+            rows.iter().filter(|r| r.i == 0).count(),
+            6,
+            "zero-id rows from yesterday must never be backfilled"
+        );
+        assert!(
+            !rows.iter().any(|r| matches!(r.i, 39_101..=39_104)),
+            "blank-underlying and lowercase NSETEST rows from yesterday must never be backfilled"
+        );
+    }
+
+    #[test]
+    fn test_wave46_normal_t1_expiry_rollover_does_not_trigger_false_completion() {
+        const EXP_DAY: &str = "2026-12-31";
+        const T_PLUS_1: &str = "2027-01-01";
+        const EXP_OLD: u32 = 20_261_231;
+        const EXP_MID: u32 = 20_270_128;
+        const EXP_FAR: u32 = 20_270_225;
+        const EXP_NEW_FAR: u32 = 20_270_325;
+
+        let build_day = |expiries: &[u32]| -> Vec<ContractRow> {
+            let mut rows = [
+                option_chain("NIFTY", 1_000, 40, EXP_MID),
+                option_chain("BANKNIFTY", 2_000, 40, EXP_MID),
+            ]
+            .concat();
+            let mut id = 30_000_u64;
+            for underlying in ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50"] {
+                for &expiry in expiries {
+                    rows.push(future_row(id, "NSE", "FUTIDX", underlying, expiry));
+                    id += 1;
+                }
+            }
+            for stk in 0..10_u32 {
+                let sym = format!("STK{stk:02}");
+                for &expiry in expiries {
+                    rows.push(future_row(id, "NSE", "FUTSTK", &sym, expiry));
+                    id += 1;
+                }
+            }
+            for &expiry in expiries {
+                rows.push(future_row(id, "BSE", "FUTIDX", "SENSEX", expiry));
+                id += 1;
+            }
+            rows
+        };
+
+        let dir = TempDir::new("t1-rollover");
+        dir.put(EXP_DAY, &build_day(&[EXP_OLD, EXP_MID, EXP_FAR]));
+
+        // Case 1: T+1 morning after expired contracts roll off, before the new
+        // far month is listed (2 surviving expiries vs 2 live expiries in EXP_DAY).
+        let surviving_only = build_day(&[EXP_MID, EXP_FAR]);
+        let (rows_1, note_1) = complete_from_last_good(&dir.0, T_PLUS_1, surviving_only.clone());
+        assert_eq!(
+            note_1, None,
+            "normal T+1 expiry rollover (2 surviving expiries) must not trigger false completion"
+        );
+        assert_eq!(rows_1, surviving_only);
+
+        // Case 2: T+1 morning with newly listed far-month expiry (3 live vs 2 live in EXP_DAY).
+        let rolled = build_day(&[EXP_MID, EXP_FAR, EXP_NEW_FAR]);
+        let (rows_2, note_2) = complete_from_last_good(&dir.0, T_PLUS_1, rolled.clone());
+        assert_eq!(
+            note_2, None,
+            "normal T+1 rollover with newly listed far expiry must not trigger false completion"
+        );
+        assert_eq!(rows_2, rolled);
     }
 }

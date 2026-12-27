@@ -118,8 +118,8 @@ struct DayClocks {
     /// IST day number (IST epoch seconds / 86,400).
     day_number: i64,
     session: SessionKind,
-    /// [`rows_print`] of the rows the build read, so an unchanged file is not
-    /// built twice and a changed one of the same length is.
+    /// [`rows_print_iter`] of the rows the build read, so an unchanged file is
+    /// not built twice and a changed one of the same length is.
     rows_print: (usize, u64),
     clocks: HashMap<ContractKey, Result<ContractClock, ClockUnknown>, ahash::RandomState>,
 }
@@ -157,9 +157,10 @@ pub fn kind_of_class(class: &str) -> Option<DerivativeKind> {
     }
 }
 
-/// One contract-file row's clock on `day_ymd`. NSE only: no source for
-/// another exchange's closing time is recorded, so a BSE row is refused, not
-/// given the NSE time. Pure, O(1).
+/// One contract-file row's clock on `day_ymd`. Covers NSE F&O rows (options
+/// and futures) and BSE SENSEX `FUTIDX` (SEBI-harmonized exchange close);
+/// every other BSE row (`BANKEX`, `OPTIDX`, `OPTSTK`, `FUTSTK`) and other
+/// exchanges return `VenueNotCovered`. Pure, O(1).
 ///
 /// # Errors
 /// As [`ContractClock::stamp`], plus `VenueNotCovered` and `KindUnknown`.
@@ -168,7 +169,9 @@ pub fn clock_of_row(
     day_ymd: u32,
     session: SessionKind,
 ) -> Result<ContractClock, CloseRefusal> {
-    if row.x != "NSE" {
+    let covered =
+        row.x == "NSE" || (row.x == "BSE" && row.c == "FUTIDX" && row.u.trim() == "SENSEX");
+    if !covered {
         return Err(CloseRefusal::VenueNotCovered);
     }
     let kind = kind_of_class(&row.c).ok_or(CloseRefusal::KindUnknown)?;
@@ -190,14 +193,104 @@ pub const fn is_contract_segment(segment: ExchangeSegment) -> bool {
 }
 
 /// An order-free fingerprint of what a build reads from the rows: how many,
-/// and the sum of one hash per row over its id, exchange, class and expiry.
-/// O(rows), no allocation.
-fn rows_print(rows: &[ContractRow]) -> (usize, u64) {
+/// and the sum of one hash per row over its id, exchange, class, expiry and
+/// underlying. O(rows), no allocation.
+fn rows_print_iter<'a>(rows: impl ExactSizeIterator<Item = &'a ContractRow>) -> (usize, u64) {
+    let len = rows.len();
     let hasher = ahash::RandomState::with_seeds(1, 2, 3, 4);
-    let sum = rows.iter().fold(0_u64, |sum, r| {
-        sum.wrapping_add(hasher.hash_one((r.i, r.x.as_str(), r.c.as_str(), r.e)))
+    let sum = rows.fold(0_u64, |sum, r| {
+        sum.wrapping_add(hasher.hash_one((r.i, r.x.as_str(), r.c.as_str(), r.e, r.u.as_str())))
     });
-    (rows.len(), sum)
+    (len, sum)
+}
+
+/// Whether `row` is a derivative row (`OPTIDX`/`OPTSTK`/`FUTIDX`/`FUTSTK`)
+/// with a non-zero security id on an exchange tracked by the clock book
+/// (`NSE` / `BSE`). Pure, O(1).
+fn is_clock_derivative_row(row: &ContractRow) -> bool {
+    row.i != 0 && kind_of_class(&row.c).is_some() && artifact_option_segment(&row.x).is_some()
+}
+
+/// Builds the per-`(security_id, segment)` closing-time map for `day_ymd`
+/// from raw derivative rows (`OPTIDX`/`OPTSTK`/`FUTIDX`/`FUTSTK`, `i != 0`).
+///
+/// Expired or zero-expiry rows (`e == 0 || e < day_ymd`) are classified as
+/// inactive BEFORE venue coverage is consulted, so an expired unauthorized
+/// row (such as an expired BSE `OPTIDX` sharing an id with a live BSE SENSEX
+/// `FUTIDX`) is strictly superseded by any live row (`e >= day_ymd`).
+/// Disagreeing live rows — different close times, different `(kind, expiry)`,
+/// or a live unauthorized row colliding with a live covered row — collapse
+/// order-independently to [`ClockUnknown::Ambiguous`]. Pure, O(rows).
+#[must_use]
+pub(crate) fn build_clock_map<'a>(
+    rows: impl Iterator<Item = &'a ContractRow>,
+    day_ymd: u32,
+    session: SessionKind,
+) -> HashMap<ContractKey, Result<ContractClock, ClockUnknown>, ahash::RandomState> {
+    #[derive(Clone, Copy)]
+    struct Entry {
+        live: bool,
+        identity: Option<(DerivativeKind, u32)>,
+        outcome: Result<ContractClock, ClockUnknown>,
+    }
+
+    let (lower, _) = rows.size_hint();
+    let mut entries: HashMap<ContractKey, Entry, ahash::RandomState> =
+        HashMap::with_capacity_and_hasher(lower, ahash::RandomState::default());
+    for row in rows {
+        if row.i == 0 {
+            continue;
+        }
+        let Some(kind) = kind_of_class(&row.c) else {
+            continue;
+        };
+        let Some(segment) = artifact_option_segment(&row.x) else {
+            continue;
+        };
+        // Check expired / zero-expiry BEFORE venue coverage so an expired
+        // unauthorized row never poisons a live contract sharing the key.
+        let live = row.e != 0 && row.e >= day_ymd;
+        let outcome = clock_of_row(row, day_ymd, session).map_err(ClockUnknown::Refused);
+        let next = Entry {
+            live,
+            identity: Some((kind, row.e)),
+            outcome,
+        };
+        entries
+            .entry((row.i, segment))
+            .and_modify(|cur| {
+                *cur = match (cur.live, next.live) {
+                    (true, false) => *cur,
+                    (false, true) => next,
+                    (true, true) => {
+                        let merged = if cur.outcome == Err(ClockUnknown::Ambiguous)
+                            || next.outcome == Err(ClockUnknown::Ambiguous)
+                            || cur.identity != next.identity
+                        {
+                            Err(ClockUnknown::Ambiguous)
+                        } else {
+                            merge_clock(cur.outcome, next.outcome)
+                        };
+                        Entry {
+                            live: true,
+                            identity: if merged == Err(ClockUnknown::Ambiguous) {
+                                None
+                            } else {
+                                cur.identity
+                            },
+                            outcome: merged,
+                        }
+                    }
+                    (false, false) => Entry {
+                        live: false,
+                        identity: None,
+                        outcome: merge_clock(cur.outcome, next.outcome),
+                    },
+                };
+            })
+            .or_insert(next);
+    }
+    entries.into_iter().map(|(k, e)| (k, e.outcome)).collect()
 }
 
 /// The published book. One per process in production ([`global`]); tests
@@ -216,32 +309,36 @@ impl ContractClockBook {
         }
     }
 
-    /// Builds and publishes `day_ymd` from the day's option rows (one row per
-    /// contract). Returns `false`, and changes nothing, when the same day,
+    /// Builds and publishes `day_ymd` from the day's derivative rows (options
+    /// and futures). Returns `false`, and changes nothing, when the same day,
     /// session and rows are already published or the date is not one.
     /// O(rows), cold.
     pub fn publish(&self, rows: &[ContractRow], day_ymd: u32, session: SessionKind) -> bool {
+        self.publish_iter(rows.iter(), day_ymd, session)
+    }
+
+    /// Builds and publishes `day_ymd` from a slice of contract row references.
+    /// O(rows), cold, zero row clones.
+    #[cfg(test)]
+    fn publish_refs(&self, rows: &[&ContractRow], day_ymd: u32, session: SessionKind) -> bool {
+        self.publish_iter(rows.iter().copied(), day_ymd, session)
+    }
+
+    fn publish_iter<'a, I>(&self, rows: I, day_ymd: u32, session: SessionKind) -> bool
+    where
+        I: Iterator<Item = &'a ContractRow> + ExactSizeIterator + Clone,
+    {
         let Ok(midnight) = ist_midnight_secs(day_ymd) else {
             return false;
         };
-        let rows_print = rows_print(rows);
+        let rows_print = rows_print_iter(rows.clone());
         let unchanged = self.day.load().as_ref().is_some_and(|d| {
             d.day_ymd == day_ymd && d.session == session && d.rows_print == rows_print
         });
         if unchanged {
             return false;
         }
-        let mut clocks =
-            HashMap::with_capacity_and_hasher(rows.len(), ahash::RandomState::default());
-        for row in rows {
-            if let Some(segment) = artifact_option_segment(&row.x) {
-                let outcome = clock_of_row(row, day_ymd, session).map_err(ClockUnknown::Refused);
-                clocks
-                    .entry((row.i, segment))
-                    .and_modify(|cur| *cur = merge_clock(*cur, outcome))
-                    .or_insert(outcome);
-            }
-        }
+        let clocks = build_clock_map(rows, day_ymd, session);
         self.day.store(Some(Arc::new(DayClocks {
             day_ymd,
             day_number: midnight.div_euclid(SECS_PER_DAY),
@@ -377,13 +474,17 @@ static LAST_MISSING: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// closing time. Log only: no page. Cold, on the attach task; the build runs
 /// off the runtime worker.
 pub fn publish_for_attach(
-    option_rows: &[ContractRow],
+    rows: &[ContractRow],
     subscribed: &[SubscribeInstrument],
     today_ymd: u32,
 ) {
     let session = session_kind_of(date_of(today_ymd));
-    let built = tickvault_storage::off_worker::off_worker(|| {
-        GLOBAL.publish(option_rows, today_ymd, session)
+    let (built, derivative_rows) = tickvault_storage::off_worker::off_worker(|| {
+        let count = rows
+            .iter()
+            .filter(|row| is_clock_derivative_row(row))
+            .count();
+        (GLOBAL.publish(rows, today_ymd, session), count)
     });
     let Ok(midnight) = ist_midnight_secs(today_ymd) else {
         return;
@@ -396,12 +497,12 @@ pub fn publish_for_attach(
             .map(|(_, left)| left);
         info!(
             day = today_ymd,
-            option_rows = option_rows.len(),
+            derivative_rows,
             subscribed = subscribed.len(),
             without_a_close = missing,
             soonest_end_days_left = soonest.and_then(TimeLeft::whole_days),
             soonest_end_minutes_left = soonest.and_then(TimeLeft::whole_minutes),
-            "contract clock: today's closing time worked out for every option contract"
+            "contract clock: today's closing time worked out for every derivative contract"
         );
     }
     if LAST_MISSING.swap(missing, Ordering::Relaxed) != missing

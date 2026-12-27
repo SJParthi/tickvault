@@ -79,8 +79,9 @@ pub struct ChainPacket {
 
 const _: () = assert!(std::mem::size_of::<ChainPacket>() == 56);
 
-/// Whether a segment holds options. A future has the same segment; none is
-/// subscribed, and the chain ignores an id its file does not call an option.
+/// Whether a segment holds options (`2` = `NSE_FNO`, `8` = `BSE_FNO`).
+/// Wave 46 NSE and BSE futures share these same two wire segments and are
+/// filtered out by `Worker` via `ContractFactsDay` (and ignored by `layout`).
 #[must_use]
 #[inline]
 pub const fn holds_options(segment: u8) -> bool {

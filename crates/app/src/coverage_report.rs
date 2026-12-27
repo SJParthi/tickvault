@@ -66,7 +66,7 @@ use tickvault_common::segment::segment_code_to_str;
 use tickvault_storage::instrument_coverage_persistence::InstrumentCoverageRow;
 
 use crate::contract_coverage::{ContractDayRecord, ContractEntry, CoverageKey, RoomUse, SentState};
-use crate::contract_underlying_map::contract_label;
+use crate::contract_underlying_map::row_contract_label;
 use crate::coverage_names::{ListState, NamesRecord};
 use crate::dhan_contract_universe::{ContractRow, FULL_CHAIN_INDEX_UNDERLYINGS};
 use crate::expiry_scope_check::{artifact_option_segment, build_expiry_index};
@@ -199,34 +199,42 @@ pub struct CoverageCounts {
 
 impl CoverageCounts {
     fn add(&mut self, state: CoverageState) {
-        self.chosen += 1;
+        self.chosen = self.chosen.saturating_add(1);
         match state {
-            CoverageState::NotSubscribed | CoverageState::Unanswered => self.not_subscribed += 1,
-            CoverageState::DroppedMidDay => self.dropped += 1,
+            CoverageState::NotSubscribed | CoverageState::Unanswered => {
+                self.not_subscribed = self.not_subscribed.saturating_add(1);
+            }
+            CoverageState::DroppedMidDay => {
+                self.dropped = self.dropped.saturating_add(1);
+            }
             CoverageState::NothingReceived | CoverageState::NoCandle => {
-                self.subscribed += 1;
-                self.nothing_received += 1;
+                self.subscribed = self.subscribed.saturating_add(1);
+                self.nothing_received = self.nothing_received.saturating_add(1);
             }
             CoverageState::Late => {
-                self.subscribed += 1;
-                self.late += 1;
+                self.subscribed = self.subscribed.saturating_add(1);
+                self.late = self.late.saturating_add(1);
             }
             CoverageState::NoTrade => {
-                self.subscribed += 1;
-                self.no_trade += 1;
+                self.subscribed = self.subscribed.saturating_add(1);
+                self.no_trade = self.no_trade.saturating_add(1);
             }
             CoverageState::Unknown => {
-                self.subscribed += 1;
-                self.unknown += 1;
+                self.subscribed = self.subscribed.saturating_add(1);
+                self.unknown = self.unknown.saturating_add(1);
             }
-            CoverageState::Ok => self.subscribed += 1,
+            CoverageState::Ok => {
+                self.subscribed = self.subscribed.saturating_add(1);
+            }
         }
     }
 
     /// Wanted and not recorded for the whole day.
     #[must_use]
     pub const fn missed(&self) -> usize {
-        self.not_subscribed + self.dropped + self.nothing_received
+        self.not_subscribed
+            .saturating_add(self.dropped)
+            .saturating_add(self.nothing_received)
     }
 }
 
@@ -282,16 +290,24 @@ pub struct CoverageReport {
     pub strikes_cut: Option<RoomUse>,
     /// Option contracts.
     pub options: CoverageCounts,
+    /// Future contracts.
+    pub futures: CoverageCounts,
     /// Spot instruments.
     pub spots: CoverageCounts,
     /// Per option underlying, by name.
     pub underlyings: BTreeMap<String, CoverageCounts>,
-    /// Underlyings with a current chain and not one chosen contract.
+    /// Per future underlying, by name.
+    pub future_underlyings: BTreeMap<String, CoverageCounts>,
+    /// Underlyings with a current option chain and not one chosen NSE option contract.
     pub without_options: Vec<String>,
+    /// Authorized future underlyings with an active expiry and not one chosen future contract.
+    pub without_futures: Vec<String>,
     /// Stocks with derivatives whose own price was not recorded.
     pub fno_without_spot: Vec<String>,
     /// Named option contracts, worst state first.
     pub option_names: Vec<NamedInstrument>,
+    /// Named future contracts, worst state first.
+    pub future_names: Vec<NamedInstrument>,
     /// Named spot instruments, worst state first.
     pub spot_names: Vec<NamedInstrument>,
     /// Instruments that should be named and are past [`MAX_NAMED`].
@@ -303,6 +319,13 @@ impl CoverageReport {
     /// record was there to count, so a caller never shows their zeros.
     #[must_use]
     pub fn options_read(&self) -> bool {
+        !self.gaps.contains(&"no_subscribe_record")
+    }
+
+    /// Whether the future counts mean anything: `false` when no subscribe
+    /// record was there to count, so a caller never shows their zeros.
+    #[must_use]
+    pub fn futures_read(&self) -> bool {
         !self.gaps.contains(&"no_subscribe_record")
     }
 
@@ -386,29 +409,44 @@ pub fn build_coverage(inputs: &CoverageInputs<'_>) -> CoverageReport {
             .and_then(|r| r.room)
             .filter(|room| room.is_cut()),
         options: CoverageCounts::default(),
+        futures: CoverageCounts::default(),
         spots: CoverageCounts::default(),
         underlyings: BTreeMap::new(),
+        future_underlyings: BTreeMap::new(),
         without_options: Vec::new(),
+        without_futures: Vec::new(),
         fno_without_spot: Vec::new(),
         option_names: Vec::new(),
+        future_names: Vec::new(),
         spot_names: Vec::new(),
         not_named: 0,
     };
     judge_options(inputs, evidence, &mut report);
     judge_spots(inputs, evidence, &mut report);
-    for names in [&mut report.option_names, &mut report.spot_names] {
+    for names in [
+        &mut report.option_names,
+        &mut report.future_names,
+        &mut report.spot_names,
+    ] {
         names.sort_by(|a, b| {
             (a.state, &a.underlying, &a.name, a.key).cmp(&(b.state, &b.underlying, &b.name, b.key))
         });
-        report.not_named += names.len().saturating_sub(MAX_NAMED);
+        report.not_named = report
+            .not_named
+            .saturating_add(names.len().saturating_sub(MAX_NAMED));
         names.truncate(MAX_NAMED);
     }
-    let missed = report.options.missed()
-        + report.spots.missed()
-        + report.options.late
-        + report.spots.late
-        + report.without_options.len()
-        + report.fno_without_spot.len();
+    let missed = report
+        .options
+        .missed()
+        .saturating_add(report.futures.missed())
+        .saturating_add(report.spots.missed())
+        .saturating_add(report.options.late)
+        .saturating_add(report.futures.late)
+        .saturating_add(report.spots.late)
+        .saturating_add(report.without_options.len())
+        .saturating_add(report.without_futures.len())
+        .saturating_add(report.fno_without_spot.len());
     let cut_list = inputs
         .names
         .is_some_and(|n| n.spot_list_as_used() == Some(ListState::Short));
@@ -455,67 +493,184 @@ fn input_gaps(inputs: &CoverageInputs<'_>) -> Vec<&'static str> {
     gaps
 }
 
+fn is_option_contract_row(row: &ContractRow) -> bool {
+    matches!(row.c.as_str(), "OPTIDX" | "OPTSTK")
+}
+
+fn is_future_contract_row(row: &ContractRow) -> bool {
+    matches!(row.c.as_str(), "FUTIDX" | "FUTSTK")
+}
+
 fn judge_options(inputs: &CoverageInputs<'_>, evidence: Evidence<'_>, report: &mut CoverageReport) {
-    // No record at all: only a day with not one option candle is certain, and
-    // then every chain is missing. Anything else stays a gap, not a guess.
-    let fno = tickvault_common::constants::EXCHANGE_SEGMENT_NSE_FNO;
-    let nothing_traded = inputs
-        .candles
-        .is_some_and(|c| !c.iter().any(|(_, segment)| *segment == fno));
-    if inputs.record.is_none() && !nothing_traded {
+    use tickvault_common::types::ExchangeSegment;
+
+    let nse_fno = tickvault_common::constants::EXCHANGE_SEGMENT_NSE_FNO;
+    let bse_fno = tickvault_common::constants::EXCHANGE_SEGMENT_BSE_FNO;
+
+    // No subscribe record and no readable candles: nothing certain can be judged.
+    if inputs.record.is_none() && inputs.candles.is_none() {
         return;
     }
+
     // The file's rows by key, read the way the subscribe check reads them.
     let index = inputs
         .contracts
         .map(|rows| build_expiry_index(rows, inputs.today_ymd, None));
+
+    // No record at all: only a side with zero matching candles is certain, and
+    // then every wanted underlying of that side is missing. A BSE_FNO candle
+    // (or an NSE future candle) never masks a total loss of NSE option chains,
+    // and an NSE option candle never masks a total loss of futures. An unlisted
+    // or ambiguous NSE_FNO candle stays a gap, not a guess.
+    let (check_missing_options, check_missing_futures) = match (inputs.record, index.as_ref()) {
+        (Some(_), Some(_)) => (true, true),
+        (None, Some(idx)) => {
+            let no_nse_option_traded = inputs.candles.is_some_and(|c| {
+                !c.iter().any(|&(id, seg)| {
+                    seg == nse_fno
+                        && !idx
+                            .resolve_contract(id, ExchangeSegment::NseFno)
+                            .is_some_and(is_future_contract_row)
+                })
+            });
+            let no_future_traded = inputs.candles.is_some_and(|c| {
+                !c.iter().any(|&(id, seg)| {
+                    (seg == nse_fno || seg == bse_fno)
+                        && ExchangeSegment::from_byte(seg).is_some_and(|segment| {
+                            !idx.resolve_contract(id, segment)
+                                .is_some_and(is_option_contract_row)
+                        })
+                })
+            });
+            (no_nse_option_traded, no_future_traded)
+        }
+        (_, None) => (false, false),
+    };
+
+    if inputs.record.is_none() && !check_missing_options && !check_missing_futures {
+        return;
+    }
+
+    let mut chosen_nse_option_underlyings: HashSet<&str> = HashSet::new();
+    let mut chosen_future_underlyings: HashSet<&str> = HashSet::new();
     let chosen = inputs.record.map(ContractDayRecord::sorted);
     for (key, entry) in chosen.unwrap_or_default() {
         let state = evidence.judge(key, Some(entry));
-        let row = index.as_ref().and_then(|index| {
-            let segment = tickvault_common::types::ExchangeSegment::from_byte(key.1)?;
-            index.by_key.get(&(key.0, segment)).copied()
+        let row = index.as_ref().and_then(|idx| {
+            let segment = ExchangeSegment::from_byte(key.1)?;
+            idx.resolve_contract(key.0, segment)
         });
-        let underlying = row.map_or(UNLISTED, |r| r.u.trim());
-        report.options.add(state);
-        report
-            .underlyings
-            .entry(underlying.to_owned())
-            .or_default()
-            .add(state);
-        if state.is_named() {
-            report.option_names.push(NamedInstrument {
-                key,
-                underlying: underlying.to_owned(),
-                name: row.map_or_else(
-                    || format!("id {}", key.0),
-                    |r| contract_label(&r.u, r.e, r.s, &r.l),
-                ),
-                state,
-                first_secs: entry.first_secs,
-            });
+        if let Some(r) = row
+            && is_future_contract_row(r)
+        {
+            let trimmed = r.u.trim();
+            let underlying = if trimmed.is_empty() {
+                UNLISTED
+            } else {
+                chosen_future_underlyings.insert(trimmed);
+                trimmed
+            };
+            report.futures.add(state);
+            report
+                .future_underlyings
+                .entry(underlying.to_owned())
+                .or_default()
+                .add(state);
+            if state.is_named() {
+                report.future_names.push(NamedInstrument {
+                    key,
+                    underlying: underlying.to_owned(),
+                    name: row_contract_label(r),
+                    state,
+                    first_secs: entry.first_secs,
+                });
+            }
+        } else {
+            let (underlying_key, named_underlying) = match row {
+                Some(r) if key.1 == nse_fno && is_option_contract_row(r) => {
+                    let trimmed = r.u.trim();
+                    if trimmed.is_empty() {
+                        (UNLISTED.to_owned(), UNLISTED.to_owned())
+                    } else {
+                        chosen_nse_option_underlyings.insert(trimmed);
+                        (trimmed.to_owned(), trimmed.to_owned())
+                    }
+                }
+                Some(r) => {
+                    // Non-NSE option (e.g. unauthorized BSE option): count it
+                    // under options and qualify its underlying key with the
+                    // segment so it never masks a missing NSE option chain or
+                    // emits a contradictory `kind = "option"` row.
+                    let trimmed = r.u.trim();
+                    let base = if trimmed.is_empty() {
+                        UNLISTED
+                    } else {
+                        trimmed
+                    };
+                    (
+                        format!("{base} ({})", segment_code_to_str(key.1)),
+                        base.to_owned(),
+                    )
+                }
+                None => (UNLISTED.to_owned(), UNLISTED.to_owned()),
+            };
+            report.options.add(state);
+            report
+                .underlyings
+                .entry(underlying_key)
+                .or_default()
+                .add(state);
+            if state.is_named() {
+                report.option_names.push(NamedInstrument {
+                    key,
+                    underlying: named_underlying,
+                    name: row.map_or_else(|| format!("id {}", key.0), row_contract_label),
+                    state,
+                    first_secs: entry.first_secs,
+                });
+            }
         }
     }
+
     let Some(index) = index else {
         return;
     };
-    // Every underlying the app is meant to carry: all NSE stock chains and
-    // the index chains it subscribes in full.
-    let wanted: BTreeSet<&str> = index
-        .nearest
-        .keys()
-        .filter(|(segment, is_index, underlying)| {
-            Some(*segment) == artifact_option_segment("NSE")
-                && (!is_index || FULL_CHAIN_INDEX_UNDERLYINGS.contains(underlying))
-        })
-        .map(|(_, _, underlying)| underlying.trim())
-        .filter(|name| !name.contains("NSETEST"))
-        .collect();
-    report.without_options = wanted
-        .into_iter()
-        .filter(|name| !report.underlyings.contains_key(*name))
-        .map(str::to_owned)
-        .collect();
+
+    if check_missing_options {
+        // Every option underlying the app is meant to carry: all NSE stock
+        // chains and the index chains it subscribes in full.
+        let wanted: BTreeSet<&str> = index
+            .nearest
+            .keys()
+            .filter(|(segment, is_index, underlying)| {
+                Some(*segment) == artifact_option_segment("NSE")
+                    && (!is_index || FULL_CHAIN_INDEX_UNDERLYINGS.contains(underlying))
+            })
+            .map(|(_, _, underlying)| underlying.trim())
+            .filter(|name| !name.is_empty() && !name.contains("NSETEST") && *name != UNLISTED)
+            .collect();
+        report.without_options = wanted
+            .into_iter()
+            .filter(|name| !chosen_nse_option_underlyings.contains(*name))
+            .map(str::to_owned)
+            .collect();
+    }
+
+    if check_missing_futures {
+        // Every authorized active future underlying (NSE index + stock futures,
+        // BSE SENSEX index futures).
+        let wanted_futures: BTreeSet<&str> = index
+            .future_underlyings
+            .iter()
+            .map(|(_, underlying)| underlying.trim())
+            .filter(|name| !name.is_empty() && !name.contains("NSETEST") && *name != UNLISTED)
+            .collect();
+        report.without_futures = wanted_futures
+            .into_iter()
+            .filter(|name| !chosen_future_underlyings.contains(*name))
+            .map(str::to_owned)
+            .collect();
+    }
 }
 
 fn judge_spots(inputs: &CoverageInputs<'_>, evidence: Evidence<'_>, report: &mut CoverageReport) {
@@ -668,6 +823,7 @@ pub fn render_page(report: &CoverageReport, names: Option<&NamesRecord>) -> Stri
     }
     out.push('\n');
     print_counts(&mut out, "Options", &report.options, report.options_read());
+    print_counts(&mut out, "Futures", &report.futures, report.futures_read());
     print_counts(
         &mut out,
         "Stocks and indices",
@@ -678,6 +834,11 @@ pub fn render_page(report: &CoverageReport, names: Option<&NamesRecord>) -> Stri
         &mut out,
         "Underlyings with no option contract today",
         &report.without_options,
+    );
+    print_list(
+        &mut out,
+        "Underlyings with no future contract today",
+        &report.without_futures,
     );
     print_list(
         &mut out,
@@ -706,6 +867,26 @@ pub fn render_page(report: &CoverageReport, names: Option<&NamesRecord>) -> Stri
     );
     let options: Vec<String> = report.option_names.iter().map(describe).collect();
     print_list(&mut out, "Option contracts missed or late", &options);
+    let future_holes: Vec<String> = report
+        .future_underlyings
+        .iter()
+        .filter(|(_, c)| c.missed() > 0 || c.late > 0)
+        .map(|(name, c)| {
+            format!(
+                "{name}: missed {} of {}, late {}",
+                c.missed(),
+                c.chosen,
+                c.late
+            )
+        })
+        .collect();
+    print_list(
+        &mut out,
+        "Underlyings with missed or late future contracts",
+        &future_holes,
+    );
+    let futures: Vec<String> = report.future_names.iter().map(describe).collect();
+    print_list(&mut out, "Future contracts missed or late", &futures);
     if report.not_named > 0 {
         line(
             &mut out,
@@ -816,6 +997,7 @@ pub fn table_rows(
     for (kind, counts, read) in [
         ("option", &report.options, report.options_read()),
         ("spot", &report.spots, report.spots_read()),
+        ("future", &report.futures, report.futures_read()),
     ] {
         let mut row = blank("total", kind);
         row.state = report.verdict.as_str();
@@ -832,7 +1014,7 @@ pub fn table_rows(
     for (name, counts) in &report.underlyings {
         let mut row = blank("underlying", "option");
         row.underlying.clone_from(name);
-        row.state = if counts.missed() + counts.late > 0 {
+        row.state = if counts.missed().saturating_add(counts.late) > 0 {
             "short"
         } else {
             "ok"
@@ -845,6 +1027,22 @@ pub fn table_rows(
         row.state = "no_contracts";
         rows.push(with_counts(row, &CoverageCounts::default()));
     }
+    for (name, counts) in &report.future_underlyings {
+        let mut row = blank("underlying", "future");
+        row.underlying.clone_from(name);
+        row.state = if counts.missed().saturating_add(counts.late) > 0 {
+            "short"
+        } else {
+            "ok"
+        };
+        rows.push(with_counts(row, counts));
+    }
+    for name in &report.without_futures {
+        let mut row = blank("underlying", "future");
+        row.underlying.clone_from(name);
+        row.state = "no_contracts";
+        rows.push(with_counts(row, &CoverageCounts::default()));
+    }
     for name in &report.fno_without_spot {
         let mut row = blank("name", "spot");
         row.underlying.clone_from(name);
@@ -853,6 +1051,7 @@ pub fn table_rows(
     }
     for (kind, named) in [
         ("option", &report.option_names),
+        ("future", &report.future_names),
         ("spot", &report.spot_names),
     ] {
         for one in named {
@@ -907,3 +1106,579 @@ fn name_state(reason: &str) -> &'static str {
 #[cfg(test)]
 #[path = "coverage_report_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wave46_tests {
+    use tickvault_common::constants::{EXCHANGE_SEGMENT_BSE_FNO, EXCHANGE_SEGMENT_NSE_FNO};
+
+    use super::*;
+
+    const EXPIRY: u32 = 20_261_229;
+    const OPEN: u32 = 33_300;
+
+    fn test_day() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 12, 24).expect("date")
+    }
+
+    fn option_chain_on(
+        exchange: &str,
+        first_id: u64,
+        class: &str,
+        underlying: &str,
+    ) -> Vec<ContractRow> {
+        (0..20_i64)
+            .flat_map(|n| {
+                let id = first_id + 2 * n.unsigned_abs();
+                [
+                    ContractRow {
+                        i: id,
+                        x: exchange.to_owned(),
+                        c: class.to_owned(),
+                        e: EXPIRY,
+                        s: 100_000 + n * 1_000,
+                        l: "CE".to_owned(),
+                        u: underlying.to_owned(),
+                        z: 1,
+                    },
+                    ContractRow {
+                        i: id + 1,
+                        x: exchange.to_owned(),
+                        c: class.to_owned(),
+                        e: EXPIRY,
+                        s: 100_000 + n * 1_000,
+                        l: "PE".to_owned(),
+                        u: underlying.to_owned(),
+                        z: 1,
+                    },
+                ]
+            })
+            .collect()
+    }
+
+    fn option_chain(first_id: u64, class: &str, underlying: &str) -> Vec<ContractRow> {
+        option_chain_on("NSE", first_id, class, underlying)
+    }
+
+    fn future_row(id: u64, exchange: &str, class: &str, underlying: &str, lot: u32) -> ContractRow {
+        ContractRow {
+            i: id,
+            x: exchange.to_owned(),
+            c: class.to_owned(),
+            e: EXPIRY,
+            s: 0,
+            l: String::new(),
+            u: underlying.to_owned(),
+            z: lot,
+        }
+    }
+
+    fn assert_unique_row_keys(rows: &[InstrumentCoverageRow]) {
+        let keys: HashSet<_> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.scope,
+                    r.kind,
+                    r.underlying.clone(),
+                    r.security_id,
+                    r.segment,
+                    r.state,
+                )
+            })
+            .collect();
+        assert_eq!(keys.len(), rows.len(), "duplicate table_rows dedup key");
+    }
+
+    #[test]
+    fn test_wave46_futures_resolve_underlying_and_format_with_fut_suffix() {
+        let mut contracts = option_chain(1_000, "OPTSTK", "RELIANCE");
+        contracts.extend(option_chain(2_000, "OPTIDX", "NIFTY"));
+        contracts.push(future_row(50_001, "NSE", "FUTIDX", "NIFTY", 75));
+        contracts.push(future_row(50_002, "NSE", "FUTSTK", "RELIANCE", 500));
+        contracts.push(future_row(60_001, "BSE", "FUTIDX", "SENSEX", 20));
+
+        let mut record = ContractDayRecord::new(test_day());
+        record.finished = true;
+        for key in [
+            (1_000, EXCHANGE_SEGMENT_NSE_FNO),
+            (2_000, EXCHANGE_SEGMENT_NSE_FNO),
+            (50_002, EXCHANGE_SEGMENT_NSE_FNO),
+        ] {
+            record.insert(
+                key,
+                ContractEntry {
+                    state: SentState::Sent,
+                    first_secs: Some(33_000),
+                },
+            );
+        }
+        for key in [
+            (50_001, EXCHANGE_SEGMENT_NSE_FNO),
+            (60_001, EXCHANGE_SEGMENT_BSE_FNO),
+        ] {
+            record.insert(
+                key,
+                ContractEntry {
+                    state: SentState::NotSent,
+                    first_secs: None,
+                },
+            );
+        }
+
+        let spots = vec![SpotName {
+            key: (1, EQUITY_SEGMENT),
+            symbol: "RELIANCE".to_owned(),
+        }];
+        let subscribed: HashMap<CoverageKey, u32> = [((1, EQUITY_SEGMENT), 32_400)].into();
+        let candles: HashSet<CoverageKey> = [
+            (1_000, EXCHANGE_SEGMENT_NSE_FNO),
+            (2_000, EXCHANGE_SEGMENT_NSE_FNO),
+            (50_002, EXCHANGE_SEGMENT_NSE_FNO),
+            (1, EQUITY_SEGMENT),
+        ]
+        .into();
+        let packets: HashSet<CoverageKey> = HashSet::new();
+        let names = NamesRecord {
+            date_ist: "2026-12-24".to_owned(),
+            names_checked: true,
+            ..NamesRecord::default()
+        };
+
+        let report = build_coverage(&CoverageInputs {
+            day: test_day(),
+            today_ymd: 20_261_224,
+            open_secs: OPEN,
+            contracts: Some(&contracts),
+            record: Some(&record),
+            spot_wanted: Some(&spots),
+            fno_spots: Some(&spots),
+            spot_subscribed: Some(&subscribed),
+            candles: Some(&candles),
+            packets: Some(&packets),
+            names: Some(&names),
+        });
+
+        assert_eq!(report.verdict, CoverageVerdict::Short);
+        assert!(!report.underlyings.contains_key(UNLISTED));
+        assert!(!report.future_underlyings.contains_key(UNLISTED));
+        assert_eq!(
+            report.underlyings.keys().cloned().collect::<Vec<_>>(),
+            vec!["NIFTY", "RELIANCE"]
+        );
+        assert_eq!(
+            report
+                .future_underlyings
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec!["NIFTY", "RELIANCE", "SENSEX"]
+        );
+        assert_eq!((report.options.chosen, report.options.missed()), (2, 0));
+        assert_eq!((report.futures.chosen, report.futures.missed()), (3, 2));
+        assert!(report.without_options.is_empty());
+        assert!(report.without_futures.is_empty());
+        assert!(report.option_names.is_empty());
+
+        let named: Vec<(&str, &str, &str)> = report
+            .future_names
+            .iter()
+            .map(|n| (n.underlying.as_str(), n.name.as_str(), n.state.as_str()))
+            .collect();
+        assert_eq!(
+            named,
+            vec![
+                ("NIFTY", "NIFTY-29Dec2026-FUT", "not_subscribed"),
+                ("SENSEX", "SENSEX-29Dec2026-FUT", "not_subscribed"),
+            ]
+        );
+
+        let page = render_page(&report, Some(&names));
+        for part in [
+            "Futures: wanted 3, subscribed 1, never subscribed 2",
+            "NIFTY-29Dec2026-FUT (not_subscribed)",
+            "SENSEX-29Dec2026-FUT (not_subscribed)",
+        ] {
+            assert!(page.contains(part), "missing `{part}` in:\n{page}");
+        }
+
+        let rows = table_rows(&report, Some(&names), 5);
+        assert_unique_row_keys(&rows);
+        assert!(
+            rows.iter()
+                .any(|r| r.scope == "total" && r.kind == "future" && r.chosen == 3)
+        );
+        assert!(rows.iter().any(|r| {
+            r.scope == "instrument"
+                && r.kind == "future"
+                && r.underlying == "SENSEX"
+                && r.segment == "BSE_FNO"
+                && r.detail == "SENSEX-29Dec2026-FUT"
+        }));
+    }
+
+    #[test]
+    fn test_wave46_bse_fno_only_candles_are_not_misread_as_nothing_traded() {
+        let mut contracts = option_chain(1_000, "OPTSTK", "RELIANCE");
+        contracts.extend(option_chain(2_000, "OPTIDX", "NIFTY"));
+        contracts.push(future_row(50_002, "NSE", "FUTSTK", "RELIANCE", 500));
+        contracts.push(future_row(60_001, "BSE", "FUTIDX", "SENSEX", 20));
+
+        let spots = vec![SpotName {
+            key: (1, EQUITY_SEGMENT),
+            symbol: "RELIANCE".to_owned(),
+        }];
+        let subscribed: HashMap<CoverageKey, u32> = [((1, EQUITY_SEGMENT), 32_400)].into();
+        let packets: HashSet<CoverageKey> = HashSet::new();
+        let names = NamesRecord {
+            date_ist: "2026-12-24".to_owned(),
+            names_checked: true,
+            ..NamesRecord::default()
+        };
+
+        let run = |candles: HashSet<CoverageKey>| {
+            build_coverage(&CoverageInputs {
+                day: test_day(),
+                today_ymd: 20_261_224,
+                open_secs: OPEN,
+                contracts: Some(&contracts),
+                record: None,
+                spot_wanted: Some(&spots),
+                fno_spots: Some(&spots),
+                spot_subscribed: Some(&subscribed),
+                candles: Some(&candles),
+                packets: Some(&packets),
+                names: Some(&names),
+            })
+        };
+
+        // Only BSE_FNO SENSEX future traded and ZERO NSE options traded:
+        // BSE futures must NEVER mask total loss of NSE option chains.
+        let bse_only = run([(60_001, EXCHANGE_SEGMENT_BSE_FNO), (1, EQUITY_SEGMENT)].into());
+        assert_eq!(bse_only.without_options, vec!["NIFTY", "RELIANCE"]);
+        assert!(bse_only.without_futures.is_empty());
+        assert_eq!(bse_only.verdict, CoverageVerdict::Short);
+        assert_eq!(bse_only.gaps, vec!["no_subscribe_record"]);
+
+        // Only NSE FUTSTK traded and ZERO NSE options traded:
+        // NSE futures must NEVER mask total loss of NSE option chains either.
+        let nse_fut_only = run([(50_002, EXCHANGE_SEGMENT_NSE_FNO), (1, EQUITY_SEGMENT)].into());
+        assert_eq!(nse_fut_only.without_options, vec!["NIFTY", "RELIANCE"]);
+        assert!(nse_fut_only.without_futures.is_empty());
+        assert_eq!(nse_fut_only.verdict, CoverageVerdict::Short);
+
+        // Only NSE option traded and ZERO futures traded:
+        // options stay an honest gap, while total loss of futures is flagged.
+        let nse_opt_only = run([(1_000, EXCHANGE_SEGMENT_NSE_FNO), (1, EQUITY_SEGMENT)].into());
+        assert!(nse_opt_only.without_options.is_empty());
+        assert_eq!(nse_opt_only.without_futures, vec!["RELIANCE", "SENSEX"]);
+        assert_eq!(nse_opt_only.verdict, CoverageVerdict::Short);
+
+        // Both an NSE option and a BSE future traded: neither side had total loss.
+        let both_traded = run([
+            (1_000, EXCHANGE_SEGMENT_NSE_FNO),
+            (60_001, EXCHANGE_SEGMENT_BSE_FNO),
+            (1, EQUITY_SEGMENT),
+        ]
+        .into());
+        assert!(both_traded.without_options.is_empty());
+        assert!(both_traded.without_futures.is_empty());
+        assert_eq!(both_traded.verdict, CoverageVerdict::Partial);
+        assert_eq!(both_traded.gaps, vec!["no_subscribe_record"]);
+
+        // Spot-only candles: zero options AND zero futures traded.
+        let spot_only = run([(1, EQUITY_SEGMENT)].into());
+        assert_eq!(spot_only.without_options, vec!["NIFTY", "RELIANCE"]);
+        assert_eq!(spot_only.without_futures, vec!["RELIANCE", "SENSEX"]);
+        assert_eq!(spot_only.verdict, CoverageVerdict::Short);
+    }
+
+    /// Regression (W46-RedTeam-5): a stock with subscribed+traded `FUTSTK` and
+    /// ZERO `OPTSTK` must land in `report.without_options`, emit NO
+    /// contradictory `kind = "option"` rows in `table_rows`, and produce
+    /// `CoverageVerdict::Short` (never `Clean`).
+    #[test]
+    fn test_wave46_future_only_stock_flags_without_options_and_never_emits_contradictory_rows() {
+        let mut contracts = option_chain(1_000, "OPTSTK", "RELIANCE");
+        contracts.extend(option_chain(2_000, "OPTIDX", "NIFTY"));
+        contracts.push(future_row(50_001, "NSE", "FUTIDX", "NIFTY", 75));
+        contracts.push(future_row(50_002, "NSE", "FUTSTK", "RELIANCE", 500));
+        contracts.push(future_row(60_001, "BSE", "FUTIDX", "SENSEX", 20));
+
+        let mut record = ContractDayRecord::new(test_day());
+        record.finished = true;
+        // NIFTY has option + future, SENSEX has future, RELIANCE has ONLY its future
+        // and ZERO option contracts.
+        for key in [
+            (2_000, EXCHANGE_SEGMENT_NSE_FNO),
+            (50_001, EXCHANGE_SEGMENT_NSE_FNO),
+            (50_002, EXCHANGE_SEGMENT_NSE_FNO),
+            (60_001, EXCHANGE_SEGMENT_BSE_FNO),
+        ] {
+            record.insert(
+                key,
+                ContractEntry {
+                    state: SentState::Sent,
+                    first_secs: Some(33_000),
+                },
+            );
+        }
+
+        let spots = vec![SpotName {
+            key: (1, EQUITY_SEGMENT),
+            symbol: "RELIANCE".to_owned(),
+        }];
+        let subscribed: HashMap<CoverageKey, u32> = [((1, EQUITY_SEGMENT), 32_400)].into();
+        let candles: HashSet<CoverageKey> = [
+            (2_000, EXCHANGE_SEGMENT_NSE_FNO),
+            (50_001, EXCHANGE_SEGMENT_NSE_FNO),
+            (50_002, EXCHANGE_SEGMENT_NSE_FNO),
+            (60_001, EXCHANGE_SEGMENT_BSE_FNO),
+            (1, EQUITY_SEGMENT),
+        ]
+        .into();
+        let packets: HashSet<CoverageKey> = HashSet::new();
+        let names = NamesRecord {
+            date_ist: "2026-12-24".to_owned(),
+            names_checked: true,
+            ..NamesRecord::default()
+        };
+
+        let report = build_coverage(&CoverageInputs {
+            day: test_day(),
+            today_ymd: 20_261_224,
+            open_secs: OPEN,
+            contracts: Some(&contracts),
+            record: Some(&record),
+            spot_wanted: Some(&spots),
+            fno_spots: Some(&spots),
+            spot_subscribed: Some(&subscribed),
+            candles: Some(&candles),
+            packets: Some(&packets),
+            names: Some(&names),
+        });
+
+        assert!(report.gaps.is_empty());
+        assert_eq!(report.without_options, vec!["RELIANCE"]);
+        assert!(report.without_futures.is_empty());
+        assert!(!report.underlyings.contains_key("RELIANCE"));
+        assert_eq!(report.future_underlyings["RELIANCE"].chosen, 1);
+        assert_eq!(report.future_underlyings["RELIANCE"].missed(), 0);
+        assert_eq!(report.verdict, CoverageVerdict::Short);
+
+        let rows = table_rows(&report, Some(&names), 5);
+        assert_unique_row_keys(&rows);
+
+        let reliance_opt_rows: Vec<&str> = rows
+            .iter()
+            .filter(|r| r.scope == "underlying" && r.kind == "option" && r.underlying == "RELIANCE")
+            .map(|r| r.state)
+            .collect();
+        assert_eq!(
+            reliance_opt_rows,
+            vec!["no_contracts"],
+            "must emit exactly one option row (no_contracts) with no contradictory ok row"
+        );
+
+        let reliance_fut_rows: Vec<&str> = rows
+            .iter()
+            .filter(|r| r.scope == "underlying" && r.kind == "future" && r.underlying == "RELIANCE")
+            .map(|r| r.state)
+            .collect();
+        assert_eq!(reliance_fut_rows, vec!["ok"]);
+
+        let page = render_page(&report, Some(&names));
+        assert!(
+            page.starts_with("Coverage for 2026-12-24\nSHORT:"),
+            "{page}"
+        );
+        assert!(
+            page.contains("Underlyings with no option contract today (1)\n  RELIANCE"),
+            "{page}"
+        );
+    }
+
+    #[test]
+    fn test_wave46_missing_future_underlying_and_bse_option_cannot_mask_nse_options() {
+        let mut contracts = option_chain(1_000, "OPTSTK", "RELIANCE");
+        contracts.extend(option_chain_on("BSE", 9_000, "OPTSTK", "RELIANCE"));
+        contracts.extend(option_chain(2_000, "OPTIDX", "NIFTY"));
+        contracts.push(future_row(50_002, "NSE", "FUTSTK", "RELIANCE", 500));
+        contracts.push(future_row(60_001, "BSE", "FUTIDX", "SENSEX", 20));
+
+        let mut record = ContractDayRecord::new(test_day());
+        record.finished = true;
+        // RELIANCE has an unauthorized BSE option + NSE future, ZERO NSE options;
+        // SENSEX has ZERO chosen futures.
+        for key in [
+            (9_000, EXCHANGE_SEGMENT_BSE_FNO),
+            (2_000, EXCHANGE_SEGMENT_NSE_FNO),
+            (50_002, EXCHANGE_SEGMENT_NSE_FNO),
+        ] {
+            record.insert(
+                key,
+                ContractEntry {
+                    state: SentState::Sent,
+                    first_secs: Some(33_000),
+                },
+            );
+        }
+
+        let spots = vec![SpotName {
+            key: (1, EQUITY_SEGMENT),
+            symbol: "RELIANCE".to_owned(),
+        }];
+        let subscribed: HashMap<CoverageKey, u32> = [((1, EQUITY_SEGMENT), 32_400)].into();
+        let candles: HashSet<CoverageKey> = [
+            (9_000, EXCHANGE_SEGMENT_BSE_FNO),
+            (2_000, EXCHANGE_SEGMENT_NSE_FNO),
+            (50_002, EXCHANGE_SEGMENT_NSE_FNO),
+            (1, EQUITY_SEGMENT),
+        ]
+        .into();
+        let packets: HashSet<CoverageKey> = HashSet::new();
+        let names = NamesRecord {
+            date_ist: "2026-12-24".to_owned(),
+            names_checked: true,
+            ..NamesRecord::default()
+        };
+
+        let report = build_coverage(&CoverageInputs {
+            day: test_day(),
+            today_ymd: 20_261_224,
+            open_secs: OPEN,
+            contracts: Some(&contracts),
+            record: Some(&record),
+            spot_wanted: Some(&spots),
+            fno_spots: Some(&spots),
+            spot_subscribed: Some(&subscribed),
+            candles: Some(&candles),
+            packets: Some(&packets),
+            names: Some(&names),
+        });
+
+        assert_eq!(report.without_options, vec!["RELIANCE"]);
+        assert_eq!(report.without_futures, vec!["SENSEX"]);
+        assert_eq!(report.verdict, CoverageVerdict::Short);
+
+        let rows = table_rows(&report, Some(&names), 5);
+        assert_unique_row_keys(&rows);
+        assert_eq!(
+            rows.iter()
+                .filter(|r| {
+                    r.scope == "underlying" && r.kind == "option" && r.underlying == "RELIANCE"
+                })
+                .map(|r| r.state)
+                .collect::<Vec<_>>(),
+            vec!["no_contracts"]
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|r| {
+                    r.scope == "underlying" && r.kind == "future" && r.underlying == "SENSEX"
+                })
+                .map(|r| r.state)
+                .collect::<Vec<_>>(),
+            vec!["no_contracts"]
+        );
+
+        // Unlisted NSE_FNO candle with record=None stays an honest gap (Partial),
+        // while an unlisted BSE_FNO candle cannot mask total loss of NSE options.
+        let unlisted_nse_candles: HashSet<CoverageKey> =
+            [(99_999, EXCHANGE_SEGMENT_NSE_FNO), (1, EQUITY_SEGMENT)].into();
+        let unlisted_nse = build_coverage(&CoverageInputs {
+            day: test_day(),
+            today_ymd: 20_261_224,
+            open_secs: OPEN,
+            contracts: Some(&contracts),
+            record: None,
+            spot_wanted: Some(&spots),
+            fno_spots: Some(&spots),
+            spot_subscribed: Some(&subscribed),
+            candles: Some(&unlisted_nse_candles),
+            packets: Some(&packets),
+            names: Some(&names),
+        });
+        assert!(unlisted_nse.without_options.is_empty());
+        assert!(unlisted_nse.without_futures.is_empty());
+        assert_eq!(unlisted_nse.verdict, CoverageVerdict::Partial);
+
+        let unlisted_bse_candles: HashSet<CoverageKey> =
+            [(99_999, EXCHANGE_SEGMENT_BSE_FNO), (1, EQUITY_SEGMENT)].into();
+        let unlisted_bse = build_coverage(&CoverageInputs {
+            day: test_day(),
+            today_ymd: 20_261_224,
+            open_secs: OPEN,
+            contracts: Some(&contracts),
+            record: None,
+            spot_wanted: Some(&spots),
+            fno_spots: Some(&spots),
+            spot_subscribed: Some(&subscribed),
+            candles: Some(&unlisted_bse_candles),
+            packets: Some(&packets),
+            names: Some(&names),
+        });
+        assert_eq!(unlisted_bse.without_options, vec!["NIFTY", "RELIANCE"]);
+        assert!(unlisted_bse.without_futures.is_empty());
+        assert_eq!(unlisted_bse.verdict, CoverageVerdict::Short);
+    }
+
+    #[test]
+    fn test_futures_read_mirrors_subscribe_record_availability() {
+        let contracts = vec![future_row(92_001, "NSE", "FUTIDX", "NIFTY", 75)];
+        let spots = vec![SpotName {
+            key: (1, EQUITY_SEGMENT),
+            symbol: "RELIANCE".to_owned(),
+        }];
+        let subscribed: HashMap<CoverageKey, u32> = [((1, EQUITY_SEGMENT), 32_400)].into();
+        let candles: HashSet<CoverageKey> =
+            [(92_001, EXCHANGE_SEGMENT_NSE_FNO), (1, EQUITY_SEGMENT)].into();
+        let packets: HashSet<CoverageKey> = candles.clone();
+        let names = NamesRecord {
+            date_ist: "2026-12-24".to_owned(),
+            names_checked: true,
+            ..NamesRecord::default()
+        };
+
+        let mut record = ContractDayRecord::new(test_day());
+        record.finished = true;
+        record.insert(
+            (92_001, EXCHANGE_SEGMENT_NSE_FNO),
+            ContractEntry {
+                state: SentState::Sent,
+                first_secs: Some(33_000),
+            },
+        );
+
+        let with_record = build_coverage(&CoverageInputs {
+            day: test_day(),
+            today_ymd: 20_261_224,
+            open_secs: OPEN,
+            contracts: Some(&contracts),
+            record: Some(&record),
+            spot_wanted: Some(&spots),
+            fno_spots: Some(&spots),
+            spot_subscribed: Some(&subscribed),
+            candles: Some(&candles),
+            packets: Some(&packets),
+            names: Some(&names),
+        });
+        assert!(with_record.futures_read());
+        assert!(with_record.options_read());
+
+        let without_record = build_coverage(&CoverageInputs {
+            day: test_day(),
+            today_ymd: 20_261_224,
+            open_secs: OPEN,
+            contracts: Some(&contracts),
+            record: None,
+            spot_wanted: Some(&spots),
+            fno_spots: Some(&spots),
+            spot_subscribed: Some(&subscribed),
+            candles: Some(&candles),
+            packets: Some(&packets),
+            names: Some(&names),
+        });
+        assert!(!without_record.futures_read());
+        assert!(!without_record.options_read());
+    }
+}

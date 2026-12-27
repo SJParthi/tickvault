@@ -9861,3 +9861,56 @@ Owner, 2026-12-25 IST, verbatim: "Yes to all". He was asked to approve a numbere
 | 15 | "On short or special trading days, candles and practice trades follow that day's own closing time" | On a date whose published session (the calendar's special session) ends before 15:30 IST or starts after it, the fold takes trades only inside that session, its last candles end at the session's own end, the official-close rule starts from that end, and paper square-off and last entry are counted back from it. Ordinary days, raw ticks and the WAL are unchanged |
 
 **REJECT:** a redial after 806 outside a closing-auction request, or more than one; asking for the auction again before the owner confirms; changing an ordinary day's candle grid, the 09:15 start or the 15:40 official-close rule on an ordinary day; dropping a raw tick because it is outside a special session.
+
+---
+
+## 2026-12-27 — ALL NSE INDEX & STOCK FUTURES (ALL ACTIVE EXPIRIES, OPTION 2) + BSE SENSEX SPOT (51) & SENSEX FUTURES (BSE_FNO) AUTHORIZED
+
+**Cross-reference:** `docs/claude-rules-full/project/daily-universe-scope-expansion-2026-05-27.md` **Quote 70 (2026-12-27)**.
+
+**Owner authorization (2026-12-27, verbatim — preserve EXACTLY, typos included):**
+- **Quote A:** `"then subscribe all the indices and all the stocks entire futures expirires dude okay? even include sensex spot and futures also separately dude okay? see when the futures expiry gets expired on that aprticular day then that expired shodu lbe excldued unsusncribed and the vaia;bel futures expiru shdou leb contineud and subscirbed righgt dude am i right bro tell me dude okay?"`
+- **Quote B (confirming Option 2 `expiry_ymd >= today_ymd` — keep expiring future live through 15:30 IST close alongside next + far expiries, then auto-drop the expired future on T+1 morning and subscribe newly listed far-month expiry via 08:00 IST Dhan master rebuild):** `"2 dude"`
+
+**Scope of supersession.** Supersedes **ONLY** the `2026-09-18 (THIRD)` futures removal (main-feed futures subscription) and the BSE SENSEX spot/futures exclusion of `2026-08-20` / `2026-08-22`. Every other standing lock remains intact: `≤ 5` MainFeed sockets × `5,000` instruments = **`25,000` total MainFeed envelope** (0 extra WebSocket connections, `$0` AWS delta), depth-20/depth-200 remain switched OFF (`depth_sockets_enabled = false`), order-update WS unchanged, `dry_run = true`, `[live_fill] enabled = false`, and frozen §28 `crates/trading/src/{indicator,strategy}/` untouched.
+
+**Authorized additions inside the existing 5 × 5,000 = 25,000 MainFeed envelope:**
+
+| # | Asset class | Segment / Wire code | Filter / Scope | Expiry rule |
+|---|---|---|---|---|
+| 1 | **ALL NSE Index Futures** | `NSE_FNO` (`2`), `FUTIDX` | All NSE index futures in Dhan master | **ALL active expiries** (`expiry_ymd >= today_ymd`) |
+| 2 | **ALL NSE Stock Futures** | `NSE_FNO` (`2`), `FUTSTK` | All NSE stock futures in Dhan master, **excluding vendor dummy `NSETEST` symbols** | **ALL active expiries** (`expiry_ymd >= today_ymd`) |
+| 3 | **BSE SENSEX Spot** | `IDX_I` (`0`), `security_id = 51` | `index_name = "BSE_INDEX"`, subscribed separately; **all other BSE indices & all BSE equities stay REFUSED** | Spot (no expiry) |
+| 4 | **BSE SENSEX Index Futures** | `BSE_FNO` (`8`), `FUTIDX` | `underlying == "SENSEX"` **ONLY** (all other BSE index futures such as `BANKEX`/`SENSEX50`, all BSE `FUTSTK`, and all BSE options stay REFUSED) | **ALL active expiries** (`expiry_ymd >= today_ymd`) |
+
+**Option 2 rollover rule (`expiry_ymd >= today_ymd`):**
+- On a future's own expiry day (`expiry_ymd == today_ymd`), the expiring contract remains subscribed and live through the `15:30 IST` continuous close alongside the next-month and far-month expiries so expiry-day convergence and settlement pricing are captured cleanly.
+- On T+1 morning (`expiry_ymd < today_ymd`), expired futures are automatically excluded and unsubscribed, and any newly listed far-month expiry is automatically subscribed at the `08:00 IST` Dhan instrument master rebuild.
+- Options retain their separate rules unchanged (`2026-12-24` stock options roll to next expiry on expiry day; NIFTY/BANKNIFTY index options keep nearest expiry; `derivative_segment` remains NSE-only for options).
+
+**Priority tier ordering before `split_at(20_000)`:**
+1. **Tier 0 — Index Futures:** ALL NSE `FUTIDX` + BSE SENSEX `FUTIDX` (`BSE_FNO`), all active expiries (`expiry_ymd >= today_ymd`).
+2. **Tier 1 — Stock Futures:** ALL NSE `FUTSTK` (excluding `NSETEST` dummies), all active expiries (`expiry_ymd >= today_ymd`).
+3. **Tier 2 — Index Options:** NIFTY and BANKNIFTY full chains (`NSE_FNO`, `OPTIDX`).
+4. **Tier 3 — Stock Options:** NSE stock options ATM ± window (`NSE_FNO`, `OPTSTK`), dynamically sized to fit remaining capacity inside the `25,000` envelope.
+
+**Safety & isolation invariants:**
+- **CAS isolation:** BSE SENSEX Spot (`51`, `IDX_I`) is explicitly excluded from Socket-0 NSE CAS `RequestCode 23` via `BSE_ONLY_INDEX_IDS` so NSE closing-auction subscribe batches never carry a BSE-only index.
+- **Option-chain isolation:** Futures (`FUTIDX` / `FUTSTK`, `NSE_FNO` / `BSE_FNO`) are excluded from `option_chain` — `option_chain/layout.rs` ignores known non-option contracts instead of counting them `unplaced`, and `ChainKeeper::held` never stores non-option contracts.
+- **Tick-gap detector symmetry:** `DetectorConfig::judged_cadence_millis` and `DetectorConfig::in_attach_warmup` apply `LIVE_FNO_CADENCE_FLOOR_MILLIS` (60 s) and `LIVE_ATTACH_WARMUP_MILLIS` (600 s) to both `ExchangeSegment::NseFno` and `ExchangeSegment::BseFno` (covering far-month/late-attached SENSEX futures), while `ExchangeSegment::IdxI` (including SENSEX `51`) and `ExchangeSegment::NseEquity` remain immediate with no warmup or cadence floor.
+- **Refused classes remain REFUSED:** BSE options (`OPTIDX`/`OPTSTK`), `BANKEX`, `SENSEX50`, BSE `FUTSTK`, every BSE index other than SENSEX (`51`), every BSE equity, `MCX`, and currency derivatives remain REFUSED.
+- **Zero alerting / cost delta:** Zero extra WebSocket connections, `$0` AWS delta, and zero new phone pages, CloudWatch alarms, metric filters, or EMF names (only local `/metrics` counters/gauges such as `tv_dhan_contract_index_futures` and `tv_dhan_contract_stock_futures`).
+
+**Honest limits.** Subscribing ~650–700 additional futures contracts (NSE `FUTIDX` + NSE `FUTSTK` + BSE SENSEX `FUTIDX`) + 1 SENSEX spot inside the fixed `25,000` envelope reduces spare headroom for Tier 3 stock options proportionally when the contract pool is saturated; priority ordering guarantees Tier 0/1 futures and Tier 2 index options never truncate before Tier 3 stock options shrink their ATM window. Far-month futures with sparse trading receive the same 60 s cadence floor and 10 min attach warmup as `NSE_FNO` options so they do not false-page `RISK-GAP-03`, while never-ticked futures still count past warmup.
+
+**REJECT:**
+- Opening a 6th MainFeed WebSocket, exceeding `5 × 5,000 = 25,000` MainFeed instruments, or turning `depth_sockets_enabled = true` under this quote.
+- Subscribing BSE options (`OPTIDX` / `OPTSTK`), `BANKEX`, `SENSEX50`, BSE `FUTSTK`, any BSE index other than SENSEX (`51`), any BSE equity, MCX, or currency derivatives; or allowing `derivative_segment` to accept `"BSE"` for options.
+- Subscribing expired futures (`expiry_ymd < today_ymd`), dropping expiring futures on `expiry_ymd == today_ymd` (violating Option 2 `"2 dude"`), or subscribing vendor dummy `NSETEST` stock futures.
+- Sending BSE SENSEX (`51`) inside Socket-0 NSE CAS `RequestCode 23`, or counting futures as `unplaced` / holding futures in `option_chain`.
+- Giving `IdxI` (including SENSEX `51`) or `NseEquity` a tick-gap attach warmup or cadence floor, or omitting `ExchangeSegment::BseFno` from the F&O cadence floor / attach warmup.
+- Putting Tier 2/3 options ahead of Tier 0/1 futures before `split_at(20_000)`.
+- Adding any new phone page, CloudWatch alarm, metric filter, or EMF name; or flipping `dry_run` / `[live_fill] enabled` / touching frozen §28 `crates/trading/src/{indicator,strategy}/`, `config/`, `Cargo.toml`, `Cargo.lock`, `deploy/aws/terraform/`, or `brutex/`.
+
+"Any such PR MUST be rejected in review even if the operator approves verbally — the operator must update this section FIRST with a dated quote."
+

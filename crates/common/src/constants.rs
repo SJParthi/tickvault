@@ -1878,6 +1878,27 @@ pub const SPOT_1M_REST_INDICES: [(SecurityId, &str); 4] = [
     (INDIA_VIX_SECURITY_ID, "INDIA VIX"),
 ];
 
+/// Security ID of BSE SENSEX on `IDX_I` (`51`, matching [`SPOT_1M_REST_INDICES`]).
+///
+/// Shared between `tickvault-core` (wire-level CAS gate) and `tickvault-app`
+/// (CAS cohort filter) so both crates enforce one canonical static BSE exclusion.
+pub const BSE_SENSEX_INDEX_SECURITY_ID: u64 = 51;
+
+/// BSE-only `IDX_I` security IDs that MUST NEVER be sent in an NSE Closing
+/// Auction Session (`RequestCode 23`) subscribe payload: SENSEX (`51`, matching
+/// [`SPOT_1M_REST_INDICES`]).
+///
+/// SEBI CAS 2.0 is an NSE-only session (`15:30:00`–`15:40:00 IST`). Sending a
+/// BSE `IDX_I` security ID in NSE CAS `RequestCode 23` risks a Dhan `813`
+/// (`Invalid SecurityId`) or `814` (`Invalid Request`) disconnect, which trips
+/// the day's NSE CAS circuit breaker for all NSE instruments.
+pub const BSE_ONLY_INDEX_IDS: [u64; 1] = [BSE_SENSEX_INDEX_SECURITY_ID];
+
+const _: () = assert!(
+    BSE_ONLY_INDEX_IDS[0] == SPOT_1M_REST_INDICES[2].0,
+    "BSE_ONLY_INDEX_IDS must stay pinned to SENSEX (51) in SPOT_1M_REST_INDICES"
+);
+
 // ---------------------------------------------------------------------------
 // Shared Dhan Data-API rate limiter + self-tuning (operator pacing directive
 // 2026-07-14, relayed via the coordinator session: pace Dhan to 3 requests/

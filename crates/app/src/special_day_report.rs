@@ -68,13 +68,32 @@ pub enum DayLook {
     NothingToCompare,
 }
 
+/// All NSE and BSE F&O index future underlying symbols.
+///
+/// Broader than [`FULL_CHAIN_INDEX_SYMBOLS`] (`NIFTY`, `BANKNIFTY`, `SENSEX`):
+/// all NSE index futures (`NIFTY`, `BANKNIFTY`, `FINNIFTY`, `MIDCPNIFTY`,
+/// `NIFTYNXT50`) plus BSE `SENSEX` are subscribed, and BSE also lists `BANKEX`
+/// and `SENSEX50`. Listing all 8 explicitly ensures `FINNIFTY-*-FUT`,
+/// `MIDCPNIFTY-*-FUT`, and `NIFTYNXT50-*-FUT` classify as `index_futures` and
+/// never fall into `stock_futures` to mask a total `FUTSTK` outage.
+pub const INDEX_FUTURE_SYMBOLS: &[&str] = &[
+    "NIFTY",
+    "BANKNIFTY",
+    "FINNIFTY",
+    "MIDCPNIFTY",
+    "NIFTYNXT50",
+    "SENSEX",
+    "BANKEX",
+    "SENSEX50",
+];
+
 /// An option candle saved with no contract name. It cannot be told apart as
 /// index or stock, so it never stands in for either.
 const KIND_UNNAMED_OPTIONS: &str = "unnamed_options";
 
 /// Compares today's kinds with the comparison day's. Unnamed options are
 /// counted in the line but are never themselves "missing". Pure, O(kinds²),
-/// at most six kinds.
+/// at most eight kinds.
 #[must_use]
 pub fn compare_kinds(today: &[KindCount], before: &[KindCount]) -> DayLook {
     let recorded = |counts: &[KindCount]| {
@@ -111,11 +130,18 @@ pub fn look_at_secs(session_end: u32) -> u32 {
         .saturating_add(REPORT_DELAY_SECS)
 }
 
-/// Instruments with 1-minute candles on `day`, by kind. An index option is
-/// told from a stock option by its stored name (`NIFTY-...`); one stored with
-/// no name is its own kind. An instrument is a security id in a segment.
+/// Instruments with 1-minute candles on `day`, by kind. Futures are told by
+/// their `-FUT` suffix and index futures by [`INDEX_FUTURE_SYMBOLS`]; an index
+/// option is told from a stock option by its stored name (`NIFTY-...`); one
+/// stored with no name is its own kind. An instrument is a security id in a
+/// segment.
 #[must_use]
 pub fn kind_counts_sql(day: NaiveDate) -> String {
+    let index_future_names = INDEX_FUTURE_SYMBOLS
+        .iter()
+        .map(|s| format!("contract like '{s}-%'"))
+        .collect::<Vec<_>>()
+        .join(" or ");
     let index_names = FULL_CHAIN_INDEX_SYMBOLS
         .iter()
         .map(|s| format!("contract like '{s}-%'"))
@@ -127,6 +153,8 @@ pub fn kind_counts_sql(day: NaiveDate) -> String {
          when segment = 'IDX_I' then 'index_spot' \
          when segment in ('NSE_EQ', 'BSE_EQ') then 'stock_spot' \
          when segment in ('NSE_FNO', 'BSE_FNO') and contract is null then '{KIND_UNNAMED_OPTIONS}' \
+         when segment in ('NSE_FNO', 'BSE_FNO') and contract like '%-FUT' and ({index_future_names}) then 'index_futures' \
+         when segment in ('NSE_FNO', 'BSE_FNO') and contract like '%-FUT' then 'stock_futures' \
          when segment in ('NSE_FNO', 'BSE_FNO') and ({index_names}) then 'index_options' \
          when segment in ('NSE_FNO', 'BSE_FNO') then 'stock_options' \
          else 'other' end kind \
@@ -357,6 +385,201 @@ mod tests {
     }
 
     #[test]
+    fn test_kind_counts_sql_distinguishes_futures_options_and_unnamed_in_order() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 24).expect("date");
+        let sql = kind_counts_sql(day);
+        let index_future_names = INDEX_FUTURE_SYMBOLS
+            .iter()
+            .map(|s| format!("contract like '{s}-%'"))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        let index_names =
+            "contract like 'NIFTY-%' or contract like 'BANKNIFTY-%' or contract like 'SENSEX-%'";
+        let unnamed = format!(
+            "when segment in ('NSE_FNO', 'BSE_FNO') and contract is null then '{KIND_UNNAMED_OPTIONS}'"
+        );
+        let index_futures = format!(
+            "when segment in ('NSE_FNO', 'BSE_FNO') and contract like '%-FUT' and ({index_future_names}) then 'index_futures'"
+        );
+        let stock_futures =
+            "when segment in ('NSE_FNO', 'BSE_FNO') and contract like '%-FUT' then 'stock_futures'";
+        let index_options = format!(
+            "when segment in ('NSE_FNO', 'BSE_FNO') and ({index_names}) then 'index_options'"
+        );
+        let stock_options = "when segment in ('NSE_FNO', 'BSE_FNO') then 'stock_options'";
+
+        let pos_unnamed = sql.find(&unnamed).expect("unnamed_options arm");
+        let pos_idx_fut = sql.find(&index_futures).expect("index_futures arm");
+        let pos_stk_fut = sql.find(stock_futures).expect("stock_futures arm");
+        let pos_idx_opt = sql.find(&index_options).expect("index_options arm");
+        let pos_stk_opt = sql.find(stock_options).expect("stock_options arm");
+
+        assert!(pos_unnamed < pos_idx_fut);
+        assert!(pos_idx_fut < pos_stk_fut);
+        assert!(pos_stk_fut < pos_idx_opt);
+        assert!(pos_idx_opt < pos_stk_opt);
+
+        let before = counts(&[
+            ("index_spot", 3),
+            ("stock_spot", 210),
+            ("index_futures", 18),
+            ("stock_futures", 600),
+            ("index_options", 400),
+            ("stock_options", 19_000),
+        ]);
+        let missing_fut = counts(&[
+            ("index_spot", 3),
+            ("stock_spot", 210),
+            ("stock_futures", 600),
+            ("index_options", 400),
+            ("stock_options", 19_000),
+        ]);
+        assert_eq!(
+            compare_kinds(&missing_fut, &before),
+            DayLook::Missing(vec!["index_futures".to_owned()])
+        );
+        assert_eq!(compare_kinds(&before, &before), DayLook::AllKindsPresent);
+    }
+
+    /// Regression (W46-RedTeam-5): `FINNIFTY`, `MIDCPNIFTY`, `NIFTYNXT50`,
+    /// `BANKEX`, and `SENSEX50` futures must match the `index_futures` SQL
+    /// `CASE` arm rather than falling into `stock_futures`, so they can never
+    /// mask a total `FUTSTK` outage.
+    #[test]
+    fn test_index_future_symbols_never_fall_into_stock_futures_or_mask_outage() {
+        use std::collections::{BTreeMap, HashSet};
+
+        assert_eq!(
+            INDEX_FUTURE_SYMBOLS,
+            [
+                "NIFTY",
+                "BANKNIFTY",
+                "FINNIFTY",
+                "MIDCPNIFTY",
+                "NIFTYNXT50",
+                "SENSEX",
+                "BANKEX",
+                "SENSEX50",
+            ]
+            .as_slice()
+        );
+        let unique: HashSet<&str> = INDEX_FUTURE_SYMBOLS.iter().copied().collect();
+        assert_eq!(unique.len(), INDEX_FUTURE_SYMBOLS.len());
+        for &sym in FULL_CHAIN_INDEX_SYMBOLS {
+            assert!(
+                unique.contains(sym),
+                "FULL_CHAIN_INDEX_SYMBOLS entry `{sym}` missing from INDEX_FUTURE_SYMBOLS"
+            );
+        }
+        for &sym in INDEX_FUTURE_SYMBOLS {
+            assert!(
+                !sym.is_empty()
+                    && sym
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()),
+                "unsafe SQL literal symbol `{sym}`"
+            );
+        }
+
+        // Parse the actual generated `index_futures` LIKE clauses from SQL so
+        // this test evaluates the emitted SQL predicate directly.
+        let day = NaiveDate::from_ymd_opt(2026, 12, 24).expect("date");
+        let sql = kind_counts_sql(day);
+        let prefix = "when segment in ('NSE_FNO', 'BSE_FNO') and contract like '%-FUT' and (";
+        let suffix = ") then 'index_futures'";
+        let start = sql.find(prefix).expect("index_futures arm") + prefix.len();
+        let end = start + sql[start..].find(suffix).expect("index_futures arm end");
+        let sql_idx_fut_prefixes: Vec<&str> = sql[start..end]
+            .split(" or ")
+            .map(|clause| {
+                clause
+                    .strip_prefix("contract like '")
+                    .and_then(|rest| rest.strip_suffix("%'"))
+                    .unwrap_or_else(|| panic!("unexpected LIKE clause: {clause}"))
+            })
+            .collect();
+
+        let classify_fno = |contract: Option<&str>| -> &'static str {
+            let Some(label) = contract else {
+                return KIND_UNNAMED_OPTIONS;
+            };
+            if label.ends_with("-FUT") {
+                if sql_idx_fut_prefixes.iter().any(|p| label.starts_with(p)) {
+                    "index_futures"
+                } else {
+                    "stock_futures"
+                }
+            } else if FULL_CHAIN_INDEX_SYMBOLS
+                .iter()
+                .any(|sym| label.starts_with(&format!("{sym}-")))
+            {
+                "index_options"
+            } else {
+                "stock_options"
+            }
+        };
+
+        for label in [
+            "NIFTY-29Dec2026-FUT",
+            "BANKNIFTY-29Dec2026-FUT",
+            "FINNIFTY-29Dec2026-FUT",
+            "MIDCPNIFTY-29Dec2026-FUT",
+            "NIFTYNXT50-29Dec2026-FUT",
+            "SENSEX-29Dec2026-FUT",
+            "BANKEX-29Dec2026-FUT",
+            "SENSEX50-29Dec2026-FUT",
+        ] {
+            assert_eq!(
+                classify_fno(Some(label)),
+                "index_futures",
+                "`{label}` must classify as index_futures, never stock_futures"
+            );
+        }
+        for label in ["RELIANCE-29Dec2026-FUT", "BAJAJ-AUTO-29Dec2026-FUT"] {
+            assert_eq!(classify_fno(Some(label)), "stock_futures", "`{label}`");
+        }
+        assert_eq!(classify_fno(None), KIND_UNNAMED_OPTIONS);
+
+        // Simulate a special day where stock futures suffered a 100% outage while
+        // FINNIFTY, MIDCPNIFTY, and NIFTYNXT50 futures traded normally.
+        let mut today_map: BTreeMap<&str, i64> = BTreeMap::from([
+            ("index_spot", 3),
+            ("stock_spot", 210),
+            ("index_options", 400),
+            ("stock_options", 19_000),
+        ]);
+        for label in [
+            "FINNIFTY-29Dec2026-FUT",
+            "MIDCPNIFTY-29Dec2026-FUT",
+            "NIFTYNXT50-29Dec2026-FUT",
+        ] {
+            *today_map.entry(classify_fno(Some(label))).or_insert(0) += 1;
+        }
+        assert_eq!(today_map.get("index_futures"), Some(&3));
+        assert_eq!(today_map.get("stock_futures"), None);
+
+        let before = counts(&[
+            ("index_spot", 3),
+            ("stock_spot", 210),
+            ("index_futures", 18),
+            ("stock_futures", 600),
+            ("index_options", 400),
+            ("stock_options", 19_000),
+        ]);
+        let today: Vec<KindCount> = today_map
+            .into_iter()
+            .map(|(k, v)| KindCount {
+                kind: k.to_owned(),
+                instruments: v,
+            })
+            .collect();
+        assert_eq!(
+            compare_kinds(&today, &before),
+            DayLook::Missing(vec!["stock_futures".to_owned()])
+        );
+    }
+
+    #[test]
     fn test_parse_kind_counts_refuses_what_it_cannot_read() {
         assert_eq!(
             parse_kind_counts(r#"{"dataset":[["index_spot",3],["stock_options",0]]}"#),
@@ -380,17 +603,29 @@ mod tests {
         /// today does not.
         #[test]
         fn proptest_compare_kinds_matches_the_set_difference(
-            today in proptest::collection::vec(0i64..3, 5),
-            before in proptest::collection::vec(0i64..3, 5),
+            today in proptest::collection::vec(0i64..3, 7),
+            before in proptest::collection::vec(0i64..3, 7),
         ) {
-            const KINDS: [&str; 5] =
-                ["index_spot", "stock_spot", "index_options", "stock_options", "other"];
+            const KINDS: [&str; 7] = [
+                "index_spot",
+                "stock_spot",
+                "index_futures",
+                "stock_futures",
+                "index_options",
+                "stock_options",
+                "other",
+            ];
             let rows = |n: &[i64]| {
                 counts(&KINDS.iter().copied().zip(n.iter().copied()).collect::<Vec<_>>())
             };
-            let want: Vec<String> = (0..5)
-                .filter(|i| before[*i] > 0 && today[*i] == 0)
-                .map(|i| KINDS[i].to_owned())
+            let want: Vec<String> = KINDS
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| {
+                    before.get(i).copied().unwrap_or(0) > 0
+                        && today.get(i).copied().unwrap_or(0) == 0
+                })
+                .map(|(_, kind)| (*kind).to_owned())
                 .collect();
             let got = compare_kinds(&rows(&today), &rows(&before));
             if today.iter().all(|n| *n == 0) {

@@ -29,6 +29,8 @@ const CONTRACTS_MISSING_METRIC: &str = "tv_dhan_contracts_not_subscribed";
 const STOCKS_WITHOUT_PRICE_METRIC: &str = "tv_dhan_contract_underlyings_without_spot";
 const STOCKS_WITH_OPTIONS_METRIC: &str = "tv_dhan_contract_stock_option_underlyings";
 const LEFT_OUT_FOR_ROOM_METRIC: &str = "tv_dhan_contracts_left_out_for_room";
+const INDEX_FUTURES_METRIC: &str = "tv_dhan_contract_index_futures";
+const STOCK_FUTURES_METRIC: &str = "tv_dhan_contract_stock_futures";
 
 /// A good disk sync this recent reads green: the log syncs about once a
 /// second while messages arrive.
@@ -59,6 +61,8 @@ pub(crate) struct PipelineReadings {
     stocks_without_price: Option<f64>,
     stocks_with_options: Option<f64>,
     left_out_for_room: Option<f64>,
+    index_futures: Option<f64>,
+    stock_futures: Option<f64>,
 }
 
 impl PipelineReadings {
@@ -83,6 +87,8 @@ impl PipelineReadings {
             STOCKS_WITHOUT_PRICE_METRIC => max_into(&mut self.stocks_without_price, value),
             STOCKS_WITH_OPTIONS_METRIC => max_into(&mut self.stocks_with_options, value),
             LEFT_OUT_FOR_ROOM_METRIC => max_into(&mut self.left_out_for_room, value),
+            INDEX_FUTURES_METRIC => max_into(&mut self.index_futures, value),
+            STOCK_FUTURES_METRIC => max_into(&mut self.stock_futures, value),
             _ => {}
         }
     }
@@ -299,8 +305,17 @@ pub(super) fn options_section(exporter: Option<&ExporterReadings>, ist_now: i64)
                 let no_room = left_out.filter(|n| *n > 0).map_or_else(String::new, |n| {
                     format!(" · left out, no room {}", group_digits(n))
                 });
+                let futures = if p.index_futures.is_some() || p.stock_futures.is_some() {
+                    format!(
+                        " · futures {} idx / {} stk",
+                        figure(p.index_futures),
+                        figure(p.stock_futures),
+                    )
+                } else {
+                    String::new()
+                };
                 Tile::new(LABEL, value, light).with_detail(format!(
-                    "missing {} · stocks with no price {} of {}{no_room}",
+                    "missing {} · stocks with no price {} of {}{no_room}{futures}",
                     group_digits(missing),
                     figure(p.stocks_without_price),
                     figure(p.stocks_with_options),
@@ -510,6 +525,42 @@ tv_dhan_contract_stock_option_underlyings 208
         assert_eq!(all.value, "20,404 of 20,404 wanted");
     }
 
+    #[test]
+    fn test_options_section_shows_futures_counts_when_present_without_greying_when_absent() {
+        // Absent on an older scrape: tile stays green and detail omits futures.
+        let without = options_section(Some(&parse_metrics_text(HEALTHY)), IST_0930_25)
+            .tiles
+            .remove(0);
+        assert_eq!(without.status, Light::Green);
+        assert_eq!(without.value, "23,192 of 23,192 wanted");
+        assert_eq!(without.detail, "missing 0 · stocks with no price 0 of 208");
+
+        // Both futures gauges present: appended to detail, tile stays green.
+        let with_both = format!(
+            "{HEALTHY}tv_dhan_contract_index_futures 15\ntv_dhan_contract_stock_futures 1248\n"
+        );
+        let both = options_section(Some(&parse_metrics_text(&with_both)), IST_0930_25)
+            .tiles
+            .remove(0);
+        assert_eq!(both.status, Light::Green);
+        assert_eq!(both.value, "23,192 of 23,192 wanted");
+        assert_eq!(
+            both.detail,
+            "missing 0 · stocks with no price 0 of 208 · futures 15 idx / 1,248 stk"
+        );
+
+        // Only one futures gauge present: the other prints "unknown" and tile stays green.
+        let with_idx_only = format!("{HEALTHY}tv_dhan_contract_index_futures 12\n");
+        let idx_only = options_section(Some(&parse_metrics_text(&with_idx_only)), IST_0930_25)
+            .tiles
+            .remove(0);
+        assert_eq!(idx_only.status, Light::Green);
+        assert_eq!(
+            idx_only.detail,
+            "missing 0 · stocks with no price 0 of 208 · futures 12 idx / unknown stk"
+        );
+    }
+
     /// The names are spelled out here because this crate cannot see all of
     /// their publishers. A rename there would turn the tile grey for good.
     #[test]
@@ -546,6 +597,8 @@ tv_dhan_contract_stock_option_underlyings 208
                     STOCKS_WITHOUT_PRICE_METRIC,
                     STOCKS_WITH_OPTIONS_METRIC,
                     LEFT_OUT_FOR_ROOM_METRIC,
+                    INDEX_FUTURES_METRIC,
+                    STOCK_FUTURES_METRIC,
                 ][..],
             ),
         ] {

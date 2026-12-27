@@ -119,6 +119,9 @@ pub fn build_layout(
                     *held = owner(*key);
                 }
             }
+            // Known futures share NSE_FNO / BSE_FNO with options; they belong
+            // outside the option chain and are never "unplaced".
+            ContractLookup::Known(_) => {}
             _ => unplaced += 1,
         }
     }
@@ -292,5 +295,71 @@ mod tests {
         assert_eq!(l.groups[0].underlying_key, None);
         assert!(l.groups[0].ladder.is_none());
         assert_eq!((l.rows[0].rung, l.rows[0].lot), (None, None));
+    }
+
+    #[test]
+    fn test_build_layout_skips_known_nse_and_bse_futures_without_unplaced() {
+        use tickvault_common::constants::{EXCHANGE_SEGMENT_BSE_FNO, EXCHANGE_SEGMENT_NSE_FNO};
+
+        use crate::dhan_contract_universe::ContractRow;
+
+        let future_row =
+            |id: u64, exchange: &str, class: &str, underlying: &str, lot: u32| ContractRow {
+                i: id,
+                x: exchange.into(),
+                c: class.into(),
+                e: EXPIRY,
+                s: 0,
+                l: String::new(),
+                u: underlying.into(),
+                z: lot,
+            };
+
+        let mut rows = vec![
+            future_row(50_001, "NSE", "FUTIDX", "NIFTY", 75),
+            future_row(50_002, "NSE", "FUTSTK", "RELIANCE", 500),
+            future_row(60_001, "BSE", "FUTIDX", "SENSEX", 20),
+        ];
+        let table = facts(&rows);
+        let watched_futures = [
+            (50_001, EXCHANGE_SEGMENT_NSE_FNO),
+            (50_002, EXCHANGE_SEGMENT_NSE_FNO),
+            (60_001, EXCHANGE_SEGMENT_BSE_FNO),
+        ];
+        let l = build_layout(&table, &watched_futures, owner);
+        assert_eq!(l.unplaced, 0);
+        assert!(l.groups.is_empty());
+        assert!(l.rows.is_empty());
+
+        // An unlisted derivative key on NSE_FNO or BSE_FNO still counts as unplaced.
+        for unlisted in [
+            (99_999, EXCHANGE_SEGMENT_NSE_FNO),
+            (99_998, EXCHANGE_SEGMENT_BSE_FNO),
+        ] {
+            let mut mixed = watched_futures.to_vec();
+            mixed.push(unlisted);
+            let l = build_layout(&table, &mixed, owner);
+            assert_eq!(l.unplaced, 1, "unlisted key {unlisted:?} must be unplaced");
+            assert!(l.groups.is_empty());
+            assert!(l.rows.is_empty());
+        }
+
+        // Futures alongside a watched option chain leave `unplaced == 0` and
+        // add zero future rows or groups to the option chain.
+        rows.extend(chain(
+            "OPTIDX",
+            "NIFTY",
+            EXPIRY,
+            &[2_400_000, 2_405_000],
+            NIFTY_IDS,
+        ));
+        let combined = facts(&rows);
+        let mut mixed = watched_futures.to_vec();
+        mixed.push((NIFTY_IDS, EXCHANGE_SEGMENT_NSE_FNO));
+        let l = build_layout(&combined, &mixed, owner);
+        assert_eq!(l.unplaced, 0);
+        assert_eq!(l.groups.len(), 1);
+        assert_eq!(&*l.groups[0].underlying, "NIFTY");
+        assert_eq!(l.rows.len(), 4);
     }
 }
