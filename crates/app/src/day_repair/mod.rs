@@ -278,10 +278,110 @@ pub fn is_day_file(rel: &Path, day: &str, hours: (u64, u64)) -> bool {
     false
 }
 
-/// Every day file under `root` in its source folder, sorted. O(files).
-#[must_use]
-// TEST-EXEMPT: covered by proptest_crash_and_resume_over_every_step and test_clean_run_copies_drops_moves_rebuilds_verifies_and_marks_done.
-pub fn list_day_files(root: &Path, day: &str, hours: (u64, u64)) -> Vec<PathBuf> {
+/// Reads regular-file entry names from `base/rel` without following any
+/// symlink component (opening via `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` and
+/// reading directly from the pinned directory fd on Unix).
+///
+/// An absent directory or missing component (`ErrorKind::NotFound` / `ENOENT`)
+/// returns an empty list; any other error (`PermissionDenied`, `EIO`,
+/// symlinked directory or intermediate component, etc.) returns `Err` so the
+/// repair never silently misses files or WAL segments. O(entries).
+fn read_regular_dir_entries_under(
+    base: &Path,
+    rel: &Path,
+) -> anyhow::Result<Vec<std::ffi::OsString>> {
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        use rustix::fs::{AtFlags, Dir, FileType, statat};
+
+        let Some(dir_file) = open_dir_under_nofollow(base, rel)? else {
+            return Ok(Vec::new());
+        };
+        let target_display = base.join(rel);
+        let dir = Dir::read_from(&dir_file)
+            .map_err(std::io::Error::from)
+            .with_context(|| format!("read_dir {}", target_display.display()))?;
+        let mut names = Vec::new();
+        for entry in dir {
+            let entry = entry
+                .map_err(std::io::Error::from)
+                .with_context(|| format!("read entry in {}", target_display.display()))?;
+            let raw_name = entry.file_name();
+            let bytes = raw_name.to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            let ft = match entry.file_type() {
+                FileType::Unknown => statat(&dir_file, raw_name, AtFlags::SYMLINK_NOFOLLOW)
+                    .map(|st| FileType::from_raw_mode(st.st_mode))
+                    .map_err(std::io::Error::from)
+                    .with_context(|| {
+                        format!(
+                            "statat {:?} in {}",
+                            OsStr::from_bytes(bytes),
+                            target_display.display()
+                        )
+                    })?,
+                known => known,
+            };
+            if ft == FileType::RegularFile {
+                names.push(OsStr::from_bytes(bytes).to_os_string());
+            }
+        }
+        Ok(names)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut cur = base.to_path_buf();
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => bail!(
+                "{} is not a regular directory (refusing symlink or non-directory)",
+                cur.display()
+            ),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(err).with_context(|| format!("symlink_metadata {}", cur.display()));
+            }
+        }
+        for comp in rel.components() {
+            cur.push(comp);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) if meta.file_type().is_dir() => {}
+                Ok(_) => bail!(
+                    "{} is not a regular directory (refusing symlink or non-directory)",
+                    cur.display()
+                ),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(err) => {
+                    return Err(err).with_context(|| format!("symlink_metadata {}", cur.display()));
+                }
+            }
+        }
+        let rd = std::fs::read_dir(&cur).with_context(|| format!("read_dir {}", cur.display()))?;
+        let mut names = Vec::new();
+        for entry in rd {
+            let entry = entry.with_context(|| format!("read entry in {}", cur.display()))?;
+            let ft = entry
+                .file_type()
+                .with_context(|| format!("file_type {}", entry.path().display()))?;
+            if ft.is_file() {
+                names.push(entry.file_name());
+            }
+        }
+        Ok(names)
+    }
+}
+
+/// Every regular day file under `root` in its source folder, sorted. Fails
+/// closed on `read_dir` / entry errors or symlinked folders. O(files).
+///
+/// # Errors
+/// Any watched folder is a symlink/non-directory or cannot be read.
+pub fn list_day_files(root: &Path, day: &str, hours: (u64, u64)) -> anyhow::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     for dir in [
         "data/spill",
@@ -290,21 +390,15 @@ pub fn list_day_files(root: &Path, day: &str, hours: (u64, u64)) -> Vec<PathBuf>
         "data/dlq/replaying",
         "data/spill/ticks",
     ] {
-        let Ok(rd) = std::fs::read_dir(root.join(dir)) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            if !entry.file_type().is_ok_and(|t| t.is_file()) {
-                continue;
-            }
-            let rel = Path::new(dir).join(entry.file_name());
+        for name in read_regular_dir_entries_under(root, Path::new(dir))? {
+            let rel = Path::new(dir).join(name);
             if is_day_file(&rel, day, hours) {
                 out.push(rel);
             }
         }
     }
     out.sort();
-    out
+    Ok(out)
 }
 
 /// Where a moved day file lands: `data/<rest>` becomes
@@ -318,17 +412,23 @@ pub fn held_target(rel: &Path) -> PathBuf {
 
 /// WAL segments of `day` still waiting for replay (in the WAL folder or its
 /// `replaying/`): replaying them next to the rebuilt rows would write the
-/// wrong times again, so the repair refuses. O(files).
-#[must_use]
-pub fn waiting_wal_segments(wal_dir: &Path, day: NaiveDate) -> Vec<PathBuf> {
+/// wrong times again, so the repair refuses. Fails closed on directory read
+/// errors and ignores non-regular entries (symlinks/FIFOs/dirs). O(files).
+///
+/// # Errors
+/// The WAL folder or its `replaying/` subfolder is a symlink/non-directory or
+/// cannot be read, or the day's receipt bounds cannot be computed.
+pub fn waiting_wal_segments(wal_dir: &Path, day: NaiveDate) -> anyhow::Result<Vec<PathBuf>> {
+    let bounds = rebuild::day_receipt_bounds_nanos(day)?;
     let mut out = Vec::new();
-    for dir in [wal_dir.to_path_buf(), wal_dir.join("replaying")] {
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue;
+    for sub in ["", "replaying"] {
+        let dir = if sub.is_empty() {
+            wal_dir.to_path_buf()
+        } else {
+            wal_dir.join(sub)
         };
-        for entry in rd.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
+        for raw_name in read_regular_dir_entries_under(wal_dir, Path::new(sub))? {
+            let Some(name) = raw_name.to_str() else {
                 continue;
             };
             let Some(nanos) = tickvault_storage::ws_frame_spill::segment_name_nanos(name) else {
@@ -337,15 +437,13 @@ pub fn waiting_wal_segments(wal_dir: &Path, day: NaiveDate) -> Vec<PathBuf> {
             let Ok(nanos) = i64::try_from(nanos) else {
                 continue;
             };
-            if let Ok(bounds) = rebuild::day_receipt_bounds_nanos(day)
-                && rebuild::receipt_day(nanos, bounds) == rebuild::ReceiptDay::On
-            {
+            if rebuild::receipt_day(nanos, bounds) == rebuild::ReceiptDay::On {
                 out.push(dir.join(name));
             }
         }
     }
     out.sort();
-    out
+    Ok(out)
 }
 
 /// One held-kind partition of the day.
@@ -434,27 +532,20 @@ pub struct Preflight {
     pub raw_problems: Vec<String>,
 }
 
-/// The names of every WAL segment on the box whose name falls on `day`
+/// The names of every regular WAL segment on the box whose name falls on `day`
 /// (receipt day), in the WAL folder and its `replaying/`, `settling/` and
-/// `archive/` folders, sorted and deduplicated. O(files).
-#[must_use]
-pub fn local_day_segment_names(wal_dir: &Path, day: NaiveDate) -> Vec<String> {
-    let Ok(bounds) = rebuild::day_receipt_bounds_nanos(day) else {
-        return Vec::new();
-    };
+/// `archive/` folders, sorted and deduplicated. Fails closed on directory read
+/// errors. O(files).
+///
+/// # Errors
+/// Any WAL subfolder is a symlink/non-directory or cannot be read, or receipt
+/// bounds fail.
+pub fn local_day_segment_names(wal_dir: &Path, day: NaiveDate) -> anyhow::Result<Vec<String>> {
+    let bounds = rebuild::day_receipt_bounds_nanos(day)?;
     let mut out = std::collections::BTreeSet::new();
-    for dir in [
-        wal_dir.to_path_buf(),
-        wal_dir.join("replaying"),
-        wal_dir.join("settling"),
-        wal_dir.join("archive"),
-    ] {
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
+    for sub in ["", "replaying", "settling", "archive"] {
+        for raw_name in read_regular_dir_entries_under(wal_dir, Path::new(sub))? {
+            let Some(name) = raw_name.to_str() else {
                 continue;
             };
             let Some(nanos) = tickvault_storage::ws_frame_spill::segment_name_nanos(name)
@@ -467,7 +558,7 @@ pub fn local_day_segment_names(wal_dir: &Path, day: NaiveDate) -> Vec<String> {
             }
         }
     }
-    out.into_iter().collect()
+    Ok(out.into_iter().collect())
 }
 
 /// The local segment names with no canonical copy among the raw-frame
@@ -490,35 +581,33 @@ pub fn segments_missing_from_listing(local: &[String], keys: &[(String, u64)]) -
 /// hours more of margin).
 const SPILL_DAY_BOUNDARY_HOURS: u64 = 8;
 
-/// Tick spill files whose name hour (the hour they were WRITTEN) falls in the
-/// first [`SPILL_DAY_BOUNDARY_HOURS`] of `day` or of the day after: such a
-/// file can hold the previous day's rows, so moving it (or leaving it) by its
-/// name would put rows on the wrong side of the repair (2026-11-21 review).
-/// `hours` is [`day_unix_hours`]. O(files).
-#[must_use]
-pub fn boundary_tick_spill_files(root: &Path, hours: (u64, u64)) -> Vec<PathBuf> {
+/// Regular tick spill files whose name hour (the hour they were WRITTEN) falls
+/// in the first [`SPILL_DAY_BOUNDARY_HOURS`] of `day` or of the day after:
+/// such a file can hold the previous day's rows, so moving it (or leaving it)
+/// by its name would put rows on the wrong side of the repair (2026-11-21
+/// review). `hours` is [`day_unix_hours`]. Fails closed on directory read
+/// errors. O(files).
+///
+/// # Errors
+/// `data/spill/ticks` is a symlink/non-directory or cannot be read.
+pub fn boundary_tick_spill_files(root: &Path, hours: (u64, u64)) -> anyhow::Result<Vec<PathBuf>> {
     let next = hours.1.saturating_add(1);
     let in_boundary = |h: u64| {
         (h >= hours.0 && h < hours.0.saturating_add(SPILL_DAY_BOUNDARY_HOURS))
             || (h >= next && h < next.saturating_add(SPILL_DAY_BOUNDARY_HOURS))
     };
     let mut out = Vec::new();
-    let Ok(rd) = std::fs::read_dir(root.join("data/spill/ticks")) else {
-        return out;
-    };
-    for entry in rd.flatten() {
-        let name = entry.file_name();
-        if entry.file_type().is_ok_and(|t| t.is_file())
-            && name
-                .to_str()
-                .and_then(tick_spill_hour)
-                .is_some_and(in_boundary)
+    for name in read_regular_dir_entries_under(root, Path::new("data/spill/ticks"))? {
+        if name
+            .to_str()
+            .and_then(tick_spill_hour)
+            .is_some_and(in_boundary)
         {
             out.push(Path::new("data/spill/ticks").join(name));
         }
     }
     out.sort();
-    out
+    Ok(out)
 }
 
 /// Why `apply` must not start (empty means go). Pure.
@@ -690,27 +779,269 @@ async fn ensure_file_copied<I: RepairIo>(
     Ok(rec)
 }
 
-/// Moves one day file into the held folder (rename only, then a sync of
-/// both folders). O(1).
+/// Opens `base` and walks every normal component of `rel` without following
+/// symlinks (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`). Returns
+/// `Ok(None)` when `base` or any component of `rel` does not exist (`ENOENT`),
+/// and `Err` on any symlink, non-directory, `..`, or I/O error.
+#[cfg(unix)]
+fn open_dir_under_nofollow(base: &Path, rel: &Path) -> anyhow::Result<Option<std::fs::File>> {
+    use std::path::Component;
+
+    use rustix::fs::{CWD, Mode, OFlags, openat};
+
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = match openat(CWD, base, dir_flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(errno) => {
+            return Err(std::io::Error::from(errno)).with_context(|| {
+                format!(
+                    "{} is not a regular directory (refusing symlink or non-directory)",
+                    base.display()
+                )
+            });
+        }
+    };
+    let mut cur = std::fs::File::from(fd);
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                let next = match openat(&cur, seg, dir_flags, Mode::empty()) {
+                    Ok(fd) => fd,
+                    Err(rustix::io::Errno::NOENT) => return Ok(None),
+                    Err(errno) => {
+                        return Err(std::io::Error::from(errno)).with_context(|| {
+                            format!(
+                                "{} (component {:?}) is not a regular directory (refusing symlink or non-directory)",
+                                base.join(rel).display(),
+                                seg
+                            )
+                        });
+                    }
+                };
+                cur = std::fs::File::from(next);
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("{} contains disallowed path component", rel.display());
+            }
+        }
+    }
+    Ok(Some(cur))
+}
+
+/// Walks and creates every normal component of `rel` under pinned `base_fd`
+/// without following symlinks (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`
+/// + `mkdirat`).
+#[cfg(unix)]
+fn ensure_dir_under_nofollow(base_fd: &std::fs::File, rel: &Path) -> anyhow::Result<std::fs::File> {
+    use std::path::Component;
+
+    use rustix::fs::{Mode, OFlags, mkdirat, openat};
+
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir_mode = Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH;
+    let mut cur = std::fs::File::from(
+        openat(base_fd, ".", dir_flags, Mode::empty())
+            .map_err(std::io::Error::from)
+            .with_context(|| format!("open base directory for {}", rel.display()))?,
+    );
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                let fd = match openat(&cur, seg, dir_flags, Mode::empty()) {
+                    Ok(fd) => fd,
+                    Err(rustix::io::Errno::NOENT) => {
+                        match mkdirat(&cur, seg, dir_mode) {
+                            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                            Err(errno) => {
+                                return Err(std::io::Error::from(errno)).with_context(|| {
+                                    format!("mkdir {:?} in {}", seg, rel.display())
+                                });
+                            }
+                        }
+                        openat(&cur, seg, dir_flags, Mode::empty())
+                            .map_err(std::io::Error::from)
+                            .with_context(|| {
+                                format!(
+                                    "open {:?} in {} (refusing symlink/non-directory)",
+                                    seg,
+                                    rel.display()
+                                )
+                            })?
+                    }
+                    Err(errno) => {
+                        return Err(std::io::Error::from(errno)).with_context(|| {
+                            format!(
+                                "open {:?} in {} (refusing symlink/non-directory)",
+                                seg,
+                                rel.display()
+                            )
+                        });
+                    }
+                };
+                cur = std::fs::File::from(fd);
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("{} contains disallowed path component", rel.display());
+            }
+        }
+    }
+    Ok(cur)
+}
+
+/// Atomically renames `from` (under `from_dir`) to `to` (under `to_dir`)
+/// without replacing an existing destination file or symlink
+/// (`RENAME_NOREPLACE` via `rustix::fs::renameat_with` on Linux/Android/Apple,
+/// falling back to non-clobbering `linkat` + `unlinkat`).
+#[cfg(unix)]
+fn rename_noreplace_at<PFd: std::os::fd::AsFd, QFd: std::os::fd::AsFd>(
+    from_dir: PFd,
+    from: &std::ffi::OsStr,
+    to_dir: QFd,
+    to: &std::ffi::OsStr,
+) -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        use rustix::fs::{RenameFlags, renameat_with};
+        match renameat_with(&from_dir, from, &to_dir, to, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            Err(
+                rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::INVAL,
+            ) => {}
+            Err(err) => return Err(std::io::Error::from(err)),
+        }
+    }
+    rustix::fs::linkat(&from_dir, from, &to_dir, to, rustix::fs::AtFlags::empty())
+        .map_err(std::io::Error::from)?;
+    rustix::fs::unlinkat(&from_dir, from, rustix::fs::AtFlags::empty())
+        .map_err(std::io::Error::from)?;
+    Ok(())
+}
+
+/// Non-clobbering rename fallback for non-Unix platforms (`hard_link` +
+/// `remove_file`; never overwrites an existing target).
+#[cfg(not(unix))]
+fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(from, to)?;
+    std::fs::remove_file(from)?;
+    Ok(())
+}
+
+/// Moves one regular day file into the held folder (`RENAME_NOREPLACE` /
+/// non-clobbering `linkat`+`unlinkat`, then a no-follow sync of both folders).
+/// Validates every source and destination directory component without following
+/// symlinks, refuses symlinks/non-regular sources, and never clobbers an
+/// existing file or dangling symlink at the target. O(1).
 ///
 /// # Errors
-/// The target exists already (never overwritten), or the rename failed.
+/// Source is missing or not a regular file, any parent component is a symlink,
+/// target exists (including as a dangling symlink), parent creation fails, or
+/// rename/sync fails.
 pub fn move_day_file(root: &Path, rel: &Path) -> anyhow::Result<PathBuf> {
     let target = held_target(rel);
-    let to = root.join(&target);
-    if to.exists() {
-        bail!("{} already exists; refusing to overwrite it", to.display());
+    #[cfg(unix)]
+    {
+        use rustix::fs::{AtFlags, FileType, statat};
+
+        let Some(src_leaf) = rel.file_name().filter(|n| !n.is_empty()) else {
+            bail!("{} has no leaf filename", rel.display());
+        };
+        let src_parent = rel.parent().unwrap_or_else(|| Path::new(""));
+        let Some(src_dir) = open_dir_under_nofollow(root, src_parent)? else {
+            bail!(
+                "source directory {} does not exist",
+                root.join(src_parent).display()
+            );
+        };
+        let src_st = statat(&src_dir, src_leaf, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(std::io::Error::from)
+            .with_context(|| format!("statat {}", root.join(rel).display()))?;
+        if FileType::from_raw_mode(src_st.st_mode) != FileType::RegularFile {
+            bail!(
+                "{} is not a regular file (refusing symlink/FIFO/directory)",
+                root.join(rel).display()
+            );
+        }
+        let Some(dst_leaf) = target.file_name().filter(|n| !n.is_empty()) else {
+            bail!("{} has no leaf filename", target.display());
+        };
+        let dst_parent = target.parent().unwrap_or_else(|| Path::new(""));
+        let Some(root_fd) = open_dir_under_nofollow(root, Path::new(""))? else {
+            bail!("root directory {} does not exist", root.display());
+        };
+        let dst_dir = ensure_dir_under_nofollow(&root_fd, dst_parent)?;
+        match statat(&dst_dir, dst_leaf, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => bail!(
+                "{} already exists (or is a symlink); refusing to overwrite it",
+                root.join(&target).display()
+            ),
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(errno) => {
+                return Err(std::io::Error::from(errno))
+                    .with_context(|| format!("statat {}", root.join(&target).display()));
+            }
+        }
+        rename_noreplace_at(&src_dir, src_leaf, &dst_dir, dst_leaf).with_context(|| {
+            format!(
+                "rename {} -> {}",
+                root.join(rel).display(),
+                root.join(&target).display()
+            )
+        })?;
+        src_dir
+            .sync_all()
+            .with_context(|| format!("sync {}", root.join(src_parent).display()))?;
+        dst_dir
+            .sync_all()
+            .with_context(|| format!("sync {}", root.join(dst_parent).display()))?;
     }
-    if let Some(parent) = to.parent() {
-        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    }
-    let from = root.join(rel);
-    std::fs::rename(&from, &to)
-        .with_context(|| format!("rename {} -> {}", from.display(), to.display()))?;
-    for dir in [from.parent(), to.parent()].into_iter().flatten() {
-        std::fs::File::open(dir)
-            .and_then(|d| d.sync_all())
-            .with_context(|| format!("sync {}", dir.display()))?;
+    #[cfg(not(unix))]
+    {
+        let from = root.join(rel);
+        let src_meta = std::fs::symlink_metadata(&from)
+            .with_context(|| format!("symlink_metadata {}", from.display()))?;
+        if !src_meta.file_type().is_file() {
+            bail!(
+                "{} is not a regular file (refusing symlink/FIFO/directory)",
+                from.display()
+            );
+        }
+        let to = root.join(&target);
+        match std::fs::symlink_metadata(&to) {
+            Ok(_) => bail!(
+                "{} already exists (or is a symlink); refusing to overwrite it",
+                to.display()
+            ),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("symlink_metadata {}", to.display()));
+            }
+        }
+        if let Some(parent) = target.parent() {
+            let mut acc = root.to_path_buf();
+            for comp in parent.components() {
+                acc.push(comp);
+                match std::fs::symlink_metadata(&acc) {
+                    Ok(meta) if meta.file_type().is_dir() => {}
+                    Ok(_) => bail!(
+                        "{} is not a regular directory (refusing symlinked parent)",
+                        acc.display()
+                    ),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        std::fs::create_dir(&acc)
+                            .with_context(|| format!("create {}", acc.display()))?;
+                    }
+                    Err(err) => {
+                        return Err(err)
+                            .with_context(|| format!("symlink_metadata {}", acc.display()));
+                    }
+                }
+            }
+        }
+        rename_noreplace(&from, &to)
+            .with_context(|| format!("rename {} -> {}", from.display(), to.display()))?;
     }
     Ok(target)
 }
@@ -741,13 +1072,13 @@ pub(crate) async fn run_apply<I: RepairIo>(
     // run copies or drops anything, so no rebuilt row ever counts as live's.
     ensure_originals_pinned(io, log).await?;
     let pre = io.preflight().await?;
-    let waiting = waiting_wal_segments(wal_dir, day);
+    let waiting = waiting_wal_segments(wal_dir, day)?;
     let refusals = apply_refusals(&pre, &waiting, &day_text);
     if !refusals.is_empty() {
         bail!("apply refused: {}", refusals.join("; "));
     }
     let hours = day_unix_hours(day)?;
-    let files = list_day_files(root, &day_text, hours);
+    let files = list_day_files(root, &day_text, hours)?;
     note(
         log,
         Step::Enumerate,
@@ -1264,22 +1595,197 @@ fn systemctl(args: &[&str]) -> (bool, String) {
     }
 }
 
+/// Walks and creates every component of `path.parent()` without following
+/// symlinks (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` + `mkdirat`),
+/// returning the pinned parent directory fd and the leaf filename.
+#[cfg(unix)]
+fn open_or_create_parent_dir_nofollow(
+    path: &Path,
+) -> anyhow::Result<(std::fs::File, std::ffi::OsString)> {
+    use std::path::Component;
+
+    use rustix::fs::{CWD, Mode, OFlags, mkdirat, openat};
+
+    let Some(leaf) = path.file_name().filter(|n| !n.is_empty()) else {
+        bail!("{} has no leaf filename", path.display());
+    };
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir_mode = Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH;
+    let mut cur: Option<std::fs::File> = None;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        for comp in parent.components() {
+            match comp {
+                Component::RootDir => {
+                    let fd = openat(CWD, "/", dir_flags, Mode::empty())
+                        .map_err(std::io::Error::from)
+                        .with_context(|| format!("open / for {}", path.display()))?;
+                    cur = Some(std::fs::File::from(fd));
+                }
+                Component::CurDir => {
+                    if cur.is_none() {
+                        let fd = openat(CWD, ".", dir_flags, Mode::empty())
+                            .map_err(std::io::Error::from)
+                            .with_context(|| format!("open . for {}", path.display()))?;
+                        cur = Some(std::fs::File::from(fd));
+                    }
+                }
+                Component::ParentDir | Component::Prefix(_) => {
+                    bail!("{} contains disallowed path component", path.display());
+                }
+                Component::Normal(seg) => {
+                    let open_next = |parent_fd: Option<&std::fs::File>| match parent_fd {
+                        Some(dirfd) => openat(dirfd, seg, dir_flags, Mode::empty()),
+                        None => openat(CWD, seg, dir_flags, Mode::empty()),
+                    };
+                    let fd = match open_next(cur.as_ref()) {
+                        Ok(fd) => fd,
+                        Err(rustix::io::Errno::NOENT) => {
+                            let mk = match cur.as_ref() {
+                                Some(dirfd) => mkdirat(dirfd, seg, dir_mode),
+                                None => mkdirat(CWD, seg, dir_mode),
+                            };
+                            match mk {
+                                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                                Err(errno) => {
+                                    return Err(std::io::Error::from(errno))
+                                        .with_context(|| format!("mkdir {}", path.display()));
+                                }
+                            }
+                            open_next(cur.as_ref())
+                                .map_err(std::io::Error::from)
+                                .with_context(|| {
+                                    format!(
+                                        "open parent component {:?} for {} (refusing symlink/non-dir)",
+                                        seg,
+                                        path.display()
+                                    )
+                                })?
+                        }
+                        Err(errno) => {
+                            return Err(std::io::Error::from(errno)).with_context(|| {
+                                format!(
+                                    "open parent component {:?} for {} (refusing symlink/non-dir)",
+                                    seg,
+                                    path.display()
+                                )
+                            });
+                        }
+                    };
+                    cur = Some(std::fs::File::from(fd));
+                }
+            }
+        }
+    }
+    let parent_fd = match cur {
+        Some(fd) => fd,
+        None => {
+            let fd = openat(CWD, ".", dir_flags, Mode::empty())
+                .map_err(std::io::Error::from)
+                .with_context(|| format!("open . for {}", path.display()))?;
+            std::fs::File::from(fd)
+        }
+    };
+    Ok((parent_fd, leaf.to_os_string()))
+}
+
+/// Writes the runtime systemd drop-in safely (`O_NOFOLLOW | O_NONBLOCK`,
+/// validating/creating every parent directory component without following
+/// symlinks).
+fn write_unit_hold_dropin(dropin: &Path) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    #[cfg(unix)]
+    let (parent_dir, mut file) = {
+        use rustix::fs::{Mode, OFlags, openat};
+        let (parent_dir, leaf) = open_or_create_parent_dir_nofollow(dropin)?;
+        let file_mode = Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH;
+        let fd = openat(
+            &parent_dir,
+            &leaf,
+            OFlags::WRONLY
+                | OFlags::CREATE
+                | OFlags::TRUNC
+                | OFlags::NOFOLLOW
+                | OFlags::NONBLOCK
+                | OFlags::CLOEXEC,
+            file_mode,
+        )
+        .map_err(std::io::Error::from)
+        .with_context(|| format!("open {}", dropin.display()))?;
+        (parent_dir, std::fs::File::from(fd))
+    };
+    #[cfg(not(unix))]
+    let mut file = {
+        if let Some(dir) = dropin.parent() {
+            let mut acc = PathBuf::new();
+            for comp in dir.components() {
+                acc.push(comp);
+                match std::fs::symlink_metadata(&acc) {
+                    Ok(meta) if meta.file_type().is_dir() => {}
+                    Ok(_) => bail!("{} is not a regular directory", acc.display()),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        std::fs::create_dir(&acc)
+                            .with_context(|| format!("create {}", acc.display()))?;
+                    }
+                    Err(err) => {
+                        return Err(err)
+                            .with_context(|| format!("symlink_metadata {}", acc.display()));
+                    }
+                }
+            }
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(dropin)
+            .with_context(|| format!("open {}", dropin.display()))?
+    };
+    let meta = file
+        .metadata()
+        .with_context(|| format!("metadata {}", dropin.display()))?;
+    if !meta.file_type().is_file() {
+        bail!("{} is not a regular file", dropin.display());
+    }
+    file.write_all(
+        b"[Unit]\n# day-repair (Quote 63): the app does not start while the repair runs.\n\
+          ConditionPathExists=/run/tickvault-day-repair-never-exists\n",
+    )
+    .with_context(|| format!("write {}", dropin.display()))?;
+    file.sync_all()
+        .with_context(|| format!("sync {}", dropin.display()))?;
+    #[cfg(unix)]
+    parent_dir
+        .sync_all()
+        .with_context(|| format!("sync parent of {}", dropin.display()))?;
+    Ok(())
+}
+
+/// Validates the output of `systemctl is-active` for a stopped unit. Pure.
+fn check_app_stopped_state(state: &str) -> anyhow::Result<()> {
+    if state == "inactive" || state == "failed" {
+        Ok(())
+    } else {
+        bail!("the app unit reads {state:?}, not stopped")
+    }
+}
+
+/// Removes a unit-hold drop-in file; returns `Ok(true)` if removed, `Ok(false)`
+/// if already absent.
+fn remove_unit_hold_dropin(dropin: &Path) -> std::io::Result<bool> {
+    match std::fs::remove_file(dropin) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Puts the unit hold in place, then stops the app, then checks it reads
 /// inactive or failed. Cold.
 ///
 /// # Errors
 /// The drop-in could not be written, or the app still reads active.
 fn hold_and_stop_app() -> anyhow::Result<()> {
-    let dropin = Path::new(UNIT_HOLD_DROPIN);
-    if let Some(dir) = dropin.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    }
-    std::fs::write(
-        dropin,
-        "[Unit]\n# day-repair (Quote 63): the app does not start while the repair runs.\n\
-         ConditionPathExists=/run/tickvault-day-repair-never-exists\n",
-    )
-    .with_context(|| format!("write {}", dropin.display()))?;
+    write_unit_hold_dropin(Path::new(UNIT_HOLD_DROPIN))?;
     let (reloaded, out) = systemctl(&["daemon-reload"]);
     if !reloaded {
         bail!("systemctl daemon-reload failed: {out}");
@@ -1294,17 +1800,13 @@ fn hold_and_stop_app() -> anyhow::Result<()> {
 /// Any other state.
 fn app_stopped() -> anyhow::Result<()> {
     let (_, state) = systemctl(&["is-active", APP_UNIT]);
-    if state == "inactive" || state == "failed" {
-        Ok(())
-    } else {
-        bail!("the app unit reads {state:?}, not stopped")
-    }
+    check_app_stopped_state(&state)
 }
 
 /// Removes the unit hold (the app is left stopped; the curfew stops the box).
 fn release_app_unit() {
-    match std::fs::remove_file(UNIT_HOLD_DROPIN) {
-        Ok(()) => {
+    match remove_unit_hold_dropin(Path::new(UNIT_HOLD_DROPIN)) {
+        Ok(true) => {
             let (ok, out) = systemctl(&["daemon-reload"]);
             if !ok {
                 warn!(
@@ -1316,7 +1818,7 @@ fn release_app_unit() {
                 );
             }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(false) => {}
         Err(e) => warn!(
             code = ErrorCode::DhanLtt02RecordUnsettled.code_str(),
             source = "day_repair_release",
@@ -1390,37 +1892,262 @@ async fn write_keep_alive(env: &str, hours: i64) {
     }
 }
 
-/// Gives every path under `paths` (recursively) the owner of `data/`, so the
-/// app (not root, which runs the SSM command) can read and move them later.
+/// Maximum directory traversal depth for [`chown_like_data`]. Prevents stack
+/// overflow on pathological trees.
 #[cfg(unix)]
-fn chown_like_data(root: &Path, paths: &[PathBuf]) {
+const CHOWN_MAX_DEPTH: usize = 16;
+
+/// Summary of a [`chown_tree_no_follow`] pass for diagnostics and tests.
+#[cfg(unix)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ChownReport {
+    chowned: usize,
+    skipped_symlinks: usize,
+    depth_capped: usize,
+    errors: usize,
+}
+
+/// Walks `paths` under `root` using strictly directory-fd-relative operations
+/// (`openat` with `O_DIRECTORY | O_NOFOLLOW`, `fstat`, `Dir::read_from`,
+/// `fchown`, and `chownat` with `AT_SYMLINK_NOFOLLOW`) so no parent component
+/// is ever resolved by path during root traversal (zero TOCTOU symlink-swap
+/// window). Applies the owner of `root/data`, skips symlinks and non-regular
+/// entries, tracks visited `(dev, ino)` directories against cycles, and caps
+/// traversal depth at `max_depth`.
+#[cfg(unix)]
+fn chown_tree_no_follow(root: &Path, paths: &[PathBuf], max_depth: usize) -> ChownReport {
+    use std::ffi::OsStr;
+    use std::os::fd::{AsFd as _, BorrowedFd};
+    use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::MetadataExt as _;
-    let Ok(meta) = std::fs::metadata(root.join("data")) else {
-        return;
+    use std::path::Component;
+
+    use rustix::fs::{
+        AtFlags, CWD, Dir, FileType, Gid, Mode, OFlags, Uid, chownat, fchown, openat, statat,
     };
-    let (uid, gid) = (meta.uid(), meta.gid());
-    fn walk(p: &Path, uid: u32, gid: u32) {
-        if std::os::unix::fs::chown(p, Some(uid), Some(gid)).is_err() {
-            return;
-        }
-        if p.is_dir()
-            && let Ok(rd) = std::fs::read_dir(p)
-        {
-            for e in rd.flatten() {
-                walk(&e.path(), uid, gid);
+
+    const DIR_FLAGS: OFlags = OFlags::RDONLY
+        .union(OFlags::DIRECTORY)
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::CLOEXEC);
+
+    struct ChownWalkCtx {
+        uid: Uid,
+        gid: Gid,
+        max_depth: usize,
+        seen_dirs: std::collections::BTreeSet<(u64, u64)>,
+        report: ChownReport,
+    }
+
+    impl ChownWalkCtx {
+        fn walk_entry(&mut self, parent_fd: BorrowedFd<'_>, name: &[u8], depth: usize) {
+            let st = match statat(parent_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) => st,
+                Err(rustix::io::Errno::NOENT) => return,
+                Err(_) => {
+                    self.report.errors += 1;
+                    return;
+                }
+            };
+            match FileType::from_raw_mode(st.st_mode) {
+                FileType::Symlink => {
+                    self.report.skipped_symlinks += 1;
+                }
+                FileType::RegularFile => {
+                    match chownat(
+                        parent_fd,
+                        name,
+                        Some(self.uid),
+                        Some(self.gid),
+                        AtFlags::SYMLINK_NOFOLLOW,
+                    ) {
+                        Ok(()) => self.report.chowned += 1,
+                        Err(rustix::io::Errno::NOENT) => {}
+                        Err(_) => self.report.errors += 1,
+                    }
+                }
+                FileType::Directory => {
+                    let dir_fd = match openat(parent_fd, name, DIR_FLAGS, Mode::empty()) {
+                        Ok(fd) => fd,
+                        Err(rustix::io::Errno::NOENT) => return,
+                        Err(rustix::io::Errno::LOOP) => {
+                            self.report.skipped_symlinks += 1;
+                            return;
+                        }
+                        Err(_) => {
+                            self.report.errors += 1;
+                            return;
+                        }
+                    };
+                    let dir_file = std::fs::File::from(dir_fd);
+                    let meta = match dir_file.metadata() {
+                        Ok(m) => m,
+                        Err(_) => {
+                            self.report.errors += 1;
+                            return;
+                        }
+                    };
+                    if !meta.file_type().is_dir() {
+                        self.report.errors += 1;
+                        return;
+                    }
+                    if !self.seen_dirs.insert((meta.dev(), meta.ino())) {
+                        return;
+                    }
+                    if depth >= self.max_depth {
+                        self.report.depth_capped += 1;
+                    } else {
+                        match Dir::read_from(&dir_file) {
+                            Ok(dir) => {
+                                for entry in dir {
+                                    match entry {
+                                        Ok(e) => {
+                                            let child = e.file_name().to_bytes();
+                                            if child == b"." || child == b".." {
+                                                continue;
+                                            }
+                                            self.walk_entry(dir_file.as_fd(), child, depth + 1);
+                                        }
+                                        Err(_) => self.report.errors += 1,
+                                    }
+                                }
+                            }
+                            Err(_) => self.report.errors += 1,
+                        }
+                    }
+                    match fchown(&dir_file, Some(self.uid), Some(self.gid)) {
+                        Ok(()) => self.report.chowned += 1,
+                        Err(_) => self.report.errors += 1,
+                    }
+                }
+                _ => {}
             }
         }
     }
-    for p in paths {
-        let full = root.join(p);
-        if full.exists() {
-            walk(&full, uid, gid);
+
+    let mut report = ChownReport::default();
+    let root_file = match openat(CWD, root, DIR_FLAGS, Mode::empty()) {
+        Ok(fd) => std::fs::File::from(fd),
+        Err(rustix::io::Errno::LOOP) => {
+            report.skipped_symlinks += 1;
+            report.errors += 1;
+            return report;
         }
+        Err(_) => {
+            report.errors += 1;
+            return report;
+        }
+    };
+    let data_file = match openat(&root_file, "data", DIR_FLAGS, Mode::empty()) {
+        Ok(fd) => std::fs::File::from(fd),
+        Err(_) => {
+            if let Ok(st) = statat(&root_file, "data", AtFlags::SYMLINK_NOFOLLOW)
+                && FileType::from_raw_mode(st.st_mode) == FileType::Symlink
+            {
+                report.skipped_symlinks += 1;
+            }
+            report.errors += 1;
+            return report;
+        }
+    };
+    let Ok(data_meta) = data_file.metadata() else {
+        report.errors += 1;
+        return report;
+    };
+    if !data_meta.file_type().is_dir() {
+        report.errors += 1;
+        return report;
+    }
+
+    let mut ctx = ChownWalkCtx {
+        uid: Uid::from_raw(data_meta.uid()),
+        gid: Gid::from_raw(data_meta.gid()),
+        max_depth,
+        seen_dirs: std::collections::BTreeSet::new(),
+        report,
+    };
+
+    for p in paths {
+        let mut comps: Vec<&OsStr> = Vec::new();
+        let mut invalid = false;
+        for comp in p.components() {
+            match comp {
+                Component::Normal(seg) => comps.push(seg),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    ctx.report.errors += 1;
+                    invalid = true;
+                    break;
+                }
+            }
+        }
+        if invalid {
+            continue;
+        }
+        let Some((leaf, parents)) = comps.split_last() else {
+            continue;
+        };
+        let mut cur: Option<std::fs::File> = None;
+        let mut parent_ok = true;
+        for seg in parents {
+            let dirfd = cur.as_ref().map_or(root_file.as_fd(), std::fs::File::as_fd);
+            match openat(dirfd, *seg, DIR_FLAGS, Mode::empty()) {
+                Ok(fd) => cur = Some(std::fs::File::from(fd)),
+                Err(rustix::io::Errno::NOENT) => {
+                    parent_ok = false;
+                    break;
+                }
+                Err(_) => {
+                    if let Ok(st) = statat(dirfd, *seg, AtFlags::SYMLINK_NOFOLLOW)
+                        && FileType::from_raw_mode(st.st_mode) == FileType::Symlink
+                    {
+                        ctx.report.skipped_symlinks += 1;
+                    } else {
+                        ctx.report.errors += 1;
+                    }
+                    parent_ok = false;
+                    break;
+                }
+            }
+        }
+        if !parent_ok {
+            continue;
+        }
+        let parent_fd = cur.as_ref().map_or(root_file.as_fd(), std::fs::File::as_fd);
+        ctx.walk_entry(parent_fd, leaf.as_bytes(), 0);
+    }
+    ctx.report
+}
+
+/// Gives every regular file and directory under `paths` (recursively, bounded
+/// depth, never following symlinks) the owner of `data/`, so the app (not root,
+/// which runs the SSM command) can read and move them later.
+#[cfg(unix)]
+fn chown_like_data(root: &Path, paths: &[PathBuf]) {
+    let report = chown_tree_no_follow(root, paths, CHOWN_MAX_DEPTH);
+    if report.skipped_symlinks > 0 || report.depth_capped > 0 || report.errors > 0 {
+        tracing::debug!(
+            chowned = report.chowned,
+            skipped_symlinks = report.skipped_symlinks,
+            depth_capped = report.depth_capped,
+            errors = report.errors,
+            "day repair: chown_like_data skipped symlinks or hit cap/errors"
+        );
     }
 }
 
 #[cfg(not(unix))]
 fn chown_like_data(_root: &Path, _paths: &[PathBuf]) {}
+
+/// Resolves the archive bucket name, falling back to `tv-<env>-cold` when the
+/// configured value is empty or whitespace-only. Pure.
+fn default_archive_bucket(env: &str, configured: &str) -> String {
+    if configured.trim().is_empty() {
+        format!("tv-{env}-cold")
+    } else {
+        configured.to_owned()
+    }
+}
 
 /// Entry point, called from `main` before any other boot step. Returns the
 /// process exit code; never panics.
@@ -1480,9 +2207,8 @@ async fn run_mode(mode: Mode) -> anyhow::Result<i32> {
         crate::boot_helpers::layered_config_figment(&env)
             .extract()
             .context("load the configuration")?;
-    if config.partition_retention.archive_bucket.trim().is_empty() {
-        config.partition_retention.archive_bucket = format!("tv-{env}-cold");
-    }
+    config.partition_retention.archive_bucket =
+        default_archive_bucket(&env, &config.partition_retention.archive_bucket);
     say(&format!(
         "environment {env}, cold bucket {}",
         config.partition_retention.archive_bucket
@@ -1611,8 +2337,8 @@ async fn dry_report<I: RepairIo>(
 ) -> anyhow::Result<i32> {
     let day_text = day.format("%Y-%m-%d").to_string();
     let pre = io.preflight().await?;
-    let waiting = waiting_wal_segments(wal_dir, day);
-    let files = list_day_files(root, &day_text, day_unix_hours(day)?);
+    let waiting = waiting_wal_segments(wal_dir, day)?;
+    let files = list_day_files(root, &day_text, day_unix_hours(day)?)?;
     for p in &pre.partitions {
         say(&format!("partition {}", p.object()));
     }
@@ -1677,60 +2403,54 @@ mod prod_io {
         day: NaiveDate,
     }
 
-    impl ProdIo {
-        /// Everything the rebuild needs, checked before any copy, move or
-        /// drop (2026-11-21 review): the day's contract files, a raw segment
-        /// of the day and no second copy of one, every 20 Nov WAL segment on
-        /// the box present in `raw-frames/`, and no tick spill file whose
-        /// name hour cannot tell the days apart. A check that cannot run is a
-        /// problem too (refuse, never guess). Cold, once per run.
-        async fn raw_source_problems(&self) -> Vec<String> {
-            let mut out = Vec::new();
-            let day_text = self.day.format("%Y-%m-%d").to_string();
-            if let Err(e) = crate::dhan_contract_universe::contract_names_for_day_strict(&day_text)
-            {
-                out.push(format!("the day's contract names cannot be built: {e:#}"));
-            }
-            match tickvault_storage::s3_cold::S3Cold::load(
-                &self.config.partition_retention.archive_bucket,
-            )
-            .await
-            {
-                None => out.push("no cold bucket resolves (TV_ENVIRONMENT)".to_owned()),
-                Some(s3) => {
-                    match tickvault_storage::raw_frame_fetch::list_raw_frame_day(&s3, &day_text)
-                        .await
-                    {
-                        Err(e) => out.push(format!("the raw-frame listing failed: {e:#}")),
-                        Ok(listing) => {
-                            if listing.day_segments == 0 {
-                                out.push(format!("no raw segment under raw-frames/{day_text}/"));
-                            }
-                            if !listing.sidecars.is_empty() {
-                                out.push(format!(
-                                    "a second, different copy of a raw segment exists: {}",
-                                    listing.sidecars.join(", ")
-                                ));
-                            }
-                            let wal_dir = crate::boot_helpers::ws_wal_dir();
-                            let local = super::local_day_segment_names(&wal_dir, self.day);
-                            let missing =
-                                super::segments_missing_from_listing(&local, &listing.keys);
-                            if !missing.is_empty() {
-                                out.push(format!(
+    /// Pure/filesystem-testable core of [`ProdIo::raw_source_problems`].
+    ///
+    /// Every unreadable folder or missing input appends a refusal reason
+    /// (fail closed, never guess).
+    pub(super) fn evaluate_raw_source_problems(
+        day: NaiveDate,
+        root: &Path,
+        wal_dir: &Path,
+        contract_names: Result<(), &str>,
+        listing: Option<Result<&tickvault_storage::raw_frame_fetch::DayListing, &str>>,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        let day_text = day.format("%Y-%m-%d").to_string();
+        if let Err(e) = contract_names {
+            out.push(format!("the day's contract names cannot be built: {e}"));
+        }
+        match listing {
+            None => out.push("no cold bucket resolves (TV_ENVIRONMENT)".to_owned()),
+            Some(Err(e)) => out.push(format!("the raw-frame listing failed: {e}")),
+            Some(Ok(listing)) => {
+                if listing.day_segments == 0 {
+                    out.push(format!("no raw segment under raw-frames/{day_text}/"));
+                }
+                if !listing.sidecars.is_empty() {
+                    out.push(format!(
+                        "a second, different copy of a raw segment exists: {}",
+                        listing.sidecars.join(", ")
+                    ));
+                }
+                match super::local_day_segment_names(wal_dir, day) {
+                    Ok(local) => {
+                        let missing = super::segments_missing_from_listing(&local, &listing.keys);
+                        if !missing.is_empty() {
+                            out.push(format!(
                                 "{} WAL segment(s) of {day_text} on the box are not in raw-frames/ \
                                  (the rebuild would leave their rows out): {}",
                                 missing.len(),
                                 missing.join(", ")
                             ));
-                            }
                         }
                     }
+                    Err(e) => out.push(format!("the local WAL folders could not be read: {e:#}")),
                 }
             }
-            match super::day_unix_hours(self.day) {
-                Ok(hours) => {
-                    let boundary = super::boundary_tick_spill_files(&self.root, hours);
+        }
+        match super::day_unix_hours(day) {
+            Ok(hours) => match super::boundary_tick_spill_files(root, hours) {
+                Ok(boundary) => {
                     if !boundary.is_empty() {
                         out.push(format!(
                             "tick spill file(s) written near a day boundary may hold another \
@@ -1743,9 +2463,179 @@ mod prod_io {
                         ));
                     }
                 }
-                Err(e) => out.push(format!("the day's hours: {e:#}")),
+                Err(e) => out.push(format!("the tick spill folder could not be read: {e:#}")),
+            },
+            Err(e) => out.push(format!("the day's hours: {e:#}")),
+        }
+        out
+    }
+
+    /// QuestDB `/exec` endpoint URL built from host and HTTP port. Pure.
+    pub(super) fn questdb_exec_url(host: &str, http_port: u16) -> String {
+        format!("http://{host}:{http_port}/exec")
+    }
+
+    /// QuestDB `/exp` endpoint URL derived from `/exec`. Pure.
+    pub(super) fn questdb_exp_url(exec_url: &str) -> String {
+        exec_url.replacen("/exec", "/exp", 1)
+    }
+
+    /// Flattens and sorts per-table `(partition, size)` results into sorted
+    /// [`Partition`] entries. Pure.
+    pub(super) fn collect_sorted_partitions<'a>(
+        per_table: impl IntoIterator<Item = (&'a str, Vec<(String, u64)>)>,
+    ) -> Vec<Partition> {
+        let mut out = Vec::new();
+        for (table, parts) in per_table {
+            for (partition, _size) in parts {
+                out.push(Partition {
+                    table: table.to_owned(),
+                    partition,
+                });
             }
-            out
+        }
+        out.sort();
+        out
+    }
+
+    /// Verifies a [`CopyRecord`] against an S3 `HeadObject` `(length, sha256_b64)`.
+    /// Pure.
+    pub(super) fn verified_against_head(
+        rec: &CopyRecord,
+        head: Option<(u64, Option<String>)>,
+    ) -> bool {
+        let Some(want) = hex_decode(&rec.sha256).map(|b| base64(&b)) else {
+            return false;
+        };
+        head.is_some_and(|(len, sha)| len == rec.bytes && sha.as_deref() == Some(&want))
+    }
+
+    /// Maps a copy-only [`QuarantineOutcome`] to a [`CopyRecord`] or error. Pure.
+    pub(super) fn handle_copy_outcome(
+        label: &str,
+        outcome: QuarantineOutcome,
+    ) -> anyhow::Result<CopyRecord> {
+        match outcome {
+            QuarantineOutcome::Copied(c) => Ok(to_record(&c)),
+            other => Err(outcome_error(label, other)),
+        }
+    }
+
+    /// Maps a copy-and-drop [`QuarantineOutcome`] to the verified quarantine
+    /// key, warning if the re-export landed at a different key.
+    pub(super) fn handle_drop_outcome(
+        object: &str,
+        rec: &CopyRecord,
+        outcome: QuarantineOutcome,
+    ) -> anyhow::Result<String> {
+        match outcome {
+            QuarantineOutcome::Dropped(c) => {
+                if c.s3_key != rec.key {
+                    tracing::warn!(
+                        code = tickvault_common::error_code::ErrorCode::DhanLtt02RecordUnsettled
+                            .code_str(),
+                        source = "day_repair_copy_moved",
+                        object = %object,
+                        first = %rec.key,
+                        second = %c.s3_key,
+                        "day repair: the copy before the drop landed at a different key \
+                         (different bytes); both copies are kept"
+                    );
+                }
+                Ok(c.s3_key)
+            }
+            other => Err(outcome_error(&format!("drop {object}"), other)),
+        }
+    }
+
+    /// Combines rebuild verification findings with the Brutex `DONE` release hold.
+    /// Pure.
+    pub(super) fn combine_verify_findings(
+        mut findings: Vec<String>,
+        brutex_done: bool,
+        day: &str,
+    ) -> Vec<String> {
+        findings.extend(super::done_holds_release(brutex_done, day));
+        findings
+    }
+
+    /// Builds a [`DayRepairAuditRow`] for `ProdIo::audit`, or returns `None`
+    /// for `(Step::Copy, "copied")` / `(Step::Drop, "dropped")` which the
+    /// quarantine copy already persisted.
+    pub(super) fn build_audit_row(
+        run_id: &str,
+        step: Step,
+        object: &str,
+        rec: Option<&CopyRecord>,
+        outcome: &str,
+        detail: &str,
+    ) -> Option<DayRepairAuditRow> {
+        if matches!(
+            (step, outcome),
+            (Step::Copy, "copied") | (Step::Drop, "dropped")
+        ) {
+            return None;
+        }
+        let mut row = DayRepairAuditRow::now(
+            REPAIR_DAY,
+            audit_step(step),
+            object,
+            audit_outcome(outcome),
+            run_id,
+        );
+        if let Some(r) = rec {
+            row.row_count = Some(r.rows);
+            row.byte_count = Some(r.bytes);
+            row.sha256 = r.sha256.clone();
+            row.s3_key = r.key.clone();
+        }
+        row.detail = if detail.is_empty() {
+            outcome.to_owned()
+        } else {
+            format!("{outcome}: {detail}")
+        };
+        Some(row)
+    }
+
+    impl ProdIo {
+        /// Everything the rebuild needs, checked before any copy, move or
+        /// drop (2026-11-21 review): the day's contract files, a raw segment
+        /// of the day and no second copy of one, every 20 Nov WAL segment on
+        /// the box present in `raw-frames/`, and no tick spill file whose
+        /// name hour cannot tell the days apart. A check that cannot run is a
+        /// problem too (refuse, never guess). Cold, once per run.
+        async fn raw_source_problems(&self) -> Vec<String> {
+            let day_text = self.day.format("%Y-%m-%d").to_string();
+            let contract_err =
+                crate::dhan_contract_universe::contract_names_for_day_strict(&day_text)
+                    .err()
+                    .map(|e| format!("{e:#}"));
+            let listing = match tickvault_storage::s3_cold::S3Cold::load(
+                &self.config.partition_retention.archive_bucket,
+            )
+            .await
+            {
+                None => None,
+                Some(s3) => Some(
+                    tickvault_storage::raw_frame_fetch::list_raw_frame_day(&s3, &day_text)
+                        .await
+                        .map_err(|e| format!("{e:#}")),
+                ),
+            };
+            let wal_dir = crate::boot_helpers::ws_wal_dir();
+            evaluate_raw_source_problems(
+                self.day,
+                &self.root,
+                &wal_dir,
+                match contract_err.as_deref() {
+                    Some(e) => Err(e),
+                    None => Ok(()),
+                },
+                listing.as_ref().map(|r| match r {
+                    Ok(v) => Ok(v),
+                    Err(e) => Err(e.as_str()),
+                }),
+            )
         }
     }
 
@@ -1833,6 +2723,9 @@ mod prod_io {
         }
     }
 
+    /// Timeout for the full-day coverage CSV export client (30 minutes).
+    const COVERAGE_EXPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1_800); // APPROVED: named constant
+
     impl ProdIo {
         pub(super) async fn new(
             config: &ApplicationConfig,
@@ -1867,10 +2760,7 @@ mod prod_io {
                 s3: aws_sdk_s3::Client::new(&aws),
                 bucket,
                 client,
-                exec_url: format!(
-                    "http://{}:{}/exec",
-                    config.questdb.host, config.questdb.http_port
-                ),
+                exec_url: questdb_exec_url(&config.questdb.host, config.questdb.http_port),
                 day: super::repair_day()?,
             })
         }
@@ -1938,21 +2828,16 @@ mod prod_io {
         }
 
         async fn list_partitions(&mut self) -> anyhow::Result<Vec<Partition>> {
-            let mut out = Vec::new();
+            let mut per_table = Vec::new();
             for table in quarantine_tables() {
-                for (partition, _size) in self.archiver.repair_day_partitions(table).await? {
-                    out.push(Partition {
-                        table: table.to_owned(),
-                        partition,
-                    });
-                }
+                let parts = self.archiver.repair_day_partitions(table).await?;
+                per_table.push((table, parts));
             }
-            out.sort();
-            Ok(out)
+            Ok(collect_sorted_partitions(per_table))
         }
 
         async fn copy_partition(&mut self, p: &Partition) -> anyhow::Result<CopyRecord> {
-            match self
+            let outcome = self
                 .archiver
                 .quarantine_partition(
                     &p.table,
@@ -1961,21 +2846,15 @@ mod prod_io {
                     &mut self.audit,
                     &self.run_id,
                 )
-                .await
-            {
-                QuarantineOutcome::Copied(c) => Ok(to_record(&c)),
-                other => Err(outcome_error(&format!("copy {}", p.object()), other)),
-            }
+                .await;
+            handle_copy_outcome(&format!("copy {}", p.object()), outcome)
         }
 
         async fn copy_still_verified(&mut self, rec: &CopyRecord) -> anyhow::Result<bool> {
-            let Some(want) = hex_decode(&rec.sha256).map(|b| base64(&b)) else {
+            if hex_decode(&rec.sha256).is_none() {
                 return Ok(false);
-            };
-            Ok(self
-                .head(&rec.key)
-                .await?
-                .is_some_and(|(len, sha)| len == rec.bytes && sha.as_deref() == Some(&want)))
+            }
+            Ok(verified_against_head(rec, self.head(&rec.key).await?))
         }
 
         async fn drop_partition(
@@ -1986,7 +2865,7 @@ mod prod_io {
             // Copy-and-drop re-exports and re-verifies right before the drop
             // (an identical object is reused), so the drop never trusts the
             // earlier copy alone.
-            match self
+            let outcome = self
                 .archiver
                 .quarantine_partition(
                     &p.table,
@@ -1995,38 +2874,18 @@ mod prod_io {
                     &mut self.audit,
                     &self.run_id,
                 )
-                .await
-            {
-                QuarantineOutcome::Dropped(c) => {
-                    if c.s3_key != rec.key {
-                        tracing::warn!(
-                            code = tickvault_common::error_code::ErrorCode::DhanLtt02RecordUnsettled
-                                .code_str(),
-                            source = "day_repair_copy_moved",
-                            object = %p.object(),
-                            first = %rec.key,
-                            second = %c.s3_key,
-                            "day repair: the copy before the drop landed at a different key \
-                             (different bytes); both copies are kept"
-                        );
-                    }
-                    Ok(c.s3_key)
-                }
-                other => Err(outcome_error(&format!("drop {}", p.object()), other)),
-            }
+                .await;
+            handle_drop_outcome(&p.object(), rec, outcome)
         }
 
         async fn copy_file(&mut self, rel: &Path) -> anyhow::Result<CopyRecord> {
             let local = self.root.join(rel);
             let name = rel.display().to_string();
-            match self
+            let outcome = self
                 .archiver
                 .quarantine_local_file(&local, &name, &mut self.audit, &self.run_id)
-                .await
-            {
-                QuarantineOutcome::Copied(c) => Ok(to_record(&c)),
-                other => Err(outcome_error(&format!("copy {name}"), other)),
-            }
+                .await;
+            handle_copy_outcome(&format!("copy {name}"), outcome)
         }
 
         async fn list_copy_keys(
@@ -2056,11 +2915,10 @@ mod prod_io {
         }
 
         async fn verify(&mut self, rep: &RebuildReport) -> anyhow::Result<Vec<String>> {
-            let mut findings = rebuild::verify_day(&self.config, self.day, rep).await?;
+            let findings = rebuild::verify_day(&self.config, self.day, rep).await?;
             let done_key = tickvault_storage::partition_archive::daily_export::done_key(self.day);
             let brutex_done = self.head(&done_key).await?.is_some();
-            findings.extend(super::done_holds_release(brutex_done, REPAIR_DAY));
-            Ok(findings)
+            Ok(combine_verify_findings(findings, brutex_done, REPAIR_DAY))
         }
 
         async fn coverage(
@@ -2074,10 +2932,10 @@ mod prod_io {
             )
             .await
             .context("no cold bucket resolves")?;
-            let exp_url = self.exec_url.replacen("/exec", "/exp", 1);
+            let exp_url = questdb_exp_url(&self.exec_url);
             // An export of tens of millions of rows outlives the probe client.
             let client = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(1_800))
+                .timeout(COVERAGE_EXPORT_TIMEOUT)
                 .build()
                 .context("build the export client")?;
             let d = self.day.format("%Y-%m-%d").to_string();
@@ -2104,29 +2962,9 @@ mod prod_io {
             detail: &str,
         ) -> anyhow::Result<()> {
             // The quarantine copy already recorded each copy and drop it made.
-            if matches!(
-                (step, outcome),
-                (Step::Copy, "copied") | (Step::Drop, "dropped")
-            ) {
+            let Some(row) = build_audit_row(&self.run_id, step, object, rec, outcome, detail)
+            else {
                 return Ok(());
-            }
-            let mut row = DayRepairAuditRow::now(
-                REPAIR_DAY,
-                audit_step(step),
-                object,
-                audit_outcome(outcome),
-                &self.run_id,
-            );
-            if let Some(r) = rec {
-                row.row_count = Some(r.rows);
-                row.byte_count = Some(r.bytes);
-                row.sha256 = r.sha256.clone();
-                row.s3_key = r.key.clone();
-            }
-            row.detail = if detail.is_empty() {
-                outcome.to_owned()
-            } else {
-                format!("{outcome}: {detail}")
             };
             self.audit.append_and_flush(&row)
         }
@@ -2352,7 +3190,10 @@ mod tests {
     static SCRATCH: AtomicU64 = AtomicU64::new(0);
 
     fn scratch(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!(
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let d = base.join(format!(
             "tv-day-repair-{name}-{}-{}",
             std::process::id(),
             SCRATCH.fetch_add(1, Ordering::Relaxed)
@@ -2556,7 +3397,7 @@ mod tests {
         std::fs::write(wal.join(&before), b"").expect("seg");
         std::fs::write(wal.join("replaying").join(&on), b"").expect("seg");
         std::fs::write(wal.join("other.txt"), b"").expect("file");
-        let got = waiting_wal_segments(&wal, nov20());
+        let got = waiting_wal_segments(&wal, nov20()).expect("waiting wal");
         assert_eq!(got, vec![wal.join("replaying").join(&on)]);
         std::fs::remove_dir_all(&root).ok();
     }
@@ -2581,7 +3422,7 @@ mod tests {
         std::fs::write(wal.join("archive").join(&c), b"").expect("seg");
         std::fs::write(wal.join("archive").join(seg(end)), b"").expect("next day");
         std::fs::write(wal.join("archive").join(seg(start - 1)), b"").expect("day before");
-        let local = local_day_segment_names(&wal, nov20());
+        let local = local_day_segment_names(&wal, nov20()).expect("local segments");
         assert_eq!(local, vec![a.clone(), b.clone(), c.clone()]);
         let keys = vec![
             (format!("raw-frames/2026-11-20/{a}.gz"), 10),
@@ -2610,7 +3451,7 @@ mod tests {
         ] {
             std::fs::write(dir.join(name(h)), b"x").expect("file");
         }
-        let got = boundary_tick_spill_files(&root, hours);
+        let got = boundary_tick_spill_files(&root, hours).expect("boundary spills");
         let want: Vec<PathBuf> = {
             let mut v: Vec<PathBuf> = [hours.0, hours.0 + 7, hours.1 + 1]
                 .iter()
@@ -2782,7 +3623,7 @@ mod tests {
                 r.violations
                     .push("rebuild before every partition was dropped".to_owned());
             }
-            if !list_day_files(&self.root, REPAIR_DAY, hours).is_empty() {
+            if !list_day_files(&self.root, REPAIR_DAY, hours)?.is_empty() {
                 r.violations
                     .push("rebuild before every file was moved".to_owned());
             }
@@ -3368,4 +4209,643 @@ mod tests {
                 std::fs::remove_dir_all(&root).ok();
             }
         }
+
+    #[test]
+    fn test_wave45_day_repair_root_lchown_noreplace_and_fail_closed_readdir() {
+        let root = scratch("wave45-hardening");
+        let data_dir = root.join("data");
+        let spill_dir = data_dir.join("spill");
+        let ticks_dir = spill_dir.join("ticks");
+        let wal_dir = data_dir.join("ws_wal");
+        std::fs::create_dir_all(&ticks_dir).expect("ticks dir");
+        std::fs::create_dir_all(&wal_dir).expect("wal dir");
+
+        let hours = day_unix_hours(nov20()).expect("hours");
+        let spill_rel = PathBuf::from(format!("data/spill/ticks/ticks-dhan-{}.ilp", hours.0 + 2));
+        std::fs::write(root.join(&spill_rel), b"ilp-payload").expect("write spill");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            // 1. Symlink entries inside watched directories are ignored (is_file() only),
+            // and symlinked watched directories fail closed.
+            let outside_file = root.join("outside-target.bin");
+            std::fs::write(&outside_file, b"secret-host-data").expect("outside file");
+            let sym_entry = spill_dir.join(format!("seals_v4-{REPAIR_DAY}.bin"));
+            symlink(&outside_file, &sym_entry).expect("symlink entry");
+
+            let listed = list_day_files(&root, REPAIR_DAY, hours).expect("list skips symlink");
+            assert_eq!(listed, vec![spill_rel.clone()]);
+
+            // Symlinked directory fails closed in list_day_files, waiting_wal_segments,
+            // local_day_segment_names, and boundary_tick_spill_files.
+            let sym_root = scratch("wave45-symdir");
+            let real_target = sym_root.join("real_target");
+            std::fs::create_dir_all(&real_target).expect("real target");
+            std::fs::create_dir_all(sym_root.join("data/spill")).expect("data/spill");
+            symlink(&real_target, sym_root.join("data/spill/ticks")).expect("sym ticks");
+            assert!(
+                list_day_files(&sym_root, REPAIR_DAY, hours).is_err(),
+                "symlinked spill dir must fail closed"
+            );
+            assert!(
+                boundary_tick_spill_files(&sym_root, hours).is_err(),
+                "symlinked boundary spill dir must fail closed"
+            );
+            let sym_wal = sym_root.join("sym_wal");
+            symlink(&real_target, &sym_wal).expect("sym wal");
+            assert!(
+                waiting_wal_segments(&sym_wal, nov20()).is_err(),
+                "symlinked WAL dir must fail closed"
+            );
+            assert!(
+                local_day_segment_names(&sym_wal, nov20()).is_err(),
+                "symlinked local WAL dir must fail closed"
+            );
+            std::fs::remove_dir_all(&sym_root).ok();
+
+            // Unreadable directory (chmod 000) fails closed when non-root.
+            let locked_root = scratch("wave45-locked");
+            let locked_dir = locked_root.join("data/spill");
+            std::fs::create_dir_all(&locked_dir).expect("locked dir");
+            std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000))
+                .expect("chmod 000");
+            if std::fs::read_dir(&locked_dir).is_err() {
+                assert!(
+                    list_day_files(&locked_root, REPAIR_DAY, hours).is_err(),
+                    "unreadable dir must propagate error"
+                );
+                assert!(
+                    waiting_wal_segments(&locked_dir, nov20()).is_err(),
+                    "unreadable WAL dir must propagate error"
+                );
+            }
+            std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755))
+                .expect("restore perms");
+            std::fs::remove_dir_all(&locked_root).ok();
+
+            // 2. move_day_file refuses symlink source, directory source, dangling symlink at
+            // destination (RENAME_NOREPLACE + symlink_metadata), and symlinked target parent.
+            assert!(
+                move_day_file(
+                    &root,
+                    Path::new(&format!("data/spill/seals_v4-{REPAIR_DAY}.bin"))
+                )
+                .is_err(),
+                "move_day_file must refuse symlink source"
+            );
+            assert!(
+                move_day_file(&root, Path::new("data/spill/ticks")).is_err(),
+                "move_day_file must refuse directory source"
+            );
+
+            // Plant a dangling symlink at the exact destination path: `.exists()` would be
+            // false, but `symlink_metadata` + `RENAME_NOREPLACE` must refuse to clobber it!
+            let held_dest = root.join(held_target(&spill_rel));
+            std::fs::create_dir_all(held_dest.parent().expect("parent")).expect("held parent");
+            symlink(root.join("nonexistent-dangling-target"), &held_dest)
+                .expect("dangling symlink");
+            assert!(
+                move_day_file(&root, &spill_rel).is_err(),
+                "dangling symlink at target must never be overwritten"
+            );
+            assert!(
+                std::fs::symlink_metadata(&held_dest)
+                    .expect("dangling symlink preserved")
+                    .file_type()
+                    .is_symlink()
+            );
+            assert!(
+                root.join(&spill_rel).exists(),
+                "source preserved on refusal"
+            );
+            std::fs::remove_file(&held_dest).expect("remove dangling symlink");
+
+            // Happy path move succeeds with RENAME_NOREPLACE, then second move collides.
+            let moved = move_day_file(&root, &spill_rel).expect("clean move");
+            assert_eq!(
+                std::fs::read(root.join(&moved)).expect("moved"),
+                b"ilp-payload"
+            );
+            std::fs::write(root.join(&spill_rel), b"second").expect("rewrite src");
+            assert!(
+                move_day_file(&root, &spill_rel).is_err(),
+                "RENAME_NOREPLACE must reject existing regular target"
+            );
+            assert_eq!(
+                std::fs::read(root.join(&moved)).expect("kept"),
+                b"ilp-payload"
+            );
+
+            // Symlinked intermediate destination parent (`data/held` -> outside_dir) must be
+            // refused BEFORE creating subdirectories inside the symlink target.
+            let held_sym_root = scratch("wave45-heldsym");
+            let held_outside = held_sym_root.join("outside_held");
+            std::fs::create_dir_all(&held_outside).expect("outside held");
+            std::fs::create_dir_all(held_sym_root.join("data/spill/ticks")).expect("ticks dir");
+            std::fs::write(held_sym_root.join(&spill_rel), b"keep-local").expect("seed spill");
+            symlink(&held_outside, held_sym_root.join("data/held")).expect("symlink data/held");
+            assert!(
+                move_day_file(&held_sym_root, &spill_rel).is_err(),
+                "move_day_file must refuse symlinked intermediate destination parent"
+            );
+            assert!(
+                std::fs::read_dir(&held_outside)
+                    .expect("read outside")
+                    .next()
+                    .is_none(),
+                "move_day_file must not create directories or files inside symlinked parent"
+            );
+            assert!(
+                held_sym_root.join(&spill_rel).exists(),
+                "source file preserved on symlinked-parent refusal"
+            );
+            std::fs::remove_dir_all(&held_sym_root).ok();
+
+            // 3. chown_tree_no_follow + chown_like_data: fd-relative fchown/chownat on regular
+            // tree, skip file & dir symlinks (including cycle symlinks and intermediate parent
+            // symlinks!), enforce depth cap, refuse symlink data/.
+            let deep_dir = data_dir.join("deep/a/b/c/d");
+            std::fs::create_dir_all(&deep_dir).expect("deep");
+            std::fs::write(deep_dir.join("leaf.txt"), b"leaf").expect("leaf");
+            // Symlink cycle pointing back to data/deep.
+            symlink(data_dir.join("deep"), data_dir.join("deep/cycle_link")).expect("cycle link");
+            // Symlink pointing to an external file.
+            symlink(&outside_file, data_dir.join("deep/shadow_link")).expect("shadow link");
+
+            let report = chown_tree_no_follow(&root, &[PathBuf::from("data/deep")], 2);
+            assert!(report.chowned >= 3, "regular dirs chowned: {report:?}");
+            assert_eq!(
+                report.skipped_symlinks, 2,
+                "both file and cycle dir symlinks skipped: {report:?}"
+            );
+            assert!(
+                report.depth_capped >= 1,
+                "deep nesting hits depth cap: {report:?}"
+            );
+            assert_eq!(report.errors, 0, "clean run has zero errors: {report:?}");
+
+            // Intermediate symlink component in a path passed to chown_tree_no_follow is skipped
+            // without descending into the external target.
+            let outside_mid = root.join("outside_mid_dir");
+            std::fs::create_dir_all(&outside_mid).expect("outside mid");
+            std::fs::write(outside_mid.join("secret.txt"), b"untouched").expect("secret");
+            symlink(&outside_mid, data_dir.join("sym_mid")).expect("sym_mid");
+            let mid_report =
+                chown_tree_no_follow(&root, &[PathBuf::from("data/sym_mid/secret.txt")], 4);
+            assert_eq!(
+                mid_report.chowned, 0,
+                "must not chown through symlinked parent"
+            );
+            assert_eq!(mid_report.skipped_symlinks, 1);
+
+            // Call the top-level wrapper too for coverage.
+            chown_like_data(
+                &root,
+                &[PathBuf::from("data/deep"), PathBuf::from("data/missing")],
+            );
+
+            // Symlinked `data/` root itself is refused immediately.
+            let bad_root = scratch("wave45-baddata");
+            let outside_dir = bad_root.join("outside_dir");
+            std::fs::create_dir_all(&outside_dir).expect("outside dir");
+            symlink(&outside_dir, bad_root.join("data")).expect("symlink data");
+            let bad_report = chown_tree_no_follow(&bad_root, &[PathBuf::from("data")], 4);
+            assert_eq!(bad_report.chowned, 0);
+            assert_eq!(bad_report.skipped_symlinks, 1);
+            assert_eq!(bad_report.errors, 1);
+            std::fs::remove_dir_all(&bad_root).ok();
+
+            // Missing `data/` directory reports an error cleanly.
+            let missing_root = scratch("wave45-nodata");
+            let miss_report = chown_tree_no_follow(&missing_root, &[PathBuf::from("data")], 4);
+            assert_eq!(miss_report.errors, 1);
+            assert_eq!(miss_report.chowned, 0);
+            std::fs::remove_dir_all(&missing_root).ok();
+
+            // write_unit_hold_dropin + remove_unit_hold_dropin: regular write works, symlink
+            // leaf and symlink parent directory both refused without touching target.
+            let dropin_path = root.join("unit/99-day-repair-hold.conf");
+            write_unit_hold_dropin(&dropin_path).expect("write dropin");
+            let body = std::fs::read_to_string(&dropin_path).expect("read dropin");
+            assert!(body.contains("ConditionPathExists="));
+            assert!(remove_unit_hold_dropin(&dropin_path).expect("remove"));
+            assert!(!remove_unit_hold_dropin(&dropin_path).expect("already absent"));
+            symlink(&outside_file, &dropin_path).expect("symlink dropin");
+            assert!(
+                write_unit_hold_dropin(&dropin_path).is_err(),
+                "O_NOFOLLOW must refuse symlink drop-in"
+            );
+            assert_eq!(
+                std::fs::read(&outside_file).expect("outside untouched"),
+                b"secret-host-data"
+            );
+
+            let outside_dropin_dir = root.join("outside_dropin_dir");
+            std::fs::create_dir_all(&outside_dropin_dir).expect("outside dropin dir");
+            let sym_parent = root.join("sym_unit_dir");
+            symlink(&outside_dropin_dir, &sym_parent).expect("symlink unit parent");
+            assert!(
+                write_unit_hold_dropin(&sym_parent.join("99-day-repair-hold.conf")).is_err(),
+                "write_unit_hold_dropin must refuse symlinked parent directory"
+            );
+            assert!(
+                std::fs::read_dir(&outside_dropin_dir)
+                    .expect("read outside dropin dir")
+                    .next()
+                    .is_none(),
+                "write_unit_hold_dropin must not write inside symlinked parent"
+            );
+        }
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn test_list_day_files_rejects_symlinks_and_dirs() {
+        let root = scratch("list-day-files-sym-dir");
+        let hours = day_unix_hours(nov20()).expect("hours");
+        let spill_dir = root.join("data/spill");
+        let ticks_dir = spill_dir.join("ticks");
+        std::fs::create_dir_all(&ticks_dir).expect("ticks dir");
+
+        let valid_tick = PathBuf::from(format!("data/spill/ticks/ticks-dhan-{}.ilp", hours.0 + 1));
+        std::fs::write(root.join(&valid_tick), b"tick-row\n").expect("write valid tick");
+        // Subdirectory matching a day-file name must be ignored (only regular files listed).
+        std::fs::create_dir_all(spill_dir.join(format!("seals_v4-{REPAIR_DAY}.bin")))
+            .expect("dir mimicking day file");
+
+        let listed = list_day_files(&root, REPAIR_DAY, hours).expect("list regular files");
+        assert_eq!(listed, vec![valid_tick]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // Symlink entry inside watched directory is skipped.
+            let outside_file = root.join("outside-file.ilp");
+            std::fs::write(&outside_file, b"outside\n").expect("write outside");
+            symlink(
+                &outside_file,
+                ticks_dir.join(format!("ticks-dhan-{}.ilp", hours.0 + 2)),
+            )
+            .expect("symlink entry");
+            let listed_with_sym = list_day_files(&root, REPAIR_DAY, hours).expect("skip sym entry");
+            assert_eq!(listed_with_sym.len(), 1);
+
+            // Symlinked intermediate watched directory (`data/spill` -> outside) fails closed.
+            let sym_mid_root = scratch("list-day-files-sym-mid");
+            let outside_dir = sym_mid_root.join("outside_spill");
+            std::fs::create_dir_all(outside_dir.join("ticks")).expect("outside ticks");
+            std::fs::create_dir_all(sym_mid_root.join("data")).expect("data dir");
+            symlink(&outside_dir, sym_mid_root.join("data/spill")).expect("symlink data/spill");
+            assert!(
+                list_day_files(&sym_mid_root, REPAIR_DAY, hours).is_err(),
+                "list_day_files must fail closed on symlinked intermediate directory"
+            );
+            std::fs::remove_dir_all(&sym_mid_root).ok();
+        }
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn test_wave45_day_repair_prod_io_seams_and_driver_error_paths() {
+        use tickvault_storage::day_repair_audit_persistence::{DayRepairOutcome, DayRepairStep};
+        use tickvault_storage::partition_archive::quarantine_copy::{
+            QuarantineOutcome, QuarantinedObject,
+        };
+        use tickvault_storage::raw_frame_fetch::DayListing;
+
+        // 1. Small top-level helpers & CLI usage path.
+        assert_eq!(Mode::Dry.as_str(), "dry");
+        assert_eq!(Mode::Apply.as_str(), "apply");
+        assert_eq!(Mode::Verify.as_str(), "verify");
+        assert_eq!(repair_day().expect("repair day"), nov20());
+        let _now = now_ist();
+        say("wave45 test probe");
+        assert_eq!(
+            block_on(run_cli(&args(&["tickvault", "day-repair", "bad-mode"]))),
+            EXIT_USAGE
+        );
+        assert!(check_app_stopped_state("inactive").is_ok());
+        assert!(check_app_stopped_state("failed").is_ok());
+        assert!(check_app_stopped_state("active").is_err());
+        assert_eq!(default_archive_bucket("prod", ""), "tv-prod-cold");
+        assert_eq!(default_archive_bucket("prod", "  "), "tv-prod-cold");
+        assert_eq!(default_archive_bucket("prod", "custom-bkt"), "custom-bkt");
+
+        // 2. prod_io pure & filesystem seams.
+        assert_eq!(
+            prod_io::questdb_exec_url("questdb", 9000),
+            "http://questdb:9000/exec"
+        );
+        assert_eq!(
+            prod_io::questdb_exp_url("http://questdb:9000/exec"),
+            "http://questdb:9000/exp"
+        );
+        let parts = prod_io::collect_sorted_partitions([
+            ("ticks", vec![("2026-11-20T10".to_owned(), 100)]),
+            ("candles_1m", vec![("2026-11-20".to_owned(), 50)]),
+            ("ticks", vec![("2026-11-20T09".to_owned(), 80)]),
+        ]);
+        assert_eq!(
+            parts.iter().map(Partition::object).collect::<Vec<_>>(),
+            vec![
+                "candles_1m/2026-11-20",
+                "ticks/2026-11-20T09",
+                "ticks/2026-11-20T10"
+            ]
+        );
+
+        let sha_empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let b64_empty = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+        let rec = CopyRecord {
+            key: "quarantine/ticks/2026-11-20T09.csv.gz".to_owned(),
+            sha256: sha_empty.to_owned(),
+            rows: 42,
+            bytes: 128,
+        };
+        assert!(prod_io::verified_against_head(
+            &rec,
+            Some((128, Some(b64_empty.to_owned())))
+        ));
+        assert!(!prod_io::verified_against_head(
+            &rec,
+            Some((127, Some(b64_empty.to_owned())))
+        ));
+        assert!(!prod_io::verified_against_head(&rec, Some((128, None))));
+        assert!(!prod_io::verified_against_head(&rec, None));
+        let bad_hex_rec = CopyRecord {
+            sha256: "zzz".to_owned(),
+            ..rec.clone()
+        };
+        assert!(!prod_io::verified_against_head(
+            &bad_hex_rec,
+            Some((128, Some(b64_empty.to_owned())))
+        ));
+
+        let qobj = QuarantinedObject {
+            object: "ticks/2026-11-20T09".to_owned(),
+            s3_key: rec.key.clone(),
+            rows: Some(42),
+            bytes: 128,
+            sha256_hex: sha_empty.to_owned(),
+            reused: false,
+        };
+        assert_eq!(
+            prod_io::handle_copy_outcome("copy ticks", QuarantineOutcome::Copied(qobj.clone()))
+                .expect("copied"),
+            rec
+        );
+        assert!(
+            prod_io::handle_copy_outcome(
+                "copy ticks",
+                QuarantineOutcome::Refused { reason: "denied" }
+            )
+            .is_err()
+        );
+        assert_eq!(
+            prod_io::handle_drop_outcome(
+                "ticks/2026-11-20T09",
+                &rec,
+                QuarantineOutcome::Dropped(qobj.clone())
+            )
+            .expect("dropped same key"),
+            rec.key
+        );
+        let moved_obj = QuarantinedObject {
+            s3_key: "quarantine/ticks/2026-11-20T09.sha-beef.csv.gz".to_owned(),
+            ..qobj.clone()
+        };
+        assert_eq!(
+            prod_io::handle_drop_outcome(
+                "ticks/2026-11-20T09",
+                &rec,
+                QuarantineOutcome::Dropped(moved_obj.clone())
+            )
+            .expect("dropped moved key"),
+            moved_obj.s3_key
+        );
+        assert!(
+            prod_io::handle_drop_outcome(
+                "ticks/2026-11-20T09",
+                &rec,
+                QuarantineOutcome::Copied(qobj)
+            )
+            .is_err()
+        );
+
+        let vf = prod_io::combine_verify_findings(vec!["gap".to_owned()], true, REPAIR_DAY);
+        assert_eq!(vf.len(), 2);
+        assert!(prod_io::combine_verify_findings(Vec::new(), false, REPAIR_DAY).is_empty());
+
+        assert!(
+            prod_io::build_audit_row("run-1", Step::Copy, "ticks/A", Some(&rec), "copied", "")
+                .is_none()
+        );
+        assert!(
+            prod_io::build_audit_row("run-1", Step::Drop, "ticks/A", Some(&rec), "dropped", "")
+                .is_none()
+        );
+        let row_with_rec = prod_io::build_audit_row(
+            "run-1",
+            Step::Original,
+            "ticks/A",
+            Some(&rec),
+            "pinned",
+            "pinned live copies",
+        )
+        .expect("audit row");
+        assert_eq!(row_with_rec.step, DayRepairStep::Enumerate);
+        assert_eq!(row_with_rec.outcome, DayRepairOutcome::Ok);
+        assert_eq!(row_with_rec.row_count, Some(42));
+        assert_eq!(row_with_rec.byte_count, Some(128));
+        assert_eq!(row_with_rec.detail, "pinned: pinned live copies");
+        let row_plain =
+            prod_io::build_audit_row("run-1", Step::Verify, DAY_OBJECT, None, "failed", "")
+                .expect("plain row");
+        assert_eq!(row_plain.outcome, DayRepairOutcome::Failed);
+        assert_eq!(row_plain.detail, "failed");
+
+        // 3. prod_io::evaluate_raw_source_problems across all error & clean paths.
+        let root = scratch("wave45-rawsrc");
+        let wal = root.join("ws_wal");
+        std::fs::create_dir_all(&wal).expect("wal");
+        let (start, _) = rebuild::day_receipt_bounds_nanos(nov20()).expect("bounds");
+        let local_seg = format!("ws-frames-{:020}.wal", start + 60_000_000_000);
+        std::fs::write(wal.join(&local_seg), b"").expect("seg");
+        let hours = day_unix_hours(nov20()).expect("hours");
+        std::fs::create_dir_all(root.join("data/spill/ticks")).expect("spill ticks");
+        std::fs::write(
+            root.join(format!("data/spill/ticks/ticks-dhan-{}.ilp", hours.0)),
+            b"x",
+        )
+        .expect("boundary spill");
+
+        let p_none =
+            prod_io::evaluate_raw_source_problems(nov20(), &root, &wal, Err("missing csv"), None);
+        assert!(p_none.iter().any(|m| m.contains("contract names")));
+        assert!(p_none.iter().any(|m| m.contains("no cold bucket")));
+        assert!(p_none.iter().any(|m| m.contains("day boundary")));
+
+        let p_err = prod_io::evaluate_raw_source_problems(
+            nov20(),
+            &root,
+            &wal,
+            Ok(()),
+            Some(Err("s3 timeout")),
+        );
+        assert!(p_err.iter().any(|m| m.contains("raw-frame listing failed")));
+
+        let bad_listing = DayListing {
+            keys: Vec::new(),
+            total_bytes: 0,
+            day_segments: 0,
+            sidecars: vec!["raw-frames/2026-11-20/dup.sha-1.gz".to_owned()],
+        };
+        let p_bad = prod_io::evaluate_raw_source_problems(
+            nov20(),
+            &root,
+            &wal,
+            Ok(()),
+            Some(Ok(&bad_listing)),
+        );
+        assert!(p_bad.iter().any(|m| m.contains("no raw segment")));
+        assert!(p_bad.iter().any(|m| m.contains("different copy")));
+        assert!(p_bad.iter().any(|m| m.contains("not in raw-frames/")));
+
+        let good_listing = DayListing {
+            keys: vec![(format!("raw-frames/2026-11-20/{local_seg}.gz"), 10)],
+            total_bytes: 10,
+            day_segments: 1,
+            sidecars: Vec::new(),
+        };
+        std::fs::remove_file(root.join(format!("data/spill/ticks/ticks-dhan-{}.ilp", hours.0)))
+            .expect("rm boundary");
+        let p_ok = prod_io::evaluate_raw_source_problems(
+            nov20(),
+            &root,
+            &wal,
+            Ok(()),
+            Some(Ok(&good_listing)),
+        );
+        assert!(p_ok.is_empty(), "expected no raw problems: {p_ok:?}");
+
+        // 4. run_apply & run_verify & ensure_originals_pinned error branches.
+        let (d_root, d_remote, _d_files) = setup(2, 0);
+        let progress = ProgressLog::path_for(&d_root.join(DAY_REPAIR_DIR), REPAIR_DAY);
+        let mut log = ProgressLog::open(&progress).expect("log");
+        let mut io = FakeIo {
+            remote: &d_remote,
+            root: d_root.clone(),
+            fail_at: None,
+            calls: 0,
+        };
+        // Earlier copied partition already gone from QuestDB: verified -> marks already_gone;
+        // unverified -> bails!
+        let gone_obj = format!("ticks/{REPAIR_DAY}T12");
+        let gone_rec = CopyRecord {
+            key: format!("q/{gone_obj}"),
+            sha256: "aa".to_owned(),
+            rows: 1,
+            bytes: 1,
+        };
+        log.append(pline(Step::Copy, &gone_obj, &gone_rec.encode()))
+            .expect("append gone copy");
+        let err_gone = block_on(run_apply(
+            &mut io,
+            &mut log,
+            &d_root,
+            &d_root.join("data/ws_wal"),
+            nov20(),
+        ))
+        .expect_err("unverified gone partition must fail");
+        assert!(format!("{err_gone:#}").contains("does not verify"));
+
+        // Make it verified in S3 -> run_apply records already_gone and succeeds.
+        d_remote
+            .borrow_mut()
+            .copies
+            .insert(gone_rec.key.clone(), gone_rec);
+        let rep = block_on(run_apply(
+            &mut io,
+            &mut log,
+            &d_root,
+            &d_root.join("data/ws_wal"),
+            nov20(),
+        ))
+        .expect("verified already_gone passes");
+        assert!(rep.unfinished_reasons().is_empty());
+
+        // run_verify fails on unfinished report.
+        let unfinished_rep = RebuildReport {
+            seals_dropped: 1,
+            ..RebuildReport::default()
+        };
+        log.append(pline(Step::Rebuild, DAY_OBJECT, &unfinished_rep.encode()))
+            .expect("append unfinished");
+        let err_unfin = block_on(run_verify(&mut io, &mut log, &d_root, nov20(), nov20()))
+            .expect_err("unfinished rebuild must fail verify");
+        assert!(format!("{err_unfin:#}").contains("not finished"));
+
+        // run_verify fails on stale report (drop after rebuild).
+        log.append(pline(Step::Rebuild, DAY_OBJECT, &rep.encode()))
+            .expect("append fresh rep");
+        log.append(pline(Step::Drop, &gone_obj, ""))
+            .expect("append trailing drop");
+        let err_stale = block_on(run_verify(&mut io, &mut log, &d_root, nov20(), nov20()))
+            .expect_err("stale report must fail verify");
+        assert!(format!("{err_stale:#}").contains("older than"));
+
+        // ensure_originals_pinned fails when recorded copy is missing from bucket or has comma.
+        let (p_root, p_remote, _) = setup(2, 0);
+        let mut p_log = ProgressLog::open(&ProgressLog::path_for(
+            &p_root.join(DAY_REPAIR_DIR),
+            REPAIR_DAY,
+        ))
+        .expect("p_log");
+        let mut p_io = FakeIo {
+            remote: &p_remote,
+            root: p_root.clone(),
+            fail_at: None,
+            calls: 0,
+        };
+        let t09 = format!("ticks/{REPAIR_DAY}T09");
+        let missing_rec = CopyRecord {
+            key: format!("q/{t09}"),
+            sha256: "aa".to_owned(),
+            rows: 1,
+            bytes: 1,
+        };
+        p_log
+            .append(pline(Step::Copy, &t09, &missing_rec.encode()))
+            .expect("copy");
+        p_log
+            .append(pline(Step::Rebuild, REBUILD_START_OBJECT, ""))
+            .expect("rebuild start");
+        let err_not_in_bucket =
+            block_on(ensure_originals_pinned(&mut p_io, &mut p_log)).expect_err("not in bucket");
+        assert!(format!("{err_not_in_bucket:#}").contains("not in the bucket"));
+
+        p_remote
+            .borrow_mut()
+            .copies
+            .insert(missing_rec.key.clone(), missing_rec.clone());
+        p_remote.borrow_mut().copies.insert(
+            format!("q/{t09}.sha-bad,comma"),
+            CopyRecord {
+                key: format!("q/{t09}.sha-bad,comma"),
+                ..missing_rec
+            },
+        );
+        let err_comma =
+            block_on(ensure_originals_pinned(&mut p_io, &mut p_log)).expect_err("comma key");
+        assert!(format!("{err_comma:#}").contains("comma"));
+
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_dir_all(&d_root).ok();
+        std::fs::remove_dir_all(&p_root).ok();
+    }
 }

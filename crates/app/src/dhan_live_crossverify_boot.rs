@@ -1411,6 +1411,8 @@ async fn attempt_readiness(
     // process aborts on a panic, so a build failure reads not applied.
     let Ok(client) = reqwest::Client::builder()
         .timeout(Duration::from_secs(READINESS_PROBE_TIMEOUT_SECS))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .build()
     else {
         return LiveReadiness {
@@ -1475,6 +1477,8 @@ pub async fn live_side_readiness_with_clock(
 ) -> LiveReadiness {
     let Ok(client) = reqwest::Client::builder()
         .timeout(Duration::from_secs(READINESS_PROBE_TIMEOUT_SECS))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .build()
     else {
         return LiveReadiness {
@@ -1686,13 +1690,19 @@ async fn run_supervisor(calendar: Arc<TradingCalendar>, started: (chrono::NaiveD
         }
         let (today, _) = today_ist();
         let started_in_time = started.0 < today || started.1 < XVERIFY_LAST_END_SECS_OF_DAY_IST;
+        let (recorded, paged) = tickvault_storage::off_worker::off_worker(|| {
+            (
+                daily_marker_exists(CROSSVERIFY_MARKER_TASK, today),
+                daily_marker_exists(CROSSVERIFY_PAGED_MARKER_TASK, today),
+            )
+        });
         if supervisor_should_page(
             now_ist_secs_of_day(),
             calendar.is_trading_day(today),
             started_in_time,
             worker_reported(today),
-            daily_marker_exists(CROSSVERIFY_MARKER_TASK, today),
-            daily_marker_exists(CROSSVERIFY_PAGED_MARKER_TASK, today),
+            recorded,
+            paged,
         ) {
             page_final_failure_once(AttemptFailure::NotReported, today, 0, 0);
         }
@@ -1722,8 +1732,16 @@ async fn run_past_days(
     let days = past_days_to_check(
         pass_day,
         |d| calendar.is_trading_day(d),
-        |d| daily_marker_exists(CROSSVERIFY_MARKER_TASK, d),
-        |d| daily_marker_exists(CROSSVERIFY_REFUSED_MARKER_TASK, d),
+        |d| {
+            tickvault_storage::off_worker::off_worker(|| {
+                daily_marker_exists(CROSSVERIFY_MARKER_TASK, d)
+            })
+        },
+        |d| {
+            tickvault_storage::off_worker::off_worker(|| {
+                daily_marker_exists(CROSSVERIFY_REFUSED_MARKER_TASK, d)
+            })
+        },
         |d| {
             let held = tickvault_storage::off_worker::off_worker(|| held_days.is_held(d));
             if held {
@@ -1844,10 +1862,14 @@ pub fn spawn_dhan_live_crossverify(
                     if !deps.calendar.is_trading_day(today) {
                         info!(%today, "Dhan 1-minute cross-verification skipped — not a trading day");
                         note_worker_reported(today);
-                    } else if daily_marker_exists(CROSSVERIFY_MARKER_TASK, today) {
+                    } else if tickvault_storage::off_worker::off_worker(|| {
+                        daily_marker_exists(CROSSVERIFY_MARKER_TASK, today)
+                    }) {
                         info!(%today, "Dhan 1-minute cross-verification already recorded for today");
                         note_worker_reported(today);
-                    } else if daily_marker_exists(CROSSVERIFY_REFUSED_MARKER_TASK, today) {
+                    } else if tickvault_storage::off_worker::off_worker(|| {
+                        daily_marker_exists(CROSSVERIFY_REFUSED_MARKER_TASK, today)
+                    }) {
                         // §12.15.14 (review round 2): a terminal refusal is never
                         // retried, by this process or a restarted one.
                         info!(
@@ -2076,8 +2098,22 @@ fn record_held_set(
     secs_of_day: u64,
     basis: UniverseBasis,
 ) -> bool {
+    record_held_set_with(day, boot_set, secs_of_day, basis, |secs| {
+        tickvault_storage::off_worker::off_worker(|| {
+            crate::xverify_day_record::record_spot_subscribed(day, boot_set, secs, basis)
+        })
+    })
+}
+
+fn record_held_set_with(
+    day: chrono::NaiveDate,
+    boot_set: &[SubscribeInstrument],
+    secs_of_day: u64,
+    basis: UniverseBasis,
+    write: impl FnOnce(u32) -> std::io::Result<crate::xverify_day_record::RecordOutcome>,
+) -> bool {
     let secs = u32::try_from(secs_of_day).unwrap_or(u32::MAX);
-    match crate::xverify_day_record::record_spot_subscribed(day, boot_set, secs, basis) {
+    match write(secs) {
         Ok(outcome) => {
             info!(
                 %day,
@@ -2377,7 +2413,9 @@ async fn run_day(
 ) {
     // §12.15.13 (plan item 51e): the day's own targets, read when the check
     // fires, and how much of the session they were subscribed for.
-    let record = match crate::xverify_day_record::read_spot_day_record(today) {
+    let record = match tickvault_storage::off_worker::off_worker(|| {
+        crate::xverify_day_record::read_spot_day_record(today)
+    }) {
         Ok(record) => record,
         Err(err) => {
             warn!(
@@ -2787,9 +2825,113 @@ fn xverify_http_client(cfg: &DhanLiveCrossverifyConfig) -> Option<reqwest::Clien
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(XVERIFY_HTTP_CONNECT_TIMEOUT_SECS))
         .timeout(Duration::from_secs(total))
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .ok()
+}
+
+/// External dependencies of one spot cross-verification attempt, injected so
+/// every decision, persistence, archival-veto, and marker-step branch in
+/// [`run_once_with`] is deterministically unit-testable without network or CWD
+/// side effects.
+trait RunOnceEnv {
+    fn wait_jwt(&self) -> impl Future<Output = Option<SecretString>> + Send;
+    fn check_readiness(
+        &self,
+        today: chrono::NaiveDate,
+        day_start_ist_nanos: i64,
+        ready_deadline: tokio::time::Instant,
+    ) -> impl Future<Output = LiveReadiness> + Send;
+    fn verify(
+        &self,
+        jwt: SecretString,
+        targets: &[XverifyTarget],
+        today: chrono::NaiveDate,
+        day_start_ist_nanos: i64,
+        cfg: &DhanLiveCrossverifyConfig,
+        read: ReadPolicy,
+    ) -> impl Future<Output = Option<Result<RunReport, String>>> + Send;
+    fn ensure_tables(&self, deadline: tokio::time::Instant) -> impl Future<Output = ()> + Send;
+    fn persist(
+        &self,
+        report: &RunReport,
+        rows: PersistRows,
+        deadline: tokio::time::Instant,
+    ) -> PersistOutcome;
+    fn observed_today(&self) -> chrono::NaiveDate;
+    fn settle(&self, deadline: tokio::time::Instant) -> impl Future<Output = ()> + Send;
+    fn mark_day(&self, today: chrono::NaiveDate) -> Result<(), AttemptFailure>;
+}
+
+struct ProductionRunOnceEnv<'a> {
+    deps: &'a CrossverifyBootDeps,
+}
+
+impl RunOnceEnv for ProductionRunOnceEnv<'_> {
+    async fn wait_jwt(&self) -> Option<SecretString> {
+        wait_for_jwt().await
+    }
+
+    async fn check_readiness(
+        &self,
+        today: chrono::NaiveDate,
+        day_start_ist_nanos: i64,
+        ready_deadline: tokio::time::Instant,
+    ) -> LiveReadiness {
+        attempt_readiness(self.deps, today, day_start_ist_nanos, ready_deadline).await
+    }
+
+    async fn verify(
+        &self,
+        jwt: SecretString,
+        targets: &[XverifyTarget],
+        today: chrono::NaiveDate,
+        day_start_ist_nanos: i64,
+        cfg: &DhanLiveCrossverifyConfig,
+        read: ReadPolicy,
+    ) -> Option<Result<RunReport, String>> {
+        let client = xverify_http_client(cfg)?;
+        let result = run_cross_verification(
+            &client,
+            &self.deps.questdb_exec_url,
+            &self.deps.intraday_url,
+            jwt.expose_secret(),
+            targets,
+            today,
+            day_start_ist_nanos,
+            cfg,
+            read,
+        )
+        .await;
+        drop(jwt);
+        Some(result)
+    }
+
+    async fn ensure_tables(&self, deadline: tokio::time::Instant) {
+        ensure_xverify_tables_before(&self.deps.questdb, deadline).await;
+    }
+
+    fn persist(
+        &self,
+        report: &RunReport,
+        rows: PersistRows,
+        deadline: tokio::time::Instant,
+    ) -> PersistOutcome {
+        persist_report(&self.deps.questdb, report, rows, deadline)
+    }
+
+    fn observed_today(&self) -> chrono::NaiveDate {
+        today_ist().0
+    }
+
+    async fn settle(&self, deadline: tokio::time::Instant) {
+        settle_before_mark(ROWS_ON_DISK_LAG, Some(deadline)).await;
+    }
+
+    fn mark_day(&self, today: chrono::NaiveDate) -> Result<(), AttemptFailure> {
+        record_day(today)
+    }
 }
 
 /// One attempt. Returns `Ok` only when the day's marker was written.
@@ -2824,12 +2966,35 @@ async fn run_once(
     (deadline, is_last): (tokio::time::Instant, bool),
     readiness_out: &std::sync::Mutex<Option<LiveReadiness>>,
 ) -> Result<(), AttemptFailure> {
+    let env = ProductionRunOnceEnv { deps };
+    run_once_with(
+        &env,
+        cfg,
+        (targets, coverage),
+        (today, day_start_ist_nanos),
+        divergence_paged,
+        (deadline, is_last),
+        readiness_out,
+    )
+    .await
+}
+
+/// Core logic of [`run_once`] over an injectable [`RunOnceEnv`].
+async fn run_once_with<E: RunOnceEnv>(
+    env: &E,
+    cfg: &DhanLiveCrossverifyConfig,
+    (targets, coverage): (&[XverifyTarget], XverifyCoverage),
+    (today, day_start_ist_nanos): (chrono::NaiveDate, i64),
+    divergence_paged: &AtomicBool,
+    (deadline, is_last): (tokio::time::Instant, bool),
+    readiness_out: &std::sync::Mutex<Option<LiveReadiness>>,
+) -> Result<(), AttemptFailure> {
     let ready_deadline = (tokio::time::Instant::now()
         + Duration::from_secs(TOKEN_WAIT_POLL_SECS * u64::from(TOKEN_WAIT_MAX_POLLS)))
     .min(deadline);
     let (jwt, readiness) = tokio::join!(
-        wait_for_jwt(),
-        attempt_readiness(deps, today, day_start_ist_nanos, ready_deadline)
+        env.wait_jwt(),
+        env.check_readiness(today, day_start_ist_nanos, ready_deadline)
     );
     if let Ok(mut slot) = readiness_out.lock() {
         *slot = Some(readiness);
@@ -2877,23 +3042,13 @@ async fn run_once(
              missing from our side is judged today"
         );
     }
-    let Some(client) = xverify_http_client(cfg) else {
+    let Some(result) = env
+        .verify(jwt, targets, today, day_start_ist_nanos, cfg, read)
+        .await
+    else {
         warn!(%today, "Dhan 1-minute cross-verification: HTTP client build failed");
         return Err(AttemptFailure::RunFailed);
     };
-    let result = run_cross_verification(
-        &client,
-        &deps.questdb_exec_url,
-        &deps.intraday_url,
-        jwt.expose_secret(),
-        targets,
-        today,
-        day_start_ist_nanos,
-        cfg,
-        read,
-    )
-    .await;
-    drop(jwt);
     match result {
         Ok(mut report) => {
             // §12.15.14 (plan item 51f): a clean run whose targets were not
@@ -2960,7 +3115,7 @@ async fn run_once(
                 vacuous = c.is_vacuous(),
                 "Dhan 1-minute cross-verification finished"
             );
-            ensure_xverify_tables_before(&deps.questdb, deadline).await;
+            env.ensure_tables(deadline).await;
             let complete = run_is_complete(
                 report.budget_elapsed,
                 report.live_truncated,
@@ -2994,7 +3149,7 @@ async fn run_once(
                     scope: PersistScope::TapeOnly,
                     ..rows
                 };
-                let kept = persist_report(&deps.questdb, &report, tape_rows, deadline);
+                let kept = env.persist(&report, tape_rows, deadline);
                 warn!(
                     code = ErrorCode::WsGapConnectionState.code_str(),
                     source = "xverify_attempt_not_ready",
@@ -3010,7 +3165,7 @@ async fn run_once(
                 );
                 return Err(AttemptFailure::LiveNotFinal);
             }
-            let persisted = persist_report(&deps.questdb, &report, rows, deadline);
+            let persisted = env.persist(&report, rows, deadline);
             let persist = persist_verdict(&persisted);
             let persisted_ok = persist.is_ok();
             page_divergence_once(c, divergence_paged);
@@ -3020,7 +3175,7 @@ async fn run_once(
                     // the subscribed universe for the whole session releases the
                     // S3 hold.
                     .and_then(|()| coverage_refusal(coverage));
-            let observed_today = today_ist().0;
+            let observed_today = env.observed_today();
             let verdict = archive_release_verdict(verdict, today, observed_today, readiness);
             // The marker still needs `should_write_marker`, a complete run,
             // full coverage and now the historical readiness veto. The pure
@@ -3036,7 +3191,7 @@ async fn run_once(
                 // The marker releases the day's S3 hold and is synced at once,
                 // while the rows it speaks for are not on the database's disk
                 // yet. Inside the attempt's own time, never on top of it.
-                settle_before_mark(ROWS_ON_DISK_LAG, Some(deadline)).await;
+                env.settle(deadline).await;
             }
             match marker_step(verdict, tokio::time::Instant::now(), deadline) {
                 // §12.15.8: a persist that finished never started a flush it
@@ -3055,7 +3210,7 @@ async fn run_once(
                     );
                     Err(AttemptFailure::Incomplete)
                 }
-                MarkerStep::Write => record_day(today),
+                MarkerStep::Write => env.mark_day(today),
                 MarkerStep::Unrecorded(failure) => {
                     warn!(
                         code = ErrorCode::WsGapConnectionState.code_str(),
@@ -3178,11 +3333,22 @@ fn marker_step(
 /// is in place and the strict reader accepts it, so the hold really is
 /// released. A write error fails the attempt with `MarkerNotWritten`.
 fn record_day(today: chrono::NaiveDate) -> Result<(), AttemptFailure> {
-    match try_write_daily_marker_keeping(
-        CROSSVERIFY_MARKER_TASK,
-        today,
-        CROSSVERIFY_MARKER_KEEP_DAYS,
-    ) {
+    record_day_with(today, || {
+        tickvault_storage::off_worker::off_worker(|| {
+            try_write_daily_marker_keeping(
+                CROSSVERIFY_MARKER_TASK,
+                today,
+                CROSSVERIFY_MARKER_KEEP_DAYS,
+            )
+        })
+    })
+}
+
+fn record_day_with(
+    today: chrono::NaiveDate,
+    write: impl FnOnce() -> std::io::Result<MarkerDurability>,
+) -> Result<(), AttemptFailure> {
+    match write() {
         Ok(MarkerDurability::Durable) => {
             info!(%today, "Dhan 1-minute cross-verification recorded — today's S3 archive may proceed");
             Ok(())
@@ -3221,7 +3387,19 @@ fn record_day(today: chrono::NaiveDate) -> Result<(), AttemptFailure> {
 /// a day and is refused the same way (a vendor re-fetch, never a page: the
 /// paged marker already holds the day). One small file write, cold.
 fn record_refused(day: chrono::NaiveDate, failure: AttemptFailure) {
-    if let Err(err) = try_write_daily_marker(CROSSVERIFY_REFUSED_MARKER_TASK, day) {
+    record_refused_with(day, failure, || {
+        tickvault_storage::off_worker::off_worker(|| {
+            try_write_daily_marker(CROSSVERIFY_REFUSED_MARKER_TASK, day)
+        })
+    });
+}
+
+fn record_refused_with(
+    day: chrono::NaiveDate,
+    failure: AttemptFailure,
+    write: impl FnOnce() -> std::io::Result<MarkerDurability>,
+) {
+    if let Err(err) = write() {
         warn!(
             code = ErrorCode::WsGapConnectionState.code_str(),
             source = "xverify_refused_marker_write_failed",
@@ -3733,8 +3911,128 @@ pub const fn option_pass_read(readiness: LiveReadiness) -> Option<ReadPolicy> {
 /// §12.15.10: it reads with [`option_pass_read`] of the last spot attempt's
 /// readiness; with none (no spot attempt reached the wait), it runs its own
 /// wait beside the token wait, bounded like the spot attempt's.
+/// External dependencies of the option cross-check pass, injected so every
+/// branch of [`run_option_pass_with`] is deterministically unit-testable.
+trait RunOptionPassEnv {
+    fn today_and_secs(&self) -> (chrono::NaiveDate, u64);
+    fn depth_held_and_targets(&self) -> (usize, OptionTargets);
+    fn depth_sockets_enabled(&self) -> bool;
+    fn wait_jwt(&self) -> impl Future<Output = Option<SecretString>> + Send;
+    fn check_readiness(
+        &self,
+        today: chrono::NaiveDate,
+        day_start_ist_nanos: i64,
+        ready_deadline: tokio::time::Instant,
+    ) -> impl Future<Output = LiveReadiness> + Send;
+    fn verify(
+        &self,
+        jwt: SecretString,
+        targets: &[XverifyTarget],
+        today: chrono::NaiveDate,
+        day_start_ist_nanos: i64,
+        cfg: &DhanLiveCrossverifyConfig,
+        read: ReadPolicy,
+    ) -> impl Future<Output = Option<Result<RunReport, String>>> + Send;
+    fn ensure_tables(&self, deadline: tokio::time::Instant) -> impl Future<Output = ()> + Send;
+    fn persist_options(&self, report: &RunReport, deadline: tokio::time::Instant) -> bool;
+}
+
+struct ProductionRunOptionPassEnv<'a> {
+    deps: &'a CrossverifyBootDeps,
+}
+
+impl RunOptionPassEnv for ProductionRunOptionPassEnv<'_> {
+    fn today_and_secs(&self) -> (chrono::NaiveDate, u64) {
+        (today_ist().0, now_ist_secs_of_day())
+    }
+
+    fn depth_held_and_targets(&self) -> (usize, OptionTargets) {
+        let held = crate::depth_subscription_view::global_depth_subscription_view()
+            .held_today_snapshot(chrono::Utc::now().timestamp());
+        let map = crate::contract_underlying_map::global_contract_underlying_map();
+        let built = option_targets_from_depth_held(
+            &held,
+            |id, seg| map.owner_of(id, seg).map(|owner| owner.family),
+            XVERIFY_MAX_OPTION_TARGETS,
+        );
+        (held.len(), built)
+    }
+
+    fn depth_sockets_enabled(&self) -> bool {
+        crate::depth_switch::depth_sockets_enabled()
+    }
+
+    async fn wait_jwt(&self) -> Option<SecretString> {
+        wait_for_jwt().await
+    }
+
+    async fn check_readiness(
+        &self,
+        today: chrono::NaiveDate,
+        day_start_ist_nanos: i64,
+        ready_deadline: tokio::time::Instant,
+    ) -> LiveReadiness {
+        attempt_readiness(self.deps, today, day_start_ist_nanos, ready_deadline).await
+    }
+
+    async fn verify(
+        &self,
+        jwt: SecretString,
+        targets: &[XverifyTarget],
+        today: chrono::NaiveDate,
+        day_start_ist_nanos: i64,
+        cfg: &DhanLiveCrossverifyConfig,
+        read: ReadPolicy,
+    ) -> Option<Result<RunReport, String>> {
+        let client = xverify_http_client(cfg)?;
+        let result = run_cross_verification(
+            &client,
+            &self.deps.questdb_exec_url,
+            &self.deps.intraday_url,
+            jwt.expose_secret(),
+            targets,
+            today,
+            day_start_ist_nanos,
+            cfg,
+            read,
+        )
+        .await;
+        drop(jwt);
+        Some(result)
+    }
+
+    async fn ensure_tables(&self, deadline: tokio::time::Instant) {
+        ensure_xverify_tables_before(&self.deps.questdb, deadline).await;
+    }
+
+    fn persist_options(&self, report: &RunReport, deadline: tokio::time::Instant) -> bool {
+        persist_option_findings(&self.deps.questdb, report, deadline)
+    }
+}
+
 async fn run_option_pass(
     deps: &CrossverifyBootDeps,
+    today: chrono::NaiveDate,
+    day_start_ist_nanos: i64,
+    deadline: tokio::time::Instant,
+    spot_readiness: Option<LiveReadiness>,
+) {
+    let env = ProductionRunOptionPassEnv { deps };
+    run_option_pass_with(
+        &env,
+        &deps.config,
+        today,
+        day_start_ist_nanos,
+        deadline,
+        spot_readiness,
+    )
+    .await;
+}
+
+/// Core logic of [`run_option_pass`] over an injectable [`RunOptionPassEnv`].
+async fn run_option_pass_with<E: RunOptionPassEnv>(
+    env: &E,
+    base_config: &DhanLiveCrossverifyConfig,
     today: chrono::NaiveDate,
     day_start_ist_nanos: i64,
     deadline: tokio::time::Instant,
@@ -3746,22 +4044,16 @@ async fn run_option_pass(
     // 51b review: `option_pass_fits` reads seconds of day with no date, so an
     // evening attempt that ran past midnight would otherwise start the pass
     // for yesterday against today's (empty) held set.
-    if today_ist().0 != today || !option_pass_fits(now_ist_secs_of_day()) {
+    let (observed_today, now_secs) = env.today_and_secs();
+    if observed_today != today || !option_pass_fits(now_secs) {
         metrics::counter!(XVERIFY_OPTION_PASS_COUNTER, "outcome" => "skipped_late").increment(1);
         info!(%today, "Dhan option cross-check skipped — it could not finish before the evening stop");
         return;
     }
-    let held = crate::depth_subscription_view::global_depth_subscription_view()
-        .held_today_snapshot(chrono::Utc::now().timestamp());
-    let map = crate::contract_underlying_map::global_contract_underlying_map();
-    let built = option_targets_from_depth_held(
-        &held,
-        |id, seg| map.owner_of(id, seg).map(|owner| owner.family),
-        XVERIFY_MAX_OPTION_TARGETS,
-    );
+    let (held_len, built) = env.depth_held_and_targets();
     if built.targets.is_empty() {
         metrics::counter!(XVERIFY_OPTION_PASS_COUNTER, "outcome" => "no_targets").increment(1);
-        if !crate::depth_switch::depth_sockets_enabled() {
+        if !env.depth_sockets_enabled() {
             // 2026-12-24 audit: this pass checks the contracts the depth
             // sockets held, so with depth off (since 2026-10-21) it has
             // nothing to check on any day, and the line below read as if
@@ -3775,7 +4067,7 @@ async fn run_option_pass(
         }
         info!(
             %today,
-            held = held.len(),
+            held = held_len,
             unresolved = built.unresolved,
             not_fno = built.not_fno,
             "Dhan option cross-check had no option contracts to compare today"
@@ -3783,14 +4075,14 @@ async fn run_option_pass(
         return;
     }
     let (jwt, readiness) = match spot_readiness {
-        Some(readiness) => (wait_for_jwt().await, readiness),
+        Some(readiness) => (env.wait_jwt().await, readiness),
         None => {
             let ready_deadline = (tokio::time::Instant::now()
                 + Duration::from_secs(TOKEN_WAIT_POLL_SECS * u64::from(TOKEN_WAIT_MAX_POLLS)))
             .min(deadline);
             tokio::join!(
-                wait_for_jwt(),
-                attempt_readiness(deps, today, day_start_ist_nanos, ready_deadline)
+                env.wait_jwt(),
+                env.check_readiness(today, day_start_ist_nanos, ready_deadline)
             )
         }
     };
@@ -3818,30 +4110,20 @@ async fn run_option_pass(
     };
     let cfg = DhanLiveCrossverifyConfig {
         run_budget_secs: XVERIFY_OPTION_PASS_BUDGET_SECS,
-        ..deps.config
+        ..*base_config
     };
-    let Some(client) = xverify_http_client(&cfg) else {
+    let Some(result) = env
+        .verify(jwt, &built.targets, today, day_start_ist_nanos, &cfg, read)
+        .await
+    else {
         warn!(%today, "Dhan option cross-check: HTTP client build failed");
         return;
     };
-    let result = run_cross_verification(
-        &client,
-        &deps.questdb_exec_url,
-        &deps.intraday_url,
-        jwt.expose_secret(),
-        &built.targets,
-        today,
-        day_start_ist_nanos,
-        &cfg,
-        read,
-    )
-    .await;
-    drop(jwt);
     match result {
         Ok(report) => {
             let c = &report.comparison;
-            ensure_xverify_tables_before(&deps.questdb, deadline).await;
-            let persisted_ok = persist_option_findings(&deps.questdb, &report, deadline);
+            env.ensure_tables(deadline).await;
+            let persisted_ok = env.persist_options(&report, deadline);
             let label =
                 option_pass_outcome(c.is_vacuous(), report.budget_elapsed, report.rest_failures);
             metrics::counter!(XVERIFY_OPTION_PASS_COUNTER, "outcome" => label).increment(1);
@@ -4100,22 +4382,38 @@ mod tests {
     #[test]
     fn test_regression_each_attempt_ensures_the_tables_before_persisting() {
         let prod = prod_src();
-        for (pass, persist) in [
+        for (pass, ensure_call, persist_call, env_impl, prod_persist) in [
             (
-                "async fn run_once(",
-                "persist_report(&deps.questdb, &report, rows, deadline)",
+                "async fn run_once_with<",
+                "env.ensure_tables(deadline).await",
+                "env.persist(&report, rows, deadline)",
+                "impl RunOnceEnv for ProductionRunOnceEnv",
+                "persist_report(&self.deps.questdb, report, rows, deadline)",
             ),
             (
-                "async fn run_option_pass(",
-                "persist_option_findings(&deps.questdb",
+                "async fn run_option_pass_with<",
+                "env.ensure_tables(deadline).await",
+                "env.persist_options(&report, deadline)",
+                "impl RunOptionPassEnv for ProductionRunOptionPassEnv",
+                "persist_option_findings(&self.deps.questdb, report, deadline)",
             ),
         ] {
             let body = fn_body(prod, pass);
             let ensure = body
-                .find("ensure_xverify_tables_before(&deps.questdb, deadline).await")
+                .find(ensure_call)
                 .unwrap_or_else(|| panic!("{pass} must ensure the tables"));
-            let write = body.find(persist).expect("the persist call");
+            let write = body.find(persist_call).expect("the persist call");
             assert!(ensure < write, "{pass}: ensure, then persist");
+            let env_body = fn_body(prod, env_impl);
+            assert!(
+                env_body
+                    .contains("ensure_xverify_tables_before(&self.deps.questdb, deadline).await"),
+                "{env_impl} must wire ensure_xverify_tables_before"
+            );
+            assert!(
+                env_body.contains(prod_persist),
+                "{env_impl} must wire {prod_persist}"
+            );
         }
         let helper = fn_body(prod, "async fn ensure_xverify_tables_before(");
         assert!(helper.contains("xverify_tables_keyed()"));
@@ -4125,7 +4423,7 @@ mod tests {
     #[test]
     fn test_every_persisted_row_carries_one_attempt_stamp_and_the_run_complete_flag() {
         let prod = prod_src();
-        let run_once = fn_body(prod, "async fn run_once(");
+        let run_once = fn_body(prod, "async fn run_once_with<");
         assert_eq!(
             run_once.matches("fetched_at_ist_nanos_now()").count(),
             1,
@@ -4139,7 +4437,7 @@ mod tests {
         let stamp = run_once
             .find("run_complete: complete")
             .expect("stamped flag");
-        let persist = run_once.find("persist_report(").expect("persist call");
+        let persist = run_once.find("env.persist(").expect("persist call");
         let verdict = run_once.find("classify_attempt(").expect("marker decision");
         assert!(
             stamp < persist && persist < verdict,
@@ -4263,18 +4561,24 @@ mod tests {
         // run_once must go through the waiting read, never a single read.
         let src = include_str!("dhan_live_crossverify_boot.rs");
         let body = src
-            .split("async fn run_once(")
+            .split("async fn run_once_with<")
             .nth(1)
             .and_then(|s| s.split("\n}\n").next())
             .unwrap_or("");
         assert!(
-            body.contains("tokio::join!(\n        wait_for_jwt(),"),
-            "run_once must wait for the token (beside the readiness wait, §12.15.10)"
+            body.contains("tokio::join!(\n        env.wait_jwt(),"),
+            "run_once_with must wait for the token (beside the readiness wait, §12.15.10)"
         );
         assert!(
             !body.contains("= current_jwt()"),
-            "run_once reads the token once and fails on a slow login"
+            "run_once_with reads the token once and fails on a slow login"
         );
+        let prod_env = fn_body(prod_src(), "impl RunOnceEnv for ProductionRunOnceEnv");
+        assert!(
+            prod_env.contains("wait_for_jwt().await"),
+            "ProductionRunOnceEnv must wire wait_for_jwt()"
+        );
+        assert!(!prod_env.contains("current_jwt("));
     }
 
     #[tokio::test(start_paused = true)]
@@ -4349,9 +4653,16 @@ mod tests {
         let cfg = DhanLiveCrossverifyConfig::default();
         assert!(xverify_http_timeout_secs(cfg.live_read_timeout_secs) >= 60);
         assert!(xverify_http_client(&cfg).is_some());
-        for pass in ["async fn run_once(", "async fn run_option_pass("] {
+        for env_impl in [
+            "impl RunOnceEnv for ProductionRunOnceEnv",
+            "impl RunOptionPassEnv for ProductionRunOptionPassEnv",
+        ] {
+            let body = fn_body(prod_src(), env_impl);
+            assert!(body.contains("xverify_http_client("), "{env_impl}");
+            assert!(!body.contains("Client::builder()"), "{env_impl}");
+        }
+        for pass in ["async fn run_once_with<", "async fn run_option_pass_with<"] {
             let body = fn_body(prod_src(), pass);
-            assert!(body.contains("xverify_http_client("), "{pass}");
             assert!(!body.contains("Client::builder()"), "{pass}");
         }
     }
@@ -4376,7 +4687,7 @@ mod tests {
     #[test]
     fn test_marker_write_needs_a_complete_run() {
         let prod = prod_src();
-        let body = fn_body(prod, "async fn run_once(");
+        let body = fn_body(prod, "async fn run_once_with<");
         assert!(
             body.contains("classify_attempt("),
             "the marker decision must go through classify_attempt"
@@ -4394,23 +4705,27 @@ mod tests {
         let record = fn_body(prod, "fn record_day(");
         assert!(record.contains("try_write_daily_marker_keeping("));
         assert!(record.contains("CROSSVERIFY_MARKER_KEEP_DAYS"));
-        assert!(record.contains("Err(AttemptFailure::MarkerNotWritten)"));
+        let record_with = fn_body(prod, "fn record_day_with(");
+        assert!(record_with.contains("Err(AttemptFailure::MarkerNotWritten)"));
         assert_eq!(
             prod.matches("record_day(").count(),
             3,
             "the definition plus exactly two call sites"
         );
-        let ok_arm = body.find("MarkerStep::Write => record_day(today)");
+        let ok_arm = body.find("MarkerStep::Write => env.mark_day(today)");
         assert!(
             ok_arm.is_some(),
-            "run_once writes the marker on its Write arm"
+            "run_once_with writes the marker on its Write arm"
         );
+        let prod_env = fn_body(prod, "impl RunOnceEnv for ProductionRunOnceEnv");
+        assert!(prod_env.contains("record_day(today)"));
+        assert!(prod_env.contains("settle_before_mark(ROWS_ON_DISK_LAG, Some(deadline)).await;"));
         assert!(
             body.contains("match marker_step(verdict, tokio::time::Instant::now(), deadline) {"),
             "the marker decision reads the clock against the attempt's deadline"
         );
         // The rows had time to reach the database's disk first.
-        let settled = body.find("settle_before_mark(ROWS_ON_DISK_LAG, Some(deadline)).await;");
+        let settled = body.find("env.settle(deadline).await;");
         assert!(settled.is_some() && settled < body.find("match marker_step(verdict,"));
         assert!(settled > body.find("persist_verdict("));
         assert!(body.contains("MarkerStep::PastDeadline => {"));
@@ -5759,13 +6074,14 @@ mod tests {
     /// compares yesterday against today's empty held set.
     #[test]
     fn test_option_pass_refuses_a_changed_day() {
-        let body = fn_body(prod_src(), "async fn run_option_pass(");
+        let prod = prod_src();
+        let body = fn_body(prod, "async fn run_option_pass_with<");
         assert!(
-            body.contains(
-                "if today_ist().0 != today || !option_pass_fits(now_ist_secs_of_day()) {"
-            ),
+            body.contains("if observed_today != today || !option_pass_fits(now_secs) {"),
             "the option pass checks the day before it checks the time"
         );
+        let prod_env = fn_body(prod, "impl RunOptionPassEnv for ProductionRunOptionPassEnv");
+        assert!(prod_env.contains("(today_ist().0, now_ist_secs_of_day())"));
     }
 
     /// 51b review: the runbook's operator actions for a skipped day agree
@@ -6351,7 +6667,11 @@ mod tests {
         assert_eq!(prod.matches("run_once(").count(), 2);
         assert_eq!(prod.matches("async fn run_once(").count(), 1);
         let run_once = fn_body(prod, "async fn run_once(");
-        assert!(run_once.contains("persist_report(&deps.questdb, &report, rows, deadline)"));
+        assert!(run_once.contains("run_once_with("));
+        let run_once_with = fn_body(prod, "async fn run_once_with<");
+        assert!(run_once_with.contains("env.persist(&report, rows, deadline)"));
+        let prod_env = fn_body(prod, "impl RunOnceEnv for ProductionRunOnceEnv");
+        assert!(prod_env.contains("persist_report(&self.deps.questdb, report, rows, deadline)"));
         assert!(!run_day.contains("now_ist_secs_of_day()"));
     }
 
@@ -6526,13 +6846,14 @@ mod tests {
         assert!(body.contains("page_final_failure_once("));
         assert!(body.contains("divergence_paged"));
         let run_once = fn_body(prod, "async fn run_once(");
+        let run_once_with = fn_body(prod, "async fn run_once_with<");
         for alarmed in ["\"xverify_failed\"", "\"xverify_vacuous\""] {
             assert!(
-                !run_once.contains(alarmed),
+                !run_once.contains(alarmed) && !run_once_with.contains(alarmed),
                 "run_once must not page {alarmed} per attempt"
             );
         }
-        assert!(run_once.contains("page_divergence_once(c, divergence_paged)"));
+        assert!(run_once_with.contains("page_divergence_once(c, divergence_paged)"));
         assert!(
             fn_body(prod, "fn page_divergence_once(")
                 .contains("!paged.swap(true, Ordering::Relaxed)")
@@ -6796,7 +7117,9 @@ mod tests {
             "the option pass must run after the spot loop, never inside a retry"
         );
         let run_once = fn_body(prod_src(), "async fn run_once(");
+        let run_once_with = fn_body(prod_src(), "async fn run_once_with<");
         assert!(!run_once.contains("run_option_pass"));
+        assert!(!run_once_with.contains("run_option_pass"));
     }
 
     #[test]
@@ -6804,6 +7127,8 @@ mod tests {
         let prod = prod_src();
         for body in [
             fn_body(prod, "async fn run_option_pass("),
+            fn_body(prod, "async fn run_option_pass_with<"),
+            fn_body(prod, "impl RunOptionPassEnv for ProductionRunOptionPassEnv"),
             fn_body(prod, "fn persist_option_findings("),
         ] {
             assert!(!body.is_empty());
@@ -6828,9 +7153,11 @@ mod tests {
 
     #[test]
     fn test_run_option_pass_reads_the_held_today_snapshot_and_the_contract_map() {
-        let body = fn_body(prod_src(), "async fn run_option_pass(");
-        assert!(body.contains("held_today_snapshot("));
-        assert!(body.contains("global_contract_underlying_map()"));
+        let prod = prod_src();
+        let prod_env = fn_body(prod, "impl RunOptionPassEnv for ProductionRunOptionPassEnv");
+        assert!(prod_env.contains("held_today_snapshot("));
+        assert!(prod_env.contains("global_contract_underlying_map()"));
+        let body = fn_body(prod, "async fn run_option_pass_with<");
         assert!(body.contains("option_pass_fits("));
         assert!(body.contains("XVERIFY_OPTION_PASS_BUDGET_SECS"));
     }
@@ -6846,7 +7173,7 @@ mod tests {
 
     #[test]
     fn test_every_option_pass_label_is_seeded_and_every_published_label_is_listed() {
-        let body = fn_body(prod_src(), "async fn run_option_pass(");
+        let body = fn_body(prod_src(), "async fn run_option_pass_with<");
         assert!(
             body.contains("for label in XVERIFY_OPTION_PASS_OUTCOMES"),
             "the pass must seed every label at zero"
@@ -7854,7 +8181,8 @@ mod tests {
 
     #[test]
     fn test_historical_readiness_veto_is_wired_before_the_real_marker_decision() {
-        let body = fn_body(prod_src(), "async fn run_once(");
+        let prod = prod_src();
+        let body = fn_body(prod, "async fn run_once_with<");
         let eligibility = body
             .find("archive_release_verdict(verdict, today, observed_today, readiness)")
             .expect("the real attempt enforces historical readiness");
@@ -7862,8 +8190,10 @@ mod tests {
             .find("match marker_step(verdict,")
             .expect("the real attempt still uses the marker deadline gate");
         assert!(eligibility < marker);
-        assert!(body.contains("let observed_today = today_ist().0;"));
-        let readiness = fn_body(prod_src(), "async fn attempt_readiness(");
+        assert!(body.contains("let observed_today = env.observed_today();"));
+        let prod_env = fn_body(prod, "impl RunOnceEnv for ProductionRunOnceEnv");
+        assert!(prod_env.contains("today_ist().0"));
+        let readiness = fn_body(prod, "async fn attempt_readiness(");
         assert!(readiness.contains("return LiveReadiness::PAST_DAY;"));
         assert_eq!(LiveReadiness::PAST_DAY.completeness, Completeness::Unknown);
         assert_eq!(
@@ -7911,11 +8241,11 @@ mod tests {
         assert!(run_day.contains("if failure.is_terminal() {"));
         assert!(run_day.contains("record_refused(today, failure);"));
         assert!(run_day.contains("if today != pass_day {"));
-        let run_once = fn_body(prod, "async fn run_once(");
+        let run_once = fn_body(prod, "async fn run_once_with<");
         let down_at = run_once
             .find("downgrade_for_coverage(report.comparison.outcome, coverage)")
             .expect("the post-compare downgrade");
-        let persist_at = run_once.find("persist_report(").expect("the persist");
+        let persist_at = run_once.find("env.persist(").expect("the persist");
         assert!(
             down_at < persist_at,
             "the downgrade lands on the persisted row"
@@ -8057,21 +8387,28 @@ mod tests {
     /// vendor call.
     #[test]
     fn test_run_once_joins_both_waits_and_retries_before_the_read() {
-        let body = fn_body(prod_src(), "async fn run_once(");
+        let prod = prod_src();
+        let body = fn_body(prod, "async fn run_once_with<");
         let join = body.find("tokio::join!(").expect("joined waits");
-        let jwt = body.find("wait_for_jwt()").expect("token wait");
-        let ready = body.find("attempt_readiness(").expect("readiness wait");
+        let jwt = body.find("env.wait_jwt()").expect("token wait");
+        let ready = body.find("env.check_readiness(").expect("readiness wait");
         let decide = body
             .find("decide_read(readiness, is_last)")
             .expect("decide");
         let retry = body.find("ReadPlan::Retry(reason)").expect("retry arm");
         let ret = body.find("return Err(reason);").expect("retry returns");
-        let read = body.find("run_cross_verification(").expect("the read");
+        let read = body.find(".verify(").expect("the read");
         assert!(join < jwt && jwt < ready && ready < decide, "{body}");
         assert!(decide < retry && retry < ret && ret < read);
-        assert_eq!(body.matches("wait_for_jwt()").count(), 1);
+        assert_eq!(body.matches("env.wait_jwt()").count(), 1);
         // The read takes the policy the readiness decided.
-        assert!(body[read..].contains("        read,\n"));
+        let prod_env = fn_body(prod, "impl RunOnceEnv for ProductionRunOnceEnv");
+        assert!(prod_env.contains("wait_for_jwt().await"));
+        assert!(prod_env.contains("attempt_readiness("));
+        let prod_read = prod_env
+            .find("run_cross_verification(")
+            .expect("production read");
+        assert!(prod_env[prod_read..].contains("            read,\n"));
         // The readiness deadline is bounded by the token wait and the attempt.
         assert!(body.contains(".min(deadline)"));
     }
@@ -8081,7 +8418,7 @@ mod tests {
     /// marker decision; it pages a price divergence as usual.
     #[test]
     fn test_run_once_late_check_keeps_only_the_tape_and_retries() {
-        let body = fn_body(prod_src(), "async fn run_once(");
+        let body = fn_body(prod_src(), "async fn run_once_with<");
         let check = body
             .find("if check_late && c.missing_live_late > 0 {")
             .expect("late check");
@@ -8093,6 +8430,7 @@ mod tests {
         assert!(branch.contains("page_divergence_once(c, divergence_paged)"));
         assert!(branch.contains("scope: PersistScope::TapeOnly"));
         assert!(!branch.contains("record_day("));
+        assert!(!branch.contains("env.mark_day("));
         assert!(!branch.contains("classify_attempt("));
         let verdict = body.find("classify_attempt(").expect("marker decision");
         assert!(check < verdict);
@@ -8154,16 +8492,21 @@ mod tests {
     /// unjudged) when the sealed bars were not saved.
     #[test]
     fn test_run_option_pass_skips_when_not_ready_and_reads_with_the_policy() {
-        let body = fn_body(prod_src(), "async fn run_option_pass(");
+        let prod = prod_src();
+        let body = fn_body(prod, "async fn run_option_pass_with<");
         assert!(body.contains("spot_readiness: Option<LiveReadiness>"));
         assert!(body.contains("tokio::join!("));
         let gate = body.find("option_pass_read(readiness)").expect("gate");
         let skip = body.find("\"skipped_not_ready\"").expect("skip label");
-        let read = body.find("run_cross_verification(").expect("the read");
+        let read = body.find(".verify(").expect("the read");
         assert!(gate < skip && skip < read);
-        assert!(body[read..].contains("        read,\n"));
+        let prod_env = fn_body(prod, "impl RunOptionPassEnv for ProductionRunOptionPassEnv");
+        let prod_read = prod_env
+            .find("run_cross_verification(")
+            .expect("production option read");
+        assert!(prod_env[prod_read..].contains("            read,\n"));
         assert!(XVERIFY_OPTION_PASS_OUTCOMES.contains(&"skipped_not_ready"));
-        let run_day = fn_body(prod_src(), "async fn run_day(");
+        let run_day = fn_body(prod, "async fn run_day(");
         assert!(run_day.contains("spot_readiness.lock()"));
     }
 
@@ -8870,5 +9213,624 @@ mod tests {
             "the wait sleeps toward the live-final instant on the injected clock"
         );
         assert_ne!(readiness.durability, Durability::Applied, "{readiness:?}");
+    }
+
+    struct FakeRunOnceEnv {
+        jwt: std::sync::Mutex<Option<SecretString>>,
+        readiness: LiveReadiness,
+        verify_result: std::sync::Mutex<Option<Option<Result<RunReport, String>>>>,
+        persist_outcome: PersistOutcome,
+        observed_today: chrono::NaiveDate,
+        mark_result: Result<(), AttemptFailure>,
+        settle_advance: Option<Duration>,
+        verify_calls: std::sync::atomic::AtomicUsize,
+        ensure_calls: std::sync::atomic::AtomicUsize,
+        persist_scopes: std::sync::Mutex<Vec<PersistScope>>,
+        mark_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FakeRunOnceEnv {
+        fn new(
+            today: chrono::NaiveDate,
+            readiness: LiveReadiness,
+            verify_result: Option<Result<RunReport, String>>,
+        ) -> Self {
+            Self {
+                jwt: std::sync::Mutex::new(Some(SecretString::from("test-jwt".to_owned()))),
+                readiness,
+                verify_result: std::sync::Mutex::new(Some(verify_result)),
+                persist_outcome: PersistOutcome {
+                    final_flush_ok: true,
+                    daily_appended: true,
+                    rows_flushed: 4,
+                    ..PersistOutcome::default()
+                },
+                observed_today: today,
+                mark_result: Ok(()),
+                settle_advance: None,
+                verify_calls: std::sync::atomic::AtomicUsize::new(0),
+                ensure_calls: std::sync::atomic::AtomicUsize::new(0),
+                persist_scopes: std::sync::Mutex::new(Vec::new()),
+                mark_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl RunOnceEnv for FakeRunOnceEnv {
+        async fn wait_jwt(&self) -> Option<SecretString> {
+            self.jwt.lock().expect("jwt").take()
+        }
+
+        async fn check_readiness(
+            &self,
+            _today: chrono::NaiveDate,
+            _day_start_ist_nanos: i64,
+            _ready_deadline: tokio::time::Instant,
+        ) -> LiveReadiness {
+            self.readiness
+        }
+
+        async fn verify(
+            &self,
+            _jwt: SecretString,
+            _targets: &[XverifyTarget],
+            _today: chrono::NaiveDate,
+            _day_start_ist_nanos: i64,
+            _cfg: &DhanLiveCrossverifyConfig,
+            _read: ReadPolicy,
+        ) -> Option<Result<RunReport, String>> {
+            self.verify_calls.fetch_add(1, Ordering::Relaxed);
+            self.verify_result.lock().expect("verify").take().flatten()
+        }
+
+        async fn ensure_tables(&self, _deadline: tokio::time::Instant) {
+            self.ensure_calls.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn persist(
+            &self,
+            _report: &RunReport,
+            rows: PersistRows,
+            _deadline: tokio::time::Instant,
+        ) -> PersistOutcome {
+            self.persist_scopes.lock().expect("scopes").push(rows.scope);
+            self.persist_outcome
+        }
+
+        fn observed_today(&self) -> chrono::NaiveDate {
+            self.observed_today
+        }
+
+        async fn settle(&self, _deadline: tokio::time::Instant) {
+            if let Some(d) = self.settle_advance {
+                tokio::time::sleep(d).await;
+            }
+        }
+
+        fn mark_day(&self, _today: chrono::NaiveDate) -> Result<(), AttemptFailure> {
+            self.mark_calls.fetch_add(1, Ordering::Relaxed);
+            self.mark_result
+        }
+    }
+
+    struct FakeRunOptionPassEnv {
+        today_and_secs: (chrono::NaiveDate, u64),
+        held_len: usize,
+        targets: OptionTargets,
+        depth_enabled: bool,
+        jwt: std::sync::Mutex<Option<SecretString>>,
+        readiness: LiveReadiness,
+        verify_result: std::sync::Mutex<Option<Option<Result<RunReport, String>>>>,
+        persist_ok: bool,
+        readiness_calls: std::sync::atomic::AtomicUsize,
+        verify_calls: std::sync::atomic::AtomicUsize,
+        persist_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FakeRunOptionPassEnv {
+        fn with_target(
+            today: chrono::NaiveDate,
+            now_secs: u64,
+            verify_result: Option<Result<RunReport, String>>,
+        ) -> Self {
+            Self {
+                today_and_secs: (today, now_secs),
+                held_len: 1,
+                targets: OptionTargets {
+                    targets: vec![XverifyTarget {
+                        security_id: 52_001,
+                        segment: "NSE_FNO".to_owned(),
+                        instrument: "OPTIDX".to_owned(),
+                    }],
+                    unresolved: 0,
+                    truncated: 0,
+                    not_fno: 0,
+                },
+                depth_enabled: true,
+                jwt: std::sync::Mutex::new(Some(SecretString::from("opt-jwt".to_owned()))),
+                readiness: LiveReadiness {
+                    durability: Durability::Applied,
+                    completeness: Completeness::Final,
+                },
+                verify_result: std::sync::Mutex::new(Some(verify_result)),
+                persist_ok: true,
+                readiness_calls: std::sync::atomic::AtomicUsize::new(0),
+                verify_calls: std::sync::atomic::AtomicUsize::new(0),
+                persist_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl RunOptionPassEnv for FakeRunOptionPassEnv {
+        fn today_and_secs(&self) -> (chrono::NaiveDate, u64) {
+            self.today_and_secs
+        }
+
+        fn depth_held_and_targets(&self) -> (usize, OptionTargets) {
+            (self.held_len, self.targets.clone())
+        }
+
+        fn depth_sockets_enabled(&self) -> bool {
+            self.depth_enabled
+        }
+
+        async fn wait_jwt(&self) -> Option<SecretString> {
+            self.jwt.lock().expect("opt jwt").take()
+        }
+
+        async fn check_readiness(
+            &self,
+            _today: chrono::NaiveDate,
+            _day_start_ist_nanos: i64,
+            _ready_deadline: tokio::time::Instant,
+        ) -> LiveReadiness {
+            self.readiness_calls.fetch_add(1, Ordering::Relaxed);
+            self.readiness
+        }
+
+        async fn verify(
+            &self,
+            _jwt: SecretString,
+            _targets: &[XverifyTarget],
+            _today: chrono::NaiveDate,
+            _day_start_ist_nanos: i64,
+            _cfg: &DhanLiveCrossverifyConfig,
+            _read: ReadPolicy,
+        ) -> Option<Result<RunReport, String>> {
+            self.verify_calls.fetch_add(1, Ordering::Relaxed);
+            self.verify_result
+                .lock()
+                .expect("opt verify")
+                .take()
+                .flatten()
+        }
+
+        async fn ensure_tables(&self, _deadline: tokio::time::Instant) {}
+
+        fn persist_options(&self, _report: &RunReport, _deadline: tokio::time::Instant) -> bool {
+            self.persist_calls.fetch_add(1, Ordering::Relaxed);
+            self.persist_ok
+        }
+    }
+
+    fn clean_report(outcome: DhanLiveXverifyOutcome, minutes: i64, diverged: i64) -> RunReport {
+        RunReport {
+            comparison: comparison(outcome, minutes, diverged),
+            rest_failures: 0,
+            rest_short_tapes: 0,
+            rest_failure_breakdown: Default::default(),
+            degraded: false,
+            malformed_rows: 0,
+            rest_rows_skipped: 0,
+            rest_volumes_coerced: 0,
+            budget_elapsed: false,
+            live_truncated: false,
+            rest_tape: Vec::new(),
+        }
+    }
+
+    fn full_coverage() -> XverifyCoverage {
+        XverifyCoverage {
+            planned_instrument_minutes: 375,
+            covered_instrument_minutes: 375,
+            known: true,
+            index_fallback_day: false,
+        }
+    }
+
+    #[test]
+    fn test_wave45_report_final_failure_and_marker_record_helpers_exhaustive() {
+        let d = day();
+        let all_failures = [
+            AttemptFailure::NoToken,
+            AttemptFailure::RunFailed,
+            AttemptFailure::Vacuous,
+            AttemptFailure::NotPersisted,
+            AttemptFailure::Incomplete,
+            AttemptFailure::MarkerNotWritten,
+            AttemptFailure::AuditRowsLost,
+            AttemptFailure::SkippedNoTime,
+            AttemptFailure::LiveNotFinal,
+            AttemptFailure::LiveNotApplied,
+            AttemptFailure::SealsPending,
+            AttemptFailure::SealSpillParked,
+            AttemptFailure::CoverageShort,
+            AttemptFailure::CoverageUnknown,
+            AttemptFailure::FallbackUniverse,
+            AttemptFailure::NotReported,
+        ];
+        for failure in all_failures {
+            assert!(
+                report_final_failure(failure, d, 2, 10, false),
+                "{failure:?} must page when not yet paged today"
+            );
+            assert!(
+                !report_final_failure(failure, d, 2, 10, true),
+                "{failure:?} must suppress page when already paged today"
+            );
+        }
+
+        // page_divergence_once: non-catastrophic does not trip; catastrophic trips once.
+        let paged = AtomicBool::new(false);
+        page_divergence_once(&comparison(DhanLiveXverifyOutcome::Clean, 10, 0), &paged);
+        assert!(!paged.load(Ordering::Relaxed));
+        let cat = comparison(DhanLiveXverifyOutcome::Diverged, 10, 25);
+        page_divergence_once(&cat, &paged);
+        assert!(paged.load(Ordering::Relaxed));
+        page_divergence_once(&cat, &paged);
+        assert!(paged.load(Ordering::Relaxed));
+
+        // record_day_with: Durable, RenamedNotDirSynced, and Err.
+        assert_eq!(record_day_with(d, || Ok(MarkerDurability::Durable)), Ok(()));
+        assert_eq!(
+            record_day_with(d, || Ok(MarkerDurability::RenamedNotDirSynced)),
+            Ok(())
+        );
+        assert_eq!(
+            record_day_with(d, || Err(std::io::Error::other("disk full"))),
+            Err(AttemptFailure::MarkerNotWritten)
+        );
+
+        // record_refused_with: Ok and Err.
+        record_refused_with(d, AttemptFailure::CoverageShort, || {
+            Ok(MarkerDurability::Durable)
+        });
+        record_refused_with(d, AttemptFailure::CoverageShort, || {
+            Err(std::io::Error::other("ro fs"))
+        });
+
+        // record_held_set_with: Ok and Err.
+        let feed = [instrument(13, ExchangeSegment::IdxI)];
+        assert!(record_held_set_with(
+            d,
+            &feed,
+            33_000,
+            UniverseBasis::MasterList,
+            |secs| {
+                assert_eq!(secs, 33_000);
+                Ok(crate::xverify_day_record::RecordOutcome {
+                    merge: crate::xverify_day_record::MergeOutcome {
+                        added: 1,
+                        moved_earlier: 0,
+                        refused_full: 0,
+                        flags_changed: false,
+                    },
+                    replaced_unreadable: false,
+                    recorded: 1,
+                })
+            },
+        ));
+        assert!(!record_held_set_with(
+            d,
+            &feed,
+            33_000,
+            UniverseBasis::MasterList,
+            |_| Err(std::io::Error::other("denied")),
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_wave45_run_once_with_covers_all_branches() {
+        let today = day();
+        let day_start = day_start_ist_nanos_of(today);
+        let cfg = DhanLiveCrossverifyConfig::default();
+        let targets = [XverifyTarget {
+            security_id: 13,
+            segment: "IDX_I".to_owned(),
+            instrument: "INDEX".to_owned(),
+        }];
+        let ready_final = LiveReadiness {
+            durability: Durability::Applied,
+            completeness: Completeness::Final,
+        };
+        let far = || tokio::time::Instant::now() + Duration::from_secs(600);
+        let out = std::sync::Mutex::new(None);
+        let paged = AtomicBool::new(false);
+        let call = async |env: &FakeRunOnceEnv, cov, dl, last, p: &AtomicBool| {
+            run_once_with(
+                env,
+                &cfg,
+                (&targets, cov),
+                (today, day_start),
+                p,
+                (dl, last),
+                &out,
+            )
+            .await
+        };
+
+        // 1. NoToken -> Err(NoToken), verify not called.
+        let env = FakeRunOnceEnv::new(today, ready_final, None);
+        *env.jwt.lock().expect("jwt") = None;
+        assert_eq!(
+            call(&env, full_coverage(), far(), false, &paged).await,
+            Err(AttemptFailure::NoToken)
+        );
+        assert_eq!(env.verify_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(*out.lock().expect("out"), Some(ready_final));
+
+        // 2. Not-ready on non-last attempt -> ReadPlan::Retry before verify.
+        let not_ready = LiveReadiness {
+            durability: Durability::NotReady(DhanLiveXverifyNotReady::SealsPending),
+            completeness: Completeness::Unknown,
+        };
+        let env = FakeRunOnceEnv::new(today, not_ready, None);
+        assert_eq!(
+            call(&env, full_coverage(), far(), false, &paged).await,
+            Err(AttemptFailure::SealsPending)
+        );
+        assert_eq!(env.verify_calls.load(Ordering::Relaxed), 0);
+
+        // 3. Not-ready on last attempt (unsettled warn) + HTTP client build failed (None).
+        let env = FakeRunOnceEnv::new(today, not_ready, None);
+        assert_eq!(
+            call(&env, full_coverage(), far(), true, &paged).await,
+            Err(AttemptFailure::RunFailed)
+        );
+        assert_eq!(env.verify_calls.load(Ordering::Relaxed), 1);
+
+        // 4. Verify returns Err -> AttemptFailure::RunFailed.
+        let env = FakeRunOnceEnv::new(today, ready_final, Some(Err("vendor down".to_owned())));
+        assert_eq!(
+            call(&env, full_coverage(), far(), true, &paged).await,
+            Err(AttemptFailure::RunFailed)
+        );
+
+        // 5. check_late && missing_live_late > 0 -> TapeOnly persist + divergence page + LiveNotFinal.
+        let unknown_applied = LiveReadiness {
+            durability: Durability::Applied,
+            completeness: Completeness::Unknown,
+        };
+        let mut late_report = clean_report(DhanLiveXverifyOutcome::Diverged, 10, 25);
+        late_report.comparison.missing_live_late = 2;
+        let env = FakeRunOnceEnv::new(today, unknown_applied, Some(Ok(late_report)));
+        let late_paged = AtomicBool::new(false);
+        assert_eq!(
+            call(&env, full_coverage(), far(), false, &late_paged).await,
+            Err(AttemptFailure::LiveNotFinal)
+        );
+        assert!(late_paged.load(Ordering::Relaxed));
+        assert_eq!(
+            *env.persist_scopes.lock().expect("scopes"),
+            vec![PersistScope::TapeOnly]
+        );
+        assert_eq!(env.mark_calls.load(Ordering::Relaxed), 0);
+
+        // 6. Clean complete full-coverage happy path -> settles and calls mark_day -> Ok(()).
+        let env = FakeRunOnceEnv::new(
+            today,
+            ready_final,
+            Some(Ok(clean_report(DhanLiveXverifyOutcome::Clean, 10, 0))),
+        );
+        assert_eq!(
+            call(&env, full_coverage(), far(), true, &paged).await,
+            Ok(())
+        );
+        assert_eq!(env.ensure_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(env.mark_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            *env.persist_scopes.lock().expect("scopes"),
+            vec![PersistScope::Full]
+        );
+
+        // 7. Settle pushes past deadline -> MarkerStep::PastDeadline -> Err(Incomplete), no mark_day.
+        let mut env = FakeRunOnceEnv::new(
+            today,
+            ready_final,
+            Some(Ok(clean_report(DhanLiveXverifyOutcome::Clean, 10, 0))),
+        );
+        env.settle_advance = Some(Duration::from_secs(10));
+        let tight = tokio::time::Instant::now() + Duration::from_secs(5);
+        assert_eq!(
+            call(&env, full_coverage(), tight, true, &paged).await,
+            Err(AttemptFailure::Incomplete)
+        );
+        assert_eq!(env.mark_calls.load(Ordering::Relaxed), 0);
+
+        // 8. MarkerStep::Unrecorded paths: Vacuous, CoverageShort, mark error.
+        let env = FakeRunOnceEnv::new(
+            today,
+            ready_final,
+            Some(Ok(clean_report(DhanLiveXverifyOutcome::NoData, 0, 0))),
+        );
+        assert_eq!(
+            call(&env, full_coverage(), far(), true, &paged).await,
+            Err(AttemptFailure::Vacuous)
+        );
+        let short_cov = XverifyCoverage {
+            planned_instrument_minutes: 375,
+            covered_instrument_minutes: 200,
+            known: true,
+            index_fallback_day: false,
+        };
+        let env = FakeRunOnceEnv::new(
+            today,
+            ready_final,
+            Some(Ok(clean_report(DhanLiveXverifyOutcome::Clean, 10, 0))),
+        );
+        assert_eq!(
+            call(&env, short_cov, far(), true, &paged).await,
+            Err(AttemptFailure::CoverageShort)
+        );
+        let mut env = FakeRunOnceEnv::new(
+            today,
+            ready_final,
+            Some(Ok(clean_report(DhanLiveXverifyOutcome::Clean, 10, 0))),
+        );
+        env.mark_result = Err(AttemptFailure::MarkerNotWritten);
+        assert_eq!(
+            call(&env, full_coverage(), far(), true, &paged).await,
+            Err(AttemptFailure::MarkerNotWritten)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_wave45_run_option_pass_with_and_prod_helpers_cover_all_branches() {
+        let today = day();
+        let day_start = day_start_ist_nanos_of(today);
+        let cfg = DhanLiveCrossverifyConfig::default();
+        let early = XVERIFY_RUN_AT_SECS_OF_DAY_IST;
+        let far = || tokio::time::Instant::now() + Duration::from_secs(600);
+        let ready_final = LiveReadiness {
+            durability: Durability::Applied,
+            completeness: Completeness::Final,
+        };
+
+        // 1. skipped_late (wrong date AND too late in day).
+        for (obs_day, secs) in [
+            (today.succ_opt().expect("next"), early),
+            (today, XVERIFY_LAST_END_SECS_OF_DAY_IST),
+        ] {
+            let env = FakeRunOptionPassEnv::with_target(obs_day, secs, None);
+            run_option_pass_with(&env, &cfg, today, day_start, far(), Some(ready_final)).await;
+            assert_eq!(env.verify_calls.load(Ordering::Relaxed), 0);
+        }
+
+        // 2. no_targets with depth off and depth on.
+        for depth_enabled in [false, true] {
+            let mut env = FakeRunOptionPassEnv::with_target(today, early, None);
+            env.targets.targets.clear();
+            env.depth_enabled = depth_enabled;
+            run_option_pass_with(&env, &cfg, today, day_start, far(), Some(ready_final)).await;
+            assert_eq!(env.verify_calls.load(Ordering::Relaxed), 0);
+        }
+
+        // 3. spot_readiness = None (joins wait_jwt + check_readiness) + no_token.
+        let env = FakeRunOptionPassEnv::with_target(today, early, None);
+        *env.jwt.lock().expect("jwt") = None;
+        run_option_pass_with(&env, &cfg, today, day_start, far(), None).await;
+        assert_eq!(env.readiness_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(env.verify_calls.load(Ordering::Relaxed), 0);
+
+        // 4. skipped_not_ready, client build failed (None), and verify Err.
+        let not_ready = LiveReadiness {
+            durability: Durability::NotReady(DhanLiveXverifyNotReady::NotApplied),
+            completeness: Completeness::Unknown,
+        };
+        let env = FakeRunOptionPassEnv::with_target(today, early, None);
+        run_option_pass_with(&env, &cfg, today, day_start, far(), Some(not_ready)).await;
+        assert_eq!(env.verify_calls.load(Ordering::Relaxed), 0);
+        for res in [None, Some(Err("option fetch error".to_owned()))] {
+            let env = FakeRunOptionPassEnv::with_target(today, early, res);
+            run_option_pass_with(&env, &cfg, today, day_start, far(), Some(ready_final)).await;
+            assert_eq!(env.persist_calls.load(Ordering::Relaxed), 0);
+        }
+
+        // 5. Verify Ok (measured clean + partial catastrophic divergence + vacuous).
+        let mut cat_partial = clean_report(DhanLiveXverifyOutcome::Diverged, 10, 25);
+        cat_partial.rest_failures = 1;
+        for rep in [
+            clean_report(DhanLiveXverifyOutcome::Clean, 10, 0),
+            cat_partial,
+            clean_report(DhanLiveXverifyOutcome::NoData, 0, 0),
+        ] {
+            let env = FakeRunOptionPassEnv::with_target(today, early, Some(Ok(rep)));
+            run_option_pass_with(&env, &cfg, today, day_start, far(), Some(ready_final)).await;
+            assert_eq!(env.persist_calls.load(Ordering::Relaxed), 1);
+        }
+
+        // 6. Exercise production helpers safely (unkeyed dummy QuestDb, past-day readiness/option pass).
+        let dummy_qdb = QuestDbConfig {
+            host: "127.0.0.1".to_owned(),
+            http_port: 1,
+            pg_port: 1,
+            ilp_port: 1,
+        };
+        ensure_xverify_tables_before(&dummy_qdb, tokio::time::Instant::now()).await;
+        let rep = clean_report(DhanLiveXverifyOutcome::Clean, 10, 0);
+        let p_out = persist_report(&dummy_qdb, &rep, test_rows(), far());
+        assert!(p_out.tables_not_keyed || !p_out.final_flush_ok);
+        let _opt_ok = persist_option_findings(&dummy_qdb, &rep, far());
+        let calendar = Arc::new(
+            TradingCalendar::from_config(&tickvault_common::config::TradingConfig {
+                market_open_time: "09:15:00".to_owned(),
+                market_close_time: "15:30:00".to_owned(),
+                order_cutoff_time: "15:29:00".to_owned(),
+                data_collection_start: "09:00:00".to_owned(),
+                data_collection_end: "16:00:00".to_owned(),
+                timezone: "Asia/Kolkata".to_owned(),
+                max_orders_per_second: 10,
+                nse_holidays: Vec::new(),
+                muhurat_trading_dates: Vec::new(),
+                nse_mock_trading_dates: Vec::new(),
+            })
+            .expect("cal"),
+        );
+        let deps = CrossverifyBootDeps {
+            questdb_exec_url: "http://tv-test-unreachable.invalid:9000/exec".to_owned(),
+            intraday_url: "http://tv-test-unreachable.invalid:9000/v2/charts/intraday".to_owned(),
+            config: cfg,
+            questdb: dummy_qdb,
+            calendar,
+            universe_basis: UniverseBasis::ConfiguredIndices,
+        };
+        let past = chrono::NaiveDate::from_ymd_opt(2020, 1, 2).expect("past");
+        assert_eq!(
+            attempt_readiness(&deps, past, day_start_ist_nanos_of(past), far()).await,
+            LiveReadiness::PAST_DAY
+        );
+        // Retry once if IST midnight rolled between `today_ist()` and
+        // `attempt_readiness()` so the same-day path always runs cleanly.
+        let (real_today, real_start) = today_ist();
+        let current_readiness =
+            attempt_readiness(&deps, real_today, real_start, tokio::time::Instant::now()).await;
+        let current_readiness = if today_ist().0 != real_today {
+            let (next_today, next_start) = today_ist();
+            attempt_readiness(&deps, next_today, next_start, tokio::time::Instant::now()).await
+        } else {
+            current_readiness
+        };
+        assert_ne!(current_readiness.durability, Durability::Applied);
+        run_option_pass(&deps, past, day_start_ist_nanos_of(past), far(), None).await;
+    }
+
+    #[tokio::test]
+    async fn test_wave45_xverify_http_client_disables_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req = [0u8; 1024];
+                if sock.read(&mut req).await.is_ok() {
+                    let resp = concat!(
+                        "HTTP/1.1 302 Found\r\n",
+                        "Location: http://127.0.0.1:1/forbidden\r\n",
+                        "Content-Length: 0\r\n",
+                        "Connection: close\r\n\r\n"
+                    );
+                    let _ignored = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+        let client = xverify_http_client(&DhanLiveCrossverifyConfig::default()).expect("client");
+        let resp = client
+            .get(format!("http://127.0.0.1:{port}/v2/charts/intraday"))
+            .send()
+            .await
+            .expect("302 response without following redirect");
+        assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
     }
 }

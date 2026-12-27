@@ -138,6 +138,68 @@ const CAS_EMPTY_COHORT_RETRY_PAUSE: Duration =
 /// Max sleep step inside post-abort / completed-day waits so shutdown/channel-close exits fast.
 const CAS_SLEEP_STEP_MAX_SECS: u64 = 15;
 
+/// Maximum remaining window duration allowed for `CasSubscribe.expires_at`
+/// even if a backward NTP clock step moves `cur_sod` before `subscribe_sod`.
+pub const CAS_MAX_WINDOW_REMAINING_SECS: u64 = 3_600;
+
+/// Maximum single-step elapsed duration charged to `OverlayCoverage::observe`
+/// so a VM pause or clock jump cannot distort a whole session's coverage.
+pub const CAS_MAX_OBSERVE_STEP_SECS: u64 = 60;
+const CAS_MAX_OBSERVE_STEP: Duration = Duration::from_secs(CAS_MAX_OBSERVE_STEP_SECS);
+
+/// Bounded number of times a dropped/unanswered `HaltedRetry` ack can re-arm
+/// `HaltedRetry` inside a single CAS window (prevents unbounded tight retries).
+const HALTED_RETRY_REARM_MAX: u8 = 3;
+
+/// Computes a bounded remaining CAS window duration (seconds) for `expires_at`,
+/// clamping backward NTP jumps below `subscribe_sod` so a clock step can never
+/// keep the overlay armed for hours. Pure, O(1).
+#[must_use]
+fn bounded_window_remaining_secs(subscribe_sod: u32, unsubscribe_sod: u32, cur_sod: u32) -> u64 {
+    let effective_sod = cur_sod.max(subscribe_sod);
+    u64::from(unsubscribe_sod.saturating_sub(effective_sod).max(1))
+        .min(CAS_MAX_WINDOW_REMAINING_SECS)
+}
+
+/// Clamps `cur_sod` into `[subscribe_sod, unsubscribe_sod]` before charging
+/// late-start coverage so a wild forward or backward NTP clock jump cannot
+/// corrupt the day's coverage accounting. Pure, O(1).
+#[must_use]
+fn bounded_late_start_sod(subscribe_sod: u32, unsubscribe_sod: u32, cur_sod: u32) -> u32 {
+    if unsubscribe_sod >= subscribe_sod {
+        cur_sod.clamp(subscribe_sod, unsubscribe_sod)
+    } else {
+        subscribe_sod
+    }
+}
+
+/// Computes a bounded monotonic elapsed interval between scheduler polls,
+/// capping VM pauses and preventing backward-instant underflow. Pure, O(1).
+#[must_use]
+fn bounded_observe_elapsed(last_look: tokio::time::Instant, now: tokio::time::Instant) -> Duration {
+    now.saturating_duration_since(last_look)
+        .min(CAS_MAX_OBSERVE_STEP)
+}
+
+/// Computes a bounded sleep step in seconds toward `target_sod` (`[1, max_step_secs]`).
+/// Pure, O(1).
+#[must_use]
+fn bounded_sleep_step_secs(target_sod: u32, cur_sod: u32, max_step_secs: u64) -> u64 {
+    u64::from(target_sod.saturating_sub(cur_sod).max(1)).min(max_step_secs)
+}
+
+/// Re-arms a `HaltedRetry` whose in-flight retry ack was lost (channel dropped
+/// or transient zero-sent wire failure), bounded by [`HALTED_RETRY_REARM_MAX`].
+fn rearm_halted_retry(retry: &mut HaltedRetry, rearms: &mut u8) -> bool {
+    if *rearms >= HALTED_RETRY_REARM_MAX {
+        return false;
+    }
+    *rearms = rearms.saturating_add(1);
+    let send_now = retry.due(true, true, false);
+    debug_assert!(!send_now);
+    true
+}
+
 /// Poll slice inside `sleep_or_closed` so a hung Socket 0 (open channel) never
 /// starves `shutdown_cas_scheduler`'s 5s timeout once `shutdown_requested()`
 /// becomes `true` (Wave-32 F-2).
@@ -158,44 +220,68 @@ const CAS_AUDIT_SHUTDOWN_WRITE_TIMEOUT: Duration =
 /// or `shutdown_cas_scheduler` initiates shutdown (Wave-33 C2).
 static CAS_SHUTDOWN_NOTIFY: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
 
-/// Latched when [`notify_cas_shutdown`] fires so `drain_done` shutdowns (where
+/// Latched when [`notify_cas_shutdown`] fires so `drain_done` stops (even when
 /// `SOCKET_STOP` was not set) and pre-registration wakeups are never lost.
 static CAS_SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
+/// True ONLY when a real planned process shutdown (`SOCKET_STOP`) has been
+/// requested. Used to classify `"planned_shutdown_*"` audit reasons and
+/// suppress false `CasCapture01Anomaly` `error!` alerts; an unexpected
+/// mid-window feed/drain death (`drain_done` while `SOCKET_STOP == false`)
+/// MUST NOT satisfy this predicate.
 #[inline]
-fn cas_shutdown_requested() -> bool {
-    shutdown_requested() || CAS_SHUTDOWN_REQUESTED.load(Ordering::Acquire)
+fn planned_shutdown_requested() -> bool {
+    #[cfg(test)]
+    if let Some(planned) = tests::test_planned_shutdown_override() {
+        return planned;
+    }
+    shutdown_requested()
 }
 
-/// Wakes any in-flight CAS wait immediately on planned or drain-exit shutdown. O(1).
+/// True whenever the CAS scheduler should wake/exit loops promptly and use the
+/// fast 2s shutdown audit write timeout (either planned `SOCKET_STOP` or
+/// `drain_done` / `notify_cas_shutdown`). Never used to suppress anomaly alerts
+/// or classify `"planned_shutdown_*"` audit reasons.
+#[inline]
+fn cas_stop_requested() -> bool {
+    planned_shutdown_requested() || CAS_SHUTDOWN_REQUESTED.load(Ordering::Acquire)
+}
+
+/// Alias retained for `cas_receipt_wiring_guard.rs` inside `wait_until_accounted`.
+#[inline]
+fn cas_shutdown_requested() -> bool {
+    cas_stop_requested()
+}
+
+/// Wakes any in-flight CAS wait immediately on planned or drain-exit stop. O(1).
 pub fn notify_cas_shutdown() {
     CAS_SHUTDOWN_REQUESTED.store(true, Ordering::Release);
     CAS_SHUTDOWN_NOTIFY.notify_waiters();
 }
 
-/// Resolves as soon as planned or CAS shutdown has been requested (waking
+/// Resolves as soon as planned or CAS stop has been requested (waking
 /// immediately via [`notify_cas_shutdown`] with pinned+enabled registration,
 /// or within [`CAS_SHUTDOWN_POLL`] if `SOCKET_STOP` was set directly).
 async fn wait_for_cas_shutdown() {
-    if cas_shutdown_requested() {
+    if cas_stop_requested() {
         return;
     }
     loop {
         let notified = CAS_SHUTDOWN_NOTIFY.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if cas_shutdown_requested() {
+        if cas_stop_requested() {
             return;
         }
         tokio::select! {
             biased;
             () = &mut notified => {
-                if cas_shutdown_requested() {
+                if cas_stop_requested() {
                     return;
                 }
             }
             () = tokio::time::sleep(CAS_SHUTDOWN_POLL) => {
-                if cas_shutdown_requested() {
+                if cas_stop_requested() {
                     return;
                 }
             }
@@ -811,12 +897,25 @@ pub fn cas_schedule_for_info(
 }
 
 fn current_ist_date_and_sod() -> (NaiveDate, u32) {
+    #[cfg(test)]
+    if let Some(override_now) = tests::test_ist_clock_override() {
+        return override_now;
+    }
     let ist_secs = chrono::Utc::now()
         .timestamp()
         .saturating_add(IST_UTC_OFFSET_SECONDS_I64);
     let dt = chrono::DateTime::from_timestamp(ist_secs, 0).unwrap_or(chrono::DateTime::UNIX_EPOCH);
     let sod = dt.num_seconds_from_midnight();
     (dt.date_naive(), sod)
+}
+
+#[inline]
+fn socket0_subscribed_ready() -> bool {
+    #[cfg(test)]
+    if let Some(ready) = tests::test_socket0_ready_override() {
+        return ready;
+    }
+    subscribed_wall_ms(0).is_some()
 }
 
 /// Clears `CAS_WINDOW_ACTIVE` on task abort/cancellation so `/dashboard` and
@@ -929,15 +1028,14 @@ async fn sleep_until_window_end_or_closed(
     unsubscribe_sod: u32,
 ) -> bool {
     loop {
-        if tx.is_closed() || cas_shutdown_requested() {
+        if tx.is_closed() || cas_stop_requested() {
             return false;
         }
         let (cur_date, cur_sod) = current_ist_date_and_sod();
         if cas_window_wait_expired(session_date, cur_date, cur_sod, unsubscribe_sod) {
             return true;
         }
-        let step =
-            u64::from(unsubscribe_sod.saturating_sub(cur_sod).max(1)).min(CAS_SLEEP_STEP_MAX_SECS);
+        let step = bounded_sleep_step_secs(unsubscribe_sod, cur_sod, CAS_SLEEP_STEP_MAX_SECS);
         sleep_or_closed(tx, Duration::from_secs(step)).await;
     }
 }
@@ -974,10 +1072,12 @@ pub async fn sleep_or_closed_with_shutdown<F>(
 
 /// Sleeps for `dur` OR wakes immediately on Socket 0 channel close or planned shutdown.
 async fn sleep_or_closed(tx: &mpsc::Sender<LiveSubscriptionCommand>, dur: Duration) {
+    #[cfg(test)]
+    let dur = tests::cap_test_sleep(dur);
     tokio::select! {
         biased;
         () = wait_for_cas_shutdown() => {}
-        () = sleep_or_closed_with_shutdown(tx, dur, cas_shutdown_requested) => {}
+        () = sleep_or_closed_with_shutdown(tx, dur, cas_stop_requested) => {}
     }
 }
 
@@ -1016,7 +1116,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
         if let Some((_, p_day, _, _, _, _)) = pending_skip_day.as_ref() {
             let expired = *p_day != today_yyyymmdd
                 || tx.is_closed()
-                || cas_shutdown_requested()
+                || cas_stop_requested()
                 || sched_opt.is_none_or(|s| now_sod >= s.unsubscribe_sod);
             if expired
                 && completed_session_day_ist != *p_day
@@ -1040,7 +1140,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
             }
         }
 
-        if tx.is_closed() || cas_shutdown_requested() {
+        if tx.is_closed() || cas_stop_requested() {
             set_cas_window_state(false, 0, 0);
             return;
         }
@@ -1096,8 +1196,8 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
         // subscription to land FIRST so `socket0_continuous_len()` is populated
         // accurately before computing headroom and building the CAS cohort.
         let wait_deadline = tokio::time::Instant::now() + CAS_MID_BOOT_WAIT_MAX;
-        while subscribed_wall_ms(0).is_none() && tokio::time::Instant::now() < wait_deadline {
-            if tx.is_closed() || cas_shutdown_requested() {
+        while !socket0_subscribed_ready() && tokio::time::Instant::now() < wait_deadline {
+            if tx.is_closed() || cas_stop_requested() {
                 set_cas_window_state(false, 0, sched.session_day_ist);
                 let empty_sel = CasCohortSelection {
                     instruments: Vec::new(),
@@ -1105,7 +1205,17 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                     fno_included: 0,
                     truncated: 0,
                 };
-                let reason = if shutdown_requested() {
+                let planned_shutdown = planned_shutdown_requested();
+                if !planned_shutdown {
+                    error!(
+                        code = ErrorCode::CasCapture01Anomaly.code_str(),
+                        severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                        stage = "socket0_closed_mid_boot",
+                        session_day_ist = sched.session_day_ist,
+                        "CAS-CAPTURE-01: feed/drain stopped unexpectedly mid-CAS boot before Socket 0 was ready"
+                    );
+                }
+                let reason = if planned_shutdown {
                     "planned_shutdown_mid_boot"
                 } else {
                     "channel_closed_mid_boot"
@@ -1127,10 +1237,10 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
         }
 
         let (cur_date_after_wait, sod_now) = current_ist_date_and_sod();
-        if subscribed_wall_ms(0).is_none()
+        if !socket0_subscribed_ready()
             || cas_window_wait_expired(today, cur_date_after_wait, sod_now, sched.unsubscribe_sod)
         {
-            let skip_reason = if subscribed_wall_ms(0).is_none() {
+            let skip_reason = if !socket0_subscribed_ready() {
                 "socket0_not_ready"
             } else {
                 "window_expired_during_boot"
@@ -1154,7 +1264,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                 severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
                 stage = "cas_mid_boot_skipped",
                 session_day_ist = sched.session_day_ist,
-                socket0_ready = subscribed_wall_ms(0).is_some(),
+                socket0_ready = socket0_subscribed_ready(),
                 sod_now,
                 unsubscribe_sod = sched.unsubscribe_sod,
                 "CAS-CAPTURE-01: skipping CAS subscribe — Socket 0 not ready or window already closed"
@@ -1283,13 +1393,16 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
             continue;
         }
 
-        let remaining_secs = u64::from(sched.unsubscribe_sod.saturating_sub(sod_now).max(1));
+        let remaining_secs =
+            bounded_window_remaining_secs(sched.subscribe_sod, sched.unsubscribe_sod, sod_now);
         let expires_at = tokio::time::Instant::now() + Duration::from_secs(remaining_secs);
         let mut applied_subscribed: usize = 0;
         let mut sent_subscribe = false;
         let mut pending_ack: Option<tokio::sync::oneshot::Receiver<CasOutcome>> = None;
         let mut coverage = OverlayCoverage::default();
         let mut halted_retry = HaltedRetry::default();
+        let mut halted_retry_in_flight = false;
+        let mut halted_retry_rearms: u8 = 0;
 
         // Send `CasSubscribe`, with one automatic adaptive re-trim retry if
         // Socket 0 returned `REASON_ABOVE_CAP` (after publishing authoritative
@@ -1428,12 +1541,19 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                         }
                         CasWaitOutcome::Completed(Err(_)) => {
                             set_cas_window_state(false, 0, sched.session_day_ist);
-                            error!(
-                                code = ErrorCode::CasCapture01Anomaly.code_str(),
-                                severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
-                                stage = "cas_subscribe_ack_timeout",
-                                "CAS-CAPTURE-01: Socket 0 dropped CAS subscribe ack channel"
-                            );
+                            if planned_shutdown_requested() {
+                                info!(
+                                    session_day_ist = sched.session_day_ist,
+                                    "CAS subscribe ack channel closed during shutdown"
+                                );
+                            } else {
+                                error!(
+                                    code = ErrorCode::CasCapture01Anomaly.code_str(),
+                                    severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                                    stage = "cas_subscribe_ack_timeout",
+                                    "CAS-CAPTURE-01: Socket 0 dropped CAS subscribe ack channel"
+                                );
+                            }
                         }
                         CasWaitOutcome::TimedOut => {
                             // Keep watching `ack_rx` inside the wait loop: if Socket 0 was
@@ -1458,8 +1578,25 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                             let ab_today = ab_day == sched.session_day_ist;
                             let ab_code_today =
                                 mask_session_abort_code(ab_day, ab_code, sched.session_day_ist);
-                            let override_v = (!ab_today)
-                                .then_some(("socket_closed", "planned_shutdown_at_subscribe_ack"));
+                            let planned_shutdown = planned_shutdown_requested();
+                            if !planned_shutdown {
+                                error!(
+                                    code = ErrorCode::CasCapture01Anomaly.code_str(),
+                                    severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                                    stage = "socket0_closed_mid_window",
+                                    session_day_ist = sched.session_day_ist,
+                                    abort_code = ab_code_today,
+                                    "CAS-CAPTURE-01: feed/drain stopped unexpectedly while awaiting CAS subscribe ack"
+                                );
+                            }
+                            let override_v = (!ab_today).then_some((
+                                "socket_closed",
+                                if planned_shutdown {
+                                    "planned_shutdown_at_subscribe_ack"
+                                } else {
+                                    "channel_closed_at_subscribe_ack"
+                                },
+                            ));
                             let _ = persist_daily_cas_audit_with_verdict(
                                 &questdb,
                                 (today, &ist_date_str),
@@ -1482,15 +1619,16 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                     let ab_today = ab_day == sched.session_day_ist;
                     let ab_code_today =
                         mask_session_abort_code(ab_day, ab_code, sched.session_day_ist);
+                    let planned_shutdown = planned_shutdown_requested();
                     let override_v = (!ab_today).then_some((
                         "socket_closed",
-                        if shutdown_requested() {
+                        if planned_shutdown {
                             "planned_shutdown_at_subscribe"
                         } else {
                             "channel_closed_at_subscribe"
                         },
                     ));
-                    if !shutdown_requested() {
+                    if !planned_shutdown {
                         error!(
                             code = ErrorCode::CasCapture01Anomaly.code_str(),
                             severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
@@ -1531,13 +1669,19 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
         // promotion, and channel close).
         let mut aborted_mid_window = false;
         let mut late_above_cap_retried = false;
-        coverage.charge_late_start(sched.subscribe_sod, current_ist_date_and_sod().1);
+        let late_sod = bounded_late_start_sod(
+            sched.subscribe_sod,
+            sched.unsubscribe_sod,
+            current_ist_date_and_sod().1,
+        );
+        coverage.charge_late_start(sched.subscribe_sod, late_sod);
         let mut last_look = tokio::time::Instant::now();
         loop {
             if let Some(ref mut rx) = pending_ack {
                 match rx.try_recv() {
                     Ok(outcome) => {
                         pending_ack = None;
+                        let was_halted_retry = std::mem::take(&mut halted_retry_in_flight);
                         halted_retry.note(&outcome);
                         let (aborted_now, _) = cas_abort_state();
                         if aborted_now != 0 {
@@ -1587,6 +1731,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                                     {
                                         CasWaitOutcome::Completed(Ok(())) => {
                                             sent_subscribe = true;
+                                            halted_retry_in_flight = was_halted_retry;
                                             pending_ack = Some(retry_rx);
                                             warn!(
                                                 session_day_ist = sched.session_day_ist,
@@ -1605,6 +1750,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                         }
                         let (subscribed, _) = cas_subscribe_applied_from_outcome(&outcome);
                         if subscribed > 0 && aborted_now != sched.session_day_ist {
+                            halted_retry_rearms = 0;
                             applied_subscribed = subscribed;
                             set_cas_window_state_with_base(
                                 true,
@@ -1635,11 +1781,37 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                             ) {
                                 sent_subscribe = false;
                             }
+                            if was_halted_retry
+                                && matches!(
+                                    outcome,
+                                    CasOutcome::WireFailed {
+                                        sent: 0,
+                                        timed_out: false,
+                                        ..
+                                    }
+                                )
+                                && !rearm_halted_retry(&mut halted_retry, &mut halted_retry_rearms)
+                            {
+                                tracing::debug!(
+                                    session_day_ist = sched.session_day_ist,
+                                    rearms = halted_retry_rearms,
+                                    "CAS halted-retry re-arm budget exhausted after zero-sent wire failure"
+                                );
+                            }
                             set_cas_window_state(false, 0, sched.session_day_ist);
                         }
                     }
                     Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                         pending_ack = None;
+                        if std::mem::take(&mut halted_retry_in_flight)
+                            && !rearm_halted_retry(&mut halted_retry, &mut halted_retry_rearms)
+                        {
+                            tracing::debug!(
+                                session_day_ist = sched.session_day_ist,
+                                rearms = halted_retry_rearms,
+                                "CAS halted-retry re-arm budget exhausted after dropped ack channel"
+                            );
+                        }
                     }
                     Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
                 }
@@ -1678,6 +1850,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                     halted_retry.applied_before = applied_subscribed;
                     coverage.requested = requested;
                     sent_subscribe = true;
+                    halted_retry_in_flight = true;
                     pending_ack = Some(rx);
                     warn!(
                         session_day_ist = sched.session_day_ist,
@@ -1713,13 +1886,14 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                 );
             }
             let look = tokio::time::Instant::now();
-            coverage.observe(live_len, look.duration_since(last_look));
+            coverage.observe(live_len, bounded_observe_elapsed(last_look, look));
             last_look = look;
-            if tx.is_closed() || cas_shutdown_requested() {
+            if tx.is_closed() || cas_stop_requested() {
                 set_cas_window_state(false, 0, sched.session_day_ist);
                 let abort_code_today =
                     mask_session_abort_code(aborted_now, abort_code_now, sched.session_day_ist);
-                if shutdown_requested() {
+                let planned_shutdown = planned_shutdown_requested();
+                if planned_shutdown {
                     info!(
                         session_day_ist = sched.session_day_ist,
                         applied_subscribed,
@@ -1739,7 +1913,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                 let delta = compute_cas_session_delta(start_snap, cas_live_snapshot());
                 let override_verdict = (aborted_now != sched.session_day_ist).then_some((
                     "socket_closed",
-                    if shutdown_requested() {
+                    if planned_shutdown {
                         "planned_shutdown_mid_window"
                     } else {
                         "channel_closed_mid_window"
@@ -1761,8 +1935,8 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
             if cas_window_wait_expired(today, cur_date, cur_sod, sched.unsubscribe_sod) {
                 break;
             }
-            let step = u64::from(sched.unsubscribe_sod.saturating_sub(cur_sod).max(1))
-                .min(CAS_SLEEP_STEP_MAX_SECS);
+            let step =
+                bounded_sleep_step_secs(sched.unsubscribe_sod, cur_sod, CAS_SLEEP_STEP_MAX_SECS);
             sleep_or_closed(&tx, Duration::from_secs(step)).await;
         }
 
@@ -1812,24 +1986,41 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                         );
                     }
                     CasWaitOutcome::Completed(Err(_)) | CasWaitOutcome::TimedOut => {
-                        error!(
-                            code = ErrorCode::CasCapture01Anomaly.code_str(),
-                            severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
-                            stage = "cas_unsubscribe_ack_timeout",
-                            session_day_ist = sched.session_day_ist,
-                            "CAS-CAPTURE-01: timed out waiting for Socket 0 CAS unsubscribe ack"
-                        );
+                        if planned_shutdown_requested() {
+                            info!(
+                                session_day_ist = sched.session_day_ist,
+                                "CAS unsubscribe ack channel closed during shutdown"
+                            );
+                        } else {
+                            error!(
+                                code = ErrorCode::CasCapture01Anomaly.code_str(),
+                                severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                                stage = "cas_unsubscribe_ack_timeout",
+                                session_day_ist = sched.session_day_ist,
+                                "CAS-CAPTURE-01: timed out waiting for Socket 0 CAS unsubscribe ack"
+                            );
+                        }
                     }
                     CasWaitOutcome::Shutdown => {
-                        info!(
-                            session_day_ist = sched.session_day_ist,
-                            "CAS scheduler stopping during planned shutdown while awaiting unsubscribe ack; persisting daily SEBI audit"
-                        );
+                        if planned_shutdown_requested() {
+                            info!(
+                                session_day_ist = sched.session_day_ist,
+                                "CAS scheduler stopping during planned shutdown while awaiting unsubscribe ack; persisting daily SEBI audit"
+                            );
+                        } else {
+                            error!(
+                                code = ErrorCode::CasCapture01Anomaly.code_str(),
+                                severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                                stage = "cas_unsubscribe_ack_timeout",
+                                session_day_ist = sched.session_day_ist,
+                                "CAS-CAPTURE-01: feed/drain stopped unexpectedly while awaiting Socket 0 CAS unsubscribe ack; persisting daily SEBI audit"
+                            );
+                        }
                     }
                 },
                 CasWaitOutcome::Completed(Err(_)) | CasWaitOutcome::Shutdown => {
                     channel_closed_at_unsub = true;
-                    if !shutdown_requested() {
+                    if !planned_shutdown_requested() {
                         error!(
                             code = ErrorCode::CasCapture01Anomaly.code_str(),
                             severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
@@ -1965,7 +2156,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
 
         // Latch completed day so a backward NTP step cannot re-enter today.
         completed_session_day_ist = sched.session_day_ist;
-        if channel_closed_at_unsub || cas_shutdown_requested() {
+        if channel_closed_at_unsub || cas_stop_requested() {
             return;
         }
         if aborted_mid_window
@@ -2159,7 +2350,7 @@ async fn persist_daily_cas_audit_with_verdict(
     override_verdict: Option<(&'static str, &'static str)>,
     coverage: OverlayCoverage,
 ) -> i64 {
-    let shutting_down = cas_shutdown_requested();
+    let shutting_down = cas_stop_requested();
     // Wait for the rows only when they are what is left to check (`partial`
     // here is a refused packet; the rows that were taken still count).
     let judged = classify_cas_session_verdict(applied_subscribed, aborted_today, abort_code, delta);
@@ -2987,5 +3178,770 @@ mod tests {
             saved.overlay_subscribed,
             saved.session_day_ist,
         );
+    }
+
+    static TEST_IST_CLOCK: LazyLock<std::sync::Mutex<Option<(NaiveDate, u32)>>> =
+        LazyLock::new(|| std::sync::Mutex::new(None));
+    static TEST_SOCKET0_READY: LazyLock<std::sync::Mutex<Option<bool>>> =
+        LazyLock::new(|| std::sync::Mutex::new(None));
+    static TEST_PLANNED_SHUTDOWN: LazyLock<std::sync::Mutex<Option<bool>>> =
+        LazyLock::new(|| std::sync::Mutex::new(None));
+    static TEST_FAST_SLEEP: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn test_ist_clock_override() -> Option<(NaiveDate, u32)> {
+        *TEST_IST_CLOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn test_socket0_ready_override() -> Option<bool> {
+        *TEST_SOCKET0_READY.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn test_planned_shutdown_override() -> Option<bool> {
+        *TEST_PLANNED_SHUTDOWN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn cap_test_sleep(dur: Duration) -> Duration {
+        if TEST_FAST_SLEEP.load(Ordering::Acquire) {
+            dur.min(Duration::from_millis(5))
+        } else {
+            dur
+        }
+    }
+
+    fn set_test_clock(val: Option<(NaiveDate, u32)>) {
+        *TEST_IST_CLOCK.lock().unwrap_or_else(|e| e.into_inner()) = val;
+    }
+
+    fn set_test_socket0_ready(val: Option<bool>) {
+        *TEST_SOCKET0_READY.lock().unwrap_or_else(|e| e.into_inner()) = val;
+    }
+
+    fn set_test_planned_shutdown(val: Option<bool>) {
+        *TEST_PLANNED_SHUTDOWN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = val;
+    }
+
+    struct CasAnomalyCountSubscriber {
+        count: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    struct CasAnomalyFieldVisitor {
+        matched: bool,
+    }
+
+    impl tracing::field::Visit for CasAnomalyFieldVisitor {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "code" && value == ErrorCode::CasCapture01Anomaly.code_str() {
+                self.matched = true;
+            }
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "code"
+                && format!("{value:?}").contains(ErrorCode::CasCapture01Anomaly.code_str())
+            {
+                self.matched = true;
+            }
+        }
+    }
+
+    impl tracing::Subscriber for CasAnomalyCountSubscriber {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() == tracing::Level::ERROR {
+                let mut visitor = CasAnomalyFieldVisitor { matched: false };
+                event.record(&mut visitor);
+                if visitor.matched {
+                    self.count.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    struct MockQuestDbServer {
+        port: u16,
+        writes: Arc<std::sync::Mutex<Vec<String>>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockQuestDbServer {
+        fn start() -> Self {
+            use std::io::{Read as _, Write as _};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock qdb");
+            let port = listener.local_addr().expect("local addr").port();
+            listener.set_nonblocking(true).expect("nonblocking");
+            let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let writes_bg = Arc::clone(&writes);
+            let stop_bg = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                while !stop_bg.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                            let mut buf = Vec::with_capacity(2048);
+                            let mut tmp = [0u8; 1024];
+                            let mut header_end = None;
+                            let mut content_len = 0usize;
+                            loop {
+                                match stream.read(&mut tmp) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        buf.extend_from_slice(&tmp[..n]);
+                                        if header_end.is_none()
+                                            && let Some(pos) =
+                                                buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                        {
+                                            header_end = Some(pos + 4);
+                                            let hdrs = String::from_utf8_lossy(&buf[..pos]);
+                                            for line in hdrs.lines() {
+                                                if let Some((k, v)) = line.split_once(':')
+                                                    && k.eq_ignore_ascii_case("content-length")
+                                                {
+                                                    content_len =
+                                                        v.trim().parse::<usize>().unwrap_or(0);
+                                                }
+                                            }
+                                        }
+                                        if let Some(he) = header_end
+                                            && buf.len() >= he.saturating_add(content_len)
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            let req_str = String::from_utf8_lossy(&buf);
+                            if req_str.starts_with("POST /write") {
+                                if let Some(he) = header_end {
+                                    let body = String::from_utf8_lossy(&buf[he..]).into_owned();
+                                    writes_bg
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .push(body);
+                                }
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 204 No Content\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                                );
+                            } else {
+                                let body = br#"{"dataset":[[42]]}"#;
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes());
+                                let _ = stream.write_all(body);
+                            }
+                            let _ = stream.flush();
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                port,
+                writes,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn config(&self) -> QuestDbConfig {
+            QuestDbConfig {
+                host: "127.0.0.1".to_owned(),
+                http_port: self.port,
+                pg_port: 8812,
+                ilp_port: 9009,
+            }
+        }
+
+        fn take_writes(&self) -> Vec<String> {
+            std::mem::take(&mut *self.writes.lock().unwrap_or_else(|e| e.into_inner()))
+        }
+    }
+
+    impl Drop for MockQuestDbServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    struct CasTestEnvGuard {
+        prev_universe: Arc<Vec<SubscribeInstrument>>,
+        prev_enabled: bool,
+        prev_snap: CasLiveSnapshot,
+    }
+
+    impl CasTestEnvGuard {
+        fn enter() -> Self {
+            let prev_universe = live_cas_universe();
+            let prev_enabled = cas_feed_enabled();
+            let prev_snap = cas_live_snapshot();
+            set_test_planned_shutdown(None);
+            CAS_SHUTDOWN_REQUESTED.store(false, Ordering::Release);
+            TEST_FAST_SLEEP.store(true, Ordering::Release);
+            Self {
+                prev_universe,
+                prev_enabled,
+                prev_snap,
+            }
+        }
+    }
+
+    impl Drop for CasTestEnvGuard {
+        fn drop(&mut self) {
+            set_test_clock(None);
+            set_test_socket0_ready(None);
+            set_test_planned_shutdown(None);
+            TEST_FAST_SLEEP.store(false, Ordering::Release);
+            CAS_SHUTDOWN_REQUESTED.store(false, Ordering::Release);
+            LIVE_CAS_UNIVERSE.store(Arc::clone(&self.prev_universe));
+            set_cas_feed_enabled(self.prev_enabled);
+            set_cas_window_state(
+                self.prev_snap.window_active,
+                self.prev_snap.overlay_subscribed,
+                self.prev_snap.session_day_ist,
+            );
+            set_cas_cohort_stats(
+                self.prev_snap.cohort_universe_len,
+                self.prev_snap.cohort_fno_count,
+                self.prev_snap.cohort_truncated_count,
+            );
+        }
+    }
+
+    #[test]
+    fn test_wave45_cas_scheduler_drain_shutdown_halted_retry_and_coverage_lift() {
+        let _lock = CAS_APP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = CasTestEnvGuard::enter();
+
+        // 1. Pure NTP jump & elapsed duration caps.
+        // Backward NTP step before subscribe_sod must NOT inflate expires_at beyond window span.
+        assert_eq!(
+            bounded_window_remaining_secs(CAS_SUBSCRIBE_SOD_IST, CAS_UNSUBSCRIBE_SOD_IST, 0),
+            u64::from(CAS_UNSUBSCRIBE_SOD_IST - CAS_SUBSCRIBE_SOD_IST)
+        );
+        assert_eq!(
+            bounded_window_remaining_secs(
+                CAS_SUBSCRIBE_SOD_IST,
+                CAS_UNSUBSCRIBE_SOD_IST,
+                CAS_UNSUBSCRIBE_SOD_IST + 100
+            ),
+            1
+        );
+        assert_eq!(
+            bounded_window_remaining_secs(0, 86_399, 0),
+            CAS_MAX_WINDOW_REMAINING_SECS
+        );
+        assert_eq!(
+            bounded_late_start_sod(CAS_SUBSCRIBE_SOD_IST, CAS_UNSUBSCRIBE_SOD_IST, 0),
+            CAS_SUBSCRIBE_SOD_IST
+        );
+        assert_eq!(
+            bounded_late_start_sod(CAS_SUBSCRIBE_SOD_IST, CAS_UNSUBSCRIBE_SOD_IST, 86_000),
+            CAS_UNSUBSCRIBE_SOD_IST
+        );
+        assert_eq!(
+            bounded_late_start_sod(
+                CAS_SUBSCRIBE_SOD_IST,
+                CAS_UNSUBSCRIBE_SOD_IST,
+                CAS_SUBSCRIBE_SOD_IST + 45
+            ),
+            CAS_SUBSCRIBE_SOD_IST + 45
+        );
+        assert_eq!(bounded_late_start_sod(500, 100, 300), 500);
+        assert_eq!(bounded_sleep_step_secs(100, 200, 15), 1);
+        assert_eq!(bounded_sleep_step_secs(500, 100, 15), 15);
+        assert_eq!(bounded_sleep_step_secs(110, 100, 15), 10);
+
+        // 2. Bounded HaltedRetry re-arm helper.
+        let mut hr = HaltedRetry::default();
+        let mut rearms = 0u8;
+        assert!(!hr.due(false, false, true));
+        for expected in 1..=HALTED_RETRY_REARM_MAX {
+            assert!(rearm_halted_retry(&mut hr, &mut rearms));
+            assert_eq!(rearms, expected);
+            assert!(hr.due(false, false, true));
+        }
+        assert!(!rearm_halted_retry(&mut hr, &mut rearms));
+
+        // 3. Real fallback clock / schedule / split / ingest error paths.
+        set_test_clock(None);
+        let (real_d, _real_sod) = current_ist_date_and_sod();
+        let _sched_today = cas_schedule_for_day(real_d);
+        let (s_tx, _s_rx) = mpsc::channel(2);
+        let (cas_s, _) = split_socket0_for_cas(vec![(s_tx, 500)]);
+        assert!(cas_s.is_some());
+
+        let mut bad_ingest = LiveIngest::new(
+            tickvault_storage::tick_persistence::TickWriter::for_test(Feed::Dhan),
+            8,
+        );
+        let nan_cas = CasStockPacket {
+            security_id: 1333,
+            exchange_segment_code: 1,
+            received_at_nanos: 1_795_447_800_000_000_000,
+            iep: f32::NAN,
+            buy_qty_at_iep: 1,
+            sell_qty_at_iep: 1,
+            imbalance_qty: 0,
+            reference_price: 100.0,
+            depth: [MarketDepthLevel::default(); 5],
+            has_market_orders: false,
+        };
+        // Seq overflow refused + NaN wire row refused.
+        assert!(!ingest_stock(&mut bad_ingest, &nan_cas, u64::MAX, 0, 100));
+        assert!(!ingest_stock(&mut bad_ingest, &nan_cas, 1, 0, 100));
+        let nan_idx = CasIndexPacket::ById {
+            security_id: 13,
+            exchange_segment_code: 0,
+            received_at_nanos: 100,
+            indicative_value: f32::NAN,
+        };
+        assert!(!ingest_index(&mut bad_ingest, &nan_idx, u64::MAX, 0, 100));
+        assert!(!ingest_index(&mut bad_ingest, &nan_idx, 1, 0, 100));
+
+        // 4. Full async scheduler scenarios driven against local mock QuestDB HTTP server.
+        let mock_qdb = MockQuestDbServer::start();
+        let qdb_cfg = mock_qdb.config();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let anomaly_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let _sub_guard = tracing::subscriber::set_default(CasAnomalyCountSubscriber {
+            count: Arc::clone(&anomaly_counter),
+        });
+
+        rt.block_on(async {
+            // Monotonic observe elapsed cap (normal, huge jump, reversed).
+            let t0 = tokio::time::Instant::now();
+            let t_big = t0 + Duration::from_secs(3_600);
+            assert_eq!(bounded_observe_elapsed(t0, t_big), CAS_MAX_OBSERVE_STEP);
+            assert_eq!(bounded_observe_elapsed(t_big, t0), Duration::ZERO);
+            assert_eq!(
+                bounded_observe_elapsed(t0, t0 + Duration::from_secs(10)),
+                Duration::from_secs(10)
+            );
+
+            // await_cas_op_or_shutdown: Completed, TimedOut, Shutdown.
+            assert_eq!(
+                await_cas_op_or_shutdown(
+                    Duration::from_secs(1),
+                    async { 7u8 },
+                    std::future::pending::<()>(),
+                )
+                .await,
+                CasWaitOutcome::Completed(7u8)
+            );
+            assert_eq!(
+                await_cas_op_or_shutdown(
+                    Duration::from_millis(5),
+                    std::future::pending::<u8>(),
+                    std::future::pending::<()>(),
+                )
+                .await,
+                CasWaitOutcome::TimedOut
+            );
+            assert_eq!(
+                await_cas_op_or_shutdown(
+                    Duration::from_secs(1),
+                    std::future::pending::<u8>(),
+                    async {},
+                )
+                .await,
+                CasWaitOutcome::Shutdown
+            );
+
+            // Scenario A: full CAS day lifecycle:
+            // pre-window wait -> CasSubscribe -> 805 refusal -> HaltedRetry #1 replies
+            // REASON_ABOVE_CAP -> single adaptive re-trim retry preserves halted_retry_in_flight
+            // and drops ack (re-arms!) -> HaltedRetry #2 WireFailed(0) (re-arms!) ->
+            // HaltedRetry #3 Applied -> window close -> CasUnsubscribe -> settle ->
+            // audit persisted -> shutdown.
+            let tuesday = NaiveDate::from_ymd_opt(2026, 12, 8).expect("tuesday");
+            publish_live_cas_universe(&[
+                inst(ExchangeSegment::IdxI, 13),
+                inst(ExchangeSegment::NseEquity, 1333),
+            ]);
+            set_test_socket0_ready(Some(true));
+            set_test_clock(Some((tuesday, CAS_SUBSCRIBE_SOD_IST - 10)));
+            set_test_planned_shutdown(None);
+            CAS_SHUTDOWN_REQUESTED.store(false, Ordering::Release);
+
+            let (tx_a, mut rx_a) = mpsc::channel(8);
+            let sched_a = tokio::spawn(run_cas_scheduler(tx_a, qdb_cfg.clone()));
+
+            // Let scheduler enter pre-window wait once, then advance into CAS window.
+            tokio::time::sleep(Duration::from_millis(12)).await;
+            set_test_clock(Some((tuesday, CAS_SUBSCRIBE_SOD_IST + 2)));
+
+            // Subscribe #1 -> reply REASON_HALTED_805 (arms HaltedRetry).
+            let cmd1 = tokio::time::timeout(Duration::from_secs(2), rx_a.recv())
+                .await
+                .expect("cmd1 timeout")
+                .expect("cmd1");
+            match cmd1 {
+                LiveSubscriptionCommand::CasSubscribe { ack: Some(a), .. } => {
+                    let _ = a.send(CasOutcome::Refused {
+                        reason: CasOutcome::REASON_HALTED_805,
+                    });
+                }
+                other => panic!("expected CasSubscribe #1, got {other:?}"),
+            }
+
+            // HaltedRetry #1 -> reply REASON_ABOVE_CAP (triggers single adaptive re-trim retry
+            // which MUST preserve `halted_retry_in_flight = true`).
+            let cmd2 = tokio::time::timeout(Duration::from_secs(2), rx_a.recv())
+                .await
+                .expect("halted retry 1 timeout")
+                .expect("halted retry 1");
+            match cmd2 {
+                LiveSubscriptionCommand::CasSubscribe { ack: Some(a), .. } => {
+                    let _ = a.send(CasOutcome::Refused {
+                        reason: CasOutcome::REASON_ABOVE_CAP,
+                    });
+                }
+                other => panic!("expected HaltedRetry #1, got {other:?}"),
+            }
+
+            // Re-trim retry -> drop ack sender without replying (proves `halted_retry_in_flight`
+            // was preserved across `REASON_ABOVE_CAP` so `TryRecvError::Closed` still re-arms!).
+            let cmd2_retrim = tokio::time::timeout(Duration::from_secs(2), rx_a.recv())
+                .await
+                .expect("above_cap retrim timeout")
+                .expect("above_cap retrim");
+            match cmd2_retrim {
+                LiveSubscriptionCommand::CasSubscribe { ack: Some(a), .. } => {
+                    drop(a);
+                }
+                other => panic!("expected REASON_ABOVE_CAP retrim retry, got {other:?}"),
+            }
+
+            // HaltedRetry #2 -> reply WireFailed(sent=0) (tests WireFailed re-arm!).
+            let cmd3 = tokio::time::timeout(Duration::from_secs(2), rx_a.recv())
+                .await
+                .expect("halted retry 2 timeout")
+                .expect("halted retry 2");
+            match cmd3 {
+                LiveSubscriptionCommand::CasSubscribe { ack: Some(a), .. } => {
+                    let _ = a.send(CasOutcome::WireFailed {
+                        sent: 0,
+                        total: 2,
+                        timed_out: false,
+                    });
+                }
+                other => panic!("expected HaltedRetry #2, got {other:?}"),
+            }
+
+            // HaltedRetry #3 -> reply Applied { subscribed: 2 }!
+            let cmd4 = tokio::time::timeout(Duration::from_secs(2), rx_a.recv())
+                .await
+                .expect("halted retry 3 timeout")
+                .expect("halted retry 3");
+            match cmd4 {
+                LiveSubscriptionCommand::CasSubscribe { ack: Some(a), .. } => {
+                    let _ = a.send(CasOutcome::Applied { subscribed: 2 });
+                }
+                other => panic!("expected HaltedRetry #3, got {other:?}"),
+            }
+
+            // Wait deterministically until window loop observes Applied ack, then advance past unsubscribe_sod.
+            for _ in 0..200 {
+                if cas_live_snapshot().window_active {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(cas_live_snapshot().window_active);
+            set_test_clock(Some((tuesday, CAS_UNSUBSCRIBE_SOD_IST + 5)));
+
+            // Receive CasUnsubscribe and reply Unsubscribed.
+            let unsub = tokio::time::timeout(Duration::from_secs(2), rx_a.recv())
+                .await
+                .expect("unsub timeout")
+                .expect("unsub");
+            match unsub {
+                LiveSubscriptionCommand::CasUnsubscribe { ack: Some(a), .. } => {
+                    let _ = a.send(CasOutcome::Unsubscribed {
+                        removed: 2,
+                        idx_restored: 1,
+                    });
+                }
+                other => panic!("expected CasUnsubscribe, got {other:?}"),
+            }
+
+            // Wait deterministically for the end-of-window audit write, then shut down cleanly.
+            for _ in 0..200 {
+                if !mock_qdb
+                    .writes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            shutdown_cas_scheduler(sched_a).await;
+            let writes_a = mock_qdb.take_writes();
+            assert!(
+                !writes_a.is_empty(),
+                "full CAS window lifecycle must persist daily cas_session_audit receipt"
+            );
+
+            // Scenario B1: UNEXPECTED `drain_done` mid-window while `SOCKET_STOP == false`.
+            // Must wake/exit cleanly via `cas_stop_requested()`, MUST NOT misclassify as
+            // `planned_shutdown_mid_window`, and MUST emit `CasCapture01Anomaly` error!.
+            set_test_planned_shutdown(None);
+            CAS_SHUTDOWN_REQUESTED.store(false, Ordering::Release);
+            set_test_clock(Some((tuesday, CAS_SUBSCRIBE_SOD_IST + 5)));
+            let (tx_b1, mut rx_b1) = mpsc::channel(8);
+            let sched_b1 = tokio::spawn(run_cas_scheduler(tx_b1, qdb_cfg.clone()));
+            let (drain_tx1, drain_rx1) = tokio::sync::oneshot::channel();
+            let stopper1 = tokio::spawn(shutdown_cas_scheduler_on_stop(sched_b1, drain_rx1));
+
+            let sub_b1 = tokio::time::timeout(Duration::from_secs(2), rx_b1.recv())
+                .await
+                .expect("sub_b1 timeout")
+                .expect("sub_b1");
+            if let LiveSubscriptionCommand::CasSubscribe { ack: Some(a), .. } = sub_b1 {
+                let _ = a.send(CasOutcome::Applied { subscribed: 2 });
+            }
+            for _ in 0..200 {
+                if cas_live_snapshot().window_active {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let anomalies_before_b1 = anomaly_counter.load(Ordering::Acquire);
+            let _ = drain_tx1.send(());
+            tokio::time::timeout(Duration::from_secs(2), stopper1)
+                .await
+                .expect("unexpected drain_done stop timeout")
+                .expect("stopper1 join");
+            let writes_b1 = mock_qdb.take_writes();
+            assert!(
+                writes_b1
+                    .iter()
+                    .any(|w| w.contains("reason=channel_closed_mid_window")),
+                "unexpected drain_done without SOCKET_STOP must record channel_closed_mid_window: {writes_b1:?}"
+            );
+            assert!(
+                !writes_b1.iter().any(|w| w.contains("planned_shutdown")),
+                "unexpected drain_done without SOCKET_STOP must NOT misclassify as planned_shutdown_*: {writes_b1:?}"
+            );
+            assert!(
+                anomaly_counter.load(Ordering::Acquire) > anomalies_before_b1,
+                "unexpected drain_done without SOCKET_STOP must still log CasCapture01Anomaly error!"
+            );
+
+            // Scenario B2: REAL planned graceful shutdown (`SOCKET_STOP == true`) mid-window.
+            // Must record `reason=planned_shutdown_mid_window` AND suppress false
+            // `CasCapture01Anomaly` error! alerts.
+            set_test_planned_shutdown(None);
+            CAS_SHUTDOWN_REQUESTED.store(false, Ordering::Release);
+            set_test_clock(Some((tuesday, CAS_SUBSCRIBE_SOD_IST + 5)));
+            let (tx_b2, mut rx_b2) = mpsc::channel(8);
+            let sched_b2 = tokio::spawn(run_cas_scheduler(tx_b2, qdb_cfg.clone()));
+            let (drain_tx2, drain_rx2) = tokio::sync::oneshot::channel();
+            let stopper2 = tokio::spawn(shutdown_cas_scheduler_on_stop(sched_b2, drain_rx2));
+
+            let sub_b2 = tokio::time::timeout(Duration::from_secs(2), rx_b2.recv())
+                .await
+                .expect("sub_b2 timeout")
+                .expect("sub_b2");
+            if let LiveSubscriptionCommand::CasSubscribe { ack: Some(a), .. } = sub_b2 {
+                let _ = a.send(CasOutcome::Applied { subscribed: 2 });
+            }
+            for _ in 0..200 {
+                if cas_live_snapshot().window_active {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let anomalies_before_b2 = anomaly_counter.load(Ordering::Acquire);
+            set_test_planned_shutdown(Some(true));
+            let _ = drain_tx2.send(());
+            tokio::time::timeout(Duration::from_secs(2), stopper2)
+                .await
+                .expect("planned shutdown stop timeout")
+                .expect("stopper2 join");
+            let writes_b2 = mock_qdb.take_writes();
+            assert!(
+                writes_b2
+                    .iter()
+                    .any(|w| w.contains("reason=planned_shutdown_mid_window")),
+                "real planned shutdown must classify as planned_shutdown_mid_window: {writes_b2:?}"
+            );
+            assert_eq!(
+                anomaly_counter.load(Ordering::Acquire),
+                anomalies_before_b2,
+                "real planned shutdown must suppress false CasCapture01Anomaly error! alerts"
+            );
+            set_test_planned_shutdown(None);
+
+            // Scenario C: real unexpected channel close mid-window (cas_stop_requested == false).
+            CAS_SHUTDOWN_REQUESTED.store(false, Ordering::Release);
+            set_test_clock(Some((tuesday, CAS_SUBSCRIBE_SOD_IST + 5)));
+            let (tx_c, mut rx_c) = mpsc::channel(8);
+            let sched_c = tokio::spawn(run_cas_scheduler(tx_c, qdb_cfg.clone()));
+            let sub_c = tokio::time::timeout(Duration::from_secs(2), rx_c.recv())
+                .await
+                .expect("sub_c timeout")
+                .expect("sub_c");
+            if let LiveSubscriptionCommand::CasSubscribe { ack: Some(a), .. } = sub_c {
+                let _ = a.send(CasOutcome::DeferredToReconnect { sent: 0, total: 2 });
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(rx_c);
+            tokio::time::timeout(Duration::from_secs(2), sched_c)
+                .await
+                .expect("channel close exit timeout")
+                .expect("sched_c join");
+            let writes_c = mock_qdb.take_writes();
+            assert!(
+                writes_c
+                    .iter()
+                    .any(|w| w.contains("reason=channel_closed_mid_window")),
+                "unexpected channel close must classify as channel_closed_mid_window: {writes_c:?}"
+            );
+
+            // Scenario D: empty cohort -> pending_skip_day flush on shutdown;
+            // weekend (Sunday) sleep -> shutdown; post-window settle_after_restart -> shutdown;
+            // mid-boot socket0-not-ready (unexpected vs planned shutdown); and spawn_cas_scheduler paths.
+            CAS_SHUTDOWN_REQUESTED.store(false, Ordering::Release);
+            LIVE_CAS_UNIVERSE.store(Arc::new(Vec::new()));
+            set_cas_cohort_stats(999, 0, 0);
+            set_test_clock(Some((tuesday, CAS_SUBSCRIBE_SOD_IST + 5)));
+            let (tx_d, _rx_d) = mpsc::channel(4);
+            let sched_d = tokio::spawn(run_cas_scheduler(tx_d, qdb_cfg.clone()));
+            for _ in 0..200 {
+                if cas_live_snapshot().cohort_universe_len == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            shutdown_cas_scheduler(sched_d).await;
+            let writes_d = mock_qdb.take_writes();
+            assert!(
+                writes_d.iter().any(|w| w.contains("verdict=cohort_empty")),
+                "empty cohort pending_skip_day must flush on shutdown: {writes_d:?}"
+            );
+
+            // Weekend sleep + shutdown.
+            CAS_SHUTDOWN_REQUESTED.store(false, Ordering::Release);
+            let sunday = NaiveDate::from_ymd_opt(2026, 12, 6).expect("sunday");
+            set_test_clock(Some((sunday, 12 * 3_600)));
+            let (tx_w, _rx_w) = mpsc::channel(4);
+            let sched_w = tokio::spawn(run_cas_scheduler(tx_w, qdb_cfg.clone()));
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            shutdown_cas_scheduler(sched_w).await;
+
+            // Post-window restart settle_after_restart + shutdown.
+            CAS_SHUTDOWN_REQUESTED.store(false, Ordering::Release);
+            set_test_clock(Some((tuesday, CAS_UNSUBSCRIBE_SOD_IST + 60)));
+            let (tx_p, _rx_p) = mpsc::channel(4);
+            let sched_p = tokio::spawn(run_cas_scheduler(tx_p, qdb_cfg.clone()));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            shutdown_cas_scheduler(sched_p).await;
+
+            // Mid-boot socket0-not-ready: unexpected drain_done (SOCKET_STOP == false)
+            // must record `channel_closed_mid_boot` and log CasCapture01Anomaly.
+            set_test_planned_shutdown(None);
+            CAS_SHUTDOWN_REQUESTED.store(false, Ordering::Release);
+            set_test_socket0_ready(Some(false));
+            set_test_clock(Some((tuesday, CAS_SUBSCRIBE_SOD_IST + 5)));
+            let anomalies_before_m1 = anomaly_counter.load(Ordering::Acquire);
+            let (tx_m1, _rx_m1) = mpsc::channel(4);
+            let sched_m1 = tokio::spawn(run_cas_scheduler(tx_m1, qdb_cfg.clone()));
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            shutdown_cas_scheduler(sched_m1).await;
+            let writes_m1 = mock_qdb.take_writes();
+            assert!(
+                writes_m1
+                    .iter()
+                    .any(|w| w.contains("reason=channel_closed_mid_boot")),
+                "unexpected mid-boot stop must classify as channel_closed_mid_boot: {writes_m1:?}"
+            );
+            assert!(
+                anomaly_counter.load(Ordering::Acquire) > anomalies_before_m1,
+                "unexpected mid-boot stop must log CasCapture01Anomaly"
+            );
+
+            // Mid-boot socket0-not-ready: real planned shutdown (SOCKET_STOP == true)
+            // must classify as `planned_shutdown_mid_boot` without logging CasCapture01Anomaly.
+            CAS_SHUTDOWN_REQUESTED.store(false, Ordering::Release);
+            set_test_socket0_ready(Some(false));
+            set_test_clock(Some((tuesday, CAS_SUBSCRIBE_SOD_IST + 5)));
+            let anomalies_before_m2 = anomaly_counter.load(Ordering::Acquire);
+            let (tx_m2, _rx_m2) = mpsc::channel(4);
+            let sched_m2 = tokio::spawn(run_cas_scheduler(tx_m2, qdb_cfg.clone()));
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            set_test_planned_shutdown(Some(true));
+            shutdown_cas_scheduler(sched_m2).await;
+            let writes_m2 = mock_qdb.take_writes();
+            assert!(
+                writes_m2
+                    .iter()
+                    .any(|w| w.contains("reason=planned_shutdown_mid_boot")),
+                "planned mid-boot shutdown must classify as planned_shutdown_mid_boot: {writes_m2:?}"
+            );
+            assert_eq!(
+                anomaly_counter.load(Ordering::Acquire),
+                anomalies_before_m2,
+                "planned mid-boot shutdown must suppress false CasCapture01Anomaly"
+            );
+            set_test_planned_shutdown(None);
+
+            // sleep_until_window_end_or_closed: expires immediately vs shutdown.
+            CAS_SHUTDOWN_REQUESTED.store(false, Ordering::Release);
+            set_test_clock(Some((tuesday, CAS_UNSUBSCRIBE_SOD_IST + 1)));
+            let (tx_s, _rx_s) = mpsc::channel(2);
+            assert!(sleep_until_window_end_or_closed(&tx_s, tuesday, CAS_UNSUBSCRIBE_SOD_IST).await);
+            notify_cas_shutdown();
+            assert!(!sleep_until_window_end_or_closed(&tx_s, tuesday, CAS_UNSUBSCRIBE_SOD_IST).await);
+
+            // spawn_cas_scheduler: disabled, enabled without socket, enabled with socket.
+            set_cas_feed_enabled(false);
+            let h_off = spawn_cas_scheduler(None, &[], qdb_cfg.clone());
+            let _ = h_off.await;
+            set_cas_feed_enabled(true);
+            let h_nosock = spawn_cas_scheduler(None, &[], qdb_cfg.clone());
+            let _ = h_nosock.await;
+            set_test_clock(Some((sunday, 12 * 3_600)));
+            let (tx_sp, _rx_sp) = mpsc::channel(2);
+            let h_on = spawn_cas_scheduler(Some(tx_sp), &[inst(ExchangeSegment::IdxI, 13)], qdb_cfg);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            shutdown_cas_scheduler(h_on).await;
+        });
     }
 }

@@ -98,6 +98,140 @@ fn is_valid_jwt_shape(token: &str) -> bool {
     is_b64url(header) && is_b64url(payload) && is_b64url(sig)
 }
 
+/// Decodes one unpadded base64url JWT segment and parses it as a JSON object.
+fn decode_jwt_segment_json(segment: &str) -> Option<serde_json::Value> {
+    if segment.is_empty() || segment.len() > 8192 {
+        return None;
+    }
+    let bytes = segment.as_bytes();
+    if (bytes.len() & 3) == 1 {
+        return None;
+    }
+    let decode_byte = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b.saturating_sub(b'A')),
+            b'a'..=b'z' => Some(b.saturating_sub(b'a').saturating_add(26)),
+            b'0'..=b'9' => Some(b.saturating_sub(b'0').saturating_add(52)),
+            b'-' => Some(62),
+            b'_' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len().saturating_mul(3) >> 2);
+    let mut chunks = bytes.chunks_exact(4);
+    for chunk in &mut chunks {
+        let (a, b, c, d) = (
+            decode_byte(chunk[0])?,
+            decode_byte(chunk[1])?,
+            decode_byte(chunk[2])?,
+            decode_byte(chunk[3])?,
+        );
+        out.push((a << 2) | (b >> 4));
+        out.push((b << 4) | (c >> 2));
+        out.push((c << 6) | d);
+    }
+    match chunks.remainder() {
+        [] => {}
+        [b0, b1] => {
+            let (a, b) = (decode_byte(*b0)?, decode_byte(*b1)?);
+            out.push((a << 2) | (b >> 4));
+        }
+        [b0, b1, b2] => {
+            let (a, b, c) = (decode_byte(*b0)?, decode_byte(*b1)?, decode_byte(*b2)?);
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        }
+        _ => return None,
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&out).ok()?;
+    parsed.is_object().then_some(parsed)
+}
+
+/// Validates a `generateAccessToken` / `RenewToken` response before storing:
+/// 1. `accessToken` is non-empty and a well-formed 3-segment compact JWT.
+/// 2. Response `dhanClientId` matches configured credentials.
+/// 3. JWT header & payload decode as JSON objects; `exp` lies in `(now, now + 48h]`.
+/// 4. If JWT payload carries `dhanClientId` or `clientId`, it matches configured credentials.
+pub(crate) fn validate_dhan_token_response(
+    body: &DhanGenerateTokenResponse,
+    expected_client_id: &str,
+    now_ist: chrono::DateTime<chrono::FixedOffset>,
+    endpoint_label: &str,
+) -> Result<(), String> {
+    if body.access_token.trim().is_empty() {
+        return Err(format!("{endpoint_label} returned empty accessToken"));
+    }
+    if body.access_token != body.access_token.trim() {
+        return Err(format!(
+            "{endpoint_label} returned accessToken with surrounding whitespace"
+        ));
+    }
+    let expected = expected_client_id.trim();
+    let actual = body.dhan_client_id.trim();
+    if expected.is_empty() || actual != expected {
+        return Err(format!(
+            "{endpoint_label} dhanClientId does not match configured credentials"
+        ));
+    }
+    let token = body.access_token.as_str();
+    if !is_valid_jwt_shape(token) {
+        return Err(format!(
+            "{endpoint_label} returned malformed JWT accessToken"
+        ));
+    }
+    let mut parts = token.split('.');
+    let (Some(header_seg), Some(payload_seg), Some(_sig_seg), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(format!(
+            "{endpoint_label} returned malformed JWT accessToken"
+        ));
+    };
+    if decode_jwt_segment_json(header_seg).is_none() {
+        return Err(format!("{endpoint_label} returned JWT with invalid header"));
+    }
+    let Some(payload) = decode_jwt_segment_json(payload_seg) else {
+        return Err(format!(
+            "{endpoint_label} returned JWT with invalid payload"
+        ));
+    };
+    let Some(exp_secs) = payload.get("exp").and_then(serde_json::Value::as_i64) else {
+        return Err(format!(
+            "{endpoint_label} returned JWT missing numeric exp claim"
+        ));
+    };
+    let Some(parsed_expiry) = chrono::DateTime::from_timestamp(exp_secs, 0)
+        .map(|dt| dt.with_timezone(&tickvault_common::trading_calendar::ist_offset()))
+    else {
+        return Err(format!(
+            "{endpoint_label} returned JWT with unrepresentable exp claim"
+        ));
+    };
+    if TokenState::validate_expiry_time(parsed_expiry, now_ist).is_none() {
+        return Err(format!(
+            "{endpoint_label} returned JWT with exp outside (now, now + 48h]"
+        ));
+    }
+    for claim_key in ["dhanClientId", "clientId"] {
+        if let Some(claim_val) = payload.get(claim_key) {
+            let claim_cid = match claim_val {
+                serde_json::Value::String(s) => Some(s.trim().to_string()),
+                serde_json::Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            };
+            if let Some(cid) = claim_cid
+                && !cid.is_empty()
+                && cid != expected
+            {
+                return Err(format!(
+                    "{endpoint_label} JWT {claim_key} claim does not match configured credentials"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Token Handle (shared with downstream consumers)
 // ---------------------------------------------------------------------------
@@ -459,7 +593,7 @@ pub struct TokenManager {
 
 /// What became of the shared (or saved) token at start, one count per answer.
 /// Local `/metrics` only.
-const SHARED_TOKEN_OUTCOMES: [&str; 11] = [
+const SHARED_TOKEN_OUTCOMES: [&str; 12] = [
     "adopted",
     "adopted_unverified",
     "rejected_by_broker",
@@ -471,6 +605,7 @@ const SHARED_TOKEN_OUTCOMES: [&str; 11] = [
     "read_failed",
     "cached_token_rejected",
     "cached_token_client_id_mismatch",
+    "cached_token_adopted_unverified",
 ];
 
 fn count_shared_token_outcome(outcome: &'static str) {
@@ -786,6 +921,7 @@ impl TokenManager {
                                              minter's token stays the one active token for this \
                                              account"
                                         );
+                                        manager.persist_adopted_token_to_cache();
                                         manager.note_token_event(TokenNote::SharedAdopted);
                                         notifier.notify(NotificationEvent::AuthenticationSuccess);
                                         return Ok(manager);
@@ -815,6 +951,7 @@ impl TokenManager {
                                              mid-session profile watchdog re-checks it"
                                         );
                                         count_shared_token_outcome("adopted_unverified");
+                                        manager.persist_adopted_token_to_cache();
                                         manager
                                             .note_token_event(TokenNote::SharedAdoptedUnverified);
                                         notifier.notify(NotificationEvent::AuthenticationSuccess);
@@ -995,8 +1132,32 @@ impl TokenManager {
                     notifier.notify(NotificationEvent::AuthenticationSuccess);
                     return Ok(manager);
                 }
+                Err(e)
+                    if !crate::auth::mid_session_watchdog::profile_failure_rejects_token(
+                        &e.to_string(),
+                    ) =>
+                {
+                    warn!(
+                        code =
+                            tickvault_common::error_code::ErrorCode::AuthGapTokenExpiry.code_str(),
+                        source = "cached_token_adopted_unverified",
+                        error = %e,
+                        expires_at = %manager.current_expiry_display(),
+                        "adopted the cached Dhan token WITHOUT a verdict: /v2/profile failed \
+                         for a non-rejection reason (network, rate limit, 5xx, 400 or parse), \
+                         so this box does not mint. The mid-session profile watchdog re-checks it"
+                    );
+                    count_shared_token_outcome("cached_token_adopted_unverified");
+                    // Never overwrite SSM with an unverified local disk-cache
+                    // token during a transient /v2/profile outage — only the
+                    // broker-verified `Ok(profile)` arm above may republish.
+                    manager.note_token_event(TokenNote::SavedAdopted);
+                    notifier.notify(NotificationEvent::AuthenticationSuccess);
+                    return Ok(manager);
+                }
                 Err(e) => {
                     manager.token.store(Arc::new(None));
+                    token_cache::delete_cache_file();
                     count_shared_token_outcome("cached_token_rejected");
                     warn!(
                         code = tickvault_common::error_code::ErrorCode::AuthGapTokenExpiry
@@ -1790,10 +1951,15 @@ impl TokenManager {
             }
         })?;
 
-        if body.access_token.is_empty() {
-            return Err(ApplicationError::AuthenticationFailed {
-                reason: "generateAccessToken returned empty accessToken".to_string(),
-            });
+        let now_ist =
+            chrono::Utc::now().with_timezone(&tickvault_common::trading_calendar::ist_offset());
+        if let Err(reason) = validate_dhan_token_response(
+            &body,
+            self.credentials.client_id.expose_secret(),
+            now_ist,
+            "generateAccessToken",
+        ) {
+            return Err(ApplicationError::AuthenticationFailed { reason });
         }
 
         let token_state = TokenState::from_generate_response(&body);
@@ -1893,10 +2059,17 @@ impl TokenManager {
             }
         })?;
 
-        if body.access_token.is_empty() {
+        let now_ist =
+            chrono::Utc::now().with_timezone(&tickvault_common::trading_calendar::ist_offset());
+        if let Err(reason) = validate_dhan_token_response(
+            &body,
+            self.credentials.client_id.expose_secret(),
+            now_ist,
+            "RenewToken",
+        ) {
             return Err(ApplicationError::TokenRenewalFailed {
                 attempts: 0,
-                reason: "RenewToken returned empty accessToken".to_string(),
+                reason,
             });
         }
 
@@ -2432,9 +2605,24 @@ impl TokenManager {
     /// newer verified SSM token or resets cleanly on IST day rollover and
     /// re-arms normal renewal without requiring a manual restart.
     async fn renewal_loop(self: Arc<Self>) {
+        enum BreakerPollOutcome {
+            StillHalted,
+            RotatedExternally,
+            AdoptedFromSsm,
+        }
+
         let mut consecutive_circuit_breaker_cycles: u32 = 0;
+        let mut last_seen_generation = self.renew_generation();
 
         loop {
+            let current_generation = self.renew_generation();
+            if current_generation != last_seen_generation {
+                // Another task rotated the token while we slept — clear any
+                // prior failure streak so a single future error cannot
+                // prematurely trip the circuit breaker.
+                consecutive_circuit_breaker_cycles = 0;
+                last_seen_generation = current_generation;
+            }
             let sleep_duration = self.time_until_next_refresh();
 
             // L4: Emit token remaining seconds gauge for Prometheus alert rules.
@@ -2457,6 +2645,10 @@ impl TokenManager {
                 // Another task (e.g. mid-session watchdog or pre-market sweep)
                 // may have already minted a fresh token while we slept; skip
                 // renewal instead of invalidating the live token.
+                if self.renew_generation() != last_seen_generation {
+                    consecutive_circuit_breaker_cycles = 0;
+                    last_seen_generation = self.renew_generation();
+                }
                 if self.time_until_next_refresh() > Duration::ZERO {
                     continue;
                 }
@@ -2569,6 +2761,13 @@ impl TokenManager {
             }
             if succeeded {
                 consecutive_circuit_breaker_cycles = 0;
+                last_seen_generation = self.renew_generation();
+            } else if self.renew_generation() != seen_generation {
+                // Another caller replaced the token while retries were in
+                // flight — reset breaker streak instead of tripping it.
+                consecutive_circuit_breaker_cycles = 0;
+                last_seen_generation = self.renew_generation();
+                continue;
             } else if deferred {
                 continue;
             } else {
@@ -2649,6 +2848,7 @@ impl TokenManager {
 
                         if self.renew_generation() != breaker_generation {
                             consecutive_circuit_breaker_cycles = 0;
+                            last_seen_generation = self.renew_generation();
                             let _emitted = self.emit_token_remaining_gauge();
                             info!(
                                 expires_at = %self.current_expiry_display(),
@@ -2666,6 +2866,7 @@ impl TokenManager {
                         let today_ist = self.current_ist_date();
                         if today_ist != breaker_opened_ist_date {
                             consecutive_circuit_breaker_cycles = 0;
+                            last_seen_generation = self.renew_generation();
                             info!(
                                 %breaker_opened_ist_date,
                                 %today_ist,
@@ -2680,35 +2881,57 @@ impl TokenManager {
                             break;
                         }
 
-                        let adopted = {
+                        let poll_outcome = {
                             let _flight = self.renew_gate.lock().await;
                             if mint_refused_by_instance_lock(self.instance_lock_held.as_deref()) {
                                 return;
                             }
                             if self.renew_generation() != breaker_generation {
-                                true
+                                BreakerPollOutcome::RotatedExternally
+                            } else if self.try_adopt_fresher_ssm_token(true).await {
+                                BreakerPollOutcome::AdoptedFromSsm
                             } else {
-                                self.try_adopt_fresher_ssm_token(true).await
+                                BreakerPollOutcome::StillHalted
                             }
                         };
                         if mint_refused_by_instance_lock(self.instance_lock_held.as_deref()) {
                             return;
                         }
-                        if adopted {
-                            consecutive_circuit_breaker_cycles = 0;
-                            let _emitted = self.emit_token_remaining_gauge();
-                            info!(
-                                expires_at = %self.current_expiry_display(),
-                                "token renewal circuit breaker recovered via strictly newer SSM token — re-arming normal renewal"
-                            );
-                            metrics::counter!(
-                                "tv_token_renewals_total",
-                                "result" => "circuit_breaker_recovered",
-                                "trigger" => "scheduled",
-                            )
-                            .increment(1);
-                            self.notifier.notify(NotificationEvent::TokenRenewed);
-                            break;
+                        match poll_outcome {
+                            BreakerPollOutcome::RotatedExternally => {
+                                consecutive_circuit_breaker_cycles = 0;
+                                last_seen_generation = self.renew_generation();
+                                let _emitted = self.emit_token_remaining_gauge();
+                                info!(
+                                    expires_at = %self.current_expiry_display(),
+                                    "token renewal circuit breaker cleared — token already rotated by another caller"
+                                );
+                                metrics::counter!(
+                                    "tv_token_renewals_total",
+                                    "result" => "circuit_breaker_recovered",
+                                    "trigger" => "scheduled",
+                                )
+                                .increment(1);
+                                break;
+                            }
+                            BreakerPollOutcome::AdoptedFromSsm => {
+                                consecutive_circuit_breaker_cycles = 0;
+                                last_seen_generation = self.renew_generation();
+                                let _emitted = self.emit_token_remaining_gauge();
+                                info!(
+                                    expires_at = %self.current_expiry_display(),
+                                    "token renewal circuit breaker recovered via strictly newer SSM token — re-arming normal renewal"
+                                );
+                                metrics::counter!(
+                                    "tv_token_renewals_total",
+                                    "result" => "circuit_breaker_recovered",
+                                    "trigger" => "scheduled",
+                                )
+                                .increment(1);
+                                self.notifier.notify(NotificationEvent::TokenRenewed);
+                                break;
+                            }
+                            BreakerPollOutcome::StillHalted => {}
                         }
                     }
                     continue;
@@ -3622,6 +3845,10 @@ mod tests {
                 "TokenNote::SharedAdoptedUnverified)",
             ),
             ("using cached token — VERIFIED", "TokenNote::SavedAdopted)"),
+            (
+                "adopted the cached Dhan token WITHOUT a verdict",
+                "TokenNote::SavedAdopted)",
+            ),
         ] {
             let at = from + body[from..].find(log).expect("the takeover log line");
             let arm_end = at + body[at..].find("return Ok(manager)").expect("the return");
@@ -3630,7 +3857,7 @@ mod tests {
         }
         assert_eq!(
             body.matches("return Ok(manager)").count(),
-            3,
+            4,
             "a new way to return a token needs its own event"
         );
     }
@@ -3677,11 +3904,11 @@ mod tests {
         assert_eq!((row.trigger, row.outcome), ("explicit", "deferred"));
         server.abort();
 
-        let (url, server) = start_mock_server(
-            200,
-            r#"{"dhanClientId":"test","accessToken":"renewed-jwt","expiryTime":"2026-03-02T13:00:00+05:30"}"#,
-        )
-        .await;
+        let valid_jwt = make_test_jwt_with_exp(chrono::Utc::now().timestamp() + 86_400, "renewed");
+        let valid_body = format!(
+            r#"{{"dhanClientId":"test-client-id","accessToken":"{valid_jwt}","expiryTime":"2026-03-02T13:00:00+05:30"}}"#
+        );
+        let (url, server) = start_mock_server(200, &valid_body).await;
         let manager = with_rows(make_mock_manager(&url, &url, held()));
         manager.force_renewal().await.expect("the renewal works");
         let row = rows.try_recv().expect("the new token is stored");
@@ -3697,7 +3924,10 @@ mod tests {
     /// count of its own; only the timed renewal did.
     #[test]
     fn test_regression_every_obtained_token_is_counted_with_who_asked_and_how() {
-        let renew_body = r#"{"dhanClientId":"test","accessToken":"renewed-jwt","expiryTime":"2026-03-02T13:00:00+05:30"}"#;
+        let valid_jwt = make_test_jwt_with_exp(chrono::Utc::now().timestamp() + 86_400, "renewed");
+        let renew_body = format!(
+            r#"{{"dhanClientId":"test-client-id","accessToken":"{valid_jwt}","expiryTime":"2026-03-02T13:00:00+05:30"}}"#
+        );
         let totals = crate::test_support::metric_totals::MetricTotals::default();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -3705,7 +3935,7 @@ mod tests {
             .expect("test runtime");
         metrics::with_local_recorder(&totals, || {
             runtime.block_on(async {
-                let (url, server_handle) = start_mock_server(200, renew_body).await;
+                let (url, server_handle) = start_mock_server(200, &renew_body).await;
                 let token = DhanAuthResponseData {
                     access_token: "old-jwt".to_string(),
                     token_type: "Bearer".to_string(),
@@ -3952,7 +4182,10 @@ mod tests {
 
     fn minted_body() -> String {
         let expiry = (chrono::Utc::now() + chrono::Duration::hours(24)).to_rfc3339();
-        format!(r#"{{"dhanClientId":"test","accessToken":"minted-jwt","expiryTime":"{expiry}"}}"#)
+        let jwt = make_test_jwt_with_exp(chrono::Utc::now().timestamp() + 86_400, "minted");
+        format!(
+            r#"{{"dhanClientId":"test-client-id","accessToken":"{jwt}","expiryTime":"{expiry}"}}"#
+        )
     }
 
     /// Regression (24 Dec 2026 audit): one refused TOTP code mid-session
@@ -5671,8 +5904,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_try_renew_token_success() {
-        let renew_body = r#"{"dhanClientId":"test","accessToken":"renewed-jwt","expiryTime":"2026-03-02T13:00:00+05:30"}"#;
-        let (url, server_handle) = start_mock_server(200, renew_body).await;
+        let expected_jwt =
+            make_test_jwt_with_exp(chrono::Utc::now().timestamp() + 86_400, "renewed");
+        let renew_body = format!(
+            r#"{{"dhanClientId":"test-client-id","accessToken":"{expected_jwt}","expiryTime":"2026-03-02T13:00:00+05:30"}}"#
+        );
+        let (url, server_handle) = start_mock_server(200, &renew_body).await;
 
         let initial_data = DhanAuthResponseData {
             access_token: "old-jwt".to_string(),
@@ -5694,7 +5931,7 @@ mod tests {
         let state = guard.as_ref().as_ref().expect("should have renewed token");
         assert_eq!(
             state.access_token().expose_secret(),
-            "renewed-jwt",
+            expected_jwt.as_str(),
             "token must be updated after renewal"
         );
 
@@ -5953,8 +6190,10 @@ mod tests {
         fixture
             .scope(async {
                 let expiry = (chrono::Utc::now() + chrono::Duration::hours(24)).to_rfc3339();
+                let valid_jwt =
+                    make_test_jwt_with_exp(chrono::Utc::now().timestamp() + 86_400, "late");
                 let renew_body = format!(
-                    r#"{{"dhanClientId":"test","accessToken":"renewed-jwt","expiryTime":"{expiry}"}}"#
+                    r#"{{"dhanClientId":"test-client-id","accessToken":"{valid_jwt}","expiryTime":"{expiry}"}}"#
                 );
                 let (url, hits, server) = start_counting_mock_server(&renew_body).await;
                 let initial = DhanAuthResponseData {
@@ -6095,8 +6334,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_renew_with_fallback_renewal_succeeds() {
-        let renew_body = r#"{"dhanClientId":"test","accessToken":"renewed-jwt","expiryTime":"2026-03-02T13:00:00+05:30"}"#;
-        let (url, server_handle) = start_mock_server(200, renew_body).await;
+        let valid_jwt =
+            make_test_jwt_with_exp(chrono::Utc::now().timestamp() + 86_400, "fallback_ok");
+        let renew_body = format!(
+            r#"{{"dhanClientId":"test-client-id","accessToken":"{valid_jwt}","expiryTime":"2026-03-02T13:00:00+05:30"}}"#
+        );
+        let (url, server_handle) = start_mock_server(200, &renew_body).await;
 
         let initial_data = DhanAuthResponseData {
             access_token: "old-jwt".to_string(),
@@ -6275,8 +6518,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_acquire_token_success() {
-        let body = r#"{"dhanClientId":"test","accessToken":"new-jwt-token","expiryTime":"2026-03-02T13:00:00+05:30"}"#;
-        let (url, server_handle) = start_mock_server(200, body).await;
+        let expected_jwt =
+            make_test_jwt_with_exp(chrono::Utc::now().timestamp() + 86_400, "acquired");
+        let body = format!(
+            r#"{{"dhanClientId":"test-client-id","accessToken":"{expected_jwt}","expiryTime":"2026-03-02T13:00:00+05:30"}}"#
+        );
+        let (url, server_handle) = start_mock_server(200, &body).await;
 
         let manager = make_mock_manager(&url, &url, None);
 
@@ -6295,7 +6542,7 @@ mod tests {
             .expect("should have token after acquire");
         assert_eq!(
             state.access_token().expose_secret(),
-            "new-jwt-token",
+            expected_jwt.as_str(),
             "acquired token must be stored"
         );
 
@@ -9081,6 +9328,94 @@ mod tests {
             totals.gauge("tv_dhan_data_plan_days_left"),
             None,
             "wrong-account profile must NEVER pollute tv_dhan_data_plan_days_left"
+        );
+    }
+
+    #[test]
+    fn test_validate_dhan_token_response_wave45() {
+        let ist = tickvault_common::trading_calendar::ist_offset();
+        let now_ist = chrono::Utc::now().with_timezone(&ist);
+        let future_exp = chrono::Utc::now().timestamp() + 72_000;
+        let mk_jwt = |payload: &str| {
+            format!(
+                "{}.{}.sig123",
+                encode_test_b64url(br#"{"alg":"HS256","typ":"JWT"}"#),
+                encode_test_b64url(payload.as_bytes())
+            )
+        };
+
+        // 1. Valid string and integer dhanClientId/clientId claims pass.
+        for payload in [
+            format!(r#"{{"exp":{future_exp},"dhanClientId":"1106656882"}}"#),
+            format!(r#"{{"exp":{future_exp},"dhanClientId":1106656882}}"#),
+            format!(r#"{{"exp":{future_exp},"clientId":1106656882}}"#),
+        ] {
+            let resp = DhanGenerateTokenResponse {
+                dhan_client_id: "1106656882".to_string(),
+                access_token: mk_jwt(&payload),
+                expiry_time: serde_json::json!(""),
+            };
+            assert!(
+                validate_dhan_token_response(&resp, "1106656882", now_ist, "generateAccessToken")
+                    .is_ok(),
+                "valid payload must pass: {payload}"
+            );
+        }
+
+        // 2. Leading/trailing whitespace or newlines on accessToken must be rejected.
+        let clean_jwt = mk_jwt(&format!(
+            r#"{{"exp":{future_exp},"dhanClientId":"1106656882"}}"#
+        ));
+        for padded in [
+            format!(" {clean_jwt}"),
+            format!("{clean_jwt}\n"),
+            format!("\t{clean_jwt} "),
+        ] {
+            let resp = DhanGenerateTokenResponse {
+                dhan_client_id: "1106656882".to_string(),
+                access_token: padded,
+                expiry_time: serde_json::json!(""),
+            };
+            let err =
+                validate_dhan_token_response(&resp, "1106656882", now_ist, "generateAccessToken")
+                    .expect_err("whitespace-padded JWT must be rejected");
+            assert!(err.contains("surrounding whitespace"), "{err}");
+        }
+
+        // 3. Mismatched numeric dhanClientId and clientId claims must be rejected.
+        for (claim_key, payload) in [
+            (
+                "dhanClientId",
+                format!(r#"{{"exp":{future_exp},"dhanClientId":9999999999}}"#),
+            ),
+            (
+                "clientId",
+                format!(r#"{{"exp":{future_exp},"clientId":9999999999}}"#),
+            ),
+        ] {
+            let resp = DhanGenerateTokenResponse {
+                dhan_client_id: "1106656882".to_string(),
+                access_token: mk_jwt(&payload),
+                expiry_time: serde_json::json!(""),
+            };
+            let err = validate_dhan_token_response(&resp, "1106656882", now_ist, "RenewToken")
+                .expect_err("numeric cross-account claim must be rejected");
+            assert!(err.contains(claim_key), "{err}");
+        }
+
+        // 4. Regression (P1-6): unverified disk-cache adoption arm never publishes to SSM.
+        let src = include_str!("token_manager.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let unverified_start = prod
+            .find("source = \"cached_token_adopted_unverified\"")
+            .expect("cached_token_adopted_unverified arm exists");
+        let unverified_end = prod[unverified_start..]
+            .find("return Ok(manager);")
+            .map(|off| unverified_start + off)
+            .expect("cached_token_adopted_unverified arm returns");
+        assert!(
+            !prod[unverified_start..unverified_end].contains("publish_current_token_to_ssm("),
+            "cached_token_adopted_unverified must never republish an unverified disk-cache token to SSM"
         );
     }
 }

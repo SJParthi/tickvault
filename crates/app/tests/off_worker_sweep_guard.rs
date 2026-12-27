@@ -89,6 +89,26 @@ const WRAPPED: &[(&str, &str)] = &[
         "crates/app/src/dhan_live_crossverify_boot.rs",
         "off_worker(|| w.flush())",
     ),
+    (
+        "crates/app/src/dhan_live_crossverify_boot.rs",
+        "off_worker(|| { crate::xverify_day_record::read_spot_day_record(today) })",
+    ),
+    (
+        "crates/app/src/dhan_live_crossverify_boot.rs",
+        "off_worker(|| { crate::xverify_day_record::record_spot_subscribed(day, boot_set, secs, basis) })",
+    ),
+    (
+        "crates/app/src/dhan_live_crossverify_boot.rs",
+        "off_worker(|| { try_write_daily_marker_keeping( CROSSVERIFY_MARKER_TASK, today, CROSSVERIFY_MARKER_KEEP_DAYS, ) })",
+    ),
+    (
+        "crates/app/src/dhan_live_crossverify_boot.rs",
+        "off_worker(|| { try_write_daily_marker(CROSSVERIFY_REFUSED_MARKER_TASK, day) })",
+    ),
+    (
+        "crates/app/src/dhan_live_crossverify_boot.rs",
+        "off_worker(|| { daily_marker_exists(CROSSVERIFY_MARKER_TASK, today) })",
+    ),
     // Storage loops: audit spill drain (60 s per table), OOM probe (60 s),
     // partition export under disk pressure.
     (

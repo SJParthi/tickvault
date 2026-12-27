@@ -1144,11 +1144,38 @@ impl AppliedSnapshot {
     pub(crate) fn load_quiet(wal_dir: &Path) -> Result<Option<Self>, usize> {
         let path = wal_dir.join(APPLIED_WATERMARK_FILE);
         // APPROVED: boot-time load, cold path
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = match opts.open(&path) {
+            Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(0),
         };
+        let meta = match file.metadata() {
+            Ok(meta) if meta.file_type().is_file() => meta,
+            _ => return Err(0),
+        };
+        let cap = u64::try_from(APPLIED_WATERMARK_LEN).unwrap_or(0);
+        if meta.len() > cap {
+            return Err(usize::try_from(meta.len()).unwrap_or(usize::MAX));
+        }
+        let mut bytes = Vec::with_capacity(APPLIED_WATERMARK_LEN);
+        use std::io::Read as _;
+        if file
+            .take(cap.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            return Err(0);
+        }
+        if bytes.len() > APPLIED_WATERMARK_LEN {
+            return Err(bytes.len());
+        }
         let expected_tag = dir_tag_of(wal_dir);
         match Self::from_bytes(&bytes, wall_nanos()) {
             Some(mut snap) if snap.dir_tag == expected_tag => {
@@ -3858,16 +3885,34 @@ impl AppliedWatermark {
 /// writing through it. A stale tmp from a crashed persist is removed first;
 /// it holds nothing the live file does not.
 pub(crate) fn write_fresh(tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    drop(std::fs::remove_file(tmp)); // APPROVED: once-a-second persist, sink thread, cold path
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(tmp)?; // APPROVED: once-a-second persist, sink thread, cold path
-    file.write_all(bytes)?;
+    if let Err(err) = std::fs::remove_file(tmp)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::debug!(?tmp, ?err, "best-effort removal of stale temp file failed");
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = opts.open(tmp)?; // APPROVED: once-a-second persist, sink thread, cold path
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        if let Err(rm_err) = std::fs::remove_file(tmp) {
+            tracing::debug!(
+                ?tmp,
+                ?rm_err,
+                "best-effort cleanup of failed temp file write"
+            );
+        }
+        return Err(err);
+    }
     // Durable BEFORE the caller renames it over the live file: without this a
     // host crash can keep the rename and lose the data, leaving a file that
     // loads as rejected (2026-09-29, item 45a security review).
-    file.sync_all()
+    Ok(())
 }
 
 /// The boot applied floor for a loaded file: `min(hwm_ticks, hwm_depth)` less
@@ -7399,5 +7444,60 @@ mod wide_range_tests {
         back.record(50 * SEC, 1200, 600);
         assert!(!back.monotone);
         assert_eq!(back.durable_at(120 * SEC, LAG), (1200, 600));
+    }
+
+    #[test]
+    fn test_wave45_load_quiet_rejects_fifo_symlink_dir_and_oversized_file() {
+        let base = std::env::temp_dir().join(format!(
+            "tv-w45-watermark-boot-{}-{}",
+            std::process::id(),
+            wall_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("create base");
+
+        // 1. Oversized corrupt file is rejected without reading/OOMing.
+        let oversize_dir = base.join("oversize");
+        std::fs::create_dir_all(&oversize_dir).expect("mkdir oversize");
+        let big_len = APPLIED_WATERMARK_LEN + 4096;
+        std::fs::write(
+            oversize_dir.join(APPLIED_WATERMARK_FILE),
+            vec![0xAB; big_len],
+        )
+        .expect("write oversize");
+        assert_eq!(AppliedSnapshot::load_quiet(&oversize_dir), Err(big_len));
+
+        // 2. Directory at watermark path fails closed with Err(0).
+        let dir_node = base.join("dir-node");
+        std::fs::create_dir_all(dir_node.join(APPLIED_WATERMARK_FILE)).expect("mkdir node");
+        assert_eq!(AppliedSnapshot::load_quiet(&dir_node), Err(0));
+
+        #[cfg(unix)]
+        {
+            // 3. Symlink at watermark path is refused via O_NOFOLLOW.
+            let sym_dir = base.join("sym");
+            std::fs::create_dir_all(&sym_dir).expect("mkdir sym");
+            let real = base.join("real.tvaw");
+            std::fs::write(&real, vec![0u8; APPLIED_WATERMARK_LEN]).expect("write real");
+            std::os::unix::fs::symlink(&real, sym_dir.join(APPLIED_WATERMARK_FILE))
+                .expect("symlink");
+            assert_eq!(AppliedSnapshot::load_quiet(&sym_dir), Err(0));
+
+            // 4. FIFO at watermark path fails non-blockingly via O_NONBLOCK + is_file().
+            let fifo_dir = base.join("fifo");
+            std::fs::create_dir_all(&fifo_dir).expect("mkdir fifo");
+            let fifo = fifo_dir.join(APPLIED_WATERMARK_FILE);
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                &fifo,
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+                0,
+            )
+            .expect("create fifo");
+            assert_eq!(AppliedSnapshot::load_quiet(&fifo_dir), Err(0));
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

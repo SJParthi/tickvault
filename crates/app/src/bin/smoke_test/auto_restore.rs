@@ -31,9 +31,11 @@
 //! than the app, on an unproven build that had already been restarted, reads
 //! as a crash loop; past the daily limit the app waits for the autopilot, the
 //! next boot or a person.
-use super::{APP, BACKUPS, Host, LAST_GOOD, Outcome, PREVIOUS, Result, UNIT, UnitState};
-use super::{failure, load, replace, restore, say, session_proof, unchanged};
-use std::fs;
+use super::{
+    APP, BACKUPS, Host, LAST_GOOD, Outcome, PREVIOUS, Result, UNIT, UnitState, checked_metadata,
+    failure, load, read_regular_nofollow_capped, replace, restore_locked, say, session_proof,
+    try_one_at_a_time, unchanged,
+};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tickvault_common::constants::IST_UTC_OFFSET_SECONDS;
@@ -65,8 +67,9 @@ impl UnitState {
 /// Seconds since the newest deploy began: it writes `PREVIOUS` first. A time
 /// in the future (the clock was set back) counts as long ago.
 fn install_age_secs(root: &Path) -> Option<u64> {
-    let written = fs::metadata(root.join(BACKUPS).join(PREVIOUS))
-        .and_then(|metadata| metadata.modified())
+    let written = checked_metadata(&root.join(BACKUPS).join(PREVIOUS))
+        .ok()??
+        .modified()
         .ok()?;
     SystemTime::now()
         .duration_since(written)
@@ -75,7 +78,13 @@ fn install_age_secs(root: &Path) -> Option<u64> {
 }
 
 /// `None`: there was nothing to do.
+#[cfg(test)]
 pub(in super::super) fn auto_restore(root: &Path, host: &impl Host) -> Result<Option<Outcome>> {
+    let _held = try_one_at_a_time(root)?;
+    auto_restore_locked(root, host)
+}
+
+fn auto_restore_locked(root: &Path, host: &impl Host) -> Result<Option<Outcome>> {
     let mut waited = false;
     loop {
         let unit = host.show()?;
@@ -122,7 +131,7 @@ pub(in super::super) fn auto_restore(root: &Path, host: &impl Host) -> Result<Op
         root,
         "DEPLOY_RESTORE: the installed build crash-loops and was never proven healthy",
     );
-    restore(root, host).map(Some)
+    restore_locked(root, host).map(Some)
 }
 
 /// Days since 1970 in IST.
@@ -136,8 +145,9 @@ fn ist_day() -> u64 {
 /// How often this tool started the app on `day`. No record, an unreadable one
 /// or another day's counts as none: the wait still spaces the starts.
 fn starts_on(root: &Path, day: u64) -> u32 {
-    fs::read_to_string(root.join(BACKUPS).join(STARTS))
+    read_regular_nofollow_capped(&root.join(BACKUPS).join(STARTS), 64)
         .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
         .and_then(|text| {
             let (at, count) = text.trim().split_once(' ')?;
             (at.parse::<u64>().ok()? == day).then(|| count.parse().ok())?
@@ -147,12 +157,23 @@ fn starts_on(root: &Path, day: u64) -> u32 {
 
 /// Start an app that its start limit holds down. `false`: it was left alone.
 fn start_again(root: &Path, host: &impl Host) -> Result<bool> {
-    let day = ist_day();
-    let starts = starts_on(root, day);
-    if starts >= MAX_STARTS_A_DAY {
+    start_again_with_clock(root, host, ist_day)
+}
+
+/// [`start_again`] with an injected IST-day clock: recomputes `ist_day()`
+/// fresh AFTER the 5-minute wait so a midnight IST rollover never writes or
+/// enforces a stale pre-wait day.
+pub(super) fn start_again_with_clock(
+    root: &Path,
+    host: &impl Host,
+    mut ist_day_fn: impl FnMut() -> u64,
+) -> Result<bool> {
+    let pre_day = ist_day_fn();
+    let pre_starts = starts_on(root, pre_day);
+    if pre_starts >= MAX_STARTS_A_DAY {
         say(
             root,
-            &format!("DEPLOY_RESTORE: the app was started {starts} times today; it stays down"),
+            &format!("DEPLOY_RESTORE: the app was started {pre_starts} times today; it stays down"),
         );
         return Ok(false);
     }
@@ -165,6 +186,17 @@ fn start_again(root: &Path, host: &impl Host) -> Result<bool> {
         || unit.unit_file == "disabled"
         || install_age_secs(root).is_some_and(|age| age < INSTALL_SECS)
     {
+        return Ok(false);
+    }
+    // Recompute the IST day fresh after the 5-minute wait so a midnight IST
+    // boundary resets the daily counter instead of stamping yesterday's day.
+    let day = ist_day_fn();
+    let starts = starts_on(root, day);
+    if starts >= MAX_STARTS_A_DAY {
+        say(
+            root,
+            &format!("DEPLOY_RESTORE: the app was started {starts} times today; it stays down"),
+        );
         return Ok(false);
     }
     // A full disk must not keep the app down, so a failed write is no reason
@@ -185,8 +217,11 @@ fn start_again(root: &Path, host: &impl Host) -> Result<bool> {
 }
 
 /// [`auto_restore`], and when that leaves the app down, start it again.
+/// Holds `.restore-lock` across both steps so concurrent auto-restores (or a
+/// deploy restore) never race on `STARTS`, snapshots, or `systemctl`.
 pub(in super::super) fn restore_or_start_again(root: &Path, host: &impl Host) -> Result<()> {
-    let Err(reason) = auto_restore(root, host) else {
+    let _held = try_one_at_a_time(root)?;
+    let Err(reason) = auto_restore_locked(root, host) else {
         return Ok(());
     };
     if install_age_secs(root).is_some_and(|age| age < INSTALL_SECS) {

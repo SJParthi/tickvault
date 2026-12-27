@@ -4,7 +4,7 @@
 //! which `emf_selector_producer_guard.rs` verifies against Rust emit sites),
 //! and keeps every QuestDB SQL target strictly read-only (`SELECT`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 fn workspace_root() -> PathBuf {
@@ -171,52 +171,9 @@ fn verify_table_sql_columns(
     const_name: &str,
     schema_cols: &HashSet<String>,
 ) {
-    let lower = sql.to_ascii_lowercase();
-    let Some(sel_pos) = lower.find("select ") else {
-        return;
-    };
-    let needle = format!(" from {table_name}");
-    let Some(from_pos) = lower.find(&needle) else {
-        return;
-    };
-    let projection = &sql[sel_pos + 7..from_pos];
-    let mut items = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0usize;
-    for (idx, ch) in projection.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                items.push(&projection[start..idx]);
-                start = idx + 1;
-            }
-            _ => {}
-        }
+    if let Err(msg) = check_full_table_sql_columns(sql, table_name, const_name, schema_cols) {
+        panic!("{msg}");
     }
-    items.push(&projection[start..]);
-
-    let mut verified_cols = 0usize;
-    for item in items {
-        // Strip optional `AS alias` suffix, then skip function invocations like `count()` or `dateadd(...)`.
-        let expr = item
-            .split_once(" AS ")
-            .or_else(|| item.split_once(" as "))
-            .map_or(item, |(lhs, _)| lhs)
-            .trim();
-        if expr.contains('(') || expr.contains(')') || expr.contains('\'') || expr == "*" {
-            continue;
-        }
-        assert!(
-            schema_cols.contains(expr),
-            "Grafana {table_name} panel selects unknown column `{expr}` (not in {const_name}): {sql}"
-        );
-        verified_cols += 1;
-    }
-    assert!(
-        verified_cols >= 1,
-        "Grafana {table_name} projection should validate at least one bare column: {sql}"
-    );
 }
 
 fn collect_all_panels(panels: &[serde_json::Value]) -> Vec<&serde_json::Value> {
@@ -275,18 +232,20 @@ fn grafana_operator_dashboard_json_is_valid_and_uses_only_shipped_metrics() {
         serde_json::from_str(&raw).expect("tickvault-operator-dashboard.json must be valid JSON");
 
     let shipped = shipped_cw_metrics(&root);
-    let cas_cols = parse_schema_columns(
+    let mut cas_cols = parse_schema_columns(
         &root,
         "crates/storage/src/cas_persistence.rs",
         "const CAS_SNAPSHOTS_COLUMNS",
         40,
     );
-    let cas_audit_cols = parse_schema_columns(
+    cas_cols.insert("ts".to_owned());
+    let mut cas_audit_cols = parse_schema_columns(
         &root,
         "crates/storage/src/cas_session_audit_persistence.rs",
         "const CAS_SESSION_AUDIT_COLUMNS",
         20,
     );
+    cas_audit_cols.insert("ts".to_owned());
     // (table, its column list, the parsed columns) for the practice-trades row.
     let practice_tables = [
         (
@@ -303,7 +262,8 @@ fn grafana_operator_dashboard_json_is_valid_and_uses_only_shipped_metrics() {
         ),
     ]
     .map(|(table, path, name, min)| {
-        let cols = parse_schema_columns(&root, path, &format!("const {name}"), min);
+        let mut cols = parse_schema_columns(&root, path, &format!("const {name}"), min);
+        cols.insert("ts".to_owned());
         (table, name, cols)
     });
     let panels = dash["panels"]
@@ -1373,5 +1333,801 @@ fn test_grafana_sql_guard_synced_with_sql_gate_and_rejects_banned_and_files() {
         )
         .is_ok(),
         "valid read-only SELECT with quoted operational literal must be accepted"
+    );
+}
+
+fn is_sql_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_sql_ident_cont(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_sql_expr_keyword(lower: &str) -> bool {
+    matches!(
+        lower,
+        "select"
+            | "from"
+            | "where"
+            | "and"
+            | "or"
+            | "not"
+            | "in"
+            | "is"
+            | "null"
+            | "true"
+            | "false"
+            | "as"
+            | "by"
+            | "group"
+            | "order"
+            | "asc"
+            | "desc"
+            | "limit"
+            | "offset"
+            | "latest"
+            | "on"
+            | "partition"
+            | "case"
+            | "when"
+            | "then"
+            | "else"
+            | "end"
+            | "distinct"
+            | "between"
+            | "like"
+            | "ilike"
+            | "having"
+            | "cast"
+            | "sample"
+            | "fill"
+            | "align"
+            | "to"
+            | "calendar"
+            | "over"
+            | "all"
+    )
+}
+
+fn extract_ident_tokens(fragment: &str) -> Vec<(&str, bool)> {
+    let b = fragment.as_bytes();
+    let n = b.len();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        if is_sql_ident_start(b[i]) && (i == 0 || !is_sql_ident_cont(b[i - 1])) {
+            let start = i;
+            i += 1;
+            while i < n && is_sql_ident_cont(b[i]) {
+                i += 1;
+            }
+            let word = &fragment[start..i];
+            let mut j = i;
+            while j < n && b[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let is_fn_call = b.get(j) == Some(&b'(');
+            out.push((word, is_fn_call));
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn find_top_level_keyword(sql: &str, keyword_lower: &str) -> Option<usize> {
+    let b = sql.as_bytes();
+    let kw = keyword_lower.as_bytes();
+    let n = b.len();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        match b[i] {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && i + kw.len() <= n => {
+                let before_ok = i == 0 || !is_sql_ident_cont(b[i - 1]);
+                let after_ok = i + kw.len() == n || !is_sql_ident_cont(b[i + kw.len()]);
+                if before_ok && after_ok && b[i..i + kw.len()].eq_ignore_ascii_case(kw) {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                out.push(&s[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&s[start..]);
+    out
+}
+
+fn split_top_level_as(item: &str) -> (&str, Option<&str>) {
+    if let Some(at) = find_top_level_keyword(item, "as") {
+        let lhs = item[..at].trim();
+        let rhs = item[at + 2..].trim();
+        if !rhs.is_empty() {
+            return (lhs, Some(rhs));
+        }
+    }
+    (item.trim(), None)
+}
+
+fn find_matching_close_paren(s: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn validate_query_recursive(
+    unquoted: &str,
+    expected_table: &str,
+    schema_name: &str,
+    base_cols: &HashSet<String>,
+    full_sql: &str,
+) -> Result<(HashSet<String>, usize), String> {
+    let trimmed = unquoted.trim();
+    let trimmed = trimmed.strip_suffix(';').unwrap_or(trimmed).trim();
+    let sel_pos = find_top_level_keyword(trimmed, "select")
+        .ok_or_else(|| format!("Grafana {expected_table} SQL missing SELECT: {full_sql}"))?;
+    let from_pos = find_top_level_keyword(&trimmed[sel_pos + 6..], "from")
+        .map(|rel| sel_pos + 6 + rel)
+        .ok_or_else(|| format!("Grafana {expected_table} SQL missing FROM: {full_sql}"))?;
+    let select_part = trimmed[sel_pos + 6..from_pos].trim();
+    let after_from = trimmed[from_pos + 4..].trim_start();
+
+    let (allowed_cols, tail, mut verified_refs) = if after_from.starts_with('(') {
+        let close = find_matching_close_paren(after_from).ok_or_else(|| {
+            format!("Grafana {expected_table} SQL has unclosed subquery `(`: {full_sql}")
+        })?;
+        let inner = &after_from[1..close];
+        let (inner_out_cols, inner_verified) =
+            validate_query_recursive(inner, expected_table, schema_name, base_cols, full_sql)?;
+        (
+            inner_out_cols,
+            after_from[close + 1..].trim(),
+            inner_verified,
+        )
+    } else {
+        let parsed_table = after_from
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or("");
+        if !parsed_table.eq_ignore_ascii_case(expected_table) {
+            return Err(format!(
+                "Grafana {expected_table} SQL FROM table `{parsed_table}` does not match expected `{expected_table}`: {full_sql}"
+            ));
+        }
+        (
+            base_cols.clone(),
+            after_from[parsed_table.len()..].trim(),
+            0usize,
+        )
+    };
+
+    let mut output_cols = HashSet::new();
+    let mut select_aliases = HashSet::new();
+
+    for item in split_top_level_commas(select_part) {
+        let (expr, alias) = split_top_level_as(item);
+        if let Some(a) = alias {
+            output_cols.insert(a.to_owned());
+            select_aliases.insert(a.to_owned());
+        } else if expr == "*" {
+            output_cols.extend(allowed_cols.iter().cloned());
+        } else if !expr.is_empty() && expr.bytes().all(is_sql_ident_cont) {
+            output_cols.insert(expr.to_owned());
+        }
+
+        if expr == "*" {
+            continue;
+        }
+        for (word, is_fn_call) in extract_ident_tokens(expr) {
+            if is_fn_call {
+                continue;
+            }
+            let lower = word.to_ascii_lowercase();
+            if is_sql_expr_keyword(&lower) {
+                continue;
+            }
+            if !allowed_cols.contains(word) {
+                return Err(format!(
+                    "Grafana {expected_table} SELECT/function references unknown column `{word}` (not in {schema_name}): {full_sql}"
+                ));
+            }
+            verified_refs += 1;
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Clause {
+        None,
+        Where,
+        GroupBy,
+        OrderBy,
+        LatestOn,
+        PartitionBy,
+        Having,
+        Limit,
+    }
+
+    let mut clause = Clause::None;
+    for (word, is_fn_call) in extract_ident_tokens(tail) {
+        if is_fn_call {
+            continue;
+        }
+        let lower = word.to_ascii_lowercase();
+        match lower.as_str() {
+            "where" => {
+                clause = Clause::Where;
+                continue;
+            }
+            "group" => {
+                clause = Clause::GroupBy;
+                continue;
+            }
+            "order" => {
+                clause = Clause::OrderBy;
+                continue;
+            }
+            "latest" => {
+                clause = Clause::LatestOn;
+                continue;
+            }
+            "partition" => {
+                clause = Clause::PartitionBy;
+                continue;
+            }
+            "having" => {
+                clause = Clause::Having;
+                continue;
+            }
+            "limit" | "offset" => {
+                clause = Clause::Limit;
+                continue;
+            }
+            _ => {}
+        }
+        if is_sql_expr_keyword(&lower) {
+            continue;
+        }
+
+        let valid = match clause {
+            Clause::OrderBy => allowed_cols.contains(word) || select_aliases.contains(word),
+            Clause::Where
+            | Clause::GroupBy
+            | Clause::LatestOn
+            | Clause::PartitionBy
+            | Clause::Having
+            | Clause::None
+            | Clause::Limit => allowed_cols.contains(word),
+        };
+        if !valid {
+            let clause_label = match clause {
+                Clause::Where => "WHERE",
+                Clause::GroupBy => "GROUP BY",
+                Clause::OrderBy => "ORDER BY",
+                Clause::LatestOn => "LATEST ON",
+                Clause::PartitionBy => "PARTITION BY",
+                Clause::Having => "HAVING",
+                Clause::Limit => "LIMIT",
+                Clause::None => "clause",
+            };
+            return Err(format!(
+                "Grafana {expected_table} {clause_label} references unknown column `{word}` (not in {schema_name}): {full_sql}"
+            ));
+        }
+        verified_refs += 1;
+    }
+
+    Ok((output_cols, verified_refs))
+}
+
+fn check_full_table_sql_columns(
+    sql: &str,
+    table_name: &str,
+    schema_name: &str,
+    schema_cols: &HashSet<String>,
+) -> Result<usize, String> {
+    let unquoted = strip_single_quoted_literals(sql)
+        .ok_or_else(|| format!("Grafana {table_name} SQL has malformed quotes: {sql}"))?;
+    let (_, verified_refs) =
+        validate_query_recursive(&unquoted, table_name, schema_name, schema_cols, sql)?;
+    if verified_refs == 0 {
+        return Err(format!(
+            "Grafana {table_name} SQL validated zero column references: {sql}"
+        ));
+    }
+    Ok(verified_refs)
+}
+
+fn load_all_52_table_schemas(
+    root: &Path,
+) -> HashMap<&'static str, (&'static str, HashSet<String>)> {
+    let mut schemas: HashMap<&'static str, (&'static str, HashSet<String>)> = HashMap::new();
+    for (table, path, const_name, min_cols) in [
+        // 14 pre-Wave-43 tuple-const tables (`tick_quotes` is parsed from its CREATE DDL below).
+        (
+            "ticks",
+            "crates/storage/src/tick_persistence.rs",
+            "const TICKS_COLUMNS",
+            18,
+        ),
+        (
+            "cas_snapshots",
+            "crates/storage/src/cas_persistence.rs",
+            "const CAS_SNAPSHOTS_COLUMNS",
+            40,
+        ),
+        (
+            "cas_session_audit",
+            "crates/storage/src/cas_session_audit_persistence.rs",
+            "const CAS_SESSION_AUDIT_COLUMNS",
+            20,
+        ),
+        (
+            "live_order_events",
+            "crates/storage/src/live_order_events_persistence.rs",
+            "const LIVE_ORDER_EVENTS_COLUMNS",
+            40,
+        ),
+        (
+            "live_fill_report_daily",
+            "crates/storage/src/live_fill_report_persistence.rs",
+            "const LIVE_FILL_REPORT_DAILY_COLUMNS",
+            15,
+        ),
+        (
+            "order_leg_pnl",
+            "crates/storage/src/order_leg_pnl_persistence.rs",
+            "const ORDER_LEG_PNL_COLUMNS",
+            25,
+        ),
+        (
+            "hot_path_latency_minute",
+            "crates/storage/src/hot_path_latency_minute.rs",
+            "const HOT_PATH_LATENCY_MINUTE_COLUMNS",
+            12,
+        ),
+        (
+            "host_capacity_minute",
+            "crates/storage/src/host_capacity_minute.rs",
+            "const HOST_CAPACITY_MINUTE_COLUMNS",
+            25,
+        ),
+        (
+            "premarket_checks",
+            "crates/storage/src/premarket_checks_persistence.rs",
+            "const PREMARKET_CHECKS_COLUMNS",
+            6,
+        ),
+        (
+            "option_pcr_1m",
+            "crates/storage/src/option_pcr_persistence.rs",
+            "const OPTION_PCR_1M_COLUMNS",
+            25,
+        ),
+        (
+            "contract_quality_daily",
+            "crates/storage/src/contract_quality_persistence.rs",
+            "const CONTRACT_QUALITY_DAILY_COLUMNS",
+            15,
+        ),
+        (
+            "market_halt_events",
+            "crates/storage/src/market_halt_events_persistence.rs",
+            "const MARKET_HALT_EVENTS_COLUMNS",
+            10,
+        ),
+        (
+            "strategy_trades",
+            "crates/storage/src/strategy_diary_persistence.rs",
+            "const STRATEGY_TRADES_COLUMNS",
+            30,
+        ),
+        (
+            "token_event_audit",
+            "crates/storage/src/token_event_audit_persistence.rs",
+            "const TOKEN_EVENT_AUDIT_COLUMNS",
+            7,
+        ),
+        // 28 Wave-43 tuple-const tables.
+        (
+            "market_depth_book",
+            "crates/storage/src/depth_persistence.rs",
+            "const MARKET_DEPTH_BOOK_COLUMNS",
+            10,
+        ),
+        (
+            "option_greeks_1m",
+            "crates/storage/src/option_greeks_persistence.rs",
+            "const OPTION_GREEKS_COLUMNS",
+            18,
+        ),
+        (
+            "feed_aux_packets",
+            "crates/storage/src/feed_aux_persistence.rs",
+            "const FEED_AUX_COLUMNS",
+            18,
+        ),
+        (
+            "candles_1s",
+            "crates/storage/src/shadow_persistence.rs",
+            "const CANDLE_SELF_HEAL_COLUMNS",
+            18,
+        ),
+        (
+            "candles_1m",
+            "crates/storage/src/shadow_persistence.rs",
+            "const CANDLE_SELF_HEAL_COLUMNS",
+            18,
+        ),
+        (
+            "candles_3m",
+            "crates/storage/src/shadow_persistence.rs",
+            "const CANDLE_SELF_HEAL_COLUMNS",
+            18,
+        ),
+        (
+            "candles_5m",
+            "crates/storage/src/shadow_persistence.rs",
+            "const CANDLE_SELF_HEAL_COLUMNS",
+            18,
+        ),
+        (
+            "candles_10m",
+            "crates/storage/src/shadow_persistence.rs",
+            "const CANDLE_SELF_HEAL_COLUMNS",
+            18,
+        ),
+        (
+            "candles_15m",
+            "crates/storage/src/shadow_persistence.rs",
+            "const CANDLE_SELF_HEAL_COLUMNS",
+            18,
+        ),
+        (
+            "candles_30m",
+            "crates/storage/src/shadow_persistence.rs",
+            "const CANDLE_SELF_HEAL_COLUMNS",
+            18,
+        ),
+        (
+            "candles_60m",
+            "crates/storage/src/shadow_persistence.rs",
+            "const CANDLE_SELF_HEAL_COLUMNS",
+            18,
+        ),
+        (
+            "tick_conservation_audit",
+            "crates/storage/src/tick_conservation_audit_persistence.rs",
+            "const TICK_CONSERVATION_AUDIT_COLUMNS",
+            18,
+        ),
+        (
+            "dhan_live_crossverify_daily",
+            "crates/storage/src/dhan_live_crossverify_persistence.rs",
+            "const DAILY_COLUMNS",
+            30,
+        ),
+        (
+            "dhan_live_crossverify_cell_audit",
+            "crates/storage/src/dhan_live_crossverify_persistence.rs",
+            "const CELL_AUDIT_COLUMNS",
+            12,
+        ),
+        (
+            "dhan_rest_1m_tape",
+            "crates/storage/src/dhan_live_crossverify_persistence.rs",
+            "const REST_1M_TAPE_COLUMNS",
+            11,
+        ),
+        (
+            "expiry_scope_audit",
+            "crates/storage/src/expiry_scope_audit_persistence.rs",
+            "const EXPIRY_SCOPE_AUDIT_COLUMNS",
+            15,
+        ),
+        (
+            "instrument_coverage_daily",
+            "crates/storage/src/instrument_coverage_persistence.rs",
+            "const INSTRUMENT_COVERAGE_COLUMNS",
+            16,
+        ),
+        (
+            "ws_connection_daily",
+            "crates/storage/src/ws_connection_daily_persistence.rs",
+            "const WS_CONNECTION_DAILY_COLUMNS",
+            20,
+        ),
+        (
+            "feed_gap_audit",
+            "crates/storage/src/feed_gap_audit_persistence.rs",
+            "const FEED_GAP_AUDIT_COLUMNS",
+            12,
+        ),
+        (
+            "feed_unreadable_frames",
+            "crates/storage/src/feed_unreadable_frames_persistence.rs",
+            "const FEED_UNREADABLE_FRAMES_COLUMNS",
+            9,
+        ),
+        (
+            "contract_holes",
+            "crates/storage/src/contract_quality_persistence.rs",
+            "const CONTRACT_HOLES_COLUMNS",
+            12,
+        ),
+        (
+            "order_update_events",
+            "crates/storage/src/order_update_events_persistence.rs",
+            "const ORDER_UPDATE_EVENTS_COLUMNS",
+            40,
+        ),
+        (
+            "position_update_events",
+            "crates/storage/src/position_update_events_persistence.rs",
+            "const POSITION_UPDATE_EVENTS_COLUMNS",
+            25,
+        ),
+        (
+            "strategy_bar_values",
+            "crates/storage/src/strategy_diary_persistence.rs",
+            "const STRATEGY_BAR_VALUES_COLUMNS",
+            10,
+        ),
+        (
+            "capacity_verdict_daily",
+            "crates/storage/src/host_capacity_minute.rs",
+            "const CAPACITY_VERDICT_DAILY_COLUMNS",
+            18,
+        ),
+        (
+            "network_rtt_session",
+            "crates/storage/src/network_rtt_session_persistence.rs",
+            "const NETWORK_RTT_SESSION_COLUMNS",
+            9,
+        ),
+        (
+            "table_storage_daily",
+            "crates/storage/src/table_storage_probe.rs",
+            "const TABLE_STORAGE_DAILY_COLUMNS",
+            6,
+        ),
+        (
+            "index_membership_changes",
+            "crates/storage/src/index_membership_changes_persistence.rs",
+            "const INDEX_MEMBERSHIP_CHANGES_COLUMNS",
+            12,
+        ),
+    ] {
+        let mut cols = parse_schema_columns(root, path, const_name, min_cols);
+        cols.insert("ts".to_owned());
+        schemas.insert(table, (const_name, cols));
+    }
+
+    schemas.insert(
+        "index_constituency",
+        (
+            "INDEX_CONSTITUENCY_COLUMNS",
+            parse_str_slice_columns(
+                root,
+                "crates/storage/src/index_constituency_persistence.rs",
+                "const INDEX_CONSTITUENCY_COLUMNS",
+                12,
+            ),
+        ),
+    );
+
+    for (table, path, fn_marker, min_cols) in [
+        (
+            "tick_quotes",
+            "crates/storage/src/tick_quotes_persistence.rs",
+            "fn tick_quotes_create_ddl",
+            20,
+        ),
+        (
+            "tf_consistency_audit",
+            "crates/storage/src/tf_consistency_audit_persistence.rs",
+            "fn tf_consistency_audit_create_ddl",
+            16,
+        ),
+        (
+            "feed_scoreboard_daily",
+            "crates/storage/src/feed_scoreboard_persistence.rs",
+            "fn feed_scoreboard_daily_create_ddl",
+            25,
+        ),
+        (
+            "feed_coverage_daily",
+            "crates/storage/src/feed_scoreboard_persistence.rs",
+            "fn feed_coverage_daily_create_ddl",
+            12,
+        ),
+        (
+            "feed_episode_audit",
+            "crates/storage/src/feed_episode_audit_persistence.rs",
+            "fn feed_episode_audit_create_ddl",
+            14,
+        ),
+        (
+            "ws_event_audit",
+            "crates/storage/src/ws_event_audit_persistence.rs",
+            "fn ws_event_audit_create_ddl",
+            18,
+        ),
+        (
+            "order_audit",
+            "crates/storage/src/order_audit_persistence.rs",
+            "fn order_audit_create_ddl",
+            15,
+        ),
+        (
+            "pnl_audit",
+            "crates/storage/src/pnl_audit_persistence.rs",
+            "fn pnl_audit_create_ddl",
+            12,
+        ),
+        (
+            "partition_archive_audit",
+            "crates/storage/src/partition_archive.rs",
+            "fn partition_archive_audit_create_ddl",
+            10,
+        ),
+    ] {
+        let cols = parse_create_ddl_columns(root, path, fn_marker, min_cols);
+        schemas.insert(table, (fn_marker, cols));
+    }
+
+    assert_eq!(
+        schemas.len(),
+        52,
+        "universal schema registry must cover all 52 active live QuestDB tables"
+    );
+    schemas
+}
+
+#[test]
+fn test_wave45_grafana_52_table_full_schema_guard_and_panel_limits() {
+    let root = workspace_root();
+    let dash_path = root.join("deploy/grafana-cloud/tickvault-operator-dashboard.json");
+    let raw = std::fs::read_to_string(&dash_path)
+        .unwrap_or_else(|e| panic!("missing {}: {e}", dash_path.display()));
+    let dash: serde_json::Value =
+        serde_json::from_str(&raw).expect("tickvault-operator-dashboard.json must be valid JSON");
+    let panels = dash["panels"]
+        .as_array()
+        .expect("dashboard must contain panels array");
+    let all_panels = collect_all_panels(panels);
+    let schemas = load_all_52_table_schemas(&root);
+
+    let mut verified_tables: HashSet<String> = HashSet::new();
+    let mut total_sql_targets = 0usize;
+    let mut panel9_checked = false;
+    let mut panel19_checked = false;
+    let mut panel74_checked = false;
+
+    for panel in &all_panels {
+        let id = panel["id"].as_i64().expect("panel id");
+        if id == 9 {
+            assert_eq!(
+                panel
+                    .pointer("/fieldConfig/defaults/unit")
+                    .and_then(serde_json::Value::as_str),
+                Some("currencyINR"),
+                "Panel 9 (Daily P&L Before Fees) must set fieldConfig.defaults.unit = currencyINR"
+            );
+            panel9_checked = true;
+        }
+        let Some(targets) = panel.get("targets").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        for target in targets {
+            let Some(sql) = target.get("rawSql").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            if id == 19 {
+                assert!(
+                    sql.contains("LIMIT 100"),
+                    "Panel 19 query must enforce LIMIT 100: {sql}"
+                );
+                panel19_checked = true;
+            }
+            if id == 74 {
+                assert!(
+                    sql.contains("LIMIT 500"),
+                    "Panel 74 query must enforce LIMIT 500: {sql}"
+                );
+                panel74_checked = true;
+            }
+            let table = extract_from_table_name(sql)
+                .unwrap_or_else(|| panic!("SQL panel {id} missing FROM table: {sql}"));
+            let (schema_name, schema_cols) = schemas.get(table).unwrap_or_else(|| {
+                panic!("SQL panel {id} references table `{table}` not in the 52-table schema map")
+            });
+            let refs = check_full_table_sql_columns(sql, table, schema_name, schema_cols)
+                .unwrap_or_else(|err| panic!("panel {id}: {err}"));
+            assert!(
+                refs >= 1,
+                "panel {id} (`{table}`) must validate at least one column reference"
+            );
+            verified_tables.insert(table.to_owned());
+            total_sql_targets += 1;
+        }
+    }
+
+    assert!(panel9_checked, "Panel 9 currencyINR unit check must run");
+    assert!(panel19_checked, "Panel 19 LIMIT 100 check must run");
+    assert!(panel74_checked, "Panel 74 LIMIT 500 check must run");
+    assert_eq!(
+        verified_tables.len(),
+        52,
+        "universal full-SQL guard must validate all 52/52 active live QuestDB tables (validated {})",
+        verified_tables.len()
+    );
+    assert!(
+        total_sql_targets >= 57,
+        "expected >= 57 QuestDB SQL targets validated across 52 tables, got {total_sql_targets}"
+    );
+
+    // Bite-proof self-tests: bogus columns inside SQL functions, WHERE, GROUP BY,
+    // ORDER BY, LATEST ON, PARTITION BY, subqueries, and self-aliases MUST be rejected.
+    let (_, ticks_cols) = schemas.get("ticks").expect("ticks schema");
+    for bad_sql in [
+        "SELECT sum(bogus_col) FROM ticks WHERE ts >= now();",
+        "SELECT max(bogus_col) FROM ticks WHERE ts >= now();",
+        "SELECT avg(bogus_col) FROM ticks WHERE ts >= now();",
+        "SELECT first(bogus_col) FROM ticks WHERE ts >= now();",
+        "SELECT last(bogus_col) FROM ticks WHERE ts >= now();",
+        "SELECT sum(bogus_col) AS bogus_col FROM ticks WHERE ts >= now();",
+        "SELECT ltp FROM ticks WHERE bogus_col > 0;",
+        "SELECT ltp FROM ticks WHERE ts >= now() GROUP BY bogus_col;",
+        "SELECT ltp FROM ticks WHERE ts >= now() ORDER BY bogus_col DESC LIMIT 10;",
+        "SELECT ltp FROM ticks WHERE ts >= now() LATEST ON bogus_ts PARTITION BY security_id;",
+        "SELECT ltp FROM ticks WHERE ts >= now() LATEST ON ts PARTITION BY bogus_part;",
+        "SELECT * FROM (SELECT ltp FROM ticks WHERE ts >= now()) ORDER BY missing_outer LIMIT 10;",
+    ] {
+        assert!(
+            check_full_table_sql_columns(bad_sql, "ticks", "TICKS_COLUMNS", ticks_cols).is_err(),
+            "universal SQL column guard MUST reject bogus reference in: {bad_sql}"
+        );
+    }
+    assert!(
+        check_full_table_sql_columns(
+            "SELECT security_id, sum(volume) AS vol_sum, max(ltp), avg(ltp), first(open), last(close) FROM ticks WHERE ts >= now() GROUP BY security_id ORDER BY vol_sum DESC LIMIT 10;",
+            "ticks",
+            "TICKS_COLUMNS",
+            ticks_cols,
+        )
+        .is_ok(),
+        "valid aggregate/clause query must pass universal SQL column guard"
     );
 }

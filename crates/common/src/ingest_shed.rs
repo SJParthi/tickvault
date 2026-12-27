@@ -964,7 +964,7 @@ pub fn decide_shed_level_all_signals_tracked(
             if let (Some(bytes), Some((af, asec))) = (free_bytes, anchor)
                 && let Some(elapsed) = secs_now.checked_sub(asec)
                 && elapsed >= MIN_BURN_OBSERVATION_SECS
-                && (bytes >= af || af.saturating_sub(bytes) < elapsed)
+                && af.saturating_sub(bytes) / elapsed == 0
             {
                 state.by_exhaustion = ShedLevel::None;
             }
@@ -2556,5 +2556,127 @@ mod tests {
         assert_eq!(s.effective(), ShedLevel::AllDepth);
         s.by_exhaustion = ShedLevel::None;
         assert_eq!(s.effective(), ShedLevel::InlineDepth);
+    }
+
+    #[test]
+    fn test_wave45_ingest_shed_tracked_exhaustion_l967_mutant_kills() {
+        let mid_session_ist = 11 * 3_600;
+        let elapsed = MIN_BURN_OBSERVATION_SECS;
+        let anchor_secs = 1_000_u64;
+        let now_secs = anchor_secs + elapsed;
+
+        // 1. Implausible burn spike (exact multiple of `elapsed` so `burned % elapsed == 0`):
+        // `seconds_to_disk_full` returns `None`, `bytes < af`, and `burned / elapsed > 0`.
+        // Must HOLD `by_exhaustion` — kills `==` -> `!=`, `/` -> `%`, `&&` -> `||`, and `>=` -> `<`.
+        let spike_burned_exact = (MAX_PLAUSIBLE_BURN_BYTES_PER_SEC + 1) * elapsed;
+        let spike_anchor_free = spike_burned_exact + 50_000_000_000;
+        let spike_now_free = 50_000_000_000_u64;
+        let mut state = ShedSignalState {
+            by_exhaustion: ShedLevel::AllDepth,
+            ..ShedSignalState::default()
+        };
+        let (lvl_spike_exact, stf_spike_exact, _) = decide_shed_level_all_signals_tracked(
+            &mut state,
+            0.35,
+            Some(spike_now_free),
+            0,
+            false,
+            Some((spike_anchor_free, anchor_secs)),
+            now_secs,
+            mid_session_ist,
+            0,
+        );
+        assert_eq!(stf_spike_exact, None);
+        assert_eq!(state.by_exhaustion, ShedLevel::AllDepth);
+        assert_eq!(lvl_spike_exact, ShedLevel::AllDepth);
+
+        // 2. Implausible burn spike (non-multiple of `elapsed`): must also HOLD.
+        let (lvl_spike_nonmult, stf_spike_nonmult, _) = decide_shed_level_all_signals_tracked(
+            &mut state,
+            0.35,
+            Some(spike_now_free - 17),
+            0,
+            false,
+            Some((spike_anchor_free, anchor_secs)),
+            now_secs,
+            mid_session_ist,
+            0,
+        );
+        assert_eq!(stf_spike_nonmult, None);
+        assert_eq!(state.by_exhaustion, ShedLevel::AllDepth);
+        assert_eq!(lvl_spike_nonmult, ShedLevel::AllDepth);
+
+        // 3. Exact 1 byte/sec boundary (`af - bytes == elapsed`): `seconds_to_disk_full`
+        // returns `Some(bytes)`, taking the `(Some(stf), Some(left))` arm rather than clearing.
+        let small_free = 1_000_u64;
+        let (lvl_one_bps, stf_one_bps, _) = decide_shed_level_all_signals_tracked(
+            &mut state,
+            0.35,
+            Some(small_free),
+            0,
+            false,
+            Some((small_free + elapsed, anchor_secs)),
+            now_secs,
+            mid_session_ist,
+            0,
+        );
+        assert_eq!(stf_one_bps, Some(small_free));
+        assert_eq!(state.by_exhaustion, ShedLevel::AllDepth);
+        assert_eq!(lvl_one_bps, ShedLevel::AllDepth);
+
+        // 4. Sub-1 byte/sec boundaries (`af - bytes == 1` and `af - bytes == elapsed - 1`):
+        // kills `/` -> `*` and `/` -> `%` because both must clear `by_exhaustion`.
+        for burned in [1_u64, elapsed - 1] {
+            state.by_exhaustion = ShedLevel::AllDepth;
+            let af = 220_000_000_000_u64;
+            let (lvl_sub, stf_sub, _) = decide_shed_level_all_signals_tracked(
+                &mut state,
+                0.35,
+                Some(af - burned),
+                0,
+                false,
+                Some((af, anchor_secs)),
+                now_secs,
+                mid_session_ist,
+                0,
+            );
+            assert_eq!(stf_sub, None);
+            assert_eq!(state.by_exhaustion, ShedLevel::None);
+            assert_eq!(lvl_sub, ShedLevel::None);
+        }
+
+        // 5. Flat (`bytes == af`) and growing (`bytes > af`) clear once `elapsed == MIN_BURN_OBSERVATION_SECS`,
+        // but hold at `elapsed == MIN_BURN_OBSERVATION_SECS - 1`.
+        for delta_free in [0_u64, 1_000_000_u64] {
+            state.by_exhaustion = ShedLevel::AllDepth;
+            let af = 220_000_000_000_u64;
+            let (lvl_immature, _, _) = decide_shed_level_all_signals_tracked(
+                &mut state,
+                0.35,
+                Some(af + delta_free),
+                0,
+                false,
+                Some((af, anchor_secs)),
+                anchor_secs + MIN_BURN_OBSERVATION_SECS - 1,
+                mid_session_ist,
+                0,
+            );
+            assert_eq!(lvl_immature, ShedLevel::AllDepth);
+            assert_eq!(state.by_exhaustion, ShedLevel::AllDepth);
+
+            let (lvl_mature, _, _) = decide_shed_level_all_signals_tracked(
+                &mut state,
+                0.35,
+                Some(af + delta_free),
+                0,
+                false,
+                Some((af, anchor_secs)),
+                anchor_secs + MIN_BURN_OBSERVATION_SECS,
+                mid_session_ist,
+                0,
+            );
+            assert_eq!(lvl_mature, ShedLevel::None);
+            assert_eq!(state.by_exhaustion, ShedLevel::None);
+        }
     }
 }

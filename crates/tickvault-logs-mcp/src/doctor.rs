@@ -103,7 +103,7 @@ impl Row {
 /// corrupt summary file can never exhaust doctor's heap.
 const SUMMARY_MAX_BYTES: u64 = 2 * 1024 * 1024;
 /// Maximum bytes read from an HTTP health/probe response body (64 KiB).
-const HEALTH_BODY_MAX_BYTES: u64 = 64 * 1024;
+pub(crate) const HEALTH_BODY_MAX_BYTES: u64 = 64 * 1024;
 
 /// Runs a program in the repository folder and gives its exit code and output,
 /// or `None` when it could not be started or ran past its budget in seconds.
@@ -124,6 +124,38 @@ fn app_health_body_is_ok(body: &str) -> bool {
         .ok()
         .and_then(|v| v.get("status").and_then(Value::as_str).map(str::to_owned))
         .is_some_and(|s| matches!(s.as_str(), "healthy" | "ok"))
+}
+
+/// True only when QuestDB `/exec?query=SELECT%201` returned valid JSON whose
+/// `dataset` first row begins with integer `1` (rejecting HTML error pages,
+/// JSON error envelopes, or empty tables).
+pub(crate) fn questdb_select_one_body_is_ok(body: &str) -> bool {
+    serde_json::from_str::<Value>(body).ok().and_then(|v| {
+        v.get("dataset")?
+            .as_array()?
+            .first()?
+            .as_array()?
+            .first()?
+            .as_i64()
+    }) == Some(1)
+}
+
+/// Reads at most `max_bytes` from `reader`, failing closed (`None`) when the
+/// body exceeds `max_bytes` (reads `max_bytes + 1` bytes).
+pub(crate) fn read_health_body_capped(
+    reader: impl std::io::Read,
+    max_bytes: u64,
+) -> Option<String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Reads at most [`SUMMARY_MAX_BYTES`] from a regular summary file without
@@ -327,13 +359,13 @@ fn summary_path(logs: &Path) -> Option<PathBuf> {
         logs.join("errors.summary.md"),
     ]
     .into_iter()
-    .find(|p| p.is_file())
+    .find(|p| is_regular_file(p))
 }
 
 /// Written within [`SUMMARY_MAX_AGE_SECS`] of `now`. A stamp ahead of `now` counts
 /// as fresh.
 fn is_fresh(path: &Path, now: SystemTime) -> bool {
-    std::fs::metadata(path)
+    std::fs::symlink_metadata(path)
         .and_then(|m| m.modified())
         .is_ok_and(|at| now.duration_since(at).unwrap_or_default().as_secs() < SUMMARY_MAX_AGE_SECS)
 }
@@ -439,7 +471,7 @@ fn examine(
             "{}/exec?query=SELECT%201",
             questdb.trim_end_matches('/')
         ))
-        .is_some(),
+        .is_some_and(|body| questdb_select_one_body_is_ok(&body)),
     );
     // Judged only where the app has run: a dead app used to leave every other
     // section green. Inspect the JSON body (`status == "healthy" | "ok"`) so a
@@ -513,7 +545,7 @@ fn examine(
     let terraform = root.join("deploy/aws/terraform");
     if !on_path(env, "aws") {
         r.add(Status::Skip, "aws", "aws CLI not installed");
-    } else if terraform.join(".terraform.lock.hcl").is_file() {
+    } else if is_regular_file(&terraform.join(".terraform.lock.hcl")) {
         r.check(
             "aws",
             "terraform init state present",
@@ -539,7 +571,6 @@ pub fn run(ctx: &Ctx, opts: DoctorOptions) -> Report {
         .map(|out| (out.code, out.stdout))
     };
     let get = |url: &str| {
-        use std::io::Read;
         let resp = local_http_client()
             .and_then(|c| {
                 c.get(url)
@@ -551,11 +582,7 @@ pub fn run(ctx: &Ctx, opts: DoctorOptions) -> Report {
         if !resp.status().is_success() {
             return None;
         }
-        let mut bytes = Vec::new();
-        resp.take(HEALTH_BODY_MAX_BYTES)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        Some(String::from_utf8_lossy(&bytes).into_owned())
+        read_health_body_capped(resp, HEALTH_BODY_MAX_BYTES)
     };
     let probes = Probes {
         run: &run,
@@ -1127,5 +1154,39 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_questdb_select_one_body_is_ok_validates_dataset() {
+        assert!(questdb_select_one_body_is_ok(
+            r#"{"query":"SELECT 1","dataset":[[1]],"count":1}"#
+        ));
+        for bad in [
+            "<html>502 Bad Gateway</html>",
+            r#"{"error":"syntax error"}"#,
+            r#"{"dataset":[]}"#,
+            r#"{"dataset":[[0]]}"#,
+            r#"{"dataset":[["1"]]}"#,
+            "",
+        ] {
+            assert!(
+                !questdb_select_one_body_is_ok(bad),
+                "unexpectedly accepted `{bad}`"
+            );
+        }
+    }
+
+    #[test]
+    fn test_read_health_body_capped_enforces_limit() {
+        let exact = vec![b'x'; HEALTH_BODY_MAX_BYTES as usize];
+        let body = read_health_body_capped(std::io::Cursor::new(exact), HEALTH_BODY_MAX_BYTES)
+            .expect("exact-cap body must succeed");
+        assert_eq!(body.len(), HEALTH_BODY_MAX_BYTES as usize);
+
+        let over = vec![b'x'; HEALTH_BODY_MAX_BYTES as usize + 1];
+        assert!(
+            read_health_body_capped(std::io::Cursor::new(over), HEALTH_BODY_MAX_BYTES).is_none(),
+            "body exceeding HEALTH_BODY_MAX_BYTES must fail closed"
+        );
     }
 }

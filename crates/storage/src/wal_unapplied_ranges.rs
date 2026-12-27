@@ -882,11 +882,17 @@ impl UnappliedRangesFile {
             return None;
         }
         let cap = u64::try_from(UNAPPLIED_RANGES_LEN).unwrap_or(0);
+        if meta.len() > cap {
+            return None;
+        }
         let mut bytes = Vec::with_capacity(UNAPPLIED_RANGES_LEN);
         use std::io::Read as _;
         file.take(cap.saturating_add(1))
             .read_to_end(&mut bytes)
             .ok()?;
+        if bytes.len() > UNAPPLIED_RANGES_LEN {
+            return None;
+        }
         let file = Self::from_bytes(&bytes)?;
         (file.dir_tag == crate::wal_applied_watermark::dir_tag_of(wal_dir)).then_some(file)
     }
@@ -903,9 +909,7 @@ impl UnappliedRangesFile {
         // renamed file; only a host crash in the next moments could lose it,
         // and then the generation no longer matches and the bit reads as
         // unbounded (replay everything).
-        if let Ok(d) = std::fs::File::open(dir)
-            && let Err(err) = d.sync_all()
-        {
+        if let Err(err) = crate::seal_spill::sync_directory(dir) {
             tracing::debug!(dir = ?dir, error = %err, "unapplied-ranges directory sync unsupported");
         }
         Ok(())
@@ -1067,7 +1071,7 @@ fn bound_unreadable(scan: &WaitingScan) -> UnreadableBounds {
 /// skipped and its frames lost their range). Cold.
 fn holds_no_intact_record(seg: &Path) -> bool {
     let window = crate::ws_frame_spill::WAL_RESYNC_MAX_FRAME_BYTES as u64 + 64;
-    std::fs::metadata(seg).is_ok_and(|m| m.len() <= window)
+    std::fs::symlink_metadata(seg).is_ok_and(|m| m.file_type().is_file() && m.len() <= window)
         && matches!(last_intact_frame_seq(seg), Ok(None))
 }
 
@@ -1107,7 +1111,9 @@ fn scan_waiting_append_dirs(out: &mut WaitingScan, dirs: &[(PathBuf, bool)]) {
             let seq = crate::ws_frame_spill::first_frame_seq_in_segment(&seg);
             if seq != 0 {
                 out.firsts.push((seq, seg));
-            } else if std::fs::metadata(&seg).is_ok_and(|m| m.len() < WAL_SMALLEST_RECORD_BYTES) {
+            } else if std::fs::symlink_metadata(&seg)
+                .is_ok_and(|m| m.file_type().is_file() && m.len() < WAL_SMALLEST_RECORD_BYTES)
+            {
                 // Round 4: shorter than any record (an empty segment a
                 // process left when it stopped before writing): no frame.
             } else {
@@ -1250,8 +1256,22 @@ fn decode_intact_frame_seq_from_slice(slice: &[u8], max_frame_bytes: usize) -> O
 /// without redundant disk `seek`/`read` syscalls.
 fn last_intact_frame_seq(seg: &Path) -> std::io::Result<Option<u64>> {
     use std::io::{Read as _, Seek as _};
-    let mut file = std::fs::File::open(seg)?; // APPROVED: cold trim probe
-    let len = file.metadata()?.len();
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = opts.open(seg)?; // APPROVED: cold trim probe
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to probe non-regular WAL segment",
+        ));
+    }
+    let len = meta.len();
     let max_window = crate::ws_frame_spill::WAL_RESYNC_MAX_FRAME_BYTES as u64 + 64;
     // O(1) EXEMPT: at most two windows per segment, cold trim probe
     for window in [TAIL_PROBE_FIRST_WINDOW_BYTES, max_window] {
@@ -1541,7 +1561,12 @@ fn pinned_by_ranges(segments: &[(u64, u64, PathBuf)], ranges: &UnappliedRanges) 
     for (lo, hi, path) in segments {
         if ranges.intersects(*lo, *hi) {
             count += 1;
-            bytes = bytes.saturating_add(std::fs::metadata(path).map_or(0, |m| m.len()));
+            bytes = bytes.saturating_add(
+                std::fs::symlink_metadata(path)
+                    .ok()
+                    .filter(|m| m.file_type().is_file())
+                    .map_or(0, |m| m.len()),
+            );
         }
     }
     (count, bytes)
@@ -4768,5 +4793,79 @@ mod tests {
             wm.snapshot().ranges.intersects(third, third),
             "the range over the third segment's first record survives the trim"
         );
+    }
+
+    #[test]
+    fn test_wave45_unapplied_ranges_and_segment_probe_reject_fifo_symlink_and_oversize() {
+        let dir = scratch("w45-boot-safety");
+
+        // 1. Oversized sidecar is rejected without reading/OOMing.
+        let oversize_dir = dir.join("oversize");
+        std::fs::create_dir_all(&oversize_dir).expect("mkdir oversize");
+        std::fs::write(
+            oversize_dir.join(UNAPPLIED_RANGES_FILE),
+            vec![0xCD; UNAPPLIED_RANGES_LEN + 4096],
+        )
+        .expect("write oversize");
+        assert!(UnappliedRangesFile::load(&oversize_dir).is_none());
+
+        // 2. Directory at sidecar or segment path fails closed.
+        let dir_node = dir.join("dir-node");
+        std::fs::create_dir_all(dir_node.join(UNAPPLIED_RANGES_FILE)).expect("mkdir sidecar dir");
+        assert!(UnappliedRangesFile::load(&dir_node).is_none());
+        let seg_dir = dir.join("seg-dir.wal");
+        std::fs::create_dir_all(&seg_dir).expect("mkdir seg dir");
+        assert_eq!(
+            last_intact_frame_seq(&seg_dir)
+                .expect_err("dir segment must fail")
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+
+        #[cfg(unix)]
+        {
+            // 3. Symlink at sidecar or segment path is rejected via O_NOFOLLOW.
+            let real = dir.join("real.bin");
+            std::fs::write(&real, vec![0u8; UNAPPLIED_RANGES_LEN]).expect("write real");
+            let sym_dir = dir.join("sym");
+            std::fs::create_dir_all(&sym_dir).expect("mkdir sym");
+            std::os::unix::fs::symlink(&real, sym_dir.join(UNAPPLIED_RANGES_FILE))
+                .expect("symlink sidecar");
+            assert!(UnappliedRangesFile::load(&sym_dir).is_none());
+
+            let sym_seg = dir.join("sym.wal");
+            std::os::unix::fs::symlink(&real, &sym_seg).expect("symlink seg");
+            assert!(last_intact_frame_seq(&sym_seg).is_err());
+
+            // 4. FIFO at sidecar or segment path fails non-blockingly via O_NONBLOCK + is_file().
+            let fifo_dir = dir.join("fifo");
+            std::fs::create_dir_all(&fifo_dir).expect("mkdir fifo");
+            let fifo_sidecar = fifo_dir.join(UNAPPLIED_RANGES_FILE);
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                &fifo_sidecar,
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+                0,
+            )
+            .expect("create fifo sidecar");
+            assert!(UnappliedRangesFile::load(&fifo_dir).is_none());
+
+            let fifo_seg = dir.join("fifo.wal");
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                &fifo_seg,
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+                0,
+            )
+            .expect("create fifo seg");
+            assert_eq!(
+                last_intact_frame_seq(&fifo_seg)
+                    .expect_err("FIFO segment must fail")
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
     }
 }

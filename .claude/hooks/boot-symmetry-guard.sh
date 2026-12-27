@@ -49,7 +49,7 @@ while IFS=: read -r FILE DECL_LINE DECL; do
     [ -n "$CALLER_FILES" ] && production_code $CALLER_FILES | grep -E "\.${FN_NAME}\(" >/dev/null && continue
   fi
   VIOLATIONS+=("${FILE}:${DECL_LINE}: ${FN_NAME}() has no production caller")
-done < <(grep -nrE --include='*.rs' 'pub (async |const )?fn (poll_[a-z0-9_]+|tick)\b' crates/core/src/websocket crates/storage/src 2>/dev/null)
+done < <(grep -nrE --include='*.rs' 'pub (async |const )?fn (poll_[a-z0-9_]+|tick)\b' crates/core/src/websocket crates/storage/src crates/trading/src crates/core/src/pipeline crates/core/src/auth crates/common/src crates/api/src 2>/dev/null)
 
 if [ "$CHECKED" -eq 0 ]; then
   echo "FATAL: no poll_*/tick declaration found — refusing to pass vacuously" >&2

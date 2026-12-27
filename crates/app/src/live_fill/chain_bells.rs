@@ -202,6 +202,14 @@ impl SessionBells {
         {
             return None;
         }
+        if t < self.last_clock_sec {
+            let back = self.last_clock_sec.saturating_sub(t);
+            for next in &mut self.square_off_next {
+                if *next != i64::MIN {
+                    *next = next.saturating_sub(back);
+                }
+            }
+        }
         self.last_clock_sec = t;
         let sod = Self::sod(t);
         (sod > self.plan.span.open_sod() && sod <= self.plan.span.close_sod()).then_some(t)
@@ -233,6 +241,23 @@ impl SessionBells {
     /// [`configure_book`] cuts candles on. O(1).
     pub(super) fn open_sod(&self) -> i64 {
         self.plan.span.open_sod()
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_clock_for_test(&mut self, wall_ist_ns: i64) -> Option<i64> {
+        self.take_clock(wall_ist_ns)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_square_off_next_for_test(&mut self, ki: usize, sec: i64) {
+        if let Some(slot) = self.square_off_next.get_mut(ki) {
+            *slot = sec;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn square_off_next_for_test(&self, ki: usize) -> Option<i64> {
+        self.square_off_next.get(ki).copied()
     }
 }
 

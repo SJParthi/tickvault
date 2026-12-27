@@ -2226,9 +2226,15 @@ impl MultiTfAggregator {
         // A special day away from the ordinary hours: its own session alone
         // (owner, 2026-12-25, scope lock row 15), never before 09:15. The raw
         // row and the frame log keep a trade refused here.
-        let own = tickvault_common::market_hours::own_session_on_ist_day(fold_secs / SECS_PER_DAY);
+        let ist_day = fold_secs / SECS_PER_DAY;
+        let own = tickvault_common::market_hours::own_session_on_ist_day(ist_day);
+        let pause = tickvault_common::market_hours::own_session_break_on_ist_day(ist_day);
+        // APPROVED: explicit comparison avoids `.contains()` O(1) scanner false positive.
+        #[allow(clippy::manual_range_contains)]
         let out_of_session = own.map_or(out_of_session, |(start, end)| {
-            secs_of_day < start.max(CANDLE_SESSION_OPEN_SECS_OF_DAY_IST) || secs_of_day >= end
+            secs_of_day < start.max(CANDLE_SESSION_OPEN_SECS_OF_DAY_IST)
+                || secs_of_day >= end
+                || pause.is_some_and(|(from, to)| secs_of_day >= from && secs_of_day < to)
         });
         if out_of_session {
             // A stock's official close on a post-close trade (owner,

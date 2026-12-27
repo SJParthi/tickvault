@@ -1035,4 +1035,181 @@ mod tests {
         );
         assert_eq!(waiting.lock().expect("lock").rows.len(), 1);
     }
+
+    #[test]
+    fn test_wave45_read_segment_contents_tvw1_to_tvw4_and_truncation() {
+        let dir = std::env::temp_dir().join(format!(
+            "tv-w45-raw-receipt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir dir");
+
+        // Build one valid record for each magic version: TVW1, TVW2, TVW3, TVW4.
+        let mut buf = Vec::new();
+        // TVW1: magic(4) + type(1) + len(4) + payload(2) + crc(4)
+        buf.extend_from_slice(b"TVW1");
+        buf.push(1);
+        buf.extend_from_slice(&2_u32.to_le_bytes());
+        buf.extend_from_slice(b"ab");
+        buf.extend_from_slice(&0_u32.to_le_bytes());
+        // TVW2: magic(4) + type(1) + seq(8) + len(4) + payload(1) + crc(4)
+        buf.extend_from_slice(b"TVW2");
+        buf.push(1);
+        buf.extend_from_slice(&10_u64.to_le_bytes());
+        buf.extend_from_slice(&1_u32.to_le_bytes());
+        buf.push(b'c');
+        buf.extend_from_slice(&0_u32.to_le_bytes());
+        // TVW3: magic(4) + type(1) + seq(8) + receipt(8) + len(4) + payload(1) + crc(4)
+        let ts_ok: i64 = 1_793_298_660_000_000_000;
+        buf.extend_from_slice(b"TVW3");
+        buf.push(1);
+        buf.extend_from_slice(&20_u64.to_le_bytes());
+        buf.extend_from_slice(&ts_ok.to_le_bytes());
+        buf.extend_from_slice(&1_u32.to_le_bytes());
+        buf.push(b'd');
+        buf.extend_from_slice(&0_u32.to_le_bytes());
+        // TVW4: magic(4) + type(1) + seq(8) + receipt(8) + endpoint(1) + len(4) + payload(1) + crc(4)
+        buf.extend_from_slice(b"TVW4");
+        buf.push(1);
+        buf.extend_from_slice(&30_u64.to_le_bytes());
+        buf.extend_from_slice(&(ts_ok + 1_000).to_le_bytes());
+        buf.push(0);
+        buf.extend_from_slice(&1_u32.to_le_bytes());
+        buf.push(b'e');
+        buf.extend_from_slice(&0_u32.to_le_bytes());
+
+        let ok_path = dir.join("all_versions.wal");
+        std::fs::write(&ok_path, &buf).expect("write wal");
+        let parsed = read_segment_contents(&ok_path).expect("parse all versions");
+        assert!(parsed.whole);
+        assert_eq!(parsed.messages, 4);
+        assert_eq!(parsed.seq_range, Some((10, 30)));
+        assert_eq!(parsed.receipt_range, Some((ts_ok, ts_ok + 1_000)));
+
+        // Truncated trailing TVW4 record sets whole = false while preserving intact prefix.
+        let mut trunc = buf.clone();
+        trunc.extend_from_slice(b"TVW4\x01");
+        trunc.extend_from_slice(&40_u64.to_le_bytes());
+        trunc.extend_from_slice(&ts_ok.to_le_bytes());
+        trunc.push(0);
+        trunc.extend_from_slice(&500_u32.to_le_bytes());
+        let trunc_path = dir.join("trunc.wal");
+        std::fs::write(&trunc_path, &trunc).expect("write trunc");
+        let parsed_trunc = read_segment_contents(&trunc_path).expect("parse trunc");
+        assert!(!parsed_trunc.whole);
+        assert_eq!(parsed_trunc.messages, 4);
+
+        // Missing file returns None.
+        assert!(read_segment_contents(&dir.join("missing.wal")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_wave45_ensure_table_and_flush_isolated_rows_edge_branches() {
+        use std::io::{Read as _, Write as _};
+
+        // 1. ensure_table returns true when every DDL GET returns 200 OK.
+        let expected_ddls = 1 + partition_archive_audit_self_heal_ddl().len();
+        let ok_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ok");
+        let ok_port = ok_listener.local_addr().expect("addr").port();
+        let ok_srv = std::thread::spawn(move || {
+            for _ in 0..expected_ddls {
+                let Ok((mut stream, _)) = ok_listener.accept() else {
+                    break;
+                };
+                let mut req = [0u8; 4096];
+                let _ = stream.read(&mut req);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                );
+            }
+        });
+        let ok_cfg = QuestDbConfig {
+            host: "127.0.0.1".to_owned(),
+            http_port: ok_port,
+            pg_port: 1,
+            ilp_port: 1,
+        };
+        assert!(ensure_table(&ok_cfg).await);
+        let _ = ok_srv.join();
+
+        // 2. ensure_table returns false on HTTP 500 error.
+        let err_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind err");
+        let err_port = err_listener.local_addr().expect("addr").port();
+        let err_srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = err_listener.accept() {
+                let mut req = [0u8; 4096];
+                let _ = stream.read(&mut req);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail",
+                );
+            }
+        });
+        let err_cfg = QuestDbConfig {
+            host: "127.0.0.1".to_owned(),
+            http_port: err_port,
+            pg_port: 1,
+            ilp_port: 1,
+        };
+        assert!(!ensure_table(&err_cfg).await);
+        let _ = err_srv.join();
+
+        // 3. isolate_rejected_batch: when WAL becomes suspect before flushing, all rows are
+        //    requeued cleanly and Err is returned.
+        let waiting = Mutex::new(Waiting::new());
+        let wm = crate::wal_applied_watermark::AppliedWatermark::new_for_tests();
+        wm.note_questdb_probe(false);
+        let dummy_cfg = QuestDbConfig {
+            host: "127.0.0.1".to_owned(),
+            http_port: 1,
+            pg_port: 1,
+            ilp_port: 1,
+        };
+        let mut writer = PartitionArchiveAuditWriter::new(&dummy_cfg);
+        let rows = vec![
+            receipt_row("iso_a.wal", &marker(), ArchiveOutcome::Verified, None, 1),
+            receipt_row("iso_b.wal", &marker(), ArchiveOutcome::Dropped, None, 2),
+        ];
+        let res = isolate_rejected_batch(
+            &waiting,
+            &mut writer,
+            &wm,
+            rows,
+            anyhow::anyhow!("batch 400"),
+        );
+        assert!(res.is_err());
+        assert_eq!(waiting.lock().expect("lock").rows.len(), 2);
+
+        // 4. isolate_rejected_batch: when WAL is healthy but single-row flush hits a
+        //    connection-refused (non-4xx) error, remaining rows are requeued.
+        let waiting2 = Mutex::new(Waiting::new());
+        let wm2 = crate::wal_applied_watermark::AppliedWatermark::new_for_tests();
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").expect("bind dead");
+        let dead_port = dead.local_addr().expect("addr").port();
+        drop(dead);
+        let dead_cfg = QuestDbConfig {
+            host: "127.0.0.1".to_owned(),
+            http_port: dead_port,
+            pg_port: 1,
+            ilp_port: 1,
+        };
+        let mut dead_writer = PartitionArchiveAuditWriter::new(&dead_cfg);
+        let rows2 = vec![
+            receipt_row("iso_c.wal", &marker(), ArchiveOutcome::Verified, None, 3),
+            receipt_row("iso_d.wal", &marker(), ArchiveOutcome::Verified, None, 4),
+        ];
+        let res2 = isolate_rejected_batch(
+            &waiting2,
+            &mut dead_writer,
+            &wm2,
+            rows2,
+            anyhow::anyhow!("batch 400"),
+        );
+        assert!(res2.is_err());
+        assert_eq!(waiting2.lock().expect("lock").rows.len(), 2);
+    }
 }

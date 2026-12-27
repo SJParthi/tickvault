@@ -21,6 +21,12 @@ on:
   pull_request_review_comment:
     types: [created]
 
+concurrency:
+  group: claude-code-review-${{ github.event.issue.number || github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: false
+
+permissions: {}
+
 jobs:
   claude-review:
     # Only run on PR comments that mention @claude AND are authored by a

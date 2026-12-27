@@ -72,12 +72,30 @@ pub fn endpoints_config_path(env: &dyn Env, repo_root: &Path) -> PathBuf {
     repo_root.join("config").join("claude-mcp-endpoints.toml")
 }
 
-/// legacy `_load_endpoints_config`: best-effort parse; missing or
-/// malformed file falls back to `{"active": "local", "profiles": {}}` —
+/// Maximum bytes read from `claude-mcp-endpoints.toml` (256 KiB); files
+/// exceeding this cap fail closed to the default config instead of allocating
+/// unbounded memory.
+pub const ENDPOINTS_CONFIG_MAX_BYTES: u64 = 256 * 1024;
+
+fn read_endpoints_config_capped(path: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::Read as _;
+    let file = crate::tools::open_regular_nofollow(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// legacy `_load_endpoints_config`: best-effort parse; missing, non-regular,
+/// oversized, or malformed file falls back to `{"active": "local", "profiles": {}}` —
 /// the MCP server must never crash because the config is absent.
 pub fn load_endpoints_config(path: &Path) -> EndpointsConfig {
     let mut result = EndpointsConfig::default();
-    let Ok(raw) = std::fs::read_to_string(path) else {
+    let Some(raw) = read_endpoints_config_capped(path, ENDPOINTS_CONFIG_MAX_BYTES) else {
         return result;
     };
     // toml 1.x: documents parse as `toml::Table` (`toml::Value::from_str`
@@ -252,12 +270,11 @@ pub fn resolve_repo_root(env: &dyn Env) -> PathBuf {
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut dir = cwd.clone();
+    let is_regular =
+        |p: PathBuf| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file());
     loop {
-        if dir.join(".mcp.json").is_file()
-            || dir
-                .join("config")
-                .join("claude-mcp-endpoints.toml")
-                .is_file()
+        if is_regular(dir.join(".mcp.json"))
+            || is_regular(dir.join("config").join("claude-mcp-endpoints.toml"))
         {
             return dir;
         }

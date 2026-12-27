@@ -492,9 +492,9 @@ const DIGIT_PAIRS: &[u8; 200] = b"0001020304050607080910111213141516171819\
 /// writer) gives.
 ///
 /// The digits are written left-aligned into a 20-byte stack block, two per
-/// division, and the whole block is appended (a fixed-size copy, no `memcpy`
-/// call) and then cut back to the digit count. O(digits / 2), no allocation
-/// while `out` has 20 bytes of room.
+/// division, and only the exact `&block[..len]` slice is appended so a buffer
+/// with `[len, 20)` bytes of remaining capacity never reallocates spuriously.
+/// O(digits / 2), no allocation while `out` has `len` bytes of room.
 #[inline]
 fn push_u64_digits(out: &mut Vec<u8>, mut n: u64) {
     // `ilog10` of a u64 is at most 19, so `len` is 1 to 20.
@@ -521,9 +521,7 @@ fn push_u64_digits(out: &mut Vec<u8>, mut n: u64) {
     } else {
         block[0] = DIGIT_PAIRS[last * 2 + 1];
     }
-    let start = out.len();
-    out.extend_from_slice(&block);
-    out.truncate(start + len);
+    out.extend_from_slice(&block[..len]);
 }
 
 /// The whole number of paise `value` is exactly the nearest `f64` to, when
@@ -1579,5 +1577,38 @@ mod wave42_tests {
         );
 
         server.join().expect("server");
+    }
+
+    #[test]
+    fn test_wave45_push_u64_digits_exact_len_no_spurious_reallocation() {
+        for n in [
+            0_u64,
+            1,
+            9,
+            10,
+            99,
+            100,
+            9_999,
+            123_456_789,
+            9_999_999_999_999_999_999,
+            u64::MAX,
+        ] {
+            let expected = n.to_string();
+            let mut out = Vec::with_capacity(expected.len());
+            let ptr_before = out.as_ptr();
+            let cap_before = out.capacity();
+            push_u64_digits(&mut out, n);
+            assert_eq!(out, expected.as_bytes());
+            assert_eq!(
+                out.capacity(),
+                cap_before,
+                "exact-capacity buffer must not reallocate for n={n}"
+            );
+            assert_eq!(
+                out.as_ptr(),
+                ptr_before,
+                "buffer pointer must not move for n={n}"
+            );
+        }
     }
 }

@@ -117,6 +117,7 @@ use tracing::{info, warn};
 use tickvault_common::config::{PartitionRetentionConfig, QuestDbConfig};
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::market_hours::SessionDayInfo;
+use tickvault_common::sanitize::capture_rest_error_body;
 
 use super::snapshot_gate::{WalSnapshotVerdict, wait_for_snapshot};
 use super::{
@@ -854,13 +855,35 @@ impl InstrumentTally {
     }
 }
 
+/// Hard ceiling on decompressed bytes scanned by [`tally_gzip_file`] so a
+/// corrupt gzip stream cannot spin or exhaust memory indefinitely.
+const MAX_TALLY_GZIP_DECOMPRESSED_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
 /// Tallies the gzip'd CSV at `path` (the very bytes uploaded). Blocking;
 /// call through `off_worker`. O(bytes).
 fn tally_gzip_file(path: &Path) -> Result<InstrumentTally> {
-    let file = std::fs::File::open(path).context("open export for the instrument tally")?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts
+        .open(path)
+        .context("open export for the instrument tally")?;
+    let meta = file
+        .metadata()
+        .context("stat export for the instrument tally")?;
+    anyhow::ensure!(
+        meta.file_type().is_file(),
+        "refusing to tally non-regular export file {}",
+        path.display()
+    );
     let mut decoder = flate2::read::GzDecoder::new(std::io::BufReader::new(file));
     let mut tally = InstrumentTally::default();
     let mut buf = vec![0u8; 64 * 1024];
+    let mut total_bytes = 0u64;
     loop {
         let n = decoder
             .read(&mut buf)
@@ -868,6 +891,12 @@ fn tally_gzip_file(path: &Path) -> Result<InstrumentTally> {
         if n == 0 {
             break;
         }
+        total_bytes = total_bytes.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        anyhow::ensure!(
+            total_bytes <= MAX_TALLY_GZIP_DECOMPRESSED_BYTES,
+            "export {} decompressed bytes exceeded cap {MAX_TALLY_GZIP_DECOMPRESSED_BYTES}",
+            path.display(),
+        );
         tally.update(&buf[..n]);
     }
     tally.finish();
@@ -1931,7 +1960,12 @@ impl DailyExporter {
         if is_table_absent_response(&body) {
             return Ok(Vec::new());
         }
-        anyhow::ensure!(status.is_success(), "archive audit query returned {status}");
+        anyhow::ensure!(
+            status.is_success()
+                && crate::depth_persistence::questdb_http_200_error_envelope(&body).is_none(),
+            "archive audit query returned {status}: {}",
+            capture_rest_error_body(&body)
+        );
         let rows = parse_archived_rows(&body).context("archive audit rows unreadable")?;
         Ok(rows
             .into_iter()

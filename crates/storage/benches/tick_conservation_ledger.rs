@@ -23,14 +23,20 @@
 
 use std::hint::black_box;
 
+#[path = "../../core/benches/support/batched_tail_gate.rs"]
+mod batched_tail_gate;
 #[path = "../../core/benches/support/tail_gate.rs"]
 mod tail_gate;
 
 use criterion::{Criterion, criterion_group};
 use tickvault_storage::tick_conservation_ledger::{LEDGER_DAY_SLOTS, TickConservationLedger};
+use tickvault_storage::wal_applied_watermark::{DURABILITY_SAMPLE_SPACING_NANOS, DurabilityLag};
 
 /// Budget key in `quality/benchmark-budgets.toml`.
 const BUDGET_KEY: &str = "tick_conservation_ledger";
+/// Budget key in `quality/benchmark-budgets.toml` for WAL durability lag tracking.
+const WAL_DURABILITY_LAG_BUDGET_KEY: &str = "wal_durability_lag";
+const DURABILITY_LAG_NANOS: u64 = 60 * DURABILITY_SAMPLE_SPACING_NANOS;
 const NANOS_PER_DAY: i64 = 86_400 * 1_000_000_000;
 const ROLLOVER_CYCLE: u64 = 1_000;
 /// 2026-10-30 10:00 IST as IST-epoch nanoseconds (IST day 20,756).
@@ -50,6 +56,16 @@ fn append_rollover(ledger: &mut TickConservationLedger, n: u64) {
         ledger.note_row_appended(TS - span);
     }
     ledger.note_row_appended(black_box(TS + step * span));
+}
+
+fn warmed_durability_lag() -> (DurabilityLag, u64) {
+    let mut lag = DurabilityLag::new();
+    for step in 1..=120_u64 {
+        let now = step.saturating_mul(DURABILITY_SAMPLE_SPACING_NANOS);
+        let hwm = step.saturating_mul(10);
+        lag.record(now, hwm, hwm);
+    }
+    (lag, 120)
 }
 
 fn bench_ledger(c: &mut Criterion) {
@@ -73,6 +89,22 @@ fn bench_ledger(c: &mut Criterion) {
     group.finish();
     black_box(ledger.accepted_rows_on(TickConservationLedger::ist_day_of(TS)));
     black_box(rolling);
+}
+
+fn bench_wal_durability_lag(c: &mut Criterion) {
+    let (mut lag, mut step) = warmed_durability_lag();
+    let mut group = c.benchmark_group("wal_durability_lag");
+    group.bench_function("record_and_durable_at", |b| {
+        b.iter(|| {
+            step = step.saturating_add(1);
+            let now = step.saturating_mul(DURABILITY_SAMPLE_SPACING_NANOS);
+            let hwm = step.saturating_mul(10);
+            lag.record(black_box(now), black_box(hwm), black_box(hwm));
+            black_box(lag.durable_at(black_box(now), DURABILITY_LAG_NANOS))
+        });
+    });
+    group.finish();
+    black_box(lag);
 }
 
 fn tail_gate() -> Result<(), String> {
@@ -105,10 +137,26 @@ fn tail_gate() -> Result<(), String> {
     gate.finish()
 }
 
-criterion_group!(benches, bench_ledger);
+fn wal_durability_lag_tail_gate() -> Result<(), String> {
+    let mut gate =
+        batched_tail_gate::BatchedGate::new("wal_durability_lag", WAL_DURABILITY_LAG_BUDGET_KEY)?;
+    let (mut lag, mut step) = warmed_durability_lag();
+    gate.case("record_and_durable_at", 64, 5_000, |_| {
+        step = step.saturating_add(1);
+        let now = step.saturating_mul(DURABILITY_SAMPLE_SPACING_NANOS);
+        let hwm = step.saturating_mul(10);
+        lag.record(black_box(now), black_box(hwm), black_box(hwm));
+        let (ticks, depth) = black_box(lag.durable_at(black_box(now), DURABILITY_LAG_NANOS));
+        ticks > 0 && depth > 0
+    });
+    gate.finish()
+}
+
+criterion_group!(benches, bench_ledger, bench_wal_durability_lag);
 
 fn main() {
     benches();
     Criterion::default().configure_from_args().final_summary();
     tail_gate::run_under_bench("tick_conservation_ledger", tail_gate);
+    batched_tail_gate::run_under_bench("wal_durability_lag", wal_durability_lag_tail_gate);
 }

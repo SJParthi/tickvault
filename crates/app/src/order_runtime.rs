@@ -2669,9 +2669,7 @@ async fn run_order_runtime(
                 close_watch.tick(
                     now_utc.saturating_add(i64::from(IST_UTC_OFFSET_SECONDS)),
                     risk.open_position_count(),
-                    risk.position_keys().filter(|&(id, segment)| {
-                        risk.net_lots_for_in_segment(id, segment) != 0
-                    }),
+                    risk.open_position_keys(),
                 );
                 maybe_publish_safety_state(
                     safety_writer.as_ref(),

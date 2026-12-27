@@ -41,19 +41,26 @@
 use std::hint::black_box;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
+#[path = "../../core/benches/support/batched_tail_gate.rs"]
+mod batched_tail_gate;
 #[path = "../../core/benches/support/tail_gate.rs"]
 mod tail_gate;
 
 use criterion::{Criterion, criterion_group};
+use tickvault_app::depth_first_packet::DepthFirstPacketTracker;
 use tickvault_app::spot_price_store::{
     MAX_TRACKED_INSTRUMENTS, RecordOutcome, SpotPriceStore, ist_day_of,
 };
 use tickvault_common::constants::IST_UTC_OFFSET_SECONDS_I64;
 use tickvault_common::types::ExchangeSegment;
+use tickvault_core::parser::depth::DepthFeedKind;
 
 /// Budget key in `quality/benchmark-budgets.toml`.
 const BUDGET_KEY: &str = "spot_price_store";
+/// Budget key in `quality/benchmark-budgets.toml` for `DepthFirstPacketTracker`.
+const DEPTH_FIRST_PACKET_BUDGET_KEY: &str = "depth_first_packet";
 /// One minute into IST day 20,756 (2026-10-30) as `ist_day_of` counts it:
 /// the store's trading day.
 const T0: u32 = 1_793_298_660;
@@ -291,10 +298,237 @@ fn tail_gate() -> Result<(), String> {
     gate.finish()
 }
 
-criterion_group!(benches, bench_spot_price_store);
+const DEPTH_SUB_NANOS: i64 = 1_793_298_660_000_000_000;
+const DEPTH_ARRIVAL_NANOS: i64 = DEPTH_SUB_NANOS + 5_000_000;
+/// Maximum distinct insert+remove cycles per `DepthFirstPacketTracker` before
+/// replacing it outside the timed region. Keeps `papaya::HashMap` tombstone
+/// occupancy strictly below 13% of its 2,048-slot table (`256 + 1` sentinel <
+/// `512`) so the bench measures steady-state O(1) subscribe+observe latency
+/// rather than synthetic tombstone-storm table rehashes (production does
+/// <= 250 swaps/min).
+const HIT_CYCLE_TRACKER_LIMIT: u64 = 256;
+/// 16 pre-touched trackers (~296 KiB total tables) keep each tracker strictly
+/// under the 512-tombstone rehash trigger (`16 * 256 == 4,096` cycles across
+/// 256 batches of 16 calls).
+const HIT_CYCLE_GATE_CALLS: usize = 16;
+const HIT_CYCLE_GATE_TRACKERS: usize = 16;
+const HIT_CYCLE_GATE_SAMPLES: usize =
+    (HIT_CYCLE_GATE_TRACKERS * (HIT_CYCLE_TRACKER_LIMIT as usize)) / HIT_CYCLE_GATE_CALLS;
+
+fn warmed_hit_tracker(fno_code: u8, probe_keys: u64) -> Result<DepthFirstPacketTracker, String> {
+    let tracker = DepthFirstPacketTracker::new();
+    // Hold one sentinel pending so `observe_at` enters `papaya::HashMap` on
+    // read-only miss probes below, faulting every 4 KiB table page and loading
+    // metadata/slot cache lines into L2/TLB with zero extra tombstones.
+    if !tracker.record_subscribe_at(
+        42_000,
+        ExchangeSegment::NseFno,
+        DepthFeedKind::Twenty,
+        DEPTH_SUB_NANOS,
+        false,
+    ) {
+        return Err("depth_first_packet: failed to seed hit tracker".to_owned());
+    }
+    for step in 0..probe_keys {
+        let key = 50_000 + step;
+        if black_box(tracker.observe_at(
+            black_box(key),
+            fno_code,
+            DepthFeedKind::Twenty,
+            DEPTH_ARRIVAL_NANOS,
+        ))
+        .is_some()
+        {
+            return Err("depth_first_packet: unexpected hit during tracker warm-up".to_owned());
+        }
+    }
+    // Resolve the sentinel to warm `OnceLock<FirstPacketOutcomeCounters>` and
+    // `FirstPacketLatencyBuckets`, leaving `pending_len() == 0` with 1 tombstone.
+    if tracker.observe_at(42_000, fno_code, DepthFeedKind::Twenty, DEPTH_ARRIVAL_NANOS)
+        != Some(5_000_000)
+    {
+        return Err("depth_first_packet: failed to warm up hit tracker".to_owned());
+    }
+    Ok(tracker)
+}
+
+fn bench_depth_first_packet(c: &mut Criterion) {
+    let fno_code = ExchangeSegment::NseFno.binary_code();
+    let idle = DepthFirstPacketTracker::new();
+
+    let miss = DepthFirstPacketTracker::new();
+    assert!(miss.record_subscribe_at(
+        999_999,
+        ExchangeSegment::NseFno,
+        DepthFeedKind::Twenty,
+        DEPTH_SUB_NANOS,
+        false,
+    ));
+
+    let mut group = c.benchmark_group("depth_first_packet");
+
+    let mut n = 0_u64;
+    group.bench_function("observe_idle", |b| {
+        b.iter(|| {
+            n = n.wrapping_add(1);
+            black_box(idle.observe_at(
+                black_box(10_000 + (n & 63)),
+                fno_code,
+                DepthFeedKind::Twenty,
+                DEPTH_ARRIVAL_NANOS,
+            ))
+        });
+    });
+
+    let mut n = 0_u64;
+    group.bench_function("observe_miss", |b| {
+        b.iter(|| {
+            n = n.wrapping_add(1);
+            black_box(miss.observe_at(
+                black_box(10_000 + (n & 63)),
+                fno_code,
+                DepthFeedKind::Twenty,
+                DEPTH_ARRIVAL_NANOS,
+            ))
+        });
+    });
+    assert_eq!(miss.pending_len(), 1);
+
+    group.bench_function("observe_hit_cycle", |b| {
+        b.iter_custom(|iters| {
+            let mut total = Duration::ZERO;
+            let mut left = iters;
+            while left > 0 {
+                let chunk = left.min(HIT_CYCLE_TRACKER_LIMIT);
+                let tracker = warmed_hit_tracker(fno_code, chunk).expect("warmed hit tracker");
+                let start = Instant::now();
+                for step in 0..chunk {
+                    let key = 50_000 + step;
+                    let ok = tracker.record_subscribe_at(
+                        black_box(key),
+                        ExchangeSegment::NseFno,
+                        DepthFeedKind::Twenty,
+                        DEPTH_SUB_NANOS,
+                        false,
+                    );
+                    black_box(ok);
+                    black_box(tracker.observe_at(
+                        black_box(key),
+                        fno_code,
+                        DepthFeedKind::Twenty,
+                        DEPTH_ARRIVAL_NANOS,
+                    ));
+                }
+                total += start.elapsed();
+                assert_eq!(tracker.pending_len(), 0);
+                left -= chunk;
+            }
+            total
+        });
+    });
+
+    group.finish();
+}
+
+fn depth_first_packet_tail_gate() -> Result<(), String> {
+    let fno_code = ExchangeSegment::NseFno.binary_code();
+    let mut gate =
+        batched_tail_gate::BatchedGate::new("depth_first_packet", DEPTH_FIRST_PACKET_BUDGET_KEY)?;
+
+    let idle = DepthFirstPacketTracker::new();
+    gate.case("observe_idle", 64, 5_000, |n| {
+        black_box(idle.observe_at(
+            black_box(10_000 + (n & 63)),
+            fno_code,
+            DepthFeedKind::Twenty,
+            DEPTH_ARRIVAL_NANOS,
+        ))
+        .is_none()
+    });
+
+    let miss = DepthFirstPacketTracker::new();
+    if !miss.record_subscribe_at(
+        999_999,
+        ExchangeSegment::NseFno,
+        DepthFeedKind::Twenty,
+        DEPTH_SUB_NANOS,
+        false,
+    ) {
+        return Err("depth_first_packet: failed to seed miss tracker".to_owned());
+    }
+    gate.case("observe_miss", 64, 5_000, |n| {
+        black_box(miss.observe_at(
+            black_box(10_000 + (n & 63)),
+            fno_code,
+            DepthFeedKind::Twenty,
+            DEPTH_ARRIVAL_NANOS,
+        ))
+        .is_none()
+    });
+    if miss.pending_len() != 1 {
+        return Err("depth_first_packet: observe_miss consumed sentinel pending entry".to_owned());
+    }
+
+    // Warm allocator tcache and seize retirement slabs outside the timed gate.
+    let warmup = warmed_hit_tracker(fno_code, 64)?;
+    for step in 0..64_u64 {
+        let key = 50_000 + step;
+        if !warmup.record_subscribe_at(
+            key,
+            ExchangeSegment::NseFno,
+            DepthFeedKind::Twenty,
+            DEPTH_SUB_NANOS,
+            false,
+        ) || warmup.observe_at(key, fno_code, DepthFeedKind::Twenty, DEPTH_ARRIVAL_NANOS)
+            != Some(5_000_000)
+        {
+            return Err("depth_first_packet: warmup hit cycle failed".to_owned());
+        }
+    }
+    drop(warmup);
+
+    // Pre-warm a compact L2/TLB-resident pool of 8 trackers so no timed batch
+    // pays cold page/TLB faults while every tracker stays within `<= 512` cycles.
+    let mut trackers = Vec::with_capacity(HIT_CYCLE_GATE_TRACKERS);
+    for _ in 0..HIT_CYCLE_GATE_TRACKERS {
+        trackers.push(warmed_hit_tracker(fno_code, HIT_CYCLE_TRACKER_LIMIT)?);
+    }
+    // Reverse so `trackers[0]` is the most recently touched (hot in L1d) when
+    // batch 0 starts, while `trackers[1..]` stay resident in L2/TLB.
+    trackers.reverse();
+    gate.case(
+        "observe_hit_cycle",
+        HIT_CYCLE_GATE_CALLS,
+        HIT_CYCLE_GATE_SAMPLES,
+        |n| {
+            let tracker = &trackers[(n / HIT_CYCLE_TRACKER_LIMIT) as usize];
+            let key = 50_000 + (n % HIT_CYCLE_TRACKER_LIMIT);
+            tracker.record_subscribe_at(
+                black_box(key),
+                ExchangeSegment::NseFno,
+                DepthFeedKind::Twenty,
+                DEPTH_SUB_NANOS,
+                false,
+            ) && black_box(tracker.observe_at(
+                black_box(key),
+                fno_code,
+                DepthFeedKind::Twenty,
+                DEPTH_ARRIVAL_NANOS,
+            )) == Some(5_000_000)
+        },
+    );
+    if trackers.iter().any(|t| t.pending_len() != 0) {
+        return Err("depth_first_packet: observe_hit_cycle left pending entries".to_owned());
+    }
+
+    gate.finish()
+}
+
+criterion_group!(benches, bench_spot_price_store, bench_depth_first_packet);
 
 fn main() {
     benches();
     Criterion::default().configure_from_args().final_summary();
     tail_gate::run_under_bench("spot_price_store", tail_gate);
+    batched_tail_gate::run_under_bench("depth_first_packet", depth_first_packet_tail_gate);
 }

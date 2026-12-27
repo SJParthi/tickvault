@@ -79,7 +79,7 @@ pub(crate) fn installed_session_calendar() -> Option<&'static TradingCalendar> {
 /// Evaluates weekday, regular session `[09:00, 15:45)`, holiday calendar, and
 /// configured Muhurat session from the SAME single `utc_secs` reading. O(1).
 #[must_use]
-fn is_trading_session_with_calendar(
+pub fn is_trading_session_with_calendar(
     calendar: Option<&TradingCalendar>,
     utc_secs: i64,
     force_in_market_hours: bool,
@@ -92,6 +92,14 @@ fn is_trading_session_with_calendar(
     };
     let date = ist.date_naive();
     let sec_of_day = ist_secs_of_day_at(utc_secs);
+    if let Some(cal) = calendar
+        && !force_in_market_hours
+        && cal.own_session_secs(date).is_some()
+    {
+        return cal
+            .special_window_in_force(date, sec_of_day)
+            .is_some_and(|(start, end)| (start..end).contains(&sec_of_day));
+    }
     let calendar_trading_day = calendar.map(|c| c.is_trading_day(date));
     // A weekend is shut unless the calendar lists it as a full market day.
     let in_weekday_session = force_in_market_hours
@@ -330,6 +338,43 @@ fn read_own_session(ist_day: u32) -> Option<(u32, u32)> {
         OWN_SESSION_CACHE.store(packed, std::sync::atomic::Ordering::Relaxed);
     }
     session
+}
+
+/// The last answer of [`own_session_break_on_ist_day`], packed identically to
+/// [`OWN_SESSION_CACHE`].
+static OWN_SESSION_BREAK_CACHE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The break `[from, to)` (IST seconds of day) between the two parts of a drill
+/// day for IST day number `ist_day` (IST epoch seconds / 86,400), by the
+/// installed calendar; `None` on single-part / ordinary days or with no
+/// calendar. O(1): one atomic load on cache hit, zero allocation.
+#[inline]
+#[must_use]
+pub fn own_session_break_on_ist_day(ist_day: u32) -> Option<(u32, u32)> {
+    let held = OWN_SESSION_BREAK_CACHE.load(std::sync::atomic::Ordering::Relaxed);
+    unpack_own_session(held, ist_day).unwrap_or_else(|| {
+        read_own_session_break_with(
+            SESSION_CALENDAR.get().map(Arc::as_ref),
+            &OWN_SESSION_BREAK_CACHE,
+            ist_day,
+        )
+    })
+}
+
+#[cold]
+fn read_own_session_break_with(
+    calendar: Option<&TradingCalendar>,
+    cache: &std::sync::atomic::AtomicU64,
+    ist_day: u32,
+) -> Option<(u32, u32)> {
+    let calendar = calendar?;
+    let midnight = i64::from(ist_day) * i64::from(SECONDS_PER_DAY);
+    let date = chrono::DateTime::from_timestamp(midnight, 0)?.date_naive();
+    let pause = calendar.special_windows(date).and_then(|w| w.pause());
+    if let Some(packed) = pack_own_session(ist_day, pause) {
+        cache.store(packed, std::sync::atomic::Ordering::Relaxed);
+    }
+    pause
 }
 
 /// [`installed_muhurat_session_secs`] over an explicit calendar. Pure, O(1).
@@ -2180,4 +2225,315 @@ fn test_covered_calendar_session_day_weekday_weekend_holiday_muhurat_and_year_bo
             covered_calendar_session_day_with(SESSION_CALENDAR.get().map(Arc::as_ref), probe)
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn test_wave45_shortened_weekday_own_session_parity_and_drill_break_cache() {
+    use crate::config::{MuhuratTradingEntry, TradingConfig};
+    use crate::special_days::{SpecialDayEntry, SpecialDayKind, SpecialSessionsConfig};
+
+    let cfg = TradingConfig {
+        market_open_time: "09:00:00".to_string(),
+        market_close_time: "15:30:00".to_string(),
+        order_cutoff_time: "15:29:00".to_string(),
+        data_collection_start: "09:00:00".to_string(),
+        data_collection_end: "15:30:00".to_string(),
+        timezone: "Asia/Kolkata".to_string(),
+        max_orders_per_second: 10,
+        nse_holidays: vec![],
+        muhurat_trading_dates: vec![
+            // Shortened Friday: 09:15-13:00 IST replaces regular hours.
+            MuhuratTradingEntry {
+                date: "2026-06-19".to_string(),
+                name: "Shortened Friday".to_string(),
+                session_start_ist: "09:15".to_string(),
+                session_end_ist: "13:00".to_string(),
+            },
+            // Two-part Saturday drill: 09:15-10:00 + break 10:00-11:30 + 11:30-12:30.
+            MuhuratTradingEntry {
+                date: "2026-05-16".to_string(),
+                name: "NSE Drill".to_string(),
+                session_start_ist: "09:15".to_string(),
+                session_end_ist: "12:30".to_string(),
+            },
+            // Dual-session Wednesday: regular hours PLUS evening Muhurat 18:00-19:00.
+            MuhuratTradingEntry {
+                date: "2026-06-17".to_string(),
+                name: "Dual-Session Muhurat".to_string(),
+                session_start_ist: "18:00".to_string(),
+                session_end_ist: "19:00".to_string(),
+            },
+        ],
+        nse_mock_trading_dates: vec![],
+    };
+    let special = SpecialSessionsConfig {
+        order_rules_enabled: false,
+        days: vec![SpecialDayEntry {
+            date: "2026-05-16".to_string(),
+            kind: SpecialDayKind::Drill,
+            circular: "NSE/TEST/W45".to_string(),
+            break_start_ist: "10:00".to_string(),
+            break_end_ist: "11:30".to_string(),
+        }],
+        strategy_rules: vec![],
+    };
+    let cal = TradingCalendar::from_config(&cfg)
+        .and_then(|c| c.with_special_days(&special))
+        .expect("calendar");
+
+    let ist_unix = |y, m, d, h, min, s| {
+        chrono::NaiveDate::from_ymd_opt(y, m, d)
+            .expect("date")
+            .and_hms_opt(h, min, s)
+            .expect("hms")
+            .and_utc()
+            .timestamp()
+            - i64::from(IST_UTC_OFFSET_SECONDS)
+    };
+    let ist_day = |y, m, d| {
+        u32::try_from(
+            chrono::NaiveDate::from_ymd_opt(y, m, d)
+                .expect("date")
+                .and_hms_opt(0, 0, 0)
+                .expect("hms")
+                .and_utc()
+                .timestamp()
+                / i64::from(SECONDS_PER_DAY),
+        )
+        .expect("day")
+    };
+
+    // Shortened Friday (2026-06-19, 09:15-13:00): closed before 09:15 and at/after 13:00.
+    assert!(!is_trading_session_with_calendar(
+        Some(&cal),
+        ist_unix(2026, 6, 19, 9, 5, 0),
+        false,
+    ));
+    assert!(is_trading_session_with_calendar(
+        Some(&cal),
+        ist_unix(2026, 6, 19, 10, 0, 0),
+        false,
+    ));
+    assert!(!is_trading_session_with_calendar(
+        Some(&cal),
+        ist_unix(2026, 6, 19, 13, 0, 0),
+        false,
+    ));
+    assert!(!is_trading_session_with_calendar(
+        Some(&cal),
+        ist_unix(2026, 6, 19, 14, 0, 0),
+        false,
+    ));
+    // Force override still forces true on a trading day.
+    assert!(is_trading_session_with_calendar(
+        Some(&cal),
+        ist_unix(2026, 6, 19, 14, 0, 0),
+        true,
+    ));
+    // Post-close secs_until_next_trading_session_open_with sleeps until Monday 09:00 IST (NOT 0).
+    let fri_1400 = ist_unix(2026, 6, 19, 14, 0, 0);
+    let mon_0900 = ist_unix(2026, 6, 22, 9, 0, 0);
+    assert_eq!(
+        secs_until_next_trading_session_open_with(Some(&cal), fri_1400),
+        u64::try_from(mon_0900 - fri_1400).expect("pos")
+    );
+    assert_eq!(
+        secs_until_next_trading_session_open_with(Some(&cal), ist_unix(2026, 6, 19, 10, 0, 0)),
+        0
+    );
+
+    // 2-part drill Saturday (2026-05-16): open in Part 1 & Part 2, closed during break 10:00-11:30.
+    assert!(is_trading_session_with_calendar(
+        Some(&cal),
+        ist_unix(2026, 5, 16, 9, 30, 0),
+        false,
+    ));
+    assert!(!is_trading_session_with_calendar(
+        Some(&cal),
+        ist_unix(2026, 5, 16, 10, 30, 0),
+        false,
+    ));
+    assert!(is_trading_session_with_calendar(
+        Some(&cal),
+        ist_unix(2026, 5, 16, 11, 45, 0),
+        false,
+    ));
+
+    // Dual-session Wednesday (2026-06-17): regular hours AND evening Muhurat are open.
+    assert!(is_trading_session_with_calendar(
+        Some(&cal),
+        ist_unix(2026, 6, 17, 14, 0, 0),
+        false,
+    ));
+    assert!(is_trading_session_with_calendar(
+        Some(&cal),
+        ist_unix(2026, 6, 17, 18, 30, 0),
+        false,
+    ));
+
+    // O(1) drill-break cache helper covers None calendar, overflow day, drill day, and ordinary day.
+    let cache = std::sync::atomic::AtomicU64::new(0);
+    let drill_day = ist_day(2026, 5, 16);
+    let ordinary_day = ist_day(2026, 6, 18);
+    assert_eq!(read_own_session_break_with(None, &cache, drill_day), None);
+    assert_eq!(
+        read_own_session_break_with(Some(&cal), &cache, u32::MAX),
+        None
+    );
+    assert_eq!(
+        read_own_session_break_with(Some(&cal), &cache, drill_day),
+        Some((10 * 3600, 11 * 3600 + 30 * 60))
+    );
+    assert_eq!(
+        unpack_own_session(cache.load(std::sync::atomic::Ordering::Relaxed), drill_day),
+        Some(Some((10 * 3600, 11 * 3600 + 30 * 60)))
+    );
+    assert_eq!(
+        read_own_session_break_with(Some(&cal), &cache, ordinary_day),
+        None
+    );
+    assert_eq!(
+        unpack_own_session(
+            cache.load(std::sync::atomic::Ordering::Relaxed),
+            ordinary_day
+        ),
+        Some(None)
+    );
+    // Exercise public wrapper (miss + cache hit).
+    let expected_break = SESSION_CALENDAR.get().and_then(|c| {
+        c.special_windows(chrono::NaiveDate::from_ymd_opt(2026, 6, 18).expect("date"))
+            .and_then(|w| w.pause())
+    });
+    assert_eq!(own_session_break_on_ist_day(ordinary_day), expected_break);
+    assert_eq!(own_session_break_on_ist_day(ordinary_day), expected_break);
+}
+
+#[cfg(test)]
+#[test]
+fn test_own_session_break_on_ist_day_cache_and_bounds() {
+    use crate::config::{MuhuratTradingEntry, TradingConfig};
+    use crate::special_days::{SpecialDayEntry, SpecialDayKind, SpecialSessionsConfig};
+
+    let cfg = TradingConfig {
+        market_open_time: "09:00:00".to_string(),
+        market_close_time: "15:30:00".to_string(),
+        order_cutoff_time: "15:29:00".to_string(),
+        data_collection_start: "09:00:00".to_string(),
+        data_collection_end: "15:30:00".to_string(),
+        timezone: "Asia/Kolkata".to_string(),
+        max_orders_per_second: 10,
+        nse_holidays: vec![],
+        muhurat_trading_dates: vec![
+            MuhuratTradingEntry {
+                date: "2026-05-16".to_string(),
+                name: "Two-Part Drill".to_string(),
+                session_start_ist: "09:15".to_string(),
+                session_end_ist: "12:30".to_string(),
+            },
+            MuhuratTradingEntry {
+                date: "2026-06-14".to_string(),
+                name: "Single-Part Special".to_string(),
+                session_start_ist: "14:05".to_string(),
+                session_end_ist: "15:40".to_string(),
+            },
+        ],
+        nse_mock_trading_dates: vec![],
+    };
+    let special = SpecialSessionsConfig {
+        order_rules_enabled: false,
+        days: vec![SpecialDayEntry {
+            date: "2026-05-16".to_string(),
+            kind: SpecialDayKind::Drill,
+            circular: "NSE/TEST/BREAK".to_string(),
+            break_start_ist: "10:00".to_string(),
+            break_end_ist: "11:30".to_string(),
+        }],
+        strategy_rules: vec![],
+    };
+    let cal = TradingCalendar::from_config(&cfg)
+        .and_then(|c| c.with_special_days(&special))
+        .expect("calendar");
+
+    let ist_day = |y, m, d| {
+        u32::try_from(
+            chrono::NaiveDate::from_ymd_opt(y, m, d)
+                .expect("date")
+                .and_hms_opt(0, 0, 0)
+                .expect("hms")
+                .and_utc()
+                .timestamp()
+                / i64::from(SECONDS_PER_DAY),
+        )
+        .expect("day")
+    };
+
+    let drill_day = ist_day(2026, 5, 16);
+    let single_part_day = ist_day(2026, 6, 14);
+    let ordinary_day = ist_day(2026, 6, 18);
+    let cache = std::sync::atomic::AtomicU64::new(0);
+
+    // No calendar leaves cache untouched and returns None.
+    assert_eq!(read_own_session_break_with(None, &cache, drill_day), None);
+    assert_eq!(cache.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+    // Out-of-range IST day fails timestamp conversion cleanly and returns None.
+    assert_eq!(
+        read_own_session_break_with(Some(&cal), &cache, u32::MAX),
+        None
+    );
+
+    // 2-part drill day returns and caches its break window [10:00, 11:30).
+    let expected_pause = (10 * 3600, 11 * 3600 + 30 * 60);
+    assert_eq!(
+        read_own_session_break_with(Some(&cal), &cache, drill_day),
+        Some(expected_pause)
+    );
+    let held_drill = cache.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        unpack_own_session(held_drill, drill_day),
+        Some(Some(expected_pause))
+    );
+    assert_eq!(unpack_own_session(held_drill, drill_day + 1), None);
+
+    // Single-part special day (special_windows = Some, pause = None) returns and caches None.
+    assert_eq!(
+        read_own_session_break_with(Some(&cal), &cache, single_part_day),
+        None
+    );
+    assert_eq!(
+        unpack_own_session(
+            cache.load(std::sync::atomic::Ordering::Relaxed),
+            single_part_day
+        ),
+        Some(None)
+    );
+
+    // Ordinary day (special_windows = None) returns and caches None.
+    assert_eq!(
+        read_own_session_break_with(Some(&cal), &cache, ordinary_day),
+        None
+    );
+    assert_eq!(
+        unpack_own_session(
+            cache.load(std::sync::atomic::Ordering::Relaxed),
+            ordinary_day
+        ),
+        Some(None)
+    );
+
+    // Public wrapper matches installed calendar (miss + hit) and handles overflow bounds.
+    assert_eq!(own_session_break_on_ist_day(u32::MAX), None);
+    let installed_expected = SESSION_CALENDAR.get().and_then(|c| {
+        c.special_windows(chrono::NaiveDate::from_ymd_opt(2026, 6, 18).expect("date"))
+            .and_then(|w| w.pause())
+    });
+    assert_eq!(
+        own_session_break_on_ist_day(ordinary_day),
+        installed_expected
+    );
+    assert_eq!(
+        own_session_break_on_ist_day(ordinary_day),
+        installed_expected
+    );
 }

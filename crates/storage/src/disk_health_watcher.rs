@@ -1200,4 +1200,46 @@ mod tests {
         );
         handle.abort();
     }
+
+    #[tokio::test]
+    async fn test_wave45_spawn_spill_disk_health_watcher_valid_and_probe_failed() {
+        let base = std::env::temp_dir().join(format!(
+            "tv-w45-disk-watcher-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("mkdir base");
+
+        // 1. Valid spill directory: tick 0 fires immediately, creates dir, probes
+        //    bytes + inodes, updates heartbeat + fill window + published hours_left.
+        let valid_dir = base.join("spill-ok");
+        let h_ok = spawn_spill_disk_health_watcher(valid_dir.clone());
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !valid_dir.exists() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Let the first spawn_blocking probe finish its Ok arm.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(valid_dir.is_dir(), "watcher must create valid spill dir");
+        assert!(!h_ok.is_finished(), "watcher loop stays alive after tick 0");
+        h_ok.abort();
+
+        // 2. Blocked path (regular file blocking create_dir_all and statvfs):
+        //    exercises both the create_dir_all Err log and DiskHealthOutcome::ProbeFailed.
+        let blocker = base.join("not-a-dir");
+        std::fs::write(&blocker, b"x").expect("write blocker file");
+        let bad_dir = blocker.join("nested-spill");
+        let h_bad = spawn_spill_disk_health_watcher(bad_dir.clone());
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!bad_dir.exists(), "blocked spill dir cannot be created");
+        assert!(
+            !h_bad.is_finished(),
+            "watcher loop survives ProbeFailed without panicking"
+        );
+        h_bad.abort();
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

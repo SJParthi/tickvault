@@ -504,8 +504,24 @@ impl SealDlqWriter {
         let mut first_err: Option<std::io::Error> = None;
         for (day, now_unix_secs) in pending.days.into_iter().flatten() {
             let path = self.dlq_path(now_unix_secs);
-            let outcome = match std::fs::OpenOptions::new().append(true).open(&path) {
-                Ok(file) => file.sync_all(),
+            let mut opts = std::fs::OpenOptions::new();
+            opts.append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            let outcome = match opts.open(&path) {
+                Ok(file) => {
+                    if file.metadata().is_ok_and(|m| m.file_type().is_file()) {
+                        file.sync_all()
+                    } else {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("refusing to sync non-regular seal dlq file {path:?}"),
+                        ))
+                    }
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(err) => Err(err),
             };
@@ -616,16 +632,24 @@ impl SealDlqWriter {
         let path = self.dlq_path(now_unix_secs);
         // Read access too (deep audit DA-14): the last line is checked below.
         // `append` still puts every write at the end, whatever the position.
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).read(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let mut file = opts
             .open(&path)
             .with_context(|| format!("failed to open dlq file {path:?}"))?;
-        let before = file
+        let meta = file
             .metadata()
-            .with_context(|| format!("failed to stat dlq file {path:?}"))?
-            .len();
+            .with_context(|| format!("failed to stat dlq file {path:?}"))?;
+        anyhow::ensure!(
+            meta.file_type().is_file(),
+            "refusing to append seal dlq to non-regular file {path:?}"
+        );
+        let before = meta.len();
         // Inspect the last line BEFORE checking the byte ceiling so a +1 repair
         // newline is accounted for in the ceiling check before any bytes land.
         let last_line = read_unterminated_last_line(&mut file, before)?;
@@ -765,11 +789,27 @@ impl SealDlqWriter {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let path = self.dlq_path(now_unix_secs);
-        if !path.exists() {
-            return Ok(Vec::new());
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
-        let file = std::fs::File::open(&path)
-            .with_context(|| format!("failed to open dlq file {path:?}"))?;
+        let file = match opts.open(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to open dlq file {path:?}"));
+            }
+        };
+        let meta = file
+            .metadata()
+            .with_context(|| format!("failed to stat dlq file {path:?}"))?;
+        anyhow::ensure!(
+            meta.file_type().is_file(),
+            "refusing to read non-regular seal dlq file {path:?}"
+        );
         let mut reader = BufReader::new(file);
         let mut all = Vec::new();
         let mut stale_refused = 0usize;

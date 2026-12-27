@@ -312,6 +312,7 @@ pub const fn ist_day_of(exchange_secs: u32) -> i64 {
 // APPROVED: the same lossless widening, hoisted once so the two day-number
 // helpers cannot disagree about the divisor.
 const SECONDS_PER_DAY_I64: i64 = SECONDS_PER_DAY as i64;
+const NANOS_PER_SEC_I64: i64 = 1_000_000_000;
 
 /// Today's IST day number, from the wall clock.
 fn ist_day_now() -> i64 {
@@ -452,9 +453,13 @@ impl SpotPriceStore {
             self.rejected_value.fetch_add(1, Ordering::Relaxed);
             return RecordOutcome::RejectedValue;
         }
-        let tick_day = ist_day_of(exchange_secs);
+        // Compare against `[day_start, day_end)` directly instead of dividing
+        // `exchange_secs` by `SECONDS_PER_DAY` on every tick.
         let trading_day = self.trading_day.load(Ordering::Acquire);
-        if tick_day < trading_day {
+        let day_start = trading_day.saturating_mul(SECONDS_PER_DAY_I64);
+        let day_end = day_start.saturating_add(SECONDS_PER_DAY_I64);
+        let exch = i64::from(exchange_secs);
+        if exch < day_start {
             self.stale_day.fetch_add(1, Ordering::Relaxed);
             return RecordOutcome::StaleTradingDay;
         }
@@ -463,7 +468,7 @@ impl SpotPriceStore {
         // later-time-wins rule below would then refuse every honest tick for
         // the rest of the session as `OlderThanHeld` — counting the victims
         // and never the cause.
-        if tick_day > trading_day {
+        if exch >= day_end {
             self.future_day.fetch_add(1, Ordering::Relaxed);
             return RecordOutcome::FutureTradingDay;
         }
@@ -471,13 +476,34 @@ impl SpotPriceStore {
         // of the receipt would out-rank every honest tick until the clock
         // caught up. Held at the receipt ceiling instead; every comparison
         // below uses the capped time, so the next honest tick wins within the
-        // skew. One divide and one compare; no allocation.
-        let exchange_secs = match trade_time_ceiling_secs(received_at_nanos) {
-            Some(ceiling) if exchange_secs > ceiling => {
-                self.future_time_capped.fetch_add(1, Ordering::Relaxed);
-                ceiling
+        // skew. Comparing in nanoseconds avoids a 64-bit division on the common
+        // uncapped hot path (`exch <= u32::MAX`, so the product fits in `i64`);
+        // only the cold capped branch calls `trade_time_ceiling_secs`.
+        let exchange_secs = if received_at_nanos > 0 {
+            let min_receipt_nanos =
+                (exch - IST_UTC_OFFSET_SECONDS_I64 - FUTURE_TRADE_TIME_SKEW_SECS)
+                    * NANOS_PER_SEC_I64;
+            if received_at_nanos < min_receipt_nanos {
+                match trade_time_ceiling_secs(received_at_nanos) {
+                    Some(ceiling) if i64::from(ceiling) < day_start => {
+                        // Close the midnight cap bypass: a frame received on an
+                        // earlier IST day (past the skew window) cannot cap a
+                        // today-stamped trade back across midnight into
+                        // yesterday and store a stale-day timestamp.
+                        self.stale_day.fetch_add(1, Ordering::Relaxed);
+                        return RecordOutcome::StaleTradingDay;
+                    }
+                    Some(ceiling) => {
+                        self.future_time_capped.fetch_add(1, Ordering::Relaxed);
+                        ceiling
+                    }
+                    None => exchange_secs,
+                }
+            } else {
+                exchange_secs
             }
-            _ => exchange_secs,
+        } else {
+            exchange_secs
         };
         let word = pack(exchange_secs, last_price.to_bits());
         let pinned = self.prices.pin();
@@ -488,6 +514,12 @@ impl SpotPriceStore {
                 if packed_secs(held) > exchange_secs {
                     self.older_than_held.fetch_add(1, Ordering::Relaxed);
                     return RecordOutcome::OlderThanHeld;
+                }
+                // Read-first repeat-word skip: when both exchange second and
+                // raw `f32` price bits already match, avoid an atomic CAS and
+                // its exclusive cache-line transition.
+                if held == word {
+                    return RecordOutcome::Stored;
                 }
                 match slot.compare_exchange_weak(held, word, Ordering::Relaxed, Ordering::Relaxed) {
                     Ok(_) => return RecordOutcome::Stored,
@@ -580,6 +612,26 @@ impl SpotPriceStore {
                 .get(&(security_id, segment))?
                 .load(Ordering::Relaxed),
         ))
+    }
+
+    /// The latest `(price_paise, exchange_secs)` pair for one instrument,
+    /// decoded from a single atomic word load so callers never observe a torn
+    /// price/timestamp pair across a concurrent `record` or daily reset.
+    ///
+    /// Returns `None` when no recordable price is held today.
+    #[must_use]
+    pub fn latest_paise_and_secs(
+        &self,
+        security_id: u64,
+        segment: ExchangeSegment,
+    ) -> Option<(i64, u32)> {
+        let word = self
+            .prices
+            .pin()
+            .get(&(security_id, segment))?
+            .load(Ordering::Relaxed);
+        let paise = rupees_to_paise(f32_to_f64_clean(packed_price(word)))?;
+        Some((paise, packed_secs(word)))
     }
 
     /// Every price the store holds, in the `(security_id, segment_code)` shape
@@ -1223,6 +1275,73 @@ mod tests {
         assert!(
             rendered.contains(&format!("{FUTURE_TIME_CAPPED_COUNTER} 1")),
             "expected future_time_capped counter == 1:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn test_wave45_latest_paise_and_secs_repeat_word_and_midnight_cap_bypass() {
+        let s = store();
+        let midnight_ist = u32::try_from(DAY * SECONDS_PER_DAY_I64).expect("midnight fits u32");
+
+        // Absent instrument returns None from tear-free pair reader.
+        assert_eq!(s.latest_paise_and_secs(2885, NSE_EQ), None);
+
+        // Midnight cap bypass closure: a frame received on DAY - 1 past the
+        // 5-second skew window (`23:59:54 IST`, ceiling = `midnight_ist - 1`)
+        // carrying a DAY-stamped `exchange_secs` MUST be refused as
+        // `StaleTradingDay`, NEVER stored with yesterday's timestamp.
+        let stale_receipt = receipt_for(midnight_ist - 6);
+        assert_eq!(
+            s.record(2885, NSE_EQ, 1200.0, midnight_ist, stale_receipt),
+            RecordOutcome::StaleTradingDay
+        );
+        assert_eq!(
+            s.record(2885, NSE_EQ, 1200.0, midnight_ist + 300, stale_receipt),
+            RecordOutcome::StaleTradingDay
+        );
+        assert_eq!(s.latest_paise_and_secs(2885, NSE_EQ), None);
+        assert_eq!(s.future_time_capped(), 0);
+        assert_eq!(s.refusals().1, 2);
+
+        // Inside the 5-second skew window right before midnight (`23:59:56 IST`,
+        // ceiling = `midnight_ist + 1` which IS on DAY): honest midnight trade
+        // passes uncapped, and an hour-ahead trade caps cleanly to `midnight_ist + 1`.
+        let near_midnight_receipt = receipt_for(midnight_ist - 4);
+        assert_eq!(
+            s.record(2885, NSE_EQ, 1234.55, midnight_ist, near_midnight_receipt),
+            RecordOutcome::Stored
+        );
+        assert_eq!(
+            s.latest_paise_and_secs(2885, NSE_EQ),
+            Some((123_455, midnight_ist))
+        );
+        assert_eq!(s.future_time_capped(), 0);
+
+        // Repeat-word fast path returns Stored and leaves the exact pair intact.
+        assert_eq!(
+            s.record(2885, NSE_EQ, 1234.55, midnight_ist, near_midnight_receipt),
+            RecordOutcome::Stored
+        );
+        assert_eq!(
+            s.latest_paise_and_secs(2885, NSE_EQ),
+            Some((123_455, midnight_ist))
+        );
+
+        // Hour-ahead trade caps to `midnight_ist + 1` (still on DAY).
+        assert_eq!(
+            s.record(
+                2885,
+                NSE_EQ,
+                1235.00,
+                midnight_ist + 3_600,
+                near_midnight_receipt,
+            ),
+            RecordOutcome::Stored
+        );
+        assert_eq!(s.future_time_capped(), 1);
+        assert_eq!(
+            s.latest_paise_and_secs(2885, NSE_EQ),
+            Some((123_500, midnight_ist + 1))
         );
     }
 }

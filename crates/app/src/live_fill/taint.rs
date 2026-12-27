@@ -392,16 +392,19 @@ impl StreamWatch {
         }
     }
 
-    /// The lower bound of a silence ending at or after `prev_ns`: the newest
-    /// exchange second seen (lagging trades may still be missing) or the last
-    /// receipt second, whichever is earlier, never before the session open. O(1).
-    fn gap_lo(&self, prev_eff_ns: i64) -> i64 {
+    /// The lower bound of a silence ending at or after `prev_eff_ns`: the
+    /// newest exchange second seen (lagging trades may still be missing) or
+    /// the last receipt second, whichever is earlier, never before `open_ns`
+    /// (the active session leg open). O(1).
+    fn gap_lo(&self, prev_eff_ns: i64, open_ns: i64) -> i64 {
         let prev_secs = prev_eff_ns.div_euclid(NANOS_PER_SEC);
-        if self.max_exchange_secs > 0 {
+        let open_secs = open_ns.div_euclid(NANOS_PER_SEC);
+        let raw = if self.max_exchange_secs > 0 {
             prev_secs.min(self.max_exchange_secs)
         } else {
             prev_secs
-        }
+        };
+        raw.max(open_secs)
     }
 
     /// One received tick: taints the stretch a drop or a feed gap could have
@@ -445,11 +448,12 @@ impl StreamWatch {
         if let Some(prev) = self.last_receipt_ns
             && in_session
         {
-            let prev_eff = prev.max(session_open_ns_at(receipt_ist_ns, open_sod));
+            let open_ns = session_open_ns_at(receipt_ist_ns, open_sod);
+            let prev_eff = prev.max(open_ns);
             if receipt_ist_ns.saturating_sub(prev_eff) >= FEED_GAP_NS {
                 // Exchange seconds the gap may have hidden trades in: from the
                 // newest second seen before it to this tick's second.
-                let lo = self.gap_lo(prev_eff);
+                let lo = self.gap_lo(prev_eff, open_ns);
                 let hi = receipt_secs.max(exchange_secs);
                 if self.gap_open_lo.is_some() {
                     // The passes already counted this gap while it lasted.
@@ -552,9 +556,10 @@ impl StreamWatch {
         if let Some(prev) = self.last_receipt_ns
             && in_window_ns(wall_ist_ns, open_sod, feed_watch_close_sod)
         {
-            let prev_eff = prev.max(session_open_ns_at(wall_ist_ns, open_sod));
+            let open_ns = session_open_ns_at(wall_ist_ns, open_sod);
+            let prev_eff = prev.max(open_ns);
             if wall_ist_ns.saturating_sub(prev_eff) >= FEED_GAP_NS {
-                let lo = self.gap_lo(prev_eff);
+                let lo = self.gap_lo(prev_eff, open_ns);
                 if self.gap_open_lo.is_some() {
                     taints.extend(lo, wall_secs.max(lo), TaintReason::FeedGap);
                 } else {
@@ -562,8 +567,11 @@ impl StreamWatch {
                     self.gap_open_lo = Some(lo);
                 }
             }
+        } else {
+            self.gap_open_lo = None;
         }
         let mut stepped = false;
+        let mut stepped_back = false;
         if let Some((pw, pm)) = self.last_pass {
             let dw = wall_ist_ns.saturating_sub(pw);
             let dm = mono_ns.saturating_sub(pm);
@@ -578,7 +586,14 @@ impl StreamWatch {
                     TaintReason::ClockStep,
                 );
                 stepped = true;
+                stepped_back = wall_ist_ns < pw;
             }
+        }
+        if stepped_back {
+            if self.last_receipt_ns.is_some_and(|p| p > wall_ist_ns) {
+                self.last_receipt_ns = Some(wall_ist_ns);
+            }
+            self.gap_open_lo = None;
         }
         self.last_pass = Some((wall_ist_ns, mono_ns));
         stepped
@@ -971,5 +986,80 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_stream_watch_two_part_drill_part2_gap_clamps_lower_bound_to_part2_open() {
+        let part1_open = 9 * 3600 + 15 * 60; // 09:15:00
+        let part2_open = 11 * 3600 + 30 * 60; // 11:30:00
+        let part2_feed_close = 12 * 3600 + 45 * 60; // 12:45:00
+        let last_part1 = DAY + 9 * 3600 + 59 * 60 + 59; // 09:59:59
+        let part2_start = DAY + part2_open; // 11:30:00
+        let part2_gap_end = part2_start + 2; // 11:30:02
+
+        // Path 1: pass detects Part-2 opening silence [11:30:00, 11:30:02] without bleeding to 09:59:59.
+        let mut w_pass = StreamWatch::new();
+        let mut t_pass = TaintRanges::new();
+        w_pass.on_tick_at(
+            0,
+            last_part1,
+            last_part1 * NS,
+            true,
+            part1_open,
+            &mut t_pass,
+        );
+        w_pass.on_pass_in_window(
+            part2_gap_end * NS,
+            0,
+            part2_open,
+            part2_feed_close,
+            &mut t_pass,
+        );
+        assert_eq!(t_pass.taint_of(last_part1, last_part1 + 1), None);
+        assert_eq!(
+            t_pass.taint_of(DAY + 10 * 3600 + 30 * 60, DAY + 10 * 3600 + 31 * 60),
+            None
+        );
+        assert_eq!(t_pass.taint_of(part2_start - 1, part2_start), None);
+        assert_eq!(
+            t_pass.taint_of(part2_start, part2_start + 1),
+            Some(TaintReason::FeedGap)
+        );
+        assert_eq!(
+            t_pass.taint_of(part2_gap_end, part2_gap_end + 1),
+            Some(TaintReason::FeedGap)
+        );
+        assert_eq!(t_pass.taint_of(part2_gap_end + 1, part2_gap_end + 2), None);
+
+        // Path 2: direct Part-2 opening tick after 2s silence also taints [11:30:00, 11:30:02] only.
+        let mut w_tick = StreamWatch::new();
+        let mut t_tick = TaintRanges::new();
+        w_tick.on_tick_at(
+            0,
+            last_part1,
+            last_part1 * NS,
+            true,
+            part1_open,
+            &mut t_tick,
+        );
+        w_tick.on_tick_at(
+            0,
+            part2_gap_end,
+            part2_gap_end * NS,
+            true,
+            part2_open,
+            &mut t_tick,
+        );
+        assert_eq!(t_tick.taint_of(last_part1, last_part1 + 1), None);
+        assert_eq!(t_tick.taint_of(part2_start - 1, part2_start), None);
+        assert_eq!(
+            t_tick.taint_of(part2_start, part2_start + 1),
+            Some(TaintReason::FeedGap)
+        );
+        assert_eq!(
+            t_tick.taint_of(part2_gap_end, part2_gap_end + 1),
+            Some(TaintReason::FeedGap)
+        );
+        assert_eq!(t_tick.taint_of(part2_gap_end + 1, part2_gap_end + 2), None);
     }
 }

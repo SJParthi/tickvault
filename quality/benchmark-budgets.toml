@@ -213,6 +213,13 @@ cas_parser               = 200          # <200ns (0.2us) per packet — matches 
 cas_ilp_encode           = 1000         # <1us per row — matches cas_ilp_encode/stock_row, cas_ilp_encode/index_id_row, cas_ilp_encode/index_name_row (OwnIlpBuffer O(1) encode; DHAT 0 blocks in crates/storage/tests/dhat_tick_row_append.rs).
 hot_path_telemetry       = 250          # <250ns per call — matches hot_path_telemetry/record_stage_nanos, record_stage_nanos_weighted and record_receipt_to_fold_nanos, and their p99 gate (2026-12-24). Measured with the optimised storage crate on a loaded x86 dev VM (load ~24 on 4 cores): median 24-53 ns, per-call p99 59-144 ns with the clock pair.
 log_line_hand_off        = 5000         # <5us per line, p99 and median (NOT the 1us target) — matches log_line/hand_off: one finished line into a lossy log sink (a copy and a send that never waits). Measured on the same loaded VM (2026-12-24): median 0.25-0.61 us, per-call p50 ~80 ns, p99 1.5-1.6 us; the tail is the send waking a sleeping writer thread, a system call. Formatting the line is not in it.
+# Wave 45 (2026-12-27): 6 new O(1) hot-path / cache-line-isolated latency gates (70 -> 76 total keys).
+depth_spill_frame          = 1200       # <1.2us — Wave 45 O(1) 264-byte depth spill frame encode + serial 1-byte-at-a-time CRC-32 gate (crates/storage/benches/depth_row_append.rs; measured median ~799ns, p50 ~762ns)
+wal_durability_lag         = 100        # <100ns — Wave 45 O(1) WAL durability lag atomic sample gate (crates/storage/benches/tick_conservation_ledger.rs; measured median 22ns, p99 20ns)
+frame_ring_poll_only       = 100        # <100ns — Wave 45 O(1) poll-only frame-ring push/pop gate skipping SeqCst fences (crates/core/benches/ws_reader_frame_handle.rs; measured median 33ns, p99 64ns)
+option_chain_store_read    = 150        # <150ns — Wave 45 O(1) lock-free OptionChainStore snapshot read gate (crates/app/benches/option_chain.rs; measured median 111ns, p50 48ns, p99 119ns)
+option_chain_store_publish = 500        # <500ns — Wave 45 O(1) atomic OptionChainStore snapshot publish gate (crates/app/benches/option_chain.rs; measured median 300ns, p50 282ns, p99 988ns)
+depth_first_packet         = 400        # <400ns — Wave 45 O(1) DepthFirstPacketTracker observe/record gate (crates/app/benches/spot_price_store.rs; measured idle 10ns, miss 28ns, hit_cycle median 208ns)
 
 # =============================================================================
 # Per-element counts for BATCH benchmarks (2026-06-02)

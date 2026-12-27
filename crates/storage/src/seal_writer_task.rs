@@ -780,7 +780,9 @@ fn stage_pending_files(dir: &Path) -> Vec<PathBuf> {
 fn sort_by_write_time(files: &mut [PathBuf]) {
     // O(1) EXEMPT: cold directory listing, once per scan or boot
     files.sort_by_cached_key(|path| {
-        let written = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        let written = std::fs::symlink_metadata(path)
+            .and_then(|m| m.modified())
+            .ok();
         (written, path.clone())
     });
 }
@@ -822,6 +824,49 @@ const FREE_PATH_NUMBERED_COPIES: u32 = 10_000;
 
 /// Time-tagged overflow names `free_path` probes before it gives up.
 const FREE_PATH_OVERFLOW_ATTEMPTS: u64 = 64;
+
+/// Maximum byte size accepted when reading `boot-committed.summary` at boot.
+const MAX_BOOT_SUMMARY_READ_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum byte size accepted when reading a staged NDJSON DLQ file whole.
+const MAX_STAGED_DLQ_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum byte size accepted when reading or walking a staged binary spill file.
+const MAX_STAGED_SPILL_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Opens a regular file read-only without following symlinks or blocking on a FIFO.
+fn open_regular_file_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to open non-regular file: {}", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
+/// Reads a regular file safely (`O_NOFOLLOW | O_NONBLOCK`, `is_file()`, bounded byte cap).
+fn read_regular_file_capped(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    let file = open_regular_file_nofollow(path)?;
+    let mut out = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut out)?;
+    if u64::try_from(out.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file {} exceeds read cap {max_bytes}", path.display()),
+        ));
+    }
+    Ok(out)
+}
 
 /// `true` only when no directory entry (including a dangling symlink) occupies `path`.
 fn path_is_free(path: &Path) -> bool {
@@ -880,9 +925,37 @@ fn free_path(dir: &Path, name: &std::ffi::OsStr) -> Option<PathBuf> {
 /// or archiving can never clobber an existing file or dangling symlink
 /// (Wave 44 M2).
 fn rename_to_free_path(src: &Path, dir: &Path, name: &std::ffi::OsStr) -> std::io::Result<PathBuf> {
+    let first_tag = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
+        });
+    rename_to_free_path_with(
+        src,
+        dir,
+        name,
+        FREE_PATH_NUMBERED_COPIES,
+        FREE_PATH_OVERFLOW_ATTEMPTS,
+        first_tag,
+        crate::seal_spill::rename_noreplace,
+    )
+}
+
+/// Inner implementation of [`rename_to_free_path`] parameterized by probe bounds
+/// and atomic rename primitive so tests can deterministically cover collision,
+/// overflow, exhaustion, and I/O error branches.
+fn rename_to_free_path_with(
+    src: &Path,
+    dir: &Path,
+    name: &std::ffi::OsStr,
+    numbered_limit: u32,
+    overflow_attempts: u64,
+    first_tag: u64,
+    rename_fn: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<PathBuf> {
     let base = dir.join(name);
     if path_is_free(&base) {
-        match crate::seal_spill::rename_noreplace(src, &base) {
+        match rename_fn(src, &base) {
             Ok(()) => return Ok(base),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(err) => return Err(err),
@@ -890,24 +963,19 @@ fn rename_to_free_path(src: &Path, dir: &Path, name: &std::ffi::OsStr) -> std::i
     }
     let stem = name.to_string_lossy().into_owned();
     // O(1) EXEMPT: bounded probe of a cold directory, once per staged file
-    for suffix in 1..FREE_PATH_NUMBERED_COPIES {
+    for suffix in 1..numbered_limit {
         let candidate = dir.join(format!("{stem}.{suffix}"));
         if !path_is_free(&candidate) {
             continue;
         }
-        match crate::seal_spill::rename_noreplace(src, &candidate) {
+        match rename_fn(src, &candidate) {
             Ok(()) => return Ok(candidate),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),
         }
     }
-    let first_tag = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
-        });
     // O(1) EXEMPT: bounded probe of a cold directory, once per staged file
-    for offset in 0..FREE_PATH_OVERFLOW_ATTEMPTS {
+    for offset in 0..overflow_attempts {
         let candidate = dir.join(format!(
             "{stem}.overflow.{}",
             first_tag.wrapping_add(offset)
@@ -915,7 +983,7 @@ fn rename_to_free_path(src: &Path, dir: &Path, name: &std::ffi::OsStr) -> std::i
         if !path_is_free(&candidate) {
             continue;
         }
-        match crate::seal_spill::rename_noreplace(src, &candidate) {
+        match rename_fn(src, &candidate) {
             Ok(()) => return Ok(candidate),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),
@@ -944,22 +1012,49 @@ struct SpillWalk {
 /// the caller archived it as fully recovered and its seals were lost.
 ///
 /// O(records), cold.
-fn walk_staged_spill(path: &Path, mut on_seal: impl FnMut(SerializedSeal)) -> Option<SpillWalk> {
-    let Ok(file) = std::fs::File::open(path) else {
+fn walk_staged_spill(path: &Path, on_seal: impl FnMut(SerializedSeal)) -> Option<SpillWalk> {
+    walk_staged_spill_with_cap(path, MAX_STAGED_SPILL_FILE_BYTES, on_seal)
+}
+
+/// Inner implementation of [`walk_staged_spill`] enforcing `O_NOFOLLOW | O_NONBLOCK`,
+/// regular-file validation, and a bounded total byte cap.
+fn walk_staged_spill_with_cap(
+    path: &Path,
+    max_file_bytes: u64,
+    mut on_seal: impl FnMut(SerializedSeal),
+) -> Option<SpillWalk> {
+    let Ok(file) = open_regular_file_nofollow(path) else {
         warn!(?path, "cannot open staged spill file");
         return None;
     };
     let mut reader = BufReader::new(file);
     let mut walk = SpillWalk::default();
+    let mut bytes_walked = 0u64;
+    let record_bytes = u64::try_from(SEAL_SPILL_RECORD_SIZE).unwrap_or(u64::MAX);
     // O(1) EXEMPT: begin — one pass over a staged file, cold
     loop {
         match next_spill_record(&mut reader, path)? {
             None => return Some(walk),
-            Some(SpillRecordRead::Seal(seal)) => on_seal(seal),
-            Some(SpillRecordRead::OtherVersion) => walk.undecodable += 1,
-            Some(SpillRecordRead::ChecksumMismatch) => {
-                walk.undecodable += 1;
-                walk.checksum_refused += 1;
+            Some(record) => {
+                bytes_walked = bytes_walked.saturating_add(record_bytes);
+                if bytes_walked > max_file_bytes {
+                    error!(
+                        code = ErrorCode::AggregatorSeal01IlpFailed.code_str(),
+                        ?path,
+                        bytes_walked,
+                        cap = max_file_bytes,
+                        "seal recovery: staged spill file exceeded bounded read cap"
+                    );
+                    return None;
+                }
+                match record {
+                    SpillRecordRead::Seal(seal) => on_seal(seal),
+                    SpillRecordRead::OtherVersion => walk.undecodable += 1,
+                    SpillRecordRead::ChecksumMismatch => {
+                        walk.undecodable += 1;
+                        walk.checksum_refused += 1;
+                    }
+                }
             }
         }
     }
@@ -1055,7 +1150,7 @@ impl StagedFile {
                     total,
                     undecodable: walk.undecodable,
                     source: StagedSource::Spill {
-                        reader: BufReader::new(std::fs::File::open(path).ok()?),
+                        reader: BufReader::new(open_regular_file_nofollow(path).ok()?),
                         path: path.to_path_buf(),
                         batch: Vec::new(),
                         read_failed: false,
@@ -1128,7 +1223,7 @@ impl StagedFile {
 /// it, so the tear a crash leaves was read as a clean end and never reported.
 fn note_torn_tail(path: &Path) {
     let record = u64::try_from(SEAL_SPILL_RECORD_SIZE).unwrap_or(u64::MAX);
-    let partial = std::fs::metadata(path).map_or(0, |meta| meta.len() % record);
+    let partial = std::fs::symlink_metadata(path).map_or(0, |meta| meta.len() % record);
     if partial == 0 || staged_kind(path) != Some(StagedKind::Spill) {
         return;
     }
@@ -1158,11 +1253,20 @@ fn note_checksum_refused(path: &Path, checksum_refused: usize) {
     }
 }
 
-/// Decodes every NDJSON line in a staged DLQ file with a 64 KiB per-line cap.
+/// Decodes every NDJSON line in a staged DLQ file with a 64 KiB per-line cap
+/// and a bounded total file byte cap.
 /// Returns `(records, undecodable_count)`.
 fn read_staged_dlq(path: &Path) -> Option<(Vec<SerializedSeal>, usize)> {
+    read_staged_dlq_with_cap(path, MAX_STAGED_DLQ_FILE_BYTES)
+}
+
+/// Inner implementation of [`read_staged_dlq`] with explicit total byte cap.
+fn read_staged_dlq_with_cap(
+    path: &Path,
+    max_file_bytes: u64,
+) -> Option<(Vec<SerializedSeal>, usize)> {
     const MAX_STAGED_DLQ_LINE_BYTES: usize = 64 * 1024;
-    let Ok(file) = std::fs::File::open(path) else {
+    let Ok(file) = open_regular_file_nofollow(path) else {
         warn!(?path, "cannot open staged dlq file");
         return None;
     };
@@ -1170,6 +1274,7 @@ fn read_staged_dlq(path: &Path) -> Option<(Vec<SerializedSeal>, usize)> {
     let mut out = Vec::new();
     let mut undecodable = 0usize;
     let mut raw = Vec::new();
+    let mut total_bytes_read = 0u64;
     loop {
         raw.clear();
         let mut overflowed = false;
@@ -1189,6 +1294,18 @@ fn read_staged_dlq(path: &Path) -> Option<(Vec<SerializedSeal>, usize)> {
             };
             if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
                 let take = pos + 1;
+                total_bytes_read =
+                    total_bytes_read.saturating_add(u64::try_from(take).unwrap_or(u64::MAX));
+                if total_bytes_read > max_file_bytes {
+                    error!(
+                        code = ErrorCode::AggregatorSeal01IlpFailed.code_str(),
+                        ?path,
+                        total_bytes_read,
+                        cap = max_file_bytes,
+                        "seal recovery: staged dlq file exceeded bounded read cap"
+                    );
+                    return None;
+                }
                 if !overflowed {
                     if raw.len().saturating_add(take) <= MAX_STAGED_DLQ_LINE_BYTES {
                         raw.extend_from_slice(&buf[..take]);
@@ -1200,6 +1317,18 @@ fn read_staged_dlq(path: &Path) -> Option<(Vec<SerializedSeal>, usize)> {
                 break;
             }
             let len = buf.len();
+            total_bytes_read =
+                total_bytes_read.saturating_add(u64::try_from(len).unwrap_or(u64::MAX));
+            if total_bytes_read > max_file_bytes {
+                error!(
+                    code = ErrorCode::AggregatorSeal01IlpFailed.code_str(),
+                    ?path,
+                    total_bytes_read,
+                    cap = max_file_bytes,
+                    "seal recovery: staged dlq file exceeded bounded read cap"
+                );
+                return None;
+            }
             if !overflowed {
                 if raw.len().saturating_add(len) <= MAX_STAGED_DLQ_LINE_BYTES {
                     raw.extend_from_slice(buf);
@@ -1309,7 +1438,7 @@ pub const SEAL_REFUSED_FILE_RETRY_SECS: u64 = 2 * 24 * 60 * 60;
 /// [`SEAL_REFUSED_FILE_RETRY_SECS`] ago. An unreadable time reads as young, so
 /// the file is kept rather than archived on a guess.
 fn staged_file_is_past_refusal_retry(path: &Path) -> bool {
-    std::fs::metadata(path)
+    std::fs::symlink_metadata(path)
         .and_then(|meta| meta.modified())
         .ok()
         .and_then(|written| std::time::SystemTime::now().duration_since(written).ok())
@@ -1337,8 +1466,18 @@ fn seed_from_boot_summary(
     written: &mut BootWritten,
     outcome: &mut BootDrainOutcome,
 ) {
+    seed_from_boot_summary_with_cap(spill_dir, written, outcome, MAX_BOOT_SUMMARY_READ_BYTES);
+}
+
+/// Inner implementation of [`seed_from_boot_summary`] with explicit byte cap.
+fn seed_from_boot_summary_with_cap(
+    spill_dir: &Path,
+    written: &mut BootWritten,
+    outcome: &mut BootDrainOutcome,
+    max_bytes: u64,
+) {
     let path = spill_dir.join(SEAL_BOOT_SUMMARY_FILE);
-    let bytes = match std::fs::read(&path) {
+    let bytes = match read_regular_file_capped(&path, max_bytes) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
         Err(err) => {
@@ -1416,7 +1555,13 @@ fn persist_boot_summary(spill_dir: &Path, written: &BootWritten, outcome: &mut B
     match result {
         Ok(()) => {
             // The rename is durable once the directory is: best effort.
-            drop(std::fs::File::open(spill_dir).and_then(|dir| dir.sync_all()));
+            if let Err(err) = crate::seal_spill::sync_directory(spill_dir) {
+                tracing::debug!(
+                    ?spill_dir,
+                    ?err,
+                    "seal recovery: best-effort sync of spill dir after boot summary rename"
+                );
+            }
             info!(
                 bars = committed - dropped,
                 "seal recovery: summary of committed copies kept for the next boot"
@@ -1424,7 +1569,13 @@ fn persist_boot_summary(spill_dir: &Path, written: &BootWritten, outcome: &mut B
         }
         Err(err) => {
             outcome.summary_not_persisted += committed - dropped;
-            drop(std::fs::remove_file(&tmp));
+            if let Err(rm_err) = std::fs::remove_file(&tmp) {
+                tracing::debug!(
+                    ?tmp,
+                    ?rm_err,
+                    "seal recovery: best-effort cleanup of boot summary temp file"
+                );
+            }
             error!(
                 code = ErrorCode::AggregatorSeal01IlpFailed.code_str(),
                 ?path,
@@ -2301,18 +2452,22 @@ fn staged_spill_tail(path: &Path, max: usize) -> Vec<SerializedSeal> {
     use std::io::Seek;
     let mut tail = Vec::new();
     let record = u64::try_from(SEAL_SPILL_RECORD_SIZE).unwrap_or(u64::MAX);
-    let max = u64::try_from(max).unwrap_or(u64::MAX);
-    let Ok(mut file) = std::fs::File::open(path) else {
+    let max_u64 = u64::try_from(max).unwrap_or(u64::MAX);
+    let Ok(mut file) = open_regular_file_nofollow(path) else {
         return tail;
     };
     let records = file.metadata().map_or(0, |meta| meta.len() / record);
-    let from = records.saturating_sub(max).saturating_mul(record);
+    let from = records.saturating_sub(max_u64).saturating_mul(record);
     if file.seek(std::io::SeekFrom::Start(from)).is_err() {
         return tail;
     }
     let mut reader = BufReader::new(file);
+    let mut seen = 0usize;
     // O(1) EXEMPT: at most `max` records, once per boot
-    while let Some(Some(read)) = next_spill_record(&mut reader, path) {
+    while seen < max
+        && let Some(Some(read)) = next_spill_record(&mut reader, path)
+    {
+        seen += 1;
         if let SpillRecordRead::Seal(seal) = read {
             tail.push(seal);
         }
@@ -3654,7 +3809,7 @@ impl MidSessionReplay {
         outcome: &mut ReplayOutcome,
     ) -> Option<(usize, bool)> {
         use std::io::Seek;
-        let mut file = std::fs::File::open(path).ok()?;
+        let mut file = open_regular_file_nofollow(path).ok()?;
         file.seek(std::io::SeekFrom::Start(offset)).ok()?;
         let mut reader = BufReader::new(file);
         self.batch.clear();
@@ -8726,5 +8881,307 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn test_wave45_rename_to_free_path_collisions_overflow_and_errors() {
+        let (dir, unused) = temp_pair("w45-rename-free");
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let name = std::ffi::OsStr::new("seals_v4-2026-12-27.bin");
+
+        // 1. Direct free base path succeeds via rename_to_free_path.
+        let src1 = dir.join("src1.bin");
+        std::fs::write(&src1, b"first").expect("write src1");
+        let moved1 = rename_to_free_path(&src1, &dir, name).expect("base move");
+        assert_eq!(moved1, dir.join(name));
+        assert_eq!(std::fs::read(&moved1).expect("read moved1"), b"first");
+
+        // 2. Numbered collision loop skips occupied .1 and picks .2.
+        std::fs::write(dir.join("seals_v4-2026-12-27.bin.1"), b"taken1").expect("occupy .1");
+        let src2 = dir.join("src2.bin");
+        std::fs::write(&src2, b"second").expect("write src2");
+        let moved2 = rename_to_free_path(&src2, &dir, name).expect("numbered move");
+        assert_eq!(moved2, dir.join("seals_v4-2026-12-27.bin.2"));
+        assert_eq!(std::fs::read(&moved2).expect("read moved2"), b"second");
+
+        // 3. Overflow loop when all numbered slots (1..3) are occupied; skips occupied overflow.42.
+        std::fs::write(dir.join("seals_v4-2026-12-27.bin.overflow.42"), b"ov0")
+            .expect("occupy overflow 42");
+        let src3 = dir.join("src3.bin");
+        std::fs::write(&src3, b"third").expect("write src3");
+        let moved3 = rename_to_free_path_with(
+            &src3,
+            &dir,
+            name,
+            3,
+            4,
+            42,
+            crate::seal_spill::rename_noreplace,
+        )
+        .expect("overflow move");
+        assert_eq!(moved3, dir.join("seals_v4-2026-12-27.bin.overflow.43"));
+        assert_eq!(std::fs::read(&moved3).expect("read moved3"), b"third");
+
+        // 4. Exhaustion of base + numbered + overflow returns AlreadyExists.
+        std::fs::write(dir.join("seals_v4-2026-12-27.bin.overflow.44"), b"ov2").expect("ov44");
+        std::fs::write(dir.join("seals_v4-2026-12-27.bin.overflow.45"), b"ov3").expect("ov45");
+        let src4 = dir.join("src4.bin");
+        std::fs::write(&src4, b"fourth").expect("write src4");
+        let exhausted = rename_to_free_path_with(
+            &src4,
+            &dir,
+            name,
+            3,
+            4,
+            42,
+            crate::seal_spill::rename_noreplace,
+        )
+        .expect_err("exhausted slots must fail");
+        assert_eq!(exhausted.kind(), std::io::ErrorKind::AlreadyExists);
+
+        // 5. Simulated AlreadyExists races on base, numbered, and overflow slots.
+        let race_dir = dir.join("race");
+        std::fs::create_dir_all(&race_dir).expect("race dir");
+        let race_src = race_dir.join("src.bin");
+        std::fs::write(&race_src, b"race").expect("write race src");
+        let calls = std::cell::Cell::new(0u32);
+        let race_err = rename_to_free_path_with(&race_src, &race_dir, name, 3, 2, 100, |_, _| {
+            calls.set(calls.get() + 1);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "raced",
+            ))
+        })
+        .expect_err("all races must return AlreadyExists");
+        assert_eq!(race_err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(calls.get(), 5, "base + 2 numbered + 2 overflow");
+
+        // 6. Non-AlreadyExists I/O errors propagate immediately at base, numbered, and overflow.
+        let io_base = rename_to_free_path_with(&race_src, &race_dir, name, 3, 2, 100, |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "base eacces",
+            ))
+        })
+        .expect_err("base IO error");
+        assert_eq!(io_base.kind(), std::io::ErrorKind::PermissionDenied);
+
+        std::fs::write(race_dir.join(name), b"block base").expect("block base");
+        let io_num = rename_to_free_path_with(&race_src, &race_dir, name, 3, 2, 100, |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "num eacces",
+            ))
+        })
+        .expect_err("numbered IO error");
+        assert_eq!(io_num.kind(), std::io::ErrorKind::PermissionDenied);
+
+        std::fs::write(race_dir.join("seals_v4-2026-12-27.bin.1"), b"b1").expect("b1");
+        std::fs::write(race_dir.join("seals_v4-2026-12-27.bin.2"), b"b2").expect("b2");
+        let io_ov = rename_to_free_path_with(&race_src, &race_dir, name, 3, 2, 100, |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "ov eacces",
+            ))
+        })
+        .expect_err("overflow IO error");
+        assert_eq!(io_ov.kind(), std::io::ErrorKind::PermissionDenied);
+
+        cleanup(&dir, &unused);
+    }
+
+    #[test]
+    fn test_wave45_nofollow_nonblock_and_bounded_caps_in_seal_writer_task() {
+        let (dir, unused) = temp_pair("w45-nofollow-caps");
+        std::fs::create_dir_all(&dir).expect("create dir");
+
+        // Regular file open + capped read succeeds within cap and fails above cap.
+        let regular = dir.join("regular.bin");
+        std::fs::write(&regular, b"0123456789").expect("write regular");
+        assert_eq!(
+            read_regular_file_capped(&regular, 10).expect("within cap"),
+            b"0123456789"
+        );
+        let cap_err = read_regular_file_capped(&regular, 9).expect_err("above cap");
+        assert_eq!(cap_err.kind(), std::io::ErrorKind::InvalidData);
+
+        // Directory rejected as non-regular file.
+        let sub = dir.join("subdir");
+        std::fs::create_dir_all(&sub).expect("create subdir");
+        let dir_err = open_regular_file_nofollow(&sub).expect_err("dir must fail");
+        assert_eq!(dir_err.kind(), std::io::ErrorKind::InvalidInput);
+
+        // Spill walk cap rejection & DLQ read cap rejection (both newline and non-newline chunk paths).
+        let spill_path = dir.join("seals_v4-2026-12-27.bin");
+        let rec =
+            SerializedSeal::from(&mk_seal(13, 0, TfIndex::M1, 1_716_000_900, 100.0)).to_bytes();
+        let mut two_recs = Vec::new();
+        two_recs.extend_from_slice(&rec);
+        two_recs.extend_from_slice(&rec);
+        std::fs::write(&spill_path, &two_recs).expect("write two recs");
+        let cap_one = u64::try_from(SEAL_SPILL_RECORD_SIZE).expect("fits");
+        assert!(
+            walk_staged_spill_with_cap(&spill_path, cap_one, |_| {}).is_none(),
+            "spill walk must fail closed when exceeding bounded cap"
+        );
+        assert!(
+            walk_staged_spill_with_cap(&spill_path, cap_one * 2, |_| {}).is_some(),
+            "spill walk succeeds at exact cap"
+        );
+
+        let dlq_nl = dir.join("seals_v4-2026-12-27.ndjson");
+        std::fs::write(&dlq_nl, b"{\"bad\":1}\n{\"bad\":2}\n").expect("write dlq");
+        assert!(read_staged_dlq_with_cap(&dlq_nl, 5).is_none());
+        let dlq_no_nl = dir.join("seals_v4-2026-12-28.ndjson");
+        std::fs::write(&dlq_no_nl, b"{\"bad\":1234567890}").expect("write dlq no nl");
+        assert!(read_staged_dlq_with_cap(&dlq_no_nl, 5).is_none());
+
+        // Boot summary read cap rejection increments summary_refused.
+        std::fs::write(dir.join(SEAL_BOOT_SUMMARY_FILE), vec![0u8; 64]).expect("summary");
+        let mut written = BootWritten::new(16);
+        let mut boot_out = BootDrainOutcome::default();
+        seed_from_boot_summary_with_cap(&dir, &mut written, &mut boot_out, 16);
+        assert_eq!(boot_out.summary_refused, 1);
+
+        // staged_spill_tail respects max bound and missing path.
+        assert_eq!(staged_spill_tail(&spill_path, 1).len(), 1);
+        assert!(staged_spill_tail(&dir.join("missing.bin"), 4).is_empty());
+
+        #[cfg(unix)]
+        {
+            let sym = dir.join("seals_v4-2026-12-27-sym.bin");
+            std::os::unix::fs::symlink(&spill_path, &sym).expect("symlink");
+            assert!(open_regular_file_nofollow(&sym).is_err());
+            assert!(walk_staged_spill(&sym, |_| {}).is_none());
+            assert!(StagedFile::open(&sym).is_none());
+            assert!(staged_spill_tail(&sym, 4).is_empty());
+
+            let sym_dlq = dir.join("seals_v4-2026-12-27-sym.ndjson");
+            std::os::unix::fs::symlink(&dlq_nl, &sym_dlq).expect("symlink dlq");
+            assert!(read_staged_dlq(&sym_dlq).is_none());
+
+            let mut replay = MidSessionReplay::default();
+            let mut ro = ReplayOutcome::default();
+            assert!(replay.read_step(&sym, 0, 4, &mut ro).is_none());
+
+            // FIFO must fail non-blockingly with InvalidInput rather than hanging.
+            let fifo = dir.join("seals_v4-2026-12-27-fifo.bin");
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                &fifo,
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+                0,
+            )
+            .expect("create fifo");
+            let fifo_err = open_regular_file_nofollow(&fifo).expect_err("FIFO must fail");
+            assert_eq!(fifo_err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+
+        cleanup(&dir, &unused);
+    }
+
+    #[test]
+    fn test_wave45_recovery_cold_paths_and_outcome_helpers() {
+        let (dir, dlq_dir) = temp_pair("w45-cold-paths");
+        std::fs::create_dir_all(&dir).expect("create dir");
+        std::fs::create_dir_all(&dlq_dir).expect("create dlq_dir");
+
+        // stage_pending_files on nonexistent dir and blocked replaying path.
+        assert!(stage_pending_files(&dir.join("does-not-exist")).is_empty());
+        let blocked = dir.join("blocked");
+        std::fs::create_dir_all(&blocked).expect("blocked dir");
+        std::fs::write(blocked.join(SEAL_REPLAYING_SUBDIR), b"not-a-dir").expect("block replaying");
+        assert!(stage_pending_files(&blocked).is_empty());
+
+        // stage_live_spill_files when replaying dir cannot be created.
+        let spill_writer =
+            crate::seal_spill::SealSpillWriter::with_spill_dir_for_test(blocked.clone());
+        std::fs::write(blocked.join("seals_v4-2026-12-27.bin"), b"x").expect("live file");
+        assert_eq!(stage_live_spill_files(&spill_writer, &blocked), 0);
+
+        // archive_staged early-return guards on degenerate paths.
+        archive_staged(Path::new("/"), false).expect("root path no-op");
+        archive_staged(Path::new("bare.bin"), false).expect("no root no-op");
+
+        // remove_boot_summary error branch (directory occupies summary path) + persist failure branch.
+        let summary_as_dir = dir.join(SEAL_BOOT_SUMMARY_FILE);
+        std::fs::create_dir_all(&summary_as_dir).expect("summary dir");
+        remove_boot_summary(&dir);
+        assert!(summary_as_dir.is_dir());
+
+        let mut written = BootWritten::new(16);
+        let seal = SerializedSeal::from(&mk_seal(13, 0, TfIndex::M1, 1_716_000_900, 101.0));
+        assert!(written.record(&seal));
+        written.commit_pending();
+        let mut out = BootDrainOutcome::default();
+        persist_boot_summary(&dir, &written, &mut out);
+        assert_eq!(out.summary_not_persisted, 1);
+
+        // keep_copies_fuller_than_dead_letters early returns + unreadable confirmed spill path.
+        keep_copies_fuller_than_dead_letters(Path::new("x.bin"), true, Some(&dlq_dir));
+        keep_copies_fuller_than_dead_letters(Path::new("x.txt"), false, Some(&dlq_dir));
+        let dlq_file = dlq_dir.join("seals_v4-2026-12-27.ndjson");
+        let dlq_rec = SealDlqRecord {
+            format_version: SEAL_SPILL_FORMAT_VERSION,
+            security_id: 13,
+            tf_ordinal: 1,
+            bucket_start_ist_secs: 1_716_000_900,
+            tick_count: 1,
+            open: 101.0,
+            high: 101.0,
+            low: 101.0,
+            close: 101.0,
+            ..SealDlqRecord::default()
+        };
+        std::fs::write(
+            &dlq_file,
+            format!("{}\n", serde_json::to_string(&dlq_rec).expect("json")),
+        )
+        .expect("write dlq");
+        let missing_confirmed = dir
+            .join(SEAL_REPLAYING_SUBDIR)
+            .join("seals_v4-2026-12-27.bin");
+        keep_copies_fuller_than_dead_letters(&missing_confirmed, false, Some(&dlq_dir));
+
+        // Outcome helper methods.
+        assert!(BootDrainOutcome::default().is_clean());
+        assert!(ReplayOutcome::default().is_idle());
+        let mut ro = ReplayOutcome {
+            seals_reingested: 2,
+            ..ReplayOutcome::default()
+        };
+        assert!(!ro.is_idle());
+        assert!(ro.may_continue());
+        ro.absorb(ReplayOutcome {
+            files_staged: 1,
+            records_skipped: 1,
+            files_archived: 1,
+            flush_failed: true,
+            files_parked: 1,
+            files_rewound: 1,
+            seals_reingested: 3,
+        });
+        assert!(!ro.may_continue());
+        assert_eq!(ro.seals_reingested, 5);
+
+        let mut d1 = DrainOutcome {
+            ring_seals_popped: 2,
+            flushed_ok: true,
+            ..DrainOutcome::default()
+        };
+        assert!(!d1.is_idle());
+        assert!(!d1.has_rescues());
+        d1.accumulate(&DrainOutcome {
+            ring_seals_popped: 1,
+            flushed_ok: false,
+            rescued_to_spill: 1,
+            ..DrainOutcome::default()
+        });
+        assert!(!d1.flushed_ok);
+        assert!(d1.has_rescues());
+        assert!(!staged_file_is_past_refusal_retry(&dir.join("missing.bin")));
+
+        cleanup(&dir, &dlq_dir);
     }
 }

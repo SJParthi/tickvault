@@ -11,7 +11,7 @@
 //! by root would stop the app's own log), and a line whose shipper is down
 //! stays only on the box.
 use super::deploy_backup::checked_metadata;
-use chrono::{FixedOffset, SecondsFormat, Utc};
+use chrono::{FixedOffset, NaiveDate, SecondsFormat, Utc};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -22,6 +22,34 @@ pub(super) const LOGS: &str = "opt/tickvault/data/logs/machine";
 /// `app.YYYY-MM-DD-HH`, the names the log shipper reads (`app.2*`).
 pub(super) const APP_LOG: &str = "app.2";
 const CODE: &str = "DEPLOY_RESTORE";
+
+/// Strict validation of an hourly app log filename: exact `app.YYYY-MM-DD-HH`
+/// with a real calendar date (`YYYY` in `2000..=2999`) and hour `00..=23`.
+/// Rejects `.tmp`, `.bak`, traversal, or garbage suffixes like `app.2zzzz`.
+pub(super) fn is_app_log_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.len() != 17 || !name.starts_with(APP_LOG) {
+        return false;
+    }
+    if bytes[8] != b'-' || bytes[11] != b'-' || bytes[14] != b'-' {
+        return false;
+    }
+    let digit_span = |range: std::ops::Range<usize>| {
+        bytes[range.clone()].iter().all(u8::is_ascii_digit) && name.get(range).is_some()
+    };
+    if !(digit_span(4..8) && digit_span(9..11) && digit_span(12..14) && digit_span(15..17)) {
+        return false;
+    }
+    let (Ok(year), Ok(month), Ok(day), Ok(hour)) = (
+        name[4..8].parse::<i32>(),
+        name[9..11].parse::<u32>(),
+        name[12..14].parse::<u32>(),
+        name[15..17].parse::<u32>(),
+    ) else {
+        return false;
+    };
+    hour <= 23 && NaiveDate::from_ymd_opt(year, month, day).is_some()
+}
 
 /// Print a result line and keep it.
 pub(super) fn say(root: &Path, message: &str) {
@@ -34,7 +62,7 @@ fn newest_app_log(root: &Path) -> Option<PathBuf> {
     fs::read_dir(root.join(LOGS))
         .ok()?
         .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-        .filter(|name| name.starts_with(APP_LOG))
+        .filter(|name| is_app_log_name(name))
         .max()
         .map(|name| root.join(LOGS).join(name))
 }
@@ -153,5 +181,42 @@ mod tests {
         use tickvault_app::observability::{APP_LOG_PREFIX, MACHINE_LOGS_DIR};
         assert_eq!(LOGS, format!("opt/tickvault/{MACHINE_LOGS_DIR}"));
         assert_eq!(APP_LOG, format!("{APP_LOG_PREFIX}.2"));
+    }
+
+    #[test]
+    fn test_wave45_is_app_log_name_rejects_malformed_and_suffix_names() {
+        for good in [
+            "app.2026-12-24-00",
+            "app.2026-02-28-23",
+            "app.2024-02-29-12",
+        ] {
+            assert!(is_app_log_name(good), "{good} must be accepted");
+        }
+        for bad in [
+            "app.2026-12-24-16.tmp",
+            "app.2026-12-24-16.bak",
+            "app.2026-12-24-24",
+            "app.2026-02-29-10",
+            "app.2026-13-01-00",
+            "app.2026-12-32-00",
+            "app.2999-99-99-99",
+            "app.2zzzz",
+            "app.1999-12-24-10",
+            "app.2026_12_24_10",
+            "../app.2026-12-24-10",
+            "app.2026-12-24-1",
+        ] {
+            assert!(!is_app_log_name(bad), "{bad} must be rejected");
+        }
+
+        // A lexicographically greater decoy file cannot hijack newest_app_log.
+        let root = root();
+        let logs = root.join(LOGS);
+        fs::write(logs.join("app.2026-12-24-16"), "").unwrap();
+        fs::write(logs.join("app.2026-12-24-16.tmp"), "").unwrap();
+        fs::write(logs.join("app.2zzzz"), "").unwrap();
+        fs::write(logs.join("app.2999-99-99-99"), "").unwrap();
+        assert_eq!(newest_app_log(&root), Some(logs.join("app.2026-12-24-16")));
+        fs::remove_dir_all(root).unwrap();
     }
 }

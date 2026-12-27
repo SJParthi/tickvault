@@ -710,10 +710,11 @@ async fn publish<N: SnsApi>(
 /// own rules then apply).
 pub const MUHURAT_OWN_START_SLACK_MINUTES: i64 = 15;
 
-/// First-attempt start-failure page window for `muhurat_check` (Wave-32
-/// W32-A5-04: widened from 15m to 17m to absorb EventBridge cron jitter at
-/// 15-minute slot boundaries).
-pub const MUHURAT_FIRST_FAILURE_PAGE_WINDOW_MINUTES: i64 = 17;
+/// First-attempt start-failure page window for `muhurat_check` (Wave 45:
+/// tightened from 17m to 14m — strictly below the 15-minute EventBridge cron
+/// cadence so at most ONE slot in `[0, 14m)` can fire an SOS page, eliminating
+/// duplicate SOS pages across consecutive 15-minute invocations).
+pub const MUHURAT_FIRST_FAILURE_PAGE_WINDOW_MINUTES: i64 = 14;
 
 /// What `muhurat_check` does with a box after the Muhurat window, given what
 /// it read. Pure, so every branch is tested without fakes.
@@ -1524,6 +1525,7 @@ failed. I will try again every 5 minutes until the market opens at \
 
 pub struct SdkEc2 {
     client: aws_sdk_ec2::Client,
+    sdk_config: aws_config::SdkConfig,
 }
 
 impl Ec2Api for SdkEc2 {
@@ -1578,7 +1580,7 @@ impl Ec2Api for SdkEc2 {
     }
 
     async fn daily_start_is_off(&self) -> bool {
-        crate::owner_stop::daily_start_is_off().await
+        crate::owner_stop::daily_start_is_off_with_config(&self.sdk_config).await
     }
 }
 
@@ -1659,6 +1661,7 @@ pub async fn handle(event: Value) -> Result<Value, Error> {
     let config = crate::clients::sdk_config().await;
     let ec2 = SdkEc2 {
         client: crate::clients::ec2(&config),
+        sdk_config: config.clone(),
     };
     let ssm = SdkSsm {
         client: crate::clients::ssm(&config),
@@ -3936,10 +3939,10 @@ mod tests {
         // MUHURAT = "2026-11-08@14:05-15:30" -> box_start = 07:35 UTC.
         let box_start = utc(2026, 11, 8, 7, 35);
 
-        // 1) Boundary cron jitter: +15m and +16m59s MUST still page (was missed under 15m).
+        // 1) Inside the 14-minute single-slot SOS window: +0m and +13m59s MUST page.
         for offset in [
-            Duration::minutes(15),
-            Duration::minutes(16) + Duration::seconds(59),
+            Duration::minutes(0),
+            Duration::minutes(13) + Duration::seconds(59),
         ] {
             let ec2 = FakeEc2::new(Some("stopped")).start_raises();
             let sns = FakeSns::default();
@@ -3948,23 +3951,28 @@ mod tests {
             assert_eq!(
                 sns.published.borrow().len(),
                 1,
-                "offset {offset:?} must page within 17m window"
+                "offset {offset:?} must page within 14m single-slot window"
             );
             assert!(sns.published.borrow()[0].subject.contains("Muhurat"));
         }
 
-        // 2) Exact 17m edge and beyond: logs without paging again.
-        for offset in [Duration::minutes(17), Duration::minutes(30)] {
+        // 2) Exact 14m edge, the +15m second cron slot, and beyond: logs without duplicate SOS page.
+        for offset in [
+            Duration::minutes(14),
+            Duration::minutes(15),
+            Duration::minutes(16),
+            Duration::minutes(30),
+        ] {
             let ec2 = FakeEc2::new(Some("stopped")).start_raises();
             let sns = FakeSns::default();
             run_muhurat(MUHURAT, &ec2, &FakeSsm::empty(), &sns, box_start + offset).await;
             assert!(
                 sns.published.borrow().is_empty(),
-                "offset {offset:?} must not re-page"
+                "offset {offset:?} must not fire a duplicate SOS page"
             );
         }
 
-        // 3) CapacityRefusal inside 17m window pages zone-move alert (NOT retry advice).
+        // 3) CapacityRefusal inside 14m window pages zone-move alert (NOT retry advice).
         let cap_ec2 = FakeEc2::new(Some("stopped")).start_raises_with(
             "InsufficientInstanceCapacity: no r8g.large capacity in ap-south-1b",
         );
@@ -3974,7 +3982,7 @@ mod tests {
             &cap_ec2,
             &FakeSsm::empty(),
             &sns,
-            box_start + Duration::minutes(16),
+            box_start + Duration::minutes(13),
         )
         .await;
         assert_eq!(out["mode"], json!("muhurat_check"));
@@ -4006,21 +4014,23 @@ mod tests {
             );
         }
 
-        // 4) CapacityRefusal past 17m still returns typed action/remedy without duplicate page.
-        let cap_ec2_late = FakeEc2::new(Some("stopped"))
-            .start_raises_with("InsufficientInstanceCapacity: still empty");
-        let sns_late = FakeSns::default();
-        let out_late = run_muhurat(
-            MUHURAT,
-            &cap_ec2_late,
-            &FakeSsm::empty(),
-            &sns_late,
-            box_start + Duration::minutes(30),
-        )
-        .await;
-        assert_eq!(out_late["action"], json!("start_refused_no_capacity"));
-        assert_eq!(out_late["remedy"], json!("move_availability_zone"));
-        assert!(sns_late.published.borrow().is_empty());
+        // 4) CapacityRefusal at +15m and +30m still returns typed action/remedy without duplicate page.
+        for late_offset in [Duration::minutes(15), Duration::minutes(30)] {
+            let cap_ec2_late = FakeEc2::new(Some("stopped"))
+                .start_raises_with("InsufficientInstanceCapacity: still empty");
+            let sns_late = FakeSns::default();
+            let out_late = run_muhurat(
+                MUHURAT,
+                &cap_ec2_late,
+                &FakeSsm::empty(),
+                &sns_late,
+                box_start + late_offset,
+            )
+            .await;
+            assert_eq!(out_late["action"], json!("start_refused_no_capacity"));
+            assert_eq!(out_late["remedy"], json!("move_availability_zone"));
+            assert!(sns_late.published.borrow().is_empty());
+        }
 
         // 5) Late evening session rolling past IST midnight: yesterday AfterWindow stops the box.
         let late_raw = "2026-11-08@21:00-22:45"; // box_start 14:30 UTC, box_stop 18:15 UTC (23:45 IST)
@@ -4243,6 +4253,7 @@ mod sdk_loopback_tests {
         (
             SdkEc2 {
                 client: aws_sdk_ec2::Client::new(&config),
+                sdk_config: config.clone(),
             },
             SdkSsm {
                 client: aws_sdk_ssm::Client::new(&config),
@@ -4318,8 +4329,10 @@ mod sdk_loopback_tests {
             reply
         })
         .await;
+        let config = loopback_sdk_config(&endpoint).await;
         let ec2 = SdkEc2 {
-            client: aws_sdk_ec2::Client::new(&loopback_sdk_config(&endpoint).await),
+            client: aws_sdk_ec2::Client::new(&config),
+            sdk_config: config,
         };
         assert_eq!(
             try_self_start(&ec2, "i-0x").await,

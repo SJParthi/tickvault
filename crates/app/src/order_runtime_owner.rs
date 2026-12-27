@@ -160,7 +160,7 @@ fn tell_chain_what_is_held(risk: &RiskEngine, ctx: &RuntimeCtx) -> bool {
         return true;
     };
     let mut all = true;
-    for (security_id, segment) in risk.position_keys() {
+    for (security_id, segment) in risk.open_position_keys() {
         let Some(p) = risk.position_in_segment(security_id, segment) else {
             continue;
         };

@@ -202,7 +202,7 @@ pub(crate) fn note_reset(
         return;
     };
     let open: Vec<Leftover> = risk
-        .position_keys()
+        .open_position_keys()
         .filter_map(|(id, segment)| {
             leftover_of(id, segment, risk.position_in_segment(id, segment)?)
         })
@@ -301,27 +301,76 @@ fn pass_allowed(now_ist_nanos: i64) -> bool {
 }
 
 /// [`pass_allowed`] against an explicit [`TradingCalendar`] (falling back to
-/// the process-installed calendar when `None`). Pure, O(1).
+/// the process-installed calendar when `None`). Respects holidays/weekends
+/// (allowed all day), special/shortened/Muhurat own sessions (including 2-part
+/// drill breaks), and dual-session weekday Muhurat windows. Pure, O(1).
 fn pass_allowed_on(calendar: Option<&TradingCalendar>, now_ist_nanos: i64) -> bool {
+    const PRE_OPEN_LEAD_SECS: i64 = 900;
     let ist_secs = now_ist_nanos.div_euclid(NANOS_PER_SEC);
     let secs = ist_secs.rem_euclid(DAY_SECS);
-    let busy = i64::from(TICK_PERSIST_START_SECS_OF_DAY_IST)
+    let after_close = i64::from(AFTER_CLOSE_WAIT_SECS);
+    let regular_busy = i64::from(TICK_PERSIST_START_SECS_OF_DAY_IST)
         ..i64::from(TICK_PERSIST_END_SECS_OF_DAY_IST + AFTER_CLOSE_WAIT_SECS);
-    if busy.contains(&secs) {
-        return false;
-    }
-    let muhurat = date_of(ist_secs.div_euclid(DAY_SECS)).and_then(|date| {
-        calendar.map_or_else(
-            || tickvault_common::market_hours::installed_muhurat_session_secs(date),
-            |cal| cal.muhurat_session_secs(date),
-        )
-    });
-    if let Some((start, end)) = muhurat {
-        let muhurat_busy = i64::from(start).saturating_sub(900)
-            ..i64::from(end).saturating_add(i64::from(AFTER_CLOSE_WAIT_SECS));
-        if muhurat_busy.contains(&secs) {
+    let blocks_window = |start: u32, end: u32| -> bool {
+        let lo = i64::from(start).saturating_sub(PRE_OPEN_LEAD_SECS);
+        let hi = i64::from(end).saturating_add(after_close);
+        (lo..hi).contains(&secs)
+    };
+    let day_ord = ist_secs.div_euclid(DAY_SECS);
+    if let Some(cal) = calendar
+        && let Some(date) = date_of(day_ord)
+    {
+        if let Some((start, end)) = cal.own_session_secs(date) {
+            if let Some((pf, pt)) = cal.special_windows(date).and_then(|w| w.pause())
+                && start < pf
+                && pf < pt
+                && pt < end
+            {
+                return !blocks_window(start, pf) && !blocks_window(pt, end);
+            }
+            return !blocks_window(start, end);
+        }
+        if !cal.is_trading_day(date) && !cal.is_muhurat_trading_day(date) {
+            return true;
+        }
+        if regular_busy.contains(&secs) {
             return false;
         }
+        if let Some((start, end)) = cal.muhurat_session_secs(date)
+            && blocks_window(start, end)
+        {
+            return false;
+        }
+        return true;
+    }
+    if let Ok(day_u32) = u32::try_from(day_ord)
+        && let Some((start, end)) = tickvault_common::market_hours::own_session_on_ist_day(day_u32)
+    {
+        if let Some((pf, pt)) =
+            tickvault_common::market_hours::own_session_break_on_ist_day(day_u32)
+            && start < pf
+            && pf < pt
+            && pt < end
+        {
+            return !blocks_window(start, pf) && !blocks_window(pt, end);
+        }
+        return !blocks_window(start, end);
+    }
+    if let Some(date) = date_of(day_ord)
+        && tickvault_common::market_hours::installed_calendar_session_day(date)
+            .is_some_and(|info| !info.trading && info.muhurat_end_secs.is_none())
+    {
+        return true;
+    }
+    if regular_busy.contains(&secs) {
+        return false;
+    }
+    if let Some(date) = date_of(day_ord)
+        && let Some((start, end)) =
+            tickvault_common::market_hours::installed_muhurat_session_secs(date)
+        && blocks_window(start, end)
+    {
+        return false;
     }
     true
 }
@@ -1015,5 +1064,168 @@ mod wave42_tests {
         run_pass(&dir, &cfg, &facts, Some(&tx), now_ns, &mut memo).await;
         assert_eq!(facts.lookups.load(Ordering::Relaxed), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_wave45_pass_allowed_on_calendar_aware_holiday_short_weekday_and_drill_break() {
+        use tickvault_common::config::{MuhuratTradingEntry, NseHolidayEntry, TradingConfig};
+        use tickvault_common::special_days::{
+            SpecialDayEntry, SpecialDayKind, SpecialSessionsConfig,
+        };
+
+        let trading = TradingConfig {
+            market_open_time: "09:00:00".to_owned(),
+            market_close_time: "15:30:00".to_owned(),
+            order_cutoff_time: "15:29:00".to_owned(),
+            data_collection_start: "09:00:00".to_owned(),
+            data_collection_end: "16:00:00".to_owned(),
+            timezone: "Asia/Kolkata".to_owned(),
+            max_orders_per_second: 10,
+            nse_holidays: vec![NseHolidayEntry {
+                date: "2026-01-26".to_owned(),
+                name: "Republic Day".to_owned(),
+            }],
+            muhurat_trading_dates: vec![
+                // Shortened Friday 09:15..13:00
+                MuhuratTradingEntry {
+                    date: "2026-06-19".to_owned(),
+                    name: "Short Friday".to_owned(),
+                    session_start_ist: "09:15".to_owned(),
+                    session_end_ist: "13:00".to_owned(),
+                },
+                // 2-part Saturday drill 09:15..12:30 with break 10:00..11:30
+                MuhuratTradingEntry {
+                    date: "2026-06-20".to_owned(),
+                    name: "Saturday Drill".to_owned(),
+                    session_start_ist: "09:15".to_owned(),
+                    session_end_ist: "12:30".to_owned(),
+                },
+            ],
+            nse_mock_trading_dates: vec![],
+        };
+        let special = SpecialSessionsConfig {
+            days: vec![SpecialDayEntry {
+                date: "2026-06-20".to_owned(),
+                kind: SpecialDayKind::Drill,
+                circular: "NSE/TEST/2026".to_owned(),
+                break_start_ist: "10:00".to_owned(),
+                break_end_ist: "11:30".to_owned(),
+            }],
+            ..SpecialSessionsConfig::default()
+        };
+        let cal = TradingCalendar::from_config(&trading)
+            .and_then(|c| c.with_special_days(&special))
+            .expect("calendar");
+        let ns_on = |y: i32, m: u32, d: u32, sod: i64| -> i64 {
+            let date = NaiveDate::from_ymd_opt(y, m, d).expect("date");
+            let ord = date.signed_duration_since(NaiveDate::default()).num_days();
+            (ord * DAY_SECS + sod) * NANOS_PER_SEC
+        };
+
+        // Holiday (Monday 2026-01-26): allowed even at 11:00 IST.
+        assert!(pass_allowed_on(Some(&cal), ns_on(2026, 1, 26, 11 * 3600)));
+        // Quiet Sunday (2026-06-21): allowed at 11:00 IST.
+        assert!(pass_allowed_on(Some(&cal), ns_on(2026, 6, 21, 11 * 3600)));
+
+        // Shortened Friday (09:15..13:00): blocked 09:00..13:05, allowed at 13:05 (13:10).
+        assert!(!pass_allowed_on(Some(&cal), ns_on(2026, 6, 19, 12 * 3600)));
+        assert!(!pass_allowed_on(
+            Some(&cal),
+            ns_on(
+                2026,
+                6,
+                19,
+                13 * 3600 + i64::from(AFTER_CLOSE_WAIT_SECS) - 1
+            )
+        ));
+        assert!(pass_allowed_on(
+            Some(&cal),
+            ns_on(2026, 6, 19, 13 * 3600 + i64::from(AFTER_CLOSE_WAIT_SECS))
+        ));
+
+        // 2-part Saturday drill (09:15..10:00, break 10:00..11:30, 11:30..12:30):
+        // blocked during Part 1 (09:30) and Part 2 (12:00), allowed mid-break (10:45) and after 12:35!
+        assert!(!pass_allowed_on(
+            Some(&cal),
+            ns_on(2026, 6, 20, 9 * 3600 + 30 * 60)
+        ));
+        assert!(pass_allowed_on(
+            Some(&cal),
+            ns_on(2026, 6, 20, 10 * 3600 + 45 * 60)
+        ));
+        assert!(!pass_allowed_on(Some(&cal), ns_on(2026, 6, 20, 12 * 3600)));
+        assert!(pass_allowed_on(
+            Some(&cal),
+            ns_on(
+                2026,
+                6,
+                20,
+                12 * 3600 + 30 * 60 + i64::from(AFTER_CLOSE_WAIT_SECS)
+            )
+        ));
+    }
+
+    #[test]
+    fn test_wave45_pass_allowed_on_unpublished_muhurat_day() {
+        use tickvault_common::config::{MuhuratTradingEntry, NseHolidayEntry, TradingConfig};
+
+        let trading = TradingConfig {
+            market_open_time: "09:00:00".to_owned(),
+            market_close_time: "15:30:00".to_owned(),
+            order_cutoff_time: "15:29:00".to_owned(),
+            data_collection_start: "09:00:00".to_owned(),
+            data_collection_end: "16:00:00".to_owned(),
+            timezone: "Asia/Kolkata".to_owned(),
+            max_orders_per_second: 10,
+            nse_holidays: vec![
+                NseHolidayEntry {
+                    date: "2026-01-26".to_owned(),
+                    name: "Republic Day".to_owned(),
+                },
+                NseHolidayEntry {
+                    date: "2026-11-09".to_owned(),
+                    name: "Diwali Holiday".to_owned(),
+                },
+            ],
+            muhurat_trading_dates: vec![
+                // Unpublished-times Muhurat on a Sunday.
+                MuhuratTradingEntry {
+                    date: "2026-11-08".to_owned(),
+                    name: "Unpublished Sunday Muhurat".to_owned(),
+                    session_start_ist: String::new(),
+                    session_end_ist: String::new(),
+                },
+                // Unpublished-times Muhurat on a weekday holiday.
+                MuhuratTradingEntry {
+                    date: "2026-11-09".to_owned(),
+                    name: "Unpublished Holiday Muhurat".to_owned(),
+                    session_start_ist: String::new(),
+                    session_end_ist: String::new(),
+                },
+            ],
+            nse_mock_trading_dates: vec![],
+        };
+        let cal = TradingCalendar::from_config(&trading).expect("calendar");
+        let ns_on = |y: i32, m: u32, d: u32, sod: i64| -> i64 {
+            let date = NaiveDate::from_ymd_opt(y, m, d).expect("date");
+            let ord = date.signed_duration_since(NaiveDate::default()).num_days();
+            (ord * DAY_SECS + sod) * NANOS_PER_SEC
+        };
+
+        // True holiday & quiet weekend allow passes all day (including 11:00 IST).
+        assert!(pass_allowed_on(Some(&cal), ns_on(2026, 1, 26, 11 * 3600)));
+        assert!(pass_allowed_on(Some(&cal), ns_on(2026, 11, 7, 11 * 3600)));
+
+        // Unpublished-times Muhurat days (weekend OR weekday holiday) must NOT
+        // short-circuit to all-day allow during regular busy hours (11:00 IST),
+        // while still allowing passes well outside regular capture hours.
+        for (y, m, d) in [(2026, 11, 8), (2026, 11, 9)] {
+            assert!(
+                !pass_allowed_on(Some(&cal), ns_on(y, m, d, 11 * 3600)),
+                "{y}-{m:02}-{d:02} unpublished Muhurat must stay blocked during busy hours"
+            );
+            assert!(pass_allowed_on(Some(&cal), ns_on(y, m, d, 8 * 3600)));
+            assert!(pass_allowed_on(Some(&cal), ns_on(y, m, d, 20 * 3600)));
+        }
     }
 }

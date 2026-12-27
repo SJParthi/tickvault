@@ -14,20 +14,6 @@
 # mutants.
 
 exclude_re = [
-    # candle_fold.rs OneMinFoldCell::consume — the `else if minute_start >
-    # self.minute_start_nanos` arm is only reachable when the preceding
-    # `if minute_start == self.minute_start_nanos` arm did NOT match, so on
-    # the reachable domain (minute_start != self.minute_start_nanos) `>` and
-    # `>=` are the same function. Equivalent by unreachable-equality.
-    'replace > with >= in OneMinFoldCell::consume',
-
-    # config.rs effective_main_feed_pool_size — the function body is exactly
-    # `PHASE_0_MAIN_FEED_CONNECTION_COUNT`, which is the constant 1 (AWS-
-    # lifecycle lock, PR #7b). "Replace return value with 1" is therefore a
-    # no-op mutant. CAVEAT: if that constant ever changes from 1, DELETE this
-    # entry (the mutant stops being equivalent).
-    'replace effective_main_feed_pool_size -> usize with 1',
-
     # constants.rs compile-time-only `const _: () = { ... }` assertion block
     # (INDIA VIX / DISPLAY_INDEX_ENTRIES consistency, ~line 992). The block
     # evaluates to `()` at compile time and no runtime code path reads
@@ -65,4 +51,27 @@ exclude_re = [
     # CAVEAT: if `SOD_BITS`, `SECS_PER_DAY`, or the `word`/`windows` bit layout
     # changes so any two packed fields can overlap, DELETE this entry.
     '^crates/common/src/market_halt\.rs:\d+:\d+: replace \| with \^ in HaltSwitch::publish$',
+
+    # Wave 45 (2026-12-27): feed_lag_monitor.rs DailyLagHistogram::record_ms
+    # (line 131) — `if lag_ms > self.max_ms.load(Ordering::Relaxed) {
+    # self.max_ms.fetch_max(lag_ms, Ordering::Relaxed); }` is a read-only
+    # cache-line contention fast path before `fetch_max`. Because `fetch_max`
+    # stores `max(cur, lag_ms)` and its return value is discarded, mutating
+    # `>` to `>=` only executes `fetch_max(m)` when `lag_ms == m`, which stores
+    # `max(m, m) == m` — byte-identical observable state for every input.
+    # Killable mutations (`<`, `==`) remain active.
+    '^crates/core/src/pipeline/feed_lag_monitor\.rs:\d+:\d+: replace > with >= in DailyLagHistogram::record_ms$',
+
+    # Wave 45 (2026-12-27): oms/engine/validation.rs has_sublot_remainder —
+    # shared helper `fn has_sublot_remainder(qty: i64, lot_i64: i64) -> bool {
+    # qty > 0 && qty % lot_i64 != 0 }` covering all 4 algebraically identical
+    # sub-lot remainder checks in validation.rs. Every caller supplies
+    # `lot_i64 = i64::from(order.lot_size.max(1)) >= 1`. The sole `>` in
+    # `has_sublot_remainder` is `qty > 0`; at the only boundary where `>` and
+    # `>=` diverge (`qty == 0`), `0 % lot_i64 == 0` unconditionally forces the
+    # RHS `qty % lot_i64 != 0` to `false`. Thus `qty > 0 && qty % lot_i64 != 0`
+    # and `qty >= 0 && qty % lot_i64 != 0` return the identical boolean for
+    # every `(qty: i64, lot_i64 >= 1)`. Killable mutations (`<`, `==`, `&&`->`||`,
+    # `%`->`/`, `!=`->`==`) remain active.
+    '^crates/trading/src/oms/engine/validation\.rs:\d+:\d+: replace > with >= in has_sublot_remainder$',
 ]

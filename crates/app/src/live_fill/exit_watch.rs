@@ -664,10 +664,27 @@ impl ExitWatch {
     }
 
     /// Starts the round of stream second `sec` (the newest final one).
-    /// `false` when it was already run. O(1).
+    /// `false` when it was already run, except on a backward clock step of at
+    /// least `CLOCK_STEP_BACK_SECS` (5 s), which re-anchors active owed retry
+    /// and stuck timers so exits never stall until the clock catches up. O(slots)
+    /// on a step-back, O(1) otherwise.
     pub(super) fn begin_round(&mut self, sec: i64) -> bool {
+        const CLOCK_STEP_BACK_SECS: i64 = 5;
         if sec <= self.last_plan_sec {
-            return false;
+            if self.last_plan_sec == i64::MIN
+                || self.last_plan_sec.saturating_sub(sec) < CLOCK_STEP_BACK_SECS
+            {
+                return false;
+            }
+            let back = self.last_plan_sec.saturating_sub(sec);
+            for s in &mut self.slots {
+                if s.used
+                    && let Some(o) = s.owed.as_mut()
+                {
+                    o.next_sec = o.next_sec.saturating_sub(back);
+                    o.since_sec = o.since_sec.saturating_sub(back);
+                }
+            }
         }
         self.last_plan_sec = sec;
         self.counters.watched_now = 0;

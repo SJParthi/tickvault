@@ -87,29 +87,25 @@ GH_PR_MERGE_RE="${CMD_PREFIX}gh[[:space:]]+pr[[:space:]]+merge([[:space:];&|)}]|
 GH_PR_CREATE_RE="${CMD_PREFIX}gh[[:space:]]+pr[[:space:]]+create([[:space:];&|)}]|\$)"
 GH_API_RE="${CMD_PREFIX}gh[[:space:]]+api([[:space:];&|)}]|\$)"
 
-if echo "$COMMAND" | grep -qE "$GIT_COMMIT_RE" && echo "$COMMAND" | grep -qE "$GIT_PUSH_RE"; then
-  echo "$INPUT" | "$HOOKS_DIR/pre-commit-gate.sh" || exit 2
-  echo "$INPUT" | "$HOOKS_DIR/pre-push-gate.sh" || exit 2
-  exit 0
+if echo "$COMMAND" | grep -qE "$GIT_COMMIT_RE"; then
+  echo "$INPUT" | "$HOOKS_DIR/pre-commit-gate.sh" || exit $?
+fi
+
+if echo "$COMMAND" | grep -qE "$GIT_PUSH_RE"; then
+  echo "$INPUT" | "$HOOKS_DIR/pre-push-gate.sh" || exit $?
+fi
+
+if echo "$COMMAND" | grep -qE "$GH_PR_CREATE_RE" \
+   || (echo "$COMMAND" | grep -qE "$GH_API_RE" \
+       && (echo "$COMMAND" | grep -qE "$GH_API_PR_GQL_RE" \
+           || (echo "$COMMAND" | grep -qE "$GH_API_PR_URL_RE" && echo "$COMMAND" | grep -qE "$GH_API_WRITE_RE"))); then
+  echo "$INPUT" | "$HOOKS_DIR/pre-pr-gate.sh" || exit $?
 fi
 
 if echo "$COMMAND" | grep -qE "$GH_PR_MERGE_RE" \
    || (echo "$COMMAND" | grep -qE "$GH_API_RE" && echo "$COMMAND" | grep -qE "$GH_API_MERGE_RE"); then
-  echo "$INPUT" | "$HOOKS_DIR/pre-merge-gate.sh"
-  exit $?
-elif echo "$COMMAND" | grep -qE "$GH_PR_CREATE_RE" \
-   || (echo "$COMMAND" | grep -qE "$GH_API_RE" \
-       && (echo "$COMMAND" | grep -qE "$GH_API_PR_GQL_RE" \
-           || (echo "$COMMAND" | grep -qE "$GH_API_PR_URL_RE" && echo "$COMMAND" | grep -qE "$GH_API_WRITE_RE"))); then
-  echo "$INPUT" | "$HOOKS_DIR/pre-pr-gate.sh"
-  exit $?
-elif echo "$COMMAND" | grep -qE "$GIT_PUSH_RE"; then
-  echo "$INPUT" | "$HOOKS_DIR/pre-push-gate.sh"
-  exit $?
-elif echo "$COMMAND" | grep -qE "$GIT_COMMIT_RE"; then
-  echo "$INPUT" | "$HOOKS_DIR/pre-commit-gate.sh"
-  exit $?
+  echo "$INPUT" | "$HOOKS_DIR/pre-merge-gate.sh" || exit $?
 fi
 
-# No gate matched — allow the command
+# All matching gates passed (or no gate matched) — allow the command
 exit 0

@@ -33,6 +33,10 @@ mod rearm;
 /// The exact SetAlarmState reason the heredoc used.
 pub const MARKET_OPEN_STATE_REASON: &str = "market-hours window opened (09:20 IST)";
 
+/// Per-alarm timeout for `SetAlarmState` resets so throttled/hung CloudWatch
+/// resets can never exhaust the 30s Lambda timeout before arming alarms.
+pub const SET_ALARM_STATE_TIMEOUT_SECS: u64 = 3;
+
 /// Instance states that count as "up". Legacy parity: `'pending'` counts —
 /// a late trading-day start must still arm the window (the OK reset +
 /// 5-15 min evaluation absorb the boot).
@@ -352,19 +356,27 @@ pub async fn handle(event: Value) -> Result<Value, Error> {
             let mut reset_failures = 0usize;
             let mut arm_failures = 0usize;
             for name in &alarm_names {
-                if let Err(err) = cw
-                    .set_alarm_state()
-                    .alarm_name(name)
-                    .state_value(aws_sdk_cloudwatch::types::StateValue::Ok)
-                    .state_reason(state_reason)
-                    .send()
-                    .await
+                let reset_timeout = std::time::Duration::from_secs(SET_ALARM_STATE_TIMEOUT_SECS);
+                let reset_err = match tokio::time::timeout(
+                    reset_timeout,
+                    cw.set_alarm_state()
+                        .alarm_name(name)
+                        .state_value(aws_sdk_cloudwatch::types::StateValue::Ok)
+                        .state_reason(state_reason)
+                        .send(),
+                )
+                .await
                 {
+                    Ok(Ok(_)) => None,
+                    Ok(Err(err)) => Some(crate::clients::aws_error_text(&err)),
+                    Err(_) => Some(String::from("SetAlarmState timed out after 3s")),
+                };
+                if let Some(err_text) = reset_err {
                     reset_failures += 1;
                     tracing::error!(
                         code = "LAMBDA-AWS-02",
                         alarm = %name,
-                        error = %crate::clients::aws_error_text(&err),
+                        error = %err_text,
                         "could not pre-reset this alarm to OK before arming. Arming \
                          continues regardless -- the cost is at most one spurious \
                          recovery page for this alarm, and the alternative is an \

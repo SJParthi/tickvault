@@ -150,9 +150,10 @@ impl Sources for LiveSources {
     fn spot(&self, key: ContractKey) -> Option<Spot> {
         let store = self.spots.as_ref()?;
         let segment = ExchangeSegment::from_byte(key.1)?;
+        let (paise, exchange_secs) = store.latest_paise_and_secs(key.0, segment)?;
         Some(Spot {
-            paise: store.latest_paise(key.0, segment)?,
-            trade_ist_secs: i64::from(store.latest_exchange_secs(key.0, segment)?),
+            paise,
+            trade_ist_secs: i64::from(exchange_secs),
         })
     }
 

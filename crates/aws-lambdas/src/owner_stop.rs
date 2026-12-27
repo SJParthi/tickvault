@@ -81,13 +81,14 @@ pub fn owner_stop(raw_param: Option<&str>, now_utc: DateTime<Utc>) -> OwnerStop 
     }
 }
 
-/// `true` only when AWS says the 08:30 start rule is DISABLED. No rule name,
-/// an error or a slow answer is `false`: the schedule counts as on.
-pub async fn daily_start_is_off() -> bool {
+/// `true` only when AWS says the 08:30 start rule is DISABLED, reusing the
+/// caller's shared [`aws_config::SdkConfig`] to avoid duplicate config loads.
+/// No rule name, an error, or a slow answer is `false`: the schedule counts as on.
+pub async fn daily_start_is_off_with_config(config: &aws_config::SdkConfig) -> bool {
     let Ok(rule) = std::env::var(DAILY_START_RULE_ENV) else {
         return false;
     };
-    let client = crate::clients::eventbridge(&crate::clients::sdk_config().await);
+    let client = crate::clients::eventbridge(config);
     let read = client.describe_rule().name(rule).send();
     match tokio::time::timeout(std::time::Duration::from_secs(RULE_READ_TIMEOUT_SECS), read).await {
         Ok(Ok(rule)) => rule.state() == Some(&aws_sdk_eventbridge::types::RuleState::Disabled),
@@ -100,6 +101,16 @@ pub async fn daily_start_is_off() -> bool {
             false
         }
     }
+}
+
+/// `true` only when AWS says the 08:30 start rule is DISABLED. No rule name,
+/// an error or a slow answer is `false`: the schedule counts as on.
+pub async fn daily_start_is_off() -> bool {
+    if std::env::var(DAILY_START_RULE_ENV).is_err() {
+        return false;
+    }
+    let config = crate::clients::sdk_config().await;
+    daily_start_is_off_with_config(&config).await
 }
 
 #[cfg(test)]
@@ -212,6 +223,53 @@ mod tests {
                     let seen = operations(&requests);
                     assert_eq!(seen.len(), calls, "{seen:?}");
                     assert!(seen.iter().all(|op| op == "AWSEvents.DescribeRule"));
+                }
+            });
+    }
+
+    #[test]
+    fn test_daily_start_is_off_with_config_wave45() {
+        let _lock = env_lock();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current-thread fixture runtime")
+            .block_on(async {
+                for (rule, status, body, expected, calls) in [
+                    (
+                        Some("tv-daily-start"),
+                        200,
+                        r#"{"Name":"tv-daily-start","State":"DISABLED"}"#,
+                        true,
+                        1,
+                    ),
+                    (
+                        Some("tv-daily-start"),
+                        200,
+                        r#"{"Name":"tv-daily-start","State":"ENABLED"}"#,
+                        false,
+                        1,
+                    ),
+                    (
+                        Some("tv-daily-start"),
+                        500,
+                        r#"{"__type":"InternalException"}"#,
+                        false,
+                        1,
+                    ),
+                    (None, 200, r#"{"State":"DISABLED"}"#, false, 0),
+                ] {
+                    let (endpoint, requests) =
+                        start_loopback_aws(move |_| LoopbackResponse::json(status, body)).await;
+                    let config = crate::test_support::loopback_sdk_config(&endpoint).await;
+                    let _rule = EnvVarGuard::set(DAILY_START_RULE_ENV, rule);
+                    assert_eq!(
+                        daily_start_is_off_with_config(&config).await,
+                        expected,
+                        "{rule:?} {body}"
+                    );
+                    let seen = operations(&requests);
+                    assert_eq!(seen.len(), calls, "{seen:?}");
                 }
             });
     }

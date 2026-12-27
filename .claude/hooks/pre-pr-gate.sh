@@ -44,11 +44,19 @@ if [ "$IS_GH_API_PR" -gt 0 ]; then
   exit 2
 fi
 
+SCRIPT_HOOKS_DIR="$(cd "$(dirname "$0")" && pwd)"
 CWD=$(echo "$INPUT" | jq -r '.cwd // empty')
 if [ -z "$CWD" ]; then CWD="."; fi
 cd "$CWD" || { echo "  FAIL: Cannot cd to $CWD" >&2; exit 2; }
 
-HOOKS_DIR="$(dirname "$0")"
+REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || true)
+if [ -n "$REPO_ROOT" ] && [ -d "$REPO_ROOT/.claude/hooks" ]; then
+  HOOKS_DIR="$REPO_ROOT/.claude/hooks"
+  cd "$REPO_ROOT" || { echo "  FAIL: Cannot cd to repo root $REPO_ROOT" >&2; exit 2; }
+  CWD="$REPO_ROOT"
+else
+  HOOKS_DIR="$SCRIPT_HOOKS_DIR"
+fi
 STATE_FILE="$HOOKS_DIR/.last-quality-pass"
 FAILED=0
 
@@ -57,21 +65,44 @@ echo "║        PRE-PR QUALITY GATE                    ║" >&2
 echo "╚══════════════════════════════════════════════╝" >&2
 
 # ─────────────────────────────────────────────
-# Extract first + last lines for flag parsing
-# (flags appear before --body heredoc and after its closing delimiter)
+# Strip heredoc bodies & --body/--title values so multiline flags
+# (`-H`, `--head`, `-B`, `--base`) on ANY continuation line are parsed cleanly.
 # ─────────────────────────────────────────────
-CMD_FLAGS=$(echo "$COMMAND" | sed -n '1p; $p' | tr '\n' ' ')
+CMD_FLAGS=""
+HEREDOC_DELIM=""
+HEREDOC_STRIP_TABS=0
+_tab=$'\t'
+_hd_re='<<(-?)[[:space:]]*(\\?|['"'"'"])([A-Za-z0-9_.-]+)['"'"'"]?'
+while IFS= read -r _line; do
+  if [ -n "$HEREDOC_DELIM" ]; then
+    if [ "$_line" = "$HEREDOC_DELIM" ] || { [ "$HEREDOC_STRIP_TABS" -eq 1 ] && [ "${_line#"${_line%%[!$_tab]*}"}" = "$HEREDOC_DELIM" ]; }; then
+      HEREDOC_DELIM=""
+      HEREDOC_STRIP_TABS=0
+    fi
+    continue
+  fi
+  _hd_probe=$(printf '%s\n' "$_line" | sed -E \
+    's/("\$\([^)"]*<<-?[[:space:]]*"[A-Za-z0-9_.-]+"|<<-?[[:space:]]*(\\[A-Za-z0-9_.-]+|"[A-Za-z0-9_.-]+"|'\''[A-Za-z0-9_.-]+'\''))|"([^"\\]|\\.)*"|'\''[^'\'']*'\''/\1 _Q_/g')
+  if [[ "$_hd_probe" =~ $_hd_re ]]; then
+    [ "${BASH_REMATCH[1]}" = "-" ] && HEREDOC_STRIP_TABS=1 || HEREDOC_STRIP_TABS=0
+    HEREDOC_DELIM="${BASH_REMATCH[3]}"
+    _line="${_hd_probe%%<<*}"
+  fi
+  CMD_FLAGS="${CMD_FLAGS} ${_line}"
+done <<< "$COMMAND"
+CMD_FLAGS_CLEAN=$(printf '%s\n' "$CMD_FLAGS" | sed -E \
+  -e 's/(^|[[:space:]])(--body|--title)(=([^[:space:]"'\''\\]|"([^"\\]|\\.)*"|'\''[^'\'']*'\''|\\.)*|[[:space:]]+("([^"\\]|\\.)*"|'\''[^'\'']*'\''|([^[:space:]"'\''\\]|\\.)+))|(^|[[:space:]])(-b|-t)([[:space:]]*("([^"\\]|\\.)*"|'\''[^'\'']*'\''|([^[:space:]"'\''\\]|\\.)+))/ /g')
 
 # ─────────────────────────────────────────────
-# Detect --head and --base from command flags only
+# Detect -H/--head and -B/--base from command flags only
 # ─────────────────────────────────────────────
 CURRENT_BRANCH=$(git branch --show-current 2>/dev/null)
 HEAD_BRANCH="$CURRENT_BRANCH"
-HEAD_FROM_CMD=$(echo "$CMD_FLAGS" | grep -oE '\-\-head[[:space:]]+([a-zA-Z0-9_/-]+)' | head -1 | awk '{print $2}')
+HEAD_FROM_CMD=$(printf '%s\n' "$CMD_FLAGS_CLEAN" | grep -oE '(^|[[:space:]])(--head(=|[[:space:]]+)|-H[[:space:]]*)["'\'']?[A-Za-z0-9_./:-]+["'\'']?' | head -1 | sed -E 's/^[[:space:]]*(--head(=|[[:space:]]+)|-H[[:space:]]*)//; s/^["'\'']//; s/["'\'']$//' || true)
 if [ -n "$HEAD_FROM_CMD" ]; then
   HEAD_BRANCH="$HEAD_FROM_CMD"
 fi
-BASE_FROM_CMD_G1=$(echo "$CMD_FLAGS" | grep -oE '\-\-base[[:space:]]+([a-zA-Z0-9_/-]+)' | head -1 | awk '{print $2}')
+BASE_FROM_CMD=$(printf '%s\n' "$CMD_FLAGS_CLEAN" | grep -oE '(^|[[:space:]])(--base(=|[[:space:]]+)|-B[[:space:]]*)["'\'']?[A-Za-z0-9_./:-]+["'\'']?' | head -1 | sed -E 's/^[[:space:]]*(--base(=|[[:space:]]+)|-B[[:space:]]*)//; s/^["'\'']//; s/["'\'']$//' || true)
 
 # ─────────────────────────────────────────────
 # GATE 1: Branch check — can't PR from main
@@ -237,9 +268,8 @@ fi
 # ─────────────────────────────────────────────
 echo "  Checking commit message format..." >&2
 
-# Determine base branch from the PR command flags (--base flag) or default to main
+# Determine base branch from the PR command flags (-B/--base flag) or default to main
 BASE_BRANCH="main"
-BASE_FROM_CMD=$(echo "$CMD_FLAGS" | grep -oE '\-\-base[[:space:]]+[a-zA-Z0-9_/-]+' | head -1 | awk '{print $2}')
 if [ -n "$BASE_FROM_CMD" ]; then
   BASE_BRANCH="$BASE_FROM_CMD"
 fi

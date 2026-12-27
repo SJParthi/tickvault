@@ -33,7 +33,7 @@ use tickvault_common::moneyness::OptionLeg;
 use tickvault_common::option_chain::greeks::PriceFrom;
 use tickvault_common::option_chain::pcr::{DayPoint, Pcr, QUIET_AFTER_SECS};
 use tickvault_common::option_chain::{
-    ChainGroup, ChainRow, ChainSnapshot, OpenInterest, Unknown, latest_option_chain,
+    ChainGroup, ChainRow, ChainSnapshot, OpenInterest, Unknown, latest_option_chain_with_day,
 };
 
 use super::fno_ban::{FnoBanView, load_ban_view};
@@ -787,8 +787,9 @@ struct SnapshotEntry {
     /// Exact snapshot allocation identity (`Weak::upgrade` + `Arc::ptr_eq`,
     /// matching `flow_page.rs`), immune to ABA reuse and equal `built_ist_ns`.
     snapshot: Weak<ChainSnapshot>,
-    /// Monotonic observation sequence (independent of wall-clock `built_ist_ns`,
-    /// so backward NTP steps never break caching).
+    /// Publisher-owned monotonic sequence (`publish_seq` from
+    /// [`latest_option_chain_with_day`]), independent of wall-clock
+    /// `built_ist_ns` and reader arrival order.
     seq: u64,
 }
 
@@ -797,7 +798,7 @@ struct DrawnPagesInner {
     latest_snapshot: Weak<ChainSnapshot>,
     latest_seq: u64,
     pages: Vec<DrawnPage>,
-    /// Snapshot identity and monotonic sequence paired 1:1 with `pages[i]`.
+    /// Snapshot identity and publisher sequence paired 1:1 with `pages[i]`.
     snapshots: Vec<SnapshotEntry>,
 }
 
@@ -845,76 +846,67 @@ impl DrawnPages {
         }
     }
 
-    fn assign_seq_locked(inner: &mut DrawnPagesInner, snapshot: &Arc<ChainSnapshot>) -> u64 {
-        if inner
-            .latest_snapshot
-            .upgrade()
-            .is_some_and(|alive| Arc::ptr_eq(&alive, snapshot))
-        {
-            return inner.latest_seq;
-        }
-        if let Some(entry) = inner.snapshots.iter().find(|s| {
-            s.snapshot
-                .upgrade()
-                .is_some_and(|alive| Arc::ptr_eq(&alive, snapshot))
-        }) {
-            return entry.seq;
-        }
-        inner.latest_seq = inner.latest_seq.saturating_add(1);
-        inner.latest_snapshot = Arc::downgrade(snapshot);
-        inner.latest_seq
-    }
-
     fn get_for_snapshot(
         &self,
         name: &str,
         expiry_ymd: u32,
         snapshot: &Arc<ChainSnapshot>,
+        publish_seq: u64,
         now: Instant,
         generation: u64,
-    ) -> (Option<Arc<str>>, u64) {
+    ) -> Option<Arc<str>> {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         self.shed_locked(&mut inner, generation);
-        let seq = Self::assign_seq_locked(&mut inner, snapshot);
-        let body = inner
+        // Reject unsequenced or stale snapshots without mutating `latest_seq`
+        // so delayed older requests never lock out newer snapshot caching.
+        if publish_seq == 0 || publish_seq < inner.latest_seq {
+            return None;
+        }
+        if publish_seq > inner.latest_seq {
+            inner.latest_seq = publish_seq;
+            inner.latest_snapshot = Arc::downgrade(snapshot);
+            return None;
+        }
+        inner
             .pages
             .iter()
             .zip(inner.snapshots.iter())
             .find(|(p, s)| {
                 p.expiry_ymd == expiry_ymd
                     && *p.name == *name
+                    && s.seq == publish_seq
                     && s.snapshot
                         .upgrade()
                         .is_some_and(|alive| Arc::ptr_eq(&alive, snapshot))
             })
             .filter(|(p, _)| now.saturating_duration_since(p.drawn) < PAGE_KEPT_FOR)
-            .map(|(p, _)| Arc::clone(&p.body));
-        (body, seq)
+            .map(|(p, _)| Arc::clone(&p.body))
     }
 
     fn put_locked(
         inner: &mut DrawnPagesInner,
         page: DrawnPage,
         snapshot: &Arc<ChainSnapshot>,
-        seq: u64,
+        publish_seq: u64,
     ) {
-        // Never allow an out-of-order late render from an older snapshot
-        // sequence to replace or co-exist behind a newer snapshot.
-        if seq < inner.latest_seq {
+        // Never allow an unsequenced or out-of-order late render from an older
+        // publisher sequence to replace, co-exist behind, or mutate `latest_seq`.
+        if publish_seq == 0 || publish_seq < inner.latest_seq {
             return;
         }
-        if seq > inner.latest_seq {
-            inner.latest_seq = seq;
+        if publish_seq > inner.latest_seq {
+            inner.latest_seq = publish_seq;
             inner.latest_snapshot = Arc::downgrade(snapshot);
-        } else if !inner
-            .latest_snapshot
-            .upgrade()
-            .is_some_and(|alive| Arc::ptr_eq(&alive, snapshot))
-        {
-            inner.latest_seq = inner.latest_seq.saturating_add(1);
+        } else {
+            if inner
+                .latest_snapshot
+                .upgrade()
+                .is_some_and(|alive| !Arc::ptr_eq(&alive, snapshot))
+            {
+                return;
+            }
             inner.latest_snapshot = Arc::downgrade(snapshot);
         }
-        let effective_seq = inner.latest_seq;
         let mut idx = 0usize;
         while idx < inner.pages.len() {
             let fresh =
@@ -922,8 +914,8 @@ impl DrawnPages {
             let alive = inner.snapshots[idx].snapshot.upgrade().is_some();
             let same_key_and_older_or_eq = inner.pages[idx].expiry_ymd == page.expiry_ymd
                 && inner.pages[idx].name == page.name
-                && inner.snapshots[idx].seq <= effective_seq;
-            let superseded_snapshot = inner.snapshots[idx].seq < effective_seq;
+                && inner.snapshots[idx].seq <= publish_seq;
+            let superseded_snapshot = inner.snapshots[idx].seq < publish_seq;
             if fresh && alive && !same_key_and_older_or_eq && !superseded_snapshot {
                 idx += 1;
             } else {
@@ -935,7 +927,7 @@ impl DrawnPages {
             inner.pages.push(page);
             inner.snapshots.push(SnapshotEntry {
                 snapshot: Arc::downgrade(snapshot),
-                seq: effective_seq,
+                seq: publish_seq,
             });
         }
     }
@@ -944,7 +936,7 @@ impl DrawnPages {
         &self,
         page: DrawnPage,
         snapshot: &Arc<ChainSnapshot>,
-        seq: u64,
+        publish_seq: u64,
         generation: u64,
     ) {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -952,7 +944,7 @@ impl DrawnPages {
         if generation < inner.shed_seen {
             return;
         }
-        Self::put_locked(&mut inner, page, snapshot, seq);
+        Self::put_locked(&mut inner, page, snapshot, publish_seq);
     }
 
     #[cfg(test)]
@@ -985,22 +977,27 @@ impl DrawnPages {
             name,
             expiry_ymd,
             Self::test_sentinel_snapshot(),
+            1,
             now,
             generation,
         )
-        .0
     }
 
     #[cfg(test)]
     fn put_at(&self, page: DrawnPage, generation: u64) {
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        self.shed_locked(&mut inner, generation);
-        if generation < inner.shed_seen {
-            return;
-        }
-        let snap = Self::test_sentinel_snapshot();
-        let seq = Self::assign_seq_locked(&mut inner, snap);
-        Self::put_locked(&mut inner, page, snap, seq);
+        self.put_for_snapshot(page, Self::test_sentinel_snapshot(), 1, generation);
+    }
+}
+
+fn rendered_page_or_unavailable(title: &str, rendered: Option<Arc<str>>) -> Response {
+    match rendered {
+        Some(body) => plain_page(StatusCode::OK, title, REFRESH_SECS, &body),
+        None => plain_page(
+            StatusCode::SERVICE_UNAVAILABLE,
+            title,
+            REFRESH_SECS,
+            "<p class=\"look\">This page could not be drawn in time. It tries again by itself.</p>",
+        ),
     }
 }
 
@@ -1011,69 +1008,61 @@ async fn page_of(
     name: Arc<str>,
     expiry_ymd: u32,
     snapshot: Arc<ChainSnapshot>,
+    publish_seq: u64,
     draw: impl FnOnce(&ChainSnapshot, &FnoBanView, i64) -> String + Send + 'static,
 ) -> Response {
     let generation = tickvault_storage::memory_watchdog::shed_generation();
-    let is_current = latest_option_chain().is_some_and(|latest| Arc::ptr_eq(&latest, &snapshot));
-    let (cached, maybe_seq) = if is_current {
-        let (body, seq) =
-            DRAWN.get_for_snapshot(&name, expiry_ymd, &snapshot, Instant::now(), generation);
-        (body, Some(seq))
-    } else {
-        (None, None)
-    };
-    let body = match cached {
-        Some(body) => Ok(body),
-        None => {
-            tokio::task::spawn_blocking(move || {
-                let gen_now = tickvault_storage::memory_watchdog::shed_generation();
-                let now = now_ist_ns();
-                let today = chrono::DateTime::from_timestamp(now.div_euclid(NANOS_PER_SEC), 0)
-                    .unwrap_or_default()
-                    .date_naive();
-                let ban = load_ban_view(FilePath::new(FNO_UNDERLYING_ARTIFACT_DIR), today);
-                let body: Arc<str> = Arc::from(draw(&snapshot, &ban, now));
-                let put_gen = tickvault_storage::memory_watchdog::shed_generation();
-                if put_gen > gen_now {
-                    DRAWN.shed_if_signalled(put_gen);
-                } else if let Some(seq) = maybe_seq
-                    && latest_option_chain().is_some_and(|latest| Arc::ptr_eq(&latest, &snapshot))
-                {
-                    DRAWN.put_for_snapshot(
-                        DrawnPage {
-                            name,
-                            expiry_ymd,
-                            drawn: Instant::now(),
-                            body: Arc::clone(&body),
-                        },
-                        &snapshot,
-                        seq,
-                        put_gen,
-                    );
-                }
-                body
-            })
-            .await
-        }
-    };
-    match body {
-        Ok(body) => plain_page(StatusCode::OK, title, REFRESH_SECS, &body),
-        Err(_) => plain_page(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            title,
-            REFRESH_SECS,
-            "<p class=\"look\">This page could not be drawn. It tries again by itself.</p>",
-        ),
+    if let Some(body) = DRAWN.get_for_snapshot(
+        &name,
+        expiry_ymd,
+        &snapshot,
+        publish_seq,
+        Instant::now(),
+        generation,
+    ) {
+        return plain_page(StatusCode::OK, title, REFRESH_SECS, &body);
     }
+    let rendered = crate::response_cache::run_blocking_bounded(move || {
+        let gen_now = tickvault_storage::memory_watchdog::shed_generation();
+        let now = now_ist_ns();
+        let today = chrono::DateTime::from_timestamp(now.div_euclid(NANOS_PER_SEC), 0)
+            .unwrap_or_default()
+            .date_naive();
+        let ban = load_ban_view(FilePath::new(FNO_UNDERLYING_ARTIFACT_DIR), today);
+        let body: Arc<str> = Arc::from(draw(&snapshot, &ban, now));
+        let put_gen = tickvault_storage::memory_watchdog::shed_generation();
+        if put_gen > gen_now {
+            DRAWN.shed_if_signalled(put_gen);
+        } else if latest_option_chain_with_day()
+            .is_some_and(|(_, _, latest_seq)| latest_seq == publish_seq)
+        {
+            DRAWN.put_for_snapshot(
+                DrawnPage {
+                    name,
+                    expiry_ymd,
+                    drawn: Instant::now(),
+                    body: Arc::clone(&body),
+                },
+                &snapshot,
+                publish_seq,
+                put_gen,
+            );
+        }
+        body
+    })
+    .await;
+    rendered_page_or_unavailable(title, rendered)
 }
 
 /// Every name we listen to.
 // TEST-EXEMPT: covered by test_chain_pages_answer_before_the_first_picture (tests/route_coverage.rs).
 pub async fn chain_list() -> Response {
     const TITLE: &str = "Option chain";
-    match latest_option_chain() {
+    match latest_option_chain_with_day() {
         // No underlying has an empty name or expiry 0.
-        Some(s) => page_of(TITLE, Arc::from(""), 0, s, list_html).await,
+        Some((s, _, publish_seq)) => {
+            page_of(TITLE, Arc::from(""), 0, s, publish_seq, list_html).await
+        }
         None => plain_page(StatusCode::OK, TITLE, REFRESH_SECS, NONE_YET),
     }
 }
@@ -1089,19 +1078,31 @@ pub struct ChainQuery {
 pub async fn chain_of(Path(name): Path<String>, Query(asked): Query<ChainQuery>) -> Response {
     // An expiry that is not a number is not one of ours.
     let expiry = asked.expiry.map(|e| e.parse::<u32>().unwrap_or(0));
-    let picture = latest_option_chain();
-    let found = picture.as_ref().and_then(|s| {
+    let picture = latest_option_chain_with_day();
+    let found = picture.as_ref().and_then(|(s, _, publish_seq)| {
         let g = s.group_named(&name, expiry)?;
-        Some((Arc::clone(s), Arc::clone(&g.underlying), g.expiry_ymd))
+        Some((
+            Arc::clone(s),
+            Arc::clone(&g.underlying),
+            g.expiry_ymd,
+            *publish_seq,
+        ))
     });
     match found {
-        Some((s, name, expiry_ymd)) => {
+        Some((s, name, expiry_ymd, publish_seq)) => {
             let title = format!("{name} {}", expiry_text(expiry_ymd));
             let key = Arc::clone(&name);
-            page_of(&title, key, expiry_ymd, s, move |s, ban, now| {
-                s.group_named(&name, Some(expiry_ymd))
-                    .map_or_else(String::new, |g| group_html(s, g, ban, now))
-            })
+            page_of(
+                &title,
+                key,
+                expiry_ymd,
+                s,
+                publish_seq,
+                move |s, ban, now| {
+                    s.group_named(&name, Some(expiry_ymd))
+                        .map_or_else(String::new, |g| group_html(s, g, ban, now))
+                },
+            )
             .await
         }
         None => plain_page(
@@ -1239,8 +1240,12 @@ mod wave42_tests {
         let snap1 = empty_snapshot(2_000);
         let snap2 = empty_snapshot(3_000);
 
-        let (miss1, seq1) = pages.get_for_snapshot("NIFTY", 20_261_229, &snap1, now, 0);
-        assert!(miss1.is_none());
+        let seq1 = 1u64;
+        assert!(
+            pages
+                .get_for_snapshot("NIFTY", 20_261_229, &snap1, seq1, now, 0)
+                .is_none()
+        );
         pages.put_for_snapshot(
             DrawnPage {
                 name: Arc::from("NIFTY"),
@@ -1252,19 +1257,21 @@ mod wave42_tests {
             seq1,
             0,
         );
-        // Same Arc<ChainSnapshot> hits cache within TTL.
+        // Same Arc<ChainSnapshot> and publish_seq hits cache within TTL.
         assert_eq!(
             pages
-                .get_for_snapshot("NIFTY", 20_261_229, &snap1, now, 0)
-                .0
+                .get_for_snapshot("NIFTY", 20_261_229, &snap1, seq1, now, 0)
                 .as_deref(),
             Some("<p>snap-1</p>")
         );
 
         // Fresh snapshot misses IMMEDIATELY (0ms elapsed, no 3s stale HTML).
-        let (miss2, seq2) = pages.get_for_snapshot("NIFTY", 20_261_229, &snap2, now, 0);
-        assert!(miss2.is_none());
-        assert!(seq2 > seq1);
+        let seq2 = 2u64;
+        assert!(
+            pages
+                .get_for_snapshot("NIFTY", 20_261_229, &snap2, seq2, now, 0)
+                .is_none()
+        );
         pages.put_for_snapshot(
             DrawnPage {
                 name: Arc::from("NIFTY"),
@@ -1278,8 +1285,7 @@ mod wave42_tests {
         );
         assert_eq!(
             pages
-                .get_for_snapshot("NIFTY", 20_261_229, &snap2, now, 0)
-                .0
+                .get_for_snapshot("NIFTY", 20_261_229, &snap2, seq2, now, 0)
                 .as_deref(),
             Some("<p>snap-2</p>")
         );
@@ -1297,8 +1303,7 @@ mod wave42_tests {
         );
         assert_eq!(
             pages
-                .get_for_snapshot("NIFTY", 20_261_229, &snap2, now, 0)
-                .0
+                .get_for_snapshot("NIFTY", 20_261_229, &snap2, seq2, now, 0)
                 .as_deref(),
             Some("<p>snap-2</p>")
         );
@@ -1306,10 +1311,12 @@ mod wave42_tests {
         // Backward NTP wall-clock step (`built_ist_ns` drops 3_000 -> 500) must still
         // invalidate stale HTML AND cache the newer snapshot cleanly.
         let snap_ntp_back = empty_snapshot(500);
-        let (miss_ntp, seq_ntp) =
-            pages.get_for_snapshot("NIFTY", 20_261_229, &snap_ntp_back, now, 0);
-        assert!(miss_ntp.is_none());
-        assert!(seq_ntp > seq2);
+        let seq_ntp = 3u64;
+        assert!(
+            pages
+                .get_for_snapshot("NIFTY", 20_261_229, &snap_ntp_back, seq_ntp, now, 0)
+                .is_none()
+        );
         pages.put_for_snapshot(
             DrawnPage {
                 name: Arc::from("NIFTY"),
@@ -1323,8 +1330,7 @@ mod wave42_tests {
         );
         assert_eq!(
             pages
-                .get_for_snapshot("NIFTY", 20_261_229, &snap_ntp_back, now, 0)
-                .0
+                .get_for_snapshot("NIFTY", 20_261_229, &snap_ntp_back, seq_ntp, now, 0)
                 .as_deref(),
             Some("<p>ntp-back</p>")
         );
@@ -1332,7 +1338,13 @@ mod wave42_tests {
         // Two distinct snapshots with equal `built_ist_ns == 0` must never collide.
         let snap_zero_a = empty_snapshot(0);
         let snap_zero_b = empty_snapshot(0);
-        let (_, seq_za) = pages.get_for_snapshot("NIFTY", 20_261_229, &snap_zero_a, now, 0);
+        let seq_za = 4u64;
+        let seq_zb = 5u64;
+        assert!(
+            pages
+                .get_for_snapshot("NIFTY", 20_261_229, &snap_zero_a, seq_za, now, 0)
+                .is_none()
+        );
         pages.put_for_snapshot(
             DrawnPage {
                 name: Arc::from("NIFTY"),
@@ -1346,17 +1358,16 @@ mod wave42_tests {
         );
         assert_eq!(
             pages
-                .get_for_snapshot("NIFTY", 20_261_229, &snap_zero_a, now, 0)
-                .0
+                .get_for_snapshot("NIFTY", 20_261_229, &snap_zero_a, seq_za, now, 0)
                 .as_deref(),
             Some("<p>zero-a</p>")
         );
-        let (miss_zb, seq_zb) = pages.get_for_snapshot("NIFTY", 20_261_229, &snap_zero_b, now, 0);
         assert!(
-            miss_zb.is_none(),
+            pages
+                .get_for_snapshot("NIFTY", 20_261_229, &snap_zero_b, seq_zb, now, 0)
+                .is_none(),
             "distinct snapshot with equal built_ist_ns==0 must miss immediately"
         );
-        assert!(seq_zb > seq_za);
         pages.put_for_snapshot(
             DrawnPage {
                 name: Arc::from("NIFTY"),
@@ -1370,8 +1381,7 @@ mod wave42_tests {
         );
         assert_eq!(
             pages
-                .get_for_snapshot("NIFTY", 20_261_229, &snap_zero_b, now, 0)
-                .0
+                .get_for_snapshot("NIFTY", 20_261_229, &snap_zero_b, seq_zb, now, 0)
                 .as_deref(),
             Some("<p>zero-b</p>")
         );
@@ -1379,5 +1389,154 @@ mod wave42_tests {
         let inner = pages.inner.lock().unwrap_or_else(PoisonError::into_inner);
         assert_eq!(inner.pages.len(), 1);
         assert_eq!(inner.snapshots.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_wave45_option_chain_page_publish_seq_and_api_bounded_blocking_nofollow() {
+        let now = Instant::now();
+        let pages = DrawnPages::new_at(0);
+        let snap1 = empty_snapshot(1_000);
+        let snap2 = empty_snapshot(2_000);
+        let snap2_other = empty_snapshot(2_000);
+        let mk = |body: &str| DrawnPage {
+            name: Arc::from("NIFTY"),
+            expiry_ymd: 20_261_229,
+            drawn: now,
+            body: Arc::from(body),
+        };
+
+        // 1. Unsequenced publish_seq == 0 is rejected cleanly without advancing latest_seq.
+        assert!(
+            pages
+                .get_for_snapshot("NIFTY", 20_261_229, &snap1, 0, now, 0)
+                .is_none()
+        );
+        pages.put_for_snapshot(mk("seq-0"), &snap1, 0, 0);
+        assert_eq!(
+            pages
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .latest_seq,
+            0
+        );
+
+        // 2. Rollover race regression (60s cache brick fix): snap2 (seq=2) enters cache first,
+        //    then delayed snap1 (seq=1) arrives on both get and put; snap2 stays cached and active.
+        assert!(
+            pages
+                .get_for_snapshot("NIFTY", 20_261_229, &snap2, 2, now, 0)
+                .is_none()
+        );
+        pages.put_for_snapshot(mk("<p>snap-2</p>"), &snap2, 2, 0);
+        assert!(
+            pages
+                .get_for_snapshot("NIFTY", 20_261_229, &snap1, 1, now, 0)
+                .is_none(),
+            "delayed older publish_seq=1 must miss without mutating latest_seq"
+        );
+        pages.put_for_snapshot(mk("<p>late-snap-1</p>"), &snap1, 1, 0);
+        assert_eq!(
+            pages
+                .get_for_snapshot("NIFTY", 20_261_229, &snap2, 2, now, 0)
+                .as_deref(),
+            Some("<p>snap-2</p>"),
+            "delayed older snapshot must NEVER brick caching of newer snapshot"
+        );
+
+        // 3. Mismatched Arc with same publish_seq while latest_snapshot is alive is refused.
+        pages.put_for_snapshot(mk("<p>forged-same-seq</p>"), &snap2_other, 2, 0);
+        assert_eq!(
+            pages
+                .get_for_snapshot("NIFTY", 20_261_229, &snap2, 2, now, 0)
+                .as_deref(),
+            Some("<p>snap-2</p>")
+        );
+
+        // 4. Direct put advancing publish_seq > latest_seq succeeds cleanly.
+        let snap3 = empty_snapshot(3_000);
+        pages.put_for_snapshot(mk("<p>snap-3</p>"), &snap3, 3, 0);
+        assert_eq!(
+            pages
+                .get_for_snapshot("NIFTY", 20_261_229, &snap3, 3, now, 0)
+                .as_deref(),
+            Some("<p>snap-3</p>")
+        );
+
+        // 5. Typed 503 Service Unavailable on bounded blocking timeout + 200 OK on success.
+        assert_eq!(
+            rendered_page_or_unavailable("Option chain", Some(Arc::from("<p>ok</p>"))).status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            rendered_page_or_unavailable("Option chain", None).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(
+            crate::response_cache::run_blocking_with_timeout(Duration::from_millis(15), || {
+                std::thread::sleep(Duration::from_millis(90));
+                1u8
+            })
+            .await
+            .is_none()
+        );
+
+        // 6. Shared O_NOFOLLOW + fail-closed capped read across debug, fno_stocks,
+        //    stock_movers, and overnight_view.
+        let dir =
+            std::env::temp_dir().join(format!("tv-wave45-api-nofollow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let regular = dir.join("sample.json");
+        std::fs::write(&regular, b"123456").expect("write regular");
+
+        let mut f_ok = super::super::debug::open_regular_nofollow(&regular).expect("open regular");
+        assert_eq!(
+            super::super::debug::read_regular_file_capped(&mut f_ok, 6).expect("within cap"),
+            b"123456"
+        );
+        let mut f_over =
+            super::super::debug::open_regular_nofollow(&regular).expect("open regular 2");
+        assert!(
+            super::super::debug::read_regular_file_capped(&mut f_over, 5).is_err(),
+            "read_regular_file_capped must fail closed when bytes exceed max_bytes"
+        );
+
+        #[cfg(unix)]
+        {
+            let date = "2026-12-27";
+            let target = dir.join("real-target.json");
+            std::fs::write(
+                &target,
+                br#"{"date":"2026-12-27","not_comparable":[[101,1]]}"#,
+            )
+            .expect("write target");
+            let fno_link = dir.join(format!("fno-underlyings-{date}.json"));
+            let map_link = dir.join(format!(
+                "{}{date}.json",
+                super::super::stock_movers::INDEX_MAPPING_PREFIX
+            ));
+            let ov_link =
+                dir.join(tickvault_common::overnight_changes::overnight_record_file_name(date));
+            std::os::unix::fs::symlink(&target, &fno_link).expect("fno symlink");
+            std::os::unix::fs::symlink(&target, &map_link).expect("mapping symlink");
+            std::os::unix::fs::symlink(&target, &ov_link).expect("overnight symlink");
+
+            assert!(
+                super::super::fno_stocks::load_fno_underlyings(&fno_link).is_none(),
+                "fno_stocks must refuse symlink via O_NOFOLLOW"
+            );
+            assert!(
+                super::super::stock_movers::load_memberships(&dir, date).is_none(),
+                "stock_movers must refuse symlink via O_NOFOLLOW"
+            );
+            assert!(
+                super::super::overnight_view::not_comparable(&dir, date)
+                    .await
+                    .is_empty(),
+                "overnight_view must refuse symlink via O_NOFOLLOW"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1181,9 +1181,10 @@ fn launched_on_this_ist_date(launch_time: Option<DateTime<Utc>>, now_utc: DateTi
 /// carries the whole text, the page never does.
 const PAGE_CAUSE_MAX_CHARS: usize = 100;
 
-/// The start of an SDK error text ([`sdk_err`]), short enough for a page.
+/// The start of a sanitized SDK error text ([`sdk_err`]), short enough for a page.
 fn page_cause(error_text: &str) -> String {
-    error_text.chars().take(PAGE_CAUSE_MAX_CHARS).collect()
+    let clean = crate::dhan_token_minter::sanitize_error_text(error_text);
+    clean.chars().take(PAGE_CAUSE_MAX_CHARS).collect()
 }
 
 async fn publish_if_topic_configured<N: SnsApi>(

@@ -856,3 +856,91 @@ fn test_wave44_fix4_parse_view_scrubs_multiline_pem_and_extended_secrets() {
     let smuggled = scrub_command_output("tok=[REDACTED]REAL_SMUGGLED_SECRET&ok=1");
     assert_eq!(smuggled, "tok=[REDACTED]&ok=1");
 }
+
+#[test]
+fn test_wave45_scrub_command_output_quoted_escaped_multiline_bot_proxy_and_sigv4() {
+    let raw = concat!(
+        "status=healthy\n",
+        "access_token = \"quoted_spaced_45\" api_key='single_45' token: \"colon_45\"\n",
+        "{\"outer\":\"{\\\"access_token\\\":\\\"nested_esc_45\\\",\\\"token\\\":\\\"nested_tok_45\\\",\\\"ok\\\":true}\"}\n",
+        "Authorization: Bearer line1_tok_45\r\n cont_line2_45\r\nHost: api.dhan.co\n",
+        "Proxy-Authorization: Basic cHJveHlfNDVfdGVzdA==\r\n proxy_cont_45\r\nHost: proxy\n",
+        "POST https://api.telegram.org/bot123456:SHORT_BOT_45/sendMessage HTTP/1.1\n",
+        "Authorization: AWS4-HMAC-SHA256 Credential=AKIAWAVE45KEY/20261227/ap-south-1/s3/aws4_request,\r\n ",
+        "SignedHeaders=host, Signature=deadbeef45001122\r\nHost: s3.amazonaws.com\n"
+    );
+    let scrubbed = scrub_command_output(raw);
+    assert!(scrubbed.contains("status=healthy"), "{scrubbed}");
+    assert!(scrubbed.contains(r#"\"ok\":true"#), "{scrubbed}");
+    assert!(scrubbed.contains("Host: api.dhan.co"), "{scrubbed}");
+    assert!(scrubbed.contains("Host: proxy"), "{scrubbed}");
+    assert!(scrubbed.contains("Host: s3.amazonaws.com"), "{scrubbed}");
+    assert!(
+        scrubbed.contains("https://api.telegram.org/[REDACTED-BOT]/sendMessage"),
+        "{scrubbed}"
+    );
+    assert!(
+        scrubbed.contains("Authorization: AWS4-HMAC-SHA256 [REDACTED]"),
+        "{scrubbed}"
+    );
+    for leaked in [
+        "quoted_spaced_45",
+        "single_45",
+        "colon_45",
+        "nested_esc_45",
+        "nested_tok_45",
+        "line1_tok_45",
+        "cont_line2_45",
+        "cHJveHlfNDVfdGVzdA==",
+        "proxy_cont_45",
+        "123456:SHORT_BOT_45",
+        "SHORT_BOT_45",
+        "AKIAWAVE45KEY",
+        "deadbeef45001122",
+    ] {
+        assert!(
+            !scrubbed.contains(leaked),
+            "scrub_command_output leaked {leaked:?}: {scrubbed}"
+        );
+    }
+    assert_eq!(scrub_command_output(&scrubbed), scrubbed);
+}
+
+#[test]
+fn test_wave45_redteam4_scrub_command_output_redaction_parity() {
+    let raw = concat!(
+        "status=ok\n",
+        "Cookie: \"a\"=1; qdb_session=SECRET_COOK_PARITY\r\n cont_cook=2\r\n",
+        "Set-Cookie: \"session=SECRET_SETCOOK_PARITY\"\r\n",
+        "Authorization: Bearer \"quoted_bearer_parity\"\r\n",
+        "Proxy-Authorization: Basic 'cHJveHk6cGFzcw=='\r\n",
+        "Bearer \"bare_quoted_bearer_parity\"\r\n",
+        "token: \\\"colon_esc_parity\\\"\r\n",
+        "access-token:\r\n POST_COLON_FOLD_PARITY\r\n",
+        "Proxy-Authorization:\r\n Basic cG9zdF9jb2xvbl9wYXJpdHk=\r\n",
+        "access-token: \"q1_parity\"\r\n q2_fold_parity\r\n",
+        "Host: api.dhan.co\n"
+    );
+    let scrubbed = scrub_command_output(raw);
+    assert!(scrubbed.contains("status=ok"), "{scrubbed}");
+    assert!(scrubbed.contains("Host: api.dhan.co"), "{scrubbed}");
+    for leaked in [
+        "SECRET_COOK_PARITY",
+        "cont_cook=2",
+        "SECRET_SETCOOK_PARITY",
+        "quoted_bearer_parity",
+        "cHJveHk6cGFzcw==",
+        "bare_quoted_bearer_parity",
+        "colon_esc_parity",
+        "POST_COLON_FOLD_PARITY",
+        "cG9zdF9jb2xvbl9wYXJpdHk=",
+        "q1_parity",
+        "q2_fold_parity",
+    ] {
+        assert!(
+            !scrubbed.contains(leaked),
+            "scrub_command_output leaked {leaked:?}: {scrubbed}"
+        );
+    }
+    assert_eq!(scrub_command_output(&scrubbed), scrubbed);
+}

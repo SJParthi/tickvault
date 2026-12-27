@@ -117,12 +117,20 @@ pub(super) fn ws_fill_delta_rejected_for_price(
     )
 }
 
+/// Returns `true` when `qty` is positive and carries an unbooked sub-lot
+/// remainder against `lot_i64` (`lot_i64 >= 1`). Note `qty > 0` and `qty >= 0`
+/// are equivalent when `qty % lot_i64 != 0` because `0 % lot_i64 == 0`.
+#[inline]
+fn has_sublot_remainder(qty: i64, lot_i64: i64) -> bool {
+    qty > 0 && qty % lot_i64 != 0
+}
+
 /// Flags `order.needs_reconciliation` and emits a coded `OMS-GAP-01` error
 /// when a WebSocket update seals a terminal order with an unbooked sub-lot
 /// `traded_qty` remainder, matching the REST reconcile and verify-probe paths.
 pub(super) fn flag_ws_terminal_sublot_remainder(order: &mut super::order_book::OrderMut<'_, '_>) {
     let lot_i64 = i64::from(order.lot_size.max(1));
-    if order.is_terminal() && order.traded_qty > 0 && order.traded_qty % lot_i64 != 0 {
+    if order.is_terminal() && has_sublot_remainder(order.traded_qty, lot_i64) {
         order.needs_reconciliation = true;
         error!(
             code = ErrorCode::OmsGapStateMachine.code_str(),
@@ -678,7 +686,7 @@ pub(super) fn apply_verify_fill_mutation(
             } else {
                 false
             };
-            if order.traded_qty > 0 && order.traded_qty % lot_i64 != 0 {
+            if has_sublot_remainder(order.traded_qty, lot_i64) {
                 error!(
                     code = ErrorCode::OmsGapReconciliation.code_str(),
                     order_id = %order.order_id,
@@ -723,7 +731,7 @@ pub(super) fn apply_verify_fill_mutation(
         super::ExecutionVerdict::Terminal { status } => {
             let lot_i64 = i64::from(order.lot_size.max(1));
             let Some(new_qty) = probe_traded_qty else {
-                if order.traded_qty > 0 && order.traded_qty % lot_i64 != 0 {
+                if has_sublot_remainder(order.traded_qty, lot_i64) {
                     error!(
                         code = ErrorCode::OmsGapReconciliation.code_str(),
                         order_id = %order.order_id,
@@ -791,7 +799,7 @@ pub(super) fn apply_verify_fill_mutation(
                 order.needs_reconciliation = true;
                 return (false, true);
             }
-            if new_qty > 0 && new_qty % lot_i64 != 0 {
+            if has_sublot_remainder(new_qty, lot_i64) {
                 error!(
                     code = ErrorCode::OmsGapReconciliation.code_str(),
                     order_id = %order.order_id,
@@ -887,16 +895,25 @@ pub(super) fn resolve_dhan_avg_price(average_traded_price: f64, traded_price: f6
     }
 }
 
-/// Rejects `lot_size == 0` (prevents SafetyStateWriter checkpoint poisoning)
-/// and expired derivative contracts against IST date.
+/// Rejects `lot_size == 0` (prevents SafetyStateWriter checkpoint poisoning),
+/// non-multiple order quantities when `lot_size > 1`, and expired derivative
+/// contracts against IST date.
 pub(super) fn validate_place_lot_size_and_expiry(
     security_id: u64,
+    quantity: i64,
     lot_size: u32,
     expiry_date: Option<chrono::NaiveDate>,
 ) -> Result<(), OmsError> {
     if lot_size == 0 {
         return Err(OmsError::RiskRejected {
             reason: "order lot_size must be positive, got 0".to_owned(),
+        });
+    }
+    if lot_size > 1 && quantity % i64::from(lot_size) != 0 {
+        return Err(OmsError::RiskRejected {
+            reason: format!(
+                "order quantity ({quantity}) is not a multiple of lot size ({lot_size})"
+            ),
         });
     }
     if let Some(expiry) = expiry_date {
@@ -941,8 +958,9 @@ pub(super) fn validate_modify_qty_against_order(
 
 /// Validates a super-order leg modify against the stored super-order and
 /// tracked entry state: `quantity > traded_qty`, lot-size multiple, finite
-/// prices/spans (rejecting `NaN`/`±Inf`), `trailing_jump < trail_span`, and
-/// cross-leg target/SL price ordering vs stored `entry_price` and sibling leg price.
+/// prices/spans (rejecting `NaN`/`±Inf`/above `MAX_PLAUSIBLE_MARK_PRICE`),
+/// `trailing_jump < trail_span`, and cross-leg target/SL price ordering vs
+/// stored `entry_price` and sibling leg price.
 // APPROVED: explicit scalar arguments avoid allocating a wrapper struct on validation path.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn validate_super_leg_modify_against_state(
@@ -957,18 +975,24 @@ pub(super) fn validate_super_leg_modify_against_state(
 ) -> Result<(), OmsError> {
     use tickvault_common::order_types::{OrderType, TransactionType};
     let require_positive_finite = |label: &str, v: f64| -> Result<(), OmsError> {
-        if !v.is_finite() || v <= 0.0 {
+        if !is_plausible_fill_price(v) {
             return Err(OmsError::RiskRejected {
-                reason: format!("super order {label} must be finite and positive, got {v}"),
+                reason: format!(
+                    "super order {label} must be finite, positive, and <= MAX_PLAUSIBLE_MARK_PRICE, got {v}"
+                ),
             });
         }
         Ok(())
     };
     let check_trail = |trailing_jump: f64, span: f64| -> Result<(), OmsError> {
-        if !trailing_jump.is_finite() || trailing_jump < 0.0 || !span.is_finite() {
+        if !trailing_jump.is_finite()
+            || trailing_jump.is_sign_negative()
+            || trailing_jump > crate::risk::engine::RiskEngine::MAX_PLAUSIBLE_MARK_PRICE
+            || !span.is_finite()
+        {
             return Err(OmsError::RiskRejected {
                 reason: format!(
-                    "super order modify trailingJump ({trailing_jump}) and span ({span}) must be finite"
+                    "super order modify trailingJump ({trailing_jump}) and span ({span}) must be finite and plausible"
                 ),
             });
         }
@@ -997,9 +1021,14 @@ pub(super) fn validate_super_leg_modify_against_state(
             stop_loss_price,
             trailing_jump,
         } => {
-            if !price.is_finite() || *price < 0.0 {
+            if !price.is_finite()
+                || price.is_sign_negative()
+                || *price > crate::risk::engine::RiskEngine::MAX_PLAUSIBLE_MARK_PRICE
+            {
                 return Err(OmsError::RiskRejected {
-                    reason: format!("super order entry price must be finite, got {price}"),
+                    reason: format!(
+                        "super order entry price must be finite, non-negative, and <= MAX_PLAUSIBLE_MARK_PRICE, got {price}"
+                    ),
                 });
             }
             require_positive_finite("targetPrice", *target_price)?;
@@ -1337,10 +1366,15 @@ mod tests {
     #[test]
     fn validate_place_lot_size_and_expiry_rejects_zero_lot_size() {
         assert!(matches!(
-            validate_place_lot_size_and_expiry(13, 0, None),
+            validate_place_lot_size_and_expiry(13, 25, 0, None),
             Err(OmsError::RiskRejected { .. })
         ));
-        assert!(validate_place_lot_size_and_expiry(13, 25, None).is_ok());
+        assert!(matches!(
+            validate_place_lot_size_and_expiry(13, 30, 25, None),
+            Err(OmsError::RiskRejected { .. })
+        ));
+        assert!(validate_place_lot_size_and_expiry(13, 50, 25, None).is_ok());
+        assert!(validate_place_lot_size_and_expiry(13, 7, 1, None).is_ok());
     }
 
     fn make_test_order(
@@ -3120,5 +3154,179 @@ mod tests {
             ord_part_bad.status, initial_status,
             "flagged PartiallyFilled must refuse transitioning to PartTraded"
         );
+    }
+
+    #[test]
+    fn test_wave45_validation_mutants_l243_and_l674() {
+        use crate::oms::ExecutionVerdict;
+        use crate::oms::reconciliation::ReconciliationUpdate;
+        use crate::oms::types::ModifySuperOrderLeg;
+
+        let max_price = crate::risk::engine::RiskEngine::MAX_PLAUSIBLE_MARK_PRICE;
+
+        // --- Kill mutant at validation.rs:243 (`&&` -> `||` in apply_reconcile_update) ---
+        // Terminal order with equal traded_qty and IMPLAUSIBLE avg_traded_price (0.0 or > max_price)
+        // must NOT overwrite avg_traded_price and MUST set needs_reconciliation=true.
+        let mut rbook = super::super::order_book::OrderBook::with_capacity(4);
+        let mut term = make_test_order("TERM-L243", OrderStatus::Traded, 25);
+        term.traded_qty = 50;
+        term.avg_traded_price = 100.0;
+        term.needs_reconciliation = false;
+        rbook.insert("TERM-L243", term);
+        let mut pending = Vec::new();
+        {
+            let mut g = rbook.get_mut("TERM-L243").expect("tracked");
+            for bad_price in [0.0, -5.0, f64::NAN, max_price + 1.0] {
+                let upd = ReconciliationUpdate {
+                    order_id: "TERM-L243".to_owned(),
+                    status: OrderStatus::Traded,
+                    traded_qty: 50,
+                    avg_traded_price: bad_price,
+                };
+                assert!(
+                    !apply_reconcile_update(&mut g, &upd, 200, false, &mut pending),
+                    "terminal order with equal qty and implausible price {bad_price} must not emit fill"
+                );
+                assert!(
+                    (g.avg_traded_price - 100.0).abs() < 1e-9,
+                    "implausible price {bad_price} must NOT overwrite terminal avg_traded_price"
+                );
+                assert!(
+                    g.needs_reconciliation,
+                    "implausible price {bad_price} on terminal equal-qty reconcile must flag needs_reconciliation"
+                );
+            }
+
+            // Positive control: plausible price updates avg_traded_price and clears needs_reconciliation.
+            let ok_upd = ReconciliationUpdate {
+                order_id: "TERM-L243".to_owned(),
+                status: OrderStatus::Traded,
+                traded_qty: 50,
+                avg_traded_price: 102.5,
+            };
+            assert!(!apply_reconcile_update(
+                &mut g,
+                &ok_upd,
+                201,
+                false,
+                &mut pending
+            ));
+            assert!((g.avg_traded_price - 102.5).abs() < 1e-9);
+            assert!(!g.needs_reconciliation);
+        }
+
+        // --- Kill ALL 3 mutants at validation.rs:674 (`||` -> `&&`, `%` -> `/`, `%` -> `+`) ---
+        // Seed a sparse booked_baseline whose saved_qty (50) EQUALS old_booked_qty (50)
+        // when traded_qty is aligned to 50. Only calling `clear_booked_baseline()` removes
+        // that entry so `has_booked_baseline` becomes false and `booked_baseline()` reflects 105.0.
+        let mut vbook = super::super::order_book::OrderBook::with_capacity(4);
+        let mut ord = make_test_order("VF-L674", OrderStatus::PartTraded, 50);
+        ord.traded_qty = 50;
+        ord.avg_traded_price = 100.0;
+        vbook.insert("VF-L674", ord);
+        let mut fills = Vec::new();
+        {
+            let mut g = vbook.get_mut("VF-L674").expect("tracked");
+            g.traded_qty = 80;
+            g.record_booked_baseline(None, (50, 90.0));
+            // Align traded_qty back to 50 while leaving the sparse (50, 90.0) baseline present.
+            g.traded_qty = 50;
+            g.avg_traded_price = 100.0;
+            assert_eq!(g.booked_baseline(), (50, 90.0));
+
+            let verdict = ExecutionVerdict::Filled {
+                traded_qty: 50,
+                avg_price: 105.0,
+            };
+            let (mutated, flagged) =
+                apply_verify_fill_mutation(&mut g, &verdict, Some(50), Some(105.0), &mut fills);
+            assert!(mutated);
+            assert!(!flagged);
+            assert!((g.avg_traded_price - 105.0).abs() < 1e-9);
+            assert_eq!(
+                g.booked_baseline(),
+                (50, 105.0),
+                "lot-aligned equal-qty Filled price correction MUST clear sparse booked_baseline"
+            );
+        }
+        assert!(
+            !vbook.has_booked_baseline("VF-L674"),
+            "sparse booked_baseline entry must be removed on lot-aligned equal-qty Filled update"
+        );
+
+        // Negative control on L674: sub-lot remainder (75 % 50 != 0) MUST keep sparse baseline.
+        let mut sbook = super::super::order_book::OrderBook::with_capacity(2);
+        let mut sub = make_test_order("VF-L674-SUB", OrderStatus::PartTraded, 50);
+        sub.traded_qty = 75;
+        sub.avg_traded_price = 100.0;
+        sbook.insert("VF-L674-SUB", sub);
+        {
+            let mut g = sbook.get_mut("VF-L674-SUB").expect("tracked");
+            g.record_booked_baseline(None, (50, 90.0));
+            let verdict = ExecutionVerdict::Filled {
+                traded_qty: 75,
+                avg_price: 105.0,
+            };
+            let (mutated, flagged) =
+                apply_verify_fill_mutation(&mut g, &verdict, Some(75), Some(105.0), &mut fills);
+            assert!(mutated);
+            assert!(flagged);
+            assert_eq!(g.booked_baseline(), (50, 90.0));
+        }
+        assert!(sbook.has_booked_baseline("VF-L674-SUB"));
+
+        // Exercise newly hardened bounds in `validate_super_leg_modify_against_state`.
+        let tx = tickvault_common::order_types::TransactionType::Buy;
+        assert!(matches!(
+            validate_super_leg_modify_against_state(
+                &ModifySuperOrderLeg::Target {
+                    target_price: max_price + 1.0,
+                },
+                tx,
+                100.0,
+                110.0,
+                95.0,
+                0.0,
+                0,
+                25,
+            ),
+            Err(OmsError::RiskRejected { .. })
+        ));
+        assert!(matches!(
+            validate_super_leg_modify_against_state(
+                &ModifySuperOrderLeg::StopLoss {
+                    stop_loss_price: 95.0,
+                    trailing_jump: -0.0,
+                },
+                tx,
+                100.0,
+                110.0,
+                95.0,
+                0.0,
+                0,
+                25,
+            ),
+            Err(OmsError::RiskRejected { .. })
+        ));
+        assert!(matches!(
+            validate_super_leg_modify_against_state(
+                &ModifySuperOrderLeg::Entry {
+                    order_type: tickvault_common::order_types::OrderType::Limit,
+                    quantity: 50,
+                    price: -0.0,
+                    target_price: 110.0,
+                    stop_loss_price: 95.0,
+                    trailing_jump: 0.0,
+                },
+                tx,
+                100.0,
+                110.0,
+                95.0,
+                0.0,
+                0,
+                25,
+            ),
+            Err(OmsError::RiskRejected { .. })
+        ));
     }
 }

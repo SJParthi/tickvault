@@ -2794,4 +2794,82 @@ mod tests {
         forget_resume_offset(&f);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_wave45_quarantine_open_rollback_and_set_aside_region_error() {
+        let base = std::env::temp_dir().join(format!(
+            "tv-w45-depth-q-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.as_path();
+        let quarantine = dir.join(QUARANTINE_DIR);
+        std::fs::create_dir_all(&quarantine).expect("mkdir quarantine");
+
+        // 1. open_quarantine_append_file rejects FIFO non-blockingly via O_NONBLOCK + is_file().
+        #[cfg(unix)]
+        {
+            let fifo = quarantine.join("fifo.rejected-records");
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                &fifo,
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+                0,
+            )
+            .expect("create fifo");
+            assert!(
+                open_quarantine_append_file(&fifo).is_err(),
+                "FIFO quarantine target must be rejected"
+            );
+        }
+
+        // 2. rollback_quarantine_append truncates and unlinks newly-created empty targets,
+        //    and truncates back to pre_len while keeping existing non-empty targets.
+        let new_target = quarantine.join("new_rollback.rejected-records");
+        let (mut f_new, pre_new, created_new) =
+            open_quarantine_append_file(&new_target).expect("open new");
+        assert!(created_new);
+        assert_eq!(pre_new, 0);
+        f_new.write_all(b"partial-write").expect("write");
+        rollback_quarantine_append(f_new, &new_target, &quarantine, pre_new, created_new);
+        assert!(
+            !new_target.exists(),
+            "rollback must unlink newly created zero-pre_len file"
+        );
+
+        let existing = quarantine.join("existing_rollback.rejected-records");
+        std::fs::write(&existing, b"keep-me").expect("seed");
+        let (mut f_ex, pre_ex, created_ex) =
+            open_quarantine_append_file(&existing).expect("open existing");
+        assert!(!created_ex);
+        assert_eq!(pre_ex, 7);
+        f_ex.write_all(b"corrupt-tail").expect("write");
+        rollback_quarantine_append(f_ex, &existing, &quarantine, pre_ex, created_ex);
+        assert_eq!(
+            std::fs::read(&existing).expect("read"),
+            b"keep-me",
+            "rollback must truncate existing file back to pre_len"
+        );
+
+        // 3. set_aside_region rolls back cleanly when `to` exceeds source file length.
+        let src_path = dir.join("depth-dhan-2026122710.ilp");
+        std::fs::write(&src_path, b"tiny").expect("write src");
+        let src_file = std::fs::File::open(&src_path).expect("open src");
+        let err = set_aside_region(dir, &src_path, &src_file, 0, 1024);
+        assert!(
+            err.is_err(),
+            "past-EOF read_exact_at must fail and roll back"
+        );
+        let expected_q =
+            quarantine.join(format!("depth-dhan-2026122710.ilp{CORRUPT_BYTES_SUFFIX}"));
+        assert!(
+            !expected_q.exists(),
+            "failed set_aside_region must not leave an empty corrupt-bytes file"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

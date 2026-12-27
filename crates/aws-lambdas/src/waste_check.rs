@@ -1401,7 +1401,8 @@ pub struct SdkWasteAws {
 /// `start_watchdog`, which classifies on that code, `hard_stop_guard` and
 /// `budget_spend`.
 pub(crate) fn sdk_err<E: std::error::Error>(e: E) -> String {
-    aws_sdk_ec2::error::DisplayErrorContext(e).to_string()
+    let raw = aws_sdk_ec2::error::DisplayErrorContext(e).to_string();
+    crate::dhan_token_minter::sanitize_error_text(&raw)
 }
 
 impl SdkWasteAws {

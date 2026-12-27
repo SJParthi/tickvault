@@ -57,10 +57,36 @@ pub(crate) const MAX_QUESTDB_EXEC_JSON_BYTES: usize = 4 * 1024 * 1024;
 /// Tokio async worker pool onto `spawn_blocking` (16 KiB).
 const JSON_SPAWN_BLOCKING_THRESHOLD_BYTES: usize = 16 * 1024;
 
+const BLOCKING_POOL_TIMEOUT_SECS: u64 = 5;
+/// Hard wall-clock deadline for offloading blocking disk/CPU work onto
+/// Tokio's blocking pool so wedged I/O or pool saturation fails fast (503)
+/// instead of hanging HTTP handlers indefinitely.
+pub(crate) const BLOCKING_POOL_TIMEOUT: Duration = Duration::from_secs(BLOCKING_POOL_TIMEOUT_SECS);
+
+/// Runs `work` on Tokio's blocking pool with an explicit wall-clock `timeout`.
+/// Returns `None` on timeout, task panic, or runtime shutdown.
+pub(crate) async fn run_blocking_with_timeout<T: Send + 'static>(
+    timeout: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    tokio::time::timeout(timeout, tokio::task::spawn_blocking(work))
+        .await
+        .ok()
+        .and_then(Result::ok)
+}
+
+/// Runs `work` on Tokio's blocking pool bounded by [`BLOCKING_POOL_TIMEOUT`] (5 s).
+pub(crate) async fn run_blocking_bounded<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    run_blocking_with_timeout(BLOCKING_POOL_TIMEOUT, work).await
+}
+
 /// Streams a `reqwest::Response` into memory with a hard `max_bytes` ceiling
 /// and parses it as JSON. Returns `None` on oversized, transport, or parse errors.
 /// Payloads larger than [`JSON_SPAWN_BLOCKING_THRESHOLD_BYTES`] are parsed on
-/// `tokio::task::spawn_blocking` so multi-MiB QuestDB replies never stall Tokio workers.
+/// `tokio::task::spawn_blocking` (bounded to 5 s) so multi-MiB QuestDB replies
+/// never stall Tokio workers.
 pub(crate) async fn read_json_capped(
     mut resp: reqwest::Response,
     max_bytes: usize,
@@ -79,9 +105,8 @@ pub(crate) async fn read_json_capped(
         buf.extend_from_slice(&chunk);
     }
     if buf.len() > JSON_SPAWN_BLOCKING_THRESHOLD_BYTES {
-        tokio::task::spawn_blocking(move || serde_json::from_slice(&buf).ok())
+        run_blocking_bounded(move || serde_json::from_slice(&buf).ok())
             .await
-            .ok()
             .flatten()
     } else {
         serde_json::from_slice(&buf).ok()
@@ -755,6 +780,49 @@ mod tests {
             read_json_capped(r_bad, MAX_QUESTDB_EXEC_JSON_BYTES).await,
             None,
             ">16 KiB malformed JSON must return None"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_run_blocking_with_timeout_completes_and_enforces_deadline() {
+        assert_eq!(BLOCKING_POOL_TIMEOUT, Duration::from_secs(5));
+        assert_eq!(run_blocking_bounded(|| 42_u32).await, Some(42));
+        let timed_out = run_blocking_with_timeout(Duration::from_millis(20), || {
+            std::thread::sleep(Duration::from_millis(120));
+            7_u32
+        })
+        .await;
+        assert_eq!(
+            timed_out, None,
+            "stalled blocking work must time out and return None"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_run_blocking_bounded_completes_and_times_out() {
+        assert_eq!(
+            BLOCKING_POOL_TIMEOUT,
+            Duration::from_secs(BLOCKING_POOL_TIMEOUT_SECS)
+        );
+        assert_eq!(run_blocking_bounded(|| 42_u32).await, Some(42));
+        // Pause Tokio time after the fast call and explicitly advance past
+        // BLOCKING_POOL_TIMEOUT so the deadline fires deterministically in <1ms.
+        tokio::time::pause();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let task = tokio::spawn(async move {
+            run_blocking_bounded(move || {
+                let _ = rx.recv();
+                99_u32
+            })
+            .await
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(BLOCKING_POOL_TIMEOUT + Duration::from_secs(1)).await;
+        let timed_out = task.await.expect("spawned task must not panic");
+        drop(tx);
+        assert_eq!(
+            timed_out, None,
+            "stalled run_blocking_bounded work must time out and return None"
         );
     }
 }

@@ -23,7 +23,6 @@ use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -341,7 +340,7 @@ struct MappingEntry {
     exchange_segment: u8,
 }
 #[derive(Debug)]
-struct Memberships {
+pub(super) struct Memberships {
     mtf: Option<MtfTerms>,
     mtf_history: Vec<HistoricalMtfTerms>,
     names: HashMap<(u64, u8), String>,
@@ -468,13 +467,10 @@ fn warn_refused_once(file: RefusedFile, reason: &str) -> bool {
     true
 }
 
-fn load_memberships(dir: &Path, date: &str) -> Option<Arc<Memberships>> {
+pub(super) fn load_memberships(dir: &Path, date: &str) -> Option<Arc<Memberships>> {
     let path = dir.join(format!("{INDEX_MAPPING_PREFIX}{date}.json"));
-    let mut file = std::fs::File::open(&path).ok()?;
+    let mut file = super::debug::open_regular_nofollow(&path).ok()?;
     let metadata = file.metadata().ok()?;
-    if !metadata.is_file() {
-        return None;
-    }
     let modified = metadata.modified().ok()?;
     let refused = |reason| warn_refused_once((path.clone(), metadata.len(), modified), reason);
     if metadata.len() > MAX_DAILY_MAPPING_BYTES as u64 {
@@ -484,11 +480,7 @@ fn load_memberships(dir: &Path, date: &str) -> Option<Arc<Memberships>> {
     if let Some(data) = MEMBERSHIP_CACHE.get(&path, metadata.len(), modified) {
         return Some(data);
     }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    (&mut file)
-        .take((MAX_DAILY_MAPPING_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .ok()?;
+    let bytes = super::debug::read_regular_file_capped(&mut file, MAX_DAILY_MAPPING_BYTES).ok()?;
     let data = match parse_memberships(&bytes, date) {
         Ok(data) => Arc::new(data),
         Err(reason) => {
@@ -742,7 +734,7 @@ async fn build_universe(inputs: FnoStocksInputs<'_>) -> MoversUniverse {
     // both lists unavailable, which the reply reports as such.
     let dir = inputs.artifact_dir.to_path_buf();
     let day = date.clone();
-    let (fno, membership) = tokio::task::spawn_blocking(move || {
+    let (fno, membership) = crate::response_cache::run_blocking_bounded(move || {
         (
             fno_stocks::load_fno_underlyings(&fno_stocks::fno_underlying_artifact_path(
                 &dir, &date,

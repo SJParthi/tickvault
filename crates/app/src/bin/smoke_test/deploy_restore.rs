@@ -28,8 +28,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::os::unix::process::CommandExt;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const UNIT: &str = "tickvault";
@@ -57,6 +58,13 @@ const DATABASE: SocketAddr =
     SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 9000);
 const DATABASE_ANSWER_SECS: u64 = 5;
 const DATABASE_START_SECS: u64 = 180;
+/// Bounded deadline for `systemctl` invocations (Rust-native, no external `timeout` binary).
+const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(30);
+const SYSTEMCTL_OUTPUT_MAX_BYTES: u64 = 64 * 1024;
+/// Hard per-file byte ceiling for streaming copy/comparison of restored files (matches `deploy_backup::MAX_BYTES`).
+const COPY_MAX_BYTES: u64 = 256 * 1024 * 1024;
+/// Hard cap on small snapshot metadata files (`manifest.json`, `SHA256SUMS`, pointers).
+const METADATA_MAX_BYTES: u64 = 4 * 1024 * 1024;
 /// About a minute for the database to answer after it is started.
 const DATABASE_POLLS: u32 = 12;
 type Result<T> = std::result::Result<T, String>;
@@ -154,19 +162,29 @@ pub(super) struct Systemd;
 impl Host for Systemd {
     fn show(&self) -> Result<UnitState> {
         let mut command = Command::new("systemctl");
-        command.args([
-            "show",
-            UNIT,
-            "--property=ActiveState,SubState,MainPID,NRestarts,ActiveEnterTimestampMonotonic,\
-             Result,UnitFileState,InactiveEnterTimestampMonotonic,ExecMainExitTimestampMonotonic",
-        ]);
-        let bytes = output(command).map_err(|_| failure("unit state unavailable"))?;
+        command
+            .args([
+                "show",
+                UNIT,
+                "--property=ActiveState,SubState,MainPID,NRestarts,ActiveEnterTimestampMonotonic,\
+                 Result,UnitFileState,InactiveEnterTimestampMonotonic,ExecMainExitTimestampMonotonic",
+            ])
+            .stdin(Stdio::null());
+        let bytes = run_output_bounded(command, SYSTEMCTL_TIMEOUT, SYSTEMCTL_OUTPUT_MAX_BYTES)
+            .map_err(|_| failure("unit state unavailable"))?;
         Ok(UnitState::parse(&String::from_utf8_lossy(&bytes)))
     }
     fn systemctl(&self, args: &[&str]) -> Result<()> {
-        match Command::new("systemctl").args(args).status() {
-            Ok(status) if status.success() => Ok(()),
-            _ => Err(failure("systemctl refused a request")),
+        let mut command = Command::new("systemctl");
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if finished_well_within(command, SYSTEMCTL_TIMEOUT) {
+            Ok(())
+        } else {
+            Err(failure("systemctl refused a request"))
         }
     }
     fn exe(&self, pid: u32) -> Option<(u64, u64)> {
@@ -196,8 +214,21 @@ impl Host for Systemd {
     }
 }
 
-/// Runs our own helper to its end; killed and `false` when it takes longer.
+/// Kills a child's entire process group (`SIGKILL`) and reaps the child.
+fn kill_process_group_and_reap(child: &mut std::process::Child) {
+    let _ignored = rustix::process::kill_process_group(
+        rustix::process::Pid::from_child(child),
+        rustix::process::Signal::KILL,
+    );
+    let _ignored = child.kill();
+    let _ignored = child.wait();
+}
+
+/// Runs a child command inside its own process group (`process_group(0)`) up
+/// to `limit`; kills the entire process group and returns `false` on timeout
+/// or failure. Rust-native replacement for spawning `timeout`.
 fn finished_well_within(mut command: Command, limit: Duration) -> bool {
+    command.process_group(0);
     let Ok(mut child) = command.spawn() else {
         return false;
     };
@@ -206,15 +237,63 @@ fn finished_well_within(mut command: Command, limit: Duration) -> bool {
         match child.try_wait() {
             Ok(Some(status)) => return status.success(),
             Ok(None) if started.elapsed() < limit => {
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(50));
             }
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_process_group_and_reap(&mut child);
                 return false;
             }
         }
     }
+}
+
+/// Runs a child command inside its own process group (`process_group(0)`),
+/// draining bounded stdout concurrently so the child never deadlocks on a full
+/// pipe buffer, and killing the entire process group on timeout.
+fn run_output_bounded(mut command: Command, limit: Duration, max_bytes: u64) -> Result<Vec<u8>> {
+    command
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = command
+        .spawn()
+        .map_err(|_| failure("required local tool unavailable"))?;
+    let Some(stdout) = child.stdout.take() else {
+        kill_process_group_and_reap(&mut child);
+        return Err(failure("local tool output unavailable"));
+    };
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout
+            .take(max_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map(|_| bytes)
+    });
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < limit => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => {
+                kill_process_group_and_reap(&mut child);
+                let _ignored = reader.join();
+                return Err(failure("local tool timed out"));
+            }
+        }
+    };
+    let bytes = reader
+        .join()
+        .map_err(|_| failure("local tool output unavailable"))?
+        .map_err(|_| failure("local tool output unavailable"))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(failure("local tool output refused"));
+    }
+    if !status.success() {
+        return Err(failure("local tool failed"));
+    }
+    Ok(bytes)
 }
 
 /// `SELECT 1` over HTTP is answered with 200.
@@ -311,6 +390,93 @@ fn proven(root: &Path, snapshot: &Snapshot, host: &impl Host) -> Result<()> {
     Ok(())
 }
 
+fn open_regular_nofollow(path: &Path) -> std::io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+fn read_regular_nofollow_capped(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    let file = open_regular_nofollow(path)?;
+    if file.metadata()?.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds size cap",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds size cap",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Streaming byte-for-byte comparison of two regular files opened with
+/// `O_NOFOLLOW | O_NONBLOCK`, never buffering whole files in memory.
+fn files_equal_nofollow(a_path: &Path, b_path: &Path) -> std::io::Result<bool> {
+    let mut a = open_regular_nofollow(a_path)?;
+    let mut b = open_regular_nofollow(b_path)?;
+    let (a_len, b_len) = (a.metadata()?.len(), b.metadata()?.len());
+    if a_len != b_len || a_len > COPY_MAX_BYTES {
+        return Ok(false);
+    }
+    let mut buf_a = vec![0_u8; 64 * 1024];
+    let mut buf_b = vec![0_u8; 64 * 1024];
+    let mut compared: u64 = 0;
+    loop {
+        let n = a.read(&mut buf_a)?;
+        if n == 0 {
+            let mut extra = [0_u8; 1];
+            return Ok(b.read(&mut extra)? == 0);
+        }
+        compared = compared.saturating_add(n as u64);
+        if compared > COPY_MAX_BYTES {
+            return Ok(false);
+        }
+        if b.read_exact(&mut buf_b[..n]).is_err() {
+            return Ok(false);
+        }
+        if buf_a[..n] != buf_b[..n] {
+            return Ok(false);
+        }
+    }
+}
+
+/// Rejects empty paths, absolute paths, NUL bytes, `.` and `..` traversal.
+fn is_safe_manifest_path(name: &str) -> bool {
+    if name.is_empty()
+        || name.starts_with('/')
+        || name.as_bytes().contains(&0)
+        || name.contains('\\')
+        || name
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return false;
+    }
+    let mut count = 0_usize;
+    for component in Path::new(name).components() {
+        match component {
+            Component::Normal(_) => count += 1,
+            _ => return false,
+        }
+    }
+    count > 0
+}
+
 /// Called right after the snapshot and before the first overwrite: install the
 /// restore tool, record the snapshot, and promote it if the app proves it.
 pub(super) fn arm(root: &Path, snapshot: &Path, tool: &Path, host: &impl Host) -> Result<()> {
@@ -319,7 +485,8 @@ pub(super) fn arm(root: &Path, snapshot: &Path, tool: &Path, host: &impl Host) -
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| failure("snapshot name invalid"))?;
-    let program = fs::read(tool).map_err(|_| failure("restore tool unreadable"))?;
+    let program = read_regular_nofollow_capped(tool, COPY_MAX_BYTES)
+        .map_err(|_| failure("restore tool unreadable"))?;
     replace(&backups.join(TOOL), &program, 0o700)?;
     replace(&backups.join(PREVIOUS), name.as_bytes(), 0o600)?;
     match load(root, PREVIOUS).and_then(|saved| proven(root, &saved, host)) {
@@ -349,19 +516,22 @@ struct Snapshot {
 /// The snapshot a pointer names, refused unless complete and undamaged.
 fn load(root: &Path, pointer: &str) -> Result<Snapshot> {
     let backups = root.join(BACKUPS);
-    let name = fs::read_to_string(backups.join(pointer))
-        .map_err(|_| failure("no such restore point recorded"))?;
+    let name = read_regular_nofollow_capped(&backups.join(pointer), 256)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .ok_or_else(|| failure("no such restore point recorded"))?;
     if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return Err(failure("restore point name invalid"));
     }
     let directory = backups.join(name);
-    if !directory.join("COMPLETE").is_file() {
+    if !matches!(checked_metadata(&directory.join("COMPLETE")), Ok(Some(m)) if m.is_file()) {
         return Err(failure("the snapshot is incomplete"));
     }
-    let manifest: serde_json::Value = fs::read(directory.join("manifest.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .ok_or_else(|| failure("the snapshot manifest is unreadable"))?;
+    let manifest: serde_json::Value =
+        read_regular_nofollow_capped(&directory.join("manifest.json"), METADATA_MAX_BYTES)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .ok_or_else(|| failure("the snapshot manifest is unreadable"))?;
     let files = manifest["files"]
         .as_array()
         .ok_or_else(|| failure("the snapshot manifest is invalid"))?;
@@ -369,13 +539,17 @@ fn load(root: &Path, pointer: &str) -> Result<Snapshot> {
     let mut rows = Vec::new();
     for file in files.iter().filter(|file| file["present"] == true) {
         let row = row(file).ok_or_else(|| failure("the snapshot manifest is invalid"))?;
+        let snapshot_file = directory.join("files").join(&row.name);
+        if !matches!(checked_metadata(&snapshot_file), Ok(Some(m)) if m.is_file()) {
+            return Err(failure("the snapshot manifest is invalid"));
+        }
         hashes.arg(format!("files/{}", row.name));
         if belongs_to_build(&row.name) {
             rows.push(row);
         }
     }
     hashes.arg("manifest.json");
-    let expected = fs::read(directory.join("SHA256SUMS"))
+    let expected = read_regular_nofollow_capped(&directory.join("SHA256SUMS"), METADATA_MAX_BYTES)
         .map_err(|_| failure("the snapshot checksums are unreadable"))?;
     if output(hashes).ok().as_ref() != Some(&expected) {
         return Err(failure("the snapshot is damaged"));
@@ -387,9 +561,13 @@ fn load(root: &Path, pointer: &str) -> Result<Snapshot> {
 }
 
 fn row(file: &serde_json::Value) -> Option<Row> {
+    let name = file["path"].as_str()?;
+    if !is_safe_manifest_path(name) {
+        return None;
+    }
     let number = |key: &str| u32::try_from(file[key].as_u64()?).ok();
     Some(Row {
-        name: file["path"].as_str()?.to_string(),
+        name: name.to_string(),
         mode: number("mode")? & 0o7777,
         uid: number("uid")?,
         gid: number("gid")?,
@@ -406,32 +584,46 @@ fn unchanged(source: &Path, target: &Path, row: &Row) -> Result<bool> {
         && now.mode() & 0o7777 == row.mode
         && now.uid() == row.uid
         && now.gid() == row.gid
-        && matches!((fs::read(source), fs::read(target)), (Ok(a), Ok(b)) if a == b))
+        && files_equal_nofollow(source, target).unwrap_or(false))
 }
 
-/// Copies `source` into a brand-new private file at `temp` (`O_CREAT|O_EXCL|O_NOFOLLOW`,
-/// mode `0o600`) and returns the open handle so the caller can `fchown`/`fchmod`/sync
-/// without a close-then-reopen TOCTOU window.
+/// Copies `source` into a brand-new private file at `temp`
+/// (`O_CREAT|O_EXCL|O_NOFOLLOW|O_NONBLOCK`, mode `0o600`) via bounded streaming
+/// I/O (no unbounded read-to-vec) and returns the open handle so the caller
+/// can `fchown`/`fchmod`/sync without a close-then-reopen TOCTOU window.
 fn copy_private(source: &Path, temp: &Path) -> std::io::Result<File> {
-    let mut src = OpenOptions::new()
-        .read(true)
-        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
-        .open(source)?;
-    if !src.metadata()?.is_file() {
+    let mut src = open_regular_nofollow(source)?;
+    if src.metadata()?.len() > COPY_MAX_BYTES {
         return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "non-regular snapshot file",
+            std::io::ErrorKind::InvalidData,
+            "snapshot file exceeds size cap",
         ));
     }
-    let mut body = Vec::new();
-    src.read_to_end(&mut body)?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
         .open(temp)?;
-    file.write_all(&body)?;
+    let copied = match std::io::copy(
+        &mut Read::by_ref(&mut src).take(COPY_MAX_BYTES.saturating_add(1)),
+        &mut file,
+    ) {
+        Ok(n) => n,
+        Err(err) => {
+            drop(file);
+            let _ignored = fs::remove_file(temp);
+            return Err(err);
+        }
+    };
+    if copied > COPY_MAX_BYTES {
+        drop(file);
+        let _ignored = fs::remove_file(temp);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "snapshot file exceeds size cap",
+        ));
+    }
     Ok(file)
 }
 
@@ -562,15 +754,55 @@ fn one_at_a_time(root: &Path) -> Option<File> {
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
         .open(path)
         .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
     file.lock().ok().map(|()| file)
+}
+
+/// Non-blocking exclusive `.restore-lock` acquisition for `--auto-restore`
+/// so two auto-restores (or a deploy restore and an auto-restore) never race.
+/// Returns `Err` when another live process holds the lock or the lock path is
+/// unsafe; `Ok(None)` when the backups folder does not exist yet or the
+/// filesystem does not support `flock`.
+fn try_one_at_a_time(root: &Path) -> Result<Option<File>> {
+    let path = root.join(BACKUPS).join(LOCK);
+    let file = match OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(failure("restore lock unavailable")),
+    };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Err(failure("restore lock is not a regular file"));
+    }
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            Err(failure("another restore is already running"))
+        }
+        Err(std::fs::TryLockError::Error(_)) => Ok(None),
+    }
 }
 
 /// Leave a good build installed and running, over a database that answers.
 pub(super) fn restore(root: &Path, host: &impl Host) -> Result<Outcome> {
     let _held = one_at_a_time(root);
+    restore_locked(root, host)
+}
+
+/// Inner [`restore`] called when the caller already holds `.restore-lock`
+/// (avoiding same-process re-entrant `flock` deadlock).
+fn restore_locked(root: &Path, host: &impl Host) -> Result<Outcome> {
     with_database(host, restore_build(root, host)?)
 }
 
@@ -1587,5 +1819,121 @@ mod tests {
         let temp4 = host.root.join(".tickvault.sym.restore");
         assert!(stage_with(&sym_src, &temp4, &row, enospc).is_err());
         assert!(!temp4.exists());
+    }
+
+    #[test]
+    fn test_wave45_crossverify_coverage_lift_and_smoke_test_bounded_restore() {
+        // 1. Rust-native bounded child output runner (no external timeout binary).
+        let mut ok_cmd = Command::new("git");
+        ok_cmd.arg("--version");
+        let ver = run_output_bounded(ok_cmd, Duration::from_secs(10), 1024).expect("git version");
+        assert!(String::from_utf8_lossy(&ver).contains("git version"));
+
+        // Oversize output refused.
+        let mut small_cap = Command::new("git");
+        small_cap.arg("--version");
+        let cap_err = run_output_bounded(small_cap, Duration::from_secs(10), 4)
+            .expect_err("oversize output must be refused");
+        assert!(cap_err.contains("output refused"), "{cap_err}");
+
+        // Hanging child killed via process group on deadline.
+        let mut hang = Command::new("git");
+        hang.args(["hash-object", "--stdin"]);
+        let (reader, writer) = std::io::pipe().expect("pipe");
+        hang.stdin(reader);
+        let timeout_err = run_output_bounded(hang, Duration::from_millis(200), 1024)
+            .expect_err("hanging child must time out");
+        assert!(timeout_err.contains("timed out"), "{timeout_err}");
+        drop(writer);
+
+        // 2. Manifest path traversal and symlink rejection.
+        assert!(is_safe_manifest_path(APP));
+        for bad in [
+            "",
+            "/etc/passwd",
+            "../etc/passwd",
+            "opt/tickvault/bin/../../etc/shadow",
+            "opt/./tickvault/bin/tickvault",
+            "opt/tickvault\0/bin/tickvault",
+        ] {
+            assert!(!is_safe_manifest_path(bad), "{bad} must be rejected");
+            let entry = serde_json::json!({
+                "path": bad,
+                "present": true,
+                "mode": 0o755,
+                "uid": 0,
+                "gid": 0,
+                "mtime_secs": 1_700_000_000,
+                "mtime_nanos": 0
+            });
+            assert!(row(&entry).is_none(), "row() must reject {bad}");
+        }
+
+        // Snapshot file replaced with a symlink is refused by load().
+        let host = TestBox::new();
+        host.install("A");
+        host.run_installed(PROVEN_SECS);
+        let snap = host.preserve();
+        let snap_app = snap.join("files").join(APP);
+        let decoy = host.root.join("decoy");
+        fs::write(&decoy, b"A").unwrap();
+        fs::remove_file(&snap_app).unwrap();
+        std::os::unix::fs::symlink(&decoy, &snap_app).unwrap();
+        assert!(load(&host.root, PREVIOUS).is_err());
+
+        // 3. Multi-chunk streaming copy_private + files_equal_nofollow.
+        let big_src = host.root.join("big-src");
+        let big_dst = host.root.join("big-dst");
+        let payload: Vec<u8> = (0..(150 * 1024)).map(|i| (i % 251) as u8).collect();
+        fs::write(&big_src, &payload).unwrap();
+        let _copied = copy_private(&big_src, &big_dst).expect("streaming copy");
+        assert!(files_equal_nofollow(&big_src, &big_dst).unwrap());
+        let sym_dst = host.root.join("big-sym");
+        std::os::unix::fs::symlink(&big_dst, &sym_dst).unwrap();
+        assert!(files_equal_nofollow(&big_src, &sym_dst).is_err());
+
+        // 4. auto_restore enforces .restore-lock against concurrent restore.
+        let locked_host = TestBox::crash_looped(3_600);
+        let held = one_at_a_time(&locked_host.root).expect("acquire lock");
+        let err_auto = auto_restore(&locked_host.root, &locked_host)
+            .expect_err("concurrent auto_restore must fail closed");
+        assert!(err_auto.contains("already running"), "{err_auto}");
+        let err_or = restore_or_start_again(&locked_host.root, &locked_host)
+            .expect_err("concurrent restore_or_start_again must fail closed");
+        assert!(err_or.contains("already running"), "{err_or}");
+        assert!(locked_host.calls.borrow().is_empty());
+        drop(held);
+
+        // 5. auto_restore recomputes fresh ist_day() after the 5-minute wait (midnight rollover).
+        let roll_host = TestBox::crash_looped(3_600);
+        fs::remove_file(roll_host.root.join(BACKUPS).join(LAST_GOOD)).unwrap();
+        roll_host.write(&format!("{BACKUPS}/STARTS"), "20000 7");
+        let calls = Cell::new(0_u32);
+        let started = auto_restore::start_again_with_clock(&roll_host.root, &roll_host, || {
+            let n = calls.get();
+            calls.set(n + 1);
+            if n == 0 { 20_000 } else { 20_001 }
+        })
+        .expect("start_again_with_clock");
+        assert!(started);
+        assert_eq!(
+            roll_host.read(&format!("{BACKUPS}/STARTS")),
+            "20001 1",
+            "post-wait ist_day() rollover must reset counter on the new IST day"
+        );
+
+        // 6. Crossverify & coverage-report 32 MiB cap parity constants.
+        assert_eq!(
+            tickvault_app::dhan_live_crossverify::XVERIFY_LIVE_MAX_BODY_BYTES,
+            32 * 1024 * 1024
+        );
+        assert_eq!(
+            tickvault_app::coverage_report_boot::COVERAGE_QUERY_MAX_BODY_BYTES,
+            32 * 1024 * 1024
+        );
+        assert_eq!(
+            tickvault_app::coverage_report_boot::SPOT_LIST_MAX_BYTES,
+            32 * 1024 * 1024
+        );
     }
 }

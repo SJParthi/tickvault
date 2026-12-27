@@ -30,9 +30,9 @@ fn test_<module>_<function>_<scenario>_<expected_outcome>()
 
 ## Coverage Thresholds
 - Single source of truth: `quality/crate-coverage-thresholds.toml` — ratcheted
-  per-crate LINE-coverage floors (app 87.0 · core 94.5 · storage 93.7 ·
+  per-crate LINE-coverage floors (app 87.2 · core 94.5 · storage 93.7 ·
   trading 97.1 · api 98.6 · common 99.4 · default 63.0; raised 2026-11-13, B3,
-  and 2026-12-26, Wave 44;
+  and 2026-12-27, Wave 45;
   test code inside src counts as covered in these, so a second check floors
   production-only coverage from the `[production]` table). Floors only move up
   (`coverage_threshold_lockdown.rs` ratchet); 100% remains the target.

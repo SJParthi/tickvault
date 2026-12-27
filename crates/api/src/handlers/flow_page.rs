@@ -904,6 +904,15 @@ fn contracts_html_indexed(
     (!body.is_empty()).then_some(body)
 }
 
+fn flow_unavailable_page() -> Response {
+    plain_page(
+        StatusCode::SERVICE_UNAVAILABLE,
+        TITLE,
+        REFRESH_SECS,
+        "<p class=\"look\">This page could not be drawn in time. It tries again by itself.</p>",
+    )
+}
+
 /// The index options at the money and the busiest contracts.
 // TEST-EXEMPT: covered by test_flow_pages_answer_before_the_first_picture (tests/route_coverage.rs).
 pub async fn flow_list() -> Response {
@@ -916,7 +925,7 @@ pub async fn flow_list() -> Response {
     {
         return plain_page(StatusCode::OK, TITLE, REFRESH_SECS, &body);
     }
-    let rendered = tokio::task::spawn_blocking(move || {
+    let rendered = crate::response_cache::run_blocking_bounded(move || {
         let gen_now = tickvault_storage::memory_watchdog::shed_generation();
         let body: Arc<str> = Arc::from(list_html(&s, &day, now_ist_ns()));
         let put_gen = tickvault_storage::memory_watchdog::shed_generation();
@@ -940,15 +949,9 @@ pub async fn flow_list() -> Response {
         body
     })
     .await;
-    match rendered {
-        Ok(body) => plain_page(StatusCode::OK, TITLE, REFRESH_SECS, &body),
-        Err(_) => plain_page(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            TITLE,
-            REFRESH_SECS,
-            "<p class=\"look\">This page could not be drawn. It tries again by itself.</p>",
-        ),
-    }
+    rendered.map_or_else(flow_unavailable_page, |body| {
+        plain_page(StatusCode::OK, TITLE, REFRESH_SECS, &body)
+    })
 }
 
 /// One contract, by tickvault's own name. 404 for a name that is not listed.
@@ -969,7 +972,7 @@ pub async fn flow_of(Path(contract): Path<String>) -> Response {
         return plain_page(StatusCode::OK, &contract, REFRESH_SECS, &body);
     }
     let lookup_name = contract.clone();
-    let rendered = tokio::task::spawn_blocking(move || {
+    let rendered = crate::response_cache::run_blocking_bounded(move || {
         let gen_now = tickvault_storage::memory_watchdog::shed_generation();
         let index_seq = latest_option_chain_with_day()
             .is_some_and(|(_, _, latest_seq)| latest_seq == publish_seq)
@@ -1007,19 +1010,14 @@ pub async fn flow_of(Path(contract): Path<String>) -> Response {
     })
     .await;
     match rendered {
-        Ok(Some(body)) => plain_page(StatusCode::OK, &contract, REFRESH_SECS, &body),
-        Ok(None) => plain_page(
+        Some(Some(body)) => plain_page(StatusCode::OK, &contract, REFRESH_SECS, &body),
+        Some(None) => plain_page(
             StatusCode::NOT_FOUND,
             TITLE,
             REFRESH_SECS,
             "<p>There is no option under that name now. <a href=\"/flow\">All options</a></p>",
         ),
-        Err(_) => plain_page(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            TITLE,
-            REFRESH_SECS,
-            "<p class=\"look\">This page could not be drawn. It tries again by itself.</p>",
-        ),
+        None => flow_unavailable_page(),
     }
 }
 
@@ -1705,6 +1703,10 @@ mod wave42_tests {
                 .get_for_snapshot("K1", &s2, &d2, 2, now, 0)
                 .as_deref(),
             Some("fresh-s2")
+        );
+        assert_eq!(
+            flow_unavailable_page().status(),
+            StatusCode::SERVICE_UNAVAILABLE
         );
     }
 }

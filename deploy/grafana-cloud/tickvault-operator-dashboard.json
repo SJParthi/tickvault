@@ -507,6 +507,7 @@
       "fieldConfig": {
         "defaults": {
           "noValue": "NO DATA (STALE)",
+          "unit": "currencyINR",
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -1030,7 +1031,7 @@
         {
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT kind, count() AS snapshots FROM cas_snapshots WHERE ts >= date_trunc('day', dateadd('m', 330, now())) GROUP BY kind ORDER BY kind;",
+          "rawSql": "SELECT kind, count() AS snapshots FROM cas_snapshots WHERE ts >= date_trunc('day', dateadd('m', 330, now())) GROUP BY kind ORDER BY kind LIMIT 100;",
           "refId": "A"
         }
       ]
@@ -2259,7 +2260,7 @@
             {
               "format": "table",
               "rawQuery": true,
-              "rawSql": "SELECT index_name, status, feed, source, count() AS members, to_str(max(last_seen_date), 'yyyy-MM-dd') AS last_seen FROM index_constituency GROUP BY index_name, status, feed, source ORDER BY index_name LIMIT 100;",
+              "rawSql": "SELECT index_name, status, feed, source, count() AS members, to_str(max(last_seen_date), 'yyyy-MM-dd') AS last_seen FROM index_constituency GROUP BY index_name, status, feed, source ORDER BY index_name LIMIT 500;",
               "refId": "A"
             }
           ]

@@ -21,6 +21,10 @@ on:
         default: '3600'
         type: string
 
+concurrency:
+  group: fuzz
+  cancel-in-progress: false
+
 permissions:
   contents: read
   issues: write

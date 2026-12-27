@@ -16,9 +16,10 @@
 //!
 //! An exit owed is sent through the chain's own `decide`, so it is priced,
 //! clamped and written down like a strategy exit. It is asked again until the
-//! trade is closed. A strategy exit is owed only when it was refused (at the
-//! decision or while its fill was worked out), never for the remainder of one
-//! that was sent.
+//! trade is closed. A strategy exit is owed when it was refused (at the
+//! decision or while its fill was worked out), when a `Finished::Filled` exit
+//! could not be booked, or for the unfilled whole-lot remainder of a partial
+//! fill (`restart_after_finished`).
 //!
 //! Cost: one atomic load per pass, one array read per traded second of any
 //! instrument, and a few compares for a handed-over trade. Nothing per tick,
@@ -458,22 +459,44 @@ impl<E: StrategyEngine> LiveFillChain<E> {
     }
 
     /// The same for an exit refused after it was held (a late price, a dropped
-    /// tick or gap in its fill window, a fill model refusal): nothing of it
-    /// was sent. O(1).
+    /// tick or gap in its fill window, a fill model refusal) OR a
+    /// `Finished::Filled` exit whose whole-lot fill fell short of `order.qty`
+    /// (zero or partial fill). Runs before `net_shares` is reduced, so passing
+    /// `order.qty` sets `keep = |net_before| - order.qty` and leaves the exact
+    /// unfilled remainder owed once `filled_whole` is deducted. O(1).
     pub(super) fn restart_after_finished(&mut self, done: &Finished<OrderMeta>) {
         if self.restart.trades.is_empty() {
             return;
         }
-        let order = match done {
+        let (order, filled_whole) = match done {
             Finished::LatePrice { order }
             | Finished::LateFillPrice { order }
             | Finished::Tainted { order, .. }
-            | Finished::Refused { order, .. } => order,
-            Finished::Filled { .. } => return,
+            | Finished::Refused { order, .. } => (order, 0),
+            Finished::Filled { order, summary, .. } => {
+                let lot = u64::from(order.meta.lot_size.max(1));
+                (order, (summary.filled_qty / lot) * lot)
+            }
         };
-        if order.reduce_only {
+        if order.reduce_only && filled_whole < order.qty {
             let qty = i64::try_from(order.qty).unwrap_or(i64::MAX);
             self.owe_refused(order.key_index, order.side, qty);
+        }
+    }
+
+    /// Re-owes a handed-over trade's exit when a `Finished::Filled` order
+    /// could not be booked (outbox overflow or unknown exchange segment)
+    /// before `net_shares` was reduced. O(1).
+    pub(super) fn restart_owe_unbooked_exit(
+        &mut self,
+        ki: u32,
+        side: Side,
+        qty: u64,
+        reduce_only: bool,
+    ) {
+        if !self.restart.trades.is_empty() && reduce_only {
+            let qty_i = i64::try_from(qty).unwrap_or(i64::MAX);
+            self.owe_refused(ki, side, qty_i);
         }
     }
 

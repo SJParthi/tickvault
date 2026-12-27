@@ -137,14 +137,14 @@ pub(super) async fn read_daily_checks(
         query_rows(client, base_url, &long),
         query_rows(client, base_url, &month),
         query_rows(client, base_url, &card),
-        tokio::task::spawn_blocking(|| {
+        crate::response_cache::run_blocking_bounded(|| {
             newest_marker_day(Path::new(DAILY_MARKER_DIR), LONG_CANDLE_MARKER_PREFIX)
         }),
     );
     DailyChecks {
         cross_verify,
         long_candles,
-        long_candles_passed: passed.ok().flatten(),
+        long_candles_passed: passed.flatten(),
         option_month,
         report_card,
     }

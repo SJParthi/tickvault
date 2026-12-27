@@ -31,6 +31,10 @@ on:
     paths:
       - '.github/workflows/safety.yml'
 
+concurrency:
+  group: safety-${{ github.event_name == 'push' && github.sha || 'weekly' }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
   issues: write            # Create issues on failure

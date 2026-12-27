@@ -365,6 +365,34 @@ impl FirstPacketLatencyBuckets {
     }
 }
 
+/// Cached `metrics::Counter` handles for every outcome label plus the two
+/// unlabelled alarmed twins, resolved once per tracker so hot `observe_at`
+/// resolutions perform O(1) atomic increments without metrics registry lookups.
+#[derive(Debug)]
+struct FirstPacketOutcomeCounters {
+    arrived: metrics::Counter,
+    arrived_total: metrics::Counter,
+    silent_window: metrics::Counter,
+    silent_total: metrics::Counter,
+    refused: metrics::Counter,
+    unmeasurable: metrics::Counter,
+    reordered: metrics::Counter,
+}
+
+impl FirstPacketOutcomeCounters {
+    fn resolve() -> Self {
+        Self {
+            arrived: metrics::counter!(FIRST_PACKET_OUTCOME, "outcome" => "arrived"),
+            arrived_total: metrics::counter!(FIRST_PACKET_ARRIVED_TOTAL),
+            silent_window: metrics::counter!(FIRST_PACKET_OUTCOME, "outcome" => "silent_window"),
+            silent_total: metrics::counter!(FIRST_PACKET_SILENT_TOTAL),
+            refused: metrics::counter!(FIRST_PACKET_OUTCOME, "outcome" => "refused"),
+            unmeasurable: metrics::counter!(FIRST_PACKET_OUTCOME, "outcome" => "unmeasurable"),
+            reordered: metrics::counter!(FIRST_PACKET_OUTCOME, "outcome" => "reordered"),
+        }
+    }
+}
+
 /// Awaited subscribes, keyed on the I-P1-11 composite.
 #[derive(Debug)]
 pub struct DepthFirstPacketTracker {
@@ -377,6 +405,12 @@ pub struct DepthFirstPacketTracker {
     pending_count: AtomicUsize,
     /// Fixed-size zero-alloc atomic latency buckets flushed on cold publish.
     latency: FirstPacketLatencyBuckets,
+    /// Cached outcome counter handles, lazily resolved once per tracker in
+    /// production (`#[cfg(not(test))]`). Unit tests resolve dynamically per
+    /// call so calling a shared tracker before installing a local recorder
+    /// never permanently pins its handles to `Counter::noop()`.
+    #[cfg(not(test))]
+    outcomes: OnceLock<FirstPacketOutcomeCounters>,
 }
 
 impl Default for DepthFirstPacketTracker {
@@ -396,7 +430,16 @@ impl DepthFirstPacketTracker {
             ),
             pending_count: AtomicUsize::new(0),
             latency: FirstPacketLatencyBuckets::new(),
+            #[cfg(not(test))]
+            outcomes: OnceLock::new(),
         }
+    }
+
+    #[cfg(not(test))]
+    #[inline]
+    fn outcome_counters(&self) -> &FirstPacketOutcomeCounters {
+        self.outcomes
+            .get_or_init(FirstPacketOutcomeCounters::resolve)
     }
 
     /// Starts the clock for a contract whose swap has just been QUEUED.
@@ -456,7 +499,7 @@ impl DepthFirstPacketTracker {
         may_already_be_streaming: bool,
     ) -> bool {
         if may_already_be_streaming {
-            metrics::counter!(FIRST_PACKET_OUTCOME, "outcome" => "unmeasurable").increment(1);
+            self.outcome_counters().unmeasurable.increment(1);
             return false;
         }
         let pinned = self.pending.pin();
@@ -488,7 +531,7 @@ impl DepthFirstPacketTracker {
             if pinned.update(key, |_| at_nanos).is_some() {
                 return true;
             }
-            metrics::counter!(FIRST_PACKET_OUTCOME, "outcome" => "refused").increment(1);
+            self.outcome_counters().refused.increment(1);
             return false;
         }
         if pinned.insert(key, at_nanos).is_some() {
@@ -571,13 +614,14 @@ impl DepthFirstPacketTracker {
         // The entry is CONSUMED either way — the contract has delivered a
         // packet, so it is not dark and must not later age into
         // `silent_window`; only the measurement is refused.
+        let counters = self.outcome_counters();
         if at_nanos < subscribed_at {
-            metrics::counter!(FIRST_PACKET_OUTCOME, "outcome" => "reordered").increment(1);
+            counters.reordered.increment(1);
             return None;
         }
         let elapsed = at_nanos.saturating_sub(subscribed_at);
-        metrics::counter!(FIRST_PACKET_OUTCOME, "outcome" => "arrived").increment(1);
-        metrics::counter!(FIRST_PACKET_ARRIVED_TOTAL).increment(1);
+        counters.arrived.increment(1);
+        counters.arrived_total.increment(1);
         self.latency.record_nanos(elapsed);
         Some(elapsed)
     }
@@ -630,9 +674,9 @@ impl DepthFirstPacketTracker {
             }
         }
         if expired > 0 {
-            metrics::counter!(FIRST_PACKET_OUTCOME, "outcome" => "silent_window")
-                .increment(expired as u64);
-            metrics::counter!(FIRST_PACKET_SILENT_TOTAL).increment(expired as u64);
+            let counters = self.outcome_counters();
+            counters.silent_window.increment(expired as u64);
+            counters.silent_total.increment(expired as u64);
         }
         expired
     }
@@ -663,6 +707,18 @@ pub fn pre_register_first_packet_counters() {
 pub fn global_depth_first_packet_tracker() -> &'static Arc<DepthFirstPacketTracker> {
     static TRACKER: std::sync::OnceLock<Arc<DepthFirstPacketTracker>> = std::sync::OnceLock::new();
     TRACKER.get_or_init(|| Arc::new(DepthFirstPacketTracker::new()))
+}
+
+#[cfg(test)]
+impl DepthFirstPacketTracker {
+    /// Resolves outcome counters dynamically on every test call so reusing a
+    /// tracker (including [`global_depth_first_packet_tracker`]) across
+    /// `metrics::with_local_recorder` scopes or after an unrecorded call
+    /// never permanently locks handles to `Counter::noop()`.
+    #[inline]
+    fn outcome_counters(&self) -> FirstPacketOutcomeCounters {
+        FirstPacketOutcomeCounters::resolve()
+    }
 }
 
 #[cfg(test)]
@@ -1026,10 +1082,56 @@ mod tests {
         );
         let src = include_str!("depth_first_packet.rs");
         let prod = src.split("#[cfg(test)]").next().unwrap_or_default();
-        assert!(prod.contains("counter!(FIRST_PACKET_ARRIVED_TOTAL).increment(1)"));
-        assert!(prod.contains("counter!(FIRST_PACKET_SILENT_TOTAL).increment(expired as u64)"));
+        assert!(prod.contains("arrived_total: metrics::counter!(FIRST_PACKET_ARRIVED_TOTAL)"));
+        assert!(prod.contains("silent_total: metrics::counter!(FIRST_PACKET_SILENT_TOTAL)"));
+        assert!(prod.contains("counters.arrived_total.increment(1)"));
+        assert!(prod.contains("counters.silent_total.increment(expired as u64)"));
         assert!(prod.contains("counter!(FIRST_PACKET_ARRIVED_TOTAL).increment(0)"));
         assert!(prod.contains("counter!(FIRST_PACKET_SILENT_TOTAL).increment(0)"));
+
+        // Behavioural verification: OnceLock-cached handles emit both alarmed twins.
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let tracker = DepthFirstPacketTracker::new();
+        metrics::with_local_recorder(&recorder, || {
+            pre_register_first_packet_counters();
+            assert!(tracker.record_subscribe_at(
+                101,
+                ExchangeSegment::NseFno,
+                DepthFeedKind::Twenty,
+                T0,
+                false,
+            ));
+            assert!(tracker.record_subscribe_at(
+                102,
+                ExchangeSegment::NseFno,
+                DepthFeedKind::Twenty,
+                T0,
+                false,
+            ));
+            assert_eq!(
+                tracker.observe_at(
+                    101,
+                    ExchangeSegment::NseFno.binary_code(),
+                    DepthFeedKind::Twenty,
+                    T0 + 2 * NANOS_PER_MILLI,
+                ),
+                Some(2 * NANOS_PER_MILLI)
+            );
+            assert_eq!(
+                tracker.sweep_expired_at(T0 + (FIRST_PACKET_WINDOW_SECS + 1) * NANOS_PER_SEC),
+                1
+            );
+        });
+        let rendered = handle.render();
+        assert!(
+            rendered.contains("tv_depth_first_packet_arrived_total 1"),
+            "rendered={rendered}"
+        );
+        assert!(
+            rendered.contains("tv_depth_first_packet_silent_total 1"),
+            "rendered={rendered}"
+        );
     }
 
     /// The bug this pins: `record_subscribe_at` keyed on `segment as u8`
@@ -1212,5 +1314,122 @@ mod tests {
                 "rendered={rendered}"
             );
         });
+    }
+
+    #[test]
+    fn outcome_counters_do_not_lock_to_noop_when_called_before_local_recorder() {
+        let tracker = DepthFirstPacketTracker::new();
+        let fno_code = ExchangeSegment::NseFno.binary_code();
+
+        // 1. Call `observe_at` OUTSIDE any `with_local_recorder` scope (the
+        //    shape `depth_unsubscribe_probe::resolve_watch` exercises on the
+        //    global tracker) for both reordered and arrived outcomes.
+        assert!(tracker.record_subscribe_at(
+            501,
+            ExchangeSegment::NseFno,
+            DepthFeedKind::TwoHundred,
+            T0,
+            false,
+        ));
+        assert_eq!(
+            tracker.observe_at(501, fno_code, DepthFeedKind::TwoHundred, 0),
+            None
+        );
+        assert!(tracker.record_subscribe_at(
+            502,
+            ExchangeSegment::NseFno,
+            DepthFeedKind::Twenty,
+            T0,
+            false,
+        ));
+        assert_eq!(
+            tracker.observe_at(
+                502,
+                fno_code,
+                DepthFeedKind::Twenty,
+                T0 + 3 * NANOS_PER_MILLI,
+            ),
+            Some(3 * NANOS_PER_MILLI)
+        );
+
+        // 2. Reuse the exact same tracker INSIDE `with_local_recorder`:
+        //    outcome counters must resolve dynamically into the active
+        //    recorder instead of staying pinned to `Counter::noop()`.
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            assert!(tracker.record_subscribe_at(
+                503,
+                ExchangeSegment::NseFno,
+                DepthFeedKind::Twenty,
+                T0,
+                false,
+            ));
+            assert_eq!(
+                tracker.observe_at(
+                    503,
+                    fno_code,
+                    DepthFeedKind::Twenty,
+                    T0 + 5 * NANOS_PER_MILLI,
+                ),
+                Some(5 * NANOS_PER_MILLI)
+            );
+            assert!(tracker.record_subscribe_at(
+                504,
+                ExchangeSegment::NseFno,
+                DepthFeedKind::Twenty,
+                T0,
+                false,
+            ));
+            assert_eq!(
+                tracker.observe_at(504, fno_code, DepthFeedKind::Twenty, T0 - 1),
+                None
+            );
+        });
+        let rendered = handle.render();
+        assert!(
+            rendered.contains("tv_depth_first_packet_total{outcome=\"arrived\"} 1"),
+            "rendered={rendered}"
+        );
+        assert!(
+            rendered.contains("tv_depth_first_packet_arrived_total 1"),
+            "rendered={rendered}"
+        );
+        assert!(
+            rendered.contains("tv_depth_first_packet_total{outcome=\"reordered\"} 1"),
+            "rendered={rendered}"
+        );
+
+        // 3. Reusing the same tracker in a second independent local recorder
+        //    also records cleanly into the new recorder.
+        let recorder2 = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle2 = recorder2.handle();
+        metrics::with_local_recorder(&recorder2, || {
+            assert!(tracker.record_subscribe_at(
+                505,
+                ExchangeSegment::NseFno,
+                DepthFeedKind::Twenty,
+                T0,
+                false,
+            ));
+            assert_eq!(
+                tracker.observe_at(
+                    505,
+                    fno_code,
+                    DepthFeedKind::Twenty,
+                    T0 + 7 * NANOS_PER_MILLI,
+                ),
+                Some(7 * NANOS_PER_MILLI)
+            );
+        });
+        let rendered2 = handle2.render();
+        assert!(
+            rendered2.contains("tv_depth_first_packet_total{outcome=\"arrived\"} 1"),
+            "rendered2={rendered2}"
+        );
+        assert!(
+            rendered2.contains("tv_depth_first_packet_arrived_total 1"),
+            "rendered2={rendered2}"
+        );
     }
 }

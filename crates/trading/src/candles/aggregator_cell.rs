@@ -1723,9 +1723,7 @@ impl AggregatorCell {
             // than live stored. The roll now applies the same rule, and
             // disarms only once it has used the open or moved past the
             // bucket that owns it.
-            let day_start = bucket_start - (bucket_start % 86_400);
-            // The same table form as `is_days_first_session_bucket` (plan ITEM DT).
-            let first_session_start = day_start.saturating_add(tf.first_session_bucket_offset());
+            let first_session_start = days_first_session_bucket_start(tf, bucket_start);
             let use_day_open = self.armed_for_day_open[ord]
                 && prices.day_open > 0.0
                 && bucket_start == first_session_start;
@@ -2093,51 +2091,38 @@ fn widen_range_to_include(state: &mut LiveCandleState, price: f64) {
 /// O(1) — one remainder, one bucket alignment, one compare.
 #[inline]
 pub(crate) fn is_days_first_session_bucket(tf: TfIndex, bucket_start: u32) -> bool {
+    bucket_start == days_first_session_bucket_start(tf, bucket_start)
+}
+
+/// Returns the IST bucket start holding `open_sod` (clamped at or after
+/// `09:15`, matching the candle fold floor) on `bucket_start`'s IST day.
+/// Uses the compile-time `first_session_bucket_offset` table for the ordinary
+/// `09:15` open and `tf.bucket_start` for later special/Muhurat session opens.
+#[inline]
+fn days_first_session_bucket_start_for_open(tf: TfIndex, bucket_start: u32, open_sod: u32) -> u32 {
     let day_start = bucket_start - (bucket_start % 86_400);
-    // `saturating_add`, not `+` (2026-08-25). The release profile is
-    // `overflow-checks = true, panic = "abort"`, so an overflowing add here
-    // does not return a wrong answer — it kills the process, taking all 16
-    // sockets with it, for one tick. `day_start` can reach 4_294_944_000, and
-    // `+ 33_300` exceeds `u32::MAX`.
-    //
-    // Unreachable through today's only caller (the plausibility bounds and the
-    // session gate both block it), and hardened anyway for exactly the reason
-    // `TfIndex::bucket_start` and `catch_up_seal` were: a second call site
-    // would silently reintroduce a remote abort, and the cost of preventing
-    // that is one word.
-    // 2026-08-28: this stays anchored on the MARKET OPEN (09:15) even though
-    // the candle GRID moved to 09:00, and the distinction is the whole point.
-    //
-    // This predicate decides which bar adopts the exchange's OFFICIAL day
-    // open / day high / day low. Those fields describe the REGULAR SESSION.
-    // During the 09:00-09:12 pre-open auction no trade has printed, so the
-    // exchange publishes no day_open at all (0.0, the documented absent
-    // sentinel) - and moving this anchor to 09:00 would have handed the
-    // official day OHLC to a bar that closed fifteen minutes before the
-    // market opened. Every "first bucket adopts the day open" test in this
-    // module caught exactly that, which is why it is worth saying here: the
-    // GRID question ("where do buckets start?") and the ATTRIBUTION question
-    // ("which bar owns the day's official open?") have different answers, and
-    // conflating them silently mis-stamps the opening bar of every day.
-    //
-    // Note this expression already does the right thing on the new grid
-    // WITHOUT arithmetic changes: `bucket_start(09:15)` returns whichever
-    // bucket CONTAINS the market open - 09:15 for 1m/3m/5m/15m, and 09:00 for
-    // the 30m/60m frames whose bucket spans it. That is correct in both
-    // cases: the official open belongs to the bar it actually falls inside.
-    // (⚠ 2026-10-30: stale since the 2026-10-05 move back to a 09:15 grid
-    // (`CANDLE_SESSION_OPEN_SECS_OF_DAY_IST` = 33,300): every frame's bucket
-    // holding the open now starts at 09:15, the 30m and 60m frames included.)
-    //
-    // 2026-10-30 (plan ITEM DT): the expression above was
-    // `tf.bucket_start(day_start.saturating_add(MARKET_OPEN_SECS_OF_DAY_IST))`.
-    // `bucket_start` of a day start plus a constant is that day start plus
-    // the same bucket on day 0, so the offset is now a compile-time table
-    // (`TfIndex::first_session_bucket_offset`). The saturating day near
-    // `u32::MAX` gives `u32::MAX` both ways. Pinned by
-    // `test_first_session_bucket_matches_the_grid_on_every_day`, which checks
-    // every day start that fits a `u32` against the old expression.
-    bucket_start == day_start.saturating_add(tf.first_session_bucket_offset())
+    let clamped_open = open_sod.max(crate::candles::tf_index::CANDLE_SESSION_OPEN_SECS_OF_DAY_IST);
+    if clamped_open == crate::candles::tf_index::CANDLE_SESSION_OPEN_SECS_OF_DAY_IST {
+        // 2026-10-30 (plan ITEM DT): `saturating_add` avoids aborting near u32::MAX,
+        // and the compile-time table matches `tf.bucket_start(day_start + 09:15)` on every day.
+        day_start.saturating_add(tf.first_session_bucket_offset())
+    } else {
+        tf.bucket_start(day_start.saturating_add(clamped_open))
+    }
+}
+
+/// Returns the IST bucket start holding the active session open on `bucket_start`'s day.
+/// Evaluates the session open at the bucket's last second (clamped to the same IST day)
+/// so coarse buckets (`M30`/`M60`) whose start precedes a dual-session evening Muhurat
+/// gate still resolve to the evening open just like `M1`/`M3`/`M5`/`M15`.
+#[inline]
+fn days_first_session_bucket_start(tf: TfIndex, bucket_start: u32) -> u32 {
+    let day_start = bucket_start - (bucket_start % 86_400);
+    let probe = bucket_start
+        .saturating_add(tf.seconds_per_bucket().saturating_sub(1))
+        .min(day_start.saturating_add(86_399));
+    let open_sod = effective_candle_session_open_secs_of_day(probe);
+    days_first_session_bucket_start_for_open(tf, bucket_start, open_sod)
 }
 
 /// True when `raw` is a usable exchange-published price.
@@ -2373,7 +2358,8 @@ fn load_candle_session_open_for_day(ist_day: u32) -> (Option<u32>, Option<u32>) 
 /// - On a regular trading day that also hosts an evening Muhurat session
 ///   (`own_session_start = None`), keeps the regular `09:15` open throughout
 ///   the day session so mid-session restarts remain suppressed, and switches
-///   to the evening open only once past `18:00 - PRE_OPEN_DIAL_WINDOW_SECS`.
+///   to the evening open once past `min(start, 18:00) - PRE_OPEN_DIAL_WINDOW_SECS`
+///   (for any post-15:45 evening Muhurat, including earlier 17:00 sessions).
 #[inline]
 pub(crate) fn effective_candle_session_open_secs_with(
     ist_secs: u32,
@@ -2384,15 +2370,22 @@ pub(crate) fn effective_candle_session_open_secs_with(
     if let Some(start_secs) = own_session_start {
         return start_secs;
     }
-    let evening_gate = tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
+    let sod = ist_secs % 86_400;
+    let default_evening_gate = tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
         .saturating_sub(PRE_OPEN_DIAL_WINDOW_SECS);
-    if ist_secs % 86_400 >= evening_gate {
-        if let Some(start_secs) = installed_muhurat_start {
+    if let Some(start_secs) = installed_muhurat_start {
+        let gate = if start_secs >= crate::candles::tf_index::MARKET_CLOSE_SECS_OF_DAY_IST {
+            start_secs
+                .min(tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST)
+                .saturating_sub(PRE_OPEN_DIAL_WINDOW_SECS)
+        } else {
+            default_evening_gate
+        };
+        if sod >= gate {
             return start_secs;
         }
-        if muhurat_flag {
-            return tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST;
-        }
+    } else if muhurat_flag && sod >= default_evening_gate {
+        return tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST;
     }
     crate::candles::tf_index::CANDLE_SESSION_OPEN_SECS_OF_DAY_IST
 }
@@ -7125,6 +7118,106 @@ mod open_bucket_ordering_tests {
         assert_eq!(
             CANDLE_SESSION_OPEN_CACHE.load(std::sync::atomic::Ordering::Acquire),
             0
+        );
+    }
+
+    #[test]
+    fn test_wave45_special_session_first_bar_and_dual_session_muhurat() {
+        const DAY: u32 = 1_779_321_600;
+        let regular_open = crate::candles::tf_index::CANDLE_SESSION_OPEN_SECS_OF_DAY_IST;
+        let close_sod = crate::candles::tf_index::MARKET_CLOSE_SECS_OF_DAY_IST;
+        let default_gate = tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
+            .saturating_sub(PRE_OPEN_DIAL_WINDOW_SECS);
+
+        // Pre-open special session (09:00 = 32_400) clamps to the 09:15 candle floor.
+        for tf in TfIndex::ALL {
+            assert_eq!(
+                days_first_session_bucket_start_for_open(tf, DAY + 33_300, 32_400),
+                DAY + tf.first_session_bucket_offset(),
+                "{tf:?} 09:00 open must clamp to 09:15 first bucket"
+            );
+            assert_eq!(
+                days_first_session_bucket_start_for_open(tf, DAY + 33_300, regular_open),
+                DAY + tf.first_session_bucket_offset(),
+                "{tf:?} 09:15 open uses table offset"
+            );
+            // Special afternoon session (14:05 = 50_700) and evening Muhurat (18:00 = 64_800).
+            for special_open in [50_700_u32, 64_800_u32] {
+                let expected = tf.bucket_start(DAY + special_open);
+                assert_eq!(
+                    days_first_session_bucket_start_for_open(tf, expected, special_open),
+                    expected,
+                    "{tf:?} special open {special_open}"
+                );
+                assert_ne!(
+                    expected,
+                    DAY + tf.first_session_bucket_offset(),
+                    "special open {special_open} must not alias 09:15 first bucket"
+                );
+            }
+        }
+
+        // Dual-session weekday with earlier 17:00 (61_200) evening Muhurat switches at 16:55 (60_900).
+        let earlier_muhurat = 17 * 3600;
+        let earlier_gate = earlier_muhurat - PRE_OPEN_DIAL_WINDOW_SECS;
+        assert_eq!(
+            effective_candle_session_open_secs_with(
+                DAY + earlier_gate - 1,
+                None,
+                Some(earlier_muhurat),
+                false
+            ),
+            regular_open
+        );
+        assert_eq!(
+            effective_candle_session_open_secs_with(
+                DAY + earlier_gate,
+                None,
+                Some(earlier_muhurat),
+                false
+            ),
+            earlier_muhurat
+        );
+
+        // Exact boundary at MARKET_CLOSE_SECS_OF_DAY_IST (15:45): post-close uses its own gate;
+        // pre-close (15:44:59) falls back to default_evening_gate so daytime open stays 09:15.
+        let at_close_gate = close_sod - PRE_OPEN_DIAL_WINDOW_SECS;
+        assert_eq!(
+            effective_candle_session_open_secs_with(
+                DAY + at_close_gate,
+                None,
+                Some(close_sod),
+                false
+            ),
+            close_sod
+        );
+        assert_eq!(
+            effective_candle_session_open_secs_with(
+                DAY + at_close_gate,
+                None,
+                Some(close_sod - 1),
+                false
+            ),
+            regular_open
+        );
+        assert_eq!(
+            effective_candle_session_open_secs_with(
+                DAY + default_gate,
+                None,
+                Some(close_sod - 1),
+                false
+            ),
+            close_sod - 1
+        );
+
+        // Fallback muhurat_flag boundary without installed_muhurat_start.
+        assert_eq!(
+            effective_candle_session_open_secs_with(DAY + default_gate - 1, None, None, true),
+            regular_open
+        );
+        assert_eq!(
+            effective_candle_session_open_secs_with(DAY + default_gate, None, None, true),
+            tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
         );
     }
 }

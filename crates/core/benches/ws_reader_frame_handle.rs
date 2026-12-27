@@ -52,7 +52,7 @@ use bytes::Bytes;
 use criterion::{Criterion, criterion_group};
 
 use tickvault_core::websocket::connection::{FrameClass, classify_frame};
-use tickvault_core::websocket::frame_ring::{FrameRingReceiver, frame_ring};
+use tickvault_core::websocket::frame_ring::{FrameRingReceiver, frame_ring, frame_ring_poll_only};
 use tickvault_core::websocket::pool_budget::{ConnectionSlot, DhanAccount, DhanEndpointType};
 use tickvault_core::websocket::pool_supervisor::{
     CapturedFrame, FrameSink, FrameSinkOutcome, RingByteBudget, WalRingSink,
@@ -266,6 +266,21 @@ fn bench_full_frame_handle(c: &mut Criterion) {
     });
 }
 
+/// Poll-only `frame_ring_poll_only` round-trip (`try_send` + `try_recv`),
+/// exercising the `WakeGate::poll_only` path that skips the `SeqCst` fence.
+fn bench_frame_ring_poll_only(c: &mut Criterion) {
+    let (tx, mut rx) = frame_ring_poll_only::<u64>(1_024);
+    let mut seq = 0_u64;
+    let mut group = c.benchmark_group("frame_ring_poll_only");
+    group.bench_function("try_send_recv", |b| {
+        b.iter(|| {
+            seq = seq.wrapping_add(1);
+            black_box(tx.try_send(black_box(seq))).is_ok() && black_box(rx.try_recv()) == Some(seq)
+        });
+    });
+    group.finish();
+}
+
 fn ws_reader_tail_gate() -> Result<(), String> {
     let frame = quote_frame();
     let mut failures = Vec::new();
@@ -392,6 +407,22 @@ fn ws_reader_tail_gate() -> Result<(), String> {
         Err(err) => failures.push(err),
     }
 
+    match batched_tail_gate::BatchedGate::new("frame_ring_poll_only", "frame_ring_poll_only") {
+        Ok(mut poll_gate) => {
+            let (tx, mut rx) = frame_ring_poll_only::<u64>(1_024);
+            poll_gate.case(
+                "try_send_recv",
+                CLASSIFY_BATCH_CALLS,
+                CLASSIFY_BATCH_SAMPLES,
+                |n| tx.try_send(black_box(n)).is_ok() && black_box(rx.try_recv()) == Some(n),
+            );
+            if let Err(err) = poll_gate.finish() {
+                failures.push(err);
+            }
+        }
+        Err(err) => failures.push(err),
+    }
+
     match tail_gate::Gate::new("ws_reader", BUDGET_KEY) {
         Ok(mut full_gate) => {
             let tmp = TempDirGuard::new("tail_full");
@@ -447,7 +478,8 @@ criterion_group!(
     bench_receipt_and_seq,
     bench_wal_append,
     bench_ring_push,
-    bench_full_frame_handle
+    bench_full_frame_handle,
+    bench_frame_ring_poll_only
 );
 
 fn main() {

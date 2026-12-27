@@ -80,7 +80,7 @@ pub fn aws_error_text(error: &(dyn std::error::Error + 'static)) -> String {
         }
         cause = current.source();
     }
-    text
+    crate::dhan_token_minter::sanitize_error_text(&text)
 }
 
 /// AWS Budgets is served from us-east-1 only (`budgets.amazonaws.com`).

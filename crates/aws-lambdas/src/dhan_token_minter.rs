@@ -243,6 +243,8 @@ fn is_dhan_secret_key(key: &str) -> bool {
         "auth_token",
         "auth-token",
         "authorization",
+        "proxy-authorization",
+        "proxy_authorization",
         "api_key",
         "api-key",
         "apikey",
@@ -250,6 +252,10 @@ fn is_dhan_secret_key(key: &str) -> bool {
         "x_api_key",
         "x-amz-security-token",
         "x_amz_security_token",
+        "x-amz-credential",
+        "x_amz_credential",
+        "x-amz-signature",
+        "x_amz_signature",
         "cookie",
         "set-cookie",
         "x-control-key",
@@ -316,6 +322,155 @@ fn find_unquoted_token_end(input: &str, start: usize) -> usize {
         .map_or(input.len(), |off| scan_from + off)
 }
 
+#[inline]
+fn is_dhan_auth_header_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("authorization")
+        || key.eq_ignore_ascii_case("proxy-authorization")
+        || key.eq_ignore_ascii_case("proxy_authorization")
+}
+
+#[inline]
+fn header_continuation_after(bytes: &[u8], idx: usize) -> Option<usize> {
+    let after_nl = if bytes[idx] == b'\r' && idx + 1 < bytes.len() && bytes[idx + 1] == b'\n' {
+        idx + 2
+    } else {
+        idx + 1
+    };
+    (after_nl < bytes.len() && matches!(bytes[after_nl], b' ' | b'\t')).then_some(after_nl)
+}
+
+fn find_quoted_credential_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let b = *bytes.get(start)?;
+    if matches!(b, b'"' | b'\'') {
+        if bytes
+            .get(start + 1)
+            .is_none_or(|&n| matches!(n, b',' | b'}' | b']' | b'\r' | b'\n'))
+        {
+            return None;
+        }
+        let mut idx = start + 1;
+        let mut escaped = false;
+        while idx < bytes.len() {
+            let cur = bytes[idx];
+            if matches!(cur, b'\r' | b'\n') {
+                return Some(idx);
+            }
+            if escaped {
+                escaped = false;
+            } else if cur == b'\\' {
+                escaped = true;
+            } else if cur == b {
+                return Some(idx + 1);
+            }
+            idx += 1;
+        }
+        return Some(idx);
+    }
+    if bytes[start..].starts_with(b"\\\"") {
+        let inner_end = find_inner_escaped_quote(bytes, start + 2);
+        return Some(if bytes[inner_end..].starts_with(b"\\\"") {
+            inner_end + 2
+        } else {
+            inner_end
+        });
+    }
+    None
+}
+
+fn find_dhan_header_line_end(input: &str, start: usize) -> usize {
+    let bytes = input.as_bytes();
+    let mut scan_from = start;
+    while let Some(prefix_len) = redaction_marker_prefix_len(&input[scan_from..]) {
+        scan_from += prefix_len;
+    }
+    let mut idx = scan_from;
+    let mut escaped = false;
+    let mut in_quote = false;
+    let mut brace_depth: usize = 0;
+    let mut bracket_depth: usize = 0;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if matches!(b, b'\r' | b'\n') {
+            if let Some(cont) = header_continuation_after(bytes, idx) {
+                idx = cont;
+                continue;
+            }
+            break;
+        }
+        if escaped {
+            escaped = false;
+            idx += 1;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            idx += 1;
+            continue;
+        }
+        if in_quote {
+            if b == b'"' {
+                in_quote = false;
+            }
+            idx += 1;
+            continue;
+        }
+        match b {
+            b'"' => {
+                let mut prev = idx;
+                while prev > start && matches!(bytes[prev - 1], b' ' | b'\t') {
+                    prev -= 1;
+                }
+                let after_quote_is_struct = bytes
+                    .get(idx + 1)
+                    .is_none_or(|&n| matches!(n, b',' | b'}' | b']' | b'\r' | b'\n'));
+                if !after_quote_is_struct
+                    && (prev == start || matches!(bytes[prev - 1], b'=' | b';' | b'\r' | b'\n'))
+                {
+                    in_quote = true;
+                } else {
+                    break;
+                }
+            }
+            b'{' => brace_depth += 1,
+            b'}' => {
+                if brace_depth == 0 {
+                    break;
+                }
+                brace_depth -= 1;
+            }
+            b'[' => bracket_depth += 1,
+            b']' => {
+                if bracket_depth == 0 {
+                    break;
+                }
+                bracket_depth -= 1;
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    idx
+}
+
+fn extend_dhan_header_continuations(input: &str, mut end: usize) -> usize {
+    let bytes = input.as_bytes();
+    loop {
+        let mut probe = end;
+        while probe < bytes.len() && matches!(bytes[probe], b' ' | b'\t') {
+            probe += 1;
+        }
+        if probe < bytes.len()
+            && matches!(bytes[probe], b'\r' | b'\n')
+            && let Some(cont) = header_continuation_after(bytes, probe)
+        {
+            end = find_dhan_header_line_end(input, cont);
+        } else {
+            break;
+        }
+    }
+    end
+}
+
 fn find_unescaped_byte(bytes: &[u8], start: usize, quote: u8) -> usize {
     let mut idx = start;
     let mut escaped = false;
@@ -327,6 +482,37 @@ fn find_unescaped_byte(bytes: &[u8], start: usize, quote: u8) -> usize {
             escaped = true;
         } else if b == quote {
             break;
+        }
+        idx += 1;
+    }
+    idx
+}
+
+fn find_inner_escaped_quote(bytes: &[u8], start: usize) -> usize {
+    let mut idx = start;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if b == b'"' {
+            break;
+        }
+        if b == b'\\' {
+            if idx + 1 >= bytes.len() {
+                idx += 1;
+                break;
+            }
+            if bytes[idx + 1] == b'"' {
+                break;
+            }
+            if bytes[idx + 1] == b'\\'
+                && idx + 3 < bytes.len()
+                && bytes[idx + 2] == b'\\'
+                && bytes[idx + 3] == b'"'
+            {
+                idx += 4;
+                continue;
+            }
+            idx += 2;
+            continue;
         }
         idx += 1;
     }
@@ -397,7 +583,11 @@ fn redact_dhan_query_params(input: &str) -> String {
             i += 1;
             continue;
         }
-        let mut key_start = i;
+        let mut key_end = i;
+        while key_end > copy_from && matches!(bytes[key_end - 1], b' ' | b'\t') {
+            key_end -= 1;
+        }
+        let mut key_start = key_end;
         while key_start > copy_from
             && (bytes[key_start - 1].is_ascii_alphanumeric()
                 || bytes[key_start - 1] == b'_'
@@ -405,14 +595,57 @@ fn redact_dhan_query_params(input: &str) -> String {
         {
             key_start -= 1;
         }
-        let key = &input[key_start..i];
+        let key = input[key_start..key_end].trim_start_matches('-');
         let left_ok = key_start == 0
             || !(bytes[key_start - 1].is_ascii_alphanumeric() || bytes[key_start - 1] == b'_');
-        if !left_ok || !is_dhan_secret_key(key) {
+        if key.is_empty() || !left_ok || !is_dhan_secret_key(key) {
             i += 1;
             continue;
         }
-        let val_start = i + 1;
+        let mut val_start = i + 1;
+        while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+            val_start += 1;
+        }
+        if val_start >= bytes.len() {
+            break;
+        }
+        if matches!(bytes[val_start], b'"' | b'\'') {
+            let quote = bytes[val_start];
+            let inner_start = val_start + 1;
+            let inner_end = find_unescaped_byte(bytes, inner_start, quote);
+            let inner = &input[inner_start..inner_end];
+            if !inner.is_empty() && !matches!(inner, "[REDACTED]" | "[REDACTED-JWT]") {
+                out.push_str(&input[copy_from..inner_start]);
+                out.push_str("[REDACTED]");
+                copy_from = inner_end;
+            }
+            i = if inner_end < bytes.len() {
+                inner_end + 1
+            } else {
+                bytes.len()
+            };
+            continue;
+        }
+        if val_start + 1 < bytes.len() && bytes[val_start] == b'\\' && bytes[val_start + 1] == b'"'
+        {
+            let inner_start = val_start + 2;
+            let inner_end = find_inner_escaped_quote(bytes, inner_start);
+            let inner = &input[inner_start..inner_end];
+            if !inner.is_empty() && !matches!(inner, "[REDACTED]" | "[REDACTED-JWT]") {
+                out.push_str(&input[copy_from..inner_start]);
+                out.push_str("[REDACTED]");
+                copy_from = inner_end;
+            }
+            i = if inner_end + 1 < bytes.len()
+                && bytes[inner_end] == b'\\'
+                && bytes[inner_end + 1] == b'"'
+            {
+                inner_end + 2
+            } else {
+                inner_end
+            };
+            continue;
+        }
         if let Some(marker_len) = redaction_marker_len(&input[val_start..]) {
             i = val_start + marker_len;
             continue;
@@ -539,20 +772,24 @@ fn redact_dhan_header_fields(input: &str) -> String {
             break;
         }
         // Multi-pair `Cookie:` / `Set-Cookie:` headers carry `;`- and space-separated
-        // pairs — redact through the end of the header line (`\r`/`\n`).
+        // pairs (and optional obs-fold continuation lines) — redact through the
+        // end of the header line / enclosing structural delimiter.
         if key.eq_ignore_ascii_case("cookie") || key.eq_ignore_ascii_case("set-cookie") {
-            let line_end = input[val_start..]
-                .find(['\r', '\n'])
-                .map_or(input.len(), |off| val_start + off);
-            let slice = &input[val_start..line_end];
-            if slice.is_empty() || matches!(slice, "[REDACTED]" | "[REDACTED-JWT]") {
+            let line_end = find_dhan_header_line_end(input, val_start);
+            if let Some(marker_len) = redaction_marker_prefix_len(&input[val_start..])
+                && val_start + marker_len == line_end
+            {
                 i = line_end;
                 continue;
             }
-            out.push_str(&input[copy_from..val_start]);
-            out.push_str("[REDACTED]");
-            copy_from = line_end;
-            i = line_end;
+            if line_end > val_start {
+                out.push_str(&input[copy_from..val_start]);
+                out.push_str("[REDACTED]");
+                copy_from = line_end;
+                i = line_end;
+                continue;
+            }
+            i = val_start;
             continue;
         }
         if matches!(bytes[val_start], b'"' | b'\'') {
@@ -561,69 +798,283 @@ fn redact_dhan_header_fields(input: &str) -> String {
             let inner_end = find_unescaped_byte(bytes, inner_start, quote);
             out.push_str(&input[copy_from..inner_start]);
             out.push_str("[REDACTED]");
-            copy_from = inner_end;
-            i = if inner_end < bytes.len() {
-                inner_end + 1
+            if inner_end < bytes.len() {
+                let ext_end = extend_dhan_header_continuations(input, inner_end + 1);
+                out.push(quote as char);
+                copy_from = ext_end;
+                i = ext_end;
             } else {
-                bytes.len()
-            };
+                copy_from = bytes.len();
+                i = bytes.len();
+            }
+            continue;
+        }
+        if bytes[val_start..].starts_with(b"\\\"") {
+            let inner_start = val_start + 2;
+            let inner_end = find_inner_escaped_quote(bytes, inner_start);
+            out.push_str(&input[copy_from..inner_start]);
+            out.push_str("[REDACTED]");
+            if bytes[inner_end..].starts_with(b"\\\"") {
+                let ext_end = extend_dhan_header_continuations(input, inner_end + 2);
+                out.push_str("\\\"");
+                copy_from = ext_end;
+                i = ext_end;
+            } else {
+                copy_from = inner_end;
+                i = inner_end;
+            }
             continue;
         }
         if let Some(marker_len) = redaction_marker_len(&input[val_start..]) {
-            i = val_start + marker_len;
+            let next_pos = val_start + marker_len;
+            let ext_end = extend_dhan_header_continuations(input, next_pos);
+            if ext_end > next_pos {
+                out.push_str(&input[copy_from..val_start]);
+                out.push_str("[REDACTED]");
+                copy_from = ext_end;
+                i = ext_end;
+            } else {
+                i = next_pos;
+            }
             continue;
         }
         let first_end = find_unquoted_token_end(input, val_start);
         if first_end == val_start {
-            i = val_start;
+            let cont_end = extend_dhan_header_continuations(input, val_start);
+            if cont_end > val_start {
+                out.push_str(&input[copy_from..val_start]);
+                out.push_str("[REDACTED]");
+                copy_from = cont_end;
+                i = cont_end;
+            } else {
+                i = val_start;
+            }
             continue;
         }
         let first_tok = &input[val_start..first_end];
-        if key.eq_ignore_ascii_case("authorization")
-            && ["bearer", "basic", "token", "apikey", "digest"]
-                .iter()
-                .any(|s| first_tok.eq_ignore_ascii_case(s))
+        if is_dhan_auth_header_key(key)
+            && [
+                "bearer",
+                "basic",
+                "token",
+                "apikey",
+                "digest",
+                "aws4-hmac-sha256",
+            ]
+            .iter()
+            .any(|s| first_tok.eq_ignore_ascii_case(s))
         {
             let mut cred_start = first_end;
             while cred_start < bytes.len() && matches!(bytes[cred_start], b' ' | b'\t') {
                 cred_start += 1;
             }
             if cred_start < bytes.len() {
-                // `Authorization: Digest ...` carries comma/space-separated parameters
-                // including `nonce="..."` and `response="..."` — redact through `\r`/`\n`.
-                if first_tok.eq_ignore_ascii_case("digest") {
-                    let cred_end = input[cred_start..]
-                        .find(['\r', '\n'])
-                        .map_or(input.len(), |off| cred_start + off);
-                    let slice = &input[cred_start..cred_end];
-                    if !slice.is_empty() && !matches!(slice, "[REDACTED]" | "[REDACTED-JWT]") {
+                // `Authorization: Digest ...` / `AWS4-HMAC-SHA256 ...` carry multi-pair
+                // parameters and optional obs-fold continuation lines.
+                if first_tok.eq_ignore_ascii_case("digest")
+                    || first_tok.eq_ignore_ascii_case("aws4-hmac-sha256")
+                {
+                    let cred_end = find_dhan_header_line_end(input, cred_start);
+                    if let Some(marker_len) = redaction_marker_prefix_len(&input[cred_start..])
+                        && cred_start + marker_len == cred_end
+                    {
+                        i = cred_end;
+                        continue;
+                    }
+                    if cred_end > cred_start {
                         out.push_str(&input[copy_from..cred_start]);
                         out.push_str("[REDACTED]");
                         copy_from = cred_end;
+                        i = cred_end;
+                        continue;
                     }
-                    i = cred_end;
-                    continue;
-                }
-                if let Some(marker_len) = redaction_marker_len(&input[cred_start..]) {
-                    i = cred_start + marker_len;
-                    continue;
-                }
-                let cred_end = find_unquoted_token_end(input, cred_start);
-                if cred_end > cred_start {
-                    out.push_str(&input[copy_from..cred_start]);
-                    out.push_str("[REDACTED]");
-                    copy_from = cred_end;
-                    i = cred_end;
-                    continue;
+                } else {
+                    if let Some(marker_len) = redaction_marker_len(&input[cred_start..]) {
+                        let next_pos = cred_start + marker_len;
+                        let ext_end = extend_dhan_header_continuations(input, next_pos);
+                        if ext_end > next_pos {
+                            out.push_str(&input[copy_from..cred_start]);
+                            out.push_str("[REDACTED]");
+                            copy_from = ext_end;
+                            i = ext_end;
+                        } else {
+                            i = next_pos;
+                        }
+                        continue;
+                    }
+                    let base_end = find_quoted_credential_end(bytes, cred_start)
+                        .unwrap_or_else(|| find_unquoted_token_end(input, cred_start));
+                    let cred_end = extend_dhan_header_continuations(input, base_end);
+                    if cred_end > cred_start {
+                        out.push_str(&input[copy_from..cred_start]);
+                        out.push_str("[REDACTED]");
+                        copy_from = cred_end;
+                        i = cred_end;
+                        continue;
+                    }
                 }
             }
             i = cred_start;
             continue;
         }
+        let full_end = extend_dhan_header_continuations(input, first_end);
         out.push_str(&input[copy_from..val_start]);
         out.push_str("[REDACTED]");
-        copy_from = first_end;
-        i = first_end;
+        copy_from = full_end;
+        i = full_end;
+    }
+    out.push_str(&input[copy_from..]);
+    out
+}
+
+fn redact_dhan_escaped_json_fields(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut copy_from = 0;
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] != b'\\' || bytes[i + 1] != b'"' {
+            i += 1;
+            continue;
+        }
+        let key_start = i + 2;
+        let close_key = find_inner_escaped_quote(bytes, key_start);
+        if close_key + 1 >= bytes.len() || bytes[close_key] != b'\\' || bytes[close_key + 1] != b'"'
+        {
+            i = close_key;
+            continue;
+        }
+        let key = &input[key_start..close_key];
+        if is_dhan_secret_key(key) {
+            let mut j = close_key + 2;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b':' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j + 1 < bytes.len() && bytes[j] == b'\\' && bytes[j + 1] == b'"' {
+                    let val_start = j + 2;
+                    let val_end = find_inner_escaped_quote(bytes, val_start);
+                    out.push_str(&input[copy_from..val_start]);
+                    out.push_str("[REDACTED]");
+                    copy_from = val_end;
+                    i = if val_end + 1 < bytes.len()
+                        && bytes[val_end] == b'\\'
+                        && bytes[val_end + 1] == b'"'
+                    {
+                        val_end + 2
+                    } else {
+                        val_end
+                    };
+                    continue;
+                } else if j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'-') {
+                    let val_end = input[j..]
+                        .find(|c: char| is_secret_delim(c) || c == '\\')
+                        .map_or(input.len(), |off| j + off);
+                    out.push_str(&input[copy_from..j]);
+                    out.push_str("[REDACTED]");
+                    copy_from = val_end;
+                    i = val_end;
+                    continue;
+                }
+            }
+        }
+        i = close_key;
+    }
+    out.push_str(&input[copy_from..]);
+    out
+}
+
+fn redact_dhan_telegram_bot_paths(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut copy_from = 0;
+    let mut i = 0;
+    while i + 6 < bytes.len() {
+        if bytes[i] == b'/'
+            && bytes[i + 1..i + 4].eq_ignore_ascii_case(b"bot")
+            && bytes[i + 4].is_ascii_digit()
+        {
+            let mut d = i + 4;
+            while d < bytes.len() && bytes[d].is_ascii_digit() {
+                d += 1;
+            }
+            if d < bytes.len() && bytes[d] == b':' {
+                let tok_start = d + 1;
+                let tok_end = input[tok_start..]
+                    .find(|c: char| {
+                        !c.is_ascii()
+                            || c.is_ascii_whitespace()
+                            || matches!(
+                                c,
+                                '/' | '?'
+                                    | '#'
+                                    | '"'
+                                    | '\''
+                                    | ')'
+                                    | ']'
+                                    | '}'
+                                    | '<'
+                                    | '>'
+                                    | ','
+                                    | ';'
+                                    | '&'
+                                    | '\\'
+                            )
+                    })
+                    .map_or(input.len(), |off| tok_start + off);
+                if tok_end > tok_start {
+                    out.push_str(&input[copy_from..i]);
+                    out.push_str("/[REDACTED-BOT]");
+                    copy_from = tok_end;
+                    i = tok_end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&input[copy_from..]);
+    out
+}
+
+fn redact_dhan_aws_sigv4(input: &str) -> String {
+    const PREFIX: &[u8] = b"aws4-hmac-sha256";
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut copy_from = 0;
+    let mut i = 0;
+    while i + PREFIX.len() < bytes.len() {
+        if matches!(bytes[i], b'a' | b'A')
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            && bytes[i..i + PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+            && matches!(bytes[i + PREFIX.len()], b' ' | b'\t')
+        {
+            let mut cred_start = i + PREFIX.len() + 1;
+            while cred_start < bytes.len() && matches!(bytes[cred_start], b' ' | b'\t') {
+                cred_start += 1;
+            }
+            let cred_end = find_dhan_header_line_end(input, cred_start);
+            if let Some(marker_len) = redaction_marker_prefix_len(&input[cred_start..])
+                && cred_start + marker_len == cred_end
+            {
+                i = cred_end;
+                continue;
+            }
+            if cred_end > cred_start {
+                out.push_str(&input[copy_from..cred_start]);
+                out.push_str("[REDACTED]");
+                copy_from = cred_end;
+                i = cred_end;
+                continue;
+            }
+            i = cred_start;
+            continue;
+        }
+        i += 1;
     }
     out.push_str(&input[copy_from..]);
     out
@@ -650,7 +1101,8 @@ fn redact_dhan_bearer_and_jwt(input: &str) -> String {
                 i = tok_start + marker_len;
                 continue;
             }
-            let tok_end = find_unquoted_token_end(input, tok_start);
+            let tok_end = find_quoted_credential_end(bytes, tok_start)
+                .unwrap_or_else(|| find_unquoted_token_end(input, tok_start));
             if tok_end > tok_start {
                 mid.push_str(&input[copy_from..tok_start]);
                 mid.push_str("[REDACTED]");
@@ -693,19 +1145,50 @@ fn redact_dhan_bearer_and_jwt(input: &str) -> String {
 }
 
 /// Scrubs credentials (Dhan PIN, TOTP, clientId, JWTs, Bearer/header secrets,
-/// URL query params, and control characters) before any body/message text can
-/// land in CloudWatch logs or Lambda error responses.
+/// `Proxy-Authorization`, multiline obs-fold continuations, escaped nested
+/// JSON, Telegram bot paths, AWS SigV4, URL query params, and control
+/// characters) before any body/message text can land in CloudWatch logs or
+/// Lambda error responses.
 fn sanitize_dhan_error_body(body: &str) -> String {
     if body.is_empty() {
         return String::new();
     }
     let pre_headers = redact_dhan_header_fields(body);
-    let stripped: String = pre_headers.chars().filter(|c| !c.is_control()).collect();
+    let pre_sigv4 = redact_dhan_aws_sigv4(&pre_headers);
+    let stripped: String = pre_sigv4.chars().filter(|c| !c.is_control()).collect();
     let urls = redact_dhan_urls(&stripped);
-    let params = redact_dhan_query_params(&urls);
-    let json_redacted = redact_dhan_json_fields(&params);
+    let bot_paths = redact_dhan_telegram_bot_paths(&urls);
+    let sigv4 = redact_dhan_aws_sigv4(&bot_paths);
+    let params = redact_dhan_query_params(&sigv4);
+    let escaped_json = redact_dhan_escaped_json_fields(&params);
+    let json_redacted = redact_dhan_json_fields(&escaped_json);
     let bearer_jwt = redact_dhan_bearer_and_jwt(&json_redacted);
     redact_dhan_header_fields(&bearer_jwt)
+}
+
+/// Public O(N) secret-redaction choke point shared across `tickvault-aws-lambdas`
+/// for upstream error bodies and AWS SDK error diagnostics (single-line,
+/// control-char-stripped, aligned with `tickvault_common::sanitize`).
+#[must_use]
+pub fn sanitize_error_text(raw: &str) -> String {
+    sanitize_dhan_error_body(raw)
+}
+
+/// Newline-preserving O(N) multi-vector secret scrubber for structured command
+/// stdout/stderr (`operator_control_wave43_helpers::scrub_command_output`),
+/// keeping non-secret query params and line breaks intact.
+#[must_use]
+pub(crate) fn scrub_multiline_secrets(input: &str) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let headers = redact_dhan_header_fields(input);
+    let bot_paths = redact_dhan_telegram_bot_paths(&headers);
+    let sigv4 = redact_dhan_aws_sigv4(&bot_paths);
+    let escaped_json = redact_dhan_escaped_json_fields(&sigv4);
+    let json_redacted = redact_dhan_json_fields(&escaped_json);
+    let params = redact_dhan_query_params(&json_redacted);
+    redact_dhan_bearer_and_jwt(&params)
 }
 
 /// Scrubs credentials and truncates an upstream body so a huge or hostile
@@ -739,8 +1222,12 @@ pub fn capture_body(body: &str, max_len: usize) -> String {
 /// `accessToken`, and [`MintError::MalformedToken`] when the value present is
 /// not JWT-shaped.
 pub fn parse_mint_response(body: &str) -> Result<SecretString, MintError> {
-    let parsed: serde_json::Value = serde_json::from_str(body)
-        .map_err(|err| MintError::NoToken(format!("body is not JSON: {err}")))?;
+    let parsed: serde_json::Value = serde_json::from_str(body).map_err(|err| {
+        MintError::NoToken(format!(
+            "body is not JSON: {}",
+            capture_body(&err.to_string(), 300)
+        ))
+    })?;
 
     // Dhan's 200-with-error envelope. Checked FIRST — the body may carry both
     // an error status and an empty/absent token field.
@@ -956,7 +1443,7 @@ where
         text.push_str(&inner.to_string());
         cause = inner.source();
     }
-    text
+    sanitize_dhan_error_body(&text)
 }
 
 impl SecretStore for SsmSecretStore<'_> {
@@ -1904,6 +2391,22 @@ pub fn resolve_ssm_service() -> Result<&'static str, MintError> {
     parse_ssm_service(raw.as_deref())
 }
 
+/// Logs a structured `LAMBDA-MINT-01` failure with sanitized reason and converts
+/// it to a `lambda_runtime::Error` so startup and runtime failures always emit
+/// the alarm-indexed error code without leaking secrets.
+fn fail_with_mint_error(service: &str, err: &MintError) -> lambda_runtime::Error {
+    let safe_reason = sanitize_dhan_error_body(&err.to_string());
+    tracing::error!(
+        code = "LAMBDA-MINT-01",
+        service,
+        stage = err.stage(),
+        reason = %safe_reason,
+        "Dhan token mint FAILED — consumers will keep serving a stale token \
+         until this succeeds"
+    );
+    lambda_runtime::Error::from(safe_reason)
+}
+
 /// Lambda entry point.
 ///
 /// Mints and publishes, then reports which parameter was written. A failure
@@ -1920,8 +2423,16 @@ pub async fn handle(_event: serde_json::Value) -> Result<serde_json::Value, lamb
     let started_at = tokio::time::Instant::now();
     let invocation_deadline = started_at + Duration::from_secs(INVOCATION_DEADLINE_SECS);
     let environment = resolve_environment();
-    let service = resolve_ssm_service()?;
-    let auth_base_url = resolve_auth_base_url()?;
+    let service = resolve_ssm_service().map_err(|err| fail_with_mint_error("unknown", &err))?;
+    let auth_base_url =
+        resolve_auth_base_url().map_err(|err| fail_with_mint_error(service, &err))?;
+    info!(
+        environment = %environment,
+        service,
+        auth_base_url = %auth_base_url,
+        deadline_secs = INVOCATION_DEADLINE_SECS,
+        "dhan-token-minter invocation starting"
+    );
 
     let sdk_budget = invocation_deadline.saturating_duration_since(tokio::time::Instant::now());
     let config = tokio::time::timeout(sdk_budget, crate::clients::sdk_config())
@@ -1930,18 +2441,10 @@ pub async fn handle(_event: serde_json::Value) -> Result<serde_json::Value, lamb
             let err = MintError::CredentialRead(format!(
                 "AWS SDK config initialization timed out after invocation deadline ({INVOCATION_DEADLINE_SECS}s)"
             ));
-            tracing::error!(
-                code = "LAMBDA-MINT-01",
-                service,
-                stage = err.stage(),
-                reason = %err,
-                "Dhan token mint FAILED — consumers will keep serving a stale token \
-                 until this succeeds"
-            );
-            lambda_runtime::Error::from(err.to_string())
+            fail_with_mint_error(service, &err)
         })?;
     let ssm = crate::clients::ssm(&config);
-    let http = build_http_client()?;
+    let http = build_http_client().map_err(|err| fail_with_mint_error(service, &err))?;
 
     let store = SsmSecretStore::new(&ssm);
     let mint_deadline = invocation_deadline
@@ -1964,19 +2467,7 @@ pub async fn handle(_event: serde_json::Value) -> Result<serde_json::Value, lamb
             "service": service,
             "parameter": path,
         })),
-        Err(err) => {
-            // One coded ERROR line, then propagate. The message carries the
-            // failing stage and never the token, PIN or TOTP.
-            tracing::error!(
-                code = "LAMBDA-MINT-01",
-                service,
-                stage = err.stage(),
-                reason = %err,
-                "Dhan token mint FAILED — consumers will keep serving a stale token \
-                 until this succeeds"
-            );
-            Err(lambda_runtime::Error::from(err.to_string()))
-        }
+        Err(err) => Err(fail_with_mint_error(service, &err)),
     }
 }
 
@@ -4900,5 +5391,157 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_wave45_dhan_token_minter_multi_vector_redaction_and_startup_failure_logging() {
+        let raw = concat!(
+            "access_token = \"quoted_tok_45\" pin='998877' token = \"closed_45\"\n", // secret-scan-ignore: synthetic Wave 45 test fixture
+            "{\\\"access_token\\\":\\\"esc_tok_45\\\",\\\"pin\\\":654321,\\\"ok\\\":true}\n",
+            "Proxy-Authorization: Basic cHJveHk6c2Vj\r\n cont_proxy_45\r\n",
+            "Authorization: Bearer tok_a\r\n tok_b\r\n",
+            "Cookie: a=1;\r\n sid=cookie_45\r\n",
+            "https://api.telegram.org/bot123456789:AAFakeMinterBot_45/sendMessage?chat_id=1 \n", // secret-scan-ignore: synthetic Wave 45 test fixture
+            "Authorization: AWS4-HMAC-SHA256 Credential=AKIAW45/20261227/ap-south-1/ssm/aws4_request,\r\n ",
+            "Signature=0123456789abcdef45\r\nHost: ssm"
+        );
+        let scrubbed = sanitize_error_text(raw);
+        for leaked in [
+            "quoted_tok_45",
+            "998877",
+            "closed_45",
+            "esc_tok_45",
+            "654321",
+            "cHJveHk6c2Vj",
+            "cont_proxy_45",
+            "tok_a",
+            "tok_b",
+            "cookie_45",
+            "123456789",
+            "AAFakeMinterBot_45",
+            "AKIAW45",
+            "0123456789abcdef45",
+        ] {
+            assert!(
+                !scrubbed.contains(leaked),
+                "sanitize_error_text leaked {leaked:?}: {scrubbed}"
+            );
+        }
+        assert!(
+            scrubbed.contains("/[REDACTED-BOT]/sendMessage"),
+            "{scrubbed}"
+        );
+        assert!(
+            scrubbed.contains("Authorization: AWS4-HMAC-SHA256 [REDACTED]"),
+            "{scrubbed}"
+        );
+        assert_eq!(sanitize_error_text(&scrubbed), scrubbed);
+        assert_eq!(
+            sanitize_error_text("token = \"unclosed_45"),
+            "token = \"[REDACTED]"
+        );
+
+        // Multiline scrubber keeps newlines and non-secret query params intact.
+        let multiline = "status=ok&view=1\nProxy-Authorization: Basic abc12345\r\n cont_ml\r\nHost: x\n/bot123456:ml_bot_tok/getMe";
+        let scrubbed_ml = scrub_multiline_secrets(multiline);
+        assert!(scrubbed_ml.contains("status=ok&view=1\n"), "{scrubbed_ml}");
+        assert!(
+            scrubbed_ml.contains("/[REDACTED-BOT]/getMe"),
+            "{scrubbed_ml}"
+        );
+        assert!(!scrubbed_ml.contains("abc12345"), "{scrubbed_ml}");
+        assert!(!scrubbed_ml.contains("cont_ml"), "{scrubbed_ml}");
+        assert!(!scrubbed_ml.contains("ml_bot_tok"), "{scrubbed_ml}");
+        assert_eq!(scrub_multiline_secrets(&scrubbed_ml), scrubbed_ml);
+
+        // fail_with_mint_error scrubs secrets before converting to lambda_runtime::Error.
+        let err = MintError::Configuration(
+            "bad url https://api.telegram.org/bot123456:SEC_CFG_45/sendMessage?pin=112233"
+                .to_string(),
+        );
+        let lambda_err = fail_with_mint_error("dhan", &err).to_string();
+        assert!(!lambda_err.contains("SEC_CFG_45"), "{lambda_err}");
+        assert!(!lambda_err.contains("112233"), "{lambda_err}");
+        assert!(
+            lambda_err.contains("/[REDACTED-BOT]/sendMessage"),
+            "{lambda_err}"
+        );
+    }
+
+    #[test]
+    fn test_sanitize_error_text_wave45() {
+        let raw = concat!(
+            "Cookie: \"a\"=1; qdb_session=SECRET_MINTER_C1\r\n cont_c1=2\r\n",
+            "Set-Cookie: \"session=SECRET_MINTER_C2\"\r\n",
+            "Cookie: 'a'=1; sid=SECRET_MINTER_C3\r\n",
+            "Authorization: Bearer \"quoted_bearer_m1\"\r\n",
+            "Proxy-Authorization: Basic 'cHJveHk6cGFzcw=='\r\n",
+            "Bearer \"bare_bearer_m1\"\r\n",
+            "token: \\\"colon_esc_m1\\\"\r\n",
+            "access-token:\r\n POST_COLON_M1\r\n",
+            "Proxy-Authorization:\r\n Basic cG9zdF9jb2xvbl9tMQ==\r\n",
+            "access-token: \"q1_m1\"\r\n q2_fold_m1\r\n",
+            "Host: api.dhan.co"
+        );
+        let scrubbed = sanitize_error_text(raw);
+        for leaked in [
+            "SECRET_MINTER_C1",
+            "cont_c1=2",
+            "SECRET_MINTER_C2",
+            "SECRET_MINTER_C3",
+            "quoted_bearer_m1",
+            "cHJveHk6cGFzcw==",
+            "bare_bearer_m1",
+            "colon_esc_m1",
+            "POST_COLON_M1",
+            "cG9zdF9jb2xvbl9tMQ==",
+            "q1_m1",
+            "q2_fold_m1",
+        ] {
+            assert!(
+                !scrubbed.contains(leaked),
+                "sanitize_error_text leaked {leaked:?}: {scrubbed}"
+            );
+        }
+        assert_eq!(sanitize_error_text(&scrubbed), scrubbed);
+    }
+
+    #[test]
+    fn test_scrub_multiline_secrets_wave45() {
+        let raw = concat!(
+            "status=ok\n",
+            "Cookie: \"a\"=1; qdb_session=SECRET_ML_C1\r\n cont_ml=2\r\n",
+            "Cookie: \"session=SECRET_ML_C2\"\r\n",
+            "Authorization: Bearer \"quoted_bearer_ml\"\r\n",
+            "Proxy-Authorization: Basic 'cHJveHk6cGFzcw=='\r\n",
+            "Bearer \"bare_bearer_ml\"\r\n",
+            "token: \\\"colon_esc_ml\\\"\r\n",
+            "access-token:\r\n POST_COLON_ML\r\n",
+            "Proxy-Authorization:\r\n Basic cG9zdF9jb2xvbl9tbA==\r\n",
+            "access-token: \"q1_ml\"\r\n q2_fold_ml\r\n",
+            "Host: api.dhan.co\n"
+        );
+        let scrubbed = scrub_multiline_secrets(raw);
+        assert!(scrubbed.contains("status=ok\n"), "{scrubbed}");
+        assert!(scrubbed.contains("Host: api.dhan.co\n"), "{scrubbed}");
+        for leaked in [
+            "SECRET_ML_C1",
+            "cont_ml=2",
+            "SECRET_ML_C2",
+            "quoted_bearer_ml",
+            "cHJveHk6cGFzcw==",
+            "bare_bearer_ml",
+            "colon_esc_ml",
+            "POST_COLON_ML",
+            "cG9zdF9jb2xvbl9tbA==",
+            "q1_ml",
+            "q2_fold_ml",
+        ] {
+            assert!(
+                !scrubbed.contains(leaked),
+                "scrub_multiline_secrets leaked {leaked:?}: {scrubbed}"
+            );
+        }
+        assert_eq!(scrub_multiline_secrets(&scrubbed), scrubbed);
     }
 }

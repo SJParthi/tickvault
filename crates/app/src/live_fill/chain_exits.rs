@@ -474,7 +474,7 @@ impl<E: StrategyEngine> LiveFillChain<E> {
     /// Whether `decide` would trust an exit decided on second `sec`: the same
     /// stretch and late-price checks, asked first so a wait of many seconds
     /// writes no rows. O(256).
-    fn trusts_second(&self, ki: u32, sec: i64) -> bool {
+    pub(super) fn trusts_second(&self, ki: u32, sec: i64) -> bool {
         let last = sec
             .saturating_add(2)
             .saturating_add(i64::from(self.fill_window_secs(true)));
@@ -482,7 +482,11 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             .late_bucket
             .get(ki as usize * self.frames_secs.len())
             .is_some_and(|r| r.contains(sec));
-        !late && self.taints.taint_of(sec, last).is_none()
+        !late
+            && self
+                .taints
+                .taint_of_except(sec, last, Some(TaintReason::ChainStart))
+                .is_none()
     }
 
     /// The position is still open and exits may no longer be sent: Decision,

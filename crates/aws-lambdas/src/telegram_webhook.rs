@@ -1475,7 +1475,9 @@ async fn post_telegram_body(
     const TELEGRAM_MAX_RESPONSE_BYTES: usize = 64 * 1024;
     // The Bot API URL contains the token. Strip it from send and body errors
     // before either can reach the batch result or Lambda logs.
-    let redact_url = |err: reqwest::Error| err.without_url().to_string();
+    let redact_url = |err: reqwest::Error| {
+        crate::dhan_token_minter::sanitize_error_text(&err.without_url().to_string())
+    };
     let mut resp = client
         .post(url)
         .header("Content-Type", "application/x-www-form-urlencoded")
@@ -1549,7 +1551,8 @@ where
         match reply {
             Ok((status, body)) => {
                 if !(200..300).contains(&status) {
-                    let head: String = body.chars().take(200).collect();
+                    let safe_body = crate::dhan_token_minter::sanitize_error_text(&body);
+                    let head: String = safe_body.chars().take(200).collect();
                     failures.push(format!("http {status}: {head}"));
                     error!(code = "LAMBDA-NOTIFY-01", status, body = %head, "Telegram POST returned an error status");
                     outcomes.push(false);
@@ -1559,8 +1562,9 @@ where
                 }
             }
             Err(err) => {
-                failures.push(err.clone());
-                error!(code = "LAMBDA-NOTIFY-01", error = %err, "Failed to relay one message to Telegram");
+                let safe_err = crate::dhan_token_minter::sanitize_error_text(&err);
+                failures.push(safe_err.clone());
+                error!(code = "LAMBDA-NOTIFY-01", error = %safe_err, "Failed to relay one message to Telegram");
                 outcomes.push(false);
             }
         }

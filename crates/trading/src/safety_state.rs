@@ -1903,4 +1903,80 @@ mod tests {
         drop(writer);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_wave45_validate_state_semantics_positions_boundary_l371() {
+        let make_positions = |count: usize| -> Vec<PositionSnapshotEntry> {
+            (0..count)
+                .map(|i| PositionSnapshotEntry {
+                    security_id: (i as u64).saturating_add(1),
+                    exchange_segment: ExchangeSegment::NseFno,
+                    info: PositionInfo {
+                        net_lots: 0,
+                        avg_entry_price: 0.0,
+                        realized_pnl: 0.0,
+                        lot_size: 25,
+                    },
+                    mark_price: None,
+                })
+                .collect()
+        };
+
+        let max_base = crate::risk::RiskEngine::MAX_TRACKED_POSITIONS;
+        let max_halted = max_base.saturating_mul(2);
+
+        // Unhalted and ManualHalt both enforce exact `<= MAX_TRACKED_POSITIONS`.
+        for halt_reason in [None, Some(RiskBreach::ManualHalt)] {
+            let mut at_limit = sample_state();
+            at_limit.risk.halted = halt_reason.is_some();
+            at_limit.risk.halt_reason = halt_reason;
+            at_limit.risk.positions = make_positions(max_base);
+            assert!(
+                validate_state_semantics(&at_limit).is_ok(),
+                "exact MAX_TRACKED_POSITIONS must be accepted for halt_reason={halt_reason:?}"
+            );
+
+            at_limit.risk.positions.push(PositionSnapshotEntry {
+                security_id: (max_base as u64).saturating_add(1),
+                exchange_segment: ExchangeSegment::NseFno,
+                info: PositionInfo {
+                    net_lots: 0,
+                    avg_entry_price: 0.0,
+                    realized_pnl: 0.0,
+                    lot_size: 25,
+                },
+                mark_price: None,
+            });
+            assert!(
+                validate_state_semantics(&at_limit).is_err(),
+                "MAX_TRACKED_POSITIONS + 1 must be rejected for halt_reason={halt_reason:?}"
+            );
+        }
+
+        // Non-resumable breach (PositionCapacityExhausted) enforces exact `<= 2 * MAX_TRACKED_POSITIONS`.
+        let mut halted_at_2x = sample_state();
+        halted_at_2x.risk.halted = true;
+        halted_at_2x.risk.halt_reason = Some(RiskBreach::PositionCapacityExhausted);
+        halted_at_2x.risk.positions = make_positions(max_halted);
+        assert!(
+            validate_state_semantics(&halted_at_2x).is_ok(),
+            "exact 2 * MAX_TRACKED_POSITIONS must be accepted under non-resumable halt"
+        );
+
+        halted_at_2x.risk.positions.push(PositionSnapshotEntry {
+            security_id: (max_halted as u64).saturating_add(1),
+            exchange_segment: ExchangeSegment::NseFno,
+            info: PositionInfo {
+                net_lots: 0,
+                avg_entry_price: 0.0,
+                realized_pnl: 0.0,
+                lot_size: 25,
+            },
+            mark_price: None,
+        });
+        assert!(
+            validate_state_semantics(&halted_at_2x).is_err(),
+            "2 * MAX_TRACKED_POSITIONS + 1 must be rejected"
+        );
+    }
 }

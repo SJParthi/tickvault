@@ -62,14 +62,31 @@ fn prune(
     let Ok(entries) = fs::read_dir(&backups) else {
         return (0, Some("the snapshot folder is unreadable"));
     };
-    let mut snapshots: Vec<(u128, String)> = entries
-        .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter_map(|name| Some((taken_at(&name)?, name)))
-        .collect();
+    let mut complete: Vec<(u128, String)> = Vec::new();
+    let mut incomplete: Vec<(u128, String)> = Vec::new();
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some(stamp) = taken_at(&name) else {
+            continue;
+        };
+        let is_complete = fs::symlink_metadata(backups.join(&name).join("COMPLETE"))
+            .is_ok_and(|m| m.file_type().is_file());
+        if is_complete {
+            complete.push((stamp, name));
+        } else {
+            incomplete.push((stamp, name));
+        }
+    }
+    complete.sort_unstable();
+    complete.truncate(complete.len().saturating_sub(KEEP_NEWEST));
+    let mut snapshots = complete;
+    snapshots.extend(incomplete);
     snapshots.sort_unstable();
-    snapshots.truncate(snapshots.len().saturating_sub(KEEP_NEWEST));
     snapshots.retain(|(_, name)| {
         name != previous.trim() && last_good.as_deref().is_none_or(|good| name != good.trim())
     });
@@ -101,19 +118,30 @@ mod tests {
 
     struct Fixture(PathBuf);
     impl Fixture {
-        /// Snapshots taken at 1, 2, … `count`, beside the restore tool.
+        /// Complete snapshots taken at 1, 2, … `count`, beside the restore tool.
         fn new(tag: &str, count: u32) -> Self {
             let root =
                 std::env::temp_dir().join(format!("tickvault-prune-{tag}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&root);
             let fixture = Self(root);
             for n in 1..=count {
-                let files = fixture.0.join(BACKUPS).join(name(n)).join("files");
-                fs::create_dir_all(&files).unwrap();
-                fs::write(files.join("app"), "build").unwrap();
+                fixture.add_snapshot(n, true);
             }
             fixture.write("restore", "tool");
             fixture
+        }
+        fn add_snapshot(&self, n: u32, complete: bool) {
+            let dir = self.0.join(BACKUPS).join(name(n));
+            let files = dir.join("files");
+            fs::create_dir_all(&files).unwrap();
+            fs::write(files.join("app"), "build").unwrap();
+            if complete {
+                fs::write(
+                    dir.join("COMPLETE"),
+                    "private deployment snapshot complete\n",
+                )
+                .unwrap();
+            }
         }
         fn write(&self, file: &str, body: &str) {
             fs::write(self.0.join(BACKUPS).join(file), body).unwrap();
@@ -207,5 +235,29 @@ mod tests {
             let found = git(&repo, None, &["rev-parse", "--verify", &reference(n)]);
             assert_eq!(found.is_ok(), n > 2, "reference {n}");
         }
+    }
+
+    #[test]
+    fn test_wave45_prune_never_counts_incomplete_snapshots_toward_keep_newest() {
+        // 5 complete snapshots (1..=5) followed by 5 incomplete snapshots (6..=10).
+        // Incomplete snapshots must be pruned and MUST NOT displace complete 1..=5!
+        let fixture = Fixture::new("incomplete", 5);
+        for n in 6..=10 {
+            fixture.add_snapshot(n, false);
+        }
+        // A symlink COMPLETE marker does not count as complete either.
+        let complete_target = fixture.0.join(BACKUPS).join(name(5)).join("COMPLETE");
+        std::os::unix::fs::symlink(
+            &complete_target,
+            fixture.0.join(BACKUPS).join(name(10)).join("COMPLETE"),
+        )
+        .unwrap();
+        fixture.write(PREVIOUS, &name(5));
+        assert_eq!(prune(&fixture.0, None, Instant::now()), (5, None));
+        assert_eq!(
+            fixture.left(),
+            [1, 2, 3, 4, 5],
+            "all 5 complete snapshots must be retained; all 5 incomplete pruned"
+        );
     }
 }

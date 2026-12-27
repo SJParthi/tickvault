@@ -502,7 +502,9 @@ jobs:
           cache-on-failure: true
 
       - name: Install cargo-llvm-cov
-        run: cargo install --locked --version 0.9.1 cargo-llvm-cov
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
+        with:
+          tool: cargo-llvm-cov@0.9.1
 
       - name: Run coverage (workspace, JSON output)
         id: coverage

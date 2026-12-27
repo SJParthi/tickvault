@@ -159,7 +159,8 @@ api     = 98.6
 # permitted — app was the outlier by 3x (next widest was aws-lambdas at 1.41).
 # 2026-11-13 (B3): 72.6 -> 86.4 (min 86.77 over the four runs in the header, 86.7 - 0.3).
 # 2026-12-26 (Wave 44): 86.4 -> 87.0 (actual 87.86% in CI run 51948719183, +0.86% headroom).
-app     = 87.0
+# 2026-12-27 (Wave 45): 87.0 -> 87.2 (>=0.7% headroom vs Wave 44 CI run 52004847305).
+app     = 87.2
 # aws-lambdas: NEW crate (2026-07-18, rust-only phase 2b-1 — the 4 AWS
 # Lambdas as Rust bins). MEASURED-then-ratcheted per the phase-2 design:
 # local `cargo llvm-cov -p tickvault-aws-lambdas` measured 64.92% lines
@@ -178,7 +179,8 @@ app     = 87.0
 # 2026-07-20: 65.9 -> 81.1 (first CI Coverage & Perf measurement, 81.40 on both runs, supersedes the 66.06 local baseline above; PR #1694).
 # 2026-11-13 (B3): 81.1 -> 90.5 (min 90.88, 90.8 - 0.3).
 # 2026-12-26 (Wave 44): 90.5 -> 92.0 (actual 93.72% in CI run 51948719183, +1.72% headroom).
-aws-lambdas = 92.0
+# 2026-12-27 (Wave 45): 92.0 -> 92.5 (>=0.7% headroom vs Wave 44 CI run 52004847305).
+aws-lambdas = 92.5
 # tickvault-logs-mcp: INITIAL floor (2026-07-18, rust-only phase 2c — the
 # new Rust MCP crate). Locally measured 85.83% line coverage (cargo
 # llvm-cov -p tickvault-logs-mcp, all targets — the parity integration
@@ -192,7 +194,8 @@ aws-lambdas = 92.0
 # 2026-07-20: 80.0 -> 87.3 (this IS the ratchet promised above - first CI measurement 87.64 on both runs; PR #1694).
 # 2026-11-13 (B3): 87.3 -> 92.0 (min 92.31, 92.3 - 0.3).
 # 2026-12-26 (Wave 44): 92.0 -> 93.5 (actual 95.00% in CI run 51948719183, +1.50% headroom).
-tickvault-logs-mcp = 93.5
+# 2026-12-27 (Wave 45): 93.5 -> 94.0 (>=0.7% headroom vs Wave 44 CI run 52004847305).
+tickvault-logs-mcp = 94.0
 
 # ----------------------------------------------------------------------
 # Per-FILE floors (2026-10-12, deep audit PROOF-12; run in CI since
@@ -213,6 +216,11 @@ tickvault-logs-mcp = 93.5
 # operator_control.rs 77.0 -> 80.0 (actual 82.73%), oms/engine.rs 92.5 -> 92.8
 # (actual 93.59%); tick_spill_replay.rs held at 76.5 (actual 78.24%) and
 # feed_scoreboard_boot.rs held at 94.8 (actual 95.62%) to preserve >=0.7% margin.
+# EXPANDED & RATCHETED 2026-12-27 (Wave 45) from Wave 44 CI run 52004847305:
+# operator_control.rs 80.0 -> 82.0, order_runtime.rs 78.6 -> 79.0,
+# tools.rs 87.5 -> 87.8; 16 -> 23 files (7 newly pinned Largest-25 files);
+# cliffs held (seal_writer_task.rs 90.0, tick_spill_replay.rs 76.5,
+# dhan_live_crossverify_boot.rs 63.0).
 # Floors may only move up.
 # ----------------------------------------------------------------------
 [files]
@@ -225,13 +233,20 @@ tickvault-logs-mcp = 93.5
 "crates/storage/src/tick_persistence.rs" = 85.2       # measured 85.82% (run 51750797088)
 "crates/storage/src/depth_persistence.rs" = 87.0      # measured 87.51% (run 51750797088)
 "crates/storage/src/partition_archive.rs" = 86.8      # measured 87.40% (run 51750797088)
-"crates/storage/src/seal_writer_task.rs" = 90.0       # measured 90.62% (run 51750797088)
-"crates/app/src/order_runtime.rs" = 78.6              # measured 79.22% (run 51750797088)
-"crates/aws-lambdas/src/operator_control.rs" = 80.0   # Wave 44: 77.0 -> 80.0 (actual 82.73%, run 51948719183)
-"crates/tickvault-logs-mcp/src/tools.rs" = 87.5       # measured 88.06% (run 51750797088)
-"crates/storage/src/tick_spill_replay.rs" = 76.5      # Wave 43: held at 76.5 (actual 78.24%, run 51948719183; preserves >=0.7% margin)
+"crates/storage/src/seal_writer_task.rs" = 90.0       # held (cliff — run 52004847305)
+"crates/app/src/order_runtime.rs" = 79.0              # Wave 45: 78.6 -> 79.0 (run 52004847305, >=0.7% headroom)
+"crates/aws-lambdas/src/operator_control.rs" = 82.0   # Wave 45: 80.0 -> 82.0 (run 52004847305, >=0.7% headroom)
+"crates/tickvault-logs-mcp/src/tools.rs" = 87.8       # Wave 45: 87.5 -> 87.8 (run 52004847305, >=0.7% headroom)
+"crates/storage/src/tick_spill_replay.rs" = 76.5      # held (cliff — run 52004847305)
 "crates/app/src/feed_scoreboard_boot.rs" = 94.8       # Wave 43: held at 94.8 (actual 95.62%, run 51948719183; preserves >=0.7% margin)
 "crates/app/src/live_fill/chain.rs" = 94.2            # Wave 43: measured 94.97%
+"crates/trading/src/candles/multi_tf_aggregator.rs" = 98.0 # Wave 45: newly pinned Largest-25 (run 52004847305, >=0.7% headroom)
+"crates/api/src/handlers/speed_health.rs" = 96.5      # Wave 45: newly pinned Largest-25 (run 52004847305, >=0.7% headroom)
+"crates/storage/src/wal_applied_watermark.rs" = 95.5  # Wave 45: newly pinned Largest-25 (run 52004847305, >=0.7% headroom)
+"crates/storage/src/cas_persistence.rs" = 90.0        # Wave 45: newly pinned Largest-25 (run 52004847305, >=0.7% headroom)
+"crates/storage/src/raw_frame_upload.rs" = 88.5       # Wave 45: newly pinned Largest-25 (run 52004847305, >=0.7% headroom)
+"crates/storage/src/cas_dlq.rs" = 77.0                # Wave 45: newly pinned Largest-25 (run 52004847305, >=0.7% headroom)
+"crates/core/src/notification/service.rs" = 75.5      # Wave 45: newly pinned Largest-25 (run 52004847305, >=0.7% headroom)
 
 # ----------------------------------------------------------------------
 # Per-crate PRODUCTION-ONLY floors (B3, 2026-11-13). Read by the std-only
@@ -258,14 +273,17 @@ tickvault-logs-mcp = 93.5
 # core 90.12 -> 89.2, storage 89.61 -> 88.7, tickvault-logs-mcp 91.34 -> 90.0).
 # 2026-12-26 (Wave 44): ratcheted aws-lambdas 83.5 -> 84.5 (actual 85.75%,
 # run 51948719183); common held at 99.2 (actual 99.55%, keeping safe headroom).
+# 2026-12-27 (Wave 45): ratcheted aws-lambdas 84.5 -> 85.0,
+# tickvault-logs-mcp 90.0 -> 90.3, app 77.5 -> 77.8 (all >=0.7% headroom vs
+# Wave 44 CI run 52004847305); common/api/core/storage/trading held.
 # These floors may only move UP, like [crates]. 100% stays the target.
 # ----------------------------------------------------------------------
 [production]
 api = 97.1
-app = 77.5
-aws-lambdas = 84.5
+app = 77.8
+aws-lambdas = 85.0
 common = 99.2
 core = 89.2
 storage = 88.7
-tickvault-logs-mcp = 90.0
+tickvault-logs-mcp = 90.3
 trading = 95.2

@@ -5,15 +5,18 @@
 
 set -euo pipefail
 
-PROJECT_DIR="${1:-.}"
-STAGED_FILES="${2:-}"
-
-# If no staged files passed, detect them
-if [ -z "$STAGED_FILES" ]; then
+if [ "${1:-}" = "--all" ]; then
+  PROJECT_DIR="${2:-.}"; STAGED_FILES="--all"
+else
+  PROJECT_DIR="${1:-.}"; STAGED_FILES="${2:-}"
+fi
+if [ "$STAGED_FILES" = "--all" ]; then
+  STAGED_FILES=$(cd "$PROJECT_DIR" && find crates -name '*.rs' -not -path '*/target/*' 2>/dev/null | LC_ALL=C sort || true)
+elif [ -z "$STAGED_FILES" ]; then
   STAGED_FILES=$(cd "$PROJECT_DIR" && git diff --cached --name-only --diff-filter=ACMR 2>/dev/null | grep '\.rs$' || true)
 fi
-
 if [ -z "$STAGED_FILES" ]; then
+  echo "  Banned pattern scan: WARN — 0 staged .rs files (pass --all to scan crates/)" >&2
   exit 0
 fi
 
@@ -143,7 +146,7 @@ scan_prod_code() {
     local matches
     matches=$(extract_prod_code "$full_path" 0 \
       | grep "$pattern" \
-      | grep -v '// test' \
+      | grep -vE '^[0-9]+:[[:space:]]*// test' \
       | grep -v '// SAFETY:' \
       | grep -v '// APPROVED:' \
       | grep -v '/// ' \
@@ -278,8 +281,8 @@ scan_hot_path() {
       local exempt=0
       local hit_text
       hit_text=$(sed -n "${hit_line_num}p" "$full_path" 2>/dev/null)
-      # SAME LINE ONLY for incidental markers (`// TODO` is never an exemption).
-      if echo "$hit_text" | grep -qE '// (SAFETY:|test)|// O\(1\) EXEMPT:'; then
+      # SAME LINE ONLY for incidental markers (`// TODO` and trailing `// test` are never exemptions).
+      if echo "$hit_text" | grep -qE '// SAFETY:|// O\(1\) EXEMPT:'; then
         exempt=1
       fi
       # DELIBERATE markers may sit ONE line above: a wrapped macro
@@ -826,55 +829,27 @@ scan_ram_first_hot_path() {
     [ -z "$file" ] && continue
     local full_path="$PROJECT_DIR/$file"
     [ ! -f "$full_path" ] && continue
+    if [[ "$file" =~ (_test\.rs|/tests/|/test_|_tests\.rs|/benches/) ]]; then
+      continue
+    fi
+    grep -qE -- "$pattern" "$full_path" || continue
 
-    # Find lines matching the pattern, excluding comment-only lines + tests
     local matches
-    matches=$(grep -n -E "$pattern" "$full_path" 2>/dev/null \
-      | grep -v -E '^[0-9]+:[[:space:]]*//' \
-      | grep -v -E '^[0-9]+:[[:space:]]*#\[' \
+    matches=$(extract_prod_code "$full_path" 1 \
+      | grep -vE '^[0-9]+:[[:space:]]*(//|#\[)' \
+      | grep -E -- "$pattern" \
       || true)
-
     [ -z "$matches" ] && continue
 
     while IFS= read -r match_line; do
       [ -z "$match_line" ] && continue
-      local line_num
-      line_num=$(echo "$match_line" | cut -d: -f1)
-      local content
-      content=$(echo "$match_line" | cut -d: -f2-)
-
-      # Skip if inside a test module — naive check: any module above
-      # this line containing `#[cfg(test)]` is exempt.
-      if head -n "$line_num" "$full_path" | grep -qE '^[[:space:]]*#\[cfg\(test\)\]' && \
-         head -n "$line_num" "$full_path" | tail -n 30 | grep -qE 'mod tests'; then
-        continue
-      fi
-
-      # Allow `// HOT-PATH-EXEMPT:` comment on preceding line
+      local line_num="${match_line%%:*}" content="${match_line#*:}"
       local prev_line=""
       [ "$line_num" -gt 1 ] && prev_line=$(sed -n "$((line_num - 1))p" "$full_path" 2>/dev/null || true)
-      if echo "$prev_line" | grep -qE '//\s*(HOT-PATH-EXEMPT|APPROVED):'; then
+      if echo "$prev_line" | grep -qE '//[[:space:]]*(HOT-PATH-EXEMPT|APPROVED):' \
+         || echo "$content" | grep -qE '//[[:space:]]*(HOT-PATH-EXEMPT|APPROVED):'; then
         continue
       fi
-
-      # Allow if line is inside a spawn_blocking / tokio::spawn closure
-      # (naive check: look backwards 20 lines for `spawn_blocking(` or
-      # `tokio::spawn(`; if found and no closing `})` before our line,
-      # we're inside the closure).
-      local in_async_closure
-      in_async_closure=$(head -n "$line_num" "$full_path" | tail -n 30 \
-        | grep -cE 'spawn_blocking\s*\(|tokio::spawn\s*\(|tokio::task::spawn' \
-        || true)
-      # grep -c always prints a count; default to 0 if empty
-      : "${in_async_closure:=0}"
-      if [ "$in_async_closure" -gt 0 ] 2>/dev/null; then
-        # heuristic — if a closure is open above and not closed yet,
-        # we treat it as OK. Conservative: only skip if pattern is in
-        # an obviously async context. The operator can always add
-        # `// HOT-PATH-EXEMPT:` for clarity.
-        :  # not skipping by default — operator must annotate
-      fi
-
       VIOLATIONS=$((VIOLATIONS + 1))
       REPORT="${REPORT}\n  [BANNED] Cat 10 ($description): $file:$line_num\n    $content"
     done <<< "$matches"

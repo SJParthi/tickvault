@@ -70,10 +70,14 @@ pub(crate) fn exit_times_with(
     config: LiveFillExitWatchConfig,
     own_session: Option<(u32, u32)>,
 ) -> LiveFillExitWatchConfig {
-    let Some((_, end)) = own_session else {
+    let Some((start, end)) = own_session else {
         return config;
     };
-    let from_end = |secs: u32| end.saturating_sub(ORDINARY_CLOSE_SECS.saturating_sub(secs));
+    let floor = start.min(end);
+    let from_end = |secs: u32| {
+        end.saturating_sub(ORDINARY_CLOSE_SECS.saturating_sub(secs))
+            .max(floor)
+    };
     LiveFillExitWatchConfig {
         square_off_secs_of_day_ist: from_end(config.square_off_secs_of_day_ist),
         last_exit_secs_of_day_ist: from_end(config.last_exit_secs_of_day_ist),
@@ -149,6 +153,9 @@ mod tests {
         assert_eq!(times(Some((33_300, 45_000))), (43_800, 45_000), "12:30");
         assert_eq!(times(Some((49_500, 53_100))), (51_900, 53_100), "14:45");
         assert_eq!(times(Some((64_800, 69_300))), (68_100, 69_300), "19:15");
+        // Short session (15 minutes, shorter than the 20-minute square-off lead):
+        // square_off clamps to session start instead of firing before the open.
+        assert_eq!(times(Some((55_800, 56_700))), (55_800, 56_700), "15m clamp");
         // Nothing else moves.
         let moved = exit_times_with(config, Some((33_300, 45_000)));
         assert_eq!(moved.window_secs, config.window_secs);

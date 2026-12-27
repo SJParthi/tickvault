@@ -86,12 +86,15 @@ const PINNED_CRATE_FLOORS: &[(&str, f64)] = &[
     // the visible review this test exists to force. Rationale in the TOML.
     // B3 (2026-11-13): 72.6 -> 86.4 (min 86.77 over the four runs above).
     // Wave 44 (2026-12-26): 86.4 -> 87.0 (actual 87.86% in CI run 51948719183).
-    ("app", 87.0),
+    // Wave 45 (2026-12-27): 87.0 -> 87.2 (>=0.7% headroom vs Wave 44 CI run 52004847305).
+    ("app", 87.2),
     // Wave 44 (2026-12-26): 90.5 -> 92.0 (actual 93.72% in CI run 51948719183).
-    ("aws-lambdas", 92.0),
+    // Wave 45 (2026-12-27): 92.0 -> 92.5 (>=0.7% headroom vs Wave 44 CI run 52004847305).
+    ("aws-lambdas", 92.5),
     // 2026-07-20: 80.0 -> 87.3 - the ratchet promised above (first CI Coverage & Perf measurement 87.64 on runs 29739772946 + 29745302463; PR #1694).
     // Wave 44 (2026-12-26): 92.0 -> 93.5 (actual 95.00% in CI run 51948719183).
-    ("tickvault-logs-mcp", 93.5),
+    // Wave 45 (2026-12-27): 93.5 -> 94.0 (>=0.7% headroom vs Wave 44 CI run 52004847305).
+    ("tickvault-logs-mcp", 94.0),
 ];
 
 fn read_thresholds_toml() -> String {
@@ -277,14 +280,16 @@ fn coverage_lockdown_pinned_floors_are_sane() {
 /// 51750797088 leaving ~0.6-2.8% headroom so PR CI never flakes.
 /// Wave 43 (2026-12-26): conservatively ratcheted UP on 6 crates with >=0.75% headroom.
 /// Wave 44 (2026-12-26): ratcheted aws-lambdas (83.5 -> 84.5) from CI run 51948719183; common held at 99.2.
+/// Wave 45 (2026-12-27): ratcheted app (77.5 -> 77.8), aws-lambdas (84.5 -> 85.0),
+/// tickvault-logs-mcp (90.0 -> 90.3) from CI run 52004847305 (>= 0.7% margin); cliffs held.
 const PINNED_PRODUCTION_FLOORS: &[(&str, f64)] = &[
     ("api", 97.1),
-    ("app", 77.5),
-    ("aws-lambdas", 84.5),
+    ("app", 77.8),
+    ("aws-lambdas", 85.0),
     ("common", 99.2),
     ("core", 89.2),
     ("storage", 88.7),
-    ("tickvault-logs-mcp", 90.0),
+    ("tickvault-logs-mcp", 90.3),
     ("trading", 95.2),
 ];
 
@@ -370,7 +375,7 @@ fn production_floor_checker_refuses_duplicates_unpinned_and_lowered_floors() {
     assert!(production_floor_violations(&real).is_empty());
 
     let insert_after_app =
-        |extra: &str| real.replacen("app = 77.5\n", &format!("app = 77.5\n{extra}\n"), 1);
+        |extra: &str| real.replacen("app = 77.8\n", &format!("app = 77.8\n{extra}\n"), 1);
     for planted in ["app = 1.0", "\"app\" = 1.0", "app = 99.0"] {
         let text = insert_after_app(planted);
         assert_ne!(text, real, "the plant must land in the real file");
@@ -392,7 +397,7 @@ fn production_floor_checker_refuses_duplicates_unpinned_and_lowered_floors() {
             .iter()
             .any(|p| p.contains("no pin"))
     );
-    let lowered = real.replacen("app = 77.5\n", "app = 77.4\n", 1);
+    let lowered = real.replacen("app = 77.8\n", "app = 77.7\n", 1);
     assert!(
         production_floor_violations(&lowered)
             .iter()
@@ -509,6 +514,11 @@ fn production_pin_sanity_bites_on_a_dropped_or_mistyped_pin() {
 /// operator_control.rs.
 /// Wave 44 (2026-12-26): ratcheted operator_control.rs (80.0) and oms/engine.rs (92.8)
 /// from CI run 51948719183; tick_spill_replay.rs (76.5) and feed_scoreboard_boot.rs (94.8) held.
+/// Wave 45 (2026-12-27): ratcheted order_runtime.rs (78.6 -> 79.0),
+/// operator_control.rs (80.0 -> 82.0), tools.rs (87.5 -> 87.8), and pinned 7 newly
+/// surfaced Largest-25 files (16 -> 23 total) from CI run 52004847305 (>= 0.7% margin);
+/// cliffs (seal_writer_task.rs 90.0, tick_spill_replay.rs 76.5,
+/// dhan_live_crossverify_boot.rs 63.0) held.
 const PINNED_FILE_FLOORS: &[(&str, f64)] = &[
     ("crates/app/src/main.rs", 9.0),
     ("crates/app/src/dhan_feed_stack.rs", 60.5),
@@ -520,12 +530,19 @@ const PINNED_FILE_FLOORS: &[(&str, f64)] = &[
     ("crates/storage/src/depth_persistence.rs", 87.0),
     ("crates/storage/src/partition_archive.rs", 86.8),
     ("crates/storage/src/seal_writer_task.rs", 90.0),
-    ("crates/app/src/order_runtime.rs", 78.6),
-    ("crates/aws-lambdas/src/operator_control.rs", 80.0),
-    ("crates/tickvault-logs-mcp/src/tools.rs", 87.5),
+    ("crates/app/src/order_runtime.rs", 79.0),
+    ("crates/aws-lambdas/src/operator_control.rs", 82.0),
+    ("crates/tickvault-logs-mcp/src/tools.rs", 87.8),
     ("crates/storage/src/tick_spill_replay.rs", 76.5),
     ("crates/app/src/feed_scoreboard_boot.rs", 94.8),
     ("crates/app/src/live_fill/chain.rs", 94.2),
+    ("crates/trading/src/candles/multi_tf_aggregator.rs", 98.0),
+    ("crates/api/src/handlers/speed_health.rs", 96.5),
+    ("crates/storage/src/wal_applied_watermark.rs", 95.5),
+    ("crates/storage/src/cas_persistence.rs", 90.0),
+    ("crates/storage/src/raw_frame_upload.rs", 88.5),
+    ("crates/storage/src/cas_dlq.rs", 77.0),
+    ("crates/core/src/notification/service.rs", 75.5),
 ];
 
 #[test]
