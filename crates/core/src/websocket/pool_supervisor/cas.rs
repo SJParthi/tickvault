@@ -455,7 +455,9 @@ fn dedup_cas_instruments(
             );
             continue;
         }
-        if inst.segment == ExchangeSegment::IdxI && BSE_ONLY_INDEX_IDS.contains(&inst.security_id) {
+        if inst.segment == ExchangeSegment::IdxI
+            && BSE_ONLY_INDEX_IDS.binary_search(&inst.security_id).is_ok()
+        {
             warn!(
                 security_id = inst.security_id,
                 segment = inst.segment.as_str(),
