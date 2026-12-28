@@ -885,19 +885,19 @@ fn select_inner(universe: &MoversUniverse, filter: &Filter) -> (Reply, Option<St
             coverage,
         )
     };
-    if filter.fno_only && fno.is_none() {
-        return finish_empty(closed_or(SourceStatus::NoFnoList), None);
-    }
-    if (!filter.fno_only || filter.index.is_some()) && membership.is_none() {
-        return finish_empty(closed_or(SourceStatus::NoIndexList), None);
-    }
     let names = if filter.fno_only {
-        fno.as_ref()
+        let Some(fno_names) = fno.as_ref() else {
+            return finish_empty(closed_or(SourceStatus::NoFnoList), None);
+        };
+        if filter.index.is_some() && membership.is_none() {
+            return finish_empty(closed_or(SourceStatus::NoIndexList), None);
+        }
+        fno_names
     } else {
-        membership.as_ref().map(|m| &m.names)
-    };
-    let Some(names) = names else {
-        return finish_empty(closed_or(SourceStatus::NoIndexList), None);
+        let Some(m) = membership.as_ref() else {
+            return finish_empty(closed_or(SourceStatus::NoIndexList), None);
+        };
+        &m.names
     };
     let selected_index = filter
         .index
@@ -1895,19 +1895,6 @@ mod tests {
                 }
             }
         }
-        if remaining > 0
-            && let Some(m) = u.membership.as_mut()
-        {
-            for name in m.indices.iter_mut().skip(50) {
-                let cap = MAX_INDEX_NAME_BYTES.saturating_sub(name.len());
-                let add = remaining.min(cap);
-                name.push_str(&"x".repeat(add));
-                remaining -= add;
-                if remaining == 0 {
-                    break;
-                }
-            }
-        }
         assert_eq!(remaining, 0, "must pad reply to exact MAX_WIRE_BYTES");
 
         let exact_reply = select(&u, &Filter::default());
@@ -1923,17 +1910,6 @@ mod tests {
             .as_mut()
             .and_then(|stocks| stocks.iter_mut().find(|s| s.name.len() < 128))
             .map(|s| s.name.push('x'))
-            .or_else(|| {
-                u.membership
-                    .as_mut()
-                    .and_then(|m| {
-                        m.indices
-                            .iter_mut()
-                            .skip(50)
-                            .find(|name| name.len() < MAX_INDEX_NAME_BYTES)
-                    })
-                    .map(|name| name.push('x'))
-            })
             .is_some();
         assert!(pushed, "at least one field retains room for +1 byte");
         assert_eq!(
@@ -2131,5 +2107,98 @@ mod tests {
         let snap = snapshot(select(&u, &filter));
         let ids: Vec<u64> = snap.rows.iter().map(|r| r.price.security_id).collect();
         assert_eq!(ids, vec![3, 4]);
+    }
+
+    #[test]
+    fn test_wave49_finish_mtf_none_deadline_overflow_and_invalid_snapshot() {
+        // 1. Observed timestamp overflow in snapshot_deadline -> BridgeError::InvalidResponse.
+        let mut overflow_u = universe(vec![row(2, 105.0, 5)]);
+        overflow_u.observed_at_epoch_secs = i64::MAX;
+        assert_eq!(
+            select(&overflow_u, &Filter::default()).outcome,
+            Outcome::Error {
+                code: BridgeError::InvalidResponse
+            }
+        );
+
+        // 2. Invalid snapshot (`window_secs == 0`) fails `!snapshot.valid()` -> InvalidResponse.
+        let mut bad_window_u = universe(vec![row(2, 105.0, 5)]);
+        bad_window_u.window_secs = 0;
+        assert_eq!(
+            select(&bad_window_u, &Filter::default()).outcome,
+            Outcome::Error {
+                code: BridgeError::InvalidResponse
+            }
+        );
+
+        // 2b. Closed market with empty Rows returns SourceStatus::Closed cleanly.
+        let mut closed_empty = universe(Vec::new());
+        closed_empty.market_open = false;
+        let closed_snap = snapshot(select(&closed_empty, &Filter::default()));
+        assert_eq!(closed_snap.status, SourceStatus::Closed);
+        assert_eq!(closed_snap.stocks_priced, 0);
+
+        // 3. Direct finish() with mtf_coverage = Some(..) but membership.mtf == None:
+        //    exercises `membership?.mtf?` returning None on row mapping and then fails
+        //    `snapshot.valid()` cleanly with InvalidResponse.
+        let raw_mem = UniverseMembership {
+            names: vec![listed(1)],
+            indices: vec!["NIFTY 50".into()],
+            by_stock: vec![StockIndices {
+                security_id: 1,
+                segment_code: UNIVERSE_NSE_EQ_SEGMENT_CODE,
+                indices: vec![0],
+            }],
+            partial: false,
+            mtf: None,
+        };
+        let mem_view = MembershipView::new(&raw_mem);
+        let fno_list = vec![listed(1)];
+        let fno_map = name_map(&fno_list);
+        let prices = PriceView {
+            status: SourceStatus::Live,
+            market_open: true,
+            as_of_ist: Some("11:15:30".into()),
+            data_age_secs: Some(5),
+            window_secs: UNIVERSE_DEFAULT_WINDOW_SECS,
+            total: 1,
+            stocks_priced: 1,
+            observed: OBSERVED,
+            stocks: vec![PricedStock {
+                qualifies: true,
+                security_id: 1,
+                name: "S1",
+                ltp: 105.0,
+                prev_close: Some(100.0),
+                change: Some(5.0),
+                change_pct: Some(5.0),
+                volume: Some(100),
+                ts_ist_secs: ist(OBSERVED) - 5,
+            }],
+        };
+        let mtf_filter = Filter {
+            category: Some(MoversCategory::Mtf),
+            ..Filter::default()
+        };
+        let mtf_cov = MtfCoverage {
+            selected: 1,
+            assessed: 1,
+            eligible: 1,
+            observed_at_epoch_secs: OBSERVED - 10,
+        };
+        let (reply, json) = finish(
+            prices,
+            &mtf_filter,
+            Some(&mem_view),
+            Some(&fno_map),
+            Some(mtf_cov),
+        );
+        assert_eq!(
+            reply.outcome,
+            Outcome::Error {
+                code: BridgeError::InvalidResponse
+            }
+        );
+        assert!(json.is_none());
     }
 }

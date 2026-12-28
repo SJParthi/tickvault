@@ -3042,20 +3042,23 @@ fn test_spawn_expiry_scope_check_with_clock_gets_the_wall_clock_in_production() 
         "the wall-clock fn is named wall_now_utc_nanos, never now_utc_nanos"
     );
     // The row's `checked_at` reads the clock it was given, not the wall.
-    let run = me.find("async fn run_one_check(").expect("run fn");
+    let run = me
+        .find("async fn run_one_check_for_pass(")
+        .expect("run_one_check_for_pass fn");
     let run_body = &me[run..];
     let end = run_body.find("\nasync fn ").unwrap_or(run_body.len());
     let run_body = &run_body[..end];
     assert!(run_body.contains("now_utc_nanos: &(impl Fn() -> i64 + Sync)"));
-    // B3 review round 2 (2026-11-13): the readiness wait reads the same
-    // clock (its sleep to the live-final instant), never the wall clock.
+    // B3 review round 2 (2026-11-13) + Wave 49: the readiness wait reads the
+    // same clock (and selects NSE vs MCX close targets via `is_post_mcx`),
+    // never the wall clock.
     assert!(
         run_body.contains("let now_unix_secs = || now_utc_nanos().div_euclid(NANOS_PER_SEC);"),
-        "run_one_check must derive the readiness clock from its own clock"
+        "run_one_check_for_pass must derive the readiness clock from its own clock"
     );
     assert!(
-        run_body.contains("live_side_readiness_with_clock("),
-        "run_one_check must hand its clock to the readiness wait"
+        run_body.contains("live_side_readiness_with_clock_for_pass("),
+        "run_one_check_for_pass must hand its clock and pass flag to the readiness wait"
     );
     assert!(
         !run_body.contains("dhan_live_crossverify_boot::live_side_readiness("),

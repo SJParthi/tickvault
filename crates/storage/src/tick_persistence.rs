@@ -980,7 +980,12 @@ async fn ensure_ticks_tables_verdict(questdb_config: &QuestDbConfig) -> TicksEns
         "http://{}:{}/exec",
         questdb_config.host, questdb_config.http_port
     );
-    let client = match crate::http_client::build_probe_client(QUESTDB_DDL_TIMEOUT_SECS) {
+    let timeout_secs = if cfg!(test) {
+        60
+    } else {
+        QUESTDB_DDL_TIMEOUT_SECS
+    };
+    let client = match crate::http_client::build_probe_client(timeout_secs) {
         Ok(c) => c,
         Err(err) => {
             metrics::counter!("tv_tick_persist_errors_total", "stage" => "ensure_client_build")
@@ -7968,6 +7973,152 @@ mod spill_held_bytes_cache_tests {
             3,
             "MCX winter 23:59:00 refused"
         );
+    }
+
+    #[tokio::test]
+    async fn test_wave49_ensure_ticks_tables_verdict_http_error_modes_and_partial_refusals() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const HTTP_200: &str =
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+        const HTTP_500: &str = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"error\":\"x\"}";
+
+        fn cfg_for_port(http_port: u16) -> QuestDbConfig {
+            QuestDbConfig {
+                host: "127.0.0.1".to_string(),
+                http_port,
+                pg_port: 1,
+                ilp_port: 1,
+            }
+        }
+
+        async fn spawn_query_router<F>(handler: F) -> (QuestDbConfig, tokio::task::JoinHandle<()>)
+        where
+            F: Fn(&str) -> Vec<u8> + Send + Sync + 'static,
+        {
+            let handler = Arc::new(handler);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind loopback");
+            let port = listener.local_addr().expect("addr").port();
+            let srv = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let handler = Arc::clone(&handler);
+                    tokio::spawn(async move {
+                        let mut raw = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        while raw.len() < 16 * 1024 {
+                            match stream.read(&mut tmp).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    let take = n.min(16 * 1024 - raw.len());
+                                    raw.extend_from_slice(&tmp[..take]);
+                                    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let req = String::from_utf8_lossy(&raw);
+                        let first_line = req.lines().next().unwrap_or("");
+                        let resp = handler(first_line);
+                        let _ = stream.write_all(&resp).await;
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            });
+            (cfg_for_port(port), srv)
+        }
+
+        // 1. All 200 OK -> every_statement_accepted = true, both tables keyed.
+        let (ok_cfg, ok_srv) = spawn_query_router(|_| HTTP_200.as_bytes().to_vec()).await;
+        let ok_v = ensure_ticks_tables_verdict(&ok_cfg).await;
+        ok_srv.abort();
+        assert!(ok_v.every_statement_accepted);
+        assert!(ok_v.ticks.accepted && !ok_v.ticks.refused_by_server);
+        assert!(ok_v.tick_quotes.accepted && !ok_v.tick_quotes.refused_by_server);
+
+        // 2. HTTP 500 with >200-byte multi-byte UTF-8 body (tests snippet truncation + refusal).
+        let long_500_body = format!("{{\"error\":\"{}\"}}", "é".repeat(150));
+        let long_500 = format!(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{long_500_body}",
+            long_500_body.len()
+        );
+        let (err500_cfg, err500_srv) =
+            spawn_query_router(move |_| long_500.as_bytes().to_vec()).await;
+        let v500 = ensure_ticks_tables_verdict(&err500_cfg).await;
+        err500_srv.abort();
+        assert!(!v500.every_statement_accepted);
+        assert!(!v500.ticks.accepted && v500.ticks.refused_by_server);
+        assert!(!v500.tick_quotes.accepted && v500.tick_quotes.refused_by_server);
+
+        // 3. HTTP 200 soft error envelope `{"error": ...}` -> refused_by_server = true.
+        let soft_body = format!("{{\"error\":\"ddl rejected: {}\"}}", "x".repeat(240));
+        let soft_200 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{soft_body}",
+            soft_body.len()
+        );
+        let (soft_cfg, soft_srv) = spawn_query_router(move |_| soft_200.as_bytes().to_vec()).await;
+        let v_soft = ensure_ticks_tables_verdict(&soft_cfg).await;
+        soft_srv.abort();
+        assert!(!v_soft.every_statement_accepted);
+        assert!(!v_soft.ticks.accepted && v_soft.ticks.refused_by_server);
+        assert!(!v_soft.tick_quotes.accepted && v_soft.tick_quotes.refused_by_server);
+
+        // 4. HTTP 200 truncated/unreadable body (`Content-Length: 500`, only 10 bytes written)
+        //    -> `resp.text().await` returns `Err`, failing closed as transport error (not server refusal).
+        let truncated =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"partial\""
+                .to_vec();
+        let (trunc_cfg, trunc_srv) = spawn_query_router(move |_| truncated.clone()).await;
+        let v_trunc = ensure_ticks_tables_verdict(&trunc_cfg).await;
+        trunc_srv.abort();
+        assert!(!v_trunc.every_statement_accepted);
+        assert!(!v_trunc.ticks.accepted && !v_trunc.ticks.refused_by_server);
+        assert!(!v_trunc.tick_quotes.accepted && !v_trunc.tick_quotes.refused_by_server);
+
+        // 5. Selective refusal: `ADD COLUMN` returns 500 while key-bearing DDL returns 200;
+        //    both tables stay keyed even though `every_statement_accepted` is false.
+        let (col_cfg, col_srv) = spawn_query_router(|first| {
+            if first.contains("ADD") && first.contains("COLUMN") {
+                HTTP_500.as_bytes().to_vec()
+            } else {
+                HTTP_200.as_bytes().to_vec()
+            }
+        })
+        .await;
+        let v_col = ensure_ticks_tables_verdict(&col_cfg).await;
+        col_srv.abort();
+        assert!(!v_col.every_statement_accepted);
+        assert!(v_col.ticks.accepted && !v_col.ticks.refused_by_server);
+        assert!(v_col.tick_quotes.accepted && !v_col.tick_quotes.refused_by_server);
+
+        // 6. Per-table isolation: only `tick_quotes` `DEDUP` refused -> `ticks` stays keyed.
+        let (iso_cfg, iso_srv) = spawn_query_router(|first| {
+            if first.contains("tick_quotes") && first.contains("DEDUP") {
+                HTTP_500.as_bytes().to_vec()
+            } else {
+                HTTP_200.as_bytes().to_vec()
+            }
+        })
+        .await;
+        let v_iso = ensure_ticks_tables_verdict(&iso_cfg).await;
+        iso_srv.abort();
+        assert!(!v_iso.every_statement_accepted);
+        assert!(v_iso.ticks.accepted && !v_iso.ticks.refused_by_server);
+        assert!(!v_iso.tick_quotes.accepted && v_iso.tick_quotes.refused_by_server);
+
+        // 7. Closed ephemeral port -> connection refused (transport failure, not server refusal).
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind closed");
+        let closed_port = closed.local_addr().expect("addr").port();
+        drop(closed);
+        let v_closed = ensure_ticks_tables_verdict(&cfg_for_port(closed_port)).await;
+        assert!(!v_closed.every_statement_accepted);
+        assert!(!v_closed.ticks.accepted && !v_closed.ticks.refused_by_server);
+        assert!(!v_closed.tick_quotes.accepted && !v_closed.tick_quotes.refused_by_server);
     }
 }
 

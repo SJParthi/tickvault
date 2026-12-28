@@ -53,9 +53,7 @@ use std::sync::Mutex;
 use chrono::NaiveDate;
 use tracing::{error, info};
 
-use tickvault_common::constants::{
-    STOCK_OPTION_ATM_STRIKES_EACH_SIDE, TICK_PERSIST_END_SECS_OF_DAY_IST,
-};
+use tickvault_common::constants::STOCK_OPTION_ATM_STRIKES_EACH_SIDE;
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::types::{ExchangeSegment, SecurityId};
 use tickvault_core::websocket::pool_supervisor::SubscribeInstrument;
@@ -353,11 +351,15 @@ fn key_of(instrument: &SubscribeInstrument) -> CoverageKey {
     (instrument.security_id, instrument.segment.binary_code())
 }
 
-/// Whether a process may still start recording the day. One started after the
-/// session subscribes contracts too, but they are not what the day recorded.
-/// (A process already recording may still finish later.) Pure.
-const fn inside_session_day(secs_of_day: u32) -> bool {
-    secs_of_day < TICK_PERSIST_END_SECS_OF_DAY_IST
+/// Whether a process may still start recording the day at `(date_ist,
+/// secs_of_day)`: true through Choice B MCX persist end
+/// (`mcx_persist_end_secs_of_day_ist(date_ist)` — `23:34 IST` US-DST summer /
+/// `23:59 IST` winter), so `15:53` weekday deploys and evening restarts keep
+/// writing and merging `contract-coverage-<date>.json`. (A process already
+/// recording may still finish later.) Pure, O(1).
+#[must_use]
+pub fn inside_session_day_at(date_ist: NaiveDate, secs_of_day: u32) -> bool {
+    secs_of_day < tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date_ist)
 }
 
 /// Registers the counter at 0 for both reasons.
@@ -414,7 +416,7 @@ fn note_in<S: std::hash::BuildHasher>(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if slot.as_ref().is_none_or(|t| t.date_ist != date_ist) {
-        if !inside_session_day(secs_of_day) {
+        if !inside_session_day_at(date_ist, secs_of_day) {
             return;
         }
         *slot = Some(Tracker::new(date_ist, earlier_record(base, date_ist)));

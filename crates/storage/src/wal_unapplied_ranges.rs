@@ -4841,25 +4841,11 @@ mod tests {
             let fifo_dir = dir.join("fifo");
             std::fs::create_dir_all(&fifo_dir).expect("mkdir fifo");
             let fifo_sidecar = fifo_dir.join(UNAPPLIED_RANGES_FILE);
-            rustix::fs::mknodat(
-                rustix::fs::CWD,
-                &fifo_sidecar,
-                rustix::fs::FileType::Fifo,
-                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-                0,
-            )
-            .expect("create fifo sidecar");
+            crate::test_fifo::create_fifo(&fifo_sidecar).expect("create fifo sidecar");
             assert!(UnappliedRangesFile::load(&fifo_dir).is_none());
 
             let fifo_seg = dir.join("fifo.wal");
-            rustix::fs::mknodat(
-                rustix::fs::CWD,
-                &fifo_seg,
-                rustix::fs::FileType::Fifo,
-                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-                0,
-            )
-            .expect("create fifo seg");
+            crate::test_fifo::create_fifo(&fifo_seg).expect("create fifo seg");
             assert_eq!(
                 last_intact_frame_seq(&fifo_seg)
                     .expect_err("FIFO segment must fail")

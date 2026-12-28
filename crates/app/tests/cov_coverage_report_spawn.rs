@@ -20,7 +20,6 @@ use tickvault_app::coverage_report_boot::spawn_coverage_report_with_clock;
 use tickvault_app::dhan_contract_universe::ContractSelection;
 use tickvault_app::xverify_day_record::{ist_date_now, ist_secs_of_day_now};
 use tickvault_common::config::DhanUniverseConfig;
-use tickvault_common::constants::TICK_PERSIST_END_SECS_OF_DAY_IST;
 use tickvault_common::types::ExchangeSegment;
 use tickvault_core::websocket::pool_supervisor::SubscribeInstrument;
 use tickvault_storage::instrument_coverage_persistence::{
@@ -179,8 +178,9 @@ async fn test_spawn_coverage_report_writes_a_trading_day_and_skips_the_others() 
     note_attempt(&chosen, &sent);
     note_finished(&chosen, &sent, &HashSet::new());
     let record = read_contract_day_record(today).expect("readable");
-    if now + 60 < TICK_PERSIST_END_SECS_OF_DAY_IST {
-        let record = record.expect("recorded during the day");
+    let session_end = tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(today);
+    if now + 60 < session_end {
+        let record = record.expect("recorded during the Choice B session day");
         assert!(record.finished);
         assert_eq!(
             record
@@ -188,7 +188,7 @@ async fn test_spawn_coverage_report_writes_a_trading_day_and_skips_the_others() 
                 .map(|e| e.state),
             Some(SentState::Sent)
         );
-    } else if now >= TICK_PERSIST_END_SECS_OF_DAY_IST && ist_date_now() == today {
+    } else if now >= session_end && ist_date_now() == today {
         assert!(record.is_none());
     }
     drop(cwd);

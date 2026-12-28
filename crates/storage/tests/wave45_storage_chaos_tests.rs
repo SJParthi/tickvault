@@ -193,16 +193,35 @@ where
 
 #[cfg(unix)]
 fn create_fifo(path: &std::path::Path) {
-    let res = rustix::fs::mknodat(
+    #[cfg(not(target_vendor = "apple"))]
+    let res: std::io::Result<()> = rustix::fs::mknodat(
         rustix::fs::CWD,
         path,
         rustix::fs::FileType::Fifo,
-        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        rustix::fs::Mode::from_bits_truncate(0o600),
         0,
-    );
+    )
+    .map_err(std::io::Error::from);
+
+    #[cfg(target_vendor = "apple")]
+    let res: std::io::Result<()> = {
+        use std::os::unix::ffi::OsStrExt as _;
+        std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))
+            .and_then(|c_path| {
+                // SAFETY: c_path is a valid NUL-terminated CString pointer for the duration of the syscall.
+                let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+                if rc == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            })
+    };
+
     assert!(
         res.is_ok(),
-        "mknodat FIFO should succeed for {}: {res:?}",
+        "create_fifo should succeed for {}: {res:?}",
         path.display()
     );
 }

@@ -825,4 +825,72 @@ mod tests {
             "stalled run_blocking_bounded work must time out and return None"
         );
     }
+
+    #[test]
+    fn test_wave49_bounded_cache_intrusive_list_unlink_edges_and_free_slot_reuse() {
+        // 1. Direct arena edge guards: unlink/remove_slot on invalid or vacant index
+        //    and evict_one_expired_head on an empty arena must no-op cleanly.
+        let mut inner = BoundedCacheInner::new();
+        inner.unlink(0);
+        inner.unlink(99);
+        inner.remove_slot(0);
+        inner.evict_one_expired_head(Duration::from_secs(1));
+        assert!(inner.head.is_none() && inner.tail.is_none());
+
+        // 2. 3-entry list (1 <-> 2 <-> 3): overwrite middle (2), then head (1),
+        //    then tail (1) to exercise all prev/next link combinations in unlink().
+        let cache = BoundedTtlCache::new(Duration::from_secs(60), 3);
+        cache.put((1, NSE_EQ), "v1".to_string());
+        cache.put((2, NSE_EQ), "v2".to_string());
+        cache.put((3, NSE_EQ), "v3".to_string());
+        // Overwrite middle node (prev=Some, next=Some) -> order becomes 1 <-> 3 <-> 2.
+        cache.put((2, NSE_EQ), "v2b".to_string());
+        // Overwrite head node (prev=None, next=Some) -> order becomes 3 <-> 2 <-> 1.
+        cache.put((1, NSE_EQ), "v1b".to_string());
+        // Overwrite tail node (prev=Some, next=None) -> order remains 3 <-> 2 <-> 1.
+        cache.put((1, NSE_EQ), "v1c".to_string());
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.get((1, NSE_EQ)).as_deref(), Some("v1c"));
+        assert_eq!(cache.get((2, NSE_EQ)).as_deref(), Some("v2b"));
+        assert_eq!(cache.get((3, NSE_EQ)).as_deref(), Some("v3"));
+        {
+            let guard = lock_recovering(&cache.inner);
+            assert_eq!(guard.nodes.len(), 3);
+            let head_key = guard
+                .head
+                .and_then(|i| guard.nodes[i].as_ref())
+                .map(|n| n.key);
+            let tail_key = guard
+                .tail
+                .and_then(|i| guard.nodes[i].as_ref())
+                .map(|n| n.key);
+            assert_eq!(head_key, Some((3, NSE_EQ)));
+            assert_eq!(tail_key, Some((1, NSE_EQ)));
+        }
+
+        // 3. Free-slot reuse after lazy expiry eviction: evict head + middle, then
+        //    insert new keys and confirm slots are popped from `free` without growing `nodes`.
+        let short = BoundedTtlCache::new(Duration::from_millis(15), 3);
+        short.put((10, NSE_EQ), "a".to_string());
+        short.put((20, NSE_EQ), "b".to_string());
+        short.put((30, NSE_EQ), "c".to_string());
+        std::thread::sleep(Duration::from_millis(30));
+        // Lazily evict middle (20) then head (10) via get().
+        assert!(short.get((20, NSE_EQ)).is_none());
+        assert!(short.get((10, NSE_EQ)).is_none());
+        assert_eq!(short.len(), 1);
+        // Re-inserting two keys reuses the two freed arena slots cleanly.
+        short.put((40, NSE_EQ), "d".to_string());
+        short.put((50, NSE_EQ), "e".to_string());
+        assert_eq!(short.len(), 3);
+        {
+            let guard = lock_recovering(&short.inner);
+            assert_eq!(guard.nodes.len(), 3);
+            assert!(guard.free.is_empty());
+        }
+        // Now at cap with expired head (30): inserting (60) evicts (30) and reuses its slot.
+        short.put((60, NSE_EQ), "f".to_string());
+        assert_eq!(short.get((60, NSE_EQ)).as_deref(), Some("f"));
+        assert!(short.get((30, NSE_EQ)).is_none());
+    }
 }

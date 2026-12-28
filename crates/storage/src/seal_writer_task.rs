@@ -9066,14 +9066,7 @@ mod tests {
 
             // FIFO must fail non-blockingly with InvalidInput rather than hanging.
             let fifo = dir.join("seals_v4-2026-12-27-fifo.bin");
-            rustix::fs::mknodat(
-                rustix::fs::CWD,
-                &fifo,
-                rustix::fs::FileType::Fifo,
-                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-                0,
-            )
-            .expect("create fifo");
+            crate::test_fifo::create_fifo(&fifo).expect("create fifo");
             let fifo_err = open_regular_file_nofollow(&fifo).expect_err("FIFO must fail");
             assert_eq!(fifo_err.kind(), std::io::ErrorKind::InvalidInput);
         }

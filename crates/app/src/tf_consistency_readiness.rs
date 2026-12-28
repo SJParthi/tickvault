@@ -98,6 +98,65 @@ pub const TF_VERIFY_READY_POLL_SECS: u64 = 5;
 /// Seconds per day.
 const SECS_PER_DAY: i64 = 86_400;
 
+/// Sealed-floor target for Pass-2 post-MCX verification: exact day end
+/// (`86_400`), which the live MCX close seal publishes at
+/// `mcx_persist_end_secs_of_day_ist(date) + 5` (`23:34:05` summer /
+/// `23:59:05` winter IST), strictly past `mcx_close_secs_of_day_ist(date)` and
+/// covering every `MCX_COMM` 3/5/15/30/60-minute bucket's natural end.
+pub const TF_VERIFY_MCX_SEALED_TARGET_SECS_OF_DAY_IST: i64 = SECS_PER_DAY;
+
+/// Readiness wait budget past `mcx_persist_end_secs_of_day_ist(date)` for
+/// Pass-2 post-MCX verification (15 minutes, matching NSE's `15:45 -> 16:00`
+/// window; wraps cleanly past midnight to `00:14 D+1` on winter days).
+pub const TF_VERIFY_MCX_READY_DEADLINE_OFFSET_SECS: i64 = 900;
+
+const _: () = assert!(
+    (tickvault_common::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST
+        + tickvault_common::constants::MCX_ARRIVAL_GRACE_SECS) as i64
+        + TF_VERIFY_MCX_READY_DEADLINE_OFFSET_SECS
+        < (tickvault_common::constants::SCHEDULED_DAILY_STOP_SESSION_SECS_IST
+            - crate::shutdown_class::SCHEDULED_STOP_WINDOW_LEAD_SECS) as i64,
+    "winter MCX readiness deadline (00:14 D+1) must end before the 00:30 stop window"
+);
+
+/// Sealed-floor target (IST seconds of `date`) for Pass-2 post-MCX
+/// verification: exact day end (`86_400`), strictly at or above
+/// `mcx_close_secs_of_day_ist(date)` and matching the `mcx_close_seal_cutoff`
+/// floor so every MCX 3/5/15/30/60-minute bar is sealed before Pass 2 reads.
+/// Pure, O(1).
+#[must_use]
+pub fn mcx_sealed_target_secs_of_day(date: chrono::NaiveDate) -> i64 {
+    TF_VERIFY_MCX_SEALED_TARGET_SECS_OF_DAY_IST.max(i64::from(
+        tickvault_common::session_window::mcx_close_secs_of_day_ist(date),
+    ))
+}
+
+/// Readiness wait deadline for Pass-2 post-MCX verification, in
+/// session-extended IST seconds since `date`'s IST midnight:
+/// `mcx_persist_end_secs_of_day_ist(date) + 900` (`23:49:00` = `85_740` in
+/// US-DST summer; `24:14:00` = `87_240` = `00:14:00 D+1` in winter). Pure,
+/// O(1).
+#[must_use]
+pub fn mcx_ready_deadline_session_secs(date: chrono::NaiveDate) -> i64 {
+    i64::from(tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date))
+        .saturating_add(TF_VERIFY_MCX_READY_DEADLINE_OFFSET_SECS)
+}
+
+/// `true` when `date` is the active MCX session day at `(now_ist_date,
+/// now_ist_secs)`: either same-day (`now_ist_date == date`) or post-midnight
+/// before `08:00 IST` (`archive_session_day == date`), so winter `00:04..00:35
+/// D+1` Pass-2 runs enforce seal/drain/WAL barriers instead of treating `date`
+/// as an already-settled past day. Pure, O(1).
+#[must_use]
+pub fn is_active_mcx_readiness_day(
+    date: chrono::NaiveDate,
+    now_ist_date: chrono::NaiveDate,
+    now_ist_secs: u32,
+) -> bool {
+    now_ist_date == date
+        || tickvault_common::session_window::archive_session_day(now_ist_date, now_ist_secs) == date
+}
+
 /// Why the read was not final when it happened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TfNotReady {
@@ -151,17 +210,40 @@ pub fn sealed_through_secs_of_day(floor_fold_secs: u32, day_start_fold_secs: i64
     (0..=SECS_PER_DAY).contains(&sod).then_some(sod)
 }
 
-/// The first three barriers for one sample. `drained` must be strictly after
-/// the sweep that reached the floor (a drain in the same second may predate
-/// its seals); a spill folder that could not be listed reads as staged
-/// (fail closed). Pure, O(1).
-pub fn classify_seal_barriers(
+/// Pass-2 MCX counterpart of [`sealed_through_secs_of_day`]: maps floors in
+/// `[0, 86_400]` as-is, and clamps post-midnight `D+1` overnight floors in
+/// `(86_400, 86_400 + 07:30]` (e.g. a `00:04 D+1` always-on tick after winter
+/// MCX closed) to `86_400` so drain, spill, and WAL-apply barriers remain
+/// enforced instead of being bypassed as "another day". Pure, O(1).
+#[must_use]
+pub fn mcx_sealed_through_secs_of_day(
+    floor_fold_secs: u32,
+    day_start_fold_secs: i64,
+) -> Option<i64> {
+    let sod = i64::from(floor_fold_secs).saturating_sub(day_start_fold_secs);
+    let max_overnight = SECS_PER_DAY.saturating_add(i64::from(
+        crate::daily_archive_boot::ARCHIVE_WINDOW_END_SECS_IST,
+    ));
+    if (0..=SECS_PER_DAY).contains(&sod) {
+        Some(sod)
+    } else if sod > SECS_PER_DAY && sod <= max_overnight {
+        Some(SECS_PER_DAY)
+    } else {
+        None
+    }
+}
+
+/// Like [`classify_seal_barriers`] with an explicit `sealed_target_secs_of_day`
+/// (Pass-1 NSE uses [`TF_VERIFY_SEALED_TARGET_SECS_OF_DAY_IST`]; Pass-2 MCX
+/// uses [`mcx_sealed_target_secs_of_day`]). Pure, O(1).
+pub fn classify_seal_barriers_with_target(
     sealed_through_secs_of_day: i64,
+    sealed_target_secs_of_day: i64,
     sweep_done_unix_secs: i64,
     drained_unix_secs: Option<i64>,
     spill: &std::io::Result<SpillStaged>,
 ) -> Result<(), TfNotReady> {
-    if sealed_through_secs_of_day < TF_VERIFY_SEALED_TARGET_SECS_OF_DAY_IST {
+    if sealed_through_secs_of_day < sealed_target_secs_of_day {
         return Err(TfNotReady::NotSealed);
     }
     match drained_unix_secs {
@@ -172,6 +254,25 @@ pub fn classify_seal_barriers(
         Ok(s) if s.staged == 0 => Ok(()),
         _ => Err(TfNotReady::SealSpillStaged),
     }
+}
+
+/// The first three barriers for one sample. `drained` must be strictly after
+/// the sweep that reached the floor (a drain in the same second may predate
+/// its seals); a spill folder that could not be listed reads as staged
+/// (fail closed). Pure, O(1).
+pub fn classify_seal_barriers(
+    sealed_through_secs_of_day: i64,
+    sweep_done_unix_secs: i64,
+    drained_unix_secs: Option<i64>,
+    spill: &std::io::Result<SpillStaged>,
+) -> Result<(), TfNotReady> {
+    classify_seal_barriers_with_target(
+        sealed_through_secs_of_day,
+        TF_VERIFY_SEALED_TARGET_SECS_OF_DAY_IST,
+        sweep_done_unix_secs,
+        drained_unix_secs,
+        spill,
+    )
 }
 
 /// `sequencerTxn` of each named table that QuestDB reports as a WAL table.
@@ -306,6 +407,42 @@ async fn wait_for_first_sweep(wait: std::time::Duration) -> Option<(u32, u32)> {
     }
 }
 
+/// Current IST calendar date from the system wall clock.
+fn current_ist_date() -> Option<chrono::NaiveDate> {
+    chrono::Utc::now()
+        .checked_add_signed(chrono::TimeDelta::seconds(
+            tickvault_common::constants::IST_UTC_OFFSET_SECONDS_I64,
+        ))
+        .map(|t| t.date_naive())
+}
+
+/// Staged seal spill (and Tier-3 candle DLQ) records for `date`, plus
+/// `date + 1` whenever `now_ist_date` has rolled past `date` (winter MCX close
+/// seals after `00:00 IST` on `D+1` rotate into `seals_v4-<D+1>.bin`, matching
+/// `dhan_live_crossverify_boot::ProductionReadiness::staged_spill`).
+/// O(spill files), blocking I/O offloaded via `spawn_blocking`.
+async fn staged_spill_for_day_and_next(
+    date: chrono::NaiveDate,
+    now_ist_date: Option<chrono::NaiveDate>,
+) -> std::io::Result<SpillStaged> {
+    use tickvault_storage::seal_spill::staged_production_spill_records_for_day as spill_on;
+    let next = now_ist_date
+        .is_some_and(|today| today > date)
+        .then(|| date.succ_opt())
+        .flatten();
+    tokio::task::spawn_blocking(move || {
+        spill_on(date).and_then(|mut s| {
+            if let Some(n) = next.map(spill_on).transpose()? {
+                s.staged = s.staged.saturating_add(n.staged);
+                s.parked = s.parked.max(n.parked);
+            }
+            Ok(s)
+        })
+    })
+    .await
+    .unwrap_or_else(|join| Err(std::io::Error::other(join)))
+}
+
 /// With no sweep in this process, whether the tables hold everything an
 /// earlier process captured: no saved-frame replay is running, no spilled bar
 /// of the day is waiting, and every candle table has applied its log. That is
@@ -319,11 +456,7 @@ pub(crate) async fn settled_without_a_sweep(
     if tickvault_storage::archive_quiesce::old_hour_replay_registered() {
         return false;
     }
-    let spill = tokio::task::spawn_blocking(move || {
-        tickvault_storage::seal_spill::staged_production_spill_records_for_day(date)
-    })
-    .await
-    .unwrap_or_else(|join| Err(std::io::Error::other(join)));
+    let spill = staged_spill_for_day_and_next(date, current_ist_date()).await;
     if !spill.is_ok_and(|s| s.staged == 0) {
         return false;
     }
@@ -347,22 +480,67 @@ pub async fn wait_for_sealed_candles(
     date: chrono::NaiveDate,
     day_start_ist_nanos: i64,
 ) -> TfReadiness {
+    wait_for_sealed_candles_inner(client, exec_url, date, day_start_ist_nanos, false).await
+}
+
+/// Pass-2 post-MCX counterpart of [`wait_for_sealed_candles`]: waits until the
+/// live MCX close seal has advanced the floor to
+/// [`mcx_sealed_target_secs_of_day`] (`86_400`, strictly past
+/// `mcx_close_secs_of_day_ist(date)`), bounded by
+/// [`mcx_ready_deadline_session_secs`] (`mcx_persist_end + 900`, wrapping
+/// cleanly past midnight to `00:14 D+1` on winter days). Enforces all barriers
+/// across winter cross-midnight `00:00..07:30 D+1` runs as well.
+///
+/// O(spill files + tables) per sample, cold; once per trading day.
+// TEST-EXEMPT: tokio + QuestDB wiring over the unit-tested pure decisions (is_active_mcx_readiness_day / mcx_sealed_through_secs_of_day / mcx_sealed_target_secs_of_day / mcx_ready_deadline_session_secs / classify_seal_barriers_with_target); called from run_tf_consistency_mcx and covered in tests/cov_tf_consistency_readiness.rs.
+pub async fn wait_for_sealed_candles_mcx(
+    client: &reqwest::Client,
+    exec_url: &str,
+    date: chrono::NaiveDate,
+    day_start_ist_nanos: i64,
+) -> TfReadiness {
+    wait_for_sealed_candles_inner(client, exec_url, date, day_start_ist_nanos, true).await
+}
+
+async fn wait_for_sealed_candles_inner(
+    client: &reqwest::Client,
+    exec_url: &str,
+    date: chrono::NaiveDate,
+    day_start_ist_nanos: i64,
+    is_mcx_pass: bool,
+) -> TfReadiness {
+    use chrono::Timelike;
     use tracing::{info, warn};
     let day_start_fold_secs = day_start_ist_nanos.div_euclid(1_000_000_000);
-    let today = chrono::Utc::now()
-        .checked_add_signed(chrono::TimeDelta::seconds(
-            tickvault_common::constants::IST_UTC_OFFSET_SECONDS_I64,
-        ))
-        .map(|t| t.date_naive());
+    let now_ist = chrono::Utc::now().checked_add_signed(chrono::TimeDelta::seconds(
+        tickvault_common::constants::IST_UTC_OFFSET_SECONDS_I64,
+    ));
     let no_floor = TfReadiness {
         sealed_through_secs_of_day: None,
         verdict: Ok(()),
     };
-    if today != Some(date) {
+    let active_day = now_ist.is_some_and(|t| {
+        if is_mcx_pass {
+            is_active_mcx_readiness_day(date, t.date_naive(), t.time().num_seconds_from_midnight())
+        } else {
+            t.date_naive() == date
+        }
+    });
+    if !active_day {
         return no_floor;
     }
+    let sealed_target = if is_mcx_pass {
+        mcx_sealed_target_secs_of_day(date)
+    } else {
+        TF_VERIFY_SEALED_TARGET_SECS_OF_DAY_IST
+    };
+    let deadline_session_secs = if is_mcx_pass {
+        mcx_ready_deadline_session_secs(date)
+    } else {
+        TF_VERIFY_READY_DEADLINE_SECS_OF_DAY_IST
+    };
     let deadline_unix = day_start_fold_secs
-        .saturating_add(TF_VERIFY_READY_DEADLINE_SECS_OF_DAY_IST)
+        .saturating_add(deadline_session_secs)
         .saturating_sub(tickvault_common::constants::IST_UTC_OFFSET_SECONDS_I64);
     let tables = read_tables();
     let mut snapshot: Option<Vec<(String, i64)>> = None;
@@ -375,6 +553,7 @@ pub async fn wait_for_sealed_candles(
         let Some((floor, done)) = progress else {
             if settled_without_a_sweep(client, exec_url, date, &tables).await {
                 info!(
+                    is_mcx_pass,
                     "tf_consistency: no live catch-up progress in this process and nothing \
                      left to save — judging every bucket"
                 );
@@ -382,6 +561,7 @@ pub async fn wait_for_sealed_candles(
             }
             warn!(
                 reason = TfNotReady::NoSweep.as_str(),
+                is_mcx_pass,
                 "tf_consistency: no catch-up sweep finished in this process and saved \
                  candles may still be waiting — judging every bucket, never as a pass"
             );
@@ -390,21 +570,24 @@ pub async fn wait_for_sealed_candles(
                 verdict: Err(TfNotReady::NoSweep),
             };
         };
-        let Some(sealed) = sealed_through_secs_of_day(floor, day_start_fold_secs) else {
+        let sealed_opt = if is_mcx_pass {
+            mcx_sealed_through_secs_of_day(floor, day_start_fold_secs)
+        } else {
+            sealed_through_secs_of_day(floor, day_start_fold_secs)
+        };
+        let Some(sealed) = sealed_opt else {
             info!(
                 floor,
+                is_mcx_pass,
                 "tf_consistency: catch-up progress is not for the target day — judging every bucket"
             );
             return no_floor;
         };
         let done = i64::from(done);
-        let spill = tokio::task::spawn_blocking(move || {
-            tickvault_storage::seal_spill::staged_production_spill_records_for_day(date)
-        })
-        .await
-        .unwrap_or_else(|join| Err(std::io::Error::other(join)));
-        let mut verdict = classify_seal_barriers(
+        let spill = staged_spill_for_day_and_next(date, current_ist_date()).await;
+        let mut verdict = classify_seal_barriers_with_target(
             sealed,
+            sealed_target,
             done,
             tickvault_storage::seal_writer_loop::last_seal_drained_unix_secs(),
             &spill,
@@ -419,11 +602,12 @@ pub async fn wait_for_sealed_candles(
                     // One snapshot, taken the first time the floor is past
                     // the target and the drain and spill barriers hold: no
                     // target bucket ends between the target and the hourly
-                    // bar's 16:15, so a later sweep seals nothing the run
-                    // judges. An official closing price can still rewrite a
-                    // stock's last bars after this; the run reads a bar that
-                    // differs twice (`tf_consistency_boot::recheck`).
-                    // Dropped whenever a barrier fails again.
+                    // bar's 16:15 (NSE) or day end (MCX), so a later sweep
+                    // seals nothing the run judges. An official closing price
+                    // can still rewrite a stock's last bars after this; the
+                    // run reads a bar that differs twice
+                    // (`tf_consistency_boot::recheck`). Dropped whenever a
+                    // barrier fails again.
                     let snap =
                         snapshot.get_or_insert_with(|| snapshot_sequencer_txns(&tables, &rows));
                     if !tables_applied(snap, &rows) {
@@ -438,6 +622,7 @@ pub async fn wait_for_sealed_candles(
             if let Err(reason) = verdict {
                 warn!(
                     reason = reason.as_str(),
+                    is_mcx_pass,
                     sealed_through_secs_of_day = sealed,
                     "tf_consistency: candles not final by the wait deadline — \
                      buckets past the sealed floor are skipped, and the run is \

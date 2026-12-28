@@ -822,4 +822,35 @@ fn test_wave48_mcx_dual_weekday_muhurat_stays_continuous_and_own_session_close_f
         55,
         0
     )));
+
+    // Wave 49 L2312 Case B (LHS true, RHS false — double-kills `&& -> ||`):
+    // LATE_NIGHT_SPECIAL (2026-11-01, winter MCX 23:55 close) has an installed
+    // `own_session` (23:15..23:55), so a tick from 2026-11-01 23:50:00 arriving
+    // at 2026-11-02 00:00:15 has `ts_day + 1 == rx_day` (LHS true) and
+    // `own_session_on_ist_day(ts_day).is_none()` == false (RHS false) -> MUST
+    // return false (not fall into regular winter spillover).
+    let late_special_day = ist_secs(LATE_NIGHT_SPECIAL, 0, 0, 0) / 86_400;
+    assert_eq!(
+        tickvault_common::session_window::mcx_close_secs_for_ist_day(late_special_day),
+        MCX_CLOSE_WINTER_SECS_OF_DAY_IST,
+        "2026-11-01 must be winter MCX close (23:55 IST)"
+    );
+    assert!(
+        own_session_on_ist_day(late_special_day).is_some(),
+        "LATE_NIGHT_SPECIAL must have an installed own_session"
+    );
+    let post_midnight_own_session = make_tick(
+        500_211,
+        EXCHANGE_SEGMENT_MCX_COMM,
+        ist_secs(LATE_NIGHT_SPECIAL, 23, 50, 0),
+        ist_secs("2026-11-02", 0, 0, 15),
+        75_250.0,
+        75_000.0,
+        75_250.0,
+        900,
+    );
+    assert!(
+        !close_field_is_todays(&post_midnight_own_session),
+        "post-midnight MCX tick from a winter own-session day must return false (kills && -> ||)"
+    );
 }

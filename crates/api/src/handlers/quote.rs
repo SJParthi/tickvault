@@ -189,48 +189,33 @@ pub async fn get_quote(
     let client = state.questdb_http_client();
 
     match query_latest_ticks(client, &base_url, security_id, segment_code).await {
-        Ok(mut rows) if rows.len() == 1 => {
-            let Some(quote) = rows.pop() else {
+        Ok(rows) => match <[QuoteResponse; 1]>::try_from(rows) {
+            Ok([quote]) => serialize_and_cache_quote(&state, cache_key, flight, &quote),
+            // QuestDB answered with no row: it is reachable, there is no data.
+            // Cached like a hit (2026-10-09), so a repeat does not query again.
+            Err(rows) if rows.is_empty() => {
+                state
+                    .quote_cache()
+                    .put(cache_key, QUOTE_MISS_CACHED_BODY.to_string());
                 drop(flight);
-                return internal_error();
-            };
-            match serde_json::to_string(&quote) {
-                Ok(body) => {
-                    // Cache ONLY the 200 body (see handler docs).
-                    state.quote_cache().put(cache_key, body.clone());
-                    drop(flight);
-                    cached_json_response(body, "miss")
-                }
-                Err(_) => {
-                    drop(flight);
-                    internal_error()
-                }
+                not_found()
             }
-        }
-        Ok(rows) if rows.len() > 1 => {
-            drop(flight);
-            // Only reachable without `?segment=`: with one, the query returns
-            // at most one row per (security_id, segment).
-            let segments: Vec<&str> = rows.iter().map(|q| q.segment.as_str()).collect();
-            (
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({
-                    "error": "security_id exists in multiple segments; pass ?segment=",
-                    "security_id": security_id,
-                    "segments": segments,
-                })),
-            )
-                .into_response()
-        }
-        // QuestDB answered with no row: it is reachable, there is no data.
-        // Cached like a hit (2026-10-09), so a repeat does not query again.
-        Ok(_) => {
-            state
-                .quote_cache()
-                .put(cache_key, QUOTE_MISS_CACHED_BODY.to_string());
-            drop(flight);
-            not_found()
-        }
+            Err(rows) => {
+                drop(flight);
+                // Only reachable without `?segment=`: with one, the query returns
+                // at most one row per (security_id, segment).
+                let segments: Vec<&str> = rows.iter().map(|q| q.segment.as_str()).collect();
+                (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "error": "security_id exists in multiple segments; pass ?segment=",
+                        "security_id": security_id,
+                        "segments": segments,
+                    })),
+                )
+                    .into_response()
+            }
+        },
         Err(failure) => {
             // Release the stripe BEFORE the reachability probe so a slow
             // QuestDB query never holds the stripe across two sequential 3s calls.
@@ -259,6 +244,28 @@ fn not_found() -> axum::response::Response {
         Json(serde_json::json!({"error": "no tick data found for this security_id"})),
     )
         .into_response()
+}
+
+/// Serializes a single quote row, caches only the 200 body, drops the
+/// single-flight stripe, and answers 500 on serialization failure.
+fn serialize_and_cache_quote<T: Serialize>(
+    state: &SharedAppState,
+    cache_key: (u64, u8),
+    flight: Option<tokio::sync::MutexGuard<'_, ()>>,
+    quote: &T,
+) -> axum::response::Response {
+    match serde_json::to_string(quote) {
+        Ok(body) => {
+            // Cache ONLY the 200 body (see handler docs).
+            state.quote_cache().put(cache_key, body.clone());
+            drop(flight);
+            cached_json_response(body, "miss")
+        }
+        Err(_) => {
+            drop(flight);
+            internal_error()
+        }
+    }
 }
 
 /// The 500 body for a response that could not be built.
@@ -1783,5 +1790,40 @@ mod tests {
             started.elapsed() < Duration::from_secs(QUESTDB_QUOTE_TIMEOUT_SECS + 3),
             "stripe timeout fallback must complete promptly without cascading"
         );
+    }
+
+    #[tokio::test]
+    async fn test_wave49_serialize_and_cache_quote_error_drops_stripe_and_returns_500() {
+        struct FailingSerialize;
+        impl Serialize for FailingSerialize {
+            fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("injected serialize failure"))
+            }
+        }
+
+        let state = mock_state(1);
+        let cache_key = (88888, QUOTE_SEGMENT_UNSPECIFIED);
+        let guard = state
+            .quote_refresh_stripe(cache_key.0, cache_key.1)
+            .lock()
+            .await;
+        let resp = serialize_and_cache_quote(&state, cache_key, Some(guard), &FailingSerialize);
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            state
+                .quote_refresh_stripe(cache_key.0, cache_key.1)
+                .try_lock()
+                .is_ok(),
+            "single-flight stripe must be released on serialization failure"
+        );
+        assert!(
+            state.quote_cache().get(cache_key).is_none(),
+            "failed serialization must never populate the quote cache"
+        );
+        let body = axum::body::to_bytes(resp.into_body(), 4096)
+            .await
+            .expect("body");
+        let parsed: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(parsed["error"], "failed to serialize quote response");
     }
 }

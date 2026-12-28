@@ -124,6 +124,24 @@ impl FlowDay {
             .collect()
     }
 
+    /// Day total for one contract across all recorded minutes without
+    /// allocating a [`Vec<FlowPoint>`]. Matches summing [`Self::line_of`].
+    #[must_use]
+    pub fn total_of(&self, security_id: u64, segment: u8) -> FlowTotal {
+        let mut out = FlowTotal::default();
+        let Some(key) = key_of(security_id, segment) else {
+            return out;
+        };
+        for m in &self.minutes {
+            if let Ok(at) = m.entries.binary_search_by_key(&key, |e| e.key)
+                && let Some(e) = m.entries.get(at)
+            {
+                out.add(e.flow);
+            }
+        }
+        out
+    }
+
     /// This day with the picture's minute added: a later day starts empty, and
     /// a minute already there, or older, changes nothing.
     #[must_use]
@@ -366,5 +384,75 @@ mod tests {
         assert_eq!(line9[0].running, Some(3));
         let total = day.total();
         assert_eq!((total.buyer, total.seller, total.not_known), (64, 16, 7));
+    }
+
+    #[test]
+    fn test_total_of_matches_line_of_without_allocating() {
+        let sum_line = |day: &FlowDay, security_id: u64, segment: u8| -> FlowTotal {
+            let mut acc = FlowTotal::default();
+            for point in day.line_of(security_id, segment) {
+                acc.add(point.flow);
+            }
+            acc
+        };
+
+        // Empty day returns default zero total for any key.
+        let empty = FlowDay::default();
+        assert_eq!(empty.total_of(7, 2), FlowTotal::default());
+        assert_eq!(empty.total_of(0, 0), FlowTotal::default());
+        assert_eq!(empty.total_of(u64::MAX, 2), FlowTotal::default());
+
+        // Multiple minutes accumulating buyer, seller, and not_known across
+        // distinct contracts and segments, including quiet/absent minutes.
+        let mut seg8_m0 = row(7, 500, 1_000, 250, 50);
+        seg8_m0.segment = 8;
+        let mut seg8_m2 = row(7, 520, 0, 75, 25);
+        seg8_m2.segment = 8;
+        let day = FlowDay::default()
+            .with(
+                &picture(
+                    0,
+                    vec![row(9, 100, 11, 22, 33), seg8_m0, row(7, 10_005, 65, 10, 5)],
+                ),
+                MAX_KEPT,
+            )
+            .with(&picture(1, vec![row(7, 10_005, 0, 0, 0)]), MAX_KEPT)
+            .with(
+                &picture(2, vec![row(7, 9_990, 35, 195, 15), seg8_m2]),
+                MAX_KEPT,
+            )
+            .with(&picture(3, vec![row(9, 105, 4, 0, 1)]), MAX_KEPT);
+
+        for (id, seg) in [(7, 2), (7, 8), (9, 2), (999, 2), (7, 255)] {
+            assert_eq!(
+                day.total_of(id, seg),
+                sum_line(&day, id, seg),
+                "total_of must match line_of sum for ({id}, {seg})"
+            );
+        }
+        assert_eq!(
+            day.total_of(7, 2),
+            FlowTotal {
+                buyer: 100,
+                seller: 205,
+                not_known: 20,
+            }
+        );
+        assert_eq!(
+            day.total_of(7, 8),
+            FlowTotal {
+                buyer: 1_000,
+                seller: 325,
+                not_known: 75,
+            }
+        );
+
+        // Missing contract, security_id == 0, invalid segment, and >56-bit invalid keys.
+        assert_eq!(day.total_of(888, 2), FlowTotal::default());
+        assert_eq!(day.total_of(0, 2), FlowTotal::default());
+        assert_eq!(day.total_of(0, 255), FlowTotal::default());
+        assert_eq!(day.total_of(7, 0), FlowTotal::default());
+        assert_eq!(day.total_of(1_u64 << 56, 2), FlowTotal::default());
+        assert_eq!(day.total_of(u64::MAX, 2), FlowTotal::default());
     }
 }

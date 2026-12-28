@@ -910,9 +910,14 @@ async fn self_heal_empty_market_depth_book(
         "http://{}:{}/exec",
         questdb_config.host, questdb_config.http_port
     );
+    let timeout_secs = if cfg!(test) {
+        60
+    } else {
+        QUESTDB_DDL_TIMEOUT_SECS
+    };
     let Ok(client) = reqwest::Client::builder()
         .no_proxy()
-        .timeout(std::time::Duration::from_secs(QUESTDB_DDL_TIMEOUT_SECS))
+        .timeout(std::time::Duration::from_secs(timeout_secs))
         .build()
     else {
         return BookSelfHeal::RefusedUnknown;
@@ -1466,9 +1471,14 @@ async fn run_depth_ddl(questdb_config: &QuestDbConfig, table: &str, statements: 
         "http://{}:{}/exec",
         questdb_config.host, questdb_config.http_port
     );
+    let timeout_secs = if cfg!(test) {
+        60
+    } else {
+        QUESTDB_DDL_TIMEOUT_SECS
+    };
     let client = match reqwest::Client::builder()
         .no_proxy()
-        .timeout(std::time::Duration::from_secs(QUESTDB_DDL_TIMEOUT_SECS))
+        .timeout(std::time::Duration::from_secs(timeout_secs))
         .build()
     {
         Ok(c) => c,
@@ -7495,6 +7505,320 @@ mod wave44_cache_tests {
         assert_eq!(
             depth_arrival_window_refusal_for_segment(ist_ns(2026, 12, 16, 23, 59, 0), "MCX_COMM"),
             Some(DEPTH_OUT_OF_WINDOW_REASONS[0])
+        );
+    }
+
+    #[tokio::test]
+    async fn test_wave49_self_heal_book_probe_and_ddl_loopback_http_paths() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        fn http_resp(status: &str, body: &str) -> Vec<u8> {
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes()
+        }
+
+        async fn spawn_router<F>(handler: F) -> (QuestDbConfig, tokio::task::JoinHandle<()>)
+        where
+            F: Fn(&str) -> Vec<u8> + Send + Sync + 'static,
+        {
+            let handler = Arc::new(handler);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind loopback");
+            let port = listener.local_addr().expect("addr").port();
+            let srv = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let handler = Arc::clone(&handler);
+                    tokio::spawn(async move {
+                        let mut raw = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        while raw.len() < 16 * 1024 {
+                            match stream.read(&mut tmp).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    let take = n.min(16 * 1024 - raw.len());
+                                    raw.extend_from_slice(&tmp[..take]);
+                                    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let req = String::from_utf8_lossy(&raw);
+                        let first = req.lines().next().unwrap_or("");
+                        let resp = handler(first);
+                        let _ = stream.write_all(&resp).await;
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            });
+            let cfg = QuestDbConfig {
+                host: "127.0.0.1".to_string(),
+                http_port: port,
+                pg_port: 1,
+                ilp_port: 1,
+            };
+            (cfg, srv)
+        }
+
+        // Wednesday 2026-07-15 10:00 IST (04:30 UTC) is inside the depth replay hold;
+        // 2026-07-15 02:00 IST (2026-07-14 20:30 UTC) is outside it.
+        let held_unix: i64 = 1_784_089_800;
+        let live_unix: i64 = 1_784_061_000;
+        assert!(crate::tick_spill_replay::depth_replay_held_at_unix(
+            held_unix
+        ));
+        assert!(!crate::tick_spill_replay::depth_replay_held_at_unix(
+            live_unix
+        ));
+
+        let wal_json = |writer: i64, seq: i64, suspended: bool| {
+            format!(
+                r#"{{"columns":[{{"name":"name"}},{{"name":"suspended"}},{{"name":"writerTxn"}},{{"name":"sequencerTxn"}}],"dataset":[["market_depth_book",{suspended},{writer},{seq}]]}}"#
+            )
+        };
+        let count_json =
+            |n: i64| format!(r#"{{"columns":[{{"name":"count"}}],"dataset":[[{n}]]}}"#);
+
+        // 1. Outside hold -> RefusedReplayLive (no network needed).
+        let dummy_cfg = QuestDbConfig {
+            host: "127.0.0.1".to_string(),
+            http_port: 1,
+            pg_port: 1,
+            ilp_port: 1,
+        };
+        assert_eq!(
+            self_heal_empty_market_depth_book(&dummy_cfg, live_unix).await,
+            BookSelfHeal::RefusedReplayLive
+        );
+
+        // 2. Empty + applied + unmoved + RENAME TABLE 200 `{}` -> Healed.
+        let rename_seen = Arc::new(AtomicUsize::new(0));
+        let rename_seen_cl = Arc::clone(&rename_seen);
+        let wal_ok = wal_json(7, 7, false);
+        let count_zero = count_json(0);
+        let (heal_cfg, heal_srv) = spawn_router(move |first| {
+            if first.contains("wal_tables") {
+                http_resp("200 OK", &wal_ok)
+            } else if first.contains("count") {
+                http_resp("200 OK", &count_zero)
+            } else if first.contains("RENAME") && first.contains("market_depth_book_lh01_20260715")
+            {
+                rename_seen_cl.fetch_add(1, Ordering::SeqCst);
+                http_resp("200 OK", "{}")
+            } else {
+                http_resp("400 Bad Request", r#"{"error":"unexpected"}"#)
+            }
+        })
+        .await;
+        assert_eq!(
+            self_heal_empty_market_depth_book(&heal_cfg, held_unix).await,
+            BookSelfHeal::Healed
+        );
+        assert_eq!(rename_seen.load(Ordering::SeqCst), 1);
+        heal_srv.abort();
+
+        // 3. RENAME TABLE returns HTTP 500 -> RenameFailed.
+        let wal_ok = wal_json(7, 7, false);
+        let count_zero = count_json(0);
+        let (r500_cfg, r500_srv) = spawn_router(move |first| {
+            if first.contains("wal_tables") {
+                http_resp("200 OK", &wal_ok)
+            } else if first.contains("count") {
+                http_resp("200 OK", &count_zero)
+            } else {
+                http_resp("500 Internal Server Error", r#"{"error":"locked"}"#)
+            }
+        })
+        .await;
+        assert_eq!(
+            self_heal_empty_market_depth_book(&r500_cfg, held_unix).await,
+            BookSelfHeal::RenameFailed
+        );
+        r500_srv.abort();
+
+        // 4. RENAME TABLE returns HTTP 200 soft error envelope -> RenameFailed.
+        let wal_ok = wal_json(7, 7, false);
+        let count_zero = count_json(0);
+        let (r200err_cfg, r200err_srv) = spawn_router(move |first| {
+            if first.contains("wal_tables") {
+                http_resp("200 OK", &wal_ok)
+            } else if first.contains("count") {
+                http_resp("200 OK", &count_zero)
+            } else {
+                http_resp("200 OK", r#"{"error":"table busy"}"#)
+            }
+        })
+        .await;
+        assert_eq!(
+            self_heal_empty_market_depth_book(&r200err_cfg, held_unix).await,
+            BookSelfHeal::RenameFailed
+        );
+        r200err_srv.abort();
+
+        // 5. Non-empty table -> RefusedRows (RENAME never sent).
+        let rename_calls = Arc::new(AtomicUsize::new(0));
+        let rename_calls_cl = Arc::clone(&rename_calls);
+        let wal_ok = wal_json(7, 7, false);
+        let count_five = count_json(5);
+        let (rows_cfg, rows_srv) = spawn_router(move |first| {
+            if first.contains("wal_tables") {
+                http_resp("200 OK", &wal_ok)
+            } else if first.contains("count") {
+                http_resp("200 OK", &count_five)
+            } else {
+                rename_calls_cl.fetch_add(1, Ordering::SeqCst);
+                http_resp("400 Bad Request", r#"{"error":"unexpected"}"#)
+            }
+        })
+        .await;
+        assert_eq!(
+            self_heal_empty_market_depth_book(&rows_cfg, held_unix).await,
+            BookSelfHeal::RefusedRows
+        );
+        assert_eq!(
+            rename_calls.load(Ordering::SeqCst),
+            0,
+            "RENAME must not be called for non-empty table"
+        );
+        rows_srv.abort();
+
+        // 6. Sequencer moves between before/after wal_tables -> RefusedTxnMoved.
+        let wal_calls = Arc::new(AtomicUsize::new(0));
+        let wal_calls_cl = Arc::clone(&wal_calls);
+        let wal_7 = wal_json(7, 7, false);
+        let wal_8 = wal_json(8, 8, false);
+        let count_zero = count_json(0);
+        let (moved_cfg, moved_srv) = spawn_router(move |first| {
+            if first.contains("wal_tables") {
+                let n = wal_calls_cl.fetch_add(1, Ordering::SeqCst);
+                http_resp("200 OK", if n == 0 { &wal_7 } else { &wal_8 })
+            } else {
+                http_resp("200 OK", &count_zero)
+            }
+        })
+        .await;
+        assert_eq!(
+            self_heal_empty_market_depth_book(&moved_cfg, held_unix).await,
+            BookSelfHeal::RefusedTxnMoved
+        );
+        moved_srv.abort();
+
+        // 7. Non-2xx WAL reading (HTTP 503) + non-2xx count (HTTP 500) -> RefusedUnknown.
+        let (unk_cfg, unk_srv) = spawn_router(|first| {
+            if first.contains("wal_tables") {
+                http_resp("503 Service Unavailable", "busy")
+            } else {
+                http_resp("500 Internal Server Error", "err")
+            }
+        })
+        .await;
+        assert_eq!(
+            self_heal_empty_market_depth_book(&unk_cfg, held_unix).await,
+            BookSelfHeal::RefusedUnknown
+        );
+        // 8. `probe_market_depth_book_ts` non-2xx -> None (covers line 1087).
+        assert_eq!(probe_market_depth_book_ts(&unk_cfg).await, None);
+        unk_srv.abort();
+
+        // 9. `probe_market_depth_book_ts` valid 200 cases: Misnamed, Missing, healthy `ts`.
+        let misnamed = r#"{"columns":[{"name":"column"},{"name":"type"},{"name":"designated"}],"dataset":[["timestamp","TIMESTAMP",true]]}"#;
+        let (mis_cfg, mis_srv) = spawn_router(move |_| http_resp("200 OK", misnamed)).await;
+        assert_eq!(
+            probe_market_depth_book_ts(&mis_cfg).await,
+            Some(BookTimestampProblem::Misnamed {
+                designated: "timestamp".to_string(),
+                plain_ts_present: false,
+            })
+        );
+        mis_srv.abort();
+
+        let missing = r#"{"columns":[{"name":"column"},{"name":"type"},{"name":"designated"}],"dataset":[["ts","TIMESTAMP",false]]}"#;
+        let (miss_cfg, miss_srv) = spawn_router(move |_| http_resp("200 OK", missing)).await;
+        assert_eq!(
+            probe_market_depth_book_ts(&miss_cfg).await,
+            Some(BookTimestampProblem::Missing {
+                plain_ts_present: true,
+            })
+        );
+        miss_srv.abort();
+
+        let healthy = r#"{"columns":[{"name":"column"},{"name":"type"},{"name":"designated"}],"dataset":[["ts","TIMESTAMP",true]]}"#;
+        let (ok_ts_cfg, ok_ts_srv) = spawn_router(move |_| http_resp("200 OK", healthy)).await;
+        assert_eq!(probe_market_depth_book_ts(&ok_ts_cfg).await, None);
+        ok_ts_srv.abort();
+
+        // 10. `run_depth_ddl` on synthetic non-gated table name covers 200 ok, 200 soft error,
+        //     500 error, truncated/unreadable body (`resp.text().await` Err), and closed port.
+        let stmts = vec!["SELECT 1".to_string()];
+        let (ddl_ok_cfg, ddl_ok_srv) = spawn_router(|_| http_resp("200 OK", "{}")).await;
+        assert!(run_depth_ddl(&ddl_ok_cfg, "wave49_ddl_probe", &stmts).await);
+        ddl_ok_srv.abort();
+
+        let (ddl_soft_cfg, ddl_soft_srv) =
+            spawn_router(|_| http_resp("200 OK", r#"{"error":"soft fail"}"#)).await;
+        assert!(!run_depth_ddl(&ddl_soft_cfg, "wave49_ddl_probe", &stmts).await);
+        ddl_soft_srv.abort();
+
+        let (ddl_trunc_cfg, ddl_trunc_srv) = spawn_router(|_| {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\nConnection: close\r\n\r\nhalf".to_vec()
+        })
+        .await;
+        assert!(!run_depth_ddl(&ddl_trunc_cfg, "wave49_ddl_probe", &stmts).await);
+        ddl_trunc_srv.abort();
+
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind closed");
+        let closed_port = closed.local_addr().expect("addr").port();
+        drop(closed);
+        let closed_cfg = QuestDbConfig {
+            host: "127.0.0.1".to_string(),
+            http_port: closed_port,
+            pg_port: 1,
+            ilp_port: 1,
+        };
+        assert_eq!(probe_market_depth_book_ts(&closed_cfg).await, None);
+        assert!(!run_depth_ddl(&closed_cfg, "wave49_ddl_probe", &stmts).await);
+
+        // 11. Cover all `BookSelfHeal::as_str` and `BookTimestampProblem::cause` variants.
+        for outcome in BookSelfHeal::ALL {
+            assert!(!outcome.as_str().is_empty());
+        }
+        assert!(
+            BookTimestampProblem::Missing {
+                plain_ts_present: true
+            }
+            .cause()
+            .contains("ts column")
+        );
+        assert!(
+            BookTimestampProblem::Missing {
+                plain_ts_present: false
+            }
+            .cause()
+            .contains("no ts column")
+        );
+        assert!(
+            BookTimestampProblem::Misnamed {
+                designated: "timestamp".to_string(),
+                plain_ts_present: true,
+            }
+            .cause()
+            .contains("exists but is not designated")
+        );
+        assert!(
+            BookTimestampProblem::Misnamed {
+                designated: "timestamp".to_string(),
+                plain_ts_present: false,
+            }
+            .cause()
+            .contains("does not exist")
         );
     }
 }

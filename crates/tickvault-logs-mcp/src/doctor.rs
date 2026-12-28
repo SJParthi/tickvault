@@ -1062,14 +1062,7 @@ mod tests {
         );
 
         let fifo = base.join("errors.summary.md.fifo");
-        rustix::fs::mknodat(
-            rustix::fs::CWD,
-            &fifo,
-            rustix::fs::FileType::Fifo,
-            rustix::fs::Mode::RWXU,
-            0,
-        )
-        .unwrap();
+        crate::test_fifo::create_fifo(&fifo).unwrap();
         assert!(
             read_summary_capped(&fifo).is_err(),
             "FIFO summary must fail immediately via O_NONBLOCK + fstat regular-file check"

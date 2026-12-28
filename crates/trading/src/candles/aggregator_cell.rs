@@ -2391,10 +2391,10 @@ pub(crate) const fn pack_session_open(
     let trading_bit = if trading_day { 1u64 } else { 0u64 };
     Some(
         (gen_tag << SESSION_OPEN_GEN_SHIFT)
-            | (trading_bit << SESSION_OPEN_TRADING_SHIFT)
-            | (day << SESSION_OPEN_DAY_SHIFT)
-            | (own_enc << SESSION_OPEN_FIELD_BITS)
-            | muh_enc,
+            + (trading_bit << SESSION_OPEN_TRADING_SHIFT)
+            + (day << SESSION_OPEN_DAY_SHIFT)
+            + (own_enc << SESSION_OPEN_FIELD_BITS)
+            + muh_enc,
     )
 }
 
@@ -2429,6 +2429,29 @@ pub(crate) const fn unpack_session_open(
 }
 
 #[cold]
+fn store_candle_session_open_cache(
+    generation: u64,
+    ist_day: u32,
+    own: Option<u32>,
+    muh: Option<u32>,
+    trading_day: bool,
+) {
+    if CANDLE_SESSION_OPEN_GENERATION.load(std::sync::atomic::Ordering::Acquire) == generation
+        && let Some(packed) = pack_session_open(generation, ist_day, own, muh, trading_day)
+    {
+        CANDLE_SESSION_OPEN_CACHE.store(packed, std::sync::atomic::Ordering::SeqCst);
+        if CANDLE_SESSION_OPEN_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != generation {
+            let _scrubbed = CANDLE_SESSION_OPEN_CACHE.compare_exchange(
+                packed,
+                0,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            );
+        }
+    }
+}
+
+#[cold]
 fn load_candle_session_open_for_day(ist_day: u32) -> (Option<u32>, Option<u32>, bool) {
     let generation = CANDLE_SESSION_OPEN_GENERATION.load(std::sync::atomic::Ordering::Acquire);
     let day_start_secs = i64::from(ist_day) * 86_400;
@@ -2443,19 +2466,7 @@ fn load_candle_session_open_for_day(ist_day: u32) -> (Option<u32>, Option<u32>, 
     let own = tickvault_common::market_hours::own_session_on_ist_day(ist_day).map(|(s, _)| s);
     let muh = tickvault_common::market_hours::installed_muhurat_session_secs(date).map(|(s, _)| s);
     let trading_day = day_info.trading;
-    if CANDLE_SESSION_OPEN_GENERATION.load(std::sync::atomic::Ordering::Acquire) == generation
-        && let Some(packed) = pack_session_open(generation, ist_day, own, muh, trading_day)
-    {
-        CANDLE_SESSION_OPEN_CACHE.store(packed, std::sync::atomic::Ordering::SeqCst);
-        if CANDLE_SESSION_OPEN_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != generation {
-            let _scrubbed = CANDLE_SESSION_OPEN_CACHE.compare_exchange(
-                packed,
-                0,
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-            );
-        }
-    }
+    store_candle_session_open_cache(generation, ist_day, own, muh, trading_day);
     (own, muh, trading_day)
 }
 
@@ -7108,6 +7119,15 @@ mod open_bucket_ordering_tests {
         assert_eq!(snap_next.net_volume(), Some(25));
     }
 
+    static SESSION_OPEN_CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Synthetic IST day for tests that write directly to
+    /// [`CANDLE_SESSION_OPEN_CACHE`]: fits the 18-bit packed day field
+    /// (`< 262_143`) while remaining unreachable from any `u32` timestamp
+    /// (`u32::MAX / 86_400 == 49_710`), so parallel MCX tests using real days
+    /// (`DAY = 20_500 * 86_400`) can never observe a synthetic cache hit.
+    const SYNTHETIC_CACHE_TEST_IST_DAY: u32 = 200_000;
+
     #[test]
     fn test_wave42_candle_session_atomic_cache_and_muhurat_close() {
         use crate::candles::tf_index::CANDLE_SESSION_OPEN_SECS_OF_DAY_IST;
@@ -7148,22 +7168,40 @@ mod open_bucket_ordering_tests {
             pack_session_open(0, 20_500, None, Some(1 << 17), true),
             None
         );
+        // Both fields overflowing identically locks down `(own_enc | muh_enc)` against `| -> ^`.
+        assert_eq!(
+            pack_session_open(0, 20_500, Some(1 << 17), Some(1 << 17), true),
+            None
+        );
 
         // Invalidation bumps generation epoch and clears cached slot.
-        let gen_before = CANDLE_SESSION_OPEN_GENERATION.load(std::sync::atomic::Ordering::Acquire);
-        CANDLE_SESSION_OPEN_CACHE.store(
-            pack_session_open(gen_before, 20_500, Some(33_300), None, true).expect("pack"),
-            std::sync::atomic::Ordering::Release,
-        );
-        invalidate_candle_session_open_cache();
-        assert_eq!(
-            CANDLE_SESSION_OPEN_GENERATION.load(std::sync::atomic::Ordering::Acquire),
-            gen_before.wrapping_add(1)
-        );
-        assert_eq!(
-            CANDLE_SESSION_OPEN_CACHE.load(std::sync::atomic::Ordering::Acquire),
-            0
-        );
+        {
+            let _cache_guard = SESSION_OPEN_CACHE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let gen_before =
+                CANDLE_SESSION_OPEN_GENERATION.load(std::sync::atomic::Ordering::Acquire);
+            CANDLE_SESSION_OPEN_CACHE.store(
+                pack_session_open(
+                    gen_before,
+                    SYNTHETIC_CACHE_TEST_IST_DAY,
+                    Some(33_300),
+                    None,
+                    true,
+                )
+                .expect("pack"),
+                std::sync::atomic::Ordering::Release,
+            );
+            invalidate_candle_session_open_cache();
+            assert_eq!(
+                CANDLE_SESSION_OPEN_GENERATION.load(std::sync::atomic::Ordering::Acquire),
+                gen_before.wrapping_add(1)
+            );
+            assert_eq!(
+                CANDLE_SESSION_OPEN_CACHE.load(std::sync::atomic::Ordering::Acquire),
+                0
+            );
+        }
 
         // Zero / negative receipt never treats day_close as today's close.
         let zero_receipt = ParsedTick {
@@ -7317,8 +7355,18 @@ mod open_bucket_ordering_tests {
 
     #[test]
     fn test_invalidate_candle_session_open_cache_bumps_generation_and_clears_cache() {
+        let _cache_guard = SESSION_OPEN_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let before = CANDLE_SESSION_OPEN_GENERATION.load(std::sync::atomic::Ordering::Acquire);
-        let packed = pack_session_open(before, 20_500, Some(33_300), None, true).expect("pack");
+        let packed = pack_session_open(
+            before,
+            SYNTHETIC_CACHE_TEST_IST_DAY,
+            Some(33_300),
+            None,
+            true,
+        )
+        .expect("pack");
         CANDLE_SESSION_OPEN_CACHE.store(packed, std::sync::atomic::Ordering::Release);
         invalidate_candle_session_open_cache();
         assert_eq!(
@@ -7997,6 +8045,20 @@ mod open_bucket_ordering_tests {
             !close_field_is_todays_with(&make_mcx_tick(0, 86_400, 5), false),
             "zero exchange_timestamp must return false even on rx_day == 1"
         );
+        // Wave 49 L2312 Case A (LHS false, RHS true — kills `&& -> ||`):
+        // winter ts = 2026-12-14 23:54:59, rx = 2026-12-16 00:00:05 (ts_day + 2 == rx_day, own == None) -> false.
+        let winter_prev_u32 = u32::try_from(winter_day - 86_400).expect("u32");
+        assert!(
+            !close_field_is_todays_with(
+                &make_mcx_tick(
+                    winter_prev_u32 + MCX_CLOSE_WINTER_SECS_OF_DAY_IST - 1,
+                    winter_next,
+                    5
+                ),
+                false
+            ),
+            "two-day-old winter MCX near-close tick (ts_day + 2 == rx_day) must return false (kills && -> ||)"
+        );
 
         // 3. Kill Wave 47 mutant L2788 (> -> >= in bucket_sign_baseline: prev_day_close > 0.0).
         let mut prev_bar = LiveCandleState::empty();
@@ -8031,6 +8093,66 @@ mod open_bucket_ordering_tests {
                 .abs()
                 < 1e-9,
             "MCX prev_day_close == 0.0 must fall back to same-day prev_bar.close"
+        );
+    }
+
+    #[test]
+    fn test_wave49_store_candle_session_open_cache_generation_and_overflow() {
+        let _cache_guard = SESSION_OPEN_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        invalidate_candle_session_open_cache();
+        let gen_now = CANDLE_SESSION_OPEN_GENERATION.load(std::sync::atomic::Ordering::Acquire);
+        assert_eq!(
+            CANDLE_SESSION_OPEN_CACHE.load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+
+        // (1) Current generation writes exact packed bits to CANDLE_SESSION_OPEN_CACHE
+        //     (kills both `== -> !=` on pre-store generation check and `!= -> ==` on post-store scrub).
+        let expected = pack_session_open(
+            gen_now,
+            SYNTHETIC_CACHE_TEST_IST_DAY,
+            Some(33_300),
+            Some(64_800),
+            true,
+        )
+        .expect("pack");
+        store_candle_session_open_cache(
+            gen_now,
+            SYNTHETIC_CACHE_TEST_IST_DAY,
+            Some(33_300),
+            Some(64_800),
+            true,
+        );
+        assert_eq!(
+            CANDLE_SESSION_OPEN_CACHE.load(std::sync::atomic::Ordering::Acquire),
+            expected,
+            "current-generation store must populate CANDLE_SESSION_OPEN_CACHE with exact packed bits"
+        );
+
+        // (2) Stale generation leaves cache at 0.
+        invalidate_candle_session_open_cache();
+        let gen_after = CANDLE_SESSION_OPEN_GENERATION.load(std::sync::atomic::Ordering::Acquire);
+        store_candle_session_open_cache(
+            gen_after.wrapping_sub(1),
+            SYNTHETIC_CACHE_TEST_IST_DAY,
+            Some(33_300),
+            None,
+            true,
+        );
+        assert_eq!(
+            CANDLE_SESSION_OPEN_CACHE.load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "stale-generation store must leave CANDLE_SESSION_OPEN_CACHE at 0"
+        );
+
+        // (3) Overflowing ist_day = 1 << 18 fails pack_session_open and leaves cache at 0.
+        store_candle_session_open_cache(gen_after, 1 << 18, Some(33_300), None, true);
+        assert_eq!(
+            CANDLE_SESSION_OPEN_CACHE.load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "overflowing ist_day must leave CANDLE_SESSION_OPEN_CACHE at 0"
         );
     }
 }

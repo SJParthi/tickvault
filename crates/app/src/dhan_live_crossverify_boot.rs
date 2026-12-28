@@ -1054,6 +1054,18 @@ const LIVE_READ_TABLE: &str = "candles_1m";
 /// Seconds between readiness samples.
 pub const READINESS_POLL_SECS: u64 = 5;
 
+/// `(close_secs_of_day, live_final_secs_of_day)` for Pass-2 post-MCX readiness
+/// on `day`: Choice B `mcx_persist_end_secs_of_day_ist(day)` (`23:34` summer /
+/// `23:59` winter) and `mcx_close_seal_fire_secs_of_day_ist(day)` (`23:34:05`
+/// summer / `23:59:05` winter). Pure, O(1).
+#[must_use]
+pub fn post_mcx_readiness_targets_secs(day: chrono::NaiveDate) -> (i64, i64) {
+    (
+        i64::from(tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(day)),
+        i64::from(crate::dhan_feed_stack::close_seal::mcx_close_seal_fire_secs_of_day_ist(day)),
+    )
+}
+
 /// The day the readiness wait is for, as the clocks it compares read it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ReadinessDay {
@@ -1061,6 +1073,9 @@ struct ReadinessDay {
     day_start_fold_secs: i64,
     /// The close, as fold seconds.
     close_fold_secs: i64,
+    /// Upper inclusive floor bound for this session day (midnight for NSE;
+    /// `D+1 07:30` for post-MCX so winter cross-midnight sweeps stay valid).
+    max_floor_fold_secs: i64,
     /// The live-final instant, as UTC unix seconds.
     live_final_unix_secs: i64,
 }
@@ -1071,8 +1086,26 @@ impl ReadinessDay {
         Self {
             day_start_fold_secs,
             close_fold_secs: day_start_fold_secs.saturating_add(SESSION_CLOSE_SECS_OF_DAY_IST),
+            max_floor_fold_secs: day_start_fold_secs.saturating_add(SECS_PER_DAY as i64),
             live_final_unix_secs: day_start_fold_secs
                 .saturating_add(LIVE_FINAL_SECS_OF_DAY_IST)
+                .saturating_sub(tickvault_common::constants::IST_UTC_OFFSET_SECONDS_I64),
+        }
+    }
+
+    fn new_post_mcx(day: chrono::NaiveDate, day_start_ist_nanos: i64) -> Self {
+        let day_start_fold_secs = day_start_ist_nanos.div_euclid(1_000_000_000);
+        let (close_secs, live_final_secs) = post_mcx_readiness_targets_secs(day);
+        Self {
+            day_start_fold_secs,
+            close_fold_secs: day_start_fold_secs.saturating_add(close_secs),
+            max_floor_fold_secs: day_start_fold_secs
+                .saturating_add(SECS_PER_DAY as i64)
+                .saturating_add(i64::from(
+                    crate::daily_archive_boot::ARCHIVE_WINDOW_END_SECS_IST,
+                )),
+            live_final_unix_secs: day_start_fold_secs
+                .saturating_add(live_final_secs)
                 .saturating_sub(tickvault_common::constants::IST_UTC_OFFSET_SECONDS_I64),
         }
     }
@@ -1098,7 +1131,8 @@ fn classify_completeness(
     let floor = i64::from(latest.floor_fold_secs);
     let done = i64::from(latest.done_unix_secs);
     let today = floor >= day.day_start_fold_secs
-        && floor <= day.day_start_fold_secs.saturating_add(SECS_PER_DAY as i64);
+        && (floor <= day.day_start_fold_secs.saturating_add(SECS_PER_DAY as i64)
+            || floor <= day.max_floor_fold_secs);
     if today && floor >= day.close_fold_secs && done >= day.live_final_unix_secs {
         return Some(Completeness::Final);
     }
@@ -1235,12 +1269,16 @@ impl ReadinessTracker {
     /// Whether `floor` is at or past today's close.
     fn past_close(&self, floor: u32) -> bool {
         let floor = i64::from(floor);
-        floor >= self.day.close_fold_secs
+        if floor >= self.day.close_fold_secs
             && floor
                 <= self
                     .day
                     .day_start_fold_secs
                     .saturating_add(SECS_PER_DAY as i64)
+        {
+            return true;
+        }
+        floor >= self.day.close_fold_secs && floor <= self.day.max_floor_fold_secs
     }
 
     /// Records one progress sample. A new floor value re-arms the durability
@@ -1308,7 +1346,23 @@ async fn wait_live_final<R: ReadinessSource>(
     deadline: tokio::time::Instant,
     prior_first: Option<SealProgress>,
 ) -> (LiveReadiness, Option<SealProgress>) {
-    let day = ReadinessDay::new(day_start_ist_nanos);
+    wait_live_final_for_day(
+        src,
+        today,
+        ReadinessDay::new(day_start_ist_nanos),
+        deadline,
+        prior_first,
+    )
+    .await
+}
+
+async fn wait_live_final_for_day<R: ReadinessSource>(
+    src: &R,
+    today: chrono::NaiveDate,
+    day: ReadinessDay,
+    deadline: tokio::time::Instant,
+    prior_first: Option<SealProgress>,
+) -> (LiveReadiness, Option<SealProgress>) {
     let early = day.live_final_unix_secs.saturating_sub(src.now_unix_secs());
     if early > 0 {
         let wake = tokio::time::Instant::now() + Duration::from_secs(early.unsigned_abs());
@@ -1483,6 +1537,30 @@ pub async fn live_side_readiness_with_clock(
     deadline: tokio::time::Instant,
     now_unix_secs: &(dyn Fn() -> i64 + Sync),
 ) -> LiveReadiness {
+    live_side_readiness_with_clock_for_pass(
+        exec_url,
+        today,
+        day_start_ist_nanos,
+        deadline,
+        now_unix_secs,
+        false,
+    )
+    .await
+}
+
+/// [`live_side_readiness_with_clock`] parameterized by `is_post_mcx` (Wave 49):
+/// Pass 1 (`false`) uses NSE's `15:45`/`15:49:05` targets; Pass 2 (`true`)
+/// waits for Choice B MCX close seal (`23:34`/`23:34:05` summer,
+/// `23:59`/`23:59:05` winter) and allows winter cross-midnight `D+1` floors
+/// through `07:30 IST`.
+pub async fn live_side_readiness_with_clock_for_pass(
+    exec_url: &str,
+    today: chrono::NaiveDate,
+    day_start_ist_nanos: i64,
+    deadline: tokio::time::Instant,
+    now_unix_secs: &(dyn Fn() -> i64 + Sync),
+    is_post_mcx: bool,
+) -> LiveReadiness {
     let Ok(client) = reqwest::Client::builder()
         .timeout(Duration::from_secs(READINESS_PROBE_TIMEOUT_SECS))
         .no_proxy()
@@ -1499,7 +1577,12 @@ pub async fn live_side_readiness_with_clock(
         exec_url,
         now_unix_secs,
     };
-    wait_live_final(&src, today, day_start_ist_nanos, deadline, None)
+    let day = if is_post_mcx {
+        ReadinessDay::new_post_mcx(today, day_start_ist_nanos)
+    } else {
+        ReadinessDay::new(day_start_ist_nanos)
+    };
+    wait_live_final_for_day(&src, today, day, deadline, None)
         .await
         .0
 }

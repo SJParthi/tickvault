@@ -316,21 +316,18 @@ impl TradingCalendar {
         }
         const MAX_ITERATIONS: u32 = 30;
         let mut count: u32 = 0;
-        let mut candidate = match from.succ_opt() {
-            Some(d) => d,
-            None => return 0,
-        };
+        let mut candidate = from;
         for _ in 0..MAX_ITERATIONS {
+            let Some(next) = candidate.succ_opt() else {
+                break;
+            };
+            candidate = next;
             if candidate > to {
                 break;
             }
             if self.is_trading_day(candidate) {
                 count = count.saturating_add(1);
             }
-            candidate = match candidate.succ_opt() {
-                Some(d) => d,
-                None => break,
-            };
         }
         count
     }
@@ -2193,5 +2190,24 @@ mod tests {
             cal.secs_until_next_market_open(ist_unix(2026, 6, 17, 17, 0, 0)),
             Some(3600)
         );
+    }
+
+    #[test]
+    fn test_wave49_naive_date_max_boundary_in_count_and_next_trading_day() {
+        let mut cal = TradingCalendar::from_config(&make_test_config()).unwrap();
+        let prev = NaiveDate::MAX.pred_opt().expect("pred of NaiveDate::MAX");
+
+        // count_trading_days at NaiveDate::MAX: from == MAX returns 0; (MAX - 1, MAX]
+        // reaches candidate.succ_opt() == None cleanly and breaks without panicking.
+        assert_eq!(cal.count_trading_days(NaiveDate::MAX, NaiveDate::MAX), 0);
+        let expected_max = u32::from(cal.is_trading_day(NaiveDate::MAX));
+        assert_eq!(cal.count_trading_days(prev, NaiveDate::MAX), expected_max);
+
+        // Mark NaiveDate::MAX closed so next_trading_day hits `candidate.succ_opt() => None`
+        // and returns the original `from` date cleanly without panicking.
+        cal.holidays.insert(NaiveDate::MAX);
+        assert!(!cal.is_trading_day(NaiveDate::MAX));
+        assert_eq!(cal.next_trading_day(NaiveDate::MAX), NaiveDate::MAX);
+        assert_eq!(cal.next_trading_day(prev), prev);
     }
 }

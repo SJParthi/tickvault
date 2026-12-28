@@ -629,4 +629,35 @@ mod tests {
         assert_eq!(majority.usual_weekday(), Some(Weekday::Tue));
         assert_eq!(ListedExpiries::default().usual_weekday(), None);
     }
+
+    #[test]
+    fn test_wave49_expiry_shift_unexplained_when_no_prior_trading_day() {
+        use crate::config::{NseHolidayEntry, TradingConfig};
+
+        // 2026-only calendar where 2026-01-01 (Thursday) is a holiday:
+        // listed = planned = 2026-01-01 is within covered year 2026, yet
+        // trading_day_on_or_before stops at 2025-12-31 (uncovered) -> None -> Unexplained.
+        let cfg = TradingConfig {
+            market_open_time: "09:00:00".to_owned(),
+            market_close_time: "15:30:00".to_owned(),
+            order_cutoff_time: "15:29:00".to_owned(),
+            data_collection_start: "09:00:00".to_owned(),
+            data_collection_end: "15:30:00".to_owned(),
+            timezone: "Asia/Kolkata".to_owned(),
+            max_orders_per_second: 10,
+            nse_holidays: vec![NseHolidayEntry {
+                date: "2026-01-01".to_owned(),
+                name: "New Year Holiday".to_owned(),
+            }],
+            muhurat_trading_dates: vec![],
+            nse_mock_trading_dates: vec![],
+        };
+        let cal = TradingCalendar::from_config(&cfg).expect("calendar");
+        let jan1 = d(2026, 1, 1);
+        assert_eq!(trading_day_on_or_before(&cal, jan1), None);
+        assert_eq!(
+            expiry_shift(&cal, jan1, Weekday::Thu),
+            ExpiryShift::Unexplained
+        );
+    }
 }

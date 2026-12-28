@@ -791,15 +791,34 @@ pub fn frame_gap_peak_secs(connection_index: u8) -> Option<u64> {
 /// O([`MAX_TOTAL_DHAN_CONNECTIONS`]) gauge sets, called from the drain's 30 s
 /// silence arm, never per frame.
 pub fn publish_frame_gap_peaks() {
-    for idx in 0..MAX_TOTAL_DHAN_CONNECTIONS {
-        if let Some(secs) = frame_gap_peak_secs(idx) {
+    let resolve = |idx: usize| {
+        let slot = u8::try_from(idx).unwrap_or(0);
+        metrics::gauge!(
+            FRAME_GAP_MAX_SECS_GAUGE,
+            "connection" => super::pool_budget::connection_slot_label(slot)
+        )
+    };
+    let emit = |idx: usize, gauge: &metrics::Gauge| {
+        if let Ok(slot) = u8::try_from(idx)
+            && let Some(secs) = frame_gap_peak_secs(slot)
+        {
             #[allow(clippy::cast_precision_loss)]
             // APPROVED: whole seconds of a gap, far below 2^52.
-            metrics::gauge!(
-                FRAME_GAP_MAX_SECS_GAUGE,
-                "connection" => super::pool_budget::connection_slot_label(idx)
-            )
-            .set(secs as f64);
+            gauge.set(secs as f64);
+        }
+    };
+    if cfg!(test) {
+        // Re-resolve per call in tests so `metrics::with_local_recorder`
+        // observes live handles even after earlier tests ran with no recorder.
+        for idx in 0..usize::from(MAX_TOTAL_DHAN_CONNECTIONS) {
+            emit(idx, &resolve(idx));
+        }
+    } else {
+        static HANDLES: std::sync::OnceLock<[metrics::Gauge; MAX_TOTAL_DHAN_CONNECTIONS as usize]> =
+            std::sync::OnceLock::new();
+        let handles = HANDLES.get_or_init(|| std::array::from_fn(resolve));
+        for (idx, gauge) in handles.iter().enumerate() {
+            emit(idx, gauge);
         }
     }
 }

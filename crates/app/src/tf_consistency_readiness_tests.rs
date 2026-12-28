@@ -343,3 +343,146 @@ fn test_read_tables_are_candles_1m_and_every_target() {
         assert!(tables.contains(&tf.table_name()));
     }
 }
+
+#[test]
+fn test_mcx_sealed_target_secs_of_day_and_mcx_ready_deadline_session_secs() {
+    let summer = chrono::NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer");
+    let winter = chrono::NaiveDate::from_ymd_opt(2026, 12, 16).expect("winter");
+    assert_eq!(mcx_sealed_target_secs_of_day(summer), 86_400);
+    assert_eq!(mcx_sealed_target_secs_of_day(winter), 86_400);
+    // Summer: 23:34 + 15m = 23:49 (85_740). Winter: 23:59 + 15m = 00:14 D+1 (87_240).
+    assert_eq!(mcx_ready_deadline_session_secs(summer), hm(23, 49));
+    assert_eq!(mcx_ready_deadline_session_secs(winter), 86_400 + hm(0, 14));
+}
+
+#[test]
+fn test_is_active_mcx_readiness_day_handles_same_day_and_winter_cross_midnight() {
+    let winter = chrono::NaiveDate::from_ymd_opt(2026, 12, 16).expect("winter");
+    let next_day = chrono::NaiveDate::from_ymd_opt(2026, 12, 17).expect("next");
+    let earlier = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).expect("earlier");
+    assert!(is_active_mcx_readiness_day(
+        winter,
+        winter,
+        23 * 3600 + 39 * 60
+    ));
+    assert!(is_active_mcx_readiness_day(winter, next_day, 4 * 60));
+    assert!(is_active_mcx_readiness_day(winter, next_day, 35 * 60));
+    assert!(is_active_mcx_readiness_day(
+        winter,
+        next_day,
+        7 * 3600 + 59 * 60
+    ));
+    assert!(!is_active_mcx_readiness_day(winter, next_day, 8 * 3600));
+    assert!(!is_active_mcx_readiness_day(earlier, next_day, 4 * 60));
+}
+
+#[test]
+fn test_mcx_sealed_through_secs_of_day_and_classify_seal_barriers_with_target() {
+    let day = 1_000 * 86_400;
+    let at = |sod: i64| u32::try_from(day + sod).unwrap_or(u32::MAX);
+    // Same-day floors pass through; overnight D+1 (00:00:01..07:30) clamps to 86_400.
+    assert_eq!(
+        mcx_sealed_through_secs_of_day(at(60_300), day),
+        Some(60_300)
+    );
+    assert_eq!(
+        mcx_sealed_through_secs_of_day(at(86_400), day),
+        Some(86_400)
+    );
+    assert_eq!(
+        mcx_sealed_through_secs_of_day(at(86_405), day),
+        Some(86_400)
+    );
+    assert_eq!(
+        mcx_sealed_through_secs_of_day(at(86_400 + 7 * 3600 + 30 * 60), day),
+        Some(86_400)
+    );
+    assert_eq!(
+        mcx_sealed_through_secs_of_day(at(86_400 + 7 * 3600 + 30 * 60 + 1), day),
+        None
+    );
+    assert_eq!(mcx_sealed_through_secs_of_day(at(-1), day), None);
+
+    let staged = |n| -> std::io::Result<SpillStaged> {
+        Ok(SpillStaged {
+            staged: n,
+            parked: 0,
+        })
+    };
+    let winter = chrono::NaiveDate::from_ymd_opt(2026, 12, 16).expect("winter");
+    let mcx_target = mcx_sealed_target_secs_of_day(winter);
+    // NSE 15:45 / 16:45 floor is NOT sealed for MCX Pass 2!
+    assert_eq!(
+        classify_seal_barriers_with_target(60_300, mcx_target, 100, Some(200), &staged(0)),
+        Err(TfNotReady::NotSealed)
+    );
+    // 23:55 without close seal is NOT sealed for MCX Pass 2!
+    assert_eq!(
+        classify_seal_barriers_with_target(86_100, mcx_target, 100, Some(200), &staged(0)),
+        Err(TfNotReady::NotSealed)
+    );
+    // 86_400 (post-MCX close seal) passes sealed + drain + spill barriers.
+    assert_eq!(
+        classify_seal_barriers_with_target(86_400, mcx_target, 100, Some(101), &staged(0)),
+        Ok(())
+    );
+}
+
+/// RT-4 P1-1: winter MCX close seals spilled after `00:00 IST` on `D+1`
+/// rotate into `data/spill/seals_v4-<D+1>.bin`. `staged_spill_for_day_and_next`
+/// must include `D+1` whenever `now_ist_date > D`, while `Some(D)` and `None`
+/// inspect only `D`.
+#[tokio::test]
+async fn test_staged_spill_for_day_and_next_holds_back_winter_next_day_spill_file() {
+    struct RemoveOnDrop(std::path::PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    let day = chrono::NaiveDate::from_ymd_opt(2097, 12, 16).expect("winter day");
+    let next_day = chrono::NaiveDate::from_ymd_opt(2097, 12, 17).expect("next day");
+    let spill_dir = std::path::Path::new("data/spill");
+    std::fs::create_dir_all(spill_dir).expect("spill dir");
+
+    let next_file = spill_dir.join(format!("seals_v4-{}.bin", next_day.format("%Y-%m-%d")));
+    let _guard_next = RemoveOnDrop(next_file.clone());
+    std::fs::write(&next_file, b"spill").expect("write D+1 spill file");
+
+    // Same-day (`Some(D)`) and `None` inspect only `D` -> 0 staged.
+    let same_day = staged_spill_for_day_and_next(day, Some(day)).await;
+    assert_eq!(
+        same_day.as_ref().map(|s| s.staged).ok(),
+        Some(0),
+        "Some(D) must check only D: {same_day:?}"
+    );
+    let no_now = staged_spill_for_day_and_next(day, None).await;
+    assert_eq!(no_now.as_ref().map(|s| s.staged).ok(), Some(0));
+    assert_eq!(
+        classify_seal_barriers_with_target(86_400, 86_400, 100, Some(101), &same_day),
+        Ok(())
+    );
+
+    // Rolled past midnight (`Some(D+1)`): `seals_v4-<D+1>.bin` holds back readiness!
+    let rolled = staged_spill_for_day_and_next(day, Some(next_day)).await;
+    assert_eq!(
+        rolled.as_ref().map(|s| s.staged).ok(),
+        Some(1),
+        "Some(D+1) must include D+1-dated spill file: {rolled:?}"
+    );
+    assert_eq!(
+        classify_seal_barriers_with_target(86_400, 86_400, 100, Some(101), &rolled),
+        Err(TfNotReady::SealSpillStaged)
+    );
+
+    // When both D and D+1 have spill files, `Some(D+1)` sums both while `Some(D)` sees only D.
+    let day_file = spill_dir.join(format!("seals_v4-{}.bin", day.format("%Y-%m-%d")));
+    let _guard_day = RemoveOnDrop(day_file.clone());
+    std::fs::write(&day_file, b"spill").expect("write D spill file");
+
+    let both_same = staged_spill_for_day_and_next(day, Some(day)).await;
+    assert_eq!(both_same.as_ref().map(|s| s.staged).ok(), Some(1));
+    let both_rolled = staged_spill_for_day_and_next(day, Some(next_day)).await;
+    assert_eq!(both_rolled.as_ref().map(|s| s.staged).ok(), Some(2));
+}

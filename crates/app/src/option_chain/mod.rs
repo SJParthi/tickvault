@@ -89,6 +89,27 @@ const AFTER_MINUTE_SECS: i64 = 2;
 const NANOS_PER_SEC: i64 = 1_000_000_000;
 const SECS_PER_DAY: i64 = 86_400;
 
+/// Choice B trading-session day number for IST epoch seconds `now_ist_secs`
+/// (Wave 49).
+///
+/// Shifts back by [`crate::daily_archive_boot::ARCHIVE_WINDOW_END_SECS_IST`]
+/// (`07:30:00 IST` = `27_000` s) before floor-dividing by `86_400`, matching
+/// every Choice B daily scheduler:
+/// - `00:00:00..07:29:59 D+1 IST` stays on session day `D`, so winter minute
+///   `23:59` (`minute = D + 23:59:00`) is pictured cleanly at `00:00:02 D+1`
+///   (`AFTER_MINUTE_SECS = 2`) instead of being wiped at `00:00:00.100`, and
+///   `/chain` + `/flow` stay populated past the `00:35` stop until `07:30`.
+/// - `07:30:00 D+1 IST` rolls cleanly to `D + 1` before the `08:30`/`09:00`
+///   boot/open.
+///
+/// Pure, O(1), zero allocation.
+#[must_use]
+pub const fn session_day_ist(now_ist_secs: i64) -> i64 {
+    now_ist_secs
+        .saturating_sub(crate::daily_archive_boot::ARCHIVE_WINDOW_END_SECS_IST as i64)
+        .div_euclid(SECS_PER_DAY)
+}
+
 /// What the thread reads from the rest of the app.
 trait Sources {
     /// Today's contract file, once it is read.
@@ -375,8 +396,13 @@ impl Worker {
     fn apply_packet(&mut self, p: &ChainPacket, spot_paise: Option<i64>, loss_at_ns: i64) {
         self.keeper.note_loss(p.loss_seq, loss_at_ns);
         self.keeper.on_packet(p, spot_paise);
-        self.changed = true;
-        self.newest_ist_ns = self.newest_ist_ns.max(p.received_ist_ns);
+        if self
+            .day
+            .is_none_or(|d| p.received_ist_ns.div_euclid(SECS_PER_DAY * NANOS_PER_SEC) == d)
+        {
+            self.changed = true;
+            self.newest_ist_ns = self.newest_ist_ns.max(p.received_ist_ns);
+        }
     }
 
     /// Shrinks `carry` and `carry_scratch` back to [`CARRY_STEADY_CAP`] once
@@ -420,7 +446,7 @@ impl Worker {
         pause: impl FnMut(),
     ) -> Option<ChainSnapshot> {
         let now = now_ist_ns.div_euclid(NANOS_PER_SEC);
-        let day = now.div_euclid(SECS_PER_DAY);
+        let day = session_day_ist(now);
         if self.day.is_some_and(|prev| prev != day) {
             self.carry.clear();
             self.carry_scratch.clear();
@@ -544,7 +570,7 @@ impl Worker {
         self.minute = Some(minute);
         let snapshot = if let Some(date) = ist_day_date(day) {
             self.refresh_layout(date, sources);
-            if self.changed {
+            if self.changed && minute.div_euclid(SECS_PER_DAY) == day {
                 self.changed = false;
                 let moment = Moment {
                     now_ist_ns,
@@ -556,6 +582,7 @@ impl Worker {
                 self.keeper
                     .picture(&moment, |k| sources.spot(k), yesterday.as_deref(), pause)
             } else {
+                self.changed = false;
                 None
             }
         } else {
@@ -795,20 +822,31 @@ mod wave42_tests {
         assert_eq!(pic_next.minute_ist_secs, ten());
         assert_eq!(pic_next.rows[0].last_paise, Some(12_500));
 
-        // IST midnight rollover: `pass` returns None and `take_midnight_cleared` emits an
-        // empty cleared snapshot once for the new IST day.
+        // Choice B rollover (Wave 49): `00:00:02 D+1` stays on Day D so winter
+        // minute `23:59` is never wiped; `07:30:00 D+1` rolls cleanly and
+        // `take_midnight_cleared` emits one empty cleared snapshot for Day D+1.
         let next_day_secs = (ten().div_euclid(SECS_PER_DAY) + 1) * SECS_PER_DAY;
         assert!(
             w.pass((next_day_secs + 2) * NS, 0, &mut sources, || {})
                 .is_none()
         );
+        assert!(
+            w.take_midnight_cleared((next_day_secs + 2) * NS).is_none(),
+            "00:00:02 D+1 must NOT roll over before 07:30 IST"
+        );
+        let roll_secs =
+            next_day_secs + i64::from(crate::daily_archive_boot::ARCHIVE_WINDOW_END_SECS_IST);
+        assert!(
+            w.pass((roll_secs + 2) * NS, 0, &mut sources, || {})
+                .is_none()
+        );
         let cleared = w
-            .take_midnight_cleared((next_day_secs + 2) * NS)
-            .expect("cleared snapshot on IST midnight rollover");
+            .take_midnight_cleared((roll_secs + 2) * NS)
+            .expect("cleared snapshot on 07:30 IST Choice B session rollover");
         assert!(cleared.groups.is_empty() && cleared.rows.is_empty());
         assert_eq!(cleared.minute_ist_secs, next_day_secs);
         assert!(
-            w.take_midnight_cleared((next_day_secs + 3) * NS).is_none(),
+            w.take_midnight_cleared((roll_secs + 3) * NS).is_none(),
             "cleared snapshot is emitted once per rollover"
         );
     }
@@ -957,10 +995,11 @@ mod wave42_tests {
         assert!(w.carry.is_empty());
         assert_eq!(w.carry_boundary_ns, 0);
 
-        // IST midnight rollover frees carry buffers completely.
-        let next_day_secs = (ten().div_euclid(SECS_PER_DAY) + 1) * SECS_PER_DAY;
+        // Choice B session rollover at 07:30 IST frees carry buffers completely.
+        let roll_secs = (ten().div_euclid(SECS_PER_DAY) + 1) * SECS_PER_DAY
+            + i64::from(crate::daily_archive_boot::ARCHIVE_WINDOW_END_SECS_IST);
         assert!(
-            w.pass((next_day_secs + 2) * NS, 0, &mut sources, || {})
+            w.pass((roll_secs + 2) * NS, 0, &mut sources, || {})
                 .is_none()
         );
         assert_eq!(w.carry.capacity(), 0);
@@ -1399,10 +1438,11 @@ mod wave46_tests {
         assert_eq!(snap.groups.len(), 1);
         assert_eq!(snap.rows[0].last_paise, Some(10_000));
 
-        // IST midnight rollover clears both `facts` and `filter_facts`.
-        let next_day_secs = (ten().div_euclid(SECS_PER_DAY) + 1) * SECS_PER_DAY;
+        // Choice B session rollover at 07:30 IST clears both `facts` and `filter_facts`.
+        let roll_secs = (ten().div_euclid(SECS_PER_DAY) + 1) * SECS_PER_DAY
+            + i64::from(crate::daily_archive_boot::ARCHIVE_WINDOW_END_SECS_IST);
         assert!(
-            w.pass((next_day_secs + 2) * NS, 0, &mut sources, || {})
+            w.pass((roll_secs + 2) * NS, 0, &mut sources, || {})
                 .is_none()
         );
         assert!(w.facts.is_none());
@@ -1684,14 +1724,147 @@ mod wave47_tests {
         let g = mcx_ce.greeks.expect("MCX Black-76 Greeks at 22:00 IST");
         assert!(g.rho_per_rate_point < 0.0);
 
-        // Midnight rollover clears MCX caches alongside NSE facts.
+        // Choice B session rollover at 07:30 IST clears MCX caches alongside NSE facts.
         let next_day_secs = (evening.div_euclid(SECS_PER_DAY) + 1) * SECS_PER_DAY;
         assert!(
             w.pass((next_day_secs + 2) * NS, 0, &mut sources, || {})
                 .is_none()
         );
+        assert!(
+            w.mcx.is_some() && w.filter_mcx.is_some(),
+            "00:00:02 D+1 must NOT wipe MCX caches before 07:30 IST"
+        );
+        let roll_secs =
+            next_day_secs + i64::from(crate::daily_archive_boot::ARCHIVE_WINDOW_END_SECS_IST);
+        assert!(
+            w.pass((roll_secs + 2) * NS, 0, &mut sources, || {})
+                .is_none()
+        );
         assert!(w.mcx.is_none());
         assert!(w.filter_mcx.is_none());
+    }
+
+    #[test]
+    fn test_wave49_winter_2359_minute_pictured_at_000002_and_rolls_at_0730() {
+        let day_d = ten().div_euclid(SECS_PER_DAY);
+        let day_d_midnight = day_d * SECS_PER_DAY;
+        let next_day_midnight = (day_d + 1) * SECS_PER_DAY;
+        let min_2358 = day_d_midnight + 23 * 3_600 + 58 * 60;
+        let min_2359 = day_d_midnight + 23 * 3_600 + 59 * 60;
+        let expiry = 20_261_229;
+
+        let nse_rows = chain("OPTIDX", "NIFTY", expiry, &[2_400_000], NIFTY_IDS);
+        let mcx_rows = vec![
+            mcx_row(90_001, CSV_INSTRUMENT_FUTCOM, "CRUDEOIL", expiry, 0, ""),
+            mcx_row(
+                NIFTY_IDS,
+                CSV_INSTRUMENT_OPTFUT,
+                "CRUDEOIL",
+                expiry,
+                600_000,
+                "CE",
+            ),
+            mcx_row(
+                NIFTY_IDS + 1,
+                CSV_INSTRUMENT_OPTFUT,
+                "CRUDEOIL",
+                expiry,
+                600_000,
+                "PE",
+            ),
+        ];
+
+        let mut spots = HashMap::new();
+        spots.insert(
+            (90_001, EXCHANGE_SEGMENT_MCX_COMM),
+            Spot {
+                paise: 600_000,
+                trade_ist_secs: day_d_midnight + 23 * 3_600 + 54 * 60 + 55,
+            },
+        );
+        let mut sources = McxSources {
+            facts: Some(Arc::new(facts(&nse_rows))),
+            mcx: Some(Arc::new(McxContractsDay::from_rows(&mcx_rows, today()))),
+            moved: Some(vec![(NIFTY_IDS, EXCHANGE_SEGMENT_MCX_COMM)]),
+            spots,
+        };
+        let (tx, rx) = frame_ring(64);
+        let mut w = Worker::new(rx, &test_app_config());
+
+        // Picture minute 23:58 at 23:59:02 so layout & DayHistory are active.
+        let mut pkt_2358 = packet(NIFTY_IDS, min_2358 + 30, 140.0, 200);
+        pkt_2358.segment = EXCHANGE_SEGMENT_MCX_COMM;
+        tx.try_send(pkt_2358).expect("send 23:58");
+        let pic_2358 = w
+            .pass((min_2359 + 2) * NS, 0, &mut sources, || {})
+            .expect("23:58 snapshot");
+        assert_eq!(pic_2358.minute_ist_secs, min_2358);
+
+        // Winter MCX minute 23:59 trade arrives at 23:59:30 D.
+        let mut pkt_2359 = packet(NIFTY_IDS, min_2359 + 30, 145.0, 300);
+        pkt_2359.segment = EXCHANGE_SEGMENT_MCX_COMM;
+        tx.try_send(pkt_2359).expect("send 23:59");
+        assert!(
+            w.pass((min_2359 + 40) * NS, 0, &mut sources, || {})
+                .is_none()
+        );
+
+        // At 00:00:00.100 D+1 (1.9s before 00:00:02 picture): MUST NOT wipe!
+        assert!(
+            w.pass(next_day_midnight * NS + 100_000_000, 0, &mut sources, || {})
+                .is_none()
+        );
+        assert!(
+            w.take_midnight_cleared(next_day_midnight * NS + 100_000_000)
+                .is_none()
+        );
+        assert!(w.facts.is_some() && w.mcx.is_some());
+        assert!(
+            w.keeper
+                .reading((NIFTY_IDS, EXCHANGE_SEGMENT_MCX_COMM))
+                .is_some()
+        );
+
+        // At 00:00:02 D+1: minute 23:59 of Day D IS pictured with price 145.00!
+        let pic_2359 = w
+            .pass((next_day_midnight + 2) * NS, 0, &mut sources, || {})
+            .expect("winter minute 23:59 snapshot MUST be pictured at 00:00:02 D+1");
+        assert_eq!(pic_2359.minute_ist_secs, min_2359);
+        let mcx_group = pic_2359
+            .groups
+            .iter()
+            .find(|g| g.option_segment == EXCHANGE_SEGMENT_MCX_COMM)
+            .expect("MCX CRUDEOIL group");
+        assert_eq!(pic_2359.rows[mcx_group.rows.start].last_paise, Some(14_500));
+
+        // 00:35:00 D+1 and 07:29:59 D+1 stay populated on Day D (not wiped!).
+        for hold_secs in [
+            next_day_midnight + 35 * 60,
+            next_day_midnight + 7 * 3_600 + 29 * 60 + 59,
+        ] {
+            assert!(w.pass(hold_secs * NS, 0, &mut sources, || {}).is_none());
+            assert!(w.take_midnight_cleared(hold_secs * NS).is_none());
+            assert!(
+                w.keeper
+                    .reading((NIFTY_IDS, EXCHANGE_SEGMENT_MCX_COMM))
+                    .is_some()
+            );
+        }
+
+        // 07:30:00 D+1 rolls cleanly to Day D+1 and emits the cleared snapshot.
+        let roll_0730 = next_day_midnight + 7 * 3_600 + 30 * 60;
+        assert!(w.pass(roll_0730 * NS, 0, &mut sources, || {}).is_none());
+        let cleared = w
+            .take_midnight_cleared(roll_0730 * NS)
+            .expect("07:30:00 D+1 must emit cleared snapshot");
+        assert!(cleared.groups.is_empty() && cleared.rows.is_empty());
+        assert_eq!(cleared.minute_ist_secs, next_day_midnight);
+        assert!(w.facts.is_none() && w.mcx.is_none());
+        assert!(
+            w.keeper
+                .reading((NIFTY_IDS, EXCHANGE_SEGMENT_MCX_COMM))
+                .is_none()
+        );
     }
 
     #[test]
@@ -1773,6 +1946,130 @@ mod wave47_tests {
                 .reading((90_001, EXCHANGE_SEGMENT_MCX_COMM))
                 .is_none(),
             "MCX FUTCOM must remain absent after facts later lands"
+        );
+    }
+
+    #[test]
+    fn test_wave49_rt3_post_midnight_d_plus_1_packet_and_refresh_never_emit_d_plus_1_snapshot() {
+        let day_d = ten().div_euclid(SECS_PER_DAY);
+        let day_d_midnight = day_d * SECS_PER_DAY;
+        let next_day_midnight = (day_d + 1) * SECS_PER_DAY;
+        let min_2359 = day_d_midnight + 23 * 3_600 + 59 * 60;
+        let expiry = 20_261_229;
+
+        let nse_rows = chain("OPTIDX", "NIFTY", expiry, &[2_400_000], NIFTY_IDS);
+        let mcx_rows = vec![
+            mcx_row(90_001, CSV_INSTRUMENT_FUTCOM, "CRUDEOIL", expiry, 0, ""),
+            mcx_row(
+                NIFTY_IDS,
+                CSV_INSTRUMENT_OPTFUT,
+                "CRUDEOIL",
+                expiry,
+                600_000,
+                "CE",
+            ),
+            mcx_row(
+                NIFTY_IDS + 1,
+                CSV_INSTRUMENT_OPTFUT,
+                "CRUDEOIL",
+                expiry,
+                600_000,
+                "PE",
+            ),
+        ];
+
+        let mut spots = HashMap::new();
+        spots.insert(
+            (90_001, EXCHANGE_SEGMENT_MCX_COMM),
+            Spot {
+                paise: 600_000,
+                trade_ist_secs: day_d_midnight + 23 * 3_600 + 54 * 60 + 55,
+            },
+        );
+        let mut sources = McxSources {
+            facts: Some(Arc::new(facts(&nse_rows))),
+            mcx: Some(Arc::new(McxContractsDay::from_rows(&mcx_rows, today()))),
+            moved: Some(vec![(NIFTY_IDS, EXCHANGE_SEGMENT_MCX_COMM)]),
+            spots,
+        };
+        let (tx, rx) = frame_ring(64);
+        let mut w = Worker::new(rx, &test_app_config());
+
+        // Day D winter minute 23:59 packet pictured cleanly at 00:00:02 D+1.
+        let mut pkt_2359 = packet(NIFTY_IDS, min_2359 + 30, 145.0, 300);
+        pkt_2359.segment = EXCHANGE_SEGMENT_MCX_COMM;
+        tx.try_send(pkt_2359).expect("send 23:59");
+        let pic_2359 = w
+            .pass((next_day_midnight + 2) * NS, 0, &mut sources, || {})
+            .expect("winter 23:59 must picture at 00:00:02 D+1");
+        assert_eq!(pic_2359.minute_ist_secs, min_2359);
+        let newest_before_d1 = w.newest_ist_ns;
+        assert!(!w.changed);
+
+        // Inject a stray post-midnight D+1 packet at 00:00:15 D+1 while Worker
+        // is still holding Day D until 07:30:00 D+1.
+        let mut pkt_d1 = packet(NIFTY_IDS, next_day_midnight + 15, 149.0, 350);
+        pkt_d1.segment = EXCHANGE_SEGMENT_MCX_COMM;
+        tx.try_send(pkt_d1).expect("send 00:00:15 D+1");
+        assert!(
+            w.pass((next_day_midnight + 20) * NS, 0, &mut sources, || {})
+                .is_none()
+        );
+        assert!(
+            !w.changed,
+            "D+1 packet arriving while self.day == Some(D) must NOT dirty self.changed"
+        );
+        assert_eq!(
+            w.newest_ist_ns, newest_before_d1,
+            "D+1 packet arriving while self.day == Some(D) must NOT advance newest_ist_ns"
+        );
+
+        // At 00:01:02 D+1 (minute = 00:00 D+1): MUST return None (no D+1 ChainSnapshot
+        // that would wipe Day D's /flow or DayHistory).
+        assert!(
+            w.pass((next_day_midnight + 62) * NS, 0, &mut sources, || {})
+                .is_none(),
+            "00:01:02 D+1 must NOT emit a D+1 ChainSnapshot"
+        );
+
+        // Even if refresh_layout triggers at 00:02:02 D+1 (e.g. socket watch-list
+        // change), Worker::pass MUST suppress picturing and clear self.changed.
+        sources.moved = Some(vec![
+            (NIFTY_IDS, EXCHANGE_SEGMENT_MCX_COMM),
+            (NIFTY_IDS + 1, EXCHANGE_SEGMENT_MCX_COMM),
+        ]);
+        assert!(
+            w.pass((next_day_midnight + 122) * NS, 0, &mut sources, || {})
+                .is_none(),
+            "refresh_layout at 00:02:02 D+1 must NOT emit a D+1 ChainSnapshot"
+        );
+        assert!(
+            !w.changed,
+            "suppressed post-midnight layout change must clear self.changed"
+        );
+
+        // Day D's keeper state remains intact and un-cleared until 07:30:00 D+1.
+        assert_eq!(
+            w.keeper
+                .reading((NIFTY_IDS, EXCHANGE_SEGMENT_MCX_COMM))
+                .and_then(|r| r.last_paise),
+            Some(14_500)
+        );
+        assert!(
+            w.take_midnight_cleared((next_day_midnight + 122) * NS)
+                .is_none()
+        );
+
+        let roll_0730 = next_day_midnight + 7 * 3_600 + 30 * 60;
+        assert!(w.pass(roll_0730 * NS, 0, &mut sources, || {}).is_none());
+        let cleared = w
+            .take_midnight_cleared(roll_0730 * NS)
+            .expect("07:30:00 D+1 must roll cleanly");
+        assert_eq!(cleared.minute_ist_secs, next_day_midnight);
+        assert!(
+            w.keeper
+                .reading((NIFTY_IDS, EXCHANGE_SEGMENT_MCX_COMM))
+                .is_none()
         );
     }
 }

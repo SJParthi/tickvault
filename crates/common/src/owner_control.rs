@@ -1078,3 +1078,146 @@ fn remove_stray_tmp(tmp: &Path) {
 #[cfg(test)]
 #[path = "owner_control_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wave49_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "tickvault-owner-control-w49-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create test dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn test_wave49_duplicate_request_id_with_slammed_gate_restores_open_gate() {
+        let dir = TestDir::new("slammed");
+        let path = dir.path().join("owner-control.json");
+        let ctrl = OwnerControl::new();
+        let t0 = 1_798_103_700_000_000_000_i64;
+        assert_eq!(ctrl.load(&path, t0), LoadedDoc::Absent);
+        let slot = ctrl.register_strategy("alpha").expect("slot");
+
+        assert_eq!(
+            ctrl.apply(&Action::Stop, "", t0),
+            Err(Refusal::BadRequestId)
+        );
+        // Record "req-stop-1" in inner.doc.recent via Stop, then Resume with a
+        // fresh request_id so the gate is OPEN while "req-stop-1" stays in recent.
+        let stop = ctrl
+            .apply(&Action::Stop, "req-stop-1", t0)
+            .expect("initial stop");
+        assert!(ctrl.is_stopped());
+        ctrl.note_runtime(RuntimeReport {
+            at_ist_ns: t0 + 1_000_000_000,
+            seq: stop.seq,
+            halt: RuntimeHalt::Owner,
+            loss_limit_broken: false,
+            open_positions: 0,
+        });
+        let resumed = ctrl
+            .apply(
+                &Action::Resume { seq: stop.seq },
+                "req-resume-1",
+                t0 + 2_000_000_000,
+            )
+            .expect("resume");
+        assert!(!resumed.repeated);
+        assert!(!ctrl.is_stopped());
+
+        // Simulate concurrent pre-lock race: `recent_ids` does not yet contain
+        // "req-stop-1", so `apply(Stop, "req-stop-1")` slams `all_gate = BLOCKED`
+        // (`slammed_gate = true`) before seeing "req-stop-1" in `inner.doc.recent`
+        // and restoring the open gate via `self.publish(&inner)`.
+        ctrl.recent_ids.lock().expect("recent_ids").clear();
+        let replay = ctrl
+            .apply(&Action::Stop, "req-stop-1", t0 + 3_000_000_000)
+            .expect("idempotent duplicate");
+        assert!(replay.repeated);
+        assert_eq!(replay.seq, resumed.seq);
+        assert!(
+            !ctrl.is_stopped(),
+            "duplicate Stop must restore open gate via publish"
+        );
+        assert_eq!(
+            ctrl.entry_block(Some(slot), t0 + 4_000_000_000),
+            None,
+            "entries must remain unblocked after idempotent duplicate"
+        );
+    }
+
+    #[test]
+    fn test_wave49_read_doc_rejects_directory_and_oversized_file() {
+        let dir = TestDir::new("read-doc");
+
+        // Directory path fails `!meta.file_type().is_file()`.
+        let dir_res = read_doc(dir.path());
+        assert!(
+            matches!(dir_res, LoadedDoc::Unreadable(ref msg) if msg.contains("not a regular file")),
+            "directory must be unreadable as non-regular file, got: {dir_res:?}"
+        );
+
+        // Oversized regular file (> MAX_FILE_BYTES) fails size cap check.
+        let big_path = dir.path().join("oversized.json");
+        let len = usize::try_from(MAX_FILE_BYTES + 1).expect("MAX_FILE_BYTES fits usize");
+        std::fs::write(&big_path, vec![b'a'; len]).expect("write oversized file");
+        let big_res = read_doc(&big_path);
+        assert!(
+            matches!(big_res, LoadedDoc::Unreadable(ref msg) if msg.contains("file too large")),
+            "oversized file must be rejected, got: {big_res:?}"
+        );
+    }
+
+    #[test]
+    fn test_wave49_poisoned_inner_mutex_recovery_on_try_lock() {
+        let dir = TestDir::new("poison");
+        let path = dir.path().join("owner-control.json");
+        let ctrl = Arc::new(OwnerControl::new());
+        let t0 = 1_798_103_700_000_000_000_i64;
+        assert_eq!(ctrl.load(&path, t0), LoadedDoc::Absent);
+
+        // Start a CloseAll so both `stop.untold_seq` and an open `close` record exist.
+        let close = ctrl
+            .apply(&Action::CloseAll, "req-close-1", t0)
+            .expect("close all");
+        assert!(!ctrl.stop_told());
+        assert_eq!(ctrl.close_pending(), Some(t0));
+
+        // Poison `ctrl.inner` from a helper thread.
+        let poisoner = Arc::clone(&ctrl);
+        let handle = std::thread::spawn(move || {
+            let _guard = poisoner.inner.lock().expect("acquire inner to poison");
+            panic!("intentional poison for Wave 49 try_lock recovery test");
+        });
+        assert!(handle.join().is_err(), "poisoner thread must panic");
+        assert!(ctrl.inner.is_poisoned());
+
+        // Both `note_stop_told` and `finish_close` must recover via `TryLockError::Poisoned`.
+        assert!(ctrl.note_stop_told(close.seq));
+        assert!(ctrl.stop_told());
+        assert!(ctrl.finish_close(t0, CloseOutcome::Flat, t0 + 1_000_000_000));
+        assert_eq!(ctrl.close_pending(), None);
+    }
+}

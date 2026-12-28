@@ -802,6 +802,28 @@ fn ist_day_number(now_utc_secs: i64) -> i64 {
     now_ist.div_euclid(i64::from(SECONDS_PER_DAY))
 }
 
+/// Whether a mark-channel close at `now_utc_secs` happened mid-session
+/// (before Choice B MCX persist end `mcx_persist_end_secs_of_day_ist(date)` —
+/// `23:34 IST` summer / `23:59 IST` winter), so an unexpected mark-producer
+/// death during `15:45–23:55 IST` emits `OMS-GAP-02` + metric instead of
+/// downgrading to a benign post-close `warn!`. Captures one instant for both
+/// date and second-of-day. Pure, O(1).
+#[must_use]
+pub fn mark_channel_close_is_mid_session(now_utc_secs: i64) -> bool {
+    let now_ist_secs = now_utc_secs.saturating_add(i64::from(IST_UTC_OFFSET_SECONDS));
+    let secs_of_day =
+        u32::try_from(now_ist_secs.rem_euclid(i64::from(SECONDS_PER_DAY))).unwrap_or(0);
+    let end_secs = chrono::DateTime::from_timestamp(now_ist_secs, 0)
+        .map(|dt| {
+            tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(dt.date_naive())
+        })
+        .unwrap_or(
+            tickvault_common::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST
+                + tickvault_common::constants::MCX_ARRIVAL_GRACE_SECS,
+        );
+    secs_of_day < end_secs
+}
+
 /// Reconcile-window gate: [09:00, 15:35) IST (market hours + a 5-min tail
 /// so the final session state reconciles once after close).
 fn reconcile_window_ok(secs_of_day: u32) -> bool {
@@ -2435,14 +2457,14 @@ async fn run_order_runtime(
             mark = mark_rx.recv(), if mark_channel_open => {
                 let Some(first) = mark else {
                     let saw_any_mark = marks_seen > 0;
-                    // MED-1 (2026-07-18): a close AFTER marks flowed but
-                    // BEFORE the 15:30 IST close boundary (the same
-                    // TICK_PERSIST_END_SECS_OF_DAY_IST the close-sweep /
-                    // reconcile scheduling already uses) is neither the
-                    // benign ~15:31 day-complete exit nor a producer-less
-                    // boot — the mark producer died abnormally mid-session.
-                    let in_session = ist_secs_of_day(chrono::Utc::now().timestamp())
-                        < TICK_PERSIST_END_SECS_OF_DAY_IST;
+                    // MED-1 (2026-07-18) + Wave 49: a close AFTER marks flowed
+                    // but BEFORE Choice B MCX persist end
+                    // (`mcx_persist_end_secs_of_day_ist(date)` — `23:34` summer /
+                    // `23:59` winter IST) is neither the benign day-complete exit
+                    // nor a producer-less boot — the mark producer died abnormally
+                    // mid-session (including during evening MCX hours).
+                    let in_session =
+                        mark_channel_close_is_mid_session(chrono::Utc::now().timestamp());
                     if saw_any_mark && in_session {
                         metrics::counter!("tv_order_runtime_mark_producer_lost_total")
                             .increment(1);

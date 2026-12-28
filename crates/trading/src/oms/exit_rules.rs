@@ -1654,4 +1654,71 @@ mod tests {
             Err(OmsError::RiskRejected { .. })
         ));
     }
+
+    #[test]
+    fn test_wave49_validate_super_order_request_nonpositive_and_market_ordering_coverage() {
+        // L225-229: non-positive targetPrice or stopLossPrice rejected.
+        for (target, sl) in [(0.0, 95.0), (-1.0, 95.0), (110.0, 0.0), (110.0, -5.0)] {
+            let mut r = super_req();
+            r.target_price = target;
+            r.stop_loss_price = sl;
+            assert!(
+                matches!(
+                    validate_super_order_request(&r),
+                    Err(OmsError::RiskRejected { reason }) if reason.contains("must be positive")
+                ),
+                "target={target}, sl={sl} must be rejected"
+            );
+        }
+
+        // L238-242: BUY MARKET super order requires targetPrice > stopLossPrice.
+        for (target, sl) in [(95.0, 95.0), (90.0, 95.0)] {
+            let mut r = super_req();
+            r.transaction_type = tickvault_common::order_types::TransactionType::Buy;
+            r.order_type = OrderType::Market;
+            r.price = 0.0;
+            r.target_price = target;
+            r.stop_loss_price = sl;
+            assert!(
+                matches!(
+                    validate_super_order_request(&r),
+                    Err(OmsError::RiskRejected { reason })
+                        if reason.contains("BUY MARKET super order requires targetPrice")
+                ),
+                "BUY MARKET target={target} <= sl={sl} must be rejected"
+            );
+        }
+        let mut valid_buy_mkt = super_req();
+        valid_buy_mkt.transaction_type = tickvault_common::order_types::TransactionType::Buy;
+        valid_buy_mkt.order_type = OrderType::Market;
+        valid_buy_mkt.price = 0.0;
+        valid_buy_mkt.target_price = 110.0;
+        valid_buy_mkt.stop_loss_price = 95.0;
+        assert!(validate_super_order_request(&valid_buy_mkt).is_ok());
+
+        // L248-252: SELL MARKET super order requires targetPrice < stopLossPrice.
+        for (target, sl) in [(110.0, 110.0), (115.0, 110.0)] {
+            let mut r = super_req();
+            r.transaction_type = tickvault_common::order_types::TransactionType::Sell;
+            r.order_type = OrderType::Market;
+            r.price = 0.0;
+            r.target_price = target;
+            r.stop_loss_price = sl;
+            assert!(
+                matches!(
+                    validate_super_order_request(&r),
+                    Err(OmsError::RiskRejected { reason })
+                        if reason.contains("SELL MARKET super order requires targetPrice")
+                ),
+                "SELL MARKET target={target} >= sl={sl} must be rejected"
+            );
+        }
+        let mut valid_sell_mkt = super_req();
+        valid_sell_mkt.transaction_type = tickvault_common::order_types::TransactionType::Sell;
+        valid_sell_mkt.order_type = OrderType::Market;
+        valid_sell_mkt.price = 0.0;
+        valid_sell_mkt.target_price = 95.0;
+        valid_sell_mkt.stop_loss_price = 110.0;
+        assert!(validate_super_order_request(&valid_sell_mkt).is_ok());
+    }
 }

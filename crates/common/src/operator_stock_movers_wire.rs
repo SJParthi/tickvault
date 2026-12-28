@@ -142,10 +142,7 @@ impl Filter {
             return None;
         }
         let bytes = serde_json::to_vec(self).ok()?;
-        if bytes.len() > MAX_FILTER_HEX_BYTES / 2 {
-            return None;
-        }
-        Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
+        encode_filter_hex(&bytes, MAX_FILTER_HEX_BYTES)
     }
     pub fn from_hex(value: &str) -> Option<Self> {
         if value.is_empty() || value.len() > MAX_FILTER_HEX_BYTES || !value.len().is_multiple_of(2)
@@ -240,6 +237,13 @@ impl Filter {
             .then_with(|| a.0.cmp(&b.0))
             .then_with(|| a.1.cmp(b.1))
     }
+}
+
+fn encode_filter_hex(bytes: &[u8], max_hex_bytes: usize) -> Option<String> {
+    if bytes.len() > max_hex_bytes / 2 {
+        return None;
+    }
+    Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn contains_case_insensitive(haystack: &str, needle: &str) -> bool {
@@ -1077,5 +1081,109 @@ mod tests {
         // Empty needle always matches case-insensitively.
         assert!(contains_case_insensitive("RELIANCE", ""));
         assert!(contains_case_insensitive("", ""));
+    }
+
+    #[test]
+    fn test_wave49_wire_hex_cap_malformed_as_of_and_no_mtf_list_validation() {
+        // 1. Encoded filter payload > MAX_FILTER_HEX_BYTES / 2 is rejected.
+        let oversized = vec![b'a'; MAX_FILTER_HEX_BYTES / 2 + 1];
+        assert_eq!(encode_filter_hex(&oversized, MAX_FILTER_HEX_BYTES), None);
+        let exact = vec![b'a'; MAX_FILTER_HEX_BYTES / 2];
+        assert_eq!(
+            encode_filter_hex(&exact, MAX_FILTER_HEX_BYTES).map(|s| s.len()),
+            Some(MAX_FILTER_HEX_BYTES)
+        );
+
+        // 2. Malformed calendar date passing shape check (`YYYY-MM-DDTHH:MM`) fails
+        //    `MtfCoverage::valid_at_cutoff` and `Reply::valid_at`.
+        let captured = 1_793_252_730_i64;
+        let cov = MtfCoverage {
+            selected: 1,
+            assessed: 1,
+            eligible: 1,
+            observed_at_epoch_secs: captured - 10,
+        };
+        assert!(!cov.valid_at_cutoff(captured, Some("2026-02-30T11:15")));
+        assert!(!cov.valid_at_cutoff(captured, Some("2026-99-99T99:99")));
+
+        let bad_as_of_filter = Filter {
+            category: Some(MoversCategory::Mtf),
+            as_of: Some("2026-02-30T11:15".to_owned()),
+            ..Filter::default()
+        };
+        assert!(bad_as_of_filter.valid());
+        let bad_as_of_reply = Reply {
+            version: FILTERED_PROTOCOL_VERSION,
+            captured_at_epoch_secs: captured,
+            valid_until_epoch_secs: captured + 30,
+            outcome: Outcome::Snapshot {
+                snapshot: Box::new(Snapshot {
+                    filter: bad_as_of_filter.clone(),
+                    mtf_coverage: Some(cov),
+                    status: SourceStatus::NoData,
+                    market_open: true,
+                    as_of_ist: None,
+                    data_age_secs: None,
+                    universe_total: 1,
+                    universe_available: true,
+                    stocks_priced: 0,
+                    matching_total: 0,
+                    selection_limit: SELECTION_LIMIT,
+                    window_secs: 60,
+                    value_basis: "estimate".to_owned(),
+                    index_names: vec![],
+                    membership_status: MembershipStatus::Unavailable,
+                    fno_list_available: true,
+                    rows: vec![],
+                }),
+            },
+        };
+        assert!(!bad_as_of_reply.valid_at(captured + 1, &bad_as_of_filter));
+
+        // 3. `SourceStatus::NoMtfList` is invalid when category != Mtf OR mtf_coverage is Some.
+        let non_mtf_no_mtf_list = Snapshot {
+            filter: Filter::default(),
+            mtf_coverage: None,
+            status: SourceStatus::NoMtfList,
+            market_open: true,
+            as_of_ist: None,
+            data_age_secs: None,
+            universe_total: 0,
+            universe_available: true,
+            stocks_priced: 0,
+            matching_total: 0,
+            selection_limit: SELECTION_LIMIT,
+            window_secs: 60,
+            value_basis: "estimate".to_owned(),
+            index_names: vec![],
+            membership_status: MembershipStatus::Unavailable,
+            fno_list_available: true,
+            rows: vec![],
+        };
+        assert!(!non_mtf_no_mtf_list.valid());
+
+        let mtf_with_coverage_no_mtf_list = Snapshot {
+            filter: Filter {
+                category: Some(MoversCategory::Mtf),
+                ..Filter::default()
+            },
+            mtf_coverage: Some(cov),
+            status: SourceStatus::NoMtfList,
+            market_open: true,
+            as_of_ist: None,
+            data_age_secs: None,
+            universe_total: 1,
+            universe_available: true,
+            stocks_priced: 0,
+            matching_total: 0,
+            selection_limit: SELECTION_LIMIT,
+            window_secs: 60,
+            value_basis: "estimate".to_owned(),
+            index_names: vec![],
+            membership_status: MembershipStatus::Unavailable,
+            fno_list_available: true,
+            rows: vec![],
+        };
+        assert!(!mtf_with_coverage_no_mtf_list.valid());
     }
 }

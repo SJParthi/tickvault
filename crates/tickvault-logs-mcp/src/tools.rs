@@ -6351,14 +6351,7 @@ mod failure_arm_tests {
             let _ = std::fs::remove_dir_all(&base);
             std::fs::create_dir_all(&base).unwrap();
             let fifo = base.join("pipe.fifo");
-            rustix::fs::mknodat(
-                rustix::fs::CWD,
-                &fifo,
-                rustix::fs::FileType::Fifo,
-                rustix::fs::Mode::RWXU,
-                0,
-            )
-            .unwrap();
+            crate::test_fifo::create_fifo(&fifo).unwrap();
             assert!(
                 open_regular_nofollow(&fifo).is_err(),
                 "FIFO must be rejected immediately via O_NONBLOCK + fstat"

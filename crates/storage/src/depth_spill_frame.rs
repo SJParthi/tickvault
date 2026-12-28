@@ -2813,14 +2813,7 @@ mod tests {
         #[cfg(unix)]
         {
             let fifo = quarantine.join("fifo.rejected-records");
-            rustix::fs::mknodat(
-                rustix::fs::CWD,
-                &fifo,
-                rustix::fs::FileType::Fifo,
-                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-                0,
-            )
-            .expect("create fifo");
+            crate::test_fifo::create_fifo(&fifo).expect("create fifo");
             assert!(
                 open_quarantine_append_file(&fifo).is_err(),
                 "FIFO quarantine target must be rejected"

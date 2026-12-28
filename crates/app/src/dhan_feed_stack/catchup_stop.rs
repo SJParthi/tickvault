@@ -170,20 +170,116 @@ pub(super) async fn wait_for_tables_keyed(
 /// a boot at that minute did before B1.
 pub(super) const REPLAY_GATE_REFOLD_MARGIN_SECS: u64 = 60;
 
+/// Resolves the active Muhurat window as `(start, end)` IST seconds of day,
+/// preferring a calendar-published `muhurat_session` (covering afternoon
+/// Muhurats like Sunday 2026-11-08 `14:05..15:40 IST` as well as evening ones)
+/// and falling back to `[18:00, 19:30)` when `muhurat_day` is set without
+/// published hours. Pure, O(1).
+#[inline]
+fn resolve_muhurat_window(
+    muhurat_day: bool,
+    muhurat_session: Option<(u32, u32)>,
+) -> Option<(u64, u64)> {
+    use tickvault_common::constants::{
+        MUHURAT_PERSIST_END_SECS_OF_DAY_IST, MUHURAT_PERSIST_START_SECS_OF_DAY_IST,
+    };
+    muhurat_session
+        .map(|(s, e)| (u64::from(s), u64::from(e)))
+        .or_else(|| {
+            muhurat_day.then_some((
+                u64::from(MUHURAT_PERSIST_START_SECS_OF_DAY_IST),
+                u64::from(MUHURAT_PERSIST_END_SECS_OF_DAY_IST),
+            ))
+        })
+}
+
+/// Live wall-clock wrapper for `dhan_feed_stack::wal_catchup_budget_secs`:
+/// resolves today's IST date, session-day status, Muhurat flag, and published
+/// Muhurat window (`replay_pace::muhurat_today()`). O(1), cold.
+#[must_use]
+pub(super) fn wal_catchup_budget_secs_now(ist_secs_of_day: u64) -> u64 {
+    wal_catchup_budget_secs_with_muhurat(
+        ist_secs_of_day,
+        super::drain_metrics::today_ist_date(),
+        super::silence_page_allowed_today(),
+        tickvault_common::muhurat::current(),
+        super::replay_pace::muhurat_today(),
+    )
+}
+
+/// The WAL catch-up budget for a boot at `ist_secs_of_day` on `date` (Wave 49).
+///
+/// - Inside the Choice B capture window `[09:00, mcx_persist_end(date))` on a
+///   regular trading day (`session_day == true`, including a dual-session
+///   weekday Muhurat) — `23:34 IST` in US DST summer, `23:59 IST` in winter —
+///   returns [`WAL_CATCHUP_IN_SESSION_BUDGET_SECS`] (20 s), cutting MCX
+///   evening deploy/restart blackouts from 300 s to 20 s.
+/// - Inside the active Muhurat window (`muhurat_session` if published, else
+///   `[18:00, 19:30)` when `muhurat_day == true`): returns `20 s`.
+/// - On a weekend or holiday (`!session_day`) outside any Muhurat window:
+///   keeps the full `300 s` budget.
+/// - Pre-open boots (`< 09:00 IST`) remain clamped to `08:58 IST` (floor 20 s).
+///
+/// Pure, total, O(1).
+#[must_use]
+pub fn wal_catchup_budget_secs_on(
+    ist_secs_of_day: u64,
+    date: chrono::NaiveDate,
+    session_day: bool,
+    muhurat_day: bool,
+) -> u64 {
+    wal_catchup_budget_secs_with_muhurat(ist_secs_of_day, date, session_day, muhurat_day, None)
+}
+
+/// [`wal_catchup_budget_secs_on`] with an optional calendar-published Muhurat
+/// session `(start_secs, end_secs)`. Pure, total, O(1).
+#[must_use]
+pub(super) fn wal_catchup_budget_secs_with_muhurat(
+    ist_secs_of_day: u64,
+    date: chrono::NaiveDate,
+    session_day: bool,
+    muhurat_day: bool,
+    muhurat_session: Option<(u32, u32)>,
+) -> u64 {
+    use tickvault_common::constants::TICK_PERSIST_START_SECS_OF_DAY_IST;
+    let start = u64::from(TICK_PERSIST_START_SECS_OF_DAY_IST);
+    let end = u64::from(tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date));
+    let in_regular = session_day && ist_secs_of_day >= start && ist_secs_of_day < end;
+    let in_muhurat = resolve_muhurat_window(muhurat_day, muhurat_session)
+        .is_some_and(|(m_start, m_end)| ist_secs_of_day >= m_start && ist_secs_of_day < m_end);
+    if in_regular || in_muhurat {
+        super::WAL_CATCHUP_IN_SESSION_BUDGET_SECS
+    } else if ist_secs_of_day < start {
+        // 45c: stop by 08:58, not 09:00 + the in-session budget. Never below
+        // the in-session budget, so a boot just before the line is treated
+        // like one just after it rather than given a few seconds.
+        let until_stop =
+            super::WAL_CATCHUP_PREOPEN_STOP_SECS_OF_DAY_IST.saturating_sub(ist_secs_of_day);
+        until_stop.clamp(
+            super::WAL_CATCHUP_IN_SESSION_BUDGET_SECS,
+            super::WAL_CATCHUP_BUDGET_SECS,
+        )
+    } else {
+        super::WAL_CATCHUP_BUDGET_SECS
+    }
+}
+
 /// How long, in seconds, the boot refold and the catch-up drain TOGETHER may
 /// wait for the replay's tables to be keyed before the sockets dial (B1
 /// review 3, 2026-11-13). Both waits share one deadline taken once, before
 /// the refold's wait.
 ///
-/// Inside the capture window (09:00 to 15:40 IST, and on a Muhurat day the
-/// evening window 18:00 to 19:30 as well, B1 review 5) it is ZERO: the gate
-/// is read once and a shut gate defers the replay. The staged frames are safe
-/// in the write-ahead log and are re-offered by the next boot, while a tick
-/// the sockets miss because they are not dialled yet is lost for good (the
-/// vendor does not replay). Outside it, the catch-up budget of that moment
+/// Inside the Choice B capture window (`09:00` to `mcx_persist_end(date)`, i.e.
+/// `23:34 IST` summer / `23:59 IST` winter on a regular trading day, and inside
+/// the active Muhurat session — published afternoon `14:05..15:40` or evening
+/// `18:00..19:30` — B1 review 5 / Wave 49) it is ZERO: the gate is read once
+/// and a shut gate defers the replay. The staged frames are safe in the
+/// write-ahead log and are re-offered by the next boot, while a tick the
+/// sockets miss because they are not dialled yet is lost for good (the vendor
+/// does not replay). Outside it, the catch-up budget of that moment
 /// ([`super::wal_catchup_budget_secs`]), and before a window never past its
 /// stop line less [`REPLAY_GATE_REFOLD_MARGIN_SECS`] (08:57 before 09:00,
-/// 17:57 before an 18:00 Muhurat session).
+/// 14:02 before a 14:05 Muhurat, 17:57 before an 18:00 Muhurat).
 ///
 /// What this bounds is the WAIT, not the dial (B1 review 5). The dial also
 /// waits for what follows the wait: the boot refold (its archive lock, fold,
@@ -193,49 +289,86 @@ pub(super) const REPLAY_GATE_REFOLD_MARGIN_SECS: u64 = 60;
 /// LESS the seconds the gate wait took ([`catchup_budget_after_gate_wait`]):
 /// the wait and the catch-up share one budget, and the dark time before the
 /// dial is the refold plus one budget, as it was before B1.
-/// O(1), one `OnceLock` load (the boot Muhurat flag the writers read).
+/// O(1), one `OnceLock` load (the boot Muhurat flag + calendar Muhurat window).
 #[must_use]
-pub(super) fn replay_gate_wait_secs(ist_secs_of_day: u64) -> u64 {
-    replay_gate_wait_secs_on(ist_secs_of_day, tickvault_common::muhurat::current())
+pub fn replay_gate_wait_secs(ist_secs_of_day: u64) -> u64 {
+    replay_gate_wait_secs_with_muhurat(
+        ist_secs_of_day,
+        super::drain_metrics::today_ist_date(),
+        super::silence_page_allowed_today(),
+        tickvault_common::muhurat::current(),
+        super::replay_pace::muhurat_today(),
+    )
 }
 
-/// [`replay_gate_wait_secs`] with today's Muhurat flag given. Pure, O(1).
+/// [`replay_gate_wait_secs`] with date, regular-session flag, and Muhurat flag
+/// given. Pure, O(1).
 #[must_use]
-pub(super) const fn replay_gate_wait_secs_on(ist_secs_of_day: u64, muhurat_day: bool) -> u64 {
-    use tickvault_common::constants::{
-        MUHURAT_PERSIST_END_SECS_OF_DAY_IST, MUHURAT_PERSIST_START_SECS_OF_DAY_IST,
-        TICK_PERSIST_END_SECS_OF_DAY_IST, TICK_PERSIST_START_SECS_OF_DAY_IST,
-    };
-    let start = TICK_PERSIST_START_SECS_OF_DAY_IST as u64;
-    let end = TICK_PERSIST_END_SECS_OF_DAY_IST as u64;
-    let muhurat_start = MUHURAT_PERSIST_START_SECS_OF_DAY_IST as u64;
-    let muhurat_end = MUHURAT_PERSIST_END_SECS_OF_DAY_IST as u64;
-    let in_regular = ist_secs_of_day >= start && ist_secs_of_day < end;
-    let in_muhurat =
-        muhurat_day && ist_secs_of_day >= muhurat_start && ist_secs_of_day < muhurat_end;
+pub fn replay_gate_wait_secs_on(
+    ist_secs_of_day: u64,
+    date: chrono::NaiveDate,
+    session_day: bool,
+    muhurat_day: bool,
+) -> u64 {
+    replay_gate_wait_secs_with_muhurat(ist_secs_of_day, date, session_day, muhurat_day, None)
+}
+
+/// [`replay_gate_wait_secs_on`] with an optional calendar-published Muhurat
+/// session `(start_secs, end_secs)`. Pure, O(1).
+#[must_use]
+pub(super) fn replay_gate_wait_secs_with_muhurat(
+    ist_secs_of_day: u64,
+    date: chrono::NaiveDate,
+    session_day: bool,
+    muhurat_day: bool,
+    muhurat_session: Option<(u32, u32)>,
+) -> u64 {
+    use tickvault_common::constants::TICK_PERSIST_START_SECS_OF_DAY_IST;
+    let start = u64::from(TICK_PERSIST_START_SECS_OF_DAY_IST);
+    let end = u64::from(tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date));
+    let muhurat_window = resolve_muhurat_window(muhurat_day, muhurat_session);
+    let in_regular = session_day && ist_secs_of_day >= start && ist_secs_of_day < end;
+    let in_muhurat = muhurat_window
+        .is_some_and(|(m_start, m_end)| ist_secs_of_day >= m_start && ist_secs_of_day < m_end);
     if in_regular || in_muhurat {
         return 0;
     }
     // The stop line sits as far before a window as 08:58 sits before 09:00.
     let lead = start.saturating_sub(super::WAL_CATCHUP_PREOPEN_STOP_SECS_OF_DAY_IST);
     let next_window = if ist_secs_of_day < start {
-        start
-    } else if muhurat_day && ist_secs_of_day < muhurat_start {
-        muhurat_start
+        if let Some((m_start, _)) = muhurat_window
+            && ist_secs_of_day < m_start
+        {
+            start.min(m_start)
+        } else {
+            start
+        }
+    } else if let Some((m_start, _)) = muhurat_window
+        && ist_secs_of_day < m_start
+    {
+        m_start
     } else {
         // No window ahead today: the catch-up budget alone.
-        return super::wal_catchup_budget_secs(ist_secs_of_day);
+        return wal_catchup_budget_secs_with_muhurat(
+            ist_secs_of_day,
+            date,
+            session_day,
+            muhurat_day,
+            muhurat_session,
+        );
     };
     let cutoff = next_window
         .saturating_sub(lead)
         .saturating_sub(REPLAY_GATE_REFOLD_MARGIN_SECS);
     let until_cutoff = cutoff.saturating_sub(ist_secs_of_day);
-    let budget = super::wal_catchup_budget_secs(ist_secs_of_day);
-    if until_cutoff < budget {
-        until_cutoff
-    } else {
-        budget
-    }
+    let budget = wal_catchup_budget_secs_with_muhurat(
+        ist_secs_of_day,
+        date,
+        session_day,
+        muhurat_day,
+        muhurat_session,
+    );
+    until_cutoff.min(budget)
 }
 
 /// Seconds a replay spent waiting for its gate: zero when the gate was open
@@ -264,21 +397,56 @@ pub(super) const fn gate_wait_secs(shut_at_start: bool, elapsed: std::time::Dura
 /// the frames to the next boot (kept in the log). O(1).
 #[must_use]
 pub(super) fn refold_may_start_after_wait(ist_secs_of_day: u64, waited_secs: u64) -> bool {
-    refold_may_start_after_wait_on(
+    refold_may_start_after_wait_with_muhurat(
         ist_secs_of_day,
         waited_secs,
+        super::drain_metrics::today_ist_date(),
+        super::silence_page_allowed_today(),
         tickvault_common::muhurat::current(),
+        super::replay_pace::muhurat_today(),
     )
 }
 
-/// [`refold_may_start_after_wait`] with today's Muhurat flag given. Pure.
+/// [`refold_may_start_after_wait`] with date, regular-session flag, and Muhurat
+/// flag given. Pure.
+#[cfg(test)]
 #[must_use]
-pub(super) const fn refold_may_start_after_wait_on(
+pub(super) fn refold_may_start_after_wait_on(
     ist_secs_of_day: u64,
     waited_secs: u64,
+    date: chrono::NaiveDate,
+    session_day: bool,
     muhurat_day: bool,
 ) -> bool {
-    waited_secs == 0 || replay_gate_wait_secs_on(ist_secs_of_day, muhurat_day) > 0
+    refold_may_start_after_wait_with_muhurat(
+        ist_secs_of_day,
+        waited_secs,
+        date,
+        session_day,
+        muhurat_day,
+        None,
+    )
+}
+
+/// [`refold_may_start_after_wait`] with an optional calendar-published Muhurat
+/// session `(start_secs, end_secs)`. Pure.
+#[must_use]
+pub(super) fn refold_may_start_after_wait_with_muhurat(
+    ist_secs_of_day: u64,
+    waited_secs: u64,
+    date: chrono::NaiveDate,
+    session_day: bool,
+    muhurat_day: bool,
+    muhurat_session: Option<(u32, u32)>,
+) -> bool {
+    waited_secs == 0
+        || replay_gate_wait_secs_with_muhurat(
+            ist_secs_of_day,
+            date,
+            session_day,
+            muhurat_day,
+            muhurat_session,
+        ) > 0
 }
 
 /// The catch-up drain's clock after a gate wait of `waited_secs`: its budget
@@ -602,17 +770,28 @@ mod tests {
         );
     }
 
-    /// B1 review 3 (2026-11-13): in the capture window the replay never
-    /// waits for its gate (live ticks missed while the sockets are not
-    /// dialled are lost for good; the staged frames are safe in the log);
-    /// outside it the wait is the catch-up budget of that moment.
+    /// B1 review 3 (2026-11-13) + Wave 49: in the Choice B capture window
+    /// (`[09:00, mcx_persist_end(today))`) the replay never waits for its gate
+    /// (live ticks missed while the sockets are not dialled are lost for good;
+    /// the staged frames are safe in the log); outside it the wait is the
+    /// catch-up budget of that moment.
     #[test]
     fn test_replay_gate_wait_secs_is_zero_in_the_capture_window() {
         let hm = |h: u64, m: u64| h * 3600 + m * 60;
-        for t in [hm(9, 0), hm(11, 20), hm(15, 44) + 59] {
+        let today = super::super::drain_metrics::today_ist_date();
+        let mcx_end =
+            u64::from(tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(today));
+        for t in [
+            hm(9, 0),
+            hm(11, 20),
+            hm(15, 44) + 59,
+            hm(15, 53),
+            hm(21, 0),
+            mcx_end - 1,
+        ] {
             assert_eq!(replay_gate_wait_secs(t), 0, "{t}");
         }
-        for t in [hm(15, 45), hm(20, 0), hm(2, 0), hm(8, 30), hm(8, 50)] {
+        for t in [mcx_end, hm(0, 5), hm(2, 0), hm(8, 30), hm(8, 50)] {
             assert_eq!(
                 replay_gate_wait_secs(t),
                 super::super::wal_catchup_budget_secs(t),
@@ -654,20 +833,42 @@ mod tests {
     #[test]
     fn test_regression_refold_and_catchup_after_a_gate_wait_are_bounded() {
         let hms = |h: u64, m: u64, s: u64| h * 3600 + m * 60 + s;
+        let winter = chrono::NaiveDate::from_ymd_opt(2026, 12, 28).expect("winter");
         // A gate that opens at 08:57:59 after a wait never starts the refold.
         assert!(!refold_may_start_after_wait_on(
             hms(8, 57, 59),
             1_000,
+            winter,
+            true,
             false
         ));
         // An open gate at the first look folds as before B1, at any time.
-        assert!(refold_may_start_after_wait_on(hms(8, 57, 59), 0, false));
-        assert!(refold_may_start_after_wait_on(hms(10, 0, 0), 0, false));
+        assert!(refold_may_start_after_wait_on(
+            hms(8, 57, 59),
+            0,
+            winter,
+            true,
+            false
+        ));
+        assert!(refold_may_start_after_wait_on(
+            hms(10, 0, 0),
+            0,
+            winter,
+            true,
+            false
+        ));
         // A gate that opens early in the wait still folds.
-        assert!(refold_may_start_after_wait_on(hms(8, 40, 0), 30, false));
-        // The evening: the wait and the catch-up share one budget.
-        let evening = hms(15, 45, 0);
-        let budget = super::super::wal_catchup_budget_secs(evening);
+        assert!(refold_may_start_after_wait_on(
+            hms(8, 40, 0),
+            30,
+            winter,
+            true,
+            false
+        ));
+        // Post-MCX off-hours: the wait and the catch-up share one budget.
+        let post_mcx = hms(23, 59, 0);
+        let budget = wal_catchup_budget_secs_on(post_mcx, winter, true, false);
+        assert_eq!(budget, super::super::WAL_CATCHUP_BUDGET_SECS);
         for waited in [0, 1, 120, budget - 1, budget, budget + 50] {
             let rest = catchup_budget_after_gate_wait(budget, waited);
             assert!(
@@ -688,10 +889,10 @@ mod tests {
         let start = tickvault_common::constants::TICK_PERSIST_START_SECS_OF_DAY_IST as u64;
         let line = super::super::WAL_CATCHUP_PREOPEN_STOP_SECS_OF_DAY_IST;
         for boot in (start - 3_600)..start {
-            let wait = replay_gate_wait_secs_on(boot, false);
+            let wait = replay_gate_wait_secs_on(boot, winter, true, false);
             for opened in [1, wait / 2, wait] {
                 let at = boot + opened;
-                if opened > 0 && refold_may_start_after_wait_on(at, opened, false) {
+                if opened > 0 && refold_may_start_after_wait_on(at, opened, winter, true, false) {
                     assert!(
                         at + REPLAY_GATE_REFOLD_MARGIN_SECS <= line,
                         "boot {boot}, opened after {opened} s: refold starts at {at}"
@@ -706,27 +907,58 @@ mod tests {
         assert!(code.contains("catchup_stop::gate_wait_secs("));
     }
 
-    /// Regression, B1 review 5: on a Muhurat day the evening session is
-    /// capture time too. Before, a boot at 18:05 with a shut gate waited the
-    /// full 300 s catch-up budget into the session while live Muhurat ticks
-    /// were missed for good; a boot before 18:00 now stops waiting by 17:57.
+    /// Regression, B1 review 5 + Wave 49: on a Muhurat day (non-regular
+    /// trading holiday) the evening Muhurat session is capture time (0s wait)
+    /// and a boot before 18:00 stops waiting by 17:57; on a regular trading
+    /// day Choice B MCX evening (`18:05`) is ALSO live capture time (0s wait),
+    /// whereas a plain weekend/holiday keeps the full 300 s budget.
     #[test]
     fn test_regression_muhurat_evening_session_is_capture_time() {
         let hms = |h: u64, m: u64, s: u64| h * 3600 + m * 60 + s;
-        assert_eq!(replay_gate_wait_secs_on(hms(18, 5, 0), true), 0);
-        assert_eq!(replay_gate_wait_secs_on(hms(19, 29, 59), true), 0);
-        assert!(!refold_may_start_after_wait_on(hms(18, 5, 0), 10, true));
-        // An ordinary day keeps the evening budget.
-        let budget = super::super::wal_catchup_budget_secs(hms(18, 5, 0));
-        assert_eq!(replay_gate_wait_secs_on(hms(18, 5, 0), false), budget);
-        // Before a Muhurat session the wait ends at 17:57.
-        assert_eq!(replay_gate_wait_secs_on(hms(17, 50, 0), true), budget);
-        assert_eq!(replay_gate_wait_secs_on(hms(17, 56, 0), true), 60);
-        assert_eq!(replay_gate_wait_secs_on(hms(17, 57, 0), true), 0);
-        // After the Muhurat window the budget again.
+        let muhurat_date = chrono::NaiveDate::from_ymd_opt(2026, 11, 8).expect("muhurat");
+        let full = super::super::WAL_CATCHUP_BUDGET_SECS;
         assert_eq!(
-            replay_gate_wait_secs_on(hms(19, 30, 0), true),
-            super::super::wal_catchup_budget_secs(hms(19, 30, 0))
+            replay_gate_wait_secs_on(hms(18, 5, 0), muhurat_date, false, true),
+            0
+        );
+        assert_eq!(
+            replay_gate_wait_secs_on(hms(19, 29, 59), muhurat_date, false, true),
+            0
+        );
+        assert!(!refold_may_start_after_wait_on(
+            hms(18, 5, 0),
+            10,
+            muhurat_date,
+            false,
+            true
+        ));
+        // A regular trading day at 18:05 is live MCX evening (0s gate wait).
+        assert_eq!(
+            replay_gate_wait_secs_on(hms(18, 5, 0), muhurat_date, true, false),
+            0
+        );
+        // A non-Muhurat holiday/weekend keeps the full 300 s budget.
+        assert_eq!(
+            replay_gate_wait_secs_on(hms(18, 5, 0), muhurat_date, false, false),
+            full
+        );
+        // Before a Muhurat session the wait ends at 17:57.
+        assert_eq!(
+            replay_gate_wait_secs_on(hms(17, 50, 0), muhurat_date, false, true),
+            full
+        );
+        assert_eq!(
+            replay_gate_wait_secs_on(hms(17, 56, 0), muhurat_date, false, true),
+            60
+        );
+        assert_eq!(
+            replay_gate_wait_secs_on(hms(17, 57, 0), muhurat_date, false, true),
+            0
+        );
+        // After the Muhurat window the full budget again.
+        assert_eq!(
+            replay_gate_wait_secs_on(hms(19, 30, 0), muhurat_date, false, true),
+            full
         );
     }
 
@@ -740,7 +972,9 @@ mod tests {
     async fn test_regression_refold_and_round_waits_share_one_deadline() {
         use std::time::Duration;
         let start = tokio::time::Instant::now();
-        let budget = replay_gate_wait_secs(20 * 3600);
+        // Off-hours (`02:00 IST`) gets the full 300 s wait budget.
+        let budget = replay_gate_wait_secs(2 * 3600);
+        assert_eq!(budget, super::super::WAL_CATCHUP_BUDGET_SECS);
         let shared = start + Duration::from_secs(budget);
         let mut intent = Some(());
         assert!(!wait_for_tables_keyed_releasing(&mut intent, || false, || false, shared).await);
@@ -1116,33 +1350,189 @@ mod tests {
     #[test]
     fn test_wave47_catchup_stop_never_halts_at_1630_and_handles_choice_b_cross_midnight() {
         use tickvault_common::constants::{
-            MCX_CLOSE_SUMMER_SECS_OF_DAY_IST, MCX_CLOSE_WINTER_SECS_OF_DAY_IST,
-            SCHEDULED_DAILY_STOP_SESSION_SECS_IST,
+            MCX_ARRIVAL_GRACE_SECS, MCX_CLOSE_SUMMER_SECS_OF_DAY_IST,
+            MCX_CLOSE_WINTER_SECS_OF_DAY_IST, SCHEDULED_DAILY_STOP_SESSION_SECS_IST,
         };
         use tickvault_common::session_window::session_secs_since_trading_day_midnight;
 
+        let summer = chrono::NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer");
+        let winter = chrono::NaiveDate::from_ymd_opt(2026, 12, 28).expect("winter");
         let expected = super::super::WAL_CATCHUP_BUDGET_SECS;
-        // 16:30 IST, MCX summer/winter closes, and 00:05/00:35 D+1 (both wall
-        // and session-extended secs) all retain full catch-up wait budget.
-        for secs in [
-            16 * 3_600 + 30 * 60,
-            u64::from(MCX_CLOSE_SUMMER_SECS_OF_DAY_IST),
-            u64::from(MCX_CLOSE_WINTER_SECS_OF_DAY_IST),
-            5 * 60,
-            35 * 60,
-            u64::from(session_secs_since_trading_day_midnight(5 * 60)),
-            u64::from(session_secs_since_trading_day_midnight(35 * 60)),
-            u64::from(SCHEDULED_DAILY_STOP_SESSION_SECS_IST),
+
+        // Live Choice B MCX evening on a regular trading day: 0s gate wait so
+        // evening restarts do not suffer a 300s dial blackout (Wave 49).
+        for (day, live_secs) in [
+            (summer, 16 * 3_600 + 30 * 60),
+            (summer, u64::from(MCX_CLOSE_SUMMER_SECS_OF_DAY_IST)),
+            (winter, 16 * 3_600 + 30 * 60),
+            (winter, u64::from(MCX_CLOSE_WINTER_SECS_OF_DAY_IST)),
         ] {
             assert_eq!(
-                replay_gate_wait_secs_on(secs, false),
-                expected,
-                "secs={secs} must not halt prematurely"
+                replay_gate_wait_secs_on(live_secs, day, true, false),
+                0,
+                "live MCX secs={live_secs} on {day} must take 0s gate wait"
             );
             assert!(
-                refold_may_start_after_wait_on(secs, 5, false),
-                "secs={secs} refold must remain allowed after short wait"
+                !refold_may_start_after_wait_on(live_secs, 5, day, true, false),
+                "live MCX secs={live_secs} on {day} defers refold after a wait"
             );
+        }
+
+        // Post-MCX persist end and 00:05/00:35 D+1 (both wall and session-extended
+        // secs) retain full 300s catch-up wait budget.
+        for (day, post_secs) in [
+            (
+                summer,
+                u64::from(MCX_CLOSE_SUMMER_SECS_OF_DAY_IST + MCX_ARRIVAL_GRACE_SECS),
+            ),
+            (
+                winter,
+                u64::from(MCX_CLOSE_WINTER_SECS_OF_DAY_IST + MCX_ARRIVAL_GRACE_SECS),
+            ),
+            (winter, 5 * 60),
+            (winter, 35 * 60),
+            (
+                winter,
+                u64::from(session_secs_since_trading_day_midnight(5 * 60)),
+            ),
+            (
+                winter,
+                u64::from(session_secs_since_trading_day_midnight(35 * 60)),
+            ),
+            (winter, u64::from(SCHEDULED_DAILY_STOP_SESSION_SECS_IST)),
+        ] {
+            assert_eq!(
+                replay_gate_wait_secs_on(post_secs, day, true, false),
+                expected,
+                "post-MCX secs={post_secs} on {day} must retain full wait budget"
+            );
+            assert!(
+                refold_may_start_after_wait_on(post_secs, 5, day, true, false),
+                "post-MCX secs={post_secs} on {day} refold must remain allowed after short wait"
+            );
+        }
+    }
+
+    #[test]
+    fn test_wave49_rt3_diwali_afternoon_muhurat_evening_budget_and_dual_session_weekday() {
+        let hms = |h: u64, m: u64, s: u64| h * 3_600 + m * 60 + s;
+        let diwali_sun = chrono::NaiveDate::from_ymd_opt(2026, 11, 8).expect("diwali");
+        let summer_day = chrono::NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer");
+        let winter_day = chrono::NaiveDate::from_ymd_opt(2026, 12, 31).expect("winter");
+        let full = super::super::WAL_CATCHUP_BUDGET_SECS;
+        let short = super::super::WAL_CATCHUP_IN_SESSION_BUDGET_SECS;
+
+        // RT-3 P0-2: Live 2026 Diwali Muhurat Sunday (14:05..15:40 IST) where
+        // `muhurat::current()` is false (afternoon, not evening) and
+        // `replay_pace::muhurat_today()` supplies `Some((14:05, 15:40))`.
+        let afternoon = Some((14 * 3_600 + 5 * 60, 15 * 3_600 + 40 * 60));
+        assert_eq!(
+            replay_gate_wait_secs_with_muhurat(hms(14, 0, 0), diwali_sun, false, false, afternoon),
+            120,
+            "14:00 clamps to 14:02 cutoff (3 min before 14:05 open)"
+        );
+        assert_eq!(
+            replay_gate_wait_secs_with_muhurat(hms(14, 1, 0), diwali_sun, false, false, afternoon),
+            60
+        );
+        assert_eq!(
+            replay_gate_wait_secs_with_muhurat(hms(14, 2, 0), diwali_sun, false, false, afternoon),
+            0
+        );
+        assert!(!refold_may_start_after_wait_with_muhurat(
+            hms(14, 2, 0),
+            5,
+            diwali_sun,
+            false,
+            false,
+            afternoon
+        ));
+        for live in [hms(14, 5, 0), hms(14, 30, 0), hms(15, 39, 59)] {
+            assert_eq!(
+                replay_gate_wait_secs_with_muhurat(live, diwali_sun, false, false, afternoon),
+                0,
+                "afternoon Muhurat {live} must have 0s gate wait"
+            );
+            assert_eq!(
+                wal_catchup_budget_secs_with_muhurat(live, diwali_sun, false, false, afternoon),
+                short,
+                "afternoon Muhurat {live} must take 20s in-session catch-up budget"
+            );
+            assert!(!refold_may_start_after_wait_with_muhurat(
+                live, 10, diwali_sun, false, false, afternoon
+            ));
+        }
+        assert_eq!(
+            replay_gate_wait_secs_with_muhurat(hms(15, 40, 0), diwali_sun, false, false, afternoon),
+            full
+        );
+        assert_eq!(
+            wal_catchup_budget_secs_with_muhurat(
+                hms(15, 40, 0),
+                diwali_sun,
+                false,
+                false,
+                afternoon
+            ),
+            full
+        );
+        assert!(refold_may_start_after_wait_with_muhurat(
+            hms(15, 40, 0),
+            10,
+            diwali_sun,
+            false,
+            false,
+            afternoon
+        ));
+
+        // RT-3 P1-1b: Evening Muhurat (18:00..19:30) returns 20s in
+        // `wal_catchup_budget_secs_on` (fallback) and `*_with_muhurat` (explicit).
+        let evening = Some((18 * 3_600, 19 * 3_600 + 30 * 60));
+        for live in [hms(18, 0, 0), hms(18, 30, 0), hms(19, 29, 59)] {
+            assert_eq!(
+                wal_catchup_budget_secs_on(live, diwali_sun, false, true),
+                short,
+                "fallback evening Muhurat {live} must take 20s budget"
+            );
+            assert_eq!(
+                wal_catchup_budget_secs_with_muhurat(live, diwali_sun, false, false, evening),
+                short,
+                "explicit evening Muhurat {live} must take 20s budget"
+            );
+            assert_eq!(
+                replay_gate_wait_secs_with_muhurat(live, diwali_sun, false, false, evening),
+                0
+            );
+        }
+        assert_eq!(
+            wal_catchup_budget_secs_on(hms(17, 50, 0), diwali_sun, false, true),
+            full
+        );
+        assert_eq!(
+            wal_catchup_budget_secs_on(hms(19, 30, 0), diwali_sun, false, true),
+            full
+        );
+
+        // RT-3 P1-1a: Dual-session weekday Muhurat (`session_day = true`,
+        // `muhurat_day = true`) keeps full MCX evening window through
+        // `mcx_persist_end(date)` in both summer and winter.
+        for date in [summer_day, winter_day] {
+            let mcx_end =
+                u64::from(tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date));
+            for live in [hms(15, 53, 0), hms(16, 30, 0), hms(21, 0, 0), mcx_end - 1] {
+                assert_eq!(
+                    wal_catchup_budget_secs_on(live, date, true, true),
+                    short,
+                    "dual-session weekday Muhurat {date} at {live} must take 20s budget"
+                );
+                assert_eq!(
+                    replay_gate_wait_secs_on(live, date, true, true),
+                    0,
+                    "dual-session weekday Muhurat {date} at {live} must take 0s gate wait"
+                );
+            }
+            assert_eq!(wal_catchup_budget_secs_on(mcx_end, date, true, true), full);
+            assert_eq!(replay_gate_wait_secs_on(mcx_end, date, true, true), full);
         }
     }
 }

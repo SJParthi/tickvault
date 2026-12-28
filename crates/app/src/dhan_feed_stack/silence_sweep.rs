@@ -653,8 +653,9 @@ impl LiveIngest {
             named,
             classes,
         } = *tally;
-        metrics::gauge!(INSTRUMENTS_SILENT_GAUGE).set(silent as f64);
-        metrics::gauge!(INSTRUMENTS_NEVER_TICKED_GAUGE).set(never as f64);
+        let gauges = silence_sweep_gauges();
+        gauges.silent.set(silent as f64);
+        gauges.never_ticked.set(never as f64);
         // CORRECTED 2026-09-10: the class verdict is judged ONLY inside the
         // continuous session. Until today this line ran unconditionally, and
         // on 2026-09-10 it fired `RISK-GAP-03` for NSE_FNO at 08:33 IST and
@@ -725,11 +726,7 @@ impl LiveIngest {
                 if seen < super::DEAD_CLASS_SCANS_BEFORE_REPORT {
                     current &= !bit;
                 } else {
-                    metrics::counter!(
-                        super::DEAD_CLASS_METRIC,
-                        "segment" => ExchangeSegment::McxComm.as_str()
-                    )
-                    .increment(1);
+                    super::drain_metrics::inc_dead_class(mcx_index, ExchangeSegment::McxComm);
                     error!(
                         code = ErrorCode::RiskGapTickGap.code_str(),
                         segment = ExchangeSegment::McxComm.as_str(),
@@ -746,9 +743,32 @@ impl LiveIngest {
         } else {
             self.dead_class_dead_scans[mcx_index].store(0, Ordering::Relaxed);
         }
-        metrics::gauge!(super::DEAD_CLASSES_GAUGE).set(dead_now as f64);
+        super::drain_metrics::set_dead_classes(dead_now as f64);
         self.dead_class_latch.store(current, Ordering::Relaxed);
     }
+}
+
+/// Pre-resolved handles for the silence sweep gauges so `SCHED_FIFO`
+/// `tv-feed-drain` performs zero global metrics registry lookups when a sweep
+/// finishes (Wave 49).
+struct SilenceSweepGauges {
+    silent: metrics::Gauge,
+    never_ticked: metrics::Gauge,
+}
+
+impl SilenceSweepGauges {
+    fn resolve() -> Self {
+        Self {
+            silent: metrics::gauge!(INSTRUMENTS_SILENT_GAUGE),
+            never_ticked: metrics::gauge!(INSTRUMENTS_NEVER_TICKED_GAUGE),
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn silence_sweep_gauges() -> &'static SilenceSweepGauges {
+    static HANDLES: std::sync::OnceLock<SilenceSweepGauges> = std::sync::OnceLock::new();
+    HANDLES.get_or_init(SilenceSweepGauges::resolve)
 }
 
 /// What [`SilencePager::judge`] did with one finished sweep.
@@ -1182,6 +1202,11 @@ impl SilencePager {
         }
         PagerAction::Counting
     }
+}
+
+#[cfg(test)]
+fn silence_sweep_gauges() -> SilenceSweepGauges {
+    SilenceSweepGauges::resolve()
 }
 
 #[cfg(test)]

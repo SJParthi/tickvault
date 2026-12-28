@@ -2301,14 +2301,7 @@ fn test_wave45_tick_spill_nofollow_nonblock_and_sync_fail_rollback() {
         let _ = std::fs::remove_file(&target);
 
         // 4. FIFO at spill target fails non-blockingly without hanging.
-        rustix::fs::mknodat(
-            rustix::fs::CWD,
-            &target,
-            rustix::fs::FileType::Fifo,
-            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-            0,
-        )
-        .expect("create fifo");
+        crate::test_fifo::create_fifo(&target).expect("create fifo");
         assert!(
             spill_failed_ilp_to(
                 &spec,
