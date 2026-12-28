@@ -3443,4 +3443,167 @@ mod tests {
             other => panic!("expected plausibility RiskRejected above max_price, got {other:?}"),
         }
     }
+
+    struct SinkSubscriber;
+    impl tracing::Subscriber for SinkSubscriber {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, _: &tracing::Event<'_>) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn test_wave49_validation_terminal_sublot_and_reconcile_upward_fill_coverage() {
+        tracing::subscriber::with_default(SinkSubscriber, || {
+            // 1. L136-141: WS seals terminal order with unbooked sub-lot remainder ->
+            //    flags needs_reconciliation=true and emits OMS-GAP-01 error fields.
+            let mut book = super::super::order_book::OrderBook::with_capacity(8);
+            let mut term_sublot = make_test_order("WS-SUBLOT", OrderStatus::Cancelled, 25);
+            term_sublot.traded_qty = 30;
+            book.insert("WS-SUBLOT", term_sublot);
+            {
+                let mut g = book.get_mut("WS-SUBLOT").expect("tracked");
+                flag_ws_terminal_sublot_remainder(&mut g);
+                assert!(
+                    g.needs_reconciliation,
+                    "terminal order with unbooked sub-lot remainder (30 % 25 == 5) must flag needs_reconciliation"
+                );
+            }
+
+            let mut active_sublot =
+                make_test_order("WS-ACTIVE-SUBLOT", OrderStatus::PartTraded, 25);
+            active_sublot.traded_qty = 30;
+            book.insert("WS-ACTIVE-SUBLOT", active_sublot);
+            {
+                let mut g = book.get_mut("WS-ACTIVE-SUBLOT").expect("tracked");
+                flag_ws_terminal_sublot_remainder(&mut g);
+                assert!(
+                    !g.needs_reconciliation,
+                    "non-terminal order with sub-lot remainder must not be flagged by terminal WS guard"
+                );
+            }
+
+            let mut term_aligned = make_test_order("WS-ALIGNED", OrderStatus::Traded, 25);
+            term_aligned.traded_qty = 50;
+            book.insert("WS-ALIGNED", term_aligned);
+            {
+                let mut g = book.get_mut("WS-ALIGNED").expect("tracked");
+                flag_ws_terminal_sublot_remainder(&mut g);
+                assert!(!g.needs_reconciliation);
+            }
+
+            // 2. L191-200: REST reconcile upward traded_qty on terminal order where wire
+            //    avg_traded_price is plausible (60_000_000 <= MAX_PLAUSIBLE_MARK_PRICE)
+            //    but computed incremental delta_price (179_999_800) exceeds cap -> refused.
+            let mut implausible = make_test_order("REC-IMPLAUSIBLE", OrderStatus::Traded, 25);
+            implausible.traded_qty = 50;
+            implausible.avg_traded_price = 100.0;
+            book.insert("REC-IMPLAUSIBLE", implausible);
+            let mut fills = Vec::new();
+            {
+                let mut g = book.get_mut("REC-IMPLAUSIBLE").expect("tracked");
+                let upd = ReconciliationUpdate {
+                    order_id: "REC-IMPLAUSIBLE".to_owned(),
+                    status: OrderStatus::Traded,
+                    traded_qty: 75,
+                    avg_traded_price: 60_000_000.0,
+                };
+                assert!(!apply_reconcile_update(
+                    &mut g, &upd, 100, false, &mut fills
+                ));
+                assert_eq!(
+                    g.traded_qty, 50,
+                    "implausible delta must refuse traded_qty advance"
+                );
+                assert!(g.needs_reconciliation);
+                assert!(fills.is_empty());
+            }
+
+            // 3. L201-218 & L230-232: valid lot-aligned upward correction on terminal order
+            //    emits missed FillEvent and clears needs_reconciliation.
+            let mut upward_ok = make_test_order("REC-UP-OK", OrderStatus::Traded, 25);
+            upward_ok.traded_qty = 25;
+            upward_ok.avg_traded_price = 100.0;
+            upward_ok.needs_reconciliation = true;
+            book.insert("REC-UP-OK", upward_ok);
+            {
+                let mut g = book.get_mut("REC-UP-OK").expect("tracked");
+                let upd = ReconciliationUpdate {
+                    order_id: "REC-UP-OK".to_owned(),
+                    status: OrderStatus::Traded,
+                    traded_qty: 50,
+                    avg_traded_price: 110.0,
+                };
+                assert!(!apply_reconcile_update(
+                    &mut g, &upd, 200, false, &mut fills
+                ));
+                assert_eq!(g.traded_qty, 50);
+                assert!((g.avg_traded_price - 110.0).abs() < 1e-6);
+                assert!(!g.needs_reconciliation);
+                assert_eq!(fills.len(), 1);
+                assert_eq!(fills[0].fill_lots, 1);
+                assert!((fills[0].avg_price - 120.0).abs() < 1e-6);
+            }
+            fills.clear();
+
+            // 4. L219-229: valid upward correction on terminal order leaving unbooked sub-lot
+            //    remainder emits whole-lot FillEvent AND keeps needs_reconciliation=true.
+            let mut upward_sub = make_test_order("REC-UP-SUBLOT", OrderStatus::Cancelled, 25);
+            upward_sub.traded_qty = 25;
+            upward_sub.avg_traded_price = 100.0;
+            book.insert("REC-UP-SUBLOT", upward_sub);
+            {
+                let mut g = book.get_mut("REC-UP-SUBLOT").expect("tracked");
+                let upd = ReconciliationUpdate {
+                    order_id: "REC-UP-SUBLOT".to_owned(),
+                    status: OrderStatus::Cancelled,
+                    traded_qty: 60,
+                    avg_traded_price: 110.0,
+                };
+                assert!(!apply_reconcile_update(
+                    &mut g, &upd, 300, false, &mut fills
+                ));
+                assert_eq!(g.traded_qty, 60);
+                assert!(
+                    g.needs_reconciliation,
+                    "unbooked sub-lot remainder (60 % 25 == 10) must keep needs_reconciliation=true"
+                );
+                assert_eq!(fills.len(), 1);
+                assert_eq!(fills[0].fill_lots, 1);
+            }
+            fills.clear();
+
+            // 5. L234-245: invalid avg_traded_price (0.0) on upward fill for terminal order
+            //    refuses traded_qty advance and keeps needs_reconciliation=true.
+            let mut bad_price = make_test_order("REC-BAD-PRICE", OrderStatus::Traded, 25);
+            bad_price.traded_qty = 25;
+            bad_price.avg_traded_price = 100.0;
+            book.insert("REC-BAD-PRICE", bad_price);
+            {
+                let mut g = book.get_mut("REC-BAD-PRICE").expect("tracked");
+                let upd = ReconciliationUpdate {
+                    order_id: "REC-BAD-PRICE".to_owned(),
+                    status: OrderStatus::Traded,
+                    traded_qty: 50,
+                    avg_traded_price: 0.0,
+                };
+                assert!(!apply_reconcile_update(
+                    &mut g, &upd, 400, false, &mut fills
+                ));
+                assert_eq!(
+                    g.traded_qty, 25,
+                    "invalid avg_traded_price must refuse advance"
+                );
+                assert!(g.needs_reconciliation);
+                assert!(fills.is_empty());
+            }
+        });
+    }
 }

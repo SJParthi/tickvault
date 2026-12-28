@@ -155,25 +155,77 @@ pub fn stop_follows_tonights_hold_with_muhurat(secs_ist: u32, is_muhurat_day: bo
     HELD_TONIGHT.load(Ordering::Acquire) && in_held_stop_window
 }
 
-/// Whether a SIGTERM at `secs_ist` is the scheduled stop of a box this
-/// process held after the close (Quote 31): a hold was written tonight, and
-/// `secs_ist` lies inside the wrap-aware held-stop window (`[00:30, 07:40)`
-/// IST on regular weekdays under Quote 71, or `[16:25, 07:40)` IST on
-/// configured Muhurat dates). O(1).
+/// Maximum clock skew (seconds) around IST midnight (`23:59:xx <-> 00:00:xx`)
+/// reconciled when a caller passes `secs_ist` captured moments before
+/// [`stop_follows_tonights_hold`] reads the wall clock.
+const MIDNIGHT_TOCTOU_SKEW_SECS: u32 = 60;
+
+/// Resolves the trading session date that owns tonight's drain hold from a
+/// single atomic `(date_ist, secs_ist)` IST clock snapshot (Wave 49):
+/// instants in `[00:00, 07:40)` IST belong to `date_ist - 1` (yesterday's
+/// evening hold wrapping past midnight), while instants `>= 07:40` belong to
+/// `date_ist`. Pure, O(1).
 #[must_use]
-pub fn stop_follows_tonights_hold(secs_ist: u32) -> bool {
-    let today_ist = chrono::Utc::now()
-        .with_timezone(&tickvault_common::trading_calendar::ist_offset())
-        .date_naive();
-    let session_day = if u64::from(secs_ist) < DRAIN_HOLD_CEILING_SECS_IST + HELD_STOP_LAG_SECS {
-        today_ist.pred_opt().unwrap_or(today_ist)
+pub fn hold_session_day_at(date_ist: chrono::NaiveDate, secs_ist: u32) -> chrono::NaiveDate {
+    if u64::from(secs_ist) < DRAIN_HOLD_CEILING_SECS_IST + HELD_STOP_LAG_SECS {
+        date_ist.pred_opt().unwrap_or(date_ist)
     } else {
-        today_ist
-    };
+        date_ist
+    }
+}
+
+/// Reconciles `caller_secs` with a single atomic `(now_date, now_secs)` wall
+/// reading across an IST midnight boundary (`23:59:59 -> 00:00:00` or a slight
+/// backward NTP step `00:00:00 -> 23:59:59`) so the date paired with
+/// `caller_secs` can never split across midnight. Pure, O(1).
+#[must_use]
+pub fn reconcile_midnight_date(
+    now_date: chrono::NaiveDate,
+    now_secs: u32,
+    caller_secs: u32,
+) -> chrono::NaiveDate {
+    const DAY_SECS: u32 = 86_400;
+    if caller_secs >= DAY_SECS - MIDNIGHT_TOCTOU_SKEW_SECS && now_secs < MIDNIGHT_TOCTOU_SKEW_SECS {
+        now_date.pred_opt().unwrap_or(now_date)
+    } else if caller_secs < MIDNIGHT_TOCTOU_SKEW_SECS
+        && now_secs >= DAY_SECS - MIDNIGHT_TOCTOU_SKEW_SECS
+    {
+        now_date.succ_opt().unwrap_or(now_date)
+    } else {
+        now_date
+    }
+}
+
+/// Like [`stop_follows_tonights_hold`], evaluating against a single atomic
+/// `(date_ist, secs_ist)` snapshot so a `23:59:59 -> 00:00:00` midnight roll
+/// can never pair `D`'s `secs_ist = 86_399` with `D+1`'s date (or vice
+/// versa). O(1).
+#[must_use]
+pub fn stop_follows_tonights_hold_at(date_ist: chrono::NaiveDate, secs_ist: u32) -> bool {
+    let session_day = hold_session_day_at(date_ist, secs_ist);
     let is_muhurat_day =
         tickvault_common::market_hours::installed_calendar_says_muhurat(session_day)
             .unwrap_or(false);
     stop_follows_tonights_hold_with_muhurat(secs_ist, is_muhurat_day)
+}
+
+/// Whether a SIGTERM at `secs_ist` is the scheduled stop of a box this
+/// process held after the close (Quote 31): a hold was written tonight, and
+/// `secs_ist` lies inside the wrap-aware held-stop window (`[00:30, 07:40)`
+/// IST on regular weekdays under Quote 71, or `[16:25, 07:40)` IST on
+/// configured Muhurat dates). Captures `Utc::now()` once and reconciles any
+/// midnight rollover against `secs_ist` (Wave 49). O(1).
+#[must_use]
+pub fn stop_follows_tonights_hold(secs_ist: u32) -> bool {
+    use chrono::Timelike;
+    let now_ist =
+        chrono::Utc::now().with_timezone(&tickvault_common::trading_calendar::ist_offset());
+    let date_ist = reconcile_midnight_date(
+        now_ist.date_naive(),
+        now_ist.time().num_seconds_from_midnight(),
+        secs_ist,
+    );
+    stop_follows_tonights_hold_at(date_ist, secs_ist)
 }
 
 /// The SSM parameter the Lambdas read, for `environment` (e.g. `prod`).

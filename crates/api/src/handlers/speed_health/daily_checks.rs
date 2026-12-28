@@ -68,13 +68,21 @@ fn since(ist_now: i64) -> String {
 
 /// The newest day's row about the run itself, or one of its findings when the
 /// day has no such row. Rows are never counted: the run's own is one of them.
+/// A trading day can hold both a Pass-1 (`15:45`) and a Pass-2 post-MCX
+/// (`23:34`/`23:59`) run-summary row; worst-first severity ranks failures
+/// (`mismatch` > `blind` > `degraded`) above `pass`, and `pass` above
+/// `no_data`, so a Pass-2 MCX failure is never hidden behind Pass-1 `pass`
+/// and a quiet Pass-2 `no_data` never hides a Pass-1 `pass`.
 /// The 1-second sample's findings are left out.
 fn long_candles_sql(ist_now: i64) -> String {
     format!(
-        "SELECT trading_date_ist, run_status, findings, buckets_compared, \
-         CASE WHEN category = '{RUN_SUMMARY_CATEGORY}' THEN 1 ELSE 0 END is_run \
+        "SELECT trading_date_ist, run_status, findings, buckets_compared, ts, \
+         CASE WHEN category = '{RUN_SUMMARY_CATEGORY}' THEN 1 ELSE 0 END is_run, \
+         CASE run_status WHEN 'mismatch' THEN 4 WHEN 'blind' THEN 3 \
+         WHEN 'degraded' THEN 2 WHEN 'pass' THEN 1 ELSE 0 END severity \
          FROM {TF_CONSISTENCY_AUDIT_TABLE} WHERE ts >= '{}' AND feed = 'dhan' \
-         AND tf <> '{SECONDS_SAMPLE_TF}' ORDER BY trading_date_ist DESC, is_run DESC LIMIT 1",
+         AND tf <> '{SECONDS_SAMPLE_TF}' \
+         ORDER BY trading_date_ist DESC, is_run DESC, severity DESC, ts DESC LIMIT 1",
         since(ist_now)
     )
 }
@@ -672,5 +680,101 @@ mod tests {
             read("tf_consistency_boot.rs")
                 .contains(&format!("TF_CONSISTENCY_MARKER_TASK: &str = \"{task}\""))
         );
+    }
+
+    /// RT-4 P1-2: a trading day can hold both a Pass-1 (`15:45`) and a Pass-2
+    /// post-MCX (`23:34`/`23:59`) `run_summary` row. Worst-first severity must
+    /// rank Pass-2 `mismatch`/`blind`/`degraded` ahead of Pass-1 `pass`, keep
+    /// Pass-1 `pass` ahead of a quiet Pass-2 `no_data`, and ignore the extra
+    /// trailing `ts`/`is_run`/`severity` columns cleanly in the row parser.
+    #[test]
+    fn test_long_candles_sql_worst_first_severity_ordering_and_extra_columns() {
+        let sql = long_candles_sql(NOW);
+        for part in [
+            "SELECT trading_date_ist, run_status, findings, buckets_compared, ts, ",
+            "CASE run_status WHEN 'mismatch' THEN 4 WHEN 'blind' THEN 3 WHEN 'degraded' THEN 2 WHEN 'pass' THEN 1 ELSE 0 END severity",
+            "ORDER BY trading_date_ist DESC, is_run DESC, severity DESC, ts DESC LIMIT 1",
+        ] {
+            assert!(sql.contains(part), "missing `{part}` in SQL: {sql}");
+        }
+
+        // Mirror the exact SQL sort key `(trading_date_ist DESC, is_run DESC, severity DESC, ts DESC)`.
+        let severity_of = |status: &str| -> u8 {
+            match status {
+                "mismatch" => 4,
+                "blind" => 3,
+                "degraded" => 2,
+                "pass" => 1,
+                _ => 0,
+            }
+        };
+        let pick_winner = |mut rows: Vec<(&str, u8, &str, u64, &str)>| {
+            rows.sort_by(|a, b| {
+                b.0.cmp(a.0)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| severity_of(b.2).cmp(&severity_of(a.2)))
+                    .then_with(|| b.4.cmp(a.4))
+            });
+            let (d, is_run, status, findings, ts) = rows[0];
+            one_row(&[
+                ("trading_date_ist", day(d)),
+                ("run_status", json!(status)),
+                ("findings", json!(findings)),
+                ("buckets_compared", json!(90_000)),
+                ("ts", json!(ts)),
+                ("is_run", json!(is_run)),
+                ("severity", json!(severity_of(status))),
+            ])
+        };
+
+        let pass1 = (
+            "2026-10-30",
+            1_u8,
+            "pass",
+            0_u64,
+            "2026-10-30T15:45:00.000000Z",
+        );
+
+        // Pass-1 `pass` + Pass-2 `mismatch` -> ranks `mismatch` first (Red, even with Pass-1 marker!).
+        let mut checks = good_day();
+        checks.long_candles_passed = Some(date("2026-10-30"));
+        checks.long_candles = pick_winner(vec![
+            pass1,
+            (
+                "2026-10-30",
+                1,
+                "mismatch",
+                7,
+                "2026-10-30T23:34:00.000000Z",
+            ),
+        ]);
+        let tile = long_candles_tile(&checks, NOW);
+        assert_eq!(tile.status, Light::Red);
+        assert_eq!(tile.value, "2026-10-30: 7 differences found");
+        assert_eq!(tile.detail, "90,000 candles compared");
+
+        // Pass-1 `pass` + Pass-2 `blind` / `degraded` -> ranks failure first (Amber).
+        for (status, expected_words) in [
+            ("blind", "nothing could be compared"),
+            ("degraded", "the check did not finish"),
+        ] {
+            checks.long_candles = pick_winner(vec![
+                pass1,
+                ("2026-10-30", 1, status, 0, "2026-10-30T23:34:00.000000Z"),
+            ]);
+            let tile = long_candles_tile(&checks, NOW);
+            assert_eq!(tile.status, Light::Amber, "{status}");
+            assert_eq!(tile.value, format!("2026-10-30: {expected_words}"));
+        }
+
+        // Pass-1 `pass` + Pass-2 `no_data` -> keeps Pass-1 `pass` (Green)!
+        checks.long_candles_passed = Some(date("2026-10-29"));
+        checks.long_candles = pick_winner(vec![
+            pass1,
+            ("2026-10-30", 1, "no_data", 0, "2026-10-30T23:34:00.000000Z"),
+        ]);
+        let tile = long_candles_tile(&checks, NOW);
+        assert_eq!(tile.status, Light::Green);
+        assert_eq!(tile.value, "2026-10-30: all match");
     }
 }

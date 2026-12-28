@@ -502,6 +502,8 @@ pub mod wal_unapplied_ranges;
 // `spill_dir_test_lock` (both consumed only by the deleted tick benches/DHAT
 // tests) retired with the tick chain.
 #[cfg(test)]
+mod test_fifo;
+#[cfg(test)]
 pub(crate) mod test_questdb;
 #[cfg(test)]
 mod wave29_internal_boundary_test;

@@ -115,6 +115,22 @@ const PACKETS_REACH_BACK_HOUR: u32 = 10;
 /// QuestDB has not applied the day yet and "nothing stored" proves nothing.
 const QUOTES_REACH_CLOSE_HOUR: u32 = 15;
 
+/// Minimum `tick_quotes` max IST hour for Pass-2 post-MCX coverage audits on
+/// regular trading days (`23:xx IST`, matching MCX's `23:30`/`23:55` close),
+/// so `15:xx`-stalled quotes cannot falsely pass Pass 2.
+pub const MCX_QUOTES_REACH_CLOSE_HOUR: u32 = 23;
+
+/// Minimum `tick_quotes` max IST hour required to consider stored quotes whole
+/// for Pass 1 (`15`) vs Pass 2 post-MCX (`23`). Pure, O(1).
+#[must_use]
+pub const fn quotes_reach_close_hour_for_pass(is_post_mcx: bool) -> u32 {
+    if is_post_mcx {
+        MCX_QUOTES_REACH_CLOSE_HOUR
+    } else {
+        QUOTES_REACH_CLOSE_HOUR
+    }
+}
+
 /// Where a packet that opened no candle is stored, and whether that table
 /// must also reach the close to count as whole.
 ///
@@ -255,12 +271,23 @@ fn parse_keys(body: &str) -> Result<Keys, String> {
 /// One packet read as evidence, or why it is not whole. An empty answer is not
 /// whole either: every normal day has thousands of rows. Pure.
 fn whole_packets(keys: Keys, reach_close: bool) -> Result<HashSet<CoverageKey>, String> {
+    whole_packets_with_close_hour(keys, reach_close, QUOTES_REACH_CLOSE_HOUR)
+}
+
+/// Like [`whole_packets`] with an explicit minimum close hour (`15` for Pass-1
+/// NSE, `23` for Pass-2 post-MCX so `15:xx`-stalled quotes cannot falsely pass
+/// Pass 2). Pure.
+fn whole_packets_with_close_hour(
+    keys: Keys,
+    reach_close: bool,
+    min_close_hour: u32,
+) -> Result<HashSet<CoverageKey>, String> {
     match (keys.first_hour, keys.last_hour) {
         (None, _) => Err("no stored packets".to_owned()),
         (Some(first), _) if first >= PACKETS_REACH_BACK_HOUR => {
             Err(format!("stored packets only go back to {first}:00"))
         }
-        (Some(_), last) if reach_close && last.is_none_or(|h| h < QUOTES_REACH_CLOSE_HOUR) => {
+        (Some(_), last) if reach_close && last.is_none_or(|h| h < min_close_hour) => {
             Err("stored packets do not reach the close yet".to_owned())
         }
         (Some(_), _) => Ok(keys.keys),
@@ -281,7 +308,11 @@ fn rows_left_out(table: &str, day: NaiveDate) -> bool {
 /// Every instrument with a stored packet today, from both [`PACKET_TABLES`].
 /// `None` unless both reads were whole: one of them alone would call the
 /// other's instruments silent.
-async fn read_packets(questdb: &QuestDbConfig, day: NaiveDate) -> Option<HashSet<CoverageKey>> {
+async fn read_packets(
+    questdb: &QuestDbConfig,
+    day: NaiveDate,
+    is_post_mcx: bool,
+) -> Option<HashSet<CoverageKey>> {
     let mut all = HashSet::new();
     for (table, reach_close) in PACKET_TABLES {
         if rows_left_out(table, day) {
@@ -295,13 +326,23 @@ async fn read_packets(questdb: &QuestDbConfig, day: NaiveDate) -> Option<HashSet
             return None;
         }
         let found = read_keys(questdb, table, &packets_sql(table, day)).await?;
-        match whole_packets(found, reach_close) {
+        let checked = if is_post_mcx {
+            whole_packets_with_close_hour(
+                found,
+                reach_close,
+                quotes_reach_close_hour_for_pass(true),
+            )
+        } else {
+            whole_packets(found, reach_close)
+        };
+        match checked {
             Ok(keys) => all.extend(keys),
             Err(why) => {
                 warn!(
                     source = "coverage_report_packets",
                     %day,
                     table,
+                    is_post_mcx,
                     why,
                     "coverage report: today's stored packets are not whole, so silence is not judged"
                 );
@@ -627,11 +668,66 @@ pub fn spawn_coverage_report(config: &ApplicationConfig, calendar: &Arc<TradingC
 }
 
 /// Whether `day` is a regular full NSE trading day eligible for the coverage
-/// report: excludes weekends, holidays, and any Muhurat session (including a
-/// weekday Muhurat date even if not listed in `nse_holidays`). Pure, O(1).
+/// report: excludes non-trading weekends, holidays, and any Muhurat session
+/// (including a weekday Muhurat date even if not listed in `nse_holidays`).
+/// Pure, O(1).
 #[must_use]
 pub fn should_run_coverage_report_on_day(calendar: &TradingCalendar, day: NaiveDate) -> bool {
     calendar.is_trading_day(day) && !calendar.is_muhurat_trading_day(day)
+}
+
+/// Whether `day` also runs the Pass-2 post-MCX coverage report (`23:39`
+/// summer / `00:04 D+1` winter IST): weekday regular trading days only.
+/// Weekend `SpecialDayKind::FullDay` sessions (e.g., Union Budget Saturday,
+/// when US COMEX/NYMEX is closed) skip Pass 2 and let Pass 1 write
+/// `MARKER_TASK` when `saved && every_read`. Pure, O(1).
+#[must_use]
+pub fn should_run_post_mcx_coverage_report(calendar: &TradingCalendar, day: NaiveDate) -> bool {
+    use chrono::Datelike;
+    calendar.is_trading_day(day)
+        && !calendar.is_muhurat_trading_day(day)
+        && !matches!(day.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun)
+}
+
+/// Which coverage-report pass is executing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReportPass {
+    /// Preliminary `15:56` pass on a weekday MCX day: checks NSE readiness and
+    /// quotes (`hour >= 15`), writes `SAVED_MARKER_TASK` only, and never
+    /// writes `MARKER_TASK` so `15:56..23:55` MCX outages are never masked.
+    Preliminary,
+    /// Authoritative post-MCX pass (`23:39` summer / `00:04 D+1` winter):
+    /// checks MCX readiness and quotes (`hour >= 23`), and writes
+    /// `POST_MCX_MARKER_TASK` plus `MARKER_TASK` when `saved && every_read`.
+    PostMcx,
+    /// Sole authoritative `15:56` pass on a weekend `SpecialDayKind::FullDay`
+    /// (e.g., Union Budget Saturday): checks NSE readiness and quotes
+    /// (`hour >= 15`), skips Pass 2, and writes `MARKER_TASK` directly when
+    /// `saved && every_read`.
+    SinglePass,
+}
+
+impl ReportPass {
+    const fn is_post_mcx(self) -> bool {
+        matches!(self, Self::PostMcx)
+    }
+
+    const fn writes_day_marker(self) -> bool {
+        matches!(self, Self::PostMcx | Self::SinglePass)
+    }
+}
+
+/// Which daily markers one coverage-report pass should write. Pure, O(1).
+const fn coverage_markers_due(
+    pass: ReportPass,
+    saved: bool,
+    every_read: bool,
+) -> [(&'static str, bool); 3] {
+    [
+        (SAVED_MARKER_TASK, saved),
+        (POST_MCX_MARKER_TASK, pass.is_post_mcx() && saved),
+        (MARKER_TASK, pass.writes_day_marker() && saved && every_read),
+    ]
 }
 
 /// [`spawn_coverage_report`] with the clock passed in, so a test can fix the
@@ -666,29 +762,44 @@ where
                 .unwrap_or(false);
                 if !marker_done {
                     let day_ist = day_midnight_ist_nanos(day);
-                    // Pass 1 (preliminary, before MCX close): runs at 15:56 IST,
-                    // writes page + rows + SAVED_MARKER_TASK, and NEVER writes
-                    // MARKER_TASK so 15:56..23:55 MCX outages are never masked.
-                    if session_secs < post_mcx_report_session_secs(day) {
+                    let run_post_mcx = should_run_post_mcx_coverage_report(&calendar, day);
+                    // Pass 1 (preliminary on weekday MCX days; sole authoritative
+                    // pass on weekend FullDay sessions where MCX has no evening):
+                    // runs at 15:56 IST.
+                    if !run_post_mcx || session_secs < post_mcx_report_session_secs(day) {
                         let wait = secs_until_report(session_secs);
                         tokio::time::sleep(Duration::from_secs(wait)).await;
-                        run_one_bounded(&questdb, &universe, day, day_ist, &now_utc_nanos, false)
+                        let pass = if run_post_mcx {
+                            ReportPass::Preliminary
+                        } else {
+                            ReportPass::SinglePass
+                        };
+                        run_one_bounded(&questdb, &universe, day, day_ist, &now_utc_nanos, pass)
                             .await;
                     }
-                    // Pass 2 (authoritative post-MCX): runs at 23:39 summer /
-                    // 00:04 D+1 winter session-secs and writes POST_MCX_MARKER_TASK
-                    // plus MARKER_TASK when every read succeeded.
-                    let cur_ist = now_utc_nanos().saturating_add(IST_UTC_OFFSET_NANOS);
-                    let cur_elapsed = u32::try_from(
-                        cur_ist
-                            .saturating_sub(day_ist)
-                            .max(0)
-                            .div_euclid(NANOS_PER_SEC),
-                    )
-                    .unwrap_or(u32::MAX);
-                    let post_wait = secs_until_post_mcx_report(day, cur_elapsed);
-                    tokio::time::sleep(Duration::from_secs(post_wait)).await;
-                    run_one_bounded(&questdb, &universe, day, day_ist, &now_utc_nanos, true).await;
+                    // Pass 2 (authoritative post-MCX): weekday regular trading
+                    // days only (`23:39` summer / `00:04 D+1` winter session-secs).
+                    if run_post_mcx {
+                        let cur_ist = now_utc_nanos().saturating_add(IST_UTC_OFFSET_NANOS);
+                        let cur_elapsed = u32::try_from(
+                            cur_ist
+                                .saturating_sub(day_ist)
+                                .max(0)
+                                .div_euclid(NANOS_PER_SEC),
+                        )
+                        .unwrap_or(u32::MAX);
+                        let post_wait = secs_until_post_mcx_report(day, cur_elapsed);
+                        tokio::time::sleep(Duration::from_secs(post_wait)).await;
+                        run_one_bounded(
+                            &questdb,
+                            &universe,
+                            day,
+                            day_ist,
+                            &now_utc_nanos,
+                            ReportPass::PostMcx,
+                        )
+                        .await;
+                    }
                 }
             }
             let after = now_utc_nanos().saturating_add(IST_UTC_OFFSET_NANOS);
@@ -706,16 +817,9 @@ async fn run_one_bounded(
     day: NaiveDate,
     day_ist_nanos: i64,
     now_utc_nanos: &(impl Fn() -> i64 + Sync),
-    is_post_mcx: bool,
+    pass: ReportPass,
 ) {
-    let run = run_one(
-        questdb,
-        universe,
-        day,
-        day_ist_nanos,
-        now_utc_nanos,
-        is_post_mcx,
-    );
+    let run = run_one(questdb, universe, day, day_ist_nanos, now_utc_nanos, pass);
     if tokio::time::timeout(Duration::from_secs(RUN_MAX_SECS), run)
         .await
         .is_err()
@@ -724,7 +828,7 @@ async fn run_one_bounded(
             code = ErrorCode::WsGapSubscriptionBatching.code_str(),
             source = "coverage_report_timeout",
             %day,
-            is_post_mcx,
+            is_post_mcx = pass.is_post_mcx(),
             limit_secs = RUN_MAX_SECS,
             "today's coverage report did not finish in time"
         );
@@ -737,15 +841,17 @@ async fn run_one(
     day: NaiveDate,
     day_ist_nanos: i64,
     now_utc_nanos: &(impl Fn() -> i64 + Sync),
-    is_post_mcx: bool,
+    pass: ReportPass,
 ) {
+    let is_post_mcx = pass.is_post_mcx();
     let now_unix_secs = || now_utc_nanos().div_euclid(NANOS_PER_SEC);
-    let readiness = crate::dhan_live_crossverify_boot::live_side_readiness_with_clock(
+    let readiness = crate::dhan_live_crossverify_boot::live_side_readiness_with_clock_for_pass(
         &format!("http://{}:{}/exec", questdb.host, questdb.http_port),
         day,
         day_ist_nanos.saturating_sub(day_ist_nanos.rem_euclid(NANOS_PER_DAY)),
         tokio::time::Instant::now() + Duration::from_secs(READINESS_WAIT_SECS),
         &now_unix_secs,
+        is_post_mcx,
     )
     .await;
     // Candles that are not all saved cannot show that one is missing.
@@ -758,6 +864,7 @@ async fn run_one(
             warn!(
                 source = "coverage_report_candles",
                 %day,
+                is_post_mcx,
                 reason,
                 "coverage report: today's candles are not all saved yet, so silence is not judged"
             );
@@ -790,7 +897,7 @@ async fn run_one(
             return;
         }
     }
-    let packets = read_packets(questdb, day).await;
+    let packets = read_packets(questdb, day, is_post_mcx).await;
     let every_read = candles.is_some() && packets.is_some();
     let checked_at = now_utc_nanos().saturating_add(IST_UTC_OFFSET_NANOS);
     let cfg = universe.clone();
@@ -822,11 +929,7 @@ async fn run_one(
         )
         .await;
     }
-    for (task, due) in [
-        (SAVED_MARKER_TASK, saved),
-        (POST_MCX_MARKER_TASK, is_post_mcx && saved),
-        (MARKER_TASK, is_post_mcx && saved && every_read),
-    ] {
+    for (task, due) in coverage_markers_due(pass, saved, every_read) {
         if due {
             match tokio::task::spawn_blocking(move || {
                 crate::daily_task_marker::try_write_daily_marker(task, day)
@@ -1226,5 +1329,179 @@ mod wave47_rt3_tests {
             0
         );
         assert_eq!(secs_until_next_session_day(mon, ist_nanos(tue, 8, 0, 0)), 0);
+    }
+
+    #[test]
+    fn test_whole_packets_with_close_hour_requires_hour_23_for_post_mcx_pass2() {
+        assert_eq!(quotes_reach_close_hour_for_pass(false), 15);
+        assert_eq!(
+            quotes_reach_close_hour_for_pass(true),
+            MCX_QUOTES_REACH_CLOSE_HOUR
+        );
+        assert_eq!(MCX_QUOTES_REACH_CLOSE_HOUR, 23);
+
+        let keys_at = |last_hour| Keys {
+            keys: [(1_u64, 2_u8)].into(),
+            first_hour: Some(9),
+            last_hour,
+        };
+        // Pass 1 (NSE): 15:xx quotes count as whole; 14:xx does not.
+        assert!(
+            whole_packets_with_close_hour(
+                keys_at(Some(15)),
+                true,
+                quotes_reach_close_hour_for_pass(false)
+            )
+            .is_ok()
+        );
+        assert!(
+            whole_packets_with_close_hour(
+                keys_at(Some(14)),
+                true,
+                quotes_reach_close_hour_for_pass(false)
+            )
+            .is_err()
+        );
+        // Pass 2 (post-MCX): 15:xx-stalled or 22:xx quotes MUST FAIL; 23:xx passes.
+        assert!(
+            whole_packets_with_close_hour(
+                keys_at(Some(15)),
+                true,
+                quotes_reach_close_hour_for_pass(true)
+            )
+            .is_err(),
+            "15:xx-stalled tick_quotes must not pass Pass-2 post-MCX check"
+        );
+        assert!(
+            whole_packets_with_close_hour(
+                keys_at(Some(22)),
+                true,
+                quotes_reach_close_hour_for_pass(true)
+            )
+            .is_err(),
+            "22:xx-stalled tick_quotes must not pass Pass-2 post-MCX check"
+        );
+        assert!(
+            whole_packets_with_close_hour(
+                keys_at(Some(23)),
+                true,
+                quotes_reach_close_hour_for_pass(true)
+            )
+            .is_ok()
+        );
+        // feed_aux_packets (reach_close = false) stays unaffected by close hour.
+        assert!(
+            whole_packets_with_close_hour(
+                keys_at(Some(9)),
+                false,
+                quotes_reach_close_hour_for_pass(true)
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn test_should_run_post_mcx_coverage_report_skips_weekend_full_day_and_writes_day_marker_on_pass1()
+     {
+        use tickvault_common::config::{MuhuratTradingEntry, NseHolidayEntry, TradingConfig};
+        use tickvault_common::special_days::{
+            SpecialDayEntry, SpecialDayKind, SpecialSessionsConfig,
+        };
+
+        let regular_fri = NaiveDate::from_ymd_opt(2026, 1, 30).expect("fri");
+        let budget_sat = NaiveDate::from_ymd_opt(2026, 1, 31).expect("sat");
+        let regular_sun = NaiveDate::from_ymd_opt(2026, 2, 1).expect("sun");
+        let holiday_mon = NaiveDate::from_ymd_opt(2026, 1, 26).expect("holiday");
+        let muhurat_thu = NaiveDate::from_ymd_opt(2026, 11, 12).expect("muhurat");
+
+        let trading = TradingConfig {
+            market_open_time: "09:15:00".to_owned(),
+            market_close_time: "15:30:00".to_owned(),
+            order_cutoff_time: "15:29:00".to_owned(),
+            data_collection_start: "09:00:00".to_owned(),
+            data_collection_end: "16:00:00".to_owned(),
+            timezone: "Asia/Kolkata".to_owned(),
+            max_orders_per_second: 10,
+            nse_holidays: vec![NseHolidayEntry {
+                date: holiday_mon.to_string(),
+                name: "Republic Day".to_owned(),
+            }],
+            muhurat_trading_dates: vec![
+                MuhuratTradingEntry {
+                    date: budget_sat.to_string(),
+                    name: "Union Budget Saturday".to_owned(),
+                    session_start_ist: "09:15".to_owned(),
+                    session_end_ist: "15:30".to_owned(),
+                },
+                MuhuratTradingEntry {
+                    date: muhurat_thu.to_string(),
+                    name: "Muhurat".to_owned(),
+                    ..Default::default()
+                },
+            ],
+            nse_mock_trading_dates: Vec::new(),
+        };
+        let special = SpecialSessionsConfig {
+            days: vec![SpecialDayEntry {
+                date: budget_sat.to_string(),
+                kind: SpecialDayKind::FullDay,
+                circular: "NSE/BUDGET".to_owned(),
+                break_start_ist: String::new(),
+                break_end_ist: String::new(),
+            }],
+            ..SpecialSessionsConfig::default()
+        };
+        let cal = TradingCalendar::from_config(&trading)
+            .expect("base calendar")
+            .with_special_days(&special)
+            .expect("special sessions");
+
+        // Pass 1 runs on both regular weekday and Budget Saturday FullDay.
+        assert!(should_run_coverage_report_on_day(&cal, regular_fri));
+        assert!(should_run_coverage_report_on_day(&cal, budget_sat));
+        // Pass 2 post-MCX runs ONLY on weekday regular days, never weekend FullDay.
+        assert!(should_run_post_mcx_coverage_report(&cal, regular_fri));
+        assert!(!should_run_post_mcx_coverage_report(&cal, budget_sat));
+        assert!(!should_run_post_mcx_coverage_report(&cal, regular_sun));
+        assert!(!should_run_post_mcx_coverage_report(&cal, holiday_mon));
+        assert!(!should_run_post_mcx_coverage_report(&cal, muhurat_thu));
+
+        // Marker matrix:
+        // - Weekday Pass 1 (Preliminary): writes SAVED only, never MARKER_TASK.
+        assert_eq!(
+            coverage_markers_due(ReportPass::Preliminary, true, true),
+            [
+                (SAVED_MARKER_TASK, true),
+                (POST_MCX_MARKER_TASK, false),
+                (MARKER_TASK, false),
+            ]
+        );
+        // - Weekday Pass 2 (PostMcx): writes all three when saved && every_read.
+        assert_eq!(
+            coverage_markers_due(ReportPass::PostMcx, true, true),
+            [
+                (SAVED_MARKER_TASK, true),
+                (POST_MCX_MARKER_TASK, true),
+                (MARKER_TASK, true),
+            ]
+        );
+        // - Weekend FullDay Pass 1 (SinglePass): writes MARKER_TASK when saved && every_read,
+        //   never POST_MCX_MARKER_TASK, and withholds MARKER_TASK if !every_read.
+        assert_eq!(
+            coverage_markers_due(ReportPass::SinglePass, true, true),
+            [
+                (SAVED_MARKER_TASK, true),
+                (POST_MCX_MARKER_TASK, false),
+                (MARKER_TASK, true),
+            ]
+        );
+        assert_eq!(
+            coverage_markers_due(ReportPass::SinglePass, true, false),
+            [
+                (SAVED_MARKER_TASK, true),
+                (POST_MCX_MARKER_TASK, false),
+                (MARKER_TASK, false),
+            ]
+        );
     }
 }

@@ -248,15 +248,11 @@ fn test_note_attempt_and_note_finished_record_a_day_and_ignore_an_evening_start(
     let mut chosen = selection(&[1, 2, 3]);
     let sent: HashSet<CoverageKey> = [key(1), key(2)].into();
 
-    // An evening start never opens a day.
-    note_in(
-        base,
-        day(),
-        TICK_PERSIST_END_SECS_OF_DAY_IST,
-        &chosen,
-        &sent,
-        None,
-    );
+    let mcx_end = tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(day());
+
+    // A start at or after Choice B MCX persist end (23:59 winter / 23:34 summer)
+    // never opens a day.
+    note_in(base, day(), mcx_end, &chosen, &sent, None);
     assert_eq!(read_day_in(base, day()).expect("read"), None);
 
     note_in(base, day(), 32_700, &chosen, &sent, None);
@@ -283,19 +279,12 @@ fn test_note_attempt_and_note_finished_record_a_day_and_ignore_an_evening_start(
     assert_eq!(live.get(key(2)), Some(entry(SentState::NotSent, None)));
 
     // 2 goes out again and gets its own second; 3 never answers. A finish
-    // after the session still counts for a process that watched the day. Late
-    // stocks priced meanwhile, and the window was cut to fit them.
+    // after Choice B MCX persist end still counts for a process that watched
+    // the day. Late stocks priced meanwhile, and the window was cut to fit them.
     chosen.atm_window_used = 22;
     let sent: HashSet<CoverageKey> = [key(1), key(2), key(3)].into();
     let unanswered: HashSet<CoverageKey> = [key(3)].into();
-    note_in(
-        base,
-        day(),
-        TICK_PERSIST_END_SECS_OF_DAY_IST,
-        &chosen,
-        &sent,
-        Some(&unanswered),
-    );
+    note_in(base, day(), mcx_end, &chosen, &sent, Some(&unanswered));
     let done = read_in(base, day()).expect("read").expect("finish saved");
     assert!(done.finished && done.selection_known && done.complete);
     assert_eq!(done.room.and_then(|r| r.strikes_each_side), Some(22));
@@ -303,19 +292,18 @@ fn test_note_attempt_and_note_finished_record_a_day_and_ignore_an_evening_start(
     assert_eq!(done.get(key(1)), Some(entry(SentState::Sent, Some(32_700))));
     assert_eq!(
         done.get(key(2)),
-        Some(entry(
-            SentState::Sent,
-            Some(TICK_PERSIST_END_SECS_OF_DAY_IST)
-        ))
+        Some(entry(SentState::Sent, Some(mcx_end)))
     );
     assert_eq!(
         done.get(key(3)),
         Some(entry(SentState::Unanswered, Some(32_760)))
     );
 
-    // The next day starts empty.
+    // An evening restart (15:53 deploy or 22:00 MCX restart) on a fresh day
+    // STILL opens and records the day while < mcx_persist_end_secs_of_day_ist.
     let next = day().succ_opt().expect("next day");
-    note_in(base, next, 32_700, &chosen, &HashSet::new(), None);
+    let deploy_1553 = 15 * 3_600 + 53 * 60;
+    note_in(base, next, deploy_1553, &chosen, &HashSet::new(), None);
     let fresh = read_day_in(base, next).expect("read").expect("next day");
     assert_eq!(fresh.get(key(1)), Some(entry(SentState::NotSent, None)));
     // And the finished day is read from its file.

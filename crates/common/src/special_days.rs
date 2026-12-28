@@ -641,4 +641,113 @@ mod contains_with_tail_tests {
         assert!(muhurat.contains_with_tail(hhmm(19, 17), tail));
         assert!(!muhurat.contains_with_tail(hhmm(19, 20), tail));
     }
+
+    #[test]
+    fn test_wave49_special_days_rejects_outside_capture_weekday_full_day_and_empty_lookback() {
+        use super::{SpecialDayEntry, SpecialDayKind, SpecialSessionsConfig};
+        use crate::config::{MuhuratTradingEntry, NseHolidayEntry, TradingConfig};
+        use crate::trading_calendar::TradingCalendar;
+        use chrono::NaiveDate;
+
+        let base_cfg = || TradingConfig {
+            market_open_time: "09:00:00".to_owned(),
+            market_close_time: "15:30:00".to_owned(),
+            order_cutoff_time: "15:29:00".to_owned(),
+            data_collection_start: "09:00:00".to_owned(),
+            data_collection_end: "15:30:00".to_owned(),
+            timezone: "Asia/Kolkata".to_owned(),
+            max_orders_per_second: 10,
+            nse_holidays: vec![],
+            muhurat_trading_dates: vec![],
+            nse_mock_trading_dates: vec![],
+        };
+
+        // 1. Session outside capture windows (16:00-17:00 IST falls in the gap between
+        //    regular 09:00-15:45 and evening Muhurat 18:00-19:30).
+        let mut outside_cfg = base_cfg();
+        outside_cfg.muhurat_trading_dates.push(MuhuratTradingEntry {
+            date: "2026-05-16".to_owned(),
+            name: "Outside Capture".to_owned(),
+            session_start_ist: "16:00".to_owned(),
+            session_end_ist: "17:00".to_owned(),
+        });
+        let outside_special = SpecialSessionsConfig {
+            order_rules_enabled: false,
+            days: vec![SpecialDayEntry {
+                date: "2026-05-16".to_owned(),
+                kind: SpecialDayKind::Drill,
+                circular: "NSE/W49/OUTSIDE".to_owned(),
+                break_start_ist: String::new(),
+                break_end_ist: String::new(),
+            }],
+            strategy_rules: vec![],
+        };
+        let err_outside = TradingCalendar::from_config(&outside_cfg)
+            .expect("cal")
+            .with_special_days(&outside_special)
+            .expect_err("session outside capture windows must fail");
+        let outside_chain = format!("{err_outside:#}");
+        assert!(
+            outside_chain.contains("outside the hours prices are saved"),
+            "unexpected error: {outside_chain}"
+        );
+
+        // 2. SpecialDayKind::FullDay on a weekday (even when listed as an NSE holiday
+        //    with full 09:15-15:30 Muhurat times) is refused.
+        let mut weekday_cfg = base_cfg();
+        weekday_cfg.nse_holidays.push(NseHolidayEntry {
+            date: "2026-01-26".to_owned(),
+            name: "Republic Day".to_owned(),
+        });
+        weekday_cfg.muhurat_trading_dates.push(MuhuratTradingEntry {
+            date: "2026-01-26".to_owned(),
+            name: "Weekday Full Day Attempt".to_owned(),
+            session_start_ist: "09:15".to_owned(),
+            session_end_ist: "15:30".to_owned(),
+        });
+        let weekday_special = SpecialSessionsConfig {
+            order_rules_enabled: false,
+            days: vec![SpecialDayEntry {
+                date: "2026-01-26".to_owned(),
+                kind: SpecialDayKind::FullDay,
+                circular: "NSE/W49/WEEKDAY".to_owned(),
+                break_start_ist: String::new(),
+                break_end_ist: String::new(),
+            }],
+            strategy_rules: vec![],
+        };
+        let err_weekday = TradingCalendar::from_config(&weekday_cfg)
+            .expect("cal")
+            .with_special_days(&weekday_special)
+            .expect_err("FullDay on weekday must fail");
+        let weekday_chain = format!("{err_weekday:#}");
+        assert!(
+            weekday_chain.contains("full market day on a weekday"),
+            "unexpected error: {weekday_chain}"
+        );
+
+        // 3. previous_regular_day returns None when the full 14-day lookback within a
+        //    covered year contains zero regular trading days.
+        let mut closed_run_cfg = base_cfg();
+        for day in [
+            "2026-06-08",
+            "2026-06-09",
+            "2026-06-10",
+            "2026-06-11",
+            "2026-06-12",
+            "2026-06-15",
+            "2026-06-16",
+            "2026-06-17",
+            "2026-06-18",
+            "2026-06-19",
+        ] {
+            closed_run_cfg.nse_holidays.push(NseHolidayEntry {
+                date: day.to_owned(),
+                name: format!("Holiday {day}"),
+            });
+        }
+        let closed_cal = TradingCalendar::from_config(&closed_run_cfg).expect("closed cal");
+        let probe = NaiveDate::from_ymd_opt(2026, 6, 20).expect("date");
+        assert_eq!(closed_cal.previous_regular_day(probe), None);
+    }
 }

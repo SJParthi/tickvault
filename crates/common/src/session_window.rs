@@ -2046,6 +2046,18 @@ mod tests {
             ist_nanos_ymd_hms(2026, 6, 15, 23, 34, 0),
             EXCHANGE_SEGMENT_MCX_COMM
         ));
+        // Additional summer dates where `(total_secs * 86_400) as u32` falls out
+        // of NaiveDate range (killing `/` -> `*` mutants that fall back to winter 23:55).
+        for (month, day) in [(6, 16), (7, 15)] {
+            assert!(nanos_in_session_window_for_segment(
+                ist_nanos_ymd_hms(2026, month, day, 23, 33, 59),
+                EXCHANGE_SEGMENT_MCX_COMM
+            ));
+            assert!(!nanos_in_session_window_for_segment(
+                ist_nanos_ymd_hms(2026, month, day, 23, 34, 0),
+                EXCHANGE_SEGMENT_MCX_COMM
+            ));
+        }
 
         // MCX winter (2026-12-15): [09:00, 23:59) IST.
         assert!(nanos_in_session_window_for_segment(

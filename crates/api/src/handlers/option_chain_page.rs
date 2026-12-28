@@ -305,7 +305,9 @@ fn day_line(history: &[DayPoint]) -> String {
     }
     let low = points.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
     let high = points.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
-    let minutes = |a: i64, b: i64| u32::try_from((b - a) / SECS_PER_MINUTE).map_or(0.0, f64::from);
+    let minutes = |a: i64, b: i64| {
+        u32::try_from(b.saturating_sub(a) / SECS_PER_MINUTE).map_or(0.0, f64::from)
+    };
     let span = minutes(first.0, last.0).max(1.0);
     let mut path = String::new();
     let mut before = None;
@@ -321,11 +323,13 @@ fn day_line(history: &[DayPoint]) -> String {
             HEIGHT / 2.0
         };
         // `h0` draws a dot when the minute stands alone.
-        path.push_str(&if before.is_some_and(|b| at - b <= SECS_PER_MINUTE) {
-            format!("L{x:.1} {y:.1}")
-        } else {
-            format!("M{x:.1} {y:.1}h0")
-        });
+        path.push_str(
+            &if before.is_some_and(|b| at.saturating_sub(b) <= SECS_PER_MINUTE) {
+                format!("L{x:.1} {y:.1}")
+            } else {
+                format!("M{x:.1} {y:.1}h0")
+            },
+        );
         before = Some(at);
     }
     let (from, to) = (ist_clock(first.0), ist_clock(last.0));
@@ -1628,5 +1632,34 @@ mod wave42_tests {
             list.contains("SAIL</a> <span class=\"look\">BAN</span>"),
             "{list}"
         );
+    }
+
+    #[test]
+    fn test_wave49_day_line_saturating_sub_no_overflow_on_extreme_timestamps() {
+        let pt = |minute_ist_secs, by_open_interest| DayPoint {
+            minute_ist_secs,
+            by_open_interest,
+            by_volume: None,
+        };
+        // Extreme i64::MIN -> i64::MAX span must saturate cleanly without overflow.
+        let extreme = [
+            pt(i64::MIN, Some(0.85)),
+            pt(0, Some(1.05)),
+            pt(i64::MAX, Some(1.25)),
+        ];
+        let svg = day_line(&extreme);
+        assert!(svg.starts_with("<svg "), "{svg}");
+        assert!(svg.contains("lowest 0.85") && svg.contains("highest 1.25"));
+
+        // Non-monotonic extreme jump (at = i64::MIN after b = i64::MAX) must also
+        // saturate cleanly without signed underflow panic.
+        let non_monotonic = [
+            pt(i64::MIN, Some(0.90)),
+            pt(i64::MAX, Some(1.10)),
+            pt(i64::MIN + 60, Some(1.00)),
+            pt(i64::MAX, Some(1.20)),
+        ];
+        let svg2 = day_line(&non_monotonic);
+        assert!(svg2.starts_with("<svg "), "{svg2}");
     }
 }

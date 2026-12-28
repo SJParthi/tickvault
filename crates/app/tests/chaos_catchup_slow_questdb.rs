@@ -15,14 +15,15 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use chrono::NaiveDate;
 use tickvault_app::dhan_feed_stack::{
     CatchupLagStep, WAL_CATCHUP_BUDGET_SECS, WAL_CATCHUP_IN_SESSION_BUDGET_SECS,
     WAL_CATCHUP_LAG_PAUSE_MAX_SECS, WAL_CATCHUP_LAG_PAUSE_POLL_SECS,
-    WAL_CATCHUP_PREOPEN_STOP_SECS_OF_DAY_IST, wal_catchup_budget_secs, wal_catchup_lag_step,
+    WAL_CATCHUP_PREOPEN_STOP_SECS_OF_DAY_IST, wal_catchup_budget_secs, wal_catchup_budget_secs_on,
+    wal_catchup_lag_step,
 };
-use tickvault_common::constants::{
-    TICK_PERSIST_END_SECS_OF_DAY_IST, TICK_PERSIST_START_SECS_OF_DAY_IST,
-};
+use tickvault_common::constants::TICK_PERSIST_START_SECS_OF_DAY_IST;
+use tickvault_common::session_window::mcx_persist_end_secs_of_day_ist;
 use tickvault_storage::wal_applied_watermark::AppliedWatermark;
 
 // ---------------------------------------------------------------------------
@@ -186,65 +187,71 @@ fn simulate_pause(budget_secs: u64, mut growing: impl FnMut(u64) -> u32) -> Paus
     panic!("the pause loop did not end");
 }
 
-fn in_session(t: u64) -> bool {
+fn in_session(t: u64, date: NaiveDate) -> bool {
     t >= u64::from(TICK_PERSIST_START_SECS_OF_DAY_IST)
-        && t < u64::from(TICK_PERSIST_END_SECS_OF_DAY_IST)
+        && t < u64::from(mcx_persist_end_secs_of_day_ist(date))
 }
 
-/// A QuestDB whose apply lag grows forever, at every boot minute of the day:
-/// the pause always ends, never outlives the drain's clock or the longest
-/// pause, and is reported by its real cause.
+/// A QuestDB whose apply lag grows forever, at every boot minute of the day
+/// across both US DST summer (`23:34 IST`) and winter (`23:59 IST`) MCX
+/// schedules: the pause always ends, never outlives the drain's clock or the
+/// longest pause, and is reported by its real cause.
 #[test]
 fn test_regression_tg2_lag_pause_against_a_stalled_questdb_ends_within_its_bounds_all_day() {
-    for boot in (0..86_400_u64).step_by(60) {
-        let budget = wal_catchup_budget_secs(boot);
-        let end = simulate_pause(budget, |_| 3);
-        assert!(
-            end.elapsed_secs <= budget.min(WAL_CATCHUP_LAG_PAUSE_MAX_SECS),
-            "boot {boot}: paused {}s, budget {budget}s",
-            end.elapsed_secs
-        );
-        assert_ne!(
-            end.step,
-            CatchupLagStep::Proceed,
-            "boot {boot}: lag never cleared"
-        );
-        if in_session(boot) {
-            // The sockets are dark while the drain runs: an in-session boot
-            // spends its short budget and stands down for the CLOCK, never
-            // reported as "apply lag kept growing" (the 2026-10-02 split).
-            assert_eq!(budget, WAL_CATCHUP_IN_SESSION_BUDGET_SECS);
-            assert_eq!(
-                end,
-                PauseEnd {
-                    step: CatchupLagStep::OutOfTime,
-                    elapsed_secs: WAL_CATCHUP_IN_SESSION_BUDGET_SECS
-                },
-                "boot {boot}"
-            );
-        }
-        if boot < u64::from(TICK_PERSIST_START_SECS_OF_DAY_IST) {
-            // A pre-open boot never pauses past 08:58 unless it got no more
-            // than the in-session budget.
+    for date in [
+        NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer"),
+        NaiveDate::from_ymd_opt(2026, 12, 31).expect("winter"),
+    ] {
+        for boot in (0..86_400_u64).step_by(60) {
+            let budget = wal_catchup_budget_secs_on(boot, date, true, false);
+            let end = simulate_pause(budget, |_| 3);
             assert!(
-                boot + end.elapsed_secs
-                    <= WAL_CATCHUP_PREOPEN_STOP_SECS_OF_DAY_IST
-                        .max(boot + WAL_CATCHUP_IN_SESSION_BUDGET_SECS),
-                "boot {boot}: paused until {}",
-                boot + end.elapsed_secs
+                end.elapsed_secs <= budget.min(WAL_CATCHUP_LAG_PAUSE_MAX_SECS),
+                "date {date} boot {boot}: paused {}s, budget {budget}s",
+                end.elapsed_secs
             );
-        }
-        if budget == WAL_CATCHUP_BUDGET_SECS {
-            // A full budget outlasts the longest pause: the drain stands down
-            // for APPLY LAG after exactly the longest pause.
-            assert_eq!(
-                end,
-                PauseEnd {
-                    step: CatchupLagStep::Stop,
-                    elapsed_secs: WAL_CATCHUP_LAG_PAUSE_MAX_SECS
-                },
-                "boot {boot}"
+            assert_ne!(
+                end.step,
+                CatchupLagStep::Proceed,
+                "date {date} boot {boot}: lag never cleared"
             );
+            if in_session(boot, date) {
+                // The sockets are dark while the drain runs: an in-session boot
+                // spends its short budget and stands down for the CLOCK, never
+                // reported as "apply lag kept growing" (the 2026-10-02 split).
+                assert_eq!(budget, WAL_CATCHUP_IN_SESSION_BUDGET_SECS);
+                assert_eq!(
+                    end,
+                    PauseEnd {
+                        step: CatchupLagStep::OutOfTime,
+                        elapsed_secs: WAL_CATCHUP_IN_SESSION_BUDGET_SECS
+                    },
+                    "date {date} boot {boot}"
+                );
+            }
+            if boot < u64::from(TICK_PERSIST_START_SECS_OF_DAY_IST) {
+                // A pre-open boot never pauses past 08:58 unless it got no more
+                // than the in-session budget.
+                assert!(
+                    boot + end.elapsed_secs
+                        <= WAL_CATCHUP_PREOPEN_STOP_SECS_OF_DAY_IST
+                            .max(boot + WAL_CATCHUP_IN_SESSION_BUDGET_SECS),
+                    "date {date} boot {boot}: paused until {}",
+                    boot + end.elapsed_secs
+                );
+            }
+            if budget == WAL_CATCHUP_BUDGET_SECS {
+                // A full budget outlasts the longest pause: the drain stands down
+                // for APPLY LAG after exactly the longest pause.
+                assert_eq!(
+                    end,
+                    PauseEnd {
+                        step: CatchupLagStep::Stop,
+                        elapsed_secs: WAL_CATCHUP_LAG_PAUSE_MAX_SECS
+                    },
+                    "date {date} boot {boot}"
+                );
+            }
         }
     }
 }
@@ -253,8 +260,10 @@ fn test_regression_tg2_lag_pause_against_a_stalled_questdb_ends_within_its_bound
 /// the lag stop growing, having waited only those polls.
 #[test]
 fn test_regression_tg2_lag_pause_resumes_on_the_first_poll_after_questdb_recovers() {
-    let evening = u64::from(TICK_PERSIST_END_SECS_OF_DAY_IST) + 3_600;
-    let budget = wal_catchup_budget_secs(evening);
+    // 02:00 IST is post-MCX off-hours in every season (300 s full budget).
+    let off_hours = 2 * 3_600;
+    let budget = wal_catchup_budget_secs(off_hours);
+    assert_eq!(budget, WAL_CATCHUP_BUDGET_SECS);
     for polls in 0..(WAL_CATCHUP_LAG_PAUSE_MAX_SECS / WAL_CATCHUP_LAG_PAUSE_POLL_SECS) {
         let clears_at = polls * WAL_CATCHUP_LAG_PAUSE_POLL_SECS;
         let end = simulate_pause(budget, |paused| u32::from(paused < clears_at));

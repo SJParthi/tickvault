@@ -607,11 +607,7 @@ pub fn runway_sessions(free_bytes: u64, session_burn_bytes: u64) -> Option<f64> 
     // A volume that large would break far more than this function.
     #[allow(clippy::cast_precision_loss)] // APPROVED: see the note above.
     let runway = free_bytes as f64 / session_burn_bytes as f64;
-    if runway.is_finite() {
-        Some(runway)
-    } else {
-        None
-    }
+    runway.is_finite().then_some(runway)
 }
 
 /// [`decide_shed_level`], plus the runway trigger.
@@ -2844,5 +2840,24 @@ mod tests {
             assert_eq!(state.by_exhaustion, ShedLevel::None);
             assert_eq!(lvl, ShedLevel::None);
         }
+    }
+
+    #[test]
+    fn test_wave49_runway_sessions_none_and_extreme_bounds() {
+        assert_eq!(runway_sessions(0, 0), None);
+        assert_eq!(runway_sessions(u64::MAX, 0), None);
+        assert_eq!(runway_sessions(0, 1), Some(0.0));
+        let max_runway = runway_sessions(u64::MAX, 1).expect("u64::MAX / 1 is finite");
+        assert!(max_runway.is_finite() && max_runway > 0.0);
+        // When runway_sessions is None (burn == 0), decide_shed_level_with_runway
+        // delegates solely to decide_shed_level.
+        assert_eq!(
+            decide_shed_level_with_runway(ShedLevel::None, 0.50, 0, 0, false),
+            ShedLevel::None
+        );
+        assert_eq!(
+            decide_shed_level_with_runway(ShedLevel::None, 0.10, u64::MAX, 0, true),
+            ShedLevel::InlineDepth
+        );
     }
 }

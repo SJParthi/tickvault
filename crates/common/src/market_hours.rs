@@ -2206,10 +2206,7 @@ fn test_calendar_session_day_reports_trading_and_muhurat_end() {
     let date = d(2026, 11, 9);
     assert_eq!(
         installed_calendar_session_day(date),
-        SESSION_CALENDAR.get().map(|c| SessionDayInfo {
-            trading: c.is_trading_day(date),
-            muhurat_end_secs: None,
-        })
+        calendar_session_day(SESSION_CALENDAR.get().map(Arc::as_ref), date)
     );
 }
 
@@ -2559,10 +2556,12 @@ fn test_wave45_shortened_weekday_own_session_parity_and_drill_break_cache() {
         Some(None)
     );
     // Exercise public wrapper (miss + cache hit).
-    let expected_break = SESSION_CALENDAR.get().and_then(|c| {
-        c.special_windows(chrono::NaiveDate::from_ymd_opt(2026, 6, 18).expect("date"))
-            .and_then(|w| w.pause())
-    });
+    let scratch_cache = std::sync::atomic::AtomicU64::new(0);
+    let expected_break = read_own_session_break_with(
+        SESSION_CALENDAR.get().map(Arc::as_ref),
+        &scratch_cache,
+        ordinary_day,
+    );
     assert_eq!(own_session_break_on_ist_day(ordinary_day), expected_break);
     assert_eq!(own_session_break_on_ist_day(ordinary_day), expected_break);
 }
@@ -2682,10 +2681,12 @@ fn test_own_session_break_on_ist_day_cache_and_bounds() {
 
     // Public wrapper matches installed calendar (miss + hit) and handles overflow bounds.
     assert_eq!(own_session_break_on_ist_day(u32::MAX), None);
-    let installed_expected = SESSION_CALENDAR.get().and_then(|c| {
-        c.special_windows(chrono::NaiveDate::from_ymd_opt(2026, 6, 18).expect("date"))
-            .and_then(|w| w.pause())
-    });
+    let scratch_cache = std::sync::atomic::AtomicU64::new(0);
+    let installed_expected = read_own_session_break_with(
+        SESSION_CALENDAR.get().map(Arc::as_ref),
+        &scratch_cache,
+        ordinary_day,
+    );
     assert_eq!(
         own_session_break_on_ist_day(ordinary_day),
         installed_expected

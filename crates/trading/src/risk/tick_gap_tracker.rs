@@ -2887,4 +2887,66 @@ mod tests {
         );
         assert_eq!(tracker.backwards_error_logs_in_window, 0);
     }
+
+    #[test]
+    fn test_wave49_reset_for_securities_large_drop_set_hashset_eviction_and_stale_count() {
+        let mut tracker = TickGapTracker::new(64);
+        let base_ts = 1_750_000_000_u32;
+
+        // Warm up 24 instruments past TICK_GAP_MIN_TICKS_BEFORE_ACTIVE; give SID 1..=2
+        // entries in TWO segments (0 and 2) to verify cross-segment removal and stale accounting.
+        for sid in 1_u64..=24 {
+            for i in 0..=TICK_GAP_MIN_TICKS_BEFORE_ACTIVE {
+                let ts = base_ts + i;
+                let _ = tracker.record_tick_with_now_ist(sid, 0, ts, u64::from(ts));
+            }
+            if sid <= 2 {
+                for i in 0..=TICK_GAP_MIN_TICKS_BEFORE_ACTIVE {
+                    let ts = base_ts + i;
+                    let _ = tracker.record_tick_with_now_ist(sid, 2, ts, u64::from(ts));
+                }
+            }
+        }
+        assert_eq!(tracker.tracked_securities(), 26);
+
+        // Mark all 26 entries stale.
+        let stale_at =
+            Instant::now() + std::time::Duration::from_secs(STALE_LTP_THRESHOLD_SECS + 10);
+        assert_eq!(tracker.detect_stale_instruments_at(stale_at), 26);
+        assert_eq!(tracker.active_stale_instruments(), 26);
+
+        // Also add 2 fresh (non-stale) entries: SID 25 (dropped) and SID 26 (kept).
+        let _ = tracker.record_tick_with_now_ist(25, 0, base_ts + 50, u64::from(base_ts + 50));
+        let _ = tracker.record_tick_with_now_ist(26, 0, base_ts + 50, u64::from(base_ts + 50));
+        assert_eq!(tracker.tracked_securities(), 28);
+
+        // Empty slice is a no-op.
+        tracker.reset_for_securities(&[]);
+        assert_eq!(tracker.tracked_securities(), 28);
+        assert_eq!(tracker.active_stale_instruments(), 26);
+
+        // Drop 20 SIDs (1..=19 plus non-stale 25) -> len == 20 > 16 enters HashSet branch (L661-672).
+        // Evicts 19 stale seg-0 entries + 2 stale seg-2 entries (SID 1,2) = 21 stale + 1 fresh = 22 entries.
+        let mut drop_ids: Vec<u64> = (1_u64..=19).collect();
+        drop_ids.push(25);
+        assert!(drop_ids.len() > 16);
+        tracker.reset_for_securities(&drop_ids);
+
+        // Surviving entries: stale SIDs 20..=24 (5 entries) + fresh SID 26 (1 entry) = 6 entries.
+        assert_eq!(tracker.tracked_securities(), 6);
+        assert_eq!(
+            tracker.active_stale_instruments(),
+            5,
+            "large HashSet eviction must decrement active_stale_instruments by all 21 evicted stale entries"
+        );
+        for sid in 1_u64..=19 {
+            assert!(!tracker.states.contains_key(&(sid, 0)));
+            assert!(!tracker.states.contains_key(&(sid, 2)));
+        }
+        assert!(!tracker.states.contains_key(&(25, 0)));
+        for sid in 20_u64..=24 {
+            assert!(tracker.states.contains_key(&(sid, 0)));
+        }
+        assert!(tracker.states.contains_key(&(26, 0)));
+    }
 }

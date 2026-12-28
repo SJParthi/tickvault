@@ -4164,14 +4164,7 @@ mod tests {
             );
 
             let fifo = tmp.path().join("fifo.ilp");
-            rustix::fs::mknodat(
-                rustix::fs::CWD,
-                &fifo,
-                rustix::fs::FileType::Fifo,
-                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-                0,
-            )
-            .expect("create fifo");
+            crate::test_fifo::create_fifo(&fifo).expect("create fifo");
             assert!(
                 read_audit_spill_file_capped(&fifo).is_err(),
                 "O_NONBLOCK + is_file must reject FIFO audit spill file without hanging"

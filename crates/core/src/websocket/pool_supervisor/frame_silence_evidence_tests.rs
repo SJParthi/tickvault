@@ -1030,6 +1030,133 @@ fn test_frame_gap_peak_secs_rounds_down_and_publish_frame_gap_peaks_reads_it() {
 }
 
 #[test]
+fn test_publish_frame_gap_peaks_emits_gauge_for_all_authorized_slots() {
+    use std::sync::{Arc, Mutex};
+
+    type RecordedGauges = Arc<Mutex<Vec<(String, Vec<(String, String)>, f64)>>>;
+
+    struct PeakGauge {
+        name: String,
+        labels: Vec<(String, String)>,
+        recorded: RecordedGauges,
+    }
+
+    impl metrics::GaugeFn for PeakGauge {
+        fn increment(&self, _: f64) {}
+        fn decrement(&self, _: f64) {}
+        fn set(&self, value: f64) {
+            if let Ok(mut guard) = self.recorded.lock() {
+                guard.push((self.name.clone(), self.labels.clone(), value));
+            }
+        }
+    }
+
+    struct PeakRecorder(RecordedGauges);
+
+    impl metrics::Recorder for PeakRecorder {
+        fn describe_counter(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_gauge(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_histogram(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn register_counter(
+            &self,
+            _: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Counter {
+            metrics::Counter::noop()
+        }
+        fn register_gauge(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+            let labels = key
+                .labels()
+                .map(|l| (l.key().to_string(), l.value().to_string()))
+                .collect();
+            metrics::Gauge::from_arc(Arc::new(PeakGauge {
+                name: key.name().to_string(),
+                labels,
+                recorded: Arc::clone(&self.0),
+            }))
+        }
+        fn register_histogram(
+            &self,
+            _: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Histogram {
+            metrics::Histogram::noop()
+        }
+    }
+
+    struct ResetPeakOnDrop(usize);
+    impl Drop for ResetPeakOnDrop {
+        fn drop(&mut self) {
+            SLOT_FRAME_GAP_PEAK_MS[self.0].store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    // Authorized slot `MAX_TOTAL_DHAN_CONNECTIONS - 1` (25) is written by no
+    // other test in this module.
+    const TEST_SLOT: u8 = MAX_TOTAL_DHAN_CONNECTIONS - 1;
+    let test_idx = usize::from(TEST_SLOT);
+    let _reset = ResetPeakOnDrop(test_idx);
+
+    // A prior no-recorder call must not poison local-recorder observations.
+    publish_frame_gap_peaks();
+
+    SLOT_FRAME_GAP_PEAK_MS[test_idx].store(12_999, std::sync::atomic::Ordering::Relaxed);
+
+    let recorded: RecordedGauges = Arc::new(Mutex::new(Vec::new()));
+    let recorder = PeakRecorder(Arc::clone(&recorded));
+    metrics::with_local_recorder(&recorder, publish_frame_gap_peaks);
+
+    let entries = recorded.lock().expect("lock recorded gauges");
+    assert_eq!(
+        entries.len(),
+        usize::from(MAX_TOTAL_DHAN_CONNECTIONS),
+        "must emit one gauge per authorized slot 0..MAX_TOTAL_DHAN_CONNECTIONS"
+    );
+    for slot in 0..MAX_TOTAL_DHAN_CONNECTIONS {
+        let (name, labels, value) = &entries[usize::from(slot)];
+        assert_eq!(name, FRAME_GAP_MAX_SECS_GAUGE);
+        assert_eq!(
+            labels.as_slice(),
+            &[(
+                "connection".to_string(),
+                crate::websocket::pool_budget::connection_slot_label(slot).to_string()
+            )]
+        );
+        if slot == TEST_SLOT {
+            assert_eq!(
+                value.to_bits(),
+                12.0_f64.to_bits(),
+                "slot {TEST_SLOT} peak 12_999 ms must publish as 12.0 secs"
+            );
+        }
+    }
+    drop(entries);
+    drop(_reset);
+    assert_eq!(
+        SLOT_FRAME_GAP_PEAK_MS[test_idx].load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+}
+
+#[test]
 fn test_seed_frame_silence_counters_is_idempotent() {
     // Seeding adds zero, so running it twice (two lane starts) is safe.
     seed_frame_silence_counters();

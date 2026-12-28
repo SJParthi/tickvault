@@ -272,14 +272,67 @@ pub fn is_market_hours(now_utc: DateTime<Utc>) -> bool {
     (MKT_OPEN_SECS..MKT_CLOSE_SECS).contains(&sod)
 }
 
-/// The OPEN / closed word on the Status page: [`is_market_hours`] on an NSE
-/// trading day, or inside a listed Muhurat session (`muhurat_raw` is the
-/// rendered `MUHURAT_SESSIONS`). Display only; no lock or gate reads it.
+/// Choice B MCX session close in IST seconds-of-day (exclusive): 23:30 IST
+/// during US DST summer, 23:55 IST in winter. Mirrors
+/// `tickvault_common::constants::MCX_CLOSE_{SUMMER,WINTER}_SECS_OF_DAY_IST`
+/// (`aws-lambdas` deliberately does not depend on `tickvault-common`).
+const MCX_CLOSE_SUMMER_SECS: u32 = 23 * 3600 + 30 * 60;
+const MCX_CLOSE_WINTER_SECS: u32 = 23 * 3600 + 55 * 60;
+
+/// Mirrors `tickvault_common::session_window::is_mcx_us_dst_summer`: US DST
+/// runs from the 2nd Sunday of March (inclusive) through the 1st Sunday of
+/// November (exclusive), when MCX closes at 23:30 IST instead of 23:55 IST.
+fn is_mcx_us_dst_summer(date: chrono::NaiveDate) -> bool {
+    match date.month() {
+        4..=10 => true,
+        3 => {
+            let day = date.day();
+            let weekday_from_sun = date.weekday().num_days_from_sunday();
+            let first_of_month_weekday = (weekday_from_sun + 36 - day) % 7;
+            let second_sunday = 8 + (7 - first_of_month_weekday) % 7;
+            day >= second_sunday
+        }
+        11 => {
+            let day = date.day();
+            let weekday_from_sun = date.weekday().num_days_from_sunday();
+            let first_of_month_weekday = (weekday_from_sun + 36 - day) % 7;
+            let first_sunday = 1 + (7 - first_of_month_weekday) % 7;
+            day < first_sunday
+        }
+        _ => false,
+    }
+}
+
+/// True during Choice B MCX evening hours on Mon–Fri: `15:45..23:30` IST in US
+/// DST summer, `15:45..23:55` IST in winter. Display-only helper for
+/// [`market_open_now`]; never used by any lock or destructive gate.
+fn is_mcx_evening_hours(now_utc: DateTime<Utc>) -> bool {
+    let ist = (now_utc + TimeDelta::seconds(IST_OFFSET_SECS)).naive_utc();
+    if ist.weekday().num_days_from_monday() >= 5 {
+        return false;
+    }
+    let sod = ist.hour() * 3600 + ist.minute() * 60 + ist.second();
+    let close = if is_mcx_us_dst_summer(ist.date()) {
+        MCX_CLOSE_SUMMER_SECS
+    } else {
+        MCX_CLOSE_WINTER_SECS
+    };
+    (MKT_CLOSE_SECS..close).contains(&sod)
+}
+
+/// The OPEN / closed word on the Status page: [`is_market_hours`] or Choice B
+/// MCX evening (`15:45–23:30` summer / `15:45–23:55` winter) on an NSE trading
+/// day, or inside a listed Muhurat session (`muhurat_raw` is the rendered
+/// `MUHURAT_SESSIONS`). Display only; no lock or gate reads it.
 ///
 /// 2026-12-24: the page used the weekday clock alone, so a weekday holiday
 /// read OPEN beside a stopped server and a weekend session read closed.
+/// 2026-12-28: extended for Choice B MCX evening hours so the status view
+/// reports OPEN instead of closed while MCX is live.
 pub fn market_open_now(now_utc: DateTime<Utc>, muhurat_raw: &str) -> bool {
-    if is_market_hours(now_utc) && crate::nse_calendar::is_nse_trading_day_at(now_utc) {
+    if (is_market_hours(now_utc) || is_mcx_evening_hours(now_utc))
+        && crate::nse_calendar::is_nse_trading_day_at(now_utc)
+    {
         return true;
     }
     let ist = (now_utc + TimeDelta::seconds(IST_OFFSET_SECS)).naive_utc();
@@ -3565,9 +3618,13 @@ mod tests {
         let at = |m, d, h, mi| Utc.with_ymd_and_hms(2026, m, d, h, mi, 0).unwrap();
         assert!(is_market_hours(at(12, 25, 5, 30)), "the old answer");
         assert!(!market_open_now(at(12, 25, 5, 30), ""));
-        // The Thursday before is an ordinary session: open at 11:00 AM only.
+        // NSE holiday evening (25 Dec 2026 18:00 IST = 12:30 UTC) stays closed too.
+        assert!(!market_open_now(at(12, 25, 12, 30), ""));
+        // The Thursday before (winter trading weekday): open at 11:00 IST and during
+        // Choice B MCX evening (17:30 IST = 12:00 UTC), closed at 23:55 IST (18:25 UTC).
         assert!(market_open_now(at(12, 24, 5, 30), ""));
-        assert!(!market_open_now(at(12, 24, 12, 0), ""));
+        assert!(market_open_now(at(12, 24, 12, 0), ""));
+        assert!(!market_open_now(at(12, 24, 18, 25), ""));
         // Sunday 8 Nov 2026, 18:00-19:15 IST: open inside the session only.
         let muhurat = "2026-11-08@18:00-19:15";
         assert!(market_open_now(at(11, 8, 12, 30), muhurat));
@@ -3576,6 +3633,42 @@ mod tests {
         assert!(!market_open_now(at(11, 8, 13, 45), muhurat));
         assert!(!market_open_now(at(11, 8, 12, 30), ""));
         assert!(!market_open_now(at(11, 7, 12, 30), muhurat));
+    }
+
+    #[test]
+    fn test_wave49_market_open_now_mcx_evening_summer_and_winter_dst() {
+        let ist_at = |y, m, d, h, mi| {
+            Utc.with_ymd_and_hms(y, m, d, h, mi, 0).unwrap() - TimeDelta::seconds(IST_OFFSET_SECS)
+        };
+        // 18:00 IST on trading weekdays (summer and winter): OPEN.
+        assert!(market_open_now(ist_at(2026, 6, 1, 18, 0), ""));
+        assert!(market_open_now(ist_at(2026, 12, 24, 18, 0), ""));
+        // Exact 15:45 IST handover from NSE close into MCX evening: OPEN.
+        assert!(market_open_now(ist_at(2026, 6, 1, 15, 45), ""));
+        assert!(market_open_now(ist_at(2026, 12, 24, 15, 45), ""));
+
+        // 23:31 IST: CLOSED in US DST summer (23:30 close), OPEN in winter (23:55 close).
+        assert!(!market_open_now(ist_at(2026, 6, 1, 23, 31), ""));
+        assert!(market_open_now(ist_at(2026, 6, 1, 23, 29), ""));
+        assert!(market_open_now(ist_at(2026, 12, 24, 23, 31), ""));
+        assert!(market_open_now(ist_at(2026, 12, 24, 23, 54), ""));
+        assert!(!market_open_now(ist_at(2026, 12, 24, 23, 55), ""));
+
+        // US DST transition months (March 2nd Sunday & November 1st Sunday):
+        // Fri 2026-03-06 (before 2nd Sun Mar 8) -> winter (23:31 IST OPEN).
+        assert!(market_open_now(ist_at(2026, 3, 6, 23, 31), ""));
+        // Mon 2026-03-09 (after 2nd Sun Mar 8) -> summer (23:31 IST CLOSED).
+        assert!(!market_open_now(ist_at(2026, 3, 9, 23, 31), ""));
+        // Fri 2027-11-05 (before 1st Sun Nov 7) -> summer (23:31 IST CLOSED).
+        assert!(!market_open_now(ist_at(2027, 11, 5, 23, 31), ""));
+        // Mon 2026-11-02 (after 1st Sun Nov 1) -> winter (23:31 IST OPEN).
+        assert!(market_open_now(ist_at(2026, 11, 2, 23, 31), ""));
+
+        // 00:10 IST (post-midnight on both summer and winter trading weekdays): CLOSED.
+        assert!(!market_open_now(ist_at(2026, 6, 2, 0, 10), ""));
+        assert!(!market_open_now(ist_at(2026, 12, 24, 0, 10), ""));
+        // Weekend 18:00 IST without Muhurat: CLOSED.
+        assert!(!market_open_now(ist_at(2026, 6, 6, 18, 0), ""));
     }
 
     #[test]

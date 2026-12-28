@@ -272,16 +272,58 @@ proptest! {
     /// An insane price contributes NOTHING. NaN reaching `high` would make
     /// every later comparison false and freeze the extreme for the session —
     /// the absorbing-NaN class this repository was bitten by elsewhere.
+    ///
+    /// Exact repeat quotes — identical `(exchange_timestamp, volume,
+    /// widened_price)` against the last non-stale accepted trade with
+    /// unchanged session extremes — refresh quote fields without incrementing
+    /// `tick_count`, so the expected count excludes them (Fuzz Issue #2420).
     #[test]
     fn an_insane_price_never_reaches_the_bar(ts in ticks()) {
-        let Some(got) = fold_all(&ts) else { return Ok(()); };
+        let mut agg = MultiTfAggregator::new(FeedStrategy::default());
+        let mut prev_non_stale: Option<(u32, u32, u64)> = None;
+        let mut expected_counted: usize = 0;
+        for t in &ts {
+            let stats = agg.consume_tick(
+                Feed::Dhan,
+                t,
+                Some(u64::from(t.volume)),
+                |_, _, _, _, _| {},
+            );
+            let sane = tick_price_is_sane(t);
+            prop_assert_eq!(stats.folded(), sane, "folded() disagreed with tick_price_is_sane");
+            let key = sane.then(|| {
+                (
+                    t.exchange_timestamp,
+                    t.volume,
+                    f32_to_f64_clean(t.last_traded_price).to_bits(),
+                )
+            });
+            let expected_repeat = key.is_some() && prev_non_stale == key;
+            prop_assert_eq!(
+                stats.repeat_quote, expected_repeat,
+                "repeat_quote mismatch for tick {:?}", t
+            );
+            if let Some(k) = key
+                && !expected_repeat
+            {
+                expected_counted += 1;
+                let is_stale = prev_non_stale.is_some_and(|(_, prev_vol, _)| k.1 < prev_vol);
+                if !is_stale {
+                    prev_non_stale = Some(k);
+                }
+            }
+        }
+        let Some(got) = agg.snapshot(Feed::Dhan, 13, 0, TfIndex::M1) else {
+            prop_assert_eq!(expected_counted, 0, "no bucket despite counted sane ticks");
+            return Ok(());
+        };
         for v in [got.open, got.high, got.low, got.close] {
             prop_assert!(v.is_finite() && v > 0.0, "a bar field is {}", v);
         }
         prop_assert_eq!(
             got.tick_count as usize,
-            sane_prices(&ts).len(),
-            "tick_count counts something other than the folded ticks"
+            expected_counted,
+            "tick_count counts something other than the counted non-repeat ticks"
         );
     }
 
@@ -495,5 +537,128 @@ proptest! {
             "open moved with arrival order: {} vs {}", forward.open, other.open
         );
         prop_assert_eq!(forward.open_ts_ist_secs, other.open_ts_ist_secs);
+    }
+}
+
+/// Regression test pinning Fuzz Issue #2420's exact 29-byte `candle_fold` crash
+/// input: Tick 0 and Tick 1 trade at the same second and cumulative volume with
+/// different prices (`!repeat_quote`), while Tick 2 repeats Tick 1's exact
+/// `(exchange_timestamp, volume, widened_price)` (`repeat_quote == true`), so
+/// every timeframe bar must have `tick_count == 2`, exact OHLC, and exact volume.
+#[test]
+fn test_fuzz_issue_2420_repeat_quote_crash_input_regression() {
+    const CRASH_INPUT: [u8; 29] = [
+        104, 11, 0, 211, 61, 103, 170, 216, 30, 104, 3, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 241,
+        216, 30, 0, 255,
+    ];
+    const OPEN: u32 = 1_756_000_000 - (1_756_000_000 % 86_400) + 33_300;
+    const SESSION_SECS: u32 = 22_000;
+    const SECURITY_ID: u64 = 52_175;
+    const SEGMENT_NSE_FNO: u8 = 2;
+
+    // Decode using the exact wire layout of `fuzz/fuzz_targets/candle_fold.rs`.
+    let (&salt, rest) = CRASH_INPUT.split_first().expect("non-empty crash input");
+    let (mut at, mut volume) = (OPEN, 0u32);
+    let mut decoded = Vec::new();
+    for (i, raw) in rest.chunks_exact(9).enumerate() {
+        let bits = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        let price = if (i + usize::from(salt)) % 4 == 0 {
+            f32::from_bits(bits)
+        } else {
+            // APPROVED: exact — `5 + bits % 9_000_000` is below 2^24.
+            #[allow(clippy::cast_precision_loss)]
+            let paise = (5 + bits % 9_000_000) as f32;
+            paise / 100.0
+        };
+        at += u32::from(raw[4]);
+        if at >= OPEN + SESSION_SECS {
+            break;
+        }
+        volume = volume.max(u32::from_le_bytes([raw[5], raw[6], raw[7], raw[8]]));
+        decoded.push(ParsedTick {
+            security_id: SECURITY_ID,
+            exchange_segment_code: SEGMENT_NSE_FNO,
+            last_traded_price: price,
+            exchange_timestamp: at,
+            volume,
+            ..ParsedTick::default()
+        });
+    }
+    assert_eq!(decoded.len(), 3, "29-byte crash input decodes to 3 ticks");
+    assert_eq!(decoded[0].exchange_timestamp, OPEN + 103);
+    assert_eq!(decoded[1].exchange_timestamp, OPEN + 103);
+    assert_eq!(decoded[2].exchange_timestamp, OPEN + 103);
+    let expected_cum_vol = u32::from_le_bytes([170, 216, 30, 104]);
+    assert_eq!(decoded[0].volume, expected_cum_vol);
+    assert_eq!(decoded[1].volume, expected_cum_vol);
+    assert_eq!(decoded[2].volume, expected_cum_vol);
+
+    let p0 = f32_to_f64_clean(decoded[0].last_traded_price);
+    let p1 = f32_to_f64_clean(decoded[1].last_traded_price);
+    let p2 = f32_to_f64_clean(decoded[2].last_traded_price);
+    assert_ne!(p0.to_bits(), p1.to_bits());
+    assert_eq!(p1.to_bits(), p2.to_bits());
+
+    let mut fold = MultiTfAggregator::new(FeedStrategy::default());
+    let mut bars: Vec<(TfIndex, LiveCandleState)> = Vec::new();
+    let mut prev_trade: Option<(u32, u32, u64)> = None;
+    let mut counted = Vec::new();
+    for (idx, tick) in decoded.iter().enumerate() {
+        let stats = fold.consume_tick(
+            Feed::Dhan,
+            tick,
+            Some(u64::from(tick.volume)),
+            |_, _, _, tf, bar| bars.push((tf, bar)),
+        );
+        assert!(stats.folded(), "tick {idx} must fold");
+        let key = (
+            tick.exchange_timestamp,
+            tick.volume,
+            f32_to_f64_clean(tick.last_traded_price).to_bits(),
+        );
+        let expected_repeat = prev_trade == Some(key);
+        assert_eq!(
+            stats.repeat_quote, expected_repeat,
+            "tick {idx} repeat_quote mismatch"
+        );
+        if idx < 2 {
+            assert!(!stats.repeat_quote, "tick {idx} must NOT be a repeat quote");
+            prev_trade = Some(key);
+            counted.push(tick);
+        } else {
+            assert!(
+                stats.repeat_quote,
+                "tick 2 MUST be suppressed as repeat quote"
+            );
+        }
+    }
+    assert_eq!(counted.len(), 2);
+    fold.force_seal_all(|_, _, _, tf, bar| bars.push((tf, bar)));
+
+    for tf in TfIndex::ALL {
+        let tf_bars: Vec<&LiveCandleState> = bars
+            .iter()
+            .filter(|(t, _)| *t == tf)
+            .map(|(_, b)| b)
+            .collect();
+        assert_eq!(tf_bars.len(), 1, "{tf:?} must seal exactly one bar");
+        let bar = tf_bars[0];
+        let expected_bucket = (OPEN + 103) - (103 % tf.seconds_per_bucket());
+        assert_eq!(bar.bucket_start_ist_secs, expected_bucket, "{tf:?} bucket");
+        assert_eq!(
+            bar.tick_count, 2,
+            "{tf:?} tick_count must exclude repeat quote"
+        );
+        assert_eq!(bar.open.to_bits(), p0.to_bits(), "{tf:?} open");
+        assert_eq!(bar.high.to_bits(), p0.max(p1).to_bits(), "{tf:?} high");
+        assert_eq!(bar.low.to_bits(), p0.min(p1).to_bits(), "{tf:?} low");
+        assert_eq!(bar.close.to_bits(), p1.to_bits(), "{tf:?} close");
+        let in_first_bar = 103 < tf.seconds_per_bucket();
+        let expected_volume = if in_first_bar {
+            u64::from(expected_cum_vol)
+        } else {
+            0
+        };
+        assert_eq!(bar.volume, expected_volume, "{tf:?} volume");
     }
 }

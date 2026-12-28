@@ -272,6 +272,138 @@ const _: () = assert!(
 /// must re-run, not read "nothing to check" forever).
 pub(crate) const TF_CONSISTENCY_MARKER_TASK: &str = "tf-consistency";
 
+/// Task slug for the once-per-trading-day Pass-2 post-MCX delivery marker
+/// (`data/state/daily/tf-consistency-mcx-YYYY-MM-DD.marker`, Wave 49).
+/// Written ONLY on a `pass` verdict from Pass 2 so MCX verification is tracked
+/// independently of the `15:45` NSE/BSE Pass 1 marker and cross-midnight
+/// winter restarts (`00:04..00:35 D+1`) pick up `prev_day` when absent.
+pub const TF_CONSISTENCY_MCX_MARKER_TASK: &str = "tf-consistency-mcx";
+
+/// Delay after MCX Choice B persist end (`23:34` summer / `23:59` winter IST)
+/// before Pass-2 MCX timeframe consistency starts (`23:39` summer /
+/// `00:04 D+1` winter session-secs, matching `coverage_report_boot` and
+/// `expiry_scope_check`).
+const TF_VERIFY_MCX_TRIGGER_DELAY_SECS: u32 = 300;
+
+/// Which segments a verification pass inspects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TfVerifySegmentScope {
+    /// All allowlisted segments (past-day backfill or post-MCX forced run).
+    All,
+    /// All allowlisted segments EXCEPT `MCX_COMM` (Pass 1 at `15:45 IST` while
+    /// live MCX is still trading).
+    ExcludeMcx,
+    /// ONLY `MCX_COMM` (Pass 2 after MCX close at `23:39` summer / `00:04 D+1`
+    /// winter — never re-pages NSE/BSE issues already checked in Pass 1).
+    McxOnly,
+}
+
+impl TfVerifySegmentScope {
+    /// `true` when `segment` is verified under this pass scope. Pure, O(1).
+    #[must_use]
+    pub fn admits(self, segment: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::ExcludeMcx => !is_mcx_segment_str(segment),
+            Self::McxOnly => is_mcx_segment_str(segment),
+        }
+    }
+}
+
+/// Session-extended IST second when Pass-2 post-MCX timeframe consistency
+/// starts for trading day `day`: `mcx_persist_end_secs_of_day_ist(day) + 300`
+/// (`23:39:00` = `85_140` summer / `24:04:00` = `86_640` = `00:04 D+1` winter).
+/// Pure, O(1).
+#[must_use]
+pub fn tf_verify_mcx_trigger_session_secs(day: NaiveDate) -> u32 {
+    tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(day)
+        .saturating_add(TF_VERIFY_MCX_TRIGGER_DELAY_SECS)
+}
+
+/// Deterministic audit run timestamp for Pass-2 MCX verification of `date`:
+/// `day_start_ist_nanos + mcx_persist_end_secs_of_day_ist(date)` (`23:34:00`
+/// summer / `23:59:00` winter IST), distinct from Pass 1's `15:45:00` stamp
+/// and strictly inside `date`'s IST day partition so reruns UPSERT cleanly
+/// without overwriting Pass 1's `run_summary` row. Pure, O(1).
+#[must_use]
+pub fn deterministic_mcx_run_ts_nanos(date: NaiveDate, day_start_ist_nanos: i64) -> i64 {
+    let secs = i64::from(tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date));
+    day_start_ist_nanos.saturating_add(secs.saturating_mul(NANOS_PER_SEC))
+}
+
+/// Notify predicate for Pass-2 post-MCX runs (`23:39` summer / `00:04 D+1`
+/// winter): clean `pass` and `no_data` stay log-only (zero midnight Info phone
+/// buzz; findings and run summary still persist and `pass` seals
+/// `tf-consistency-mcx-<date>.marker`), while real failure verdicts
+/// (`mismatch` / `degraded` / `blind` / unknown) notify immediately. Pure, O(1).
+#[must_use]
+pub fn should_notify_mcx_pass2_summary(status_label: &str) -> bool {
+    !matches!(status_label, "pass" | "no_data")
+}
+
+/// One scheduled Pass-2 post-MCX verification step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct McxTfVerifyStep {
+    /// Trading day whose `MCX_COMM` candles are verified.
+    pub target_date: NaiveDate,
+    /// Seconds to sleep before running (`0` when already at or past trigger).
+    pub sleep_secs: u64,
+    /// `true` when the trigger time has already passed (catch-up boot).
+    pub is_catch_up: bool,
+}
+
+/// Resolves the Pass-2 post-MCX verification plan at `(now_ist_date,
+/// now_ist_secs)` (Wave 49):
+/// - During `00:00..07:30 IST` on `D+1` (`now_ist_secs <
+///   ARCHIVE_WINDOW_END_SECS_IST`), schedules `prev_day = D` if `D` was a
+///   weekday regular non-Muhurat trading day (picking up winter `00:04..00:35
+///   D+1` restarts even when `D+1` is Saturday or Jan 1!), and also schedules
+///   `D+1` if `D+1` is itself a weekday regular trading day (multi-day process).
+/// - During `07:30..23:59:59 IST` on `D`, schedules `D` if `D` is a weekday
+///   regular non-Muhurat trading day. Weekend `SpecialDayKind::FullDay`
+///   sessions (e.g., Union Budget Saturday, when US COMEX/NYMEX is closed)
+///   never schedule Pass 2.
+/// Pure, O(1).
+#[must_use]
+pub fn decide_mcx_tf_verify_plan(
+    now_ist_date: NaiveDate,
+    now_ist_secs: u32,
+    calendar: &TradingCalendar,
+) -> Vec<McxTfVerifyStep> {
+    use chrono::Datelike;
+    let is_regular_mcx_day = |d: NaiveDate| {
+        calendar.is_trading_day(d)
+            && !calendar.is_muhurat_trading_day(d)
+            && !matches!(d.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun)
+    };
+    let mut plan = Vec::with_capacity(2);
+    if now_ist_secs < crate::daily_archive_boot::ARCHIVE_WINDOW_END_SECS_IST {
+        let prev_day =
+            tickvault_common::session_window::archive_session_day(now_ist_date, now_ist_secs);
+        if prev_day != now_ist_date && is_regular_mcx_day(prev_day) {
+            let session_secs =
+                tickvault_common::session_window::session_secs_since_trading_day_midnight(
+                    now_ist_secs,
+                );
+            let trigger = tf_verify_mcx_trigger_session_secs(prev_day);
+            plan.push(McxTfVerifyStep {
+                target_date: prev_day,
+                sleep_secs: u64::from(trigger.saturating_sub(session_secs)),
+                is_catch_up: session_secs >= trigger,
+            });
+        }
+    }
+    if is_regular_mcx_day(now_ist_date) {
+        let trigger = tf_verify_mcx_trigger_session_secs(now_ist_date);
+        plan.push(McxTfVerifyStep {
+            target_date: now_ist_date,
+            sleep_secs: u64::from(trigger.saturating_sub(now_ist_secs)),
+            is_catch_up: now_ist_secs >= trigger,
+        });
+    }
+    plan
+}
+
 /// Pure notify predicate for the daily summary: a `no_data` day ("nothing to
 /// check" — feeds were off) is LOG-ONLY, never a Telegram card; every other
 /// verdict (pass / mismatch / degraded / blind) notifies.
@@ -515,9 +647,12 @@ pub fn exclude_mcx_from_pass(
 
 /// Full trading-day bucket grid for arbitrary `[open_secs, close_secs)` IST
 /// bounds and bucket width `tf_secs`. INDEPENDENT of `TfIndex::bucket_start`
-/// on purpose. Pure.
+/// on purpose. Fails closed to an empty grid when `tf_secs == 0`. Pure.
 #[must_use]
 pub fn bucket_grid_for_bounds(tf_secs: u32, open_secs: u32, close_secs: u32) -> Vec<BucketWindow> {
+    if tf_secs == 0 {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut start = open_secs;
     while start < close_secs {
@@ -565,7 +700,8 @@ pub fn secs_of_day_from_nanos(ts_nanos: i64, day_start_ist_nanos: i64) -> i64 {
 }
 
 /// `true` when `secs_of_day` sits on the `open_secs`-anchored grid inside
-/// `[open_secs, close_secs)` for bucket width `tf_secs`. Pure, O(1).
+/// `[open_secs, close_secs)` for bucket width `tf_secs`. Fails closed to
+/// `false` when `tf_secs == 0`. Pure, O(1).
 #[must_use]
 pub fn is_on_grid_for_bounds(
     secs_of_day: i64,
@@ -573,6 +709,9 @@ pub fn is_on_grid_for_bounds(
     open_secs: u32,
     close_secs: u32,
 ) -> bool {
+    if tf_secs == 0 {
+        return false;
+    }
     let open = i64::from(open_secs);
     let close = i64::from(close_secs);
     secs_of_day >= open && secs_of_day < close && (secs_of_day - open) % i64::from(tf_secs) == 0
@@ -1183,7 +1322,25 @@ pub fn select_tf_union_sql(
 /// discovered. Pure.
 #[must_use]
 pub fn select_instruments_sql(feed: &str, day_start_ist_nanos: i64) -> String {
+    select_instruments_sql_for_scope(feed, day_start_ist_nanos, TfVerifySegmentScope::All)
+}
+
+/// Segment-scoped counterpart of [`select_instruments_sql`]: Pass-2 MCX
+/// (`TfVerifySegmentScope::McxOnly`) restricts discovery to `segment =
+/// 'MCX_COMM'` so Pass 2 verifies only commodity contracts without scanning
+/// 25k NSE/BSE symbols or falsely classifying an MCX-empty day as `blind`.
+/// Pure.
+#[must_use]
+pub fn select_instruments_sql_for_scope(
+    feed: &str,
+    day_start_ist_nanos: i64,
+    scope: TfVerifySegmentScope,
+) -> String {
     let (start, end) = day_bounds_micros(day_start_ist_nanos);
+    let seg_clause = match scope {
+        TfVerifySegmentScope::McxOnly => " AND segment = 'MCX_COMM'",
+        TfVerifySegmentScope::All | TfVerifySegmentScope::ExcludeMcx => "",
+    };
     let mut tables: Vec<&'static str> = vec![TfIndex::M1.table_name()];
     tables.extend(tf_verify_targets().into_iter().map(TfIndex::table_name));
     let arms: Vec<String> = tables
@@ -1191,7 +1348,7 @@ pub fn select_instruments_sql(feed: &str, day_start_ist_nanos: i64) -> String {
         .map(|table| {
             format!(
                 "SELECT security_id, segment FROM {table} \
-                 WHERE feed = '{feed}' AND ts >= {start} AND ts < {end}"
+                 WHERE feed = '{feed}'{seg_clause} AND ts >= {start} AND ts < {end}"
             )
         })
         .collect();
@@ -1227,10 +1384,26 @@ pub fn select_instruments_sql(feed: &str, day_start_ist_nanos: i64) -> String {
 /// the right table.
 #[must_use]
 pub fn select_source_row_count_sql(feed: &str, day_start_ist_nanos: i64) -> String {
+    select_source_row_count_sql_for_scope(feed, day_start_ist_nanos, TfVerifySegmentScope::All)
+}
+
+/// Segment-scoped counterpart of [`select_source_row_count_sql`]: Pass-2 MCX
+/// counts only `segment = 'MCX_COMM'` ticks so an NSE-only day with zero MCX
+/// ticks honestly reads `no_data` instead of false `blind`. Pure.
+#[must_use]
+pub fn select_source_row_count_sql_for_scope(
+    feed: &str,
+    day_start_ist_nanos: i64,
+    scope: TfVerifySegmentScope,
+) -> String {
     let (start, end) = day_bounds_micros(day_start_ist_nanos);
+    let seg_clause = match scope {
+        TfVerifySegmentScope::McxOnly => " AND segment = 'MCX_COMM'",
+        TfVerifySegmentScope::All | TfVerifySegmentScope::ExcludeMcx => "",
+    };
     format!(
         "SELECT count(*) FROM {TICKS_TABLE} \
-         WHERE feed = '{feed}' AND ts >= {start} AND ts < {end}"
+         WHERE feed = '{feed}'{seg_clause} AND ts >= {start} AND ts < {end}"
     )
 }
 
@@ -1704,9 +1877,9 @@ struct PassParams<'a> {
     /// Some of the day's candles were still on their way into the tables, so
     /// a difference or an absent row proves nothing.
     unsettled: bool,
-    /// Exclude `MCX_COMM` because `date` is today and live MCX capture has not
-    /// finished yet (e.g. the 15:45 NSE pass).
-    exclude_mcx: bool,
+    /// Which segments this pass verifies (Pass 1 NSE excludes live `MCX_COMM`;
+    /// Pass 2 post-MCX verifies `MCX_COMM` only; past-day backfills verify all).
+    segment_scope: TfVerifySegmentScope,
 }
 
 /// Shared mutable run state across the two passes.
@@ -1883,14 +2056,19 @@ async fn run_tf_pass(p: PassParams<'_>, state: &mut RunState) -> PassStats {
         ..PassStats::default()
     };
     let day_start_nanos = ist_day_start_nanos(p.date);
-    let run_ts_nanos = deterministic_run_ts_nanos(day_start_nanos);
+    let run_ts_nanos = match p.segment_scope {
+        TfVerifySegmentScope::McxOnly => deterministic_mcx_run_ts_nanos(p.date, day_start_nanos),
+        TfVerifySegmentScope::All | TfVerifySegmentScope::ExcludeMcx => {
+            deterministic_run_ts_nanos(day_start_nanos)
+        }
+    };
 
     // D1 is excluded by design for BOTH feeds — counted once per pass so
     // the exclusion is visible, never silent.
     metrics::counter!("tv_tf_verify_excluded_total", "reason" => "d1").increment(1);
 
     // ── Discovery ──
-    let discovery_sql = select_instruments_sql(p.feed, day_start_nanos);
+    let discovery_sql = select_instruments_sql_for_scope(p.feed, day_start_nanos, p.segment_scope);
     let instruments = match http_get_text(p.client, p.exec_url, &discovery_sql).await {
         Ok(body) => match parse_instruments_dataset(&body, TF_VERIFY_DISCOVERY_ROW_LIMIT) {
             Ok((rows, truncated)) => {
@@ -1935,7 +2113,8 @@ async fn run_tf_pass(p: PassParams<'_>, state: &mut RunState) -> PassStats {
         // never NoData (Info). A failed count read degrades the pass
         // (which ALSO classifies Blind at zero compared) — never a silent
         // NoData on an unproven emptiness.
-        let count_sql = select_source_row_count_sql(p.feed, day_start_nanos);
+        let count_sql =
+            select_source_row_count_sql_for_scope(p.feed, day_start_nanos, p.segment_scope);
         match http_get_text(p.client, p.exec_url, &count_sql).await {
             Ok(body) => match parse_count_dataset(&body) {
                 Some(source_rows) if empty_candles_with_source_rows_is_blind(source_rows) => {
@@ -2029,12 +2208,15 @@ async fn run_tf_pass(p: PassParams<'_>, state: &mut RunState) -> PassStats {
             count_query_failure(&mut stats, "bad_segment");
             continue;
         }
-        // Wave 48 C3: during the 15:45 NSE pass, MCX_COMM is still live on its
-        // 09:00-anchored grid — skip it cleanly instead of firing false
-        // TF-VERIFY-01 pages on open/illiquid commodity contracts.
-        if p.exclude_mcx && is_mcx_segment_str(segment) {
-            metrics::counter!("tv_tf_verify_excluded_total", "reason" => "mcx_live_session")
-                .increment(1);
+        // Wave 48 C3 + Wave 49: Pass 1 (15:45 NSE) skips live MCX_COMM; Pass 2
+        // (post-MCX) verifies MCX_COMM only so NSE issues are never re-paged.
+        if !p.segment_scope.admits(segment) {
+            let reason = match p.segment_scope {
+                TfVerifySegmentScope::ExcludeMcx => "mcx_live_session",
+                TfVerifySegmentScope::McxOnly => "non_mcx_pass2",
+                TfVerifySegmentScope::All => "scope_excluded",
+            };
+            metrics::counter!("tv_tf_verify_excluded_total", "reason" => reason).increment(1);
             continue;
         }
         if p.always_on.contains(&(*sid, segment.clone())) {
@@ -2363,16 +2545,72 @@ fn emit_pass_degrade_signal(feed: &'static str, stats: &PassStats) {
 }
 
 /// The run's own audit row: what this run concluded about `date`. Pure.
-fn run_row(date: NaiveDate, status: RunStatus, stats: &PassStats) -> TfConsistencyRunRow {
+fn run_row_with_ts(
+    date: NaiveDate,
+    run_ts_ist_nanos: i64,
+    status: RunStatus,
+    stats: &PassStats,
+) -> TfConsistencyRunRow {
     let day_start = ist_day_start_nanos(date);
     TfConsistencyRunRow {
-        run_ts_ist_nanos: deterministic_run_ts_nanos(day_start),
+        run_ts_ist_nanos,
         trading_date_ist_nanos: day_start,
         feed: "dhan",
         status: status.as_str(),
         instruments: stats.instruments,
         buckets_compared: stats.buckets_compared,
         findings: stats.paging_findings(),
+    }
+}
+
+fn run_row(date: NaiveDate, status: RunStatus, stats: &PassStats) -> TfConsistencyRunRow {
+    let day_start = ist_day_start_nanos(date);
+    run_row_with_ts(date, deterministic_run_ts_nanos(day_start), status, stats)
+}
+
+fn build_verify_http_client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(TF_VERIFY_HTTP_TIMEOUT_SECS))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
+
+async fn blind_client_build_summary(
+    questdb_config: &QuestDbConfig,
+    dhan_date: NaiveDate,
+    run_ts_ist_nanos: i64,
+    err: reqwest::Error,
+) -> TfConsistencySummaryData {
+    let dhan_label = dhan_date.format("%Y-%m-%d").to_string();
+    metrics::counter!("tv_tf_verify_query_failures_total", "stage" => "client_build").increment(1);
+    error!(
+        code = ErrorCode::TfVerify02RunDegraded.code_str(),
+        stage = "client_build",
+        ?err,
+        "TF-VERIFY-02: HTTP client build failed — verification skipped (blind)"
+    );
+    metrics::counter!("tv_tf_verify_runs_total", "status" => RunStatus::Blind.as_str())
+        .increment(1);
+    let row = run_row_with_ts(
+        dhan_date,
+        run_ts_ist_nanos,
+        RunStatus::Blind,
+        &PassStats::default(),
+    );
+    crate::tf_consistency_run_row::persist_run_row(questdb_config, row).await;
+    TfConsistencySummaryData {
+        dhan_date_ist: dhan_label,
+        instruments: 0,
+        buckets_compared: 0,
+        mismatches: 0,
+        missing_tf_rows: 0,
+        no_coverage: 0,
+        off_grid: 0,
+        duplicates: 0,
+        degraded: true,
+        truncated: false,
+        status_label: RunStatus::Blind.as_str().to_string(),
+        top_detail: Vec::new(),
     }
 }
 
@@ -2390,54 +2628,70 @@ pub async fn run_tf_consistency(
         "http://{}:{}/exec",
         questdb_config.host, questdb_config.http_port
     );
-    let dhan_label = dhan_date.format("%Y-%m-%d").to_string();
-
-    let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(TF_VERIFY_HTTP_TIMEOUT_SECS))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    {
+    let day_start = ist_day_start_nanos(dhan_date);
+    let client = match build_verify_http_client() {
         Ok(c) => c,
         Err(err) => {
-            metrics::counter!("tv_tf_verify_query_failures_total", "stage" => "client_build")
-                .increment(1);
-            error!(
-                code = ErrorCode::TfVerify02RunDegraded.code_str(),
-                stage = "client_build",
-                ?err,
-                "TF-VERIFY-02: HTTP client build failed — verification skipped (blind)"
-            );
-            metrics::counter!("tv_tf_verify_runs_total", "status" => RunStatus::Blind.as_str())
-                .increment(1);
-            let row = run_row(dhan_date, RunStatus::Blind, &PassStats::default());
-            crate::tf_consistency_run_row::persist_run_row(questdb_config, row).await;
-            return TfConsistencySummaryData {
-                dhan_date_ist: dhan_label,
-                instruments: 0,
-                buckets_compared: 0,
-                mismatches: 0,
-                missing_tf_rows: 0,
-                no_coverage: 0,
-                off_grid: 0,
-                duplicates: 0,
-                degraded: true,
-                truncated: false,
-                status_label: RunStatus::Blind.as_str().to_string(),
-                top_detail: Vec::new(),
-            };
+            return blind_client_build_summary(
+                questdb_config,
+                dhan_date,
+                deterministic_run_ts_nanos(day_start),
+                err,
+            )
+            .await;
         }
     };
 
     // Plan item M3: read only once the candles are final (bounded wait), and
     // skip any bucket still unsealed at the read.
     let readiness = crate::tf_consistency_readiness::wait_for_sealed_candles(
-        &client,
-        &exec_url,
-        dhan_date,
-        ist_day_start_nanos(dhan_date),
+        &client, &exec_url, dhan_date, day_start,
     )
     .await;
     judge_candles(questdb_config, &client, dhan_date, readiness).await
+}
+
+/// Run the Pass-2 post-MCX timeframe-consistency verification for `dhan_date`
+/// (`MCX_COMM` only, waiting for the MCX close-seal readiness barrier so NSE
+/// issues from Pass 1 are never re-paged and 100% of MCX multi-TF candles are
+/// verified on regular trading days; Wave 49). Cold path, fail-soft.
+// TEST-EXEMPT: live-deps async orchestrator over the unit-tested pure MCX helpers; exercised against a loopback server in tests/wave49_mcx_pass2_and_evening_ops_tests.rs.
+pub async fn run_tf_consistency_mcx(
+    questdb_config: &QuestDbConfig,
+    dhan_date: NaiveDate,
+) -> TfConsistencySummaryData {
+    ensure_tf_consistency_audit_table(questdb_config).await;
+
+    let exec_url = format!(
+        "http://{}:{}/exec",
+        questdb_config.host, questdb_config.http_port
+    );
+    let day_start = ist_day_start_nanos(dhan_date);
+    let client = match build_verify_http_client() {
+        Ok(c) => c,
+        Err(err) => {
+            return blind_client_build_summary(
+                questdb_config,
+                dhan_date,
+                deterministic_mcx_run_ts_nanos(dhan_date, day_start),
+                err,
+            )
+            .await;
+        }
+    };
+
+    let readiness = crate::tf_consistency_readiness::wait_for_sealed_candles_mcx(
+        &client, &exec_url, dhan_date, day_start,
+    )
+    .await;
+    judge_candles_with_scope(
+        questdb_config,
+        &client,
+        dhan_date,
+        readiness,
+        TfVerifySegmentScope::McxOnly,
+    )
+    .await
 }
 
 /// Reads and judges `dhan_date`'s candles, given what the wait found. When
@@ -2448,6 +2702,24 @@ pub async fn judge_candles(
     client: &reqwest::Client,
     dhan_date: NaiveDate,
     readiness: crate::tf_consistency_readiness::TfReadiness,
+) -> TfConsistencySummaryData {
+    let (now_ist_date, now_ist_secs) = crate::tf_consistency_retry::ist_now();
+    let scope = if exclude_mcx_from_pass(dhan_date, now_ist_date, now_ist_secs) {
+        TfVerifySegmentScope::ExcludeMcx
+    } else {
+        TfVerifySegmentScope::All
+    };
+    judge_candles_with_scope(questdb_config, client, dhan_date, readiness, scope).await
+}
+
+/// Like [`judge_candles`] with an explicit [`TfVerifySegmentScope`] (Pass 1
+/// NSE uses `ExcludeMcx`/`All`; Pass 2 post-MCX uses `McxOnly`).
+pub async fn judge_candles_with_scope(
+    questdb_config: &QuestDbConfig,
+    client: &reqwest::Client,
+    dhan_date: NaiveDate,
+    readiness: crate::tf_consistency_readiness::TfReadiness,
+    segment_scope: TfVerifySegmentScope,
 ) -> TfConsistencySummaryData {
     let exec_url = format!(
         "http://{}:{}/exec",
@@ -2462,9 +2734,10 @@ pub async fn judge_candles(
         top_detail: Vec::new(),
     };
 
-    // ── Pass 1: Dhan verifies TODAY. Official closing prices still rewrite
-    // last bars after the close seal, so a value that differs is read twice.
-    let (now_ist_date, now_ist_secs) = crate::tf_consistency_retry::ist_now();
+    // ── Pass 1/2: Dhan verifies `dhan_date` for `segment_scope`. Official
+    // closing prices still rewrite last bars after the close seal, so a value
+    // that differs is read twice.
+    let (_, now_ist_secs) = crate::tf_consistency_retry::ist_now();
     let dhan_stats = run_tf_pass(
         PassParams {
             client,
@@ -2476,7 +2749,7 @@ pub async fn judge_candles(
             budget_secs: crate::tf_consistency_retry::read_budget_secs(now_ist_secs),
             sealed_through_secs_of_day: readiness.sealed_through_secs_of_day,
             unsettled: readiness.verdict.is_err(),
-            exclude_mcx: exclude_mcx_from_pass(dhan_date, now_ist_date, now_ist_secs),
+            segment_scope,
         },
         &mut state,
     )
@@ -2520,7 +2793,18 @@ pub async fn judge_candles(
     // flush fed into the per-pass classification above — so a failed
     // flush can never record status="pass" while the run reads degraded.
     metrics::counter!("tv_tf_verify_runs_total", "status" => dhan_status.as_str()).increment(1);
-    let row = run_row(dhan_date, dhan_status, &dhan_stats);
+    let day_start = ist_day_start_nanos(dhan_date);
+    let row = match segment_scope {
+        TfVerifySegmentScope::McxOnly => run_row_with_ts(
+            dhan_date,
+            deterministic_mcx_run_ts_nanos(dhan_date, day_start),
+            dhan_status,
+            &dhan_stats,
+        ),
+        TfVerifySegmentScope::All | TfVerifySegmentScope::ExcludeMcx => {
+            run_row(dhan_date, dhan_status, &dhan_stats)
+        }
+    };
     crate::tf_consistency_run_row::persist_run_row(questdb_config, row).await;
 
     let summary = TfConsistencySummaryData {
@@ -2540,6 +2824,7 @@ pub async fn judge_candles(
     info!(
         status = %summary.status_label,
         dhan_date = %summary.dhan_date_ist,
+        mcx_only = matches!(segment_scope, TfVerifySegmentScope::McxOnly),
         instruments = summary.instruments,
         buckets_compared = summary.buckets_compared,
         mismatches = summary.mismatches,
@@ -2625,6 +2910,9 @@ pub fn spawn_tf_consistency_tasks(
     let qcfg = config.questdb.clone();
     let calendar = std::sync::Arc::clone(trading_calendar);
     let previous_notifier = std::sync::Arc::clone(notifier);
+    let force_now_outer = std::env::var("TICKVAULT_TF_VERIFY_NOW")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     let inner: tokio::task::JoinHandle<Result<Option<(TfConsistencySummaryData, bool)>, String>> =
         tokio::spawn(async move {
             use chrono::{FixedOffset, TimeZone, Timelike, Utc};
@@ -2968,7 +3256,162 @@ pub fn spawn_tf_consistency_tasks(
             }
         }
     });
+    if !force_now_outer {
+        spawn_mcx_pass2_task(
+            config.questdb.clone(),
+            std::sync::Arc::clone(trading_calendar),
+            std::sync::Arc::clone(notifier),
+        );
+    }
     info!("tf_consistency: daily timeframe-consistency verifier spawned (process-global)");
+}
+
+/// Spawns Pass-2 post-MCX timeframe-consistency verification (`23:39` summer /
+/// `00:04 D+1` winter IST) on its own task so `MCX_COMM` candles are verified
+/// daily after MCX close without blocking or re-paging Pass 1's NSE/BSE run,
+/// and winter cross-midnight restarts (`00:04..00:35 D+1`) pick up `prev_day`
+/// whenever `tf-consistency-mcx-<prev_day>.marker` is absent (Wave 49).
+fn spawn_mcx_pass2_task(
+    qcfg: QuestDbConfig,
+    calendar: std::sync::Arc<TradingCalendar>,
+    notifier: std::sync::Arc<NotificationService>,
+) {
+    let mcx_notifier = std::sync::Arc::clone(&notifier);
+    let inner = tokio::spawn(async move {
+        let (now_date, now_secs) = crate::tf_consistency_retry::ist_now();
+        let plan = decide_mcx_tf_verify_plan(now_date, now_secs, &calendar);
+        for step in plan {
+            let target = step.target_date;
+            let (cur_date, cur_secs) = crate::tf_consistency_retry::ist_now();
+            let trigger = tf_verify_mcx_trigger_session_secs(target);
+            let elapsed_secs = if cur_date > target {
+                tickvault_common::session_window::session_secs_since_trading_day_midnight(cur_secs)
+            } else {
+                cur_secs
+            };
+            let wait_secs = u64::from(trigger.saturating_sub(elapsed_secs));
+            if wait_secs > 0 {
+                info!(
+                    %target,
+                    wait_secs,
+                    "tf_consistency_mcx: sleeping until post-MCX Pass-2 verification"
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
+            }
+            let already_done = tokio::task::spawn_blocking(move || {
+                crate::daily_task_marker::daily_marker_exists(
+                    TF_CONSISTENCY_MCX_MARKER_TASK,
+                    target,
+                )
+            })
+            .await
+            .unwrap_or(false);
+            if already_done {
+                let marker_path = crate::daily_task_marker::daily_marker_path(
+                    TF_CONSISTENCY_MCX_MARKER_TASK,
+                    target,
+                );
+                info!(
+                    marker_date = %target,
+                    marker_path = %marker_path.display(),
+                    is_catch_up = step.is_catch_up,
+                    "tf_consistency_mcx: post-MCX Pass-2 marker already present — skipping"
+                );
+                continue;
+            }
+            let mut attempts: u32 = 1;
+            let summary = loop {
+                let summary = run_tf_consistency_mcx(&qcfg, target).await;
+                let retry_wait = crate::tf_consistency_retry::next_attempt_in_secs(
+                    &summary.status_label,
+                    attempts,
+                    crate::tf_consistency_retry::ist_now().1,
+                );
+                let Some(retry_wait) = retry_wait else {
+                    break summary;
+                };
+                warn!(
+                    %target,
+                    status = %summary.status_label,
+                    attempts,
+                    retry_in_secs = retry_wait,
+                    "tf_consistency_mcx: Pass-2 check could not vouch for MCX — retrying"
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(u64::from(retry_wait))).await;
+                attempts = attempts.saturating_add(1);
+            };
+            let status_label = summary.status_label.clone();
+            if should_notify_mcx_pass2_summary(&status_label) {
+                notifier.notify(summary_event(summary));
+            } else {
+                info!(
+                    %target,
+                    status = %status_label,
+                    instruments = summary.instruments,
+                    buckets_compared = summary.buckets_compared,
+                    "tf_consistency_mcx: Pass-2 completed cleanly (log-only; no midnight page)"
+                );
+            }
+            if status_label == "pass" {
+                let write_res = tokio::task::spawn_blocking(move || {
+                    crate::daily_task_marker::try_write_daily_marker(
+                        TF_CONSISTENCY_MCX_MARKER_TASK,
+                        target,
+                    )
+                })
+                .await;
+                match write_res {
+                    Ok(Ok(crate::daily_task_marker::MarkerDurability::Durable)) => {}
+                    Ok(Ok(crate::daily_task_marker::MarkerDurability::RenamedNotDirSynced)) => {
+                        warn!(
+                            code = ErrorCode::TfVerify02RunDegraded.code_str(),
+                            source = "tf_mcx_marker_write_failed",
+                            %target,
+                            durability = "renamed_not_dir_synced",
+                            "tf_consistency_mcx: Pass-2 marker saved without folder sync"
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        warn!(
+                            code = ErrorCode::TfVerify02RunDegraded.code_str(),
+                            source = "tf_mcx_marker_write_failed",
+                            %target,
+                            ?err,
+                            "tf_consistency_mcx: Pass-2 marker could not be saved"
+                        );
+                    }
+                    Err(err) => {
+                        warn!(
+                            code = ErrorCode::TfVerify02RunDegraded.code_str(),
+                            source = "tf_mcx_marker_write_failed",
+                            %target,
+                            ?err,
+                            "tf_consistency_mcx: Pass-2 marker task join failed"
+                        );
+                    }
+                }
+            }
+        }
+    });
+    tokio::spawn(async move {
+        match inner.await {
+            Ok(()) => {}
+            Err(join_err) if join_err.is_panic() => {
+                error!(
+                    code = ErrorCode::TfVerify02RunDegraded.code_str(),
+                    stage = "mcx_pass2_panic",
+                    %join_err,
+                    "TF-VERIFY-02: the post-MCX Pass-2 timeframe-consistency task crashed"
+                );
+                mcx_notifier.notify(NotificationEvent::TfConsistencyAborted {
+                    detail: format!("the post-MCX Pass-2 timeframe check crashed: {join_err}"),
+                });
+            }
+            Err(_) => {
+                info!("tf_consistency_mcx: Pass-2 task cancelled during shutdown");
+            }
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -4543,5 +4986,66 @@ mod tests {
             !prod.contains("daily_task_marker::write_daily_marker("),
             "the unit-returning writer must not come back"
         );
+    }
+
+    #[test]
+    fn test_decide_mcx_tf_verify_plan_skips_weekend_full_day_budget_saturday() {
+        use tickvault_common::config::{MuhuratTradingEntry, TradingConfig};
+        use tickvault_common::special_days::{
+            SpecialDayEntry, SpecialDayKind, SpecialSessionsConfig,
+        };
+
+        let regular_fri = NaiveDate::from_ymd_opt(2026, 1, 30).expect("fri");
+        let budget_sat = NaiveDate::from_ymd_opt(2026, 1, 31).expect("sat");
+        let regular_sun = NaiveDate::from_ymd_opt(2026, 2, 1).expect("sun");
+
+        let trading = TradingConfig {
+            market_open_time: "09:15:00".to_owned(),
+            market_close_time: "15:30:00".to_owned(),
+            order_cutoff_time: "15:29:00".to_owned(),
+            data_collection_start: "09:00:00".to_owned(),
+            data_collection_end: "16:00:00".to_owned(),
+            timezone: "Asia/Kolkata".to_owned(),
+            max_orders_per_second: 10,
+            nse_holidays: Vec::new(),
+            muhurat_trading_dates: vec![MuhuratTradingEntry {
+                date: budget_sat.to_string(),
+                name: "Union Budget Saturday".to_owned(),
+                session_start_ist: "09:15".to_owned(),
+                session_end_ist: "15:30".to_owned(),
+            }],
+            nse_mock_trading_dates: Vec::new(),
+        };
+        let special = SpecialSessionsConfig {
+            days: vec![SpecialDayEntry {
+                date: budget_sat.to_string(),
+                kind: SpecialDayKind::FullDay,
+                circular: "NSE/BUDGET".to_owned(),
+                break_start_ist: String::new(),
+                break_end_ist: String::new(),
+            }],
+            ..SpecialSessionsConfig::default()
+        };
+        let cal = TradingCalendar::from_config(&trading)
+            .expect("calendar")
+            .with_special_days(&special)
+            .expect("special sessions");
+
+        assert!(cal.is_trading_day(budget_sat));
+        assert!(!cal.is_muhurat_trading_day(budget_sat));
+
+        // Daytime on Budget Saturday schedules NO Pass-2 MCX step.
+        assert!(decide_mcx_tf_verify_plan(budget_sat, 10 * 3600, &cal).is_empty());
+        // 00:10 IST on Budget Saturday catches up Friday's winter Pass 2 ONLY (never Saturday!).
+        assert_eq!(
+            decide_mcx_tf_verify_plan(budget_sat, 10 * 60, &cal),
+            vec![McxTfVerifyStep {
+                target_date: regular_fri,
+                sleep_secs: 0,
+                is_catch_up: true,
+            }]
+        );
+        // 00:10 IST on Sunday after Budget Saturday schedules NOTHING.
+        assert!(decide_mcx_tf_verify_plan(regular_sun, 10 * 60, &cal).is_empty());
     }
 }

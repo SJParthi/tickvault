@@ -234,10 +234,7 @@ impl FeedRuntimeState {
     // `start_dhan_lane` (boot-deploy follow exercises it).
     // TEST-EXEMPT: cross-crate test-constructor barrier (see comment above).
     pub fn set_live_token_manager(&self, manager: Arc<TokenManager>) {
-        match self.live_lane_token_manager.lock() {
-            Ok(mut slot) => *slot = Some(manager),
-            Err(poisoned) => *poisoned.into_inner() = Some(manager),
-        }
+        store_unpoisoned(&self.live_lane_token_manager, manager);
     }
 
     /// D2c (C4): the CURRENTLY-live lane-owned `TokenManager`, or `None` when no
@@ -247,10 +244,7 @@ impl FeedRuntimeState {
     /// held). Called on the periodic self-test/SLO cadence, never per-tick.
     #[must_use]
     pub fn live_token_manager(&self) -> Option<Arc<TokenManager>> {
-        match self.live_lane_token_manager.lock() {
-            Ok(slot) => slot.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
+        load_unpoisoned(&self.live_lane_token_manager)
     }
 
     /// Generic per-feed lane-running accessor (Feed::ALL-driven — the health
@@ -323,6 +317,20 @@ impl Default for FeedRuntimeState {
     /// `AppState::new_with_feed_runtime`.
     fn default() -> Self {
         Self::from_config(&FeedsConfig::default())
+    }
+}
+
+fn store_unpoisoned<T>(slot: &Mutex<Option<T>>, value: T) {
+    match slot.lock() {
+        Ok(mut guard) => *guard = Some(value),
+        Err(poisoned) => *poisoned.into_inner() = Some(value),
+    }
+}
+
+fn load_unpoisoned<T: Clone>(slot: &Mutex<Option<T>>) -> Option<T> {
+    match slot.lock() {
+        Ok(guard) => guard.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
     }
 }
 
@@ -576,5 +584,46 @@ mod tests {
         assert!(state.is_dhan_lane_running());
         state.set_dhan_lane_running(false);
         assert!(!state.is_dhan_lane_running());
+    }
+
+    #[test]
+    fn test_wave49_live_token_manager_poisoned_mutex_recovery_and_lane_running() {
+        // 1. Generic store_unpoisoned / load_unpoisoned round-trip on clean and poisoned mutex.
+        let slot: Arc<Mutex<Option<Arc<u32>>>> = Arc::new(Mutex::new(None));
+        assert!(load_unpoisoned(&slot).is_none());
+        store_unpoisoned(&slot, Arc::new(7));
+        assert_eq!(load_unpoisoned(&slot).as_deref(), Some(&7));
+
+        let poison_slot = Arc::clone(&slot);
+        let handle = std::thread::spawn(move || {
+            let _guard = poison_slot.lock().expect("lock");
+            panic!("poison slot mutex (test)");
+        });
+        assert!(handle.join().is_err());
+        assert_eq!(load_unpoisoned(&slot).as_deref(), Some(&7));
+        store_unpoisoned(&slot, Arc::new(9));
+        assert_eq!(load_unpoisoned(&slot).as_deref(), Some(&9));
+
+        // 2. FeedRuntimeState::live_token_manager() + Debug recover from a poisoned mutex.
+        let state = Arc::new(FeedRuntimeState::default());
+        let poison_state = Arc::clone(&state);
+        let handle = std::thread::spawn(move || {
+            let _guard = poison_state.live_lane_token_manager.lock().expect("lock");
+            panic!("poison live_lane_token_manager (test)");
+        });
+        assert!(handle.join().is_err());
+        assert!(state.live_token_manager().is_none());
+        let dbg = format!("{state:?}");
+        assert!(
+            dbg.contains("live_lane_token_manager_present: true"),
+            "poisoned mutex falls back conservatively to present=true in Debug; got: {dbg}"
+        );
+
+        // 3. Generic lane_running(Feed) matches Dhan and Truedata flags.
+        assert!(!state.lane_running(Feed::Dhan));
+        assert!(!state.lane_running(Feed::Truedata));
+        state.set_dhan_lane_running(true);
+        assert!(state.lane_running(Feed::Dhan));
+        assert!(!state.lane_running(Feed::Truedata));
     }
 }

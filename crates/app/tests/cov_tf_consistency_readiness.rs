@@ -210,3 +210,88 @@ async fn test_tf_consistency_readiness_wait_floor_at_last_second_of_day_is_insid
     assert_eq!(r.sealed_through_secs_of_day, None);
     assert_eq!(r.verdict, Ok(()));
 }
+
+#[tokio::test]
+async fn test_wait_for_sealed_candles_mcx_enforces_mcx_target_and_cross_midnight_floor() {
+    use tickvault_app::tf_consistency_readiness::{
+        TF_VERIFY_MCX_SEALED_TARGET_SECS_OF_DAY_IST, wait_for_sealed_candles_mcx,
+    };
+
+    let _g = SERIAL.lock().await;
+    init_tracing();
+    let client = reqwest::Client::new();
+
+    // Past date returns no_floor immediately.
+    let past = NaiveDate::from_ymd_opt(2025, 6, 2).expect("past");
+    let r =
+        wait_for_sealed_candles_mcx(&client, "http://127.0.0.1:1/exec", past, day_start_nanos())
+            .await;
+    assert_eq!(
+        r,
+        TfReadiness {
+            sealed_through_secs_of_day: None,
+            verdict: Ok(()),
+        }
+    );
+
+    // On today with an NSE-only 16:45 floor (60_300), Pass-2 MCX rejects as NotSealed.
+    let nse_floor = u32::try_from(DAY_START_FOLD_SECS + 60_300).expect("fits");
+    CATCHUP_PROGRESS.publish(nse_floor, 1_000);
+    let r = loop {
+        let before = today_ist();
+        let res = wait_for_sealed_candles_mcx(
+            &client,
+            "http://127.0.0.1:1/exec",
+            before,
+            day_start_nanos(),
+        )
+        .await;
+        if today_ist() == before {
+            break res;
+        }
+    };
+    assert_eq!(r.sealed_through_secs_of_day, Some(60_300));
+    assert_eq!(r.verdict, Err(TfNotReady::NotSealed));
+
+    // With MCX close-seal floor (86_400), sealed barrier passes -> SealsPending.
+    let mcx_floor =
+        u32::try_from(DAY_START_FOLD_SECS + TF_VERIFY_MCX_SEALED_TARGET_SECS_OF_DAY_IST)
+            .expect("fits");
+    CATCHUP_PROGRESS.publish(mcx_floor, 1_000);
+    let r = loop {
+        let before = today_ist();
+        let res = wait_for_sealed_candles_mcx(
+            &client,
+            "http://127.0.0.1:1/exec",
+            before,
+            day_start_nanos(),
+        )
+        .await;
+        if today_ist() == before {
+            break res;
+        }
+    };
+    assert_eq!(r.sealed_through_secs_of_day, Some(86_400));
+    assert_eq!(r.verdict, Err(TfNotReady::SealsPending));
+
+    // Overnight D+1 floor (86_405 = 00:00:05 D+1) clamps to 86_400 and still
+    // enforces drain/spill barriers instead of bypassing as "another day".
+    let overnight_floor = u32::try_from(DAY_START_FOLD_SECS + 86_405).expect("fits");
+    CATCHUP_PROGRESS.publish(overnight_floor, 1_000);
+    let r = loop {
+        let before = today_ist();
+        let res = wait_for_sealed_candles_mcx(
+            &client,
+            "http://127.0.0.1:1/exec",
+            before,
+            day_start_nanos(),
+        )
+        .await;
+        if today_ist() == before {
+            break res;
+        }
+    };
+    CATCHUP_PROGRESS.publish(0, 0);
+    assert_eq!(r.sealed_through_secs_of_day, Some(86_400));
+    assert_eq!(r.verdict, Err(TfNotReady::SealsPending));
+}

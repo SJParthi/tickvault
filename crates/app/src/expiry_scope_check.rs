@@ -2372,20 +2372,32 @@ async fn run_one_check(
     day_ist_nanos: i64,
     now_utc_nanos: &(impl Fn() -> i64 + Sync),
 ) {
+    run_one_check_for_pass(questdb, day, day_ist_nanos, now_utc_nanos, false).await;
+}
+
+async fn run_one_check_for_pass(
+    questdb: &QuestDbConfig,
+    day: NaiveDate,
+    day_ist_nanos: i64,
+    now_utc_nanos: &(impl Fn() -> i64 + Sync),
+    is_post_mcx: bool,
+) {
     let today_ymd = ymd_of(day);
     // The same three barriers the 1-minute cross-check waits for: today's
-    // candles sealed, drained and applied. The read runs either way (a
-    // violation found is real); a live side that is not final is never
-    // `clean`.
+    // candles sealed, drained and applied. Pass 2 (`is_post_mcx = true`) waits
+    // for the MCX close seal rather than NSE's 15:45/15:49 floor. The read
+    // runs either way (a violation found is real); a live side that is not
+    // final is never `clean`.
     // The wait reads this task's clock too (B3 review, 2026-11-13), so its
     // sleep to the live-final instant follows an injected clock in tests.
     let now_unix_secs = || now_utc_nanos().div_euclid(NANOS_PER_SEC);
-    let readiness = crate::dhan_live_crossverify_boot::live_side_readiness_with_clock(
+    let readiness = crate::dhan_live_crossverify_boot::live_side_readiness_with_clock_for_pass(
         &format!("http://{}:{}/exec", questdb.host, questdb.http_port),
         day,
         day_ist_nanos.saturating_sub(day_ist_nanos.rem_euclid(NANOS_PER_DAY)),
         tokio::time::Instant::now() + Duration::from_secs(EXPIRY_SCOPE_READINESS_WAIT_SECS),
         &now_unix_secs,
+        is_post_mcx,
     )
     .await;
     let live_not_final = readiness_reason(readiness);
@@ -2575,10 +2587,22 @@ async fn persist(questdb: &QuestDbConfig, row: &ExpiryScopeRow) {
     }
 }
 
+/// Whether `day` is a weekday regular trading day eligible for the Pass-2
+/// post-MCX Choice B expiry-scope check: excludes holidays, Muhurat sessions,
+/// and weekend `SpecialDayKind::FullDay` sessions (e.g., Union Budget
+/// Saturday, when US COMEX/NYMEX is closed so MCX evening does not run).
+/// Pure, O(1).
+#[must_use]
+pub fn should_run_post_mcx_expiry_scope_check(calendar: &TradingCalendar, day: NaiveDate) -> bool {
+    calendar.is_trading_day(day)
+        && !calendar.is_muhurat_trading_day(day)
+        && !matches!(day.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun)
+}
+
 /// Runs the post-MCX Choice B expiry-scope and contract-clock audit when a
-/// process boots between `00:00` and `07:30 IST` on `D+1` after a regular
-/// trading day `D` (Wave 47, RT3-M3), ensuring winter `00:04 D+1` checks still
-/// run after a midnight restart.
+/// process boots between `00:00` and `07:30 IST` on `D+1` after a weekday
+/// regular trading day `D` (Wave 47, RT3-M3), ensuring winter `00:04 D+1`
+/// checks still run after a midnight restart.
 async fn run_boot_post_mcx_check_if_due(
     questdb: &QuestDbConfig,
     calendar: &TradingCalendar,
@@ -2593,7 +2617,7 @@ async fn run_boot_post_mcx_check_if_due(
         return;
     };
     let prev = tickvault_common::session_window::archive_session_day(today, secs_today);
-    if prev == today || !calendar.is_trading_day(prev) {
+    if prev == today || !should_run_post_mcx_expiry_scope_check(calendar, prev) {
         return;
     }
     let session_secs =
@@ -2603,13 +2627,13 @@ async fn run_boot_post_mcx_check_if_due(
     let prev_midnight_ist_nanos = prev.and_hms_opt(0, 0, 0).map_or(0, |dt| {
         dt.and_utc().timestamp().saturating_mul(NANOS_PER_SEC)
     });
-    run_one_check(questdb, prev, prev_midnight_ist_nanos, now_utc_nanos).await;
+    run_one_check_for_pass(questdb, prev, prev_midnight_ist_nanos, now_utc_nanos, true).await;
 }
 
 /// Runs a second expiry-scope and contract-clock audit after MCX Choice B
-/// persist ends (`23:39` summer / `00:04 D+1` winter session-secs) on regular
-/// trading days so evening-only MCX candles and MCX closing times are audited
-/// live in production (Wave 47, RT3-M3).
+/// persist ends (`23:39` summer / `00:04 D+1` winter session-secs) on weekday
+/// regular trading days so evening-only MCX candles and MCX closing times are
+/// audited live in production (Wave 47, RT3-M3).
 async fn run_post_mcx_check_if_trading(
     questdb: &QuestDbConfig,
     calendar: &TradingCalendar,
@@ -2617,7 +2641,7 @@ async fn run_post_mcx_check_if_trading(
     day_ist_nanos: i64,
     now_utc_nanos: &(impl Fn() -> i64 + Sync),
 ) {
-    if !calendar.is_trading_day(day) {
+    if !should_run_post_mcx_expiry_scope_check(calendar, day) {
         return;
     }
     let cur_ist = now_utc_nanos().saturating_add(IST_UTC_OFFSET_NANOS);
@@ -2631,7 +2655,7 @@ async fn run_post_mcx_check_if_trading(
     .unwrap_or(u32::MAX);
     let wait = secs_until_post_mcx_expiry_scope_check(day, elapsed_secs);
     tokio::time::sleep(Duration::from_secs(wait)).await;
-    run_one_check(questdb, day, day_ist_nanos, now_utc_nanos).await;
+    run_one_check_for_pass(questdb, day, day_ist_nanos, now_utc_nanos, true).await;
 }
 
 #[cfg(test)]
@@ -2767,5 +2791,72 @@ mod wave47_rt3_tests {
             secs_until_post_mcx_expiry_scope_check(winter, 86_400 + 5 * 60),
             0
         );
+    }
+
+    #[test]
+    fn test_should_run_post_mcx_expiry_scope_check_skips_weekend_full_day() {
+        use tickvault_common::config::{MuhuratTradingEntry, NseHolidayEntry, TradingConfig};
+        use tickvault_common::special_days::{
+            SpecialDayEntry, SpecialDayKind, SpecialSessionsConfig,
+        };
+
+        let regular_fri = NaiveDate::from_ymd_opt(2026, 1, 30).expect("fri");
+        let budget_sat = NaiveDate::from_ymd_opt(2026, 1, 31).expect("sat");
+        let budget_sun = NaiveDate::from_ymd_opt(2026, 2, 1).expect("sun");
+        let holiday_mon = NaiveDate::from_ymd_opt(2026, 1, 26).expect("holiday");
+        let muhurat_thu = NaiveDate::from_ymd_opt(2026, 11, 12).expect("muhurat");
+
+        let trading = TradingConfig {
+            market_open_time: "09:15:00".to_owned(),
+            market_close_time: "15:30:00".to_owned(),
+            order_cutoff_time: "15:29:00".to_owned(),
+            data_collection_start: "09:00:00".to_owned(),
+            data_collection_end: "16:00:00".to_owned(),
+            timezone: "Asia/Kolkata".to_owned(),
+            max_orders_per_second: 10,
+            nse_holidays: vec![NseHolidayEntry {
+                date: holiday_mon.to_string(),
+                name: "Republic Day".to_owned(),
+            }],
+            muhurat_trading_dates: vec![
+                MuhuratTradingEntry {
+                    date: budget_sat.to_string(),
+                    name: "Union Budget Saturday".to_owned(),
+                    session_start_ist: "09:15".to_owned(),
+                    session_end_ist: "15:30".to_owned(),
+                },
+                MuhuratTradingEntry {
+                    date: muhurat_thu.to_string(),
+                    name: "Muhurat".to_owned(),
+                    ..Default::default()
+                },
+            ],
+            nse_mock_trading_dates: Vec::new(),
+        };
+        let special = SpecialSessionsConfig {
+            days: vec![SpecialDayEntry {
+                date: budget_sat.to_string(),
+                kind: SpecialDayKind::FullDay,
+                circular: "NSE/BUDGET".to_owned(),
+                break_start_ist: String::new(),
+                break_end_ist: String::new(),
+            }],
+            ..SpecialSessionsConfig::default()
+        };
+        let cal = TradingCalendar::from_config(&trading)
+            .expect("base calendar")
+            .with_special_days(&special)
+            .expect("special sessions");
+
+        assert!(cal.is_trading_day(budget_sat));
+        assert!(!cal.is_muhurat_trading_day(budget_sat));
+        assert!(should_run_post_mcx_expiry_scope_check(&cal, regular_fri));
+        assert!(
+            !should_run_post_mcx_expiry_scope_check(&cal, budget_sat),
+            "weekend FullDay (Union Budget Saturday) has no MCX evening session"
+        );
+        assert!(!should_run_post_mcx_expiry_scope_check(&cal, budget_sun));
+        assert!(!should_run_post_mcx_expiry_scope_check(&cal, holiday_mon));
+        assert!(!should_run_post_mcx_expiry_scope_check(&cal, muhurat_thu));
     }
 }

@@ -161,12 +161,14 @@ fn test_order_runtime_fix_f_distinguishes_never_any_mark() {
 
 #[test]
 fn test_order_runtime_abnormal_mid_session_death_arm_is_coded() {
-    // MED-1 (2026-07-18): the disarm arm's THIRD case — marks flowed and
-    // the channel closed BEFORE the 15:30 IST close boundary — must stay a
-    // coded OMS-GAP-02 error! + a static counter. Scan the None-arm window
-    // (from `let Some(first) = mark else` forward) of the comment-stripped
-    // production region so the lagged-receiver arm's own OmsGapReconciliation
-    // emit can never vacuously satisfy the needle.
+    // MED-1 (2026-07-18) + Wave 49: the disarm arm's THIRD case — marks flowed
+    // and the channel closed BEFORE Choice B MCX persist end
+    // (`mcx_persist_end_secs_of_day_ist`, covering NSE 15:30 through MCX
+    // 23:34/23:59 IST) — must stay a coded OMS-GAP-02 error! + a static
+    // counter. Scan the None-arm window (from `let Some(first) = mark else`
+    // forward) of the comment-stripped production region so the lagged-receiver
+    // arm's own OmsGapReconciliation emit can never vacuously satisfy the
+    // needle.
     let src = app_src("src/order_runtime.rs");
     let prod = strip_line_comments(production_region(&src));
     let at = prod
@@ -177,7 +179,7 @@ fn test_order_runtime_abnormal_mid_session_death_arm_is_coded() {
         "OmsGapReconciliation.code_str()",
         "tv_order_runtime_mark_producer_lost_total",
         "mark channel closed MID-SESSION after",
-        "TICK_PERSIST_END_SECS_OF_DAY_IST",
+        "mark_channel_close_is_mid_session(",
     ] {
         assert!(
             window.contains(needle),
@@ -187,6 +189,15 @@ fn test_order_runtime_abnormal_mid_session_death_arm_is_coded() {
              would freeze paper fills + P&L marks silently)"
         );
     }
+    let helper_at = prod
+        .find("fn mark_channel_close_is_mid_session(")
+        .expect("order_runtime.rs lost mark_channel_close_is_mid_session");
+    let helper_window = &prod[helper_at..(helper_at + 1_000).min(prod.len())];
+    assert!(
+        helper_window.contains("mcx_persist_end_secs_of_day_ist"),
+        "mark_channel_close_is_mid_session lost `mcx_persist_end_secs_of_day_ist` \
+         — evening MCX mark-producer deaths would silently stop firing OMS-GAP-02"
+    );
 }
 
 #[test]

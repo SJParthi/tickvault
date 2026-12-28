@@ -203,7 +203,14 @@ fn status_text(s: &Snapshot, runtime: Option<RuntimeReport>, now_ist_ns: i64) ->
 /// The status half of an answer. Off the runtime workers: the read may wait
 /// for a save.
 async fn status_json(control: &'static OwnerControl) -> Option<Value> {
-    let read = tokio::task::spawn_blocking(move || control.snapshot());
+    status_json_with(control, |c| c.snapshot()).await
+}
+
+async fn status_json_with(
+    control: &'static OwnerControl,
+    read_snapshot: impl FnOnce(&'static OwnerControl) -> Snapshot + Send + 'static,
+) -> Option<Value> {
+    let read = tokio::task::spawn_blocking(move || read_snapshot(control));
     let snap = tokio::time::timeout(Duration::from_secs(APPLY_WAIT_SECS), read)
         .await
         .ok()?
@@ -322,10 +329,31 @@ async fn answer(
     req: TradingControlRequest,
     audit: impl FnOnce(OwnerActionNote) + Send + 'static,
 ) -> (StatusCode, Value) {
+    answer_with_ops(
+        control,
+        op,
+        req,
+        audit,
+        |c| c.snapshot(),
+        |c, action, req_id, now| c.apply(action, req_id, now),
+    )
+    .await
+}
+
+async fn answer_with_ops(
+    control: &'static OwnerControl,
+    op: &str,
+    req: TradingControlRequest,
+    audit: impl FnOnce(OwnerActionNote) + Send + 'static,
+    read_snapshot: impl FnOnce(&'static OwnerControl) -> Snapshot + Send + 'static,
+    apply_op: impl FnOnce(&'static OwnerControl, &Action, &str, i64) -> Result<Applied, Refusal>
+    + Send
+    + 'static,
+) -> (StatusCode, Value) {
     let action = match asked(op, &req) {
         Ok(Asked::Press(a)) => a,
         Ok(Asked::Status) => {
-            return match status_json(control).await {
+            return match status_json_with(control, read_snapshot).await {
                 Some(s) => (
                     StatusCode::OK,
                     json!({"ok": true, "action": "status", "confirmed": true,
@@ -347,7 +375,7 @@ async fn answer(
     let pressed = action.clone();
     let work = tokio::task::spawn_blocking(move || {
         let now = now_ist_nanos();
-        let result = control.apply(&pressed, &req.request_id, now);
+        let result = apply_op(control, &pressed, &req.request_id, now);
         // Here, so a press that outlives this request still leaves its row.
         // Switched off, a press can do nothing and leaves none.
         if result != Err(Refusal::SwitchedOff) {
@@ -411,3 +439,145 @@ pub async fn trading_control(
 #[cfg(test)]
 #[path = "trading_control_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wave49_tests {
+    use super::*;
+
+    fn loaded_control(tag: &str) -> (&'static OwnerControl, std::path::PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("tv-owner-api-w49-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let c: &'static OwnerControl = Box::leak(Box::new(OwnerControl::new()));
+        c.load(&dir.join("s.json"), now_ist_nanos());
+        (c, dir)
+    }
+
+    #[tokio::test]
+    async fn test_wave49_status_json_serializes_runtime_halt_other_and_invalid_action_400() {
+        let (c, dir) = loaded_control("halt-other");
+        c.note_runtime(RuntimeReport {
+            at_ist_ns: now_ist_nanos(),
+            seq: 1,
+            halt: RuntimeHalt::Other,
+            loss_limit_broken: true,
+            open_positions: 3,
+        });
+        let (code, body) = answer(c, "status", TradingControlRequest::default(), |_| {}).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["status"]["engine"]["halt"], json!("other"));
+        assert_eq!(body["status"]["engine"]["loss_limit_broken"], json!(true));
+        assert_eq!(body["status"]["engine"]["open_positions"], json!(3));
+
+        // Unknown action returns 400 Bad Request without calling apply.
+        let (bad_code, bad_body) =
+            answer(c, "bogus-op", TradingControlRequest::default(), |_| {}).await;
+        assert_eq!(bad_code, StatusCode::BAD_REQUEST);
+        assert_eq!(bad_body["ok"], json!(false));
+        assert_eq!(bad_body["action"], json!("invalid"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_wave49_status_and_apply_timeouts_return_503_with_truthful_messages() {
+        let (c, dir) = loaded_control("timeouts");
+        tokio::time::pause();
+
+        // 1. Status snapshot timeout -> 503 Service Unavailable.
+        let (status_tx, status_rx) = std::sync::mpsc::channel::<()>();
+        let status_task = tokio::spawn(async move {
+            answer_with_ops(
+                c,
+                "status",
+                TradingControlRequest::default(),
+                |_| {},
+                move |ctrl| {
+                    let _ = status_rx.recv();
+                    ctrl.snapshot()
+                },
+                |ctrl, action, id, now| ctrl.apply(action, id, now),
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(APPLY_WAIT_SECS + 1)).await;
+        let (code, body) = status_task.await.expect("status task must join");
+        drop(status_tx);
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["action"], json!("status"));
+        assert_eq!(
+            body["message"],
+            json!("UNKNOWN: the app did not answer in time.")
+        );
+
+        // 2. Apply timeout while NOT stopped (`stopped == false`) -> 503.
+        assert!(!c.is_stopped());
+        let (unstopped_tx, unstopped_rx) = std::sync::mpsc::channel::<()>();
+        let req_unstopped = TradingControlRequest {
+            request_id: "w49-unstopped".to_owned(),
+            recipe: "toy".to_owned(),
+            ..Default::default()
+        };
+        let unstopped_task = tokio::spawn(async move {
+            answer_with_ops(
+                c,
+                "pause",
+                req_unstopped,
+                |_| {},
+                |ctrl| ctrl.snapshot(),
+                move |ctrl, action, id, now| {
+                    let _ = unstopped_rx.recv();
+                    ctrl.apply(action, id, now)
+                },
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(APPLY_WAIT_SECS + 1)).await;
+        let (code, body) = unstopped_task.await.expect("unstopped task must join");
+        drop(unstopped_tx);
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["action"], json!("pause"));
+        assert_eq!(
+            body["message"],
+            json!("UNKNOWN: the app did not finish in time. Press Check.")
+        );
+
+        // 3. Apply timeout AFTER stop gate closed (`stopped == true`) -> 503.
+        let _ = c.apply(&Action::Stop, "w49-prestop", now_ist_nanos());
+        assert!(c.is_stopped());
+        let (stopped_tx, stopped_rx) = std::sync::mpsc::channel::<()>();
+        let req_stopped = TradingControlRequest {
+            request_id: "w49-stopped-timeout".to_owned(),
+            ..Default::default()
+        };
+        let stopped_task = tokio::spawn(async move {
+            answer_with_ops(
+                c,
+                "stop",
+                req_stopped,
+                |_| {},
+                |ctrl| ctrl.snapshot(),
+                move |ctrl, action, id, now| {
+                    let _ = stopped_rx.recv();
+                    ctrl.apply(action, id, now)
+                },
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(APPLY_WAIT_SECS + 1)).await;
+        let (code, body) = stopped_task.await.expect("stopped task must join");
+        drop(stopped_tx);
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["action"], json!("stop"));
+        assert_eq!(
+            body["message"],
+            json!(
+                "UNKNOWN: new practice trades are refused now, but the press is not saved yet. \
+                 Press Check."
+            )
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

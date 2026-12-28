@@ -14,7 +14,9 @@
 //! 1. a bar exists for exactly the buckets a usable price landed in, once each;
 //! 2. its open is the first usable price, its high and low the largest and
 //!    smallest, its close a price of its latest second, its tick count the
-//!    number of them;
+//!    number of counted trades — exact repeat quotes (identical
+//!    `(exchange_timestamp, volume, widened_price)` with unchanged session
+//!    extremes) refresh the quote without incrementing `tick_count`;
 //! 3. the volumes of one timeframe's bars add up to what traded since the first
 //!    usable tick, plus that tick's own day volume when it lies in the
 //!    session's first bar (which is the only bar that can hold all of it).
@@ -73,17 +75,41 @@ fuzz_target!(|data: &[u8]| {
     let ticks = ticks(data);
     let mut fold = MultiTfAggregator::new(FeedStrategy::default());
     let mut bars: Vec<(TfIndex, LiveCandleState)> = Vec::new();
+    let mut prev_trade: Option<(u32, u32, u64)> = None;
+    let mut usable: Vec<&ParsedTick> = Vec::with_capacity(ticks.len());
     for tick in &ticks {
-        fold.consume_tick(
+        let stats = fold.consume_tick(
             Feed::Dhan,
             tick,
             Some(u64::from(tick.volume)),
             |_, _, _, tf, bar| bars.push((tf, bar)),
         );
+        let sane = tick_price_is_sane(tick);
+        assert_eq!(
+            stats.folded(),
+            sane,
+            "folded() must match tick_price_is_sane"
+        );
+        let key = sane.then(|| {
+            (
+                tick.exchange_timestamp,
+                tick.volume,
+                f32_to_f64_clean(tick.last_traded_price).to_bits(),
+            )
+        });
+        let expected_repeat = key.is_some() && prev_trade == key;
+        assert_eq!(
+            stats.repeat_quote, expected_repeat,
+            "repeat_quote mismatch for tick {tick:?}"
+        );
+        if let Some(k) = key
+            && !expected_repeat
+        {
+            prev_trade = Some(k);
+            usable.push(tick);
+        }
     }
     fold.force_seal_all(|_, _, _, tf, bar| bars.push((tf, bar)));
-
-    let usable: Vec<&ParsedTick> = ticks.iter().filter(|t| tick_price_is_sane(t)).collect();
     for tf in TfIndex::ALL {
         let mut expected: BTreeMap<u32, Vec<&ParsedTick>> = BTreeMap::new();
         for tick in &usable {

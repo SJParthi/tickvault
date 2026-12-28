@@ -86,7 +86,12 @@ use std::sync::{Arc, OnceLock};
 pub mod cas;
 mod catchup_stop;
 mod decode_day;
-pub use catchup_stop::{boot_replay_intent_for_dir, should_enter_wal_replay_or_catchup};
+mod drain_metrics;
+pub use catchup_stop::{
+    boot_replay_intent_for_dir, replay_gate_wait_secs, replay_gate_wait_secs_on,
+    should_enter_wal_replay_or_catchup, wal_catchup_budget_secs_on,
+};
+pub use drain_metrics::trading_session_day_number_at;
 // M2 (2026-10-26): a catch-up round settled segment by segment.
 mod replay_chunks;
 // Item 45a (2026-09-29): the after-close pass that writes back order-book rows
@@ -117,6 +122,7 @@ pub mod close_seal;
 mod dialed_centres;
 pub mod frame_ring_spin;
 mod replay_pace;
+pub use replay_pace::wal_replay_pace_until_on;
 pub mod topup_slots;
 // 2026-11-17: the 30 s silence arm's per-report tally.
 mod inline_depth_sample;
@@ -132,6 +138,7 @@ mod ltt_feed;
 pub mod feed_time_page;
 mod wire_drift;
 mod withheld_bars; // 2026-12-24: the bars a mid-day start held back, logged. // 2026-12-24: names odd length stamps and the frames an unknown code cut.
+pub use withheld_bars::withheld_bars_day_total_after_secs_on;
 
 // Quote 63: the one-off past-day refold behind `tickvault day-repair`.
 pub(crate) mod day_rebuild;
@@ -2303,6 +2310,10 @@ impl LiveIngest {
     /// and the detector index never realloc mid-session.
     #[must_use]
     pub fn new(writer: TickWriter, capacity: usize) -> Self {
+        Self::new_for_session_day(writer, capacity, ist_day_number_now())
+    }
+
+    fn new_for_session_day(writer: TickWriter, capacity: usize, spot_trading_day: i64) -> Self {
         Self {
             replay_gate: tickvault_storage::ilp_table_gate::live_tables_writable,
             // OFF unless explicitly enabled — see `with_inline_depth`.
@@ -2321,7 +2332,9 @@ impl LiveIngest {
             // Created HERE rather than passed in, so one drain can never end
             // up writing a store a different reader is holding. Boot clones
             // the `Arc` straight back out for the attach tasks.
-            spot_prices: std::sync::Arc::new(crate::spot_price_store::SpotPriceStore::new()),
+            spot_prices: Arc::new(crate::spot_price_store::SpotPriceStore::for_trading_day(
+                spot_trading_day,
+            )),
             backup: crate::main_feed_backup::BackupDedup::new(),
             copy_decisions: tickvault_storage::copy_decisions::CopyDecisionLog::off(),
             replay_backup: None,
@@ -4012,7 +4025,8 @@ impl LiveIngest {
         // For an index that gapped overnight that is a window several strikes
         // off the money, arrived at through entirely plausible-looking numbers,
         // with nothing in any log to say the price was stale.
-        self.spot_prices.reset_daily();
+        self.spot_prices
+            .reset_for_trading_day(drain_metrics::trading_session_day_number_now());
         // Wave 47 RT2-F6: clear yesterday's MCX FUTCOM security IDs on IST
         // midnight rollover so expired Day-T contracts never bleed into Day T+1.
         set_mcx_futcom_spot_ids(&[]);
@@ -4377,7 +4391,7 @@ impl LiveIngest {
                 current &= !bit;
                 continue;
             }
-            metrics::counter!(DEAD_CLASS_METRIC, "segment" => segment.as_str()).increment(1);
+            drain_metrics::inc_dead_class(index, segment);
             error!(
                 code = ErrorCode::RiskGapTickGap.code_str(),
                 segment = segment.as_str(),
@@ -4391,7 +4405,7 @@ impl LiveIngest {
             );
         }
 
-        metrics::gauge!(DEAD_CLASSES_GAUGE).set(dead_now as f64);
+        drain_metrics::set_dead_classes(dead_now as f64);
         self.dead_class_latch.store(current, Ordering::Relaxed);
     }
 
@@ -4404,7 +4418,7 @@ impl LiveIngest {
     /// 09:15 as "already reported this episode" — the report would be lost
     /// exactly when it became true.
     fn stand_down_dead_class_report(&self) {
-        metrics::gauge!(DEAD_CLASSES_GAUGE).set(0.0);
+        drain_metrics::set_dead_classes(0.0);
         self.dead_class_latch.store(0, Ordering::Relaxed);
         // The grace counters go with the latch, for the same reason: dead
         // sweeps accumulated before the bell are not evidence about the
@@ -4699,6 +4713,7 @@ impl LiveIngest {
         )
     }
 
+    #[allow(dead_code)] // APPROVED: called directly by close_seal_tests and seed_step_tests
     fn catch_up_cutoff(&self) -> u32 {
         self.catch_up_cutoffs().0
     }
@@ -4715,8 +4730,7 @@ impl LiveIngest {
     /// counted. Restarting would let a drain with little idle time revisit
     /// the first slots forever and never reach the last ones.
     pub fn begin_catch_up_seal(&mut self) {
-        let cutoff_non_mcx = self.catch_up_cutoff();
-        let (_, cutoff_mcx) = self.catch_up_cutoffs();
+        let (cutoff_non_mcx, cutoff_mcx) = self.catch_up_cutoffs();
         let floor = cutoff_non_mcx.max(cutoff_mcx);
         if floor == 0 {
             return;
@@ -5621,29 +5635,8 @@ pub const WAL_CATCHUP_IN_SESSION_COUNTER: &str = "tv_dhan_wal_catchup_in_session
 /// ends it within the in-session budget, as an in-session boot does. The
 /// round already running when the clock expires still finishes.
 #[must_use]
-pub const fn wal_catchup_budget_secs(ist_secs_of_day: u64) -> u64 {
-    let start = tickvault_common::constants::TICK_PERSIST_START_SECS_OF_DAY_IST as u64;
-    let end = TICK_PERSIST_END_SECS_OF_DAY_IST as u64;
-    if ist_secs_of_day >= start && ist_secs_of_day < end {
-        WAL_CATCHUP_IN_SESSION_BUDGET_SECS
-    } else if ist_secs_of_day < start {
-        // 45c: stop by 08:58, not 09:00 + the in-session budget. Never below
-        // the in-session budget, so a boot just before the line is treated
-        // like one just after it rather than given a few seconds.
-        let until_stop = WAL_CATCHUP_PREOPEN_STOP_SECS_OF_DAY_IST.saturating_sub(ist_secs_of_day);
-        let capped = if until_stop < WAL_CATCHUP_BUDGET_SECS {
-            until_stop
-        } else {
-            WAL_CATCHUP_BUDGET_SECS
-        };
-        if capped < WAL_CATCHUP_IN_SESSION_BUDGET_SECS {
-            WAL_CATCHUP_IN_SESSION_BUDGET_SECS
-        } else {
-            capped
-        }
-    } else {
-        WAL_CATCHUP_BUDGET_SECS
-    }
+pub fn wal_catchup_budget_secs(ist_secs_of_day: u64) -> u64 {
+    catchup_stop::wal_catchup_budget_secs_now(ist_secs_of_day)
 }
 
 /// Hard round cap for the same drain, independent of the clock.
@@ -8099,7 +8092,7 @@ async fn run_frame_drain(
                 // "bounded by the deploy schedule, not by the code" as
                 // insufficient (the Groww per-contract map and the intent
                 // ledger both carry that note, and neither was ever fixed).
-                let today = ist_day_number_now();
+                let today = drain_metrics::trading_session_day_number_now();
                 if today > ranking_day {
                     if ranking_day != 0 {
                         info!(
@@ -8305,7 +8298,10 @@ async fn run_frame_drain(
                 // 30 seconds for the rest of the session and bury everything
                 // else in the sink.
                 let refused_now = ingest.detector_refused();
-                metrics::gauge!(SILENCE_DETECTOR_REFUSED_GAUGE).set(refused_now as f64);
+                drain_metrics::set_silence_detector_refused(
+                    || metrics::gauge!(SILENCE_DETECTOR_REFUSED_GAUGE),
+                    refused_now as f64,
+                );
                 if refused_now > 0 && !detector_blind_reported {
                     detector_blind_reported = true;
                     error!(
@@ -8334,16 +8330,19 @@ async fn run_frame_drain(
                 // PERSISTED rows, so this decays during a QuestDB outage even
                 // while the socket is busy. That is the honest answer to "is
                 // the feed delivering".
-                metrics::gauge!(LAST_TICK_AGE_GAUGE).set(last_tick_age_gauge_value(
-                    feed_health.last_tick_age_secs(
-                        Feed::Dhan,
-                        chrono::Utc::now()
-                            .timestamp_nanos_opt()
-                            .unwrap_or(0)
-                            .saturating_add(tickvault_common::constants::IST_UTC_OFFSET_NANOS),
+                drain_metrics::set_last_tick_age(
+                    || metrics::gauge!(LAST_TICK_AGE_GAUGE),
+                    last_tick_age_gauge_value(
+                        feed_health.last_tick_age_secs(
+                            Feed::Dhan,
+                            chrono::Utc::now()
+                                .timestamp_nanos_opt()
+                                .unwrap_or(0)
+                                .saturating_add(tickvault_common::constants::IST_UTC_OFFSET_NANOS),
+                        ),
+                        drain_started.elapsed().as_secs(),
                     ),
-                    drain_started.elapsed().as_secs(),
-                ));
+                );
                 // The PER-SOCKET half of the same question, published on the
                 // same tick and for the same reason.
                 //
@@ -8359,11 +8358,10 @@ async fn run_frame_drain(
                 // as 0. Zero would read as "every socket ticked this instant",
                 // the most reassuring value available, at the moment we know
                 // least.
-                metrics::gauge!(WORST_CONN_TICK_AGE_GAUGE).set(
-                    worst_connection_tick_age_secs(
-                        chrono::Utc::now().timestamp_millis(),
-                    )
-                    .map_or(-1.0, |secs| f64::from(u32::try_from(secs).unwrap_or(u32::MAX))),
+                drain_metrics::set_worst_conn_tick_age(
+                    || metrics::gauge!(WORST_CONN_TICK_AGE_GAUGE),
+                    worst_connection_tick_age_secs(chrono::Utc::now().timestamp_millis())
+                        .map_or(-1.0, |secs| f64::from(u32::try_from(secs).unwrap_or(u32::MAX))),
                 );
                 // The per-socket rows behind the worst-of gauge above: which
                 // socket, how stale, how many frames — what the operator
@@ -8410,14 +8408,11 @@ async fn run_frame_drain(
                     budget_fill_pct(depth200_budget.resident(), depth200_budget.cap()).max(
                         budget_fill_pct(depth200_budget.slots_resident(), depth200_budget.slot_cap()),
                     );
-                metrics::gauge!(RING_RESIDENT_PCT_GAUGE)
-                    .set(main_pct.max(depth_pct).max(d200_pct));
-                metrics::gauge!("tv_dhan_feed_ring_resident_pct_by_pool", "pool" => "main_feed")
-                    .set(main_pct);
-                metrics::gauge!("tv_dhan_feed_ring_resident_pct_by_pool", "pool" => "depth")
-                    .set(depth_pct);
-                metrics::gauge!("tv_dhan_feed_ring_resident_pct_by_pool", "pool" => "depth200")
-                    .set(d200_pct);
+                drain_metrics::set_ring_resident_pct(
+                    || metrics::gauge!(RING_RESIDENT_PCT_GAUGE),
+                    "tv_dhan_feed_ring_resident_pct_by_pool",
+                    [main_pct.max(depth_pct).max(d200_pct), main_pct, depth_pct, d200_pct],
+                );
                 // US1-D (2026-11-24): the O(n) scan no longer runs here. This
                 // starts a sweep (O(1)) that the idle arm below steps through
                 // SILENCE_SWEEP_STEP_SLOTS slots at a time; the page logic that
@@ -11919,9 +11914,6 @@ fn publish_fold_depth(ingest: &LiveIngest) {
     let pending = f64::from(u32::try_from(ingest.pending_rows()).unwrap_or(u32::MAX));
     let dropped = f64::from(u32::try_from(ingest.seals_dropped()).unwrap_or(u32::MAX));
     let refused = f64::from(u32::try_from(ingest.seq_refused()).unwrap_or(u32::MAX));
-    metrics::gauge!(PENDING_ROWS_GAUGE).set(pending);
-    metrics::gauge!(SEALS_DROPPED_GAUGE).set(dropped);
-    metrics::gauge!(SEQ_REFUSED_GAUGE).set(refused);
     // Ring dwell rides the SAME periodic publish rather than a timer of its
     // own. A second timer would be a second `select!` arm on the drain loop,
     // and the whole point of this measurement is that the drain loop is not
@@ -11931,17 +11923,23 @@ fn publish_fold_depth(ingest: &LiveIngest) {
     // ~500 ms but CloudWatch reads once a minute, so a raw reset-on-read value
     // shows the alarm about one second in sixty (§2.3u addendum, 2026-09-24).
     let now_ms = monotonic_ms();
-    metrics::gauge!(RING_DWELL_MAX_MS_GAUGE)
-        .set(RING_DWELL_PEAK.publish(take_ring_dwell_max_ms(), now_ms));
-    metrics::gauge!(WS_LAG_MAX_MS_GAUGE).set(WS_LAG_PEAK.publish(take_ws_lag_max_ms(), now_ms));
+    drain_metrics::set_fold_depth(
+        || metrics::gauge!(RING_DWELL_MAX_MS_GAUGE),
+        [
+            pending,
+            dropped,
+            refused,
+            RING_DWELL_PEAK.publish(take_ring_dwell_max_ms(), now_ms),
+            WS_LAG_PEAK.publish(take_ws_lag_max_ms(), now_ms),
+            MAIN_RECONNECT_PEAK.publish(take_main_feed_reconnect_recovery_max_ms(), now_ms),
+        ],
+    );
     // The same maximum split by segment class (live audit LH-05), local
     // /metrics only; the gauge above and its alarm are unchanged.
     ws_lag_class::publish_ws_lag_max_by_class(now_ms);
     // The lag histogram's buckets ride the same publish (audit M6): the tick
     // path only adds to atomics; the exposition counters are set here.
     ws_lag_handles().publish();
-    metrics::gauge!(MAIN_RECONNECT_RECOVERY_MAX_MS_GAUGE)
-        .set(MAIN_RECONNECT_PEAK.publish(take_main_feed_reconnect_recovery_max_ms(), now_ms));
 }
 
 /// The WebSocket base URL for one MARKET-DATA endpoint type.
@@ -16609,9 +16607,10 @@ fn pace_stall_warn_due(latch: &AtomicBool, stalls: u32) -> bool {
 /// before). See `replay_pace`.
 #[must_use]
 pub fn wal_replay_pace_until(ist_secs_of_day: u64, now: Instant) -> Option<Instant> {
+    let date = drain_metrics::today_ist_date();
     let session_day = silence_page_allowed_today();
     let muhurat = replay_pace::muhurat_today();
-    replay_pace::wal_replay_pace_until_on(ist_secs_of_day, now, session_day, muhurat)
+    replay_pace::wal_replay_pace_until_on(ist_secs_of_day, now, date, session_day, muhurat)
 }
 
 /// The pacing loop, with its effects passed in so it can be tested without a
@@ -17922,7 +17921,7 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
         Arc::downgrade(&subscribe_reconcile),
         reconcile_rounds,
     ));
-    let mut ingest = LiveIngest::new(
+    let mut ingest = LiveIngest::new_for_session_day(
         TickWriter::new_with_encoder(
             &params.questdb,
             Feed::Dhan,
@@ -17933,6 +17932,7 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
             },
         ),
         capacity.max(1),
+        drain_metrics::trading_session_day_number_now(),
     )
     // The DETECTOR gets the authorized ceiling (and, since DT-A6 below, so
     // does the fold), because its capacity is a hard cap and the universe
@@ -19889,11 +19889,12 @@ mod tests {
             .next()
             .expect("production text precedes the first test module");
 
-        // Exactly ONE store is ever built. A second `new()` anywhere in the
+        // Exactly ONE store is ever built. A second constructor anywhere in the
         // lane is the disconnection, spelled out.
+        let ctors = ["SpotPriceStore::new(", "SpotPriceStore::for_trading_day("];
+        let built: usize = ctors.iter().map(|c| production.matches(c).count()).sum();
         assert_eq!(
-            production.matches("SpotPriceStore::new()").count(),
-            1,
+            built, 1,
             "the lane must construct exactly one spot-price store; a second one              is a reader that will never see a price"
         );
 
@@ -19923,7 +19924,7 @@ mod tests {
             "the contract selector must read the store passed to it"
         );
         assert!(
-            !selector.contains("SpotPriceStore::new()"),
+            ctors.iter().all(|c| !selector.contains(c)),
             "the contract selector must never build its own store — it would be              empty forever and the universe would sit at zero in silence"
         );
     }
@@ -31959,13 +31960,13 @@ mod item_44_tests {
     use proptest::prelude::*;
 
     const START: u64 = tickvault_common::constants::TICK_PERSIST_START_SECS_OF_DAY_IST as u64;
-    const END: u64 = TICK_PERSIST_END_SECS_OF_DAY_IST as u64;
 
     #[test]
     fn every_minute_of_the_day_gets_the_right_catchup_budget() {
+        let end = drain_metrics::today_mcx_persist_end_secs();
         for minute in 0_u64..1440 {
             let secs = minute * 60;
-            let want = if (START..END).contains(&secs) {
+            let want = if (START..end).contains(&secs) {
                 WAL_CATCHUP_IN_SESSION_BUDGET_SECS
             } else if secs < START {
                 WAL_CATCHUP_PREOPEN_STOP_SECS_OF_DAY_IST
@@ -31980,6 +31981,7 @@ mod item_44_tests {
 
     #[test]
     fn catchup_budget_boundaries_are_half_open() {
+        let end = drain_metrics::today_mcx_persist_end_secs();
         // 45c: after the 08:58 stop line a pre-open boot gets the in-session
         // budget, the same as one minute later.
         assert_eq!(
@@ -31995,13 +31997,12 @@ mod item_44_tests {
             WAL_CATCHUP_IN_SESSION_BUDGET_SECS
         ); // 09:00:00
         assert_eq!(
-            wal_catchup_budget_secs(56_699),
+            wal_catchup_budget_secs(end - 1),
             WAL_CATCHUP_IN_SESSION_BUDGET_SECS
-        ); // 15:44:59
-        assert_eq!(wal_catchup_budget_secs(56_700), WAL_CATCHUP_BUDGET_SECS); // 15:45:00
+        ); // last second of Choice B MCX persist window
+        assert_eq!(wal_catchup_budget_secs(end), WAL_CATCHUP_BUDGET_SECS);
         assert_eq!(wal_catchup_budget_secs(u64::MAX), WAL_CATCHUP_BUDGET_SECS);
         assert_eq!(START, 32_400);
-        assert_eq!(END, 56_700);
     }
 
     // 45c: a pre-open drain never runs past 08:58 unless the boot itself is

@@ -258,13 +258,6 @@ impl TfRing {
                 self.bars[idx] = bar;
                 UpsertOutcome::Replaced
             }
-            Err(idx) if idx == self.bars.len() => {
-                if self.bars.len() == self.capacity {
-                    self.bars.pop_front();
-                }
-                self.bars.push_back(bar);
-                UpsertOutcome::Appended
-            }
             Err(0) => {
                 if self.bars.len() == self.capacity {
                     // Older than everything retained at capacity — the
@@ -1559,5 +1552,100 @@ mod tests {
             UpsertOutcome::DroppedOverWindow
         );
         assert!(zero_ring.bars.is_empty());
+    }
+
+    struct SinkSubscriber;
+    impl tracing::Subscriber for SinkSubscriber {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, _: &tracing::Event<'_>) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn test_wave49_spot_bar_store_empty_block_prepend_overflow_and_cap_log() {
+        // 1. Empty record_block (L303) returns zero recorded and zero dropped.
+        let store = SpotBarStore::new(1);
+        let empty = store.record_day_block(key(), TfIndex::M60, &[]);
+        assert_eq!(
+            empty,
+            BlockOutcome {
+                recorded: 0,
+                dropped_over_window: 0
+            }
+        );
+
+        // 2. Prepending an all-older ascending block past ring capacity hits L331-332
+        //    and counts the exact dropped_over_window tail.
+        let cap = bars_per_day(TfIndex::M60);
+        assert!(cap >= 3);
+        let day2 = DAY0 + 86_400;
+        let seeded_count = cap - 2;
+        for i in 0..seeded_count {
+            assert_eq!(
+                store.append_sealed(
+                    key(),
+                    TfIndex::M60,
+                    bar(day2 + 32_400 + i * 3_600, 200.0 + f64::from(i))
+                ),
+                UpsertOutcome::Appended
+            );
+        }
+        let older_block: Vec<RamBar> = (0..5_u32)
+            .map(|i| bar(DAY0 + 32_400 + i * 3_600, 100.0 + f64::from(i)))
+            .collect();
+        let outcome = store.record_day_block(key(), TfIndex::M60, &older_block);
+        assert_eq!(outcome.recorded, 2);
+        assert_eq!(outcome.dropped_over_window, 3);
+        assert_eq!(store.stats().dropped_over_window, 3);
+        // The 2 newest bars of the older block survived; the 3 oldest were dropped.
+        assert!(store.bar_at(key(), TfIndex::M60, DAY0 + 32_400).is_none());
+        assert!(
+            store
+                .bar_at(key(), TfIndex::M60, DAY0 + 32_400 + 3 * 3_600)
+                .is_some()
+        );
+        assert!(
+            store
+                .bar_at(key(), TfIndex::M60, DAY0 + 32_400 + 4 * 3_600)
+                .is_some()
+        );
+
+        // 3. MAX_SPOT_BAR_SLOTS exhaustion under active tracing subscriber covers L468-479
+        //    (using spot_days = 0 so each ring allocates capacity 1 for low memory footprint).
+        tracing::subscriber::with_default(SinkSubscriber, || {
+            let cap_store = SpotBarStore::new(0);
+            for i in 0..MAX_SPOT_BAR_SLOTS {
+                let k = SlotKey {
+                    feed: Feed::Dhan,
+                    security_id: i as u64,
+                    exchange_segment_code: 1,
+                };
+                assert_eq!(
+                    cap_store.append_sealed(k, TfIndex::M1, bar(OPEN0, 10.0)),
+                    UpsertOutcome::Appended
+                );
+            }
+            let overflow_key = SlotKey {
+                feed: Feed::Dhan,
+                security_id: MAX_SPOT_BAR_SLOTS as u64,
+                exchange_segment_code: 1,
+            };
+            // Refusals 1 & 2 are powers of two (emit tracing::error!); refusal 3 is suppressed.
+            for _ in 0..3 {
+                assert_eq!(
+                    cap_store.append_sealed(overflow_key, TfIndex::M1, bar(OPEN0, 10.0)),
+                    UpsertOutcome::SlotCapacityExhausted
+                );
+            }
+            assert_eq!(cap_store.stats().slots, MAX_SPOT_BAR_SLOTS);
+        });
     }
 }

@@ -531,14 +531,7 @@ mod tests {
 
         // 2) FIFO at rules file -> fails immediately without hanging (exit 1).
         std::fs::remove_file(&rules_path).unwrap();
-        rustix::fs::mknodat(
-            rustix::fs::CWD,
-            &rules_path,
-            rustix::fs::FileType::Fifo,
-            rustix::fs::Mode::RWXU,
-            0,
-        )
-        .unwrap();
+        crate::test_fifo::create_fifo(&rules_path).unwrap();
         let (lines, _, code) = judge(&ctx);
         assert_eq!(code, 1);
         assert!(
@@ -558,14 +551,7 @@ mod tests {
         assert!(lines[0].contains("error=summary_unreadable"), "{lines:?}");
 
         std::fs::remove_file(&summary_path).unwrap();
-        rustix::fs::mknodat(
-            rustix::fs::CWD,
-            &summary_path,
-            rustix::fs::FileType::Fifo,
-            rustix::fs::Mode::RWXU,
-            0,
-        )
-        .unwrap();
+        crate::test_fifo::create_fifo(&summary_path).unwrap();
         let (lines, _, code) = judge(&ctx);
         assert_eq!(code, 1);
         assert!(lines[0].contains("error=summary_unreadable"), "{lines:?}");
@@ -650,14 +636,7 @@ mod tests {
 
         // 3) FIFO append fails immediately via O_NONBLOCK without blocking.
         let fifo = root.join("auto-fix.fifo");
-        rustix::fs::mknodat(
-            rustix::fs::CWD,
-            &fifo,
-            rustix::fs::FileType::Fifo,
-            rustix::fs::Mode::RWXU,
-            0,
-        )
-        .unwrap();
+        crate::test_fifo::create_fifo(&fifo).unwrap();
         assert!(
             append(&fifo, "line\n").is_err(),
             "FIFO append must fail immediately via O_NONBLOCK"
@@ -680,14 +659,7 @@ mod tests {
         // 1) Reader-present FIFO: openat(WRONLY|NONBLOCK) succeeds, fstat rejects
         //    with InvalidInput BEFORE writing any byte.
         let fifo = root.join("reader-present.fifo");
-        rustix::fs::mknodat(
-            rustix::fs::CWD,
-            &fifo,
-            rustix::fs::FileType::Fifo,
-            rustix::fs::Mode::RWXU,
-            0,
-        )
-        .unwrap();
+        crate::test_fifo::create_fifo(&fifo).unwrap();
         let mut reader = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)

@@ -1381,3 +1381,226 @@ impl HaltSwitch {
 #[cfg(test)]
 #[path = "market_halt_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wave49_tests {
+    use super::*;
+
+    fn valid_rules_config() -> MarketHaltConfig {
+        MarketHaltConfig {
+            enabled: true,
+            guard_paper_orders: true,
+            pause_silence_checks: true,
+            warn_percent: 8,
+            rules_source: "NSE circular".to_owned(),
+            rules_checked_on: "2026-12-28".to_owned(),
+            rules: vec![
+                HaltRuleConfig {
+                    move_percent: 10,
+                    from_ist: "09:15".to_owned(),
+                    until_ist: "13:00".to_owned(),
+                    halt_minutes: 45,
+                    auction_minutes: 15,
+                    rest_of_day: false,
+                    trading_goes_on: false,
+                },
+                HaltRuleConfig {
+                    move_percent: 10,
+                    from_ist: "13:00".to_owned(),
+                    until_ist: "14:30".to_owned(),
+                    halt_minutes: 15,
+                    auction_minutes: 15,
+                    rest_of_day: false,
+                    trading_goes_on: false,
+                },
+                HaltRuleConfig {
+                    move_percent: 10,
+                    from_ist: "14:30".to_owned(),
+                    until_ist: "15:30".to_owned(),
+                    halt_minutes: 0,
+                    auction_minutes: 0,
+                    rest_of_day: false,
+                    trading_goes_on: true,
+                },
+                HaltRuleConfig {
+                    move_percent: 20,
+                    from_ist: "09:15".to_owned(),
+                    until_ist: "15:30".to_owned(),
+                    halt_minutes: 0,
+                    auction_minutes: 0,
+                    rest_of_day: true,
+                    trading_goes_on: false,
+                },
+            ],
+        }
+    }
+
+    /// 2026-12-28 (Monday) IST seconds since epoch + `hh:mm:ss`.
+    fn ist_sec(hh: i64, mm: i64, ss: i64) -> i64 {
+        const DAY_2026_12_28: i64 = 20_815;
+        DAY_2026_12_28 * SECS_PER_DAY + hh * 3_600 + mm * 60 + ss
+    }
+
+    #[test]
+    fn test_wave49_from_config_rejects_out_of_range_rule_numbers() {
+        for (move_percent, halt_minutes, auction_minutes) in
+            [(0, 45, 15), (51, 45, 15), (10, 376, 15), (10, 45, 61)]
+        {
+            let mut cfg = valid_rules_config();
+            cfg.rules[0].move_percent = move_percent;
+            cfg.rules[0].halt_minutes = halt_minutes;
+            cfg.rules[0].auction_minutes = auction_minutes;
+            let err = HaltRules::from_config(&cfg).expect_err("out-of-range rule must fail");
+            assert!(
+                err.contains("out of range"),
+                "expected 'out of range' for ({move_percent}, {halt_minutes}, {auction_minutes}), got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_wave49_worst_reading_keeps_larger_first_index_over_smaller_second() {
+        let rules = HaltRules::from_config(&valid_rules_config()).expect("rules");
+        let machine = HaltMachine::new(Some(rules), 8, None);
+        let inp = HaltInputs {
+            now: ist_sec(10, 0, 0),
+            indices: [
+                Some(IndexReading {
+                    price_paise: 88_000,
+                    close_paise: 100_000,
+                }), // -12% (-1200 bps)
+                Some(IndexReading {
+                    price_paise: 105_000,
+                    close_paise: 100_000,
+                }), // +5% (+500 bps) — smaller |move_bps|
+            ],
+            last_stock_trade: ist_sec(10, 0, 0),
+            last_option_trade: ist_sec(10, 0, 0),
+        };
+        let worst = machine.worst_reading(&inp).expect("worst reading");
+        assert_eq!(worst.index, 0);
+        assert_eq!(worst.move_bps, -1_200);
+        assert_eq!(worst.percent, 10);
+    }
+
+    #[test]
+    fn test_wave49_halted_and_closed_early_resume_and_no_halt_guard() {
+        let rules = HaltRules::from_config(&valid_rules_config()).expect("rules");
+        let day_num = ist_sec(10, 0, 0).div_euclid(SECS_PER_DAY);
+
+        // 1. HaltState::Halted (rule-based) resumes early after EARLY_RESUME_TRADING_SECS.
+        let mut halted_day = HaltDay::new(day_num);
+        halted_day.state = HaltState::Halted;
+        halted_day.source = HaltSource::Rule;
+        halted_day.spent_percent = 10;
+        halted_day.resume_at = Some(ist_sec(10, 45, 0));
+        halted_day.trading_from = Some(ist_sec(11, 0, 0));
+        halted_day.windows.push(HaltWindow {
+            from: ist_sec(10, 0, 0),
+            to: None,
+        });
+        let mut halted_machine = HaltMachine::new(Some(rules.clone()), 8, Some(halted_day));
+        let calm = [
+            Some(IndexReading {
+                price_paise: 99_000,
+                close_paise: 100_000,
+            }),
+            None,
+        ];
+        let t0 = ist_sec(10, 5, 0);
+        halted_machine.step(
+            &HaltInputs {
+                now: t0,
+                indices: calm,
+                last_stock_trade: t0,
+                last_option_trade: t0,
+            },
+            None,
+        );
+        assert_eq!(halted_machine.day().state, HaltState::Halted);
+        let t1 = t0 + EARLY_RESUME_TRADING_SECS;
+        halted_machine.step(
+            &HaltInputs {
+                now: t1,
+                indices: calm,
+                last_stock_trade: t1,
+                last_option_trade: t1,
+            },
+            None,
+        );
+        assert_eq!(halted_machine.day().state, HaltState::Open);
+
+        // 2. HaltState::Closed (rule-based) resumes early after EARLY_RESUME_TRADING_SECS.
+        let mut closed_day = HaltDay::new(day_num);
+        closed_day.state = HaltState::Closed;
+        closed_day.source = HaltSource::Rule;
+        closed_day.spent_percent = 20;
+        closed_day.windows.push(HaltWindow {
+            from: ist_sec(10, 0, 0),
+            to: None,
+        });
+        let mut closed_machine = HaltMachine::new(Some(rules.clone()), 8, Some(closed_day));
+        closed_machine.step(
+            &HaltInputs {
+                now: t0,
+                indices: calm,
+                last_stock_trade: t0,
+                last_option_trade: t0,
+            },
+            None,
+        );
+        assert_eq!(closed_machine.day().state, HaltState::Closed);
+        closed_machine.step(
+            &HaltInputs {
+                now: t1,
+                indices: calm,
+                last_stock_trade: t1,
+                last_option_trade: t1,
+            },
+            None,
+        );
+        assert_eq!(closed_machine.day().state, HaltState::Open);
+
+        // 3. Direct defensive guard: halt_by_rule with HaltOutcome::NoHalt is a no-op.
+        let mut no_halt_machine = HaltMachine::new(Some(rules), 8, None);
+        let crossing = Crossing {
+            index: 0,
+            percent: 10,
+            at: ist_sec(14, 35, 0),
+            move_bps: -1_050,
+        };
+        let inp = HaltInputs {
+            now: ist_sec(14, 36, 0),
+            indices: calm,
+            last_stock_trade: ist_sec(14, 35, 0),
+            last_option_trade: ist_sec(14, 35, 0),
+        };
+        no_halt_machine.halt_by_rule(crossing, HaltOutcome::NoHalt, &inp);
+        assert_eq!(no_halt_machine.day().state, HaltState::Unknown);
+        assert_eq!(no_halt_machine.day().spent_percent, 0);
+        assert!(no_halt_machine.day().windows.is_empty());
+    }
+
+    #[test]
+    fn test_wave49_switch_pauses_silence_checks_in_closed_state() {
+        let now = ist_sec(11, 0, 0);
+        let day_num = now.div_euclid(SECS_PER_DAY);
+        let switch = HaltSwitch::new();
+        switch.set_effects(true, true);
+
+        let mut closed_day = HaltDay::new(day_num);
+        closed_day.state = HaltState::Closed;
+        closed_day.source = HaltSource::Rule;
+        closed_day.trades_back = false;
+        switch.publish(&closed_day, now);
+        assert!(switch.pauses_silence_checks(now));
+
+        // Once trades_back is set, silence checks resume even in Closed state.
+        closed_day.trades_back = true;
+        switch.publish(&closed_day, now);
+        assert!(!switch.pauses_silence_checks(now));
+
+        assert_eq!(HaltSource::Rule.label(), "rule");
+        assert_eq!(HaltSource::Operator.label(), "operator");
+    }
+}

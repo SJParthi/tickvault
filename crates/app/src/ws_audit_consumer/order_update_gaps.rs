@@ -179,11 +179,13 @@ mod tests {
         assert!(rx.try_recv().is_err(), "a gap is written once");
     }
 
-    /// The line dropped at 14:00 and never came back: the app gave up at
-    /// 16:00 and slept, and the outage had no gap row at all.
+    /// The line dropped at 14:00 and never came back: the app gave up after
+    /// Choice B MCX close (23:59 winter on 2026-11-12) and slept, and the
+    /// outage clamps to the 23:59 MCX persist end rather than past it.
     #[test]
     fn test_regression_on_row_writes_a_drop_that_lasted_to_the_sleep() {
-        // Thu 2026-11-12 14:00:00 IST, a trading day.
+        // Thu 2026-11-12 14:00:00 IST (winter: MCX persist end is 23:59:00 = 86_340 s,
+        // i.e. 35_940 s after 14:00:00).
         const DROP: i64 = 1_794_492_000 * NANOS_PER_SEC;
         let at = |secs: i64, kind| WsEventAuditRow {
             event_ts_ist_nanos: DROP + secs * NANOS_PER_SEC,
@@ -192,18 +194,23 @@ mod tests {
         let (mut gaps, mut rx) = tracker();
         gaps.on_row(&at(0, WsEventKind::Disconnected));
         gaps.on_row(&at(60, WsEventKind::OutageContinued));
-        gaps.on_row(&at(7_200, WsEventKind::OutageContinued));
-        gaps.on_row(&at(7_201, WsEventKind::SleepEntered));
+        gaps.on_row(&at(35_960, WsEventKind::OutageContinued));
+        gaps.on_row(&at(35_970, WsEventKind::SleepEntered));
         let gap = rx.try_recv().expect("the outage has a row");
         assert_eq!(gap.gap_start_ist_nanos, DROP);
-        assert_eq!(gap.down_secs(), 6_300, "to the 15:45 close, not to 16:00");
+        assert_eq!(
+            gap.down_secs(),
+            35_940,
+            "to the 23:59 Choice B MCX persist end, not to 23:59:30"
+        );
         assert_eq!(gap.attempts, 2);
         gaps.on_row(&at(70_000, WsEventKind::Connected));
         assert!(rx.try_recv().is_err(), "a gap is written once");
 
-        // Dropped after the close: nothing of the session was lost.
-        gaps.on_row(&at(6_600, WsEventKind::Disconnected));
-        gaps.on_row(&at(7_201, WsEventKind::SleepEntered));
+        // Dropped after the 23:59 MCX close (23:59:10 -> 23:59:30): nothing of
+        // the session was lost.
+        gaps.on_row(&at(35_950, WsEventKind::Disconnected));
+        gaps.on_row(&at(35_970, WsEventKind::SleepEntered));
         assert!(rx.try_recv().is_err());
     }
 

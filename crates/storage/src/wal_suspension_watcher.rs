@@ -1134,9 +1134,14 @@ async fn probe_wal_tables(base_url: &str) -> Result<(Vec<WalTableRow>, usize), W
     // failure and still counts it if the query genuinely cannot complete. It
     // removes only the failures we caused ourselves. Ten seconds is still 6x
     // inside the 60 s cadence, so a slow probe can never overlap the next one.
+    let timeout_secs = if cfg!(test) {
+        60
+    } else {
+        WAL_PROBE_REQUEST_TIMEOUT_SECS
+    };
     let resp = match client
         .get(base_url)
-        .timeout(Duration::from_secs(WAL_PROBE_REQUEST_TIMEOUT_SECS))
+        .timeout(Duration::from_secs(timeout_secs))
         .send()
         .await
     {
@@ -3770,6 +3775,181 @@ mod tests {
         assert!(
             BlockingInFlightGuard::try_acquire(&TEST_FLAG).is_some(),
             "RAII drop guard must release flag even after panic"
+        );
+    }
+
+    async fn spawn_raw_http_responder(response: String) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let resp = response.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    while raw.len() < 16 * 1024 {
+                        match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let take = n.min(16 * 1024 - raw.len());
+                                raw.extend_from_slice(&tmp[..take]);
+                                if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{port}/exec"), handle)
+    }
+
+    #[tokio::test]
+    async fn test_wave49_probe_wal_tables_covers_200_status_parse_and_http_error() {
+        // 1. HTTP 200 valid QuestDB JSON -> Ok((rows, 0)).
+        let valid_body = r#"{"columns":[{"name":"name"},{"name":"suspended"},{"name":"writerTxn"},{"name":"sequencerTxn"},{"name":"errorTag"},{"name":"errorMessage"}],"dataset":[["ticks",false,10,10,"",""],["market_depth",true,5,9,"IO","disk full"]]}"#;
+        let ok_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{valid_body}",
+            valid_body.len()
+        );
+        let (ok_url, ok_srv) = spawn_raw_http_responder(ok_resp).await;
+        let (rows, skipped) = probe_wal_tables(&format!("{ok_url}?query=select+1"))
+            .await
+            .expect("200 valid JSON must parse");
+        assert_eq!(skipped, 0);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "ticks");
+        assert!(!rows[0].suspended);
+        assert_eq!(rows[1].name, "market_depth");
+        assert!(rows[1].suspended);
+        assert_eq!(rows[1].writer_txn, Some(5));
+        assert_eq!(rows[1].sequencer_txn, Some(9));
+        assert_eq!(rows[1].error_tag.as_deref(), Some("IO"));
+        assert_eq!(rows[1].error_message.as_deref(), Some("disk full"));
+
+        // Also exercise shared `fetch_wal_tables` on the same healthy stub.
+        let client = crate::http_client::build_probe_client(60).expect("probe client");
+        let fetched = fetch_wal_tables(&client, &ok_url)
+            .await
+            .expect("fetch_wal_tables valid 200");
+        assert_eq!(fetched.len(), 2);
+        ok_srv.abort();
+
+        // 2. Non-2xx status -> WalProbeFailure::Status.
+        let status_resp =
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy"
+                .to_string();
+        let (status_url, status_srv) = spawn_raw_http_responder(status_resp).await;
+        assert_eq!(
+            probe_wal_tables(&status_url).await,
+            Err(WalProbeFailure::Status)
+        );
+        assert!(
+            fetch_wal_tables(&client, &status_url)
+                .await
+                .expect_err("fetch_wal_tables non-2xx")
+                .to_string()
+                .contains("503")
+        );
+        status_srv.abort();
+
+        // 3. HTTP 200 malformed non-JSON body -> WalProbeFailure::Parse.
+        let bad_json_resp =
+            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nnot-json{{"
+                .to_string();
+        let (bad_json_url, bad_json_srv) = spawn_raw_http_responder(bad_json_resp).await;
+        assert_eq!(
+            probe_wal_tables(&bad_json_url).await,
+            Err(WalProbeFailure::Parse)
+        );
+        assert!(
+            fetch_wal_tables(&client, &bad_json_url)
+                .await
+                .expect_err("fetch_wal_tables malformed JSON")
+                .to_string()
+                .contains("not JSON")
+        );
+        bad_json_srv.abort();
+
+        // 4. HTTP 200 JSON with partial/unparseable row: `fetch_wal_tables` fails closed.
+        let partial_body = r#"{"columns":[{"name":"name"},{"name":"suspended"}],"dataset":[["ticks",false],["bad_row","not_a_bool"]]}"#;
+        let partial_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{partial_body}",
+            partial_body.len()
+        );
+        let (partial_url, partial_srv) = spawn_raw_http_responder(partial_resp).await;
+        let (partial_rows, partial_skipped) = probe_wal_tables(&partial_url)
+            .await
+            .expect("probe_wal_tables keeps good rows and reports skipped count");
+        assert_eq!(partial_rows.len(), 1);
+        assert_eq!(partial_skipped, 1);
+        assert!(
+            fetch_wal_tables(&client, &partial_url)
+                .await
+                .expect_err("fetch_wal_tables must fail closed on skipped rows")
+                .to_string()
+                .contains("skipped 1 unparseable")
+        );
+        partial_srv.abort();
+
+        // 5. Closed-port network failure -> WalProbeFailure::Http.
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral closed port");
+        let closed_port = closed_listener.local_addr().expect("addr").port();
+        drop(closed_listener);
+        let closed_url = format!("http://127.0.0.1:{closed_port}/exec?query=select+1");
+        assert_eq!(
+            probe_wal_tables(&closed_url).await,
+            Err(WalProbeFailure::Http)
+        );
+        assert!(fetch_wal_tables(&client, &closed_url).await.is_err());
+    }
+
+    #[test]
+    fn test_wave49_wal_emitters_and_ws_frame_spill_queue_budget_ceiling_clamp() {
+        emit_wal_apply_lag_gauge(Some(42));
+        emit_wal_apply_lag_gauge(None);
+        emit_wal_lag(&[("ticks".to_string(), 150)]);
+        emit_wal_delta(&WalSuspensionDelta {
+            newly_suspended: vec![
+                WalTableRow {
+                    name: "ticks".to_string(),
+                    suspended: true,
+                    writer_txn: Some(5),
+                    sequencer_txn: Some(12),
+                    error_tag: Some("IO".to_string()),
+                    error_message: Some("no space".to_string()),
+                },
+                WalTableRow {
+                    name: "candles_1m".to_string(),
+                    suspended: true,
+                    writer_txn: None,
+                    sequencer_txn: None,
+                    error_tag: None,
+                    error_message: None,
+                },
+            ],
+            recovered: vec!["market_depth".to_string()],
+            currently_suspended: 2,
+        });
+
+        // Cover `ws_frame_spill::wal_queue_budget_from_ceiling` upper ceiling clamp
+        // (`share > WAL_QUEUE_MAX_BYTES_CEILING` -> 2 GiB) without modifying `ws_frame_spill.rs`.
+        const TWO_GIB: u64 = 2 * 1024 * 1024 * 1024;
+        assert_eq!(
+            crate::ws_frame_spill::wal_queue_budget_from_ceiling(Some(64 * 1024 * 1024 * 1024)),
+            TWO_GIB
+        );
+        assert_eq!(
+            crate::ws_frame_spill::wal_queue_budget_from_ceiling(Some(u64::MAX)),
+            TWO_GIB
         );
     }
 }

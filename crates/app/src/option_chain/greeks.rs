@@ -108,8 +108,9 @@ pub struct GreeksInput {
 /// to 15:30. O(1).
 #[must_use]
 pub fn spot_had_stopped(at: i64, traded: i64) -> bool {
-    let last_trading =
-        at.saturating_sub(at.rem_euclid(SECS_PER_DAY)) + i64::from(CAS_WINDOW_OPEN_SECS_OF_DAY_IST);
+    let last_trading = at
+        .saturating_sub(at.rem_euclid(SECS_PER_DAY))
+        .saturating_add(i64::from(CAS_WINDOW_OPEN_SECS_OF_DAY_IST));
     at.min(last_trading).saturating_sub(traded) > SPOT_BELONGS_SECS
 }
 

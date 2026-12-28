@@ -139,13 +139,19 @@ fn heading(s: &ChainSnapshot, day: &FlowDay, now_ist_ns: i64) -> String {
 /// The at-the-money call and put of every index, nearest expiry; then the
 /// contracts with the most lots traded today.
 fn chosen(s: &ChainSnapshot) -> (Vec<&ChainRow>, Vec<&ChainRow>) {
+    let mut nearest_expiry: HashMap<&str, u32> = HashMap::new();
+    for g in &s.groups {
+        nearest_expiry
+            .entry(&g.underlying)
+            .and_modify(|min| *min = (*min).min(g.expiry_ymd))
+            .or_insert(g.expiry_ymd);
+    }
     let money = s
         .groups
         .iter()
-        .filter(|g| g.kind == DerivativeKind::Index)
         .filter(|g| {
-            s.group_named(&g.underlying, None)
-                .is_some_and(|near| near.expiry_ymd == g.expiry_ymd)
+            g.kind == DerivativeKind::Index
+                && nearest_expiry.get(&*g.underlying) == Some(&g.expiry_ymd)
         })
         .flat_map(|g| s.rows_of(g))
         .filter(|r| r.steps_from_money == Some(0))
@@ -156,8 +162,12 @@ fn chosen(s: &ChainSnapshot) -> (Vec<&ChainRow>, Vec<&ChainRow>) {
     };
     let mut busy: Vec<(u32, &ChainRow)> =
         s.rows.iter().filter_map(|r| Some((lots(r)?, r))).collect();
-    busy.sort_unstable_by_key(|(lots, r)| (Reverse(*lots), r.security_id));
-    busy.truncate(BUSIEST);
+    let rank = |&(lots, r): &(u32, &ChainRow)| (Reverse(lots), r.security_id);
+    if busy.len() > BUSIEST {
+        busy.select_nth_unstable_by_key(BUSIEST, rank);
+        busy.truncate(BUSIEST);
+    }
+    busy.sort_unstable_by_key(rank);
     (money, busy.into_iter().map(|(_, r)| r).collect())
 }
 
@@ -174,7 +184,7 @@ fn table(
          <th>Side known for</th></tr>"
     );
     for r in rows {
-        let t = total_of(&day.line_of(r.security_id, r.segment));
+        let t = day.total_of(r.security_id, r.segment);
         let (class, price) = last_price(s, r, now_ist_ns);
         let [buyers, sellers, difference] = known_sides(t);
         out.push_str(&format!(
@@ -761,7 +771,7 @@ struct ContractNameIndexInner {
     shed_seen: u64,
     latest_snapshot: Weak<ChainSnapshot>,
     latest_seq: u64,
-    cached: Option<CachedContractIndex>,
+    cached: Option<Arc<CachedContractIndex>>,
 }
 
 /// Pre-built `HashMap<Arc<str>, RowIndices>` keyed by published snapshot
@@ -796,19 +806,38 @@ impl ContractNameIndex {
         Self::new_at(tickvault_storage::memory_watchdog::shed_generation())
     }
 
-    fn shed_locked(&self, inner: &mut ContractNameIndexInner, generation: u64) {
+    fn matches_cached(idx: &CachedContractIndex, snapshot: &Arc<ChainSnapshot>) -> bool {
+        idx.built_ist_ns == snapshot.built_ist_ns
+            && idx.row_count == snapshot.rows.len()
+            && idx
+                .snapshot
+                .upgrade()
+                .is_some_and(|alive| Arc::ptr_eq(&alive, snapshot))
+    }
+
+    fn shed_locked(
+        &self,
+        inner: &mut ContractNameIndexInner,
+        generation: u64,
+    ) -> Option<Arc<CachedContractIndex>> {
         if generation > inner.shed_seen {
-            inner.cached = None;
+            let displaced = inner.cached.take();
             inner.latest_snapshot = Weak::new();
             inner.shed_seen = generation;
             self.shed_seen.store(generation, Ordering::Release);
+            displaced
+        } else {
+            None
         }
     }
 
     fn shed_if_signalled_at(&self, generation: u64) {
         if self.shed_seen.load(Ordering::Acquire) < generation {
-            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            self.shed_locked(&mut inner, generation);
+            let displaced = {
+                let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                self.shed_locked(&mut inner, generation)
+            };
+            drop(displaced);
         }
     }
 
@@ -825,6 +854,60 @@ impl ContractNameIndex {
         found
     }
 
+    fn build_index(snapshot: &Arc<ChainSnapshot>) -> Arc<CachedContractIndex> {
+        let mut map: HashMap<Arc<str>, RowIndices> = HashMap::with_capacity(snapshot.rows.len());
+        for (i, row) in snapshot.rows.iter().enumerate() {
+            map.entry(Arc::clone(&row.contract))
+                .and_modify(|e| e.push(i))
+                .or_insert_with(|| RowIndices::single(i));
+        }
+        Arc::new(CachedContractIndex {
+            snapshot: Arc::downgrade(snapshot),
+            built_ist_ns: snapshot.built_ist_ns,
+            row_count: snapshot.rows.len(),
+            map,
+        })
+    }
+
+    /// Swaps a freshly built index into the cache under a brief lock while
+    /// re-checking monotonic `shed_seen` / `latest_seq` invariants. Returns
+    /// any displaced or rejected `Arc` so its deallocation happens outside the
+    /// mutex.
+    fn try_install_cached(
+        &self,
+        snapshot: &Arc<ChainSnapshot>,
+        req_seq: u64,
+        generation: u64,
+        built: Arc<CachedContractIndex>,
+    ) -> (
+        Option<Arc<CachedContractIndex>>,
+        Option<Arc<CachedContractIndex>>,
+    ) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let shed_displaced = self.shed_locked(&mut inner, generation);
+        let already_cached = inner
+            .cached
+            .as_ref()
+            .is_some_and(|idx| Self::matches_cached(idx, snapshot));
+        let mismatched_same_seq = req_seq == inner.latest_seq
+            && inner
+                .latest_snapshot
+                .upgrade()
+                .is_some_and(|alive| !Arc::ptr_eq(&alive, snapshot));
+        let displaced = if !already_cached
+            && generation >= inner.shed_seen
+            && req_seq >= inner.latest_seq
+            && !mismatched_same_seq
+        {
+            inner.latest_seq = req_seq;
+            inner.latest_snapshot = Arc::downgrade(snapshot);
+            inner.cached.replace(built)
+        } else {
+            Some(built)
+        };
+        (shed_displaced, displaced)
+    }
+
     fn lookup_for_snapshot(
         &self,
         snapshot: &Arc<ChainSnapshot>,
@@ -832,57 +915,50 @@ impl ContractNameIndex {
         publish_seq: Option<u64>,
         generation: u64,
     ) -> Option<RowIndices> {
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        self.shed_locked(&mut inner, generation);
-        let matches_snapshot = inner.cached.as_ref().is_some_and(|idx| {
-            idx.built_ist_ns == snapshot.built_ist_ns
-                && idx.row_count == snapshot.rows.len()
-                && idx
-                    .snapshot
-                    .upgrade()
-                    .is_some_and(|alive| Arc::ptr_eq(&alive, snapshot))
-        });
-        if matches_snapshot {
-            return inner
+        let (cached_hit, eligible_seq, shed_displaced) = {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let shed_displaced = self.shed_locked(&mut inner, generation);
+            if let Some(idx) = inner
                 .cached
                 .as_ref()
-                .and_then(|idx| idx.map.get(name).cloned());
+                .filter(|idx| Self::matches_cached(idx, snapshot))
+            {
+                (Some(Arc::clone(idx)), None, shed_displaced)
+            } else {
+                // Never repopulate a freshly shed index from a stale pre-shed generation,
+                // and never allow a superseded/out-of-order snapshot to overwrite a newer
+                // snapshot's ~22k contract index or mutate `latest_seq`.
+                let eligible = publish_seq.filter(|&seq| {
+                    if seq == 0 || generation < inner.shed_seen || seq < inner.latest_seq {
+                        return false;
+                    }
+                    let mismatched_same_seq = seq == inner.latest_seq
+                        && inner
+                            .latest_snapshot
+                            .upgrade()
+                            .is_some_and(|alive| !Arc::ptr_eq(&alive, snapshot));
+                    !mismatched_same_seq
+                });
+                (None, eligible, shed_displaced)
+            }
+        };
+        drop(shed_displaced);
+        if let Some(idx) = cached_hit {
+            return idx.map.get(name).cloned();
         }
-        // Never repopulate a freshly shed index from a stale pre-shed generation,
-        // and never allow a superseded/out-of-order snapshot to overwrite a newer
-        // snapshot's ~22k contract index or mutate `latest_seq`.
-        let Some(req_seq) = publish_seq.filter(|&seq| seq > 0) else {
-            drop(inner);
+        let Some(req_seq) = eligible_seq else {
             return Self::linear_lookup(snapshot, name);
         };
-        let mismatched_same_seq = req_seq == inner.latest_seq
-            && inner
-                .latest_snapshot
-                .upgrade()
-                .is_some_and(|alive| !Arc::ptr_eq(&alive, snapshot));
-        if generation < inner.shed_seen || req_seq < inner.latest_seq || mismatched_same_seq {
-            drop(inner);
-            return Self::linear_lookup(snapshot, name);
-        }
-        let mut map: HashMap<Arc<str>, RowIndices> = HashMap::with_capacity(snapshot.rows.len());
-        for (i, row) in snapshot.rows.iter().enumerate() {
-            map.entry(Arc::clone(&row.contract))
-                .and_modify(|e| e.push(i))
-                .or_insert_with(|| RowIndices::single(i));
-        }
+        // Build the ~22k-entry HashMap completely outside the mutex so readers
+        // and shed signals never stall on table construction.
+        let built = Self::build_index(snapshot);
         self.builds.fetch_add(1, Ordering::Relaxed);
-        inner.latest_seq = req_seq;
-        inner.latest_snapshot = Arc::downgrade(snapshot);
-        inner.cached = Some(CachedContractIndex {
-            snapshot: Arc::downgrade(snapshot),
-            built_ist_ns: snapshot.built_ist_ns,
-            row_count: snapshot.rows.len(),
-            map,
-        });
-        inner
-            .cached
-            .as_ref()
-            .and_then(|idx| idx.map.get(name).cloned())
+        let result = built.map.get(name).cloned();
+        let (shed_displaced, displaced) =
+            self.try_install_cached(snapshot, req_seq, generation, built);
+        drop(shed_displaced);
+        drop(displaced);
+        result
     }
 }
 
@@ -913,28 +989,30 @@ fn flow_unavailable_page() -> Response {
     )
 }
 
-/// The index options at the money and the busiest contracts.
-// TEST-EXEMPT: covered by test_flow_pages_answer_before_the_first_picture (tests/route_coverage.rs).
-pub async fn flow_list() -> Response {
-    let Some((s, day, publish_seq)) = latest_option_chain_with_day() else {
+type PublishedChainFn = fn() -> Option<(Arc<ChainSnapshot>, Arc<FlowDay>, u64)>;
+
+async fn flow_list_with(
+    latest_chain: impl Fn() -> Option<(Arc<ChainSnapshot>, Arc<FlowDay>, u64)> + Send + Sync + 'static,
+    drawn: &'static FlowDrawnPages,
+    shed_gen: impl Fn() -> u64 + Send + Sync + 'static,
+) -> Response {
+    let Some((s, day, publish_seq)) = latest_chain() else {
         return plain_page(StatusCode::OK, TITLE, REFRESH_SECS, NONE_YET);
     };
-    let generation = tickvault_storage::memory_watchdog::shed_generation();
+    let generation = shed_gen();
     if let Some(body) =
-        FLOW_DRAWN.get_for_snapshot("", &s, &day, publish_seq, Instant::now(), generation)
+        drawn.get_for_snapshot("", &s, &day, publish_seq, Instant::now(), generation)
     {
         return plain_page(StatusCode::OK, TITLE, REFRESH_SECS, &body);
     }
     let rendered = crate::response_cache::run_blocking_bounded(move || {
-        let gen_now = tickvault_storage::memory_watchdog::shed_generation();
+        let gen_now = shed_gen();
         let body: Arc<str> = Arc::from(list_html(&s, &day, now_ist_ns()));
-        let put_gen = tickvault_storage::memory_watchdog::shed_generation();
+        let put_gen = shed_gen();
         if put_gen > gen_now {
-            FLOW_DRAWN.shed_if_signalled_at(put_gen);
-        } else if latest_option_chain_with_day()
-            .is_some_and(|(_, _, latest_seq)| latest_seq == publish_seq)
-        {
-            FLOW_DRAWN.put_for_snapshot(
+            drawn.shed_if_signalled_at(put_gen);
+        } else if latest_chain().is_some_and(|(_, _, latest_seq)| latest_seq == publish_seq) {
+            drawn.put_for_snapshot(
                 FlowDrawnPage {
                     key: Arc::from(""),
                     drawn: Instant::now(),
@@ -954,10 +1032,14 @@ pub async fn flow_list() -> Response {
     })
 }
 
-/// One contract, by tickvault's own name. 404 for a name that is not listed.
-// TEST-EXEMPT: covered by test_flow_pages_answer_before_the_first_picture (tests/route_coverage.rs).
-pub async fn flow_of(Path(contract): Path<String>) -> Response {
-    let Some((s, day, publish_seq)) = latest_option_chain_with_day() else {
+async fn flow_of_with(
+    contract: String,
+    latest_chain: impl Fn() -> Option<(Arc<ChainSnapshot>, Arc<FlowDay>, u64)> + Send + Sync + 'static,
+    drawn: &'static FlowDrawnPages,
+    index: &'static ContractNameIndex,
+    shed_gen: impl Fn() -> u64 + Send + Sync + 'static,
+) -> Response {
+    let Some((s, day, publish_seq)) = latest_chain() else {
         return plain_page(
             StatusCode::NOT_FOUND,
             TITLE,
@@ -965,20 +1047,20 @@ pub async fn flow_of(Path(contract): Path<String>) -> Response {
             "<p>There is no option under that name now. <a href=\"/flow\">All options</a></p>",
         );
     };
-    let generation = tickvault_storage::memory_watchdog::shed_generation();
+    let generation = shed_gen();
     if let Some(body) =
-        FLOW_DRAWN.get_for_snapshot(&contract, &s, &day, publish_seq, Instant::now(), generation)
+        drawn.get_for_snapshot(&contract, &s, &day, publish_seq, Instant::now(), generation)
     {
         return plain_page(StatusCode::OK, &contract, REFRESH_SECS, &body);
     }
     let lookup_name = contract.clone();
     let rendered = crate::response_cache::run_blocking_bounded(move || {
-        let gen_now = tickvault_storage::memory_watchdog::shed_generation();
-        let index_seq = latest_option_chain_with_day()
+        let gen_now = shed_gen();
+        let index_seq = latest_chain()
             .is_some_and(|(_, _, latest_seq)| latest_seq == publish_seq)
             .then_some(publish_seq);
         let body = contracts_html_indexed(
-            &CONTRACT_INDEX,
+            index,
             &s,
             &lookup_name,
             &day,
@@ -987,14 +1069,12 @@ pub async fn flow_of(Path(contract): Path<String>) -> Response {
             gen_now,
         )?;
         let body: Arc<str> = Arc::from(body);
-        let put_gen = tickvault_storage::memory_watchdog::shed_generation();
+        let put_gen = shed_gen();
         if put_gen > gen_now {
-            FLOW_DRAWN.shed_if_signalled_at(put_gen);
-            CONTRACT_INDEX.shed_if_signalled_at(put_gen);
-        } else if latest_option_chain_with_day()
-            .is_some_and(|(_, _, latest_seq)| latest_seq == publish_seq)
-        {
-            FLOW_DRAWN.put_for_snapshot(
+            drawn.shed_if_signalled_at(put_gen);
+            index.shed_if_signalled_at(put_gen);
+        } else if latest_chain().is_some_and(|(_, _, latest_seq)| latest_seq == publish_seq) {
+            drawn.put_for_snapshot(
                 FlowDrawnPage {
                     key: Arc::from(lookup_name.as_str()),
                     drawn: Instant::now(),
@@ -1019,6 +1099,32 @@ pub async fn flow_of(Path(contract): Path<String>) -> Response {
         ),
         None => flow_unavailable_page(),
     }
+}
+
+/// The index options at the money and the busiest contracts.
+// TEST-EXEMPT: covered by test_flow_pages_answer_before_the_first_picture (tests/route_coverage.rs).
+pub async fn flow_list() -> Response {
+    let latest: PublishedChainFn = latest_option_chain_with_day;
+    flow_list_with(
+        latest,
+        &FLOW_DRAWN,
+        tickvault_storage::memory_watchdog::shed_generation,
+    )
+    .await
+}
+
+/// One contract, by tickvault's own name. 404 for a name that is not listed.
+// TEST-EXEMPT: covered by test_flow_pages_answer_before_the_first_picture (tests/route_coverage.rs).
+pub async fn flow_of(Path(contract): Path<String>) -> Response {
+    let latest: PublishedChainFn = latest_option_chain_with_day;
+    flow_of_with(
+        contract,
+        latest,
+        &FLOW_DRAWN,
+        &CONTRACT_INDEX,
+        tickvault_storage::memory_watchdog::shed_generation,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -1708,5 +1814,484 @@ mod wave42_tests {
             flow_unavailable_page().status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+}
+
+#[cfg(test)]
+mod wave49_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use tickvault_common::option_chain::flow::FlowMinute;
+    use tickvault_common::option_chain::flow::day::MAX_KEPT;
+    use tickvault_common::option_chain::pcr::Pcr;
+    use tickvault_common::option_chain::{ChainGroup, Unknown, blank_row};
+
+    fn make_group(
+        underlying: &str,
+        kind: DerivativeKind,
+        expiry_ymd: u32,
+        rows: std::ops::Range<usize>,
+    ) -> ChainGroup {
+        ChainGroup {
+            underlying: Arc::from(underlying),
+            underlying_key: None,
+            option_segment: 2,
+            kind,
+            expiry_ymd,
+            ends_ist_secs: Err(Unknown::NoClosingTime),
+            spot_paise: None,
+            spot_trade_ist_secs: None,
+            at_the_money_paise: Err(Unknown::NoSpot),
+            strikes_listed: 0,
+            contracts_listed: 0,
+            contracts_watched: 0,
+            pcr: Pcr::default(),
+            history: Arc::from([]),
+            rows,
+        }
+    }
+
+    fn make_row(id: u64, name: &str, lot: Option<u32>, day_volume: Option<u32>) -> ChainRow {
+        let mut r = blank_row(id, 2_400_000, OptionLeg::Ce);
+        r.contract = Arc::from(name);
+        r.lot = lot;
+        r.day_volume = day_volume;
+        r.last_paise = Some(10_500);
+        r.flow = Ok(FlowMinute {
+            buyer: 130,
+            seller: 65,
+            not_known: 325,
+        });
+        r
+    }
+
+    #[test]
+    fn test_wave49_chosen_o1_nearest_expiry_and_partial_select_matches_oracle() {
+        let mut rows = Vec::new();
+        // Index ATM rows across unsorted expiries + stock group.
+        let mut nifty_far = make_row(500, "NIFTY-05Jan-24000-CE", Some(65), Some(6_500));
+        nifty_far.steps_from_money = Some(0);
+        let mut nifty_near = make_row(501, "NIFTY-29Dec-24000-CE", Some(65), Some(65_000));
+        nifty_near.steps_from_money = Some(0);
+        let mut nifty_otm = make_row(502, "NIFTY-29Dec-24050-CE", Some(65), Some(6_500));
+        nifty_otm.steps_from_money = Some(1);
+        let mut bank_near = make_row(503, "BANKNIFTY-29Dec-52000-PE", Some(30), Some(30_000));
+        bank_near.steps_from_money = Some(0);
+        let mut stock_atm = make_row(504, "RELIANCE-29Dec-1300-CE", Some(250), Some(25_000));
+        stock_atm.steps_from_money = Some(0);
+        rows.extend([nifty_far, nifty_near, nifty_otm, bank_near, stock_atm]);
+
+        // Add 120 rows including ties on lot counts across descending security_ids
+        // and invalid lot/volume rows to verify exact deterministic tie-breaking.
+        for i in 0..120u64 {
+            let sid = 10_000 - i;
+            let lots = (i % 15) as u32;
+            let lot = if i % 29 == 0 { Some(0) } else { Some(10) };
+            let vol = if i % 31 == 0 {
+                None
+            } else {
+                Some(lots * 10 + (i as u32 % 10))
+            };
+            rows.push(make_row(sid, &format!("TIE-{sid}-CE"), lot, vol));
+        }
+
+        let snap = ChainSnapshot {
+            minute_ist_secs: 1_798_103_700,
+            built_ist_ns: 1_798_103_762 * NANOS_PER_SEC,
+            since_ist_ns: None,
+            packets_missed: 0,
+            unplaced: 0,
+            old_after_secs: 5,
+            groups: vec![
+                // Far expiry placed BEFORE near expiry to prove nearest-expiry lookup
+                // does not assume sorted group order.
+                make_group("NIFTY", DerivativeKind::Index, 20_270_105, 0..1),
+                make_group("NIFTY", DerivativeKind::Index, 20_261_229, 1..3),
+                make_group("BANKNIFTY", DerivativeKind::Index, 20_261_229, 3..4),
+                make_group("RELIANCE", DerivativeKind::Stock, 20_261_229, 4..5),
+            ],
+            rows,
+        };
+
+        let (money, busy) = chosen(&snap);
+        let money_ids: Vec<u64> = money.iter().map(|r| r.security_id).collect();
+        assert_eq!(money_ids, vec![501, 503]);
+
+        // Naive full-sort oracle matching the original specification.
+        let mut oracle_busy: Vec<(u32, &ChainRow)> = snap
+            .rows
+            .iter()
+            .filter_map(|r| {
+                let lot = r.lot.filter(|l| *l > 0)?;
+                let n = r.day_volume.map(|v| v / lot).filter(|n| *n > 0)?;
+                Some((n, r))
+            })
+            .collect();
+        oracle_busy.sort_unstable_by_key(|(lots, r)| (Reverse(*lots), r.security_id));
+        oracle_busy.truncate(BUSIEST);
+
+        let got_ids: Vec<u64> = busy.iter().map(|r| r.security_id).collect();
+        let want_ids: Vec<u64> = oracle_busy.iter().map(|(_, r)| r.security_id).collect();
+        assert_eq!(got_ids.len(), BUSIEST);
+        assert_eq!(got_ids, want_ids);
+
+        // Multi-minute FlowDay: table() using day.total_of matches total_of(&day.line_of()).
+        let mut snap2 = snap.clone();
+        snap2.minute_ist_secs += 60;
+        let day = FlowDay::default()
+            .with(&snap, MAX_KEPT)
+            .with(&snap2, MAX_KEPT);
+        for r in &money {
+            assert_eq!(
+                day.total_of(r.security_id, r.segment),
+                total_of(&day.line_of(r.security_id, r.segment))
+            );
+        }
+        let html = table("ATM", &money, &snap2, &day, snap2.built_ist_ns);
+        assert!(html.contains("<td>260</td><td>130</td><td>+130</td>"));
+    }
+
+    #[test]
+    fn test_wave49_flow_drawn_put_superseding_and_same_seq_pointer_mismatch() {
+        let cache = FlowDrawnPages::new_at(0);
+        let now = Instant::now();
+        let snap1 = Arc::new(ChainSnapshot {
+            minute_ist_secs: 1_798_103_700,
+            built_ist_ns: 1_000,
+            since_ist_ns: None,
+            packets_missed: 0,
+            unplaced: 0,
+            old_after_secs: 5,
+            groups: Vec::new(),
+            rows: vec![make_row(1, "OPT-1-CE", Some(65), Some(650))],
+        });
+        let snap2 = Arc::new(ChainSnapshot {
+            built_ist_ns: 2_000,
+            ..(*snap1).clone()
+        });
+        let snap2_other = Arc::new(ChainSnapshot {
+            built_ist_ns: 2_000,
+            ..(*snap1).clone()
+        });
+        let day1 = Arc::new(FlowDay::default().with(&snap1, MAX_KEPT));
+        let day2 = Arc::new(FlowDay::default().with(&snap2, MAX_KEPT));
+        let day2_other = Arc::new(FlowDay::default().with(&snap2_other, MAX_KEPT));
+        let mk = |key: &str, body: &str| FlowDrawnPage {
+            key: Arc::from(key),
+            drawn: now,
+            body: Arc::from(body),
+        };
+
+        // Direct put_for_snapshot without prior get_for_snapshot advances latest_seq
+        // from 0 -> 1 and then 1 -> 2, superseding seq=1 entries cleanly.
+        cache.put_for_snapshot(mk("K1", "seq1-body"), &snap1, &day1, 1, 0);
+        assert_eq!(
+            cache
+                .get_for_snapshot("K1", &snap1, &day1, 1, now, 0)
+                .as_deref(),
+            Some("seq1-body")
+        );
+        cache.put_for_snapshot(mk("K2", "seq2-body"), &snap2, &day2, 2, 0);
+        assert!(
+            cache
+                .get_for_snapshot("K1", &snap1, &day1, 1, now, 0)
+                .is_none(),
+            "superseded seq=1 entry must be evicted on seq=2 put"
+        );
+        assert_eq!(
+            cache
+                .get_for_snapshot("K2", &snap2, &day2, 2, now, 0)
+                .as_deref(),
+            Some("seq2-body")
+        );
+
+        // Same publish_seq (2) with a mismatched snapshot or day pointer while
+        // latest_snapshot/latest_day are live must be refused without mutating cache.
+        cache.put_for_snapshot(mk("K-BAD-SNAP", "bad"), &snap2_other, &day2, 2, 0);
+        cache.put_for_snapshot(mk("K-BAD-DAY", "bad"), &snap2, &day2_other, 2, 0);
+        assert!(
+            cache
+                .get_for_snapshot("K-BAD-SNAP", &snap2_other, &day2, 2, now, 0)
+                .is_none()
+        );
+        assert!(
+            cache
+                .get_for_snapshot("K-BAD-DAY", &snap2, &day2_other, 2, now, 0)
+                .is_none()
+        );
+        assert_eq!(
+            cache
+                .get_for_snapshot("K2", &snap2, &day2, 2, now, 0)
+                .as_deref(),
+            Some("seq2-body")
+        );
+    }
+
+    #[test]
+    fn test_wave49_contract_index_concurrent_lookup_and_stale_install_refusal() {
+        let index = Arc::new(ContractNameIndex::new_at(0));
+        let mut rows = Vec::with_capacity(2_000);
+        for i in 0..2_000u64 {
+            rows.push(make_row(
+                i + 1,
+                &format!("CONC-{i:04}-CE"),
+                Some(65),
+                Some(650),
+            ));
+        }
+        let snap1 = Arc::new(ChainSnapshot {
+            minute_ist_secs: 1_798_103_700,
+            built_ist_ns: 10_000,
+            since_ist_ns: None,
+            packets_missed: 0,
+            unplaced: 0,
+            old_after_secs: 5,
+            groups: Vec::new(),
+            rows,
+        });
+
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8usize)
+            .map(|tid| {
+                let idx = Arc::clone(&index);
+                let snap = Arc::clone(&snap1);
+                let b = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    b.wait();
+                    let target = format!("CONC-{:04}-CE", tid * 100);
+                    let got = idx
+                        .lookup_for_snapshot(&snap, &target, Some(1), 0)
+                        .expect("concurrent lookup must resolve");
+                    assert_eq!(got.iter().collect::<Vec<_>>(), vec![tid * 100]);
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("worker thread must not panic");
+        }
+        let builds_after_race = index.builds.load(Ordering::Relaxed);
+        assert!(builds_after_race >= 1);
+        // Post-build lookups hit the cached Arc with zero additional builds.
+        for probe in ["CONC-0000-CE", "CONC-1999-CE"] {
+            assert!(
+                index
+                    .lookup_for_snapshot(&snap1, probe, Some(1), 0)
+                    .is_some()
+            );
+        }
+        assert_eq!(index.builds.load(Ordering::Relaxed), builds_after_race);
+
+        // Stale or duplicate try_install_cached refuses to overwrite and returns
+        // the rejected Arc for drop outside the mutex.
+        let dup_built = ContractNameIndex::build_index(&snap1);
+        let (shed_d, rejected) = index.try_install_cached(&snap1, 1, 0, Arc::clone(&dup_built));
+        assert!(shed_d.is_none());
+        assert!(rejected.is_some_and(|r| Arc::ptr_eq(&r, &dup_built)));
+
+        // Newer snapshot seq=2 installs cleanly and displaces seq=1 outside lock.
+        let snap2 = Arc::new(ChainSnapshot {
+            built_ist_ns: 20_000,
+            ..(*snap1).clone()
+        });
+        let built2 = ContractNameIndex::build_index(&snap2);
+        let (_, displaced) = index.try_install_cached(&snap2, 2, 0, built2);
+        assert!(displaced.is_some());
+
+        // Pre-shed build (generation=0 after shed to generation=1) is rejected.
+        index.shed_if_signalled_at(1);
+        let stale_built = ContractNameIndex::build_index(&snap2);
+        let (_, rejected_pre_shed) =
+            index.try_install_cached(&snap2, 2, 0, Arc::clone(&stale_built));
+        assert!(rejected_pre_shed.is_some_and(|r| Arc::ptr_eq(&r, &stale_built)));
+    }
+
+    #[tokio::test]
+    async fn test_wave49_flow_list_and_flow_of_http_states() {
+        static TEST_DRAWN: FlowDrawnPages = FlowDrawnPages::new_at(0);
+        static TEST_INDEX: ContractNameIndex = ContractNameIndex::new_at(0);
+
+        let body_text = |resp: Response| async move {
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .expect("body");
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        };
+
+        // 1. Empty snapshot -> /flow 200 NONE_YET, /flow/{contract} 404.
+        let (status, html) = body_text(flow_list_with(|| None, &TEST_DRAWN, || 0).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("No numbers yet"));
+
+        let (status, html) = body_text(
+            flow_of_with(
+                "MISSING".to_owned(),
+                || None,
+                &TEST_DRAWN,
+                &TEST_INDEX,
+                || 0,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(html.contains("no option under that name"));
+
+        // 2. Published snapshot -> cache miss then cache hit for both /flow and /flow/{contract}.
+        let snap = Arc::new(ChainSnapshot {
+            minute_ist_secs: 1_798_103_700,
+            built_ist_ns: 1_798_103_762 * NANOS_PER_SEC,
+            since_ist_ns: None,
+            packets_missed: 0,
+            unplaced: 0,
+            old_after_secs: 5,
+            groups: vec![make_group("NIFTY", DerivativeKind::Index, 20_261_229, 0..1)],
+            rows: vec![{
+                let mut r = make_row(42, "NIFTY-29Dec-24000-CE", Some(65), Some(6_500));
+                r.steps_from_money = Some(0);
+                r
+            }],
+        });
+        let day = Arc::new(FlowDay::default().with(&snap, MAX_KEPT));
+        let s_clone = Arc::clone(&snap);
+        let d_clone = Arc::clone(&day);
+        let latest = move || Some((Arc::clone(&s_clone), Arc::clone(&d_clone), 1u64));
+
+        let (s1, h1) = body_text(flow_list_with(latest.clone(), &TEST_DRAWN, || 0).await).await;
+        let (s2, h2) = body_text(flow_list_with(latest.clone(), &TEST_DRAWN, || 0).await).await;
+        assert_eq!((s1, s2), (StatusCode::OK, StatusCode::OK));
+        assert_eq!(h1, h2);
+        assert!(h1.contains("NIFTY-29Dec-24000-CE"));
+
+        let (s3, h3) = body_text(
+            flow_of_with(
+                "NIFTY-29Dec-24000-CE".to_owned(),
+                latest.clone(),
+                &TEST_DRAWN,
+                &TEST_INDEX,
+                || 0,
+            )
+            .await,
+        )
+        .await;
+        let (s4, h4) = body_text(
+            flow_of_with(
+                "NIFTY-29Dec-24000-CE".to_owned(),
+                latest.clone(),
+                &TEST_DRAWN,
+                &TEST_INDEX,
+                || 0,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!((s3, s4), (StatusCode::OK, StatusCode::OK));
+        assert_eq!(h3, h4);
+        assert!(h3.contains("<h1>NIFTY-29Dec-24000-CE</h1>"));
+
+        // 3. Unknown contract against a live snapshot -> 404.
+        let (s_miss, _) = body_text(
+            flow_of_with(
+                "NO-SUCH-CONTRACT".to_owned(),
+                latest.clone(),
+                &TEST_DRAWN,
+                &TEST_INDEX,
+                || 0,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(s_miss, StatusCode::NOT_FOUND);
+
+        // 4. Shed generation advances mid-render (put_gen > gen_now) -> triggers shed
+        //    on both flow_list_with and flow_of_with and still serves 200.
+        let list_shed_ticks = Arc::new(AtomicUsize::new(0));
+        let list_shed_clone = Arc::clone(&list_shed_ticks);
+        let s_shed = Arc::clone(&snap);
+        let d_shed = Arc::clone(&day);
+        let (s5, _) = body_text(
+            flow_list_with(
+                move || Some((Arc::clone(&s_shed), Arc::clone(&d_shed), 2u64)),
+                &TEST_DRAWN,
+                move || {
+                    let n = list_shed_clone.fetch_add(1, Ordering::Relaxed);
+                    if n >= 2 { 1 } else { 0 }
+                },
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(s5, StatusCode::OK);
+
+        let of_shed_ticks = Arc::new(AtomicUsize::new(0));
+        let of_shed_clone = Arc::clone(&of_shed_ticks);
+        let s_shed2 = Arc::clone(&snap);
+        let d_shed2 = Arc::clone(&day);
+        let (s6, _) = body_text(
+            flow_of_with(
+                "NIFTY-29Dec-24000-CE".to_owned(),
+                move || Some((Arc::clone(&s_shed2), Arc::clone(&d_shed2), 3u64)),
+                &TEST_DRAWN,
+                &TEST_INDEX,
+                move || {
+                    let n = of_shed_clone.fetch_add(1, Ordering::Relaxed);
+                    if n >= 2 { 2 } else { 1 }
+                },
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(s6, StatusCode::OK);
+
+        // 5. Snapshot superseded mid-render (latest_seq != publish_seq) skips caching.
+        let sup_ticks = Arc::new(AtomicUsize::new(0));
+        let sup_clone = Arc::clone(&sup_ticks);
+        let s_sup = Arc::clone(&snap);
+        let d_sup = Arc::clone(&day);
+        let (s7, _) = body_text(
+            flow_list_with(
+                move || {
+                    let seq = if sup_clone.fetch_add(1, Ordering::Relaxed) == 0 {
+                        4
+                    } else {
+                        5
+                    };
+                    Some((Arc::clone(&s_sup), Arc::clone(&d_sup), seq))
+                },
+                &TEST_DRAWN,
+                || 2,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(s7, StatusCode::OK);
+
+        let sup_of_ticks = Arc::new(AtomicUsize::new(0));
+        let sup_of_clone = Arc::clone(&sup_of_ticks);
+        let s_sup2 = Arc::clone(&snap);
+        let d_sup2 = Arc::clone(&day);
+        let (s8, _) = body_text(
+            flow_of_with(
+                "NIFTY-29Dec-24000-CE".to_owned(),
+                move || {
+                    let seq = if sup_of_clone.fetch_add(1, Ordering::Relaxed) == 0 {
+                        6
+                    } else {
+                        7
+                    };
+                    Some((Arc::clone(&s_sup2), Arc::clone(&d_sup2), seq))
+                },
+                &TEST_DRAWN,
+                &TEST_INDEX,
+                || 2,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(s8, StatusCode::OK);
+
+        // Clean up static test caches so sanitizer runs see zero retained allocations.
+        TEST_DRAWN.shed_if_signalled_at(u64::MAX);
+        TEST_INDEX.shed_if_signalled_at(u64::MAX);
     }
 }

@@ -1101,4 +1101,81 @@ mod tests {
         );
         assert!(updates.is_empty());
     }
+
+    #[test]
+    fn test_wave49_reconcile_alias_hops_unknown_status_duplicate_ranks_and_tracing_coverage() {
+        tracing::subscriber::with_default(SinkSubscriber, || {
+            let mut oms = HashMap::new();
+            oms.insert(
+                "ORD-RANK".to_owned(),
+                make_managed_order("ORD-RANK", OrderStatus::Transit),
+            );
+            oms.insert(
+                "ORD-GHOST".to_owned(),
+                make_managed_order("ORD-GHOST", OrderStatus::Pending),
+            );
+
+            // 4+-hop alias chain (A0 -> A1 -> A2 -> A3 -> A4 -> A5) exercises the
+            // loop-exhaustion return in resolve_canonical_id (L128), plus aliases for
+            // duplicate broker rows and duplicate active-order entries.
+            let mut aliases = HashMap::new();
+            aliases.insert("A0".to_owned(), "A1".to_owned());
+            aliases.insert("A1".to_owned(), "A2".to_owned());
+            aliases.insert("A2".to_owned(), "A3".to_owned());
+            aliases.insert("A3".to_owned(), "A4".to_owned());
+            aliases.insert("A4".to_owned(), "A5".to_owned());
+            aliases.insert("ALIAS-RANK".to_owned(), "ORD-RANK".to_owned());
+            aliases.insert("ALIAS-GHOST".to_owned(), "ORD-GHOST".to_owned());
+
+            assert_eq!(resolve_canonical_id("A0", &oms, &aliases), "A4");
+
+            // Duplicate broker rows stepping through every OrderStatus variant cover all
+            // status_progress_rank arms (L131-142) and duplicate dedup warning (L233-242),
+            // while an unknown broker status covers L206-220 and A0 covers missing_from_oms.
+            let broker = vec![
+                make_dhan_order("UNK-1", "MYSTERY_BROKER_STATUS"),
+                make_dhan_order("ORD-RANK", "TRANSIT"),
+                make_dhan_order("ALIAS-RANK", "PENDING"),
+                make_dhan_order("ORD-RANK", "CONFIRMED"),
+                make_dhan_order("ALIAS-RANK", "TRIGGERED"),
+                make_dhan_order("ORD-RANK", "PART_TRADED"),
+                make_dhan_order("ALIAS-RANK", "REJECTED"),
+                make_dhan_order("ORD-RANK", "CANCELLED"),
+                make_dhan_order("ALIAS-RANK", "EXPIRED"),
+                make_dhan_order("ORD-RANK", "TRADED"),
+                make_dhan_order("ALIAS-RANK", "CLOSED"),
+                make_dhan_order("A0", "CONFIRMED"),
+            ];
+
+            // Pass duplicate active entries resolving to the same canonical ghost ID
+            // (exercises seen_active dedup at L352-354 and ghost logging at L356-361).
+            let ghost_ref = oms.get("ORD-GHOST").expect("tracked ghost");
+            let rank_ref = oms.get("ORD-RANK").expect("tracked rank");
+            let active = [
+                ("ORD-GHOST", ghost_ref),
+                ("ALIAS-GHOST", ghost_ref),
+                ("ORD-RANK", rank_ref),
+            ];
+
+            let (report, updates) =
+                reconcile_orders_with_active_aliases(&oms, active, &aliases, &broker);
+            assert_eq!(report.total_checked, 2);
+            assert_eq!(report.mismatches_found, 1);
+            assert_eq!(report.mismatched_order_ids, vec!["ORD-RANK"]);
+            assert_eq!(report.missing_from_oms, 1);
+            assert_eq!(
+                report.missing_from_dhan, 1,
+                "duplicate active alias for same ghost order must count once"
+            );
+            assert_eq!(updates.len(), 1);
+            assert_eq!(updates[0].order_id, "ORD-RANK");
+            assert_eq!(updates[0].status, OrderStatus::Closed);
+
+            // Clean reconciliation pass under tracing covers info! path (L387-390).
+            let clean_oms: HashMap<String, ManagedOrder> = HashMap::new();
+            let (clean_rep, clean_upd) = reconcile_orders(&clean_oms, &[]);
+            assert_eq!(clean_rep.total_checked, 0);
+            assert!(clean_upd.is_empty());
+        });
+    }
 }

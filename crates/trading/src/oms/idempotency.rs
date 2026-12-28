@@ -968,4 +968,59 @@ mod tests {
         tracker.clear();
         assert!(tracker.multi_slice_correlations().is_empty());
     }
+
+    struct SinkSubscriber;
+    impl tracing::Subscriber for SinkSubscriber {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, _: &tracing::Event<'_>) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn test_wave49_idempotency_refusal_logging_and_multi_slice_capacity_exhausted() {
+        tracing::subscriber::with_default(SinkSubscriber, || {
+            let mut tracker = CorrelationTracker::new();
+            let too_long = "x".repeat(DHAN_CORRELATION_ID_MAX_LENGTH + 1);
+
+            // L293-302: track_ref IdTooLong with active tracing subscriber.
+            assert_eq!(
+                tracker.track_ref(&too_long, "ORD-LONG".to_owned()),
+                TrackOutcome::IdTooLong
+            );
+            // L342-351: track_multi_slice IdTooLong with active tracing subscriber.
+            assert_eq!(
+                tracker.track_multi_slice(&too_long),
+                TrackOutcome::IdTooLong
+            );
+            assert!(tracker.is_empty());
+
+            // Fill to MAX_TRACKED_CORRELATIONS, then verify CapacityExhausted on BOTH
+            // track_ref (L317-330) and track_multi_slice (L359-370), while upgrading an
+            // already-tracked correlation at capacity succeeds as Replaced.
+            fill(&mut tracker, MAX_TRACKED_CORRELATIONS);
+            assert_eq!(
+                tracker.track_ref("over-cap-single", "ORD-CAP".to_owned()),
+                TrackOutcome::CapacityExhausted
+            );
+            assert_eq!(
+                tracker.track_multi_slice("over-cap-slice"),
+                TrackOutcome::CapacityExhausted
+            );
+            assert!(!tracker.is_multi_slice("over-cap-slice"));
+            assert_eq!(tracker.len(), MAX_TRACKED_CORRELATIONS);
+
+            assert_eq!(tracker.track_multi_slice("corr-0"), TrackOutcome::Replaced);
+            assert!(tracker.is_multi_slice("corr-0"));
+            assert!(tracker.get_order_id("corr-0").is_none());
+            assert_eq!(tracker.len(), MAX_TRACKED_CORRELATIONS);
+        });
+    }
 }

@@ -3712,4 +3712,100 @@ mod select_equivalence {
         let err = read("[]").err().expect("not a map").to_string();
         assert!(err.contains("dated stock mapping"), "{err}");
     }
+
+    #[tokio::test]
+    async fn test_wave49_stock_movers_mtf_bounds_refused_eviction_oversize_and_bad_as_of() {
+        // 1. L220: parse_mtf_terms rejects empty entries map.
+        let date = "2026-12-24";
+        let day_epoch = 1_798_103_700i64; // 2026-12-24 09:15 IST -> same IST date
+        assert!(
+            parse_mtf_terms(
+                date,
+                Some(day_epoch),
+                Some(day_epoch),
+                Some(&serde_json::json!({}))
+            )
+            .is_none()
+        );
+
+        // 2. L261: mtf_versions rejects mtf_history exceeding MAX_MTF_HISTORY_INTERVALS.
+        let oversized_history = MappingMtfFields {
+            mtf_history: Some(serde_json::Value::Array(vec![
+                serde_json::json!({});
+                MAX_MTF_HISTORY_INTERVALS + 1
+            ])),
+            ..Default::default()
+        };
+        assert!(oversized_history.mtf_versions(date).is_none());
+
+        // 3. L410: parse_memberships rejects > MAX_INDEX_NAMES distinct index labels.
+        let count = MAX_INDEX_NAMES + 1;
+        let mappings: Vec<serde_json::Value> = (0..count)
+            .map(|i| {
+                serde_json::json!({
+                    "index_name": format!("IDX-{i}"),
+                    "symbol": "STOCK1",
+                    "security_id": 1001,
+                    "exchange_segment": EXCHANGE_SEGMENT_NSE_EQ,
+                })
+            })
+            .collect();
+        let artifact_bytes = serde_json::to_vec(&serde_json::json!({
+            "trading_date_ist": date,
+            "resolved": count,
+            "unresolved": 0,
+            "mappings": mappings,
+        }))
+        .expect("serialize artifact");
+        assert_eq!(
+            parse_memberships(&artifact_bytes, date).unwrap_err(),
+            "too many stocks or indices"
+        );
+
+        // 4. L458-466: warn_refused_once warns once per version and evicts oldest
+        //    entries once REFUSED_FILES_KEPT is reached.
+        let now_sys = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mk_refused = |i: usize| {
+            (
+                std::path::PathBuf::from(format!(
+                    "/tmp/wave49-refused-{}-{i}.json",
+                    std::process::id()
+                )),
+                64u64 + i as u64,
+                now_sys,
+            )
+        };
+        assert!(warn_refused_once(mk_refused(0), "bad-0"));
+        assert!(!warn_refused_once(mk_refused(0), "bad-0"));
+        for i in 1..=(REFUSED_FILES_KEPT + 1) {
+            assert!(warn_refused_once(mk_refused(i), "bad-evict"));
+        }
+        // Entry 0 was evicted after REFUSED_FILES_KEPT newer files pushed through.
+        assert!(warn_refused_once(mk_refused(0), "bad-0-reappear"));
+
+        // 5. L477-478: load_memberships refuses an oversized file (> MAX_DAILY_MAPPING_BYTES).
+        let dir = std::env::temp_dir().join(format!("tv-w49-oversize-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let file_path = dir.join(format!("{INDEX_MAPPING_PREFIX}{date}.json"));
+        let f = std::fs::File::create(&file_path).expect("create oversized file");
+        f.set_len((MAX_DAILY_MAPPING_BYTES + 1) as u64)
+            .expect("set sparse length");
+        drop(f);
+        assert!(load_memberships(&dir, date).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 6. L983-984: get_stock_movers returns 400 Bad Request when as_of has valid
+        //    wire shape (`YYYY-MM-DDTHH:MM`) but is not a real calendar date (Feb 30).
+        let state = fno_stocks::tests::mock_state(1);
+        let resp = get_stock_movers(
+            State(state),
+            Query(Filter {
+                as_of: Some("2026-02-30T10:00".to_owned()),
+                ..Filter::default()
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+    }
 }

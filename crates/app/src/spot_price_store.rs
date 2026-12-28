@@ -383,10 +383,11 @@ impl SpotPriceStore {
         Self::for_trading_day(ist_day_now())
     }
 
-    /// An empty store gated to the given IST day number.
+    /// An empty store gated to the given IST trading-day number.
     ///
-    /// Production uses [`Self::new`]; this exists so a test can feed ticks
-    /// stamped on a fixed historical day without the day gate refusing them.
+    /// Used by the Choice B live drain (`trading_session_day_number_now()`, so a
+    /// `00:00..00:02:59 D+1` winter restart still admits Day `D` ticks until
+    /// `07:30 IST`) and by tests feeding ticks on a fixed historical day.
     #[must_use]
     pub fn for_trading_day(ist_day: i64) -> Self {
         Self {
@@ -670,19 +671,22 @@ impl SpotPriceStore {
     /// that calls this more often than the tallies move re-states the same
     /// number rather than double-counting.
     pub fn publish_metrics(&self) {
+        let m = spot_price_metrics();
         #[allow(clippy::cast_precision_loss)]
         // APPROVED: bounded by MAX_TRACKED_INSTRUMENTS (25,000), far inside
         // exact f64 integer range.
-        metrics::gauge!(TRACKED_GAUGE).set(self.tracked() as f64);
-        metrics::counter!(REJECTED_VALUE_COUNTER)
+        m.tracked.set(self.tracked() as f64);
+        m.rejected_value
             .absolute(self.rejected_value.load(Ordering::Relaxed));
-        metrics::counter!(STALE_DAY_COUNTER).absolute(self.stale_day.load(Ordering::Relaxed));
-        metrics::counter!(OLDER_THAN_HELD_COUNTER)
+        m.stale_day.absolute(self.stale_day.load(Ordering::Relaxed));
+        m.older_than_held
             .absolute(self.older_than_held.load(Ordering::Relaxed));
-        metrics::counter!(FUTURE_DAY_COUNTER).absolute(self.future_day.load(Ordering::Relaxed));
-        metrics::counter!(FUTURE_TIME_CAPPED_COUNTER)
+        m.future_day
+            .absolute(self.future_day.load(Ordering::Relaxed));
+        m.future_time_capped
             .absolute(self.future_time_capped.load(Ordering::Relaxed));
-        metrics::counter!(REFUSED_COUNTER).absolute(self.refused_capacity.load(Ordering::Relaxed));
+        m.refused
+            .absolute(self.refused_capacity.load(Ordering::Relaxed));
     }
 
     /// Ticks refused because their exchange trade time was from a LATER IST
@@ -744,6 +748,44 @@ impl SpotPriceStore {
         self.trading_day.store(ist_day, Ordering::Release);
         self.prices.pin().clear();
     }
+}
+
+/// Pre-resolved handles for [`SpotPriceStore::publish_metrics`] so
+/// `SCHED_FIFO` `tv-feed-drain` performs zero global metrics registry lookups
+/// on its 30 s arm (Wave 49).
+struct SpotPriceMetrics {
+    tracked: metrics::Gauge,
+    rejected_value: metrics::Counter,
+    stale_day: metrics::Counter,
+    older_than_held: metrics::Counter,
+    future_day: metrics::Counter,
+    future_time_capped: metrics::Counter,
+    refused: metrics::Counter,
+}
+
+impl SpotPriceMetrics {
+    fn resolve() -> Self {
+        Self {
+            tracked: metrics::gauge!(TRACKED_GAUGE),
+            rejected_value: metrics::counter!(REJECTED_VALUE_COUNTER),
+            stale_day: metrics::counter!(STALE_DAY_COUNTER),
+            older_than_held: metrics::counter!(OLDER_THAN_HELD_COUNTER),
+            future_day: metrics::counter!(FUTURE_DAY_COUNTER),
+            future_time_capped: metrics::counter!(FUTURE_TIME_CAPPED_COUNTER),
+            refused: metrics::counter!(REFUSED_COUNTER),
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn spot_price_metrics() -> &'static SpotPriceMetrics {
+    static HANDLES: std::sync::OnceLock<SpotPriceMetrics> = std::sync::OnceLock::new();
+    HANDLES.get_or_init(SpotPriceMetrics::resolve)
+}
+
+#[cfg(test)]
+fn spot_price_metrics() -> SpotPriceMetrics {
+    SpotPriceMetrics::resolve()
 }
 
 #[cfg(test)]

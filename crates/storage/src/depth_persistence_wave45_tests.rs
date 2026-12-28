@@ -2469,14 +2469,7 @@ fn test_wave45_depth_spill_nofollow_nonblock_sync_preserves_prior_frames_and_hel
         let _ = std::fs::remove_file(&target);
 
         // 4. FIFO at depth spill path fails non-blockingly without hanging.
-        rustix::fs::mknodat(
-            rustix::fs::CWD,
-            &target,
-            rustix::fs::FileType::Fifo,
-            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-            0,
-        )
-        .expect("create fifo");
+        crate::test_fifo::create_fifo(&target).expect("create fifo");
         assert!(
             spill_failed_depth_ilp(
                 &dir,
