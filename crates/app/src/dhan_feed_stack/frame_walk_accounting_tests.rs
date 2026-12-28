@@ -1140,3 +1140,181 @@ fn stacked_disconnect_packets_are_counted_per_packet_but_logged_once() {
         "order must be count -> latch -> log: counting outside the latch              keeps the rate visible, logging inside it keeps the drain free"
     );
 }
+
+static MCX_FUTCOM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Live `MCX_COMM` ticks whose `security_id` is in `MCX_FUTCOM_SPOT_IDS` feed
+/// `SpotPriceStore` under `ExchangeSegment::McxComm`, while `OPTFUT` legs,
+/// zero IDs, and same-ID ticks on `NSE_FNO`/`BSE_FNO` are strictly excluded.
+#[test]
+fn test_set_mcx_futcom_spot_ids_records_futcom_and_excludes_optfut() {
+    use tickvault_common::constants::EXCHANGE_SEGMENT_MCX_COMM;
+    use tickvault_common::types::ExchangeSegment;
+
+    let _guard = MCX_FUTCOM_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    set_mcx_futcom_spot_ids(&[0, 51_001]);
+
+    let mut ingest = LiveIngest::new(TickWriter::for_test(Feed::Dhan), 8);
+    floor_store_to_any_ltt(&ingest);
+
+    let mut bytes = Vec::new();
+    // Subscribed MCX FUTCOM -> must record under McxComm
+    bytes.extend_from_slice(&ticker_packet_in(
+        51_001,
+        EXCHANGE_SEGMENT_MCX_COMM,
+        75_125.5,
+    ));
+    // MCX OPTFUT (not in FUTCOM set) -> must NOT record
+    bytes.extend_from_slice(&ticker_packet_in(51_002, EXCHANGE_SEGMENT_MCX_COMM, 240.0));
+    // Zero ID on MCX_COMM -> must NOT record even though 0 was passed to setter
+    bytes.extend_from_slice(&ticker_packet_in(0, EXCHANGE_SEGMENT_MCX_COMM, 100.0));
+    // Same numeric ID 51_001 on NSE_FNO and BSE_FNO -> must NOT record
+    bytes.extend_from_slice(&ticker_packet_in(
+        51_001,
+        ExchangeSegment::NseFno.binary_code(),
+        320.0,
+    ));
+    bytes.extend_from_slice(&ticker_packet_in(
+        51_001,
+        ExchangeSegment::BseFno.binary_code(),
+        410.0,
+    ));
+
+    drain_one(&mut ingest, bytes);
+    let snap = ingest.spot_prices().snapshot_prices();
+    assert_eq!(
+        snap.get(&(51_001, EXCHANGE_SEGMENT_MCX_COMM)),
+        Some(&7_512_550),
+        "subscribed MCX FUTCOM LTP must be recorded in SpotPriceStore"
+    );
+    assert!(
+        !snap.contains_key(&(51_002, EXCHANGE_SEGMENT_MCX_COMM)),
+        "MCX OPTFUT leg must never be recorded as underlying spot"
+    );
+    assert!(
+        !snap.contains_key(&(0, EXCHANGE_SEGMENT_MCX_COMM)),
+        "zero security_id must never be recorded"
+    );
+    assert!(
+        !snap.contains_key(&(51_001, ExchangeSegment::NseFno.binary_code())),
+        "NSE_FNO contract sharing an MCX FUTCOM numeric id must never be recorded"
+    );
+    assert!(
+        !snap.contains_key(&(51_001, ExchangeSegment::BseFno.binary_code())),
+        "BSE_FNO contract sharing an MCX FUTCOM numeric id must never be recorded"
+    );
+
+    set_mcx_futcom_spot_ids(&[]);
+}
+
+/// When total selected contracts exceed the 4-socket pool room, MCX contracts
+/// stay inside `pool_contracts` (Sockets 1..4) and NEVER spill into NSE CAS
+/// Socket-0 `overflow`.
+#[test]
+fn test_mcx_contracts_are_excluded_from_socket0_overflow_routing() {
+    use tickvault_common::types::ExchangeSegment;
+
+    let instruments = vec![
+        SubscribeInstrument {
+            security_id: 1,
+            segment: ExchangeSegment::NseFno,
+        },
+        SubscribeInstrument {
+            security_id: 2,
+            segment: ExchangeSegment::McxComm,
+        },
+        SubscribeInstrument {
+            security_id: 3,
+            segment: ExchangeSegment::NseFno,
+        },
+        SubscribeInstrument {
+            security_id: 4,
+            segment: ExchangeSegment::NseFno,
+        },
+        SubscribeInstrument {
+            security_id: 5,
+            segment: ExchangeSegment::McxComm,
+        },
+        SubscribeInstrument {
+            security_id: 6,
+            segment: ExchangeSegment::NseFno,
+        },
+    ];
+
+    let (pool_contracts, overflow) =
+        partition_contracts_for_pool_and_socket0_overflow(&instruments, 4);
+    assert_eq!(pool_contracts.len(), 4);
+    assert_eq!(overflow.len(), 2);
+    assert!(
+        overflow
+            .iter()
+            .all(|inst| inst.segment != ExchangeSegment::McxComm),
+        "no MCX instrument may ever spill onto NSE CAS Socket-0 overflow"
+    );
+    let mcx_in_pool: Vec<u64> = pool_contracts
+        .iter()
+        .filter(|inst| inst.segment == ExchangeSegment::McxComm)
+        .map(|inst| inst.security_id)
+        .collect();
+    assert_eq!(mcx_in_pool, vec![2, 5]);
+}
+
+/// MCX-carrying MainFeed sockets use `FrameSilenceGate::McxSessionIst` while
+/// NSE/BSE-only MainFeed sockets and Depth sockets keep `ContinuousSessionIst`.
+#[test]
+fn test_frame_silence_gate_for_connection_uses_mcx_session_ist_for_mcx_main_feed() {
+    use tickvault_common::types::ExchangeSegment;
+
+    let mcx_guard = SubscribeGuard::try_new(
+        DhanEndpointType::MainFeed,
+        vec![
+            SubscribeInstrument {
+                security_id: 100,
+                segment: ExchangeSegment::NseFno,
+            },
+            SubscribeInstrument {
+                security_id: 200,
+                segment: ExchangeSegment::McxComm,
+            },
+        ],
+    )
+    .expect("mcx guard builds");
+    assert_eq!(
+        frame_silence_gate_for_connection(DhanEndpointType::MainFeed, &mcx_guard),
+        FrameSilenceGate::McxSessionIst
+    );
+
+    let nse_guard = SubscribeGuard::try_new(
+        DhanEndpointType::MainFeed,
+        vec![
+            SubscribeInstrument {
+                security_id: 100,
+                segment: ExchangeSegment::NseFno,
+            },
+            SubscribeInstrument {
+                security_id: 51,
+                segment: ExchangeSegment::BseFno,
+            },
+        ],
+    )
+    .expect("nse guard builds");
+    assert_eq!(
+        frame_silence_gate_for_connection(DhanEndpointType::MainFeed, &nse_guard),
+        FrameSilenceGate::ContinuousSessionIst
+    );
+
+    let depth_guard = SubscribeGuard::try_new(
+        DhanEndpointType::Depth20,
+        vec![SubscribeInstrument {
+            security_id: 200,
+            segment: ExchangeSegment::McxComm,
+        }],
+    )
+    .expect("depth guard builds");
+    assert_eq!(
+        frame_silence_gate_for_connection(DhanEndpointType::Depth20, &depth_guard),
+        FrameSilenceGate::ContinuousSessionIst
+    );
+}

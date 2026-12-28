@@ -1112,4 +1112,37 @@ mod tests {
         }
         assert!(early_stops.iter().all(|s| *s != "drained"));
     }
+
+    #[test]
+    fn test_wave47_catchup_stop_never_halts_at_1630_and_handles_choice_b_cross_midnight() {
+        use tickvault_common::constants::{
+            MCX_CLOSE_SUMMER_SECS_OF_DAY_IST, MCX_CLOSE_WINTER_SECS_OF_DAY_IST,
+            SCHEDULED_DAILY_STOP_SESSION_SECS_IST,
+        };
+        use tickvault_common::session_window::session_secs_since_trading_day_midnight;
+
+        let expected = super::super::WAL_CATCHUP_BUDGET_SECS;
+        // 16:30 IST, MCX summer/winter closes, and 00:05/00:35 D+1 (both wall
+        // and session-extended secs) all retain full catch-up wait budget.
+        for secs in [
+            16 * 3_600 + 30 * 60,
+            u64::from(MCX_CLOSE_SUMMER_SECS_OF_DAY_IST),
+            u64::from(MCX_CLOSE_WINTER_SECS_OF_DAY_IST),
+            5 * 60,
+            35 * 60,
+            u64::from(session_secs_since_trading_day_midnight(5 * 60)),
+            u64::from(session_secs_since_trading_day_midnight(35 * 60)),
+            u64::from(SCHEDULED_DAILY_STOP_SESSION_SECS_IST),
+        ] {
+            assert_eq!(
+                replay_gate_wait_secs_on(secs, false),
+                expected,
+                "secs={secs} must not halt prematurely"
+            );
+            assert!(
+                refold_may_start_after_wait_on(secs, 5, false),
+                "secs={secs} refold must remain allowed after short wait"
+            );
+        }
+    }
 }

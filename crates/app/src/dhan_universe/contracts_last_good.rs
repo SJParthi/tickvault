@@ -35,6 +35,10 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use tickvault_common::constants::{
+    CSV_EXCHANGE_MCX, CSV_INSTRUMENT_FUTCOM, CSV_INSTRUMENT_OPTFUT, is_mcx_major_future_underlying,
+    is_mcx_major_option_underlying,
+};
 use tickvault_common::error_code::ErrorCode;
 use tracing::{error, info};
 
@@ -138,9 +142,34 @@ fn is_nse_index_future_row(r: &ContractRow) -> bool {
     r.i != 0 && r.x == "NSE" && r.c == "FUTIDX" && !u.is_empty() && !contains_nsetest(u)
 }
 
+/// Whether `r` is an authorized MCX commodity future (`FUTCOM`) row among the
+/// 20 major commodity underlyings (non-zero id, no control characters).
+fn is_mcx_future_row(r: &ContractRow) -> bool {
+    let u = r.u.trim();
+    r.i != 0
+        && r.x == CSV_EXCHANGE_MCX
+        && r.c == CSV_INSTRUMENT_FUTCOM
+        && !r.u.chars().any(char::is_control)
+        && is_mcx_major_future_underlying(u)
+}
+
+/// Whether `r` is an authorized MCX commodity option (`OPTFUT`) row among the
+/// 10 major commodity option chains (non-zero id, positive strike, CE/PE leg,
+/// no control characters).
+fn is_mcx_option_row(r: &ContractRow) -> bool {
+    let u = r.u.trim();
+    r.i != 0
+        && r.x == CSV_EXCHANGE_MCX
+        && r.c == CSV_INSTRUMENT_OPTFUT
+        && r.s > 0
+        && matches!(r.l.as_str(), "CE" | "PE")
+        && !r.u.chars().any(char::is_control)
+        && is_mcx_major_option_underlying(u)
+}
+
 /// Whether `r` is an operator-authorized futures contract row: NSE index/stock
-/// futures (non-zero id, non-blank underlying, excluding vendor `NSETEST` rows)
-/// or BSE `SENSEX` index futures.
+/// futures (non-zero id, non-blank underlying, excluding vendor `NSETEST` rows),
+/// BSE `SENSEX` index futures, or authorized MCX commodity futures.
 fn is_authorized_future_row(r: &ContractRow) -> bool {
     let u = r.u.trim();
     (r.i != 0
@@ -149,6 +178,7 @@ fn is_authorized_future_row(r: &ContractRow) -> bool {
         && !u.is_empty()
         && !contains_nsetest(u))
         || is_sensex_future_row(r)
+        || is_mcx_future_row(r)
 }
 
 /// Live contracts in the full option chain of `index`.
@@ -179,6 +209,20 @@ fn live_sensex_future_count(rows: &[ContractRow], today_ymd: u32) -> usize {
         .count()
 }
 
+/// Live authorized MCX commodity futures (`FUTCOM`) contracts in `rows`.
+fn live_mcx_future_count(rows: &[ContractRow], today_ymd: u32) -> usize {
+    rows.iter()
+        .filter(|r| r.e >= today_ymd && is_mcx_future_row(r))
+        .count()
+}
+
+/// Live authorized MCX commodity option (`OPTFUT`) contracts in `rows`.
+fn live_mcx_option_count(rows: &[ContractRow], today_ymd: u32) -> usize {
+    rows.iter()
+        .filter(|r| r.e >= today_ymd && is_mcx_option_row(r))
+        .count()
+}
+
 /// One earlier day's contracts that are still live; `None` when the file does
 /// not read or holds none.
 fn read_live(dir: &Path, day: &str, today_ymd: u32) -> Option<Vec<ContractRow>> {
@@ -191,13 +235,19 @@ fn read_live(dir: &Path, day: &str, today_ymd: u32) -> Option<Vec<ContractRow>> 
 /// The newest earlier day selected by completeness preference (normally one
 /// file read on a healthy day; at most [`ARTIFACT_RETENTION_DAYS`]):
 /// 1. Both index option chains (`NIFTY` & `BANKNIFTY`) + live NSE index futures
-///    + live BSE `SENSEX` futures (returned immediately).
-/// 2. Both index option chains + live futures + live BSE `SENSEX` futures.
-/// 3. Both index option chains + live futures.
-/// 4. Both index option chains (backward compatibility with pre-Wave-46
+///    + live BSE `SENSEX` futures + live MCX `FUTCOM` + live MCX `OPTFUT`
+///    (returned immediately).
+/// 2. Same as (1) with live MCX `FUTCOM` (no MCX `OPTFUT` yet).
+/// 3. Both index option chains + live NSE index futures + live BSE `SENSEX`
+///    futures (backward compatibility with Wave 46 files).
+/// 4. Both index option chains + live futures + live BSE `SENSEX` futures.
+/// 5. Both index option chains + live futures.
+/// 6. Both index option chains (backward compatibility with pre-Wave-46
 ///    options-only files).
-/// 5. Newest readable live file.
+/// 7. Newest readable live file.
 fn last_good(dir: &Path, date: &str, today_ymd: u32) -> Option<(String, Vec<ContractRow>)> {
+    let mut with_mcx_futures = None;
+    let mut with_nse_idx_and_sensex = None;
     let mut with_chains_and_sensex_futures = None;
     let mut with_chains_and_futures = None;
     let mut with_chains = None;
@@ -213,10 +263,21 @@ fn last_good(dir: &Path, date: &str, today_ymd: u32) -> Option<(String, Vec<Cont
             let has_futures = live_future_count(&rows, today_ymd) > 0;
             let has_nse_idx_futures = live_nse_index_future_count(&rows, today_ymd) > 0;
             let has_sensex_futures = live_sensex_future_count(&rows, today_ymd) > 0;
-            if has_futures && has_nse_idx_futures && has_sensex_futures {
+            let has_mcx_futures = live_mcx_future_count(&rows, today_ymd) > 0;
+            let has_mcx_options = live_mcx_option_count(&rows, today_ymd) > 0;
+            if has_futures
+                && has_nse_idx_futures
+                && has_sensex_futures
+                && has_mcx_futures
+                && has_mcx_options
+            {
                 return Some((day, rows));
             }
-            if has_futures && has_sensex_futures {
+            if has_futures && has_nse_idx_futures && has_sensex_futures && has_mcx_futures {
+                with_mcx_futures.get_or_insert((day, rows));
+            } else if has_futures && has_nse_idx_futures && has_sensex_futures {
+                with_nse_idx_and_sensex.get_or_insert((day, rows));
+            } else if has_futures && has_sensex_futures {
                 with_chains_and_sensex_futures.get_or_insert((day, rows));
             } else if has_futures {
                 with_chains_and_futures.get_or_insert((day, rows));
@@ -227,7 +288,9 @@ fn last_good(dir: &Path, date: &str, today_ymd: u32) -> Option<(String, Vec<Cont
             newest.get_or_insert((day, rows));
         }
     }
-    with_chains_and_sensex_futures
+    with_mcx_futures
+        .or(with_nse_idx_and_sensex)
+        .or(with_chains_and_sensex_futures)
         .or(with_chains_and_futures)
         .or(with_chains)
         .or(newest)
@@ -247,6 +310,8 @@ struct CompletionScope<'a> {
     futures_cut: bool,
     nse_index_futures_cut: bool,
     sensex_futures_cut: bool,
+    mcx_futures_cut: bool,
+    mcx_options_cut: bool,
 }
 
 impl CompletionScope<'_> {
@@ -259,13 +324,15 @@ impl CompletionScope<'_> {
             || (self.futures_cut && is_authorized_future_row(row))
             || (self.nse_index_futures_cut && is_nse_index_future_row(row))
             || (self.sensex_futures_cut && is_sensex_future_row(row))
+            || (self.mcx_futures_cut && is_mcx_future_row(row))
+            || (self.mcx_options_cut && is_mcx_option_row(row))
     }
 }
 
 /// The rows of `earlier` to add to `fresh`: all of them when the file is
-/// `cut`, else those matching lost index option chains and/or cut futures sets,
-/// and never one whose id (with its exchange) or terms today's file already
-/// holds. Cold path, O(rows of both).
+/// `cut`, else those matching lost index option chains and/or cut futures/MCX
+/// sets, and never one whose id (with its exchange) or terms today's file
+/// already holds. Cold path, O(rows of both).
 fn rows_to_add_for(
     fresh: &[ContractRow],
     earlier: Vec<ContractRow>,
@@ -297,13 +364,16 @@ fn rows_to_add(
             futures_cut: false,
             nse_index_futures_cut: false,
             sensex_futures_cut: false,
+            mcx_futures_cut: false,
+            mcx_options_cut: false,
         },
     )
 }
 
 /// Today's contracts, completed from the last good day in `dir` when `fresh`
 /// is badly cut, lacks an index chain, or loses live futures / NSE index
-/// futures / BSE SENSEX futures; the note says what was done.
+/// futures / BSE SENSEX futures / MCX commodity futures or options; the note
+/// says what was done.
 fn complete_from_last_good(
     dir: &Path,
     date: &str,
@@ -334,7 +404,20 @@ fn complete_from_last_good(
     let fresh_sensex_futures = live_sensex_future_count(&fresh, today);
     let earlier_sensex_futures = live_sensex_future_count(&earlier, today);
     let sensex_futures_cut = is_cut(fresh_sensex_futures, earlier_sensex_futures);
-    if !cut && lost.is_empty() && !futures_cut && !nse_index_futures_cut && !sensex_futures_cut {
+    let fresh_mcx_futures = live_mcx_future_count(&fresh, today);
+    let earlier_mcx_futures = live_mcx_future_count(&earlier, today);
+    let mcx_futures_cut = is_cut(fresh_mcx_futures, earlier_mcx_futures);
+    let fresh_mcx_options = live_mcx_option_count(&fresh, today);
+    let earlier_mcx_options = live_mcx_option_count(&earlier, today);
+    let mcx_options_cut = is_cut(fresh_mcx_options, earlier_mcx_options);
+    if !cut
+        && lost.is_empty()
+        && !futures_cut
+        && !nse_index_futures_cut
+        && !sensex_futures_cut
+        && !mcx_futures_cut
+        && !mcx_options_cut
+    {
         return (fresh, None);
     }
     let scope = CompletionScope {
@@ -343,6 +426,8 @@ fn complete_from_last_good(
         futures_cut,
         nse_index_futures_cut,
         sensex_futures_cut,
+        mcx_futures_cut,
+        mcx_options_cut,
     };
     // What an earlier build wrote today goes in first: only that file holds
     // the contracts listed today. The last good day fills what is left.
@@ -381,6 +466,16 @@ fn complete_from_last_good(
         if sensex_futures_cut {
             parts.push(format!(
                 "BSE SENSEX futures missing or cut ({fresh_sensex_futures} vs {earlier_sensex_futures} last good)"
+            ));
+        }
+        if mcx_futures_cut {
+            parts.push(format!(
+                "MCX commodity futures missing or cut ({fresh_mcx_futures} vs {earlier_mcx_futures} last good)"
+            ));
+        }
+        if mcx_options_cut {
+            parts.push(format!(
+                "MCX commodity options missing or cut ({fresh_mcx_options} vs {earlier_mcx_options} last good)"
             ));
         }
         parts.join("; ")
@@ -1090,5 +1185,176 @@ mod wave46_tests {
             "normal T+1 rollover with newly listed far expiry must not trigger false completion"
         );
         assert_eq!(rows_2, rolled);
+    }
+
+    fn mcx_optfut_row(
+        id: u64,
+        underlying: &str,
+        expiry: u32,
+        strike: i64,
+        leg: &str,
+    ) -> ContractRow {
+        ContractRow {
+            i: id,
+            x: CSV_EXCHANGE_MCX.to_owned(),
+            c: CSV_INSTRUMENT_OPTFUT.to_owned(),
+            e: expiry,
+            s: strike,
+            l: leg.to_owned(),
+            u: underlying.to_owned(),
+            z: 100,
+        }
+    }
+
+    #[test]
+    fn test_mcx_futcom_and_optfut_drop_triggers_backfill_with_composite_isolation() {
+        const YESTERDAY: &str = "2026-05-14";
+        const TODAY: &str = "2026-05-15";
+        const EXP_FUT: u32 = 20_260_605;
+        const EXP_OPT: u32 = 20_260_527;
+
+        let base_nse_bse = || -> Vec<ContractRow> {
+            let mut rows = [
+                option_chain("NIFTY", 1_000, 40, 20_260_528),
+                option_chain("BANKNIFTY", 2_000, 40, 20_260_528),
+            ]
+            .concat();
+            // Deliberately reuse id 50_000 on NSE to test composite (id, exchange) isolation with MCX id 50_000.
+            rows.push(future_row(50_000, "NSE", "FUTIDX", "NIFTY", 20_260_528));
+            rows.push(future_row(50_001, "NSE", "FUTSTK", "RELIANCE", 20_260_528));
+            rows.push(future_row(50_002, "BSE", "FUTIDX", "SENSEX", 20_260_528));
+            rows
+        };
+
+        let mcx_futs: Vec<ContractRow> = [
+            "GOLD",
+            "GOLDM",
+            "SILVER",
+            "SILVERM",
+            "CRUDEOIL",
+            "CRUDEOILM",
+            "NATURALGAS",
+            "NATGASMINI",
+            "COPPER",
+            "ZINC",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(idx, u)| {
+            future_row(
+                50_000 + u64::try_from(idx).unwrap_or(0),
+                CSV_EXCHANGE_MCX,
+                CSV_INSTRUMENT_FUTCOM,
+                u,
+                EXP_FUT,
+            )
+        })
+        .collect();
+        let mcx_opts: Vec<ContractRow> = (0..10_u64)
+            .flat_map(|step| {
+                let strike = 7_500_000 + i64::try_from(step).unwrap_or(0) * 10_000;
+                [
+                    mcx_optfut_row(60_000 + step * 2, "GOLD", EXP_OPT, strike, "CE"),
+                    mcx_optfut_row(60_000 + step * 2 + 1, "GOLD", EXP_OPT, strike, "PE"),
+                ]
+            })
+            .collect();
+
+        let mut full_yesterday = base_nse_bse();
+        full_yesterday.extend(mcx_futs.clone());
+        full_yesterday.extend(mcx_opts.clone());
+        // Unauthorized MCX commodity and expired MCX rows must never trigger backfill.
+        full_yesterday.push(future_row(
+            70_000,
+            CSV_EXCHANGE_MCX,
+            CSV_INSTRUMENT_FUTCOM,
+            "CARDAMOM",
+            EXP_FUT,
+        ));
+        full_yesterday.push(future_row(
+            70_001,
+            CSV_EXCHANGE_MCX,
+            CSV_INSTRUMENT_FUTCOM,
+            "GOLD",
+            20_260_501,
+        ));
+
+        let dir = TempDir::new("mcx-drop");
+        dir.put(YESTERDAY, &full_yesterday);
+
+        // Case A: MCX futures cut (only 2 of 10 present today), NSE/BSE & MCX options intact.
+        let mut fut_cut_today = base_nse_bse();
+        fut_cut_today.extend(mcx_futs[8..10].iter().cloned());
+        fut_cut_today.extend(mcx_opts.clone());
+        let (completed_fut, note_fut) = complete_from_last_good(&dir.0, TODAY, fut_cut_today);
+        let note_fut = note_fut.expect("MCX futures drop must trigger backfill");
+        assert!(
+            note_fut
+                .why
+                .contains("MCX commodity futures missing or cut"),
+            "unexpected why: {}",
+            note_fut.why
+        );
+        assert_eq!(note_fut.added, 8);
+        assert_eq!(live_mcx_future_count(&completed_fut, 20_260_515), 10);
+        // MCX GOLD (id 50_000) was backfilled despite NSE NIFTY (id 50_000) existing today.
+        assert!(
+            completed_fut
+                .iter()
+                .any(|r| r.i == 50_000 && r.x == CSV_EXCHANGE_MCX && r.c == CSV_INSTRUMENT_FUTCOM)
+        );
+        // Unauthorized CARDAMOM was NOT backfilled.
+        assert!(!completed_fut.iter().any(|r| r.u == "CARDAMOM"));
+
+        // Case B: MCX options cut (only 4 of 20 present today), NSE/BSE & MCX futures intact.
+        let mut opt_cut_today = base_nse_bse();
+        opt_cut_today.extend(mcx_futs.clone());
+        opt_cut_today.extend(mcx_opts[0..4].iter().cloned());
+        let (completed_opt, note_opt) = complete_from_last_good(&dir.0, TODAY, opt_cut_today);
+        let note_opt = note_opt.expect("MCX options drop must trigger backfill");
+        assert!(
+            note_opt
+                .why
+                .contains("MCX commodity options missing or cut"),
+            "unexpected why: {}",
+            note_opt.why
+        );
+        assert_eq!(note_opt.added, 16);
+        assert_eq!(live_mcx_option_count(&completed_opt, 20_260_515), 20);
+    }
+
+    #[test]
+    fn test_last_good_prefers_earlier_day_with_mcx_over_mcx_less_newer_day() {
+        const TWO_DAYS_AGO: &str = "2026-05-13";
+        const YESTERDAY: &str = "2026-05-14";
+        const TODAY: &str = "2026-05-15";
+
+        let mut base = [
+            option_chain("NIFTY", 1_000, 10, 20_260_528),
+            option_chain("BANKNIFTY", 2_000, 10, 20_260_528),
+        ]
+        .concat();
+        base.push(future_row(3_000, "NSE", "FUTIDX", "NIFTY", 20_260_528));
+        base.push(future_row(3_001, "BSE", "FUTIDX", "SENSEX", 20_260_528));
+
+        let mut with_mcx = base.clone();
+        with_mcx.push(future_row(
+            4_000,
+            CSV_EXCHANGE_MCX,
+            CSV_INSTRUMENT_FUTCOM,
+            "GOLD",
+            20_260_605,
+        ));
+        with_mcx.push(mcx_optfut_row(4_001, "GOLD", 20_260_527, 7_500_000, "CE"));
+
+        let dir = TempDir::new("mcx-preference");
+        dir.put(TWO_DAYS_AGO, &with_mcx);
+        dir.put(YESTERDAY, &base);
+
+        let (chosen_day, _) = last_good(&dir.0, TODAY, 20_260_515).expect("last_good found");
+        assert_eq!(
+            chosen_day, TWO_DAYS_AGO,
+            "day with MCX FUTCOM+OPTFUT must be preferred over newer MCX-less day"
+        );
     }
 }

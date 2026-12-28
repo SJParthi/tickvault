@@ -159,7 +159,13 @@ fn trading_day_line(calendar: &TradingCalendar, day: NaiveDate) -> MorningLine {
 pub(super) type NameKey<'a> = (bool, &'a str, u8);
 
 pub(super) const fn is_share(kind: ContractKind) -> bool {
-    matches!(kind, ContractKind::StockOption | ContractKind::StockFuture)
+    match kind {
+        ContractKind::IndexOption | ContractKind::IndexFuture => false,
+        ContractKind::StockOption
+        | ContractKind::StockFuture
+        | ContractKind::CommodityOption
+        | ContractKind::CommodityFuture => true,
+    }
 }
 
 /// The live option expiries of every name in the day's file. Pure.
@@ -300,6 +306,8 @@ fn expiry_line(
     for ((text, code), names) in groups {
         let exchange = if code == ExchangeSegment::BseFno.binary_code() {
             "BSE"
+        } else if code == ExchangeSegment::McxComm.binary_code() {
+            "MCX"
         } else {
             "NSE"
         };
@@ -512,5 +520,15 @@ mod tests {
         let lines = lines(&morning(day(2026, 12, 24)));
         let titles: Vec<&str> = lines.iter().map(|l| l.title).collect();
         assert_eq!(titles, [DAY_TITLE, EXPIRY_TITLE]);
+    }
+
+    #[test]
+    fn test_is_share_handles_commodity_kinds() {
+        assert!(!is_share(ContractKind::IndexOption));
+        assert!(!is_share(ContractKind::IndexFuture));
+        assert!(is_share(ContractKind::StockOption));
+        assert!(is_share(ContractKind::StockFuture));
+        assert!(is_share(ContractKind::CommodityOption));
+        assert!(is_share(ContractKind::CommodityFuture));
     }
 }

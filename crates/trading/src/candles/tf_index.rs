@@ -599,6 +599,63 @@ impl TfIndex {
         }
     }
 
+    /// Aligns a tick's IST-second timestamp to the start of its containing
+    /// bucket for this timeframe, anchored at `09:00:00 IST` for
+    /// [`tickvault_common::constants::EXCHANGE_SEGMENT_MCX_COMM`] and at
+    /// `09:15:00 IST` (via [`Self::bucket_start`]) for all NSE/BSE segments.
+    ///
+    /// O(1), const, saturating, zero allocation.
+    #[inline]
+    #[must_use]
+    pub const fn bucket_start_for_segment(self, tick_ist_secs: u32, segment_code: u8) -> u32 {
+        if segment_code == tickvault_common::constants::EXCHANGE_SEGMENT_MCX_COMM {
+            match self {
+                Self::M1 => bucket_start_every_anchored(
+                    tick_ist_secs,
+                    const { Self::M1.seconds_per_bucket() },
+                    MCX_CANDLE_SESSION_OPEN_SECS_OF_DAY_IST,
+                ),
+                Self::M3 => bucket_start_every_anchored(
+                    tick_ist_secs,
+                    const { Self::M3.seconds_per_bucket() },
+                    MCX_CANDLE_SESSION_OPEN_SECS_OF_DAY_IST,
+                ),
+                Self::M5 => bucket_start_every_anchored(
+                    tick_ist_secs,
+                    const { Self::M5.seconds_per_bucket() },
+                    MCX_CANDLE_SESSION_OPEN_SECS_OF_DAY_IST,
+                ),
+                Self::M15 => bucket_start_every_anchored(
+                    tick_ist_secs,
+                    const { Self::M15.seconds_per_bucket() },
+                    MCX_CANDLE_SESSION_OPEN_SECS_OF_DAY_IST,
+                ),
+                Self::S1 => bucket_start_every_anchored(
+                    tick_ist_secs,
+                    const { Self::S1.seconds_per_bucket() },
+                    MCX_CANDLE_SESSION_OPEN_SECS_OF_DAY_IST,
+                ),
+                Self::M30 => bucket_start_every_anchored(
+                    tick_ist_secs,
+                    const { Self::M30.seconds_per_bucket() },
+                    MCX_CANDLE_SESSION_OPEN_SECS_OF_DAY_IST,
+                ),
+                Self::M60 => bucket_start_every_anchored(
+                    tick_ist_secs,
+                    const { Self::M60.seconds_per_bucket() },
+                    MCX_CANDLE_SESSION_OPEN_SECS_OF_DAY_IST,
+                ),
+                Self::M10 => bucket_start_every_anchored(
+                    tick_ist_secs,
+                    const { Self::M10.seconds_per_bucket() },
+                    MCX_CANDLE_SESSION_OPEN_SECS_OF_DAY_IST,
+                ),
+            }
+        } else {
+            self.bucket_start(tick_ist_secs)
+        }
+    }
+
     /// Start of the day's first SESSION bucket of this frame (the bucket that
     /// holds the 09:15 market open), as seconds after 00:00 of the day.
     ///
@@ -615,6 +672,19 @@ impl TfIndex {
         FIRST_SESSION_BUCKET_OFFSET[self.as_ordinal()]
     }
 
+    /// Segment-aware version of [`Self::first_session_bucket_offset`]: returns
+    /// the `09:00 IST` first-bucket offset for `EXCHANGE_SEGMENT_MCX_COMM` and
+    /// the `09:15 IST` offset for all NSE/BSE segments. O(1) — one array read.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn first_session_bucket_offset_for_segment(self, segment_code: u8) -> u32 {
+        if segment_code == tickvault_common::constants::EXCHANGE_SEGMENT_MCX_COMM {
+            MCX_FIRST_SESSION_BUCKET_OFFSET[self.as_ordinal()]
+        } else {
+            FIRST_SESSION_BUCKET_OFFSET[self.as_ordinal()]
+        }
+    }
+
     /// Returns the (exclusive) bucket-end for a given bucket-start.
     /// Equivalent to `bucket_start + seconds_per_bucket()`, saturating.
     ///
@@ -628,19 +698,32 @@ impl TfIndex {
     }
 }
 
-/// The body of [`TfIndex::bucket_start`] for one bucket width. Always
-/// inlined, so every caller passes a constant `secs` and the divide becomes
-/// a multiply. Saturating for the reasons on [`TfIndex::bucket_start`].
+/// 09:00:00 IST (`32_400`) — the MCX commodity candle grid anchor (Wave 47 Choice B).
+/// Kept distinct from [`CANDLE_SESSION_OPEN_SECS_OF_DAY_IST`] (`33_300` = `09:15 IST`)
+/// so NSE/BSE candle grids remain 100% untouched.
+pub(crate) const MCX_CANDLE_SESSION_OPEN_SECS_OF_DAY_IST: u32 =
+    tickvault_common::constants::MCX_OPEN_SECS_OF_DAY_IST;
+
+/// The body of [`TfIndex::bucket_start`] for one bucket width anchored at
+/// `anchor_sod`. Always inlined, so every caller passes a constant `secs` and
+/// the divide becomes a multiply. Saturating for the reasons on
+/// [`TfIndex::bucket_start`].
 #[inline(always)]
-const fn bucket_start_every(tick_ist_secs: u32, secs: u32) -> u32 {
+const fn bucket_start_every_anchored(tick_ist_secs: u32, secs: u32, anchor_sod: u32) -> u32 {
     let day_start = (tick_ist_secs / 86_400) * 86_400;
-    // Anchored on the CANDLE session open, 09:15 since 2026-10-05 (09:00 from
-    // 2026-08-28 until then) — see CANDLE_SESSION_OPEN_SECS_OF_DAY_IST.
-    let session_open = day_start.saturating_add(CANDLE_SESSION_OPEN_SECS_OF_DAY_IST);
+    let session_open = day_start.saturating_add(anchor_sod);
     if tick_ist_secs <= session_open {
         return session_open;
     }
     session_open.saturating_add(((tick_ist_secs - session_open) / secs) * secs)
+}
+
+/// The body of [`TfIndex::bucket_start`] for one bucket width on the NSE/BSE
+/// `09:15 IST` grid. Always inlined, so every caller passes a constant `secs`
+/// and the divide becomes a multiply.
+#[inline(always)]
+const fn bucket_start_every(tick_ist_secs: u32, secs: u32) -> u32 {
+    bucket_start_every_anchored(tick_ist_secs, secs, CANDLE_SESSION_OPEN_SECS_OF_DAY_IST)
 }
 
 /// Per frame, [`TfIndex::bucket_start`] of the 09:15 open on day 0, i.e. the
@@ -653,6 +736,24 @@ const FIRST_SESSION_BUCKET_OFFSET: [u32; TF_COUNT] = {
     while ord < TF_COUNT {
         table[ord] = match TfIndex::from_ordinal(ord) {
             Some(tf) => tf.bucket_start(MARKET_OPEN_SECS_OF_DAY_IST),
+            None => 0,
+        };
+        ord += 1;
+    }
+    table
+};
+
+/// Per frame, [`TfIndex::bucket_start_for_segment`] of the 09:00 MCX open on
+/// day 0 (`EXCHANGE_SEGMENT_MCX_COMM`). Built at compile time from the grid.
+const MCX_FIRST_SESSION_BUCKET_OFFSET: [u32; TF_COUNT] = {
+    let mut table = [0u32; TF_COUNT];
+    let mut ord = 0;
+    while ord < TF_COUNT {
+        table[ord] = match TfIndex::from_ordinal(ord) {
+            Some(tf) => tf.bucket_start_for_segment(
+                MCX_CANDLE_SESSION_OPEN_SECS_OF_DAY_IST,
+                tickvault_common::constants::EXCHANGE_SEGMENT_MCX_COMM,
+            ),
             None => 0,
         };
         ord += 1;
@@ -1270,6 +1371,105 @@ mod tests {
                 "{tf:?}"
             );
             assert!(tf.first_session_bucket_offset() < 86_400, "{tf:?}");
+        }
+    }
+
+    #[test]
+    fn test_bucket_start_for_segment() {
+        use tickvault_common::constants::{
+            EXCHANGE_SEGMENT_BSE_FNO, EXCHANGE_SEGMENT_MCX_COMM, EXCHANGE_SEGMENT_NSE_EQ,
+            EXCHANGE_SEGMENT_NSE_FNO,
+        };
+        let day = 1_779_321_600_u32; // arbitrary midnight IST (divisible by 86_400)
+        assert_eq!(day % 86_400, 0);
+
+        // Non-MCX segments keep the exact 09:15 IST grid untouched.
+        for seg in [
+            EXCHANGE_SEGMENT_NSE_EQ,
+            EXCHANGE_SEGMENT_NSE_FNO,
+            EXCHANGE_SEGMENT_BSE_FNO,
+        ] {
+            for tf in TfIndex::ALL {
+                for off in [32_400_u32, 33_300, 34_200, 55_800] {
+                    assert_eq!(
+                        tf.bucket_start_for_segment(day + off, seg),
+                        tf.bucket_start(day + off),
+                        "non-MCX segment {seg} {tf:?} at +{off} must stay identical to bucket_start"
+                    );
+                }
+            }
+        }
+
+        // MCX anchors at 09:00:00 IST (32_400): 09:00 bar starts at 09:00 across ALL timeframes.
+        let mcx_open = day + MCX_CANDLE_SESSION_OPEN_SECS_OF_DAY_IST;
+        for tf in TfIndex::ALL {
+            assert_eq!(
+                tf.bucket_start_for_segment(mcx_open, EXCHANGE_SEGMENT_MCX_COMM),
+                mcx_open,
+                "MCX {tf:?} at 09:00:00 must bucket at 09:00:00"
+            );
+            assert_eq!(
+                tf.bucket_start_for_segment(mcx_open + 30, EXCHANGE_SEGMENT_MCX_COMM),
+                if tf == TfIndex::S1 {
+                    mcx_open + 30
+                } else {
+                    mcx_open
+                },
+                "MCX {tf:?} at 09:00:30"
+            );
+        }
+        // Verify M10/M30/M60 align to 09:00 grid for MCX vs 09:15 grid for NSE.
+        assert_eq!(
+            TfIndex::M10
+                .bucket_start_for_segment(day + 9 * 3600 + 12 * 60, EXCHANGE_SEGMENT_MCX_COMM),
+            day + 9 * 3600 + 10 * 60
+        );
+        assert_eq!(
+            TfIndex::M30
+                .bucket_start_for_segment(day + 9 * 3600 + 35 * 60, EXCHANGE_SEGMENT_MCX_COMM),
+            day + 9 * 3600 + 30 * 60
+        );
+        assert_eq!(
+            TfIndex::M60
+                .bucket_start_for_segment(day + 15 * 3600 + 30 * 60, EXCHANGE_SEGMENT_MCX_COMM),
+            day + 15 * 3600
+        );
+        assert_eq!(
+            TfIndex::M60
+                .bucket_start_for_segment(day + 15 * 3600 + 30 * 60, EXCHANGE_SEGMENT_NSE_EQ),
+            day + 15 * 3600 + 15 * 60
+        );
+        // Late-evening MCX bars (23:29 summer, 23:54 winter).
+        assert_eq!(
+            TfIndex::M1.bucket_start_for_segment(
+                day + 23 * 3600 + 29 * 60 + 45,
+                EXCHANGE_SEGMENT_MCX_COMM
+            ),
+            day + 23 * 3600 + 29 * 60
+        );
+        assert_eq!(
+            TfIndex::M1.bucket_start_for_segment(
+                day + 23 * 3600 + 54 * 60 + 59,
+                EXCHANGE_SEGMENT_MCX_COMM
+            ),
+            day + 23 * 3600 + 54 * 60
+        );
+    }
+
+    #[test]
+    fn test_first_session_bucket_offset_for_segment() {
+        use tickvault_common::constants::{EXCHANGE_SEGMENT_MCX_COMM, EXCHANGE_SEGMENT_NSE_EQ};
+        for tf in TfIndex::ALL {
+            assert_eq!(
+                tf.first_session_bucket_offset_for_segment(EXCHANGE_SEGMENT_MCX_COMM),
+                MCX_CANDLE_SESSION_OPEN_SECS_OF_DAY_IST,
+                "MCX {tf:?} first bucket offset must be 09:00 IST (32_400)"
+            );
+            assert_eq!(
+                tf.first_session_bucket_offset_for_segment(EXCHANGE_SEGMENT_NSE_EQ),
+                tf.first_session_bucket_offset(),
+                "NSE {tf:?} first bucket offset must stay unchanged"
+            );
         }
     }
 

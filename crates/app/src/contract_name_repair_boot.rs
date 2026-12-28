@@ -295,14 +295,25 @@ pub fn repair_state_for(day: chrono::NaiveDate, after_midnight: bool) -> RepairD
     }
 }
 
-/// When today's repair may start: [`REPAIR_START_SECS_OF_DAY_IST`], and on a
-/// Muhurat date no earlier than five minutes after that session ends. An
-/// earlier run would find no blank name, end the day clean, and leave the
-/// evening's blank names to be sealed. Pure, O(1).
-fn repair_start_secs(muhurat_end_secs: Option<u32>) -> u32 {
-    muhurat_end_secs.map_or(REPAIR_START_SECS_OF_DAY_IST, |end| {
-        end.saturating_add(REPAIR_AFTER_SESSION_SECS)
-            .max(REPAIR_START_SECS_OF_DAY_IST)
+/// When `session_date`'s repair may start (Wave 47, RT3-H1): on a regular
+/// trading day, five minutes after MCX Choice B's persist end
+/// (`23:39` summer / `00:04 D+1` winter session-secs) so repair never races
+/// live MCX capture at `15:50 IST` or misses evening blank MCX names; on a
+/// non-trading / Muhurat-only day, [`REPAIR_START_SECS_OF_DAY_IST`]; always at
+/// least five minutes after any Muhurat session's end. Pure, O(1).
+fn repair_start_secs(
+    session_date: chrono::NaiveDate,
+    is_trading_day: bool,
+    muhurat_end_secs: Option<u32>,
+) -> u32 {
+    let base = if is_trading_day {
+        tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(session_date)
+            .saturating_add(REPAIR_AFTER_SESSION_SECS)
+    } else {
+        REPAIR_START_SECS_OF_DAY_IST
+    };
+    muhurat_end_secs.map_or(base, |end| {
+        end.saturating_add(REPAIR_AFTER_SESSION_SECS).max(base)
     })
 }
 
@@ -310,8 +321,12 @@ fn repair_start_secs(muhurat_end_secs: Option<u32>) -> u32 {
 /// soft wait, counted from the repair's start (the export's window opens
 /// within minutes of it). After that a run is made and counted whatever the
 /// answer, so a database that never comes back still ends the day. Pure, O(1).
-fn database_wait_ends_secs(muhurat_end_secs: Option<u32>) -> u32 {
-    repair_start_secs(muhurat_end_secs)
+fn database_wait_ends_secs(
+    session_date: chrono::NaiveDate,
+    is_trading_day: bool,
+    muhurat_end_secs: Option<u32>,
+) -> u32 {
+    repair_start_secs(session_date, is_trading_day, muhurat_end_secs)
         .saturating_add(crate::brutex_export_boot::EXPORT_SOFT_WAIT_SECS)
 }
 
@@ -327,9 +342,10 @@ async fn database_answers(client: &reqwest::Client, url: &str) -> bool {
         .is_ok_and(|response| response.status().is_success())
 }
 
-/// `true` when the repair should run now: today's session is over
-/// (`muhurat_end_secs` on a Muhurat date), and today has neither finished nor
-/// used up [`REPAIR_MAX_ATTEMPTS_PER_DAY`].
+/// `true` when the repair should run now: today's session (including live MCX
+/// Choice B on regular trading days, plus `muhurat_end_secs` on a Muhurat date)
+/// is over, and today has neither finished nor used up
+/// [`REPAIR_MAX_ATTEMPTS_PER_DAY`].
 #[must_use]
 pub fn repair_is_due(
     secs_of_day_ist: u32,
@@ -337,7 +353,12 @@ pub fn repair_is_due(
     state: &RepairRunState,
     muhurat_end_secs: Option<u32>,
 ) -> bool {
-    if secs_of_day_ist < repair_start_secs(muhurat_end_secs) {
+    let Ok(session_date) = chrono::NaiveDate::parse_from_str(today, "%Y-%m-%d") else {
+        return false;
+    };
+    let is_trading_day =
+        tickvault_storage::partition_archive::daily_export::session_info(session_date).trading;
+    if secs_of_day_ist < repair_start_secs(session_date, is_trading_day, muhurat_end_secs) {
         return false;
     }
     if state.day.as_deref() != Some(today) {
@@ -563,10 +584,36 @@ pub fn run_outcome(failures: u32) -> &'static str {
     if failures == 0 { "ok" } else { "partial" }
 }
 
+/// Resolves the logical trading session day and session-extended seconds since
+/// that trading day's midnight for `(date_ist, secs_of_day_ist)` (Wave 47,
+/// Quote 71).
+///
+/// Post-MCX checks firing between `00:00` and `07:30 D+1` (including `00:05` =
+/// `86_700` through `00:35` = `88_500` session secs) target trading day `D`
+/// rather than empty `D+1`. Pure, O(1).
+#[must_use]
+pub fn repair_session_day_and_secs(
+    date_ist: chrono::NaiveDate,
+    secs_of_day_ist: u32,
+) -> (chrono::NaiveDate, u32) {
+    if secs_of_day_ist >= crate::daily_archive_boot::ARCHIVE_WINDOW_END_SECS_IST {
+        return (date_ist, secs_of_day_ist);
+    }
+    let session_day =
+        tickvault_common::session_window::archive_session_day(date_ist, secs_of_day_ist);
+    if session_day == date_ist {
+        return (date_ist, secs_of_day_ist);
+    }
+    (
+        session_day,
+        tickvault_common::session_window::session_secs_since_trading_day_midnight(secs_of_day_ist),
+    )
+}
+
 /// Runs forever: after the boot grace, checks every
 /// `REPAIR_CHECK_INTERVAL_SECS` and repairs once per IST day after the
 /// close (retrying a run that hit a failure). Spawned once per process.
-// TEST-EXEMPT: an endless timer loop over a live QuestDB; its decisions are the pure `repair_is_due` / `RepairRunState::record` / `run_outcome` / `repair_days` / `repair_tables`, each tested below.
+// TEST-EXEMPT: an endless timer loop over a live QuestDB; its decisions are the pure `repair_is_due` / `RepairRunState::record` / `run_outcome` / `repair_days` / `repair_tables` / `repair_session_day_and_secs`, each tested below.
 pub async fn run_contract_name_repair_loop(config: QuestDbConfig) {
     // Registered at zero so a first failure is a rise from 0, not a new series.
     for outcome in ["ok", "partial"] {
@@ -589,20 +636,25 @@ pub async fn run_contract_name_repair_loop(config: QuestDbConfig) {
                 ),
             }
         }
-        let today = crate::dhan_universe::today_ist_date();
-        let now = tickvault_common::market_hours::now_ist_secs_of_day();
-        let muhurat_end = today
-            .parse::<chrono::NaiveDate>()
-            .ok()
-            .and_then(installed_muhurat_session_secs)
-            .map(|(_, end)| end);
+        let ist_now_dt =
+            chrono::Utc::now().with_timezone(&tickvault_common::trading_calendar::ist_offset());
+        let (session_date, now) = repair_session_day_and_secs(
+            ist_now_dt.date_naive(),
+            chrono::Timelike::num_seconds_from_midnight(&ist_now_dt.time()),
+        );
+        let today = session_date.format("%Y-%m-%d").to_string();
+        let is_trading_day =
+            tickvault_storage::partition_archive::daily_export::session_info(session_date).trading;
+        let muhurat_end = installed_muhurat_session_secs(session_date).map(|(_, end)| end);
         if let Some(client) = client.as_ref()
             && repair_is_due(now, &today, &state, muhurat_end)
         {
             // A run no database answered is not one of the day's three: they
             // were used up in 20 minutes, and the day was then sealed with
             // blank names although the database came back.
-            if now < database_wait_ends_secs(muhurat_end) && !database_answers(client, &url).await {
+            if now < database_wait_ends_secs(session_date, is_trading_day, muhurat_end)
+                && !database_answers(client, &url).await
+            {
                 warn!(
                     "contract name repair: QuestDB does not answer; trying again at the next \
                      check, not counted as a run"
@@ -639,32 +691,67 @@ mod tests {
 
     #[test]
     fn test_repair_is_due_only_after_the_close_and_once_a_day() {
-        let close = REPAIR_START_SECS_OF_DAY_IST;
+        // 2026-10-12 is a Monday in US DST summer -> MCX persist end = 23:34,
+        // repair starts at 23:39 IST (never racing live MCX at 15:50 IST!).
+        let summer_start = 23 * 3_600 + 39 * 60;
         let fresh = RepairRunState::default();
-        assert!(!repair_is_due(close - 1, "2026-10-12", &fresh, None));
-        assert!(repair_is_due(close, "2026-10-12", &fresh, None));
+        assert!(!repair_is_due(
+            REPAIR_START_SECS_OF_DAY_IST,
+            "2026-10-12",
+            &fresh,
+            None
+        ));
+        assert!(!repair_is_due(summer_start - 1, "2026-10-12", &fresh, None));
+        assert!(repair_is_due(summer_start, "2026-10-12", &fresh, None));
         let mut done = RepairRunState::default();
         done.record("2026-10-09", 0);
-        assert!(repair_is_due(close + 3600, "2026-10-12", &done, None));
+        assert!(repair_is_due(summer_start + 60, "2026-10-12", &done, None));
         done.record("2026-10-12", 0);
-        assert!(!repair_is_due(close + 3600, "2026-10-12", &done, None));
+        assert!(!repair_is_due(summer_start + 60, "2026-10-12", &done, None));
+        // Winter trading day (2026-12-16): MCX persist end = 23:59 -> repair at 00:04 D+1 (86_640).
+        let winter_start = 86_400 + 4 * 60;
+        assert!(!repair_is_due(
+            REPAIR_START_SECS_OF_DAY_IST,
+            "2026-12-16",
+            &fresh,
+            None
+        ));
+        assert!(!repair_is_due(winter_start - 1, "2026-12-16", &fresh, None));
+        assert!(repair_is_due(winter_start, "2026-12-16", &fresh, None));
     }
 
-    /// Regression (2026-12-24): for an evening session the repair ran and ended
-    /// the day clean before the session began.
+    /// Regression (2026-12-24 + Wave 47 RT3-H1): for a weekend evening Muhurat
+    /// session repair waits until 5m after Muhurat ends; on regular trading
+    /// days it waits until 5m after MCX Choice B persist ends (`23:39` summer
+    /// / `00:04 D+1` winter).
     #[test]
     fn test_repair_waits_for_an_evening_muhurat_session_to_end() {
         let fresh = RepairRunState::default();
         let end = Some(19 * 3_600 + 15 * 60);
-        let due = |h: u32, m: u32| repair_is_due(h * 3_600 + m * 60, "2027-10-29", &fresh, end);
+        // 2026-11-08 is a Sunday (Muhurat-only non-trading day).
+        let sunday_muhurat = chrono::NaiveDate::from_ymd_opt(2026, 11, 8).expect("date");
+        let due = |h: u32, m: u32| repair_is_due(h * 3_600 + m * 60, "2026-11-08", &fresh, end);
         assert!(!due(15, 50) && !due(17, 45) && !due(19, 19));
         assert!(due(19, 20));
-        // An afternoon session ends before the ordinary start, which stands.
+        // On a non-trading day, an afternoon session before 15:50 keeps 15:50.
         assert_eq!(
-            repair_start_secs(Some(15 * 3_600 + 40 * 60)),
+            repair_start_secs(sunday_muhurat, false, Some(15 * 3_600 + 40 * 60)),
             REPAIR_START_SECS_OF_DAY_IST
         );
-        assert_eq!(repair_start_secs(None), REPAIR_START_SECS_OF_DAY_IST);
+        assert_eq!(
+            repair_start_secs(sunday_muhurat, false, None),
+            REPAIR_START_SECS_OF_DAY_IST
+        );
+        // On trading days, Choice B MCX persist end + 5m governs (summer 23:39 / winter 00:04 D+1).
+        let summer = chrono::NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer");
+        let winter = chrono::NaiveDate::from_ymd_opt(2026, 12, 16).expect("winter");
+        assert_eq!(repair_start_secs(summer, true, None), 23 * 3_600 + 39 * 60);
+        assert_eq!(repair_start_secs(winter, true, None), 86_400 + 4 * 60);
+        assert_eq!(
+            repair_start_secs(summer, true, end),
+            23 * 3_600 + 39 * 60,
+            "regular trading day with earlier Muhurat still waits for MCX close"
+        );
     }
 
     /// Regression (2026-12-24): three runs against a database that was down
@@ -694,8 +781,15 @@ mod tests {
         }
         // The wait covers the hour of the finding and still ends the same
         // evening, before the export stops treating the day as today.
-        for end in [None, Some(19 * 3_600 + 15 * 60)] {
-            let waits = database_wait_ends_secs(end) - repair_start_secs(end);
+        let summer = chrono::NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer");
+        let winter = chrono::NaiveDate::from_ymd_opt(2026, 12, 16).expect("winter");
+        for (day, trading, end) in [
+            (summer, true, None),
+            (winter, true, None),
+            (winter, false, Some(19 * 3_600 + 15 * 60)),
+        ] {
+            let waits =
+                database_wait_ends_secs(day, trading, end) - repair_start_secs(day, trading, end);
             assert_eq!(waits, crate::brutex_export_boot::EXPORT_SOFT_WAIT_SECS);
             assert!(u64::from(waits) > 3 * REPAIR_CHECK_INTERVAL_SECS + 3_600);
             assert!(
@@ -709,7 +803,7 @@ mod tests {
     #[test]
     fn test_a_failed_run_is_retried_up_to_the_cap() {
         // Regression (review 2026-10-10): a failed run used to end the day.
-        let close = REPAIR_START_SECS_OF_DAY_IST;
+        let close = 23 * 3_600 + 39 * 60; // summer trading days 2026-10-12 / 2026-10-13
         let mut state = RepairRunState::default();
         for attempt in 1..=REPAIR_MAX_ATTEMPTS_PER_DAY {
             assert!(
@@ -1125,5 +1219,32 @@ mod tests {
             ilp_port: 9009,
         };
         assert_eq!(exec_url(&config), "http://tv-questdb:9000/exec");
+    }
+
+    #[test]
+    fn test_repair_session_day_and_secs_cross_midnight_targets_day_d() {
+        use tickvault_common::constants::SCHEDULED_DAILY_STOP_SESSION_SECS_IST;
+        let mon = chrono::NaiveDate::from_ymd_opt(2026, 12, 28).expect("mon");
+        let tue = chrono::NaiveDate::from_ymd_opt(2026, 12, 29).expect("tue");
+        // 00:05 D+1 (300s) -> (D, 86_700), 00:35 D+1 (2_100s) -> (D, 88_500).
+        let (day_0005, secs_0005) = repair_session_day_and_secs(tue, 5 * 60);
+        assert_eq!((day_0005, secs_0005), (mon, 86_700));
+        let (day_0035, secs_0035) = repair_session_day_and_secs(tue, 35 * 60);
+        assert_eq!(
+            (day_0035, secs_0035),
+            (mon, SCHEDULED_DAILY_STOP_SESSION_SECS_IST)
+        );
+        // 07:30 D+1 starts new calendar day D+1.
+        assert_eq!(
+            repair_session_day_and_secs(tue, 7 * 3_600 + 30 * 60),
+            (tue, 27_000)
+        );
+        // Fresh state at 00:03 D+1 (86_580) waits for winter repair start (00:04 = 86_640);
+        // at 00:04 and 00:05 D+1 triggers repair for day D (never empty D+1).
+        let fresh = RepairRunState::default();
+        let day_d_str = day_0005.format("%Y-%m-%d").to_string();
+        assert!(!repair_is_due(86_400 + 3 * 60, &day_d_str, &fresh, None));
+        assert!(repair_is_due(86_400 + 4 * 60, &day_d_str, &fresh, None));
+        assert!(repair_is_due(secs_0005, &day_d_str, &fresh, None));
     }
 }

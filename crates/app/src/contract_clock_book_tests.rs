@@ -131,7 +131,18 @@ fn test_kind_of_class_and_clock_of_row_refuse_what_they_do_not_know() {
     assert_eq!(kind_of_class("FUTIDX"), Some(DerivativeKind::Index));
     assert_eq!(kind_of_class("OPTSTK"), Some(DerivativeKind::Stock));
     assert_eq!(kind_of_class("FUTSTK"), Some(DerivativeKind::Stock));
-    assert_eq!(kind_of_class("OPTFUT"), None);
+    assert_eq!(kind_of_class("FUTCOM"), Some(DerivativeKind::Stock));
+    assert_eq!(kind_of_class("OPTFUT"), Some(DerivativeKind::Stock));
+    assert_eq!(kind_of_class("OPTCUR"), None);
+    assert_eq!(kind_of_class("EQUITY"), None);
+    assert_eq!(
+        clock_of_row(&row(1, "NSE", "OPTFUT", TODAY), TODAY, SessionKind::Regular),
+        Err(CloseRefusal::VenueNotCovered)
+    );
+    assert_eq!(
+        clock_of_row(&row(1, "NSE", "FUTCOM", TODAY), TODAY, SessionKind::Regular),
+        Err(CloseRefusal::VenueNotCovered)
+    );
     assert_eq!(
         clock_of_row(&row(1, "NSE", "OPTCUR", TODAY), TODAY, SessionKind::Regular),
         Err(CloseRefusal::KindUnknown)
@@ -678,4 +689,372 @@ proptest! {
             prop_assert_eq!(left.whole_minutes().is_some(), decision < close);
         }
     }
+}
+
+const H23_30: i64 = 84_600;
+const H23_55: i64 = 86_100;
+
+fn mcx_opt_row(id: u64, underlying: &str, expiry: u32) -> ContractRow {
+    ContractRow {
+        i: id,
+        x: "MCX".to_owned(),
+        c: "OPTFUT".to_owned(),
+        e: expiry,
+        s: 7_500_000,
+        l: "CE".to_owned(),
+        u: underlying.to_owned(),
+        z: 100,
+    }
+}
+
+#[test]
+fn test_wave47_mcx_summer_winter_choice_b_clocks_cross_dst_and_refusals() {
+    // Summer day (2026-07-15, inside US DST): MCX closes at 23:30 IST.
+    let summer = 20260715_u32;
+    let summer_later = 20260728_u32;
+    let summer_mid = ist_midnight_secs(summer).expect("summer date");
+    let summer_later_mid = ist_midnight_secs(summer_later).expect("summer later date");
+
+    for (r, expected_exp_today) in [
+        (fut_row(90_001, "MCX", "FUTCOM", "GOLD", summer), true),
+        (
+            fut_row(90_002, "MCX", "FUTCOM", "ALUMINIUM", summer_later),
+            false,
+        ),
+        (fut_row(90_003, "MCX", "FUTCOM", "GOLDTEN", summer), true),
+        (mcx_opt_row(90_004, "GOLD", summer), true),
+        (mcx_opt_row(90_005, "CRUDEOIL", summer_later), false),
+        (mcx_opt_row(90_006, "NATURALGAS", summer), true),
+        (mcx_opt_row(90_007, " COPPER ", summer), true),
+    ] {
+        let clock = clock_of_row(&r, summer, SessionKind::Regular).expect("authorized summer MCX");
+        assert_eq!(clock.kind, DerivativeKind::Stock);
+        assert_eq!(clock.expires_today, expected_exp_today);
+        assert_eq!(clock.close_today_ist_secs - summer_mid, H23_30);
+        let exp_mid = if expected_exp_today {
+            summer_mid
+        } else {
+            summer_later_mid
+        };
+        assert_eq!(clock.expiry_close_ist_secs - exp_mid, H23_30);
+    }
+
+    // Winter day (2026-12-29, outside US DST): MCX closes at 23:55 IST.
+    let winter_mid = midnight();
+    let winter_later_mid = ist_midnight_secs(LATER).expect("later date");
+    for (r, expected_exp_today) in [
+        (fut_row(90_010, "MCX", "FUTCOM", "GOLD", TODAY), true),
+        (fut_row(90_011, "MCX", "FUTCOM", "LEAD", LATER), false),
+        (mcx_opt_row(90_012, "GOLD", TODAY), true),
+        (mcx_opt_row(90_013, "SILVER", LATER), false),
+    ] {
+        let clock = clock_of_row(&r, TODAY, SessionKind::Regular).expect("authorized winter MCX");
+        assert_eq!(clock.kind, DerivativeKind::Stock);
+        assert_eq!(clock.expires_today, expected_exp_today);
+        assert_eq!(clock.close_today_ist_secs - winter_mid, H23_55);
+        let exp_mid = if expected_exp_today {
+            winter_mid
+        } else {
+            winter_later_mid
+        };
+        assert_eq!(clock.expiry_close_ist_secs - exp_mid, H23_55);
+    }
+
+    // Cross-DST spring boundary (2026-03-07 winter -> 2026-03-08 2nd Sunday of March summer).
+    let mar_winter = 20260307_u32;
+    let mar_summer_start = 20260308_u32;
+    let mar_exp = 20260325_u32;
+    let c_spring = clock_of_row(
+        &fut_row(90_020, "MCX", "FUTCOM", "CRUDEOIL", mar_exp),
+        mar_winter,
+        SessionKind::Regular,
+    )
+    .expect("cross-DST spring");
+    assert!(!c_spring.expires_today);
+    assert_eq!(
+        c_spring.close_today_ist_secs - ist_midnight_secs(mar_winter).expect("d"),
+        H23_55
+    );
+    assert_eq!(
+        c_spring.expiry_close_ist_secs - ist_midnight_secs(mar_exp).expect("d"),
+        H23_30
+    );
+    let c_spring_start = clock_of_row(
+        &fut_row(90_020, "MCX", "FUTCOM", "CRUDEOIL", mar_exp),
+        mar_summer_start,
+        SessionKind::Regular,
+    )
+    .expect("spring DST start");
+    assert_eq!(
+        c_spring_start.close_today_ist_secs - ist_midnight_secs(mar_summer_start).expect("d"),
+        H23_30
+    );
+
+    // Cross-DST fall boundary (2026-10-31 summer -> 2026-11-01 1st Sunday of Nov winter).
+    let oct_summer = 20261031_u32;
+    let nov_winter_start = 20261101_u32;
+    let nov_exp = 20261125_u32;
+    let c_fall = clock_of_row(
+        &mcx_opt_row(90_021, "GOLD", nov_exp),
+        oct_summer,
+        SessionKind::Regular,
+    )
+    .expect("cross-DST fall");
+    assert!(!c_fall.expires_today);
+    assert_eq!(
+        c_fall.close_today_ist_secs - ist_midnight_secs(oct_summer).expect("d"),
+        H23_30
+    );
+    assert_eq!(
+        c_fall.expiry_close_ist_secs - ist_midnight_secs(nov_exp).expect("d"),
+        H23_55
+    );
+    let c_fall_start = clock_of_row(
+        &mcx_opt_row(90_021, "GOLD", nov_exp),
+        nov_winter_start,
+        SessionKind::Regular,
+    )
+    .expect("fall DST end");
+    assert_eq!(
+        c_fall_start.close_today_ist_secs - ist_midnight_secs(nov_winter_start).expect("d"),
+        H23_55
+    );
+
+    // Session & date refusals on authorized MCX rows.
+    let gold_today = fut_row(90_030, "MCX", "FUTCOM", "GOLD", TODAY);
+    assert_eq!(
+        clock_of_row(&gold_today, TODAY, SessionKind::Special),
+        Err(CloseRefusal::SpecialSession)
+    );
+    assert_eq!(
+        clock_of_row(&gold_today, TODAY, SessionKind::Unknown),
+        Err(CloseRefusal::CalendarUnknown)
+    );
+    assert_eq!(
+        clock_of_row(
+            &fut_row(90_031, "MCX", "FUTCOM", "GOLD", 20261124),
+            TODAY,
+            SessionKind::Regular
+        ),
+        Err(CloseRefusal::Expired)
+    );
+    assert_eq!(
+        clock_of_row(
+            &fut_row(90_032, "MCX", "FUTCOM", "GOLD", 0),
+            TODAY,
+            SessionKind::Regular
+        ),
+        Err(CloseRefusal::BadDate)
+    );
+
+    // Unauthorized MCX rows and futures-only MCX appearing as OPTFUT MUST fail closed.
+    for refused in [
+        fut_row(90_040, "MCX", "FUTCOM", "CARDAMOM", TODAY),
+        fut_row(90_041, "MCX", "FUTCOM", "MENTHAOIL", TODAY),
+        fut_row(90_042, "MCX", "FUTCOM", "GOLDMINI", TODAY),
+        fut_row(90_043, "MCX", "FUTCOM", "RUBBER", TODAY),
+        fut_row(90_044, "MCX", "FUTCOM", "COTTONCANDY", TODAY),
+        fut_row(90_045, "MCX", "FUTCOM", "GOLD\n", TODAY),
+        mcx_opt_row(90_046, "ALUMINIUM", TODAY),
+        mcx_opt_row(90_047, "LEAD", TODAY),
+        mcx_opt_row(90_048, "GOLDTEN", TODAY),
+        mcx_opt_row(90_049, "CARDAMOM", TODAY),
+        row(90_050, "MCX", "OPTIDX", TODAY),
+    ] {
+        assert_eq!(
+            clock_of_row(&refused, TODAY, SessionKind::Regular),
+            Err(CloseRefusal::VenueNotCovered),
+            "{refused:?}"
+        );
+    }
+}
+
+#[test]
+fn test_wave47_mcx_order_independent_ambiguity_expired_precedence_and_entry_refusal() {
+    let expired = 20261124_u32;
+    let mcx = |id: u64| (id, ExchangeSegment::McxComm);
+
+    // 1. Live-vs-live MCX collisions collapse to Ambiguous in BOTH row orders:
+    //    - same id, same expiry, same close, FUTCOM vs OPTFUT
+    //    - same id, same expiry, same close, GOLD vs SILVER
+    //    - live authorized GOLD vs live unauthorized CARDAMOM
+    //    - live authorized GOLD vs control-char "GOLD\n"
+    let gold_fut = fut_row(91_001, "MCX", "FUTCOM", "GOLD", TODAY);
+    let gold_opt = mcx_opt_row(91_001, "GOLD", TODAY);
+    let silver_fut = fut_row(91_002, "MCX", "FUTCOM", "SILVER", TODAY);
+    let gold_fut_2 = fut_row(91_002, "MCX", "FUTCOM", "GOLD", TODAY);
+    let gold_fut_3 = fut_row(91_003, "MCX", "FUTCOM", "GOLD", TODAY);
+    let cardamom_live = fut_row(91_003, "MCX", "FUTCOM", "CARDAMOM", TODAY);
+    let gold_fut_4 = fut_row(91_004, "MCX", "FUTCOM", "GOLD", TODAY);
+    let gold_ctrl = fut_row(91_004, "MCX", "FUTCOM", "GOLD\n", TODAY);
+
+    // 2. Expired or zero-expiry unauthorized MCX yields to live authorized MCX in BOTH orders.
+    let cardamom_expired = fut_row(91_010, "MCX", "FUTCOM", "CARDAMOM", expired);
+    let gold_live_10 = fut_row(91_010, "MCX", "FUTCOM", "GOLD", TODAY);
+    let cardamom_zero = fut_row(91_011, "MCX", "FUTCOM", "CARDAMOM", 0);
+    let gold_live_11 = mcx_opt_row(91_011, "GOLD", TODAY);
+
+    // 3. Exact duplicate live MCX row stays idempotent.
+    let gold_dup = fut_row(91_012, "MCX", "FUTCOM", "GOLD", TODAY);
+
+    // 4. Composite-key isolation: id 1 simultaneously on NSE (15:30), BSE SENSEX (15:30), MCX (23:55).
+    let nse_id1 = row(1, "NSE", "OPTIDX", TODAY);
+    let bse_id1 = fut_row(1, "BSE", "FUTIDX", "SENSEX", TODAY);
+    let mcx_id1 = fut_row(1, "MCX", "FUTCOM", "GOLD", TODAY);
+
+    let forward = vec![
+        gold_fut,
+        gold_opt,
+        silver_fut,
+        gold_fut_2,
+        gold_fut_3,
+        cardamom_live,
+        gold_fut_4,
+        gold_ctrl,
+        cardamom_expired,
+        gold_live_10,
+        cardamom_zero,
+        gold_live_11,
+        gold_dup.clone(),
+        gold_dup,
+        nse_id1,
+        bse_id1,
+        mcx_id1,
+    ];
+    let mut reverse = forward.clone();
+    reverse.reverse();
+
+    for rows in [forward, reverse] {
+        let b = ContractClockBook::new();
+        assert!(b.publish(&rows, TODAY, SessionKind::Regular));
+        assert_eq!(
+            b.clock(mcx(91_001), day_number()),
+            Err(ClockUnknown::Ambiguous)
+        );
+        assert_eq!(
+            b.clock(mcx(91_002), day_number()),
+            Err(ClockUnknown::Ambiguous)
+        );
+        assert_eq!(
+            b.clock(mcx(91_003), day_number()),
+            Err(ClockUnknown::Ambiguous)
+        );
+        assert_eq!(
+            b.clock(mcx(91_004), day_number()),
+            Err(ClockUnknown::Ambiguous)
+        );
+        assert_eq!(
+            b.clock(mcx(91_010), day_number())
+                .map(|c| c.close_today_ist_secs - midnight()),
+            Ok(H23_55),
+            "expired unauthorized MCX must yield to live GOLD FUTCOM"
+        );
+        assert_eq!(
+            b.clock(mcx(91_011), day_number())
+                .map(|c| c.close_today_ist_secs - midnight()),
+            Ok(H23_55),
+            "zero-expiry unauthorized MCX must yield to live GOLD OPTFUT"
+        );
+        assert_eq!(
+            b.clock(mcx(91_012), day_number())
+                .map(|c| c.close_today_ist_secs - midnight()),
+            Ok(H23_55)
+        );
+        // Composite-key isolation across NSE, BSE, MCX for security_id=1.
+        assert_eq!(
+            b.clock(fno(1), day_number())
+                .map(|c| c.close_today_ist_secs - midnight()),
+            Ok(H15_30)
+        );
+        assert_eq!(
+            b.clock((1, ExchangeSegment::BseFno), day_number())
+                .map(|c| c.close_today_ist_secs - midnight()),
+            Ok(H15_30)
+        );
+        assert_eq!(
+            b.clock(mcx(1), day_number())
+                .map(|c| c.close_today_ist_secs - midnight()),
+            Ok(H23_55)
+        );
+
+        // Winter entry_refusal: NSE expiring stops at 15:30; MCX runs to 23:55.
+        assert_eq!(
+            b.entry_refusal(
+                fno(1),
+                day_number(),
+                midnight() + H15_30,
+                midnight() + H15_30 + 60
+            ),
+            Some(EntryRefusal::Closing(TimeLeft::Ended))
+        );
+        assert_eq!(
+            b.entry_refusal(
+                mcx(1),
+                day_number(),
+                midnight() + 22 * 3_600,
+                midnight() + 22 * 3_600 + 60
+            ),
+            None
+        );
+        assert_eq!(
+            b.entry_refusal(
+                mcx(1),
+                day_number(),
+                midnight() + H23_55 - 60,
+                midnight() + H23_55
+            ),
+            None
+        );
+        assert_eq!(
+            b.entry_refusal(
+                mcx(1),
+                day_number(),
+                midnight() + H23_55 - 59,
+                midnight() + H23_55 + 1
+            ),
+            Some(EntryRefusal::Closing(TimeLeft::Left { secs: 59 }))
+        );
+    }
+
+    // Summer entry_refusal: MCX closes at 23:30 IST (not 23:55).
+    let summer = 20260715_u32;
+    let summer_mid = ist_midnight_secs(summer).expect("summer");
+    let summer_day_num = summer_mid / SECS_PER_DAY;
+    let b_summer = ContractClockBook::new();
+    assert!(b_summer.publish(
+        &[
+            row(1, "NSE", "OPTIDX", summer),
+            mcx_opt_row(1, "GOLD", summer),
+        ],
+        summer,
+        SessionKind::Regular,
+    ));
+    assert_eq!(
+        b_summer.entry_refusal(
+            mcx(1),
+            summer_day_num,
+            summer_mid + H23_30 - 60,
+            summer_mid + H23_30
+        ),
+        None
+    );
+    assert_eq!(
+        b_summer.entry_refusal(
+            mcx(1),
+            summer_day_num,
+            summer_mid + H23_30 - 59,
+            summer_mid + H23_30 + 1
+        ),
+        Some(EntryRefusal::Closing(TimeLeft::Left { secs: 59 }))
+    );
+    // NSE untouched on summer day: stops at 15:30.
+    assert_eq!(
+        b_summer.entry_refusal(
+            fno(1),
+            summer_day_num,
+            summer_mid + H15_30,
+            summer_mid + H15_30 + 60
+        ),
+        Some(EntryRefusal::Closing(TimeLeft::Ended))
+    );
 }

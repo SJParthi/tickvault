@@ -51,49 +51,66 @@ use std::path::Path;
 use tickvault_core::notification::events::ShutdownClass;
 use tracing::warn;
 
-/// The scheduled daily stop: 16:30:00 IST (59,400 s). The EventBridge
-/// `daily_stop` rule fires `cron(0 11 ? * MON-FRI *)` (11:00 UTC), weekday-only
-/// and deliberately NOT holiday-aware. Pinned to that cron in `main.tf` by
+/// The scheduled daily stop: 00:35:00 IST Tue–Sat (2,100 s; 19:05 UTC Mon–Fri).
+/// The EventBridge `daily_stop` rule fires `cron(5 19 ? * MON-FRI *)`,
+/// weekday-only (in UTC) and deliberately NOT holiday-aware. Pinned to that
+/// cron in `main.tf` by
 /// `test_scheduled_daily_stop_matches_the_main_tf_daily_stop_cron`.
 ///
-/// **⚠ CHANGED 2026-10-22 (plan item 64, operator Quote 37: "startign 8.30 am
-/// till 4 pm or 4.30 pm woudl be fine"):** 17:30 → 16:30. This is now the ONE
-/// stop constant every app-side evening bound is derived from: the quiet
-/// window below, the cross-verification deadline and end bound, the
-/// start-watchdog `stop_check` instant and the evening attempt
-/// (`no-rest-except-live-feed-2026-06-27.md` §12.15.12), the drain hold's
-/// earliest held stop and the evening-drain cross-verification clear time.
-/// The Quote 31 drain hold still keeps the box up past it while the day's
-/// data is not saved.
-pub const SCHEDULED_DAILY_STOP_SECS_OF_DAY_IST: u32 = 16 * 3_600 + 30 * 60;
+/// **⚠ CHANGED 2026-10-22 (plan item 64, operator Quote 37):** 17:30 → 16:30.
+/// **⚠ CHANGED 2026-12-27 (operator Quote 71, MCX Choice B):** 16:30 → 00:35
+/// D+1 IST (`2,100` wall-clock IST seconds; `88,500` session-extended seconds
+/// in `tickvault_common::constants::SCHEDULED_DAILY_STOP_SESSION_SECS_IST`).
+/// Afternoon/evening deadline comparisons that must stay monotonic against
+/// afternoon IST times use `SCHEDULED_DAILY_STOP_SESSION_SECS_IST`; this
+/// constant holds the 24-hour wall-clock IST time for shutdown classification
+/// and wrap-aware drain-hold matching. The Quote 31 drain hold still keeps the
+/// box up past it while the day's data is not saved.
+pub const SCHEDULED_DAILY_STOP_SECS_OF_DAY_IST: u32 = 35 * 60;
 
 /// How long before the stop the quiet window opens (EventBridge jitter).
 pub const SCHEDULED_STOP_WINDOW_LEAD_SECS: u32 = 300;
 
 /// How long after the stop the quiet window stays open: up to the
-/// start-watchdog `stop_check`, which fires `cron(15 11 ? * MON-FRI *)`.
+/// start-watchdog `stop_check`, which fires `cron(20 19 ? * MON-FRI *)`
+/// (00:50 IST Tue–Sat).
 pub const SCHEDULED_STOP_WINDOW_TRAIL_SECS: u32 = 900;
 
-/// Start of the scheduled-stop IST window: 16:25:00, the stop less
+/// Start of the scheduled-stop IST window: 00:30:00 (1,800 s), the stop less
 /// [`SCHEDULED_STOP_WINDOW_LEAD_SECS`] (the wide window absorbs the documented
-/// EventBridge scheduler jitter). Was 17:25:00 (`62_700`) until 2026-10-22.
-///
-/// MOVED 2026-08-08 with operator Quote 14 ("make it as 8.30 till 5.30 pm").
-/// This window is COUPLED to the stop cron and moving one without the other is
-/// a real defect, not a stale comment: with the cron at 17:30 and this window
-/// still at 16:25–16:45, EVERY ordinary weekday shutdown would fall outside
-/// the quiet arm and classify as `OperatorStop` — a loud Telegram page every
-/// single trading evening for a completely normal scheduled stop. Same failure
-/// class as the boot-heartbeat/stop-verify coupling recorded in
-/// daily-universe-scope-expansion-2026-05-27.md §7.
+/// EventBridge scheduler jitter). Was 16:25:00 (`59_100`) until 2026-12-27.
 pub const SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST: u32 =
     SCHEDULED_DAILY_STOP_SECS_OF_DAY_IST - SCHEDULED_STOP_WINDOW_LEAD_SECS;
 
-/// End (exclusive) of the scheduled-stop IST window: 16:45:00, the stop plus
-/// [`SCHEDULED_STOP_WINDOW_TRAIL_SECS`]. Was 17:45:00 (`63_900`) until
-/// 2026-10-22.
+/// End (exclusive) of the scheduled-stop IST window: 00:50:00 (3,000 s), the
+/// stop plus [`SCHEDULED_STOP_WINDOW_TRAIL_SECS`]. Was 16:45:00 (`60_300`)
+/// until 2026-12-27.
 pub const SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST: u32 =
     SCHEDULED_DAILY_STOP_SECS_OF_DAY_IST + SCHEDULED_STOP_WINDOW_TRAIL_SECS;
+
+/// Whether the trading session owning `(ist_date, ist_secs_of_day)` is a
+/// Mon–Fri weekday for EventBridge's `cron(5 19 ? * MON-FRI *)` daily stop.
+///
+/// At `00:30–00:50 IST` (`19:00–19:20 UTC` the previous UTC day), the IST
+/// calendar date has already crossed midnight:
+/// - Saturday `00:35 IST` = Friday `19:05 UTC` -> `true` (Friday's stop fires).
+/// - Monday `00:35 IST` = Sunday `19:05 UTC` -> `false` (no Sunday stop fires).
+///
+/// Delegates to [`tickvault_common::session_window::archive_session_day`] so
+/// `00:00..08:00 IST` maps to the previous calendar day (`Tue..Sat` -> `Mon..Fri`).
+#[must_use]
+pub fn scheduled_stop_session_is_weekday(
+    ist_date: chrono::NaiveDate,
+    ist_secs_of_day: u32,
+) -> bool {
+    use chrono::Datelike;
+    let session_day =
+        tickvault_common::session_window::archive_session_day(ist_date, ist_secs_of_day);
+    !matches!(
+        session_day.weekday(),
+        chrono::Weekday::Sat | chrono::Weekday::Sun
+    )
+}
 
 /// Start of the holiday-gate self-stop IST window: 08:25:00 (G5, fix
 /// round 2). The box auto-starts 08:30 IST on weekdays; on a non-trading
@@ -673,22 +690,18 @@ mod tests {
         assert_eq!(PLANNED_DEPLOY_MARKER_PATH, "data/planned-restart.marker");
     }
 
-    /// 16:30:00 IST — the EventBridge stop cron's nominal fire instant.
-    const STOP_CRON_SECS: u32 = 16 * 3600 + 30 * 60;
+    /// 00:35:00 IST Tue–Sat — the EventBridge stop cron's nominal fire instant
+    /// (`cron(5 19 ? * MON-FRI *)`, 19:05 UTC Mon–Fri).
+    const STOP_CRON_SECS: u32 = 35 * 60;
 
     #[test]
-    fn test_classify_shutdown_window_consts_are_1625_and_1645_ist() {
-        // 2026-10-22 (plan item 64, Quote 37): was 17:25 / 17:45.
-        assert_eq!(SCHEDULED_DAILY_STOP_SECS_OF_DAY_IST, 59_400);
-        assert_eq!(
-            SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST,
-            16 * 3600 + 25 * 60
-        );
-        assert_eq!(
-            SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST,
-            16 * 3600 + 45 * 60
-        );
-        // The nominal 16:30 cron instant sits inside the window.
+    fn test_classify_shutdown_window_consts_are_0030_and_0050_ist() {
+        // 2026-12-27 (Quote 71, MCX Choice B): moved 16:30 -> 00:35 D+1 IST
+        // (window 00:30..00:50 IST; was 16:25..16:45).
+        assert_eq!(SCHEDULED_DAILY_STOP_SECS_OF_DAY_IST, 2_100);
+        assert_eq!(SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST, 30 * 60);
+        assert_eq!(SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST, 50 * 60);
+        // The nominal 00:35 cron instant sits inside the window.
         assert!(
             (SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST
                 ..SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST)
@@ -696,19 +709,59 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_scheduled_stop_session_is_weekday_handles_sat_and_mon_midnight_ist() {
+        let date = |y, m, d| chrono::NaiveDate::from_ymd_opt(y, m, d).expect("valid date");
+        // Saturday 2026-07-04 00:35 IST = Friday 2026-07-03 19:05 UTC:
+        // Friday's scheduled daily_stop FIRES -> ScheduledStop!
+        let sat_0035_weekday = scheduled_stop_session_is_weekday(date(2026, 7, 4), STOP_CRON_SECS);
+        assert!(sat_0035_weekday, "Sat 00:35 IST belongs to Friday session");
+        assert_eq!(
+            classify_shutdown("sigterm", true, STOP_CRON_SECS, sat_0035_weekday, false),
+            ShutdownClass::ScheduledStop
+        );
+        // Monday 2026-07-06 00:35 IST = Sunday 2026-07-05 19:05 UTC:
+        // NO stop cron fires Sunday night -> ExternalStop (stays loud!).
+        let mon_0035_weekday = scheduled_stop_session_is_weekday(date(2026, 7, 6), STOP_CRON_SECS);
+        assert!(!mon_0035_weekday, "Mon 00:35 IST belongs to Sunday (off)");
+        assert_eq!(
+            classify_shutdown("sigterm", true, STOP_CRON_SECS, mon_0035_weekday, true),
+            ShutdownClass::ExternalStop
+        );
+        // Tuesday 00:35 IST = Monday 19:05 UTC -> ScheduledStop.
+        assert!(scheduled_stop_session_is_weekday(
+            date(2026, 7, 7),
+            STOP_CRON_SECS
+        ));
+        // Sunday 00:35 IST = Saturday 19:05 UTC -> NOT scheduled.
+        assert!(!scheduled_stop_session_is_weekday(
+            date(2026, 7, 5),
+            STOP_CRON_SECS
+        ));
+        // Morning / afternoon after 08:00 IST uses today's own weekday.
+        assert!(scheduled_stop_session_is_weekday(
+            date(2026, 7, 6),
+            8 * 3_600 + 30 * 60
+        ));
+        assert!(!scheduled_stop_session_is_weekday(
+            date(2026, 7, 4),
+            11 * 3_600
+        ));
+    }
+
     /// The one stop constant must match the `daily_stop` EventBridge cron in
-    /// `main.tf` (IST = UTC + 05:30), and the window's trailing edge must be
-    /// the start-watchdog `stop_check` cron (plan item 64, §12.15.12).
+    /// `main.tf` (IST = UTC + 05:30, wrapping midnight), and the window's
+    /// trailing edge must be the start-watchdog `stop_check` cron (Quote 71).
     #[test]
     fn test_scheduled_daily_stop_matches_the_main_tf_daily_stop_cron() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let utc = SCHEDULED_DAILY_STOP_SECS_OF_DAY_IST - 19_800;
+        let utc = (SCHEDULED_DAILY_STOP_SECS_OF_DAY_IST + 86_400 - 19_800) % 86_400;
         let cron = format!("cron({} {} ? * MON-FRI *)", (utc % 3600) / 60, utc / 3600);
         let main_tf = std::fs::read_to_string(root.join("deploy/aws/terraform/main.tf"))
             .expect("main.tf readable");
         assert!(main_tf.contains(&cron), "main.tf daily_stop must be {cron}");
-        assert_eq!(cron, "cron(0 11 ? * MON-FRI *)");
-        let check_utc = SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST - 19_800;
+        assert_eq!(cron, "cron(5 19 ? * MON-FRI *)");
+        let check_utc = (SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST + 86_400 - 19_800) % 86_400;
         let check_cron = format!(
             "cron({} {} ? * MON-FRI *)",
             (check_utc % 3600) / 60,
@@ -721,7 +774,7 @@ mod tests {
             watchdog_tf.contains(&check_cron),
             "the stop_check must be {check_cron}"
         );
-        assert_eq!(check_cron, "cron(15 11 ? * MON-FRI *)");
+        assert_eq!(check_cron, "cron(20 19 ? * MON-FRI *)");
     }
 
     #[test]

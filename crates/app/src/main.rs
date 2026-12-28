@@ -5596,13 +5596,14 @@ async fn run_process_runloop(
     // Classify the stop (pure fn; loud on any doubt). In-process inputs: signal,
     // runtime badge, IST clock, trading calendar and today's Muhurat session.
     let shutdown_class = {
-        use chrono::{Datelike, Timelike};
-        let now_ist =
-            chrono::Utc::now().with_timezone(&tickvault_common::trading_calendar::ist_offset());
+        use chrono::Timelike;
+        let now_utc = chrono::Utc::now();
+        let now_ist = now_utc.with_timezone(&tickvault_common::trading_calendar::ist_offset());
         let today_ist = now_ist.date_naive();
-        let is_weekday = !matches!(
-            today_ist.weekday(),
-            chrono::Weekday::Sat | chrono::Weekday::Sun
+        let ist_secs_of_day = now_ist.time().num_seconds_from_midnight();
+        let is_weekday = tickvault_app::shutdown_class::scheduled_stop_session_is_weekday(
+            today_ist,
+            ist_secs_of_day,
         );
         let is_aws = matches!(
             tickvault_core::notification::source_badge::runtime_source(),
@@ -5613,12 +5614,12 @@ async fn run_process_runloop(
         // unexpected stop. Consumed here, so a marker never outlives one stop.
         let planned_deploy = tickvault_app::shutdown_class::take_planned_deploy_marker(
             std::path::Path::new(tickvault_app::shutdown_class::PLANNED_DEPLOY_MARKER_PATH),
-            chrono::Utc::now().timestamp(),
+            now_utc.timestamp(),
         );
         tickvault_app::shutdown_class::classify_shutdown_with_deploy_marker(
             final_signal,
             is_aws,
-            now_ist.time().num_seconds_from_midnight(),
+            ist_secs_of_day,
             is_weekday,
             trading_calendar.is_trading_day(today_ist),
             planned_deploy,

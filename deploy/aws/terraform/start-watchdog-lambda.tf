@@ -270,9 +270,10 @@ resource "aws_lambda_permission" "start_watchdog_check" {
   source_arn    = aws_cloudwatch_event_rule.start_watchdog_check.arn
 }
 
-# 16:30 IST daily stop (17:30 until 2026-10-22, operator Quote 37, plan item
-# 64) — operator Quote 31 (2026-10-21). The RULE stays in main.tf
-# (aws_cloudwatch_event_rule.daily_stop, cron(0 11 ? * MON-FRI *));
+# 00:35 IST Tue-Sat daily stop (19:05 UTC Mon-Fri; moved from 16:30 IST on
+# 2026-12-27 per operator Quote 71, MCX Choice B) — operator Quote 31
+# (2026-10-21). The RULE stays in main.tf
+# (aws_cloudwatch_event_rule.daily_stop, cron(5 19 ? * MON-FRI *));
 # its target moved here from the SSM stop automation, which could not see the
 # app's drain hold. mode "daily_stop" stops the box unless a fresh hold says
 # the day's data is still going into the database (never past 07:30 IST).
@@ -301,21 +302,23 @@ resource "aws_lambda_permission" "start_watchdog_daily_stop" {
   source_arn    = aws_cloudwatch_event_rule.daily_stop.arn
 }
 
-# 16:45 IST stop-check — added 2026-06-10 after BOTH schedule directions
-# failed silently the same day (start at 08:30, stop at 16:30). Verifies the
-# 16:30 daily_stop actually stopped the box; self-heals (stop) ONLY when the
-# box has been running since before 16:30 — a manual evening start (launch
-# after 16:30) is the operator's deliberate session and is never touched.
+# 00:50 IST Tue-Sat stop-check (19:20 UTC Mon-Fri) — added 2026-06-10 after
+# BOTH schedule directions failed silently the same day. Verifies the 00:35
+# daily_stop actually stopped the box; self-heals (stop) ONLY when the box has
+# been running since before 00:35 — a manual post-stop start (launch after
+# 00:35) is the operator's deliberate session and is never touched.
 resource "aws_cloudwatch_event_rule" "start_watchdog_stop_check" {
   name        = "tv-${var.environment}-start-watchdog-stop-check"
-  description = "16:45 IST (Mon-Fri) verify the box actually stopped; self-heal + page if not"
+  description = "00:50 IST Tue-Sat (19:20 UTC Mon-Fri) verify the box actually stopped; self-heal + page if not"
   # 2026-08-08 (operator Quote 14): 16:45 -> 17:45 IST, tracking the daily_stop
   # move to 17:30. If this had stayed at 16:45 it would fire 45 min BEFORE the
   # stop and report a false "auto-stop FAILED" every single trading day.
   # 2026-10-22 (operator Quote 37, plan item 64): back to 16:45 IST with the
-  # daily_stop's move to 16:30, pinned to shutdown_class.rs
+  # daily_stop's move to 16:30.
+  # 2026-12-27 (operator Quote 71, MCX Choice B): 16:45 -> 00:50 IST Tue-Sat
+  # (19:20 UTC Mon-Fri), pinned to shutdown_class.rs
   # SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST (stop + 900 s).
-  schedule_expression = "cron(15 11 ? * MON-FRI *)"
+  schedule_expression = "cron(20 19 ? * MON-FRI *)"
   state               = "ENABLED"
 }
 
@@ -338,12 +341,12 @@ resource "aws_lambda_permission" "start_watchdog_stop_check" {
 # I started this instance right out of the expected market hours … by mistake
 # if I don't stop manually means it should be auto triggered … manual human
 # error is not acceptable"). Fires every hour; the HANDLER gates itself so it
-# NEVER acts inside 08:00-16:30 IST Mon-Fri (the normal 08:30/16:30 schedule +
-# 16:45 stop_check own that window; widened 2026-08-08 with Quote 14, narrowed
-# back to 16:30 on 2026-10-22 with Quote 37). Outside it a running
-# box with no keep-alive override (SSM /tickvault/<env>/keep-alive-until) and
-# past the 45-min launch grace is stopped + Telegram-paged. Cost: 24
-# invokes/day — free tier.
+# NEVER acts inside 08:00-00:35 IST (02:30-19:05 UTC inclusive, trading weekdays
+# Mon-Fri UTC — inclusive at 19:05 UTC so this hourly cron(5 * * * ? *) never
+# races the 19:05 UTC daily_stop + Quote 31 drain_hold; moved from 16:30 IST
+# on 2026-12-27 per Quote 71). Outside it a running box with no keep-alive
+# override (SSM /tickvault/<env>/keep-alive-until) and past the 45-min launch
+# grace is stopped + Telegram-paged. Cost: 24 invokes/day — free tier.
 resource "aws_cloudwatch_event_rule" "start_watchdog_curfew_check" {
   name                = "tv-${var.environment}-start-watchdog-curfew-check"
   description         = "Hourly out-of-hours curfew: stop a forgotten manually-started box (keep-alive override honored)"
@@ -366,19 +369,20 @@ resource "aws_lambda_permission" "start_watchdog_curfew_check" {
   source_arn    = aws_cloudwatch_event_rule.start_watchdog_curfew_check.arn
 }
 
-# Post-close 10-minute drain-hold sweep (16:55-17:55 IST Mon-Fri).
-# When evening Brutex drain holds the box past 16:45 stop_check and releases at
-# e.g. 16:50, the hourly cron(5 * * * ? *) rule previously left r8g.large idle
-# until 17:35 IST. Invoking the existing `curfew_check` mode every 10 minutes
+# Post-close 10-minute drain-hold sweep (01:00-01:55 IST Tue-Sat = 19:30-20:25
+# UTC Mon-Fri; shifted from 16:55-17:55 IST on 2026-12-27 per Quote 71).
+# When post-MCX drain holds the box past 00:50 stop_check and releases at e.g.
+# 00:55, the hourly cron(5 * * * ? *) rule previously left r8g.large idle
+# until 01:35 IST. Invoking the existing `curfew_check` mode every ~10 minutes
 # stops the box within <=10 min of drain-hold release (silently, via
 # `drain_hold.silences_stop_of`), while still honoring keep-alive, Muhurat
-# sessions, and the 45-min manual launch grace. 12:05 UTC (17:35 IST) is
+# sessions, and the 45-min manual launch grace. 20:05 UTC (01:35 IST) is
 # omitted so it never overlaps the hourly curfew rule. Cost: ~132 invokes/mo
 # (free tier, ₹0).
 resource "aws_cloudwatch_event_rule" "start_watchdog_post_close_sweep_11" {
   name                = "tv-${var.environment}-start-watchdog-post-close-sweep-11"
-  description         = "16:55-17:25 IST (Mon-Fri, every 10 min) stop box promptly once evening drain-hold ends"
-  schedule_expression = "cron(25,35,45,55 11 ? * MON-FRI *)"
+  description         = "01:00-01:25 IST Tue-Sat (19:30,19:40,19:55 UTC Mon-Fri; :55 avoids exact :50 collision with tv_hard_stop_guard) stop box promptly once drain-hold ends"
+  schedule_expression = "cron(30,40,55 19 ? * MON-FRI *)"
   state               = "ENABLED"
 }
 
@@ -399,8 +403,8 @@ resource "aws_lambda_permission" "start_watchdog_post_close_sweep_11" {
 
 resource "aws_cloudwatch_event_rule" "start_watchdog_post_close_sweep_12" {
   name                = "tv-${var.environment}-start-watchdog-post-close-sweep-12"
-  description         = "17:45-17:55 IST (Mon-Fri, every 10 min) stop box promptly once late evening drain-hold ends"
-  schedule_expression = "cron(15,25 12 ? * MON-FRI *)"
+  description         = "01:30-01:55 IST Tue-Sat (20:00,20:15,20:25 UTC Mon-Fri) stop box promptly once late drain-hold ends"
+  schedule_expression = "cron(0,15,25 20 ? * MON-FRI *)"
   state               = "ENABLED"
 }
 
@@ -513,7 +517,7 @@ output "start_watchdog_function_name" {
 
 resource "aws_cloudwatch_metric_alarm" "start_watchdog_errors" {
   alarm_name          = "tv-${var.environment}-start-watchdog-errors"
-  alarm_description   = "The START WATCHDOG itself FAILED. This is the Lambda that starts the trading box at 08:30 IST, retries a failed start, and verifies the 16:30 stop - so when it dies silently the box simply does not come up and NOTHING says so: its own not-invoked alarm covers a dropped SCHEDULE, not a throwing run. A failure here means the next trading morning is at risk, or the kept public address could not be put back: see docs/runbooks/eip-release.md. Triage: read the Lambda log group; a capacity refusal is a classify_start_failure verdict and pages separately."
+  alarm_description   = "The START WATCHDOG itself FAILED. This is the Lambda that starts the trading box at 08:30 IST, retries a failed start, and verifies the 00:35 stop - so when it dies silently the box simply does not come up and NOTHING says so: its own not-invoked alarm covers a dropped SCHEDULE, not a throwing run. A failure here means the next trading morning is at risk, or the kept public address could not be put back: see docs/runbooks/eip-release.md. Triage: read the Lambda log group; a capacity refusal is a classify_start_failure verdict and pages separately."
   comparison_operator = "GreaterThanOrEqualToThreshold"
   evaluation_periods  = 1
   metric_name         = "Errors"

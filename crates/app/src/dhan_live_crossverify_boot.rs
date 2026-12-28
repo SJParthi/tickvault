@@ -55,10 +55,7 @@ use crate::dhan_live_crossverify::{
     fetched_at_ist_nanos_now, run_cross_verification, session_minutes_subscribed,
 };
 use crate::option_rank::OptionFamily;
-use crate::shutdown_class::{
-    SCHEDULED_DAILY_STOP_SECS_OF_DAY_IST, SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST,
-    SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST,
-};
+use crate::shutdown_class::{SCHEDULED_STOP_WINDOW_LEAD_SECS, SCHEDULED_STOP_WINDOW_TRAIL_SECS};
 use crate::xverify_day_record::{SpotDayRecord, UniverseBasis};
 
 /// Marker task name. The S3 archive gate in `main.rs` reads the same constant,
@@ -443,38 +440,43 @@ pub const XVERIFY_RETRY_INTERVAL_SECS: u64 = 760;
 /// The most attempts one trading day gets, the first one included.
 pub const XVERIFY_MAX_ATTEMPTS_PER_DAY: u32 = 4;
 
-/// 16:30 IST — when the weekday stop cron fires (17:30 until 2026-10-22,
-/// §12.15.12). Derived from the one stop constant
-/// ([`SCHEDULED_DAILY_STOP_SECS_OF_DAY_IST`]). Kept for documentation and
-/// the ordering assert only: since 2026-10-06 (§12.15.8) no attempt is bounded
-/// by it, because the scheduled-stop window opens 5 minutes earlier, at
-/// [`SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST`] (16:25), and an attempt
-/// allowed to end at the stop could be killed half-way.
-pub const EVENING_STOP_SECS_OF_DAY_IST: u64 = SCHEDULED_DAILY_STOP_SECS_OF_DAY_IST as u64;
+/// 00:35 D+1 IST (88,500 session-extended s; was 16:30 IST until Quote 71) —
+/// when the weekday stop cron fires (`cron(5 19 ? * MON-FRI *)`). Derived from
+/// [`tickvault_common::constants::SCHEDULED_DAILY_STOP_SESSION_SECS_IST`] so
+/// comparisons against afternoon IST seconds never wrap past midnight.
+pub const EVENING_STOP_SECS_OF_DAY_IST: u64 =
+    tickvault_common::constants::SCHEDULED_DAILY_STOP_SESSION_SECS_IST as u64;
 
-/// 16:45 IST — when the start watchdog's `stop_check` fires on weekdays
+/// Session-extended start of the scheduled stop window (00:30 D+1 IST = 88,200 s).
+const SCHEDULED_STOP_WINDOW_START_SESSION_SECS_IST: u64 =
+    EVENING_STOP_SECS_OF_DAY_IST - SCHEDULED_STOP_WINDOW_LEAD_SECS as u64;
+
+/// 00:50 D+1 IST (89,400 session-extended s; was 16:45 IST until Quote 71) —
+/// when the start watchdog's `stop_check` fires on weekdays
 /// (`deploy/aws/terraform/start-watchdog-lambda.tf`,
-/// `cron(15 11 ? * MON-FRI *)`; 17:45 until 2026-10-22, §12.15.12): the stop
-/// plus 900 s, the scheduled-stop window's end. It stops any box launched
-/// before the 16:30 trigger and does NOT read the keep-alive override. Pinned to that cron by
-/// `test_evening_start_follows_the_start_watchdog_stop_check_and_curfew`
-/// (§12.15.8, second 51b review).
+/// `cron(20 19 ? * MON-FRI *)`): the stop plus 900 s (`SCHEDULED_STOP_WINDOW_TRAIL_SECS`).
+/// Pinned to that cron by `test_evening_start_follows_the_start_watchdog_stop_check_and_curfew`.
 pub const START_WATCHDOG_STOP_CHECK_SECS_OF_DAY_IST: u64 =
-    SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST as u64;
+    EVENING_STOP_SECS_OF_DAY_IST + SCHEDULED_STOP_WINDOW_TRAIL_SECS as u64;
+
+/// Fixed NSE afternoon cross-verification cutoff: 16:25 IST (59,100 s).
+/// Decoupled from the Choice B overnight `00:35 D+1 IST` EC2 stop (Quote 71)
+/// so NSE 1-minute cross-verification and its 16:24 supervisor still complete
+/// right after NSE's 15:45 close instead of waiting past midnight. Asserted
+/// strictly before [`SCHEDULED_STOP_WINDOW_START_SESSION_SECS_IST`].
+const NSE_XVERIFY_AFTERNOON_CUTOFF_SECS_IST: u64 = 16 * 3_600 + 25 * 60;
 
 /// Room after the `stop_check` fires for its stop to land (EventBridge
 /// delivery, the Lambda's StopInstances call, the guest shutdown) before the
 /// evening attempt starts. That 300 s is enough is Assumed (§12.15.8).
 pub const XVERIFY_STOP_CHECK_MARGIN_SECS: u64 = 300;
 
-/// 16:50 IST (17:50 until 2026-10-22, §12.15.12) — the earliest an unshrunk
-/// attempt starts after the 16:23 end bound: the evening attempt of a day whose only attempt was skipped for
-/// time, and a manual evening boot (§12.15.8). Before the second 51b review
-/// this was 17:45 (`SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST`), the instant
-/// the `stop_check` fires, so the attempt raced the stop. Derived, never a
-/// literal.
+/// 16:50 IST (60,600 s) — the earliest an unshrunk evening retry attempt
+/// starts after the 16:23 afternoon end bound (matching
+/// `docs/error-runbooks/dhan-live-crossverify-error-codes.md` and staying
+/// strictly before midnight and the Choice B 00:35 D+1 IST stop).
 pub const XVERIFY_EVENING_START_SECS_OF_DAY_IST: u64 =
-    START_WATCHDOG_STOP_CHECK_SECS_OF_DAY_IST + XVERIFY_STOP_CHECK_MARGIN_SECS;
+    NSE_XVERIFY_AFTERNOON_CUTOFF_SECS_IST + 25 * 60;
 
 /// How many times the evening wait re-sleeps when the wall clock reads short
 /// of [`XVERIFY_EVENING_START_SECS_OF_DAY_IST`] after the first sleep (a clock
@@ -482,15 +484,11 @@ pub const XVERIFY_EVENING_START_SECS_OF_DAY_IST: u64 =
 /// stepping back cannot hold the loop.
 const XVERIFY_EVENING_RESLEEP_MAX: u32 = 3;
 
-/// 16:24 IST (17:24 until 2026-10-22, §12.15.12) — one minute before the
-/// scheduled-stop window opens. Derived from
-/// the `shutdown_class` constant, never a literal (§12.15.8).
-pub const XVERIFY_DEADLINE_SECS_OF_DAY_IST: u64 =
-    SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST as u64 - 60;
+/// 16:24 IST (59,040 s) — one minute before [`NSE_XVERIFY_AFTERNOON_CUTOFF_SECS_IST`].
+pub const XVERIFY_DEADLINE_SECS_OF_DAY_IST: u64 = NSE_XVERIFY_AFTERNOON_CUTOFF_SECS_IST - 60;
 
-/// 16:23 IST (17:23 until 2026-10-22, §12.15.12) — the latest an attempt or
-/// the option pass may end, when it started before the scheduled-stop window
-/// (§12.15.8).
+/// 16:23 IST (58,980 s) — the latest an afternoon attempt or the option pass
+/// may end (§12.15.8).
 pub const XVERIFY_LAST_END_SECS_OF_DAY_IST: u64 = XVERIFY_DEADLINE_SECS_OF_DAY_IST - 60;
 
 /// The smallest run budget a late attempt is shrunk to. Below it the attempt
@@ -507,9 +505,8 @@ const PERSIST_MARGIN_SECS: u64 = 60;
 /// by `test_default_run_budget_mirror_matches_the_config_default`.
 const XVERIFY_DEFAULT_RUN_BUDGET_SECS: u64 = 600;
 
-// 2026-10-22 (§12.15.12): with the 16:30 stop the fit is ONE worst-case
-// attempt (56,460 + 960 = 57,420 <= 58,980); §12.15.8's four-attempt fit no
-// longer holds and is not claimed.
+// 2026-10-22 (§12.15.12): with the 16:25 NSE afternoon cutoff the fit is ONE
+// worst-case attempt (56,760 + 960 = 57,720 <= 58,980).
 const _: () = assert!(
     XVERIFY_RUN_AT_SECS_OF_DAY_IST + attempt_max_secs(XVERIFY_DEFAULT_RUN_BUDGET_SECS)
         <= XVERIFY_LAST_END_SECS_OF_DAY_IST,
@@ -519,14 +516,13 @@ const _: () = assert!(
 const _: () = assert!(
     XVERIFY_RUN_AT_SECS_OF_DAY_IST < XVERIFY_LAST_END_SECS_OF_DAY_IST
         && XVERIFY_LAST_END_SECS_OF_DAY_IST < XVERIFY_DEADLINE_SECS_OF_DAY_IST
-        && XVERIFY_DEADLINE_SECS_OF_DAY_IST < SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST as u64
-        && (SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST as u64) < EVENING_STOP_SECS_OF_DAY_IST
-        && EVENING_STOP_SECS_OF_DAY_IST < SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST as u64
-        && (SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST as u64)
-            <= START_WATCHDOG_STOP_CHECK_SECS_OF_DAY_IST
-        && START_WATCHDOG_STOP_CHECK_SECS_OF_DAY_IST < XVERIFY_EVENING_START_SECS_OF_DAY_IST
-        && XVERIFY_EVENING_START_SECS_OF_DAY_IST < SECS_PER_DAY,
-    "15:41 < 16:23 < 16:24 < 16:25 < 16:30 < 16:45 <= 16:45 < 16:50 < midnight"
+        && XVERIFY_DEADLINE_SECS_OF_DAY_IST < NSE_XVERIFY_AFTERNOON_CUTOFF_SECS_IST
+        && NSE_XVERIFY_AFTERNOON_CUTOFF_SECS_IST < XVERIFY_EVENING_START_SECS_OF_DAY_IST
+        && XVERIFY_EVENING_START_SECS_OF_DAY_IST < SECS_PER_DAY
+        && SECS_PER_DAY < SCHEDULED_STOP_WINDOW_START_SESSION_SECS_IST
+        && SCHEDULED_STOP_WINDOW_START_SESSION_SECS_IST < EVENING_STOP_SECS_OF_DAY_IST
+        && EVENING_STOP_SECS_OF_DAY_IST < START_WATCHDOG_STOP_CHECK_SECS_OF_DAY_IST,
+    "15:46 < 16:23 < 16:24 < 16:25 < 16:50 < 24:00 < 24:30 < 24:35 < 24:50"
 );
 
 /// Same-day retries, by the reason the previous attempt failed. Local
@@ -5404,31 +5400,38 @@ mod tests {
 
     #[test]
     fn test_deadline_and_last_end_derive_from_the_scheduled_stop_window() {
-        let stop = u64::from(SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST);
-        // §12.15.12 (2026-10-22): the stop is 16:30, so the window opens 16:25.
-        assert_eq!(stop, 16 * 3_600 + 25 * 60, "the window opens at 16:25");
-        assert_eq!(XVERIFY_DEADLINE_SECS_OF_DAY_IST, stop - 60);
+        // 2026-12-27 (Quote 71, MCX Choice B): NSE afternoon cross-verification
+        // cutoff is decoupled at 16:25 IST (59,100 s) strictly before the
+        // session-extended 00:30..00:50 D+1 IST stop window (88,200..89,400 s).
+        let cutoff = NSE_XVERIFY_AFTERNOON_CUTOFF_SECS_IST;
+        assert_eq!(
+            cutoff,
+            16 * 3_600 + 25 * 60,
+            "NSE afternoon cutoff at 16:25"
+        );
+        assert_eq!(XVERIFY_DEADLINE_SECS_OF_DAY_IST, cutoff - 60);
         assert_eq!(
             XVERIFY_LAST_END_SECS_OF_DAY_IST,
             XVERIFY_DEADLINE_SECS_OF_DAY_IST - 60
         );
         assert_eq!(XVERIFY_DEADLINE_SECS_OF_DAY_IST, 59_040, "16:24");
         assert_eq!(XVERIFY_LAST_END_SECS_OF_DAY_IST, 58_980, "16:23");
-        assert_eq!(EVENING_STOP_SECS_OF_DAY_IST, 59_400, "16:30");
-        assert_eq!(START_WATCHDOG_STOP_CHECK_SECS_OF_DAY_IST, 60_300, "16:45");
         assert_eq!(XVERIFY_EVENING_START_SECS_OF_DAY_IST, 60_600, "16:50");
-        assert!(XVERIFY_RUN_AT_SECS_OF_DAY_IST < XVERIFY_LAST_END_SECS_OF_DAY_IST);
-        assert!(stop < EVENING_STOP_SECS_OF_DAY_IST);
-        assert!(
-            EVENING_STOP_SECS_OF_DAY_IST < u64::from(SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST)
+        assert_eq!(EVENING_STOP_SECS_OF_DAY_IST, 88_500, "00:35 D+1 IST");
+        assert_eq!(
+            START_WATCHDOG_STOP_CHECK_SECS_OF_DAY_IST, 89_400,
+            "00:50 D+1 IST"
         );
+        assert!(XVERIFY_RUN_AT_SECS_OF_DAY_IST < XVERIFY_LAST_END_SECS_OF_DAY_IST);
+        assert!(SCHEDULED_STOP_WINDOW_START_SESSION_SECS_IST < EVENING_STOP_SECS_OF_DAY_IST);
+        assert!(EVENING_STOP_SECS_OF_DAY_IST < START_WATCHDOG_STOP_CHECK_SECS_OF_DAY_IST);
         // Neither bound is a literal in production code.
         let prod = prod_src();
-        assert!(prod.contains("SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST as u64 - 60;"));
+        assert!(prod.contains("NSE_XVERIFY_AFTERNOON_CUTOFF_SECS_IST - 60;"));
         assert!(prod.contains("XVERIFY_DEADLINE_SECS_OF_DAY_IST - 60;"));
         assert!(!prod.contains("= 58_980") && !prod.contains("= 59_040"));
         assert!(prod.contains(
-            "pub const EVENING_STOP_SECS_OF_DAY_IST: u64 = SCHEDULED_DAILY_STOP_SECS_OF_DAY_IST as u64;"
+            "tickvault_common::constants::SCHEDULED_DAILY_STOP_SESSION_SECS_IST as u64;"
         ));
     }
 
@@ -5453,13 +5456,11 @@ mod tests {
             .collect()
     }
 
-    /// §12.15.8 (second 51b review): the evening attempt starts after BOTH
-    /// start-watchdog stops that act on a weekday box after the 16:30 stop have
-    /// had their margin. The 16:45 `stop_check` (any box launched before 16:30,
-    /// keep-alive ignored) is pinned to its terraform cron, and the hourly
-    /// `curfew_check`'s latest firing at or before the evening start is at
-    /// least the same margin earlier. Before this, the attempt started at
-    /// 17:45, the stop_check's own instant.
+    /// §12.15.8 (updated Quote 71): `START_WATCHDOG_STOP_CHECK_SECS_OF_DAY_IST`
+    /// is pinned to `start-watchdog-lambda.tf`'s `stop_check` cron on the
+    /// session-extended IST timeline (00:50 D+1 IST = 89,400 s), and the
+    /// hourly `curfew_check`'s latest firing at or before the 16:50 evening
+    /// start keeps at least `XVERIFY_STOP_CHECK_MARGIN_SECS` of margin.
     #[test]
     fn test_evening_start_follows_the_start_watchdog_stop_check_and_curfew() {
         const IST_OFFSET_SECS: u64 = 5 * 3_600 + 30 * 60;
@@ -5476,20 +5477,15 @@ mod tests {
         );
         let minute: u64 = stop_check[0].parse().expect("a fixed stop_check minute");
         let hour: u64 = stop_check[1].parse().expect("a fixed stop_check hour");
-        let stop_check_ist = (hour * 3_600 + minute * 60 + IST_OFFSET_SECS) % SECS_PER_DAY;
+        let stop_check_session_ist = hour * 3_600 + minute * 60 + IST_OFFSET_SECS;
         assert_eq!(
-            stop_check_ist, START_WATCHDOG_STOP_CHECK_SECS_OF_DAY_IST,
+            stop_check_session_ist, START_WATCHDOG_STOP_CHECK_SECS_OF_DAY_IST,
             "the start-watchdog stop_check moved; move START_WATCHDOG_STOP_CHECK_SECS_OF_DAY_IST \
-             and re-check §12.15.8's evening attempt with it"
-        );
-        assert_eq!(
-            XVERIFY_EVENING_START_SECS_OF_DAY_IST,
-            START_WATCHDOG_STOP_CHECK_SECS_OF_DAY_IST + XVERIFY_STOP_CHECK_MARGIN_SECS
+             with it"
         );
         assert!(XVERIFY_STOP_CHECK_MARGIN_SECS >= 300);
         assert!(
-            u64::from(SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST)
-                < XVERIFY_EVENING_START_SECS_OF_DAY_IST
+            XVERIFY_EVENING_START_SECS_OF_DAY_IST < SCHEDULED_STOP_WINDOW_START_SESSION_SECS_IST
         );
 
         let curfew = tf_cron_fields(
@@ -5524,12 +5520,8 @@ mod tests {
         );
     }
 
-    /// With the default budget, a 15:41 run whose attempt takes the longest it
-    /// can ends by the 16:23 end bound (§12.15.12, 2026-10-22). Since the stop
-    /// moved to 16:30 that is ONE attempt: the 15:41 attempt is decided last,
-    /// so a normal day gets no same-day retry (Risk, recorded in §12.15.12).
-    /// Before, four attempts fit and the last ended exactly at 17:23
-    /// (§12.15.8). The last-attempt decision is the conservative one.
+    /// With the default budget, a 15:46 run whose attempt takes the longest it
+    /// can ends by the 16:23 end bound (§12.15.12, 2026-10-22).
     #[test]
     fn test_worst_case_day_fits_every_attempt_before_the_last_end() {
         let max = attempt_max_secs(600);
@@ -5586,26 +5578,21 @@ mod tests {
         assert_eq!(attempt_budget_secs(last - fixed - 59, 60), None);
         assert_eq!(attempt_budget_secs(last - fixed - 110, 100), Some(100));
         assert_eq!(attempt_budget_secs(last - fixed - 119, 600), None);
-        // At the end bound, inside the stop window, and up to its end: refused.
+        // At the end bound, inside the 16:25..16:50 afternoon cutoff gap: refused.
         for now in [last - fixed, last, XVERIFY_DEADLINE_SECS_OF_DAY_IST] {
             assert_eq!(attempt_budget_secs(now, 600), None, "now={now}");
         }
-        let window_start = u64::from(SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST);
+        let cutoff = NSE_XVERIFY_AFTERNOON_CUTOFF_SECS_IST;
         let evening_start = XVERIFY_EVENING_START_SECS_OF_DAY_IST;
-        assert_eq!(attempt_budget_secs(window_start, 600), None);
-        assert_eq!(attempt_budget_secs(EVENING_STOP_SECS_OF_DAY_IST, 600), None);
+        assert_eq!(attempt_budget_secs(cutoff, 600), None);
+        assert_eq!(attempt_budget_secs(cutoff + 300, 600), None);
         assert_eq!(attempt_budget_secs(evening_start - 1, 600), None);
-        // §12.15.8 (second 51b review): the window end (16:45 since §12.15.12) is the instant the
-        // start-watchdog stop_check fires, so an unshrunk attempt there would
-        // race it. Refused until five minutes later.
-        let window_end = u64::from(SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST);
-        assert_eq!(attempt_budget_secs(window_end, 600), None);
+        assert_eq!(attempt_budget_secs(EVENING_STOP_SECS_OF_DAY_IST, 600), None);
         assert_eq!(
             attempt_budget_secs(START_WATCHDOG_STOP_CHECK_SECS_OF_DAY_IST, 600),
             None
         );
-        // A manual evening boot from 16:50 runs the configured budget, as
-        // before §12.15.8.
+        // From 16:50 IST runs the configured budget, unshrunk.
         assert_eq!(attempt_budget_secs(evening_start, 600), Some(600));
         assert_eq!(attempt_budget_secs(SECS_PER_DAY - 1, 600), Some(600));
         // A nonsense clock never runs, and nothing wraps.
@@ -5617,28 +5604,26 @@ mod tests {
 
     /// Every second of the day, for budgets around every boundary: a granted
     /// budget never exceeds the configured one, an attempt that starts before
-    /// the stop window always ends by 16:23, a budget below the floor is only
+    /// the 16:25 cutoff always ends by 16:23, a budget below the floor is only
     /// ever the configured one, and a refusal happens only when the full
     /// configured attempt does not fit.
     #[test]
     fn test_attempt_budget_secs_every_second_of_the_day() {
-        let window_start = u64::from(SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST);
-        // §12.15.8 (second 51b review): unshrunk attempts start only from
-        // 16:50, five minutes after the start-watchdog stop_check.
-        let window_end = XVERIFY_EVENING_START_SECS_OF_DAY_IST;
+        let cutoff = NSE_XVERIFY_AFTERNOON_CUTOFF_SECS_IST;
+        let evening_start = XVERIFY_EVENING_START_SECS_OF_DAY_IST;
         for config in [0_u64, 1, 60, 119, 120, 121, 599, 600, 601, 3_600, u64::MAX] {
             for now in 0..SECS_PER_DAY {
                 match attempt_budget_secs(now, config) {
                     Some(budget) => {
                         assert!(budget <= config, "now={now} config={config}");
-                        if now < window_start {
+                        if now < cutoff {
                             assert!(
                                 now + attempt_max_secs(budget) <= XVERIFY_LAST_END_SECS_OF_DAY_IST,
                                 "now={now} config={config} budget={budget}"
                             );
                         } else {
                             assert!(
-                                now >= window_end,
+                                now >= evening_start,
                                 "ran before the 16:50 evening start: {now}"
                             );
                             assert_eq!(budget, config);
@@ -5648,7 +5633,7 @@ mod tests {
                         }
                     }
                     None => {
-                        assert!(now < window_end, "an evening boot was refused: {now}");
+                        assert!(now < evening_start, "an evening boot was refused: {now}");
                         assert!(
                             now.saturating_add(attempt_max_secs(config))
                                 > XVERIFY_LAST_END_SECS_OF_DAY_IST,
@@ -5834,7 +5819,7 @@ mod tests {
 
     /// Checks the §12.15.8 invariants on one simulated day.
     fn check_day(sim: &Sim, first_start: u64, config: u64, failures: u32) {
-        let stop_window = u64::from(SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST);
+        let stop_window = NSE_XVERIFY_AFTERNOON_CUTOFF_SECS_IST;
         let r = sim.result;
         assert!(r.attempts >= 1 && r.attempts <= XVERIFY_MAX_ATTEMPTS_PER_DAY);
         assert!(!r.day_changed);
@@ -6019,8 +6004,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_drive_day_evening_attempt_survives_a_wall_clock_stepped_back() {
         let evening = XVERIFY_EVENING_START_SECS_OF_DAY_IST;
-        // 16:30, the stop instant (a box kept up past it, e.g. a weekend session).
-        let first_start = EVENING_STOP_SECS_OF_DAY_IST;
+        // 16:30 IST (inside the afternoon dead zone before the 16:50 evening retry).
+        let first_start = NSE_XVERIFY_AFTERNOON_CUTOFF_SECS_IST + 300;
         let t0 = tokio::time::Instant::now();
         let stepped = std::cell::Cell::new(false);
         let now = || {
@@ -6253,9 +6238,9 @@ mod tests {
             XVERIFY_LAST_END_SECS_OF_DAY_IST - 300,
             XVERIFY_LAST_END_SECS_OF_DAY_IST,
             XVERIFY_DEADLINE_SECS_OF_DAY_IST + 5,
-            EVENING_STOP_SECS_OF_DAY_IST,
-            u64::from(SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST),
-            START_WATCHDOG_STOP_CHECK_SECS_OF_DAY_IST + 1,
+            NSE_XVERIFY_AFTERNOON_CUTOFF_SECS_IST + 300,
+            NSE_XVERIFY_AFTERNOON_CUTOFF_SECS_IST + 1_200,
+            NSE_XVERIFY_AFTERNOON_CUTOFF_SECS_IST + 1_201,
             evening - 1,
         ] {
             let ok = simulate(start, 600, |_, _| (Some(30), Ok(())), None).await;

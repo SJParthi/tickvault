@@ -20,9 +20,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tickvault_common::config::{ApplicationConfig, QuestDbConfig};
-use tickvault_common::constants::TICK_PERSIST_END_SECS_OF_DAY_IST;
+use tickvault_common::constants::{
+    EXCHANGE_SEGMENT_MCX_COMM, EXCHANGE_SEGMENT_NSE_FNO, MCX_OPEN_SECS_OF_DAY_IST,
+    TICK_PERSIST_END_SECS_OF_DAY_IST,
+};
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::option_chain::{ChainSnapshot, latest_option_chain};
+use tickvault_common::session_window::mcx_close_secs_of_day_ist;
 use tickvault_common::trading_calendar::TradingCalendar;
 use tickvault_storage::ilp_overflow::{count_given_up_rows, register_given_up_rows};
 use tickvault_storage::ltt_correction::ist_day_date;
@@ -39,7 +43,8 @@ const LOOK_SECS: u64 = 5;
 const RETRY_SECS: u64 = 60;
 const RETRY_EVERY: Duration = Duration::from_secs(RETRY_SECS);
 
-/// Whether the minute starting at `minute_ist_secs` belongs in the table. Pure.
+/// Whether the minute starting at `minute_ist_secs` belongs in the table for
+/// NSE F&O (`09:15..15:45 IST`, or Muhurat hours). Pure.
 fn is_saved(calendar: &TradingCalendar, minute_ist_secs: i64) -> bool {
     let Some(date) = ist_day_date(minute_ist_secs.div_euclid(SECS_PER_DAY)) else {
         return false;
@@ -53,6 +58,67 @@ fn is_saved(calendar: &TradingCalendar, minute_ist_secs: i64) -> bool {
         session.close()
     };
     (i64::from(session.open())..i64::from(end)).contains(&minute_ist_secs.rem_euclid(SECS_PER_DAY))
+}
+
+/// Segment-aware version of [`is_saved`]: `NSE_FNO` keeps `09:15..15:45 IST`
+/// (or Muhurat), `MCX_COMM` runs `09:00` through `mcx_close_secs_of_day_ist`
+/// (`23:30` summer / `23:55` winter IST, or Muhurat), and all other segments
+/// (including `BSE_FNO`) are refused. Pure.
+fn is_saved_for_segment(calendar: &TradingCalendar, segment: u8, minute_ist_secs: i64) -> bool {
+    match segment {
+        EXCHANGE_SEGMENT_NSE_FNO => is_saved(calendar, minute_ist_secs),
+        EXCHANGE_SEGMENT_MCX_COMM => {
+            let Some(date) = ist_day_date(minute_ist_secs.div_euclid(SECS_PER_DAY)) else {
+                return false;
+            };
+            let Some(session) = session_of(calendar, date) else {
+                return false;
+            };
+            let (open, end) = if calendar.is_trading_day(date) {
+                (MCX_OPEN_SECS_OF_DAY_IST, mcx_close_secs_of_day_ist(date))
+            } else {
+                (session.open(), session.close())
+            };
+            (i64::from(open)..i64::from(end)).contains(&minute_ist_secs.rem_euclid(SECS_PER_DAY))
+        }
+        _ => false,
+    }
+}
+
+/// Keeps only the groups whose segment is open at `picture.minute_ist_secs`.
+/// Returns the original `Arc` untouched when every group is open (zero copy),
+/// or `None` when none are. Pure.
+fn filter_saved_picture(
+    calendar: &TradingCalendar,
+    picture: Arc<ChainSnapshot>,
+) -> Option<Arc<ChainSnapshot>> {
+    let keep_count = picture
+        .groups
+        .iter()
+        .filter(|g| is_saved_for_segment(calendar, g.option_segment, picture.minute_ist_secs))
+        .count();
+    if keep_count == 0 {
+        return None;
+    }
+    if keep_count == picture.groups.len() {
+        return Some(picture);
+    }
+    let groups = picture
+        .groups
+        .iter()
+        .filter(|g| is_saved_for_segment(calendar, g.option_segment, picture.minute_ist_secs))
+        .cloned()
+        .collect();
+    Some(Arc::new(ChainSnapshot {
+        minute_ist_secs: picture.minute_ist_secs,
+        built_ist_ns: picture.built_ist_ns,
+        since_ist_ns: picture.since_ist_ns,
+        packets_missed: picture.packets_missed,
+        unplaced: picture.unplaced,
+        old_after_secs: picture.old_after_secs,
+        groups,
+        rows: Vec::new(),
+    }))
 }
 
 /// Whether this process was listening before the picture's minute ended. Pure.
@@ -88,11 +154,16 @@ impl Saver {
         }
     }
 
-    /// Whether `picture` is a minute not seen before that belongs in the table.
+    /// Whether `picture` is a minute not seen before with at least one group
+    /// whose segment is open and belongs in the table.
     fn takes(&mut self, calendar: &TradingCalendar, picture: &ChainSnapshot) -> bool {
         let new = self.last_minute != Some(picture.minute_ist_secs);
         self.last_minute = Some(picture.minute_ist_secs);
-        new && was_heard(picture) && is_saved(calendar, picture.minute_ist_secs)
+        new && was_heard(picture)
+            && picture
+                .groups
+                .iter()
+                .any(|g| is_saved_for_segment(calendar, g.option_segment, picture.minute_ist_secs))
     }
 
     /// Whether the table or some rows still wait and the last try is long ago.
@@ -201,7 +272,9 @@ async fn run(config: Arc<ApplicationConfig>, calendar: Arc<TradingCalendar>) {
     saver.away = saver.writer.is_none();
     loop {
         tokio::time::sleep(Duration::from_secs(LOOK_SECS)).await;
-        let picture = latest_option_chain().filter(|p| saver.takes(&calendar, p));
+        let picture = latest_option_chain()
+            .filter(|p| saver.takes(&calendar, p))
+            .and_then(|p| filter_saved_picture(&calendar, p));
         if picture.is_some() || saver.retry_is_due(Instant::now()) {
             saver.save(&config.questdb, picture).await;
         }
@@ -362,5 +435,93 @@ mod tests {
             page.lines().any(|l| l == expected),
             "lost pending rows must be counted in given_up_rows:\n{page}"
         );
+    }
+
+    #[test]
+    fn test_wave47_is_saved_for_segment_and_filter_saved_picture() {
+        use chrono::NaiveDate;
+        use tickvault_common::constants::EXCHANGE_SEGMENT_BSE_FNO;
+        use tickvault_storage::ltt_correction::date_ist_day;
+
+        let c = calendar();
+        let winter = NaiveDate::from_ymd_opt(2026, 12, 24).expect("winter");
+        let summer = NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer");
+        let at = |d: NaiveDate, h: i64, m: i64| date_ist_day(d) * SECS_PER_DAY + h * 3_600 + m * 60;
+
+        // Winter MCX: [09:00, 23:55) IST.
+        assert!(!is_saved_for_segment(
+            &c,
+            EXCHANGE_SEGMENT_MCX_COMM,
+            at(winter, 8, 59)
+        ));
+        assert!(is_saved_for_segment(
+            &c,
+            EXCHANGE_SEGMENT_MCX_COMM,
+            at(winter, 9, 0)
+        ));
+        assert!(is_saved_for_segment(
+            &c,
+            EXCHANGE_SEGMENT_MCX_COMM,
+            at(winter, 22, 0)
+        ));
+        assert!(is_saved_for_segment(
+            &c,
+            EXCHANGE_SEGMENT_MCX_COMM,
+            at(winter, 23, 54)
+        ));
+        assert!(!is_saved_for_segment(
+            &c,
+            EXCHANGE_SEGMENT_MCX_COMM,
+            at(winter, 23, 55)
+        ));
+
+        // Summer MCX (US DST): [09:00, 23:30) IST.
+        assert!(is_saved_for_segment(
+            &c,
+            EXCHANGE_SEGMENT_MCX_COMM,
+            at(summer, 23, 29)
+        ));
+        assert!(!is_saved_for_segment(
+            &c,
+            EXCHANGE_SEGMENT_MCX_COMM,
+            at(summer, 23, 30)
+        ));
+
+        // BSE_FNO is always refused.
+        assert!(!is_saved_for_segment(
+            &c,
+            EXCHANGE_SEGMENT_BSE_FNO,
+            at(winter, 10, 0)
+        ));
+
+        // Mixed NSE + MCX + BSE picture at 19:00 IST winter -> only MCX group survives.
+        let mut mcx_group = group("CRUDEOIL", 20_261_229, 110);
+        mcx_group.option_segment = EXCHANGE_SEGMENT_MCX_COMM;
+        let mut bse_group = group("SENSEX", 20_261_229, 90);
+        bse_group.option_segment = EXCHANGE_SEGMENT_BSE_FNO;
+
+        let mixed = Arc::new(ChainSnapshot {
+            minute_ist_secs: at(winter, 19, 0),
+            built_ist_ns: 0,
+            since_ist_ns: Some((at(winter, 19, 0) + 10) * NANOS_PER_SEC),
+            packets_missed: 0,
+            unplaced: 0,
+            old_after_secs: 5,
+            groups: vec![group("NIFTY", 20_261_229, 120), mcx_group, bse_group],
+            rows: Vec::new(),
+        });
+        let mut saver = Saver::new(None);
+        assert!(saver.takes(&c, &mixed));
+        let filtered = filter_saved_picture(&c, Arc::clone(&mixed)).expect("MCX group saved");
+        assert_eq!(filtered.groups.len(), 1);
+        assert_eq!(&*filtered.groups[0].underlying, "CRUDEOIL");
+        assert_eq!(filtered.groups[0].option_segment, EXCHANGE_SEGMENT_MCX_COMM);
+
+        // After MCX close (23:55 IST winter): Saver::takes and filter_saved_picture both refuse.
+        let mut after_close = (*mixed).clone();
+        after_close.minute_ist_secs = at(winter, 23, 55);
+        after_close.since_ist_ns = Some((at(winter, 23, 55) + 10) * NANOS_PER_SEC);
+        assert!(!saver.takes(&c, &after_close));
+        assert!(filter_saved_picture(&c, Arc::new(after_close)).is_none());
     }
 }

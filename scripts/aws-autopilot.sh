@@ -130,16 +130,16 @@ ssm_run() {
     --query 'StandardOutputContent' --output text 2>/dev/null
 }
 
-# --- up-window (IST) helper: is now within 08:00-17:00 IST Mon-Fri? ----------
-# The EventBridge START/STOP window: the box is SUPPOSED to be up for the WHOLE
-# of it, not just market hours, so a failed 08:30 start is rescued before 09:00
-# (2026-06-02 incident).
+# --- up-window (UTC trading day) helper: 03:00-19:05 UTC = 08:30-00:35 IST ---
+# The EventBridge START/STOP window (Quote 71, 2026-12-27): the box is SUPPOSED
+# to be up for the WHOLE of it (08:30 IST Mon-Fri through 00:35 IST Tue-Sat),
+# not just market hours, so a failed 08:30 start is rescued before 09:00.
 is_box_up_window() {
   local h m dow t
-  h=$(TZ='Asia/Kolkata' date +%H); m=$(TZ='Asia/Kolkata' date +%M)
-  dow=$(TZ='Asia/Kolkata' date +%u)   # 1=Mon..7=Sun
+  h=$(date -u +%H); m=$(date -u +%M)
+  dow=$(date -u +%u)   # 1=Mon..7=Sun (UTC trading day; avoids Sat/Mon IST wrap)
   t=$((10#$h * 100 + 10#$m))
-  [ "$dow" -le 5 ] && [ "$t" -ge 830 ] && [ "$t" -lt 1630 ]
+  [ "$dow" -le 5 ] && [ "$t" -ge 300 ] && [ "$t" -lt 1905 ]
 }
 
 # --- did the owner stop the box himself? (Quote 69 row 10) Also run by deploy-aws.yml
@@ -198,7 +198,7 @@ elif [ "$STATE" = "stopped" ]; then
     if ! BUDGET_LATCH=$(aws ssm get-parameter --region "$REGION" --name "/tickvault-guard/${ENVIRONMENT}/budget-stop-month" --query 'Parameter.Value' --output text 2>"$BUDGET_ERR"); then
       grep -q 'ParameterNotFound' "$BUDGET_ERR" || BUDGET_UNREADABLE=1; BUDGET_LATCH=""
     fi; rm -f "$BUDGET_ERR"
-    CAL=config/base.toml; TODAY_IST=$(TZ='Asia/Kolkata' date +%F); NOW_HM=$(TZ='Asia/Kolkata' date +%H%M)
+    CAL=config/base.toml; SESSION_DAY=$(date -u -d '-3 hours' +%F); TODAY_IST="$SESSION_DAY"; NOW_HM=$(TZ='Asia/Kolkata' date +%H%M); if [ "$((10#$NOW_HM))" -lt 35 ]; then NOW_HM=$((2400 + 10#$NOW_HM)); fi
     if [ -n "$HOLIDAY_MARKER" ] && [ "$HOLIDAY_MARKER" = "$TODAY_IST" ]; then
       note_ok "EC2 instance stopped (expected — NSE-holiday self-stop marker for today)"
     elif owner_keeps_it_off; then
@@ -213,15 +213,15 @@ elif [ "$STATE" = "stopped" ]; then
       note_issue "EC2 instance stopped and the trading calendar ${CAL} is unreadable — not starting it after 09:00 IST (today could be a holiday)"
     else
       LAUNCHED=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$INSTANCE_ID" --query 'Reservations[0].Instances[0].LaunchTime' --output text 2>/dev/null || echo "")
-      if [ -n "$LAUNCHED" ] && [ "$(TZ='Asia/Kolkata' date -d "$LAUNCHED" +%F 2>/dev/null)" = "$TODAY_IST" ]; then note_issue "EC2 instance started today at $(TZ='Asia/Kolkata' date -d "$LAUNCHED" +%H:%M) IST and was stopped before 16:30 IST (a person or a guard; the 08:30 auto-start is not at fault). Autopilot is starting it again now"; else diagnose_eventbridge_start; fi
+      if [ -n "$LAUNCHED" ] && [ "$(date -u -d "$LAUNCHED - 3 hours" +%F 2>/dev/null)" = "$TODAY_IST" ]; then note_issue "EC2 instance started today at $(TZ='Asia/Kolkata' date -d "$LAUNCHED" +%H:%M) IST and was stopped before 00:35 IST (a person or a guard; the 08:30 auto-start is not at fault). Autopilot is starting it again now"; else diagnose_eventbridge_start; fi
       if aws ec2 start-instances --region "$REGION" --instance-ids "$INSTANCE_ID" >/dev/null 2>&1; then
-        note_heal "started EC2 instance (was stopped during the 08:30-16:30 IST up-window)"
+        note_heal "started EC2 instance (was stopped during the 08:30-00:35 IST up-window)"
       else
         note_issue "EC2 instance stopped during up-window and start-instances failed"
       fi
     fi
   else
-    note_ok "EC2 instance stopped (expected — outside the 08:30-16:30 IST up-window)"
+    note_ok "EC2 instance stopped (expected — outside the 08:30-00:35 IST up-window)"
   fi
   STATE="stopped"
 elif [ "$STATE" = "None" ] || [ -z "$STATE" ]; then
@@ -265,10 +265,10 @@ whether the box was terminated without being recreated."
 elif [ "$STATE" = "pending" ]; then
   note_ok "EC2 instance starting (state=pending — boot in progress; re-checking on next run)"
 elif [ "$STATE" = "stopping" ]; then
-  if ! is_box_up_window || owner_keeps_it_off || grep -A1 -xF '[[trading.nse_holidays]]' config/base.toml 2>/dev/null | grep -qxF "date = \"$(TZ='Asia/Kolkata' date +%F)\""; then
+  if ! is_box_up_window || owner_keeps_it_off || grep -A1 -xF '[[trading.nse_holidays]]' config/base.toml 2>/dev/null | grep -qxF "date = \"$(date -u -d '-3 hours' +%F)\""; then
     note_ok "EC2 instance stopping (expected — schedule boundary or NSE holiday)"
   else
-    note_issue "EC2 instance state=stopping during the 08:30-16:30 IST up-window"
+    note_issue "EC2 instance state=stopping during the 08:30-00:35 IST up-window"
   fi
 else
   note_issue "EC2 instance state=$STATE (not running/stopped)"

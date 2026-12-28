@@ -47,15 +47,30 @@
 
 use std::sync::OnceLock;
 
-use tickvault_common::constants::CAS_WINDOW_OPEN_SECS_OF_DAY_IST;
+use tickvault_common::constants::{
+    CAS_WINDOW_OPEN_SECS_OF_DAY_IST, EXCHANGE_SEGMENT_MCX_COMM, MCX_CLOSE_WINTER_SECS_OF_DAY_IST,
+};
+use tickvault_common::moneyness::OptionLeg;
 use tickvault_common::option_chain::greeks::{Greeks, PriceFrom};
 use tickvault_common::option_chain::{ChainRow, Known, Unknown};
+use tickvault_common::session_window::mcx_close_secs_of_day_ist;
+use tickvault_storage::ltt_correction::ist_day_date;
 use tracing::warn;
 
-use crate::brutex_tools::{OptionQuote, known_answer_mismatches, option_greeks};
+use crate::brutex_tools::{OptionGreeks, OptionQuote, known_answer_mismatches, option_greeks};
 
 const NANOS_PER_SEC: i64 = 1_000_000_000;
 const SECS_PER_DAY: i64 = 86_400;
+const PAISE_PER_RUPEE: f64 = 100.0;
+const MAX_PRICE_PAISE: i64 = 1_000_000_000;
+const DAYS_PER_YEAR: f64 = 365.0;
+const YEAR_SECS: f64 = DAYS_PER_YEAR * 86_400.0;
+const POINTS_PER_UNIT: f64 = 100.0;
+const MAX_EXPIRY_DAYS: i64 = 36_500;
+const BLACK76_MIN_VOL: f64 = 1.0e-6;
+const BLACK76_MAX_VOL: f64 = 20.0;
+const BLACK76_VOL_TOL: f64 = 1.0e-9;
+const BLACK76_MAX_ITERS: usize = 75;
 
 /// The highest yearly interest rate believed: 0.5 is 50%. `10` typed for 10%
 /// gives no Greeks instead of wrong ones.
@@ -96,6 +111,428 @@ pub fn spot_had_stopped(at: i64, traded: i64) -> bool {
     let last_trading =
         at.saturating_sub(at.rem_euclid(SECS_PER_DAY)) + i64::from(CAS_WINDOW_OPEN_SECS_OF_DAY_IST);
     at.min(last_trading).saturating_sub(traded) > SPOT_BELONGS_SECS
+}
+
+/// Segment-aware [`spot_had_stopped`]: `MCX_COMM` underlying front-month
+/// futures trade through `mcx_close_secs_of_day_ist(date)` (`23:30` summer /
+/// `23:55` winter IST), whereas NSE shares and indices stop at `15:30 IST`.
+/// O(1).
+#[must_use]
+pub fn spot_had_stopped_for_segment(segment: u8, at: i64, traded: i64) -> bool {
+    if segment != EXCHANGE_SEGMENT_MCX_COMM {
+        return spot_had_stopped(at, traded);
+    }
+    let day = at.div_euclid(SECS_PER_DAY);
+    let close_sod =
+        ist_day_date(day).map_or(MCX_CLOSE_WINTER_SECS_OF_DAY_IST, mcx_close_secs_of_day_ist);
+    let last_trading = at
+        .saturating_sub(at.rem_euclid(SECS_PER_DAY))
+        .saturating_add(i64::from(close_sod));
+    at.min(last_trading).saturating_sub(traded) > SPOT_BELONGS_SECS
+}
+
+/// Complementary error function `erfc(x)` via W. J. Cody's (1969) rational
+/// Chebyshev approximation (Math. Comp. 23(107), 631-637; ~1e-15 accuracy).
+/// Pure, O(1), no external crate dependency.
+fn erfc_cody(x: f64) -> f64 {
+    if !x.is_finite() {
+        return if x.is_nan() {
+            f64::NAN
+        } else if x.is_sign_positive() {
+            0.0
+        } else {
+            2.0
+        };
+    }
+    let y = x.abs();
+    if y <= 0.46875 {
+        const A: [f64; 3] = [
+            3.161_123_743_870_565_6e00,
+            1.138_641_541_510_501_6e02,
+            3.774_852_376_853_02e02,
+        ];
+        const A3: f64 = 3.209_377_589_138_469_5e03;
+        const A4: f64 = 1.857_777_061_846_031_5e-1;
+        const B: [f64; 3] = [
+            2.360_129_095_234_412e01,
+            2.440_246_379_344_441_7e02,
+            1.282_616_526_077_372_3e03,
+        ];
+        const B3: f64 = 2.844_236_833_439_171e03;
+
+        let ysq = if y > 1.11e-16 { y * y } else { 0.0 };
+        let mut xnum = A4 * ysq;
+        let mut xden = ysq;
+        for (&ai, &bi) in A.iter().zip(B.iter()) {
+            xnum = (xnum + ai) * ysq;
+            xden = (xden + bi) * ysq;
+        }
+        let erf_val = x * (xnum + A3) / (xden + B3);
+        1.0 - erf_val
+    } else if y <= 4.0 {
+        const C: [f64; 7] = [
+            5.641_884_969_886_701e-1,
+            8.883_149_794_388_376e00,
+            6.611_919_063_714_163e01,
+            2.986_351_381_974_001e02,
+            8.819_522_212_417_69e02,
+            1.712_047_612_634_070_6e03,
+            2.051_078_377_826_071_5e03,
+        ];
+        const C7: f64 = 1.230_339_354_797_997_3e03;
+        const C8: f64 = 2.153_115_354_744_038_5e-8;
+        const D: [f64; 7] = [
+            1.574_492_611_070_983_5e01,
+            1.176_939_508_913_125e02,
+            5.371_811_018_620_099e02,
+            1.621_389_574_566_690_2e03,
+            3.290_799_235_733_459_6e03,
+            4.362_619_090_143_247e03,
+            3.439_367_674_143_721_6e03,
+        ];
+        const D7: f64 = 1.230_339_354_803_749_4e03;
+
+        let mut xnum = C8 * y;
+        let mut xden = y;
+        for (&ci, &di) in C.iter().zip(D.iter()) {
+            xnum = (xnum + ci) * y;
+            xden = (xden + di) * y;
+        }
+        let ysq = (y * 16.0).floor() / 16.0;
+        let del = (y - ysq) * (y + ysq);
+        let res = (-ysq * ysq).exp() * (-del).exp() * ((xnum + C7) / (xden + D7));
+        if x < 0.0 { 2.0 - res } else { res }
+    } else if y >= 26.543 {
+        if x < 0.0 { 2.0 } else { 0.0 }
+    } else {
+        const P: [f64; 4] = [
+            3.053_266_349_612_323_4e-1,
+            3.603_448_999_498_044_4e-1,
+            1.257_817_261_112_292_5e-1,
+            1.608_378_514_874_228e-2,
+        ];
+        const P4: f64 = 6.587_491_615_298_378e-4;
+        const P5: f64 = 1.631_538_713_730_209_8e-2;
+        const Q: [f64; 4] = [
+            2.568_520_192_289_822e00,
+            1.872_952_849_923_460_5e00,
+            5.279_051_029_514_284e-1,
+            6.051_834_131_244_132e-2,
+        ];
+        const Q4: f64 = 2.335_204_976_268_692e-3;
+        const INV_SQRT_PI: f64 = 0.564_189_583_547_756_3;
+
+        let ysq = 1.0 / (y * y);
+        let mut xnum = P5 * ysq;
+        let mut xden = ysq;
+        for (&pi, &qi) in P.iter().zip(Q.iter()) {
+            xnum = (xnum + pi) * ysq;
+            xden = (xden + qi) * ysq;
+        }
+        let ratio = ysq * (xnum + P4) / (xden + Q4);
+        let tail = (INV_SQRT_PI - ratio) / y;
+        let ysq = (y * 16.0).floor() / 16.0;
+        let del = (y - ysq) * (y + ysq);
+        let res = (-ysq * ysq).exp() * (-del).exp() * tail;
+        if x < 0.0 { 2.0 - res } else { res }
+    }
+}
+
+#[inline]
+fn norm_cdf(x: f64) -> f64 {
+    0.5 * erfc_cody(-x * std::f64::consts::FRAC_1_SQRT_2)
+}
+
+#[inline]
+fn norm_pdf(x: f64) -> f64 {
+    (-0.5 * x * x).exp() / std::f64::consts::TAU.sqrt()
+}
+
+fn black76_inputs_valid(
+    futures_price: f64,
+    strike: f64,
+    years_to_expiry: f64,
+    continuous_rate: f64,
+    volatility: f64,
+) -> bool {
+    futures_price.is_finite()
+        && strike.is_finite()
+        && years_to_expiry.is_finite()
+        && continuous_rate.is_finite()
+        && volatility.is_finite()
+        && futures_price > 0.0
+        && strike > 0.0
+        && years_to_expiry > 0.0
+        && continuous_rate >= 0.0
+        && volatility > 0.0
+}
+
+/// Black-76 option price for options on futures (cost-of-carry `b = 0`), in
+/// rupees. Returns `None` on non-positive, non-finite, or overflowing inputs.
+/// Pure, O(1).
+#[must_use]
+pub fn black76_price(
+    futures_price: f64,
+    strike: f64,
+    years_to_expiry: f64,
+    continuous_rate: f64,
+    volatility: f64,
+    leg: OptionLeg,
+) -> Option<f64> {
+    if !black76_inputs_valid(
+        futures_price,
+        strike,
+        years_to_expiry,
+        continuous_rate,
+        volatility,
+    ) {
+        return None;
+    }
+    let sqrt_t = years_to_expiry.sqrt();
+    let sigma_sqrt_t = volatility * sqrt_t;
+    if !sigma_sqrt_t.is_finite() || sigma_sqrt_t <= 0.0 {
+        return None;
+    }
+    let disc = (-continuous_rate * years_to_expiry).exp();
+    let d1 = ((futures_price / strike).ln() + 0.5 * volatility * volatility * years_to_expiry)
+        / sigma_sqrt_t;
+    let d2 = d1 - sigma_sqrt_t;
+    let price = match leg {
+        OptionLeg::Ce => disc * (futures_price * norm_cdf(d1) - strike * norm_cdf(d2)),
+        OptionLeg::Pe => disc * (strike * norm_cdf(-d2) - futures_price * norm_cdf(-d1)),
+    };
+    price.is_finite().then_some(price.max(0.0))
+}
+
+/// Black-76 implied volatility solver for options on futures (`b = 0`), via
+/// safeguarded Newton-Raphson with bisection fallback over
+/// `[1e-6, 20.0]` (bounded at 75 iterations). Returns `None` when the quoted
+/// premium violates no-arbitrage bounds or inputs are invalid. Pure.
+#[must_use]
+pub fn black76_implied_volatility(
+    futures_price: f64,
+    strike: f64,
+    premium: f64,
+    years_to_expiry: f64,
+    continuous_rate: f64,
+    leg: OptionLeg,
+) -> Option<f64> {
+    if !futures_price.is_finite()
+        || !strike.is_finite()
+        || !premium.is_finite()
+        || !years_to_expiry.is_finite()
+        || !continuous_rate.is_finite()
+        || futures_price <= 0.0
+        || strike <= 0.0
+        || premium <= 0.0
+        || years_to_expiry <= 0.0
+        || continuous_rate < 0.0
+    {
+        return None;
+    }
+    let disc = (-continuous_rate * years_to_expiry).exp();
+    if !disc.is_finite() || disc <= 0.0 {
+        return None;
+    }
+    let intrinsic = match leg {
+        OptionLeg::Ce => disc * (futures_price - strike).max(0.0),
+        OptionLeg::Pe => disc * (strike - futures_price).max(0.0),
+    };
+    let upper = match leg {
+        OptionLeg::Ce => disc * futures_price,
+        OptionLeg::Pe => disc * strike,
+    };
+    if !(premium > intrinsic && premium < upper) {
+        return None;
+    }
+
+    let mut lo = BLACK76_MIN_VOL;
+    let mut hi = BLACK76_MAX_VOL;
+    let p_lo = black76_price(
+        futures_price,
+        strike,
+        years_to_expiry,
+        continuous_rate,
+        lo,
+        leg,
+    )?;
+    let p_hi = black76_price(
+        futures_price,
+        strike,
+        years_to_expiry,
+        continuous_rate,
+        hi,
+        leg,
+    )?;
+    if premium <= p_lo || premium >= p_hi {
+        return None;
+    }
+
+    let sqrt_t = years_to_expiry.sqrt();
+    let price_tol = (1.0e-12 * premium).max(1.0e-12);
+    let approx = ((std::f64::consts::TAU / years_to_expiry).sqrt()
+        * (premium / (disc * futures_price)))
+        .clamp(0.05, 3.0);
+    let mut sigma = if approx.is_finite() && approx > lo && approx < hi {
+        approx
+    } else {
+        0.5 * (lo + hi)
+    };
+
+    for _ in 0..BLACK76_MAX_ITERS {
+        let p = black76_price(
+            futures_price,
+            strike,
+            years_to_expiry,
+            continuous_rate,
+            sigma,
+            leg,
+        )?;
+        let diff = p - premium;
+        if diff.abs() <= price_tol || (hi - lo) <= BLACK76_VOL_TOL {
+            return sigma.is_finite().then_some(sigma);
+        }
+        if diff < 0.0 {
+            lo = sigma;
+        } else {
+            hi = sigma;
+        }
+        let sigma_sqrt_t = sigma * sqrt_t;
+        let d1 =
+            ((futures_price / strike).ln() + 0.5 * sigma * sigma * years_to_expiry) / sigma_sqrt_t;
+        let vega = disc * futures_price * norm_pdf(d1) * sqrt_t;
+        let next = if vega.is_finite() && vega > 1.0e-14 {
+            let candidate = sigma - diff / vega;
+            if candidate.is_finite() && candidate > lo && candidate < hi {
+                candidate
+            } else {
+                0.5 * (lo + hi)
+            }
+        } else {
+            0.5 * (lo + hi)
+        };
+        sigma = next;
+    }
+
+    let mid = 0.5 * (lo + hi);
+    let p_mid = black76_price(
+        futures_price,
+        strike,
+        years_to_expiry,
+        continuous_rate,
+        mid,
+        leg,
+    )?;
+    ((p_mid - premium).abs() <= (1.0e-5 * premium).max(1.0e-7) && mid.is_finite()).then_some(mid)
+}
+
+/// Black-76 analytical Greeks for options on futures (`b = 0`) in Indian
+/// option-screen units (`vega_per_vol_point`, `theta_per_day`,
+/// `rho_per_rate_point`), matching [`OptionGreeks`]. Pure, O(1).
+#[must_use]
+pub fn black76_greeks(
+    futures_price: f64,
+    strike: f64,
+    years_to_expiry: f64,
+    continuous_rate: f64,
+    volatility: f64,
+    leg: OptionLeg,
+) -> Option<OptionGreeks> {
+    if !black76_inputs_valid(
+        futures_price,
+        strike,
+        years_to_expiry,
+        continuous_rate,
+        volatility,
+    ) {
+        return None;
+    }
+    let sqrt_t = years_to_expiry.sqrt();
+    let sigma_sqrt_t = volatility * sqrt_t;
+    if !sigma_sqrt_t.is_finite() || sigma_sqrt_t <= 0.0 {
+        return None;
+    }
+    let disc = (-continuous_rate * years_to_expiry).exp();
+    let d1 = ((futures_price / strike).ln() + 0.5 * volatility * volatility * years_to_expiry)
+        / sigma_sqrt_t;
+    let d2 = d1 - sigma_sqrt_t;
+    let pdf_d1 = norm_pdf(d1);
+    let (price, delta) = match leg {
+        OptionLeg::Ce => (
+            disc * (futures_price * norm_cdf(d1) - strike * norm_cdf(d2)),
+            disc * norm_cdf(d1),
+        ),
+        OptionLeg::Pe => (
+            disc * (strike * norm_cdf(-d2) - futures_price * norm_cdf(-d1)),
+            -disc * norm_cdf(-d1),
+        ),
+    };
+    let price = price.max(0.0);
+    let gamma = disc * pdf_d1 / (futures_price * sigma_sqrt_t);
+    let vega_per_vol_point = disc * futures_price * pdf_d1 * sqrt_t / POINTS_PER_UNIT;
+    let theta_per_day = (-disc * futures_price * pdf_d1 * volatility / (2.0 * sqrt_t)
+        + continuous_rate * price)
+        / DAYS_PER_YEAR;
+    let rho_per_rate_point = (-years_to_expiry * price) / POINTS_PER_UNIT;
+    let out = OptionGreeks {
+        implied_volatility: volatility,
+        delta,
+        gamma,
+        vega_per_vol_point,
+        theta_per_day,
+        rho_per_rate_point,
+    };
+    [
+        out.implied_volatility,
+        out.delta,
+        out.gamma,
+        out.vega_per_vol_point,
+        out.theta_per_day,
+        out.rho_per_rate_point,
+    ]
+    .into_iter()
+    .all(f64::is_finite)
+    .then_some(out)
+}
+
+fn paise_to_rupees(paise: i64) -> Option<f64> {
+    if !(1..=MAX_PRICE_PAISE).contains(&paise) {
+        return None;
+    }
+    i32::try_from(paise)
+        .ok()
+        .map(|p| f64::from(p) / PAISE_PER_RUPEE)
+}
+
+fn secs_to_years(secs: i64) -> Option<f64> {
+    if secs <= 0 {
+        return None;
+    }
+    let days = secs.div_euclid(SECS_PER_DAY);
+    if days > MAX_EXPIRY_DAYS {
+        return None;
+    }
+    let rem = secs.rem_euclid(SECS_PER_DAY);
+    let total_secs =
+        f64::from(i32::try_from(days).ok()?) * 86_400.0 + f64::from(i32::try_from(rem).ok()?);
+    Some(total_secs / YEAR_SECS)
+}
+
+fn mcx_black76_option_greeks(
+    futures_paise: i64,
+    strike_paise: i64,
+    premium_paise: i64,
+    secs_to_expiry: i64,
+    continuous_rate: f64,
+    leg: OptionLeg,
+) -> Option<OptionGreeks> {
+    let futures_price = paise_to_rupees(futures_paise)?;
+    let strike = paise_to_rupees(strike_paise)?;
+    let premium = paise_to_rupees(premium_paise)?;
+    let years = secs_to_years(secs_to_expiry)?;
+    let iv =
+        black76_implied_volatility(futures_price, strike, premium, years, continuous_rate, leg)?;
+    black76_greeks(futures_price, strike, years, continuous_rate, iv, leg)
 }
 
 /// The price a contract is judged by, paise, or why there is none to trust.
@@ -144,11 +581,18 @@ fn calculator_is_right() -> bool {
 }
 
 /// The Greeks of `row`, worked out from its own price and the spot of that same
-/// moment (`row.spot_then_paise`), or why there are none. See the module docs
-/// for the inputs and the cost.
+/// moment (`row.spot_then_paise`), or why there are none.
+///
+/// `EXCHANGE_SEGMENT_MCX_COMM` options on futures (`OPTFUT`) use Black-76
+/// (`b = 0`) against their front-month `FUTCOM` underlying; NSE equity and
+/// index options remain on brutex's Black-Scholes (`b = r`) path unchanged.
+/// See the module docs for the inputs and the cost.
 pub fn greeks_of(row: &ChainRow, input: &GreeksInput) -> Known<Greeks> {
     let ends = input.ends_ist_secs?;
-    if !(0.0..=HIGHEST_YEARLY_RATE).contains(&input.yearly_rate) || !calculator_is_right() {
+    let is_mcx = row.segment == EXCHANGE_SEGMENT_MCX_COMM;
+    if !(0.0..=HIGHEST_YEARLY_RATE).contains(&input.yearly_rate)
+        || (!is_mcx && !calculator_is_right())
+    {
         return Err(Unknown::NotWorkedOut);
     }
     let at = row.updated_ist_ns.ok_or(Unknown::NoPacketYet)?;
@@ -156,7 +600,7 @@ pub fn greeks_of(row: &ChainRow, input: &GreeksInput) -> Known<Greeks> {
     let (price_paise, price_from) = price_to_use(row)?;
     if input
         .spot_traded_ist_secs
-        .is_some_and(|traded| spot_had_stopped(at, traded))
+        .is_some_and(|traded| spot_had_stopped_for_segment(row.segment, at, traded))
     {
         return Err(Unknown::SpotStopped);
     }
@@ -165,17 +609,29 @@ pub fn greeks_of(row: &ChainRow, input: &GreeksInput) -> Known<Greeks> {
     if secs_to_expiry <= 0 {
         return Err(Unknown::Expired);
     }
-    let g = option_greeks(&OptionQuote {
-        spot_paise,
-        strike_paise: row.strike_paise,
-        premium_paise: price_paise,
-        secs_to_expiry,
-        yearly_rate: input.yearly_rate.ln_1p(),
-        leg: row.leg,
-    })
-    // Time and spot are good here, so what is left is a price no volatility
-    // can make, or one that every volatility makes.
-    .map_err(|_| Unknown::PriceImpossible)?;
+    let g = if is_mcx {
+        mcx_black76_option_greeks(
+            spot_paise,
+            row.strike_paise,
+            price_paise,
+            secs_to_expiry,
+            input.yearly_rate.ln_1p(),
+            row.leg,
+        )
+        .ok_or(Unknown::PriceImpossible)?
+    } else {
+        option_greeks(&OptionQuote {
+            spot_paise,
+            strike_paise: row.strike_paise,
+            premium_paise: price_paise,
+            secs_to_expiry,
+            yearly_rate: input.yearly_rate.ln_1p(),
+            leg: row.leg,
+        })
+        // Time and spot are good here, so what is left is a price no volatility
+        // can make, or one that every volatility makes.
+        .map_err(|_| Unknown::PriceImpossible)?
+    };
     Ok(Greeks {
         implied_volatility: g.implied_volatility,
         delta: g.delta,
@@ -701,6 +1157,426 @@ mod tests {
                 rows.len(),
                 from.elapsed()
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod wave47_black76_tests {
+    use chrono::NaiveDate;
+    use proptest::prelude::*;
+    use tickvault_common::constants::{
+        EXCHANGE_SEGMENT_MCX_COMM, EXCHANGE_SEGMENT_NSE_FNO, MCX_CLOSE_SUMMER_SECS_OF_DAY_IST,
+        MCX_CLOSE_WINTER_SECS_OF_DAY_IST,
+    };
+    use tickvault_common::moneyness::OptionLeg;
+    use tickvault_common::option_chain::blank_row;
+    use tickvault_storage::ltt_correction::date_ist_day;
+
+    use super::*;
+
+    fn ist_midnight(y: i32, m: u32, d: u32) -> i64 {
+        date_ist_day(NaiveDate::from_ymd_opt(y, m, d).expect("valid date")) * SECS_PER_DAY
+    }
+
+    fn mcx_row(
+        strike_paise: i64,
+        leg: OptionLeg,
+        fut_paise: i64,
+        price_paise: i64,
+        at: i64,
+    ) -> ChainRow {
+        ChainRow {
+            segment: EXCHANGE_SEGMENT_MCX_COMM,
+            last_paise: Some(price_paise),
+            last_trade_ist_secs: Some(at),
+            updated_ist_ns: Some(at * NANOS_PER_SEC),
+            spot_then_paise: Some(fut_paise),
+            ..blank_row(50_001, strike_paise, leg)
+        }
+    }
+
+    #[test]
+    fn test_spot_had_stopped_for_segment_mcx_summer_winter_and_nse() {
+        // Winter (2026-12-24): MCX trades until 23:55 IST (86_100).
+        let winter_mid = ist_midnight(2026, 12, 24);
+        let winter_evening = winter_mid + 22 * 3_600; // 22:00 IST
+        let winter_close = winter_mid + i64::from(MCX_CLOSE_WINTER_SECS_OF_DAY_IST);
+        // At 22:00 IST, MCX underlying must be live within SPOT_BELONGS_SECS (not frozen at 15:30).
+        assert!(!spot_had_stopped_for_segment(
+            EXCHANGE_SEGMENT_MCX_COMM,
+            winter_evening,
+            winter_evening - SPOT_BELONGS_SECS
+        ));
+        assert!(spot_had_stopped_for_segment(
+            EXCHANGE_SEGMENT_MCX_COMM,
+            winter_evening,
+            winter_evening - SPOT_BELONGS_SECS - 1
+        ));
+        // After 23:55 IST winter close, age clamps at 23:55.
+        assert!(!spot_had_stopped_for_segment(
+            EXCHANGE_SEGMENT_MCX_COMM,
+            winter_close + 120,
+            winter_close - SPOT_BELONGS_SECS
+        ));
+        assert!(spot_had_stopped_for_segment(
+            EXCHANGE_SEGMENT_MCX_COMM,
+            winter_close + 120,
+            winter_close - SPOT_BELONGS_SECS - 1
+        ));
+
+        // Summer (2026-07-15, US DST): MCX trades until 23:30 IST (84_600).
+        let summer_mid = ist_midnight(2026, 7, 15);
+        let summer_close = summer_mid + i64::from(MCX_CLOSE_SUMMER_SECS_OF_DAY_IST);
+        // At 23:25 IST, 23:20 traded is stale; at 23:35 IST (after 23:30 close), 23:29:10 traded is valid.
+        assert!(spot_had_stopped_for_segment(
+            EXCHANGE_SEGMENT_MCX_COMM,
+            summer_close - 300,
+            summer_close - 300 - SPOT_BELONGS_SECS - 1
+        ));
+        assert!(!spot_had_stopped_for_segment(
+            EXCHANGE_SEGMENT_MCX_COMM,
+            summer_close + 300,
+            summer_close - SPOT_BELONGS_SECS
+        ));
+        assert!(spot_had_stopped_for_segment(
+            EXCHANGE_SEGMENT_MCX_COMM,
+            summer_close + 300,
+            summer_close - SPOT_BELONGS_SECS - 1
+        ));
+
+        // NSE stays strictly clamped at 15:30 IST (55_800).
+        let nse_close = winter_mid + i64::from(CAS_WINDOW_OPEN_SECS_OF_DAY_IST);
+        assert!(!spot_had_stopped_for_segment(
+            EXCHANGE_SEGMENT_NSE_FNO,
+            winter_evening,
+            nse_close - SPOT_BELONGS_SECS
+        ));
+        assert!(spot_had_stopped_for_segment(
+            EXCHANGE_SEGMENT_NSE_FNO,
+            winter_evening,
+            nse_close - SPOT_BELONGS_SECS - 1
+        ));
+    }
+
+    #[test]
+    fn test_black76_price_put_call_parity_and_edge_cases() {
+        for (f, k, t, r, vol) in [
+            (6_000.0, 6_000.0, 30.0 / 365.0, 0.065, 0.35), // ATM CRUDEOIL
+            (75_000.0, 72_000.0, 15.0 / 365.0, 0.07, 0.18), // ITM call GOLD
+            (220.0, 260.0, 10.0 / 365.0, 0.06, 0.55),      // OTM call NATURALGAS
+            (90_000.0, 90_000.0, 1.0 / 365.0, 0.0, 0.25),  // r = 0, short DTE SILVER
+            (6_000.0, 6_000.0, 1.0 / 31_536_000.0, 0.06, 0.30), // T -> 0 (1 sec)
+            (6_000.0, 3_000.0, 30.0 / 365.0, 0.06, 0.25),  // deep ITM call
+            (6_000.0, 12_000.0, 30.0 / 365.0, 0.06, 0.25), // deep OTM call
+        ] {
+            let call = black76_price(f, k, t, r, vol, OptionLeg::Ce).expect("call");
+            let put = black76_price(f, k, t, r, vol, OptionLeg::Pe).expect("put");
+            let disc = (-r * t).exp();
+            let parity_rhs = disc * (f - k);
+            assert!(
+                ((call - put) - parity_rhs).abs() <= 1.0e-9 * f.max(k),
+                "Black-76 put-call parity violated: C={call}, P={put}, rhs={parity_rhs}"
+            );
+            // At F == K, Black-76 call and put prices are identical.
+            if (f - k).abs() < 1.0e-12 {
+                assert!((call - put).abs() <= 1.0e-11, "ATM C={call} != P={put}");
+            }
+        }
+
+        // Near T -> 0, option converges to discounted intrinsic value.
+        let tiny_t = 1.0e-7;
+        let call_itm = black76_price(6_200.0, 6_000.0, tiny_t, 0.06, 0.30, OptionLeg::Ce)
+            .expect("tiny T ITM call");
+        let put_otm = black76_price(6_200.0, 6_000.0, tiny_t, 0.06, 0.30, OptionLeg::Pe)
+            .expect("tiny T OTM put");
+        assert!((call_itm - 200.0).abs() < 1.0e-3);
+        assert!(put_otm < 1.0e-6);
+
+        // Invalid inputs fail cleanly with None.
+        for (f, k, t, r, v) in [
+            (0.0, 6_000.0, 0.1, 0.06, 0.3),
+            (-10.0, 6_000.0, 0.1, 0.06, 0.3),
+            (6_000.0, 0.0, 0.1, 0.06, 0.3),
+            (6_000.0, 6_000.0, 0.0, 0.06, 0.3),
+            (6_000.0, 6_000.0, -0.1, 0.06, 0.3),
+            (6_000.0, 6_000.0, 0.1, -0.01, 0.3),
+            (6_000.0, 6_000.0, 0.1, 0.06, 0.0),
+            (6_000.0, 6_000.0, 0.1, 0.06, -0.2),
+            (f64::NAN, 6_000.0, 0.1, 0.06, 0.3),
+            (6_000.0, f64::INFINITY, 0.1, 0.06, 0.3),
+        ] {
+            assert_eq!(black76_price(f, k, t, r, v, OptionLeg::Ce), None);
+            assert_eq!(black76_price(f, k, t, r, v, OptionLeg::Pe), None);
+        }
+    }
+
+    #[test]
+    fn test_black76_implied_volatility_round_trip_and_bounds() {
+        for (f, k, t, r, vol) in [
+            (6_000.0, 6_000.0, 20.0 / 365.0, 0.065, 0.35),
+            (75_000.0, 73_000.0, 14.0 / 365.0, 0.07, 0.16),
+            (75_000.0, 77_000.0, 14.0 / 365.0, 0.07, 0.22),
+            (250.0, 240.0, 3.0 / 365.0, 0.06, 0.65),
+            (90_000.0, 90_000.0, 1.0 / 365.0, 0.0, 0.12),
+            (6_000.0, 5_500.0, 60.0 / 365.0, 0.08, 1.25),
+        ] {
+            for leg in [OptionLeg::Ce, OptionLeg::Pe] {
+                let p = black76_price(f, k, t, r, vol, leg).expect("price");
+                let recovered = black76_implied_volatility(f, k, p, t, r, leg).expect("iv");
+                assert!(
+                    (recovered - vol).abs() <= 1.0e-7,
+                    "{leg:?} F={f} K={k} T={t} vol={vol}: recovered={recovered}"
+                );
+            }
+        }
+
+        // Below intrinsic or above upper arbitrage bound -> None.
+        let disc = (-0.06_f64 * (30.0 / 365.0)).exp();
+        assert_eq!(
+            black76_implied_volatility(
+                6_200.0,
+                6_000.0,
+                disc * 200.0,
+                30.0 / 365.0,
+                0.06,
+                OptionLeg::Ce
+            ),
+            None
+        );
+        assert_eq!(
+            black76_implied_volatility(
+                6_200.0,
+                6_000.0,
+                disc * 6_200.0,
+                30.0 / 365.0,
+                0.06,
+                OptionLeg::Ce
+            ),
+            None
+        );
+        assert_eq!(
+            black76_implied_volatility(
+                6_000.0,
+                6_200.0,
+                disc * 199.0,
+                30.0 / 365.0,
+                0.06,
+                OptionLeg::Pe
+            ),
+            None
+        );
+        assert_eq!(
+            black76_implied_volatility(
+                6_000.0,
+                6_200.0,
+                disc * 6_200.0,
+                30.0 / 365.0,
+                0.06,
+                OptionLeg::Pe
+            ),
+            None
+        );
+        assert_eq!(
+            black76_implied_volatility(6_000.0, 6_000.0, 0.0, 0.1, 0.06, OptionLeg::Ce),
+            None
+        );
+        assert_eq!(
+            black76_implied_volatility(6_000.0, 6_000.0, -5.0, 0.1, 0.06, OptionLeg::Pe),
+            None
+        );
+        assert_eq!(
+            black76_implied_volatility(6_000.0, 6_000.0, f64::NAN, 0.1, 0.06, OptionLeg::Ce),
+            None
+        );
+    }
+
+    #[test]
+    fn test_black76_greeks_finite_differences_and_edge_cases() {
+        for (f, k, t, r, vol) in [
+            (
+                6_000.0_f64,
+                6_000.0_f64,
+                30.0_f64 / 365.0,
+                0.065_f64,
+                0.35_f64,
+            ),
+            (
+                75_000.0_f64,
+                72_000.0_f64,
+                15.0_f64 / 365.0,
+                0.07_f64,
+                0.18_f64,
+            ),
+            (220.0_f64, 250.0_f64, 10.0_f64 / 365.0, 0.06_f64, 0.55_f64),
+        ] {
+            let disc = (-r * t).exp();
+            let g_call = black76_greeks(f, k, t, r, vol, OptionLeg::Ce).expect("call greeks");
+            let g_put = black76_greeks(f, k, t, r, vol, OptionLeg::Pe).expect("put greeks");
+
+            // Black-76 delta parity: Delta_C - Delta_P = e^{-rT}.
+            assert!(((g_call.delta - g_put.delta) - disc).abs() <= 1.0e-12);
+            // Gamma and Vega match between Call and Put.
+            assert!((g_call.gamma - g_put.gamma).abs() <= 1.0e-12);
+            assert!((g_call.vega_per_vol_point - g_put.vega_per_vol_point).abs() <= 1.0e-12);
+            // Black-76 Rho is negative for both Call and Put (discounting futures payoff).
+            assert!(g_call.rho_per_rate_point < 0.0);
+            assert!(g_put.rho_per_rate_point < 0.0);
+
+            for (leg, g) in [(OptionLeg::Ce, g_call), (OptionLeg::Pe, g_put)] {
+                let p0 = black76_price(f, k, t, r, vol, leg).expect("p0");
+                let hf = f * 1.0e-5;
+                let p_up = black76_price(f + hf, k, t, r, vol, leg).expect("up");
+                let p_dn = black76_price(f - hf, k, t, r, vol, leg).expect("dn");
+                let fd_delta = (p_up - p_dn) / (2.0 * hf);
+                let fd_gamma = (p_up - 2.0 * p0 + p_dn) / (hf * hf);
+
+                let hs = 1.0e-5;
+                let fd_vega = (black76_price(f, k, t, r, vol + hs, leg).expect("v+")
+                    - black76_price(f, k, t, r, vol - hs, leg).expect("v-"))
+                    / (2.0 * hs)
+                    / POINTS_PER_UNIT;
+
+                let ht = 1.0e-6;
+                let fd_theta = -(black76_price(f, k, t + ht, r, vol, leg).expect("t+")
+                    - black76_price(f, k, t - ht, r, vol, leg).expect("t-"))
+                    / (2.0 * ht)
+                    / DAYS_PER_YEAR;
+
+                let hr = 1.0e-5;
+                let fd_rho = (black76_price(f, k, t, r + hr, vol, leg).expect("r+")
+                    - black76_price(f, k, t, r - hr, vol, leg).expect("r-"))
+                    / (2.0 * hr)
+                    / POINTS_PER_UNIT;
+
+                assert!((g.delta - fd_delta).abs() <= 1.0e-7, "{leg:?} delta");
+                assert!((g.gamma - fd_gamma).abs() <= 1.0e-7, "{leg:?} gamma");
+                assert!(
+                    (g.vega_per_vol_point - fd_vega).abs() <= 1.0e-7,
+                    "{leg:?} vega"
+                );
+                assert!(
+                    (g.theta_per_day - fd_theta).abs() <= 1.0e-5,
+                    "{leg:?} theta"
+                );
+                assert!(
+                    (g.rho_per_rate_point - fd_rho).abs() <= 1.0e-7,
+                    "{leg:?} rho"
+                );
+            }
+        }
+
+        // Invalid inputs return None.
+        assert_eq!(
+            black76_greeks(0.0, 6_000.0, 0.1, 0.06, 0.3, OptionLeg::Ce),
+            None
+        );
+        assert_eq!(
+            black76_greeks(6_000.0, 6_000.0, 0.0, 0.06, 0.3, OptionLeg::Pe),
+            None
+        );
+        assert_eq!(
+            black76_greeks(6_000.0, 6_000.0, 0.1, 0.06, 0.0, OptionLeg::Ce),
+            None
+        );
+    }
+
+    #[test]
+    fn test_wave47_greeks_of_mcx_uses_black76_and_leaves_nse_black_scholes_unchanged() {
+        // 22:00 IST on 2026-12-24 (winter MCX session, open until 23:55 IST).
+        let evening = ist_midnight(2026, 12, 24) + 22 * 3_600;
+        let secs_left = 15 * SECS_PER_DAY;
+        let rate: f64 = 0.07;
+        let cont_r = rate.ln_1p();
+        let years = secs_left as f64 / YEAR_SECS;
+        let f_rupees = 6_000.0;
+        let k_rupees = 6_000.0;
+        let vol = 0.32;
+        let premium = black76_price(f_rupees, k_rupees, years, cont_r, vol, OptionLeg::Ce)
+            .expect("ATM Black-76 price");
+        let prem_paise = (premium * PAISE_PER_RUPEE).round() as i64;
+
+        let input = GreeksInput {
+            now_ist_ns: evening * NANOS_PER_SEC,
+            ends_ist_secs: Ok(evening + secs_left),
+            yearly_rate: rate,
+            spot_traded_ist_secs: Some(evening - 5),
+        };
+        let call_row = mcx_row(600_000, OptionLeg::Ce, 600_000, prem_paise, evening);
+        let put_row = mcx_row(600_000, OptionLeg::Pe, 600_000, prem_paise, evening);
+        let g_call = greeks_of(&call_row, &input).expect("MCX Black-76 call");
+        let g_put = greeks_of(&put_row, &input).expect("MCX Black-76 put");
+
+        // Under Black-76 at F == K, identical premiums give identical IV and negative rho for both legs.
+        assert!((g_call.implied_volatility - vol).abs() <= 5.0e-4);
+        assert!((g_put.implied_volatility - vol).abs() <= 5.0e-4);
+        assert!((g_call.implied_volatility - g_put.implied_volatility).abs() <= 1.0e-9);
+        assert!(g_call.rho_per_rate_point < 0.0);
+        assert!(g_put.rho_per_rate_point < 0.0);
+
+        // Under NSE Black-Scholes (`b = r > 0`) at S == K with the SAME premium, call rho > 0 and IV differs!
+        let mut nse_call = call_row.clone();
+        nse_call.segment = EXCHANGE_SEGMENT_NSE_FNO;
+        let nse_input = GreeksInput {
+            spot_traded_ist_secs: Some(ist_midnight(2026, 12, 24) + 55_790),
+            ..input
+        };
+        let g_nse = greeks_of(&nse_call, &nse_input).expect("NSE Black-Scholes call");
+        assert!(g_nse.rho_per_rate_point > 0.0);
+        assert!((g_nse.implied_volatility - g_call.implied_volatility).abs() > 1.0e-3);
+
+        // Stale MCX underlying futures spot at 22:00 IST (> 60s old) -> SpotStopped.
+        let stopped_input = GreeksInput {
+            spot_traded_ist_secs: Some(evening - SPOT_BELONGS_SECS - 1),
+            ..input
+        };
+        assert_eq!(
+            greeks_of(&call_row, &stopped_input),
+            Err(Unknown::SpotStopped)
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn proptest_wave47_black76_greeks_of_round_trip_and_always_finite(
+            fut_paise in 10_000_i64..9_000_000,
+            pct_away in -8_i64..=8,
+            secs in 3_600_i64..5_000_000,
+            vol in 0.08_f64..1.5,
+            call in any::<bool>(),
+        ) {
+            let leg = if call { OptionLeg::Ce } else { OptionLeg::Pe };
+            let strike_paise = fut_paise + fut_paise * pct_away / 100;
+            let years = secs as f64 / YEAR_SECS;
+            let rate: f64 = 0.07;
+            let cont_r = rate.ln_1p();
+            let f = fut_paise as f64 / PAISE_PER_RUPEE;
+            let k = strike_paise as f64 / PAISE_PER_RUPEE;
+            let price = black76_price(f, k, years, cont_r, vol, leg).expect("price");
+            let want = black76_greeks(f, k, years, cont_r, vol, leg).expect("greeks");
+            let prem_paise = (price * PAISE_PER_RUPEE).round();
+            prop_assume!(prem_paise >= 1.0 && want.vega_per_vol_point > 0.05);
+            let at = ist_midnight(2026, 12, 24) + 21 * 3_600;
+            let row = mcx_row(strike_paise, leg, fut_paise, prem_paise as i64, at);
+            let input = GreeksInput {
+                now_ist_ns: at * NANOS_PER_SEC,
+                ends_ist_secs: Ok(at + secs),
+                yearly_rate: rate,
+                spot_traded_ist_secs: Some(at),
+            };
+            let g = greeks_of(&row, &input).expect("Black-76 round-trip");
+            for v in [
+                g.implied_volatility,
+                g.delta,
+                g.gamma,
+                g.vega_per_vol_point,
+                g.theta_per_day,
+                g.rho_per_rate_point,
+            ] {
+                prop_assert!(v.is_finite());
+            }
+            prop_assert!((g.implied_volatility - vol).abs() <= 0.0015);
+            prop_assert!((g.delta - want.delta).abs() <= 0.01);
         }
     }
 }

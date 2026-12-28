@@ -20,6 +20,7 @@ use tickvault_common::moneyness::OptionLeg;
 use tickvault_common::option_chain::{ChainGroup, ChainRow, ChainSnapshot, latest_option_chain};
 use tickvault_common::premarket::{LineState, MorningLine};
 use tickvault_common::types::ExchangeSegment;
+use tickvault_trading::brutex_host::contract_sheet::ContractKind;
 use tickvault_trading::charges::lot_cost::{LotCost, gap_cost_paise, one_lot_cost};
 use tickvault_trading::charges::rates::{
     ChargeRefusal, OptionRates, RateCard, check_cards, rate_warnings, resolve,
@@ -236,10 +237,15 @@ fn cost_details(what: &str, price_note: &str, c: &LotCost) -> [String; 3] {
 /// or two are listed. The exchange's dummy names are left out.
 fn lots_of(facts: &ContractFactsDay) -> BTreeMap<(bool, &str, u8, u32), Option<u32>> {
     let mut out: BTreeMap<(bool, &str, u8, u32), Option<u32>> = BTreeMap::new();
-    for f in facts
-        .known_contracts()
-        .filter(|f| f.option.is_some() && f.expiry >= facts.day && !is_test_name(&f.underlying))
-    {
+    for f in facts.known_contracts().filter(|f| {
+        f.option.is_some()
+            && !matches!(
+                f.kind,
+                ContractKind::CommodityFuture | ContractKind::CommodityOption
+            )
+            && f.expiry >= facts.day
+            && !is_test_name(&f.underlying)
+    }) {
         let lot = (f.lot_size > 0).then_some(f.lot_size);
         out.entry((
             is_share(f.kind),
@@ -280,7 +286,7 @@ fn cost_line(
     let mut costed = 0;
     let mut not_costed = 0;
     for ((share, name, code), listed) in &option_expiries(facts) {
-        if *share {
+        if *share || *code == ExchangeSegment::McxComm.binary_code() {
             continue;
         }
         let Some(expiry) = listed.current(ymd_of(day), derivative_kind(*share)).0 else {
@@ -366,7 +372,10 @@ fn share_range(
     let mut costs: Vec<(i64, &str)> = chain
         .groups
         .iter()
-        .filter(|g| g.kind == DerivativeKind::Stock)
+        .filter(|g| {
+            g.kind == DerivativeKind::Stock
+                && g.option_segment != ExchangeSegment::McxComm.binary_code()
+        })
         .filter_map(|g| {
             let row = at_the_money_call(chain, g).filter(|r| !r.lot_in_doubt)?;
             let cost = one_lot_cost(
@@ -393,7 +402,13 @@ fn share_range(
 fn names_in_doubt(facts: &ContractFactsDay) -> BTreeSet<&str> {
     facts
         .known_contracts()
-        .filter(|f| f.lot_suspect)
+        .filter(|f| {
+            f.lot_suspect
+                && !matches!(
+                    f.kind,
+                    ContractKind::CommodityFuture | ContractKind::CommodityOption
+                )
+        })
         .map(|f| &*f.underlying)
         .collect()
 }
@@ -415,7 +430,7 @@ fn lots_line(facts: Option<&ContractFactsDay>) -> MorningLine {
     let doubted = names_in_doubt(facts);
     let mut details = Vec::new();
     for ((share, name, code), listed) in &option_expiries(facts) {
-        if *share {
+        if *share || *code == ExchangeSegment::McxComm.binary_code() {
             continue;
         }
         let current = listed.current(ymd_of(facts.day), derivative_kind(*share)).0;
@@ -761,5 +776,51 @@ mod tests {
         let lines = lines(&morning(day(2026, 12, 24)));
         let titles: Vec<&str> = lines.iter().map(|l| l.title).collect();
         assert_eq!(titles, [RATES_TITLE, COST_TITLE, LOTS_TITLE]);
+    }
+
+    #[test]
+    fn test_mcx_commodity_rows_do_not_trigger_false_premarket_warnings() {
+        let today = day(2026, 12, 24);
+        let mut rows = chain_rows("NIFTY", "OPTIDX", 65, 1);
+        // Add MCX FUTCOM and OPTFUT rows (including one with lot_size == 0)
+        // which have no NSE/BSE equity RateCard.
+        rows.push(ContractRow {
+            i: 90_001,
+            x: "MCX".to_owned(),
+            c: "FUTCOM".to_owned(),
+            e: EXPIRY,
+            s: 0,
+            l: String::new(),
+            u: "GOLD".to_owned(),
+            z: 100,
+        });
+        for (idx, strike) in [7_500_000_i64, 7_600_000].into_iter().enumerate() {
+            for (j, leg) in ["CE", "PE"].into_iter().enumerate() {
+                rows.push(ContractRow {
+                    i: 91_000 + (idx * 2 + j) as u64,
+                    x: "MCX".to_owned(),
+                    c: "OPTFUT".to_owned(),
+                    e: EXPIRY,
+                    s: strike,
+                    l: leg.to_owned(),
+                    u: "GOLD".to_owned(),
+                    z: 0,
+                });
+            }
+        }
+        let facts = build_contract_facts(&rows, today, &calendar(), &[]);
+        assert_eq!(facts.unusable, 0);
+
+        let cost = cost_line(&cards(), today, Some(&facts), None);
+        assert_eq!(cost.state, LineState::Good, "{cost:?}");
+        assert!(
+            !cost.details.iter().any(|d| d.contains("GOLD")),
+            "MCX GOLD must not appear as an uncosted index: {:?}",
+            cost.details
+        );
+
+        let lots = lots_line(Some(&facts));
+        assert_eq!(lots.state, LineState::Good, "{lots:?}");
+        assert_eq!(lots.details, vec!["NIFTY: 65".to_owned()]);
     }
 }

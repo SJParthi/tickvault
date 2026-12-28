@@ -656,9 +656,21 @@ impl ShadowCandleWriter {
                 self.out_of_window.note(CANDLE_OUT_OF_WINDOW_REASONS[1]);
                 return Ok(());
             }
-            if !tickvault_common::session_window::row_is_in_an_open_window(row.timestamp_ist_nanos)
-                && !opens_before_an_evening_session(row)
-            {
+            // Wave 47 (Quote 71): `MCX_COMM` uses Choice B [09:00, 23:34/23:59)
+            // via `nanos_in_session_window_for_segment`; all NSE/BSE segments
+            // strictly keep `[09:00, 15:45)` + per-date Muhurat. O(1), zero alloc.
+            let seg_code =
+                tickvault_common::segment::segment_str_to_code(row.segment).unwrap_or(u8::MAX);
+            let in_window = if seg_code == tickvault_common::constants::EXCHANGE_SEGMENT_MCX_COMM {
+                tickvault_common::session_window::nanos_in_session_window_for_segment(
+                    row.timestamp_ist_nanos,
+                    seg_code,
+                )
+            } else {
+                tickvault_common::session_window::row_is_in_an_open_window(row.timestamp_ist_nanos)
+                    || opens_before_an_evening_session(row)
+            };
+            if !in_window {
                 self.out_of_window.note(CANDLE_OUT_OF_WINDOW_REASONS[0]);
                 return Ok(());
             }
@@ -2867,5 +2879,66 @@ mod tests {
             !s.contains(r#"open_latency="123 milliseconds4 nanoseconds""#),
             "a missing clear() would append the second render onto the first, got {s}"
         );
+    }
+
+    #[test]
+    fn test_wave47_candle_writer_mcx_choice_b_and_nse_strict_1545() {
+        let ist_ns = |y: i32, m: u32, d: u32, h: u32, min: u32, s: u32| -> i64 {
+            chrono::NaiveDate::from_ymd_opt(y, m, d)
+                .and_then(|date| date.and_hms_opt(h, min, s))
+                .expect("valid IST datetime")
+                .and_utc()
+                .timestamp()
+                .saturating_mul(1_000_000_000)
+        };
+        let mk = |seg: &'static str, ts_ns: i64| ShadowSealRow {
+            table_name: TfIndex::M1.table_name(),
+            timestamp_ist_nanos: ts_ns,
+            security_id: 99_001,
+            segment: seg,
+            feed: "dhan",
+            open: 100.0,
+            high: 101.0,
+            low: 99.0,
+            close: 100.5,
+            volume: 10,
+            oi: 500,
+            tick_count: 2,
+            close_pct_from_prev_day: 0.0,
+            open_pct: 0.0,
+            change_pct: 0.0,
+            open_gap_pct: 0.0,
+            total_buy_qty: 5,
+            total_sell_qty: 5,
+            open_latency_ns: None,
+            close_latency_ns: None,
+            window_span_latency_ns: None,
+        };
+
+        // Summer US DST date (2026-07-15): MCX persists [09:00, 23:34), NSE strictly [09:00, 15:45).
+        let mut w = ShadowCandleWriter::for_test();
+        w.append_row(&mk("NSE_FNO", ist_ns(2026, 7, 15, 15, 44, 0)))
+            .expect("ok");
+        assert_eq!(w.buffer_row_count(), 1, "NSE 15:44 accepted");
+        w.append_row(&mk("NSE_FNO", ist_ns(2026, 7, 15, 15, 45, 0)))
+            .expect("ok");
+        assert_eq!(w.buffer_row_count(), 1, "NSE 15:45 strictly refused");
+        w.append_row(&mk("BSE_FNO", ist_ns(2026, 7, 15, 18, 0, 0)))
+            .expect("ok");
+        assert_eq!(w.buffer_row_count(), 1, "BSE 18:00 strictly refused");
+        w.append_row(&mk("MCX_COMM", ist_ns(2026, 7, 15, 23, 33, 59)))
+            .expect("ok");
+        assert_eq!(w.buffer_row_count(), 2, "MCX summer 23:33:59 accepted");
+        w.append_row(&mk("MCX_COMM", ist_ns(2026, 7, 15, 23, 34, 0)))
+            .expect("ok");
+        assert_eq!(w.buffer_row_count(), 2, "MCX summer 23:34:00 refused");
+
+        // Winter US Standard date (2026-12-16): MCX persists [09:00, 23:59).
+        w.append_row(&mk("MCX_COMM", ist_ns(2026, 12, 16, 23, 58, 59)))
+            .expect("ok");
+        assert_eq!(w.buffer_row_count(), 3, "MCX winter 23:58:59 accepted");
+        w.append_row(&mk("MCX_COMM", ist_ns(2026, 12, 16, 23, 59, 0)))
+            .expect("ok");
+        assert_eq!(w.buffer_row_count(), 3, "MCX winter 23:59:00 refused");
     }
 }

@@ -127,11 +127,33 @@ struct Shape {
     expiry: NaiveDate,
 }
 
+/// Maps a contract row's `(exchange, class)` pair to its wire segment code.
+///
+/// Enforces strict exchange/class pairing so `MCX` rows only accept commodity
+/// classes (`FUTCOM`/`OPTFUT` -> `EXCHANGE_SEGMENT_MCX_COMM`) and `NSE`/`BSE`
+/// rows only accept equity/index derivative classes (`OPTIDX`/`OPTSTK`/
+/// `FUTIDX`/`FUTSTK`), rejecting mismatched pairings such as `MCX` + `OPTIDX`
+/// fail-closed.
+fn segment_for_row(row: &ContractRow) -> Option<u8> {
+    use tickvault_common::constants::{
+        CSV_EXCHANGE_MCX, CSV_INSTRUMENT_FUTCOM, CSV_INSTRUMENT_OPTFUT, EXCHANGE_SEGMENT_MCX_COMM,
+    };
+    match (row.x.as_str(), row.c.as_str()) {
+        (CSV_EXCHANGE_MCX, CSV_INSTRUMENT_FUTCOM | CSV_INSTRUMENT_OPTFUT) => {
+            Some(EXCHANGE_SEGMENT_MCX_COMM)
+        }
+        ("NSE" | "BSE", "OPTIDX" | "OPTSTK" | "FUTIDX" | "FUTSTK") => {
+            artifact_option_segment(&row.x).map(|seg| seg.binary_code())
+        }
+        _ => None,
+    }
+}
+
 fn shape_of(row: &ContractRow) -> Option<Shape> {
-    if row.i == 0 || row.u.trim().is_empty() {
+    if row.i == 0 || row.u.trim().is_empty() || row.u.chars().any(char::is_control) {
         return None;
     }
-    let segment = artifact_option_segment(&row.x)?.binary_code();
+    let segment = segment_for_row(row)?;
     let kind = ContractKind::from_master_class(&row.c)?;
     let expiry = date_of_ymd(row.e)?;
     let option = if kind.is_option() {
@@ -442,3 +464,173 @@ fn paper_order_expiry_on(
 #[cfg(test)]
 #[path = "contract_facts_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod wave47_mcx_tests {
+    use super::*;
+    use tickvault_common::constants::{
+        CSV_EXCHANGE_MCX, CSV_INSTRUMENT_FUTCOM, CSV_INSTRUMENT_OPTFUT, EXCHANGE_SEGMENT_MCX_COMM,
+    };
+
+    fn row(x: &str, c: &str, i: u64, u: &str, e: u32, s: i64, l: &str) -> ContractRow {
+        ContractRow {
+            i,
+            x: x.to_owned(),
+            c: c.to_owned(),
+            e,
+            s,
+            l: l.to_owned(),
+            u: u.to_owned(),
+            z: 100,
+        }
+    }
+
+    #[test]
+    fn test_segment_for_row_enforces_strict_mcx_and_equity_pairing() {
+        assert_eq!(
+            segment_for_row(&row(
+                CSV_EXCHANGE_MCX,
+                CSV_INSTRUMENT_FUTCOM,
+                10,
+                "GOLD",
+                20_260_605,
+                0,
+                ""
+            )),
+            Some(EXCHANGE_SEGMENT_MCX_COMM)
+        );
+        assert_eq!(
+            segment_for_row(&row(
+                CSV_EXCHANGE_MCX,
+                CSV_INSTRUMENT_OPTFUT,
+                11,
+                "GOLD",
+                20_260_527,
+                7_500_000,
+                "CE"
+            )),
+            Some(EXCHANGE_SEGMENT_MCX_COMM)
+        );
+        // Mismatched exchange/class pairings fail closed.
+        assert_eq!(
+            segment_for_row(&row(
+                CSV_EXCHANGE_MCX,
+                "OPTIDX",
+                12,
+                "NIFTY",
+                20_260_528,
+                2_400_000,
+                "CE"
+            )),
+            None
+        );
+        assert_eq!(
+            segment_for_row(&row(
+                "NSE",
+                CSV_INSTRUMENT_FUTCOM,
+                13,
+                "GOLD",
+                20_260_605,
+                0,
+                ""
+            )),
+            None
+        );
+        assert_eq!(
+            segment_for_row(&row(
+                "BSE",
+                CSV_INSTRUMENT_OPTFUT,
+                14,
+                "GOLD",
+                20_260_527,
+                7_500_000,
+                "PE"
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn test_mcx_comm_is_treated_as_contract_and_isolated_from_nse_fno() {
+        assert!(is_contract(ExchangeSegment::McxComm));
+        let cal = tests::calendar();
+        let today = NaiveDate::from_ymd_opt(2026, 5, 15).expect("valid date");
+        let nse_opt = row(
+            "NSE", "OPTIDX", 42_000, "NIFTY", 20_260_528, 2_450_000, "CE",
+        );
+        let bad_mcx = row(
+            "MCX", "OPTIDX", 42_000, "NIFTY", 20_260_528, 2_450_000, "CE",
+        );
+        let day = build_contract_facts(&[nse_opt, bad_mcx], today, &cal, &[]);
+        assert!(matches!(
+            day.lookup(42_000, ExchangeSegment::NseFno.binary_code()),
+            ContractLookup::Known(_)
+        ));
+        assert!(matches!(
+            day.lookup(42_000, EXCHANGE_SEGMENT_MCX_COMM),
+            ContractLookup::Unknown
+        ));
+        assert_eq!(day.unusable, 1);
+    }
+
+    #[test]
+    fn test_valid_mcx_futcom_and_optfut_become_known_with_zero_unusable() {
+        let cal = tests::calendar();
+        let today = NaiveDate::from_ymd_opt(2026, 5, 15).expect("valid date");
+        let fut = row(
+            CSV_EXCHANGE_MCX,
+            CSV_INSTRUMENT_FUTCOM,
+            51_001,
+            "GOLD",
+            20_260_605,
+            0,
+            "",
+        );
+        let call = row(
+            CSV_EXCHANGE_MCX,
+            CSV_INSTRUMENT_OPTFUT,
+            51_002,
+            "GOLD",
+            20_260_527,
+            7_500_000,
+            "CE",
+        );
+        let put = row(
+            CSV_EXCHANGE_MCX,
+            CSV_INSTRUMENT_OPTFUT,
+            51_003,
+            "GOLD",
+            20_260_527,
+            7_500_000,
+            "PE",
+        );
+        let day = build_contract_facts(&[fut, call, put], today, &cal, &[]);
+        assert_eq!(
+            day.unusable, 0,
+            "valid MCX FUTCOM and OPTFUT rows must not be counted as unusable"
+        );
+        assert_eq!(day.contracts(), 3);
+        let ContractLookup::Known(fut_facts) = day.lookup(51_001, EXCHANGE_SEGMENT_MCX_COMM) else {
+            panic!("MCX FUTCOM must resolve to ContractLookup::Known");
+        };
+        assert_eq!(fut_facts.kind, ContractKind::CommodityFuture);
+        assert_eq!(fut_facts.option, None);
+        assert_eq!(fut_facts.strike_paise, 0);
+        assert_eq!(&*fut_facts.underlying, "GOLD");
+
+        let ContractLookup::Known(call_facts) = day.lookup(51_002, EXCHANGE_SEGMENT_MCX_COMM)
+        else {
+            panic!("MCX OPTFUT CE must resolve to ContractLookup::Known");
+        };
+        assert_eq!(call_facts.kind, ContractKind::CommodityOption);
+        assert_eq!(call_facts.option, Some(OptionType::Call));
+        assert_eq!(call_facts.strike_paise, 7_500_000);
+
+        let ContractLookup::Known(put_facts) = day.lookup(51_003, EXCHANGE_SEGMENT_MCX_COMM) else {
+            panic!("MCX OPTFUT PE must resolve to ContractLookup::Known");
+        };
+        assert_eq!(put_facts.kind, ContractKind::CommodityOption);
+        assert_eq!(put_facts.option, Some(OptionType::Put));
+        assert_eq!(put_facts.strike_paise, 7_500_000);
+    }
+}

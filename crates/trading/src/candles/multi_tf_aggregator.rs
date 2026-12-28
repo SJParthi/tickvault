@@ -62,8 +62,9 @@
 use std::collections::HashMap;
 
 use tickvault_common::constants::{
-    EXCHANGE_SEGMENT_BSE_EQ, EXCHANGE_SEGMENT_BSE_FNO, EXCHANGE_SEGMENT_NSE_EQ,
-    EXCHANGE_SEGMENT_NSE_FNO, MAX_PLAUSIBLE_LTP, MUHURAT_PERSIST_END_SECS_OF_DAY_IST,
+    ARRIVAL_GRACE_TAIL_SECS, EXCHANGE_SEGMENT_BSE_EQ, EXCHANGE_SEGMENT_BSE_FNO,
+    EXCHANGE_SEGMENT_MCX_COMM, EXCHANGE_SEGMENT_NSE_EQ, EXCHANGE_SEGMENT_NSE_FNO,
+    MAX_PLAUSIBLE_LTP, MCX_ARRIVAL_GRACE_SECS, MUHURAT_PERSIST_END_SECS_OF_DAY_IST,
     MUHURAT_PERSIST_START_SECS_OF_DAY_IST,
 };
 use tickvault_common::feed::Feed;
@@ -72,11 +73,12 @@ use tickvault_common::tick_types::ParsedTick;
 
 use crate::candles::aggregator_cell::{
     AggregatorCell, ConsumeOutcome, FeedStrategy, TickPrices, WidenMemo,
-    is_days_first_session_bucket,
+    is_days_first_session_bucket_for_segment,
 };
 use crate::candles::low_counter::{LowCounterRun, log_low_counter_reanchored};
 use crate::candles::tf_index::{
-    CANDLE_SESSION_OPEN_SECS_OF_DAY_IST, MARKET_CLOSE_SECS_OF_DAY_IST, fold_clock_ist_secs,
+    CANDLE_SESSION_OPEN_SECS_OF_DAY_IST, MARKET_CLOSE_SECS_OF_DAY_IST,
+    MCX_CANDLE_SESSION_OPEN_SECS_OF_DAY_IST, fold_clock_ist_secs,
 };
 use crate::candles::{BufferOutcome, BufferedSeal, LiveCandleState, SealRing, TF_COUNT, TfIndex};
 
@@ -198,17 +200,17 @@ const AUCTION_VOLUME_UNKNOWN: u64 = u64::MAX;
 /// before this one; it is why only the day's first session bucket is ever
 /// given more than the seed, and a later bucket (whose start may come after
 /// a lost trade) never is.
-/// - derivative segments: `Some(0)`; they have no pre-open session since
-///   futures left the subscription (2026-09-18).
+/// - derivative and MCX commodity segments: `Some(0)`; NSE/BSE F&O (09:15 open)
+///   and MCX_COMM (09:00 open) have no pre-open auction, so the first session
+///   bucket owns the full opening cumulative volume.
 /// - equity segments: `Some(0)` when `include_auction`; otherwise the auction
 ///   volume read from a live pre-open trade packet, and `None` when no such
 ///   packet was received. "Not traded" is never inferred from a proof here:
 ///   a reader that stalled can take a proof after the match while the
 ///   match packet itself was lost (review 2026-10-01), and the auction would
 ///   then land in the bar this choice keeps it out of.
-/// - every other segment: `None`. Indices carry no volume, and currency and
-///   commodity trade from 09:00, so their cumulative at the first trade can
-///   hold trades from before the first bucket.
+/// - every other segment: `None`. Indices carry no volume, and currency trades
+///   from 09:00 on a separate grid.
 ///
 /// O(1), no allocation, no panic on any input.
 #[must_use]
@@ -217,7 +219,10 @@ fn first_session_bucket_baseline(
     include_auction: bool,
     auction_volume: u64,
 ) -> Option<u64> {
-    if segment_code == EXCHANGE_SEGMENT_NSE_FNO || segment_code == EXCHANGE_SEGMENT_BSE_FNO {
+    if segment_code == EXCHANGE_SEGMENT_NSE_FNO
+        || segment_code == EXCHANGE_SEGMENT_BSE_FNO
+        || segment_code == EXCHANGE_SEGMENT_MCX_COMM
+    {
         return Some(0);
     }
     if segment_code != EXCHANGE_SEGMENT_NSE_EQ && segment_code != EXCHANGE_SEGMENT_BSE_EQ {
@@ -243,14 +248,13 @@ pub const UNTRADED_PROOF_SLOT_RESERVE_DIVISOR: usize = 20;
 /// - `proof != 0` (0 is "no proof") and both on the same IST day;
 /// - the trade is at most [`UNTRADED_PROOF_MAX_SKEW_SECS`] before the proof;
 /// - the trade is within [`UNTRADED_PROOF_MAX_AGE_SECS`] of the proof, where a
-///   proof before the 09:15 open counts as taken AT the open when nothing can
-///   trade between the two: always for a derivative segment (no pre-open
-///   session since futures left the subscription on 2026-09-18; keyed on the
-///   segment code, so if futures ever return to the subscription this must
-///   key on the instrument type instead), for an equity segment only for a
-///   proof taken once the pre-open auction has matched (09:12 plus the skew
-///   limit), and never for any other segment (currency and commodity trade
-///   from 09:00).
+///   proof before the segment's open counts as taken AT the open when nothing
+///   can trade between the two: always for NSE/BSE derivative segments (09:15
+///   open, no pre-open session since futures left the subscription on
+///   2026-09-18) and for `EXCHANGE_SEGMENT_MCX_COMM` (09:00 open, no pre-open
+///   auction — RT1-#2), for an equity segment only for a proof taken once the
+///   pre-open auction has matched (09:12 plus the skew limit), and never for
+///   any other segment (e.g. currency).
 ///
 /// O(1), no allocation, no panic on any input.
 #[must_use]
@@ -262,14 +266,21 @@ pub fn untraded_proof_holds(proof: u32, trade: u32, segment_code: u8) -> bool {
         return proof - trade <= UNTRADED_PROOF_MAX_SKEW_SECS;
     }
     let day_start = trade - trade % 86_400;
-    let open = day_start.saturating_add(crate::candles::tf_index::MARKET_OPEN_SECS_OF_DAY_IST);
-    // Named segments only (review 2026-10-01): currency and commodity trade
-    // from 09:00, so a proof there is never extended to the 09:15 open.
+    let is_mcx = segment_code == EXCHANGE_SEGMENT_MCX_COMM;
+    let open = day_start.saturating_add(if is_mcx {
+        MCX_CANDLE_SESSION_OPEN_SECS_OF_DAY_IST
+    } else {
+        crate::candles::tf_index::MARKET_OPEN_SECS_OF_DAY_IST
+    });
+    // Named segments only (review 2026-10-01 + RT1-#2): NSE/BSE F&O open at
+    // 09:15 and MCX_COMM opens at 09:00 with no pre-open auction; currency
+    // remains excluded.
     let is_derivative =
         segment_code == EXCHANGE_SEGMENT_NSE_FNO || segment_code == EXCHANGE_SEGMENT_BSE_FNO;
     let is_equity =
         segment_code == EXCHANGE_SEGMENT_NSE_EQ || segment_code == EXCHANGE_SEGMENT_BSE_EQ;
     let no_trade_until_open = is_derivative
+        || is_mcx
         || (is_equity
             && proof
                 >= day_start.saturating_add(
@@ -2068,19 +2079,29 @@ impl MultiTfAggregator {
             // pre-TVW3 WAL frame), and it independently catches out-of-order
             // arrivals inside a single day.
             if fold_day < receipt_day {
-                crate::candles::fold_counters::fold_counters()
-                    .tick_refused_stale_trading_day
-                    .increment(1);
-                // Audit PR58: an earlier-day last trade proves no trade yet today.
-                self.record_untraded_proof(
-                    (feed, tick.security_id, tick.exchange_segment_code),
-                    tick.received_at_nanos,
-                );
-                return ConsumeStats {
-                    stale_trading_day: true,
-                    receipt_day_mismatch: true,
-                    ..ConsumeStats::default()
-                };
+                // RT1-#4b: a late-delivered winter MCX trade (e.g. 23:54:59 D
+                // arriving at 00:00:05 D+1) crosses midnight in receipt time
+                // within the bounded arrival grace and must still fold into
+                // day D's MCX candles instead of dropping as stale_trading_day.
+                let mcx_midnight_grace = tick.exchange_segment_code == EXCHANGE_SEGMENT_MCX_COMM
+                    && receipt_day == fold_day + 1
+                    && receipt_ist_secs.saturating_sub(i64::from(fold_secs))
+                        <= i64::from(MCX_ARRIVAL_GRACE_SECS + ARRIVAL_GRACE_TAIL_SECS);
+                if !mcx_midnight_grace {
+                    crate::candles::fold_counters::fold_counters()
+                        .tick_refused_stale_trading_day
+                        .increment(1);
+                    // Audit PR58: an earlier-day last trade proves no trade yet today.
+                    self.record_untraded_proof(
+                        (feed, tick.security_id, tick.exchange_segment_code),
+                        tick.received_at_nanos,
+                    );
+                    return ConsumeStats {
+                        stale_trading_day: true,
+                        receipt_day_mismatch: true,
+                        ..ConsumeStats::default()
+                    };
+                }
             }
             // FUTURE TRADE TIME on the RECEIPT day — added 2026-10-02 (audit
             // follow-up to R2). The two arms above judge only the DAY, so a
@@ -2176,66 +2197,70 @@ impl MultiTfAggregator {
         // on one clock and bucketing on the other admits a tick the grid then
         // has nowhere to put, and refuses one it does.
         let secs_of_day = fold_secs % 86_400;
+        let ist_day = fold_secs / SECS_PER_DAY;
         // The explicit comparison is the same two integer compares as
         // `Range::contains`, written out so the O(1) pre-commit scanner does
         // not read `.contains(` as a Vec scan.
         // APPROVED: lint suppressed for the scanner reason directly above; no behaviour silenced.
         #[allow(clippy::manual_range_contains)]
-        // 2026-08-28: the fold window opens at 09:00, not 09:15. The NSE
-        // pre-open call auction (09:00-09:12) is where the day's opening price
-        // is actually discovered, and until this gate moved, every tick of it
-        // was refused here as `out_of_session` - so the equilibrium print that
-        // BECOMES the 09:15 open was never folded into any candle. The comment
-        // above ("a pre-open tick that slipped past this gate would CORRUPT the
-        // 09:15 candle") described the OLD grid, which clamped everything
-        // earlier into the 09:15 bucket; the grid now has real buckets to put
-        // those ticks in, so admitting them forms pre-open candles instead of
-        // corrupting anything.
-        let out_of_session = (secs_of_day < CANDLE_SESSION_OPEN_SECS_OF_DAY_IST
-            || secs_of_day >= MARKET_CLOSE_SECS_OF_DAY_IST)
-            // MUHURAT (audit L3 + Wave-12 + Wave-28 B-5): check configured
-            // per-date Muhurat window first (handles non-18:00 sessions such
-            // as 14:05-15:40 or 17:00-18:00), then fall back to the historical
-            // [18:00, 19:30) window when `muhurat_override` or `row_day_had_muhurat`
-            // is active. O(1), zero-alloc, evaluated only when regular hours refused.
-            && !({
-                if self.muhurat_override == Some(false) {
-                    false
-                } else {
-                    let day_start_secs =
-                        i64::from(fold_secs / SECS_PER_DAY) * i64::from(SECS_PER_DAY);
-                    let configured_window = chrono::DateTime::from_timestamp(day_start_secs, 0)
-                        .and_then(|dt| {
-                            tickvault_common::market_hours::installed_muhurat_session_secs(
-                                dt.date_naive(),
-                            )
-                        });
-                    if let Some((start, end)) = configured_window {
-                        secs_of_day >= start && secs_of_day < end
+        let out_of_session = if tick.exchange_segment_code == EXCHANGE_SEGMENT_MCX_COMM {
+            // Wave 47 Choice B + RT1-#7: cached O(1) atomic lookup for MCX close
+            // ([09:00, 23:30) IST summer / [09:00, 23:55) IST winter).
+            let mcx_close = tickvault_common::session_window::mcx_close_secs_for_ist_day(ist_day);
+            secs_of_day < MCX_CANDLE_SESSION_OPEN_SECS_OF_DAY_IST || secs_of_day >= mcx_close
+        } else {
+            // 2026-08-28: the fold window opens at 09:00, not 09:15. The NSE
+            // pre-open call auction (09:00-09:12) is where the day's opening price
+            // is actually discovered, and until this gate moved, every tick of it
+            // was refused here as `out_of_session` - so the equilibrium print that
+            // BECOMES the 09:15 open was never folded into any candle. The comment
+            // above ("a pre-open tick that slipped past this gate would CORRUPT the
+            // 09:15 candle") described the OLD grid, which clamped everything
+            // earlier into the 09:15 bucket; the grid now has real buckets to put
+            // those ticks in, so admitting them forms pre-open candles instead of
+            // corrupting anything.
+            let regular_out = (secs_of_day < CANDLE_SESSION_OPEN_SECS_OF_DAY_IST
+                || secs_of_day >= MARKET_CLOSE_SECS_OF_DAY_IST)
+                // MUHURAT (audit L3 + Wave-12 + Wave-28 B-5): check configured
+                // per-date Muhurat window first (handles non-18:00 sessions such
+                // as 14:05-15:40 or 17:00-18:00), then fall back to the historical
+                // [18:00, 19:30) window when `muhurat_override` or `row_day_had_muhurat`
+                // is active. O(1), zero-alloc, evaluated only when regular hours refused.
+                && !({
+                    if self.muhurat_override == Some(false) {
+                        false
                     } else {
-                        secs_of_day >= MUHURAT_PERSIST_START_SECS_OF_DAY_IST
-                            && secs_of_day < MUHURAT_PERSIST_END_SECS_OF_DAY_IST
-                            && self.muhurat_override.unwrap_or_else(|| {
-                                tickvault_common::session_window::row_day_had_muhurat(
-                                    i64::from(fold_secs).saturating_mul(1_000_000_000),
+                        let day_start_secs = i64::from(ist_day) * i64::from(SECS_PER_DAY);
+                        let configured_window = chrono::DateTime::from_timestamp(day_start_secs, 0)
+                            .and_then(|dt| {
+                                tickvault_common::market_hours::installed_muhurat_session_secs(
+                                    dt.date_naive(),
                                 )
-                            })
+                            });
+                        if let Some((start, end)) = configured_window {
+                            secs_of_day >= start && secs_of_day < end
+                        } else {
+                            secs_of_day >= MUHURAT_PERSIST_START_SECS_OF_DAY_IST
+                                && secs_of_day < MUHURAT_PERSIST_END_SECS_OF_DAY_IST
+                                && self.muhurat_override.unwrap_or_else(|| {
+                                    tickvault_common::session_window::row_day_had_muhurat(
+                                        i64::from(fold_secs).saturating_mul(1_000_000_000),
+                                    )
+                                })
+                        }
                     }
-                }
-            });
-        // A special day away from the ordinary hours: its own session alone
-        // (owner, 2026-12-25, scope lock row 15), never before 09:15. The raw
-        // row and the frame log keep a trade refused here.
-        let ist_day = fold_secs / SECS_PER_DAY;
-        let own = tickvault_common::market_hours::own_session_on_ist_day(ist_day);
-        let pause = tickvault_common::market_hours::own_session_break_on_ist_day(ist_day);
-        // APPROVED: explicit comparison avoids `.contains()` O(1) scanner false positive.
-        #[allow(clippy::manual_range_contains)]
-        let out_of_session = own.map_or(out_of_session, |(start, end)| {
-            secs_of_day < start.max(CANDLE_SESSION_OPEN_SECS_OF_DAY_IST)
-                || secs_of_day >= end
-                || pause.is_some_and(|(from, to)| secs_of_day >= from && secs_of_day < to)
-        });
+                });
+            // A special day away from the ordinary hours: its own session alone
+            // (owner, 2026-12-25, scope lock row 15), never before 09:15. The raw
+            // row and the frame log keep a trade refused here.
+            let own = tickvault_common::market_hours::own_session_on_ist_day(ist_day);
+            let pause = tickvault_common::market_hours::own_session_break_on_ist_day(ist_day);
+            own.map_or(regular_out, |(start, end)| {
+                secs_of_day < start.max(CANDLE_SESSION_OPEN_SECS_OF_DAY_IST)
+                    || secs_of_day >= end
+                    || pause.is_some_and(|(from, to)| secs_of_day >= from && secs_of_day < to)
+            })
+        };
         if out_of_session {
             // A stock's official close on a post-close trade (owner,
             // 2026-12-24) ends its last bars; see `official_close`.
@@ -2442,10 +2467,13 @@ impl MultiTfAggregator {
         // seeding tick only.
         if seeded_now
             && !replay_mode
-            && capture_is_mid_session(live_from, fold_secs)
+            && capture_is_mid_session(live_from, fold_secs, tick.exchange_segment_code)
             && let Some(receipt) = receipt_ist_secs(tick.received_at_nanos)
         {
-            let open_sod = effective_candle_session_open_secs_of_day(fold_secs);
+            let open_sod = effective_candle_session_open_secs_for_segment(
+                fold_secs,
+                tick.exchange_segment_code,
+            );
             let session_open = fold_secs - fold_secs % SECS_PER_DAY + open_sod;
             let captured = receipt.max(fold_secs).max(session_open.saturating_add(1));
             slot.handover_listen_secs = slot.handover_listen_secs.max(captured);
@@ -2517,7 +2545,7 @@ impl MultiTfAggregator {
         if seeded_now
             && !replay_mode
             && !gap_now
-            && !capture_is_mid_session(live_from, fold_secs)
+            && !capture_is_mid_session(live_from, fold_secs, tick.exchange_segment_code)
             && let Some(base) = first_session_bucket_baseline(
                 tick.exchange_segment_code,
                 self.first_bar_includes_auction,
@@ -2527,7 +2555,11 @@ impl MultiTfAggregator {
         {
             first_base = base;
             for tf in TfIndex::ALL {
-                if is_days_first_session_bucket(tf, tf.bucket_start(fold_secs)) {
+                if is_days_first_session_bucket_for_segment(
+                    tf,
+                    tf.bucket_start_for_segment(fold_secs, tick.exchange_segment_code),
+                    tick.exchange_segment_code,
+                ) {
                     first_bucket_mask |= replay_tf_bit(tf);
                 }
             }
@@ -2822,11 +2854,12 @@ impl MultiTfAggregator {
             } else {
                 live_from.max(slot.handover_listen_secs)
             };
-            let unabsorbed = slot.cell.rebase_open_buckets_after_gap(
+            let unabsorbed = slot.cell.rebase_open_buckets_after_gap_for_segment(
                 cumulative_volume,
                 fold_secs,
                 last_counted_secs,
                 span_ends_by,
+                key.2,
             );
             slot.replay_open_partial |= unabsorbed;
             slot.replay_handover_kept &= !unabsorbed;
@@ -2844,7 +2877,7 @@ impl MultiTfAggregator {
         if late_bound != 0 {
             for tf in TfIndex::ALL {
                 if slot.open_bucket_may_be_closed_live(tf, late_bound, catch_up_margin)
-                    && !slot.cell.would_seal(tf, fold_secs)
+                    && !slot.cell.would_seal_for_segment(tf, fold_secs, key.2)
                 {
                     let bit = replay_tf_bit(tf);
                     slot.replay_open_partial |= bit;
@@ -2867,7 +2900,7 @@ impl MultiTfAggregator {
             // after it: release it now, before the seal replaces it.
             if any_held
                 && slot.replay_held & replay_tf_bit(tf) != 0
-                && slot.cell.would_seal(tf, fold_secs)
+                && slot.cell.would_seal_for_segment(tf, fold_secs, key.2)
             {
                 match release_held(slot, tf, live_from, &mut on_seal) {
                     Released::Emitted => stats.sealed_count = stats.sealed_count.saturating_add(1),
@@ -2919,6 +2952,7 @@ impl MultiTfAggregator {
                     let before = started_before_capture(
                         sealed_state.bucket_start_ist_secs,
                         slot.capture_from(live_from),
+                        key.2,
                     );
                     if slot.roll_replay_bits(tf, next_bucket_partial, replay_mode, before) {
                         stats.replay_partial_suppressed =
@@ -2943,6 +2977,7 @@ impl MultiTfAggregator {
                     let before = started_before_capture(
                         amended_state.bucket_start_ist_secs,
                         slot.capture_from(live_from),
+                        key.2,
                     );
                     if slot.sealed_is_suppressed(tf, replay_mode, before) {
                         stats.replay_partial_suppressed =
@@ -3169,10 +3204,36 @@ impl MultiTfAggregator {
     /// `TF_COUNT` was 24 — understating the real cost by ~14% — because a
     /// number copied into a doc comment has no way to stay true when the
     /// constant beside it moves. Cite the symbol; let it move on its own.
-    pub fn force_seal_all<F>(&mut self, mut on_seal: F) -> usize
+    pub fn force_seal_all<F>(&mut self, on_seal: F) -> usize
     where
         F: FnMut(Feed, u64, u8, TfIndex, LiveCandleState),
     {
+        self.force_seal_for_segments(true, true, on_seal)
+    }
+
+    /// Segment-scoped counterpart of [`Self::force_seal_all`] (RT1-#1 / RT3-C1):
+    /// force-seals and resets only slots whose segment matches the requested
+    /// flags (`EXCHANGE_SEGMENT_MCX_COMM` when `seal_mcx`, all other segments
+    /// when `seal_non_mcx`).
+    ///
+    /// Lets the 16:45 IST NSE/BSE day-close seal finish NSE/BSE bars without
+    /// clobbering live MCX open buckets or cumulative volume baselines, while
+    /// the post-MCX close (`seal_mcx = true`) finishes and resets MCX cleanly.
+    ///
+    /// # Complexity
+    /// O(N × [`TF_COUNT`]) where N is the number of allocated slots. COLD path.
+    pub fn force_seal_for_segments<F>(
+        &mut self,
+        seal_non_mcx: bool,
+        seal_mcx: bool,
+        mut on_seal: F,
+    ) -> usize
+    where
+        F: FnMut(Feed, u64, u8, TfIndex, LiveCandleState),
+    {
+        if !seal_non_mcx && !seal_mcx {
+            return 0;
+        }
         let mut emitted = 0_usize;
         let replay_mode = self.replay_mode;
         let gap_epoch = self.replay_gap_epoch;
@@ -3182,11 +3243,22 @@ impl MultiTfAggregator {
         // A hand-over's capture start is confirmed on its own day or not at
         // all: left pending across the close, the next day's first frame
         // would move it into that day and withhold every first bar of the
-        // quiet instruments (review round 20).
-        self.capture_start_provisional = false;
+        // quiet instruments (review round 20). Only clear when the full
+        // trading day closes (`seal_mcx`).
+        if seal_mcx {
+            self.capture_start_provisional = false;
+        }
         for slot in &mut self.slots {
-            slot.sync_replay_gap(gap_epoch);
             let (feed, sid, seg) = slot.key;
+            let should_seal = if seg == EXCHANGE_SEGMENT_MCX_COMM {
+                seal_mcx
+            } else {
+                seal_non_mcx
+            };
+            if !should_seal {
+                continue;
+            }
+            slot.sync_replay_gap(gap_epoch);
             for tf in TfIndex::ALL {
                 // With no bucket open, `force_seal` can still return the LAST
                 // SEALED bar amended with a settled carry; that bar is judged
@@ -3209,6 +3281,7 @@ impl MultiTfAggregator {
                     let before = started_before_capture(
                         state.bucket_start_ist_secs,
                         slot.capture_from(live_from),
+                        seg,
                     );
                     let suppress = if nothing_open {
                         slot.sealed_is_suppressed(tf, replay_mode, before)
@@ -3309,7 +3382,9 @@ impl MultiTfAggregator {
             // with `last_cumulative: 0`; a schedule change would have made it
             // live, silently, with no counter moving.
         }
-        self.exhausted_logged = false;
+        if seal_mcx {
+            self.exhausted_logged = false;
+        }
         emitted
     }
 
@@ -3436,6 +3511,37 @@ impl MultiTfAggregator {
         cutoff_secs: u32,
         from_slot: usize,
         max_slots: usize,
+        on_seal: F,
+    ) -> (usize, usize)
+    where
+        F: FnMut(Feed, u64, u8, TfIndex, LiveCandleState),
+    {
+        self.catch_up_seal_slots_for_segments(
+            cutoff_secs,
+            cutoff_secs,
+            from_slot,
+            max_slots,
+            on_seal,
+        )
+    }
+
+    /// Segment-scoped counterpart of [`Self::catch_up_seal_slots`] (RT1-#1 / RT3-C1):
+    /// applies `cutoff_mcx_secs` to `EXCHANGE_SEGMENT_MCX_COMM` slots and
+    /// `cutoff_non_mcx_secs` to all other segments, skipping any slot whose
+    /// selected cutoff is `0`.
+    ///
+    /// Allows the 16:45 IST NSE/BSE catch-up sweep to seal NSE/BSE bars while
+    /// sparing live MCX buckets (`cutoff_mcx_secs = 0`), and the post-MCX sweep
+    /// to seal MCX cleanly (`cutoff_mcx_secs = day + 24:00`).
+    ///
+    /// # Complexity
+    /// O(`max_slots` × [`TF_COUNT`]) per call.
+    pub fn catch_up_seal_slots_for_segments<F>(
+        &mut self,
+        cutoff_non_mcx_secs: u32,
+        cutoff_mcx_secs: u32,
+        from_slot: usize,
+        max_slots: usize,
         mut on_seal: F,
     ) -> (usize, usize)
     where
@@ -3452,8 +3558,16 @@ impl MultiTfAggregator {
         let last_frame = self.replay_last_frame_secs;
         if let Some(range) = self.slots.get_mut(start..end) {
             for slot in range {
-                slot.sync_replay_gap(gap_epoch);
                 let (feed, sid, seg) = slot.key;
+                let cutoff_secs = if seg == EXCHANGE_SEGMENT_MCX_COMM {
+                    cutoff_mcx_secs
+                } else {
+                    cutoff_non_mcx_secs
+                };
+                if cutoff_secs == 0 {
+                    continue;
+                }
+                slot.sync_replay_gap(gap_epoch);
                 for tf in TfIndex::ALL {
                     if slot.replay_held & replay_tf_bit(tf) != 0
                         && slot.cell.would_catch_up_seal(tf, cutoff_secs)
@@ -3474,6 +3588,7 @@ impl MultiTfAggregator {
                         let before = started_before_capture(
                             state.bucket_start_ist_secs,
                             slot.capture_from(live_from),
+                            seg,
                         );
                         if slot.take_open_partial(tf, replay_mode, before) {
                             count_replay_partial_suppressed();
@@ -4034,7 +4149,11 @@ where
     let Some(bar) = slot.cell.last_sealed_snapshot(tf) else {
         return Released::Nothing;
     };
-    let before = started_before_capture(bar.bucket_start_ist_secs, slot.capture_from(live_from));
+    let before = started_before_capture(
+        bar.bucket_start_ist_secs,
+        slot.capture_from(live_from),
+        slot.key.2,
+    );
     if slot.sealed_is_suppressed(tf, true, before) {
         count_replay_partial_suppressed();
         return Released::Suppressed;
@@ -4044,8 +4163,6 @@ where
     Released::Emitted
 }
 
-#[cfg(test)]
-use crate::candles::aggregator_cell::effective_candle_session_open_secs_with;
 /// `true` when a bucket starting at `bucket_start` STARTED at or before
 /// `captured_from`, the instant an instrument was known to be captured (0 =
 /// not set), and packets could already have arrived by then: part of the
@@ -4064,26 +4181,30 @@ use crate::candles::aggregator_cell::effective_candle_session_open_secs_with;
 /// 09:00, and a boot at 09:05 would then write a first bar without them.
 /// O(1).
 use crate::candles::aggregator_cell::{
-    PRE_OPEN_DIAL_WINDOW_SECS, effective_candle_session_open_secs_of_day,
+    PRE_OPEN_DIAL_WINDOW_SECS, effective_candle_session_open_secs_for_segment,
+};
+#[cfg(test)]
+use crate::candles::aggregator_cell::{
+    effective_candle_session_open_secs_with, is_days_first_session_bucket,
 };
 
 #[inline]
-fn started_before_capture(bucket_start: u32, captured_from: u32) -> bool {
+fn started_before_capture(bucket_start: u32, captured_from: u32, segment_code: u8) -> bool {
     if captured_from == 0 || bucket_start > captured_from {
         return false;
     }
-    let open_sod = effective_candle_session_open_secs_of_day(captured_from);
+    let open_sod = effective_candle_session_open_secs_for_segment(captured_from, segment_code);
     captured_from % SECS_PER_DAY > open_sod
 }
 
 /// `true` when this process may have begun LISTENING after the session open
-/// on the same IST day as `fold_secs` (09:00 on regular days, or the Muhurat
-/// session open on a Muhurat date): a restart when packets may have arrived
-/// while nobody listened. `false` for an earlier boot, such as the scheduled
-/// pre-open start, and for a later day. O(1).
+/// on the same IST day as `fold_secs` (09:00 on MCX, 09:15 on regular NSE/BSE
+/// days, or the Muhurat session open on a Muhurat date): a restart when
+/// packets may have arrived while nobody listened. `false` for an earlier
+/// boot, such as the scheduled pre-open start, and for a later day. O(1).
 #[inline]
-fn capture_is_mid_session(live_from: u32, fold_secs: u32) -> bool {
-    let open_sod = effective_candle_session_open_secs_of_day(fold_secs);
+fn capture_is_mid_session(live_from: u32, fold_secs: u32, segment_code: u8) -> bool {
+    let open_sod = effective_candle_session_open_secs_for_segment(fold_secs, segment_code);
     live_from != 0
         && live_from / SECS_PER_DAY == fold_secs / SECS_PER_DAY
         && live_from % SECS_PER_DAY > open_sod.saturating_sub(PRE_OPEN_DIAL_WINDOW_SECS)
@@ -8808,8 +8929,12 @@ mod tests {
         let unknown = AUCTION_VOLUME_UNKNOWN;
         for include in [false, true] {
             for auction in [unknown, 0, 50_000, u64::MAX - 1] {
-                // Derivatives have no pre-open session: always the whole day.
-                for seg in [EXCHANGE_SEGMENT_NSE_FNO, EXCHANGE_SEGMENT_BSE_FNO] {
+                // Derivatives and MCX commodities have no pre-open auction: always the whole day.
+                for seg in [
+                    EXCHANGE_SEGMENT_NSE_FNO,
+                    EXCHANGE_SEGMENT_BSE_FNO,
+                    EXCHANGE_SEGMENT_MCX_COMM,
+                ] {
                     assert_eq!(
                         first_session_bucket_baseline(seg, include, auction),
                         Some(0)
@@ -8825,7 +8950,7 @@ mod tests {
                     };
                     assert_eq!(first_session_bucket_baseline(seg, include, auction), want);
                 }
-                for seg in [0_u8, 3, 5, 7, 6, 9, u8::MAX] {
+                for seg in [0_u8, 3, 7, 6, 9, u8::MAX] {
                     assert_eq!(first_session_bucket_baseline(seg, include, auction), None);
                 }
             }
@@ -12893,6 +13018,609 @@ mod out_of_band_timestamp_tests {
             stats.stale_trading_day,
             "seeded watermark must refuse prior-day ticks as stale_trading_day"
         );
+    }
+
+    fn wave47_ist_day_base(year: i32, month: u32, day: u32) -> u32 {
+        let ts = chrono::NaiveDate::from_ymd_opt(year, month, day)
+            .expect("valid date")
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight")
+            .and_utc()
+            .timestamp();
+        u32::try_from(ts).expect("ist day fits u32")
+    }
+
+    #[test]
+    fn test_wave47_mcx_0900_bar_and_nse_0915_isolation() {
+        let day = wave47_ist_day_base(2026, 6, 15);
+        let mcx_open = day + MCX_CANDLE_SESSION_OPEN_SECS_OF_DAY_IST; // 09:00:00 IST
+        let nse_open = day + CANDLE_SESSION_OPEN_SECS_OF_DAY_IST; // 09:15:00 IST
+        let mut agg = MultiTfAggregator::new(FeedStrategy::DEFAULT);
+
+        // Pre-open 08:59:59 is refused for MCX.
+        let pre = tick(
+            400_001,
+            EXCHANGE_SEGMENT_MCX_COMM,
+            mcx_open - 1,
+            75_000.0,
+            1,
+        );
+        assert!(
+            agg.consume_tick(Feed::Dhan, &pre, None, ignore_seal)
+                .out_of_session
+        );
+
+        // 09:00:00 is refused for NSE (09:15 open untouched), accepted for MCX.
+        let nse_early = tick(2_885, EXCHANGE_SEGMENT_NSE_EQ, mcx_open, 2_500.0, 10);
+        assert!(
+            agg.consume_tick(Feed::Dhan, &nse_early, None, ignore_seal)
+                .out_of_session,
+            "NSE must still reject 09:00:00 IST"
+        );
+
+        let mcx_0900 = tick(400_001, EXCHANGE_SEGMENT_MCX_COMM, mcx_open, 75_010.0, 10);
+        assert!(
+            !agg.consume_tick(Feed::Dhan, &mcx_0900, None, ignore_seal)
+                .out_of_session,
+            "MCX must fold 09:00:00 IST"
+        );
+        assert_eq!(
+            agg.snapshot(Feed::Dhan, 400_001, EXCHANGE_SEGMENT_MCX_COMM, TfIndex::M1)
+                .expect("mcx m1 open")
+                .bucket_start_ist_secs,
+            mcx_open
+        );
+        assert_eq!(
+            agg.snapshot(Feed::Dhan, 400_001, EXCHANGE_SEGMENT_MCX_COMM, TfIndex::M60)
+                .expect("mcx m60 open")
+                .bucket_start_ist_secs,
+            mcx_open
+        );
+
+        // 09:01:00 seals the 09:00 M1 bar; 10:00:00 seals the 09:00 M60 bar.
+        let mut sealed = Vec::new();
+        let mcx_0901 = tick(
+            400_001,
+            EXCHANGE_SEGMENT_MCX_COMM,
+            mcx_open + 60,
+            75_020.0,
+            20,
+        );
+        let _ = agg.consume_tick(Feed::Dhan, &mcx_0901, None, |_, _, _, tf, st| {
+            sealed.push((tf, st.bucket_start_ist_secs));
+        });
+        assert!(
+            sealed
+                .iter()
+                .any(|&(tf, start)| tf == TfIndex::M1 && start == mcx_open),
+            "MCX 09:00 M1 bar must seal at 09:01"
+        );
+
+        let nse_0915 = tick(2_885, EXCHANGE_SEGMENT_NSE_EQ, nse_open, 2_510.0, 50);
+        assert!(
+            !agg.consume_tick(Feed::Dhan, &nse_0915, None, ignore_seal)
+                .out_of_session
+        );
+        assert_eq!(
+            agg.snapshot(Feed::Dhan, 2_885, EXCHANGE_SEGMENT_NSE_EQ, TfIndex::M60)
+                .expect("nse m60 open")
+                .bucket_start_ist_secs,
+            nse_open,
+            "NSE M60 must stay anchored at 09:15 IST"
+        );
+
+        sealed.clear();
+        let mcx_1000 = tick(
+            400_001,
+            EXCHANGE_SEGMENT_MCX_COMM,
+            mcx_open + 3_600,
+            75_050.0,
+            40,
+        );
+        let _ = agg.consume_tick(Feed::Dhan, &mcx_1000, None, |_, _, _, tf, st| {
+            sealed.push((tf, st.bucket_start_ist_secs));
+        });
+        assert!(
+            sealed
+                .iter()
+                .any(|&(tf, start)| tf == TfIndex::M60 && start == mcx_open),
+            "MCX 09:00 M60 bar must seal at 10:00"
+        );
+    }
+
+    #[test]
+    fn test_wave47_mcx_1530_continuity_and_nse_close_isolation() {
+        let day = wave47_ist_day_base(2026, 6, 15);
+        let mut agg = MultiTfAggregator::new(FeedStrategy::DEFAULT);
+        let t_1500 = day + 15 * 3_600;
+        let t_1529 = day + 15 * 3_600 + 29 * 60;
+        let t_1530 = day + 15 * 3_600 + 30 * 60;
+        let t_1545 = day + MARKET_CLOSE_SECS_OF_DAY_IST; // 15:45:00 IST
+        let t_1600 = day + 16 * 3_600;
+
+        // MCX folds continuously through 15:00 -> 15:29 -> 15:30 -> 15:45 -> 16:00.
+        for (ts, price, vol) in [
+            (t_1529 + 30, 6_500.0, 100),
+            (t_1530 + 5, 6_510.0, 150),
+            (t_1545, 6_520.0, 200),
+        ] {
+            let t = tick(400_002, EXCHANGE_SEGMENT_MCX_COMM, ts, price, vol);
+            assert!(
+                !agg.consume_tick(Feed::Dhan, &t, None, ignore_seal)
+                    .out_of_session,
+                "MCX must remain open across {ts}"
+            );
+        }
+        assert_eq!(
+            agg.snapshot(Feed::Dhan, 400_002, EXCHANGE_SEGMENT_MCX_COMM, TfIndex::M60)
+                .expect("mcx m60 open")
+                .bucket_start_ist_secs,
+            t_1500,
+            "MCX 15:00 M60 bar must stay open across 15:30 and 15:45"
+        );
+
+        let mut sealed = Vec::new();
+        let mcx_1600 = tick(400_002, EXCHANGE_SEGMENT_MCX_COMM, t_1600, 6_530.0, 250);
+        let _ = agg.consume_tick(Feed::Dhan, &mcx_1600, None, |_, _, _, tf, st| {
+            sealed.push((tf, st.bucket_start_ist_secs));
+        });
+        assert!(
+            sealed
+                .iter()
+                .any(|&(tf, start)| tf == TfIndex::M60 && start == t_1500),
+            "MCX 15:00 M60 bar must seal cleanly at 16:00"
+        );
+
+        // NSE still stops at 15:45:00 IST (15:44:59 admitted, 15:45:00 refused).
+        let mut nse_agg = MultiTfAggregator::new(FeedStrategy::DEFAULT);
+        let nse_ok = tick(2_885, EXCHANGE_SEGMENT_NSE_EQ, t_1545 - 1, 2_500.0, 10);
+        let nse_closed = tick(2_885, EXCHANGE_SEGMENT_NSE_EQ, t_1545, 2_500.0, 10);
+        assert!(
+            !nse_agg
+                .consume_tick(Feed::Dhan, &nse_ok, None, ignore_seal)
+                .out_of_session
+        );
+        assert!(
+            nse_agg
+                .consume_tick(Feed::Dhan, &nse_closed, None, ignore_seal)
+                .out_of_session,
+            "NSE must still close at 15:45:00 IST"
+        );
+    }
+
+    #[test]
+    fn test_wave47_mcx_2330_summer_close() {
+        use tickvault_common::constants::{
+            MCX_CLOSE_SUMMER_SECS_OF_DAY_IST, MCX_CLOSE_WINTER_SECS_OF_DAY_IST,
+        };
+        let day = wave47_ist_day_base(2026, 6, 15); // US DST summer -> 23:30 IST
+        let close = day + MCX_CLOSE_SUMMER_SECS_OF_DAY_IST;
+        let mut agg = MultiTfAggregator::new(FeedStrategy::DEFAULT);
+
+        let last_ok = tick(400_003, EXCHANGE_SEGMENT_MCX_COMM, close - 1, 80_100.0, 500);
+        assert!(
+            !agg.consume_tick(Feed::Dhan, &last_ok, None, ignore_seal)
+                .out_of_session,
+            "MCX summer 23:29:59 IST must fold"
+        );
+        assert_eq!(
+            agg.snapshot(Feed::Dhan, 400_003, EXCHANGE_SEGMENT_MCX_COMM, TfIndex::M1)
+                .expect("23:29 m1 open")
+                .bucket_start_ist_secs,
+            close - 60
+        );
+
+        let at_close = tick(400_003, EXCHANGE_SEGMENT_MCX_COMM, close, 80_110.0, 510);
+        assert!(
+            agg.consume_tick(Feed::Dhan, &at_close, None, ignore_seal)
+                .out_of_session,
+            "MCX summer 23:30:00 IST must be refused as out_of_session"
+        );
+        let winter_tail = tick(
+            400_003,
+            EXCHANGE_SEGMENT_MCX_COMM,
+            day + MCX_CLOSE_WINTER_SECS_OF_DAY_IST - 1,
+            80_120.0,
+            520,
+        );
+        assert!(
+            agg.consume_tick(Feed::Dhan, &winter_tail, None, ignore_seal)
+                .out_of_session,
+            "MCX summer 23:54:59 IST must be refused as out_of_session"
+        );
+    }
+
+    #[test]
+    fn test_wave47_mcx_2355_winter_close() {
+        use tickvault_common::constants::{
+            MCX_CLOSE_SUMMER_SECS_OF_DAY_IST, MCX_CLOSE_WINTER_SECS_OF_DAY_IST,
+        };
+        let day = wave47_ist_day_base(2026, 12, 15); // US DST winter -> 23:55 IST
+        let summer_close = day + MCX_CLOSE_SUMMER_SECS_OF_DAY_IST;
+        let winter_close = day + MCX_CLOSE_WINTER_SECS_OF_DAY_IST;
+        let mut agg = MultiTfAggregator::new(FeedStrategy::DEFAULT);
+
+        let t_2329 = tick(
+            400_004,
+            EXCHANGE_SEGMENT_MCX_COMM,
+            summer_close - 1,
+            90_000.0,
+            600,
+        );
+        assert!(
+            !agg.consume_tick(Feed::Dhan, &t_2329, None, ignore_seal)
+                .out_of_session
+        );
+
+        let mut sealed = Vec::new();
+        let t_2330 = tick(
+            400_004,
+            EXCHANGE_SEGMENT_MCX_COMM,
+            summer_close,
+            90_010.0,
+            620,
+        );
+        let stats_2330 = agg.consume_tick(Feed::Dhan, &t_2330, None, |_, _, _, tf, st| {
+            sealed.push((tf, st.bucket_start_ist_secs));
+        });
+        assert!(
+            !stats_2330.out_of_session,
+            "MCX winter 23:30:00 IST must still fold"
+        );
+        assert!(
+            sealed
+                .iter()
+                .any(|&(tf, start)| tf == TfIndex::M1 && start == summer_close - 60),
+            "MCX winter 23:30:00 must seal the 23:29 M1 bar"
+        );
+
+        let last_ok = tick(
+            400_004,
+            EXCHANGE_SEGMENT_MCX_COMM,
+            winter_close - 1,
+            90_050.0,
+            650,
+        );
+        assert!(
+            !agg.consume_tick(Feed::Dhan, &last_ok, None, ignore_seal)
+                .out_of_session,
+            "MCX winter 23:54:59 IST must fold"
+        );
+        assert_eq!(
+            agg.snapshot(Feed::Dhan, 400_004, EXCHANGE_SEGMENT_MCX_COMM, TfIndex::M1)
+                .expect("23:54 m1 open")
+                .bucket_start_ist_secs,
+            winter_close - 60
+        );
+
+        let at_close = tick(
+            400_004,
+            EXCHANGE_SEGMENT_MCX_COMM,
+            winter_close,
+            90_060.0,
+            660,
+        );
+        assert!(
+            agg.consume_tick(Feed::Dhan, &at_close, None, ignore_seal)
+                .out_of_session,
+            "MCX winter 23:55:00 IST must be refused as out_of_session"
+        );
+    }
+
+    #[test]
+    fn test_catch_up_seal_slots_for_segments() {
+        let day = wave47_ist_day_base(2026, 12, 15);
+        let mut agg = MultiTfAggregator::new(FeedStrategy::DEFAULT);
+        let nse_ts = day + 15 * 3_600 + 29 * 60 + 30;
+        let bse_ts = day + 15 * 3_600 + 29 * 60 + 30;
+        let mcx_ts = day + 16 * 3_600 + 40 * 60 + 10;
+
+        let nse = tick(500_001, EXCHANGE_SEGMENT_NSE_FNO, nse_ts, 24_500.0, 100);
+        let bse = tick(500_002, EXCHANGE_SEGMENT_BSE_FNO, bse_ts, 80_500.0, 200);
+        let mcx = tick(500_003, EXCHANGE_SEGMENT_MCX_COMM, mcx_ts, 75_100.0, 300);
+        assert!(
+            agg.consume_tick(Feed::Dhan, &nse, None, ignore_seal)
+                .folded()
+        );
+        assert!(
+            agg.consume_tick(Feed::Dhan, &bse, None, ignore_seal)
+                .folded()
+        );
+        assert!(
+            agg.consume_tick(Feed::Dhan, &mcx, None, ignore_seal)
+                .folded()
+        );
+
+        // 16:45 NSE/BSE catch-up with cutoff_mcx = 0 seals NSE/BSE and SPARES live MCX.
+        let cutoff_1645 = day + 16 * 3_600 + 45 * 60;
+        let mut sealed_segs = Vec::new();
+        let (emitted, next) = agg.catch_up_seal_slots_for_segments(
+            cutoff_1645,
+            0,
+            0,
+            usize::MAX,
+            |_, _, seg, _, _| {
+                sealed_segs.push(seg);
+            },
+        );
+        assert_eq!(next, agg.len());
+        assert!(emitted > 0);
+        assert!(sealed_segs.contains(&EXCHANGE_SEGMENT_NSE_FNO));
+        assert!(sealed_segs.contains(&EXCHANGE_SEGMENT_BSE_FNO));
+        assert!(
+            !sealed_segs.contains(&EXCHANGE_SEGMENT_MCX_COMM),
+            "cutoff_mcx = 0 must spare all live MCX slots"
+        );
+        assert!(
+            agg.snapshot(Feed::Dhan, 500_003, EXCHANGE_SEGMENT_MCX_COMM, TfIndex::M1)
+                .is_some(),
+            "MCX M1 bar must remain open after 16:45 NSE/BSE catch-up"
+        );
+        assert!(
+            agg.snapshot(Feed::Dhan, 500_003, EXCHANGE_SEGMENT_MCX_COMM, TfIndex::M60)
+                .is_some(),
+            "MCX M60 bar must remain open after 16:45 NSE/BSE catch-up"
+        );
+
+        // Post-MCX catch-up with cutoff_non_mcx = 0 and cutoff_mcx = 24:00 seals MCX cleanly.
+        let mut mcx_sealed = Vec::new();
+        let (mcx_emitted, next2) = agg.catch_up_seal_slots_for_segments(
+            0,
+            day + 86_400,
+            0,
+            usize::MAX,
+            |_, _, seg, _, _| {
+                mcx_sealed.push(seg);
+            },
+        );
+        assert_eq!(next2, agg.len());
+        assert!(mcx_emitted > 0);
+        assert!(
+            mcx_sealed
+                .iter()
+                .all(|&seg| seg == EXCHANGE_SEGMENT_MCX_COMM)
+        );
+        assert_eq!(
+            agg.force_seal_for_segments(false, true, ignore_seal),
+            0,
+            "MCX bars must all be sealed after cutoff_mcx = 24:00"
+        );
+    }
+
+    #[test]
+    fn test_force_seal_for_segments() {
+        let day = wave47_ist_day_base(2026, 12, 15);
+        let mut agg = MultiTfAggregator::new(FeedStrategy::DEFAULT);
+        let nse_ts = day + 15 * 3_600 + 29 * 60 + 30;
+        let bse_ts = day + 15 * 3_600 + 29 * 60 + 30;
+        let mcx_ts1 = day + 16 * 3_600 + 40 * 60 + 10;
+        let mcx_ts2 = day + 16 * 3_600 + 40 * 60 + 20;
+        let mcx_ts3 = day + 16 * 3_600 + 40 * 60 + 40;
+
+        let nse = tick(500_101, EXCHANGE_SEGMENT_NSE_FNO, nse_ts, 24_500.0, 100);
+        let bse = tick(500_102, EXCHANGE_SEGMENT_BSE_FNO, bse_ts, 80_500.0, 200);
+        let mcx1 = tick(500_103, EXCHANGE_SEGMENT_MCX_COMM, mcx_ts1, 75_100.0, 500);
+        let mcx2 = tick(500_103, EXCHANGE_SEGMENT_MCX_COMM, mcx_ts2, 75_120.0, 550);
+        assert!(
+            agg.consume_tick(Feed::Dhan, &nse, None, ignore_seal)
+                .folded()
+        );
+        assert!(
+            agg.consume_tick(Feed::Dhan, &bse, None, ignore_seal)
+                .folded()
+        );
+        assert!(
+            agg.consume_tick(Feed::Dhan, &mcx1, None, ignore_seal)
+                .folded()
+        );
+        assert!(
+            agg.consume_tick(Feed::Dhan, &mcx2, None, ignore_seal)
+                .folded()
+        );
+
+        // No-op when both flags are false.
+        assert_eq!(agg.force_seal_for_segments(false, false, ignore_seal), 0);
+
+        // Seal NSE/BSE only (16:45 close) — MCX open bars AND volume baseline survive intact.
+        let mut non_mcx_segs = Vec::new();
+        let n_non_mcx = agg.force_seal_for_segments(true, false, |_, _, seg, _, _| {
+            non_mcx_segs.push(seg);
+        });
+        assert!(n_non_mcx > 0);
+        assert!(non_mcx_segs.contains(&EXCHANGE_SEGMENT_NSE_FNO));
+        assert!(non_mcx_segs.contains(&EXCHANGE_SEGMENT_BSE_FNO));
+        assert!(!non_mcx_segs.contains(&EXCHANGE_SEGMENT_MCX_COMM));
+        assert_eq!(
+            agg.force_seal_for_segments(true, false, ignore_seal),
+            0,
+            "all non-MCX bars must already be sealed"
+        );
+        assert_eq!(
+            agg.snapshot(Feed::Dhan, 500_103, EXCHANGE_SEGMENT_MCX_COMM, TfIndex::M1)
+                .expect("mcx m1 still open")
+                .volume,
+            50
+        );
+
+        // Next MCX tick continues the spared open bar with exact cumulative delta (+50 -> 100).
+        let mcx3 = tick(500_103, EXCHANGE_SEGMENT_MCX_COMM, mcx_ts3, 75_140.0, 600);
+        assert!(
+            agg.consume_tick(Feed::Dhan, &mcx3, None, ignore_seal)
+                .folded()
+        );
+        let mut mcx_m1_vol = None;
+        let mut mcx_segs = Vec::new();
+        let n_mcx = agg.force_seal_for_segments(false, true, |_, _, seg, tf, st| {
+            mcx_segs.push(seg);
+            if tf == TfIndex::M1 {
+                mcx_m1_vol = Some(st.volume);
+            }
+        });
+        assert!(n_mcx > 0);
+        assert!(mcx_segs.iter().all(|&seg| seg == EXCHANGE_SEGMENT_MCX_COMM));
+        assert_eq!(mcx_m1_vol, Some(100));
+        assert_eq!(
+            agg.force_seal_for_segments(false, true, ignore_seal),
+            0,
+            "all MCX bars must now be sealed"
+        );
+    }
+
+    #[test]
+    fn test_wave47_mcx_0900_opening_volume_preserved_after_0855_connect_snapshot() {
+        let day = wave47_ist_day_base(2026, 12, 15);
+        let mcx_open = day + MCX_CANDLE_SESSION_OPEN_SECS_OF_DAY_IST; // 09:00:00 IST
+        let snap_0855 = mcx_open - 300; // 08:55:00 IST
+
+        let live_seg = |seg: u8, ts: u32, price: f32, cum: u32, receipt_ist: u32| -> ParsedTick {
+            let mut t = tick(500_200, seg, ts, price, cum);
+            t.received_at_nanos = (i64::from(receipt_ist) - 19_800) * 1_000_000_000;
+            t
+        };
+        let push = |agg: &mut MultiTfAggregator, t: &ParsedTick| -> ConsumeStats {
+            agg.consume_tick(Feed::Dhan, t, None, ignore_seal)
+        };
+
+        assert!(
+            untraded_proof_holds(snap_0855, mcx_open + 1, EXCHANGE_SEGMENT_MCX_COMM),
+            "08:55 MCX connect snapshot must extend to 09:00 open for a 09:00:01 first trade"
+        );
+        assert!(
+            !untraded_proof_holds(
+                snap_0855,
+                mcx_open + UNTRADED_PROOF_MAX_AGE_SECS + 1,
+                EXCHANGE_SEGMENT_MCX_COMM
+            ),
+            "MCX proof past max age from 09:00 open must expire"
+        );
+
+        let mut agg = MultiTfAggregator::new(FeedStrategy::DEFAULT);
+        // 08:55 connect snapshot carrying yesterday's trade records an untraded proof.
+        let mut stale_snap = live_seg(
+            EXCHANGE_SEGMENT_MCX_COMM,
+            mcx_open - 86_400 + 3_600,
+            75_000.0,
+            9_000,
+            snap_0855,
+        );
+        stale_snap.security_id = 500_201;
+        assert!(push(&mut agg, &stale_snap).stale_trading_day);
+
+        // First MCX trade at 09:00:01 IST preserves its full 250-unit opening volume across TFs.
+        let mut first_open = live_seg(
+            EXCHANGE_SEGMENT_MCX_COMM,
+            mcx_open + 1,
+            75_025.0,
+            250,
+            mcx_open + 1,
+        );
+        first_open.security_id = 500_201;
+        first_open.last_trade_quantity = 250;
+        let stats = push(&mut agg, &first_open);
+        assert!(stats.folded());
+        assert_eq!(
+            agg.snapshot(Feed::Dhan, 500_201, EXCHANGE_SEGMENT_MCX_COMM, TfIndex::S1)
+                .expect("mcx s1 open")
+                .volume,
+            250
+        );
+        assert_eq!(
+            agg.snapshot(Feed::Dhan, 500_201, EXCHANGE_SEGMENT_MCX_COMM, TfIndex::M1)
+                .expect("mcx m1 open")
+                .volume,
+            250
+        );
+
+        // Even without an untraded proof (e.g. first seen trade at 09:00:05 after an earlier
+        // missed 09:00:01 print), first_session_bucket_baseline returns Some(0) so the 09:00 M1
+        // bar preserves the full 400-unit cumulative opening volume.
+        let mut direct_open = live_seg(
+            EXCHANGE_SEGMENT_MCX_COMM,
+            mcx_open + 5,
+            75_040.0,
+            400,
+            mcx_open + 5,
+        );
+        direct_open.security_id = 500_202;
+        direct_open.last_trade_quantity = 100;
+        assert!(push(&mut agg, &direct_open).folded());
+        assert_eq!(
+            agg.snapshot(Feed::Dhan, 500_202, EXCHANGE_SEGMENT_MCX_COMM, TfIndex::M1)
+                .expect("mcx m1 opening bucket")
+                .volume,
+            400
+        );
+    }
+
+    #[test]
+    fn test_wave47_mcx_winter_midnight_arrival_grace_folds_into_day_d() {
+        let day = wave47_ist_day_base(2026, 12, 15); // winter -> 23:55:00 IST close
+        let winter_close = day + tickvault_common::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST;
+        let t_235459 = winter_close - 1; // 23:54:59 D
+        let rx_000005_d1 = day + 86_400 + 5; // 00:00:05 D+1 (306 s lag <= 480 s grace)
+        let rx_past_grace_d1 = t_235459 + MCX_ARRIVAL_GRACE_SECS + ARRIVAL_GRACE_TAIL_SECS + 1;
+
+        let mut agg = MultiTfAggregator::new(FeedStrategy::DEFAULT);
+        let live_seg = |seg: u8, ts: u32, price: f32, cum: u32, receipt_ist: u32| -> ParsedTick {
+            let mut t = tick(500_300, seg, ts, price, cum);
+            t.received_at_nanos = (i64::from(receipt_ist) - 19_800) * 1_000_000_000;
+            t
+        };
+        let push = |agg: &mut MultiTfAggregator, t: &ParsedTick| -> ConsumeStats {
+            agg.consume_tick(Feed::Dhan, t, None, ignore_seal)
+        };
+        let mut mcx_late = live_seg(
+            EXCHANGE_SEGMENT_MCX_COMM,
+            t_235459,
+            90_100.0,
+            700,
+            rx_000005_d1,
+        );
+        mcx_late.security_id = 500_301;
+        let stats = push(&mut agg, &mcx_late);
+        assert!(
+            !stats.stale_trading_day && !stats.out_of_session && stats.folded(),
+            "winter MCX 23:54:59 D arriving at 00:00:05 D+1 must fold cleanly into day D"
+        );
+        assert_eq!(
+            agg.snapshot(Feed::Dhan, 500_301, EXCHANGE_SEGMENT_MCX_COMM, TfIndex::M1)
+                .expect("day D 23:54 m1 bar")
+                .bucket_start_ist_secs,
+            winter_close - 60
+        );
+
+        // Past the bounded grace -> still refused as stale_trading_day.
+        let mut mcx_too_late = live_seg(
+            EXCHANGE_SEGMENT_MCX_COMM,
+            t_235459,
+            90_110.0,
+            710,
+            rx_past_grace_d1,
+        );
+        mcx_too_late.security_id = 500_302;
+        assert!(push(&mut agg, &mcx_too_late).stale_trading_day);
+
+        // Non-MCX segments are NOT exempted across midnight.
+        let mut nse_cross = live_seg(
+            EXCHANGE_SEGMENT_NSE_FNO,
+            t_235459,
+            24_500.0,
+            100,
+            rx_000005_d1,
+        );
+        nse_cross.security_id = 500_303;
+        assert!(push(&mut agg, &nse_cross).stale_trading_day);
+
+        // Earlier-day MCX snapshot (15:29 D) arriving at 00:00:05 D+1 is far past grace -> refused.
+        let mut mcx_old = live_seg(
+            EXCHANGE_SEGMENT_MCX_COMM,
+            day + 15 * 3_600 + 29 * 60,
+            90_000.0,
+            100,
+            rx_000005_d1,
+        );
+        mcx_old.security_id = 500_304;
+        assert!(push(&mut agg, &mcx_old).stale_trading_day);
     }
 }
 

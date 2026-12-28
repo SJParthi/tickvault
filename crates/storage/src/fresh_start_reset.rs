@@ -270,12 +270,31 @@ const _: () = assert!(lists_are_disjoint(RESET_VIEWS, SEBI_NEVER_RESET));
 const _: () = assert!(lists_are_disjoint(RESET_TABLES, &[SCHEMA_RESET_LOG_TABLE]));
 const _: () = assert!(lists_are_disjoint(RESET_VIEWS, &[SCHEMA_RESET_LOG_TABLE]));
 
-/// Refuse the wipe from five minutes before the persist window opens…
+/// Post-midnight tail of trading day `D` (Wave 47, Quote 71): `00:00..00:50 IST`
+/// (`3_000 s`), covering Choice B post-MCX drain and the `00:35 IST` weekday
+/// stop (`SCHEDULED_DAILY_STOP_SESSION_SECS_IST = 88_500`) plus its 15-minute
+/// quiet trail. A boot here belongs to trading day `D` and must NEVER run a
+/// fresh morning reset of `D+1`.
+pub const RESET_POST_MIDNIGHT_TAIL_END_SECS_OF_DAY_IST: u32 = 50 * 60;
+/// Refuse the wipe from five minutes before the persist window opens (08:55 IST)
+/// through midnight (`24:00 IST`) plus the post-midnight tail (`00:00..00:50 IST`),
+/// covering both NSE/BSE daytime and MCX Choice B evening sessions (Wave 47,
+/// RT3-C5). Wall clock only — a stale holiday calendar must never let the wipe
+/// run mid-session.
 pub const RESET_BLACKOUT_START_SECS_OF_DAY_IST: u32 = TICK_PERSIST_START_SECS_OF_DAY_IST - 300;
-/// …until the deploy band closes (15:45 IST), whatever the day. Wall clock
-/// only — a stale holiday calendar must never let the wipe run mid-session.
-pub const RESET_BLACKOUT_END_SECS_OF_DAY_IST: u32 = TICK_PERSIST_END_SECS_OF_DAY_IST + 300;
+/// End of the same-day blackout half (`24:00 IST` = `SECONDS_PER_DAY`); the
+/// blackout wraps through `[00:00, RESET_POST_MIDNIGHT_TAIL_END_SECS_OF_DAY_IST)`
+/// (`00:50 IST`), leaving ONLY `[00:50, 08:55)` IST as the safe overnight reset
+/// window.
+pub const RESET_BLACKOUT_END_SECS_OF_DAY_IST: u32 = tickvault_common::constants::SECONDS_PER_DAY;
 
+const _: () = assert!(
+    RESET_POST_MIDNIGHT_TAIL_END_SECS_OF_DAY_IST
+        >= tickvault_common::constants::SCHEDULED_DAILY_STOP_SESSION_SECS_IST
+            - tickvault_common::constants::SECONDS_PER_DAY
+);
+const _: () =
+    assert!(RESET_POST_MIDNIGHT_TAIL_END_SECS_OF_DAY_IST < RESET_BLACKOUT_START_SECS_OF_DAY_IST);
 const _: () = assert!(RESET_BLACKOUT_START_SECS_OF_DAY_IST < TICK_PERSIST_START_SECS_OF_DAY_IST);
 const _: () = assert!(RESET_BLACKOUT_END_SECS_OF_DAY_IST > TICK_PERSIST_END_SECS_OF_DAY_IST);
 
@@ -367,11 +386,18 @@ impl ResetDecision {
     }
 }
 
-/// Whether an IST second-of-day falls in the reset blackout.
+/// Whether an IST second-of-day falls in the reset blackout:
+/// - `[00:00, 00:50)` (`< RESET_POST_MIDNIGHT_TAIL_END_SECS_OF_DAY_IST`): tail
+///   of trading day `D` (Choice B post-MCX drain + `00:35 IST` stop + trail),
+///   never a fresh morning reset of `D+1` (Wave 47, Quote 71).
+/// - `[08:55, 24:00)` (`>= RESET_BLACKOUT_START_SECS_OF_DAY_IST`): live NSE/BSE
+///   daytime + MCX Choice B evening session blackout (`09:00–23:55 IST` +
+///   arrival grace), leaving ONLY `[00:50, 08:55)` IST as the safe overnight
+///   reset window (Wave 47, RT3-C5).
 #[must_use]
 pub const fn in_reset_blackout(ist_secs_of_day: u32) -> bool {
-    ist_secs_of_day >= RESET_BLACKOUT_START_SECS_OF_DAY_IST
-        && ist_secs_of_day < RESET_BLACKOUT_END_SECS_OF_DAY_IST
+    ist_secs_of_day < RESET_POST_MIDNIGHT_TAIL_END_SECS_OF_DAY_IST
+        || ist_secs_of_day >= RESET_BLACKOUT_START_SECS_OF_DAY_IST
 }
 
 /// Pure decision. `logged_count` is `None` when the log is unreadable.
@@ -617,6 +643,32 @@ pub fn ist_yyyymmdd(utc_epoch_secs: i64) -> u32 {
         let year = u32::try_from(d.year()).unwrap_or(1970);
         year * 10_000 + d.month() * 100 + d.day()
     })
+}
+
+/// The logical trading-day date (`yyyymmdd`) for a fresh-start reset at
+/// `utc_epoch_secs` (Wave 47, Quote 71).
+///
+/// During the post-midnight tail (`00:00..00:50 IST`,
+/// `< RESET_POST_MIDNIGHT_TAIL_END_SECS_OF_DAY_IST`), attributes the instant
+/// to the prior trading day `D` via
+/// [`tickvault_common::session_window::archive_session_day`] rather than `D+1`;
+/// from `00:50 IST` onward, uses the calendar IST date. Pure, O(1).
+#[must_use]
+pub fn reset_session_yyyymmdd(utc_epoch_secs: i64) -> u32 {
+    use chrono::Datelike;
+    let ist = utc_epoch_secs.saturating_add(IST_UTC_OFFSET_SECONDS_I64);
+    let Some(dt) = chrono::DateTime::from_timestamp(ist, 0) else {
+        return 19_700_101;
+    };
+    let date = dt.date_naive();
+    let secs = ist_secs_of_day(utc_epoch_secs);
+    let session_date = if secs < RESET_POST_MIDNIGHT_TAIL_END_SECS_OF_DAY_IST {
+        tickvault_common::session_window::archive_session_day(date, secs)
+    } else {
+        date
+    };
+    let year = u32::try_from(session_date.year()).unwrap_or(1970);
+    year * 10_000 + session_date.month() * 100 + session_date.day()
 }
 
 /// The name a table is renamed to: `<table>_pre_reset_<yyyymmdd>`, then
@@ -1180,10 +1232,11 @@ pub async fn run_fresh_start_reset_retrying(
                     source = "fresh_start_reset",
                     reset_id = FRESH_START_RESET_ID,
                     ist_secs_of_day = ist,
-                    "fresh-start reset DEFERRED: this boot is inside the market session window, \
-                     and the one-shot wipe never runs on a live session. Nothing was dropped. The \
-                     next boot outside 08:55–15:50 IST runs it, and RENAMES aside (never drops) any \
-                     table this boot writes into."
+                    "fresh-start reset DEFERRED: this boot is inside the market session blackout \
+                     (08:55–24:00 IST live NSE/BSE/MCX or 00:00–00:50 IST post-midnight drain \
+                     tail), and the one-shot wipe never runs on a live session. Nothing was \
+                     dropped. The next boot in the overnight safe window (00:50–08:55 IST) runs \
+                     it, and RENAMES aside (never drops) any table this boot writes into."
                 );
             }
         }
@@ -1194,7 +1247,7 @@ pub async fn run_fresh_start_reset_retrying(
                 }
                 other => other,
             };
-            let run_date = ist_yyyymmdd(now_utc);
+            let run_date = reset_session_yyyymmdd(now_utc);
             let mut refused: Vec<(&'static str, String)> = Vec::new();
             let mut attempted = 0_usize;
             // Views first (a base table is freed of dependents before it goes):
@@ -2047,11 +2100,35 @@ mod tests {
     #[test]
     fn test_ist_secs_of_day_and_blackout_edges() {
         assert_eq!(RESET_BLACKOUT_START_SECS_OF_DAY_IST, 8 * 3600 + 55 * 60);
-        assert_eq!(RESET_BLACKOUT_END_SECS_OF_DAY_IST, 15 * 3600 + 50 * 60);
-        assert!(!in_reset_blackout(RESET_BLACKOUT_START_SECS_OF_DAY_IST - 1));
-        assert!(in_reset_blackout(RESET_BLACKOUT_START_SECS_OF_DAY_IST));
-        assert!(in_reset_blackout(RESET_BLACKOUT_END_SECS_OF_DAY_IST - 1));
-        assert!(!in_reset_blackout(RESET_BLACKOUT_END_SECS_OF_DAY_IST));
+        assert_eq!(
+            RESET_BLACKOUT_END_SECS_OF_DAY_IST,
+            tickvault_common::constants::SECONDS_PER_DAY
+        );
+        // Safe overnight reset window is ONLY [00:50, 08:55) IST.
+        for safe in [
+            RESET_POST_MIDNIGHT_TAIL_END_SECS_OF_DAY_IST,
+            3600,
+            5 * 3600,
+            8 * 3600 + 54 * 60,
+            RESET_BLACKOUT_START_SECS_OF_DAY_IST - 1,
+        ] {
+            assert!(!in_reset_blackout(safe), "{safe} must be outside blackout");
+            assert_eq!(decide(Some(0), safe), ResetDecision::Run);
+        }
+        // Blackout covers [00:00, 00:50) post-midnight drain tail and
+        // [08:55, 24:00) live NSE/BSE/MCX session (RT3-C5).
+        for blocked in [
+            0,
+            RESET_POST_MIDNIGHT_TAIL_END_SECS_OF_DAY_IST - 1,
+            RESET_BLACKOUT_START_SECS_OF_DAY_IST,
+            16 * 3600,
+            22 * 3600,
+            23 * 3600 + 55 * 60,
+            RESET_BLACKOUT_END_SECS_OF_DAY_IST - 1,
+        ] {
+            assert!(in_reset_blackout(blocked), "{blocked} must be in blackout");
+            assert_eq!(decide(Some(0), blocked), ResetDecision::RefuseInSession);
+        }
         assert_eq!(ist_secs_of_day(OFF_HOURS_UTC), 5 * 3600 + 30 * 60);
         assert_eq!(ist_secs_of_day(IN_SESSION_UTC), 10 * 3600 + 30 * 60);
         assert!(ist_secs_of_day(-1) < 86_400);
@@ -2718,8 +2795,9 @@ mod tests {
 
     // ---- 2026-09-22 (FOURTH) 44c: rename rather than drop -----------------
 
-    /// 17:30 IST on the same day as `IN_SESSION_UTC` — outside the blackout.
-    const EVENING_UTC: i64 = OFF_HOURS_UTC + 12 * 3600;
+    /// 01:30 IST on the same day as `IN_SESSION_UTC` — inside the overnight
+    /// safe reset window `[00:50, 08:55)` IST (Wave 47, RT3-C5).
+    const EVENING_UTC: i64 = OFF_HOURS_UTC - 4 * 3600;
     const RUN_DATE: &str = "20260921";
 
     /// A REAL-UTC second as the naive-IST micros the reset tables stamp.
@@ -3494,5 +3572,43 @@ mod tests {
         assert_eq!(d, ResetDecision::RefuseUnreadable);
         assert_eq!(drops_seen(&m), 0);
         assert_eq!(std::fs::read(&path).unwrap(), b"garbage", "left as it is");
+    }
+
+    #[test]
+    fn test_reset_session_yyyymmdd_treats_post_midnight_tail_as_day_d() {
+        let ist_utc = |y: i32, m: u32, d: u32, h: u32, min: u32, s: u32| -> i64 {
+            chrono::NaiveDate::from_ymd_opt(y, m, d)
+                .and_then(|date| date.and_hms_opt(h, min, s))
+                .expect("valid IST")
+                .and_utc()
+                .timestamp()
+                - IST_UTC_OFFSET_SECONDS_I64
+        };
+        assert_eq!(RESET_POST_MIDNIGHT_TAIL_END_SECS_OF_DAY_IST, 50 * 60);
+        // 00:00:00, 00:35:00 (Choice B stop), and 00:49:59 D+1 are ALL in blackout
+        // (RefuseInSession) and attribute to prior trading day D (2026-12-28).
+        for (h, min, s) in [(0, 0, 0), (0, 5, 0), (0, 35, 0), (0, 49, 59)] {
+            let utc = ist_utc(2026, 12, 29, h, min, s);
+            let secs = ist_secs_of_day(utc);
+            assert!(
+                in_reset_blackout(secs),
+                "{h:02}:{min:02}:{s:02} must be in blackout"
+            );
+            assert_eq!(decide(Some(0), secs), ResetDecision::RefuseInSession);
+            assert_eq!(
+                reset_session_yyyymmdd(utc),
+                20_261_228,
+                "{h:02}:{min:02}:{s:02} D+1 must attribute to day D"
+            );
+        }
+        // 00:50:00 D+1 exits the tail blackout and attributes to calendar date D+1 (2026-12-29).
+        let at_0050 = ist_utc(2026, 12, 29, 0, 50, 0);
+        let secs_0050 = ist_secs_of_day(at_0050);
+        assert!(!in_reset_blackout(secs_0050));
+        assert_eq!(decide(Some(0), secs_0050), ResetDecision::Run);
+        assert_eq!(reset_session_yyyymmdd(at_0050), 20_261_229);
+        // 05:30 IST (OFF_HOURS_UTC) stays outside blackout and keeps its IST date.
+        assert_eq!(reset_session_yyyymmdd(OFF_HOURS_UTC), 20_260_921);
+        assert_eq!(reset_session_yyyymmdd(i64::MAX), 19_700_101);
     }
 }

@@ -98,23 +98,82 @@ static HELD_TONIGHT: AtomicBool = AtomicBool::new(false);
 /// the 07:35 curfew check plus EC2's delivery of the shutdown (Assumed).
 const HELD_STOP_LAG_SECS: u64 = 600;
 
-/// 16:25 IST: no scheduled stop exists before this (the 16:30 daily stop's
-/// jitter window opens here), so a stop between the first hold write and
-/// 16:25 is never the hold's stop and stays loud (hostile review, 2026-10-21).
-/// Derived from the one stop constant (2026-10-22, plan item 64, Quote 37:
-/// was 17:25 with the 17:30 stop).
+/// 00:30 IST (1,800 s; was 16:25 IST until Quote 71): no scheduled stop exists
+/// before this (the 00:35 daily stop's jitter window opens here), so a stop
+/// between the first hold write and 00:30 is never the hold's stop and stays
+/// loud (hostile review, 2026-10-21). Derived from the one stop constant.
 const HELD_STOP_EARLIEST_SECS_IST: u64 =
     crate::shutdown_class::SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST as u64;
 
+/// Lead before the honoured stop window at which SSM `drain-hold` writes open
+/// on regular weekdays (15 minutes — strictly inside [`DRAIN_HOLD_TTL_SECS`],
+/// so a hold written at window open is still fresh when `daily_stop` fires).
+pub const DRAIN_HOLD_SSM_WRITE_LEAD_SECS: u64 = 900;
+
+/// 00:15 IST (`900 s`): earliest regular-weekday IST second at which the
+/// supervisor writes SSM `drain-hold` and latches `HELD_TONIGHT` (Wave 47
+/// RT4-#4: keeps routine `15:46` NSE cleanup from leaving a stale SSM record
+/// that could silence a broken `00:35` `daily_stop`).
+pub const DRAIN_HOLD_SSM_WRITE_START_SECS_IST: u64 =
+    HELD_STOP_EARLIEST_SECS_IST - DRAIN_HOLD_SSM_WRITE_LEAD_SECS;
+
+/// 16:25 IST (`59_100 s`): earliest IST second on a Muhurat date at which a
+/// held stop is classified quiet `ScheduledStop` (5 minutes before the
+/// `16:30 IST` Muhurat box-stop floor `MUHURAT_BOX_STOP_NOT_BEFORE_SECS`;
+/// Wave 47 RT4-#3).
+pub const MUHURAT_HELD_STOP_EARLIEST_SECS_IST: u64 =
+    crate::shutdown_class::MUHURAT_BOX_STOP_NOT_BEFORE_SECS as u64
+        - crate::shutdown_class::SCHEDULED_STOP_WINDOW_LEAD_SECS as u64;
+
+/// 16:15 IST (`58_500 s`): earliest IST second on a Muhurat date at which the
+/// supervisor writes SSM `drain-hold` and latches `HELD_TONIGHT` (15 minutes
+/// before `MUHURAT_BOX_STOP_NOT_BEFORE_SECS`, within [`DRAIN_HOLD_TTL_SECS`];
+/// Wave 47 RT4-#3 / RT4-#4).
+pub const MUHURAT_SSM_WRITE_START_SECS_IST: u64 =
+    crate::shutdown_class::MUHURAT_BOX_STOP_NOT_BEFORE_SECS as u64 - DRAIN_HOLD_SSM_WRITE_LEAD_SECS;
+
+const _: () = assert!(DRAIN_HOLD_SSM_WRITE_START_SECS_IST == 15 * 60);
+const _: () = assert!(MUHURAT_HELD_STOP_EARLIEST_SECS_IST == 16 * 3_600 + 25 * 60);
+const _: () = assert!(MUHURAT_SSM_WRITE_START_SECS_IST == 16 * 3_600 + 15 * 60);
+const _: () = assert!(DRAIN_HOLD_SSM_WRITE_LEAD_SECS < DRAIN_HOLD_TTL_SECS as u64);
+
+/// Like [`stop_follows_tonights_hold`] with an explicit `is_muhurat_day` flag
+/// (Wave 47 RT4-#3): on Muhurat dates a held stop in `[16:25, 07:40)` IST
+/// (wrapping midnight) is classified quiet `ScheduledStop`; on regular
+/// weekdays the wrap-aware held-stop window stays `[00:30, 07:40)` IST. O(1).
+#[must_use]
+pub fn stop_follows_tonights_hold_with_muhurat(secs_ist: u32, is_muhurat_day: bool) -> bool {
+    let secs = u64::from(secs_ist);
+    let held_stop_end = DRAIN_HOLD_CEILING_SECS_IST + HELD_STOP_LAG_SECS;
+    let in_held_stop_window = if is_muhurat_day {
+        secs >= MUHURAT_HELD_STOP_EARLIEST_SECS_IST || secs < held_stop_end
+    } else if HELD_STOP_EARLIEST_SECS_IST <= held_stop_end {
+        (HELD_STOP_EARLIEST_SECS_IST..held_stop_end).contains(&secs)
+    } else {
+        secs >= HELD_STOP_EARLIEST_SECS_IST || secs < held_stop_end
+    };
+    HELD_TONIGHT.load(Ordering::Acquire) && in_held_stop_window
+}
+
 /// Whether a SIGTERM at `secs_ist` is the scheduled stop of a box this
 /// process held after the close (Quote 31): a hold was written tonight, and
-/// it is 16:25 IST or later, overnight, or the minutes after 07:30. O(1).
+/// `secs_ist` lies inside the wrap-aware held-stop window (`[00:30, 07:40)`
+/// IST on regular weekdays under Quote 71, or `[16:25, 07:40)` IST on
+/// configured Muhurat dates). O(1).
 #[must_use]
 pub fn stop_follows_tonights_hold(secs_ist: u32) -> bool {
-    let secs = u64::from(secs_ist);
-    HELD_TONIGHT.load(Ordering::Acquire)
-        && !(DRAIN_HOLD_CEILING_SECS_IST + HELD_STOP_LAG_SECS..HELD_STOP_EARLIEST_SECS_IST)
-            .contains(&secs)
+    let today_ist = chrono::Utc::now()
+        .with_timezone(&tickvault_common::trading_calendar::ist_offset())
+        .date_naive();
+    let session_day = if u64::from(secs_ist) < DRAIN_HOLD_CEILING_SECS_IST + HELD_STOP_LAG_SECS {
+        today_ist.pred_opt().unwrap_or(today_ist)
+    } else {
+        today_ist
+    };
+    let is_muhurat_day =
+        tickvault_common::market_hours::installed_calendar_says_muhurat(session_day)
+            .unwrap_or(false);
+    stop_follows_tonights_hold_with_muhurat(secs_ist, is_muhurat_day)
 }
 
 /// The SSM parameter the Lambdas read, for `environment` (e.g. `prod`).
@@ -128,6 +187,20 @@ pub fn drain_hold_param(environment: &str) -> String {
 #[must_use]
 pub const fn in_hold_window(secs_ist: u64) -> bool {
     secs_ist >= DRAIN_HOLD_START_SECS_IST || secs_ist < DRAIN_HOLD_CEILING_SECS_IST
+}
+
+/// Whether the supervisor writes SSM `drain-hold` and latches `HELD_TONIGHT`
+/// at `secs_ist` (Wave 47 RT4-#4): `[00:15, 07:30)` IST on regular weekdays,
+/// or `[16:15, 07:30)` IST (wrapping midnight) on Muhurat dates. Work
+/// measurement, `evening_drain`, and `EVENING_REPLAY_PENDING` remain active
+/// across all of [`in_hold_window`]. Pure, O(1).
+#[must_use]
+pub const fn in_ssm_write_window(secs_ist: u64, is_muhurat_day: bool) -> bool {
+    if is_muhurat_day {
+        secs_ist >= MUHURAT_SSM_WRITE_START_SECS_IST || secs_ist < DRAIN_HOLD_CEILING_SECS_IST
+    } else {
+        secs_ist >= DRAIN_HOLD_SSM_WRITE_START_SECS_IST && secs_ist < DRAIN_HOLD_CEILING_SECS_IST
+    }
 }
 
 /// The expiry to write at `now_unix`: [`DRAIN_HOLD_TTL_SECS`] ahead, cut at
@@ -661,6 +734,14 @@ impl ProgressTracker {
         // stall once the wall clock resumes (pinned by `cov_drain_hold`).
         now_unix.saturating_sub(last) >= DRAIN_HOLD_STALL_SECS
     }
+
+    /// Pauses progress tracking while live MCX capture holds off the evening
+    /// WAL restart (Wave 47 RT3-C4 / RT4-#1): clears the progress anchor so
+    /// the 1-hour stall timer starts fresh once MCX settles instead of
+    /// latching `stalled = true` during ~8 hours of live MCX capture. O(1).
+    pub fn pause(&mut self) {
+        *self = Self::default();
+    }
 }
 
 /// The supervisor's state between measurements.
@@ -712,6 +793,15 @@ impl HoldState {
 #[must_use]
 pub fn stall_releases_hold(stalled: bool, work: &DayWork) -> bool {
     stalled && !work.brutex_export_pending
+}
+
+/// Like [`stall_releases_hold`], additionally exempting live MCX capture
+/// (`mcx_blocked`, Wave 47 RT3-C4 / RT4-#1): while MCX holds off the evening
+/// WAL restart, the 1-hour stall rule never latches `stalled = true`. Pure,
+/// O(1).
+#[must_use]
+pub fn stall_releases_hold_with_mcx(stalled: bool, work: &DayWork, mcx_blocked: bool) -> bool {
+    !mcx_blocked && stall_releases_hold(stalled, work)
 }
 
 /// Whether the evening WAL drain will still replay tonight: it holds the box
@@ -894,11 +984,25 @@ pub fn spawn_drain_hold_supervisor(environment: String) -> tokio::task::JoinHand
                 ),
                 _ => crate::evening_drain::EveningStep::Idle,
             };
-            // Wave-12: never trigger a planned evening-drain self-restart during
-            // an upcoming or active Diwali Muhurat session (hold as Wait until
-            // Muhurat close + settle margin).
+            // Wave-12 + Wave-47 (RT3-C4 / RT4-#1): never trigger a planned
+            // evening-drain self-restart during an upcoming/active Diwali
+            // Muhurat session OR during live Choice B MCX capture. On Muhurat
+            // days MCX does not run its regular late session, so only the
+            // Muhurat guard applies. Pass wall-clock `today` (NOT
+            // pre-decremented `day`) to `restart_blocked_by_mcx_session`,
+            // which itself resolves `< 05:00` via `archive_session_day` so
+            // cross-midnight evaluation never double-decrements.
+            let is_muhurat_day =
+                tickvault_common::market_hours::installed_calendar_says_muhurat(day)
+                    .unwrap_or(false);
+            let mcx_blocked = !is_muhurat_day
+                && crate::evening_drain::restart_blocked_by_mcx_session(
+                    today,
+                    u32::try_from(secs_ist).unwrap_or(86_400),
+                );
             let evening_step = if evening_step == crate::evening_drain::EveningStep::Restart
-                && crate::evening_drain::evening_restart_blocked_by_muhurat(day, secs_ist)
+                && (crate::evening_drain::evening_restart_blocked_by_muhurat(day, secs_ist)
+                    || mcx_blocked)
             {
                 crate::evening_drain::EveningStep::Wait
             } else {
@@ -937,14 +1041,23 @@ pub fn spawn_drain_hold_supervisor(environment: String) -> tokio::task::JoinHand
                 tickvault_storage::partition_archive::daily_export::objects_placed_total(),
             );
             // A due or running Brutex export is never released by the stall
-            // rule (2026-11-14 review).
-            let stalled = stall_releases_hold(
+            // rule (2026-11-14 review). While live MCX capture blocks the
+            // evening WAL restart (`mcx_blocked`, Wave 47 RT3-C4 / RT4-#1),
+            // pause the progress tracker and exempt from stall so the 1h
+            // timer never latches `stalled = true` during 8h of live MCX.
+            let observed_stalled = if mcx_blocked {
+                progress.pause();
+                false
+            } else {
                 progress.observe_with_archive(
                     &work,
                     pass_rows,
                     tickvault_storage::partition_archive::archive_drops_total(),
                     now_unix,
-                ),
+                )
+            };
+            let stalled = stall_releases_hold(
+                stall_releases_hold_with_mcx(observed_stalled, &work, mcx_blocked),
                 &work,
             );
             // Published after the stall verdict (2026-11-15 audit,
@@ -959,6 +1072,21 @@ pub fn spawn_drain_hold_supervisor(environment: String) -> tokio::task::JoinHand
                 evening_step == crate::evening_drain::EveningStep::Restart && !stalled;
             // Until then the step stays `Restart`, so the hold stays too.
             let restart_now = restart_now && old_enough_to_restart(started.elapsed());
+            if !in_ssm_write_window(secs_ist, is_muhurat_day) {
+                // Wave 47 RT4-#4: keep `measure_day_work`, `evening_drain`, and
+                // `EVENING_REPLAY_PENDING` active from 15:45 IST, but only
+                // write SSM `drain-hold` and latch `HELD_TONIGHT` starting at
+                // 00:15 IST (16:15 IST on Muhurat days). Before the SSM write
+                // window opens, no stop Lambda will fire, so an eligible
+                // post-MCX evening restart (e.g. 23:39 summer / 00:04 winter)
+                // runs directly without leaving an early SSM record.
+                state = HoldState::default();
+                if let Some(evening) = evening.filter(|_| restart_now) {
+                    request_evening_restart(&evening, evening_day, &work, now_unix).await;
+                }
+                tokio::time::sleep(Duration::from_secs(DRAIN_HOLD_EVAL_SECS)).await;
+                continue;
+            }
             if restart_now {
                 // Refresh the hold this minute, so the restarted process
                 // finds a fresh one while it boots.
@@ -1435,41 +1563,70 @@ mod tests {
         );
     }
 
+    static HELD_TONIGHT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn stop_follows_tonights_hold_only_after_a_hold_and_only_out_of_hours() {
-        // The one test that touches this global.
+        let _guard = HELD_TONIGHT_TEST_LOCK.lock().expect("lock");
+        let t = |h: u32, m: u32| h * 3_600 + m * 60;
         HELD_TONIGHT.store(false, Ordering::Release);
         assert!(
-            !stop_follows_tonights_hold(70_000),
+            !stop_follows_tonights_hold(t(1, 30)),
             "no hold tonight: stays loud"
         );
         HELD_TONIGHT.store(true, Ordering::Release);
-        assert!(stop_follows_tonights_hold(70_000), "19:26 IST after a hold");
-        assert!(stop_follows_tonights_hold(3_600), "01:00 IST after a hold");
+        // 2026-12-27 (Quote 71, MCX Choice B): held-stop window is [00:30, 07:40) IST.
         assert!(
-            stop_follows_tonights_hold(7 * 3_600 + 35 * 60),
+            !stop_follows_tonights_hold(t(23, 55)),
+            "23:55 IST is still regular MCX runtime"
+        );
+        assert!(
+            !stop_follows_tonights_hold(t(0, 5)),
+            "00:05 IST is before the 00:30 stop window"
+        );
+        assert!(
+            !stop_follows_tonights_hold(t(0, 30) - 1),
+            "00:29:59 IST stays loud"
+        );
+        assert!(
+            stop_follows_tonights_hold(t(0, 30)),
+            "00:30 IST, the stop window opens"
+        );
+        assert!(
+            stop_follows_tonights_hold(t(0, 35)),
+            "00:35 IST daily stop of a held box"
+        );
+        assert!(
+            stop_follows_tonights_hold(t(1, 30)),
+            "01:30 IST after a hold"
+        );
+        assert!(
+            stop_follows_tonights_hold(t(7, 29)),
+            "07:29 IST before hold ceiling"
+        );
+        assert!(
+            stop_follows_tonights_hold(t(7, 31)),
+            "07:31 IST inside 07:30 + 600s curfew stop lag"
+        );
+        assert!(
+            stop_follows_tonights_hold(t(7, 35)),
             "the 07:35 curfew stop"
         );
         assert!(
-            !stop_follows_tonights_hold(8 * 3_600 + 45 * 60),
-            "08:45 IST is a new day"
+            !stop_follows_tonights_hold(t(7, 40)),
+            "07:40 IST past the held-stop lag"
         );
         assert!(
-            !stop_follows_tonights_hold(11 * 3_600),
+            !stop_follows_tonights_hold(t(8, 30)),
+            "08:30 IST is a new day"
+        );
+        assert!(
+            !stop_follows_tonights_hold(t(11, 0)),
             "mid-session stays loud"
         );
-        // 2026-10-22 (plan item 64): the 16:30 stop's window opens at 16:25.
         assert!(
-            stop_follows_tonights_hold(16 * 3_600 + 25 * 60),
-            "16:25 IST, the stop window"
-        );
-        assert!(
-            stop_follows_tonights_hold(16 * 3_600 + 30 * 60),
-            "the 16:30 daily stop of a held box"
-        );
-        assert!(
-            !stop_follows_tonights_hold(16 * 3_600 + 25 * 60 - 1),
-            "16:24:59 IST stays loud"
+            !stop_follows_tonights_hold(t(16, 30)),
+            "16:30 IST is inside regular MCX Choice B runtime, stays loud"
         );
         HELD_TONIGHT.store(false, Ordering::Release);
     }
@@ -2130,5 +2287,141 @@ mod tests {
         std::fs::write(dir.join("depth-dhan-3.ilp"), b"row\n").unwrap();
         assert_eq!(waiting_spill_files(&dir), 2, "both kinds in one folder");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Wave 47 RT4-#3: on Muhurat dates a held stop in `[16:25, 07:40)` IST
+    /// (wrapping midnight) classifies quiet `ScheduledStop`; on regular
+    /// weekdays only `[00:30, 07:40)` IST does.
+    #[test]
+    fn test_stop_follows_tonights_hold_with_muhurat_covers_muhurat_evening_and_regular_overnight() {
+        let _guard = HELD_TONIGHT_TEST_LOCK.lock().expect("lock");
+        let t = |h: u32, m: u32| h * 3_600 + m * 60;
+
+        HELD_TONIGHT.store(false, Ordering::Release);
+        assert!(!stop_follows_tonights_hold_with_muhurat(t(16, 45), true));
+        assert!(!stop_follows_tonights_hold_with_muhurat(t(1, 30), false));
+
+        HELD_TONIGHT.store(true, Ordering::Release);
+        // Muhurat date: [16:25, 07:40) IST wrapping midnight is quiet.
+        assert!(!stop_follows_tonights_hold_with_muhurat(t(14, 30), true));
+        assert!(!stop_follows_tonights_hold_with_muhurat(
+            t(16, 25) - 1,
+            true
+        ));
+        assert!(stop_follows_tonights_hold_with_muhurat(t(16, 25), true));
+        assert!(stop_follows_tonights_hold_with_muhurat(t(16, 45), true));
+        assert!(stop_follows_tonights_hold_with_muhurat(t(20, 0), true));
+        assert!(stop_follows_tonights_hold_with_muhurat(t(23, 59), true));
+        assert!(stop_follows_tonights_hold_with_muhurat(t(0, 0), true));
+        assert!(stop_follows_tonights_hold_with_muhurat(t(0, 15), true));
+        assert!(stop_follows_tonights_hold_with_muhurat(t(7, 39), true));
+        assert!(!stop_follows_tonights_hold_with_muhurat(t(7, 40), true));
+
+        // Regular weekday: 16:25..00:29 stays loud; [00:30, 07:40) is quiet.
+        assert!(!stop_follows_tonights_hold_with_muhurat(t(16, 25), false));
+        assert!(!stop_follows_tonights_hold_with_muhurat(t(16, 45), false));
+        assert!(!stop_follows_tonights_hold_with_muhurat(
+            t(0, 30) - 1,
+            false
+        ));
+        assert!(stop_follows_tonights_hold_with_muhurat(t(0, 30), false));
+        assert!(stop_follows_tonights_hold_with_muhurat(t(7, 39), false));
+        assert!(!stop_follows_tonights_hold_with_muhurat(t(7, 40), false));
+
+        HELD_TONIGHT.store(false, Ordering::Release);
+    }
+
+    /// Wave 47 RT4-#4: SSM `drain-hold` writes and `HELD_TONIGHT` open at
+    /// `00:15 IST` on regular weekdays (15 min before `00:30`, strictly inside
+    /// `DRAIN_HOLD_TTL_SECS`) and `16:15 IST` on Muhurat days, so a routine
+    /// `15:46` NSE cleanup never writes an SSM record on regular MCX nights.
+    #[test]
+    fn test_in_ssm_write_window_opens_at_0015_regular_and_1615_muhurat() {
+        let t = |h: u64, m: u64| h * 3_600 + m * 60;
+        // Regular weekdays: closed across 15:45..00:14:59, open across [00:15, 07:30).
+        for (secs, expected, label) in [
+            (t(15, 45), false, "15:45 NSE close"),
+            (t(15, 46), false, "15:46 routine NSE cleanup"),
+            (t(16, 15), false, "16:15 regular afternoon"),
+            (t(18, 30), false, "18:30 MCX evening"),
+            (t(23, 59) + 59, false, "23:59:59 regular"),
+            (0, false, "00:00:00 regular"),
+            (t(0, 15) - 1, false, "00:14:59 regular"),
+            (t(0, 15), true, "00:15:00 regular SSM write open"),
+            (t(0, 30), true, "00:30:00 jitter open"),
+            (t(0, 35), true, "00:35:00 daily_stop"),
+            (t(7, 30) - 1, true, "07:29:59 before ceiling"),
+            (t(7, 30), false, "07:30:00 ceiling"),
+            (t(9, 15), false, "09:15:00 market open"),
+        ] {
+            assert_eq!(in_ssm_write_window(secs, false), expected, "{label}");
+        }
+
+        // Muhurat days: open across [16:15, 07:30) wrapping midnight.
+        for (secs, expected, label) in [
+            (t(15, 45), false, "15:45 Muhurat before 16:15"),
+            (t(16, 15) - 1, false, "16:14:59 Muhurat"),
+            (t(16, 15), true, "16:15:00 Muhurat SSM write open"),
+            (t(16, 40), true, "16:40:00 Muhurat box_stop"),
+            (t(23, 59) + 59, true, "23:59:59 Muhurat"),
+            (0, true, "00:00:00 Muhurat overnight"),
+            (t(0, 14), true, "00:14:00 Muhurat overnight"),
+            (t(7, 30) - 1, true, "07:29:59 Muhurat ceiling edge"),
+            (t(7, 30), false, "07:30:00 Muhurat ceiling"),
+            (t(14, 15), false, "14:15:00 Muhurat session"),
+        ] {
+            assert_eq!(in_ssm_write_window(secs, true), expected, "{label}");
+        }
+    }
+
+    /// Wave 47 RT3-C4 / RT4-#1: pausing `ProgressTracker` during ~8 hours of
+    /// live MCX capture (15:45..23:39 summer / 00:04 winter) clears the anchor
+    /// so the 1-hour stall clock starts fresh once MCX settles, never latching
+    /// `stalled = true` on the first minute after MCX closes.
+    #[test]
+    fn test_pause_clears_anchor_so_8h_mcx_session_never_latches_stall() {
+        let wal_waiting = DayWork {
+            wal_backlog: Some(42),
+            wal_holding: true,
+            ..done_work()
+        };
+        let mut tracker = ProgressTracker::default();
+        let t_1545 = 1_800_000_000_i64;
+        // Anchor taken before pause, then 8 hours of live MCX capture (every minute paused).
+        assert!(!tracker.observe_with_archive(&wal_waiting, 0, 0, t_1545));
+        for mins in 1..=(8 * 60) {
+            tracker.pause();
+            let _ = t_1545 + mins * 60;
+        }
+        // At 00:04 IST (8h19m later), MCX settles: first observation re-anchors (NOT stalled!).
+        let t_0004 = t_1545 + 8 * 3_600 + 19 * 60;
+        assert!(
+            !tracker.observe_with_archive(&wal_waiting, 0, 0, t_0004),
+            "first reading after MCX pause must re-anchor rather than immediately stalling"
+        );
+        // Still not stalled 59m59s later; stalls only after a full fresh hour without progress.
+        assert!(!tracker.observe_with_archive(
+            &wal_waiting,
+            0,
+            0,
+            t_0004 + DRAIN_HOLD_STALL_SECS - 1
+        ));
+        assert!(tracker.observe_with_archive(&wal_waiting, 0, 0, t_0004 + DRAIN_HOLD_STALL_SECS));
+    }
+
+    /// Wave 47 RT3-C4 / RT4-#1: `stall_releases_hold_with_mcx` never releases
+    /// while `mcx_blocked` is true, and otherwise preserves `stall_releases_hold`.
+    #[test]
+    fn test_stall_releases_hold_with_mcx_exempts_live_mcx_capture() {
+        let export = DayWork {
+            brutex_export_pending: true,
+            ..done_work()
+        };
+        assert!(!stall_releases_hold_with_mcx(true, &done_work(), true));
+        assert!(!stall_releases_hold_with_mcx(false, &done_work(), true));
+        assert!(!stall_releases_hold_with_mcx(true, &export, true));
+        assert!(stall_releases_hold_with_mcx(true, &done_work(), false));
+        assert!(!stall_releases_hold_with_mcx(false, &done_work(), false));
+        assert!(!stall_releases_hold_with_mcx(true, &export, false));
     }
 }

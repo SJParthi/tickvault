@@ -392,12 +392,52 @@ pub(super) fn late_chase_until(attach_started_ist: u32) -> u32 {
         .max(attach_started_ist.saturating_add(LATE_CHASE_AFTER_START_SECS))
 }
 
-/// Whether this attempt must finish because the next one would land on the hard
-/// stop, whose arm reports an unfinished attach and skips the normal finish
-/// (an app restarted after the close would log a false error every evening).
+/// Whether this attempt must finish before `hard_stop_ist` because the next
+/// poll would land on or past it. Pure, O(1).
+pub(super) fn is_last_attempt_before(now_ist: u32, hard_stop_ist: u32) -> bool {
+    u64::from(now_ist).saturating_add(preopen_retry_secs(now_ist)) >= u64::from(hard_stop_ist)
+}
+
+/// Whether this attempt must finish because the next one would land on the NSE
+/// hard stop, whose arm reports an unfinished attach and skips the normal
+/// finish (an app restarted after the close would log a false error every
+/// evening).
 pub(super) fn is_last_attempt(now_ist: u32) -> bool {
-    u64::from(now_ist).saturating_add(preopen_retry_secs(now_ist))
-        >= u64::from(DEPTH_ATTACH_HARD_STOP_IST_SECS)
+    is_last_attempt_before(now_ist, DEPTH_ATTACH_HARD_STOP_IST_SECS)
+}
+
+/// MCX Choice B contract-chase hard stop on `date` (`23:30` summer / `23:55`
+/// winter IST; Wave 47 RT2-F4). Pure, O(1).
+pub(super) fn mcx_attach_hard_stop_ist_secs(date: chrono::NaiveDate) -> u32 {
+    tickvault_common::session_window::mcx_close_secs_of_day_ist(date)
+}
+
+/// Effective hard stop for contract attach / late top-up chase (Wave 47 RT2-F4):
+/// - Special-session clock (Muhurat/drill) keeps `DEPTH_ATTACH_HARD_STOP_IST_SECS`
+///   because [`AttachClock::at`] already maps that session's close to it.
+/// - Regular days extend contract chase past NSE's `15:45 IST` depth stop to
+///   `mcx_close_secs_of_day_ist(date)` (`23:30` summer / `23:55` winter IST) so
+///   an evening restart chases late-priced MCX `OPTFUT` chains cleanly. Pure, O(1).
+pub(super) fn effective_contract_hard_stop_ist_secs(
+    clock: AttachClock,
+    date: chrono::NaiveDate,
+) -> u32 {
+    if clock.is_special() {
+        DEPTH_ATTACH_HARD_STOP_IST_SECS
+    } else {
+        DEPTH_ATTACH_HARD_STOP_IST_SECS.max(mcx_attach_hard_stop_ist_secs(date))
+    }
+}
+
+/// True after NSE's `15:45 IST` depth hard stop on a non-special day so an
+/// evening restart cleanly skips NSE depth (`depth_done = true`, zero false
+/// error) while keeping MCX contract attach/top-up active until MCX close
+/// (Wave 47 RT2-F4). Pure, O(1).
+pub(super) const fn should_skip_nse_depth_after_close(
+    now_ist: u32,
+    is_special_clock: bool,
+) -> bool {
+    !is_special_clock && now_ist >= DEPTH_ATTACH_HARD_STOP_IST_SECS
 }
 
 /// How long the attach sleeps before its next attempt.
@@ -706,9 +746,17 @@ pub(super) fn place_late_contracts_in_order(
     if wanted.is_empty() {
         return LatePlacement::default();
     }
-    let other_room = at
-        .unopened_room
-        .saturating_add(spot.as_ref().map_or(0, |(_, room)| *room));
+    // Wave 47 RT2-F4: Socket 0 (`spot`) is strictly NSE CAS isolated and may
+    // never accept `ExchangeSegment::McxComm`, so only non-MCX contracts count
+    // against Socket 0's usable room ahead of the contract sockets.
+    let non_mcx_wanted = wanted
+        .iter()
+        .filter(|inst| inst.segment != tickvault_common::types::ExchangeSegment::McxComm)
+        .count();
+    let usable_spot_room = spot
+        .as_ref()
+        .map_or(0, |(_, room)| (*room).min(non_mcx_wanted));
+    let other_room = at.unopened_room.saturating_add(usable_spot_room);
     let mut down = take_down_sockets(live, reconcile, at.loss_word, other_room);
     let down_room = down
         .iter()
@@ -741,18 +789,27 @@ pub(super) fn place_late_contracts_in_order(
     }
     let rest = widen_delta(&wanted, sent);
     if let Some(slot) = spot {
-        let slot = std::slice::from_mut(slot);
-        let budget = rest.len();
-        top_up_late_contracts_acked(
-            &rest,
-            sent,
-            slot,
-            pending,
-            at.attempts,
-            budget,
-            down_room,
-            reconcile,
-        );
+        // Wave 47 RT2-F4: never place `ExchangeSegment::McxComm` onto Socket 0
+        // (`spot_topup`) so Socket 0 stays 100% NSE CAS isolated.
+        let non_mcx_rest: Vec<SubscribeInstrument> = rest
+            .iter()
+            .copied()
+            .filter(|inst| inst.segment != tickvault_common::types::ExchangeSegment::McxComm)
+            .collect();
+        if !non_mcx_rest.is_empty() {
+            let slot = std::slice::from_mut(slot);
+            let budget = non_mcx_rest.len();
+            top_up_late_contracts_acked(
+                &non_mcx_rest,
+                sent,
+                slot,
+                pending,
+                at.attempts,
+                budget,
+                down_room,
+                reconcile,
+            );
+        }
     }
     if !down.is_empty() {
         let rest = widen_delta(&wanted, sent);
@@ -799,8 +856,21 @@ pub(super) fn place_late_contracts(
     let reconcile = ctx.subscribe_reconcile;
     let mut live = std::mem::take(&mut *ctx.live_topups);
     let mut spot = ctx.spot_topup.take();
-    let offered_spot = if ctx.spot_topup_used {
+    // If Socket 0 overflow already moved Socket 0's leftover room into
+    // `live_topups` (`spot_topup_used == true`), temporarily pull Socket 0 out
+    // of `live` and offer it through `spot` so `place_late_contracts_in_order`
+    // keeps `ExchangeSegment::McxComm` off Socket 0 in both states (RT2-F4).
+    let mut extracted_used_spot: Option<(usize, TopUpSlot)> = if ctx.spot_topup_used {
+        spot.as_ref().and_then(|(spot_tx, _)| {
+            live.iter()
+                .position(|(tx, _)| tx.same_channel(spot_tx))
+                .map(|idx| (idx, live.remove(idx)))
+        })
+    } else {
         None
+    };
+    let offered_spot = if ctx.spot_topup_used {
+        extracted_used_spot.as_mut().map(|(_, slot)| slot)
     } else {
         spot.as_mut()
     };
@@ -816,6 +886,10 @@ pub(super) fn place_late_contracts(
             open_sockets_for_late_contracts(rest, &mut ctx, sent, pool_dialed, live, attempts)
         },
     );
+    if let Some((idx, slot)) = extracted_used_spot {
+        let insert_at = idx.min(live.len());
+        live.insert(insert_at, slot);
+    }
     *ctx.live_topups = live;
     *ctx.spot_topup = spot;
     if !result.placed.is_empty()
@@ -869,5 +943,563 @@ pub(super) fn write_back_widen_rooms(
     }
     for (room, (_, live_room)) in rooms.zip(live_topups.iter_mut()) {
         *live_room = room;
+    }
+}
+
+/// Parses `YYYY-MM-DD` (the format returned by `dhan_universe::today_ist_date`),
+/// falling back to the wall-clock IST date if malformed. Pure, O(1).
+pub(super) fn parse_today_ist_date(today_date: &str) -> chrono::NaiveDate {
+    chrono::NaiveDate::parse_from_str(today_date, "%Y-%m-%d").unwrap_or_else(|_| {
+        let ist_secs = chrono::Utc::now().timestamp().saturating_add(i64::from(
+            tickvault_common::constants::IST_UTC_OFFSET_SECONDS,
+        ));
+        chrono::DateTime::from_timestamp(ist_secs, 0)
+            .map(|dt| dt.date_naive())
+            .unwrap_or_else(|| chrono::DateTime::UNIX_EPOCH.date_naive())
+    })
+}
+
+/// Segment-scoped catch-up seal cutoffs `(cutoff_non_mcx, cutoff_mcx)`
+/// (Wave 47 RT1-#1 / RT3-C1).
+///
+/// Both segments start from the normal watermark-backed cutoff
+/// `min(watermark, wall) - CATCHUP_LATENESS_MARGIN_SECS`. Outside WAL replay
+/// with a live wall reading, each segment advances independently by
+/// [`super::close_seal::ClosePlan::cutoff_for_segment`]:
+/// - Non-MCX (`EXCHANGE_SEGMENT_NSE_FNO`) seals at `15:49:05 IST` (`16:45`
+///   cutoff, or Muhurat end + longest bucket).
+/// - MCX (`EXCHANGE_SEGMENT_MCX_COMM`) stays on `normal` at `15:49:05 IST`
+///   (sparing live evening MCX bars) and seals at `23:34:05` summer /
+///   `23:59:05` winter IST (`day_start + 86_400`, advancing `CATCHUP_PROGRESS`
+///   so `brutex_export_boot` sees MCX finality at `23:36` / `00:01 D+1`).
+/// - Past IST midnight (`00:00..00:35 D+1`) while `watermark` is still on Day
+///   `D` (`wall_day > watermark_day`), preserves Day `D`'s midnight end
+///   `(watermark_day + 1) * 86_400` so winter `00:00:05 D+1` sweeps never
+///   rewind `CATCHUP_PROGRESS` before `brutex_export_boot` checks MCX finality
+///   at `00:01 D+1`.
+///
+/// Pure, O(1), zero allocation.
+pub(super) fn compute_segment_catch_up_cutoffs(
+    close_plan: &super::close_seal::ClosePlan,
+    drain_wall_secs: u32,
+    watermark: u32,
+    replaying_wal: bool,
+) -> (u32, u32) {
+    let clock = if drain_wall_secs == 0 {
+        watermark
+    } else {
+        watermark.min(drain_wall_secs)
+    };
+    let normal = clock.saturating_sub(super::CATCHUP_LATENESS_MARGIN_SECS);
+    if replaying_wal || drain_wall_secs == 0 {
+        return (normal, normal);
+    }
+    let mut non_mcx = normal.max(close_plan.cutoff_for_segment(
+        drain_wall_secs,
+        watermark,
+        tickvault_common::constants::EXCHANGE_SEGMENT_NSE_FNO,
+    ));
+    let mut mcx = normal.max(close_plan.cutoff_for_segment(
+        drain_wall_secs,
+        watermark,
+        tickvault_common::constants::EXCHANGE_SEGMENT_MCX_COMM,
+    ));
+    let secs_per_day = tickvault_common::constants::SECONDS_PER_DAY;
+    let watermark_day = watermark / secs_per_day;
+    let wall_day = drain_wall_secs / secs_per_day;
+    let wall_day_start = wall_day.saturating_mul(secs_per_day);
+    let wall_sod = drain_wall_secs.saturating_sub(wall_day_start);
+    let prev_day_start = wall_day_start.saturating_sub(secs_per_day);
+    if watermark > 0 && wall_day > watermark_day {
+        let prev_day_start_wm = watermark_day.saturating_mul(secs_per_day);
+        let prev_day_end = prev_day_start_wm.saturating_add(secs_per_day);
+        if watermark
+            >= prev_day_start_wm
+                .saturating_add(tickvault_common::constants::MCX_OPEN_SECS_OF_DAY_IST)
+        {
+            non_mcx = non_mcx.max(prev_day_end);
+            mcx = mcx.max(prev_day_end);
+        }
+    } else if watermark > 0
+        && wall_day > 0
+        && wall_day == watermark_day
+        && wall_sod < tickvault_common::constants::MCX_OPEN_SECS_OF_DAY_IST
+        && watermark
+            >= prev_day_start.saturating_add(tickvault_common::constants::MCX_OPEN_SECS_OF_DAY_IST)
+        && normal < wall_day_start
+    {
+        // Winter MCX arrival-grace spillover (00:00..00:03 D+1) may advance
+        // `watermark` into D+1 before any D+1 session opens; keep Day-D's
+        // `86_400` (`wall_day_start`) floor intact so post-midnight sweeps
+        // never rewind `CatchUpProgress` before the 00:01 D+1 export check.
+        non_mcx = non_mcx.max(wall_day_start);
+        mcx = mcx.max(wall_day_start);
+    }
+    (non_mcx, mcx)
+}
+
+impl super::LiveIngest {
+    /// Segment-scoped lane-exit seal (Wave 47 RT3-C2):
+    /// - When a segment's flag is `false` (still inside its live ingest
+    ///   window), already-complete buckets are emitted via
+    ///   [`Self::catch_up_seal`] and any still-open buckets for that segment
+    ///   are withheld (never written truncated).
+    /// - When a segment's flag is `true` (past that segment's session close),
+    ///   all open buckets for that segment are force-sealed via
+    ///   [`tickvault_trading::candles::MultiTfAggregator::force_seal_for_segments`]
+    ///   through the same zero-drop [`super::route_catch_up_seal`] path.
+    ///
+    /// Restarting between `15:45` and `23:34/23:59 IST` passes
+    /// `(seal_non_mcx = true, seal_mcx = false)` so closed NSE/BSE bars seal
+    /// while live MCX bars are never force-sealed truncated.
+    ///
+    /// # Complexity
+    /// O(slots × TF). COLD — once per lane exit, never per tick.
+    pub fn seal_open_buckets_for_segments(
+        &mut self,
+        seal_non_mcx: bool,
+        seal_mcx: bool,
+    ) -> (u64, u64) {
+        let mut total_emitted = 0u64;
+        let mut total_dropped = 0u64;
+        if !seal_non_mcx || !seal_mcx {
+            let (catch_emitted, catch_dropped) = self.catch_up_seal();
+            total_emitted = total_emitted.saturating_add(catch_emitted);
+            total_dropped = total_dropped.saturating_add(catch_dropped);
+        }
+        if seal_non_mcx || seal_mcx {
+            let sender = tickvault_storage::seal_writer_runner::global_seal_sender();
+            let mut tally = super::SealTally::default();
+            let bars = self.aggregator.force_seal_for_segments(
+                seal_non_mcx,
+                seal_mcx,
+                |feed, security_id, segment_code, tf, state| {
+                    super::route_catch_up_seal(
+                        sender,
+                        feed,
+                        security_id,
+                        segment_code,
+                        tf,
+                        state,
+                        &mut tally,
+                    );
+                },
+            );
+            debug_assert!(
+                tally.accounts_for(bars as u64),
+                "every bar force_seal_for_segments produced must be accounted as emitted, rescued or dropped"
+            );
+            total_emitted = total_emitted.saturating_add(tally.emitted);
+            total_dropped = total_dropped.saturating_add(tally.dropped);
+            self.apply_seal_tally(tally);
+        }
+        if !seal_non_mcx || !seal_mcx {
+            let (withheld, carries) = self.aggregator.withhold_open_buckets();
+            if withheld > 0 || carries > 0 {
+                warn!(
+                    code = ErrorCode::WsGapConnectionState.code_str(),
+                    seal_non_mcx,
+                    seal_mcx,
+                    withheld,
+                    carries,
+                    "candle fold: exiting during a live segment session, so {withheld} open \
+                     bar(s) were not written and {carries} late-trade carr(ies) were dropped. \
+                     Each bar is missing the trades after the exit, so it is left missing \
+                     rather than written short."
+                );
+            }
+        }
+        (total_emitted, total_dropped)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tickvault_common::types::ExchangeSegment;
+
+    #[test]
+    fn test_mcx_attach_hard_stop_and_depth_skip_decouple_evening_restart() {
+        let summer = chrono::NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer");
+        let winter = chrono::NaiveDate::from_ymd_opt(2026, 12, 16).expect("winter");
+        let regular_clock = AttachClock::for_day(None, true, 17 * 3_600);
+        assert!(!regular_clock.is_special());
+
+        let summer_stop = effective_contract_hard_stop_ist_secs(regular_clock, summer);
+        let winter_stop = effective_contract_hard_stop_ist_secs(regular_clock, winter);
+        assert_eq!(summer_stop, 23 * 3_600 + 30 * 60);
+        assert_eq!(winter_stop, 23 * 3_600 + 55 * 60);
+
+        // At 17:00 IST on an evening restart: NSE depth skips cleanly while MCX chase stays alive.
+        let at_1700 = 17 * 3_600;
+        assert!(should_skip_nse_depth_after_close(at_1700, false));
+        assert!(is_last_attempt(at_1700));
+        assert!(!is_last_attempt_before(at_1700, summer_stop));
+        assert!(!is_last_attempt_before(at_1700, winter_stop));
+
+        // Before 15:45 IST, NSE depth is NOT skipped.
+        assert!(!should_skip_nse_depth_after_close(
+            DEPTH_ATTACH_HARD_STOP_IST_SECS - 1,
+            false
+        ));
+
+        // Last attempt before MCX close terminates cleanly without false hard-stop error.
+        let poll = u32::try_from(preopen_retry_secs(summer_stop)).expect("fits");
+        assert!(!is_last_attempt_before(summer_stop - poll - 1, summer_stop));
+        assert!(is_last_attempt_before(summer_stop - poll, summer_stop));
+        assert!(is_last_attempt_before(winter_stop, winter_stop));
+
+        // Muhurat special clock keeps DEPTH_ATTACH_HARD_STOP_IST_SECS and never skips special depth.
+        let muhurat = AttachClock::for_day(Some((18 * 3_600, 19 * 3_600)), false, 17 * 3_600);
+        assert!(muhurat.is_special());
+        assert_eq!(
+            effective_contract_hard_stop_ist_secs(muhurat, winter),
+            DEPTH_ATTACH_HARD_STOP_IST_SECS
+        );
+        assert!(!should_skip_nse_depth_after_close(at_1700, true));
+    }
+
+    #[test]
+    fn test_place_late_contracts_in_order_never_places_mcx_on_socket0() {
+        let (live_tx, mut live_rx) = tokio::sync::mpsc::channel(8);
+        let (spot_tx, mut spot_rx) = tokio::sync::mpsc::channel(8);
+
+        // Contract socket (`live`) has 0 room; Socket 0 (`spot`) has 500 free slots.
+        let mut live = vec![(live_tx, 0usize)];
+        let mut spot = (spot_tx, 500usize);
+        let selection = vec![
+            SubscribeInstrument {
+                security_id: 70_001,
+                segment: ExchangeSegment::McxComm,
+            },
+            SubscribeInstrument {
+                security_id: 70_002,
+                segment: ExchangeSegment::NseFno,
+            },
+            SubscribeInstrument {
+                security_id: 70_003,
+                segment: ExchangeSegment::McxComm,
+            },
+        ];
+        let mut sent = HashSet::new();
+        let mut pending = Vec::new();
+        let at = LateAttempt {
+            attempts: 1,
+            budget: 100,
+            unopened_room: 0,
+            loss_word: 0,
+        };
+        let result = place_late_contracts_in_order(
+            &selection,
+            &mut sent,
+            &mut pending,
+            &mut live,
+            Some(&mut spot),
+            &at,
+            None,
+            |_, _, _| 0,
+        );
+        // Only the NSE contract may land on Socket 0; both MCX contracts stay off Socket 0.
+        assert_eq!(result.placed.len(), 1);
+        assert_eq!(result.placed[0].security_id, 70_002);
+        assert_eq!(result.placed[0].segment, ExchangeSegment::NseFno);
+        assert_eq!(result.owed, 2);
+        assert_eq!(spot.1, 499);
+        assert!(live_rx.try_recv().is_err());
+
+        let cmd = spot_rx.try_recv().expect("Socket 0 received NSE top-up");
+        let LiveSubscriptionCommand::Extend { more, .. } = cmd else {
+            panic!("expected Extend command on Socket 0");
+        };
+        assert_eq!(more.len(), 1);
+        assert_eq!(more[0].segment, ExchangeSegment::NseFno);
+        assert!(spot_rx.try_recv().is_err());
+
+        // When a contract socket (`live`) DOES have room, MCX contracts place cleanly onto it.
+        live[0].1 = 10;
+        let second = place_late_contracts_in_order(
+            &selection,
+            &mut sent,
+            &mut pending,
+            &mut live,
+            Some(&mut spot),
+            &at,
+            None,
+            |_, _, _| 0,
+        );
+        assert_eq!(second.placed.len(), 2);
+        assert_eq!(second.owed, 0);
+        assert!(
+            second
+                .placed
+                .iter()
+                .all(|i| i.segment == ExchangeSegment::McxComm)
+        );
+        assert_eq!(live[0].1, 8);
+        assert_eq!(spot.1, 499, "Socket 0 room untouched by MCX placement");
+        assert!(spot_rx.try_recv().is_err());
+        assert!(live_rx.try_recv().is_ok());
+    }
+
+    fn ticker_packet(security_id: u32, segment_code: u8, ltp: f32, ltt: u32) -> [u8; 16] {
+        let mut p = [0u8; 16];
+        p[0] = 2;
+        p[1] = 16;
+        p[3] = segment_code;
+        p[4..8].copy_from_slice(&security_id.to_le_bytes());
+        p[8..12].copy_from_slice(&ltp.to_le_bytes());
+        p[12..16].copy_from_slice(&ltt.to_le_bytes());
+        p
+    }
+
+    fn fold_seg(
+        ingest: &mut super::super::LiveIngest,
+        security_id: u32,
+        segment_code: u8,
+        ltp: f32,
+        ltt: u32,
+        received_ist: u32,
+    ) {
+        let packet = ticker_packet(security_id, segment_code, ltp, ltt);
+        let received_utc_secs =
+            i64::from(received_ist) - tickvault_common::constants::IST_UTC_OFFSET_SECONDS_I64;
+        let parsed = tickvault_core::parser::dispatcher::dispatch_frame(
+            &packet,
+            received_utc_secs * 1_000_000_000,
+        )
+        .expect("parse");
+        let tickvault_core::parser::ParsedFrame::Tick(tick) = parsed else {
+            panic!("expected tick");
+        };
+        let _ = ingest.ingest_tick(
+            &tick,
+            u64::from(received_ist),
+            u64::from(received_ist) * 1_000,
+        );
+    }
+
+    fn total_sealed(ingest: &super::super::LiveIngest) -> u64 {
+        ingest.seals_emitted() + ingest.seals_dropped() + ingest.seals_rescued()
+    }
+
+    fn run_catch_up_sweep(ingest: &mut super::super::LiveIngest) {
+        ingest.begin_catch_up_seal();
+        while ingest.catch_up.is_some() {
+            let _ = ingest.step_idle_work();
+        }
+    }
+
+    /// Wave 47 RT3-C2: restarting between `15:45` and `23:34/23:59 IST` passes
+    /// `(seal_non_mcx = true, seal_mcx = false)` so closed NSE bars force-seal
+    /// while live MCX open buckets are withheld (never written truncated).
+    #[test]
+    fn test_seal_open_buckets_for_segments() {
+        use tickvault_common::constants::{EXCHANGE_SEGMENT_MCX_COMM, EXCHANGE_SEGMENT_NSE_FNO};
+        use tickvault_common::feed::Feed;
+        use tickvault_storage::tick_persistence::TickWriter;
+        use tickvault_trading::candles::TF_COUNT;
+
+        let summer = chrono::NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer");
+        let day = tickvault_storage::ltt_correction::date_ist_day(summer);
+        let day_start = u32::try_from(day * 86_400).expect("fits");
+        let at = |h: u32, m: u32, s: u32| day_start + h * 3_600 + m * 60 + s;
+
+        let make_pair = || {
+            let mut ingest = super::super::LiveIngest::new(TickWriter::for_test(Feed::Dhan), 8);
+            ingest.close_plan = super::super::close_seal::ClosePlan::build(day, true, None);
+            // Open NSE bar at 15:44:50 + open MCX bar at 15:45:50; wall at 15:46:00
+            // (past NSE close 15:45, before 15:49:05 close seal, while MCX is live).
+            fold_seg(
+                &mut ingest,
+                10_001,
+                EXCHANGE_SEGMENT_NSE_FNO,
+                100.0,
+                at(15, 44, 50),
+                at(15, 44, 50),
+            );
+            fold_seg(
+                &mut ingest,
+                20_001,
+                EXCHANGE_SEGMENT_MCX_COMM,
+                75_000.0,
+                at(15, 45, 50),
+                at(15, 45, 50),
+            );
+            ingest.note_wall_clock(i64::from(at(15, 46, 0)) * 1_000_000_000);
+            ingest
+        };
+
+        // Case 1: evening restart `(true, false)` -> NSE sealed, MCX withheld.
+        let mut evening = make_pair();
+        let _ = evening.seal_open_buckets_for_segments(true, false);
+        assert_eq!(
+            total_sealed(&evening),
+            TF_COUNT as u64,
+            "closed NSE open buckets must force-seal while live MCX open buckets are withheld"
+        );
+        assert_eq!(
+            evening.aggregator.force_seal_all(|_, _, _, _, _| {}),
+            0,
+            "withheld live MCX buckets must not remain open"
+        );
+
+        // Case 2: full close `(true, true)` -> both NSE and MCX sealed.
+        let mut full_close = make_pair();
+        let _ = full_close.seal_open_buckets_for_segments(true, true);
+        assert_eq!(
+            total_sealed(&full_close),
+            (2 * TF_COUNT) as u64,
+            "post-MCX exit must seal both NSE and MCX"
+        );
+
+        // Case 3: mid-day restart `(false, false)` -> neither open bar force-sealed.
+        let mut midday = make_pair();
+        let _ = midday.seal_open_buckets_for_segments(false, false);
+        assert_eq!(
+            total_sealed(&midday),
+            0,
+            "mid-session exit must withhold both open NSE and MCX bars"
+        );
+    }
+
+    /// Wave 47 RT1-#1 / RT3-C1: per-segment close seal seals NSE at `15:49:05 IST`
+    /// while sparing live MCX bars, then seals MCX at Choice B close (`23:34:05`
+    /// summer / `23:59:05` winter) and keeps published `CATCHUP_PROGRESS` at
+    /// `day_start + 86_400` even across IST midnight (`00:00:05 D+1`) so
+    /// `brutex_export_boot` sees MCX finality at `23:36` / `00:01 D+1`.
+    #[test]
+    fn test_per_segment_close_seal_spares_mcx_at_154905_and_seals_at_choice_b_close() {
+        use tickvault_common::constants::{EXCHANGE_SEGMENT_MCX_COMM, EXCHANGE_SEGMENT_NSE_FNO};
+        use tickvault_common::feed::Feed;
+        use tickvault_storage::tick_persistence::TickWriter;
+        use tickvault_trading::candles::TF_COUNT;
+
+        // 1. Summer day (`2026-07-15`, MCX closes 23:30, close seal 23:34:05).
+        static SUMMER_PROGRESS: super::super::CatchUpProgress =
+            super::super::CatchUpProgress::new();
+        let summer = chrono::NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer");
+        let s_day = tickvault_storage::ltt_correction::date_ist_day(summer);
+        let s_start = u32::try_from(s_day * 86_400).expect("fits");
+        let s_at = |h: u32, m: u32, s: u32| s_start + h * 3_600 + m * 60 + s;
+
+        let mut ingest = super::super::LiveIngest::new(TickWriter::for_test(Feed::Dhan), 8);
+        ingest.catch_up_progress = &SUMMER_PROGRESS;
+        ingest.close_plan = super::super::close_seal::ClosePlan::build(s_day, true, None);
+        fold_seg(
+            &mut ingest,
+            11_001,
+            EXCHANGE_SEGMENT_NSE_FNO,
+            100.0,
+            s_at(15, 44, 50),
+            s_at(15, 44, 50),
+        );
+        fold_seg(
+            &mut ingest,
+            21_001,
+            EXCHANGE_SEGMENT_MCX_COMM,
+            75_000.0,
+            s_at(15, 48, 50),
+            s_at(15, 48, 50),
+        );
+
+        // At 15:49:05 IST: NSE seals (`16:45`), MCX stays open (`15:44:50`),
+        // published floor = `16:45` (>= 16:15 NSE target, < 24:00 MCX target).
+        ingest.note_wall_clock(i64::from(s_at(15, 49, 5)) * 1_000_000_000);
+        let (c_nse, c_mcx) = ingest.catch_up_cutoffs();
+        assert_eq!(c_nse, s_at(16, 45, 0));
+        assert!(c_mcx < s_at(15, 48, 0), "MCX cutoff stays on live normal");
+        run_catch_up_sweep(&mut ingest);
+        assert_eq!(
+            total_sealed(&ingest),
+            TF_COUNT as u64,
+            "only NSE sealed at 15:49:05; live MCX bar spared"
+        );
+        assert_eq!(
+            SUMMER_PROGRESS.load().map(|(f, _)| f),
+            Some(s_at(16, 45, 0))
+        );
+
+        // Evening MCX tick at 23:29:50, then summer close seal at 23:34:05 IST.
+        fold_seg(
+            &mut ingest,
+            21_001,
+            EXCHANGE_SEGMENT_MCX_COMM,
+            75_200.0,
+            s_at(23, 29, 50),
+            s_at(23, 29, 50),
+        );
+        ingest.note_wall_clock(i64::from(s_at(23, 34, 5)) * 1_000_000_000);
+        let (_, c_mcx_close) = ingest.catch_up_cutoffs();
+        assert_eq!(c_mcx_close, s_start + 86_400);
+        run_catch_up_sweep(&mut ingest);
+        assert_eq!(
+            SUMMER_PROGRESS.load().map(|(f, _)| f),
+            Some(s_start + 86_400),
+            "published floor advances to 86_400 so brutex_export_boot sees summer MCX finality at 23:36"
+        );
+        assert_eq!(
+            ingest.aggregator.force_seal_all(|_, _, _, _, _| {}),
+            0,
+            "every MCX bucket sealed cleanly at 23:34:05"
+        );
+
+        // 2. Winter day (`2026-12-16`, MCX closes 23:55, close seal 23:59:05,
+        //    brutex export checks finality at `00:01 D+1` after midnight).
+        static WINTER_PROGRESS: super::super::CatchUpProgress =
+            super::super::CatchUpProgress::new();
+        let winter = chrono::NaiveDate::from_ymd_opt(2026, 12, 16).expect("winter");
+        let w_day = tickvault_storage::ltt_correction::date_ist_day(winter);
+        let w_start = u32::try_from(w_day * 86_400).expect("fits");
+        let w_at = |h: u32, m: u32, s: u32| w_start + h * 3_600 + m * 60 + s;
+
+        let mut w_ingest = super::super::LiveIngest::new(TickWriter::for_test(Feed::Dhan), 8);
+        w_ingest.catch_up_progress = &WINTER_PROGRESS;
+        w_ingest.close_plan = super::super::close_seal::ClosePlan::build(w_day, true, None);
+        fold_seg(
+            &mut w_ingest,
+            22_001,
+            EXCHANGE_SEGMENT_MCX_COMM,
+            76_000.0,
+            w_at(23, 54, 50),
+            w_at(23, 54, 50),
+        );
+        // 23:59:04 is still 1s before winter close seal.
+        w_ingest.note_wall_clock(i64::from(w_at(23, 59, 4)) * 1_000_000_000);
+        assert!(w_ingest.catch_up_cutoffs().1 < w_start + 86_400);
+        // 23:59:05 fires winter MCX close seal -> floor = w_start + 86_400.
+        w_ingest.note_wall_clock(i64::from(w_at(23, 59, 5)) * 1_000_000_000);
+        run_catch_up_sweep(&mut w_ingest);
+        assert_eq!(
+            WINTER_PROGRESS.load().map(|(f, _)| f),
+            Some(w_start + 86_400)
+        );
+        assert_eq!(w_ingest.aggregator.force_seal_all(|_, _, _, _, _| {}), 0);
+
+        // 00:00:05 D+1 (after midnight, before 00:01 D+1 brutex export):
+        // floor MUST NOT rewind below `w_start + 86_400`!
+        w_ingest.note_wall_clock(i64::from(w_start + 86_405) * 1_000_000_000);
+        run_catch_up_sweep(&mut w_ingest);
+        assert_eq!(
+            WINTER_PROGRESS.load().map(|(f, _)| f),
+            Some(w_start + 86_400),
+            "post-midnight 00:00:05 D+1 sweep must preserve Day-D 86_400 floor for 00:01 D+1 export"
+        );
+    }
+
+    /// Wave 47 RT2-F6: `reset_ranking_daily` clears `MCX_FUTCOM_SPOT_IDS` so
+    /// expired Day-T MCX `FUTCOM` IDs never bleed across IST midnight.
+    #[test]
+    fn test_reset_ranking_daily_clears_mcx_futcom_spot_ids() {
+        use tickvault_common::feed::Feed;
+        use tickvault_storage::tick_persistence::TickWriter;
+
+        super::super::set_mcx_futcom_spot_ids(&[987_654]);
+        assert!(super::super::is_mcx_futcom_spot_id(987_654));
+        let mut ingest = super::super::LiveIngest::new(TickWriter::for_test(Feed::Dhan), 4);
+        ingest.reset_ranking_daily();
+        assert!(
+            !super::super::is_mcx_futcom_spot_id(987_654),
+            "daily midnight reset must clear expired MCX FUTCOM spot IDs"
+        );
     }
 }

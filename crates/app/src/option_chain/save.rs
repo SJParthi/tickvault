@@ -29,13 +29,16 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use tickvault_common::config::{ApplicationConfig, QuestDbConfig};
+use tickvault_common::constants::{
+    EXCHANGE_SEGMENT_MCX_COMM, EXCHANGE_SEGMENT_NSE_FNO, MCX_OPEN_SECS_OF_DAY_IST,
+};
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::feed::Feed;
 use tickvault_common::market_hours::{
     installed_calendar_session_day, installed_muhurat_session_secs,
 };
 use tickvault_common::option_chain::{ChainGroup, ChainRow, ChainSnapshot};
-use tickvault_common::session_window::row_is_in_an_open_window;
+use tickvault_common::session_window::{mcx_close_secs_of_day_ist, row_is_in_an_open_window};
 use tickvault_common::types::ExchangeSegment;
 use tickvault_storage::ilp_overflow::{count_given_up_rows, register_given_up_rows};
 use tickvault_storage::option_greeks_persistence::{
@@ -98,20 +101,45 @@ fn session_has(trading: Option<bool>, special: Option<(u32, u32)>, secs_of_day: 
     })
 }
 
+/// Whether `segment` is inside its option-saving window at `minute_ist_secs`.
+/// `NSE_FNO` keeps `09:15..15:45 IST` (or Muhurat); `MCX_COMM` runs `09:00`
+/// through `mcx_close_secs_of_day_ist(date)` (`23:30` summer / `23:55` winter
+/// IST); all other segments (including `BSE_FNO`) are refused. Pure, O(1).
+fn group_window_open(segment: u8, minute_ist_secs: i64, from_ns: i64, day_ok: bool) -> bool {
+    if !day_ok {
+        return false;
+    }
+    let sod = minute_ist_secs.rem_euclid(SECS_PER_DAY);
+    match segment {
+        EXCHANGE_SEGMENT_NSE_FNO => {
+            row_is_in_an_open_window(from_ns) && sod >= OPTIONS_OPEN_SECS_OF_DAY
+        }
+        EXCHANGE_SEGMENT_MCX_COMM => {
+            let day = minute_ist_secs.div_euclid(SECS_PER_DAY);
+            let Some(date) = tickvault_storage::ltt_correction::ist_day_date(day) else {
+                return false;
+            };
+            sod >= i64::from(MCX_OPEN_SECS_OF_DAY_IST)
+                && sod < i64::from(mcx_close_secs_of_day_ist(date))
+        }
+        _ => false,
+    }
+}
+
 /// The rows a picture gives: every contract that sent a packet in its minute,
-/// while options trade. O(contracts).
+/// while its segment's options trade. O(contracts).
 fn rows_of(s: &ChainSnapshot, yearly_rate: f64) -> impl Iterator<Item = OptionGreeksRow<'_>> {
     let from_ns = s.minute_ist_secs.saturating_mul(NANOS_PER_SEC);
-    let open = row_is_in_an_open_window(from_ns)
-        && s.minute_ist_secs.rem_euclid(SECS_PER_DAY) >= OPTIONS_OPEN_SECS_OF_DAY
-        && day_has_this_minute(s.minute_ist_secs);
-    let groups = if open { s.groups.as_slice() } else { &[] };
-    groups.iter().flat_map(move |g| {
-        s.rows_of(g)
-            .iter()
-            .filter(move |r| r.updated_ist_ns.is_some_and(|at| at >= from_ns))
-            .filter_map(move |r| row_for(s.minute_ist_secs, g, r, yearly_rate))
-    })
+    let day_ok = day_has_this_minute(s.minute_ist_secs);
+    s.groups
+        .iter()
+        .filter(move |g| group_window_open(g.option_segment, s.minute_ist_secs, from_ns, day_ok))
+        .flat_map(move |g| {
+            s.rows_of(g)
+                .iter()
+                .filter(move |r| r.updated_ist_ns.is_some_and(|at| at >= from_ns))
+                .filter_map(move |r| row_for(s.minute_ist_secs, g, r, yearly_rate))
+        })
 }
 
 /// Counts the rows of a minute that will not be saved. O(contracts).
@@ -444,5 +472,82 @@ mod tests {
     fn test_save_minute_without_a_saver_does_nothing() {
         save_minute(&picture(ten()));
         assert!(SAVER.get().is_none());
+    }
+
+    #[test]
+    fn test_wave47_rows_of_mcx_summer_winter_mixed_and_bse_refused() {
+        use chrono::NaiveDate;
+        use tickvault_common::constants::EXCHANGE_SEGMENT_BSE_FNO;
+        use tickvault_storage::ltt_correction::date_ist_day;
+
+        let mixed_picture = |minute: i64| -> ChainSnapshot {
+            let mut nse_row = blank_row(101, 2_455_000, OptionLeg::Ce);
+            nse_row.segment = EXCHANGE_SEGMENT_NSE_FNO;
+            nse_row.updated_ist_ns = Some(minute * NS);
+
+            let mut mcx_row = blank_row(201, 600_000, OptionLeg::Ce);
+            mcx_row.segment = EXCHANGE_SEGMENT_MCX_COMM;
+            mcx_row.updated_ist_ns = Some(minute * NS);
+
+            let mut bse_row = blank_row(301, 8_000_000, OptionLeg::Ce);
+            bse_row.segment = EXCHANGE_SEGMENT_BSE_FNO;
+            bse_row.updated_ist_ns = Some(minute * NS);
+
+            let group = |u: &str, seg: u8, rows: std::ops::Range<usize>| ChainGroup {
+                underlying: Arc::from(u),
+                underlying_key: Some((13, seg)),
+                option_segment: seg,
+                kind: DerivativeKind::Stock,
+                expiry_ymd: 20_261_229,
+                ends_ist_secs: Ok(minute + 1_000),
+                spot_paise: Some(600_000),
+                spot_trade_ist_secs: Some(minute + 58),
+                at_the_money_paise: Err(Unknown::NoSpot),
+                strikes_listed: 1,
+                contracts_listed: 1,
+                contracts_watched: 1,
+                pcr: Pcr::default(),
+                history: Arc::from([]),
+                rows,
+            };
+
+            ChainSnapshot {
+                minute_ist_secs: minute,
+                built_ist_ns: (minute + 62) * NS,
+                since_ist_ns: None,
+                packets_missed: 0,
+                unplaced: 0,
+                old_after_secs: 5,
+                groups: vec![
+                    group("NIFTY", EXCHANGE_SEGMENT_NSE_FNO, 0..1),
+                    group("CRUDEOIL", EXCHANGE_SEGMENT_MCX_COMM, 1..2),
+                    group("SENSEX", EXCHANGE_SEGMENT_BSE_FNO, 2..3),
+                ],
+                rows: vec![nse_row, mcx_row, bse_row],
+            }
+        };
+
+        let segs_at = |day: NaiveDate, h: i64, m: i64| -> Vec<&'static str> {
+            let minute = date_ist_day(day) * SECS_PER_DAY + h * 3_600 + m * 60;
+            let snap = mixed_picture(minute);
+            rows_of(&snap, 0.07).map(|r| r.segment).collect()
+        };
+
+        // Winter day (2026-12-24): MCX [09:00, 23:55), NSE [09:15, 15:45), BSE always refused.
+        let winter = NaiveDate::from_ymd_opt(2026, 12, 24).expect("winter");
+        assert!(segs_at(winter, 8, 59).is_empty());
+        assert_eq!(segs_at(winter, 9, 0), vec!["MCX_COMM"]);
+        assert_eq!(segs_at(winter, 9, 14), vec!["MCX_COMM"]);
+        assert_eq!(segs_at(winter, 9, 15), vec!["NSE_FNO", "MCX_COMM"]);
+        assert_eq!(segs_at(winter, 15, 44), vec!["NSE_FNO", "MCX_COMM"]);
+        assert_eq!(segs_at(winter, 15, 45), vec!["MCX_COMM"]);
+        assert_eq!(segs_at(winter, 22, 0), vec!["MCX_COMM"]);
+        assert_eq!(segs_at(winter, 23, 54), vec!["MCX_COMM"]);
+        assert!(segs_at(winter, 23, 55).is_empty());
+
+        // Summer day (2026-07-15, US DST): MCX closes at 23:30 IST.
+        let summer = NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer");
+        assert_eq!(segs_at(summer, 23, 29), vec!["MCX_COMM"]);
+        assert!(segs_at(summer, 23, 30).is_empty());
     }
 }

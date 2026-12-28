@@ -166,6 +166,74 @@ pub fn is_trading_session_at(utc_secs: i64) -> bool {
     is_trading_session_with_calendar(installed_session_calendar(), utc_secs, false)
 }
 
+/// Pure single-timestamp evaluator for [`is_mcx_session_now`] and
+/// [`is_mcx_session_at`] (Wave 47 Choice B).
+///
+/// Fails **CLOSED** (`false`) on out-of-range / invalid timestamps whose IST
+/// calendar date cannot be represented. Evaluates weekday, MCX session
+/// `[MCX_OPEN_SECS_OF_DAY_IST, mcx_close_secs_of_day_ist(date))` (`09:00–23:30`
+/// IST summer / `09:00–23:55` IST winter), holiday calendar, and configured
+/// special/Muhurat windows from the SAME single `utc_secs` reading. O(1).
+#[must_use]
+pub fn is_within_mcx_session_with_calendar(
+    calendar: Option<&TradingCalendar>,
+    utc_secs: i64,
+    force_in_market_hours: bool,
+) -> bool {
+    let Some(ist) = utc_secs
+        .checked_add(i64::from(IST_UTC_OFFSET_SECONDS))
+        .and_then(|ist_secs| chrono::DateTime::from_timestamp(ist_secs, 0))
+    else {
+        return false;
+    };
+    let date = ist.date_naive();
+    let sec_of_day = ist_secs_of_day_at(utc_secs);
+    if let Some(cal) = calendar
+        && !force_in_market_hours
+        && cal.own_session_secs(date).is_some()
+    {
+        return cal
+            .special_window_in_force(date, sec_of_day)
+            .is_some_and(|(start, end)| (start..end).contains(&sec_of_day));
+    }
+    let mcx_close = crate::session_window::mcx_close_secs_of_day_ist(date);
+    let in_mcx_hours =
+        (crate::constants::MCX_OPEN_SECS_OF_DAY_IST..mcx_close).contains(&sec_of_day);
+    let calendar_trading_day = calendar.map(|c| c.is_trading_day(date));
+    // A weekend is shut unless the calendar lists it as a full market day.
+    let in_weekday_session = force_in_market_hours
+        || (in_mcx_hours && (!is_ist_weekend_at(utc_secs) || calendar_trading_day == Some(true)));
+    combine_trading_session(in_weekday_session, calendar_trading_day)
+        || calendar
+            .and_then(|c| c.special_window_in_force(date, sec_of_day))
+            .is_some_and(|(start, end)| (start..end).contains(&sec_of_day))
+}
+
+/// Trading-day-aware "is MCX open RIGHT NOW?" check using `SESSION_CALENDAR`
+/// and US-DST-aware [`crate::session_window::mcx_close_secs_of_day_ist`]. O(1).
+#[must_use]
+#[inline]
+pub fn is_mcx_session_now() -> bool {
+    if test_force_outside_market_hours() {
+        return false;
+    }
+    let force_in = TEST_FORCE_IN_MARKET_HOURS.load(std::sync::atomic::Ordering::Relaxed);
+    let cal = installed_session_calendar();
+    is_within_mcx_session_with_calendar(cal, chrono::Utc::now().timestamp(), force_in)
+}
+
+/// [`is_mcx_session_now`] for a given Unix second (UTC). Consults
+/// `SESSION_CALENDAR` for the IST date of `utc_secs`. Fails CLOSED (`false`)
+/// on out-of-range timestamps. O(1).
+#[must_use]
+pub fn is_mcx_session_at(utc_secs: i64) -> bool {
+    if test_force_outside_market_hours() {
+        return false;
+    }
+    let force_in = TEST_FORCE_IN_MARKET_HOURS.load(std::sync::atomic::Ordering::Relaxed);
+    is_within_mcx_session_with_calendar(installed_session_calendar(), utc_secs, force_in)
+}
+
 /// Whether `utc_secs` falls inside a configured Muhurat trading session on its
 /// IST calendar date. Fails CLOSED (`false`) on out-of-range timestamps. Pure, O(1).
 #[must_use]
@@ -2536,4 +2604,168 @@ fn test_own_session_break_on_ist_day_cache_and_bounds() {
         own_session_break_on_ist_day(ordinary_day),
         installed_expected
     );
+}
+
+#[cfg(test)]
+#[test]
+fn test_is_within_mcx_session_with_calendar() {
+    use crate::config::{MuhuratTradingEntry, NseHolidayEntry, TradingConfig};
+
+    let cfg = TradingConfig {
+        market_open_time: "09:00:00".to_string(),
+        market_close_time: "15:30:00".to_string(),
+        order_cutoff_time: "15:29:00".to_string(),
+        data_collection_start: "09:00:00".to_string(),
+        data_collection_end: "15:30:00".to_string(),
+        timezone: "Asia/Kolkata".to_string(),
+        max_orders_per_second: 10,
+        nse_holidays: vec![NseHolidayEntry {
+            date: "2026-01-26".to_string(),
+            name: "Republic Day".to_string(),
+        }],
+        muhurat_trading_dates: vec![MuhuratTradingEntry {
+            date: "2026-11-08".to_string(),
+            name: "Diwali 2026".to_string(),
+            session_start_ist: "18:00".to_string(),
+            session_end_ist: "19:00".to_string(),
+        }],
+        nse_mock_trading_dates: vec![],
+    };
+    let cal = TradingCalendar::from_config(&cfg).expect("calendar");
+
+    let ist_unix = |y: i32, m: u32, d: u32, hh: u32, mm: u32, ss: u32| -> i64 {
+        chrono::NaiveDate::from_ymd_opt(y, m, d)
+            .expect("date")
+            .and_hms_opt(hh, mm, ss)
+            .expect("hms")
+            .and_utc()
+            .timestamp()
+            - i64::from(IST_UTC_OFFSET_SECONDS)
+    };
+
+    // US DST summer weekday (2026-06-17, Wed): MCX open [09:00, 23:30) IST,
+    // stays open past NSE 15:45 close, shuts at exact 23:30:00 IST.
+    assert!(!is_within_mcx_session_with_calendar(
+        Some(&cal),
+        ist_unix(2026, 6, 17, 8, 59, 59),
+        false,
+    ));
+    assert!(is_within_mcx_session_with_calendar(
+        Some(&cal),
+        ist_unix(2026, 6, 17, 9, 0, 0),
+        false,
+    ));
+    assert!(is_within_mcx_session_with_calendar(
+        Some(&cal),
+        ist_unix(2026, 6, 17, 15, 45, 0),
+        false,
+    ));
+    assert!(!is_trading_session_with_calendar(
+        Some(&cal),
+        ist_unix(2026, 6, 17, 15, 45, 0),
+        false,
+    ));
+    assert!(is_within_mcx_session_with_calendar(
+        Some(&cal),
+        ist_unix(2026, 6, 17, 23, 29, 59),
+        false,
+    ));
+    assert!(!is_within_mcx_session_with_calendar(
+        Some(&cal),
+        ist_unix(2026, 6, 17, 23, 30, 0),
+        false,
+    ));
+
+    // US DST winter weekday (2026-12-16, Wed): MCX open [09:00, 23:55) IST.
+    assert!(is_within_mcx_session_with_calendar(
+        Some(&cal),
+        ist_unix(2026, 12, 16, 23, 30, 0),
+        false,
+    ));
+    assert!(is_within_mcx_session_with_calendar(
+        Some(&cal),
+        ist_unix(2026, 12, 16, 23, 54, 59),
+        false,
+    ));
+    assert!(!is_within_mcx_session_with_calendar(
+        Some(&cal),
+        ist_unix(2026, 12, 16, 23, 55, 0),
+        false,
+    ));
+
+    // Holiday & weekend closed (except Muhurat window on 2026-11-08 Sunday).
+    assert!(!is_within_mcx_session_with_calendar(
+        Some(&cal),
+        ist_unix(2026, 1, 26, 12, 0, 0),
+        false,
+    ));
+    assert!(!is_within_mcx_session_with_calendar(
+        Some(&cal),
+        ist_unix(2026, 6, 20, 12, 0, 0), // Saturday
+        false,
+    ));
+    assert!(is_within_mcx_session_with_calendar(
+        Some(&cal),
+        ist_unix(2026, 11, 8, 18, 30, 0), // Diwali Sunday Muhurat
+        false,
+    ));
+    assert!(!is_within_mcx_session_with_calendar(
+        Some(&cal),
+        ist_unix(2026, 11, 8, 19, 0, 0),
+        false,
+    ));
+
+    // Calendar=None weekday fallback + out-of-range fail-closed + force override.
+    assert!(is_within_mcx_session_with_calendar(
+        None,
+        ist_unix(2026, 12, 16, 23, 45, 0),
+        false,
+    ));
+    assert!(!is_within_mcx_session_with_calendar(
+        None,
+        ist_unix(2026, 6, 20, 12, 0, 0),
+        false,
+    ));
+    assert!(is_within_mcx_session_with_calendar(
+        None,
+        ist_unix(2026, 6, 20, 2, 0, 0),
+        true,
+    ));
+    assert!(!is_within_mcx_session_with_calendar(None, i64::MAX, true));
+    assert!(!is_within_mcx_session_with_calendar(None, i64::MIN, true));
+}
+
+#[cfg(test)]
+#[test]
+fn test_is_mcx_session_now() {
+    set_test_force_outside_market_hours(true);
+    let outside = is_mcx_session_now();
+    set_test_force_outside_market_hours(false);
+    assert!(
+        !outside,
+        "thread-local outside override must force is_mcx_session_now() false"
+    );
+    // Smoke-test without panicking under default clock state.
+    let _ = is_mcx_session_now();
+}
+
+#[cfg(test)]
+#[test]
+fn test_is_mcx_session_at() {
+    let ist_unix = |y: i32, m: u32, d: u32, hh: u32, mm: u32, ss: u32| -> i64 {
+        chrono::NaiveDate::from_ymd_opt(y, m, d)
+            .expect("date")
+            .and_hms_opt(hh, mm, ss)
+            .expect("hms")
+            .and_utc()
+            .timestamp()
+            - i64::from(IST_UTC_OFFSET_SECONDS)
+    };
+    set_test_force_outside_market_hours(true);
+    assert!(!is_mcx_session_at(ist_unix(2026, 6, 17, 18, 0, 0)));
+    set_test_force_outside_market_hours(false);
+
+    // Out-of-range timestamps always fail closed when not forced in.
+    let _ = is_mcx_session_at(ist_unix(2026, 6, 17, 18, 0, 0));
+    let _ = is_mcx_session_at(ist_unix(2026, 12, 16, 23, 45, 0));
 }

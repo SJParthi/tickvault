@@ -12,14 +12,17 @@
 
 use chrono::{NaiveDate, Timelike};
 use tickvault_common::config::QuestDbConfig;
-use tickvault_common::constants::IST_UTC_OFFSET_SECONDS_I64;
+use tickvault_common::constants::{
+    IST_UTC_OFFSET_SECONDS_I64, SCHEDULED_DAILY_STOP_SESSION_SECS_IST,
+};
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::trading_calendar::TradingCalendar;
 use tickvault_core::notification::NotificationService;
 use tracing::{error, info, warn};
 
 use crate::shutdown_class::{
-    SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST, SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST,
+    SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST, SCHEDULED_STOP_WINDOW_LEAD_SECS,
+    SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST,
 };
 use crate::tf_consistency_boot::{
     TF_CONSISTENCY_MARKER_TASK, TF_VERIFY_HTTP_TIMEOUT_SECS, TF_VERIFY_RUN_BUDGET_SECS,
@@ -40,8 +43,14 @@ pub const TF_VERIFY_MAX_ATTEMPTS: u32 = 4;
 /// about four minutes.
 const MIN_READ_SECS: u32 = 240;
 
-/// An attempt ends by here (16:24 IST), a minute before the stop window.
-const END_BY_SECS_OF_DAY: u32 = SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST - 60;
+/// An early-morning attempt ends by here (00:29 IST), a minute before the
+/// 00:30–00:50 IST scheduled stop window (Quote 71).
+const EARLY_STOP_END_BY_SECS_OF_DAY: u32 = SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST - 60;
+
+/// Session-extended stop cutoff (24:29 IST = 88,140 s), a minute before the
+/// next-morning 00:30 IST scheduled stop window (Quote 71).
+const END_BY_SESSION_SECS: u32 =
+    SCHEDULED_DAILY_STOP_SESSION_SECS_IST - SCHEDULED_STOP_WINDOW_LEAD_SECS - 60;
 
 /// The longest an attempt waits before it reads, plus the shortest read.
 const ATTEMPT_SECS: u32 = TF_VERIFY_FIRST_SWEEP_WAIT_SECS as u32 + MIN_READ_SECS;
@@ -50,7 +59,7 @@ const ATTEMPT_SECS: u32 = TF_VERIFY_FIRST_SWEEP_WAIT_SECS as u32 + MIN_READ_SECS
 const SESSION_START_SECS_OF_DAY: u32 = 32_400;
 
 const _: () = assert!(
-    TF_VERIFY_TRIGGER_SECS_OF_DAY_IST + TF_VERIFY_RETRY_SECS + ATTEMPT_SECS < END_BY_SECS_OF_DAY,
+    TF_VERIFY_TRIGGER_SECS_OF_DAY_IST + TF_VERIFY_RETRY_SECS + ATTEMPT_SECS < END_BY_SESSION_SECS,
     "at least one retry must fit between the trigger and the stop"
 );
 
@@ -72,8 +81,9 @@ pub fn next_attempt_in_secs(status: &str, attempts_done: u32, now_secs_of_day: u
     }
     let start = now_secs_of_day.saturating_add(TF_VERIFY_RETRY_SECS);
     let end = start.saturating_add(ATTEMPT_SECS);
-    let fits = end <= END_BY_SECS_OF_DAY
-        || (now_secs_of_day >= SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST && end < 86_400);
+    let fits = end <= EARLY_STOP_END_BY_SECS_OF_DAY
+        || (now_secs_of_day >= SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST
+            && end <= END_BY_SESSION_SECS);
     fits.then_some(TF_VERIFY_RETRY_SECS)
 }
 
@@ -82,7 +92,12 @@ pub fn next_attempt_in_secs(status: &str, attempts_done: u32, now_secs_of_day: u
 /// keeps the usual budget, as before. Pure, O(1).
 #[must_use]
 pub fn read_budget_secs(now_secs_of_day: u32) -> u64 {
-    let left = END_BY_SECS_OF_DAY.saturating_sub(now_secs_of_day);
+    let deadline = if now_secs_of_day < SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST {
+        EARLY_STOP_END_BY_SECS_OF_DAY
+    } else {
+        END_BY_SESSION_SECS
+    };
+    let left = deadline.saturating_sub(now_secs_of_day);
     if left < MIN_READ_SECS {
         return TF_VERIFY_RUN_BUDGET_SECS;
     }
@@ -94,10 +109,12 @@ pub fn read_budget_secs(now_secs_of_day: u32) -> u64 {
 #[must_use]
 pub fn other_day_fits(now_secs_of_day: u32) -> bool {
     let end = u64::from(now_secs_of_day) + TF_VERIFY_RUN_BUDGET_SECS + 60;
-    end <= u64::from(SESSION_START_SECS_OF_DAY)
-        || (now_secs_of_day >= TF_VERIFY_TRIGGER_SECS_OF_DAY_IST
-            && end <= u64::from(END_BY_SECS_OF_DAY))
-        || now_secs_of_day >= SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST
+    let clear_of_stop = end <= u64::from(EARLY_STOP_END_BY_SECS_OF_DAY)
+        || (now_secs_of_day >= SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST
+            && end <= u64::from(END_BY_SESSION_SECS));
+    let clear_of_session = end <= u64::from(SESSION_START_SECS_OF_DAY)
+        || now_secs_of_day >= TF_VERIFY_TRIGGER_SECS_OF_DAY_IST;
+    clear_of_stop && clear_of_session
 }
 
 /// Reads the answer the check of `date` saved about itself. Pure.
@@ -219,11 +236,11 @@ mod tests {
         );
     }
 
-    /// Every attempt that is started ends before the stop window, and an
-    /// evening start keeps its retries.
+    /// Every attempt that is started ends before the stop window (00:30-00:50 IST
+    /// under Quote 71), and an evening start keeps its retries.
     #[test]
     fn test_next_attempt_in_secs_never_runs_into_the_stop() {
-        for now in hm(15, 45)..SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST {
+        for now in 0..SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST {
             if let Some(wait) = next_attempt_in_secs("blind", 1, now) {
                 let start = now + wait;
                 let read_starts = start + TF_VERIFY_FIRST_SWEEP_WAIT_SECS as u32;
@@ -234,30 +251,34 @@ mod tests {
                 );
             }
         }
-        assert_eq!(next_attempt_in_secs("blind", 1, hm(16, 11)), None);
+        assert_eq!(next_attempt_in_secs("blind", 1, hm(0, 20)), None);
+        assert_eq!(next_attempt_in_secs("blind", 1, hm(0, 35)), None);
+        assert_eq!(next_attempt_in_secs("blind", 1, hm(16, 11)), Some(300));
         assert_eq!(next_attempt_in_secs("blind", 1, hm(18, 0)), Some(300));
-        assert_eq!(next_attempt_in_secs("blind", 1, hm(23, 58)), None);
+        assert_eq!(next_attempt_in_secs("blind", 1, hm(23, 58)), Some(300));
     }
 
     #[test]
     fn test_read_budget_secs_ends_before_the_stop() {
         assert_eq!(read_budget_secs(hm(15, 50)), TF_VERIFY_RUN_BUDGET_SECS);
-        assert_eq!(read_budget_secs(hm(16, 14)), 600);
-        assert_eq!(read_budget_secs(hm(16, 23)), TF_VERIFY_RUN_BUDGET_SECS);
+        assert_eq!(read_budget_secs(hm(0, 19)), 600);
+        assert_eq!(read_budget_secs(hm(0, 28)), TF_VERIFY_RUN_BUDGET_SECS);
         assert_eq!(read_budget_secs(hm(19, 0)), TF_VERIFY_RUN_BUDGET_SECS);
     }
 
     #[test]
     fn test_other_day_fits_keeps_out_of_the_session_and_the_stop() {
         for (at, fits) in [
+            (hm(0, 15), false),
+            (hm(0, 30), false),
+            (hm(0, 50), true),
             (hm(8, 31), true),
             (hm(8, 45), false),
             (hm(11, 0), false),
             (hm(15, 44), false),
             (hm(15, 55), true),
-            (hm(16, 9), false),
-            (hm(16, 30), false),
-            (hm(16, 45), true),
+            (hm(16, 30), true),
+            (hm(23, 55), true),
         ] {
             assert_eq!(other_day_fits(at), fits, "{at}");
         }

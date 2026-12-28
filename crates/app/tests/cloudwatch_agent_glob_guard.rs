@@ -669,7 +669,7 @@ fn test_holiday_stop_marker_chain_is_wired() {
         .find("holiday-stop-date")
         .expect("aws-autopilot.sh must read the holiday-stop-date marker"); // APPROVED: test
     let ap_start = autopilot
-        .find("started EC2 instance (was stopped during the 08:30-16:30 IST up-window)")
+        .find("started EC2 instance (was stopped during the 08:30-00:35 IST up-window)")
         .expect("aws-autopilot.sh must keep its up-window self-start for real trading days"); // APPROVED: test
     assert!(
         ap_marker < ap_start,

@@ -64,7 +64,7 @@ impl LegacyBook {
     /// `DepthWriter::append_book_row` as it was: window gate, layout and
     /// length checks, the per-run name cache, one marked line.
     fn append(&mut self, row: &DepthBookRow<'_>) {
-        if depth_arrival_window_refusal(row.ts_nanos).is_some() {
+        if depth_arrival_window_refusal_for_segment(row.ts_nanos, row.segment).is_some() {
             return;
         }
         let levels = row.prices.len();

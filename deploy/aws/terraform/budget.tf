@@ -270,7 +270,13 @@ resource "aws_budgets_budget" "tv_monthly" {
   #   expected; the month passes $54 even with the box off). On or after
   #   1 January 2027 this returns to "54" (the lockstep guard fails every PR
   #   until it does; the guard Lambda clamps January to $54 by itself).
-  limit_amount      = "66"
+  # 2026-12-27 (operator Quote 71, daily-universe §0): standing ceiling raised
+  #   to $80/mo (incl. 18% GST: $80.00 * ₹92.19 = ₹7,375.20 <= ₹7,500/mo) for
+  #   MCX Choice B (daily EC2 stop moved 16:30 -> 00:35 IST Tue-Sat; +8h05m/day).
+  #   Supersedes both the $54 standing line (Quote 66) and the $66 December-only
+  #   allowance (Quote 67). Matches hard_stop_guard.rs STANDING_BUDGET_KILL_USD
+  #   and DECEMBER_2026_KILL_USD (both 80.0); pinned by budget_ceiling_lockstep_guard.
+  limit_amount      = "80"
   limit_unit        = "USD"
   time_unit         = "MONTHLY"
   time_period_start = "2026-05-01_00:00"

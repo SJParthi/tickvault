@@ -55,6 +55,7 @@ use std::time::Duration;
 
 use chrono::NaiveDate;
 use tickvault_common::config::ApplicationConfig;
+use tickvault_common::constants::EXCHANGE_SEGMENT_MCX_COMM;
 use tickvault_common::option_chain::{ChainSnapshot, publish_option_chain};
 use tickvault_common::trading_calendar::TradingCalendar;
 use tickvault_common::types::ExchangeSegment;
@@ -64,7 +65,7 @@ use tickvault_trading::brutex_host::contract_sheet::ContractLookup;
 use tracing::{info, warn};
 
 use self::keeper::{ChainKeeper, Moment, Spot};
-use self::layout::build_layout;
+use self::layout::{McxContractsDay, build_layout_with_mcx};
 use self::tap::{ChainPacket, TAP};
 use self::yesterday::YesterdayOpenInterest;
 use crate::contract_clock_book::session_kind_of;
@@ -92,6 +93,10 @@ const SECS_PER_DAY: i64 = 86_400;
 trait Sources {
     /// Today's contract file, once it is read.
     fn facts(&self, day: NaiveDate) -> Option<Arc<ContractFactsDay>>;
+    /// Today's MCX commodity contracts (from the daily contract artifact).
+    fn mcx_contracts(&self, _day: NaiveDate) -> Option<Arc<McxContractsDay>> {
+        None
+    }
     /// Every instrument on our sockets, when that changed since the last call.
     fn moved_watch_list(&mut self) -> Option<Vec<ContractKey>>;
     /// The share or index an option is on.
@@ -121,6 +126,11 @@ impl Sources for LiveSources {
         crate::contract_facts::contract_facts_on(day)
     }
 
+    fn mcx_contracts(&self, day: NaiveDate) -> Option<Arc<McxContractsDay>> {
+        let rows = crate::dhan_contract_universe::read_contract_artifact(&day.to_string()).ok()?;
+        Some(Arc::new(McxContractsDay::from_rows(&rows, day)))
+    }
+
     fn moved_watch_list(&mut self) -> Option<Vec<ContractKey>> {
         let Some(book) = crate::contract_quality::live::watched_book() else {
             // No lane runs now: said once.
@@ -139,6 +149,11 @@ impl Sources for LiveSources {
 
     fn owner(&self, option: ContractKey) -> Option<ContractKey> {
         let segment = ExchangeSegment::from_byte(option.1)?;
+        if segment == ExchangeSegment::McxComm {
+            // MCX OPTFUT owners are front-month FUTCOM keys resolved via
+            // `McxContractsDay`, never NSE's equity/index underlying map.
+            return None;
+        }
         let owner = crate::contract_underlying_map::global_contract_underlying_map()
             .owner_of(option.0, segment)?;
         let segment = match owner.family {
@@ -175,6 +190,11 @@ struct Worker {
     /// and never enter `carry` or `keeper.held`. Kept separate from `facts` so
     /// `same_file` in `refresh_layout` never skips building the initial layout.
     filter_facts: Option<Arc<ContractFactsDay>>,
+    /// The MCX commodity table the present layout was built from.
+    mcx: Option<Arc<McxContractsDay>>,
+    /// Today's MCX commodity table loaded eagerly on the first pass so known
+    /// `FUTCOM` futures are filtered out of `rx` and `carry` immediately.
+    filter_mcx: Option<Arc<McxContractsDay>>,
     /// The IST day of the most recent pass (`None` before the first).
     day: Option<i64>,
     /// Set when a pass rolls over IST midnight so `run` publishes a cleared
@@ -222,6 +242,8 @@ impl Worker {
             watched: Vec::new(),
             facts: None,
             filter_facts: None,
+            mcx: None,
+            filter_mcx: None,
             day: None,
             rolled_cleared: None,
             old_after_secs: config.option_chain.old_after_secs,
@@ -235,7 +257,18 @@ impl Worker {
         }
     }
 
+    fn active_mcx(&self) -> Option<&McxContractsDay> {
+        self.filter_mcx.as_deref().or(self.mcx.as_deref())
+    }
+
     fn is_known_non_option(&self, security_id: u64, segment: u8) -> bool {
+        if segment == EXCHANGE_SEGMENT_MCX_COMM
+            && self
+                .active_mcx()
+                .is_some_and(|m| m.is_known_future(security_id))
+        {
+            return true;
+        }
         self.filter_facts
             .as_deref()
             .or(self.facts.as_deref())
@@ -245,6 +278,17 @@ impl Worker {
                     ContractLookup::Known(cf) if cf.option.is_none()
                 )
             })
+    }
+
+    fn resolve_owner(&self, key: ContractKey, sources: &impl Sources) -> Option<ContractKey> {
+        if key.1 == EXCHANGE_SEGMENT_MCX_COMM {
+            sources
+                .owner(key)
+                .filter(|o| o.1 == EXCHANGE_SEGMENT_MCX_COMM)
+                .or_else(|| self.active_mcx().and_then(|m| m.owner_of_option(key.0)))
+        } else {
+            sources.owner(key)
+        }
     }
 
     fn apply_packet(&mut self, p: &ChainPacket, spot_paise: Option<i64>, loss_at_ns: i64) {
@@ -307,6 +351,8 @@ impl Worker {
             self.carry_boundary_ns = 0;
             self.facts = None;
             self.filter_facts = None;
+            self.mcx = None;
+            self.filter_mcx = None;
             self.changed = false;
             self.rolled_cleared = Some(day);
         }
@@ -335,6 +381,27 @@ impl Worker {
                 }
             }
             self.filter_facts = Some(f);
+        }
+        if self.filter_mcx.is_none()
+            && let Some(date) = ist_day_date(day)
+            && let Some(m) = sources.mcx_contracts(date)
+        {
+            self.keeper.prune_known_mcx_futures(&m);
+            if !self.carry.is_empty() {
+                let keeper = &mut self.keeper;
+                self.carry.retain(|(p, _, at_ns)| {
+                    if p.segment == EXCHANGE_SEGMENT_MCX_COMM && m.is_known_future(p.security_id) {
+                        keeper.note_loss(p.loss_seq, *at_ns);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if self.carry.is_empty() {
+                    self.carry_boundary_ns = 0;
+                }
+            }
+            self.filter_mcx = Some(m);
         }
         let into = now.rem_euclid(60);
         let minute = now - into - 60;
@@ -380,14 +447,14 @@ impl Worker {
                 self.keeper.note_loss(p.loss_seq, loss_at_ns);
                 continue;
             }
-            let spot = sources
-                .owner((p.security_id, p.segment))
+            let spot = self
+                .resolve_owner((p.security_id, p.segment), sources)
                 .and_then(|key| sources.spot(key))
                 // A spot already old when this packet came is not its spot,
-                // even if the share trades again before the picture is made.
+                // even if the underlying trades again before the picture is made.
                 .filter(|s| {
                     let at = p.received_ist_ns.div_euclid(NANOS_PER_SEC);
-                    !greeks::spot_had_stopped(at, s.trade_ist_secs)
+                    !greeks::spot_had_stopped_for_segment(p.segment, at, s.trade_ist_secs)
                 })
                 .map(|s| s.paise);
             // Hold packets arriving strictly after minute `minute`'s end
@@ -468,7 +535,16 @@ impl Worker {
             (None, None) => true,
             _ => false,
         };
-        if moved.is_none() && same_file {
+        if !same_file || self.filter_mcx.is_none() {
+            self.filter_mcx = sources.mcx_contracts(day);
+        }
+        let mcx = self.filter_mcx.clone();
+        let same_mcx = match (&self.mcx, &mcx) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if moved.is_none() && same_file && same_mcx {
             return;
         }
         if let Some(list) = moved {
@@ -478,20 +554,26 @@ impl Worker {
                 .collect();
             option_capable.sort_unstable();
             option_capable.dedup();
-            if same_file && option_capable == self.watched {
+            if same_file && same_mcx && option_capable == self.watched {
                 return;
             }
             self.watched = option_capable;
         }
         self.facts = facts;
+        self.mcx = mcx;
         // Without today's file the last layout of today stays.
         let Some(facts) = &self.facts else { return };
         if !same_file {
             self.filter_facts = Some(Arc::clone(facts));
             self.keeper.prune_known_non_options(facts);
         }
-        let layout = build_layout(facts, &self.watched, |k| sources.owner(k));
-        if same_file && self.keeper.layout_eq(&layout) {
+        if !same_mcx && let Some(mcx_day) = &self.mcx {
+            self.keeper.prune_known_mcx_futures(mcx_day);
+        }
+        let layout = build_layout_with_mcx(facts, self.mcx.as_deref(), &self.watched, |k| {
+            sources.owner(k)
+        });
+        if same_file && same_mcx && self.keeper.layout_eq(&layout) {
             return;
         }
         info!(
@@ -1337,5 +1419,223 @@ mod wave46_tests {
             .pass((ten() + 182) * NS, 0, &mut sources, || {})
             .expect("adding a real option must update layout and emit snapshot");
         assert_eq!(updated.groups[0].contracts_watched, 2);
+    }
+}
+
+#[cfg(test)]
+mod wave47_tests {
+    use std::collections::HashMap;
+
+    use tickvault_common::constants::{
+        CSV_EXCHANGE_MCX, CSV_INSTRUMENT_FUTCOM, CSV_INSTRUMENT_OPTFUT, EXCHANGE_SEGMENT_BSE_FNO,
+        EXCHANGE_SEGMENT_MCX_COMM, EXCHANGE_SEGMENT_NSE_FNO,
+    };
+    use tickvault_core::websocket::frame_ring::frame_ring;
+
+    use super::fixture::{NIFTY_IDS, NS, chain, facts, packet, ten, today};
+    use super::layout::McxContractsDay;
+    use super::*;
+    use crate::dhan_contract_universe::ContractRow;
+
+    struct McxSources {
+        facts: Option<Arc<ContractFactsDay>>,
+        mcx: Option<Arc<McxContractsDay>>,
+        moved: Option<Vec<ContractKey>>,
+        spots: HashMap<ContractKey, Spot>,
+    }
+
+    impl Sources for McxSources {
+        fn facts(&self, day: NaiveDate) -> Option<Arc<ContractFactsDay>> {
+            self.facts.clone().filter(|f| f.day == day)
+        }
+        fn mcx_contracts(&self, day: NaiveDate) -> Option<Arc<McxContractsDay>> {
+            self.mcx.clone().filter(|m| m.day == Some(day))
+        }
+        fn moved_watch_list(&mut self) -> Option<Vec<ContractKey>> {
+            self.moved.take()
+        }
+        fn owner(&self, option: ContractKey) -> Option<ContractKey> {
+            // Mirror LiveSources: NSE returns NSE spot, MCX returns None so Worker
+            // resolves MCX front-month FUTCOM via McxContractsDay.
+            if option.1 == EXCHANGE_SEGMENT_NSE_FNO {
+                Some((13, 0))
+            } else {
+                None
+            }
+        }
+        fn spot(&self, key: ContractKey) -> Option<Spot> {
+            self.spots.get(&key).copied()
+        }
+        fn yesterday(&self, _day: NaiveDate) -> Option<Arc<YesterdayOpenInterest>> {
+            None
+        }
+    }
+
+    fn test_app_config() -> ApplicationConfig {
+        use figment::Figment;
+        use figment::providers::{Format, Toml};
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/base.toml");
+        Figment::new()
+            .merge(Toml::file(path))
+            .extract()
+            .expect("config/base.toml must parse")
+    }
+
+    fn mcx_row(
+        id: u64,
+        class: &str,
+        underlying: &str,
+        expiry: u32,
+        strike: i64,
+        leg: &str,
+    ) -> ContractRow {
+        ContractRow {
+            i: id,
+            x: CSV_EXCHANGE_MCX.into(),
+            c: class.into(),
+            e: expiry,
+            s: strike,
+            l: leg.into(),
+            u: underlying.into(),
+            z: 100,
+        }
+    }
+
+    #[test]
+    fn test_wave47_worker_mcx_evening_chain_pairs_front_month_futcom_filters_futures_and_isolates_ids()
+     {
+        // 22:00 IST on 2026-12-24 (`ten()` is 10:00 IST -> +12 hours).
+        let evening = ten() + 12 * 3_600;
+        let expiry = 20_261_229;
+
+        // Share security_id = NIFTY_IDS across NSE_FNO and MCX_COMM.
+        let nse_rows = chain(
+            "OPTIDX",
+            "NIFTY",
+            expiry,
+            &[2_400_000, 2_405_000],
+            NIFTY_IDS,
+        );
+        let mcx_rows = vec![
+            mcx_row(90_001, CSV_INSTRUMENT_FUTCOM, "CRUDEOIL", expiry, 0, ""),
+            mcx_row(90_002, CSV_INSTRUMENT_FUTCOM, "CRUDEOIL", 20_270_128, 0, ""),
+            mcx_row(
+                NIFTY_IDS,
+                CSV_INSTRUMENT_OPTFUT,
+                "CRUDEOIL",
+                expiry,
+                600_000,
+                "CE",
+            ),
+            mcx_row(
+                NIFTY_IDS + 1,
+                CSV_INSTRUMENT_OPTFUT,
+                "CRUDEOIL",
+                expiry,
+                600_000,
+                "PE",
+            ),
+            mcx_row(
+                NIFTY_IDS + 2,
+                CSV_INSTRUMENT_OPTFUT,
+                "CRUDEOIL",
+                expiry,
+                605_000,
+                "CE",
+            ),
+            mcx_row(
+                NIFTY_IDS + 3,
+                CSV_INSTRUMENT_OPTFUT,
+                "CRUDEOIL",
+                expiry,
+                605_000,
+                "PE",
+            ),
+        ];
+
+        let mut spots = HashMap::new();
+        spots.insert(
+            (13, 0),
+            Spot {
+                paise: 2_400_000,
+                trade_ist_secs: ten() + 5 * 3_600 + 1_795, // 15:29:55 IST
+            },
+        );
+        spots.insert(
+            (90_001, EXCHANGE_SEGMENT_MCX_COMM),
+            Spot {
+                paise: 600_000,
+                trade_ist_secs: evening - 5,
+            },
+        );
+
+        let mut sources = McxSources {
+            facts: Some(Arc::new(facts(&nse_rows))),
+            mcx: Some(Arc::new(McxContractsDay::from_rows(&mcx_rows, today()))),
+            moved: Some(vec![
+                (NIFTY_IDS, EXCHANGE_SEGMENT_NSE_FNO),
+                (NIFTY_IDS, EXCHANGE_SEGMENT_MCX_COMM),
+                (90_001, EXCHANGE_SEGMENT_MCX_COMM), // MCX FUTCOM -> ignored
+                (70_001, EXCHANGE_SEGMENT_BSE_FNO),  // BSE FNO -> refused by tap::holds_options
+            ]),
+            spots,
+        };
+        let (tx, rx) = frame_ring(64);
+        let mut w = Worker::new(rx, &test_app_config());
+
+        // Send an MCX FUTCOM tick (must be filtered out) + MCX OPTFUT evening tick.
+        let mut fut_pkt = packet(90_001, evening - 15, 6_000.0, 500);
+        fut_pkt.segment = EXCHANGE_SEGMENT_MCX_COMM;
+        let mut opt_pkt = packet(NIFTY_IDS, evening - 10, 140.0, 200);
+        opt_pkt.segment = EXCHANGE_SEGMENT_MCX_COMM;
+        tx.try_send(fut_pkt).expect("send fut");
+        tx.try_send(opt_pkt).expect("send opt");
+
+        let snap = w
+            .pass((evening + 2) * NS, 0, &mut sources, || {})
+            .expect("evening MCX+NSE snapshot");
+        assert_eq!(snap.unplaced, 0);
+        assert!(
+            w.keeper
+                .reading((90_001, EXCHANGE_SEGMENT_MCX_COMM))
+                .is_none(),
+            "MCX FUTCOM must never enter keeper.held"
+        );
+        assert!(
+            w.keeper
+                .reading((NIFTY_IDS, EXCHANGE_SEGMENT_MCX_COMM))
+                .is_some()
+        );
+        assert!(
+            w.keeper
+                .reading((NIFTY_IDS, EXCHANGE_SEGMENT_NSE_FNO))
+                .is_none(),
+            "composite key isolation: MCX packet must not populate NSE reading for same id"
+        );
+
+        let mcx_group = snap
+            .groups
+            .iter()
+            .find(|g| g.option_segment == EXCHANGE_SEGMENT_MCX_COMM)
+            .expect("MCX CRUDEOIL group");
+        assert_eq!(&*mcx_group.underlying, "CRUDEOIL");
+        assert_eq!(
+            mcx_group.underlying_key,
+            Some((90_001, EXCHANGE_SEGMENT_MCX_COMM))
+        );
+        let mcx_ce = &snap.rows[mcx_group.rows.start];
+        assert_eq!(mcx_ce.segment, EXCHANGE_SEGMENT_MCX_COMM);
+        assert_eq!(mcx_ce.spot_then_paise, Some(600_000));
+        let g = mcx_ce.greeks.expect("MCX Black-76 Greeks at 22:00 IST");
+        assert!(g.rho_per_rate_point < 0.0);
+
+        // Midnight rollover clears MCX caches alongside NSE facts.
+        let next_day_secs = (evening.div_euclid(SECS_PER_DAY) + 1) * SECS_PER_DAY;
+        assert!(
+            w.pass((next_day_secs + 2) * NS, 0, &mut sources, || {})
+                .is_none()
+        );
+        assert!(w.mcx.is_none());
+        assert!(w.filter_mcx.is_none());
     }
 }

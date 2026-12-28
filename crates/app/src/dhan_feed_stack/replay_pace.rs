@@ -204,4 +204,32 @@ mod tests {
             wal_replay_pace_until_on(at_0830, now, true, None)
         );
     }
+
+    #[test]
+    fn test_wave47_replay_pace_never_halts_at_1630_and_handles_choice_b_cross_midnight() {
+        use tickvault_common::constants::{
+            MCX_CLOSE_SUMMER_SECS_OF_DAY_IST, MCX_CLOSE_WINTER_SECS_OF_DAY_IST,
+            SCHEDULED_DAILY_STOP_SESSION_SECS_IST,
+        };
+        use tickvault_common::session_window::session_secs_since_trading_day_midnight;
+
+        let now = Instant::now();
+        let expected = Some(now + Duration::from_secs(WAL_CATCHUP_BUDGET_SECS));
+        for secs in [
+            16 * 3_600 + 30 * 60,
+            u64::from(MCX_CLOSE_SUMMER_SECS_OF_DAY_IST),
+            u64::from(MCX_CLOSE_WINTER_SECS_OF_DAY_IST),
+            5 * 60,
+            35 * 60,
+            u64::from(session_secs_since_trading_day_midnight(5 * 60)),
+            u64::from(session_secs_since_trading_day_midnight(35 * 60)),
+            u64::from(SCHEDULED_DAILY_STOP_SESSION_SECS_IST),
+        ] {
+            assert_eq!(
+                wal_replay_pace_until_on(secs, now, true, None),
+                expected,
+                "secs={secs} must pace cleanly across MCX evening and 00:35 D+1"
+            );
+        }
+    }
 }

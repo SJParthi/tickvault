@@ -102,7 +102,7 @@ use tickvault_storage::partition_archive::daily_export::{
 };
 pub use tickvault_storage::partition_archive::daily_export::{
     EXPORT_FORBIDDEN_FROM_SECS_IST, EXPORT_OPEN_SECS_IST, MUHURAT_END_GRACE_SECS, export_open_secs,
-    export_window_open,
+    export_open_secs_on, export_window_open, export_window_open_on,
 };
 use tickvault_trading::candles::TfIndex;
 
@@ -257,6 +257,59 @@ pub fn candles_final(progress: Option<(u32, u32)>, day_start_fold_secs: i64, tar
     progress.is_none_or(|(floor, _)| {
         i64::from(floor).saturating_sub(day_start_fold_secs) >= i64::from(target)
     })
+}
+
+/// The latest candle bucket end covering MCX Choice B's final trading second
+/// on `date` (`23:33:59` summer / `23:58:59` winter), capped at `SECS_PER_DAY`
+/// (`86_400`, matching [`crate::dhan_feed_stack::close_seal::mcx_close_seal_cutoff`]).
+/// Pure, O(timeframes).
+#[must_use]
+pub fn mcx_candle_final_target_secs(date: NaiveDate) -> u32 {
+    let end = tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date);
+    let last = end.saturating_sub(1);
+    TfIndex::ALL
+        .iter()
+        .map(|tf| tf.bucket_end(tf.bucket_start(last)))
+        .max()
+        .unwrap_or(SECS_PER_DAY)
+        .min(SECS_PER_DAY)
+}
+
+/// Date-aware Choice B counterpart of [`candle_final_target_secs`] (Wave 47,
+/// RT3-C3): on a trading day targets [`mcx_candle_final_target_secs`] (`86_400`
+/// = `24:00` covering the last MCX candle bucket), or on a Muhurat-only weekend
+/// the end of the bucket holding `muhurat_end_secs`. `None` on a closed day.
+/// Pure, O(timeframes).
+#[must_use]
+pub fn candle_final_target_secs_on(date: NaiveDate, info: SessionDayInfo) -> Option<u32> {
+    let trading = info.trading.then(|| mcx_candle_final_target_secs(date));
+    let muhurat = info.muhurat_end_secs.and_then(|end| {
+        let last = end.saturating_sub(1);
+        TfIndex::ALL
+            .iter()
+            .map(|tf| tf.bucket_end(tf.bucket_start(last)))
+            .max()
+    });
+    trading.max(muhurat)
+}
+
+/// Resolves `(session_day, session_secs, due)` for a post-MCX Choice B Brutex
+/// export check at `(date_ist, secs_of_day_ist)` (Wave 47, Quote 71).
+///
+/// Uses [`tickvault_common::session_window::archive_session_day`] and
+/// [`tickvault_common::session_window::session_secs_since_trading_day_midnight`]
+/// (via [`session_day_of`]) so checks firing at `00:05 D+1` (`86_700`) through
+/// `00:35 D+1` (`88_500 = SCHEDULED_DAILY_STOP_SESSION_SECS_IST`) target
+/// trading day `D` (never empty `D+1`) and report `due == true`, while checks
+/// during live MCX capture (e.g. `16:30` or winter `23:40`) report
+/// `due == false`. Pure, O(1).
+#[must_use]
+pub fn post_mcx_export_due(date_ist: NaiveDate, secs_of_day_ist: u32) -> (NaiveDate, u32, bool) {
+    let (session_day, ssecs) = session_day_of(date_ist, secs_of_day_ist);
+    let open = tickvault_storage::partition_archive::daily_export::mcx_export_open_session_secs(
+        session_day,
+    );
+    (session_day, ssecs, ssecs >= open)
 }
 
 /// What to do about one day now.
@@ -822,7 +875,10 @@ pub fn spawn_brutex_export_loop(
         return None;
     }
     tickvault_storage::partition_archive::daily_export::register_brutex_export_metrics();
-    info!("brutex daily export ARMED (after 15:50 IST on session days)");
+    info!(
+        "brutex daily export ARMED (Choice B post-MCX: after 23:36 summer / 00:01 D+1 winter on \
+         session days)"
+    );
     let carry = std::sync::Arc::new(std::sync::Mutex::new(LoopCarry::default()));
     Some(tokio::spawn(async move {
         loop {
@@ -898,13 +954,14 @@ async fn today_reasons(
     ssecs: u32,
 ) -> Vec<String> {
     let same_date = ssecs < SECS_PER_DAY;
+    let info = session_info(day);
     let base = exporter.pending_reasons().await;
     let day_start = day_start_fold_secs(day).saturating_mul(1_000_000_000);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(LIVE_READINESS_SAMPLE_SECS);
     let live =
         crate::dhan_live_crossverify_boot::live_side_readiness(exec_url, day, day_start, deadline)
             .await;
-    let target = candle_final_target_secs(session_info(day)).unwrap_or(0);
+    let target = candle_final_target_secs_on(day, info).unwrap_or(0);
     let gates = Gates {
         seal_applied: Some(matches!(
             live.durability,
@@ -919,12 +976,10 @@ async fn today_reasons(
             crate::contract_name_repair_boot::repair_state_for(day, !same_date),
             same_date,
         )),
-        arrival_hours_open: same_date.then(|| {
-            tickvault_storage::partition_archive::daily_export::arrival_close_secs(session_info(
-                day,
-            ))
-            .is_some_and(|close| ssecs < close)
-        }),
+        arrival_hours_open: Some(
+            tickvault_storage::partition_archive::daily_export::arrival_close_secs_on(day, info)
+                .is_some_and(|close| ssecs < close),
+        ),
         ..common_gates(day)
     };
     compose_reasons(base, gates)
@@ -1047,7 +1102,7 @@ async fn run_export_loop(
     loop {
         ticker.tick().await;
         let (date, secs) = ist_now();
-        if !export_window_open(session_info(date), secs) {
+        if !export_window_open_on(date, session_info(date), secs) {
             EXPORT_PENDING.store(false, Ordering::Relaxed);
             continue;
         }
@@ -1092,7 +1147,7 @@ async fn run_export_loop(
             if !export_window_open_now() {
                 break;
             }
-            let Some(open) = export_open_secs(session_info(day)) else {
+            let Some(open) = export_open_secs_on(day, session_info(day)) else {
                 continue;
             };
             let is_today = day == session_day;
@@ -2199,6 +2254,8 @@ mod tests {
             .and_then(|rest| rest.split("#[cfg(test)]").next())
             .expect("loop body");
         for want in [
+            "export_window_open_on(",
+            "export_open_secs_on(",
             "today_reasons(ex, &exec_url, day, ssecs)",
             "past_reasons(ex, day)",
             "past_day_forced(eligible, session_day)",
@@ -2284,14 +2341,105 @@ mod tests {
             .nth(1)
             .and_then(|rest| rest.split("/// Reports, once per process").next())
             .expect("today_reasons and past_reasons");
-        // 2026-11-15 audit, exportflow-2: after the session day's midnight
-        // the repair state also reads the persisted end of that day.
+        // 2026-11-15 audit, exportflow-2 + Wave 47 RT3-C3: Choice B arrival
+        // close and candle target are wired live into today_reasons.
         for want in [
-            "arrival_close_secs(",
+            "candle_final_target_secs_on(day, info)",
+            "arrival_close_secs_on(day, info)",
             "repair_covered_state(day)",
             "repair_state_for(day, !same_date)",
         ] {
             assert!(today.contains(want), "readiness lost `{want}`");
         }
+    }
+
+    #[test]
+    fn test_candle_final_target_secs_on_and_choice_b_live_horizon() {
+        let mk = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).expect("valid date");
+        let summer = mk(2026, 7, 15);
+        let winter = mk(2026, 12, 16);
+        let muhurat_only = SessionDayInfo {
+            trading: false,
+            muhurat_end_secs: Some(19 * 3_600 + 15 * 60),
+        };
+        let closed = SessionDayInfo {
+            trading: false,
+            muhurat_end_secs: None,
+        };
+        assert_eq!(
+            candle_final_target_secs_on(summer, TRADING),
+            Some(SECS_PER_DAY)
+        );
+        assert_eq!(
+            candle_final_target_secs_on(winter, TRADING),
+            Some(SECS_PER_DAY)
+        );
+        assert_eq!(
+            candle_final_target_secs_on(winter, muhurat_only),
+            candle_final_target_secs(muhurat_only)
+        );
+        assert_eq!(candle_final_target_secs_on(winter, closed), None);
+        // Day D NEVER opens or seals at 16:15 IST on summer OR winter trading days.
+        let at_1615 = 16 * 3_600 + 15 * 60;
+        assert!(!export_window_open_on(summer, TRADING, at_1615));
+        assert!(!export_window_open_on(winter, TRADING, at_1615));
+        let summer_open = export_open_secs_on(summer, TRADING).expect("summer open");
+        let winter_open = export_open_secs_on(winter, TRADING).expect("winter open");
+        assert_eq!(summer_open, 84_960); // 23:36
+        assert_eq!(winter_open, 86_460); // 00:01 D+1
+        assert!(at_1615 < summer_open && at_1615 < winter_open);
+        // 00:05..00:35 D+1 (86_700..88_500) retains `is_session_day` drain-hold
+        // protection under BOTH summer and winter Choice B open times!
+        for ssecs in [
+            86_700_u32,
+            tickvault_common::constants::SCHEDULED_DAILY_STOP_SESSION_SECS_IST,
+        ] {
+            assert!(within_session_horizon(ssecs, summer_open));
+            assert!(within_session_horizon(ssecs, winter_open));
+        }
+    }
+
+    #[test]
+    fn test_mcx_candle_final_target_secs_caps_at_midnight_summer_and_winter() {
+        let mk = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).expect("valid date");
+        let summer = mk(2026, 7, 15);
+        let winter = mk(2026, 12, 16);
+        // Hourly bucket holding 23:33:59 or 23:58:59 caps cleanly at 86_400 (24:00).
+        assert_eq!(mcx_candle_final_target_secs(summer), SECS_PER_DAY);
+        assert_eq!(mcx_candle_final_target_secs(winter), SECS_PER_DAY);
+    }
+
+    #[test]
+    fn test_post_mcx_export_due_targets_day_d_across_0005_to_0035() {
+        use tickvault_common::constants::SCHEDULED_DAILY_STOP_SESSION_SECS_IST;
+        let mk = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).expect("valid date");
+        let mon_winter = mk(2026, 12, 28);
+        let tue_winter = mk(2026, 12, 29);
+        // 16:30 on trading day D: MCX still live -> not due.
+        assert_eq!(
+            post_mcx_export_due(mon_winter, 16 * 3_600 + 30 * 60),
+            (mon_winter, 59_400, false)
+        );
+        // 23:40 winter: MCX still live until 23:55 -> not due.
+        assert_eq!(
+            post_mcx_export_due(mon_winter, 23 * 3_600 + 40 * 60),
+            (mon_winter, 85_200, false)
+        );
+        // 23:40 summer (2026-07-15): past summer 23:34 + 2m = 23:36 -> due.
+        let wed_summer = mk(2026, 7, 15);
+        assert_eq!(
+            post_mcx_export_due(wed_summer, 23 * 3_600 + 40 * 60),
+            (wed_summer, 85_200, true)
+        );
+        // 00:05 D+1 (86_700) and 00:35 D+1 (88_500 = SCHEDULED_DAILY_STOP_SESSION_SECS_IST)
+        // target trading day D (never empty D+1) and are due!
+        assert_eq!(
+            post_mcx_export_due(tue_winter, 5 * 60),
+            (mon_winter, 86_700, true)
+        );
+        assert_eq!(
+            post_mcx_export_due(tue_winter, 35 * 60),
+            (mon_winter, SCHEDULED_DAILY_STOP_SESSION_SECS_IST, true)
+        );
     }
 }

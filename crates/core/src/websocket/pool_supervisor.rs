@@ -1072,8 +1072,13 @@ pub enum FrameSilenceGate {
     /// (`[MARKET_OPEN_IST_NANOS, MARKET_CLOSE_IST_NANOS)` on the IST
     /// wall clock). Outside it the silence clock is held at zero, so the
     /// window starts counting at the open, not at the dial. What the live
-    /// lane uses.
+    /// lane uses for NSE/BSE sockets.
     ContinuousSessionIst,
+    /// Count frame silence during the MCX commodity session
+    /// (`[09:00, 23:30)` IST in US DST summer / `[09:00, 23:55)` IST in winter,
+    /// Choice B). Keeps MCX sockets monitored past NSE's `15:45 IST` close
+    /// without widening [`Self::ContinuousSessionIst`] on NSE/BSE sockets.
+    McxSessionIst,
     /// Never count frame silence: the idle watchdog alone governs the
     /// socket. Exists so a test can model "outside the session" — the shape
     /// [`Self::ContinuousSessionIst`] takes pre-open — without reading the
@@ -1082,42 +1087,49 @@ pub enum FrameSilenceGate {
 }
 
 impl FrameSilenceGate {
-    /// Whether frame silence counts right now (reads wall clock + silence
-    /// calendar once per 1 s idle poll; active in Muhurat evening windows).
+    /// Whether frame silence counts right now (single UTC clock read via
+    /// `silence_calendar::session_clock_and_day_now`, honoring holidays, drill
+    /// breaks, Muhurat windows, and `override_on_evidence` for both NSE and
+    /// MCX gates).
     #[must_use]
     pub fn is_open(self) -> bool {
-        let (c, _) = self.clock_now();
-        self.in_window(
-            c.secs_of_day,
-            CONTINUOUS_SESSION_CLOSE_SECS_OF_DAY_IST,
-            c.muhurat_window,
-        )
+        self.session_windows_now().1
     }
 
     /// The pure half of [`Self::is_open`]: is `secs_of_day_ist` inside the
-    /// continuous session? `AlwaysOn` says yes for every second, `Off` no.
+    /// continuous session (or MCX `[09:00, 23:55)` IST for `McxSessionIst`)?
+    /// `AlwaysOn` says yes for every second, `Off` no.
     #[must_use]
     pub const fn is_open_at(self, secs_of_day_ist: u32) -> bool {
-        self.in_window(
-            secs_of_day_ist,
-            CONTINUOUS_SESSION_CLOSE_SECS_OF_DAY_IST,
-            None,
-        )
+        let close = match self {
+            Self::McxSessionIst => tickvault_common::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST,
+            Self::AlwaysOn | Self::Off | Self::ContinuousSessionIst => {
+                CONTINUOUS_SESSION_CLOSE_SECS_OF_DAY_IST
+            }
+        };
+        self.in_window(secs_of_day_ist, close, None)
     }
 
     /// Whether the sibling-confirmed fast path may act at `secs_of_day_ist`:
     /// continuous session up to [`CONFIRMED_SILENCE_CLOSE_SECS_OF_DAY_IST`]
-    /// (15:15). `AlwaysOn` says yes and `Off` no.
+    /// (15:30) for NSE/BSE, or MCX `[09:00, 23:15)` IST (`mcx_summer_close - 900`,
+    /// 15-minute pre-close taper) for `McxSessionIst`.
+    /// `AlwaysOn` says yes and `Off` no.
     #[must_use]
     pub const fn confirmed_window_open_at(self, secs_of_day_ist: u32) -> bool {
-        self.in_window(
-            secs_of_day_ist,
-            CONFIRMED_SILENCE_CLOSE_SECS_OF_DAY_IST,
-            None,
-        )
+        let close = match self {
+            Self::McxSessionIst => {
+                tickvault_common::constants::MCX_CLOSE_SUMMER_SECS_OF_DAY_IST
+                    - MCX_CONFIRMED_SILENCE_TAPER_SECS
+            }
+            Self::AlwaysOn | Self::Off | Self::ContinuousSessionIst => {
+                CONFIRMED_SILENCE_CLOSE_SECS_OF_DAY_IST
+            }
+        };
+        self.in_window(secs_of_day_ist, close, None)
     }
 
-    /// Pure window check shared by continuous, confirmed, and Muhurat paths.
+    /// Pure window check shared by continuous, confirmed, MCX, and Muhurat paths.
     #[must_use]
     pub const fn in_window(self, secs: u32, close: u32, muhurat: Option<(u32, u32)>) -> bool {
         match self {
@@ -1129,12 +1141,63 @@ impl FrameSilenceGate {
                 close,
                 muhurat,
             ),
+            Self::McxSessionIst => super::silence_calendar::in_session_or_muhurat(
+                secs,
+                tickvault_common::constants::MCX_OPEN_SECS_OF_DAY_IST,
+                close,
+                muhurat,
+            ),
         }
+    }
+
+    /// Evaluates `(confirmed_open, session_open)` for a resolved
+    /// `(clock, ist_day)` snapshot. Pure, O(1), zero allocation.
+    ///
+    /// For [`Self::McxSessionIst`], resolves the US-DST-aware MCX close for
+    /// `ist_day` (`23:30` summer / `23:55` winter) from the O(1) atomic cache
+    /// and applies the 15-minute (`900 s`) pre-close taper (`mcx_close - 900`)
+    /// to the confirmed window.
+    fn windows_for_clock(
+        self,
+        clock: super::silence_calendar::SessionClock,
+        ist_day: i64,
+    ) -> (bool, bool) {
+        let (confirmed_close, session_close) = match self {
+            Self::McxSessionIst => {
+                let mcx_close = u32::try_from(ist_day).map_or(
+                    tickvault_common::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST,
+                    tickvault_common::session_window::mcx_close_secs_for_ist_day,
+                );
+                (
+                    mcx_close.saturating_sub(MCX_CONFIRMED_SILENCE_TAPER_SECS),
+                    mcx_close,
+                )
+            }
+            Self::AlwaysOn | Self::Off | Self::ContinuousSessionIst => (
+                CONFIRMED_SILENCE_CLOSE_SECS_OF_DAY_IST,
+                CONTINUOUS_SESSION_CLOSE_SECS_OF_DAY_IST,
+            ),
+        };
+        let confirmed = self.in_window(clock.secs_of_day, confirmed_close, clock.muhurat_window);
+        let session = self.in_window(clock.secs_of_day, session_close, clock.muhurat_window);
+        (confirmed, session)
+    }
+
+    /// Single-clock-read helper returning `(confirmed_open, session_open, ist_day)`
+    /// via `silence_calendar::session_clock_and_day_now` (honoring holiday
+    /// calendars, drill breaks, Muhurat, market-halt switches, and
+    /// `override_on_evidence` on NSE-only weekday holidays when MCX trades live).
+    fn session_windows_now(self) -> (bool, bool, i64) {
+        let (clock, ist_day) = self.clock_now();
+        let (confirmed, session) = self.windows_for_clock(clock, ist_day);
+        (confirmed, session, ist_day)
     }
 
     fn clock_now(self) -> (super::silence_calendar::SessionClock, i64) {
         match self {
-            Self::ContinuousSessionIst => super::silence_calendar::session_clock_and_day_now(),
+            Self::ContinuousSessionIst | Self::McxSessionIst => {
+                super::silence_calendar::session_clock_and_day_now()
+            }
             Self::AlwaysOn | Self::Off => (
                 super::silence_calendar::SessionClock::ZERO,
                 super::silence_calendar::current_ist_day(),
@@ -1142,6 +1205,11 @@ impl FrameSilenceGate {
         }
     }
 }
+
+/// Pre-close confirmed-window taper before MCX session close (15 minutes = 900 s),
+/// matching NSE's taper so thin pre-close commodity books fall back to the 300 s
+/// silence watchdog (`23:15` summer / `23:40` winter).
+const MCX_CONFIRMED_SILENCE_TAPER_SECS: u32 = 900;
 
 /// The continuous session's open, in IST seconds of day, derived from the
 /// one constant the persistence gate already uses so the two can never
@@ -1167,6 +1235,12 @@ const _: () = {
     assert!(
         CONTINUOUS_SESSION_OPEN_SECS_OF_DAY_IST < CONTINUOUS_SESSION_CLOSE_SECS_OF_DAY_IST,
         "the session must open before it closes"
+    );
+    assert!(
+        tickvault_common::constants::MCX_OPEN_SECS_OF_DAY_IST
+            < tickvault_common::constants::MCX_CLOSE_SUMMER_SECS_OF_DAY_IST
+                - MCX_CONFIRMED_SILENCE_TAPER_SECS,
+        "MCX confirmed window must remain non-empty after the 15-minute pre-close taper"
     );
 };
 
@@ -5555,13 +5629,21 @@ impl ConnectionSupervisor {
         if self.watchdog.is_expired(now) {
             return self.on_event(ConnEvent::IdleElapsed, now);
         }
-        // The wall-clock reads, only for the IST gate (silence_calendar + Muhurat).
-        let (clock, ist_day) = self.frame_silence_gate.clock_now();
-        let confirmed_open = self.frame_silence_gate.in_window(
-            clock.secs_of_day,
-            CONFIRMED_SILENCE_CLOSE_SECS_OF_DAY_IST,
-            clock.muhurat_window,
-        );
+        // Single wall-clock read via silence_calendar (honors holiday calendar,
+        // drill breaks, Muhurat, market-halt switch, and override_on_evidence
+        // for both NSE ContinuousSessionIst and MCX McxSessionIst).
+        let (confirmed_open, session_open, ist_day) = self.frame_silence_gate.session_windows_now();
+        self.poll_with_windows(now, confirmed_open, session_open, ist_day, read)
+    }
+
+    fn poll_with_windows<'a>(
+        &mut self,
+        now: Instant,
+        confirmed_open: bool,
+        session_open: bool,
+        ist_day: i64,
+        read: impl FnOnce() -> SilenceInputs<'a>,
+    ) -> SupervisorAction {
         if confirmed_open && ist_day > self.gap_peak_ist_day {
             // Fresh IST trading day inside the confirmed window: reset the day's gap peak.
             self.gap_peak_ist_day = ist_day;
@@ -5580,11 +5662,7 @@ impl ConnectionSupervisor {
             self.silence_strikes = 0;
             self.last_silence_redial_at = None;
         }
-        if !self.frame_silence_gate.in_window(
-            clock.secs_of_day,
-            CONTINUOUS_SESSION_CLOSE_SECS_OF_DAY_IST,
-            clock.muhurat_window,
-        ) {
+        if !session_open {
             // Outside the gate the silence clock is HELD, not paused: the
             // window starts counting at the open, so a socket dialed at
             // 09:00 is not torn down at 09:15 for the pre-open quiet.
@@ -6448,6 +6526,19 @@ impl SubscribeGuard {
     #[must_use]
     pub fn first(&self) -> Option<SubscribeInstrument> {
         self.instruments.first().copied()
+    }
+
+    /// Whether any instrument currently held in this guard belongs to `segment`.
+    /// Cold path — called only on subscription commands (`Extend` / `Resubscribe`),
+    /// never per frame.
+    fn has_segment(&self, segment: ExchangeSegment) -> bool {
+        // O(1) EXEMPT: cold subscription command path (Extend / Resubscribe), never per frame.
+        for instrument in &self.instruments {
+            if instrument.segment == segment {
+                return true;
+            }
+        }
+        false
     }
 
     /// Incarnation counter — bumped on every confirmed subscribe.
@@ -9671,6 +9762,7 @@ where
             return SupervisorAction::Continue;
         }
     };
+    maybe_promote_mcx_silence_gate(supervisor, guard);
     if plan.is_no_op(guard.len()) {
         count("no_op");
         answer_resubscribe(ack, ResubscribeOutcome::Applied);
@@ -9827,6 +9919,34 @@ where
     audit.emit("applied", sub.sent, removed_landed, guard.len());
     answer_resubscribe(ack, ResubscribeOutcome::Applied);
     SupervisorAction::Continue
+}
+
+/// Promotes a non-socket-0 main-feed supervisor's frame-silence gate to
+/// [`FrameSilenceGate::McxSessionIst`] once any `MCX_COMM` instrument is
+/// admitted onto the socket via `Extend` or `Resubscribe` (RT1-#3 / RT2-F3).
+///
+/// Leaves `Off`, `AlwaysOn`, already-promoted `McxSessionIst`, non-`MainFeed`
+/// sockets, and socket 0 (`pool_index == 0`) untouched. Cold path, once per
+/// subscription command.
+fn maybe_promote_mcx_silence_gate(supervisor: &mut ConnectionSupervisor, guard: &SubscribeGuard) {
+    if guard.endpoint() != DhanEndpointType::MainFeed || supervisor.slot().pool_index == 0 {
+        return;
+    }
+    if matches!(
+        supervisor.frame_silence_gate(),
+        FrameSilenceGate::Off | FrameSilenceGate::AlwaysOn | FrameSilenceGate::McxSessionIst
+    ) {
+        return;
+    }
+    if guard.has_segment(ExchangeSegment::McxComm) {
+        supervisor.set_frame_silence_gate(FrameSilenceGate::McxSessionIst);
+        info!(
+            endpoint = guard.endpoint().as_str(),
+            pool_index = supervisor.slot().pool_index,
+            held = guard.len(),
+            "promoted main-feed frame-silence gate to McxSessionIst after admitting MCX_COMM instruments"
+        );
+    }
 }
 
 /// Why a supervised connection loop returned.
@@ -10884,6 +11004,7 @@ where
                     };
                     match extend_result {
                         Ok(start) => {
+                            maybe_promote_mcx_silence_gate(supervisor, guard);
                             offered = guard.len().saturating_sub(start);
                             // BOUNDED and PACED: these sends run ON the drain
                             // task, and Dhan closes a silent socket after 40
@@ -15227,6 +15348,277 @@ mod tests {
                 "{secs}s of day is inside the continuous session"
             );
         }
+    }
+
+    #[test]
+    fn test_frame_silence_gate_mcx_session_ist_bounds_and_nse_isolation() {
+        use crate::websocket::silence_calendar::SessionClock;
+
+        let mut s = sup(DhanEndpointType::MainFeed, 1, t0());
+        s.set_frame_silence_gate(FrameSilenceGate::McxSessionIst);
+        assert_eq!(s.frame_silence_gate(), FrameSilenceGate::McxSessionIst);
+
+        let mcx_open = tickvault_common::constants::MCX_OPEN_SECS_OF_DAY_IST;
+        let mcx_summer_close = tickvault_common::constants::MCX_CLOSE_SUMMER_SECS_OF_DAY_IST;
+        let mcx_winter_close = tickvault_common::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST;
+        let mcx_summer_confirmed = mcx_summer_close - MCX_CONFIRMED_SILENCE_TAPER_SECS; // 23:15 IST
+        let mcx_winter_confirmed = mcx_winter_close - MCX_CONFIRMED_SILENCE_TAPER_SECS; // 23:40 IST
+        let nse_close = CONTINUOUS_SESSION_CLOSE_SECS_OF_DAY_IST;
+
+        // Before 09:00 IST -> closed for MCX and NSE alike.
+        assert!(!FrameSilenceGate::McxSessionIst.is_open_at(mcx_open - 1));
+        assert!(!FrameSilenceGate::McxSessionIst.confirmed_window_open_at(mcx_open - 1));
+
+        // 09:00 IST -> open for MCX, still closed for NSE (09:15 open).
+        assert!(FrameSilenceGate::McxSessionIst.is_open_at(mcx_open));
+        assert!(!FrameSilenceGate::ContinuousSessionIst.is_open_at(mcx_open));
+
+        // 15:45 / 18:00 / 23:14:59 IST -> MCX stays open (both session and confirmed) while NSE stays closed.
+        for evening in [nse_close, 18 * 3_600, mcx_summer_confirmed - 1] {
+            assert!(
+                FrameSilenceGate::McxSessionIst.is_open_at(evening),
+                "MCX must stay monitored at {evening}s"
+            );
+            assert!(
+                FrameSilenceGate::McxSessionIst.confirmed_window_open_at(evening),
+                "MCX confirmed window must stay open before pre-close taper at {evening}s"
+            );
+            assert!(
+                !FrameSilenceGate::ContinuousSessionIst.is_open_at(evening),
+                "NSE ContinuousSessionIst must remain closed at {evening}s"
+            );
+        }
+
+        // Pre-close 15-min taper: confirmed_window_open_at closes at 23:15 (summer close - 900),
+        // while is_open_at stays open through close.
+        assert!(!FrameSilenceGate::McxSessionIst.confirmed_window_open_at(mcx_summer_confirmed));
+        assert!(!FrameSilenceGate::McxSessionIst.confirmed_window_open_at(mcx_summer_close - 1));
+        assert!(FrameSilenceGate::McxSessionIst.is_open_at(mcx_summer_close - 1));
+        assert!(FrameSilenceGate::McxSessionIst.is_open_at(mcx_winter_close - 1));
+        assert!(!FrameSilenceGate::McxSessionIst.is_open_at(mcx_winter_close));
+
+        // Single-clock `windows_for_clock` applies DST-aware `mcx_close - 900` for summer & winter.
+        let ist_day_of = |y, m, d| -> i64 {
+            chrono::NaiveDate::from_ymd_opt(y, m, d)
+                .expect("date")
+                .and_hms_opt(0, 0, 0)
+                .expect("midnight")
+                .and_utc()
+                .timestamp()
+                / i64::from(tickvault_common::constants::SECONDS_PER_DAY)
+        };
+        let summer_day = ist_day_of(2026, 6, 15);
+        let winter_day = ist_day_of(2026, 12, 15);
+        let clk = |secs_of_day| SessionClock {
+            secs_of_day,
+            muhurat_window: None,
+        };
+        assert_eq!(
+            FrameSilenceGate::McxSessionIst
+                .windows_for_clock(clk(mcx_summer_confirmed - 1), summer_day),
+            (true, true)
+        );
+        assert_eq!(
+            FrameSilenceGate::McxSessionIst
+                .windows_for_clock(clk(mcx_summer_confirmed), summer_day),
+            (false, true),
+            "summer confirmed window must taper off 15 min before 23:30 close"
+        );
+        assert_eq!(
+            FrameSilenceGate::McxSessionIst.windows_for_clock(clk(mcx_summer_close), summer_day),
+            (false, false)
+        );
+        assert_eq!(
+            FrameSilenceGate::McxSessionIst
+                .windows_for_clock(clk(mcx_winter_confirmed - 1), winter_day),
+            (true, true)
+        );
+        assert_eq!(
+            FrameSilenceGate::McxSessionIst
+                .windows_for_clock(clk(mcx_winter_confirmed), winter_day),
+            (false, true),
+            "winter confirmed window must taper off 15 min before 23:55 close"
+        );
+        assert_eq!(
+            FrameSilenceGate::McxSessionIst.windows_for_clock(clk(mcx_winter_close), winter_day),
+            (false, false)
+        );
+        // Holiday without live traffic (`SessionClock::ZERO`) stays shut; an NSE-only holiday
+        // overridden by `silence_calendar::override_on_evidence` on live traffic opens MCX.
+        assert_eq!(
+            FrameSilenceGate::McxSessionIst.windows_for_clock(SessionClock::ZERO, winter_day),
+            (false, false)
+        );
+        assert_eq!(
+            FrameSilenceGate::McxSessionIst.windows_for_clock(clk(20 * 3_600), winter_day),
+            (true, true)
+        );
+
+        // `poll_with_windows` honors the pre-close taper (suppressing sibling-confirmed fast
+        // redial inside `[mcx_close - 900, mcx_close)` while still holding silence clock when shut).
+        let t = t0();
+        s.set_silence_evidence(SiblingEvidence::Pool);
+        s.set_fast_path(FrameSilenceFastPath::Act);
+        s.set_held_instruments(1_000);
+        let _ = s.on_event(ConnEvent::BeginDial, t);
+        let _ = s.on_event(ConnEvent::DialSucceeded, t);
+        let _ = s.on_event(ConnEvent::SubscribeAcked, t);
+        let spacing = [const { std::sync::atomic::AtomicI64::new(0) }; CONFIRMED_SPACING_KINDS];
+        let wall = 1_800_000_000_000_i64;
+        let at_60 = t + Duration::from_secs(60);
+        let _ = s.on_event(ConnEvent::KeepAliveReceived, at_60);
+        let (taper_confirmed, taper_session) = FrameSilenceGate::McxSessionIst
+            .windows_for_clock(clk(mcx_winter_confirmed), winter_day);
+        assert!(!taper_confirmed && taper_session);
+        assert_eq!(
+            s.poll_with_windows(at_60, taper_confirmed, taper_session, winter_day, || {
+                SilenceInputs {
+                    wall_ms: wall,
+                    overflow_or_halted: false,
+                    stamps: [wall; GHOST_REDIAL_SLOTS],
+                    spacing: &spacing,
+                }
+            }),
+            SupervisorAction::Continue,
+            "confirmed fast path must not fire inside the 15-min MCX pre-close taper"
+        );
+        // Outside session (holiday/post-close) holds silence clock at zero.
+        let later = t + FRAME_SILENCE_REDIAL * 3;
+        let _ = s.on_event(ConnEvent::KeepAliveReceived, later);
+        assert_eq!(
+            s.poll_with_windows(later, false, false, winter_day, || SilenceInputs {
+                wall_ms: wall,
+                overflow_or_halted: false,
+                stamps: [0; GHOST_REDIAL_SLOTS],
+                spacing: &spacing,
+            }),
+            SupervisorAction::Continue
+        );
+        assert_eq!(s.frame_silent_for(later), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_wave47_extend_and_resubscribe_promote_mcx_silence_gate() {
+        let mcx_optfut = SubscribeInstrument {
+            security_id: 450_001,
+            segment: ExchangeSegment::McxComm,
+        };
+        let nse_fno = SubscribeInstrument {
+            security_id: 50_001,
+            segment: ExchangeSegment::NseFno,
+        };
+
+        // 1. MainFeed socket (pool_index = 1) initialized with ContinuousSessionIst
+        //    automatically upgrades to McxSessionIst when late MCX OPTFUT arrive via Extend.
+        let st = std::sync::Arc::new(Mutex::new(FakeState {
+            recv_delay: Some(Duration::from_millis(100)),
+            ..FakeState::default()
+        }));
+        let mut sock = fake(&st);
+        let mut supervisor = sup(DhanEndpointType::MainFeed, 1, t0());
+        supervisor.set_frame_silence_gate(FrameSilenceGate::ContinuousSessionIst);
+        let _ = supervisor.on_event(ConnEvent::BeginDial, t0());
+        let _ = supervisor.on_event(ConnEvent::DialSucceeded, t0());
+        let _ = supervisor.on_event(ConnEvent::SubscribeAcked, t0());
+        let sink = RecordingSink::default();
+        let mut throttle = DrainThrottle::default();
+        let mut guard =
+            SubscribeGuard::try_new(DhanEndpointType::MainFeed, vec![nse_fno]).expect("fits");
+        let mut cas_overlay = cas::CasOverlayState::default();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let (ack_tx, mut ack_rx) = tokio::sync::oneshot::channel();
+        tx.send(LiveSubscriptionCommand::Extend {
+            more: vec![mcx_optfut],
+            ack: Some(ack_tx),
+        })
+        .await
+        .expect("channel open");
+        drop(tx);
+        let _ = drain(
+            &mut sock,
+            &mut supervisor,
+            &sink,
+            &mut throttle,
+            SupervisorAction::Continue,
+            &mut guard,
+            &mut cas_overlay,
+            Some(&mut rx),
+        )
+        .await;
+        assert_eq!(ack_rx.try_recv().ok(), Some(ExtendOutcome::Held));
+        assert_eq!(
+            supervisor.frame_silence_gate(),
+            FrameSilenceGate::McxSessionIst,
+            "non-socket-0 MainFeed must promote ContinuousSessionIst -> McxSessionIst on MCX Extend"
+        );
+
+        // 2. apply_resubscribe also promotes ContinuousSessionIst -> McxSessionIst on MainFeed pool_index != 0.
+        let st2 = std::sync::Arc::new(Mutex::new(FakeState {
+            recv_delay: Some(Duration::from_millis(100)),
+            ..FakeState::default()
+        }));
+        let mut sock2 = fake(&st2);
+        let mut sup2 = sup(DhanEndpointType::MainFeed, 2, t0());
+        sup2.set_frame_silence_gate(FrameSilenceGate::ContinuousSessionIst);
+        let mut guard2 =
+            SubscribeGuard::try_new(DhanEndpointType::MainFeed, vec![nse_fno]).expect("fits");
+        let (rack_tx, mut rack_rx) = tokio::sync::oneshot::channel();
+        let _ = apply_resubscribe(
+            &mut sock2,
+            &mut sup2,
+            &sink,
+            &mut throttle,
+            &mut guard2,
+            Vec::new(),
+            vec![mcx_optfut],
+            Some(rack_tx),
+        )
+        .await;
+        assert_eq!(rack_rx.try_recv().ok(), Some(ResubscribeOutcome::Applied));
+        assert_eq!(
+            sup2.frame_silence_gate(),
+            FrameSilenceGate::McxSessionIst,
+            "non-socket-0 MainFeed must promote ContinuousSessionIst -> McxSessionIst on MCX Resubscribe"
+        );
+
+        // 3. Socket 0, Off, AlwaysOn, Depth20, and NSE-only guards must NOT promote.
+        let mcx_guard =
+            SubscribeGuard::try_new(DhanEndpointType::MainFeed, vec![mcx_optfut]).expect("fits");
+        let nse_guard =
+            SubscribeGuard::try_new(DhanEndpointType::MainFeed, vec![nse_fno]).expect("fits");
+        let depth_guard =
+            SubscribeGuard::try_new(DhanEndpointType::Depth20, vec![mcx_optfut]).expect("fits");
+
+        let mut sock0 = sup(DhanEndpointType::MainFeed, 0, t0());
+        sock0.set_frame_silence_gate(FrameSilenceGate::ContinuousSessionIst);
+        maybe_promote_mcx_silence_gate(&mut sock0, &mcx_guard);
+        assert_eq!(
+            sock0.frame_silence_gate(),
+            FrameSilenceGate::ContinuousSessionIst
+        );
+
+        for fixed_gate in [FrameSilenceGate::Off, FrameSilenceGate::AlwaysOn] {
+            let mut s_fixed = sup(DhanEndpointType::MainFeed, 1, t0());
+            s_fixed.set_frame_silence_gate(fixed_gate);
+            maybe_promote_mcx_silence_gate(&mut s_fixed, &mcx_guard);
+            assert_eq!(s_fixed.frame_silence_gate(), fixed_gate);
+        }
+
+        let mut s_nse = sup(DhanEndpointType::MainFeed, 1, t0());
+        s_nse.set_frame_silence_gate(FrameSilenceGate::ContinuousSessionIst);
+        maybe_promote_mcx_silence_gate(&mut s_nse, &nse_guard);
+        assert_eq!(
+            s_nse.frame_silence_gate(),
+            FrameSilenceGate::ContinuousSessionIst
+        );
+
+        let mut s_depth = sup(DhanEndpointType::Depth20, 1, t0());
+        s_depth.set_frame_silence_gate(FrameSilenceGate::ContinuousSessionIst);
+        maybe_promote_mcx_silence_gate(&mut s_depth, &depth_guard);
+        assert_eq!(
+            s_depth.frame_silence_gate(),
+            FrameSilenceGate::ContinuousSessionIst
+        );
     }
 
     #[test]

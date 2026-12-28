@@ -122,6 +122,32 @@ pub fn is_mid_session_exit_at(ist_epoch_secs: i64) -> bool {
         || is_mid_session_exit_in(secs_of_day, muhurat_exit_window(ist_epoch_secs))
 }
 
+/// Segment-aware mid-session exit predicate (Wave 47, Quote 71):
+/// - Non-MCX segments (`segment != EXCHANGE_SEGMENT_MCX_COMM`) delegate
+///   verbatim to [`is_mid_session_exit_at`] (NSE/BSE strictly `[09:00, 15:45)`
+///   plus Muhurat).
+/// - `EXCHANGE_SEGMENT_MCX_COMM` (`5`) returns `true` across Choice B
+///   `[09:00, mcx_persist_end_secs_of_day_ist(date))` (`23:34` summer / `23:59`
+///   winter IST) so a lane exit at `16:30 IST` or during live evening MCX
+///   trading withholds open MCX bars instead of force-sealing truncated bars,
+///   while an exit after MCX close or at the `00:35 D+1` stop force-seals them.
+///
+/// Pure, O(1), zero allocation.
+#[must_use]
+pub fn is_mid_session_exit_for_segment_at(ist_epoch_secs: i64, segment: u8) -> bool {
+    if segment != tickvault_common::constants::EXCHANGE_SEGMENT_MCX_COMM {
+        return is_mid_session_exit_at(ist_epoch_secs);
+    }
+    let Some(date) = chrono::DateTime::from_timestamp(ist_epoch_secs, 0).map(|t| t.date_naive())
+    else {
+        return false;
+    };
+    let secs_of_day =
+        u32::try_from(ist_epoch_secs.rem_euclid(i64::from(SECONDS_PER_DAY))).unwrap_or(0);
+    let mcx_end = tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date);
+    secs_of_day >= tickvault_common::constants::MCX_OPEN_SECS_OF_DAY_IST && secs_of_day < mcx_end
+}
+
 /// [`is_mid_session_exit_at`] for the wall clock. What both lane exits call.
 #[must_use]
 pub fn is_mid_session_exit_now() -> bool {
@@ -236,5 +262,58 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn test_is_mid_session_exit_for_segment_at_mcx_choice_b_and_nse_1545() {
+        use tickvault_common::constants::{
+            EXCHANGE_SEGMENT_BSE_FNO, EXCHANGE_SEGMENT_MCX_COMM, EXCHANGE_SEGMENT_NSE_FNO,
+        };
+        let ist_secs = |y: i32, m: u32, d: u32, h: u32, min: u32, s: u32| -> i64 {
+            chrono::NaiveDate::from_ymd_opt(y, m, d)
+                .and_then(|date| date.and_hms_opt(h, min, s))
+                .expect("valid IST")
+                .and_utc()
+                .timestamp()
+        };
+        // At 16:30 IST on both summer (2026-07-15) and winter (2026-12-16):
+        // NSE/BSE has ended (force-seal), MCX is still LIVE (withhold!).
+        for (y, m, d) in [(2026, 7, 15), (2026, 12, 16)] {
+            let at_1630 = ist_secs(y, m, d, 16, 30, 0);
+            assert!(!is_mid_session_exit_for_segment_at(
+                at_1630,
+                EXCHANGE_SEGMENT_NSE_FNO
+            ));
+            assert!(!is_mid_session_exit_for_segment_at(
+                at_1630,
+                EXCHANGE_SEGMENT_BSE_FNO
+            ));
+            assert!(is_mid_session_exit_for_segment_at(
+                at_1630,
+                EXCHANGE_SEGMENT_MCX_COMM
+            ));
+        }
+        // Summer MCX ends at 23:34:00 IST.
+        assert!(is_mid_session_exit_for_segment_at(
+            ist_secs(2026, 7, 15, 23, 33, 59),
+            EXCHANGE_SEGMENT_MCX_COMM
+        ));
+        assert!(!is_mid_session_exit_for_segment_at(
+            ist_secs(2026, 7, 15, 23, 34, 0),
+            EXCHANGE_SEGMENT_MCX_COMM
+        ));
+        // Winter MCX ends at 23:59:00 IST; 00:35 D+1 stop force-seals MCX cleanly.
+        assert!(is_mid_session_exit_for_segment_at(
+            ist_secs(2026, 12, 16, 23, 58, 59),
+            EXCHANGE_SEGMENT_MCX_COMM
+        ));
+        assert!(!is_mid_session_exit_for_segment_at(
+            ist_secs(2026, 12, 16, 23, 59, 0),
+            EXCHANGE_SEGMENT_MCX_COMM
+        ));
+        assert!(!is_mid_session_exit_for_segment_at(
+            ist_secs(2026, 12, 17, 0, 35, 0),
+            EXCHANGE_SEGMENT_MCX_COMM
+        ));
     }
 }

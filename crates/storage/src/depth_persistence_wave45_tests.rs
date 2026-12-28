@@ -1096,14 +1096,28 @@ fn test_lh01_remedy_keeps_rows_and_starts_inside_the_depth_replay_hold() {
     );
     assert!(r.contains("08:30 IST start"), "{r}");
     assert!(r.contains("data/spill/depth"), "{r}");
-    // The window the remedy names is the replay hold the code enforces.
+    // The window the remedy names is the replay hold the code enforces
+    // (Wave 47 Choice B: held through live MCX persist close 23:34/23:59 IST).
+    let today_ist = chrono::DateTime::from_timestamp(
+        chrono::Utc::now()
+            .timestamp()
+            .saturating_add(tickvault_common::constants::IST_UTC_OFFSET_SECONDS_I64),
+        0,
+    )
+    .expect("today IST")
+    .date_naive();
+    let today_end = tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(today_ist);
     assert!(crate::tick_spill_replay::depth_replay_held_at(
         8 * 3600 + 30 * 60
     ));
-    assert!(!crate::tick_spill_replay::depth_replay_held_at(
+    assert!(crate::tick_spill_replay::depth_replay_held_at(
         crate::tick_spill_replay::DEPTH_REPLAY_HOLD_END_SECS_OF_DAY_IST
     ));
-    assert!(r.contains("08:00") && r.contains("15:45"), "{r}");
+    assert!(!crate::tick_spill_replay::depth_replay_held_at(today_end));
+    assert!(
+        r.contains("00:35 IST stop") && r.contains("08:00") && r.contains("23:34/23:59"),
+        "{r}"
+    );
 }
 
 /// The column list of a `market_depth_book` the boot CREATE would have
@@ -1391,8 +1405,8 @@ fn dp5_wal(writer: i64, sequencer: i64, suspended: bool) -> &'static str {
 
 /// 2026-11-06 10:00 IST (inside the depth spill replay hold).
 const DP5_IN_HOLD_UNIX: i64 = 1_793_939_400;
-/// 2026-11-06 17:00 IST (outside it: the replay can post a row).
-const DP5_OUT_OF_HOLD_UNIX: i64 = DP5_IN_HOLD_UNIX + 7 * 3_600;
+/// 2026-11-06 01:00 IST (outside the Choice B 08:00–23:59 IST hold: the replay can post a row).
+const DP5_OUT_OF_HOLD_UNIX: i64 = DP5_IN_HOLD_UNIX - 9 * 3_600;
 
 // Regression: 2026-11-06 (PR DP-5) — market_depth_book existed with
 // designated timestamp `timestamp` and 0 rows, so every boot refused

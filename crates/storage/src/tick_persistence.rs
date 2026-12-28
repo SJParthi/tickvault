@@ -3337,9 +3337,17 @@ impl TickWriter {
                         return Ok(());
                     }
                 }
-                let verdict = tickvault_common::session_window::verdict(
+                // Wave 47 (Quote 71): segment-aware session window. Non-MCX
+                // segments delegate to `verdict` (strict [09:00, 15:45) +
+                // Muhurat); `EXCHANGE_SEGMENT_MCX_COMM` (5) uses Choice B
+                // [09:00, 23:34) summer / [09:00, 23:59) winter IST. Pre-TVW3
+                // rows without a receipt pass `row.ts_ist_nanos()` so missing
+                // receipt never causes a false `ReceivedAtOutOfWindow`.
+                let rx_ist_nanos = row.received_at_ist_nanos().unwrap_or(row.ts_ist_nanos());
+                let verdict = tickvault_common::session_window::check_persist_window_for_segment(
                     row.ts_ist_nanos(),
-                    row.received_at_ist_nanos(),
+                    rx_ist_nanos,
+                    tick.exchange_segment_code,
                 );
                 // COUNT first, REFUSE second, and they are not the same set.
                 // A late RECEIPT is noteworthy but never a refusal -- see
@@ -3349,9 +3357,10 @@ impl TickWriter {
                     self.out_of_window.note(verdict.reason());
                 }
                 if verdict.is_refusal() {
-                    // Out of the 09:00-15:45 window: not a `ticks` row (operator,
-                    // 2026-09-05), but never dropped (operator, 2026-09-29) —
-                    // it goes to `feed_aux_packets`, stamped at receipt.
+                    // Out of the segment's persist window: not a `ticks` row
+                    // (operator, 2026-09-05), but never dropped (operator,
+                    // 2026-09-29) — it goes to `feed_aux_packets`, stamped at
+                    // receipt.
                     self.persist_refused_tick(tick, capture_seq);
                     return Ok(());
                 }
@@ -7850,6 +7859,115 @@ mod spill_held_bytes_cache_tests {
         if earlier < t0 {
             assert_eq!(cache.held(Path::new("/a"), earlier, |_| 40), 40);
         }
+    }
+
+    #[test]
+    fn test_wave47_tick_writer_mcx_choice_b_and_nse_strict_1545() {
+        use tickvault_common::constants::{
+            EXCHANGE_SEGMENT_BSE_FNO, EXCHANGE_SEGMENT_MCX_COMM, EXCHANGE_SEGMENT_NSE_EQ,
+            EXCHANGE_SEGMENT_NSE_FNO, IST_UTC_OFFSET_SECONDS,
+        };
+        let mk_tick = |seg: u8, y: i32, m: u32, d: u32, h: u32, min: u32, s: u32| -> ParsedTick {
+            let ist_secs = chrono::NaiveDate::from_ymd_opt(y, m, d)
+                .and_then(|date| date.and_hms_opt(h, min, s))
+                .expect("valid IST")
+                .and_utc()
+                .timestamp();
+            let utc_secs = ist_secs - i64::from(IST_UTC_OFFSET_SECONDS);
+            ParsedTick {
+                security_id: 50_001,
+                exchange_segment_code: seg,
+                last_traded_price: 6_250.0,
+                exchange_timestamp: u32::try_from(ist_secs).expect("u32 ist secs"),
+                received_at_nanos: utc_secs.saturating_mul(1_000_000_000),
+                ..ParsedTick::default()
+            }
+        };
+
+        let mut writer = TickWriter::for_test(Feed::Dhan);
+        // NSE_EQ / NSE_FNO / BSE_FNO strictly refuse >= 15:45:00 IST.
+        writer
+            .append_tick_with_seq(
+                &mk_tick(EXCHANGE_SEGMENT_NSE_EQ, 2026, 7, 15, 15, 44, 59),
+                1,
+            )
+            .expect("ok");
+        assert_eq!(writer.tick_rows_appended(), 1, "NSE 15:44:59 accepted");
+        writer
+            .append_tick_with_seq(&mk_tick(EXCHANGE_SEGMENT_NSE_EQ, 2026, 7, 15, 15, 45, 0), 2)
+            .expect("ok");
+        assert_eq!(
+            writer.tick_rows_appended(),
+            1,
+            "NSE 15:45:00 strictly refused"
+        );
+        writer
+            .append_tick_with_seq(&mk_tick(EXCHANGE_SEGMENT_NSE_FNO, 2026, 7, 15, 18, 0, 0), 3)
+            .expect("ok");
+        assert_eq!(
+            writer.tick_rows_appended(),
+            1,
+            "NSE_FNO 18:00 strictly refused"
+        );
+        writer
+            .append_tick_with_seq(
+                &mk_tick(EXCHANGE_SEGMENT_BSE_FNO, 2026, 12, 16, 16, 0, 0),
+                4,
+            )
+            .expect("ok");
+        assert_eq!(
+            writer.tick_rows_appended(),
+            1,
+            "BSE_FNO 16:00 strictly refused"
+        );
+
+        // MCX_COMM summer US DST (2026-07-15): persists [09:00, 23:34), refuses 23:34:00.
+        writer
+            .append_tick_with_seq(
+                &mk_tick(EXCHANGE_SEGMENT_MCX_COMM, 2026, 7, 15, 23, 33, 59),
+                5,
+            )
+            .expect("ok");
+        assert_eq!(
+            writer.tick_rows_appended(),
+            2,
+            "MCX summer 23:33:59 accepted"
+        );
+        writer
+            .append_tick_with_seq(
+                &mk_tick(EXCHANGE_SEGMENT_MCX_COMM, 2026, 7, 15, 23, 34, 0),
+                6,
+            )
+            .expect("ok");
+        assert_eq!(
+            writer.tick_rows_appended(),
+            2,
+            "MCX summer 23:34:00 refused"
+        );
+
+        // MCX_COMM winter US Standard (2026-12-16): persists [09:00, 23:59), refuses 23:59:00.
+        writer
+            .append_tick_with_seq(
+                &mk_tick(EXCHANGE_SEGMENT_MCX_COMM, 2026, 12, 16, 23, 58, 59),
+                7,
+            )
+            .expect("ok");
+        assert_eq!(
+            writer.tick_rows_appended(),
+            3,
+            "MCX winter 23:58:59 accepted"
+        );
+        writer
+            .append_tick_with_seq(
+                &mk_tick(EXCHANGE_SEGMENT_MCX_COMM, 2026, 12, 16, 23, 59, 0),
+                8,
+            )
+            .expect("ok");
+        assert_eq!(
+            writer.tick_rows_appended(),
+            3,
+            "MCX winter 23:59:00 refused"
+        );
     }
 }
 
