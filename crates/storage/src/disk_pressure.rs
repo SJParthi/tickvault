@@ -610,10 +610,12 @@ pub fn apply_action(
 /// arrive.
 pub const PRESSURE_SESSION_GATE_START_SECS_IST: u32 = 8 * 3_600 + 45 * 60;
 
-/// IST second of day at which the limit lifts: the end of the capture window
-/// (15:40, `TICK_PERSIST_END_SECS_OF_DAY_IST`).
+/// IST second of day at which the trading-day pressure gate lifts when no
+/// date-specific DST lookup is supplied: winter MCX persist end (`23:59 IST`,
+/// `MCX_CLOSE_WINTER_SECS_OF_DAY_IST + MCX_ARRIVAL_GRACE_SECS = 86_340`).
 pub const PRESSURE_SESSION_GATE_END_SECS_IST: u32 =
-    tickvault_common::constants::TICK_PERSIST_END_SECS_OF_DAY_IST;
+    tickvault_common::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST
+        + tickvault_common::constants::MCX_ARRIVAL_GRACE_SECS;
 
 /// Used percentage at or above which an in-session pass may export a depth
 /// partition anyway: past it the volume is close enough to full that a stall
@@ -684,11 +686,25 @@ pub struct PressureSessionDay {
     pub next_gate_start_unix: Option<i64>,
 }
 
-/// The gate window of a regular trading day: 08:45 to 15:40 IST.
+/// The conservative gate window of a regular trading day: 08:45 to 23:59 IST
+/// (covering both NSE daytime and Choice B MCX evening capture). Use
+/// [`regular_session_gate_on`] when the IST date is known so US-DST summer days
+/// lift at `23:34 IST`.
 pub const REGULAR_SESSION_GATE: (u32, u32) = (
     PRESSURE_SESSION_GATE_START_SECS_IST,
     PRESSURE_SESSION_GATE_END_SECS_IST,
 );
+
+/// Date-aware Choice B trading-day pressure gate window on IST `date`:
+/// `[08:45, mcx_persist_end_secs_of_day_ist(date))` IST (`23:34` US-DST summer
+/// / `23:59` winter). Pure, O(1).
+#[must_use]
+pub fn regular_session_gate_on(date: chrono::NaiveDate) -> (u32, u32) {
+    (
+        PRESSURE_SESSION_GATE_START_SECS_IST,
+        tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date),
+    )
+}
 
 /// The limits on one pressure pass started at `now_unix_secs`. Pure, O(1).
 ///
@@ -828,14 +844,17 @@ pub fn lift_rearm_limit(state: &mut PressureState) -> bool {
 // PR DP-3 / DP-10 — the re-arm budget refills when reclaim can have grown
 // ---------------------------------------------------------------------------
 
-/// First and last IST hour of the session whose `market_depth` partitions
-/// (named in IST hours) the hour-granular archive can reclaim: 09..=15.
+/// First and last IST hour of the Choice B session whose `market_depth`
+/// partitions (named in IST hours) the hour-granular archive can reclaim:
+/// `09..=23` (15 hours total; `eligible_hours <= 15 < 32`, keeping the
+/// `day * 64 + after_close * 32 + eligible_hours` packing collision-free).
 const SESSION_FIRST_HOUR_IST: u32 = 9;
-const SESSION_LAST_HOUR_IST: u32 = 15;
+const SESSION_LAST_HOUR_IST: u32 = 23;
 
 /// A key that changes exactly when the set of partitions a pressure pass can
 /// reclaim may have grown: a new IST date (yesterday's day partitions become
-/// eligible), the session close at 15:40 IST, or a session hour's depth
+/// eligible), the Choice B session close (`mcx_persist_end_secs_of_day_ist`:
+/// `23:34 IST` summer / `23:59 IST` winter), or a session hour's depth
 /// partition passing its hot window (`depth_hot_hours`, floored at the
 /// archiver's 4-hour minimum; `0` = depth is on the day path, no hourly
 /// change). Monotonic within a day. Pure, O(1).
@@ -848,7 +867,8 @@ pub fn rearm_window_key(now_unix_secs: i64, depth_hot_hours: u32) -> u64 {
     let ist = now_unix_secs.saturating_add(i64::from(
         tickvault_common::constants::IST_UTC_OFFSET_SECONDS,
     ));
-    let day = u64::try_from(ist.div_euclid(86_400)).unwrap_or(0);
+    let ist_day = ist.div_euclid(86_400);
+    let day = u64::try_from(ist_day).unwrap_or(0);
     let secs_of_day = u32::try_from(ist.rem_euclid(86_400)).unwrap_or(0);
     let hour = secs_of_day / 3_600;
     let eligible_hours =
@@ -858,7 +878,11 @@ pub fn rearm_window_key(now_unix_secs: i64, depth_hot_hours: u32) -> u64 {
                 .count() as u64,
             None => 0,
         };
-    let after_close = u64::from(secs_of_day >= PRESSURE_SESSION_GATE_END_SECS_IST);
+    let gate_end = chrono::DateTime::from_timestamp(ist_day.saturating_mul(86_400), 0)
+        .map_or(PRESSURE_SESSION_GATE_END_SECS_IST, |dt| {
+            regular_session_gate_on(dt.date_naive()).1
+        });
+    let after_close = u64::from(secs_of_day >= gate_end);
     day * 64 + after_close * 32 + eligible_hours
 }
 
@@ -1539,18 +1563,27 @@ mod dp_gate_and_rearm_tests {
         assert!(!limits.skip_depth, "90% and above may export depth");
         assert_eq!(limits.max_partitions, Some(1));
 
-        // 08:45 is the first gated second; 15:45 the first free one.
+        // 08:45 is the first gated second; live MCX evening 15:45..23:58 stays
+        // gated; 23:59 is the first free winter second.
         assert_eq!(
             pressure_pass_limits(ist(8, 45), trading_day(), 80).1,
             Some(PressureGateReason::InSession)
         );
         assert_eq!(
-            pressure_pass_limits(ist(15, 45), trading_day(), 95).1,
-            Some(PressureGateReason::OffSessionDeadline)
+            pressure_pass_limits(ist(15, 45), trading_day(), 80).1,
+            Some(PressureGateReason::InSession)
         );
         assert_eq!(
-            pressure_pass_limits(ist(15, 44), trading_day(), 95).1,
+            pressure_pass_limits(ist(22, 0), trading_day(), 95).1,
             Some(PressureGateReason::InSessionEmergency)
+        );
+        assert_eq!(
+            pressure_pass_limits(ist(23, 58), trading_day(), 95).1,
+            Some(PressureGateReason::InSessionEmergency)
+        );
+        assert_eq!(
+            pressure_pass_limits(ist(23, 59), trading_day(), 95).1,
+            Some(PressureGateReason::OffSessionDeadline)
         );
         for r in [
             PressureGateReason::InSession,
@@ -1578,8 +1611,8 @@ mod dp_gate_and_rearm_tests {
         );
     }
 
-    // Regression: PR DP review L1 — a pass started after 15:40, or on a
-    // holiday, had no stop time and could run into the next open.
+    // Regression: PR DP review L1 — a pass started after MCX persist end, or on
+    // a holiday, had no stop time and could run into the next open.
     #[test]
     fn test_regression_l1_evening_and_holiday_passes_stop_at_the_next_gate() {
         let tomorrow_gate = ist(8, 45) + 86_400;
@@ -1587,7 +1620,7 @@ mod dp_gate_and_rearm_tests {
             today_gate: Some(REGULAR_SESSION_GATE),
             next_gate_start_unix: Some(tomorrow_gate),
         };
-        let (limits, reason) = pressure_pass_limits(ist(18, 0), evening, 99);
+        let (limits, reason) = pressure_pass_limits(ist(23, 59), evening, 99);
         assert_eq!(reason, Some(PressureGateReason::OffSessionDeadline));
         assert_eq!(limits.stop_at_unix_secs, Some(tomorrow_gate));
         assert!(!limits.skip_depth);
@@ -1806,6 +1839,7 @@ mod dp_gate_and_rearm_tests {
     #[test]
     fn test_rearm_window_key_moves_on_date_close_and_depth_eligibility() {
         let hot = 4;
+        // 2026-11-06 is winter (MCX persist end = 23:59 IST).
         // The 09:00 hour is eligible from 09 + 1 + 4 = 14:00 IST.
         assert_eq!(
             rearm_window_key(ist(13, 59), hot),
@@ -1815,17 +1849,37 @@ mod dp_gate_and_rearm_tests {
             rearm_window_key(ist(14, 0), hot),
             rearm_window_key(ist(13, 59), hot)
         );
+        // Evening MCX depth hour 18:00 becomes eligible at 18 + 1 + 4 = 23:00 IST.
         assert_ne!(
-            rearm_window_key(ist(15, 45), hot),
-            rearm_window_key(ist(15, 44), hot),
-            "the close moves the key"
+            rearm_window_key(ist(23, 0), hot),
+            rearm_window_key(ist(22, 59), hot),
+            "evening MCX depth hour eligibility moves the key"
+        );
+        // Winter MCX persist end at 23:59 moves the key.
+        assert_ne!(
+            rearm_window_key(ist(23, 59), hot),
+            rearm_window_key(ist(23, 58), hot),
+            "the winter MCX close moves the key"
         );
         assert_ne!(
             rearm_window_key(ist(23, 59), hot),
             rearm_window_key(ist(23, 59) + 120, hot),
             "a new IST date moves the key"
         );
-        // Monotonic within a day.
+        // Summer date (2026-07-15): MCX persist end at 23:34 moves the key.
+        let summer_ist = |hh: u32, mm: u32| {
+            chrono::NaiveDate::from_ymd_opt(2026, 7, 15)
+                .and_then(|d| d.and_hms_opt(hh, mm, 0))
+                .map(|t| t.and_utc().timestamp())
+                .expect("valid time")
+                - i64::from(tickvault_common::constants::IST_UTC_OFFSET_SECONDS)
+        };
+        assert_ne!(
+            rearm_window_key(summer_ist(23, 34), hot),
+            rearm_window_key(summer_ist(23, 33), hot),
+            "the summer MCX close moves the key"
+        );
+        // Monotonic within a day (both winter and summer).
         let mut last = 0;
         for minute in 0..(24 * 60) {
             let k = rearm_window_key(ist(0, 0) + minute * 60, hot);
@@ -1873,8 +1927,8 @@ mod dp_gate_and_rearm_tests {
             "budget spent"
         );
         assert!(!refresh_rearm_budget(&mut state, morning), "same window");
-        // The close: refilled and due at once.
-        let close = rearm_window_key(ist(15, 40), 4);
+        // Depth eligibility / close refills and makes re-arm due at once.
+        let close = rearm_window_key(ist(23, 59), 4);
         assert!(refresh_rearm_budget(&mut state, close));
         assert_eq!(
             decide_pressure_action(over, &state, &c, 20_001),
@@ -1915,7 +1969,7 @@ mod dp_gate_and_rearm_tests {
     // -----------------------------------------------------------------------
 
     /// The 16:30 IST daily stop and the 07:30 IST drain-hold cap, as the app
-    /// passes them.
+    /// passed them pre-Choice-B (exercising the generic `hours_to_stop` contract).
     const STOP_1630: u32 = 16 * 3_600 + 30 * 60;
     const CAP_0730: u32 = 7 * 3_600 + 30 * 60;
 
@@ -1929,7 +1983,7 @@ mod dp_gate_and_rearm_tests {
 
     #[test]
     fn test_projected_short_around_1630_and_0730() {
-        let gate = Some(REGULAR_SESSION_GATE);
+        let gate = Some((PRESSURE_SESSION_GATE_START_SECS_IST, 15 * 3_600 + 45 * 60));
         // Session day: the stop is 16:30.
         assert!(close(to_stop(10, 0, gate), 6.5));
         assert!(close(to_stop(16, 29, gate), 1.0 / 60.0));
@@ -2219,8 +2273,15 @@ mod dp_gate_and_rearm_tests {
         assert!(gate.is_some_and(PressureGateReason::is_in_session));
         // Not short: unchanged.
         assert_eq!(projected_session_limits(plain, false), plain);
-        // Emergency, pre-open, off-session and no gate pass through.
-        for (t, used) in [(ist(11, 0), 95_u8), (ist(8, 0), 80), (ist(18, 0), 80)] {
+        // MCX evening (18:00 IST) is inside Choice B REGULAR_SESSION_GATE too.
+        let mcx_evening = pressure_pass_limits(ist(18, 0), day, 80);
+        assert_eq!(mcx_evening.1, Some(PressureGateReason::InSession));
+        assert_eq!(
+            projected_session_limits(mcx_evening, true).1,
+            Some(PressureGateReason::InSessionProjected)
+        );
+        // Emergency, pre-open, off-session (post-23:59 IST Choice B close) and no gate pass through.
+        for (t, used) in [(ist(11, 0), 95_u8), (ist(8, 0), 80), (ist(23, 59), 80)] {
             let g = pressure_pass_limits(t, day, used);
             assert_eq!(projected_session_limits(g, true), g);
         }

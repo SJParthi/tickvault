@@ -196,13 +196,22 @@ pub fn is_within_mcx_session_with_calendar(
             .special_window_in_force(date, sec_of_day)
             .is_some_and(|(start, end)| (start..end).contains(&sec_of_day));
     }
-    let mcx_close = crate::session_window::mcx_close_secs_of_day_ist(date);
+    let is_weekend = is_ist_weekend_at(utc_secs);
+    let mcx_close = if is_weekend {
+        // RT3 #4: On a weekend FullDay (e.g. Union Budget Saturday), US
+        // COMEX/NYMEX is closed so MCX does not run an evening session past
+        // 15:45 IST (explicit special/Muhurat windows still match below).
+        TICK_PERSIST_END_SECS_OF_DAY_IST
+    } else {
+        crate::session_window::mcx_close_secs_of_day_ist(date)
+    };
     let in_mcx_hours =
         (crate::constants::MCX_OPEN_SECS_OF_DAY_IST..mcx_close).contains(&sec_of_day);
     let calendar_trading_day = calendar.map(|c| c.is_trading_day(date));
-    // A weekend is shut unless the calendar lists it as a full market day.
+    // A weekend is shut unless the calendar lists it as a full market day
+    // (daytime 09:00..15:45 IST only — no evening COMEX/NYMEX session).
     let in_weekday_session = force_in_market_hours
-        || (in_mcx_hours && (!is_ist_weekend_at(utc_secs) || calendar_trading_day == Some(true)));
+        || (in_mcx_hours && (!is_weekend || calendar_trading_day == Some(true)));
     combine_trading_session(in_weekday_session, calendar_trading_day)
         || calendar
             .and_then(|c| c.special_window_in_force(date, sec_of_day))
@@ -2059,6 +2068,87 @@ mod tests {
             30 * 60
         );
     }
+
+    #[test]
+    fn test_wave48_is_mcx_session_now_and_at_force_and_weekday() {
+        {
+            let _force_off = ForceHours::set(false);
+            // Regular summer & winter weekdays in live MCX evening hours must return true
+            // regardless of whether the empty-holiday unit-test calendar is installed.
+            assert!(
+                is_mcx_session_at(ist_instant(2026, 6, 17, 18, 0, 0)),
+                "Wed summer 18:00 IST must be inside MCX session"
+            );
+            assert!(
+                is_mcx_session_at(ist_instant(2026, 12, 16, 23, 45, 0)),
+                "Wed winter 23:45 IST must be inside MCX session"
+            );
+            assert!(
+                !is_mcx_session_at(ist_instant(2026, 6, 20, 12, 0, 0)),
+                "Saturday must be outside MCX session"
+            );
+            assert!(
+                !is_mcx_session_at(i64::MAX),
+                "out-of-range timestamp must fail closed"
+            );
+        }
+        {
+            let _force_in = ForceHours::set(true);
+            let expected_today = SESSION_CALENDAR
+                .get()
+                .is_none_or(|c| c.is_trading_day_today());
+            assert_eq!(
+                is_mcx_session_now(),
+                expected_today,
+                "forced is_mcx_session_now must match calendar trading-day state"
+            );
+            assert!(
+                is_mcx_session_at(ist_instant(2026, 6, 17, 2, 0, 0)),
+                "forced weekday outside hours must return true via is_mcx_session_at"
+            );
+            assert!(
+                !is_mcx_session_at(i64::MIN),
+                "out-of-range timestamp must still fail closed even when forced"
+            );
+        }
+
+        // Cover secs_until_next_trading_session_open_with fallthrough (L829-L830)
+        // when [15:45, 16:00) advances past 16:00 and the calendar's lookahead exhausts.
+        {
+            use crate::config::{NseHolidayEntry, TradingConfig};
+            use chrono::{Datelike, Days, NaiveDate, Weekday};
+            let start = NaiveDate::from_ymd_opt(2026, 6, 18).expect("date");
+            let holidays: Vec<NseHolidayEntry> = (0..45_u64)
+                .filter_map(|off| start.checked_add_days(Days::new(off)))
+                .filter(|d| !matches!(d.weekday(), Weekday::Sat | Weekday::Sun))
+                .map(|d| NseHolidayEntry {
+                    date: d.format("%Y-%m-%d").to_string(),
+                    name: "Synthetic Lookahead Exhaust".to_string(),
+                })
+                .collect();
+            let cfg = TradingConfig {
+                market_open_time: "09:00:00".to_string(),
+                market_close_time: "15:30:00".to_string(),
+                order_cutoff_time: "15:29:00".to_string(),
+                data_collection_start: "09:00:00".to_string(),
+                data_collection_end: "15:30:00".to_string(),
+                timezone: "Asia/Kolkata".to_string(),
+                max_orders_per_second: 10,
+                nse_holidays: holidays,
+                muhurat_trading_dates: vec![],
+                nse_mock_trading_dates: vec![],
+            };
+            let cal = TradingCalendar::from_config(&cfg).expect("calendar");
+            // Wed 2026-06-17 15:50 IST: inside [15:45, 16:00), next 45 days closed -> falls back to time-of-day.
+            assert_eq!(
+                secs_until_next_trading_session_open_with(
+                    Some(&cal),
+                    ist_instant(2026, 6, 17, 15, 50, 0),
+                ),
+                17 * 3_600 + 10 * 60
+            );
+        }
+    }
 }
 
 /// Owner Quote 60: the export scheduler's view of a date.
@@ -2623,12 +2713,20 @@ fn test_is_within_mcx_session_with_calendar() {
             date: "2026-01-26".to_string(),
             name: "Republic Day".to_string(),
         }],
-        muhurat_trading_dates: vec![MuhuratTradingEntry {
-            date: "2026-11-08".to_string(),
-            name: "Diwali 2026".to_string(),
-            session_start_ist: "18:00".to_string(),
-            session_end_ist: "19:00".to_string(),
-        }],
+        muhurat_trading_dates: vec![
+            MuhuratTradingEntry {
+                date: "2026-11-08".to_string(),
+                name: "Diwali 2026".to_string(),
+                session_start_ist: "18:00".to_string(),
+                session_end_ist: "19:00".to_string(),
+            },
+            MuhuratTradingEntry {
+                date: "2026-06-18".to_string(),
+                name: "Weekday Short Own Session".to_string(),
+                session_start_ist: "09:15".to_string(),
+                session_end_ist: "12:30".to_string(),
+            },
+        ],
         nse_mock_trading_dates: vec![],
     };
     let cal = TradingCalendar::from_config(&cfg).expect("calendar");
@@ -2642,6 +2740,28 @@ fn test_is_within_mcx_session_with_calendar() {
             .timestamp()
             - i64::from(IST_UTC_OFFSET_SECONDS)
     };
+
+    // Weekday with own_session_secs (Thu 2026-06-18, 09:15..12:30 replacing ordinary hours):
+    // inside [09:15, 12:30) -> true; outside at 14:00 -> false when force_in=false,
+    // true when force_in=true (kills `delete !` at !force_in_market_hours).
+    let own_day = chrono::NaiveDate::from_ymd_opt(2026, 6, 18).expect("date");
+    assert!(cal.is_trading_day(own_day));
+    assert!(cal.own_session_secs(own_day).is_some());
+    assert!(is_within_mcx_session_with_calendar(
+        Some(&cal),
+        ist_unix(2026, 6, 18, 10, 0, 0),
+        false,
+    ));
+    assert!(!is_within_mcx_session_with_calendar(
+        Some(&cal),
+        ist_unix(2026, 6, 18, 14, 0, 0),
+        false,
+    ));
+    assert!(is_within_mcx_session_with_calendar(
+        Some(&cal),
+        ist_unix(2026, 6, 18, 14, 0, 0),
+        true,
+    ));
 
     // US DST summer weekday (2026-06-17, Wed): MCX open [09:00, 23:30) IST,
     // stays open past NSE 15:45 close, shuts at exact 23:30:00 IST.
@@ -2709,6 +2829,11 @@ fn test_is_within_mcx_session_with_calendar() {
         ist_unix(2026, 11, 8, 18, 30, 0), // Diwali Sunday Muhurat
         false,
     ));
+    assert!(is_within_mcx_session_with_calendar(
+        Some(&cal),
+        ist_unix(2026, 11, 8, 18, 30, 0), // Diwali Sunday Muhurat with force_in=true exercises L209 closure
+        true,
+    ));
     assert!(!is_within_mcx_session_with_calendar(
         Some(&cal),
         ist_unix(2026, 11, 8, 19, 0, 0),
@@ -2768,4 +2893,105 @@ fn test_is_mcx_session_at() {
     // Out-of-range timestamps always fail closed when not forced in.
     let _ = is_mcx_session_at(ist_unix(2026, 6, 17, 18, 0, 0));
     let _ = is_mcx_session_at(ist_unix(2026, 12, 16, 23, 45, 0));
+}
+
+#[cfg(test)]
+#[test]
+fn test_is_within_mcx_session_with_calendar_weekend_full_day_caps_at_1545() {
+    use crate::config::{MuhuratTradingEntry, TradingConfig};
+    use crate::special_days::{SpecialDayEntry, SpecialDayKind, SpecialSessionsConfig};
+
+    // Union Budget Saturday (2026-01-31 is Saturday): SpecialDayKind::FullDay
+    // promotes it to a trading day (`own_session_secs == None`), but US
+    // COMEX/NYMEX is closed on weekends so MCX ends at 15:45 IST (no evening session).
+    let cfg = TradingConfig {
+        market_open_time: "09:00:00".to_string(),
+        market_close_time: "15:30:00".to_string(),
+        order_cutoff_time: "15:29:00".to_string(),
+        data_collection_start: "09:00:00".to_string(),
+        data_collection_end: "15:45:00".to_string(),
+        timezone: "Asia/Kolkata".to_string(),
+        max_orders_per_second: 10,
+        nse_holidays: vec![],
+        muhurat_trading_dates: vec![
+            MuhuratTradingEntry {
+                date: "2026-01-31".to_string(),
+                name: "Union Budget Saturday".to_string(),
+                session_start_ist: "09:00".to_string(),
+                session_end_ist: "15:45".to_string(),
+            },
+            MuhuratTradingEntry {
+                date: "2026-11-08".to_string(),
+                name: "Diwali Sunday Muhurat".to_string(),
+                session_start_ist: "18:00".to_string(),
+                session_end_ist: "19:00".to_string(),
+            },
+        ],
+        nse_mock_trading_dates: vec![],
+    };
+    let special = SpecialSessionsConfig {
+        days: vec![SpecialDayEntry {
+            date: "2026-01-31".to_string(),
+            kind: SpecialDayKind::FullDay,
+            circular: "NSE/BUDGET/2026".to_string(),
+            break_start_ist: String::new(),
+            break_end_ist: String::new(),
+        }],
+        ..SpecialSessionsConfig::default()
+    };
+    let cal = TradingCalendar::from_config(&cfg)
+        .and_then(|c| c.with_special_days(&special))
+        .expect("calendar");
+
+    let ist_unix = |y: i32, m: u32, d: u32, hh: u32, mm: u32, ss: u32| -> i64 {
+        chrono::NaiveDate::from_ymd_opt(y, m, d)
+            .expect("date")
+            .and_hms_opt(hh, mm, ss)
+            .expect("hms")
+            .and_utc()
+            .timestamp()
+            - i64::from(IST_UTC_OFFSET_SECONDS)
+    };
+
+    let budget_sat = chrono::NaiveDate::from_ymd_opt(2026, 1, 31).expect("sat");
+    assert!(cal.is_trading_day(budget_sat));
+    assert!(cal.own_session_secs(budget_sat).is_none());
+    assert!(is_ist_weekend_at(ist_unix(2026, 1, 31, 10, 30, 0)));
+
+    assert!(!is_within_mcx_session_with_calendar(
+        Some(&cal),
+        ist_unix(2026, 1, 31, 8, 59, 59),
+        false,
+    ));
+    assert!(is_within_mcx_session_with_calendar(
+        Some(&cal),
+        ist_unix(2026, 1, 31, 9, 0, 0),
+        false,
+    ));
+    assert!(is_within_mcx_session_with_calendar(
+        Some(&cal),
+        ist_unix(2026, 1, 31, 10, 30, 0),
+        false,
+    ));
+    assert!(is_within_mcx_session_with_calendar(
+        Some(&cal),
+        ist_unix(2026, 1, 31, 15, 44, 59),
+        false,
+    ));
+    assert!(!is_within_mcx_session_with_calendar(
+        Some(&cal),
+        ist_unix(2026, 1, 31, 15, 45, 0),
+        false,
+    ));
+    assert!(!is_within_mcx_session_with_calendar(
+        Some(&cal),
+        ist_unix(2026, 1, 31, 18, 30, 0),
+        false,
+    ));
+    // Explicit evening Muhurat window on a weekend still returns true.
+    assert!(is_within_mcx_session_with_calendar(
+        Some(&cal),
+        ist_unix(2026, 11, 8, 18, 30, 0),
+        false,
+    ));
 }

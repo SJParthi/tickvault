@@ -54,7 +54,7 @@ fn only_the_silence_checks_stand_down() {
     let pause = at(scan, "silence_checks_paused()");
     assert!(at(scan, "self.episode.b_streak = 0;") > pause);
     assert!(!scan[..at(scan, "\n    }\n")].contains("a_streak"));
-    let judge = &SWEEP[at(SWEEP, "pub(super) fn judge(")..];
+    let judge = &SWEEP[at(SWEEP, "pub fn judge(")..];
     assert!(at(judge, "silence_checks_paused()") < at(judge, "error!("));
     assert!(CALENDAR.contains("market_halt::SWITCH"));
     let supervisor = include_str!("../../core/src/websocket/pool_supervisor.rs");

@@ -127,8 +127,7 @@ impl Sources for LiveSources {
     }
 
     fn mcx_contracts(&self, day: NaiveDate) -> Option<Arc<McxContractsDay>> {
-        let rows = crate::dhan_contract_universe::read_contract_artifact(&day.to_string()).ok()?;
-        Some(Arc::new(McxContractsDay::from_rows(&rows, day)))
+        layout::cached_mcx_contracts_on(day)
     }
 
     fn moved_watch_list(&mut self) -> Option<Vec<ContractKey>> {
@@ -150,7 +149,7 @@ impl Sources for LiveSources {
     fn owner(&self, option: ContractKey) -> Option<ContractKey> {
         let segment = ExchangeSegment::from_byte(option.1)?;
         if segment == ExchangeSegment::McxComm {
-            // MCX OPTFUT owners are front-month FUTCOM keys resolved via
+            // MCX OPTFUT owners are expiry-paired FUTCOM keys resolved via
             // `McxContractsDay`, never NSE's equity/index underlying map.
             return None;
         }
@@ -176,6 +175,13 @@ impl Sources for LiveSources {
     fn yesterday(&self, day: NaiveDate) -> Option<Arc<YesterdayOpenInterest>> {
         yesterday::yesterday_for(day)
     }
+}
+
+/// Single-probe packet classification result on the option-chain worker hot
+/// path (Wave 48 H2).
+enum PacketRoute {
+    SkipNonOption,
+    Option { owner: Option<ContractKey> },
 }
 
 /// The thread's state between passes.
@@ -261,14 +267,7 @@ impl Worker {
         self.filter_mcx.as_deref().or(self.mcx.as_deref())
     }
 
-    fn is_known_non_option(&self, security_id: u64, segment: u8) -> bool {
-        if segment == EXCHANGE_SEGMENT_MCX_COMM
-            && self
-                .active_mcx()
-                .is_some_and(|m| m.is_known_future(security_id))
-        {
-            return true;
-        }
+    fn is_known_non_option_in_facts(&self, security_id: u64, segment: u8) -> bool {
         self.filter_facts
             .as_deref()
             .or(self.facts.as_deref())
@@ -280,22 +279,101 @@ impl Worker {
             })
     }
 
-    fn resolve_owner(&self, key: ContractKey, sources: &impl Sources) -> Option<ContractKey> {
-        if key.1 == EXCHANGE_SEGMENT_MCX_COMM {
-            sources
-                .owner(key)
-                .filter(|o| o.1 == EXCHANGE_SEGMENT_MCX_COMM)
-                .or_else(|| self.active_mcx().and_then(|m| m.owner_of_option(key.0)))
-        } else {
-            sources.owner(key)
+    fn is_known_non_option(&self, security_id: u64, segment: u8) -> bool {
+        if segment == EXCHANGE_SEGMENT_MCX_COMM
+            && let Some(mcx) = self.active_mcx()
+        {
+            match mcx.classify_packet(security_id) {
+                layout::McxPacketKind::Future => return true,
+                layout::McxPacketKind::Option { .. } => return false,
+                layout::McxPacketKind::UnknownOrAmbiguous => {}
+            }
+        }
+        self.is_known_non_option_in_facts(security_id, segment)
+    }
+
+    /// Classifies an incoming packet and resolves its underlying owner in ONE
+    /// `ahash` probe (collapsing the prior 11 SipHash probes per MCX packet;
+    /// Wave 48 H2).
+    fn classify_and_resolve_owner(
+        &self,
+        security_id: u64,
+        segment: u8,
+        sources: &impl Sources,
+    ) -> PacketRoute {
+        if segment == EXCHANGE_SEGMENT_MCX_COMM {
+            if let Some(mcx) = self.active_mcx() {
+                match mcx.classify_packet(security_id) {
+                    layout::McxPacketKind::Future => return PacketRoute::SkipNonOption,
+                    layout::McxPacketKind::Option { owner_key } => {
+                        let owner = sources
+                            .owner((security_id, segment))
+                            .filter(|o| o.1 == EXCHANGE_SEGMENT_MCX_COMM)
+                            .or(owner_key);
+                        return PacketRoute::Option { owner };
+                    }
+                    layout::McxPacketKind::UnknownOrAmbiguous => {}
+                }
+            }
+            if self.is_known_non_option_in_facts(security_id, segment) {
+                return PacketRoute::SkipNonOption;
+            }
+            let owner = sources
+                .owner((security_id, segment))
+                .filter(|o| o.1 == EXCHANGE_SEGMENT_MCX_COMM);
+            return PacketRoute::Option { owner };
+        }
+        if self.is_known_non_option_in_facts(security_id, segment) {
+            return PacketRoute::SkipNonOption;
+        }
+        PacketRoute::Option {
+            owner: sources.owner((security_id, segment)),
         }
     }
 
-    fn apply_packet(&mut self, p: &ChainPacket, spot_paise: Option<i64>, loss_at_ns: i64) {
-        self.keeper.note_loss(p.loss_seq, loss_at_ns);
-        if self.is_known_non_option(p.security_id, p.segment) {
+    fn prune_carry_facts(&mut self, facts: &ContractFactsDay) {
+        if self.carry.is_empty() {
             return;
         }
+        let keeper = &mut self.keeper;
+        self.carry.retain(|(p, _, at_ns)| {
+            if matches!(
+                facts.lookup(p.security_id, p.segment),
+                ContractLookup::Known(cf) if cf.option.is_none()
+            ) {
+                keeper.note_loss(p.loss_seq, *at_ns);
+                false
+            } else {
+                true
+            }
+        });
+        if self.carry.is_empty() {
+            self.carry_boundary_ns = 0;
+        }
+    }
+
+    fn prune_carry_mcx(&mut self, mcx: &McxContractsDay) {
+        if self.carry.is_empty() {
+            return;
+        }
+        let keeper = &mut self.keeper;
+        self.carry.retain(|(p, _, at_ns)| {
+            if p.segment == EXCHANGE_SEGMENT_MCX_COMM && mcx.is_known_future(p.security_id) {
+                keeper.note_loss(p.loss_seq, *at_ns);
+                false
+            } else {
+                true
+            }
+        });
+        if self.carry.is_empty() {
+            self.carry_boundary_ns = 0;
+        }
+    }
+
+    /// Applies an already-classified option packet to the keeper without
+    /// re-probing `ContractFactsDay` or `McxContractsDay` (Wave 48 H2).
+    fn apply_packet(&mut self, p: &ChainPacket, spot_paise: Option<i64>, loss_at_ns: i64) {
+        self.keeper.note_loss(p.loss_seq, loss_at_ns);
         self.keeper.on_packet(p, spot_paise);
         self.changed = true;
         self.newest_ist_ns = self.newest_ist_ns.max(p.received_ist_ns);
@@ -363,23 +441,7 @@ impl Worker {
             && let Some(f) = sources.facts(date)
         {
             self.keeper.prune_known_non_options(&f);
-            if !self.carry.is_empty() {
-                let keeper = &mut self.keeper;
-                self.carry.retain(|(p, _, at_ns)| {
-                    if matches!(
-                        f.lookup(p.security_id, p.segment),
-                        ContractLookup::Known(cf) if cf.option.is_none()
-                    ) {
-                        keeper.note_loss(p.loss_seq, *at_ns);
-                        false
-                    } else {
-                        true
-                    }
-                });
-                if self.carry.is_empty() {
-                    self.carry_boundary_ns = 0;
-                }
-            }
+            self.prune_carry_facts(&f);
             self.filter_facts = Some(f);
         }
         if self.filter_mcx.is_none()
@@ -387,20 +449,7 @@ impl Worker {
             && let Some(m) = sources.mcx_contracts(date)
         {
             self.keeper.prune_known_mcx_futures(&m);
-            if !self.carry.is_empty() {
-                let keeper = &mut self.keeper;
-                self.carry.retain(|(p, _, at_ns)| {
-                    if p.segment == EXCHANGE_SEGMENT_MCX_COMM && m.is_known_future(p.security_id) {
-                        keeper.note_loss(p.loss_seq, *at_ns);
-                        false
-                    } else {
-                        true
-                    }
-                });
-                if self.carry.is_empty() {
-                    self.carry_boundary_ns = 0;
-                }
-            }
+            self.prune_carry_mcx(&m);
             self.filter_mcx = Some(m);
         }
         let into = now.rem_euclid(60);
@@ -443,12 +492,14 @@ impl Worker {
         // No more than the ring holds, so a pass always ends.
         for _ in 0..RING_CAPACITY {
             let Some(p) = self.rx.try_recv() else { break };
-            if self.is_known_non_option(p.security_id, p.segment) {
-                self.keeper.note_loss(p.loss_seq, loss_at_ns);
-                continue;
-            }
-            let spot = self
-                .resolve_owner((p.security_id, p.segment), sources)
+            let owner = match self.classify_and_resolve_owner(p.security_id, p.segment, sources) {
+                PacketRoute::SkipNonOption => {
+                    self.keeper.note_loss(p.loss_seq, loss_at_ns);
+                    continue;
+                }
+                PacketRoute::Option { owner } => owner,
+            };
+            let spot = owner
                 .and_then(|key| sources.spot(key))
                 // A spot already old when this packet came is not its spot,
                 // even if the underlying trades again before the picture is made.
@@ -561,16 +612,20 @@ impl Worker {
         }
         self.facts = facts;
         self.mcx = mcx;
+        if !same_mcx && let Some(mcx_day) = self.mcx.clone() {
+            self.keeper.prune_known_mcx_futures(&mcx_day);
+            self.prune_carry_mcx(&mcx_day);
+        }
         // Without today's file the last layout of today stays.
-        let Some(facts) = &self.facts else { return };
+        let Some(facts) = self.facts.clone() else {
+            return;
+        };
         if !same_file {
-            self.filter_facts = Some(Arc::clone(facts));
-            self.keeper.prune_known_non_options(facts);
+            self.filter_facts = Some(Arc::clone(&facts));
+            self.keeper.prune_known_non_options(&facts);
+            self.prune_carry_facts(&facts);
         }
-        if !same_mcx && let Some(mcx_day) = &self.mcx {
-            self.keeper.prune_known_mcx_futures(mcx_day);
-        }
-        let layout = build_layout_with_mcx(facts, self.mcx.as_deref(), &self.watched, |k| {
+        let layout = build_layout_with_mcx(&facts, self.mcx.as_deref(), &self.watched, |k| {
             sources.owner(k)
         });
         if same_file && same_mcx && self.keeper.layout_eq(&layout) {
@@ -1637,5 +1692,87 @@ mod wave47_tests {
         );
         assert!(w.mcx.is_none());
         assert!(w.filter_mcx.is_none());
+    }
+
+    #[test]
+    fn test_wave48_rt1_6_refresh_layout_prunes_mcx_futures_when_mcx_arrives_before_facts() {
+        let evening = ten() + 12 * 3_600;
+        let expiry = 20_261_229;
+        let mcx_rows = vec![
+            mcx_row(90_001, CSV_INSTRUMENT_FUTCOM, "CRUDEOIL", expiry, 0, ""),
+            mcx_row(
+                NIFTY_IDS,
+                CSV_INSTRUMENT_OPTFUT,
+                "CRUDEOIL",
+                expiry,
+                600_000,
+                "CE",
+            ),
+        ];
+        let mcx_day = Arc::new(McxContractsDay::from_rows(&mcx_rows, today()));
+
+        // Start with BOTH `facts` and `mcx` unavailable: an MCX FUTCOM packet
+        // lands in `keeper` and a next-minute FUTCOM packet lands in `carry`.
+        let mut sources = McxSources {
+            facts: None,
+            mcx: None,
+            moved: None,
+            spots: HashMap::new(),
+        };
+        let (tx, rx) = frame_ring(16);
+        let mut w = Worker::new(rx, &test_app_config());
+
+        let mut fut_in_keeper = packet(90_001, evening - 10, 6_000.0, 500);
+        fut_in_keeper.segment = EXCHANGE_SEGMENT_MCX_COMM;
+        let mut fut_in_carry = packet(90_001, evening + 1, 6_005.0, 510);
+        fut_in_carry.segment = EXCHANGE_SEGMENT_MCX_COMM;
+        fut_in_carry.received_ist_ns = evening * NS + 500_000_000;
+        tx.try_send(fut_in_keeper).expect("send fut1");
+        tx.try_send(fut_in_carry).expect("send fut2");
+        assert!(
+            w.pass(evening * NS + 600_000_000, 0, &mut sources, || {})
+                .is_none()
+        );
+        assert!(
+            w.keeper
+                .reading((90_001, EXCHANGE_SEGMENT_MCX_COMM))
+                .is_some(),
+            "before mcx_contracts lands, unknown FUTCOM entered keeper"
+        );
+        assert_eq!(
+            w.carry.len(),
+            1,
+            "before mcx_contracts lands, next-minute FUTCOM entered carry"
+        );
+
+        // Now `mcx_contracts` arrives BEFORE `facts` (`facts` is still `None`).
+        // Call `refresh_layout` directly to verify RT1 #6 prunes BOTH keeper
+        // and carry before the `facts == None` early return.
+        sources.mcx = Some(Arc::clone(&mcx_day));
+        w.refresh_layout(today(), &mut sources);
+        assert!(w.mcx.is_some());
+        assert!(w.facts.is_none());
+        assert!(
+            w.keeper
+                .reading((90_001, EXCHANGE_SEGMENT_MCX_COMM))
+                .is_none(),
+            "MCX FUTCOM must be pruned from keeper when mcx arrives before facts"
+        );
+        assert!(
+            w.carry.is_empty(),
+            "MCX FUTCOM must be pruned from carry when mcx arrives before facts"
+        );
+
+        // When `facts` later arrives (`same_mcx == true`), keeper stays clean.
+        let nse_rows = chain("OPTIDX", "NIFTY", expiry, &[2_400_000], NIFTY_IDS);
+        sources.facts = Some(Arc::new(facts(&nse_rows)));
+        sources.moved = Some(vec![(NIFTY_IDS, EXCHANGE_SEGMENT_MCX_COMM)]);
+        w.refresh_layout(today(), &mut sources);
+        assert!(
+            w.keeper
+                .reading((90_001, EXCHANGE_SEGMENT_MCX_COMM))
+                .is_none(),
+            "MCX FUTCOM must remain absent after facts later lands"
+        );
     }
 }

@@ -45,7 +45,7 @@ SECRET_DRIFT_SEVERITY=""
 RESOLVED_IDS=$(aws ec2 describe-instances --region "$REGION" \
   --filters "Name=tag:Name,Values=tv-${ENVIRONMENT}-app" \
             "Name=instance-state-name,Values=pending,running,stopping,stopped" \
-  --query 'Reservations[].Instances[].InstanceId' --output text 2>/dev/null)
+  --query 'Reservations[].Instances[].InstanceId' --output text 2>/dev/null) || { echo "::error::aws ec2 describe-instances failed in $REGION — aborting instead of falling back to secret"; exit 1; }
 RESOLVED_COUNT=$(printf '%s\n' $RESOLVED_IDS | grep -c . || true)
 
 if [ "$RESOLVED_COUNT" -gt 1 ]; then
@@ -111,11 +111,10 @@ if [ -n "$SECRET_DRIFT_MSG" ]; then
 fi
 # --- helper: run a shell command ON the box via SSM, capture stdout ----------
 ssm_run() {
-  local cmd="$1" cid out status
-  cid=$(aws ssm send-command \
-    --region "$REGION" --instance-ids "$INSTANCE_ID" \
-    --document-name "AWS-RunShellScript" \
-    --parameters "commands=[\"$cmd\"]" \
+  local cmd="$1" esc cid out status
+  esc="${cmd//\\/\\\\}"; esc="${esc//\"/\\\"}"; esc="${esc//$'\n'/\\n}"; esc="${esc//$'\r'/\\r}"; esc="${esc//$'\t'/\\t}"
+  cid=$(aws ssm send-command --region "$REGION" --instance-ids "$INSTANCE_ID" \
+    --document-name "AWS-RunShellScript" --parameters "{\"commands\":[\"$esc\"]}" \
     --query 'Command.CommandId' --output text 2>/dev/null) || return 1
   # wait (bounded)
   for _ in $(seq 1 20); do
@@ -130,17 +129,16 @@ ssm_run() {
     --query 'StandardOutputContent' --output text 2>/dev/null
 }
 
-# --- up-window (UTC trading day) helper: 03:00-19:05 UTC = 08:30-00:35 IST ---
-# The EventBridge START/STOP window (Quote 71, 2026-12-27): the box is SUPPOSED
-# to be up for the WHOLE of it (08:30 IST Mon-Fri through 00:35 IST Tue-Sat),
-# not just market hours, so a failed 08:30 start is rescued before 09:00.
+# --- up-window (UTC trading day): 03:00-18:55 UTC = 08:30-00:25 IST ----------
+# Stops 10m before 00:35 IST daily_stop; stop tail is 18:55-19:25 UTC (00:25-00:55 IST).
 is_box_up_window() {
   local h m dow t
   h=$(date -u +%H); m=$(date -u +%M)
   dow=$(date -u +%u)   # 1=Mon..7=Sun (UTC trading day; avoids Sat/Mon IST wrap)
   t=$((10#$h * 100 + 10#$m))
-  [ "$dow" -le 5 ] && [ "$t" -ge 300 ] && [ "$t" -lt 1905 ]
+  [ "$dow" -le 5 ] && [ "$t" -ge 300 ] && [ "$t" -lt 1855 ]
 }
+is_stop_tail() { local h m dow t; h=$(date -u +%H); m=$(date -u +%M); dow=$(date -u +%u); t=$((10#$h * 100 + 10#$m)); [ "$dow" -le 5 ] && [ "$t" -ge 1855 ] && [ "$t" -le 1925 ]; }
 
 # --- did the owner stop the box himself? (Quote 69 row 10) Also run by deploy-aws.yml
 # The note names the operating day (from 08:30 IST = 03:00 UTC) of his stop. An
@@ -315,13 +313,13 @@ if [ "$STATE" = "running" ]; then
   if [ "$PING" = "Online" ]; then
 
     # 4. App systemd unit active?
-    APP=$(ssm_run "systemctl is-active tickvault 2>/dev/null || echo inactive" | tr -d '[:space:]')
+    APP=$(ssm_run "systemctl is-active tickvault 2>/dev/null || true" | tr -d '[:space:]') && APP=${APP:-inactive} || true
     if [ "$APP" = "active" ]; then
       note_ok "app (tickvault) active"
     elif [ "$APP" = "activating" ]; then
       note_ok "app (tickvault) starting (state=activating — boot/restart in progress; not interfering)"
-    elif [ "$APP" = "deactivating" ] && ! is_box_up_window; then
-      note_ok "app (tickvault) stopping (state=deactivating outside up-window — scheduled shutdown in progress)"
+    elif { [ "$APP" = "deactivating" ] && ! is_box_up_window; } || { [ "$APP" = "inactive" ] && is_stop_tail; }; then
+      note_ok "app (tickvault) stopped/stopping (state=$APP outside up-window — scheduled shutdown in progress)"
     else
       # Respect the operator kill-switch. `stop-app` (AWS Control) runs
       # `systemctl disable tickvault`, so a DISABLED unit means the app was
@@ -331,7 +329,7 @@ if [ "$STATE" = "running" ]; then
       # connect attempt). So: NEVER auto-restart a disabled unit — surface it
       # as an intentional stop. Only an ENABLED-but-inactive unit (a genuine
       # crash) gets the auto-restart.
-      ENABLED=$(ssm_run "systemctl is-enabled tickvault 2>/dev/null || echo disabled" | tr -d '[:space:]')
+      ENABLED=$(ssm_run "systemctl is-enabled tickvault 2>/dev/null || true" | tr -d '[:space:]') && ENABLED=${ENABLED:-disabled} || true
       if [ "$ENABLED" = "disabled" ]; then
         note_ok "app (tickvault) intentionally stopped (kill-switch — unit disabled); not auto-restarting (re-enable via AWS Control deploy/start when ready)"
       elif [ "$ENABLED" = "enabled" ] && [ -n "$APP" ]; then
@@ -353,7 +351,7 @@ if [ "$STATE" = "running" ]; then
         # the observation + what was done, never an assumed cause.
         echo "  app inactive ($APP), unit enabled — reset-failed + start via SSM"
         ssm_run "systemctl reset-failed tickvault 2>/dev/null; systemctl start tickvault --no-block 2>/dev/null; sleep 5" >/dev/null
-        APP2=$(ssm_run "systemctl is-active tickvault 2>/dev/null || echo inactive" | tr -d '[:space:]')
+        APP2=$(ssm_run "systemctl is-active tickvault 2>/dev/null || true" | tr -d '[:space:]') && APP2=${APP2:-inactive} || true
         if [ "$APP2" = "active" ] || [ "$APP2" = "activating" ]; then
           note_heal "restarted app (tickvault) — unit was $APP (now $APP2; cause unknown to autopilot); cleared any reset-failed state and started it"
         else

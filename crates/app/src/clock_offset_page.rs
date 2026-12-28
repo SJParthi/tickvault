@@ -131,22 +131,25 @@ impl ClockOffsetEpisode {
     /// Feeds one minute sample. `unix_minute` identifies the minute (a
     /// second reading in the same minute returns [`ClockOffsetVerdict::SameMinute`]
     /// and changes nothing); `ist_secs_of_day` places it in or out of the
-    /// 09:00–15:40 IST window. O(1), pure.
+    /// live capture window (`09:00` through MCX close `23:55` IST). O(1), pure.
     pub fn observe(
         &mut self,
         unix_minute: i64,
         ist_secs_of_day: u32,
         sample: ClockOffsetSample,
     ) -> ClockOffsetVerdict {
+        let in_mcx = (tickvault_common::constants::MCX_OPEN_SECS_OF_DAY_IST
+            ..tickvault_common::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST)
+            .contains(&ist_secs_of_day);
         self.observe_in_session(
             unix_minute,
-            is_in_session_secs_of_day(ist_secs_of_day),
+            is_in_session_secs_of_day(ist_secs_of_day) || in_mcx,
             sample,
         )
     }
 
     /// Feeds one minute sample with an explicit calendar-aware `in_session`
-    /// gate (regular trading day `[09:00, 15:40)` IST OR configured Muhurat
+    /// gate (regular trading day `[09:00, MCX close)` IST OR configured Muhurat
     /// evening session; `false` on weekends and NSE holidays). O(1), pure.
     pub fn observe_in_session(
         &mut self,
@@ -194,12 +197,12 @@ impl ClockOffsetEpisode {
     }
 }
 
-/// Whether `now_unix_secs` falls inside an active NSE trading session for the
-/// clock-offset page, evaluated against an explicit [`TradingCalendar`].
+/// Whether `now_unix_secs` falls inside an active NSE or MCX trading session
+/// for the clock-offset page, evaluated against an explicit [`TradingCalendar`].
 ///
 /// - Regular trading days (weekdays excluding NSE holidays when `calendar` is
-///   `Some`, or weekdays when `None`): `[09:00, 15:40)` IST (exact parity with
-///   [`is_in_session_secs_of_day`]).
+///   `Some`, or weekdays when `None`): active across NSE and live MCX capture
+///   (`09:00` through `23:30` summer / `23:55` winter IST).
 /// - Muhurat trading sessions configured on `calendar`: active during the
 ///   published `[session_start_ist, session_end_ist)` evening window so clock
 ///   skew during Muhurat still pages.
@@ -231,11 +234,16 @@ pub fn is_clock_offset_session_at(
         ),
     };
     let in_muhurat = tickvault_common::market_hours::in_muhurat_session_at(calendar, now_unix_secs);
-    (in_regular_window && regular_day_open) || in_muhurat
+    let in_mcx = tickvault_common::market_hours::is_within_mcx_session_with_calendar(
+        calendar,
+        now_unix_secs,
+        false,
+    );
+    (in_regular_window && regular_day_open) || in_muhurat || in_mcx
 }
 
 /// Feeds the probe taken at `now_unix_secs` to `episode` using an explicit
-/// [`TradingCalendar`] (covering regular trading sessions and Muhurat
+/// [`TradingCalendar`] (covering regular NSE/MCX trading sessions and Muhurat
 /// evenings while suppressing weekends and NSE holidays). Pure, O(1).
 pub fn feed_clock_offset_episode_with_calendar(
     episode: &mut ClockOffsetEpisode,
@@ -253,18 +261,16 @@ pub fn feed_clock_offset_episode_with_calendar(
 /// Feeds the probe taken at `now_unix_secs` to `episode`: works out its
 /// minute and calendar-aware session gate via the installed
 /// [`tickvault_common::trading_calendar::TradingCalendar`] (covering regular
-/// NSE sessions and Muhurat evenings while suppressing weekends and NSE
-/// holidays), then calls [`ClockOffsetEpisode::observe_in_session`]. O(1).
+/// NSE and MCX sessions and Muhurat evenings while suppressing weekends and
+/// NSE holidays), then calls [`ClockOffsetEpisode::observe_in_session`]. O(1).
 pub fn feed_clock_offset_episode(
     episode: &mut ClockOffsetEpisode,
     now_unix_secs: i64,
     sample: ClockOffsetSample,
 ) -> ClockOffsetVerdict {
-    episode.observe_in_session(
-        now_unix_secs.div_euclid(60),
-        tickvault_common::market_hours::is_trading_session_at(now_unix_secs),
-        sample,
-    )
+    let in_session = tickvault_common::market_hours::is_trading_session_at(now_unix_secs)
+        || tickvault_common::market_hours::is_mcx_session_at(now_unix_secs);
+    episode.observe_in_session(now_unix_secs.div_euclid(60), in_session, sample)
 }
 
 /// One chrony reading in seconds as a minute sample: any finite value is an
@@ -439,8 +445,8 @@ mod tests {
 
     /// 10:00 IST, inside the window.
     const IN: u32 = 10 * 3_600;
-    /// 16:00 IST, after it.
-    const OUT: u32 = 16 * 3_600;
+    /// 23:55 IST, after the MCX winter close.
+    const OUT: u32 = 23 * 3_600 + 55 * 60;
     const HIGH: ClockOffsetSample = ClockOffsetSample::Offset(1_500_000);
     const LOW: ClockOffsetSample = ClockOffsetSample::Offset(-400_000);
 
@@ -576,18 +582,24 @@ mod tests {
     }
 
     #[test]
-    fn test_observe_window_edges_are_09_00_inclusive_and_15_40_exclusive() {
+    fn test_observe_window_edges_are_09_00_inclusive_and_23_55_exclusive() {
         let mut ep = ClockOffsetEpisode::new();
         assert_eq!(pages(&run(&mut ep, 0, 9 * 3_600, &[HIGH; 5])), 1);
+        // Live MCX evening hours (16:00 and 23:00 IST) stay protected.
         let mut ep = ClockOffsetEpisode::new();
-        assert_eq!(pages(&run(&mut ep, 0, 15 * 3_600 + 45 * 60, &[HIGH; 5])), 0);
+        assert_eq!(pages(&run(&mut ep, 0, 16 * 3_600, &[HIGH; 5])), 1);
+        let mut ep = ClockOffsetEpisode::new();
+        assert_eq!(pages(&run(&mut ep, 0, 23 * 3_600, &[HIGH; 5])), 1);
+        // 23:55 IST (MCX winter close) is exclusive.
+        let mut ep = ClockOffsetEpisode::new();
+        assert_eq!(pages(&run(&mut ep, 0, OUT, &[HIGH; 5])), 0);
     }
 
     #[test]
     fn test_observe_session_end_resets_the_episode() {
         let mut ep = ClockOffsetEpisode::new();
         assert_eq!(pages(&run(&mut ep, 0, IN, &[HIGH; 5])), 1);
-        // The session ends (15:40), the next day starts over: four highs
+        // The session ends (23:55), the next day starts over: four highs
         // after the reset are not enough, five page again.
         let _ = run(&mut ep, 10, OUT, &[HIGH]);
         assert!(!ep.is_latched());
@@ -645,7 +657,7 @@ mod tests {
 
     #[test]
     fn test_feed_clock_offset_episode_uses_the_ist_minute_and_window() {
-        // 2026-11-12 10:00:00 IST = 04:30:00 UTC.
+        // 2026-11-12 (winter Thu) 10:00:00 IST = 04:30:00 UTC.
         let ten_ist = 1_794_457_800;
         let mut ep = ClockOffsetEpisode::new();
         let mut verdicts = Vec::new();
@@ -660,10 +672,17 @@ mod tests {
         }
         assert_eq!(pages(&verdicts), 1);
         assert_eq!(verdicts[1], ClockOffsetVerdict::SameMinute);
-        // 16:00 IST: outside, resets.
+        // 16:00 IST: still inside live MCX capture, stays latched.
         let four_pm_ist = ten_ist + 6 * 3_600;
         assert_eq!(
             feed_clock_offset_episode(&mut ep, four_pm_ist, HIGH),
+            ClockOffsetVerdict::Quiet
+        );
+        assert!(ep.is_latched());
+        // 23:55 IST: winter MCX close — outside, resets.
+        let mcx_close_ist = ten_ist + 13 * 3_600 + 55 * 60;
+        assert_eq!(
+            feed_clock_offset_episode(&mut ep, mcx_close_ist, HIGH),
             ClockOffsetVerdict::Quiet
         );
         assert!(!ep.is_latched());

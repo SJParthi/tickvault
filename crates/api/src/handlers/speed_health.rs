@@ -163,6 +163,17 @@ const NANOS_PER_SEC: i64 = 1_000_000_000;
 /// Nanoseconds per millisecond.
 const NANOS_PER_MILLI: i64 = 1_000_000;
 
+/// Start of continuous trading verdicts, 09:15 IST, as seconds of the IST day
+/// (pinned to `MARKET_OPEN_IST_NANOS`). MCX contracts are dialed during the
+/// 09:08–09:12 boot sequence, so live verdicts start at 09:15 IST rather than
+/// 09:00 IST to avoid false-red/amber alerts on healthy trading mornings.
+const CONTINUOUS_TRADING_OPEN_SECS_OF_DAY_IST: u32 = 33_300;
+
+const _: () = assert!(
+    (CONTINUOUS_TRADING_OPEN_SECS_OF_DAY_IST as i64) * NANOS_PER_SEC
+        == tickvault_common::constants::MARKET_OPEN_IST_NANOS
+);
+
 /// End of continuous trading, 15:45 IST, as seconds of the IST day: since
 /// 2026-12-08 stock F&O and non-expiring index F&O trade continuously to the
 /// end of capture (scope lock section 2026-12-08). The figures judged with it
@@ -288,7 +299,9 @@ pub async fn speed_health(State(state): State<SharedAppState>) -> Response {
 
 /// Runs every read concurrently and assembles the sections.
 pub(crate) async fn compute_speed_health(state: &SharedAppState) -> SpeedHealthResponse {
-    let market_open = tickvault_common::market_hours::is_trading_session_now();
+    let nse_open = tickvault_common::market_hours::is_trading_session_now();
+    let mcx_open = tickvault_common::market_hours::is_mcx_session_now();
+    let market_open = nse_open || mcx_open;
     let ist_now = ist_now_secs();
     let cfg = state.questdb_config();
     let base_url = format!("http://{}:{}", cfg.host, cfg.http_port);
@@ -447,7 +460,7 @@ pub(crate) fn build_sections(inputs: &Inputs) -> SpeedHealthResponse {
             exporter,
             inputs.last_log_sync,
             inputs.captured_at_unix_ms / 1_000,
-            inputs.market_open && in_continuous_trading(inputs.ist_now),
+            inputs.market_open && in_any_live_session(inputs.ist_now),
         ),
         pipeline::candle_saver_section(exporter, inputs.ist_now, inputs.market_open),
         overflow_section(exporter),
@@ -1017,14 +1030,23 @@ pub(crate) fn conservation_sql(ist_now: i64) -> String {
     )
 }
 
-/// Connection gaps since IST midnight: how many and how long in total, the
-/// quiet time before each hang-up included.
+/// Connection gaps since the active session day's IST midnight: how many and
+/// how long in total, the quiet time before each hang-up included. Uses
+/// [`tickvault_common::session_window::archive_session_day`] so the
+/// `00:00–00:35` IST post-MCX closeout still reads the ending trading day.
 pub(crate) fn feed_gaps_sql(ist_now: i64) -> String {
-    let midnight = ist_now.div_euclid(SECS_PER_DAY) * SECS_PER_DAY;
+    let literal = chrono::DateTime::from_timestamp(ist_now, 0).map_or_else(
+        || ist_literal(ist_now.div_euclid(SECS_PER_DAY) * SECS_PER_DAY),
+        |dt| {
+            let ist_sod = u32::try_from(ist_now.rem_euclid(SECS_PER_DAY)).unwrap_or(0);
+            let session_day =
+                tickvault_common::session_window::archive_session_day(dt.date_naive(), ist_sod);
+            format!("{}T00:00:00.000000Z", session_day.format("%Y-%m-%d"))
+        },
+    );
     format!(
         "SELECT count(), sum(down_secs + coalesce(silent_secs, 0)) FROM feed_gap_audit \
-         WHERE ts >= '{}'",
-        ist_literal(midnight)
+         WHERE ts >= '{literal}'"
     )
 }
 
@@ -1165,6 +1187,43 @@ pub(crate) fn in_continuous_trading(minute_start: i64) -> bool {
     in_continuous_trading_with_muhurat(minute_start, own, extra)
 }
 
+/// Pure Muhurat-aware core of [`in_mcx_session`]. When `own_session` is `Some`
+/// (e.g., Sunday Diwali Muhurat replacement session) or `date` is a weekend
+/// (e.g., Union Budget Saturday `SpecialDayKind::FullDay`, when US COMEX/NYMEX
+/// is closed so MCX does not run past 15:45 IST), ordinary weekday MCX hours do
+/// not apply; otherwise returns `true` across
+/// `[CONTINUOUS_TRADING_OPEN_SECS_OF_DAY_IST, mcx_close_secs_of_day_ist(date))`
+/// (`09:15–23:30` US-DST summer / `09:15–23:55` winter IST).
+pub(crate) fn in_mcx_session_with_own(ist_secs: i64, own_session: Option<(u32, u32)>) -> bool {
+    if own_session.is_some() {
+        return false;
+    }
+    let Some(date) = chrono::DateTime::from_timestamp(ist_secs, 0).map(|dt| dt.date_naive()) else {
+        return false;
+    };
+    if matches!(
+        chrono::Datelike::weekday(&date),
+        chrono::Weekday::Sat | chrono::Weekday::Sun
+    ) {
+        return false;
+    }
+    let close = tickvault_common::session_window::mcx_close_secs_of_day_ist(date);
+    in_ist_window(ist_secs, CONTINUOUS_TRADING_OPEN_SECS_OF_DAY_IST, close)
+}
+
+/// True inside weekday MCX continuous commodity trading verdicts (`09:15`
+/// through `mcx_close_secs_of_day_ist(date)`) unless a replacement own session
+/// applies.
+pub(crate) fn in_mcx_session(ist_secs: i64) -> bool {
+    let (own, _) = muhurat_session_for_ist_secs(ist_secs);
+    in_mcx_session_with_own(ist_secs, own)
+}
+
+/// True while either NSE/BSE continuous trading OR MCX commodity trading is live.
+pub(crate) fn in_any_live_session(ist_secs: i64) -> bool {
+    in_continuous_trading(ist_secs) || in_mcx_session(ist_secs)
+}
+
 /// Pure Muhurat-aware core of [`every_socket_due`]. When `own_session` is
 /// `Some((start, end))`, every main-feed socket is expected across that
 /// replacement window; on regular days (`own_session == None`), 09:15 to 15:30
@@ -1192,11 +1251,11 @@ pub(crate) fn every_socket_due(ist_now: i64) -> bool {
 }
 
 /// The verdict on the trade counts. Grey when the counts are unreadable, the
-/// market is closed, or the last full minute is outside continuous trading.
+/// market is closed, or the last full minute is outside live NSE/MCX trading.
 /// Red when the last full minute holds no trade while the database is caught
 /// up (so the rows would be readable); amber when it holds none while the
 /// database is behind or its backlog is unknown, or when an earlier minute of
-/// continuous trading holds none; else green.
+/// live trading holds none; else green.
 pub(crate) fn ticks_light(
     market_open: bool,
     counts: Option<&[u64]>,
@@ -1207,7 +1266,7 @@ pub(crate) fn ticks_light(
         return Light::Grey;
     };
     let (start, end) = tick_window(ist_now);
-    if !market_open || !in_continuous_trading(end - SECS_PER_MINUTE) {
+    if !market_open || !in_any_live_session(end - SECS_PER_MINUTE) {
         return Light::Grey;
     }
     if counts.last().copied().unwrap_or(0) == 0 {
@@ -1219,7 +1278,7 @@ pub(crate) fn ticks_light(
     }
     let quiet_in_session = counts.iter().enumerate().any(|(i, n)| {
         let minute_start = start + i64::try_from(i).unwrap_or(0) * SECS_PER_MINUTE;
-        *n == 0 && in_continuous_trading(minute_start)
+        *n == 0 && in_any_live_session(minute_start)
     });
     if quiet_in_session {
         Light::Amber
@@ -1310,9 +1369,9 @@ fn ticks_section(inputs: &Inputs) -> Section {
             .with_detail(outcome_reason(&inputs.quotes)),
         ),
     }
-    let note = "The last 15 full minutes, judged only between 09:15 and 15:45. Red: no trade \
-                in the last minute while the database is caught up. Amber: none while the \
-                database is behind, or some earlier minute had none. Grey: no verdict.";
+    let note = "The last 15 full minutes, judged during live trading (09:15 to 23:30/23:55 IST). \
+                Red: no trade in the last minute while the database is caught up. Amber: none \
+                while the database is behind, or some earlier minute had none. Grey: no verdict.";
     Section {
         title: "Ticks saved per minute",
         note: note.to_string(),
@@ -1457,7 +1516,7 @@ fn conservation_section(outcome: &QueryOutcome, ist_now: i64) -> Section {
         }
         QueryOutcome::Rows { .. } => vec![
             Tile::new("Daily tick check", "no check in 14 days", Light::Grey)
-                .with_detail("the check runs at 15:50 on trading days"),
+                .with_detail("the check runs after MCX close on trading days"),
         ],
         other => vec![
             Tile::new("Daily tick check", "could not read", Light::Grey)
@@ -1657,10 +1716,11 @@ pub(crate) fn sockets_delivering(stamps: &[i64], now_ms: i64) -> u64 {
 }
 
 /// The live socket tile: sockets that delivered data in the last 10 s. Judged
-/// only in continuous trading (09:15 to 15:45 on a session day): grey outside
-/// it or before the feed reports, red when none delivered. Amber when fewer
-/// delivered than connection tasks are running while `every_due` (until 15:30,
-/// when every main-feed socket carries ticks every second); else green.
+/// during live trading sessions (NSE/BSE 09:15–15:45 or weekday MCX
+/// 09:15–23:30/23:55 on a session day): grey outside it or before the feed
+/// reports, red when none delivered. Amber when fewer delivered than connection
+/// tasks are running while `every_due` (until 15:30, when every main-feed
+/// socket carries ticks every second); else green.
 ///
 /// Honest limit: a task that exited for good leaves the running count, so a
 /// permanently lost socket is not seen here (its own page covers it).
@@ -1676,8 +1736,9 @@ pub(crate) fn sockets_now_tile(
     });
     match delivering {
         None => Tile::new(LABEL, NOT_REPORTED, Light::Grey),
-        Some(n) if !judged => Tile::new(LABEL, group_digits(n), Light::Grey)
-            .with_detail(format!("judged only 09:15 to 15:45{tasks}")),
+        Some(n) if !judged => Tile::new(LABEL, group_digits(n), Light::Grey).with_detail(format!(
+            "judged only during live sessions (09:15 to 23:30/23:55 IST){tasks}"
+        )),
         Some(0) => Tile::new(LABEL, "0", Light::Red)
             .with_detail(format!("no socket delivered data in the last 10 s{tasks}")),
         Some(n) if every_due && connection_tasks.is_some_and(|running| n < running) => {
@@ -1695,7 +1756,7 @@ fn connections_section(inputs: &Inputs) -> Section {
     const GAPS: &str = "Connection gaps closed today";
     let mut tiles = Vec::with_capacity(3);
     tiles.push(sockets_now_tile(
-        inputs.market_open && in_continuous_trading(inputs.ist_now),
+        inputs.market_open && in_any_live_session(inputs.ist_now),
         every_socket_due(inputs.ist_now),
         inputs.sockets_delivering,
         inputs.connection_tasks,
@@ -2741,8 +2802,8 @@ mod tests {
             ticks_light(true, Some(&full), IST_0930_25, false),
             Light::Amber
         );
-        // At 09:20 the window starts at 09:05: quiet pre-open minutes are
-        // not a fault.
+        // At 09:20 the window starts at 09:05: quiet pre-dial minutes (09:05..09:14)
+        // before 09:15 live verdicts start are not a fault.
         let at_0920 = IST_0930_25 - 10 * 60;
         let mut early = vec![0u64; 15];
         for n in early.iter_mut().skip(10) {
@@ -2754,12 +2815,15 @@ mod tests {
     #[test]
     fn test_ticks_light_gives_no_verdict_outside_continuous_trading() {
         let empty = vec![0u64; 15];
-        // 09:00:30 (last full minute 08:59), 09:05 (pre-open) and 15:46
-        // (after the close): no trade is due whatever the session flag says.
+        // 09:01:05 (last full minute 09:00, before 09:08-09:12 contract dial),
+        // 09:15:30 (last full minute 09:14), 08:45 (pre-open) and 23:31
+        // (after summer MCX close 23:30 on 2026-10-30): no trade is due
+        // whatever the session flag says.
         for ist in [
-            IST_0930_25 - 29 * 60 - 55,
-            IST_0930_25 - 25 * 60,
-            IST_0930_25 + 6 * 3_600 + 16 * 60,
+            IST_0930_25 - 29 * 60 - 20,
+            IST_0930_25 - 14 * 60 - 55,
+            IST_0930_25 - 45 * 60,
+            IST_0930_25 + 14 * 3_600 + 60,
         ] {
             assert_eq!(
                 ticks_light(true, Some(&empty), ist, true),
@@ -2768,11 +2832,19 @@ mod tests {
                 ist_literal(ist)
             );
         }
-        // 09:16:05: the last full minute 09:15 is judged.
-        assert_eq!(
-            ticks_light(true, Some(&empty), IST_0930_25 - 14 * 60 - 20, true),
-            Light::Red
-        );
+        // 09:16:05 (first judged minute 09:15) and 19:00:25 (MCX evening after
+        // NSE close on a weekday) are both judged.
+        for ist in [
+            IST_0930_25 - 14 * 60 - 20,
+            IST_0930_25 + 9 * 3_600 + 30 * 60,
+        ] {
+            assert_eq!(
+                ticks_light(true, Some(&empty), ist, true),
+                Light::Red,
+                "at {}",
+                ist_literal(ist)
+            );
+        }
     }
 
     /// Stock options and non-expiring index options trade to 15:45, so a
@@ -5345,5 +5417,171 @@ garbage line without a number x
         )
         .await;
         assert!(panicked.is_none());
+    }
+
+    #[test]
+    fn test_in_mcx_session_with_own_boundaries_and_weekend_exclusion() {
+        // Summer US DST weekday (2026-10-30, Fri): verdicts run 09:15..23:30 IST.
+        let summer_day = ist_day_at(IST_0930_25, 0);
+        assert!(!in_mcx_session_with_own(summer_day + 9 * 3_600, None));
+        assert!(!in_mcx_session_with_own(
+            summer_day + 9 * 3_600 + 10 * 60,
+            None
+        ));
+        assert!(!in_mcx_session_with_own(
+            summer_day + 9 * 3_600 + 14 * 60,
+            None
+        ));
+        assert!(in_mcx_session_with_own(
+            summer_day + 9 * 3_600 + 15 * 60,
+            None
+        ));
+        assert!(in_mcx_session_with_own(
+            summer_day + 18 * 3_600 + 30 * 60,
+            None
+        ));
+        assert!(in_mcx_session_with_own(
+            summer_day + 23 * 3_600 + 29 * 60,
+            None
+        ));
+        assert!(!in_mcx_session_with_own(
+            summer_day + 23 * 3_600 + 30 * 60,
+            None
+        ));
+        // Replacement own session suppresses ordinary MCX hours.
+        assert!(!in_mcx_session_with_own(
+            summer_day + 19 * 3_600,
+            Some((18 * 3_600, 19 * 3_600 + 15 * 60))
+        ));
+        // Unrepresentable timestamp degrades cleanly to false.
+        assert!(!in_mcx_session_with_own(i64::MAX, None));
+
+        // Winter US standard time weekday (2026-12-15, Tue): verdicts run 09:15..23:55 IST.
+        let winter_day = chrono::NaiveDate::from_ymd_opt(2026, 12, 15)
+            .expect("valid date")
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight")
+            .and_utc()
+            .timestamp();
+        assert!(!in_mcx_session_with_own(
+            winter_day + 9 * 3_600 + 10 * 60,
+            None
+        ));
+        assert!(in_mcx_session_with_own(
+            winter_day + 9 * 3_600 + 15 * 60,
+            None
+        ));
+        assert!(in_mcx_session_with_own(
+            winter_day + 23 * 3_600 + 54 * 60,
+            None
+        ));
+        assert!(!in_mcx_session_with_own(
+            winter_day + 23 * 3_600 + 55 * 60,
+            None
+        ));
+
+        // Weekend SpecialDayKind::FullDay (e.g., Union Budget Saturday 2026-01-31
+        // or Sunday 2026-02-01 with own_session = None): US COMEX/NYMEX is closed,
+        // so MCX evening does NOT run.
+        for (y, m, d) in [(2026, 1, 31), (2026, 2, 1)] {
+            let weekend_day = chrono::NaiveDate::from_ymd_opt(y, m, d)
+                .expect("valid date")
+                .and_hms_opt(0, 0, 0)
+                .expect("midnight")
+                .and_utc()
+                .timestamp();
+            assert!(!in_mcx_session_with_own(weekend_day + 10 * 3_600, None));
+            assert!(!in_mcx_session_with_own(
+                weekend_day + 18 * 3_600 + 30 * 60,
+                None
+            ));
+        }
+    }
+
+    #[test]
+    fn test_in_any_live_session_weekday_and_weekend_edges() {
+        let summer_day = ist_day_at(IST_0930_25, 0);
+        assert!(!in_any_live_session(summer_day + 9 * 3_600 + 10 * 60));
+        assert!(in_any_live_session(summer_day + 9 * 3_600 + 15 * 60));
+        assert!(in_any_live_session(summer_day + 20 * 3_600));
+        assert!(in_any_live_session(summer_day + 23 * 3_600 + 29 * 60));
+        assert!(!in_any_live_session(summer_day + 23 * 3_600 + 30 * 60));
+
+        let winter_day = chrono::NaiveDate::from_ymd_opt(2026, 12, 15)
+            .expect("valid date")
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight")
+            .and_utc()
+            .timestamp();
+        assert!(in_any_live_session(winter_day + 23 * 3_600 + 45 * 60));
+        assert!(!in_any_live_session(winter_day + 23 * 3_600 + 56 * 60));
+
+        // Budget Saturday (2026-01-31) evening 18:30 IST: neither NSE nor MCX live.
+        let budget_sat = chrono::NaiveDate::from_ymd_opt(2026, 1, 31)
+            .expect("valid date")
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight")
+            .and_utc()
+            .timestamp();
+        assert!(!in_any_live_session(budget_sat + 18 * 3_600 + 30 * 60));
+    }
+
+    #[test]
+    fn test_wave48_mcx_session_windows_and_evening_verdicts() {
+        let summer_day = ist_day_at(IST_0930_25, 0);
+
+        // Evening MCX connections_section: Some(0) delivering is Red (not silently Grey),
+        // while Some(1) of 5 tasks is Green because every_socket_due stays scoped to <= 15:30.
+        let mut inputs = all_down_inputs(true);
+        inputs.ist_now = summer_day + 20 * 3_600;
+        inputs.sockets_delivering = Some(0);
+        inputs.connection_tasks = Some(5);
+        let dead = connections_section(&inputs);
+        assert_eq!(dead.tiles[0].status, Light::Red);
+
+        inputs.sockets_delivering = Some(1);
+        let alive = connections_section(&inputs);
+        assert_eq!(alive.tiles[0].status, Light::Green);
+
+        // Post-MCX close (23:40 summer): not judged -> Grey with updated detail.
+        inputs.ist_now = summer_day + 23 * 3_600 + 40 * 60;
+        inputs.sockets_delivering = Some(0);
+        let closed = connections_section(&inputs);
+        assert_eq!(closed.tiles[0].status, Light::Grey);
+        assert!(closed.tiles[0].detail.contains("09:15 to 23:30/23:55 IST"));
+
+        // Conservation empty detail reflects post-MCX close schedule.
+        let cons = conservation_section(&rows(&["trading_date_ist"], vec![]), inputs.ist_now);
+        assert!(cons.tiles[0].detail.contains("after MCX close"));
+    }
+
+    #[test]
+    fn test_wave48_feed_gaps_sql_uses_archive_session_day_across_midnight_closeout() {
+        // 2026-10-31 00:15 IST still belongs to trading session day 2026-10-30.
+        let after_midnight_ist = chrono::NaiveDate::from_ymd_opt(2026, 10, 31)
+            .expect("valid date")
+            .and_hms_opt(0, 15, 0)
+            .expect("time")
+            .and_utc()
+            .timestamp();
+        let sql = feed_gaps_sql(after_midnight_ist);
+        assert!(
+            sql.contains("'2026-10-30T00:00:00.000000Z'"),
+            "00:15 IST closeout must query previous session day, got: {sql}"
+        );
+
+        // 08:00 IST rolls over to the new trading day.
+        let morning_ist = chrono::NaiveDate::from_ymd_opt(2026, 10, 31)
+            .expect("valid date")
+            .and_hms_opt(8, 0, 0)
+            .expect("time")
+            .and_utc()
+            .timestamp();
+        let sql_morning = feed_gaps_sql(morning_ist);
+        assert!(sql_morning.contains("'2026-10-31T00:00:00.000000Z'"));
+
+        // Unrepresentable timestamp exercises the fallback arm cleanly.
+        let fallback_sql = feed_gaps_sql(i64::MAX);
+        assert!(fallback_sql.contains("FROM feed_gap_audit"));
     }
 }

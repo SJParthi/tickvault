@@ -909,7 +909,7 @@ pub(super) fn validate_place_lot_size_and_expiry(
             reason: "order lot_size must be positive, got 0".to_owned(),
         });
     }
-    if lot_size > 1 && quantity % i64::from(lot_size) != 0 {
+    if quantity % i64::from(lot_size) != 0 {
         return Err(OmsError::RiskRejected {
             reason: format!(
                 "order quantity ({quantity}) is not a multiple of lot size ({lot_size})"
@@ -3328,5 +3328,119 @@ mod tests {
             ),
             Err(OmsError::RiskRejected { .. })
         ));
+    }
+
+    #[test]
+    fn test_wave48_validation_mutants_lot_size_and_super_leg_modify_boundaries() {
+        use super::super::ModifySuperOrderLeg;
+        let max_price = crate::risk::engine::RiskEngine::MAX_PLAUSIBLE_MARK_PRICE;
+        let tx_buy = tickvault_common::order_types::TransactionType::Buy;
+
+        // 1. validate_place_lot_size_and_expiry exact boundaries (lot_size = 0, 1, 25).
+        assert!(matches!(
+            validate_place_lot_size_and_expiry(1, 10, 0, None),
+            Err(OmsError::RiskRejected { .. })
+        ));
+        assert!(validate_place_lot_size_and_expiry(1, 1, 1, None).is_ok());
+        assert!(validate_place_lot_size_and_expiry(1, 37, 1, None).is_ok());
+        assert!(validate_place_lot_size_and_expiry(1, 25, 25, None).is_ok());
+        assert!(matches!(
+            validate_place_lot_size_and_expiry(1, 30, 25, None),
+            Err(OmsError::RiskRejected { .. })
+        ));
+
+        // 2. Entry price exact MAX_PLAUSIBLE_MARK_PRICE boundary (kills L1026 > -> >= and > -> ==).
+        assert!(
+            validate_super_leg_modify_against_state(
+                &ModifySuperOrderLeg::Entry {
+                    order_type: tickvault_common::order_types::OrderType::Market,
+                    quantity: 50,
+                    price: max_price,
+                    target_price: 120.0,
+                    stop_loss_price: 90.0,
+                    trailing_jump: 0.0,
+                },
+                tx_buy,
+                0.0,
+                120.0,
+                90.0,
+                0.0,
+                0,
+                25,
+            )
+            .is_ok(),
+            "MARKET Entry modify with price == MAX_PLAUSIBLE_MARK_PRICE must pass L1026"
+        );
+        match validate_super_leg_modify_against_state(
+            &ModifySuperOrderLeg::Entry {
+                order_type: tickvault_common::order_types::OrderType::Market,
+                quantity: 50,
+                price: max_price + 1.0,
+                target_price: 120.0,
+                stop_loss_price: 90.0,
+                trailing_jump: 0.0,
+            },
+            tx_buy,
+            0.0,
+            120.0,
+            90.0,
+            0.0,
+            0,
+            25,
+        ) {
+            Err(OmsError::RiskRejected { reason }) => {
+                assert!(
+                    reason.contains("super order entry price"),
+                    "price above MAX_PLAUSIBLE_MARK_PRICE must fail at L1026, got {reason}"
+                );
+            }
+            other => {
+                panic!("expected RiskRejected for price > MAX_PLAUSIBLE_MARK_PRICE, got {other:?}")
+            }
+        }
+
+        // 3. check_trail exact MAX_PLAUSIBLE_MARK_PRICE boundary (kills L990 > -> >=, > -> ==, and L991 || -> &&).
+        match validate_super_leg_modify_against_state(
+            &ModifySuperOrderLeg::StopLoss {
+                stop_loss_price: 90.0,
+                trailing_jump: max_price,
+            },
+            tx_buy,
+            100.0,
+            120.0,
+            90.0,
+            0.0,
+            0,
+            25,
+        ) {
+            Err(OmsError::RiskRejected { reason }) => {
+                assert!(
+                    reason.contains("must be below span"),
+                    "trailing_jump == MAX_PLAUSIBLE_MARK_PRICE must pass plausibility check and fail span check, got {reason}"
+                );
+            }
+            other => panic!("expected span RiskRejected at exact max_price, got {other:?}"),
+        }
+        match validate_super_leg_modify_against_state(
+            &ModifySuperOrderLeg::StopLoss {
+                stop_loss_price: 90.0,
+                trailing_jump: max_price + 1.0,
+            },
+            tx_buy,
+            100.0,
+            120.0,
+            90.0,
+            0.0,
+            0,
+            25,
+        ) {
+            Err(OmsError::RiskRejected { reason }) => {
+                assert!(
+                    reason.contains("must be finite and plausible"),
+                    "trailing_jump > MAX_PLAUSIBLE_MARK_PRICE must fail plausibility check at L990/L991, got {reason}"
+                );
+            }
+            other => panic!("expected plausibility RiskRejected above max_price, got {other:?}"),
+        }
     }
 }

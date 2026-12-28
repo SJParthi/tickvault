@@ -280,13 +280,22 @@ fn test_daily_reset_secs_for_date_reset_epoch_at_and_evening_restart_blocked_by_
         nse_mock_trading_dates: vec![],
     };
     let cal = TradingCalendar::from_config(&cfg).expect("calendar");
-    let regular = NaiveDate::from_ymd_opt(2026, 11, 9).expect("date");
+    let regular_winter = NaiveDate::from_ymd_opt(2026, 11, 9).expect("date");
+    let regular_summer = NaiveDate::from_ymd_opt(2026, 7, 15).expect("date");
     let muhurat = NaiveDate::from_ymd_opt(2026, 11, 8).expect("date");
     let unpublished = NaiveDate::from_ymd_opt(2027, 10, 31).expect("date");
 
-    // Regular day resets at 16:00 IST.
-    assert_eq!(daily_reset_secs_for_date(&cal, regular), 16 * 3_600);
-    // Muhurat day (ends 19:15) defers reset to 19:45 IST (19:15 + 30m).
+    // Regular trading days defer daily reset past MCX persist end (+60s):
+    // summer 23:35 IST, winter 00:00 (SECONDS_PER_DAY) so 16:00 never wipes live MCX.
+    assert_eq!(
+        daily_reset_secs_for_date(&cal, regular_summer),
+        23 * 3_600 + 35 * 60
+    );
+    assert_eq!(
+        daily_reset_secs_for_date(&cal, regular_winter),
+        SECONDS_PER_DAY
+    );
+    // Muhurat Sunday (ends 19:15) defers reset to 19:45 IST (19:15 + 30m).
     assert_eq!(
         daily_reset_secs_for_date(&cal, muhurat),
         19 * 3_600 + 45 * 60
@@ -341,7 +350,7 @@ fn test_daily_reset_secs_for_date_reset_epoch_at_and_evening_restart_blocked_by_
     // Unpublished Muhurat hours fail closed during the evening.
     assert!(restart_blocked_by_muhurat_info(true, None, 18 * 3_600));
     // Process-calendar wrapper is callable and O(1).
-    let _ = evening_restart_blocked_by_muhurat(regular, 16 * 3_600);
+    let _ = evening_restart_blocked_by_muhurat(regular_winter, 16 * 3_600);
 }
 
 #[test]

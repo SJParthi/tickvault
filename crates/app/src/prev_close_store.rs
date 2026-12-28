@@ -53,6 +53,7 @@
 //! draws a random key per process, so crafted collisions stay as hard to aim.
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use tickvault_common::types::ExchangeSegment;
 
@@ -73,6 +74,18 @@ pub const REFUSED_COUNTER: &str = "tv_prev_close_store_refused_total";
 
 /// Counter for a value refused because it could not produce an answer.
 pub const REJECTED_VALUE_COUNTER: &str = "tv_prev_close_store_rejected_value_total";
+
+/// Cached counter handles resolved lazily on first use so the `tv-feed-drain`
+/// hot path never hits the global metrics registry lock (Wave 48 H3).
+fn refused_counter() -> &'static metrics::Counter {
+    static HANDLE: OnceLock<metrics::Counter> = OnceLock::new();
+    HANDLE.get_or_init(|| metrics::counter!(REFUSED_COUNTER))
+}
+
+fn rejected_value_counter() -> &'static metrics::Counter {
+    static HANDLE: OnceLock<metrics::Counter> = OnceLock::new();
+    HANDLE.get_or_init(|| metrics::counter!(REJECTED_VALUE_COUNTER))
+}
 
 /// What `record` did with the offered previous close.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,7 +140,8 @@ impl PrevCloseStore {
 
     /// Records a previous close, or says why it would not.
     ///
-    /// O(1) average. No allocation once the map is at size.
+    /// O(1) average, single `ahash` probe on updates. No allocation once the
+    /// map is at size.
     pub fn record(
         &mut self,
         security_id: u64,
@@ -139,7 +153,7 @@ impl PrevCloseStore {
         // counted where the bad value arrived.
         if !previous_close.is_finite() || previous_close <= 0.0 {
             self.rejected_values = self.rejected_values.saturating_add(1);
-            metrics::counter!(REJECTED_VALUE_COUNTER).increment(1);
+            rejected_value_counter().increment(1);
             // Counted, deliberately NOT logged. `0.0` is the DOCUMENTED
             // Ticker-mode sentinel and the pre-open value, so this arm fires
             // legitimately and often; a line here would be noise that buries
@@ -149,10 +163,13 @@ impl PrevCloseStore {
             return RecordOutcome::RejectedValue;
         }
         let key = (security_id, segment);
-        // A TRACKED instrument updates even at the ceiling — the cap bounds
-        // how many instruments are held, never how fresh their values are.
-        // Refusing an update would freeze a stale close in place, which is a
-        // wrong answer rather than a missing one.
+        // Single-probe fast path for already-tracked instruments (Wave 48 M2):
+        // a TRACKED instrument updates in place even at the ceiling without a
+        // redundant `contains_key` + `insert` double probe.
+        if let Some(slot) = self.closes.get_mut(&key) {
+            *slot = previous_close;
+            return RecordOutcome::Stored;
+        }
         // A refusal here means this instrument can never qualify as a gainer
         // for the rest of the session — a SILENT narrowing of the ranking,
         // which is why a counter alone is not enough and a line is warranted.
@@ -163,9 +180,9 @@ impl PrevCloseStore {
         // the drain-stall shape that ends in upstream tick loss. Powers of two
         // keep the first refusal, the shape of the growth and the order of
         // magnitude, at a bounded number of lines.
-        if self.closes.len() >= MAX_TRACKED_INSTRUMENTS && !self.closes.contains_key(&key) {
+        if self.closes.len() >= MAX_TRACKED_INSTRUMENTS {
             self.refused_at_capacity = self.refused_at_capacity.saturating_add(1);
-            metrics::counter!(REFUSED_COUNTER).increment(1);
+            refused_counter().increment(1);
             if self.refused_at_capacity.is_power_of_two() {
                 tracing::warn!(
                     security_id,

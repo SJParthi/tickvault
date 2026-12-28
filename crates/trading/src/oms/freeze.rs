@@ -79,8 +79,9 @@ fn parse_units(cell: &str) -> Option<i64> {
 /// Reads the dated table: tab separated, one row per CHANGE of a limit, with
 /// the columns `index` (or `symbol`), `effective_from` (`YYYY-MM-DD`) and
 /// `freeze_qty_units`, in any order, other columns ignored. An optional
-/// `exchange` column holds `NSE_FNO` or `BSE_FNO`; without it every row is
-/// `NSE_FNO` (the table's numbers come from NSE circulars). O(rows).
+/// `exchange` column holds `NSE_FNO`, `BSE_FNO`, or `MCX_COMM`; without it
+/// every row is `NSE_FNO` (the table's numbers come from NSE circulars).
+/// O(rows).
 ///
 /// # Errors
 /// A missing column, a malformed row (its line number), or no rows. One bad
@@ -109,7 +110,8 @@ pub fn parse_dated_table(text: &str) -> Result<Vec<FreezeRow>, String> {
         let segment = match exchange_at.map(cell) {
             None | Some("NSE_FNO") => ExchangeSegment::NseFno,
             Some("BSE_FNO") => ExchangeSegment::BseFno,
-            Some(_) => return Err(bad("exchange (want NSE_FNO or BSE_FNO)")),
+            Some("MCX_COMM") => ExchangeSegment::McxComm,
+            Some(_) => return Err(bad("exchange (want NSE_FNO, BSE_FNO, or MCX_COMM)")),
         };
         out.push(FreezeRow {
             segment,
@@ -752,5 +754,83 @@ mod tests {
         }
         assert!(entry_refusal(FreezeLimit::Units(1_800), 75, 75).is_none());
         assert!(entry_refusal(FreezeLimit::NotADerivative, 75, 75).is_none());
+    }
+
+    #[test]
+    fn test_wave48_parse_dated_table_accepts_mcx_comm_and_builds_freeze_book() {
+        let text = "symbol\teffective_from\tfreeze_qty_units\texchange\n\
+                    GOLDM\t2026-01-05\t100\tMCX_COMM\n\
+                    CRUDEOILM\t2026-02-01\t1000\tMCX_COMM\n\
+                    NIFTY\t2026-01-05\t1800\tNSE_FNO\n\
+                    SENSEX\t2026-01-05\t1000\tBSE_FNO\n";
+        let rows = parse_dated_table(text).expect("MCX_COMM rows must parse");
+        assert_eq!(rows.len(), 4);
+        assert_eq!(
+            rows[0],
+            FreezeRow {
+                segment: ExchangeSegment::McxComm,
+                symbol: "GOLDM".to_owned(),
+                effective_from: d("2026-01-05"),
+                units: 100,
+            }
+        );
+        assert_eq!(rows[1].segment, ExchangeSegment::McxComm);
+        assert_eq!(rows[1].symbol, "CRUDEOILM");
+        assert_eq!(rows[1].units, 1_000);
+        assert_eq!(rows[2].segment, ExchangeSegment::NseFno);
+        assert_eq!(rows[3].segment, ExchangeSegment::BseFno);
+
+        // Build FreezeTable + FreezeBook and verify MCX_COMM isolation from NSE_FNO/BSE_FNO.
+        let table = FreezeTable::from_rows(rows);
+        let day = d("2026-02-15");
+        assert_eq!(
+            table.units(ExchangeSegment::McxComm, "GOLDM", day),
+            Some(100)
+        );
+        assert_eq!(table.units(ExchangeSegment::NseFno, "GOLDM", day), None);
+        let (book, report) = FreezeBook::build(
+            &table,
+            day,
+            [
+                ContractRef {
+                    security_id: 400_001,
+                    segment: ExchangeSegment::McxComm,
+                    symbol: "goldm",
+                    lot_size: 10,
+                },
+                ContractRef {
+                    security_id: 400_001,
+                    segment: ExchangeSegment::NseFno,
+                    symbol: "GOLDM",
+                    lot_size: 10,
+                },
+            ],
+        );
+        assert_eq!(
+            book.limit(400_001, ExchangeSegment::McxComm),
+            FreezeLimit::Units(100)
+        );
+        assert_eq!(
+            book.limit(400_001, ExchangeSegment::NseFno),
+            FreezeLimit::Unknown
+        );
+        assert_eq!(report.contracts, 2);
+        assert_eq!(report.covered, 1);
+        assert_eq!(
+            entry_refusal(book.limit(400_001, ExchangeSegment::McxComm), 100, 10),
+            None
+        );
+        assert!(
+            entry_refusal(book.limit(400_001, ExchangeSegment::McxComm), 110, 10)
+                .is_some_and(|r| r.starts_with("above_freeze_limit;"))
+        );
+
+        // Bare "MCX" (without _COMM) must still be rejected with updated guidance.
+        let err = parse_dated_table(
+            "symbol\teffective_from\tfreeze_qty_units\texchange\nGOLDM\t2026-01-05\t100\tMCX\n",
+        )
+        .expect_err("bare MCX must remain invalid");
+        assert!(err.contains("line 2: bad exchange"));
+        assert!(err.contains("MCX_COMM"));
     }
 }

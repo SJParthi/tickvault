@@ -763,7 +763,9 @@ pub(crate) async fn run_order_side_consumer(
                 // Telegram routing per the sink behavior table: session
                 // gate for everything except Critical; AlertPacer for the
                 // three repeat-prone High kinds.
-                if !is_trading_session_now() {
+                if !(is_trading_session_now()
+                    || tickvault_common::market_hours::is_mcx_session_now())
+                {
                     info!(
                         event = parts.event.as_str(),
                         "order-side alert outside the trading session — audit row \

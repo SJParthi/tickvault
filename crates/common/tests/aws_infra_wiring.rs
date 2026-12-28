@@ -894,19 +894,18 @@ fn test_aws_autopilot_selfheal_workflow_exists() {
         sh.contains("describe-instance-information"),
         "autopilot must verify the box is an SSM managed node"
     );
-    // 2026-12-27 (Quote 71): the self-start window is the FULL 08:30-00:35 IST
-    // Tue-Sat up-window (03:00-19:05 UTC Mon-Fri), not just market hours
-    // (09:00-15:35). Evaluating in UTC avoids the Sat/Mon midnight-IST weekday
-    // wrap while rescuing a failed 08:30 EventBridge start before 09:00.
+    // 2026-12-27 (Quote 71) + Wave 48: self-start window runs 08:30-00:25 IST
+    // Tue-Sat (03:00-18:55 UTC Mon-Fri), stopping 10 minutes before the 00:35
+    // daily_stop so autopilot never fights a scheduled shutdown at 00:30-00:34.
     assert!(
         sh.contains("is_box_up_window"),
-        "autopilot must self-start a stopped box across the WHOLE 08:30-00:35 IST \
+        "autopilot must self-start a stopped box across the 08:30-00:25 IST \
          up-window (is_box_up_window), not only market hours — otherwise a failed \
          08:30 EventBridge start is not rescued until 09:00 (2026-06-02 incident)"
     );
     assert!(
-        sh.contains("300") && sh.contains("1905"),
-        "is_box_up_window must encode the 03:00-19:05 UTC (= 08:30-00:35 IST) bounds (300/1905)"
+        sh.contains("300") && sh.contains("1855"),
+        "is_box_up_window must encode the 03:00-18:55 UTC (= 08:30-00:25 IST) bounds (300/1855)"
     );
     // 2026-06-02 diagnostic (the 'A' fix): when the box is stopped during the
     // up-window, autopilot must report WHY the EventBridge auto-start failed

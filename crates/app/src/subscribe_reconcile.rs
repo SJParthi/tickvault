@@ -120,6 +120,7 @@
 //! - Local `/metrics` only: no alarm, no page, no CloudWatch metric.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -446,11 +447,22 @@ pub struct SweepSummary {
     pub newly_exhausted: u32,
 }
 
+/// Cached lock-free assignment snapshot served by
+/// [`SubscribeReconcile::assignments_if_moved`] (Wave 48 H1).
+#[derive(Debug)]
+struct CachedAssignments {
+    epoch: u64,
+    live_sockets: Box<[mpsc::Sender<LiveSubscriptionCommand>]>,
+    assignments: Arc<[SocketAssignment]>,
+}
+
 /// The expected-set book plus the executor queue. Shared by the attach paths
 /// (which record) and the drain's silence sweep (which judges).
 #[derive(Debug)]
 pub struct SubscribeReconcile {
     inner: Mutex<Inner>,
+    published_epoch: AtomicU64,
+    assignments_cache: arc_swap::ArcSwapOption<CachedAssignments>,
     auto_resubscribe: bool,
     rounds_tx: mpsc::Sender<PlannedRound>,
 }
@@ -494,6 +506,8 @@ impl SubscribeReconcile {
                 pending: None,
                 epoch: 0,
             }),
+            published_epoch: AtomicU64::new(0),
+            assignments_cache: arc_swap::ArcSwapOption::empty(),
             auto_resubscribe,
             rounds_tx,
         };
@@ -506,6 +520,14 @@ impl SubscribeReconcile {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn try_lock(&self) -> Option<MutexGuard<'_, Inner>> {
+        match self.inner.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
 
     /// Records instruments the lane just asked `tx`'s main-feed socket to
@@ -631,6 +653,7 @@ impl SubscribeReconcile {
             );
             inner.epoch = inner.epoch.wrapping_add(1);
         }
+        self.published_epoch.store(inner.epoch, Ordering::Release);
         if refused > 0 {
             counter!(RECONCILE_INSTRUMENTS_METRIC, "outcome" => "refused_untracked")
                 .increment(refused);
@@ -645,6 +668,7 @@ impl SubscribeReconcile {
         if let Some(socket) = inner.sockets.iter_mut().find(|s| s.tx.same_channel(tx)) {
             socket.wire_slot = Some(wire_slot);
             inner.epoch = inner.epoch.wrapping_add(1);
+            self.published_epoch.store(inner.epoch, Ordering::Release);
         }
     }
 
@@ -652,14 +676,26 @@ impl SubscribeReconcile {
     /// at, or `None` when nothing changed since `seen_epoch`. An instrument
     /// whose socket's task has ended is left out.
     ///
-    /// O(expected) under the book's lock, so a frame drain that wants the lock
-    /// in that moment waits for it; O(1) when nothing changed. Cold: things
-    /// change at a dial, a top-up or a resend round, a few times a day.
+    /// Lock-free O(1) when unchanged or when the cached `(epoch, Arc<[SocketAssignment]>)`
+    /// in `assignments_cache` is still current and none of its live sockets
+    /// closed (Wave 48 H1). Rebuilds under the lock only on epoch move or
+    /// socket close (sizing the `O(expected)` output `Vec` outside the lock
+    /// and copying only the bounded `<= 32` live socket senders under it).
     #[must_use]
     pub fn assignments_if_moved(
         &self,
         seen_epoch: Option<u64>,
-    ) -> Option<(u64, Vec<SocketAssignment>)> {
+    ) -> Option<(u64, Arc<[SocketAssignment]>)> {
+        let cur_epoch = self.published_epoch.load(Ordering::Acquire);
+        if seen_epoch == Some(cur_epoch) {
+            return None;
+        }
+        if let Some(cached) = self.assignments_cache.load_full()
+            && cached.epoch == cur_epoch
+            && !cached.live_sockets.iter().any(mpsc::Sender::is_closed)
+        {
+            return Some((cached.epoch, Arc::clone(&cached.assignments)));
+        }
         let held = {
             let inner = self.lock();
             if seen_epoch == Some(inner.epoch) {
@@ -667,18 +703,39 @@ impl SubscribeReconcile {
             }
             inner.expected.len()
         };
-        // Sized between the two locks, so neither is held for the allocation.
+        // Main assignments Vec is sized between the two locks so the lock is
+        // never held for the O(expected) allocation; inside the second lock,
+        // only a bounded <= 32 socket-sender Vec copy runs on this cold
+        // epoch-bump path.
         let mut out = Vec::with_capacity(held);
-        let inner = self.lock();
-        out.extend(inner.expected.values().filter_map(|entry| {
-            let socket = inner.sockets.get(usize::from(entry.socket))?;
-            (!socket.tx.is_closed()).then_some(SocketAssignment {
-                instrument: entry.instrument,
-                wire_slot: socket.wire_slot,
-                recorded_at: entry.recorded_at,
-            })
-        }));
-        Some((inner.epoch, out))
+        let (epoch, live_sockets) = {
+            let inner = self.lock();
+            let live_sockets: Vec<mpsc::Sender<LiveSubscriptionCommand>> = inner
+                .sockets
+                .iter()
+                .filter(|s| !s.tx.is_closed())
+                .map(|s| s.tx.clone())
+                .collect();
+            out.extend(inner.expected.values().filter_map(|entry| {
+                let socket = inner.sockets.get(usize::from(entry.socket))?;
+                (!socket.tx.is_closed()).then_some(SocketAssignment {
+                    instrument: entry.instrument,
+                    wire_slot: socket.wire_slot,
+                    recorded_at: entry.recorded_at,
+                })
+            }));
+            (inner.epoch, live_sockets.into_boxed_slice())
+        };
+        let assignments: Arc<[SocketAssignment]> = Arc::from(out);
+        if epoch == self.published_epoch.load(Ordering::Acquire) {
+            self.assignments_cache
+                .store(Some(Arc::new(CachedAssignments {
+                    epoch,
+                    live_sockets,
+                    assignments: Arc::clone(&assignments),
+                })));
+        }
+        Some((epoch, assignments))
     }
 
     /// Stops tracking instruments the lane deliberately removed from a socket.
@@ -690,11 +747,16 @@ impl SubscribeReconcile {
             epoch,
             ..
         } = &mut *inner;
+        let mut changed = false;
         for instrument in instruments {
             if let Some(mut removed) = expected.remove(&key_of(instrument)) {
                 release_cell(cells, &mut removed);
                 *epoch = epoch.wrapping_add(1);
+                changed = true;
             }
+        }
+        if changed {
+            self.published_epoch.store(*epoch, Ordering::Release);
         }
     }
 
@@ -707,6 +769,7 @@ impl SubscribeReconcile {
         instruments: &[SubscribeInstrument],
     ) {
         let mut inner = self.lock();
+        let mut changed = false;
         for instrument in instruments {
             let key = key_of(instrument);
             let owned = inner.expected.get(&key).is_some_and(|entry| {
@@ -725,8 +788,12 @@ impl SubscribeReconcile {
                 if let Some(mut removed) = expected.remove(&key) {
                     release_cell(cells, &mut removed);
                     *epoch = epoch.wrapping_add(1);
+                    changed = true;
                 }
             }
+        }
+        if changed {
+            self.published_epoch.store(inner.epoch, Ordering::Release);
         }
     }
 
@@ -845,6 +912,7 @@ impl SubscribeReconcile {
         // A one-go pass clears and drains the candidate lists a chunked sweep
         // may be filling, so a chunked sweep running across it plans no round.
         inner.epoch = inner.epoch.wrapping_add(1);
+        self.published_epoch.store(inner.epoch, Ordering::Release);
         for socket in &mut inner.sockets {
             socket.delivering = 0;
             socket.candidates.clear();
@@ -858,19 +926,7 @@ impl SubscribeReconcile {
         }
     }
 
-    /// Starts a chunked judging pass at `now` (2026-11-24, plan item US1-D):
-    /// the drain notes the silence reports in chunks through [`Self::chunk`],
-    /// taking the book's lock once per chunk, and ends with
-    /// [`Self::finish_chunked_at`]. With no other lock taker between the
-    /// chunks the result equals a one-go [`Self::sweep_at`] pass over the same
-    /// reports (pinned by `proptest_chunked_reconcile_sweep_matches_the_one_go_sweep`).
-    ///
-    /// Returns `false` and changes nothing when a chunked sweep is already
-    /// pending: the caller finishes (or abandons) that one first.
-    ///
-    /// O(sockets), no allocation (the lists are cleared, not shrunk).
-    pub(crate) fn begin_chunked_at(&self, now: Instant) -> bool {
-        let mut inner = self.lock();
+    fn begin_chunked_inner(inner: &mut Inner, now: Instant) -> bool {
         if inner.pending.is_some() {
             return false;
         }
@@ -884,39 +940,12 @@ impl SubscribeReconcile {
         true
     }
 
-    /// One chunk of the pending chunked sweep: the book's lock plus the
-    /// sweep's accumulators, until the chunk is dropped. `None` when no
-    /// chunked sweep is pending. O(1) to open and to close, no allocation.
-    pub(crate) fn chunk(&self) -> Option<ReconcileChunk<'_>> {
-        let mut inner = self.lock();
-        let acc = inner.pending.take()?;
-        Some(ReconcileChunk { inner, acc })
-    }
-
-    /// Ends the pending chunked sweep at `secs_of_day_ist` on IST day
-    /// `ist_day`. Publishes each socket's `pending_delivering` as its
-    /// `delivering`, then runs the same finish as
-    /// [`ReconcileSweep::finish_at`] and then the exhausted report its drop
-    /// makes, in that order.
-    ///
-    /// If another lock taker changed the book between the begin and this
-    /// finish, the sweep's judgement mixes two book states, so it plans no
-    /// round (neither an auto-mode dispatch nor a shadow `would_resubscribe`)
-    /// and counts [`RECONCILE_SWEEP_INTERRUPTED_METRIC`] when the reconcile
-    /// window is open; the next sweep plans it. The missing gauge and the day
-    /// reset still run.
-    ///
-    /// Honest limit: an interrupted finish still publishes `delivering` and
-    /// still moves the silent-socket and feed-silent latches, from counts that
-    /// mix the two book states (a delivering instrument forgotten after its
-    /// chunk still counts). Nothing is planned from them, and the next sweep
-    /// (30 s later) publishes and judges them afresh.
-    ///
-    /// With no sweep pending it does nothing and returns
-    /// [`SweepSummary::default`].
-    pub(crate) fn finish_chunked_at(&self, secs_of_day_ist: u32, ist_day: i64) -> SweepSummary {
-        let mut guard = self.lock();
-        let inner = &mut *guard;
+    fn finish_chunked_inner(
+        &self,
+        inner: &mut Inner,
+        secs_of_day_ist: u32,
+        ist_day: i64,
+    ) -> SweepSummary {
         let Some(mut acc) = inner.pending.take() else {
             return SweepSummary::default();
         };
@@ -932,18 +961,57 @@ impl SubscribeReconcile {
         summary
     }
 
-    /// Drops the pending chunked sweep (shutdown, or a pass an earlier drain
-    /// left pending; a timer overrun keeps it). It plans nothing and counts no
-    /// interrupt, but instruments its chunks already marked as having used their last
-    /// round are reported now (counter and named warn), as the one-go sweep's
-    /// drop did, because their entries are marked reported and no later sweep
-    /// would name them. Its partial candidate lists are cleared by the next
-    /// begin. O(1) plus the report.
-    pub(crate) fn abandon_chunked(&self) {
-        let mut inner = self.lock();
+    /// Non-blocking start of a chunked judging pass for the `SCHED_FIFO`
+    /// frame-drain thread (Wave 48 H1). Returns `None` on `WouldBlock` without
+    /// blocking on a `SCHED_OTHER` mutex holder; `Some(true)` on start;
+    /// `Some(false)` if a chunked sweep is already pending. O(sockets), no
+    /// allocation.
+    #[must_use]
+    pub fn try_begin_chunked_at(&self, now: Instant) -> Option<bool> {
+        let mut inner = self.try_lock()?;
+        Some(Self::begin_chunked_inner(&mut inner, now))
+    }
+
+    /// Non-blocking chunk acquisition for the `SCHED_FIFO` frame-drain thread
+    /// (Wave 48 H1). Never blocks on a `SCHED_OTHER` mutex holder; returns
+    /// [`TryChunk::WouldBlock`] so the drain keeps its pending sweep intact and
+    /// retries on the next idle step. O(1), no allocation.
+    #[must_use]
+    pub fn try_chunk(&self) -> TryChunk<'_> {
+        let Some(mut inner) = self.try_lock() else {
+            return TryChunk::WouldBlock;
+        };
+        match inner.pending.take() {
+            Some(acc) => TryChunk::Ready(ReconcileChunk { inner, acc }),
+            None => TryChunk::NoPending,
+        }
+    }
+
+    /// Non-blocking end of a pending chunked sweep for the `SCHED_FIFO`
+    /// frame-drain thread (Wave 48 H1). Returns `None` on `WouldBlock` without
+    /// consuming `Inner::pending` so the caller retries on the next idle step.
+    #[must_use]
+    pub fn try_finish_chunked_at(
+        &self,
+        secs_of_day_ist: u32,
+        ist_day: i64,
+    ) -> Option<SweepSummary> {
+        let mut guard = self.try_lock()?;
+        Some(self.finish_chunked_inner(&mut guard, secs_of_day_ist, ist_day))
+    }
+
+    /// Non-blocking abandon of a pending chunked sweep for the `SCHED_FIFO`
+    /// frame-drain thread (Wave 48 H1). Returns `false` on `WouldBlock` without
+    /// blocking.
+    #[must_use]
+    pub fn try_abandon_chunked(&self) -> bool {
+        let Some(mut inner) = self.try_lock() else {
+            return false;
+        };
         if let Some(acc) = inner.pending.take() {
             report_exhausted(&acc, &inner.exhausted_named);
         }
+        true
     }
     /// The executor's report that this reserved round is over: its socket may
     /// plan again [`RECONCILE_ROUND_INTERVAL_SECS`] from now, and the
@@ -973,6 +1041,7 @@ impl SubscribeReconcile {
             slot.in_flight = None;
             slot.last_round_at = Some(now);
         }
+        self.published_epoch.store(inner.epoch, Ordering::Release);
     }
 
     /// Called after obtaining command-channel capacity, immediately before
@@ -1128,13 +1197,26 @@ impl Drop for ReconcileSweep<'_> {
     }
 }
 
+/// Result of a non-blocking [`SubscribeReconcile::try_chunk`] call from the
+/// `SCHED_FIFO` frame-drain thread (Wave 48 H1).
+#[derive(Debug)]
+pub enum TryChunk<'a> {
+    /// Acquired the lock and took the pending chunked sweep accumulators.
+    Ready(ReconcileChunk<'a>),
+    /// Acquired the lock, but no chunked sweep is pending.
+    NoPending,
+    /// The reconcile mutex is held by a cold-path (`SCHED_OTHER`) thread; the
+    /// caller must yield without blocking and retry on the next idle step.
+    WouldBlock,
+}
+
 /// One chunk of a chunked sweep (2026-11-24, plan item US1-D): the book's
 /// lock and the sweep's accumulators taken out of [`Inner::pending`]. Dropping
 /// it puts the accumulators back, with no log and no count; the exhausted
 /// report is made once, by [`SubscribeReconcile::finish_chunked_at`] or
 /// [`SubscribeReconcile::abandon_chunked`].
 #[derive(Debug)]
-pub(crate) struct ReconcileChunk<'a> {
+pub struct ReconcileChunk<'a> {
     inner: MutexGuard<'a, Inner>,
     acc: SweepAcc,
 }
@@ -1143,7 +1225,8 @@ impl ReconcileChunk<'_> {
     /// [`ReconcileSweep::note_at_slot`] into the chunked sweep: the same fast
     /// and slow paths, the same cells, except that a delivering instrument
     /// counts on its socket's `pending_delivering`. O(1), no allocation.
-    pub(crate) fn note_at_slot(&mut self, slot: u32, report: &SilenceReport) {
+    // TEST-EXEMPT: covered by proptest_chunked_reconcile_sweep_matches_the_one_go_sweep and wave48 try_chunk tests.
+    pub fn note_at_slot(&mut self, slot: u32, report: &SilenceReport) {
         note_report_at_slot(
             &mut self.inner,
             &mut self.acc,
@@ -2187,6 +2270,37 @@ pub fn ist_day_now() -> i64 {
         .saturating_add(IST_UTC_OFFSET_SECONDS_I64)
         .div_euclid(i64::from(SECONDS_PER_DAY))
 }
+
+#[cfg(test)]
+impl SubscribeReconcile {
+    /// Test-only blocking wrapper around `begin_chunked_inner`.
+    pub(crate) fn begin_chunked_at(&self, now: Instant) -> bool {
+        let mut inner = self.lock();
+        Self::begin_chunked_inner(&mut inner, now)
+    }
+
+    /// Test-only blocking chunk acquisition for a pending chunked sweep.
+    pub(crate) fn chunk(&self) -> Option<ReconcileChunk<'_>> {
+        let mut inner = self.lock();
+        let acc = inner.pending.take()?;
+        Some(ReconcileChunk { inner, acc })
+    }
+
+    /// Test-only blocking wrapper around `finish_chunked_inner`.
+    pub(crate) fn finish_chunked_at(&self, secs_of_day_ist: u32, ist_day: i64) -> SweepSummary {
+        let mut guard = self.lock();
+        self.finish_chunked_inner(&mut guard, secs_of_day_ist, ist_day)
+    }
+
+    /// Test-only blocking abandon for a pending chunked sweep.
+    pub(crate) fn abandon_chunked(&self) {
+        let mut inner = self.lock();
+        if let Some(acc) = inner.pending.take() {
+            report_exhausted(&acc, &inner.exhausted_named);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

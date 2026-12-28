@@ -67,55 +67,67 @@ const MOVED_EXPIRY_MAX_DAYS: i64 = 7;
 /// `(security_id, segment code)`.
 type Key = (u64, u8);
 
+/// Per-key entry in [`ContractFactsDay`], collapsing known facts and
+/// ambiguity into a single `ahash` probe (Wave 48 H2).
+#[derive(Debug, Clone)]
+enum FactsSlot {
+    Known(ContractFacts),
+    Ambiguous { lot_zero: bool },
+}
+
 /// The table of one trading day.
 #[derive(Debug, Clone)]
 pub struct ContractFactsDay {
     /// The IST date the file and every session count are for.
     pub day: NaiveDate,
-    by_key: HashMap<Key, ContractFacts>,
-    ambiguous: HashSet<Key>,
+    entries: HashMap<Key, FactsSlot, ahash::RandomState>,
+    ambiguous_count: usize,
     /// Rows that name no usable contract (no id, no expiry, an option with no
     /// strike or side, an unknown exchange).
     pub unusable: usize,
 }
 
 impl ContractFactsDay {
-    /// What the day's file says about one id. O(1).
+    /// What the day's file says about one id. Single `ahash` probe, O(1).
     #[must_use]
     pub fn lookup(&self, security_id: u64, segment: u8) -> ContractLookup<'_> {
-        let key = (security_id, segment);
-        if self.ambiguous.contains(&key) {
-            return ContractLookup::Ambiguous;
+        match self.entries.get(&(security_id, segment)) {
+            Some(FactsSlot::Known(facts)) => ContractLookup::Known(facts),
+            Some(FactsSlot::Ambiguous { .. }) => ContractLookup::Ambiguous,
+            None => ContractLookup::Unknown,
         }
-        self.by_key
-            .get(&key)
-            .map_or(ContractLookup::Unknown, ContractLookup::Known)
     }
 
     /// Every contract the file names without doubt, in no order. O(contracts).
     pub fn known_contracts(&self) -> impl Iterator<Item = &ContractFacts> {
-        self.by_key
-            .iter()
-            .filter(|(key, _)| !self.ambiguous.contains(*key))
-            .map(|(_, facts)| facts)
+        self.entries.values().filter_map(|slot| match slot {
+            FactsSlot::Known(facts) => Some(facts),
+            FactsSlot::Ambiguous { .. } => None,
+        })
     }
 
     /// Contracts in the table, ambiguous ids included.
     #[must_use]
     pub fn contracts(&self) -> usize {
-        self.by_key.len()
+        self.entries.len()
     }
 
     /// Ids listed on two different live contracts.
     #[must_use]
     pub fn ambiguous_ids(&self) -> usize {
-        self.ambiguous.len()
+        self.ambiguous_count
     }
 
     /// Contracts whose lot size the file did not give.
     #[must_use]
     pub fn without_lot(&self) -> usize {
-        self.by_key.values().filter(|f| f.lot_size == 0).count()
+        self.entries
+            .values()
+            .filter(|slot| match slot {
+                FactsSlot::Known(f) => f.lot_size == 0,
+                FactsSlot::Ambiguous { lot_zero } => *lot_zero,
+            })
+            .count()
     }
 }
 
@@ -210,8 +222,8 @@ pub fn build_contract_facts(
     let mut sessions: HashMap<NaiveDate, Option<u16>> = HashMap::new();
     let mut out = ContractFactsDay {
         day: today,
-        by_key: HashMap::with_capacity(rows.len()),
-        ambiguous: HashSet::new(),
+        entries: HashMap::with_capacity_and_hasher(rows.len(), ahash::RandomState::new()),
+        ambiguous_count: 0,
         unusable: 0,
     };
     for row in rows {
@@ -248,29 +260,31 @@ pub fn build_contract_facts(
 fn keep(out: &mut ContractFactsDay, facts: ContractFacts, today: NaiveDate) {
     use std::collections::hash_map::Entry;
     let key = (facts.key.security_id, facts.key.exchange_segment);
-    match out.by_key.entry(key) {
+    match out.entries.entry(key) {
         Entry::Vacant(slot) => {
-            slot.insert(facts);
+            slot.insert(FactsSlot::Known(facts));
         }
-        Entry::Occupied(mut slot) => {
-            let held = slot.get();
-            match (held.expiry >= today, facts.expiry >= today) {
+        Entry::Occupied(mut slot) => match slot.get() {
+            FactsSlot::Ambiguous { .. } => {}
+            FactsSlot::Known(held) => match (held.expiry >= today, facts.expiry >= today) {
                 (true, true) => {
                     if *held != facts {
-                        out.ambiguous.insert(key);
+                        let lot_zero = held.lot_size == 0;
+                        slot.insert(FactsSlot::Ambiguous { lot_zero });
+                        out.ambiguous_count = out.ambiguous_count.saturating_add(1);
                     }
                 }
                 (true, false) => {}
                 (false, true) => {
-                    slot.insert(facts);
+                    slot.insert(FactsSlot::Known(facts));
                 }
                 (false, false) => {
                     if facts.expiry > held.expiry {
-                        slot.insert(facts);
+                        slot.insert(FactsSlot::Known(facts));
                     }
                 }
-            }
-        }
+            },
+        },
     }
 }
 

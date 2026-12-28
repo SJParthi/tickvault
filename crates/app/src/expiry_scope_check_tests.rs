@@ -931,7 +931,7 @@ fn test_build_expiry_index_marks_a_duplicate_key_on_two_expiries_ambiguous() {
     // (`unknown`) and the daily check never judges it (`unresolved`), instead
     // of picking whichever row is convenient.
     let mut rows = vec![opt(1, "OPTSTK", "SBIN", NEXT, 1000, "CE")];
-    rows.extend(chain(1, "OPTSTK", "SBIN", CURRENT, &[1000, 1020]));
+    rows.extend(chain(1, "OPTSTK", "SBIN", CURRENT, &[1000, 1020, 1040]));
     rows.extend(chain(50, "OPTSTK", "SBIN", NEXT, &[1000, 1020]));
     let index = build_expiry_index(&rows, TODAY, None);
     assert!(index.ambiguous.contains(&(1, ExchangeSegment::NseFno)));
@@ -1017,17 +1017,18 @@ fn test_build_expiry_index_keeps_index_and_stock_buckets_apart() {
 
 #[test]
 fn test_build_expiry_index_uses_the_underlying_as_the_file_spells_it() {
-    // The selector does not trim the underlying, so `SBIN` and `SBIN `
-    // are two buckets there; the check keeps them apart the same way.
+    // Wave 48: underlying symbols are trimmed consistently across bucket keys
+    // and lookups so trailing whitespace (`SBIN `) merges cleanly with `SBIN`
+    // rather than splitting buckets or poisoning `nearest_by_name`.
     let mut rows = chain(1, "OPTSTK", "SBIN", CURRENT, &[1000, 1020]);
     rows.extend(chain(20, "OPTSTK", "SBIN ", NEXT, &[1000, 1020]));
     let index = build_expiry_index(&rows, TODAY, None);
     let report = check_selected_expiries(&[inst(1), inst(20)], &rows, TODAY);
-    assert!(report.refused.is_empty(), "{report:?}");
-    // By name the two buckets disagree, so a name-only contract is unjudged.
+    assert_eq!(report.off_expiry, 1, "{report:?}");
+    assert_eq!(report.refused, vec![inst(20)]);
     assert_eq!(
         index.current_expiry_by_name(ExchangeSegment::NseFno, "SBIN"),
-        None
+        Some(CURRENT)
     );
 }
 
@@ -2210,8 +2211,9 @@ fn test_build_expiry_index_thin_expiries_skipped_counts_only_thin_dates_before_n
     let index = build_expiry_index(&rows, TODAY, None);
     assert!(index.nearest.is_empty());
     assert_eq!(index.thin_expiries_skipped, 0);
-    // Two contracts each listed twice: four legs, a real chain, as the
-    // selector counts them (it counts rows, duplicates included).
+    // Two contracts each listed twice: after composite dedup matching
+    // `listed_expiries`, only two distinct legs remain (< 4), so the stub
+    // expiry is skipped and `CURRENT` wins in both Layer 1 and Layer 2.
     let mut rows = vec![
         opt(1, "OPTSTK", "SBIN", STUB_EXPIRY, 1_000, "CE"),
         opt(1, "OPTSTK", "SBIN", STUB_EXPIRY, 1_000, "CE"),
@@ -2220,7 +2222,8 @@ fn test_build_expiry_index_thin_expiries_skipped_counts_only_thin_dates_before_n
     ];
     rows.extend(chain(20, "OPTSTK", "SBIN", CURRENT, &[1_000, 1_020]));
     let index = build_expiry_index(&rows, TODAY, None);
-    assert_eq!(index.nearest.get(&sbin), Some(&STUB_EXPIRY));
+    assert_eq!(index.nearest.get(&sbin), Some(&CURRENT));
+    assert_eq!(index.thin_expiries_skipped, 1);
     let master: Vec<_> = rows.iter().map(ContractRow::to_master_row).collect();
     let spot: HashMap<String, i64> = [("SBIN".to_owned(), 100_000_i64)].into_iter().collect();
     let mut selection = select_contract_universe(&master, &spot, TODAY, 25_000);
@@ -2265,14 +2268,15 @@ fn test_build_expiry_index_nearest_by_name_agreeing_and_disagreeing_buckets() {
         index.current_expiry_by_name(ExchangeSegment::BseFno, "SBIN"),
         Some(NEXT)
     );
-    // Three buckets A (current), B (next), A (current) under one trimmed
-    // name: one disagreement is sticky whatever order the hash map visits
-    // them in. Each permutation of the file is built 16 times, so the
-    // iteration order varies with each map's random state.
+    // Disagreeing OPTIDX (current) and OPTSTK (next) buckets under one trimmed
+    // name (plus a trailing-space OPTIDX copy that merges cleanly into OPTIDX):
+    // one disagreement is sticky whatever order the hash map visits them in.
+    // Each permutation of the file is built 16 times, so the iteration order
+    // varies with each map's random state.
     let blocks = [
         chain(1, "OPTIDX", "N", CURRENT, &[100, 110]),
         chain(20, "OPTSTK", "N", NEXT, &[100, 110]),
-        chain(40, "OPTSTK", "N ", CURRENT, &[100, 110]),
+        chain(40, "OPTIDX", "N ", CURRENT, &[100, 110]),
     ];
     for order in [
         [0, 1, 2],

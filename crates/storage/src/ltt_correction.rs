@@ -149,12 +149,24 @@ const NANOS_PER_SEC: i64 = 1_000_000_000;
 const IST_OFFSET_SECS: i64 = LTT_UTC_OFFSET_SECS as i64;
 /// 1970-01-01 as a day count from the common era (chrono's numbering).
 const UNIX_EPOCH_DAYS_FROM_CE: i64 = 719_163;
-/// Segment codes the detector votes on (IDX_I, NSE_EQ, NSE_FNO).
+/// Segment codes the detector votes on (`IDX_I`, `NSE_EQ`, `NSE_FNO`, `MCX_COMM`).
 pub const SEGMENT_IDX_I: u8 = 0;
 pub const SEGMENT_NSE_EQ: u8 = 1;
 pub const SEGMENT_NSE_FNO: u8 = 2;
-/// Fixed slot count for voting segments (`0..3`, zero heap allocation).
-const VOTING_SEGMENTS: usize = 3;
+pub const SEGMENT_MCX_COMM: u8 = tickvault_common::constants::EXCHANGE_SEGMENT_MCX_COMM;
+/// Fixed slot count for voting segments (`IDX_I`, `NSE_EQ`, `NSE_FNO`, `MCX_COMM`, zero heap allocation).
+const VOTING_SEGMENTS: usize = 4;
+
+#[inline]
+const fn voting_segment_slot(segment: u8) -> Option<usize> {
+    match segment {
+        SEGMENT_IDX_I => Some(0),
+        SEGMENT_NSE_EQ => Some(1),
+        SEGMENT_NSE_FNO => Some(2),
+        SEGMENT_MCX_COMM => Some(3),
+        _ => None,
+    }
+}
 /// The record line prefix (format version 1).
 const RECORD_PREFIX: &str = "TVLTT1";
 /// The record file name suffix.
@@ -1154,6 +1166,7 @@ fn segment_label(segment: u8) -> &'static str {
         SEGMENT_IDX_I => "index prices",
         SEGMENT_NSE_EQ => "NSE stock prices",
         SEGMENT_NSE_FNO => "NSE F&O prices",
+        SEGMENT_MCX_COMM => "MCX commodity prices",
         _ => "prices",
     }
 }
@@ -1365,7 +1378,7 @@ impl LttDetector {
         raw: u32,
         receipt_nanos: i64,
     ) -> Option<Verdict> {
-        let window = self.windows.get_mut(usize::from(segment))?;
+        let window = self.windows.get_mut(voting_segment_slot(segment)?)?;
         match classify_vote(raw, receipt_nanos) {
             Vote::Utc => window.utc.add(instrument),
             Vote::Normal => window.normal.add(instrument),
@@ -1451,6 +1464,97 @@ fn in_guard_window(receipt_nanos: i64) -> bool {
         || {
             date.succ_opt()
                 .and_then(tickvault_common::market_hours::installed_muhurat_session_secs)
+        },
+    )
+}
+
+/// Segment-aware reversion guard window check (Wave-48 Choice B MCX parity):
+/// - Non-MCX voting segments (`IDX_I`, `NSE_EQ`, `NSE_FNO`) keep `[09:00, 15:45)`
+///   IST plus Muhurat sessions via [`in_guard_window`].
+/// - `SEGMENT_MCX_COMM` (`5`) widens regular trading days to
+///   `[09:00, mcx_persist_end_secs_of_day_ist(date))` IST (`23:34` US-DST summer /
+///   `23:59` winter), excluding weekends, NSE holidays, and `own_session_secs`
+///   special days, plus Muhurat sessions. O(1).
+#[must_use]
+pub fn in_guard_window_for_segment(segment: u8, receipt_nanos: i64) -> bool {
+    if segment != SEGMENT_MCX_COMM {
+        return in_guard_window(receipt_nanos);
+    }
+    let secs = receipt_ist_secs(receipt_nanos);
+    let sod = secs.rem_euclid(SECS_PER_DAY) as u32;
+    let day = secs.div_euclid(SECS_PER_DAY);
+    let Some(date) = ist_day_date(day) else {
+        return false;
+    };
+    let ist_day = u32::try_from(day).ok();
+    let own_session = ist_day
+        .and_then(tickvault_common::market_hours::own_session_on_ist_day)
+        .is_some();
+    if !own_session {
+        let regular_day = tickvault_common::market_hours::covered_calendar_session_day(date)
+            .map_or_else(
+                || {
+                    !matches!(
+                        chrono::Datelike::weekday(&date),
+                        chrono::Weekday::Sat | chrono::Weekday::Sun
+                    )
+                },
+                |info| info.trading,
+            );
+        let mcx_end = tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date);
+        if regular_day && (TICK_PERSIST_START_SECS_OF_DAY_IST..mcx_end).contains(&sod) {
+            return true;
+        }
+    }
+    muhurat_guard_contains_ist_secs(
+        secs,
+        tickvault_common::market_hours::installed_muhurat_session_secs(date),
+        || tickvault_common::market_hours::installed_calendar_says_muhurat(date),
+        || {
+            date.pred_opt()
+                .and_then(tickvault_common::market_hours::installed_muhurat_session_secs)
+        },
+        || {
+            date.succ_opt()
+                .and_then(tickvault_common::market_hours::installed_muhurat_session_secs)
+        },
+    )
+}
+
+/// Explicit-calendar pure counterpart of [`in_guard_window_for_segment`]. Pure, O(1).
+#[must_use]
+// WIRING-EXEMPT: explicit-calendar pure counterpart of in_guard_window_for_segment; production queries the installed calendar via in_guard_window_for_segment.
+pub fn in_guard_window_for_segment_with_calendar(
+    calendar: &tickvault_common::trading_calendar::TradingCalendar,
+    segment: u8,
+    receipt_nanos: i64,
+) -> bool {
+    let secs = receipt_ist_secs(receipt_nanos);
+    let sod = secs.rem_euclid(SECS_PER_DAY) as u32;
+    let Some(date) = ist_day_date(secs.div_euclid(SECS_PER_DAY)) else {
+        return false;
+    };
+    if calendar.own_session_secs(date).is_none() && calendar.is_trading_day(date) {
+        let end = if segment == SEGMENT_MCX_COMM {
+            tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date)
+        } else {
+            TICK_PERSIST_END_SECS_OF_DAY_IST
+        };
+        if (TICK_PERSIST_START_SECS_OF_DAY_IST..end).contains(&sod) {
+            return true;
+        }
+    }
+    muhurat_guard_contains_ist_secs(
+        secs,
+        calendar.muhurat_session_secs(date),
+        || Some(calendar.is_muhurat_trading_day(date)),
+        || {
+            date.pred_opt()
+                .and_then(|d| calendar.muhurat_session_secs(d))
+        },
+        || {
+            date.succ_opt()
+                .and_then(|d| calendar.muhurat_session_secs(d))
         },
     )
 }
@@ -1605,10 +1709,13 @@ impl LttController {
         }
     }
 
-    /// One fresh print on a voting segment (index tick, NSE stock spot, or NSE F&O).
-    /// `raw` is the trade time as Dhan sent it. O(1).
+    /// One fresh print on a voting segment (index tick, NSE stock spot, NSE F&O,
+    /// or MCX commodity). `raw` is the trade time as Dhan sent it. O(1).
     pub fn observe(&mut self, segment: u8, instrument: u64, raw: u32, receipt_nanos: i64) {
-        if self.mode == LttUtcAutocorrect::Off || segment > SEGMENT_NSE_FNO {
+        let Some(seg) = voting_segment_slot(segment) else {
+            return;
+        };
+        if self.mode == LttUtcAutocorrect::Off {
             return;
         }
         if receipt_ist_day(receipt_nanos) != self.day {
@@ -1623,10 +1730,9 @@ impl LttController {
             return;
         }
         self.counts.normal_verdicts = self.counts.normal_verdicts.saturating_add(1);
-        let seg = usize::from(segment);
         if receipt_nanos < DHAN_LTT_UTC_FROM_RECEIPT_NANOS
             || self.reported[seg]
-            || !in_guard_window(receipt_nanos)
+            || !in_guard_window_for_segment(segment, receipt_nanos)
         {
             return;
         }

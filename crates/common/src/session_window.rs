@@ -47,6 +47,7 @@ use crate::constants::{
 /// such name today, and inventing a workspace-wide one for a single division
 /// invites the next reader to reach for it where a `Duration` belongs.
 const NANOS_PER_SECOND: i64 = 1_000_000_000;
+const NANOS_PER_SECOND_U64: u64 = 1_000_000_000;
 
 /// Why a row was refused, or that it was accepted.
 ///
@@ -627,7 +628,7 @@ fn mcx_close_secs_for_ist_day_cold(ist_day: u32) -> u32 {
         .and_then(chrono::NaiveDate::from_num_days_from_ce_opt)
         .map_or(MCX_CLOSE_WINTER_SECS_OF_DAY_IST, mcx_close_secs_of_day_ist);
     MCX_CLOSE_DAY_CACHE.store(
-        (u64::from(ist_day) << 32) | u64::from(close),
+        (u64::from(ist_day) << 32) + u64::from(close),
         Ordering::Relaxed,
     );
     close
@@ -668,20 +669,20 @@ pub fn nanos_in_session_window_for_segment(ist_nanos: i64, segment: u8) -> bool 
     if segment != EXCHANGE_SEGMENT_MCX_COMM {
         return nanos_in_session_window(ist_nanos);
     }
-    if ist_nanos < 0 {
-        return false;
-    }
-    let day_secs = i64::from(SECONDS_PER_DAY);
-    let total_secs = ist_nanos / NANOS_PER_SECOND;
-    let Ok(ist_day) = u32::try_from(total_secs / day_secs) else {
+    let Ok(ist_nanos_u64) = u64::try_from(ist_nanos) else {
         return false;
     };
+    let day_secs = u64::from(SECONDS_PER_DAY);
+    let total_secs = ist_nanos_u64 / NANOS_PER_SECOND_U64;
+    // APPROVED: for any non-negative i64 nanos, (nanos / 1e9) / 86_400 <= 106_751 << u32::MAX.
+    #[allow(clippy::cast_possible_truncation)]
+    let ist_day = (total_secs / day_secs) as u32;
     let secs_of_day = total_secs % day_secs;
     let persist_end =
-        i64::from(mcx_close_secs_for_ist_day(ist_day)) + i64::from(MCX_ARRIVAL_GRACE_SECS);
+        u64::from(mcx_close_secs_for_ist_day(ist_day)) + u64::from(MCX_ARRIVAL_GRACE_SECS);
     // APPROVED: explicit comparison avoids `.contains()` O(1) scanner false positive.
     #[allow(clippy::manual_range_contains)]
-    let in_window = secs_of_day >= i64::from(MCX_OPEN_SECS_OF_DAY_IST) && secs_of_day < persist_end;
+    let in_window = secs_of_day >= u64::from(MCX_OPEN_SECS_OF_DAY_IST) && secs_of_day < persist_end;
     in_window
 }
 
@@ -711,36 +712,36 @@ pub fn check_persist_window_for_segment(
     if segment != EXCHANGE_SEGMENT_MCX_COMM {
         return verdict(ts_ist_nanos, Some(received_at_ist_nanos));
     }
-    if ts_ist_nanos < 0 {
-        return WindowVerdict::TsOutOfWindow;
-    }
-    let day_secs = i64::from(SECONDS_PER_DAY);
-    let ts_total_secs = ts_ist_nanos / NANOS_PER_SECOND;
-    let Ok(ts_day) = u32::try_from(ts_total_secs / day_secs) else {
+    let Ok(ts_nanos_u64) = u64::try_from(ts_ist_nanos) else {
         return WindowVerdict::TsOutOfWindow;
     };
+    let day_secs = u64::from(SECONDS_PER_DAY);
+    let ts_total_secs = ts_nanos_u64 / NANOS_PER_SECOND_U64;
+    // APPROVED: for any non-negative i64 nanos, (nanos / 1e9) / 86_400 <= 106_751 << u32::MAX.
+    #[allow(clippy::cast_possible_truncation)]
+    let ts_day = (ts_total_secs / day_secs) as u32;
     let ts_secs = ts_total_secs % day_secs;
     let persist_end =
-        i64::from(mcx_close_secs_for_ist_day(ts_day)) + i64::from(MCX_ARRIVAL_GRACE_SECS);
-    if ts_secs < i64::from(MCX_OPEN_SECS_OF_DAY_IST) || ts_secs >= persist_end {
+        u64::from(mcx_close_secs_for_ist_day(ts_day)) + u64::from(MCX_ARRIVAL_GRACE_SECS);
+    if ts_secs < u64::from(MCX_OPEN_SECS_OF_DAY_IST) || ts_secs >= persist_end {
         return WindowVerdict::TsOutOfWindow;
     }
-    if received_at_ist_nanos < 0 {
-        return WindowVerdict::ReceivedAtOutOfWindow;
-    }
-    let rx_total_secs = received_at_ist_nanos / NANOS_PER_SECOND;
-    let Ok(rx_day) = u32::try_from(rx_total_secs / day_secs) else {
+    let Ok(rx_nanos_u64) = u64::try_from(received_at_ist_nanos) else {
         return WindowVerdict::ReceivedAtOutOfWindow;
     };
+    let rx_total_secs = rx_nanos_u64 / NANOS_PER_SECOND_U64;
+    // APPROVED: for any non-negative i64 nanos, (nanos / 1e9) / 86_400 <= 106_751 << u32::MAX.
+    #[allow(clippy::cast_possible_truncation)]
+    let rx_day = (rx_total_secs / day_secs) as u32;
     let rx_secs = rx_total_secs % day_secs;
-    let rx_end = persist_end + i64::from(ARRIVAL_GRACE_TAIL_SECS);
+    let rx_end = persist_end + u64::from(ARRIVAL_GRACE_TAIL_SECS);
     if rx_day == ts_day {
-        if rx_secs < i64::from(MCX_OPEN_SECS_OF_DAY_IST) || rx_secs >= rx_end {
+        if rx_secs < u64::from(MCX_OPEN_SECS_OF_DAY_IST) || rx_secs >= rx_end {
             return WindowVerdict::ReceivedAtOutOfWindow;
         }
         return WindowVerdict::InWindow;
     }
-    if rx_end > day_secs && ts_day.checked_add(1) == Some(rx_day) && rx_secs < rx_end - day_secs {
+    if ts_day.checked_add(1) == Some(rx_day) && rx_secs < rx_end.saturating_sub(day_secs) {
         return WindowVerdict::InWindow;
     }
     WindowVerdict::ReceivedAtOutOfWindow
@@ -1926,8 +1927,13 @@ mod tests {
         assert_eq!(mcx_close_secs_of_day_ist(winter), 86_100);
     }
 
+    static MCX_CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn test_mcx_close_secs_for_ist_day() {
+        let _cache_guard = MCX_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let day_num = |y, m, d| -> u32 {
             let ts = chrono::NaiveDate::from_ymd_opt(y, m, d)
                 .expect("date")
@@ -2004,6 +2010,9 @@ mod tests {
 
     #[test]
     fn test_nanos_in_session_window_for_segment() {
+        let _cache_guard = MCX_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Non-MCX delegates identically to nanos_in_session_window ([09:00, 15:45)).
         let nse_eq = crate::constants::EXCHANGE_SEGMENT_NSE_EQ;
         assert!(nanos_in_session_window_for_segment(
@@ -2059,6 +2068,9 @@ mod tests {
 
     #[test]
     fn test_check_persist_window_for_segment() {
+        let _cache_guard = MCX_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let nse_fno = crate::constants::EXCHANGE_SEGMENT_NSE_FNO;
         // Non-MCX delegates to verdict(ts, Some(rx)).
         let t_ok = ist_nanos_ymd_hms(2026, 6, 15, 10, 0, 0);
@@ -2149,6 +2161,123 @@ mod tests {
         );
         assert_eq!(
             check_persist_window_for_segment(w_ts_in, -1, EXCHANGE_SEGMENT_MCX_COMM),
+            WindowVerdict::ReceivedAtOutOfWindow
+        );
+    }
+
+    #[test]
+    fn test_wave48_mcx_cache_packing_and_segment_boundaries() {
+        struct ResetMcxCache;
+        impl Drop for ResetMcxCache {
+            fn drop(&mut self) {
+                MCX_CLOSE_DAY_CACHE.store(0, Ordering::Relaxed);
+            }
+        }
+        let _cache_guard = MCX_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reset = ResetMcxCache;
+
+        // 1. Directly inspect MCX_CLOSE_DAY_CACHE bit-packing after cold population
+        //    (kills `<< -> >>` and `+ -> - / *` in mcx_close_secs_for_ist_day_cold).
+        let day_num = |y, m, d| -> u32 {
+            let ts = chrono::NaiveDate::from_ymd_opt(y, m, d)
+                .expect("date")
+                .and_hms_opt(0, 0, 0)
+                .expect("midnight")
+                .and_utc()
+                .timestamp();
+            u32::try_from(ts / i64::from(SECONDS_PER_DAY)).expect("ist day")
+        };
+        let summer_day = day_num(2026, 6, 15);
+        let winter_day = day_num(2026, 12, 15);
+        MCX_CLOSE_DAY_CACHE.store(0, Ordering::Relaxed);
+        assert_eq!(
+            mcx_close_secs_for_ist_day(summer_day),
+            MCX_CLOSE_SUMMER_SECS_OF_DAY_IST
+        );
+        assert_eq!(
+            MCX_CLOSE_DAY_CACHE.load(Ordering::Relaxed),
+            (u64::from(summer_day) << 32) | u64::from(MCX_CLOSE_SUMMER_SECS_OF_DAY_IST)
+        );
+        assert_eq!(
+            mcx_close_secs_for_ist_day(winter_day),
+            MCX_CLOSE_WINTER_SECS_OF_DAY_IST
+        );
+        assert_eq!(
+            MCX_CLOSE_DAY_CACHE.load(Ordering::Relaxed),
+            (u64::from(winter_day) << 32) | u64::from(MCX_CLOSE_WINTER_SECS_OF_DAY_IST)
+        );
+
+        // 2. Pre-seed a sentinel value for a synthetic day; cache hit must return sentinel
+        //    (kills `>> -> <<` and `& -> |/^` in mcx_close_secs_for_ist_day).
+        const SENTINEL_DAY: u32 = 999_999;
+        const SENTINEL_CLOSE: u32 = 77_777;
+        MCX_CLOSE_DAY_CACHE.store(
+            (u64::from(SENTINEL_DAY) << 32) | u64::from(SENTINEL_CLOSE),
+            Ordering::Relaxed,
+        );
+        assert_eq!(mcx_close_secs_for_ist_day(SENTINEL_DAY), SENTINEL_CLOSE);
+
+        // Empty cache (0) must NOT return 0 on epoch day 0.
+        MCX_CLOSE_DAY_CACHE.store(0, Ordering::Relaxed);
+        assert_eq!(
+            mcx_close_secs_for_ist_day(0),
+            MCX_CLOSE_WINTER_SECS_OF_DAY_IST
+        );
+
+        // 3. Exact boundary assertions for nanos_in_session_window_for_segment
+        //    and check_persist_window_for_segment (kills `< -> <= / ==` on MCX open
+        //    for both ts_secs and rx_secs, zero/negative stamps, and summer D+1 midnight).
+        assert!(!nanos_in_session_window_for_segment(
+            0,
+            EXCHANGE_SEGMENT_MCX_COMM
+        ));
+        assert!(!nanos_in_session_window_for_segment(
+            i64::MIN,
+            EXCHANGE_SEGMENT_MCX_COMM
+        ));
+
+        let mcx_open = ist_nanos_ymd_hms(2026, 6, 15, 9, 0, 0);
+        let mcx_before_open = ist_nanos_ymd_hms(2026, 6, 15, 8, 59, 59);
+        let mcx_summer_d1_midnight = ist_nanos_ymd_hms(2026, 6, 16, 0, 0, 0);
+        let mcx_summer_late_ts = ist_nanos_ymd_hms(2026, 6, 15, 23, 33, 59);
+
+        // Exact 09:00:00 ts AND exact 09:00:00 rx -> InWindow (kills ts_secs `< -> <=` and rx_secs `< -> <=`).
+        assert!(row_is_in_an_open_window(mcx_open));
+        assert_eq!(
+            check_persist_window_for_segment(mcx_open, mcx_open, EXCHANGE_SEGMENT_MCX_COMM),
+            WindowVerdict::InWindow
+        );
+        // Valid 09:00:00 ts with pre-open 08:59:59 rx -> ReceivedAtOutOfWindow (kills rx_secs `< -> ==`).
+        assert_eq!(
+            check_persist_window_for_segment(mcx_open, mcx_before_open, EXCHANGE_SEGMENT_MCX_COMM),
+            WindowVerdict::ReceivedAtOutOfWindow
+        );
+        // Zero and i64::MIN timestamps fail closed for both ts and rx.
+        assert_eq!(
+            check_persist_window_for_segment(0, mcx_open, EXCHANGE_SEGMENT_MCX_COMM),
+            WindowVerdict::TsOutOfWindow
+        );
+        assert_eq!(
+            check_persist_window_for_segment(i64::MIN, mcx_open, EXCHANGE_SEGMENT_MCX_COMM),
+            WindowVerdict::TsOutOfWindow
+        );
+        assert_eq!(
+            check_persist_window_for_segment(mcx_open, 0, EXCHANGE_SEGMENT_MCX_COMM),
+            WindowVerdict::ReceivedAtOutOfWindow
+        );
+        assert_eq!(
+            check_persist_window_for_segment(mcx_open, i64::MIN, EXCHANGE_SEGMENT_MCX_COMM),
+            WindowVerdict::ReceivedAtOutOfWindow
+        );
+        // Summer D+1 exact 00:00:00 has zero spillover -> ReceivedAtOutOfWindow.
+        assert_eq!(
+            check_persist_window_for_segment(
+                mcx_summer_late_ts,
+                mcx_summer_d1_midnight,
+                EXCHANGE_SEGMENT_MCX_COMM
+            ),
             WindowVerdict::ReceivedAtOutOfWindow
         );
     }

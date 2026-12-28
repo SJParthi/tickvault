@@ -303,8 +303,9 @@ pub fn build_cas_subscription_messages(
     for instrument in instruments {
         validate_cas_segment_str(&instrument.exchange_segment)?;
     }
+    let deduped = dedup_instruments(instruments);
     Ok(build_batched(
-        instruments,
+        &deduped,
         tickvault_common::constants::FEED_REQUEST_CAS,
         batch_size,
     ))
@@ -312,14 +313,16 @@ pub fn build_cas_subscription_messages(
 
 /// Builds batched MainFeed CAS unsubscribe messages (RequestCode `24`).
 ///
-/// Mirror of [`build_cas_subscription_messages`]: does not refuse unknown
-/// segments so a cleanup unsubscribe can never strand an instrument on the wire.
+/// Mirror of [`build_cas_subscription_messages`]: composite-deduped on
+/// `(exchange_segment, security_id)` and does not refuse unknown segments so a
+/// cleanup unsubscribe can never strand an instrument on the wire.
 pub fn build_cas_unsubscription_messages(
     instruments: &[InstrumentSubscription],
     batch_size: usize,
 ) -> Vec<String> {
+    let deduped = dedup_instruments(instruments);
     build_batched(
-        instruments,
+        &deduped,
         tickvault_common::constants::FEED_UNSUBSCRIBE_CAS,
         batch_size,
     )
@@ -1015,5 +1018,67 @@ mod tests {
         let unsubs = build_cas_unsubscription_messages(&[eq, idx], 100);
         assert_eq!(unsubs.len(), 1);
         assert!(unsubs[0].contains("\"RequestCode\":24"));
+    }
+
+    #[test]
+    fn test_wave48_cas_builders_enforce_composite_dedup_preserving_cross_segment_ids() {
+        let idx_27 = InstrumentSubscription::new(ExchangeSegment::IdxI, 27);
+        let eq_27 = InstrumentSubscription::new(ExchangeSegment::NseEquity, 27);
+        let eq_1333 = InstrumentSubscription::new(ExchangeSegment::NseEquity, 1333);
+        let inputs = vec![
+            idx_27.clone(),
+            eq_27.clone(),
+            idx_27.clone(), // exact duplicate — must be dropped
+            eq_1333.clone(),
+            eq_27.clone(), // exact duplicate — must be dropped
+        ];
+
+        // Subscribe (RequestCode 23): keeps both IDX_I:27 and NSE_EQ:27 in first-seen
+        // order while stripping exact (exchange_segment, security_id) repeats.
+        let sub_msgs = build_cas_subscription_messages(&inputs, 100)
+            .expect("NSE_EQ and IDX_I are CAS-eligible");
+        assert_eq!(sub_msgs.len(), 1);
+        let parsed: serde_json::Value = serde_json::from_str(&sub_msgs[0]).unwrap();
+        assert_eq!(parsed["RequestCode"], 23);
+        assert_eq!(parsed["InstrumentCount"], 3);
+        let list = parsed["InstrumentList"].as_array().unwrap();
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0]["ExchangeSegment"], "IDX_I");
+        assert_eq!(list[0]["SecurityId"], "27");
+        assert_eq!(list[1]["ExchangeSegment"], "NSE_EQ");
+        assert_eq!(list[1]["SecurityId"], "27");
+        assert_eq!(list[2]["ExchangeSegment"], "NSE_EQ");
+        assert_eq!(list[2]["SecurityId"], "1333");
+
+        // Segment validation still fails closed on any non-CAS segment even after duplicates.
+        let with_fno = vec![
+            idx_27.clone(),
+            idx_27.clone(),
+            InstrumentSubscription::new(ExchangeSegment::NseFno, 50_000),
+        ];
+        assert!(build_cas_subscription_messages(&with_fno, 100).is_err());
+
+        // Empty list returns zero messages.
+        assert!(
+            build_cas_subscription_messages(&[], 100)
+                .expect("empty list is valid")
+                .is_empty()
+        );
+        assert!(build_cas_unsubscription_messages(&[], 100).is_empty());
+
+        // Unsubscribe (RequestCode 24): mirrors composite dedup in first-seen order.
+        let unsub_msgs = build_cas_unsubscription_messages(&inputs, 100);
+        assert_eq!(unsub_msgs.len(), 1);
+        let unsub_parsed: serde_json::Value = serde_json::from_str(&unsub_msgs[0]).unwrap();
+        assert_eq!(unsub_parsed["RequestCode"], 24);
+        assert_eq!(unsub_parsed["InstrumentCount"], 3);
+        let unsub_list = unsub_parsed["InstrumentList"].as_array().unwrap();
+        assert_eq!(unsub_list.len(), 3);
+        assert_eq!(unsub_list[0]["ExchangeSegment"], "IDX_I");
+        assert_eq!(unsub_list[0]["SecurityId"], "27");
+        assert_eq!(unsub_list[1]["ExchangeSegment"], "NSE_EQ");
+        assert_eq!(unsub_list[1]["SecurityId"], "27");
+        assert_eq!(unsub_list[2]["ExchangeSegment"], "NSE_EQ");
+        assert_eq!(unsub_list[2]["SecurityId"], "1333");
     }
 }

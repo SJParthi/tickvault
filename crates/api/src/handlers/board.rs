@@ -186,13 +186,24 @@ fn parse_vmrss_kib(status_text: &str) -> Option<u64> {
     })
 }
 
-/// Today's IST midnight as a QuestDB timestamp literal. The `ts` columns
-/// store IST wall-clock instants, so comparing against the IST calendar-day
-/// midnight literal gives exact "today (IST)" counts.
+/// Session day's IST midnight as a QuestDB timestamp literal for `utc_now`.
+/// Uses [`tickvault_common::session_window::archive_session_day`] so the
+/// `00:00–00:35` IST post-MCX closeout (and pre-08:00 rollover) keeps reading
+/// the ending session day instead of zeroing out board counters at midnight.
+fn ist_session_midnight_literal_at(utc_now: chrono::DateTime<chrono::Utc>) -> String {
+    use chrono::Timelike;
+    let ist_now =
+        utc_now + chrono::Duration::nanoseconds(tickvault_common::constants::IST_UTC_OFFSET_NANOS);
+    let session_day = tickvault_common::session_window::archive_session_day(
+        ist_now.date_naive(),
+        ist_now.num_seconds_from_midnight(),
+    );
+    format!("{}T00:00:00.000000Z", session_day.format("%Y-%m-%d"))
+}
+
+/// Active session day's IST midnight as a QuestDB timestamp literal.
 fn ist_today_midnight_literal() -> String {
-    let ist_now = chrono::Utc::now()
-        + chrono::Duration::nanoseconds(tickvault_common::constants::IST_UTC_OFFSET_NANOS);
-    format!("{}T00:00:00.000000Z", ist_now.format("%Y-%m-%d"))
+    ist_session_midnight_literal_at(chrono::Utc::now())
 }
 
 #[cfg(test)]
@@ -498,6 +509,35 @@ mod tests {
             4 | 7 => *b == b'-',
             _ => b.is_ascii_digit(),
         }));
+    }
+
+    #[test]
+    fn test_wave48_board_ist_session_midnight_uses_archive_session_day() {
+        use chrono::TimeZone;
+        // 2026-12-29 00:15 IST (= 2026-12-28 18:45 UTC): post-MCX closeout keeps 2026-12-28.
+        let closeout = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 28, 18, 45, 0)
+            .unwrap();
+        assert_eq!(
+            ist_session_midnight_literal_at(closeout),
+            "2026-12-28T00:00:00.000000Z"
+        );
+        // 2026-12-29 07:59:59 IST (= 2026-12-29 02:29:59 UTC): still 2026-12-28.
+        let before_roll = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 29, 2, 29, 59)
+            .unwrap();
+        assert_eq!(
+            ist_session_midnight_literal_at(before_roll),
+            "2026-12-28T00:00:00.000000Z"
+        );
+        // 2026-12-29 08:00:00 IST (= 2026-12-29 02:30:00 UTC): flips to 2026-12-29.
+        let at_roll = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 29, 2, 30, 0)
+            .unwrap();
+        assert_eq!(
+            ist_session_midnight_literal_at(at_roll),
+            "2026-12-29T00:00:00.000000Z"
+        );
     }
 
     #[test]

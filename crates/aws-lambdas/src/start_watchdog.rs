@@ -20,7 +20,7 @@
 //! * mode="curfew_check" hourly — stop a forgotten out-of-hours box unless
 //!   a keep-alive override / launch grace applies (operator directive
 //!   2026-07-03: "manual human error is not acceptable").
-//! * mode="address_check" every 5 minutes, weekdays 08:31–19:26 IST — the
+//! * mode="address_check" every 5 minutes, weekdays 08:31–00:26 IST — the
 //!   kept fixed address goes back on the server when Dhan does not take the
 //!   random one (`address_check`, owner Quote 68 step 3). Handled in
 //!   [`handle`], outside [`run_watchdog`]; it also runs after `muhurat_check`.
@@ -614,11 +614,30 @@ pub async fn try_self_stop<E: Ec2Api>(ec2: &E, instance_id: &str) -> bool {
     }
 }
 
+/// Per-call timeout (seconds) for best-effort optional SSM reads so a slow or
+/// degraded SSM endpoint cannot consume the Lambda execution budget and SIGKILL
+/// the EC2 stop or SNS alert path.
+pub const AWS_OPTIONAL_SSM_TIMEOUT_SECS: u64 = 5;
+
+async fn get_optional_ssm_parameter<S: SsmApi>(ssm: &S, param: &str) -> Result<String, String> {
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(AWS_OPTIONAL_SSM_TIMEOUT_SECS),
+        ssm.get_parameter(param),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(format!(
+            "SSM get_parameter({param}) timed out after {AWS_OPTIONAL_SSM_TIMEOUT_SECS}s"
+        )),
+    }
+}
+
 /// Legacy `_read_keep_alive_until` — None = no (usable) override. Never
 /// raises; fail-open here would silently disable budget protection, so any
 /// failure is treated as "no override" (the guard stays armed).
 pub async fn read_keep_alive_until<S: SsmApi>(ssm: &S, param: &str) -> Option<DateTime<Utc>> {
-    match ssm.get_parameter(param).await {
+    match get_optional_ssm_parameter(ssm, param).await {
         Ok(raw) => {
             let parsed = parse_keep_alive_timestamp(&raw);
             if parsed.is_none() && !raw.trim().is_empty() {
@@ -641,7 +660,7 @@ pub async fn holiday_stop_is_today<S: SsmApi>(
     param: &str,
     now_utc: DateTime<Utc>,
 ) -> bool {
-    match ssm.get_parameter(param).await {
+    match get_optional_ssm_parameter(ssm, param).await {
         Ok(raw) => raw.trim() == crate::time::today_ist_string(now_utc),
         Err(exc) => {
             info!(error = %exc, "holiday-stop marker unavailable — treating as trading day");
@@ -659,7 +678,7 @@ pub async fn budget_stop_is_this_month<S: SsmApi>(
     param: &str,
     now_utc: DateTime<Utc>,
 ) -> bool {
-    let raw = match ssm.get_parameter(param).await {
+    let raw = match get_optional_ssm_parameter(ssm, param).await {
         Ok(raw) => Some(raw),
         Err(exc) => {
             info!(error = %exc, "budget-stop latch unavailable — treating as not latched");
@@ -679,7 +698,7 @@ pub async fn owner_stop_holds<E: Ec2Api, S: SsmApi>(
     env: &WatchdogEnv,
     now_utc: DateTime<Utc>,
 ) -> bool {
-    let raw = match ssm.get_parameter(&env.owner_stop_param).await {
+    let raw = match get_optional_ssm_parameter(ssm, &env.owner_stop_param).await {
         Ok(raw) => Some(raw),
         Err(exc) => {
             info!(error = %exc, "stopped-by-owner note unavailable — treating as not stopped");
@@ -703,7 +722,7 @@ pub async fn read_drain_hold<S: SsmApi>(
     param: &str,
     now_utc: DateTime<Utc>,
 ) -> crate::drain_hold::DrainHold {
-    let raw = match ssm.get_parameter(param).await {
+    let raw = match get_optional_ssm_parameter(ssm, param).await {
         Ok(raw) => Some(raw),
         Err(exc) => {
             info!(error = %exc, "drain hold unavailable — treating as no hold");
@@ -721,7 +740,7 @@ async fn read_drain_hold_with_earliest<S: SsmApi>(
     now_utc: DateTime<Utc>,
     earliest_ist_secs: u32,
 ) -> crate::drain_hold::DrainHold {
-    let raw = match ssm.get_parameter(param).await {
+    let raw = match get_optional_ssm_parameter(ssm, param).await {
         Ok(raw) => Some(raw),
         Err(exc) => {
             info!(error = %exc, "drain hold unavailable — treating as no hold");
@@ -1055,8 +1074,9 @@ If you do NOT get a 'tickvault started' message by 8:40 AM, the \
             info!(state = %state, "daily_stop — instance not running; nothing to do");
             return Ok(json!({"mode": "daily_stop", "state": state, "stopped": false}));
         }
+        let earliest = crate::drain_hold::earliest_ist_secs_for(now, &env.muhurat_sessions);
         if let crate::drain_hold::DrainHold::Active { until_unix } =
-            read_drain_hold(ssm, &env.drain_hold_param, now).await
+            read_drain_hold_with_earliest(ssm, &env.drain_hold_param, now, earliest).await
         {
             info!(
                 until_unix,
@@ -1117,8 +1137,11 @@ If you do NOT get a 'tickvault started' message by 8:40 AM, the \
         }
         // Operator Quote 31 (2026-10-21): read the drain hold before any
         // stop or page. A fresh hold means the 00:35 stop was deliberately
-        // skipped while the day's data drains — silent.
-        let drain_hold = read_drain_hold(ssm, &env.drain_hold_param, now).await;
+        // skipped while the day's data drains — silent. Use the Muhurat-aware
+        // earliest floor so a weekday Muhurat drain hold is honoured too.
+        let earliest = crate::drain_hold::earliest_ist_secs_for(now, &env.muhurat_sessions);
+        let drain_hold =
+            read_drain_hold_with_earliest(ssm, &env.drain_hold_param, now, earliest).await;
         if let crate::drain_hold::DrainHold::Active { until_unix } = drain_hold {
             info!(
                 until_unix,
@@ -4407,6 +4430,112 @@ mod tests {
         assert!(
             sns.published.borrow().is_empty(),
             "manual start on NSE weekday holiday must never page"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_wave48_weekday_muhurat_daily_stop_and_stop_check_honor_drain_hold() {
+        // Wednesday 2026-10-21 has an evening Muhurat session 18:00-19:15 IST.
+        // A drain hold written at 19:30 IST (14:00 UTC) and released at 19:30 IST
+        // falls inside [16:25, 07:30) IST for Muhurat and within the 8h recent window
+        // at 00:50 IST the next morning (19:20 UTC on 2026-10-21).
+        let mut env = test_env();
+        env.muhurat_sessions = "2026-10-21@18:00-19:15".to_string();
+
+        // 1. daily_stop at 20:30 IST (15:00 UTC, after 20:15 box_stop) with an active
+        //    drain hold: must honor the Muhurat 16:25 IST earliest floor and skip stop.
+        let now_daily = utc(2026, 10, 21, 15, 0);
+        let active_hold = json!({
+            "v": 1,
+            "state": "holding",
+            "written_unix": (now_daily - Duration::minutes(5)).timestamp(),
+            "until_unix": (now_daily + Duration::minutes(20)).timestamp(),
+            "left": "muhurat wal drain"
+        })
+        .to_string();
+        let ssm_active =
+            FakeSsm::empty().set(crate::drain_hold::DEFAULT_DRAIN_HOLD_PARAM, &active_hold);
+        let ec2_daily = FakeEc2::new(Some("running")).launch(utc(2026, 10, 21, 12, 0));
+        let sns_daily = FakeSns::default();
+        let out_daily = run_watchdog(
+            &json!({"mode": "daily_stop"}),
+            &env,
+            &ec2_daily,
+            &ssm_active,
+            &sns_daily,
+            now_daily,
+        )
+        .await
+        .expect("daily_stop ok");
+        assert_eq!(out_daily["skipped"], json!("drain_hold"), "{out_daily}");
+        assert!(ec2_daily.stop_calls.borrow().is_empty());
+
+        // 2. stop_check at 00:50 IST Thu (19:20 UTC Wed) after a weekday Muhurat
+        //    drain hold released at 19:30 IST (14:00 UTC): must recognize RecentlyHeld
+        //    via earliest_ist_secs_for and self-stop SILENTLY (zero false page!).
+        let now_check = utc(2026, 10, 21, 19, 20);
+        let released_at = utc(2026, 10, 21, 14, 0);
+        let released_hold = json!({
+            "v": 1,
+            "state": "released",
+            "written_unix": released_at.timestamp(),
+            "until_unix": released_at.timestamp(),
+            "left": ""
+        })
+        .to_string();
+        let ssm_released =
+            FakeSsm::empty().set(crate::drain_hold::DEFAULT_DRAIN_HOLD_PARAM, &released_hold);
+        let ec2_check = FakeEc2::new(Some("running")).launch(utc(2026, 10, 21, 12, 0));
+        let sns_check = FakeSns::default();
+        let out_check = run_watchdog(
+            &json!({"mode": "stop_check"}),
+            &env,
+            &ec2_check,
+            &ssm_released,
+            &sns_check,
+            now_check,
+        )
+        .await
+        .expect("stop_check ok");
+        assert_eq!(out_check["self_stopped"], json!(true), "{out_check}");
+        assert_eq!(out_check["alerted"], json!(false), "{out_check}");
+        assert_eq!(ec2_check.stop_calls.borrow().len(), 1);
+        assert!(
+            sns_check.published.borrow().is_empty(),
+            "weekday Muhurat drain hold must silence stop_check without a false page"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_wave48_stalled_ssm_times_out_at_5s_without_blocking_daily_stop() {
+        struct HangingSsm;
+        impl SsmApi for HangingSsm {
+            async fn get_parameter(&self, _name: &str) -> Result<String, String> {
+                std::future::pending::<Result<String, String>>().await
+            }
+        }
+
+        // daily_stop reads drain_hold + keep_alive; both hang forever on HangingSsm,
+        // yet each must time out at AWS_OPTIONAL_SSM_TIMEOUT_SECS (5s) so EC2 stop runs.
+        let now = utc(2026, 6, 10, 19, 5); // 00:35 IST
+        let ec2 = FakeEc2::new(Some("running")).launch(utc(2026, 6, 10, 3, 1));
+        let sns = FakeSns::default();
+        let started = tokio::time::Instant::now();
+        let out = run_watchdog(
+            &json!({"mode": "daily_stop"}),
+            &test_env(),
+            &ec2,
+            &HangingSsm,
+            &sns,
+            now,
+        )
+        .await
+        .expect("daily_stop finishes despite hanging SSM");
+        assert_eq!(out["stopped"], json!(true), "{out}");
+        assert_eq!(ec2.stop_calls.borrow().len(), 1);
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(AWS_OPTIONAL_SSM_TIMEOUT_SECS),
+            "timeout must trigger at AWS_OPTIONAL_SSM_TIMEOUT_SECS"
         );
     }
 }

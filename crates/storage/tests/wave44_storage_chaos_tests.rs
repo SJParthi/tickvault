@@ -407,7 +407,7 @@ fn test_upload_window_open_on_muhurat_and_holidays() {
     let mon_muhurat = NaiveDate::from_ymd_opt(2026, 11, 9).unwrap();
     let sun_unpub = NaiveDate::from_ymd_opt(2026, 11, 15).unwrap();
 
-    // Regular Monday: closed 09:00..15:45, open outside.
+    // Regular Monday (2026-09-21, US DST summer): closed 09:00..23:34 IST (Choice B MCX), open outside.
     assert!(upload_window_open_on(
         Some(&cal),
         utc_secs_for_ist(regular_mon, 8 * 3600 + 59 * 60)
@@ -416,9 +416,13 @@ fn test_upload_window_open_on_muhurat_and_holidays() {
         Some(&cal),
         utc_secs_for_ist(regular_mon, 10 * 3600)
     ));
-    assert!(upload_window_open_on(
+    assert!(!upload_window_open_on(
         Some(&cal),
         utc_secs_for_ist(regular_mon, 15 * 3600 + 45 * 60)
+    ));
+    assert!(upload_window_open_on(
+        Some(&cal),
+        utc_secs_for_ist(regular_mon, 23 * 3600 + 34 * 60)
     ));
 
     // Holiday & normal weekend: open all day!
@@ -459,18 +463,22 @@ fn test_upload_window_open_on_muhurat_and_holidays() {
         utc_secs_for_ist(sun_muhurat, 19 * 3600 + 15 * 60)
     ));
 
-    // Weekday + evening Muhurat (18:15-19:15): closed at 10:00 AND 18:30, open at 16:30.
+    // Weekday + evening Muhurat (2026-11-09 winter): closed across Choice B MCX 09:00..23:59, open at 23:59.
     assert!(!upload_window_open_on(
         Some(&cal),
         utc_secs_for_ist(mon_muhurat, 10 * 3600)
     ));
-    assert!(upload_window_open_on(
+    assert!(!upload_window_open_on(
         Some(&cal),
         utc_secs_for_ist(mon_muhurat, 16 * 3600 + 30 * 60)
     ));
     assert!(!upload_window_open_on(
         Some(&cal),
         utc_secs_for_ist(mon_muhurat, 18 * 3600 + 30 * 60)
+    ));
+    assert!(upload_window_open_on(
+        Some(&cal),
+        utc_secs_for_ist(mon_muhurat, 23 * 3600 + 59 * 60)
     ));
 
     // Unpublished Sunday Muhurat: closed during default Muhurat persist window.
@@ -502,7 +510,7 @@ fn test_replay_quiesce_wait_on_muhurat_and_holidays() {
         replay_quiesce_wait_on(Some(&cal), regular_mon, 86_400),
         Some(WRITER_QUIESCE_WAIT)
     );
-    // Regular Monday: None inside [09:00, 15:45), Some outside.
+    // Regular Monday (summer): None inside [09:00, 23:34), Some at 23:34.
     assert_eq!(
         replay_quiesce_wait_on(
             Some(&cal),
@@ -517,6 +525,10 @@ fn test_replay_quiesce_wait_on_muhurat_and_holidays() {
             regular_mon,
             u64::from(TICK_PERSIST_END_SECS_OF_DAY_IST)
         ),
+        None
+    );
+    assert_eq!(
+        replay_quiesce_wait_on(Some(&cal), regular_mon, 23 * 3600 + 34 * 60),
         Some(WRITER_QUIESCE_WAIT)
     );
     // Holiday: Some(WRITER_QUIESCE_WAIT) even at 10:00 IST.
@@ -546,18 +558,22 @@ fn test_replay_quiesce_wait_on_muhurat_and_holidays() {
         replay_quiesce_wait_on(Some(&cal), sun_muhurat, 18 * 3600 + 30 * 60),
         None
     );
-    // Weekday + evening Muhurat: None at 10:00 AND 18:30, Some at 16:30.
+    // Weekday + evening Muhurat (winter): None across [09:00, 23:59), Some at 23:59.
     assert_eq!(
         replay_quiesce_wait_on(Some(&cal), mon_muhurat, 10 * 3600),
         None
     );
     assert_eq!(
         replay_quiesce_wait_on(Some(&cal), mon_muhurat, 16 * 3600 + 30 * 60),
-        Some(WRITER_QUIESCE_WAIT)
+        None
     );
     assert_eq!(
         replay_quiesce_wait_on(Some(&cal), mon_muhurat, 18 * 3600 + 30 * 60),
         None
+    );
+    assert_eq!(
+        replay_quiesce_wait_on(Some(&cal), mon_muhurat, 23 * 3600 + 59 * 60),
+        Some(WRITER_QUIESCE_WAIT)
     );
 }
 

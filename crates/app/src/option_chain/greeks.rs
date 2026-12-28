@@ -131,6 +131,36 @@ pub fn spot_had_stopped_for_segment(segment: u8, at: i64, traded: i64) -> bool {
     at.min(last_trading).saturating_sub(traded) > SPOT_BELONGS_SECS
 }
 
+/// Error function `erf(x)` for `|x| <= 0.46875` via W. J. Cody's (1969)
+/// rational Chebyshev approximation (shared with [`erfc_cody`] and exact ATM
+/// Black-76 pricing so `2 * N(d1) - 1` never cancels at tiny `sigma * sqrt(T)`).
+#[inline]
+fn erf_small(x: f64) -> f64 {
+    const A: [f64; 3] = [
+        3.161_123_743_870_565_6e00,
+        1.138_641_541_510_501_6e02,
+        3.774_852_376_853_02e02,
+    ];
+    const A3: f64 = 3.209_377_589_138_469_5e03;
+    const A4: f64 = 1.857_777_061_846_031_5e-1;
+    const B: [f64; 3] = [
+        2.360_129_095_234_412e01,
+        2.440_246_379_344_441_7e02,
+        1.282_616_526_077_372_3e03,
+    ];
+    const B3: f64 = 2.844_236_833_439_171e03;
+
+    let y = x.abs();
+    let ysq = if y > 1.11e-16 { y * y } else { 0.0 };
+    let mut xnum = A4 * ysq;
+    let mut xden = ysq;
+    for (&ai, &bi) in A.iter().zip(B.iter()) {
+        xnum = (xnum + ai) * ysq;
+        xden = (xden + bi) * ysq;
+    }
+    x * (xnum + A3) / (xden + B3)
+}
+
 /// Complementary error function `erfc(x)` via W. J. Cody's (1969) rational
 /// Chebyshev approximation (Math. Comp. 23(107), 631-637; ~1e-15 accuracy).
 /// Pure, O(1), no external crate dependency.
@@ -146,29 +176,7 @@ fn erfc_cody(x: f64) -> f64 {
     }
     let y = x.abs();
     if y <= 0.46875 {
-        const A: [f64; 3] = [
-            3.161_123_743_870_565_6e00,
-            1.138_641_541_510_501_6e02,
-            3.774_852_376_853_02e02,
-        ];
-        const A3: f64 = 3.209_377_589_138_469_5e03;
-        const A4: f64 = 1.857_777_061_846_031_5e-1;
-        const B: [f64; 3] = [
-            2.360_129_095_234_412e01,
-            2.440_246_379_344_441_7e02,
-            1.282_616_526_077_372_3e03,
-        ];
-        const B3: f64 = 2.844_236_833_439_171e03;
-
-        let ysq = if y > 1.11e-16 { y * y } else { 0.0 };
-        let mut xnum = A4 * ysq;
-        let mut xden = ysq;
-        for (&ai, &bi) in A.iter().zip(B.iter()) {
-            xnum = (xnum + ai) * ysq;
-            xden = (xden + bi) * ysq;
-        }
-        let erf_val = x * (xnum + A3) / (xden + B3);
-        1.0 - erf_val
+        1.0 - erf_small(x)
     } else if y <= 4.0 {
         const C: [f64; 7] = [
             5.641_884_969_886_701e-1,
@@ -267,9 +275,63 @@ fn black76_inputs_valid(
         && volatility > 0.0
 }
 
+/// Overflow-free Black-76 `(d1, d2)` via
+/// `(futures_price.ln() - strike.ln()) / sigma_sqrt_t ± 0.5 * sigma_sqrt_t`,
+/// avoiding `futures_price / strike` and `volatility * volatility` overflow
+/// on extreme ratios or volatilities (Wave 48 H4).
+#[inline]
+fn black76_d1_d2(futures_price: f64, strike: f64, sigma_sqrt_t: f64) -> Option<(f64, f64)> {
+    let base = (futures_price.ln() - strike.ln()) / sigma_sqrt_t;
+    let half = 0.5 * sigma_sqrt_t;
+    let d1 = base + half;
+    let d2 = base - half;
+    (d1.is_finite() && d2.is_finite()).then_some((d1, d2))
+}
+
+/// Shared discounted Black-76 time value (`premium - intrinsic`) computed via
+/// the OTM leg (or exact `erf_small` at `F == K`) so deep-ITM options never
+/// suffer `N(d1) = N(d2) = 1` cancellation for `d2 > 8.3` (Wave 48 H4).
+#[inline]
+fn black76_time_value_from_d1_d2(
+    futures_price: f64,
+    strike: f64,
+    disc: f64,
+    sigma_sqrt_t: f64,
+    d1: f64,
+    d2: f64,
+) -> Option<f64> {
+    let undiscounted = if futures_price == strike {
+        let z = 0.5 * sigma_sqrt_t * std::f64::consts::FRAC_1_SQRT_2;
+        let erf_z = if z <= 0.46875 {
+            erf_small(z)
+        } else {
+            1.0 - erfc_cody(z)
+        };
+        futures_price * erf_z
+    } else if futures_price > strike {
+        // Call is ITM, Put is OTM: evaluate OTM put (`-d2, -d1 < 0` in the
+        // deep-ITM tail where Cody's `erfc` retains full precision down to 1e-308).
+        strike * norm_cdf(-d2) - futures_price * norm_cdf(-d1)
+    } else {
+        // Put is ITM, Call is OTM: evaluate OTM call directly.
+        futures_price * norm_cdf(d1) - strike * norm_cdf(d2)
+    };
+    let tv = disc * undiscounted;
+    tv.is_finite().then_some(tv.max(0.0))
+}
+
+#[inline]
+fn black76_intrinsic(futures_price: f64, strike: f64, disc: f64, leg: OptionLeg) -> f64 {
+    match leg {
+        OptionLeg::Ce => disc * (futures_price - strike).max(0.0),
+        OptionLeg::Pe => disc * (strike - futures_price).max(0.0),
+    }
+}
+
 /// Black-76 option price for options on futures (cost-of-carry `b = 0`), in
-/// rupees. Returns `None` on non-positive, non-finite, or overflowing inputs.
-/// Pure, O(1).
+/// rupees, using overflow-free `(d1, d2)` and put-call parity (`intrinsic +
+/// otm_time_value`) to eliminate deep-ITM cancellation (`d2 > 8.3`).
+/// Returns `None` on non-positive, non-finite, or overflowing inputs. Pure, O(1).
 #[must_use]
 pub fn black76_price(
     futures_price: f64,
@@ -294,20 +356,21 @@ pub fn black76_price(
         return None;
     }
     let disc = (-continuous_rate * years_to_expiry).exp();
-    let d1 = ((futures_price / strike).ln() + 0.5 * volatility * volatility * years_to_expiry)
-        / sigma_sqrt_t;
-    let d2 = d1 - sigma_sqrt_t;
-    let price = match leg {
-        OptionLeg::Ce => disc * (futures_price * norm_cdf(d1) - strike * norm_cdf(d2)),
-        OptionLeg::Pe => disc * (strike * norm_cdf(-d2) - futures_price * norm_cdf(-d1)),
-    };
+    if !disc.is_finite() || disc <= 0.0 {
+        return None;
+    }
+    let (d1, d2) = black76_d1_d2(futures_price, strike, sigma_sqrt_t)?;
+    let tv = black76_time_value_from_d1_d2(futures_price, strike, disc, sigma_sqrt_t, d1, d2)?;
+    let price = black76_intrinsic(futures_price, strike, disc, leg) + tv;
     price.is_finite().then_some(price.max(0.0))
 }
 
-/// Black-76 implied volatility solver for options on futures (`b = 0`), via
-/// safeguarded Newton-Raphson with bisection fallback over
-/// `[1e-6, 20.0]` (bounded at 75 iterations). Returns `None` when the quoted
-/// premium violates no-arbitrage bounds or inputs are invalid. Pure.
+/// Black-76 implied volatility solver for options on futures (`b = 0`), solving
+/// directly against `time_value = premium - intrinsic` via `rtsafe` safeguarded
+/// Newton-Raphson with step-halving bisection over `[1e-6, 20.0]` (bounded at
+/// 75 iterations) and tolerance scaled purely relative to `time_value`
+/// (Wave 48 H4). Returns `None` when the quoted premium violates no-arbitrage
+/// bounds or inputs are invalid. Pure.
 #[must_use]
 pub fn black76_implied_volatility(
     futures_price: f64,
@@ -334,96 +397,106 @@ pub fn black76_implied_volatility(
     if !disc.is_finite() || disc <= 0.0 {
         return None;
     }
-    let intrinsic = match leg {
-        OptionLeg::Ce => disc * (futures_price - strike).max(0.0),
-        OptionLeg::Pe => disc * (strike - futures_price).max(0.0),
-    };
+    let intrinsic = black76_intrinsic(futures_price, strike, disc, leg);
     let upper = match leg {
         OptionLeg::Ce => disc * futures_price,
         OptionLeg::Pe => disc * strike,
     };
-    if !(premium > intrinsic && premium < upper) {
-        return None;
-    }
-
-    let mut lo = BLACK76_MIN_VOL;
-    let mut hi = BLACK76_MAX_VOL;
-    let p_lo = black76_price(
-        futures_price,
-        strike,
-        years_to_expiry,
-        continuous_rate,
-        lo,
-        leg,
-    )?;
-    let p_hi = black76_price(
-        futures_price,
-        strike,
-        years_to_expiry,
-        continuous_rate,
-        hi,
-        leg,
-    )?;
-    if premium <= p_lo || premium >= p_hi {
+    let time_value = premium - intrinsic;
+    let max_time_value = disc * futures_price.min(strike);
+    if !(time_value.is_finite()
+        && time_value > 0.0
+        && premium < upper
+        && time_value < max_time_value)
+    {
         return None;
     }
 
     let sqrt_t = years_to_expiry.sqrt();
-    let price_tol = (1.0e-12 * premium).max(1.0e-12);
+    if !sqrt_t.is_finite() || sqrt_t <= 0.0 {
+        return None;
+    }
+    let eval_tv = |vol: f64| -> Option<(f64, f64)> {
+        let sigma_sqrt_t = vol * sqrt_t;
+        if !sigma_sqrt_t.is_finite() || sigma_sqrt_t <= 0.0 {
+            return None;
+        }
+        let (d1, d2) = black76_d1_d2(futures_price, strike, sigma_sqrt_t)?;
+        let tv = black76_time_value_from_d1_d2(futures_price, strike, disc, sigma_sqrt_t, d1, d2)?;
+        Some((tv, d1))
+    };
+
+    let mut lo = BLACK76_MIN_VOL;
+    let mut hi = BLACK76_MAX_VOL;
+    let (tv_lo, _) = eval_tv(lo)?;
+    let (tv_hi, _) = eval_tv(hi)?;
+    if time_value <= tv_lo || time_value >= tv_hi {
+        return None;
+    }
+
+    // Purely relative tolerance on `time_value = premium - intrinsic` (no
+    // absolute 1e-12/1e-7 floor that falsely converged tiny premiums to 0.05).
+    let price_tol = 1.0e-12 * time_value;
     let approx = ((std::f64::consts::TAU / years_to_expiry).sqrt()
-        * (premium / (disc * futures_price)))
-        .clamp(0.05, 3.0);
+        * (time_value / (disc * futures_price.min(strike))))
+    .clamp(0.05, 3.0);
     let mut sigma = if approx.is_finite() && approx > lo && approx < hi {
         approx
     } else {
         0.5 * (lo + hi)
     };
+    let mut dx_old = hi - lo;
+    let mut dx = dx_old;
 
     for _ in 0..BLACK76_MAX_ITERS {
-        let p = black76_price(
-            futures_price,
-            strike,
-            years_to_expiry,
-            continuous_rate,
-            sigma,
-            leg,
-        )?;
-        let diff = p - premium;
-        if diff.abs() <= price_tol || (hi - lo) <= BLACK76_VOL_TOL {
-            return sigma.is_finite().then_some(sigma);
-        }
+        let (tv, d1) = eval_tv(sigma)?;
+        let diff = tv - time_value;
         if diff < 0.0 {
             lo = sigma;
         } else {
             hi = sigma;
         }
-        let sigma_sqrt_t = sigma * sqrt_t;
-        let d1 =
-            ((futures_price / strike).ln() + 0.5 * sigma * sigma * years_to_expiry) / sigma_sqrt_t;
+        let vol_tol = BLACK76_VOL_TOL * sigma.max(BLACK76_MIN_VOL);
+        if diff.abs() <= price_tol || (hi - lo) <= vol_tol {
+            return sigma.is_finite().then_some(sigma);
+        }
         let vega = disc * futures_price * norm_pdf(d1) * sqrt_t;
-        let next = if vega.is_finite() && vega > 1.0e-14 {
-            let candidate = sigma - diff / vega;
-            if candidate.is_finite() && candidate > lo && candidate < hi {
-                candidate
-            } else {
-                0.5 * (lo + hi)
+        // Press et al. `rtsafe`: bisect whenever Newton jumps outside `(lo, hi)`
+        // or fails to halve the prior step size (`|2 * diff| > |dx_old * vega|`),
+        // or when vega is non-positive / non-finite.
+        let prod = ((sigma - hi) * vega - diff) * ((sigma - lo) * vega - diff);
+        let use_bisect = !vega.is_finite()
+            || vega <= 0.0
+            || (!prod.is_finite() || prod >= 0.0)
+            || (!diff.is_finite()
+                || !(2.0 * diff).is_finite()
+                || !(dx_old * vega).is_finite()
+                || (2.0 * diff).abs() > (dx_old * vega).abs());
+        if use_bisect {
+            dx_old = dx;
+            dx = 0.5 * (hi - lo);
+            sigma = lo + dx;
+            if sigma == lo || sigma == hi {
+                return sigma.is_finite().then_some(sigma);
             }
         } else {
-            0.5 * (lo + hi)
-        };
-        sigma = next;
+            dx_old = dx;
+            dx = diff / vega;
+            let prev = sigma;
+            sigma -= dx;
+            if !(sigma > lo && sigma < hi) {
+                dx = 0.5 * (hi - lo);
+                sigma = lo + dx;
+            }
+            if sigma == prev {
+                return sigma.is_finite().then_some(sigma);
+            }
+        }
     }
 
     let mid = 0.5 * (lo + hi);
-    let p_mid = black76_price(
-        futures_price,
-        strike,
-        years_to_expiry,
-        continuous_rate,
-        mid,
-        leg,
-    )?;
-    ((p_mid - premium).abs() <= (1.0e-5 * premium).max(1.0e-7) && mid.is_finite()).then_some(mid)
+    let (tv_mid, _) = eval_tv(mid)?;
+    ((tv_mid - time_value).abs() <= 1.0e-5 * time_value && mid.is_finite()).then_some(mid)
 }
 
 /// Black-76 analytical Greeks for options on futures (`b = 0`) in Indian
@@ -453,26 +526,25 @@ pub fn black76_greeks(
         return None;
     }
     let disc = (-continuous_rate * years_to_expiry).exp();
-    let d1 = ((futures_price / strike).ln() + 0.5 * volatility * volatility * years_to_expiry)
-        / sigma_sqrt_t;
-    let d2 = d1 - sigma_sqrt_t;
+    if !disc.is_finite() || disc <= 0.0 {
+        return None;
+    }
+    let (d1, d2) = black76_d1_d2(futures_price, strike, sigma_sqrt_t)?;
+    let tv = black76_time_value_from_d1_d2(futures_price, strike, disc, sigma_sqrt_t, d1, d2)?;
+    let price = (black76_intrinsic(futures_price, strike, disc, leg) + tv).max(0.0);
     let pdf_d1 = norm_pdf(d1);
-    let (price, delta) = match leg {
-        OptionLeg::Ce => (
-            disc * (futures_price * norm_cdf(d1) - strike * norm_cdf(d2)),
-            disc * norm_cdf(d1),
-        ),
-        OptionLeg::Pe => (
-            disc * (strike * norm_cdf(-d2) - futures_price * norm_cdf(-d1)),
-            -disc * norm_cdf(-d1),
-        ),
+    let delta = match leg {
+        OptionLeg::Ce => disc * norm_cdf(d1),
+        OptionLeg::Pe => -disc * norm_cdf(-d1),
     };
-    let price = price.max(0.0);
     let gamma = disc * pdf_d1 / (futures_price * sigma_sqrt_t);
     let vega_per_vol_point = disc * futures_price * pdf_d1 * sqrt_t / POINTS_PER_UNIT;
-    let theta_per_day = (-disc * futures_price * pdf_d1 * volatility / (2.0 * sqrt_t)
-        + continuous_rate * price)
-        / DAYS_PER_YEAR;
+    let time_decay = if pdf_d1 == 0.0 {
+        0.0
+    } else {
+        -disc * futures_price * pdf_d1 * volatility / (2.0 * sqrt_t)
+    };
+    let theta_per_day = (time_decay + continuous_rate * price) / DAYS_PER_YEAR;
     let rho_per_rate_point = (-years_to_expiry * price) / POINTS_PER_UNIT;
     let out = OptionGreeks {
         implied_volatility: volatility,

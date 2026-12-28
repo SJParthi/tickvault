@@ -77,8 +77,13 @@ pub const REPAIR_BOOT_GRACE_SECS: u64 = 1800;
 /// with one is tried again at the next check, up to this many times.
 pub const REPAIR_MAX_ATTEMPTS_PER_DAY: u32 = 3;
 
-/// How often the task checks whether today's run is due.
+/// How often the task checks whether today's run is due outside the start window.
 const REPAIR_CHECK_INTERVAL_SECS: u64 = 600;
+
+/// Tightened poll interval when approaching or past `repair_start_secs` while
+/// today's repair is still `Pending`, so winter repair fires at `00:04..00:05 D+1`
+/// instead of waiting up to `00:14 D+1` (Wave 48 C2).
+const REPAIR_NEAR_START_INTERVAL_SECS: u64 = 60;
 
 /// Bound on the one question asked before a run: does QuestDB answer.
 const DATABASE_PROBE_TIMEOUT_SECS: u64 = 10;
@@ -315,6 +320,40 @@ fn repair_start_secs(
     muhurat_end_secs.map_or(base, |end| {
         end.saturating_add(REPAIR_AFTER_SESSION_SECS).max(base)
     })
+}
+
+/// Crate-visible wrapper around [`repair_start_secs`] so `brutex_export_boot`,
+/// `daily_archive_boot`, and `drain_hold` share the single authoritative
+/// repair start time. Pure, O(1).
+#[must_use]
+pub(crate) fn repair_start_secs_for(
+    session_date: chrono::NaiveDate,
+    is_trading_day: bool,
+    muhurat_end_secs: Option<u32>,
+) -> u32 {
+    repair_start_secs(session_date, is_trading_day, muhurat_end_secs)
+}
+
+/// Seconds to sleep before the next repair check (Wave 48 C2): uses
+/// [`REPAIR_NEAR_START_INTERVAL_SECS`] (`60s`) when approaching within one
+/// normal poll interval of `start_secs` or already at/past `start_secs` while
+/// today's repair is still pending, so winter repair fires at `00:04..00:05 D+1`
+/// instead of waiting up to `00:14 D+1`. Outside that window (or once settled)
+/// keeps [`REPAIR_CHECK_INTERVAL_SECS`] (`600s`). Pure, O(1).
+#[must_use]
+pub fn next_repair_poll_secs(now_session_secs: u32, start_secs: u32, still_pending: bool) -> u64 {
+    if !still_pending {
+        return REPAIR_CHECK_INTERVAL_SECS;
+    }
+    if now_session_secs >= start_secs {
+        return REPAIR_NEAR_START_INTERVAL_SECS;
+    }
+    let remaining = u64::from(start_secs.saturating_sub(now_session_secs));
+    if remaining <= REPAIR_CHECK_INTERVAL_SECS {
+        remaining.clamp(1, REPAIR_NEAR_START_INTERVAL_SECS)
+    } else {
+        REPAIR_CHECK_INTERVAL_SECS
+    }
 }
 
 /// Until when a run waits for a QuestDB that does not answer: the export's
@@ -646,6 +685,9 @@ pub async fn run_contract_name_repair_loop(config: QuestDbConfig) {
         let is_trading_day =
             tickvault_storage::partition_archive::daily_export::session_info(session_date).trading;
         let muhurat_end = installed_muhurat_session_secs(session_date).map(|(_, end)| end);
+        let start_secs = repair_start_secs(session_date, is_trading_day, muhurat_end);
+        let still_pending = state.day.as_deref() != Some(today.as_str())
+            || (!state.finished && state.attempts < REPAIR_MAX_ATTEMPTS_PER_DAY);
         if let Some(client) = client.as_ref()
             && repair_is_due(now, &today, &state, muhurat_end)
         {
@@ -659,7 +701,8 @@ pub async fn run_contract_name_repair_loop(config: QuestDbConfig) {
                     "contract name repair: QuestDB does not answer; trying again at the next \
                      check, not counted as a run"
                 );
-                tokio::time::sleep(Duration::from_secs(REPAIR_CHECK_INTERVAL_SECS)).await;
+                let poll = next_repair_poll_secs(now, start_secs, still_pending);
+                tokio::time::sleep(Duration::from_secs(poll)).await;
                 continue;
             }
             // 2026-11-15 review: an earlier process's end of today must not
@@ -681,7 +724,10 @@ pub async fn run_contract_name_repair_loop(config: QuestDbConfig) {
                 "contract name repair: after-close run finished"
             );
         }
-        tokio::time::sleep(Duration::from_secs(REPAIR_CHECK_INTERVAL_SECS)).await;
+        let still_pending = state.day.as_deref() != Some(today.as_str())
+            || (!state.finished && state.attempts < REPAIR_MAX_ATTEMPTS_PER_DAY);
+        let poll = next_repair_poll_secs(now, start_secs, still_pending);
+        tokio::time::sleep(Duration::from_secs(poll)).await;
     }
 }
 
@@ -1246,5 +1292,21 @@ mod tests {
         assert!(!repair_is_due(86_400 + 3 * 60, &day_d_str, &fresh, None));
         assert!(repair_is_due(86_400 + 4 * 60, &day_d_str, &fresh, None));
         assert!(repair_is_due(secs_0005, &day_d_str, &fresh, None));
+    }
+
+    #[test]
+    fn test_repair_start_secs_for_winter_and_summer() {
+        let summer = chrono::NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer");
+        let winter = chrono::NaiveDate::from_ymd_opt(2026, 11, 10).expect("winter");
+        // Summer MCX persist end 23:34 + 300s = 23:39 (85_140).
+        assert_eq!(
+            repair_start_secs_for(summer, true, None),
+            23 * 3_600 + 39 * 60
+        );
+        // Winter MCX persist end 23:59 + 300s = 00:04 D+1 (86_640).
+        assert_eq!(
+            repair_start_secs_for(winter, true, None),
+            24 * 3_600 + 4 * 60
+        );
     }
 }

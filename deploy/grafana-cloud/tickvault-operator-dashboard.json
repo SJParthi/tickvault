@@ -958,13 +958,13 @@
         {
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT count() AS new_trades FROM ticks WHERE ts >= date_trunc('day', dateadd('m', 330, now()));",
+          "rawSql": "SELECT count() AS new_trades FROM ticks WHERE ts >= date_trunc('day', dateadd('m', -120, now()));",
           "refId": "A"
         },
         {
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT count() AS repeat_quotes FROM tick_quotes WHERE ts >= date_trunc('day', dateadd('m', 330, now()));",
+          "rawSql": "SELECT count() AS repeat_quotes FROM tick_quotes WHERE ts >= date_trunc('day', dateadd('m', -120, now()));",
           "refId": "B"
         }
       ],
@@ -996,7 +996,7 @@
         {
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT dateadd('m', -330, ts) AS trade_time, security_id, segment, ltp, volume FROM ticks WHERE ts >= date_trunc('day', dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 50;",
+          "rawSql": "SELECT dateadd('m', -330, ts) AS trade_time, security_id, segment, ltp, volume FROM ticks WHERE ts >= date_trunc('day', dateadd('m', -120, now())) ORDER BY ts DESC LIMIT 50;",
           "refId": "A"
         }
       ]
@@ -1031,7 +1031,7 @@
         {
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT kind, count() AS snapshots FROM cas_snapshots WHERE ts >= date_trunc('day', dateadd('m', 330, now())) GROUP BY kind ORDER BY kind LIMIT 100;",
+          "rawSql": "SELECT kind, count() AS snapshots FROM cas_snapshots WHERE ts >= date_trunc('day', dateadd('m', -120, now())) GROUP BY kind ORDER BY kind LIMIT 100;",
           "refId": "A"
         }
       ]
@@ -1054,7 +1054,7 @@
         {
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT dateadd('m', -330, ts) AS snapshot_time, kind, segment, security_id, contract, index_name, iep, buy_qty_at_iep, sell_qty_at_iep, imbalance_qty, reference_price, bp1, bq1, ap1, aq1, indicative_close, has_market_orders FROM cas_snapshots WHERE ts >= date_trunc('day', dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 50;",
+          "rawSql": "SELECT dateadd('m', -330, ts) AS snapshot_time, kind, segment, security_id, contract, index_name, iep, buy_qty_at_iep, sell_qty_at_iep, imbalance_qty, reference_price, bp1, bq1, ap1, aq1, indicative_close, has_market_orders FROM cas_snapshots WHERE ts >= date_trunc('day', dateadd('m', -120, now())) ORDER BY ts DESC LIMIT 50;",
           "refId": "A"
         }
       ]
@@ -1113,7 +1113,7 @@
         {
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT dateadd('m', -330, ts) AS last_step_at, signal_id, recipe, symbol, side, qty, event, remainder_qty, reason FROM live_order_events WHERE ts >= date_trunc('day', dateadd('m', 330, now())) LATEST ON ts PARTITION BY signal_id LIMIT -100;",
+          "rawSql": "SELECT dateadd('m', -330, ts) AS last_step_at, signal_id, recipe, symbol, side, qty, event, remainder_qty, reason FROM live_order_events WHERE ts >= date_trunc('day', dateadd('m', -120, now())) LATEST ON ts PARTITION BY signal_id LIMIT -100;",
           "refId": "A"
         }
       ]
@@ -1137,7 +1137,7 @@
         {
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT dateadd('m', -330, ts) AS filled_at, signal_id, symbol, side, fill_qty, (avg_price_paise / 100.0) AS price_inr, (limit_paise / 100.0) AS limit_inr FROM live_order_events WHERE event = 'fill' AND ts >= date_trunc('day', dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 100;",
+          "rawSql": "SELECT dateadd('m', -330, ts) AS filled_at, signal_id, symbol, side, fill_qty, (avg_price_paise / 100.0) AS price_inr, (limit_paise / 100.0) AS limit_inr FROM live_order_events WHERE event = 'fill' AND ts >= date_trunc('day', dateadd('m', -120, now())) ORDER BY ts DESC LIMIT 100;",
           "refId": "A"
         }
       ]
@@ -1161,7 +1161,7 @@
         {
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT reason, count() AS refused FROM live_order_events WHERE event = 'reject' AND ts >= date_trunc('day', dateadd('m', 330, now())) GROUP BY reason ORDER BY refused DESC LIMIT 50;",
+          "rawSql": "SELECT reason, count() AS refused FROM live_order_events WHERE event = 'reject' AND ts >= date_trunc('day', dateadd('m', -120, now())) GROUP BY reason ORDER BY refused DESC LIMIT 50;",
           "refId": "A"
         }
       ]
@@ -1221,7 +1221,7 @@
         {
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT before_fees_rs, known_fees_so_far_rs, known_fees_to_close_rs, CASE WHEN contracts_with_unknown_fees = 0 THEN known_after_fees_rs END AS after_fees_rs, contracts_with_unknown_fees FROM (SELECT sum(realized_pnl + unrealized_pnl) AS before_fees_rs, sum(charges_day_paise) / 100.0 AS known_fees_so_far_rs, sum(exit_charges_est_paise) / 100.0 AS known_fees_to_close_rs, sum(net_pnl) AS known_after_fees_rs, sum(CASE WHEN net_pnl IS NULL THEN 1 ELSE 0 END) AS contracts_with_unknown_fees FROM (SELECT realized_pnl, unrealized_pnl, charges_day_paise, exit_charges_est_paise, net_pnl FROM order_leg_pnl WHERE ts >= date_trunc('day', dateadd('m', 330, now())) LATEST ON ts PARTITION BY security_id, segment));",
+          "rawSql": "SELECT before_fees_rs, known_fees_so_far_rs, known_fees_to_close_rs, CASE WHEN contracts_with_unknown_fees = 0 THEN known_after_fees_rs END AS after_fees_rs, contracts_with_unknown_fees FROM (SELECT sum(realized_pnl + unrealized_pnl) AS before_fees_rs, sum(charges_day_paise) / 100.0 AS known_fees_so_far_rs, sum(exit_charges_est_paise) / 100.0 AS known_fees_to_close_rs, sum(net_pnl) AS known_after_fees_rs, sum(CASE WHEN net_pnl IS NULL THEN 1 ELSE 0 END) AS contracts_with_unknown_fees FROM (SELECT realized_pnl, unrealized_pnl, charges_day_paise, exit_charges_est_paise, net_pnl FROM order_leg_pnl WHERE ts >= date_trunc('day', dateadd('m', -120, now())) LATEST ON ts PARTITION BY security_id, segment));",
           "refId": "A"
         }
       ]
@@ -1244,7 +1244,7 @@
         {
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT * FROM (SELECT dateadd('m', -330, ts) AS updated_at, security_id, segment, net_lots, realized_pnl, unrealized_pnl, charges_day_paise / 100.0 AS fees_so_far_rs, exit_charges_est_paise / 100.0 AS fees_to_close_rs, net_pnl, charges_status FROM order_leg_pnl WHERE ts >= date_trunc('day', dateadd('m', 330, now())) LATEST ON ts PARTITION BY security_id, segment) ORDER BY net_pnl LIMIT 500;",
+          "rawSql": "SELECT * FROM (SELECT dateadd('m', -330, ts) AS updated_at, security_id, segment, net_lots, realized_pnl, unrealized_pnl, charges_day_paise / 100.0 AS fees_so_far_rs, exit_charges_est_paise / 100.0 AS fees_to_close_rs, net_pnl, charges_status FROM order_leg_pnl WHERE ts >= date_trunc('day', dateadd('m', -120, now())) LATEST ON ts PARTITION BY security_id, segment) ORDER BY net_pnl LIMIT 500;",
           "refId": "A"
         }
       ]
@@ -1280,7 +1280,7 @@
         {
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT dateadd('m', -330, ts) AS minute_at, stage, feed, histogram, samples, p50_ns, p99_ns, p999_ns, max_ns, mean_ns, samples_over_1024ns, strict_samples, strict_samples_at_or_above_1000ns FROM hot_path_latency_minute WHERE ts >= date_trunc('day', dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 200;",
+          "rawSql": "SELECT dateadd('m', -330, ts) AS minute_at, stage, feed, histogram, samples, p50_ns, p99_ns, p999_ns, max_ns, mean_ns, samples_over_1024ns, strict_samples, strict_samples_at_or_above_1000ns FROM hot_path_latency_minute WHERE ts >= date_trunc('day', dateadd('m', -120, now())) ORDER BY ts DESC LIMIT 200;",
           "refId": "A"
         }
       ]
@@ -1303,7 +1303,7 @@
         {
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT dateadd('m', -330, ts) AS minute_at, feed, process_cpu_pct, host_cpu_busy_pct, host_cpu_steal_pct, reader_cpu_wait_max_ns_per_s, drain_cpu_wait_max_ns_per_s, disk_write_await_us, questdb_backlog_txns, questdb_suspended_tables, questdb_slowest_table, ticks_accepted, ticks_not_landed, ticks_lost, ring_refused_frames, wal_write_errors, wal_lost_records FROM host_capacity_minute WHERE ts >= date_trunc('day', dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 200;",
+          "rawSql": "SELECT dateadd('m', -330, ts) AS minute_at, feed, process_cpu_pct, host_cpu_busy_pct, host_cpu_steal_pct, reader_cpu_wait_max_ns_per_s, drain_cpu_wait_max_ns_per_s, disk_write_await_us, questdb_backlog_txns, questdb_suspended_tables, questdb_slowest_table, ticks_accepted, ticks_not_landed, ticks_lost, ring_refused_frames, wal_write_errors, wal_lost_records FROM host_capacity_minute WHERE ts >= date_trunc('day', dateadd('m', -120, now())) ORDER BY ts DESC LIMIT 200;",
           "refId": "A"
         }
       ]
@@ -1362,7 +1362,7 @@
         {
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT dateadd('m', -330, ts) AS minute_at, underlying, expiry_ymd, segment, spot, pcr_oi, pcr_volume, pcr_oi_change, calls_watched, puts_watched, calls_heard, puts_heard, calls_quiet, puts_quiet FROM option_pcr_1m WHERE ts >= date_trunc('day', dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 200;",
+          "rawSql": "SELECT dateadd('m', -330, ts) AS minute_at, underlying, expiry_ymd, segment, spot, pcr_oi, pcr_volume, pcr_oi_change, calls_watched, puts_watched, calls_heard, puts_heard, calls_quiet, puts_quiet FROM option_pcr_1m WHERE ts >= date_trunc('day', dateadd('m', -120, now())) ORDER BY ts DESC LIMIT 200;",
           "refId": "A"
         }
       ]
@@ -1631,6 +1631,41 @@
               "rawQuery": true,
               "rawSql": "SELECT '60m' AS tf, dateadd('m', -330, ts) AS bar_at, feed, segment, security_id, contract, open, high, low, close, volume, oi, tick_count, close_latency_ns FROM candles_60m WHERE ts >= dateadd('d', -2, dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 25;",
               "refId": "D"
+            }
+          ]
+        },
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_QUESTDB}"
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 24,
+            "x": 0,
+            "y": 124
+          },
+          "id": 76,
+          "title": "Per-Segment Live Freshness \u2014 MCX / NSE / BSE (ticks & candles_1m, Read-Only)",
+          "type": "table",
+          "transformations": [
+            {
+              "id": "merge",
+              "options": {}
+            }
+          ],
+          "targets": [
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT 'ticks' AS source, segment, count() AS rows_today, dateadd('m', -330, max(ts)) AS latest_at FROM ticks WHERE ts >= date_trunc('day', dateadd('m', -120, now())) GROUP BY segment ORDER BY segment LIMIT 20;",
+              "refId": "A"
+            },
+            {
+              "format": "table",
+              "rawQuery": true,
+              "rawSql": "SELECT 'candles_1m' AS source, segment, count() AS rows_today, dateadd('m', -330, max(ts)) AS latest_at FROM candles_1m WHERE ts >= date_trunc('day', dateadd('m', -120, now())) GROUP BY segment ORDER BY segment LIMIT 20;",
+              "refId": "B"
             }
           ]
         }

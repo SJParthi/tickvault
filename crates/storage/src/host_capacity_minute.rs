@@ -235,12 +235,31 @@ pub const CAPACITY_VERDICT_DAILY_COLUMNS: &[(&str, &str)] = &[
 /// working directory, as every `data/...` path in this app is).
 pub const HOST_DATA_DIR: &str = "data";
 
-/// Session minutes counted by the verdict: minute starts in [09:15, 15:30) IST.
+/// Session minutes counted by the NSE-only verdict: minute starts in [09:15, 15:30) IST.
 pub const SESSION_START_SECS_OF_DAY_IST: u32 = 9 * 3_600 + 15 * 60;
-/// End (exclusive) of the counted session.
+/// End (exclusive) of the NSE-only counted session.
 pub const SESSION_END_SECS_OF_DAY_IST: u32 = 15 * 3_600 + 30 * 60;
-/// The verdict is written at the first closed minute at or after this (15:45 IST, SEBI CAS 2.0).
+/// The NSE-only verdict is written at the first closed minute at or after this (15:45 IST, SEBI CAS 2.0).
 pub const VERDICT_AT_SECS_OF_DAY_IST: u32 = 15 * 3_600 + 45 * 60;
+
+/// Choice B regular trading-day capacity verdict window `(start, end, due)` in
+/// IST seconds of day for `date`:
+/// - `start`: `09:15 IST` (`SESSION_START_SECS_OF_DAY_IST`)
+/// - `end`: `mcx_close_secs_of_day_ist(date)` (`23:30 IST` US-DST summer /
+///   `23:55 IST` winter), so all evening MCX latency/host minutes are folded
+/// - `due`: `mcx_persist_end_secs_of_day_ist(date)` (`23:34 IST` summer /
+///   `23:59 IST` winter, strictly `< 86_400`), sampling close backlog and
+///   emitting `capacity_verdict_daily` on the same IST date before the `00:35`
+///   scheduled stop.
+/// Pure, O(1), zero allocation.
+#[must_use]
+pub fn mcx_trading_day_window_secs_ist(date: chrono::NaiveDate) -> (u32, u32, u32) {
+    (
+        SESSION_START_SECS_OF_DAY_IST,
+        tickvault_common::session_window::mcx_close_secs_of_day_ist(date),
+        tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date),
+    )
+}
 /// The tick steps judged against the 1 µs target. The runtime-lag probes
 /// (a 100 ms sleep's lateness) and the metrics upkeep are not tick steps.
 pub const TICK_STEP_STAGES: [Stage; 4] = [
@@ -1295,6 +1314,7 @@ pub fn verdict_reasons(row: &CapacityVerdictRow) -> String {
 #[derive(Debug, Clone)]
 pub struct DayVerdict {
     calendar: Option<Arc<TradingCalendar>>,
+    mcx_choice_b: bool,
     plan: SessionPlan,
     day: Option<i64>,
     evidence: DayEvidence,
@@ -1313,11 +1333,12 @@ impl Default for DayVerdict {
 
 impl DayVerdict {
     /// No calendar installed: evidence stays UNKNOWN. Production uses
-    /// [`Self::with_calendar`] with the same calendar used by app startup.
+    /// [`Self::with_calendar_mcx_choice_b`] with the same calendar used by app startup.
     #[must_use]
     pub fn new() -> Self {
         Self {
             calendar: None,
+            mcx_choice_b: false,
             plan: SessionPlan::Unknown("calendar_missing"),
             day: None,
             evidence: DayEvidence::default(),
@@ -1329,13 +1350,28 @@ impl DayVerdict {
         }
     }
 
-    /// Install an explicit session calendar; no wall-clock or process-global
-    /// weekday/Muhurat fallback is used for historical minute rows.
+    /// Install an explicit session calendar (NSE-only `[09:15, 15:30)` close /
+    /// `15:45` verdict); no wall-clock or process-global weekday/Muhurat
+    /// fallback is used for historical minute rows.
     #[must_use]
     // TEST-EXEMPT: covered by coverage_tests::test_day_verdict_with_calendar_special_session_and_unknown_calendar.
     pub fn with_calendar(calendar: Arc<TradingCalendar>) -> Self {
         Self {
             calendar: Some(calendar),
+            ..Self::new()
+        }
+    }
+
+    /// Install an explicit session calendar under Choice B MCX parity: regular
+    /// trading days fold `[09:15, mcx_close_secs_of_day_ist(date))` IST and
+    /// emit `capacity_verdict_daily` at `mcx_persist_end_secs_of_day_ist(date)`
+    /// (`23:34` US-DST summer / `23:59` winter), while Muhurat, holidays,
+    /// weekends, and unknown-calendar days keep their exact calendar rules.
+    #[must_use]
+    pub fn with_calendar_mcx_choice_b(calendar: Arc<TradingCalendar>) -> Self {
+        Self {
+            calendar: Some(calendar),
+            mcx_choice_b: true,
             ..Self::new()
         }
     }
@@ -1442,7 +1478,24 @@ impl DayVerdict {
     }
 
     fn reset(&mut self, day: i64) {
-        self.plan = SessionPlan::for_day(self.calendar.as_deref(), day);
+        let mut plan = SessionPlan::for_day(self.calendar.as_deref(), day);
+        if self.mcx_choice_b
+            && let SessionPlan::Open { start, end, due } = plan
+            && start == SESSION_START_SECS_OF_DAY_IST
+            && end == SESSION_END_SECS_OF_DAY_IST
+            && due == VERDICT_AT_SECS_OF_DAY_IST
+            && day >= 0
+        {
+            // `day` is already IST-shifted epoch nanos (do not add +05:30).
+            let date = chrono::DateTime::from_timestamp_nanos(day).date_naive();
+            let (mcx_start, mcx_end, mcx_due) = mcx_trading_day_window_secs_ist(date);
+            plan = SessionPlan::Open {
+                start: mcx_start,
+                end: mcx_end,
+                due: mcx_due,
+            };
+        }
+        self.plan = plan;
         self.day = Some(day);
         self.evidence = DayEvidence {
             coverage: self.plan.coverage(),

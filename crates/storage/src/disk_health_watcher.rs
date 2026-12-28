@@ -273,12 +273,13 @@ pub fn probe_disk_free_inodes(path: &std::path::Path) -> Option<(u64, u64)> {
 // Published as `tv_disk_hours_left_at_fill_rate` on local `/metrics` only (no
 // EMF name, no alarm, no page: budget rule), and one edge-triggered coded
 // `warn!` (`RESOURCE-03`, log-sink-only, `source = "disk_hours_left_low"`)
-// when, at that rate, the disk is full before the session ends at
-// `TICK_PERSIST_END_SECS_OF_DAY_IST` (15:40 IST), after which nothing more is
-// captured and the evening archive frees space. A projection longer than the
-// rest of the session is the normal shape of a trading day (the volume is
-// sized for one session), so it never logs. The ring is a fixed array written
-// once a minute: O(1) per probe, no allocation after the watcher starts.
+// when, at that rate, the disk is full before the Choice B capture window ends
+// at `mcx_persist_end_secs_of_day_ist(date)` (`23:34 IST` summer / `23:59 IST`
+// winter), after which nothing more is captured and the archive frees space. A
+// projection longer than the rest of the session is the normal shape of a
+// trading day (the volume is sized for one session), so it never logs. The ring
+// is a fixed array written once a minute: O(1) per probe, no allocation after
+// the watcher starts.
 //
 // Honest limits: the rate is the slope between the oldest and newest reading
 // of the window, so a cleanup or volume growth inside the hour reads "not
@@ -376,15 +377,25 @@ fn hours_left(window: &DiskFillWindow) -> Option<f64> {
     Some(newest.free_bytes as f64 / bytes_per_sec / 3_600.0)
 }
 
-/// Hours from `unix_secs` until the capture window ends today
-/// (`TICK_PERSIST_END_SECS_OF_DAY_IST`, IST), 0 once it has passed. Pure and
-/// O(1).
-fn hours_until_session_end(unix_secs: u64) -> f64 {
-    let ist_secs_of_day = (unix_secs
-        + u64::from(tickvault_common::constants::IST_UTC_OFFSET_SECONDS.unsigned_abs()))
-        % u64::from(tickvault_common::constants::SECONDS_PER_DAY);
-    let end = u64::from(tickvault_common::constants::TICK_PERSIST_END_SECS_OF_DAY_IST);
-    end.saturating_sub(ist_secs_of_day) as f64 / 3_600.0
+/// Hours from `unix_secs` until the Choice B capture window ends today
+/// (`mcx_persist_end_secs_of_day_ist(ist_date)`: `23:34 IST` US-DST summer /
+/// `23:59 IST` winter), `0.0` once it has passed. Pure and O(1).
+#[must_use]
+pub fn hours_until_session_end(unix_secs: u64) -> f64 {
+    let ist_secs = unix_secs.saturating_add(u64::from(
+        tickvault_common::constants::IST_UTC_OFFSET_SECONDS.unsigned_abs(),
+    ));
+    let day_secs = u64::from(tickvault_common::constants::SECONDS_PER_DAY);
+    let ist_secs_of_day = ist_secs % day_secs;
+    let end = i64::try_from(ist_secs)
+        .ok()
+        .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+        .map_or(
+            tickvault_common::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST
+                + tickvault_common::constants::MCX_ARRIVAL_GRACE_SECS,
+            |dt| tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(dt.date_naive()),
+        );
+    u64::from(end).saturating_sub(ist_secs_of_day) as f64 / 3_600.0
 }
 
 /// The IST calendar day number of `unix_secs` (days since 1970-01-01 IST).
@@ -979,12 +990,32 @@ mod tests {
 
     #[test]
     fn hours_until_session_end_tracks_the_ist_clock() {
-        // 2026-10-12 04:15 UTC = 09:45 IST, six hours before 15:45.
+        // 2026-10-12 (US DST summer): MCX persist end = 23:34 IST (84_840 s).
+        // 04:15 UTC = 09:45 IST (35_100 s) -> 49_740 s = 13h 49m left.
         let at_0945_ist = 1_791_778_500_u64;
-        assert!((hours_until_session_end(at_0945_ist) - 6.0).abs() < 1e-9);
-        // 15:45 IST and later read 0.
-        assert_eq!(hours_until_session_end(at_0945_ist + 6 * 3_600), 0.0);
-        assert_eq!(hours_until_session_end(at_0945_ist + 8 * 3_600), 0.0);
+        assert!((hours_until_session_end(at_0945_ist) - (49_740.0 / 3_600.0)).abs() < 1e-9);
+        // 15:45 IST (live MCX evening) still has 7h 49m left (RESOURCE-03 armed!).
+        assert!(
+            (hours_until_session_end(at_0945_ist + 6 * 3_600) - (28_140.0 / 3_600.0)).abs() < 1e-9
+        );
+        // 23:34 IST and later read 0.
+        assert_eq!(hours_until_session_end(at_0945_ist + 49_740), 0.0);
+        assert_eq!(hours_until_session_end(at_0945_ist + 49_740 + 600), 0.0);
+        // 2026-12-16 (winter): MCX persist end = 23:59 IST (86_340 s).
+        let winter_2334_ist = u64::try_from(
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 16)
+                .expect("winter date")
+                .and_hms_opt(23, 34, 0)
+                .expect("time")
+                .and_utc()
+                .timestamp()
+                - tickvault_common::constants::IST_UTC_OFFSET_SECONDS_I64,
+        )
+        .expect("u64");
+        assert!((hours_until_session_end(winter_2334_ist) - (25.0 / 60.0)).abs() < 1e-9);
+        assert_eq!(hours_until_session_end(winter_2334_ist + 25 * 60), 0.0);
+        // Out-of-range fallback uses winter MCX end without panicking.
+        assert!(hours_until_session_end(u64::MAX) >= 0.0);
         // The IST day changes at 18:30 UTC, not at UTC midnight.
         assert_eq!(
             ist_day_number(at_0945_ist),

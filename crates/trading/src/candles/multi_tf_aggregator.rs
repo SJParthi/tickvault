@@ -2203,7 +2203,15 @@ impl MultiTfAggregator {
         // not read `.contains(` as a Vec scan.
         // APPROVED: lint suppressed for the scanner reason directly above; no behaviour silenced.
         #[allow(clippy::manual_range_contains)]
-        let out_of_session = if tick.exchange_segment_code == EXCHANGE_SEGMENT_MCX_COMM {
+        let out_of_session = if let Some(own) =
+            tickvault_common::market_hours::own_session_on_ist_day(ist_day)
+        {
+            // A special/drill/Muhurat day away from ordinary hours (Audit C1 +
+            // owner 2026-12-25): honor the day's own session and break for
+            // ALL segments including MCX_COMM. O(1) atomic cache reads.
+            let pause = tickvault_common::market_hours::own_session_break_on_ist_day(ist_day);
+            out_of_own_session(secs_of_day, tick.exchange_segment_code, own, pause)
+        } else if tick.exchange_segment_code == EXCHANGE_SEGMENT_MCX_COMM {
             // Wave 47 Choice B + RT1-#7: cached O(1) atomic lookup for MCX close
             // ([09:00, 23:30) IST summer / [09:00, 23:55) IST winter).
             let mcx_close = tickvault_common::session_window::mcx_close_secs_for_ist_day(ist_day);
@@ -2219,47 +2227,39 @@ impl MultiTfAggregator {
             // earlier into the 09:15 bucket; the grid now has real buckets to put
             // those ticks in, so admitting them forms pre-open candles instead of
             // corrupting anything.
-            let regular_out = (secs_of_day < CANDLE_SESSION_OPEN_SECS_OF_DAY_IST
-                || secs_of_day >= MARKET_CLOSE_SECS_OF_DAY_IST)
-                // MUHURAT (audit L3 + Wave-12 + Wave-28 B-5): check configured
-                // per-date Muhurat window first (handles non-18:00 sessions such
-                // as 14:05-15:40 or 17:00-18:00), then fall back to the historical
-                // [18:00, 19:30) window when `muhurat_override` or `row_day_had_muhurat`
-                // is active. O(1), zero-alloc, evaluated only when regular hours refused.
-                && !({
-                    if self.muhurat_override == Some(false) {
-                        false
-                    } else {
-                        let day_start_secs = i64::from(ist_day) * i64::from(SECS_PER_DAY);
-                        let configured_window = chrono::DateTime::from_timestamp(day_start_secs, 0)
-                            .and_then(|dt| {
-                                tickvault_common::market_hours::installed_muhurat_session_secs(
-                                    dt.date_naive(),
-                                )
-                            });
-                        if let Some((start, end)) = configured_window {
-                            secs_of_day >= start && secs_of_day < end
+            (secs_of_day < CANDLE_SESSION_OPEN_SECS_OF_DAY_IST
+                    || secs_of_day >= MARKET_CLOSE_SECS_OF_DAY_IST)
+                    // MUHURAT (audit L3 + Wave-12 + Wave-28 B-5): check configured
+                    // per-date Muhurat window first (handles non-18:00 sessions such
+                    // as 14:05-15:40 or 17:00-18:00), then fall back to the historical
+                    // [18:00, 19:30) window when `muhurat_override` or `row_day_had_muhurat`
+                    // is active. O(1), zero-alloc, evaluated only when regular hours refused.
+                    && !({
+                        if self.muhurat_override == Some(false) {
+                            false
                         } else {
-                            secs_of_day >= MUHURAT_PERSIST_START_SECS_OF_DAY_IST
-                                && secs_of_day < MUHURAT_PERSIST_END_SECS_OF_DAY_IST
-                                && self.muhurat_override.unwrap_or_else(|| {
-                                    tickvault_common::session_window::row_day_had_muhurat(
-                                        i64::from(fold_secs).saturating_mul(1_000_000_000),
-                                    )
-                                })
+                            let day_start_secs = i64::from(ist_day) * i64::from(SECS_PER_DAY);
+                            let configured_window =
+                                chrono::DateTime::from_timestamp(day_start_secs, 0).and_then(
+                                    |dt| {
+                                        tickvault_common::market_hours::installed_muhurat_session_secs(
+                                            dt.date_naive(),
+                                        )
+                                    },
+                                );
+                            if let Some((start, end)) = configured_window {
+                                secs_of_day >= start && secs_of_day < end
+                            } else {
+                                secs_of_day >= MUHURAT_PERSIST_START_SECS_OF_DAY_IST
+                                    && secs_of_day < MUHURAT_PERSIST_END_SECS_OF_DAY_IST
+                                    && self.muhurat_override.unwrap_or_else(|| {
+                                        tickvault_common::session_window::row_day_had_muhurat(
+                                            i64::from(fold_secs).saturating_mul(1_000_000_000),
+                                        )
+                                    })
+                            }
                         }
-                    }
-                });
-            // A special day away from the ordinary hours: its own session alone
-            // (owner, 2026-12-25, scope lock row 15), never before 09:15. The raw
-            // row and the frame log keep a trade refused here.
-            let own = tickvault_common::market_hours::own_session_on_ist_day(ist_day);
-            let pause = tickvault_common::market_hours::own_session_break_on_ist_day(ist_day);
-            own.map_or(regular_out, |(start, end)| {
-                secs_of_day < start.max(CANDLE_SESSION_OPEN_SECS_OF_DAY_IST)
-                    || secs_of_day >= end
-                    || pause.is_some_and(|(from, to)| secs_of_day >= from && secs_of_day < to)
-            })
+                    })
         };
         if out_of_session {
             // A stock's official close on a post-close trade (owner,
@@ -2898,10 +2898,7 @@ impl MultiTfAggregator {
         for tf in TfIndex::ALL {
             // A held bar becomes final the moment this tick seals the bar
             // after it: release it now, before the seal replaces it.
-            if any_held
-                && slot.replay_held & replay_tf_bit(tf) != 0
-                && slot.cell.would_seal_for_segment(tf, fold_secs, key.2)
-            {
+            if any_held && slot.cell.would_seal_for_segment(tf, fold_secs, key.2) {
                 match release_held(slot, tf, live_from, &mut on_seal) {
                     Released::Emitted => stats.sealed_count = stats.sealed_count.saturating_add(1),
                     Released::Suppressed => {
@@ -4186,7 +4183,29 @@ use crate::candles::aggregator_cell::{
 #[cfg(test)]
 use crate::candles::aggregator_cell::{
     effective_candle_session_open_secs_with, is_days_first_session_bucket,
+    resolve_session_open_secs_for_segment,
 };
+
+/// Pure O(1) session-window refusal predicate for a special/drill/Muhurat day's
+/// `own` session `[start, end)` plus optional drill `pause` `[from, to)`, using
+/// `09:00 IST` floor for `EXCHANGE_SEGMENT_MCX_COMM` and `09:15 IST` for NSE/BSE.
+#[inline]
+fn out_of_own_session(
+    secs_of_day: u32,
+    segment_code: u8,
+    own: (u32, u32),
+    pause: Option<(u32, u32)>,
+) -> bool {
+    let floor = if segment_code == EXCHANGE_SEGMENT_MCX_COMM {
+        MCX_CANDLE_SESSION_OPEN_SECS_OF_DAY_IST
+    } else {
+        CANDLE_SESSION_OPEN_SECS_OF_DAY_IST
+    };
+    let (start, end) = own;
+    secs_of_day < start.max(floor)
+        || secs_of_day >= end
+        || pause.is_some_and(|(from, to)| secs_of_day >= from && secs_of_day < to)
+}
 
 #[inline]
 fn started_before_capture(bucket_start: u32, captured_from: u32, segment_code: u8) -> bool {
@@ -4197,6 +4216,15 @@ fn started_before_capture(bucket_start: u32, captured_from: u32, segment_code: u
     captured_from % SECS_PER_DAY > open_sod
 }
 
+/// Pure core of [`capture_is_mid_session`] given an already-resolved session
+/// open `open_sod` (seconds of IST day). O(1).
+#[inline]
+const fn capture_is_mid_session_for_open(live_from: u32, fold_secs: u32, open_sod: u32) -> bool {
+    live_from != 0
+        && live_from / SECS_PER_DAY == fold_secs / SECS_PER_DAY
+        && live_from % SECS_PER_DAY > open_sod.saturating_sub(PRE_OPEN_DIAL_WINDOW_SECS)
+}
+
 /// `true` when this process may have begun LISTENING after the session open
 /// on the same IST day as `fold_secs` (09:00 on MCX, 09:15 on regular NSE/BSE
 /// days, or the Muhurat session open on a Muhurat date): a restart when
@@ -4205,9 +4233,7 @@ fn started_before_capture(bucket_start: u32, captured_from: u32, segment_code: u
 #[inline]
 fn capture_is_mid_session(live_from: u32, fold_secs: u32, segment_code: u8) -> bool {
     let open_sod = effective_candle_session_open_secs_for_segment(fold_secs, segment_code);
-    live_from != 0
-        && live_from / SECS_PER_DAY == fold_secs / SECS_PER_DAY
-        && live_from % SECS_PER_DAY > open_sod.saturating_sub(PRE_OPEN_DIAL_WINDOW_SECS)
+    capture_is_mid_session_for_open(live_from, fold_secs, open_sod)
 }
 
 /// How long before the 09:00 candle session open a boot may still be

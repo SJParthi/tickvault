@@ -242,12 +242,48 @@ pub struct GuardEnv {
 pub const OUT_OF_WINDOW_START_GRACE_MINUTES: i64 =
     crate::start_watchdog::CURFEW_START_GRACE_MINUTES;
 
+/// Per-call timeout (seconds) for best-effort optional SSM calls, matching
+/// [`crate::start_watchdog::AWS_OPTIONAL_SSM_TIMEOUT_SECS`].
+pub const AWS_OPTIONAL_SSM_TIMEOUT_SECS: u64 = crate::start_watchdog::AWS_OPTIONAL_SSM_TIMEOUT_SECS;
+
+async fn get_optional_ssm_parameter<S: SsmApi>(ssm: &S, param: &str) -> Result<String, String> {
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(AWS_OPTIONAL_SSM_TIMEOUT_SECS),
+        ssm.get_parameter(param),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(format!(
+            "SSM get_parameter({param}) timed out after {AWS_OPTIONAL_SSM_TIMEOUT_SECS}s"
+        )),
+    }
+}
+
+async fn put_optional_ssm_parameter<S: SsmApi>(
+    ssm: &S,
+    param: &str,
+    value: &str,
+) -> Result<(), String> {
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(AWS_OPTIONAL_SSM_TIMEOUT_SECS),
+        ssm.put_parameter(param, value),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(format!(
+            "SSM put_parameter({param}) timed out after {AWS_OPTIONAL_SSM_TIMEOUT_SECS}s"
+        )),
+    }
+}
+
 /// Legacy `_read_keep_alive_until`, shared shape with the start-watchdog:
 /// `None` = no (usable) override. Never raises; any failure is "no override",
 /// so the guard stays armed — fail-open here would silently disable budget
 /// protection.
 pub async fn read_keep_alive_until<S: SsmApi>(ssm: &S, param: &str) -> Option<DateTime<Utc>> {
-    match ssm.get_parameter(param).await {
+    match get_optional_ssm_parameter(ssm, param).await {
         Ok(raw) => {
             let parsed = crate::start_watchdog::parse_keep_alive_timestamp(&raw);
             if parsed.is_none() && !raw.trim().is_empty() {
@@ -302,7 +338,7 @@ pub async fn read_drain_hold<S: SsmApi>(
     param: &str,
     now_utc: DateTime<Utc>,
 ) -> crate::drain_hold::DrainHold {
-    let raw = match ssm.get_parameter(param).await {
+    let raw = match get_optional_ssm_parameter(ssm, param).await {
         Ok(raw) => Some(raw),
         Err(exc) => {
             info!(error = %exc, "drain hold unavailable — no hold");
@@ -320,7 +356,7 @@ async fn read_drain_hold_for_muhurat<S: SsmApi>(
     env: &GuardEnv,
     now_utc: DateTime<Utc>,
 ) -> crate::drain_hold::DrainHold {
-    let raw = match ssm.get_parameter(&env.drain_hold_param).await {
+    let raw = match get_optional_ssm_parameter(ssm, &env.drain_hold_param).await {
         Ok(raw) => Some(raw),
         Err(exc) => {
             info!(error = %exc, "drain hold unavailable — no hold");
@@ -842,7 +878,7 @@ _instance_: `{instance_id}` — up {hrs_up:.1}h this boot.\n\
 /// `None` (fail-open: the classifier then pings; one ping beats a silent
 /// guard). Non-object JSON also reads as None (legacy `isinstance(dict)`).
 pub async fn load_ping_state<P: SsmApi>(ssm: &P, param: &str) -> Option<Value> {
-    match ssm.get_parameter(param).await {
+    match get_optional_ssm_parameter(ssm, param).await {
         Ok(raw) => match serde_json::from_str::<Value>(&raw) {
             Ok(v) if v.is_object() => Some(v),
             Ok(_) => None,
@@ -862,7 +898,7 @@ pub async fn load_ping_state<P: SsmApi>(ssm: &P, param: &str) -> Option<Value> {
 /// logged and the handler still returns ok (worst case: one duplicate
 /// ping/hour until the write lands — duplicate-over-silent).
 pub async fn save_ping_state<P: SsmApi>(ssm: &P, param: &str, state: &Value) -> bool {
-    match ssm.put_parameter(param, &state.to_string()).await {
+    match put_optional_ssm_parameter(ssm, param, &state.to_string()).await {
         Ok(()) => true,
         Err(e) => {
             warn!(error = %e, "ping-state write failed (next hour may re-ping)");
@@ -908,7 +944,13 @@ async fn finish_breach_stop<N: SnsApi, V: EventsApi, P: SsmApi>(
     now_utc: DateTime<Utc>,
 ) -> Result<Value, String> {
     let month = crate::budget_stop_latch::billing_month_utc(now_utc);
-    let (latch_ok, latch_line) = match ssm.put_parameter(&env.budget_stop_param, &month).await {
+    let (latch_ok, latch_line) = match put_optional_ssm_parameter(
+        ssm,
+        &env.budget_stop_param,
+        &month,
+    )
+    .await
+    {
         Ok(()) => (
             true,
             format!(
@@ -1001,9 +1043,10 @@ aws ssm delete-parameter --name {param}\n  aws events enable-rule --name {rule}\
     }))
 }
 
-/// How recent a stop must be for [`finish_interrupted_breach_stop`]. Lambda
-/// retries a failed run after about one minute and again after two more.
-const INTERRUPTED_STOP_MAX_AGE_MINUTES: i64 = 10;
+/// How recent a stop must be for [`finish_interrupted_breach_stop`]. Widened
+/// to 65 minutes (Wave 48) so it covers one full hourly `:50` guard interval
+/// in addition to Lambda's immediate async retries.
+const INTERRUPTED_STOP_MAX_AGE_MINUTES: i64 = 65;
 
 /// Finishes a breach stop whose run died right after stopping the box
 /// (2026-12-24): without this the retry saw a stopped box and did nothing, so
@@ -1011,8 +1054,9 @@ const INTERRUPTED_STOP_MAX_AGE_MINUTES: i64 = 10;
 /// stopped minutes ago, no latch names this month and the spend is at or above
 /// the line. The latch it writes is what makes it happen once.
 ///
-/// The short age is deliberate: an owner who deletes the latch and turns the
-/// rule back on hours after a stop is not overruled by the next hourly run.
+/// The bounded age (65 min, one hourly guard interval) ensures an owner who
+/// deletes the latch and turns the rule back on hours after a stop is not
+/// overruled by later hourly runs.
 async fn finish_interrupted_breach_stop<N, V, B, P>(
     env: &GuardEnv,
     inst: &GuardInstance,
@@ -1035,7 +1079,9 @@ where
     if inst.state != "stopping" && !(inst.state == "stopped" && just_stopped) {
         return Ok(None);
     }
-    let raw = ssm.get_parameter(&env.budget_stop_param).await.ok();
+    let raw = get_optional_ssm_parameter(ssm, &env.budget_stop_param)
+        .await
+        .ok();
     if crate::budget_stop_latch::budget_stop_is_latched(raw.as_deref(), now_utc) {
         return Ok(None);
     }
@@ -1079,7 +1125,9 @@ pub async fn release_expired_budget_stop<N: SnsApi, V: EventsApi, P: SsmApi>(
     if env.start_rule_name.is_empty() {
         return false;
     }
-    let raw = ssm.get_parameter(&env.budget_stop_param).await.ok();
+    let raw = get_optional_ssm_parameter(ssm, &env.budget_stop_param)
+        .await
+        .ok();
     if !crate::budget_stop_latch::latch_names_an_earlier_month(raw.as_deref(), now_utc) {
         return false;
     }
@@ -1092,9 +1140,12 @@ pub async fn release_expired_budget_stop<N: SnsApi, V: EventsApi, P: SsmApi>(
         error!(code = "LAMBDA-AWS-02", error = %e, rule = %env.start_rule_name, "events:EnableRule for the new-month budget-stop release failed");
         return false;
     }
-    if let Err(e) = ssm
-        .put_parameter(&env.budget_stop_param, &format!("released-{old_month}"))
-        .await
+    if let Err(e) = put_optional_ssm_parameter(
+        ssm,
+        &env.budget_stop_param,
+        &format!("released-{old_month}"),
+    )
+    .await
     {
         // The rule is back on, which is what matters; a stale latch only
         // means the next run re-enables an already-enabled rule.
@@ -1167,7 +1218,9 @@ pub async fn hold_current_month_budget_stop<V: EventsApi, B: BudgetsApi, P: SsmA
     if env.start_rule_name.is_empty() {
         return false;
     }
-    let raw = ssm.get_parameter(&env.budget_stop_param).await.ok();
+    let raw = get_optional_ssm_parameter(ssm, &env.budget_stop_param)
+        .await
+        .ok();
     if !crate::budget_stop_latch::budget_stop_is_latched(raw.as_deref(), now_utc) {
         return false;
     }
@@ -3041,7 +3094,11 @@ aws events enable-rule --name tv-prod-daily-start\n"
         let over = FakeBudgets {
             amount: Some(1_000.0),
         };
-        for (state, stopped_mins_ago) in [("stopping", None), ("stopped", Some(1))] {
+        for (state, stopped_mins_ago) in [
+            ("stopping", None),
+            ("stopped", Some(1)),
+            ("stopped", Some(64)),
+        ] {
             let (mut ec2, sns, events, _, ssm) = stopped_with_latch(None);
             ec2.state = state.to_string();
             ec2.stopped_at = stopped_mins_ago.map(|m| in_window() - Duration::minutes(m));
@@ -3061,9 +3118,9 @@ aws events enable-rule --name tv-prod-daily-start\n"
             assert_eq!(again["noop"], json!(true));
             assert_eq!(sns.published.borrow().len(), 1);
         }
-        // An old stop, or spend under the line, is an ordinary stopped box.
+        // An old stop (> 65m), or spend under the line, is an ordinary stopped box.
         let under = FakeBudgets { amount: Some(0.4) };
-        for (mins, budgets) in [(11, &over), (1, &under)] {
+        for (mins, budgets) in [(66, &over), (1, &under)] {
             let (mut ec2, sns, events, _, ssm) = stopped_with_latch(None);
             ec2.stopped_at = Some(in_window() - Duration::minutes(mins));
             let out = run_scenario(&ec2, &sns, &events, budgets, in_window(), &ssm).await;
@@ -4899,6 +4956,73 @@ aws events enable-rule --name tv-prod-daily-start\n"
         assert_eq!(holiday_out["noop"], json!(false));
         assert_eq!(holiday_out["was_state"], json!("running"));
         assert_eq!(holiday_ec2.stopped.borrow().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_wave48_stalled_ssm_times_out_at_5s_without_blocking_stop_or_alert() {
+        struct HangingSsm;
+        impl SsmApi for HangingSsm {
+            async fn get_parameter(&self, _name: &str) -> Result<String, String> {
+                std::future::pending::<Result<String, String>>().await
+            }
+            async fn put_parameter(&self, _name: &str, _value: &str) -> Result<(), String> {
+                std::future::pending::<Result<(), String>>().await
+            }
+        }
+
+        // 1. Out-of-window stop: hanging optional SSM reads (drain_hold / keep_alive)
+        // must time out after 5s each and still stop the EC2 instance + page SNS.
+        let now = utc(2026, 12, 25, 5, 30); // NSE holiday 11:00 IST
+        let ec2 = FakeEc2::launched_at("running", utc(2026, 12, 25, 3, 0));
+        let sns = FakeSns::default();
+        let events = FakeEvents::new();
+        let started = tokio::time::Instant::now();
+        let out = run_guard(
+            &test_env(),
+            &ec2,
+            &sns,
+            &events,
+            &FakeBudgets { amount: Some(10.0) },
+            &HangingSsm,
+            now,
+        )
+        .await
+        .expect("out-of-window stop completes despite hanging SSM");
+        assert_eq!(out["ok"], json!(true));
+        assert_eq!(ec2.stopped.borrow().len(), 1);
+        assert_eq!(sns.published.borrow().len(), 1);
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(AWS_OPTIONAL_SSM_TIMEOUT_SECS),
+            "timeout must fire at AWS_OPTIONAL_SSM_TIMEOUT_SECS"
+        );
+
+        // 2. Breach stop: hanging SSM PutParameter for the budget-stop latch must
+        // time out at 5s so EventBridge DisableRule and SNS breach page still fire.
+        let breach_ec2 = FakeEc2::new("running");
+        let breach_sns = FakeSns::default();
+        let breach_events = FakeEvents::new();
+        let breach_out = run_guard(
+            &test_env(),
+            &breach_ec2,
+            &breach_sns,
+            &breach_events,
+            &FakeBudgets {
+                amount: Some(1_000.0),
+            },
+            &HangingSsm,
+            in_window(),
+        )
+        .await
+        .expect("breach stop completes despite hanging SSM PutParameter");
+        assert_eq!(breach_out["breach"], json!(true));
+        assert_eq!(breach_out["latch_ok"], json!(false));
+        assert_eq!(breach_out["disable_ok"], json!(true));
+        assert_eq!(breach_ec2.stopped.borrow().len(), 1);
+        assert_eq!(
+            *breach_events.disabled.borrow(),
+            vec!["tv-prod-daily-start"]
+        );
+        assert_eq!(breach_sns.published.borrow().len(), 1);
     }
 }
 

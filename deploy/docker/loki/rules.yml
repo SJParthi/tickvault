@@ -26,7 +26,7 @@ groups:
       - alert: ErrorBurst
         expr: |
           sum by (code) (count_over_time(
-            {service="tv-app"} | json | level="ERROR" [5m]
+            {service="tv-app", stream="errors_jsonl"} | json | level="ERROR" [5m]
           )) > 5
         for: 1m
         labels:
@@ -45,8 +45,9 @@ groups:
       - alert: FlushErrorStorm
         expr: |
           sum(count_over_time(
-            {service="tv-app"}
+            {service="tv-app", stream="errors_jsonl"}
             |~ "(flush|drain|persist).*(failed|error)"
+            | json
             | level="ERROR" [5m]
           )) > 10
         for: 2m
@@ -64,7 +65,7 @@ groups:
       - alert: AuthFailureBurst
         expr: |
           sum(count_over_time(
-            {service="tv-app"}
+            {service="tv-app", stream="errors_jsonl"}
             | json
             | level="ERROR"
             | code=~"DH-901|DH-902|DATA-807|DATA-808|DATA-809|DATA-810|AUTH-GAP-01|AUTH-GAP-02"
@@ -87,12 +88,12 @@ groups:
         expr: |
           (
             sum by (code) (count_over_time(
-              {service="tv-app"} | json | level="ERROR" [15m]
+              {service="tv-app", stream="errors_jsonl"} | json | level="ERROR" [15m]
             )) > 0
           )
           unless ignoring (instance) (
             sum by (code) (count_over_time(
-              {service="tv-app"} | json | level="ERROR" [24h] offset 15m
+              {service="tv-app", stream="errors_jsonl"} | json | level="ERROR" [24h] offset 15m
             )) > 0
           )
         for: 1m

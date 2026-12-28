@@ -121,11 +121,133 @@ fn grep_pattern_description() -> String {
 // Small legacy-runtime-parity helpers
 // ---------------------------------------------------------------------------
 
+/// Maximum regex pattern length accepted by [`tool_grep_codebase`] (bytes).
+const GREP_PATTERN_MAX_BYTES: usize = 1_024;
+
+/// Compiled NFA and DFA size cap for [`tool_grep_codebase`] regexes (256 KiB).
+const GREP_REGEX_SIZE_LIMIT_BYTES: usize = 256 * 1024;
+
 /// legacy text-mode universal-newline translation (`\r\n`/`\r` -> `\n`) —
 /// applied everywhere the retired reference implementation reads files / subprocess output in text
 /// mode (read_text, open(..., "r"), subprocess text=True).
-fn legacy_textmode(text: &str) -> String {
-    text.replace("\r\n", "\n").replace('\r', "\n")
+///
+/// Short-circuits with `Cow::Borrowed` when no `\r` byte is present, avoiding a
+/// redundant 64 MiB `String` allocation on Linux `\n`-delimited logs.
+fn legacy_textmode(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('\r') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    std::borrow::Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
+/// Owned counterpart of [`legacy_textmode`] that moves `text` untouched when
+/// it contains no `\r`.
+fn legacy_textmode_owned(text: String) -> String {
+    if !text.contains('\r') {
+        text
+    } else {
+        legacy_textmode(&text).into_owned()
+    }
+}
+
+/// Forward streaming line iterator over raw bytes matching [`legacy_splitlines`]
+/// (`\n`, `\r\n`, `\r`) without decoding the whole file or allocating a `Vec<&str>`.
+struct RawLines<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> RawLines<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+}
+
+impl<'a> Iterator for RawLines<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pos >= self.bytes.len() {
+            return None;
+        }
+        let start = self.pos;
+        let mut i = start;
+        while i < self.bytes.len() {
+            match self.bytes[i] {
+                b'\n' => {
+                    self.pos = i + 1;
+                    return Some(&self.bytes[start..i]);
+                }
+                b'\r' => {
+                    self.pos = if i + 1 < self.bytes.len() && self.bytes[i + 1] == b'\n' {
+                        i + 2
+                    } else {
+                        i + 1
+                    };
+                    return Some(&self.bytes[start..i]);
+                }
+                _ => i += 1,
+            }
+        }
+        self.pos = self.bytes.len();
+        Some(&self.bytes[start..])
+    }
+}
+
+/// Reverse streaming line iterator over raw bytes yielding the exact reverse
+/// sequence of [`RawLines`] (and [`legacy_splitlines`]) in O(1) memory.
+struct RevRawLines<'a> {
+    bytes: &'a [u8],
+    end: usize,
+    done: bool,
+}
+
+impl<'a> RevRawLines<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        if bytes.is_empty() {
+            return Self {
+                bytes,
+                end: 0,
+                done: true,
+            };
+        }
+        let end = if bytes.ends_with(b"\r\n") {
+            bytes.len() - 2
+        } else if bytes.ends_with(b"\n") || bytes.ends_with(b"\r") {
+            bytes.len() - 1
+        } else {
+            bytes.len()
+        };
+        Self {
+            bytes,
+            end,
+            done: false,
+        }
+    }
+}
+
+impl<'a> Iterator for RevRawLines<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let mut i = self.end;
+        while i > 0 && self.bytes[i - 1] != b'\n' && self.bytes[i - 1] != b'\r' {
+            i -= 1;
+        }
+        let line = &self.bytes[i..self.end];
+        if i == 0 {
+            self.done = true;
+            self.end = 0;
+        } else if self.bytes[i - 1] == b'\n' && i >= 2 && self.bytes[i - 2] == b'\r' {
+            self.end = i - 2;
+        } else {
+            self.end = i - 1;
+        }
+        Some(line)
+    }
 }
 
 /// legacy file-object line iteration semantics AFTER universal-newline
@@ -526,26 +648,36 @@ pub fn tool_tail_errors(ctx: &Ctx, limit: i64, code: Option<&str>) -> Value {
         if cut {
             truncated_files.push(name.clone());
         }
-        let raw = decode_utf8_replace(tail);
-        let text = legacy_textmode(&raw);
-        let lines = legacy_splitlines(&text);
-        for line in lines.iter().rev() {
-            let Some(ev) = parse_event(line) else {
-                continue;
-            };
-            if let Some(want) = code {
-                let got = ev
-                    .as_object()
-                    .and_then(|o| o.get("code"))
-                    .and_then(Value::as_str);
-                if got != Some(want) {
+        let needed = limit.saturating_sub(events.len() as i64);
+        let fast_start = if code.is_none() {
+            keep_last_lines(tail, needed).0
+        } else {
+            0
+        };
+        let mut scan_slice = |slice: &[u8]| -> bool {
+            for raw_line in RevRawLines::new(slice) {
+                let line = String::from_utf8_lossy(raw_line);
+                let Some(ev) = parse_event(&line) else {
                     continue;
+                };
+                if let Some(want) = code {
+                    let got = ev
+                        .as_object()
+                        .and_then(|o| o.get("code"))
+                        .and_then(Value::as_str);
+                    if got != Some(want) {
+                        continue;
+                    }
+                }
+                events.push(ev);
+                if events.len() as i64 >= limit {
+                    return true;
                 }
             }
-            events.push(ev);
-            if events.len() as i64 >= limit {
-                break;
-            }
+            events.len() as i64 >= limit
+        };
+        if !scan_slice(&tail[fast_start..]) && fast_start > 0 {
+            scan_slice(&tail[..fast_start]);
         }
         if events.len() as i64 >= limit {
             break;
@@ -693,10 +825,9 @@ pub fn tool_list_novel_signatures(ctx: &Ctx, since_minutes: i64) -> Result<Value
         if cut {
             truncated_files.push(name.clone());
         }
-        let raw = decode_utf8_replace(tail);
-        let text = legacy_textmode(&raw);
-        for line in legacy_splitlines(&text) {
-            let Some(ev) = parse_event(line) else {
+        for raw_line in RawLines::new(tail) {
+            let line = String::from_utf8_lossy(raw_line);
+            let Some(ev) = parse_event(&line) else {
                 continue;
             };
             let Some(obj) = ev.as_object() else {
@@ -851,7 +982,8 @@ pub fn tool_triage_log_tail(ctx: &Ctx, limit: i64) -> Value {
     let limit = clamp_tail_limit(limit);
     let tail_bytes = &bytes[read_start..];
     let (lines_start, lines_read) = keep_last_lines(tail_bytes, limit);
-    let text = legacy_textmode(&decode_utf8_replace(&tail_bytes[lines_start..]));
+    let raw = decode_utf8_replace(&tail_bytes[lines_start..]);
+    let text = legacy_textmode(&raw);
     let lines = legacy_splitlines(&text);
     let tail: &[&str] = if lines.len() as i64 > limit {
         legacy_neg_slice(&lines, limit)
@@ -905,11 +1037,10 @@ pub fn tool_signature_history(ctx: &Ctx, signature: &Value, limit: i64) -> Value
         if cut {
             truncated_files.push(name.clone());
         }
-        let raw = decode_utf8_replace(tail);
-        let text = legacy_textmode(&raw);
         // Newest first, like the files: at the limit the OLDEST are left out.
-        for line in legacy_splitlines(&text).iter().rev() {
-            let Some(ev) = parse_event(line) else {
+        for raw_line in RevRawLines::new(tail) {
+            let line = String::from_utf8_lossy(raw_line);
+            let Some(ev) = parse_event(&line) else {
                 continue;
             };
             let Some(obj) = ev.as_object() else {
@@ -1676,7 +1807,7 @@ pub(crate) fn run_with_timeout(
                         }
                     }
                 };
-                let mut stderr_text = legacy_textmode(&decode_utf8_replace(&stderr));
+                let mut stderr_text = legacy_textmode_owned(decode_utf8_replace(&stderr));
                 let truncated = !stdout_drained
                     || !stderr_drained
                     || out_cap_hit.load(Ordering::Relaxed)
@@ -1686,7 +1817,7 @@ pub(crate) fn run_with_timeout(
                 }
                 return Ok(ProcResult {
                     code,
-                    stdout: legacy_textmode(&decode_utf8_replace(&stdout)),
+                    stdout: legacy_textmode_owned(decode_utf8_replace(&stdout)),
                     stderr: stderr_text,
                     truncated,
                 });
@@ -1703,8 +1834,8 @@ pub(crate) fn run_with_timeout(
                     let (stdout, _) = collect_bounded_stream(&out_buffer, &out_done, reap_by);
                     let (stderr, _) = collect_bounded_stream(&err_buffer, &err_done, reap_by);
                     return Err(ProcError::Timeout {
-                        stdout: legacy_textmode(&decode_utf8_replace(&stdout)),
-                        stderr: legacy_textmode(&decode_utf8_replace(&stderr)),
+                        stdout: legacy_textmode_owned(decode_utf8_replace(&stdout)),
+                        stderr: legacy_textmode_owned(decode_utf8_replace(&stderr)),
                     });
                 }
                 std::thread::sleep(Duration::from_millis(PROC_POLL_INTERVAL_MS));
@@ -1989,7 +2120,8 @@ pub fn tool_app_log_tail(ctx: &Ctx, limit: i64, date: Option<&str>) -> Value {
     let tail_bytes = &bytes[read_start..];
     let mut total_bytes_read = bytes.len() as u64;
     let (lines_start, lines_read) = keep_last_lines(tail_bytes, limit);
-    let text = legacy_textmode(&decode_utf8_replace(&tail_bytes[lines_start..]));
+    let raw = decode_utf8_replace(&tail_bytes[lines_start..]);
+    let text = legacy_textmode(&raw);
     let parsed_lines = legacy_file_lines(&text);
     let mut total_lines = if lines_read as i64 > limit {
         lines_read
@@ -2062,7 +2194,8 @@ pub fn tool_app_log_tail(ctx: &Ctx, limit: i64, date: Option<&str>) -> Value {
             let needed = limit_usize.saturating_sub(collected_count);
             let needed_i64 = i64::try_from(needed).unwrap_or(LOG_TAIL_MAX_LINES);
             let (prev_lines_start, prev_lines_read) = keep_last_lines(prev_slice, needed_i64);
-            let prev_text = legacy_textmode(&decode_utf8_replace(&prev_slice[prev_lines_start..]));
+            let prev_raw = decode_utf8_replace(&prev_slice[prev_lines_start..]);
+            let prev_text = legacy_textmode(&prev_raw);
             let prev_parsed = legacy_file_lines(&prev_text);
             let prev_total = if prev_lines_read as i64 > needed_i64 {
                 prev_lines_read
@@ -2218,7 +2351,8 @@ fn grep_single_file(
         return Ok(());
     }
     budget.bytes_read = budget.bytes_read.saturating_add(bytes.len() as u64);
-    let text = legacy_textmode(&decode_utf8_ignore(&bytes));
+    let raw = decode_utf8_ignore(&bytes);
+    let text = legacy_textmode(&raw);
     for (idx, line) in legacy_file_lines(&text).iter().enumerate() {
         if regex.is_match(line) {
             let rel = match legacy_relative_to(path, root) {
@@ -2397,7 +2531,22 @@ pub fn tool_grep_codebase(
             }));
         }
     }
-    let regex = match regex::Regex::new(pattern) {
+    if pattern.len() > GREP_PATTERN_MAX_BYTES {
+        return Ok(json!({
+            "ok": false,
+            "pattern": pattern,
+            "error": format!(
+                "invalid regex: pattern length {} exceeds {} byte cap",
+                pattern.len(),
+                GREP_PATTERN_MAX_BYTES
+            ),
+        }));
+    }
+    let regex = match regex::RegexBuilder::new(pattern)
+        .size_limit(GREP_REGEX_SIZE_LIMIT_BYTES)
+        .dfa_size_limit(GREP_REGEX_SIZE_LIMIT_BYTES)
+        .build()
+    {
         Ok(r) => r,
         Err(err) => {
             // Rust regex error text differs from the legacy runtime `re.error` —
@@ -6503,6 +6652,137 @@ mod failure_arm_tests {
                 .as_str()
                 .is_some_and(|e| e.contains("20000")),
             "oversized SQL must report MAX_SQL_LEN refusal: {sql_res}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_wave48_cow_textmode_streaming_lines_and_grep_regex_caps() {
+        use std::borrow::Cow;
+
+        // 1. legacy_textmode short-circuits with Cow::Borrowed when no '\r' exists.
+        assert!(matches!(
+            legacy_textmode("alpha\nbeta\ngamma\n"),
+            Cow::Borrowed("alpha\nbeta\ngamma\n")
+        ));
+        assert!(matches!(
+            legacy_textmode("alpha\r\nbeta\rgamma"),
+            Cow::Owned(ref s) if s == "alpha\nbeta\ngamma"
+        ));
+        assert_eq!(
+            legacy_textmode_owned("plain\nlines\n".to_string()),
+            "plain\nlines\n"
+        );
+        assert_eq!(
+            legacy_textmode_owned("win\r\nmac\rend".to_string()),
+            "win\nmac\nend"
+        );
+
+        // 2. RawLines & RevRawLines exact parity with legacy_splitlines across LF/CRLF/CR/empty/invalid UTF-8.
+        let corpus: &[&[u8]] = &[
+            b"",
+            b"\n",
+            b"\r\n",
+            b"\r",
+            b"\n\r",
+            b"\r\n\r",
+            b"\r\r\n",
+            b"\r\n\n",
+            b"single",
+            b"a\nb\n",
+            b"a\r\nb\r\n",
+            b"a\rb\r",
+            b"a\r\n\nb\rc",
+            b"ok\n\xff\xfe bad\nlast\r\n",
+        ];
+        for bytes in corpus {
+            let raw = decode_utf8_replace(bytes);
+            let text = legacy_textmode(&raw);
+            let expected: Vec<String> = legacy_splitlines(&text)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            let fwd: Vec<String> = RawLines::new(bytes)
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .collect();
+            let rev: Vec<String> = RevRawLines::new(bytes)
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .collect();
+            let mut rev_reversed = rev;
+            rev_reversed.reverse();
+            assert_eq!(fwd, expected, "RawLines mismatch on {bytes:?}");
+            assert_eq!(rev_reversed, expected, "RevRawLines mismatch on {bytes:?}");
+        }
+
+        // 3. Streaming tool_tail_errors (fast-path + fallback over trailing corrupt/blank lines),
+        //    tool_list_novel_signatures, and tool_signature_history.
+        let dir = std::env::temp_dir().join(format!(
+            "tv-mcp-wave48-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let machine_dir = dir.join("data/logs/machine");
+        std::fs::create_dir_all(&machine_dir).unwrap();
+        let now_rfc = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let mut payload = Vec::new();
+        for idx in 1..=5 {
+            let line = format!(
+                "{{\"timestamp\":\"{now_rfc}\",\"level\":\"ERROR\",\"code\":\"W48-0{idx}\",\"target\":\"tv::test\",\"message\":\"err {idx}\"}}\n"
+            );
+            payload.extend_from_slice(line.as_bytes());
+        }
+        // Append trailing blank + invalid UTF-8 + non-JSON lines to force tail_errors fast-path fallback.
+        payload.extend_from_slice(b"\nnot-json\r\n\xff\xfe corrupt\n\n");
+        std::fs::write(machine_dir.join("errors.jsonl.2026-12-28-05"), &payload).unwrap();
+
+        let ctx = Ctx {
+            repo_root: dir.clone(),
+            cfg: config::EndpointsConfig::default(),
+        };
+        let tailed = tool_tail_errors(&ctx, 3, None);
+        assert_eq!(tailed["count"], json!(3));
+        assert_eq!(tailed["events"][0]["code"], json!("W48-05"));
+        assert_eq!(tailed["events"][1]["code"], json!("W48-04"));
+        assert_eq!(tailed["events"][2]["code"], json!("W48-03"));
+
+        let filtered = tool_tail_errors(&ctx, 2, Some("W48-02"));
+        assert_eq!(filtered["count"], json!(1));
+        assert_eq!(filtered["events"][0]["code"], json!("W48-02"));
+
+        let novel = tool_list_novel_signatures(&ctx, 24).unwrap();
+        assert_eq!(novel["novel_count"], json!(5));
+        let sig = novel["novel"][0]["signature"].as_str().unwrap().to_string();
+        let hist = tool_signature_history(&ctx, &json!(sig), 10);
+        assert_eq!(hist["count"], json!(1));
+
+        // 4. tool_grep_codebase caps pattern length at 1024 bytes and compiled regex size at 256 KiB.
+        std::fs::write(dir.join("sample.rs"), "fn hello_wave48() {}\n").unwrap();
+        let ok_grep = tool_grep_codebase(&ctx, "hello_wave48", Some("sample.rs"), None).unwrap();
+        assert_eq!(ok_grep["ok"], json!(true));
+        assert_eq!(ok_grep["match_count"], json!(1));
+
+        let too_long = "a".repeat(GREP_PATTERN_MAX_BYTES + 1);
+        let long_res = tool_grep_codebase(&ctx, &too_long, Some("sample.rs"), None).unwrap();
+        assert_eq!(long_res["ok"], json!(false));
+        assert!(
+            long_res["error"]
+                .as_str()
+                .is_some_and(|e| e.starts_with("invalid regex:") && e.contains("1024")),
+            "oversized pattern must fail with invalid regex error: {long_res}"
+        );
+
+        let huge_nfa = "a{1000}{1000}";
+        let nfa_res = tool_grep_codebase(&ctx, huge_nfa, Some("sample.rs"), None).unwrap();
+        assert_eq!(nfa_res["ok"], json!(false));
+        assert!(
+            nfa_res["error"]
+                .as_str()
+                .is_some_and(|e| e.starts_with("invalid regex:")),
+            "oversized NFA must fail RegexBuilder size_limit: {nfa_res}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

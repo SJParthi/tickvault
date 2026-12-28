@@ -262,17 +262,30 @@ impl ChainKeeper {
 
     /// One packet, with the spot of now. A packet of another day is not taken.
     /// Past the subscription ceiling a new contract is not taken either (no
-    /// more can be on our sockets). O(1).
+    /// more can be on our sockets). Single `ahash` probe on updates, O(1).
     pub fn on_packet(&mut self, p: &ChainPacket, spot_paise: Option<i64>) {
         if p.received_ist_ns.div_euclid(SECS_PER_DAY * NANOS_PER_SEC) != self.day {
             return;
         }
         let key = (p.security_id, p.segment);
-        if self.held.len() >= MAX_DAILY_UNIVERSE_SIZE && !self.held.contains_key(&key) {
+        if let Some(held) = self.held.get_mut(&key) {
+            self.since_ist_ns.get_or_insert(p.received_ist_ns);
+            if held.reading.is_late(p) {
+                return;
+            }
+            held.flow.note(&held.reading, p);
+            held.reading.take(p, spot_paise);
+            if p.received_ist_ns <= self.lost_by_ist_ns {
+                // A lost packet can lie between this one and the next.
+                held.reading.loss_seq = p.loss_seq.wrapping_sub(1);
+            }
+            return;
+        }
+        if self.held.len() >= MAX_DAILY_UNIVERSE_SIZE {
             return;
         }
         self.since_ist_ns.get_or_insert(p.received_ist_ns);
-        let held = self.held.entry(key).or_default();
+        let mut held = Held::default();
         if held.reading.is_late(p) {
             return;
         }
@@ -282,6 +295,7 @@ impl ChainKeeper {
             // A lost packet can lie between this one and the next.
             held.reading.loss_seq = p.loss_seq.wrapping_sub(1);
         }
+        self.held.insert(key, held);
     }
 
     /// The picture at `at`, or `None` while there is no contract to show.

@@ -744,10 +744,23 @@ fn forget_staged(root: &Path) {
     let _ = fs::remove_file(root.join(STAGED_APP));
 }
 
+/// RAII guard for `.restore-lock` (Issue #2395, `aarch64-musl` fork/exec
+/// fd-inheritance race): explicitly calls `flock(LOCK_UN)` in `Drop` BEFORE
+/// closing the file descriptor, so even if a concurrent thread's `fork`+`exec`
+/// briefly inherited the open file description, the exclusive lock is released
+/// immediately when this guard drops.
+struct RestoreLock(File);
+
+impl Drop for RestoreLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Waits for a restore that is already running (it ends by itself within
 /// about 15 minutes). The lock goes with the process that holds it. `None`
 /// when it cannot be taken: an unprotected restore beats none.
-fn one_at_a_time(root: &Path) -> Option<File> {
+fn one_at_a_time(root: &Path) -> Option<RestoreLock> {
     let path = root.join(BACKUPS).join(LOCK);
     let file = OpenOptions::new()
         .write(true)
@@ -760,7 +773,7 @@ fn one_at_a_time(root: &Path) -> Option<File> {
     if !file.metadata().ok()?.is_file() {
         return None;
     }
-    file.lock().ok().map(|()| file)
+    file.lock().ok().map(|()| RestoreLock(file))
 }
 
 /// Non-blocking exclusive `.restore-lock` acquisition for `--auto-restore`
@@ -768,7 +781,7 @@ fn one_at_a_time(root: &Path) -> Option<File> {
 /// Returns `Err` when another live process holds the lock or the lock path is
 /// unsafe; `Ok(None)` when the backups folder does not exist yet or the
 /// filesystem does not support `flock`.
-fn try_one_at_a_time(root: &Path) -> Result<Option<File>> {
+fn try_one_at_a_time(root: &Path) -> Result<Option<RestoreLock>> {
     let path = root.join(BACKUPS).join(LOCK);
     let file = match OpenOptions::new()
         .write(true)
@@ -786,7 +799,7 @@ fn try_one_at_a_time(root: &Path) -> Result<Option<File>> {
         return Err(failure("restore lock is not a regular file"));
     }
     match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(Some(RestoreLock(file))),
         Err(std::fs::TryLockError::WouldBlock) => {
             Err(failure("another restore is already running"))
         }
@@ -1603,11 +1616,20 @@ mod tests {
     fn test_one_at_a_time_makes_a_second_restore_wait() {
         let host = TestBox::crash_looped(3_600);
         let held = one_at_a_time(&host.root).expect("the lock");
+        // Issue #2395 (aarch64-musl): simulate a parallel child process that
+        // briefly inherited the open file description across fork+exec. Drop
+        // must explicitly call `flock(LOCK_UN)` before closing its fd so the
+        // inherited duplicate cannot keep `.restore-lock` held past `drop(held)`.
+        let inherited = held.0.try_clone().expect("duplicate lock fd");
         let path = host.root.join(BACKUPS).join(LOCK);
         let second = File::options().write(true).open(&path).unwrap();
         assert!(second.try_lock().is_err());
         drop(held);
-        assert!(second.try_lock().is_ok());
+        assert!(
+            second.try_lock().is_ok(),
+            "RestoreLock::drop must unlock explicitly even while an inherited fd is open"
+        );
+        drop(inherited);
         // No folder to put it in: the restore goes on without it.
         let empty = TestBox::new();
         assert!(one_at_a_time(&empty.root).is_none());

@@ -620,6 +620,7 @@ fn capture_rest_body_bounded(body: &str, max_chars: usize) -> String {
     //    unredacted prefix.
     let pre_redacted = redact_header_secret_fields(body);
     let pre_redacted = redact_aws_sigv4(&pre_redacted);
+    let pre_redacted = redact_escaped_json_fields(&pre_redacted, is_secret_key);
     let stripped: String = pre_redacted.chars().filter(|c| !c.is_control()).collect();
     let redacted = redact_jwt_like(&redact_url_params(&stripped));
     // Non-JWT credential shapes (security review 2026-06-10, HIGH + Wave-33):
@@ -985,48 +986,49 @@ fn redact_header_secret_fields(input: &str) -> String {
             while cred_start < bytes.len() && matches!(bytes[cred_start], b' ' | b'\t') {
                 cred_start += 1;
             }
-            if cred_start < bytes.len() {
-                if first_tok.eq_ignore_ascii_case("digest")
-                    || first_tok.eq_ignore_ascii_case("aws4-hmac-sha256")
+            if cred_start == bytes.len() {
+                break;
+            }
+            if first_tok.eq_ignore_ascii_case("digest")
+                || first_tok.eq_ignore_ascii_case("aws4-hmac-sha256")
+            {
+                let cred_end = find_header_line_end(input, cred_start);
+                if let Some(marker_len) = redaction_marker_prefix_len(&input[cred_start..])
+                    && cred_start + marker_len == cred_end
                 {
-                    let cred_end = find_header_line_end(input, cred_start);
-                    if let Some(marker_len) = redaction_marker_prefix_len(&input[cred_start..])
-                        && cred_start + marker_len == cred_end
-                    {
-                        i = cred_end;
-                        continue;
-                    }
-                    if cred_end > cred_start {
+                    i = cred_end;
+                    continue;
+                }
+                if cred_end > cred_start {
+                    out.push_str(&input[copy_from..cred_start]);
+                    out.push_str("[REDACTED]");
+                    copy_from = cred_end;
+                    i = cred_end;
+                    continue;
+                }
+            } else {
+                if let Some(marker_len) = redaction_marker_len(&input[cred_start..]) {
+                    let next_pos = cred_start + marker_len;
+                    let ext_end = extend_header_continuations(input, next_pos);
+                    if ext_end > next_pos {
                         out.push_str(&input[copy_from..cred_start]);
                         out.push_str("[REDACTED]");
-                        copy_from = cred_end;
-                        i = cred_end;
-                        continue;
+                        copy_from = ext_end;
+                        i = ext_end;
+                    } else {
+                        i = next_pos;
                     }
-                } else {
-                    if let Some(marker_len) = redaction_marker_len(&input[cred_start..]) {
-                        let next_pos = cred_start + marker_len;
-                        let ext_end = extend_header_continuations(input, next_pos);
-                        if ext_end > next_pos {
-                            out.push_str(&input[copy_from..cred_start]);
-                            out.push_str("[REDACTED]");
-                            copy_from = ext_end;
-                            i = ext_end;
-                        } else {
-                            i = next_pos;
-                        }
-                        continue;
-                    }
-                    let base_end = find_quoted_credential_end(bytes, cred_start)
-                        .unwrap_or_else(|| find_unquoted_token_end(input, cred_start));
-                    let cred_end = extend_header_continuations(input, base_end);
-                    if cred_end > cred_start {
-                        out.push_str(&input[copy_from..cred_start]);
-                        out.push_str("[REDACTED]");
-                        copy_from = cred_end;
-                        i = cred_end;
-                        continue;
-                    }
+                    continue;
+                }
+                let base_end = find_quoted_credential_end(bytes, cred_start)
+                    .unwrap_or_else(|| find_unquoted_token_end(input, cred_start));
+                let cred_end = extend_header_continuations(input, base_end);
+                if cred_end > cred_start {
+                    out.push_str(&input[copy_from..cred_start]);
+                    out.push_str("[REDACTED]");
+                    copy_from = cred_end;
+                    i = cred_end;
+                    continue;
                 }
             }
             i = cred_start;
@@ -1059,8 +1061,7 @@ fn redact_escaped_json_fields(input: &str, matches_key: impl Fn(&str) -> bool) -
         }
         let key_start = i + 2;
         let close_key = find_inner_escaped_quote(bytes, key_start);
-        if close_key + 1 >= bytes.len() || bytes[close_key] != b'\\' || bytes[close_key + 1] != b'"'
-        {
+        if !bytes[close_key..].starts_with(b"\\\"") {
             i = close_key;
             continue;
         }
@@ -1075,16 +1076,13 @@ fn redact_escaped_json_fields(input: &str, matches_key: impl Fn(&str) -> bool) -
                 while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                     j += 1;
                 }
-                if j + 1 < bytes.len() && bytes[j] == b'\\' && bytes[j + 1] == b'"' {
+                if bytes[j..].starts_with(b"\\\"") {
                     let value_start = j + 2;
                     let value_end = find_inner_escaped_quote(bytes, value_start);
                     out.push_str(&input[copy_from..value_start]);
                     out.push_str("[REDACTED]");
                     copy_from = value_end;
-                    i = if value_end + 1 < bytes.len()
-                        && bytes[value_end] == b'\\'
-                        && bytes[value_end + 1] == b'"'
-                    {
+                    i = if bytes[value_end..].starts_with(b"\\\"") {
                         value_end + 2
                     } else {
                         value_end
@@ -1118,7 +1116,7 @@ fn redact_telegram_bot_paths(input: &str) -> String {
     let mut copy_from = 0;
     let mut i = 0;
 
-    while i + 6 < bytes.len() {
+    while i + 7 <= bytes.len() {
         if bytes[i] == b'/'
             && bytes[i + 1..i + 4].eq_ignore_ascii_case(b"bot")
             && bytes[i + 4].is_ascii_digit()
@@ -1183,7 +1181,7 @@ fn redact_aws_sigv4(input: &str) -> String {
             && bytes[i..i + PREFIX.len()].eq_ignore_ascii_case(PREFIX)
             && matches!(bytes[i + PREFIX.len()], b' ' | b'\t')
         {
-            let mut cred_start = i + PREFIX.len() + 1;
+            let mut cred_start = i + PREFIX.len();
             while cred_start < bytes.len() && matches!(bytes[cred_start], b' ' | b'\t') {
                 cred_start += 1;
             }
@@ -1459,17 +1457,10 @@ fn redact_secret_params(input: &str) -> String {
                 result.push_str("[REDACTED]");
                 copy_from = inner_end;
             }
-            i = if inner_end < bytes.len() {
-                inner_end + 1
-            } else {
-                bytes.len()
-            };
+            i = inner_end;
             continue;
         }
-        if value_start + 1 < bytes.len()
-            && bytes[value_start] == b'\\'
-            && bytes[value_start + 1] == b'"'
-        {
+        if bytes[value_start..].starts_with(b"\\\"") {
             let inner_start = value_start + 2;
             let inner_end = find_inner_escaped_quote(bytes, inner_start);
             let inner = &input[inner_start..inner_end];
@@ -1478,14 +1469,7 @@ fn redact_secret_params(input: &str) -> String {
                 result.push_str("[REDACTED]");
                 copy_from = inner_end;
             }
-            i = if inner_end + 1 < bytes.len()
-                && bytes[inner_end] == b'\\'
-                && bytes[inner_end + 1] == b'"'
-            {
-                inner_end + 2
-            } else {
-                inner_end
-            };
+            i = inner_end;
             continue;
         }
 
@@ -3612,5 +3596,291 @@ mod tests {
             assert!(!captured.contains(leaked), "leaked {leaked:?}: {captured}");
         }
         assert_eq!(capture_rest_error_body(&captured), captured);
+    }
+
+    #[test]
+    fn test_wave48_is_auth_header_key_and_header_continuation_mutants() {
+        // Kills `is_auth_header_key -> true` (direct + behavioral).
+        assert!(is_auth_header_key("Authorization"));
+        assert!(is_auth_header_key("Proxy-Authorization"));
+        assert!(is_auth_header_key("proxy_authorization"));
+        assert!(!is_auth_header_key("access-token"));
+        assert!(!is_auth_header_key("x-api-key"));
+        assert!(!is_auth_header_key("token"));
+
+        // Non-auth header key whose value starts with an auth-scheme word must redact
+        // the first token directly rather than keeping the scheme word unredacted.
+        let non_auth_hdr = concat!("x-api", "-key: basic ", "tail_val");
+        assert_eq!(
+            redact_header_secret_fields(non_auth_hdr),
+            concat!("x-api", "-key: [REDACTED] ", "tail_val")
+        );
+
+        // Kills all 4 `header_continuation_after` line-509 mutants (`&& -> ||`,
+        // `+ -> -`, `+ -> *`, `< -> <=`).
+        assert_eq!(header_continuation_after(b"\n\n x", 0), None);
+        assert_eq!(header_continuation_after(b"\r\n x", 0), Some(2));
+        assert_eq!(header_continuation_after(b"xx\r", 2), None);
+        assert_eq!(header_continuation_after(b"a\r x", 1), Some(2));
+        assert_eq!(header_continuation_after(b"a\n\tx", 1), Some(2));
+        assert_eq!(header_continuation_after(b"a\n", 1), None);
+    }
+
+    #[test]
+    fn test_wave48_find_inner_escaped_quote_all_17_mutants() {
+        // Nested escaped quote `\\\"` at index 2 (4-byte skip -> lands on closing `\"` at 8).
+        assert_eq!(find_inner_escaped_quote(b"ab\\\\\\\"cd\\\"ef", 0), 8);
+        // Nested escaped quote `\\\"` at index 3 (kills `idx * 2` and `idx * 3` indexing).
+        assert_eq!(find_inner_escaped_quote(b"abc\\\\\\\"de\\\"", 0), 9);
+        // Nested escaped quote `\\\"` at index 0 (kills `idx - 1`, `idx - 2`, `idx - 3` underflows).
+        assert_eq!(find_inner_escaped_quote(b"\\\\\\\"cd\\\"", 0), 6);
+        // Nested escaped quote `\\\"` ending right at EOF (`idx = 2, len = 6`; kills `idx * 3 < len`).
+        assert_eq!(find_inner_escaped_quote(b"ab\\\\\\\"", 0), 6);
+        // Non-backslash escape `\n` immediately before closing `\"`
+        // (kills `577 + -> *`, `577 == -> !=`, `578 && -> ||`, `579 && -> ||`).
+        assert_eq!(find_inner_escaped_quote(b"ab\\n\\\"cd", 0), 4);
+        // Three trailing backslashes at EOF (`idx = 1, len = 4`; kills `idx + 3 <= len` OOB).
+        assert_eq!(find_inner_escaped_quote(b"a\\\\\\", 0), 4);
+        // `\n` + `x` + unescaped `"` at `idx + 3` (kills `580 && -> ||`).
+        assert_eq!(find_inner_escaped_quote(b"ab\\nx\"cd", 0), 5);
+        // Trailing single backslash and unescaped outer quote edge branches.
+        assert_eq!(find_inner_escaped_quote(b"ab\\", 0), 3);
+        assert_eq!(find_inner_escaped_quote(b"ab\"cd", 0), 2);
+    }
+
+    #[test]
+    fn test_wave48_redact_header_secret_fields_mutants_and_edges() {
+        // Kills `redact_header_secret_fields` line 1010 (`ext_end > next_pos` -> `>=`):
+        // standalone `[REDACTED-JWT]` without obs-fold continuation must stay `[REDACTED-JWT]`.
+        assert_eq!(
+            redact_header_secret_fields("Authorization: Bearer [REDACTED-JWT]"),
+            "Authorization: Bearer [REDACTED-JWT]"
+        );
+        // With obs-fold continuation after `[REDACTED-JWT]`, collapses to `[REDACTED]`.
+        assert_eq!(
+            redact_header_secret_fields(concat!(
+                "Authorization: Bearer [REDACTED-JWT]\r\n ",
+                "obs_fold_tail\r\nHost: api.dhan.co"
+            )),
+            "Authorization: Bearer [REDACTED]\r\nHost: api.dhan.co"
+        );
+        // Plain header with standalone `[REDACTED]` + obs-fold continuation collapses cleanly.
+        assert_eq!(
+            redact_header_secret_fields(concat!(
+                "access",
+                "-token: [REDACTED]\r\n ",
+                "obs_fold_tail\r\nHost: api.dhan.co"
+            )),
+            concat!("access", "-token: [REDACTED]\r\nHost: api.dhan.co")
+        );
+        // EOF right after auth scheme + whitespace (covers `cred_start == bytes.len()` break).
+        assert_eq!(
+            redact_header_secret_fields("Authorization: Bearer "),
+            "Authorization: Bearer "
+        );
+        assert_eq!(
+            redact_header_secret_fields("Authorization: Digest "),
+            "Authorization: Digest "
+        );
+        // Empty credential followed by newline leaves header structure intact.
+        assert_eq!(
+            redact_header_secret_fields("Authorization: Bearer \r\nHost: x"),
+            "Authorization: Bearer \r\nHost: x"
+        );
+        assert_eq!(
+            redact_header_secret_fields("Cookie: \r\nHost: x"),
+            "Cookie: \r\nHost: x"
+        );
+        // Digest already redacted with `[REDACTED-JWT]` stays idempotent.
+        assert_eq!(
+            redact_header_secret_fields("Authorization: Digest [REDACTED-JWT]"),
+            "Authorization: Digest [REDACTED-JWT]"
+        );
+    }
+
+    #[test]
+    fn test_wave48_redact_escaped_json_fields_all_mutants() {
+        // Kills line 1056 (`|| -> &&`): `\\token` and `x"token` are not escaped-JSON keys.
+        let not_open_bs = concat!(r#"\\to"#, r#"ken\":\"s1\""#);
+        assert_eq!(
+            redact_escaped_json_fields(not_open_bs, is_secret_key),
+            not_open_bs
+        );
+        let not_open_q = concat!(r#"x"to"#, r#"ken\":\"s1\""#);
+        assert_eq!(
+            redact_escaped_json_fields(not_open_q, is_secret_key),
+            not_open_q
+        );
+
+        // Kills lines 1070, 1073 (`< -> <=`, `&& -> ||`), 1075, 1093 (`< -> <=`).
+        let key_eof = concat!(r#"\"to"#, r#"ken\""#);
+        assert_eq!(redact_escaped_json_fields(key_eof, is_secret_key), key_eof);
+        let key_ws_eof = concat!(r#"\"to"#, r#"ken\"   "#);
+        assert_eq!(
+            redact_escaped_json_fields(key_ws_eof, is_secret_key),
+            key_ws_eof
+        );
+        let key_non_colon_digits = concat!(r#"\"to"#, r#"ken\"x123"#);
+        assert_eq!(
+            redact_escaped_json_fields(key_non_colon_digits, is_secret_key),
+            key_non_colon_digits
+        );
+        let key_colon_eof = concat!(r#"\"to"#, r#"ken\":"#);
+        assert_eq!(
+            redact_escaped_json_fields(key_colon_eof, is_secret_key),
+            key_colon_eof
+        );
+        let key_colon_ws_eof = concat!(r#"\"to"#, r#"ken\":   "#);
+        assert_eq!(
+            redact_escaped_json_fields(key_colon_ws_eof, is_secret_key),
+            key_colon_ws_eof
+        );
+
+        // Unclosed key / non-string-non-digit value / unclosed string value at EOF and outer `"`.
+        let unclosed_key = concat!(r#"\"to"#, r#"ken"#);
+        assert_eq!(
+            redact_escaped_json_fields(unclosed_key, is_secret_key),
+            unclosed_key
+        );
+        let outer_quote_key = concat!(r#"\"to"#, r#"ken""#);
+        assert_eq!(
+            redact_escaped_json_fields(outer_quote_key, is_secret_key),
+            outer_quote_key
+        );
+        let trailing_bs = concat!(r#"\"to"#, r#"ken\": \"#);
+        assert_eq!(
+            redact_escaped_json_fields(trailing_bs, is_secret_key),
+            trailing_bs
+        );
+        let bool_val = concat!(r#"\"to"#, r#"ken\":true"#);
+        assert_eq!(
+            redact_escaped_json_fields(bool_val, is_secret_key),
+            bool_val
+        );
+        let unclosed_val_eof = concat!(r#"\"to"#, r#"ken\":\"s1"#);
+        assert_eq!(
+            redact_escaped_json_fields(unclosed_val_eof, is_secret_key),
+            concat!(r#"\"to"#, r#"ken\":\"[REDACTED]"#)
+        );
+        let outer_quote_val = concat!(r#"\"to"#, r#"ken\":\"s1""#);
+        assert_eq!(
+            redact_escaped_json_fields(outer_quote_val, is_secret_key),
+            concat!(r#"\"to"#, r#"ken\":\"[REDACTED]""#)
+        );
+
+        // Kills line 1088 (`value_end + 2` -> `value_end - 2` and `value_end * 2`):
+        // 1) Closing `\"` of `s1` immediately followed by `pin\":123456` must NOT be
+        //    re-read as the opening `\"` of `pin` (kills `+ -> -`).
+        let adjacent_unquoted_key = concat!(r#"\"to"#, r#"ken\":\"s1\"pi"#, r#"n\":123456"#);
+        assert_eq!(
+            redact_escaped_json_fields(adjacent_unquoted_key, is_secret_key),
+            concat!(r#"\"to"#, r#"ken\":\"[REDACTED]\"pi"#, r#"n\":123456"#)
+        );
+        // 2) Two back-to-back valid fields must BOTH be redacted (kills `+ -> *`).
+        let two_fields = concat!(r#"\"to"#, r#"ken\":\"s1\",\"pi"#, r#"n\":123456"#);
+        assert_eq!(
+            redact_escaped_json_fields(two_fields, is_secret_key),
+            concat!(
+                r#"\"to"#,
+                r#"ken\":\"[REDACTED]\",\"pi"#,
+                r#"n\":[REDACTED]"#
+            )
+        );
+    }
+
+    #[test]
+    fn test_wave48_redact_telegram_aws_and_secret_params_mutants() {
+        // 1. `redact_telegram_bot_paths` (kills lines 1121, 1123, 1127, 1130):
+        // Exact 7-byte minimum `/bot1:a` and offset `xx/bot1:a` + 8-byte `/bot1:ab`
+        // kill `i + 7 <= len` (`<= -> < / > / ==`, `+ -> - / *`).
+        assert_eq!(
+            redact_telegram_bot_paths(concat!("/bo", "t1:a")),
+            "/[REDACTED-BOT]"
+        );
+        assert_eq!(
+            redact_telegram_bot_paths(concat!("xx/bo", "t1:a")),
+            "xx/[REDACTED-BOT]"
+        );
+        assert_eq!(
+            redact_telegram_bot_paths(concat!("/bo", "t1:ab")),
+            "/[REDACTED-BOT]"
+        );
+        // Empty token after `:` stays untouched.
+        assert_eq!(
+            redact_telegram_bot_paths(concat!("/bo", "t1:")),
+            concat!("/bo", "t1:")
+        );
+        // Missing leading `/` must NOT redact (kills `1123 && -> ||`).
+        let no_slash = concat!("xbo", "t1:secret_tok");
+        assert_eq!(redact_telegram_bot_paths(no_slash), no_slash);
+        // Digits extending to EOF with no `:` (kills `1127 < -> <=` and `1130 < -> <=`).
+        let digits_eof = concat!("/bo", "t1234");
+        assert_eq!(redact_telegram_bot_paths(digits_eof), digits_eof);
+
+        // 2. `redact_aws_sigv4` (kills lines 1180, 1186, 1187, 1192):
+        // Exact PREFIX length with no trailing space (kills `1180 < -> <=`).
+        assert_eq!(redact_aws_sigv4("AWS4-HMAC-SHA256"), "AWS4-HMAC-SHA256");
+        // Trailing whitespace to EOF (kills `1187 < -> <=`).
+        assert_eq!(redact_aws_sigv4("AWS4-HMAC-SHA256 "), "AWS4-HMAC-SHA256 ");
+        assert_eq!(
+            redact_aws_sigv4("AWS4-HMAC-SHA256   "),
+            "AWS4-HMAC-SHA256   "
+        );
+        // Empty credential before newline leaves line intact.
+        assert_eq!(
+            redact_aws_sigv4("AWS4-HMAC-SHA256 \r\nHost: x"),
+            "AWS4-HMAC-SHA256 \r\nHost: x"
+        );
+        // Non-zero start index + index 0 kill `i + PREFIX.len()` (`+ -> - / *`).
+        assert_eq!(
+            redact_aws_sigv4("AWS4-HMAC-SHA256 Credential=abc/20261228"),
+            "AWS4-HMAC-SHA256 [REDACTED]"
+        );
+        assert_eq!(
+            redact_aws_sigv4("x AWS4-HMAC-SHA256 Credential=abc/20261228"),
+            "x AWS4-HMAC-SHA256 [REDACTED]"
+        );
+        // Standalone `[REDACTED-JWT]` kills `1192 cred_start + marker_len` (`+ -> * / -`).
+        assert_eq!(
+            redact_aws_sigv4("AWS4-HMAC-SHA256 [REDACTED-JWT]"),
+            "AWS4-HMAC-SHA256 [REDACTED-JWT]"
+        );
+
+        // 3. `redact_bearer_tokens` empty-before-newline edge branch.
+        assert_eq!(
+            redact_bearer_tokens("Bearer \r\nHost: x"),
+            "Bearer \r\nHost: x"
+        );
+
+        // 4. `redact_secret_params` quoted, escaped-quoted, empty, and marker edges.
+        let two_quoted = concat!("to", "ken=\"s1\" & pi", "n='99'");
+        assert_eq!(
+            redact_secret_params(two_quoted),
+            concat!("to", "ken=\"[REDACTED]\" & pi", "n='[REDACTED]'")
+        );
+        let two_escaped = concat!(r#"to"#, r#"ken=\"s1\" & pi"#, r#"n=\"99\""#);
+        assert_eq!(
+            redact_secret_params(two_escaped),
+            concat!(r#"to"#, r#"ken=\"[REDACTED]\" & pi"#, r#"n=\"[REDACTED]\""#)
+        );
+        let esc_unclosed_eof = concat!(r#"to"#, r#"ken=\"s1"#);
+        assert_eq!(
+            redact_secret_params(esc_unclosed_eof),
+            concat!(r#"to"#, r#"ken=\"[REDACTED]"#)
+        );
+        let esc_already_redacted = concat!(r#"to"#, r#"ken=\"[REDACTED-JWT]\""#);
+        assert_eq!(
+            redact_secret_params(esc_already_redacted),
+            esc_already_redacted
+        );
+        let trailing_bs_param = concat!("to", "ken=\\");
+        assert_eq!(
+            redact_secret_params(trailing_bs_param),
+            concat!("to", "ken=[REDACTED]")
+        );
+        let empty_delim_param = concat!("to", "ken=&ok=1");
+        assert_eq!(redact_secret_params(empty_delim_param), empty_delim_param);
+        let jwt_marker_param = concat!("to", "ken=[REDACTED-JWT]&ok=1");
+        assert_eq!(redact_secret_params(jwt_marker_param), jwt_marker_param);
     }
 }

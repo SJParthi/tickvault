@@ -156,7 +156,7 @@ resource "aws_lambda_function" "budget_killswitch" {
   handler          = "bootstrap"
   runtime          = "provided.al2023"
   architectures    = ["arm64"]
-  timeout          = 30
+  timeout          = 60
   memory_size      = 128
   filename         = "${path.module}/.lambda-zips/budget-killswitch.zip"
   source_code_hash = chomp(file("${path.module}/.lambda-zips/source.digest"))

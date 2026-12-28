@@ -104,7 +104,8 @@ fn decode_jwt_segment_json(segment: &str) -> Option<serde_json::Value> {
         return None;
     }
     let bytes = segment.as_bytes();
-    if (bytes.len() & 3) == 1 {
+    let mut chunks = bytes.chunks_exact(4);
+    if chunks.remainder().len() == 1 {
         return None;
     }
     let decode_byte = |b: u8| -> Option<u8> {
@@ -118,7 +119,8 @@ fn decode_jwt_segment_json(segment: &str) -> Option<serde_json::Value> {
         }
     };
     let mut out = Vec::with_capacity(bytes.len().saturating_mul(3) >> 2);
-    let mut chunks = bytes.chunks_exact(4);
+    // Shifted 6-bit base64url fields occupy strictly disjoint bit ranges within
+    // each output byte, so `wrapping_add` is bit-identical to bitwise OR.
     for chunk in &mut chunks {
         let (a, b, c, d) = (
             decode_byte(chunk[0])?,
@@ -126,20 +128,20 @@ fn decode_jwt_segment_json(segment: &str) -> Option<serde_json::Value> {
             decode_byte(chunk[2])?,
             decode_byte(chunk[3])?,
         );
-        out.push((a << 2) | (b >> 4));
-        out.push((b << 4) | (c >> 2));
-        out.push((c << 6) | d);
+        out.push((a << 2).wrapping_add(b >> 4));
+        out.push((b << 4).wrapping_add(c >> 2));
+        out.push((c << 6).wrapping_add(d));
     }
     match chunks.remainder() {
         [] => {}
         [b0, b1] => {
             let (a, b) = (decode_byte(*b0)?, decode_byte(*b1)?);
-            out.push((a << 2) | (b >> 4));
+            out.push((a << 2).wrapping_add(b >> 4));
         }
         [b0, b1, b2] => {
             let (a, b, c) = (decode_byte(*b0)?, decode_byte(*b1)?, decode_byte(*b2)?);
-            out.push((a << 2) | (b >> 4));
-            out.push((b << 4) | (c >> 2));
+            out.push((a << 2).wrapping_add(b >> 4));
+            out.push((b << 4).wrapping_add(c >> 2));
         }
         _ => return None,
     }
@@ -1132,44 +1134,42 @@ impl TokenManager {
                     notifier.notify(NotificationEvent::AuthenticationSuccess);
                     return Ok(manager);
                 }
-                Err(e)
-                    if !crate::auth::mid_session_watchdog::profile_failure_rejects_token(
-                        &e.to_string(),
-                    ) =>
-                {
-                    warn!(
-                        code =
-                            tickvault_common::error_code::ErrorCode::AuthGapTokenExpiry.code_str(),
-                        source = "cached_token_adopted_unverified",
-                        error = %e,
-                        expires_at = %manager.current_expiry_display(),
-                        "adopted the cached Dhan token WITHOUT a verdict: /v2/profile failed \
-                         for a non-rejection reason (network, rate limit, 5xx, 400 or parse), \
-                         so this box does not mint. The mid-session profile watchdog re-checks it"
-                    );
-                    count_shared_token_outcome("cached_token_adopted_unverified");
-                    // Never overwrite SSM with an unverified local disk-cache
-                    // token during a transient /v2/profile outage — only the
-                    // broker-verified `Ok(profile)` arm above may republish.
-                    manager.note_token_event(TokenNote::SavedAdopted);
-                    notifier.notify(NotificationEvent::AuthenticationSuccess);
-                    return Ok(manager);
-                }
-                Err(e) => {
-                    manager.token.store(Arc::new(None));
-                    token_cache::delete_cache_file();
-                    count_shared_token_outcome("cached_token_rejected");
-                    warn!(
-                        code = tickvault_common::error_code::ErrorCode::AuthGapTokenExpiry
-                            .code_str(),
-                        source = "cached_token_rejected_by_broker",
-                        error = %e,
-                        "the cached Dhan token parses and has not expired, but Dhan REJECTED \
-                         it — the scheduled minter almost certainly re-minted after this cache \
-                         was written, and Dhan allows one active token per account. Falling \
-                         through to mint."
-                    );
-                }
+                Err(e) => match classify_cached_token_probe_err(&e) {
+                    CachedProbeErrDecision::AdoptUnverified => {
+                        warn!(
+                            code = tickvault_common::error_code::ErrorCode::AuthGapTokenExpiry
+                                .code_str(),
+                            source = "cached_token_adopted_unverified",
+                            error = %e,
+                            expires_at = %manager.current_expiry_display(),
+                            "adopted the cached Dhan token WITHOUT a verdict: /v2/profile failed \
+                             for a non-rejection reason (network, rate limit, 5xx, 400 or parse), \
+                             so this box does not mint. The mid-session profile watchdog re-checks it"
+                        );
+                        count_shared_token_outcome("cached_token_adopted_unverified");
+                        // Never overwrite SSM with an unverified local disk-cache
+                        // token during a transient /v2/profile outage — only the
+                        // broker-verified `Ok(profile)` arm above may republish.
+                        manager.note_token_event(TokenNote::SavedAdopted);
+                        notifier.notify(NotificationEvent::AuthenticationSuccess);
+                        return Ok(manager);
+                    }
+                    CachedProbeErrDecision::RejectAndMint => {
+                        manager.token.store(Arc::new(None));
+                        token_cache::delete_cache_file();
+                        count_shared_token_outcome("cached_token_rejected");
+                        warn!(
+                            code = tickvault_common::error_code::ErrorCode::AuthGapTokenExpiry
+                                .code_str(),
+                            source = "cached_token_rejected_by_broker",
+                            error = %e,
+                            "the cached Dhan token parses and has not expired, but Dhan REJECTED \
+                             it — the scheduled minter almost certainly re-minted after this cache \
+                             was written, and Dhan allows one active token per account. Falling \
+                             through to mint."
+                        );
+                    }
+                },
             }
         }
 
@@ -3389,6 +3389,25 @@ impl TokenManager {
 // ---------------------------------------------------------------------------
 // Error Classification
 // ---------------------------------------------------------------------------
+
+/// Pure decision for a `/v2/profile` probe error on the local disk-cache boot
+/// path: non-rejecting transport/5xx/429/400/parse errors adopt the cached
+/// token unverified (never minting over a REST outage), while 401/403 broker
+/// rejections clear the cache and fall through to a fresh mint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CachedProbeErrDecision {
+    AdoptUnverified,
+    RejectAndMint,
+}
+
+#[must_use]
+fn classify_cached_token_probe_err(err: &ApplicationError) -> CachedProbeErrDecision {
+    if crate::auth::mid_session_watchdog::profile_failure_rejects_token(&err.to_string()) {
+        CachedProbeErrDecision::RejectAndMint
+    } else {
+        CachedProbeErrDecision::AdoptUnverified
+    }
+}
 
 /// Returns `true` if the auth error is permanent (retrying won't help).
 ///
@@ -9417,6 +9436,204 @@ mod tests {
             !prod[unverified_start..unverified_end].contains("publish_current_token_to_ssm("),
             "cached_token_adopted_unverified must never republish an unverified disk-cache token to SSM"
         );
+    }
+
+    #[test]
+    fn test_wave48_decode_jwt_segment_json_and_cached_probe_classifier_mutant_kills() {
+        // 1. decode_jwt_segment_json boundary lengths (0, 8192, 8196) & remainders (0, 1, 2, 3)
+        //    plus base64url '-' and '_' arms.
+        assert!(decode_jwt_segment_json("").is_none());
+        assert!(decode_jwt_segment_json("abcde").is_none()); // rem == 1
+        assert!(decode_jwt_segment_json(&encode_test_b64url(b"[1]")).is_none());
+
+        let exact_8192 =
+            encode_test_b64url(format!(r#"{{"a":"{}"}}"#, "x".repeat(6136)).as_bytes());
+        assert_eq!(exact_8192.len(), 8192);
+        assert!(
+            decode_jwt_segment_json(&exact_8192).is_some(),
+            "8192-byte base64url JSON segment must decode (kills > -> >=)"
+        );
+
+        let over_8196 = encode_test_b64url(format!(r#"{{"a":"{}"}}"#, "x".repeat(6139)).as_bytes());
+        assert_eq!(over_8196.len(), 8196);
+        assert!(
+            decode_jwt_segment_json(&over_8196).is_none(),
+            "8196-byte base64url JSON segment must be rejected (kills || -> && and > -> ==)"
+        );
+
+        let dash_underscore = encode_test_b64url(br#"{"a":">>>???"}"#);
+        assert!(
+            dash_underscore.contains('-') && dash_underscore.contains('_'),
+            "encoded test payload must exercise both '-' and '_' base64url chars: {dash_underscore}"
+        );
+        let parsed = decode_jwt_segment_json(&dash_underscore)
+            .expect("base64url '-' and '_' segment must decode");
+        assert_eq!(parsed["a"], ">>>???");
+
+        for (raw, rem) in [
+            (br#"{"a":123456}"#.as_slice(), 0usize),
+            (br#"{"a":1}"#.as_slice(), 2usize),
+            (br#"{"a":12}"#.as_slice(), 3usize),
+        ] {
+            let encoded = encode_test_b64url(raw);
+            assert_eq!(encoded.len() % 4, rem);
+            let decoded = decode_jwt_segment_json(&encoded).expect("valid remainder segment");
+            assert!(decoded.get("a").is_some());
+        }
+
+        // 2. Cached-token boot probe error classifier (replaces initialize() match guard).
+        for reject_reason in [
+            "profile request HTTP 401 Unauthorized",
+            "profile request HTTP 403 Forbidden",
+        ] {
+            let err = ApplicationError::AuthenticationFailed {
+                reason: reject_reason.to_string(),
+            };
+            assert_eq!(
+                classify_cached_token_probe_err(&err),
+                CachedProbeErrDecision::RejectAndMint
+            );
+        }
+        for unverified_reason in [
+            "profile request HTTP 503 Service Unavailable",
+            "profile request HTTP 429 Too Many Requests",
+            "profile request failed: dns error",
+        ] {
+            let err = ApplicationError::AuthenticationFailed {
+                reason: unverified_reason.to_string(),
+            };
+            assert_eq!(
+                classify_cached_token_probe_err(&err),
+                CachedProbeErrDecision::AdoptUnverified
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_wave48_renewal_loop_generation_and_breaker_poll_mutant_kills() {
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll};
+
+        struct WithTotals<F> {
+            totals: crate::test_support::metric_totals::MetricTotals,
+            fut: Pin<Box<F>>,
+        }
+        impl<F: std::future::Future> std::future::Future for WithTotals<F> {
+            type Output = F::Output;
+            fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                let this = self.get_mut();
+                let totals = &this.totals;
+                let fut = this.fut.as_mut();
+                metrics::with_local_recorder(totals, || fut.poll(cx))
+            }
+        }
+
+        let ist = tickvault_common::trading_calendar::ist_offset();
+        let now_ist = chrono::Utc::now().with_timezone(&ist);
+        let initial_sleeping = TokenState::from_cached(
+            secrecy::SecretString::from(concat!("wave48_", "sleep_", "tok").to_string()),
+            now_ist + chrono::Duration::hours(1) + chrono::Duration::seconds(5),
+            now_ist,
+        );
+        let mut manager = make_test_manager_with_totp(
+            Some(initial_sleeping),
+            "http://127.0.0.1:1",
+            "http://127.0.0.1:1",
+        );
+        let ssm_reads = Arc::new(AtomicUsize::new(0));
+        let ssm_reads_hook = Arc::clone(&ssm_reads);
+        {
+            let inner = Arc::get_mut(&mut manager).expect("unique test manager Arc");
+            inner.network_config.retry_max_attempts = 1;
+            inner.network_config.retry_initial_delay_ms = 5;
+            inner.network_config.retry_max_delay_ms = 5;
+            inner.shared_token_reader = Some(Arc::new(move || {
+                ssm_reads_hook.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    Err(ApplicationError::AuthenticationFailed {
+                        reason: "test_ssm_empty".to_string(),
+                    })
+                })
+            }));
+        }
+
+        let totals = crate::test_support::metric_totals::MetricTotals::default();
+        let totals_bg = totals.clone();
+        let mgr_bg = Arc::clone(&manager);
+        let handle = tokio::spawn(async move {
+            WithTotals {
+                totals: totals_bg,
+                fut: Box::pin(mgr_bg.renewal_loop()),
+            }
+            .await;
+        });
+
+        // Let renewal_loop enter the initial `sleep_duration > 0` sleep.
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        // Externally rotate generation (0 -> 1) to an already-expired token while
+        // renewal_loop is sleeping. If post-sleep `!=` mutates to `==`, `last_seen_generation`
+        // stays stale (0) and cycle 2 clears `consecutive_circuit_breaker_cycles`, so
+        // 3 failed cycles fail to open the breaker.
+        let expired = TokenState::from_cached(
+            secrecy::SecretString::from(concat!("wave48_", "exp_", "tok").to_string()),
+            now_ist - chrono::Duration::seconds(60),
+            now_ist - chrono::Duration::hours(24),
+        );
+        manager.token.store(Arc::new(Some(expired)));
+        manager.renew_generation.fetch_add(1, Ordering::Release);
+
+        let failed_key = "tv_token_renewals_total{result=failed,trigger=scheduled}";
+        let halt_key = "tv_token_renewals_total{result=circuit_breaker_halt,trigger=scheduled}";
+        let recov_key =
+            "tv_token_renewals_total{result=circuit_breaker_recovered,trigger=scheduled}";
+        let max_cycles =
+            u64::from(tickvault_common::constants::TOKEN_RENEWAL_MAX_CIRCUIT_BREAKER_CYCLES);
+
+        for _ in 0..200 {
+            if totals.counter(failed_key).unwrap_or(0) >= max_cycles {
+                break;
+            }
+            tokio::time::advance(Duration::from_secs(10)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            totals.counter(failed_key).unwrap_or(0),
+            max_cycles,
+            "expected exactly {max_cycles} failed renewal cycles"
+        );
+        assert_eq!(
+            totals.counter(halt_key).unwrap_or(0),
+            1,
+            "breaker must open on exact cycle {max_cycles} after post-sleep generation sync \
+             (kills line 2648 `!= -> ==`)"
+        );
+        assert_eq!(totals.counter(recov_key).unwrap_or(0), 0);
+
+        // Now advance across breaker SSM polls with empty SSM and no external rotation:
+        // breaker must stay halted (`circuit_breaker_recovered == 0`, `failed == max_cycles`),
+        // killing line 2889 `!= -> ==` which would falsely report `RotatedExternally`.
+        let reads_before = ssm_reads.load(Ordering::SeqCst);
+        for _ in 0..4 {
+            tokio::time::advance(Duration::from_secs(TOKEN_BREAKER_SSM_POLL_SECS / 2)).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            ssm_reads.load(Ordering::SeqCst) > reads_before,
+            "breaker recovery loop must poll SSM when generation is unchanged"
+        );
+        assert_eq!(
+            totals.counter(recov_key).unwrap_or(0),
+            0,
+            "unchanged generation + empty SSM must not falsely recover breaker \
+             (kills line 2889 `!= -> ==`)"
+        );
+        assert_eq!(totals.counter(failed_key).unwrap_or(0), max_cycles);
+
+        handle.abort();
+        let _ = handle.await;
     }
 }
 

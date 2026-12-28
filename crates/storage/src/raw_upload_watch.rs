@@ -21,7 +21,7 @@ use tickvault_common::constants::IST_UTC_OFFSET_SECONDS_I64;
 use tickvault_common::error_code::ErrorCode;
 
 use crate::raw_frame_upload::{
-    RAW_UPLOAD_FAILED_COUNTER, SESSION_END_SECS_IST, upload_window_open,
+    RAW_UPLOAD_FAILED_COUNTER, SESSION_END_SECS_IST, session_end_secs_ist_on, upload_window_open,
 };
 
 /// Quiet time in the copy hours that counts as stopped.
@@ -55,11 +55,14 @@ pub(crate) fn note_upload_progress() {
 
 /// Seconds the helper has been quiet while it was allowed to copy, `None`
 /// outside the copy hours. Quiet time is bounded by the smallest of:
-/// - seconds elapsed since the current copy window opened (wall clock IST),
+/// - seconds elapsed since the current copy window opened (wall clock IST, in
+///   lockstep with [`crate::raw_frame_upload::upload_window_open`] using
+///   `mcx_persist_end_secs_of_day_ist`: `23:34` US-DST summer / `23:59` winter),
 /// - monotonic seconds elapsed since the watch started,
 /// - monotonic seconds elapsed since the last finished work (if any).
-/// Pure.
-fn quiet_secs(
+/// Pure, O(1).
+#[must_use]
+pub fn quiet_secs(
     now_unix: i64,
     since_watch_start_secs: i64,
     since_last_progress_secs: Option<i64>,
@@ -68,9 +71,21 @@ fn quiet_secs(
         return None;
     }
     let ist = now_unix.saturating_add(IST_UTC_OFFSET_SECONDS_I64);
-    let since_open = ist
-        .saturating_sub(SESSION_END_SECS_IST)
-        .rem_euclid(SECS_PER_DAY);
+    let ist_sod = ist.rem_euclid(SECS_PER_DAY);
+    let since_open = match chrono::DateTime::from_timestamp(ist, 0).map(|dt| dt.date_naive()) {
+        Some(date) => {
+            let today_end = session_end_secs_ist_on(date);
+            if ist_sod >= today_end {
+                ist_sod - today_end
+            } else {
+                let prev_end = date.pred_opt().map_or(today_end, session_end_secs_ist_on);
+                ist_sod + SECS_PER_DAY - prev_end
+            }
+        }
+        None => ist
+            .saturating_sub(SESSION_END_SECS_IST)
+            .rem_euclid(SECS_PER_DAY),
+    };
     let mut quiet = since_open.min(since_watch_start_secs.max(0));
     if let Some(since_last) = since_last_progress_secs {
         quiet = quiet.min(since_last.max(0));
@@ -122,48 +137,77 @@ pub fn spawn_raw_upload_watch(required: bool) {
 mod tests {
     use super::*;
 
-    /// 2026-12-24 at `secs_of_day` IST, unix seconds.
+    /// 2026-12-24 (Thursday, US-STD winter -> MCX persist end 23:59 IST) at
+    /// `secs_of_day` IST, unix seconds.
     fn at(secs_of_day: i64) -> i64 {
         20_811 * SECS_PER_DAY + secs_of_day - IST_UTC_OFFSET_SECONDS_I64
     }
 
+    /// 2026-07-15 (Wednesday, US-DST summer -> MCX persist end 23:34 IST) at
+    /// `secs_of_day` IST, unix seconds.
+    fn at_summer(secs_of_day: i64) -> i64 {
+        20_649 * SECS_PER_DAY + secs_of_day - IST_UTC_OFFSET_SECONDS_I64
+    }
+
     #[test]
     fn test_quiet_secs_starts_at_the_latest_of_work_start_and_opening() {
-        let evening = SESSION_END_SECS_IST;
+        // Winter 2026-12-24: window opens at 23:59 IST (86_340).
+        let winter_evening = SESSION_END_SECS_IST;
         // Never finished anything since a morning boot 900 s ago (08:45 IST).
         assert_eq!(quiet_secs(at(31_500), 900, None), Some(900));
-        // The evening counts from 15:45, not from the morning's last file.
-        assert_eq!(
-            quiet_secs(at(evening), evening - 30_600, Some(evening - 32_000)),
-            Some(0)
-        );
+        // The winter evening counts from 23:59 IST, not from the morning's last file.
         assert_eq!(
             quiet_secs(
-                at(evening + 900),
-                evening + 900 - 30_600,
-                Some(evening + 900 - 32_000)
+                at(winter_evening),
+                winter_evening - 30_600,
+                Some(winter_evening - 32_000)
+            ),
+            Some(0)
+        );
+        // 900 s past 23:59 IST is 00:14 IST on 2026-12-25 -> exact 900 s.
+        assert_eq!(
+            quiet_secs(
+                at(winter_evening + 900),
+                winter_evening + 900 - 30_600,
+                Some(winter_evening + 900 - 32_000)
             ),
             Some(900)
         );
         // A file just finished 20 monotonic seconds ago.
         assert_eq!(
-            quiet_secs(at(evening + 900), evening + 900 - 30_600, Some(20)),
+            quiet_secs(
+                at(winter_evening + 900),
+                winter_evening + 900 - 30_600,
+                Some(20)
+            ),
             Some(20)
         );
-        // Past midnight the hours that opened yesterday still count.
+        // Past midnight (00:10 IST = 600 s) after winter 23:59 close -> 660 s < STALLED_AFTER_SECS.
         assert_eq!(
             quiet_secs(at(600), SECS_PER_DAY + 600, None),
-            Some(600 + SECS_PER_DAY - evening)
+            Some(600 + SECS_PER_DAY - winter_evening)
         );
         // Monotonic elapsed time is immune to NTP forward/backward wall jumps:
         // even if wall clock jumped 2 hours past window open, a progress event
         // 15 monotonic seconds ago reports 15s (not a false stall).
-        assert_eq!(quiet_secs(at(evening + 7_200), 7_200, Some(15)), Some(15));
+        assert_eq!(
+            quiet_secs(at(winter_evening + 7_200), 7_200, Some(15)),
+            Some(15)
+        );
+
+        // Summer 2026-07-15: window opens at 23:34 IST (84_840).
+        let summer_evening: i64 = 23 * 3_600 + 34 * 60;
+        assert_eq!(quiet_secs(at_summer(summer_evening - 1), 3_600, None), None);
+        assert_eq!(quiet_secs(at_summer(summer_evening), 3_600, None), Some(0));
+        assert_eq!(
+            quiet_secs(at_summer(summer_evening + 900), 3_600, None),
+            Some(900)
+        );
     }
 
     #[test]
     fn test_quiet_secs_is_silent_while_copies_are_not_allowed() {
-        for in_session in [32_400, 45_000, SESSION_END_SECS_IST - 1] {
+        for in_session in [32_400, 45_000, 56_700, 72_000, SESSION_END_SECS_IST - 1] {
             assert_eq!(quiet_secs(at(in_session), 3_600, None), None);
         }
     }

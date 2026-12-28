@@ -25,24 +25,26 @@ const RULES_FILE: &str = ".claude/triage/error-rules.yaml";
 const SEEN_FILE: &str = "triage-seen.jsonl";
 
 /// The codes in the summary's signature table, each once, in table order.
-/// A signature with no code (`-`) is left out.
+/// A signature with no code (`-`) is left out. O(lines) via `HashSet<&str>`.
 pub fn active_codes(summary: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for line in summary.lines() {
-        let cells: Vec<&str> = line.split('|').map(str::trim).collect();
         // `| 1 | signature | CODE | ...` splits into "", "1", signature, CODE.
-        let (Some(n), Some(code)) = (cells.get(1), cells.get(3)) else {
+        let mut cells = line.split('|').map(str::trim);
+        let (Some(first), Some(n), Some(_sig), Some(code)) =
+            (cells.next(), cells.next(), cells.next(), cells.next())
+        else {
             continue;
         };
-        let is_row =
-            cells.first() == Some(&"") && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+        let is_row = first.is_empty() && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
         let is_code = code.contains('-')
             && code.bytes().any(|b| b.is_ascii_alphanumeric())
             && code
                 .bytes()
                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-');
-        if is_row && is_code && !out.iter().any(|c| c == code) {
-            out.push((*code).to_string());
+        if is_row && is_code && seen.insert(code) {
+            out.push(code.to_string());
         }
     }
     out
@@ -57,6 +59,26 @@ fn value_of<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     let value = line.strip_prefix(key)?.strip_prefix(':')?;
     let value = value.split('#').next().unwrap_or_default();
     Some(value.trim().trim_matches('"'))
+}
+
+/// Parses `error-rules.yaml` once into a map of `code -> first rule action`
+/// so callers look up each active code in O(1) instead of rescanning the YAML.
+fn parse_rule_actions(rules: &str) -> std::collections::HashMap<&str, &str> {
+    let mut actions = std::collections::HashMap::new();
+    let mut current_code: Option<&str> = None;
+    for line in rules.lines() {
+        if line.trim_start().starts_with("- name:") {
+            current_code = None;
+        } else if let Some(v) = value_of(line, "code") {
+            current_code = Some(v);
+        } else if let Some(code) = current_code
+            && let Some(action) = value_of(line, "action")
+        {
+            actions.entry(code).or_insert(action);
+            current_code = None;
+        }
+    }
+    actions
 }
 
 /// The action of the first rule whose `code:` is `code`.
@@ -286,8 +308,9 @@ fn judge(ctx: &Ctx) -> (Vec<String>, Vec<(String, String)>, i32) {
     }
     let mut lines = vec![format!("status=processing codes_seen={}", codes.join(","))];
     let mut seen = Vec::new();
+    let rule_actions = parse_rule_actions(&rules);
     for code in codes {
-        let (line, recorded) = match action_for(&rules, &code) {
+        let (line, recorded) = match rule_actions.get(code.as_str()).copied() {
             None => (
                 "action=escalate reason=no_matching_rule".to_string(),
                 "escalate_unmatched".to_string(),
@@ -391,8 +414,10 @@ mod tests {
             .filter(|c| !c.is_empty())
             .collect();
         assert!(codes.len() > 100, "only {} rules read", codes.len());
+        let rule_map = parse_rule_actions(&rules);
         for code in codes {
             let action = action_for(&rules, code);
+            assert_eq!(rule_map.get(code).copied(), action, "parity for {code}");
             assert!(
                 matches!(
                     action,
@@ -401,6 +426,26 @@ mod tests {
                 "{code}: {action:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_wave48_parse_rule_actions_and_active_codes_o1_dedup() {
+        let map = parse_rule_actions(RULES);
+        // First rule wins even when a later rule shares the same code.
+        assert_eq!(map.get("DH-901").copied(), Some("escalate"));
+        assert_eq!(map.get("DATA-805").copied(), Some("auto_fix"));
+        assert_eq!(map.get("DH-90").copied(), None);
+        // Action before any code does not bind to a following code.
+        let orphan = parse_rule_actions("- name: x\n  action: silence\n  code: A-1\n");
+        assert!(orphan.is_empty());
+
+        // Order-preserving dedup across repeated codes and non-table rows.
+        let dup_summary = "| 1 | `a` | C-2 | high | 5 |\n\
+            | 2 | `b` | C-1 | high | 4 |\n\
+            | 3 | `c` | C-2 | high | 3 |\n\
+            | 4 | `d` | C-3 | high | 2 |\n\
+            | 5 | `e` | C-1 | high | 1 |\n";
+        assert_eq!(active_codes(dup_summary), ["C-2", "C-1", "C-3"]);
     }
 
     #[test]

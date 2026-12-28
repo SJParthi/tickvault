@@ -216,15 +216,25 @@ impl ShadowSealRow {
         // not carry them, so a replayed bar reports its delays as unknown
         // instead of fabricating an instant one.
         let window_open_ist_nanos = timestamp_ist_nanos;
-        // The window CLOSE is the bucket end, clamped to the session close
-        // (15:40 IST, `TICK_PERSIST_END_SECS_OF_DAY_IST`). Without the clamp
-        // the last M30/M60 bar of the day measured its close delay against
-        // 16:00 or later — a minute-scale "delay" that was just the market
-        // shutting. Added 2026-09-22 (review findings A09/A13).
+        // The window CLOSE is the bucket end, clamped to the segment's session
+        // close (`TICK_PERSIST_END_SECS_OF_DAY_IST` = 15:45 IST for NSE/BSE,
+        // `mcx_persist_end_secs_of_day_ist(date)` = 23:34 summer / 23:59 winter
+        // for `EXCHANGE_SEGMENT_MCX_COMM`). Without the segment-aware clamp,
+        // live MCX `15:00..16:00` M60 and `15:30..16:00` M30 candles clamped at
+        // 15:45 IST and reported corrupt negative `-15m`/`-30m` close latency.
         let bucket_start = i64::from(seal.state.bucket_start_ist_secs);
         let bucket_end_secs = bucket_start.saturating_add(i64::from(seal.tf.seconds_per_bucket()));
-        let session_close_secs = bucket_start - bucket_start.rem_euclid(86_400)
-            + i64::from(TICK_PERSIST_END_SECS_OF_DAY_IST);
+        let day_midnight = bucket_start - bucket_start.rem_euclid(86_400);
+        let persist_end_sod = if seal.exchange_segment_code
+            == tickvault_common::constants::EXCHANGE_SEGMENT_MCX_COMM
+        {
+            let ist_day = u32::try_from(bucket_start.div_euclid(86_400)).unwrap_or(0);
+            tickvault_common::session_window::mcx_close_secs_for_ist_day(ist_day)
+                + tickvault_common::constants::MCX_ARRIVAL_GRACE_SECS
+        } else {
+            TICK_PERSIST_END_SECS_OF_DAY_IST
+        };
+        let session_close_secs = day_midnight + i64::from(persist_end_sod);
         let window_close_secs = if bucket_start < session_close_secs {
             bucket_end_secs.min(session_close_secs)
         } else {

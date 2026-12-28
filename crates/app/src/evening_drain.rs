@@ -689,16 +689,43 @@ pub fn evening_restart_blocked_by_muhurat(date: chrono::NaiveDate, secs_ist: u64
 /// `00:04 D+1` = `86_640` winter — well before `00:35 D+1` = `88_500`).
 pub const MCX_RESTART_SETTLE_MARGIN_SECS: u32 = 300;
 
-/// Wave 47 (Quote 71): returns `true` when an evening drain restart at
-/// `(date_ist, secs_ist)` would interrupt live Choice B MCX capture
-/// (`[09:00, mcx_persist_end_secs_of_day_ist(session_day) + 300s)`).
+/// Whether `day` runs a regular Choice B MCX evening session: a regular
+/// trading day that is neither a Muhurat day nor replaced by an `own_session`
+/// (drill / shortened special day). Weekends, NSE/MCX holidays, and
+/// Muhurat-only days return `false` so manual off-day WAL drains are never
+/// blocked until `23:59` (Wave 48 C2). O(1).
+#[must_use]
+pub fn is_mcx_trading_day(day: chrono::NaiveDate) -> bool {
+    let info = tickvault_storage::partition_archive::daily_export::session_info(day);
+    if !info.trading {
+        return false;
+    }
+    if tickvault_common::market_hours::installed_calendar_says_muhurat(day).unwrap_or(false) {
+        return false;
+    }
+    let ist_day = u32::try_from(
+        day.signed_duration_since(chrono::NaiveDate::default())
+            .num_days(),
+    )
+    .ok();
+    ist_day
+        .and_then(tickvault_common::market_hours::own_session_on_ist_day)
+        .is_none()
+}
+
+/// Wave 47 (Quote 71) + Wave 48 (C2): returns `true` when an evening drain
+/// restart at `(date_ist, secs_ist)` would interrupt live Choice B MCX capture
+/// (`[09:00, mcx_persist_end_secs_of_day_ist(session_day) + 300s)`) on a
+/// regular MCX trading day ([`is_mcx_trading_day`]).
 ///
 /// Never prematurely triggers at `16:30 IST` while MCX runs through
 /// `23:30`/`23:55 IST`; clears at `23:39 IST` summer / `00:04 D+1` winter
 /// (using [`tickvault_common::session_window::archive_session_day`] and
 /// [`tickvault_common::session_window::session_secs_since_trading_day_midnight`])
 /// so cross-midnight drain restarts run cleanly before and past the `00:35 D+1`
-/// (`SCHEDULED_DAILY_STOP_SESSION_SECS_IST = 88_500`) stop. Pure, O(1).
+/// (`SCHEDULED_DAILY_STOP_SESSION_SECS_IST = 88_500`) stop. Returns `false` on
+/// weekends, holidays, Muhurat days, and `own_session` days so manual drains
+/// are never blocked until `23:59`. Pure over the installed calendar, O(1).
 #[must_use]
 pub fn restart_blocked_by_mcx_session(date_ist: chrono::NaiveDate, secs_ist: u32) -> bool {
     let last_restart = u32::try_from(EVENING_DRAIN_LAST_RESTART_SECS_IST).unwrap_or(18_000);
@@ -710,6 +737,9 @@ pub fn restart_blocked_by_mcx_session(date_ist: chrono::NaiveDate, secs_ist: u32
     } else {
         (date_ist, secs_ist)
     };
+    if !is_mcx_trading_day(session_day) {
+        return false;
+    }
     let clear_secs = tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(session_day)
         .saturating_add(MCX_RESTART_SETTLE_MARGIN_SECS);
     session_secs >= tickvault_common::constants::MCX_OPEN_SECS_OF_DAY_IST
@@ -1706,25 +1736,33 @@ mod tests {
         assert!(!restart_blocked_by_mcx_session(winter_next, 4 * 60));
         assert!(!restart_blocked_by_mcx_session(winter_next, 35 * 60));
 
-        // Wave 47 RT3-C4 / RT4-#1: wall-clock `today` past midnight on US DST
-        // transition boundaries maps once via `archive_session_day`:
-        // - 2026-03-08 is US DST spring-forward (summer, clears 23:39); at
-        //   2026-03-09 00:02 IST passing wall-clock `today = 2026-03-09`
-        //   resolves session_day = 2026-03-08 (summer -> unblocked), whereas
-        //   double-decrementing to 2026-03-07 (winter) would wrongly block.
+        // Wave 47 RT3-C4 / RT4-#1 + Wave 48 C2: wall-clock `today` past
+        // midnight on weekday/weekend boundaries:
+        // - 2026-03-08 (Sunday, weekend): never blocks manual WAL drains.
         let mar_09 = chrono::NaiveDate::from_ymd_opt(2026, 3, 9).expect("mar 9");
         assert!(
             !restart_blocked_by_mcx_session(mar_09, 2 * 60),
-            "2026-03-09 00:02 IST belongs to 2026-03-08 (summer) and must be unblocked"
+            "2026-03-09 00:02 IST belongs to 2026-03-08 (Sunday/summer) and must be unblocked"
         );
-        // - 2026-11-01 is US DST fall-back (winter, clears 00:04 D+1); at
-        //   2026-11-02 00:02 IST passing wall-clock `today = 2026-11-02`
-        //   resolves session_day = 2026-11-01 (winter -> still settling).
+        // - 2026-11-01 (Sunday, weekend): off-day manual drain is never blocked.
+        let nov_01 = chrono::NaiveDate::from_ymd_opt(2026, 11, 1).expect("nov 1");
         let nov_02 = chrono::NaiveDate::from_ymd_opt(2026, 11, 2).expect("nov 2");
+        assert!(!restart_blocked_by_mcx_session(
+            nov_01,
+            16 * 3_600 + 30 * 60
+        ));
         assert!(
-            restart_blocked_by_mcx_session(nov_02, 2 * 60),
-            "2026-11-02 00:02 IST belongs to 2026-11-01 (winter) and must stay blocked until 00:04"
+            !restart_blocked_by_mcx_session(nov_02, 2 * 60),
+            "2026-11-02 00:02 IST belongs to Sunday 2026-11-01 (non-trading) and must be unblocked"
         );
-        assert!(!restart_blocked_by_mcx_session(nov_02, 4 * 60));
+        // - 2026-11-02 (Monday, first winter weekday after US DST fall-back):
+        //   2026-11-03 00:02 IST resolves session_day = 2026-11-02 (winter trading day)
+        //   and stays blocked until 00:04 IST.
+        let nov_03 = chrono::NaiveDate::from_ymd_opt(2026, 11, 3).expect("nov 3");
+        assert!(
+            restart_blocked_by_mcx_session(nov_03, 2 * 60),
+            "2026-11-03 00:02 IST belongs to Monday 2026-11-02 (winter) and must stay blocked until 00:04"
+        );
+        assert!(!restart_blocked_by_mcx_session(nov_03, 4 * 60));
     }
 }

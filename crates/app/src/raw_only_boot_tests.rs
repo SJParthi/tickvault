@@ -184,14 +184,20 @@ async fn test_upload_round_removes_a_file_only_when_its_day_needs_it_no_more() {
     assert_eq!(puts(), 1, "the earlier process's file, once");
     assert!(other.exists(), "its day is not over");
 
+    // Live MCX Choice B runs past 16:05 and 18:00 IST on trading weekdays, so
+    // own copy-decisions must NOT be prematurely copied/sealed at 16:05 or 18:00.
     upload_round(&bucket, &dir, AFTER_CLOSE, &none).await;
-    assert_eq!(puts(), 2, "this process's file once the last hour ended");
+    assert_eq!(
+        puts(),
+        1,
+        "this process's file waits while live MCX capture is still running"
+    );
     std::fs::write(&own, b"verdicts and more").expect("grown");
     upload_round(&bucket, &dir, EVENING, &none).await;
-    assert_eq!(puts(), 2, "not again the same evening");
+    assert_eq!(puts(), 1, "still inside live MCX evening capture");
 
     upload_round(&bucket, &dir, NEXT_DAY, &waits).await;
-    assert_eq!(puts(), 3, "once more when the day is over");
+    assert_eq!(puts(), 2, "copied once the MCX day and arrival hours ended");
     assert!(
         other.exists(),
         "skipped order-book rows of the day still wait: the depth pass needs the file"
@@ -276,6 +282,8 @@ fn test_copies_waiting_counts_the_days_segments_and_decisions() {
     std::fs::write(note_path(&own), format!("8 {MORNING}")).expect("note");
     assert_eq!(waiting(None), 1, "copied before the session ended");
     std::fs::write(note_path(&own), format!("8 {AFTER_CLOSE}")).expect("note");
+    assert_eq!(waiting(None), 1, "16:05 copy predates MCX close");
+    std::fs::write(note_path(&own), format!("8 {NEXT_DAY}")).expect("note");
     assert_eq!(waiting(None), 0);
     // The public question first asks whether the day left any row out.
     assert_eq!(copies_waiting(day(), None), 0, "both tables were stored");

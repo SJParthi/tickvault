@@ -148,7 +148,7 @@ pub struct TfReadiness {
 #[must_use]
 pub fn sealed_through_secs_of_day(floor_fold_secs: u32, day_start_fold_secs: i64) -> Option<i64> {
     let sod = i64::from(floor_fold_secs).saturating_sub(day_start_fold_secs);
-    (0..SECS_PER_DAY).contains(&sod).then_some(sod)
+    (0..=SECS_PER_DAY).contains(&sod).then_some(sod)
 }
 
 /// The first three barriers for one sample. `drained` must be strictly after
@@ -242,6 +242,25 @@ pub fn attributed_wider_shape(
     window_start_secs_of_day: i64,
     first_1m_secs_of_day: Option<i64>,
 ) -> Option<AttributedShape> {
+    attributed_wider_shape_with_open(
+        stored,
+        rec,
+        window_start_secs_of_day,
+        first_1m_secs_of_day,
+        SESSION_OPEN_SECS_OF_DAY,
+    )
+}
+
+/// Like [`attributed_wider_shape`], parameterized by the segment's session open
+/// (`33_300` = `09:15` for NSE/BSE; `32_400` = `09:00` for `MCX_COMM`). Pure, O(1).
+#[must_use]
+pub fn attributed_wider_shape_with_open(
+    stored: &CandleRow,
+    rec: &Recomputed,
+    window_start_secs_of_day: i64,
+    first_1m_secs_of_day: Option<i64>,
+    session_open_secs_of_day: i64,
+) -> Option<AttributedShape> {
     if to_paise(stored.close) != to_paise(rec.close)
         || to_paise(stored.high) < to_paise(rec.high)
         || to_paise(stored.low) > to_paise(rec.low)
@@ -254,7 +273,7 @@ pub fn attributed_wider_shape(
     if wider && to_paise(stored.open) == to_paise(rec.open) && stored_volume == rec.volume {
         return Some(AttributedShape::ExtremeStraddle);
     }
-    let first_trade_bar = window_start_secs_of_day == SESSION_OPEN_SECS_OF_DAY
+    let first_trade_bar = window_start_secs_of_day == session_open_secs_of_day
         && first_1m_secs_of_day.is_some_and(|f| f > window_start_secs_of_day);
     if first_trade_bar && stored_volume >= rec.volume {
         return Some(AttributedShape::FirstTrade);

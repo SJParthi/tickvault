@@ -59,7 +59,7 @@ use tickvault_common::error_code::ErrorCode;
 use tickvault_common::market_hours::SessionDayInfo;
 use tickvault_storage::off_worker::off_worker;
 use tickvault_storage::partition_archive::daily_export::{
-    EXPORT_FORBIDDEN_FROM_SECS_IST, export_window_open, ist_now, session_info,
+    EXPORT_FORBIDDEN_FROM_SECS_IST, export_window_open_on, ist_now, session_info,
 };
 use tickvault_storage::partition_archive::order_records::{
     BUSY_HOLD_SECS, ORDER_RECORDS_TEMP_DIR, OrderRecords, SealOutcome, exports_were_full,
@@ -70,8 +70,8 @@ use tickvault_trading::safety_state::{
 
 use crate::contract_coverage::{read_bounded, write_atomic};
 
-/// When a session day's order rows are final: two minutes after the 16:00
-/// paper reset.
+/// When a session day's order rows are final (NSE/Muhurat baseline: two minutes
+/// after 16:00). Regular trading days defer past MCX reset via [`records_open_secs`].
 pub const RECORDS_OPEN_SECS_IST: u32 = 16 * 3_600 + 2 * 60;
 /// The same on a Muhurat day, after the session's end: that day's paper reset
 /// (30 minutes after it, `order_runtime::daily_reset_secs_for_date`) plus two
@@ -117,36 +117,74 @@ fn has_session(info: SessionDayInfo) -> bool {
     info.trading || info.muhurat_end_secs.is_some()
 }
 
-/// From when that day's order rows are final, IST seconds: two minutes after
-/// its paper reset. Pure, O(1).
-fn records_open_secs(info: SessionDayInfo) -> u32 {
-    info.muhurat_end_secs.map_or(RECORDS_OPEN_SECS_IST, |end| {
-        end.saturating_add(RECORDS_AFTER_MUHURAT_SECS)
+/// From when `date`'s order rows are final, IST session-extended seconds: two
+/// minutes after its paper reset (`23:37` summer / `00:02 D+1` winter on a
+/// regular trading day; `max(16:02, muhurat_end + 32m)` on a Muhurat-only day).
+/// Pure, O(1).
+fn records_open_secs(date: NaiveDate, info: SessionDayInfo) -> u32 {
+    let base = if info.trading {
+        tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date)
+            .saturating_add(60)
+            .min(tickvault_common::constants::SECONDS_PER_DAY)
+            .saturating_add(120)
             .max(RECORDS_OPEN_SECS_IST)
+    } else {
+        RECORDS_OPEN_SECS_IST
+    };
+    info.muhurat_end_secs.map_or(base, |end| {
+        end.saturating_add(RECORDS_AFTER_MUHURAT_SECS).max(base)
     })
 }
 
-/// Whether order records may be copied at IST `secs` of a day with `info`:
-/// the daily export's window, and on a session day not between 08:30 and
-/// [`records_open_secs`]. Pure, O(1).
-fn records_window_open(info: SessionDayInfo, secs: u32) -> bool {
-    export_window_open(info, secs)
+/// Whether order records may be copied at IST `secs` on `date` with `info`:
+/// the MCX-aware daily export window (`export_window_open_on`, Audit M3), and
+/// on a session day not between 08:30 and [`records_open_secs`]. Pure, O(1).
+fn records_window_open(date: NaiveDate, info: SessionDayInfo, secs: u32) -> bool {
+    export_window_open_on(date, info, secs)
         && (!has_session(info)
             || secs < EXPORT_FORBIDDEN_FROM_SECS_IST
-            || secs >= records_open_secs(info))
+            || secs >= records_open_secs(date, info))
 }
 
 /// [`records_window_open`] now.
 fn window_open_now() -> bool {
     let (date, secs) = ist_now();
-    records_window_open(session_info(date), secs)
+    records_window_open(date, session_info(date), secs)
+}
+
+/// Whether `prev_day` (`date - 1`) still has an active post-midnight settle
+/// window at `secs` on `date` (e.g. `00:00..00:01:59 D+1` after a winter
+/// trading day `D`'s `00:00 D+1` paper reset). Pure, O(1).
+fn prev_day_still_settling(prev_day: NaiveDate, prev_info: SessionDayInfo, secs: u32) -> bool {
+    let open_next_day = records_open_secs(prev_day, prev_info)
+        .saturating_sub(tickvault_common::constants::SECONDS_PER_DAY);
+    has_session(prev_info) && secs < open_next_day
 }
 
 /// The days to look at now, newest first: today once its rows are final,
-/// otherwise from yesterday. Pure, O([`CHECK_DAYS`]).
-fn days_to_check(date: NaiveDate, info: SessionDayInfo, secs: u32) -> Vec<NaiveDate> {
-    let today_final = has_session(info) && secs >= records_open_secs(info);
-    let first = u64::from(!today_final);
+/// otherwise from yesterday (skipping yesterday while `secs` is still inside
+/// yesterday's post-midnight settle window, e.g. `00:00..00:01:59 D+1` after
+/// winter `D`'s `00:00 D+1` paper reset; Wave 48 RT2 #5). Pure, O([`CHECK_DAYS`]).
+#[must_use]
+pub fn days_to_check(
+    date: NaiveDate,
+    info: SessionDayInfo,
+    prev_info: Option<SessionDayInfo>,
+    secs: u32,
+) -> Vec<NaiveDate> {
+    let today_final = has_session(info) && secs >= records_open_secs(date, info);
+    let prev_settling = !today_final
+        && date
+            .pred_opt()
+            .zip(prev_info)
+            .is_some_and(|(prev_day, prev)| prev_day_still_settling(prev_day, prev, secs));
+    let first = if today_final {
+        0
+    } else if prev_settling {
+        2
+    } else {
+        1
+    };
     (first..first + CHECK_DAYS)
         .filter_map(|back| date.checked_sub_days(Days::new(back)))
         .collect()
@@ -504,7 +542,7 @@ async fn run_daily(questdb: QuestDbConfig, cfg: PartitionRetentionConfig) {
         tokio::time::sleep(POLL).await;
         let (date, secs) = ist_now();
         let info = session_info(date);
-        if !records_window_open(info, secs) {
+        if !records_window_open(date, info, secs) {
             continue;
         }
         if look != Some(look_of(date, secs)) {
@@ -517,7 +555,8 @@ async fn run_daily(questdb: QuestDbConfig, cfg: PartitionRetentionConfig) {
                 )
             });
         }
-        let checked = days_to_check(date, info, secs);
+        let prev_info = date.pred_opt().map(session_info);
+        let checked = days_to_check(date, info, prev_info, secs);
         let days = with_older_days(checked, &restore, &settled_late, date);
         for day in &days {
             let state = states.get(day).copied().unwrap_or_default();
@@ -869,35 +908,52 @@ mod tests {
 
     #[test]
     fn the_copy_never_runs_in_the_session_and_always_after_the_reset() {
-        assert!(!records_window_open(TRADING, 9 * 3_600));
-        assert!(!records_window_open(TRADING, 15 * 3_600 + 55 * 60));
-        assert!(!records_window_open(TRADING, RECORDS_OPEN_SECS_IST - 1));
-        assert!(records_window_open(TRADING, RECORDS_OPEN_SECS_IST));
-        assert!(records_window_open(TRADING, 7 * 3_600), "before 08:30");
-        assert!(records_window_open(HOLIDAY, 12 * 3_600));
+        let summer = d(7, 15);
+        let winter = d(12, 24);
+        let summer_open = 23 * 3_600 + 37 * 60;
+        assert!(!records_window_open(summer, TRADING, 9 * 3_600));
+        assert!(!records_window_open(summer, TRADING, 15 * 3_600 + 55 * 60));
+        // Live MCX evening capture on summer trading day: still blocked until 23:37.
+        assert!(!records_window_open(summer, TRADING, RECORDS_OPEN_SECS_IST));
+        assert!(!records_window_open(summer, TRADING, summer_open - 1));
+        assert!(records_window_open(summer, TRADING, summer_open));
+        assert!(
+            records_window_open(summer, TRADING, 7 * 3_600),
+            "before 08:30"
+        );
+        // Winter trading day: blocked through 23:59, opens at 00:02 D+1.
+        assert!(!records_window_open(winter, TRADING, 18 * 3_600));
+        assert!(records_window_open(d(12, 25), HOLIDAY, 2 * 60));
+        assert!(records_window_open(d(12, 25), HOLIDAY, 12 * 3_600));
         let muhurat = SessionDayInfo {
             trading: false,
             muhurat_end_secs: Some(19 * 3_600),
         };
-        assert!(!records_window_open(muhurat, 17 * 3_600), "session tonight");
-        assert!(records_window_open(muhurat, 20 * 3_600));
-        // Every try of an evening fits before the 16:30 stop.
-        let last_try =
-            i64::from(RECORDS_OPEN_SECS_IST) + i64::from(MAX_ATTEMPTS_PER_DAY - 1) * RETRY_SECS;
-        assert!(last_try < 16 * 3_600 + 25 * 60, "{last_try}");
+        assert!(
+            !records_window_open(d(11, 8), muhurat, 17 * 3_600),
+            "session tonight"
+        );
+        assert!(records_window_open(d(11, 8), muhurat, 20 * 3_600));
+        // Every try of a summer evening fits before the 00:35 D+1 stop.
+        let last_try = i64::from(summer_open) + i64::from(MAX_ATTEMPTS_PER_DAY - 1) * RETRY_SECS;
+        assert!(
+            last_try
+                < i64::from(tickvault_common::constants::SCHEDULED_DAILY_STOP_SESSION_SECS_IST),
+            "{last_try}"
+        );
     }
 
-    /// Regression (2026-12-24): on a Muhurat day the copy opened before the
-    /// paper reset wrote the day's last rows, sealed the day "complete" and did
-    /// not look again that evening.
+    /// Regression (2026-12-24 + Wave 48 M3): on a Muhurat or regular MCX day
+    /// the copy opens two minutes after that day's own paper reset.
     #[test]
     fn a_muhurat_day_is_copied_two_minutes_after_its_own_reset() {
         use tickvault_common::config::{MuhuratTradingEntry, TradingConfig};
         use tickvault_common::trading_calendar::TradingCalendar;
         for (trading, date, start, end, opens) in [
-            // The afternoon shape, then an evening one.
+            // Weekend Muhurat: opens 32 min after 15:40 Muhurat close = 16:12.
             (false, "2026-11-08", "14:05", "15:40", 16 * 3_600 + 12 * 60),
-            (true, "2026-11-09", "18:00", "19:15", 19 * 3_600 + 47 * 60),
+            // Summer weekday + evening Muhurat: regular MCX reset 23:35 -> opens 23:37.
+            (true, "2026-07-15", "18:00", "19:15", 23 * 3_600 + 37 * 60),
         ] {
             let calendar = TradingCalendar::from_config(&TradingConfig {
                 market_open_time: "09:15:00".to_owned(),
@@ -924,34 +980,55 @@ mod tests {
                 muhurat_end_secs: Some(end_secs),
             };
             let reset = crate::order_runtime::daily_reset_secs_for_date(&calendar, day);
-            assert_eq!(records_open_secs(info), reset + 120, "{date}");
-            assert_eq!(records_open_secs(info), opens, "{date}");
-            assert!(!records_window_open(info, opens - 1), "{date}");
-            assert!(records_window_open(info, opens), "{date}");
+            assert_eq!(records_open_secs(day, info), reset + 120, "{date}");
+            assert_eq!(records_open_secs(day, info), opens, "{date}");
+            assert!(!records_window_open(day, info, opens - 1), "{date}");
+            assert!(records_window_open(day, info, opens), "{date}");
             assert_eq!(
-                days_to_check(day, info, opens - 1)[0],
+                days_to_check(day, info, None, opens - 1)[0],
                 day.pred_opt().expect("d")
             );
-            assert_eq!(days_to_check(day, info, opens)[0], day);
-            // All tries fit before the box may stop: an hour after the
-            // session, never before 16:30.
+            assert_eq!(days_to_check(day, info, None, opens)[0], day);
+            // All tries fit before the box may stop (`00:35 D+1` MCX stop).
             let last = i64::from(opens) + i64::from(MAX_ATTEMPTS_PER_DAY - 1) * RETRY_SECS;
-            let stop = i64::from(end_secs.saturating_add(3_600).max(16 * 3_600 + 30 * 60));
+            let stop =
+                i64::from(tickvault_common::constants::SCHEDULED_DAILY_STOP_SESSION_SECS_IST);
             assert!(last < stop, "{date}: {last} {stop}");
-            let ordinary = crate::order_runtime::daily_reset_secs_for_date(&calendar, d(12, 24));
-            assert_eq!(records_open_secs(TRADING), ordinary + 120);
+            let ordinary_winter =
+                crate::order_runtime::daily_reset_secs_for_date(&calendar, d(12, 24));
+            assert_eq!(records_open_secs(d(12, 24), TRADING), ordinary_winter + 120);
+            let ordinary_summer =
+                crate::order_runtime::daily_reset_secs_for_date(&calendar, d(7, 15));
+            assert_eq!(records_open_secs(d(7, 15), TRADING), ordinary_summer + 120);
         }
     }
 
     #[test]
     fn days_to_check_takes_today_only_when_its_rows_are_final() {
-        let today = days_to_check(d(12, 24), TRADING, RECORDS_OPEN_SECS_IST);
-        assert_eq!(today.first(), Some(&d(12, 24)));
+        // Summer trading day (2026-07-15): final at 23:37 IST.
+        let summer_open = 23 * 3_600 + 37 * 60;
+        let today = days_to_check(d(7, 15), TRADING, Some(TRADING), summer_open);
+        assert_eq!(today.first(), Some(&d(7, 15)));
         assert_eq!(today.len(), 7);
-        assert_eq!(today.last(), Some(&d(12, 18)));
-        let morning = days_to_check(d(12, 24), TRADING, 3_600);
+        assert_eq!(today.last(), Some(&d(7, 9)));
+        let morning = days_to_check(d(12, 24), TRADING, Some(TRADING), 3_600);
         assert_eq!(morning.first(), Some(&d(12, 23)));
-        let holiday = days_to_check(d(12, 25), HOLIDAY, RECORDS_OPEN_SECS_IST);
+        // Winter trading day (2026-12-24) at 16:02 is still live MCX -> yesterday first.
+        let winter_afternoon =
+            days_to_check(d(12, 24), TRADING, Some(TRADING), RECORDS_OPEN_SECS_IST);
+        assert_eq!(winter_afternoon.first(), Some(&d(12, 23)));
+        // On D+1 (2026-12-25) during 00:00..00:01:59 while winter D (2026-12-24) is
+        // still inside its 00:00..00:02 post-reset settle window, D is NOT included yet.
+        let winter_0000 = days_to_check(d(12, 25), HOLIDAY, Some(TRADING), 0);
+        assert_eq!(winter_0000.first(), Some(&d(12, 23)));
+        assert!(!winter_0000.contains(&d(12, 24)));
+        let winter_0001_59 = days_to_check(d(12, 25), HOLIDAY, Some(TRADING), 119);
+        assert_eq!(winter_0001_59.first(), Some(&d(12, 23)));
+        assert!(!winter_0001_59.contains(&d(12, 24)));
+        // At 00:02 D+1 (2026-12-25) -> 2026-12-24 is settled and included first.
+        let winter_next_midnight = days_to_check(d(12, 25), HOLIDAY, Some(TRADING), 2 * 60);
+        assert_eq!(winter_next_midnight.first(), Some(&d(12, 24)));
+        let holiday = days_to_check(d(12, 25), HOLIDAY, Some(TRADING), RECORDS_OPEN_SECS_IST);
         assert_eq!(holiday.first(), Some(&d(12, 24)));
     }
 
@@ -1003,7 +1080,7 @@ mod tests {
     /// newest [`CHECK_DAYS`] never reached the off-box record.
     #[test]
     fn a_day_with_a_late_settle_row_is_looked_at_again() {
-        let newest = days_to_check(d(12, 24), TRADING, RECORDS_OPEN_SECS_IST);
+        let newest = days_to_check(d(12, 24), TRADING, Some(TRADING), RECORDS_OPEN_SECS_IST);
         let settled = [d(9, 29), d(9, 30), d(11, 3), d(12, 1), d(12, 23)];
         let days = with_older_days(newest.clone(), &[d(11, 3)], &settled, d(12, 24));
         assert_eq!(days[..newest.len()], newest);

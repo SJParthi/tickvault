@@ -170,12 +170,20 @@ fn test_send_never_waits_and_counts_every_drop() {
 #[test]
 fn test_open_diary_day_turns_a_minute_after_the_paper_book_is_emptied() {
     let c = calendar();
-    // Thu 2026-12-24.
-    let today = day(2026, 12, 24);
-    assert_eq!(open_diary_day(&c, at(2026, 12, 24, 0, 5)), today);
-    assert_eq!(open_diary_day(&c, at(2026, 12, 24, 16, 0)), today);
-    assert_eq!(open_diary_day(&c, at(2026, 12, 24, 16, 1)), today + 1);
-    assert_eq!(open_diary_day(&c, at(2026, 12, 24, 23, 59)), today + 1);
+    // Thu 2026-12-24 (winter trading day: MCX daily reset rolls at 00:00 D+1).
+    let winter_today = day(2026, 12, 24);
+    assert_eq!(open_diary_day(&c, at(2026, 12, 24, 0, 5)), winter_today);
+    assert_eq!(open_diary_day(&c, at(2026, 12, 24, 16, 1)), winter_today);
+    assert_eq!(open_diary_day(&c, at(2026, 12, 24, 23, 59)), winter_today);
+    assert_eq!(open_diary_day(&c, at(2026, 12, 25, 0, 1)), winter_today + 1);
+    // Wed 2026-07-15 (summer trading day: MCX daily reset at 23:35 -> turns at 23:36).
+    let summer_today = day(2026, 7, 15);
+    assert_eq!(open_diary_day(&c, at(2026, 7, 15, 16, 1)), summer_today);
+    assert_eq!(open_diary_day(&c, at(2026, 7, 15, 23, 35)), summer_today);
+    assert_eq!(
+        open_diary_day(&c, at(2026, 7, 15, 23, 36)),
+        summer_today + 1
+    );
 }
 
 #[test]
@@ -320,9 +328,11 @@ fn test_every_second_never_counts_a_day_the_app_was_not_up() {
     t.setup_day = Some(friday);
     t.journal = Journal::new(friday);
     let running = Some(BootOutcome::Running);
-    for (hh, mm) in [(8, 31), (9, 0), (9, 1), (15, 59), (16, 1), (16, 29)] {
+    for (hh, mm) in [(8, 31), (9, 0), (9, 1), (15, 59), (16, 1), (23, 59)] {
         t.every_second(running, at(2026, 12, 18, hh, mm));
     }
+    // Winter MCX daily reset lands at 00:00 (SECONDS_PER_DAY); ticking at 00:01 Sat rolls Friday.
+    t.every_second(running, at(2026, 12, 19, 0, 1));
     assert_eq!(t.journal.day(), friday + 1);
     let file = t.journal.to_file();
     assert_eq!((file.starts, file.strategies.len()), (0, 0));
@@ -359,9 +369,9 @@ fn test_every_second_past_midnight_the_old_setup_is_not_running() {
     t.journal = Journal::new(thursday);
     let running = Some(BootOutcome::Running);
     t.every_second(running, at(2026, 12, 17, 10, 0));
-    t.every_second(running, at(2026, 12, 17, 16, 1));
+    t.every_second(running, at(2026, 12, 18, 0, 1));
     t.every_second(running, at(2026, 12, 18, 10, 0));
-    t.every_second(running, at(2026, 12, 18, 16, 1));
+    t.every_second(running, at(2026, 12, 19, 0, 1));
     let last = t.journal.unsaved_mut().back().expect("row");
     assert_eq!(last.state, TradeState::NotRunning);
     assert_eq!(last.reason, "strategy_setup_is_for_another_day");

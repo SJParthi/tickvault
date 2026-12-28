@@ -65,10 +65,14 @@ fn writer_hard_stop_guard_latches_after_the_stop_and_before_the_disable() {
     let rs = code_only(&read("crates/aws-lambdas/src/hard_stop_guard.rs"));
     let body_start = position(&rs, "pub async fn execute_breach_stop", "breach stop");
     let body = &rs[body_start..];
+    assert!(
+        rs.contains("ssm.put_parameter(param, value)"),
+        "put_optional_ssm_parameter must delegate to ssm.put_parameter"
+    );
     let stop = position(body, "ec2.stop_instances(&env.instance_id)", "breach stop");
     let latch = position(
         body,
-        "ssm.put_parameter(&env.budget_stop_param, &month)",
+        "put_optional_ssm_parameter(\nssm,\n&env.budget_stop_param,\n&month,",
         "breach stop latch write",
     );
     let disable = position(

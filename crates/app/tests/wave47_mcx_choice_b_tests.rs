@@ -651,11 +651,10 @@ proptest! {
                 rx_delta,
                 verdict
             );
-            let same_day_end = i64::from(mcx_end) + i64::from(ARRIVAL_GRACE_TAIL_SECS);
-            let rx_on_same_day = i64::from(ts_sod) + rx_delta;
-            let expected_in_window = (i64::from(MCX_OPEN_SECS_OF_DAY_IST)..SECS_PER_DAY_I64)
-                .contains(&rx_on_same_day)
-                && rx_on_same_day < same_day_end;
+            let rx_end = i64::from(mcx_end) + i64::from(ARRIVAL_GRACE_TAIL_SECS);
+            let rx_on_session_day = i64::from(ts_sod) + rx_delta;
+            let expected_in_window =
+                (i64::from(MCX_OPEN_SECS_OF_DAY_IST)..rx_end).contains(&rx_on_session_day);
             prop_assert_eq!(
                 verdict == WindowVerdict::InWindow,
                 expected_in_window,
@@ -2450,20 +2449,27 @@ fn test_wave47_per_segment_close_seal_spares_mcx_at_154905_and_seals_at_choice_b
             EXCHANGE_SEGMENT_MCX_COMM
         ));
 
-        // Evening WAL drain restart block protects live MCX and clears before 00:35 stop.
-        assert!(restart_blocked_by_mcx_session(date, 16 * 3_600 + 30 * 60));
-        if is_summer {
-            assert!(restart_blocked_by_mcx_session(
-                date,
-                23 * 3_600 + 38 * 60 + 59
-            ));
-            assert!(!restart_blocked_by_mcx_session(date, 23 * 3_600 + 39 * 60));
+        // Evening WAL drain restart block protects live MCX on trading weekdays
+        // and clears before 00:35 stop; weekends never block manual drains (Wave 48 C2).
+        let is_weekday = chrono::Datelike::weekday(&date).number_from_monday() <= 5;
+        if is_weekday {
+            assert!(restart_blocked_by_mcx_session(date, 16 * 3_600 + 30 * 60));
+            if is_summer {
+                assert!(restart_blocked_by_mcx_session(
+                    date,
+                    23 * 3_600 + 38 * 60 + 59
+                ));
+                assert!(!restart_blocked_by_mcx_session(date, 23 * 3_600 + 39 * 60));
+            } else {
+                let next_date = date.succ_opt().expect("next date");
+                assert!(restart_blocked_by_mcx_session(date, 23 * 3_600 + 55 * 60));
+                assert!(restart_blocked_by_mcx_session(next_date, 3 * 60 + 59));
+                assert!(!restart_blocked_by_mcx_session(next_date, 4 * 60));
+                assert!(!restart_blocked_by_mcx_session(next_date, 35 * 60));
+            }
         } else {
-            let next_date = date.succ_opt().expect("next date");
-            assert!(restart_blocked_by_mcx_session(date, 23 * 3_600 + 55 * 60));
-            assert!(restart_blocked_by_mcx_session(next_date, 3 * 60 + 59));
-            assert!(!restart_blocked_by_mcx_session(next_date, 4 * 60));
-            assert!(!restart_blocked_by_mcx_session(next_date, 35 * 60));
+            assert!(!restart_blocked_by_mcx_session(date, 16 * 3_600 + 30 * 60));
+            assert!(!restart_blocked_by_mcx_session(date, 23 * 3_600 + 55 * 60));
         }
     }
 

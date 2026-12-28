@@ -306,31 +306,39 @@ pub fn secs_until_window_installed(date_ist: chrono::NaiveDate, secs_ist: u64) -
     secs_until_window_for_mcx(date_ist, secs_ist, installed_muhurat_day(date_ist))
 }
 
-/// MCX Choice B aware after-close window predicate (Wave 47, Quote 71):
-/// never runs during live MCX evening capture (`[09:00, 23:34)` summer /
-/// `[09:00, 23:59)` winter IST), and runs continuously across midnight through
-/// the `00:35 D+1` (`SCHEDULED_DAILY_STOP_SESSION_SECS_IST = 88_500`) stop and
-/// drain-hold up to `07:15 IST` (`AFTER_CLOSE_DEPTH_STOP_SECS_IST`). Pure, O(1).
+/// MCX Choice B aware after-close window predicate (Wave 47, Quote 71 +
+/// Wave 48 H1): never runs during live MCX evening capture on regular trading
+/// days (`[09:00, 23:34)` summer / `[09:00, 23:59)` winter IST), falls back to
+/// `AFTER_CLOSE_DEPTH_START_SECS_IST` on non-trading / Muhurat-only weekends
+/// and holidays so they do not sleep until `23:59`, and runs continuously
+/// across midnight through the `00:35 D+1` stop and drain-hold up to `07:15
+/// IST` (`AFTER_CLOSE_DEPTH_STOP_SECS_IST`). Pure over installed calendar, O(1).
 #[must_use]
 pub fn in_after_close_window_for_mcx(date_ist: chrono::NaiveDate, secs_ist: u32) -> bool {
     let stop_morning = u32::try_from(AFTER_CLOSE_DEPTH_STOP_SECS_IST).unwrap_or(26_100);
-    let (session_day, session_secs) = if secs_ist < stop_morning {
+    if secs_ist < stop_morning {
         let day = tickvault_common::session_window::archive_session_day(date_ist, secs_ist);
         let ssecs =
             tickvault_common::session_window::session_secs_since_trading_day_midnight(secs_ist);
-        (day, ssecs)
-    } else {
-        (date_ist, secs_ist)
-    };
-    let mcx_end = tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(session_day);
-    let window_end = tickvault_common::constants::SECONDS_PER_DAY.saturating_add(stop_morning);
-    session_secs >= mcx_end && session_secs < window_end
+        let mcx_end = tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(day);
+        let window_end = tickvault_common::constants::SECONDS_PER_DAY.saturating_add(stop_morning);
+        return ssecs >= mcx_end && ssecs < window_end;
+    }
+    let start_secs =
+        if tickvault_storage::partition_archive::daily_export::session_info(date_ist).trading {
+            tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date_ist)
+        } else {
+            u32::try_from(AFTER_CLOSE_DEPTH_START_SECS_IST).unwrap_or(57_000)
+        };
+    secs_ist >= start_secs
 }
 
 /// MCX Choice B + Muhurat-aware seconds until the after-close window opens on
 /// `date_ist` (`0` when already inside the overnight `[00:00, 07:15)` tail or
-/// past both `mcx_persist_end_secs_of_day_ist(date_ist)` and any Muhurat
-/// evening session). Pure, O(1).
+/// past both `mcx_persist_end_secs_of_day_ist(date_ist)` on trading days and
+/// any Muhurat evening session; non-trading / Muhurat-only weekends and
+/// holidays use `AFTER_CLOSE_DEPTH_START_SECS_IST` rather than waiting for
+/// MCX `23:59`). Pure over installed calendar, O(1).
 #[must_use]
 pub fn secs_until_window_for_mcx(
     date_ist: chrono::NaiveDate,
@@ -340,9 +348,13 @@ pub fn secs_until_window_for_mcx(
     if secs_ist < AFTER_CLOSE_DEPTH_STOP_SECS_IST {
         return 0;
     }
-    let mcx_start =
-        u64::from(tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date_ist));
-    let base_start = mcx_start.max(AFTER_CLOSE_DEPTH_START_SECS_IST);
+    let base_start =
+        if tickvault_storage::partition_archive::daily_export::session_info(date_ist).trading {
+            u64::from(tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date_ist))
+                .max(AFTER_CLOSE_DEPTH_START_SECS_IST)
+        } else {
+            AFTER_CLOSE_DEPTH_START_SECS_IST
+        };
     let effective_start = match muhurat_day {
         None => base_start,
         Some(Some((_start, end))) => {

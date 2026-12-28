@@ -937,24 +937,51 @@ fn common_gates(day: NaiveDate) -> Gates {
     }
 }
 
+/// Whether `day`'s own after-close contract-name repair window is still active
+/// at session-extended `ssecs` (seconds since `day`'s IST midnight; Wave 48 C2).
+///
+/// Before IST midnight (`ssecs < SECS_PER_DAY`) this is always `true`. Past
+/// midnight on a Choice B trading day (winter repair starts at `00:04 D+1` =
+/// `86_640` and summer repair at `23:39` may finish past midnight), it stays
+/// `true` through `max(repair_start, export_open) + EXPORT_SOFT_WAIT_SECS`
+/// (covering `00:01..00:35 D+1` and post-midnight retries/boot grace), so
+/// Day `D` keeps the HARD `contract_names_unrepaired` gate and forced catch-up
+/// days do not bypass `contract_names_repair_pending` at `00:01..00:14 D+1`
+/// before Day `D`'s repair runs. Pure, O(1).
+#[must_use]
+pub fn repair_session_window_active(day: NaiveDate, info: SessionDayInfo, ssecs: u32) -> bool {
+    if ssecs < SECS_PER_DAY {
+        return true;
+    }
+    let Some(open) = export_open_secs_on(day, info) else {
+        return false;
+    };
+    let repair_start = crate::contract_name_repair_boot::repair_start_secs_for(
+        day,
+        info.trading,
+        info.muhurat_end_secs,
+    );
+    let cutoff = repair_start.max(open).saturating_add(EXPORT_SOFT_WAIT_SECS);
+    ssecs < cutoff
+}
+
 /// Readiness of the session day (also past its horizon): the export
 /// tables, the live side, the candle close, the arrival-time hours, the
 /// contract-name repair, the WAL backlog and the skipped depth. `ssecs`:
-/// seconds since the session day's midnight (past 86,400 after it). On the
-/// session date a pending repair is a hard gate; after midnight this process
-/// can no longer run that day's repair, so it reads the end a process that
-/// ran it persisted (2026-11-15 audit, exportflow-2), and with none waits
-/// (soft) for the next run that reaches the day. Remaining delay: a restart
-/// after midnight whose predecessor had not ended that repair exports the
-/// day the next evening.
+/// seconds since the session day's midnight (past 86,400 after it). While
+/// `repair_session_window_active` holds (including winter `00:01..00:35 D+1`
+/// before Day `D`'s repair settles), a pending repair stays a HARD gate; past
+/// IST midnight persisted repair markers are also consulted (exportflow-2) so
+/// a post-midnight restart after an already-finished repair never stalls.
 async fn today_reasons(
     exporter: &DailyExporter,
     exec_url: &str,
     day: NaiveDate,
     ssecs: u32,
 ) -> Vec<String> {
-    let same_date = ssecs < SECS_PER_DAY;
     let info = session_info(day);
+    let read_markers = ssecs >= SECS_PER_DAY;
+    let repair_hard_gate = repair_session_window_active(day, info, ssecs);
     let base = exporter.pending_reasons().await;
     let day_start = day_start_fold_secs(day).saturating_mul(1_000_000_000);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(LIVE_READINESS_SAMPLE_SECS);
@@ -973,8 +1000,8 @@ async fn today_reasons(
             target,
         )),
         repair: Some((
-            crate::contract_name_repair_boot::repair_state_for(day, !same_date),
-            same_date,
+            crate::contract_name_repair_boot::repair_state_for(day, read_markers),
+            repair_hard_gate,
         )),
         arrival_hours_open: Some(
             tickvault_storage::partition_archive::daily_export::arrival_close_secs_on(day, info)
@@ -1232,7 +1259,9 @@ async fn run_export_loop(
                 session_day_step(ssecs, open, *state, now_unix, &reasons)
             } else {
                 let last_chance = last_window_chance(eligible, session_day);
-                let blocked = blocks_even_forced(&reasons, ssecs >= SECS_PER_DAY, last_chance);
+                let repair_window_closed =
+                    !repair_session_window_active(session_day, session_info(session_day), ssecs);
+                let blocked = blocks_even_forced(&reasons, repair_window_closed, last_chance);
                 // While the session day waits, a past day not at its last
                 // chance does not start (2026-11-15 audit, exportflow-1).
                 yield_to_session_day(
@@ -2263,7 +2292,7 @@ mod tests {
             "for day in visit {",
             "visit_order_with_released(session_day, &released)",
             "ready(&reasons)",
-            "blocks_even_forced(&reasons, ssecs >= SECS_PER_DAY, last_chance)",
+            "blocks_even_forced(&reasons, repair_window_closed, last_chance)",
             "let last_chance = last_window_chance(eligible, session_day);",
             "let running = RunningFlag::set();",
             "drop(running);",
@@ -2341,13 +2370,14 @@ mod tests {
             .nth(1)
             .and_then(|rest| rest.split("/// Reports, once per process").next())
             .expect("today_reasons and past_reasons");
-        // 2026-11-15 audit, exportflow-2 + Wave 47 RT3-C3: Choice B arrival
-        // close and candle target are wired live into today_reasons.
+        // 2026-11-15 audit, exportflow-2 + Wave 47 RT3-C3 + Wave 48 C2: Choice B
+        // arrival close, candle target, and session-aware repair window are wired live.
         for want in [
             "candle_final_target_secs_on(day, info)",
             "arrival_close_secs_on(day, info)",
             "repair_covered_state(day)",
-            "repair_state_for(day, !same_date)",
+            "repair_session_window_active(day, info, ssecs)",
+            "repair_state_for(day, read_markers)",
         ] {
             assert!(today.contains(want), "readiness lost `{want}`");
         }

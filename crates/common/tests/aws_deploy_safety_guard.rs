@@ -139,7 +139,7 @@ case "$*" in
   '+%H%M') echo "${IST_HHMM:-0200}";;
   '-u +%Y-%m') echo "${UTC_MONTH:-2026-11}";;
   '+%F') echo "${IST_DATE:-2026-11-02}";;
-  '-u -d -3 hours +%F') echo "${SESSION_DAY:-2026-11-02}";;
+  '-u -d -3 hours +%F'|'-u -d +4 hours 55 minutes +%F') echo "${SESSION_DAY:-2026-11-02}";;
   *) exec /usr/bin/date "$@";;
 esac
 "#;
@@ -2301,12 +2301,12 @@ esac
          if false; then :\n{stopped}\n{stopping}\nfi\n"
     );
 
-    // Friday 2026-10-02 is a weekday NSE holiday; Saturday 2026-10-03 00:05..00:30 IST
-    // is still UTC Friday 18:35..19:00 (`is_box_up_window` = true, `SESSION_DAY` = 2026-10-02).
+    // Friday 2026-10-02 is a weekday NSE holiday; Saturday 2026-10-03 00:05..00:24 IST
+    // is still UTC Friday 18:35..18:54 (`is_box_up_window` = true, `SESSION_DAY` = 2026-10-02).
     for (utc_h, utc_m, ist_hhmm) in [
         ("18", "35", "0005"),
         ("18", "45", "0015"),
-        ("19", "00", "0030"),
+        ("18", "54", "0024"),
     ] {
         // 1. Holiday-stop SSM marker alone keeps the box stopped past midnight IST.
         let fx = Fixture::new();
@@ -2618,6 +2618,382 @@ esac
             !fx.text("stopped").is_empty(),
             expect_stop,
             "{label}: {out:?}"
+        );
+    }
+}
+
+/// Wave 48 + RT3 #1/#5:
+/// 1. `deploy-aws.yml` rolls `SESSION_DAY` over at `00:35 IST`
+///    (`date -u -d '+4 hours 55 minutes' +%F`), so Tue `00:10 IST` maps to
+///    Monday's holiday while Tue `08:00 IST` maps to Tuesday (unblocked!).
+/// 2. `config/base.toml` `[[trading.nse_holidays]]` fallback skips automated
+///    `push` and `automatic_retry` runs when SSM `holiday-stop-date` is absent
+///    (while honouring `[[trading.muhurat_trading_dates]]`), AND lets manual
+///    `workflow_dispatch` override once SSM `holiday-stop-date` is deleted.
+/// 3. `scripts/aws-autopilot.sh` cuts `is_box_up_window` at `18:55 UTC`
+///    (`00:25 IST`), uses `|| true` + `${APP:-inactive}`/`${ENABLED:-disabled}`
+///    so non-zero `systemctl` output is never doubled, and only treats
+///    `inactive` as scheduled shutdown inside `1855..=1925 UTC` Mon–Fri.
+#[test]
+fn test_wave48_monday_holiday_tuesday_0010_rollover_and_autopilot_1855_cutoff() {
+    let wf = workflow();
+    let ensure_script = step_run(
+        &wf,
+        "- name: Ensure instance running (self-start + wait for SSM online)",
+    );
+    assert!(
+        ensure_script.contains("date -u -d '+4 hours 55 minutes' +%F"),
+        "deploy-aws.yml must roll SESSION_DAY at 00:35 IST (+4 hours 55 minutes)"
+    );
+
+    // 1. Verify real GNU date arithmetic for +4 hours 55 minutes (IST - 35m):
+    //    Tue 2026-11-03 00:10 IST (Mon 18:40 UTC) -> 2026-11-02 (Monday)
+    //    Tue 2026-11-03 00:34 IST (Mon 19:04 UTC) -> 2026-11-02 (Monday)
+    //    Tue 2026-11-03 00:35 IST (Mon 19:05 UTC) -> 2026-11-03 (Tuesday)
+    //    Tue 2026-11-03 08:00 IST (Tue 02:30 UTC) -> 2026-11-03 (Tuesday)
+    for (utc_instant, expected_day) in [
+        ("2026-11-02 18:40 UTC", "2026-11-02"),
+        ("2026-11-02 19:04 UTC", "2026-11-02"),
+        ("2026-11-02 19:05 UTC", "2026-11-03"),
+        ("2026-11-03 02:30 UTC", "2026-11-03"),
+    ] {
+        let out = Command::new("bash")
+            .args([
+                "--noprofile",
+                "--norc",
+                "-p",
+                "-c",
+                r#"/usr/bin/date -u -d "$1" +%F"#,
+                "_",
+                &format!("{utc_instant} + 4 hours 55 minutes"),
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{utc_instant}: {out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            expected_day,
+            "{utc_instant}"
+        );
+    }
+
+    // 2. Monday 2026-11-02 is an NSE holiday in config/base.toml; Tuesday 2026-11-03 00:10 IST
+    //    has SESSION_DAY=2026-11-02 even when SSM holiday-stop-date is absent:
+    //    automated origins (`push`, `automatic_retry`) skip green with 0 starts,
+    //    while manual `workflow_dispatch` (after deleting SSM marker) is unblocked.
+    for origin in ["push", "automatic_retry"] {
+        let fx_cal = Fixture::new();
+        fs::create_dir_all(fx_cal.0.join("config")).unwrap();
+        fs::write(
+            fx_cal.0.join("config/base.toml"),
+            "[[trading.nse_holidays]]\ndate = \"2026-11-02\"\n",
+        )
+        .unwrap();
+        let out_cal = fx_cal
+            .command(&ensure_script)
+            .env("DEPLOY_ORIGIN", origin)
+            .env("BUDGET_MODE", "absent")
+            .env("HOLIDAY_MODE", "absent")
+            .env("INITIAL_CLOCK", "2 0010")
+            .env("IST_DATE", "2026-11-03")
+            .env("SESSION_DAY", "2026-11-02")
+            .output()
+            .unwrap();
+        assert!(out_cal.status.success(), "{origin}: {out_cal:?}");
+        assert_eq!(
+            fx_cal.text("environment"),
+            "DEPLOY_SKIP_REASON=holiday_stop\n",
+            "{origin}"
+        );
+        assert_eq!(
+            fx_cal.text("calls").matches("ec2 start-instances").count(),
+            0,
+            "{origin}"
+        );
+    }
+
+    // Manual operator workflow_dispatch with SSM holiday-stop-date deleted overrides base.toml.
+    let fx_manual = Fixture::new();
+    fs::create_dir_all(fx_manual.0.join("config")).unwrap();
+    fs::write(
+        fx_manual.0.join("config/base.toml"),
+        "[[trading.nse_holidays]]\ndate = \"2026-11-02\"\n",
+    )
+    .unwrap();
+    let out_manual = fx_manual
+        .command(&ensure_script)
+        .env("DEPLOY_ORIGIN", "workflow_dispatch")
+        .env("BUDGET_MODE", "absent")
+        .env("HOLIDAY_MODE", "absent")
+        .env("INITIAL_CLOCK", "2 0010")
+        .env("IST_DATE", "2026-11-03")
+        .env("SESSION_DAY", "2026-11-02")
+        .output()
+        .unwrap();
+    assert!(out_manual.status.success(), "{out_manual:?}");
+    assert!(
+        !fx_manual.text("environment").contains("holiday_stop"),
+        "manual workflow_dispatch after deleting SSM marker must proceed: {}",
+        fx_manual.text("environment")
+    );
+    assert_eq!(
+        fx_manual
+            .text("calls")
+            .matches("ec2 start-instances")
+            .count(),
+        1
+    );
+
+    // 3. Tuesday 2026-11-03 08:00 IST (post-00:35 rollover -> SESSION_DAY=2026-11-03):
+    //    even with Monday 2026-11-02 in BOTH SSM holiday-stop-date and config/base.toml,
+    //    Tuesday morning is unblocked and starts cleanly.
+    for (origin, clock) in [("workflow_dispatch", "2 0800"), ("push", "2 0830")] {
+        let fx_tue = Fixture::new();
+        fs::create_dir_all(fx_tue.0.join("config")).unwrap();
+        fs::write(
+            fx_tue.0.join("config/base.toml"),
+            "[[trading.nse_holidays]]\ndate = \"2026-11-02\"\n",
+        )
+        .unwrap();
+        let out_tue = fx_tue
+            .command(&ensure_script)
+            .env("DEPLOY_ORIGIN", origin)
+            .env("BUDGET_MODE", "absent")
+            .env("HOLIDAY_MODE", "current") // Monday 2026-11-02 still in SSM
+            .env("INITIAL_CLOCK", clock)
+            .env("IST_DATE", "2026-11-03")
+            .env("SESSION_DAY", "2026-11-03")
+            .output()
+            .unwrap();
+        assert!(out_tue.status.success(), "{origin} {clock}: {out_tue:?}");
+        assert!(
+            !fx_tue.text("environment").contains("holiday_stop"),
+            "{origin} {clock}: Tuesday morning must not be blocked by Monday's holiday: {}",
+            fx_tue.text("environment")
+        );
+        assert_eq!(
+            fx_tue.text("calls").matches("ec2 start-instances").count(),
+            1,
+            "{origin} {clock}"
+        );
+    }
+
+    // 4. If Monday 2026-11-02 is ALSO listed under [[trading.muhurat_trading_dates]]
+    //    (and SSM holiday-stop-date is absent), automated runs are NOT skipped as a holiday.
+    let fx_muh = Fixture::new();
+    fs::create_dir_all(fx_muh.0.join("config")).unwrap();
+    fs::write(
+        fx_muh.0.join("config/base.toml"),
+        "[[trading.nse_holidays]]\ndate = \"2026-11-02\"\n\
+         [[trading.muhurat_trading_dates]]\ndate = \"2026-11-02\"\n",
+    )
+    .unwrap();
+    let out_muh = fx_muh
+        .command(&ensure_script)
+        .env("DEPLOY_ORIGIN", "push")
+        .env("BUDGET_MODE", "absent")
+        .env("HOLIDAY_MODE", "absent")
+        .env("INITIAL_CLOCK", "2 0010")
+        .env("IST_DATE", "2026-11-03")
+        .env("SESSION_DAY", "2026-11-02")
+        .output()
+        .unwrap();
+    assert!(out_muh.status.success(), "{out_muh:?}");
+    assert!(
+        !fx_muh.text("environment").contains("holiday_stop"),
+        "Muhurat date must not trigger holiday_stop: {}",
+        fx_muh.text("environment")
+    );
+
+    // 5. scripts/aws-autopilot.sh: 18:55 UTC cutoff + || true systemd fix + stop-tail scoping.
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let sh = fs::read_to_string(root.join("scripts/aws-autopilot.sh")).unwrap();
+    assert!(
+        sh.contains("systemctl is-active tickvault 2>/dev/null || true")
+            && sh.contains("systemctl is-enabled tickvault 2>/dev/null || true"),
+        "aws-autopilot.sh must use `|| true` so non-zero systemctl stdout is never doubled"
+    );
+    assert!(
+        !sh.contains("|| echo inactive") && !sh.contains("|| echo disabled"),
+        "aws-autopilot.sh must not double non-zero systemctl stdout with `|| echo ...`"
+    );
+
+    let between = |from: &str, to: &str| -> String {
+        let start = sh.find(from).unwrap_or_else(|| panic!("lost `{from}`"));
+        let end = sh[start..]
+            .find(to)
+            .unwrap_or_else(|| panic!("lost `{to}`"));
+        sh[start..start + end + to.len()].to_string()
+    };
+    let up_win = between("is_box_up_window() {", "\n}\n");
+    let stop_tail = sh
+        .lines()
+        .find(|l| l.starts_with("is_stop_tail() {"))
+        .expect("lost is_stop_tail");
+    let app_check = between(
+        "    # 4. App systemd unit active?",
+        "\n    # 5. QuestDB container up?",
+    );
+    let app_check = app_check
+        .strip_suffix("\n    # 5. QuestDB container up?")
+        .unwrap();
+
+    // 5a. At 19:00 UTC (00:30 IST) Fri, is_box_up_window is FALSE and is_stop_tail is TRUE.
+    let fx_ap = Fixture::new();
+    fx_ap.script(
+        "date",
+        "case \"$*\" in *+%H) echo \"$UTC_H\";; *+%M) echo \"$UTC_M\";; *+%u) echo \"$UTC_DOW\";; esac\n",
+    );
+    let out_ap = fx_ap
+        .command(&format!(
+            "set -uo pipefail\n{up_win}\n{stop_tail}\n\
+             if is_box_up_window; then echo UP; else echo DOWN; fi\n\
+             if is_stop_tail; then echo TAIL; else echo NOTAIL; fi\n"
+        ))
+        .env("UTC_H", "19")
+        .env("UTC_M", "00")
+        .env("UTC_DOW", "5")
+        .output()
+        .unwrap();
+    assert!(out_ap.status.success(), "{out_ap:?}");
+    assert_eq!(String::from_utf8_lossy(&out_ap.stdout).trim(), "DOWN\nTAIL");
+
+    // 5b. Execute section 4 with real non-zero systemctl exit codes (3 for inactive/deactivating,
+    //     1 for disabled) to prove zero stdout doubling and accurate stop-tail scoping.
+    let section4_harness = format!(
+        "set -uo pipefail\n\
+         note_ok() {{ echo \"OK $1\"; }}\n\
+         note_heal() {{ echo \"HEAL $1\"; }}\n\
+         note_issue() {{ echo \"ISSUE $1\"; }}\n\
+         ssm_run() {{\n\
+           if [ \"${{SSM_FAIL:-0}}\" = 1 ]; then return 1; fi\n\
+           bash -c \"$1\"\n\
+         }}\n\
+         {up_win}\n{stop_tail}\n{app_check}\n"
+    );
+    let systemctl_mock = r#"
+case "$1" in
+  is-active)
+    if [ -f "$FIXTURE/restarted" ]; then echo active; exit 0; fi
+    [ -n "${UNIT_ACTIVE:-}" ] && echo "$UNIT_ACTIVE"
+    [ "${UNIT_ACTIVE:-}" = active ] && exit 0 || exit 3;;
+  is-enabled)
+    [ -n "${UNIT_ENABLED:-}" ] && echo "$UNIT_ENABLED"
+    [ "${UNIT_ENABLED:-}" = enabled ] && exit 0 || exit 1;;
+  reset-failed) :;;
+  start) touch "$FIXTURE/restarted";;
+  *) exit 99;;
+esac
+"#;
+    for (label, utc_dow, utc_h, utc_m, active, enabled, ssm_fail, expect_substr, expect_restart) in [
+        (
+            "stop-tail inactive (exit 3) -> OK scheduled shutdown, not inactiveinactive",
+            "5",
+            "19",
+            "00",
+            "inactive",
+            "enabled",
+            "0",
+            "OK app (tickvault) stopped/stopping (state=inactive outside up-window",
+            false,
+        ),
+        (
+            "Sunday Muhurat inactive (exit 3) -> NOT masked, auto-heals",
+            "7",
+            "13",
+            "00",
+            "inactive",
+            "enabled",
+            "0",
+            "HEAL restarted app (tickvault) — unit was inactive (now active",
+            true,
+        ),
+        (
+            "Overnight drain-hold 21:00 UTC inactive (exit 3) -> NOT masked, auto-heals",
+            "1",
+            "21",
+            "00",
+            "inactive",
+            "enabled",
+            "0",
+            "HEAL restarted app (tickvault) — unit was inactive (now active",
+            true,
+        ),
+        (
+            "Overnight 21:00 UTC deactivating (exit 3) -> OK scheduled shutdown",
+            "1",
+            "21",
+            "00",
+            "deactivating",
+            "enabled",
+            "0",
+            "OK app (tickvault) stopped/stopping (state=deactivating outside up-window",
+            false,
+        ),
+        (
+            "Up-window disabled kill-switch (exit 3 + exit 1) -> OK kill-switch, not disableddisabled",
+            "1",
+            "05",
+            "00",
+            "inactive",
+            "disabled",
+            "0",
+            "OK app (tickvault) intentionally stopped (kill-switch — unit disabled)",
+            false,
+        ),
+        (
+            "Empty systemctl output defaults to inactive/disabled cleanly",
+            "1",
+            "05",
+            "00",
+            "",
+            "",
+            "0",
+            "OK app (tickvault) intentionally stopped (kill-switch — unit disabled)",
+            false,
+        ),
+        (
+            "SSM command failure fails closed as indeterminate ISSUE",
+            "1",
+            "05",
+            "00",
+            "inactive",
+            "enabled",
+            "1",
+            "ISSUE app (tickvault) state indeterminate via SSM",
+            false,
+        ),
+    ] {
+        let fx = Fixture::new();
+        fx.script(
+            "date",
+            "case \"$*\" in *+%H) echo \"$UTC_H\";; *+%M) echo \"$UTC_M\";; *+%u) echo \"$UTC_DOW\";; esac\n",
+        );
+        fx.script("systemctl", systemctl_mock);
+        let out = fx
+            .command(&section4_harness)
+            .env("UTC_DOW", utc_dow)
+            .env("UTC_H", utc_h)
+            .env("UTC_M", utc_m)
+            .env("UNIT_ACTIVE", active)
+            .env("UNIT_ENABLED", enabled)
+            .env("SSM_FAIL", ssm_fail)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{label}: {out:?}");
+        assert!(
+            stdout.contains(expect_substr),
+            "{label}: expected `{expect_substr}` in:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains("inactiveinactive") && !stdout.contains("disableddisabled"),
+            "{label}: doubled systemd stdout in:\n{stdout}"
+        );
+        assert_eq!(
+            fx.0.join("restarted").exists(),
+            expect_restart,
+            "{label}: restart mismatch:\n{stdout}"
         );
     }
 }

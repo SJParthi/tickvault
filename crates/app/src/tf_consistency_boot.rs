@@ -153,6 +153,12 @@ pub const TF_VERIFY_MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 /// legitimately complete.
 pub const TF_VERIFY_1M_ROW_LIMIT: usize = 500;
 
+/// Row CAP on the per-SID `candles_1m` day query for `MCX_COMM`. MCX runs
+/// `[09:00, 23:34)` summer (874 minutes) / `[09:00, 23:59)` winter (899
+/// minutes), so the NSE 500-row cap would always trip the truncation tripwire
+/// on a full MCX session. Fetched as `cap + 1` (LIMIT+1 probe).
+pub const TF_VERIFY_MCX_1M_ROW_LIMIT: usize = 1_000;
+
 /// Row CAP on the per-SID 3-way higher-TF UNION query. Sized above the
 /// arithmetic worst case (Σ per-TF daily bucket counts = 225); fetched as
 /// `cap + 1` (LIMIT+1 probe), truncation = `> cap`.
@@ -234,6 +240,9 @@ const SECS_PER_DAY: i64 = 86_400;
 const SESSION_OPEN_SECS_OF_DAY_IST: u32 = 33_300;
 /// 15:45:00 IST as seconds-of-day (exclusive session close; Wave-19A SEBI CAS 2.0).
 const SESSION_CLOSE_SECS_OF_DAY_IST: u32 = 56_700;
+/// 09:00:00 IST as seconds-of-day — the `MCX_COMM` candle grid anchor
+/// (`TfIndex::bucket_start_for_segment`, Wave 48 C3).
+const MCX_SESSION_OPEN_SECS_OF_DAY_IST: u32 = tickvault_common::constants::MCX_OPEN_SECS_OF_DAY_IST;
 const _: () = assert!(
     SESSION_OPEN_SECS_OF_DAY_IST as i64 * NANOS_PER_SEC == MARKET_OPEN_IST_NANOS,
     "the candle grid opens at the market open (09:15 IST)"
@@ -241,6 +250,14 @@ const _: () = assert!(
 const _: () = assert!(
     SESSION_CLOSE_SECS_OF_DAY_IST as i64 * NANOS_PER_SEC == MARKET_CLOSE_IST_NANOS,
     "session close drifted from the canonical common-crate constant"
+);
+const _: () = assert!(
+    MCX_SESSION_OPEN_SECS_OF_DAY_IST == 9 * 3_600,
+    "MCX candle grid must anchor at 09:00:00 IST"
+);
+const _: () = assert!(
+    TF_VERIFY_MCX_1M_ROW_LIMIT > 899,
+    "MCX 1m row cap must exceed a full winter [09:00, 23:59) session (899 minutes)"
 );
 
 /// Task slug for the once-per-trading-day delivery marker
@@ -446,19 +463,68 @@ pub struct BucketWindow {
     pub is_final: bool,
 }
 
-/// The full trading-day bucket grid for a bucket size of `tf_secs` seconds:
-/// windows `[33_300 + k*S, min(33_300 + (k+1)*S, 55_800))` while the start
-/// is inside the session. INDEPENDENT of `TfIndex::bucket_start` on purpose
-/// (see the module doc + the tripwire test). Pure.
+/// `true` when `segment` is the commodity segment (`MCX_COMM`), whose live
+/// candles anchor at `09:00` IST and run through `mcx_persist_end_secs_of_day_ist`.
+/// Pure, O(1).
 #[must_use]
-pub fn bucket_grid(tf_secs: u32) -> Vec<BucketWindow> {
+pub fn is_mcx_segment_str(segment: &str) -> bool {
+    segment == "MCX_COMM"
+}
+
+/// Exclusive `[open_secs, close_secs)` IST session bounds for `segment` on
+/// `date`: `(09:00, mcx_persist_end_secs_of_day_ist(date))` for `MCX_COMM`,
+/// `(09:15, 15:45)` for NSE/BSE segments. Pure, O(1).
+#[must_use]
+pub fn segment_session_bounds(segment: &str, date: NaiveDate) -> (u32, u32) {
+    if is_mcx_segment_str(segment) {
+        (
+            MCX_SESSION_OPEN_SECS_OF_DAY_IST,
+            tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date),
+        )
+    } else {
+        (SESSION_OPEN_SECS_OF_DAY_IST, SESSION_CLOSE_SECS_OF_DAY_IST)
+    }
+}
+
+/// Per-SID `candles_1m` row cap for `segment`: `1_000` for `MCX_COMM` (up to
+/// 899 winter 1m bars), `500` for NSE/BSE segments. Pure, O(1).
+#[must_use]
+pub fn row_limit_1m_for_segment(segment: &str) -> usize {
+    if is_mcx_segment_str(segment) {
+        TF_VERIFY_MCX_1M_ROW_LIMIT
+    } else {
+        TF_VERIFY_1M_ROW_LIMIT
+    }
+}
+
+/// `true` when `MCX_COMM` instruments must be skipped from this pass because
+/// the pass is verifying TODAY while the live MCX session is still open (e.g.
+/// the `15:45` NSE pass). Post-MCX same-day runs (`>= 23:34` summer / `>= 23:59`
+/// winter), post-midnight `D+1` runs, and past-day backfills all return `false`
+/// so `MCX_COMM` is verified on its `09:00`-anchored grid. Pure, O(1).
+#[must_use]
+pub fn exclude_mcx_from_pass(
+    pass_date: NaiveDate,
+    now_ist_date: NaiveDate,
+    now_ist_secs: u32,
+) -> bool {
+    now_ist_date == pass_date
+        && now_ist_secs
+            < tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(pass_date)
+}
+
+/// Full trading-day bucket grid for arbitrary `[open_secs, close_secs)` IST
+/// bounds and bucket width `tf_secs`. INDEPENDENT of `TfIndex::bucket_start`
+/// on purpose. Pure.
+#[must_use]
+pub fn bucket_grid_for_bounds(tf_secs: u32, open_secs: u32, close_secs: u32) -> Vec<BucketWindow> {
     let mut out = Vec::new();
-    let mut start = SESSION_OPEN_SECS_OF_DAY_IST;
-    while start < SESSION_CLOSE_SECS_OF_DAY_IST {
+    let mut start = open_secs;
+    while start < close_secs {
         let natural_end = start.saturating_add(tf_secs);
         out.push(BucketWindow {
             start_secs_of_day: start,
-            end_effective_secs_of_day: natural_end.min(SESSION_CLOSE_SECS_OF_DAY_IST),
+            end_effective_secs_of_day: natural_end.min(close_secs),
             is_final: false,
         });
         start = natural_end;
@@ -469,6 +535,27 @@ pub fn bucket_grid(tf_secs: u32) -> Vec<BucketWindow> {
     out
 }
 
+/// Segment- and date-aware bucket grid: `[09:00, mcx_persist_end)` for
+/// `MCX_COMM`, `[09:15, 15:45)` for NSE/BSE segments. Pure.
+#[must_use]
+pub fn bucket_grid_for_segment(tf_secs: u32, segment: &str, date: NaiveDate) -> Vec<BucketWindow> {
+    let (open, close) = segment_session_bounds(segment, date);
+    bucket_grid_for_bounds(tf_secs, open, close)
+}
+
+/// The full trading-day bucket grid for a bucket size of `tf_secs` seconds:
+/// windows `[33_300 + k*S, min(33_300 + (k+1)*S, 55_800))` while the start
+/// is inside the session. INDEPENDENT of `TfIndex::bucket_start` on purpose
+/// (see the module doc + the tripwire test). Pure.
+#[must_use]
+pub fn bucket_grid(tf_secs: u32) -> Vec<BucketWindow> {
+    bucket_grid_for_bounds(
+        tf_secs,
+        SESSION_OPEN_SECS_OF_DAY_IST,
+        SESSION_CLOSE_SECS_OF_DAY_IST,
+    )
+}
+
 /// Seconds-of-day of an IST-epoch-nanosecond row timestamp relative to its
 /// day start. Pure; may be negative / ≥86400 for a row outside the day
 /// window (the caller classifies those off-grid).
@@ -477,14 +564,44 @@ pub fn secs_of_day_from_nanos(ts_nanos: i64, day_start_ist_nanos: i64) -> i64 {
     ts_nanos.saturating_sub(day_start_ist_nanos) / NANOS_PER_SEC
 }
 
+/// `true` when `secs_of_day` sits on the `open_secs`-anchored grid inside
+/// `[open_secs, close_secs)` for bucket width `tf_secs`. Pure, O(1).
+#[must_use]
+pub fn is_on_grid_for_bounds(
+    secs_of_day: i64,
+    tf_secs: u32,
+    open_secs: u32,
+    close_secs: u32,
+) -> bool {
+    let open = i64::from(open_secs);
+    let close = i64::from(close_secs);
+    secs_of_day >= open && secs_of_day < close && (secs_of_day - open) % i64::from(tf_secs) == 0
+}
+
+/// Segment- and date-aware grid membership predicate: `09:00`-anchored for
+/// `MCX_COMM`, `09:15`-anchored for NSE/BSE segments. Pure, O(1).
+#[must_use]
+pub fn is_on_grid_for_segment(
+    secs_of_day: i64,
+    tf_secs: u32,
+    segment: &str,
+    date: NaiveDate,
+) -> bool {
+    let (open, close) = segment_session_bounds(segment, date);
+    is_on_grid_for_bounds(secs_of_day, tf_secs, open, close)
+}
+
 /// `true` when a stored row's seconds-of-day sits exactly on the
 /// 09:15-anchored grid for a bucket size of `tf_secs`. An off-grid stored
 /// timestamp is the purest anchoring-bug signal. Pure.
 #[must_use]
 pub fn is_on_grid(secs_of_day: i64, tf_secs: u32) -> bool {
-    let open = i64::from(SESSION_OPEN_SECS_OF_DAY_IST);
-    let close = i64::from(SESSION_CLOSE_SECS_OF_DAY_IST);
-    secs_of_day >= open && secs_of_day < close && (secs_of_day - open) % i64::from(tf_secs) == 0
+    is_on_grid_for_bounds(
+        secs_of_day,
+        tf_secs,
+        SESSION_OPEN_SECS_OF_DAY_IST,
+        SESSION_CLOSE_SECS_OF_DAY_IST,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -718,6 +835,12 @@ pub struct TfCompareCounts {
 /// shape the fold produces by design
 /// ([`crate::tf_consistency_readiness::attributed_wider_shape`]) is counted
 /// on its own and is not a finding.
+struct CompareGrid<'a, F: Fn(i64) -> bool> {
+    windows: &'a [BucketWindow],
+    on_grid: F,
+    session_open_secs_of_day: i64,
+}
+
 #[must_use]
 pub fn compare_tf(
     tf: TfIndex,
@@ -726,10 +849,69 @@ pub fn compare_tf(
     day_start_ist_nanos: i64,
     sealed_through_secs_of_day: Option<i64>,
 ) -> (Vec<FindingDraft>, TfCompareCounts) {
-    use crate::tf_consistency_readiness::{AttributedShape, attributed_wider_shape};
+    let tf_secs = tf.seconds_per_bucket();
+    let windows = bucket_grid(tf_secs);
+    compare_tf_with_grid(
+        tf,
+        CompareGrid {
+            windows: &windows,
+            on_grid: |sod| is_on_grid(sod, tf_secs),
+            session_open_secs_of_day: i64::from(SESSION_OPEN_SECS_OF_DAY_IST),
+        },
+        rows_1m_sorted,
+        stored_rows,
+        day_start_ist_nanos,
+        sealed_through_secs_of_day,
+    )
+}
+
+/// Segment- and date-aware counterpart of [`compare_tf`]: uses the `09:00`-anchored
+/// `[09:00, mcx_persist_end_secs_of_day_ist(date))` grid and `09:00` FirstTrade
+/// anchor for `MCX_COMM`, and the `09:15`-anchored `[09:15, 15:45)` grid for
+/// NSE/BSE segments. Pure.
+#[must_use]
+pub fn compare_tf_for_segment(
+    tf: TfIndex,
+    segment: &str,
+    date: NaiveDate,
+    rows_1m_sorted: &[CandleRow],
+    stored_rows: &[CandleRow],
+    day_start_ist_nanos: i64,
+    sealed_through_secs_of_day: Option<i64>,
+) -> (Vec<FindingDraft>, TfCompareCounts) {
+    let tf_secs = tf.seconds_per_bucket();
+    let (open, _) = segment_session_bounds(segment, date);
+    let windows = bucket_grid_for_segment(tf_secs, segment, date);
+    compare_tf_with_grid(
+        tf,
+        CompareGrid {
+            windows: &windows,
+            on_grid: |sod| is_on_grid_for_segment(sod, tf_secs, segment, date),
+            session_open_secs_of_day: i64::from(open),
+        },
+        rows_1m_sorted,
+        stored_rows,
+        day_start_ist_nanos,
+        sealed_through_secs_of_day,
+    )
+}
+
+fn compare_tf_with_grid<F: Fn(i64) -> bool>(
+    tf: TfIndex,
+    grid: CompareGrid<'_, F>,
+    rows_1m_sorted: &[CandleRow],
+    stored_rows: &[CandleRow],
+    day_start_ist_nanos: i64,
+    sealed_through_secs_of_day: Option<i64>,
+) -> (Vec<FindingDraft>, TfCompareCounts) {
+    use crate::tf_consistency_readiness::{AttributedShape, attributed_wider_shape_with_open};
+    let CompareGrid {
+        windows,
+        on_grid,
+        session_open_secs_of_day,
+    } = grid;
     let tf_secs = tf.seconds_per_bucket();
     let tf_label = tf.display_name();
-    let windows = bucket_grid(tf_secs);
     let mut findings = Vec::new();
     let mut counts = TfCompareCounts::default();
 
@@ -737,7 +919,7 @@ pub fn compare_tf(
     let mut stored_by_sod: HashMap<i64, CandleRow> = HashMap::with_capacity(stored_rows.len());
     for r in stored_rows {
         let sod = secs_of_day_from_nanos(r.ts_nanos, day_start_ist_nanos);
-        if !is_on_grid(sod, tf_secs) {
+        if !on_grid(sod) {
             findings.push(FindingDraft {
                 tf: tf_label,
                 bucket_secs_of_day: sod,
@@ -776,7 +958,7 @@ pub fn compare_tf(
 
     // Single sweep: assign sorted 1m rows to windows via a moving cursor.
     let mut cursor = 0usize;
-    for w in &windows {
+    for w in windows {
         let start = i64::from(w.start_secs_of_day);
         let end = i64::from(w.end_effective_secs_of_day);
         // Advance past rows before the window (defensive — rows outside
@@ -819,7 +1001,13 @@ pub fn compare_tf(
                 let shape = if fields.is_empty() {
                     None
                 } else {
-                    attributed_wider_shape(&s, &rec, start, first_1m_secs_of_day)
+                    attributed_wider_shape_with_open(
+                        &s,
+                        &rec,
+                        start,
+                        first_1m_secs_of_day,
+                        session_open_secs_of_day,
+                    )
                 };
                 match shape {
                     Some(AttributedShape::ExtremeStraddle) => {
@@ -921,6 +1109,29 @@ pub fn select_1m_sql(
     // 2026-07-18 LIMIT+1 probe: fetch ONE row past the cap so an
     // exact-boundary day is complete; `> cap` rows proves truncation.
     let fetch_limit = TF_VERIFY_1M_ROW_LIMIT.saturating_add(1);
+    format!(
+        "SELECT (ts / 1) * 1000 AS ts_nanos, open, high, low, close, volume, tick_count \
+         FROM candles_1m \
+         WHERE security_id = {security_id} AND segment = '{segment}' AND feed = '{feed}' \
+         AND ts >= {start} AND ts < {end} ORDER BY ts ASC LIMIT {fetch_limit}"
+    )
+}
+
+/// Segment-aware `candles_1m` day query: uses `TF_VERIFY_MCX_1M_ROW_LIMIT + 1`
+/// for `MCX_COMM` (up to 899 winter 1m bars) and delegates to [`select_1m_sql`]
+/// for NSE/BSE segments. Pure.
+#[must_use]
+pub fn select_1m_sql_for_segment(
+    feed: &str,
+    security_id: i64,
+    segment: &str,
+    day_start_ist_nanos: i64,
+) -> String {
+    if !is_mcx_segment_str(segment) {
+        return select_1m_sql(feed, security_id, segment, day_start_ist_nanos);
+    }
+    let (start, end) = day_bounds_micros(day_start_ist_nanos);
+    let fetch_limit = TF_VERIFY_MCX_1M_ROW_LIMIT.saturating_add(1);
     format!(
         "SELECT (ts / 1) * 1000 AS ts_nanos, open, high, low, close, volume, tick_count \
          FROM candles_1m \
@@ -1351,11 +1562,18 @@ pub fn detail_line(feed: &str, segment: &str, security_id: i64, d: &FindingDraft
              1-minute data behind it",
             tf = d.tf,
         ),
-        FindingCategory::OffGridTs => format!(
-            "{feed} {segment} id {security_id} {tf} {when}: timestamp is off \
-             the 9:15 grid",
-            tf = d.tf,
-        ),
+        FindingCategory::OffGridTs => {
+            let grid = if is_mcx_segment_str(segment) {
+                "9:00"
+            } else {
+                "9:15"
+            };
+            format!(
+                "{feed} {segment} id {security_id} {tf} {when}: timestamp is off \
+                 the {grid} grid",
+                tf = d.tf,
+            )
+        }
         FindingCategory::DuplicateKey => format!(
             "{feed} {segment} id {security_id} {tf} {when}: duplicate rows \
              for one key",
@@ -1393,6 +1611,23 @@ pub fn has_out_of_session_1m_row(rows_1m: &[CandleRow], day_start_ist_nanos: i64
         let sod = secs_of_day_from_nanos(r.ts_nanos, day_start_ist_nanos);
         sod < i64::from(SESSION_OPEN_SECS_OF_DAY_IST)
             || sod >= i64::from(SESSION_CLOSE_SECS_OF_DAY_IST)
+    })
+}
+
+/// Segment- and date-aware counterpart of [`has_out_of_session_1m_row`]:
+/// `MCX_COMM` rows are in-session inside `[09:00, mcx_persist_end_secs_of_day_ist(date))`,
+/// while NSE/BSE rows use `[09:15, 15:45)`. Pure.
+#[must_use]
+pub fn has_out_of_session_1m_row_for_segment(
+    rows_1m: &[CandleRow],
+    day_start_ist_nanos: i64,
+    segment: &str,
+    date: NaiveDate,
+) -> bool {
+    let (open, close) = segment_session_bounds(segment, date);
+    rows_1m.iter().any(|r| {
+        let sod = secs_of_day_from_nanos(r.ts_nanos, day_start_ist_nanos);
+        sod < i64::from(open) || sod >= i64::from(close)
     })
 }
 
@@ -1469,6 +1704,9 @@ struct PassParams<'a> {
     /// Some of the day's candles were still on their way into the tables, so
     /// a difference or an absent row proves nothing.
     unsettled: bool,
+    /// Exclude `MCX_COMM` because `date` is today and live MCX capture has not
+    /// finished yet (e.g. the 15:45 NSE pass).
+    exclude_mcx: bool,
 }
 
 /// Shared mutable run state across the two passes.
@@ -1539,6 +1777,8 @@ fn count_query_failure(stats: &mut PassStats, stage: &'static str) {
 fn compare_instrument(
     (rows_1m_sorted, dup_1m_ts): (Vec<CandleRow>, Vec<i64>),
     tf_rows: Vec<(TfIndex, CandleRow)>,
+    segment: &str,
+    date: NaiveDate,
     day_start_nanos: i64,
     sealed_through_secs_of_day: Option<i64>,
 ) -> (Vec<FindingDraft>, TfCompareCounts) {
@@ -1567,8 +1807,10 @@ fn compare_instrument(
         if stored.is_empty() && rows_1m_sorted.is_empty() {
             continue;
         }
-        let (tf_drafts, c) = compare_tf(
+        let (tf_drafts, c) = compare_tf_for_segment(
             tf,
+            segment,
+            date,
             &rows_1m_sorted,
             &stored,
             day_start_nanos,
@@ -1612,9 +1854,10 @@ async fn recheck(
     day_start_nanos: i64,
 ) -> Option<(Vec<FindingDraft>, TfCompareCounts)> {
     tokio::time::sleep(std::time::Duration::from_secs(TF_VERIFY_RECHECK_PAUSE_SECS)).await;
-    let sql_1m = select_1m_sql(p.feed, security_id, segment, day_start_nanos);
+    let row_limit_1m = row_limit_1m_for_segment(segment);
+    let sql_1m = select_1m_sql_for_segment(p.feed, security_id, segment, day_start_nanos);
     let body = http_get_text(p.client, p.exec_url, &sql_1m).await.ok()?;
-    let (rows_1m, cut_1m) = parse_1m_dataset(&body, TF_VERIFY_1M_ROW_LIMIT).ok()?;
+    let (rows_1m, cut_1m) = parse_1m_dataset(&body, row_limit_1m).ok()?;
     let sql_tf = select_tf_union_sql(p.feed, security_id, segment, day_start_nanos);
     let body = http_get_text(p.client, p.exec_url, &sql_tf).await.ok()?;
     let (tf_rows, cut_tf) = parse_tf_union_dataset(&body, TF_VERIFY_TF_UNION_ROW_LIMIT).ok()?;
@@ -1624,6 +1867,8 @@ async fn recheck(
     Some(compare_instrument(
         dedup_sorted_rows(rows_1m),
         tf_rows,
+        segment,
+        p.date,
         day_start_nanos,
         p.sealed_through_secs_of_day,
     ))
@@ -1784,6 +2029,14 @@ async fn run_tf_pass(p: PassParams<'_>, state: &mut RunState) -> PassStats {
             count_query_failure(&mut stats, "bad_segment");
             continue;
         }
+        // Wave 48 C3: during the 15:45 NSE pass, MCX_COMM is still live on its
+        // 09:00-anchored grid — skip it cleanly instead of firing false
+        // TF-VERIFY-01 pages on open/illiquid commodity contracts.
+        if p.exclude_mcx && is_mcx_segment_str(segment) {
+            metrics::counter!("tv_tf_verify_excluded_total", "reason" => "mcx_live_session")
+                .increment(1);
+            continue;
+        }
         if p.always_on.contains(&(*sid, segment.clone())) {
             metrics::counter!("tv_tf_verify_excluded_total", "reason" => "always_on").increment(1);
             continue;
@@ -1793,9 +2046,14 @@ async fn run_tf_pass(p: PassParams<'_>, state: &mut RunState) -> PassStats {
         // Query A — the 1m baseline. The parsed rows are kept even when
         // the LIMIT tripped — the always-on exclusion below must see them
         // FIRST (refuter round 3).
-        let sql_1m = select_1m_sql(p.feed, *sid, segment, day_start_nanos);
+        let row_limit_1m = row_limit_1m_for_segment(segment);
+        let sql_1m = if is_mcx_segment_str(segment) {
+            select_1m_sql_for_segment(p.feed, *sid, segment, day_start_nanos)
+        } else {
+            select_1m_sql(p.feed, *sid, segment, day_start_nanos)
+        };
         let (rows_1m, truncated_1m) = match http_get_text(p.client, p.exec_url, &sql_1m).await {
-            Ok(body) => match parse_1m_dataset(&body, TF_VERIFY_1M_ROW_LIMIT) {
+            Ok(body) => match parse_1m_dataset(&body, row_limit_1m) {
                 Ok(pair) => pair,
                 Err(reason) => {
                     count_query_failure(&mut stats, "query_failed");
@@ -1813,8 +2071,8 @@ async fn run_tf_pass(p: PassParams<'_>, state: &mut RunState) -> PassStats {
         // H2: state-independent always-on exclusion. Only always-on
         // instruments (GIFT Nifty) can carry out-of-session 1m rows (the
         // aggregator session gate blocks everyone else), so a single 1m
-        // row outside [09:15, 15:30) IST marks the instrument always-on
-        // even when the process-global set is empty (the FAST
+        // row outside the segment's session window marks the instrument
+        // always-on even when the process-global set is empty (the FAST
         // crash-recovery boot arm never initializes it). Applied BEFORE
         // any classification, including off_grid — AND BEFORE the Query-A
         // truncation tripwire (refuter round 3): GIFT Nifty's ~21h day
@@ -1834,7 +2092,12 @@ async fn run_tf_pass(p: PassParams<'_>, state: &mut RunState) -> PassStats {
         // out-of-session rows), this exclusion simply does not fire and
         // the instrument falls through to the LOUD Query-A truncation
         // degrade below — never a silent partial compare.
-        if has_out_of_session_1m_row(&rows_1m, day_start_nanos) {
+        let out_of_session = if is_mcx_segment_str(segment) {
+            has_out_of_session_1m_row_for_segment(&rows_1m, day_start_nanos, segment, p.date)
+        } else {
+            has_out_of_session_1m_row(&rows_1m, day_start_nanos)
+        };
+        if out_of_session {
             // Refuter round 2: the DATA-derived exclusion gets its own
             // reason label — an instrument reaching this arm is by
             // construction NOT in the always-on registry set (the
@@ -1887,6 +2150,8 @@ async fn run_tf_pass(p: PassParams<'_>, state: &mut RunState) -> PassStats {
         let (mut drafts, mut counts) = compare_instrument(
             dedup_sorted_rows(rows_1m),
             tf_rows,
+            segment,
+            p.date,
             day_start_nanos,
             p.sealed_through_secs_of_day,
         );
@@ -2199,6 +2464,7 @@ pub async fn judge_candles(
 
     // ── Pass 1: Dhan verifies TODAY. Official closing prices still rewrite
     // last bars after the close seal, so a value that differs is read twice.
+    let (now_ist_date, now_ist_secs) = crate::tf_consistency_retry::ist_now();
     let dhan_stats = run_tf_pass(
         PassParams {
             client,
@@ -2207,11 +2473,10 @@ pub async fn judge_candles(
             date: dhan_date,
             always_on: &always_on,
             run_started,
-            budget_secs: crate::tf_consistency_retry::read_budget_secs(
-                crate::tf_consistency_retry::ist_now().1,
-            ),
+            budget_secs: crate::tf_consistency_retry::read_budget_secs(now_ist_secs),
             sealed_through_secs_of_day: readiness.sealed_through_secs_of_day,
             unsettled: readiness.verdict.is_err(),
+            exclude_mcx: exclude_mcx_from_pass(dhan_date, now_ist_date, now_ist_secs),
         },
         &mut state,
     )

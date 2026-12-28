@@ -173,15 +173,23 @@ fn heading(s: &ChainSnapshot, now_ist_ns: i64) -> String {
     out
 }
 
-fn is_banned(g: &ChainGroup, ban: &FnoBanView) -> bool {
-    g.kind == DerivativeKind::Stock && ban.banned.iter().any(|name| **name == *g.underlying)
+fn is_nse_fno_stock(g: &ChainGroup, row_segment: Option<u8>) -> bool {
+    g.kind == DerivativeKind::Stock
+        && row_segment.unwrap_or(g.option_segment)
+            == tickvault_common::constants::EXCHANGE_SEGMENT_NSE_FNO
 }
 
-/// The ban line of one name. The list holds shares only, so an index has none.
-fn ban_html(g: &ChainGroup, ban: &FnoBanView) -> String {
-    if g.kind == DerivativeKind::Index {
+fn is_banned(s: &ChainSnapshot, g: &ChainGroup, ban: &FnoBanView) -> bool {
+    is_nse_fno_stock(g, s.rows_of(g).first().map(|r| r.segment))
+        && ban.banned.iter().any(|name| **name == *g.underlying)
+}
+
+/// The ban line of one name. The list holds NSE F&O shares only, so an index
+/// or a non-NSE-F&O group (such as `EXCHANGE_SEGMENT_MCX_COMM`) has none.
+fn ban_html_with_segment(g: &ChainGroup, row_segment: Option<u8>, ban: &FnoBanView) -> String {
+    if !is_nse_fno_stock(g, row_segment) {
         String::new()
-    } else if is_banned(g, ban) {
+    } else if ban.banned.iter().any(|name| **name == *g.underlying) {
         "<p class=\"look\">In today's F&amp;O ban: no new position may be opened in it today.</p>"
             .to_owned()
     } else if matches!(ban.state.as_str(), "listed" | "nil") {
@@ -359,7 +367,7 @@ fn list_html(s: &ChainSnapshot, ban: &FnoBanView, now_ist_ns: i64) -> String {
              <td>{}</td><td>{}</td></tr>",
             link_of(g),
             escape_html(&g.underlying),
-            if is_banned(g, ban) {
+            if is_banned(s, g, ban) {
                 " <span class=\"look\">BAN</span>"
             } else {
                 ""
@@ -672,7 +680,11 @@ fn group_html(s: &ChainSnapshot, g: &ChainGroup, ban: &FnoBanView, now_ist_ns: i
     let mut out = STYLE.to_owned();
     out.push_str(&expiries_html(s, g));
     out.push_str(&heading(s, now_ist_ns));
-    out.push_str(&ban_html(g, ban));
+    out.push_str(&ban_html_with_segment(
+        g,
+        rows.first().map(|r| r.segment),
+        ban,
+    ));
     out.push_str(&match (g.spot_paise, g.spot_trade_ist_secs) {
         (Some(_), Some(at)) => format!(
             "<p>Price now <b>{}</b>, traded at {}. ",
@@ -1116,6 +1128,11 @@ pub async fn chain_of(Path(name): Path<String>, Query(asked): Query<ChainQuery>)
 }
 
 #[cfg(test)]
+fn ban_html(g: &ChainGroup, ban: &FnoBanView) -> String {
+    ban_html_with_segment(g, None, ban)
+}
+
+#[cfg(test)]
 #[path = "option_chain_page_tests.rs"]
 mod tests;
 
@@ -1538,5 +1555,78 @@ mod wave42_tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_wave48_option_chain_excludes_mcx_comm_from_nse_fno_ban_text() {
+        use tickvault_common::constants::{EXCHANGE_SEGMENT_MCX_COMM, EXCHANGE_SEGMENT_NSE_FNO};
+        use tickvault_common::option_chain::blank_row;
+
+        let ban_view = FnoBanView {
+            state: "listed".to_owned(),
+            banned: vec!["GOLD".to_owned(), "SAIL".to_owned()],
+            text: "ban list".to_owned(),
+        };
+        let mut mcx_row = blank_row(900_001, 7_500_000, OptionLeg::Ce);
+        mcx_row.segment = EXCHANGE_SEGMENT_MCX_COMM;
+        let mut nse_row = blank_row(100_001, 15_000, OptionLeg::Ce);
+        nse_row.segment = EXCHANGE_SEGMENT_NSE_FNO;
+
+        let make_group = |name: &str, seg: u8, rows: std::ops::Range<usize>| ChainGroup {
+            underlying: Arc::from(name),
+            underlying_key: Some((1, seg)),
+            option_segment: seg,
+            kind: DerivativeKind::Stock,
+            expiry_ymd: 20_261_229,
+            ends_ist_secs: Err(Unknown::NoClosingTime),
+            spot_paise: None,
+            spot_trade_ist_secs: None,
+            at_the_money_paise: Err(Unknown::NoSpot),
+            strikes_listed: 1,
+            contracts_listed: 1,
+            contracts_watched: 1,
+            pcr: Pcr::default(),
+            history: Arc::from([]),
+            rows,
+        };
+
+        let snap = ChainSnapshot {
+            minute_ist_secs: 0,
+            built_ist_ns: 1_798_103_107 * NANOS_PER_SEC,
+            since_ist_ns: None,
+            packets_missed: 0,
+            unplaced: 0,
+            old_after_secs: 5,
+            groups: vec![
+                // Even if option_segment were NSE_FNO, row segment MCX_COMM must exclude ban text.
+                make_group("GOLD", EXCHANGE_SEGMENT_NSE_FNO, 0..1),
+                // Empty-rows MCX_COMM group falls back to option_segment and also excludes ban text.
+                make_group("SILVER", EXCHANGE_SEGMENT_MCX_COMM, 1..1),
+                // Genuine NSE_FNO stock keeps ban badge + ban text.
+                make_group("SAIL", EXCHANGE_SEGMENT_NSE_FNO, 1..2),
+            ],
+            rows: vec![mcx_row, nse_row],
+        };
+
+        assert!(!is_banned(&snap, &snap.groups[0], &ban_view));
+        assert!(!is_banned(&snap, &snap.groups[1], &ban_view));
+        assert!(is_banned(&snap, &snap.groups[2], &ban_view));
+
+        let mcx_page = group_html(&snap, &snap.groups[0], &ban_view, snap.built_ist_ns);
+        assert!(!mcx_page.contains("F&amp;O ban"), "{mcx_page}");
+        let mcx_empty_page = group_html(&snap, &snap.groups[1], &ban_view, snap.built_ist_ns);
+        assert!(!mcx_empty_page.contains("F&amp;O ban"), "{mcx_empty_page}");
+        let nse_page = group_html(&snap, &snap.groups[2], &ban_view, snap.built_ist_ns);
+        assert!(nse_page.contains("In today's F&amp;O ban"), "{nse_page}");
+
+        let list = list_html(&snap, &ban_view, snap.built_ist_ns);
+        assert!(
+            !list.contains("GOLD</a> <span class=\"look\">BAN</span>"),
+            "{list}"
+        );
+        assert!(
+            list.contains("SAIL</a> <span class=\"look\">BAN</span>"),
+            "{list}"
+        );
     }
 }

@@ -1213,6 +1213,7 @@ fn test_wave43_grafana_covers_all_52_active_live_questdb_tables_read_only() {
             if hot_bounded_panels.contains(&id) {
                 assert!(
                     sql.contains("WHERE ts >= date_trunc('day', dateadd('m', 330, now()))")
+                        || sql.contains("WHERE ts >= date_trunc('day', dateadd('m', -120, now()))")
                         || sql.contains("WHERE ts >= dateadd('d', -2, dateadd('m', 330, now()))"),
                     "hot Wave-43 panel {id} must bound designated `ts` scan: {sql}"
                 );
@@ -1241,8 +1242,13 @@ fn test_wave43_grafana_covers_all_52_active_live_questdb_tables_read_only() {
             } else {
                 let has_ts_bound = sql
                     .contains("WHERE ts >= date_trunc('day', dateadd('m', 330, now()))")
+                    || sql.contains("WHERE ts >= date_trunc('day', dateadd('m', -120, now()))")
                     || (sql.contains(" WHERE ")
-                        && sql.contains(" AND ts >= date_trunc('day', dateadd('m', 330, now()))"))
+                        && (sql
+                            .contains(" AND ts >= date_trunc('day', dateadd('m', 330, now()))")
+                            || sql.contains(
+                                " AND ts >= date_trunc('day', dateadd('m', -120, now()))",
+                            )))
                     || sql.contains("WHERE ts >= dateadd('d', -2, dateadd('m', 330, now()))")
                     || sql.contains("WHERE ts >= dateadd('d', -30, dateadd('m', 330, now()))")
                     || sql.contains("WHERE ts >= dateadd('d', -90, dateadd('m', 330, now()))");

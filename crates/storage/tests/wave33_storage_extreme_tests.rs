@@ -390,10 +390,13 @@ fn test_wave33_h5_is_in_session_at_with_calendar_is_in_session_now_calendar_awar
  {
     let cal = make_test_calendar();
 
-    // Regular Thursday trading day (2026-10-01): 10:30 IST -> in session; 18:30 IST -> out.
+    // Regular Thursday trading day (2026-10-01, US DST summer): 10:30 & 18:30 IST -> in session
+    // (Choice B MCX persists through 23:34 IST); 23:34 IST -> out.
     let regular_in = ist_ymd_hms_to_utc_secs(2026, 10, 1, 10, 30, 0);
-    let regular_out = ist_ymd_hms_to_utc_secs(2026, 10, 1, 18, 30, 0);
+    let regular_mcx_evening = ist_ymd_hms_to_utc_secs(2026, 10, 1, 18, 30, 0);
+    let regular_out = ist_ymd_hms_to_utc_secs(2026, 10, 1, 23, 34, 0);
     assert!(is_in_session_at_with_calendar(&cal, regular_in));
+    assert!(is_in_session_at_with_calendar(&cal, regular_mcx_evening));
     assert!(!is_in_session_at_with_calendar(&cal, regular_out));
 
     // NSE weekday holiday (2026-10-02): 10:30 IST MUST be false (no false paging!).
