@@ -250,26 +250,29 @@ impl DetectorConfig {
     }
 
     /// The learned cadence used to judge `segment`'s silence: the raw
-    /// cadence, floored at [`Self::fno_cadence_floor_millis`] for `NSE_FNO`
-    /// and `BSE_FNO` derivative contracts. Index (`IDX_I`) and cash (`NSE_EQ`)
-    /// instruments remain un-floored. O(1), pure.
+    /// cadence, floored at [`Self::fno_cadence_floor_millis`] for `NSE_FNO`,
+    /// `BSE_FNO`, and `MCX_COMM` derivative contracts. Index (`IDX_I`) and cash
+    /// (`NSE_EQ`) instruments remain un-floored. O(1), pure.
     #[must_use]
     pub fn judged_cadence_millis(&self, segment: ExchangeSegment, learned_millis: u64) -> u64 {
-        if matches!(segment, ExchangeSegment::NseFno | ExchangeSegment::BseFno) {
+        if matches!(
+            segment,
+            ExchangeSegment::NseFno | ExchangeSegment::BseFno | ExchangeSegment::McxComm
+        ) {
             learned_millis.max(self.fno_cadence_floor_millis)
         } else {
             learned_millis
         }
     }
 
-    /// `true` while an `NSE_FNO` or `BSE_FNO` contract seeded at
+    /// `true` while an `NSE_FNO`, `BSE_FNO`, or `MCX_COMM` contract seeded at
     /// `attached_millis` is still inside its warmup at `now_millis`. Only
-    /// `NSE_FNO` and `BSE_FNO` warm up: the 2026-11-06 pages were late-attached
-    /// stock options (and Wave 46 `BSE_FNO` SENSEX futures follow the same
-    /// late-attach / far-month sparsity contract), while an index (`IDX_I`,
-    /// including BSE SENSEX `51`) or a cash stock (`NSE_EQ`) left unjudged for
-    /// 10 minutes would delay the dead-class rollup after a mid-session
-    /// restart. O(1), pure.
+    /// `NSE_FNO`, `BSE_FNO`, and `MCX_COMM` warm up: the 2026-11-06 pages were
+    /// late-attached stock options (and Wave 46 `BSE_FNO` SENSEX futures plus
+    /// Wave 47 `MCX_COMM` commodity derivatives follow the same late-attach /
+    /// far-month sparsity contract), while an index (`IDX_I`, including BSE
+    /// SENSEX `51`) or a cash stock (`NSE_EQ`) left unjudged for 10 minutes
+    /// would delay the dead-class rollup after a mid-session restart. O(1), pure.
     #[must_use]
     pub fn in_attach_warmup(
         &self,
@@ -277,9 +280,29 @@ impl DetectorConfig {
         attached_millis: Option<u64>,
         now_millis: u64,
     ) -> bool {
-        matches!(segment, ExchangeSegment::NseFno | ExchangeSegment::BseFno)
-            && attached_millis
-                .is_some_and(|at| now_millis.saturating_sub(at) < self.attach_warmup_millis)
+        matches!(
+            segment,
+            ExchangeSegment::NseFno | ExchangeSegment::BseFno | ExchangeSegment::McxComm
+        ) && attached_millis
+            .is_some_and(|at| now_millis.saturating_sub(at) < self.attach_warmup_millis)
+    }
+}
+
+/// Segment-aware session end (IST seconds of day, exclusive) for silence
+/// evaluation on IST `date` (Wave 47 Choice B).
+///
+/// `ExchangeSegment::McxComm` stays open until
+/// [`tickvault_common::session_window::mcx_close_secs_of_day_ist`] (`23:30 IST`
+/// summer / `23:55 IST` winter); all NSE/BSE segments end at
+/// [`tickvault_common::constants::TICK_PERSIST_END_SECS_OF_DAY_IST`] (`15:45 IST`).
+/// O(1), pure, zero allocation.
+#[inline]
+#[must_use]
+pub fn segment_session_end_secs_ist(segment: ExchangeSegment, date: chrono::NaiveDate) -> u32 {
+    if matches!(segment, ExchangeSegment::McxComm) {
+        tickvault_common::session_window::mcx_close_secs_of_day_ist(date)
+    } else {
+        tickvault_common::constants::TICK_PERSIST_END_SECS_OF_DAY_IST
     }
 }
 
@@ -2957,8 +2980,12 @@ mod tests {
         let live = DetectorConfig::live_lane();
         let default = DetectorConfig::default();
 
-        // Both NSE_FNO and BSE_FNO receive the live cadence floor and attach warmup.
-        for fno_seg in [ExchangeSegment::NseFno, ExchangeSegment::BseFno] {
+        // NSE_FNO, BSE_FNO, and MCX_COMM receive the live cadence floor and attach warmup.
+        for fno_seg in [
+            ExchangeSegment::NseFno,
+            ExchangeSegment::BseFno,
+            ExchangeSegment::McxComm,
+        ] {
             assert_eq!(
                 live.judged_cadence_millis(fno_seg, 25_000),
                 LIVE_FNO_CADENCE_FLOOR_MILLIS,
@@ -2998,12 +3025,11 @@ mod tests {
         }
 
         // Index (IDX_I, including BSE SENSEX 51), NSE cash equity, and all other
-        // non-F&O segments remain immediate (no cadence floor, no attach warmup).
+        // non-derivative segments remain immediate (no cadence floor, no attach warmup).
         for non_fno in [
             ExchangeSegment::IdxI,
             ExchangeSegment::NseEquity,
             ExchangeSegment::BseEquity,
-            ExchangeSegment::McxComm,
             ExchangeSegment::NseCurrency,
             ExchangeSegment::BseCurrency,
         ] {
@@ -3017,6 +3043,71 @@ mod tests {
                 "{non_fno:?} must never receive attach_warmup_millis"
             );
         }
+    }
+
+    #[test]
+    fn test_segment_session_end_secs_ist() {
+        let summer = chrono::NaiveDate::from_ymd_opt(2026, 6, 15).expect("summer");
+        let winter = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).expect("winter");
+        assert_eq!(
+            segment_session_end_secs_ist(ExchangeSegment::McxComm, summer),
+            tickvault_common::constants::MCX_CLOSE_SUMMER_SECS_OF_DAY_IST
+        );
+        assert_eq!(
+            segment_session_end_secs_ist(ExchangeSegment::McxComm, winter),
+            tickvault_common::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST
+        );
+        for seg in [
+            ExchangeSegment::IdxI,
+            ExchangeSegment::NseEquity,
+            ExchangeSegment::NseFno,
+            ExchangeSegment::BseEquity,
+            ExchangeSegment::BseFno,
+            ExchangeSegment::NseCurrency,
+            ExchangeSegment::BseCurrency,
+        ] {
+            assert_eq!(
+                segment_session_end_secs_ist(seg, summer),
+                tickvault_common::constants::TICK_PERSIST_END_SECS_OF_DAY_IST
+            );
+            assert_eq!(
+                segment_session_end_secs_ist(seg, winter),
+                tickvault_common::constants::TICK_PERSIST_END_SECS_OF_DAY_IST
+            );
+        }
+    }
+
+    #[test]
+    fn test_wave47_mcx_comm_end_to_end_warmup_and_cadence_floor() {
+        const MCX_GOLD_FUT: InstrumentKey = (450_001, ExchangeSegment::McxComm);
+        let mut d = TickGapDetector::with_capacity(4, DetectorConfig::live_lane());
+        let attach = 1_000_000;
+        assert!(d.seed(MCX_GOLD_FUT, attach));
+
+        // During warmup: NeverTicked does not page yet.
+        let r_warm = verdict_of(&d, MCX_GOLD_FUT, attach + 60_000).expect("mcx tracked");
+        assert_eq!(r_warm.verdict, SilenceVerdict::NeverTicked);
+        assert!(r_warm.warming_up);
+        assert!(!r_warm.counts_toward_alarm());
+
+        // Past warmup: a completely dead MCX subscription DOES count toward alarm.
+        let r_dead =
+            verdict_of(&d, MCX_GOLD_FUT, attach + LIVE_ATTACH_WARMUP_MILLIS + 1).expect("mcx");
+        assert_eq!(r_dead.verdict, SilenceVerdict::NeverTicked);
+        assert!(!r_dead.warming_up);
+        assert!(r_dead.counts_toward_alarm());
+
+        // After ticking, MCX_COMM gets the 60s cadence floor (600s ceiling) & alarm_sparse.
+        for i in 1..=9_u32 {
+            let t = attach + u64::from(i) * 3_000;
+            d.observe(obs(MCX_GOLD_FUT, 1_000 + i, i * 5, 100, t));
+        }
+        let r_quiet = verdict_of(&d, MCX_GOLD_FUT, attach + 610_000).expect("mcx");
+        assert!(!r_quiet.warming_up);
+        assert_eq!(r_quiet.expected_millis, 600_000);
+        assert_eq!(r_quiet.verdict, SilenceVerdict::Live);
+        assert!(r_quiet.alarm_sparse);
+        assert!(!r_quiet.counts_toward_alarm());
     }
 
     #[test]

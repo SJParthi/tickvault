@@ -189,6 +189,11 @@ pub fn plan_backup_set(
         if out.len() >= want {
             break;
         }
+        // Wave 47 RT2-F3: MCX contracts must never receive backup copies on
+        // NSE CAS Socket 0 or displace NSE NIFTY/BANKNIFTY backup slots.
+        if inst.segment == tickvault_common::types::ExchangeSegment::McxComm {
+            continue;
+        }
         let key = (inst.security_id, inst.segment.binary_code());
         if primary_elsewhere.contains(&key) && seen.insert(key) {
             out.push(*inst);
@@ -1867,6 +1872,29 @@ mod tests {
         // A duplicate in the ranking is taken once.
         let doubled = [inst(1), inst(1), inst(2)];
         assert_eq!(plan_backup_set(&doubled, &elsewhere, 10, 10).len(), 2);
+    }
+
+    #[test]
+    fn test_plan_backup_set_excludes_mcx_comm() {
+        let mcx = |s: u64| SubscribeInstrument {
+            security_id: s,
+            segment: ExchangeSegment::McxComm,
+        };
+        let nse = |s: u64| SubscribeInstrument {
+            security_id: s,
+            segment: ExchangeSegment::NseFno,
+        };
+        let ranked = [mcx(10), nse(1), mcx(20), nse(2), nse(3)];
+        let elsewhere: HashSet<(u64, u8)> = ranked
+            .iter()
+            .map(|i| (i.security_id, i.segment.binary_code()))
+            .collect();
+        let set = plan_backup_set(&ranked, &elsewhere, 100, 3);
+        assert_eq!(
+            set,
+            vec![nse(1), nse(2), nse(3)],
+            "MCX contracts must never land in Socket-0 backup set or displace NSE contracts"
+        );
     }
 
     #[test]

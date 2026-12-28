@@ -663,13 +663,17 @@ resource "aws_cloudwatch_event_rule" "daily_start" {
 # 2026-10-22 (operator Quote 37, plan item 64): stop moved back 17:30 -> 16:30
 # IST (11:00 UTC). Start stays 08:30.
 #
+# 2026-12-27 (operator Quote 71, MCX Choice B): stop moved 16:30 -> 00:35 IST
+# Tue-Sat (19:05 UTC Mon-Fri) so MCX evening sessions through 23:55 IST plus
+# post-close drains finish before shutdown. Start stays 08:30 IST (03:00 UTC).
+#
 # KEEP IN LOCKSTEP (each force-stops or false-alarms if it disagrees):
-#   - start-watchdog-lambda.tf stop_check cron -> 16:45 IST, cron(15 11 ...)
-#   - start_watchdog.rs STOP_TRIGGER_UTC_HOUR = 11
-#   - start_watchdog.rs OPERATING_CLOSE_IST_MINUTES = 16*60+30 (curfew)
-#   - hard_stop_guard.rs in_up_window upper bound = 1630
-#   - shutdown_class.rs SCHEDULED_DAILY_STOP_SECS_OF_DAY_IST = 59,400 (the app's
-#     quiet window and every cross-verification bound derive from it)
+#   - start-watchdog-lambda.tf stop_check cron -> 00:50 IST, cron(20 19 ? * MON-FRI *)
+#   - start_watchdog.rs STOP_TRIGGER_UTC_HOUR = 19, STOP_TRIGGER_UTC_MINUTE = 5
+#   - start_watchdog.rs OPERATING_CLOSE_IST_MINUTES = 24*60+35 (curfew; inclusive through 19:05 UTC)
+#   - hard_stop_guard.rs in_up_window upper bound = 19:05 UTC (00:35 IST, inclusive)
+#   - shutdown_class.rs SCHEDULED_DAILY_STOP_SECS_OF_DAY_IST = 2,100 (00:35 IST)
+#     and tickvault_common::constants::SCHEDULED_DAILY_STOP_SESSION_SECS_IST = 88,500
 # Pinned by crates/aws-lambdas/tests/stop_window_lockstep_guard.rs and
 # shutdown_class::test_scheduled_daily_stop_matches_the_main_tf_daily_stop_cron.
 #
@@ -679,8 +683,8 @@ resource "aws_cloudwatch_event_rule" "daily_start" {
 # the database. The hold can never keep the box past 07:30 IST.
 resource "aws_cloudwatch_event_rule" "daily_stop" {
   name                = "tv-${var.environment}-daily-stop"
-  description         = "Stop tickvault instance at 16:30 IST on trading weekdays (Mon-Fri)"
-  schedule_expression = "cron(0 11 ? * MON-FRI *)"
+  description         = "Stop tickvault instance at 00:35 IST Tue-Sat (19:05 UTC Mon-Fri) after trading weekdays"
+  schedule_expression = "cron(5 19 ? * MON-FRI *)"
   state               = "ENABLED"
 }
 

@@ -36,6 +36,9 @@ use tickvault_common::contract_clock::{ContractClock, DerivativeKind, SessionKin
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::feed::Feed;
 use tickvault_common::segment::segment_str_to_code;
+use tickvault_common::session_window::{
+    mcx_close_secs_of_day_ist, mcx_persist_end_secs_of_day_ist,
+};
 use tickvault_common::types::ExchangeSegment;
 use tickvault_storage::expiry_scope_audit_persistence::ExpiryScopeClock;
 
@@ -149,6 +152,11 @@ pub struct ClockReport {
     /// Per [`ClockGroup::ALL`]: (last trade, close), IST epoch seconds;
     /// `None` when no contract of the group traded in the read window.
     pub groups: [Option<(i64, i64)>; ClockGroup::ALL.len()],
+    /// MCX commodity derivatives group: (last trade, close), IST epoch seconds;
+    /// `None` when no MCX contract traded in the read window. Kept separate
+    /// from [`Self::groups`] so MCX (`23:30`/`23:55 IST`) never mixes with NSE
+    /// stock derivatives (`15:45 IST`).
+    pub mcx_group: Option<(i64, i64)>,
     /// The contract that traded furthest past its close.
     pub worst_late: Option<LastTrade>,
 }
@@ -171,6 +179,7 @@ pub fn judge_last_trades(
         late_contracts: 0,
         unknown_contracts: 0,
         groups: [None; ClockGroup::ALL.len()],
+        mcx_group: None,
         worst_late: None,
     };
     let mut worst_by = 0_i64;
@@ -188,15 +197,20 @@ pub fn judge_last_trades(
                 report.worst_late = Some((key, last_secs));
             }
         }
-        let slot = &mut report.groups[ClockGroup::of(&clock).index()];
+        let slot = if key.1 == ExchangeSegment::McxComm {
+            &mut report.mcx_group
+        } else {
+            &mut report.groups[ClockGroup::of(&clock).index()]
+        };
         let newest = slot.map_or(last_secs, |(held, _)| held.max(last_secs));
         *slot = Some((newest, close));
     }
-    let judged = report.groups.iter().flatten().count();
+    let judged = report.groups.iter().flatten().count() + usize::from(report.mcx_group.is_some());
     let quiet = report
         .groups
         .iter()
         .flatten()
+        .chain(report.mcx_group.iter())
         .any(|(last, close)| close.saturating_sub(*last) > QUIET_GROUP_SECS);
     report.verdict = if report.late_contracts > 0 {
         ClockVerdict::LateTrades
@@ -232,6 +246,9 @@ pub fn audit_columns(report: &ClockReport, fallback: &str) -> ExpiryScopeClock {
                 clock_text(close)
             ));
         }
+    }
+    if let Some((last, close)) = report.mcx_group {
+        detail.push_str(&format!("mcx={}/{};", clock_text(last), clock_text(close)));
     }
     detail.push_str(&format!("unknown_contracts={}", report.unknown_contracts));
     if let Some(((id, segment), secs)) = report.worst_late {
@@ -287,6 +304,29 @@ pub fn last_trade_sql(day: NaiveDate) -> String {
     )
 }
 
+/// The MCX counterpart of [`last_trade_sql`]: reads the last trade second of
+/// every `MCX_COMM` contract from one hour before Choice B close
+/// (`22:30` summer / `22:55` winter IST) through the end of the MCX persist
+/// arrival window (`23:34` summer / `23:59` winter IST), so both early
+/// quietness and post-close late trades are visible. Pure.
+#[must_use]
+pub fn last_trade_sql_for_mcx(day: NaiveDate) -> String {
+    let d = day.format("%Y-%m-%d");
+    let hms = |secs: u32| clock_text(i64::from(secs));
+    let close = mcx_close_secs_of_day_ist(day);
+    let persist_end = mcx_persist_end_secs_of_day_ist(day);
+    format!(
+        "select security_id, segment, cast(max(ts) as long) from ticks \
+         where ts >= '{d}T{}.000000Z' and ts < '{d}T{}.000000Z' \
+         and feed = '{}' and segment = 'MCX_COMM' \
+         group by security_id, segment limit {}",
+        hms(close - READ_BACK_SECS),
+        hms(persist_end),
+        Feed::Dhan.as_str(),
+        CLOCK_MAX_ROWS + 1
+    )
+}
+
 /// Parses QuestDB's answer to [`last_trade_sql`]. A row that cannot be read
 /// fails the whole answer: a silently dropped contract could be the late one.
 /// Pure, O(rows).
@@ -317,6 +357,25 @@ pub fn parse_last_trades(body: &str) -> Result<Vec<LastTrade>, String> {
         .ok_or_else(|| "unreadable row".to_owned())
 }
 
+async fn run_last_trade_query(
+    client: &reqwest::Client,
+    url: &str,
+    sql: &str,
+) -> Result<Vec<LastTrade>, String> {
+    let resp = client
+        .get(url)
+        .query(&[("query", sql)])
+        .send()
+        .await
+        .map_err(|e| format!("request: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("status {status}"));
+    }
+    let body = resp.text().await.map_err(|e| format!("body: {e}"))?;
+    parse_last_trades(&body)
+}
+
 async fn read_last_trades(
     questdb: &QuestDbConfig,
     day: NaiveDate,
@@ -324,24 +383,25 @@ async fn read_last_trades(
     let client = tickvault_storage::http_client::build_probe_client(CLOCK_QUERY_TIMEOUT_SECS)
         .map_err(|e| format!("client build: {e}"))?;
     let url = format!("http://{}:{}/exec", questdb.host, questdb.http_port);
-    let sql = last_trade_sql(day);
+    let nse_sql = last_trade_sql(day);
+    let mcx_sql = last_trade_sql_for_mcx(day);
+    // Run NSE/BSE and MCX last-trade queries concurrently inside the single
+    // CLOCK_QUERY_TIMEOUT_SECS ceiling so worst-case wall time is unchanged
+    // while evening MCX closing times are audited live (Wave 47, RT3-H4).
     let read = async {
-        let resp = client
-            .get(&url)
-            .query(&[("query", sql.as_str())])
-            .send()
-            .await
-            .map_err(|e| format!("request: {e}"))?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(format!("status {status}"));
+        let (mut nse, mcx) = tokio::try_join!(
+            run_last_trade_query(&client, &url, &nse_sql),
+            run_last_trade_query(&client, &url, &mcx_sql),
+        )?;
+        if nse.len().saturating_add(mcx.len()) > CLOCK_MAX_ROWS {
+            return Err("row cap hit".to_owned());
         }
-        resp.text().await.map_err(|e| format!("body: {e}"))
+        nse.extend(mcx);
+        Ok(nse)
     };
-    let body = tokio::time::timeout(Duration::from_secs(CLOCK_QUERY_TIMEOUT_SECS), read)
+    tokio::time::timeout(Duration::from_secs(CLOCK_QUERY_TIMEOUT_SECS), read)
         .await
-        .map_err(|_| "timeout".to_owned())??;
-    parse_last_trades(&body)
+        .map_err(|_| "timeout".to_owned())?
 }
 
 /// Checks `day`'s closing times against its last trades and returns the audit
@@ -353,10 +413,18 @@ pub async fn check_closing_times(
     day: NaiveDate,
     contracts: Option<&[ContractRow]>,
 ) -> ExpiryScopeClock {
+    check_closing_times_with_session(questdb, day, contracts, session_kind_of(Some(day))).await
+}
+
+async fn check_closing_times_with_session(
+    questdb: &QuestDbConfig,
+    day: NaiveDate,
+    contracts: Option<&[ContractRow]>,
+    session: SessionKind,
+) -> ExpiryScopeClock {
     let Some(contracts) = contracts else {
         return not_judged("artifact_missing");
     };
-    let session = session_kind_of(Some(day));
     if session == SessionKind::Special {
         return not_judged("special_session");
     }
@@ -649,18 +717,25 @@ mod wave46_tests {
 
         let day = NaiveDate::from_ymd_opt(2026, 12, 29).expect("valid date");
         let ts_micros = (midnight(TODAY) + H15_30 - 1) * MICROS_PER_SEC;
-        let body = format!(r#"{{"dataset":[[42001,"NSE_FNO",{ts_micros}]]}}"#);
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
+        let nse_body = format!(r#"{{"dataset":[[42001,"NSE_FNO",{ts_micros}]]}}"#);
+        let empty_body = r#"{"dataset":[]}"#;
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let server = tokio::spawn(async move {
-            for _ in 0..2 {
+            for _ in 0..4 {
                 let (mut stream, _) = listener.accept().await.expect("accept");
-                let mut buf = [0_u8; 1024];
-                drop(stream.read(&mut buf).await);
+                let mut buf = [0_u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("MCX_COMM") {
+                    empty_body
+                } else {
+                    nse_body.as_str()
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
                 stream
                     .write_all(response.as_bytes())
                     .await
@@ -690,6 +765,387 @@ mod wave46_tests {
                 columns.detail
             );
         }
+        server.abort();
+    }
+}
+
+#[cfg(test)]
+mod wave47_tests {
+    use super::*;
+    use tickvault_common::contract_clock::ist_midnight_secs;
+
+    const SUMMER_DAY: u32 = 20260715;
+    const SUMMER_LATER: u32 = 20260728;
+    const WINTER_DAY: u32 = 20261229;
+    const WINTER_LATER: u32 = 20270128;
+    const WINTER_EXPIRED: u32 = 20261222;
+    const H15_30: i64 = 55_800;
+    const H15_45: i64 = 56_700;
+    const H23_30: i64 = 84_600;
+    const H23_55: i64 = 86_100;
+
+    fn midnight(ymd: u32) -> i64 {
+        ist_midnight_secs(ymd).expect("valid date")
+    }
+
+    fn fut_row(id: u64, exch: &str, class: &str, underlying: &str, expiry: u32) -> ContractRow {
+        ContractRow {
+            i: id,
+            x: exch.to_owned(),
+            c: class.to_owned(),
+            e: expiry,
+            s: 0,
+            l: String::new(),
+            u: underlying.to_owned(),
+            z: 100,
+        }
+    }
+
+    fn opt_row(id: u64, exch: &str, class: &str, underlying: &str, expiry: u32) -> ContractRow {
+        ContractRow {
+            i: id,
+            x: exch.to_owned(),
+            c: class.to_owned(),
+            e: expiry,
+            s: 7_500_000,
+            l: "CE".to_owned(),
+            u: underlying.to_owned(),
+            z: 100,
+        }
+    }
+
+    #[test]
+    fn test_last_trade_sql_for_mcx_uses_summer_and_winter_choice_b_close() {
+        // US DST summer (2026-07-15): close 23:30, persist end 23:34, readback 22:30.
+        let summer = NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer date");
+        let summer_sql = last_trade_sql_for_mcx(summer);
+        assert!(
+            summer_sql.contains("ts >= '2026-07-15T22:30:00.000000Z'"),
+            "{summer_sql}"
+        );
+        assert!(
+            summer_sql.contains("ts < '2026-07-15T23:34:00.000000Z'"),
+            "{summer_sql}"
+        );
+        assert!(summer_sql.contains("segment = 'MCX_COMM'"), "{summer_sql}");
+        assert!(summer_sql.contains("feed = 'dhan'"), "{summer_sql}");
+        assert!(
+            summer_sql.contains("group by security_id, segment limit 100001"),
+            "{summer_sql}"
+        );
+
+        // Winter (2026-12-29): close 23:55, persist end 23:59, readback 22:55.
+        let winter = NaiveDate::from_ymd_opt(2026, 12, 29).expect("winter date");
+        let winter_sql = last_trade_sql_for_mcx(winter);
+        assert!(
+            winter_sql.contains("ts >= '2026-12-29T22:55:00.000000Z'"),
+            "{winter_sql}"
+        );
+        assert!(
+            winter_sql.contains("ts < '2026-12-29T23:59:00.000000Z'"),
+            "{winter_sql}"
+        );
+        assert!(winter_sql.contains("segment = 'MCX_COMM'"), "{winter_sql}");
+
+        // parse_last_trades preserves MCX_COMM segment.
+        let parsed = parse_last_trades(r#"{"dataset":[[90001,"MCX_COMM",1784158199000000]]}"#)
+            .expect("parse MCX_COMM");
+        assert_eq!(
+            parsed,
+            vec![((90_001, ExchangeSegment::McxComm), 1_784_158_199)]
+        );
+    }
+
+    #[test]
+    fn test_wave47_mcx_judge_last_trades_summer_and_winter_verdicts_and_audit_columns() {
+        // Summer day (2026-07-15, close 23:30 IST).
+        let smid = midnight(SUMMER_DAY);
+        let summer_rows = [
+            fut_row(90_001, "MCX", "FUTCOM", "GOLD", SUMMER_DAY),
+            opt_row(90_002, "MCX", "OPTFUT", "GOLD", SUMMER_LATER),
+        ];
+        let summer_refs: Vec<&ContractRow> = summer_rows.iter().collect();
+
+        // Thin FUTCOM stopped 1h early, active OPTFUT traded to 23:29:59 -> Clean.
+        let clean_summer = judge_last_trades(
+            &summer_refs,
+            &[
+                ((90_001, ExchangeSegment::McxComm), smid + H23_30 - 3_600),
+                ((90_002, ExchangeSegment::McxComm), smid + H23_30 - 1),
+            ],
+            SUMMER_DAY,
+            SessionKind::Regular,
+        );
+        assert_eq!(clean_summer.verdict, ClockVerdict::Clean);
+        assert_eq!(clean_summer.groups, [None, None, None]);
+        assert_eq!(
+            clean_summer.mcx_group,
+            Some((smid + H23_30 - 1, smid + H23_30))
+        );
+        let cols = audit_columns(&clean_summer, "ignored");
+        assert_eq!(cols.verdict, "clean");
+        assert_eq!(cols.late_contracts, 0);
+        assert_eq!(cols.detail, "mcx=23:29:59/23:30:00;unknown_contracts=0");
+
+        // Trade at 23:30:06 (> 5s grace) on summer day -> LateTrades!
+        let late_summer = judge_last_trades(
+            &summer_refs,
+            &[(
+                (90_001, ExchangeSegment::McxComm),
+                smid + H23_30 + LATE_TRADE_GRACE_SECS + 1,
+            )],
+            SUMMER_DAY,
+            SessionKind::Regular,
+        );
+        assert_eq!(late_summer.verdict, ClockVerdict::LateTrades);
+        assert_eq!(late_summer.late_contracts, 1);
+        let late_cols = audit_columns(&late_summer, "ignored");
+        assert!(
+            late_cols
+                .detail
+                .contains("latest_late=90001/MCX_COMM@23:30:06"),
+            "{}",
+            late_cols.detail
+        );
+
+        // Whole MCX group stopped > 300s before 23:30 -> QuietEarly.
+        let quiet_summer = judge_last_trades(
+            &summer_refs,
+            &[(
+                (90_001, ExchangeSegment::McxComm),
+                smid + H23_30 - QUIET_GROUP_SECS - 1,
+            )],
+            SUMMER_DAY,
+            SessionKind::Regular,
+        );
+        assert_eq!(quiet_summer.verdict, ClockVerdict::QuietEarly);
+
+        // Winter day (2026-12-29, close 23:55 IST): 23:54:59 is Clean, 23:55:06 is LateTrades.
+        let wmid = midnight(WINTER_DAY);
+        let winter_rows = [
+            fut_row(90_010, "MCX", "FUTCOM", "CRUDEOIL", WINTER_DAY),
+            opt_row(90_011, "MCX", "OPTFUT", "CRUDEOIL", WINTER_LATER),
+        ];
+        let winter_refs: Vec<&ContractRow> = winter_rows.iter().collect();
+        let clean_winter = judge_last_trades(
+            &winter_refs,
+            &[
+                ((90_010, ExchangeSegment::McxComm), wmid + H23_55 - 1),
+                ((90_011, ExchangeSegment::McxComm), wmid + H23_55 - 2),
+            ],
+            WINTER_DAY,
+            SessionKind::Regular,
+        );
+        assert_eq!(clean_winter.verdict, ClockVerdict::Clean);
+        assert_eq!(
+            audit_columns(&clean_winter, "ignored").detail,
+            "mcx=23:54:59/23:55:00;unknown_contracts=0"
+        );
+        let late_winter = judge_last_trades(
+            &winter_refs,
+            &[(
+                (90_010, ExchangeSegment::McxComm),
+                wmid + H23_55 + LATE_TRADE_GRACE_SECS + 1,
+            )],
+            WINTER_DAY,
+            SessionKind::Regular,
+        );
+        assert_eq!(late_winter.verdict, ClockVerdict::LateTrades);
+        assert_eq!(late_winter.late_contracts, 1);
+
+        // Unauthorized MCX contract trading -> unknown_contracts = 1 -> NotJudged.
+        let unauth_rows = [
+            fut_row(90_020, "MCX", "FUTCOM", "CARDAMOM", WINTER_DAY),
+            opt_row(90_021, "MCX", "OPTFUT", "ALUMINIUM", WINTER_DAY),
+        ];
+        let unauth_refs: Vec<&ContractRow> = unauth_rows.iter().collect();
+        let unauth_report = judge_last_trades(
+            &unauth_refs,
+            &[
+                ((90_020, ExchangeSegment::McxComm), wmid + H23_55 - 1),
+                ((90_021, ExchangeSegment::McxComm), wmid + H23_55 - 1),
+            ],
+            WINTER_DAY,
+            SessionKind::Regular,
+        );
+        assert_eq!(unauth_report.verdict, ClockVerdict::NotJudged);
+        assert_eq!(unauth_report.unknown_contracts, 2);
+    }
+
+    #[test]
+    fn test_wave47_mixed_nse_and_mcx_keeps_nse_groups_isolated_and_order_independent() {
+        let wmid = midnight(WINTER_DAY);
+        let rows = [
+            opt_row(1, "NSE", "OPTIDX", "NIFTY", WINTER_DAY),
+            fut_row(2, "NSE", "FUTSTK", "SBIN", WINTER_LATER),
+            // Same id=2 on MCX must stay composite-isolated and never contaminate NSE Stock slot!
+            fut_row(2, "MCX", "FUTCOM", "GOLD", WINTER_DAY),
+        ];
+        let refs: Vec<&ContractRow> = rows.iter().collect();
+        let forward_trades: Vec<LastTrade> = vec![
+            ((1, ExchangeSegment::NseFno), wmid + H15_30 - 1),
+            ((2, ExchangeSegment::NseFno), wmid + H15_45 - 1),
+            ((2, ExchangeSegment::McxComm), wmid + H23_55 - 1),
+        ];
+        let mut reverse_trades = forward_trades.clone();
+        reverse_trades.reverse();
+
+        for trades in [forward_trades, reverse_trades] {
+            let report = judge_last_trades(&refs, &trades, WINTER_DAY, SessionKind::Regular);
+            assert_eq!(report.verdict, ClockVerdict::Clean);
+            assert_eq!(report.unknown_contracts, 0);
+            assert_eq!(report.late_contracts, 0);
+            assert_eq!(
+                report.groups,
+                [
+                    Some((wmid + H15_30 - 1, wmid + H15_30)),
+                    None,
+                    Some((wmid + H15_45 - 1, wmid + H15_45)),
+                ],
+                "MCX must never overwrite NSE Stock group close (15:45)"
+            );
+            assert_eq!(report.mcx_group, Some((wmid + H23_55 - 1, wmid + H23_55)));
+        }
+
+        // If NSE Stock is quiet early while MCX trades to 23:55, QuietEarly is still detected!
+        let nse_quiet_report = judge_last_trades(
+            &refs,
+            &[
+                ((1, ExchangeSegment::NseFno), wmid + H15_30 - 1),
+                (
+                    (2, ExchangeSegment::NseFno),
+                    wmid + H15_45 - QUIET_GROUP_SECS - 1,
+                ),
+                ((2, ExchangeSegment::McxComm), wmid + H23_55 - 1),
+            ],
+            WINTER_DAY,
+            SessionKind::Regular,
+        );
+        assert_eq!(nse_quiet_report.verdict, ClockVerdict::QuietEarly);
+    }
+
+    #[test]
+    fn test_wave47_mcx_order_independent_live_ambiguity_and_expired_precedence() {
+        let wmid = midnight(WINTER_DAY);
+
+        // 1. Live MCX GOLD FUTCOM + live MCX GOLD OPTFUT sharing id -> Ambiguous -> NotJudged in BOTH orders.
+        let gold_fut = fut_row(92_001, "MCX", "FUTCOM", "GOLD", WINTER_DAY);
+        let gold_opt = opt_row(92_001, "MCX", "OPTFUT", "GOLD", WINTER_DAY);
+        let trade_92001 = [((92_001, ExchangeSegment::McxComm), wmid + H23_55 - 1)];
+        for rows in [
+            vec![gold_fut.clone(), gold_opt.clone()],
+            vec![gold_opt, gold_fut.clone()],
+        ] {
+            let refs: Vec<&ContractRow> = rows.iter().collect();
+            let report = judge_last_trades(&refs, &trade_92001, WINTER_DAY, SessionKind::Regular);
+            assert_eq!(report.verdict, ClockVerdict::NotJudged);
+            assert_eq!(report.unknown_contracts, 1);
+        }
+
+        // 2. Live GOLD FUTCOM + live unauthorized CARDAMOM FUTCOM sharing id -> Ambiguous -> NotJudged in BOTH orders.
+        let cardamom_live = fut_row(92_001, "MCX", "FUTCOM", "CARDAMOM", WINTER_DAY);
+        for rows in [
+            vec![gold_fut.clone(), cardamom_live.clone()],
+            vec![cardamom_live, gold_fut],
+        ] {
+            let refs: Vec<&ContractRow> = rows.iter().collect();
+            let report = judge_last_trades(&refs, &trade_92001, WINTER_DAY, SessionKind::Regular);
+            assert_eq!(report.verdict, ClockVerdict::NotJudged);
+            assert_eq!(report.unknown_contracts, 1);
+        }
+
+        // 3. Expired unauthorized CARDAMOM FUTCOM + live GOLD FUTCOM sharing id -> live GOLD wins in BOTH orders.
+        let cardamom_exp = fut_row(92_002, "MCX", "FUTCOM", "CARDAMOM", WINTER_EXPIRED);
+        let gold_live = fut_row(92_002, "MCX", "FUTCOM", "GOLD", WINTER_DAY);
+        let trade_92002 = [((92_002, ExchangeSegment::McxComm), wmid + H23_55 - 1)];
+        for rows in [
+            vec![cardamom_exp.clone(), gold_live.clone()],
+            vec![gold_live, cardamom_exp],
+        ] {
+            let refs: Vec<&ContractRow> = rows.iter().collect();
+            let report = judge_last_trades(&refs, &trade_92002, WINTER_DAY, SessionKind::Regular);
+            assert_eq!(report.verdict, ClockVerdict::Clean);
+            assert_eq!(report.unknown_contracts, 0);
+            assert_eq!(report.late_contracts, 0);
+        }
+    }
+
+    /// Wave 47 RT3-H4: `check_closing_times` executes BOTH `last_trade_sql`
+    /// and `last_trade_sql_for_mcx` live over HTTP so MCX evening closing times
+    /// (Clean, LateTrades, QuietEarly) are audited in production.
+    #[tokio::test]
+    async fn test_wave47_check_closing_times_live_mcx_sql_audits_summer_and_winter() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let day = NaiveDate::from_ymd_opt(2026, 12, 29).expect("winter day");
+        let wmid = midnight(WINTER_DAY);
+        let nse_micros = (wmid + H15_45 - 1) * MICROS_PER_SEC;
+        let mcx_clean_micros = (wmid + H23_55 - 1) * MICROS_PER_SEC;
+        let mcx_late_micros = (wmid + H23_55 + LATE_TRADE_GRACE_SECS + 5) * MICROS_PER_SEC;
+        let seen_queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen_queries);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            let mut mcx_call = 0_u32;
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut buf = [0_u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                seen_clone.lock().expect("lock").push(req.clone());
+                let body = if req.contains("MCX_COMM") {
+                    mcx_call += 1;
+                    let ts = if mcx_call == 1 {
+                        mcx_clean_micros
+                    } else {
+                        mcx_late_micros
+                    };
+                    format!(r#"{{"dataset":[[91001,"MCX_COMM",{ts}]]}}"#)
+                } else {
+                    format!(r#"{{"dataset":[[50001,"NSE_FNO",{nse_micros}]]}}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).await.expect("write");
+                drop(stream.shutdown().await);
+            }
+        });
+
+        let cfg = QuestDbConfig {
+            host: "127.0.0.1".to_owned(),
+            http_port: port,
+            pg_port: 1,
+            ilp_port: 1,
+        };
+        let rows = vec![
+            fut_row(50_001, "NSE", "FUTSTK", "SBIN", WINTER_LATER),
+            fut_row(91_001, "MCX", "FUTCOM", "GOLD", WINTER_DAY),
+        ];
+
+        // Call 1: both NSE and MCX close cleanly -> Clean with mcx=23:54:59/23:55:00.
+        let clean =
+            check_closing_times_with_session(&cfg, day, Some(&rows), SessionKind::Regular).await;
+        assert_eq!(clean.verdict, ClockVerdict::Clean.as_str(), "{clean:?}");
+        assert_eq!(clean.late_contracts, 0);
+        assert!(clean.detail.contains("mcx=23:54:59/23:55:00;"), "{clean:?}");
+
+        // Call 2: MCX trades 35s past 23:55 -> LateTrades caught live!
+        let late =
+            check_closing_times_with_session(&cfg, day, Some(&rows), SessionKind::Regular).await;
+        assert_eq!(late.verdict, ClockVerdict::LateTrades.as_str(), "{late:?}");
+        assert_eq!(late.late_contracts, 1);
+        assert!(late.detail.contains("MCX_COMM"), "{late:?}");
+
+        let queries = seen_queries.lock().expect("lock");
+        assert_eq!(queries.len(), 4);
+        assert_eq!(queries.iter().filter(|q| q.contains("MCX_COMM")).count(), 2);
+        assert_eq!(queries.iter().filter(|q| q.contains("NSE_FNO")).count(), 2);
         server.abort();
     }
 }

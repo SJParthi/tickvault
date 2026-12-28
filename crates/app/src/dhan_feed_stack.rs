@@ -141,10 +141,12 @@ pub(crate) mod raw_rows;
 use frame_tally::FrameTally;
 use std::time::Instant;
 use topup_slots::{
-    AttachClock, PendingTopUp, PriceWait, SettleWait, attach_retry_secs, contract_file_landed,
-    is_last_attempt, late_chase_until, late_refusal_cause, place_late_contracts,
-    reconcile_pending_topups, record_contracts_not_subscribed, register_topup_metrics,
-    report_missing_at_finish, return_rooms, save_contract_names, widen_slots,
+    AttachClock, PendingTopUp, PriceWait, SettleWait, attach_retry_secs,
+    compute_segment_catch_up_cutoffs, contract_file_landed, effective_contract_hard_stop_ist_secs,
+    is_last_attempt, is_last_attempt_before, late_chase_until, late_refusal_cause,
+    parse_today_ist_date, place_late_contracts, reconcile_pending_topups,
+    record_contracts_not_subscribed, register_topup_metrics, report_missing_at_finish,
+    return_rooms, save_contract_names, should_skip_nse_depth_after_close, widen_slots,
     write_back_widen_rooms,
 };
 
@@ -577,6 +579,105 @@ fn monotonic_ms() -> i64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     let elapsed = EPOCH.get_or_init(Instant::now).elapsed().as_millis();
     i64::try_from(elapsed).unwrap_or(i64::MAX)
+}
+
+/// Lock-free set of subscribed active MCX `FUTCOM` security IDs whose live
+/// `MCX_COMM` ticks feed `SpotPriceStore` for Tier-4 MCX `OPTFUT` ATM ±25
+/// selection and option-chain Greeks. `OPTFUT` option legs are strictly
+/// excluded so option premiums never price a commodity underlying.
+static MCX_FUTCOM_SPOT_IDS: std::sync::LazyLock<
+    arc_swap::ArcSwap<std::collections::HashSet<u64, ahash::RandomState>>,
+> = std::sync::LazyLock::new(|| {
+    arc_swap::ArcSwap::from_pointee(std::collections::HashSet::with_hasher(
+        ahash::RandomState::default(),
+    ))
+});
+
+/// Publishes the active subscribed MCX `FUTCOM` security IDs into the
+/// lock-free hot-path spot-recording set. Filters out zero IDs. Cold path,
+/// O(ids).
+pub(crate) fn set_mcx_futcom_spot_ids(ids: &[u64]) {
+    let mut set = std::collections::HashSet::with_capacity_and_hasher(
+        ids.len(),
+        ahash::RandomState::default(),
+    );
+    for &id in ids {
+        if id != 0 {
+            set.insert(id);
+        }
+    }
+    MCX_FUTCOM_SPOT_IDS.store(Arc::new(set));
+}
+
+/// True iff `security_id` is a subscribed active MCX `FUTCOM` contract whose
+/// `MCX_COMM` LTP updates `SpotPriceStore`. Lock-free O(1) lookup, zero heap
+/// allocations on the hot tick drain path.
+#[inline]
+fn is_mcx_futcom_spot_id(security_id: u64) -> bool {
+    security_id != 0 && MCX_FUTCOM_SPOT_IDS.load().contains(&security_id)
+}
+
+/// Splits selected contracts between the MainFeed contract pool (`pool_room`
+/// slots across Sockets 1..4) and the Socket-0 overflow channel.
+///
+/// Preserves relative order within each half while keeping every
+/// `ExchangeSegment::McxComm` contract inside `pool_contracts` (up to
+/// `pool_room`) so MCX instruments never spill onto NSE CAS Socket 0 and
+/// always land on pool sockets configured with `FrameSilenceGate::McxSessionIst`.
+fn partition_contracts_for_pool_and_socket0_overflow(
+    instruments: &[SubscribeInstrument],
+    pool_room: usize,
+) -> (Vec<SubscribeInstrument>, Vec<SubscribeInstrument>) {
+    if instruments.len() <= pool_room {
+        return (instruments.to_vec(), Vec::new());
+    }
+    let mcx_total = instruments
+        .iter()
+        .filter(|inst| inst.segment == ExchangeSegment::McxComm)
+        .count();
+    let mcx_for_pool = mcx_total.min(pool_room);
+    let non_mcx_for_pool = pool_room.saturating_sub(mcx_for_pool);
+
+    let mut pool_contracts = Vec::with_capacity(pool_room);
+    let mut overflow = Vec::with_capacity(instruments.len().saturating_sub(pool_room));
+    let mut mcx_taken = 0usize;
+    let mut non_mcx_taken = 0usize;
+    for &inst in instruments {
+        if inst.segment == ExchangeSegment::McxComm {
+            if mcx_taken < mcx_for_pool {
+                pool_contracts.push(inst);
+                mcx_taken += 1;
+            }
+            // Never route MCX contracts onto NSE CAS Socket-0 overflow.
+        } else if non_mcx_taken < non_mcx_for_pool {
+            pool_contracts.push(inst);
+            non_mcx_taken += 1;
+        } else {
+            overflow.push(inst);
+        }
+    }
+    (pool_contracts, overflow)
+}
+
+/// Selects the frame-silence watchdog gate for one planned connection:
+/// MainFeed sockets carrying any `ExchangeSegment::McxComm` contract stay
+/// monitored across the MCX session (`09:00–23:30/23:55 IST`); NSE/BSE-only
+/// MainFeed sockets and all Depth sockets keep `ContinuousSessionIst` so they
+/// never false-redial after NSE closes at 15:30 IST.
+fn frame_silence_gate_for_connection(
+    endpoint: DhanEndpointType,
+    guard: &SubscribeGuard,
+) -> FrameSilenceGate {
+    if endpoint == DhanEndpointType::MainFeed
+        && guard
+            .batches()
+            .flatten()
+            .any(|inst| inst.segment == ExchangeSegment::McxComm)
+    {
+        FrameSilenceGate::McxSessionIst
+    } else {
+        FrameSilenceGate::ContinuousSessionIst
+    }
 }
 
 /// How often [`stop_feed_sockets`] re-reads the live socket count.
@@ -3911,6 +4012,9 @@ impl LiveIngest {
         // off the money, arrived at through entirely plausible-looking numbers,
         // with nothing in any log to say the price was stale.
         self.spot_prices.reset_daily();
+        // Wave 47 RT2-F6: clear yesterday's MCX FUTCOM security IDs on IST
+        // midnight rollover so expired Day-T contracts never bleed into Day T+1.
+        set_mcx_futcom_spot_ids(&[]);
     }
 
     /// Seals every OPEN bucket across every instrument and timeframe, routing
@@ -3940,84 +4044,7 @@ impl LiveIngest {
     /// # Complexity
     /// O(slots × TF). COLD — once per session, never per tick.
     pub fn seal_open_buckets_at_close(&mut self) -> (u64, u64) {
-        let mut emitted = 0u64;
-        let mut dropped = 0u64;
-        let mut rescued = 0u64;
-        let sender = tickvault_storage::seal_writer_runner::global_seal_sender();
-        let bars = self
-            .aggregator
-            .force_seal_all(|feed, security_id, segment_code, tf, state| {
-                // Every frame the fold produces is emitted. The enum carries
-                // exactly the nine native timeframes the operator asked for
-                // (directive 2026-09-18: 1s 3s 5s 1m 3m 5m 15m 30m 60m — his
-                // list has eleven entries, of which `ticks` is a separate
-                // table and `10m` is DERIVED from candles_1m, so neither is a
-                // fold frame).
-                //
-                // Until 2026-09-19 the enum carried 24 and a
-                // `!tf.is_operator_requested()` gate stood here, skipping the
-                // fifteen unrequested frames into a third `seals_skipped`
-                // counter so that no bar escaped the ledger. `TF_COUNT` is 10
-                // now (the nine plus `M10`, appended 2026-09-22), so that
-                // gate could only ever return false and that
-                // counter could only ever report 0 — a filter that cannot
-                // filter reads as a live one to the next author, and a
-                // counter that cannot count is a dead monitor. Both are gone;
-                // the guarantee they carried is structural instead, because
-                // there is no unrequested frame left to skip.
-                // Pinned by `tf_index::tests::tf_index_all_is_the_operators_nine`.
-                let seal = BufferedSeal::new(security_id, segment_code, tf, state, feed);
-                // No writer channel installed at all. Before 2026-08-19 this
-                // discarded the seal outright; it now takes the same durable
-                // route a full channel does, so a boot-order problem costs a
-                // disk write rather than a day of candles.
-                let Some(tx) = sender else {
-                    match escalate_refused_seal(&seal) {
-                        SealRefusal::Rescued => rescued = rescued.saturating_add(1),
-                        SealRefusal::Lost => dropped = dropped.saturating_add(1),
-                    }
-                    return;
-                };
-                // `try_send` for the same reason the per-tick path uses it: a
-                // slow writer must never block the caller. At close the caller
-                // is the drain's own shutdown, and blocking it would hold the
-                // whole lane open past the session.
-                // NEVER discard. Operator directive 2026-08-19: "never ever
-                // drop any ticks irrespective of any worst case". A refused
-                // seal goes to disk (spill, then DLQ); only a seal both disk
-                // tiers reject is counted as lost, and that fires
-                // AGGREGATOR-DROP-01.
-                if let Err(refused) = tx.try_send(seal) {
-                    match escalate_refused_seal(&refused.into_inner()) {
-                        SealRefusal::Rescued => rescued = rescued.saturating_add(1),
-                        SealRefusal::Lost => dropped = dropped.saturating_add(1),
-                    }
-                } else {
-                    emitted = emitted.saturating_add(1);
-                }
-            });
-        debug_assert!(
-            SealTally {
-                emitted,
-                dropped,
-                rescued,
-            }
-            .accounts_for(bars as u64),
-            "every bar force_seal_all produced must be accounted as emitted, rescued or dropped"
-        );
-        self.seals_emitted = self.seals_emitted.saturating_add(emitted);
-        self.seals_dropped = self.seals_dropped.saturating_add(dropped);
-        self.seals_rescued = self.seals_rescued.saturating_add(rescued);
-        if emitted > 0 {
-            counters().seals_emitted.increment(emitted);
-        }
-        if dropped > 0 {
-            counters().seals_dropped.increment(dropped);
-        }
-        if rescued > 0 {
-            counters().seals_rescued.increment(rescued);
-        }
-        (emitted, dropped)
+        self.seal_open_buckets_for_segments(true, true)
     }
 
     /// Asks the gap detector what it has been recording, and reports it.
@@ -4446,11 +4473,12 @@ impl LiveIngest {
     /// # Complexity
     /// O(slots × TF). COLD — every [`CATCHUP_SEAL_INTERVAL`], never per tick.
     pub fn catch_up_seal(&mut self) -> (u64, u64) {
-        let cutoff = self.catch_up_cutoff();
-        if cutoff == 0 {
+        let (cutoff_non_mcx, cutoff_mcx) = self.catch_up_cutoffs();
+        if cutoff_non_mcx == 0 && cutoff_mcx == 0 {
             return (0, 0);
         }
-        let (emitted, dropped, _next) = self.catch_up_seal_slots(cutoff, 0, usize::MAX);
+        let (emitted, dropped, _next) =
+            self.catch_up_seal_slots(cutoff_non_mcx, cutoff_mcx, 0, usize::MAX);
         (emitted, dropped)
     }
 
@@ -4661,18 +4689,17 @@ impl LiveIngest {
     ///
     /// O(1): one compare and one subtraction, plus the close term's scan of
     /// at most two sessions.
+    fn catch_up_cutoffs(&self) -> (u32, u32) {
+        compute_segment_catch_up_cutoffs(
+            &self.close_plan,
+            self.drain_wall_secs,
+            self.aggregator.watermark_secs(),
+            self.replaying_wal,
+        )
+    }
+
     fn catch_up_cutoff(&self) -> u32 {
-        let watermark = self.aggregator.watermark_secs();
-        let clock = if self.drain_wall_secs == 0 {
-            watermark
-        } else {
-            watermark.min(self.drain_wall_secs)
-        };
-        let normal = clock.saturating_sub(CATCHUP_LATENESS_MARGIN_SECS);
-        if self.replaying_wal || self.drain_wall_secs == 0 {
-            return normal;
-        }
-        normal.max(self.close_plan.cutoff(self.drain_wall_secs, watermark))
+        self.catch_up_cutoffs().0
     }
 
     /// Starts a sliced catch-up seal — the only part the drain's 5 s timer
@@ -4687,12 +4714,15 @@ impl LiveIngest {
     /// counted. Restarting would let a drain with little idle time revisit
     /// the first slots forever and never reach the last ones.
     pub fn begin_catch_up_seal(&mut self) {
-        let cutoff = self.catch_up_cutoff();
-        if cutoff == 0 {
+        let cutoff_non_mcx = self.catch_up_cutoff();
+        let (_, cutoff_mcx) = self.catch_up_cutoffs();
+        let floor = cutoff_non_mcx.max(cutoff_mcx);
+        if floor == 0 {
             return;
         }
         if let Some(sweep) = self.catch_up.as_mut() {
-            sweep.cutoff = sweep.cutoff.max(cutoff);
+            sweep.cutoff = sweep.cutoff.max(cutoff_non_mcx);
+            sweep.cutoff_mcx = sweep.cutoff_mcx.max(cutoff_mcx);
             self.catch_up_overruns = self.catch_up_overruns.saturating_add(1);
             self.catch_up_overrun_counter.increment(1);
             if self.catch_up_overruns.is_power_of_two() {
@@ -4709,8 +4739,9 @@ impl LiveIngest {
             return;
         }
         self.catch_up = Some(CatchUpSweep {
-            cutoff,
-            floor_cutoff: cutoff,
+            cutoff: cutoff_non_mcx,
+            cutoff_mcx,
+            floor_cutoff: floor,
             next_slot: 0,
             emitted: 0,
             dropped: 0,
@@ -4847,8 +4878,12 @@ impl LiveIngest {
     /// `(emitted, dropped)` totals when this step finishes it.
     fn step_catch_up_seal(&mut self) -> Option<(u64, u64)> {
         let mut sweep = self.catch_up?;
-        let (emitted, dropped, next) =
-            self.catch_up_seal_slots(sweep.cutoff, sweep.next_slot, CATCHUP_SEAL_STEP_SLOTS);
+        let (emitted, dropped, next) = self.catch_up_seal_slots(
+            sweep.cutoff,
+            sweep.cutoff_mcx,
+            sweep.next_slot,
+            CATCHUP_SEAL_STEP_SLOTS,
+        );
         sweep.emitted = sweep.emitted.saturating_add(emitted);
         sweep.dropped = sweep.dropped.saturating_add(dropped);
         sweep.next_slot = next;
@@ -4872,14 +4907,16 @@ impl LiveIngest {
     /// O(`max_slots` × TF). `usize::MAX` visits the whole book.
     fn catch_up_seal_slots(
         &mut self,
-        cutoff: u32,
+        cutoff_non_mcx: u32,
+        cutoff_mcx: u32,
         from_slot: usize,
         max_slots: usize,
     ) -> (u64, u64, usize) {
         let sender = tickvault_storage::seal_writer_runner::global_seal_sender();
         let mut tally = SealTally::default();
-        let (bars, next) = self.aggregator.catch_up_seal_slots(
-            cutoff,
+        let (bars, next) = self.aggregator.catch_up_seal_slots_for_segments(
+            cutoff_non_mcx,
+            cutoff_mcx,
             from_slot,
             max_slots,
             |feed, security_id, segment_code, tf, state| {
@@ -4896,7 +4933,7 @@ impl LiveIngest {
         );
         debug_assert!(
             tally.accounts_for(bars as u64),
-            "every bar catch_up_seal_slots produced must be accounted as emitted, rescued or dropped"
+            "every bar catch_up_seal_slots_for_segments produced must be accounted as emitted, rescued or dropped"
         );
         let (emitted, dropped) = (tally.emitted, tally.dropped);
         self.apply_seal_tally(tally);
@@ -6644,8 +6681,11 @@ pub static CATCHUP_PROGRESS: CatchUpProgress = CatchUpProgress::new();
 /// A catch-up seal sweep part-way through the aggregator's slots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CatchUpSweep {
-    /// Seal buckets whose exclusive end is at or before this second.
+    /// Seal non-MCX buckets whose exclusive end is at or before this second.
     cutoff: u32,
+    /// Seal MCX (`EXCHANGE_SEGMENT_MCX_COMM`) buckets whose exclusive end is
+    /// at or before this second (Wave 47 RT1-#1 / RT3-C1).
+    cutoff_mcx: u32,
     /// The cutoff this sweep STARTED with. An overrun raises `cutoff` for
     /// the slots not yet visited, never this: the slots already visited were
     /// judged against the older value, so only this one holds for every slot
@@ -8487,11 +8527,22 @@ async fn run_frame_drain(
     // Only after the session. An exit inside the ingest window (a deploy, a
     // restart) leaves every open bucket missing its remaining trades, so it
     // seals only the complete ones and withholds the rest (audit PR31b-2).
-    let (close_emitted, close_dropped) = if mid_session_exit::is_mid_session_exit_now() {
-        ingest.seal_complete_buckets_at_mid_session_exit()
-    } else {
-        ingest.seal_open_buckets_at_close()
-    };
+    // Wave 47 RT3-C2: per-segment exit sealing so restarting between `15:45`
+    // and `23:34/23:59 IST` seals closed NSE/BSE bars while withholding live
+    // open MCX buckets instead of writing truncated MCX candles.
+    let now_ist_secs = chrono::Utc::now().timestamp().saturating_add(i64::from(
+        tickvault_common::constants::IST_UTC_OFFSET_SECONDS,
+    ));
+    let seal_non_mcx = !mid_session_exit::is_mid_session_exit_for_segment_at(
+        now_ist_secs,
+        tickvault_common::constants::EXCHANGE_SEGMENT_NSE_FNO,
+    );
+    let seal_mcx = !mid_session_exit::is_mid_session_exit_for_segment_at(
+        now_ist_secs,
+        tickvault_common::constants::EXCHANGE_SEGMENT_MCX_COMM,
+    );
+    let (close_emitted, close_dropped) =
+        ingest.seal_open_buckets_for_segments(seal_non_mcx, seal_mcx);
 
     // Flush what is still buffered — the tail of the session is exactly the
     // data a naive shutdown loses.
@@ -8982,6 +9033,21 @@ pub fn drain_main_feed_frame(
                         tick.exchange_timestamp,
                         tick.received_at_nanos,
                     );
+                } else if tick.exchange_segment_code
+                    == tickvault_common::constants::EXCHANGE_SEGMENT_MCX_COMM
+                    && is_mcx_futcom_spot_id(tick.security_id)
+                {
+                    // MCX OPTFUT option chains price off their front-month
+                    // FUTCOM future. Only subscribed active FUTCOM IDs populate
+                    // `MCX_FUTCOM_SPOT_IDS`; OPTFUT legs are strictly excluded
+                    // so option premiums never price a commodity underlying.
+                    let _outcome = ingest.record_spot_price(
+                        tick.security_id,
+                        ExchangeSegment::McxComm,
+                        tick.last_traded_price,
+                        tick.exchange_timestamp,
+                        tick.received_at_nanos,
+                    );
                 }
                 // `frame.seq` is per-FRAME, but `capture_seq` must be unique
                 // per ROW or two ticks in one message would collapse into one
@@ -9253,11 +9319,27 @@ pub fn drain_main_feed_frame(
             }
             Ok(ParsedFrame::CasStock(ref cas)) => {
                 c.non_tick.increment(1);
-                let _ = cas::ingest_stock(ingest, cas, frame.seq, packets, received_at_nanos);
+                if cas.exchange_segment_code
+                    != tickvault_common::constants::EXCHANGE_SEGMENT_MCX_COMM
+                {
+                    let _ = cas::ingest_stock(ingest, cas, frame.seq, packets, received_at_nanos);
+                }
             }
             Ok(ParsedFrame::CasIndex(ref idx)) => {
                 c.non_tick.increment(1);
-                let _ = cas::ingest_index(ingest, idx, frame.seq, packets, received_at_nanos);
+                let seg = match *idx {
+                    tickvault_core::parser::CasIndexPacket::ById {
+                        exchange_segment_code,
+                        ..
+                    }
+                    | tickvault_core::parser::CasIndexPacket::ByName {
+                        exchange_segment_code,
+                        ..
+                    } => exchange_segment_code,
+                };
+                if seg != tickvault_common::constants::EXCHANGE_SEGMENT_MCX_COMM {
+                    let _ = cas::ingest_index(ingest, idx, frame.seq, packets, received_at_nanos);
+                }
             }
             // Non-tick frames are real protocol traffic, not errors: OI
             // arrives as its own packet, market-status and disconnect are
@@ -13542,6 +13624,7 @@ async fn attach_depth_when_available(
     // The top-up's budget is derived from how far this figure has since
     // fallen — see `MAX_CONTRACTS_PER_LATE_UNDERLYING`.
     let mut dial_without_spot: Option<usize> = None;
+    let mut dial_commodity_without_spot: Option<usize> = None;
     // The spot price each underlying's window was dialed at. Filled at the
     // contract dial and extended as late stocks price, never overwritten, so a
     // later selection can only ADD underlyings; it can never re-centre one.
@@ -13570,7 +13653,24 @@ async fn attach_depth_when_available(
         // start; both have to be asked.
         let now_ist = clock.now();
         let window_elapsed = started.elapsed().as_secs();
-        let past_hard_stop = now_ist >= DEPTH_ATTACH_HARD_STOP_IST_SECS;
+        let today_naive = parse_today_ist_date(&crate::dhan_universe::today_ist_date());
+        let contract_hard_stop_ist = effective_contract_hard_stop_ist_secs(clock, today_naive);
+        // Wave 47 RT2-F4: NSE depth-20/depth-200 closes at 15:45 IST while MCX
+        // commodity contract attach/late OPTFUT top-up stays active until MCX
+        // close (`23:30` summer / `23:55` winter IST). On an evening restart,
+        // skip NSE depth cleanly (zero false ERROR) while chasing MCX contracts.
+        if !depth_done && should_skip_nse_depth_after_close(now_ist, clock.is_special()) {
+            info!(
+                ist_second_of_day = now_ist,
+                nse_hard_stop_ist = DEPTH_ATTACH_HARD_STOP_IST_SECS,
+                mcx_contract_hard_stop_ist = contract_hard_stop_ist,
+                "late-attach: NSE depth window closed at 15:45 IST — skipping NSE depth cleanly \
+                 while continuing MCX commodity contract attach/top-up until MCX close"
+            );
+            depth_ready = true;
+            depth_done = true;
+        }
+        let past_hard_stop = now_ist >= contract_hard_stop_ist;
         let past_deadline_and_window = now_ist >= DEPTH_ATTACH_DEADLINE_IST_SECS
             && window_elapsed >= DEPTH_ATTACH_MIN_WINDOW_SECS;
 
@@ -13594,9 +13694,9 @@ async fn attach_depth_when_available(
                 attempts,
                 contracts_done,
                 depth_done,
-                "late-attach stopped at the 15:30 IST hard stop. Any half showing `false` \
-                 above never reached the wire and carries NO data for the rest of this \
-                 session."
+                hard_stop_ist = contract_hard_stop_ist,
+                "late-attach stopped at the session/MCX close hard stop. Any half showing `false` \
+                 above never reached the wire and carries NO data for the rest of this session."
             );
             // The counter, not just the log. Gated on the half that actually
             // failed: contracts reaching the wire while only depth stayed dark
@@ -13612,8 +13712,9 @@ async fn attach_depth_when_available(
                 error!(
                     code = ErrorCode::WsGapConnectionState.code_str(),
                     attempts,
-                    "today's spot list never reached the running session before the 15:30 \
-                     IST hard stop — the session stayed on the list it booted with"
+                    hard_stop_ist = contract_hard_stop_ist,
+                    "today's spot list never reached the running session before the session \
+                     close hard stop — the session stayed on the list it booted with"
                 );
             }
             return;
@@ -14106,12 +14207,10 @@ async fn attach_depth_when_available(
                 // and it is the ladders that must reach the wire intact — so the
                 // OVERFLOW is taken from the tail, leaving the head to the pool.
                 let pool_room = remaining_main_feed_capacity(main_feed_connections_used);
-                let (pool_contracts, overflow): (&[SubscribeInstrument], &[SubscribeInstrument]) =
-                    if contracts.instruments.len() > pool_room {
-                        contracts.instruments.split_at(pool_room)
-                    } else {
-                        (contracts.instruments.as_slice(), &[])
-                    };
+                let (pool_contracts, overflow) = partition_contracts_for_pool_and_socket0_overflow(
+                    &contracts.instruments,
+                    pool_room,
+                );
 
                 // `spot_topup_used` is not belt-and-braces. The channel is a
                 // one-shot budget: `try_extend` refuses only PAST the
@@ -14127,12 +14226,12 @@ async fn attach_depth_when_available(
                             // socket that is doing its job.
                             let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
                             match tx.try_send(LiveSubscriptionCommand::Extend {
-                                more: overflow.to_vec(),
+                                more: overflow.clone(),
                                 ack: Some(ack_tx),
                             }) {
                                 Ok(()) => {
                                     spot_topup_used = true;
-                                    let offered = overflow.to_vec();
+                                    let offered = overflow.clone();
                                     for instrument in &offered {
                                         sent_contracts.insert(contract_identity(instrument));
                                     }
@@ -14194,7 +14293,7 @@ async fn attach_depth_when_available(
                 // all. Planning the halves separately is the second half of
                 // this fix; `plan_pool` returns Ok immediately on an empty set,
                 // so the split costs nothing.
-                match build_feed_stack_plan(&mut pool, Instant::now(), pool_contracts, &[], &[]) {
+                match build_feed_stack_plan(&mut pool, Instant::now(), &pool_contracts, &[], &[]) {
                     Ok(plan) => {
                         // Captured BEFORE the move — see `report_dial_shortfall`.
                         let planned = plan.connections.len();
@@ -14241,11 +14340,13 @@ async fn attach_depth_when_available(
                         // there — recording the whole selection here would
                         // claim a refused overflow was subscribed and lock
                         // those contracts out of every later top-up.
-                        for instrument in pool_contracts {
+                        for instrument in &pool_contracts {
                             sent_contracts.insert(contract_identity(instrument));
                             pool_dialed.insert(contract_identity(instrument));
                         }
                         dial_without_spot = Some(contracts.underlyings_without_spot);
+                        dial_commodity_without_spot =
+                            Some(contracts.commodity_underlyings_without_spot);
                         late_owed = widen_delta(&contracts.instruments, &sent_contracts).len();
                         // Make them VISIBLE to the silence detector, at the
                         // moment they reach the wire and not before. Seeding a
@@ -14279,7 +14380,10 @@ async fn attach_depth_when_available(
                             contracts = contracts.instruments.len(),
                             stock_options = contracts.stock_options,
                             index_options = contracts.index_options,
+                            commodity_futures = contracts.commodity_futures,
+                            commodity_options = contracts.commodity_options,
                             atm_window = contracts.atm_window_used,
+                            commodity_atm_window = contracts.commodity_atm_window_used,
                             depth_done,
                             "late-attach dialed the CONTRACT half of the main feed"
                         );
@@ -14632,7 +14736,12 @@ async fn attach_depth_when_available(
             // top-up does not even look.
             let newly_priced = dial_without_spot
                 .unwrap_or(0)
-                .saturating_sub(contracts.underlyings_without_spot);
+                .saturating_sub(contracts.underlyings_without_spot)
+                .saturating_add(
+                    dial_commodity_without_spot
+                        .unwrap_or(0)
+                        .saturating_sub(contracts.commodity_underlyings_without_spot),
+                );
             if newly_priced > 0 || late_owed > 0 {
                 let budget = newly_priced
                     .saturating_mul(MAX_CONTRACTS_PER_LATE_UNDERLYING)
@@ -14749,9 +14858,29 @@ async fn attach_depth_when_available(
             // copies take its slots.
             let unsettled = !pending_topups.is_empty() || (late_owed > 0 && free_slots);
             let settling = late_settle.keep_waiting(unsettled, late_progress, Instant::now());
-            let chasing = contracts.underlyings_without_spot > 0
+            let chasing_mcx = contracts.commodity_underlyings_without_spot > 0
                 && clock.now() < late_chase_until(attach_started_ist);
-            if !(chasing || settling) || is_last_attempt(clock.now()) {
+            let chasing = (contracts.underlyings_without_spot > 0
+                || contracts.commodity_underlyings_without_spot > 0)
+                && clock.now() < late_chase_until(attach_started_ist);
+            // Wave 47 RT2-F4: after NSE's 15:45 IST hard stop, keep MCX
+            // commodity OPTFUT late top-up (`chasing_mcx`) and pending
+            // settlement (`settling`) alive until MCX close (`23:30`/`23:55`).
+            let mcx_evening_chase_active = !clock.is_special()
+                && (chasing_mcx || settling)
+                && is_last_attempt(clock.now())
+                && !is_last_attempt_before(clock.now(), contract_hard_stop_ist);
+            if mcx_evening_chase_active {
+                tracing::debug!(
+                    attempts,
+                    commodity_underlyings_without_spot =
+                        contracts.commodity_underlyings_without_spot,
+                    settling,
+                    now_ist = clock.now(),
+                    contract_hard_stop_ist,
+                    "late-attach: continuing MCX commodity late top-up past 15:45 IST until MCX close"
+                );
+            } else if !(chasing || settling) || is_last_attempt(clock.now()) {
                 let contracts_not_subscribed = record_contracts_not_subscribed(
                     &contracts.instruments,
                     &sent_contracts,
@@ -14763,6 +14892,8 @@ async fn attach_depth_when_available(
                     attempts,
                     late_topped_up,
                     underlyings_without_spot = contracts.underlyings_without_spot,
+                    commodity_underlyings_without_spot =
+                        contracts.commodity_underlyings_without_spot,
                     subscribed_contracts = sent_contracts.len(),
                     late_owed,
                     contracts_not_subscribed,
@@ -14819,7 +14950,9 @@ async fn attach_depth_when_available(
         tokio::time::sleep(std::time::Duration::from_secs(attach_retry_secs(
             clock.now(),
             attach_started_ist,
-            contracts.underlyings_without_spot,
+            contracts
+                .underlyings_without_spot
+                .saturating_add(contracts.commodity_underlyings_without_spot),
         )))
         .await;
     }
@@ -15453,6 +15586,11 @@ fn dial_planned_connections(plan: FeedStackPlan, ctx: DialContext<'_>) -> usize 
             // watchdog would redial all sixteen sockets every five minutes
             // from the close until the box stops at 16:30.
             taken.set_frame_silence_gate(FrameSilenceGate::ContinuousSessionIst);
+            if frame_silence_gate_for_connection(endpoint, &planned.guard)
+                == FrameSilenceGate::McxSessionIst
+            {
+                taken.set_frame_silence_gate(FrameSilenceGate::McxSessionIst);
+            }
             // Frame-silence evidence (scope lock 2026-10-10): the fast paths
             // read the process-wide activity register, and act, count or stay
             // off as configured. Depth-200 and order-update ignore sibling
@@ -16294,12 +16432,20 @@ fn close_lane_before_dial(
              seal ring could not take them and they are lost with the process"
         );
     }
-    // The drain's tail.
-    let (close_emitted, close_dropped) = if mid_session_exit::is_mid_session_exit_now() {
-        ingest.seal_complete_buckets_at_mid_session_exit()
-    } else {
-        ingest.seal_open_buckets_at_close()
-    };
+    // The drain's tail (Wave 47 RT3-C2: per-segment exit sealing).
+    let now_ist_secs = chrono::Utc::now().timestamp().saturating_add(i64::from(
+        tickvault_common::constants::IST_UTC_OFFSET_SECONDS,
+    ));
+    let seal_non_mcx = !mid_session_exit::is_mid_session_exit_for_segment_at(
+        now_ist_secs,
+        tickvault_common::constants::EXCHANGE_SEGMENT_NSE_FNO,
+    );
+    let seal_mcx = !mid_session_exit::is_mid_session_exit_for_segment_at(
+        now_ist_secs,
+        tickvault_common::constants::EXCHANGE_SEGMENT_MCX_COMM,
+    );
+    let (close_emitted, close_dropped) =
+        ingest.seal_open_buckets_for_segments(seal_non_mcx, seal_mcx);
     let tail = flush_and_record(ingest, feed_health);
     flush_depth(ingest.depth_sink());
     ingest.close_offload_queues();
@@ -17149,13 +17295,39 @@ pub fn refold_wal_frames(
                 }
                 Ok(ParsedFrame::CasStock(ref cas)) => {
                     out.non_tick = out.non_tick.saturating_add(1);
-                    let _ =
-                        cas::ingest_stock(ingest, cas, *frame_seq, packets, *wal_received_at_nanos);
+                    if cas.exchange_segment_code
+                        != tickvault_common::constants::EXCHANGE_SEGMENT_MCX_COMM
+                    {
+                        let _ = cas::ingest_stock(
+                            ingest,
+                            cas,
+                            *frame_seq,
+                            packets,
+                            *wal_received_at_nanos,
+                        );
+                    }
                 }
                 Ok(ParsedFrame::CasIndex(ref idx)) => {
                     out.non_tick = out.non_tick.saturating_add(1);
-                    let _ =
-                        cas::ingest_index(ingest, idx, *frame_seq, packets, *wal_received_at_nanos);
+                    let seg = match *idx {
+                        tickvault_core::parser::CasIndexPacket::ById {
+                            exchange_segment_code,
+                            ..
+                        }
+                        | tickvault_core::parser::CasIndexPacket::ByName {
+                            exchange_segment_code,
+                            ..
+                        } => exchange_segment_code,
+                    };
+                    if seg != tickvault_common::constants::EXCHANGE_SEGMENT_MCX_COMM {
+                        let _ = cas::ingest_index(
+                            ingest,
+                            idx,
+                            *frame_seq,
+                            packets,
+                            *wal_received_at_nanos,
+                        );
+                    }
                 }
                 Ok(non_tick) => {
                     // Open interest, previous close, disconnect, market status.
@@ -26055,7 +26227,7 @@ mod tests {
             1,
             "set only at the start"
         );
-        assert!(begin.contains("floor_cutoff: cutoff,"));
+        assert!(begin.contains("floor_cutoff: floor,"));
     }
 
     /// The catch-up seal is wired into the drain loop and does not ride the
@@ -32629,9 +32801,9 @@ mod shutdown_before_dial_tests {
     /// both bodies, and in this order in both.
     // `shutdown_top_volume_writer` left the tail on 2026-10-22 (plan item 62).
     const SHUTDOWN_TAIL: [&str; 11] = [
-        "mid_session_exit::is_mid_session_exit_now()",
-        "seal_complete_buckets_at_mid_session_exit()",
-        "seal_open_buckets_at_close()",
+        "mid_session_exit::is_mid_session_exit_for_segment_at(",
+        "EXCHANGE_SEGMENT_MCX_COMM",
+        "seal_open_buckets_for_segments(seal_non_mcx, seal_mcx)",
         "flush_and_record(",
         "flush_depth(ingest.depth_sink())",
         "close_offload_queues()",

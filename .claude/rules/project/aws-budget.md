@@ -40,6 +40,24 @@ paths:
 >
 > **⚠ OPERATOR RULING 2026-07-19 — 30 GB accepted, t4g.medium as-of-now, NEW HARD TARGET < ₹1,000/mo:** verbatim quote + the itemized sub-1K path live in the dedicated "OPERATOR RULING 2026-07-19" section below. The base bill alone (~₹1,077/mo at the ~176-hr auto-schedule basis) EXCEEDS the target — <₹1,000 is UNREACHABLE without at least one operator-gated lever; see the lever table.
 
+## OPERATOR RULING 2026-12-27 — Choice B Full MCX Session (00:35 IST weekday stop) & $80/month hard stop incl. 18% GST (₹7,375/mo @ ₹92.19/USD) (Quote 71)
+
+Owner, 2026-12-27 (verbatim, typos preserved):
+- `"i beleive as of now till this its fine right dude am i right dude tell me dude okay?All 20 Major MCX Futures + All 10 MCX Options (current expiry, ATM ±25)	~1,100 – 1,125	YES — tight fit (~450 spare left for backups; on peak index-strike days backups trim toward 0)	ZERO"`
+- `"ok now make it as max 80 dollar dude per month so can we expeat per motnh incldued gst around 7k inr right dide am i irght rbo tell me dude okay? i believe chocie b final 12.35 am closign roght dude am i right bro tell me dude okay?"`
+- `"see whatver or whichever is recommended do all of tehm everythgn dude okay? btu ensure to ahvieve everyhtign dude okay?"`
+
+Full record and REJECT list: `docs/claude-rules-full/project/daily-universe-scope-expansion-2026-05-27.md` §0 Quote 71 and `docs/claude-rules-full/project/websocket-connection-scope-lock.md` §2026-12-27 (SECOND).
+
+| | Before (Quotes 37 / 66 / 67) | After (Quote 71, 2026-12-27) |
+|---|---|---|
+| Standing monthly stop line (`STANDING_BUDGET_KILL_USD` + native `limit_amount`) | `$54` from 1 January 2027 (Quote 66) | **`$80/mo`**, GST included (`IncludeTax = true`, **`₹7,375/mo` hard stop** @ `₹92.19/USD`) |
+| December 2026 stop line (`DECEMBER_2026_KILL_USD` + native `limit_amount`) | `$66` December 2026 only (Quote 67) | **`$80/mo`** (all lockstep sites aligned to `"80"` / `80.0`; historical October `$185` Quote 45 and November `$140` Quote 59 unchanged) |
+| Weekday EC2 stop schedule | `16:30 IST` (`cron(0 11 ? * MON-FRI *)`, Quote 37) | **`00:35 IST` (`12:35 AM IST` Tue–Sat = `cron(5 19 ? * MON-FRI *)`)**, honoring Quote 31 `drain-hold` (never past `07:30 IST`) |
+| Choice B MCX session window | None (MCX excluded) | **`09:00–23:30 IST` summer (US DST)** / **`09:00–23:55 IST` winter** (`MCX_COMM`, 20 major `FUTCOM` + 10 major `OPTFUT` ATM `±25`, Tier 4); NSE/BSE `[09:00, 15:45)` / `09:15–15:30` UNTOUCHED |
+| Expected monthly bill (estimate, not a guarantee) | `~₹4,600–₹5,810/mo` | **Around `~₹7,000/mo` incl. 18% GST** under Choice B ~16h/weekday runtime on `r8g.large`; the hard ceiling is **`$80` (`₹7,375/mo`)** |
+| Compute / Disk / WebSockets / Alarms / Live orders | `r8g.large` (multi-AZ), `150 GB gp3` (3,000 IOPS / 125 MiB/s), `≤ 5` MainFeed sockets (`25,000` max), `depth_sockets_enabled = false`, `dry_run = true`, `[live_fill] enabled = false` | **UNCHANGED** — `0` extra WebSocket connections, `0` new CloudWatch alarms/metric filters/EMF names/phone pages, `0` live-order flips |
+
 ## OPERATOR RULING 2026-12-24 — December 2026 only: stop at $66 so the last four trading days are recorded; ₹5,000 from January 2027 (Quote 67)
 
 Owner, 2026-12-24: "yes keep it dude atekast starting jan mon th 2027 can ti be alwyas inside with 5k inr that too alwyas after considerg all oru newre requiemenets fucntionlaities scenarios and evryhtign as well dude okay?" Full record and REJECT list: `docs/claude-rules-full/project/daily-universe-scope-expansion-2026-05-27.md` §0 Quote 67.

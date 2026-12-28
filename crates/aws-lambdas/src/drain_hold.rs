@@ -45,7 +45,9 @@ pub const MAX_HOLD_AHEAD_SECS: i64 = 3600;
 
 /// A record written within this long ago means the box was held tonight:
 /// the stop that follows is the expected end of the drain and pages nobody.
-pub const RECENT_HOLD_WINDOW_SECS: i64 = 16 * 3600;
+/// Shrunk from 16h to 8h (Wave 47 RT4-#4) so it spans the `[00:30, 07:30)` IST
+/// overnight drain window (7h) plus margin without bleeding across sessions.
+pub const RECENT_HOLD_WINDOW_SECS: i64 = 8 * 3600;
 
 /// Clock skew allowed on `written_unix` (the app's clock against the
 /// Lambda's). A record stamped this far in the future still counts as
@@ -55,13 +57,20 @@ pub const WRITTEN_CLOCK_SKEW_SECS: i64 = 300;
 /// IST seconds of day from which a hold is ignored (07:30 IST).
 pub const HOLD_IGNORED_FROM_IST_SECS: i64 = 7 * 3600 + 30 * 60;
 
-/// IST seconds of day at which a hold counts again (16:25 IST, five minutes
-/// before the 16:30 daily stop). Derived from the start watchdog's stop
-/// trigger, never a literal: 2026-10-22 (operator Quote 37, plan item 64) the
-/// stop moved 17:30 -> 16:30, and a window still opening at 17:25 would have
-/// let the 16:30 daily stop ignore a fresh hold (Quote 31 REJECT row).
+/// IST seconds of day at which a hold counts again (00:30 IST under Quote 71,
+/// five minutes before the 00:35 daily stop; was 16:25 IST until 2026-12-27).
+/// Derived from the start watchdog's stop trigger, never a literal.
 pub const HOLD_IGNORED_UNTIL_IST_SECS: i64 = crate::start_watchdog::STOP_TRIGGER_IST_SECS_OF_DAY
     - crate::start_watchdog::DAILY_STOP_JITTER_LEAD_SECS;
+
+/// IST seconds of day at which a hold counts on a configured Muhurat date
+/// (`16:25 IST` = `59_100`, five minutes before the `16:30 IST` Muhurat
+/// box-stop floor `MUHURAT_BOX_STOP_NOT_BEFORE_IST_MINUTES`; Wave 47 RT4-#3).
+#[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)] // APPROVED: constant 990 * 60 - 300 = 59_100
+pub const MUHURAT_HOLD_EARLIEST_IST_SECS: u32 =
+    (crate::muhurat_window::MUHURAT_BOX_STOP_NOT_BEFORE_IST_MINUTES as u32) * 60 - 300;
+
+const _: () = assert!(MUHURAT_HOLD_EARLIEST_IST_SECS == 16 * 3_600 + 25 * 60);
 
 const SECS_PER_DAY: i64 = 86_400;
 
@@ -111,15 +120,74 @@ fn ist_seconds_of_day(now_unix: i64) -> i64 {
         .rem_euclid(SECS_PER_DAY)
 }
 
-/// `true` inside [07:30, 16:25) IST, where no hold is honoured.
+/// `true` inside the regular-weekday ignored IST window
+/// `[HOLD_IGNORED_FROM_IST_SECS, HOLD_IGNORED_UNTIL_IST_SECS)` — wrap-aware
+/// when the window crosses IST midnight (under Quote 71: `[07:30, 00:30 D+1)`
+/// IST is ignored; `[00:30, 07:30)` IST is honoured).
+#[cfg(test)]
 fn hold_ignored_at(now_unix: i64) -> bool {
     let tod = ist_seconds_of_day(now_unix);
-    (HOLD_IGNORED_FROM_IST_SECS..HOLD_IGNORED_UNTIL_IST_SECS).contains(&tod)
+    !(HOLD_IGNORED_UNTIL_IST_SECS..HOLD_IGNORED_FROM_IST_SECS).contains(&tod)
 }
 
-/// The verdict for one read of the parameter. `raw` is the parameter value,
-/// `None` when it is missing or could not be read. Pure apart from logging.
-pub fn drain_hold_verdict(raw: Option<&str>, now_unix: i64) -> DrainHold {
+/// `true` inside the ignored IST window `[HOLD_IGNORED_FROM_IST_SECS,
+/// earliest_ist_secs)` — wrap-aware when the window crosses IST midnight
+/// (Wave 47 RT4-#3):
+/// - Regular weekdays (`earliest_ist_secs = 1_800`, `00:30 IST`): ignores
+///   `[07:30, 00:30 D+1)` IST and honours `[00:30, 07:30)` IST.
+/// - Configured Muhurat dates (`earliest_ist_secs = 59_100`, `16:25 IST`):
+///   ignores `[07:30, 16:25)` IST and honours `[16:25, 07:30 D+1)` IST.
+#[must_use]
+pub fn hold_ignored_at_with_earliest(now_unix: i64, earliest_ist_secs: u32) -> bool {
+    let earliest = i64::from(earliest_ist_secs);
+    let tod = ist_seconds_of_day(now_unix);
+    if HOLD_IGNORED_FROM_IST_SECS <= earliest {
+        (HOLD_IGNORED_FROM_IST_SECS..earliest).contains(&tod)
+    } else {
+        !(earliest..HOLD_IGNORED_FROM_IST_SECS).contains(&tod)
+    }
+}
+
+/// Earliest honoured IST second of day for a drain hold at `now_utc` given
+/// `MUHURAT_SESSIONS` (Wave 47 RT4-#3): returns
+/// [`MUHURAT_HOLD_EARLIEST_IST_SECS`] (`16:25 IST`) on a configured Muhurat
+/// date and through `07:30 IST` the following morning (so an overnight Muhurat
+/// drain stays honoured across `00:00..00:30 IST`), and
+/// [`HOLD_IGNORED_UNTIL_IST_SECS`] (`00:30 IST`) on all other days. Pure.
+#[must_use]
+pub fn earliest_ist_secs_for(
+    now_utc: chrono::DateTime<chrono::Utc>,
+    muhurat_sessions: &str,
+) -> u32 {
+    let on_muhurat = crate::muhurat_window::is_muhurat_date_raw(now_utc, muhurat_sessions)
+        || (ist_seconds_of_day(now_utc.timestamp()) < HOLD_IGNORED_FROM_IST_SECS
+            && now_utc
+                .checked_sub_signed(chrono::Duration::days(1))
+                .is_some_and(|prev| {
+                    crate::muhurat_window::is_muhurat_date_raw(prev, muhurat_sessions)
+                }));
+    if on_muhurat {
+        MUHURAT_HOLD_EARLIEST_IST_SECS
+    } else {
+        u32::try_from(HOLD_IGNORED_UNTIL_IST_SECS).unwrap_or(1_800)
+    }
+}
+
+/// The verdict for one read of the parameter using `earliest_ist_secs` as the
+/// opening edge of the honoured IST window (`1_800` = `00:30 IST` on regular
+/// weekdays, `59_100` = `16:25 IST` on configured Muhurat dates). Pure apart
+/// from logging.
+///
+/// Wave 47 RT4-#4: returns [`DrainHold::RecentlyHeld`] ONLY when the hold
+/// actually overlapped the honoured window — either `written_unix` itself fell
+/// inside the honoured window, or a `"holding"` record's `until_unix` reached
+/// past `written_unix` into the honoured window. An early `18:30 IST` release
+/// therefore never silences a broken `00:35` `daily_stop`.
+pub fn drain_hold_verdict_with_earliest(
+    raw: Option<&str>,
+    now_unix: i64,
+    earliest_ist_secs: u32,
+) -> DrainHold {
     let Some(raw) = raw.map(str::trim).filter(|r| !r.is_empty()) else {
         info!("drain hold absent — no hold");
         return DrainHold::None;
@@ -152,10 +220,10 @@ pub fn drain_hold_verdict(raw: Option<&str>, now_unix: i64) -> DrainHold {
                 ahead_secs = ahead,
                 "drain hold expires more than an hour ahead — invalid, not honoured"
             );
-        } else if hold_ignored_at(now_unix) {
+        } else if hold_ignored_at_with_earliest(now_unix, earliest_ist_secs) {
             info!(
                 until_unix = record.until_unix,
-                "drain hold ignored between 07:30 and 16:25 IST"
+                earliest_ist_secs, "drain hold ignored outside honoured IST window"
             );
         } else {
             info!(
@@ -170,7 +238,14 @@ pub fn drain_hold_verdict(raw: Option<&str>, now_unix: i64) -> DrainHold {
     }
 
     let age = now_unix.saturating_sub(record.written_unix);
-    if (-WRITTEN_CLOCK_SKEW_SECS..=RECENT_HOLD_WINDOW_SECS).contains(&age) {
+    let overlapped_honoured_window =
+        !hold_ignored_at_with_earliest(record.written_unix, earliest_ist_secs)
+            || (record.state == "holding"
+                && record.until_unix > record.written_unix
+                && !hold_ignored_at_with_earliest(record.until_unix, earliest_ist_secs));
+    if (-WRITTEN_CLOCK_SKEW_SECS..=RECENT_HOLD_WINDOW_SECS).contains(&age)
+        && overlapped_honoured_window
+    {
         info!(
             written_unix = record.written_unix,
             state = %record.state,
@@ -182,9 +257,17 @@ pub fn drain_hold_verdict(raw: Option<&str>, now_unix: i64) -> DrainHold {
     }
     info!(
         written_unix = record.written_unix,
-        "drain hold is stale — no hold"
+        "drain hold is stale or outside honoured window — no hold"
     );
     DrainHold::None
+}
+
+/// The verdict for one read of the parameter on a regular weekday (`00:30` to
+/// `07:30` IST). `raw` is the parameter value, `None` when it is missing or
+/// could not be read. Pure apart from logging.
+pub fn drain_hold_verdict(raw: Option<&str>, now_unix: i64) -> DrainHold {
+    let earliest = u32::try_from(HOLD_IGNORED_UNTIL_IST_SECS).unwrap_or(1_800);
+    drain_hold_verdict_with_earliest(raw, now_unix, earliest)
 }
 
 #[cfg(test)]
@@ -240,9 +323,9 @@ mod tests {
         assert!(!DrainHold::Active { until_unix: 2_000 }.silences_stop_of(Some(0)));
     }
 
-    /// Tuesday 2026-10-20 19:00 IST: inside the honoured evening.
+    /// Wednesday 2026-10-21 01:30 IST: inside the honoured overnight drain window [00:30, 07:30).
     fn evening() -> i64 {
-        ist_unix(2026, 10, 20, 19, 0, 0)
+        ist_unix(2026, 10, 21, 1, 30, 0)
     }
 
     #[test]
@@ -279,20 +362,44 @@ mod tests {
     }
 
     #[test]
-    fn the_ignored_window_boundaries_are_0730_and_1625_ist() {
-        // 2026-10-22 (plan item 64): the hold counts from 16:25, five minutes
-        // before the 16:30 daily stop (was 17:25).
-        assert_eq!(HOLD_IGNORED_UNTIL_IST_SECS, 16 * 3600 + 25 * 60);
+    fn the_ignored_window_boundaries_are_0730_and_0030_ist() {
+        // 2026-12-27 (Quote 71, MCX Choice B): the hold counts from 00:30 IST,
+        // five minutes before the 00:35 daily stop, until 07:30 IST; ignored
+        // across [07:30, 00:30 D+1) wrapping midnight IST.
+        // Wave 47 RT4-#4: non-active holds return RecentlyHeld ONLY if the
+        // hold overlapped `[00:30, 07:30)` IST, never otherwise.
+        assert_eq!(HOLD_IGNORED_UNTIL_IST_SECS, 30 * 60);
         let at = |h, m, s| ist_unix(2026, 10, 21, h, m, s);
-        for (now, active) in [
-            (at(7, 29, 59), true),
-            (at(7, 30, 0), false),
-            (at(12, 0, 0), false),
-            (at(16, 24, 59), false),
-            (at(16, 25, 0), true),
-            (at(16, 30, 0), true),
-            (at(23, 59, 59), true),
-            (at(0, 0, 0), true),
+        for (now, active, expect_recent, label) in [
+            (at(23, 55, 0), false, false, "23:55 IST (MCX runtime)"),
+            (at(0, 0, 0), false, false, "00:00 IST"),
+            (at(0, 5, 0), false, false, "00:05 IST (before 00:30)"),
+            (
+                at(0, 29, 59),
+                false,
+                true,
+                "00:29:59 IST (until 00:39:59 overlaps honoured window)",
+            ),
+            (
+                at(0, 30, 0),
+                true,
+                false,
+                "00:30:00 IST (jitter lead opens)",
+            ),
+            (at(0, 35, 0), true, false, "00:35:00 IST (daily_stop)"),
+            (at(1, 30, 0), true, false, "01:30:00 IST"),
+            (at(7, 29, 0), true, false, "07:29:00 IST"),
+            (at(7, 29, 59), true, false, "07:29:59 IST"),
+            (
+                at(7, 30, 0),
+                false,
+                true,
+                "07:30:00 IST (ceiling; written 07:29 overlapped)",
+            ),
+            (at(7, 31, 0), false, false, "07:31:00 IST (past ceiling)"),
+            (at(8, 30, 0), false, false, "08:30:00 IST (morning start)"),
+            (at(12, 0, 0), false, false, "12:00:00 IST"),
+            (at(16, 30, 0), false, false, "16:30:00 IST (old stop)"),
         ] {
             let raw = record("holding", now + 600, now - 60);
             let verdict = drain_hold_verdict(Some(&raw), now);
@@ -302,10 +409,12 @@ mod tests {
                     DrainHold::Active {
                         until_unix: now + 600
                     },
-                    "at {now}"
+                    "{label}"
                 );
+            } else if expect_recent {
+                assert!(is_recent(verdict), "{label}: got {verdict:?}");
             } else {
-                assert!(is_recent(verdict), "at {now}");
+                assert_eq!(verdict, DrainHold::None, "{label}: got {verdict:?}");
             }
         }
     }
@@ -318,11 +427,13 @@ mod tests {
     }
 
     #[test]
-    fn recently_held_ends_sixteen_hours_after_the_write() {
-        let now = evening();
-        let raw = record("released", now - 100, now - RECENT_HOLD_WINDOW_SECS);
+    fn recently_held_ends_eight_hours_after_the_write() {
+        assert_eq!(RECENT_HOLD_WINDOW_SECS, 8 * 3600);
+        // 08:45 IST -> 8h earlier is 00:45 IST (inside [00:30, 07:30) IST).
+        let now = ist_unix(2026, 10, 21, 8, 45, 0);
+        let raw = record("released", 0, now - RECENT_HOLD_WINDOW_SECS);
         assert!(is_recent(drain_hold_verdict(Some(&raw), now)));
-        let raw = record("released", now - 100, now - RECENT_HOLD_WINDOW_SECS - 1);
+        let raw = record("released", 0, now - RECENT_HOLD_WINDOW_SECS - 1);
         assert_eq!(drain_hold_verdict(Some(&raw), now), DrainHold::None);
     }
 
@@ -396,36 +507,180 @@ mod tests {
 
     /// Exhaustive sweep over every minute of one IST day, with holds of
     /// several lengths: the verdict is Active exactly when the hold is in
-    /// (0, 3600] seconds ahead and the minute is outside [07:30, 16:25), and
-    /// an Active verdict is never returned from 07:30 IST onward, so no hold
-    /// keeps the box past 07:30 the next morning.
+    /// (0, 3600] seconds ahead and the minute is inside [00:30, 07:30) IST
+    /// (outside the wrap-around ignored window [07:30, 00:30 D+1)), and
+    /// RecentlyHeld otherwise iff the hold overlapped `[00:30, 07:30)` IST.
     #[test]
     fn every_minute_of_a_day_obeys_the_bounds() {
         let midnight = ist_unix(2026, 10, 21, 0, 0, 0);
         for minute in 0..(24 * 60) {
             let now = midnight + minute * 60;
-            let ignored = (7 * 60 + 30..16 * 60 + 25).contains(&minute);
+            let honoured = (30..7 * 60 + 30).contains(&minute);
             for ahead in [-60, 0, 1, 600, 3600, 3601, 7200] {
-                let raw = record("holding", now + ahead, now - 120);
+                let written = now - 120;
+                let until = now + ahead;
+                let raw = record("holding", until, written);
                 let verdict = drain_hold_verdict(Some(&raw), now);
-                let expect_active = !ignored && (1..=MAX_HOLD_AHEAD_SECS).contains(&ahead);
+                let expect_active = honoured && (1..=MAX_HOLD_AHEAD_SECS).contains(&ahead);
+                let expect_recent =
+                    !hold_ignored_at(written) || (until > written && !hold_ignored_at(until));
                 if expect_active {
                     assert_eq!(
                         verdict,
-                        DrainHold::Active {
-                            until_unix: now + ahead
-                        }
+                        DrainHold::Active { until_unix: until },
+                        "minute {minute} ahead {ahead}"
                     );
-                } else {
+                } else if expect_recent {
                     assert_eq!(
                         verdict,
                         DrainHold::RecentlyHeld {
-                            written_unix: now - 120
+                            written_unix: written
                         },
                         "minute {minute} ahead {ahead}"
                     );
+                } else {
+                    assert_eq!(verdict, DrainHold::None, "minute {minute} ahead {ahead}");
                 }
             }
         }
+    }
+
+    /// Wave 47 RT4-#3: `hold_ignored_at_with_earliest` honours `[16:25, 07:30)`
+    /// IST on Muhurat dates and `[00:30, 07:30)` IST on regular weekdays.
+    #[test]
+    fn test_hold_ignored_at_with_earliest_honours_muhurat_and_regular_windows() {
+        let at = |h, m, s| ist_unix(2026, 11, 8, h, m, s);
+        let regular = u32::try_from(HOLD_IGNORED_UNTIL_IST_SECS).expect("fits u32");
+        assert_eq!(regular, 1_800);
+        assert_eq!(MUHURAT_HOLD_EARLIEST_IST_SECS, 59_100);
+
+        // Muhurat earliest (16:25 IST): ignored in [07:30, 16:25), honoured in [16:25, 07:30).
+        assert!(hold_ignored_at_with_earliest(
+            at(7, 30, 0),
+            MUHURAT_HOLD_EARLIEST_IST_SECS
+        ));
+        assert!(hold_ignored_at_with_earliest(
+            at(14, 30, 0),
+            MUHURAT_HOLD_EARLIEST_IST_SECS
+        ));
+        assert!(hold_ignored_at_with_earliest(
+            at(16, 24, 59),
+            MUHURAT_HOLD_EARLIEST_IST_SECS
+        ));
+        assert!(!hold_ignored_at_with_earliest(
+            at(16, 25, 0),
+            MUHURAT_HOLD_EARLIEST_IST_SECS
+        ));
+        assert!(!hold_ignored_at_with_earliest(
+            at(16, 45, 0),
+            MUHURAT_HOLD_EARLIEST_IST_SECS
+        ));
+        assert!(!hold_ignored_at_with_earliest(
+            at(0, 15, 0),
+            MUHURAT_HOLD_EARLIEST_IST_SECS
+        ));
+        assert!(!hold_ignored_at_with_earliest(
+            at(7, 29, 59),
+            MUHURAT_HOLD_EARLIEST_IST_SECS
+        ));
+
+        // Regular earliest (00:30 IST): ignored in [07:30, 00:30), honoured in [00:30, 07:30).
+        assert!(hold_ignored_at_with_earliest(at(16, 45, 0), regular));
+        assert!(hold_ignored_at_with_earliest(at(0, 29, 59), regular));
+        assert!(!hold_ignored_at_with_earliest(at(0, 30, 0), regular));
+        assert!(!hold_ignored_at_with_earliest(at(7, 29, 59), regular));
+        assert!(hold_ignored_at_with_earliest(at(7, 30, 0), regular));
+    }
+
+    /// Wave 47 RT4-#3 & RT4-#4: Muhurat evening holds at `16:45 IST` are
+    /// Active under `MUHURAT_HOLD_EARLIEST_IST_SECS`, while an early `18:30 IST`
+    /// released hold on a regular weekday returns `DrainHold::None` at `00:50 IST`
+    /// so it NEVER silences a broken `00:35` `daily_stop`.
+    #[test]
+    fn test_drain_hold_verdict_with_earliest_supports_muhurat_and_blocks_early_release_silencing() {
+        // 1. Muhurat day 2026-11-08 at 16:45 IST (5 min past 16:40 box_stop):
+        let muhurat_now = ist_unix(2026, 11, 8, 16, 45, 0);
+        let muhurat_hold = record("holding", muhurat_now + 600, muhurat_now - 60);
+        assert_eq!(
+            drain_hold_verdict_with_earliest(
+                Some(&muhurat_hold),
+                muhurat_now,
+                MUHURAT_HOLD_EARLIEST_IST_SECS,
+            ),
+            DrainHold::Active {
+                until_unix: muhurat_now + 600
+            }
+        );
+
+        // 2. Regular weekday: early 18:30 IST release MUST NOT return RecentlyHeld
+        //    at 00:50 IST D+1 (even though 6h20m < 8h RECENT_HOLD_WINDOW_SECS)!
+        let release_1830 = ist_unix(2026, 10, 21, 18, 30, 0);
+        let stop_check_0050 = ist_unix(2026, 10, 22, 0, 50, 0);
+        let early_release = record("released", 0, release_1830);
+        let regular = u32::try_from(HOLD_IGNORED_UNTIL_IST_SECS).expect("fits u32");
+        assert_eq!(
+            drain_hold_verdict_with_earliest(Some(&early_release), stop_check_0050, regular),
+            DrainHold::None,
+            "an 18:30 IST release never overlapped [00:30, 07:30) and must not silence 00:50 stop_check"
+        );
+
+        // 3. A hold written at 00:25 IST expiring at 00:45 IST DID overlap [00:30, 07:30),
+        //    so at 00:50 IST (after expiry) it legitimately returns RecentlyHeld.
+        let written_0025 = ist_unix(2026, 10, 22, 0, 25, 0);
+        let until_0045 = ist_unix(2026, 10, 22, 0, 45, 0);
+        let overlapping_hold = record("holding", until_0045, written_0025);
+        assert_eq!(
+            drain_hold_verdict_with_earliest(Some(&overlapping_hold), stop_check_0050, regular),
+            DrainHold::RecentlyHeld {
+                written_unix: written_0025
+            }
+        );
+
+        // 4. A hold written at 00:10 IST expiring at 00:25 IST never reached 00:30 -> None.
+        let written_0010 = ist_unix(2026, 10, 22, 0, 10, 0);
+        let until_0025 = ist_unix(2026, 10, 22, 0, 25, 0);
+        let non_overlapping_hold = record("holding", until_0025, written_0010);
+        assert_eq!(
+            drain_hold_verdict_with_earliest(Some(&non_overlapping_hold), stop_check_0050, regular),
+            DrainHold::None
+        );
+    }
+
+    #[test]
+    fn test_earliest_ist_secs_for_selects_muhurat_or_regular_window() {
+        let muhurat_raw = "2026-11-08@14:05-15:40";
+        let utc_at = |y, mo, d, h, mi| {
+            chrono::Utc
+                .with_ymd_and_hms(y, mo, d, h, mi, 0)
+                .single()
+                .expect("valid utc")
+        };
+        let regular = u32::try_from(HOLD_IGNORED_UNTIL_IST_SECS).expect("fits u32");
+
+        // Sunday 2026-11-08 16:45 IST (11:15 UTC): Muhurat date -> 16:25 IST.
+        assert_eq!(
+            earliest_ist_secs_for(utc_at(2026, 11, 8, 11, 15), muhurat_raw),
+            MUHURAT_HOLD_EARLIEST_IST_SECS
+        );
+        // Monday 2026-11-09 00:10 IST (2026-11-08 18:40 UTC): overnight Muhurat drain -> 16:25 IST.
+        assert_eq!(
+            earliest_ist_secs_for(utc_at(2026, 11, 8, 18, 40), muhurat_raw),
+            MUHURAT_HOLD_EARLIEST_IST_SECS
+        );
+        // Monday 2026-11-09 07:30 IST (02:00 UTC): past ceiling -> regular 00:30 IST.
+        assert_eq!(
+            earliest_ist_secs_for(utc_at(2026, 11, 9, 2, 0), muhurat_raw),
+            regular
+        );
+        // Monday 2026-11-09 16:45 IST (11:15 UTC): regular weekday -> 00:30 IST.
+        assert_eq!(
+            earliest_ist_secs_for(utc_at(2026, 11, 9, 11, 15), muhurat_raw),
+            regular
+        );
+        // Empty schedule -> regular 00:30 IST.
+        assert_eq!(
+            earliest_ist_secs_for(utc_at(2026, 11, 8, 11, 15), ""),
+            regular
+        );
     }
 }

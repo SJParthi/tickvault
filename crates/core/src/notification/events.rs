@@ -2606,7 +2606,7 @@ impl NotificationEvent {
             Self::ShutdownInitiated { class } => match class {
                 // One quiet line each (2026-07-15): a scheduled/operator
                 // stop is routine, never an incident.
-                ShutdownClass::ScheduledStop => "\u{1f6d1} Scheduled stop — daily 4:30 PM IST \
+                ShutdownClass::ScheduledStop => "\u{1f6d1} Scheduled stop — daily 12:35 AM IST \
                                                  window (or holiday). Back at next start."
                     .to_string(),
                 ShutdownClass::OperatorStop => "\u{1f6d1} Stopped by operator.".to_string(),
@@ -2614,7 +2614,7 @@ impl NotificationEvent {
                                                         update — no action needed."
                     .to_string(),
                 ShutdownClass::ExternalStop => "<b>Unexpected stop</b> — outside the daily \
-                                                4:30 PM IST window. If you didn't do this, \
+                                                12:35 AM IST window. If you didn't do this, \
                                                 check the box (deploy / budget stop / manual)."
                     .to_string(),
             },
@@ -4254,7 +4254,7 @@ mod tests {
         };
         let msg = event.to_message();
         assert!(msg.contains("Scheduled stop"), "{msg}");
-        assert!(msg.contains("4:30 PM IST"), "{msg}");
+        assert!(msg.contains("12:35 AM IST"), "{msg}");
         assert!(msg.contains("Back at next start"), "{msg}");
         assert_eq!(msg.lines().count(), 1, "one-line body: {msg}");
         assert!(
@@ -4294,7 +4294,7 @@ mod tests {
         };
         let msg = event.to_message();
         assert!(msg.contains("<b>Unexpected stop</b>"), "{msg}");
-        assert!(msg.contains("4:30 PM IST"), "{msg}");
+        assert!(msg.contains("12:35 AM IST"), "{msg}");
         assert!(
             msg.contains("deploy / budget stop / manual"),
             "the body must name the likely external causes: {msg}"

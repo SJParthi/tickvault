@@ -36,16 +36,21 @@ use arc_swap::ArcSwapOption;
 use chrono::NaiveDate;
 use tracing::{info, warn};
 
-use tickvault_common::constants::IST_UTC_OFFSET_SECONDS;
+use tickvault_common::constants::{
+    CSV_EXCHANGE_MCX, IST_UTC_OFFSET_SECONDS, is_mcx_major_future_underlying,
+    is_mcx_major_option_underlying,
+};
 use tickvault_common::contract_clock::{
     CloseRefusal, ContractClock, DerivativeKind, SessionKind, TimeLeft, ist_midnight_secs,
 };
+use tickvault_common::session_window::mcx_close_secs_of_day_ist;
 use tickvault_common::types::ExchangeSegment;
+use tickvault_core::instrument::master_csv::InstrumentClass;
 use tickvault_core::websocket::pool_supervisor::SubscribeInstrument;
 
 use crate::contract_underlying_map::ContractKey;
 use crate::dhan_contract_universe::ContractRow;
-use crate::expiry_scope_check::artifact_option_segment;
+use crate::expiry_scope_check::artifact_derivative_segment;
 
 const SECS_PER_DAY: i64 = 86_400;
 
@@ -146,21 +151,72 @@ fn merge_clock(
     }
 }
 
-/// The kind of an option class of the contract file, or `None` for anything
-/// else. Pure, O(1).
+/// The kind of a derivative class of the contract file, or `None` for anything
+/// else (`OPTIDX`/`FUTIDX` → `Index`, `OPTSTK`/`FUTSTK`/`FUTCOM`/`OPTFUT` →
+/// `Stock`). Pure, O(1).
 #[must_use]
 pub fn kind_of_class(class: &str) -> Option<DerivativeKind> {
-    match class {
-        "OPTIDX" | "FUTIDX" => Some(DerivativeKind::Index),
-        "OPTSTK" | "FUTSTK" => Some(DerivativeKind::Stock),
-        _ => None,
+    match InstrumentClass::from_master_field(class) {
+        InstrumentClass::IndexOption | InstrumentClass::IndexFuture => Some(DerivativeKind::Index),
+        InstrumentClass::StockOption
+        | InstrumentClass::StockFuture
+        | InstrumentClass::CommodityFuture
+        | InstrumentClass::CommodityOption => Some(DerivativeKind::Stock),
+        InstrumentClass::Index | InstrumentClass::Equity | InstrumentClass::Other => None,
     }
 }
 
-/// One contract-file row's clock on `day_ymd`. Covers NSE F&O rows (options
-/// and futures) and BSE SENSEX `FUTIDX` (SEBI-harmonized exchange close);
-/// every other BSE row (`BANKEX`, `OPTIDX`, `OPTSTK`, `FUTSTK`) and other
-/// exchanges return `VenueNotCovered`. Pure, O(1).
+fn mcx_clock_of_row(
+    row: &ContractRow,
+    class: InstrumentClass,
+    day_ymd: u32,
+    session: SessionKind,
+) -> Result<ContractClock, CloseRefusal> {
+    let trimmed = row.u.trim();
+    let authorized = !row.u.chars().any(char::is_control)
+        && match class {
+            InstrumentClass::CommodityFuture => is_mcx_major_future_underlying(trimmed),
+            InstrumentClass::CommodityOption => is_mcx_major_option_underlying(trimmed),
+            InstrumentClass::Index
+            | InstrumentClass::Equity
+            | InstrumentClass::IndexFuture
+            | InstrumentClass::StockFuture
+            | InstrumentClass::IndexOption
+            | InstrumentClass::StockOption
+            | InstrumentClass::Other => false,
+        };
+    if !authorized {
+        return Err(CloseRefusal::VenueNotCovered);
+    }
+    let expiry_midnight = ist_midnight_secs(row.e)?;
+    let today_midnight = ist_midnight_secs(day_ymd)?;
+    if day_ymd > row.e {
+        return Err(CloseRefusal::Expired);
+    }
+    match session {
+        SessionKind::Regular => {}
+        SessionKind::Special => return Err(CloseRefusal::SpecialSession),
+        SessionKind::Unknown => return Err(CloseRefusal::CalendarUnknown),
+    }
+    let today_date = date_of(day_ymd).ok_or(CloseRefusal::BadDate)?;
+    let expiry_date = date_of(row.e).ok_or(CloseRefusal::BadDate)?;
+    let close_today = mcx_close_secs_of_day_ist(today_date);
+    let close_expiry = mcx_close_secs_of_day_ist(expiry_date);
+    Ok(ContractClock {
+        kind: DerivativeKind::Stock,
+        expires_today: day_ymd == row.e,
+        close_today_ist_secs: today_midnight.saturating_add(i64::from(close_today)),
+        expiry_close_ist_secs: expiry_midnight.saturating_add(i64::from(close_expiry)),
+    })
+}
+
+/// One contract-file row's clock on `day_ymd`. Covers:
+/// - NSE F&O rows (`OPTIDX`/`OPTSTK`/`FUTIDX`/`FUTSTK`: `15:30` expiring index / `15:45` regular),
+/// - BSE SENSEX `FUTIDX` (SEBI-harmonized exchange close),
+/// - Authorized MCX Choice B derivatives (`FUTCOM` major 20, `OPTFUT` major 10:
+///   `23:30` US-DST summer / `23:55` winter IST via `mcx_close_secs_of_day_ist`).
+/// Every other BSE row (`BANKEX`, `OPTIDX`, `OPTSTK`, `FUTSTK`), unauthorized
+/// MCX commodity, and unsupported exchange returns `VenueNotCovered`. Pure, O(1).
 ///
 /// # Errors
 /// As [`ContractClock::stamp`], plus `VenueNotCovered` and `KindUnknown`.
@@ -169,8 +225,16 @@ pub fn clock_of_row(
     day_ymd: u32,
     session: SessionKind,
 ) -> Result<ContractClock, CloseRefusal> {
-    let covered =
-        row.x == "NSE" || (row.x == "BSE" && row.c == "FUTIDX" && row.u.trim() == "SENSEX");
+    let class = InstrumentClass::from_master_field(&row.c);
+    if row.x == CSV_EXCHANGE_MCX {
+        return mcx_clock_of_row(row, class, day_ymd, session);
+    }
+    let covered = (row.x == "NSE"
+        && !matches!(
+            class,
+            InstrumentClass::CommodityFuture | InstrumentClass::CommodityOption
+        ))
+        || (row.x == "BSE" && class == InstrumentClass::IndexFuture && row.u.trim() == "SENSEX");
     if !covered {
         return Err(CloseRefusal::VenueNotCovered);
     }
@@ -204,23 +268,26 @@ fn rows_print_iter<'a>(rows: impl ExactSizeIterator<Item = &'a ContractRow>) -> 
     (len, sum)
 }
 
-/// Whether `row` is a derivative row (`OPTIDX`/`OPTSTK`/`FUTIDX`/`FUTSTK`)
-/// with a non-zero security id on an exchange tracked by the clock book
-/// (`NSE` / `BSE`). Pure, O(1).
+/// Whether `row` is a derivative row (`OPTIDX`/`OPTSTK`/`FUTIDX`/`FUTSTK` on
+/// `NSE`/`BSE`, or `FUTCOM`/`OPTFUT` on `MCX`) with a non-zero security id.
+/// Pure, O(1).
 fn is_clock_derivative_row(row: &ContractRow) -> bool {
-    row.i != 0 && kind_of_class(&row.c).is_some() && artifact_option_segment(&row.x).is_some()
+    row.i != 0 && artifact_derivative_segment(&row.x, &row.c).is_some()
 }
 
 /// Builds the per-`(security_id, segment)` closing-time map for `day_ymd`
-/// from raw derivative rows (`OPTIDX`/`OPTSTK`/`FUTIDX`/`FUTSTK`, `i != 0`).
+/// from raw derivative rows (`OPTIDX`/`OPTSTK`/`FUTIDX`/`FUTSTK` on `NSE`/`BSE`,
+/// `FUTCOM`/`OPTFUT` on `MCX`, `i != 0`).
 ///
 /// Expired or zero-expiry rows (`e == 0 || e < day_ymd`) are classified as
 /// inactive BEFORE venue coverage is consulted, so an expired unauthorized
 /// row (such as an expired BSE `OPTIDX` sharing an id with a live BSE SENSEX
-/// `FUTIDX`) is strictly superseded by any live row (`e >= day_ymd`).
-/// Disagreeing live rows — different close times, different `(kind, expiry)`,
-/// or a live unauthorized row colliding with a live covered row — collapse
-/// order-independently to [`ClockUnknown::Ambiguous`]. Pure, O(rows).
+/// `FUTIDX`, or an expired unauthorized MCX row sharing an id with a live
+/// authorized MCX contract) is strictly superseded by any live row
+/// (`e >= day_ymd`). Disagreeing live rows — different close times, different
+/// `(class, expiry, underlying)`, or a live unauthorized row colliding with a
+/// live covered row — collapse order-independently to
+/// [`ClockUnknown::Ambiguous`]. Pure, O(rows).
 #[must_use]
 pub(crate) fn build_clock_map<'a>(
     rows: impl Iterator<Item = &'a ContractRow>,
@@ -228,32 +295,30 @@ pub(crate) fn build_clock_map<'a>(
     session: SessionKind,
 ) -> HashMap<ContractKey, Result<ContractClock, ClockUnknown>, ahash::RandomState> {
     #[derive(Clone, Copy)]
-    struct Entry {
+    struct Entry<'a> {
         live: bool,
-        identity: Option<(DerivativeKind, u32)>,
+        identity: Option<(InstrumentClass, u32, &'a str)>,
         outcome: Result<ContractClock, ClockUnknown>,
     }
 
     let (lower, _) = rows.size_hint();
-    let mut entries: HashMap<ContractKey, Entry, ahash::RandomState> =
+    let mut entries: HashMap<ContractKey, Entry<'a>, ahash::RandomState> =
         HashMap::with_capacity_and_hasher(lower, ahash::RandomState::default());
     for row in rows {
         if row.i == 0 {
             continue;
         }
-        let Some(kind) = kind_of_class(&row.c) else {
+        let Some(segment) = artifact_derivative_segment(&row.x, &row.c) else {
             continue;
         };
-        let Some(segment) = artifact_option_segment(&row.x) else {
-            continue;
-        };
+        let class = InstrumentClass::from_master_field(&row.c);
         // Check expired / zero-expiry BEFORE venue coverage so an expired
         // unauthorized row never poisons a live contract sharing the key.
         let live = row.e != 0 && row.e >= day_ymd;
         let outcome = clock_of_row(row, day_ymd, session).map_err(ClockUnknown::Refused);
         let next = Entry {
             live,
-            identity: Some((kind, row.e)),
+            identity: Some((class, row.e, row.u.trim())),
             outcome,
         };
         entries

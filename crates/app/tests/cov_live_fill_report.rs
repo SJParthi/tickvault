@@ -149,22 +149,25 @@ fn test_in_session_boundaries() {
 #[test]
 fn test_attempt_fits_outside_session_edges() {
     let t = REPORT_ATTEMPT_TIMEOUT_SECS as u32;
-    // Ends exactly at 09:00 fits; one second later does not.
+    // Early morning before the 00:30 IST stop window: must end 60 s (margin)
+    // before STOP_START (00:30).
     assert!(attempt_fits_outside_session(0));
-    assert!(attempt_fits_outside_session(SESSION_OPEN - t));
-    assert!(!attempt_fits_outside_session(SESSION_OPEN - t + 1));
-    // Inside the session never fits.
-    assert!(!attempt_fits_outside_session(SESSION_OPEN));
-    assert!(!attempt_fits_outside_session(SESSION_END - 1));
-    // After the session: must end 60 s (margin) before the stop window.
-    assert!(attempt_fits_outside_session(SESSION_END));
-    let last_fit = STOP_START - t - 60 - 1;
-    assert!(attempt_fits_outside_session(last_fit));
-    assert!(!attempt_fits_outside_session(last_fit + 1));
-    // Inside the stop window never fits; at its end it fits again.
+    let last_fit_before_stop = STOP_START - t - 60 - 1;
+    assert!(attempt_fits_outside_session(last_fit_before_stop));
+    assert!(!attempt_fits_outside_session(last_fit_before_stop + 1));
+    // Inside the stop window [00:30, 00:50) never fits; at its end it fits again.
     assert!(!attempt_fits_outside_session(STOP_START));
     assert!(!attempt_fits_outside_session(STOP_END - 1));
     assert!(attempt_fits_outside_session(STOP_END));
+    // Pre-market ends exactly at 09:00 fits; one second later does not.
+    assert!(attempt_fits_outside_session(SESSION_OPEN - t));
+    assert!(!attempt_fits_outside_session(SESSION_OPEN - t + 1));
+    // Inside the NSE session [09:00, 15:45) never fits.
+    assert!(!attempt_fits_outside_session(SESSION_OPEN));
+    assert!(!attempt_fits_outside_session(SESSION_END - 1));
+    // After the NSE session: all evening seconds up to 23:59:59 finish well
+    // before next day's 00:30 IST stop window (24:30 session-secs = 88,200).
+    assert!(attempt_fits_outside_session(SESSION_END));
     assert!(attempt_fits_outside_session(86_399));
     // Every planned attempt fits.
     for a in REPORT_ATTEMPT_SECS {
@@ -176,26 +179,21 @@ fn test_attempt_fits_outside_session_edges() {
 #[test]
 fn test_today_step_table() {
     let [a0, a1, a2] = REPORT_ATTEMPT_SECS;
-    let t = REPORT_ATTEMPT_TIMEOUT_SECS as u32;
-    let last_fit = STOP_START - t - 60 - 1;
     let cases: &[StepCase] = &[
         (0, None, Some((0, a0, false))),
         (a0, None, Some((0, 0, false))),
         (a0, Some(0), Some((1, a1 - a0, false))),
         (a1, Some(1), Some((2, a2 - a1, true))),
         (a2, None, Some((2, 0, true))),
-        // After the last slot with none run: one final attempt at once.
+        // After the last slot with none run: one final attempt at once
+        // (under Quote 71 the stop window moved to 00:30-00:50 IST next day,
+        // so evening times after a2 through 23:59:59 all fit).
         (a2 + 1, None, Some((2, 0, true))),
-        (last_fit, None, Some((2, 0, true))),
-        // ...but not once it no longer fits before the stop window.
-        (last_fit + 1, None, None),
-        (STOP_START, None, None),
-        // After the stop window (now > last slot, fits) -> final try.
-        (STOP_END, None, Some((2, 0, true))),
+        (86_399, None, Some((2, 0, true))),
         // An attempt already ran today: no extra final try.
         (a2 + 1, Some(0), None),
         (a2 + 1, Some(2), None),
-        (STOP_END, Some(1), None),
+        (86_399, Some(1), None),
     ];
     for &(now, done, want) in cases {
         assert_eq!(today_step(now, done), want, "now={now} done={done:?}");
@@ -204,15 +202,23 @@ fn test_today_step_table() {
 
 #[test]
 fn test_wake_after_stop_window_table() {
+    let t = REPORT_ATTEMPT_TIMEOUT_SECS as u32;
+    let first_blocked = STOP_START - t - 60;
     let cases: &[(u32, bool, Option<u64>)] = &[
-        (SESSION_END, true, Some(u64::from(STOP_END - SESSION_END))),
-        (SESSION_END - 1, true, None),
+        (0, true, None),
+        (first_blocked - 1, true, None),
+        (
+            first_blocked,
+            true,
+            Some(u64::from(STOP_END - first_blocked)),
+        ),
         (STOP_START, true, Some(u64::from(STOP_END - STOP_START))),
         (STOP_END - 1, true, Some(1)),
         (STOP_END, true, None),
+        (SESSION_END - 1, true, None),
+        (SESSION_END, true, None),
         (86_399, true, None),
-        (0, true, None),
-        (SESSION_END, false, None),
+        (first_blocked, false, None),
         (STOP_START, false, None),
     ];
     for &(now, owed, want) in cases {
@@ -232,9 +238,9 @@ proptest! {
         if fits {
             let start = u64::from(sod);
             let end = start + REPORT_ATTEMPT_TIMEOUT_SECS;
-            // Never overlaps [09:00, 15:40).
+            // Never overlaps [09:00, 15:45).
             prop_assert!(end <= u64::from(SESSION_OPEN) || start >= u64::from(SESSION_END));
-            // Never overlaps [stop start, stop end).
+            // Never overlaps [stop start, stop end) on today or session-extended next day.
             prop_assert!(
                 end < u64::from(STOP_START) || start >= u64::from(STOP_END),
                 "sod {} overlaps the stop window", sod
@@ -267,7 +273,7 @@ proptest! {
                 prop_assert_eq!(u64::from(sod) + secs, u64::from(STOP_END));
                 prop_assert!(attempt_fits_outside_session(STOP_END));
             }
-            None => prop_assert!(!(SESSION_END..STOP_END).contains(&sod)),
+            None => prop_assert!(attempt_fits_outside_session(sod) || sod >= STOP_END),
         }
         prop_assert_eq!(wake_after_stop_window(sod, false), None);
     }

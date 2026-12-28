@@ -362,7 +362,7 @@ jobs:
           # at 08:30 IST = 03:00 UTC (crates/aws-lambdas/src/owner_stop.rs).
           aws ssm put-parameter --region "$AWS_REGION" --name /tickvault-guard/prod/owner-stop-day --type String --overwrite --value "$(date -u -d '-3 hours' +%F)" >/dev/null || NOTED=no
           aws ec2 wait instance-stopped --region "$AWS_REGION" --instance-ids "$IID"; echo "Stopped $IID."
-          [ "$NOTED" = yes ] || { echo "::error::the server is stopped, but the stopped-by-owner note was not stored: a helper may start it again before 16:30 IST."; exit 1; }
+          [ "$NOTED" = yes ] || { echo "::error::the server is stopped, but the stopped-by-owner note was not stored: a helper may start it again before 00:35 IST."; exit 1; }
 
       - name: reboot
         if: github.event.inputs.action == 'reboot'

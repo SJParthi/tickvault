@@ -1960,11 +1960,61 @@ fn line_is_positively_out_of_window(line: &[u8], is_arrival_clock: bool) -> bool
     // B1 review 5: the replay had its own copy of that per-date lookup; it is
     // gone, so the writers and the replay share one definition. Pinned by
     // `crates/storage/tests/muhurat_spill_replay_window.rs`.
+    // Wave 47 (Quote 71): `MCX_COMM` ILP lines persist through Choice B
+    // [09:00, 23:34) summer / [09:00, 23:59) winter IST; all NSE/BSE and
+    // untagged lines strictly retain the NSE/BSE exchange/arrival + Muhurat
+    // window predicates. O(tags), zero allocation.
+    let seg_code = ilp_line_segment_code(trimmed);
+    if seg_code == tickvault_common::constants::EXCHANGE_SEGMENT_MCX_COMM {
+        return !tickvault_common::session_window::nanos_in_session_window_for_segment(
+            nanos, seg_code,
+        );
+    }
     if is_arrival_clock {
         !tickvault_common::session_window::arrival_row_is_in_an_open_window(nanos)
     } else {
         !tickvault_common::session_window::row_is_in_an_open_window(nanos)
     }
+}
+
+/// Extracts the Dhan wire segment code from an ILP line's `segment=<SEG>` tag
+/// (before the first unescaped space), splitting tags only on unescaped `,` so
+/// escaped commas (e.g. `foo=a\,segment=MCX_COMM`) cannot spoof
+/// `segment=MCX_COMM`. Returns `u8::MAX` (fail-closed to non-MCX `[09:00, 15:45)`)
+/// when absent or unrecognized. Pure, O(tags).
+fn ilp_line_segment_code(line: &[u8]) -> u8 {
+    let mut tag_start: Option<usize> = None;
+    let mut idx = 0;
+    while idx < line.len() {
+        match line[idx] {
+            b'\\' => {
+                idx = idx.saturating_add(2);
+                continue;
+            }
+            b',' | b' ' => {
+                if let Some(start) = tag_start
+                    && let Some(val) = line[start..idx].strip_prefix(b"segment=")
+                    && let Ok(seg_str) = std::str::from_utf8(val)
+                {
+                    return tickvault_common::segment::segment_str_to_code(seg_str)
+                        .unwrap_or(u8::MAX);
+                }
+                if line[idx] == b' ' {
+                    return u8::MAX;
+                }
+                tag_start = Some(idx + 1);
+                idx += 1;
+            }
+            _ => idx += 1,
+        }
+    }
+    if let Some(start) = tag_start
+        && let Some(val) = line[start..].strip_prefix(b"segment=")
+        && let Ok(seg_str) = std::str::from_utf8(val)
+    {
+        return tickvault_common::segment::segment_str_to_code(seg_str).unwrap_or(u8::MAX);
+    }
+    u8::MAX
 }
 
 /// True when an ILP line names the `feed_aux_packets` table: the measurement
@@ -9556,6 +9606,81 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_wave47_spill_replay_mcx_choice_b_and_nse_strict_1545() {
+        let ist_ns = |y: i32, m: u32, d: u32, h: u32, min: u32, s: u32| -> i64 {
+            chrono::NaiveDate::from_ymd_opt(y, m, d)
+                .and_then(|date| date.and_hms_opt(h, min, s))
+                .expect("valid IST")
+                .and_utc()
+                .timestamp()
+                .saturating_mul(1_000_000_000)
+        };
+        let line = |table: &str, seg: &str, ns: i64| -> Vec<u8> {
+            format!("{table},segment={seg},feed=dhan security_id=1i,ltp=1.0 {ns}\n").into_bytes()
+        };
+        // Summer (2026-07-15): MCX accepts through 23:33:59, refuses 23:34:00; NSE refuses 15:45:00.
+        assert!(!line_is_positively_out_of_window(
+            &line("ticks", "MCX_COMM", ist_ns(2026, 7, 15, 23, 33, 59)),
+            false
+        ));
+        assert!(line_is_positively_out_of_window(
+            &line("ticks", "MCX_COMM", ist_ns(2026, 7, 15, 23, 34, 0)),
+            false
+        ));
+        assert!(line_is_positively_out_of_window(
+            &line("ticks", "NSE_EQ", ist_ns(2026, 7, 15, 15, 45, 0)),
+            false
+        ));
+        // Winter (2026-12-16): MCX accepts through 23:58:59, refuses 23:59:00 (both clocks).
+        assert!(!line_is_positively_out_of_window(
+            &line("market_depth", "MCX_COMM", ist_ns(2026, 12, 16, 23, 58, 59)),
+            true
+        ));
+        assert!(line_is_positively_out_of_window(
+            &line("market_depth", "MCX_COMM", ist_ns(2026, 12, 16, 23, 59, 0)),
+            true
+        ));
+        // Untagged line fails closed to NSE/BSE window.
+        let untagged = format!(
+            "ticks,feed=dhan ltp=1.0 {}\n",
+            ist_ns(2026, 12, 16, 18, 0, 0)
+        );
+        assert!(line_is_positively_out_of_window(untagged.as_bytes(), false));
+        // RT3-L1: an escaped comma in a tag value or measurement name MUST NOT
+        // spoof `segment=MCX_COMM`, whereas an escaped backslash right before a
+        // real unescaped comma (`\\,segment=MCX_COMM`) IS a real tag separator.
+        let winter_evening = ist_ns(2026, 12, 16, 20, 0, 0);
+        let spoof_val = format!("ticks,foo=a\\,segment=MCX_COMM ltp=1.0 {winter_evening}\n");
+        assert_eq!(ilp_line_segment_code(spoof_val.as_bytes()), u8::MAX);
+        assert!(line_is_positively_out_of_window(
+            spoof_val.as_bytes(),
+            false
+        ));
+        let spoof_meas = format!("ticks\\,segment=MCX_COMM,feed=dhan ltp=1.0 {winter_evening}\n");
+        assert_eq!(ilp_line_segment_code(spoof_meas.as_bytes()), u8::MAX);
+        assert!(line_is_positively_out_of_window(
+            spoof_meas.as_bytes(),
+            false
+        ));
+        let real_after_escaped_bs =
+            format!("ticks,foo=a\\\\,segment=MCX_COMM ltp=1.0 {winter_evening}\n");
+        assert_eq!(
+            ilp_line_segment_code(real_after_escaped_bs.as_bytes()),
+            tickvault_common::constants::EXCHANGE_SEGMENT_MCX_COMM
+        );
+        assert!(!line_is_positively_out_of_window(
+            real_after_escaped_bs.as_bytes(),
+            false
+        ));
+        let escaped_space_val = format!("ticks,segment=MCX_COMM\\  ltp=1.0 {winter_evening}\n");
+        assert_eq!(ilp_line_segment_code(escaped_space_val.as_bytes()), u8::MAX);
+        assert!(line_is_positively_out_of_window(
+            escaped_space_val.as_bytes(),
+            false
+        ));
     }
 }
 

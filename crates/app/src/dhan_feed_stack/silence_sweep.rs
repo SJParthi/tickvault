@@ -82,21 +82,34 @@ struct SilenceSweep {
     now_millis: u64,
     /// The reconcile's `(IST seconds of day, IST day)` for its finish.
     reconcile_clock: (u32, i64),
+    /// Frozen IST calendar date for segment-aware session end checks
+    /// (`segment_session_end_secs_ist`, Wave 47 RT1-#6).
+    date_ist: chrono::NaiveDate,
     /// Whether this sweep holds a chunked reconcile pass.
     reconcile: bool,
     /// IST seconds of day for the page's session gate.
     gate_secs: u64,
     /// Today is a trading day (or the calendar is absent: fail open).
     page_allowed_today: bool,
-    /// How far back quiet time counts, milliseconds; `None` while the market
-    /// is shut ([`quiet_cap_millis`]).
+    /// How far back quiet time counts for non-MCX segments, milliseconds;
+    /// `None` while NSE/BSE is shut ([`quiet_cap_millis`]).
     quiet_cap_millis: Option<u64>,
+    /// How far back quiet time counts for `ExchangeSegment::McxComm`,
+    /// milliseconds; `None` while MCX is shut (Wave 47 RT1-#6).
+    mcx_quiet_cap_millis: Option<u64>,
     /// Tracked slots at the begin; slots added later wait for the next sweep.
     end: u32,
     /// The next slot to visit.
     cursor: u32,
     tally: SilenceTally,
     worst: [SilentInstrument; WORST_SILENT_NAMED],
+    /// MCX-only (`ExchangeSegment::McxComm`) slice for post-15:45 evening
+    /// silence monitoring (`15:45..23:30/23:55 IST`).
+    mcx_tracked: u64,
+    mcx_silent: u64,
+    mcx_never: u64,
+    mcx_named: usize,
+    mcx_worst: [SilentInstrument; WORST_SILENT_NAMED],
 }
 
 /// What a finished silence sweep found, for [`SilencePager::judge`]. `Copy`
@@ -119,6 +132,18 @@ pub struct SilenceDone {
     pub page_allowed_today: bool,
     /// Tracked slots at the begin (the sweep's `end`).
     pub tracked: u64,
+    /// Alarm-worthy silent `ExchangeSegment::McxComm` instruments (Wave 47 RT1-#6).
+    pub mcx_silent: u64,
+    /// Of those, never ticked since being subscribed.
+    pub mcx_never: u64,
+    /// How many entries of `mcx_worst` are filled.
+    pub mcx_named: usize,
+    /// The quietest MCX instruments, descending by silence.
+    pub mcx_worst: [SilentInstrument; WORST_SILENT_NAMED],
+    /// Tracked `ExchangeSegment::McxComm` slots visited by this sweep.
+    pub mcx_tracked: u64,
+    /// Frozen IST calendar date for US-DST-aware MCX session close checks.
+    pub date_ist: chrono::NaiveDate,
 }
 
 /// The ingest's silence-sweep state: the pending sweep and its overrun count.
@@ -174,6 +199,51 @@ impl SilenceSweepSlot {
     #[cfg(test)]
     pub(super) fn set_step_slots(&mut self, slots: u32) {
         self.step_slots = slots.max(1);
+    }
+}
+
+/// IST calendar date for `now_millis` (unix epoch milliseconds). Pure, O(1).
+fn ist_date_from_millis(now_millis: u64) -> chrono::NaiveDate {
+    let ist_secs = i64::try_from(now_millis / 1_000)
+        .unwrap_or(0)
+        .saturating_add(i64::from(
+            tickvault_common::constants::IST_UTC_OFFSET_SECONDS,
+        ));
+    chrono::DateTime::from_timestamp(ist_secs, 0)
+        .map(|dt| dt.date_naive())
+        .unwrap_or_else(|| chrono::DateTime::UNIX_EPOCH.date_naive())
+}
+
+/// True when `segment` is inside its live silence-monitoring window at
+/// `(date_ist, secs_of_day)` (Wave 47 RT1-#6).
+///
+/// Wires [`tickvault_core::pipeline::tick_gap_detector::segment_session_end_secs_ist`]
+/// live so non-MCX segments stand down past `15:30`/`15:45 IST` while
+/// `ExchangeSegment::McxComm` remains actively monitored across
+/// `[09:00, 23:30)` summer / `[09:00, 23:55)` winter IST. Pure, O(1).
+fn segment_silence_monitoring_due(
+    segment: tickvault_common::types::ExchangeSegment,
+    secs_of_day: u64,
+    date_ist: chrono::NaiveDate,
+    trading_day: bool,
+    muhurat_due: bool,
+) -> bool {
+    if muhurat_due {
+        return true;
+    }
+    if !trading_day {
+        return false;
+    }
+    let end = u64::from(
+        tickvault_core::pipeline::tick_gap_detector::segment_session_end_secs_ist(
+            segment, date_ist,
+        ),
+    );
+    if matches!(segment, tickvault_common::types::ExchangeSegment::McxComm) {
+        secs_of_day >= u64::from(tickvault_common::constants::MCX_OPEN_SECS_OF_DAY_IST)
+            && secs_of_day < end
+    } else {
+        is_within_market_hours_ist(secs_of_day) && secs_of_day < end
     }
 }
 
@@ -259,6 +329,8 @@ impl LiveIngest {
             Some(_) => true,
             None => false,
         };
+        let date_ist = tickvault_storage::ltt_correction::ist_day_date(reconcile_clock.1)
+            .unwrap_or_else(|| ist_date_from_millis(now_millis));
         let special =
             tickvault_storage::ltt_correction::ist_day_date(reconcile_clock.1).and_then(|date| {
                 tickvault_common::market_hours::installed_special_window_in_force(
@@ -266,17 +338,38 @@ impl LiveIngest {
                     u32::try_from(gate_secs).unwrap_or(u32::MAX),
                 )
             });
+        let mcx_quiet_cap_millis = segment_silence_monitoring_due(
+            tickvault_common::types::ExchangeSegment::McxComm,
+            gate_secs,
+            date_ist,
+            page_allowed_today,
+            false,
+        )
+        .then(|| {
+            gate_secs
+                .saturating_sub(u64::from(
+                    tickvault_common::constants::MCX_OPEN_SECS_OF_DAY_IST,
+                ))
+                .saturating_mul(1_000)
+        });
         let sweep = SilenceSweep {
             now_millis,
             reconcile_clock,
+            date_ist,
             reconcile,
             gate_secs,
             page_allowed_today,
             quiet_cap_millis: quiet_cap_millis(gate_secs, page_allowed_today, special),
+            mcx_quiet_cap_millis,
             end,
             cursor: 0,
             tally: SilenceTally::default(),
             worst: [SilentInstrument::EMPTY; WORST_SILENT_NAMED],
+            mcx_tracked: 0,
+            mcx_silent: 0,
+            mcx_never: 0,
+            mcx_named: 0,
+            mcx_worst: [SilentInstrument::EMPTY; WORST_SILENT_NAMED],
         };
         if end == 0 {
             return Some(self.finish_silence_sweep(&sweep));
@@ -346,6 +439,7 @@ impl LiveIngest {
         };
         // Quiet time before the session opened is not quiet time in it.
         let open_millis = sweep.quiet_cap_millis;
+        let mcx_open_millis = sweep.mcx_quiet_cap_millis;
         let ist_day = sweep.reconcile_clock.1;
         let quiet = &self.silence_sweep.quiet;
         let SilenceSweep {
@@ -354,6 +448,11 @@ impl LiveIngest {
             cursor,
             tally,
             worst,
+            mcx_tracked,
+            mcx_silent,
+            mcx_never,
+            mcx_named,
+            mcx_worst,
             ..
         } = sweep;
         let next = self.detector.scan_silence_slot_range(
@@ -365,12 +464,36 @@ impl LiveIngest {
                 if let Some(chunk) = chunk.as_mut() {
                     chunk.note_at_slot(slot, &report);
                 }
-                if let Some(open_millis) = open_millis {
+                let is_mcx = report.key.1 == tickvault_common::types::ExchangeSegment::McxComm;
+                let cap_millis = if is_mcx { mcx_open_millis } else { open_millis };
+                if let Some(cap_millis) = cap_millis {
                     let key = (report.key.0, report.key.1.binary_code());
-                    let silent = report.silent_millis.min(open_millis);
+                    let silent = report.silent_millis.min(cap_millis);
                     quiet.note_slot(slot, key, ist_day, silent);
                 }
                 tally.observe(worst, &report);
+                if is_mcx {
+                    *mcx_tracked = mcx_tracked.saturating_add(1);
+                    if report.counts_toward_alarm() && report.silent_millis > report.expected_millis
+                    {
+                        *mcx_silent = mcx_silent.saturating_add(1);
+                        let is_never = report.verdict == super::SilenceVerdict::NeverTicked;
+                        if is_never {
+                            *mcx_never = mcx_never.saturating_add(1);
+                        }
+                        *mcx_named = super::rank_silent(
+                            mcx_worst,
+                            *mcx_named,
+                            SilentInstrument {
+                                security_id: report.key.0,
+                                segment: report.key.1,
+                                silent_millis: report.silent_millis,
+                                expected_millis: report.expected_millis,
+                                never_ticked: is_never,
+                            },
+                        );
+                    }
+                }
             },
         );
         drop(chunk);
@@ -400,6 +523,12 @@ impl LiveIngest {
             gate_secs: sweep.gate_secs,
             page_allowed_today: sweep.page_allowed_today,
             tracked: u64::from(sweep.end),
+            mcx_silent: sweep.mcx_silent,
+            mcx_never: sweep.mcx_never,
+            mcx_named: sweep.mcx_named,
+            mcx_worst: sweep.mcx_worst,
+            mcx_tracked: sweep.mcx_tracked,
+            date_ist: sweep.date_ist,
         }
     }
 
@@ -442,10 +571,77 @@ impl LiveIngest {
             || muhurat_silence_check_due_now(scan_secs)
         {
             self.report_dead_classes(&classes);
+        } else if segment_silence_monitoring_due(
+            tickvault_common::types::ExchangeSegment::McxComm,
+            scan_secs,
+            ist_date_from_millis(now_millis),
+            page_allowed_today,
+            false,
+        ) {
+            // Wave 47 RT1-#6: after NSE closes (`15:30`/`15:45 IST`), non-MCX
+            // segments stand down while `MCX_COMM` stays actively monitored
+            // through `segment_session_end_secs_ist(McxComm, date)` (`23:30`
+            // summer / `23:55` winter IST).
+            self.report_dead_classes_mcx_only(&classes);
         } else {
             self.stand_down_dead_class_report();
         }
         (silent, never, named)
+    }
+
+    /// MCX-only counterpart of [`Self::report_dead_classes`] for MCX hours
+    /// outside NSE continuous session (`09:00..09:15` and `15:30..23:30/23:55 IST`;
+    /// Wave 47 RT1-#6): clears dead-class scan counters and latch bits for all
+    /// non-MCX segments while actively judging `ExchangeSegment::McxComm`.
+    /// O(segment classes), no allocation.
+    fn report_dead_classes_mcx_only(&self, classes: &super::ClassLiveness) {
+        use std::sync::atomic::Ordering;
+        use tickvault_common::types::ExchangeSegment;
+
+        let mcx_index = super::segment_class_index(ExchangeSegment::McxComm);
+        for index in 0..super::SEGMENT_CLASS_COUNT {
+            if index != mcx_index {
+                self.dead_class_dead_scans[index].store(0, Ordering::Relaxed);
+            }
+        }
+        let previous = self.dead_class_latch.load(Ordering::Relaxed);
+        let mut current = 0u8;
+        let mut dead_now = 0u64;
+        if classes.is_dead(mcx_index) {
+            dead_now = 1;
+            let bit = 1u8 << mcx_index;
+            current |= bit;
+            if previous & bit == 0 {
+                let seen = self.dead_class_dead_scans[mcx_index]
+                    .load(Ordering::Relaxed)
+                    .saturating_add(1);
+                self.dead_class_dead_scans[mcx_index].store(seen, Ordering::Relaxed);
+                if seen < super::DEAD_CLASS_SCANS_BEFORE_REPORT {
+                    current &= !bit;
+                } else {
+                    metrics::counter!(
+                        super::DEAD_CLASS_METRIC,
+                        "segment" => ExchangeSegment::McxComm.as_str()
+                    )
+                    .increment(1);
+                    error!(
+                        code = ErrorCode::RiskGapTickGap.code_str(),
+                        segment = ExchangeSegment::McxComm.as_str(),
+                        instruments = classes.eligible[mcx_index],
+                        "instrument class produced NOTHING since subscribe — every \
+                         non-sparse instrument in this segment is still never-ticked \
+                         past its warmup window, which is what a subscribe that did \
+                         not take looks like; there is no payload to parse and no \
+                         error to log, so absence against a seeded key is the only \
+                         evidence"
+                    );
+                }
+            }
+        } else {
+            self.dead_class_dead_scans[mcx_index].store(0, Ordering::Relaxed);
+        }
+        metrics::gauge!(super::DEAD_CLASSES_GAUGE).set(dead_now as f64);
+        self.dead_class_latch.store(current, Ordering::Relaxed);
     }
 }
 
@@ -487,6 +683,10 @@ pub(super) struct SilencePager {
     last_silence_page: Option<u64>,
     /// Sockets already named as delivering nothing; a main-feed one pages.
     deaf: deaf_socket::DeafSockets,
+    /// True while judging the MCX-only window (`09:00..09:15` or
+    /// `15:30..23:30/23:55 IST`) so transition across the NSE boundary resets
+    /// per-session episode latches cleanly (Wave 47 RT1-#6).
+    in_mcx_only_window: bool,
 }
 
 impl SilencePager {
@@ -518,14 +718,7 @@ impl SilencePager {
     /// 2026-11-24, unchanged in text, codes, fields and order, judged on the
     /// sweep's frozen values. O(named), no allocation.
     pub(super) fn judge(&mut self, done: &SilenceDone) -> PagerAction {
-        let SilenceDone {
-            silent,
-            never,
-            named,
-            now_millis,
-            ..
-        } = *done;
-        let worst_silent = &done.worst;
+        let now_millis = done.now_millis;
         // Gauges publish unconditionally — a dashboard reading zero
         // outside market hours is correct, and gating the gauge would
         // make "no data" and "nothing wrong" indistinguishable.
@@ -551,20 +744,64 @@ impl SilencePager {
         let silence_secs = done.gate_secs;
         // Audit L3: on a Muhurat day (an NSE holiday) the check runs
         // in the Muhurat continuous session too.
-        if (!is_within_market_hours_ist(silence_secs) || !done.page_allowed_today)
-            && !muhurat_silence_check_due_now(silence_secs)
-        {
+        let regular_or_muhurat_open = (is_within_market_hours_ist(silence_secs)
+            && done.page_allowed_today)
+            || muhurat_silence_check_due_now(silence_secs);
+        // Wave 47 RT1-#6: outside NSE continuous hours (`09:00..09:15` and
+        // `15:30..23:30/23:55 IST`), stand down non-MCX segments while keeping
+        // `ExchangeSegment::McxComm` actively monitored through
+        // `segment_session_end_secs_ist(McxComm, date_ist)`.
+        let mcx_only_open = !regular_or_muhurat_open
+            && done.mcx_tracked > 0
+            && segment_silence_monitoring_due(
+                tickvault_common::types::ExchangeSegment::McxComm,
+                silence_secs,
+                done.date_ist,
+                done.page_allowed_today,
+                false,
+            );
+        if !regular_or_muhurat_open && !mcx_only_open {
             self.silent_scans = 0;
             self.silence_reported = false;
             self.silence_logged = false;
             self.never_reported = false;
             self.never_high = 0;
+            self.in_mcx_only_window = false;
             self.deaf.pause();
             return PagerAction::OutOfSession;
         }
-        self.note_never_ticked_growth(never, done.tracked);
+        if self.in_mcx_only_window != mcx_only_open {
+            self.silent_scans = 0;
+            self.silence_reported = false;
+            self.silence_logged = false;
+            self.never_reported = false;
+            self.never_high = 0;
+            self.in_mcx_only_window = mcx_only_open;
+        }
+        let (silent, never, named, worst_silent, tracked_now) = if mcx_only_open {
+            (
+                done.mcx_silent,
+                done.mcx_never,
+                done.mcx_named,
+                &done.mcx_worst,
+                done.mcx_tracked,
+            )
+        } else {
+            (
+                done.silent,
+                done.never,
+                done.named,
+                &done.worst,
+                done.tracked,
+            )
+        };
+        self.note_never_ticked_growth(never, tracked_now);
         let halted = crate::market_halt::silence_checks_paused();
-        if halted {
+        // `DeafSockets` watches every MainFeed/Depth20 socket without segment
+        // filtering, so pause it during MCX-only hours when NSE sockets are
+        // legitimately quiet (MCX deafness is still caught by `mcx_silent` /
+        // `mcx_never` and `report_dead_classes_mcx_only`).
+        if halted || mcx_only_open {
             self.deaf.pause();
         } else {
             self.deaf.observe(now_millis);
@@ -611,7 +848,7 @@ impl SilencePager {
             );
             return PagerAction::Logged;
         }
-        let page_floor = silence_page_floor(done.tracked);
+        let page_floor = silence_page_floor(tracked_now);
         if self.silence_reported && silent.saturating_sub(never) < page_floor {
             // The episode that paged is over once fewer than the floor are
             // quiet (audit 2026-12-24). Waiting for zero let one slow stock
@@ -665,8 +902,8 @@ impl SilencePager {
         let cooling =
             silence_page_is_cooling(self.last_silence_page, now_secs, SILENCE_PAGE_COOLDOWN_SECS);
         // §2.19 (2026-11-11): below the floor the episode is logged, not paged.
-        // US1-D: the tracked count frozen when the sweep began (its `end`).
-        let tracked_now = done.tracked;
+        // US1-D: the tracked count frozen when the sweep began (its `end`, or
+        // `mcx_tracked` in MCX-only hours).
         let pages = silence_warrants_page(silent, never, self.never_reported, tracked_now);
         let silence_reported = self.silence_reported;
         if !pages && self.silence_logged {
@@ -716,7 +953,7 @@ impl SilencePager {
                 code = ErrorCode::RiskGapTickGap.code_str(),
                 silent,
                 never_ticked = never,
-                tracked = done.tracked,
+                tracked = tracked_now,
                 consecutive_scans = silent_scans,
                 "Dhan live feed: {silent} subscribed instrument(s) are quiet beyond \
                  their own learned cadence across {silent_scans} consecutive 30s scans, \
@@ -843,6 +1080,8 @@ mod tests {
     ) -> SilenceDone {
         let mut worst = [SilentInstrument::EMPTY; WORST_SILENT_NAMED];
         let (silent, never, named) = ingest.scan_silence_named_at(now, &mut worst, at, Some(clock));
+        let date_ist = tickvault_storage::ltt_correction::ist_day_date(clock.1)
+            .unwrap_or_else(|| super::ist_date_from_millis(now));
         SilenceDone {
             silent,
             never,
@@ -852,6 +1091,12 @@ mod tests {
             gate_secs,
             page_allowed_today: silence_page_allowed_today(),
             tracked: ingest.tracked_instruments() as u64,
+            mcx_silent: 0,
+            mcx_never: 0,
+            mcx_named: 0,
+            mcx_worst: [SilentInstrument::EMPTY; WORST_SILENT_NAMED],
+            mcx_tracked: 0,
+            date_ist,
         }
     }
 
@@ -1388,6 +1633,12 @@ mod tests {
             gate_secs,
             page_allowed_today: true,
             tracked: 1_000,
+            mcx_silent: 0,
+            mcx_never: 0,
+            mcx_named: 0,
+            mcx_worst: [SilentInstrument::EMPTY; WORST_SILENT_NAMED],
+            mcx_tracked: 0,
+            date_ist: super::ist_date_from_millis(now_millis),
         }
     }
 
@@ -1544,5 +1795,140 @@ mod tests {
         if !muhurat_silence_check_due_now(gate) {
             assert_eq!(pager.judge(&holiday), PagerAction::OutOfSession);
         }
+    }
+
+    /// Wave 47 RT1-#6: after `15:30`/`15:45 IST` during live MCX hours
+    /// (`15:45..23:30` summer / `15:45..23:55` winter IST), non-MCX segments
+    /// stand down while `ExchangeSegment::McxComm` stays actively monitored
+    /// and alerts if deaf.
+    #[test]
+    fn test_mcx_evening_silence_monitoring_stands_down_nse_and_alerts_deaf_mcx() {
+        let ist_millis =
+            |date: chrono::NaiveDate, h: u32, m: u32, s: u32| -> (u64, u64, (u32, i64)) {
+                let secs_of_day = h * 3_600 + m * 60 + s;
+                let utc_secs = date
+                    .and_hms_opt(0, 0, 0)
+                    .expect("midnight")
+                    .and_utc()
+                    .timestamp()
+                    - i64::from(tickvault_common::constants::IST_UTC_OFFSET_SECONDS)
+                    + i64::from(secs_of_day);
+                let day = tickvault_storage::ltt_correction::date_ist_day(date);
+                (
+                    u64::try_from(utc_secs).expect("positive epoch") * 1_000,
+                    u64::from(secs_of_day),
+                    (secs_of_day, day),
+                )
+            };
+        let sweep_once =
+            |ingest: &mut LiveIngest, now_ms: u64, gate: u64, clock: (u32, i64)| -> SilenceDone {
+                let mut done =
+                    ingest.begin_silence_sweep_at(now_ms, Instant::now(), clock, gate, true);
+                while done.is_none() {
+                    done = ingest.step_silence_sweep();
+                }
+                done.expect("sweep finishes")
+            };
+
+        // 1. Summer evening (US DST active -> MCX closes 23:30 IST).
+        let summer = chrono::NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer date");
+        let (seed_ms, _, _) = ist_millis(summer, 9, 0, 0);
+        let (evening_ms, evening_gate, evening_clock) = ist_millis(summer, 17, 0, 0);
+        let mut ingest = lane(None, 16);
+        ingest.silence_sweep.set_step_slots(2);
+        // Seed NSE (closed at 17:00) + MCX (live at 17:00).
+        for sid in [101u64, 102, 103] {
+            assert!(ingest.seed(sid, ExchangeSegment::NseFno, seed_ms));
+        }
+        for sid in [201u64, 202] {
+            assert!(ingest.seed(sid, ExchangeSegment::McxComm, seed_ms));
+            // Healthy recent ticks on MCX at 16:59:55 IST.
+            let _ = ingest.detector.observe(TickObservation {
+                key: (sid, ExchangeSegment::McxComm),
+                ltt_epoch_secs: u32::try_from((evening_ms - 5_000) / 1_000).expect("ltt"),
+                volume: 10,
+                open_interest: 100,
+                recv_monotonic_millis: evening_ms - 5_000,
+            });
+        }
+        let mut pager = SilencePager::default();
+        // NSE is silent at 17:00 IST, MCX is healthy -> Cleared (zero false page)
+        // and non-MCX dead-class latch stays 0.
+        let healthy = sweep_once(&mut ingest, evening_ms, evening_gate, evening_clock);
+        assert!(healthy.silent >= 3, "NSE slots are silent after close");
+        assert_eq!(healthy.mcx_tracked, 2);
+        assert_eq!(healthy.mcx_silent, 0);
+        assert_eq!(pager.judge(&healthy), PagerAction::Cleared);
+        assert_eq!(ingest.dead_class_latch.load(Ordering::Relaxed), 0);
+
+        // 2. Now test deaf MCX + silent NSE at 17:00 IST: MCX must page on the
+        //    2nd scan and latch ONLY the MCX_COMM bit (never NSE_FNO).
+        let mut deaf_ingest = lane(None, 16);
+        deaf_ingest.silence_sweep.set_step_slots(2);
+        for sid in [101u64, 102] {
+            assert!(deaf_ingest.seed(sid, ExchangeSegment::NseFno, seed_ms));
+        }
+        for sid in [201u64, 202] {
+            assert!(deaf_ingest.seed(sid, ExchangeSegment::McxComm, seed_ms));
+        }
+        let mut deaf_pager = SilencePager::default();
+        let d1 = sweep_once(&mut deaf_ingest, evening_ms, evening_gate, evening_clock);
+        assert_eq!(d1.mcx_tracked, 2);
+        assert_eq!(d1.mcx_silent, 2);
+        assert_eq!(d1.mcx_never, 2);
+        assert_eq!(d1.mcx_worst[0].segment, ExchangeSegment::McxComm);
+        assert_eq!(deaf_pager.judge(&d1), PagerAction::Counting);
+        let d2 = sweep_once(
+            &mut deaf_ingest,
+            evening_ms + 30_000,
+            evening_gate + 30,
+            (evening_clock.0 + 30, evening_clock.1),
+        );
+        assert_eq!(deaf_pager.judge(&d2), PagerAction::Paged);
+        let mcx_bit = 1u8 << segment_class_index(ExchangeSegment::McxComm);
+        let nse_bit = 1u8 << segment_class_index(ExchangeSegment::NseFno);
+        let latch = deaf_ingest.dead_class_latch.load(Ordering::Relaxed);
+        assert_eq!(
+            latch & mcx_bit,
+            mcx_bit,
+            "deaf MCX must latch MCX_COMM during MCX evening hours"
+        );
+        assert_eq!(
+            latch & nse_bit,
+            0,
+            "closed NSE_FNO must remain stood down after 15:30 IST"
+        );
+
+        // 3. At 23:30:00 IST in summer, MCX has closed -> OutOfSession & latch cleared.
+        let (close_ms, close_gate, close_clock) = ist_millis(summer, 23, 30, 0);
+        let closed = sweep_once(&mut deaf_ingest, close_ms, close_gate, close_clock);
+        assert_eq!(deaf_pager.judge(&closed), PagerAction::OutOfSession);
+        assert_eq!(deaf_ingest.dead_class_latch.load(Ordering::Relaxed), 0);
+
+        // 4. Winter evening (US standard time -> MCX closes 23:55 IST):
+        //    23:40 IST is STILL active for MCX; 23:55 IST stands down.
+        let winter = chrono::NaiveDate::from_ymd_opt(2026, 12, 16).expect("winter date");
+        let (w_seed_ms, _, _) = ist_millis(winter, 9, 0, 0);
+        let (w_2340_ms, w_2340_gate, w_2340_clock) = ist_millis(winter, 23, 40, 0);
+        let mut winter_ingest = lane(None, 16);
+        assert!(winter_ingest.seed(301, ExchangeSegment::McxComm, w_seed_ms));
+        let mut winter_pager = SilencePager::default();
+        let w1 = sweep_once(&mut winter_ingest, w_2340_ms, w_2340_gate, w_2340_clock);
+        assert_eq!(winter_pager.judge(&w1), PagerAction::Counting);
+        let w2 = sweep_once(
+            &mut winter_ingest,
+            w_2340_ms + 30_000,
+            w_2340_gate + 30,
+            (w_2340_clock.0 + 30, w_2340_clock.1),
+        );
+        assert_eq!(
+            winter_pager.judge(&w2),
+            PagerAction::Paged,
+            "winter MCX remains actively monitored at 23:40 IST until 23:55 IST"
+        );
+        let (w_2355_ms, w_2355_gate, w_2355_clock) = ist_millis(winter, 23, 55, 0);
+        let w_end = sweep_once(&mut winter_ingest, w_2355_ms, w_2355_gate, w_2355_clock);
+        assert_eq!(winter_pager.judge(&w_end), PagerAction::OutOfSession);
+        assert_eq!(winter_ingest.dead_class_latch.load(Ordering::Relaxed), 0);
     }
 }

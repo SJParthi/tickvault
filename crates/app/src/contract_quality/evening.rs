@@ -75,7 +75,9 @@ const QUERY_TIMEOUT_SECS: u64 = 60;
 const NANOS_PER_SEC: i64 = 1_000_000_000;
 
 const _: () = assert!(
-    MARK_FROM_SECS_OF_DAY + RUN_BUDGET_SECS < SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST,
+    MARK_FROM_SECS_OF_DAY + RUN_BUDGET_SECS
+        < tickvault_common::constants::SCHEDULED_DAILY_STOP_SESSION_SECS_IST
+            - crate::shutdown_class::SCHEDULED_STOP_WINDOW_LEAD_SECS,
     "one run fits before the scheduled stop"
 );
 

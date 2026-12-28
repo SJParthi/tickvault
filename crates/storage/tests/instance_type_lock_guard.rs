@@ -453,9 +453,10 @@ fn instance_lock_2026_07_19_eip_release_ruling_pinned() {
     );
 }
 
-/// Section D — the schedule lock must mention `08:30 IST` (operator narrowed
-/// the window back to 08:30-16:30 on 2026-06-05: "make the aws instance start
-/// and stop from 8.30 am till 4.30 pm"; supersedes the 2026-06-02 widening).
+/// Section D — the schedule lock must record the CURRENT LIVE Choice B
+/// schedule (`08:30–00:35 IST` Tue–Sat, operator Quote 71, 2026-12-27;
+/// supersedes Quote 37 08:30–16:30, Quote 14 08:30–17:30, 2026-06-05
+/// 08:30–16:30, and 2026-06-02 08:00–17:00).
 #[test]
 fn instance_lock_schedule_pinned_to_0830_1630_ist_window() {
     let root = repo_root();
@@ -463,14 +464,12 @@ fn instance_lock_schedule_pinned_to_0830_1630_ist_window() {
         &root.join("docs/claude-rules-full/project/daily-universe-scope-expansion-2026-05-27.md"),
     );
     assert!(
-        body.contains("CURRENT LIVE SCHEDULE: 08:30–16:30 IST"),
-        "rule file §7 must pin 08:30 IST as the CURRENT LIVE schedule. The bare \
-         `08:30` substring is NOT enough on its own: the file retains superseded \
-         schedule notes that also contain it, so an unqualified assert would pass \
-         even after the live window changed (false-OK). The 08:00–17:00 window is \
-         APPROVED (Quote 13) but deliberately unapplied until the 5 coupled \
-         Lambda/alarm crons are re-timed together — when that lands, this assert \
-         moves to the new window in the same PR as the terraform."
+        body.contains("Quote 71")
+            && body.contains("00:35 IST")
+            && body.contains("cron(5 19 ? * MON-FRI *)")
+            && body.contains("$80"),
+        "rule file must pin the CURRENT LIVE Choice B schedule under Quote 71 \
+         (08:30–00:35 IST Tue–Sat, `cron(5 19 ? * MON-FRI *)`, $80/mo hard stop)."
     );
 }
 

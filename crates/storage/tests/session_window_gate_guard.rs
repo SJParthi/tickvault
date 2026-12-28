@@ -105,11 +105,15 @@ fn the_session_window_gate_is_wired_into_the_tick_write_path() {
     let body = append_fn_body(&src);
 
     assert!(
-        body.contains("session_window::verdict("),
-        "the session-window gate is GONE from `append_tick_with_seq`. Rows \
-         outside 09:00-15:39:59 IST would be written again, and editing \
-         TICK_PERSIST_* would not stop them -- those constants had no reader on \
-         this path before this gate existed."
+        body.contains("session_window::check_persist_window_for_segment("),
+        "the segment-aware session-window gate is GONE from `append_tick_with_seq`. \
+         Rows outside [09:00, 15:45) IST for NSE/BSE or Choice B for MCX would be \
+         written again."
+    );
+    assert!(
+        body.contains("tick.exchange_segment_code"),
+        "the tick session-window gate must pass `tick.exchange_segment_code` so \
+         NSE/BSE stays strictly [09:00, 15:45) while MCX_COMM gets Choice B."
     );
     assert!(
         body.contains("is_refusal()"),
@@ -157,13 +161,13 @@ fn the_gate_reads_the_built_row_not_the_raw_tick() {
     let src = tick_persistence_src();
     let body = append_fn_body(&src);
 
-    // Order matters: from_parsed_tick -> verdict -> append_raw_row. Since
-    // speed fix 6 (2026-11-17) the built row is the RAW tick: its `ts` and
-    // `received_at` are computed exactly as the converted row's were.
+    // Order matters: from_parsed_tick -> check_persist_window_for_segment -> append_raw_row.
     let build = body
         .find("RawTick::from_parsed_tick")
         .expect("build site gone");
-    let gate = body.find("session_window::verdict(").expect("gate gone");
+    let gate = body
+        .find("session_window::check_persist_window_for_segment(")
+        .expect("gate gone");
     let append = body
         .find("self.append_raw_row(&row)")
         .expect("append site gone");
@@ -358,12 +362,12 @@ fn depth_append_body(src: &str) -> String {
         .unwrap_or(rest.len().min(6000));
     let append = &rest[..end];
     assert!(
-        append.contains("depth_arrival_window_refusal(row.ts_nanos)"),
-        "`DepthWriter::append_row` no longer calls the shared window check"
+        append.contains("depth_arrival_window_refusal_for_segment(row.ts_nanos, row.segment)"),
+        "`DepthWriter::append_row` no longer calls the segment-aware shared window check"
     );
     let shared_start = src
-        .find("fn depth_arrival_window_refusal(")
-        .expect("depth_arrival_window_refusal is gone from depth_persistence.rs");
+        .find("fn depth_arrival_window_refusal_for_segment(")
+        .expect("depth_arrival_window_refusal_for_segment is gone from depth_persistence.rs");
     let shared = &src[shared_start..];
     let shared_end = shared.find("\n}\n").unwrap_or(shared.len());
     format!("{append}\n{}", &shared[..shared_end])
@@ -379,7 +383,7 @@ fn the_book_row_writer_uses_the_same_window_check() {
         .expect("DepthWriter::append_book_row is gone");
     let body = &src[start..src.len().min(start + 600)];
     assert!(
-        body.contains("depth_arrival_window_refusal(row.ts_nanos)")
+        body.contains("depth_arrival_window_refusal_for_segment(row.ts_nanos, row.segment)")
             && body.contains("self.out_of_window.note_n(reason, levels.max(1))"),
         "`append_book_row` must refuse and count out-of-window rows exactly as \
          `append_row` does"
@@ -400,13 +404,10 @@ fn the_session_window_gate_is_wired_into_the_depth_write_path() {
     // cannot match the arrival name, because `session_window::arrival_row_...`
     // does not contain `session_window::row_...`.
     assert!(
-        body.contains("session_window::arrival_row_is_in_an_open_window"),
-        "`DepthWriter::append_row` no longer gates on the ARRIVAL clock. Depth
-         has no exchange timestamp -- its ILP stamp IS the receipt instant -- so
-         the strict form refuses books the vendor merely delivered late (measured
-         p99 46.4s, max 198.7s) and the refusal is permanent. Depth is also 24x
-         the tick row volume, so an ungated writer defeats the window rule at the
-         one table where it costs the most disk."
+        body.contains("session_window::arrival_row_is_in_an_open_window")
+            && body.contains("session_window::nanos_in_session_window_for_segment"),
+        "`DepthWriter::append_row` must gate non-MCX on `arrival_row_is_in_an_open_window` \
+         and `MCX_COMM` on `nanos_in_session_window_for_segment`."
     );
     assert!(
         body.contains("out_of_window.note("),
@@ -514,15 +515,21 @@ fn the_session_window_gate_is_wired_into_the_candle_write_path() {
     let start = src
         .find("pub fn append_row(&mut self, row: &ShadowSealRow)")
         .expect("ShadowCandleWriter::append_row is gone");
-    let body = &src[start..(start + 3600).min(src.len())];
+    let end = src[start..]
+        .find("self.buffer")
+        .map_or((start + 4800).min(src.len()), |rel| start + rel);
+    let body = &src[start..end];
 
     // QUALIFIED, and the arrival form is BANNED here — see the note on the
     // depth guard above. Candles carry an EXCHANGE bucket, not a receipt, so
     // admitting the arrival grace would let post-close events into candles and
     // breach the 2026-08-25/26 pre-open rule in websocket-connection-scope-lock.
     assert!(
-        body.contains("session_window::row_is_in_an_open_window"),
-        "the session-window gate is GONE from the candle write path."
+        body.contains("session_window::row_is_in_an_open_window")
+            && body.contains("session_window::nanos_in_session_window_for_segment"),
+        "the segment-aware session-window gate is GONE from the candle write path \
+         (must check `row_is_in_an_open_window` for NSE/BSE and \
+         `nanos_in_session_window_for_segment` for MCX_COMM)."
     );
     assert!(
         !body.contains("session_window::arrival_row_is_in_an_open_window"),
@@ -561,7 +568,10 @@ fn the_candle_gate_reads_the_bucket_and_never_the_seal_instant() {
     let start = src
         .find("pub fn append_row(&mut self, row: &ShadowSealRow)")
         .expect("ShadowCandleWriter::append_row is gone");
-    let body = &src[start..(start + 3600).min(src.len())];
+    let end = src[start..]
+        .find("self.buffer")
+        .map_or((start + 4800).min(src.len()), |rel| start + rel);
+    let body = &src[start..end];
 
     // THE trap this whole gate had to be designed around. A candle's `ts` is
     // the BUCKET-OPEN instant; the row is BUILT later, at the seal. The M1
@@ -811,5 +821,117 @@ fn the_replay_refusal_counter_is_seeded_before_it_can_count() {
         seed_region.contains("\"dir\" => dir_label(dir)"),
         "the seed must carry the same `dir_label(dir)` label as the real count, or it registers \
          a DIFFERENT series and the real one is still unseeded."
+    );
+}
+
+#[test]
+fn test_wave47_segment_aware_gate_keeps_nse_bse_strict_1545_and_mcx_choice_b() {
+    use tickvault_common::constants::{
+        EXCHANGE_SEGMENT_BSE_EQ, EXCHANGE_SEGMENT_BSE_FNO, EXCHANGE_SEGMENT_IDX_I,
+        EXCHANGE_SEGMENT_MCX_COMM, EXCHANGE_SEGMENT_NSE_EQ, EXCHANGE_SEGMENT_NSE_FNO,
+        TICK_PERSIST_END_SECS_OF_DAY_IST,
+    };
+    use tickvault_common::session_window::{
+        WindowVerdict, check_persist_window_for_segment, nanos_in_session_window_for_segment,
+    };
+
+    // Source wiring check on spill replay too.
+    let replay = replay_src();
+    let at = replay
+        .find("fn line_is_positively_out_of_window(")
+        .expect("line_is_positively_out_of_window must exist");
+    let end = replay[at..]
+        .find("\nfn ilp_line_segment_code(")
+        .expect("ilp_line_segment_code must follow line_is_positively_out_of_window");
+    let replay_body = &replay[at..at + end];
+    assert!(
+        replay_body.contains("session_window::nanos_in_session_window_for_segment("),
+        "spill replay must wire segment-aware `nanos_in_session_window_for_segment` for MCX_COMM"
+    );
+
+    let ist_ns = |y: i32, m: u32, d: u32, h: u32, min: u32, s: u32| -> i64 {
+        chrono::NaiveDate::from_ymd_opt(y, m, d)
+            .and_then(|date| date.and_hms_opt(h, min, s))
+            .expect("valid IST datetime")
+            .and_utc()
+            .timestamp()
+            .saturating_mul(1_000_000_000)
+    };
+
+    assert_eq!(TICK_PERSIST_END_SECS_OF_DAY_IST, 56_700);
+    let nse_bse_segments = [
+        EXCHANGE_SEGMENT_IDX_I,
+        EXCHANGE_SEGMENT_NSE_EQ,
+        EXCHANGE_SEGMENT_NSE_FNO,
+        EXCHANGE_SEGMENT_BSE_EQ,
+        EXCHANGE_SEGMENT_BSE_FNO,
+    ];
+    for (y, m, d) in [(2026, 7, 15), (2026, 12, 16)] {
+        let pre_open = ist_ns(y, m, d, 8, 59, 59);
+        let at_open = ist_ns(y, m, d, 9, 0, 0);
+        let last_nse = ist_ns(y, m, d, 15, 44, 59);
+        let at_1545 = ist_ns(y, m, d, 15, 45, 0);
+        let at_1800 = ist_ns(y, m, d, 18, 0, 0);
+        for seg in nse_bse_segments {
+            assert!(!nanos_in_session_window_for_segment(pre_open, seg));
+            assert!(nanos_in_session_window_for_segment(at_open, seg));
+            assert!(nanos_in_session_window_for_segment(last_nse, seg));
+            assert!(
+                !nanos_in_session_window_for_segment(at_1545, seg),
+                "non-MCX segment {seg} must strictly refuse 15:45:00 IST"
+            );
+            assert!(
+                !nanos_in_session_window_for_segment(at_1800, seg),
+                "non-MCX segment {seg} must strictly refuse 18:00:00 IST"
+            );
+            assert_eq!(
+                check_persist_window_for_segment(at_1545, at_1545, seg),
+                WindowVerdict::TsOutOfWindow,
+                "non-MCX segment {seg} must refuse 15:45:00 IST"
+            );
+            assert_eq!(
+                check_persist_window_for_segment(last_nse, last_nse, seg),
+                WindowVerdict::InWindow
+            );
+        }
+    }
+
+    // MCX_COMM Choice B: summer (2026-07-15) [09:00, 23:34), winter (2026-12-16) [09:00, 23:59).
+    let summer_ok = ist_ns(2026, 7, 15, 23, 33, 59);
+    let summer_cut = ist_ns(2026, 7, 15, 23, 34, 0);
+    assert!(nanos_in_session_window_for_segment(
+        summer_ok,
+        EXCHANGE_SEGMENT_MCX_COMM
+    ));
+    assert!(!nanos_in_session_window_for_segment(
+        summer_cut,
+        EXCHANGE_SEGMENT_MCX_COMM
+    ));
+    assert_eq!(
+        check_persist_window_for_segment(summer_ok, summer_ok, EXCHANGE_SEGMENT_MCX_COMM),
+        WindowVerdict::InWindow
+    );
+    assert_eq!(
+        check_persist_window_for_segment(summer_cut, summer_cut, EXCHANGE_SEGMENT_MCX_COMM),
+        WindowVerdict::TsOutOfWindow
+    );
+
+    let winter_ok = ist_ns(2026, 12, 16, 23, 58, 59);
+    let winter_cut = ist_ns(2026, 12, 16, 23, 59, 0);
+    assert!(nanos_in_session_window_for_segment(
+        winter_ok,
+        EXCHANGE_SEGMENT_MCX_COMM
+    ));
+    assert!(!nanos_in_session_window_for_segment(
+        winter_cut,
+        EXCHANGE_SEGMENT_MCX_COMM
+    ));
+    assert_eq!(
+        check_persist_window_for_segment(winter_ok, winter_ok, EXCHANGE_SEGMENT_MCX_COMM),
+        WindowVerdict::InWindow
+    );
+    assert_eq!(
+        check_persist_window_for_segment(winter_cut, winter_cut, EXCHANGE_SEGMENT_MCX_COMM),
+        WindowVerdict::TsOutOfWindow
     );
 }

@@ -56,7 +56,12 @@ pub(crate) use symbol_map_fallback::attached_stock_symbols;
 
 use std::collections::{HashMap, HashSet};
 
-use tickvault_common::constants::STOCK_OPTION_ATM_STRIKES_EACH_SIDE;
+use tickvault_common::constants::{
+    CSV_EXCHANGE_MCX, CSV_INSTRUMENT_FUTCOM, CSV_INSTRUMENT_FUTIDX, CSV_INSTRUMENT_FUTSTK,
+    CSV_INSTRUMENT_OPTFUT, CSV_INSTRUMENT_OPTIDX, CSV_INSTRUMENT_OPTSTK, CSV_SEGMENT_COMMODITY,
+    CSV_SEGMENT_DERIVATIVE, EXCHANGE_SEGMENT_MCX_COMM, STOCK_OPTION_ATM_STRIKES_EACH_SIDE,
+    is_mcx_major_future_underlying, is_mcx_major_option_underlying,
+};
 use tickvault_common::contract_clock::DerivativeKind;
 use tickvault_common::expiry_days::ListedExpiries;
 use tickvault_common::types::{ExchangeSegment, SecurityId};
@@ -139,14 +144,20 @@ impl ContractRow {
     /// parsed rows is a test of what production actually runs.
     #[must_use]
     pub fn to_master_row(&self) -> MasterRow {
+        let class = InstrumentClass::from_master_field(&self.c);
+        let segment = if class.is_commodity() {
+            CSV_SEGMENT_COMMODITY
+        } else {
+            CSV_SEGMENT_DERIVATIVE
+        };
         MasterRow {
             security_id: self.i,
             isin: String::new(),
             symbol_name: String::new(),
             exch_id: self.x.clone(),
-            segment: "D".into(),
+            segment: segment.into(),
             series: String::new(),
-            class: InstrumentClass::from_master_field(&self.c),
+            class,
             expiry_ymd: self.e,
             strike_paise: self.s,
             option_leg: OptionLeg::from_master_field(&self.l),
@@ -170,10 +181,12 @@ pub fn contract_rows_from_master(master: &[MasterRow]) -> Vec<ContractRow> {
             i: r.security_id,
             x: r.exch_id.clone(),
             c: match r.class {
-                InstrumentClass::IndexFuture => "FUTIDX",
-                InstrumentClass::StockFuture => "FUTSTK",
-                InstrumentClass::IndexOption => "OPTIDX",
-                InstrumentClass::StockOption => "OPTSTK",
+                InstrumentClass::IndexFuture => CSV_INSTRUMENT_FUTIDX,
+                InstrumentClass::StockFuture => CSV_INSTRUMENT_FUTSTK,
+                InstrumentClass::IndexOption => CSV_INSTRUMENT_OPTIDX,
+                InstrumentClass::StockOption => CSV_INSTRUMENT_OPTSTK,
+                InstrumentClass::CommodityFuture => CSV_INSTRUMENT_FUTCOM,
+                InstrumentClass::CommodityOption => CSV_INSTRUMENT_OPTFUT,
                 _ => "",
             }
             .into(),
@@ -856,6 +869,26 @@ pub struct ContractSelection {
     /// The spot price (paise) each underlying was centred on, by symbol. The
     /// attach keeps the dialed values and hands them back to later selections.
     pub spot_used: HashMap<String, i64>,
+    /// MCX commodity futures selected (20 major underlyings, all live expiries
+    /// up to [`MAX_EXPIRIES_PER_FUTURE_UNDERLYING`] per underlying).
+    pub commodity_futures: usize,
+    /// MCX commodity options selected (10 major underlyings, current expiry,
+    /// Tier-4 ATM ± window both legs).
+    pub commodity_options: usize,
+    /// ATM half-window applied to MCX `OPTFUT` ladders (Tier 4); shrinks first
+    /// under capacity pressure before Tier-3 NSE stock options ever shrink.
+    pub commodity_atm_window_used: usize,
+    /// Why [`Self::commodity_atm_window_used`] holds its value (`"applied"`,
+    /// `"no_room"`, or `"no_ladders"`).
+    pub commodity_atm_window_reason: &'static str,
+    /// Authorized MCX option underlyings present in the master.
+    pub commodity_option_underlyings: usize,
+    /// Authorized MCX option underlyings lacking a live front-month `FUTCOM`
+    /// price in `spot_paise` (cold boot before first tick; fail-soft).
+    pub commodity_underlyings_without_spot: usize,
+    /// Sorted unique `ExchangeSegment::McxComm` `FUTCOM` security IDs selected,
+    /// ready to publish into the drain's lock-free `SpotPriceStore` allowlist.
+    pub mcx_futcom_security_ids: Vec<SecurityId>,
 }
 
 /// Maps a master row's `EXCH_ID` to the derivative segment we subscribe.
@@ -907,8 +940,9 @@ fn has_control_char(s: &str) -> bool {
 /// derivative segment we subscribe, or `None` when out of scope.
 ///
 /// Kept strictly separate from [`derivative_segment`] (which stays NSE-only
-/// for options) so option-only callers continue refusing all BSE options while
-/// BSE SENSEX `FUTIDX` contracts resolve to `BSE_FNO`.
+/// for equity/index options) so option-only callers continue refusing all BSE
+/// options while BSE SENSEX `FUTIDX` resolves to `BSE_FNO` and the 20 major
+/// MCX `FUTCOM` commodities resolve to `MCX_COMM`.
 #[must_use]
 pub fn future_segment(
     class: InstrumentClass,
@@ -927,19 +961,55 @@ pub fn future_segment(
         (InstrumentClass::IndexFuture, "BSE", u) if BSE_FUTURE_INDEX_UNDERLYINGS.contains(&u) => {
             Some(ExchangeSegment::BseFno)
         }
+        (InstrumentClass::CommodityFuture, CSV_EXCHANGE_MCX, u)
+            if is_mcx_major_future_underlying(u) =>
+        {
+            Some(ExchangeSegment::McxComm)
+        }
+        _ => None,
+    }
+}
+
+/// Maps an MCX commodity option row's `(class, exch_id, underlying)` to
+/// `ExchangeSegment::McxComm`, or `None` when out of scope.
+///
+/// Admits ONLY `InstrumentClass::CommodityOption` (`"OPTFUT"`) on `"MCX"`
+/// whose trimmed underlying is in `MCX_MAJOR_OPTION_UNDERLYINGS` (10 symbols),
+/// failing closed on futures-only MCX commodities, unauthorized commodities
+/// (`CARDAMOM`, `COTTON`, `MENTHAOIL`, etc.), control characters, and non-MCX
+/// exchanges.
+#[must_use]
+pub fn commodity_option_segment(
+    class: InstrumentClass,
+    exch_id: &str,
+    underlying: &str,
+) -> Option<ExchangeSegment> {
+    if has_control_char(underlying) {
+        return None;
+    }
+    match (class, exch_id, underlying.trim()) {
+        (InstrumentClass::CommodityOption, CSV_EXCHANGE_MCX, u)
+            if is_mcx_major_option_underlying(u) =>
+        {
+            Some(ExchangeSegment::McxComm)
+        }
         _ => None,
     }
 }
 
 /// Subscription-plan sort tiers for [`select_contract_universe`].
 ///
-/// Tiering guarantees all futures (including `BSE_FNO` SENSEX) sit at the head
-/// of `ContractSelection::instruments` on Sockets 1..4 rather than sorting
-/// `BseFno` past index 20,000 into Socket 0 overflow.
+/// Tiering guarantees all futures (NSE index+stock, `BSE_FNO` SENSEX, and all
+/// 20 major `MCX_COMM` futures) sit at the head of `ContractSelection::instruments`
+/// on Sockets 1..4 ahead of every option tier, and places MCX `OPTFUT` options
+/// at Tier 4 so MCX ATM windows shrink first under capacity pressure before
+/// Tier-3 NSE stock options ever shrink.
 const TIER_INDEX_FUTURE: u8 = 0;
 const TIER_STOCK_FUTURE: u8 = 1;
+const TIER_COMMODITY_FUTURE: u8 = 1;
 const TIER_INDEX_OPTION: u8 = 2;
 const TIER_STOCK_OPTION: u8 = 3;
+const TIER_COMMODITY_OPTION: u8 = 4;
 
 /// One contract, reduced to what selection needs.
 ///
@@ -965,8 +1035,8 @@ struct UnderlyingBucket<'a> {
 ///
 /// NSE vendor `NSETEST` dummies (ASCII case-insensitive) are skipped cleanly
 /// without polluting `refused_unknown_segment`; every other out-of-scope
-/// exchange/underlying increments `refused_unknown_segment`. Conflicting active
-/// duplicates sharing `(security_id, segment)` with a different
+/// exchange/segment/underlying increments `refused_unknown_segment`. Conflicting
+/// active duplicates sharing `(security_id, segment)` with a different
 /// `(class, underlying, expiry_ymd)` increment
 /// `out.conflicting_future_duplicates` (logged once as a bounded summary at
 /// attach) while deterministic tier/bucket sorting resolves order and counts
@@ -977,6 +1047,7 @@ fn admit_future_row<'a>(
     seen_future_keys: &mut HashMap<(SecurityId, ExchangeSegment), (InstrumentClass, &'a str, u32)>,
     index_fut: &mut HashMap<(ExchangeSegment, &'a str), Vec<Contract<'a>>>,
     stock_fut: &mut HashMap<(ExchangeSegment, &'a str), Vec<Contract<'a>>>,
+    commodity_fut: &mut HashMap<(ExchangeSegment, &'a str), Vec<Contract<'a>>>,
     out: &mut ContractSelection,
 ) {
     if has_control_char(underlying) {
@@ -984,6 +1055,10 @@ fn admit_future_row<'a>(
         return;
     }
     if row.exch_id == "NSE" && contains_nsetest_ascii_ci(underlying) {
+        return;
+    }
+    if row.class == InstrumentClass::CommodityFuture && row.segment != CSV_SEGMENT_COMMODITY {
+        out.refused_unknown_segment += 1;
         return;
     }
     let Some(segment) = future_segment(row.class, &row.exch_id, underlying) else {
@@ -1010,10 +1085,11 @@ fn admit_future_row<'a>(
         strike_paise: 0,
         underlying,
     };
-    let target = if row.class == InstrumentClass::IndexFuture {
-        index_fut
-    } else {
-        stock_fut
+    let target = match row.class {
+        InstrumentClass::IndexFuture => index_fut,
+        InstrumentClass::StockFuture => stock_fut,
+        InstrumentClass::CommodityFuture => commodity_fut,
+        _ => return,
     };
     target.entry((segment, underlying)).or_default().push(c);
 }
@@ -1115,6 +1191,8 @@ pub fn select_contract_universe(
     let mut out = ContractSelection {
         atm_window_used: 0,
         atm_window_reason: "no_ladders",
+        commodity_atm_window_used: 0,
+        commodity_atm_window_reason: "no_ladders",
         ..ContractSelection::default()
     };
 
@@ -1122,14 +1200,16 @@ pub fn select_contract_universe(
     //
     // Separate buckets per class so every downstream decision is per-underlying:
     // which expiry is nearest, where ATM sits, whether a full chain is
-    // authorized, and composite `(segment, underlying)` for futures so NSE and
-    // BSE futures can never collide.
+    // authorized, and composite `(segment, underlying)` for futures so NSE,
+    // BSE, and MCX futures can never collide.
     let mut index_fut: HashMap<(ExchangeSegment, &str), Vec<Contract<'_>>> = HashMap::new();
     let mut stock_fut: HashMap<(ExchangeSegment, &str), Vec<Contract<'_>>> = HashMap::new();
+    let mut commodity_fut: HashMap<(ExchangeSegment, &str), Vec<Contract<'_>>> = HashMap::new();
     let mut seen_future_keys: HashMap<(SecurityId, ExchangeSegment), (InstrumentClass, &str, u32)> =
         HashMap::new();
     let mut index_opt: HashMap<&str, UnderlyingBucket<'_>> = HashMap::new();
     let mut stock_opt: HashMap<&str, UnderlyingBucket<'_>> = HashMap::new();
+    let mut commodity_opt: HashMap<&str, UnderlyingBucket<'_>> = HashMap::new();
 
     for row in rows {
         let class = row.class;
@@ -1179,13 +1259,27 @@ pub fn select_contract_universe(
                 &mut seen_future_keys,
                 &mut index_fut,
                 &mut stock_fut,
+                &mut commodity_fut,
                 &mut out,
             );
             continue;
         }
-        let Some(segment) = derivative_segment(&row.exch_id) else {
-            out.refused_unknown_segment += 1;
-            continue;
+        let segment = if class == InstrumentClass::CommodityOption {
+            if row.segment != CSV_SEGMENT_COMMODITY {
+                out.refused_unknown_segment += 1;
+                continue;
+            }
+            let Some(seg) = commodity_option_segment(class, &row.exch_id, underlying) else {
+                out.refused_unknown_segment += 1;
+                continue;
+            };
+            seg
+        } else {
+            let Some(seg) = derivative_segment(&row.exch_id) else {
+                out.refused_unknown_segment += 1;
+                continue;
+            };
+            seg
         };
         // An option with no positive strike or no leg cannot be placed on a
         // ladder either.
@@ -1200,18 +1294,18 @@ pub fn select_contract_universe(
             strike_paise: row.strike_paise,
             underlying: row.underlying_symbol.as_str(),
         };
-        let target = if class == InstrumentClass::IndexOption {
-            &mut index_opt
-        } else {
-            &mut stock_opt
+        let target = match class {
+            InstrumentClass::IndexOption => &mut index_opt,
+            InstrumentClass::CommodityOption => &mut commodity_opt,
+            _ => &mut stock_opt,
         };
         target.entry(c.underlying).or_default().options.push(c);
     }
     // ---- assemble in strict priority order ----
     //
     // Priority is what makes the capacity bound principled: when the envelope
-    // binds, what gives way is the far-from-the-money tail of stock options,
-    // never a future and never an index chain.
+    // binds, Tier-4 MCX OPTFUT options shrink first, then Tier-3 NSE stock
+    // options, never a future (NSE/BSE/MCX) and never an index chain.
     let mut chosen: HashSet<(SecurityId, ExchangeSegment)> = HashSet::new();
     let mut picked: Vec<(u8, SubscribeInstrument)> = Vec::new();
     // Every pushed option leg with its distance from the money, for the backup
@@ -1229,7 +1323,7 @@ pub fn select_contract_universe(
         &mut out,
     );
 
-    // Tier 1: Stock futures (NSE), all live expiries up to
+    // Tier 1a: Stock futures (NSE), all live expiries up to
     // `MAX_EXPIRIES_PER_FUTURE_UNDERLYING` per `(segment, underlying)`.
     out.stock_futures += push_futures_tier(
         &mut stock_fut,
@@ -1239,6 +1333,26 @@ pub fn select_contract_universe(
         &mut picked,
         &mut out,
     );
+
+    // Tier 1b: Commodity futures (MCX 20 major underlyings), all live expiries
+    // up to `MAX_EXPIRIES_PER_FUTURE_UNDERLYING` per `(segment, underlying)`,
+    // strictly protected ahead of every option tier.
+    let before_mcx_fut = picked.len();
+    out.commodity_futures += push_futures_tier(
+        &mut commodity_fut,
+        TIER_COMMODITY_FUTURE,
+        capacity,
+        &mut chosen,
+        &mut picked,
+        &mut out,
+    );
+    out.mcx_futcom_security_ids = picked[before_mcx_fut..]
+        .iter()
+        .filter(|(_, inst)| inst.segment == ExchangeSegment::McxComm)
+        .map(|(_, inst)| inst.security_id)
+        .collect();
+    out.mcx_futcom_security_ids.sort_unstable();
+    out.mcx_futcom_security_ids.dedup();
 
     // Tier 2: Index options — FULL chain, current expiry, exactly the two
     // authorized underlyings. No spot price needed: taking every strike is
@@ -1312,8 +1426,9 @@ pub fn select_contract_universe(
         }
     }
 
-    // Tier 3: Stock options — current expiry, ATM ± window, both legs. The only
-    // class that needs a live price, and the only one that shrinks.
+    // Tier 3: Stock options — current expiry, ATM ± window, both legs. Fitted
+    // strictly ahead of Tier-4 MCX options so NSE stock options keep their full
+    // ±25 before MCX options take any remaining room.
     //
     // The window is chosen BEFORE anything is pushed so the result is the
     // same window for every underlying: an asymmetric selection where early
@@ -1366,11 +1481,64 @@ pub fn select_contract_universe(
         }
     }
 
+    // Tier 4: Commodity options (MCX 10 major OPTFUT) — current expiry ONLY,
+    // ATM ± window priced off front-month FUTCOM. Shrinks gracefully FIRST
+    // whenever the 25,000 cap binds, before Tier-3 NSE ±25 stock options
+    // (including unpriced NSE underlyings reserved for 09:15 open, RT2-F2),
+    // Tier-2 index options, or Tier 0/1 futures ever yield a single slot.
+    let commodity_ladders = build_commodity_ladders(&commodity_opt, spot_paise, &mut out);
+    let unpriced_nse_stock_opt_reserve =
+        unpriced_nse_stock_opt_reserve(&stock_opt, spot_paise, today_ymd);
+    let remaining_mcx = capacity
+        .saturating_sub(picked.len())
+        .saturating_sub(unpriced_nse_stock_opt_reserve);
+    match fit_atm_window(&commodity_ladders, remaining_mcx) {
+        Some(window) => {
+            out.commodity_atm_window_used = window;
+            out.commodity_atm_window_reason = "applied";
+            for ladder in &commodity_ladders {
+                for c in ladder.within(window) {
+                    match push_contract(
+                        c,
+                        TIER_COMMODITY_OPTION,
+                        capacity,
+                        &mut chosen,
+                        &mut picked,
+                    ) {
+                        PushOutcome::Added => {
+                            out.commodity_options += 1;
+                            // Wave 47 RT2-F3: Tier-4 MCX OPTFUT contracts are
+                            // excluded from `backup_rank` so MCX backup copies
+                            // never land on NSE CAS Socket 0 or outrank NSE
+                            // NIFTY/BANKNIFTY.
+                        }
+                        PushOutcome::Duplicate => out.deduped += 1,
+                        PushOutcome::NoRoom => out.dropped_for_capacity += 1,
+                    }
+                }
+            }
+        }
+        None => {
+            out.commodity_atm_window_used = 0;
+            out.commodity_atm_window_reason = if commodity_ladders.is_empty() {
+                "no_ladders"
+            } else {
+                "no_room"
+            };
+            out.dropped_for_capacity += commodity_ladders
+                .iter()
+                .map(|l| l.count_within(STOCK_OPTION_ATM_STRIKES_EACH_SIDE))
+                .fold(0usize, usize::saturating_add);
+        }
+    }
+
     // Deterministic tiered order: Tier 0 (index futures, NSE + BSE SENSEX) ->
-    // Tier 1 (stock futures) -> Tier 2 (index options) -> Tier 3 (stock
-    // options), ordered by `(tier, segment.binary_code(), security_id)`.
-    // Sorting by segment alone would push `BseFno` past index 20,000 into
-    // Socket 0 overflow; tiering keeps every future at the head of the plan.
+    // Tier 1 (NSE stock futures, then MCX commodity futures) -> Tier 2 (index
+    // options) -> Tier 3 (NSE stock options) -> Tier 4 (MCX commodity options),
+    // ordered by `(tier, segment.binary_code(), security_id)`.
+    // Sorting by segment alone would push `BseFno` / `McxComm` futures past
+    // index 20,000 into Socket 0 overflow; tiering keeps every future at the
+    // head of the plan and places Tier-4 MCX options at the tail.
     picked
         .sort_unstable_by_key(|&(tier, inst)| (tier, inst.segment.binary_code(), inst.security_id));
     out.instruments = picked.into_iter().map(|(_, inst)| inst).collect();
@@ -1674,6 +1842,70 @@ impl<'a> Ladder<'a> {
     }
 }
 
+/// Builds one ATM-positioned ladder for a single underlying's chosen expiry.
+///
+/// Pure and O(n log k) once per underlying, so `fit_atm_window` can probe all
+/// 26 window sizes in O(1) per ladder via the prefix table.
+fn build_ladder_for_expiry<'a>(
+    options: &[Contract<'a>],
+    expiry: u32,
+    spot: i64,
+) -> Option<Ladder<'a>> {
+    let contracts: Vec<Contract<'a>> = options
+        .iter()
+        .filter(|c| c.expiry_ymd == expiry)
+        .copied()
+        .collect();
+    let mut strikes: Vec<i64> = contracts.iter().map(|c| c.strike_paise).collect();
+    strikes.sort_unstable();
+    strikes.dedup();
+    if strikes.is_empty() {
+        return None;
+    }
+    // Binary search for the insertion point, then compare the two
+    // neighbours: the nearest strike to spot is one of them, and this is
+    // O(log k) rather than a scan.
+    let idx = strikes.partition_point(|&s| s < spot);
+    let atm = if idx == 0 {
+        0
+    } else if idx >= strikes.len() {
+        strikes.len() - 1
+    } else {
+        let below = spot - strikes[idx - 1];
+        let above = strikes[idx] - spot;
+        if below <= above { idx - 1 } else { idx }
+    };
+    // One pass over the contracts to count how many sit at each strike
+    // index, then a running total. `partition_point` is a binary search on
+    // the already-sorted distinct strikes, so this is O(n log k) once —
+    // paid to make all 26 later window probes O(1) each.
+    let mut per_strike = vec![0usize; strikes.len()];
+    for c in &contracts {
+        let idx = strikes.partition_point(|&s| s < c.strike_paise);
+        // A contract whose strike is not in `strikes` is impossible —
+        // `strikes` was built FROM these contracts — but indexing on that
+        // assumption would panic on vendor data if it ever stopped being
+        // true. Skipping is the fail-closed choice: it undercounts the
+        // window, which shrinks it, rather than crashing the boot.
+        if let Some(slot) = per_strike.get_mut(idx) {
+            *slot = slot.saturating_add(1);
+        }
+    }
+    let mut prefix = Vec::with_capacity(strikes.len() + 1);
+    prefix.push(0usize);
+    let mut running = 0usize;
+    for n in &per_strike {
+        running = running.saturating_add(*n);
+        prefix.push(running);
+    }
+    Some(Ladder {
+        strikes,
+        atm,
+        contracts,
+        prefix,
+    })
+}
+
 /// Builds one ATM-positioned ladder per stock underlying that has a spot price.
 ///
 /// An underlying with no spot price is REFUSED and counted, never given a
@@ -1705,60 +1937,91 @@ fn build_ladders<'a>(
         let Some(expiry) = expiry else {
             continue;
         };
-        let contracts: Vec<Contract<'a>> = bucket
+        if let Some(ladder) = build_ladder_for_expiry(&bucket.options, expiry, spot) {
+            ladders.push(ladder);
+        }
+    }
+    ladders
+}
+
+/// Worst-case Tier-3 NSE stock-option leg count (`±25` strikes, both CE & PE)
+/// reserved for every unpriced NSE underlying in `stock_opt` (Wave 47 RT2-F2).
+///
+/// Per unpriced underlying whose current stock expiry carries a real chain,
+/// reserves `min(unique_strikes, 2 * STOCK_OPTION_ATM_STRIKES_EACH_SIDE + 1) * 2`
+/// slots so an early-morning MCX `OPTFUT` attach (e.g. 09:08 cold boot with 28
+/// unpriced NSE stocks) never starves Tier-3 NSE stock options. Cold, O(unpriced rows).
+fn unpriced_nse_stock_opt_reserve(
+    stock_opt: &HashMap<&str, UnderlyingBucket<'_>>,
+    spot_paise: &HashMap<String, i64>,
+    today_ymd: u32,
+) -> usize {
+    let max_strikes = STOCK_OPTION_ATM_STRIKES_EACH_SIDE
+        .saturating_mul(2)
+        .saturating_add(1);
+    let mut reserve = 0usize;
+    for (underlying, bucket) in stock_opt {
+        if spot_paise.get(*underlying).is_some_and(|&paise| paise > 0) {
+            continue;
+        }
+        let (expiry, _skipped) = current_stock_expiry(&bucket.options, today_ymd);
+        let Some(expiry) = expiry else {
+            continue;
+        };
+        let mut strikes: Vec<i64> = bucket
             .options
             .iter()
             .filter(|c| c.expiry_ymd == expiry)
-            .copied()
+            .map(|c| c.strike_paise)
             .collect();
-        let mut strikes: Vec<i64> = contracts.iter().map(|c| c.strike_paise).collect();
         strikes.sort_unstable();
         strikes.dedup();
-        if strikes.is_empty() {
+        let legs = strikes.len().min(max_strikes).saturating_mul(2);
+        reserve = reserve.saturating_add(legs);
+    }
+    reserve
+}
+
+/// Builds one ATM-positioned current-expiry ladder per authorized MCX commodity
+/// option underlying whose front-month `FUTCOM` price is available in
+/// `spot_paise`.
+///
+/// Cold boot fail-soft: an underlying whose front-month `FUTCOM` has not yet
+/// printed is counted in `out.commodity_underlyings_without_spot` and skipped
+/// without touching NSE's `underlyings_without_spot` quorum or dropping any
+/// futures. Once live `FUTCOM` ticks arrive into `SpotPriceStore`, the next
+/// attach refresh prices the underlying and attaches its Tier-4 `OPTFUT` chain.
+fn build_commodity_ladders<'a>(
+    commodity_opt: &HashMap<&'a str, UnderlyingBucket<'a>>,
+    spot_paise: &HashMap<String, i64>,
+    out: &mut ContractSelection,
+) -> Vec<Ladder<'a>> {
+    let mut ladders = Vec::with_capacity(commodity_opt.len());
+    out.commodity_option_underlyings = commodity_opt.len();
+    let mut underlyings: Vec<&&str> = commodity_opt.keys().collect();
+    underlyings.sort_unstable();
+
+    for underlying in underlyings {
+        let bucket = &commodity_opt[*underlying];
+        let spot = spot_paise
+            .get(*underlying)
+            .or_else(|| spot_paise.get(underlying.trim()))
+            .copied()
+            .filter(|&paise| paise > 0);
+        let Some(spot) = spot else {
+            out.commodity_underlyings_without_spot += 1;
             continue;
-        }
-        // Binary search for the insertion point, then compare the two
-        // neighbours: the nearest strike to spot is one of them, and this is
-        // O(log k) rather than a scan.
-        let idx = strikes.partition_point(|&s| s < spot);
-        let atm = if idx == 0 {
-            0
-        } else if idx >= strikes.len() {
-            strikes.len() - 1
-        } else {
-            let below = spot - strikes[idx - 1];
-            let above = strikes[idx] - spot;
-            if below <= above { idx - 1 } else { idx }
         };
-        // One pass over the contracts to count how many sit at each strike
-        // index, then a running total. `partition_point` is a binary search on
-        // the already-sorted distinct strikes, so this is O(n log k) once —
-        // paid to make all 26 later window probes O(1) each.
-        let mut per_strike = vec![0usize; strikes.len()];
-        for c in &contracts {
-            let idx = strikes.partition_point(|&s| s < c.strike_paise);
-            // A contract whose strike is not in `strikes` is impossible —
-            // `strikes` was built FROM these contracts — but indexing on that
-            // assumption would panic on vendor data if it ever stopped being
-            // true. Skipping is the fail-closed choice: it undercounts the
-            // window, which shrinks it, rather than crashing the boot.
-            if let Some(slot) = per_strike.get_mut(idx) {
-                *slot = slot.saturating_add(1);
-            }
+        // Current expiry ONLY: nearest real expiry >= today_ymd (all rows in
+        // `bucket.options` already passed the `expiry_ymd >= today_ymd` gate).
+        let (expiry, skipped) = nearest_expiry(&bucket.options);
+        out.expiries_skipped_as_stubs += skipped;
+        let Some(expiry) = expiry else {
+            continue;
+        };
+        if let Some(ladder) = build_ladder_for_expiry(&bucket.options, expiry, spot) {
+            ladders.push(ladder);
         }
-        let mut prefix = Vec::with_capacity(strikes.len() + 1);
-        prefix.push(0usize);
-        let mut running = 0usize;
-        for n in &per_strike {
-            running = running.saturating_add(*n);
-            prefix.push(running);
-        }
-        ladders.push(Ladder {
-            strikes,
-            atm,
-            contracts,
-            prefix,
-        });
     }
     ladders
 }
@@ -2383,10 +2646,17 @@ pub fn option_labels_from(
             ahash::RandomState::default(),
         );
     for row in crate::expiry_scope_check::preferred_option_rows(contracts, today_ymd) {
-        if !matches!(row.c.as_str(), "OPTIDX" | "OPTSTK") || row.i == 0 {
+        if row.i == 0 || has_control_char(&row.u) {
             continue;
         }
-        let Some(segment) = derivative_segment(&row.x) else {
+        let segment = match row.c.as_str() {
+            "OPTIDX" | "OPTSTK" => derivative_segment(&row.x),
+            CSV_INSTRUMENT_OPTFUT => {
+                commodity_option_segment(InstrumentClass::CommodityOption, &row.x, row.u.trim())
+            }
+            _ => None,
+        };
+        let Some(segment) = segment else {
             continue;
         };
         let Ok(id) = i64::try_from(row.i) else {
@@ -2401,6 +2671,7 @@ pub fn option_labels_from(
             ),
         );
     }
+    fill_missing_mcx_option_labels(contracts, today_ymd, &mut out);
     out
 }
 
@@ -2426,6 +2697,7 @@ pub fn future_labels_from(
         let class = match row.c.as_str() {
             "FUTIDX" => InstrumentClass::IndexFuture,
             "FUTSTK" => InstrumentClass::StockFuture,
+            CSV_INSTRUMENT_FUTCOM => InstrumentClass::CommodityFuture,
             _ => continue,
         };
         if row.i == 0 || row.e == 0 || has_control_char(&row.u) || row.u.trim().is_empty() {
@@ -2445,6 +2717,7 @@ pub fn future_labels_from(
             ),
         );
     }
+    fill_missing_mcx_future_labels(contracts, today_ymd, &mut out);
     out
 }
 
@@ -2476,11 +2749,16 @@ pub(crate) fn derivative_labels_from(
             continue;
         };
         match row.c.as_str() {
-            "OPTIDX" | "OPTSTK" => {
+            "OPTIDX" | "OPTSTK" | CSV_INSTRUMENT_OPTFUT => {
                 if has_control_char(&row.u) {
                     continue;
                 }
-                let Some(segment) = derivative_segment(&row.x) else {
+                let segment = if row.c == CSV_INSTRUMENT_OPTFUT {
+                    commodity_option_segment(InstrumentClass::CommodityOption, &row.x, row.u.trim())
+                } else {
+                    derivative_segment(&row.x)
+                };
+                let Some(segment) = segment else {
                     continue;
                 };
                 let seg = tickvault_common::segment::segment_code_to_str(segment.binary_code());
@@ -2494,11 +2772,11 @@ pub(crate) fn derivative_labels_from(
                     ),
                 );
             }
-            "FUTIDX" | "FUTSTK" => {
-                let class = if row.c == "FUTIDX" {
-                    InstrumentClass::IndexFuture
-                } else {
-                    InstrumentClass::StockFuture
+            "FUTIDX" | "FUTSTK" | CSV_INSTRUMENT_FUTCOM => {
+                let class = match row.c.as_str() {
+                    "FUTIDX" => InstrumentClass::IndexFuture,
+                    "FUTSTK" => InstrumentClass::StockFuture,
+                    _ => InstrumentClass::CommodityFuture,
                 };
                 let underlying = row.u.trim();
                 if row.e == 0 || has_control_char(&row.u) || underlying.is_empty() {
@@ -2518,7 +2796,272 @@ pub(crate) fn derivative_labels_from(
             _ => {}
         }
     }
+    fill_missing_mcx_derivative_labels(contracts, today_ymd, &mut out);
     out
+}
+
+fn is_live_mcx_optfut_row(row: &ContractRow, today_ymd: u32) -> bool {
+    row.c == CSV_INSTRUMENT_OPTFUT
+        && row.i != 0
+        && row.e != 0
+        && row.e >= today_ymd
+        && row.s > 0
+        && matches!(row.l.as_str(), "CE" | "PE")
+        && !has_control_char(&row.u)
+        && commodity_option_segment(InstrumentClass::CommodityOption, &row.x, row.u.trim())
+            .is_some()
+}
+
+fn is_live_mcx_futcom_row(row: &ContractRow, today_ymd: u32) -> bool {
+    row.c == CSV_INSTRUMENT_FUTCOM
+        && row.i != 0
+        && row.e != 0
+        && row.e >= today_ymd
+        && !has_control_char(&row.u)
+        && !row.u.trim().is_empty()
+        && future_segment(InstrumentClass::CommodityFuture, &row.x, &row.u).is_some()
+}
+
+fn fill_missing_mcx_option_labels(
+    contracts: &[ContractRow],
+    today_ymd: u32,
+    out: &mut tickvault_storage::candle_contract_labels::CandleContractLabels,
+) {
+    let seg = tickvault_common::segment::segment_code_to_str(EXCHANGE_SEGMENT_MCX_COMM);
+    // APPROVED: single-segment context — strictly MCX_COMM OPTFUT rows only.
+    let mut best: HashMap<u64, &ContractRow> = HashMap::new();
+    for row in contracts {
+        if row.c != CSV_INSTRUMENT_OPTFUT || row.i == 0 || has_control_char(&row.u) {
+            continue;
+        }
+        if commodity_option_segment(InstrumentClass::CommodityOption, &row.x, row.u.trim())
+            .is_none()
+        {
+            continue;
+        }
+        match best.entry(row.i) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(row);
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                if !is_live_mcx_optfut_row(slot.get(), today_ymd)
+                    && is_live_mcx_optfut_row(row, today_ymd)
+                {
+                    slot.insert(row);
+                }
+            }
+        }
+    }
+    for (raw_id, row) in best {
+        let Ok(id) = i64::try_from(raw_id) else {
+            continue;
+        };
+        out.entry((id, seg)).or_insert_with(|| {
+            std::sync::Arc::from(
+                crate::contract_underlying_map::contract_label(&row.u, row.e, row.s, &row.l)
+                    .as_str(),
+            )
+        });
+    }
+}
+
+fn fill_missing_mcx_future_labels(
+    contracts: &[ContractRow],
+    today_ymd: u32,
+    out: &mut tickvault_storage::candle_contract_labels::CandleContractLabels,
+) {
+    let seg = tickvault_common::segment::segment_code_to_str(EXCHANGE_SEGMENT_MCX_COMM);
+    // APPROVED: single-segment context — strictly MCX_COMM FUTCOM rows only.
+    let mut best: HashMap<u64, &ContractRow> = HashMap::new();
+    for row in contracts {
+        if row.c != CSV_INSTRUMENT_FUTCOM
+            || row.i == 0
+            || row.e == 0
+            || has_control_char(&row.u)
+            || row.u.trim().is_empty()
+        {
+            continue;
+        }
+        if future_segment(InstrumentClass::CommodityFuture, &row.x, &row.u).is_none() {
+            continue;
+        }
+        match best.entry(row.i) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(row);
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                if !is_live_mcx_futcom_row(slot.get(), today_ymd)
+                    && is_live_mcx_futcom_row(row, today_ymd)
+                {
+                    slot.insert(row);
+                }
+            }
+        }
+    }
+    for (raw_id, row) in best {
+        let Ok(id) = i64::try_from(raw_id) else {
+            continue;
+        };
+        out.entry((id, seg)).or_insert_with(|| {
+            std::sync::Arc::from(
+                crate::contract_underlying_map::future_label(row.u.trim(), row.e).as_str(),
+            )
+        });
+    }
+}
+
+fn fill_missing_mcx_derivative_labels(
+    contracts: &[ContractRow],
+    today_ymd: u32,
+    out: &mut tickvault_storage::candle_contract_labels::CandleContractLabels,
+) {
+    let seg = tickvault_common::segment::segment_code_to_str(EXCHANGE_SEGMENT_MCX_COMM);
+    // APPROVED: single-segment context — strictly MCX_COMM FUTCOM/OPTFUT rows only.
+    let mut best: HashMap<u64, &ContractRow> = HashMap::new();
+    for row in contracts {
+        if row.i == 0 || has_control_char(&row.u) {
+            continue;
+        }
+        let authorized = match row.c.as_str() {
+            CSV_INSTRUMENT_OPTFUT => {
+                commodity_option_segment(InstrumentClass::CommodityOption, &row.x, row.u.trim())
+                    .is_some()
+            }
+            CSV_INSTRUMENT_FUTCOM => {
+                row.e != 0
+                    && !row.u.trim().is_empty()
+                    && future_segment(InstrumentClass::CommodityFuture, &row.x, &row.u).is_some()
+            }
+            _ => false,
+        };
+        if !authorized {
+            continue;
+        }
+        let row_live =
+            is_live_mcx_optfut_row(row, today_ymd) || is_live_mcx_futcom_row(row, today_ymd);
+        match best.entry(row.i) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(row);
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let held = *slot.get();
+                let held_live = is_live_mcx_optfut_row(held, today_ymd)
+                    || is_live_mcx_futcom_row(held, today_ymd);
+                if !held_live && row_live {
+                    slot.insert(row);
+                }
+            }
+        }
+    }
+    for (raw_id, row) in best {
+        let Ok(id) = i64::try_from(raw_id) else {
+            continue;
+        };
+        out.entry((id, seg)).or_insert_with(|| {
+            if row.c == CSV_INSTRUMENT_FUTCOM {
+                std::sync::Arc::from(
+                    crate::contract_underlying_map::future_label(row.u.trim(), row.e).as_str(),
+                )
+            } else {
+                std::sync::Arc::from(
+                    crate::contract_underlying_map::contract_label(&row.u, row.e, row.s, &row.l)
+                        .as_str(),
+                )
+            }
+        });
+    }
+}
+
+/// Active `OPTFUT` security IDs on MCX on `today_ymd`. Used to ensure a reused
+/// ID shared with a live option leg is never treated as a `FUTCOM` spot proxy.
+// APPROVED: single-segment context — strictly MCX_COMM OPTFUT rows only.
+fn live_mcx_optfut_id_set(contracts: &[ContractRow], today_ymd: u32) -> HashSet<u64> {
+    contracts
+        .iter()
+        .filter(|row| {
+            row.x == CSV_EXCHANGE_MCX
+                && row.c == CSV_INSTRUMENT_OPTFUT
+                && row.i != 0
+                && row.e >= today_ymd
+        })
+        .map(|row| row.i)
+        .collect()
+}
+
+/// Returns the front-month (nearest `expiry_ymd >= today_ymd`, tie-broken by
+/// smallest `security_id`) authorized MCX `FUTCOM` security ID per underlying.
+///
+/// Any security ID that also appears as a live MCX `OPTFUT` on `today_ymd` is
+/// excluded fail-closed so option premiums can never price an underlying.
+#[must_use]
+pub fn mcx_front_month_futcom_ids(
+    contracts: &[ContractRow],
+    today_ymd: u32,
+) -> HashMap<String, u64> {
+    let optfut_ids = live_mcx_optfut_id_set(contracts, today_ymd);
+    let mut best: HashMap<&str, (u32, u64)> = HashMap::new();
+    for row in contracts {
+        if !is_live_mcx_futcom_row(row, today_ymd) || optfut_ids.contains(&row.i) {
+            continue;
+        }
+        let underlying = row.u.trim();
+        let candidate = (row.e, row.i);
+        match best.entry(underlying) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(candidate);
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                if candidate < *slot.get() {
+                    slot.insert(candidate);
+                }
+            }
+        }
+    }
+    best.into_iter()
+        .map(|(underlying, (_, id))| (underlying.to_owned(), id))
+        .collect()
+}
+
+/// Returns every active (`expiry_ymd >= today_ymd`) authorized MCX `FUTCOM`
+/// security ID in sorted, deduplicated order, excluding any ID that also
+/// appears as a live MCX `OPTFUT` on `today_ymd`.
+#[must_use]
+pub fn mcx_active_futcom_ids(contracts: &[ContractRow], today_ymd: u32) -> Vec<u64> {
+    let optfut_ids = live_mcx_optfut_id_set(contracts, today_ymd);
+    let mut ids: Vec<u64> = contracts
+        .iter()
+        .filter(|row| is_live_mcx_futcom_row(row, today_ymd) && !optfut_ids.contains(&row.i))
+        .map(|row| row.i)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Overlays live front-month MCX `FUTCOM` prices from `prices` (keyed by
+/// `(futcom_id, EXCHANGE_SEGMENT_MCX_COMM)`) into `spot` for authorized MCX
+/// option underlyings so Tier-4 `OPTFUT` ladders centre on live commodity
+/// futures prices without depending on the NSE equity symbol map.
+fn overlay_mcx_futcom_spots(
+    contracts: &[ContractRow],
+    prices: &HashMap<(u64, u8), i64>,
+    today_ymd: u32,
+    spot: &mut HashMap<String, i64>,
+) -> usize {
+    let mut added = 0usize;
+    for (underlying, futcom_id) in mcx_front_month_futcom_ids(contracts, today_ymd) {
+        if !is_mcx_major_option_underlying(&underlying) {
+            continue;
+        }
+        if let Some(&paise) = prices
+            .get(&(futcom_id, EXCHANGE_SEGMENT_MCX_COMM))
+            .filter(|&&p| p > 0)
+        {
+            spot.insert(underlying, paise);
+            added += 1;
+        }
+    }
+    added
 }
 
 /// How many days before the boot's own date the boot publish looks back for a
@@ -2954,11 +3497,11 @@ fn attach_option_view_from_preferred(
     for &row in preferred {
         match row.c.as_str() {
             "OPTIDX" | "OPTSTK" => named_rows.push(row.clone()),
-            "FUTIDX" | "FUTSTK" => {
-                let class = if row.c == "FUTIDX" {
-                    InstrumentClass::IndexFuture
-                } else {
-                    InstrumentClass::StockFuture
+            "FUTIDX" | "FUTSTK" | CSV_INSTRUMENT_FUTCOM => {
+                let class = match row.c.as_str() {
+                    "FUTIDX" => InstrumentClass::IndexFuture,
+                    "FUTSTK" => InstrumentClass::StockFuture,
+                    _ => InstrumentClass::CommodityFuture,
                 };
                 if row.i != 0
                     && row.e != 0
@@ -3006,6 +3549,7 @@ fn select_and_publish_contracts(attach: PricedAttach<'_>) -> ContractSelection {
     } = attach;
     let mut spot = spot_paise_by_symbol(&symbols, &prices);
     symbol_map_fallback::refuse_unproven_prices(&symbol_map_source, &mut spot, &contracts);
+    let mcx_futcom_spots = overlay_mcx_futcom_spots(&contracts, &prices, today_ymd, &mut spot);
     hold_dialed_spots(&mut spot, dialed_spots);
 
     let rows: Vec<MasterRow> = contracts.iter().map(ContractRow::to_master_row).collect();
@@ -3033,6 +3577,24 @@ fn select_and_publish_contracts(attach: PricedAttach<'_>) -> ContractSelection {
         )
     });
     crate::expiry_scope_check::record_subscribe_expiry_scope(&expiry_scope, today_ymd);
+    // Publish the surviving subscribed MCX FUTCOM security IDs into the
+    // lock-free feed set so incoming `MCX_COMM` futures ticks (and NEVER
+    // `OPTFUT` option legs) update `SpotPriceStore` for Tier-4 ATM selection
+    // and option-chain Greeks.
+    let active_mcx_futcom = mcx_active_futcom_ids(&contracts, today_ymd);
+    let mut subscribed_mcx_futcom: Vec<u64> = selection
+        .instruments
+        .iter()
+        .filter(|inst| {
+            inst.segment == ExchangeSegment::McxComm
+                && active_mcx_futcom.binary_search(&inst.security_id).is_ok()
+        })
+        .map(|inst| inst.security_id)
+        .collect();
+    subscribed_mcx_futcom.sort_unstable();
+    subscribed_mcx_futcom.dedup();
+    selection.mcx_futcom_security_ids = subscribed_mcx_futcom;
+    crate::dhan_feed_stack::set_mcx_futcom_spot_ids(&selection.mcx_futcom_security_ids);
     // Carried on the selection rather than logged here alone, so the pure
     // classifier below can tell the two failures apart without re-reading I/O.
     selection.spot_rows_available = prices.len();
@@ -3200,16 +3762,23 @@ fn select_and_publish_contracts(attach: PricedAttach<'_>) -> ContractSelection {
         // exactly like a working one for as long as the database keeps up.
         spot_from_ram = from_ram,
         spot_from_questdb = from_questdb,
+        mcx_futcom_spots,
         symbol_map_entries = symbols.len(),
         selected = selection.instruments.len(),
         index_futures = selection.index_futures,
         stock_futures = selection.stock_futures,
+        commodity_futures = selection.commodity_futures,
         index_options = selection.index_options,
         stock_options = selection.stock_options,
+        commodity_options = selection.commodity_options,
         atm_window = selection.atm_window_used,
         atm_window_reason = selection.atm_window_reason,
+        commodity_atm_window = selection.commodity_atm_window_used,
+        commodity_atm_window_reason = selection.commodity_atm_window_reason,
         underlyings_total = selection.stock_option_underlyings,
         without_spot = selection.underlyings_without_spot,
+        commodity_underlyings_total = selection.commodity_option_underlyings,
+        commodity_without_spot = selection.commodity_underlyings_without_spot,
         dropped_for_capacity = selection.dropped_for_capacity,
         refused_off_expiry = selection.refused_off_expiry,
         "contract universe resolved"
@@ -7072,6 +7641,1002 @@ mod spot_backstop_tests {
         assert!(
             prices.is_empty(),
             "a timed-out backstop must add nothing, not hang"
+        );
+    }
+}
+
+#[cfg(test)]
+mod wave47_mcx_tests {
+    use super::*;
+    use tickvault_common::constants::{MCX_MAJOR_FUTURE_UNDERLYINGS, MCX_MAJOR_OPTION_UNDERLYINGS};
+
+    const TODAY: u32 = 20_260_515;
+
+    fn master_row(
+        id: u64,
+        class: InstrumentClass,
+        exch: &str,
+        segment: &str,
+        underlying: &str,
+        expiry: u32,
+        strike_rupees: i64,
+        leg: OptionLeg,
+    ) -> MasterRow {
+        MasterRow {
+            security_id: id,
+            isin: String::new(),
+            symbol_name: format!("SYM{id}"),
+            exch_id: exch.into(),
+            segment: segment.into(),
+            series: String::new(),
+            class,
+            expiry_ymd: expiry,
+            strike_paise: strike_rupees * 100,
+            option_leg: leg,
+            underlying_symbol: underlying.into(),
+            lot_size: 100,
+        }
+    }
+
+    #[test]
+    fn test_commodity_option_segment_accepts_only_authorized_mcx_optfut() {
+        for u in MCX_MAJOR_OPTION_UNDERLYINGS {
+            assert_eq!(
+                commodity_option_segment(InstrumentClass::CommodityOption, CSV_EXCHANGE_MCX, u),
+                Some(ExchangeSegment::McxComm),
+                "authorized MCX option underlying {u} must resolve to McxComm"
+            );
+        }
+        // Future-only MCX major (not in the 10 option chains), unauthorized MCX
+        // symbols, wrong exchange, and non-CommodityOption classes must refuse.
+        for bad in ["ALUMINIUM", "CARDAMOM", "COTTON", "MENTHAOIL", "", "NIFTY"] {
+            assert_eq!(
+                commodity_option_segment(InstrumentClass::CommodityOption, CSV_EXCHANGE_MCX, bad),
+                None,
+                "unauthorized underlying {bad:?} must be refused"
+            );
+        }
+        assert_eq!(
+            commodity_option_segment(InstrumentClass::CommodityOption, "NSE", "GOLD"),
+            None
+        );
+        assert_eq!(
+            commodity_option_segment(InstrumentClass::CommodityFuture, CSV_EXCHANGE_MCX, "GOLD"),
+            None
+        );
+        // Existing NSE-only derivative_segment pin stays untouched.
+        assert_eq!(derivative_segment(CSV_EXCHANGE_MCX), None);
+    }
+
+    #[test]
+    fn test_mcx_front_month_futcom_ids_picks_nearest_active_and_excludes_optfut() {
+        let rows = vec![
+            // Expired GOLD future -> ignored
+            ContractRow {
+                i: 100,
+                x: "MCX".into(),
+                c: "FUTCOM".into(),
+                e: 20_260_501,
+                s: 0,
+                l: String::new(),
+                u: "GOLD".into(),
+                z: 100,
+            },
+            // Back-month GOLD future
+            ContractRow {
+                i: 102,
+                x: "MCX".into(),
+                c: "FUTCOM".into(),
+                e: 20_260_805,
+                s: 0,
+                l: String::new(),
+                u: "GOLD".into(),
+                z: 100,
+            },
+            // Front-month GOLD future (tie on expiry: smaller id 101 beats 103)
+            ContractRow {
+                i: 103,
+                x: "MCX".into(),
+                c: "FUTCOM".into(),
+                e: 20_260_605,
+                s: 0,
+                l: String::new(),
+                u: "GOLD".into(),
+                z: 100,
+            },
+            ContractRow {
+                i: 101,
+                x: "MCX".into(),
+                c: "FUTCOM".into(),
+                e: 20_260_605,
+                s: 0,
+                l: String::new(),
+                u: "GOLD".into(),
+                z: 100,
+            },
+            // SILVER future colliding with a live OPTFUT id -> excluded fail-closed
+            ContractRow {
+                i: 201,
+                x: "MCX".into(),
+                c: "FUTCOM".into(),
+                e: 20_260_605,
+                s: 0,
+                l: String::new(),
+                u: "SILVER".into(),
+                z: 30,
+            },
+            ContractRow {
+                i: 201,
+                x: "MCX".into(),
+                c: "OPTFUT".into(),
+                e: 20_260_527,
+                s: 9_000_000,
+                l: "CE".into(),
+                u: "SILVER".into(),
+                z: 30,
+            },
+            ContractRow {
+                i: 202,
+                x: "MCX".into(),
+                c: "FUTCOM".into(),
+                e: 20_260_705,
+                s: 0,
+                l: String::new(),
+                u: "SILVER".into(),
+                z: 30,
+            },
+            // Unauthorized MCX commodity -> ignored
+            ContractRow {
+                i: 301,
+                x: "MCX".into(),
+                c: "FUTCOM".into(),
+                e: 20_260_605,
+                s: 0,
+                l: String::new(),
+                u: "CARDAMOM".into(),
+                z: 1,
+            },
+        ];
+        let front = mcx_front_month_futcom_ids(&rows, TODAY);
+        assert_eq!(front.get("GOLD"), Some(&101));
+        assert_eq!(
+            front.get("SILVER"),
+            Some(&202),
+            "id 201 collides with live OPTFUT and must be excluded"
+        );
+        assert!(!front.contains_key("CARDAMOM"));
+    }
+
+    #[test]
+    fn test_mcx_active_futcom_ids_returns_sorted_active_ids_excluding_optfut() {
+        let rows = vec![
+            ContractRow {
+                i: 500,
+                x: "MCX".into(),
+                c: "FUTCOM".into(),
+                e: 20_260_605,
+                s: 0,
+                l: String::new(),
+                u: "CRUDEOIL".into(),
+                z: 100,
+            },
+            ContractRow {
+                i: 400,
+                x: "MCX".into(),
+                c: "FUTCOM".into(),
+                e: 20_260_705,
+                s: 0,
+                l: String::new(),
+                u: "CRUDEOIL".into(),
+                z: 100,
+            },
+            // Duplicate of 400
+            ContractRow {
+                i: 400,
+                x: "MCX".into(),
+                c: "FUTCOM".into(),
+                e: 20_260_705,
+                s: 0,
+                l: String::new(),
+                u: "CRUDEOIL".into(),
+                z: 100,
+            },
+            // Expired -> excluded
+            ContractRow {
+                i: 300,
+                x: "MCX".into(),
+                c: "FUTCOM".into(),
+                e: 20_260_501,
+                s: 0,
+                l: String::new(),
+                u: "GOLD".into(),
+                z: 100,
+            },
+            // Collides with live OPTFUT -> excluded
+            ContractRow {
+                i: 600,
+                x: "MCX".into(),
+                c: "FUTCOM".into(),
+                e: 20_260_605,
+                s: 0,
+                l: String::new(),
+                u: "GOLD".into(),
+                z: 100,
+            },
+            ContractRow {
+                i: 600,
+                x: "MCX".into(),
+                c: "OPTFUT".into(),
+                e: 20_260_527,
+                s: 7_500_000,
+                l: "PE".into(),
+                u: "GOLD".into(),
+                z: 100,
+            },
+            // Unauthorized -> excluded
+            ContractRow {
+                i: 700,
+                x: "MCX".into(),
+                c: "FUTCOM".into(),
+                e: 20_260_605,
+                s: 0,
+                l: String::new(),
+                u: "COTTON".into(),
+                z: 100,
+            },
+        ];
+        assert_eq!(mcx_active_futcom_ids(&rows, TODAY), vec![400, 500]);
+    }
+
+    #[test]
+    fn test_mcx_universe_selects_all_20_futures_and_all_10_option_chains_fail_closed() {
+        let mut rows = Vec::new();
+        let mut spots = HashMap::new();
+        let mut id = 10_000_u64;
+
+        // All 20 major MCX futures: 7 active expiries each (capped at 6) + 1 expired.
+        for u in MCX_MAJOR_FUTURE_UNDERLYINGS {
+            // Expired future -> refused
+            rows.push(master_row(
+                id,
+                InstrumentClass::CommodityFuture,
+                CSV_EXCHANGE_MCX,
+                CSV_SEGMENT_COMMODITY,
+                u,
+                20_260_501,
+                0,
+                OptionLeg::None,
+            ));
+            id += 1;
+            for month in 6_u32..=12 {
+                rows.push(master_row(
+                    id,
+                    InstrumentClass::CommodityFuture,
+                    CSV_EXCHANGE_MCX,
+                    CSV_SEGMENT_COMMODITY,
+                    u,
+                    20_260_000 + month * 100 + 5,
+                    0,
+                    OptionLeg::None,
+                ));
+                id += 1;
+            }
+        }
+        // Unauthorized MCX futures & wrong segment -> refused fail-closed.
+        for bad in ["CARDAMOM", "COTTON", "MENTHAOIL"] {
+            rows.push(master_row(
+                id,
+                InstrumentClass::CommodityFuture,
+                CSV_EXCHANGE_MCX,
+                CSV_SEGMENT_COMMODITY,
+                bad,
+                20_260_605,
+                0,
+                OptionLeg::None,
+            ));
+            id += 1;
+        }
+        rows.push(master_row(
+            id,
+            InstrumentClass::CommodityFuture,
+            CSV_EXCHANGE_MCX,
+            CSV_SEGMENT_DERIVATIVE, // wrong segment: must be "M"
+            "GOLD",
+            20_260_605,
+            0,
+            OptionLeg::None,
+        ));
+        id += 1;
+
+        // All 10 major MCX option chains: current expiry (20260527) + next expiry (20260627)
+        // with 60 strikes around 10,000 rupees -> current expiry ATM ±25 = 51 strikes × 2 = 102 legs each.
+        for u in MCX_MAJOR_OPTION_UNDERLYINGS {
+            spots.insert(u.to_string(), 10_000 * 100);
+            for expiry in [20_260_501_u32, 20_260_527, 20_260_627] {
+                for step in -30_i64..=30 {
+                    let strike = 10_000 + step * 100;
+                    for leg in [OptionLeg::Call, OptionLeg::Put] {
+                        rows.push(master_row(
+                            id,
+                            InstrumentClass::CommodityOption,
+                            CSV_EXCHANGE_MCX,
+                            CSV_SEGMENT_COMMODITY,
+                            u,
+                            expiry,
+                            strike,
+                            leg,
+                        ));
+                        id += 1;
+                    }
+                }
+            }
+        }
+        // Unauthorized MCX OPTFUT & wrong segment OPTFUT -> refused fail-closed.
+        rows.push(master_row(
+            id,
+            InstrumentClass::CommodityOption,
+            CSV_EXCHANGE_MCX,
+            CSV_SEGMENT_COMMODITY,
+            "CARDAMOM",
+            20_260_527,
+            10_000,
+            OptionLeg::Call,
+        ));
+        id += 1;
+        rows.push(master_row(
+            id,
+            InstrumentClass::CommodityOption,
+            CSV_EXCHANGE_MCX,
+            CSV_SEGMENT_DERIVATIVE,
+            "GOLD",
+            20_260_527,
+            10_000,
+            OptionLeg::Call,
+        ));
+
+        let sel = select_contract_universe(&rows, &spots, TODAY, 25_000);
+        // 20 major underlyings × 6 active expiries = 120 commodity futures.
+        assert_eq!(
+            sel.commodity_futures,
+            20 * MAX_EXPIRIES_PER_FUTURE_UNDERLYING
+        );
+        assert_eq!(sel.mcx_futcom_security_ids.len(), 120);
+        // 10 major option underlyings × (2*25 + 1) strikes × 2 legs = 1,020 commodity options.
+        assert_eq!(sel.commodity_option_underlyings, 10);
+        assert_eq!(sel.commodity_underlyings_without_spot, 0);
+        assert_eq!(sel.commodity_atm_window_used, 25);
+        assert_eq!(sel.commodity_atm_window_reason, "applied");
+        assert_eq!(sel.commodity_options, 10 * 51 * 2);
+        assert_eq!(sel.instruments.len(), 120 + 1_020);
+        assert!(
+            sel.instruments
+                .iter()
+                .all(|inst| inst.segment == ExchangeSegment::McxComm)
+        );
+        // Every selected option must be on current expiry 20260527 ONLY.
+        let id_to_expiry: HashMap<u64, (InstrumentClass, u32)> = rows
+            .iter()
+            .map(|r| (r.security_id, (r.class, r.expiry_ymd)))
+            .collect();
+        for inst in &sel.instruments {
+            let (class, expiry) = id_to_expiry[&inst.security_id];
+            assert!(expiry >= TODAY);
+            if class == InstrumentClass::CommodityOption {
+                assert_eq!(
+                    expiry, 20_260_527,
+                    "MCX OPTFUT must select current expiry ONLY"
+                );
+            }
+        }
+        assert!(sel.refused_unknown_segment >= 6);
+        assert!(sel.refused_expired >= 20);
+    }
+
+    #[test]
+    fn test_mcx_tier4_shrinks_before_nse_stock_options_and_all_futures() {
+        let mut rows = Vec::new();
+        let mut spots = HashMap::new();
+        let mut id = 1_u64;
+
+        // Tier 0: 1 NSE index future + 1 BSE SENSEX future
+        rows.push(master_row(
+            id,
+            InstrumentClass::IndexFuture,
+            "NSE",
+            "D",
+            "NIFTY",
+            20_260_528,
+            0,
+            OptionLeg::None,
+        ));
+        id += 1;
+        rows.push(master_row(
+            id,
+            InstrumentClass::IndexFuture,
+            "BSE",
+            "D",
+            "SENSEX",
+            20_260_528,
+            0,
+            OptionLeg::None,
+        ));
+        id += 1;
+
+        // Tier 1a: 2 NSE stock futures
+        for _ in 0..2 {
+            rows.push(master_row(
+                id,
+                InstrumentClass::StockFuture,
+                "NSE",
+                "D",
+                "RELIANCE",
+                20_260_528 + u32::try_from(id).unwrap_or(0),
+                0,
+                OptionLeg::None,
+            ));
+            id += 1;
+        }
+
+        // Tier 1b: 2 MCX commodity futures
+        for u in ["GOLD", "CRUDEOIL"] {
+            rows.push(master_row(
+                id,
+                InstrumentClass::CommodityFuture,
+                CSV_EXCHANGE_MCX,
+                CSV_SEGMENT_COMMODITY,
+                u,
+                20_260_605,
+                0,
+                OptionLeg::None,
+            ));
+            id += 1;
+        }
+
+        // Tier 2: 4 NIFTY index options
+        for strike in [24_000_i64, 24_100] {
+            for leg in [OptionLeg::Call, OptionLeg::Put] {
+                rows.push(master_row(
+                    id,
+                    InstrumentClass::IndexOption,
+                    "NSE",
+                    "D",
+                    "NIFTY",
+                    20_260_528,
+                    strike,
+                    leg,
+                ));
+                id += 1;
+            }
+        }
+
+        // Tier 3: 1 NSE stock option chain with 61 strikes -> full ±25 = 102 legs
+        spots.insert("RELIANCE".into(), 3_000 * 100);
+        for step in -30_i64..=30 {
+            for leg in [OptionLeg::Call, OptionLeg::Put] {
+                rows.push(master_row(
+                    id,
+                    InstrumentClass::StockOption,
+                    "NSE",
+                    "D",
+                    "RELIANCE",
+                    20_260_528,
+                    3_000 + step * 10,
+                    leg,
+                ));
+                id += 1;
+            }
+        }
+
+        // Tier 4: 1 MCX GOLD OPTFUT chain with 61 strikes -> full ±25 = 102 legs
+        spots.insert("GOLD".into(), 75_000 * 100);
+        for step in -30_i64..=30 {
+            for leg in [OptionLeg::Call, OptionLeg::Put] {
+                rows.push(master_row(
+                    id,
+                    InstrumentClass::CommodityOption,
+                    CSV_EXCHANGE_MCX,
+                    CSV_SEGMENT_COMMODITY,
+                    "GOLD",
+                    20_260_527,
+                    75_000 + step * 100,
+                    leg,
+                ));
+                id += 1;
+            }
+        }
+
+        // Non-Tier-4 total = 2 (index fut) + 2 (stock fut) + 2 (MCX fut) + 4 (index opt) + 102 (stock opt) = 112.
+        // Give capacity = 112 + 22 (room for ATM ±5 = 11 strikes × 2 = 22 MCX option legs).
+        let sel = select_contract_universe(&rows, &spots, TODAY, 134);
+        assert_eq!(sel.index_futures, 2);
+        assert_eq!(sel.stock_futures, 2);
+        assert_eq!(sel.commodity_futures, 2);
+        assert_eq!(sel.index_options, 4);
+        assert_eq!(sel.stock_options, 102);
+        assert_eq!(
+            sel.atm_window_used, 25,
+            "NSE Tier-3 ±25 must stay untouched while Tier-4 shrinks"
+        );
+        assert_eq!(sel.commodity_atm_window_used, 5);
+        assert_eq!(sel.commodity_atm_window_reason, "applied");
+        assert_eq!(sel.commodity_options, 22);
+        assert_eq!(sel.instruments.len(), 134);
+        // Futures must sit ahead of options; Tier-4 MCX options sit at the tail.
+        let tail = &sel.instruments[112..];
+        assert!(
+            tail.iter()
+                .all(|inst| inst.segment == ExchangeSegment::McxComm)
+        );
+
+        // Give capacity = 112 (zero room left for Tier 4): MCX options drop to 0,
+        // while ALL futures (including MCX) and full NSE ±25 remain 100% intact.
+        let tight = select_contract_universe(&rows, &spots, TODAY, 112);
+        assert_eq!(tight.index_futures, 2);
+        assert_eq!(tight.stock_futures, 2);
+        assert_eq!(tight.commodity_futures, 2);
+        assert_eq!(tight.stock_options, 102);
+        assert_eq!(tight.atm_window_used, 25);
+        assert_eq!(tight.commodity_options, 0);
+        assert_eq!(tight.commodity_atm_window_reason, "no_room");
+    }
+
+    #[test]
+    fn test_mcx_cold_boot_without_futcom_spot_fails_soft_and_keeps_futures() {
+        let mut rows = vec![
+            master_row(
+                10,
+                InstrumentClass::CommodityFuture,
+                CSV_EXCHANGE_MCX,
+                CSV_SEGMENT_COMMODITY,
+                "GOLD",
+                20_260_605,
+                0,
+                OptionLeg::None,
+            ),
+            master_row(
+                11,
+                InstrumentClass::StockFuture,
+                "NSE",
+                "D",
+                "INFY",
+                20_260_528,
+                0,
+                OptionLeg::None,
+            ),
+        ];
+        for (i, strike) in [74_900_i64, 75_000].into_iter().enumerate() {
+            let base = 100 + u64::try_from(i).unwrap_or(0) * 2;
+            rows.push(master_row(
+                base,
+                InstrumentClass::CommodityOption,
+                CSV_EXCHANGE_MCX,
+                CSV_SEGMENT_COMMODITY,
+                "GOLD",
+                20_260_527,
+                strike,
+                OptionLeg::Call,
+            ));
+            rows.push(master_row(
+                base + 1,
+                InstrumentClass::CommodityOption,
+                CSV_EXCHANGE_MCX,
+                CSV_SEGMENT_COMMODITY,
+                "GOLD",
+                20_260_527,
+                strike,
+                OptionLeg::Put,
+            ));
+        }
+        for (i, strike) in [1_500_i64, 1_520].into_iter().enumerate() {
+            let base = 200 + u64::try_from(i).unwrap_or(0) * 2;
+            rows.push(master_row(
+                base,
+                InstrumentClass::StockOption,
+                "NSE",
+                "D",
+                "INFY",
+                20_260_528,
+                strike,
+                OptionLeg::Call,
+            ));
+            rows.push(master_row(
+                base + 1,
+                InstrumentClass::StockOption,
+                "NSE",
+                "D",
+                "INFY",
+                20_260_528,
+                strike,
+                OptionLeg::Put,
+            ));
+        }
+
+        // NSE INFY has spot, MCX GOLD does not yet (cold boot before first FUTCOM tick).
+        let mut spots = HashMap::new();
+        spots.insert("INFY".into(), 1_500 * 100);
+
+        let sel = select_contract_universe(&rows, &spots, TODAY, 25_000);
+        assert_eq!(sel.commodity_futures, 1);
+        assert_eq!(sel.mcx_futcom_security_ids, vec![10]);
+        assert_eq!(sel.commodity_option_underlyings, 1);
+        assert_eq!(sel.commodity_underlyings_without_spot, 1);
+        assert_eq!(sel.commodity_options, 0);
+        assert_eq!(sel.commodity_atm_window_reason, "no_ladders");
+        assert_eq!(sel.stock_options, 4);
+        assert_eq!(sel.underlyings_without_spot, 0);
+        assert!(
+            !stock_options_are_pending(&sel),
+            "unpriced MCX options must not stall NSE stock-option quorum"
+        );
+    }
+
+    #[test]
+    fn test_mcx_composite_dedup_isolates_nse_bse_mcx_same_security_id() {
+        let rows = vec![
+            master_row(
+                42_000,
+                InstrumentClass::StockFuture,
+                "NSE",
+                "D",
+                "RELIANCE",
+                20_260_528,
+                0,
+                OptionLeg::None,
+            ),
+            master_row(
+                42_000,
+                InstrumentClass::IndexFuture,
+                "BSE",
+                "D",
+                "SENSEX",
+                20_260_528,
+                0,
+                OptionLeg::None,
+            ),
+            master_row(
+                42_000,
+                InstrumentClass::CommodityFuture,
+                CSV_EXCHANGE_MCX,
+                CSV_SEGMENT_COMMODITY,
+                "GOLD",
+                20_260_605,
+                0,
+                OptionLeg::None,
+            ),
+        ];
+        let sel = select_contract_universe(&rows, &HashMap::new(), TODAY, 25_000);
+        assert_eq!(sel.instruments.len(), 3);
+        assert_eq!(sel.deduped, 0);
+        assert_eq!(sel.index_futures, 1);
+        assert_eq!(sel.stock_futures, 1);
+        assert_eq!(sel.commodity_futures, 1);
+    }
+
+    #[test]
+    fn test_mcx_contract_row_roundtrip_and_labels_precedence() {
+        let fut = ContractRow {
+            i: 55_001,
+            x: "MCX".into(),
+            c: "FUTCOM".into(),
+            e: 20_260_605,
+            s: 0,
+            l: String::new(),
+            u: "GOLD".into(),
+            z: 100,
+        };
+        let opt = ContractRow {
+            i: 55_002,
+            x: "MCX".into(),
+            c: "OPTFUT".into(),
+            e: 20_260_527,
+            s: 7_500_000,
+            l: "CE".into(),
+            u: "GOLD".into(),
+            z: 100,
+        };
+        let m_fut = fut.to_master_row();
+        assert_eq!(m_fut.class, InstrumentClass::CommodityFuture);
+        assert_eq!(m_fut.segment, CSV_SEGMENT_COMMODITY);
+        let m_opt = opt.to_master_row();
+        assert_eq!(m_opt.class, InstrumentClass::CommodityOption);
+        assert_eq!(m_opt.segment, CSV_SEGMENT_COMMODITY);
+
+        let back = contract_rows_from_master(&[m_fut, m_opt]);
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0].c, CSV_INSTRUMENT_FUTCOM);
+        assert_eq!(back[1].c, CSV_INSTRUMENT_OPTFUT);
+
+        // Cross-class reuse on (55_003, MCX_COMM): expired OPTFUT followed by live FUTCOM.
+        let expired_opt = ContractRow {
+            i: 55_003,
+            x: "MCX".into(),
+            c: "OPTFUT".into(),
+            e: 20_260_427,
+            s: 7_400_000,
+            l: "PE".into(),
+            u: "GOLD".into(),
+            z: 100,
+        };
+        let live_fut = ContractRow {
+            i: 55_003,
+            x: "MCX".into(),
+            c: "FUTCOM".into(),
+            e: 20_260_605,
+            s: 0,
+            l: String::new(),
+            u: "CRUDEOIL".into(),
+            z: 100,
+        };
+        let unauthorized = ContractRow {
+            i: 55_004,
+            x: "MCX".into(),
+            c: "FUTCOM".into(),
+            e: 20_260_605,
+            s: 0,
+            l: String::new(),
+            u: "CARDAMOM".into(),
+            z: 100,
+        };
+        let all = vec![fut, opt, expired_opt, live_fut, unauthorized];
+        let mcx = tickvault_common::segment::segment_code_to_str(EXCHANGE_SEGMENT_MCX_COMM);
+        let f_labels = future_labels_from(&all, TODAY);
+        assert_eq!(
+            f_labels.get(&(55_001, mcx)).map(|s| &**s),
+            Some("GOLD-05Jun2026-FUT")
+        );
+        assert!(!f_labels.contains_key(&(55_004, mcx)));
+
+        let o_labels = option_labels_from(&all, TODAY);
+        assert_eq!(
+            o_labels.get(&(55_002, mcx)).map(|s| &**s),
+            Some("GOLD-27May2026-75000-CE")
+        );
+
+        let d_labels = derivative_labels_from(&all, TODAY);
+        assert_eq!(
+            d_labels.get(&(55_001, mcx)).map(|s| &**s),
+            Some("GOLD-05Jun2026-FUT")
+        );
+        assert_eq!(
+            d_labels.get(&(55_002, mcx)).map(|s| &**s),
+            Some("GOLD-27May2026-75000-CE")
+        );
+        assert_eq!(
+            d_labels.get(&(55_003, mcx)).map(|s| &**s),
+            Some("CRUDEOIL-05Jun2026-FUT"),
+            "live FUTCOM must beat expired OPTFUT sharing (55_003, MCX_COMM)"
+        );
+        assert!(!d_labels.contains_key(&(55_004, mcx)));
+    }
+
+    #[test]
+    fn test_overlay_mcx_futcom_spots_uses_front_month_and_ignores_optfut() {
+        let rows = vec![
+            ContractRow {
+                i: 1_001,
+                x: "MCX".into(),
+                c: "FUTCOM".into(),
+                e: 20_260_605,
+                s: 0,
+                l: String::new(),
+                u: "GOLD".into(),
+                z: 100,
+            },
+            ContractRow {
+                i: 1_002,
+                x: "MCX".into(),
+                c: "FUTCOM".into(),
+                e: 20_260_805,
+                s: 0,
+                l: String::new(),
+                u: "GOLD".into(),
+                z: 100,
+            },
+            // Future-only MCX major (not in 10 option chains) -> not inserted into option spot map
+            ContractRow {
+                i: 1_003,
+                x: "MCX".into(),
+                c: "FUTCOM".into(),
+                e: 20_260_605,
+                s: 0,
+                l: String::new(),
+                u: "ALUMINIUM".into(),
+                z: 100,
+            },
+            ContractRow {
+                i: 1_004,
+                x: "MCX".into(),
+                c: "OPTFUT".into(),
+                e: 20_260_527,
+                s: 7_500_000,
+                l: "CE".into(),
+                u: "SILVER".into(),
+                z: 30,
+            },
+        ];
+        let mut prices = HashMap::new();
+        prices.insert((1_001, EXCHANGE_SEGMENT_MCX_COMM), 7_525_000);
+        prices.insert((1_002, EXCHANGE_SEGMENT_MCX_COMM), 7_600_000);
+        prices.insert((1_003, EXCHANGE_SEGMENT_MCX_COMM), 24_000);
+        prices.insert((1_004, EXCHANGE_SEGMENT_MCX_COMM), 15_000);
+
+        let mut spot = HashMap::new();
+        let added = overlay_mcx_futcom_spots(&rows, &prices, TODAY, &mut spot);
+        assert_eq!(added, 1);
+        assert_eq!(spot.get("GOLD"), Some(&7_525_000));
+        assert!(!spot.contains_key("ALUMINIUM"));
+        assert!(!spot.contains_key("SILVER"));
+    }
+
+    #[test]
+    fn test_mcx_tier4_reserves_unpriced_nse_stock_options_on_cold_boot() {
+        let mut rows = Vec::new();
+        let mut spots = HashMap::new();
+        let mut id = 100_000_u64;
+
+        // 28 unpriced NSE stocks at 09:08 cold boot, each with 61 strikes (CE + PE):
+        // worst-case ±25 reserve = 28 * min(61, 51) * 2 = 2,856 slots.
+        for idx in 0..28_u32 {
+            let sym = format!("UNPRICED_{idx:02}");
+            for step in -30_i64..=30 {
+                for leg in [OptionLeg::Call, OptionLeg::Put] {
+                    rows.push(master_row(
+                        id,
+                        InstrumentClass::StockOption,
+                        "NSE",
+                        "D",
+                        &sym,
+                        20_260_528,
+                        1_000 + step * 10,
+                        leg,
+                    ));
+                    id += 1;
+                }
+            }
+        }
+        // Plus 1 shorter unpriced NSE stock with only 10 distinct strikes:
+        // exact capped reserve = min(10, 51) * 2 = 20 slots (not 102).
+        for step in 0..10_i64 {
+            for leg in [OptionLeg::Call, OptionLeg::Put] {
+                rows.push(master_row(
+                    id,
+                    InstrumentClass::StockOption,
+                    "NSE",
+                    "D",
+                    "SHORT_UNPRICED",
+                    20_260_528,
+                    500 + step * 10,
+                    leg,
+                ));
+                id += 1;
+            }
+        }
+        let expected_reserve = 28 * (2 * STOCK_OPTION_ATM_STRIKES_EACH_SIDE + 1) * 2 + 10 * 2;
+        assert_eq!(expected_reserve, 2_876);
+
+        // Priced MCX GOLD OPTFUT (61 strikes, full ±25 = 102 legs) + 1 MCX FUTCOM.
+        rows.push(master_row(
+            id,
+            InstrumentClass::CommodityFuture,
+            CSV_EXCHANGE_MCX,
+            CSV_SEGMENT_COMMODITY,
+            "GOLD",
+            20_260_605,
+            0,
+            OptionLeg::None,
+        ));
+        id += 1;
+        spots.insert("GOLD".to_owned(), 75_000 * 100);
+        for step in -30_i64..=30 {
+            for leg in [OptionLeg::Call, OptionLeg::Put] {
+                rows.push(master_row(
+                    id,
+                    InstrumentClass::CommodityOption,
+                    CSV_EXCHANGE_MCX,
+                    CSV_SEGMENT_COMMODITY,
+                    "GOLD",
+                    20_260_527,
+                    75_000 + step * 100,
+                    leg,
+                ));
+                id += 1;
+            }
+        }
+
+        // Capacity = 1 (MCX FUTCOM) + expected_reserve (2,876) + 22 (room for MCX ATM ±5 only).
+        // Without the reservation, Tier-4 MCX would consume all 102 slots and starve Tier-3!
+        let capacity = 1 + expected_reserve + 22;
+        let cold = select_contract_universe(&rows, &spots, TODAY, capacity);
+        assert_eq!(cold.commodity_futures, 1);
+        assert_eq!(cold.underlyings_without_spot, 29);
+        assert_eq!(
+            cold.commodity_atm_window_used, 5,
+            "Tier-4 MCX must shrink to the 22 slots left after reserving all 29 unpriced NSE stocks"
+        );
+        assert_eq!(cold.commodity_options, 22);
+        assert_eq!(
+            capacity.saturating_sub(cold.instruments.len()),
+            expected_reserve,
+            "all 28 x ±25 + 1 x 10 NSE stock-option slots must stay reserved"
+        );
+
+        // At 09:15 all 29 NSE stocks print: every single one gets its FULL ±25 (or 10) chain!
+        for idx in 0..28_u32 {
+            spots.insert(format!("UNPRICED_{idx:02}"), 1_000 * 100);
+        }
+        spots.insert("SHORT_UNPRICED".to_owned(), 550 * 100);
+        let warm = select_contract_universe(&rows, &spots, TODAY, capacity);
+        assert_eq!(warm.underlyings_without_spot, 0);
+        assert_eq!(warm.atm_window_used, STOCK_OPTION_ATM_STRIKES_EACH_SIDE);
+        assert_eq!(warm.stock_options, expected_reserve);
+        assert_eq!(warm.commodity_atm_window_used, 5);
+        assert_eq!(warm.commodity_options, 22);
+        assert_eq!(warm.instruments.len(), capacity);
+
+        // When capacity leaves 0 slots beyond futures + unpriced NSE reserve, Tier-4 MCX gets 0.
+        let zero_mcx =
+            select_contract_universe(&rows, &spots_only_gold(), TODAY, 1 + expected_reserve);
+        assert_eq!(zero_mcx.commodity_futures, 1);
+        assert_eq!(zero_mcx.commodity_options, 0);
+        assert_eq!(zero_mcx.commodity_atm_window_reason, "no_room");
+    }
+
+    fn spots_only_gold() -> HashMap<String, i64> {
+        let mut s = HashMap::new();
+        s.insert("GOLD".to_owned(), 75_000 * 100);
+        s
+    }
+
+    #[test]
+    fn test_mcx_tier4_options_excluded_from_backup_rank() {
+        let mut rows = Vec::new();
+        let mut spots = HashMap::new();
+        let mut id = 200_000_u64;
+
+        // NSE NIFTY index options (2 strikes)
+        for strike in [24_000_i64, 24_100] {
+            for leg in [OptionLeg::Call, OptionLeg::Put] {
+                rows.push(master_row(
+                    id,
+                    InstrumentClass::IndexOption,
+                    "NSE",
+                    "D",
+                    "NIFTY",
+                    20_260_528,
+                    strike,
+                    leg,
+                ));
+                id += 1;
+            }
+        }
+        // MCX GOLD OPTFUT right at ATM (distance_ppm == 0)
+        spots.insert("GOLD".to_owned(), 75_000 * 100);
+        for strike in [74_900_i64, 75_000, 75_100] {
+            for leg in [OptionLeg::Call, OptionLeg::Put] {
+                rows.push(master_row(
+                    id,
+                    InstrumentClass::CommodityOption,
+                    CSV_EXCHANGE_MCX,
+                    CSV_SEGMENT_COMMODITY,
+                    "GOLD",
+                    20_260_527,
+                    strike,
+                    leg,
+                ));
+                id += 1;
+            }
+        }
+
+        let sel = select_contract_universe(&rows, &spots, TODAY, 25_000);
+        assert_eq!(sel.index_options, 4);
+        assert_eq!(sel.commodity_options, 6);
+        assert_eq!(sel.backup_rank.len(), 4);
+        assert!(
+            sel.backup_rank
+                .iter()
+                .all(|inst| inst.segment != ExchangeSegment::McxComm),
+            "Tier-4 MCX OPTFUT must never enter backup_rank: {:?}",
+            sel.backup_rank
         );
     }
 }

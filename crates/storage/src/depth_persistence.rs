@@ -657,19 +657,19 @@ impl BookTimestampProblem {
 /// [`ensure_market_depth_book_table`] returns `Ensured`, so a spilled book
 /// record can no longer reach a QuestDB without the table, at any hour. The
 /// window advice in the remedy still matters for one thing: the empty-table
-/// self-heal runs only from 08:00 to 15:45 IST.
+/// self-heal runs only from 08:00 to 23:34/23:59 IST (Choice B MCX close).
 const MARKET_DEPTH_BOOK_TS_REMEDY: &str = "outside market hours, with the app stopped \
-     (after the 16:30 IST stop): run SELECT count() FROM market_depth_book. If it \
+     (after the 00:35 IST stop): run SELECT count() FROM market_depth_book. If it \
      is 0, DROP TABLE market_depth_book. If it has rows, keep them: RENAME TABLE \
      market_depth_book TO market_depth_book_lh01 (nothing is deleted; that copy \
      is not archived or swept, so decide separately whether to copy it to S3). \
      Then leave the app stopped until the scheduled 08:30 IST start: from 08:00 \
-     to 15:45 IST the depth spill replay is held, so the boot creates the new \
+     to 23:34/23:59 IST the depth spill replay is held, so the boot creates the new \
      table with ts before any spilled market_depth_book row reaches QuestDB. A \
      start outside that window replays data/spill/depth first, and a spilled \
      market_depth_book row would auto-create the table with the wrong timestamp \
      again. Until then depth is written to market_depth and nothing is lost. \
-     A boot from 08:00 to 15:45 IST renames this table aside itself \
+     A boot from 08:00 to 23:34/23:59 IST renames this table aside itself \
      (market_depth_book_lh01_<yyyymmdd>) only when it holds 0 rows with its WAL \
      fully applied and untouched; it never drops it, and never renames one with rows";
 
@@ -2515,10 +2515,17 @@ pub(crate) fn flush_failure_is_retryable(err: &questdb::Error) -> bool {
     matches!(err.code(), questdb::ErrorCode::SocketError)
 }
 
-/// Why a depth row stamped `ts_nanos` is refused before it reaches the buffer,
-/// or `None` when it may be written. Shared by [`DepthWriter::append_row`] and
-/// [`DepthWriter::append_book_row`] so the two layouts refuse the same rows.
-fn depth_arrival_window_refusal(ts_nanos: i64) -> Option<&'static str> {
+/// Segment-aware arrival window check shared by [`DepthWriter::append_row`],
+/// [`DepthWriter::append_book_row`], and [`DepthWriter::append_book_pair`].
+///
+/// Wave 47 (Quote 71): `MCX_COMM` (segment code `5`) uses Choice B
+/// `[09:00, 23:34)` summer / `[09:00, 23:59)` winter IST via
+/// [`tickvault_common::session_window::nanos_in_session_window_for_segment`]
+/// (which already includes `MCX_ARRIVAL_GRACE_SECS = 240` and stays `< 86_400`).
+/// All non-MCX segments (NSE/BSE/IDX) strictly retain
+/// [`tickvault_common::session_window::arrival_row_is_in_an_open_window`]
+/// (`[09:00, 15:45 + 240s)` + per-date Muhurat). O(1), zero allocation.
+fn depth_arrival_window_refusal_for_segment(ts_nanos: i64, segment: &str) -> Option<&'static str> {
     // The WAL sentinel first: a pre-TVW3 record carries no receipt,
     // which becomes exactly `IST_UTC_OFFSET_NANOS` after stamping.
     // It IS out of window, but "an old WAL format is being replayed"
@@ -2585,8 +2592,15 @@ fn depth_arrival_window_refusal(ts_nanos: i64) -> Option<&'static str> {
     // `ARRIVAL_GRACE_TAIL_SECS` (240) clears that measured maximum. It
     // graces the END only: a frame arriving at 08:58 is genuinely
     // pre-open and is still refused, because delivery lag makes a row
-    // late, never early. An 18:00 restart is still refused by 2h20m.
-    if !tickvault_common::session_window::arrival_row_is_in_an_open_window(ts_nanos) {
+    // late, never early. An 18:00 restart is still refused by 2h20m for
+    // NSE/BSE; MCX_COMM persists through Choice B [09:00, 23:34/23:59).
+    let seg_code = tickvault_common::segment::segment_str_to_code(segment).unwrap_or(u8::MAX);
+    let in_window = if seg_code == tickvault_common::constants::EXCHANGE_SEGMENT_MCX_COMM {
+        tickvault_common::session_window::nanos_in_session_window_for_segment(ts_nanos, seg_code)
+    } else {
+        tickvault_common::session_window::arrival_row_is_in_an_open_window(ts_nanos)
+    };
+    if !in_window {
         return Some(DEPTH_OUT_OF_WINDOW_REASONS[0]);
     }
     None
@@ -3025,7 +3039,7 @@ impl DepthWriter {
         // exchange timestamp exists in the depth protocol, so `None` is the
         // honest second argument -- passing `Some(row.ts_nanos)` would check
         // one number twice and could never produce a distinct verdict.
-        if let Some(reason) = depth_arrival_window_refusal(row.ts_nanos) {
+        if let Some(reason) = depth_arrival_window_refusal_for_segment(row.ts_nanos, row.segment) {
             self.out_of_window.note(reason);
             return Ok(());
         }
@@ -3083,7 +3097,7 @@ impl DepthWriter {
     /// `NaN` in its slot (it reads back null), so no level, side or packet is
     /// dropped by the change of layout.
     pub fn append_book_row(&mut self, row: &DepthBookRow<'_>) -> Result<()> {
-        if let Some(reason) = depth_arrival_window_refusal(row.ts_nanos) {
+        if let Some(reason) = depth_arrival_window_refusal_for_segment(row.ts_nanos, row.segment) {
             // Counted per LEVEL, as the level layout counts one per row.
             let levels = u64::try_from(row.prices.len()).unwrap_or(u64::MAX);
             self.out_of_window.note_n(reason, levels.max(1));
@@ -3224,7 +3238,8 @@ impl DepthWriter {
             // they always have.
             return (self.append_book_row(&bid), self.append_book_row(&ask));
         }
-        if let Some(reason) = depth_arrival_window_refusal(pair.ts_nanos) {
+        if let Some(reason) = depth_arrival_window_refusal_for_segment(pair.ts_nanos, pair.segment)
+        {
             // Counted per LEVEL per side, as two single appends count.
             for levels in [bid_levels, ask_levels] {
                 let levels = u64::try_from(levels).unwrap_or(u64::MAX);
@@ -7439,6 +7454,56 @@ mod wave44_cache_tests {
         invalidate_depth_spill_held_cache(&dir);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_wave47_depth_arrival_window_mcx_choice_b_and_nse_strict() {
+        let ist_ns = |y: i32, m: u32, d: u32, h: u32, min: u32, s: u32| -> i64 {
+            chrono::NaiveDate::from_ymd_opt(y, m, d)
+                .and_then(|date| date.and_hms_opt(h, min, s))
+                .expect("valid IST")
+                .and_utc()
+                .timestamp()
+                .saturating_mul(1_000_000_000)
+        };
+        // NSE/BSE accept within [09:00, 15:45 + 240s = 15:49) and refuse 15:49:00+.
+        assert_eq!(
+            depth_arrival_window_refusal_for_segment(ist_ns(2026, 7, 15, 15, 48, 59), "NSE_FNO"),
+            None
+        );
+        assert_eq!(
+            depth_arrival_window_refusal_for_segment(ist_ns(2026, 7, 15, 15, 49, 0), "NSE_FNO"),
+            Some(DEPTH_OUT_OF_WINDOW_REASONS[0])
+        );
+        assert_eq!(
+            depth_arrival_window_refusal_for_segment(ist_ns(2026, 12, 16, 18, 0, 0), "BSE_FNO"),
+            Some(DEPTH_OUT_OF_WINDOW_REASONS[0])
+        );
+        // MCX summer (2026-07-15): [09:00, 23:34).
+        assert_eq!(
+            depth_arrival_window_refusal_for_segment(ist_ns(2026, 7, 15, 23, 33, 59), "MCX_COMM"),
+            None
+        );
+        assert_eq!(
+            depth_arrival_window_refusal_for_segment(ist_ns(2026, 7, 15, 23, 34, 0), "MCX_COMM"),
+            Some(DEPTH_OUT_OF_WINDOW_REASONS[0])
+        );
+        // MCX winter (2026-12-16): [09:00, 23:59).
+        assert_eq!(
+            depth_arrival_window_refusal_for_segment(ist_ns(2026, 12, 16, 23, 58, 59), "MCX_COMM"),
+            None
+        );
+        assert_eq!(
+            depth_arrival_window_refusal_for_segment(ist_ns(2026, 12, 16, 23, 59, 0), "MCX_COMM"),
+            Some(DEPTH_OUT_OF_WINDOW_REASONS[0])
+        );
+    }
+}
+
+/// Why a depth row stamped `ts_nanos` is refused before it reaches the buffer,
+/// or `None` when it may be written (non-MCX default, test helper).
+#[cfg(test)]
+fn depth_arrival_window_refusal(ts_nanos: i64) -> Option<&'static str> {
+    depth_arrival_window_refusal_for_segment(ts_nanos, "")
 }
 
 #[cfg(test)]

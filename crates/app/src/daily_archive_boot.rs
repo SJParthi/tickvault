@@ -487,10 +487,16 @@ pub fn archive_session_day(date_ist: NaiveDate, secs_of_day_ist: u32) -> (NaiveD
     if secs_of_day_ist >= ARCHIVE_WINDOW_END_SECS_IST {
         return (date_ist, secs_of_day_ist);
     }
-    match date_ist.pred_opt() {
-        Some(previous) => (previous, secs_of_day_ist.saturating_add(SECS_PER_DAY)),
-        None => (date_ist, secs_of_day_ist),
+    let session_day =
+        tickvault_common::session_window::archive_session_day(date_ist, secs_of_day_ist);
+    if session_day == date_ist {
+        // Chrono's NaiveDate::MIN has no previous day; keep the clock on today.
+        return (date_ist, secs_of_day_ist);
     }
+    (
+        session_day,
+        tickvault_common::session_window::session_secs_since_trading_day_midnight(secs_of_day_ist),
+    )
 }
 
 /// The instant (Unix seconds) a daily pass of `session_day` must stop at:
@@ -528,6 +534,19 @@ const fn sweep_waits_for_muhurat(
             session_secs,
             secs_ist as u64,
         )
+}
+
+/// Whether a trading day's daily archive sweep must wait for live MCX Choice B
+/// capture to end (Wave 47, RT3-H3): waits until
+/// `mcx_persist_end_secs_of_day_ist(session_date)` (`23:34` summer / `23:59`
+/// winter IST) on regular trading days, never running at `15:45 IST` during
+/// live MCX evening traffic. Closed holidays and weekends return `false`.
+/// Pure over the installed calendar (`session_info`), O(1).
+#[must_use]
+pub fn sweep_waits_for_mcx(session_date: NaiveDate, now_session_secs: u32) -> bool {
+    tickvault_storage::partition_archive::daily_export::session_info(session_date).trading
+        && now_session_secs
+            < tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(session_date)
 }
 
 /// Hands the drain hold what a daily pass left (PR AA step 6, AA-5): its
@@ -634,6 +653,32 @@ pub fn should_measure_session(
 ) -> bool {
     !measured_or_refused
         && (TICK_PERSIST_END_SECS_OF_DAY_IST..SECS_PER_DAY).contains(&secs_into_session_day)
+        && process_saw_whole_session
+}
+
+/// Date-aware Choice B counterpart of [`should_measure_session`] (Wave 47,
+/// RT3-H3): on regular trading days waits until
+/// `mcx_persist_end_secs_of_day_ist(session_date)` (`23:34` summer / `23:59`
+/// winter IST) so evening MCX bytes are included in the session-size ring, and
+/// accepts `secs_into_session_day < SECS_PER_DAY + ARCHIVE_WINDOW_END_SECS_IST`
+/// (`00:00..07:30 D+1`) so post-midnight passes still measure trading day `D`.
+/// Pure over the installed calendar (`session_info`), O(1).
+#[must_use]
+pub fn should_measure_session_on(
+    session_date: NaiveDate,
+    measured_or_refused: bool,
+    secs_into_session_day: u32,
+    process_saw_whole_session: bool,
+) -> bool {
+    let min_secs =
+        if tickvault_storage::partition_archive::daily_export::session_info(session_date).trading {
+            tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(session_date)
+        } else {
+            TICK_PERSIST_END_SECS_OF_DAY_IST
+        };
+    let max_secs = SECS_PER_DAY.saturating_add(ARCHIVE_WINDOW_END_SECS_IST);
+    !measured_or_refused
+        && (min_secs..max_secs).contains(&secs_into_session_day)
         && process_saw_whole_session
 }
 
@@ -1020,6 +1065,10 @@ async fn run_daily_archive_loop(
             debug!("daily archive tick: waiting for today's Muhurat session to end");
             continue;
         }
+        if sweep_waits_for_mcx(today_date, now_secs) {
+            debug!("daily archive tick: waiting for today's MCX Choice B session to end");
+            continue;
+        }
 
         ledger.record(today);
         let attempt = ledger.attempts_on(today);
@@ -1036,12 +1085,13 @@ async fn run_daily_archive_loop(
             disk_before.is_some_and(|(free, total)| free < free_target_bytes(&ring, &cfg, total));
         let measured_or_refused = ring.has_day(today_date) || refused_day == Some(today);
         let saw_whole_session = process_saw_whole_session(armed_at_unix_secs, today_date);
-        let measure_day = should_measure_session(measured_or_refused, now_secs, saw_whole_session)
-            .then_some(today_date);
+        let measure_day =
+            should_measure_session_on(today_date, measured_or_refused, now_secs, saw_whole_session)
+                .then_some(today_date);
         if !saw_whole_session
             && !measured_or_refused
             && unseen_day_noted != Some(today)
-            && should_measure_session(false, now_secs, true)
+            && should_measure_session_on(today_date, false, now_secs, true)
         {
             unseen_day_noted = Some(today);
             info!(
@@ -1607,19 +1657,23 @@ mod tests {
     }
 
     /// The poll cadence must leave room for the attempt budget inside the
-    /// window the box is actually alive for (15:30 close → the daily stop,
-    /// 16:30 since 2026-10-22, plan item 64).
+    /// window the box is actually alive for (15:30 NSE close and 23:55 MCX
+    /// winter close -> Choice B scheduled daily stop 00:35 D+1 = 88,500 s).
     #[test]
     fn the_attempt_budget_fits_inside_the_evening_window() {
-        let window_secs = u64::from(crate::shutdown_class::SCHEDULED_DAILY_STOP_SECS_OF_DAY_IST)
-            - (15 * 3600 + 30 * 60);
-        assert_eq!(window_secs, 3600, "15:30 → 16:30 IST");
+        let stop_session_secs =
+            u64::from(tickvault_common::constants::SCHEDULED_DAILY_STOP_SESSION_SECS_IST);
+        let nse_window_secs = stop_session_secs - (15 * 3600 + 30 * 60);
+        assert_eq!(nse_window_secs, 32_700, "15:30 -> 00:35 D+1 IST");
+        let mcx_winter_window_secs = stop_session_secs
+            - u64::from(tickvault_common::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST);
+        assert_eq!(mcx_winter_window_secs, 2_400, "23:55 -> 00:35 D+1 IST");
         let needed = DAILY_ARCHIVE_POLL.as_secs() * u64::from(MAX_DAILY_ARCHIVE_ATTEMPTS);
         assert!(
-            needed <= window_secs,
+            needed <= mcx_winter_window_secs && needed <= nse_window_secs,
             "{MAX_DAILY_ARCHIVE_ATTEMPTS} attempts at {}s apart needs {needed}s, \
-             which does not fit the ~{window_secs}s the box is alive after the \
-             close — the later attempts would never be reached",
+             which does not fit the NSE ({nse_window_secs}s) or post-MCX winter \
+             ({mcx_winter_window_secs}s) evening window before 00:35 D+1 IST",
             DAILY_ARCHIVE_POLL.as_secs()
         );
     }
@@ -1952,6 +2006,82 @@ mod tests {
             !should_measure_session(false, end, false),
             "started after the session opened"
         );
+    }
+
+    #[test]
+    fn test_sweep_waits_for_mcx_blocks_live_mcx_summer_and_winter() {
+        let summer = NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer");
+        let winter = NaiveDate::from_ymd_opt(2026, 12, 16).expect("winter");
+        let saturday = NaiveDate::from_ymd_opt(2026, 12, 19).expect("saturday");
+        // Summer trading day: waits through 23:33:59, opens at 23:34:00.
+        assert!(sweep_waits_for_mcx(summer, 15 * 3_600 + 45 * 60));
+        assert!(sweep_waits_for_mcx(summer, 23 * 3_600 + 33 * 60 + 59));
+        assert!(!sweep_waits_for_mcx(summer, 23 * 3_600 + 34 * 60));
+        // Winter trading day: waits through 23:58:59, opens at 23:59:00 and post-midnight 00:05 D+1.
+        assert!(sweep_waits_for_mcx(winter, 15 * 3_600 + 45 * 60));
+        assert!(sweep_waits_for_mcx(winter, 23 * 3_600 + 58 * 60 + 59));
+        assert!(!sweep_waits_for_mcx(winter, 23 * 3_600 + 59 * 60));
+        assert!(!sweep_waits_for_mcx(winter, SECS_PER_DAY + 5 * 60));
+        // Weekend/closed day never waits for MCX.
+        assert!(!sweep_waits_for_mcx(saturday, 16 * 3_600));
+    }
+
+    #[test]
+    fn test_should_measure_session_on_waits_for_mcx_and_allows_post_midnight() {
+        let summer = NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer");
+        let winter = NaiveDate::from_ymd_opt(2026, 12, 16).expect("winter");
+        let summer_end = 23 * 3_600 + 34 * 60;
+        let winter_end = 23 * 3_600 + 59 * 60;
+        let window_cap = SECS_PER_DAY + ARCHIVE_WINDOW_END_SECS_IST;
+        // 15:45 IST is too early on a trading day (live MCX evening still running).
+        assert!(!should_measure_session_on(
+            summer,
+            false,
+            TICK_PERSIST_END_SECS_OF_DAY_IST,
+            true
+        ));
+        assert!(!should_measure_session_on(
+            summer,
+            false,
+            summer_end - 1,
+            true
+        ));
+        assert!(should_measure_session_on(summer, false, summer_end, true));
+        assert!(!should_measure_session_on(
+            winter,
+            false,
+            winter_end - 1,
+            true
+        ));
+        assert!(should_measure_session_on(winter, false, winter_end, true));
+        // Post-midnight [00:00..07:30 D+1) (86_400..113_400) is accepted!
+        assert!(should_measure_session_on(winter, false, SECS_PER_DAY, true));
+        assert!(should_measure_session_on(
+            winter,
+            false,
+            SECS_PER_DAY + 5 * 60,
+            true
+        ));
+        assert!(should_measure_session_on(
+            winter,
+            false,
+            window_cap - 1,
+            true
+        ));
+        assert!(!should_measure_session_on(winter, false, window_cap, true));
+        // Still respects measured_or_refused and process_saw_whole_session.
+        assert!(!should_measure_session_on(
+            winter,
+            true,
+            SECS_PER_DAY + 5 * 60,
+            true
+        ));
+        assert!(!should_measure_session_on(
+            winter,
+            false,
+            SECS_PER_DAY + 5 * 60,
+            false
+        ));
     }
 
     // Regression: 2026-11-09 — review of the finding-11 fix. A process
@@ -2493,5 +2623,20 @@ mod spawn_refusal_tests {
         if let Some(h) = handle {
             h.abort();
         }
+    }
+
+    #[test]
+    fn test_wave47_archive_session_day_cross_midnight_0005_to_0035_targets_day_d() {
+        use tickvault_common::constants::SCHEDULED_DAILY_STOP_SESSION_SECS_IST;
+        let mon = NaiveDate::from_ymd_opt(2026, 12, 28).expect("mon");
+        let tue = NaiveDate::from_ymd_opt(2026, 12, 29).expect("tue");
+        assert_eq!(archive_session_day(tue, 5 * 60), (mon, 86_700));
+        assert_eq!(
+            archive_session_day(tue, 35 * 60),
+            (mon, SCHEDULED_DAILY_STOP_SESSION_SECS_IST)
+        );
+        assert_eq!(archive_session_day(tue, 26_999), (mon, 113_399));
+        assert_eq!(archive_session_day(tue, 27_000), (tue, 27_000));
+        assert_eq!(archive_session_day(NaiveDate::MIN, 3), (NaiveDate::MIN, 3));
     }
 }

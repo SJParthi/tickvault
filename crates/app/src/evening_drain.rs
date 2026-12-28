@@ -89,18 +89,22 @@ const _: () = assert!(
     EVENING_DRAIN_LAST_RESTART_SECS_IST < EVENING_DRAIN_AFTERNOON_SECS_IST
         && EVENING_DRAIN_AFTERNOON_SECS_IST < EVENING_DRAIN_FIRST_SECS_IST
 );
-/// 16:25 IST: past the day's last 1-minute cross-verification attempt
-/// (it ends by 16:23), so a restart can no longer cut one short. Derived from
-/// the scheduled-stop window, which the cross-verification end bound is
-/// derived from too (2026-10-22, plan item 64, Quote 37 and §12.15.12: was
-/// 17:25 with the 17:30 stop).
+/// 16:25 IST (`59_100 s`): past the day's last NSE 1-minute cross-verification
+/// attempt (`XVERIFY_LAST_END_SECS_OF_DAY_IST = 16:23 IST`), so a restart can
+/// no longer cut one short. Decoupled from wall-clock
+/// `SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST` (Wave 47, Quote 71) so moving
+/// the Choice B weekday EC2 stop to `00:35 D+1` (`SCHEDULED_DAILY_STOP_SESSION_SECS_IST
+/// = 88_500`) never wraps or underflows this constant.
 pub const EVENING_DRAIN_XVERIFY_CLEAR_SECS_IST: u64 =
-    crate::shutdown_class::SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST as u64;
+    crate::dhan_live_crossverify_boot::XVERIFY_LAST_END_SECS_OF_DAY_IST + 120;
 
 const _: () = assert!(
     crate::dhan_live_crossverify_boot::XVERIFY_LAST_END_SECS_OF_DAY_IST
-        < EVENING_DRAIN_XVERIFY_CLEAR_SECS_IST,
-    "the evening drain may restart only after the last cross-verification attempt ends"
+        < EVENING_DRAIN_XVERIFY_CLEAR_SECS_IST
+        && EVENING_DRAIN_XVERIFY_CLEAR_SECS_IST
+            < tickvault_common::constants::SCHEDULED_DAILY_STOP_SESSION_SECS_IST as u64,
+    "the evening drain may restart only after the last cross-verification attempt ends \
+     and before the Choice B scheduled daily stop (00:35 D+1 = 88,500 s)"
 );
 /// The restarted boot's catch-up clock, in seconds.
 pub const EVENING_DRAIN_CATCHUP_BUDGET_SECS: u64 = 900;
@@ -678,6 +682,38 @@ pub fn evening_restart_blocked_by_muhurat(date: chrono::NaiveDate, secs_ist: u64
         tickvault_common::market_hours::installed_calendar_says_muhurat(date).unwrap_or(false);
     let session_secs = tickvault_common::market_hours::installed_muhurat_session_secs(date);
     restart_blocked_by_muhurat_info(is_muhurat, session_secs, secs_ist)
+}
+
+/// Post-MCX settle margin before an evening WAL drain restart may fire
+/// (5 minutes past `mcx_persist_end_secs_of_day_ist`: `23:39 IST` summer /
+/// `00:04 D+1` = `86_640` winter — well before `00:35 D+1` = `88_500`).
+pub const MCX_RESTART_SETTLE_MARGIN_SECS: u32 = 300;
+
+/// Wave 47 (Quote 71): returns `true` when an evening drain restart at
+/// `(date_ist, secs_ist)` would interrupt live Choice B MCX capture
+/// (`[09:00, mcx_persist_end_secs_of_day_ist(session_day) + 300s)`).
+///
+/// Never prematurely triggers at `16:30 IST` while MCX runs through
+/// `23:30`/`23:55 IST`; clears at `23:39 IST` summer / `00:04 D+1` winter
+/// (using [`tickvault_common::session_window::archive_session_day`] and
+/// [`tickvault_common::session_window::session_secs_since_trading_day_midnight`])
+/// so cross-midnight drain restarts run cleanly before and past the `00:35 D+1`
+/// (`SCHEDULED_DAILY_STOP_SESSION_SECS_IST = 88_500`) stop. Pure, O(1).
+#[must_use]
+pub fn restart_blocked_by_mcx_session(date_ist: chrono::NaiveDate, secs_ist: u32) -> bool {
+    let last_restart = u32::try_from(EVENING_DRAIN_LAST_RESTART_SECS_IST).unwrap_or(18_000);
+    let (session_day, session_secs) = if secs_ist < last_restart {
+        (
+            tickvault_common::session_window::archive_session_day(date_ist, secs_ist),
+            tickvault_common::session_window::session_secs_since_trading_day_midnight(secs_ist),
+        )
+    } else {
+        (date_ist, secs_ist)
+    };
+    let clear_secs = tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(session_day)
+        .saturating_add(MCX_RESTART_SETTLE_MARGIN_SECS);
+    session_secs >= tickvault_common::constants::MCX_OPEN_SECS_OF_DAY_IST
+        && session_secs < clear_secs
 }
 
 /// One evening decision.
@@ -1645,5 +1681,50 @@ mod tests {
             "store_state must refuse intermediate symlink ancestor"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_restart_blocked_by_mcx_session_protects_live_mcx_and_clears_before_0035_stop() {
+        let summer = chrono::NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer");
+        let winter = chrono::NaiveDate::from_ymd_opt(2026, 12, 16).expect("winter");
+        let winter_next = chrono::NaiveDate::from_ymd_opt(2026, 12, 17).expect("winter next");
+        // Never prematurely restart at 16:30 IST while MCX is live!
+        assert!(restart_blocked_by_mcx_session(summer, 16 * 3_600 + 30 * 60));
+        assert!(restart_blocked_by_mcx_session(winter, 16 * 3_600 + 30 * 60));
+        // Summer clears at 23:34 + 5m = 23:39 IST.
+        assert!(restart_blocked_by_mcx_session(
+            summer,
+            23 * 3_600 + 38 * 60 + 59
+        ));
+        assert!(!restart_blocked_by_mcx_session(
+            summer,
+            23 * 3_600 + 39 * 60
+        ));
+        // Winter clears at 23:59 + 5m = 00:04 D+1 IST (well before 00:35 stop).
+        assert!(restart_blocked_by_mcx_session(winter, 23 * 3_600 + 55 * 60));
+        assert!(restart_blocked_by_mcx_session(winter_next, 3 * 60 + 59));
+        assert!(!restart_blocked_by_mcx_session(winter_next, 4 * 60));
+        assert!(!restart_blocked_by_mcx_session(winter_next, 35 * 60));
+
+        // Wave 47 RT3-C4 / RT4-#1: wall-clock `today` past midnight on US DST
+        // transition boundaries maps once via `archive_session_day`:
+        // - 2026-03-08 is US DST spring-forward (summer, clears 23:39); at
+        //   2026-03-09 00:02 IST passing wall-clock `today = 2026-03-09`
+        //   resolves session_day = 2026-03-08 (summer -> unblocked), whereas
+        //   double-decrementing to 2026-03-07 (winter) would wrongly block.
+        let mar_09 = chrono::NaiveDate::from_ymd_opt(2026, 3, 9).expect("mar 9");
+        assert!(
+            !restart_blocked_by_mcx_session(mar_09, 2 * 60),
+            "2026-03-09 00:02 IST belongs to 2026-03-08 (summer) and must be unblocked"
+        );
+        // - 2026-11-01 is US DST fall-back (winter, clears 00:04 D+1); at
+        //   2026-11-02 00:02 IST passing wall-clock `today = 2026-11-02`
+        //   resolves session_day = 2026-11-01 (winter -> still settling).
+        let nov_02 = chrono::NaiveDate::from_ymd_opt(2026, 11, 2).expect("nov 2");
+        assert!(
+            restart_blocked_by_mcx_session(nov_02, 2 * 60),
+            "2026-11-02 00:02 IST belongs to 2026-11-01 (winter) and must stay blocked until 00:04"
+        );
+        assert!(!restart_blocked_by_mcx_session(nov_02, 4 * 60));
     }
 }

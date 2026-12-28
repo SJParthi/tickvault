@@ -132,27 +132,34 @@ fn deploy_instance_ignores_type_and_user_data_to_prevent_replace() {
 }
 
 /// Weekday-only schedule (trading days). Mon-Fri crons, not Mon-Sun.
-/// IST 08:30 start = 03:00 UTC; IST 16:30 stop = 11:00 UTC (operator Quote 37,
-/// 2026-10-21, plan item 64; the window was 08:30-17:30 from 2026-08-08 under
-/// Quote 14, which superseded the 2026-06-05 08:30-16:30 narrowing, which
-/// itself superseded the 2026-06-02 08:00-17:00 widening).
+/// IST 08:30 start = 03:00 UTC Mon-Fri; IST 00:35 (Tue-Sat) stop = 19:05 UTC
+/// Mon-Fri (operator Quote 71, 2026-12-27, Choice B full MCX session; supersedes
+/// the 2026-10-21 Quote 37 08:30-16:30 window, which superseded 2026-08-08
+/// Quote 14 08:30-17:30, 2026-06-05 08:30-16:30, and 2026-06-02 08:00-17:00).
 #[test]
 fn deploy_schedule_is_weekday_only() {
     let body = read(MAIN_TF);
+    let code = code_only(&body);
     assert!(
-        body.contains("cron(0 3 ? * MON-FRI *)"),
+        code.contains("cron(0 3 ? * MON-FRI *)"),
         "main.tf daily_start must be `cron(0 3 ? * MON-FRI *)` (08:30 IST, Mon-Fri)."
     );
     assert!(
-        body.contains("cron(0 11 ? * MON-FRI *)"),
-        "main.tf daily_stop must be `cron(0 11 ? * MON-FRI *)` (16:30 IST, Mon-Fri)."
+        code.contains("cron(5 19 ? * MON-FRI *)"),
+        "main.tf daily_stop must be `cron(5 19 ? * MON-FRI *)` (00:35 IST Tue-Sat / 19:05 UTC Mon-Fri, Quote 71)."
     );
-    // Inverted pin: the retired 17:30 IST stop must not return silently — it
-    // would bill an extra hour and the hard-stop guard would stop it at 17:05.
+    // Inverted pins: the retired 16:30 IST (11:00 UTC) and 17:30 IST (12:00 UTC)
+    // stop crons must not return on live lines — they would kill the Choice B
+    // MCX evening session hours before close.
     assert!(
-        !body.contains("cron(0 12 ? * MON-FRI *)"),
-        "the 17:30 IST stop cron is retired (operator moved the stop back to 16:30 IST, \
-         2026-10-21 Quote 37)."
+        !code.contains("cron(0 11 ? * MON-FRI *)"),
+        "the 16:30 IST stop cron is retired (operator moved the stop to 00:35 IST Tue-Sat, \
+         2026-12-27 Quote 71)."
+    );
+    assert!(
+        !code.contains("cron(0 12 ? * MON-FRI *)"),
+        "the 17:30 IST stop cron is retired (operator moved the stop to 00:35 IST Tue-Sat, \
+         2026-12-27 Quote 71)."
     );
     assert!(
         !body.contains("MON-SUN") && !body.contains("* * ? * * *"),

@@ -54,22 +54,39 @@ use crate::coverage_report::{
     CoverageInputs, CoverageReport, CoverageVerdict, SpotName, build_coverage, render_page,
     table_rows,
 };
-use crate::expiry_scope_check::{readiness_reason, secs_until_after_checked_day, ymd_of};
+use crate::expiry_scope_check::{readiness_reason, ymd_of};
 
 const NANOS_PER_SEC: i64 = 1_000_000_000;
 const NANOS_PER_DAY: i64 = 86_400 * NANOS_PER_SEC;
 
-/// IST second of the day the report starts: eleven minutes after capture ends,
-/// a minute behind the expiry check, so the two do not read at once.
+/// IST second of the day the preliminary NSE/BSE coverage report starts:
+/// eleven minutes after NSE capture ends, a minute behind the expiry check,
+/// so the two do not read at once.
 pub const REPORT_SECS_OF_DAY_IST: u32 = TICK_PERSIST_END_SECS_OF_DAY_IST + 660;
+
+/// Delay after MCX Choice B persist end (`23:34` summer / `23:59` winter IST)
+/// before running the authoritative post-MCX coverage report (`23:39` summer /
+/// `00:04 D+1` winter session-secs; Wave 47, RT3-H5).
+const POST_MCX_REPORT_DELAY_SECS: u32 = 300;
 
 /// Longest one run may take.
 pub const RUN_MAX_SECS: u64 = 1_500;
 
 const _: () = assert!(
     REPORT_SECS_OF_DAY_IST as u64 + RUN_MAX_SECS
-        < crate::shutdown_class::SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST as u64,
+        < (tickvault_common::constants::SCHEDULED_DAILY_STOP_SESSION_SECS_IST
+            - crate::shutdown_class::SCHEDULED_STOP_WINDOW_LEAD_SECS) as u64,
     "the report must end before the scheduled stop window opens"
+);
+
+const _: () = assert!(
+    (tickvault_common::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST
+        + tickvault_common::constants::MCX_ARRIVAL_GRACE_SECS
+        + POST_MCX_REPORT_DELAY_SECS) as u64
+        + RUN_MAX_SECS
+        < (tickvault_common::constants::SCHEDULED_DAILY_STOP_SESSION_SECS_IST
+            - crate::shutdown_class::SCHEDULED_STOP_WINDOW_LEAD_SECS) as u64,
+    "the winter post-MCX report must end before the Choice B stop window opens"
 );
 
 /// Longest wait for the day's candles to be final and saved.
@@ -124,8 +141,13 @@ const PAGE_KEEP_DAYS: i64 = 30;
 const PAGE_PREFIX: &str = "coverage-";
 const PAGE_SUFFIX: &str = ".txt";
 
-/// Day marker: a report that had every read has been written.
+/// Day marker: an authoritative post-MCX report that had every read has been
+/// written (never written by the preliminary `15:56` pass so `15:56..23:55`
+/// MCX outages are never masked by an early `Clean` marker; Wave 47, RT3-H5).
 const MARKER_TASK: &str = "coverage-report";
+
+/// Day marker: a post-MCX report of the day, whole or not, has been saved.
+const POST_MCX_MARKER_TASK: &str = "coverage-report-post-mcx";
 
 /// Day marker: a report of the day, whole or not, is on the page and in the
 /// table. The evening WAL restart waits for it
@@ -490,10 +512,83 @@ fn write_page(day: NaiveDate, page: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Seconds until today's report, 0 when its time has passed. Pure.
+/// Seconds until today's preliminary report, 0 when its time has passed. Pure.
 #[must_use]
 pub const fn secs_until_report(now_secs_of_day_ist: u32) -> u64 {
     REPORT_SECS_OF_DAY_IST.saturating_sub(now_secs_of_day_ist) as u64
+}
+
+/// Session-extended IST second when the authoritative post-MCX Choice B
+/// coverage report runs for regular trading day `day` (Wave 47, RT3-H5):
+/// `mcx_persist_end_secs_of_day_ist(day) + POST_MCX_REPORT_DELAY_SECS`
+/// (`23:39` = `85_140` summer / `00:04 D+1` = `86_640` winter), ensuring
+/// `15:56..23:55` MCX outages are audited rather than masked by an early
+/// `15:56` `Clean` marker. Pure, O(1).
+#[must_use]
+pub fn post_mcx_report_session_secs(day: NaiveDate) -> u32 {
+    tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(day)
+        .saturating_add(POST_MCX_REPORT_DELAY_SECS)
+}
+
+/// Resolves `(session_day, session_secs)` for coverage scheduling using the
+/// Choice B rollover (`00:00..07:30 D+1` belongs to trading day `D` with
+/// session-extended seconds `>= 86_400`, Wave 47, RT3-H5). Pure, O(1).
+#[must_use]
+pub fn coverage_session_day_and_secs(
+    date_ist: NaiveDate,
+    secs_of_day_ist: u32,
+) -> (NaiveDate, u32) {
+    if secs_of_day_ist >= crate::daily_archive_boot::ARCHIVE_WINDOW_END_SECS_IST {
+        return (date_ist, secs_of_day_ist);
+    }
+    let session_day =
+        tickvault_common::session_window::archive_session_day(date_ist, secs_of_day_ist);
+    if session_day == date_ist {
+        return (date_ist, secs_of_day_ist);
+    }
+    (
+        session_day,
+        tickvault_common::session_window::session_secs_since_trading_day_midnight(secs_of_day_ist),
+    )
+}
+
+/// Seconds to wait from `session_secs` (since `day`'s IST midnight, past
+/// `86_400` after midnight) until [`post_mcx_report_session_secs`]. Returns
+/// `0` once due. Pure, O(1).
+#[must_use]
+pub fn secs_until_post_mcx_report(day: NaiveDate, session_secs: u32) -> u64 {
+    u64::from(post_mcx_report_session_secs(day).saturating_sub(session_secs))
+}
+
+/// Seconds until the next session day starts (`session_day + 1` at `07:30 IST`,
+/// i.e. `ARCHIVE_WINDOW_END_SECS_IST`), or `0` when already past. Prevents
+/// post-midnight winter completions (`00:04 D+1`) from skipping `D+1` or
+/// busy-looping on `D` between `00:05` and `07:30 D+1` (Wave 47, RT3-H5).
+/// Pure, O(1).
+#[must_use]
+pub fn secs_until_next_session_day(session_day: NaiveDate, now_ist_nanos: i64) -> u64 {
+    let Some(next_day) = session_day.succ_opt() else {
+        return 0;
+    };
+    let next_start_secs = next_day
+        .and_hms_opt(0, 0, 0)
+        .map_or(0, |dt| dt.and_utc().timestamp())
+        .saturating_add(i64::from(
+            crate::daily_archive_boot::ARCHIVE_WINDOW_END_SECS_IST,
+        ));
+    let wake_ist_nanos = next_start_secs.saturating_mul(NANOS_PER_SEC);
+    let left = wake_ist_nanos.saturating_sub(now_ist_nanos);
+    if left <= 0 {
+        0
+    } else {
+        (left as u64).div_ceil(NANOS_PER_SEC as u64)
+    }
+}
+
+fn day_midnight_ist_nanos(day: NaiveDate) -> i64 {
+    day.and_hms_opt(0, 0, 0).map_or(0, |dt| {
+        dt.and_utc().timestamp().saturating_mul(NANOS_PER_SEC)
+    })
 }
 
 /// Registers the run counter, missed-instrument gauges, and given-up-rows
@@ -555,39 +650,85 @@ where
     tokio::spawn(async move {
         loop {
             let now_ist = now_utc_nanos().saturating_add(IST_UTC_OFFSET_NANOS);
-            let day = chrono::DateTime::from_timestamp(now_ist.div_euclid(NANOS_PER_SEC), 0)
-                .map(|at| at.date_naive())
-                .filter(|day| should_run_coverage_report_on_day(&calendar, *day));
-            if let Some(day) = day {
+            let now_date = chrono::DateTime::from_timestamp(now_ist.div_euclid(NANOS_PER_SEC), 0)
+                .map(|at| at.date_naive());
+            let now_secs =
+                u32::try_from(now_ist.rem_euclid(NANOS_PER_DAY) / NANOS_PER_SEC).unwrap_or(0);
+            let session = now_date.map(|d| coverage_session_day_and_secs(d, now_secs));
+            let day = session
+                .map(|(d, _)| d)
+                .filter(|d| should_run_coverage_report_on_day(&calendar, *d));
+            if let (Some(day), Some((_, session_secs))) = (day, session) {
                 let marker_done = tokio::task::spawn_blocking(move || {
                     crate::daily_task_marker::daily_marker_exists(MARKER_TASK, day)
                 })
                 .await
                 .unwrap_or(false);
                 if !marker_done {
-                    let second = now_ist.rem_euclid(NANOS_PER_DAY) / NANOS_PER_SEC;
-                    let wait = secs_until_report(u32::try_from(second).unwrap_or(0));
-                    tokio::time::sleep(Duration::from_secs(wait)).await;
-                    let run = run_one(&questdb, &universe, day, now_ist, &now_utc_nanos);
-                    if tokio::time::timeout(Duration::from_secs(RUN_MAX_SECS), run)
-                        .await
-                        .is_err()
-                    {
-                        error!(
-                            code = ErrorCode::WsGapSubscriptionBatching.code_str(),
-                            source = "coverage_report_timeout",
-                            %day,
-                            limit_secs = RUN_MAX_SECS,
-                            "today's coverage report did not finish in time"
-                        );
+                    let day_ist = day_midnight_ist_nanos(day);
+                    // Pass 1 (preliminary, before MCX close): runs at 15:56 IST,
+                    // writes page + rows + SAVED_MARKER_TASK, and NEVER writes
+                    // MARKER_TASK so 15:56..23:55 MCX outages are never masked.
+                    if session_secs < post_mcx_report_session_secs(day) {
+                        let wait = secs_until_report(session_secs);
+                        tokio::time::sleep(Duration::from_secs(wait)).await;
+                        run_one_bounded(&questdb, &universe, day, day_ist, &now_utc_nanos, false)
+                            .await;
                     }
+                    // Pass 2 (authoritative post-MCX): runs at 23:39 summer /
+                    // 00:04 D+1 winter session-secs and writes POST_MCX_MARKER_TASK
+                    // plus MARKER_TASK when every read succeeded.
+                    let cur_ist = now_utc_nanos().saturating_add(IST_UTC_OFFSET_NANOS);
+                    let cur_elapsed = u32::try_from(
+                        cur_ist
+                            .saturating_sub(day_ist)
+                            .max(0)
+                            .div_euclid(NANOS_PER_SEC),
+                    )
+                    .unwrap_or(u32::MAX);
+                    let post_wait = secs_until_post_mcx_report(day, cur_elapsed);
+                    tokio::time::sleep(Duration::from_secs(post_wait)).await;
+                    run_one_bounded(&questdb, &universe, day, day_ist, &now_utc_nanos, true).await;
                 }
             }
             let after = now_utc_nanos().saturating_add(IST_UTC_OFFSET_NANOS);
-            let sleep = secs_until_after_checked_day(now_ist, after);
+            let sleep = session.map_or(60, |(session_day, _)| {
+                secs_until_next_session_day(session_day, after)
+            });
             tokio::time::sleep(Duration::from_secs(sleep)).await;
         }
     })
+}
+
+async fn run_one_bounded(
+    questdb: &QuestDbConfig,
+    universe: &DhanUniverseConfig,
+    day: NaiveDate,
+    day_ist_nanos: i64,
+    now_utc_nanos: &(impl Fn() -> i64 + Sync),
+    is_post_mcx: bool,
+) {
+    let run = run_one(
+        questdb,
+        universe,
+        day,
+        day_ist_nanos,
+        now_utc_nanos,
+        is_post_mcx,
+    );
+    if tokio::time::timeout(Duration::from_secs(RUN_MAX_SECS), run)
+        .await
+        .is_err()
+    {
+        error!(
+            code = ErrorCode::WsGapSubscriptionBatching.code_str(),
+            source = "coverage_report_timeout",
+            %day,
+            is_post_mcx,
+            limit_secs = RUN_MAX_SECS,
+            "today's coverage report did not finish in time"
+        );
+    }
 }
 
 async fn run_one(
@@ -596,6 +737,7 @@ async fn run_one(
     day: NaiveDate,
     day_ist_nanos: i64,
     now_utc_nanos: &(impl Fn() -> i64 + Sync),
+    is_post_mcx: bool,
 ) {
     let now_unix_secs = || now_utc_nanos().div_euclid(NANOS_PER_SEC);
     let readiness = crate::dhan_live_crossverify_boot::live_side_readiness_with_clock(
@@ -624,10 +766,17 @@ async fn run_one(
     };
     // An app restarted after the close cannot show that the day's candles are
     // all saved. Its report would say less than the one already there, and
-    // would take its place as the newest.
+    // would take its place as the newest. For the authoritative post-MCX pass,
+    // check POST_MCX_MARKER_TASK so an earlier 15:56 SAVED_MARKER_TASK never
+    // prevents the post-MCX audit from running.
     if candles.is_none() {
+        let keep_marker = if is_post_mcx {
+            POST_MCX_MARKER_TASK
+        } else {
+            SAVED_MARKER_TASK
+        };
         let saved_marker = tokio::task::spawn_blocking(move || {
-            crate::daily_task_marker::daily_marker_exists(SAVED_MARKER_TASK, day)
+            crate::daily_task_marker::daily_marker_exists(keep_marker, day)
         })
         .await
         .unwrap_or(false);
@@ -635,6 +784,7 @@ async fn run_one(
             info!(
                 source = "coverage_report_kept",
                 %day,
+                is_post_mcx,
                 "coverage report: today already has one and this start cannot say more, so it is kept"
             );
             return;
@@ -674,7 +824,8 @@ async fn run_one(
     }
     for (task, due) in [
         (SAVED_MARKER_TASK, saved),
-        (MARKER_TASK, saved && every_read),
+        (POST_MCX_MARKER_TASK, is_post_mcx && saved),
+        (MARKER_TASK, is_post_mcx && saved && every_read),
     ] {
         if due {
             match tokio::task::spawn_blocking(move || {
@@ -997,5 +1148,83 @@ mod wave45_tests {
             .await
             .expect("exact-cap body must succeed");
         assert_eq!(body, r#"{"dataset":[]}"#);
+    }
+}
+
+#[cfg(test)]
+mod wave47_rt3_tests {
+    use super::*;
+
+    #[test]
+    fn test_post_mcx_report_session_secs_summer_and_winter() {
+        let summer = NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer");
+        let winter = NaiveDate::from_ymd_opt(2026, 12, 16).expect("winter");
+        // Summer: 23:34 + 5m = 23:39 (85_140). Winter: 23:59 + 5m = 00:04 D+1 (86_640).
+        assert_eq!(post_mcx_report_session_secs(summer), 23 * 3_600 + 39 * 60);
+        assert_eq!(post_mcx_report_session_secs(winter), 86_400 + 4 * 60);
+    }
+
+    #[test]
+    fn test_coverage_session_day_and_secs_cross_midnight_rollover() {
+        let mon = NaiveDate::from_ymd_opt(2026, 12, 28).expect("mon");
+        let tue = NaiveDate::from_ymd_opt(2026, 12, 29).expect("tue");
+        // Before 07:30 D+1 rolls back to trading day D with session-extended secs.
+        assert_eq!(coverage_session_day_and_secs(tue, 4 * 60), (mon, 86_640));
+        assert_eq!(
+            coverage_session_day_and_secs(tue, 7 * 3_600 + 29 * 60 + 59),
+            (mon, 86_400 + 7 * 3_600 + 29 * 60 + 59)
+        );
+        // At 07:30 D+1 starts session day D+1.
+        assert_eq!(
+            coverage_session_day_and_secs(tue, 7 * 3_600 + 30 * 60),
+            (tue, 7 * 3_600 + 30 * 60)
+        );
+        assert_eq!(
+            coverage_session_day_and_secs(mon, 15 * 3_600 + 56 * 60),
+            (mon, 15 * 3_600 + 56 * 60)
+        );
+    }
+
+    #[test]
+    fn test_secs_until_post_mcx_report_waits_for_mcx_close() {
+        let summer = NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer");
+        let winter = NaiveDate::from_ymd_opt(2026, 12, 16).expect("winter");
+        assert_eq!(
+            secs_until_post_mcx_report(summer, 23 * 3_600 + 34 * 60),
+            300
+        );
+        assert_eq!(secs_until_post_mcx_report(summer, 23 * 3_600 + 39 * 60), 0);
+        assert_eq!(secs_until_post_mcx_report(winter, 86_400), 240);
+        assert_eq!(secs_until_post_mcx_report(winter, 86_400 + 4 * 60), 0);
+        assert_eq!(secs_until_post_mcx_report(winter, 86_400 + 10 * 60), 0);
+    }
+
+    #[test]
+    fn test_secs_until_next_session_day_wakes_at_0730_next_day() {
+        let mon = NaiveDate::from_ymd_opt(2026, 12, 28).expect("mon");
+        let tue = NaiveDate::from_ymd_opt(2026, 12, 29).expect("tue");
+        let ist_nanos = |d: NaiveDate, h: u32, m: u32, s: u32| -> i64 {
+            d.and_hms_opt(h, m, s)
+                .expect("time")
+                .and_utc()
+                .timestamp()
+                .saturating_mul(NANOS_PER_SEC)
+        };
+        // Completing winter Monday at 00:06 Tuesday wakes at 07:30 Tuesday (7h 24m) — never skips Tuesday!
+        assert_eq!(
+            secs_until_next_session_day(mon, ist_nanos(tue, 0, 6, 0)),
+            7 * 3_600 + 24 * 60
+        );
+        // Completing summer Monday at 23:40 Monday wakes at 07:30 Tuesday (7h 50m).
+        assert_eq!(
+            secs_until_next_session_day(mon, ist_nanos(mon, 23, 40, 0)),
+            7 * 3_600 + 50 * 60
+        );
+        // Already past 07:30 Tuesday returns 0 immediately.
+        assert_eq!(
+            secs_until_next_session_day(mon, ist_nanos(tue, 7, 30, 0)),
+            0
+        );
+        assert_eq!(secs_until_next_session_day(mon, ist_nanos(tue, 8, 0, 0)), 0);
     }
 }

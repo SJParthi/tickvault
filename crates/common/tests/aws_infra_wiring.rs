@@ -284,27 +284,32 @@ fn test_single_prod_env_iam_systemd_and_dry_run_locked() {
 fn test_terraform_eventbridge_schedules_match_budget() {
     let content = std::fs::read_to_string(workspace_root().join("deploy/aws/terraform/main.tf"))
         .expect("main.tf must be readable"); // APPROVED: test
-    // Weekday start: 08:30 IST = 03:00 UTC Mon-Fri (operator narrowed the
-    // window back to 08:30-16:30 on 2026-06-05 — "make the aws instance start
-    // and stop from 8.30 am till 4.30 pm"; supersedes the 2026-06-02
-    // 08:00-17:00 widening).
+    let live: String = content
+        .lines()
+        .map(|l| l.split('#').next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    // Weekday start: 08:30 IST = 03:00 UTC Mon-Fri (unchanged across Quote 71).
     assert!(
-        content.contains("cron(0 3 ? * MON-FRI *)"),
+        live.contains("cron(0 3 ? * MON-FRI *)"),
         "main.tf missing weekday start schedule (03:00 UTC Mon-Fri = 08:30 IST)"
     );
-    // Weekday stop: 16:30 IST = 11:00 UTC Mon-Fri (operator Quote 37,
-    // 2026-10-21, plan item 64: "startign 8.30 am till 4 pm or 4.30 pm woudl be
-    // fine"; supersedes the 2026-08-08 Quote 14 08:30-17:30 widening).
+    // Weekday stop: 00:35 IST Tue-Sat = 19:05 UTC Mon-Fri (operator Quote 71,
+    // 2026-12-27, Choice B full MCX session; supersedes Quote 37 16:30 IST
+    // and Quote 14 17:30 IST).
     assert!(
-        content.contains("cron(0 11 ? * MON-FRI *)"),
-        "main.tf missing weekday stop schedule (11:00 UTC Mon-Fri = 16:30 IST)"
+        live.contains("cron(5 19 ? * MON-FRI *)"),
+        "main.tf missing weekday stop schedule (19:05 UTC Mon-Fri = 00:35 IST Tue-Sat, Quote 71)"
     );
-    // Inverted pin: the retired 17:30 IST stop must NOT come back silently. A
-    // longer window bills an extra hour every weekday and the hourly hard-stop
-    // guard (closing at 16:30) would force-stop the box at 17:05 and page.
+    // Inverted pins: the retired 16:30 IST and 17:30 IST stops must NOT return
+    // on live lines — they would kill the Choice B MCX evening session early.
     assert!(
-        !content.contains("cron(0 12 ? * MON-FRI *)"),
-        "the 17:30 IST stop cron is retired (operator moved the stop back to 16:30 IST, 2026-10-21 Quote 37)"
+        !live.contains("cron(0 11 ? * MON-FRI *)"),
+        "the 16:30 IST stop cron is retired (operator moved the stop to 00:35 IST Tue-Sat, 2026-12-27 Quote 71)"
+    );
+    assert!(
+        !live.contains("cron(0 12 ? * MON-FRI *)"),
+        "the 17:30 IST stop cron is retired (operator moved the stop to 00:35 IST Tue-Sat, 2026-12-27 Quote 71)"
     );
     // Negative asserts — the prior 7-day daily crons (every day, no MON-FRI
     // restriction) must NOT return. The weekday-only `? * MON-FRI` form is
@@ -889,20 +894,19 @@ fn test_aws_autopilot_selfheal_workflow_exists() {
         sh.contains("describe-instance-information"),
         "autopilot must verify the box is an SSM managed node"
     );
-    // 2026-06-02 fix: the self-start window must be the FULL 08:30-16:30 IST
-    // up-window, not just market hours (09:00-15:35). The pre-market gap
-    // (08:30-09:00) is when the universe is fetched + WS subscribes — a stopped
-    // box there is a real problem. Using is_market_window left autopilot
-    // waiting until 09:00 to rescue a failed 08:30 EventBridge start.
+    // 2026-12-27 (Quote 71): the self-start window is the FULL 08:30-00:35 IST
+    // Tue-Sat up-window (03:00-19:05 UTC Mon-Fri), not just market hours
+    // (09:00-15:35). Evaluating in UTC avoids the Sat/Mon midnight-IST weekday
+    // wrap while rescuing a failed 08:30 EventBridge start before 09:00.
     assert!(
         sh.contains("is_box_up_window"),
-        "autopilot must self-start a stopped box across the WHOLE 08:30-16:30 IST \
+        "autopilot must self-start a stopped box across the WHOLE 08:30-00:35 IST \
          up-window (is_box_up_window), not only market hours — otherwise a failed \
          08:30 EventBridge start is not rescued until 09:00 (2026-06-02 incident)"
     );
     assert!(
-        sh.contains("830") && sh.contains("1630"),
-        "is_box_up_window must encode the 08:30-16:30 IST bounds (830/1630)"
+        sh.contains("300") && sh.contains("1905"),
+        "is_box_up_window must encode the 03:00-19:05 UTC (= 08:30-00:35 IST) bounds (300/1905)"
     );
     // 2026-06-02 diagnostic (the 'A' fix): when the box is stopped during the
     // up-window, autopilot must report WHY the EventBridge auto-start failed

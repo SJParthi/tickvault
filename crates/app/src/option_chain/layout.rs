@@ -14,7 +14,12 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use chrono::NaiveDate;
+use tickvault_common::constants::{
+    CSV_EXCHANGE_MCX, CSV_INSTRUMENT_FUTCOM, CSV_INSTRUMENT_OPTFUT, EXCHANGE_SEGMENT_BSE_FNO,
+    EXCHANGE_SEGMENT_MCX_COMM, is_mcx_major_future_underlying, is_mcx_major_option_underlying,
+};
 use tickvault_common::contract_clock::DerivativeKind;
+use tickvault_common::expiry_days::date_of_ymd;
 use tickvault_common::moneyness::OptionLeg;
 use tickvault_common::types::OptionType;
 use tickvault_trading::brutex_host::contract_sheet::{ContractFacts, ContractKind, ContractLookup};
@@ -24,6 +29,7 @@ use super::ContractKey;
 use super::tap::holds_options;
 use crate::contract_facts::ContractFactsDay;
 use crate::contract_underlying_map::contract_label;
+use crate::dhan_contract_universe::{ContractRow, mcx_front_month_futcom_ids};
 use crate::expiry_scope_check::ymd_of;
 
 /// One listed contract.
@@ -66,10 +72,235 @@ pub struct Layout {
     pub unplaced: u32,
 }
 
+/// One listed MCX `OPTFUT` contract from the day's contract artifact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McxOptionFact {
+    pub security_id: u64,
+    pub underlying: Arc<str>,
+    pub leg: OptionLeg,
+    pub expiry_ymd: u32,
+    pub strike_paise: i64,
+    pub lot_size: u32,
+}
+
+/// MCX commodity derivative lookup for one IST day, built from today's
+/// `ContractRow` artifact (`dhan_contract_universe::read_contract_artifact`).
+///
+/// Maps authorized MCX `OPTFUT` contracts to their live front-month `FUTCOM`
+/// composite key `(futcom_id, EXCHANGE_SEGMENT_MCX_COMM)`, tracks known MCX
+/// `FUTCOM` futures so they are filtered out without counting as `unplaced`,
+/// and enforces fail-closed ambiguity when a live MCX `security_id` appears on
+/// two distinct contracts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct McxContractsDay {
+    pub day: Option<NaiveDate>,
+    options: HashMap<ContractKey, McxOptionFact>,
+    futures: HashSet<ContractKey>,
+    ambiguous: HashSet<ContractKey>,
+    front_month_owners: HashMap<Arc<str>, ContractKey>,
+}
+
+impl McxContractsDay {
+    /// Builds today's MCX contract lookup from raw daily artifact rows. Cold,
+    /// O(rows).
+    #[must_use]
+    pub fn from_rows(rows: &[ContractRow], today: NaiveDate) -> Self {
+        let today_ymd = ymd_of(today);
+        let front_month_owners: HashMap<Arc<str>, ContractKey> =
+            mcx_front_month_futcom_ids(rows, today_ymd)
+                .into_iter()
+                .map(|(underlying, fut_id)| {
+                    (
+                        Arc::from(underlying.as_str()),
+                        (fut_id, EXCHANGE_SEGMENT_MCX_COMM),
+                    )
+                })
+                .collect();
+
+        let mut names: HashMap<&str, Arc<str>> = HashMap::new();
+        let mut options: HashMap<ContractKey, McxOptionFact> = HashMap::new();
+        let mut futures_seen: HashMap<ContractKey, bool> = HashMap::new();
+        let mut live_unauthorized: HashSet<ContractKey> = HashSet::new();
+        let mut ambiguous: HashSet<ContractKey> = HashSet::new();
+
+        for row in rows {
+            if row.i == 0 || row.x != CSV_EXCHANGE_MCX {
+                continue;
+            }
+            if date_of_ymd(row.e).is_none() {
+                continue;
+            }
+            let key = (row.i, EXCHANGE_SEGMENT_MCX_COMM);
+            let trimmed = row.u.trim();
+            let is_live = row.e >= today_ymd;
+            match row.c.as_str() {
+                CSV_INSTRUMENT_OPTFUT => {
+                    if !is_mcx_major_option_underlying(trimmed)
+                        || row.u.chars().any(char::is_control)
+                        || row.s <= 0
+                    {
+                        if is_live {
+                            live_unauthorized.insert(key);
+                        }
+                        continue;
+                    }
+                    let leg = match row.l.as_str() {
+                        "CE" => OptionLeg::Ce,
+                        "PE" => OptionLeg::Pe,
+                        _ => continue,
+                    };
+                    let underlying =
+                        Arc::clone(names.entry(trimmed).or_insert_with(|| Arc::from(trimmed)));
+                    let fact = McxOptionFact {
+                        security_id: row.i,
+                        underlying,
+                        leg,
+                        expiry_ymd: row.e,
+                        strike_paise: row.s,
+                        lot_size: row.z,
+                    };
+                    match options.entry(key) {
+                        std::collections::hash_map::Entry::Vacant(slot) => {
+                            slot.insert(fact);
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut slot) => {
+                            let held = slot.get();
+                            match (held.expiry_ymd >= today_ymd, fact.expiry_ymd >= today_ymd) {
+                                (true, true) => {
+                                    if *held != fact {
+                                        ambiguous.insert(key);
+                                    }
+                                }
+                                (true, false) => {}
+                                (false, true) => {
+                                    slot.insert(fact);
+                                    ambiguous.remove(&key);
+                                }
+                                (false, false) => {
+                                    if fact.expiry_ymd > held.expiry_ymd {
+                                        slot.insert(fact);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                CSV_INSTRUMENT_FUTCOM => {
+                    if is_mcx_major_future_underlying(trimmed)
+                        && !row.u.chars().any(char::is_control)
+                    {
+                        futures_seen
+                            .entry(key)
+                            .and_modify(|live| *live |= is_live)
+                            .or_insert(is_live);
+                    } else if is_live {
+                        live_unauthorized.insert(key);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut futures: HashSet<ContractKey> = HashSet::with_capacity(futures_seen.len());
+        for (fut_key, fut_live) in futures_seen {
+            if let Some(opt) = options.get(&fut_key) {
+                let opt_live = opt.expiry_ymd >= today_ymd;
+                match (opt_live, fut_live) {
+                    (true, true) | (false, false) => {
+                        ambiguous.insert(fut_key);
+                    }
+                    (true, false) => {}
+                    (false, true) => {
+                        options.remove(&fut_key);
+                        futures.insert(fut_key);
+                    }
+                }
+            } else {
+                futures.insert(fut_key);
+            }
+        }
+
+        for key in live_unauthorized {
+            if options.get(&key).is_some_and(|o| o.expiry_ymd >= today_ymd)
+                || futures.contains(&key)
+            {
+                ambiguous.insert(key);
+            }
+        }
+
+        Self {
+            day: Some(today),
+            options,
+            futures,
+            ambiguous,
+            front_month_owners,
+        }
+    }
+
+    /// Unambiguous authorized MCX `OPTFUT` contract for `security_id`. O(1).
+    #[must_use]
+    pub(super) fn option_of(&self, security_id: u64) -> Option<&McxOptionFact> {
+        let key = (security_id, EXCHANGE_SEGMENT_MCX_COMM);
+        if self.ambiguous.contains(&key) {
+            return None;
+        }
+        self.options.get(&key)
+    }
+
+    /// Whether `security_id` on `MCX_COMM` is a known authorized `FUTCOM`
+    /// future (and not ambiguous). O(1).
+    #[must_use]
+    pub(super) fn is_known_future(&self, security_id: u64) -> bool {
+        let key = (security_id, EXCHANGE_SEGMENT_MCX_COMM);
+        !self.ambiguous.contains(&key) && self.futures.contains(&key)
+    }
+
+    /// Front-month `FUTCOM` composite key `(futcom_id, EXCHANGE_SEGMENT_MCX_COMM)`
+    /// for an authorized MCX underlying. O(1).
+    #[must_use]
+    pub(super) fn front_month_owner(&self, underlying: &str) -> Option<ContractKey> {
+        self.front_month_owners.get(underlying).copied()
+    }
+
+    /// Front-month `FUTCOM` owner key for an MCX `OPTFUT` security id. O(1).
+    #[must_use]
+    pub(super) fn owner_of_option(&self, security_id: u64) -> Option<ContractKey> {
+        let opt = self.option_of(security_id)?;
+        self.front_month_owner(&opt.underlying)
+    }
+
+    /// Canonical candle label (`UNDERLYING-DDMonYYYY-STRIKE-CE/PE`) for an
+    /// authorized MCX `OPTFUT` security id. O(1).
+    #[must_use]
+    pub(super) fn contract_name(&self, security_id: u64) -> Option<String> {
+        let opt = self.option_of(security_id)?;
+        Some(contract_label(
+            &opt.underlying,
+            opt.expiry_ymd,
+            opt.strike_paise,
+            opt.leg.as_str(),
+        ))
+    }
+
+    fn known_options(&self) -> impl Iterator<Item = &McxOptionFact> {
+        self.options
+            .iter()
+            .filter(|(key, _)| !self.ambiguous.contains(*key))
+            .map(|(_, opt)| opt)
+    }
+}
+
+const fn is_derivative_watch_segment(segment: u8) -> bool {
+    holds_options(segment) || segment == EXCHANGE_SEGMENT_BSE_FNO
+}
+
 const fn kind_of(kind: ContractKind) -> DerivativeKind {
     match kind {
         ContractKind::IndexOption | ContractKind::IndexFuture => DerivativeKind::Index,
-        ContractKind::StockOption | ContractKind::StockFuture => DerivativeKind::Stock,
+        ContractKind::StockOption
+        | ContractKind::StockFuture
+        | ContractKind::CommodityOption
+        | ContractKind::CommodityFuture => DerivativeKind::Stock,
     }
 }
 
@@ -107,19 +338,24 @@ pub fn build_layout(
     let watched: HashSet<ContractKey> = watched
         .iter()
         .copied()
-        .filter(|key| holds_options(key.1))
+        .filter(|key| is_derivative_watch_segment(key.1))
         .collect();
     let mut owners: HashMap<GroupId<'_>, Option<ContractKey>> = HashMap::new();
     let mut unplaced = 0;
     for key in &watched {
         match facts.lookup(key.0, key.1) {
-            ContractLookup::Known(f) if f.option.is_some() => {
+            ContractLookup::Known(f) if f.option.is_some() && holds_options(key.1) => {
                 let held = owners.entry(group_id(f)).or_default();
                 if held.is_none() {
-                    *held = owner(*key);
+                    let candidate = owner(*key);
+                    *held = if key.1 == EXCHANGE_SEGMENT_MCX_COMM {
+                        candidate.filter(|o| o.1 == EXCHANGE_SEGMENT_MCX_COMM)
+                    } else {
+                        candidate
+                    };
                 }
             }
-            // Known futures share NSE_FNO / BSE_FNO with options; they belong
+            // Known futures (NSE/BSE/MCX) and refused BSE options belong
             // outside the option chain and are never "unplaced".
             ContractLookup::Known(_) => {}
             _ => unplaced += 1,
@@ -128,7 +364,8 @@ pub fn build_layout(
     let mut listed: HashMap<GroupId<'_>, Vec<(&ContractFacts, OptionLeg)>> =
         HashMap::with_capacity(owners.len());
     for f in facts.known_contracts() {
-        if let Some(leg) = leg_of(f)
+        if holds_options(f.key.exchange_segment)
+            && let Some(leg) = leg_of(f)
             && owners.contains_key(&group_id(f))
         {
             listed.entry(group_id(f)).or_default().push((f, leg));
@@ -196,6 +433,123 @@ pub fn build_layout(
             } else {
                 DerivativeKind::Index
             },
+            expiry_ymd,
+            strikes: count(strikes.len()),
+            watched: count(rows.iter().filter(|r| r.watched).count()),
+            ladder,
+            rows: from..layout.rows.len(),
+        });
+    }
+    layout
+}
+
+/// Builds the day's option-chain shape across NSE F&O (`facts`) and MCX
+/// commodities (`mcx`), keeping strict composite `(security_id, segment)`
+/// isolation and resolving MCX `OPTFUT` owners to their front-month `FUTCOM`
+/// key `(futcom_id, EXCHANGE_SEGMENT_MCX_COMM)`. Pure, cold.
+#[must_use]
+pub fn build_layout_with_mcx(
+    facts: &ContractFactsDay,
+    mcx: Option<&McxContractsDay>,
+    watched: &[ContractKey],
+    owner: impl Fn(ContractKey) -> Option<ContractKey>,
+) -> Layout {
+    let Some(mcx_day) = mcx else {
+        return build_layout(facts, watched, owner);
+    };
+    let mut non_mcx: Vec<ContractKey> = Vec::with_capacity(watched.len());
+    let mut mcx_watched: HashSet<ContractKey> = HashSet::new();
+    for &key in watched {
+        if key.1 == EXCHANGE_SEGMENT_MCX_COMM {
+            mcx_watched.insert(key);
+        } else {
+            non_mcx.push(key);
+        }
+    }
+    let mut layout = build_layout(facts, &non_mcx, &owner);
+    if mcx_watched.is_empty() {
+        return layout;
+    }
+
+    type McxGroupId<'a> = (&'a str, u32);
+    let mut mcx_owners: HashMap<McxGroupId<'_>, Option<ContractKey>> = HashMap::new();
+    for &key in &mcx_watched {
+        if let Some(opt) = mcx_day.option_of(key.0) {
+            let held = mcx_owners
+                .entry((opt.underlying.as_ref(), opt.expiry_ymd))
+                .or_default();
+            if held.is_none() {
+                *held = owner(key)
+                    .filter(|o| o.1 == EXCHANGE_SEGMENT_MCX_COMM)
+                    .or_else(|| mcx_day.front_month_owner(&opt.underlying));
+            }
+        } else if mcx_day.is_known_future(key.0) {
+            // Known MCX FUTCOM shares segment 5 with OPTFUT and is never unplaced.
+        } else {
+            layout.unplaced = layout.unplaced.saturating_add(1);
+        }
+    }
+
+    let mut listed: HashMap<McxGroupId<'_>, Vec<&McxOptionFact>> =
+        HashMap::with_capacity(mcx_owners.len());
+    for opt in mcx_day.known_options() {
+        let gid = (opt.underlying.as_ref(), opt.expiry_ymd);
+        if mcx_owners.contains_key(&gid) {
+            listed.entry(gid).or_default().push(opt);
+        }
+    }
+    let mut ids: Vec<McxGroupId<'_>> = listed.keys().copied().collect();
+    ids.sort_unstable();
+
+    for id in ids {
+        let Some(mut legs) = listed.remove(&id) else {
+            continue;
+        };
+        legs.sort_unstable_by_key(|opt| {
+            (opt.strike_paise, opt.leg == OptionLeg::Pe, opt.security_id)
+        });
+        let (underlying, expiry_ymd) = id;
+        let ladder = StrikeLadder::new(
+            underlying,
+            EXCHANGE_SEGMENT_MCX_COMM,
+            expiry_ymd,
+            legs.iter().map(|opt| ListedLeg {
+                strike_paise: opt.strike_paise,
+                leg: opt.leg,
+                security_id: Some(opt.security_id),
+            }),
+        );
+        let rungs: HashMap<i64, u32> = ladder
+            .iter()
+            .flat_map(StrikeLadder::strikes)
+            .zip(0u32..)
+            .collect();
+        let from = layout.rows.len();
+        layout.rows.extend(legs.iter().map(|opt| {
+            let key = (opt.security_id, EXCHANGE_SEGMENT_MCX_COMM);
+            LayoutRow {
+                key,
+                contract: Arc::from(contract_label(
+                    underlying,
+                    expiry_ymd,
+                    opt.strike_paise,
+                    opt.leg.as_str(),
+                )),
+                leg: opt.leg,
+                strike_paise: opt.strike_paise,
+                rung: rungs.get(&opt.strike_paise).copied(),
+                lot: (opt.lot_size > 0).then_some(opt.lot_size),
+                lot_in_doubt: false,
+                watched: mcx_watched.contains(&key),
+            }
+        }));
+        let rows = layout.rows.get(from..).unwrap_or(&[]);
+        let strikes: HashSet<i64> = rows.iter().map(|r| r.strike_paise).collect();
+        layout.groups.push(LayoutGroup {
+            underlying: Arc::from(underlying),
+            underlying_key: mcx_owners.get(&id).copied().flatten(),
+            option_segment: EXCHANGE_SEGMENT_MCX_COMM,
+            kind: DerivativeKind::Stock,
             expiry_ymd,
             strikes: count(strikes.len()),
             watched: count(rows.iter().filter(|r| r.watched).count()),
@@ -361,5 +715,186 @@ mod tests {
         assert_eq!(l.groups.len(), 1);
         assert_eq!(&*l.groups[0].underlying, "NIFTY");
         assert_eq!(l.rows.len(), 4);
+    }
+
+    fn mcx_fut(id: u64, underlying: &str, expiry: u32, lot: u32) -> ContractRow {
+        ContractRow {
+            i: id,
+            x: CSV_EXCHANGE_MCX.into(),
+            c: CSV_INSTRUMENT_FUTCOM.into(),
+            e: expiry,
+            s: 0,
+            l: String::new(),
+            u: underlying.into(),
+            z: lot,
+        }
+    }
+
+    fn mcx_opt(
+        id: u64,
+        underlying: &str,
+        expiry: u32,
+        strike_paise: i64,
+        leg: &str,
+        lot: u32,
+    ) -> ContractRow {
+        ContractRow {
+            i: id,
+            x: CSV_EXCHANGE_MCX.into(),
+            c: CSV_INSTRUMENT_OPTFUT.into(),
+            e: expiry,
+            s: strike_paise,
+            l: leg.into(),
+            u: underlying.into(),
+            z: lot,
+        }
+    }
+
+    #[test]
+    fn test_from_rows_maps_mcx_front_month_futcom_and_rejects_unauthorized_and_ambiguous() {
+        let expired = 20_261_220;
+        let front = 20_261_229;
+        let far = 20_270_128;
+        let rows = vec![
+            // Expired front candidate must be skipped; live front beats far month.
+            mcx_fut(80_000, "CRUDEOIL", expired, 100),
+            mcx_fut(80_002, "CRUDEOIL", far, 100),
+            mcx_fut(80_001, "CRUDEOIL", front, 100),
+            // Futures-only authorized MCX underlying: known future, NOT an option.
+            mcx_fut(80_010, "ALUMINIUM", front, 5_000),
+            mcx_opt(80_011, "ALUMINIUM", front, 25_000, "CE", 5_000),
+            // Unauthorized MCX commodity: refused as both future and option.
+            mcx_fut(80_020, "CARDAMOM", front, 100),
+            mcx_opt(80_021, "CARDAMOM", front, 100_000, "CE", 100),
+            // Authorized CRUDEOIL OPTFUT strikes.
+            mcx_opt(81_001, "CRUDEOIL", front, 600_000, "CE", 100),
+            mcx_opt(81_002, "CRUDEOIL", front, 600_000, "PE", 100),
+            // Live cross-class collision on id 89_000 -> ambiguous (refused).
+            mcx_fut(89_000, "GOLD", front, 100),
+            mcx_opt(89_000, "GOLD", front, 7_500_000, "CE", 100),
+        ];
+
+        let mcx = McxContractsDay::from_rows(&rows, today());
+        assert_eq!(mcx.day, Some(today()));
+        assert_eq!(
+            mcx.front_month_owner("CRUDEOIL"),
+            Some((80_001, EXCHANGE_SEGMENT_MCX_COMM))
+        );
+        assert_eq!(
+            mcx.owner_of_option(81_001),
+            Some((80_001, EXCHANGE_SEGMENT_MCX_COMM))
+        );
+        assert_eq!(
+            mcx.contract_name(81_001).as_deref(),
+            Some("CRUDEOIL-29Dec2026-6000-CE")
+        );
+        assert!(mcx.is_known_future(80_001));
+        assert!(mcx.is_known_future(80_010));
+        assert!(!mcx.is_known_future(80_020));
+        assert!(mcx.option_of(80_011).is_none());
+        assert!(mcx.option_of(80_021).is_none());
+        assert!(mcx.option_of(89_000).is_none());
+        assert!(!mcx.is_known_future(89_000));
+    }
+
+    #[test]
+    fn test_build_layout_with_mcx_admits_mcx_optfut_refuses_bse_options_and_isolates_composite_keys()
+     {
+        use tickvault_common::constants::EXCHANGE_SEGMENT_NSE_FNO;
+
+        // Share security_id = NIFTY_IDS across NSE_FNO and MCX_COMM to prove composite isolation.
+        let mut nse_bse_rows = chain(
+            "OPTIDX",
+            "NIFTY",
+            EXPIRY,
+            &[2_400_000, 2_405_000],
+            NIFTY_IDS,
+        );
+        // Known BSE option MUST be refused from the option chain (BSE is SENSEX spot & futures only).
+        nse_bse_rows.push(ContractRow {
+            i: 70_001,
+            x: "BSE".into(),
+            c: "OPTIDX".into(),
+            e: EXPIRY,
+            s: 8_000_000,
+            l: "CE".into(),
+            u: "SENSEX".into(),
+            z: 20,
+        });
+        let table = facts(&nse_bse_rows);
+
+        let mcx_rows = vec![
+            mcx_fut(90_001, "CRUDEOIL", EXPIRY, 100),
+            mcx_fut(90_002, "CRUDEOIL", 20_270_128, 100),
+            mcx_opt(NIFTY_IDS, "CRUDEOIL", EXPIRY, 600_000, "CE", 100),
+            mcx_opt(NIFTY_IDS + 1, "CRUDEOIL", EXPIRY, 600_000, "PE", 100),
+            mcx_opt(NIFTY_IDS + 2, "CRUDEOIL", EXPIRY, 605_000, "CE", 100),
+            mcx_opt(NIFTY_IDS + 3, "CRUDEOIL", EXPIRY, 605_000, "PE", 100),
+        ];
+        let mcx = McxContractsDay::from_rows(&mcx_rows, today());
+
+        let watched_keys = [
+            (NIFTY_IDS, EXCHANGE_SEGMENT_NSE_FNO),
+            (NIFTY_IDS, EXCHANGE_SEGMENT_MCX_COMM),
+            (90_001, EXCHANGE_SEGMENT_MCX_COMM), // known MCX FUTCOM -> ignored, not unplaced
+            (70_001, EXCHANGE_SEGMENT_BSE_FNO),  // known BSE OPTIDX -> refused from groups
+        ];
+        // Even with a naive NSE owner closure returning `(13, 0)` for everything,
+        // MCX must reject the non-MCX owner and resolve to `(90_001, MCX_COMM)`.
+        let l = build_layout_with_mcx(&table, Some(&mcx), &watched_keys, |_| Some((13, 0)));
+        assert_eq!(l.unplaced, 0);
+        assert_eq!(l.groups.len(), 2);
+
+        let nse_group = l
+            .groups
+            .iter()
+            .find(|g| g.option_segment == EXCHANGE_SEGMENT_NSE_FNO)
+            .expect("NSE NIFTY group");
+        assert_eq!(&*nse_group.underlying, "NIFTY");
+        assert_eq!(nse_group.underlying_key, Some((13, 0)));
+        assert_eq!(nse_group.rows.len(), 4);
+
+        let mcx_group = l
+            .groups
+            .iter()
+            .find(|g| g.option_segment == EXCHANGE_SEGMENT_MCX_COMM)
+            .expect("MCX CRUDEOIL group");
+        assert_eq!(&*mcx_group.underlying, "CRUDEOIL");
+        assert_eq!(
+            mcx_group.underlying_key,
+            Some((90_001, EXCHANGE_SEGMENT_MCX_COMM))
+        );
+        assert_eq!(mcx_group.rows.len(), 4);
+        assert_eq!(mcx_group.strikes, 2);
+        assert_eq!(mcx_group.watched, 1);
+
+        // No BSE_FNO group may ever appear in the layout.
+        assert!(
+            l.groups
+                .iter()
+                .all(|g| g.option_segment != EXCHANGE_SEGMENT_BSE_FNO)
+        );
+
+        // Unlisted MCX key still counts as unplaced.
+        let mut with_unknown_mcx = watched_keys.to_vec();
+        with_unknown_mcx.push((999_999, EXCHANGE_SEGMENT_MCX_COMM));
+        let l2 = build_layout_with_mcx(&table, Some(&mcx), &with_unknown_mcx, |_| Some((13, 0)));
+        assert_eq!(l2.unplaced, 1);
+    }
+
+    #[test]
+    fn test_kind_of_maps_commodity_derivatives_to_stock() {
+        assert_eq!(kind_of(ContractKind::IndexOption), DerivativeKind::Index);
+        assert_eq!(kind_of(ContractKind::IndexFuture), DerivativeKind::Index);
+        assert_eq!(kind_of(ContractKind::StockOption), DerivativeKind::Stock);
+        assert_eq!(kind_of(ContractKind::StockFuture), DerivativeKind::Stock);
+        assert_eq!(
+            kind_of(ContractKind::CommodityOption),
+            DerivativeKind::Stock
+        );
+        assert_eq!(
+            kind_of(ContractKind::CommodityFuture),
+            DerivativeKind::Stock
+        );
     }
 }

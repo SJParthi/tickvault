@@ -94,8 +94,11 @@ pub const DEFAULT_BUDGET_KILL_USD: f64 = 185.0;
 /// The configured ceiling (`BUDGET_KILL_USD` / `DEFAULT_BUDGET_KILL_USD`) was
 /// $225 as a September-2026-only allowance, and is $150 again since 2026-10-01. `effective_budget_kill_usd` clamps
 /// every other month back to this value IN CODE, so October is protected even
-/// if the scheduled 1-Oct revert of the terraform value is late or never lands.
-pub const STANDING_BUDGET_KILL_USD: f64 = 54.0;
+/// 2026-12-27 (operator Quote 71, MCX Choice B): raised to **$80, GST
+/// included** ($80.00 * ₹92.19 = ₹7,375.20 <= ₹7,500/mo) for the widened
+/// 08:30–00:35 IST weekday schedule, superseding Quote 66 ($54) and Quote 67
+/// ($66 December-only).
+pub const STANDING_BUDGET_KILL_USD: f64 = 80.0;
 
 // A clamp must never RAISE the line: the standing ceiling may not sit above
 // the configured (September-allowance) fallback.
@@ -125,16 +128,14 @@ pub const NOVEMBER_2026_ALLOWANCE: (i32, u32) = (2026, 11);
 /// The line November 2026 is capped at, whatever is configured (Quote 52; raised $90 -> $140 by Quote 59, 2026-11-14).
 pub const NOVEMBER_2026_KILL_USD: f64 = 140.0;
 
-/// December 2026 only (operator Quote 67, 2026-12-24, "yes keep it"): $47.32
-/// was already spent by 24 December, so the $54 line would have stopped the box
-/// on Monday 28 December in market hours. The month ends above $54 even with
-/// the server off; the last four trading days add about $3.90. From January
-/// 2027 the standing line applies again.
+/// December 2026 allowance (originally Quote 67 at $66, raised to $80 by
+/// operator Quote 71 on 2026-12-27 to match the $80 standing line for MCX
+/// Choice B).
 pub const DECEMBER_2026_ALLOWANCE: (i32, u32) = (2026, 12);
 
-/// The line December 2026 is capped at, whatever is configured (Quote 67).
-/// Projected bill: about $63.
-pub const DECEMBER_2026_KILL_USD: f64 = 66.0;
+/// The line December 2026 is capped at, whatever is configured (Quote 71: $80,
+/// matching `STANDING_BUDGET_KILL_USD`).
+pub const DECEMBER_2026_KILL_USD: f64 = 80.0;
 
 // Each one-month line must sit between the standing line and the configured
 // fallback, so the clamp never raises a configured value.
@@ -311,6 +312,28 @@ pub async fn read_drain_hold<S: SsmApi>(
     crate::drain_hold::drain_hold_verdict(raw.as_deref(), now_utc.timestamp())
 }
 
+/// Read the drain hold using the Muhurat-day earliest honoured time
+/// (`16:25 IST` = `MUHURAT_HOLD_EARLIEST_IST_SECS`), so a post-Muhurat drain
+/// hold in `[16:25, 07:30)` IST is honoured rather than ignored until `00:30 IST`.
+async fn read_drain_hold_for_muhurat<S: SsmApi>(
+    ssm: &S,
+    env: &GuardEnv,
+    now_utc: DateTime<Utc>,
+) -> crate::drain_hold::DrainHold {
+    let raw = match ssm.get_parameter(&env.drain_hold_param).await {
+        Ok(raw) => Some(raw),
+        Err(exc) => {
+            info!(error = %exc, "drain hold unavailable — no hold");
+            None
+        }
+    };
+    crate::drain_hold::drain_hold_verdict_with_earliest(
+        raw.as_deref(),
+        now_utc.timestamp(),
+        crate::drain_hold::MUHURAT_HOLD_EARLIEST_IST_SECS,
+    )
+}
+
 /// One described instance — the fields this guard reads.
 #[derive(Debug, Clone, Default)]
 pub struct GuardInstance {
@@ -382,33 +405,42 @@ pub trait SsmApi {
     async fn put_parameter(&self, name: &str, value: &str) -> Result<(), String>;
 }
 
-/// Mon-Fri 08:30-**16:30** IST (inclusive both ends).
+/// Mon-Fri UTC trading days, 08:30 IST to **00:35 D+1 IST** (= 03:00–19:05 UTC,
+/// inclusive both ends, i.e., `< 19:06 UTC`).
 ///
 /// 2026-08-08 (operator Quote 14): the close moved 16:30 -> 17:30 with the
 /// 9-hour trading window. This constant is LOAD-BEARING, not cosmetic: this
-/// guard runs HOURLY and force-stops any box running OUTSIDE the window, so
-/// leaving it at 16:30 while EventBridge stops at 17:30 would have had the
-/// guard kill the box at 17:00 every day and page — silently cancelling the
-/// extra hour the operator paid for.
+/// guard runs HOURLY and force-stops any box running OUTSIDE the window.
 ///
 /// 2026-10-22 (operator Quote 37, plan item 64): the close moved back 17:30 ->
-/// 16:30 with the daily stop, now derived from the start watchdog's stop
-/// trigger ([`UP_WINDOW_CLOSE_IST_HHMM`]) so the two cannot drift. A box held
-/// past 16:30 by the Quote 31 drain hold is left alone by the out-of-window
-/// arm below while the hold is fresh.
-/// The guard NEVER stops the box during the window on schedule grounds —
-/// only a budget breach may stop it in-window.
+/// 16:30 with the daily stop.
+///
+/// 2026-12-27 (operator Quote 71, MCX Choice B): the close moved 16:30 ->
+/// 00:35 D+1 IST (`19:05 UTC` inclusive on UTC trading day `D`, zero midnight
+/// wrap). Using `now_utc.date_naive()` avoids the midnight-IST weekday bug:
+/// - `Sat 00:20 IST` = `Fri 18:50 UTC` -> Friday trading day, IN window;
+/// - `Sat 00:35 IST` = `Fri 19:05 UTC` -> IN window (inclusive);
+/// - `Sat 00:36 IST` = `Fri 19:06 UTC` -> OUT;
+/// - `Mon 00:20 IST` = `Sun 18:50 UTC` -> Sunday (non-trading), OUT.
+///
+/// A box held past 00:35 IST by the Quote 31 drain hold is left alone by the
+/// out-of-window arm below while the hold is fresh. The guard NEVER stops the
+/// box during the window on schedule grounds — only a budget breach may stop
+/// it in-window.
 pub fn in_up_window(now_utc: DateTime<Utc>) -> bool {
-    if !crate::nse_calendar::is_nse_trading_day_at(now_utc) {
+    if !crate::nse_calendar::is_nse_trading_day(now_utc.date_naive()) {
         return false;
     }
-    let ist_now = now_utc.with_timezone(&ist());
-    let hhmm = ist_now.hour() * 100 + ist_now.minute();
-    (830..=UP_WINDOW_CLOSE_IST_HHMM).contains(&hhmm)
+    let open_utc_minutes = crate::start_watchdog::START_TRIGGER_UTC_HOUR * 60
+        + crate::start_watchdog::START_TRIGGER_UTC_MINUTE;
+    let close_utc_minutes = crate::start_watchdog::STOP_TRIGGER_UTC_HOUR * 60
+        + crate::start_watchdog::STOP_TRIGGER_UTC_MINUTE;
+    let utc_minutes = now_utc.hour() * 60 + now_utc.minute();
+    (open_utc_minutes..=close_utc_minutes).contains(&utc_minutes)
 }
 
-/// The up-window's close as IST `hhmm` (1630), derived from the daily stop
-/// trigger (`start_watchdog::STOP_TRIGGER_IST_SECS_OF_DAY`).
+/// The up-window's close as IST `hhmm` (`35` = `00:35 IST`), derived from the
+/// daily stop trigger (`start_watchdog::STOP_TRIGGER_IST_SECS_OF_DAY`).
 pub const UP_WINDOW_CLOSE_IST_HHMM: u32 =
     ((crate::start_watchdog::STOP_TRIGGER_IST_SECS_OF_DAY / 3600) * 100
         + (crate::start_watchdog::STOP_TRIGGER_IST_SECS_OF_DAY % 3600) / 60) as u32;
@@ -1420,7 +1452,8 @@ pub async fn run_guard<E: Ec2Api, N: SnsApi, V: EventsApi, B: BudgetsApi, P: Ssm
     // 1b. The drain hold (operator Quote 31, 2026-10-21): the app keeps the
     //     box up after the close until the day's data is in the database.
     //     Read HERE only, after the in-window budget path above has returned.
-    //     Never honoured from 07:30 IST to 16:25 IST (`drain_hold`).
+    //     Never honoured from 07:30 IST to 00:30 IST on regular weekdays, or
+    //     from 07:30 IST to 16:25 IST on configured Muhurat dates (`drain_hold`).
     //
     //     The budget stop is NEVER gated on the hold (Quote 31 REJECT row):
     //     before honouring a hold, run the SAME budget evaluation the
@@ -1428,7 +1461,12 @@ pub async fn run_guard<E: Ec2Api, N: SnsApi, V: EventsApi, B: BudgetsApi, P: Ssm
     //     breach take the same breach stop (stop, latch, disable the start
     //     rule, page). A spend-lookup error keeps the in-window fail-safe
     //     posture: never stop on it, so the hold is then honoured.
-    let drain_hold = read_drain_hold(ssm, &env.drain_hold_param, now_utc).await;
+    let earliest = crate::drain_hold::earliest_ist_secs_for(now_utc, &env.muhurat_sessions);
+    let drain_hold = if earliest == crate::drain_hold::MUHURAT_HOLD_EARLIEST_IST_SECS {
+        read_drain_hold_for_muhurat(ssm, env, now_utc).await
+    } else {
+        read_drain_hold(ssm, &env.drain_hold_param, now_utc).await
+    };
     if let crate::drain_hold::DrainHold::Active { until_unix } = drain_hold {
         let effective_env = GuardEnv {
             budget_kill_usd: effective_budget_kill_usd(
@@ -1592,7 +1630,7 @@ pub async fn run_guard<E: Ec2Api, N: SnsApi, V: EventsApi, B: BudgetsApi, P: Ssm
 _instance_: `{}`\n\
 _was_state_: {state}\n\
 Hourly out-of-window guard found the box running OUTSIDE the\n\
-08:30-16:30 IST Mon-Fri window. EventBridge 16:30 stop (or a\n\
+08:30-00:35 IST Mon-Fri trading window. EventBridge 00:35 stop (or a\n\
 manual start) left it up. Now stopped to protect the budget.\n",
             env.instance_id
         ),
@@ -1795,13 +1833,14 @@ mod tests {
             .expect("valid test timestamp")
     }
 
-    // 2026-07-07 is a Tuesday. 04:30 UTC = 10:00 IST (inside 08:30-16:30).
+    // 2026-07-07 is a Tuesday. 04:30 UTC = 10:00 IST (inside 08:30-00:35).
     fn in_window() -> DateTime<Utc> {
         utc(2026, 7, 7, 4, 30)
     }
-    // Tuesday 14:00 UTC = 19:30 IST (outside window).
+    // Tue 2026-07-07 20:00 UTC = Wed 2026-07-08 01:30 IST (outside 08:30-00:35
+    // window AND inside the [00:30, 07:30) IST drain-hold honoured window).
     fn out_of_window() -> DateTime<Utc> {
-        utc(2026, 7, 7, 14, 0)
+        utc(2026, 7, 7, 20, 0)
     }
     // 2026-07-04 is a Saturday, 10:00 IST — weekday gate must reject.
     fn saturday() -> DateTime<Utc> {
@@ -2090,15 +2129,24 @@ mod tests {
     }
 
     #[test]
-    fn test_1630_ist_is_in_and_1631_is_out() {
-        // 2026-10-22 (Quote 37, plan item 64): the close moved back to 16:30.
-        // 11:00 UTC = 16:30 IST; 11:01 UTC = 16:31 IST (Tuesday).
-        assert_eq!(UP_WINDOW_CLOSE_IST_HHMM, 1630);
+    fn test_0035_ist_is_in_and_0036_is_out() {
+        // 2026-12-27 (Quote 71, MCX Choice B): close moved 16:30 -> 00:35 D+1 IST
+        // (19:05 UTC inclusive on trading day D).
+        assert_eq!(UP_WINDOW_CLOSE_IST_HHMM, 35);
+        // Tue 2026-07-07 11:00 UTC (16:30 IST) and 19:05 UTC (Wed 00:35 IST) are IN.
         assert!(in_up_window(utc(2026, 7, 7, 11, 0)));
-        assert!(!in_up_window(utc(2026, 7, 7, 11, 1)));
-        // 17:30 IST (the close from 2026-08-08 to 2026-10-22) is now OUT, so
-        // the hourly guard is the backstop for a missed 16:30 stop.
-        assert!(!in_up_window(utc(2026, 7, 7, 12, 0)));
+        assert!(in_up_window(utc(2026, 7, 7, 19, 5)));
+        // 19:06 UTC (Wed 00:36 IST) and 20:00 UTC (Wed 01:30 IST) are OUT.
+        assert!(!in_up_window(utc(2026, 7, 7, 19, 6)));
+        assert!(!in_up_window(utc(2026, 7, 7, 20, 0)));
+        // Midnight-IST weekday regression:
+        // Sat 2026-07-04 00:20 / 00:35 IST = Fri 2026-07-03 18:50 / 19:05 UTC -> IN!
+        assert!(in_up_window(utc(2026, 7, 3, 18, 50)));
+        assert!(in_up_window(utc(2026, 7, 3, 19, 5)));
+        assert!(!in_up_window(utc(2026, 7, 3, 19, 6)));
+        // Mon 2026-07-06 00:20 / 00:35 IST = Sun 2026-07-05 18:50 / 19:05 UTC -> OUT!
+        assert!(!in_up_window(utc(2026, 7, 5, 18, 50)));
+        assert!(!in_up_window(utc(2026, 7, 5, 19, 5)));
     }
 
     // --- MtdUsd (AWS Budgets since 2026-10-22, plan item 63) ---------------
@@ -2494,8 +2542,8 @@ aws events enable-rule --name tv-prod-daily-start\n"
             FakeSns::default(),
             FakeEvents::new(),
         );
-        // out_of_window() is 2026-07-07 14:00 UTC; the marker runs to 18:00.
-        let ssm = FakeSsm::empty().keep_alive("2026-07-07T18:00:00Z");
+        // out_of_window() is 2026-07-07 20:00 UTC; the marker runs to 23:00.
+        let ssm = FakeSsm::empty().keep_alive("2026-07-07T23:00:00Z");
         let out = run_scenario(
             &ec2,
             &sns,
@@ -2525,7 +2573,7 @@ aws events enable-rule --name tv-prod-daily-start\n"
             FakeSns::default(),
             FakeEvents::new(),
         );
-        let ssm = FakeSsm::empty().keep_alive("2026-07-07T13:00:00Z");
+        let ssm = FakeSsm::empty().keep_alive("2026-07-07T19:30:00Z");
         let out = run_scenario(
             &ec2,
             &sns,
@@ -2540,7 +2588,7 @@ aws events enable-rule --name tv-prod-daily-start\n"
     }
 
     /// A box launched inside the grace window is a manual start still in
-    /// use, not a failed 16:30 stop — left alone, exactly as the curfew does.
+    /// use, not a failed 00:35 stop — left alone, exactly as the curfew does.
     /// Saturday 2026-07-04 03:20 UTC (08:50 IST) is out of window; the fake
     /// reports a launch 20 minutes earlier, inside the 45-minute grace.
     #[tokio::test]
@@ -2585,7 +2633,7 @@ aws events enable-rule --name tv-prod-daily-start\n"
             FakeSns::default(),
             FakeEvents::new(),
         );
-        let ssm = FakeSsm::empty().keep_alive("2026-07-07T18:00:00Z");
+        let ssm = FakeSsm::empty().keep_alive("2026-07-07T23:00:00Z");
         let out = run_scenario(
             &ec2,
             &sns,
@@ -3370,9 +3418,9 @@ aws events enable-rule --name tv-prod-daily-start\n"
     #[test]
     fn effective_ceiling_october_2026_keeps_the_configured_line() {
         // Quote 33 (2026-10-21): October had spent $119.20 by the 20th, so the
-        // standing line ($54 since Quote 66; was $62 under Quote 54) never applies to October.
+        // standing line ($80 since Quote 71; was $54 under Quote 66) never applies to October.
         assert_eq!(effective_budget_kill_usd(170.0, 2026, 10), 170.0);
-        assert_eq!(effective_budget_kill_usd(225.0, 2026, 8), 54.0);
+        assert_eq!(effective_budget_kill_usd(225.0, 2026, 8), 80.0);
     }
 
     #[test]
@@ -3435,32 +3483,34 @@ aws events enable-rule --name tv-prod-daily-start\n"
     #[test]
     fn test_regression_effective_ceiling_november_2026_is_the_140_dollar_line() {
         // Regression: 2026-11-11 — November 2026 only is $90 (Quote 52), $140 since
-        // Quote 59 (2026-11-14); the
-        // standing line is $54 from December (Quote 66; was $62 under Quote 54).
+        // Quote 59 (2026-11-14); the standing line is $80 from December 2026 onward
+        // (Quote 71, 2026-12-27; was $54/$66 under Quotes 66/67).
         assert_eq!(effective_budget_kill_usd(170.0, 2026, 11), 140.0);
         assert_eq!(
             effective_budget_kill_usd(185.0, 2026, 11),
             NOVEMBER_2026_KILL_USD
         );
-        assert_eq!(effective_budget_kill_usd(170.0, 2027, 11), 54.0);
-        assert_eq!(effective_budget_kill_usd(170.0, 2026, 12), 66.0);
-        assert_eq!(effective_budget_kill_usd(170.0, 2027, 12), 54.0);
-        assert_eq!(effective_budget_kill_usd(170.0, 2027, 10), 54.0);
+        assert_eq!(effective_budget_kill_usd(170.0, 2027, 11), 80.0);
+        assert_eq!(effective_budget_kill_usd(170.0, 2026, 12), 80.0);
+        assert_eq!(effective_budget_kill_usd(170.0, 2027, 12), 80.0);
+        assert_eq!(effective_budget_kill_usd(170.0, 2027, 10), 80.0);
     }
 
     #[test]
-    fn test_quote66_standing_line_is_54_and_december_2026_alone_is_66() {
-        // Operator Quote 66 (2026-12-14, strict <= ₹5,000/mo at ₹92.19/USD): $54 a
-        // month, GST included (superseding Quote 54's $62). December 2026 alone
-        // is $66 (Quote 67). November is $140 (Quote 59).
-        assert!((STANDING_BUDGET_KILL_USD - 54.0).abs() < f64::EPSILON);
+    fn test_quote71_standing_line_and_december_2026_are_80() {
+        // Operator Quote 71 (2026-12-27, MCX Choice B, <= ₹7,500/mo at ₹92.19/USD):
+        // $80/mo GST included (~₹7,375.20), superseding Quote 66 ($54) and
+        // Quote 67 ($66 December-only). November remains $140 (Quote 59);
+        // October remains $185 (Quote 45).
+        assert!((STANDING_BUDGET_KILL_USD - 80.0).abs() < f64::EPSILON);
+        assert!((DECEMBER_2026_KILL_USD - 80.0).abs() < f64::EPSILON);
         assert_eq!(
             effective_budget_kill_usd(DEFAULT_BUDGET_KILL_USD, 2026, 12),
-            66.0
+            80.0
         );
         assert_eq!(
             effective_budget_kill_usd(DEFAULT_BUDGET_KILL_USD, 2027, 1),
-            54.0
+            80.0
         );
         assert_eq!(
             effective_budget_kill_usd(DEFAULT_BUDGET_KILL_USD, 2026, 11),
@@ -3475,10 +3525,9 @@ aws events enable-rule --name tv-prod-daily-start\n"
     #[test]
     fn effective_ceiling_other_years_september_is_still_clamped() {
         // The allowance is one billing month, never "every September".
-        // The same holds for December (Quote 67).
-        assert_eq!(effective_budget_kill_usd(225.0, 2025, 12), 54.0);
-        assert_eq!(effective_budget_kill_usd(225.0, 2027, 9), 54.0);
-        assert_eq!(effective_budget_kill_usd(225.0, 2025, 9), 54.0);
+        assert_eq!(effective_budget_kill_usd(225.0, 2025, 12), 80.0);
+        assert_eq!(effective_budget_kill_usd(225.0, 2027, 9), 80.0);
+        assert_eq!(effective_budget_kill_usd(225.0, 2025, 9), 80.0);
     }
 
     #[test]
@@ -3602,19 +3651,19 @@ aws events enable-rule --name tv-prod-daily-start\n"
     }
 
     #[tokio::test]
-    async fn test_quote66_january_line_is_54_and_quote67_december_is_66() {
-        // Operator Quote 66 (2026-12-14): the standing line is $54, GST included
-        // (<= ₹5,000/mo at ₹92.19/USD). $53 month-to-date must not stop the box;
-        // $55 must. December 2026 alone runs to $66 (Quote 67).
+    async fn test_quote71_december_and_january_lines_are_80() {
+        // Operator Quote 71 (2026-12-27, MCX Choice B): standing & December 2026
+        // line is $80, GST included (<= ₹7,500/mo at ₹92.19/USD). $79 must not
+        // stop the box; $81 must.
         let env = GuardEnv {
             budget_kill_usd: DEFAULT_BUDGET_KILL_USD,
             ..test_env()
         };
         for (now, spend, should_stop) in [
-            (utc(2026, 12, 28, 4, 30), 65.0, false),
-            (utc(2026, 12, 28, 4, 30), 67.0, true),
-            (utc(2027, 1, 14, 4, 30), 53.0, false),
-            (utc(2027, 1, 14, 4, 30), 55.0, true),
+            (utc(2026, 12, 28, 4, 30), 79.0, false),
+            (utc(2026, 12, 28, 4, 30), 81.0, true),
+            (utc(2027, 1, 14, 4, 30), 79.0, false),
+            (utc(2027, 1, 14, 4, 30), 81.0, true),
         ] {
             let (ec2, sns, events) = (
                 FakeEc2::new("running"),
@@ -3644,10 +3693,7 @@ aws events enable-rule --name tv-prod-daily-start\n"
             if should_stop {
                 let published = sns.published.borrow();
                 assert!(
-                    published[0].message.contains(&format!(
-                        ">= ${} stop-budget",
-                        if now.month() == 12 { 66 } else { 54 }
-                    )),
+                    published[0].message.contains(">= $80 stop-budget"),
                     "the breach page must name the month's line: {}",
                     published[0].message
                 );
@@ -3720,14 +3766,14 @@ aws events enable-rule --name tv-prod-daily-start\n"
         assert!(ec2.stopped.borrow().is_empty());
         assert!(events.disabled.borrow().is_empty());
         // November 2026: the same configured $185 is clamped to $140 (Quote 59);
-        // December 2026 to $66 (Quote 67); then the standing $54 (Quote 66).
+        // December 2026 onward to $80 (Quote 71).
         assert_eq!(
             effective_budget_kill_usd(DEFAULT_BUDGET_KILL_USD, 2026, 11),
             140.0
         );
         assert_eq!(
             effective_budget_kill_usd(DEFAULT_BUDGET_KILL_USD, 2026, 12),
-            66.0
+            80.0
         );
     }
 
@@ -3859,13 +3905,14 @@ aws events enable-rule --name tv-prod-daily-start\n"
         );
     }
 
-    /// The budget stop is NEVER gated on the hold. 16:28 IST is inside the
-    /// up-window AND inside the hours a hold counts, so a fresh hold exists
-    /// here; the breach still stops, latches, disables and pages, and the
-    /// breach path never even reads SSM.
+    /// The budget stop is NEVER gated on the hold. 00:33 IST (19:03 UTC) is
+    /// inside the up-window (`03:00..=19:05 UTC`) AND inside the hours a hold
+    /// counts (`[00:30, 07:30)` IST), so a fresh hold exists here; the breach
+    /// still stops, latches, disables and pages, and the breach path never
+    /// even reads SSM.
     #[tokio::test]
     async fn test_in_window_breach_ignores_an_active_drain_hold() {
-        let now = utc(2026, 7, 7, 10, 58); // Tue 16:28 IST
+        let now = utc(2026, 7, 7, 19, 3); // Wed 00:33 IST (Tue UTC trading day)
         let (ec2, sns, events) = (
             FakeEc2::new("running"),
             FakeSns::default(),
@@ -3931,11 +3978,12 @@ aws events enable-rule --name tv-prod-daily-start\n"
     }
 
     /// Review fix (2026-10-21): an ACTIVE hold never shields a budget breach.
-    /// Out of window (19:00 IST) with a fresh hold, a breached month still
-    /// takes the full breach stop: stop, latch, disable the start rule, page.
+    /// Out of window (01:30 IST = 20:00 UTC) with a fresh hold, a breached
+    /// month still takes the full breach stop: stop, latch, disable the start
+    /// rule, page.
     #[tokio::test]
     async fn test_out_of_window_active_drain_hold_with_a_breach_still_breach_stops() {
-        let now = utc(2026, 7, 7, 13, 30); // Tue 19:00 IST
+        let now = out_of_window(); // Wed 01:30 IST (20:00 UTC)
         let (ec2, sns, events) = (
             FakeEc2::new("running"),
             FakeSns::default(),
@@ -3969,7 +4017,7 @@ aws events enable-rule --name tv-prod-daily-start\n"
 
     #[tokio::test]
     async fn test_out_of_window_active_drain_hold_below_budget_is_skipped() {
-        let now = utc(2026, 7, 7, 13, 30);
+        let now = out_of_window();
         let (ec2, sns, events) = (
             FakeEc2::new("running"),
             FakeSns::default(),
@@ -4000,7 +4048,7 @@ aws events enable-rule --name tv-prod-daily-start\n"
     /// stops the box, so the fresh hold is honoured.
     #[tokio::test]
     async fn test_out_of_window_active_drain_hold_with_a_spend_lookup_error_is_skipped() {
-        let now = utc(2026, 7, 7, 13, 30);
+        let now = out_of_window();
         let (ec2, sns, events) = (
             FakeEc2::new("running"),
             FakeSns::default(),
@@ -4031,16 +4079,16 @@ aws events enable-rule --name tv-prod-daily-start\n"
     /// session: the ended hold does not silence its stop.
     #[tokio::test]
     async fn test_out_of_window_ended_drain_hold_does_not_silence_a_later_session() {
-        let now = out_of_window(); // 14:00 UTC
+        let now = out_of_window(); // 20:00 UTC
         let (ec2, sns, events) = (
-            FakeEc2::launched_at("running", utc(2026, 7, 7, 13, 0)),
+            FakeEc2::launched_at("running", utc(2026, 7, 7, 19, 0)),
             FakeSns::default(),
             FakeEvents::new(),
         );
         let ssm = FakeSsm::empty().drain_hold(&hold(
             "released",
-            utc(2026, 7, 7, 12, 30),
-            utc(2026, 7, 7, 12, 30),
+            utc(2026, 7, 7, 18, 30),
+            utc(2026, 7, 7, 18, 30),
         ));
         let out = run_scenario(
             &ec2,
@@ -4135,6 +4183,131 @@ aws events enable-rule --name tv-prod-daily-start\n"
         .expect("ok");
         assert_eq!(out["noop"], json!(false));
         assert_eq!(ec2.stopped.borrow().len(), 1);
+    }
+
+    /// RT4-#3 (2026-12-27): on a configured Muhurat Sunday (`2026-11-08@14:05-15:40`,
+    /// box_stop = `16:40 IST`), `hard_stop_guard` honours an active drain hold at
+    /// `17:20 IST` (`11:50 UTC`, inside `[16:25, 07:30)` IST) while still letting a
+    /// budget breach override it, and stops silently once the post-Muhurat hold ends.
+    #[tokio::test]
+    async fn test_muhurat_after_window_active_drain_hold_is_honoured_and_budget_breach_still_stops()
+    {
+        let env = GuardEnv {
+            muhurat_sessions: "2026-11-08@14:05-15:40".to_string(),
+            ..test_env()
+        };
+        let now = utc(2026, 11, 8, 11, 50); // Sun 17:20 IST (past 16:40 Muhurat close)
+        let active_ssm = FakeSsm::empty().drain_hold(&hold(
+            "holding",
+            now + Duration::minutes(15),
+            now - Duration::minutes(1),
+        ));
+
+        // 1. Below budget + active hold -> deferred (`skipped: "drain_hold"`).
+        let ec2 = FakeEc2::launched_at("running", utc(2026, 11, 8, 7, 36));
+        let sns = FakeSns::default();
+        let events = FakeEvents::new();
+        let out = run_guard(
+            &env,
+            &ec2,
+            &sns,
+            &events,
+            &FakeBudgets { amount: Some(10.0) },
+            &active_ssm,
+            now,
+        )
+        .await
+        .expect("ok");
+        assert_eq!(out["skipped"], json!("drain_hold"), "{out}");
+        assert_eq!(out["budget_action"], json!("below_budget"), "{out}");
+        assert!(ec2.stopped.borrow().is_empty());
+        assert!(sns.published.borrow().is_empty());
+
+        // 2. Breached budget + active hold -> budget breach ALWAYS wins.
+        let ec2_breach = FakeEc2::launched_at("running", utc(2026, 11, 8, 7, 36));
+        let sns_breach = FakeSns::default();
+        let events_breach = FakeEvents::new();
+        let out_breach = run_guard(
+            &env,
+            &ec2_breach,
+            &sns_breach,
+            &events_breach,
+            &FakeBudgets {
+                amount: Some(500.0),
+            },
+            &active_ssm,
+            now,
+        )
+        .await
+        .expect("ok");
+        assert_eq!(out_breach["breach"], json!(true), "{out_breach}");
+        assert_eq!(
+            *ec2_breach.stopped.borrow(),
+            vec![vec!["i-tvapp".to_string()]]
+        );
+        assert_eq!(sns_breach.published.borrow().len(), 1);
+
+        // 3. Released hold after 16:25 IST -> stops silently (`drain_hold: "ended"`).
+        let released_ssm = FakeSsm::empty().drain_hold(&hold(
+            "released",
+            utc(2026, 11, 8, 11, 30), // 17:00 IST
+            utc(2026, 11, 8, 11, 30),
+        ));
+        let ec2_rel = FakeEc2::launched_at("running", utc(2026, 11, 8, 7, 36));
+        let sns_rel = FakeSns::default();
+        let out_rel = run_guard(
+            &env,
+            &ec2_rel,
+            &sns_rel,
+            &FakeEvents::new(),
+            &FakeBudgets { amount: Some(10.0) },
+            &released_ssm,
+            now,
+        )
+        .await
+        .expect("ok");
+        assert_eq!(out_rel["noop"], json!(false), "{out_rel}");
+        assert_eq!(out_rel["drain_hold"], json!("ended"), "{out_rel}");
+        assert_eq!(*ec2_rel.stopped.borrow(), vec![vec!["i-tvapp".to_string()]]);
+        assert!(sns_rel.published.borrow().is_empty());
+    }
+
+    /// RT4-#4 (2026-12-27): on a regular weekday, an early `18:30 IST` released
+    /// hold (outside `[00:30, 07:30)` IST) must NEVER silence a broken `00:35 IST`
+    /// daily_stop when `hard_stop_guard` fires at `00:50 IST` (`19:20 UTC`), even
+    /// for the same EC2 launch from `08:30 IST`.
+    #[tokio::test]
+    async fn test_out_of_window_early_1830_released_hold_never_silences_guard_page() {
+        let now = utc(2026, 7, 7, 19, 20); // Wed 00:50 IST (15 min past 00:35 stop)
+        let ec2 = FakeEc2::launched_at("running", utc(2026, 7, 7, 3, 0)); // Tue 08:30 IST
+        let sns = FakeSns::default();
+        let events = FakeEvents::new();
+        let ssm = FakeSsm::empty().drain_hold(&hold(
+            "released",
+            utc(2026, 7, 7, 13, 0), // Tue 18:30 IST (6h20m ago, inside 8h window but outside [00:30, 07:30))
+            utc(2026, 7, 7, 13, 0),
+        ));
+        let out = run_scenario(
+            &ec2,
+            &sns,
+            &events,
+            &FakeBudgets { amount: Some(10.0) },
+            now,
+            &ssm,
+        )
+        .await;
+        assert_eq!(out["noop"], json!(false), "{out}");
+        assert!(
+            out.get("drain_hold").is_none(),
+            "early 18:30 release must not produce drain_hold=ended: {out}"
+        );
+        assert_eq!(*ec2.stopped.borrow(), vec![vec!["i-tvapp".to_string()]]);
+        assert_eq!(sns.published.borrow().len(), 1);
+        assert!(
+            sns.published.borrow()[0]
+                .message
+                .contains("Hard Auto-Stop Guard Fired")
+        );
     }
 
     // --- Budget data age (2026-11-16) ------------------------------------
@@ -5004,7 +5177,7 @@ mod sdk_loopback_tests {
         for state in ["running", "stopped"] {
             let mut fleet = Fleet {
                 instance_state: Some(state),
-                spend_usd: "60.50",
+                spend_usd: "85.50",
                 budget_last_updated: Some("1799042400"),
                 ..Fleet::default()
             };

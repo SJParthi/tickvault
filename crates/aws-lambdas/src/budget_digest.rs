@@ -599,7 +599,7 @@ mod tests {
         assert!(msg.contains("_This month_:  ₹922   ($10.00)"), "{msg}");
         // Both halves derived: the ceiling AND the percentage of it, so an
         // authorized budget change never turns into a spurious failure.
-        let expected_pct = (10.00_f64 / ceiling * 100.0).round();
+        let expected_pct = 10.00_f64 / ceiling * 100.0;
         assert!(
             msg.contains(&format!(
                 "_Of ${ceiling:.0} stop-budget_: {expected_pct:.0}%"
@@ -617,7 +617,7 @@ mod tests {
         assert!(msg.contains("_This month_:  ₹3829   ($41.54)"), "{msg}");
         assert!(msg.contains("_Forecast EOM_: ₹4748   ($51.51)"), "{msg}");
         assert!(msg.contains("₹92.19/USD"), "{msg}");
-        assert!((pct - 41.537 / 66.0 * 100.0).abs() < 1e-9);
+        assert!((pct - 41.537 / 80.0 * 100.0).abs() < 1e-9);
     }
 
     #[test]
@@ -643,12 +643,13 @@ mod tests {
         assert!(!msg.contains(FIRST_DAY_CAVEAT), "{msg}");
     }
 
-    /// 2026-12-24: December's $63 read on 3 January must not become a
-    /// January forecast; the same figure on 5 January is this month's.
+    /// 2026-12-24 (updated 2026-12-27 Quote 71 $80 ceiling): December's $83
+    /// carryover read on 3 January must not become a January forecast; the
+    /// same figure on 5 January is this month's.
     #[test]
     fn test_regression_day_three_figure_over_the_line_is_not_forecast() {
         let on = |day| NaiveDate::from_ymd_opt(2027, 1, day).unwrap();
-        let (msg, _) = render_digest(on(3), 63.0, Some(3.0));
+        let (msg, _) = render_digest(on(3), 83.0, Some(3.0));
         assert!(msg.starts_with("ℹ️ *AWS Cost — tickvault*"), "{msg}");
         assert!(
             !msg.contains("🔴"),
@@ -660,7 +661,7 @@ mod tests {
         );
         assert!(msg.contains(FIRST_DAY_CAVEAT), "{msg}");
         assert!(msg.contains("_Forecast EOM_: pending"), "{msg}");
-        let (msg, _) = render_digest(on(5), 63.0, Some(5.0));
+        let (msg, _) = render_digest(on(5), 83.0, Some(5.0));
         assert!(msg.starts_with("🔴 *AWS Cost — tickvault*"), "{msg}");
         assert!(!msg.contains(FIRST_DAY_CAVEAT), "{msg}");
         assert!(!msg.contains("pending"), "{msg}");
@@ -719,7 +720,7 @@ mod tests {
             .unwrap()
             .timestamp() as f64;
         let reading = crate::budget_spend::SpendReading {
-            actual_usd: 54.0,
+            actual_usd: 80.0,
             last_updated_unix_secs: Some(dec_31_stamp),
         };
         let (msg, pct) = render_digest_for_reading(jan_3, reading);
@@ -739,7 +740,7 @@ mod tests {
             .unwrap()
             .timestamp() as f64;
         let current = crate::budget_spend::SpendReading {
-            actual_usd: 5.4,
+            actual_usd: 8.0,
             last_updated_unix_secs: Some(jan_3_stamp),
         };
         let (msg_cur, pct_cur) = render_digest_for_reading(jan_3, current);
@@ -771,18 +772,19 @@ mod tests {
 
     #[test]
     fn test_regression_forecast_divides_by_the_age_of_the_figure_not_todays_date() {
-        // $50.60 as of 23 Dec 00:00 UTC (22 days of spend), read on 25 Dec.
-        // The old code divided by 25 and forecast $62.74, under the $66 line.
+        // $61.60 as of 23 Dec 00:00 UTC (22 days of spend), read on 25 Dec.
+        // $2.80/day -> 31-day forecast = $86.80 (above the $80 line).
+        // The old code divided by 25 and forecast $76.38, under the $80 line.
         let reading = crate::budget_spend::SpendReading {
-            actual_usd: 50.6,
+            actual_usd: 61.6,
             last_updated_unix_secs: Some(stamp(2026, 12, 23, 0)),
         };
         let (msg, _) = render_digest_for_reading(at(2026, 12, 25, 12), reading);
-        assert!(msg.contains("($71.30)"), "{msg}");
-        assert!(!msg.contains("($62.74)"), "{msg}");
-        // $2.30 a day reaches $66 after 28.7 days: 29 December.
+        assert!(msg.contains("($86.80)"), "{msg}");
+        assert!(!msg.contains("($76.38)"), "{msg}");
+        // $2.80 a day reaches $80 after 28.57 days: 29 December.
         assert!(
-            msg.contains("_Stop line_:   $66 est. crossed on 29 Dec, before month end"),
+            msg.contains("_Stop line_:   $80 est. crossed on 29 Dec, before month end"),
             "{msg}"
         );
     }
@@ -857,18 +859,18 @@ mod tests {
         // Already reported at or over the line: the percentage line says it.
         assert_eq!(date(20.0), None);
         assert_eq!(date(19.0), None);
-        assert_eq!(stop_line_crossing_date(today, 0.0, Some(20.0), 66.0), None);
-        assert_eq!(stop_line_crossing_date(today, 20.0, None, 66.0), None);
-        assert_eq!(stop_line_crossing_date(today, 20.0, Some(0.0), 66.0), None);
+        assert_eq!(stop_line_crossing_date(today, 0.0, Some(20.0), 80.0), None);
+        assert_eq!(stop_line_crossing_date(today, 20.0, None, 80.0), None);
+        assert_eq!(stop_line_crossing_date(today, 20.0, Some(0.0), 80.0), None);
     }
 
     #[test]
     fn test_digest_stop_line_wording_past_future_and_absent() {
         let today = NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
-        // $3 a day from a figure 20 days in: $66 after 22 days, 23 December.
-        let (msg, _) = render_digest(today, 60.0, Some(20.0));
+        // $3.60 a day from a figure 20 days in ($72): $80 after 22.22 days, 23 December.
+        let (msg, _) = render_digest(today, 72.0, Some(20.0));
         assert!(msg.contains("est. already crossed (about 23 Dec)"), "{msg}");
-        // $2 a day ends December at $62, under the line: no such line.
+        // $2 a day ends December at $62, under the $80 line: no such line.
         let (msg, _) = render_digest(today, 50.0, Some(25.0));
         assert!(!msg.contains("_Stop line_"), "{msg}");
     }

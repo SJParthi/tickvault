@@ -1816,6 +1816,40 @@ mod tests {
             }
         );
 
+        // 3b. Wave 47: MCX_COMM (segment 5) MUST NEVER reach Socket-0 NSE CAS RequestCode 23.
+        let mcx = SubscribeInstrument {
+            security_id: 450_001,
+            segment: ExchangeSegment::McxComm,
+        };
+        assert_eq!(
+            dedup_cas_instruments(vec![mcx]),
+            Err(CasOutcome::REASON_INVALID_SEGMENT)
+        );
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = apply_cas_subscribe(
+            &mut sock,
+            &mut sup,
+            &sink,
+            &mut throttle,
+            &guard,
+            &mut overlay,
+            vec![mcx],
+            exp,
+            2026_1208,
+            Some(tx),
+        )
+        .await;
+        assert_eq!(
+            rx.await.expect("ack"),
+            CasOutcome::Refused {
+                reason: CasOutcome::REASON_INVALID_SEGMENT
+            }
+        );
+        assert!(
+            sock.state.lock().expect("lock").calls.is_empty(),
+            "MCX_COMM must never be written to Socket-0 CAS RequestCode 23"
+        );
+
         // 4. Joint continuous + CAS > 5,000 cap
         let too_many: Vec<SubscribeInstrument> = (1..=101)
             .map(|id| SubscribeInstrument {

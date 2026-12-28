@@ -395,10 +395,16 @@ fn test_wave43_waiting_spans_in_memory_tvw3_tvw4_and_torn_tail() {
 fn test_wave43_tick_replay_window_on_muhurat_holiday_and_regular_days() {
     let cal = make_test_calendar();
 
-    // Regular Tuesday 2026-10-06: inside [09:00, 15:45) => true, after 15:45 => false.
+    // Regular Tuesday 2026-10-06 (US DST summer): inside [09:00, 23:34) => true,
+    // before 09:00 and at/after 23:34 => false (Wave 47 Choice B MCX hold).
     let tuesday = NaiveDate::from_ymd_opt(2026, 10, 6).expect("valid date");
     assert!(tick_replay_window_on(Some(&cal), tuesday, 10 * 3600));
-    assert!(!tick_replay_window_on(Some(&cal), tuesday, 16 * 3600));
+    assert!(tick_replay_window_on(Some(&cal), tuesday, 16 * 3600));
+    assert!(!tick_replay_window_on(
+        Some(&cal),
+        tuesday,
+        23 * 3600 + 34 * 60
+    ));
     assert!(!tick_replay_window_on(Some(&cal), tuesday, 8 * 3600));
 
     // NSE Holiday Friday 2026-10-02: never held during midday!
@@ -435,9 +441,10 @@ fn test_wave43_tick_replay_window_on_muhurat_holiday_and_regular_days() {
         MUHURAT_PERSIST_END_SECS_OF_DAY_IST + 60,
     ));
 
-    // Fallback when no calendar is installed: regular [09:00, 15:45) IST.
+    // Fallback when no calendar is installed: Choice B weekday [09:00, 23:34) summer IST.
     assert!(tick_replay_window_on(None, tuesday, 10 * 3600));
-    assert!(!tick_replay_window_on(None, tuesday, 18 * 3600));
+    assert!(tick_replay_window_on(None, tuesday, 18 * 3600));
+    assert!(!tick_replay_window_on(None, tuesday, 23 * 3600 + 34 * 60));
 }
 
 #[tokio::test]

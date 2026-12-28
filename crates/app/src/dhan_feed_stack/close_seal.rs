@@ -48,11 +48,24 @@
 //! [`close_seal_cutoff`] is O(sessions), at most 2, no allocation.
 
 use tickvault_common::constants::{
-    SECONDS_PER_DAY, TICK_PERSIST_END_SECS_OF_DAY_IST, TICK_PERSIST_START_SECS_OF_DAY_IST,
+    EXCHANGE_SEGMENT_MCX_COMM, MCX_ARRIVAL_GRACE_SECS, MCX_CLOSE_WINTER_SECS_OF_DAY_IST,
+    MCX_OPEN_SECS_OF_DAY_IST, SECONDS_PER_DAY, TICK_PERSIST_END_SECS_OF_DAY_IST,
+    TICK_PERSIST_START_SECS_OF_DAY_IST,
 };
+use tickvault_common::session_window::mcx_persist_end_secs_of_day_ist;
 use tickvault_trading::candles::{TF_COUNT, TfIndex};
 
 use super::{CATCHUP_LATENESS_MARGIN_SECS, CATCHUP_SEAL_INTERVAL_SECS};
+
+/// One catch-up sweep interval past `mcx_persist_end_secs_of_day_ist(date)`
+/// (`23:34:05` summer / `23:59:05` winter IST, strictly `< 86_400`).
+pub const MCX_CLOSE_SEAL_MARGIN_SECS: u32 = CATCHUP_SEAL_INTERVAL_SECS as u32;
+
+const _: () = assert!(
+    MCX_CLOSE_WINTER_SECS_OF_DAY_IST + MCX_ARRIVAL_GRACE_SECS + MCX_CLOSE_SEAL_MARGIN_SECS
+        < SECONDS_PER_DAY,
+    "MCX winter close-seal fire time (23:59:05 IST = 86_345) must stay strictly < 86_400"
+);
 
 /// The longest candle bucket the fold carries, in seconds (3,600 today).
 pub const LONGEST_BUCKET_SECS: u32 = longest_bucket_secs();
@@ -258,6 +271,77 @@ impl ClosePlan {
         }
         close_seal_cutoff(wall, watermark, self.sessions(), self.day_end)
     }
+
+    /// Per-segment close-seal cutoff for `segment` (Wave 47, Quote 71):
+    /// - Non-MCX segments (`segment != EXCHANGE_SEGMENT_MCX_COMM`) use the
+    ///   regular NSE/BSE + Muhurat plan (`15:49:05 IST` on regular days).
+    /// - `EXCHANGE_SEGMENT_MCX_COMM` (`5`) is NEVER force-sealed at `15:49:05`
+    ///   and instead seals cleanly at [`mcx_close_seal_fire_secs_of_day_ist`]
+    ///   (`23:34:05` summer / `23:59:05` winter IST, strictly `< 86_400`).
+    ///
+    /// Pure, O(1), zero allocation.
+    #[must_use]
+    pub fn cutoff_for_segment(&self, wall: u32, watermark: u32, segment: u8) -> u32 {
+        if segment == EXCHANGE_SEGMENT_MCX_COMM {
+            mcx_close_seal_cutoff(wall, watermark, self.ist_day)
+        } else {
+            self.cutoff(wall, watermark)
+        }
+    }
+}
+
+/// Returns `true` iff `segment` is eligible for the NSE/BSE `15:49:05 IST`
+/// close seal (`segment != EXCHANGE_SEGMENT_MCX_COMM`), sparing live MCX
+/// candles that trade through `23:30`/`23:55 IST`. Pure, O(1).
+#[must_use]
+pub const fn segment_eligible_for_nse_close_seal(segment: u8) -> bool {
+    segment != EXCHANGE_SEGMENT_MCX_COMM
+}
+
+/// IST seconds-of-day at which the MCX Choice B close seal fires for `date`:
+/// `mcx_persist_end_secs_of_day_ist(date) + MCX_CLOSE_SEAL_MARGIN_SECS`
+/// (`23:34:05` = `84_845` in US DST summer, `23:59:05` = `86_345` in winter;
+/// strictly `< SECONDS_PER_DAY`). Pure, O(1), zero allocation.
+#[must_use]
+pub fn mcx_close_seal_fire_secs_of_day_ist(date: chrono::NaiveDate) -> u32 {
+    mcx_persist_end_secs_of_day_ist(date).saturating_add(MCX_CLOSE_SEAL_MARGIN_SECS)
+}
+
+/// Close-seal cutoff for `EXCHANGE_SEGMENT_MCX_COMM` on IST day `ist_day`, or
+/// `0` before [`mcx_close_seal_fire_secs_of_day_ist`] (including at `15:49:05`
+/// when NSE/BSE closes) or if no trade of the day has been folded yet.
+///
+/// Once `wall >= day_start + mcx_close_seal_fire_secs_of_day_ist(date)` and
+/// `watermark >= day_start + MCX_OPEN_SECS_OF_DAY_IST`, returns
+/// `min(day_start + mcx_persist_end + LONGEST_BUCKET_SECS, day_end)` so every
+/// MCX candle of the session seals cleanly before midnight. Pure, O(1).
+#[must_use]
+pub fn mcx_close_seal_cutoff(wall: u32, watermark: u32, ist_day: i64) -> u32 {
+    if i64::from(wall / SECONDS_PER_DAY) != ist_day {
+        return 0;
+    }
+    let Some(day_start) = ist_day
+        .checked_mul(i64::from(SECONDS_PER_DAY))
+        .and_then(|s| u32::try_from(s).ok())
+    else {
+        return 0;
+    };
+    let Some(date) =
+        chrono::DateTime::from_timestamp(i64::from(day_start), 0).map(|t| t.date_naive())
+    else {
+        return 0;
+    };
+    let mcx_start = day_start.saturating_add(MCX_OPEN_SECS_OF_DAY_IST);
+    if watermark < mcx_start {
+        return 0;
+    }
+    let fire_at = day_start.saturating_add(mcx_close_seal_fire_secs_of_day_ist(date));
+    if wall < fire_at {
+        return 0;
+    }
+    let day_end = day_start.saturating_add(SECONDS_PER_DAY);
+    let persist_end = day_start.saturating_add(mcx_persist_end_secs_of_day_ist(date));
+    persist_end.saturating_add(LONGEST_BUCKET_SECS).min(day_end)
 }
 
 #[cfg(test)]
@@ -437,5 +521,124 @@ mod close_seal_cutoff_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_segment_eligible_for_nse_close_seal_excludes_mcx() {
+        use tickvault_common::constants::{
+            EXCHANGE_SEGMENT_BSE_EQ, EXCHANGE_SEGMENT_BSE_FNO, EXCHANGE_SEGMENT_IDX_I,
+            EXCHANGE_SEGMENT_NSE_EQ, EXCHANGE_SEGMENT_NSE_FNO,
+        };
+        assert!(!segment_eligible_for_nse_close_seal(
+            EXCHANGE_SEGMENT_MCX_COMM
+        ));
+        for seg in [
+            EXCHANGE_SEGMENT_IDX_I,
+            EXCHANGE_SEGMENT_NSE_EQ,
+            EXCHANGE_SEGMENT_NSE_FNO,
+            EXCHANGE_SEGMENT_BSE_EQ,
+            EXCHANGE_SEGMENT_BSE_FNO,
+        ] {
+            assert!(segment_eligible_for_nse_close_seal(seg));
+        }
+    }
+
+    #[test]
+    fn test_mcx_close_seal_fire_secs_of_day_ist_summer_and_winter_before_midnight() {
+        let summer = chrono::NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer");
+        let winter = chrono::NaiveDate::from_ymd_opt(2026, 12, 16).expect("winter");
+        let fire_summer = mcx_close_seal_fire_secs_of_day_ist(summer);
+        let fire_winter = mcx_close_seal_fire_secs_of_day_ist(winter);
+        assert_eq!(fire_summer, 23 * 3_600 + 34 * 60 + 5, "23:34:05 IST summer");
+        assert_eq!(fire_winter, 23 * 3_600 + 59 * 60 + 5, "23:59:05 IST winter");
+        assert!(fire_summer < SECONDS_PER_DAY);
+        assert!(fire_winter < SECONDS_PER_DAY);
+    }
+
+    #[test]
+    fn test_mcx_close_seal_cutoff_spares_154905_and_seals_at_choice_b_close() {
+        let day_of = |y: i32, m: u32, d: u32| -> (i64, u32) {
+            let secs = chrono::NaiveDate::from_ymd_opt(y, m, d)
+                .and_then(|date| date.and_hms_opt(0, 0, 0))
+                .expect("date")
+                .and_utc()
+                .timestamp();
+            let day = secs / i64::from(SECONDS_PER_DAY);
+            (day, u32::try_from(secs).expect("u32"))
+        };
+        // Summer US DST (2026-07-15): fire at 23:34:05 IST.
+        let (s_day, s_start) = day_of(2026, 7, 15);
+        let s_at = |h: u32, m: u32, s: u32| s_start + h * 3_600 + m * 60 + s;
+        assert_eq!(
+            mcx_close_seal_cutoff(s_at(15, 49, 5), s_at(15, 44, 0), s_day),
+            0
+        );
+        assert_eq!(
+            mcx_close_seal_cutoff(s_at(23, 34, 4), s_at(23, 30, 0), s_day),
+            0
+        );
+        assert_eq!(
+            mcx_close_seal_cutoff(s_at(23, 34, 5), s_at(23, 30, 0), s_day),
+            s_start + SECONDS_PER_DAY
+        );
+        // No trade folded today -> never seals.
+        assert_eq!(
+            mcx_close_seal_cutoff(s_at(23, 35, 0), s_at(8, 59, 59), s_day),
+            0
+        );
+
+        // Winter US Standard (2026-12-16): fire at 23:59:05 IST.
+        let (w_day, w_start) = day_of(2026, 12, 16);
+        let w_at = |h: u32, m: u32, s: u32| w_start + h * 3_600 + m * 60 + s;
+        assert_eq!(
+            mcx_close_seal_cutoff(w_at(15, 49, 5), w_at(15, 44, 0), w_day),
+            0
+        );
+        assert_eq!(
+            mcx_close_seal_cutoff(w_at(23, 34, 5), w_at(23, 30, 0), w_day),
+            0
+        );
+        assert_eq!(
+            mcx_close_seal_cutoff(w_at(23, 59, 4), w_at(23, 55, 0), w_day),
+            0
+        );
+        assert_eq!(
+            mcx_close_seal_cutoff(w_at(23, 59, 5), w_at(23, 55, 0), w_day),
+            w_start + SECONDS_PER_DAY
+        );
+    }
+
+    #[test]
+    fn test_cutoff_for_segment_seals_nse_at_154905_and_spares_mcx_until_choice_b_close() {
+        use tickvault_common::constants::{EXCHANGE_SEGMENT_BSE_FNO, EXCHANGE_SEGMENT_NSE_FNO};
+        let winter_secs = chrono::NaiveDate::from_ymd_opt(2026, 12, 16)
+            .and_then(|d| d.and_hms_opt(0, 0, 0))
+            .expect("date")
+            .and_utc()
+            .timestamp();
+        let w_day = winter_secs / i64::from(SECONDS_PER_DAY);
+        let w_start = u32::try_from(winter_secs).expect("u32");
+        let w_at = |h: u32, m: u32, s: u32| w_start + h * 3_600 + m * 60 + s;
+        let plan = ClosePlan::build(w_day, true, None);
+
+        // At 15:49:05 IST: NSE_FNO and BSE_FNO seal (cutoff = 16:45), MCX_COMM is SPARED (cutoff = 0)!
+        assert_eq!(
+            plan.cutoff_for_segment(w_at(15, 49, 5), w_at(15, 44, 0), EXCHANGE_SEGMENT_NSE_FNO),
+            w_at(16, 45, 0)
+        );
+        assert_eq!(
+            plan.cutoff_for_segment(w_at(15, 49, 5), w_at(15, 44, 0), EXCHANGE_SEGMENT_BSE_FNO),
+            w_at(16, 45, 0)
+        );
+        assert_eq!(
+            plan.cutoff_for_segment(w_at(15, 49, 5), w_at(15, 44, 0), EXCHANGE_SEGMENT_MCX_COMM),
+            0,
+            "15:49:05 NSE/BSE close seal must NEVER force-seal live MCX candles"
+        );
+        // At 23:59:05 IST (winter): MCX_COMM seals cleanly!
+        assert_eq!(
+            plan.cutoff_for_segment(w_at(23, 59, 5), w_at(23, 55, 0), EXCHANGE_SEGMENT_MCX_COMM),
+            w_start + SECONDS_PER_DAY
+        );
     }
 }

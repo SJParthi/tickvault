@@ -308,7 +308,10 @@ fn test_depth_replay_held_on_calendar_parity() {
     let mon_muhurat = NaiveDate::from_ymd_opt(2026, 11, 9).unwrap();
     let sun_unpub = NaiveDate::from_ymd_opt(2026, 11, 15).unwrap();
 
-    // Regular Monday: held [08:00, 15:45), free before 08:00 and at/after 15:45.
+    // Regular Monday (Wave 47 Choice B): held [08:00, mcx_persist_end(date)),
+    // free before 08:00 and at/after mcx_persist_end(date).
+    let regular_end =
+        tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(regular_mon);
     assert!(!depth_replay_held_on(
         Some(&cal),
         regular_mon,
@@ -319,11 +322,12 @@ fn test_depth_replay_held_on_calendar_parity() {
         regular_mon,
         DEPTH_REPLAY_HOLD_START_SECS_OF_DAY_IST
     ));
-    assert!(!depth_replay_held_on(
+    assert!(depth_replay_held_on(
         Some(&cal),
         regular_mon,
         DEPTH_REPLAY_HOLD_END_SECS_OF_DAY_IST
     ));
+    assert!(!depth_replay_held_on(Some(&cal), regular_mon, regular_end));
 
     // Holiday & normal weekend: NEVER held so depth spill drains freely.
     assert!(!depth_replay_held_on(Some(&cal), holiday, 10 * 3600));
@@ -352,9 +356,12 @@ fn test_depth_replay_held_on_calendar_parity() {
         19 * 3600 + 15 * 60
     ));
 
-    // Monday regular + evening Muhurat (18:15-19:15): held during BOTH regular AND 17:15..19:15.
+    // Monday regular + evening Muhurat (18:15-19:15): held continuously across daytime + MCX + Muhurat,
+    // free at/after mcx_persist_end_secs_of_day_ist(mon_muhurat).
+    let mon_muhurat_end =
+        tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(mon_muhurat);
     assert!(depth_replay_held_on(Some(&cal), mon_muhurat, 10 * 3600));
-    assert!(!depth_replay_held_on(Some(&cal), mon_muhurat, 16 * 3600));
+    assert!(depth_replay_held_on(Some(&cal), mon_muhurat, 16 * 3600));
     assert!(depth_replay_held_on(
         Some(&cal),
         mon_muhurat,
@@ -364,6 +371,11 @@ fn test_depth_replay_held_on_calendar_parity() {
         Some(&cal),
         mon_muhurat,
         18 * 3600 + 30 * 60
+    ));
+    assert!(!depth_replay_held_on(
+        Some(&cal),
+        mon_muhurat,
+        mon_muhurat_end
     ));
 
     // Sunday unpublished Muhurat: held during fallback [MUHURAT_START - 1h, MUHURAT_END).

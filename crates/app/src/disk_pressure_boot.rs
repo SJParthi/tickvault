@@ -507,17 +507,18 @@ async fn run_disk_pressure_loop(
         }
         let used = probe.used_pct.unwrap_or(0);
         let session_day = pressure_session_day(&calendar, now_unix);
-        // PR AA step 4 (Quote 51): the disk-health watcher's projection. A
-        // fresh figure shorter than the hours left until the box stops (16:30
-        // IST on a session day, else the drain hold's 07:30 cap) plus one
-        // hour reads "short". Stale, unknown or not filling is never short.
+        // PR AA step 4 (Quote 51; Quote 71 stop 00:35 D+1 IST = 88_500 s): the
+        // disk-health watcher's projection. A fresh figure shorter than the
+        // hours left until the box stops (00:35 D+1 IST on a session day, else
+        // the drain hold's 07:30 cap) plus one hour reads "short". Stale,
+        // unknown or not filling is never short.
         let projection_short = cfg.pressure_projected_fill_enabled
             && projected_short(
                 published_hours_left(now_unix),
                 hours_to_stop(
                     now_unix,
                     session_day.today_gate,
-                    crate::shutdown_class::SCHEDULED_DAILY_STOP_SECS_OF_DAY_IST,
+                    tickvault_common::constants::SCHEDULED_DAILY_STOP_SESSION_SECS_IST,
                     PROJECTION_STOP_CEILING_SECS_IST,
                 ),
             );
@@ -3699,7 +3700,7 @@ mod probe_health_wiring_tests {
         for needle in [
             "cfg.pressure_projected_fill_enabled",
             "published_hours_left(now_unix)",
-            "crate::shutdown_class::SCHEDULED_DAILY_STOP_SECS_OF_DAY_IST",
+            "tickvault_common::constants::SCHEDULED_DAILY_STOP_SESSION_SECS_IST",
             "PROJECTION_STOP_CEILING_SECS_IST",
             "let probe = probe.with_projected_short(projection_short);",
             "projected_session_limits(",

@@ -51,7 +51,7 @@ use tickvault_common::types::ExchangeSegment;
 /// fixed words. It is also the difference between a typo comparing false
 /// forever and a typo failing to compile.
 ///
-/// [`Other`](Self::Other) is the catch-all — currency, commodity, and anything
+/// [`Other`](Self::Other) is the catch-all — currency derivatives and anything
 /// Dhan adds later. Per `annexure-enums.md` an unknown code must never panic;
 /// it lands here and is simply not selected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -68,7 +68,11 @@ pub enum InstrumentClass {
     IndexOption,
     /// `OPTSTK` — stock option.
     StockOption,
-    /// Anything else, including currency and commodity derivatives, which are
+    /// `FUTCOM` — commodity future (MCX).
+    CommodityFuture,
+    /// `OPTFUT` — commodity option on future (MCX).
+    CommodityOption,
+    /// Anything else, including currency derivatives, which are
     /// out of scope for this product.
     Other,
 }
@@ -84,20 +88,34 @@ impl InstrumentClass {
             "FUTSTK" => Self::StockFuture,
             "OPTIDX" => Self::IndexOption,
             "OPTSTK" => Self::StockOption,
+            "FUTCOM" => Self::CommodityFuture,
+            "OPTFUT" => Self::CommodityOption,
             _ => Self::Other,
         }
     }
 
-    /// True for the two option classes — the only rows carrying a strike.
+    /// True for the option classes (`OPTIDX`, `OPTSTK`, `OPTFUT`) — the only rows carrying a strike.
     #[must_use]
     pub fn is_option(self) -> bool {
-        matches!(self, Self::IndexOption | Self::StockOption)
+        matches!(
+            self,
+            Self::IndexOption | Self::StockOption | Self::CommodityOption
+        )
     }
 
-    /// True for the two futures classes.
+    /// True for the futures classes (`FUTIDX`, `FUTSTK`, `FUTCOM`).
     #[must_use]
     pub fn is_future(self) -> bool {
-        matches!(self, Self::IndexFuture | Self::StockFuture)
+        matches!(
+            self,
+            Self::IndexFuture | Self::StockFuture | Self::CommodityFuture
+        )
+    }
+
+    /// True for the MCX commodity derivative classes (`FUTCOM`, `OPTFUT`).
+    #[must_use]
+    pub fn is_commodity(self) -> bool {
+        matches!(self, Self::CommodityFuture | Self::CommodityOption)
     }
 }
 
@@ -1627,16 +1645,23 @@ mod tests {
         );
         assert_eq!(OptionLeg::from_master_field("XX"), OptionLeg::None);
         assert_eq!(OptionLeg::from_master_field(""), OptionLeg::None);
-        // Currency and commodity derivatives are deliberately not their own
-        // variants: they are out of scope, so Other is the correct answer and
-        // nothing selects Other.
+        // Currency derivatives remain out of scope -> Other.
         assert_eq!(
             InstrumentClass::from_master_field("OPTCUR"),
             InstrumentClass::Other
         );
         assert_eq!(
-            InstrumentClass::from_master_field("FUTCOM"),
+            InstrumentClass::from_master_field("FUTCUR"),
             InstrumentClass::Other
+        );
+        // MCX commodity derivatives (Wave 47).
+        assert_eq!(
+            InstrumentClass::from_master_field("FUTCOM"),
+            InstrumentClass::CommodityFuture
+        );
+        assert_eq!(
+            InstrumentClass::from_master_field("OPTFUT"),
+            InstrumentClass::CommodityOption
         );
     }
 
@@ -1644,11 +1669,35 @@ mod tests {
     fn test_is_option_and_is_future_split_the_classes() {
         assert!(InstrumentClass::IndexOption.is_option());
         assert!(InstrumentClass::StockOption.is_option());
+        assert!(InstrumentClass::CommodityOption.is_option());
         assert!(!InstrumentClass::IndexFuture.is_option());
+        assert!(!InstrumentClass::CommodityFuture.is_option());
         assert!(InstrumentClass::IndexFuture.is_future());
         assert!(InstrumentClass::StockFuture.is_future());
+        assert!(InstrumentClass::CommodityFuture.is_future());
+        assert!(!InstrumentClass::CommodityOption.is_future());
         assert!(!InstrumentClass::Equity.is_future());
         assert!(!InstrumentClass::Equity.is_option());
+    }
+
+    #[test]
+    fn test_is_commodity() {
+        assert!(InstrumentClass::CommodityFuture.is_commodity());
+        assert!(InstrumentClass::CommodityOption.is_commodity());
+        for non_comm in [
+            InstrumentClass::Index,
+            InstrumentClass::Equity,
+            InstrumentClass::IndexFuture,
+            InstrumentClass::StockFuture,
+            InstrumentClass::IndexOption,
+            InstrumentClass::StockOption,
+            InstrumentClass::Other,
+        ] {
+            assert!(
+                !non_comm.is_commodity(),
+                "{non_comm:?} must not classify as commodity"
+            );
+        }
     }
 
     #[test]

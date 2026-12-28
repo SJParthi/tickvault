@@ -509,7 +509,7 @@ fn test_expiry_scope_sql_is_bounded_and_filtered() {
     assert!(sql.starts_with("select distinct security_id, segment, contract from candles_1m "));
     assert!(sql.contains("ts in '2026-10-28'"));
     assert!(sql.contains("feed = 'dhan'"));
-    assert!(sql.contains("segment in ('NSE_FNO', 'BSE_FNO')"));
+    assert!(sql.contains("segment in ('NSE_FNO', 'BSE_FNO', 'MCX_COMM')"));
     assert!(sql.ends_with(&format!("limit {}", EXPIRY_SCOPE_MAX_ROWS + 1)));
 }
 
@@ -1659,7 +1659,12 @@ fn test_expiry_scope_run_worst_secs_ends_before_the_stop_window() {
     assert_eq!(expiry_scope_run_worst_secs(), 1_748);
     let end = u64::from(EXPIRY_SCOPE_CHECK_SECS_OF_DAY_IST) + expiry_scope_run_worst_secs();
     assert_eq!(end, 16 * 3600 + 24 * 60 + 8, "16:24:08 IST");
-    assert!(end < u64::from(crate::shutdown_class::SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST));
+    assert!(
+        end < u64::from(
+            tickvault_common::constants::SCHEDULED_DAILY_STOP_SESSION_SECS_IST
+                - crate::shutdown_class::SCHEDULED_STOP_WINDOW_LEAD_SECS
+        )
+    );
     // The DDL ensure and the flush are inside the bound (the old bound left
     // both out): removing either would lower it.
     assert!(
@@ -4034,8 +4039,10 @@ fn proptest_wave46_dirty_mixed_file_futures_and_cross_class_collisions() {
         prop_assert_eq!(
             selection.index_futures
                 + selection.stock_futures
+                + selection.commodity_futures
                 + selection.index_options
-                + selection.stock_options,
+                + selection.stock_options
+                + selection.commodity_options,
             selection.instruments.len(),
             "per-class counts must sum to remaining instruments"
         );
@@ -4058,6 +4065,7 @@ fn proptest_wave46_dirty_mixed_file_futures_and_cross_class_collisions() {
         prop_assert_eq!(&only.nearest, &every.nearest);
         prop_assert_eq!(&only.nearest_by_name, &every.nearest_by_name);
         prop_assert_eq!(&only.future_underlyings, &every.future_underlyings);
+        prop_assert_eq!(&only.future_expiries, &every.future_expiries);
         prop_assert!(only.by_key.keys().all(|key| k.contains(key)));
         prop_assert!(only.futures_by_key.keys().all(|key| k.contains(key)));
         prop_assert!(only.ambiguous.iter().all(|key| k.contains(key)));
@@ -4116,4 +4124,344 @@ fn proptest_wave46_dirty_mixed_file_futures_and_cross_class_collisions() {
         cases_with_futures.get() > 0,
         "no mixed-file case selected a future"
     );
+}
+
+// ======================================================================
+// Wave 47 (2026-12-27): MCX Choice B fail-closed expiry scope tests.
+// ======================================================================
+
+fn mcx_inst(id: u64) -> SubscribeInstrument {
+    SubscribeInstrument {
+        security_id: id,
+        segment: ExchangeSegment::McxComm,
+    }
+}
+
+fn mcx_opt_chain(
+    first_id: u64,
+    underlying: &str,
+    expiry: u32,
+    strikes: &[i64],
+) -> Vec<ContractRow> {
+    strikes
+        .iter()
+        .enumerate()
+        .flat_map(|(k, &strike)| {
+            let base = first_id + (k as u64) * 2;
+            [
+                ContractRow {
+                    i: base,
+                    x: "MCX".into(),
+                    c: "OPTFUT".into(),
+                    e: expiry,
+                    s: strike * 100,
+                    l: "CE".into(),
+                    u: underlying.into(),
+                    z: 100,
+                },
+                ContractRow {
+                    i: base + 1,
+                    x: "MCX".into(),
+                    c: "OPTFUT".into(),
+                    e: expiry,
+                    s: strike * 100,
+                    l: "PE".into(),
+                    u: underlying.into(),
+                    z: 100,
+                },
+            ]
+        })
+        .collect()
+}
+
+#[test]
+fn test_artifact_derivative_segment_maps_nse_bse_and_mcx_exhaustively() {
+    for class in ["OPTIDX", "OPTSTK", "FUTIDX", "FUTSTK"] {
+        assert_eq!(
+            artifact_derivative_segment("NSE", class),
+            Some(ExchangeSegment::NseFno)
+        );
+        assert_eq!(
+            artifact_derivative_segment("BSE", class),
+            Some(ExchangeSegment::BseFno)
+        );
+        assert_eq!(artifact_derivative_segment("MCX", class), None);
+    }
+    for class in ["FUTCOM", "OPTFUT"] {
+        assert_eq!(
+            artifact_derivative_segment("MCX", class),
+            Some(ExchangeSegment::McxComm)
+        );
+        assert_eq!(artifact_derivative_segment("NSE", class), None);
+        assert_eq!(artifact_derivative_segment("BSE", class), None);
+    }
+    for class in ["INDEX", "EQUITY", "OPTCUR", "FUTCUR", "UNKNOWN", ""] {
+        for exch in ["NSE", "BSE", "MCX"] {
+            assert_eq!(artifact_derivative_segment(exch, class), None);
+        }
+    }
+}
+
+#[test]
+fn test_wave47_mcx_all_20_futures_admitted_up_to_6_expiries_and_7th_refused() {
+    use tickvault_common::constants::MCX_MAJOR_FUTURE_UNDERLYINGS;
+
+    assert_eq!(MCX_MAJOR_FUTURE_UNDERLYINGS.len(), 20);
+    let expiries = [
+        TODAY,
+        CURRENT,
+        NEXT,
+        FAR,
+        20270225_u32,
+        20270325_u32,
+        20270429_u32, // 7th active expiry -> must be refused fail-closed!
+    ];
+    let mut rows = Vec::new();
+    let mut allowed_subs = Vec::new();
+    let mut seventh_subs = Vec::new();
+    let mut next_id = 50_000_u64;
+    for u in MCX_MAJOR_FUTURE_UNDERLYINGS {
+        for (idx, &e) in expiries.iter().enumerate() {
+            let id = next_id;
+            next_id += 1;
+            rows.push(fut(id, "MCX", "FUTCOM", u, e));
+            if idx < MAX_EXPIRIES_PER_FUTURE_UNDERLYING {
+                allowed_subs.push(mcx_inst(id));
+            } else {
+                seventh_subs.push(mcx_inst(id));
+            }
+        }
+    }
+
+    // Layer 1: all 20 × 6 = 120 active expiries pass cleanly.
+    let ok = check_selected_expiries(&allowed_subs, &rows, TODAY);
+    assert_eq!(ok.checked, 120);
+    assert!(ok.refused.is_empty(), "{ok:?}");
+
+    // Layer 1: all 20 7th expiries are refused as off_expiry.
+    let bad = check_selected_expiries(&seventh_subs, &rows, TODAY);
+    assert_eq!(bad.checked, 20);
+    assert_eq!(bad.off_expiry, 20);
+    assert_eq!(bad.refused.len(), 20);
+
+    // Layer 2: 6th expiry candle is Clean; 7th expiry candle is Violation (off_expiry).
+    let index = build_expiry_index(&rows, TODAY, None);
+    let clean_candle = candle(50_005, "MCX_COMM", Some("ALUMINI-25Mar2027-FUT"));
+    let (counts_ok, _) = classify_candle_contracts(&[clean_candle], &index, TODAY);
+    assert_eq!(counts_ok.contracts_checked, 1);
+    assert_eq!(counts_ok.violations(), 0);
+    assert_eq!(counts_ok.unverifiable(), 0);
+
+    let seventh_candle = candle(50_006, "MCX_COMM", Some("ALUMINI-29Apr2027-FUT"));
+    let (counts_bad, _) = classify_candle_contracts(&[seventh_candle], &index, TODAY);
+    assert_eq!(counts_bad.off_expiry, 1);
+}
+
+#[test]
+fn test_wave47_mcx_all_10_options_current_expiry_only_and_today_included() {
+    use tickvault_common::constants::MCX_MAJOR_OPTION_UNDERLYINGS;
+
+    assert_eq!(MCX_MAJOR_OPTION_UNDERLYINGS.len(), 10);
+    let mut rows = Vec::new();
+    let mut current_subs = Vec::new();
+    let mut next_subs = Vec::new();
+    let mut next_id = 70_000_u64;
+
+    for (idx, &u) in MCX_MAJOR_OPTION_UNDERLYINGS.iter().enumerate() {
+        // First 5 expire TODAY (must count as current for MCX OPTFUT, matching build_commodity_ladders);
+        // remaining 5 expire CURRENT. All 10 also have a NEXT expiry that MUST be refused!
+        let cur_exp = if idx < 5 { TODAY } else { CURRENT };
+        let cur_chain = mcx_opt_chain(next_id, u, cur_exp, &[6_000, 6_100]);
+        current_subs.push(mcx_inst(next_id));
+        next_id += 10;
+        let nxt_chain = mcx_opt_chain(next_id, u, NEXT, &[6_000, 6_100]);
+        next_subs.push(mcx_inst(next_id));
+        next_id += 10;
+        rows.extend(cur_chain);
+        rows.extend(nxt_chain);
+    }
+
+    // Layer 1: all 10 current-expiry MCX options pass; all 10 next-month MCX options refused as off_expiry.
+    let ok = check_selected_expiries(&current_subs, &rows, TODAY);
+    assert_eq!(ok.checked, 10);
+    assert!(ok.refused.is_empty(), "{ok:?}");
+
+    let bad = check_selected_expiries(&next_subs, &rows, TODAY);
+    assert_eq!(bad.checked, 10);
+    assert_eq!(bad.off_expiry, 10);
+    assert_eq!(bad.refused, next_subs);
+
+    // Layer 2: current-expiry MCX OPTFUT candle is Clean; next-month is Violation (off_expiry).
+    let index = build_expiry_index(&rows, TODAY, None);
+    let (counts_ok, _) = classify_candle_contracts(
+        &[candle(70_000, "MCX_COMM", Some("COPPER-28Oct2026-6000-CE"))],
+        &index,
+        TODAY,
+    );
+    assert_eq!(counts_ok.contracts_checked, 1);
+    assert_eq!(counts_ok.violations(), 0);
+    assert_eq!(counts_ok.unverifiable(), 0);
+
+    let (counts_off, _) = classify_candle_contracts(
+        &[candle(70_010, "MCX_COMM", Some("COPPER-29Dec2026-6000-CE"))],
+        &index,
+        TODAY,
+    );
+    assert_eq!(counts_off.off_expiry, 1);
+}
+
+#[test]
+fn test_wave47_mcx_fail_closed_unauthorized_futures_only_expired_zero_bse_and_currency() {
+    let mut rows = Vec::new();
+    // Authorized baseline so valid MCX buckets exist.
+    rows.push(fut(80_001, "MCX", "FUTCOM", "CRUDEOIL", CURRENT));
+    rows.extend(mcx_opt_chain(80_100, "CRUDEOIL", CURRENT, &[6_000, 6_100]));
+
+    // 1. Unauthorized MCX commodities as FUTCOM and OPTFUT.
+    let unauth_syms = [
+        "CARDAMOM",
+        "COTTON",
+        "MENTHAOIL",
+        "RUBBER",
+        "GOLDMINI",
+        "COTTONCANDY",
+    ];
+    let mut refused_unknown_subs = Vec::new();
+    let mut next_id = 81_000_u64;
+    for sym in unauth_syms {
+        rows.push(fut(next_id, "MCX", "FUTCOM", sym, CURRENT));
+        refused_unknown_subs.push(mcx_inst(next_id));
+        next_id += 1;
+        rows.extend(mcx_opt_chain(next_id, sym, CURRENT, &[1_000, 1_100]));
+        refused_unknown_subs.push(mcx_inst(next_id));
+        next_id += 10;
+    }
+
+    // 2. Authorized futures-only MCX underlyings appearing as OPTFUT MUST fail closed!
+    for fut_only in ["ALUMINIUM", "LEAD", "GOLDTEN", "SILVERMIC", "NATGASLITE"] {
+        rows.extend(mcx_opt_chain(next_id, fut_only, CURRENT, &[1_000, 1_100]));
+        refused_unknown_subs.push(mcx_inst(next_id));
+        next_id += 10;
+    }
+
+    // 3. BSE OPTIDX / OPTSTK and currency derivatives still strictly refused!
+    let mut bse_opt = chain(85_000, "OPTIDX", "SENSEX", CURRENT, &[80_000, 80_100]);
+    for r in &mut bse_opt {
+        r.x = "BSE".into();
+    }
+    rows.extend(bse_opt);
+    refused_unknown_subs.push(bse_inst(85_000));
+    rows.push(ContractRow {
+        i: 86_001,
+        x: "NSE".into(),
+        c: "OPTCUR".into(),
+        e: CURRENT,
+        s: 8_400,
+        l: "CE".into(),
+        u: "USDINR".into(),
+        z: 1,
+    });
+    refused_unknown_subs.push(SubscribeInstrument {
+        security_id: 86_001,
+        segment: ExchangeSegment::NseCurrency,
+    });
+
+    // Layer 1: every unauthorized / futures-only-as-OPTFUT / BSE-opt / currency pick is refused!
+    let r_unauth = check_selected_expiries(&refused_unknown_subs, &rows, TODAY);
+    assert_eq!(r_unauth.checked, 0, "{r_unauth:?}");
+    assert_eq!(r_unauth.unknown, refused_unknown_subs.len(), "{r_unauth:?}");
+    assert_eq!(r_unauth.refused, refused_unknown_subs);
+
+    // 4. Expired (`e < TODAY`) and zero-expiry (`e == 0`) MCX FUTCOM & OPTFUT refused!
+    rows.push(fut(87_001, "MCX", "FUTCOM", "GOLD", YESTERDAY));
+    rows.push(fut(87_002, "MCX", "FUTCOM", "GOLD", 0));
+    rows.extend(mcx_opt_chain(
+        87_100,
+        "CRUDEOIL",
+        YESTERDAY,
+        &[6_000, 6_100],
+    ));
+    rows.extend(mcx_opt_chain(87_200, "CRUDEOIL", 0, &[6_000, 6_100]));
+    let exp_subs = [
+        mcx_inst(87_001),
+        mcx_inst(87_002),
+        mcx_inst(87_100),
+        mcx_inst(87_200),
+    ];
+    let r_exp = check_selected_expiries(&exp_subs, &rows, TODAY);
+    assert_eq!(r_exp.expired, 4, "{r_exp:?}");
+    assert_eq!(r_exp.refused, exp_subs);
+
+    // Layer 2: unauthorized MCX FUTCOM (even with forged CRUDEOIL label) & futures-only
+    // ALUMINIUM OPTFUT NEVER classify Clean; expired/e==0 classify Violation.
+    let index = build_expiry_index(&rows, TODAY, None);
+    let (c_cardamom, _) = classify_candle_contracts(
+        &[candle(81_000, "MCX_COMM", Some("CRUDEOIL-23Nov2026-FUT"))],
+        &index,
+        TODAY,
+    );
+    assert_eq!(c_cardamom.unresolved, 1);
+    assert_eq!(c_cardamom.contracts_checked, 0);
+
+    // Futures-only ALUMINIUM OPTFUT has no entry in index.nearest -> unknown_underlying -> Partial.
+    let alum_opt_id = 81_000 + (unauth_syms.len() as u64) * 11;
+    let (c_alum_opt, _) = classify_candle_contracts(
+        &[candle(
+            alum_opt_id as i64,
+            "MCX_COMM",
+            Some("ALUMINIUM-23Nov2026-1000-CE"),
+        )],
+        &index,
+        TODAY,
+    );
+    assert_eq!(c_alum_opt.unknown_underlying, 1);
+    assert_eq!(c_alum_opt.contracts_checked, 0);
+
+    let (c_zero_fut, _) = classify_candle_contracts(
+        &[candle(87_002, "MCX_COMM", Some("GOLD-23Nov2026-FUT"))],
+        &index,
+        TODAY,
+    );
+    assert_eq!(c_zero_fut.expired, 1);
+}
+
+#[test]
+fn test_wave47_enforce_subscribe_expiry_scope_decrements_mcx_commodity_counts_and_handles_collisions()
+ {
+    let mut rows = vec![
+        fut(90_001, "MCX", "FUTCOM", "GOLD", CURRENT),
+        // Live collision between GOLD FUTCOM and GOLD OPTFUT on id 90_002 -> ambiguous!
+        fut(90_002, "MCX", "FUTCOM", "GOLD", CURRENT),
+        // Live collision between unauthorized CARDAMOM FUTCOM and CRUDEOIL OPTFUT on id 90_010 -> ambiguous!
+        fut(90_010, "MCX", "FUTCOM", "CARDAMOM", CURRENT),
+    ];
+    rows.extend(mcx_opt_chain(90_002, "GOLD", CURRENT, &[75_000, 75_500]));
+    rows.extend(mcx_opt_chain(90_010, "CRUDEOIL", CURRENT, &[6_000, 6_100]));
+    // Next-month CRUDEOIL OPTFUT -> off_expiry!
+    rows.extend(mcx_opt_chain(90_020, "CRUDEOIL", NEXT, &[6_000, 6_100]));
+
+    let mut selection = ContractSelection {
+        instruments: vec![
+            mcx_inst(90_001), // ok FUTCOM
+            mcx_inst(90_002), // ambiguous (live FUTCOM vs OPTFUT) -> decrements commodity_futures
+            mcx_inst(90_010), // ambiguous (live unauth CARDAMOM vs CRUDEOIL OPTFUT) -> decrements commodity_options
+            mcx_inst(90_011), // ok CRUDEOIL OPTFUT
+            mcx_inst(90_020), // off_expiry CRUDEOIL OPTFUT -> decrements commodity_options
+        ],
+        commodity_futures: 2,
+        commodity_options: 3,
+        ..ContractSelection::default()
+    };
+    let report = enforce_subscribe_expiry_scope(&mut selection, &rows, TODAY);
+    assert_eq!(
+        report.refused,
+        vec![mcx_inst(90_002), mcx_inst(90_010), mcx_inst(90_020)]
+    );
+    assert_eq!(
+        selection.instruments,
+        vec![mcx_inst(90_001), mcx_inst(90_011)]
+    );
+    assert_eq!(selection.commodity_futures, 1);
+    assert_eq!(selection.commodity_options, 1);
+    assert_eq!(selection.refused_off_expiry, 3);
 }

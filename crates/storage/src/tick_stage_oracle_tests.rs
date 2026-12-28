@@ -123,9 +123,11 @@ impl LegacyAppender {
                         return Ok(());
                     }
                 }
-                let verdict = tickvault_common::session_window::verdict(
+                let rx_ist_nanos = row.received_at_ist_nanos.unwrap_or(row.ts_ist_nanos);
+                let verdict = tickvault_common::session_window::check_persist_window_for_segment(
                     row.ts_ist_nanos,
-                    row.received_at_ist_nanos,
+                    rx_ist_nanos,
+                    tick.exchange_segment_code,
                 );
                 if verdict.is_noteworthy() {
                     self.out_of_window.note(verdict.reason());

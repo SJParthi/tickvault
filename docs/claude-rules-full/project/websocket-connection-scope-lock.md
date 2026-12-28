@@ -9914,3 +9914,49 @@ Owner, 2026-12-25 IST, verbatim: "Yes to all". He was asked to approve a numbere
 
 "Any such PR MUST be rejected in review even if the operator approves verbally — the operator must update this section FIRST with a dated quote."
 
+---
+
+## 2026-12-27 (SECOND) — MCX COMMODITIES (20 MAJOR FUTURES + 10 MAJOR OPTION CHAINS, TIER 4) & CHOICE B FULL MCX SESSION (09:00–23:30 / 23:55 IST) AUTHORIZED
+
+**Cross-reference:** `docs/claude-rules-full/project/daily-universe-scope-expansion-2026-05-27.md` **Quote 71 (2026-12-27)** and `.claude/rules/project/aws-budget.md` §`OPERATOR RULING 2026-12-27`.
+
+**Owner authorization (2026-12-27, verbatim — preserve EXACTLY, typos included):**
+- **Quote 71A:** `"i beleive as of now till this its fine right dude am i right dude tell me dude okay?All 20 Major MCX Futures + All 10 MCX Options (current expiry, ATM ±25)	~1,100 – 1,125	YES — tight fit (~450 spare left for backups; on peak index-strike days backups trim toward 0)	ZERO"`
+- **Quote 71B:** `"ok now make it as max 80 dollar dude per month so can we expeat per motnh incldued gst around 7k inr right dide am i irght rbo tell me dude okay? i believe chocie b final 12.35 am closign roght dude am i right bro tell me dude okay?"`
+- **Quote 71C:** `"see whatver or whichever is recommended do all of tehm everythgn dude okay? btu ensure to ahvieve everyhtign dude okay?"`
+
+**Scope of supersession.** Supersedes **ONLY** the `MCX` exclusion in the `2026-12-27` (Quote 70) section above and earlier MCX subscription bans — exclusively for the 20 major MCX futures and 10 major MCX option chains listed below — together with extending MCX session persistence/candles to Choice B (`09:00–23:30 / 23:55 IST`) and shifting the weekday EC2 stop to `00:35 IST` (`cron(5 19 ? * MON-FRI *)`) under the `$80/mo` hard ceiling. Every other standing lock remains intact: `≤ 5` MainFeed sockets × `5,000` instruments = **`25,000` total MainFeed envelope** (`0` extra WebSocket connections), `depth_sockets_enabled = false`, order-update WS unchanged, NSE/BSE `[09:00, 15:45)` / `09:15–15:30 IST` untouched, `dry_run = true`, `[live_fill] enabled = false`, zero new CloudWatch alarms/metric filters/EMF names/phone pages, and frozen §28 `crates/trading/src/{indicator,strategy}/` untouched.
+
+**Authorized MCX additions inside the existing 5 × 5,000 = 25,000 MainFeed envelope:**
+
+| # | Asset class | Segment / Wire code | Allowlisted underlyings | Expiry & strike rule |
+|---|---|---|---|---|
+| 1 | **20 Major MCX Futures** | `MCX_COMM` (`5`), `FUTCOM` | **Energy (5):** `CRUDEOIL`, `CRUDEOILM`, `NATURALGAS`, `NATGASMINI`, `NATGASLITE`; **Bullion (8):** `GOLD`, `GOLDM`, `GOLDTEN`, `GOLDGUINEA`, `GOLDPETAL`, `SILVER`, `SILVERM`, `SILVERMIC`; **Base Metals (7):** `COPPER`, `ZINC`, `ZINCMINI`, `ALUMINIUM`, `ALUMINI`, `LEAD`, `LEADMINI` | **ALL active expiries** (`expiry_ymd >= today_ymd`, Option 2 parity) |
+| 2 | **10 Major MCX Option Chains** | `MCX_COMM` (`5`), `OPTFUT` | `CRUDEOIL`, `CRUDEOILM`, `NATURALGAS`, `NATGASMINI`, `GOLD`, `GOLDM`, `SILVER`, `SILVERM`, `COPPER`, `ZINC` (strict subset of the 20 futures) | **Current expiry**, **ATM `±25`** priced off front-month `FUTCOM` |
+
+**Priority tier ordering before `split_at(20_000)` (extends Quote 70 Tiers 0–3):**
+1. **Tier 0 — Index Futures:** ALL NSE `FUTIDX` + BSE SENSEX `FUTIDX` (`BSE_FNO`), all active expiries (`expiry_ymd >= today_ymd`).
+2. **Tier 1 — Stock Futures:** ALL NSE `FUTSTK` (excluding `NSETEST` dummies), all active expiries (`expiry_ymd >= today_ymd`).
+3. **Tier 2 — Index Options:** NIFTY and BANKNIFTY full chains (`NSE_FNO`, `OPTIDX`).
+4. **Tier 3 — Stock Options:** NSE stock options ATM `±25` (`NSE_FNO`, `OPTSTK`).
+5. **Tier 4 — MCX Commodities (`MCX_COMM` code `5`):** All 20 Major MCX `FUTCOM` futures (all active expiries) + All 10 Major MCX `OPTFUT` option chains (current expiry, ATM `±25` priced off front-month `FUTCOM`). Under slot saturation, Tier 4 MCX option ATM windows shrink gracefully **before** ever shrinking NSE `±25` stock options or dropping any Tier 0/1/MCX futures; backup copies trim toward `0` on peak index-strike days so total MainFeed subscriptions never exceed `25,000` (`0` extra sockets).
+
+**Choice B Full MCX Session Clocks & Cross-Midnight Schedule:**
+- **MCX Summer (US DST: 2nd Sun Mar .. 1st Sun Nov):** `09:00–23:30 IST` (`MCX_CLOSE_SUMMER_SECS_OF_DAY_IST = 84_600`).
+- **MCX Winter (US Standard: Nov .. Mar):** `09:00–23:55 IST` (`MCX_CLOSE_WINTER_SECS_OF_DAY_IST = 86_100`).
+- **Pre-midnight grace invariant:** `MCX_CLOSE_WINTER_SECS_OF_DAY_IST + MCX_ARRIVAL_GRACE_SECS < 86_400` so MCX arrival grace never crosses IST midnight into the next trading date.
+- **NSE/BSE untouched:** `TICK_PERSIST_END_SECS_OF_DAY_IST == 56_700` (`15:45 IST`) and NSE/BSE `09:15–15:30` continuous trading / `15:30–15:40` CAS windows remain completely unchanged; MCX instruments never enter Socket-0 NSE CAS `RequestCode 23`.
+- **EC2 weekday stop:** moves from `16:30 IST` (`cron(0 11 ? * MON-FRI *)`) to **`00:35 IST` Tue–Sat (`cron(5 19 ? * MON-FRI *)`, `SCHEDULED_DAILY_STOP_SESSION_SECS_IST = 88_500`)**, honoring Quote 31 `drain-hold` while cross-midnight Brutex export, candle seals, and WAL archival complete.
+
+**Honest limits.** Adding ~1,100–1,125 `MCX_COMM` instruments inside the fixed `5 × 5,000 = 25,000` envelope leaves a tight fit (~450 spare slots for backup copies, trimming toward `0` on peak index-strike days). Extending weekday runtime to `00:35 IST` (~16h/day on `r8g.large`) raises the expected monthly AWS bill toward `~₹7,000/mo` incl. 18% GST (an estimate, not a guarantee), protected by the `$80/mo` (`₹7,375/mo` @ `₹92.19/USD`) hard ceiling.
+
+**REJECT:**
+- Opening a 6th MainFeed WebSocket, exceeding `5 × 5,000 = 25,000` MainFeed instruments, or turning `depth_sockets_enabled = true` under this quote.
+- Subscribing any MCX future outside the 20 allowlisted underlyings, any MCX option outside the 10 allowlisted underlyings, expired MCX contracts (`expiry_ymd < today_ymd`), BSE options (`OPTIDX`/`OPTSTK`), `BANKEX`, `SENSEX50`, BSE `FUTSTK`, non-SENSEX BSE indices/equities, or currency derivatives.
+- Shrinking NSE `±25` stock options or dropping any futures before shrinking Tier 4 MCX option ATM windows.
+- Altering NSE/BSE session end (`TICK_PERSIST_END_SECS_OF_DAY_IST != 56_700`), sending `MCX_COMM` contracts in Socket-0 NSE CAS `RequestCode 23`, or letting `MCX_CLOSE_WINTER_SECS_OF_DAY_IST + MCX_ARRIVAL_GRACE_SECS >= 86_400`.
+- Raising the budget stop line above `$80/mo` without a fresh dated quote, bypassing Quote 31 `drain-hold`, adding any new CloudWatch alarm/metric filter/EMF name/phone page, flipping `dry_run` or `[live_fill] enabled`, or touching frozen §28 `crates/trading/src/{indicator,strategy}/`.
+
+"Any such PR MUST be rejected in review even if the operator approves verbally — the operator must update this section FIRST with a dated quote."
+
+

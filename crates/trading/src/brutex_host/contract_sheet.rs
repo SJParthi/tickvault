@@ -35,6 +35,8 @@ pub enum ContractKind {
     StockOption,
     IndexFuture,
     StockFuture,
+    CommodityFuture,
+    CommodityOption,
 }
 
 impl ContractKind {
@@ -47,6 +49,8 @@ impl ContractKind {
             "OPTSTK" => Some(Self::StockOption),
             "FUTIDX" => Some(Self::IndexFuture),
             "FUTSTK" => Some(Self::StockFuture),
+            "FUTCOM" => Some(Self::CommodityFuture),
+            "OPTFUT" => Some(Self::CommodityOption),
             _ => None,
         }
     }
@@ -54,7 +58,10 @@ impl ContractKind {
     /// Whether this is an option.
     #[must_use]
     pub const fn is_option(self) -> bool {
-        matches!(self, Self::IndexOption | Self::StockOption)
+        matches!(
+            self,
+            Self::IndexOption | Self::StockOption | Self::CommodityOption
+        )
     }
 }
 
@@ -293,6 +300,8 @@ mod tests {
             ("OPTSTK", ContractKind::StockOption, true),
             ("FUTIDX", ContractKind::IndexFuture, false),
             ("FUTSTK", ContractKind::StockFuture, false),
+            ("FUTCOM", ContractKind::CommodityFuture, false),
+            ("OPTFUT", ContractKind::CommodityOption, true),
         ] {
             assert_eq!(ContractKind::from_master_class(text), Some(kind));
             assert_eq!(kind.is_option(), option);
@@ -383,8 +392,8 @@ mod tests {
         assert!(known(&unknown_days, &entry(65)).is_ok());
     }
 
-    /// The days-left dial is an index-option dial: a stock option, a future
-    /// and an unreadable dial text do not meet it.
+    /// The days-left dial is an index-option dial: a stock option, a future,
+    /// a commodity contract and an unreadable dial text do not meet it.
     #[test]
     fn check_entry_applies_the_days_left_filter_to_index_options_only() {
         let mut e = entry(65);
@@ -394,6 +403,8 @@ mod tests {
                 ContractKind::StockOption,
                 ContractKind::IndexFuture,
                 ContractKind::StockFuture,
+                ContractKind::CommodityFuture,
+                ContractKind::CommodityOption,
             ] {
                 let f = facts(kind, day(29));
                 assert_eq!(check_entry(ContractLookup::Known(&f), &e), Ok(day(29)));
@@ -418,7 +429,7 @@ mod tests {
             file_lot in 0u32..200,
             order_lot in 0u32..200,
             qty in -500i64..5_000,
-            kind in 0usize..4,
+            kind in 0usize..6,
             sessions in proptest::option::of(0u16..9),
             suspect in any::<bool>(),
         ) {
@@ -427,6 +438,8 @@ mod tests {
                 ContractKind::StockOption,
                 ContractKind::IndexFuture,
                 ContractKind::StockFuture,
+                ContractKind::CommodityFuture,
+                ContractKind::CommodityOption,
             ][kind];
             let mut f = facts(kind, day(expiry));
             f.lot_size = file_lot;

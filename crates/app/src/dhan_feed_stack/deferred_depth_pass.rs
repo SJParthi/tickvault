@@ -288,18 +288,75 @@ fn now_ist_date_and_secs() -> (chrono::NaiveDate, u64) {
     (date, secs)
 }
 
-/// Calendar-aware after-close window check against the process-wide installed
-/// trading calendar. O(1).
+/// Calendar- and MCX-Choice-B-aware after-close window check against the
+/// process-wide installed trading calendar (Wave 47 RT3-H2). Never returns
+/// `true` at `15:50 IST` during live MCX capture (`[09:00, 23:34)` summer /
+/// `[09:00, 23:59)` winter IST) or during a live Muhurat session. O(1).
 #[must_use]
 pub fn in_after_close_window_installed(date_ist: chrono::NaiveDate, secs_ist: u64) -> bool {
-    in_after_close_window_for_muhurat(secs_ist, installed_muhurat_day(date_ist))
+    let secs_u32 = u32::try_from(secs_ist).unwrap_or(u32::MAX);
+    in_after_close_window_for_mcx(date_ist, secs_u32)
+        && in_after_close_window_for_muhurat(secs_ist, installed_muhurat_day(date_ist))
 }
 
-/// Calendar-aware seconds-until-window against the process-wide installed
-/// trading calendar. O(1).
+/// Calendar- and MCX-Choice-B-aware seconds-until-window against the
+/// process-wide installed trading calendar (Wave 47 RT3-H2). O(1).
 #[must_use]
 pub fn secs_until_window_installed(date_ist: chrono::NaiveDate, secs_ist: u64) -> u64 {
-    secs_until_window_for_muhurat(secs_ist, installed_muhurat_day(date_ist))
+    secs_until_window_for_mcx(date_ist, secs_ist, installed_muhurat_day(date_ist))
+}
+
+/// MCX Choice B aware after-close window predicate (Wave 47, Quote 71):
+/// never runs during live MCX evening capture (`[09:00, 23:34)` summer /
+/// `[09:00, 23:59)` winter IST), and runs continuously across midnight through
+/// the `00:35 D+1` (`SCHEDULED_DAILY_STOP_SESSION_SECS_IST = 88_500`) stop and
+/// drain-hold up to `07:15 IST` (`AFTER_CLOSE_DEPTH_STOP_SECS_IST`). Pure, O(1).
+#[must_use]
+pub fn in_after_close_window_for_mcx(date_ist: chrono::NaiveDate, secs_ist: u32) -> bool {
+    let stop_morning = u32::try_from(AFTER_CLOSE_DEPTH_STOP_SECS_IST).unwrap_or(26_100);
+    let (session_day, session_secs) = if secs_ist < stop_morning {
+        let day = tickvault_common::session_window::archive_session_day(date_ist, secs_ist);
+        let ssecs =
+            tickvault_common::session_window::session_secs_since_trading_day_midnight(secs_ist);
+        (day, ssecs)
+    } else {
+        (date_ist, secs_ist)
+    };
+    let mcx_end = tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(session_day);
+    let window_end = tickvault_common::constants::SECONDS_PER_DAY.saturating_add(stop_morning);
+    session_secs >= mcx_end && session_secs < window_end
+}
+
+/// MCX Choice B + Muhurat-aware seconds until the after-close window opens on
+/// `date_ist` (`0` when already inside the overnight `[00:00, 07:15)` tail or
+/// past both `mcx_persist_end_secs_of_day_ist(date_ist)` and any Muhurat
+/// evening session). Pure, O(1).
+#[must_use]
+pub fn secs_until_window_for_mcx(
+    date_ist: chrono::NaiveDate,
+    secs_ist: u64,
+    muhurat_day: Option<Option<(u32, u32)>>,
+) -> u64 {
+    if secs_ist < AFTER_CLOSE_DEPTH_STOP_SECS_IST {
+        return 0;
+    }
+    let mcx_start =
+        u64::from(tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date_ist));
+    let base_start = mcx_start.max(AFTER_CLOSE_DEPTH_START_SECS_IST);
+    let effective_start = match muhurat_day {
+        None => base_start,
+        Some(Some((_start, end))) => {
+            let muhurat_start = u64::from(end).saturating_add(MUHURAT_AFTER_CLOSE_GRACE_SECS);
+            base_start.max(muhurat_start)
+        }
+        // Unscheduled Muhurat day: block evening write-back fail-safe until midnight.
+        Some(None) => 86_400,
+    };
+    if effective_start < 86_400 {
+        effective_start.saturating_sub(secs_ist)
+    } else {
+        86_400_u64.saturating_sub(secs_ist)
+    }
 }
 
 // The settle must fit between the stop and the hold ceiling.
@@ -317,6 +374,12 @@ const _: () = assert!(
 const _: () = assert!(
     BOX_HOLD_CEILING_SECS_IST
         <= tickvault_common::constants::TICK_PERSIST_START_SECS_OF_DAY_IST as u64
+);
+// Wave 47 Choice B: the overnight window extends well past 00:35 D+1 (88,500 s)
+// up to 07:15 D+1 (112,500 s), never halting at 16:30 IST.
+const _: () = assert!(
+    (tickvault_common::constants::SCHEDULED_DAILY_STOP_SESSION_SECS_IST as u64)
+        < (tickvault_common::constants::SECONDS_PER_DAY as u64) + AFTER_CLOSE_DEPTH_STOP_SECS_IST
 );
 
 /// Bytes one late commit's `market_depth` HOUR-partition rewrite can need on
@@ -577,6 +640,46 @@ pub fn after_close_step_on(
     )
 }
 
+/// MCX Choice B + Muhurat calendar-aware counterpart to [`after_close_step`]:
+/// returns `PassStep::Stop(PassStop::BeforeWindow)` during live MCX evening
+/// capture (`15:50..23:34` summer / `15:50..23:59` winter IST) and during a
+/// live Muhurat session so heavy bulk depth rewrites never contend with live
+/// MCX ingest (Wave 47 RT3-H2). Pure, O(1).
+#[must_use]
+#[allow(clippy::too_many_arguments)] // APPROVED: mirrors pure after_close_step plus explicit (calendar, date_ist)
+pub fn after_close_step_for_mcx(
+    calendar: Option<&tickvault_common::trading_calendar::TradingCalendar>,
+    date_ist: chrono::NaiveDate,
+    secs_ist: u64,
+    lag_growing_tables: u32,
+    apply_lag: Option<u64>,
+    sink_suspect: bool,
+    disk_low: bool,
+    cancelled: bool,
+) -> PassStep {
+    if cancelled {
+        return PassStep::Stop(PassStop::Cancelled);
+    }
+    let secs_u32 = u32::try_from(secs_ist).unwrap_or(u32::MAX);
+    if !(in_after_close_window_for_mcx(date_ist, secs_u32)
+        && in_after_close_window_on(calendar, date_ist, secs_ist))
+    {
+        return if secs_ist < 12 * 3_600 {
+            PassStep::Stop(PassStop::Deadline)
+        } else {
+            PassStep::Stop(PassStop::BeforeWindow)
+        };
+    }
+    after_close_step(
+        secs_ist,
+        lag_growing_tables,
+        apply_lag,
+        sink_suspect,
+        disk_low,
+        cancelled,
+    )
+}
+
 /// Sleeps for [`AFTER_CLOSE_PAUSE`] in 1 s cancel-checked slices
 /// ([`AFTER_CLOSE_SETTLE_SLICE`]) so SIGTERM / cancellation exits within 1 s
 /// instead of blocking up to 10 s per pause (Wave-33 H4). Returns `true` when
@@ -709,15 +812,27 @@ fn probe_free_fraction(path: &Path) -> Option<f64> {
     }
 }
 
-/// Live IST second-of-day gated by the installed trading calendar so a live
-/// Muhurat evening session reads as outside the after-close window.
-fn live_after_close_secs_ist() -> u64 {
-    let (date, secs) = now_ist_date_and_secs();
+/// Pure helper behind [`live_after_close_secs_ist`]: returns `secs` when inside
+/// the combined MCX Choice B + Muhurat after-close window, else returns a
+/// daytime sentinel (`BeforeWindow` in afternoon/evening before MCX close,
+/// `Deadline` after `07:15 IST`) so `after_close_step` and `run_after_close_pass`
+/// never run heavy depth rewrites at `15:50 IST` during live MCX capture. O(1).
+fn live_after_close_secs_ist_for(date: chrono::NaiveDate, secs: u64) -> u64 {
     if in_after_close_window_installed(date, secs) {
         secs
-    } else {
+    } else if secs < 12 * 3_600 {
         AFTER_CLOSE_DEPTH_STOP_SECS_IST + AFTER_CLOSE_SETTLE_SECS
+    } else {
+        AFTER_CLOSE_DEPTH_START_SECS_IST - 1
     }
+}
+
+/// Live IST second-of-day gated by MCX Choice B (`in_after_close_window_for_mcx`)
+/// and the installed trading calendar so live MCX evening capture and live
+/// Muhurat sessions read as outside the after-close window.
+fn live_after_close_secs_ist() -> u64 {
+    let (date, secs) = now_ist_date_and_secs();
+    live_after_close_secs_ist_for(date, secs)
 }
 
 /// The production signals.
@@ -3995,6 +4110,163 @@ mod tests {
             assert!(marks.snapshot().marked_buckets().is_empty());
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn test_in_after_close_window_for_mcx_avoids_live_mcx_and_runs_across_0035_stop() {
+        let summer = chrono::NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer");
+        let winter = chrono::NaiveDate::from_ymd_opt(2026, 12, 16).expect("winter");
+        let winter_next = chrono::NaiveDate::from_ymd_opt(2026, 12, 17).expect("winter next");
+        // Live MCX at 16:30 IST: never runs during live MCX capture.
+        assert!(!in_after_close_window_for_mcx(summer, 16 * 3_600 + 30 * 60));
+        assert!(!in_after_close_window_for_mcx(winter, 16 * 3_600 + 30 * 60));
+        // Summer opens at 23:34 IST; winter opens at 23:59 IST.
+        assert!(!in_after_close_window_for_mcx(
+            summer,
+            23 * 3_600 + 33 * 60 + 59
+        ));
+        assert!(in_after_close_window_for_mcx(summer, 23 * 3_600 + 34 * 60));
+        assert!(!in_after_close_window_for_mcx(
+            winter,
+            23 * 3_600 + 58 * 60 + 59
+        ));
+        assert!(in_after_close_window_for_mcx(winter, 23 * 3_600 + 59 * 60));
+        // Runs continuously across midnight (00:05, 00:35 stop, 07:14) and stops at 07:15.
+        assert!(in_after_close_window_for_mcx(winter_next, 5 * 60));
+        assert!(in_after_close_window_for_mcx(winter_next, 35 * 60));
+        assert!(in_after_close_window_for_mcx(
+            winter_next,
+            7 * 3_600 + 14 * 60 + 59
+        ));
+        assert!(!in_after_close_window_for_mcx(
+            winter_next,
+            7 * 3_600 + 15 * 60
+        ));
+    }
+
+    #[test]
+    fn test_secs_until_window_for_mcx_combines_mcx_choice_b_and_muhurat() {
+        let summer = chrono::NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer");
+        let winter = chrono::NaiveDate::from_ymd_opt(2026, 12, 16).expect("winter");
+        // Overnight tail [00:00, 07:15): already open (0 s wait).
+        assert_eq!(secs_until_window_for_mcx(summer, 0, None), 0);
+        assert_eq!(
+            secs_until_window_for_mcx(winter, AFTER_CLOSE_DEPTH_STOP_SECS_IST - 1, Some(None)),
+            0
+        );
+        // 15:50 IST during live MCX: MUST wait until 23:34 (summer) / 23:59 (winter).
+        let at_1550 = AFTER_CLOSE_DEPTH_START_SECS_IST;
+        assert_eq!(
+            secs_until_window_for_mcx(summer, at_1550, None),
+            (23 * 3_600 + 34 * 60) - at_1550
+        );
+        assert_eq!(
+            secs_until_window_for_mcx(winter, at_1550, None),
+            (23 * 3_600 + 59 * 60) - at_1550
+        );
+        // Summer opens at 23:34; winter still waits 25 minutes at 23:34 and opens at 23:59.
+        assert_eq!(
+            secs_until_window_for_mcx(summer, 23 * 3_600 + 34 * 60, None),
+            0
+        );
+        assert_eq!(
+            secs_until_window_for_mcx(winter, 23 * 3_600 + 34 * 60, None),
+            25 * 60
+        );
+        assert_eq!(
+            secs_until_window_for_mcx(winter, 23 * 3_600 + 59 * 60, None),
+            0
+        );
+        // Scheduled Muhurat evening ending at 19:15 still defers to MCX close (23:59).
+        assert_eq!(
+            secs_until_window_for_mcx(winter, 19 * 3_600 + 20 * 60, Some(Some((65_700, 69_300)))),
+            (23 * 3_600 + 59 * 60) - (19 * 3_600 + 20 * 60)
+        );
+        // Unscheduled Muhurat day blocks entire evening fail-safe until midnight.
+        assert_eq!(
+            secs_until_window_for_mcx(summer, 23 * 3_600 + 40 * 60, Some(None)),
+            20 * 60
+        );
+    }
+
+    #[test]
+    fn test_after_close_step_for_mcx_and_live_clock_block_1550_during_live_mcx() {
+        let summer = chrono::NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer");
+        let winter = chrono::NaiveDate::from_ymd_opt(2026, 12, 16).expect("winter");
+        // 15:50 IST must NEVER run heavy depth rewrites during live MCX.
+        assert_eq!(
+            after_close_step_for_mcx(
+                None,
+                summer,
+                AFTER_CLOSE_DEPTH_START_SECS_IST,
+                0,
+                Some(0),
+                false,
+                false,
+                false
+            ),
+            PassStep::Stop(PassStop::BeforeWindow)
+        );
+        assert_eq!(
+            after_close_step_for_mcx(
+                None,
+                winter,
+                23 * 3_600 + 34 * 60,
+                0,
+                Some(0),
+                false,
+                false,
+                false
+            ),
+            PassStep::Stop(PassStop::BeforeWindow)
+        );
+        // Opens cleanly at 23:34 summer / 23:59 winter and stays open at 00:35 D+1.
+        assert_eq!(
+            after_close_step_for_mcx(
+                None,
+                summer,
+                23 * 3_600 + 34 * 60,
+                0,
+                Some(0),
+                false,
+                false,
+                false
+            ),
+            PassStep::Run
+        );
+        assert_eq!(
+            after_close_step_for_mcx(
+                None,
+                winter,
+                23 * 3_600 + 59 * 60,
+                0,
+                Some(0),
+                false,
+                false,
+                false
+            ),
+            PassStep::Run
+        );
+        assert_eq!(
+            after_close_step_for_mcx(None, winter, 35 * 60, 0, Some(0), false, false, false),
+            PassStep::Run
+        );
+        // Live clock helper routes 15:50 -> BeforeWindow and 07:15 -> Deadline through after_close_step.
+        let at_1550_live = live_after_close_secs_ist_for(summer, AFTER_CLOSE_DEPTH_START_SECS_IST);
+        assert_eq!(
+            after_close_step(at_1550_live, 0, Some(0), false, false, false),
+            PassStep::Stop(PassStop::BeforeWindow)
+        );
+        let at_0715_live = live_after_close_secs_ist_for(summer, AFTER_CLOSE_DEPTH_STOP_SECS_IST);
+        assert_eq!(
+            after_close_step(at_0715_live, 0, Some(0), false, false, false),
+            PassStep::Stop(PassStop::Deadline)
+        );
+        let at_2334_live = live_after_close_secs_ist_for(summer, 23 * 3_600 + 34 * 60);
+        assert_eq!(
+            after_close_step(at_2334_live, 0, Some(0), false, false, false),
+            PassStep::Run
+        );
     }
 }
 

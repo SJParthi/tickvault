@@ -31,9 +31,11 @@ use std::time::Duration;
 use arc_swap::ArcSwapOption;
 use chrono::NaiveDate;
 use tickvault_common::config::{ApplicationConfig, QuestDbConfig};
+use tickvault_common::constants::{EXCHANGE_SEGMENT_MCX_COMM, EXCHANGE_SEGMENT_NSE_FNO};
 use tickvault_common::contract_clock::{DerivativeKind, SessionKind, contract_close};
 use tickvault_common::feed::Feed;
 use tickvault_common::segment::segment_str_to_code;
+use tickvault_common::session_window::mcx_close_secs_of_day_ist;
 use tickvault_common::trading_calendar::TradingCalendar;
 use tickvault_common::types::OptionType;
 use tickvault_storage::ltt_correction::{date_ist_day, ist_day_date};
@@ -41,6 +43,8 @@ use tickvault_trading::brutex_host::contract_sheet::ContractLookup;
 use tickvault_trading::candles::tf_index::TfIndex;
 use tracing::{info, warn};
 
+use super::layout::McxContractsDay;
+use super::tap::holds_options;
 use super::{ContractKey, NANOS_PER_SEC, SECS_PER_DAY};
 use crate::contract_facts::ContractFactsDay;
 use crate::contract_quality::evening::{session_day_before, session_of};
@@ -93,7 +97,7 @@ fn newest_open_interest_sql(session_day: NaiveDate) -> String {
         "SELECT security_id, segment, contract, oi, (ts / 1) AS ts_us FROM \
          (SELECT security_id, segment, contract, oi, ts FROM {} \
          WHERE ts >= {start} AND ts < {} AND feed = '{}' \
-         AND segment IN ('NSE_FNO', 'BSE_FNO') AND oi > 0 \
+         AND segment IN ('NSE_FNO', 'MCX_COMM') AND oi > 0 \
          LATEST ON ts PARTITION BY security_id, segment) LIMIT {}",
         TfIndex::M1.table_name(),
         start + SECS_PER_DAY * MICROS_PER_SEC,
@@ -104,6 +108,9 @@ fn newest_open_interest_sql(session_day: NaiveDate) -> String {
 
 /// The name today's file gives an option, spelled as its candles carry it.
 fn name_today(facts: &ContractFactsDay, key: ContractKey) -> Option<String> {
+    if !holds_options(key.1) {
+        return None;
+    }
     let ContractLookup::Known(f) = facts.lookup(key.0, key.1) else {
         return None;
     };
@@ -119,9 +126,26 @@ fn name_today(facts: &ContractFactsDay, key: ContractKey) -> Option<String> {
     ))
 }
 
-/// When options stopped trading on `date`, IST epoch seconds: the exchange's
-/// closing time of that day (15:45 since 7 December 2026), a Muhurat day's
-/// published end. Pure.
+/// The name today's files give an option across NSE (`facts`) and MCX (`mcx`).
+fn name_today_with_mcx(
+    facts: &ContractFactsDay,
+    mcx: Option<&McxContractsDay>,
+    key: ContractKey,
+) -> Option<String> {
+    if !holds_options(key.1) {
+        return None;
+    }
+    if key.1 == EXCHANGE_SEGMENT_MCX_COMM {
+        return mcx
+            .and_then(|m| m.contract_name(key.0))
+            .or_else(|| name_today(facts, key));
+    }
+    name_today(facts, key)
+}
+
+/// When NSE options stopped trading on `date`, IST epoch seconds: the
+/// exchange's closing time of that day (15:45 since 7 December 2026), a
+/// Muhurat day's published end. Pure.
 fn options_close_ist_secs(calendar: &TradingCalendar, date: NaiveDate) -> Option<i64> {
     let close = if calendar.is_trading_day(date) {
         let ymd = ymd_of(date);
@@ -132,28 +156,79 @@ fn options_close_ist_secs(calendar: &TradingCalendar, date: NaiveDate) -> Option
     Some(date_ist_day(date) * SECS_PER_DAY + i64::from(close))
 }
 
-/// Keeps the rows that are the same contract today. `close_ist_secs` is when
-/// options stopped trading that day. Pure, O(rows).
+/// Segment-aware closing time for `date`, IST epoch seconds: `NSE_FNO` uses
+/// `15:45` (or Muhurat); `MCX_COMM` uses `mcx_close_secs_of_day_ist(date)`
+/// (`23:30` summer / `23:55` winter IST, or Muhurat); all other segments
+/// return `None`. Pure.
+fn options_close_ist_secs_for_segment(
+    calendar: &TradingCalendar,
+    date: NaiveDate,
+    segment: u8,
+) -> Option<i64> {
+    match segment {
+        EXCHANGE_SEGMENT_NSE_FNO => options_close_ist_secs(calendar, date),
+        EXCHANGE_SEGMENT_MCX_COMM => {
+            let close = if calendar.is_trading_day(date) {
+                mcx_close_secs_of_day_ist(date)
+            } else {
+                session_of(calendar, date)?.close()
+            };
+            Some(date_ist_day(date) * SECS_PER_DAY + i64::from(close))
+        }
+        _ => None,
+    }
+}
+
+/// Keeps the rows that are the same contract today, checking completeness per
+/// segment (`NSE_FNO` against `nse_close_ist_secs`, `MCX_COMM` against
+/// `mcx_close_ist_secs`) so a truncated MCX evening session refuses MCX OI
+/// without discarding a complete NSE session (and vice versa). Pure, O(rows).
 ///
 /// # Errors
-/// There is no row, or the day's bars stop too long before the close.
-fn same_contracts(
+/// There is no row, or every present segment's bars stop too long before its
+/// own close.
+fn same_contracts_for_segments(
     rows: &[Cells],
-    close_ist_secs: i64,
+    nse_close_ist_secs: i64,
+    mcx_close_ist_secs: Option<i64>,
     name_today: impl Fn(ContractKey) -> Option<String>,
 ) -> Result<HashMap<ContractKey, u32>, String> {
-    let newest = rows
-        .iter()
-        .map(|r| r.4.div_euclid(MICROS_PER_SEC))
-        .max()
-        .ok_or("the last session has no open interest saved")?;
-    if newest < close_ist_secs - CLOSE_SLACK_SECS {
+    if rows.is_empty() {
+        return Err("the last session has no open interest saved".to_owned());
+    }
+    let mut nse_newest: Option<i64> = None;
+    let mut mcx_newest: Option<i64> = None;
+    for (_, segment, _, _, ts_us) in rows {
+        let secs = ts_us.div_euclid(MICROS_PER_SEC);
+        match segment_str_to_code(segment) {
+            Some(EXCHANGE_SEGMENT_NSE_FNO) => {
+                nse_newest = Some(nse_newest.map_or(secs, |cur| cur.max(secs)));
+            }
+            Some(EXCHANGE_SEGMENT_MCX_COMM) => {
+                mcx_newest = Some(mcx_newest.map_or(secs, |cur| cur.max(secs)));
+            }
+            _ => {}
+        }
+    }
+    let nse_ok = nse_newest.is_some_and(|n| n >= nse_close_ist_secs - CLOSE_SLACK_SECS);
+    let mcx_ok = mcx_newest
+        .is_some_and(|n| mcx_close_ist_secs.is_some_and(|close| n >= close - CLOSE_SLACK_SECS));
+    if !nse_ok && !mcx_ok {
         return Err("the last session's saved prices stop before its close".to_owned());
     }
     Ok(rows
         .iter()
         .filter_map(|(id, segment, contract, shares, _)| {
-            let key = (u64::try_from(*id).ok()?, segment_str_to_code(segment)?);
+            let seg = segment_str_to_code(segment)?;
+            let segment_ok = match seg {
+                EXCHANGE_SEGMENT_NSE_FNO => nse_ok,
+                EXCHANGE_SEGMENT_MCX_COMM => mcx_ok,
+                _ => false,
+            };
+            if !segment_ok || !holds_options(seg) {
+                return None;
+            }
+            let key = (u64::try_from(*id).ok()?, seg);
             let shares = u32::try_from(*shares).ok().filter(|n| *n > 0)?;
             let same = contract.as_deref()? == name_today(key)?;
             same.then_some((key, shares))
@@ -169,8 +244,9 @@ async fn read_yesterday(
 ) -> Result<(NaiveDate, YesterdayOpenInterest), String> {
     let day = facts.day;
     let before = session_day_before(calendar, day).ok_or("no session in the last two weeks")?;
-    let close =
+    let nse_close =
         options_close_ist_secs(calendar, before).ok_or("that session's hours are not known")?;
+    let mcx_close = options_close_ist_secs_for_segment(calendar, before, EXCHANGE_SEGMENT_MCX_COMM);
     let client = tickvault_storage::http_client::build_probe_client(QUERY_TIMEOUT_SECS)
         .map_err(|e| format!("client: {e}"))?;
     let answer = client
@@ -189,7 +265,12 @@ async fn read_yesterday(
     let body = answer.text().await.map_err(|e| format!("body: {e}"))?;
     let shares = tokio::task::spawn_blocking(move || {
         let rows: Vec<Cells> = parse_rows(&body, MAX_ROWS)?;
-        same_contracts(&rows, close, |key| name_today(&facts, key))
+        let mcx = crate::dhan_contract_universe::read_contract_artifact(&day.to_string())
+            .ok()
+            .map(|artifact| McxContractsDay::from_rows(&artifact, day));
+        same_contracts_for_segments(&rows, nse_close, mcx_close, |key| {
+            name_today_with_mcx(&facts, mcx.as_ref(), key)
+        })
     })
     .await
     .map_err(|e| format!("reading the answer: {e}"))??;
@@ -282,6 +363,14 @@ mod tests {
     const EXPIRY: u32 = 20_261_229;
     const CLOSE: i64 = 56_700;
 
+    fn same_contracts(
+        rows: &[Cells],
+        close_ist_secs: i64,
+        name_today: impl Fn(ContractKey) -> Option<String>,
+    ) -> Result<HashMap<ContractKey, u32>, String> {
+        same_contracts_for_segments(rows, close_ist_secs, Some(close_ist_secs), name_today)
+    }
+
     #[test]
     fn test_publish_yesterday_then_yesterday_for_its_own_day_only() {
         publish_yesterday(YesterdayOpenInterest {
@@ -302,7 +391,7 @@ mod tests {
             "SELECT security_id, segment, contract, oi, (ts / 1) AS ts_us FROM \
              (SELECT security_id, segment, contract, oi, ts FROM candles_1m \
              WHERE ts >= 172800000000 AND ts < 259200000000 AND feed = 'dhan' \
-             AND segment IN ('NSE_FNO', 'BSE_FNO') AND oi > 0 \
+             AND segment IN ('NSE_FNO', 'MCX_COMM') AND oi > 0 \
              LATEST ON ts PARTITION BY security_id, segment) LIMIT 50001"
         );
     }
@@ -418,5 +507,121 @@ mod tests {
             .await
             .expect_err("nothing listens there");
         assert!(why.starts_with("request: "), "{why}");
+    }
+
+    #[test]
+    fn test_wave47_yesterday_mcx_summer_winter_partial_stop_and_bse_refused() {
+        use tickvault_common::constants::{
+            CSV_EXCHANGE_MCX, CSV_INSTRUMENT_OPTFUT, EXCHANGE_SEGMENT_BSE_FNO,
+            MCX_CLOSE_SUMMER_SECS_OF_DAY_IST, MCX_CLOSE_WINTER_SECS_OF_DAY_IST,
+        };
+
+        use crate::dhan_contract_universe::ContractRow;
+
+        let c = calendar();
+        let on_seg = |y, m, d, seg| {
+            let date = NaiveDate::from_ymd_opt(y, m, d).expect("a date");
+            let start = date_ist_day(date) * SECS_PER_DAY;
+            options_close_ist_secs_for_segment(&c, date, seg).map(|at| at - start)
+        };
+        assert_eq!(
+            on_seg(2026, 7, 15, EXCHANGE_SEGMENT_MCX_COMM),
+            Some(i64::from(MCX_CLOSE_SUMMER_SECS_OF_DAY_IST))
+        );
+        assert_eq!(
+            on_seg(2026, 12, 23, EXCHANGE_SEGMENT_MCX_COMM),
+            Some(i64::from(MCX_CLOSE_WINTER_SECS_OF_DAY_IST))
+        );
+        assert_eq!(on_seg(2026, 12, 23, EXCHANGE_SEGMENT_BSE_FNO), None);
+
+        let file = facts(&chain("OPTIDX", "NIFTY", EXPIRY, &[2_400_000], NIFTY_IDS));
+        let mcx = McxContractsDay::from_rows(
+            &[ContractRow {
+                i: NIFTY_IDS, // same id as NSE to prove composite key isolation
+                x: CSV_EXCHANGE_MCX.into(),
+                c: CSV_INSTRUMENT_OPTFUT.into(),
+                e: EXPIRY,
+                s: 600_000,
+                l: "CE".into(),
+                u: "CRUDEOIL".into(),
+                z: 100,
+            }],
+            today(),
+        );
+
+        let mcx_close = i64::from(MCX_CLOSE_WINTER_SECS_OF_DAY_IST);
+        let full_rows = [
+            cell(101, "NSE_FNO", Some("NIFTY-29Dec2026-24000-CE"), 650, CLOSE),
+            cell(
+                101,
+                "MCX_COMM",
+                Some("CRUDEOIL-29Dec2026-6000-CE"),
+                900,
+                mcx_close - 60,
+            ),
+            cell(
+                101,
+                "BSE_FNO",
+                Some("SENSEX-29Dec2026-80000-CE"),
+                500,
+                CLOSE,
+            ),
+        ];
+        let kept = same_contracts_for_segments(&full_rows, CLOSE, Some(mcx_close), |k| {
+            name_today_with_mcx(&file, Some(&mcx), k)
+        })
+        .expect("both NSE and MCX complete");
+        assert_eq!(
+            kept,
+            HashMap::from([
+                ((101, EXCHANGE_SEGMENT_NSE_FNO), 650),
+                ((101, EXCHANGE_SEGMENT_MCX_COMM), 900),
+            ])
+        );
+
+        // MCX stopped early at 20:00 IST while NSE completed to 15:45:
+        // MCX OI must be refused as truncated without discarding NSE OI!
+        let early_mcx_rows = [
+            cell(101, "NSE_FNO", Some("NIFTY-29Dec2026-24000-CE"), 650, CLOSE),
+            cell(
+                101,
+                "MCX_COMM",
+                Some("CRUDEOIL-29Dec2026-6000-CE"),
+                900,
+                20 * 3_600,
+            ),
+        ];
+        let partial = same_contracts_for_segments(&early_mcx_rows, CLOSE, Some(mcx_close), |k| {
+            name_today_with_mcx(&file, Some(&mcx), k)
+        })
+        .expect("NSE still complete");
+        assert_eq!(
+            partial,
+            HashMap::from([((101, EXCHANGE_SEGMENT_NSE_FNO), 650)])
+        );
+
+        // Both stopped early -> Err.
+        let both_early = [
+            cell(
+                101,
+                "NSE_FNO",
+                Some("NIFTY-29Dec2026-24000-CE"),
+                650,
+                CLOSE - 301,
+            ),
+            cell(
+                101,
+                "MCX_COMM",
+                Some("CRUDEOIL-29Dec2026-6000-CE"),
+                900,
+                mcx_close - 301,
+            ),
+        ];
+        assert!(
+            same_contracts_for_segments(&both_early, CLOSE, Some(mcx_close), |k| {
+                name_today_with_mcx(&file, Some(&mcx), k)
+            })
+            .is_err()
+        );
     }
 }

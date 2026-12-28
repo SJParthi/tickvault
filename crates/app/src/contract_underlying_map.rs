@@ -364,10 +364,12 @@ pub fn legs_from_artifact(
         let family = match row.c.as_str() {
             "OPTIDX" => OptionFamily::Index,
             "OPTSTK" => OptionFamily::Stock,
-            // Futures and anything else are not ranked. Skipped SILENTLY and
-            // never counted: they are the ordinary contents of the artifact,
-            // not a defect, and counting them would make the refusal counter
-            // measure the file's shape instead of a problem.
+            // Futures (`FUTIDX`/`FUTSTK`/`FUTCOM`), MCX commodity options
+            // (`OPTFUT`), and anything else outside the NSE equity/index
+            // option ranker are skipped SILENTLY and never counted: they are
+            // the ordinary contents of the artifact, not a defect, and counting
+            // them would make the refusal counter measure the file's shape
+            // instead of a problem.
             _ => continue,
         };
         let contract_id = match i64::try_from(row.i) {
@@ -535,10 +537,17 @@ fn refusal_is_subscribed(id: i64, reason: LegRefusal, picked: &HashSet<ContractK
     match u64::try_from(id) {
         Ok(0) | Err(_) => true,
         Ok(id) => match reason {
-            LegRefusal::UnsupportedSegment => picked.contains(&(id, ExchangeSegment::BseFno)),
-            _ => [ExchangeSegment::NseFno, ExchangeSegment::BseFno]
-                .iter()
-                .any(|segment| picked.contains(&(id, *segment))),
+            LegRefusal::UnsupportedSegment => {
+                picked.contains(&(id, ExchangeSegment::BseFno))
+                    || picked.contains(&(id, ExchangeSegment::McxComm))
+            }
+            _ => [
+                ExchangeSegment::NseFno,
+                ExchangeSegment::BseFno,
+                ExchangeSegment::McxComm,
+            ]
+            .iter()
+            .any(|segment| picked.contains(&(id, *segment))),
         },
     }
 }
@@ -1949,11 +1958,15 @@ pub fn future_label(underlying: &str, expiry_ymd: u32) -> String {
     cap_label(format!("{}-{date}-FUT", underlying.trim()))
 }
 
-/// Renders one artifact row's human label: futures (`FUTIDX` / `FUTSTK`) via
-/// [`future_label`], and options (or any other class) via [`contract_label`].
+/// Renders one artifact row's human label: futures (`FUTIDX` / `FUTSTK` /
+/// `FUTCOM`) via [`future_label`], and options (or any other class) via
+/// [`contract_label`].
 #[must_use]
 pub fn row_contract_label(row: &ContractRow) -> String {
-    if matches!(row.c.as_str(), "FUTIDX" | "FUTSTK") {
+    if matches!(
+        row.c.as_str(),
+        "FUTIDX" | "FUTSTK" | tickvault_common::constants::CSV_INSTRUMENT_FUTCOM
+    ) {
         future_label(&row.u, row.e)
     } else {
         contract_label(&row.u, row.e, row.s, &row.l)
@@ -2432,5 +2445,86 @@ mod future_label_tests {
             row_contract_label(&opt_stk),
             contract_label("RELIANCE", 20260625, 2_800_000, "PE")
         );
+    }
+}
+
+#[cfg(test)]
+mod wave47_mcx_tests {
+    use super::*;
+
+    fn row(
+        id: u64,
+        class: &str,
+        exch: &str,
+        underlying: &str,
+        expiry: u32,
+        strike: i64,
+        leg: &str,
+    ) -> ContractRow {
+        ContractRow {
+            i: id,
+            x: exch.to_owned(),
+            c: class.to_owned(),
+            e: expiry,
+            s: strike,
+            l: leg.to_owned(),
+            u: underlying.to_owned(),
+            z: 100,
+        }
+    }
+
+    #[test]
+    fn test_row_contract_label_renders_mcx_futcom_and_optfut() {
+        let futcom = row(51_001, "FUTCOM", "MCX", "GOLD", 20_260_605, 0, "");
+        let optfut = row(51_002, "OPTFUT", "MCX", "GOLD", 20_260_527, 7_500_000, "CE");
+        assert_eq!(row_contract_label(&futcom), "GOLD-05Jun2026-FUT");
+        assert_eq!(row_contract_label(&optfut), "GOLD-27May2026-75000-CE");
+    }
+
+    #[test]
+    fn test_legs_from_artifact_silently_skips_mcx_futcom_and_optfut() {
+        let rows = vec![
+            row(51_001, "FUTCOM", "MCX", "GOLD", 20_260_605, 0, ""),
+            row(51_002, "OPTFUT", "MCX", "GOLD", 20_260_527, 7_500_000, "CE"),
+        ];
+        let (legs, refusals) = legs_from_artifact(&rows, &HashMap::new());
+        assert!(legs.is_empty());
+        assert!(refusals.is_empty());
+    }
+
+    #[test]
+    fn test_composite_isolation_between_nse_fno_and_mcx_comm() {
+        let map = ContractUnderlyingMap::new();
+        let symbols = HashMap::from([(
+            "NIFTY".to_owned(),
+            (13_u64, ExchangeSegment::IdxI.binary_code()),
+        )]);
+        let nse_opt = row(
+            42_000, "OPTIDX", "NSE", "NIFTY", 20_260_528, 2_450_000, "CE",
+        );
+        let (legs, refusals) = legs_from_artifact(&[nse_opt], &symbols);
+        assert!(refusals.is_empty());
+        assert_eq!(legs.len(), 1);
+        let build = map.publish_from_legs(&legs);
+        assert_eq!(build.accepted, 1);
+
+        // Same numeric ID 42_000 resolves on NseFno, NEVER on McxComm.
+        assert!(map.owner_of(42_000, ExchangeSegment::NseFno).is_some());
+        assert!(map.owner_of(42_000, ExchangeSegment::McxComm).is_none());
+
+        // UnsupportedSegment refusal with bare ID 42_000 does not match a subscribed NseFno
+        // contract, and DOES match when (42_000, McxComm) is explicitly in selected.
+        let refusal = vec![(42_000_i64, LegRefusal::UnsupportedSegment)];
+        let nse_only = vec![SubscribeInstrument {
+            security_id: 42_000,
+            segment: ExchangeSegment::NseFno,
+        }];
+        assert!(subscribed_refusals(&refusal, &nse_only).is_empty());
+
+        let mcx_selected = vec![SubscribeInstrument {
+            security_id: 42_000,
+            segment: ExchangeSegment::McxComm,
+        }];
+        assert_eq!(subscribed_refusals(&refusal, &mcx_selected), refusal);
     }
 }

@@ -22,16 +22,20 @@
 
 use std::collections::HashMap;
 
-use tickvault_common::constants::{EXCHANGE_SEGMENT_NSE_FNO, MAX_DAILY_UNIVERSE_SIZE};
+use tickvault_common::constants::{
+    EXCHANGE_SEGMENT_MCX_COMM, EXCHANGE_SEGMENT_NSE_FNO, MAX_DAILY_UNIVERSE_SIZE,
+};
 use tickvault_common::contract_clock::{
     CloseRefusal, DerivativeKind, SessionKind, contract_close, ist_midnight_secs,
 };
+use tickvault_common::expiry_days::date_of_ymd;
 use tickvault_common::moneyness::{Moneyness, OptionLeg, atm_strike_paise, price_to_paise_guarded};
 use tickvault_common::option_chain::pcr::{Pcr, pcr_of};
 use tickvault_common::option_chain::{
     ChainGroup, ChainRow, ChainSnapshot, Known, OpenInterest, Unknown,
 };
 use tickvault_common::price_precision::f32_to_f64_clean;
+use tickvault_common::session_window::mcx_close_secs_of_day_ist;
 use tickvault_trading::brutex_host::contract_sheet::ContractLookup;
 use tickvault_trading::brutex_host::strike_rule::RuleRefusal;
 
@@ -39,7 +43,7 @@ use super::ContractKey;
 use super::flow::FlowState;
 use super::greeks::{GreeksInput, greeks_of};
 use super::history::DayHistory;
-use super::layout::{Layout, LayoutGroup, LayoutRow};
+use super::layout::{Layout, LayoutGroup, LayoutRow, McxContractsDay};
 use super::tap::{ChainPacket, PacketKind};
 use super::yesterday::YesterdayOpenInterest;
 use crate::contract_facts::ContractFactsDay;
@@ -232,6 +236,24 @@ impl ChainKeeper {
         }
     }
 
+    /// Drops any early-boot reading whose key is a known MCX `FUTCOM` future,
+    /// reclaiming slots under [`MAX_DAILY_UNIVERSE_SIZE`] and recomputing
+    /// `since_ist_ns` identically to [`Self::prune_known_non_options`]. O(held).
+    pub(super) fn prune_known_mcx_futures(&mut self, mcx: &McxContractsDay) {
+        let before = self.held.len();
+        self.held
+            .retain(|k, _| !(k.1 == EXCHANGE_SEGMENT_MCX_COMM && mcx.is_known_future(k.0)));
+        if self.held.is_empty() {
+            self.since_ist_ns = None;
+        } else if self.held.len() < before {
+            self.since_ist_ns = self
+                .held
+                .values()
+                .filter_map(|h| h.reading.updated_ist_ns)
+                .min();
+        }
+    }
+
     /// What is held for one contract.
     #[must_use]
     pub fn reading(&self, key: ContractKey) -> Option<Reading> {
@@ -379,19 +401,30 @@ fn ends_of(
     if today_ymd > expiry_ymd {
         return Err(Unknown::Expired);
     }
-    // No source for another exchange's closing time is recorded.
-    if option_segment != EXCHANGE_SEGMENT_NSE_FNO {
-        return Err(Unknown::NoClosingTime);
-    }
     let session = if today_ymd == expiry_ymd {
         session
     } else {
         SessionKind::Regular
     };
     let why = |_: CloseRefusal| Unknown::NoClosingTime;
-    let close = contract_close(kind, expiry_ymd, expiry_ymd, session).map_err(why)?;
-    let midnight = ist_midnight_secs(expiry_ymd).map_err(why)?;
-    Ok(midnight.saturating_add(i64::from(close)))
+    match option_segment {
+        EXCHANGE_SEGMENT_NSE_FNO => {
+            let close = contract_close(kind, expiry_ymd, expiry_ymd, session).map_err(why)?;
+            let midnight = ist_midnight_secs(expiry_ymd).map_err(why)?;
+            Ok(midnight.saturating_add(i64::from(close)))
+        }
+        EXCHANGE_SEGMENT_MCX_COMM => {
+            if session != SessionKind::Regular {
+                return Err(Unknown::NoClosingTime);
+            }
+            let expiry_date = date_of_ymd(expiry_ymd).ok_or(Unknown::NoClosingTime)?;
+            let close = mcx_close_secs_of_day_ist(expiry_date);
+            let midnight = ist_midnight_secs(expiry_ymd).map_err(why)?;
+            Ok(midnight.saturating_add(i64::from(close)))
+        }
+        // No source for another exchange's closing time is recorded (BSE has no options).
+        _ => Err(Unknown::NoClosingTime),
+    }
 }
 
 /// Listed strikes between a contract's strike and the money. O(1).
@@ -750,5 +783,282 @@ mod wave46_tests {
         assert!(keeper.layout_eq(&base));
         assert!(keeper.layout_eq(&with_futures));
         assert!(!keeper.layout_eq(&with_more_options));
+    }
+}
+
+#[cfg(test)]
+mod wave47_tests {
+    use chrono::NaiveDate;
+    use tickvault_common::constants::{
+        CSV_EXCHANGE_MCX, CSV_INSTRUMENT_FUTCOM, CSV_INSTRUMENT_OPTFUT, EXCHANGE_SEGMENT_BSE_FNO,
+        EXCHANGE_SEGMENT_MCX_COMM, MCX_CLOSE_SUMMER_SECS_OF_DAY_IST,
+        MCX_CLOSE_WINTER_SECS_OF_DAY_IST,
+    };
+
+    use super::super::fixture::{NIFTY_IDS, NS, chain, facts, packet, ten, today};
+    use super::super::layout::{McxContractsDay, build_layout_with_mcx};
+    use super::*;
+    use crate::contract_facts::build_contract_facts;
+    use crate::contract_facts::tests::calendar;
+    use crate::dhan_contract_universe::ContractRow;
+
+    fn mcx_row(
+        id: u64,
+        class: &str,
+        underlying: &str,
+        expiry: u32,
+        strike: i64,
+        leg: &str,
+    ) -> ContractRow {
+        ContractRow {
+            i: id,
+            x: CSV_EXCHANGE_MCX.into(),
+            c: class.into(),
+            e: expiry,
+            s: strike,
+            l: leg.into(),
+            u: underlying.into(),
+            z: 100,
+        }
+    }
+
+    #[test]
+    fn test_wave47_ends_of_mcx_summer_winter_and_bse_refused() {
+        // Summer expiry (2026-07-15, US DST): MCX closes at 23:30 IST (84_600).
+        let summer = 20_260_715_u32;
+        let summer_mid = ist_midnight_secs(summer).expect("summer date");
+        assert_eq!(
+            ends_of(
+                DerivativeKind::Stock,
+                EXCHANGE_SEGMENT_MCX_COMM,
+                summer,
+                summer,
+                SessionKind::Regular,
+            ),
+            Ok(summer_mid + i64::from(MCX_CLOSE_SUMMER_SECS_OF_DAY_IST))
+        );
+
+        // Winter expiry (2026-12-29): MCX closes at 23:55 IST (86_100).
+        let winter = 20_261_229_u32;
+        let winter_mid = ist_midnight_secs(winter).expect("winter date");
+        assert_eq!(
+            ends_of(
+                DerivativeKind::Stock,
+                EXCHANGE_SEGMENT_MCX_COMM,
+                winter,
+                winter,
+                SessionKind::Regular,
+            ),
+            Ok(winter_mid + i64::from(MCX_CLOSE_WINTER_SECS_OF_DAY_IST))
+        );
+
+        // Expired -> Expired; special/unknown on expiry day -> NoClosingTime; BSE -> NoClosingTime.
+        assert_eq!(
+            ends_of(
+                DerivativeKind::Stock,
+                EXCHANGE_SEGMENT_MCX_COMM,
+                winter,
+                20_261_230,
+                SessionKind::Regular,
+            ),
+            Err(Unknown::Expired)
+        );
+        assert_eq!(
+            ends_of(
+                DerivativeKind::Stock,
+                EXCHANGE_SEGMENT_MCX_COMM,
+                winter,
+                winter,
+                SessionKind::Special,
+            ),
+            Err(Unknown::NoClosingTime)
+        );
+        assert_eq!(
+            ends_of(
+                DerivativeKind::Index,
+                EXCHANGE_SEGMENT_BSE_FNO,
+                winter,
+                winter,
+                SessionKind::Regular,
+            ),
+            Err(Unknown::NoClosingTime)
+        );
+    }
+
+    #[test]
+    fn test_wave47_mcx_final_minute_black76_summer_and_winter_stay_alive_then_expire() {
+        for (date_ymd, date, close_sod) in [
+            (
+                20_260_715_u32,
+                NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer"),
+                i64::from(MCX_CLOSE_SUMMER_SECS_OF_DAY_IST),
+            ),
+            (
+                20_261_229_u32,
+                NaiveDate::from_ymd_opt(2026, 12, 29).expect("winter"),
+                i64::from(MCX_CLOSE_WINTER_SECS_OF_DAY_IST),
+            ),
+        ] {
+            let mid = ist_midnight_secs(date_ymd).expect("midnight");
+            let day = mid / SECS_PER_DAY;
+            let empty_nse = build_contract_facts(&[], date, &calendar(), &[]);
+            let mcx_rows = vec![
+                mcx_row(90_001, CSV_INSTRUMENT_FUTCOM, "CRUDEOIL", date_ymd, 0, ""),
+                mcx_row(
+                    91_001,
+                    CSV_INSTRUMENT_OPTFUT,
+                    "CRUDEOIL",
+                    date_ymd,
+                    600_000,
+                    "CE",
+                ),
+                mcx_row(
+                    91_002,
+                    CSV_INSTRUMENT_OPTFUT,
+                    "CRUDEOIL",
+                    date_ymd,
+                    600_000,
+                    "PE",
+                ),
+                mcx_row(
+                    91_003,
+                    CSV_INSTRUMENT_OPTFUT,
+                    "CRUDEOIL",
+                    date_ymd,
+                    605_000,
+                    "CE",
+                ),
+                mcx_row(
+                    91_004,
+                    CSV_INSTRUMENT_OPTFUT,
+                    "CRUDEOIL",
+                    date_ymd,
+                    605_000,
+                    "PE",
+                ),
+            ];
+            let mcx = McxContractsDay::from_rows(&mcx_rows, date);
+            let layout = build_layout_with_mcx(
+                &empty_nse,
+                Some(&mcx),
+                &[(91_001, EXCHANGE_SEGMENT_MCX_COMM)],
+                |_| None,
+            );
+            let mut keeper = ChainKeeper::new(0.07, 5);
+            keeper.roll_to(day);
+            keeper.set_layout(layout);
+
+            // Final minute: 23:29:30 (summer) or 23:54:30 (winter), 30s before close.
+            let final_min = mid + close_sod - 60;
+            let trade_at = final_min + 30;
+            let mut pkt = packet(91_001, trade_at, 8.0, 200);
+            pkt.segment = EXCHANGE_SEGMENT_MCX_COMM;
+            pkt.received_ist_ns = trade_at * NS;
+            keeper.on_packet(&pkt, Some(600_000));
+
+            let moment = Moment {
+                now_ist_ns: (final_min + 62) * NS,
+                minute_ist_secs: final_min,
+                session: SessionKind::Regular,
+                packets_missed: 0,
+            };
+            let snap = keeper
+                .picture(
+                    &moment,
+                    |k| {
+                        (k == (90_001, EXCHANGE_SEGMENT_MCX_COMM)).then_some(Spot {
+                            paise: 600_000,
+                            trade_ist_secs: trade_at - 1,
+                        })
+                    },
+                    None,
+                    || {},
+                )
+                .expect("MCX final-minute snapshot");
+            assert_eq!(snap.groups.len(), 1);
+            assert_eq!(snap.groups[0].ends_ist_secs, Ok(mid + close_sod));
+            assert!(
+                snap.rows[0].greeks.is_ok(),
+                "MCX final minute on {date_ymd} must produce Black-76 Greeks, got {:?}",
+                snap.rows[0].greeks
+            );
+            let g = snap.rows[0].greeks.expect("valid Black-76 Greeks");
+            assert!(g.rho_per_rate_point < 0.0, "Black-76 rho is negative");
+
+            // At close (`23:30` summer / `23:55` winter), contract is Expired.
+            let after_moment = Moment {
+                now_ist_ns: (mid + close_sod + 62) * NS,
+                minute_ist_secs: mid + close_sod,
+                session: SessionKind::Regular,
+                packets_missed: 0,
+            };
+            let after = keeper
+                .picture(
+                    &after_moment,
+                    |_| {
+                        Some(Spot {
+                            paise: 600_000,
+                            trade_ist_secs: trade_at - 1,
+                        })
+                    },
+                    None,
+                    || {},
+                )
+                .expect("after-close snapshot");
+            assert_eq!(after.rows[0].greeks, Err(Unknown::Expired));
+        }
+    }
+
+    #[test]
+    fn test_wave47_prune_known_mcx_futures_evicts_futcom_and_keeps_optfut_and_nse() {
+        let day = ten().div_euclid(SECS_PER_DAY);
+        let mcx_rows = vec![
+            mcx_row(90_001, CSV_INSTRUMENT_FUTCOM, "CRUDEOIL", 20_261_229, 0, ""),
+            mcx_row(
+                91_001,
+                CSV_INSTRUMENT_OPTFUT,
+                "CRUDEOIL",
+                20_261_229,
+                600_000,
+                "CE",
+            ),
+        ];
+        let mcx = McxContractsDay::from_rows(&mcx_rows, today());
+        let mut keeper = ChainKeeper::new(0.07, 5);
+        keeper.roll_to(day);
+
+        let mut fut_pkt = packet(90_001, ten() - 30, 6_000.0, 500);
+        fut_pkt.segment = EXCHANGE_SEGMENT_MCX_COMM;
+        let mut opt_pkt = packet(91_001, ten() - 10, 120.0, 200);
+        opt_pkt.segment = EXCHANGE_SEGMENT_MCX_COMM;
+        // Same security_id as MCX future, but on NSE_FNO -> must NOT be pruned by MCX prune!
+        let nse_same_id = packet(90_001, ten() - 5, 100.0, 650);
+
+        keeper.on_packet(&fut_pkt, Some(600_000));
+        keeper.on_packet(&opt_pkt, Some(600_000));
+        keeper.on_packet(&nse_same_id, Some(2_400_000));
+        assert_eq!(keeper.since_ist_ns, Some((ten() - 30) * NS));
+
+        keeper.prune_known_mcx_futures(&mcx);
+        assert!(
+            keeper
+                .reading((90_001, EXCHANGE_SEGMENT_MCX_COMM))
+                .is_none()
+        );
+        assert!(
+            keeper
+                .reading((91_001, EXCHANGE_SEGMENT_MCX_COMM))
+                .is_some()
+        );
+        assert!(keeper.reading((90_001, EXCHANGE_SEGMENT_NSE_FNO)).is_some());
+        assert_eq!(keeper.since_ist_ns, Some((ten() - 10) * NS));
+        // Keep `facts`/`NIFTY_IDS`/`chain` used via a sanity check.
+        let _ = facts(&chain(
+            "OPTIDX",
+            "NIFTY",
+            20_261_229,
+            &[2_400_000],
+            NIFTY_IDS,
+        ));
     }
 }

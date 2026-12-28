@@ -43,7 +43,8 @@
 //! array, a handful of scalar comparisons, no loop over data, no allocation.
 
 use tickvault_common::constants::{
-    CAS_WINDOW_CLOSE_SECS_OF_DAY_IST, IST_UTC_OFFSET_NANOS, MAX_PLAUSIBLE_LTP,
+    CAS_WINDOW_CLOSE_SECS_OF_DAY_IST, EXCHANGE_SEGMENT_MCX_COMM, IST_UTC_OFFSET_NANOS,
+    MAX_PLAUSIBLE_LTP,
 };
 use tickvault_common::price_precision::f32_to_f64_clean;
 use tickvault_common::tick_types::ParsedTick;
@@ -955,8 +956,21 @@ impl AggregatorCell {
     /// before the seal replaces it). O(1).
     #[must_use]
     pub fn would_seal(&self, tf: TfIndex, fold_secs: u32) -> bool {
+        self.would_seal_for_segment(tf, fold_secs, 0)
+    }
+
+    /// Segment-aware [`Self::would_seal`]: uses `09:00 IST` grid anchor for
+    /// `EXCHANGE_SEGMENT_MCX_COMM` and `09:15 IST` for NSE/BSE. O(1).
+    #[must_use]
+    pub(crate) fn would_seal_for_segment(
+        &self,
+        tf: TfIndex,
+        fold_secs: u32,
+        segment_code: u8,
+    ) -> bool {
         let open = self.slots[tf.as_ordinal()];
-        !open.is_uninitialised() && tf.bucket_start(fold_secs) > open.bucket_start_ist_secs
+        !open.is_uninitialised()
+            && tf.bucket_start_for_segment(fold_secs, segment_code) > open.bucket_start_ist_secs
     }
 
     /// Start (IST fold seconds) of this frame's OPEN bucket, or 0 when none is
@@ -1088,6 +1102,25 @@ impl AggregatorCell {
         last_counted_secs: u32,
         span_ends_by_secs: u32,
     ) -> u16 {
+        self.rebase_open_buckets_after_gap_for_segment(
+            cumulative_volume,
+            fold_secs,
+            last_counted_secs,
+            span_ends_by_secs,
+            0,
+        )
+    }
+
+    /// Segment-aware [`Self::rebase_open_buckets_after_gap`]: aligns `fold_secs`
+    /// with [`TfIndex::bucket_start_for_segment`] for `segment_code`. O(`TF_COUNT`).
+    pub(crate) fn rebase_open_buckets_after_gap_for_segment(
+        &mut self,
+        cumulative_volume: u64,
+        fold_secs: u32,
+        last_counted_secs: u32,
+        span_ends_by_secs: u32,
+        segment_code: u8,
+    ) -> u16 {
         let mut unabsorbed: u16 = 0;
         for tf in TfIndex::ALL {
             let ord = tf.as_ordinal();
@@ -1098,7 +1131,8 @@ impl AggregatorCell {
             // (by a stale packet) chains to the pre-gap end, and would take
             // the previous bucket's skipped tail (review round 4).
             let same_bucket = open
-                && tf.bucket_start(fold_secs) == state.bucket_start_ist_secs
+                && tf.bucket_start_for_segment(fold_secs, segment_code)
+                    == state.bucket_start_ist_secs
                 && state.bucket_start_ist_secs <= last_counted_secs;
             let span_fits = span_ends_by_secs == 0
                 || state
@@ -1267,7 +1301,8 @@ impl AggregatorCell {
     ) -> bool {
         let ord = tf.as_ordinal();
         if self.slots[ord].is_uninitialised()
-            || tf.bucket_start(fold_secs) != self.slots[ord].bucket_start_ist_secs
+            || tf.bucket_start_for_segment(fold_secs, tick.exchange_segment_code)
+                != self.slots[ord].bucket_start_ist_secs
         {
             return false;
         }
@@ -1276,7 +1311,7 @@ impl AggregatorCell {
         // late `day_open` stamp — see `consume_tick_prewidened`.
         if self.armed_for_day_open[ord]
             && prices.day_open > 0.0
-            && is_days_first_session_bucket(tf, open_start)
+            && is_days_first_session_bucket_for_segment(tf, open_start, tick.exchange_segment_code)
         {
             self.armed_for_day_open[ord] = false;
             self.slots[ord].open = prices.day_open;
@@ -1405,7 +1440,8 @@ impl AggregatorCell {
         // `cumulative_volume`. Recomputing it here would pay the conversion
         // 24 times per tick for one answer — the same hoisting defect this
         // module's header records from 2026-08-10.
-        let bucket_start = tf.bucket_start(fold_secs);
+        let segment_code = tick.exchange_segment_code;
+        let bucket_start = tf.bucket_start_for_segment(fold_secs, segment_code);
 
         if self.slots[ord].is_uninitialised() {
             // The slot is empty, but `last_sealed` may still hold a bucket
@@ -1515,7 +1551,7 @@ impl AggregatorCell {
             // path applies the same rule.
             let use_day_open = self.armed_for_day_open[ord]
                 && prices.day_open > 0.0
-                && is_days_first_session_bucket(tf, bucket_start);
+                && is_days_first_session_bucket_for_segment(tf, bucket_start, segment_code);
             if use_day_open {
                 self.armed_for_day_open[ord] = false;
             }
@@ -1526,7 +1562,7 @@ impl AggregatorCell {
             // array because it costs 0 bytes and cannot drift out of sync with
             // the seal path it is read from.
             let first_bucket_of_day = self.last_sealed[ord].is_uninitialised()
-                && is_days_first_session_bucket(tf, bucket_start);
+                && is_days_first_session_bucket_for_segment(tf, bucket_start, segment_code);
             // Taken into locals BEFORE the call: both need `&mut self`/`&self`
             // and the call's result is assigned into `self.slots`, so inlining
             // either would hold overlapping borrows. It is also the clearer
@@ -1546,7 +1582,7 @@ impl AggregatorCell {
             // close this bar may carry (`settle_stale_only_close`).
             let opened_by_stale = stale_packet
                 && !self.chain_broken[ord]
-                && !is_days_first_session_bucket(tf, bucket_start);
+                && !is_days_first_session_bucket_for_segment(tf, bucket_start, segment_code);
             let chained_start =
                 self.next_bucket_start_cumulative(ord, bucket_start_cumulative, cumulative_volume);
             self.slots[ord] = open_bucket(
@@ -1562,6 +1598,7 @@ impl AggregatorCell {
                         tf,
                         bucket_start,
                         prices.day_close,
+                        segment_code,
                     ),
                     opened_by_stale,
                 },
@@ -1608,7 +1645,7 @@ impl AggregatorCell {
             // touches `open`"; R6 made it order the open by trade time.)
             if self.armed_for_day_open[ord]
                 && prices.day_open > 0.0
-                && is_days_first_session_bucket(tf, open_start)
+                && is_days_first_session_bucket_for_segment(tf, open_start, segment_code)
             {
                 self.armed_for_day_open[ord] = false;
                 self.slots[ord].open = prices.day_open;
@@ -1635,8 +1672,9 @@ impl AggregatorCell {
             //
             // Guarded by `is_empty()` so a quiet packet — the overwhelming
             // majority — never pays the bucket arithmetic.
-            let attributable =
-                !extremes.is_empty() && tf.bucket_start(extremes.prev_observed_ts) == bucket_start;
+            let attributable = !extremes.is_empty()
+                && tf.bucket_start_for_segment(extremes.prev_observed_ts, segment_code)
+                    == bucket_start;
             fold_in_bucket(
                 &mut self.slots[ord],
                 tick,
@@ -1694,7 +1732,7 @@ impl AggregatorCell {
             // the day's official open?") have different answers, and the
             // function's own comment explains why conflating them mis-stamps
             // the opening bar.
-            if is_days_first_session_bucket(tf, open_start) {
+            if is_days_first_session_bucket_for_segment(tf, open_start, segment_code) {
                 adopt_exchange_day_extremes(&mut self.slots[ord], &prices);
             } else if attributable {
                 adopt_session_extreme_delta(&mut self.slots[ord], extremes);
@@ -1723,7 +1761,8 @@ impl AggregatorCell {
             // than live stored. The roll now applies the same rule, and
             // disarms only once it has used the open or moved past the
             // bucket that owns it.
-            let first_session_start = days_first_session_bucket_start(tf, bucket_start);
+            let first_session_start =
+                days_first_session_bucket_start_for_segment(tf, bucket_start, segment_code);
             let use_day_open = self.armed_for_day_open[ord]
                 && prices.day_open > 0.0
                 && bucket_start == first_session_start;
@@ -1742,8 +1781,13 @@ impl AggregatorCell {
             // A bar that saw only stale packets takes its close first, so the
             // new bar's baseline is the close that gets published.
             settle_stale_only_close(&mut self.slots[ord]);
-            let prev_close_for_new_bucket =
-                bucket_sign_baseline(&self.slots[ord], tf, bucket_start, prices.day_close);
+            let prev_close_for_new_bucket = bucket_sign_baseline(
+                &self.slots[ord],
+                tf,
+                bucket_start,
+                prices.day_close,
+                segment_code,
+            );
             // As at the empty-slot open: read before the flag is consumed.
             let opened_by_stale =
                 stale_packet && !self.chain_broken[ord] && bucket_start != first_session_start;
@@ -2089,9 +2133,25 @@ fn widen_range_to_include(state: &mut LiveCandleState, price: f64) {
 ///
 /// # Complexity
 /// O(1) — one remainder, one bucket alignment, one compare.
+#[cfg(test)]
 #[inline]
 pub(crate) fn is_days_first_session_bucket(tf: TfIndex, bucket_start: u32) -> bool {
     bucket_start == days_first_session_bucket_start(tf, bucket_start)
+}
+
+/// Segment-aware [`is_days_first_session_bucket`]: matches the `09:00 IST`
+/// first-session bucket for `EXCHANGE_SEGMENT_MCX_COMM` and delegates to
+/// [`is_days_first_session_bucket`] (`09:15 IST` / special open) for NSE/BSE.
+///
+/// # Complexity
+/// O(1) — one remainder, one compile-time offset read, one compare.
+#[inline]
+pub(crate) fn is_days_first_session_bucket_for_segment(
+    tf: TfIndex,
+    bucket_start: u32,
+    segment_code: u8,
+) -> bool {
+    bucket_start == days_first_session_bucket_start_for_segment(tf, bucket_start, segment_code)
 }
 
 /// Returns the IST bucket start holding `open_sod` (clamped at or after
@@ -2123,6 +2183,23 @@ fn days_first_session_bucket_start(tf: TfIndex, bucket_start: u32) -> u32 {
         .min(day_start.saturating_add(86_399));
     let open_sod = effective_candle_session_open_secs_of_day(probe);
     days_first_session_bucket_start_for_open(tf, bucket_start, open_sod)
+}
+
+/// Segment-aware [`days_first_session_bucket_start`]: MCX commodity instruments
+/// open at `09:00 IST` on the `09:00` grid; NSE/BSE keep the `09:15 IST` /
+/// special-session open untouched. O(1).
+#[inline]
+fn days_first_session_bucket_start_for_segment(
+    tf: TfIndex,
+    bucket_start: u32,
+    segment_code: u8,
+) -> u32 {
+    if segment_code == EXCHANGE_SEGMENT_MCX_COMM {
+        let day_start = bucket_start - (bucket_start % 86_400);
+        return day_start
+            .saturating_add(tf.first_session_bucket_offset_for_segment(EXCHANGE_SEGMENT_MCX_COMM));
+    }
+    days_first_session_bucket_start(tf, bucket_start)
 }
 
 /// True when `raw` is a usable exchange-published price.
@@ -2214,6 +2291,16 @@ pub fn close_field_is_todays(tick: &ParsedTick) -> bool {
     close_field_is_todays_with(tick, tickvault_common::muhurat::current())
 }
 
+/// Post-midnight receipt grace (`00:00..00:05 D+1`) during which a delayed
+/// winter MCX official-close packet carrying day `D`'s near-close exchange
+/// timestamp is still recognized as day `D`'s official close (RT1-#7).
+const MCX_POST_MIDNIGHT_CLOSE_GRACE_SECS: i64 = 5 * 60;
+
+/// Near-close window (15 minutes before `prev_close`) used with
+/// [`MCX_POST_MIDNIGHT_CLOSE_GRACE_SECS`] so stale mid-day snapshots arriving
+/// after midnight never masquerade as post-close official-close packets.
+const MCX_NEAR_CLOSE_WINDOW_SECS: u32 = 15 * 60;
+
 #[inline]
 // TEST-EXEMPT: tested by test_wave42_candle_session_atomic_cache_and_muhurat_close
 pub(crate) fn close_field_is_todays_with(tick: &ParsedTick, muhurat_active: bool) -> bool {
@@ -2224,15 +2311,48 @@ pub(crate) fn close_field_is_todays_with(tick: &ParsedTick, muhurat_active: bool
     if receipt <= 0 {
         return false;
     }
-    let own = u32::try_from(receipt / 86_400)
-        .ok()
-        .and_then(tickvault_common::market_hours::own_session_on_ist_day);
+    let ist_day = u32::try_from(receipt / 86_400).ok();
+    let receipt_sod = receipt % 86_400;
+    if tick.exchange_segment_code == EXCHANGE_SEGMENT_MCX_COMM {
+        let mcx_close = ist_day.map_or(
+            tickvault_common::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST,
+            tickvault_common::session_window::mcx_close_secs_for_ist_day,
+        );
+        if receipt_sod >= i64::from(mcx_close) {
+            return true;
+        }
+        // RT1-#7: post-close winter MCX official-close packets can arrive just
+        // after midnight (`00:00..00:05 D+1`) carrying day `D`'s near-close
+        // `exchange_timestamp`. Recognize them as day `D`'s official close so
+        // `WidenMemo` retains yesterday's close.
+        if receipt_sod < MCX_POST_MIDNIGHT_CLOSE_GRACE_SECS
+            && tick.exchange_timestamp > 0
+            && let Some(rx_day) = ist_day
+        {
+            let ts_day = tick.exchange_timestamp / 86_400;
+            if ts_day.checked_add(1) == Some(rx_day) {
+                let prev_close =
+                    tickvault_common::session_window::mcx_close_secs_for_ist_day(ts_day);
+                let spillover_end = prev_close
+                    .saturating_add(tickvault_common::constants::MCX_ARRIVAL_GRACE_SECS)
+                    .saturating_add(tickvault_common::constants::ARRIVAL_GRACE_TAIL_SECS);
+                let ts_sod = tick.exchange_timestamp % 86_400;
+                if spillover_end > tickvault_common::constants::SECONDS_PER_DAY
+                    && ts_sod >= prev_close.saturating_sub(MCX_NEAR_CLOSE_WINDOW_SECS)
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    let own = ist_day.and_then(tickvault_common::market_hours::own_session_on_ist_day);
     let over = match own {
         Some((_, end)) => end,
         None if muhurat_active => tickvault_common::constants::MUHURAT_PERSIST_END_SECS_OF_DAY_IST,
         None => CAS_WINDOW_CLOSE_SECS_OF_DAY_IST,
     };
-    receipt % 86_400 >= i64::from(over)
+    receipt_sod >= i64::from(over)
 }
 
 /// How long before the candle session open a boot may still be dialling its
@@ -2405,6 +2525,24 @@ pub(crate) fn effective_candle_session_open_secs_of_day(ist_secs: u32) -> u32 {
         muh,
         tickvault_common::muhurat::current(),
     )
+}
+
+/// Segment-aware [`effective_candle_session_open_secs_of_day`]: returns
+/// `MCX_CANDLE_SESSION_OPEN_SECS_OF_DAY_IST` (`09:00 IST`) for
+/// `EXCHANGE_SEGMENT_MCX_COMM` and delegates to
+/// [`effective_candle_session_open_secs_of_day`] for all NSE/BSE segments.
+///
+/// # Complexity
+/// O(1) — one byte compare on MCX; atomic cache load on NSE/BSE.
+#[inline]
+pub(crate) fn effective_candle_session_open_secs_for_segment(
+    ist_secs: u32,
+    segment_code: u8,
+) -> u32 {
+    if segment_code == EXCHANGE_SEGMENT_MCX_COMM {
+        return crate::candles::tf_index::MCX_CANDLE_SESSION_OPEN_SECS_OF_DAY_IST;
+    }
+    effective_candle_session_open_secs_of_day(ist_secs)
 }
 
 /// Builds the state of a bucket being opened by `tick`.
@@ -2645,8 +2783,11 @@ fn bucket_sign_baseline(
     tf: TfIndex,
     bucket_start: u32,
     prev_day_close: f64,
+    segment_code: u8,
 ) -> f64 {
-    if prev_day_close > 0.0 && is_days_first_session_bucket(tf, bucket_start) {
+    if prev_day_close > 0.0
+        && is_days_first_session_bucket_for_segment(tf, bucket_start, segment_code)
+    {
         return prev_day_close;
     }
     net_volume_baseline(prev_bar, bucket_start)
@@ -7218,6 +7359,337 @@ mod open_bucket_ordering_tests {
         assert_eq!(
             effective_candle_session_open_secs_with(DAY + default_gate, None, None, true),
             tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
+        );
+    }
+
+    #[test]
+    fn test_would_seal_for_segment() {
+        const DAY: u32 = 20_500 * 86_400;
+        const MCX_OPEN: u32 = DAY + 32_400; // 09:00:00 IST
+        let mut cell = AggregatorCell::empty();
+        assert!(!cell.would_seal_for_segment(TfIndex::M60, MCX_OPEN, EXCHANGE_SEGMENT_MCX_COMM));
+        let tick = ParsedTick {
+            exchange_segment_code: EXCHANGE_SEGMENT_MCX_COMM,
+            exchange_timestamp: MCX_OPEN,
+            last_traded_price: 7_500.0,
+            day_open: 7_500.0,
+            ..Default::default()
+        };
+        let _ = cell.consume_tick(TfIndex::M60, &tick, 0, FeedStrategy::DEFAULT, 10);
+        // MCX M60 bucket is [09:00, 10:00), so 09:59:59 does not seal, 10:00:00 seals.
+        assert!(!cell.would_seal_for_segment(
+            TfIndex::M60,
+            MCX_OPEN + 3_599,
+            EXCHANGE_SEGMENT_MCX_COMM
+        ));
+        assert!(cell.would_seal_for_segment(
+            TfIndex::M60,
+            MCX_OPEN + 3_600,
+            EXCHANGE_SEGMENT_MCX_COMM
+        ));
+        // On NSE 09:15 grid, 10:00:00 is still in [09:15, 10:15) -> 09:15 > 09:00 so differs.
+        assert_eq!(
+            cell.open_bucket_start(TfIndex::M60),
+            MCX_OPEN,
+            "MCX M60 must anchor at 09:00 IST"
+        );
+    }
+
+    #[test]
+    fn test_rebase_open_buckets_after_gap_for_segment() {
+        const DAY: u32 = 20_500 * 86_400;
+        const MCX_OPEN: u32 = DAY + 32_400; // 09:00:00 IST
+        let mut cell = AggregatorCell::empty();
+        let tick = ParsedTick {
+            exchange_segment_code: EXCHANGE_SEGMENT_MCX_COMM,
+            exchange_timestamp: MCX_OPEN + 10,
+            last_traded_price: 6_200.0,
+            day_open: 6_200.0,
+            ..Default::default()
+        };
+        let _ = cell.consume_tick(TfIndex::M60, &tick, 0, FeedStrategy::DEFAULT, 50);
+        // Gap ends inside the same MCX M60 bucket [09:00, 10:00) at 09:45:00 -> stays anchored (not rebased).
+        let unabsorbed = cell.rebase_open_buckets_after_gap_for_segment(
+            500,
+            MCX_OPEN + 45 * 60,
+            MCX_OPEN + 10,
+            0,
+            EXCHANGE_SEGMENT_MCX_COMM,
+        );
+        assert_eq!(unabsorbed, 0);
+        assert_eq!(
+            cell.snapshot(TfIndex::M60).bucket_start_cumulative,
+            0,
+            "same MCX M60 bucket [09:00, 10:00) must not rebase on 09:45 resume"
+        );
+        // Gap crossing 10:00:00 rolls MCX M60 -> rebases open bucket to cumulative - volume.
+        let _ = cell.rebase_open_buckets_after_gap_for_segment(
+            1_000,
+            MCX_OPEN + 3_600,
+            MCX_OPEN + 10,
+            0,
+            EXCHANGE_SEGMENT_MCX_COMM,
+        );
+        assert_eq!(
+            cell.snapshot(TfIndex::M60).bucket_start_cumulative,
+            950,
+            "crossing 10:00 IST rolls MCX M60 and rebases to 1000 - 50"
+        );
+    }
+
+    #[test]
+    fn test_is_days_first_session_bucket_for_segment() {
+        const DAY: u32 = 20_500 * 86_400;
+        const MCX_OPEN: u32 = DAY + 32_400; // 09:00:00 IST
+        const NSE_OPEN: u32 = DAY + 33_300; // 09:15:00 IST
+        for tf in TfIndex::ALL {
+            assert!(
+                is_days_first_session_bucket_for_segment(tf, MCX_OPEN, EXCHANGE_SEGMENT_MCX_COMM),
+                "{tf:?} 09:00 must be MCX first session bucket"
+            );
+            assert!(
+                !is_days_first_session_bucket_for_segment(
+                    tf,
+                    MCX_OPEN + tf.seconds_per_bucket(),
+                    EXCHANGE_SEGMENT_MCX_COMM
+                ),
+                "{tf:?} second bucket must not be MCX first session bucket"
+            );
+            assert!(
+                is_days_first_session_bucket_for_segment(tf, NSE_OPEN, 1),
+                "{tf:?} 09:15 must stay NSE first session bucket"
+            );
+            assert!(
+                !is_days_first_session_bucket_for_segment(tf, MCX_OPEN, 1),
+                "{tf:?} 09:00 must NOT be NSE first session bucket"
+            );
+        }
+    }
+
+    #[test]
+    fn test_effective_candle_session_open_secs_for_segment() {
+        const DAY: u32 = 20_500 * 86_400;
+        assert_eq!(
+            effective_candle_session_open_secs_for_segment(DAY + 32_400, EXCHANGE_SEGMENT_MCX_COMM),
+            crate::candles::tf_index::MCX_CANDLE_SESSION_OPEN_SECS_OF_DAY_IST,
+            "MCX must resolve to 09:00 IST (32_400)"
+        );
+        assert_eq!(
+            effective_candle_session_open_secs_for_segment(DAY + 72_000, EXCHANGE_SEGMENT_MCX_COMM),
+            crate::candles::tf_index::MCX_CANDLE_SESSION_OPEN_SECS_OF_DAY_IST,
+            "MCX evening must still anchor at 09:00 IST"
+        );
+        assert_eq!(
+            effective_candle_session_open_secs_for_segment(DAY + 37_800, 1),
+            effective_candle_session_open_secs_of_day(DAY + 37_800),
+            "NSE must delegate identically to effective_candle_session_open_secs_of_day"
+        );
+    }
+
+    #[test]
+    fn test_wave47_mcx_close_field_is_todays_and_0900_open_fold() {
+        use tickvault_common::constants::{
+            IST_UTC_OFFSET_SECONDS_I64, MCX_CLOSE_SUMMER_SECS_OF_DAY_IST,
+            MCX_CLOSE_WINTER_SECS_OF_DAY_IST,
+        };
+        let summer_day = chrono::NaiveDate::from_ymd_opt(2026, 6, 15)
+            .expect("summer date")
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight")
+            .and_utc()
+            .timestamp();
+        let winter_day = chrono::NaiveDate::from_ymd_opt(2026, 12, 15)
+            .expect("winter date")
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight")
+            .and_utc()
+            .timestamp();
+        let mcx_tick_at = |day_base: i64, sod: u32| ParsedTick {
+            exchange_segment_code: EXCHANGE_SEGMENT_MCX_COMM,
+            last_traded_price: 75_000.0,
+            day_close: 75_000.0,
+            received_at_nanos: (day_base + i64::from(sod) - IST_UTC_OFFSET_SECONDS_I64)
+                * 1_000_000_000,
+            ..Default::default()
+        };
+
+        // Summer (US DST): MCX closes at 23:30 IST (84_600). NSE 15:40 CAS close must NOT trigger.
+        assert!(!close_field_is_todays_with(
+            &mcx_tick_at(summer_day, CAS_WINDOW_CLOSE_SECS_OF_DAY_IST),
+            false
+        ));
+        assert!(!close_field_is_todays_with(
+            &mcx_tick_at(summer_day, MCX_CLOSE_SUMMER_SECS_OF_DAY_IST - 1),
+            false
+        ));
+        assert!(close_field_is_todays_with(
+            &mcx_tick_at(summer_day, MCX_CLOSE_SUMMER_SECS_OF_DAY_IST),
+            false
+        ));
+
+        // Winter (non-DST): MCX closes at 23:55 IST (86_100). 23:30 is still live.
+        assert!(!close_field_is_todays_with(
+            &mcx_tick_at(winter_day, MCX_CLOSE_SUMMER_SECS_OF_DAY_IST),
+            false
+        ));
+        assert!(!close_field_is_todays_with(
+            &mcx_tick_at(winter_day, MCX_CLOSE_WINTER_SECS_OF_DAY_IST - 1),
+            false
+        ));
+        assert!(close_field_is_todays_with(
+            &mcx_tick_at(winter_day, MCX_CLOSE_WINTER_SECS_OF_DAY_IST),
+            false
+        ));
+
+        // Folding an MCX tick at 09:00:05 stamps day_open and signs against prev day_close.
+        let mcx_open_ts = u32::try_from(summer_day).expect("u32") + 32_400;
+        let mut cell = AggregatorCell::empty();
+        let open_tick = ParsedTick {
+            exchange_segment_code: EXCHANGE_SEGMENT_MCX_COMM,
+            exchange_timestamp: mcx_open_ts + 5,
+            last_traded_price: 74_800.0,
+            day_open: 75_050.0,
+            day_close: 74_900.0,
+            received_at_nanos: (summer_day + 32_405 - IST_UTC_OFFSET_SECONDS_I64) * 1_000_000_000,
+            ..Default::default()
+        };
+        let _ = cell.consume_tick(TfIndex::M1, &open_tick, 0, FeedStrategy::DEFAULT, 25);
+        let snap = cell.snapshot(TfIndex::M1);
+        assert_eq!(snap.bucket_start_ist_secs, mcx_open_ts);
+        assert!((snap.open - 75_050.0).abs() < 1e-6);
+        assert!((snap.bucket_open_prev_close - 74_900.0).abs() < 1e-6);
+        assert_eq!(snap.signed_volume(), -25);
+    }
+
+    #[test]
+    fn test_wave47_mcx_winter_post_midnight_close_field_is_todays() {
+        use tickvault_common::constants::{
+            IST_UTC_OFFSET_SECONDS_I64, MCX_CLOSE_SUMMER_SECS_OF_DAY_IST,
+            MCX_CLOSE_WINTER_SECS_OF_DAY_IST,
+        };
+        let winter_day = chrono::NaiveDate::from_ymd_opt(2026, 12, 15)
+            .expect("winter date")
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight")
+            .and_utc()
+            .timestamp();
+        let summer_day = chrono::NaiveDate::from_ymd_opt(2026, 6, 15)
+            .expect("summer date")
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight")
+            .and_utc()
+            .timestamp();
+        let make_tick = |ts_day_base: i64, ts_sod: u32, rx_day_base: i64, rx_sod: u32| ParsedTick {
+            exchange_segment_code: EXCHANGE_SEGMENT_MCX_COMM,
+            exchange_timestamp: u32::try_from(ts_day_base).expect("u32") + ts_sod,
+            last_traded_price: 90_250.0,
+            day_close: 90_250.0,
+            received_at_nanos: (rx_day_base + i64::from(rx_sod) - IST_UTC_OFFSET_SECONDS_I64)
+                * 1_000_000_000,
+            ..Default::default()
+        };
+
+        let winter_next = winter_day + 86_400;
+        let summer_next = summer_day + 86_400;
+
+        // Winter MCX near-close tick (23:54:59 / 23:55:00 D) arriving 00:00:05..00:04:59 D+1 -> true.
+        assert!(close_field_is_todays_with(
+            &make_tick(
+                winter_day,
+                MCX_CLOSE_WINTER_SECS_OF_DAY_IST - 1,
+                winter_next,
+                5
+            ),
+            false
+        ));
+        assert!(close_field_is_todays_with(
+            &make_tick(
+                winter_day,
+                MCX_CLOSE_WINTER_SECS_OF_DAY_IST,
+                winter_next,
+                60
+            ),
+            false
+        ));
+        assert!(close_field_is_todays_with(
+            &make_tick(
+                winter_day,
+                MCX_CLOSE_WINTER_SECS_OF_DAY_IST - 1,
+                winter_next,
+                4 * 60 + 59
+            ),
+            false
+        ));
+
+        // At 00:05:00 D+1 or morning 08:55 D+1 -> false (past post-midnight close grace).
+        assert!(!close_field_is_todays_with(
+            &make_tick(
+                winter_day,
+                MCX_CLOSE_WINTER_SECS_OF_DAY_IST - 1,
+                winter_next,
+                5 * 60
+            ),
+            false
+        ));
+        assert!(!close_field_is_todays_with(
+            &make_tick(
+                winter_day,
+                MCX_CLOSE_WINTER_SECS_OF_DAY_IST - 1,
+                winter_next,
+                8 * 3_600 + 55 * 60
+            ),
+            false
+        ));
+
+        // Mid-day winter tick (15:00 D) arriving at 00:00:05 D+1 -> false (not near close).
+        assert!(!close_field_is_todays_with(
+            &make_tick(winter_day, 15 * 3_600, winter_next, 5),
+            false
+        ));
+
+        // Summer MCX tick (23:29:59 D) arriving at 00:00:05 D+1 -> false (summer closes at 23:30).
+        assert!(!close_field_is_todays_with(
+            &make_tick(
+                summer_day,
+                MCX_CLOSE_SUMMER_SECS_OF_DAY_IST - 1,
+                summer_next,
+                5
+            ),
+            false
+        ));
+
+        // WidenMemo preserves yesterday's close (89_500.0) when the 00:00:15 D+1 close packet lands.
+        let mut memo = WidenMemo::new();
+        let live_tick = ParsedTick {
+            exchange_segment_code: EXCHANGE_SEGMENT_MCX_COMM,
+            exchange_timestamp: u32::try_from(winter_day).expect("u32") + 20 * 3_600,
+            last_traded_price: 90_100.0,
+            day_close: 89_500.0,
+            received_at_nanos: (winter_day + 20 * 3_600 - IST_UTC_OFFSET_SECONDS_I64)
+                * 1_000_000_000,
+            ..Default::default()
+        };
+        let p1 = TickPrices::from_tick_memo(
+            &live_tick,
+            f32_to_f64_clean(live_tick.last_traded_price),
+            &mut memo,
+        );
+        assert!((p1.day_close - 89_500.0).abs() < 1e-6);
+
+        let post_midnight_close = make_tick(
+            winter_day,
+            MCX_CLOSE_WINTER_SECS_OF_DAY_IST - 1,
+            winter_next,
+            15,
+        );
+        let p2 = TickPrices::from_tick_memo(
+            &post_midnight_close,
+            f32_to_f64_clean(post_midnight_close.last_traded_price),
+            &mut memo,
+        );
+        assert!(
+            (p2.day_close - 89_500.0).abs() < 1e-6,
+            "post-midnight winter MCX official close must keep yesterday's close in WidenMemo"
         );
     }
 }

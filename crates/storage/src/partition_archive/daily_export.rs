@@ -306,6 +306,37 @@ pub fn export_window_open(info: SessionDayInfo, secs: u32) -> bool {
     }
 }
 
+/// The session-extended IST second a session day `date`'s export window opens
+/// under Choice B (Wave 47, RT3-C3): [`mcx_export_open_session_secs`] on a
+/// regular trading day (`23:36` summer / `00:01 D+1` winter), a Muhurat
+/// session's end plus 6 minutes, or the later of the two on a date with both.
+/// `None` on a day with no session. Pure, O(1).
+#[must_use]
+pub fn export_open_secs_on(date: NaiveDate, info: SessionDayInfo) -> Option<u32> {
+    let muhurat = info
+        .muhurat_end_secs
+        .map(|end| end.saturating_add(MUHURAT_END_GRACE_SECS));
+    let trading = info.trading.then(|| mcx_export_open_session_secs(date));
+    match (trading, muhurat) {
+        (None, None) => None,
+        (Some(t), None) => Some(t),
+        (None, Some(m)) => Some(m),
+        (Some(t), Some(m)) => Some(t.max(m)),
+    }
+}
+
+/// Whether the export may run at IST `secs` of `date` (its real date, not the
+/// session day) under Choice B (Wave 47, RT3-C3): never from 08:30 until
+/// [`export_open_secs_on`] (`23:36` summer; all of `[08:30, 24:00)` in winter
+/// since winter opens at `00:01 D+1`). Pure, O(1).
+#[must_use]
+pub fn export_window_open_on(date: NaiveDate, info: SessionDayInfo, secs: u32) -> bool {
+    match export_open_secs_on(date, info) {
+        None => true,
+        Some(open) => secs < EXPORT_FORBIDDEN_FROM_SECS_IST || secs >= open,
+    }
+}
+
 /// A date's sessions: the installed calendar, else Monday to Friday. O(1).
 #[must_use]
 // TEST-EXEMPT: covered by test_export_open_secs_per_kind_of_day
@@ -329,12 +360,12 @@ pub fn ist_now() -> (NaiveDate, u32) {
 
 /// Whether the export may run right now (re-checked before every table and
 /// partition, so a long run stops at 08:30 instead of reading on into the
-/// session). O(1).
+/// session, and never runs during live MCX evening capture). O(1).
 #[must_use]
-// TEST-EXEMPT: the clock read over export_window_open, which proptest_export_never_runs_inside_the_session_window_on_a_session_day covers
+// TEST-EXEMPT: the clock read over export_window_open_on, covered by test_export_window_open_on_blocks_live_mcx_summer_and_winter
 pub fn export_window_open_now() -> bool {
     let (date, secs) = ist_now();
-    export_window_open(session_info(date), secs)
+    export_window_open_on(date, session_info(date), secs)
 }
 
 /// Seconds left at IST `secs` of a day with `info` before that day's 08:30
@@ -372,6 +403,19 @@ pub fn archiver_sort_end_secs(info: SessionDayInfo) -> Option<u32> {
     trading.max(info.muhurat_end_secs)
 }
 
+/// Date-aware Choice B counterpart of [`archiver_sort_end_secs`] (Wave 47,
+/// RT3-C3): on a trading day, extends the archiver's no-sort window through
+/// `mcx_persist_end_secs_of_day_ist(date)` (`23:34` summer / `23:59` winter
+/// IST) so heavy `ORDER BY` sorts never compete with live MCX evening capture.
+/// Pure, O(1).
+#[must_use]
+pub fn archiver_sort_end_secs_on(date: NaiveDate, info: SessionDayInfo) -> Option<u32> {
+    let trading = info
+        .trading
+        .then(|| tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date));
+    trading.max(info.muhurat_end_secs)
+}
+
 /// Whether the archiver must not sort at IST `secs` of a day with `info`:
 /// from 08:30 until [`archiver_sort_end_secs`]. Pure, O(1).
 #[must_use]
@@ -380,14 +424,23 @@ pub fn archiver_sort_forbidden(info: SessionDayInfo, secs: u32) -> bool {
         .is_some_and(|end| (EXPORT_FORBIDDEN_FROM_SECS_IST..end).contains(&secs))
 }
 
-/// [`archiver_sort_forbidden`] on `date` (its real date) at `secs`. O(1).
+/// Whether the archiver must not sort at IST `secs` of `date` under Choice B:
+/// from 08:30 until [`archiver_sort_end_secs_on`] (`23:34` summer / `23:59`
+/// winter on regular trading days). Pure, O(1).
 #[must_use]
-pub fn in_trading_day_window_at(date: NaiveDate, secs: u32) -> bool {
-    archiver_sort_forbidden(session_info(date), secs)
+pub fn archiver_sort_forbidden_on(date: NaiveDate, info: SessionDayInfo, secs: u32) -> bool {
+    archiver_sort_end_secs_on(date, info)
+        .is_some_and(|end| (EXPORT_FORBIDDEN_FROM_SECS_IST..end).contains(&secs))
 }
 
-/// `true` from 08:30 until today's session's ingest end (a trading or
-/// Muhurat day): the archiver does not sort there. O(1).
+/// [`archiver_sort_forbidden_on`] on `date` (its real date) at `secs`. O(1).
+#[must_use]
+pub fn in_trading_day_window_at(date: NaiveDate, secs: u32) -> bool {
+    archiver_sort_forbidden_on(date, session_info(date), secs)
+}
+
+/// `true` from 08:30 until today's session's MCX Choice B ingest end (a
+/// trading or Muhurat day): the archiver does not sort there. O(1).
 #[must_use]
 // TEST-EXEMPT: wiring is a fn pointer (`Arc::new(daily_export::in_trading_day_window_now)` in both `PartitionArchiver` constructors); the rule is test_in_trading_day_window_at_bites_on_a_session_day
 pub fn in_trading_day_window_now() -> bool {
@@ -476,6 +529,66 @@ pub fn arrival_close_secs(info: SessionDayInfo) -> Option<u32> {
     let end = archiver_sort_end_secs(info)?;
     let hour_end = end.saturating_sub(1) / SECS_PER_HOUR * SECS_PER_HOUR + SECS_PER_HOUR;
     Some(hour_end.saturating_add(ARRIVAL_SETTLE_SECS))
+}
+
+/// Session-extended IST second from which all arrival-time hours holding
+/// session rows on `date` have ended and settled under Choice B (Wave 47,
+/// RT3-C3): [`mcx_arrival_close_session_secs`] (`86_520` = `00:02 D+1` IST) on
+/// regular trading days (covering `T23` for both summer `23:34` and winter
+/// `23:59`), or the Muhurat close hour + [`ARRIVAL_SETTLE_SECS`] on a
+/// Muhurat-only weekend. `None` on a day with no session. Pure, O(1).
+#[must_use]
+pub fn arrival_close_secs_on(_date: NaiveDate, info: SessionDayInfo) -> Option<u32> {
+    let trading = info.trading.then_some(mcx_arrival_close_session_secs());
+    let muhurat = info.muhurat_end_secs.map(|end| {
+        let hour_end = end.saturating_sub(1) / SECS_PER_HOUR * SECS_PER_HOUR + SECS_PER_HOUR;
+        hour_end.saturating_add(ARRIVAL_SETTLE_SECS)
+    });
+    trading.max(muhurat)
+}
+
+/// Resolves the logical trading session day and session-extended seconds since
+/// trading-day midnight for `(ist_date, ist_secs_of_day)` (Wave 47, Quote 71).
+///
+/// Post-MCX jobs firing between `00:00` and `07:30 D+1` (including `00:05 D+1`
+/// = `86_700` through `00:35 D+1` = `88_500`) target trading day `D` rather
+/// than empty `D+1`. Pure, O(1).
+#[must_use]
+pub fn export_session_day_for_clock(ist_date: NaiveDate, ist_secs_of_day: u32) -> (NaiveDate, u32) {
+    const ARCHIVE_ROLLOVER_SECS_IST: u32 = 7 * 3_600 + 30 * 60;
+    if ist_secs_of_day >= ARCHIVE_ROLLOVER_SECS_IST {
+        return (ist_date, ist_secs_of_day);
+    }
+    let session_day =
+        tickvault_common::session_window::archive_session_day(ist_date, ist_secs_of_day);
+    if session_day == ist_date {
+        return (ist_date, ist_secs_of_day);
+    }
+    (
+        session_day,
+        tickvault_common::session_window::session_secs_since_trading_day_midnight(ist_secs_of_day),
+    )
+}
+
+/// Session-extended IST seconds when post-MCX Choice B export may seal trading
+/// day `date` without cutting off live MCX `FUTCOM`/`OPTFUT` rows:
+/// `mcx_persist_end_secs_of_day_ist(date) + ARRIVAL_SETTLE_SECS`
+/// (`23:36 IST` = `84_960` summer; `00:01 D+1` = `86_460` winter — strictly
+/// before the `00:05 D+1` = `86_700` export trigger and `00:35 D+1` = `88_500`
+/// scheduled daily stop). Pure, O(1).
+#[must_use]
+pub fn mcx_export_open_session_secs(date: NaiveDate) -> u32 {
+    tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date)
+        .saturating_add(ARRIVAL_SETTLE_SECS)
+}
+
+/// Session-extended IST seconds from which all 24 arrival-time hours
+/// (`T00..T23`) of `date` holding MCX `FUTCOM`/`OPTFUT` rows have closed and
+/// settled: `SECONDS_PER_DAY + ARRIVAL_SETTLE_SECS` (`86_520` = `00:02 D+1`
+/// IST, before `00:05 D+1` = `86_700`). Pure, O(1).
+#[must_use]
+pub const fn mcx_arrival_close_session_secs() -> u32 {
+    tickvault_common::constants::SECONDS_PER_DAY.saturating_add(ARRIVAL_SETTLE_SECS)
 }
 
 /// Whether `partition` of `table` is left out because its hour may still
@@ -3380,23 +3493,144 @@ mod tests {
             .filter_map(|d| start.checked_add_days(chrono::Days::new(d)))
             .find(|d| session_info(*d).trading && session_info(*d).muhurat_end_secs.is_none())
             .expect("a trading day in four weeks");
+        let mcx_end =
+            tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(trading_day);
         assert!(
             in_trading_day_window_at(trading_day, 11 * 3600),
             "no sort at 11:00"
         );
         assert!(
-            !in_trading_day_window_at(trading_day, 3 * 3600),
-            "sorts at 03:00"
+            in_trading_day_window_at(trading_day, 16 * 3600),
+            "no sort at 16:00 during live MCX evening"
         );
         assert!(
-            !in_trading_day_window_at(trading_day, 16 * 3600),
-            "sorts at 16:00"
+            in_trading_day_window_at(trading_day, 22 * 3600),
+            "no sort at 22:00 during live MCX evening"
+        );
+        assert!(
+            in_trading_day_window_at(trading_day, mcx_end - 1),
+            "no sort 1s before MCX persist end"
+        );
+        assert!(
+            !in_trading_day_window_at(trading_day, mcx_end),
+            "sorts once MCX persist window ends"
+        );
+        assert!(
+            !in_trading_day_window_at(trading_day, 3 * 3600),
+            "sorts at 03:00"
         );
         let closed_day = (0..28)
             .filter_map(|d| start.checked_add_days(chrono::Days::new(d)))
             .find(|d| export_open_secs(session_info(*d)).is_none())
             .expect("a closed day in four weeks");
         assert!(!in_trading_day_window_at(closed_day, 11 * 3600));
+    }
+
+    #[test]
+    fn test_export_open_secs_on_uses_choice_b_summer_and_winter() {
+        let summer = NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer");
+        let winter = NaiveDate::from_ymd_opt(2026, 12, 16).expect("winter");
+        let trading = SessionDayInfo {
+            trading: true,
+            muhurat_end_secs: None,
+        };
+        let muhurat_only = SessionDayInfo {
+            trading: false,
+            muhurat_end_secs: Some(19 * 3600 + 15 * 60),
+        };
+        let closed = SessionDayInfo {
+            trading: false,
+            muhurat_end_secs: None,
+        };
+        assert_eq!(export_open_secs_on(summer, trading), Some(84_960)); // 23:36
+        assert_eq!(export_open_secs_on(winter, trading), Some(86_460)); // 00:01 D+1
+        assert_eq!(
+            export_open_secs_on(winter, muhurat_only),
+            Some(19 * 3600 + 21 * 60)
+        );
+        assert_eq!(export_open_secs_on(winter, closed), None);
+    }
+
+    #[test]
+    fn test_export_window_open_on_blocks_live_mcx_summer_and_winter() {
+        let summer = NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer");
+        let winter = NaiveDate::from_ymd_opt(2026, 12, 16).expect("winter");
+        let trading = SessionDayInfo {
+            trading: true,
+            muhurat_end_secs: None,
+        };
+        // Before 08:30 is open (covers post-midnight 00:05..00:35 D+1 on day D+1).
+        assert!(export_window_open_on(winter, trading, 5 * 60));
+        assert!(export_window_open_on(winter, trading, 8 * 3600 + 29 * 60));
+        // 08:30..23:35:59 summer and 08:30..23:59:59 winter are blocked.
+        assert!(!export_window_open_on(summer, trading, 16 * 3600 + 15 * 60));
+        assert!(!export_window_open_on(summer, trading, 23 * 3600 + 35 * 60));
+        assert!(export_window_open_on(summer, trading, 23 * 3600 + 36 * 60));
+        assert!(!export_window_open_on(winter, trading, 16 * 3600 + 15 * 60));
+        assert!(!export_window_open_on(winter, trading, 23 * 3600 + 59 * 60));
+    }
+
+    #[test]
+    fn test_archiver_sort_end_secs_on_and_archiver_sort_forbidden_on_choice_b() {
+        let summer = NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer");
+        let winter = NaiveDate::from_ymd_opt(2026, 12, 16).expect("winter");
+        let trading = SessionDayInfo {
+            trading: true,
+            muhurat_end_secs: None,
+        };
+        assert_eq!(
+            archiver_sort_end_secs_on(summer, trading),
+            Some(23 * 3600 + 34 * 60)
+        );
+        assert_eq!(
+            archiver_sort_end_secs_on(winter, trading),
+            Some(23 * 3600 + 59 * 60)
+        );
+        assert!(archiver_sort_forbidden_on(
+            summer,
+            trading,
+            23 * 3600 + 33 * 60
+        ));
+        assert!(!archiver_sort_forbidden_on(
+            summer,
+            trading,
+            23 * 3600 + 34 * 60
+        ));
+        assert!(archiver_sort_forbidden_on(
+            winter,
+            trading,
+            23 * 3600 + 58 * 60
+        ));
+        assert!(!archiver_sort_forbidden_on(
+            winter,
+            trading,
+            23 * 3600 + 59 * 60
+        ));
+    }
+
+    #[test]
+    fn test_arrival_close_secs_on_requires_0002_next_day_for_trading_days() {
+        let summer = NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer");
+        let winter = NaiveDate::from_ymd_opt(2026, 12, 16).expect("winter");
+        let trading = SessionDayInfo {
+            trading: true,
+            muhurat_end_secs: None,
+        };
+        let muhurat_only = SessionDayInfo {
+            trading: false,
+            muhurat_end_secs: Some(19 * 3600 + 15 * 60),
+        };
+        let closed = SessionDayInfo {
+            trading: false,
+            muhurat_end_secs: None,
+        };
+        assert_eq!(arrival_close_secs_on(summer, trading), Some(86_520));
+        assert_eq!(arrival_close_secs_on(winter, trading), Some(86_520));
+        assert_eq!(
+            arrival_close_secs_on(winter, muhurat_only),
+            Some(20 * 3600 + ARRIVAL_SETTLE_SECS)
+        );
+        assert_eq!(arrival_close_secs_on(winter, closed), None);
     }
 
     /// Regression (2026-11-14 review, MEDIUM): a run before 08:30 on a
@@ -3738,6 +3972,88 @@ mod tests {
                 "AND (partition_name = '2026-11-15' OR partition_name LIKE '2026-11-15T%')"
             ),
             "F10: SQL must push single-day partition_name predicate into QuestDB query; got: {decoded}"
+        );
+    }
+
+    #[test]
+    fn test_export_session_day_for_clock_targets_day_d_across_midnight() {
+        use tickvault_common::constants::SCHEDULED_DAILY_STOP_SESSION_SECS_IST;
+        let mon = NaiveDate::from_ymd_opt(2026, 12, 28).expect("mon");
+        let tue = NaiveDate::from_ymd_opt(2026, 12, 29).expect("tue");
+        assert_eq!(export_session_day_for_clock(tue, 5 * 60), (mon, 86_700));
+        assert_eq!(
+            export_session_day_for_clock(tue, 35 * 60),
+            (mon, SCHEDULED_DAILY_STOP_SESSION_SECS_IST)
+        );
+        assert_eq!(export_session_day_for_clock(tue, 26_999), (mon, 113_399));
+        assert_eq!(export_session_day_for_clock(tue, 27_000), (tue, 27_000));
+        assert_eq!(
+            export_session_day_for_clock(NaiveDate::MIN, 60),
+            (NaiveDate::MIN, 60)
+        );
+    }
+
+    #[test]
+    fn test_mcx_export_open_session_secs_and_mcx_arrival_close_session_secs_before_stop() {
+        use tickvault_common::constants::SCHEDULED_DAILY_STOP_SESSION_SECS_IST;
+        let summer = NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer");
+        let winter = NaiveDate::from_ymd_opt(2026, 12, 16).expect("winter");
+        let open_s = mcx_export_open_session_secs(summer);
+        let open_w = mcx_export_open_session_secs(winter);
+        let arr_close = mcx_arrival_close_session_secs();
+        assert_eq!(open_s, 23 * 3_600 + 36 * 60, "summer 23:36 IST");
+        assert_eq!(open_w, 86_400 + 60, "winter 00:01 D+1 IST");
+        assert_eq!(arr_close, 86_400 + 120, "00:02 D+1 IST");
+        // All open and settle before 00:05 D+1 (86_700) and 00:35 D+1 (88_500).
+        assert!(open_w < 86_700 && arr_close < 86_700);
+        assert!(86_700 < SCHEDULED_DAILY_STOP_SESSION_SECS_IST);
+    }
+
+    #[test]
+    fn test_wave47_daily_export_includes_mcx_futcom_and_optfut_alongside_nse_bse() {
+        // Post-MCX export firing at 00:05 D+1 leaves zero hours of day D open,
+        // including late MCX hours T16..T23, and tallies MCX_COMM FUTCOM/OPTFUT
+        // rows cleanly alongside NSE/BSE for day D.
+        let mon = NaiveDate::from_ymd_opt(2026, 12, 28).expect("mon");
+        let tue = NaiveDate::from_ymd_opt(2026, 12, 29).expect("tue");
+        let open_from = arrival_open_from(mon, tue, 5 * 60);
+        assert_eq!(
+            open_from, None,
+            "all 24 hours of day D are closed at 00:05 D+1"
+        );
+        assert!(!left_out_as_open("tick_quotes", "2026-12-28T23", open_from));
+        assert!(!left_out_as_open(
+            "feed_aux_packets",
+            "2026-12-28T23",
+            open_from
+        ));
+
+        let mut tally = InstrumentTally::default();
+        tally.update(b"ts,security_id,segment,contract,feed\n");
+        tally.update(b"2026-12-28T10:00:00Z,13,IDX_I,NIFTY,dhan\n");
+        tally.update(b"2026-12-28T14:30:00Z,50001,NSE_FNO,NIFTY-DEC-24500-CE,dhan\n");
+        tally.update(b"2026-12-28T14:30:00Z,80001,BSE_FNO,SENSEX-DEC-80000-PE,dhan\n");
+        tally.update(b"2026-12-28T22:15:00Z,431001,MCX_COMM,CRUDEOIL-JAN2027-FUT,dhan\n");
+        tally.update(b"2026-12-28T23:54:59Z,431002,MCX_COMM,GOLD-JAN2027-76000-CE,dhan\n");
+        tally.finish();
+        let by = BTreeMap::from([("ticks".to_string(), tally.counts().clone())]);
+        let rendered = render_counts_csv(&by);
+        assert!(rendered.contains("ticks,13,IDX_I,dhan,1\n"), "{rendered}");
+        assert!(
+            rendered.contains("ticks,50001,NSE_FNO,dhan,1\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("ticks,80001,BSE_FNO,dhan,1\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("ticks,431001,MCX_COMM,dhan,1\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("ticks,431002,MCX_COMM,dhan,1\n"),
+            "{rendered}"
         );
     }
 }

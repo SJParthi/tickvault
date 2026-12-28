@@ -145,14 +145,19 @@ pub const PROJECTED_FILL_MARGIN_HOURS: f64 = 1.0;
 
 /// Hours from `now_unix_secs` until the box is due to stop. Pure, O(1).
 ///
-/// * Before `ceiling_secs_ist` (07:30 IST, the drain hold's cap): until then.
+/// * When `daily_stop_secs_ist > 86_400` (e.g. Choice B `00:35 D+1 IST` =
+///   `88_500`) and `secs_of_day < daily_stop_secs_ist - 86_400`: smoothly
+///   counts down to that post-midnight stop (`23:59:59 IST` = `0.584h` ->
+///   `00:00:00 IST` = `0.583h` -> `00:35:00 IST` = `0h`, Wave 47 RT4-#6).
+/// * Otherwise before `ceiling_secs_ist` (07:30 IST, the drain hold's cap):
+///   until then.
 /// * On a session day (`today_gate` is `Some`) before the later of
-///   `daily_stop_secs_ist` (16:30 IST) and the gate's end (a Muhurat session
-///   can end later): until that stop.
+///   `daily_stop_secs_ist` and the gate's end (a Muhurat session can end
+///   later): until that stop.
 /// * Otherwise (after the stop, or a day with no session): until the next
 ///   07:30 IST, the latest the drain hold can keep the box up.
 #[must_use]
-// TEST-EXEMPT: covered by test_projected_short_around_1630_and_0730
+// TEST-EXEMPT: covered by test_projected_short_around_1630_and_0730 and test_hours_to_stop_smooth_continuity_across_midnight_choice_b
 pub fn hours_to_stop(
     now_unix_secs: i64,
     today_gate: Option<(u32, u32)>,
@@ -163,7 +168,9 @@ pub fn hours_to_stop(
         tickvault_common::constants::IST_UTC_OFFSET_SECONDS,
     ));
     let secs_of_day = u32::try_from(ist.rem_euclid(86_400)).unwrap_or(0);
-    let secs = if secs_of_day < ceiling_secs_ist {
+    let secs = if daily_stop_secs_ist > 86_400 && secs_of_day < daily_stop_secs_ist - 86_400 {
+        daily_stop_secs_ist - 86_400 - secs_of_day
+    } else if secs_of_day < ceiling_secs_ist {
         ceiling_secs_ist - secs_of_day
     } else {
         match today_gate {
@@ -1960,6 +1967,40 @@ mod dp_gate_and_rearm_tests {
         assert!(!projected_short(None, at_10));
         assert!(!projected_short(Some(f64::NAN), at_10));
         assert!(!projected_short(Some(1.0), f64::NAN));
+    }
+
+    #[test]
+    fn test_hours_to_stop_smooth_continuity_across_midnight_choice_b() {
+        let stop = tickvault_common::constants::SCHEDULED_DAILY_STOP_SESSION_SECS_IST;
+        let ceiling = 7 * 3_600 + 30 * 60; // 07:30 IST drain-hold cap
+        let ist_unix = |ist_sod: i64| {
+            86_400 + ist_sod - i64::from(tickvault_common::constants::IST_UTC_OFFSET_SECONDS)
+        };
+        assert_eq!(stop, 88_500); // 00:35 D+1 IST
+        let gate = Some((9 * 3_600, 15 * 3_600 + 30 * 60));
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        // 23:59:59 IST -> 2101s (~0.5836h); 00:00:00 IST -> 2100s (~0.5833h);
+        // 00:10:00 IST -> 1500s (~0.4167h); 00:34:59 IST -> 1s; smooth across midnight!
+        let at_235959 = hours_to_stop(ist_unix(23 * 3_600 + 59 * 60 + 59), gate, stop, ceiling);
+        let at_000000 = hours_to_stop(ist_unix(0), gate, stop, ceiling);
+        let at_000000_no_gate = hours_to_stop(ist_unix(0), None, stop, ceiling);
+        let at_001000 = hours_to_stop(ist_unix(10 * 60), gate, stop, ceiling);
+        let at_003459 = hours_to_stop(ist_unix(34 * 60 + 59), gate, stop, ceiling);
+        let at_003500 = hours_to_stop(ist_unix(35 * 60), gate, stop, ceiling);
+        assert!(close(at_235959, 2_101.0 / 3_600.0), "{at_235959}");
+        assert!(close(at_000000, 2_100.0 / 3_600.0), "{at_000000}");
+        assert!(
+            close(at_000000_no_gate, 2_100.0 / 3_600.0),
+            "Saturday 00:00 after Friday MCX must also count down to 00:35: {at_000000_no_gate}"
+        );
+        assert!(close(at_001000, 1_500.0 / 3_600.0), "{at_001000}");
+        assert!(close(at_003459, 1.0 / 3_600.0), "{at_003459}");
+        // At 00:35:00 IST the stop has passed, so the next stop is 07:30 IST (6h 55m = 24_900s).
+        assert!(close(at_003500, 24_900.0 / 3_600.0), "{at_003500}");
+        assert!(
+            (at_235959 - at_000000).abs() < 0.001,
+            "no midnight jump: 23:59:59={at_235959}, 00:00:00={at_000000}"
+        );
     }
 
     fn short_probe(pct: u8) -> PressureProbe {

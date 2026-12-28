@@ -131,13 +131,15 @@ const DATE: &str = r#"
 case "$*" in
   '+%u %H%M')
     # A delayed SSM lookup can cross the scheduled EC2 stop.
-    clock=${INITIAL_CLOCK:-"1 1745"}
+    # Default 02:00 IST Mon is outside the 08:30-00:35 IST up-window (Quote 71).
+    clock=${INITIAL_CLOCK:-"1 0200"}
     if grep -q '^ssm get-parameter$' "$FIXTURE/calls"; then clock=${AFTER_FENCES_CLOCK:-"$clock"}; fi
     echo "$clock";;
-  '+%u') echo 1;;
-  '+%H%M') echo 1745;;
-  '-u +%Y-%m') echo 2026-11;;
-  '+%F') echo 2026-11-02;;
+  '+%u') echo "${IST_DOW:-1}";;
+  '+%H%M') echo "${IST_HHMM:-0200}";;
+  '-u +%Y-%m') echo "${UTC_MONTH:-2026-11}";;
+  '+%F') echo "${IST_DATE:-2026-11-02}";;
+  '-u -d -3 hours +%F') echo "${SESSION_DAY:-2026-11-02}";;
   *) exec /usr/bin/date "$@";;
 esac
 "#;
@@ -378,18 +380,23 @@ fn automatic_deploys_obey_the_window_at_the_moment_of_start() {
     let retry = "automatic_retry";
     let manual = "workflow_dispatch";
     for (origin, state, initial_clock, final_clock, should_start, should_defer) in [
-        ("push", "stopped", "4 1630", "4 1630", false, true),
-        ("push", "stopped", "4 1629", "4 1630", false, true),
+        ("push", "stopped", "4 0035", "4 0035", false, true),
+        ("push", "stopped", "4 0034", "4 0035", false, true),
         ("push", "stopped", "4 0830", "4 0830", true, false),
-        (retry, "stopped", "4 1815", "4 1815", false, true),
-        (retry, "running", "4 1815", "4 1815", false, false),
+        ("push", "stopped", "4 1815", "4 1815", true, false),
+        ("push", "stopped", "6 0020", "6 0020", true, false),
+        ("push", "stopped", "6 0035", "6 0035", false, true),
+        ("push", "stopped", "1 0020", "1 0020", false, true),
+        (retry, "stopped", "4 0200", "4 0200", false, true),
+        (retry, "running", "4 0200", "4 0200", false, false),
         (retry, "stopped", "4 0829", "4 0829", false, true),
         (retry, "stopped", "4 0830", "4 0830", true, false),
         (retry, "stopped", "4 1546", "4 1546", true, false),
-        (retry, "stopped", "4 1629", "4 1630", false, true),
-        (retry, "stopped", "4 1630", "4 1630", false, true),
+        (retry, "stopped", "4 2359", "4 2359", true, false),
+        (retry, "stopped", "4 0034", "4 0035", false, true),
+        (retry, "stopped", "4 0035", "4 0035", false, true),
         (retry, "stopped", "6 1546", "6 1546", false, true),
-        (manual, "stopped", "4 1815", "4 1815", true, false),
+        (manual, "stopped", "4 0200", "4 0200", true, false),
         (manual, "stopped", "6 1546", "6 1546", true, false),
     ] {
         let fixture = Fixture::new();
@@ -1745,29 +1752,34 @@ fn test_regression_no_install_starts_in_the_minutes_before_the_market() {
     }
 }
 
-/// The server stops at 16:30 IST whatever a deploy is doing. Until 2026-12-24
-/// an automatic install could start a minute before that and be cut in half.
+/// The server stops at 00:35 IST Tue-Sat (Quote 71; 16:30 IST before) whatever
+/// a deploy is doing. Automatic installs are refused from 00:25 IST through
+/// 08:29 IST Tue-Sat (covering the stop, post-close sweeps, and drain hold).
 #[test]
 fn test_regression_an_automatic_install_is_refused_close_to_the_daily_stop() {
     let script = step_run(&workflow(), SWAP_STEP);
-    for (origin, ref_type, start, installs) in [
-        ("automatic_retry", "branch", ist(16, 19), true),
-        ("automatic_retry", "branch", ist(16, 20), false),
-        ("automatic_retry", "branch", ist(16, 44), false),
-        // Until later that day this was allowed again from 16:45, while the
-        // evening sweeps (16:55 to 17:55) stop a held server the moment its
-        // work ends, whatever else is running on it.
-        ("automatic_retry", "branch", ist(16, 45), false),
-        ("automatic_retry", "branch", ist(17, 5), false),
-        ("push", "branch", ist(23, 59), false),
-        ("push", "branch", ist(16, 20), false),
-        ("push", "branch", ist(16, 19), true),
+    for (origin, ref_type, dow, start, installs) in [
+        ("automatic_retry", "branch", "4", ist(0, 24), true),
+        ("automatic_retry", "branch", "4", ist(0, 25), false),
+        ("automatic_retry", "branch", "4", ist(0, 35), false),
+        ("automatic_retry", "branch", "4", ist(0, 50), false),
+        ("automatic_retry", "branch", "4", ist(1, 10), false),
+        ("automatic_retry", "branch", "4", ist(7, 29), false),
+        ("automatic_retry", "branch", "4", ist(8, 29), false),
+        ("automatic_retry", "branch", "4", ist(8, 30), true),
+        ("push", "branch", "4", ist(23, 59), true),
+        ("push", "branch", "4", ist(0, 25), false),
+        ("push", "branch", "4", ist(0, 24), true),
+        // Saturday 00:25 IST is Friday's trading night (stops at 00:35) -> refused.
+        ("push", "branch", "6", ist(0, 25), false),
+        // Monday 00:25 IST is Sunday night (no 00:35 stop) -> allowed.
+        ("push", "branch", "1", ist(0, 25), true),
         // A person decides for themselves.
-        ("workflow_dispatch", "branch", ist(16, 20), true),
-        ("workflow_dispatch", "branch", ist(17, 5), true),
+        ("workflow_dispatch", "branch", "4", ist(0, 25), true),
+        ("workflow_dispatch", "branch", "4", ist(1, 10), true),
         // So does the one who pushes a release tag: no automatic run ever
         // installs a tag, so a refusal here would be for good.
-        ("push", "tag", ist(17, 5), true),
+        ("push", "tag", "4", ist(1, 10), true),
     ] {
         let fixture = clock_fixture(start);
         let output = fixture
@@ -1776,10 +1788,10 @@ fn test_regression_an_automatic_install_is_refused_close_to_the_daily_stop() {
             .env("DEPLOY_ORIGIN", origin)
             .env("GITHUB_REF_TYPE", ref_type)
             .env("IST_DAY", "2026-12-24")
-            .env("IST_DOW", "4")
+            .env("IST_DOW", dow)
             .output()
             .unwrap();
-        let row = (origin, ref_type, start);
+        let row = (origin, ref_type, dow, start);
         assert_eq!(output.status.success(), installs, "{row:?}: {output:?}");
         assert_eq!(
             fixture
@@ -2048,6 +2060,7 @@ case "$1 $2" in
     case "$*" in
       *'/tickvault/prod/drain-hold '*) f=hold;;
       *'/tickvault/prod/keep-alive-until '*) f=keep;;
+      *'/tickvault/prod/holiday-stop-date '*) f=hstop;;
       *) exit 97;;
     esac
     [ -s "$FIXTURE/$f" ] || { echo ParameterNotFound >&2; exit 254; }
@@ -2227,4 +2240,384 @@ fn deploy_reuses_the_binaries_of_the_same_commit() {
         .expect("upload step");
     let upload = upload.split("\n      - name:").next().unwrap();
     assert!(!upload.contains("\n        if:"));
+}
+
+/// RT4-#2 (2026-12-27): between `00:05` and `00:30` IST on `D+1` after a weekday
+/// NSE holiday `D`, `is_box_up_window()` is still true (`UTC < 19:05` on day `D`).
+/// `scripts/aws-autopilot.sh` must evaluate the holiday-stop marker, the
+/// `config/base.toml` holiday list, the unreadable-calendar guard, `LAUNCHED`,
+/// and `STATE="stopping"` against the operating day (`date -u -d '-3 hours' +%F`),
+/// so it NEVER wakes a holiday-stopped box past midnight IST and NEVER misblames
+/// the 08:30 start on a normal trading night.
+#[test]
+fn test_regression_wave47_autopilot_never_wakes_holiday_box_past_midnight_ist() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let sh = fs::read_to_string(root.join("scripts/aws-autopilot.sh")).unwrap();
+    let between = |from: &str, to: &str| -> String {
+        let start = sh.find(from).unwrap_or_else(|| panic!("lost `{from}`"));
+        let end = sh[start..]
+            .find(to)
+            .unwrap_or_else(|| panic!("lost `{to}`"));
+        sh[start..start + end + to.len()].to_string()
+    };
+    let up_win = between("is_box_up_window() {", "\n}\n");
+    let owner = between("owner_keeps_it_off() {", "\n}\n");
+    let stopped = between(
+        "elif [ \"$STATE\" = \"stopped\" ]; then",
+        "\n  STATE=\"stopped\"\n",
+    );
+    let stopping = between("elif [ \"$STATE\" = \"stopping\" ]; then", "\n  fi\n");
+
+    const AP_DATE: &str = r#"
+case "$*" in
+  '-u +%H') echo "$UTC_H";;
+  '-u +%M') echo "$UTC_M";;
+  '-u +%u') echo "$UTC_DOW";;
+  '-u +%Y-%m') echo "$UTC_MONTH";;
+  '-u -d -3 hours +%F') echo "$SESSION_DAY";;
+  '+%F') echo "$IST_DATE";;
+  '+%H%M') echo "$IST_HHMM";;
+  *) exec /usr/bin/date "$@";;
+esac
+"#;
+    const AP_AWS: &str = r#"
+case "$*" in
+  *holiday-stop-date*) [ -n "${HMARKER:-}" ] || exit 254; echo "$HMARKER";;
+  *owner-stop-day*) exit 254;;
+  *budget-stop-month*) echo ParameterNotFound >&2; exit 254;;
+  *describe-instances*) [ -n "${LAUNCHED:-}" ] || exit 254; echo "$LAUNCHED";;
+  *start-instances*) echo STARTED >> "$FIXTURE/started";;
+  *) echo "unexpected aws: $*" >&2; exit 97;;
+esac
+"#;
+
+    let harness = format!(
+        "set -uo pipefail\nREGION=ap-south-1; INSTANCE_ID=i-holiday; ENVIRONMENT=prod\n\
+         diagnose_eventbridge_start() {{ echo BLAMED; }}\n\
+         note_ok() {{ echo \"OK $1\"; }}\n\
+         note_heal() {{ echo \"HEAL $1\"; }}\n\
+         note_issue() {{ echo \"ISSUE $1\"; }}\n\
+         {up_win}\n{owner}\n\
+         if false; then :\n{stopped}\n{stopping}\nfi\n"
+    );
+
+    // Friday 2026-10-02 is a weekday NSE holiday; Saturday 2026-10-03 00:05..00:30 IST
+    // is still UTC Friday 18:35..19:00 (`is_box_up_window` = true, `SESSION_DAY` = 2026-10-02).
+    for (utc_h, utc_m, ist_hhmm) in [
+        ("18", "35", "0005"),
+        ("18", "45", "0015"),
+        ("19", "00", "0030"),
+    ] {
+        // 1. Holiday-stop SSM marker alone keeps the box stopped past midnight IST.
+        let fx = Fixture::new();
+        fx.script("date", AP_DATE);
+        fx.script("aws", AP_AWS);
+        fs::create_dir_all(fx.0.join("config")).unwrap();
+        fs::write(
+            fx.0.join("config/base.toml"),
+            "[[trading.nse_holidays]]\ndate = \"2026-01-26\"\n",
+        )
+        .unwrap();
+        let out = fx
+            .command(&harness)
+            .env("STATE", "stopped")
+            .env("UTC_H", utc_h)
+            .env("UTC_M", utc_m)
+            .env("UTC_DOW", "5")
+            .env("UTC_MONTH", "2026-10")
+            .env("IST_DATE", "2026-10-03")
+            .env("IST_HHMM", ist_hhmm)
+            .env("SESSION_DAY", "2026-10-02")
+            .env("HMARKER", "2026-10-02")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{ist_hhmm}: {out:?}");
+        assert!(
+            stdout.contains("NSE-holiday self-stop marker"),
+            "{ist_hhmm}: {stdout}"
+        );
+        assert!(
+            fx.text("started").is_empty(),
+            "holiday marker must prevent wake at {ist_hhmm} IST on D+1"
+        );
+
+        // 2. Missing SSM marker: config/base.toml [[trading.nse_holidays]] still blocks wake.
+        let fx_cal = Fixture::new();
+        fx_cal.script("date", AP_DATE);
+        fx_cal.script("aws", AP_AWS);
+        fs::create_dir_all(fx_cal.0.join("config")).unwrap();
+        fs::write(
+            fx_cal.0.join("config/base.toml"),
+            "[[trading.nse_holidays]]\ndate = \"2026-10-02\"\n",
+        )
+        .unwrap();
+        let out_cal = fx_cal
+            .command(&harness)
+            .env("STATE", "stopped")
+            .env("UTC_H", utc_h)
+            .env("UTC_M", utc_m)
+            .env("UTC_DOW", "5")
+            .env("UTC_MONTH", "2026-10")
+            .env("IST_DATE", "2026-10-03")
+            .env("IST_HHMM", ist_hhmm)
+            .env("SESSION_DAY", "2026-10-02")
+            .output()
+            .unwrap();
+        let stdout_cal = String::from_utf8_lossy(&out_cal.stdout);
+        assert!(out_cal.status.success(), "{ist_hhmm}: {out_cal:?}");
+        assert!(
+            stdout_cal.contains("2026-10-02 is an NSE holiday"),
+            "{ist_hhmm}: {stdout_cal}"
+        );
+        assert!(
+            fx_cal.text("started").is_empty(),
+            "calendar holiday must prevent wake at {ist_hhmm} IST on D+1"
+        );
+
+        // 3. Missing SSM marker AND unreadable config/base.toml: fails closed at 00:05..00:30 IST.
+        let fx_unreadable = Fixture::new();
+        fx_unreadable.script("date", AP_DATE);
+        fx_unreadable.script("aws", AP_AWS);
+        let out_unreadable = fx_unreadable
+            .command(&harness)
+            .env("STATE", "stopped")
+            .env("UTC_H", utc_h)
+            .env("UTC_M", utc_m)
+            .env("UTC_DOW", "5")
+            .env("UTC_MONTH", "2026-10")
+            .env("IST_DATE", "2026-10-03")
+            .env("IST_HHMM", ist_hhmm)
+            .env("SESSION_DAY", "2026-10-02")
+            .output()
+            .unwrap();
+        let stdout_unreadable = String::from_utf8_lossy(&out_unreadable.stdout);
+        assert!(
+            out_unreadable.status.success(),
+            "{ist_hhmm}: {out_unreadable:?}"
+        );
+        assert!(
+            stdout_unreadable.contains("unreadable — not starting"),
+            "{ist_hhmm}: {stdout_unreadable}"
+        );
+        assert!(
+            fx_unreadable.text("started").is_empty(),
+            "unreadable calendar must fail closed at {ist_hhmm} IST on D+1"
+        );
+    }
+
+    // 4. STATE="stopping" at 00:15 IST on D+1 after holiday D is expected (OK, no ISSUE).
+    let fx_stopping = Fixture::new();
+    fx_stopping.script("date", AP_DATE);
+    fx_stopping.script("aws", AP_AWS);
+    fs::create_dir_all(fx_stopping.0.join("config")).unwrap();
+    fs::write(
+        fx_stopping.0.join("config/base.toml"),
+        "[[trading.nse_holidays]]\ndate = \"2026-10-02\"\n",
+    )
+    .unwrap();
+    let out_stopping = fx_stopping
+        .command(&harness)
+        .env("STATE", "stopping")
+        .env("UTC_H", "18")
+        .env("UTC_M", "45")
+        .env("UTC_DOW", "5")
+        .env("UTC_MONTH", "2026-10")
+        .env("IST_DATE", "2026-10-03")
+        .env("IST_HHMM", "0015")
+        .env("SESSION_DAY", "2026-10-02")
+        .output()
+        .unwrap();
+    let stdout_stopping = String::from_utf8_lossy(&out_stopping.stdout);
+    assert!(out_stopping.status.success(), "{out_stopping:?}");
+    assert!(
+        stdout_stopping.contains("OK EC2 instance stopping (expected"),
+        "{stdout_stopping}"
+    );
+    assert!(!stdout_stopping.contains("ISSUE"), "{stdout_stopping}");
+
+    // 5. Normal trading Friday 2026-10-09 past midnight (Sat 2026-10-10 00:15 IST):
+    //    box started at 08:30 IST (03:00:05 UTC) on 2026-10-09 and died -> autopilot
+    //    restarts it AND recognises it started today (never misblames EventBridge).
+    let fx_normal = Fixture::new();
+    fx_normal.script("date", AP_DATE);
+    fx_normal.script("aws", AP_AWS);
+    fs::create_dir_all(fx_normal.0.join("config")).unwrap();
+    fs::write(
+        fx_normal.0.join("config/base.toml"),
+        "[[trading.nse_holidays]]\ndate = \"2026-10-02\"\n",
+    )
+    .unwrap();
+    let out_normal = fx_normal
+        .command(&harness)
+        .env("STATE", "stopped")
+        .env("UTC_H", "18")
+        .env("UTC_M", "45")
+        .env("UTC_DOW", "5")
+        .env("UTC_MONTH", "2026-10")
+        .env("IST_DATE", "2026-10-10")
+        .env("IST_HHMM", "0015")
+        .env("SESSION_DAY", "2026-10-09")
+        .env("LAUNCHED", "2026-10-09T03:00:05+00:00")
+        .output()
+        .unwrap();
+    let stdout_normal = String::from_utf8_lossy(&out_normal.stdout);
+    assert!(out_normal.status.success(), "{out_normal:?}");
+    assert!(
+        stdout_normal.contains("EC2 instance started today at 08:30 IST"),
+        "{stdout_normal}"
+    );
+    assert!(!stdout_normal.contains("BLAMED"), "{stdout_normal}");
+    assert!(
+        !fx_normal.text("started").is_empty(),
+        "normal trading night at 00:15 IST must still heal a stopped box"
+    );
+}
+
+/// RT4-#5 (2026-12-27): `.github/workflows/deploy-aws.yml` must honour holiday
+/// rollover across midnight IST (`00:05..00:30` IST on `D+1` after holiday `D`):
+///   1. `Ensure instance running` refuses to start a holiday-stopped box when
+///      `HSTOP = D` and `date -u -d '-3 hours' +%F = D` (even though `TZ=IST date +%F = D+1`).
+///   2. `Stop the box this run self-started` stops the box on holiday `D` (daytime
+///      or `00:05..00:30` IST on `D+1`, via `HSTOP` or `config/base.toml`), while still
+///      leaving a normal trading night and a Muhurat session running.
+#[test]
+fn test_regression_wave47_deploy_workflow_respects_holiday_rollover_past_midnight_ist() {
+    let wf = workflow();
+    let ensure_script = step_run(
+        &wf,
+        "- name: Ensure instance running (self-start + wait for SSM online)",
+    );
+
+    // Part A: Ensure instance running at 00:05, 00:15, 00:30 IST on Tue D+1 (2026-11-03)
+    // after Mon holiday D (2026-11-02) with HSTOP=2026-11-02 must skip green, 0 starts.
+    for origin in ["push", "automatic_retry", "workflow_dispatch"] {
+        for hhmm in ["0005", "0015", "0030"] {
+            let fx = Fixture::new();
+            let out = fx
+                .command(&ensure_script)
+                .env("DEPLOY_ORIGIN", origin)
+                .env("BUDGET_MODE", "absent")
+                .env("HOLIDAY_MODE", "current") // 2026-11-02
+                .env("INITIAL_CLOCK", format!("2 {hhmm}"))
+                .env("IST_DATE", "2026-11-03")
+                .env("SESSION_DAY", "2026-11-02")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{origin} {hhmm}: {out:?}");
+            assert_eq!(
+                fx.text("environment"),
+                "DEPLOY_SKIP_REASON=holiday_stop\n",
+                "{origin} {hhmm}: {out:?}"
+            );
+            assert_eq!(
+                fx.text("calls").matches("ec2 start-instances").count(),
+                0,
+                "{origin} {hhmm}: must never start a holiday-stopped box past midnight IST"
+            );
+        }
+    }
+
+    // Part B: Stop the box this run self-started respects holiday rollover & Muhurat.
+    const SELF_STOP_AWS: &str = r#"
+case "$1 $2" in
+  'ssm get-parameter')
+    case "$*" in
+      *'/tickvault/prod/drain-hold '*) f=hold;;
+      *'/tickvault/prod/keep-alive-until '*) f=keep;;
+      *'/tickvault/prod/holiday-stop-date '*) f=hstop;;
+      *) exit 97;;
+    esac
+    [ -s "$FIXTURE/$f" ] || { echo ParameterNotFound >&2; exit 254; }
+    cat "$FIXTURE/$f";;
+  'ssm send-command') echo marker;;
+  'ssm wait') :;;
+  'ec2 stop-instances') echo yes > "$FIXTURE/stopped";;
+  *) exit 98;;
+esac
+"#;
+    let stop_script = step_run(
+        &wf,
+        "- name: Stop the box this run self-started (if now outside the up-window)",
+    );
+
+    for (label, dow, hhmm, ist_date, session_day, hstop, calendar, expect_stop) in [
+        (
+            "holiday daytime via HSTOP",
+            "5",
+            "1200",
+            "2026-10-02",
+            "2026-10-02",
+            "2026-10-02",
+            None,
+            true,
+        ),
+        (
+            "holiday post-midnight D+1 via HSTOP",
+            "6",
+            "0015",
+            "2026-10-03",
+            "2026-10-02",
+            "2026-10-02",
+            None,
+            true,
+        ),
+        (
+            "holiday post-midnight D+1 via config/base.toml",
+            "6",
+            "0015",
+            "2026-10-03",
+            "2026-10-02",
+            "",
+            Some("[[trading.nse_holidays]]\ndate = \"2026-10-02\"\n"),
+            true,
+        ),
+        (
+            "normal Friday post-midnight D+1 leaves box running",
+            "6",
+            "0015",
+            "2026-10-10",
+            "2026-10-09",
+            "",
+            Some("[[trading.nse_holidays]]\ndate = \"2026-10-02\"\n"),
+            false,
+        ),
+        (
+            "Muhurat Sunday always leaves box running even if holiday marker present",
+            "7",
+            "1430",
+            "2026-11-08",
+            "2026-11-08",
+            "2026-11-08",
+            Some(
+                "[[trading.nse_holidays]]\ndate = \"2026-11-08\"\n\
+                 [[trading.muhurat_trading_dates]]\ndate = \"2026-11-08\"\n",
+            ),
+            false,
+        ),
+    ] {
+        let fx = Fixture::new();
+        fx.script("aws", SELF_STOP_AWS);
+        if !hstop.is_empty() {
+            fs::write(fx.0.join("hstop"), hstop).unwrap();
+        }
+        if let Some(cal) = calendar {
+            fs::create_dir_all(fx.0.join("config")).unwrap();
+            fs::write(fx.0.join("config/base.toml"), cal).unwrap();
+        }
+        let out = fx
+            .command(&stop_script)
+            .env("IST_DOW", dow)
+            .env("IST_HHMM", hhmm)
+            .env("IST_DATE", ist_date)
+            .env("SESSION_DAY", session_day)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{label}: {out:?}");
+        assert_eq!(
+            !fx.text("stopped").is_empty(),
+            expect_stop,
+            "{label}: {out:?}"
+        );
+    }
 }

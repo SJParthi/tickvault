@@ -950,11 +950,17 @@ pub const CSV_SEGMENT_EQUITY: &str = "E";
 /// CSV segment value for derivatives.
 pub const CSV_SEGMENT_DERIVATIVE: &str = "D";
 
+/// CSV segment value for commodities (MCX).
+pub const CSV_SEGMENT_COMMODITY: &str = "M";
+
 /// CSV exchange value for NSE.
 pub const CSV_EXCHANGE_NSE: &str = "NSE";
 
 /// CSV exchange value for BSE.
 pub const CSV_EXCHANGE_BSE: &str = "BSE";
+
+/// CSV exchange value for MCX.
+pub const CSV_EXCHANGE_MCX: &str = "MCX";
 
 /// CSV series value for equity stocks.
 pub const CSV_SERIES_EQUITY: &str = "EQ";
@@ -971,6 +977,12 @@ pub const CSV_INSTRUMENT_OPTIDX: &str = "OPTIDX";
 /// CSV instrument value: stock option.
 pub const CSV_INSTRUMENT_OPTSTK: &str = "OPTSTK";
 
+/// CSV instrument value: commodity future (MCX).
+pub const CSV_INSTRUMENT_FUTCOM: &str = "FUTCOM";
+
+/// CSV instrument value: commodity option on future (MCX).
+pub const CSV_INSTRUMENT_OPTFUT: &str = "OPTFUT";
+
 /// CSV option type value: call.
 pub const CSV_OPTION_TYPE_CALL: &str = "CE";
 
@@ -979,6 +991,67 @@ pub const CSV_OPTION_TYPE_PUT: &str = "PE";
 
 /// Marker substring in symbol names indicating test instruments.
 pub const CSV_TEST_SYMBOL_MARKER: &str = "TEST";
+
+// ---------------------------------------------------------------------------
+// MCX Commodity Universe Allowlists (Wave 47, Quote 71, 2026-12-27)
+// Strictly sorted ascending for O(1) binary_search membership checks.
+// ---------------------------------------------------------------------------
+
+/// Authorized 20 major MCX `FUTCOM` underlying symbols (sorted ascending for
+/// `binary_search`). Energy (5) + Bullion (8) + Base Metals (7) = 20.
+pub const MCX_MAJOR_FUTURE_UNDERLYINGS: [&str; 20] = [
+    "ALUMINI",
+    "ALUMINIUM",
+    "COPPER",
+    "CRUDEOIL",
+    "CRUDEOILM",
+    "GOLD",
+    "GOLDGUINEA",
+    "GOLDM",
+    "GOLDPETAL",
+    "GOLDTEN",
+    "LEAD",
+    "LEADMINI",
+    "NATGASLITE",
+    "NATGASMINI",
+    "NATURALGAS",
+    "SILVER",
+    "SILVERM",
+    "SILVERMIC",
+    "ZINC",
+    "ZINCMINI",
+];
+
+/// Authorized 10 major MCX `OPTFUT` underlying symbols (sorted ascending for
+/// `binary_search`). Current expiry, ATM ±25 anchored on front-month `FUTCOM`.
+pub const MCX_MAJOR_OPTION_UNDERLYINGS: [&str; 10] = [
+    "COPPER",
+    "CRUDEOIL",
+    "CRUDEOILM",
+    "GOLD",
+    "GOLDM",
+    "NATGASMINI",
+    "NATURALGAS",
+    "SILVER",
+    "SILVERM",
+    "ZINC",
+];
+
+/// Returns `true` iff `sym` (exact uppercased underlying symbol) is in
+/// [`MCX_MAJOR_FUTURE_UNDERLYINGS`]. O(log 20) = O(1), zero allocation.
+#[inline]
+#[must_use]
+pub fn is_mcx_major_future_underlying(sym: &str) -> bool {
+    MCX_MAJOR_FUTURE_UNDERLYINGS.binary_search(&sym).is_ok()
+}
+
+/// Returns `true` iff `sym` (exact uppercased underlying symbol) is in
+/// [`MCX_MAJOR_OPTION_UNDERLYINGS`]. O(log 10) = O(1), zero allocation.
+#[inline]
+#[must_use]
+pub fn is_mcx_major_option_underlying(sym: &str) -> bool {
+    MCX_MAJOR_OPTION_UNDERLYINGS.binary_search(&sym).is_ok()
+}
 
 // ---------------------------------------------------------------------------
 // F&O Universe — Display Indices (23 IDX_I security IDs)
@@ -1619,6 +1692,32 @@ pub const POST_MARKET_FETCH_WINDOW_END_SECS_OF_DAY_IST: u32 = 82_800;
 
 /// Seconds in a day (86,400). Used for modulo arithmetic in persist window check.
 pub const SECONDS_PER_DAY: u32 = 86_400;
+
+// ---------------------------------------------------------------------------
+// MCX Choice B Session Window & Scheduled Daily Stop (Wave 47, Quote 71)
+// NSE/BSE `TICK_PERSIST_START_SECS_OF_DAY_IST` (09:00) and
+// `TICK_PERSIST_END_SECS_OF_DAY_IST` (15:45) remain 100% unchanged above.
+// ---------------------------------------------------------------------------
+
+/// MCX regular session open (09:00:00 IST = 32,400 s). Matches `TICK_PERSIST_START_SECS_OF_DAY_IST`.
+pub const MCX_OPEN_SECS_OF_DAY_IST: u32 = 9 * 3_600;
+
+/// MCX session close during US Daylight Saving Time (2nd Sunday of March
+/// inclusive through 1st Sunday of November exclusive): 23:30:00 IST (84,600 s).
+pub const MCX_CLOSE_SUMMER_SECS_OF_DAY_IST: u32 = 23 * 3_600 + 30 * 60;
+
+/// MCX session close during US Standard Time (winter): 23:55:00 IST (86,100 s).
+pub const MCX_CLOSE_WINTER_SECS_OF_DAY_IST: u32 = 23 * 3_600 + 55 * 60;
+
+/// Arrival grace added to MCX session close for persistence (`240 s = 4 min`).
+/// `MCX_CLOSE_WINTER_SECS_OF_DAY_IST + MCX_ARRIVAL_GRACE_SECS = 86_340 < 86_400`,
+/// keeping the MCX persist window strictly within the same IST calendar day.
+pub const MCX_ARRIVAL_GRACE_SECS: u32 = 240;
+
+/// Choice B scheduled weekday EC2 stop expressed as session-extended IST
+/// seconds since the trading day's midnight: 00:35:00 IST next calendar day
+/// (`24 * 3_600 + 35 * 60 = 88_500 s`).
+pub const SCHEDULED_DAILY_STOP_SESSION_SECS_IST: u32 = 24 * 3_600 + 35 * 60;
 
 /// Phase 0 Item 20 — seconds-of-day (IST) at which the orphan-position
 /// watchdog fires: 15:40:00 = 15 × 3600 + 40 × 60 = 56_400. The 5-minute
@@ -2895,6 +2994,34 @@ const _: () = assert!(
     MUHURAT_PERSIST_END_SECS_OF_DAY_IST + ARRIVAL_GRACE_TAIL_SECS < SECONDS_PER_DAY,
     "the Muhurat window's arrival tail must not cross midnight, which would \
      wrap the seconds-of-day arithmetic into the next morning"
+);
+
+// Wave 47 Choice B: MCX session timing and daily stop compile-time invariants.
+const _: () = assert!(
+    MCX_OPEN_SECS_OF_DAY_IST == TICK_PERSIST_START_SECS_OF_DAY_IST,
+    "MCX_OPEN_SECS_OF_DAY_IST must equal TICK_PERSIST_START_SECS_OF_DAY_IST (09:00 IST)"
+);
+const _: () = assert!(
+    MCX_CLOSE_SUMMER_SECS_OF_DAY_IST == 84_600,
+    "MCX summer close must equal 23:30 IST (84_600)"
+);
+const _: () = assert!(
+    MCX_CLOSE_WINTER_SECS_OF_DAY_IST == 86_100,
+    "MCX winter close must equal 23:55 IST (86_100)"
+);
+const _: () = assert!(
+    MCX_OPEN_SECS_OF_DAY_IST < MCX_CLOSE_SUMMER_SECS_OF_DAY_IST
+        && MCX_CLOSE_SUMMER_SECS_OF_DAY_IST < MCX_CLOSE_WINTER_SECS_OF_DAY_IST,
+    "MCX open < summer close < winter close"
+);
+const _: () = assert!(
+    MCX_CLOSE_WINTER_SECS_OF_DAY_IST + MCX_ARRIVAL_GRACE_SECS < SECONDS_PER_DAY,
+    "MCX winter close plus arrival grace (86_100 + 240 = 86_340) must stay strictly before midnight"
+);
+const _: () = assert!(
+    SCHEDULED_DAILY_STOP_SESSION_SECS_IST == 88_500
+        && SCHEDULED_DAILY_STOP_SESSION_SECS_IST > SECONDS_PER_DAY,
+    "Choice B scheduled daily stop must be 00:35 IST next day (88_500 s since trading-day midnight)"
 );
 
 // CCL-06: Muhurat persist window — start < end, both within a day, values match
@@ -4632,6 +4759,103 @@ mod tests {
             TOKEN_SWEEP_STALENESS_THRESHOLD_SECS,
             14_400 + 2 * DHAN_REST_STACK_TOKEN_SWEEP_INTERVAL_SECS as i64
         );
+    }
+
+    #[test]
+    fn test_is_mcx_major_future_underlying() {
+        assert_eq!(MCX_MAJOR_FUTURE_UNDERLYINGS.len(), 20);
+        // Must be strictly sorted ascending so binary_search is sound for every entry.
+        assert!(
+            MCX_MAJOR_FUTURE_UNDERLYINGS.windows(2).all(|w| w[0] < w[1]),
+            "MCX_MAJOR_FUTURE_UNDERLYINGS must be strictly sorted ascending"
+        );
+        for sym in MCX_MAJOR_FUTURE_UNDERLYINGS {
+            assert!(
+                is_mcx_major_future_underlying(sym),
+                "{sym} must be recognized as MCX major future underlying"
+            );
+        }
+        for rejected in [
+            "",
+            "gold",
+            " GOLD ",
+            "CARDAMOM",
+            "COTTON",
+            "MENTHAOIL",
+            "NICKEL",
+            "MCXBULLDEX",
+            "NIFTY",
+            "SENSEX",
+            "USDINR",
+        ] {
+            assert!(
+                !is_mcx_major_future_underlying(rejected),
+                "{rejected:?} must not be accepted as MCX major future underlying"
+            );
+        }
+    }
+
+    #[test]
+    fn test_is_mcx_major_option_underlying() {
+        assert_eq!(MCX_MAJOR_OPTION_UNDERLYINGS.len(), 10);
+        assert!(
+            MCX_MAJOR_OPTION_UNDERLYINGS.windows(2).all(|w| w[0] < w[1]),
+            "MCX_MAJOR_OPTION_UNDERLYINGS must be strictly sorted ascending"
+        );
+        for sym in MCX_MAJOR_OPTION_UNDERLYINGS {
+            assert!(
+                is_mcx_major_option_underlying(sym),
+                "{sym} must be recognized as MCX major option underlying"
+            );
+            assert!(
+                is_mcx_major_future_underlying(sym),
+                "every MCX major option underlying ({sym}) must also be a major future underlying"
+            );
+        }
+        for rejected in [
+            "",
+            "crudeoil",
+            "ALUMINIUM",
+            "ALUMINI",
+            "GOLDGUINEA",
+            "GOLDPETAL",
+            "GOLDTEN",
+            "LEAD",
+            "LEADMINI",
+            "NATGASLITE",
+            "SILVERMIC",
+            "ZINCMINI",
+            "NIFTY",
+        ] {
+            assert!(
+                !is_mcx_major_option_underlying(rejected),
+                "{rejected:?} must not be accepted as MCX major option underlying"
+            );
+        }
+    }
+
+    #[test]
+    fn test_mcx_choice_b_session_and_csv_constants_pinned() {
+        // Pin exact literal values (kills arithmetic operator mutants).
+        assert_eq!(EXCHANGE_SEGMENT_MCX_COMM, 5);
+        assert_eq!(CSV_EXCHANGE_MCX, "MCX");
+        assert_eq!(CSV_SEGMENT_COMMODITY, "M");
+        assert_eq!(CSV_INSTRUMENT_FUTCOM, "FUTCOM");
+        assert_eq!(CSV_INSTRUMENT_OPTFUT, "OPTFUT");
+        assert_eq!(MCX_OPEN_SECS_OF_DAY_IST, 32_400);
+        assert_eq!(MCX_OPEN_SECS_OF_DAY_IST, TICK_PERSIST_START_SECS_OF_DAY_IST);
+        assert_eq!(MCX_CLOSE_SUMMER_SECS_OF_DAY_IST, 84_600);
+        assert_eq!(MCX_CLOSE_WINTER_SECS_OF_DAY_IST, 86_100);
+        assert_eq!(MCX_ARRIVAL_GRACE_SECS, 240);
+        assert_eq!(
+            MCX_CLOSE_WINTER_SECS_OF_DAY_IST + MCX_ARRIVAL_GRACE_SECS,
+            86_340
+        );
+        assert!(MCX_CLOSE_WINTER_SECS_OF_DAY_IST + MCX_ARRIVAL_GRACE_SECS < SECONDS_PER_DAY);
+        assert_eq!(SCHEDULED_DAILY_STOP_SESSION_SECS_IST, 88_500);
+        // NSE/BSE persist window constants must stay completely unchanged.
+        assert_eq!(TICK_PERSIST_START_SECS_OF_DAY_IST, 32_400);
+        assert_eq!(TICK_PERSIST_END_SECS_OF_DAY_IST, 56_700);
     }
 }
 

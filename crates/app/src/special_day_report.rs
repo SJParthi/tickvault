@@ -157,6 +157,9 @@ pub fn kind_counts_sql(day: NaiveDate) -> String {
          when segment in ('NSE_FNO', 'BSE_FNO') and contract like '%-FUT' then 'stock_futures' \
          when segment in ('NSE_FNO', 'BSE_FNO') and ({index_names}) then 'index_options' \
          when segment in ('NSE_FNO', 'BSE_FNO') then 'stock_options' \
+         when segment = 'MCX_COMM' and contract is null then '{KIND_UNNAMED_OPTIONS}' \
+         when segment = 'MCX_COMM' and contract like '%-FUT' then 'commodity_futures' \
+         when segment = 'MCX_COMM' then 'commodity_options' \
          else 'other' end kind \
          from {} where ts in '{}' and feed = '{}') group by kind",
         TfIndex::M1.table_name(),
@@ -576,6 +579,69 @@ mod tests {
         assert_eq!(
             compare_kinds(&today, &before),
             DayLook::Missing(vec!["stock_futures".to_owned()])
+        );
+    }
+
+    #[test]
+    fn test_kind_counts_sql_classifies_mcx_commodity_futures_options_and_unnamed() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 24).expect("date");
+        let sql = kind_counts_sql(day);
+        let stock_options = "when segment in ('NSE_FNO', 'BSE_FNO') then 'stock_options'";
+        let mcx_unnamed =
+            format!("when segment = 'MCX_COMM' and contract is null then '{KIND_UNNAMED_OPTIONS}'");
+        let mcx_fut =
+            "when segment = 'MCX_COMM' and contract like '%-FUT' then 'commodity_futures'";
+        let mcx_opt = "when segment = 'MCX_COMM' then 'commodity_options'";
+        let other = "else 'other' end kind";
+
+        let pos_stk_opt = sql.find(stock_options).expect("stock_options arm");
+        let pos_mcx_unnamed = sql.find(&mcx_unnamed).expect("mcx unnamed arm");
+        let pos_mcx_fut = sql.find(mcx_fut).expect("commodity_futures arm");
+        let pos_mcx_opt = sql.find(mcx_opt).expect("commodity_options arm");
+        let pos_other = sql.find(other).expect("else other arm");
+
+        assert!(pos_stk_opt < pos_mcx_unnamed);
+        assert!(pos_mcx_unnamed < pos_mcx_fut);
+        assert!(pos_mcx_fut < pos_mcx_opt);
+        assert!(pos_mcx_opt < pos_other);
+
+        let before = counts(&[
+            ("index_spot", 3),
+            ("stock_spot", 210),
+            ("index_futures", 18),
+            ("stock_futures", 600),
+            ("index_options", 400),
+            ("stock_options", 19_000),
+            ("commodity_futures", 100),
+            ("commodity_options", 1_000),
+        ]);
+        let missing_mcx_opt = counts(&[
+            ("index_spot", 3),
+            ("stock_spot", 210),
+            ("index_futures", 18),
+            ("stock_futures", 600),
+            ("index_options", 400),
+            ("stock_options", 19_000),
+            ("commodity_futures", 100),
+            (KIND_UNNAMED_OPTIONS, 25),
+        ]);
+        assert_eq!(
+            compare_kinds(&missing_mcx_opt, &before),
+            DayLook::Missing(vec!["commodity_options".to_owned()]),
+            "unnamed MCX rows must never mask a commodity_options outage"
+        );
+        let missing_mcx_fut = counts(&[
+            ("index_spot", 3),
+            ("stock_spot", 210),
+            ("index_futures", 18),
+            ("stock_futures", 600),
+            ("index_options", 400),
+            ("stock_options", 19_000),
+            ("commodity_options", 1_000),
+        ]);
+        assert_eq!(
+            compare_kinds(&missing_mcx_fut, &before),
+            DayLook::Missing(vec!["commodity_futures".to_owned()])
         );
     }
 
