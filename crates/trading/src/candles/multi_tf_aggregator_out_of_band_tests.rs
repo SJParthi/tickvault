@@ -807,3 +807,52 @@ fn test_wave47_mcx_winter_midnight_arrival_grace_folds_into_day_d() {
     mcx_old.security_id = 500_304;
     assert!(push(&mut agg, &mcx_old).stale_trading_day);
 }
+
+#[test]
+fn test_catch_up_seal_slots_for_segments_boundary_and_zero_cutoff() {
+    let day = wave47_ist_day_base(2026, 12, 15);
+    let mut agg = MultiTfAggregator::new(FeedStrategy::DEFAULT);
+    // Empty aggregator: zero/max cutoffs and out-of-range start_slot are no-ops.
+    assert_eq!(
+        agg.catch_up_seal_slots_for_segments(0, 0, 0, usize::MAX, ignore_seal),
+        (0, 0)
+    );
+    assert_eq!(
+        agg.catch_up_seal_slots_for_segments(u32::MAX, u32::MAX, 10, 0, ignore_seal),
+        (0, 0)
+    );
+
+    let mcx_ts = day + 16 * 3_600 + 40 * 60 + 10; // M1 bucket [16:40:00, 16:41:00)
+    let mcx = tick(500_401, EXCHANGE_SEGMENT_MCX_COMM, mcx_ts, 75_100.0, 100);
+    assert!(
+        agg.consume_tick(Feed::Dhan, &mcx, None, ignore_seal)
+            .folded()
+    );
+    // Zero cutoffs emit nothing and advance cursor cleanly across all slots.
+    assert_eq!(
+        agg.catch_up_seal_slots_for_segments(0, 0, 0, usize::MAX, ignore_seal),
+        (0, agg.len())
+    );
+    // Exact boundary: bucket_end - 1 keeps M1 open; bucket_end seals M1.
+    let m1_end = day + 16 * 3_600 + 41 * 60;
+    let mut emitted_tfs = Vec::new();
+    let (before_cnt, _) =
+        agg.catch_up_seal_slots_for_segments(0, m1_end - 1, 0, usize::MAX, |_, _, _, tf, _| {
+            emitted_tfs.push(tf)
+        });
+    assert!(!emitted_tfs.contains(&TfIndex::M1));
+    let _ = before_cnt;
+    emitted_tfs.clear();
+    let (at_cnt, next) =
+        agg.catch_up_seal_slots_for_segments(0, m1_end, 0, usize::MAX, |_, _, _, tf, _| {
+            emitted_tfs.push(tf);
+        });
+    assert_eq!(next, agg.len());
+    assert!(at_cnt > 0 && emitted_tfs.contains(&TfIndex::M1));
+    // u32::MAX cutoff seals all remaining higher timeframes cleanly without overflow.
+    let (tail_cnt, tail_next) =
+        agg.catch_up_seal_slots_for_segments(u32::MAX, u32::MAX, 0, usize::MAX, ignore_seal);
+    assert_eq!(tail_next, agg.len());
+    assert!(tail_cnt > 0);
+    assert_eq!(agg.force_seal_all(ignore_seal), 0);
+}
