@@ -496,6 +496,14 @@ async fn test_ws_audit_consumer_spawn_ws_event_audit_consumer_refused_flush_keep
     };
     let flush_errors_before = flush_errors(metrics_handle);
     let kept_before = flushes_kept(metrics_handle);
+    let spill_dir = AuditSpillTable::WsEventAudit.default_dir();
+    // Snapshot pre-existing spill files left by earlier tests in this binary
+    // (notably `stalled_writer`, which overflows ~176+ files under TSan's
+    // `--test-threads=1`). Scanning those unrelated files on every poll under
+    // 15x TSan overhead can consume the entire 5 s retry backoff before 9_003
+    // is sent (#2421).
+    let preexisting: std::collections::HashSet<std::path::PathBuf> =
+        list_spill_files(&spill_dir).into_iter().collect();
     let (port, seen) = start_stub(WriteMode::Refuse).await;
     let tx = spawn_ws_event_audit_consumer(cfg_for(port));
     let order_row = |kind, index| {
@@ -510,11 +518,43 @@ async fn test_ws_audit_consumer_spawn_ws_event_audit_consumer_refused_flush_keep
         tx.send(order_row(kind, index)).await.expect("send");
     }
 
+    // Wait in RAM until the first refused write reaches our stub so we do zero
+    // disk scans while the 10 startup DDL GETs and initial POST are in flight.
+    let first_refused = wait_until(Duration::from_secs(20), || {
+        !writes_containing(&seen, "connection_index=9001i").is_empty()
+    })
+    .await;
+    assert!(first_refused, "first refused batch reached stub: {seen:?}");
+
     // 2026-12-24: a refused flush puts the rows on disk, where a crash cannot
-    // lose them; they were kept in memory only.
-    let on_disk = |index: i64| rows_on_disk(&format!("connection_index={index}i")).len();
+    // lose them; they were kept in memory only. Single-pass scan over only the
+    // new files created by this test (no per-line String allocation).
+    let on_disk_counts = |indices: &[i64]| -> Vec<usize> {
+        let mut counts = vec![0usize; indices.len()];
+        let markers: Vec<String> = indices
+            .iter()
+            .map(|index| format!("connection_index={index}i"))
+            .collect();
+        for path in list_spill_files(&spill_dir) {
+            if preexisting.contains(&path) {
+                continue;
+            }
+            let Ok(body) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            for line in body.lines() {
+                for (slot, marker) in counts.iter_mut().zip(&markers) {
+                    if line.contains(marker) {
+                        *slot += 1;
+                    }
+                }
+            }
+        }
+        counts
+    };
+    let on_disk = |index: i64| on_disk_counts(&[index])[0];
     let kept = wait_until(Duration::from_secs(20), || {
-        on_disk(9_001) == 1 && on_disk(9_002) == 1
+        on_disk_counts(&[9_001, 9_002]) == [1, 1]
     })
     .await;
     assert!(kept, "both refused rows are on disk, once each: {seen:?}");
@@ -551,9 +591,10 @@ async fn test_ws_audit_consumer_spawn_ws_event_audit_consumer_refused_flush_keep
         wait_until(Duration::from_secs(15), || on_disk(9_004) == 1).await,
         "the refused row is on disk"
     );
-    for index in [9_001, 9_002, 9_003, 9_004] {
+    let final_counts = on_disk_counts(&[9_001, 9_002, 9_003, 9_004]);
+    for (index, disk_count) in [9_001, 9_002, 9_003, 9_004].into_iter().zip(final_counts) {
         let marker = format!("connection_index={index}i");
-        assert_eq!(on_disk(index), 1, "row {index} is saved exactly once");
+        assert_eq!(disk_count, 1, "row {index} is saved exactly once");
         let posts = seen
             .lock()
             .expect("log")
