@@ -832,7 +832,13 @@ fn reconcile_window_ok_for_session(
     if calendar.own_session_secs(date).is_some() {
         return in_special;
     }
-    let in_regular = calendar.is_trading_day(date) && reconcile_window_ok(secs_of_day);
+    let mcx_end_with_tail = tickvault_common::session_window::mcx_close_secs_of_day_ist(date)
+        .saturating_add(5 * 60)
+        .min(SECONDS_PER_DAY);
+    let regular_end = RECONCILE_WINDOW_END_SECS_OF_DAY_IST.max(mcx_end_with_tail);
+    let in_regular = calendar.is_trading_day(date)
+        && (reconcile_window_ok(secs_of_day)
+            || (RECONCILE_WINDOW_END_SECS_OF_DAY_IST..regular_end).contains(&secs_of_day));
     in_regular || in_special
 }
 
@@ -968,14 +974,41 @@ fn reset_epoch(secs_of_day: u32, today: i64) -> i64 {
 /// Muhurat session end, mirroring the regular 15:30 -> 16:00 gap).
 const MUHURAT_DAILY_RESET_MARGIN_SECS: u32 = 30 * 60;
 
-/// Wave-12: returns the IST seconds-of-day when the daily reset should fire for
-/// `date`. On an ordinary day this is [`DAILY_RESET_SECS_OF_DAY_IST`] (16:00 IST).
-/// On a configured Diwali Muhurat trading day, defers the reset until
-/// `muhurat_end + 30m` (clamped at 86,400 so it rolls cleanly after midnight if
-/// session end is unpublished), preventing a 16:00 reset from wiping live
-/// Muhurat positions or daily-loss latches. O(1).
+/// Wave-12 + Wave-48: returns the IST seconds-of-day when the daily reset
+/// should fire for `date`.
+///
+/// - On a regular trading day (without `own_session_secs`), defers past MCX
+///   persist end (`mcx_persist_end_secs_of_day_ist(date) + 60`, clamped to
+///   `SECONDS_PER_DAY`: `23:35` summer = `84_900`, `00:00` winter = `86_400`)
+///   so a 16:00 reset never wipes live evening MCX positions or daily-loss
+///   latches.
+/// - On a replacing special session (`own_session_secs`) or weekend/holiday
+///   Diwali Muhurat trading day, defers to `session_end + 30m` (clamped to
+///   `[16:00, 86_400]`; `86_400` if Muhurat times are unpublished).
+/// - On a closed weekend/holiday without Muhurat, returns
+///   [`DAILY_RESET_SECS_OF_DAY_IST`] (16:00 IST). O(1).
 #[must_use]
 pub fn daily_reset_secs_for_date(calendar: &TradingCalendar, date: chrono::NaiveDate) -> u32 {
+    if let Some((_start, end)) = calendar.own_session_secs(date) {
+        return end
+            .saturating_add(MUHURAT_DAILY_RESET_MARGIN_SECS)
+            .clamp(DAILY_RESET_SECS_OF_DAY_IST, SECONDS_PER_DAY);
+    }
+    if calendar.is_trading_day(date) {
+        let mcx_reset = tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date)
+            .saturating_add(60)
+            .min(SECONDS_PER_DAY);
+        if calendar.is_muhurat_trading_day(date) {
+            return match calendar.muhurat_session_secs(date) {
+                Some((_start, end)) => end
+                    .saturating_add(MUHURAT_DAILY_RESET_MARGIN_SECS)
+                    .max(mcx_reset)
+                    .clamp(DAILY_RESET_SECS_OF_DAY_IST, SECONDS_PER_DAY),
+                None => SECONDS_PER_DAY,
+            };
+        }
+        return DAILY_RESET_SECS_OF_DAY_IST.max(mcx_reset);
+    }
     if !calendar.is_muhurat_trading_day(date) {
         return DAILY_RESET_SECS_OF_DAY_IST;
     }
@@ -1021,6 +1054,7 @@ fn segment_code_to_chars(segment_code: u8) -> (&'static str, &'static str) {
         Some(Seg::NseEquity) => ("NSE", "E"),
         Some(Seg::BseEquity) => ("BSE", "E"),
         Some(Seg::IdxI) => ("NSE", "I"),
+        Some(Seg::McxComm) => ("MCX", "M"),
         _ => ("", ""),
     }
 }
@@ -5462,6 +5496,7 @@ mod tests {
             Seg::NseEquity,
             Seg::BseEquity,
             Seg::IdxI,
+            Seg::McxComm,
         ] {
             let (ex, sg) = segment_code_to_chars(seg.binary_code());
             let parsed = tickvault_trading::oms::parse_segment_chars(ex, sg)
@@ -7311,13 +7346,13 @@ mod tests {
 
         // 1. Dual-session Thursday (regular + evening Muhurat): BOTH sessions active!
         for (h, mi, expect_price, expect_rec) in [
-            (10, 0, true, true),    // regular session morning
-            (15, 29, true, true),   // regular session just before close
-            (15, 32, false, true),  // regular 5-min reconcile tail
-            (16, 30, false, false), // gap between regular & evening Muhurat
-            (18, 30, true, true),   // inside evening Muhurat
-            (19, 17, false, true),  // evening Muhurat 5-min reconcile tail
-            (19, 25, false, false), // after evening Muhurat tail
+            (10, 0, true, true),   // regular session morning
+            (15, 29, true, true),  // regular session just before close
+            (15, 32, false, true), // regular 5-min reconcile tail + live MCX
+            (16, 30, false, true), // between NSE & Muhurat, still inside live MCX
+            (18, 30, true, true),  // inside evening Muhurat + live MCX
+            (19, 17, false, true), // evening Muhurat 5-min tail + live MCX
+            (19, 25, false, true), // after evening Muhurat tail, still inside live MCX
         ] {
             let (utc, sod) = at(2026, 11, 19, h, mi);
             assert_eq!(

@@ -45,10 +45,10 @@ use tickvault_storage::disk_health_watcher::{
 use tickvault_storage::disk_pressure::{
     GatedStallTracker, PRESSURE_EMERGENCY_USED_PCT, PressureAction, PressureGateReason,
     PressureProbe, PressureSessionDay, PressureState, ProbeHealth, ProbeHealthTransition,
-    REGULAR_SESSION_GATE, apply_action, decide_pressure_action, hours_to_stop,
-    in_session_rerun_skippable, lift_rearm_limit, note_episode_level, pressure_hot_days,
-    pressure_pass_limits, projected_session_limits, projected_short, rearm_window_key,
-    refresh_rearm_budget, thresholds_are_sane, used_pct_from,
+    apply_action, decide_pressure_action, hours_to_stop, in_session_rerun_skippable,
+    lift_rearm_limit, note_episode_level, pressure_hot_days, pressure_pass_limits,
+    projected_session_limits, projected_short, rearm_window_key, refresh_rearm_budget,
+    thresholds_are_sane, used_pct_from,
 };
 
 /// PR AA step 4: the latest the box stays up after the stop (the drain
@@ -86,18 +86,18 @@ pub fn pressure_gate_on(calendar: &TradingCalendar, date: chrono::NaiveDate) -> 
         return Some((start.saturating_sub(MUHURAT_GATE_LEAD_SECS), end));
     }
     if calendar.is_trading_day(date) {
+        let (reg_start, session_end) =
+            tickvault_storage::disk_pressure::regular_session_gate_on(date);
         if calendar.is_muhurat_trading_day(date) {
             return Some(match calendar.muhurat_session_secs(date) {
                 Some((m_start, m_end)) => (
-                    REGULAR_SESSION_GATE
-                        .0
-                        .min(m_start.saturating_sub(MUHURAT_GATE_LEAD_SECS)),
-                    REGULAR_SESSION_GATE.1.max(m_end),
+                    reg_start.min(m_start.saturating_sub(MUHURAT_GATE_LEAD_SECS)),
+                    session_end.max(m_end),
                 ),
                 None => (0, 86_400),
             });
         }
-        return Some(REGULAR_SESSION_GATE);
+        return Some((reg_start, session_end));
     }
     if !calendar.is_session_day(date) {
         return None;
@@ -732,9 +732,12 @@ async fn run_disk_pressure_loop(
                 // PR AA review finding 3: marks the depth pass cannot clear
                 // (it stopped at its disk floor) do not hold the leg, and after
                 // `DEPTH_ASIDE_MAX_SKIPPED_POLLS` held polls one pass runs anyway.
+                let (today_ist, now_secs_ist) =
+                    tickvault_storage::partition_archive::daily_export::ist_now();
                 let depth_gate_busy = depth_aside_holds_poll(
                     last_aside_for_depth_only,
-                    u64::from(secs_of_day_ist()),
+                    today_ist,
+                    u64::from(now_secs_ist),
                     tickvault_storage::partition_archive::deferred_depth_marks_waiting(),
                     crate::dhan_feed_stack::deferred_depth_pass::floor_blocked_since_unix()
                         .is_some(),
@@ -1810,9 +1813,16 @@ pub const fn pressure_pass_due(
 /// becoming archivable, so the next poll runs a pass as it did before the
 /// DA-13d gate was replaced. Pure, O(1).
 #[must_use]
-pub(crate) const fn depth_marks_hold_busy(now_secs_ist: u64, marks_waiting: bool) -> bool {
+pub(crate) fn depth_marks_hold_busy(
+    date_ist: chrono::NaiveDate,
+    now_secs_ist: u64,
+    marks_waiting: bool,
+) -> bool {
     marks_waiting
-        && crate::dhan_feed_stack::deferred_depth_pass::in_after_close_window(now_secs_ist)
+        && crate::dhan_feed_stack::deferred_depth_pass::in_after_close_window_installed(
+            date_ist,
+            now_secs_ist,
+        )
 }
 
 /// Held polls in a row after which a pass that stood aside only for depth
@@ -1829,15 +1839,16 @@ const DEPTH_ASIDE_MAX_SKIPPED_POLLS: u32 = 10;
 /// for fewer than [`DEPTH_ASIDE_MAX_SKIPPED_POLLS`] polls in a row. Before the
 /// fix the wait ended only when the marks cleared or at 07:15 IST. Pure, O(1).
 #[must_use]
-const fn depth_aside_holds_poll(
+fn depth_aside_holds_poll(
     last_aside_for_depth_only: bool,
+    date_ist: chrono::NaiveDate,
     now_secs_ist: u64,
     marks_waiting: bool,
     depth_floor_blocked: bool,
     skipped_polls: u32,
 ) -> bool {
     last_aside_for_depth_only
-        && depth_marks_hold_busy(now_secs_ist, marks_waiting)
+        && depth_marks_hold_busy(date_ist, now_secs_ist, marks_waiting)
         && !depth_floor_blocked
         && skipped_polls < DEPTH_ASIDE_MAX_SKIPPED_POLLS
 }
@@ -1962,6 +1973,7 @@ async fn run_one_pass(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tickvault_storage::disk_pressure::REGULAR_SESSION_GATE;
 
     fn test_calendar() -> std::sync::Arc<TradingCalendar> {
         std::sync::Arc::new(
@@ -2016,15 +2028,28 @@ mod tests {
             nse_mock_trading_dates: Vec::new(),
         })
         .expect("calendar");
-        // Friday: regular gate; the next gate is Sunday's Muhurat 17:45.
+        // Friday (winter): regular + MCX gate 08:45..23:59; the next gate is
+        // Sunday's Muhurat 17:45.
+        let friday_date = chrono::NaiveDate::from_ymd_opt(2026, 11, 6).expect("d");
+        let friday_end =
+            tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(friday_date);
         let friday = pressure_session_day(&calendar, ist_unix(2026, 11, 6, 18, 0));
-        assert_eq!(friday.today_gate, Some(REGULAR_SESSION_GATE));
+        assert_eq!(
+            friday.today_gate,
+            Some((REGULAR_SESSION_GATE.0, friday_end))
+        );
         assert_eq!(
             friday.next_gate_start_unix,
             Some(ist_unix(2026, 11, 8, 17, 45))
         );
-        // A Friday-evening pass stops at that gate.
-        let (limits, gate) = pressure_pass_limits(ist_unix(2026, 11, 6, 18, 0), friday, 95);
+        // At 18:00 IST live MCX is still open, so a 95% pass stays in-session.
+        assert_eq!(
+            pressure_pass_limits(ist_unix(2026, 11, 6, 18, 0), friday, 95).1,
+            Some(PressureGateReason::InSessionEmergency)
+        );
+        // After MCX persist end (23:59:30 IST), the pass runs off-session and
+        // stops at Sunday's Muhurat 17:45 gate.
+        let (limits, gate) = pressure_pass_limits(ist_unix(2026, 11, 6, 23, 59) + 30, friday, 95);
         assert_eq!(gate, Some(PressureGateReason::OffSessionDeadline));
         assert_eq!(
             limits.stop_at_unix_secs,
@@ -2429,14 +2454,18 @@ mod tests {
     /// the next poll runs a pass, since newly old hours become archivable.
     #[test]
     fn test_depth_marks_hold_busy_only_after_close_with_marks() {
+        let trading_day = chrono::NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer weekday");
         let in_session = 11 * 3_600;
-        let evening = 18 * 3_600;
+        let mcx_evening = 18 * 3_600;
+        let post_mcx = 23 * 3_600 + 35 * 60;
         let before_dawn = 3 * 3_600;
-        assert!(!depth_marks_hold_busy(in_session, true));
-        assert!(depth_marks_hold_busy(evening, true));
-        assert!(depth_marks_hold_busy(before_dawn, true));
-        assert!(!depth_marks_hold_busy(evening, false));
-        assert!(!depth_marks_hold_busy(before_dawn, false));
+        assert!(!depth_marks_hold_busy(trading_day, in_session, true));
+        // Live MCX evening capture: deferred depth pass is NOT running yet.
+        assert!(!depth_marks_hold_busy(trading_day, mcx_evening, true));
+        assert!(depth_marks_hold_busy(trading_day, post_mcx, true));
+        assert!(depth_marks_hold_busy(trading_day, before_dawn, true));
+        assert!(!depth_marks_hold_busy(trading_day, post_mcx, false));
+        assert!(!depth_marks_hold_busy(trading_day, before_dawn, false));
     }
 
     /// Regression: PR AA review finding 3. After one depth-only stand-aside,
@@ -2447,22 +2476,51 @@ mod tests {
     /// `DEPTH_ASIDE_MAX_SKIPPED_POLLS` held polls.
     #[test]
     fn test_regression_depth_aside_wait_ends_at_floor_block_or_poll_cap() {
-        let at_16_41 = 16 * 3_600 + 41 * 60;
+        let trading_day = chrono::NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer weekday");
+        let post_mcx = 23 * 3_600 + 41 * 60;
         let due = |busy| pressure_pass_due(PressureAction::ContinuePass, true, busy);
         // The depth pass stopped at its floor: the pass runs.
-        assert!(due(depth_aside_holds_poll(true, at_16_41, true, true, 0)));
+        assert!(due(depth_aside_holds_poll(
+            true,
+            trading_day,
+            post_mcx,
+            true,
+            true,
+            0
+        )));
         // The depth pass can progress: the poll is held.
-        assert!(!due(depth_aside_holds_poll(true, at_16_41, true, false, 0)));
+        assert!(!due(depth_aside_holds_poll(
+            true,
+            trading_day,
+            post_mcx,
+            true,
+            false,
+            0
+        )));
         // Not a depth-only stand-aside, or no marks: never held.
-        assert!(due(depth_aside_holds_poll(false, at_16_41, true, false, 0)));
-        assert!(due(depth_aside_holds_poll(true, at_16_41, false, false, 0)));
+        assert!(due(depth_aside_holds_poll(
+            false,
+            trading_day,
+            post_mcx,
+            true,
+            false,
+            0
+        )));
+        assert!(due(depth_aside_holds_poll(
+            true,
+            trading_day,
+            post_mcx,
+            false,
+            false,
+            0
+        )));
 
         // The loop's counter: held polls add one, a pass resets it. With the
         // depth pass never finishing, a pass runs every 11th poll.
         let mut skipped: u32 = 0;
         let mut passes_at = Vec::new();
         for poll in 0..23_u32 {
-            let busy = depth_aside_holds_poll(true, at_16_41, true, false, skipped);
+            let busy = depth_aside_holds_poll(true, trading_day, post_mcx, true, false, skipped);
             if due(busy) {
                 passes_at.push(poll);
                 skipped = 0;
@@ -2500,10 +2558,11 @@ mod tests {
         assert!(!stood_aside_only_for_depth_marks(&dropped));
         // In the loop: a quiesce-busy stand-aside never holds the next poll,
         // even with marks waiting after the close.
-        let evening = 18 * 3_600;
+        let trading_day = chrono::NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer weekday");
+        let post_mcx = 23 * 3_600 + 40 * 60;
         let busy_only = summary(0, 3, 0);
-        let depth_gate_busy =
-            stood_aside_only_for_depth_marks(&busy_only) && depth_marks_hold_busy(evening, true);
+        let depth_gate_busy = stood_aside_only_for_depth_marks(&busy_only)
+            && depth_marks_hold_busy(trading_day, post_mcx, true);
         assert!(pressure_pass_due(
             PressureAction::ContinuePass,
             true,
@@ -3339,11 +3398,14 @@ mod tests {
             pressure_gate_on(&cal, sun_muhurat),
             Some((18 * 3600, 19 * 3600 + 15 * 60))
         );
-        // 4. Weekday trading day + evening Muhurat (2026-11-09 Mon 18:15-19:15) -> union 08:45..19:15.
+        // 4. Weekday trading day + evening Muhurat (2026-11-09 Mon 18:15-19:15)
+        //    -> union with live winter MCX capture 08:45..23:59.
         let mon_muhurat = chrono::NaiveDate::from_ymd_opt(2026, 11, 9).unwrap();
+        let mon_end =
+            tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(mon_muhurat);
         assert_eq!(
             pressure_gate_on(&cal, mon_muhurat),
-            Some((REGULAR_SESSION_GATE.0, 19 * 3600 + 15 * 60))
+            Some((REGULAR_SESSION_GATE.0, mon_end.max(19 * 3600 + 15 * 60)))
         );
     }
 

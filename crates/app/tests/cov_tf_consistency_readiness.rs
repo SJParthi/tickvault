@@ -200,8 +200,13 @@ async fn test_tf_consistency_readiness_wait_floor_at_last_second_of_day_is_insid
     let r = wait_with_floor_at(86_399).await;
     assert_eq!(r.sealed_through_secs_of_day, Some(86_399));
     assert_eq!(r.verdict, Err(TfNotReady::SealsPending));
-    // Second 86,400 is the next day: no floor for the target day.
+    // Second 86,400 is the exact post-MCX close-seal floor for the target day:
+    // barriers must remain enforced (never bypassed as next day).
     let r = wait_with_floor_at(86_400).await;
+    assert_eq!(r.sealed_through_secs_of_day, Some(86_400));
+    assert_eq!(r.verdict, Err(TfNotReady::SealsPending));
+    // Second 86,401 is strictly the next day: no floor for the target day.
+    let r = wait_with_floor_at(86_401).await;
     assert_eq!(r.sealed_through_secs_of_day, None);
     assert_eq!(r.verdict, Ok(()));
 }

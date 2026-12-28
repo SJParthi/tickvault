@@ -115,21 +115,21 @@ pub mod mid_session_exit;
 pub mod close_seal;
 // 2026-11-15 audit (live-5): the WAL replay is paced on a non-trading day.
 mod dialed_centres;
-mod frame_ring_spin;
+pub mod frame_ring_spin;
 mod replay_pace;
-mod topup_slots;
+pub mod topup_slots;
 // 2026-11-17: the 30 s silence arm's per-report tally.
 mod inline_depth_sample;
 mod silence_tally;
 // US1-D (2026-11-24): the 30 s silence scan in idle steps, and its page.
-mod silence_sweep;
+pub mod silence_sweep;
 pub use silence_sweep::{SILENCE_SWEEP_OVERRUN_COUNTER, SILENCE_SWEEP_STEP_SLOTS, SilenceDone};
 // Speed fix 4 (2026-11-17): the per-frame counter tally, its own file.
 mod frame_tally;
 // Scope lock 2026-11-20: the drain's side of the Dhan trade-time correction.
 mod ltt_feed;
 // Noise lock §2.24: the DHAN-FEED-TIME-01 page.
-mod feed_time_page;
+pub mod feed_time_page;
 mod wire_drift;
 mod withheld_bars; // 2026-12-24: the bars a mid-day start held back, logged. // 2026-12-24: names odd length stamps and the frames an unknown code cut.
 
@@ -143,11 +143,11 @@ use std::time::Instant;
 use topup_slots::{
     AttachClock, PendingTopUp, PriceWait, SettleWait, attach_retry_secs,
     compute_segment_catch_up_cutoffs, contract_file_landed, effective_contract_hard_stop_ist_secs,
-    is_last_attempt, is_last_attempt_before, late_chase_until, late_refusal_cause,
-    parse_today_ist_date, place_late_contracts, reconcile_pending_topups,
-    record_contracts_not_subscribed, register_topup_metrics, report_missing_at_finish,
-    return_rooms, save_contract_names, should_skip_nse_depth_after_close, widen_slots,
-    write_back_widen_rooms,
+    has_usable_free_slots, is_last_attempt, is_last_attempt_before, late_chase_until,
+    late_refusal_cause, parse_today_ist_date, place_late_contracts, pool_room_with_mcx_headroom,
+    reconcile_pending_topups, record_contracts_not_subscribed, register_topup_metrics,
+    report_missing_at_finish, return_rooms, save_contract_names, should_chase_mcx,
+    should_skip_nse_depth_after_close, spot_spare, widen_slots, write_back_widen_rooms,
 };
 
 use secrecy::ExposeSecret;
@@ -3973,6 +3973,7 @@ impl LiveIngest {
         self.aggregator.clear_slots_for_new_day();
         self.reset_ranking_daily();
         self.backup.reset_daily();
+        self.aux_repeat.clear();
         self.abandon_silence_sweep();
         let now_millis =
             u64::try_from(chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0).max(0) / 1_000_000)
@@ -14206,7 +14207,13 @@ async fn attach_depth_when_available(
                 // returns futures and index options FIRST, then the ATM ladders,
                 // and it is the ladders that must reach the wire intact — so the
                 // OVERFLOW is taken from the tail, leaving the head to the pool.
-                let pool_room = remaining_main_feed_capacity(main_feed_connections_used);
+                let pool_room = pool_room_with_mcx_headroom(
+                    remaining_main_feed_capacity(main_feed_connections_used),
+                    spot_spare(spot_topup.as_ref(), spot_topup_used),
+                    contracts.instruments.len(),
+                    contracts.commodity_futures + contracts.commodity_options,
+                    contracts.commodity_underlyings_without_spot,
+                );
                 let (pool_contracts, overflow) = partition_contracts_for_pool_and_socket0_overflow(
                     &contracts.instruments,
                     pool_room,
@@ -14847,22 +14854,24 @@ async fn attach_depth_when_available(
         // iteration it always did, having done nothing extra. The loop lingers
         // only to chase instruments it can name.
         if contracts_done && depth_done {
-            // The spot socket's own room, plus every live and unopened slot.
-            let free_slots = live_topups.iter().any(|(_, room)| *room > 0)
-                || spot_topup
-                    .as_ref()
-                    .is_some_and(|(_, spare)| !spot_topup_used && *spare > 0)
-                || widen_pool_room(main_feed_connections_used) > 0;
+            let free_slots = has_usable_free_slots(
+                &contracts.instruments,
+                &sent_contracts,
+                &live_topups,
+                spot_topup.as_ref(),
+                spot_topup_used,
+                main_feed_connections_used,
+            );
             // Until the sockets answer, "sent" is only "queued": finishing here
             // left a truncated tail off the wire for the day and let the backup
             // copies take its slots.
             let unsettled = !pending_topups.is_empty() || (late_owed > 0 && free_slots);
             let settling = late_settle.keep_waiting(unsettled, late_progress, Instant::now());
-            let chasing_mcx = contracts.commodity_underlyings_without_spot > 0
-                && clock.now() < late_chase_until(attach_started_ist);
-            let chasing = (contracts.underlyings_without_spot > 0
-                || contracts.commodity_underlyings_without_spot > 0)
-                && clock.now() < late_chase_until(attach_started_ist);
+            let mcx_missing = contracts.commodity_underlyings_without_spot;
+            let chasing_mcx = should_chase_mcx(mcx_missing, clock.now(), contract_hard_stop_ist);
+            let chasing = chasing_mcx
+                || contracts.underlyings_without_spot > 0
+                    && clock.now() < late_chase_until(attach_started_ist);
             // Wave 47 RT2-F4: after NSE's 15:45 IST hard stop, keep MCX
             // commodity OPTFUT late top-up (`chasing_mcx`) and pending
             // settlement (`settling`) alive until MCX close (`23:30`/`23:55`).

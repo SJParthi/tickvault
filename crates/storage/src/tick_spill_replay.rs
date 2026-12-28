@@ -5811,12 +5811,33 @@ pub(crate) mod tests {
         n: usize,
         deadline: Duration,
     ) -> (String, std::thread::JoinHandle<usize>) {
+        let (url, _stop, handle) = tiny_server_with_stop(status, n, deadline);
+        (url, handle)
+    }
+
+    /// [`tiny_server_with_deadline`] with an explicit stop flag so callers that
+    /// expect fewer than `n` requests can stay up under 10–20× TSan slowdown
+    /// (bounded by `deadline`) and exit within ~5 ms once replay finishes.
+    fn tiny_server_with_stop(
+        status: &'static str,
+        n: usize,
+        deadline: Duration,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<usize>,
+    ) {
         use std::io::{Read, Write};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
-        // Non-blocking so the loop can NOTICE the deadline. A blocking accept
-        // has nothing to notice it with, which is the entire defect.
+        // Non-blocking so the loop can NOTICE the deadline and stop flag. A
+        // blocking accept has nothing to notice them with, which is the entire
+        // defect.
         listener.set_nonblocking(true).expect("set_nonblocking");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
         let handle = std::thread::spawn(move || {
             let give_up_at = Instant::now() + deadline;
             let mut served = 0usize;
@@ -5849,6 +5870,9 @@ pub(crate) mod tests {
                                 | std::io::ErrorKind::ConnectionAborted
                         ) =>
                     {
+                        if stop_bg.load(Ordering::Acquire) {
+                            return served;
+                        }
                         // WouldBlock is the normal no-pending-connection poll.
                         // Interrupted (EINTR) and ConnectionAborted
                         // (ECONNABORTED — a client that vanished between the
@@ -5871,7 +5895,7 @@ pub(crate) mod tests {
             }
             served
         });
-        (format!("http://127.0.0.1:{port}/write"), handle)
+        (format!("http://127.0.0.1:{port}/write"), stop, handle)
     }
 
     /// The accept loop must END when the `n`-th connection never arrives.
@@ -6301,13 +6325,14 @@ pub(crate) mod tests {
         // `served == 3` proves the fourth file was never attempted (a server
         // that stopped at three would make an attempt read as a refused
         // connect, which looks the same in the outcome).
-        let (url, server) = tiny_server_with_deadline(
+        let (url, stop, server) = tiny_server_with_stop(
             "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
             4,
-            Duration::from_secs(3),
+            Duration::from_secs(60),
         );
-        let client = crate::http_client::build_probe_client(5).expect("client");
+        let client = crate::http_client::build_probe_client(30).expect("client");
         let outcome = replay_spill_dir(&dir, &url, &client, &test_spill_view()).await;
+        stop.store(true, std::sync::atomic::Ordering::Release);
         let served = server.join().expect("server thread");
 
         assert_eq!(

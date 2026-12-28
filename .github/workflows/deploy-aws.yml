@@ -868,8 +868,8 @@ jobs:
           # validates this date and refuses an unknown result before starting.
           # GitHub role already reads this parameter (oidc.tf). A valid matching
           # marker is a green no-op; unreadable/invalid is a loud refusal.
-          HSTOP=$(read_stop_fence holiday '' %F aws ssm get-parameter --region "$REGION" --name "/tickvault/prod/holiday-stop-date" --query 'Parameter.Value' --output text) || exit 1
-          if [ -n "$HSTOP" ] && { [ "$HSTOP" = "$(TZ='Asia/Kolkata' date +%F)" ] || [ "$HSTOP" = "$(date -u -d '-3 hours' +%F)" ]; }; then
+          SESSION_DAY=$(date -u -d '+4 hours 55 minutes' +%F); HSTOP=$(read_stop_fence holiday '' %F aws ssm get-parameter --region "$REGION" --name "/tickvault/prod/holiday-stop-date" --query 'Parameter.Value' --output text) || exit 1
+          if { [ -n "$HSTOP" ] && { [ "$HSTOP" = "$(TZ='Asia/Kolkata' date +%F)" ] || [ "$HSTOP" = "$SESSION_DAY" ]; }; } || { [ "$DEPLOY_ORIGIN" != workflow_dispatch ] && grep -A1 -xF '[[trading.nse_holidays]]' config/base.toml 2>/dev/null | grep -qxF "date = \"$SESSION_DAY\"" && ! grep -A1 -xF '[[trading.muhurat_trading_dates]]' config/base.toml 2>/dev/null | grep -qxF "date = \"$SESSION_DAY\""; }; then
             echo "DEPLOY_SKIP_REASON=holiday_stop" >> "$GITHUB_ENV"; echo "::notice::DEPLOY_FENCE holiday=matching — leaving the holiday-stopped box stopped; no override attempted."; exit 0
           fi
 

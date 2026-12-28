@@ -107,7 +107,7 @@ pub(super) fn record_contracts_not_subscribed(
 /// really took, and [`reconcile_pending_topups`] corrects `sent` by the
 /// difference. Bounded by the number of live slots per attempt (≤ 5), read
 /// once per attempt, never per tick.
-pub(super) struct PendingTopUp {
+pub struct PendingTopUp {
     ack: tokio::sync::oneshot::Receiver<ExtendOutcome>,
     offered: Vec<SubscribeInstrument>,
     /// The socket the command went to, so unused room returns to its owner.
@@ -241,7 +241,7 @@ pub(super) fn reconcile_pending_topups(
 }
 
 /// A live socket's command channel and the instrument slots free on it.
-pub(super) type TopUpSlot = (Sender<LiveSubscriptionCommand>, usize);
+pub type TopUpSlot = (Sender<LiveSubscriptionCommand>, usize);
 
 /// Gives back the room a truncated top-up did not use. Without it the re-offer
 /// met a figure thousands below what the socket really had free.
@@ -280,7 +280,7 @@ pub(super) fn return_rooms(
 /// 09:00:00 and its end reads the hard stop; every rule then keeps its place
 /// relative to the open. On any other day it IS the wall clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct AttachClock {
+pub struct AttachClock {
     /// Start and end of a session that does not open in the regular morning.
     session: Option<(u32, u32)>,
 }
@@ -290,7 +290,7 @@ impl AttachClock {
     /// `trading_day` whether the day also holds a regular one, whose hours the
     /// special session then follows. A session that opens by 09:15 keeps the
     /// regular times.
-    pub(super) fn for_day(special: Option<(u32, u32)>, trading_day: bool, now_ist: u32) -> Self {
+    pub(crate) fn for_day(special: Option<(u32, u32)>, trading_day: bool, now_ist: u32) -> Self {
         Self {
             session: special.filter(|&(start, end)| {
                 u64::from(start) > CONTINUOUS_SESSION_START_SECS_OF_DAY_IST
@@ -301,7 +301,8 @@ impl AttachClock {
     }
 
     /// Today's clock, by the installed calendar. O(1).
-    pub(super) fn today() -> Self {
+    // TEST-EXEMPT: thin wall-clock wrapper over `AttachClock::for_day`
+    pub(crate) fn today() -> Self {
         let day = chrono::Utc::now()
             .with_timezone(&tickvault_common::trading_calendar::ist_offset())
             .date_naive();
@@ -329,7 +330,8 @@ impl AttachClock {
     }
 
     /// Whether the clock is moved.
-    pub(super) const fn is_special(self) -> bool {
+    // TEST-EXEMPT: trivial const getter covered by AttachClock tests
+    pub(crate) const fn is_special(self) -> bool {
         self.session.is_some()
     }
 
@@ -354,7 +356,8 @@ impl AttachClock {
     }
 
     /// The attach's reading of the time now.
-    pub(super) fn now(self) -> u32 {
+    // TEST-EXEMPT: thin wall-clock wrapper over `AttachClock::at`
+    pub(crate) fn now(self) -> u32 {
         self.at(ist_second_of_day_now())
     }
 }
@@ -390,6 +393,110 @@ const LATE_CHASE_AFTER_START_SECS: u32 = 900;
 pub(super) fn late_chase_until(attach_started_ist: u32) -> u32 {
     CONTRACT_TOPUP_CUTOFF_IST_SECS
         .max(attach_started_ist.saturating_add(LATE_CHASE_AFTER_START_SECS))
+}
+
+/// Whether unpriced MCX commodity option underlyings should keep slow-polling
+/// for their front-month `FUTCOM` price (Wave 48 C1).
+///
+/// Decoupled from NSE's `09:30` [`CONTRACT_TOPUP_CUTOFF_IST_SECS`] because MCX
+/// trades continuously through `23:30` summer / `23:55` winter IST (or the
+/// Muhurat special-session close), so an MCX commodity that first trades after
+/// `09:30` still attaches instead of being abandoned at the NSE cutoff.
+/// Pure, O(1).
+#[must_use]
+pub fn should_chase_mcx(
+    commodity_without_spot: usize,
+    now_ist: u32,
+    contract_hard_stop_ist: u32,
+) -> bool {
+    commodity_without_spot > 0 && !is_last_attempt_before(now_ist, contract_hard_stop_ist)
+}
+
+/// Effective contract-pool room (`Sockets 1..4`) for the initial dial that
+/// preserves headroom for late-priced MCX `OPTFUT` chains by shifting pure-NSE
+/// overflow onto Socket 0's idle `spot_spare` slots (Wave 48 C1).
+///
+/// Socket 0 is strictly NSE CAS isolated and may never accept
+/// `ExchangeSegment::McxComm`. Without headroom, a morning boot with unpriced
+/// MCX option underlyings fills Sockets 1..4 to 20,000/20,000 while leaving
+/// thousands of idle slots on Socket 0, starving late MCX `OPTFUT` chains when
+/// their `FUTCOM` prints arrive.
+///
+/// Clamped so Socket 0 overflow (`total_contracts - result`) NEVER exceeds
+/// `spot_spare`, the result is at least `mcx_contracts.min(pool_room)` so
+/// already-priced MCX contracts are NEVER dropped by
+/// `partition_contracts_for_pool_and_socket0_overflow`, and the result NEVER
+/// exceeds `pool_room`. Pure, O(1).
+#[must_use]
+pub fn pool_room_with_mcx_headroom(
+    pool_room: usize,
+    spot_spare: usize,
+    total_contracts: usize,
+    mcx_contracts: usize,
+    mcx_unpriced_underlyings: usize,
+) -> usize {
+    if mcx_unpriced_underlyings == 0 || spot_spare == 0 {
+        return pool_room;
+    }
+    let mcx_late_headroom =
+        mcx_unpriced_underlyings.saturating_mul(super::MAX_CONTRACTS_PER_LATE_UNDERLYING);
+    let desired_pool = pool_room.saturating_sub(mcx_late_headroom);
+    let min_pool_for_spot_cap = total_contracts.saturating_sub(spot_spare);
+    desired_pool
+        .max(min_pool_for_spot_cap)
+        .max(mcx_contracts)
+        .min(pool_room)
+}
+
+/// Unused Socket 0 spare slots available for initial pure-NSE overflow. Pure, O(1).
+pub(super) fn spot_spare(spot_topup: Option<&TopUpSlot>, spot_topup_used: bool) -> usize {
+    if spot_topup_used {
+        0
+    } else {
+        spot_topup.map_or(0, |(_, spare)| *spare)
+    }
+}
+
+/// Honest free-slot check for settling late owed contracts (Wave 48 C1):
+/// Socket 0 (`spot_topup`, whether unused or already moved into `live_topups`
+/// via `spot_topup_used`) may NEVER hold `ExchangeSegment::McxComm`, so its
+/// spare room counts ONLY when at least one owed contract is non-MCX (or when
+/// the current selection is empty because the artifact was unreadable).
+/// Pure, O(selection + sockets).
+#[must_use]
+pub fn has_usable_free_slots(
+    selection: &[SubscribeInstrument],
+    sent: &HashSet<(u64, u8)>,
+    live_topups: &[TopUpSlot],
+    spot_topup: Option<&TopUpSlot>,
+    spot_topup_used: bool,
+    main_feed_connections_used: usize,
+) -> bool {
+    let is_spot = |tx: &Sender<LiveSubscriptionCommand>| {
+        spot_topup.is_some_and(|(spot_tx, _)| tx.same_channel(spot_tx))
+    };
+    let pool_has_room = live_topups
+        .iter()
+        .any(|(tx, room)| *room > 0 && !is_spot(tx))
+        || widen_pool_room(main_feed_connections_used) > 0;
+    if pool_has_room {
+        return true;
+    }
+    let has_non_mcx_owed = selection.is_empty()
+        || selection.iter().any(|inst| {
+            inst.segment != tickvault_common::types::ExchangeSegment::McxComm
+                && !sent.contains(&contract_identity(inst))
+        });
+    if !has_non_mcx_owed {
+        return false;
+    }
+    if spot_topup_used {
+        live_topups
+            .iter()
+            .any(|(tx, room)| *room > 0 && is_spot(tx))
+    } else {
+        spot_topup.is_some_and(|(_, spare)| *spare > 0)
+    }
 }
 
 /// Whether this attempt must finish before `hard_stop_ist` because the next
@@ -433,10 +540,7 @@ pub(super) fn effective_contract_hard_stop_ist_secs(
 /// evening restart cleanly skips NSE depth (`depth_done = true`, zero false
 /// error) while keeping MCX contract attach/top-up active until MCX close
 /// (Wave 47 RT2-F4). Pure, O(1).
-pub(super) const fn should_skip_nse_depth_after_close(
-    now_ist: u32,
-    is_special_clock: bool,
-) -> bool {
+pub const fn should_skip_nse_depth_after_close(now_ist: u32, is_special_clock: bool) -> bool {
     !is_special_clock && now_ist >= DEPTH_ATTACH_HARD_STOP_IST_SECS
 }
 
@@ -678,21 +782,21 @@ fn open_sockets_for_late_contracts(
 }
 
 /// One late-contract attempt's figures.
-pub(super) struct LateAttempt {
-    pub(super) attempts: u32,
+pub struct LateAttempt {
+    pub attempts: u32,
     /// The most contracts the attempt may add; more is price drift.
-    pub(super) budget: usize,
+    pub budget: usize,
     /// Slots on main-feed connections not opened yet.
-    pub(super) unopened_room: usize,
+    pub unopened_room: usize,
     /// `live_shed::main_feed_socket_loss_state`: which sockets are down now.
-    pub(super) loss_word: u64,
+    pub loss_word: u64,
 }
 
 /// What one attempt put on the wire, and how many it still owes.
 #[derive(Default)]
-pub(super) struct LatePlacement {
-    pub(super) placed: Vec<SubscribeInstrument>,
-    pub(super) owed: usize,
+pub struct LatePlacement {
+    pub placed: Vec<SubscribeInstrument>,
+    pub owed: usize,
 }
 
 /// Takes the sockets that are down now (parked for 805, or between two dials)
@@ -730,9 +834,15 @@ fn take_down_sockets(
 /// is `None` once the first overflow used that socket: its remainder is then
 /// already in `live`, and offering it twice would double-count the room.
 ///
+/// Wave 48 C1: stable-partitions `wanted` so `ExchangeSegment::McxComm` is
+/// offered to `live` (Pass 1) and `open` (Pass 2) BEFORE non-MCX contracts,
+/// spilling non-MCX remainder onto NSE-only Socket 0 (`spot`, Pass 3), and
+/// explicitly increments `TOPUP_REFUSED_COUNTER{reason="no_slot"}` if any MCX
+/// contract still remains unplaced when no earlier pass reported `no_slot`.
+///
 /// `open` dials unopened connections for what it is given and marks it `sent`.
 /// O(selection), at most four passes, cold.
-pub(super) fn place_late_contracts_in_order(
+pub fn place_late_contracts_in_order(
     selection: &[SubscribeInstrument],
     sent: &mut HashSet<(u64, u8)>,
     pending: &mut Vec<PendingTopUp>,
@@ -742,17 +852,23 @@ pub(super) fn place_late_contracts_in_order(
     reconcile: Option<&Arc<crate::subscribe_reconcile::SubscribeReconcile>>,
     open: impl FnOnce(&[SubscribeInstrument], &mut HashSet<(u64, u8)>, &mut Vec<TopUpSlot>) -> usize,
 ) -> LatePlacement {
-    let wanted = widen_delta(selection, sent);
-    if wanted.is_empty() {
+    let raw_wanted = widen_delta(selection, sent);
+    if raw_wanted.is_empty() {
         return LatePlacement::default();
     }
+    // Wave 48 C1: stable-partition so `McxComm` contracts get priority on
+    // contract-pool sockets (`live`, Pass 1) and newly-opened pool sockets
+    // (`open`, Pass 2), while non-MCX contracts can spill onto Socket 0 (`spot`,
+    // Pass 3) which is strictly NSE CAS isolated.
+    let (mut wanted, non_mcx_wanted_vec): (Vec<_>, Vec<_>) = raw_wanted
+        .into_iter()
+        .partition(|inst| inst.segment == tickvault_common::types::ExchangeSegment::McxComm);
+    let non_mcx_wanted = non_mcx_wanted_vec.len();
+    wanted.extend(non_mcx_wanted_vec);
+
     // Wave 47 RT2-F4: Socket 0 (`spot`) is strictly NSE CAS isolated and may
     // never accept `ExchangeSegment::McxComm`, so only non-MCX contracts count
     // against Socket 0's usable room ahead of the contract sockets.
-    let non_mcx_wanted = wanted
-        .iter()
-        .filter(|inst| inst.segment != tickvault_common::types::ExchangeSegment::McxComm)
-        .count();
     let usable_spot_room = spot
         .as_ref()
         .map_or(0, |(_, room)| (*room).min(non_mcx_wanted));
@@ -763,11 +879,12 @@ pub(super) fn place_late_contracts_in_order(
         .fold(0usize, |sum, (_, room)| sum.saturating_add(*room));
     let still_ahead = other_room.saturating_add(down_room);
     let over_budget = wanted.len() > at.budget;
+    let mut no_slot_reported = false;
     // With every socket down there is nothing to offer here, and an empty
     // list would be reported as a socket that never registered. The passes
     // below report what is left.
     if over_budget || !live.is_empty() || down.is_empty() {
-        top_up_late_contracts_acked(
+        let placed_live = top_up_late_contracts_acked(
             &wanted,
             sent,
             live,
@@ -777,6 +894,15 @@ pub(super) fn place_late_contracts_in_order(
             still_ahead,
             reconcile,
         );
+        if !over_budget
+            && wanted
+                .len()
+                .saturating_sub(placed_live)
+                .saturating_sub(still_ahead)
+                > 0
+        {
+            no_slot_reported = true;
+        }
     }
     if over_budget {
         // Refused whole, and reported, by the call above.
@@ -814,7 +940,7 @@ pub(super) fn place_late_contracts_in_order(
     if !down.is_empty() {
         let rest = widen_delta(&wanted, sent);
         let budget = rest.len();
-        top_up_late_contracts_acked(
+        let placed_down = top_up_late_contracts_acked(
             &rest,
             sent,
             &mut down,
@@ -824,11 +950,29 @@ pub(super) fn place_late_contracts_in_order(
             0,
             reconcile,
         );
+        if rest.len().saturating_sub(placed_down) > 0 {
+            no_slot_reported = true;
+        }
         live.append(&mut down);
     }
     let (placed, owed): (Vec<_>, Vec<_>) = wanted
         .into_iter()
         .partition(|i| sent.contains(&contract_identity(i)));
+    let unplaced_mcx = owed
+        .iter()
+        .filter(|i| i.segment == tickvault_common::types::ExchangeSegment::McxComm)
+        .count();
+    if unplaced_mcx > 0 && !no_slot_reported && at.unopened_room == 0 {
+        metrics::counter!(TOPUP_REFUSED_COUNTER, "reason" => "no_slot").increment(1);
+        error!(
+            code = ErrorCode::WsGapSubscriptionBatching.code_str(),
+            source = "late_mcx_no_slot",
+            attempts = at.attempts,
+            unplaced_mcx,
+            "late MCX contracts had no eligible contract-pool slot (Socket 0 is NSE-only) \
+             — they are NOT subscribed this session"
+        );
+    }
     LatePlacement {
         placed,
         owed: owed.len(),
@@ -1500,6 +1644,60 @@ mod tests {
         assert!(
             !super::super::is_mcx_futcom_spot_id(987_654),
             "daily midnight reset must clear expired MCX FUTCOM spot IDs"
+        );
+    }
+
+    #[test]
+    fn test_place_late_contracts_no_slot_metric_gated_by_unopened_room() {
+        let render_no_slot = |unopened_room: usize| -> String {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            metrics::with_local_recorder(&recorder, || {
+                register_topup_metrics();
+                let (live_tx, _live_rx) = tokio::sync::mpsc::channel(4);
+                let (spot_tx, _spot_rx) = tokio::sync::mpsc::channel(4);
+                let mut live = vec![(live_tx, 0usize)];
+                let mut spot = (spot_tx, 500usize);
+                let selection = vec![SubscribeInstrument {
+                    security_id: 71_001,
+                    segment: ExchangeSegment::McxComm,
+                }];
+                let mut sent = HashSet::new();
+                let mut pending = Vec::new();
+                let at = LateAttempt {
+                    attempts: 1,
+                    budget: 100,
+                    unopened_room,
+                    loss_word: 0,
+                };
+                // Simulate a transient dial refusal: `open` places 0 contracts.
+                let placed = place_late_contracts_in_order(
+                    &selection,
+                    &mut sent,
+                    &mut pending,
+                    &mut live,
+                    Some(&mut spot),
+                    &at,
+                    None,
+                    |_, _, _| 0,
+                );
+                assert_eq!(placed.owed, 1);
+            });
+            handle.render()
+        };
+
+        let with_unopened = render_no_slot(5_000);
+        let zero_line = format!("{TOPUP_REFUSED_COUNTER}{{reason=\"no_slot\"}} 0");
+        assert!(
+            with_unopened.lines().any(|l| l == zero_line),
+            "transient dial failure with unopened_room > 0 must NOT increment no_slot:\n{with_unopened}"
+        );
+
+        let without_unopened = render_no_slot(0);
+        let one_line = format!("{TOPUP_REFUSED_COUNTER}{{reason=\"no_slot\"}} 1");
+        assert!(
+            without_unopened.lines().any(|l| l == one_line),
+            "true contract-pool exhaustion (unopened_room == 0) MUST increment no_slot:\n{without_unopened}"
         );
     }
 }

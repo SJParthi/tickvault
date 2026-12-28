@@ -167,16 +167,15 @@ pub(crate) fn hour_frame_seq_span(partition: &str) -> Option<HourFrameSpan> {
 }
 
 /// The latest IST instant a depth row can be received before the next
-/// regular session opens at 09:00 IST (PR AA review finding 12): the end of
-/// the graced arrival window of the session day of `now_ist` (15:40 IST plus
-/// `ARRIVAL_GRACE_TAIL_SECS`, or the Muhurat evening window's graced end when
-/// `muhurat_active`). Before 09:00 the session day is yesterday, judged by
-/// `muhurat_yesterday` (the installed trading calendar's answer for the
-/// previous IST date); `None`, no calendar, uses the Muhurat end (keeps
-/// more). Corrected 2026-11-09 (review of finding 12): this said a process
-/// booted after midnight "cannot know" yesterday's status, so after
-/// midnight every ordinary night counted the 15:00 depth hour as copy work
-/// again; the calendar knows. Pure, O(1).
+/// regular session opens at 09:00 IST (PR AA review finding 12, Wave 48
+/// Choice B MCX parity, RT2 #1): `mcx_persist_end_secs_of_day_ist(session_date)`
+/// ALREADY includes `MCX_ARRIVAL_GRACE_SECS` (`240 s`, giving `23:34:00 IST`
+/// US-DST summer / `23:59:00 IST` winter), or at least
+/// `MUHURAT_PERSIST_END_SECS_OF_DAY_IST + ARRIVAL_GRACE_TAIL_SECS` when
+/// Muhurat applies. Keeping `mcx_last` strictly before `24:00` ensures `{D}T23`
+/// is excluded from `drain_hold` on BOTH summer and winter nights. Before 09:00
+/// the session day is yesterday, judged by `muhurat_yesterday`; `None` (no
+/// calendar) keeps the Muhurat floor as well. Pure, O(1).
 #[must_use]
 pub(crate) fn last_depth_arrival_ist(
     now_ist: chrono::NaiveDateTime,
@@ -185,25 +184,36 @@ pub(crate) fn last_depth_arrival_ist(
 ) -> chrono::NaiveDateTime {
     use tickvault_common::constants::{
         ARRIVAL_GRACE_TAIL_SECS, MUHURAT_PERSIST_END_SECS_OF_DAY_IST,
-        TICK_PERSIST_END_SECS_OF_DAY_IST, TICK_PERSIST_START_SECS_OF_DAY_IST,
+        TICK_PERSIST_START_SECS_OF_DAY_IST,
     };
+    use tickvault_common::session_window::mcx_persist_end_secs_of_day_ist;
     let midnight = now_ist.date().and_time(chrono::NaiveTime::MIN);
     let since_midnight = now_ist - midnight;
     let before_open =
         since_midnight < chrono::TimeDelta::seconds(i64::from(TICK_PERSIST_START_SECS_OF_DAY_IST));
-    let (day_start, end_secs) = if before_open {
-        let end = if muhurat_yesterday == Some(false) {
-            TICK_PERSIST_END_SECS_OF_DAY_IST
-        } else {
-            MUHURAT_PERSIST_END_SECS_OF_DAY_IST
-        };
-        (midnight - chrono::TimeDelta::days(1), end)
-    } else if muhurat_active {
-        (midnight, MUHURAT_PERSIST_END_SECS_OF_DAY_IST)
+    let (day_start, session_date) = if before_open {
+        let prev = now_ist.date().pred_opt().unwrap_or(now_ist.date());
+        (midnight - chrono::TimeDelta::days(1), prev)
     } else {
-        (midnight, TICK_PERSIST_END_SECS_OF_DAY_IST)
+        (midnight, now_ist.date())
     };
-    day_start + chrono::TimeDelta::seconds(i64::from(end_secs) + i64::from(ARRIVAL_GRACE_TAIL_SECS))
+    // `mcx_persist_end_secs_of_day_ist` already includes `MCX_ARRIVAL_GRACE_SECS`
+    // (23:34 summer / 23:59 winter); never double-add `ARRIVAL_GRACE_TAIL_SECS`.
+    let mcx_last = i64::from(mcx_persist_end_secs_of_day_ist(session_date));
+    let muhurat_last =
+        i64::from(MUHURAT_PERSIST_END_SECS_OF_DAY_IST) + i64::from(ARRIVAL_GRACE_TAIL_SECS);
+    let last_secs = if before_open {
+        if muhurat_yesterday == Some(false) {
+            mcx_last
+        } else {
+            mcx_last.max(muhurat_last)
+        }
+    } else if muhurat_active {
+        mcx_last.max(muhurat_last)
+    } else {
+        mcx_last
+    };
+    day_start + chrono::TimeDelta::seconds(last_secs)
 }
 
 /// Whether no depth acknowledgement can pass `partition`'s NotAcked line
@@ -1950,89 +1960,157 @@ mod tests {
     /// an untrusted clock.
     #[test]
     fn test_last_depth_arrival_ist_and_depth_hour_cannot_clear_tonight_boundaries() {
-        let evening = ist(2026, 11, 9, 18, 30, 0);
-        assert_eq!(
-            last_depth_arrival_ist(evening, false, None),
-            ist(2026, 11, 9, 15, 49, 0)
-        );
         let cannot = |table: &str, p: &str, now, muhurat, trusted| {
             depth_hour_cannot_clear_tonight(table, p, now, muhurat, None, trusted)
         };
-        // Normal day: the 15:00 hour (ends 16:00) waits for tomorrow's acks.
-        assert!(cannot(DEPTH, "2026-11-09T15", evening, false, true));
+        // Winter date (2026-11-09): MCX persist end = 23:59:00 IST (already graced by
+        // MCX_ARRIVAL_GRACE_SECS; no double grace). T14..T22 CAN clear tonight; T23 (ends 24:00)
+        // cannot clear tonight so drain_hold never wedges on winter nights (RT2 #1).
+        let winter_evening = ist(2026, 11, 9, 18, 30, 0);
+        assert_eq!(
+            last_depth_arrival_ist(winter_evening, false, None),
+            ist(2026, 11, 9, 23, 59, 0)
+        );
+        for hour in 14..=22 {
+            let p = format!("2026-11-09T{hour:02}");
+            assert!(
+                !cannot(DEPTH, &p, winter_evening, false, true),
+                "winter evening hour {p} must stay counted for drain_hold"
+            );
+            assert!(
+                !cannot("market_depth_book", &p, winter_evening, false, true),
+                "winter evening book hour {p} must stay counted for drain_hold"
+            );
+        }
+        assert!(
+            cannot(DEPTH, "2026-11-09T23", winter_evening, false, true),
+            "winter T23 depth hour cannot clear under 23:59 graced end and must be excluded"
+        );
+        assert!(
+            cannot(
+                "market_depth_book",
+                "2026-11-09T23",
+                winter_evening,
+                false,
+                true
+            ),
+            "winter T23 depth book hour cannot clear under 23:59 graced end and must be excluded"
+        );
+        assert!(cannot(DEPTH, "2026-11-10T00", winter_evening, false, true));
+
+        // US-DST summer date (2026-07-15): MCX persist end = 23:34:00 IST (already graced).
+        // Evening MCX hours T14..T22 CAN clear tonight; T23 (ends 24:00) cannot.
+        let summer_evening = ist(2026, 7, 15, 18, 30, 0);
+        assert_eq!(
+            last_depth_arrival_ist(summer_evening, false, None),
+            ist(2026, 7, 15, 23, 34, 0)
+        );
+        for hour in 14..=22 {
+            let p = format!("2026-07-15T{hour:02}");
+            assert!(
+                !cannot(DEPTH, &p, summer_evening, false, true),
+                "summer evening hour {p} must stay counted for drain_hold"
+            );
+        }
+        assert!(cannot(DEPTH, "2026-07-15T23", summer_evening, false, true));
         assert!(cannot(
             "market_depth_book",
-            "2026-11-09T15",
-            evening,
+            "2026-07-15T23",
+            summer_evening,
             false,
             true
         ));
-        assert!(!cannot(DEPTH, "2026-11-09T14", evening, false, true));
-        assert!(!cannot(DEPTH, "2026-11-08T15", evening, false, true));
+        assert!(!cannot(DEPTH, "2026-07-14T23", summer_evening, false, true));
         // Tick-sink tables keep counting (their sink can still ack).
         assert!(!cannot(
             "tick_quotes",
-            "2026-11-09T15",
-            evening,
+            "2026-07-15T23",
+            summer_evening,
             false,
             true
         ));
-        assert!(!cannot("ticks", "2026-11-09T15", evening, false, true));
+        assert!(!cannot(
+            "ticks",
+            "2026-07-15T23",
+            summer_evening,
+            false,
+            true
+        ));
         // Untrusted clock or a malformed name: counted.
-        assert!(!cannot(DEPTH, "2026-11-09T15", evening, false, false));
-        assert!(!cannot(DEPTH, "2026-11-09X15", evening, false, true));
-        // Muhurat day: depth rows arrive until 19:34, so 15:00 to 18:00 can
-        // still clear tonight; 19:00 cannot.
-        let late = ist(2026, 11, 9, 21, 0, 0);
-        assert!(!cannot(DEPTH, "2026-11-09T15", late, true, true));
-        assert!(!cannot(DEPTH, "2026-11-09T18", late, true, true));
-        assert!(cannot(DEPTH, "2026-11-09T19", late, true, true));
-        // After midnight with no calendar the previous day's Muhurat status
-        // is unknown, so its graced end is used whatever the flag says.
-        let night = ist(2026, 11, 10, 2, 0, 0);
+        assert!(!cannot(
+            DEPTH,
+            "2026-07-15T23",
+            summer_evening,
+            false,
+            false
+        ));
+        assert!(!cannot(DEPTH, "2026-07-15X23", summer_evening, false, true));
+        // Muhurat active flag keeps at least MCX graced persist end (23:34 summer > 19:34 Muhurat).
         assert_eq!(
-            last_depth_arrival_ist(night, false, None),
-            ist(2026, 11, 9, 19, 34, 0)
+            last_depth_arrival_ist(summer_evening, true, None),
+            ist(2026, 7, 15, 23, 34, 0)
         );
-        assert!(!cannot(DEPTH, "2026-11-09T15", night, false, true));
-        assert!(cannot(DEPTH, "2026-11-09T19", night, false, true));
-        // Regression: 2026-11-09 — review of finding 12. With the calendar
-        // saying yesterday was an ordinary day, the 15:00 hour stays out of
-        // the backlog after midnight too (it came back at 00:00 before);
-        // yesterday a Muhurat day keeps it counted.
+        // After midnight before 09:00: session day is yesterday (2026-07-15 summer).
+        let summer_night = ist(2026, 7, 16, 2, 0, 0);
         assert_eq!(
-            last_depth_arrival_ist(night, false, Some(false)),
-            ist(2026, 11, 9, 15, 49, 0)
+            last_depth_arrival_ist(summer_night, false, None),
+            ist(2026, 7, 15, 23, 34, 0)
         );
         assert_eq!(
-            last_depth_arrival_ist(night, true, Some(true)),
-            ist(2026, 11, 9, 19, 34, 0)
+            last_depth_arrival_ist(summer_night, false, Some(false)),
+            ist(2026, 7, 15, 23, 34, 0)
         );
-        let ordinary_yesterday =
-            |p: &str| depth_hour_cannot_clear_tonight(DEPTH, p, night, false, Some(false), true);
-        assert!(ordinary_yesterday("2026-11-09T15"));
-        assert!(!ordinary_yesterday("2026-11-09T14"));
+        assert_eq!(
+            last_depth_arrival_ist(summer_night, true, Some(true)),
+            ist(2026, 7, 15, 23, 34, 0)
+        );
+        assert!(depth_hour_cannot_clear_tonight(
+            DEPTH,
+            "2026-07-15T23",
+            summer_night,
+            false,
+            Some(false),
+            true
+        ));
         assert!(!depth_hour_cannot_clear_tonight(
             DEPTH,
-            "2026-11-09T15",
-            night,
+            "2026-07-15T22",
+            summer_night,
             false,
-            Some(true),
+            Some(false),
             true
         ));
-        // The flag about TODAY never decides a before-09:00 reading.
+        // After midnight before 09:00 on a winter night (2026-11-10 02:00 -> session 2026-11-09):
+        // T23 IS excluded (`true`) while T22 stays copyable (`false`).
+        let winter_night = ist(2026, 11, 10, 2, 0, 0);
         assert_eq!(
-            last_depth_arrival_ist(night, true, Some(false)),
-            ist(2026, 11, 9, 15, 49, 0)
+            last_depth_arrival_ist(winter_night, false, Some(false)),
+            ist(2026, 11, 9, 23, 59, 0)
         );
-        // At 09:00 the session day moves to today.
-        let before_open = ist(2026, 11, 10, 8, 59, 59);
-        let at_open = ist(2026, 11, 10, 9, 0, 0);
-        assert!(cannot(DEPTH, "2026-11-09T19", before_open, false, true));
-        assert!(!cannot(DEPTH, "2026-11-09T19", at_open, false, true));
+        assert!(depth_hour_cannot_clear_tonight(
+            DEPTH,
+            "2026-11-09T23",
+            winter_night,
+            false,
+            Some(false),
+            true
+        ));
+        assert!(!depth_hour_cannot_clear_tonight(
+            DEPTH,
+            "2026-11-09T22",
+            winter_night,
+            false,
+            Some(false),
+            true
+        ));
+        // At 09:00 the session day moves to today (2026-07-16).
+        let before_open = ist(2026, 7, 16, 8, 59, 59);
+        let at_open = ist(2026, 7, 16, 9, 0, 0);
+        assert!(cannot(DEPTH, "2026-07-15T23", before_open, false, true));
+        assert!(!cannot(DEPTH, "2026-07-15T23", at_open, false, true));
         assert_eq!(
             last_depth_arrival_ist(at_open, false, None),
-            ist(2026, 11, 10, 15, 49, 0)
+            ist(2026, 7, 16, 23, 34, 0)
         );
     }
 

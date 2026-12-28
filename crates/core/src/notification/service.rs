@@ -87,7 +87,9 @@ impl EpisodeKeyLocks {
             EpisodeFamily::DhanRest => 3,
         };
         let slot = key.conn as usize;
-        (((family_idx << 4) | (slot & 0x0f)) ^ (slot >> 4)) & EPISODE_LOCK_SHARD_MASK
+        // `family_idx << 4` (bits 4..6) and `slot & 0x0f` (bits 0..4) are strictly
+        // disjoint, so `wrapping_add` is bit-identical to bitwise OR.
+        (((family_idx << 4).wrapping_add(slot & 0x0f)) ^ (slot >> 4)) & EPISODE_LOCK_SHARD_MASK
     }
 
     /// Returns the shard mutex governing `key`.
@@ -115,12 +117,24 @@ async fn wait_for_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
     }
 }
 
-/// Calendar-aware market-session predicate for digest routing and close-boundary
-/// force-draining (respects NSE holidays, weekends, Muhurat, and shortened days
-/// via the installed `TradingCalendar`).
+/// Pure timestamp-parameterized market-session predicate for digest routing
+/// and close-boundary force-draining (respects NSE holidays, weekends,
+/// Muhurat, shortened days, and Choice B evening MCX capture via the
+/// installed `TradingCalendar`).
+#[doc(hidden)]
 #[must_use]
-fn digest_in_market_session_now() -> bool {
-    tickvault_common::market_hours::is_trading_session_now()
+pub fn digest_in_market_session_at(utc_secs: i64) -> bool {
+    tickvault_common::market_hours::is_trading_session_at(utc_secs)
+        || tickvault_common::market_hours::is_mcx_session_at(utc_secs)
+}
+
+/// Calendar-aware market-session predicate for digest routing and close-boundary
+/// force-draining (respects NSE holidays, weekends, Muhurat, shortened days,
+/// and Choice B evening MCX capture via the installed `TradingCalendar`).
+#[doc(hidden)]
+#[must_use]
+pub fn digest_in_market_session_now() -> bool {
+    digest_in_market_session_at(chrono::Utc::now().timestamp())
 }
 
 /// Calendar-aware effective coalescer drain window.
@@ -1992,14 +2006,20 @@ fn write_episode_store_atomic_to_tmp(
     Ok(())
 }
 
+/// Resolves the directory containing `path`, falling back to `"."` when `path`
+/// is a bare filename (`parent()` is `Some("")`) or root (`parent()` is `None`).
+fn resolve_episode_store_parent(path: &std::path::Path) -> &std::path::Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    }
+}
+
 /// Atomically writes `json` to `path`: sibling temp file (`create_new`,
 /// `0o600` on Unix) → `write_all` → `sync_all` → `rename` → parent dir
 /// `sync_all`. Cleans up the temp file on any write/sync/rename error.
 fn write_episode_store_atomic_sync(path: &std::path::Path, json: &str) -> std::io::Result<()> {
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => std::path::Path::new("."),
-    };
+    let parent = resolve_episode_store_parent(path);
     if parent != std::path::Path::new(".") {
         std::fs::create_dir_all(parent)?;
     }
@@ -3398,7 +3418,9 @@ fn redact_e164_numbers(input: &str) -> String {
 
     while i < len {
         if bytes[i] == b'+' {
-            let preceded_by_alnum = i > 0 && bytes[i.saturating_sub(1)].is_ascii_alphanumeric();
+            let preceded_by_alnum = i
+                .checked_sub(1)
+                .is_some_and(|prev| bytes[prev].is_ascii_alphanumeric());
             let next = i.saturating_add(1);
             if !preceded_by_alnum && next < len && (b'1'..=b'9').contains(&bytes[next]) {
                 let mut cursor = next;
@@ -8730,5 +8752,555 @@ mod tests {
             locks.lock_for(k_a),
             locks.shard_at(EpisodeKeyLocks::shard_index(k_a))
         ));
+    }
+
+    #[test]
+    fn test_wave48_shard_index_drain_window_parent_and_e164_mutant_kills() {
+        // 1. EpisodeKeyLocks::shard_index exact values across low & high `conn` nibbles
+        //    (kills `& -> ^`, `^ -> |`, `>> -> <<`, mask `& -> ^` on line 90).
+        assert_eq!(
+            EpisodeKeyLocks::shard_index(EpisodeKey {
+                family: EpisodeFamily::MainFeedWs,
+                conn: 0,
+            }),
+            0
+        );
+        assert_eq!(
+            EpisodeKeyLocks::shard_index(EpisodeKey {
+                family: EpisodeFamily::MainFeedWs,
+                conn: 1,
+            }),
+            1
+        );
+        assert_eq!(
+            EpisodeKeyLocks::shard_index(EpisodeKey {
+                family: EpisodeFamily::OrderUpdateWs,
+                conn: 0,
+            }),
+            16
+        );
+        assert_eq!(
+            EpisodeKeyLocks::shard_index(EpisodeKey {
+                family: EpisodeFamily::Boot,
+                conn: 0,
+            }),
+            32
+        );
+        assert_eq!(
+            EpisodeKeyLocks::shard_index(EpisodeKey {
+                family: EpisodeFamily::DhanRest,
+                conn: 0,
+            }),
+            48
+        );
+        assert_eq!(
+            EpisodeKeyLocks::shard_index(EpisodeKey {
+                family: EpisodeFamily::MainFeedWs,
+                conn: 0x10,
+            }),
+            1
+        );
+        assert_eq!(
+            EpisodeKeyLocks::shard_index(EpisodeKey {
+                family: EpisodeFamily::MainFeedWs,
+                conn: 0x11,
+            }),
+            0
+        );
+        assert_eq!(
+            EpisodeKeyLocks::shard_index(EpisodeKey {
+                family: EpisodeFamily::DhanRest,
+                conn: 0xff,
+            }),
+            48
+        );
+
+        // 2. calendar_effective_drain_window boundary guards: `end == start` and `end < start`
+        //    must ignore the degenerate special window and return `market_hours_window`
+        //    (kills guard->true and `> -> >=`).
+        let cc = CoalescerConfig {
+            window: Duration::from_secs(60),
+            flush_interval: Duration::from_secs(10),
+            market_hours_window: Duration::from_secs(3600),
+        };
+        assert_eq!(
+            calendar_effective_drain_window(true, Some((64_800, 64_800)), &cc),
+            Duration::from_secs(3600)
+        );
+        assert_eq!(
+            calendar_effective_drain_window(true, Some((68_400, 64_800)), &cc),
+            Duration::from_secs(3600)
+        );
+
+        // 3. resolve_episode_store_parent handles nested, bare filename (`Some("")`), and root
+        //    (kills `!p.as_os_str().is_empty()` guard->true/false/`!`).
+        assert_eq!(
+            resolve_episode_store_parent(std::path::Path::new("/tmp/nested/episodes.json")),
+            std::path::Path::new("/tmp/nested")
+        );
+        assert_eq!(
+            resolve_episode_store_parent(std::path::Path::new("episodes.json")),
+            std::path::Path::new(".")
+        );
+        assert_eq!(
+            resolve_episode_store_parent(std::path::Path::new("/")),
+            std::path::Path::new(".")
+        );
+
+        // 4. redact_e164_numbers boundary & separator-predicate mutant kills:
+        //    - trailing '+' at EOS kills `next < len -> <=`
+        assert_eq!(redact_e164_numbers("trailing +"), "trailing +");
+        //    - E.164 at exact EOS kills `cursor < len -> <=` AND `last_digit_end < len -> <=`
+        assert_eq!(
+            redact_e164_numbers(concat!("+91", "9876543210")),
+            "[REDACTED-E164]"
+        );
+        //    - 15-digit E.164 redacted, 16-digit run NOT redacted
+        assert_eq!(
+            redact_e164_numbers(concat!("+12345", "6789012345")),
+            "[REDACTED-E164]"
+        );
+        assert_eq!(
+            redact_e164_numbers(concat!("+12345", "67890123456")),
+            concat!("+12345", "67890123456")
+        );
+        //    - non-separator mid-digits & double separator kill `(b == ' ' || b == '-') && !prev_sep -> ||`
+        assert_eq!(
+            redact_e164_numbers(concat!("+123x", "45678")),
+            concat!("+123x", "45678")
+        );
+        assert_eq!(
+            redact_e164_numbers(concat!("+91--", "9876543210")),
+            concat!("+91--", "9876543210")
+        );
+        assert_eq!(
+            redact_e164_numbers(concat!("id+91", "9876543210")),
+            concat!("id+91", "9876543210")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_wave48_spawn_episode_ticker_actually_spawns_and_promotes_episode() {
+        let (ok_url, ok_log) =
+            start_custom_telegram_server(200, 200, r#"{"ok":true,"result":{"message_id":701}}"#)
+                .await;
+        let service = make_scripted_service(ok_url);
+        let key = main_feed_key();
+        let cfg = EpisodeConfig::default();
+        let long_ago = epoch_ms_now().saturating_sub(15 * 60_000);
+        let _ =
+            service
+                .episodes
+                .apply_event(key, EpisodeRole::Open, Severity::High, 0, long_ago, &cfg);
+        service.episodes.record_sent(key, Some(701), long_ago);
+        let _ = service.episodes.apply_event(
+            key,
+            EpisodeRole::Resolve,
+            Severity::Low,
+            1,
+            long_ago.saturating_add(1_000),
+            &cfg,
+        );
+        assert_eq!(service.episodes.live_count(), 1);
+        assert_eq!(service.shutdown_tx.receiver_count(), 0);
+
+        NotificationService::spawn_episode_ticker(&service);
+        assert_eq!(
+            service.shutdown_tx.receiver_count(),
+            1,
+            "spawn_episode_ticker must subscribe to shutdown_tx and spawn ticker task \
+             (kills replace spawn_episode_ticker with ())"
+        );
+
+        // Advance past the initial tick + one full flush interval so run_episode_tick executes.
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(
+            super::super::coalescer::DEFAULT_FLUSH_INTERVAL_SECS + 1,
+        ))
+        .await;
+        for _ in 0..40 {
+            tokio::task::yield_now().await;
+            if service.episodes.live_count() == 0 && !ok_log.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            service.episodes.live_count(),
+            0,
+            "spawned episode ticker must promote stable Recovering episode to closed"
+        );
+        assert!(
+            ok_log.lock().unwrap().iter().any(|(k, _)| k == "edit"),
+            "spawned episode ticker must issue the green close edit"
+        );
+        service.shutdown_flush().await;
+    }
+
+    #[tokio::test]
+    async fn test_wave48_run_episode_tick_locks_reopen_and_stale_fallback_mutant_kills() {
+        use std::sync::atomic::AtomicI64;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let token = SecretString::from("test-bot-token".to_string());
+        let cfg = EpisodeConfig::default();
+
+        // 1. Line 2174 (`st.key.family != EpisodeFamily::Boot` -> `==`):
+        //    (a) Live non-Boot episode: holding its shard lock MUST block run_episode_tick.
+        let (ok_url, ok_log) =
+            start_custom_telegram_server(200, 200, r#"{"ok":true,"result":{"message_id":801}}"#)
+                .await;
+        let lock_svc = make_scripted_service(ok_url.clone());
+        let ws_key = main_feed_key();
+        let now_ms = epoch_ms_now();
+        let _ = lock_svc.episodes.apply_event(
+            ws_key,
+            EpisodeRole::Open,
+            Severity::High,
+            0,
+            now_ms,
+            &cfg,
+        );
+        let ws_guard = lock_svc.episode_locks.lock_for(ws_key).lock().await;
+        let blocked = tokio::time::timeout(
+            Duration::from_millis(40),
+            run_episode_tick(
+                &lock_svc.episodes,
+                &lock_svc.boot_dispatch_lock,
+                &lock_svc.episode_locks,
+                &client,
+                &ok_url,
+                &token,
+                "123",
+                None,
+            ),
+        )
+        .await;
+        assert!(
+            blocked.is_err(),
+            "run_episode_tick must acquire non-Boot episode shard lock before ticking \
+             (kills line 2174 `!= -> ==`)"
+        );
+        drop(ws_guard);
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            run_episode_tick(
+                &lock_svc.episodes,
+                &lock_svc.boot_dispatch_lock,
+                &lock_svc.episode_locks,
+                &client,
+                &ok_url,
+                &token,
+                "123",
+                None,
+            ),
+        )
+        .await
+        .expect("run_episode_tick completes promptly once non-Boot shard lock is released");
+
+        //    (b) Live clean Boot episode: holding Boot's episode shard lock MUST NOT block
+        //        run_episode_tick because Boot is filtered out of `candidate_shards`.
+        let boot_lock_svc = make_scripted_service(ok_url.clone());
+        let boot_key = EpisodeKey {
+            family: EpisodeFamily::Boot,
+            conn: 0,
+        };
+        Arc::clone(&boot_lock_svc)
+            .dispatch_boot_episode_event(NotificationEvent::AuthenticationSuccess)
+            .await;
+        assert!(boot_lock_svc.episodes.boot_redrive_candidate().is_none());
+        let _boot_shard_guard = boot_lock_svc.episode_locks.lock_for(boot_key).lock().await;
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            run_episode_tick(
+                &boot_lock_svc.episodes,
+                &boot_lock_svc.boot_dispatch_lock,
+                &boot_lock_svc.episode_locks,
+                &client,
+                &ok_url,
+                &token,
+                "123",
+                None,
+            ),
+        )
+        .await
+        .expect("Boot episode must be excluded from episode_locks candidate_shards");
+
+        // 2. Line 2218 (`live.key == st.key && live.message_id == Some(message_id)`):
+        //    (a) Different live key sharing the same message_id (501) must NOT suppress
+        //        the close edit for MainFeedWs:0 (kills `key == -> !=` and `&& -> ||`).
+        ok_log.lock().unwrap().clear();
+        let diff_key_svc = make_scripted_service(ok_url.clone());
+        let long_ago = now_ms.saturating_sub(15 * 60_000);
+        let _ = diff_key_svc.episodes.apply_event(
+            ws_key,
+            EpisodeRole::Open,
+            Severity::High,
+            0,
+            long_ago,
+            &cfg,
+        );
+        diff_key_svc
+            .episodes
+            .record_sent(ws_key, Some(501), long_ago);
+        let _ = diff_key_svc.episodes.apply_event(
+            ws_key,
+            EpisodeRole::Resolve,
+            Severity::Low,
+            1,
+            long_ago.saturating_add(1_000),
+            &cfg,
+        );
+        let order_key = EpisodeKey {
+            family: EpisodeFamily::OrderUpdateWs,
+            conn: 0,
+        };
+        let _ = diff_key_svc.episodes.apply_event(
+            order_key,
+            EpisodeRole::Open,
+            Severity::High,
+            0,
+            now_ms,
+            &cfg,
+        );
+        diff_key_svc
+            .episodes
+            .record_sent(order_key, Some(501), now_ms);
+        run_episode_tick(
+            &diff_key_svc.episodes,
+            &diff_key_svc.boot_dispatch_lock,
+            &diff_key_svc.episode_locks,
+            &client,
+            &ok_url,
+            &token,
+            "123",
+            None,
+        )
+        .await;
+        assert_eq!(
+            ok_log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(k, _)| k == "edit")
+                .count(),
+            1,
+            "live episode on a DIFFERENT key with same message_id must not skip close edit \
+             (kills line 2218 `key == -> !=` and `&& -> ||`)"
+        );
+
+        //    (b) Reopening the SAME key with the SAME message_id while edit #1 is in flight
+        //        MUST suppress edit #2 (kills line 2218 `message_id == -> !=` and `key == -> !=`).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let barrier_url = format!("http://{addr}");
+        let first_edit_id = Arc::new(AtomicI64::new(0));
+        let edit_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let first_arrived = Arc::new(tokio::sync::Notify::new());
+        let allow_reply = Arc::new(tokio::sync::Notify::new());
+        let srv_first_id = Arc::clone(&first_edit_id);
+        let srv_hits = Arc::clone(&edit_hits);
+        let srv_arrived = Arc::clone(&first_arrived);
+        let srv_allow = Arc::clone(&allow_reply);
+        let srv_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let hit = srv_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                if hit == 1 {
+                    let seen_id = if req.contains("\"message_id\":501") {
+                        501
+                    } else {
+                        502
+                    };
+                    srv_first_id.store(seen_id, Ordering::SeqCst);
+                    srv_arrived.notify_one();
+                    srv_allow.notified().await;
+                }
+                let body = r#"{"ok":true,"result":{"message_id":501}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let reopen_svc = make_scripted_service(barrier_url.clone());
+        let key_a = EpisodeKey {
+            family: EpisodeFamily::MainFeedWs,
+            conn: 0,
+        };
+        let key_b = EpisodeKey {
+            family: EpisodeFamily::MainFeedWs,
+            conn: 1,
+        };
+        for (k, mid) in [(key_a, 501i64), (key_b, 502i64)] {
+            let _ = reopen_svc.episodes.apply_event(
+                k,
+                EpisodeRole::Open,
+                Severity::High,
+                0,
+                long_ago,
+                &cfg,
+            );
+            reopen_svc.episodes.record_sent(k, Some(mid), long_ago);
+            let _ = reopen_svc.episodes.apply_event(
+                k,
+                EpisodeRole::Resolve,
+                Severity::Low,
+                1,
+                long_ago.saturating_add(1_000),
+                &cfg,
+            );
+        }
+        let tick_svc = Arc::clone(&reopen_svc);
+        let tick_client = client.clone();
+        let tick_token = token.clone();
+        let tick_url = barrier_url.clone();
+        let tick_task = tokio::spawn(async move {
+            run_episode_tick(
+                &tick_svc.episodes,
+                &tick_svc.boot_dispatch_lock,
+                &tick_svc.episode_locks,
+                &tick_client,
+                &tick_url,
+                &tick_token,
+                "123",
+                None,
+            )
+            .await;
+        });
+        first_arrived.notified().await;
+        let (reopen_key, reopen_id) = if first_edit_id.load(Ordering::SeqCst) == 501 {
+            (key_b, 502i64)
+        } else {
+            (key_a, 501i64)
+        };
+        // Re-insert the second key with its exact same message_id before edit #2 begins.
+        let _ = reopen_svc.episodes.apply_event(
+            reopen_key,
+            EpisodeRole::Open,
+            Severity::High,
+            0,
+            epoch_ms_now(),
+            &cfg,
+        );
+        reopen_svc
+            .episodes
+            .record_sent(reopen_key, Some(reopen_id), epoch_ms_now());
+        allow_reply.notify_one();
+        tick_task.await.unwrap();
+        srv_handle.abort();
+        assert_eq!(
+            edit_hits.load(Ordering::SeqCst),
+            1,
+            "reopened bubble with same (key, message_id) must skip stale close edit \
+             (kills line 2218 `message_id == -> !=`)"
+        );
+
+        // 3. Line 2235 (`EditOutcome::Fallback | EditOutcome::Transient if *stale`):
+        //    Mock server returns 400 on editMessageText and 200 on sendMessage.
+        let (fb_url, fb_log) = start_custom_telegram_server(
+            200,
+            400,
+            r#"{"ok":false,"description":"Bad Request: message to edit not found"}"#,
+        )
+        .await;
+
+        //    (a) Non-stale Recovering close (`*stale == false`): MUST fall back to sendMessage
+        //        (kills guard `*stale -> true`).
+        let non_stale_svc = make_scripted_service(fb_url.clone());
+        let _ = non_stale_svc.episodes.apply_event(
+            ws_key,
+            EpisodeRole::Open,
+            Severity::High,
+            0,
+            long_ago,
+            &cfg,
+        );
+        non_stale_svc
+            .episodes
+            .record_sent(ws_key, Some(601), long_ago);
+        let _ = non_stale_svc.episodes.apply_event(
+            ws_key,
+            EpisodeRole::Resolve,
+            Severity::Low,
+            1,
+            long_ago.saturating_add(1_000),
+            &cfg,
+        );
+        run_episode_tick(
+            &non_stale_svc.episodes,
+            &non_stale_svc.boot_dispatch_lock,
+            &non_stale_svc.episode_locks,
+            &client,
+            &fb_url,
+            &token,
+            "123",
+            None,
+        )
+        .await;
+        {
+            let entries = fb_log.lock().unwrap();
+            assert_eq!(
+                entries.iter().filter(|(k, _)| k == "send").count(),
+                1,
+                "non-stale close edit fallback must send a fresh green line (kills *stale -> true)"
+            );
+        }
+
+        //    (b) Expired stale Down bubble (`*stale == true`): MUST NOT fall back to sendMessage
+        //        (kills guard `*stale -> false`).
+        fb_log.lock().unwrap().clear();
+        let stale_svc = make_scripted_service(fb_url.clone());
+        let stale_ago = epoch_ms_now().saturating_sub(
+            super::super::episode::EPISODE_DOWN_STALE_EXPIRE_SECS
+                .saturating_mul(1000)
+                .saturating_add(60_000),
+        );
+        let _ = stale_svc.episodes.apply_event(
+            ws_key,
+            EpisodeRole::Open,
+            Severity::High,
+            0,
+            stale_ago,
+            &cfg,
+        );
+        stale_svc.episodes.record_sent(ws_key, Some(602), stale_ago);
+        run_episode_tick(
+            &stale_svc.episodes,
+            &stale_svc.boot_dispatch_lock,
+            &stale_svc.episode_locks,
+            &client,
+            &fb_url,
+            &token,
+            "123",
+            None,
+        )
+        .await;
+        {
+            let entries = fb_log.lock().unwrap();
+            assert_eq!(
+                entries.iter().filter(|(k, _)| k == "edit").count(),
+                1,
+                "stale close must attempt the edit"
+            );
+            assert_eq!(
+                entries.iter().filter(|(k, _)| k == "send").count(),
+                0,
+                "stale close edit failure must NOT send a fresh fallback message \
+                 (kills *stale -> false)"
+            );
+        }
     }
 }

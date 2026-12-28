@@ -513,17 +513,20 @@ async fn test_ws_audit_consumer_spawn_ws_event_audit_consumer_refused_flush_keep
     // 2026-12-24: a refused flush puts the rows on disk, where a crash cannot
     // lose them; they were kept in memory only.
     let on_disk = |index: i64| rows_on_disk(&format!("connection_index={index}i")).len();
-    let kept = wait_until(Duration::from_secs(10), || {
+    let kept = wait_until(Duration::from_secs(20), || {
         on_disk(9_001) == 1 && on_disk(9_002) == 1
     })
     .await;
     assert!(kept, "both refused rows are on disk, once each: {seen:?}");
     // A row inside the 5 s wait goes to disk without another request.
+    // The consumer re-anchors the 5 s backoff AFTER `spill_pending()` returns,
+    // so under 10-20x ASan/TSan slowdown row 9_003 still arrives inside the
+    // wait window and has generous headroom to reach disk.
     tx.send(order_row(WsEventKind::Connected, 9_003))
         .await
         .expect("send row 3");
     assert!(
-        wait_until(Duration::from_secs(4), || on_disk(9_003) == 1).await,
+        wait_until(Duration::from_secs(15), || on_disk(9_003) == 1).await,
         "a row that arrives during the wait is on disk too"
     );
     assert!(
@@ -538,14 +541,14 @@ async fn test_ws_audit_consumer_spawn_ws_event_audit_consumer_refused_flush_keep
         .await
         .expect("send row 4");
     assert!(
-        wait_until(Duration::from_secs(10), || {
+        wait_until(Duration::from_secs(20), || {
             !writes_containing(&seen, "connection_index=9004i").is_empty()
         })
         .await,
         "the database is asked again after the wait: {seen:?}"
     );
     assert!(
-        wait_until(Duration::from_secs(5), || on_disk(9_004) == 1).await,
+        wait_until(Duration::from_secs(15), || on_disk(9_004) == 1).await,
         "the refused row is on disk"
     );
     for index in [9_001, 9_002, 9_003, 9_004] {

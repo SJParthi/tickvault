@@ -355,8 +355,9 @@ fn packing_now() -> Packing {
 }
 
 /// [`Packing::Packed`] only with the switch on and outside both the daily
-/// 09:00-15:45 IST window ([`upload_window_open`]) and a Muhurat session
-/// (`(start, end)` in IST seconds of day), now and a minute from now. Pure.
+/// `09:00-mcx_persist_end_secs_of_day_ist(date)` IST window
+/// ([`upload_window_open`]) and a Muhurat session (`(start, end)` in IST
+/// seconds of day), now and a minute from now. Pure.
 fn packing_at(on: bool, utc_secs: i64, muhurat: Option<(u32, u32)>) -> Packing {
     let quiet = |at: i64| {
         let ist_secs_of_day = at
@@ -377,9 +378,22 @@ fn packing_at(on: bool, utc_secs: i64, muhurat: Option<(u32, u32)>) -> Packing {
 const MARKER_VERSION: u32 = 1;
 
 /// Session window (IST seconds of day) in which the scheduled pass does not
-/// run: 09:00 to 15:45.
+/// run: 09:00 to `mcx_persist_end_secs_of_day_ist(date)` (`23:34 IST` US-DST
+/// summer / `23:59 IST` winter). `SESSION_END_SECS_IST` is the fallback when a
+/// timestamp cannot be mapped to a calendar date.
 const SESSION_START_SECS_IST: i64 = 9 * 3_600;
-pub(crate) const SESSION_END_SECS_IST: i64 = 15 * 3_600 + 45 * 60;
+pub(crate) const SESSION_END_SECS_IST: i64 =
+    (tickvault_common::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST
+        + tickvault_common::constants::MCX_ARRIVAL_GRACE_SECS) as i64;
+
+/// Regular trading-day upload hold end in IST seconds of day on `date`
+/// (`mcx_persist_end_secs_of_day_ist(date)`), shared in lockstep by
+/// [`upload_window_open`], [`upload_window_open_on`], and `raw_upload_watch`.
+/// Pure, O(1).
+#[must_use]
+pub(crate) fn session_end_secs_ist_on(date: chrono::NaiveDate) -> i64 {
+    i64::from(tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date))
+}
 
 /// Counter: segments uploaded (or found already uploaded) and marked.
 pub const RAW_UPLOAD_OK_COUNTER: &str = "tv_raw_frame_upload_ok_total";
@@ -1010,7 +1024,7 @@ fn sidecar_key(canonical: &str, gzip_sha256_hex: &str) -> String {
 }
 
 /// Calendar-aware upload window check at `utc_secs` against an explicit
-/// `calendar` (Wave 44 H5).
+/// `calendar` (Wave 44 H5, Wave 48 Choice B MCX alignment).
 ///
 /// Returns `true` when the scheduled raw-frame upload pass may run (outside
 /// any live market session):
@@ -1018,11 +1032,14 @@ fn sidecar_key(canonical: &str, gzip_sha256_hex: &str) -> String {
 ///   (`special_window_in_force`).
 /// - On a day whose special session replaces ordinary hours (`own_session_secs`),
 ///   open outside that special window.
-/// - On a regular trading day, closed during `[09:00, 15:45)` IST (plus the
-///   fallback Muhurat window if the date is an unpublished Muhurat day).
+/// - On a regular trading day, closed during
+///   `[09:00, mcx_persist_end_secs_of_day_ist(date))` IST (`23:34` US-DST
+///   summer / `23:59` winter, plus the fallback Muhurat window if the date is
+///   an unpublished Muhurat day).
 /// - On a closed NSE holiday or weekend, open all day unless an unpublished
 ///   Muhurat window applies.
-/// - When `calendar` is `None`, falls back to outside `[09:00, 15:45)` IST.
+/// - When `calendar` is `None`, falls back to outside
+///   `[09:00, mcx_persist_end_secs_of_day_ist(date))` IST on weekdays.
 ///
 /// Pure, O(1).
 #[must_use]
@@ -1035,13 +1052,14 @@ pub fn upload_window_open_on(
     let ist_secs = utc_secs.saturating_add(IST_UTC_OFFSET_SECONDS_I64);
     let ist_secs_of_day = ist_secs.rem_euclid(86_400);
     let secs_u32 = u32::try_from(ist_secs_of_day).unwrap_or(0);
-    let in_regular = (SESSION_START_SECS_IST..SESSION_END_SECS_IST).contains(&ist_secs_of_day);
     let in_default_muhurat = (tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
         ..tickvault_common::constants::MUHURAT_PERSIST_END_SECS_OF_DAY_IST)
         .contains(&secs_u32);
     let Some(date) = chrono::DateTime::from_timestamp(ist_secs, 0).map(|dt| dt.date_naive()) else {
-        return !in_regular;
+        return !(SESSION_START_SECS_IST..SESSION_END_SECS_IST).contains(&ist_secs_of_day);
     };
+    let in_regular =
+        (SESSION_START_SECS_IST..session_end_secs_ist_on(date)).contains(&ist_secs_of_day);
     let Some(cal) = calendar else {
         let is_weekday = !matches!(date.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun);
         return !(is_weekday && in_regular);
@@ -1066,21 +1084,23 @@ pub fn upload_window_open_on(
 /// Whether the scheduled pass may run at `utc_secs`: outside the active
 /// market session according to the installed trading calendar (handling
 /// Muhurat/special sessions, shortened `own_session_secs` days, and NSE
-/// holidays/weekends; falling back to outside `09:00–15:45` IST on weekdays
-/// when no covering calendar is installed).
+/// holidays/weekends; falling back to outside
+/// `09:00–mcx_persist_end_secs_of_day_ist(date)` IST on weekdays when no
+/// covering calendar is installed).
 #[must_use]
 pub fn upload_window_open(utc_secs: i64) -> bool {
     use chrono::Datelike as _;
     let ist_secs = utc_secs.saturating_add(IST_UTC_OFFSET_SECONDS_I64);
     let ist_secs_of_day = ist_secs.rem_euclid(86_400);
     let secs_u32 = u32::try_from(ist_secs_of_day).unwrap_or(0);
-    let in_regular = (SESSION_START_SECS_IST..SESSION_END_SECS_IST).contains(&ist_secs_of_day);
     let in_default_muhurat = (tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
         ..tickvault_common::constants::MUHURAT_PERSIST_END_SECS_OF_DAY_IST)
         .contains(&secs_u32);
     let Some(date) = chrono::DateTime::from_timestamp(ist_secs, 0).map(|dt| dt.date_naive()) else {
-        return !in_regular;
+        return !(SESSION_START_SECS_IST..SESSION_END_SECS_IST).contains(&ist_secs_of_day);
     };
+    let in_regular =
+        (SESSION_START_SECS_IST..session_end_secs_ist_on(date)).contains(&ist_secs_of_day);
     if tickvault_common::market_hours::installed_special_window_in_force(date, secs_u32)
         .is_some_and(|(start, end)| (start..end).contains(&secs_u32))
     {
@@ -3237,15 +3257,28 @@ mod tests {
 
     #[test]
     fn test_upload_window_open_is_false_from_0900_to_1540_ist() {
-        // IST = UTC + 5:30. 2026-09-21 00:00 IST = 2026-09-20T18:30:00Z.
-        let midnight_ist: i64 = 1_789_929_000;
-        let at = |h: i64, m: i64| midnight_ist + h * 3_600 + m * 60;
-        assert!(upload_window_open(at(8, 59)));
-        assert!(!upload_window_open(at(9, 0)));
-        assert!(!upload_window_open(at(12, 0)));
-        assert!(!upload_window_open(at(15, 44)));
-        assert!(upload_window_open(at(15, 45)));
-        assert!(upload_window_open(at(23, 0)));
+        // IST = UTC + 5:30. 2026-09-21 (Monday, US-DST summer -> MCX persist end 23:34 IST)
+        // 00:00 IST = 2026-09-20T18:30:00Z.
+        let summer_midnight_ist: i64 = 1_789_929_000;
+        let at_summer = |h: i64, m: i64| summer_midnight_ist + h * 3_600 + m * 60;
+        assert!(upload_window_open(at_summer(8, 59)));
+        assert!(!upload_window_open(at_summer(9, 0)));
+        assert!(!upload_window_open(at_summer(12, 0)));
+        assert!(!upload_window_open(at_summer(15, 45)));
+        assert!(!upload_window_open(at_summer(23, 0)));
+        assert!(!upload_window_open(at_summer(23, 33)));
+        assert!(upload_window_open(at_summer(23, 34)));
+        assert!(upload_window_open(at_summer(23, 59)));
+
+        // 2026-12-16 (Wednesday, US-STD winter -> MCX persist end 23:59 IST):
+        // 86 days after 2026-09-21.
+        let winter_midnight_ist: i64 = summer_midnight_ist + 86 * 86_400;
+        let at_winter = |h: i64, m: i64| winter_midnight_ist + h * 3_600 + m * 60;
+        assert!(upload_window_open(at_winter(8, 59)));
+        assert!(!upload_window_open(at_winter(9, 0)));
+        assert!(!upload_window_open(at_winter(23, 34)));
+        assert!(!upload_window_open(at_winter(23, 58)));
+        assert!(upload_window_open(at_winter(23, 59)));
     }
 
     #[test]
@@ -4709,6 +4742,15 @@ mod tests {
             SegmentOutcome::Failed { .. }
         ));
         drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn test_wave48_session_end_secs_ist_on_summer_and_winter() {
+        let summer = chrono::NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer");
+        let winter = chrono::NaiveDate::from_ymd_opt(2026, 12, 16).expect("winter");
+        assert_eq!(session_end_secs_ist_on(summer), 23 * 3_600 + 34 * 60);
+        assert_eq!(session_end_secs_ist_on(winter), 23 * 3_600 + 59 * 60);
+        assert_eq!(session_end_secs_ist_on(winter), SESSION_END_SECS_IST);
     }
 
     mod packed;

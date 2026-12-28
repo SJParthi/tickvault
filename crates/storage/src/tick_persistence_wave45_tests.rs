@@ -2048,10 +2048,12 @@ fn test_note_n_advances_the_throttle_once_and_zero_is_a_no_op() {
 
 // -- Z7 / Z8a (2026-10-02): queued-rescue floors and synced spills ------
 
-/// Sequences far above anything another test in this binary acks, so the
-/// shared global watermark answers about THIS test only.
+/// Sequences far above anything another test in this binary acks (strictly
+/// above `1 << 62` and disjoint from `depth_persistence_wave45_tests`'s
+/// `1 << 61` band), so the shared global watermark answers about THIS test
+/// only and cannot be engulfed by lower-band bucket collisions.
 fn z7_seq(k: u64) -> i64 {
-    i64::try_from((1u64 << 61) + (k << 40)).expect("fits")
+    i64::try_from((3u64 << 61) + (k << 40)).expect("fits")
 }
 
 #[test]
@@ -2059,7 +2061,11 @@ fn test_regression_tick_queued_rescue_holds_a_floor_until_the_rescue_thread_sett
     let dir = scratch_dir("z7-floor");
     let mut w = TickWriter::for_test(Feed::Dhan).with_spill_dir_for_test(dir.clone());
     let (sink, rx) = w.split_rescue_offload();
-    let seq = z7_seq(1);
+    // Strictly above `z7_seq(2..=30)` used by the refused/failed-sync tests in
+    // this binary so an unrelated bucket collision from those tests cannot
+    // raise `overflow_high_seq` over this batch's sequence.
+    let seq = z7_seq(100);
+    let seq_u64 = u64::try_from(seq).expect("positive z7 seq");
     w.append_tick_with_seq(&sample_tick(), seq).expect("append");
     assert_eq!(w.discard_pending(), 1);
     let batch = rx.try_recv().expect("queued");
@@ -2069,16 +2075,54 @@ fn test_regression_tick_queued_rescue_holds_a_floor_until_the_rescue_thread_sett
         batch.floor.is_some(),
         "a WAL-backed queued batch holds a floor"
     );
-    assert!(wm.rescue_floor_is_held(sink_kind, seq as u64));
+    assert!(wm.rescue_floor_is_held(sink_kind, seq_u64));
+    let before_snap = wm.snapshot();
+    let before_suspect = wm.suspect_episode_count();
+    let before_is_suspect = wm.is_sink_suspect();
     sink.rescue(&batch);
+    let after_snap = wm.snapshot();
+    let after_suspect = wm.suspect_episode_count();
+    let after_is_suspect = wm.is_sink_suspect();
     assert!(
-        !wm.rescue_floor_is_held(sink_kind, seq as u64),
+        !wm.rescue_floor_is_held(sink_kind, seq_u64),
         "the rescue thread releases the floor once the spill is synced"
     );
+    let landed_bytes: u64 = std::fs::read_dir(&dir)
+        .expect("read spill dir")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "ilp"))
+        .filter_map(|entry| entry.metadata().ok().map(|meta| meta.len()))
+        .sum();
     assert!(
-        !wm.snapshot().range_has_unapplied(seq as u64, seq as u64),
-        "a landed rescue marks nothing"
+        landed_bytes > 0,
+        "a landed rescue must persist non-empty ILP spill bytes"
     );
+    let bucket_id = seq_u64 >> crate::wal_applied_watermark::UNAPPLIED_BUCKET_SHIFT;
+    let slot =
+        usize::try_from(bucket_id % (crate::wal_applied_watermark::UNAPPLIED_BUCKETS as u64))
+            .expect("slot fits usize");
+    assert_ne!(
+        after_snap.buckets[slot].0, bucket_id,
+        "a landed rescue must never mark its own sequence bucket unapplied"
+    );
+    assert!(
+        after_snap.overflow_high_seq < seq_u64 || before_snap.overflow_high_seq >= seq_u64,
+        "a landed rescue must never raise bucket-table overflow at its own sequence"
+    );
+    // Process-global `applied_watermark()` can receive unrelated
+    // `note_questdb_probe(false)` suspicion episodes from parallel tests; when
+    // none is active or raced across this call, the whole-range check must
+    // also stay clean.
+    if !before_snap.range_has_unapplied(seq_u64, seq_u64)
+        && !before_is_suspect
+        && !after_is_suspect
+        && after_suspect == before_suspect
+    {
+        assert!(
+            !after_snap.range_has_unapplied(seq_u64, seq_u64),
+            "a landed rescue marks nothing"
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

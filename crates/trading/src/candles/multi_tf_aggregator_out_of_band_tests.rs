@@ -856,3 +856,242 @@ fn test_catch_up_seal_slots_for_segments_boundary_and_zero_cutoff() {
     assert!(tail_cnt > 0);
     assert_eq!(agg.force_seal_all(ignore_seal), 0);
 }
+
+#[test]
+fn test_wave48_mcx_muhurat_evening_boot_drill_break_and_regular_intact() {
+    use tickvault_common::constants::{
+        MCX_CLOSE_SUMMER_SECS_OF_DAY_IST, MCX_CLOSE_WINTER_SECS_OF_DAY_IST,
+    };
+
+    // (a) MCX Muhurat evening boot (17:45 for 18:15-19:15): must NOT mark capture mid-session.
+    let muhurat_day = wave47_ist_day_base(2026, 10, 18);
+    let muhurat_1815: u32 = 18 * 3_600 + 15 * 60;
+    let boot_1745 = muhurat_day + 17 * 3_600 + 45 * 60;
+    let first_tick_1815 = muhurat_day + muhurat_1815 + 1;
+    let resolved_open = resolve_session_open_secs_for_segment(
+        first_tick_1815,
+        EXCHANGE_SEGMENT_MCX_COMM,
+        Some(muhurat_1815),
+        Some(muhurat_1815),
+        false,
+    );
+    assert_eq!(resolved_open, muhurat_1815);
+    assert!(
+        !capture_is_mid_session_for_open(boot_1745, first_tick_1815, resolved_open),
+        "17:45 IST evening boot for 18:15-19:15 MCX Muhurat must NOT be mid-session"
+    );
+    // Exact dial window boundary: 18:10:00 (open - 300s) is not mid-session; 18:10:01 & 18:20 are.
+    let dial_edge = muhurat_day + muhurat_1815 - PRE_OPEN_DIAL_WINDOW_SECS;
+    assert!(!capture_is_mid_session_for_open(
+        dial_edge,
+        first_tick_1815,
+        resolved_open
+    ));
+    assert!(capture_is_mid_session_for_open(
+        dial_edge + 1,
+        first_tick_1815,
+        resolved_open
+    ));
+    assert!(capture_is_mid_session_for_open(
+        muhurat_day + 18 * 3_600 + 20 * 60,
+        first_tick_1815,
+        resolved_open
+    ));
+    assert!(!capture_is_mid_session_for_open(
+        0,
+        first_tick_1815,
+        resolved_open
+    ));
+    assert!(!capture_is_mid_session_for_open(
+        muhurat_day - 60,
+        first_tick_1815,
+        resolved_open
+    ));
+
+    // (b) MCX special-day drill break (09:15-12:30 with break 10:00-11:30) and Muhurat window.
+    let drill_own = (9 * 3_600 + 15 * 60, 12 * 3_600 + 30 * 60);
+    let drill_pause = Some((10 * 3_600, 11 * 3_600 + 30 * 60));
+    for (sod, want_out) in [
+        (9 * 3_600 + 14 * 60 + 59, true),   // pre-open refused
+        (9 * 3_600 + 15 * 60, false),       // Part 1 start admitted
+        (9 * 3_600 + 59 * 60 + 59, false),  // Part 1 end admitted
+        (10 * 3_600, true),                 // drill break start refused
+        (10 * 3_600 + 45 * 60, true),       // drill break middle refused
+        (11 * 3_600 + 29 * 60 + 59, true),  // drill break end-1 refused
+        (11 * 3_600 + 30 * 60, false),      // Part 2 start admitted
+        (12 * 3_600 + 29 * 60 + 59, false), // Part 2 end-1 admitted
+        (12 * 3_600 + 30 * 60, true),       // post-close refused
+    ] {
+        assert_eq!(
+            out_of_own_session(sod, EXCHANGE_SEGMENT_MCX_COMM, drill_own, drill_pause),
+            want_out,
+            "MCX drill break sod={sod}"
+        );
+    }
+    // Special morning session starting at 09:00: MCX honors 09:00 floor while NSE keeps 09:15 floor.
+    let morning_own = (9 * 3_600, 12 * 3_600 + 30 * 60);
+    assert!(out_of_own_session(
+        9 * 3_600 - 1,
+        EXCHANGE_SEGMENT_MCX_COMM,
+        morning_own,
+        None
+    ));
+    assert!(!out_of_own_session(
+        9 * 3_600,
+        EXCHANGE_SEGMENT_MCX_COMM,
+        morning_own,
+        None
+    ));
+    assert!(out_of_own_session(
+        9 * 3_600 + 14 * 60 + 59,
+        EXCHANGE_SEGMENT_NSE_EQ,
+        morning_own,
+        None
+    ));
+    assert!(!out_of_own_session(
+        9 * 3_600 + 15 * 60,
+        EXCHANGE_SEGMENT_NSE_EQ,
+        morning_own,
+        None
+    ));
+    // Muhurat evening window (18:15-19:15): pre-open/post-close MCX ticks refused.
+    let muhurat_own = (muhurat_1815, 19 * 3_600 + 15 * 60);
+    assert!(out_of_own_session(
+        10 * 3_600,
+        EXCHANGE_SEGMENT_MCX_COMM,
+        muhurat_own,
+        None
+    ));
+    assert!(!out_of_own_session(
+        muhurat_1815,
+        EXCHANGE_SEGMENT_MCX_COMM,
+        muhurat_own,
+        None
+    ));
+    assert!(out_of_own_session(
+        19 * 3_600 + 15 * 60,
+        EXCHANGE_SEGMENT_MCX_COMM,
+        muhurat_own,
+        None
+    ));
+
+    // (c) Regular weekday MCX [09:00, 23:30) summer and [09:00, 23:55) winter stay completely intact,
+    // and pre-open 08:30 boot preserves opening bars while 09:05 boot marks mid-session.
+    for (year, month, day_num, close_sod) in [
+        (2026, 6, 15, MCX_CLOSE_SUMMER_SECS_OF_DAY_IST),
+        (2026, 12, 15, MCX_CLOSE_WINTER_SECS_OF_DAY_IST),
+    ] {
+        let day = wave47_ist_day_base(year, month, day_num);
+        let open = day + MCX_CANDLE_SESSION_OPEN_SECS_OF_DAY_IST;
+        let close = day + close_sod;
+        assert!(!capture_is_mid_session(
+            open - 1_800,
+            open + 1,
+            EXCHANGE_SEGMENT_MCX_COMM
+        ));
+        assert!(capture_is_mid_session(
+            open + 300,
+            open + 301,
+            EXCHANGE_SEGMENT_MCX_COMM
+        ));
+
+        let mut agg = MultiTfAggregator::new(FeedStrategy::DEFAULT);
+        agg.set_live_capture_start(open - 1_800); // 08:30 IST boot
+        let mk = |ts: u32, px: f32, vol: u32| {
+            let mut t = tick(500_901, EXCHANGE_SEGMENT_MCX_COMM, ts, px, vol);
+            t.received_at_nanos = (i64::from(ts) - 19_800) * 1_000_000_000;
+            t
+        };
+        assert!(
+            agg.consume_tick(Feed::Dhan, &mk(open - 1, 75_000.0, 1), None, ignore_seal)
+                .out_of_session
+        );
+        let mut sealed_open_m1 = None;
+        assert!(
+            agg.consume_tick(Feed::Dhan, &mk(open + 1, 75_010.0, 200), None, ignore_seal)
+                .folded()
+        );
+        let _ = agg.consume_tick(
+            Feed::Dhan,
+            &mk(open + 61, 75_020.0, 260),
+            None,
+            |_, _, _, tf, st| {
+                if tf == TfIndex::M1 && st.bucket_start_ist_secs == open {
+                    sealed_open_m1 = Some(st);
+                }
+            },
+        );
+        let bar = sealed_open_m1.expect("pre-open boot must preserve regular MCX 09:00 M1 bar");
+        assert_eq!(bar.volume, 200);
+        assert_eq!(agg.withheld_bars_total(), 0);
+        assert!(
+            agg.consume_tick(Feed::Dhan, &mk(close - 1, 75_100.0, 300), None, ignore_seal)
+                .folded()
+        );
+        assert!(
+            agg.consume_tick(Feed::Dhan, &mk(close, 75_110.0, 310), None, ignore_seal)
+                .out_of_session
+        );
+    }
+}
+
+#[test]
+fn test_wave48_replay_held_bar_release_timing_per_timeframe() {
+    let day = wave47_ist_day_base(2026, 6, 15);
+    let base = day + CANDLE_SESSION_OPEN_SECS_OF_DAY_IST; // 09:15:00 IST
+    let mut agg = MultiTfAggregator::new(FeedStrategy::DEFAULT);
+    agg.set_replay_mode(true);
+
+    let mk = |ts: u32, px: f32, vol: u32| {
+        let mut t = tick(600_001, EXCHANGE_SEGMENT_NSE_EQ, ts, px, vol);
+        t.received_at_nanos = (i64::from(ts) - 19_800) * 1_000_000_000;
+        t
+    };
+
+    // Minute 0 (09:15:10) seeds the slot (partial); minute 1 (09:16:10) suppresses partial
+    // M1[09:15] and opens complete M1[09:16]; minute 2 (09:17:10) seals complete M1[09:16]
+    // and holds it in `slot.replay_held` while M3/M5/M15/M30/M60 are still open (not held).
+    let mut emitted_m1: Vec<(u32, f64)> = Vec::new();
+    let push_m1 =
+        |agg: &mut MultiTfAggregator, t: &ParsedTick, out: &mut Vec<(u32, f64)>| -> ConsumeStats {
+            agg.consume_tick(Feed::Dhan, t, None, |_, _, _, tf, st| {
+                if tf == TfIndex::M1 {
+                    out.push((st.bucket_start_ist_secs, st.high));
+                }
+            })
+        };
+    assert!(push_m1(&mut agg, &mk(base + 10, 100.0, 10), &mut emitted_m1).folded());
+    assert!(push_m1(&mut agg, &mk(base + 70, 101.0, 20), &mut emitted_m1).folded());
+    assert!(push_m1(&mut agg, &mk(base + 130, 102.0, 30), &mut emitted_m1).folded());
+    assert!(
+        emitted_m1.is_empty(),
+        "complete M1[09:16] must stay held until M1[09:17] itself seals"
+    );
+
+    // An in-bucket tick on M1[09:17] (09:17:20) seals S1 (not M1): M1[09:16] MUST stay held
+    // (kills && -> || on any_held && would_seal_for_segment and exercises per-tf held isolation).
+    assert!(push_m1(&mut agg, &mk(base + 140, 103.0, 40), &mut emitted_m1).folded());
+    assert!(
+        emitted_m1.is_empty(),
+        "in-bucket M1[09:17] tick must NOT prematurely release held M1[09:16]"
+    );
+
+    // A late tick belonging to M1[09:16] (09:16:40, high=109.0) amends the held bar before release.
+    let _ = push_m1(&mut agg, &mk(base + 100, 109.0, 40), &mut emitted_m1);
+    assert!(emitted_m1.is_empty());
+
+    // Minute 3 (09:18:10) seals M1[09:17] -> releases held M1[09:16] with amended high=109.0!
+    let stats = push_m1(&mut agg, &mk(base + 190, 104.0, 50), &mut emitted_m1);
+    assert!(stats.sealed_count >= 1);
+    assert_eq!(emitted_m1.len(), 1);
+    assert_eq!(emitted_m1[0].0, base + 60);
+    assert!((emitted_m1[0].1 - 109.0).abs() < 1e-6);
+
+    // finish_replay releases the remaining held M1[09:17].
+    let _ = agg.finish_replay(false, |_, _, _, tf, st| {
+        if tf == TfIndex::M1 {
+            emitted_m1.push((st.bucket_start_ist_secs, st.high));
+        }
+    });
+    assert!(emitted_m1.iter().any(|&(start, _)| start == base + 120));
+}

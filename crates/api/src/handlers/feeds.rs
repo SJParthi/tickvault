@@ -219,6 +219,12 @@ fn with_shed_losses(report: FeedHealthReport, lost: u64) -> FeedHealthReport {
     evaluate_feed_health(report.feed, input)
 }
 
+/// Combines NSE/BSE and MCX session open flags so `/api/feeds/health` stays
+/// honest across `15:40–23:55` IST when MCX commodity sockets are live.
+fn combine_any_live_market_open(nse_open: bool, mcx_open: bool) -> bool {
+    nse_open || mcx_open
+}
+
 /// `GET /api/feeds/health` — the truthful per-feed LIVE-FEED health check
 /// (operator 2026-06-22: the ultimate aim). Iterates [`Feed::ALL`] so every feed
 /// (current + future) is reported automatically; each row's verdict comes from
@@ -231,9 +237,13 @@ pub async fn get_feeds_health(State(state): State<SharedAppState>) -> Json<Feeds
     // `is_within_market_hours_ist()` read `true`, so the verdict's
     // market-closed-idle bypass never fired and a stale `auth_rejected` flag
     // re-surfaced the false "refresh the SSM api-key" Down.
-    // `is_trading_session_now()` closes that hole (weekend gate + the
-    // boot-installed TradingCalendar).
-    let market_open = tickvault_common::market_hours::is_trading_session_now();
+    // Choice B MCX parity (Wave 48): keep `market_open` true across BOTH NSE/BSE
+    // sessions and the MCX evening session (`09:00–23:30` summer / `23:55` winter
+    // IST) so `/api/feeds/health` never reports false-OK "market closed — idle is
+    // normal" while MCX sockets are live after 15:40 IST.
+    let nse_open = tickvault_common::market_hours::is_trading_session_now();
+    let mcx_open = tickvault_common::market_hours::is_mcx_session_now();
+    let market_open = combine_any_live_market_open(nse_open, mcx_open);
     let now = now_ist_nanos();
     let registry = state.feed_health();
     let runtime = state.feed_runtime();
@@ -715,5 +725,13 @@ mod tests {
             !body.error.contains("kite"),
             "unknown-feed error must not reflect the URL segment"
         );
+    }
+
+    #[test]
+    fn test_wave48_feeds_market_open_includes_mcx_evening_session() {
+        assert!(!combine_any_live_market_open(false, false));
+        assert!(combine_any_live_market_open(true, false));
+        assert!(combine_any_live_market_open(false, true));
+        assert!(combine_any_live_market_open(true, true));
     }
 }

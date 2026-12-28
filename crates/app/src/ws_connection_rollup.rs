@@ -398,17 +398,17 @@ pub fn add_open_outages(
 }
 
 /// Where an unfinished outage stops counting for the IST day that starts at
-/// `day_start_micros`: the session close, or now when that is earlier. Pure.
+/// `day_start_micros`: the MCX session close for that date (`23:30` summer /
+/// `23:55` winter), or now when that is earlier. Pure, O(1).
 ///
-/// Honest limit: the regular close, also on a Muhurat date.
-const fn open_outage_end_micros(day_start_micros: i64, now_ist_micros: i64) -> i64 {
-    let close = day_start_micros
-        .saturating_add(tickvault_common::constants::MARKET_CLOSE_IST_NANOS / 1_000);
-    if now_ist_micros < close {
-        now_ist_micros
-    } else {
-        close
-    }
+/// Honest limit: regular NSE+MCX close, also on a Muhurat date.
+fn open_outage_end_micros(day_start_micros: i64, now_ist_micros: i64) -> i64 {
+    let ist_day = u32::try_from(day_start_micros.div_euclid(86_400 * MICROS_PER_SEC)).unwrap_or(0);
+    let close_secs =
+        i64::from(tickvault_common::session_window::mcx_close_secs_for_ist_day(ist_day))
+            .max(tickvault_common::constants::MARKET_CLOSE_IST_NANOS / 1_000_000_000);
+    let close = day_start_micros.saturating_add(close_secs.saturating_mul(MICROS_PER_SEC));
+    now_ist_micros.min(close)
 }
 
 /// Fold a `feed_scoreboard_boot::build_episode_day_sql` response into the
@@ -549,18 +549,19 @@ const ROLLUP_HTTP_TIMEOUT_SECS: u64 = 20;
 // rows are missing. Each rollup now re-runs the WHOLE attempt (DDL, reads,
 // build, write) every `ROLLUP_RETRY_INTERVAL_SECS` until it lands, stopping
 // at whichever comes first: `ROLLUP_MAX_ATTEMPTS` (8) attempts, or the next
-// attempt would start after `ROLLUP_RETRY_DEADLINE_SECS_OF_DAY_IST` (16:20
-// IST, inside the 16:30 stop). The attempt cap matters for a forced
-// same-day run started early in the session, which the deadline alone would
-// let loop about 75 times. Only the LAST attempt logs a failure with the
+// attempt would start after `ROLLUP_RETRY_DEADLINE_SECS_OF_DAY_IST` (00:20
+// D+1 IST, 15 minutes inside the 00:35 D+1 MCX stop). The attempt cap matters
+// for a forced same-day run started early in the session, which the deadline
+// alone would let loop all day. Only the LAST attempt logs a failure with the
 // coded error; earlier ones log `info!` with no code and are counted. Cold
 // path: at most 8 attempts a day.
 
 /// Wait between two rollup attempts.
 pub const ROLLUP_RETRY_INTERVAL_SECS: u64 = 300;
 
-/// No rollup attempt starts after 16:20:00 IST (seconds of the IST day).
-pub const ROLLUP_RETRY_DEADLINE_SECS_OF_DAY_IST: u32 = 16 * 3_600 + 20 * 60;
+/// No rollup attempt starts after `00:20:00 D+1` IST (`87_600` session-extended
+/// seconds since trading-day midnight, 15 minutes before the `00:35 D+1` stop).
+pub const ROLLUP_RETRY_DEADLINE_SECS_OF_DAY_IST: u32 = 24 * 3_600 + 20 * 60;
 
 /// At most this many attempts per rollup per run (plan PR AL-2 review).
 pub const ROLLUP_MAX_ATTEMPTS: u32 = 8;
@@ -568,7 +569,7 @@ pub const ROLLUP_MAX_ATTEMPTS: u32 = 8;
 /// `true` when the attempt about to start is the last one: no retries
 /// (`retry_until_deadline` false, a past-day backfill), the attempt cap is
 /// reached (`attempts_made` already made, so this one is number
-/// `attempts_made + 1`), or another attempt would start after 16:20 IST.
+/// `attempts_made + 1`), or another attempt would start after `00:20 D+1` IST.
 /// Pure.
 #[must_use]
 pub fn rollup_attempt_is_final(
@@ -630,11 +631,15 @@ pub fn note_rollup_attempt(outcome: RollupAttemptOutcome) {
 }
 
 /// The wait before the next rollup attempt, or `None` when the next attempt
-/// would start after the 16:20 IST deadline (the current attempt is then
-/// the last). Pure.
+/// would start after the `00:20 D+1` IST deadline (the current attempt is then
+/// the last). Post-midnight wall seconds `< 07:30 IST` normalize into the
+/// trading day's `86_400 + s` session tail. Pure, O(1).
 #[must_use]
 pub fn rollup_retry_delay_secs(now_secs_of_day_ist: u32) -> Option<u64> {
-    let next_start = u64::from(now_secs_of_day_ist).saturating_add(ROLLUP_RETRY_INTERVAL_SECS);
+    let session_secs = tickvault_common::session_window::session_secs_since_trading_day_midnight(
+        now_secs_of_day_ist,
+    );
+    let next_start = u64::from(session_secs).saturating_add(ROLLUP_RETRY_INTERVAL_SECS);
     (next_start <= u64::from(ROLLUP_RETRY_DEADLINE_SECS_OF_DAY_IST))
         .then_some(ROLLUP_RETRY_INTERVAL_SECS)
 }
@@ -784,7 +789,7 @@ pub async fn run_ws_connection_rollup(
                     retry_in_secs = ROLLUP_RETRY_INTERVAL_SECS,
                     "ws_connection_daily: rollup attempt did not land (QuestDB \
                      unreachable or slow) — retrying; the coded error is \
-                     logged only if the last attempt before 16:20 IST fails"
+                     logged only if the last attempt before 00:20 IST fails"
                 );
                 tokio::time::sleep(std::time::Duration::from_secs(ROLLUP_RETRY_INTERVAL_SECS))
                     .await;
@@ -1137,34 +1142,34 @@ mod tests {
     }
 
     #[test]
-    fn test_rollup_retry_delay_secs_retries_until_the_1620_deadline() {
-        // 15:45 IST: the first attempt, more fit before 16:20.
+    fn test_rollup_retry_delay_secs_retries_until_the_0020_deadline() {
+        // 23:45 IST: the first post-MCX attempt, more fit before 00:20 D+1.
         assert_eq!(
-            rollup_retry_delay_secs(15 * 3_600 + 45 * 60),
+            rollup_retry_delay_secs(23 * 3_600 + 45 * 60),
             Some(ROLLUP_RETRY_INTERVAL_SECS)
         );
-        // 16:15:00: the next attempt starts exactly at 16:20, still allowed.
+        // 00:15:00 D+1 (wall secs 900): next attempt starts at 00:20, still allowed.
         assert_eq!(
-            rollup_retry_delay_secs(16 * 3_600 + 15 * 60),
+            rollup_retry_delay_secs(15 * 60),
             Some(ROLLUP_RETRY_INTERVAL_SECS)
         );
-        // 16:15:01: the next would start after 16:20, so this one is the last.
-        assert_eq!(rollup_retry_delay_secs(16 * 3_600 + 15 * 60 + 1), None);
-        // A manual re-run in the evening makes one attempt, as before.
-        assert_eq!(rollup_retry_delay_secs(18 * 3_600), None);
-        // Saturating at the end of the day never panics.
+        // 00:15:01 D+1: next would start after 00:20, so this one is the last.
+        assert_eq!(rollup_retry_delay_secs(15 * 60 + 1), None);
+        // 01:00 D+1: past the 00:20 deadline, makes one attempt.
+        assert_eq!(rollup_retry_delay_secs(3_600), None);
+        // Saturating at the end of u32 never panics.
         assert_eq!(rollup_retry_delay_secs(u32::MAX), None);
     }
 
     #[test]
-    fn test_rollup_retry_schedule_from_1545_makes_eight_attempts() {
-        let mut now = 15 * 3_600 + 45 * 60;
+    fn test_rollup_retry_schedule_from_2345_makes_eight_attempts() {
+        let mut now = 23 * 3_600 + 45 * 60;
         let mut attempts = 1;
         while let Some(delay) = rollup_retry_delay_secs(now) {
             now += u32::try_from(delay).unwrap_or(u32::MAX);
             attempts += 1;
         }
-        // 15:45, 15:50, ..., 16:20.
+        // 23:45, 23:50, 23:55, 00:00, 00:05, 00:10, 00:15, 00:20 D+1.
         assert_eq!(attempts, 8);
         assert_eq!(now, ROLLUP_RETRY_DEADLINE_SECS_OF_DAY_IST);
     }
@@ -1175,7 +1180,7 @@ mod tests {
         // A past-day backfill: the first attempt is the only one.
         assert!(rollup_attempt_is_final(false, 0, ten_am));
         // A forced same-day run at 10:00: the deadline is far away, so only
-        // the cap stops it (it would otherwise loop about 75 times).
+        // the cap stops it.
         for made in 0..ROLLUP_MAX_ATTEMPTS - 1 {
             assert!(!rollup_attempt_is_final(true, made, ten_am), "{made}");
         }
@@ -1194,8 +1199,8 @@ mod tests {
             }
         }
         assert_eq!(made, ROLLUP_MAX_ATTEMPTS);
-        // Near the deadline the clock decides first.
-        assert!(rollup_attempt_is_final(true, 0, 16 * 3_600 + 16 * 60));
+        // Near the 00:20 D+1 deadline (00:16 IST) the clock decides first.
+        assert!(rollup_attempt_is_final(true, 0, 16 * 60));
     }
 
     #[test]
@@ -1289,7 +1294,7 @@ mod tests {
         );
     }
 
-    /// A line that parks at 10:00 and stays parked is down until the close,
+    /// A line that parks at 10:00 and stays parked is down until the MCX close,
     /// not for 0 seconds.
     #[test]
     fn test_add_open_outages_counts_a_line_that_never_came_back() {
@@ -1304,22 +1309,27 @@ mod tests {
                ["dhan","main_feed",1,5,"disconnected",0,0,{first},"eof"],
                ["dhan","main_feed",1,5,"connected",0,0,{back},"ack"],
                ["dhan","main_feed",2,5,"disconnected",0,0,{ten},"shutdown"],
-               ["dhan","main_feed",3,5,"disconnected",0,0,{evening},"eof"]"#,
+               ["dhan","main_feed",3,5,"disconnected",0,0,{after_close},"eof"]"#,
             up = 33_000 * S,
             first = 34_000 * S,
             back = 34_030 * S,
             again = ten + 60 * S,
-            evening = 59_000 * S,
+            after_close = 86_200 * S,
         ));
         let mut out = BTreeMap::new();
         assert_eq!(fold_ws_event_rows(&mut out, &body), Some(9));
-        let end = open_outage_end_micros(0, 59_400 * S);
-        assert_eq!(end, 56_700 * S, "the 15:45 close, not the later check");
+        // day_start_micros = 0 is 1970-01-01 (winter): MCX close is 23:55 (86_100 s).
+        let end = open_outage_end_micros(0, 86_300 * S);
+        assert_eq!(
+            end,
+            86_100 * S,
+            "the 23:55 winter MCX close, not the later check"
+        );
         assert_eq!(add_open_outages(&mut out, &body, end), 1);
         let row = |i: i64| out[&("dhan".to_string(), "main_feed".to_string(), i)].clone();
         assert!(row(0).still_down);
-        assert_eq!(row(0).total_down_secs, 30 + 20_700);
-        assert_eq!(row(0).max_down_secs, 20_700);
+        assert_eq!(row(0).total_down_secs, 30 + (86_100 - 36_000));
+        assert_eq!(row(0).max_down_secs, 86_100 - 36_000);
         // Line 1 came back with no time on its row: 30 s from its drop.
         for (line, down) in [(1, 30), (2, 0), (3, 0)] {
             assert!(!row(line).still_down, "line {line}");

@@ -56,8 +56,8 @@ loki.source.docker "tv_containers" {
 
 local.file_match "errors_jsonl" {
   path_targets = [
-    {"__path__" = "/var/log/tv-app/machine/errors.jsonl*"},
-    {"__path__" = "/var/log/tv-app/errors.jsonl*"},
+    {"__path__" = "/var/log/tv-app/machine/errors.jsonl.2*"},
+    {"__path__" = "/var/log/tv-app/errors.jsonl.2*"},
   ]
 }
 

@@ -272,17 +272,42 @@ impl ClosePlan {
         close_seal_cutoff(wall, watermark, self.sessions(), self.day_end)
     }
 
-    /// Per-segment close-seal cutoff for `segment` (Wave 47, Quote 71):
+    /// Per-segment close-seal cutoff for `segment` (Wave 47 Quote 71, Wave 48 C1):
     /// - Non-MCX segments (`segment != EXCHANGE_SEGMENT_MCX_COMM`) use the
     ///   regular NSE/BSE + Muhurat plan (`15:49:05 IST` on regular days).
-    /// - `EXCHANGE_SEGMENT_MCX_COMM` (`5`) is NEVER force-sealed at `15:49:05`
-    ///   and instead seals cleanly at [`mcx_close_seal_fire_secs_of_day_ist`]
-    ///   (`23:34:05` summer / `23:59:05` winter IST, strictly `< 86_400`).
+    /// - `EXCHANGE_SEGMENT_MCX_COMM` (`5`) checks non-regular Muhurat /
+    ///   special-day sessions in `self.sessions()` FIRST so Muhurat MCX bars
+    ///   seal cleanly at the Muhurat close; on regular trading days it is
+    ///   NEVER force-sealed at `15:49:05` and seals cleanly at
+    ///   [`mcx_close_seal_fire_secs_of_day_ist`] (`23:34:05` summer /
+    ///   `23:59:05` winter IST, strictly `< 86_400`).
     ///
     /// Pure, O(1), zero allocation.
     #[must_use]
     pub fn cutoff_for_segment(&self, wall: u32, watermark: u32, segment: u8) -> u32 {
         if segment == EXCHANGE_SEGMENT_MCX_COMM {
+            if i64::from(wall / SECONDS_PER_DAY) != self.ist_day {
+                return 0;
+            }
+            let day_start = self.day_end.saturating_sub(SECONDS_PER_DAY);
+            let regular_nse = (
+                day_start.saturating_add(TICK_PERSIST_START_SECS_OF_DAY_IST),
+                day_start.saturating_add(TICK_PERSIST_END_SECS_OF_DAY_IST),
+            );
+            let mut has_regular_nse = false;
+            let mut special = [(0u32, 0u32); MAX_SESSIONS];
+            let mut special_len = 0usize;
+            for &session in self.sessions() {
+                if session == regular_nse {
+                    has_regular_nse = true;
+                } else if let Some(slot) = special.get_mut(special_len) {
+                    *slot = session;
+                    special_len += 1;
+                }
+            }
+            if !has_regular_nse && special_len > 0 {
+                return close_seal_cutoff(wall, watermark, &special[..special_len], self.day_end);
+            }
             mcx_close_seal_cutoff(wall, watermark, self.ist_day)
         } else {
             self.cutoff(wall, watermark)
@@ -307,14 +332,17 @@ pub fn mcx_close_seal_fire_secs_of_day_ist(date: chrono::NaiveDate) -> u32 {
     mcx_persist_end_secs_of_day_ist(date).saturating_add(MCX_CLOSE_SEAL_MARGIN_SECS)
 }
 
-/// Close-seal cutoff for `EXCHANGE_SEGMENT_MCX_COMM` on IST day `ist_day`, or
-/// `0` before [`mcx_close_seal_fire_secs_of_day_ist`] (including at `15:49:05`
-/// when NSE/BSE closes) or if no trade of the day has been folded yet.
+/// Close-seal cutoff for `EXCHANGE_SEGMENT_MCX_COMM` on IST day `ist_day`.
 ///
-/// Once `wall >= day_start + mcx_close_seal_fire_secs_of_day_ist(date)` and
-/// `watermark >= day_start + MCX_OPEN_SECS_OF_DAY_IST`, returns
-/// `min(day_start + mcx_persist_end + LONGEST_BUCKET_SECS, day_end)` so every
-/// MCX candle of the session seals cleanly before midnight. Pure, O(1).
+/// Checks Muhurat / special-day sessions (`own_session_on_ist_day` and
+/// holiday Muhurat windows) FIRST (Wave 48 C1) so Muhurat MCX bars seal
+/// cleanly after the Muhurat close instead of waiting until `23:34:05`.
+/// On regular weekdays returns `0` before [`mcx_close_seal_fire_secs_of_day_ist`]
+/// (including at `15:49:05` when NSE/BSE closes) or if no trade of the day has
+/// been folded yet; once `wall >= day_start + mcx_close_seal_fire_secs_of_day_ist(date)`
+/// and `watermark >= day_start + MCX_OPEN_SECS_OF_DAY_IST`, returns
+/// `min(day_start + mcx_persist_end + LONGEST_BUCKET_SECS, day_end)`.
+/// Pure, O(1), zero allocation.
 #[must_use]
 pub fn mcx_close_seal_cutoff(wall: u32, watermark: u32, ist_day: i64) -> u32 {
     if i64::from(wall / SECONDS_PER_DAY) != ist_day {
@@ -331,6 +359,28 @@ pub fn mcx_close_seal_cutoff(wall: u32, watermark: u32, ist_day: i64) -> u32 {
     else {
         return 0;
     };
+    let day_end = day_start.saturating_add(SECONDS_PER_DAY);
+    if let Ok(day_u32) = u32::try_from(ist_day)
+        && let Some((start, end)) = tickvault_common::market_hours::own_session_on_ist_day(day_u32)
+    {
+        let session = [(
+            day_start.saturating_add(start),
+            day_start.saturating_add(end),
+        )];
+        return close_seal_cutoff(wall, watermark, &session, day_end);
+    }
+    if let Some(info) = tickvault_common::market_hours::installed_calendar_session_day(date)
+        && !info.trading
+        && info.muhurat_end_secs.is_some()
+        && let Some((start, end)) =
+            super::mid_session_exit::muhurat_exit_window(i64::from(day_start))
+    {
+        let session = [(
+            day_start.saturating_add(start),
+            day_start.saturating_add(end),
+        )];
+        return close_seal_cutoff(wall, watermark, &session, day_end);
+    }
     let mcx_start = day_start.saturating_add(MCX_OPEN_SECS_OF_DAY_IST);
     if watermark < mcx_start {
         return 0;
@@ -339,7 +389,6 @@ pub fn mcx_close_seal_cutoff(wall: u32, watermark: u32, ist_day: i64) -> u32 {
     if wall < fire_at {
         return 0;
     }
-    let day_end = day_start.saturating_add(SECONDS_PER_DAY);
     let persist_end = day_start.saturating_add(mcx_persist_end_secs_of_day_ist(date));
     persist_end.saturating_add(LONGEST_BUCKET_SECS).min(day_end)
 }

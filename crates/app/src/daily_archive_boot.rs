@@ -536,17 +536,47 @@ const fn sweep_waits_for_muhurat(
         )
 }
 
-/// Whether a trading day's daily archive sweep must wait for live MCX Choice B
-/// capture to end (Wave 47, RT3-H3): waits until
+/// Pure check for whether a trading day's daily archive sweep must wait for
+/// live MCX Choice B capture AND today's `contract_name_repair` to settle
+/// (Wave 47 RT3-H3 + Wave 48 C2): waits through
 /// `mcx_persist_end_secs_of_day_ist(session_date)` (`23:34` summer / `23:59`
-/// winter IST) on regular trading days, never running at `15:45 IST` during
-/// live MCX evening traffic. Closed holidays and weekends return `false`.
-/// Pure over the installed calendar (`session_info`), O(1).
+/// winter) and, while `repair_state` is `Pending`, through the bounded
+/// post-repair cutoff (`repair_start_secs + EXPORT_SOFT_WAIT_SECS`) so today's
+/// partitions are not archived before blank contract names are repaired.
+/// Once `repair_state` is `Clean` or `GaveUpWithFailures` (or past cutoff),
+/// archival proceeds immediately after `mcx_persist_end`. Pure, O(1).
+#[must_use]
+pub fn sweep_waits_for_mcx_with_repair(
+    session_date: NaiveDate,
+    now_session_secs: u32,
+    repair_state: crate::contract_name_repair_boot::RepairDayState,
+) -> bool {
+    let mcx_end = tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(session_date);
+    if now_session_secs < mcx_end {
+        return true;
+    }
+    if repair_state == crate::contract_name_repair_boot::RepairDayState::Pending {
+        let repair_cutoff =
+            crate::contract_name_repair_boot::repair_start_secs_for(session_date, true, None)
+                .saturating_add(crate::brutex_export_boot::EXPORT_SOFT_WAIT_SECS);
+        return now_session_secs < repair_cutoff;
+    }
+    false
+}
+
+/// Whether a trading day's daily archive sweep must wait for live MCX Choice B
+/// capture or today's `contract_name_repair` to settle (Wave 47 RT3-H3 +
+/// Wave 48 C2). Closed holidays and weekends return `false`. O(1).
 #[must_use]
 pub fn sweep_waits_for_mcx(session_date: NaiveDate, now_session_secs: u32) -> bool {
-    tickvault_storage::partition_archive::daily_export::session_info(session_date).trading
-        && now_session_secs
-            < tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(session_date)
+    if !tickvault_storage::partition_archive::daily_export::session_info(session_date).trading {
+        return false;
+    }
+    let repair_state = crate::contract_name_repair_boot::repair_state_for(
+        session_date,
+        now_session_secs >= SECS_PER_DAY,
+    );
+    sweep_waits_for_mcx_with_repair(session_date, now_session_secs, repair_state)
 }
 
 /// Hands the drain hold what a daily pass left (PR AA step 6, AA-5): its
@@ -2010,18 +2040,58 @@ mod tests {
 
     #[test]
     fn test_sweep_waits_for_mcx_blocks_live_mcx_summer_and_winter() {
+        use crate::contract_name_repair_boot::RepairDayState;
         let summer = NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer");
         let winter = NaiveDate::from_ymd_opt(2026, 12, 16).expect("winter");
         let saturday = NaiveDate::from_ymd_opt(2026, 12, 19).expect("saturday");
-        // Summer trading day: waits through 23:33:59, opens at 23:34:00.
-        assert!(sweep_waits_for_mcx(summer, 15 * 3_600 + 45 * 60));
-        assert!(sweep_waits_for_mcx(summer, 23 * 3_600 + 33 * 60 + 59));
-        assert!(!sweep_waits_for_mcx(summer, 23 * 3_600 + 34 * 60));
-        // Winter trading day: waits through 23:58:59, opens at 23:59:00 and post-midnight 00:05 D+1.
-        assert!(sweep_waits_for_mcx(winter, 15 * 3_600 + 45 * 60));
-        assert!(sweep_waits_for_mcx(winter, 23 * 3_600 + 58 * 60 + 59));
-        assert!(!sweep_waits_for_mcx(winter, 23 * 3_600 + 59 * 60));
-        assert!(!sweep_waits_for_mcx(winter, SECS_PER_DAY + 5 * 60));
+        // Live MCX capture always blocks, regardless of repair state.
+        assert!(sweep_waits_for_mcx_with_repair(
+            summer,
+            15 * 3_600 + 45 * 60,
+            RepairDayState::Clean
+        ));
+        assert!(sweep_waits_for_mcx_with_repair(
+            summer,
+            23 * 3_600 + 33 * 60 + 59,
+            RepairDayState::Clean
+        ));
+        assert!(sweep_waits_for_mcx_with_repair(
+            winter,
+            23 * 3_600 + 58 * 60 + 59,
+            RepairDayState::Clean
+        ));
+        // Once MCX ends AND repair is Clean/GaveUpWithFailures, archival opens immediately.
+        assert!(!sweep_waits_for_mcx_with_repair(
+            summer,
+            23 * 3_600 + 34 * 60,
+            RepairDayState::Clean
+        ));
+        assert!(!sweep_waits_for_mcx_with_repair(
+            winter,
+            23 * 3_600 + 59 * 60,
+            RepairDayState::Clean
+        ));
+        assert!(!sweep_waits_for_mcx_with_repair(
+            winter,
+            SECS_PER_DAY + 5 * 60,
+            RepairDayState::GaveUpWithFailures
+        ));
+        // While repair is Pending, sweep waits past 23:34/23:59/00:05 until repair settles or cutoff passes.
+        assert!(sweep_waits_for_mcx(summer, 23 * 3_600 + 34 * 60));
+        assert!(sweep_waits_for_mcx(winter, 23 * 3_600 + 59 * 60));
+        assert!(sweep_waits_for_mcx(winter, SECS_PER_DAY + 5 * 60));
+        let winter_cutoff =
+            SECS_PER_DAY + 4 * 60 + crate::brutex_export_boot::EXPORT_SOFT_WAIT_SECS;
+        assert!(sweep_waits_for_mcx_with_repair(
+            winter,
+            winter_cutoff - 1,
+            RepairDayState::Pending
+        ));
+        assert!(!sweep_waits_for_mcx_with_repair(
+            winter,
+            winter_cutoff,
+            RepairDayState::Pending
+        ));
         // Weekend/closed day never waits for MCX.
         assert!(!sweep_waits_for_mcx(saturday, 16 * 3_600));
     }

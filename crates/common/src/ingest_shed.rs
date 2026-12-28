@@ -756,14 +756,19 @@ pub fn seconds_to_disk_full(
 /// Uses the exchange calendar when present:
 /// - On a day whose special/Muhurat session replaces ordinary hours
 ///   ([`TradingCalendar::own_session_secs`]), counts down to that session's end.
-/// - On a regular trading day, counts down to `TICK_PERSIST_END_SECS_OF_DAY_IST`
-///   (extended if the calendar also schedules a later evening Muhurat session).
+/// - On a regular trading day, counts down to
+///   [`crate::session_window::mcx_persist_end_secs_of_day_ist`] (`23:34 IST`
+///   summer / `23:59 IST` winter, Choice B MCX close + arrival grace) so
+///   burn-rate disk exhaustion protection stays armed across both NSE
+///   (`09:00..15:45`) and MCX (`09:00..23:59`) live trading (extended if the
+///   calendar also schedules an even later special session).
 /// - On a non-regular Muhurat trading day (weekend/holiday Diwali session),
 ///   counts down to the published Muhurat end, or
 ///   `MUHURAT_PERSIST_END_SECS_OF_DAY_IST` if times are not yet published.
 /// - On a closed NSE holiday or regular weekend, returns `None` (no capture
 ///   session is active, so exhaustion projection is inert).
-/// - When `calendar` is `None`, falls back to `TICK_PERSIST_END_SECS_OF_DAY_IST`.
+/// - When `calendar` is `None`, falls back to
+///   [`crate::session_window::mcx_persist_end_secs_of_day_ist`].
 ///
 /// Pure, O(1).
 #[must_use]
@@ -772,7 +777,7 @@ pub fn seconds_left_in_capture_window_on(
     date: chrono::NaiveDate,
     secs_of_day_ist: u32,
 ) -> Option<u32> {
-    let regular_end = crate::constants::TICK_PERSIST_END_SECS_OF_DAY_IST;
+    let regular_end = crate::session_window::mcx_persist_end_secs_of_day_ist(date);
     let Some(cal) = calendar else {
         return regular_end.checked_sub(secs_of_day_ist);
     };
@@ -783,8 +788,6 @@ pub fn seconds_left_in_capture_window_on(
         let mut end = regular_end;
         if let Some((_start, special_end)) = cal.muhurat_session_secs(date) {
             end = end.max(special_end);
-        } else if cal.is_muhurat_trading_day(date) {
-            end = end.max(crate::constants::MUHURAT_PERSIST_END_SECS_OF_DAY_IST);
         }
         return end.checked_sub(secs_of_day_ist);
     }
@@ -804,26 +807,32 @@ fn calendar_covers_capture_date(
         || cal.special_window_in_force(date, secs_of_day_ist).is_some()
 }
 
-/// Seconds left in the capture window, or `None` once it has closed (or on a
-/// closed holiday/weekend when a calendar covering the current year is installed).
-///
-/// The window is the one the writers actually use — `TICK_PERSIST_*` on regular
-/// trading days, or the calendar's Muhurat/special session window on special
-/// days. Burn happens while the feed is up; once the session closes there is
-/// nothing left to protect against.
-#[must_use]
-pub fn seconds_left_in_capture_window(secs_of_day_ist: u32) -> Option<u32> {
-    let today_ist = chrono::Utc::now()
-        .timestamp()
+fn seconds_left_in_capture_window_at(utc_secs: i64, secs_of_day_ist: u32) -> Option<u32> {
+    let today_ist = utc_secs
         .checked_add(crate::constants::IST_UTC_OFFSET_SECONDS_I64)
         .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
         .map(|dt| dt.date_naive());
     let Some(date) = today_ist else {
-        return crate::constants::TICK_PERSIST_END_SECS_OF_DAY_IST.checked_sub(secs_of_day_ist);
+        return (crate::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST
+            + crate::constants::MCX_ARRIVAL_GRACE_SECS)
+            .checked_sub(secs_of_day_ist);
     };
     let cal = crate::market_hours::installed_session_calendar()
         .filter(|c| calendar_covers_capture_date(c, date, secs_of_day_ist));
     seconds_left_in_capture_window_on(cal, date, secs_of_day_ist)
+}
+
+/// Seconds left in the capture window, or `None` once it has closed (or on a
+/// closed holiday/weekend when a calendar covering the current year is installed).
+///
+/// The window covers the full Choice B trading day — up to
+/// [`crate::session_window::mcx_persist_end_secs_of_day_ist`] (`23:34 IST`
+/// summer / `23:59 IST` winter) on regular trading days, or the calendar's
+/// Muhurat/special session window on special days. Burn happens while the feed
+/// is up; once the session closes there is nothing left to protect against.
+#[must_use]
+pub fn seconds_left_in_capture_window(secs_of_day_ist: u32) -> Option<u32> {
+    seconds_left_in_capture_window_at(chrono::Utc::now().timestamp(), secs_of_day_ist)
 }
 
 /// Will the disk outlast the session? The whole decision, in one comparison.
@@ -1627,24 +1636,46 @@ mod tests {
         assert!(seconds_to_disk_full(just_under + 1_000, 0, 1_000, 2 * H).is_some());
     }
 
+    fn today_mcx_persist_end() -> u32 {
+        let today_ist = chrono::Utc::now()
+            .timestamp()
+            .checked_add(crate::constants::IST_UTC_OFFSET_SECONDS_I64)
+            .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+            .map(|dt| dt.date_naive())
+            .expect("valid IST date");
+        crate::session_window::mcx_persist_end_secs_of_day_ist(today_ist)
+    }
+
     #[test]
     fn the_2026_08_28_session_is_caught_before_the_disk_fills() {
-        // Two hours in: 314 GB at open, so ~273 GB left, burning 5.75 MB/s.
-        // 47,478 s to full against 16,800 s of capture window remaining — the
-        // disk comfortably outlasts the session, so nothing sheds. Correct.
-        let free_at_11 = 314_000_000_000 - (RATE_2026_08_28 * 2 * H);
-        let to_full = seconds_to_disk_full(314_000_000_000, 0, free_at_11, 2 * H)
+        // Under Choice B MCX persist close (23:34 IST summer / 23:59 IST winter),
+        // at 11:00 IST there are ~45,240..46,740 s of capture window remaining.
+        // A 500 GB volume at open burning 5.75 MB/s (~79,756 s to full, >1.7x
+        // remaining window) comfortably outlasts the full NSE+MCX day -> None.
+        let free_at_11_ample = 500_000_000_000 - (RATE_2026_08_28 * 2 * H);
+        let to_full_ample = seconds_to_disk_full(500_000_000_000, 0, free_at_11_ample, 2 * H)
             .expect("a two-hour window is a measurement");
         let left = seconds_left_in_capture_window(39_600).expect("11:00 is inside the window");
         assert_eq!(
-            decide_shed_level_by_exhaustion(ShedLevel::None, to_full, left),
+            decide_shed_level_by_exhaustion(ShedLevel::None, to_full_ample, left),
             ShedLevel::None,
-            "a disk that outlasts the session must not shed"
+            "a disk that comfortably outlasts the NSE+MCX session must not shed"
+        );
+
+        // 314 GB at open burning 5.75 MB/s (~47,478 s to full) sits inside the
+        // [1.0, 1.5) margin against the full NSE+MCX day -> sheds InlineDepth.
+        let free_at_11_mid = 314_000_000_000 - (RATE_2026_08_28 * 2 * H);
+        let to_full_mid = seconds_to_disk_full(314_000_000_000, 0, free_at_11_mid, 2 * H)
+            .expect("a two-hour window is a measurement");
+        assert_eq!(
+            decide_shed_level_by_exhaustion(ShedLevel::None, to_full_mid, left),
+            ShedLevel::InlineDepth,
+            "a disk with <1.5x margin to MCX close must shed inline depth"
         );
 
         // Now the case that matters: same rate, but the volume started the day
-        // far fuller — 60 GB free at 11:00. 10,434 s to full against 16,800 s
-        // of session left. It does NOT survive the day.
+        // far fuller — 60 GB free at 11:00 (10,434 s to full). It does NOT
+        // survive the day (neither at 11:00 nor during 18:00 MCX evening trade).
         let to_full_tight = seconds_to_disk_full(
             60_000_000_000 + RATE_2026_08_28 * 2 * H,
             0,
@@ -1656,6 +1687,13 @@ mod tests {
             decide_shed_level_by_exhaustion(ShedLevel::None, to_full_tight, left),
             ShedLevel::AllDepth,
             "a disk that runs out before the close must shed every depth row"
+        );
+        let left_mcx_evening = seconds_left_in_capture_window(18 * 3_600)
+            .expect("18:00 IST must remain inside the Choice B MCX capture window");
+        assert_eq!(
+            decide_shed_level_by_exhaustion(ShedLevel::None, to_full_tight, left_mcx_evening),
+            ShedLevel::AllDepth,
+            "burn-rate exhaustion must stay armed during 15:45..23:59 live MCX trading"
         );
     }
 
@@ -1677,10 +1715,13 @@ mod tests {
 
     #[test]
     fn a_closed_capture_window_holds_rather_than_restoring() {
-        // After 15:45 nothing is burning, so the clock is not evidence about
-        // the disk. Restoring belongs to the free-space measurement.
-        assert_eq!(seconds_left_in_capture_window(56_700), Some(0));
-        assert_eq!(seconds_left_in_capture_window(56_701), None);
+        // Choice B MCX persist close keeps the window armed past 15:45/16:00 IST
+        // and closes at mcx_persist_end_secs_of_day_ist(today_ist).
+        let end = today_mcx_persist_end();
+        assert_eq!(seconds_left_in_capture_window(56_700), Some(end - 56_700));
+        assert_eq!(seconds_left_in_capture_window(57_600), Some(end - 57_600));
+        assert_eq!(seconds_left_in_capture_window(end), Some(0));
+        assert_eq!(seconds_left_in_capture_window(end + 1), None);
         assert_eq!(
             decide_shed_level_by_exhaustion(ShedLevel::AllDepth, u64::MAX, 0),
             ShedLevel::AllDepth,
@@ -2072,7 +2113,11 @@ mod tests {
 
     #[test]
     fn test_seconds_left_in_capture_window_tracks_ist_cutoff() {
-        let end = crate::constants::TICK_PERSIST_END_SECS_OF_DAY_IST;
+        let end = today_mcx_persist_end();
+        assert_eq!(
+            seconds_left_in_capture_window(16 * 3_600),
+            Some(end - 16 * 3_600)
+        );
         assert_eq!(seconds_left_in_capture_window(end - 600), Some(600));
         assert_eq!(seconds_left_in_capture_window(end), Some(0));
         assert_eq!(seconds_left_in_capture_window(end + 1), None);
@@ -2439,10 +2484,10 @@ mod tests {
                     session_end_ist: String::new(),
                 },
                 MuhuratTradingEntry {
-                    date: "2026-11-10".to_string(), // Weekday Muhurat with published evening times
-                    name: "Diwali Published Weekday".to_string(),
-                    session_start_ist: "18:00".to_string(),
-                    session_end_ist: "19:15".to_string(),
+                    date: "2026-06-17".to_string(), // Summer weekday with late special session past 23:34
+                    name: "Summer Late Special".to_string(),
+                    session_start_ist: "23:00".to_string(),
+                    session_end_ist: "23:50".to_string(),
                 },
                 MuhuratTradingEntry {
                     date: "2026-11-15".to_string(), // Sunday Muhurat with unpublished times
@@ -2455,22 +2500,42 @@ mod tests {
         };
         let cal = TradingCalendar::from_config(&cfg).expect("valid calendar");
 
-        // Regular weekday trading day (Tue 2026-01-27): closes at TICK_PERSIST_END_SECS_OF_DAY_IST.
-        let regular = chrono::NaiveDate::from_ymd_opt(2026, 1, 27).expect("date");
+        // Regular winter weekday trading day (Tue 2026-01-27): closes at 23:59 IST (86_340).
+        // 16:00 IST (57_600) stays armed throughout live MCX trading.
+        let regular_winter = chrono::NaiveDate::from_ymd_opt(2026, 1, 27).expect("date");
+        let winter_end = crate::session_window::mcx_persist_end_secs_of_day_ist(regular_winter);
+        assert_eq!(winter_end, 86_340);
         assert_eq!(
-            seconds_left_in_capture_window_on(
-                Some(&cal),
-                regular,
-                crate::constants::TICK_PERSIST_END_SECS_OF_DAY_IST - 600
-            ),
+            seconds_left_in_capture_window_on(Some(&cal), regular_winter, 16 * 3_600),
+            Some(winter_end - 16 * 3_600)
+        );
+        assert_eq!(
+            seconds_left_in_capture_window_on(Some(&cal), regular_winter, winter_end - 600),
             Some(600)
         );
         assert_eq!(
-            seconds_left_in_capture_window_on(
-                Some(&cal),
-                regular,
-                crate::constants::TICK_PERSIST_END_SECS_OF_DAY_IST + 1
-            ),
+            seconds_left_in_capture_window_on(Some(&cal), regular_winter, winter_end),
+            Some(0)
+        );
+        assert_eq!(
+            seconds_left_in_capture_window_on(Some(&cal), regular_winter, winter_end + 1),
+            None
+        );
+
+        // Regular summer weekday trading day (Tue 2026-06-16): closes at 23:34 IST (84_840).
+        let regular_summer = chrono::NaiveDate::from_ymd_opt(2026, 6, 16).expect("date");
+        let summer_end = crate::session_window::mcx_persist_end_secs_of_day_ist(regular_summer);
+        assert_eq!(summer_end, 84_840);
+        assert_eq!(
+            seconds_left_in_capture_window_on(Some(&cal), regular_summer, 16 * 3_600),
+            Some(summer_end - 16 * 3_600)
+        );
+        assert_eq!(
+            seconds_left_in_capture_window_on(Some(&cal), regular_summer, summer_end),
+            Some(0)
+        );
+        assert_eq!(
+            seconds_left_in_capture_window_on(Some(&cal), regular_summer, summer_end + 1),
             None
         );
 
@@ -2489,7 +2554,7 @@ mod tests {
         );
 
         // Diwali Sunday Muhurat (2026-11-08, 18:00-19:15 IST = 64_800..69_300):
-        // At 18:30 (66_600) there are 2_700s left; past 19:15 returns None.
+        // Own session replaces regular hours: at 18:30 there are 45m left; past 19:15 -> None.
         let muhurat = chrono::NaiveDate::from_ymd_opt(2026, 11, 8).expect("date");
         assert_eq!(
             seconds_left_in_capture_window_on(Some(&cal), muhurat, 18 * 3_600 + 30 * 60),
@@ -2500,22 +2565,27 @@ mod tests {
             None
         );
 
-        // Weekday Muhurat without published times extends to MUHURAT_PERSIST_END_SECS_OF_DAY_IST.
+        // Weekday Muhurat without published times uses Choice B MCX persist close (winter 23:59).
         let unpub = chrono::NaiveDate::from_ymd_opt(2026, 11, 9).expect("date");
+        let unpub_end = crate::session_window::mcx_persist_end_secs_of_day_ist(unpub);
         assert_eq!(
-            seconds_left_in_capture_window_on(
-                Some(&cal),
-                unpub,
-                crate::constants::MUHURAT_PERSIST_END_SECS_OF_DAY_IST - 300
-            ),
+            seconds_left_in_capture_window_on(Some(&cal), unpub, unpub_end - 300),
             Some(300)
         );
 
-        // Weekday Muhurat WITH published evening times (18:00-19:15) extends past 15:40.
-        let pub_weekday = chrono::NaiveDate::from_ymd_opt(2026, 11, 10).expect("date");
+        // Summer weekday with published late special session (23:00-23:50) extends past 23:34 to 23:50.
+        let pub_summer_late = chrono::NaiveDate::from_ymd_opt(2026, 6, 17).expect("date");
         assert_eq!(
-            seconds_left_in_capture_window_on(Some(&cal), pub_weekday, 18 * 3_600 + 45 * 60),
-            Some(30 * 60)
+            seconds_left_in_capture_window_on(Some(&cal), pub_summer_late, 23 * 3_600 + 40 * 60),
+            Some(10 * 60)
+        );
+        assert_eq!(
+            seconds_left_in_capture_window_on(
+                Some(&cal),
+                pub_summer_late,
+                23 * 3_600 + 50 * 60 + 1
+            ),
+            None
         );
 
         // Non-trading Sunday Muhurat without published times falls back to MUHURAT_PERSIST_END_SECS_OF_DAY_IST.
@@ -2529,18 +2599,23 @@ mod tests {
             Some(180)
         );
 
-        // Without calendar, falls back safely to regular TICK_PERSIST_END_SECS_OF_DAY_IST.
+        // Without calendar, falls back safely to Choice B MCX persist close for that date.
+        let sat_end = crate::session_window::mcx_persist_end_secs_of_day_ist(saturday);
         assert_eq!(
-            seconds_left_in_capture_window_on(
-                None,
-                saturday,
-                crate::constants::TICK_PERSIST_END_SECS_OF_DAY_IST - 120
-            ),
+            seconds_left_in_capture_window_on(None, saturday, sat_end - 120),
             Some(120)
+        );
+        assert_eq!(
+            seconds_left_in_capture_window_on(None, saturday, sat_end + 1),
+            None
         );
 
         // Calendar date coverage helper covers 2026 holidays, Muhurat dates, and rejects uncovered years.
-        assert!(calendar_covers_capture_date(&cal, regular, 11 * 3_600));
+        assert!(calendar_covers_capture_date(
+            &cal,
+            regular_winter,
+            11 * 3_600
+        ));
         assert!(calendar_covers_capture_date(&cal, muhurat, 18 * 3_600));
         let uncovered = chrono::NaiveDate::from_ymd_opt(2035, 1, 10).expect("date");
         assert!(!calendar_covers_capture_date(&cal, uncovered, 11 * 3_600));
@@ -2677,6 +2752,97 @@ mod tests {
             );
             assert_eq!(lvl_mature, ShedLevel::None);
             assert_eq!(state.by_exhaustion, ShedLevel::None);
+        }
+    }
+
+    #[test]
+    fn test_wave48_mcx_capture_window_burn_protection_and_clock_fallback() {
+        // Out-of-range UTC timestamps fall back cleanly to winter MCX persist close (86_340).
+        let winter_end = crate::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST
+            + crate::constants::MCX_ARRIVAL_GRACE_SECS;
+        assert_eq!(winter_end, 86_340);
+        assert_eq!(
+            seconds_left_in_capture_window_at(i64::MAX, 86_000),
+            Some(340)
+        );
+        assert_eq!(
+            seconds_left_in_capture_window_at(i64::MAX, winter_end),
+            Some(0)
+        );
+        assert_eq!(
+            seconds_left_in_capture_window_at(i64::MAX, winter_end + 1),
+            None
+        );
+        assert_eq!(
+            seconds_left_in_capture_window_at(i64::MIN, 86_000),
+            Some(340)
+        );
+
+        // IST offset (+05:30) rollover across 2026-03-07 (winter) -> 2026-03-08 (US DST summer):
+        // 2026-03-07 18:00 UTC = 2026-03-07 23:30 IST (winter, end = 86_340)
+        // 2026-03-07 19:00 UTC = 2026-03-08 00:30 IST (summer, end = 84_840)
+        let utc_winter = chrono::NaiveDate::from_ymd_opt(2026, 3, 7)
+            .expect("date")
+            .and_hms_opt(18, 0, 0)
+            .expect("hms")
+            .and_utc()
+            .timestamp();
+        let utc_summer = chrono::NaiveDate::from_ymd_opt(2026, 3, 7)
+            .expect("date")
+            .and_hms_opt(19, 0, 0)
+            .expect("hms")
+            .and_utc()
+            .timestamp();
+        assert_eq!(
+            seconds_left_in_capture_window_at(utc_winter, 84_840),
+            Some(1_500)
+        );
+        assert_eq!(
+            seconds_left_in_capture_window_at(utc_summer, 84_840),
+            Some(0)
+        );
+        assert_eq!(seconds_left_in_capture_window_at(utc_summer, 84_841), None);
+
+        // Burn-rate exhaustion stays armed during live MCX trading (16:00 & 22:00 IST)
+        // and clears to None once MCX persist close is reached (Some(0) and None).
+        let elapsed = MIN_BURN_OBSERVATION_SECS + 60;
+        for mcx_evening_secs in [16 * 3_600_u32, 22 * 3_600_u32] {
+            let mut state = ShedSignalState::default();
+            let (lvl, stf, _) = decide_shed_level_all_signals_tracked(
+                &mut state,
+                0.55,
+                Some(20_000_000_000),
+                0,
+                false,
+                Some((140_000_000_000, 100)),
+                100 + elapsed,
+                mcx_evening_secs,
+                0,
+            );
+            assert!(stf.is_some());
+            assert_eq!(state.by_exhaustion, ShedLevel::AllDepth);
+            assert_eq!(lvl, ShedLevel::AllDepth);
+        }
+
+        let end = today_mcx_persist_end();
+        for closed_secs in [end, end + 1] {
+            let mut state = ShedSignalState {
+                by_exhaustion: ShedLevel::AllDepth,
+                ..ShedSignalState::default()
+            };
+            let (lvl, _, _) = decide_shed_level_all_signals_tracked(
+                &mut state,
+                0.55,
+                Some(20_000_000_000),
+                0,
+                false,
+                Some((140_000_000_000, 100)),
+                100 + elapsed,
+                closed_secs,
+                0,
+            );
+            assert_eq!(state.by_exhaustion, ShedLevel::None);
+            assert_eq!(lvl, ShedLevel::None);
         }
     }
 }

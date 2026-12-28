@@ -399,6 +399,14 @@ impl SilentSwapRegister {
     #[doc(hidden)]
     #[must_use]
     pub fn try_take_elapsed(&self, connection_index: u8) -> TakeElapsed {
+        self.try_take_elapsed_with(connection_index, backoff_step)
+    }
+
+    fn try_take_elapsed_with(
+        &self,
+        connection_index: u8,
+        mut on_backoff: impl FnMut(u32),
+    ) -> TakeElapsed {
         let Some(slot) = self.slots.get(usize::from(connection_index)) else {
             return TakeElapsed::None;
         };
@@ -408,7 +416,7 @@ impl SilentSwapRegister {
             if phase != PHASE_CLEARING {
                 break;
             }
-            backoff_step(attempt);
+            on_backoff(attempt);
         }
         if phase == PHASE_CLEARING {
             phase = slot.state.load(Ordering::Acquire) & PHASE_MASK;
@@ -1647,5 +1655,84 @@ mod tests {
             }),
             "poll_in must invoke record_first_packet and publish sum"
         );
+    }
+
+    #[test]
+    fn test_wave48_try_take_elapsed_kills_clearing_spin_and_zero_latency_mutants() {
+        let reg = SilentSwapRegister::new();
+        let mut watch = SilentSwapWatch::new_in(&reg, SLOT);
+        let t0 = Instant::now();
+        let contract = inst(61_235, ExchangeSegment::NseFno);
+
+        // 1. Exact 0 ns elapsed latency (`v == 0`): kills `v < 0 -> v <= 0`.
+        watch.arm_in(&reg, contract, t0, ARM_NANOS, AFTER);
+        assert_eq!(
+            reg.note_packet(
+                SLOT,
+                61_235,
+                ExchangeSegment::NseFno.binary_code(),
+                ARM_NANOS
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            reg.try_take_elapsed(SLOT),
+            TakeElapsed::Ready(0),
+            "0 ns elapsed latency must be accepted as Ready(0), not discarded as None"
+        );
+        assert_eq!(reg.try_take_elapsed(SLOT), TakeElapsed::None);
+
+        // 2. Non-clearing slot exits spin loop on attempt 0 with ZERO backoff calls:
+        //    kills `phase != PHASE_CLEARING -> phase == PHASE_CLEARING`.
+        watch.arm_in(&reg, contract, t0, ARM_NANOS, AFTER);
+        assert_eq!(
+            reg.note_packet(
+                SLOT,
+                61_235,
+                ExchangeSegment::NseFno.binary_code(),
+                ARM_NANOS
+            ),
+            Some(0)
+        );
+        let mut backoff_calls = 0_u32;
+        assert_eq!(
+            reg.try_take_elapsed_with(SLOT, |_| {
+                backoff_calls = backoff_calls.saturating_add(1);
+            }),
+            TakeElapsed::Ready(0)
+        );
+        assert_eq!(
+            backoff_calls, 0,
+            "PHASE_EMPTY must break out of the clearing spin loop immediately"
+        );
+
+        // 3. Slot starting in PHASE_CLEARING spins until the preempted reader
+        //    publishes `elapsed_nanos` and stores PHASE_EMPTY during backoff(0):
+        //    double-kills `phase != PHASE_CLEARING -> phase == PHASE_CLEARING`.
+        watch.arm_in(&reg, contract, t0, ARM_NANOS, AFTER);
+        let slot = &reg.slots[usize::from(SLOT)];
+        let epoch = slot.state.load(Ordering::Acquire) & !PHASE_MASK;
+        slot.state.store(epoch | PHASE_CLEARING, Ordering::Release);
+        let mut clearing_backoffs = 0_u32;
+        let res = reg.try_take_elapsed_with(SLOT, |attempt| {
+            clearing_backoffs = clearing_backoffs.saturating_add(1);
+            if attempt == 0 {
+                slot.elapsed_nanos.store(777, Ordering::Release);
+                slot.state.store(epoch | PHASE_EMPTY, Ordering::Release);
+            }
+        });
+        assert_eq!(res, TakeElapsed::Ready(777));
+        assert_eq!(clearing_backoffs, 1);
+
+        // 4. Permanently stuck PHASE_CLEARING runs the full bounded spin budget.
+        slot.state.store(epoch | PHASE_CLEARING, Ordering::Release);
+        let mut stuck_backoffs = 0_u32;
+        assert_eq!(
+            reg.try_take_elapsed_with(SLOT, |_| {
+                stuck_backoffs = stuck_backoffs.saturating_add(1);
+            }),
+            TakeElapsed::Clearing
+        );
+        assert_eq!(stuck_backoffs, MAX_TAKE_ELAPSED_ATTEMPTS);
     }
 }

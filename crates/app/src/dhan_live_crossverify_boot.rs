@@ -1098,7 +1098,7 @@ fn classify_completeness(
     let floor = i64::from(latest.floor_fold_secs);
     let done = i64::from(latest.done_unix_secs);
     let today = floor >= day.day_start_fold_secs
-        && floor < day.day_start_fold_secs.saturating_add(SECS_PER_DAY as i64);
+        && floor <= day.day_start_fold_secs.saturating_add(SECS_PER_DAY as i64);
     if today && floor >= day.close_fold_secs && done >= day.live_final_unix_secs {
         return Some(Completeness::Final);
     }
@@ -1170,8 +1170,20 @@ impl ReadinessSource for ProductionReadiness<'_> {
     }
 
     async fn staged_spill(&self, date: chrono::NaiveDate) -> std::io::Result<SpillStaged> {
+        use tickvault_storage::seal_spill::staged_production_spill_records_for_day as spill_on;
+        let next = (crate::clock_offset_page::ist_date_of_unix_secs(self.now_unix_secs()) > date)
+            .then(|| date.succ_opt())
+            .flatten();
         tokio::task::spawn_blocking(move || {
-            tickvault_storage::seal_spill::staged_production_spill_records_for_day(date)
+            tickvault_storage::seal_spill::staged_production_spill_records_for_day(date).and_then(
+                |mut s| {
+                    if let Some(n) = next.map(spill_on).transpose()? {
+                        s.staged = s.staged.saturating_add(n.staged);
+                        s.parked = s.parked.max(n.parked);
+                    }
+                    Ok(s)
+                },
+            )
         })
         .await
         .unwrap_or_else(|join| Err(std::io::Error::other(join)))
@@ -1225,7 +1237,7 @@ impl ReadinessTracker {
         let floor = i64::from(floor);
         floor >= self.day.close_fold_secs
             && floor
-                < self
+                <= self
                     .day
                     .day_start_fold_secs
                     .saturating_add(SECS_PER_DAY as i64)
@@ -7282,6 +7294,8 @@ mod tests {
             at(None, Some(progress(CLOSE + 30, 9)), false),
             Some(Completeness::Final)
         );
+        let mid = progress(86_400, 0);
+        assert_eq!(at(None, Some(mid), false), Some(Completeness::Final));
         let early = progress(CLOSE, -1);
         assert_eq!(at(None, Some(early), false), None);
         assert_eq!(at(None, Some(early), true), Some(Completeness::Unknown));
@@ -7308,7 +7322,7 @@ mod tests {
             })
         );
         // A floor that is not today's never reads Final or Frozen.
-        for floor in [CLOSE - 86_400, 86_400 + 10, -1] {
+        for floor in [CLOSE - 86_400, 86_400 + 1, 86_400 + 10, -1] {
             let p = progress(floor, 5);
             assert_eq!(at(Some(p), Some(p), false), None, "{floor}");
             assert_eq!(

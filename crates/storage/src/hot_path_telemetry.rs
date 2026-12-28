@@ -1605,7 +1605,8 @@ pub fn spawn_publisher(
             let mut off_drain_tick_age: Option<metrics::Gauge> = None;
             // APPROVED: Arc::clone once at thread spawn, cold path
             let session_calendar = std::sync::Arc::clone(&calendar);
-            let mut day = crate::host_capacity_minute::DayVerdict::with_calendar(calendar);
+            let mut day =
+                crate::host_capacity_minute::DayVerdict::with_calendar_mcx_choice_b(calendar);
             loop {
                 let now = Instant::now();
                 let readings = publish_once(&mut handles, now);
@@ -1881,7 +1882,7 @@ fn signal_label(i: usize) -> (&'static str, &'static str) {
     }
 }
 
-/// True inside the persist window `[09:00, 15:40)` IST for `secs_of_day`.
+/// True inside the NSE persist window `[09:00, 15:45)` IST for `secs_of_day`.
 #[must_use]
 pub fn is_in_session_secs_of_day(secs_of_day: u32) -> bool {
     (tickvault_common::constants::TICK_PERSIST_START_SECS_OF_DAY_IST
@@ -1889,10 +1890,21 @@ pub fn is_in_session_secs_of_day(secs_of_day: u32) -> bool {
         .contains(&secs_of_day)
 }
 
-/// Calendar-aware session check at Unix `utc_secs` (Wave-33 Attacker 3 H5):
-/// returns `true` during `[09:00, 15:40)` IST on NSE trading days (excluding
-/// weekends and NSE holidays), OR during a configured Muhurat trading session
-/// (published `session_start_ist..session_end_ist`, or fallback
+/// True inside the Choice B live capture window
+/// `[09:00, mcx_persist_end_secs_of_day_ist(date))` IST (`23:34` US-DST summer /
+/// `23:59` winter) on `date`. Pure, O(1).
+#[must_use]
+pub fn is_in_session_secs_of_day_on(date: chrono::NaiveDate, secs_of_day: u32) -> bool {
+    let end = tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date);
+    (tickvault_common::constants::TICK_PERSIST_START_SECS_OF_DAY_IST..end).contains(&secs_of_day)
+}
+
+/// Calendar-aware session check at Unix `utc_secs` (Wave-33 Attacker 3 H5,
+/// Choice B MCX parity): returns `true` during
+/// `[09:00, mcx_persist_end_secs_of_day_ist(date))` IST on regular trading days
+/// (excluding weekends, NSE holidays, and `own_session_secs` special days), OR
+/// during a configured Muhurat / special trading session (published
+/// `special_window_in_force` / `muhurat_session_secs`, or fallback
 /// `[MUHURAT_PERSIST_START, MUHURAT_PERSIST_END)` when a Muhurat date has no
 /// published times). Pure, O(1).
 #[must_use]
@@ -1914,7 +1926,12 @@ pub fn is_in_session_at_with_calendar(
             .rem_euclid(i64::from(tickvault_common::constants::SECONDS_PER_DAY)),
     )
     .unwrap_or(0);
-    if calendar.is_trading_day(date) && is_in_session_secs_of_day(sod) {
+    if calendar.own_session_secs(date).is_some() {
+        return calendar
+            .special_window_in_force(date, sod)
+            .is_some_and(|(start, end)| (start..end).contains(&sod));
+    }
+    if calendar.is_trading_day(date) && is_in_session_secs_of_day_on(date, sod) {
         return true;
     }
     if let Some((start, end)) = calendar.muhurat_session_secs(date) {
@@ -1926,18 +1943,18 @@ pub fn is_in_session_at_with_calendar(
             .contains(&sod)
 }
 
-/// Process-wide calendar-aware session check at the current wall clock
-/// (Wave-33 Attacker 3 H5): delegates to `market_hours::is_trading_session_now()`
-/// (which consults the installed `TradingCalendar` for holidays, weekends, and
-/// published Muhurat windows) plus the fallback `[18:00, 19:30)` IST window for
-/// a Muhurat date without published times. O(1).
+/// Process-wide installed-calendar Choice B session check at `utc_secs`:
+/// returns `true` during `[09:00, mcx_persist_end_secs_of_day_ist(date))` IST
+/// on regular trading days (covering NSE daytime, MCX evening, and the 4-minute
+/// MCX arrival grace tail) plus configured or fallback Muhurat sessions. O(1).
 #[must_use]
-pub fn is_in_session_now_calendar_aware() -> bool {
-    if tickvault_common::market_hours::is_trading_session_now() {
+pub fn is_in_session_at_installed(utc_secs: i64) -> bool {
+    if tickvault_common::market_hours::is_trading_session_at(utc_secs)
+        || tickvault_common::market_hours::is_mcx_session_at(utc_secs)
+    {
         return true;
     }
-    let Some(ist) = chrono::Utc::now()
-        .timestamp()
+    let Some(ist) = utc_secs
         .checked_add(i64::from(
             tickvault_common::constants::IST_UTC_OFFSET_SECONDS,
         ))
@@ -1946,16 +1963,45 @@ pub fn is_in_session_now_calendar_aware() -> bool {
         return false;
     };
     let date = ist.date_naive();
-    let sod = u32::try_from(
-        ist.timestamp()
-            .rem_euclid(i64::from(tickvault_common::constants::SECONDS_PER_DAY)),
-    )
-    .unwrap_or(0);
+    let day_secs = i64::from(tickvault_common::constants::SECONDS_PER_DAY);
+    let sod = u32::try_from(ist.timestamp().rem_euclid(day_secs)).unwrap_or(0);
+    let ist_day = u32::try_from(ist.timestamp().div_euclid(day_secs)).ok();
+    if ist_day
+        .and_then(tickvault_common::market_hours::own_session_on_ist_day)
+        .is_some()
+    {
+        return false;
+    }
+    if is_in_session_secs_of_day_on(date, sod) {
+        let trading_day = tickvault_common::market_hours::covered_calendar_session_day(date)
+            .map_or_else(
+                || {
+                    !matches!(
+                        chrono::Datelike::weekday(&date),
+                        chrono::Weekday::Sat | chrono::Weekday::Sun
+                    )
+                },
+                |day| day.trading,
+            );
+        if trading_day {
+            return true;
+        }
+    }
     tickvault_common::market_hours::installed_muhurat_session_secs(date).is_none()
         && tickvault_common::market_hours::installed_calendar_says_muhurat(date) == Some(true)
         && (tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
             ..tickvault_common::constants::MUHURAT_PERSIST_END_SECS_OF_DAY_IST)
             .contains(&sod)
+}
+
+/// Process-wide calendar-aware Choice B session check at the current wall clock
+/// (Wave-33 Attacker 3 H5, Wave-48 MCX parity): stays `true` throughout NSE
+/// daytime AND MCX evening `[09:00, mcx_persist_end_secs_of_day_ist(date))` IST
+/// on regular trading days (and Muhurat windows) so `HOT-PATH-STALL-01` remains
+/// armed and `memory_watchdog` suppresses non-urgent `malloc_trim(0)`. O(1).
+#[must_use]
+pub fn is_in_session_now_calendar_aware() -> bool {
+    is_in_session_at_installed(chrono::Utc::now().timestamp())
 }
 
 /// Writes the `HOT-PATH-STALL-01` line (paged via CloudWatch → Telegram).

@@ -165,11 +165,15 @@ const _: () = assert!(
     "session end drifted from the canonical common-crate constant"
 );
 
-/// Market-hours window used for the "boot occurred in-session" gate of the
-/// process-death reconciler ([09:00, 15:45) IST — the ws_event_audit
-/// `market_hours` convention; Wave-19A SEBI CAS 2.0).
+/// Market-hours window used for the NSE capture minutes & "boot occurred
+/// in-session" gate (`[09:00, 15:45)` NSE; MCX extends through `23:55` via
+/// [`MCX_MARKET_HOURS_END_SECS_OF_DAY_IST`]).
 pub const MARKET_HOURS_START_SECS_OF_DAY_IST: u32 = 9 * 3600;
 pub const MARKET_HOURS_END_SECS_OF_DAY_IST: u32 = 15 * 3600 + 45 * 60;
+/// MCX winter close (`23:55:00` IST = `86_100`) — outer bound of the
+/// in-session reconciler window so evening MCX boots still reconcile.
+pub const MCX_MARKET_HOURS_END_SECS_OF_DAY_IST: u32 =
+    tickvault_common::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST;
 
 const _: () = assert!(
     MARKET_HOURS_END_SECS_OF_DAY_IST as i64 * NANOS_PER_SEC
@@ -285,11 +289,11 @@ pub fn log_scoreboard_skip(date: chrono::NaiveDate) -> bool {
     is_session
 }
 
-/// `true` when `secs_of_day` is inside the market-hours window the
-/// reconciler gates on ([09:00, 15:30) IST). Pure.
+/// `true` when `secs_of_day` is inside the combined NSE + MCX market-hours
+/// window the reconciler gates on (`[09:00, 23:55)` IST). Pure.
 #[must_use]
 pub fn is_in_market_hours_secs(secs_of_day_ist: u32) -> bool {
-    (MARKET_HOURS_START_SECS_OF_DAY_IST..MARKET_HOURS_END_SECS_OF_DAY_IST)
+    (MARKET_HOURS_START_SECS_OF_DAY_IST..MCX_MARKET_HOURS_END_SECS_OF_DAY_IST)
         .contains(&secs_of_day_ist)
 }
 
@@ -356,16 +360,16 @@ pub fn validate_scoreboard_backfill_date(
 
 /// Validate `[scoreboard] trigger_secs_of_day_ist` at spawn (round-2
 /// hostile review 2026-07-10): a typo'd value ≥ 86400 sleeps past the
-/// 16:30 auto-stop every day — the task is cancelled at shutdown (silent
+/// scheduled auto-stop every day — the task is cancelled at shutdown (silent
 /// teardown by design), so NO row, NO Telegram and NO Aborted page ever
 /// fires; a tiny value turns every 08:31 boot into an empty-morning
 /// catch-up whose all-zero rows own the day. Legal range:
-/// [session end (15:30) .. 23:59:59] IST. Out-of-range falls back to the
+/// [session end (15:45) .. 23:59:59] IST. Out-of-range falls back to the
 /// 15:45 default; returns `(effective_trigger, was_invalid)` so the caller
 /// logs SCOREBOARD-01 loudly. Pure.
 #[must_use]
 pub fn sanitize_scoreboard_trigger(configured_secs_of_day_ist: u32) -> (u32, bool) {
-    // APPROVED: SESSION_END_SECS_OF_DAY_IST = 56_400 fits u32 trivially.
+    // APPROVED: SESSION_END_SECS_OF_DAY_IST = 56_700 fits u32 trivially.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let lo = SESSION_END_SECS_OF_DAY_IST as u32;
     if (lo..86_400).contains(&configured_secs_of_day_ist) {
@@ -398,21 +402,21 @@ pub fn sanitize_scoreboard_trigger(configured_secs_of_day_ist: u32) -> (u32, boo
 
 const MICROS_PER_SEC: i64 = 1_000_000;
 
-/// Latest trigger that still fires BEFORE the prod box's scheduled 16:30
-/// IST auto-stop, with flush headroom (16:15). An ACCEPTED trigger past
-/// this sleeps into the EventBridge stop every day — graceful shutdown
-/// cancels the task silently by design, so the whole deliverable is
-/// disabled with zero signal (round 4, 2026-07-10: the sanitizer's wide
-/// [15:30, 24:00) bound re-admitted the exact silent-teardown failure its
-/// own doc names). The bound stays wide (a manually-run box legitimately
-/// triggers later); the spawn site WARNS loudly instead.
-pub const SCOREBOARD_TRIGGER_AUTO_STOP_WARN_SECS: u32 = 16 * 3600 + 15 * 60; // 58_500
+/// Latest trigger that still fires BEFORE the prod box's scheduled `00:35 D+1`
+/// IST auto-stop, with 15-minute flush headroom (`00:20 D+1` = `87_600`
+/// session-extended seconds since trading-day midnight). An accepted trigger
+/// at/past this sleeps into the EventBridge stop every day — graceful shutdown
+/// cancels the task silently by design, so the spawn site WARNS loudly instead.
+pub const SCOREBOARD_TRIGGER_AUTO_STOP_WARN_SECS: u32 =
+    tickvault_common::constants::SCHEDULED_DAILY_STOP_SESSION_SECS_IST - 15 * 60; // 87_600
 
-/// `true` when an accepted trigger fires at/after the 16:15 IST warn
-/// threshold — on the auto-stopped prod box it would never fire. Pure.
+/// `true` when an accepted trigger fires at/after the `00:20 D+1` IST warn
+/// threshold (15 minutes before the `00:35 D+1` scheduled daily stop). Pure.
 #[must_use]
 pub fn scoreboard_trigger_after_auto_stop(effective_trigger_secs_of_day_ist: u32) -> bool {
-    effective_trigger_secs_of_day_ist >= SCOREBOARD_TRIGGER_AUTO_STOP_WARN_SECS
+    tickvault_common::session_window::session_secs_since_trading_day_midnight(
+        effective_trigger_secs_of_day_ist,
+    ) >= SCOREBOARD_TRIGGER_AUTO_STOP_WARN_SECS
 }
 
 fn day_bounds_nanos(target_ist_day: u64) -> (i64, i64) {
@@ -2057,16 +2061,26 @@ pub struct SynthesizedProcessDeath {
     pub post_close_restart: bool,
 }
 
-/// `true` when this boot's connect ts is AT/AFTER the session close
-/// (15:30 IST) of the PRIOR row's day — the post-close-restart ambiguity
-/// window (see [`SynthesizedProcessDeath::post_close_restart`]). Pure.
+/// MCX-aware market-hours close second for the IST day of `prior_ts_ist_nanos`:
+/// `23:30` summer / `23:55` winter via `mcx_close_secs_for_ist_day`, never
+/// earlier than `MARKET_HOURS_END_SECS_OF_DAY_IST`. Pure, O(1).
+fn mcx_market_hours_end_secs_for_nanos(prior_ts_ist_nanos: i64) -> i64 {
+    let ist_day = u32::try_from(prior_ts_ist_nanos.div_euclid(86_400 * NANOS_PER_SEC)).unwrap_or(0);
+    i64::from(tickvault_common::session_window::mcx_close_secs_for_ist_day(ist_day))
+        .max(i64::from(MARKET_HOURS_END_SECS_OF_DAY_IST))
+}
+
+/// `true` when this boot's connect ts is AT/AFTER the MCX session close
+/// (`23:30` summer / `23:55` winter IST) of the PRIOR row's day — the
+/// post-close-restart ambiguity window (see
+/// [`SynthesizedProcessDeath::post_close_restart`]). Pure.
 #[must_use]
 pub fn is_post_close_connect(prior_ts_ist_nanos: i64, connect_ts_ist_nanos: i64) -> bool {
     let day_start = prior_ts_ist_nanos
         .div_euclid(86_400 * NANOS_PER_SEC)
         .saturating_mul(86_400 * NANOS_PER_SEC);
-    let mh_end =
-        day_start.saturating_add(i64::from(MARKET_HOURS_END_SECS_OF_DAY_IST) * NANOS_PER_SEC);
+    let mh_end = day_start
+        .saturating_add(mcx_market_hours_end_secs_for_nanos(prior_ts_ist_nanos) * NANOS_PER_SEC);
     connect_ts_ist_nanos >= mh_end
 }
 
@@ -2155,7 +2169,8 @@ pub fn is_up_kind(event_kind: &str) -> bool {
 }
 
 /// `true` when the DEATH WINDOW `[prior_ts, connect_ts]` overlaps the
-/// market-hours window ([09:00, 15:30) IST) of the prior row's day. Pure.
+/// combined NSE + MCX market-hours window (`[09:00, MCX close)` IST) of the
+/// prior row's day. Pure.
 ///
 /// This is the round-2 CRITICAL fix: on a normal day the app boots ~08:31
 /// and the `connected` rows are stamped ~08:34 PRE-market; a clean session
@@ -2170,8 +2185,8 @@ fn death_window_overlaps_market_hours(prior_ts_ist_nanos: i64, connect_ts_ist_na
         .saturating_mul(86_400 * NANOS_PER_SEC);
     let mh_start =
         day_start.saturating_add(i64::from(MARKET_HOURS_START_SECS_OF_DAY_IST) * NANOS_PER_SEC);
-    let mh_end =
-        day_start.saturating_add(i64::from(MARKET_HOURS_END_SECS_OF_DAY_IST) * NANOS_PER_SEC);
+    let mh_end = day_start
+        .saturating_add(mcx_market_hours_end_secs_for_nanos(prior_ts_ist_nanos) * NANOS_PER_SEC);
     prior_ts_ist_nanos.max(mh_start) < connect_ts_ist_nanos.min(mh_end)
 }
 
@@ -3142,7 +3157,7 @@ pub async fn run_feed_scoreboard(
                     retry_in_secs = ROLLUP_RETRY_INTERVAL_SECS,
                     "feed_scoreboard: a QuestDB read or write did not succeed — \
                      retrying the whole aggregation; the coded error is logged \
-                     only if the last attempt before 16:20 IST fails"
+                     only if the last attempt before 00:20 IST fails"
                 );
                 tokio::time::sleep(Duration::from_secs(ROLLUP_RETRY_INTERVAL_SECS)).await;
             }
@@ -4493,10 +4508,11 @@ mod tests {
         assert!(!is_in_market_hours_secs(9 * 3600 - 1));
         assert!(is_in_market_hours_secs(9 * 3600));
         assert!(is_in_market_hours_secs(12 * 3600));
-        // 2026-12-08: SEBI CAS 2.0 runs to 15:45; exclusive bound is 15:45.
+        // NSE CAS 2.0 + MCX evening capture run through 23:55 IST (exclusive).
         assert!(is_in_market_hours_secs(15 * 3600 + 30 * 60));
-        assert!(is_in_market_hours_secs(15 * 3600 + 44 * 60 + 59));
-        assert!(!is_in_market_hours_secs(15 * 3600 + 45 * 60));
+        assert!(is_in_market_hours_secs(15 * 3600 + 45 * 60));
+        assert!(is_in_market_hours_secs(23 * 3600 + 54 * 60 + 59));
+        assert!(!is_in_market_hours_secs(23 * 3600 + 55 * 60));
     }
 
     #[test]
@@ -5410,7 +5426,7 @@ mod tests {
                 true,
             ),
             ev(
-                day_ts(56_700), // 15:45 IST connect (post-close)
+                day_ts(84_600), // 23:30 IST connect (post-MCX summer close on DAY=2026-07-10)
                 "dhan",
                 "main_feed",
                 "connected",
@@ -5419,7 +5435,7 @@ mod tests {
                 false,
             ),
         ];
-        let deaths = synthesize_process_death_episodes(&crash_then_late_restart, day_ts(56_100));
+        let deaths = synthesize_process_death_episodes(&crash_then_late_restart, day_ts(84_300));
         assert_eq!(deaths.len(), 1, "in-session death must synthesize");
         // Round-3 revision: the 15:45 reconnect landed POST-close, so the
         // death is ambiguous with a clean scheduled stop — the row is
@@ -5507,11 +5523,11 @@ mod tests {
             ),
         ];
         assert!(synthesize_process_death_episodes(&sleeping, day_ts(39_600)).is_empty());
-        // OUT-OF-SESSION death window (prior up row at 16:35, flag false)
-        // → nothing (post-close idle churn, not an in-session death).
+        // OUT-OF-SESSION death window (prior up row at 23:35 after summer
+        // 23:30 MCX close, flag false) → nothing (post-close idle churn).
         let post_close = vec![
             ev(
-                day_ts(59_700), // 16:35 IST
+                day_ts(84_900), // 23:35 IST (after 23:30 summer MCX close)
                 "dhan",
                 "main_feed",
                 "connected",
@@ -5520,7 +5536,7 @@ mod tests {
                 false,
             ),
             ev(
-                day_ts(60_300), // 16:45 IST connect
+                day_ts(85_500), // 23:45 IST connect
                 "dhan",
                 "main_feed",
                 "connected",
@@ -5529,7 +5545,7 @@ mod tests {
                 false,
             ),
         ];
-        assert!(synthesize_process_death_episodes(&post_close, day_ts(60_000)).is_empty());
+        assert!(synthesize_process_death_episodes(&post_close, day_ts(85_200)).is_empty());
         // No post-boot connect row (yet) → nothing (no deterministic ts).
         let no_connect = vec![ev(
             day_ts(36_000),
@@ -5550,16 +5566,9 @@ mod tests {
 
     #[test]
     fn test_synthesize_post_close_stop_then_evening_start_topology() {
-        // Round 3 (MEDIUM): the documented ops workflow — the 16:30
-        // scheduled auto-stop (a clean SIGTERM teardown persists NO
-        // disconnect row) → same-day manual evening start at 17:30. The
-        // evening boot pairs [morning 08:34 connect, 17:30 connect]: the
-        // window overlaps the session, but the reconnect landed
-        // POST-close, so the death is indistinguishable from the clean
-        // stop. The episode IS synthesized (forensic row) but flagged
-        // post_close_restart + stamped off-market so it never becomes a
-        // phantom in-market restart that re-writes the day's completed
-        // scorecard (restarts+1 / blame_ours+1 / partial floor).
+        // Round 3 (MEDIUM) + Wave 48 (MCX close): scheduled stop after summer
+        // 23:30 MCX close → same-day manual post-close start at 23:45.
+        // DAY 20_644 is 2026-07-10 (summer): MCX close is 23:30 (84_600 s).
         let rows = vec![
             ev(
                 day_ts(30_840), // 08:34 IST morning connect
@@ -5571,7 +5580,7 @@ mod tests {
                 false,
             ),
             ev(
-                day_ts(63_000), // 17:30 IST evening connect
+                day_ts(85_500), // 23:45 IST post-MCX-close connect
                 "groww",
                 "groww_bridge",
                 "connected",
@@ -5580,7 +5589,7 @@ mod tests {
                 false,
             ),
         ];
-        let boot = day_ts(62_940); // 17:29 IST manual evening boot
+        let boot = day_ts(85_440); // 23:44 IST manual post-close boot
         let deaths = synthesize_process_death_episodes(&rows, boot);
         assert_eq!(deaths.len(), 1, "the forensic row still exists");
         assert!(deaths[0].post_close_restart);
@@ -5606,20 +5615,21 @@ mod tests {
         fold_episode_into_tally(&mut t2, EPISODE_KIND_PROCESS_DEATH, "ours", true);
         assert_eq!(t2.restarts, 1);
         assert_eq!(t2.blame_ours, 1);
-        // is_post_close_connect boundary: 15:44:59 pre-close, 15:45:00 post.
-        assert!(!is_post_close_connect(day_ts(36_000), day_ts(56_699)));
-        assert!(is_post_close_connect(day_ts(36_000), day_ts(56_700)));
-        // The window that used to be misclassified is now correctly in-session.
-        assert!(!is_post_close_connect(day_ts(36_000), day_ts(56_400)));
+        // is_post_close_connect boundary on summer DAY 20_644 (23:30 = 84_600):
+        assert!(!is_post_close_connect(day_ts(36_000), day_ts(84_599)));
+        assert!(is_post_close_connect(day_ts(36_000), day_ts(84_600)));
+        // Live MCX evening hours (15:45, 17:30) are still in-session.
+        assert!(!is_post_close_connect(day_ts(36_000), day_ts(56_700)));
+        assert!(!is_post_close_connect(day_ts(36_000), day_ts(63_000)));
     }
 
     #[test]
     fn test_is_post_close_connect_boundary() {
-        // 15:44:59 reconnect = pre-close; 15:45:00 = post-close; and the
+        // Summer DAY 20_644 (2026-07-10): 23:29:59 pre-close, 23:30:00 post-close;
         // day-scoping uses the PRIOR row's day.
-        assert!(!is_post_close_connect(day_ts(36_000), day_ts(56_699)));
-        assert!(is_post_close_connect(day_ts(36_000), day_ts(56_700)));
-        assert!(is_post_close_connect(day_ts(30_840), day_ts(63_000)));
+        assert!(!is_post_close_connect(day_ts(36_000), day_ts(84_599)));
+        assert!(is_post_close_connect(day_ts(36_000), day_ts(84_600)));
+        assert!(is_post_close_connect(day_ts(30_840), day_ts(85_500)));
     }
 
     #[test]
@@ -6601,17 +6611,21 @@ mod tests {
         );
         assert!(is_session_up_row(&up_at(9 * 3600)), "09:00:00 inclusive");
         assert!(
-            is_session_up_row(&up_at(15 * 3600 + 44 * 60 + 59)),
-            "15:44:59"
+            is_session_up_row(&up_at(23 * 3600 + 54 * 60 + 59)),
+            "23:54:59 (MCX live)"
         );
         assert!(
-            !is_session_up_row(&up_at(15 * 3600 + 45 * 60)),
-            "15:45 exclusive"
+            !is_session_up_row(&up_at(23 * 3600 + 55 * 60)),
+            "23:55 exclusive"
         );
-        // 2026-08-07: 15:30 used to be the exclusive bound; it is now inside.
+        // 2026-08-07 + Wave 48: 15:30 and 15:45 are both inside the MCX-extended window.
         assert!(
             is_session_up_row(&up_at(15 * 3600 + 30 * 60)),
             "15:30 now in"
+        );
+        assert!(
+            is_session_up_row(&up_at(15 * 3600 + 45 * 60)),
+            "15:45 now in (MCX live)"
         );
         // Down kinds never count regardless of window.
         let down = ev(
@@ -7082,7 +7096,7 @@ mod tests {
         // runtime_enabled_now = Some(true): still feed_off (the 15:45
         // resume row is neither a session up row nor pre-session).
         let evening_resume = ev(
-            day_ts(15 * 3600 + 45 * 60),
+            day_ts(23 * 3600 + 55 * 60),
             "groww",
             "groww_bridge",
             "connected",
@@ -7090,7 +7104,7 @@ mod tests {
             -1,
             false,
         );
-        assert!(!is_session_up_row(&evening_resume), "15:45 is post-session");
+        assert!(!is_session_up_row(&evening_resume), "23:55 is post-session");
         assert!(!is_pre_session_up_row(&evening_resume));
         let state_at_open =
             pre_session_disable_is_state_at_open(Some(day_ts(8 * 3600 + 40 * 60)), None);
@@ -7260,13 +7274,20 @@ mod tests {
 
     #[test]
     fn test_scoreboard_trigger_after_auto_stop_warn_threshold() {
-        // Round-4 LOW: an accepted trigger at/after 16:15 IST sleeps into
-        // the prod 16:30 auto-stop every day — warn loudly at spawn.
+        // Round-4 LOW + Wave 48 MCX: an accepted trigger at/after 00:20 D+1 IST
+        // (87_600 session secs, 15m before the 00:35 D+1 auto-stop) warns loudly.
         assert!(!scoreboard_trigger_after_auto_stop(57_000), "15:50 default");
-        assert!(!scoreboard_trigger_after_auto_stop(58_499), "16:14:59");
-        assert!(scoreboard_trigger_after_auto_stop(58_500), "16:15:00");
-        assert!(scoreboard_trigger_after_auto_stop(61_200), "17:00");
-        assert_eq!(SCOREBOARD_TRIGGER_AUTO_STOP_WARN_SECS, 58_500);
+        assert!(
+            !scoreboard_trigger_after_auto_stop(23 * 3_600 + 55 * 60),
+            "23:55 post-MCX"
+        );
+        assert!(
+            !scoreboard_trigger_after_auto_stop(19 * 60 + 59),
+            "00:19:59 D+1"
+        );
+        assert!(scoreboard_trigger_after_auto_stop(20 * 60), "00:20:00 D+1");
+        assert!(scoreboard_trigger_after_auto_stop(87_600), "87_600 session");
+        assert_eq!(SCOREBOARD_TRIGGER_AUTO_STOP_WARN_SECS, 87_600);
     }
 
     #[test]

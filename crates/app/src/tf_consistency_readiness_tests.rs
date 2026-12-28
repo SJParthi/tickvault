@@ -206,6 +206,11 @@ fn test_sealed_through_secs_of_day_is_inside_the_target_day_only() {
     assert_eq!(sealed_through_secs_of_day(at(0), day), Some(0));
     assert_eq!(
         sealed_through_secs_of_day(at(86_400), day),
+        Some(86_400),
+        "post-MCX close-seal floor lands on exact day end"
+    );
+    assert_eq!(
+        sealed_through_secs_of_day(at(86_401), day),
         None,
         "next day"
     );

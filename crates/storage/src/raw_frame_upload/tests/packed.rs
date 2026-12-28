@@ -496,25 +496,27 @@ async fn a_pass_that_runs_into_the_session_stops_packing_there() {
 
 #[test]
 fn test_packing_at_is_packed_only_with_the_switch_on_and_no_session_near() {
-    // 2026-09-21 00:00 IST.
+    // 2026-09-21 00:00 IST (US DST summer: Choice B MCX persists until 23:34 IST).
     let at = |h: i64, m: i64| 1_789_929_000 + h * 3_600 + m * 60;
     let evening = Some((18 * 3_600, 19 * 3_600 + 30 * 60));
-    assert_eq!(packing_at(true, at(16, 0), None), Packing::Packed);
-    assert_eq!(packing_at(true, at(15, 45), None), Packing::Packed);
+    assert_eq!(packing_at(true, at(23, 34), None), Packing::Packed);
+    assert_eq!(packing_at(true, at(23, 45), None), Packing::Packed);
     assert_eq!(packing_at(true, at(3, 0), None), Packing::Packed);
-    assert_eq!(packing_at(false, at(16, 0), None), Packing::Plain);
-    for (h, m) in [(8, 59), (9, 0), (12, 0), (15, 44)] {
+    assert_eq!(packing_at(false, at(23, 45), None), Packing::Plain);
+    for (h, m) in [(8, 59), (9, 0), (12, 0), (15, 45), (16, 0), (23, 33)] {
         assert_eq!(packing_at(true, at(h, m), None), Packing::Plain, "{h}:{m}");
     }
+    // Evening Muhurat window on a weekend (2026-09-20 Sunday, outside weekday MCX session).
+    let sun = |h: i64, m: i64| (1_789_929_000 - 86_400) + h * 3_600 + m * 60;
     for (h, m) in [(17, 59), (18, 0), (19, 29)] {
         assert_eq!(
-            packing_at(true, at(h, m), evening),
+            packing_at(true, sun(h, m), evening),
             Packing::Plain,
             "{h}:{m}"
         );
     }
-    assert_eq!(packing_at(true, at(19, 30), evening), Packing::Packed);
-    assert_eq!(packing_at(true, at(17, 58), evening), Packing::Packed);
+    assert_eq!(packing_at(true, sun(19, 30), evening), Packing::Packed);
+    assert_eq!(packing_at(true, sun(17, 58), evening), Packing::Packed);
 }
 
 /// The process-wide switch starts off and only ever allows packing.

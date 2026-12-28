@@ -69,7 +69,7 @@ use std::time::{Duration, Instant};
 
 use tickvault_common::constants::DHAN_TOKEN_GENERATION_COOLDOWN_SECS;
 use tickvault_common::error_code::ErrorCode;
-use tickvault_common::market_hours::is_trading_session_now;
+use tickvault_common::market_hours::{is_mcx_session_now, is_trading_session_now};
 use tracing::{error, info, warn};
 
 // AG5-R2-1 (2026-07-06): the classification wrappers are SHARED constants
@@ -163,6 +163,15 @@ pub fn spawn_mid_session_profile_watchdog(
     tokio::spawn(run_watchdog_loop(token_manager, notifier, profile_valid))
 }
 
+/// Pure session gate for [`run_watchdog_loop`] (Wave 48 Choice B parity):
+/// keeps Dhan profile/token health checks and forced re-minting active
+/// throughout both the NSE/BSE session (`09:00..15:45 IST` / Muhurat) and
+/// Choice B evening MCX capture (`15:45..23:30 IST` summer / `23:55 IST` winter).
+#[must_use]
+fn watchdog_session_active(in_trading_session: bool, in_mcx_session: bool) -> bool {
+    in_trading_session || in_mcx_session
+}
+
 /// Internal loop. Extracted so the unit tests below can drive it via
 /// `evaluate_transition` + `apply_transition` + `apply_cycle_outcome` +
 /// `decide_remint` + `apply_remint_decision` without spawning a task.
@@ -195,9 +204,12 @@ async fn run_watchdog_loop(
         // Wave-33: calendar-aware trading session gate (upgraded from raw
         // wall-clock is_within_market_hours_ist() so Muhurat evenings are
         // monitored and NSE holidays/weekends do not false-trigger).
-        if !is_trading_session_now() {
+        // Wave-48: widened to include Choice B evening MCX capture
+        // (15:45..23:30 IST summer / 15:45..23:55 IST winter) via
+        // `is_mcx_session_now()`.
+        if !watchdog_session_active(is_trading_session_now(), is_mcx_session_now()) {
             // Off-hours: skip the check entirely. Do NOT touch state —
-            // if we were alerting at 15:30 market close, the next
+            // if we were alerting at session close, the next
             // market open (09:15 tomorrow) should fire fresh if the
             // condition persists.
             continue;
@@ -2555,6 +2567,134 @@ mod tests {
         assert_eq!(
             evaluate_transition(&state, CycleOutcome::Transient),
             Transition::NoOp
+        );
+    }
+
+    #[test]
+    fn test_wave48_watchdog_session_active_covers_evening_mcx_and_respects_calendar() {
+        use chrono::{NaiveDate, NaiveTime};
+        use tickvault_common::config::{MuhuratTradingEntry, NseHolidayEntry, TradingConfig};
+        use tickvault_common::constants::IST_UTC_OFFSET_SECONDS;
+        use tickvault_common::market_hours::{
+            is_trading_session_with_calendar, is_within_mcx_session_with_calendar,
+        };
+        use tickvault_common::trading_calendar::TradingCalendar;
+
+        // Pure truth table — kills `|| -> &&`, `-> true`, `-> false`.
+        assert!(!watchdog_session_active(false, false));
+        assert!(watchdog_session_active(true, false));
+        assert!(watchdog_session_active(false, true));
+        assert!(watchdog_session_active(true, true));
+
+        let ist_unix = |y: i32, m: u32, d: u32, hh: u32, mm: u32, ss: u32| -> i64 {
+            let date = NaiveDate::from_ymd_opt(y, m, d).expect("valid date");
+            let time = NaiveTime::from_hms_opt(hh, mm, ss).expect("valid time");
+            date.and_time(time).and_utc().timestamp() - i64::from(IST_UTC_OFFSET_SECONDS)
+        };
+        let cfg = TradingConfig {
+            market_open_time: "09:00:00".to_string(),
+            market_close_time: "15:30:00".to_string(),
+            order_cutoff_time: "15:29:00".to_string(),
+            data_collection_start: "09:00:00".to_string(),
+            data_collection_end: "15:30:00".to_string(),
+            timezone: "Asia/Kolkata".to_string(),
+            max_orders_per_second: 10,
+            nse_holidays: vec![NseHolidayEntry {
+                date: "2026-01-26".to_string(),
+                name: "Republic Day".to_string(),
+            }],
+            muhurat_trading_dates: vec![MuhuratTradingEntry {
+                date: "2026-11-08".to_string(),
+                name: "Diwali 2026".to_string(),
+                session_start_ist: "18:00".to_string(),
+                session_end_ist: "19:15".to_string(),
+            }],
+            nse_mock_trading_dates: vec![],
+        };
+        let cal = TradingCalendar::from_config(&cfg).expect("calendar");
+        let active_at = |utc_secs: i64| {
+            watchdog_session_active(
+                is_trading_session_with_calendar(Some(&cal), utc_secs, false),
+                is_within_mcx_session_with_calendar(Some(&cal), utc_secs, false),
+            )
+        };
+
+        // Regular weekday daytime (NSE + MCX): active.
+        let daytime = ist_unix(2026, 6, 16, 10, 0, 0);
+        assert!(is_trading_session_with_calendar(Some(&cal), daytime, false));
+        assert!(active_at(daytime));
+
+        // Choice B evening MCX (summer, US DST active -> close 23:30 IST):
+        // NSE is closed after 15:45 IST, MCX stays open until 23:30 IST.
+        for evening in [
+            ist_unix(2026, 6, 16, 15, 45, 0),
+            ist_unix(2026, 6, 16, 19, 30, 0),
+            ist_unix(2026, 6, 16, 23, 29, 59),
+        ] {
+            assert!(
+                !is_trading_session_with_calendar(Some(&cal), evening, false),
+                "NSE session is closed during evening MCX"
+            );
+            assert!(
+                is_within_mcx_session_with_calendar(Some(&cal), evening, false),
+                "MCX summer evening must be open"
+            );
+            assert!(
+                active_at(evening),
+                "mid-session watchdog must stay active through Choice B summer MCX evening"
+            );
+        }
+        assert!(
+            !active_at(ist_unix(2026, 6, 16, 23, 30, 0)),
+            "summer MCX close at 23:30 IST must deactivate watchdog"
+        );
+
+        // Choice B evening MCX (winter, US standard time -> close 23:55 IST).
+        let winter_late = ist_unix(2026, 12, 16, 23, 45, 0);
+        assert!(!is_trading_session_with_calendar(
+            Some(&cal),
+            winter_late,
+            false
+        ));
+        assert!(active_at(winter_late));
+        assert!(!active_at(ist_unix(2026, 12, 16, 23, 55, 0)));
+
+        // Pre-open overnight, weekend, and NSE holiday evenings stay closed.
+        assert!(!active_at(ist_unix(2026, 6, 16, 3, 0, 0)));
+        assert!(!active_at(ist_unix(2026, 6, 20, 18, 0, 0)));
+        assert!(!active_at(ist_unix(2026, 1, 26, 18, 0, 0)));
+
+        // Muhurat evening window stays monitored.
+        assert!(active_at(ist_unix(2026, 11, 8, 18, 30, 0)));
+        assert!(!active_at(ist_unix(2026, 11, 8, 20, 0, 0)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_wave48_run_watchdog_loop_skips_probe_outside_sessions() {
+        use tickvault_common::market_hours::set_test_force_outside_market_hours;
+
+        struct ForceOutsideGuard;
+        impl Drop for ForceOutsideGuard {
+            fn drop(&mut self) {
+                set_test_force_outside_market_hours(false);
+            }
+        }
+
+        set_test_force_outside_market_hours(true);
+        let _guard = ForceOutsideGuard;
+
+        // `TokenManager::new_for_test(None)` fails `pre_market_check()` locally
+        // with RealAuthFail ("No token available"), which flips `profile_valid`
+        // to `false` if the loop ever fails to skip off-hours.
+        let mgr = TokenManager::new_for_test(None);
+        let profile_valid = Arc::new(AtomicBool::new(true));
+        tokio::select! {
+            () = run_watchdog_loop(Arc::clone(&mgr), None, Arc::clone(&profile_valid)) => {}
+            () = tokio::time::sleep(Duration::from_secs(MID_SESSION_CHECK_INTERVAL_SECS + 5)) => {}
+        }
+        assert!(
+            profile_valid.load(Ordering::Acquire),
+            "run_watchdog_loop must skip pre_market_check outside NSE/MCX sessions"
         );
     }
 }

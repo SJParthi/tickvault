@@ -99,7 +99,11 @@ fn the_check_runs_every_five_minutes_and_three_times_in_the_last_window() {
         .map(|utc| utc + 330)
         .collect();
     assert_eq!(ist.first(), Some(&(8 * 60 + 31)), "first run 08:31 IST");
-    assert_eq!(ist.last(), Some(&(19 * 60 + 26)), "last run 19:26 IST");
+    assert_eq!(
+        ist.last(),
+        Some(&(24 * 60 + 26)),
+        "last run 00:26 IST D+1 (Choice B MCX)"
+    );
     assert!(ist.windows(2).all(|w| w[1] - w[0] == 5), "{ist:?}");
     // The runs that may attach on a missing proof.
     let deciding: Vec<u32> = ist
@@ -108,12 +112,12 @@ fn the_check_runs_every_five_minutes_and_three_times_in_the_last_window() {
         .filter(|m| (PROOF_WINDOW_OPEN_IST_MINUTES..=PROOF_WINDOW_CLOSE_IST_MINUTES).contains(m))
         .collect();
     assert_eq!(deciding, [8 * 60 + 46, 8 * 60 + 51, 8 * 60 + 56]);
-    // Exactly one permission test in each UTC hour.
+    // Exactly one permission test in each UTC hour (hours 3..=18 = 16 hours).
     let tests = fire_minutes(expression)
         .iter()
         .filter(|m| *m % 60 < PERMISSION_TEST_MINUTES)
         .count();
-    assert_eq!(tests, 11);
+    assert_eq!(tests, 16);
     // Exactly one run may return an error for a standing problem, or the
     // errors alarm stays red and hides a server that did not start.
     let first_runs: Vec<u32> = ist

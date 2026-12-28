@@ -1559,7 +1559,7 @@ async fn test_regression_reconcile_never_rewrites_a_death_an_earlier_boot_stored
 async fn test_feed_scoreboard_reconcile_post_close_with_hole_before_close_is_real_death() {
     setup_env();
     let mut r = Responses::all(ok(EMPTY), 204);
-    r.ws = ok(&reconcile_ws(hms(15, 55)));
+    r.ws = ok(&reconcile_ws(hms(23, 35)));
     r.dhan_minutes = ok(&dataset(vec![serde_json::json!([
         "2024-10-04T14:00:00.000000Z"
     ])]));
@@ -1568,7 +1568,7 @@ async fn test_feed_scoreboard_reconcile_post_close_with_hole_before_close_is_rea
         &server.questdb(),
         DAY,
         ts_nanos(0),
-        ts_nanos(hms(15, 50)),
+        ts_nanos(hms(23, 32)),
     )
     .await;
     assert_eq!(rows.len(), 1);
@@ -1585,14 +1585,14 @@ async fn test_feed_scoreboard_reconcile_post_close_minutes_unreadable_keeps_carv
     setup_env();
     for minutes in [status(500), ok("garbage")] {
         let mut r = Responses::all(ok(EMPTY), 204);
-        r.ws = ok(&reconcile_ws(hms(15, 55)));
+        r.ws = ok(&reconcile_ws(hms(23, 35)));
         r.dhan_minutes = minutes;
         let server = FakeQuestDb::start(r);
         let rows = reconcile_process_death_episodes(
             &server.questdb(),
             DAY,
             ts_nanos(0),
-            ts_nanos(hms(15, 50)),
+            ts_nanos(hms(23, 32)),
         )
         .await;
         assert_eq!(rows.len(), 1);
@@ -1607,7 +1607,7 @@ async fn test_feed_scoreboard_reconcile_post_close_minutes_unreadable_keeps_carv
 
     // A feed that streamed through the close keeps the carve-out too.
     let mut r = Responses::all(ok(EMPTY), 204);
-    r.ws = ok(&reconcile_ws(hms(15, 55)));
+    r.ws = ok(&reconcile_ws(hms(23, 35)));
     r.dhan_minutes = ok(&dataset(vec![serde_json::json!([
         "2024-10-04T15:44:00.000000Z"
     ])]));
@@ -1616,7 +1616,7 @@ async fn test_feed_scoreboard_reconcile_post_close_minutes_unreadable_keeps_carv
         &server.questdb(),
         DAY,
         ts_nanos(0),
-        ts_nanos(hms(15, 50)),
+        ts_nanos(hms(23, 32)),
     )
     .await;
     assert_eq!(rows[0].blame_reason, "post_close_restart");

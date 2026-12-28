@@ -521,6 +521,7 @@ async fn run_feed_gap_audit_consumer(
                 let emptied = writer.pending() == 0;
                 let saved = !emptied
                     && crate::order_observability::blocking_flush(|| writer.spill_pending());
+                backoff.anchor_retry_from(std::time::Instant::now(), retry_in_secs);
                 disk_ok = emptied || saved;
                 // Saved rows are not lost, so they do not page (noise lock
                 // §2.26 row 4); the drain pages once they wait 30 minutes.
@@ -758,7 +759,8 @@ fn subscription_row(
         // A subscription change never closes a feed gap.
         down_secs: 0,
         attempts: 0,
-        market_hours: tickvault_common::market_hours::is_within_market_hours_ist(),
+        market_hours: tickvault_common::market_hours::is_trading_session_now()
+            || tickvault_common::market_hours::is_mcx_session_now(),
         subscription: event.detail,
     }
 }
@@ -809,7 +811,8 @@ fn lifecycle_row(
         // how many dials failed inside it. 0 on every other row.
         down_secs: step.down_secs,
         attempts: step.attempts,
-        market_hours: tickvault_common::market_hours::is_within_market_hours_ist(),
+        market_hours: tickvault_common::market_hours::is_trading_session_now()
+            || tickvault_common::market_hours::is_mcx_session_now(),
         // A lifecycle row carries no subscription change; its instrument
         // count is recorded (audit M8, 2026-10-04).
         subscription: tickvault_common::ws_event_types::WsSubscriptionDetail {
@@ -895,6 +898,7 @@ async fn run_ws_event_audit_consumer(
                 let emptied = writer.pending() == 0;
                 let saved = !emptied
                     && crate::order_observability::blocking_flush(|| writer.spill_pending());
+                backoff.anchor_retry_from(std::time::Instant::now(), retry_in_secs);
                 disk_ok = emptied || saved;
                 // As in `run_feed_gap_audit_consumer`: saved rows do not page.
                 // Increment the counter BEFORE emitting the log line so any
@@ -1006,6 +1010,13 @@ impl FlushBackoff {
         self.retry_at = Some(now + std::time::Duration::from_secs(wait));
         self.delay_secs = wait.saturating_mul(2).min(AUDIT_FLUSH_RETRY_MAX_SECS);
         wait
+    }
+
+    /// Re-anchor `retry_at` to `now + wait_secs` after the failed flush and
+    /// disk spill complete so slow I/O (or sanitizer slowdown) cannot consume
+    /// the backoff wait before subsequent rows arrive.
+    fn anchor_retry_from(&mut self, now: std::time::Instant, wait_secs: u64) {
+        self.retry_at = Some(now + std::time::Duration::from_secs(wait_secs));
     }
 
     fn on_success(&mut self) {

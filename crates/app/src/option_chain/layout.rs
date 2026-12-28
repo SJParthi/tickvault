@@ -11,8 +11,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwapOption;
 use chrono::NaiveDate;
 use tickvault_common::constants::{
     CSV_EXCHANGE_MCX, CSV_INSTRUMENT_FUTCOM, CSV_INSTRUMENT_OPTFUT, EXCHANGE_SEGMENT_BSE_FNO,
@@ -29,8 +31,18 @@ use super::ContractKey;
 use super::tap::holds_options;
 use crate::contract_facts::ContractFactsDay;
 use crate::contract_underlying_map::contract_label;
-use crate::dhan_contract_universe::{ContractRow, mcx_front_month_futcom_ids};
+use crate::dhan_contract_universe::{
+    ContractRow, mcx_front_month_futcom_ids, mcx_live_futcom_expiries, mcx_paired_futcom_id,
+};
 use crate::expiry_scope_check::ymd_of;
+
+/// Backoff between disk `stat()` checks when today's contract artifact is
+/// absent, eliminating the 100 ms stat storm before morning download lands
+/// (Wave 48 H2).
+pub const MCX_ABSENT_BACKOFF_SECS: u64 = 15;
+
+/// File identity for [`McxContractsCache`] invalidation: `(byte_len, modified_unix_nanos)`.
+pub type ArtifactStamp = (u64, i128);
 
 /// One listed contract.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,21 +95,39 @@ pub struct McxOptionFact {
     pub lot_size: u32,
 }
 
+/// Single-probe hot-path classification for an `EXCHANGE_SEGMENT_MCX_COMM`
+/// packet (Wave 48 H2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum McxPacketKind {
+    Future,
+    Option { owner_key: Option<ContractKey> },
+    UnknownOrAmbiguous,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum McxEntry {
+    Option {
+        fact: McxOptionFact,
+        owner_key: Option<ContractKey>,
+    },
+    Future,
+    Ambiguous,
+}
+
 /// MCX commodity derivative lookup for one IST day, built from today's
 /// `ContractRow` artifact (`dhan_contract_universe::read_contract_artifact`).
 ///
-/// Maps authorized MCX `OPTFUT` contracts to their live front-month `FUTCOM`
-/// composite key `(futcom_id, EXCHANGE_SEGMENT_MCX_COMM)`, tracks known MCX
-/// `FUTCOM` futures so they are filtered out without counting as `unplaced`,
-/// and enforces fail-closed ambiguity when a live MCX `security_id` appears on
-/// two distinct contracts.
+/// Collapsed into a single `ahash` table (`HashMap<u64, McxEntry, ahash::RandomState>`)
+/// with each MCX `OPTFUT` option's expiry-paired `FUTCOM` owner key
+/// (`fut_expiry_ymd >= opt_expiry_ymd`, falling back to earliest live `FUTCOM`
+/// only when none matches) pre-resolved once at load time so hot-path packet
+/// routing requires ONE `ahash` probe (Wave 48 H2).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct McxContractsDay {
     pub day: Option<NaiveDate>,
-    options: HashMap<ContractKey, McxOptionFact>,
-    futures: HashSet<ContractKey>,
-    ambiguous: HashSet<ContractKey>,
-    front_month_owners: HashMap<Arc<str>, ContractKey>,
+    // APPROVED: single-segment context — strictly EXCHANGE_SEGMENT_MCX_COMM (5) only.
+    entries: HashMap<u64, McxEntry, ahash::RandomState>,
+    front_month_owners: HashMap<Arc<str>, ContractKey, ahash::RandomState>,
 }
 
 impl McxContractsDay {
@@ -106,7 +136,8 @@ impl McxContractsDay {
     #[must_use]
     pub fn from_rows(rows: &[ContractRow], today: NaiveDate) -> Self {
         let today_ymd = ymd_of(today);
-        let front_month_owners: HashMap<Arc<str>, ContractKey> =
+        let futcom_expiries = mcx_live_futcom_expiries(rows, today_ymd);
+        let front_month_owners: HashMap<Arc<str>, ContractKey, ahash::RandomState> =
             mcx_front_month_futcom_ids(rows, today_ymd)
                 .into_iter()
                 .map(|(underlying, fut_id)| {
@@ -117,11 +148,20 @@ impl McxContractsDay {
                 })
                 .collect();
 
-        let mut names: HashMap<&str, Arc<str>> = HashMap::new();
-        let mut options: HashMap<ContractKey, McxOptionFact> = HashMap::new();
-        let mut futures_seen: HashMap<ContractKey, bool> = HashMap::new();
-        let mut live_unauthorized: HashSet<ContractKey> = HashSet::new();
-        let mut ambiguous: HashSet<ContractKey> = HashSet::new();
+        let mut names: HashMap<&str, Arc<str>, ahash::RandomState> =
+            HashMap::with_hasher(ahash::RandomState::new());
+        // APPROVED: single-segment context — strictly EXCHANGE_SEGMENT_MCX_COMM (5) only.
+        let mut options: HashMap<u64, McxOptionFact, ahash::RandomState> =
+            HashMap::with_hasher(ahash::RandomState::new());
+        // APPROVED: single-segment context — strictly EXCHANGE_SEGMENT_MCX_COMM (5) only.
+        let mut futures_seen: HashMap<u64, bool, ahash::RandomState> =
+            HashMap::with_hasher(ahash::RandomState::new());
+        // APPROVED: single-segment context — strictly EXCHANGE_SEGMENT_MCX_COMM (5) only.
+        let mut live_unauthorized: HashSet<u64, ahash::RandomState> =
+            HashSet::with_hasher(ahash::RandomState::new());
+        // APPROVED: single-segment context — strictly EXCHANGE_SEGMENT_MCX_COMM (5) only.
+        let mut ambiguous: HashSet<u64, ahash::RandomState> =
+            HashSet::with_hasher(ahash::RandomState::new());
 
         for row in rows {
             if row.i == 0 || row.x != CSV_EXCHANGE_MCX {
@@ -130,7 +170,7 @@ impl McxContractsDay {
             if date_of_ymd(row.e).is_none() {
                 continue;
             }
-            let key = (row.i, EXCHANGE_SEGMENT_MCX_COMM);
+            let id = row.i;
             let trimmed = row.u.trim();
             let is_live = row.e >= today_ymd;
             match row.c.as_str() {
@@ -140,7 +180,7 @@ impl McxContractsDay {
                         || row.s <= 0
                     {
                         if is_live {
-                            live_unauthorized.insert(key);
+                            live_unauthorized.insert(id);
                         }
                         continue;
                     }
@@ -152,14 +192,14 @@ impl McxContractsDay {
                     let underlying =
                         Arc::clone(names.entry(trimmed).or_insert_with(|| Arc::from(trimmed)));
                     let fact = McxOptionFact {
-                        security_id: row.i,
+                        security_id: id,
                         underlying,
                         leg,
                         expiry_ymd: row.e,
                         strike_paise: row.s,
                         lot_size: row.z,
                     };
-                    match options.entry(key) {
+                    match options.entry(id) {
                         std::collections::hash_map::Entry::Vacant(slot) => {
                             slot.insert(fact);
                         }
@@ -168,13 +208,13 @@ impl McxContractsDay {
                             match (held.expiry_ymd >= today_ymd, fact.expiry_ymd >= today_ymd) {
                                 (true, true) => {
                                     if *held != fact {
-                                        ambiguous.insert(key);
+                                        ambiguous.insert(id);
                                     }
                                 }
                                 (true, false) => {}
                                 (false, true) => {
                                     slot.insert(fact);
-                                    ambiguous.remove(&key);
+                                    ambiguous.remove(&id);
                                 }
                                 (false, false) => {
                                     if fact.expiry_ymd > held.expiry_ymd {
@@ -190,83 +230,128 @@ impl McxContractsDay {
                         && !row.u.chars().any(char::is_control)
                     {
                         futures_seen
-                            .entry(key)
+                            .entry(id)
                             .and_modify(|live| *live |= is_live)
                             .or_insert(is_live);
                     } else if is_live {
-                        live_unauthorized.insert(key);
+                        live_unauthorized.insert(id);
                     }
                 }
                 _ => {}
             }
         }
 
-        let mut futures: HashSet<ContractKey> = HashSet::with_capacity(futures_seen.len());
-        for (fut_key, fut_live) in futures_seen {
-            if let Some(opt) = options.get(&fut_key) {
+        // APPROVED: single-segment context — strictly EXCHANGE_SEGMENT_MCX_COMM (5) only.
+        let mut futures: HashSet<u64, ahash::RandomState> =
+            HashSet::with_capacity_and_hasher(futures_seen.len(), ahash::RandomState::new());
+        for (fut_id, fut_live) in futures_seen {
+            if let Some(opt) = options.get(&fut_id) {
                 let opt_live = opt.expiry_ymd >= today_ymd;
                 match (opt_live, fut_live) {
                     (true, true) | (false, false) => {
-                        ambiguous.insert(fut_key);
+                        ambiguous.insert(fut_id);
                     }
                     (true, false) => {}
                     (false, true) => {
-                        options.remove(&fut_key);
-                        futures.insert(fut_key);
+                        options.remove(&fut_id);
+                        futures.insert(fut_id);
                     }
                 }
             } else {
-                futures.insert(fut_key);
+                futures.insert(fut_id);
             }
         }
 
-        for key in live_unauthorized {
-            if options.get(&key).is_some_and(|o| o.expiry_ymd >= today_ymd)
-                || futures.contains(&key)
+        for id in live_unauthorized {
+            if options.get(&id).is_some_and(|o| o.expiry_ymd >= today_ymd) || futures.contains(&id)
             {
-                ambiguous.insert(key);
+                ambiguous.insert(id);
             }
+        }
+
+        let cap = options
+            .len()
+            .saturating_add(futures.len())
+            .saturating_add(ambiguous.len());
+        // APPROVED: single-segment context — strictly EXCHANGE_SEGMENT_MCX_COMM (5) only.
+        let mut entries: HashMap<u64, McxEntry, ahash::RandomState> =
+            HashMap::with_capacity_and_hasher(cap, ahash::RandomState::new());
+        for (id, fact) in options {
+            if ambiguous.contains(&id) {
+                entries.insert(id, McxEntry::Ambiguous);
+            } else {
+                let owner_key = futcom_expiries
+                    .get(fact.underlying.as_ref())
+                    .and_then(|expiries| mcx_paired_futcom_id(expiries, Some(fact.expiry_ymd)))
+                    .map(|fut_id| (fut_id, EXCHANGE_SEGMENT_MCX_COMM));
+                entries.insert(id, McxEntry::Option { fact, owner_key });
+            }
+        }
+        for id in futures {
+            if ambiguous.contains(&id) {
+                entries.insert(id, McxEntry::Ambiguous);
+            } else {
+                entries.entry(id).or_insert(McxEntry::Future);
+            }
+        }
+        for id in ambiguous {
+            entries.insert(id, McxEntry::Ambiguous);
         }
 
         Self {
             day: Some(today),
-            options,
-            futures,
-            ambiguous,
+            entries,
             front_month_owners,
         }
     }
 
-    /// Unambiguous authorized MCX `OPTFUT` contract for `security_id`. O(1).
+    /// Single-probe hot-path classification for an `EXCHANGE_SEGMENT_MCX_COMM`
+    /// packet. One `ahash` probe, O(1).
     #[must_use]
-    pub(super) fn option_of(&self, security_id: u64) -> Option<&McxOptionFact> {
-        let key = (security_id, EXCHANGE_SEGMENT_MCX_COMM);
-        if self.ambiguous.contains(&key) {
-            return None;
+    pub(super) fn classify_packet(&self, security_id: u64) -> McxPacketKind {
+        match self.entries.get(&security_id) {
+            Some(McxEntry::Future) => McxPacketKind::Future,
+            Some(McxEntry::Option { owner_key, .. }) => McxPacketKind::Option {
+                owner_key: *owner_key,
+            },
+            Some(McxEntry::Ambiguous) | None => McxPacketKind::UnknownOrAmbiguous,
         }
-        self.options.get(&key)
+    }
+
+    /// Unambiguous authorized MCX `OPTFUT` contract for `security_id`.
+    /// Single `ahash` probe, O(1).
+    #[must_use]
+    pub fn option_of(&self, security_id: u64) -> Option<&McxOptionFact> {
+        match self.entries.get(&security_id) {
+            Some(McxEntry::Option { fact, .. }) => Some(fact),
+            _ => None,
+        }
     }
 
     /// Whether `security_id` on `MCX_COMM` is a known authorized `FUTCOM`
-    /// future (and not ambiguous). O(1).
+    /// future (and not ambiguous). Single `ahash` probe, O(1).
     #[must_use]
-    pub(super) fn is_known_future(&self, security_id: u64) -> bool {
-        let key = (security_id, EXCHANGE_SEGMENT_MCX_COMM);
-        !self.ambiguous.contains(&key) && self.futures.contains(&key)
+    pub fn is_known_future(&self, security_id: u64) -> bool {
+        matches!(self.entries.get(&security_id), Some(McxEntry::Future))
     }
 
-    /// Front-month `FUTCOM` composite key `(futcom_id, EXCHANGE_SEGMENT_MCX_COMM)`
+    /// Paired front-month `FUTCOM` composite key `(futcom_id, EXCHANGE_SEGMENT_MCX_COMM)`
     /// for an authorized MCX underlying. O(1).
     #[must_use]
-    pub(super) fn front_month_owner(&self, underlying: &str) -> Option<ContractKey> {
+    // WIRING-EXEMPT: queried by unit/integration tests and kept for underlying-level parity alongside owner_of_option.
+    // TEST-EXEMPT: covered by test_from_rows_maps_mcx_front_month_futcom_and_rejects_unauthorized_and_ambiguous.
+    pub fn front_month_owner(&self, underlying: &str) -> Option<ContractKey> {
         self.front_month_owners.get(underlying).copied()
     }
 
-    /// Front-month `FUTCOM` owner key for an MCX `OPTFUT` security id. O(1).
+    /// Pre-resolved expiry-paired `FUTCOM` owner key (`fut_expiry >= opt_expiry`)
+    /// for an MCX `OPTFUT` security id. Single `ahash` probe, O(1).
     #[must_use]
-    pub(super) fn owner_of_option(&self, security_id: u64) -> Option<ContractKey> {
-        let opt = self.option_of(security_id)?;
-        self.front_month_owner(&opt.underlying)
+    pub fn owner_of_option(&self, security_id: u64) -> Option<ContractKey> {
+        match self.entries.get(&security_id) {
+            Some(McxEntry::Option { owner_key, .. }) => *owner_key,
+            _ => None,
+        }
     }
 
     /// Canonical candle label (`UNDERLYING-DDMonYYYY-STRIKE-CE/PE`) for an
@@ -283,11 +368,128 @@ impl McxContractsDay {
     }
 
     fn known_options(&self) -> impl Iterator<Item = &McxOptionFact> {
-        self.options
-            .iter()
-            .filter(|(key, _)| !self.ambiguous.contains(*key))
-            .map(|(_, opt)| opt)
+        self.entries.values().filter_map(|entry| match entry {
+            McxEntry::Option { fact, .. } => Some(fact),
+            McxEntry::Future | McxEntry::Ambiguous => None,
+        })
     }
+}
+
+#[derive(Debug)]
+enum McxCacheSlot {
+    Loaded {
+        day: NaiveDate,
+        stamp: ArtifactStamp,
+        table: Arc<McxContractsDay>,
+    },
+    Absent {
+        day: NaiveDate,
+        retry_after: Instant,
+    },
+}
+
+/// Process-wide lock-free cache for `Arc<McxContractsDay>` keyed by
+/// `(NaiveDate, ArtifactStamp)` with absent-artifact backoff (Wave 48 H2).
+#[derive(Debug, Default)]
+pub struct McxContractsCache {
+    slot: ArcSwapOption<McxCacheSlot>,
+}
+
+impl McxContractsCache {
+    /// Returns a cached `Arc<McxContractsDay>` for `day` when `stat_fn` returns
+    /// the same `ArtifactStamp`, backs off for [`MCX_ABSENT_BACKOFF_SECS`] when
+    /// the artifact is absent (avoiding the 100 ms disk-stat storm), and
+    /// rebuilds via `read_fn` only when the day or artifact stamp changes.
+    /// If a valid same-day `Loaded` entry already exists and `read_fn`
+    /// transiently fails (e.g. mid-write), preserves and returns the last-good
+    /// table instead of overwriting it with an `Absent` backoff slot.
+    #[must_use]
+    pub fn get_or_load_with(
+        &self,
+        day: NaiveDate,
+        now: Instant,
+        stat_fn: impl FnOnce() -> Option<ArtifactStamp>,
+        read_fn: impl FnOnce() -> Option<Arc<Vec<ContractRow>>>,
+    ) -> Option<Arc<McxContractsDay>> {
+        let guard = self.slot.load();
+        if let Some(McxCacheSlot::Absent {
+            day: cached_day,
+            retry_after,
+        }) = guard.as_deref()
+            && *cached_day == day
+            && now < *retry_after
+        {
+            return None;
+        }
+        let Some(stamp) = stat_fn() else {
+            let retry_after = now + Duration::from_secs(MCX_ABSENT_BACKOFF_SECS);
+            self.slot
+                .store(Some(Arc::new(McxCacheSlot::Absent { day, retry_after })));
+            return None;
+        };
+        if let Some(McxCacheSlot::Loaded {
+            day: cached_day,
+            stamp: cached_stamp,
+            table,
+        }) = guard.as_deref()
+            && *cached_day == day
+            && *cached_stamp == stamp
+        {
+            return Some(Arc::clone(table));
+        }
+        let Some(rows) = read_fn() else {
+            if let Some(McxCacheSlot::Loaded {
+                day: cached_day,
+                table,
+                ..
+            }) = guard.as_deref()
+                && *cached_day == day
+            {
+                return Some(Arc::clone(table));
+            }
+            let retry_after = now + Duration::from_secs(MCX_ABSENT_BACKOFF_SECS);
+            self.slot
+                .store(Some(Arc::new(McxCacheSlot::Absent { day, retry_after })));
+            return None;
+        };
+        let table = Arc::new(McxContractsDay::from_rows(&rows, day));
+        self.slot.store(Some(Arc::new(McxCacheSlot::Loaded {
+            day,
+            stamp,
+            table: Arc::clone(&table),
+        })));
+        Some(table)
+    }
+}
+
+static GLOBAL_MCX_CACHE: LazyLock<McxContractsCache> = LazyLock::new(McxContractsCache::default);
+
+fn file_stamp(path: &std::path::Path) -> Option<ArtifactStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    let nanos = i128::try_from(modified).ok()?;
+    Some((meta.len(), nanos))
+}
+
+/// Returns the cached [`McxContractsDay`] for `day` from the process-wide
+/// `ArcSwapOption` cache, keyed by `(day, artifact_stamp)` with
+/// [`MCX_ABSENT_BACKOFF_SECS`]-second backoff when absent (Wave 48 H2).
+#[must_use]
+// TEST-EXEMPT: thin I/O wrapper over McxContractsCache::get_or_load_with (tested directly in wave48_mcx_hotpath_and_greeks_tests).
+pub fn cached_mcx_contracts_on(day: NaiveDate) -> Option<Arc<McxContractsDay>> {
+    let date_str = day.to_string();
+    let path = crate::dhan_contract_universe::contract_artifact_path(&date_str);
+    GLOBAL_MCX_CACHE.get_or_load_with(
+        day,
+        Instant::now(),
+        || file_stamp(&path),
+        || crate::dhan_contract_universe::read_contract_artifact(&date_str).ok(),
+    )
 }
 
 const fn is_derivative_watch_segment(segment: u8) -> bool {
@@ -481,7 +683,7 @@ pub fn build_layout_with_mcx(
             if held.is_none() {
                 *held = owner(key)
                     .filter(|o| o.1 == EXCHANGE_SEGMENT_MCX_COMM)
-                    .or_else(|| mcx_day.front_month_owner(&opt.underlying));
+                    .or_else(|| mcx_day.owner_of_option(key.0));
             }
         } else if mcx_day.is_known_future(key.0) {
             // Known MCX FUTCOM shares segment 5 with OPTFUT and is never unplaced.

@@ -311,12 +311,12 @@ fn assert_edges_match_production() {
 async fn assert_late_and_missed_days_get_their_row() {
     for (label, start, previous, checked_day, gap_secs) in [
         (
-            // A day no other scenario writes: a receipt of the same day still
-            // in the local journal would rightly stop a second row.
+            // A summer day no other scenario writes: past the 23:39 post-MCX
+            // check with no row yet, writes a partial row immediately.
             "after the check, no row yet",
-            ist((2026, 12, 8), (16, 0, 0)),
+            ist((2026, 6, 18), (23, 45, 0)),
             None,
-            (2026, 12, 8),
+            (2026, 6, 18),
             None,
         ),
         (
@@ -324,14 +324,16 @@ async fn assert_late_and_missed_days_get_their_row() {
             ist((2026, 11, 10), (8, 30, 0)),
             Some(utc_nanos_of(ist((2026, 11, 9), (14, 0, 0)))),
             (2026, 11, 9),
-            Some(6_300),
+            // Mon 2026-11-09 (winter): 14:00..23:55 MCX close = 35,700 s.
+            Some(35_700),
         ),
         (
-            // Regression (2026-12-24): nothing of the session was missed, so
-            // the day's missing price-count row was not looked for either.
+            // Regression (2026-12-24): nothing of the session (through 23:55
+            // winter MCX close) was missed, so the day's missing price-count
+            // row is still written without a downtime row.
             "next morning, died after the close",
             ist((2026, 12, 11), (8, 30, 0)),
-            Some(utc_nanos_of(ist((2026, 12, 10), (15, 47, 0)))),
+            Some(utc_nanos_of(ist((2026, 12, 10), (23, 57, 0)))),
             (2026, 12, 10),
             None,
         ),
@@ -374,13 +376,14 @@ async fn assert_late_and_missed_days_get_their_row() {
     }
 }
 
-/// Regression (2026-12-24): three reads in four minutes ended the day for
-/// good. A database that catches up later in the evening is counted then, and
-/// a real shortfall becomes a mismatch, in a second, newer row.
+/// Regression (2026-12-24 + Wave 48 C4): three reads in four minutes ended the
+/// day for good. A database that catches up after the winter 00:04 D+1 check
+/// (before the 00:30 D+1 cutoff) is counted then, and a real shortfall becomes
+/// a mismatch, in a second, newer row.
 async fn assert_a_late_database_is_compared_again() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let day = (2026, 12, 2);
-    let start = ist(day, (15, 44, 55));
+    let start = ist(day, (23, 59, 0));
     let ledger = tickvault_storage::tick_conservation_ledger::ledger();
     for _ in 0..100 {
         ledger.note_row_appended(ist_nanos_of(start));
@@ -410,8 +413,8 @@ async fn assert_a_late_database_is_compared_again() {
     }));
     let s = Scenario::start_with_server(weekday_calendar(), start, None, ist(day, (8, 0, 0)), srv);
     s.until_daily(Duration::from_secs(15 * 60)).await;
-    // Still behind for the next looks: no further row.
-    s.advance(Duration::from_secs(40 * 60)).await;
+    // Still behind for the first 10-minute recheck (~00:14 D+1): no further row.
+    s.advance(Duration::from_secs(10 * 60)).await;
     let rows = s.daily();
     let [first] = rows.as_slice() else {
         panic!("one row while the database is behind: {rows:?}")
@@ -422,7 +425,7 @@ async fn assert_a_late_database_is_compared_again() {
     );
     caught_up.store(true, Ordering::SeqCst);
     let srv = &s.srv;
-    let _ = drive_paused(srv, Duration::from_secs(60 * 60), || {
+    let _ = drive_paused(srv, Duration::from_secs(20 * 60), || {
         srv.ilp_lines("tick_conservation_audit").len() > 1
     })
     .await;
@@ -441,7 +444,7 @@ async fn assert_a_late_database_is_compared_again() {
         designated_ts(second) > designated_ts(first),
         "the newer row"
     );
-    // Answered: nothing more is written that evening.
+    // Answered: nothing more is written before the next day's check.
     s.advance(Duration::from_secs(2 * 3_600)).await;
     assert_eq!(s.daily().len(), 2);
     s.finish("late database").await;
@@ -451,7 +454,7 @@ async fn assert_a_late_database_is_compared_again() {
 /// here plus 45 in a dropped `tick_quotes` hour equal the 100 accepted.
 async fn assert_moved_hours_are_added_back() {
     let day = (2026, 11, 30);
-    let start = ist(day, (15, 44, 55));
+    let start = ist(day, (23, 59, 0));
     let ledger = tickvault_storage::tick_conservation_ledger::ledger();
     for _ in 0..100 {
         ledger.note_row_appended(ist_nanos_of(start));
@@ -508,7 +511,7 @@ async fn assert_archive_coverage_verdicts() {
         ((2026, 11, 13), 0, "absent", "archive_coverage_unknown"),
         ((2026, 11, 16), 1, "unreadable", "archive_coverage_unknown"),
     ] {
-        let start = ist(day, (15, 44, 55));
+        let start = ist(day, (23, 59, 0));
         let ledger = tickvault_storage::tick_conservation_ledger::ledger();
         for _ in 0..56 {
             ledger.note_row_appended(ist_nanos_of(start));
@@ -574,7 +577,7 @@ async fn assert_archive_coverage_verdicts() {
     }
 
     let day = (2026, 11, 17);
-    let start = ist(day, (15, 44, 55));
+    let start = ist(day, (23, 59, 0));
     let srv = FakeQuestDb::start(Arc::new(move |q| {
         if q.contains("table_columns('tick_conservation_audit')") {
             (200, RECEIPT_CATALOG.to_owned())
@@ -651,7 +654,7 @@ async fn assert_destination_wal_verdicts() {
         (27, "admissions_settle", 54, 55, "match", "exact"),
     ] {
         let date = (2026, 11, day);
-        let start = ist(date, (15, 44, 55));
+        let start = ist(date, (23, 59, 0));
         let ledger = tickvault_storage::tick_conservation_ledger::ledger();
         for _ in 0..accepted {
             ledger.note_row_appended(ist_nanos_of(start));
@@ -740,7 +743,7 @@ async fn assert_wal_lag_retries() {
     let ledger = tickvault_storage::tick_conservation_ledger::ledger();
     ledger.note_rows_not_landed(2);
     for (day, catches_up) in [((2026, 11, 10), true), ((2026, 11, 11), false)] {
-        let start = ist(day, (15, 44, 55));
+        let start = ist(day, (23, 59, 0));
         ledger.note_row_appended(ist_nanos_of(start));
         ledger.note_row_appended(ist_nanos_of(start));
         let ticks_reads = std::sync::atomic::AtomicUsize::new(0);
@@ -800,11 +803,11 @@ async fn test_tick_conservation_spawn_tick_conservation_writes_rows_the_clock_ca
 
     let tue = (2026, 11, 10);
     let tue_date = NaiveDate::from_ymd_opt(2026, 11, 10).expect("tue");
-    let wed_date = NaiveDate::from_ymd_opt(2026, 11, 11).expect("wed");
+    let wed_summer_date = NaiveDate::from_ymd_opt(2026, 6, 17).expect("wed");
     let mon_date = NaiveDate::from_ymd_opt(2026, 11, 16).expect("mon");
     assert_eq!(tue_date.format("%a").to_string(), "Tue");
 
-    // ---- 1. In session: downtime row now, daily row at 15:45. ----
+    // ---- 1. In session: downtime row now, daily row at 00:04 Wed (winter post-MCX). ----
     {
         let start = ist(tue, (11, 0, 0));
         let previous = utc_nanos_of(start) - TWO_HOURS_NANOS; // 09:00 IST
@@ -822,7 +825,7 @@ async fn test_tick_conservation_spawn_tick_conservation_writes_rows_the_clock_ca
         assert!(row.contains("down_secs=6300i"), "{row}");
         assert!(
             s.daily().is_empty(),
-            "in session: no daily row before 15:45: {:?}",
+            "in session: no daily row before post-MCX check: {:?}",
             s.daily()
         );
         assert!(
@@ -832,49 +835,59 @@ async fn test_tick_conservation_spawn_tick_conservation_writes_rows_the_clock_ca
                 .any(|q| q.starts_with("CREATE TABLE IF NOT EXISTS feed_gap_audit")),
             "in session: the downtime table DDL reached /exec"
         );
-        // 11:00 -> 15:45 is 4 h 45 min; allow ten minutes for the reads.
-        s.until_daily(Duration::from_secs(4 * 3_600 + 55 * 60))
+        // 11:01 -> 00:04 Wed is 13 h 03 min; allow 20 minutes for the reads.
+        s.until_daily(Duration::from_secs(13 * 3_600 + 25 * 60))
             .await;
         assert_daily_row("in session", &s.daily(), tue_date, s.clock_now_ist());
         s.advance(Duration::from_secs(60)).await;
         // No message ever comes back in this test, so the row is written a
-        // second time, with the same start, ending at the 15:45 close.
+        // second time, with the same start, ending at the 23:55 winter MCX
+        // close (86,100 - 33,300 = 52,800 s).
         let gap = s.gap();
         assert_eq!(gap.len(), 2, "the row and its real end: {gap:?}");
-        assert!(gap[1].contains("down_secs=23400i"), "{}", gap[1]);
+        assert!(gap[1].contains("down_secs=52800i"), "{}", gap[1]);
         assert_eq!(designated_ts(&gap[0]), designated_ts(&gap[1]));
         s.finish("in session").await;
     }
 
     // ---- 2. After the check time, today's row already there: Wednesday's tomorrow. ----
     {
-        let start = ist(tue, (16, 0, 0));
+        // Summer Tuesday 23:45 (past summer 23:39 post-MCX check); died at 21:45
+        // -> lost 21:45..23:30 MCX close (6,300 s).
+        let tue_summer = (2026, 6, 16);
+        let start = ist(tue_summer, (23, 45, 0));
         let previous = utc_nanos_of(start) - TWO_HOURS_NANOS;
-        let s = Scenario::start(start, Some(previous), ist(tue, (15, 59, 59)));
-        // To Wed 15:30: the whole rest of Tuesday plus Wednesday's morning.
+        let s = Scenario::start(start, Some(previous), ist(tue_summer, (23, 44, 59)));
+        // To Wed 23:15: the rest of Tuesday plus Wednesday before 23:39.
         s.advance(Duration::from_secs(23 * 3_600 + 30 * 60)).await;
-        // Died at 14:00, back after the close: the lost afternoon is a row.
+        // Died at 21:45, back after the 23:30 close: the lost evening is a row.
         let gap = s.gap();
         assert_eq!(gap.len(), 1, "after close: {gap:?}");
         assert!(gap[0].contains("down_secs=6300i"), "{}", gap[0]);
         assert!(
             s.daily().is_empty(),
-            "after 15:45: no daily row for Tuesday, none for Wednesday yet: {:?}",
+            "after 23:39: no daily row for Tuesday, none for Wednesday yet: {:?}",
             s.daily()
         );
         s.until_daily(Duration::from_secs(3_600)).await;
-        assert_daily_row("after the check", &s.daily(), wed_date, s.clock_now_ist());
+        assert_daily_row(
+            "after the check",
+            &s.daily(),
+            wed_summer_date,
+            s.clock_now_ist(),
+        );
         s.finish("after the check").await;
     }
 
-    // ---- 3. Weekend: nothing Saturday or Sunday, Monday's row at 15:45. ----
+    // ---- 3. Weekend: nothing Saturday or Sunday, Monday's row at 00:04 Tue. ----
     {
         let sat = ist((2026, 11, 14), (11, 0, 0));
         assert_eq!(sat.date().format("%a").to_string(), "Sat");
         let previous = utc_nanos_of(sat) - TWO_HOURS_NANOS;
         let s = Scenario::start(sat, Some(previous), ist((2026, 11, 14), (10, 59, 59)));
-        // Sat 11:00 -> Mon 15:30 is 52 h 30 min.
-        s.advance(Duration::from_secs(52 * 3_600 + 30 * 60)).await;
+        // Sat 11:00 -> Mon 23:00 is 60 h (64m before Mon's 00:04 Tue winter check,
+        // safely above drive_paused's 30m MAX_STEP overshoot).
+        s.advance(Duration::from_secs(60 * 3_600)).await;
         assert!(
             s.gap().is_empty(),
             "weekend: no downtime row on a non-trading day: {:?}",
@@ -885,18 +898,21 @@ async fn test_tick_conservation_spawn_tick_conservation_writes_rows_the_clock_ca
             "weekend: no daily row on Saturday or Sunday: {:?}",
             s.daily()
         );
-        s.until_daily(Duration::from_secs(3_600)).await;
+        s.until_daily(Duration::from_secs(7_200)).await;
         assert_daily_row("weekend", &s.daily(), mon_date, s.clock_now_ist());
         s.finish("weekend").await;
     }
 
     // ---- 4. Across IST midnight: the loop rolls to Wednesday. ----
     {
-        let start = ist(tue, (23, 59, 58));
-        let previous = utc_nanos_of(start) - TWO_HOURS_NANOS;
-        let s = Scenario::start(start, Some(previous), ist(tue, (23, 59, 57)));
-        // Past midnight (the loop sleeps to 00:00:05) and on to Wed 15:30.
-        s.advance(Duration::from_secs(15 * 3_600 + 30 * 60)).await;
+        // Summer Tuesday 23:59:58 (Tuesday's 23:39 check already passed);
+        // previous frame at 23:40 is after summer MCX 23:30 close.
+        let tue_summer = (2026, 6, 16);
+        let start = ist(tue_summer, (23, 59, 58));
+        let previous = utc_nanos_of(ist(tue_summer, (23, 40, 0)));
+        let s = Scenario::start(start, Some(previous), ist(tue_summer, (23, 59, 57)));
+        // Past midnight (the loop sleeps to 00:00:05) and on to Wed 22:30 (69m before 23:39).
+        s.advance(Duration::from_secs(22 * 3_600 + 30 * 60)).await;
         assert!(
             s.gap().is_empty(),
             "midnight: no downtime row: {:?}",
@@ -904,11 +920,16 @@ async fn test_tick_conservation_spawn_tick_conservation_writes_rows_the_clock_ca
         );
         assert!(
             s.daily().is_empty(),
-            "midnight: no row for Tuesday, none for Wednesday before 15:45: {:?}",
+            "midnight: no row for Tuesday, none for Wednesday before 23:39: {:?}",
             s.daily()
         );
-        s.until_daily(Duration::from_secs(3_600)).await;
-        assert_daily_row("IST midnight", &s.daily(), wed_date, s.clock_now_ist());
+        s.until_daily(Duration::from_secs(7_200)).await;
+        assert_daily_row(
+            "IST midnight",
+            &s.daily(),
+            wed_summer_date,
+            s.clock_now_ist(),
+        );
         s.finish("IST midnight").await;
     }
 
@@ -916,9 +937,9 @@ async fn test_tick_conservation_spawn_tick_conservation_writes_rows_the_clock_ca
     for (secs_after_open, expect_row) in [(RESTART_GAP_SECS, false), (RESTART_GAP_SECS + 1, true)] {
         let hms = u32::try_from(SESSION_OPEN_SECS + secs_after_open).expect("secs");
         let start = ist(tue, (hms / 3_600, hms % 3_600 / 60, hms % 60));
-        // The previous frame was yesterday evening, after that day's close,
+        // The previous frame was yesterday evening after winter MCX 23:55 close,
         // so the gap starts at today's open.
-        let previous = utc_nanos_of(start) - 12 * 3_600 * NANOS_PER_SEC;
+        let previous = utc_nanos_of(ist((2026, 11, 9), (23, 57, 0)));
         let s = Scenario::start(start, Some(previous), start);
         s.advance(Duration::from_secs(60)).await;
         let gap = s.gap();
@@ -956,13 +977,13 @@ async fn test_tick_conservation_spawn_tick_conservation_writes_rows_the_clock_ca
         assert_eq!(gap.len(), 1, "Muhurat: one downtime row: {gap:?}");
         // The gap starts at the 14:05 Muhurat open, never at 09:15.
         assert!(gap[0].contains("down_secs=3300i"), "{}", gap[0]);
-        // 15:01 -> 15:45 is 44 min; allow ten minutes for the reads.
-        s.until_daily(Duration::from_secs(55 * 60)).await;
+        // 15:01 -> 15:50 is 49 min; allow ten minutes for the reads.
+        s.until_daily(Duration::from_secs(60 * 60)).await;
         assert_daily_row("Muhurat Sunday", &s.daily(), sun_date, s.clock_now_ist());
         s.finish("Muhurat Sunday").await;
     }
 
-    // ---- 7. Weekday holiday: nothing Monday, Tuesday's row at 15:45. ----
+    // ---- 7. Weekday holiday: nothing Monday, Tuesday's row at 00:04 Wed. ----
     {
         let mon = (2026, 11, 9);
         let start = ist(mon, (11, 0, 0));
@@ -973,8 +994,9 @@ async fn test_tick_conservation_spawn_tick_conservation_writes_rows_the_clock_ca
             Some(previous),
             ist(mon, (10, 59, 59)),
         );
-        // Mon 11:00 -> Tue 15:30 is 28 h 30 min.
-        s.advance(Duration::from_secs(28 * 3_600 + 30 * 60)).await;
+        // Mon 11:00 -> Tue 23:00 is 36 h (64m before Tue's 00:04 Wed winter check,
+        // safely above drive_paused's 30m MAX_STEP overshoot).
+        s.advance(Duration::from_secs(36 * 3_600)).await;
         assert!(
             s.gap().is_empty(),
             "holiday: no downtime row: {:?}",
@@ -985,7 +1007,7 @@ async fn test_tick_conservation_spawn_tick_conservation_writes_rows_the_clock_ca
             "holiday: no daily row on Monday: {:?}",
             s.daily()
         );
-        s.until_daily(Duration::from_secs(3_600)).await;
+        s.until_daily(Duration::from_secs(7_200)).await;
         assert_daily_row("weekday holiday", &s.daily(), tue_date, s.clock_now_ist());
         s.finish("weekday holiday").await;
     }

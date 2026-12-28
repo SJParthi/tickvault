@@ -156,7 +156,7 @@ resource "aws_lambda_function" "start_watchdog" {
   handler          = "bootstrap"
   runtime          = "provided.al2023"
   architectures    = ["arm64"]
-  timeout          = 30
+  timeout          = 60
   memory_size      = 128
   filename         = "${path.module}/.lambda-zips/start-watchdog.zip"
   source_code_hash = chomp(file("${path.module}/.lambda-zips/source.digest"))
@@ -469,18 +469,20 @@ resource "aws_lambda_permission" "start_watchdog_muhurat_check" {
   source_arn    = aws_cloudwatch_event_rule.start_watchdog_muhurat_check[each.key].arn
 }
 
-# Public address check — owner Quote 68 step 3 (2026-12-24). Every 5 minutes
-# from 08:31 to 19:26 IST on weekdays, so the runs that can still help before
-# the open fall at 08:46, 08:51 and 08:56. The handler decides
+# Public address check — owner Quote 68 step 3 (2026-12-24), widened in Wave 48
+# for Choice B MCX evening coverage. Every 5 minutes from 08:31 to 00:26 IST on
+# weekdays (03:01 to 18:56 UTC), so the runs that can still help before the
+# open fall at 08:46, 08:51 and 08:56, and MCX evening hours through 23:55 IST
+# closeout stay covered. The handler decides
 # (crates/aws-lambdas/src/address_check.rs): it attaches the kept fixed address
 # when Dhan refuses the server's random one, and does nothing while the address
 # is attached or none is kept. A weekend Muhurat date is covered by
-# muhurat_check, which runs the same check. Cost: about 2,900 short invokes a
+# muhurat_check, which runs the same check. Cost: about 4,200 short invokes a
 # month, expected inside the free tier.
 resource "aws_cloudwatch_event_rule" "start_watchdog_address_check" {
   name                = "tv-${var.environment}-start-watchdog-address-check"
-  description         = "08:31-19:26 IST (Mon-Fri, every 5 min) attach the kept fixed address if Dhan refuses the random one"
-  schedule_expression = "cron(1/5 3-13 ? * MON-FRI *)"
+  description         = "08:31-00:26 IST (Mon-Fri, every 5 min) attach the kept fixed address if Dhan refuses the random one"
+  schedule_expression = "cron(1/5 3-18 ? * MON-FRI *)"
   state               = "ENABLED"
 }
 

@@ -31,6 +31,7 @@
 //!
 //! O(1) per call, no allocation: the counters take a fixed name each.
 
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use tickvault_core::websocket::frame_ring::{FrameRingReceiver, FrameRingSpinStats};
@@ -44,6 +45,19 @@ pub(super) const SPIN_HITS_TOTAL: &str = "tv_frame_ring_spin_hits_total";
 pub(super) const SPIN_MISSES_TOTAL: &str = "tv_frame_ring_spin_misses_total";
 /// Nanoseconds the drain spent spinning: the CPU the wait costs.
 pub(super) const SPIN_NANOS_TOTAL: &str = "tv_frame_ring_spin_nanos_total";
+
+/// Cached counter handles resolved lazily on first publish so `tv-feed-drain`
+/// performs zero global metrics registry lookups every 1,024 frames (Wave 48 H3).
+fn spin_counters() -> &'static [metrics::Counter; 3] {
+    static HANDLES: OnceLock<[metrics::Counter; 3]> = OnceLock::new();
+    HANDLES.get_or_init(|| {
+        [
+            metrics::counter!(SPIN_HITS_TOTAL),
+            metrics::counter!(SPIN_MISSES_TOTAL),
+            metrics::counter!(SPIN_NANOS_TOTAL),
+        ]
+    })
+}
 
 /// Sets the ring's spin from the config value in microseconds (the ring
 /// caps it at 1 ms), forced to 0 when the drain has its own thread. Called
@@ -78,10 +92,12 @@ pub(super) fn publish<T>(rx: &FrameRingReceiver<T>) {
     publish_stats(rx.spin_stats());
 }
 
-fn publish_stats(stats: FrameRingSpinStats) {
-    metrics::counter!(SPIN_HITS_TOTAL).absolute(stats.hits);
-    metrics::counter!(SPIN_MISSES_TOTAL).absolute(stats.misses);
-    metrics::counter!(SPIN_NANOS_TOTAL).absolute(stats.spin_nanos);
+/// Publishes `stats` through cached `OnceLock` counter handles. O(1), lock-free.
+pub fn publish_stats(stats: FrameRingSpinStats) {
+    let [hits, misses, nanos] = spin_counters();
+    hits.absolute(stats.hits);
+    misses.absolute(stats.misses);
+    nanos.absolute(stats.spin_nanos);
 }
 
 #[cfg(test)]

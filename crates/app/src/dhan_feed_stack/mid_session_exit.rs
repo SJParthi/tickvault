@@ -122,15 +122,18 @@ pub fn is_mid_session_exit_at(ist_epoch_secs: i64) -> bool {
         || is_mid_session_exit_in(secs_of_day, muhurat_exit_window(ist_epoch_secs))
 }
 
-/// Segment-aware mid-session exit predicate (Wave 47, Quote 71):
+/// Segment-aware mid-session exit predicate (Wave 47 Quote 71, Wave 48 C1):
 /// - Non-MCX segments (`segment != EXCHANGE_SEGMENT_MCX_COMM`) delegate
 ///   verbatim to [`is_mid_session_exit_at`] (NSE/BSE strictly `[09:00, 15:45)`
 ///   plus Muhurat).
-/// - `EXCHANGE_SEGMENT_MCX_COMM` (`5`) returns `true` across Choice B
+/// - `EXCHANGE_SEGMENT_MCX_COMM` (`5`) checks Muhurat / special-day sessions
+///   (`own_session_on_ist_day` and holiday Muhurat windows) FIRST so a
+///   scheduled post-Muhurat stop force-seals MCX bars cleanly instead of
+///   discarding them; on regular weekdays it returns `true` across Choice B
 ///   `[09:00, mcx_persist_end_secs_of_day_ist(date))` (`23:34` summer / `23:59`
 ///   winter IST) so a lane exit at `16:30 IST` or during live evening MCX
-///   trading withholds open MCX bars instead of force-sealing truncated bars,
-///   while an exit after MCX close or at the `00:35 D+1` stop force-seals them.
+///   trading withholds open MCX bars, while an exit after MCX close or at the
+///   `00:35 D+1` stop force-seals them.
 ///
 /// Pure, O(1), zero allocation.
 #[must_use]
@@ -144,6 +147,18 @@ pub fn is_mid_session_exit_for_segment_at(ist_epoch_secs: i64, segment: u8) -> b
     };
     let secs_of_day =
         u32::try_from(ist_epoch_secs.rem_euclid(i64::from(SECONDS_PER_DAY))).unwrap_or(0);
+    let own = u32::try_from(ist_epoch_secs.div_euclid(i64::from(SECONDS_PER_DAY)))
+        .ok()
+        .and_then(tickvault_common::market_hours::own_session_on_ist_day);
+    if let Some((start, end)) = own {
+        return secs_of_day >= start && secs_of_day < end;
+    }
+    if let Some(info) = tickvault_common::market_hours::installed_calendar_session_day(date)
+        && !info.trading
+        && info.muhurat_end_secs.is_some()
+    {
+        return is_mid_session_exit_in(u64::from(secs_of_day), muhurat_exit_window(ist_epoch_secs));
+    }
     let mcx_end = tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date);
     secs_of_day >= tickvault_common::constants::MCX_OPEN_SECS_OF_DAY_IST && secs_of_day < mcx_end
 }

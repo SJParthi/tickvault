@@ -2090,61 +2090,13 @@ fn widen_range_to_include(state: &mut LiveCandleState, price: f64) {
     }
 }
 
-/// True when `bucket_start` is the bucket that CONTAINS the day's 09:15 open,
-/// for this timeframe.
-///
-/// The session-open stamp and the session-extreme LEVEL adoption are both
-/// correct for exactly one bucket per timeframe per day, and both used to be
-/// gated on `last_sealed[ord].is_uninitialised()` — "nothing has sealed yet".
-/// A permutation sweep on 2026-08-25 showed that is a different question with
-/// the same answer only on a clean 09:15 start. It is ALSO true for:
-///
-/// - an instrument first seen MID-SESSION (a contract attached at 11:00, a
-///   process restart), whose 11:00 bar then adopted the whole running session
-///   range — an observed single tick at 100 producing `high 180 / low 60`;
-/// - the bucket after an intraday `catch_up_seal`, which clears the slot but
-///   deliberately does not re-arm, so a later bucket could open at the 09:15
-///   official price and widen its own `low` down to it — a fabricated open
-///   and low on a mid-session candle, which then increments
-///   `tv_candle_open_clamped_total` and reads as a legitimate gap-open.
-///
-/// Deriving the answer from the CLOCK instead of from seal history closes all
-/// three. It is exact for every timeframe and including D1, whose bucket is
-/// the whole day.
-///
-/// **Corrected 2026-08-25.** This paragraph used to say M30 and M60 "resolve to
-/// the 09:00 bucket, which is the one that contains the open". They do not, and
-/// no timeframe has a 09:00 bucket: [`TfIndex::bucket_start`] is anchored at
-/// 09:15, not at the epoch, so M30's first bucket is `[09:15, 09:45)`. A reader
-/// trusting the old wording would conclude this function needs a pre-open
-/// carve-out it does not need. The 09:15 anchoring is also what makes the test
-/// reduce to `bucket_start == day_start + 33_300` for every timeframe.
-///
-/// **⚠ Corrected again 2026-09-29.** The paragraph above is stale since the
-/// 2026-08-28 grid move to 09:00 (recorded inside the body below): M30 and M60
-/// DO have a 09:00 bucket now, and M10's bucket holding 09:15 starts at 09:10.
-/// The function is still exact because it aligns 09:15 with
-/// [`TfIndex::bucket_start`] rather than comparing against 09:15 itself. The
-/// roll path in `consume_tick` applies the same rule (plan ITEM 47, round 9).
-///
-/// **Honest limit (2026-12-24):** the open is the fixed 09:15. On a Muhurat day
-/// no bucket matches, so no bar takes the official open, yesterday's close as
-/// its sign baseline, or the volume of a first trade that included an auction.
+/// Segment-aware first-session bucket check: matches the active session
+/// open bucket for `EXCHANGE_SEGMENT_MCX_COMM` (`09:00 IST` regular or
+/// special/Muhurat open) and NSE/BSE (`09:15 IST` regular or special/Muhurat
+/// open).
 ///
 /// # Complexity
-/// O(1) — one remainder, one bucket alignment, one compare.
-#[cfg(test)]
-#[inline]
-pub(crate) fn is_days_first_session_bucket(tf: TfIndex, bucket_start: u32) -> bool {
-    bucket_start == days_first_session_bucket_start(tf, bucket_start)
-}
-
-/// Segment-aware [`is_days_first_session_bucket`]: matches the `09:00 IST`
-/// first-session bucket for `EXCHANGE_SEGMENT_MCX_COMM` and delegates to
-/// [`is_days_first_session_bucket`] (`09:15 IST` / special open) for NSE/BSE.
-///
-/// # Complexity
-/// O(1) — one remainder, one compile-time offset read, one compare.
+/// O(1) — one remainder, one atomic cache read, one compare.
 #[inline]
 pub(crate) fn is_days_first_session_bucket_for_segment(
     tf: TfIndex,
@@ -2154,52 +2106,57 @@ pub(crate) fn is_days_first_session_bucket_for_segment(
     bucket_start == days_first_session_bucket_start_for_segment(tf, bucket_start, segment_code)
 }
 
-/// Returns the IST bucket start holding `open_sod` (clamped at or after
-/// `09:15`, matching the candle fold floor) on `bucket_start`'s IST day.
-/// Uses the compile-time `first_session_bucket_offset` table for the ordinary
-/// `09:15` open and `tf.bucket_start` for later special/Muhurat session opens.
+/// Returns the IST bucket start holding `open_sod` (clamped at or after the
+/// segment's regular candle open floor: `09:00` for MCX, `09:15` for NSE/BSE)
+/// on `day_start`'s IST day. Uses the compile-time first-session bucket offset
+/// table for the ordinary open and `tf.bucket_start_for_segment` for later
+/// special/Muhurat session opens. O(1).
 #[inline]
-fn days_first_session_bucket_start_for_open(tf: TfIndex, bucket_start: u32, open_sod: u32) -> u32 {
-    let day_start = bucket_start - (bucket_start % 86_400);
-    let clamped_open = open_sod.max(crate::candles::tf_index::CANDLE_SESSION_OPEN_SECS_OF_DAY_IST);
-    if clamped_open == crate::candles::tf_index::CANDLE_SESSION_OPEN_SECS_OF_DAY_IST {
-        // 2026-10-30 (plan ITEM DT): `saturating_add` avoids aborting near u32::MAX,
-        // and the compile-time table matches `tf.bucket_start(day_start + 09:15)` on every day.
-        day_start.saturating_add(tf.first_session_bucket_offset())
+fn days_first_session_bucket_start_for_day_and_open(
+    tf: TfIndex,
+    day_start: u32,
+    open_sod: u32,
+    segment_code: u8,
+) -> u32 {
+    let (floor, offset) = if segment_code == EXCHANGE_SEGMENT_MCX_COMM {
+        (
+            crate::candles::tf_index::MCX_CANDLE_SESSION_OPEN_SECS_OF_DAY_IST,
+            tf.first_session_bucket_offset_for_segment(EXCHANGE_SEGMENT_MCX_COMM),
+        )
     } else {
-        tf.bucket_start(day_start.saturating_add(clamped_open))
+        (
+            crate::candles::tf_index::CANDLE_SESSION_OPEN_SECS_OF_DAY_IST,
+            tf.first_session_bucket_offset(),
+        )
+    };
+    let clamped_open = open_sod.max(floor);
+    if clamped_open == floor {
+        // 2026-10-30 (plan ITEM DT): `saturating_add` avoids aborting near u32::MAX,
+        // and the compile-time table matches `tf.bucket_start_for_segment` on every day.
+        day_start.saturating_add(offset)
+    } else {
+        tf.bucket_start_for_segment(day_start.saturating_add(clamped_open), segment_code)
     }
 }
 
-/// Returns the IST bucket start holding the active session open on `bucket_start`'s day.
-/// Evaluates the session open at the bucket's last second (clamped to the same IST day)
-/// so coarse buckets (`M30`/`M60`) whose start precedes a dual-session evening Muhurat
-/// gate still resolve to the evening open just like `M1`/`M3`/`M5`/`M15`.
-#[inline]
-fn days_first_session_bucket_start(tf: TfIndex, bucket_start: u32) -> u32 {
-    let day_start = bucket_start - (bucket_start % 86_400);
-    let probe = bucket_start
-        .saturating_add(tf.seconds_per_bucket().saturating_sub(1))
-        .min(day_start.saturating_add(86_399));
-    let open_sod = effective_candle_session_open_secs_of_day(probe);
-    days_first_session_bucket_start_for_open(tf, bucket_start, open_sod)
-}
-
-/// Segment-aware [`days_first_session_bucket_start`]: MCX commodity instruments
-/// open at `09:00 IST` on the `09:00` grid; NSE/BSE keep the `09:15 IST` /
-/// special-session open untouched. O(1).
+/// Segment-aware first-session bucket start holding the active session open on
+/// `bucket_start`'s IST day (`09:00 IST` regular or special/Muhurat open for
+/// MCX; `09:15 IST` regular or special/Muhurat open for NSE/BSE). Evaluates
+/// the session open at the bucket's last second (clamped to the same IST day)
+/// so coarse buckets (`M30`/`M60`) whose start precedes an evening Muhurat gate
+/// still resolve to the evening open. O(1).
 #[inline]
 fn days_first_session_bucket_start_for_segment(
     tf: TfIndex,
     bucket_start: u32,
     segment_code: u8,
 ) -> u32 {
-    if segment_code == EXCHANGE_SEGMENT_MCX_COMM {
-        let day_start = bucket_start - (bucket_start % 86_400);
-        return day_start
-            .saturating_add(tf.first_session_bucket_offset_for_segment(EXCHANGE_SEGMENT_MCX_COMM));
-    }
-    days_first_session_bucket_start(tf, bucket_start)
+    let day_start = bucket_start - (bucket_start % 86_400);
+    let probe = bucket_start
+        .saturating_add(tf.seconds_per_bucket().saturating_sub(1))
+        .min(day_start.saturating_add(86_399));
+    let open_sod = effective_candle_session_open_secs_for_segment(probe, segment_code);
+    days_first_session_bucket_start_for_day_and_open(tf, day_start, open_sod, segment_code)
 }
 
 /// True when `raw` is a usable exchange-published price.
@@ -2301,6 +2258,16 @@ const MCX_POST_MIDNIGHT_CLOSE_GRACE_SECS: i64 = 5 * 60;
 /// after midnight never masquerade as post-close official-close packets.
 const MCX_NEAR_CLOSE_WINDOW_SECS: u32 = 15 * 60;
 
+/// True when `prev_close` plus MCX arrival grace and tail grace spills past
+/// midnight (`SECONDS_PER_DAY`). Pure `const fn`, O(1).
+#[inline]
+const fn mcx_close_spills_past_midnight(prev_close: u32) -> bool {
+    prev_close
+        .saturating_add(tickvault_common::constants::MCX_ARRIVAL_GRACE_SECS)
+        .saturating_add(tickvault_common::constants::ARRIVAL_GRACE_TAIL_SECS)
+        > tickvault_common::constants::SECONDS_PER_DAY
+}
+
 #[inline]
 // TEST-EXEMPT: tested by test_wave42_candle_session_atomic_cache_and_muhurat_close
 pub(crate) fn close_field_is_todays_with(tick: &ParsedTick, muhurat_active: bool) -> bool {
@@ -2313,31 +2280,41 @@ pub(crate) fn close_field_is_todays_with(tick: &ParsedTick, muhurat_active: bool
     }
     let ist_day = u32::try_from(receipt / 86_400).ok();
     let receipt_sod = receipt % 86_400;
+    let own = ist_day.and_then(tickvault_common::market_hours::own_session_on_ist_day);
     if tick.exchange_segment_code == EXCHANGE_SEGMENT_MCX_COMM {
-        let mcx_close = ist_day.map_or(
-            tickvault_common::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST,
-            tickvault_common::session_window::mcx_close_secs_for_ist_day,
-        );
-        if receipt_sod >= i64::from(mcx_close) {
-            return true;
+        // RT1 #5 / RT2 #8: On a special/Muhurat/drill day whose own session
+        // replaces the ordinary schedule, official-close packets arriving at
+        // or after that session's close (`receipt_sod >= end`) are today's
+        // close so `WidenMemo` retains yesterday's close.
+        if let Some((_, end)) = own {
+            if receipt_sod >= i64::from(end) {
+                return true;
+            }
+        } else {
+            let mcx_close = ist_day.map_or(
+                tickvault_common::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST,
+                tickvault_common::session_window::mcx_close_secs_for_ist_day,
+            );
+            if receipt_sod >= i64::from(mcx_close) {
+                return true;
+            }
         }
         // RT1-#7: post-close winter MCX official-close packets can arrive just
         // after midnight (`00:00..00:05 D+1`) carrying day `D`'s near-close
-        // `exchange_timestamp`. Recognize them as day `D`'s official close so
-        // `WidenMemo` retains yesterday's close.
+        // `exchange_timestamp` (provided day `D` did not close early on an own
+        // session). Recognize them as day `D`'s official close so `WidenMemo`
+        // retains yesterday's close.
         if receipt_sod < MCX_POST_MIDNIGHT_CLOSE_GRACE_SECS
-            && tick.exchange_timestamp > 0
             && let Some(rx_day) = ist_day
         {
             let ts_day = tick.exchange_timestamp / 86_400;
-            if ts_day.checked_add(1) == Some(rx_day) {
+            if ts_day.checked_add(1) == Some(rx_day)
+                && tickvault_common::market_hours::own_session_on_ist_day(ts_day).is_none()
+            {
                 let prev_close =
                     tickvault_common::session_window::mcx_close_secs_for_ist_day(ts_day);
-                let spillover_end = prev_close
-                    .saturating_add(tickvault_common::constants::MCX_ARRIVAL_GRACE_SECS)
-                    .saturating_add(tickvault_common::constants::ARRIVAL_GRACE_TAIL_SECS);
                 let ts_sod = tick.exchange_timestamp % 86_400;
-                if spillover_end > tickvault_common::constants::SECONDS_PER_DAY
+                if mcx_close_spills_past_midnight(prev_close)
                     && ts_sod >= prev_close.saturating_sub(MCX_NEAR_CLOSE_WINDOW_SECS)
                 {
                     return true;
@@ -2346,7 +2323,6 @@ pub(crate) fn close_field_is_todays_with(tick: &ParsedTick, muhurat_active: bool
         }
         return false;
     }
-    let own = ist_day.and_then(tickvault_common::market_hours::own_session_on_ist_day);
     let over = match own {
         Some((_, end)) => end,
         None if muhurat_active => tickvault_common::constants::MUHURAT_PERSIST_END_SECS_OF_DAY_IST,
@@ -2359,25 +2335,30 @@ pub(crate) fn close_field_is_todays_with(tick: &ParsedTick, muhurat_active: bool
 /// sockets when the session opens (5 minutes).
 pub(crate) const PRE_OPEN_DIAL_WINDOW_SECS: u32 = 300;
 
-/// Packed per-IST-day cache for [`effective_candle_session_open_secs_of_day`]:
-/// `gen` (calendar-invalidation epoch) in top 10 bits, `(ist_day + 1)` in next
-/// 18 bits, `own_session_start` (`0` = None, else `start + 1`) in next 18 bits,
-/// `installed_muhurat_start` (`0` = None, else `start + 1`) in low 18 bits.
-/// Eliminates per-tick `DateTime::from_timestamp` and calendar `HashMap` lookups
-/// on every seeding and sealed bar while remaining invalidatable across calendar
-/// installs via [`invalidate_candle_session_open_cache`].
+/// Packed per-IST-day cache for [`effective_candle_session_open_secs_of_day`]
+/// and [`effective_candle_session_open_secs_for_segment`]:
+/// `gen` (calendar-invalidation epoch) in bits `53..63` (10 bits),
+/// `trading_day` flag in bit `52` (1 bit), `(ist_day + 1)` in bits `34..52`
+/// (18 bits), `own_session_start` (`0` = None, else `start + 1`) in bits
+/// `17..34` (17 bits), `installed_muhurat_start` (`0` = None, else `start + 1`)
+/// in bits `0..17` (17 bits). Eliminates per-tick `DateTime::from_timestamp`
+/// and calendar `HashMap` lookups on every seeding and sealed bar while
+/// remaining invalidatable across calendar installs via
+/// [`invalidate_candle_session_open_cache`].
 static CANDLE_SESSION_OPEN_CACHE: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static CANDLE_SESSION_OPEN_GENERATION: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 const SESSION_OPEN_GEN_BITS: u32 = 10;
 const SESSION_OPEN_GEN_MASK: u64 = (1u64 << SESSION_OPEN_GEN_BITS) - 1;
+const SESSION_OPEN_TRADING_BITS: u32 = 1;
 const SESSION_OPEN_DAY_BITS: u32 = 18;
 const SESSION_OPEN_DAY_MASK: u64 = (1u64 << SESSION_OPEN_DAY_BITS) - 1;
-const SESSION_OPEN_FIELD_BITS: u32 = 18;
+const SESSION_OPEN_FIELD_BITS: u32 = 17;
 const SESSION_OPEN_FIELD_MASK: u64 = (1u64 << SESSION_OPEN_FIELD_BITS) - 1;
 const SESSION_OPEN_DAY_SHIFT: u32 = 2 * SESSION_OPEN_FIELD_BITS;
-const SESSION_OPEN_GEN_SHIFT: u32 = SESSION_OPEN_DAY_SHIFT + SESSION_OPEN_DAY_BITS;
+const SESSION_OPEN_TRADING_SHIFT: u32 = SESSION_OPEN_DAY_SHIFT + SESSION_OPEN_DAY_BITS;
+const SESSION_OPEN_GEN_SHIFT: u32 = SESSION_OPEN_TRADING_SHIFT + SESSION_OPEN_TRADING_BITS;
 
 /// Invalidates [`CANDLE_SESSION_OPEN_CACHE`] by bumping its calendar-generation
 /// epoch and clearing the cached slot so any subsequent lookup reloads fresh
@@ -2392,6 +2373,7 @@ pub(crate) const fn pack_session_open(
     ist_day: u32,
     own_start: Option<u32>,
     muhurat_start: Option<u32>,
+    trading_day: bool,
 ) -> Option<u64> {
     let gen_tag = generation & SESSION_OPEN_GEN_MASK;
     let day = ist_day as u64 + 1;
@@ -2406,8 +2388,10 @@ pub(crate) const fn pack_session_open(
     if day >> SESSION_OPEN_DAY_BITS != 0 || (own_enc | muh_enc) >> SESSION_OPEN_FIELD_BITS != 0 {
         return None;
     }
+    let trading_bit = if trading_day { 1u64 } else { 0u64 };
     Some(
         (gen_tag << SESSION_OPEN_GEN_SHIFT)
+            | (trading_bit << SESSION_OPEN_TRADING_SHIFT)
             | (day << SESSION_OPEN_DAY_SHIFT)
             | (own_enc << SESSION_OPEN_FIELD_BITS)
             | muh_enc,
@@ -2418,46 +2402,49 @@ pub(crate) const fn unpack_session_open(
     held: u64,
     generation: u64,
     ist_day: u32,
-) -> Option<(Option<u32>, Option<u32>)> {
+) -> Option<(Option<u32>, Option<u32>, bool)> {
     let day = (held >> SESSION_OPEN_DAY_SHIFT) & SESSION_OPEN_DAY_MASK;
     let gen_tag = (held >> SESSION_OPEN_GEN_SHIFT) & SESSION_OPEN_GEN_MASK;
     if day != ist_day as u64 + 1 || gen_tag != (generation & SESSION_OPEN_GEN_MASK) {
         return None;
     }
+    let trading_day = ((held >> SESSION_OPEN_TRADING_SHIFT) & 1) != 0;
     let own_enc = (held >> SESSION_OPEN_FIELD_BITS) & SESSION_OPEN_FIELD_MASK;
     let muh_enc = held & SESSION_OPEN_FIELD_MASK;
-    // APPROVED: both fields fit within 18 bits (< 262,144).
+    // APPROVED: both fields fit within 17 bits (< 131,072).
     #[allow(clippy::cast_possible_truncation)]
     let own = if own_enc == 0 {
         None
     } else {
         Some((own_enc - 1) as u32)
     };
-    // APPROVED: muh_enc fits within 18 bits (< 262,144).
+    // APPROVED: muh_enc fits within 17 bits (< 131,072).
     #[allow(clippy::cast_possible_truncation)]
     let muh = if muh_enc == 0 {
         None
     } else {
         Some((muh_enc - 1) as u32)
     };
-    Some((own, muh))
+    Some((own, muh, trading_day))
 }
 
 #[cold]
-fn load_candle_session_open_for_day(ist_day: u32) -> (Option<u32>, Option<u32>) {
+fn load_candle_session_open_for_day(ist_day: u32) -> (Option<u32>, Option<u32>, bool) {
     let generation = CANDLE_SESSION_OPEN_GENERATION.load(std::sync::atomic::Ordering::Acquire);
     let day_start_secs = i64::from(ist_day) * 86_400;
     let Some(date) = chrono::DateTime::from_timestamp(day_start_secs, 0).map(|dt| dt.date_naive())
     else {
-        return (None, None);
+        return (None, None, false);
     };
-    if tickvault_common::market_hours::installed_calendar_session_day(date).is_none() {
-        return (None, None);
-    }
+    let Some(day_info) = tickvault_common::market_hours::installed_calendar_session_day(date)
+    else {
+        return (None, None, false);
+    };
     let own = tickvault_common::market_hours::own_session_on_ist_day(ist_day).map(|(s, _)| s);
     let muh = tickvault_common::market_hours::installed_muhurat_session_secs(date).map(|(s, _)| s);
+    let trading_day = day_info.trading;
     if CANDLE_SESSION_OPEN_GENERATION.load(std::sync::atomic::Ordering::Acquire) == generation
-        && let Some(packed) = pack_session_open(generation, ist_day, own, muh)
+        && let Some(packed) = pack_session_open(generation, ist_day, own, muh, trading_day)
     {
         CANDLE_SESSION_OPEN_CACHE.store(packed, std::sync::atomic::Ordering::SeqCst);
         if CANDLE_SESSION_OPEN_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != generation {
@@ -2469,20 +2456,26 @@ fn load_candle_session_open_for_day(ist_day: u32) -> (Option<u32>, Option<u32>) 
             );
         }
     }
-    (own, muh)
+    (own, muh, trading_day)
 }
 
-/// Pure resolver for [`effective_candle_session_open_secs_of_day`]:
+/// Pure segment-aware session open resolver:
 /// - On a special day whose own session replaces the regular hours
-///   (`own_session_start = Some(start)`), returns `start` immediately.
+///   (`own_session_start = Some(start)`), returns `start` immediately for every
+///   segment (including `EXCHANGE_SEGMENT_MCX_COMM` on Muhurat/drill days).
 /// - On a regular trading day that also hosts an evening Muhurat session
-///   (`own_session_start = None`), keeps the regular `09:15` open throughout
-///   the day session so mid-session restarts remain suppressed, and switches
-///   to the evening open once past `min(start, 18:00) - PRE_OPEN_DIAL_WINDOW_SECS`
-///   (for any post-15:45 evening Muhurat, including earlier 17:00 sessions).
+///   (`own_session_start = None`, `installed_muhurat_start = Some(_)`):
+///   - `EXCHANGE_SEGMENT_MCX_COMM` runs continuously from `09:00 IST` and MUST
+///     NOT reset its session open mid-session to `18:00`/`18:15` (RT1 #5 / RT2 #8).
+///     MCX only uses the Muhurat fallback open on non-trading Muhurat days
+///     (`own_session_start.is_some()` or `!trading_day` with `muhurat_flag`).
+///   - NSE/BSE keeps `09:15` throughout the day session so mid-session restarts
+///     remain suppressed, and switches to the evening open once past
+///     `min(start, 18:00) - PRE_OPEN_DIAL_WINDOW_SECS`. O(1), zero-alloc.
 #[inline]
-pub(crate) fn effective_candle_session_open_secs_with(
+pub(crate) fn resolve_session_open_secs_for_segment(
     ist_secs: u32,
+    segment_code: u8,
     own_session_start: Option<u32>,
     installed_muhurat_start: Option<u32>,
     muhurat_flag: bool,
@@ -2493,6 +2486,17 @@ pub(crate) fn effective_candle_session_open_secs_with(
     let sod = ist_secs % 86_400;
     let default_evening_gate = tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
         .saturating_sub(PRE_OPEN_DIAL_WINDOW_SECS);
+    if segment_code == EXCHANGE_SEGMENT_MCX_COMM {
+        // On a dual-session regular trading weekday (`own_session_start == None`,
+        // `installed_muhurat_start.is_some()`), MCX stays continuous from 09:00.
+        // Only non-trading Muhurat fallback (`installed_muhurat_start.is_none()`
+        // with `muhurat_flag`, gated by `!trading_day` at the caller) switches
+        // to `MUHURAT_PERSIST_START_SECS_OF_DAY_IST`.
+        if installed_muhurat_start.is_none() && muhurat_flag && sod >= default_evening_gate {
+            return tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST;
+        }
+        return crate::candles::tf_index::MCX_CANDLE_SESSION_OPEN_SECS_OF_DAY_IST;
+    }
     if let Some(start_secs) = installed_muhurat_start {
         let gate = if start_secs >= crate::candles::tf_index::MARKET_CLOSE_SECS_OF_DAY_IST {
             start_secs
@@ -2510,15 +2514,36 @@ pub(crate) fn effective_candle_session_open_secs_with(
     crate::candles::tf_index::CANDLE_SESSION_OPEN_SECS_OF_DAY_IST
 }
 
-/// Effective candle session open (seconds of IST day) for `ist_secs`, backed
-/// by [`CANDLE_SESSION_OPEN_CACHE`] (O(1) atomic load, zero allocation).
 #[inline]
-pub(crate) fn effective_candle_session_open_secs_of_day(ist_secs: u32) -> u32 {
-    let ist_day = ist_secs / 86_400;
+fn cached_candle_session_open_for_day(ist_day: u32) -> (Option<u32>, Option<u32>, bool) {
     let generation = CANDLE_SESSION_OPEN_GENERATION.load(std::sync::atomic::Ordering::Acquire);
     let held = CANDLE_SESSION_OPEN_CACHE.load(std::sync::atomic::Ordering::Acquire);
-    let (own, muh) = unpack_session_open(held, generation, ist_day)
-        .unwrap_or_else(|| load_candle_session_open_for_day(ist_day));
+    unpack_session_open(held, generation, ist_day)
+        .unwrap_or_else(|| load_candle_session_open_for_day(ist_day))
+}
+
+/// Pure resolver for [`effective_candle_session_open_secs_of_day`] (NSE/BSE).
+#[inline]
+pub(crate) fn effective_candle_session_open_secs_with(
+    ist_secs: u32,
+    own_session_start: Option<u32>,
+    installed_muhurat_start: Option<u32>,
+    muhurat_flag: bool,
+) -> u32 {
+    resolve_session_open_secs_for_segment(
+        ist_secs,
+        0,
+        own_session_start,
+        installed_muhurat_start,
+        muhurat_flag,
+    )
+}
+
+/// Effective candle session open (seconds of IST day) for `ist_secs` on NSE/BSE,
+/// backed by [`CANDLE_SESSION_OPEN_CACHE`] (O(1) atomic load, zero allocation).
+#[inline]
+pub(crate) fn effective_candle_session_open_secs_of_day(ist_secs: u32) -> u32 {
+    let (own, muh, _trading_day) = cached_candle_session_open_for_day(ist_secs / 86_400);
     effective_candle_session_open_secs_with(
         ist_secs,
         own,
@@ -2527,20 +2552,31 @@ pub(crate) fn effective_candle_session_open_secs_of_day(ist_secs: u32) -> u32 {
     )
 }
 
-/// Segment-aware [`effective_candle_session_open_secs_of_day`]: returns
-/// `MCX_CANDLE_SESSION_OPEN_SECS_OF_DAY_IST` (`09:00 IST`) for
-/// `EXCHANGE_SEGMENT_MCX_COMM` and delegates to
-/// [`effective_candle_session_open_secs_of_day`] for all NSE/BSE segments.
+/// Segment-aware [`effective_candle_session_open_secs_of_day`]: checks
+/// `own_session_on_ist_day` and `installed_muhurat_session_secs` via
+/// [`CANDLE_SESSION_OPEN_CACHE`] FIRST for every segment (including
+/// `EXCHANGE_SEGMENT_MCX_COMM` on non-trading Muhurat/drill days — Audit C1),
+/// keeps MCX continuous from `MCX_CANDLE_SESSION_OPEN_SECS_OF_DAY_IST`
+/// (`09:00 IST`) on regular trading weekdays even if an evening Muhurat is
+/// also scheduled (RT1 #5 / RT2 #8), and falls back to `09:15 IST` on regular
+/// NSE/BSE days.
 ///
 /// # Complexity
-/// O(1) — one byte compare on MCX; atomic cache load on NSE/BSE.
+/// O(1) — single atomic cache load, zero allocation.
 #[inline]
 pub(crate) fn effective_candle_session_open_secs_for_segment(
     ist_secs: u32,
     segment_code: u8,
 ) -> u32 {
     if segment_code == EXCHANGE_SEGMENT_MCX_COMM {
-        return crate::candles::tf_index::MCX_CANDLE_SESSION_OPEN_SECS_OF_DAY_IST;
+        let (own, muh, trading_day) = cached_candle_session_open_for_day(ist_secs / 86_400);
+        return resolve_session_open_secs_for_segment(
+            ist_secs,
+            EXCHANGE_SEGMENT_MCX_COMM,
+            own,
+            muh,
+            tickvault_common::muhurat::current() && !trading_day,
+        );
     }
     effective_candle_session_open_secs_of_day(ist_secs)
 }
@@ -3273,6 +3309,29 @@ const _: () = assert!(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// True when `bucket_start` is the bucket that CONTAINS the day's 09:15 open,
+    /// for this timeframe (NSE/BSE test helper; production calls
+    /// [`is_days_first_session_bucket_for_segment`]).
+    ///
+    /// # Complexity
+    /// O(1) — one remainder, one bucket alignment, one compare.
+    #[inline]
+    pub(crate) fn is_days_first_session_bucket(tf: TfIndex, bucket_start: u32) -> bool {
+        bucket_start == days_first_session_bucket_start_for_segment(tf, bucket_start, 0)
+    }
+
+    /// Returns the IST bucket start holding `open_sod` (clamped at or after
+    /// `09:15`, matching the NSE/BSE candle fold floor) on `bucket_start`'s IST day.
+    #[inline]
+    pub(super) fn days_first_session_bucket_start_for_open(
+        tf: TfIndex,
+        bucket_start: u32,
+        open_sod: u32,
+    ) -> u32 {
+        let day_start = bucket_start - (bucket_start % 86_400);
+        days_first_session_bucket_start_for_day_and_open(tf, day_start, open_sod, 0)
+    }
 
     /// The pre-2026-10-30 form of [`is_days_first_session_bucket`], kept as
     /// the test reference the table form is checked against.
@@ -7058,15 +7117,19 @@ mod open_bucket_ordering_tests {
         const IST_OFFSET_SECS: i64 = 19_800;
 
         // 1. Packed AtomicU64 cache codec round-trip + generation mismatch + overflow guards.
-        for (epoch, day, own, muh) in [
-            (0_u64, 0_u32, None, None),
-            (1, 20_500, Some(0), Some(0)),
-            (42, 20_500, Some(33_300), Some(64_800)),
-            (1023, 20_500, None, Some(65_700)),
-            (1024, (1_u32 << 18) - 2, Some(86_399), Some(86_399)),
+        for (epoch, day, own, muh, trading) in [
+            (0_u64, 0_u32, None, None, false),
+            (1, 20_500, Some(0), Some(0), true),
+            (42, 20_500, Some(33_300), Some(64_800), true),
+            (1023, 20_500, None, Some(65_700), true),
+            (1024, (1_u32 << 18) - 2, Some(86_399), Some(86_399), false),
         ] {
-            let packed = pack_session_open(epoch, day, own, muh).expect("valid inputs must pack");
-            assert_eq!(unpack_session_open(packed, epoch, day), Some((own, muh)));
+            let packed =
+                pack_session_open(epoch, day, own, muh, trading).expect("valid inputs must pack");
+            assert_eq!(
+                unpack_session_open(packed, epoch, day),
+                Some((own, muh, trading))
+            );
             assert_eq!(
                 unpack_session_open(packed, epoch, day.wrapping_add(1)),
                 None
@@ -7076,14 +7139,20 @@ mod open_bucket_ordering_tests {
                 None
             );
         }
-        assert_eq!(pack_session_open(0, 1 << 18, None, None), None);
-        assert_eq!(pack_session_open(0, 20_500, Some(1 << 18), None), None);
-        assert_eq!(pack_session_open(0, 20_500, None, Some(1 << 18)), None);
+        assert_eq!(pack_session_open(0, 1 << 18, None, None, false), None);
+        assert_eq!(
+            pack_session_open(0, 20_500, Some(1 << 17), None, true),
+            None
+        );
+        assert_eq!(
+            pack_session_open(0, 20_500, None, Some(1 << 17), true),
+            None
+        );
 
         // Invalidation bumps generation epoch and clears cached slot.
         let gen_before = CANDLE_SESSION_OPEN_GENERATION.load(std::sync::atomic::Ordering::Acquire);
         CANDLE_SESSION_OPEN_CACHE.store(
-            pack_session_open(gen_before, 20_500, Some(33_300), None).expect("pack"),
+            pack_session_open(gen_before, 20_500, Some(33_300), None, true).expect("pack"),
             std::sync::atomic::Ordering::Release,
         );
         invalidate_candle_session_open_cache();
@@ -7249,7 +7318,7 @@ mod open_bucket_ordering_tests {
     #[test]
     fn test_invalidate_candle_session_open_cache_bumps_generation_and_clears_cache() {
         let before = CANDLE_SESSION_OPEN_GENERATION.load(std::sync::atomic::Ordering::Acquire);
-        let packed = pack_session_open(before, 20_500, Some(33_300), None).expect("pack");
+        let packed = pack_session_open(before, 20_500, Some(33_300), None, true).expect("pack");
         CANDLE_SESSION_OPEN_CACHE.store(packed, std::sync::atomic::Ordering::Release);
         invalidate_candle_session_open_cache();
         assert_eq!(
@@ -7692,4 +7761,281 @@ mod open_bucket_ordering_tests {
             "post-midnight winter MCX official close must keep yesterday's close in WidenMemo"
         );
     }
+
+    #[test]
+    fn test_resolve_session_open_secs_for_segment_boundary_muhurat_and_regular() {
+        const DAY: u32 = 20_744 * 86_400;
+        let mcx_regular = crate::candles::tf_index::MCX_CANDLE_SESSION_OPEN_SECS_OF_DAY_IST;
+        let nse_regular = crate::candles::tf_index::CANDLE_SESSION_OPEN_SECS_OF_DAY_IST;
+        let muhurat_1815: u32 = 18 * 3_600 + 15 * 60;
+        let default_gate = tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
+            .saturating_sub(PRE_OPEN_DIAL_WINDOW_SECS);
+
+        // Audit C1: MCX Muhurat holiday (`own_session_start = Some(18:15)`) MUST return 18:15
+        // even for a 17:45 evening boot, not fall back to 09:00.
+        assert_eq!(
+            resolve_session_open_secs_for_segment(
+                DAY + 17 * 3_600 + 45 * 60,
+                EXCHANGE_SEGMENT_MCX_COMM,
+                Some(muhurat_1815),
+                Some(muhurat_1815),
+                false,
+            ),
+            muhurat_1815
+        );
+        // Zero and u32::MAX boundaries stay valid without overflow.
+        assert_eq!(
+            resolve_session_open_secs_for_segment(
+                0,
+                EXCHANGE_SEGMENT_MCX_COMM,
+                Some(0),
+                None,
+                false
+            ),
+            0
+        );
+        assert_eq!(
+            resolve_session_open_secs_for_segment(
+                u32::MAX,
+                EXCHANGE_SEGMENT_MCX_COMM,
+                None,
+                None,
+                false
+            ),
+            mcx_regular
+        );
+        // RT1 #5 / RT2 #8: Dual-session regular trading weekday (`own_session_start = None`,
+        // `installed_muhurat_start = Some(18:15)`): MCX stays continuous from 09:00 ALL day
+        // (even at/after 17:55 and even if muhurat_flag is set), while NSE switches to 18:15.
+        assert_eq!(
+            resolve_session_open_secs_for_segment(
+                DAY + default_gate - 1,
+                EXCHANGE_SEGMENT_MCX_COMM,
+                None,
+                Some(muhurat_1815),
+                false,
+            ),
+            mcx_regular
+        );
+        assert_eq!(
+            resolve_session_open_secs_for_segment(
+                DAY + default_gate,
+                EXCHANGE_SEGMENT_MCX_COMM,
+                None,
+                Some(muhurat_1815),
+                false,
+            ),
+            mcx_regular
+        );
+        assert_eq!(
+            resolve_session_open_secs_for_segment(
+                DAY + muhurat_1815,
+                EXCHANGE_SEGMENT_MCX_COMM,
+                None,
+                Some(muhurat_1815),
+                true,
+            ),
+            mcx_regular
+        );
+        assert_eq!(
+            resolve_session_open_secs_for_segment(
+                DAY + default_gate,
+                1,
+                None,
+                Some(muhurat_1815),
+                false,
+            ),
+            muhurat_1815
+        );
+        // Non-trading Muhurat fallback without published times (`own = None`, `muh = None`,
+        // `muhurat_flag = true`, gated by `!trading_day` at the caller) switches at default_gate.
+        assert_eq!(
+            resolve_session_open_secs_for_segment(
+                DAY + default_gate - 1,
+                EXCHANGE_SEGMENT_MCX_COMM,
+                None,
+                None,
+                true,
+            ),
+            mcx_regular
+        );
+        assert_eq!(
+            resolve_session_open_secs_for_segment(
+                DAY + default_gate,
+                EXCHANGE_SEGMENT_MCX_COMM,
+                None,
+                None,
+                true,
+            ),
+            tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
+        );
+        // Regular weekday fallback differs strictly between MCX (09:00) and NSE (09:15).
+        assert_eq!(
+            resolve_session_open_secs_for_segment(
+                DAY + 10 * 3_600,
+                EXCHANGE_SEGMENT_MCX_COMM,
+                None,
+                None,
+                false
+            ),
+            mcx_regular
+        );
+        assert_eq!(
+            resolve_session_open_secs_for_segment(DAY + 10 * 3_600, 1, None, None, false),
+            nse_regular
+        );
+    }
+
+    #[test]
+    fn test_effective_candle_session_open_secs_for_segment_boundary_zero_and_max() {
+        for seg in [EXCHANGE_SEGMENT_MCX_COMM, 1_u8] {
+            for ist_secs in [0_u32, 32_400, 86_399, u32::MAX] {
+                let open = effective_candle_session_open_secs_for_segment(ist_secs, seg);
+                assert!(open < 86_400, "seg={seg} ist_secs={ist_secs} open={open}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_wave48_mcx_first_session_bucket_and_aggregator_cell_mutant_kills() {
+        use tickvault_common::constants::{
+            ARRIVAL_GRACE_TAIL_SECS, IST_UTC_OFFSET_SECONDS_I64, MCX_ARRIVAL_GRACE_SECS,
+            MCX_CLOSE_SUMMER_SECS_OF_DAY_IST, MCX_CLOSE_WINTER_SECS_OF_DAY_IST, SECONDS_PER_DAY,
+        };
+
+        // 1. MCX vs NSE floor and Muhurat open in days_first_session_bucket_start_for_day_and_open.
+        const DAY: u32 = 20_744 * 86_400;
+        let muhurat_1815: u32 = 18 * 3_600 + 15 * 60;
+        for tf in TfIndex::ALL {
+            assert_eq!(
+                days_first_session_bucket_start_for_day_and_open(
+                    tf,
+                    DAY,
+                    30_600,
+                    EXCHANGE_SEGMENT_MCX_COMM
+                ),
+                DAY + tf.first_session_bucket_offset_for_segment(EXCHANGE_SEGMENT_MCX_COMM),
+                "{tf:?} pre-09:00 open must clamp to MCX 09:00 floor"
+            );
+            assert_eq!(
+                days_first_session_bucket_start_for_day_and_open(
+                    tf,
+                    DAY,
+                    muhurat_1815,
+                    EXCHANGE_SEGMENT_MCX_COMM
+                ),
+                tf.bucket_start_for_segment(DAY + muhurat_1815, EXCHANGE_SEGMENT_MCX_COMM),
+                "{tf:?} MCX Muhurat 18:15 must resolve on MCX grid"
+            );
+            assert_eq!(
+                days_first_session_bucket_start_for_day_and_open(tf, DAY, 32_400, 1),
+                DAY + tf.first_session_bucket_offset(),
+                "{tf:?} NSE 09:00 open must clamp to NSE 09:15 floor"
+            );
+        }
+
+        // 2. Kill Wave 47 mutant L2302 (* -> + in MCX_NEAR_CLOSE_WINDOW_SECS = 15 * 60 = 900)
+        // and L2329 / L2340 in close_field_is_todays_with & mcx_close_spills_past_midnight.
+        let exact_spill_boundary =
+            SECONDS_PER_DAY - MCX_ARRIVAL_GRACE_SECS - ARRIVAL_GRACE_TAIL_SECS;
+        assert!(
+            !mcx_close_spills_past_midnight(exact_spill_boundary),
+            "spillover_end == SECONDS_PER_DAY must return false (kills > -> >=)"
+        );
+        assert!(
+            mcx_close_spills_past_midnight(exact_spill_boundary + 1),
+            "spillover_end == SECONDS_PER_DAY + 1 must return true"
+        );
+        assert!(!mcx_close_spills_past_midnight(
+            MCX_CLOSE_SUMMER_SECS_OF_DAY_IST
+        ));
+        assert!(mcx_close_spills_past_midnight(
+            MCX_CLOSE_WINTER_SECS_OF_DAY_IST
+        ));
+
+        let winter_day = chrono::NaiveDate::from_ymd_opt(2026, 12, 15)
+            .expect("winter date")
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight")
+            .and_utc()
+            .timestamp();
+        let winter_next = winter_day + 86_400;
+        let make_mcx_tick = |ts: u32, rx_day_base: i64, rx_sod: u32| ParsedTick {
+            exchange_segment_code: EXCHANGE_SEGMENT_MCX_COMM,
+            exchange_timestamp: ts,
+            last_traded_price: 90_250.0,
+            day_close: 90_250.0,
+            received_at_nanos: (rx_day_base + i64::from(rx_sod) - IST_UTC_OFFSET_SECONDS_I64)
+                * 1_000_000_000,
+            ..Default::default()
+        };
+        let winter_day_u32 = u32::try_from(winter_day).expect("u32");
+        assert!(
+            close_field_is_todays_with(
+                &make_mcx_tick(
+                    winter_day_u32 + MCX_CLOSE_WINTER_SECS_OF_DAY_IST - 900,
+                    winter_next,
+                    5
+                ),
+                false
+            ),
+            "exact prev_close - 900s (23:40:00) must match 15*60 near-close window (kills * -> +)"
+        );
+        assert!(
+            !close_field_is_todays_with(
+                &make_mcx_tick(
+                    winter_day_u32 + MCX_CLOSE_WINTER_SECS_OF_DAY_IST - 901,
+                    winter_next,
+                    5
+                ),
+                false
+            ),
+            "prev_close - 901s (23:39:59) must stay outside 15*60 near-close window"
+        );
+        // Zero exchange_timestamp on day 1 (Jan 2 1970 00:00:05 IST) must never match.
+        assert!(
+            !close_field_is_todays_with(&make_mcx_tick(0, 86_400, 5), false),
+            "zero exchange_timestamp must return false even on rx_day == 1"
+        );
+
+        // 3. Kill Wave 47 mutant L2788 (> -> >= in bucket_sign_baseline: prev_day_close > 0.0).
+        let mut prev_bar = LiveCandleState::empty();
+        prev_bar.bucket_start_ist_secs = DAY + 32_400; // same IST day, e.g. 09:00 pre-open
+        prev_bar.close = 2_843.90;
+        let nse_first_m1 = DAY + 33_300; // 09:15 IST
+        let mcx_first_m1 = DAY + 32_400; // 09:00 IST
+        assert!(
+            (bucket_sign_baseline(&prev_bar, TfIndex::M1, nse_first_m1, 0.0, 1) - 2_843.90).abs()
+                < 1e-9,
+            "prev_day_close == 0.0 on first bucket must fall back to prev_bar.close (kills > -> >=)"
+        );
+        assert!(
+            (bucket_sign_baseline(&prev_bar, TfIndex::M1, nse_first_m1, -1.0, 1) - 2_843.90).abs()
+                < 1e-9,
+            "negative prev_day_close must fall back to prev_bar.close"
+        );
+        assert!(
+            (bucket_sign_baseline(&prev_bar, TfIndex::M1, nse_first_m1, 2_827.0, 1) - 2_827.0)
+                .abs()
+                < 1e-9,
+            "positive prev_day_close must override prev_bar.close on first session bucket"
+        );
+        assert!(
+            (bucket_sign_baseline(
+                &prev_bar,
+                TfIndex::M1,
+                mcx_first_m1,
+                0.0,
+                EXCHANGE_SEGMENT_MCX_COMM
+            ) - 2_843.90)
+                .abs()
+                < 1e-9,
+            "MCX prev_day_close == 0.0 must fall back to same-day prev_bar.close"
+        );
+    }
 }
+
+#[cfg(test)]
+use tests::days_first_session_bucket_start_for_open;
+#[cfg(test)]
+pub(crate) use tests::is_days_first_session_bucket;

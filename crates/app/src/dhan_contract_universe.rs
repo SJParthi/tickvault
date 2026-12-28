@@ -645,7 +645,7 @@ pub fn contract_verdict_reasons(selection: &ContractSelection) -> Vec<&'static s
 /// health page's options light reads the first and the last: neither an
 /// unpriced stock nor a contract refused for room is in the count of contracts
 /// chosen and not sent.
-fn record_contract_spot_coverage(selection: &ContractSelection) {
+pub fn record_contract_spot_coverage(selection: &ContractSelection) {
     // APPROVED: cast — the selected market universe fits exactly in f64.
     metrics::gauge!("tv_dhan_contract_underlyings_without_spot")
         .set(selection.underlyings_without_spot as f64);
@@ -659,6 +659,13 @@ fn record_contract_spot_coverage(selection: &ContractSelection) {
     metrics::gauge!("tv_dhan_contract_index_futures").set(selection.index_futures as f64);
     // APPROVED: cast — bounded by the contract file.
     metrics::gauge!("tv_dhan_contract_stock_futures").set(selection.stock_futures as f64);
+    // APPROVED: cast — bounded by the contract file; local /metrics only (not EMF).
+    metrics::gauge!("tv_dhan_contract_commodity_futures").set(selection.commodity_futures as f64);
+    // APPROVED: cast — bounded by the contract file; local /metrics only (not EMF).
+    metrics::gauge!("tv_dhan_contract_commodity_options").set(selection.commodity_options as f64);
+    // APPROVED: cast — bounded by the contract file; local /metrics only (not EMF).
+    metrics::gauge!("tv_dhan_contract_mcx_underlyings_without_futcom")
+        .set(selection.commodity_underlyings_without_spot as f64);
 }
 
 /// Record the terminal verdict. One increment per reason, once per session;
@@ -1175,15 +1182,34 @@ fn push_futures_tier<'a>(
 ///
 /// Never. Every refusal is counted and returned.
 #[must_use]
-#[allow(clippy::too_many_lines)]
-// APPROVED: the six selection classes are one decision each and read as a
-// single table; splitting them across helpers would hide the priority order,
-// which is the only thing about this function that is subtle.
 pub fn select_contract_universe(
     rows: &[MasterRow],
     spot_paise: &HashMap<String, i64>,
     today_ymd: u32,
     capacity: usize,
+) -> ContractSelection {
+    select_contract_universe_with_nse_reserve(rows, spot_paise, today_ymd, capacity, true)
+}
+
+/// [`select_contract_universe`] with explicit control over whether unpriced NSE
+/// stock-option underlyings reserve Tier-3 capacity ahead of Tier-4 MCX
+/// `OPTFUT` ladders (Wave 48 C2).
+///
+/// Pass `true` during regular NSE market hours so an early-morning MCX attach
+/// cannot starve unpriced NSE stocks; pass `false` on post-close MCX-only
+/// evening restarts (after `15:45 IST`) so unpriced NSE stocks do not starve
+/// all 10 MCX `OPTFUT` chains.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+// APPROVED: the six selection classes are one decision each and read as a
+// single table; splitting them across helpers would hide the priority order,
+// which is the only thing about this function that is subtle.
+pub fn select_contract_universe_with_nse_reserve(
+    rows: &[MasterRow],
+    spot_paise: &HashMap<String, i64>,
+    today_ymd: u32,
+    capacity: usize,
+    reserve_unpriced_nse: bool,
 ) -> ContractSelection {
     // Starts at "nothing applied", NOT at the operator's requested 25. A
     // field that defaults to the number the operator asked for reports success
@@ -1292,7 +1318,7 @@ pub fn select_contract_universe(
             segment,
             expiry_ymd: row.expiry_ymd,
             strike_paise: row.strike_paise,
-            underlying: row.underlying_symbol.as_str(),
+            underlying,
         };
         let target = match class {
             InstrumentClass::IndexOption => &mut index_opt,
@@ -1487,8 +1513,11 @@ pub fn select_contract_universe(
     // (including unpriced NSE underlyings reserved for 09:15 open, RT2-F2),
     // Tier-2 index options, or Tier 0/1 futures ever yield a single slot.
     let commodity_ladders = build_commodity_ladders(&commodity_opt, spot_paise, &mut out);
-    let unpriced_nse_stock_opt_reserve =
-        unpriced_nse_stock_opt_reserve(&stock_opt, spot_paise, today_ymd);
+    let unpriced_nse_stock_opt_reserve = if reserve_unpriced_nse {
+        unpriced_nse_stock_opt_reserve(&stock_opt, spot_paise, today_ymd)
+    } else {
+        0
+    };
     let remaining_mcx = capacity
         .saturating_sub(picked.len())
         .saturating_sub(unpriced_nse_stock_opt_reserve);
@@ -1763,7 +1792,12 @@ fn nearest_expiry(contracts: &[Contract<'_>]) -> (Option<u32>, usize) {
 }
 
 fn listed_expiries(contracts: &[Contract<'_>]) -> ListedExpiries {
-    contracts.iter().map(|c| c.expiry_ymd).collect()
+    let mut seen: HashSet<(SecurityId, ExchangeSegment)> = HashSet::with_capacity(contracts.len());
+    contracts
+        .iter()
+        .filter(|c| seen.insert((c.security_id, c.segment)))
+        .map(|c| c.expiry_ymd)
+        .collect()
 }
 
 /// The expiry to subscribe for ONE stock's options today.
@@ -1788,19 +1822,12 @@ struct Ladder<'a> {
     strikes: Vec<i64>,
     /// Index into `strikes` of the strike nearest the spot price.
     atm: usize,
-    /// Every current-expiry contract, kept for the final filter.
+    /// Deduplicated current-expiry contracts sorted ascending by
+    /// `(strike_paise, segment.binary_code(), security_id)`.
     contracts: Vec<Contract<'a>>,
     /// Running count of contracts at strike indices `0..i`, so
     /// `prefix[hi + 1] - prefix[lo]` is the number inside any strike-index
     /// range in O(1).
-    ///
-    /// Built once per ladder because `fit_atm_window` probes 26 window sizes
-    /// across every ladder. Counting by filtering `contracts` each time made
-    /// that O(26 x total contracts) — at ~220 underlyings with full chains,
-    /// hundreds of thousands of comparisons to answer a question that is
-    /// arithmetic on a table already sorted. Sizing the window is now
-    /// O(26 x ladders); only the final push is proportional to what it
-    /// actually selects.
     prefix: Vec<usize>,
 }
 
@@ -1818,20 +1845,26 @@ impl<'a> Ladder<'a> {
     }
 
     /// Contracts within `window` strikes each side of ATM, both legs.
-    fn within(&self, window: usize) -> impl Iterator<Item = &Contract<'a>> {
+    /// O(log k) via `partition_point` on `contracts` sorted by `strike_paise`.
+    fn within(&self, window: usize) -> std::slice::Iter<'_, Contract<'a>> {
         let (lo_idx, hi_idx) = self.range(window);
-        let lo = self.strikes[lo_idx];
-        let hi = self.strikes[hi_idx];
-        self.contracts
-            .iter()
-            .filter(move |c| c.strike_paise >= lo && c.strike_paise <= hi)
+        let Some(&lo) = self.strikes.get(lo_idx) else {
+            return [].iter();
+        };
+        let Some(&hi) = self.strikes.get(hi_idx) else {
+            return [].iter();
+        };
+        let start = self.contracts.partition_point(|c| c.strike_paise < lo);
+        let end = self.contracts.partition_point(|c| c.strike_paise <= hi);
+        self.contracts.get(start..end).unwrap_or(&[]).iter()
     }
 
     /// How many contracts `window` would select. Used to size the window
     /// before anything is pushed.
     ///
-    /// O(1) — two prefix reads. This is called 26 times per ladder by
-    /// `fit_atm_window`, which is why it must not be a scan.
+    /// O(1) via the sorted-strike prefix table built once in
+    /// [`build_ladder_for_expiry`], matching `self.within(window).len()`
+    /// identically.
     fn count_within(&self, window: usize) -> usize {
         let (lo_idx, hi_idx) = self.range(window);
         self.prefix
@@ -1842,29 +1875,52 @@ impl<'a> Ladder<'a> {
     }
 }
 
-/// Builds one ATM-positioned ladder for a single underlying's chosen expiry.
+/// Builds one ATM-positioned ladder for a single underlying's chosen expiry,
+/// deduplicating option rows by `(security_id, segment)` before constructing
+/// the sorted strike and prefix tables (Wave 48 M1).
 ///
-/// Pure and O(n log k) once per underlying, so `fit_atm_window` can probe all
-/// 26 window sizes in O(1) per ladder via the prefix table.
+/// Returns `(ladder, deduped_count)`. Pure and O(n log n) once per underlying.
 fn build_ladder_for_expiry<'a>(
     options: &[Contract<'a>],
     expiry: u32,
     spot: i64,
-) -> Option<Ladder<'a>> {
-    let contracts: Vec<Contract<'a>> = options
-        .iter()
-        .filter(|c| c.expiry_ymd == expiry)
-        .copied()
-        .collect();
-    let mut strikes: Vec<i64> = contracts.iter().map(|c| c.strike_paise).collect();
-    strikes.sort_unstable();
-    strikes.dedup();
+) -> (Option<Ladder<'a>>, usize) {
+    let mut seen: HashSet<(SecurityId, ExchangeSegment)> = HashSet::new();
+    let mut contracts: Vec<Contract<'a>> = Vec::new();
+    let mut deduped = 0usize;
+    for &c in options {
+        if c.expiry_ymd != expiry {
+            continue;
+        }
+        if seen.insert((c.security_id, c.segment)) {
+            contracts.push(c);
+        } else {
+            deduped = deduped.saturating_add(1);
+        }
+    }
+    if contracts.is_empty() {
+        return (None, deduped);
+    }
+    contracts.sort_unstable_by_key(|c| (c.strike_paise, c.segment.binary_code(), c.security_id));
+
+    let mut strikes: Vec<i64> = Vec::new();
+    let mut prefix: Vec<usize> = vec![0usize];
+    let mut running = 0usize;
+    for c in &contracts {
+        if strikes.last().copied() != Some(c.strike_paise) {
+            strikes.push(c.strike_paise);
+            prefix.push(running);
+        }
+        running = running.saturating_add(1);
+        if let Some(last) = prefix.last_mut() {
+            *last = running;
+        }
+    }
     if strikes.is_empty() {
-        return None;
+        return (None, deduped);
     }
     // Binary search for the insertion point, then compare the two
-    // neighbours: the nearest strike to spot is one of them, and this is
-    // O(log k) rather than a scan.
+    // neighbours: the nearest strike to spot is one of them, O(log k).
     let idx = strikes.partition_point(|&s| s < spot);
     let atm = if idx == 0 {
         0
@@ -1875,35 +1931,15 @@ fn build_ladder_for_expiry<'a>(
         let above = strikes[idx] - spot;
         if below <= above { idx - 1 } else { idx }
     };
-    // One pass over the contracts to count how many sit at each strike
-    // index, then a running total. `partition_point` is a binary search on
-    // the already-sorted distinct strikes, so this is O(n log k) once —
-    // paid to make all 26 later window probes O(1) each.
-    let mut per_strike = vec![0usize; strikes.len()];
-    for c in &contracts {
-        let idx = strikes.partition_point(|&s| s < c.strike_paise);
-        // A contract whose strike is not in `strikes` is impossible —
-        // `strikes` was built FROM these contracts — but indexing on that
-        // assumption would panic on vendor data if it ever stopped being
-        // true. Skipping is the fail-closed choice: it undercounts the
-        // window, which shrinks it, rather than crashing the boot.
-        if let Some(slot) = per_strike.get_mut(idx) {
-            *slot = slot.saturating_add(1);
-        }
-    }
-    let mut prefix = Vec::with_capacity(strikes.len() + 1);
-    prefix.push(0usize);
-    let mut running = 0usize;
-    for n in &per_strike {
-        running = running.saturating_add(*n);
-        prefix.push(running);
-    }
-    Some(Ladder {
-        strikes,
-        atm,
-        contracts,
-        prefix,
-    })
+    (
+        Some(Ladder {
+            strikes,
+            atm,
+            contracts,
+            prefix,
+        }),
+        deduped,
+    )
 }
 
 /// Builds one ATM-positioned ladder per stock underlying that has a spot price.
@@ -1937,7 +1973,9 @@ fn build_ladders<'a>(
         let Some(expiry) = expiry else {
             continue;
         };
-        if let Some(ladder) = build_ladder_for_expiry(&bucket.options, expiry, spot) {
+        let (ladder, deduped) = build_ladder_for_expiry(&bucket.options, expiry, spot);
+        out.deduped += deduped;
+        if let Some(ladder) = ladder {
             ladders.push(ladder);
         }
     }
@@ -2019,7 +2057,9 @@ fn build_commodity_ladders<'a>(
         let Some(expiry) = expiry else {
             continue;
         };
-        if let Some(ladder) = build_ladder_for_expiry(&bucket.options, expiry, spot) {
+        let (ladder, deduped) = build_ladder_for_expiry(&bucket.options, expiry, spot);
+        out.deduped += deduped;
+        if let Some(ladder) = ladder {
             ladders.push(ladder);
         }
     }
@@ -2055,13 +2095,20 @@ fn fit_atm_window(ladders: &[Ladder<'_>], remaining: usize) -> Option<usize> {
             .map(|l| l.count_within(w))
             .fold(0usize, usize::saturating_add)
     };
-    // Descending search over 26 values, widest first. A binary search would
-    // be O(log 26) probes of an O(underlyings) function instead of O(26) —
-    // saving roughly twenty passes over a few hundred ladders, once per day.
-    // Not worth the off-by-one surface on a cold path.
-    (0..=STOCK_OPTION_ATM_STRIKES_EACH_SIDE)
-        .rev()
-        .find(|&w| total(w) <= remaining)
+    // Monotonic binary search (`partition_point`) over `0..=MAX`: O(log k)
+    // probes instead of scanning all 26 widths.
+    const WINDOWS: [usize; STOCK_OPTION_ATM_STRIKES_EACH_SIDE + 1] = {
+        let mut arr = [0usize; STOCK_OPTION_ATM_STRIKES_EACH_SIDE + 1];
+        let mut i = 0;
+        while i <= STOCK_OPTION_ATM_STRIKES_EACH_SIDE {
+            arr[i] = i;
+            i += 1;
+        }
+        arr
+    };
+    WINDOWS
+        .partition_point(|&w| total(w) <= remaining)
+        .checked_sub(1)
 }
 
 // ---------------------------------------------------------------------------
@@ -2988,8 +3035,102 @@ fn live_mcx_optfut_id_set(contracts: &[ContractRow], today_ymd: u32) -> HashSet<
         .collect()
 }
 
-/// Returns the front-month (nearest `expiry_ymd >= today_ymd`, tie-broken by
-/// smallest `security_id`) authorized MCX `FUTCOM` security ID per underlying.
+/// Sorted, deduplicated live `(expiry_ymd, security_id)` pairs per authorized
+/// MCX `FUTCOM` underlying on `today_ymd`, excluding any security ID that also
+/// appears as a live MCX `OPTFUT` on `today_ymd`.
+#[must_use]
+pub(crate) fn mcx_live_futcom_expiries(
+    contracts: &[ContractRow],
+    today_ymd: u32,
+) -> HashMap<String, Vec<(u32, u64)>> {
+    let optfut_ids = live_mcx_optfut_id_set(contracts, today_ymd);
+    let mut grouped: HashMap<&str, Vec<(u32, u64)>> = HashMap::new();
+    for row in contracts {
+        if !is_live_mcx_futcom_row(row, today_ymd) || optfut_ids.contains(&row.i) {
+            continue;
+        }
+        grouped
+            .entry(row.u.trim())
+            .or_default()
+            .push((row.e, row.i));
+    }
+    grouped
+        .into_iter()
+        .map(|(underlying, mut expiries)| {
+            expiries.sort_unstable();
+            expiries.dedup();
+            (underlying.to_owned(), expiries)
+        })
+        .collect()
+}
+
+/// Pairs an MCX option expiry with the earliest live `FUTCOM` in `futcoms`
+/// (which MUST be sorted ascending by `(expiry_ymd, security_id)`) whose
+/// `fut_expiry_ymd >= opt_expiry_ymd`, falling back to the earliest live
+/// `FUTCOM` only when `opt_expiry_ymd` is `None` or no `FUTCOM` expires on or
+/// after `opt_expiry_ymd` (Wave 48 H1). Pure, O(log m).
+#[must_use]
+pub fn mcx_paired_futcom_id(futcoms: &[(u32, u64)], opt_expiry_ymd: Option<u32>) -> Option<u64> {
+    if let Some(opt_exp) = opt_expiry_ymd {
+        let idx = futcoms.partition_point(|&(fut_exp, _)| fut_exp < opt_exp);
+        if let Some(&(_, id)) = futcoms.get(idx) {
+            return Some(id);
+        }
+    }
+    futcoms.first().map(|&(_, id)| id)
+}
+
+/// Current live MCX `OPTFUT` expiry per authorized option underlying on
+/// `today_ymd`, matching `select_contract_universe`'s deduplicated real-expiry
+/// selection (falling back to the earliest live `OPTFUT` expiry if only stub
+/// legs are present).
+fn mcx_current_optfut_expiries(contracts: &[ContractRow], today_ymd: u32) -> HashMap<String, u32> {
+    let mut buckets: HashMap<&str, Vec<(u32, u64)>> = HashMap::new();
+    for row in contracts {
+        if row.c != CSV_INSTRUMENT_OPTFUT
+            || row.i == 0
+            || row.e == 0
+            || row.e < today_ymd
+            || row.s <= 0
+            || OptionLeg::from_master_field(&row.l) == OptionLeg::None
+            || has_control_char(&row.u)
+        {
+            continue;
+        }
+        let underlying = row.u.trim();
+        if commodity_option_segment(InstrumentClass::CommodityOption, &row.x, underlying).is_none()
+        {
+            continue;
+        }
+        buckets.entry(underlying).or_default().push((row.e, row.i));
+    }
+    let mut out = HashMap::with_capacity(buckets.len());
+    for (underlying, rows) in buckets {
+        // APPROVED: single-segment context — strictly MCX_COMM OPTFUT rows only.
+        let mut seen: HashSet<u64> = HashSet::with_capacity(rows.len());
+        let mut min_expiry: Option<u32> = None;
+        let listed: ListedExpiries = rows
+            .into_iter()
+            .filter_map(|(exp, id)| {
+                if !seen.insert(id) {
+                    return None;
+                }
+                min_expiry = Some(min_expiry.map_or(exp, |cur| cur.min(exp)));
+                Some(exp)
+            })
+            .collect();
+        if let Some(expiry) = listed.current(0, DerivativeKind::Index).0.or(min_expiry) {
+            out.insert(underlying.to_owned(), expiry);
+        }
+    }
+    out
+}
+
+/// Returns the paired live authorized MCX `FUTCOM` security ID per underlying:
+/// when the underlying has a live `OPTFUT` chain on `today_ymd`, picks the
+/// earliest live `FUTCOM` with `fut_expiry_ymd >= opt_expiry_ymd` (tie-broken
+/// by smallest `security_id`), falling back to the earliest live `FUTCOM` only
+/// if no `OPTFUT` exists or no `FUTCOM` satisfies `fut_expiry_ymd >= opt_expiry_ymd`.
 ///
 /// Any security ID that also appears as a live MCX `OPTFUT` on `today_ymd` is
 /// excluded fail-closed so option premiums can never price an underlying.
@@ -2998,27 +3139,14 @@ pub fn mcx_front_month_futcom_ids(
     contracts: &[ContractRow],
     today_ymd: u32,
 ) -> HashMap<String, u64> {
-    let optfut_ids = live_mcx_optfut_id_set(contracts, today_ymd);
-    let mut best: HashMap<&str, (u32, u64)> = HashMap::new();
-    for row in contracts {
-        if !is_live_mcx_futcom_row(row, today_ymd) || optfut_ids.contains(&row.i) {
-            continue;
-        }
-        let underlying = row.u.trim();
-        let candidate = (row.e, row.i);
-        match best.entry(underlying) {
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert(candidate);
-            }
-            std::collections::hash_map::Entry::Occupied(mut slot) => {
-                if candidate < *slot.get() {
-                    slot.insert(candidate);
-                }
-            }
-        }
-    }
-    best.into_iter()
-        .map(|(underlying, (_, id))| (underlying.to_owned(), id))
+    let futcoms_by_u = mcx_live_futcom_expiries(contracts, today_ymd);
+    let opt_expiry_by_u = mcx_current_optfut_expiries(contracts, today_ymd);
+    futcoms_by_u
+        .into_iter()
+        .filter_map(|(underlying, futcoms)| {
+            let opt_exp = opt_expiry_by_u.get(&underlying).copied();
+            mcx_paired_futcom_id(&futcoms, opt_exp).map(|id| (underlying, id))
+        })
         .collect()
 }
 
@@ -3553,7 +3681,17 @@ fn select_and_publish_contracts(attach: PricedAttach<'_>) -> ContractSelection {
     hold_dialed_spots(&mut spot, dialed_spots);
 
     let rows: Vec<MasterRow> = contracts.iter().map(ContractRow::to_master_row).collect();
-    let mut selection = select_contract_universe(&rows, &spot, today_ymd, capacity);
+    let attach_clock = crate::dhan_feed_stack::topup_slots::AttachClock::today();
+    let reserve_unpriced_nse =
+        !crate::dhan_feed_stack::topup_slots::should_skip_nse_depth_after_close(
+            attach_clock.now(),
+            attach_clock.is_special(),
+        );
+    let mut selection = if reserve_unpriced_nse {
+        select_contract_universe(&rows, &spot, today_ymd, capacity)
+    } else {
+        select_contract_universe_with_nse_reserve(&rows, &spot, today_ymd, capacity, false)
+    };
     if selection.conflicting_future_duplicates > 0 {
         tracing::warn!(
             code = tickvault_common::error_code::ErrorCode::WsGapConnectionState.code_str(),
@@ -5614,7 +5752,7 @@ mod tests {
                 OptionLeg::Call,
             ),
             contract(
-                7,
+                10,
                 InstrumentClass::IndexOption,
                 "NSE",
                 "NIFTY",
@@ -5622,9 +5760,18 @@ mod tests {
                 24_100,
                 OptionLeg::Put,
             ),
+            contract(
+                7,
+                InstrumentClass::IndexOption,
+                "NSE",
+                "NIFTY",
+                20260828,
+                24_200,
+                OptionLeg::Put,
+            ),
         ];
         let sel = select_contract_universe(&rows, &no_spot(), TODAY, 25_000);
-        assert_eq!(sel.instruments.len(), 3, "the repeated id lands once");
+        assert_eq!(sel.instruments.len(), 4, "the repeated id lands once");
         assert_eq!(sel.deduped, 1);
     }
 

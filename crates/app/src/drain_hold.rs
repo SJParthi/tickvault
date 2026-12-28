@@ -110,12 +110,12 @@ const HELD_STOP_EARLIEST_SECS_IST: u64 =
 /// so a hold written at window open is still fresh when `daily_stop` fires).
 pub const DRAIN_HOLD_SSM_WRITE_LEAD_SECS: u64 = 900;
 
-/// 00:15 IST (`900 s`): earliest regular-weekday IST second at which the
-/// supervisor writes SSM `drain-hold` and latches `HELD_TONIGHT` (Wave 47
-/// RT4-#4: keeps routine `15:46` NSE cleanup from leaving a stale SSM record
-/// that could silence a broken `00:35` `daily_stop`).
-pub const DRAIN_HOLD_SSM_WRITE_START_SECS_IST: u64 =
-    HELD_STOP_EARLIEST_SECS_IST - DRAIN_HOLD_SSM_WRITE_LEAD_SECS;
+/// 00:00 IST (`0 s`): earliest regular-weekday IST second at which the
+/// supervisor writes SSM `drain-hold` and latches `HELD_TONIGHT` (Wave 48 C2:
+/// opened from `00:15` to `00:00` so winter `00:04..00:14` post-MCX work and
+/// evening-drain restarts are always covered by an active SSM drain-hold
+/// while still keeping `15:46` NSE cleanup out of SSM).
+pub const DRAIN_HOLD_SSM_WRITE_START_SECS_IST: u64 = 0;
 
 /// 16:25 IST (`59_100 s`): earliest IST second on a Muhurat date at which a
 /// held stop is classified quiet `ScheduledStop` (5 minutes before the
@@ -132,7 +132,7 @@ pub const MUHURAT_HELD_STOP_EARLIEST_SECS_IST: u64 =
 pub const MUHURAT_SSM_WRITE_START_SECS_IST: u64 =
     crate::shutdown_class::MUHURAT_BOX_STOP_NOT_BEFORE_SECS as u64 - DRAIN_HOLD_SSM_WRITE_LEAD_SECS;
 
-const _: () = assert!(DRAIN_HOLD_SSM_WRITE_START_SECS_IST == 15 * 60);
+const _: () = assert!(DRAIN_HOLD_SSM_WRITE_START_SECS_IST == 0);
 const _: () = assert!(MUHURAT_HELD_STOP_EARLIEST_SECS_IST == 16 * 3_600 + 25 * 60);
 const _: () = assert!(MUHURAT_SSM_WRITE_START_SECS_IST == 16 * 3_600 + 15 * 60);
 const _: () = assert!(DRAIN_HOLD_SSM_WRITE_LEAD_SECS < DRAIN_HOLD_TTL_SECS as u64);
@@ -195,11 +195,11 @@ pub const fn in_hold_window(secs_ist: u64) -> bool {
 /// measurement, `evening_drain`, and `EVENING_REPLAY_PENDING` remain active
 /// across all of [`in_hold_window`]. Pure, O(1).
 #[must_use]
-pub const fn in_ssm_write_window(secs_ist: u64, is_muhurat_day: bool) -> bool {
+pub fn in_ssm_write_window(secs_ist: u64, is_muhurat_day: bool) -> bool {
     if is_muhurat_day {
-        secs_ist >= MUHURAT_SSM_WRITE_START_SECS_IST || secs_ist < DRAIN_HOLD_CEILING_SECS_IST
+        !(DRAIN_HOLD_CEILING_SECS_IST..MUHURAT_SSM_WRITE_START_SECS_IST).contains(&secs_ist)
     } else {
-        secs_ist >= DRAIN_HOLD_SSM_WRITE_START_SECS_IST && secs_ist < DRAIN_HOLD_CEILING_SECS_IST
+        (DRAIN_HOLD_SSM_WRITE_START_SECS_IST..DRAIN_HOLD_CEILING_SECS_IST).contains(&secs_ist)
     }
 }
 
@@ -524,11 +524,35 @@ pub fn floor_blocked_secs(since_unix: Option<i64>, now_unix: i64) -> Option<u64>
     since_unix.map(|since| u64::try_from(now_unix.saturating_sub(since)).unwrap_or(0))
 }
 
+/// Sums staged + parked seal spill counts for `day` and, when measuring `day`
+/// after IST midnight (`now_date > day` or `now_secs_ist < DRAIN_HOLD_CEILING_SECS_IST`),
+/// also sums `day + 1` staged records (taking `max(parked)`) so winter MCX
+/// close-seal spills stamped `D+1` keep `drain_hold` active (Wave 48 RT2 #4).
+fn measure_seal_staged_with<F>(
+    day: chrono::NaiveDate,
+    now_date: chrono::NaiveDate,
+    now_secs_ist: u64,
+    mut read_day: F,
+) -> Option<usize>
+where
+    F: FnMut(chrono::NaiveDate) -> std::io::Result<tickvault_storage::seal_spill::SpillStaged>,
+{
+    let mut s = read_day(day).ok()?;
+    let include_next_day = now_date > day || now_secs_ist < DRAIN_HOLD_CEILING_SECS_IST;
+    if include_next_day && let Some(next_day) = day.succ_opt() {
+        let next = read_day(next_day).ok()?;
+        s.staged = s.staged.saturating_add(next.staged);
+        s.parked = s.parked.max(next.parked);
+    }
+    Some(s.staged.saturating_add(s.parked))
+}
+
 /// Measures the day's work. Blocking file I/O: run it off the async workers.
 #[must_use]
 // TEST-EXEMPT: reads the production spill folders and process globals; each part is unit-tested (waiting_spill_files, is_done, last_pass_retryable_left, wal_apply_lag_max).
 pub fn measure_day_work(today_ist: chrono::NaiveDate) -> DayWork {
     use tickvault_storage::audit_spill::AuditSpillTable;
+    use tickvault_storage::partition_archive::daily_export as export;
     let marks = tickvault_storage::wal_deferred_depth::deferred_depth().snapshot();
     // The top_volume spill folder left this list on 2026-10-22 (plan item
     // 62, operator Quote 34): nothing replays it any more, so a file left in
@@ -560,10 +584,13 @@ pub fn measure_day_work(today_ist: chrono::NaiveDate) -> DayWork {
     } else {
         spill_files_held_unensured = spill_files_held_unensured.saturating_add(cas_dlq_pending);
     }
-    let seal_staged =
-        tickvault_storage::seal_spill::staged_production_spill_records_for_day(today_ist)
-            .ok()
-            .map(|s| s.staged + s.parked);
+    let (now_date, now_secs) = export::ist_now();
+    let seal_staged = measure_seal_staged_with(
+        today_ist,
+        now_date,
+        u64::from(now_secs),
+        tickvault_storage::seal_spill::staged_production_spill_records_for_day,
+    );
     DayWork {
         deferred_marks: marks.marked_buckets().len(),
         deferred_overflowed: marks.overflowed,
@@ -594,14 +621,10 @@ pub fn measure_day_work(today_ist: chrono::NaiveDate) -> DayWork {
         ),
         brutex_export_pending: crate::brutex_export_boot::export_pending(),
         brutex_export_running: crate::brutex_export_boot::export_running(),
-        raw_copies_waiting: {
-            use tickvault_storage::partition_archive::daily_export as export;
-            let (now_date, now_secs) = export::ist_now();
-            crate::raw_only_boot::copies_waiting(
-                today_ist,
-                export::arrival_open_from(today_ist, now_date, now_secs),
-            )
-        },
+        raw_copies_waiting: crate::raw_only_boot::copies_waiting(
+            today_ist,
+            export::arrival_open_from(today_ist, now_date, now_secs),
+        ),
     }
 }
 
@@ -875,6 +898,84 @@ pub fn drain_progress_count(pass_rows: u64, export_objects: u64) -> u64 {
     pass_rows.saturating_add(export_objects)
 }
 
+/// Maximum seconds past `repair_start_secs` that `evening_drain` waits for a
+/// still-`Pending` contract-name repair before allowing an evening WAL restart
+/// (30 minutes: covers normal repair duration without resetting repair's 30m
+/// boot grace past `00:35 IST`, while never deadlocking if repair stalled).
+const REPAIR_RESTART_HOLD_CAP_SECS: u32 = 1_800;
+
+/// Derives the logical trading session day from a SINGLE IST `(today, secs_ist)`
+/// snapshot (Wave 48 C2): eliminates the midnight split-clock TOCTOU where
+/// `secs_ist` and `today` were previously read from two separate `Utc::now()`
+/// calls. Pure, O(1).
+#[must_use]
+pub fn hold_session_day_from_ist(today: chrono::NaiveDate, secs_ist: u64) -> chrono::NaiveDate {
+    if secs_ist < DRAIN_HOLD_CEILING_SECS_IST {
+        today.pred_opt().unwrap_or(today)
+    } else {
+        today
+    }
+}
+
+/// Pure rule for whether today's `contract_name_repair` has settled enough for
+/// an evening WAL restart (Wave 48 C2): never restarts while repair is running,
+/// waits while `Pending` up to `repair_start + REPAIR_RESTART_HOLD_CAP_SECS`
+/// so an `00:04..00:14` restart cannot reset repair's 30m boot grace past
+/// `00:35 IST`, and immediately unblocks once `Clean` or `GaveUpWithFailures`.
+/// Pure, O(1).
+#[must_use]
+pub fn repair_settled_for_evening_restart_with(
+    repair_state: crate::contract_name_repair_boot::RepairDayState,
+    repair_running: bool,
+    session_secs: u32,
+    repair_start: u32,
+) -> bool {
+    if repair_running {
+        return false;
+    }
+    if repair_state != crate::contract_name_repair_boot::RepairDayState::Pending {
+        return true;
+    }
+    session_secs >= repair_start.saturating_add(REPAIR_RESTART_HOLD_CAP_SECS)
+}
+
+fn repair_settled_for_evening_restart(day: chrono::NaiveDate, secs_ist: u64) -> bool {
+    let info = tickvault_storage::partition_archive::daily_export::session_info(day);
+    if !info.trading && info.muhurat_end_secs.is_none() {
+        return true;
+    }
+    let after_midnight = secs_ist < DRAIN_HOLD_CEILING_SECS_IST;
+    let repair_state = crate::contract_name_repair_boot::repair_state_for(day, after_midnight);
+    let repair_running = tickvault_storage::contract_name_repair::repair_run_covers_day(day);
+    let secs_u32 = u32::try_from(secs_ist).unwrap_or(86_400);
+    let session_secs = if after_midnight {
+        secs_u32.saturating_add(86_400)
+    } else {
+        secs_u32
+    };
+    let repair_start = crate::contract_name_repair_boot::repair_start_secs_for(
+        day,
+        info.trading,
+        info.muhurat_end_secs,
+    );
+    repair_settled_for_evening_restart_with(
+        repair_state,
+        repair_running,
+        session_secs,
+        repair_start,
+    )
+}
+
+/// Whether the 1-hour stall tracker pauses this minute (Wave 47 RT3-C4 +
+/// Wave 48 RT2 #3): pauses while live MCX capture blocks the evening WAL
+/// restart OR while `in_ssm_write_window` is still closed, so off-day and
+/// pre-midnight waits never burn the 1-hour stall budget or latch `stalled`.
+/// Pure, O(1).
+#[must_use]
+pub fn should_pause_drain_progress(mcx_blocked: bool, secs_ist: u64, is_muhurat_day: bool) -> bool {
+    mcx_blocked || !in_ssm_write_window(secs_ist, is_muhurat_day)
+}
+
 /// Spawns the drain-hold supervisor for `environment`. Runs for the life of
 /// the process; outside 15:40–07:30 IST it only sleeps.
 // TEST-EXEMPT: an endless loop over the SSM client; its decisions are HoldState::step, hold_value and hold_until_unix, all unit-tested.
@@ -891,7 +992,15 @@ pub fn spawn_drain_hold_supervisor(environment: String) -> tokio::task::JoinHand
         // The supervisor starts with the process.
         let started = std::time::Instant::now();
         loop {
-            let secs_ist = crate::dhan_feed_stack::now_ist_secs_of_day();
+            // Wave 48 C2: derive BOTH `today` and `secs_ist` from ONE `Utc::now()`
+            // snapshot so midnight rollover can never pair yesterday's date with
+            // `00:00` seconds (or vice versa).
+            let now_ist_dt =
+                chrono::Utc::now().with_timezone(&tickvault_common::trading_calendar::ist_offset());
+            let today = now_ist_dt.date_naive();
+            let secs_ist = u64::from(chrono::Timelike::num_seconds_from_midnight(
+                &now_ist_dt.time(),
+            ));
             if !in_hold_window(secs_ist) {
                 state = HoldState::default();
                 progress = ProgressTracker::default();
@@ -904,15 +1013,8 @@ pub fn spawn_drain_hold_supervisor(environment: String) -> tokio::task::JoinHand
                 tokio::time::sleep(Duration::from_secs(DRAIN_HOLD_EVAL_SECS)).await;
                 continue;
             }
-            let today = chrono::Utc::now()
-                .with_timezone(&tickvault_common::trading_calendar::ist_offset())
-                .date_naive();
             // The evening belongs to the trading day that just closed.
-            let day = if secs_ist < DRAIN_HOLD_CEILING_SECS_IST {
-                today.pred_opt().unwrap_or(today)
-            } else {
-                today
-            };
+            let day = hold_session_day_from_ist(today, secs_ist);
             let evening_path = Path::new(crate::evening_drain::EVENING_DRAIN_STATE_PATH);
             let measured = tokio::task::spawn_blocking(move || {
                 (
@@ -977,6 +1079,7 @@ pub fn spawn_drain_hold_supervisor(environment: String) -> tokio::task::JoinHand
                     work.evening_work_done(),
                     crate::evening_drain::crossverify_settled(xverify_marker, secs_ist)
                         && crate::evening_drain::coverage_settled(coverage_marker, secs_ist)
+                        && repair_settled_for_evening_restart(day, secs_ist)
                         && crate::tick_conservation::recheck_settled(secs_ist),
                     work.wal_backlog,
                     now_unix,
@@ -984,11 +1087,11 @@ pub fn spawn_drain_hold_supervisor(environment: String) -> tokio::task::JoinHand
                 ),
                 _ => crate::evening_drain::EveningStep::Idle,
             };
-            // Wave-12 + Wave-47 (RT3-C4 / RT4-#1): never trigger a planned
-            // evening-drain self-restart during an upcoming/active Diwali
-            // Muhurat session OR during live Choice B MCX capture. On Muhurat
-            // days MCX does not run its regular late session, so only the
-            // Muhurat guard applies. Pass wall-clock `today` (NOT
+            // Wave-12 + Wave-47 (RT3-C4 / RT4-#1) + Wave-48 (C2): never trigger
+            // a planned evening-drain self-restart during an upcoming/active
+            // Diwali Muhurat session OR during live Choice B MCX capture on a
+            // regular MCX trading day (weekends/holidays/Muhurat/`own_session`
+            // days never block manual WAL drains). Pass wall-clock `today` (NOT
             // pre-decremented `day`) to `restart_blocked_by_mcx_session`,
             // which itself resolves `< 05:00` via `archive_session_day` so
             // cross-midnight evaluation never double-decrements.
@@ -996,6 +1099,7 @@ pub fn spawn_drain_hold_supervisor(environment: String) -> tokio::task::JoinHand
                 tickvault_common::market_hours::installed_calendar_says_muhurat(day)
                     .unwrap_or(false);
             let mcx_blocked = !is_muhurat_day
+                && crate::evening_drain::is_mcx_trading_day(day)
                 && crate::evening_drain::restart_blocked_by_mcx_session(
                     today,
                     u32::try_from(secs_ist).unwrap_or(86_400),
@@ -1042,20 +1146,22 @@ pub fn spawn_drain_hold_supervisor(environment: String) -> tokio::task::JoinHand
             );
             // A due or running Brutex export is never released by the stall
             // rule (2026-11-14 review). While live MCX capture blocks the
-            // evening WAL restart (`mcx_blocked`, Wave 47 RT3-C4 / RT4-#1),
-            // pause the progress tracker and exempt from stall so the 1h
-            // timer never latches `stalled = true` during 8h of live MCX.
-            let observed_stalled = if mcx_blocked {
-                progress.pause();
-                false
-            } else {
-                progress.observe_with_archive(
-                    &work,
-                    pass_rows,
-                    tickvault_storage::partition_archive::archive_drops_total(),
-                    now_unix,
-                )
-            };
+            // evening WAL restart (`mcx_blocked`, Wave 47 RT3-C4 / RT4-#1) or
+            // before `in_ssm_write_window` opens (Wave 48 RT2 #3), pause the
+            // progress tracker so off-day/pre-midnight waits never burn the 1h
+            // stall budget or latch `stalled = true`.
+            let observed_stalled =
+                if should_pause_drain_progress(mcx_blocked, secs_ist, is_muhurat_day) {
+                    progress.pause();
+                    false
+                } else {
+                    progress.observe_with_archive(
+                        &work,
+                        pass_rows,
+                        tickvault_storage::partition_archive::archive_drops_total(),
+                        now_unix,
+                    )
+                };
             let stalled = stall_releases_hold(
                 stall_releases_hold_with_mcx(observed_stalled, &work, mcx_blocked),
                 &work,
@@ -1073,17 +1179,14 @@ pub fn spawn_drain_hold_supervisor(environment: String) -> tokio::task::JoinHand
             // Until then the step stays `Restart`, so the hold stays too.
             let restart_now = restart_now && old_enough_to_restart(started.elapsed());
             if !in_ssm_write_window(secs_ist, is_muhurat_day) {
-                // Wave 47 RT4-#4: keep `measure_day_work`, `evening_drain`, and
-                // `EVENING_REPLAY_PENDING` active from 15:45 IST, but only
-                // write SSM `drain-hold` and latch `HELD_TONIGHT` starting at
-                // 00:15 IST (16:15 IST on Muhurat days). Before the SSM write
-                // window opens, no stop Lambda will fire, so an eligible
-                // post-MCX evening restart (e.g. 23:39 summer / 00:04 winter)
-                // runs directly without leaving an early SSM record.
+                // Wave 47 RT4-#4 + Wave 48 C2: keep `measure_day_work`,
+                // `evening_drain`, and `EVENING_REPLAY_PENDING` active from
+                // 15:45 IST, while SSM `drain-hold` writes and planned evening
+                // restarts wait until `in_ssm_write_window` opens (`00:00 IST`
+                // on regular weekdays / `16:15 IST` on Muhurat days) and
+                // repair has settled so every restart is protected by a fresh
+                // SSM hold and cannot reset repair's 30m boot grace.
                 state = HoldState::default();
-                if let Some(evening) = evening.filter(|_| restart_now) {
-                    request_evening_restart(&evening, evening_day, &work, now_unix).await;
-                }
                 tokio::time::sleep(Duration::from_secs(DRAIN_HOLD_EVAL_SECS)).await;
                 continue;
             }
@@ -2336,18 +2439,19 @@ mod tests {
     /// `DRAIN_HOLD_TTL_SECS`) and `16:15 IST` on Muhurat days, so a routine
     /// `15:46` NSE cleanup never writes an SSM record on regular MCX nights.
     #[test]
-    fn test_in_ssm_write_window_opens_at_0015_regular_and_1615_muhurat() {
+    fn test_in_ssm_write_window_opens_at_0000_regular_and_1615_muhurat() {
         let t = |h: u64, m: u64| h * 3_600 + m * 60;
-        // Regular weekdays: closed across 15:45..00:14:59, open across [00:15, 07:30).
+        // Regular weekdays: closed across 15:45..23:59:59, open across [00:00, 07:30).
         for (secs, expected, label) in [
             (t(15, 45), false, "15:45 NSE close"),
             (t(15, 46), false, "15:46 routine NSE cleanup"),
             (t(16, 15), false, "16:15 regular afternoon"),
             (t(18, 30), false, "18:30 MCX evening"),
             (t(23, 59) + 59, false, "23:59:59 regular"),
-            (0, false, "00:00:00 regular"),
-            (t(0, 15) - 1, false, "00:14:59 regular"),
-            (t(0, 15), true, "00:15:00 regular SSM write open"),
+            (0, true, "00:00:00 regular SSM write open"),
+            (t(0, 4), true, "00:04:00 winter post-MCX repair/restart"),
+            (t(0, 15) - 1, true, "00:14:59 regular"),
+            (t(0, 15), true, "00:15:00 regular"),
             (t(0, 30), true, "00:30:00 jitter open"),
             (t(0, 35), true, "00:35:00 daily_stop"),
             (t(7, 30) - 1, true, "07:29:59 before ceiling"),
@@ -2423,5 +2527,102 @@ mod tests {
         assert!(stall_releases_hold_with_mcx(true, &done_work(), false));
         assert!(!stall_releases_hold_with_mcx(false, &done_work(), false));
         assert!(!stall_releases_hold_with_mcx(true, &export, false));
+    }
+
+    #[test]
+    fn test_should_pause_drain_progress_pauses_outside_ssm_window_and_during_mcx() {
+        // Off-day / pre-midnight regular evening (18:00, 23:45 IST) with mcx_blocked=false:
+        // must pause so off-day/summer pre-00:00 waits never burn the 1h stall budget!
+        assert!(should_pause_drain_progress(false, 18 * 3_600, false));
+        assert!(should_pause_drain_progress(
+            false,
+            23 * 3_600 + 45 * 60,
+            false
+        ));
+        // Inside regular SSM write window (00:05 IST): paused ONLY if mcx_blocked is true.
+        assert!(should_pause_drain_progress(true, 5 * 60, false));
+        assert!(!should_pause_drain_progress(false, 5 * 60, false));
+        // Muhurat day: paused before 16:15, active from 16:15 when not mcx_blocked.
+        assert!(should_pause_drain_progress(false, 16 * 3_600, true));
+        assert!(!should_pause_drain_progress(
+            false,
+            16 * 3_600 + 15 * 60,
+            true
+        ));
+    }
+
+    #[test]
+    fn test_measure_seal_staged_with_includes_next_day_after_midnight() {
+        use tickvault_storage::seal_spill::SpillStaged;
+
+        let d = chrono::NaiveDate::from_ymd_opt(2026, 11, 10).expect("day");
+        let d_next = d.succ_opt().expect("next day");
+        let reader = |date: chrono::NaiveDate| -> std::io::Result<SpillStaged> {
+            if date == d {
+                Ok(SpillStaged {
+                    staged: 1,
+                    parked: 2,
+                })
+            } else if date == d_next {
+                Ok(SpillStaged {
+                    staged: 4,
+                    parked: 2,
+                })
+            } else {
+                Ok(SpillStaged {
+                    staged: 0,
+                    parked: 0,
+                })
+            }
+        };
+
+        // Same-day evening (23:55 IST): only reads day D (1 staged + 2 parked = 3).
+        assert_eq!(
+            measure_seal_staged_with(d, d, 23 * 3_600 + 55 * 60, reader),
+            Some(3)
+        );
+        // Post-midnight D+1 (00:02 IST): sums D+1 staged (1 + 4) + max(parked) (2) = 7.
+        assert_eq!(measure_seal_staged_with(d, d_next, 2 * 60, reader), Some(7));
+        // Fail-closed if D+1 read fails.
+        let failing_next = |date: chrono::NaiveDate| -> std::io::Result<SpillStaged> {
+            if date == d_next {
+                Err(std::io::Error::other("io"))
+            } else {
+                Ok(SpillStaged {
+                    staged: 0,
+                    parked: 0,
+                })
+            }
+        };
+        assert_eq!(
+            measure_seal_staged_with(d, d_next, 2 * 60, failing_next),
+            None
+        );
+    }
+
+    #[test]
+    fn test_repair_settled_for_evening_restart_protects_muhurat_only_day() {
+        let muhurat_day = chrono::NaiveDate::from_ymd_opt(2026, 11, 8).expect("muhurat");
+        let muhurat_end = 19 * 3_600 + 15 * 60;
+        let muhurat_repair_start = crate::contract_name_repair_boot::repair_start_secs_for(
+            muhurat_day,
+            false,
+            Some(muhurat_end),
+        );
+        assert_eq!(muhurat_repair_start, 19 * 3_600 + 20 * 60);
+        // While Pending at 19:25 IST on Muhurat-only day: NOT settled yet!
+        assert!(!repair_settled_for_evening_restart_with(
+            crate::contract_name_repair_boot::RepairDayState::Pending,
+            false,
+            19 * 3_600 + 25 * 60,
+            muhurat_repair_start,
+        ));
+        // Once past repair_start + 1800s cap (19:50 IST): unblocks cleanly.
+        assert!(repair_settled_for_evening_restart_with(
+            crate::contract_name_repair_boot::RepairDayState::Pending,
+            false,
+            muhurat_repair_start + REPAIR_RESTART_HOLD_CAP_SECS,
+            muhurat_repair_start,
+        ));
     }
 }

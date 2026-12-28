@@ -30,8 +30,8 @@ use tickvault_core::parser::dispatcher::{
 use tickvault_core::parser::types::{ParseError, ParsedFrame};
 use tickvault_core::websocket::pool_supervisor::CapturedFrame;
 use tickvault_storage::ltt_correction::{
-    LttController, RecordWriterHandle, SEGMENT_IDX_I, SEGMENT_NSE_EQ, SEGMENT_NSE_FNO,
-    any_receipt_day_held, publish_ltt_counters,
+    LttController, RecordWriterHandle, SEGMENT_IDX_I, SEGMENT_MCX_COMM, SEGMENT_NSE_EQ,
+    SEGMENT_NSE_FNO, any_receipt_day_held, publish_ltt_counters,
 };
 use tracing::error;
 
@@ -107,8 +107,9 @@ impl LiveIngest {
         }
     }
 
-    /// One vote for a live index tick, NSE stock spot, or NSE F&O print, on
-    /// Dhan's raw trade time (read from the packet bytes, before the correction). O(1).
+    /// One vote for a live index tick, NSE stock spot, NSE F&O, or MCX
+    /// commodity print, on Dhan's raw trade time (read from the packet bytes,
+    /// before the correction). O(1).
     /// Also where a live packet reaches the market-halt watcher and the option
     /// chain's tap.
     #[inline]
@@ -120,7 +121,10 @@ impl LiveIngest {
         // The option chain's copy: options of either exchange, live only.
         crate::option_chain::tap::TAP.offer(packet, tick, frame.received_at_nanos);
         let segment = tick.exchange_segment_code;
-        if !matches!(segment, SEGMENT_IDX_I | SEGMENT_NSE_EQ | SEGMENT_NSE_FNO) {
+        if !matches!(
+            segment,
+            SEGMENT_IDX_I | SEGMENT_NSE_EQ | SEGMENT_NSE_FNO | SEGMENT_MCX_COMM
+        ) {
             return;
         }
         if segment == SEGMENT_IDX_I {
@@ -237,5 +241,52 @@ mod tests {
         let stamped = format!("{:?}", dispatch_main_feed_packet(&ticker(raw), old, true));
         let unstamped = format!("{:?}", dispatch_main_feed_packet(&ticker(raw), old, false));
         assert_eq!(stamped, unstamped);
+    }
+
+    #[test]
+    fn test_ltt_observe_admits_mcx_comm_into_ltt_controller() {
+        use tickvault_common::feed::Feed;
+        use tickvault_core::websocket::pool_budget::DhanEndpointType;
+        use tickvault_storage::tick_persistence::TickWriter;
+
+        // 2026-11-20 18:00:00 IST (evening MCX session, after NSE close) as UTC secs.
+        let eve_utc = T + 7 * 3_600;
+        let receipt = eve_utc * 1_000_000_000;
+        let raw = eve_utc as u32;
+        let mut pkt = vec![0u8; 16];
+        pkt[0] = 2;
+        pkt[1..3].copy_from_slice(&16u16.to_le_bytes());
+        pkt[3] = SEGMENT_MCX_COMM;
+        pkt[4..8].copy_from_slice(&90_001u32.to_le_bytes());
+        pkt[8..12].copy_from_slice(&75_000.0f32.to_le_bytes());
+        pkt[12..16].copy_from_slice(&raw.to_le_bytes());
+
+        let ParsedFrame::Tick(tick) =
+            dispatch_main_feed_packet(&pkt, receipt, true).expect("mcx tick parses")
+        else {
+            panic!("expected ParsedFrame::Tick");
+        };
+        assert_eq!(tick.exchange_segment_code, SEGMENT_MCX_COMM);
+
+        let frame = CapturedFrame {
+            seq: 1,
+            endpoint: DhanEndpointType::MainFeed,
+            connection_index: 1,
+            received_at: std::time::Instant::now(),
+            received_at_nanos: receipt,
+            wal_backed: true,
+            bytes: pkt.clone().into(),
+        };
+
+        let mut ingest = LiveIngest::new(TickWriter::for_test(Feed::Dhan), 8)
+            .with_ltt_correction(LttUtcAutocorrect::Act, None);
+        ingest.frame_receipt_is_wal_stamp = true;
+        ingest.ltt_on_live_frame(&frame);
+        ingest.ltt_observe(&pkt, &tick, &frame);
+        assert_eq!(
+            ingest.ltt_controller().counts().votes,
+            1,
+            "live WAL-stamped MCX_COMM tick must reach LttController::observe"
+        );
     }
 }

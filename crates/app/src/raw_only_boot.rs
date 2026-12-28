@@ -40,7 +40,7 @@ use tickvault_storage::copy_decisions::{
     COPY_DECISIONS_DIR, cold_key, is_this_process, list_local_files, may_remove,
 };
 use tickvault_storage::partition_archive::daily_export::{
-    ARRIVAL_SETTLE_SECS, arrival_close_secs, session_info,
+    ARRIVAL_SETTLE_SECS, arrival_close_secs_on, session_info,
 };
 use tickvault_storage::raw_frame_upload::{
     ColdObjectStore, SegmentOutcome, copy_file_verified, segments_without_copy, upload_window_open,
@@ -191,14 +191,15 @@ fn copied(file: &Path) -> Option<Copied> {
 }
 
 /// The unix seconds after which a day's own file must have been copied: the
-/// end of its last session hour, then the day's end.
+/// end of its last session hour (including Choice B MCX evening capture through
+/// `00:02 D+1` on trading days), then the day's end.
 fn own_file_cuts(day: NaiveDate) -> [i64; 2] {
     let midnight = day
         .and_time(chrono::NaiveTime::MIN)
         .and_utc()
         .timestamp()
         .saturating_sub(IST_UTC_OFFSET_SECONDS_I64);
-    let close = arrival_close_secs(session_info(day)).unwrap_or(NO_SESSION_CLOSE_SECS);
+    let close = arrival_close_secs_on(day, session_info(day)).unwrap_or(NO_SESSION_CLOSE_SECS);
     [
         midnight.saturating_add(i64::from(close)),
         midnight

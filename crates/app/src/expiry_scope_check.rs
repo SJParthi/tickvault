@@ -493,11 +493,10 @@ fn authorized_future_segment(row: &ContractRow) -> Option<ExchangeSegment> {
     future_segment(class, &row.x, &row.u)
 }
 
-/// One bucket of the selector: `(segment, index option?, underlying exactly
-/// as the file spells it)`. The selector buckets index and stock options
-/// separately and never trims the underlying, so this key does the same: a
-/// looser key could merge two buckets with different nearest expiries and
-/// refuse a contract the selector rightly picked.
+/// One bucket of the selector: `(segment, index option?, trimmed underlying)`.
+/// Underlying symbols are trimmed consistently across bucket keys, lookups,
+/// contract comparisons, and selector-class checks so trailing whitespace from
+/// broker CSVs never splits a chain or poisons `nearest_by_name`.
 pub type ExpiryBucket<'a> = (ExchangeSegment, bool, &'a str);
 
 /// Per selector bucket the current expiry, plus composite-key indexes of
@@ -874,6 +873,7 @@ pub fn build_expiry_index<'a>(
     only: Option<&HashSet<ContractKey>>,
 ) -> ExpiryIndex<'a> {
     let mut legs: HashMap<(ExpiryBucket<'a>, u32), usize> = HashMap::new();
+    let mut seen_bucket_keys: HashSet<(ExpiryBucket<'a>, u64)> = HashSet::new();
     let mut index = ExpiryIndex::default();
     for row in contracts {
         if !is_option_row(row) {
@@ -889,8 +889,10 @@ pub fn build_expiry_index<'a>(
             continue;
         }
         if counts_as_a_leg(row, today_ymd) {
-            let bucket = (segment, is_index_option_row(row), row.u.as_str());
-            *legs.entry((bucket, row.e)).or_insert(0) += 1;
+            let bucket = (segment, is_index_option_row(row), row.u.trim());
+            if seen_bucket_keys.insert((bucket, row.i)) {
+                *legs.entry((bucket, row.e)).or_insert(0) += 1;
+            }
         }
     }
     for (&(bucket, expiry), &n) in &legs {
@@ -1125,7 +1127,7 @@ const fn expiry_rank(bucket: ExpiryBucket<'_>, expiry: u32, today_ymd: u32) -> (
 /// Two rows under one composite key name different contracts when their
 /// underlying, option class or expiry differ. Pure.
 fn differs_as_a_contract(a: &ContractRow, b: &ContractRow) -> bool {
-    a.e != b.e || a.u != b.u || a.c != b.c
+    a.e != b.e || a.u.trim() != b.u.trim() || a.c != b.c
 }
 
 fn index_current_expiry(
@@ -1134,7 +1136,7 @@ fn index_current_expiry(
     segment: ExchangeSegment,
 ) -> Option<u32> {
     nearest
-        .get(&(segment, is_index_option_row(row), row.u.as_str()))
+        .get(&(segment, is_index_option_row(row), row.u.trim()))
         .copied()
 }
 
@@ -1315,7 +1317,7 @@ fn selector_classes(
     let index_underlying = |row: &ContractRow| {
         FULL_CHAIN_INDEX_UNDERLYINGS
             .iter()
-            .position(|u| *u == row.u)
+            .position(|u| *u == row.u.trim())
     };
     let admitted = |row: &ContractRow| {
         is_option_row(row)
@@ -1324,10 +1326,13 @@ fn selector_classes(
     };
     let future_expiries = admitted_future_expiries(contracts, today_ymd);
     let mut legs: HashMap<(usize, u32), usize> = HashMap::new();
+    let mut seen_index_keys: HashSet<(usize, u64, ExchangeSegment)> = HashSet::new();
     for row in contracts {
         if admitted(row)
             && is_index_option_row(row)
             && let Some(at) = index_underlying(row)
+            && let Some(segment) = authorized_option_segment(row)
+            && seen_index_keys.insert((at, row.i, segment))
         {
             *legs.entry((at, row.e)).or_insert(0) += 1;
         }

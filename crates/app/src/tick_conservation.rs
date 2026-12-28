@@ -131,9 +131,15 @@ use tickvault_storage::tick_conservation_ledger::TickConservationLedger;
 const NANOS_PER_SEC: i64 = 1_000_000_000;
 const NANOS_PER_DAY: i64 = 86_400 * NANOS_PER_SEC;
 
-/// IST seconds-of-day of the daily check: 15:50:00, five minutes after the
-/// `ticks` persist window closes (so the last flushes have landed).
+/// IST seconds-of-day of the daily check fallback (15:50:00, five minutes after
+/// NSE `ticks` persist window closes; used on Muhurat-only/shortened days).
+/// Regular trading days fire post-MCX via [`conservation_check_secs_for_day`].
 pub const TICK_CONSERVATION_CHECK_SECS_OF_DAY_IST: u32 = TICK_PERSIST_END_SECS_OF_DAY_IST + 300;
+
+/// Seconds after `mcx_persist_end_secs_of_day_ist(day)` when a regular trading
+/// day's conservation check fires (5 minutes: `23:39` summer / `00:04 D+1`
+/// winter), after live MCX writes have finished.
+pub const TICK_CONSERVATION_POST_MCX_LAG_SECS: u32 = 300;
 
 /// Database count attempts per day.
 pub const TICK_CONSERVATION_MAX_READS: u32 = 3;
@@ -144,15 +150,29 @@ pub const TICK_CONSERVATION_READ_SPACING_SECS: u64 = 120;
 /// Seconds between two looks at a day the database could not answer for yet.
 pub const TICK_CONSERVATION_RECHECK_SPACING_SECS: u64 = 600;
 
-/// No further look starts after 23:00 IST, so the last one ends that day.
+/// Same-day cutoff retained for backward compatibility; production recheck uses
+/// [`TICK_CONSERVATION_RECHECK_UNTIL_SESSION_SECS_IST`] (`00:30 D+1`).
 pub const TICK_CONSERVATION_RECHECK_UNTIL_SECS_OF_DAY_IST: u32 = 23 * 3_600;
+
+/// Session-extended IST recheck cutoff: `00:30 D+1` (`88_200` s since trading
+/// day midnight), before the `00:35 D+1` scheduled daily stop so both summer
+/// (`23:39`) and winter (`00:04 D+1`) post-MCX checks get bounded rechecks.
+pub const TICK_CONSERVATION_RECHECK_UNTIL_SESSION_SECS_IST: u32 = 24 * 3_600 + 30 * 60;
 
 /// Timeout on one count query.
 pub const TICK_COUNT_QUERY_TIMEOUT_SECS: u64 = 30;
 
-/// 16:40 IST: the evening WAL restart waits for today's count no longer than
-/// this.
+/// 16:40 IST: the evening WAL restart waits for a Muhurat/NSE-only count no
+/// longer than this.
 const COUNT_HOLDS_RESTART_UNTIL_SECS_IST: u64 = 16 * 3_600 + 40 * 60;
+
+/// 23:30 IST: summer post-MCX checks hold the evening restart while running.
+const COUNT_HOLDS_LATE_EVENING_START_SECS_IST: u64 =
+    tickvault_common::constants::MCX_CLOSE_SUMMER_SECS_OF_DAY_IST as u64;
+
+/// 00:30 IST (`D+1`): winter post-MCX checks hold the evening restart no longer
+/// than this (matching [`TICK_CONSERVATION_RECHECK_UNTIL_SESSION_SECS_IST`]).
+const COUNT_HOLDS_POST_MIDNIGHT_UNTIL_SECS_IST: u64 = 30 * 60;
 
 // Past the drain hold's one-hour stall rule no restart is made at all, so the
 // wait must end before the earliest stall.
@@ -162,23 +182,34 @@ const _: () = assert!(
         < crate::drain_hold::DRAIN_HOLD_START_SECS_IST
             + crate::drain_hold::DRAIN_HOLD_STALL_SECS as u64
 );
+const _: () = assert!(
+    TICK_CONSERVATION_RECHECK_UNTIL_SESSION_SECS_IST
+        < tickvault_common::constants::SCHEDULED_DAILY_STOP_SESSION_SECS_IST
+);
 
 /// Today's check, its later looks included, is still running in this process.
 static COUNT_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Whether the evening WAL restart may end this process without cutting
-/// today's count short: no look is running or still to come, or it is past
-/// 16:40 IST, the hours after midnight included. Only this process holds the
-/// day's exact accepted count. O(1).
+/// today's count short: no look is running or still to come, or the current
+/// wall second is outside the active conservation windows (post-NSE/Muhurat
+/// up to `16:40`, post-MCX summer evening `23:30..24:00`, and winter
+/// cross-midnight `00:00..00:30`). Only this process holds the day's exact
+/// accepted count. O(1).
 pub(crate) fn recheck_settled(secs_ist: u64) -> bool {
     recheck_settled_with(COUNT_PENDING.load(Ordering::Acquire), secs_ist)
 }
 
 /// [`recheck_settled`]'s rule. Pure, O(1).
 const fn recheck_settled_with(pending: bool, secs_ist: u64) -> bool {
-    !pending
-        || secs_ist >= COUNT_HOLDS_RESTART_UNTIL_SECS_IST
-        || secs_ist < crate::drain_hold::DRAIN_HOLD_CEILING_SECS_IST
+    if !pending {
+        return true;
+    }
+    let in_nse_hold = secs_ist >= crate::drain_hold::DRAIN_HOLD_CEILING_SECS_IST
+        && secs_ist < COUNT_HOLDS_RESTART_UNTIL_SECS_IST;
+    let in_mcx_evening_hold = secs_ist >= COUNT_HOLDS_LATE_EVENING_START_SECS_IST;
+    let in_mcx_post_midnight_hold = secs_ist < COUNT_HOLDS_POST_MIDNIGHT_UNTIL_SECS_IST;
+    !(in_nse_hold || in_mcx_evening_hold || in_mcx_post_midnight_hold)
 }
 
 /// A gap at or under this is a restart, not downtime worth a row (the WAL
@@ -283,6 +314,73 @@ pub const fn secs_until_check(now_secs_of_day_ist: u32) -> Option<u64> {
     }
 }
 
+/// Resolves `(session_day, session_secs)` for IST `(date_ist, secs_of_day_ist)`.
+/// Before `ARCHIVE_WINDOW_END_SECS_IST` (`07:30 IST`), maps to the previous
+/// trading day's post-midnight tail with `session_secs = 86_400 + secs_of_day_ist`
+/// so winter `00:04..00:30 D+1` checks and rechecks stay pinned to day `D`.
+/// Pure, O(1).
+#[must_use]
+pub fn conservation_session_day_and_secs(
+    date_ist: NaiveDate,
+    secs_of_day_ist: u32,
+) -> (NaiveDate, u32) {
+    let session_day =
+        tickvault_common::session_window::archive_session_day(date_ist, secs_of_day_ist);
+    let session_secs =
+        tickvault_common::session_window::session_secs_since_trading_day_midnight(secs_of_day_ist);
+    (session_day, session_secs)
+}
+
+/// Session-extended IST second when `day`'s conservation check fires:
+/// - Regular trading day (without `own_session_secs`):
+///   `mcx_persist_end_secs_of_day_ist(day) + 300` (`23:39` = `85_140` summer,
+///   `00:04 D+1` = `86_640` winter) so live MCX writes have finished and
+///   admissions are no longer moving.
+/// - Shortened/Muhurat-only session day (`own_session_secs` or non-trading
+///   Muhurat day): `max(TICK_CONSERVATION_CHECK_SECS_OF_DAY_IST, session_end + 300)`.
+/// Pure, O(1).
+#[must_use]
+pub fn conservation_check_secs_for_day(calendar: &TradingCalendar, day: NaiveDate) -> u32 {
+    if let Some((_, end)) = calendar.own_session_secs(day) {
+        return TICK_CONSERVATION_CHECK_SECS_OF_DAY_IST
+            .max(end.saturating_add(TICK_CONSERVATION_POST_MCX_LAG_SECS));
+    }
+    if calendar.is_trading_day(day) {
+        let mcx_check = tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(day)
+            .saturating_add(TICK_CONSERVATION_POST_MCX_LAG_SECS);
+        let muhurat_check = calendar.muhurat_session_secs(day).map_or(0, |(_, end)| {
+            end.saturating_add(TICK_CONSERVATION_POST_MCX_LAG_SECS)
+        });
+        return TICK_CONSERVATION_CHECK_SECS_OF_DAY_IST
+            .max(mcx_check)
+            .max(muhurat_check);
+    }
+    calendar.muhurat_session_secs(day).map_or(
+        TICK_CONSERVATION_CHECK_SECS_OF_DAY_IST,
+        |(_, end)| {
+            TICK_CONSERVATION_CHECK_SECS_OF_DAY_IST
+                .max(end.saturating_add(TICK_CONSERVATION_POST_MCX_LAG_SECS))
+        },
+    )
+}
+
+/// Seconds to sleep before `session_day`'s conservation check, or `None` once
+/// `now_session_secs` has reached or passed [`conservation_check_secs_for_day`].
+/// Pure, O(1).
+#[must_use]
+pub fn secs_until_check_for_day(
+    calendar: &TradingCalendar,
+    session_day: NaiveDate,
+    now_session_secs: u32,
+) -> Option<u64> {
+    let target = conservation_check_secs_for_day(calendar, session_day);
+    if now_session_secs < target {
+        Some(u64::from(target - now_session_secs))
+    } else {
+        None
+    }
+}
+
 /// The tables the daily count reads. The writer counts a row of either in the
 /// ledger (plan item M5, 2026-10-27: repeat quotes moved to `tick_quotes`),
 /// so the database side sums both.
@@ -301,17 +399,34 @@ pub fn tick_count_sql(table: &str, day: NaiveDate) -> String {
     )
 }
 
-/// The session NSE holds on `day`, as IST nanos of day `(open, close)`,
-/// close exclusive, or `None` when there is none. A regular trading day is
-/// 09:15 to 15:45. A calendar-listed Muhurat session (operator Quote 49,
-/// 2026-10-30: a Muhurat session is a session day; it can fall on a weekend
-/// or a weekday holiday) is its own published window from
-/// `config/base.toml`. A Muhurat date whose times are not published yet, an
-/// ordinary weekend and a holiday are `None`. Pure, O(1).
+/// The live capture session held on `day`, as IST nanos of day `(open, close)`,
+/// close exclusive, or `None` when there is none.
+///
+/// - A regular trading day (without `own_session_secs`) runs from `09:15` IST
+///   through MCX close (`23:30` summer / `23:55` winter via
+///   `mcx_close_secs_of_day_ist(day)`) so evening MCX process crashes emit
+///   `process_down` rows in `feed_gap_audit` (Wave 48 C4).
+/// - A shortened weekday session or calendar-listed Muhurat session (operator
+///   Quote 49) uses its own published window from `config/base.toml`.
+/// - A Muhurat date whose times are not published yet, an ordinary weekend and
+///   a holiday are `None`. Pure, O(1).
 #[must_use]
 pub fn session_window_nanos(calendar: &TradingCalendar, day: NaiveDate) -> Option<(i64, i64)> {
+    if let Some((open, close)) = calendar.own_session_secs(day) {
+        return Some((
+            i64::from(open).saturating_mul(NANOS_PER_SEC),
+            i64::from(close).saturating_mul(NANOS_PER_SEC),
+        ));
+    }
     if calendar.is_trading_day(day) {
-        return Some((MARKET_OPEN_IST_NANOS, MARKET_CLOSE_IST_NANOS));
+        let mcx_close_nanos = i64::from(
+            tickvault_common::session_window::mcx_close_secs_of_day_ist(day),
+        )
+        .saturating_mul(NANOS_PER_SEC);
+        return Some((
+            MARKET_OPEN_IST_NANOS,
+            MARKET_CLOSE_IST_NANOS.max(mcx_close_nanos),
+        ));
     }
     calendar.muhurat_session_secs(day).map(|(open, close)| {
         (
@@ -610,6 +725,37 @@ async fn write_down_row(questdb: &QuestDbConfig, row: &FeedGapRow) {
     }
 }
 
+fn day_start_ist_nanos(day: NaiveDate) -> i64 {
+    day.and_hms_opt(0, 0, 0)
+        .map_or(0, |dt| dt.and_utc().timestamp())
+        .saturating_mul(NANOS_PER_SEC)
+}
+
+/// Selects `(target_day, target_session_secs)` for one iteration of
+/// `run_daily_checks` (Wave 48 RT2 #6): before `07:30 IST`, targets the
+/// previous session day `D` whenever `last_checked_day != Some(D)` — even
+/// after `00:04 D+1` when `secs_until_check_for_day` is already `None` —
+/// so a post-midnight winter restart enters the `day_has_no_row` catch-up
+/// branch for `D`, and moves to `today` once `last_checked_day == Some(D)`.
+/// Pure, O(1).
+#[must_use]
+pub fn conservation_loop_target(
+    calendar: &TradingCalendar,
+    today: NaiveDate,
+    now_sod: u32,
+    last_checked_day: Option<NaiveDate>,
+) -> (NaiveDate, u32) {
+    let (session_day, session_secs) = conservation_session_day_and_secs(today, now_sod);
+    if session_day != today
+        && last_checked_day != Some(session_day)
+        && calendar.is_session_day(session_day)
+    {
+        (session_day, session_secs)
+    } else {
+        (today, now_sod)
+    }
+}
+
 async fn run_daily_checks(
     questdb: &QuestDbConfig,
     calendar: &TradingCalendar,
@@ -620,22 +766,27 @@ async fn run_daily_checks(
     use tickvault_storage::tick_conservation_audit_persistence::ensure_tick_conservation_audit_table;
     spawn_audit_spill_drain_once(AuditSpillTable::TickConservationAudit, questdb);
     ensure_tick_conservation_audit_table(questdb).await;
+    let mut last_checked_day: Option<NaiveDate> = None;
     loop {
         let now_ist = now_utc_nanos().saturating_add(IST_UTC_OFFSET_NANOS);
         let today = ist_date_of(now_ist);
+        let now_sod = secs_of_day(now_ist);
+        let target =
+            today.map(|t| conservation_loop_target(calendar, t, now_sod, last_checked_day));
         // A session day, Muhurat included (operator Quote 49): before B3
         // this read `is_trading_day`, so a Muhurat session on a weekend or a
         // holiday, whose ticks the ledger counts, got no row at all.
-        let session_day = today.is_some_and(|d| calendar.is_session_day(d));
-        if let (true, Some(day), Some(wait)) =
-            (session_day, today, secs_until_check(secs_of_day(now_ist)))
-        {
+        let target_day = target.map(|(d, _)| d);
+        let session_day = target_day.is_some_and(|d| calendar.is_session_day(d));
+        let wait_opt = target.and_then(|(d, s)| secs_until_check_for_day(calendar, d, s));
+        if let (true, Some(day), Some(wait)) = (session_day, target_day, wait_opt) {
             tokio::time::sleep(Duration::from_secs(wait)).await;
+            let day_nanos = day_start_ist_nanos(day);
             COUNT_PENDING.store(true, Ordering::Release);
             let reason = run_one_check(
                 questdb,
                 day,
-                now_ist,
+                day_nanos,
                 process_start_ist_nanos,
                 now_utc_nanos,
             )
@@ -643,29 +794,34 @@ async fn run_daily_checks(
             recheck_until_answered(
                 questdb,
                 day,
-                now_ist,
+                day_nanos,
                 process_start_ist_nanos,
                 now_utc_nanos,
                 reason,
             )
             .await;
             COUNT_PENDING.store(false, Ordering::Release);
-        } else if let (true, Some(day)) = (session_day, today)
-            && restart_rows::day_has_no_row(questdb, day).await
+            last_checked_day = Some(day);
+        } else if let (true, Some(day)) = (session_day, target_day)
+            && last_checked_day != Some(day)
         {
-            // Started after the check time with no row for the day.
-            run_one_check(
-                questdb,
-                day,
-                now_ist,
-                process_start_ist_nanos,
-                now_utc_nanos,
-            )
-            .await;
+            if restart_rows::day_has_no_row(questdb, day).await {
+                // Started after the check time with no row for the day.
+                run_one_check(
+                    questdb,
+                    day,
+                    day_start_ist_nanos(day),
+                    process_start_ist_nanos,
+                    now_utc_nanos,
+                )
+                .await;
+            }
+            last_checked_day = Some(day);
         }
-        // Retry can run to midnight. Begin the new day's scheduling immediately.
+        // Retry or post-MCX winter checks can run past midnight. Begin the new
+        // day's scheduling immediately when the calendar date moved.
         let now_ist = now_utc_nanos().saturating_add(IST_UTC_OFFSET_NANOS);
-        if ist_date_of(now_ist) != today {
+        if ist_date_of(now_ist) != target_day {
             continue;
         }
         let to_midnight = NANOS_PER_DAY - now_ist.rem_euclid(NANOS_PER_DAY);
@@ -890,14 +1046,17 @@ async fn recheck_until_answered(
     while waits_for_database(reason) {
         tokio::time::sleep(Duration::from_secs(TICK_CONSERVATION_RECHECK_SPACING_SECS)).await;
         let now_ist = now_utc_nanos().saturating_add(IST_UTC_OFFSET_NANOS);
-        if ist_date_of(now_ist) != Some(day)
-            || secs_of_day(now_ist) >= TICK_CONSERVATION_RECHECK_UNTIL_SECS_OF_DAY_IST
-        {
+        let still_in_window = ist_date_of(now_ist).is_some_and(|now_date| {
+            let (session_day, session_secs) =
+                conservation_session_day_and_secs(now_date, secs_of_day(now_ist));
+            session_day == day && session_secs < TICK_CONSERVATION_RECHECK_UNTIL_SESSION_SECS_IST
+        });
+        if !still_in_window {
             warn!(
                 %day,
                 reason,
-                "tick conservation: the database could not be counted all evening; the day \
-                 stays unverified"
+                "tick conservation: the database could not be counted through post-MCX cutoff; \
+                 the day stays unverified"
             );
             return;
         }
@@ -1293,7 +1452,16 @@ mod tests {
     fn test_session_window_nanos_reads_the_muhurat_window() {
         let cal = muhurat_calendar();
         let d = |y, m, dd| NaiveDate::from_ymd_opt(y, m, dd).expect("date");
-        assert_eq!(session_window_nanos(&cal, d(2026, 11, 10)), REGULAR);
+        assert_eq!(
+            session_window_nanos(&cal, d(2026, 11, 10)),
+            Some((MARKET_OPEN_IST_NANOS, (23 * 3600 + 55 * 60) * NANOS_PER_SEC)),
+            "winter regular trading day extends through 23:55 IST MCX close"
+        );
+        assert_eq!(
+            session_window_nanos(&cal, d(2026, 6, 15)),
+            Some((MARKET_OPEN_IST_NANOS, (23 * 3600 + 30 * 60) * NANOS_PER_SEC)),
+            "summer regular trading day extends through 23:30 IST MCX close"
+        );
         assert_eq!(
             session_window_nanos(&cal, d(2026, 11, 8)),
             Some((
@@ -1542,15 +1710,24 @@ mod tests {
         assert!(u64::from(TICK_CONSERVATION_RECHECK_UNTIL_SECS_OF_DAY_IST) + longest < 86_400);
     }
 
-    /// The evening WAL restart waits for today's count, but only until 16:40.
+    /// The evening WAL restart waits for today's count during post-NSE/Muhurat
+    /// (< 16:40), post-MCX summer evening (>= 23:30), and winter cross-midnight
+    /// (< 00:30), and releases past those cutoffs.
     #[test]
     fn test_recheck_settled_holds_the_restart_only_while_pending_and_before_1640() {
         let end = 16 * 3_600 + 40 * 60;
         assert!(!recheck_settled_with(true, 15 * 3_600 + 50 * 60));
         assert!(!recheck_settled_with(true, end - 1));
         assert!(recheck_settled_with(true, end));
+        // Summer post-MCX evening holds while pending.
+        assert!(!recheck_settled_with(true, 23 * 3_600 + 39 * 60));
+        // Winter post-MCX cross-midnight holds until 00:30, releases at 00:30 and 02:00.
+        assert!(!recheck_settled_with(true, 4 * 60));
+        assert!(!recheck_settled_with(true, 29 * 60 + 59));
+        assert!(recheck_settled_with(true, 30 * 60));
         assert!(recheck_settled_with(true, 2 * 3_600), "after midnight");
         assert!(recheck_settled_with(false, 16 * 3_600));
+        assert!(recheck_settled_with(false, 4 * 60));
     }
 
     #[test]

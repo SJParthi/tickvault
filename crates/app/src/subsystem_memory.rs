@@ -375,7 +375,8 @@ impl SubsystemMemorySampler {
         loop {
             interval.tick().await;
             let now_unix_secs = unix_now_secs_f64();
-            let active = tickvault_common::market_hours::is_within_market_hours_ist();
+            let active = tickvault_common::market_hours::is_trading_session_now()
+                || tickvault_common::market_hours::is_mcx_session_now();
             self.sample_once(now_unix_secs, active);
         }
     }

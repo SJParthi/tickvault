@@ -72,6 +72,17 @@ pub const SILENCE_SWEEP_OVERRUN_COUNTER: &str = "tv_silence_sweep_overrun_total"
 /// [`SilencePager`].
 pub(super) const SILENCE_PAGE_COOLDOWN_SECS: u64 = 1_800;
 
+/// Non-blocking reconcile handshake state held by a pending [`SilenceSweep`]
+/// so the `SCHED_FIFO` frame-drain thread NEVER blocks on a `SCHED_OTHER`
+/// thread holding the reconcile mutex (Wave 48 H1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReconcileState {
+    Disabled,
+    NeedsBegin(Instant),
+    Active,
+    NeedsFinish,
+}
+
 /// One silence sweep part-way through the detector's slots. Everything the
 /// finish reads is frozen at the begin, so the finish judges the begin
 /// instant however many steps later it runs.
@@ -85,8 +96,8 @@ struct SilenceSweep {
     /// Frozen IST calendar date for segment-aware session end checks
     /// (`segment_session_end_secs_ist`, Wave 47 RT1-#6).
     date_ist: chrono::NaiveDate,
-    /// Whether this sweep holds a chunked reconcile pass.
-    reconcile: bool,
+    /// Non-blocking state of this sweep's chunked reconcile pass.
+    reconcile: ReconcileState,
     /// IST seconds of day for the page's session gate.
     gate_secs: u64,
     /// Today is a trading day (or the calendar is absent: fail open).
@@ -262,9 +273,68 @@ fn quiet_cap_millis(gate_secs: u64, trading_day: bool, special: Option<(u32, u32
     Some(gate_secs.saturating_sub(open).saturating_mul(1_000))
 }
 
+/// How far back quiet time may count for `ExchangeSegment::McxComm` at
+/// `gate_secs` (IST seconds of the day): when a Muhurat or special session
+/// window (`special`) is in force, caps to that special window's open instead
+/// of regular `09:00` MCX open; otherwise caps to `MCX_OPEN_SECS_OF_DAY_IST`
+/// across regular MCX trading hours `[09:00, 23:30/23:55)` (Wave 48 H1).
+/// Pure, O(1).
+#[must_use]
+pub fn mcx_quiet_cap_millis(
+    gate_secs: u64,
+    date_ist: chrono::NaiveDate,
+    trading_day: bool,
+    special: Option<(u32, u32)>,
+) -> Option<u64> {
+    if let Some((from, to)) = special {
+        return (u64::from(from)..u64::from(to))
+            .contains(&gate_secs)
+            .then(|| {
+                gate_secs
+                    .saturating_sub(u64::from(from))
+                    .saturating_mul(1_000)
+            });
+    }
+    segment_silence_monitoring_due(
+        tickvault_common::types::ExchangeSegment::McxComm,
+        gate_secs,
+        date_ist,
+        trading_day,
+        false,
+    )
+    .then(|| {
+        gate_secs
+            .saturating_sub(u64::from(
+                tickvault_common::constants::MCX_OPEN_SECS_OF_DAY_IST,
+            ))
+            .saturating_mul(1_000)
+    })
+}
+
+/// Attempts non-blocking start of a chunked reconcile pass; clears a stale pass
+/// left by an earlier owner without ever blocking the `SCHED_FIFO` drain thread.
+fn try_start_reconcile(
+    book: &crate::subscribe_reconcile::SubscribeReconcile,
+    reconcile_now: Instant,
+) -> ReconcileState {
+    match book.try_begin_chunked_at(reconcile_now) {
+        Some(true) => ReconcileState::Active,
+        Some(false) => {
+            if book.try_abandon_chunked() && book.try_begin_chunked_at(reconcile_now) == Some(true)
+            {
+                ReconcileState::Active
+            } else {
+                ReconcileState::NeedsBegin(reconcile_now)
+            }
+        }
+        None => ReconcileState::NeedsBegin(reconcile_now),
+    }
+}
+
 impl LiveIngest {
     /// Starts a silence sweep at `now_millis` (the 30 s timer arm). **O(1)**
-    /// plus O(sockets) to open the chunked reconcile pass; no allocation.
+    /// plus non-blocking O(sockets) to open the chunked reconcile pass; no
+    /// allocation.
     ///
     /// If the previous sweep is still pending (the drain had too little idle
     /// time for a whole period), the overrun is counted on
@@ -273,7 +343,7 @@ impl LiveIngest {
     /// high slots permanently under sustained load), and advances at most ONE
     /// bounded `step_slots` chunk (~10–22 µs) so every slot makes guaranteed
     /// forward progress without an O(tracked) stall. An empty detector finishes
-    /// at once.
+    /// at once unless the reconcile mutex is contended.
     #[must_use]
     pub fn begin_silence_sweep(&mut self, now_millis: u64) -> Option<SilenceDone> {
         if !self.silence_sweep.quiet_published {
@@ -311,23 +381,18 @@ impl LiveIngest {
             // reaches finish even with zero idle time, without stalling the
             // drain at peak traffic.
             self.record_overrun_silence_sweep(&pending);
-            if self.scan_silence_sweep_slots(&mut pending, self.silence_sweep.step_slots) {
-                return Some(self.finish_silence_sweep(&pending));
+            if self.scan_silence_sweep_slots(&mut pending, self.silence_sweep.step_slots)
+                && let Some(done) = self.finish_silence_sweep(&mut pending)
+            {
+                return Some(done);
             }
             self.silence_sweep.pending = Some(pending);
             return None;
         }
         let end = u32::try_from(self.tracked_instruments()).unwrap_or(u32::MAX);
         let reconcile = match self.subscribe_reconcile.as_ref() {
-            // A pass left pending by an earlier owner (a drain that died
-            // mid-sweep) is dropped, never finished: its partial counts
-            // would plan rounds from half a sweep.
-            Some(book) if !book.begin_chunked_at(reconcile_now) => {
-                book.abandon_chunked();
-                book.begin_chunked_at(reconcile_now)
-            }
-            Some(_) => true,
-            None => false,
+            Some(book) => try_start_reconcile(book, reconcile_now),
+            None => ReconcileState::Disabled,
         };
         let date_ist = tickvault_storage::ltt_correction::ist_day_date(reconcile_clock.1)
             .unwrap_or_else(|| ist_date_from_millis(now_millis));
@@ -338,21 +403,8 @@ impl LiveIngest {
                     u32::try_from(gate_secs).unwrap_or(u32::MAX),
                 )
             });
-        let mcx_quiet_cap_millis = segment_silence_monitoring_due(
-            tickvault_common::types::ExchangeSegment::McxComm,
-            gate_secs,
-            date_ist,
-            page_allowed_today,
-            false,
-        )
-        .then(|| {
-            gate_secs
-                .saturating_sub(u64::from(
-                    tickvault_common::constants::MCX_OPEN_SECS_OF_DAY_IST,
-                ))
-                .saturating_mul(1_000)
-        });
-        let sweep = SilenceSweep {
+        let mcx_cap = mcx_quiet_cap_millis(gate_secs, date_ist, page_allowed_today, special);
+        let mut sweep = SilenceSweep {
             now_millis,
             reconcile_clock,
             date_ist,
@@ -360,7 +412,7 @@ impl LiveIngest {
             gate_secs,
             page_allowed_today,
             quiet_cap_millis: quiet_cap_millis(gate_secs, page_allowed_today, special),
-            mcx_quiet_cap_millis,
+            mcx_quiet_cap_millis: mcx_cap,
             end,
             cursor: 0,
             tally: SilenceTally::default(),
@@ -371,8 +423,13 @@ impl LiveIngest {
             mcx_named: 0,
             mcx_worst: [SilentInstrument::EMPTY; WORST_SILENT_NAMED],
         };
-        if end == 0 {
-            return Some(self.finish_silence_sweep(&sweep));
+        if end == 0 && !matches!(sweep.reconcile, ReconcileState::NeedsBegin(_)) {
+            if sweep.reconcile == ReconcileState::Active {
+                sweep.reconcile = ReconcileState::NeedsFinish;
+            }
+            if let Some(done) = self.finish_silence_sweep(&mut sweep) {
+                return Some(done);
+            }
         }
         self.silence_sweep.pending = Some(sweep);
         None
@@ -380,10 +437,10 @@ impl LiveIngest {
 
     /// One idle step of the pending sweep: at most the step's slots, then,
     /// when it reaches the sweep's end, the finish. Returns the finished
-    /// sweep. **O(step)** per call, one reconcile lock per step, no
-    /// allocation; the call that reaches the end also runs the finish
-    /// (the reconcile finish, O(sockets + candidates), or O(expected) on an
-    /// IST day change; the two gauges; the dead-class verdict).
+    /// sweep. **O(step)** per call, non-blocking `try_lock` per step, no
+    /// allocation; if the reconcile mutex is contended (`WouldBlock`), leaves
+    /// `pending` intact without advancing `cursor` so `SCHED_FIFO` never blocks
+    /// on a `SCHED_OTHER` holder.
     #[must_use]
     pub fn step_silence_sweep(&mut self) -> Option<SilenceDone> {
         let mut sweep = self.silence_sweep.pending.take()?;
@@ -391,16 +448,25 @@ impl LiveIngest {
             self.silence_sweep.pending = Some(sweep);
             return None;
         }
-        Some(self.finish_silence_sweep(&sweep))
+        if let Some(done) = self.finish_silence_sweep(&mut sweep) {
+            return Some(done);
+        }
+        self.silence_sweep.pending = Some(sweep);
+        None
     }
 
-    /// Drops a pending sweep with no page and no gauge (shutdown: the
-    /// process is exiting). Its reconcile pass is dropped too. O(1).
+    /// Drops a pending sweep with no page and no gauge (shutdown or day roll).
+    /// Non-blocking: if the reconcile mutex is contended, the next sweep's
+    /// `try_start_reconcile` abandons the stale pass. O(1).
     pub fn abandon_silence_sweep(&mut self) {
         if self.silence_sweep.pending.take().is_some()
             && let Some(book) = self.subscribe_reconcile.as_ref()
+            && !book.try_abandon_chunked()
         {
-            book.abandon_chunked();
+            tracing::debug!(
+                "silence sweep abandon: reconcile mutex contended; stale pass will be \
+                 abandoned on next sweep start"
+            );
         }
     }
 
@@ -427,13 +493,38 @@ impl LiveIngest {
     }
 
     /// Visits up to `count` slots of `sweep` from its cursor, noting each
-    /// report in the reconcile chunk (one lock for the whole call) and the
-    /// tally. Returns whether the sweep reached its end. O(count).
+    /// report in the reconcile chunk (one non-blocking `try_lock` for the
+    /// whole call) and the tally. Returns whether the sweep reached its end.
+    /// On `WouldBlock`, leaves `cursor` unchanged and returns `false`. O(count).
     fn scan_silence_sweep_slots(&self, sweep: &mut SilenceSweep, count: u32) -> bool {
-        let mut chunk = if sweep.reconcile {
-            self.subscribe_reconcile
-                .as_ref()
-                .and_then(|book| book.chunk())
+        if sweep.reconcile == ReconcileState::NeedsFinish {
+            return true;
+        }
+        if let ReconcileState::NeedsBegin(reconcile_now) = sweep.reconcile {
+            let Some(book) = self.subscribe_reconcile.as_ref() else {
+                sweep.reconcile = ReconcileState::Disabled;
+                return sweep.end == 0;
+            };
+            sweep.reconcile = try_start_reconcile(book, reconcile_now);
+            if matches!(sweep.reconcile, ReconcileState::NeedsBegin(_)) {
+                return false;
+            }
+            if sweep.end == 0 {
+                if sweep.reconcile == ReconcileState::Active {
+                    sweep.reconcile = ReconcileState::NeedsFinish;
+                }
+                return true;
+            }
+        }
+        let mut chunk = if sweep.reconcile == ReconcileState::Active {
+            match self.subscribe_reconcile.as_ref() {
+                Some(book) => match book.try_chunk() {
+                    crate::subscribe_reconcile::TryChunk::Ready(chunk) => Some(chunk),
+                    crate::subscribe_reconcile::TryChunk::NoPending => None,
+                    crate::subscribe_reconcile::TryChunk::WouldBlock => return false,
+                },
+                None => None,
+            }
         } else {
             None
         };
@@ -501,20 +592,35 @@ impl LiveIngest {
         // test's session reset shrinks it): the sweep is over.
         let progressed = next > *cursor;
         *cursor = next;
-        next >= *end || !progressed
+        let reached_end = next >= *end || !progressed;
+        if reached_end && sweep.reconcile == ReconcileState::Active {
+            sweep.reconcile = ReconcileState::NeedsFinish;
+        }
+        reached_end
     }
 
-    /// Ends a sweep: the reconcile finish at the frozen clock, then the
-    /// gauges and the dead-class verdict ([`Self::finish_silence_tally`]).
-    fn finish_silence_sweep(&self, sweep: &SilenceSweep) -> SilenceDone {
-        if sweep.reconcile
-            && let Some(book) = self.subscribe_reconcile.as_ref()
+    /// Ends a sweep: non-blocking reconcile finish at the frozen clock, then
+    /// the gauges and the dead-class verdict ([`Self::finish_silence_tally`]).
+    /// Returns `None` on `WouldBlock` so the caller retries finish on the next
+    /// idle step without blocking `SCHED_FIFO` or double-publishing gauges.
+    fn finish_silence_sweep(&self, sweep: &mut SilenceSweep) -> Option<SilenceDone> {
+        if matches!(
+            sweep.reconcile,
+            ReconcileState::Active | ReconcileState::NeedsFinish
+        ) && let Some(book) = self.subscribe_reconcile.as_ref()
         {
-            let _ = book.finish_chunked_at(sweep.reconcile_clock.0, sweep.reconcile_clock.1);
+            if book
+                .try_finish_chunked_at(sweep.reconcile_clock.0, sweep.reconcile_clock.1)
+                .is_none()
+            {
+                sweep.reconcile = ReconcileState::NeedsFinish;
+                return None;
+            }
+            sweep.reconcile = ReconcileState::Disabled;
         }
         let (silent, never, named) =
             self.finish_silence_tally(&sweep.tally, sweep.now_millis, sweep.page_allowed_today);
-        SilenceDone {
+        Some(SilenceDone {
             silent,
             never,
             named,
@@ -529,7 +635,7 @@ impl LiveIngest {
             mcx_worst: sweep.mcx_worst,
             mcx_tracked: sweep.mcx_tracked,
             date_ist: sweep.date_ist,
-        }
+        })
     }
 
     /// The end of every silence scan, one-go or sliced: the two gauges and
@@ -647,7 +753,7 @@ impl LiveIngest {
 
 /// What [`SilencePager::judge`] did with one finished sweep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PagerAction {
+pub enum PagerAction {
     /// Outside the session or not a trading day: latches cleared.
     OutOfSession,
     /// Nothing pending: the episode (if any) cleared.
@@ -664,7 +770,7 @@ pub(super) enum PagerAction {
 /// per audit Rule 4: the rising edge fires once, the falling edge logs
 /// recovery at info and re-arms.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(super) struct SilencePager {
+pub struct SilencePager {
     /// Consecutive alarm-worthy sweeps.
     silent_scans: u32,
     /// Whether this episode already paged. Re-armed when the count falls below
@@ -679,13 +785,23 @@ pub(super) struct SilencePager {
     /// The most never-ticked instruments already paged or logged. 0 until the
     /// page fires.
     never_high: u64,
+    /// MCX-specific never-ticked latch, tracked independently of the
+    /// `09:15`/`15:30` `in_mcx_only_window` flip and reset only on
+    /// `OutOfSession` or IST day roll (Wave 48 H1).
+    mcx_never_reported: bool,
+    /// Highest MCX never-ticked count already paged or logged this session.
+    mcx_never_high: u64,
+    /// IST date of the last in-session sweep; an IST day roll resets all
+    /// per-session latches even if the feed never saw an `OutOfSession` sweep.
+    last_date_ist: Option<chrono::NaiveDate>,
     /// When the last RISK-GAP-03 page fired (unix seconds).
     last_silence_page: Option<u64>,
     /// Sockets already named as delivering nothing; a main-feed one pages.
     deaf: deaf_socket::DeafSockets,
     /// True while judging the MCX-only window (`09:00..09:15` or
     /// `15:30..23:30/23:55 IST`) so transition across the NSE boundary resets
-    /// per-session episode latches cleanly (Wave 47 RT1-#6).
+    /// went-quiet episode counters without wiping per-session never-ticked
+    /// latches (Wave 48 H1).
     in_mcx_only_window: bool,
 }
 
@@ -714,10 +830,30 @@ impl SilencePager {
         true
     }
 
+    /// MCX-specific counterpart of [`Self::note_never_ticked_growth`]. O(1).
+    fn note_mcx_never_ticked_growth(&mut self, mcx_never: u64, mcx_tracked: u64) -> bool {
+        if !self.mcx_never_reported || mcx_never <= self.mcx_never_high {
+            return false;
+        }
+        warn!(
+            code = ErrorCode::RiskGapTickGap.code_str(),
+            source = "never_ticked_grew",
+            segment = tickvault_common::types::ExchangeSegment::McxComm.as_str(),
+            never_ticked = mcx_never,
+            already_reported = self.mcx_never_high,
+            tracked = mcx_tracked,
+            "Dhan live feed: more subscribed MCX instruments have produced nothing since today's \
+             never-ticked page. Logged and counted, not paged again; their subscribe may not \
+             have taken"
+        );
+        self.mcx_never_high = mcx_never;
+        true
+    }
+
     /// The page logic that ran at the end of the 30 s timer arm until
     /// 2026-11-24, unchanged in text, codes, fields and order, judged on the
     /// sweep's frozen values. O(named), no allocation.
-    pub(super) fn judge(&mut self, done: &SilenceDone) -> PagerAction {
+    pub fn judge(&mut self, done: &SilenceDone) -> PagerAction {
         let now_millis = done.now_millis;
         // Gauges publish unconditionally — a dashboard reading zero
         // outside market hours is correct, and gating the gauge would
@@ -766,17 +902,38 @@ impl SilencePager {
             self.silence_logged = false;
             self.never_reported = false;
             self.never_high = 0;
+            self.mcx_never_reported = false;
+            self.mcx_never_high = 0;
+            self.last_date_ist = None;
             self.in_mcx_only_window = false;
             self.deaf.pause();
             return PagerAction::OutOfSession;
         }
-        if self.in_mcx_only_window != mcx_only_open {
+        if self.last_date_ist.is_some_and(|d| d != done.date_ist) {
             self.silent_scans = 0;
             self.silence_reported = false;
             self.silence_logged = false;
             self.never_reported = false;
             self.never_high = 0;
+            self.mcx_never_reported = false;
+            self.mcx_never_high = 0;
+            self.in_mcx_only_window = false;
+        }
+        self.last_date_ist = Some(done.date_ist);
+        if self.in_mcx_only_window != mcx_only_open {
+            // Wave 48 H1: reset only the active went-quiet episode counters on
+            // the 09:15 / 15:30 boundary. Never wipe `never_reported` or
+            // `mcx_never_reported` here, or far-OTM MCX contracts already
+            // reported during NSE hours trigger a guaranteed false RISK-GAP-03
+            // page at 15:31 IST every day.
+            self.silent_scans = 0;
+            self.silence_reported = false;
+            self.silence_logged = false;
             self.in_mcx_only_window = mcx_only_open;
+        }
+        if !mcx_only_open && self.never_reported && done.mcx_never > 0 {
+            self.mcx_never_reported = true;
+            self.mcx_never_high = self.mcx_never_high.max(done.mcx_never);
         }
         let (silent, never, named, worst_silent, tracked_now) = if mcx_only_open {
             (
@@ -795,7 +952,19 @@ impl SilencePager {
                 done.tracked,
             )
         };
-        self.note_never_ticked_growth(never, tracked_now);
+        if mcx_only_open {
+            self.note_mcx_never_ticked_growth(never, tracked_now);
+        } else {
+            self.note_never_ticked_growth(never, tracked_now);
+            if !self.never_reported && self.mcx_never_reported {
+                self.note_mcx_never_ticked_growth(done.mcx_never, done.mcx_tracked);
+            }
+        }
+        let effective_never_reported = if mcx_only_open {
+            self.mcx_never_reported
+        } else {
+            self.never_reported || (self.mcx_never_reported && done.never <= done.mcx_never)
+        };
         let halted = crate::market_halt::silence_checks_paused();
         // `DeafSockets` watches every MainFeed/Depth20 socket without segment
         // filtering, so pause it during MCX-only hours when NSE sockets are
@@ -806,7 +975,7 @@ impl SilencePager {
         } else {
             self.deaf.observe(now_millis);
         }
-        if !silence_scan_pending(silent, never, self.never_reported) {
+        if !silence_scan_pending(silent, never, effective_never_reported) {
             if self.silence_reported {
                 info!(
                     silent,
@@ -904,7 +1073,7 @@ impl SilencePager {
         // §2.19 (2026-11-11): below the floor the episode is logged, not paged.
         // US1-D: the tracked count frozen when the sweep began (its `end`, or
         // `mcx_tracked` in MCX-only hours).
-        let pages = silence_warrants_page(silent, never, self.never_reported, tracked_now);
+        let pages = silence_warrants_page(silent, never, effective_never_reported, tracked_now);
         let silence_reported = self.silence_reported;
         if !pages && self.silence_logged {
             // Already said, nothing to page. The confirming count starts over,
@@ -945,8 +1114,17 @@ impl SilencePager {
         if silent_scans >= SILENCE_SCANS_BEFORE_ALERT && !silence_reported && !cooling && pages {
             self.silence_reported = true;
             if never > 0 {
-                self.never_reported = true;
-                self.never_high = self.never_high.max(never);
+                if mcx_only_open {
+                    self.mcx_never_reported = true;
+                    self.mcx_never_high = self.mcx_never_high.max(never);
+                } else {
+                    self.never_reported = true;
+                    self.never_high = self.never_high.max(never);
+                    if done.mcx_never > 0 {
+                        self.mcx_never_reported = true;
+                        self.mcx_never_high = self.mcx_never_high.max(done.mcx_never);
+                    }
+                }
             }
             self.last_silence_page = Some(now_secs);
             error!(

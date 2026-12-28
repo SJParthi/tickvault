@@ -259,7 +259,7 @@ fn the_watchdog_reads_the_hold_before_each_scheduled_stop() {
         let body = &body[..end];
         let hold = position(
             body,
-            "read_drain_hold(ssm, &env.drain_hold_param, now)",
+            "read_drain_hold_with_earliest(ssm, &env.drain_hold_param, now, earliest)",
             mode,
         );
         let stop = position(body, "try_self_stop(ec2, &env.instance_id)", mode);

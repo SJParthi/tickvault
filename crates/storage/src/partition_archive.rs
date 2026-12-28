@@ -6314,17 +6314,20 @@ mod stub_integration_tests {
         );
     }
 
-    // Regression: 2026-11-09 — PR AA review finding 12. At 18:30 the 15:00
-    // depth hours (and any 15:00 hour on the worklist) were counted as copy
-    // work although depth rows stop at 15:44 and no ack can pass 16:00 before
-    // tomorrow's session; the tick-sink hour and every earlier hour stay.
+    // Regression: 2026-11-09 — PR AA review finding 12 (updated Wave 48 / RT2 #1
+    // for Choice B MCX): on summer 2026-10-01 depth rows stop at 23:34 IST
+    // (already graced by MCX_ARRIVAL_GRACE_SECS) and on winter 2026-11-09 at
+    // 23:59 IST, so at 02:30 IST (`before_open`, inside the 5h pending window
+    // for T22/T23 when `hours = 4`) the `{D}T23` depth hours cannot clear
+    // before tomorrow's 09:00 open, while tick_quotes T23, `{D}T22`, and
+    // prior-day T23 stay copyable.
     #[test]
     fn test_retain_copyable_tonight_and_add_pending_hour_sizes_leave_out_a_depth_hour_that_cannot_clear_tonight()
      {
-        let now = chrono::NaiveDate::from_ymd_opt(2026, 11, 9)
-            .and_then(|d| d.and_hms_opt(18, 30, 0))
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 10, 2)
+            .and_then(|d| d.and_hms_opt(2, 30, 0))
             .expect("now");
-        let rows: Vec<(String, u64)> = [("2026-11-09T14", 14_u64), ("2026-11-09T15", 15)]
+        let rows: Vec<(String, u64)> = [("2026-10-01T22", 22_u64), ("2026-10-01T23", 23)]
             .into_iter()
             .map(|(n, b)| (n.to_string(), b))
             .collect();
@@ -6332,48 +6335,80 @@ mod stub_integration_tests {
         for table in ["market_depth", "market_depth_book", "tick_quotes"] {
             add_pending_hour_sizes(table, 4, &rows, now, |_| true, &mut sizes);
         }
-        // A worklist entry of the same hour (listed, not yet reached).
-        sizes.insert(("market_depth", "2026-11-08T15".to_string()), 7);
+        // A prior-day worklist entry of the same hour stays copyable.
+        sizes.insert(("market_depth", "2026-09-30T23".to_string()), 7);
         let before = sizes.clone();
-        retain_copyable_tonight(&mut sizes, now, false, None, true);
+        retain_copyable_tonight(&mut sizes, now, false, Some(false), true);
         let mut got: Vec<(&str, &str)> = sizes.keys().map(|(t, p)| (*t, p.as_str())).collect();
         got.sort_unstable();
         assert_eq!(
             got,
             vec![
-                ("market_depth", "2026-11-08T15"),
-                ("market_depth", "2026-11-09T14"),
-                ("market_depth_book", "2026-11-09T14"),
-                ("tick_quotes", "2026-11-09T14"),
-                ("tick_quotes", "2026-11-09T15"),
+                ("market_depth", "2026-09-30T23"),
+                ("market_depth", "2026-10-01T22"),
+                ("market_depth_book", "2026-10-01T22"),
+                ("tick_quotes", "2026-10-01T22"),
+                ("tick_quotes", "2026-10-01T23"),
             ]
         );
-        // An untrusted clock or a Muhurat evening keeps everything.
+        // An untrusted clock keeps everything.
         let mut untrusted = before.clone();
-        retain_copyable_tonight(&mut untrusted, now, false, None, false);
+        retain_copyable_tonight(&mut untrusted, now, false, Some(false), false);
         assert_eq!(untrusted, before);
+        // On a summer Choice B day, Muhurat (19:34) does not exceed MCX (23:34),
+        // so T23 remains un-clearable while earlier hours stay copyable.
         let mut muhurat = before.clone();
-        retain_copyable_tonight(&mut muhurat, now, true, None, true);
-        assert_eq!(muhurat, before);
+        retain_copyable_tonight(&mut muhurat, now, true, Some(true), true);
+        assert_eq!(muhurat, sizes);
+
+        // RT2 #1: On a winter night (2026-11-10 02:30 IST -> session 2026-11-09,
+        // graced end 23:59 IST), T23 depth hours MUST ALSO be excluded so drain_hold
+        // never wedges, while T22 stays copyable.
+        let winter_now = chrono::NaiveDate::from_ymd_opt(2026, 11, 10)
+            .and_then(|d| d.and_hms_opt(2, 30, 0))
+            .expect("winter_now");
+        let winter_rows: Vec<(String, u64)> = [("2026-11-09T22", 22_u64), ("2026-11-09T23", 23)]
+            .into_iter()
+            .map(|(n, b)| (n.to_string(), b))
+            .collect();
+        let mut winter_sizes = std::collections::HashMap::new();
+        for table in ["market_depth", "market_depth_book", "tick_quotes"] {
+            add_pending_hour_sizes(
+                table,
+                4,
+                &winter_rows,
+                winter_now,
+                |_| true,
+                &mut winter_sizes,
+            );
+        }
+        retain_copyable_tonight(&mut winter_sizes, winter_now, false, Some(false), true);
+        let mut winter_got: Vec<(&str, &str)> =
+            winter_sizes.keys().map(|(t, p)| (*t, p.as_str())).collect();
+        winter_got.sort_unstable();
+        assert_eq!(
+            winter_got,
+            vec![
+                ("market_depth", "2026-11-09T22"),
+                ("market_depth_book", "2026-11-09T22"),
+                ("tick_quotes", "2026-11-09T22"),
+                ("tick_quotes", "2026-11-09T23"),
+            ]
+        );
     }
 
-    // Regression: 2026-11-09 — PR AA review finding 12, through a whole
-    // pass. The quiesce lock is busy (a replay intent), so the pass reaches
-    // no partition; the depth hour no ack can clear before the next session
-    // is not reported as copy work, the earlier one still is.
-    //
-    // Review of finding 12 (2026-11-09): the test named its partitions from
-    // the wall clock and the pass read the clock again, so it could fail at
-    // 09:00 or midnight IST, and between 09:00 and 16:00 its "stuck" hour had
-    // not ended and passed with the fix removed. The pass now takes one
-    // injected instant (18:30 IST), so the outcome is the same at any hour.
+    // Regression: 2026-11-09 — PR AA review finding 12 (updated Wave 48 for
+    // Choice B MCX), through a whole pass. The quiesce lock is busy (a replay
+    // intent), so the pass reaches no partition; the depth hour no ack can
+    // clear before the next session (summer 2026-10-01T23 at 2026-10-02 04:30)
+    // is not reported as copy work, while the earlier day's hour still is.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_stub_busy_pass_leaves_out_a_depth_hour_that_cannot_clear_tonight() {
         use snapshot_gate::InFlightVerdict;
-        let now = chrono::NaiveDate::from_ymd_opt(2026, 11, 9)
-            .and_then(|d| d.and_hms_opt(18, 30, 0))
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 10, 2)
+            .and_then(|d| d.and_hms_opt(4, 30, 0))
             .expect("now");
-        let (stuck, earlier) = ("2026-11-09T15", "2026-11-08T15");
+        let (stuck, earlier) = ("2026-10-01T23", "2026-09-30T23");
         let backlog = |muhurat_active: bool| {
             let stuck_excluded = snapshot_gate::depth_hour_cannot_clear_tonight(
                 crate::depth_persistence::MARKET_DEPTH_TABLE,
@@ -6392,7 +6427,7 @@ mod stub_integration_tests {
         assert_eq!(
             backlog(false),
             STUB_PARTITION_BYTES,
-            "the 15:00 hour is stuck"
+            "the summer 23:00 hour is stuck"
         );
         let responder = qdb_responder_listing(
             crate::depth_persistence::MARKET_DEPTH_TABLE,
@@ -6417,8 +6452,7 @@ mod stub_integration_tests {
         let summary = archiver.run_archive_pass().await;
         assert_eq!(summary.dropped, 0, "{summary:?}");
         assert!(summary.held_quiesce_busy > 0, "{summary:?}");
-        // The process Muhurat flag is read by the pass; on its usual `false`
-        // only the earlier hour is copy work tonight.
+        // Only the earlier hour is copy work tonight.
         assert_eq!(
             summary.archive_backlog_bytes,
             Some(backlog(tickvault_common::muhurat::current())),

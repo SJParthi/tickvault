@@ -11,7 +11,7 @@ use tickvault_storage::ws_frame_spill::SPILL_CHANNEL_CAPACITY;
 
 use super::{
     ExporterReadings, Light, NOT_REPORTED, SECS_PER_DAY, SECS_PER_MINUTE, Section, Tile, add,
-    as_count, group_digits, human_secs, in_continuous_trading, label_value, max_into,
+    as_count, group_digits, human_secs, in_any_live_session, label_value, max_into,
     unavailable_tile,
 };
 
@@ -31,6 +31,10 @@ const STOCKS_WITH_OPTIONS_METRIC: &str = "tv_dhan_contract_stock_option_underlyi
 const LEFT_OUT_FOR_ROOM_METRIC: &str = "tv_dhan_contracts_left_out_for_room";
 const INDEX_FUTURES_METRIC: &str = "tv_dhan_contract_index_futures";
 const STOCK_FUTURES_METRIC: &str = "tv_dhan_contract_stock_futures";
+const COMMODITY_FUTURES_METRIC: &str = "tv_dhan_contract_commodity_futures";
+const COMMODITY_OPTIONS_METRIC: &str = "tv_dhan_contract_commodity_options";
+const MCX_UNDERLYINGS_WITHOUT_FUTCOM_METRIC: &str =
+    "tv_dhan_contract_mcx_underlyings_without_futcom";
 
 /// A good disk sync this recent reads green: the log syncs about once a
 /// second while messages arrive.
@@ -63,6 +67,9 @@ pub(crate) struct PipelineReadings {
     left_out_for_room: Option<f64>,
     index_futures: Option<f64>,
     stock_futures: Option<f64>,
+    commodity_futures: Option<f64>,
+    commodity_options: Option<f64>,
+    mcx_without_futcom: Option<f64>,
 }
 
 impl PipelineReadings {
@@ -89,6 +96,9 @@ impl PipelineReadings {
             LEFT_OUT_FOR_ROOM_METRIC => max_into(&mut self.left_out_for_room, value),
             INDEX_FUTURES_METRIC => max_into(&mut self.index_futures, value),
             STOCK_FUTURES_METRIC => max_into(&mut self.stock_futures, value),
+            COMMODITY_FUTURES_METRIC => max_into(&mut self.commodity_futures, value),
+            COMMODITY_OPTIONS_METRIC => max_into(&mut self.commodity_options, value),
+            MCX_UNDERLYINGS_WITHOUT_FUTCOM_METRIC => max_into(&mut self.mcx_without_futcom, value),
             _ => {}
         }
     }
@@ -225,11 +235,11 @@ pub(super) fn candle_saver_section(
     market_open: bool,
 ) -> Section {
     const SAVED: &str = "Candles saved in the last minute";
-    // Two full minutes into trading, so the first bars have had time to close
-    // and be saved.
+    // Two full minutes into live trading (NSE/BSE or MCX), so the first bars
+    // have had time to close and be saved.
     let must_be_saving = market_open
-        && in_continuous_trading(ist_now)
-        && in_continuous_trading(ist_now - 2 * SECS_PER_MINUTE);
+        && in_any_live_session(ist_now)
+        && in_any_live_session(ist_now - 2 * SECS_PER_MINUTE);
     let saved = match exporter.map(|e| e.pipeline.candles_last_minute) {
         None => unavailable_tile(SAVED),
         Some(None) => Tile::new(SAVED, NOT_REPORTED, Light::Grey),
@@ -272,25 +282,29 @@ pub(super) fn options_section(exporter: Option<&ExporterReadings>, ist_now: i64)
                 let missing = as_count(missing);
                 let no_price = p.stocks_without_price.map(as_count);
                 let left_out = p.left_out_for_room.map(as_count);
-                let light = match (missing, no_price, left_out) {
-                    (0, Some(0), Some(0)) => Light::Green,
+                let mcx_no_fut = p.mcx_without_futcom.map(as_count);
+                let light = match (missing, no_price, left_out, mcx_no_fut) {
+                    (0, Some(0), Some(0), None | Some(0)) => Light::Green,
                     // Nothing known to be wrong, but not everything is known.
-                    (0, None | Some(0), None | Some(0)) => Light::Grey,
+                    (0, None | Some(0), None | Some(0), None | Some(0)) => Light::Grey,
                     _ if ist_now.rem_euclid(SECS_PER_DAY) >= OPTIONS_RED_FROM_SECS_OF_DAY_IST => {
                         Light::Red
                     }
                     _ => Light::Amber,
                 };
-                let value = match (missing, no_price, left_out, p.contracts_wanted) {
+                let value = match (missing, no_price, left_out, mcx_no_fut, p.contracts_wanted) {
                     // "All wanted" would hide what was never on the list.
                     (0, Some(n @ 1..), ..) => {
                         format!("{} stocks have no options", group_digits(n))
                     }
-                    (0, _, Some(n @ 1..), _) => {
+                    (0, _, Some(n @ 1..), ..) => {
                         format!("{} left out, no room", group_digits(n))
                     }
-                    (_, _, _, None) => format!("{} missing", group_digits(missing)),
-                    (_, _, _, Some(wanted)) => {
+                    (0, _, _, Some(n @ 1..), _) => {
+                        format!("{} MCX without futcom", group_digits(n))
+                    }
+                    (_, _, _, _, None) => format!("{} missing", group_digits(missing)),
+                    (_, _, _, _, Some(wanted)) => {
                         let wanted = as_count(wanted);
                         format!(
                             "{} of {} wanted",
@@ -314,8 +328,23 @@ pub(super) fn options_section(exporter: Option<&ExporterReadings>, ist_now: i64)
                 } else {
                     String::new()
                 };
+                let mcx = if p.commodity_futures.is_some()
+                    || p.commodity_options.is_some()
+                    || p.mcx_without_futcom.is_some()
+                {
+                    let without_fut = mcx_no_fut.filter(|n| *n > 0).map_or_else(String::new, |n| {
+                        format!(" ({} without futcom)", group_digits(n))
+                    });
+                    format!(
+                        " · mcx {} fut / {} opt{without_fut}",
+                        figure(p.commodity_futures),
+                        figure(p.commodity_options),
+                    )
+                } else {
+                    String::new()
+                };
                 Tile::new(LABEL, value, light).with_detail(format!(
-                    "missing {} · stocks with no price {} of {}{no_room}{futures}",
+                    "missing {} · stocks with no price {} of {}{no_room}{futures}{mcx}",
                     group_digits(missing),
                     figure(p.stocks_without_price),
                     figure(p.stocks_with_options),
@@ -453,12 +482,59 @@ tv_dhan_feed_abandoned_bytes_total 8000
         let readings = parse_metrics_text(text);
         let light = |ist, open| candle_saver_section(Some(&readings), ist, open).tiles[0].status;
         assert_eq!(light(IST_0930_25, true), Light::Red);
-        // 09:16:25: the first bars may not be saved yet.
-        assert_eq!(light(IST_0930_25 - 840, true), Light::Grey);
+        // 09:01:25: within 2 minutes of MCX 09:00 open, first bars may not be saved yet.
+        assert_eq!(light(IST_0930_25 - 29 * 60, true), Light::Grey);
+        // 19:00:25 IST (evening MCX live session): 0 saved candles must be Red, never Grey.
+        assert_eq!(light(IST_0930_25 + 9 * 3_600 + 30 * 60, true), Light::Red);
+        // 23:31:25 IST on US-DST summer day 2026-10-30 (after 23:30 MCX close): Grey.
+        assert_eq!(light(IST_0930_25 + 14 * 3_600 + 60, true), Light::Grey);
         assert_eq!(light(IST_0930_25, false), Light::Grey);
         let waiting = &candle_saver_section(Some(&readings), IST_0930_25, true).tiles[1];
         assert_eq!(waiting.status, Light::Amber);
         assert_eq!(waiting.value, "60,000");
+    }
+
+    #[test]
+    fn test_wave48_options_section_parses_and_renders_mcx_universe_gauges() {
+        // Healthy MCX universe gauges: tile stays green and renders fut/opt counts.
+        let healthy_mcx = format!(
+            "{HEALTHY}\
+tv_dhan_contract_commodity_futures 20\n\
+tv_dhan_contract_commodity_options 10\n\
+tv_dhan_contract_mcx_underlyings_without_futcom 0\n"
+        );
+        let ok = options_section(Some(&parse_metrics_text(&healthy_mcx)), IST_0930_25)
+            .tiles
+            .remove(0);
+        assert_eq!(ok.status, Light::Green);
+        assert_eq!(ok.value, "23,192 of 23,192 wanted");
+        assert_eq!(
+            ok.detail,
+            "missing 0 · stocks with no price 0 of 208 · mcx 20 fut / 10 opt"
+        );
+
+        // Missing MCX futcom underlyings: Amber before 09:30, Red from 09:30, honest value/detail.
+        let missing_futcom = format!(
+            "{HEALTHY}\
+tv_dhan_contract_commodity_futures 18\n\
+tv_dhan_contract_commodity_options 8\n\
+tv_dhan_contract_mcx_underlyings_without_futcom 2\n"
+        );
+        let before_0930 =
+            options_section(Some(&parse_metrics_text(&missing_futcom)), IST_0930_25 - 60)
+                .tiles
+                .remove(0);
+        assert_eq!(before_0930.status, Light::Amber);
+        assert_eq!(before_0930.value, "2 MCX without futcom");
+        assert_eq!(
+            before_0930.detail,
+            "missing 0 · stocks with no price 0 of 208 · mcx 18 fut / 8 opt (2 without futcom)"
+        );
+        let at_0930 = options_section(Some(&parse_metrics_text(&missing_futcom)), IST_0930_25)
+            .tiles
+            .remove(0);
+        assert_eq!(at_0930.status, Light::Red);
+        assert_eq!(at_0930.value, "2 MCX without futcom");
     }
 
     #[test]
@@ -599,6 +675,9 @@ tv_dhan_contract_stock_option_underlyings 208
                     LEFT_OUT_FOR_ROOM_METRIC,
                     INDEX_FUTURES_METRIC,
                     STOCK_FUTURES_METRIC,
+                    COMMODITY_FUTURES_METRIC,
+                    COMMODITY_OPTIONS_METRIC,
+                    MCX_UNDERLYINGS_WITHOUT_FUTCOM_METRIC,
                 ][..],
             ),
         ] {

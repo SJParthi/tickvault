@@ -154,15 +154,29 @@ fn save_token_cache_to_path(
     }
 
     // Fsync parent directory so the atomic rename is crash-durable.
-    let parent_dir = match cache_path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => std::path::Path::new("."),
-    };
+    let parent_dir = resolve_parent_dir(cache_path);
     if let Err(err) = sync_parent_dir(parent_dir) {
         debug!(?err, "token cache parent directory fsync returned error");
     }
 
     debug!("token cache saved for fast restart");
+}
+
+/// Resolves the directory to `fsync` after an atomic rename into `path`,
+/// falling back to `"."` when `path` has no directory prefix (bare filename
+/// whose `parent()` is `Some("")` or root whose `parent()` is `None`).
+fn resolve_parent_dir(path: &std::path::Path) -> &std::path::Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    }
+}
+
+/// Combines two Unix `open(2)` flags via bitwise OR.
+#[cfg(unix)]
+#[inline]
+const fn combine_open_flags(a: libc::c_int, b: libc::c_int) -> libc::c_int {
+    a | b
 }
 
 /// Creates the cache parent directory with `0o700` permissions when it does not
@@ -190,7 +204,7 @@ fn sync_parent_dir(parent: &std::path::Path) -> std::io::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(
         &mut options,
-        libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        combine_open_flags(libc::O_NOFOLLOW, libc::O_NONBLOCK),
     );
     let dir = options.open(parent)?;
     dir.sync_all()
@@ -214,7 +228,7 @@ fn create_owner_only(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        options.custom_flags(combine_open_flags(libc::O_NOFOLLOW, libc::O_NONBLOCK));
     }
     let file = options.open(path)?;
     let meta = file.metadata()?;
@@ -228,7 +242,7 @@ fn create_owner_only(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = meta.permissions().mode() & 0o777;
-        if (mode & 0o077) != 0 || mode != 0o600 {
+        if mode != 0o600 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 format!("token cache temp file mode {mode:04o} is not 0600"),
@@ -249,7 +263,7 @@ fn read_token_cache_bounded(cache_path: &std::path::Path) -> Option<Zeroizing<St
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(
         &mut options,
-        libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        combine_open_flags(libc::O_NOFOLLOW, libc::O_NONBLOCK),
     );
     let file = match options.open(cache_path) {
         Ok(f) => f,
@@ -1277,5 +1291,202 @@ mod owner_only_tests {
             "failed Authorization: Bearer ssm_secret_123",
         );
         assert!(!scrubbed.contains("ssm_secret_123"));
+    }
+
+    #[test]
+    fn test_wave48_token_cache_boundary_flags_parent_and_logging_mutant_kills() {
+        use std::sync::{Arc, Mutex};
+
+        use super::{
+            TOKEN_CACHE_MAX_BYTES, TOKEN_CACHE_MAX_BYTES_USIZE, load_token_cache_from_path,
+            read_token_cache_bounded, resolve_parent_dir, save_token_cache_to_path,
+            sync_parent_dir,
+        };
+        use crate::auth::types::TokenState;
+        use secrecy::{ExposeSecret, SecretString};
+        use tickvault_common::trading_calendar::ist_offset;
+
+        // 1. Exact 16 KiB constant check (kills `16 * 1024 -> 16 + 1024`).
+        assert_eq!(TOKEN_CACHE_MAX_BYTES_USIZE, 16_384);
+        assert_eq!(TOKEN_CACHE_MAX_BYTES, 16_384);
+
+        // 2. resolve_parent_dir handles nested, bare filename (Some("")), and root (None)
+        //    (kills `!`, guard->false, guard->true).
+        assert_eq!(
+            resolve_parent_dir(std::path::Path::new("/tmp/nested/tv-token-cache")),
+            std::path::Path::new("/tmp/nested")
+        );
+        assert_eq!(
+            resolve_parent_dir(std::path::Path::new("bare-token-cache")),
+            std::path::Path::new(".")
+        );
+        assert_eq!(
+            resolve_parent_dir(std::path::Path::new("/")),
+            std::path::Path::new(".")
+        );
+
+        let fixture = Fixture::new();
+        let ist = ist_offset();
+        let now_ist = chrono::Utc::now().with_timezone(&ist);
+        let client_id = SecretString::from("test_client_48".to_string());
+
+        // 3. Exact 16,384-byte serialized JSON save + load boundary:
+        //    - kills save_token_cache_to_path `> -> >=`
+        //    - kills read_token_cache_bounded meta.len() `> -> >=` and `> -> ==`
+        //    - kills read_token_cache_bounded raw.len() `> -> >=` and `> -> ==`
+        let probe_path = fixture.0.join("probe-cache");
+        let empty_tok = TokenState::from_cached(
+            SecretString::from(String::new()),
+            now_ist + chrono::Duration::hours(20),
+            now_ist,
+        );
+        save_token_cache_to_path(&probe_path, &empty_tok, &client_id);
+        let overhead = fs::metadata(&probe_path).unwrap().len() as usize;
+        assert!(overhead < TOKEN_CACHE_MAX_BYTES_USIZE);
+
+        let exact_pad = "a".repeat(TOKEN_CACHE_MAX_BYTES_USIZE - overhead);
+        let exact_tok = TokenState::from_cached(
+            SecretString::from(exact_pad.clone()),
+            now_ist + chrono::Duration::hours(20),
+            now_ist,
+        );
+        let exact_path = fixture.0.join("exact-16k-cache");
+        save_token_cache_to_path(&exact_path, &exact_tok, &client_id);
+        assert!(
+            exact_path.exists(),
+            "payload of exactly TOKEN_CACHE_MAX_BYTES (16,384) must be saved"
+        );
+        assert_eq!(
+            fs::metadata(&exact_path).unwrap().len(),
+            TOKEN_CACHE_MAX_BYTES
+        );
+        let exact_loaded = load_token_cache_from_path(&exact_path, &client_id)
+            .expect("cache file of exactly 16,384 bytes must load");
+        assert_eq!(exact_loaded.access_token().expose_secret(), exact_pad);
+        assert!(exact_path.exists(), "valid 16,384-byte cache must remain");
+
+        // 4. 16,385-byte serialized JSON (TOKEN_CACHE_MAX_BYTES + 1) must be skipped on save
+        //    (kills save_token_cache_to_path `> -> ==`).
+        let over_tok = TokenState::from_cached(
+            SecretString::from("a".repeat(TOKEN_CACHE_MAX_BYTES_USIZE - overhead + 1)),
+            now_ist + chrono::Duration::hours(20),
+            now_ist,
+        );
+        let over_path = fixture.0.join("over-16k-cache");
+        save_token_cache_to_path(&over_path, &over_tok, &client_id);
+        assert!(
+            !over_path.exists(),
+            "payload of TOKEN_CACHE_MAX_BYTES + 1 must be skipped by save_token_cache_to_path"
+        );
+
+        // 5. sync_parent_dir + combine_open_flags + create_owner_only O_NONBLOCK checks.
+        assert!(
+            sync_parent_dir(&fixture.0).is_ok(),
+            "sync_parent_dir on an existing directory must succeed"
+        );
+        assert!(
+            sync_parent_dir(&fixture.0.join("nonexistent-dir")).is_err(),
+            "sync_parent_dir on a missing directory must return Err (kills -> Ok(()))"
+        );
+        #[cfg(unix)]
+        {
+            use super::combine_open_flags;
+            use std::os::fd::AsRawFd;
+
+            // Kills `| -> &`, `| -> ^`, and constant-return mutants on combine_open_flags.
+            assert_eq!(
+                combine_open_flags(libc::O_NOFOLLOW, libc::O_NONBLOCK),
+                libc::O_NOFOLLOW | libc::O_NONBLOCK
+            );
+            assert_eq!(
+                combine_open_flags(libc::O_NOFOLLOW, libc::O_NOFOLLOW),
+                libc::O_NOFOLLOW,
+                "bitwise OR on identical flags must stay idempotent (kills | -> ^)"
+            );
+
+            // Symlink parent dir must be rejected by O_NOFOLLOW.
+            let dir_link = fixture.0.join("dir-symlink");
+            std::os::unix::fs::symlink(&fixture.0, &dir_link).unwrap();
+            assert!(
+                sync_parent_dir(&dir_link).is_err(),
+                "sync_parent_dir must reject a symlink directory via O_NOFOLLOW"
+            );
+
+            // Verify create_owner_only passes O_NONBLOCK to the kernel.
+            let fd_path = fixture.0.join("nonblock-check");
+            let created = create_owner_only(&fd_path).unwrap();
+            // SAFETY: `created.as_raw_fd()` is a live open descriptor owned by `created`;
+            // `F_GETFL` takes no extra variadic arguments.
+            let fl = unsafe { libc::fcntl(created.as_raw_fd(), libc::F_GETFL) };
+            assert!(fl >= 0, "fcntl(F_GETFL) must succeed");
+            assert_ne!(
+                fl & libc::O_NONBLOCK,
+                0,
+                "create_owner_only must open the temp file with O_NONBLOCK"
+            );
+        }
+
+        // 6. read_token_cache_bounded NotFound vs non-NotFound log level check
+        //    (kills `err.kind() == ErrorKind::NotFound -> !=`).
+        struct LevelCapture {
+            levels: Arc<Mutex<Vec<tracing::Level>>>,
+        }
+        impl tracing::Subscriber for LevelCapture {
+            fn enabled(&self, _meta: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+            fn event(&self, event: &tracing::Event<'_>) {
+                self.levels.lock().unwrap().push(*event.metadata().level());
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let missing_levels = Arc::new(Mutex::new(Vec::new()));
+        let missing_sub = LevelCapture {
+            levels: Arc::clone(&missing_levels),
+        };
+        tracing::subscriber::with_default(missing_sub, || {
+            assert!(read_token_cache_bounded(&fixture.0.join("absent-cache")).is_none());
+        });
+        {
+            let recorded = missing_levels.lock().unwrap();
+            assert!(
+                recorded.contains(&tracing::Level::DEBUG),
+                "NotFound must log at DEBUG, got {recorded:?}"
+            );
+            assert!(
+                !recorded.contains(&tracing::Level::WARN),
+                "NotFound must not log at WARN, got {recorded:?}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let sym_path = fixture.0.join("log-check-symlink");
+            std::os::unix::fs::symlink(&exact_path, &sym_path).unwrap();
+            let sym_levels = Arc::new(Mutex::new(Vec::new()));
+            let sym_sub = LevelCapture {
+                levels: Arc::clone(&sym_levels),
+            };
+            tracing::subscriber::with_default(sym_sub, || {
+                assert!(read_token_cache_bounded(&sym_path).is_none());
+            });
+            let recorded = sym_levels.lock().unwrap();
+            assert!(
+                recorded.contains(&tracing::Level::WARN),
+                "symlink refusal (non-NotFound) must log at WARN, got {recorded:?}"
+            );
+            assert!(
+                !recorded.contains(&tracing::Level::DEBUG),
+                "symlink refusal must not log at DEBUG, got {recorded:?}"
+            );
+        }
     }
 }

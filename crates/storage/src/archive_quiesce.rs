@@ -92,9 +92,7 @@ use std::time::Duration;
 
 use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use tickvault_common::constants::{
-    TICK_PERSIST_END_SECS_OF_DAY_IST, TICK_PERSIST_START_SECS_OF_DAY_IST,
-};
+use tickvault_common::constants::TICK_PERSIST_START_SECS_OF_DAY_IST;
 
 /// The longest a replay writer waits for an archiver to finish one partition,
 /// outside the capture window. A miss defers the writer's work; nothing is
@@ -503,7 +501,7 @@ fn is_weekend(date: chrono::NaiveDate) -> bool {
 }
 
 /// Pure calendar-aware quiesce wait decision for IST `(date, now_secs_of_day_ist)`
-/// (Wave 44 H5).
+/// (Wave 44 H5, Wave 48 Choice B MCX parity).
 ///
 /// Returns `None` (try-only) when a live capture session is active on `date`
 /// at `now_secs_of_day_ist`, else `Some(WRITER_QUIESCE_WAIT)`:
@@ -512,11 +510,14 @@ fn is_weekend(date: chrono::NaiveDate) -> bool {
 ///   `None`.
 /// - On a day whose special session replaces ordinary hours (`own_session_secs`):
 ///   `Some(WRITER_QUIESCE_WAIT)` outside that special window.
-/// - On a regular trading day: `None` during `[09:00, 15:45)` IST (plus the
-///   default Muhurat window if the date is an unpublished Muhurat day).
+/// - On a regular trading day: `None` during
+///   `[09:00, mcx_persist_end_secs_of_day_ist(date))` IST (`23:34` US-DST
+///   summer / `23:59` winter, plus the default Muhurat window if the date is an
+///   unpublished Muhurat day).
 /// - On a closed NSE holiday or weekend: `Some(WRITER_QUIESCE_WAIT)` unless an
 ///   unpublished Muhurat window applies.
-/// - When `calendar` is `None`: falls back to weekdays in `[09:00, 15:45)` IST.
+/// - When `calendar` is `None`: falls back to weekdays in
+///   `[09:00, mcx_persist_end_secs_of_day_ist(date))` IST.
 ///
 /// Pure, O(1).
 #[must_use]
@@ -530,8 +531,8 @@ pub fn replay_quiesce_wait_on(
         return Some(WRITER_QUIESCE_WAIT);
     }
     let secs = u32::try_from(now_secs_of_day_ist).unwrap_or(0);
-    let in_regular =
-        (TICK_PERSIST_START_SECS_OF_DAY_IST..TICK_PERSIST_END_SECS_OF_DAY_IST).contains(&secs);
+    let regular_end = tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date);
+    let in_regular = (TICK_PERSIST_START_SECS_OF_DAY_IST..regular_end).contains(&secs);
     let in_default_muhurat = (tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
         ..tickvault_common::constants::MUHURAT_PERSIST_END_SECS_OF_DAY_IST)
         .contains(&secs);
@@ -569,8 +570,8 @@ fn replay_quiesce_wait_for_installed_date(
     secs: u32,
     gate_weekend_without_calendar: bool,
 ) -> Option<Duration> {
-    let in_regular =
-        (TICK_PERSIST_START_SECS_OF_DAY_IST..TICK_PERSIST_END_SECS_OF_DAY_IST).contains(&secs);
+    let regular_end = tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(today_ist);
+    let in_regular = (TICK_PERSIST_START_SECS_OF_DAY_IST..regular_end).contains(&secs);
     let in_default_muhurat = (tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
         ..tickvault_common::constants::MUHURAT_PERSIST_END_SECS_OF_DAY_IST)
         .contains(&secs);
@@ -614,7 +615,8 @@ fn replay_quiesce_wait_for_installed_date(
 ///
 /// Derives BOTH the IST calendar date and IST seconds-of-day from `utc_secs`
 /// so midnight IST boundaries never split across two clock reads. In uncovered
-/// years (or without an installed calendar), regular hours apply on weekdays
+/// years (or without an installed calendar), regular hours
+/// (`[09:00, mcx_persist_end_secs_of_day_ist(date))` IST) apply on weekdays
 /// only (Saturday and Sunday return `Some(WRITER_QUIESCE_WAIT)`). O(1).
 #[must_use]
 // WIRING-EXEMPT: single-timestamp counterpart of replay_quiesce_wait for callers holding a UTC timestamp; existing callers pass secs_of_day_ist via replay_quiesce_wait.
@@ -628,8 +630,9 @@ pub fn replay_quiesce_wait_at_unix(utc_secs: i64) -> Option<Duration> {
     let secs = u32::try_from(ist_secs.rem_euclid(day_secs)).unwrap_or(0);
     let Some(today_ist) = chrono::DateTime::from_timestamp(ist_secs, 0).map(|dt| dt.date_naive())
     else {
-        let in_regular =
-            (TICK_PERSIST_START_SECS_OF_DAY_IST..TICK_PERSIST_END_SECS_OF_DAY_IST).contains(&secs);
+        let fallback_end = tickvault_common::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST
+            + tickvault_common::constants::MCX_ARRIVAL_GRACE_SECS;
+        let in_regular = (TICK_PERSIST_START_SECS_OF_DAY_IST..fallback_end).contains(&secs);
         return (!in_regular).then_some(WRITER_QUIESCE_WAIT);
     };
     let ist_day = u32::try_from(ist_secs.div_euclid(day_secs)).ok();
@@ -639,17 +642,18 @@ pub fn replay_quiesce_wait_at_unix(utc_secs: i64) -> Option<Duration> {
 /// How long a replay writer may wait at `now_secs_of_day_ist`: `None` (try
 /// only) inside the active capture window according to the installed trading
 /// calendar (handling Muhurat/special sessions, shortened `own_session_secs`
-/// days, and NSE holidays/weekends; falling back to weekdays `09:00..15:45` IST
-/// in uncovered years, or when no calendar is installed), else
-/// [`WRITER_QUIESCE_WAIT`]. O(1).
+/// days, and NSE holidays/weekends; falling back to
+/// `[09:00, mcx_persist_end_secs_of_day_ist(today_ist))` IST in uncovered years
+/// or when no calendar is installed), else [`WRITER_QUIESCE_WAIT`]. O(1).
 #[must_use]
 pub fn replay_quiesce_wait(now_secs_of_day_ist: u64) -> Option<Duration> {
     if now_secs_of_day_ist >= u64::from(tickvault_common::constants::SECONDS_PER_DAY) {
         return Some(WRITER_QUIESCE_WAIT);
     }
     let secs = u32::try_from(now_secs_of_day_ist).unwrap_or(0);
-    let in_regular =
-        (TICK_PERSIST_START_SECS_OF_DAY_IST..TICK_PERSIST_END_SECS_OF_DAY_IST).contains(&secs);
+    let fallback_end = tickvault_common::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST
+        + tickvault_common::constants::MCX_ARRIVAL_GRACE_SECS;
+    let in_regular = (TICK_PERSIST_START_SECS_OF_DAY_IST..fallback_end).contains(&secs);
     let Some(ist_secs) = chrono::Utc::now()
         .timestamp()
         .checked_add(tickvault_common::constants::IST_UTC_OFFSET_SECONDS_I64)
@@ -687,7 +691,17 @@ mod tests {
     use super::*;
 
     const IN_SESSION: u64 = 10 * 3600;
-    const AFTER_CLOSE: u64 = 16 * 3600;
+    const AFTER_CLOSE: u64 = 23 * 3600 + 59 * 60;
+
+    fn today_ist_mcx_end() -> u64 {
+        let ist_secs = chrono::Utc::now()
+            .timestamp()
+            .saturating_add(tickvault_common::constants::IST_UTC_OFFSET_SECONDS_I64);
+        let today = chrono::DateTime::from_timestamp(ist_secs, 0)
+            .map(|dt| dt.date_naive())
+            .expect("valid today IST");
+        u64::from(tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(today))
+    }
 
     #[test]
     fn test_writer_labels_are_stable_and_distinct() {
@@ -709,15 +723,17 @@ mod tests {
         assert_eq!(sorted.len(), labels.len());
     }
 
-    /// Inside 09:00 to 15:40 IST a replay writer only tries; at and after
-    /// 15:40 and before 09:00 it may wait 60 s. Both edges are checked.
+    /// Inside 09:00 to `mcx_persist_end_secs_of_day_ist(today)` IST a replay
+    /// writer only tries; at and after MCX persist end and before 09:00 it may
+    /// wait 60 s. Both edges are checked.
     #[test]
     fn test_replay_quiesce_wait_is_try_only_in_the_capture_window() {
         let start = u64::from(TICK_PERSIST_START_SECS_OF_DAY_IST);
-        let end = u64::from(TICK_PERSIST_END_SECS_OF_DAY_IST);
+        let end = today_ist_mcx_end();
         assert_eq!(WRITER_QUIESCE_WAIT.as_secs(), 60, "the design names 60 s");
         assert_eq!(replay_quiesce_wait(start), None);
         assert_eq!(replay_quiesce_wait(IN_SESSION), None);
+        assert_eq!(replay_quiesce_wait(16 * 3600), None);
         assert_eq!(replay_quiesce_wait(end - 1), None);
         assert_eq!(replay_quiesce_wait(end), Some(WRITER_QUIESCE_WAIT));
         assert_eq!(replay_quiesce_wait(start - 1), Some(WRITER_QUIESCE_WAIT));
@@ -1084,7 +1100,10 @@ mod tests {
                 .saturating_add(i64::from(secs_ist))
                 .saturating_sub(tickvault_common::constants::IST_UTC_OFFSET_SECONDS_I64)
         };
-        // Uncovered year (2035): Monday holds during [09:00, 15:45), Saturday/Sunday always allow wait.
+        // Uncovered year (2035): winter Monday holds during [09:00, 23:59),
+        // summer Monday holds during [09:00, 23:34), Saturday/Sunday always allow wait.
+        let winter_end = 23 * 3600 + 59 * 60;
+        let summer_end = 23 * 3600 + 34 * 60;
         assert_eq!(
             replay_quiesce_wait_at_unix(utc_for_ist(
                 2035,
@@ -1104,7 +1123,23 @@ mod tests {
             Some(WRITER_QUIESCE_WAIT)
         );
         assert_eq!(
-            replay_quiesce_wait_at_unix(utc_for_ist(2035, 1, 8, TICK_PERSIST_END_SECS_OF_DAY_IST)),
+            replay_quiesce_wait_at_unix(utc_for_ist(2035, 1, 8, 16 * 3600)),
+            None
+        );
+        assert_eq!(
+            replay_quiesce_wait_at_unix(utc_for_ist(2035, 1, 8, winter_end - 1)),
+            None
+        );
+        assert_eq!(
+            replay_quiesce_wait_at_unix(utc_for_ist(2035, 1, 8, winter_end)),
+            Some(WRITER_QUIESCE_WAIT)
+        );
+        assert_eq!(
+            replay_quiesce_wait_at_unix(utc_for_ist(2035, 7, 16, summer_end - 1)),
+            None
+        );
+        assert_eq!(
+            replay_quiesce_wait_at_unix(utc_for_ist(2035, 7, 16, summer_end)),
             Some(WRITER_QUIESCE_WAIT)
         );
         // Saturday and Sunday in uncovered year: NOT regular trading days -> Some(WRITER_QUIESCE_WAIT).
@@ -1124,5 +1159,10 @@ mod tests {
             Some(WRITER_QUIESCE_WAIT)
         );
         assert_eq!(replay_quiesce_wait_on(None, mon, 10 * 3600), None);
+        assert_eq!(replay_quiesce_wait_on(None, mon, 22 * 3600), None);
+        assert_eq!(
+            replay_quiesce_wait_on(None, mon, u64::from(winter_end)),
+            Some(WRITER_QUIESCE_WAIT)
+        );
     }
 }

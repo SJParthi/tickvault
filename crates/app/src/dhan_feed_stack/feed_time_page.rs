@@ -61,7 +61,7 @@ const PERSIST_DEPTH: usize = 4;
 
 /// Which cause fired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Cause {
+pub enum Cause {
     /// Trade times outside the session after the correction.
     PricesOutsideSession,
     /// Frames arriving and no candle sealed for 10 minutes.
@@ -98,6 +98,39 @@ impl Cause {
             Self::FormatReverted => None,
         }
     }
+}
+
+/// Computes `(in_gate_a, in_gate_b)` for `Cause::PricesOutsideSession` (Cause A)
+/// and `Cause::NoCandles` (Cause B) (Wave 48 C1):
+/// - `in_gate_a` stays strictly gated to NSE/Muhurat hours (index ticks only).
+/// - `in_gate_b` stays active through `mcx_close_secs_of_day_ist(date)` when
+///   `mcx_tracked` is true on a regular trading day so evening MCX frame-bursts
+///   with zero sealed candles still trip `Cause::NoCandles`.
+/// Pure, O(1).
+#[must_use]
+pub fn feed_time_gates(
+    date: Option<NaiveDate>,
+    sod: u64,
+    muhurat: Option<(u32, u32)>,
+    page_allowed_today: bool,
+    mcx_tracked: bool,
+) -> (bool, bool) {
+    let in_gate_a = match muhurat {
+        Some((start, end)) => (u64::from(start)..u64::from(end)).contains(&sod),
+        None => page_allowed_today && super::is_within_market_hours_ist(sod),
+    };
+    let in_gate_b = in_gate_a
+        || (muhurat.is_none()
+            && page_allowed_today
+            && mcx_tracked
+            && date.is_some_and(|d| {
+                sod >= u64::from(tickvault_common::constants::MCX_OPEN_SECS_OF_DAY_IST)
+                    && sod
+                        < u64::from(tickvault_common::session_window::mcx_close_secs_of_day_ist(
+                            d,
+                        ))
+            }));
+    (in_gate_a, in_gate_b)
 }
 
 /// The live drain's per-tick and per-frame counts (plain adds, single owner).
@@ -148,7 +181,7 @@ impl FeedTimeTally {
 
 /// The per-day episode: pure, so every rule is testable without a clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct FeedTimeEpisode {
+pub struct FeedTimeEpisode {
     day: i64,
     fired: [bool; 2],
     a_streak: u32,
@@ -158,7 +191,8 @@ pub(super) struct FeedTimeEpisode {
 
 impl FeedTimeEpisode {
     /// A new episode for `day`, with the latches a restart restored.
-    pub(super) const fn new(day: i64, fired: [bool; 2]) -> Self {
+    // TEST-EXEMPT: constructor exercised by all FeedTimeEpisode unit and integration tests.
+    pub const fn new(day: i64, fired: [bool; 2]) -> Self {
         Self {
             day,
             fired,
@@ -168,12 +202,28 @@ impl FeedTimeEpisode {
         }
     }
 
-    /// One 30 s scan. `totals` are cumulative (index ticks, bad index ticks,
-    /// main-feed frames, sealed candles). Returns the causes that fire now.
-    pub(super) fn scan(
+    /// One 30 s scan with a shared gate for both causes.
+    // TEST-EXEMPT: thin wrapper over scan_with_gates exercised by existing feed_time_page unit tests.
+    // WIRING-EXEMPT: convenience single-gate wrapper used by existing unit tests; prod calls scan_with_gates.
+    pub fn scan(
         &mut self,
         day: i64,
         in_gate: bool,
+        restored: [bool; 2],
+        totals: (u64, u64, u64, u64),
+    ) -> [Option<Cause>; 2] {
+        self.scan_with_gates(day, in_gate, in_gate, restored, totals)
+    }
+
+    /// One 30 s scan with independent gates for Cause A (`in_gate_a`, NSE /
+    /// Muhurat hours) and Cause B (`in_gate_b`, extended through MCX close when
+    /// MCX is tracked; Wave 48 C1). `totals` are cumulative (index ticks, bad
+    /// index ticks, main-feed frames, sealed candles).
+    pub fn scan_with_gates(
+        &mut self,
+        day: i64,
+        in_gate_a: bool,
+        in_gate_b: bool,
         restored: [bool; 2],
         totals: (u64, u64, u64, u64),
     ) -> [Option<Cause>; 2] {
@@ -188,29 +238,32 @@ impl FeedTimeEpisode {
             self.last = totals;
             return [None, None];
         }
-        if !in_gate {
+        if !in_gate_a {
             self.a_streak = 0;
-            self.b_streak = 0;
-            return [None, None];
+        } else {
+            let a_bad = d_ticks >= CAUSE_A_MIN_TICKS && d_bad.saturating_mul(2) >= d_ticks;
+            self.a_streak = if a_bad {
+                self.a_streak.saturating_add(1)
+            } else {
+                0
+            };
         }
-        let a_bad = d_ticks >= CAUSE_A_MIN_TICKS && d_bad.saturating_mul(2) >= d_ticks;
-        self.a_streak = if a_bad {
-            self.a_streak.saturating_add(1)
+        if !in_gate_b {
+            self.b_streak = 0;
         } else {
-            0
-        };
-        let b_bad = d_frames > 0 && d_seals == 0;
-        self.b_streak = if b_bad {
-            self.b_streak.saturating_add(1)
-        } else {
-            0
-        };
+            let b_bad = d_frames > 0 && d_seals == 0;
+            self.b_streak = if b_bad {
+                self.b_streak.saturating_add(1)
+            } else {
+                0
+            };
+        }
         let mut out = [None, None];
-        if self.a_streak >= CAUSE_A_SCANS && !self.fired[0] {
+        if in_gate_a && self.a_streak >= CAUSE_A_SCANS && !self.fired[0] {
             self.fired[0] = true;
             out[0] = Some(Cause::PricesOutsideSession);
         }
-        if self.b_streak >= CAUSE_B_SCANS && !self.fired[1] {
+        if in_gate_b && self.b_streak >= CAUSE_B_SCANS && !self.fired[1] {
             self.fired[1] = true;
             out[1] = Some(Cause::NoCandles);
         }
@@ -375,7 +428,8 @@ impl FeedTimePage {
             self.restored = restore_latch(self.safety, day);
         }
         let sod = receipt_ist_secs(now_nanos).rem_euclid(86_400) as u64;
-        let muhurat = ist_day_date(day).and_then(|date| {
+        let date = ist_day_date(day);
+        let muhurat = date.and_then(|date| {
             super::TRADING_CALENDAR
                 .get()
                 // The part in force on a drill day, so its break never counts.
@@ -383,10 +437,14 @@ impl FeedTimePage {
                     c.special_window_in_force(date, u32::try_from(sod).unwrap_or(u32::MAX))
                 })
         });
-        let in_gate = match muhurat {
-            Some((start, end)) => (u64::from(start)..u64::from(end)).contains(&sod),
-            None => super::silence_page_allowed_today() && super::is_within_market_hours_ist(sod),
-        };
+        let mcx_tracked = !super::MCX_FUTCOM_SPOT_IDS.load().is_empty();
+        let (in_gate_a, in_gate_b) = feed_time_gates(
+            date,
+            sod,
+            muhurat,
+            super::silence_page_allowed_today(),
+            mcx_tracked,
+        );
         ingest.feed_time.window = if let Some((start, end)) = muhurat {
             // The PUBLISHED Muhurat session (review fix 2026-11-21: a fixed
             // 18:00-19:30 window misjudged an afternoon session), widened like
@@ -407,9 +465,10 @@ impl FeedTimePage {
             // A market-wide halt: quotes come, no candle does (cause B only).
             self.episode.b_streak = 0;
         }
-        let fired = self.episode.scan(
+        let fired = self.episode.scan_with_gates(
             day,
-            in_gate,
+            in_gate_a,
+            in_gate_b,
             self.restored,
             (t.index_ticks, t.index_bad, t.main_frames, seals),
         );

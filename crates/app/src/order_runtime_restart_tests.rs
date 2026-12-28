@@ -87,12 +87,22 @@ async fn test_begin_hands_over_the_book_and_opens_entries_only_after_the_reset()
         vec![HandbackMsg::Positions(held_positions(&risk))],
         "at 10:00 the entries wait for the check"
     );
+    // On summer 2026-05-21, daily reset defers past MCX persist end (23:35 = 84_900),
+    // so 17:00 (61_200) is still live MCX and waits for the check, while 23:40 (85_200)
+    // is past the daily reset and opens entries.
+    let h_eve = Arc::new(Handback::default());
+    begin(&ctx, &risk, DAY_UTC + 61_200, Some(Arc::clone(&h_eve)));
+    assert_eq!(
+        h_eve.take(),
+        vec![HandbackMsg::Positions(held_positions(&risk))],
+        "at 17:00 MCX is still live so entries wait for the check"
+    );
     let h = Arc::new(Handback::default());
-    begin(&ctx, &risk, DAY_UTC + 61_200, Some(Arc::clone(&h)));
+    begin(&ctx, &risk, DAY_UTC + 85_200, Some(Arc::clone(&h)));
     let got = h.take();
     assert!(
         matches!(&got[1], HandbackMsg::Verdict(v) if v.gate == EntryGate::Open),
-        "at 17:00 nothing is left to trade: {got:?}"
+        "at 23:40 past summer MCX reset nothing is left to trade: {got:?}"
     );
 }
 

@@ -19,13 +19,58 @@ use tickvault_common::option_chain::pcr::DayPoint;
 /// Most points one line holds: one for every minute of a day.
 const MAX_POINTS: usize = 24 * 60;
 
-/// One group: its name, expiry and option segment.
-type GroupKey = (Arc<str>, u32, u8);
+#[inline]
+fn is_gap(p: &DayPoint) -> bool {
+    p.by_open_interest.is_none() && p.by_volume.is_none()
+}
+
+#[inline]
+fn same_opt_f64(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => x.to_bits() == y.to_bits(),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+#[inline]
+fn same_point(a: &DayPoint, b: &DayPoint) -> bool {
+    a.minute_ist_secs == b.minute_ist_secs
+        && same_opt_f64(a.by_open_interest, b.by_open_interest)
+        && same_opt_f64(a.by_volume, b.by_volume)
+}
+
+#[derive(Debug)]
+struct GroupLine {
+    points: Vec<DayPoint>,
+    snapshot: Arc<[DayPoint]>,
+    last_minute: Option<i64>,
+}
+
+impl Default for GroupLine {
+    fn default() -> Self {
+        Self {
+            points: Vec::new(),
+            snapshot: Arc::from([]),
+            last_minute: None,
+        }
+    }
+}
+
+/// Per-expiry lines for one underlying, keyed by `(expiry_ymd, option_segment)`.
+type ExpiryLines = Vec<((u32, u8), GroupLine)>;
 
 /// Every group's points since the start of the day.
+///
+/// Keyed by `Arc<str>` -> small per-expiry list using `ahash::RandomState` so
+/// steady-state lookups borrow `&str` with zero `Arc<str>` refcount churn,
+/// coalesce consecutive quiet `(None, None)` gaps (eliminating the O(minutes²)
+/// full-slice cloning across all 230 quiet NSE groups during the 505 evening
+/// MCX minutes), and return an O(1) `Arc::clone` of the cached `Arc<[DayPoint]>`
+/// snapshot whenever the line is unchanged (Wave 48 H2).
 #[derive(Debug, Default)]
 pub struct DayHistory {
-    lines: HashMap<GroupKey, Vec<DayPoint>>,
+    lines: HashMap<Arc<str>, ExpiryLines, ahash::RandomState>,
 }
 
 impl DayHistory {
@@ -33,29 +78,74 @@ impl DayHistory {
     /// `group.pcr` is filled in; `group.history` is still empty. A minute whose
     /// ratio is not known, or in which the whole group was quiet
     /// (`Pcr::is_quiet_at`), is a point without a number, so the line shows the
-    /// gap and never a flat stretch of old numbers. The same minute again replaces its point; an earlier one (the
-    /// clock was put back) adds nothing.
+    /// gap and never a flat stretch of old numbers. The same minute again
+    /// replaces its point; an earlier one (the clock was put back) adds nothing.
     pub fn note_minute(&mut self, minute_ist_secs: i64, group: &ChainGroup) -> Arc<[DayPoint]> {
-        let key = (
-            Arc::clone(&group.underlying),
-            group.expiry_ymd,
-            group.option_segment,
-        );
-        let line = self.lines.entry(key).or_default();
+        let subkey = (group.expiry_ymd, group.option_segment);
+        let bucket = match self.lines.get_mut(group.underlying.as_ref()) {
+            Some(existing) => existing,
+            None => self.lines.entry(Arc::clone(&group.underlying)).or_default(),
+        };
+        let entry = match bucket.iter_mut().find(|(k, _)| *k == subkey) {
+            Some((_, line)) => line,
+            None => {
+                bucket.push((subkey, GroupLine::default()));
+                // The element was just pushed; index from len - 1 without unwrap.
+                let idx = bucket.len().saturating_sub(1);
+                &mut bucket[idx].1
+            }
+        };
+
         let fresh = !group.pcr.is_quiet_at(minute_ist_secs);
         let point = DayPoint {
             minute_ist_secs,
             by_open_interest: group.pcr.by_open_interest().filter(|_| fresh),
             by_volume: group.pcr.by_volume().filter(|_| fresh),
         };
-        let last = line.last().map(|p| p.minute_ist_secs);
-        if last == Some(minute_ist_secs) {
-            line.pop();
+
+        // Clock went backwards: O(1) cached snapshot, zero allocation.
+        if entry.last_minute.is_some_and(|at| minute_ist_secs < at) {
+            return Arc::clone(&entry.snapshot);
         }
-        if last.is_none_or(|at| at <= minute_ist_secs) && line.len() < MAX_POINTS {
-            line.push(point);
+
+        let same_minute = entry.last_minute == Some(minute_ist_secs);
+        let mut popped = false;
+        if same_minute {
+            if entry.points.last().is_some_and(|p| same_point(p, &point)) {
+                return Arc::clone(&entry.snapshot);
+            }
+            if entry
+                .points
+                .last()
+                .is_some_and(|p| p.minute_ist_secs == minute_ist_secs)
+            {
+                entry.points.pop();
+                popped = true;
+            }
         }
-        Arc::from(line.as_slice())
+        entry.last_minute = Some(minute_ist_secs);
+
+        // Coalesce consecutive quiet `(None, None)` gap minutes: `day_line`
+        // treats any run of `None` entries identically to a single gap, so
+        // quiet NSE groups during evening MCX hours reuse their cached
+        // `Arc<[DayPoint]>` in O(1) with zero allocation or copying.
+        if is_gap(&point) && entry.points.last().is_some_and(is_gap) {
+            if popped {
+                entry.snapshot = Arc::from(entry.points.as_slice());
+            }
+            return Arc::clone(&entry.snapshot);
+        }
+
+        if entry.points.len() >= MAX_POINTS {
+            if popped {
+                entry.snapshot = Arc::from(entry.points.as_slice());
+            }
+            return Arc::clone(&entry.snapshot);
+        }
+
+        entry.points.push(point);
+        entry.snapshot = Arc::from(entry.points.as_slice());
+        Arc::clone(&entry.snapshot)
     }
 }
 
