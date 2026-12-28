@@ -669,7 +669,14 @@ impl LiveFillTap {
     pub fn publish_dropped(&mut self) {
         let delta = self.dropped.saturating_sub(self.published);
         if delta > 0 {
-            live_fill_tap_dropped_counter().increment(delta);
+            if cfg!(test) {
+                metrics::counter!(LIVE_FILL_TAP_DROPPED_COUNTER).increment(delta);
+            } else {
+                static HANDLE: std::sync::OnceLock<metrics::Counter> = std::sync::OnceLock::new();
+                HANDLE
+                    .get_or_init(|| metrics::counter!(LIVE_FILL_TAP_DROPPED_COUNTER))
+                    .increment(delta);
+            }
             self.published = self.dropped;
             tracing::warn!(
                 dropped = delta,
@@ -689,17 +696,6 @@ pub fn live_fill_tap_ring(
     capacity: usize,
 ) -> (FrameRingSender<TapTick>, FrameRingReceiver<TapTick>) {
     frame_ring_poll_only::<TapTick>(capacity)
-}
-
-#[cfg(not(test))]
-fn live_fill_tap_dropped_counter() -> &'static metrics::Counter {
-    static HANDLE: std::sync::OnceLock<metrics::Counter> = std::sync::OnceLock::new();
-    HANDLE.get_or_init(|| metrics::counter!(LIVE_FILL_TAP_DROPPED_COUNTER))
-}
-
-#[cfg(test)]
-fn live_fill_tap_dropped_counter() -> metrics::Counter {
-    metrics::counter!(LIVE_FILL_TAP_DROPPED_COUNTER)
 }
 
 #[cfg(test)]

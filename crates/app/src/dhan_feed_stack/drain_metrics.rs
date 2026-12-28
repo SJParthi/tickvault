@@ -19,8 +19,7 @@ use tickvault_common::types::ExchangeSegment;
 use super::SEGMENT_CLASS_COUNT;
 use super::{
     DEAD_CLASS_METRIC, DEAD_CLASSES_GAUGE, MAIN_RECONNECT_RECOVERY_MAX_MS_GAUGE,
-    PENDING_ROWS_GAUGE, SEALS_DROPPED_GAUGE, SEQ_REFUSED_GAUGE, SILENCE_DETECTOR_REFUSED_GAUGE,
-    WS_LAG_MAX_MS_GAUGE,
+    PENDING_ROWS_GAUGE, SEALS_DROPPED_GAUGE, SEQ_REFUSED_GAUGE, WS_LAG_MAX_MS_GAUGE,
 };
 
 /// Active Choice B trading-session day number for Unix epoch `unix_secs`.
@@ -94,17 +93,17 @@ pub(super) fn set_fold_depth(init_ring_dwell: impl FnOnce() -> metrics::Gauge, v
     }
 }
 
-/// Publishes [`SILENCE_DETECTOR_REFUSED_GAUGE`] through a `OnceLock`-cached
-/// handle.
+/// Publishes [`super::SILENCE_DETECTOR_REFUSED_GAUGE`] through a
+/// `OnceLock`-cached handle.
 #[inline]
-pub(super) fn set_silence_detector_refused(value: f64) {
+pub(super) fn set_silence_detector_refused(init: impl FnOnce() -> metrics::Gauge, value: f64) {
     #[cfg(not(test))]
     let gauge = {
         static HANDLE: OnceLock<metrics::Gauge> = OnceLock::new();
-        HANDLE.get_or_init(|| metrics::gauge!(SILENCE_DETECTOR_REFUSED_GAUGE))
+        HANDLE.get_or_init(init)
     };
     #[cfg(test)]
-    let gauge = metrics::gauge!(SILENCE_DETECTOR_REFUSED_GAUGE);
+    let gauge = init();
     gauge.set(value);
 }
 
@@ -245,13 +244,14 @@ mod tests {
     fn test_drain_metrics_helpers_render_to_local_recorder() {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
+        let refused_gauge = super::super::SILENCE_DETECTOR_REFUSED_GAUGE;
         metrics::with_local_recorder(&recorder, || {
-            set_silence_detector_refused(3.0);
+            set_silence_detector_refused(|| metrics::gauge!(refused_gauge), 3.0);
             set_dead_classes(1.0);
             inc_dead_class(0, ExchangeSegment::McxComm);
         });
         let rendered = handle.render();
-        assert!(rendered.contains(&format!("{SILENCE_DETECTOR_REFUSED_GAUGE} 3")));
+        assert!(rendered.contains(&format!("{refused_gauge} 3")));
         assert!(rendered.contains(&format!("{DEAD_CLASSES_GAUGE} 1")));
         assert!(rendered.contains(&format!("{DEAD_CLASS_METRIC}{{segment=\"MCX_COMM\"}} 1")));
     }

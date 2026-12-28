@@ -8298,7 +8298,10 @@ async fn run_frame_drain(
                 // 30 seconds for the rest of the session and bury everything
                 // else in the sink.
                 let refused_now = ingest.detector_refused();
-                drain_metrics::set_silence_detector_refused(refused_now as f64);
+                drain_metrics::set_silence_detector_refused(
+                    || metrics::gauge!(SILENCE_DETECTOR_REFUSED_GAUGE),
+                    refused_now as f64,
+                );
                 if refused_now > 0 && !detector_blind_reported {
                     detector_blind_reported = true;
                     error!(

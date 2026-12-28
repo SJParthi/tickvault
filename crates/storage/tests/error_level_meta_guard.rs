@@ -171,6 +171,11 @@ const REVIEWED_WARN_SITES: &[(&str, &str, &str)] = &[
         "worst case is one repeated daily report card after a restart",
     ),
     (
+        "crates/app/src/tf_consistency_boot.rs",
+        "pass-2 marker",
+        "worst case is one repeated post-MCX Pass-2 verification after a restart (log-only on pass)",
+    ),
+    (
         "crates/app/src/main.rs",
         "seal writer loop already installed",
         "an idempotent skip, not a failure: the first installer keeps running",
