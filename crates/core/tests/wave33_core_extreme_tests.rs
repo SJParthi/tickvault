@@ -453,8 +453,8 @@ fn test_session_clock_now_and_watchdogs_use_calendar_aware_is_trading_session_no
 
     let activity = read_prod_source("crates/core/src/websocket/activity_watchdog.rs");
     assert!(
-        activity.contains("is_trading_session_now()"),
-        "activity_watchdog must call calendar-aware is_trading_session_now()"
+        activity.contains("is_trading_or_mcx_session_now()"),
+        "activity_watchdog must call calendar- and MCX-aware is_trading_or_mcx_session_now()"
     );
     assert!(
         !activity.contains("is_within_trading_session_ist()"),

@@ -264,6 +264,27 @@ pub fn scoreboard_trigger_for_date(date: chrono::NaiveDate, regular_trigger: u32
     CaptureMinutes::for_date(date).and_then(|window| window.trigger(regular_trigger))
 }
 
+/// Resolves the logical trading session day `(session_date, session_day_num,
+/// session_secs_since_midnight)` for a scoreboard boot at `boot_ist` using the
+/// Choice B `07:30:00 IST` rollover cutoff.
+///
+/// Times in `00:00:00..07:29:59 D+1` (including Saturday `00:05` after a
+/// Friday winter MCX close and January 1 `00:05` after December 31) target
+/// session day `D` with `session_secs = sod + 86_400`; times `>= 07:30:00`
+/// target `boot_ist.date_naive()` with `session_secs = sod`. Pure, O(1).
+#[must_use]
+pub fn scoreboard_boot_session_day(
+    boot_ist: chrono::DateTime<chrono::FixedOffset>,
+) -> (chrono::NaiveDate, u64, u32) {
+    use chrono::Timelike;
+    let sod = boot_ist.time().num_seconds_from_midnight();
+    let session_date =
+        tickvault_common::session_window::archive_session_day_0730(boot_ist.date_naive(), sod);
+    let session_secs = tickvault_common::session_window::session_secs_since_midnight_0730(sod);
+    let session_day_num = u64::try_from(session_date.to_epoch_days()).unwrap_or(0);
+    (session_date, session_day_num, session_secs)
+}
+
 /// Says why the daily scorecard is not run for `date`. A closed day is one
 /// `info!`. A day the installed calendar calls a session, but whose holiday
 /// list or session hours are not configured, is a coded `warn!`: until
@@ -455,6 +476,29 @@ pub fn build_ws_events_day_sql(target_ist_day: u64) -> String {
         "select cast(ts as long), feed, ws_type, connection_index, event_kind, \
          source, dhan_code, down_secs, market_hours, attempts, reason \
          from ws_event_audit where ts >= {start} and ts < {end} and {} order by ts",
+        crate::ws_audit_consumer::held_set::NOT_A_CONTRACT_ROW_SQL
+    )
+}
+
+/// The `ws_event_audit` query for [`reconcile_process_death_episodes`].
+///
+/// Identical to [`build_ws_events_day_sql`] for same-day boots. When the
+/// process boots after midnight (`boot_ts_ist_nanos >= day_bounds_nanos(target_ist_day).1`)
+/// targeting the prior trading day `D` (during the `00:00..07:30` IST rollover
+/// window), widens the upper bound past `D+1 00:00` to cover this boot's own
+/// post-boot `connected` / `reconnected` rows (`boot_ts + 900 s`). Pure.
+#[must_use]
+pub fn build_ws_events_reconcile_sql(target_ist_day: u64, boot_ts_ist_nanos: i64) -> String {
+    let (start, end) = day_bounds_micros(target_ist_day);
+    let upper = if boot_ts_ist_nanos >= day_bounds_nanos(target_ist_day).1 {
+        end.max((boot_ts_ist_nanos / 1_000).saturating_add(900 * MICROS_PER_SEC))
+    } else {
+        end
+    };
+    format!(
+        "select cast(ts as long), feed, ws_type, connection_index, event_kind, \
+         source, dhan_code, down_secs, market_hours, attempts, reason \
+         from ws_event_audit where ts >= {start} and ts < {upper} and {} order by ts",
         crate::ws_audit_consumer::held_set::NOT_A_CONTRACT_ROW_SQL
     )
 }
@@ -2034,6 +2078,8 @@ pub fn classify_ws_event_to_episode(
 pub struct SynthesizedProcessDeath {
     /// Deterministic ts = this boot's first post-boot "up"-kind row ts.
     pub ts_ist_nanos: i64,
+    /// Pre-death "up"-kind row ts (determines the session day & close threshold).
+    pub prior_ts_ist_nanos: i64,
     pub feed: String,
     pub ws_type: String,
     pub connection_index: i64,
@@ -2062,18 +2108,26 @@ pub struct SynthesizedProcessDeath {
 }
 
 /// MCX-aware market-hours close second for the IST day of `prior_ts_ist_nanos`:
-/// `23:30` summer / `23:55` winter via `mcx_close_secs_for_ist_day`, never
-/// earlier than `MARKET_HOURS_END_SECS_OF_DAY_IST`. Pure, O(1).
+/// `15:45` on weekend dates (e.g. Union Budget Saturday), else `23:30` summer /
+/// `23:55` winter via `mcx_close_secs_for_ist_day`, never earlier than
+/// `MARKET_HOURS_END_SECS_OF_DAY_IST`. Pure, O(1).
 fn mcx_market_hours_end_secs_for_nanos(prior_ts_ist_nanos: i64) -> i64 {
     let ist_day = u32::try_from(prior_ts_ist_nanos.div_euclid(86_400 * NANOS_PER_SEC)).unwrap_or(0);
+    let is_weekend = i32::try_from(ist_day)
+        .ok()
+        .and_then(chrono::NaiveDate::from_epoch_days)
+        .is_some_and(tickvault_common::market_hours::is_weekend_date);
+    if is_weekend {
+        return i64::from(MARKET_HOURS_END_SECS_OF_DAY_IST);
+    }
     i64::from(tickvault_common::session_window::mcx_close_secs_for_ist_day(ist_day))
         .max(i64::from(MARKET_HOURS_END_SECS_OF_DAY_IST))
 }
 
 /// `true` when this boot's connect ts is AT/AFTER the MCX session close
-/// (`23:30` summer / `23:55` winter IST) of the PRIOR row's day — the
-/// post-close-restart ambiguity window (see
-/// [`SynthesizedProcessDeath::post_close_restart`]). Pure.
+/// (`23:30` summer / `23:55` winter IST, or `15:45` on weekend full market
+/// days) of the PRIOR row's day — the post-close-restart ambiguity window
+/// (see [`SynthesizedProcessDeath::post_close_restart`]). Pure.
 #[must_use]
 pub fn is_post_close_connect(prior_ts_ist_nanos: i64, connect_ts_ist_nanos: i64) -> bool {
     let day_start = prior_ts_ist_nanos
@@ -2152,6 +2206,29 @@ pub fn last_minute_secs_of_day(minutes: &HashSet<String>) -> Option<i64> {
 pub fn post_close_reconnect_is_real_death(last_streamed_minute_secs: Option<i64>) -> bool {
     match last_streamed_minute_secs {
         Some(m) => m < POST_CLOSE_CLEAN_STOP_MIN_LAST_MINUTE_SECS,
+        None => true,
+    }
+}
+
+/// Day- and MCX-aware minimum last streamed minute (IST seconds of day) for a
+/// post-close reconnect on the day of `prior_ts_ist_nanos` to keep the clean
+/// scheduled-stop carve-out: session close minus two minutes of slack
+/// (`23:53` winter, `23:28` summer, `15:43` on weekend full market days). Pure, O(1).
+#[must_use]
+pub fn post_close_clean_stop_min_last_minute_secs_for_nanos(prior_ts_ist_nanos: i64) -> i64 {
+    mcx_market_hours_end_secs_for_nanos(prior_ts_ist_nanos) - 2 * 60
+}
+
+/// Day- and MCX-aware post-close disambiguation: `true` when a synthesized
+/// post-close reconnect on the IST day of `prior_ts_ist_nanos` left a hole
+/// before that day's session close (`last < close - 120s`, or `None`). Pure, O(1).
+#[must_use]
+pub fn post_close_reconnect_is_real_death_for_day(
+    last_streamed_minute_secs: Option<i64>,
+    prior_ts_ist_nanos: i64,
+) -> bool {
+    match last_streamed_minute_secs {
+        Some(m) => m < post_close_clean_stop_min_last_minute_secs_for_nanos(prior_ts_ist_nanos),
         None => true,
     }
 }
@@ -2350,6 +2427,7 @@ pub fn synthesize_process_death_episodes(
         let post_close_restart = is_post_close_connect(prior.ts_ist_nanos, connect_ts);
         out.push(SynthesizedProcessDeath {
             ts_ist_nanos: connect_ts,
+            prior_ts_ist_nanos: prior.ts_ist_nanos,
             feed: feed.to_owned(),
             ws_type: ws_type.to_owned(),
             connection_index,
@@ -2464,7 +2542,7 @@ pub async fn reconcile_process_death_episodes(
         );
         return Vec::new();
     };
-    let sql = build_ws_events_day_sql(target_ist_day);
+    let sql = build_ws_events_reconcile_sql(target_ist_day, boot_ts_ist_nanos);
     let mut rows: Option<Vec<WsAuditEventLite>> = None;
     for attempt in 1..=PROCESS_DEATH_RECONCILE_MAX_ATTEMPTS {
         let parsed = match exec_query(&client, questdb, &sql).await {
@@ -2541,7 +2619,18 @@ pub async fn reconcile_process_death_episodes(
         })
         .collect();
     for feed in post_close_feeds {
-        let minutes_sql = build_feed_session_minutes_sql(&feed, target_ist_day);
+        let prior_ts = deaths
+            .iter()
+            .find(|d| d.post_close_restart && d.feed == feed)
+            .map_or(trading_date_ist_nanos, |d| d.prior_ts_ist_nanos);
+        let (day_start, _) = day_bounds_micros(target_ist_day);
+        let sess_start = day_start.saturating_add(SESSION_START_SECS_OF_DAY_IST * MICROS_PER_SEC);
+        let sess_end = day_start
+            .saturating_add(mcx_market_hours_end_secs_for_nanos(prior_ts) * MICROS_PER_SEC);
+        let minutes_sql = format!(
+            "select distinct date_trunc('minute', ts) from ticks \
+             where feed = '{feed}' and ts >= {sess_start} and ts < {sess_end}"
+        );
         let last = match exec_query(&client, questdb, &minutes_sql).await {
             Some(body) => match parse_minute_set(&body) {
                 Some(set) => last_minute_secs_of_day(&set),
@@ -2571,12 +2660,12 @@ pub async fn reconcile_process_death_episodes(
                 continue;
             }
         };
-        if post_close_reconnect_is_real_death(last) {
+        if post_close_reconnect_is_real_death_for_day(last, prior_ts) {
             warn!(
                 feed = %feed,
                 last_streamed_minute_secs = last,
                 "feed_scoreboard: post-close reconnect but the feed's last \
-                 streamed minute leaves a hole before the 15:30 close — a \
+                 streamed minute leaves a hole before the session close — a \
                  clean scheduled stop cannot do that; reclassifying the \
                  synthesized death as a REAL in-market process death \
                  (round 4, 2026-07-10)"

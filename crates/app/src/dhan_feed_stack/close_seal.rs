@@ -369,17 +369,25 @@ pub fn mcx_close_seal_cutoff(wall: u32, watermark: u32, ist_day: i64) -> u32 {
         )];
         return close_seal_cutoff(wall, watermark, &session, day_end);
     }
-    if let Some(info) = tickvault_common::market_hours::installed_calendar_session_day(date)
-        && !info.trading
-        && info.muhurat_end_secs.is_some()
-        && let Some((start, end)) =
-            super::mid_session_exit::muhurat_exit_window(i64::from(day_start))
-    {
-        let session = [(
-            day_start.saturating_add(start),
-            day_start.saturating_add(end),
-        )];
-        return close_seal_cutoff(wall, watermark, &session, day_end);
+    if let Some(info) = tickvault_common::market_hours::installed_calendar_session_day(date) {
+        if !info.trading
+            && info.muhurat_end_secs.is_some()
+            && let Some((start, end)) =
+                super::mid_session_exit::muhurat_exit_window(i64::from(day_start))
+        {
+            let session = [(
+                day_start.saturating_add(start),
+                day_start.saturating_add(end),
+            )];
+            return close_seal_cutoff(wall, watermark, &session, day_end);
+        }
+        if info.trading && tickvault_common::market_hours::is_weekend_date(date) {
+            let session = [(
+                day_start.saturating_add(TICK_PERSIST_START_SECS_OF_DAY_IST),
+                day_start.saturating_add(TICK_PERSIST_END_SECS_OF_DAY_IST),
+            )];
+            return close_seal_cutoff(wall, watermark, &session, day_end);
+        }
     }
     let mcx_start = day_start.saturating_add(MCX_OPEN_SECS_OF_DAY_IST);
     if watermark < mcx_start {

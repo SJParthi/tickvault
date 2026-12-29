@@ -44,42 +44,63 @@ const RETRY_SECS: u64 = 60;
 const RETRY_EVERY: Duration = Duration::from_secs(RETRY_SECS);
 
 /// Whether the minute starting at `minute_ist_secs` belongs in the table for
-/// NSE F&O (`09:15..15:45 IST`, or Muhurat hours). Pure.
-fn is_saved(calendar: &TradingCalendar, minute_ist_secs: i64) -> bool {
+/// NSE F&O (`09:15..15:45 IST`, or Muhurat/special session hours). Pure.
+#[must_use]
+pub fn is_saved(calendar: &TradingCalendar, minute_ist_secs: i64) -> bool {
     let Some(date) = ist_day_date(minute_ist_secs.div_euclid(SECS_PER_DAY)) else {
         return false;
     };
+    let sod = minute_ist_secs.rem_euclid(SECS_PER_DAY);
+    if let Ok(sod_u32) = u32::try_from(sod)
+        && calendar
+            .special_window_in_force(date, sod_u32)
+            .is_some_and(|(s, e)| (s..e).contains(&sod_u32))
+    {
+        return true;
+    }
+    if calendar.own_session_secs(date).is_some() {
+        return false;
+    }
     let Some(session) = session_of(calendar, date) else {
         return false;
     };
-    let end = if calendar.is_trading_day(date) {
-        TICK_PERSIST_END_SECS_OF_DAY_IST
-    } else {
-        session.close()
-    };
-    (i64::from(session.open())..i64::from(end)).contains(&minute_ist_secs.rem_euclid(SECS_PER_DAY))
+    (i64::from(session.open())..i64::from(TICK_PERSIST_END_SECS_OF_DAY_IST)).contains(&sod)
 }
 
 /// Segment-aware version of [`is_saved`]: `NSE_FNO` keeps `09:15..15:45 IST`
-/// (or Muhurat), `MCX_COMM` runs `09:00` through `mcx_close_secs_of_day_ist`
-/// (`23:30` summer / `23:55` winter IST, or Muhurat), and all other segments
+/// (or Muhurat/special windows), `MCX_COMM` runs `09:00` through
+/// `mcx_close_secs_of_day_ist` (`23:30` summer / `23:55` winter IST) on
+/// weekdays, `09:00..15:45 IST` on weekend `FullDay` sessions (e.g. Union
+/// Budget Saturday), or Muhurat/special windows; all other segments
 /// (including `BSE_FNO`) are refused. Pure.
-fn is_saved_for_segment(calendar: &TradingCalendar, segment: u8, minute_ist_secs: i64) -> bool {
+#[must_use]
+pub fn is_saved_for_segment(calendar: &TradingCalendar, segment: u8, minute_ist_secs: i64) -> bool {
     match segment {
         EXCHANGE_SEGMENT_NSE_FNO => is_saved(calendar, minute_ist_secs),
         EXCHANGE_SEGMENT_MCX_COMM => {
             let Some(date) = ist_day_date(minute_ist_secs.div_euclid(SECS_PER_DAY)) else {
                 return false;
             };
-            let Some(session) = session_of(calendar, date) else {
+            let sod = minute_ist_secs.rem_euclid(SECS_PER_DAY);
+            if let Ok(sod_u32) = u32::try_from(sod)
+                && calendar
+                    .special_window_in_force(date, sod_u32)
+                    .is_some_and(|(s, e)| (s..e).contains(&sod_u32))
+            {
+                return true;
+            }
+            if calendar.own_session_secs(date).is_some() {
                 return false;
-            };
-            let (open, end) = if calendar.is_trading_day(date) {
-                (MCX_OPEN_SECS_OF_DAY_IST, mcx_close_secs_of_day_ist(date))
+            }
+            if !calendar.is_trading_day(date) {
+                return false;
+            }
+            let close = if tickvault_common::market_hours::is_weekend_date(date) {
+                TICK_PERSIST_END_SECS_OF_DAY_IST
             } else {
-                (session.open(), session.close())
+                mcx_close_secs_of_day_ist(date)
             };
-            (i64::from(open)..i64::from(end)).contains(&minute_ist_secs.rem_euclid(SECS_PER_DAY))
+            (i64::from(MCX_OPEN_SECS_OF_DAY_IST)..i64::from(close)).contains(&sod)
         }
         _ => false,
     }

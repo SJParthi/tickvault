@@ -289,17 +289,21 @@ impl DetectorConfig {
 }
 
 /// Segment-aware session end (IST seconds of day, exclusive) for silence
-/// evaluation on IST `date` (Wave 47 Choice B).
+/// evaluation on IST `date` (Wave 47 Choice B; Wave 51 weekend FullDay cap).
 ///
 /// `ExchangeSegment::McxComm` stays open until
 /// [`tickvault_common::session_window::mcx_close_secs_of_day_ist`] (`23:30 IST`
-/// summer / `23:55 IST` winter); all NSE/BSE segments end at
-/// [`tickvault_common::constants::TICK_PERSIST_END_SECS_OF_DAY_IST`] (`15:45 IST`).
+/// summer / `23:55 IST` winter) on weekdays, and closes at
+/// [`tickvault_common::constants::TICK_PERSIST_END_SECS_OF_DAY_IST`] (`15:45 IST`)
+/// on weekends (e.g. Union Budget Saturday/Sunday when US COMEX/NYMEX is closed);
+/// all NSE/BSE segments end at `TICK_PERSIST_END_SECS_OF_DAY_IST` (`15:45 IST`).
 /// O(1), pure, zero allocation.
 #[inline]
 #[must_use]
 pub fn segment_session_end_secs_ist(segment: ExchangeSegment, date: chrono::NaiveDate) -> u32 {
-    if matches!(segment, ExchangeSegment::McxComm) {
+    if matches!(segment, ExchangeSegment::McxComm)
+        && !tickvault_common::market_hours::is_weekend_date(date)
+    {
         tickvault_common::session_window::mcx_close_secs_of_day_ist(date)
     } else {
         tickvault_common::constants::TICK_PERSIST_END_SECS_OF_DAY_IST

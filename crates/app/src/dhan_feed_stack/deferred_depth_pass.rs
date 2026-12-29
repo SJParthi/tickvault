@@ -306,11 +306,39 @@ pub fn secs_until_window_installed(date_ist: chrono::NaiveDate, secs_ist: u64) -
     secs_until_window_for_mcx(date_ist, secs_ist, installed_muhurat_day(date_ist))
 }
 
+/// Evening start second for deferred depth write-back on `date_ist`: waits
+/// until `mcx_persist_end_secs_of_day_ist(date_ist)` (and any Muhurat evening
+/// end) on weekday trading days without a replacing `own_session` (including
+/// dual-session open weekday Muhurats), while weekend `FullDay` (e.g. Union
+/// Budget Saturday), shortened `own_session`, and non-trading days use
+/// `AFTER_CLOSE_DEPTH_START_SECS_IST` (`15:50`). Pure, O(1).
+fn mcx_after_close_start_secs(date_ist: chrono::NaiveDate) -> u32 {
+    use tickvault_common::market_hours as mh;
+    let fallback = u32::try_from(AFTER_CLOSE_DEPTH_START_SECS_IST).unwrap_or(57_000);
+    let mcx_end = tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date_ist);
+    match mh::installed_calendar_session_day(date_ist) {
+        Some(info) => {
+            let has_own_session = u32::try_from(date_ist.to_epoch_days())
+                .ok()
+                .and_then(mh::own_session_on_ist_day)
+                .is_some();
+            if info.trading && !mh::is_weekend_date(date_ist) && !has_own_session {
+                mcx_end.max(info.muhurat_end_secs.unwrap_or(0))
+            } else {
+                fallback
+            }
+        }
+        None if !mh::is_weekend_date(date_ist) => mcx_end,
+        None => fallback,
+    }
+}
+
 /// MCX Choice B aware after-close window predicate (Wave 47, Quote 71 +
 /// Wave 48 H1): never runs during live MCX evening capture on regular trading
-/// days (`[09:00, 23:34)` summer / `[09:00, 23:59)` winter IST), falls back to
-/// `AFTER_CLOSE_DEPTH_START_SECS_IST` on non-trading / Muhurat-only weekends
-/// and holidays so they do not sleep until `23:59`, and runs continuously
+/// days (including dual-session open weekday Muhurats, `[09:00, 23:34)` summer /
+/// `[09:00, 23:59)` winter IST), falls back to
+/// `AFTER_CLOSE_DEPTH_START_SECS_IST` on non-trading / Muhurat-only / weekend
+/// `FullDay` sessions so they do not sleep until `23:59`, and runs continuously
 /// across midnight through the `00:35 D+1` stop and drain-hold up to `07:15
 /// IST` (`AFTER_CLOSE_DEPTH_STOP_SECS_IST`). Pure over installed calendar, O(1).
 #[must_use]
@@ -324,21 +352,16 @@ pub fn in_after_close_window_for_mcx(date_ist: chrono::NaiveDate, secs_ist: u32)
         let window_end = tickvault_common::constants::SECONDS_PER_DAY.saturating_add(stop_morning);
         return ssecs >= mcx_end && ssecs < window_end;
     }
-    let start_secs =
-        if tickvault_storage::partition_archive::daily_export::session_info(date_ist).trading {
-            tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date_ist)
-        } else {
-            u32::try_from(AFTER_CLOSE_DEPTH_START_SECS_IST).unwrap_or(57_000)
-        };
-    secs_ist >= start_secs
+    secs_ist >= mcx_after_close_start_secs(date_ist)
 }
 
 /// MCX Choice B + Muhurat-aware seconds until the after-close window opens on
 /// `date_ist` (`0` when already inside the overnight `[00:00, 07:15)` tail or
-/// past both `mcx_persist_end_secs_of_day_ist(date_ist)` on trading days and
-/// any Muhurat evening session; non-trading / Muhurat-only weekends and
-/// holidays use `AFTER_CLOSE_DEPTH_START_SECS_IST` rather than waiting for
-/// MCX `23:59`). Pure over installed calendar, O(1).
+/// past both `mcx_persist_end_secs_of_day_ist(date_ist)` on weekday MCX
+/// evening days — including dual-session open weekday Muhurats — and any
+/// Muhurat evening session; non-trading / Muhurat-only / weekend `FullDay`
+/// sessions use `AFTER_CLOSE_DEPTH_START_SECS_IST` rather than waiting for MCX
+/// `23:59`). Pure over installed calendar, O(1).
 #[must_use]
 pub fn secs_until_window_for_mcx(
     date_ist: chrono::NaiveDate,
@@ -349,12 +372,7 @@ pub fn secs_until_window_for_mcx(
         return 0;
     }
     let base_start =
-        if tickvault_storage::partition_archive::daily_export::session_info(date_ist).trading {
-            u64::from(tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date_ist))
-                .max(AFTER_CLOSE_DEPTH_START_SECS_IST)
-        } else {
-            AFTER_CLOSE_DEPTH_START_SECS_IST
-        };
+        u64::from(mcx_after_close_start_secs(date_ist)).max(AFTER_CLOSE_DEPTH_START_SECS_IST);
     let effective_start = match muhurat_day {
         None => base_start,
         Some(Some((_start, end))) => {

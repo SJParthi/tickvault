@@ -1035,13 +1035,49 @@ fn rendered_page_or_unavailable(title: &str, rendered: Option<Arc<str>>) -> Resp
     }
 }
 
+/// Resolves the IST calendar date for F&O ban lookup on an option-chain
+/// snapshot. Uses `snapshot_ist_day` (IST epoch days) when valid and
+/// non-negative so a post-midnight snapshot of session day `D` reads day `D`'s
+/// ban list; falls back to the `07:30 IST` session-day rollover of `now_ist_ns`.
+#[must_use]
+pub fn ban_date_for_snapshot(snapshot_ist_day: i64, now_ist_ns: i64) -> chrono::NaiveDate {
+    if snapshot_ist_day >= 0
+        && let Some(secs) = snapshot_ist_day.checked_mul(SECS_PER_DAY)
+        && let Some(dt) = chrono::DateTime::from_timestamp(secs, 0)
+    {
+        return dt.date_naive();
+    }
+    use chrono::Timelike;
+    let dt = chrono::DateTime::from_timestamp(now_ist_ns.div_euclid(NANOS_PER_SEC), 0)
+        .unwrap_or_default();
+    let ist_sod = dt.num_seconds_from_midnight();
+    tickvault_common::session_window::archive_session_day_0730(dt.date_naive(), ist_sod)
+}
+
+/// Extracts the IST epoch day number from a published `(ChainSnapshot, FlowDay)`
+/// pair, or `-1` when neither carries a positive timestamp so
+/// [`ban_date_for_snapshot`] falls back to the `07:30 IST` rollover clock.
+fn snapshot_ist_day_num(
+    snapshot: &ChainSnapshot,
+    flow_day: &tickvault_common::option_chain::flow::day::FlowDay,
+) -> i64 {
+    if snapshot.minute_ist_secs > 0 {
+        snapshot.minute_ist_secs.div_euclid(SECS_PER_DAY)
+    } else if let Some(until) = flow_day.until().filter(|&secs| secs > 0) {
+        until.div_euclid(SECS_PER_DAY)
+    } else {
+        -1
+    }
+}
+
 /// The kept page of `name`, expiry and exact `snapshot` identity, or a new one
-/// from `draw`, which gets today's ban list and the time now.
+/// from `draw`, which gets the snapshot day's ban list and the time now.
 async fn page_of(
     title: &str,
     name: Arc<str>,
     expiry_ymd: u32,
     snapshot: Arc<ChainSnapshot>,
+    snapshot_day_num: i64,
     publish_seq: u64,
     draw: impl FnOnce(&ChainSnapshot, &FnoBanView, i64) -> String + Send + 'static,
 ) -> Response {
@@ -1059,9 +1095,7 @@ async fn page_of(
     let rendered = crate::response_cache::run_blocking_bounded(move || {
         let gen_now = tickvault_storage::memory_watchdog::shed_generation();
         let now = now_ist_ns();
-        let today = chrono::DateTime::from_timestamp(now.div_euclid(NANOS_PER_SEC), 0)
-            .unwrap_or_default()
-            .date_naive();
+        let today = ban_date_for_snapshot(snapshot_day_num, now);
         let ban = load_ban_view(FilePath::new(FNO_UNDERLYING_ARTIFACT_DIR), today);
         let body: Arc<str> = Arc::from(draw(&snapshot, &ban, now));
         let put_gen = tickvault_storage::memory_watchdog::shed_generation();
@@ -1094,8 +1128,18 @@ pub async fn chain_list() -> Response {
     const TITLE: &str = "Option chain";
     match latest_option_chain_with_day() {
         // No underlying has an empty name or expiry 0.
-        Some((s, _, publish_seq)) => {
-            page_of(TITLE, Arc::from(""), 0, s, publish_seq, list_html).await
+        Some((s, flow_day, publish_seq)) => {
+            let snapshot_day_num = snapshot_ist_day_num(&s, &flow_day);
+            page_of(
+                TITLE,
+                Arc::from(""),
+                0,
+                s,
+                snapshot_day_num,
+                publish_seq,
+                list_html,
+            )
+            .await
         }
         None => plain_page(StatusCode::OK, TITLE, REFRESH_SECS, NONE_YET),
     }
@@ -1113,17 +1157,19 @@ pub async fn chain_of(Path(name): Path<String>, Query(asked): Query<ChainQuery>)
     // An expiry that is not a number is not one of ours.
     let expiry = asked.expiry.map(|e| e.parse::<u32>().unwrap_or(0));
     let picture = latest_option_chain_with_day();
-    let found = picture.as_ref().and_then(|(s, _, publish_seq)| {
+    let found = picture.as_ref().and_then(|(s, flow_day, publish_seq)| {
         let g = s.group_named(&name, expiry)?;
+        let snapshot_day_num = snapshot_ist_day_num(s, flow_day);
         Some((
             Arc::clone(s),
             Arc::clone(&g.underlying),
             g.expiry_ymd,
+            snapshot_day_num,
             *publish_seq,
         ))
     });
     match found {
-        Some((s, name, expiry_ymd, publish_seq)) => {
+        Some((s, name, expiry_ymd, snapshot_day_num, publish_seq)) => {
             let title = format!("{name} {}", expiry_text(expiry_ymd));
             let key = Arc::clone(&name);
             page_of(
@@ -1131,6 +1177,7 @@ pub async fn chain_of(Path(name): Path<String>, Query(asked): Query<ChainQuery>)
                 key,
                 expiry_ymd,
                 s,
+                snapshot_day_num,
                 publish_seq,
                 move |s, ban, now| {
                     s.group_named(&name, Some(expiry_ymd))
@@ -1738,6 +1785,88 @@ mod wave42_tests {
             pages
                 .get_for_snapshot("NIFTY", 20_261_229, &snap, 1, now, 2)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn test_wave51_snapshot_ist_day_num_and_ban_date_for_snapshot() {
+        use tickvault_common::option_chain::flow::day::FlowDay;
+
+        let dt_secs = |s: &str| {
+            chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
+                .expect("valid dt")
+                .and_utc()
+                .timestamp()
+        };
+        let dec31 = chrono::NaiveDate::from_ymd_opt(2026, 12, 31).expect("dec31");
+        let jan01 = chrono::NaiveDate::from_ymd_opt(2027, 1, 1).expect("jan01");
+        let dec31_day_num = dt_secs("2026-12-31 00:00:00").div_euclid(SECS_PER_DAY);
+        let jan01_day_num = dt_secs("2027-01-01 00:00:00").div_euclid(SECS_PER_DAY);
+
+        // 1. Winter 23:59 snapshot pictured at 00:00:02 Jan 1 carries Dec 31 minute_ist_secs.
+        let mut winter_snap =
+            (*empty_snapshot(dt_secs("2027-01-01 00:00:02") * NANOS_PER_SEC)).clone();
+        winter_snap.minute_ist_secs = dt_secs("2026-12-31 23:59:00");
+        let empty_day = FlowDay::default();
+        let day_num = snapshot_ist_day_num(&winter_snap, &empty_day);
+        assert_eq!(day_num, dec31_day_num);
+        assert_eq!(
+            ban_date_for_snapshot(day_num, dt_secs("2027-01-01 00:25:00") * NANOS_PER_SEC),
+            dec31
+        );
+
+        // 2. Rollover cleared snapshot at 07:30:00 Jan 1 carries Jan 1 day * SECS_PER_DAY.
+        let mut cleared_snap =
+            (*empty_snapshot(dt_secs("2027-01-01 07:30:00") * NANOS_PER_SEC)).clone();
+        cleared_snap.minute_ist_secs = jan01_day_num * SECS_PER_DAY;
+        let cleared_day_num = snapshot_ist_day_num(&cleared_snap, &empty_day);
+        assert_eq!(cleared_day_num, jan01_day_num);
+        assert_eq!(
+            ban_date_for_snapshot(
+                cleared_day_num,
+                dt_secs("2027-01-01 07:30:00") * NANOS_PER_SEC
+            ),
+            jan01
+        );
+
+        // 3. Synthetic snapshot with minute_ist_secs == 0 and empty FlowDay falls back to -1.
+        let zero_snap = empty_snapshot(0);
+        assert_eq!(snapshot_ist_day_num(&zero_snap, &empty_day), -1);
+        assert_eq!(
+            ban_date_for_snapshot(-1, dt_secs("2027-01-01 07:29:59") * NANOS_PER_SEC),
+            dec31
+        );
+        assert_eq!(
+            ban_date_for_snapshot(-1, dt_secs("2027-01-01 07:30:00") * NANOS_PER_SEC),
+            jan01
+        );
+
+        // 4. Zero-minute snapshot falls back to FlowDay::until() when FlowDay holds Dec 31 flow.
+        let mut flow_row = tickvault_common::option_chain::blank_row(
+            7,
+            100,
+            tickvault_common::moneyness::OptionLeg::Ce,
+        );
+        flow_row.last_paise = Some(10_000);
+        flow_row.flow = Ok(tickvault_common::option_chain::flow::FlowMinute {
+            buyer: 10,
+            seller: 0,
+            not_known: 0,
+        });
+        let mut snap_with_flow = (*empty_snapshot(0)).clone();
+        snap_with_flow.minute_ist_secs = dt_secs("2026-12-31 23:55:00");
+        snap_with_flow.rows.push(flow_row);
+        let day_with_until = FlowDay::default().with(&snap_with_flow, 8);
+        assert_eq!(
+            snapshot_ist_day_num(&zero_snap, &day_with_until),
+            dec31_day_num
+        );
+        assert_eq!(
+            ban_date_for_snapshot(
+                snapshot_ist_day_num(&zero_snap, &day_with_until),
+                dt_secs("2027-01-01 00:25:00") * NANOS_PER_SEC
+            ),
+            dec31
         );
     }
 }

@@ -1363,10 +1363,13 @@ impl DayVerdict {
     }
 
     /// Install an explicit session calendar under Choice B MCX parity: regular
-    /// trading days fold `[09:15, mcx_close_secs_of_day_ist(date))` IST and
-    /// emit `capacity_verdict_daily` at `mcx_persist_end_secs_of_day_ist(date)`
-    /// (`23:34` US-DST summer / `23:59` winter), while Muhurat, holidays,
-    /// weekends, and unknown-calendar days keep their exact calendar rules.
+    /// weekday trading days fold `[09:15, mcx_close_secs_of_day_ist(date))` IST
+    /// and emit `capacity_verdict_daily` at `mcx_persist_end_secs_of_day_ist(date)`
+    /// (`23:34` US-DST summer / `23:59` winter), while weekend `FullDay`
+    /// sessions (e.g. Union Budget Saturday, when MCX runs no evening session)
+    /// keep NSE `[09:15, 15:30)` (375 expected minutes) and emit at `15:45` IST,
+    /// and Muhurat, holidays, closed weekends, and unknown-calendar days keep
+    /// their exact calendar rules.
     #[must_use]
     pub fn with_calendar_mcx_choice_b(calendar: Arc<TradingCalendar>) -> Self {
         Self {
@@ -1488,12 +1491,14 @@ impl DayVerdict {
         {
             // `day` is already IST-shifted epoch nanos (do not add +05:30).
             let date = chrono::DateTime::from_timestamp_nanos(day).date_naive();
-            let (mcx_start, mcx_end, mcx_due) = mcx_trading_day_window_secs_ist(date);
-            plan = SessionPlan::Open {
-                start: mcx_start,
-                end: mcx_end,
-                due: mcx_due,
-            };
+            if !tickvault_common::market_hours::is_weekend_date(date) {
+                let (mcx_start, mcx_end, mcx_due) = mcx_trading_day_window_secs_ist(date);
+                plan = SessionPlan::Open {
+                    start: mcx_start,
+                    end: mcx_end,
+                    due: mcx_due,
+                };
+            }
         }
         self.plan = plan;
         self.day = Some(day);

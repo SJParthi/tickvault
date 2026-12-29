@@ -243,6 +243,167 @@ pub fn is_mcx_session_at(utc_secs: i64) -> bool {
     is_within_mcx_session_with_calendar(installed_session_calendar(), utc_secs, force_in)
 }
 
+/// Returns `true` when `date` falls on Saturday or Sunday. O(1), zero allocation.
+#[inline]
+#[must_use]
+pub fn is_weekend_date(date: chrono::NaiveDate) -> bool {
+    use chrono::Datelike;
+    matches!(date.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun)
+}
+
+/// Returns `true` when `date` runs a regular MCX Choice B evening session:
+/// a regular weekday trading day that is neither a weekend (`FullDay`, e.g.
+/// Union Budget Saturday/Sunday when US COMEX/NYMEX is closed), a Muhurat day,
+/// nor a day with a custom replacing `own_session`. O(1), zero allocation.
+#[inline]
+#[must_use]
+pub fn has_mcx_evening_session_on(
+    date: chrono::NaiveDate,
+    trading: bool,
+    is_muhurat: bool,
+    has_own_session: bool,
+) -> bool {
+    trading && !is_weekend_date(date) && !is_muhurat && !has_own_session
+}
+
+/// Whether `date` runs a regular MCX Choice B evening session according to the
+/// installed process-wide [`TradingCalendar`]; when no calendar is installed,
+/// falls back to `!is_weekend_date(date)`. O(1), zero allocation.
+#[inline]
+#[must_use]
+pub fn installed_has_mcx_evening_session(date: chrono::NaiveDate) -> bool {
+    match installed_session_calendar() {
+        Some(cal) => has_mcx_evening_session_on(
+            date,
+            cal.is_trading_day(date),
+            cal.is_muhurat_trading_day(date),
+            cal.own_session_secs(date).is_some(),
+        ),
+        None => !is_weekend_date(date),
+    }
+}
+
+/// Pure single-timestamp helper returning `(ist_secs_of_day, recovery_close_secs_ist)`
+/// for `pool_supervisor` main-feed recovery gauges.
+///
+/// On regular MCX evening weekdays ([`has_mcx_evening_session_on`]), uses
+/// [`crate::session_window::mcx_close_secs_of_day_ist`] (`23:30` summer / `23:55` winter);
+/// otherwise returns `default_close` (e.g. `15:30` NSE / Budget Saturday / Muhurat / holiday).
+/// Fails closed to `default_close` on out-of-range timestamps. O(1), zero allocation.
+#[must_use]
+pub fn ist_secs_and_mcx_recovery_close_at(
+    calendar: Option<&TradingCalendar>,
+    utc_secs: i64,
+    default_close: u32,
+) -> (u32, u32) {
+    let sod = ist_secs_of_day_at(utc_secs);
+    let Some(ist) = utc_secs
+        .checked_add(i64::from(IST_UTC_OFFSET_SECONDS))
+        .and_then(|ist_secs| chrono::DateTime::from_timestamp(ist_secs, 0))
+    else {
+        return (sod, default_close);
+    };
+    let date = ist.date_naive();
+    let has_evening = match calendar {
+        Some(cal) => has_mcx_evening_session_on(
+            date,
+            cal.is_trading_day(date),
+            cal.is_muhurat_trading_day(date),
+            cal.own_session_secs(date).is_some(),
+        ),
+        None => !is_weekend_date(date),
+    };
+    let close = if has_evening {
+        crate::session_window::mcx_close_secs_of_day_ist(date)
+    } else {
+        default_close
+    };
+    (sod, close)
+}
+
+/// Reads the wall clock ONCE and returns `(ist_secs_of_day, recovery_close_secs_ist)`
+/// using the installed trading calendar (no `TEST_FORCE_IN_MARKET_HOURS` probe leak,
+/// no dual-clock midnight TOCTOU). O(1), zero allocation.
+#[must_use]
+pub fn now_ist_secs_and_mcx_recovery_close(default_close: u32) -> (u32, u32) {
+    let utc_secs = chrono::Utc::now().timestamp();
+    ist_secs_and_mcx_recovery_close_at(installed_session_calendar(), utc_secs, default_close)
+}
+
+/// Returns `true` when `date` is a weekend full market day (e.g. Union Budget
+/// Saturday/Sunday: weekend + regular trading day, not a Muhurat or custom
+/// `own_session` day). O(1), zero allocation.
+#[inline]
+#[must_use]
+pub fn is_weekend_full_day_on(
+    date: chrono::NaiveDate,
+    trading: bool,
+    is_muhurat: bool,
+    has_own_session: bool,
+) -> bool {
+    is_weekend_date(date) && trading && !is_muhurat && !has_own_session
+}
+
+/// Whether `date` is a weekend full market day according to the installed
+/// process-wide [`TradingCalendar`]; returns `false` when no calendar is
+/// installed. O(1), zero allocation.
+#[inline]
+#[must_use]
+pub fn installed_is_weekend_full_day(date: chrono::NaiveDate) -> bool {
+    match installed_session_calendar() {
+        Some(cal) => is_weekend_full_day_on(
+            date,
+            cal.is_trading_day(date),
+            cal.is_muhurat_trading_day(date),
+            cal.own_session_secs(date).is_some(),
+        ),
+        None => false,
+    }
+}
+
+/// Pure single-timestamp evaluator for whether `utc_secs` is inside EITHER an
+/// NSE trading session OR an MCX Choice B session (`09:00..23:30` IST summer /
+/// `09:00..23:55` IST winter on regular weekdays; capped at `15:45 IST` on
+/// weekend `FullDay` sessions such as Union Budget Saturday/Sunday).
+///
+/// Fails **CLOSED** (`false`) on out-of-range timestamps. O(1), zero allocation.
+#[inline]
+#[must_use]
+pub fn is_trading_or_mcx_session_with_calendar(
+    calendar: Option<&TradingCalendar>,
+    utc_secs: i64,
+    force_in_market_hours: bool,
+) -> bool {
+    is_trading_session_with_calendar(calendar, utc_secs, force_in_market_hours)
+        || is_within_mcx_session_with_calendar(calendar, utc_secs, force_in_market_hours)
+}
+
+/// Trading-day-aware "is NSE or MCX open RIGHT NOW?" check using
+/// `SESSION_CALENDAR` and US-DST-aware MCX evening close (with weekend
+/// `FullDay` capped at `15:45 IST`). O(1), zero allocation.
+#[inline]
+#[must_use]
+pub fn is_trading_or_mcx_session_now() -> bool {
+    if test_force_outside_market_hours() {
+        return false;
+    }
+    let force_in = TEST_FORCE_IN_MARKET_HOURS.load(std::sync::atomic::Ordering::Relaxed);
+    let cal = installed_session_calendar();
+    is_trading_or_mcx_session_with_calendar(cal, chrono::Utc::now().timestamp(), force_in)
+}
+
+/// [`is_trading_or_mcx_session_now`] for a given Unix second (UTC). Consults
+/// `SESSION_CALENDAR` for the IST date of `utc_secs`. Fails CLOSED (`false`)
+/// on out-of-range timestamps. O(1), zero allocation.
+#[must_use]
+pub fn is_trading_or_mcx_session_at(utc_secs: i64) -> bool {
+    if test_force_outside_market_hours() {
+        return false;
+    }
+    let force_in = TEST_FORCE_IN_MARKET_HOURS.load(std::sync::atomic::Ordering::Relaxed);
+    is_trading_or_mcx_session_with_calendar(installed_session_calendar(), utc_secs, force_in)
+}
+
 /// Whether `utc_secs` falls inside a configured Muhurat trading session on its
 /// IST calendar date. Fails CLOSED (`false`) on out-of-range timestamps. Pure, O(1).
 #[must_use]
@@ -867,6 +1028,79 @@ pub fn secs_until_next_trading_session_open_ist() -> u64 {
     }
     secs_until_next_trading_session_open_with(cal, chrono::Utc::now().timestamp())
 }
+
+/// Calendar-free Mon–Fri MCX-aware seconds until next open (`[09:00, mcx_close)`
+/// on Mon–Fri; otherwise seconds until next Mon–Fri `09:00` IST). Falls back to
+/// `secs_until_market_open_from` on out-of-range timestamps. Pure, O(1).
+#[must_use]
+fn secs_until_next_weekday_mcx_open_at(utc_secs: i64) -> u64 {
+    use chrono::Datelike;
+
+    let secs_today = ist_secs_of_day_at(utc_secs);
+    let Some(ist) = utc_secs
+        .checked_add(i64::from(IST_UTC_OFFSET_SECONDS))
+        .and_then(|ist_secs| chrono::DateTime::from_timestamp(ist_secs, 0))
+    else {
+        return secs_until_market_open_from(secs_today);
+    };
+    let date = ist.date_naive();
+    let open = TICK_PERSIST_START_SECS_OF_DAY_IST;
+    if !is_weekend_date(date) {
+        let close = crate::session_window::mcx_close_secs_of_day_ist(date);
+        if secs_today < close {
+            return u64::from(open.saturating_sub(secs_today));
+        }
+    }
+    let days_until_weekday: u64 = match date.weekday() {
+        chrono::Weekday::Fri => 3,
+        chrono::Weekday::Sat => 2,
+        _ => 1,
+    };
+    days_until_weekday * u64::from(SECONDS_PER_DAY) + u64::from(open) - u64::from(secs_today)
+}
+
+/// Pure calendar-aware seconds until the next NSE or MCX Choice B trading
+/// session open (`0` when currently inside an active NSE, MCX evening, or
+/// special/Muhurat session; weekend `FullDay` capped at `15:45 IST`).
+///
+/// When `calendar` is `None` (or its 14-day lookahead returns `None`), treats
+/// Mon–Fri as open `[09:00, mcx_close_secs_of_day_ist(today_ist))` and sleeps
+/// to the next Mon–Fri `09:00 IST` outside those hours. O(1), zero allocation.
+#[must_use]
+pub fn secs_until_next_trading_or_mcx_open_with(
+    calendar: Option<&TradingCalendar>,
+    utc_secs: i64,
+) -> u64 {
+    if let Some(cal) = calendar
+        && let Some(secs) = cal.secs_until_next_mcx_aware_open(utc_secs)
+    {
+        return secs;
+    }
+    secs_until_next_weekday_mcx_open_at(utc_secs)
+}
+
+/// Returns the number of seconds until the next NSE or MCX Choice B trading
+/// session open by consulting the process-wide calendar installed via
+/// [`set_market_calendar_for_session`], falling back to the Mon–Fri MCX-aware
+/// schedule when no calendar is installed or the calendar lookahead returns `None`.
+///
+/// # Test overrides
+/// - Honours `TEST_FORCE_OUTSIDE_MARKET_HOURS` (test builds only), returning
+///   `TICK_PERSIST_START_SECS_OF_DAY_IST` (`32_400` s).
+/// - When no calendar is installed and `TEST_FORCE_IN_MARKET_HOURS` is set,
+///   returns `0`.
+#[must_use]
+pub fn secs_until_next_trading_or_mcx_open_ist() -> u64 {
+    if test_force_outside_market_hours() {
+        return u64::from(TICK_PERSIST_START_SECS_OF_DAY_IST);
+    }
+    let cal = installed_session_calendar();
+    if cal.is_none() && TEST_FORCE_IN_MARKET_HOURS.load(std::sync::atomic::Ordering::Relaxed) {
+        return 0;
+    }
+    secs_until_next_trading_or_mcx_open_with(cal, chrono::Utc::now().timestamp())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -983,6 +1217,31 @@ mod tests {
         );
         assert!(is_within_trading_session_ist());
         assert_eq!(secs_until_next_market_open_ist(), 0);
+    }
+
+    #[test]
+    fn test_wave51_force_outside_precedence_for_trading_or_mcx() {
+        struct ResetOutside;
+        impl Drop for ResetOutside {
+            fn drop(&mut self) {
+                set_test_force_outside_market_hours(false);
+            }
+        }
+        let _force_in = ForceHours::set(true);
+        let _reset_outside = ResetOutside;
+        let wed_1553 = ist_instant(2026, 6, 17, 15, 53, 0);
+        assert!(is_trading_or_mcx_session_at(wed_1553));
+
+        set_test_force_outside_market_hours(true);
+        assert!(!is_trading_or_mcx_session_now());
+        assert!(!is_trading_or_mcx_session_at(wed_1553));
+        assert_eq!(
+            secs_until_next_trading_or_mcx_open_ist(),
+            u64::from(TICK_PERSIST_START_SECS_OF_DAY_IST)
+        );
+
+        set_test_force_outside_market_hours(false);
+        assert!(is_trading_or_mcx_session_at(wed_1553));
     }
 
     // ----- is_within_trading_session_ist (Wave-Holiday-Gate 2026-05-09) -----
@@ -3076,4 +3335,86 @@ fn test_is_within_mcx_session_with_calendar_weekend_full_day_caps_at_1545() {
         ist_unix(2026, 11, 8, 18, 30, 0),
         false,
     ));
+}
+
+#[cfg(test)]
+#[test]
+fn test_installed_has_mcx_evening_session() {
+    let saturday = chrono::NaiveDate::from_ymd_opt(2026, 6, 20).expect("sat");
+    let sunday = chrono::NaiveDate::from_ymd_opt(2026, 6, 21).expect("sun");
+    let wednesday = chrono::NaiveDate::from_ymd_opt(2026, 6, 17).expect("wed");
+    // Weekends never run a regular MCX evening session regardless of calendar install.
+    assert!(!installed_has_mcx_evening_session(saturday));
+    assert!(!installed_has_mcx_evening_session(sunday));
+    let expected_wed = installed_session_calendar().is_none_or(|cal| {
+        has_mcx_evening_session_on(
+            wednesday,
+            cal.is_trading_day(wednesday),
+            cal.is_muhurat_trading_day(wednesday),
+            cal.own_session_secs(wednesday).is_some(),
+        )
+    });
+    assert_eq!(installed_has_mcx_evening_session(wednesday), expected_wed);
+}
+
+#[cfg(test)]
+#[test]
+fn test_installed_is_weekend_full_day() {
+    let wednesday = chrono::NaiveDate::from_ymd_opt(2026, 6, 17).expect("wed");
+    let saturday = chrono::NaiveDate::from_ymd_opt(2026, 6, 20).expect("sat");
+    assert!(!installed_is_weekend_full_day(wednesday));
+    let expected_sat = installed_session_calendar().is_some_and(|cal| {
+        is_weekend_full_day_on(
+            saturday,
+            cal.is_trading_day(saturday),
+            cal.is_muhurat_trading_day(saturday),
+            cal.own_session_secs(saturday).is_some(),
+        )
+    });
+    assert_eq!(installed_is_weekend_full_day(saturday), expected_sat);
+}
+
+#[cfg(test)]
+#[test]
+fn test_is_trading_or_mcx_session_now() {
+    set_test_force_outside_market_hours(true);
+    let outside = is_trading_or_mcx_session_now();
+    set_test_force_outside_market_hours(false);
+    assert!(
+        !outside,
+        "thread-local outside override must force is_trading_or_mcx_session_now() false"
+    );
+    let _ = is_trading_or_mcx_session_now();
+}
+
+#[cfg(test)]
+#[test]
+fn test_is_trading_or_mcx_session_at() {
+    let ist_unix = |y: i32, m: u32, d: u32, hh: u32, mm: u32, ss: u32| -> i64 {
+        chrono::NaiveDate::from_ymd_opt(y, m, d)
+            .expect("date")
+            .and_hms_opt(hh, mm, ss)
+            .expect("hms")
+            .and_utc()
+            .timestamp()
+            - i64::from(IST_UTC_OFFSET_SECONDS)
+    };
+    set_test_force_outside_market_hours(true);
+    assert!(!is_trading_or_mcx_session_at(ist_unix(
+        2026, 6, 17, 15, 53, 0
+    )));
+    set_test_force_outside_market_hours(false);
+    assert!(!is_trading_or_mcx_session_at(i64::MIN));
+    assert!(!is_trading_or_mcx_session_at(i64::MAX));
+    let _ = is_trading_or_mcx_session_at(ist_unix(2026, 6, 17, 15, 53, 0));
+}
+
+#[cfg(test)]
+#[test]
+fn test_secs_until_next_trading_or_mcx_open_ist() {
+    set_test_force_outside_market_hours(true);
+    let outside = secs_until_next_trading_or_mcx_open_ist();
+    set_test_force_outside_market_hours(false);
+    assert_eq!(outside, u64::from(TICK_PERSIST_START_SECS_OF_DAY_IST));
+    let _ = secs_until_next_trading_or_mcx_open_ist();
 }

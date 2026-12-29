@@ -6685,8 +6685,9 @@ fn spawn_feed_scoreboard_tasks(
     use tickvault_app::feed_scoreboard_boot::{
         PROCESS_DEATH_RECONCILE_DELAY_SECS, ScoreboardStart, day_already_scored_complete,
         decide_scoreboard_start, parse_scoreboard_date_override, reconcile_process_death_episodes,
-        run_feed_scoreboard, sanitize_scoreboard_trigger, scoreboard_trigger_after_auto_stop,
-        scoreboard_trigger_for_date, validate_scoreboard_backfill_date,
+        run_feed_scoreboard, sanitize_scoreboard_trigger, scoreboard_boot_session_day,
+        scoreboard_trigger_after_auto_stop, scoreboard_trigger_for_date,
+        validate_scoreboard_backfill_date,
     };
     use tickvault_common::constants::IST_UTC_OFFSET_SECONDS;
 
@@ -6760,7 +6761,12 @@ fn spawn_feed_scoreboard_tasks(
             ))
             .await;
             // APPROVED: epoch day number fits u64 trivially.
-            let target_ist_day = boot_ist_secs.max(0) as u64 / 86_400;
+            let target_ist_day = boot_ist_secs
+                .saturating_sub(i64::from(
+                    tickvault_common::session_window::ARCHIVE_ROLLOVER_SECS_IST,
+                ))
+                .div_euclid(86_400)
+                .max(0) as u64;
             let trading_date_ist_nanos = i64::try_from(target_ist_day)
                 .unwrap_or(0)
                 .saturating_mul(86_400)
@@ -6787,13 +6793,12 @@ fn spawn_feed_scoreboard_tasks(
     // same-day runs (backfills infer from data alone).
     let sb_feed_runtime = std::sync::Arc::clone(feed_runtime);
     let inner = tokio::spawn(async move {
-        use chrono::{FixedOffset, TimeZone, Timelike, Utc};
+        use chrono::{FixedOffset, TimeZone, Utc};
         let Some(ist_offset) = FixedOffset::east_opt(IST_UTC_OFFSET_SECONDS) else {
             return Err("IST offset construction failed".to_string());
         };
         let boot_ist = ist_offset.from_utc_datetime(&Utc::now().naive_utc());
-        let today_ist = boot_ist.date_naive();
-        let boot_secs_of_day = boot_ist.time().num_seconds_from_midnight();
+        let (today_ist, boot_day, boot_secs_of_day) = scoreboard_boot_session_day(boot_ist);
         let force_now = std::env::var("TICKVAULT_SCOREBOARD_NOW")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
@@ -6836,12 +6841,6 @@ fn spawn_feed_scoreboard_tasks(
         } else {
             None
         };
-        // APPROVED: epoch day number fits u64 trivially.
-        let boot_day = boot_ist
-            .timestamp()
-            .saturating_add(i64::from(IST_UTC_OFFSET_SECONDS))
-            .max(0) as u64
-            / 86_400;
         // Validate both dated and undated forced runs. A future date or a
         // day without a session could otherwise produce a complete row of zeros.
         if refusal.is_none() && force_now && date_override.is_none() {
@@ -6985,15 +6984,8 @@ fn spawn_feed_scoreboard_tasks(
         let (today_day, today_label, run_secs_of_day) =
             if matches!(decision, ScoreboardStart::SleepThenRun(_)) {
                 let run_ist = ist_offset.from_utc_datetime(&Utc::now().naive_utc());
-                let run_ist_secs = Utc::now()
-                    .timestamp()
-                    .saturating_add(i64::from(IST_UTC_OFFSET_SECONDS));
-                (
-                    // APPROVED: epoch day number fits u64 trivially.
-                    run_ist_secs.max(0) as u64 / 86_400,
-                    run_ist.date_naive().format("%Y-%m-%d").to_string(),
-                    run_ist.time().num_seconds_from_midnight(),
-                )
+                let (run_date, run_day, run_secs) = scoreboard_boot_session_day(run_ist);
+                (run_day, run_date.format("%Y-%m-%d").to_string(), run_secs)
             } else {
                 (
                     boot_day,

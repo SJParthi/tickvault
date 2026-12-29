@@ -93,10 +93,14 @@ pub fn may_start_run(secs: u32, session_day_today: bool) -> bool {
     clear_of_stop && clear_of_session
 }
 
-/// The session judged for `date`: 09:15 to 15:30 on a trading day, the
-/// published hours on a Muhurat date, `None` on any other day. Pure.
+/// The session judged for `date`: custom replacing `own_session_secs` first,
+/// else 09:15 to 15:30 on a trading day, the published hours on a Muhurat
+/// date, `None` on any other day. Pure.
 #[must_use]
 pub fn session_of(calendar: &TradingCalendar, date: NaiveDate) -> Option<Session> {
+    if let Some((open, close)) = calendar.own_session_secs(date) {
+        return Session::new(open, close);
+    }
     if calendar.is_trading_day(date) {
         let secs = |s: i64| u32::try_from(s).ok();
         return Session::new(
@@ -106,6 +110,28 @@ pub fn session_of(calendar: &TradingCalendar, date: NaiveDate) -> Option<Session
     }
     let (open, close) = calendar.muhurat_session_secs(date)?;
     Session::new(open, close)
+}
+
+/// Session-extended IST second of day from which `date` may be graded
+/// (relative to `date`'s midnight; may exceed `86_400` on winter MCX
+/// weekdays where `23:59 + 10m = 86_940` = `00:09 D+1`). Pure, O(1).
+#[must_use]
+pub fn mark_from_session_secs(calendar: &TradingCalendar, date: NaiveDate) -> u32 {
+    if tickvault_common::market_hours::has_mcx_evening_session_on(
+        date,
+        calendar.is_trading_day(date),
+        calendar.is_muhurat_trading_day(date),
+        calendar.own_session_secs(date).is_some(),
+    ) {
+        return tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date)
+            .saturating_add(600);
+    }
+    let session_mark = session_of(calendar, date)
+        .map_or(MARK_FROM_SECS_OF_DAY, |s| s.close().saturating_add(1_020));
+    let muhurat_mark = calendar
+        .muhurat_session_secs(date)
+        .map_or(MARK_FROM_SECS_OF_DAY, |(_, end)| end.saturating_add(1_020));
+    MARK_FROM_SECS_OF_DAY.max(session_mark).max(muhurat_mark)
 }
 
 /// The last session day before `date`, looking back at most two weeks. Pure.
@@ -134,6 +160,47 @@ pub fn days_to_look_at(calendar: &TradingCalendar, today: NaiveDate, secs: u32) 
     over.then_some(today)
         .into_iter()
         .chain(session_day_before(calendar, today))
+        .collect()
+}
+
+/// Choice B session-day-aware version of [`days_to_look_at`]: resolves the
+/// logical session day using the `07:30:00 IST` rollover cutoff and waits
+/// until [`mark_from_session_secs`] (`23:44` summer / `00:09 D+1` winter on
+/// weekday MCX sessions, `16:02` on weekend `FullDay` sessions such as Union
+/// Budget Saturday). Pure, O(1).
+#[must_use]
+pub fn days_to_look_at_session(
+    calendar: &TradingCalendar,
+    date_ist: NaiveDate,
+    secs_of_day: u32,
+) -> Vec<NaiveDate> {
+    let session_day =
+        tickvault_common::session_window::archive_session_day_0730(date_ist, secs_of_day);
+    let session_secs =
+        tickvault_common::session_window::session_secs_since_midnight_0730(secs_of_day);
+    let session = session_of(calendar, session_day);
+    let mark_from = mark_from_session_secs(calendar, session_day);
+    let is_mcx_evening = tickvault_common::market_hours::has_mcx_evening_session_on(
+        session_day,
+        calendar.is_trading_day(session_day),
+        calendar.is_muhurat_trading_day(session_day),
+        calendar.own_session_secs(session_day).is_some(),
+    );
+    if let Some(s) = session {
+        let block_open = if is_mcx_evening {
+            s.open()
+                .min(tickvault_common::constants::MCX_OPEN_SECS_OF_DAY_IST)
+        } else {
+            s.open()
+        };
+        if session_secs.saturating_add(RUN_BUDGET_SECS) > block_open && session_secs < mark_from {
+            return Vec::new();
+        }
+    }
+    let over = session.is_some() && session_secs >= mark_from;
+    over.then_some(session_day)
+        .into_iter()
+        .chain(session_day_before(calendar, session_day))
         .collect()
 }
 
@@ -217,16 +284,29 @@ async fn wait_ready(
     exec_url: &str,
     date: NaiveDate,
     today: bool,
+    wait_for_mcx_seal: bool,
 ) -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(READY_WAIT_SECS);
     if today {
-        let readiness = crate::dhan_live_crossverify_boot::live_side_readiness(
-            exec_url,
-            date,
-            day_start_ist_nanos(date),
-            deadline,
-        )
-        .await;
+        let readiness = if wait_for_mcx_seal {
+            crate::dhan_live_crossverify_boot::live_side_readiness_with_clock_for_pass(
+                exec_url,
+                date,
+                day_start_ist_nanos(date),
+                deadline,
+                &|| chrono::Utc::now().timestamp(),
+                true,
+            )
+            .await
+        } else {
+            crate::dhan_live_crossverify_boot::live_side_readiness(
+                exec_url,
+                date,
+                day_start_ist_nanos(date),
+                deadline,
+            )
+            .await
+        };
         if let Some(reason) = crate::expiry_scope_check::readiness_reason(readiness) {
             return Err(reason.to_owned());
         }
@@ -332,19 +412,32 @@ fn flush_from(
     writer.flush()
 }
 
-/// Marks one day.
+/// Marks one day (test wrapper; production calls [`run_day_with_mcx_wait`]).
+#[cfg(test)]
 async fn run_day(
     questdb: &QuestDbConfig,
     date: NaiveDate,
     session: Session,
     today: bool,
 ) -> RunEnd {
+    run_day_with_mcx_wait(questdb, date, session, today, false).await
+}
+
+/// Marks one day, waiting for Choice B MCX close seal when `wait_for_mcx_seal`
+/// is set.
+async fn run_day_with_mcx_wait(
+    questdb: &QuestDbConfig,
+    date: NaiveDate,
+    session: Session,
+    today: bool,
+    wait_for_mcx_seal: bool,
+) -> RunEnd {
     let started = std::time::Instant::now();
     let deadline =
         started + Duration::from_secs(u64::from(RUN_BUDGET_SECS).saturating_sub(WRITE_MARGIN_SECS));
     let read = tokio::time::timeout(
         Duration::from_secs(u64::from(RUN_BUDGET_SECS).saturating_sub(2 * WRITE_MARGIN_SECS)),
-        read_and_build(questdb, date, session, today),
+        read_and_build(questdb, date, session, today, wait_for_mcx_seal),
     );
     let rows = match read.await {
         Ok(Ok(rows)) => rows,
@@ -398,11 +491,12 @@ async fn read_and_build(
     date: NaiveDate,
     session: Session,
     today: bool,
+    wait_for_mcx_seal: bool,
 ) -> Result<DayRows, String> {
     let client = tickvault_storage::http_client::build_probe_client(QUERY_TIMEOUT_SECS)
         .map_err(|e| format!("client: {e}"))?;
     let exec_url = format!("http://{}:{}/exec", questdb.host, questdb.http_port);
-    wait_ready(&client, &exec_url, date, today).await?;
+    wait_ready(&client, &exec_url, date, today, wait_for_mcx_seal).await?;
     let day_start = day_start_ist_nanos(date);
     let gaps_body = read_answer(&client, &exec_url, &gaps_sql(day_start))
         .await
@@ -554,7 +648,9 @@ pub(super) async fn run_evening(
             if config.contract_quality.report_enabled
                 && may_start_run(secs, calendar.is_session_day(today))
             {
-                let candidates: Vec<NaiveDate> = days_to_look_at(&calendar, today, secs)
+                let session_day =
+                    tickvault_common::session_window::archive_session_day_0730(today, secs);
+                let candidates: Vec<NaiveDate> = days_to_look_at_session(&calendar, today, secs)
                     .into_iter()
                     .filter(|d| attempts.get(d).copied().unwrap_or(0) < MAX_ATTEMPTS)
                     .collect();
@@ -575,7 +671,21 @@ pub(super) async fn run_evening(
                     let tried = attempts.entry(date).or_default();
                     *tried += 1;
                     let last = *tried >= MAX_ATTEMPTS;
-                    let end = run_day(&config.questdb, date, session, date == today).await;
+                    let wait_for_mcx_seal =
+                        tickvault_common::market_hours::has_mcx_evening_session_on(
+                            date,
+                            calendar.is_trading_day(date),
+                            calendar.is_muhurat_trading_day(date),
+                            calendar.own_session_secs(date).is_some(),
+                        );
+                    let end = run_day_with_mcx_wait(
+                        &config.questdb,
+                        date,
+                        session,
+                        date == session_day,
+                        wait_for_mcx_seal,
+                    )
+                    .await;
                     finish_run(date, &end, last, &mut attempts);
                     if let RunEnd::Written(count) = end {
                         written.insert(date, count);

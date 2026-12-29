@@ -690,27 +690,14 @@ pub fn evening_restart_blocked_by_muhurat(date: chrono::NaiveDate, secs_ist: u64
 pub const MCX_RESTART_SETTLE_MARGIN_SECS: u32 = 300;
 
 /// Whether `day` runs a regular Choice B MCX evening session: a regular
-/// trading day that is neither a Muhurat day nor replaced by an `own_session`
-/// (drill / shortened special day). Weekends, NSE/MCX holidays, and
-/// Muhurat-only days return `false` so manual off-day WAL drains are never
-/// blocked until `23:59` (Wave 48 C2). O(1).
+/// weekday trading day that is neither a weekend `FullDay` (e.g. Union Budget
+/// Saturday/Sunday when US COMEX/NYMEX is closed), a Muhurat day, nor replaced
+/// by an `own_session` (drill / shortened special day). Weekends, NSE/MCX
+/// holidays, and Muhurat-only days return `false` so manual off-day WAL drains
+/// are never blocked until `23:59` (Wave 48 C2 / Wave 51). O(1).
 #[must_use]
 pub fn is_mcx_trading_day(day: chrono::NaiveDate) -> bool {
-    let info = tickvault_storage::partition_archive::daily_export::session_info(day);
-    if !info.trading {
-        return false;
-    }
-    if tickvault_common::market_hours::installed_calendar_says_muhurat(day).unwrap_or(false) {
-        return false;
-    }
-    let ist_day = u32::try_from(
-        day.signed_duration_since(chrono::NaiveDate::default())
-            .num_days(),
-    )
-    .ok();
-    ist_day
-        .and_then(tickvault_common::market_hours::own_session_on_ist_day)
-        .is_none()
+    tickvault_common::market_hours::installed_has_mcx_evening_session(day)
 }
 
 /// Wave 47 (Quote 71) + Wave 48 (C2): returns `true` when an evening drain

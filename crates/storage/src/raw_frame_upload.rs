@@ -1033,9 +1033,11 @@ fn sidecar_key(canonical: &str, gzip_sha256_hex: &str) -> String {
 /// - On a day whose special session replaces ordinary hours (`own_session_secs`),
 ///   open outside that special window.
 /// - On a regular trading day, closed during
-///   `[09:00, mcx_persist_end_secs_of_day_ist(date))` IST (`23:34` US-DST
-///   summer / `23:59` winter, plus the fallback Muhurat window if the date is
-///   an unpublished Muhurat day).
+///   `[09:00, mcx_persist_end_secs_of_day_ist(date))` IST on weekdays (`23:34`
+///   US-DST summer / `23:59` winter) or `[09:00, 15:45)` IST on a weekend
+///   `FullDay` (e.g. Union Budget Saturday, when MCX runs no evening session),
+///   plus the fallback Muhurat window if the date is an unpublished Muhurat
+///   day.
 /// - On a closed NSE holiday or weekend, open all day unless an unpublished
 ///   Muhurat window applies.
 /// - When `calendar` is `None`, falls back to outside
@@ -1058,8 +1060,12 @@ pub fn upload_window_open_on(
     let Some(date) = chrono::DateTime::from_timestamp(ist_secs, 0).map(|dt| dt.date_naive()) else {
         return !(SESSION_START_SECS_IST..SESSION_END_SECS_IST).contains(&ist_secs_of_day);
     };
-    let in_regular =
-        (SESSION_START_SECS_IST..session_end_secs_ist_on(date)).contains(&ist_secs_of_day);
+    let regular_end = if tickvault_common::market_hours::is_weekend_date(date) {
+        i64::from(tickvault_common::constants::TICK_PERSIST_END_SECS_OF_DAY_IST)
+    } else {
+        session_end_secs_ist_on(date)
+    };
+    let in_regular = (SESSION_START_SECS_IST..regular_end).contains(&ist_secs_of_day);
     let Some(cal) = calendar else {
         let is_weekday = !matches!(date.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun);
         return !(is_weekday && in_regular);
@@ -1083,10 +1089,10 @@ pub fn upload_window_open_on(
 
 /// Whether the scheduled pass may run at `utc_secs`: outside the active
 /// market session according to the installed trading calendar (handling
-/// Muhurat/special sessions, shortened `own_session_secs` days, and NSE
-/// holidays/weekends; falling back to outside
-/// `09:00–mcx_persist_end_secs_of_day_ist(date)` IST on weekdays when no
-/// covering calendar is installed).
+/// Muhurat/special sessions, shortened `own_session_secs` days, weekend
+/// `FullDay` sessions capped at `15:45` IST, and NSE holidays/weekends;
+/// falling back to outside `09:00–mcx_persist_end_secs_of_day_ist(date)` IST
+/// on weekdays when no covering calendar is installed).
 #[must_use]
 pub fn upload_window_open(utc_secs: i64) -> bool {
     use chrono::Datelike as _;
@@ -1099,8 +1105,12 @@ pub fn upload_window_open(utc_secs: i64) -> bool {
     let Some(date) = chrono::DateTime::from_timestamp(ist_secs, 0).map(|dt| dt.date_naive()) else {
         return !(SESSION_START_SECS_IST..SESSION_END_SECS_IST).contains(&ist_secs_of_day);
     };
-    let in_regular =
-        (SESSION_START_SECS_IST..session_end_secs_ist_on(date)).contains(&ist_secs_of_day);
+    let regular_end = if tickvault_common::market_hours::is_weekend_date(date) {
+        i64::from(tickvault_common::constants::TICK_PERSIST_END_SECS_OF_DAY_IST)
+    } else {
+        session_end_secs_ist_on(date)
+    };
+    let in_regular = (SESSION_START_SECS_IST..regular_end).contains(&ist_secs_of_day);
     if tickvault_common::market_hours::installed_special_window_in_force(date, secs_u32)
         .is_some_and(|(start, end)| (start..end).contains(&secs_u32))
     {

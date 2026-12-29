@@ -398,15 +398,25 @@ pub fn add_open_outages(
 }
 
 /// Where an unfinished outage stops counting for the IST day that starts at
-/// `day_start_micros`: the MCX session close for that date (`23:30` summer /
+/// `day_start_micros`: `15:45` on weekend `FullDay` dates (e.g. Union Budget
+/// Saturday), otherwise the MCX session close for that date (`23:30` summer /
 /// `23:55` winter), or now when that is earlier. Pure, O(1).
 ///
 /// Honest limit: regular NSE+MCX close, also on a Muhurat date.
-fn open_outage_end_micros(day_start_micros: i64, now_ist_micros: i64) -> i64 {
+#[must_use]
+pub fn open_outage_end_micros(day_start_micros: i64, now_ist_micros: i64) -> i64 {
     let ist_day = u32::try_from(day_start_micros.div_euclid(86_400 * MICROS_PER_SEC)).unwrap_or(0);
-    let close_secs =
+    let regular_close_secs = tickvault_common::constants::MARKET_CLOSE_IST_NANOS / 1_000_000_000;
+    let is_weekend = i32::try_from(ist_day)
+        .ok()
+        .and_then(chrono::NaiveDate::from_epoch_days)
+        .is_some_and(tickvault_common::market_hours::is_weekend_date);
+    let close_secs = if is_weekend {
+        regular_close_secs
+    } else {
         i64::from(tickvault_common::session_window::mcx_close_secs_for_ist_day(ist_day))
-            .max(tickvault_common::constants::MARKET_CLOSE_IST_NANOS / 1_000_000_000);
+            .max(regular_close_secs)
+    };
     let close = day_start_micros.saturating_add(close_secs.saturating_mul(MICROS_PER_SEC));
     now_ist_micros.min(close)
 }
@@ -636,9 +646,8 @@ pub fn note_rollup_attempt(outcome: RollupAttemptOutcome) {
 /// trading day's `86_400 + s` session tail. Pure, O(1).
 #[must_use]
 pub fn rollup_retry_delay_secs(now_secs_of_day_ist: u32) -> Option<u64> {
-    let session_secs = tickvault_common::session_window::session_secs_since_trading_day_midnight(
-        now_secs_of_day_ist,
-    );
+    let session_secs =
+        tickvault_common::session_window::session_secs_since_midnight_0730(now_secs_of_day_ist);
     let next_start = u64::from(session_secs).saturating_add(ROLLUP_RETRY_INTERVAL_SECS);
     (next_start <= u64::from(ROLLUP_RETRY_DEADLINE_SECS_OF_DAY_IST))
         .then_some(ROLLUP_RETRY_INTERVAL_SECS)

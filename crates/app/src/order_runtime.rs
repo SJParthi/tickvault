@@ -810,17 +810,39 @@ fn ist_day_number(now_utc_secs: i64) -> i64 {
 /// date and second-of-day. Pure, O(1).
 #[must_use]
 pub fn mark_channel_close_is_mid_session(now_utc_secs: i64) -> bool {
+    use tickvault_common::market_hours as mh;
+    use tickvault_common::session_window::mcx_persist_end_secs_of_day_ist;
     let now_ist_secs = now_utc_secs.saturating_add(i64::from(IST_UTC_OFFSET_SECONDS));
     let secs_of_day =
         u32::try_from(now_ist_secs.rem_euclid(i64::from(SECONDS_PER_DAY))).unwrap_or(0);
-    let end_secs = chrono::DateTime::from_timestamp(now_ist_secs, 0)
-        .map(|dt| {
-            tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(dt.date_naive())
-        })
-        .unwrap_or(
-            tickvault_common::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST
-                + tickvault_common::constants::MCX_ARRIVAL_GRACE_SECS,
-        );
+    let Some(dt) = chrono::DateTime::from_timestamp(now_ist_secs, 0) else {
+        return secs_of_day
+            < tickvault_common::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST
+                + tickvault_common::constants::MCX_ARRIVAL_GRACE_SECS;
+    };
+    let date = dt.date_naive();
+    let end_secs = match mh::installed_calendar_session_day(date) {
+        Some(info) if !info.trading => {
+            return info.muhurat_end_secs.is_some_and(|end| {
+                mh::installed_muhurat_session_secs(date)
+                    .map_or(secs_of_day < end, |(s, e)| (s..e).contains(&secs_of_day))
+            });
+        }
+        Some(_) => {
+            if let Ok(day_u32) = u32::try_from(date.to_epoch_days())
+                && let Some((s, e)) = mh::own_session_on_ist_day(day_u32)
+            {
+                return (s..e).contains(&secs_of_day);
+            }
+            if mh::is_weekend_date(date) {
+                TICK_PERSIST_END_SECS_OF_DAY_IST
+            } else {
+                mcx_persist_end_secs_of_day_ist(date)
+            }
+        }
+        None if mh::is_weekend_date(date) => return false,
+        None => mcx_persist_end_secs_of_day_ist(date),
+    };
     secs_of_day < end_secs
 }
 
@@ -838,7 +860,9 @@ fn reconcile_window_ok(secs_of_day: u32) -> bool {
 /// `SessionWindows::contains_with_tail(_, 300)` (preserving Part 1's 5-min
 /// post-close tail on a two-part drill day), while a regular weekday carrying
 /// an extra pre-09:15 or evening Muhurat window opens for BOTH `[09:00, 15:35)`
-/// and the special window (+ 5 min tail). O(1).
+/// and the special window (+ 5 min tail). Weekend `FullDay` sessions (e.g.
+/// Union Budget Saturday) cap at `RECONCILE_WINDOW_END_SECS_OF_DAY_IST`
+/// (`15:50`) since MCX runs no evening session. O(1).
 fn reconcile_window_ok_for_session(
     calendar: &TradingCalendar,
     now_utc_secs: i64,
@@ -854,10 +878,14 @@ fn reconcile_window_ok_for_session(
     if calendar.own_session_secs(date).is_some() {
         return in_special;
     }
-    let mcx_end_with_tail = tickvault_common::session_window::mcx_close_secs_of_day_ist(date)
-        .saturating_add(5 * 60)
-        .min(SECONDS_PER_DAY);
-    let regular_end = RECONCILE_WINDOW_END_SECS_OF_DAY_IST.max(mcx_end_with_tail);
+    let regular_end = if tickvault_common::market_hours::is_weekend_date(date) {
+        RECONCILE_WINDOW_END_SECS_OF_DAY_IST
+    } else {
+        let mcx_end_with_tail = tickvault_common::session_window::mcx_close_secs_of_day_ist(date)
+            .saturating_add(5 * 60)
+            .min(SECONDS_PER_DAY);
+        RECONCILE_WINDOW_END_SECS_OF_DAY_IST.max(mcx_end_with_tail)
+    };
     let in_regular = calendar.is_trading_day(date)
         && (reconcile_window_ok(secs_of_day)
             || (RECONCILE_WINDOW_END_SECS_OF_DAY_IST..regular_end).contains(&secs_of_day));
@@ -1017,9 +1045,13 @@ pub fn daily_reset_secs_for_date(calendar: &TradingCalendar, date: chrono::Naive
             .clamp(DAILY_RESET_SECS_OF_DAY_IST, SECONDS_PER_DAY);
     }
     if calendar.is_trading_day(date) {
-        let mcx_reset = tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date)
-            .saturating_add(60)
-            .min(SECONDS_PER_DAY);
+        let mcx_reset = if tickvault_common::market_hours::is_weekend_date(date) {
+            DAILY_RESET_SECS_OF_DAY_IST
+        } else {
+            tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date)
+                .saturating_add(60)
+                .min(SECONDS_PER_DAY)
+        };
         if calendar.is_muhurat_trading_day(date) {
             return match calendar.muhurat_session_secs(date) {
                 Some((_start, end)) => end
@@ -7708,6 +7740,98 @@ mod tests {
         assert_eq!(
             recon.divergences, 0,
             "O(N+M) restored union baseline must reconcile cleanly with zero false divergences"
+        );
+    }
+
+    #[test]
+    fn test_wave51_budget_saturday_reconcile_window_and_daily_reset() {
+        use tickvault_common::config::MuhuratTradingEntry;
+        use tickvault_common::special_days::{
+            SpecialDayEntry, SpecialDayKind, SpecialSessionsConfig,
+        };
+        let cal = TradingCalendar::from_config(&tickvault_common::config::TradingConfig {
+            market_open_time: "09:15:00".to_owned(),
+            market_close_time: "15:30:00".to_owned(),
+            order_cutoff_time: "15:29:00".to_owned(),
+            data_collection_start: "09:00:00".to_owned(),
+            data_collection_end: "15:45:00".to_owned(),
+            timezone: "Asia/Kolkata".to_owned(),
+            max_orders_per_second: 10,
+            nse_holidays: Vec::new(),
+            muhurat_trading_dates: vec![MuhuratTradingEntry {
+                date: "2026-01-31".to_owned(),
+                name: "Union Budget Saturday".to_owned(),
+                session_start_ist: "09:00".to_owned(),
+                session_end_ist: "15:45".to_owned(),
+            }],
+            nse_mock_trading_dates: Vec::new(),
+        })
+        .and_then(|c| {
+            c.with_special_days(&SpecialSessionsConfig {
+                order_rules_enabled: false,
+                days: vec![SpecialDayEntry {
+                    date: "2026-01-31".to_owned(),
+                    kind: SpecialDayKind::FullDay,
+                    circular: "NSE/BUDGET/2026".to_owned(),
+                    break_start_ist: String::new(),
+                    break_end_ist: String::new(),
+                }],
+                strategy_rules: Vec::new(),
+            })
+        })
+        .expect("calendar");
+        let ist_ts = |y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32| -> (i64, u32) {
+            let dt = chrono::NaiveDate::from_ymd_opt(y, mo, d)
+                .unwrap()
+                .and_hms_opt(h, mi, s)
+                .unwrap();
+            let utc = dt.and_utc().timestamp() - i64::from(IST_UTC_OFFSET_SECONDS);
+            (utc, h * 3600 + mi * 60 + s)
+        };
+        let budget_sat = chrono::NaiveDate::from_ymd_opt(2026, 1, 31).unwrap();
+        let closed_sun = chrono::NaiveDate::from_ymd_opt(2026, 2, 1).unwrap();
+        let winter_fri = chrono::NaiveDate::from_ymd_opt(2026, 1, 30).unwrap();
+        let summer_tue = chrono::NaiveDate::from_ymd_opt(2026, 7, 14).unwrap();
+
+        // Budget Saturday reconcile window opens [09:00, 15:50) (RECONCILE_WINDOW_END_SECS_OF_DAY_IST)
+        // and closes at 15:50 (no evening MCX).
+        let (u_0859, s_0859) = ist_ts(2026, 1, 31, 8, 59, 59);
+        let (u_0900, s_0900) = ist_ts(2026, 1, 31, 9, 0, 0);
+        let (u_1549, s_1549) = ist_ts(2026, 1, 31, 15, 49, 59);
+        let (u_1550, s_1550) = ist_ts(2026, 1, 31, 15, 50, 0);
+        let (u_1800, s_1800) = ist_ts(2026, 1, 31, 18, 0, 0);
+        assert!(!reconcile_window_ok_for_session(&cal, u_0859, s_0859));
+        assert!(reconcile_window_ok_for_session(&cal, u_0900, s_0900));
+        assert!(reconcile_window_ok_for_session(&cal, u_1549, s_1549));
+        assert!(!reconcile_window_ok_for_session(&cal, u_1550, s_1550));
+        assert!(!reconcile_window_ok_for_session(&cal, u_1800, s_1800));
+
+        // Closed Sunday: never reconciles.
+        let (su_1000, ss_1000) = ist_ts(2026, 2, 1, 10, 0, 0);
+        assert!(!reconcile_window_ok_for_session(&cal, su_1000, ss_1000));
+
+        // Winter Friday & summer Tuesday keep evening MCX reconcile tails.
+        let (fu_2359, fs_2359) = ist_ts(2026, 1, 30, 23, 59, 59);
+        assert!(reconcile_window_ok_for_session(&cal, fu_2359, fs_2359));
+        let (tu_2334, ts_2334) = ist_ts(2026, 7, 14, 23, 34, 59);
+        let (tu_2335, ts_2335) = ist_ts(2026, 7, 14, 23, 35, 0);
+        assert!(reconcile_window_ok_for_session(&cal, tu_2334, ts_2334));
+        assert!(!reconcile_window_ok_for_session(&cal, tu_2335, ts_2335));
+
+        // daily_reset_secs_for_date: Budget Sat resets at 16:00, closed Sun at 16:00,
+        // winter Fri at 24:00, summer Tue at 23:35.
+        assert_eq!(
+            daily_reset_secs_for_date(&cal, budget_sat),
+            DAILY_RESET_SECS_OF_DAY_IST
+        );
+        assert_eq!(
+            daily_reset_secs_for_date(&cal, closed_sun),
+            DAILY_RESET_SECS_OF_DAY_IST
+        );
+        assert_eq!(daily_reset_secs_for_date(&cal, winter_fri), SECONDS_PER_DAY);
+        assert_eq!(
+            daily_reset_secs_for_date(&cal, summer_tue),
+            23 * 3600 + 35 * 60
         );
     }
 }

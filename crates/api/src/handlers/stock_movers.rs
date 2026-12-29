@@ -561,7 +561,13 @@ fn plan_read(
     let observed = now_ist.and_utc().timestamp() - IST_UTC_OFFSET_SECONDS_I64;
     let read_at = read_at_ist.map(|at| at.min(now_ist));
     let open = market_open && read_at.is_none();
-    let at = read_at.unwrap_or(now_ist);
+    let at = read_at.unwrap_or_else(|| {
+        if open {
+            now_ist
+        } else {
+            fno_stocks::closed_read_anchor(now_ist)
+        }
+    });
     let window = if open {
         Some((
             fno_stocks::window_start(now_ist),
@@ -1214,7 +1220,13 @@ mod oracle {
         let total = list.len();
         let read_at = read_at_ist.map(|at| at.min(now_ist));
         let open = market_open && read_at.is_none();
-        let at = read_at.unwrap_or(now_ist);
+        let at = read_at.unwrap_or_else(|| {
+            if open {
+                now_ist
+            } else {
+                fno_stocks::closed_read_anchor(now_ist)
+            }
+        });
         let closed_window = if open {
             None
         } else {
@@ -3328,6 +3340,110 @@ mod tests {
         assert!(cache.get(today, 2, t).is_none());
         assert_eq!(cache.get(other, 1, t).as_deref(), Some(&2));
         assert_eq!(cache.get(third, 1, t).as_deref(), Some(&4));
+    }
+
+    #[test]
+    fn test_wave51_plan_read_and_settled_reuse_across_midnight() {
+        let dec31_start = at("2026-12-31 09:15:00");
+        let dec31_end = at("2026-12-31 15:40:00");
+        let dec31_cas_end = at("2026-12-31 15:45:00");
+
+        // Live closed reads at 23:55:00 Dec 31 and 00:00:00..07:29:59 Jan 1 all plan
+        // the exact same Dec 31 closed window and closed_read_key.
+        let key_2355 = closed_read_key(clock("2026-12-31 23:55:00", false)).expect("23:55 key");
+        assert_eq!(key_2355.date_ist, "2026-12-31");
+        assert_eq!(
+            key_2355.window_end_ist_secs,
+            dec31_cas_end.and_utc().timestamp()
+        );
+        for ts in [
+            "2027-01-01 00:00:00",
+            "2027-01-01 00:20:00",
+            "2027-01-01 07:29:59",
+        ] {
+            let plan = plan_read(at(ts), false, None);
+            assert!(!plan.open, "{ts}");
+            assert_eq!(plan.at, at("2026-12-31 23:59:59"), "{ts}");
+            assert_eq!(plan.window, Some((dec31_start, dec31_end, true)), "{ts}");
+            assert_eq!(
+                plan.auction_window,
+                Some((dec31_start, dec31_cas_end)),
+                "{ts}"
+            );
+            assert_eq!(
+                closed_read_key(clock(ts, false)),
+                Some(key_2355.clone()),
+                "{ts}"
+            );
+        }
+
+        // At 07:30:00 Jan 1, live closed read transitions cleanly to BeforeSession on 2027-01-01.
+        let plan_0730 = plan_read(at("2027-01-01 07:30:00"), false, None);
+        assert_eq!(plan_0730.at, at("2027-01-01 07:30:00"));
+        assert_eq!(plan_0730.window, None);
+        assert_eq!(plan_0730.auction_window, None);
+        assert_eq!(closed_read_key(clock("2027-01-01 07:30:00", false)), None);
+
+        // Explicit historical read_at_ist = Some(2027-01-01 00:20:00) is NOT rolled back.
+        let explicit = plan_read(
+            at("2027-01-01 00:25:00"),
+            false,
+            Some(at("2027-01-01 00:20:00")),
+        );
+        assert_eq!(explicit.at, at("2027-01-01 00:20:00"));
+        assert_eq!(explicit.window, None);
+
+        // Live open read is never anchored backward.
+        let open_plan = plan_read(at("2027-01-01 00:20:00"), true, None);
+        assert!(open_plan.open);
+        assert_eq!(open_plan.at, at("2027-01-01 00:20:00"));
+
+        // settled_reuse hits cleanly across 23:55:00 -> 00:00:00 -> 00:20:00 -> 07:29:59
+        // and rejects at 07:30:00 or explicit historical Jan 1 read_at_ist.
+        let first = clock("2026-12-31 23:55:00", false);
+        let held = assemble_universe(
+            &plan_read(first.now_ist, false, None),
+            None,
+            None,
+            Fetched::Rows(vec![TickRow {
+                security_id: 2,
+                segment_code: EXCHANGE_SEGMENT_NSE_EQ,
+                ltp: 110.0,
+                close: Some(100.0),
+                session_open: None,
+                session_high: None,
+                session_low: None,
+                volume: Some(5),
+                avg_price: None,
+                ts: at("2026-12-31 15:42:00"),
+            }]),
+        );
+        for ts in [
+            "2027-01-01 00:00:00",
+            "2027-01-01 00:20:00",
+            "2027-01-01 07:29:59",
+        ] {
+            let later = clock(ts, false);
+            let reused = settled_reuse(&held, later, None)
+                .expect("settled_reuse must hit across midnight before 07:30");
+            assert_eq!(reused.trading_date_ist, "2026-12-31", "{ts}");
+            assert_eq!(reused.observed_at_epoch_secs, later.now_epoch, "{ts}");
+            assert_eq!(
+                reused.read_at_ist_secs,
+                at("2026-12-31 23:59:59").and_utc().timestamp(),
+                "{ts}"
+            );
+            assert_eq!(reused.prices, held.prices, "{ts}");
+        }
+        assert!(settled_reuse(&held, clock("2027-01-01 07:30:00", false), None).is_none());
+        assert!(
+            settled_reuse(
+                &held,
+                clock("2027-01-01 00:25:00", false),
+                Some(at("2027-01-01 00:20:00")),
+            )
+            .is_none()
+        );
     }
 }
 

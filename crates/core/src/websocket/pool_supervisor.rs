@@ -1621,10 +1621,29 @@ pub const fn main_recovery_sample_ms(
     elapsed_ms: i64,
     now_secs_of_day_ist: u32,
 ) -> Option<i64> {
-    if !is_main_feed || !was_ever_delivered || elapsed_ms < 0 {
-        return None;
-    }
-    if now_secs_of_day_ist >= MAIN_RECOVERY_WINDOW_CLOSE_SECS_OF_DAY_IST {
+    main_recovery_sample_ms_until(
+        is_main_feed,
+        was_ever_delivered,
+        elapsed_ms,
+        now_secs_of_day_ist,
+        MAIN_RECOVERY_WINDOW_CLOSE_SECS_OF_DAY_IST,
+    )
+}
+
+/// [`main_recovery_sample_ms`] with an explicit IST close boundary (`close_secs_ist`).
+#[must_use]
+pub const fn main_recovery_sample_ms_until(
+    is_main_feed: bool,
+    was_ever_delivered: bool,
+    elapsed_ms: i64,
+    now_secs_of_day_ist: u32,
+    close_secs_ist: u32,
+) -> Option<i64> {
+    if !is_main_feed
+        || !was_ever_delivered
+        || elapsed_ms < 0
+        || now_secs_of_day_ist >= close_secs_ist
+    {
         return None;
     }
     let dial_started_ms = (now_secs_of_day_ist as i64) * 1000 - elapsed_ms;
@@ -5383,11 +5402,16 @@ impl ConnectionSupervisor {
                         // The alarmed main-feed peak: re-dials only, inside
                         // the continuous session (see main_recovery_sample_ms).
                         let elapsed_ms = i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX);
-                        if let Some(sample_ms) = main_recovery_sample_ms(
+                        let (now_secs_ist, recovery_close_ist) =
+                            tickvault_common::market_hours::now_ist_secs_and_mcx_recovery_close(
+                                MAIN_RECOVERY_WINDOW_CLOSE_SECS_OF_DAY_IST,
+                            );
+                        if let Some(sample_ms) = main_recovery_sample_ms_until(
                             self.slot.endpoint == DhanEndpointType::MainFeed,
                             was_ever_delivered,
                             elapsed_ms,
-                            tickvault_common::market_hours::now_ist_secs_of_day(),
+                            now_secs_ist,
+                            recovery_close_ist,
                         ) {
                             record_main_feed_recovery_ms(sample_ms);
                         }
@@ -21460,7 +21484,7 @@ mod tests {
         let arm = &tail[..end];
         for marker in [
             "let was_ever_delivered = self.ever_delivered;",
-            "main_recovery_sample_ms(",
+            "main_recovery_sample_ms_until(",
             "record_main_feed_recovery_ms(sample_ms)",
             "self.ever_delivered = true;",
         ] {

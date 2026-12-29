@@ -1288,9 +1288,18 @@ pub(crate) fn ticks_light(
 }
 
 /// Whether late quotes are left out of the database today: `start` is the
-/// first IST day they are, `None` while they are stored. Pure.
-fn late_quotes_in_raw_only(start: Option<chrono::NaiveDate>, ist_now: i64) -> bool {
-    let today = chrono::DateTime::from_timestamp(ist_now, 0).map(|t| t.date_naive());
+/// first IST day they are, `None` while they are stored. Uses the `07:30 IST`
+/// session-day rollover so `00:00:00..07:29:59 D+1` stays on session day `D`.
+/// Pure.
+#[must_use]
+pub fn late_quotes_in_raw_only(start: Option<chrono::NaiveDate>, ist_now: i64) -> bool {
+    use chrono::Timelike;
+    let today = chrono::DateTime::from_timestamp(ist_now, 0).map(|dt| {
+        tickvault_common::session_window::archive_session_day_0730(
+            dt.date_naive(),
+            dt.num_seconds_from_midnight(),
+        )
+    });
     start.is_some_and(|from| today.is_some_and(|day| from <= day))
 }
 

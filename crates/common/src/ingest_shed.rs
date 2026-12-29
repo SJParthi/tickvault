@@ -752,12 +752,15 @@ pub fn seconds_to_disk_full(
 /// Uses the exchange calendar when present:
 /// - On a day whose special/Muhurat session replaces ordinary hours
 ///   ([`TradingCalendar::own_session_secs`]), counts down to that session's end.
-/// - On a regular trading day, counts down to
+/// - On a regular weekday trading day, counts down to
 ///   [`crate::session_window::mcx_persist_end_secs_of_day_ist`] (`23:34 IST`
 ///   summer / `23:59 IST` winter, Choice B MCX close + arrival grace) so
 ///   burn-rate disk exhaustion protection stays armed across both NSE
 ///   (`09:00..15:45`) and MCX (`09:00..23:59`) live trading (extended if the
-///   calendar also schedules an even later special session).
+///   calendar also schedules an even later special session); on a weekend
+///   `FullDay` trading day (e.g. Union Budget Saturday/Sunday, when US
+///   COMEX/NYMEX is closed), caps at `TICK_PERSIST_END_SECS_OF_DAY_IST`
+///   (`15:45 IST`).
 /// - On a non-regular Muhurat trading day (weekend/holiday Diwali session),
 ///   counts down to the published Muhurat end, or
 ///   `MUHURAT_PERSIST_END_SECS_OF_DAY_IST` if times are not yet published.
@@ -773,14 +776,20 @@ pub fn seconds_left_in_capture_window_on(
     date: chrono::NaiveDate,
     secs_of_day_ist: u32,
 ) -> Option<u32> {
-    let regular_end = crate::session_window::mcx_persist_end_secs_of_day_ist(date);
     let Some(cal) = calendar else {
-        return regular_end.checked_sub(secs_of_day_ist);
+        return crate::session_window::mcx_persist_end_secs_of_day_ist(date)
+            .checked_sub(secs_of_day_ist);
     };
     if let Some((_start, own_end)) = cal.own_session_secs(date) {
         return own_end.checked_sub(secs_of_day_ist);
     }
     if cal.is_trading_day(date) {
+        let regular_end =
+            if crate::market_hours::has_mcx_evening_session_on(date, true, false, false) {
+                crate::session_window::mcx_persist_end_secs_of_day_ist(date)
+            } else {
+                crate::constants::TICK_PERSIST_END_SECS_OF_DAY_IST
+            };
         let mut end = regular_end;
         if let Some((_start, special_end)) = cal.muhurat_session_secs(date) {
             end = end.max(special_end);

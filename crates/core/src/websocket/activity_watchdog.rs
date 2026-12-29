@@ -36,7 +36,7 @@ use std::time::Duration;
 // drives the real `note_activity` / `ProgressProbe` through every interleaving.
 use crate::sync::AtomicU64;
 
-use tickvault_common::market_hours::is_trading_session_now;
+use tickvault_common::market_hours::is_trading_or_mcx_session_now;
 use tokio::sync::Notify;
 // NOTE: Use `tokio::time::Instant` instead of `std::time::Instant` so the
 // watchdog honours the paused clock in `#[tokio::test(start_paused = true)]`.
@@ -308,9 +308,10 @@ impl ActivityWatchdog {
                 //   is truly dead) will trigger reconnect via the normal
                 //   error path; we just do not use the watchdog to drive
                 //   reconnect when the server is intentionally quiet.
-                // Wave-33: calendar-aware trading session gate (weekday +
-                // NSE holiday exclusion + Muhurat evening sessions).
-                if is_trading_session_now() {
+                // Wave-51: calendar-aware NSE + MCX Choice B trading session
+                // gate (weekday + MCX evening 23:30/23:55 IST + holiday
+                // exclusion + Budget Saturday 15:45 cap + Muhurat sessions).
+                if is_trading_or_mcx_session_now() {
                     if self.probe_before_reconnect {
                         self.notify.notify_one();
                         return;
@@ -617,7 +618,7 @@ mod tests {
     /// paused-clock tests that set the test-force override.
     #[test]
     fn test_is_within_market_hours_ist_returns_bool_no_panic() {
-        let _ = super::is_trading_session_now();
+        let _ = super::is_trading_or_mcx_session_now();
     }
 
     #[test]

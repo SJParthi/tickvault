@@ -776,6 +776,38 @@ pub fn session_secs_since_trading_day_midnight(ist_secs_of_day: u32) -> u32 {
     }
 }
 
+/// Choice B archive/scheduler rollover cutoff: `07:30:00 IST` (`27_000` s).
+pub const ARCHIVE_ROLLOVER_SECS_IST: u32 = 7 * 3_600 + 30 * 60;
+
+/// Resolves the logical session day using the `07:30:00 IST` rollover cutoff.
+/// Times in `00:00:00..07:29:59 IST` belong to `ist_date - 1 day`;
+/// times `>= 07:30:00 IST` belong to `ist_date`. O(1).
+#[inline]
+#[must_use]
+pub fn archive_session_day_0730(
+    ist_date: chrono::NaiveDate,
+    ist_secs_of_day: u32,
+) -> chrono::NaiveDate {
+    if ist_secs_of_day < ARCHIVE_ROLLOVER_SECS_IST {
+        ist_date.pred_opt().unwrap_or(ist_date)
+    } else {
+        ist_date
+    }
+}
+
+/// Session-extended seconds since trading-day midnight using the `07:30:00 IST` cutoff.
+/// Times in `00:00:00..07:29:59 IST` add `SECONDS_PER_DAY` (`86_400`);
+/// times `>= 07:30:00 IST` return `ist_secs_of_day` unchanged. O(1).
+#[inline]
+#[must_use]
+pub fn session_secs_since_midnight_0730(ist_secs_of_day: u32) -> u32 {
+    if ist_secs_of_day < ARCHIVE_ROLLOVER_SECS_IST {
+        ist_secs_of_day.saturating_add(SECONDS_PER_DAY)
+    } else {
+        ist_secs_of_day
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
