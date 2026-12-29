@@ -96,8 +96,10 @@ mod tests {
                 isin: "INE002A01018".to_owned(),
                 security_id: 2885,
                 exchange_segment: ExchangeSegment::NseEquity,
+                via_isin: true,
             }],
             unresolved: Vec::new(),
+            symbol_fallbacks: Vec::new(),
         }
     }
 

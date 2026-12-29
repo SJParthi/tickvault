@@ -606,6 +606,7 @@ mod tests {
                 exchange_segment: 1,
             }],
             option_stocks: vec![],
+            symbol_fallbacks: vec![],
         };
         let ordinary = serde_json::to_vec(&artifact).unwrap();
         artifact.mtf.current = Some(terms(100, 3.75));

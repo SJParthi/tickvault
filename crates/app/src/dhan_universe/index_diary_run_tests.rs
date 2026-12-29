@@ -37,9 +37,11 @@ fn outcome(n: u64, gone: u64) -> JoinOutcome {
                 isin: format!("INE{i:09}"),
                 security_id: i + 1,
                 exchange_segment: ExchangeSegment::NseEquity,
+                via_isin: true,
             })
             .collect(),
         unresolved: Vec::new(),
+        symbol_fallbacks: Vec::new(),
     }
 }
 

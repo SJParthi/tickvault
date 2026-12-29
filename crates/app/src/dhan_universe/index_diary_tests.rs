@@ -271,6 +271,7 @@ fn sample_outcome() -> JoinOutcome {
         isin: isin.to_owned(),
         security_id,
         exchange_segment: ExchangeSegment::NseEquity,
+        via_isin: true,
     };
     JoinOutcome {
         resolved: vec![
@@ -295,6 +296,7 @@ fn sample_outcome() -> JoinOutcome {
                 },
             ),
         ],
+        symbol_fallbacks: Vec::new(),
     }
 }
 

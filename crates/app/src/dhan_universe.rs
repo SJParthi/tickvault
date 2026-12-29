@@ -50,8 +50,8 @@ use tickvault_common::constants::{
     IST_UTC_OFFSET_SECONDS_I64, MAX_CSV_BODY_BYTES,
 };
 use tickvault_core::instrument::master_csv::{
-    Constituent, JoinOutcome, NSE_MEMBERSHIP_TOLERANCE, build_isin_index, join_constituents,
-    parse_detailed_master, split_csv_line,
+    Constituent, JoinOutcome, NSE_MEMBERSHIP_TOLERANCE, SymbolFallback, build_isin_index,
+    join_constituents, parse_detailed_master, split_csv_line,
 };
 use tickvault_core::instrument::master_download::{
     build_hardened_csv_client, csv_body_near_cap, fetch_csv_hardened, fetch_csv_with_provenance,
@@ -414,6 +414,11 @@ struct MappingArtifact {
     /// (`dhan_live_universe::parse_mapping_artifact`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     option_stocks: Vec<MappingEntry>,
+    /// Constituents whose listed ISIN was absent from Dhan's master (e.g.
+    /// stock-split ISIN rollover) and that resolved unambiguously by symbol in
+    /// NSE series `EQ`. Omitted when empty (zero bytes on ordinary days).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    symbol_fallbacks: Vec<String>,
 }
 
 impl MappingArtifact {
@@ -615,10 +620,46 @@ fn distinct_instrument_count(mappings: &[MappingEntry]) -> usize {
 /// row with no `UNDERLYING_SYMBOL` falls back to `SYMBOL_NAME` rather than
 /// being dropped — never guessed from anything else. O(1), no allocation.
 pub(crate) fn equity_ticker(row: &tickvault_core::instrument::master_csv::MasterRow) -> &str {
-    if row.underlying_symbol.is_empty() {
-        row.symbol_name.as_str()
-    } else {
-        row.underlying_symbol.as_str()
+    row.nse_equity_ticker()
+}
+
+/// Logs each share whose listed ISIN was absent from Dhan's master (e.g. a
+/// stock-split ISIN rollover) and that resolved unambiguously by symbol in NSE
+/// series `EQ`, grouped once per `(symbol, listed_isin, master_isin,
+/// security_id)` so multi-index shares emit one structured audit line naming
+/// every index list covered. Cold path, once per daily build.
+fn log_symbol_fallbacks(date: &str, fallbacks: &[SymbolFallback]) {
+    if fallbacks.is_empty() {
+        return;
+    }
+    let mut grouped: std::collections::BTreeMap<(&str, &str, &str, u64), Vec<&str>> =
+        std::collections::BTreeMap::new();
+    for fb in fallbacks {
+        grouped
+            .entry((
+                fb.symbol.as_str(),
+                fb.listed_isin.as_str(),
+                fb.master_isin.as_str(),
+                fb.security_id,
+            ))
+            .or_default()
+            .push(fb.index_name.as_str());
+    }
+    metrics::counter!("tv_dhan_universe_symbol_fallback_resolved_total")
+        .increment(grouped.len() as u64);
+    for ((symbol, listed_isin, master_isin, security_id), indexes) in grouped {
+        warn!(
+            source = "isin_missing_eq_symbol_fallback",
+            date,
+            symbol,
+            listed_isin,
+            master_isin,
+            security_id,
+            lists = indexes.len(),
+            indexes = %indexes.join(","),
+            "dhan-nse-mapping: listed ISIN absent from Dhan master (e.g. stock-split ISIN \
+             rollover); matched share unambiguously by symbol in NSE series EQ"
+        );
     }
 }
 
@@ -1412,6 +1453,7 @@ async fn build_once(
         // retries; the next success rewrites both.
         tickvault_storage::off_worker::off_worker(|| {
             let partial = join_constituents(&constituents, &index);
+            log_symbol_fallbacks(date, &partial.symbol_fallbacks);
             write_narrowed_spot_artifacts(date, &master, &partial);
         });
         error!(
@@ -1438,6 +1480,7 @@ async fn build_once(
     // 3. The join — the actual deliverable.
     let outcome =
         tickvault_storage::off_worker::off_worker(|| join_constituents(&constituents, &index));
+    log_symbol_fallbacks(date, &outcome.symbol_fallbacks);
     let fraction = outcome.unresolved_fraction();
     // Every stock that did not match cleanly, by name, below the tolerance too.
     crate::coverage_names::check_names(date, &master, &outcome);
@@ -1671,11 +1714,9 @@ async fn persist_constituents(
                     exchange_segment: r.exchange_segment.as_str(),
                     symbol_name: &r.symbol,
                     isin: &r.isin,
-                    // Every row here came from the ISIN primary key — the join
-                    // has no symbol-fallback path. Stamped true honestly, not
-                    // by default: if a fallback is ever added, this must
-                    // become per-row or the provenance column starts lying.
-                    via_isin: true,
+                    // Per-row provenance: `true` for primary ISIN matches,
+                    // `false` for NSE `EQ` symbol fallback on stock-split days.
+                    via_isin: r.via_isin,
                     source: CONSTITUENCY_SOURCE,
                     dry_run: false,
                     feed: tickvault_storage::index_constituency_persistence::INDEX_CONSTITUENCY_FEED_DHAN,
@@ -1864,6 +1905,16 @@ fn write_broad_mapping(
             })
             .collect(),
         option_stocks: Vec::new(),
+        symbol_fallbacks: outcome
+            .symbol_fallbacks
+            .iter()
+            .map(|f| {
+                format!(
+                    "{}/{} ({} -> {} id={}) EqSymbolFallback",
+                    f.index_name, f.symbol, f.listed_isin, f.master_isin, f.security_id
+                )
+            })
+            .collect(),
     };
     // The indices go in AFTER the constituents so the join's own output is
     // never reordered by this addition — a diff between two days stays a diff
@@ -3703,6 +3754,7 @@ mod tests {
             isin: format!("INE{security_id:09}"),
             security_id,
             exchange_segment: tickvault_common::types::ExchangeSegment::NseEquity,
+            via_isin: true,
         }
     }
 
@@ -3819,6 +3871,7 @@ mod tests {
                         isin: format!("INE{i:09}"),
                         security_id: i as u64 + 1,
                         exchange_segment: tickvault_common::types::ExchangeSegment::NseEquity,
+                        via_isin: true,
                     },
                 )
                 .collect(),
@@ -3826,6 +3879,7 @@ mod tests {
                 .map(|_| miss(NTM_INDEX_NAME))
                 .chain((0..other_miss).map(|_| miss("Nifty Bank")))
                 .collect(),
+            symbol_fallbacks: Vec::new(),
         };
         assert!(ntm_list_joined(&outcome(98, 2, 500)), "2% is inside");
         assert!(!ntm_list_joined(&outcome(97, 3, 0)), "3% is not");
@@ -3891,6 +3945,7 @@ mod tests {
                 resolved("Nifty Microcap 250", "TINYCO", 5555),
             ],
             unresolved: Vec::new(),
+            symbol_fallbacks: Vec::new(),
         };
         let out = ntm_spot_mappings(&master, &outcome);
         let ids: Vec<u64> = out
@@ -3944,6 +3999,7 @@ mod tests {
         let outcome = JoinOutcome {
             resolved: vec![resolved(NTM_INDEX_NAME, "RELIANCE", 2885)],
             unresolved: Vec::new(),
+            symbol_fallbacks: Vec::new(),
         };
         let held = ntm_spot_mappings(&master, &outcome);
         let added: Vec<u64> = option_stocks_not_in(&held, &master)
@@ -3986,6 +4042,7 @@ mod tests {
         let outcome = JoinOutcome {
             resolved: vec![resolved("Nifty 50", "RELIANCE", 2885)],
             unresolved: Vec::new(),
+            symbol_fallbacks: Vec::new(),
         };
         let index = build_isin_index(&master);
         let dir = sweep_scratch_dir("option-stock-in-mapping");
@@ -4013,8 +4070,10 @@ mod tests {
         let ordinary = write(&JoinOutcome {
             resolved: vec![resolved(NTM_INDEX_NAME, "BOSCHLTD", 2181)],
             unresolved: Vec::new(),
+            symbol_fallbacks: Vec::new(),
         });
         assert!(!ordinary.contains("option_stocks"), "{ordinary}");
+        assert!(!ordinary.contains("symbol_fallbacks"), "{ordinary}");
         drop(std::fs::remove_dir_all(&dir));
     }
 
@@ -4039,6 +4098,7 @@ mod tests {
         let outcome = JoinOutcome {
             resolved: vec![resolved(NTM_INDEX_NAME, "RELIANCE", 2885)],
             unresolved: Vec::new(),
+            symbol_fallbacks: Vec::new(),
         };
         let out = ntm_spot_mappings(&master, &outcome);
         let idx: Vec<u64> = out
@@ -4081,6 +4141,7 @@ mod tests {
         let outcome = JoinOutcome {
             resolved: vec![resolved("Nifty 50", "RELIANCE", 2885)],
             unresolved: Vec::new(),
+            symbol_fallbacks: Vec::new(),
         };
         let out = ntm_spot_mappings(&master, &outcome);
         assert_eq!(
@@ -4347,6 +4408,7 @@ mod tests {
         let outcome = JoinOutcome {
             resolved: vec![resolved(NTM_INDEX_NAME, "RELIANCE", 2885)],
             unresolved: Vec::new(),
+            symbol_fallbacks: Vec::new(),
         };
         let lock = write_broad_mapping(
             &dir,
@@ -4502,5 +4564,150 @@ mod tests {
             res.is_ok(),
             "disabled rider must exit cleanly without panic"
         );
+    }
+
+    #[test]
+    fn test_regression_point12_stock_split_eq_symbol_fallback_end_to_end() {
+        use tickvault_core::instrument::master_csv::{Constituent, InstrumentClass};
+
+        // Real stock-split shape (BOSCHLTD 23 Dec + STYLAMIND Fri 8 Jan 2027):
+        // Dhan detailed master carries NEW ISINs with ticker in UNDERLYING_SYMBOL
+        // and company name in SYMBOL_NAME; NSE index CSVs still carry OLD valid
+        // ISO-6166 ISINs.
+        let eq_row = |id: u64, isin: &str, ticker: &str, company: &str| {
+            let mut r = master_row(id, company, "NSE", InstrumentClass::Equity);
+            r.segment = "E".to_owned();
+            r.isin = isin.to_owned();
+            r.series = "EQ".to_owned();
+            r.underlying_symbol = ticker.to_owned();
+            r
+        };
+        let mut bosch_opt = master_row(60_001, "", "NSE", InstrumentClass::StockOption);
+        bosch_opt.segment = "D".to_owned();
+        bosch_opt.underlying_symbol = "BOSCHLTD".to_owned();
+
+        let master = vec![
+            master_row(13, "NIFTY 50", "NSE", InstrumentClass::Index),
+            eq_row(2885, "INE002A01018", "RELIANCE", "RELIANCE INDUSTRIES LTD"),
+            eq_row(2181, "INE323A01034", "BOSCHLTD", "BOSCH LIMITED"),
+            eq_row(18_942, "INE239C01038", "STYLAMIND", "STYLAM INDUSTRIES LTD"),
+            bosch_opt,
+        ];
+        let constituents = vec![
+            Constituent {
+                index_name: NTM_INDEX_NAME.to_owned(),
+                symbol: "RELIANCE".to_owned(),
+                isin: "INE002A01018".to_owned(),
+            },
+            Constituent {
+                index_name: NTM_INDEX_NAME.to_owned(),
+                symbol: "BOSCHLTD".to_owned(),
+                isin: "INE323A01026".to_owned(), // old pre-split ISIN
+            },
+            Constituent {
+                index_name: "Nifty Next 50".to_owned(),
+                symbol: "BOSCHLTD".to_owned(),
+                isin: "INE323A01026".to_owned(), // old pre-split ISIN on 2nd list
+            },
+            Constituent {
+                index_name: NTM_INDEX_NAME.to_owned(),
+                symbol: "STYLAMIND".to_owned(),
+                isin: "INE239C01020".to_owned(), // old pre-split ISIN (Fri 8 Jan 2027)
+            },
+        ];
+
+        let index = build_isin_index(&master);
+        let outcome = join_constituents(&constituents, &index);
+        assert!(outcome.unresolved.is_empty(), "{:?}", outcome.unresolved);
+        assert_eq!(outcome.resolved.len(), 4);
+        assert_eq!(outcome.symbol_fallbacks.len(), 3);
+
+        // Per-row provenance: RELIANCE via_isin=true, split stocks via_isin=false.
+        assert!(
+            outcome
+                .resolved
+                .iter()
+                .any(|r| r.symbol == "RELIANCE" && r.via_isin)
+        );
+        assert!(
+            outcome
+                .resolved
+                .iter()
+                .filter(|r| matches!(r.symbol.as_str(), "BOSCHLTD" | "STYLAMIND"))
+                .all(|r| !r.via_isin)
+        );
+
+        // Exercises both empty and grouped non-empty fallback logging paths.
+        log_symbol_fallbacks("2027-01-08", &[]);
+        log_symbol_fallbacks("2027-01-08", &outcome.symbol_fallbacks);
+
+        // Zero coverage_names issues (no not_in_dhan_file, no fno_not_in_spot_list, no symbol_differs).
+        let issues = crate::coverage_names::name_issues(&master, &outcome, NTM_INDEX_NAME, None);
+        assert!(
+            issues.is_empty(),
+            "split fallback must eliminate coverage_names failures: {issues:?}"
+        );
+
+        // NTM spot list carries RELIANCE, BOSCHLTD, and STYLAMIND directly.
+        let ntm = ntm_spot_mappings(&master, &outcome);
+        for expected_id in [13_u64, 2885, 2181, 18_942] {
+            assert!(
+                ntm.iter().any(|e| e.security_id == expected_id),
+                "NTM spot list missing security_id={expected_id}"
+            );
+        }
+
+        // Broad mapping JSON records `symbol_fallbacks`, keeps `option_stocks` empty
+        // (BOSCHLTD is already in `mappings`), and round-trips through `index_diary`.
+        let dir = sweep_scratch_dir("point12-split-fallback");
+        let date = "2027-01-08";
+        let lock = write_broad_mapping(
+            &dir,
+            date,
+            &master,
+            &index,
+            &outcome,
+            chrono::Utc::now(),
+            None,
+        )
+        .expect("broad mapping written");
+        drop(lock);
+        let body = std::fs::read_to_string(mapping_artifact_in(&dir, date)).expect("read");
+        drop(std::fs::remove_dir_all(&dir));
+
+        let json: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(json["resolved"].as_u64(), Some(4));
+        assert_eq!(json["unresolved"].as_u64(), Some(0));
+        assert!(
+            json.get("option_stocks").is_none(),
+            "BOSCHLTD already mapped"
+        );
+        let fallbacks = json["symbol_fallbacks"]
+            .as_array()
+            .expect("symbol_fallbacks audit array");
+        assert_eq!(fallbacks.len(), 3);
+        assert!(fallbacks.iter().any(|v| v.as_str().is_some_and(
+            |s| s.contains("STYLAMIND") && s.contains("INE239C01020 -> INE239C01038")
+        )));
+        assert!(fallbacks.iter().any(|v| {
+            v.as_str().is_some_and(|s| {
+                s.contains("BOSCHLTD") && s.contains("INE323A01026 -> INE323A01034")
+            })
+        }));
+
+        // Round-trip through index_diary parser AND symbol map reader (used by option ladders).
+        let parsed = index_diary::parse_mapping_file(
+            body.as_bytes(),
+            date,
+            &[NTM_INDEX_NAME, "Nifty Next 50"],
+        )
+        .expect("diary parses");
+        assert_eq!(parsed, index_diary::lists_from_outcome(&outcome));
+        let (sym_map, collisions) =
+            crate::dhan_contract_universe::parse_symbol_map_counting_collisions(&body)
+                .expect("symbol map parses");
+        assert_eq!(collisions, 0);
+        assert_eq!(sym_map.get("BOSCHLTD").copied(), Some((2181, 1)));
+        assert_eq!(sym_map.get("STYLAMIND").copied(), Some((18_942, 1)));
     }
 }
