@@ -112,9 +112,9 @@ pub async fn ensure_premarket_checks_table(questdb: &QuestDbConfig) -> anyhow::R
             .send()
             .await
             .context("QuestDB did not answer")?;
-        crate::http_client::check_questdb_ddl_response(resp)
-            .await
-            .with_context(|| format!("QuestDB rejected `{ddl}`"))?;
+        if let Err(rej) = crate::http_client::check_questdb_ddl_response(resp).await {
+            anyhow::bail!("QuestDB rejected `{ddl}` ({rej})");
+        }
     }
     Ok(())
 }

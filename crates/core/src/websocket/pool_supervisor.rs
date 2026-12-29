@@ -21312,12 +21312,17 @@ mod tests {
         // Count the LEGS, not the symbol: the symbol also appears in a doc
         // comment, and a count that includes prose lets a deleted leg hide
         // behind an added sentence.
-        for leg in ["\"leg\" => \"unsubscribe\",", "\"leg\" => \"subscribe\","] {
+        let wire_calls: Vec<&str> = production
+            .split("swap_metrics::record_swap_wire_ms(")
+            .skip(1)
+            .filter_map(|rest| rest.split(");").next())
+            .collect();
+        for leg in ["InPlaceLeg::Unsubscribe", "InPlaceLeg::Subscribe"] {
+            let count = wire_calls.iter().filter(|call| call.contains(leg)).count();
             assert_eq!(
-                production.matches(leg).count(),
-                1,
-                "exactly one {leg} emit — a missing leg makes the histogram half-blind, and a \
-                 duplicated one double-counts every swap"
+                count, 1,
+                "exactly one swap_metrics::record_swap_wire_ms {leg} emit — a missing leg makes \
+                 the histogram half-blind, and a duplicated one double-counts every swap"
             );
         }
         let hoist = production
